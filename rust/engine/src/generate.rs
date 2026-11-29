@@ -35,10 +35,12 @@ pub trait Decoder {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     pub prompt_tokens: usize,
     pub tokens_generated: usize,
+    pub prompt_duration: std::time::Duration,
+    pub generation_duration: std::time::Duration,
 }
 
 enum StopSet {
@@ -127,6 +129,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             self.context.clear();
         }
 
+        let prompt_started = std::time::Instant::now();
         let start = self.context.len();
         let new_tokens = &all_tokens[start..];
         let mut logits = Vec::new();
@@ -134,6 +137,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             logits = self.model.forward_token(id)?;
         }
         stats.prompt_tokens = new_tokens.len();
+        stats.prompt_duration = prompt_started.elapsed();
         self.context.extend_from_slice(new_tokens);
 
         let limit: usize = if steps < 0 { 1_000_000 } else { steps as usize };
@@ -141,6 +145,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             return Ok((self.context.clone(), stats));
         }
 
+        let generation_started = std::time::Instant::now();
         let mut next = self
             .sampler
             .sample(&mut logits, &self.context, &self.stop_ids);
@@ -166,6 +171,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                 .sample(&mut logits, &self.context, &self.stop_ids);
         }
 
+        stats.generation_duration = generation_started.elapsed();
         Ok((self.context.clone(), stats))
     }
 }

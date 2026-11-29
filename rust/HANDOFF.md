@@ -104,9 +104,13 @@ Go commit `599c250`. See [gemm/benchmarks.csv](gemm/benchmarks.csv) for timings.
   generation loop. Hidden states and logits are bit-identical to Go on Qwen3-0.6B,
   MiniCPM5-2B, LFM3-1.7B and LFM2.5-1.2B, and the binary's text output is identical
   to Go's on Qwen3-0.6B and LFM3-1.7B with f32 KV on CPU.
-- Throughput is unproven: the CLI currently reports 6.0 tok/s on LFM3-1.7B against
-  Go's 9.3 under load, while the forward-only bench measured 10.3 tok/s. A pinned
-  A/B on a quiet machine is needed before drawing conclusions.
+- Quantized models run too: `Packed4` decode and quantized embeddings landed, so
+  Qwen3-0.6B.k4, LFM3-1.7B.q8 and LFM3-1.7B.k4 produce text identical to Go.
+- Generation speed against Go on CPU, f32 KV, 32 greedy tokens, same prompt:
+  Qwen3-0.6B 26.2 vs 24.8 (1.06x), Qwen3-0.6B.k4 64.9 vs 37.2 (1.74x),
+  LFM3-1.7B 10.1 vs 9.9 (1.02x), LFM3-1.7B.q8 16.9 vs 13.4 (1.26x),
+  LFM3-1.7B.k4 29.6 vs 22.1 (1.34x). The CLI now reports generation TPS separately
+  from prompt TPS, which the earlier 6 tok/s figure did not.
 - Packed4 decode and quantized embedding lookup match Go bit for bit on the K4
   Qwen3-0.6B, LFM3-1.7B, LFM2.5-1.2B-Instruct and K4M MiniCPM5-2B models.
   MiniCPM5-K4M also exercises the cached K6 matvec. All four produced identical

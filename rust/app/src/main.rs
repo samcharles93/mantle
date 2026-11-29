@@ -228,15 +228,22 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
     println!();
 
-    let elapsed = started.elapsed().as_secs_f64();
+    let total = started.elapsed().as_secs_f64();
+    let gen_secs = stats.generation_duration.as_secs_f64();
+    let prompt_secs = stats.prompt_duration.as_secs_f64();
     let generated = stats.tokens_generated;
-    let tps = if elapsed > 0.0 {
-        generated as f64 / elapsed
+    let tps = if gen_secs > 0.0 {
+        generated as f64 / gen_secs
+    } else {
+        0.0
+    };
+    let prompt_tps = if prompt_secs > 0.0 {
+        stats.prompt_tokens as f64 / prompt_secs
     } else {
         0.0
     };
     println!(
-        "Stats: {tps:.2} TPS ({generated} tokens in {elapsed:.2}s, {} prompt tokens, context {})",
+        "Stats: {tps:.2} gen TPS ({generated} tokens in {gen_secs:.2}s), {prompt_tps:.2} prompt TPS ({} tokens in {prompt_secs:.2}s), total {total:.2}s, context {}",
         stats.prompt_tokens,
         all_tokens.len()
     );
