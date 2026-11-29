@@ -45,11 +45,17 @@ fn main() {
     let up: Vec<f32> = (0..n).map(|i| 1.0 + ((i % 23) as f32) * 0.01).collect();
     let mut act = vec![1.0f32; n];
 
-    bench("copy gate -> act", 20_000, || {
-        for i in 0..n {
-            act[i] = gate[i];
-        }
-    });
+    // Written as a loop on purpose: the point is to time the same memory walk
+    // the activation stage does, not a library memcpy.
+    #[allow(clippy::manual_memcpy)]
+    let mut copy = || {
+        bench("copy gate -> act", 20_000, || {
+            for i in 0..n {
+                act[i] = gate[i];
+            }
+        });
+    };
+    copy();
     bench("act = gate * up (fresh, normal)", 20_000, || {
         for i in 0..n {
             act[i] = gate[i] * up[i];

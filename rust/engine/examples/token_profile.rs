@@ -5,7 +5,10 @@
 //! prints only the end-to-end rate, which is the control: the instrumented and
 //! uninstrumented runs must agree.
 //!
-//! Usage: `token_profile <model.mcf> [tokens] [warmup]`
+//! Usage: `token_profile <model.mcf> [tokens] [warmup] [prefix] [f32|f16|q8]`
+//!
+//! `prefix` feeds that many tokens before the counters are reset, so the
+//! measured tokens run at a realistic context length.
 
 use std::time::Instant;
 
@@ -25,13 +28,27 @@ fn main() {
         .nth(3)
         .and_then(|v| v.parse().ok())
         .unwrap_or(8);
+    let prefix: usize = std::env::args()
+        .nth(4)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let cache_type = match std::env::args().nth(5).as_deref() {
+        Some("f16") => KvDtype::F16,
+        Some("q8") => KvDtype::Q8,
+        _ => KvDtype::F32,
+    };
 
+    // Measurement switch: `MANTLE_CACHE_Q8=1` restores the resident int8 copy
+    // so the two q8 layouts can be compared in one binary.
+    let cache_q8 = std::env::var("MANTLE_CACHE_Q8").is_ok_and(|v| v != "0");
+    let max_context = (prefix + tokens + 8).max(1024);
     let instance = load_model(
         &path,
-        1024,
+        max_context,
         &LoadOptions {
             build_quant_cache: true,
-            cache_type: KvDtype::F32,
+            cache_q8,
+            cache_type,
         },
     )
     .expect("load");
@@ -42,7 +59,12 @@ fn main() {
     for _ in 0..warmup {
         model.forward_token(token).expect("warmup");
     }
-    model.reset();
+    for _ in 0..prefix {
+        model.forward_token(token).expect("prefix");
+    }
+    if prefix > 0 {
+        mantle_engine::profile::reset();
+    }
 
     let started = Instant::now();
     for _ in 0..tokens {
@@ -50,7 +72,8 @@ fn main() {
     }
     let elapsed = started.elapsed().as_secs_f64();
     println!(
-        "{tokens} tokens in {:.3}s = {:.3} ms/token = {:.2} tok/s",
+        "tokens={tokens} prefix={prefix} context={} -> {:.3}s = {:.3} ms/token = {:.2} tok/s",
+        prefix + tokens,
         elapsed,
         elapsed * 1e3 / tokens as f64,
         tokens as f64 / elapsed

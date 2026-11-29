@@ -58,8 +58,13 @@ fn models_dir(report: &Report) -> PathBuf {
 #[test]
 fn go_fixtures_match_rust_descriptions() {
     let report_path = fixtures_dir().join("report.json");
-    let report_bytes = std::fs::read(&report_path)
-        .unwrap_or_else(|err| panic!("read {}: {err}", report_path.display()));
+    let Ok(report_bytes) = std::fs::read(&report_path) else {
+        eprintln!(
+            "skip: {} absent; generate with tools/graph-fixtures in the Go reference",
+            report_path.display()
+        );
+        return;
+    };
     let report: Report = serde_json::from_slice(&report_bytes).expect("parse report.json");
 
     let models = models_dir(&report);
@@ -187,6 +192,10 @@ fn go_fixtures_match_rust_descriptions() {
 fn detection_is_stable_across_all_valid_models() {
     let report_path = fixtures_dir().join("report.json");
     let Ok(report_bytes) = std::fs::read(&report_path) else {
+        eprintln!(
+            "skip: {} absent; generate with tools/graph-fixtures in the Go reference",
+            report_path.display()
+        );
         return;
     };
     let report: Report = serde_json::from_slice(&report_bytes).expect("parse report");

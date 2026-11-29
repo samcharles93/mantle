@@ -16,6 +16,10 @@
 //! The tests skip when the fixtures or models are absent, like the other
 //! fixture-driven suites in this workspace.
 
+// Model-loading parity: seconds to minutes per model and gigabytes of RSS.
+// Run with `--features full-parity`.
+#![cfg(feature = "full-parity")]
+
 use std::path::{Path, PathBuf};
 
 use mantle_engine::forward::{ForwardConfig, Model};
@@ -56,6 +60,10 @@ impl Fixture {
     fn load(dir: &Path) -> Option<Self> {
         let meta_path = dir.join("meta.json");
         if !meta_path.exists() {
+            eprintln!(
+                "skip: {} absent; generate with tools/prefill-fixtures in the Go reference",
+                meta_path.display()
+            );
             return None;
         }
         let meta: Meta =
@@ -79,6 +87,23 @@ fn read_f32(path: &Path) -> Vec<f32> {
         .iter()
         .map(|chunk| f32::from_le_bytes(*chunk))
         .collect()
+}
+
+/// Corpus metadata for the prefill fixtures, or a printed reason when the
+/// generated set is absent.
+fn load_root() -> Option<Root> {
+    let root_path = fixture_root().join("meta.json");
+    if !root_path.exists() {
+        eprintln!(
+            "skip: {} absent; generate with tools/prefill-fixtures in the Go reference",
+            root_path.display()
+        );
+        return None;
+    }
+    Some(
+        serde_json::from_slice(&std::fs::read(&root_path).expect("read root meta"))
+            .expect("root meta"),
+    )
 }
 
 fn fixture_root() -> PathBuf {
@@ -170,17 +195,15 @@ fn run_case(model: &mut Model, fixture: &Fixture, label: &str) {
 /// Load each model once and replay every generated case, printing one line per
 /// prompt length. Returns the number of cases checked.
 fn replay_all() -> usize {
-    let root_path = fixture_root().join("meta.json");
-    if !root_path.exists() {
+    let Some(root) = load_root() else {
         return 0;
-    }
-    let root: Root =
-        serde_json::from_slice(&std::fs::read(&root_path).expect("read root meta")).expect("root");
+    };
     let mut checked = 0usize;
     for name in &root.models {
         let stem = name.trim_end_matches(".mcf");
         let model_path = model_dir().join(name);
         if !model_path.exists() {
+            eprintln!("skip {name}: {} not present", model_path.display());
             continue;
         }
         let instance = load_model(&model_path, 0, &LoadOptions::default()).expect("load model");
@@ -231,17 +254,15 @@ fn prefill_matches_go_bit_for_bit() {
 /// documented BF16 noise floor.
 #[test]
 fn prefill_state_equals_token_by_token() {
-    let root_path = fixture_root().join("meta.json");
-    if !root_path.exists() {
+    let Some(root) = load_root() else {
         return;
-    }
-    let root: Root =
-        serde_json::from_slice(&std::fs::read(&root_path).expect("read root meta")).expect("root");
+    };
     let mut checked = 0usize;
     for name in &root.models {
         let stem = name.trim_end_matches(".mcf");
         let model_path = model_dir().join(name);
         if !model_path.exists() {
+            eprintln!("skip {name}: {} not present", model_path.display());
             continue;
         }
         for &length in &[7usize, 17, 64, 257] {
@@ -317,12 +338,9 @@ fn prefill_state_equals_token_by_token() {
 /// threshold is Go's own non-invariance, reported rather than hidden.
 #[test]
 fn chunk_size_invariance_follows_the_go_kernel_threshold() {
-    let root_path = fixture_root().join("meta.json");
-    if !root_path.exists() {
+    let Some(root) = load_root() else {
         return;
-    }
-    let root: Root =
-        serde_json::from_slice(&std::fs::read(&root_path).expect("read root meta")).expect("root");
+    };
     // The 2B model is not needed to prove chunk independence of the dispatcher.
     let models: Vec<&String> = root
         .models
@@ -334,6 +352,7 @@ fn chunk_size_invariance_follows_the_go_kernel_threshold() {
         let stem = name.trim_end_matches(".mcf");
         let model_path = model_dir().join(name);
         if !model_path.exists() {
+            eprintln!("skip {name}: {} not present", model_path.display());
             continue;
         }
         let quantized = stem.contains(".k4") || stem.contains(".q8");
@@ -419,17 +438,15 @@ fn chunk_size_invariance_follows_the_go_kernel_threshold() {
 /// The gate must fall back to the exact per-token path and report it.
 #[test]
 fn disabled_batch_falls_back_exactly() {
-    let root_path = fixture_root().join("meta.json");
-    if !root_path.exists() {
+    let Some(root) = load_root() else {
         return;
-    }
-    let root: Root =
-        serde_json::from_slice(&std::fs::read(&root_path).expect("read root meta")).expect("root");
+    };
     let Some(name) = root.models.first() else {
         return;
     };
     let model_path = model_dir().join(name);
     if !model_path.exists() {
+        eprintln!("skip {name}: {} not present", model_path.display());
         return;
     }
     let dir = fixture_root()
@@ -487,6 +504,7 @@ fn prompt_tokens_per_second() {
     for name in models {
         let path = model_dir().join(name);
         if !path.exists() {
+            eprintln!("skip {name}: {} not present", path.display());
             continue;
         }
         let dir = fixture_root()

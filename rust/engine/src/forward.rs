@@ -43,11 +43,16 @@
 //! (`ForwardTokens`) is a separate unit; the generation loop here requests one
 //! token at a time through `forward_token`.
 
-use mantle_attn::{AttnContext, run_attn_heads};
-use mantle_gemm::layout::{is_packed4_dtype, quant_layout};
-use mantle_gemm::quant::{Packed4x8Ref, QuantCacheRef, QuantMat, dequantize_row, matvec_packed4};
+use std::sync::OnceLock;
+
+use mantle_attn::{AttnContext, run_attn_heads, run_attn_heads_slice};
+use mantle_gemm::layout::{Family, is_packed4_dtype, quant_layout};
+use mantle_gemm::quant::{
+    Packed4x8Ref, QuantCacheRef, QuantMat, dequantize_row, matvec_packed4, matvec_packed4_group,
+};
 use mantle_gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
-use mantle_kernels::quant::QuantVec;
+use mantle_kernels::quant::BLOCK;
+use mantle_kernels::quant::{QuantVec, WScales};
 use mantle_kernels::{bf16, cpu, parallel};
 use mantle_ops::activations::{fast_tanh, sigmoid, silu, softplus};
 use mantle_ops::elementwise::add;
@@ -55,6 +60,7 @@ use mantle_ops::fastmath::{fast_exp, gelu_vec, sigmoid_vec, silu_vec};
 use mantle_ops::norm::rms_norm;
 use mantle_ops::rope::apply_rope;
 use mcf::DType;
+use rayon::prelude::*;
 
 use crate::kv::AttnCache;
 use crate::model::Mat;
@@ -1154,7 +1160,6 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
     let mut max_ffn = 0usize;
     let mut max_head_dim = 0usize;
     let mut quant_blocks = 0usize;
-    let mut group = 1usize;
     let mut delta_conv = 0usize;
     let mut delta_key = 0usize;
     let mut delta_value = 0usize;
@@ -1633,8 +1638,6 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
             mamba.groups_dstate = mamba.groups_dstate.max(groups_dstate);
             mamba.heads = mamba.heads.max(head_count);
         }
-
-        group = group.max((instance.head_count / layer.head_kv).clamp(1, 4));
     }
     let per_layer_total = match &instance.gemma4_per_layer {
         Some(model) => {
@@ -1685,7 +1688,11 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         ffn: max_ffn,
         gate: 2 * max_q_dim,
         head_dim: max_head_dim,
-        scores: group * instance.max_context,
+        // One window-long score row per head, not per group: the parallel
+        // attention split gives every worker its own rows, and a buffer sized
+        // for one group would make the split silently impossible above a
+        // short window.
+        scores: max_q_dim / max_head_dim.max(1) * instance.max_context,
         quant_blocks,
         per_layer_total,
         delta_conv,
@@ -1804,6 +1811,13 @@ fn validate_weight_payload(weight: &Weight) -> Result<(), ForwardError> {
                 .map(|_| ())
                 .map_err(|message| shape_error(weight.name(), message))
         }
+        // Read straight from the mapping, so the payload only has to describe a
+        // layout the reader accepts.
+        Weight::QuantRaw { mat, .. } if !is_packed4_dtype(mat.dtype) => {
+            quant_layout(mat.rows, mat.cols, mat.dtype, mat.raw().len())
+                .map(|_| ())
+                .map_err(|message| shape_error(weight.name(), message))
+        }
         Weight::Packed4 { .. } | Weight::QuantRaw { .. } => Err(unsupported(
             weight.name(),
             "uncached quantized matvec is not ported for this dtype",
@@ -1814,6 +1828,11 @@ fn validate_weight_payload(weight: &Weight) -> Result<(), ForwardError> {
 fn quant_blocks_of(weight: &Weight) -> Result<usize, ForwardError> {
     match weight {
         Weight::Quant { cache, .. } => Ok(cache.blocks_per_row),
+        // Decoded straight from the mapping, which needs the same activation
+        // scratch the cached path did.
+        Weight::QuantRaw { mat, .. } if !is_packed4_dtype(mat.dtype) => {
+            Ok(mat.cols.div_ceil(32).max(1))
+        }
         _ => Ok(0),
     }
 }
@@ -1935,11 +1954,30 @@ fn attention(
         if params.fused {
             matvec(&mut gate[..2 * q_dim], wq, x, quant_q16, quant_scales)?;
             split_fused_q_gate(gate, 2 * q_dim, &mut q[..q_dim], params.head_dim)?;
+        } else if params.kv_idx == index && !params.value_from_key {
+            // q, k and v share one activation: one quantisation, one dispatch.
+            match &layer.wv {
+                Some(wv) => matvec_group(
+                    [&mut q[..q_dim], &mut k[..kv_stride], &mut v[..kv_stride]],
+                    [wq, wk, wv],
+                    x,
+                    quant_q16,
+                    quant_scales,
+                )?,
+                None => {
+                    matvec(&mut q[..q_dim], wq, x, quant_q16, quant_scales)?;
+                    matvec(&mut k[..kv_stride], wk, x, quant_q16, quant_scales)?;
+                    return Err(shape_error(
+                        &format!("layer {index} v_proj"),
+                        "missing value projection",
+                    ));
+                }
+            }
         } else {
             matvec(&mut q[..q_dim], wq, x, quant_q16, quant_scales)?;
         }
 
-        if params.kv_idx == index {
+        if params.kv_idx == index && (params.value_from_key || params.fused) {
             matvec(&mut k[..kv_stride], wk, x, quant_q16, quant_scales)?;
             if params.value_from_key {
                 v[..kv_stride].copy_from_slice(&k[..kv_stride]);
@@ -2114,6 +2152,73 @@ fn run_attention(
             format!("buffer {} shorter than window {window}", scores.len()),
         ));
     }
+    // Heads that share one KV head are the kernels' grouping unit, so a chunk
+    // is a whole number of KV heads and each worker gets its own score rows.
+    let per_unit = if kv_heads > 1 && n_head.is_multiple_of(kv_heads) {
+        n_head / kv_heads
+    } else {
+        0
+    };
+    let window = pos - start + 1;
+    if per_unit > 0 && window >= attention_min_window() {
+        // Reaching here with buffers too small is a sizing bug, not a model
+        // property, and in release the serial counter is what exposes it.
+        debug_assert!(
+            attn_out.len() >= n_head * head_dim && scores.len() >= n_head * window,
+            "attention scratch {} / {} too small for the split at window {window}",
+            attn_out.len(),
+            scores.len()
+        );
+    }
+    if per_unit > 0
+        && window >= attention_min_window()
+        && attn_out.len() >= n_head * head_dim
+        && scores.len() >= n_head * window
+    {
+        profile::mark(Phase::AttnSplit);
+        parallel::init();
+        let workers = rayon::current_num_threads().min(kv_heads).max(1);
+        let chunk_heads = kv_heads.div_ceil(workers) * per_unit;
+        attn_out[..n_head * head_dim]
+            .par_chunks_mut(chunk_heads * head_dim)
+            .zip(scores[..n_head * window].par_chunks_mut(chunk_heads * window))
+            .enumerate()
+            .for_each(|(chunk, (out, sc))| {
+                let heads = out.len() / head_dim;
+                let q_base = chunk * chunk_heads * head_dim;
+                let q_rows = &q[q_base..q_base + heads * head_dim];
+                let mut ctx = build_attn_ctx(
+                    cache, q_rows, out, pos, start, head_dim, n_head, kv_heads, scale, softcap,
+                );
+                run_attn_heads_slice(&mut ctx, sc, chunk * chunk_heads, heads);
+            });
+        return Ok(());
+    }
+
+    profile::mark(Phase::AttnSerial);
+    let mut ctx = build_attn_ctx(
+        cache, q, attn_out, pos, start, head_dim, n_head, kv_heads, scale, softcap,
+    );
+    run_attn_heads(&mut ctx, scores, 0, n_head);
+    Ok(())
+}
+
+/// The attention context for one head range, over a cache shared by every
+/// worker. `ops` stays `None`: the decode path has no softmax override, and one
+/// `&mut` override could not be handed to several workers anyway.
+#[allow(clippy::too_many_arguments)]
+fn build_attn_ctx<'a>(
+    cache: &'a AttnCache,
+    q: &'a [f32],
+    out: &'a mut [f32],
+    pos: usize,
+    start: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    scale: f32,
+    softcap: f32,
+) -> AttnContext<'a, 'a> {
     let (k8, k8s) = match cache.k_q8() {
         Some((k, s)) => (Some(k), Some(s)),
         None => (None, None),
@@ -2122,7 +2227,7 @@ fn run_attention(
         Some((v, s)) => (Some(v), Some(s)),
         None => (None, None),
     };
-    let mut ctx = AttnContext {
+    AttnContext {
         q,
         cache_k: cache.k_f32(),
         cache_v: cache.v_f32(),
@@ -2132,7 +2237,7 @@ fn run_attention(
         cache_vq8: v8,
         cache_kq8s: k8s,
         cache_vq8s: v8s,
-        attn_out,
+        attn_out: out,
         ops: None,
         pos,
         start,
@@ -2143,10 +2248,50 @@ fn run_attention(
         scale,
         softcap,
         cache_len: cache.cache_len(),
-    };
-    run_attn_heads(&mut ctx, scores, 0, n_head);
-    Ok(())
+    }
 }
+
+/// Window length, in cached positions, at which decode attention goes to the
+/// pool. Below it the handoff costs more than the split saves.
+///
+/// `attn heads` phase, Qwen3-0.6B.k4, 16 measured tokens after a prefix at the
+/// stated window, minimum of five interleaved alternations, milliseconds per
+/// token:
+///
+/// ```text
+/// window      8     16     32     64    128    256   2048
+/// f32 one  0.457  0.606  1.011  2.194  3.924  7.453  65.734
+/// f32 pool 0.461  0.586  0.745  1.101  1.868  3.315  24.679
+/// f16 one  0.353  0.482  0.766  1.265  2.520  4.996      -
+/// f16 pool 0.361  0.505  0.626  0.891  1.384  2.351      -
+/// q8  one  0.446  0.576  0.810  1.339  2.381  4.213      -
+/// q8  pool 0.450  0.581  0.689  0.917  1.392  2.343      -
+/// ```
+///
+/// At 8 and 16 the split is within 5% either way, which is the handoff against
+/// the saving: one pool dispatch per layer, 28 per token. 32 is the first
+/// window where all three dtypes win, by 1.18x (q8), 1.22x (f16) and 1.36x
+/// (f32), rising to 1.8x, 2.1x and 2.25x at 256 and 2.8x for f32 at 2048.
+///
+/// Conditions: an i5-12500H with a background job holding several of the 16
+/// logical cores for part of the run, which costs the pool more than the
+/// single-threaded arm. Every absolute figure is therefore pessimistic and the
+/// ratios, which are what the threshold depends on, are conservative. 32 is the
+/// lowest window where the split wins for all three dtypes.
+/// `MANTLE_ATTN_MIN_WINDOW` overrides it.
+fn attention_min_window() -> usize {
+    static MIN: OnceLock<usize> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("MANTLE_ATTN_MIN_WINDOW")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(PARALLEL_MIN_WINDOW)
+    })
+}
+
+/// The shipped threshold. `attention_min_window` returns this unless the
+/// environment overrides it.
+const PARALLEL_MIN_WINDOW: usize = 32;
 
 /// Per-head RMSNorm, Go's `applyHeadRMSNorm`. The norm writes through a
 /// temporary so the head slice can be read immutably; the arithmetic is the
@@ -3164,16 +3309,9 @@ fn ffn(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), F
     }
     let x = &norm[..hidden];
     let gate_timer = profile::scope(Phase::GateUp);
-    matvec(
-        &mut ffn_up[..ffn_len],
-        &layer.ffn_up,
-        x,
-        quant_q16,
-        quant_scales,
-    )?;
-    matvec(
-        &mut ffn_gate[..ffn_len],
-        &layer.ffn_gate,
+    matvec_group(
+        [&mut ffn_up[..ffn_len], &mut ffn_gate[..ffn_len]],
+        [&layer.ffn_up, &layer.ffn_gate],
         x,
         quant_q16,
         quant_scales,
@@ -3230,6 +3368,7 @@ pub(crate) fn matvec(
     }
     let dst = &mut dst[..rows];
     let name = weight.name();
+    profile::mark(Phase::Matvec);
 
     match weight {
         Weight::Dense { mat, .. } => dense_matvec(dst, mat, x, name),
@@ -3263,8 +3402,70 @@ pub(crate) fn matvec(
                 q16,
                 scales: activation_scales,
             };
-            parallel::quant_matvec(dst, &cache.q, &cache.scales, bpr, &qx, cols);
+            parallel::quant_matvec(dst, &cache.q, WScales::F32(&cache.scales), bpr, &qx, cols);
             Ok(())
+        }
+        Weight::QuantRaw { mat, .. } if !is_packed4_dtype(mat.dtype) => {
+            // The on-disk block layout is already `blocks * 32` int8 per row
+            // followed by `blocks` f16 scales, which is the arrangement the
+            // cached kernel folds, so it can be read in place: same int8
+            // blocks, same scale values after an exact widening, same fold
+            // order, no private copy.
+            if !cpu::features().avx2 {
+                return Err(unsupported(name, "quantized matvec needs AVX2"));
+            }
+            let layout = quant_layout(mat.rows, mat.cols, mat.dtype, mat.raw().len())
+                .map_err(|message| shape_error(name, message))?;
+            if layout.family != Family::Q || layout.bits != 8 {
+                return Err(unsupported(
+                    name,
+                    format!("on-disk decode for {} is not ported", mat.dtype),
+                ));
+            }
+            let bpr = layout.blocks_per_row;
+            if bpr == 0 || bpr * 32 != cols {
+                return Err(shape_error(
+                    name,
+                    format!("{bpr} blocks per row do not cover {cols} columns"),
+                ));
+            }
+            let raw = mat.raw();
+            let data = raw
+                .get(layout.data_off..layout.data_off + layout.data_bytes)
+                .and_then(bytes_as_i8)
+                .ok_or_else(|| shape_error(name, "int8 block data out of range"))?;
+            let scales = raw
+                .get(layout.scale_off..layout.scale_off + layout.scale_count * 2)
+                .and_then(bytes_as_u16)
+                .ok_or_else(|| shape_error(name, "block scales out of range"))?;
+            let n16 = bpr * 32;
+            if quant_q16.len() < n16 || quant_scales.len() < bpr {
+                return Err(shape_error(name, "activation quant scratch too small"));
+            }
+            let q16 = &mut quant_q16[..n16];
+            let activation_scales = &mut quant_scales[..bpr];
+            quantize_activation_blocks(
+                x,
+                bpr,
+                activation_scales,
+                QuantOutputs {
+                    q16: Some(q16),
+                    ..Default::default()
+                },
+            );
+            let qx = QuantVec {
+                q16,
+                scales: activation_scales,
+            };
+            parallel::quant_matvec(dst, data, WScales::F16(scales), bpr, &qx, cols);
+            Ok(())
+        }
+        Weight::QuantRaw { mat, .. } if !is_packed4_dtype(mat.dtype) => {
+            // Decoded straight from the mapping, so the payload only has to
+            // describe a layout the reader accepts.
+            quant_layout(mat.rows, mat.cols, mat.dtype, mat.raw().len())
+                .map(|_| ())
+                .map_err(|message| shape_error(weight.name(), message))
         }
         Weight::Packed4 { mat, .. } | Weight::QuantRaw { mat, .. }
             if is_packed4_dtype(mat.dtype) =>
@@ -3276,6 +3477,118 @@ pub(crate) fn matvec(
             "uncached quantized matvec is not ported for this dtype",
         )),
     }
+}
+
+/// `N` matvecs over one activation, with one activation quantisation and one
+/// pool dispatch when every weight takes the same grouped path.
+///
+/// The value of the fusion is the per-call pool handoff, which the profile put
+/// at about 8.5 us on this machine against row blocks of a few hundred
+/// microseconds. Each row is still computed by the same kernel in the same
+/// order, so the result is bit-identical to calling [`matvec`] `N` times.
+fn matvec_group<const N: usize>(
+    dst: [&mut [f32]; N],
+    weight: [&Weight; N],
+    x: &[f32],
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    if N >= 2 {
+        profile::mark(Phase::MatvecGroup);
+    }
+    let mut dst = Some(dst);
+    // Move the destination slices out one branch only; a closure cannot hand
+    // back reborrows with the right lifetime.
+    macro_rules! take_dst {
+        () => {{
+            let mut it = dst.take().expect("taken once").into_iter();
+            std::array::from_fn::<_, N, _>(|_| it.next().expect("N elements"))
+        }};
+    }
+
+    // Packed 4-bit path: the kernel owns the activation tables and the row
+    // split, so the whole group goes in one call.
+    let packed4 = weight
+        .iter()
+        .all(|w| matches!(w, Weight::Packed4 { .. } | Weight::QuantRaw { .. }))
+        && weight.iter().all(|w| is_packed4_dtype(w.mat().dtype));
+    if N >= 2 && packed4 {
+        let mats: [QuantMat<'_>; N] = std::array::from_fn(|i| quant_mat(weight[i]));
+        let refs: [&QuantMat<'_>; N] = std::array::from_fn(|i| &mats[i]);
+        let slices = take_dst!();
+        return matvec_packed4_group(slices, refs, x)
+            .map_err(|message| shape_error(weight[0].name(), message));
+    }
+
+    // Load-time int8 cache path: quantise the activation once, then one split.
+    if N >= 2 && weight.iter().all(|w| matches!(w, Weight::Quant { .. })) {
+        let caches: [&_; N] = std::array::from_fn(|i| match &weight[i] {
+            Weight::Quant { cache, .. } => cache,
+            _ => unreachable!("filtered above"),
+        });
+        let bpr = caches[0].blocks_per_row;
+        let cols = weight[0].cols();
+        if bpr > 0 && bpr * BLOCK == cols && caches.iter().all(|c| c.blocks_per_row == bpr) {
+            let n16 = bpr * BLOCK;
+            if quant_q16.len() < n16 || quant_scales.len() < bpr {
+                return Err(shape_error(
+                    weight[0].name(),
+                    "activation quant scratch too small",
+                ));
+            }
+            let q16 = &mut quant_q16[..n16];
+            let activation_scales = &mut quant_scales[..bpr];
+            quantize_activation_blocks(
+                x,
+                bpr,
+                activation_scales,
+                QuantOutputs {
+                    q16: Some(q16),
+                    ..Default::default()
+                },
+            );
+            let qx = QuantVec {
+                q16,
+                scales: activation_scales,
+            };
+            let q: [&[i8]; N] = std::array::from_fn(|i| caches[i].q.as_slice());
+            let scales: [WScales<'_>; N] =
+                std::array::from_fn(|i| WScales::F32(caches[i].scales.as_slice()));
+            let slices = take_dst!();
+            parallel::quant_matvec_group(slices, q, scales, bpr, &qx, cols);
+            return Ok(());
+        }
+    }
+
+    // Dense BF16: only the row split is shared, so fuse the handoff.
+    if N >= 2
+        && weight
+            .iter()
+            .all(|w| matches!(w, Weight::Dense { mat, .. } if mat.dtype == DType::BF16))
+    {
+        let mats: [&Mat; N] = std::array::from_fn(|i| weight[i].mat());
+        let stride = mats[0].stride;
+        let cols = mats[0].cols;
+        let uniform = mats.iter().all(|m| m.stride == stride && m.cols == cols);
+        if uniform {
+            let each: [Option<&[u16]>; N] = std::array::from_fn(|i| bytes_as_u16(mats[i].raw()));
+            let words = each
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .and_then(|v| <[&[u16]; N]>::try_from(v).ok());
+            if let Some(words) = words {
+                let slices = take_dst!();
+                parallel::bf16_matvec_group(slices, words, stride, cols, x);
+                return Ok(());
+            }
+        }
+    }
+
+    let slices = dst.take().expect("not taken");
+    for (out, w) in slices.into_iter().zip(weight) {
+        matvec(out, w, x, quant_q16, quant_scales)?;
+    }
+    Ok(())
 }
 
 fn dense_matvec(dst: &mut [f32], mat: &Mat, x: &[f32], name: &str) -> Result<(), ForwardError> {
@@ -3304,6 +3617,17 @@ fn dense_matvec(dst: &mut [f32], mat: &Mat, x: &[f32], name: &str) -> Result<(),
             f16_matvec(dst, words, mat.stride, mat.cols, x, name)
         }
         DType::F32 => {
+            if let Some(w) = bytes_as_f32(raw) {
+                let need = (mat.rows - 1) * mat.stride + mat.cols;
+                if w.len() < need {
+                    return Err(shape_error(
+                        name,
+                        format!("f32 payload {} elements, need {need}", w.len()),
+                    ));
+                }
+                parallel::f32_matvec(dst, w, mat.stride, mat.cols, x);
+                return Ok(());
+            }
             let (words, remainder) = raw.as_chunks::<4>();
             if !remainder.is_empty() {
                 return Err(shape_error(
@@ -3331,6 +3655,17 @@ fn bytes_as_u16(raw: &[u8]) -> Option<&[u16]> {
     // u16's alignment. The shared result borrows the same immutable mapping for
     // the same lifetime, so no aliasing rule is broken.
     Some(unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u16>(), raw.len() / 2) })
+}
+
+/// Borrow an int8 payload. No alignment requirement, so this rejects only a
+/// byte length that is not a whole number of elements (it always is).
+fn bytes_as_i8(raw: &[u8]) -> Option<&[i8]> {
+    if raw.is_empty() {
+        return None;
+    }
+    // SAFETY: every byte pattern is a valid i8 and the pointer is aligned for
+    // i8 by construction. The borrow is shared and lives as long as `raw`.
+    Some(unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<i8>(), raw.len()) })
 }
 
 /// BF16 matvec for an unaligned payload, reproducing `matVecRangeBF16Scalar`:

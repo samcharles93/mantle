@@ -1839,20 +1839,25 @@ fn add_block_residual(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
+    #[cfg(feature = "full-parity")]
     use crate::forward::Model;
+    #[cfg(feature = "full-parity")]
     use crate::kv::AttnCache;
-    use crate::loader::{LoadOptions, load_model};
 
     /// Force the ring cache shorter than the prompt so the store/attend
     /// interleave branch runs. Quantized weights keep the batched kernels
     /// bit-identical to the per-token path, so any difference is this branch.
     #[test]
+    #[cfg(feature = "full-parity")]
     fn ring_wrap_matches_token_by_token() {
+        use std::path::Path;
+
+        use crate::loader::{LoadOptions, load_model};
+
         let dir = std::env::var("MANTLE_MCF_DIR").unwrap_or_else(|_| "/work/models/mcf".into());
         let path = Path::new(&dir).join("Qwen3-0.6B.k4.mcf");
         if !path.exists() {
+            eprintln!("skip: {} not present", path.display());
             return;
         }
         let instance = load_model(&path, 0, &LoadOptions::default()).expect("load model");
@@ -1901,6 +1906,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "full-parity")]
     fn shrink_caches(model: &mut Model, cache_len: usize) {
         for layer in &mut model.instance.layers {
             if layer.attn_cache.kv_stride() == 0 {

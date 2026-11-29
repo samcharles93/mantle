@@ -9,6 +9,10 @@ license.workspace = true
 name = "mantle"
 path = "src/main.rs"
 
+[features]
+# `inspect` parity runs the Go reference binary next to this one.
+full-parity = []
+
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 serde_json = "1"

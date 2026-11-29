@@ -8,6 +8,10 @@
 //!
 //! Without a CUDA device or the model the test prints why it skipped.
 
+// Model-loading parity: seconds to minutes per model and gigabytes of RSS.
+// Run with `--features full-parity`.
+#![cfg(feature = "full-parity")]
+
 use std::path::PathBuf;
 use std::time::Instant;
 

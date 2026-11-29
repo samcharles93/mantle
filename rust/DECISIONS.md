@@ -186,3 +186,41 @@ contract and a measured error bound instead.
 Consequences: two numeric contracts exist for q8 CUDA. `Int8Decode::Exact` stays
 in the tree, proven bit-identical to Go CUDA by the fixtures, and is what the
 parity tests select. k4 is unaffected: fast and exact agree on all 128 tokens.
+
+## ADR-011: HF reference equivalence for architectures the Go tree never ran
+
+Status: accepted (2026-11-30)
+
+Context: ADR-003 gates on bit-identical output against the frozen Go
+implementation, which does not exist for the architectures in
+`rust/research/looped-and-diffusion.md`. Sigma (continuous diffusion), Dory,
+SenseNova-Loop and Inkling-2-Mini have upstream Python references and no Go
+counterpart, so there is nothing to be bit-exact with. The reference is also
+mixed precision by design: it keeps the diffusion state, schedule and prior term
+in f64/f32 while the 26-layer backbone runs in bf16, and its own bf16-versus-f32
+gap is large enough to change generated text (`research/looped-and-diffusion.md`
+5.8).
+
+Decision: the oracle is the upstream reference code, run in the precision it
+documents, never invented. Two bars:
+
+- Greedy tokens identical over a stated prompt set and token count.
+- Any numeric tolerance is measured from the reference's own gap between its
+  documented precision and a single-precision run of the same graph, then
+  written down; never guessed.
+- Exact bit equality is required only against Mantle's own earlier results.
+
+Sigma's numeric contract (stricter than the reference, which is acceptable and
+measurable): activations f32 everywhere on the diffusion path with no bf16 or f16
+activation rounding, the sampling state `z`, the gamma grid, `alpha`, `sigma` and
+every sampler update in f64, the three on-disk F32 tensors (`E`,
+`gamma_bounds.endpoint_values`, `noise_schedule.increment_values`) kept f32 and
+never quantised, the output prior and the `softmax(logits) @ E` reduction in f32
+with f64 accumulators, exact `exp` in the attention softmax until `fast_exp` is
+measured against the oracle (ADR-006), and deterministic reduction order.
+
+Consequences: no Go-equivalence tests exist for these architectures, and their
+fixtures are generated from the reference instead (`rust/oracle/sigma/` on
+branch `park/sigma`, where the Sigma implementation is parked). A
+change that touches the diffusion path is gated on committed-token equality in
+f32 mode plus the recorded per-NFE tolerances, not on bit identity.

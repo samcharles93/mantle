@@ -25,7 +25,9 @@ pub enum Family {
     G,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Small, plain data: `Copy` so a group of matrices can hold one layout each in
+/// an array built without a per-element constructor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QuantLayout {
     pub family: Family,
     pub bits: usize,

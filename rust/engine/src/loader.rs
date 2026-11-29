@@ -131,6 +131,21 @@ fn format_names(names: &[String]) -> String {
 #[derive(Clone, Copy, Debug)]
 pub struct LoadOptions {
     pub build_quant_cache: bool,
+    /// Keep an int8 `q8` copy in heap.
+    ///
+    /// Off (the default) means the decode kernel reads the on-disk block layout
+    /// in place: the same int8 blocks, the same block scales widened by an exact
+    /// f16 to f32 conversion, folded in the same order, so results are
+    /// bit-identical and the model costs its file size instead of twice that.
+    /// `kernels::quant`'s `ondisk_f16_scales_match_the_f32_cache` pins the
+    /// equivalence of the two scale paths.
+    ///
+    /// On is for callers whose kernels index a resident int8 cache: the CUDA
+    /// backend, and anything that wants the batched prefill GEMM for `q8`. With
+    /// the copy gone, prefill on a `q8` model falls back from the int8 GEMM to
+    /// the dense GEMM, measured at 2.7x slower prompt processing on
+    /// LFM3-1.7B.q8 (110 to 40 tok/s) with identical logits.
+    pub cache_q8: bool,
     pub cache_type: KvDtype,
 }
 
@@ -138,6 +153,7 @@ impl Default for LoadOptions {
     fn default() -> Self {
         Self {
             build_quant_cache: true,
+            cache_q8: false,
             cache_type: KvDtype::F32,
         }
     }
@@ -2568,9 +2584,10 @@ pub(crate) fn load_mat(
 }
 
 /// Go's `quantCacheWantedForLoad`: every quantized dtype except the packed
-/// 4-bit families, which the packed kernels read directly.
+/// 4-bit families, which the packed kernels read directly, and `q8` unless the
+/// caller asked for the resident copy (see [`LoadOptions::cache_q8`]).
 fn quant_cache_wanted(dtype: DType, opts: &LoadOptions) -> bool {
-    opts.build_quant_cache && !is_packed4_dtype(dtype)
+    opts.build_quant_cache && !is_packed4_dtype(dtype) && (dtype != DType::Q8 || opts.cache_q8)
 }
 
 /// Go's `packed4x8WantedForLoad`, including its AVX2 host check and the
@@ -2713,14 +2730,18 @@ fn instance_rope(cfg: &ModelConfig) -> (Vec<f64>, f32, Option<Vec<f64>>, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mantle_gemm::quant::{BuiltPacked4x8, BuiltQuantCache};
-    use serde_json::{Map, Value, json};
     use std::path::PathBuf;
+
+    #[cfg(feature = "full-parity")]
+    use mantle_gemm::quant::{BuiltPacked4x8, BuiltQuantCache};
+    #[cfg(feature = "full-parity")]
+    use serde_json::{Map, Value, json};
 
     fn model_dir() -> PathBuf {
         PathBuf::from(std::env::var("MANTLE_MCF_DIR").unwrap_or_else(|_| "/work/models/mcf".into()))
     }
 
+    #[cfg(feature = "full-parity")]
     fn fixture_path() -> PathBuf {
         PathBuf::from(
             std::env::var("MANTLE_LOADER_FIXTURE")
@@ -2728,6 +2749,7 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "full-parity")]
     fn bits32(value: f32) -> String {
         format!("0x{:08x}", value.to_bits())
     }
@@ -2736,10 +2758,12 @@ mod tests {
         format!("0x{:016x}", value.to_bits())
     }
 
+    #[cfg(feature = "full-parity")]
     fn f64_bits(values: &[f64]) -> Value {
         Value::Array(values.iter().map(|&v| Value::String(bits64(v))).collect())
     }
 
+    #[cfg(feature = "full-parity")]
     fn opt_f64_bits(values: &Option<Vec<f64>>) -> Value {
         match values {
             Some(values) => f64_bits(values),
@@ -2747,6 +2771,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "full-parity")]
     fn cache_kind(dtype: KvDtype) -> &'static str {
         match dtype {
             KvDtype::F32 => "f32",
@@ -2755,6 +2780,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "full-parity")]
     fn weight_ref(field: &str, weight: &Weight) -> Value {
         json!({
             "field": field,
@@ -2766,6 +2792,7 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "full-parity")]
     fn vec_ref(field: &str, vector: &LoadedVec) -> Value {
         json!({
             "field": field,
@@ -2777,8 +2804,10 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "full-parity")]
     struct Fnv(u64);
 
+    #[cfg(feature = "full-parity")]
     impl Fnv {
         fn new() -> Self {
             Self(14695981039346656037)
@@ -2808,6 +2837,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "full-parity")]
     fn quant_cache_fnv(cache: &BuiltQuantCache) -> String {
         let mut hash = Fnv::new();
         hash.u64(cache.blocks_per_row as u64);
@@ -2820,6 +2850,7 @@ mod tests {
         hash.sum()
     }
 
+    #[cfg(feature = "full-parity")]
     fn packed4_fnv(packed: &BuiltPacked4x8) -> String {
         let mut hash = Fnv::new();
         hash.u64(packed.groups as u64);
@@ -2828,6 +2859,7 @@ mod tests {
         hash.sum()
     }
 
+    #[cfg(feature = "full-parity")]
     fn layer_checksums(index: usize, layer: &Layer) -> Vec<Value> {
         let items: [(&str, Option<&Weight>); 8] = [
             ("attn_gate", layer.attn_gate.as_ref()),
@@ -2884,6 +2916,7 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "full-parity")]
     fn layer_manifest(layer: &Layer, cache_type: KvDtype) -> Value {
         let mut tensors = vec![vec_ref(
             &format!("layers.{}.attn_norm", layer.index),
@@ -2999,6 +3032,7 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "full-parity")]
     fn manifest(file: &str, instance: &Instance) -> Value {
         let layers = instance
             .layers
@@ -3055,11 +3089,63 @@ mod tests {
     fn load(file: &str) -> Option<Instance> {
         let path = model_dir().join(file);
         if !path.exists() {
+            eprintln!("skip: {} not present", path.display());
             return None;
         }
         Some(load_model(&path, 0, &LoadOptions::default()).expect("load model"))
     }
 
+    /// A q8 model must not carry a second private copy of its weights: the
+    /// decode kernel reads the on-disk blocks unless the caller asks for the
+    /// resident one.
+    #[test]
+    #[cfg(feature = "full-parity")]
+    fn q8_weights_stay_in_the_mapping() {
+        let path = model_dir().join("LFM3-1.7B.q8.mcf");
+        if !path.exists() {
+            eprintln!("skip: {} not present", path.display());
+            return;
+        }
+        let on_disk = load_model(&path, 0, &LoadOptions::default()).expect("load on disk");
+        let mut raw = 0usize;
+        let mut cached = 0usize;
+        for layer in &on_disk.layers {
+            for weight in [&layer.ffn_gate, &layer.ffn_up, &layer.ffn_down] {
+                if matches!(weight.mat().dtype, DType::Q8) {
+                    match weight {
+                        Weight::QuantRaw { .. } => raw += 1,
+                        Weight::Quant { .. } => cached += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(
+            raw > 0,
+            "a q8 fixture should load at least one raw q8 weight"
+        );
+        assert_eq!(cached, 0, "q8 must not build the resident int8 cache");
+
+        let options = LoadOptions {
+            cache_q8: true,
+            ..LoadOptions::default()
+        };
+        let resident = load_model(&path, 0, &options).expect("load resident");
+        let mut resident_cached = 0usize;
+        for layer in &resident.layers {
+            for weight in [&layer.ffn_gate, &layer.ffn_up, &layer.ffn_down] {
+                if weight.quant_cache().is_some() {
+                    resident_cached += 1;
+                }
+            }
+        }
+        assert_eq!(
+            resident_cached, raw,
+            "the opt-in must cache every q8 weight"
+        );
+    }
+
+    #[cfg(feature = "full-parity")]
     fn first_difference(left: &Value, right: &Value, path: &str) -> Option<String> {
         match (left, right) {
             (Value::Object(a), Value::Object(b)) => {
@@ -3105,6 +3191,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "full-parity")]
     fn dense_loader_matches_go_fixture() {
         let path = fixture_path();
         if !path.exists() {
@@ -3173,6 +3260,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "full-parity")]
     fn minicpm5_k4m_builds_int8_cache_for_k6_and_repack_for_k4() {
         let Some(instance) = load("MiniCPM5-2B.k4m.mcf") else {
             return;

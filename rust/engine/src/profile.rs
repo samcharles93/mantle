@@ -37,9 +37,17 @@ pub enum Phase {
     OutputNorm,
     LmHead,
     LogitsClone,
+    /// Marker, not a duration: how often the split attention path ran.
+    AttnSplit,
+    /// Marker, not a duration: how often attention fell back to one thread.
+    AttnSerial,
+    /// Marker: matvecs dispatched on their own.
+    Matvec,
+    /// Marker: matvecs issued through a fused group dispatch.
+    MatvecGroup,
 }
 
-const PHASES: usize = 20;
+const PHASES: usize = 24;
 
 const NAMES: [&str; PHASES] = [
     "token (whole step)",
@@ -62,6 +70,10 @@ const NAMES: [&str; PHASES] = [
     "  output norm",
     "  lm_head matvec",
     "  logits clone",
+    "    attn split (count)",
+    "    attn serial (count)",
+    "    matvec calls (count)",
+    "    matvec groups (count)",
 ];
 
 static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -85,9 +97,26 @@ impl Drop for Guard {
     }
 }
 
+/// Count a phase without timing it, for paths whose frequency matters more
+/// than their duration.
+#[inline]
+pub fn mark(phase: Phase) {
+    if enabled() {
+        CALLS[phase as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[inline]
 pub fn scope(phase: Phase) -> Option<Guard> {
     enabled().then(|| Guard(phase as usize, Instant::now()))
+}
+
+/// Zero every counter, so a run can measure only the tokens it cares about.
+pub fn reset() {
+    for i in 0..PHASES {
+        NANOS[i].store(0, Ordering::Relaxed);
+        CALLS[i].store(0, Ordering::Relaxed);
+    }
 }
 
 /// Print the accumulated table, per token where a token count is given.
@@ -103,10 +132,10 @@ pub fn dump(tokens: u64) {
     );
     for (i, name) in NAMES.iter().enumerate() {
         let nanos = NANOS[i].load(Ordering::Relaxed) as f64;
-        if nanos == 0.0 {
+        let calls = CALLS[i].load(Ordering::Relaxed) as f64;
+        if nanos == 0.0 && calls == 0.0 {
             continue;
         }
-        let calls = CALLS[i].load(Ordering::Relaxed) as f64;
         println!(
             "{:<24} {:>10.2} {:>10.3} {:>9.1} {:>7.1}%",
             name,

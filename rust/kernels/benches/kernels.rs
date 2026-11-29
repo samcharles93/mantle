@@ -160,12 +160,26 @@ fn main() {
                 let one = time_best(n, || {
                     black_box(&mut dst);
                     black_box(&q);
-                    quant::matvec_cached(&mut dst, &q, &ws, c.blocks_per_row, &qx, c.cols)
+                    quant::matvec_cached(
+                        &mut dst,
+                        &q,
+                        quant::WScales::F32(&ws),
+                        c.blocks_per_row,
+                        &qx,
+                        c.cols,
+                    )
                 });
                 let par = time_best(npar, || {
                     black_box(&mut dst);
                     black_box(&q);
-                    parallel::quant_matvec(&mut dst, &q, &ws, c.blocks_per_row, &qx, c.cols)
+                    parallel::quant_matvec(
+                        &mut dst,
+                        &q,
+                        quant::WScales::F32(&ws),
+                        c.blocks_per_row,
+                        &qx,
+                        c.cols,
+                    )
                 });
                 (one, par)
             }

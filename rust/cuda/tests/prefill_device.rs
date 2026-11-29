@@ -20,6 +20,10 @@
 //! Without a CUDA device, a container or the fixtures the test prints why it
 //! skipped.
 
+// Model-loading parity: seconds to minutes per model and gigabytes of RSS.
+// Run with `--features full-parity`.
+#![cfg(feature = "full-parity")]
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,6 +34,11 @@ use mantle_cuda::{Cuda, DeviceError, DeviceModel, DeviceOptions, Int8Decode};
 
 const MODEL_DIR: &str = "/work/models/mcf";
 const GREEDY: usize = 16;
+/// Bound on max |logit delta| / max |logit| between the tiled prefill attention
+/// and the per-row fallbacks. Measured 5.8e-5 (max |delta| 1.47e-3 against max
+/// |logit| 25.3, 127975 of 151936 logits differing in bits) on the ring prompt,
+/// LFM3-1.7B.q8, RTX 3050 Laptop, release.
+const MAX_FALLBACK_REL_DELTA: f32 = 1e-3;
 
 fn fixture_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -364,8 +373,9 @@ fn lfm3_k4_prefill_matches_go_cuda() {
 
 /// The per-row attention fallbacks (`BatchRows` and `PerRow`) are the
 /// reference's answer when the tiled kernel is unavailable. No fixture covers
-/// them, so they are held to the tiled result: the same greedy tokens and
-/// logits within the f32 reassociation the two kernels differ by.
+/// them, so they are held to the tiled result: the same argmax and logits
+/// within [`MAX_FALLBACK_REL_DELTA`], the f32 reassociation the two kernels
+/// differ by.
 #[test]
 fn untiled_attention_fallbacks_agree_with_tiled() {
     let _guard = GPU_LOCK.lock().unwrap_or_else(|error| error.into_inner());
@@ -389,14 +399,19 @@ fn untiled_attention_fallbacks_agree_with_tiled() {
     model.force_untiled_prefill_attention(false);
     let (count, _) = bit_mismatches(&tiled, &untiled);
     let diff = max_abs_diff(&tiled, &untiled);
+    let scale = untiled.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let rel = diff / scale;
     eprintln!(
-        "ring prompt, tiled vs per-row fallbacks: {count} bit mismatches, max |diff| {diff:.6e}, \
-         argmax {} vs {}",
+        "ring prompt, tiled vs per-row fallbacks: {count} bit mismatches, max |diff| {diff:.3e} \
+         ({rel:.3e} of max |logit|), argmax {} vs {}",
         argmax(&tiled),
         argmax(&untiled)
     );
     assert_eq!(argmax(&tiled), argmax(&untiled));
-    assert!(diff < 1e-2, "fallback attention drifted by {diff}");
+    assert!(
+        rel <= MAX_FALLBACK_REL_DELTA,
+        "fallback attention drifted by {rel:.3e} of max |logit|, bound {MAX_FALLBACK_REL_DELTA}"
+    );
 }
 
 #[test]

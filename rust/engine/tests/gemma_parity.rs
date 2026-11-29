@@ -19,6 +19,10 @@
 //! The tests skip when the fixtures or models are absent, like the other
 //! fixture-driven suites in this workspace.
 
+// Model-loading parity: seconds to minutes per model and gigabytes of RSS.
+// Run with `--features full-parity`.
+#![cfg(feature = "full-parity")]
+
 use std::path::{Path, PathBuf};
 
 use mantle_engine::forward::Model;
@@ -54,6 +58,7 @@ fn model_dir() -> PathBuf {
 fn load_instance(name: &str) -> Option<Instance> {
     let path = model_dir().join(format!("{name}.mcf"));
     if !path.exists() {
+        eprintln!("skip {name}: {} not present", path.display());
         return None;
     }
     Some(load_model(&path, 0, &LoadOptions::default()).expect("load model"))
@@ -125,6 +130,10 @@ impl Fixture {
     fn load(dir: &Path) -> Option<Self> {
         let meta_path = dir.join("meta.json");
         if !meta_path.exists() {
+            eprintln!(
+                "skip: {} absent; generate with tools/gemma-fixtures in the Go reference",
+                meta_path.display()
+            );
             return None;
         }
         let meta: Meta =

@@ -35,14 +35,44 @@ completion criteria.
 
 ## Verification gates for the cutover itself
 
-1. `cargo test --release` at the workspace root, and in `rust/cuda` with CUDA
-   present and absent.
-2. Text parity sweep: every model in `/work/models/mcf` that the Go binary runs on
+Tests run in two tiers, selected by a feature rather than by `#[ignore]`, so the
+tier a file belongs to is visible in the source and a skip cannot be mistaken for
+a pass.
+
+| Tier | Command | Contents |
+| --- | --- | --- |
+| default | `cargo test` | unit, kernel and format tests, one end-to-end model (Qwen3-0.6B.k4) and the weight-residency check. 451 tests, 28 s wall measured in a debug build. |
+| parity | `cargo test --features full-parity` | every model-loading parity test: engine `forward`, `lfm`, `gemma`, `qwen35_granite`, `falcon`, `dspark`, `prefill`, plus `inspect_parity`. 491 tests, 11 min wall measured in release; `inspect_parity` alone is 6 min of it. |
+| cuda default | `cargo test --manifest-path cuda/Cargo.toml` | the 58 kernel fixture tests, under a second. Needs `nvcc` and `LIBRARY_PATH=/usr/local/cuda-13.2/lib64` here. |
+| cuda parity | `cargo test --manifest-path cuda/Cargo.toml --features full-parity` | the kernel fixtures plus 13 device tests (device decode, LFM3 device, prefill device, int8 fast). 26 s measured, and it needs the model corpus and a GPU. |
+
+`rust/cuda` is excluded from the workspace, so its tier is a second manifest
+rather than a second feature.
+
+The cutover gates:
+
+1. `cargo test -j 4` at the workspace root: green, under 60 s (28 s here).
+2. `cargo test -j 4 --release --features full-parity` at the workspace root, and
+   the `cuda` manifest at both tiers, with CUDA present and absent.
+3. Text parity sweep: every model in `/work/models/mcf` that the Go binary runs on
    CPU and CUDA produces identical text from Rust.
-3. `cargo clippy --release --all-targets -- -D warnings` and `cargo fmt --check` in
-   every crate.
-4. Bench table per model against Go on CPU and CUDA, generation and prompt TPS.
-5. No fixture is skipped silently; every skip names its reason.
+4. `cargo clippy --release --all-targets -- -D warnings` and `cargo fmt --check` in
+   every crate, in both tiers.
+5. Bench table per model against Go on CPU and CUDA, generation and prompt TPS.
+6. No fixture is skipped silently; every skip prints the path that is missing and
+   the generator that writes it (`-- --nocapture` shows them on a passing run).
+7. `rust/testdata/greedy_qwen3-0.6b-k4.json` matches, which is what proves the
+   forward pass still produces the numbers it produced before.
+
+### Numeric contracts
+
+Bit-exactness against Go is a porting tool, not a requirement (ADR-010). A change
+that keeps the arithmetic keeps every bit, and gate 7 catches it when it does not.
+A change that intentionally alters float order, such as the fast int8 decode or the
+untiled attention fallbacks, is gated on a measured bound instead: `max |logit
+delta| / max |logit|` is a named constant in the test, the measurement that set it
+is in the constant's doc comment, and greedy agreement is printed for information.
+`Int8Decode::Fast` is the worked example: 4.3% measured against an 8% bound.
 
 ## Cutover mechanics
 

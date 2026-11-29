@@ -146,6 +146,33 @@ pub fn fast_tanh(x: f32) -> f32 {
 /// `q`, KV cache, scale array or `attn_out` panics through slice bounds (Go
 /// panics through slice bounds too).
 pub fn run_attn_heads(ctx: &mut AttnContext<'_, '_>, scores_buf: &mut [f32], rs: usize, re: usize) {
+    run_attn_heads_with_base(ctx, scores_buf, rs, re, 0);
+}
+
+/// [`run_attn_heads`] for a caller that owns one slice of the heads, so several
+/// threads can each run their own heads over a shared cache.
+///
+/// `head_base` is the absolute index of head 0 of `ctx.q`, `ctx.attn_out` and
+/// `scores_buf`; the KV-head mapping has to use the absolute index, or a slice
+/// that starts anywhere but head 0 reads another head's cache rows. Each head
+/// keeps its own dot products and softmax in the same order, so a head's result
+/// is bit-identical to the unsliced call.
+pub fn run_attn_heads_slice(
+    ctx: &mut AttnContext<'_, '_>,
+    scores_buf: &mut [f32],
+    head_base: usize,
+    heads: usize,
+) {
+    run_attn_heads_with_base(ctx, scores_buf, 0, heads, head_base);
+}
+
+fn run_attn_heads_with_base(
+    ctx: &mut AttnContext<'_, '_>,
+    scores_buf: &mut [f32],
+    rs: usize,
+    re: usize,
+    head_base: usize,
+) {
     if rs >= re {
         return;
     }
@@ -158,7 +185,7 @@ pub fn run_attn_heads(ctx: &mut AttnContext<'_, '_>, scores_buf: &mut [f32], rs:
 
     let per_pass = (scores_buf.len() / win_len).min(simd::MAX_GROUP);
     let (kv_heads, n_head) = (ctx.kv_heads, ctx.n_head);
-    let kv_head_of = |h: usize| h * kv_heads / n_head;
+    let kv_head_of = |h: usize| (head_base + h) * kv_heads / n_head;
     let mut h = rs;
     while h < re {
         let kv_head = kv_head_of(h);

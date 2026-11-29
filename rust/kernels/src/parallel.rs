@@ -8,7 +8,7 @@
 //! `rayon` is used for its persistent pool: decode issues thousands of matvecs
 //! per second, so spawning scoped threads per call would dominate the runtime.
 
-use crate::quant::{BLOCK, QuantVec};
+use crate::quant::{BLOCK, QuantVec, WScales};
 use crate::{bf16, cpu, quant};
 use rayon::prelude::*;
 use std::sync::Once;
@@ -69,11 +69,38 @@ pub fn bf16_matvec(dst: &mut [f32], raw: &[u16], stride: usize, cols: usize, x: 
     });
 }
 
+/// F32 matvec split across the row range; each row is computed exactly as
+/// [`crate::f32::matvec`] computes it, so the split does not change results.
+pub fn f32_matvec(dst: &mut [f32], w: &[f32], stride: usize, cols: usize, x: &[f32]) {
+    let rows = dst.len();
+    if rows < 2 || rows.saturating_mul(cols) < MIN_WORK {
+        return crate::f32::matvec(dst, w, stride, cols, x);
+    }
+    assert!(stride >= cols, "stride shorter than cols");
+    assert!(
+        w.len() >= (rows - 1) * stride + cols,
+        "weight buffer too small"
+    );
+    init();
+    let per = rows.div_ceil(workers_for(rows) * 4);
+    dst.par_chunks_mut(per).enumerate().for_each(|(i, out)| {
+        let r0 = i * per;
+        let end = r0 + out.len();
+        crate::f32::matvec(
+            out,
+            &w[r0 * stride..(end - 1) * stride + cols],
+            stride,
+            cols,
+            x,
+        );
+    });
+}
+
 /// Quantized cached matvec split across the row range.
 pub fn quant_matvec(
     dst: &mut [f32],
     q: &[i8],
-    w_scales: &[f32],
+    w_scales: WScales<'_>,
     blocks_per_row: usize,
     x: &QuantVec<'_>,
     cols: usize,
@@ -94,7 +121,7 @@ pub fn quant_matvec(
     );
     assert!(
         w_scales.len() >= rows * blocks_per_row,
-        "scale cache too short"
+        "weight scales too short"
     );
 
     init();
@@ -104,11 +131,77 @@ pub fn quant_matvec(
         quant::matvec_cached(
             out,
             &q[base * BLOCK..],
-            &w_scales[base..],
+            w_scales.offset(base),
             blocks_per_row,
             x,
             cols,
         );
+    });
+}
+
+/// One pool dispatch over the row ranges of `N` dense BF16 matrices that share
+/// the activation `x`.
+///
+/// Rows are independent and each destination slice disjoint, so a chunk belongs
+/// to exactly one matrix and the split cannot change a result: every row is
+/// computed by the same kernel with the same order as
+/// [`bf16_matvec`]. Fusing saves the per-call pool handoff and keeps `x` hot.
+pub fn bf16_matvec_group<const N: usize>(
+    dst: [&mut [f32]; N],
+    raw: [&[u16]; N],
+    stride: usize,
+    cols: usize,
+    x: &[f32],
+) {
+    let total: usize = dst.iter().map(|d| d.len()).sum();
+    if N < 2 || total.saturating_mul(cols) < MIN_WORK {
+        for ((out, w), _) in dst.into_iter().zip(raw).zip(0..N) {
+            bf16::matvec(out, w, stride, cols, x);
+        }
+        return;
+    }
+    init();
+    let per = total.div_ceil(workers_for(total) * 4).max(1);
+    let mut jobs = Vec::with_capacity(total.div_ceil(per) + N);
+    for (out, w) in dst.into_iter().zip(raw) {
+        for (i, chunk) in out.chunks_mut(per).enumerate() {
+            jobs.push((w, chunk, i * per));
+        }
+    }
+    jobs.into_par_iter().for_each(|(w, out, r0)| {
+        let sub = &w[r0 * stride..(r0 + out.len() - 1) * stride + cols];
+        bf16::matvec(out, sub, stride, cols, x);
+    });
+}
+
+/// [`quant_matvec`] over `N` matrices that share one quantized activation, with
+/// one pool dispatch. Same reasoning as [`bf16_matvec_group`].
+pub fn quant_matvec_group<const N: usize>(
+    dst: [&mut [f32]; N],
+    q: [&[i8]; N],
+    w_scales: [WScales<'_>; N],
+    blocks_per_row: usize,
+    x: &QuantVec<'_>,
+    cols: usize,
+) {
+    let total: usize = dst.iter().map(|d| d.len()).sum();
+    if N < 2 || total.saturating_mul(cols) < MIN_WORK {
+        for ((out, q), s) in dst.into_iter().zip(q).zip(w_scales) {
+            quant::matvec_cached(out, q, s, blocks_per_row, x, cols);
+        }
+        return;
+    }
+    init();
+    let per = total.div_ceil(workers_for(total) * 4).max(1);
+    let mut jobs = Vec::with_capacity(total.div_ceil(per) + N);
+    for ((out, qr), sr) in dst.into_iter().zip(q).zip(w_scales) {
+        for (i, chunk) in out.chunks_mut(per).enumerate() {
+            let r0 = i * per;
+            jobs.push((&qr[r0 * cols..], sr.offset(r0 * blocks_per_row), chunk));
+        }
+    }
+    jobs.into_par_iter().for_each(|(qr, sr, out)| {
+        quant::matvec_cached(out, qr, sr, blocks_per_row, x, cols);
     });
 }
 
@@ -141,6 +234,84 @@ mod tests {
         }
     }
 
+    /// Above `MIN_WORK`, so the chunked branch runs, and the rows do not divide
+    /// the chunk size evenly, so the tail path runs too.
+    #[test]
+    fn bf16_matvec_group_matches_separate_calls() {
+        let cols = 256;
+        let (rows_a, rows_b) = (1024usize, 1024usize);
+        let raw_a = bf16_pattern(rows_a * cols);
+        let raw_b = bf16_pattern(rows_b * cols);
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32) * 0.001 - 0.5).collect();
+
+        let mut sep_a = vec![0.0f32; rows_a];
+        let mut sep_b = vec![0.0f32; rows_b];
+        bf16_matvec(&mut sep_a, &raw_a, cols, cols, &x);
+        bf16_matvec(&mut sep_b, &raw_b, cols, cols, &x);
+
+        let mut got_a = vec![0.0f32; rows_a];
+        let mut got_b = vec![0.0f32; rows_b];
+        bf16_matvec_group(
+            [&mut got_a[..], &mut got_b[..]],
+            [&raw_a, &raw_b],
+            cols,
+            cols,
+            &x,
+        );
+        for (r, (a, b)) in sep_a.iter().zip(&got_a).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "matrix a row {r}");
+        }
+        for (r, (a, b)) in sep_b.iter().zip(&got_b).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "matrix b row {r}");
+        }
+    }
+
+    #[test]
+    fn quant_matvec_group_matches_separate_calls() {
+        let bpr = 8;
+        let cols = bpr * BLOCK;
+        let (rows_a, rows_b) = (1024usize, 1024usize);
+        let mk_q = |rows: usize| -> Vec<i8> {
+            (0..rows * cols)
+                .map(|i| ((i % 255) as i32 - 127) as i8)
+                .collect()
+        };
+        let mk_s = |rows: usize| -> Vec<f32> {
+            (0..rows * bpr).map(|i| 0.001 + i as f32 * 1e-6).collect()
+        };
+        let (qa, qb, sa, sb) = (mk_q(rows_a), mk_q(rows_b), mk_s(rows_a), mk_s(rows_b));
+        let x16: Vec<i16> = (0..cols)
+            .map(|i| ((i * 37 % 65535) as i32 - 32767) as i16)
+            .collect();
+        let xs: Vec<f32> = (0..bpr).map(|i| 0.002 + i as f32 * 1e-5).collect();
+        let qx = QuantVec {
+            q16: &x16,
+            scales: &xs,
+        };
+
+        let mut sep_a = vec![0.0f32; rows_a];
+        let mut sep_b = vec![0.0f32; rows_b];
+        quant::matvec_cached(&mut sep_a, &qa, WScales::F32(&sa), bpr, &qx, cols);
+        quant::matvec_cached(&mut sep_b, &qb, WScales::F32(&sb), bpr, &qx, cols);
+
+        let mut got_a = vec![0.0f32; rows_a];
+        let mut got_b = vec![0.0f32; rows_b];
+        quant_matvec_group(
+            [&mut got_a[..], &mut got_b[..]],
+            [&qa, &qb],
+            [WScales::F32(&sa), WScales::F32(&sb)],
+            bpr,
+            &qx,
+            cols,
+        );
+        for (r, (a, b)) in sep_a.iter().zip(&got_a).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "matrix a row {r}");
+        }
+        for (r, (a, b)) in sep_b.iter().zip(&got_b).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "matrix b row {r}");
+        }
+    }
+
     #[test]
     fn parallel_quant_matches_serial() {
         let rows = 256;
@@ -160,8 +331,8 @@ mod tests {
         };
         let mut serial = vec![0.0f32; rows];
         let mut parallel = vec![0.0f32; rows];
-        quant::matvec_cached(&mut serial, &q, &ws, bpr, &qx, cols);
-        quant_matvec(&mut parallel, &q, &ws, bpr, &qx, cols);
+        quant::matvec_cached(&mut serial, &q, WScales::F32(&ws), bpr, &qx, cols);
+        quant_matvec(&mut parallel, &q, WScales::F32(&ws), bpr, &qx, cols);
         for (r, (a, b)) in serial.iter().zip(&parallel).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "row {r}");
         }

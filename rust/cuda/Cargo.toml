@@ -8,6 +8,11 @@ publish = false
 [lib]
 name = "mantle_cuda"
 
+[features]
+# Device model-loading parity against the Go CUDA path. Needs the model corpus
+# and a GPU; the default tier runs the kernel fixtures only.
+full-parity = []
+
 [dependencies]
 # The device decode path loads weights through the engine loader so residency
 # is decided from the same `Instance` the CPU forward sees.

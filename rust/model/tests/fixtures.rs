@@ -19,6 +19,20 @@ fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures")
 }
 
+/// Fixture presence, with the reason printed once when the generated set is
+/// absent.
+fn have_fixtures() -> bool {
+    let dir = fixtures_dir();
+    if dir.join("report.json").exists() {
+        return true;
+    }
+    eprintln!(
+        "skip: {} absent; generate with tools/model-fixtures in the Go reference",
+        dir.display()
+    );
+    false
+}
+
 fn read_json(path: &Path) -> Value {
     let bytes = std::fs::read(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
     serde_json::from_slice(&bytes).unwrap_or_else(|err| panic!("parse {}: {err}", path.display()))
@@ -593,6 +607,9 @@ fn check_model_fixture(fixture: &Value, file: &str) {
 
 #[test]
 fn every_model_fixture_parses_and_matches() {
+    if !have_fixtures() {
+        return;
+    }
     let dir = fixtures_dir();
     let mut checked = 0usize;
     let entries = std::fs::read_dir(&dir).expect("read fixtures");
@@ -616,6 +633,9 @@ fn every_model_fixture_parses_and_matches() {
 
 #[test]
 fn report_lists_invalid_magic_and_valid_models() {
+    if !have_fixtures() {
+        return;
+    }
     let report = read_json(&fixtures_dir().join("report.json"));
     let entries = report["entries"].as_array().expect("entries");
     assert_eq!(entries.len(), 34, "corpus size");
@@ -651,6 +671,9 @@ fn report_lists_invalid_magic_and_valid_models() {
 
 #[test]
 fn synthetic_all_fields_configs_match() {
+    if !have_fixtures() {
+        return;
+    }
     let root = read_json(&fixtures_dir().join("synthetic_configs.json"));
     let cases = root["cases"].as_array().expect("cases");
     assert_eq!(cases.len(), 2, "synthetic config case count");
@@ -665,6 +688,9 @@ fn synthetic_all_fields_configs_match() {
 
 #[test]
 fn synthetic_specs_match() {
+    if !have_fixtures() {
+        return;
+    }
     let root = read_json(&fixtures_dir().join("synthetic_specs.json"));
     let cases = root["cases"].as_array().expect("cases");
     assert_eq!(cases.len(), 8, "synthetic spec case count");
@@ -681,6 +707,9 @@ fn synthetic_specs_match() {
 
 #[test]
 fn synthetic_scaling_modes_match() {
+    if !have_fixtures() {
+        return;
+    }
     let root = read_json(&fixtures_dir().join("synthetic_rope.json"));
     let cases = root["cases"].as_array().expect("cases");
     assert_eq!(cases.len(), 9, "synthetic case count");

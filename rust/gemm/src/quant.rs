@@ -767,6 +767,82 @@ pub fn matvec_packed4_serial(dst: &mut [f32], w: &QuantMat<'_>, x: &[f32]) -> Re
     matvec_packed4_impl(dst, w, x, true)
 }
 
+/// [`matvec_packed4`] over `N` matrices that share the activation `x`, with one
+/// activation quantisation and one pool dispatch.
+///
+/// The matrices must share `cols` and layout. Each destination slice is split
+/// into row chunks before the dispatch, so a chunk belongs to exactly one matrix
+/// and rayon gets disjoint `&mut` slices: every row is computed by the same
+/// kernel with the same order as [`matvec_packed4`], and chunk starts stay on
+/// 8-row boundaries because `per` is a multiple of 8.
+pub fn matvec_packed4_group<const N: usize>(
+    dst: [&mut [f32]; N],
+    w: [&QuantMat<'_>; N],
+    x: &[f32],
+) -> Result<(), String> {
+    if N < 2 {
+        for (out, m) in dst.into_iter().zip(w) {
+            matvec_packed4(out, m, x)?;
+        }
+        return Ok(());
+    }
+    let cols = w[0].cols;
+    for (out, m) in dst.iter().zip(&w) {
+        if !is_packed4_dtype(m.dtype) || out.len() < m.rows || x.len() < m.cols {
+            return Err("invalid packed-4 matvec shape or dtype".into());
+        }
+    }
+    // One activation table only serves matrices of one shape and codec; a mixed
+    // group (k4 beside gq4, say) is valid and runs one matrix at a time.
+    let uniform = w.iter().all(|m| m.cols == cols && m.dtype == w[0].dtype);
+    #[cfg(target_arch = "x86_64")]
+    if uniform && cpu::features().avx2 && cols.is_multiple_of(BLOCK) {
+        let mut layouts: [Option<QuantLayout>; N] = [None; N];
+        for (slot, m) in layouts.iter_mut().zip(&w) {
+            *slot = Some(quant_layout(m.rows, m.cols, m.dtype, m.raw.len())?);
+        }
+        let layouts: [QuantLayout; N] = layouts.map(|l| l.expect("filled above"));
+        let blocks = layouts[0].blocks_per_row;
+        let packed: [QuantMat<'_>; N] = std::array::from_fn(|i| QuantMat {
+            cache: None,
+            ..*w[i]
+        });
+        let tables = ActivationTables::build(x, 1, blocks, Needs::for_weight(&packed[0]), false);
+        let total: usize = dst.iter().map(|d| d.len()).sum();
+        if total.saturating_mul(cols) < parallel::MIN_WORK {
+            for ((out, m), layout) in dst.into_iter().zip(packed).zip(&layouts) {
+                // SAFETY: AVX2 detected, payload and vector bounds validated above.
+                unsafe {
+                    packed_avx2_range(out, out.len(), &m, &tables, 1, 0, out.len(), layout);
+                }
+            }
+            return Ok(());
+        }
+        parallel::init();
+        let threads = rayon::current_num_threads().max(1);
+        let per = total.div_ceil(threads * 4).max(8).next_multiple_of(8);
+        let mut jobs = Vec::with_capacity(total.div_ceil(per) + N);
+        for ((out, m), layout) in dst.into_iter().zip(packed).zip(&layouts) {
+            for (i, chunk) in out.chunks_mut(per).enumerate() {
+                let r0 = i * per;
+                jobs.push((m, layout, chunk, r0));
+            }
+        }
+        jobs.into_par_iter().for_each(|(m, layout, out, r0)| {
+            // SAFETY: AVX2 detected; each chunk is a disjoint row range of its
+            // own matrix, and the payload bounds were validated above.
+            unsafe {
+                packed_avx2_range(out, out.len(), &m, &tables, 1, r0, r0 + out.len(), layout);
+            }
+        });
+        return Ok(());
+    }
+    for (out, m) in dst.into_iter().zip(w) {
+        matvec_packed4(out, m, x)?;
+    }
+    Ok(())
+}
+
 fn matvec_packed4_impl(
     dst: &mut [f32],
     w: &QuantMat<'_>,
@@ -2527,6 +2603,62 @@ mod avx2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two matrices over one activation, above `MIN_WORK`, with row counts that
+    /// do not divide the chunk size evenly: the grouped dispatch must reproduce
+    /// the separate calls bit for bit.
+    #[test]
+    fn packed4_group_matches_separate_calls() {
+        let cols = 512usize;
+        let (rows_a, rows_b) = (2048usize, 1024usize);
+        let mk = |rows: usize| -> Vec<u8> {
+            let size = mcf::quant_payload_size(&[rows as u64, cols as u64], DType::K4)
+                .expect("size") as usize;
+            let mut raw = vec![0u8; size];
+            let layout = quant_layout(rows, cols, DType::K4, size).expect("layout");
+            for c in 0..layout.scale_count {
+                let off = layout.scale_off + c * 2;
+                raw[off..off + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+            }
+            for (i, byte) in raw[layout.data_off..].iter_mut().enumerate() {
+                *byte = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes()[3]
+            }
+            raw
+        };
+        let (raw_a, raw_b) = (mk(rows_a), mk(rows_b));
+        let wa = QuantMat {
+            rows: rows_a,
+            cols,
+            dtype: DType::K4,
+            raw: &raw_a,
+            cache: None,
+            packed4x8: None,
+        };
+        let wb = QuantMat {
+            rows: rows_b,
+            cols,
+            dtype: DType::K4,
+            raw: &raw_b,
+            cache: None,
+            packed4x8: None,
+        };
+        let x: Vec<f32> = (0..cols).map(|i| ((i % 37) as f32 - 18.0) * 0.01).collect();
+
+        let mut sep_a = vec![0.0f32; rows_a];
+        let mut sep_b = vec![0.0f32; rows_b];
+        matvec_packed4(&mut sep_a, &wa, &x).expect("a");
+        matvec_packed4(&mut sep_b, &wb, &x).expect("b");
+
+        let mut got_a = vec![0.0f32; rows_a];
+        let mut got_b = vec![0.0f32; rows_b];
+        matvec_packed4_group([&mut got_a[..], &mut got_b[..]], [&wa, &wb], &x).expect("group");
+        for (r, (a, b)) in sep_a.iter().zip(&got_a).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "matrix a row {r}");
+        }
+        for (r, (a, b)) in sep_b.iter().zip(&got_b).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "matrix b row {r}");
+        }
+    }
 
     #[test]
     fn packed4_partial_block_and_embedding_lookup() {

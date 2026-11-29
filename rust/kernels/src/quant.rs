@@ -35,13 +35,108 @@ pub struct QuantVec<'a> {
 ///
 /// Panics when the shapes do not describe whole blocks, when a scratch buffer is
 /// exceeded, or when an input slice is too short.
+/// IEEE binary16 bits to `f32`, exact for every pattern.
+///
+/// The canonical implementation is `mcf::fp16_to_f32`; this copy keeps the
+/// format crate out of the kernel crate's runtime dependencies, and the test
+/// below proves the two agree on all 65536 patterns.
+pub fn fp16_to_f32(bits: u16) -> f32 {
+    let bits32 = bits as u32;
+    let sign = (bits32 >> 15) & 1;
+    let exp = (bits32 >> 10) & 0x1F;
+    let frac = bits32 & 0x3FF;
+
+    let out = match exp {
+        0 => {
+            if frac == 0 {
+                sign << 31
+            } else {
+                let mut frac = frac;
+                let mut e = 127 - 15 + 1;
+                while frac & 0x400 == 0 {
+                    frac <<= 1;
+                    e -= 1;
+                }
+                let frac = frac & 0x3FF;
+                (sign << 31) | (e << 23) | (frac << 13)
+            }
+        }
+        0x1F => (sign << 31) | 0x7F80_0000 | (frac << 13),
+        _ => {
+            let e = exp + (127 - 15);
+            (sign << 31) | (e << 23) | (frac << 13)
+        }
+    };
+    f32::from_bits(out)
+}
+
+/// Where the per-block weight scales come from.
+///
+/// A cached layout holds them widened to f32 at load; an on-disk Q payload
+/// holds them as f16 next to the int8 blocks, which is the same value after
+/// `fp16_to_f32` and so the same product in the fold.
+#[derive(Clone, Copy, Debug)]
+pub enum WScales<'a> {
+    F32(&'a [f32]),
+    F16(&'a [u16]),
+}
+
+impl<'a> WScales<'a> {
+    /// The same source starting `n` scales later, for a row-chunked caller.
+    #[inline]
+    pub fn offset(&self, n: usize) -> WScales<'a> {
+        match *self {
+            WScales::F32(s) => WScales::F32(&s[n.min(s.len())..]),
+            WScales::F16(s) => WScales::F16(&s[n.min(s.len())..]),
+        }
+    }
+
+    /// How many per-block scales the source holds.
+    pub fn len(&self) -> usize {
+        match *self {
+            WScales::F32(s) => s.len(),
+            WScales::F16(s) => s.len(),
+        }
+    }
+
+    /// True when the source holds no scales.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Panics when the shapes do not describe whole blocks, when a scratch buffer is
+/// exceeded, or when an input slice is too short.
 pub fn matvec_cached(
     dst: &mut [f32],
     q: &[i8],
-    w_scales: &[f32],
+    w_scales: WScales<'_>,
     blocks_per_row: usize,
     x: &QuantVec<'_>,
     cols: usize,
+) {
+    let need = dst.len() * blocks_per_row;
+    match w_scales {
+        WScales::F32(s) => {
+            assert!(s.len() >= need, "scale cache too short");
+            matvec_with(dst, q, blocks_per_row, x, cols, |i| s[i]);
+        }
+        WScales::F16(s) => {
+            assert!(s.len() >= need, "scale payload too short");
+            matvec_with(dst, q, blocks_per_row, x, cols, |i| fp16_to_f32(s[i]));
+        }
+    }
+}
+
+/// The one kernel body behind every scale source, so the layouts cannot drift.
+#[inline(always)]
+fn matvec_with<F: Fn(usize) -> f32>(
+    dst: &mut [f32],
+    q: &[i8],
+    blocks_per_row: usize,
+    x: &QuantVec<'_>,
+    cols: usize,
+    w_scale: F,
 ) {
     assert!(blocks_per_row > 0, "blocks_per_row must be positive");
     assert_eq!(
@@ -55,7 +150,6 @@ pub fn matvec_cached(
         q.len() >= rows * row_blocks * BLOCK,
         "quant cache too short"
     );
-    assert!(w_scales.len() >= rows * row_blocks, "scale cache too short");
     assert!(
         x.q16.len() >= row_blocks * BLOCK && x.scales.len() >= row_blocks,
         "quantized activation too short"
@@ -65,7 +159,6 @@ pub fn matvec_cached(
     for (r, out) in dst.iter_mut().enumerate() {
         let base = r * row_blocks;
         let q_row = &q[base * BLOCK..(base + row_blocks) * BLOCK];
-        let s_row = &w_scales[base..base + row_blocks];
 
         // Rows wider than the fused limit are processed in chunks. Chunking
         // keeps the block order, so the float combine stays bit-identical.
@@ -77,7 +170,7 @@ pub fn matvec_cached(
             let x_chunk = &x.q16[start * BLOCK..(start + n) * BLOCK];
             dot_blocks(q_chunk, x_chunk, &mut dots[..n]);
             for b in 0..n {
-                sum += dots[b] as f32 * (s_row[start + b] * x.scales[start + b]);
+                sum += dots[b] as f32 * (w_scale(base + start + b) * x.scales[start + b]);
             }
             start += n;
         }
@@ -297,6 +390,54 @@ mod tests {
             .collect()
     }
 
+    /// The local decoder must agree with the format crate on every pattern, or
+    /// the on-disk scale path and the cached path could disagree on a rounding.
+    #[test]
+    fn fp16_matches_the_format_crate() {
+        for bits in 0..=u16::MAX {
+            assert_eq!(
+                super::fp16_to_f32(bits).to_bits(),
+                mcf::fp16_to_f32(bits).to_bits(),
+                "pattern {bits:#06x}"
+            );
+        }
+    }
+
+    /// Same int8 blocks, scales read as f16 on disk against scales widened to
+    /// f32: the fold must land on the same bits.
+    #[test]
+    fn ondisk_f16_scales_match_the_f32_cache() {
+        let rows = 5;
+        let bpr = 3;
+        let cols = bpr * BLOCK;
+        let q: Vec<i8> = (0..rows * cols)
+            .map(|i| ((i % 255) as i32 - 127) as i8)
+            .collect();
+        // Exactly representable halves, the only values a disk scale can be.
+        let half: Vec<f32> = (0..rows * bpr)
+            .map(|i| [0.5f32, 0.25, 1.0, -0.75, 0.125][i % 5])
+            .collect();
+        let f16_scales: Vec<u16> = half.iter().map(|&v| mcf::float32_to_fp16(v)).collect();
+        let widened: Vec<f32> = f16_scales.iter().map(|&b| mcf::fp16_to_f32(b)).collect();
+
+        let x16: Vec<i16> = (0..cols)
+            .map(|i| ((i * 37 % 65535) as i32 - 32767) as i16)
+            .collect();
+        let xs: Vec<f32> = (0..bpr).map(|i| 0.002 + i as f32 * 1e-5).collect();
+        let qx = QuantVec {
+            q16: &x16,
+            scales: &xs,
+        };
+
+        let mut cached = vec![0.0f32; rows];
+        let mut ondisk = vec![0.0f32; rows];
+        matvec_cached(&mut cached, &q, WScales::F32(&widened), bpr, &qx, cols);
+        matvec_cached(&mut ondisk, &q, WScales::F16(&f16_scales), bpr, &qx, cols);
+        for r in 0..rows {
+            assert_eq!(cached[r].to_bits(), ondisk[r].to_bits(), "row {r}");
+        }
+    }
+
     #[test]
     fn block_dots_match_scalar_reference() {
         let blocks = 7;
@@ -351,7 +492,7 @@ mod tests {
             scales: &x_scales,
         };
         let mut dst = vec![0.0f32; rows];
-        matvec_cached(&mut dst, &q, &w_scales, bpr, &x, cols);
+        matvec_cached(&mut dst, &q, WScales::F32(&w_scales), bpr, &x, cols);
 
         for r in 0..rows {
             let mut want = 0.0f32;
@@ -381,7 +522,7 @@ mod tests {
             scales: &x_scales,
         };
         let mut dst = vec![0.0f32; rows];
-        matvec_cached(&mut dst, &q, &w_scales, bpr, &x, cols);
+        matvec_cached(&mut dst, &q, WScales::F32(&w_scales), bpr, &x, cols);
 
         let mut want = 0.0f32;
         for b in 0..bpr {
@@ -406,6 +547,6 @@ mod tests {
             scales: &xs,
         };
         let mut dst = vec![0.0f32; 1];
-        matvec_cached(&mut dst, &q, &s, 1, &x, 31);
+        matvec_cached(&mut dst, &q, WScales::F32(&s), 1, &x, 31);
     }
 }

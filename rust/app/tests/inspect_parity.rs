@@ -5,6 +5,10 @@
 //! `/work/apps/mantle-go/bin/mantle`) or a model in `MANTLE_MCF_DIR` (default
 //! `/work/models/mcf`) is absent.
 
+// Model-loading parity: seconds to minutes per model and gigabytes of RSS.
+// Run with `--features full-parity`.
+#![cfg(feature = "full-parity")]
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 

@@ -547,6 +547,9 @@ impl DeviceModel {
         }
         let load_options = LoadOptions {
             build_quant_cache: true,
+            // The device kernels index a resident int8 cache, so q8 keeps its
+            // copy here; the CPU runtime reads the on-disk blocks instead.
+            cache_q8: true,
             cache_type: KvDtype::F16,
         };
         let instance = loader::load_model(path, options.max_context, &load_options)?;

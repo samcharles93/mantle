@@ -234,6 +234,7 @@ dependencies = [
 name = "mantle-kernels"
 version = "0.1.0"
 dependencies = [
+ "mcf",
  "rayon",
  "serde",
  "serde_json",

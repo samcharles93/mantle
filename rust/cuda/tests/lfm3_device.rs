@@ -14,6 +14,10 @@
 //! Without a CUDA device or the generated fixtures the test prints why it
 //! skipped.
 
+// Model-loading parity: seconds to minutes per model and gigabytes of RSS.
+// Run with `--features full-parity`.
+#![cfg(feature = "full-parity")]
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};

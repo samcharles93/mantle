@@ -40,7 +40,7 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Run a model from an MCF container
-    Run(RunArgs),
+    Run(Box<RunArgs>),
     /// Inspect the contents of an .mcf container
     Inspect(inspect::InspectArgs),
     /// Quantise an existing .mcf
@@ -147,7 +147,7 @@ impl GenDecoder for TokenizerDecoder<'_> {
 fn main() {
     let cli = Cli::parse();
     let result: Result<(), Box<dyn std::error::Error>> = match cli.command {
-        Commands::Run(args) => run(args),
+        Commands::Run(args) => run(*args),
         Commands::Inspect(args) => inspect::run(args),
         Commands::Quantize(args) => quantize::run(args).map_err(Into::into),
     };
@@ -169,6 +169,7 @@ fn run(cli: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
     };
     let load_opts = LoadOptions {
         build_quant_cache: true,
+        cache_q8: false,
         cache_type,
     };
     let instance = load_model(&cli.model, cli.max_context, &load_opts)?;

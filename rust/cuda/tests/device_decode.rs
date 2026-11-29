@@ -11,6 +11,10 @@
 //! skipped. The model is `/work/models/mcf/Qwen3-0.6B.mcf` unless
 //! `MANTLE_DEVICE_MODEL` points elsewhere.
 
+// Model-loading parity: seconds to minutes per model and gigabytes of RSS.
+// Run with `--features full-parity`.
+#![cfg(feature = "full-parity")]
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -270,6 +274,7 @@ fn unsupported_option_is_typed() {
     };
     let model = model_path();
     if !model.exists() {
+        eprintln!("skip: {} does not exist", model.display());
         return;
     }
     let result = DeviceModel::load(

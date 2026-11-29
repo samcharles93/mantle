@@ -221,12 +221,20 @@ fn run_ops(c: &Case, q: &[f32], caches: Caches<'_>, attn_out: &mut [f32], scores
     }
 }
 
-fn load_meta() -> (Meta, PathBuf) {
+fn load_meta() -> Option<(Meta, PathBuf)> {
     let dir = fixture_dir();
-    let meta: Meta =
-        serde_json::from_slice(&std::fs::read(dir.join("meta.json")).expect("read meta.json"))
-            .expect("parse meta.json");
-    (meta, dir)
+    let path = dir.join("meta.json");
+    let Ok(bytes) = std::fs::read(&path) else {
+        eprintln!(
+            "skip: {} absent; generate with tools/attn-fixtures in the Go reference",
+            path.display()
+        );
+        return None;
+    };
+    Some((
+        serde_json::from_slice(&bytes).expect("parse meta.json"),
+        dir,
+    ))
 }
 
 /// Buffer sizes to run every case at: Go's own, then room for two, three and
@@ -246,7 +254,9 @@ fn scores_lens(c: &Case) -> Vec<usize> {
 
 #[test]
 fn parity_with_go_fixtures() {
-    let (meta, dir) = load_meta();
+    let Some((meta, dir)) = load_meta() else {
+        return;
+    };
     assert!(!meta.cases.is_empty());
     for c in &meta.cases {
         for len in scores_lens(c) {
@@ -257,7 +267,9 @@ fn parity_with_go_fixtures() {
 
 #[test]
 fn parity_with_go_bench_fixtures() {
-    let (meta, dir) = load_meta();
+    let Some((meta, dir)) = load_meta() else {
+        return;
+    };
     assert!(!meta.benches.is_empty());
     for c in &meta.benches {
         for len in scores_lens(c) {

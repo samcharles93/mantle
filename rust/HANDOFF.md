@@ -58,10 +58,29 @@ containers parse (the 34th is a corrupt file, skipped with a message).
 
 ```sh
 cd /work/apps/mantle/rust
-cargo test --release
+cargo test -j 4                               # default tier, 60 s, one small model
+cargo test -j 4 --release --features full-parity   # every Go-parity model gate, 11 min
+cargo test -j 4 --manifest-path cuda/Cargo.toml                        # CUDA kernels
+LIBRARY_PATH=/usr/local/cuda-13.2/lib64 \
+  cargo test -j 4 --release --manifest-path cuda/Cargo.toml --features full-parity
 cargo clippy --release --all-targets -- -D warnings
+cargo fmt --check
 cargo bench --bench kernels     # needs kernels fixtures
 cargo bench --manifest-path ops/Cargo.toml --bench ops
+```
+
+The two tiers are defined in [CUTOVER.md](CUTOVER.md#verification-gates-for-the-cutover-itself).
+Model-loading parity is the `full-parity` feature, not `#[ignore]`, and a missing
+fixture or model prints why it skipped (`cargo test -- --nocapture` to see it on a
+passing run).
+
+The default tier pins the forward pass against the last committed Rust run, not
+against Go: `rust/testdata/greedy_qwen3-0.6b-k4.json` holds the greedy tokens and
+one logits hash per row. Regenerate it only when the arithmetic changed on
+purpose, in the same commit:
+
+```sh
+cargo test -p mantle-engine --test self_baseline -- --ignored
 ```
 
 See [oracle/README.md](oracle/README.md) to regenerate the ignored fixtures from
@@ -179,3 +198,50 @@ Go's 50.7 and 25.9; an earlier table showing Rust behind was taken while CUDA an
 quantize agents were compiling.
 Not yet runnable:
 Qwen3.5, Granite, Falcon-H1, LFM3-VL/Omni and DSpark.
+
+## Session 2026-11-29/30 (Claude, coordinating; Pi did the CPU work)
+
+State at hand-off:
+- Committed (5 commits, rust/ only): CUDA crate (kernels, device decode, batched
+  prefill bit-identical to Go CUDA, fast dp4a int8 decode), engine (DSpark, tiled
+  prefill, all text archs), mcf parallel encoders, app (inspect parity 596/596,
+  quantize byte-identical, `run --draft-model`), docs.
+- Uncommitted, reviewed: Pi's parallel decode attention (`PARALLEL_MIN_WINDOW` 32,
+  2.2x at 512, 2.8x at 2048), same-input matvec fusion (197 to 113 dispatches,
+  -5%), fastmath `#[inline(always)]` (silu 31x), profiler (`MANTLE_PROFILE=1`,
+  `engine/examples/token_profile`), `kernels/src/f32.rs` (f32 checkpoints 4.8 to
+  79.5 tok/s on Supra), review fixes in `gemm::matvec_packed4_group` (Err instead
+  of expect; mixed 4-bit codecs fall back). Qwen3-0.6B.k4 CPU 60 to 75 tok/s.
+- In progress (Pi): q8 zero-copy (drop the int8 quant-cache heap copy). Decode is
+  level (52.8 vs 53.5 ms/token LFM3 q8); prefill is 2.7x slower without the cache
+  until a batched q8 kernel reads the on-disk block layout.
+- Decisions: ADR-010 amended. Bit-exactness against Go is a porting tool, not a
+  requirement; speed paths are gated on a measured error bound. No Go-equivalence
+  tests for new Rust-only work.
+- Research: `rust/research/looped-and-diffusion.md` (Dory, LFM3-Looped,
+  SenseNova-Loop, Inkling-2-Mini, Sigma). Open owner decision: NVFP4/MXFP8 MCF
+  dtype codes (proposed 0x80/0x81) before Inkling.
+- New MCFs packed (Go pack, `--dedup`): LFM3-1.7B-Looped, granite-4.2-3b,
+  Supra2.5-Pro-Instruct, Loom-Swift-Mini-3, NVIDIA-Nemotron-3.5-Bolt-E4B-BF16; all
+  run in Rust with Go-identical text (Loom's gibberish is the model).
+
+Traps learned:
+- `#[inline]` on a `#[target_feature]` SIMD helper is ignored across feature
+  boundaries; `#[inline(always)]` cannot combine with `#[target_feature]`. Check
+  disassembly for `call` plus `vzeroupper` in hot loops.
+- `f32::mul_add` without compile-time FMA lowers to a libm `fmaf` call per element.
+- Never run heavy jobs (packing, torch, test suites) while another agent is timing
+  A/B: it invalidates the measurements. `/tmp` is tmpfs (RAM).
+- `token_profile` feeds its prefix token by token; long-context runs take minutes.
+- The full workspace suite takes ~12 min, dominated by model-loading parity tests
+  (gemma_parity 376 s, 14 GB RSS from loading E2B bf16/q8/k4 in turn).
+
+## Sigma (parked 2026-11-30)
+
+Nemotron-Labs-Sigma work is parked on branch `park/sigma` and is not on `main`:
+the arch spec and YaRN override, `engine/src/diffusion.rs`, continuous-row block
+attention in `prefill.rs` (`block_bidirectional`, `block_without_prefix`,
+`encode_clean`), the `--mode`/diffusion flags on `run` (which renamed `--steps`
+to `--max-tokens`), the `sigma_*` tests and `oracle/sigma/`. Design notes stay in
+`research/looped-and-diffusion.md` section 5 and the policy in ADR-011. The
+packed containers are in `/work/models/mcf/Nemotron-Labs-Sigma-*.mcf`.
