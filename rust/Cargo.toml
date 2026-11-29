@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["cuda"]
 members = ["app", "attn", "decoding", "engine", "gemm", "graph", "kernels", "mcf", "model", "ops", "tokenizer", "tplparser"]
 
 [workspace.package]

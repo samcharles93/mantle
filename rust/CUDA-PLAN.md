@@ -1,0 +1,119 @@
+# CUDA backend plan
+
+State: kernels are owned by `rust/cuda` (20 `.cu` files, nvcc `build.rs`, hand-written
+`extern "C"` over `libcudart`), with `rmsnorm`, `add_vectors` and `round_bf16`
+bit-exact and the remaining kernels being wrapped. There is no device runtime yet.
+
+## Shape
+
+The Go host layer is 16.8k lines (`internal/backend/cuda`), most of it scratch-buffer
+lifecycle and fast-path bookkeeping. The port should not mirror that line for line.
+Instead:
+
+- `DeviceBuffer` owns a `cudaMalloc` allocation and its length; no bare pointers cross
+  module boundaries.
+- `DeviceWeights` preloads each `Mat` once at load time: dense f32/bf16 bytes as-is,
+  quantized payloads plus their int8 cache and packed-4 repack where the kernels
+  expect them. Residency is decided explicitly by a layer budget, not inferred from
+  container contents.
+- A per-token `DecodeGraph` runs one layer at a time on one stream: norm, Q/K/V
+  projections, rope, KV store, fused attention, output projection, residual, FFN,
+  residual. The host chooses the order explicitly.
+- KV cache lives in device buffers with the same f32/f16/q8 layouts as
+  `engine::kv::AttnCache`, so the decode attention kernel reads what the CPU model
+  would have written.
+- Prefill uses the batched kernels (`quant_batch`, the tensor-core GEMM) with the
+  activation quantizer already ported for the CPU path.
+
+## Milestone A: device decode
+
+`DeviceModel` loads through `engine::loader::load_model`, plans resident bytes from
+the mapped tensors, compares them with `cudaMemGetInfo`, and rejects a plan that
+does not fit. It then uploads each matrix once (`DenseBf16` keeps the container
+bytes; `DenseF32` keeps f32 bytes) and every norm, bias and RoPE table as an f32
+buffer. Qwen3-0.6B is 1731 MiB resident plus 7 MiB of f16 KV at 64 positions.
+
+One tensor changes layout: the BF16 embedding is widened to f32 once at upload, so
+a token costs one device-to-device row copy and the weighted decode path performs
+no host transfers except the logits download at the sampling boundary.
+
+Per layer, with the same order as `engine::forward` and the Go CUDA fast paths:
+
+| Step | Kernel |
+| --- | --- |
+| attention pre-norm | `mantleCudaRMSNormF32` |
+| Q/K/V projections | `convert_f32_to_bf16` + `cublasGemmEx` (BF16 in, f32 out) |
+| optional biases | `mantleCudaAddVectorsF32` |
+| per-head Q/K norms | `mantleCudaRMSNormBatchedPairF32` (single heads use the batched kernel) |
+| RoPE | `mantleCudaApplyRoPEPairF32` |
+| KV store | `mantleCudaStoreKVPairsF16` |
+| attention | `mantleCudaAttentionInnerF16CacheF32` |
+| output projection | `convert_f32_to_bf16` + `cublasGemmEx` |
+| residual | `mantleCudaAddVectorsF32` |
+| FFN norm, gate/up, SiLU multiply, down | norm, two GEMMs from one BF16 conversion, `mantleCudaSiluMulF32`, GEMM |
+| final norm, LM head, multiplier, softcap | norm, GEMM, `mantleCudaScaleF32InPlace`, `mantleCudaLogitSoftcapF32` |
+
+The only host synchronisation in `forward_token` is the logits download. Launches
+all go through the safe wrappers; `device.rs` has no `unsafe`.
+
+## Milestones
+
+1. **Weight upload and residency** for one dense model (Qwen3-0.6B bf16). Gate: device
+   bytes for every tensor equal the host payload; a residency report matches Go's
+   offload plan. Done 2026-11-29.
+2. **Decode path** for that model: per-token logits on device equal the CPU path within
+   the documented tolerance, and greedy tokens are identical to Go CUDA. Gate: 16
+   tokens, same prompt. Done 2026-11-29: bit-identical to Go CUDA.
+3. **Quantized decode**: q8/k4 weights on device, same gate, plus LFM3 shortconv.
+4. **Batched prefill** on device, same gate as CPU prefill fixtures plus Go CUDA
+   prompt logits. Done 2026-11-29: `DeviceModel::prefill` (`src/device/prefill.rs`)
+   runs the whole prompt as one batch, as Go CUDA does (there is no chunk loop on
+   CUDA), through `cublasGemmEx` (bf16/f32), the batched quant kernels (hi/lo
+   tensor-core GEMM from 16 rows, f32 batch kernel below) and the tiled prefill
+   attention, with the chunk's KV store after the attention launch. Dense Qwen3 and
+   llama (bf16, k4, q8) and LFM3 shortconv + attention. Fallback to token by token
+   follows Go's gate and records its reason (`last_prefill`). Gate: prompt logits
+   bit-identical to Go CUDA and 16/16 greedy on Qwen3-0.6B bf16 and k4 and LFM3-1.7B
+   q8 and k4, for a 100-token prompt, the same prompt split over two calls, a
+   328-token prompt past LFM3's 256-slot sliding ring, and a one-token prompt.
+   Warm prompt tok/s against Go: 5484 vs 4883 (Qwen3 bf16), 2796 vs 2786 (k4), 1172
+   vs 1154 (LFM3 q8), 1169 vs 1149 (LFM3 k4). See NOTES.md.
+5. **Graph capture** for the per-token path once the sequence is stable.
+6. Remaining layers in model-coverage order: Mamba, DeltaNet, MoE, vision.
+
+## Constraints
+
+- The RTX 3050 has 4 GB; residency must degrade to per-layer PCIe streaming rather
+  than failing.
+- Numeric contracts are the CPU ones: BF16 summation order, f16 truncation, q8
+  round-half-away, integer-exact block dots.
+- The backend must be feature-gated so a machine without a toolkit still builds and
+  runs CPU.
+- Cross-checks: Go CUDA fixtures are generated from the frozen reference and never
+  changed to fit the port.
+
+## Status
+
+- Phase 1 (build, FFI, three kernels, 58 fixtures) done.
+- Phase 2 done: all 73 entry points wrapped, 372 fixtures bit-exact, benches at
+  SASS parity. Two reference kernel bugs found and fixed (see NOTES.md).
+- Host milestone A done 2026-11-29 (`src/device.rs`, `src/blas.rs`): Qwen3-0.6B
+  resident on device, one token per forward on a single stream, f16 KV. Parity
+  against the Go CUDA fixture is bit-identical for the embedding, all 28 layer
+  residuals, the prompt logits and 16/16 greedy tokens; decode is 99-105 tok/s
+  against Go's 103 on the same 8-token prompt.
+- Device prefill (milestone 4) done: bit-identical to Go CUDA, see milestone 4.
+- Not started: graph capture, streaming fallback for models that do not fit, and
+  every other architecture. Prefill covers only what decode does (no Gemma, MoE,
+  DeltaNet, Mamba, shared KV, q8 KV cache).
+- Tiled prefill attention is kernel-complete: six fixtures bit-exact against Go
+  CUDA (f16 cache, shared-KV consumers, sliding window, GQA 4:1), benched in
+  `benches/kernels.rs` beside the per-row batch kernel. What a caller would have got
+  wrong silently is now a refusal: `attention_prefill_f16` requires
+  `start_pos + n <= cache_len` or a sliding window that fits the ring
+  (`check_prefill_ring`, the reference host's `prefillAttentionOK` half), and the
+  chunk's KV store must be issued after the attention launch on the same stream.
+- Fast int8 decode (ADR-010) is in `kernels/quant_decode.cu` behind
+  `DeviceOptions::int8_decode` (default `Fast`). Parity tests pin `Exact`. The
+  ADR-010 gate (greedy identical to `Exact`, logit delta recorded) and a clean
+  benchmark against llama.cpp's 75.3 tok/s are still open.

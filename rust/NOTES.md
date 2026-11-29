@@ -194,3 +194,188 @@ alternating A/B pinned to CPU 4.
 | hd128 full f16 | 1116355 | 264190 | 75395 | 3.50x | 14.81x |
 | hd128 full q8 | 1078319 | 623971 | 77908 | 8.01x | 13.84x |
 | hd64 full q8 | 547229 | 324480 | 56369 | 5.76x | 9.71x |
+
+## Batched prefill is chunk-dependent in Go for BF16
+
+Go picks `MatMatBF16` at 16 rows or fewer and `GemmParWT` above, and the two order
+one output's summation differently. Its own batched path is therefore not
+bit-identical to its token-by-token path above 16 rows: chunk 1 versus 17 at length
+17 moves logits by 2.885e-5 (Qwen3) and 1.779e-4 (LFM3), with no greedy token
+changed. Quantized K4 is exactly chunk-invariant. The port matches Go's batched
+output, which means keeping Go's threshold; a "chunk boundaries cannot change the
+result" rule would have contradicted parity.
+
+## Two CUDA reference kernels are wrong outside their usual shapes
+
+Both are fixed (2026-11-29) under ADR-009. `fused_rmsnorm_matvec` now runs the
+`row >= rows` return after the block reduction, so a partial final block contributes
+the same partial sums a full block would. Reproducer (rows 1, cols 95, identical
+inputs): before the fix the first output was 29.922931671 cold and 0.067804486 after
+an unrelated rmsnorm launch; after the fix every run is 5.245689392 and bit-identical
+to the CPU reference. `softmax_rows` gates its `float4` loads on row alignment and a
+four-element tail, so cols 31, 33 and 257 no longer fault with CUDA 716. All 372
+valid-shape fixtures still pass bit-exactly; 60 new CPU-reference fixtures cover the
+previously undefined shapes at atol 1e-6, rtol 1e-5, worst measured 3.6e-7.
+
+- `fused_rmsnorm_matvec` executes `if (row >= rows) return;` before the
+  shared-memory reduction, so a final block of fewer than 256 rows folds
+  uninitialised shared memory. Identical buffers produced first outputs of 9.979649,
+  4.958986 and 5.162273 depending on the previously launched kernel;
+  `compute-sanitizer` reports no global-memory error. Fixtures use rows % 256 == 0.
+- `softmax_rows` loads `float4` at `row * cols`, so any `cols` not a multiple of 4
+  faults with CUDA 716 (misaligned address). Fixtures use multiples of four.
+
+Both only change behaviour that was already undefined. Valid shapes must stay
+bit-identical, and each fix needs a fixture with arbitrary rows/cols checked against
+the CPU reference.
+
+## Device decode reproduces Go CUDA bit-for-bit
+
+The first device-resident decode path (`cuda/src/device.rs`, milestone A) matches
+the Go CUDA fixture with a max-abs difference of exactly zero on the embedding, all
+28 Qwen3-0.6B layer residuals, the prompt logits and the logits after each of 16
+greedy tokens. 16/16 greedy ids match. The fixture is regenerated with:
+
+```sh
+cd /work/apps/mantle-go
+GOEXPERIMENT=simd CGO_LDFLAGS="-L/usr/local/cuda-13.2/lib64" \
+    go run -tags cuda ./tools/cuda-fixtures \
+    -out /work/apps/mantle/rust/cuda/fixtures -only device_decode
+```
+
+What makes it exact, and is easy to break:
+
+- Dense projections must go through `cublasGemmEx`, not `fused_rmsnorm_matvec_bf16`.
+  The Go host layer leaves `MANTLE_CUDA_FUSE` off, so it runs `RMSNormF32` and then
+  cuBLAS over a BF16 conversion of the f32 activation (`CUBLAS_GEMM_DEFAULT`,
+  BF16 inputs, f32 accumulate). A different GEMM changes the last bits.
+- `DeviceRMSNorm` in Go prefetches the norm with the same `rmsnorm_f32_kernel`, so
+  the device path uses that kernel rather than folding normalization into the
+  projection.
+- Go's FFN fast path converts the normalized input to BF16 once and runs up and
+  gate from it. Converting separately is numerically identical here, but the fixture
+  test keeps the single conversion.
+- The Go fixture disables hidden taps before its timed greedy loop. With taps on,
+  `captureTapRow` synchronises the residual once per layer and the measured figure
+  is about 78 tok/s instead of 103. The fixture's `decode_tps` is the tap-free
+  number so it compares with `mantle run --backend cuda` (97-101 tok/s on the same
+  prompt) and with the Rust path (99-105 tok/s).
+- The token embedding is widened to f32 at load. Copying the raw BF16 row into an
+  f32 buffer would be wrong, and there is no BF16-to-f32 kernel in the preserved
+  kernel set. Widening costs 311 MiB of f32 residency but keeps the token path a
+  device-to-device copy with no host transfer.
+- Qwen3-0.6B declares `hidden_act: silu`, but the engine loader leaves
+  `ffn_activation` empty. The device loader treats empty as SiLU, matching the
+  engine's `contains("gelu")` test; rejecting empty would reject the model.
+- The safe `rmsnorm_batched` wrappers require a weight of `heads * head_dim`
+  elements while the kernel reads a `head_dim` prefix. The device path uploads the
+  head norm repeated per head, which satisfies the wrapper and is read identically.
+
+## CUDA shortconv: Go runs dense short-conv on the host
+
+Go's `ShortConvBlock` CUDA fast path only accepts quantized projections; with a dense
+BF16 in/out projection `ensureQuantMat` fails and Go falls back to the host depthwise
+conv with separate multiply and add. The preserved CUDA kernel is FMA-contracted, so
+a naive device port matched the prompt taps but diverged at greedy step 14 on LFM3
+BF16. `mantleCudaShortConvDepthwiseExact` pins `__fmul_rn`/`__fadd_rn` and keeps
+dense short-conv on device with no mid-token syncs; quantized LFM3 keeps the FMA
+kernel, which matches Go's device path.
+
+## Prefill attention: a tile of rows shares one K/V row read, and stays bit-exact
+
+A prompt chunk is a run of consecutive positions, so almost every row of a tile
+reads the same cache rows. The per-row loop called `run_attn_heads` once per row and
+therefore loaded and converted each K and V row again for every row of the chunk.
+`attn::prefill::run_attn_prefill` runs up to `MAX_TILE_ROWS` (4) rows together:
+positions are visited in ascending order, and at each position the rows that reach
+it form a contiguous interval (window starts and query positions both rise with the
+row index). That interval's `rows * group` query vectors share one K-row conversion
+and one V-row read.
+
+Bit-exactness with the per-row kernel is not approximate, and it constrains the
+design:
+
+- Key dots go through the same grouped kernels (`dot_f32_group`, `dot_f16_group`,
+  `dot_q8_x8_group`), whose per-query-vector reduction order does not depend on how
+  many vectors share a call, so a lane's bits are unchanged.
+- Softcap and softmax still touch one query vector's row at a time.
+- The value loop only ever accumulates positions inside a query vector's own window:
+  the interval excludes rows whose window has not opened or has already closed. That
+  matters because a `p * v` term added outside a window would add `+0.0` to a lane
+  that could be exactly `-0.0`, and the negative-zero test in `attn/src/prefill.rs`
+  pins it.
+- A tile may not straddle the attention ring, and a chunk that wraps the ring keeps
+  the per-row store-and-attend order: a later row's store can overwrite a slot an
+  earlier row still reads.
+
+q8 keeps the decode kernel's eight-positions-per-call shape, one position per lane,
+because the participating row set changes within a block of eight; f32 and f16 share
+one converted K row across the interval.
+
+Measured on the i5-12500H, single core, `cargo bench -p mantle-attn --bench attn`,
+GQA 4:1 (16 query heads over 4 KV heads), head_dim 128, 512-position window, best of
+200 (machine under load, so treat as ±10%):
+
+| KV cache | rows | per-row | tiled | ratio |
+| --- | ---: | ---: | ---: | ---: |
+| f16 | 1 | 219014 ns | 214285 ns | 1.02x |
+| f16 | 2 | 436750 ns | 374441 ns | 1.17x |
+| f16 | 4 | 896043 ns | 777713 ns | 1.15x |
+| q8 | 1 | 204490 ns | 226838 ns | 0.90x |
+| q8 | 2 | 408382 ns | 408857 ns | 1.00x |
+| q8 | 4 | 807302 ns | 768916 ns | 1.05x |
+
+The gain is smaller than the row count suggests because the grouped kernels already
+amortise one KV row over four query heads, and a 256-byte K row is L1-resident once
+the first row of the tile touches it. Two rows per call (eight query vectors) is the
+sweet spot; four rows split into two calls and lose a little. What the tile really
+buys is that rows no longer serialise: the engine runs tiles in parallel over the
+physical-core-capped rayon pool, which the port previously did not do at all on this
+path.
+
+Score memory is the tile's cost: `rows * group * window` floats per worker, capped at
+`TILE_SCORE_BUDGET` (65536 floats). A window wider than that budget lowers the row
+count rather than growing the buffer, so a 32k-token full-attention prompt runs one
+row per tile and keeps only the parallelism.
+
+## Device prefill: Go CUDA batches the whole prompt, there are no chunks
+
+`GraphRuntime.PrefillTokens` (`internal/backend/cuda/prefill_batch.go`) builds one
+plan with `n = len(tokens)` and runs every layer once over `[n, hidden]`. The 64-row
+chunk loop and the 16-row BF16 threshold belong to the CPU path (above). On CUDA the
+shape-dependent choices are the cuBLAS algorithm (picked from `n`) and the quant
+kernel: `n >= 16` selects the hi/lo tensor-core GEMM when the weight and scratch are
+16-byte aligned, anything smaller the f32-activation batch kernel, and the n = 1
+output head always takes the f32 batch kernel. Splitting the prompt would change
+which of these runs, so `DeviceModel::prefill` is one batch per call and a second call
+is a second batch at the new start position, as in Go.
+
+Gate, as ported: refuse (token by token, reason in `DeviceModel::last_prefill`) for
+fewer than two tokens, a KV row that is not a multiple of 32, a `NoRoPE` layer or a
+RoPE table longer than half the head dimension, and a batch scratch that does not
+allocate. Go also refuses a prompt that passes the context length; the port returns
+`ContextExceeded` up front instead, since the token-by-token path it would fall back
+to fails midway with state already written. Out-of-range tokens are likewise an error
+before any state changes.
+
+Ring: LFM3-1.7B has `sliding_window = 256` on every second attention layer, so those
+layers hold a 256-slot ring (`cache_len = 256`) inside a 512-position context. A
+328-token prompt wraps that ring and Go still runs it tiled, through the
+`windowRing` branch of `prefillAttentionOK` (the window fits the ring), storing only
+the last 256 rows. The wrapper refusal (`check_prefill_ring`) therefore never fires on
+a model both hosts accept: a full-attention layer cannot wrap because Go's gate has
+already required `pos + n <= max_context`, and a sliding layer is the window case. No
+real container reaches Go's two untiled attention branches either, so those ports
+(`BatchRows`, `PerRow`) have no Go fixture; `untiled_attention_fallbacks_agree_with_tiled`
+holds them to the tiled result (same argmax, max |diff| 1.5e-3 on the ring prompt,
+128k differing bits, as expected for a different kernel) and is explicitly not a bit
+gate.
+
+Result: prompt logits are bit-identical to Go CUDA for every case (multi, split,
+ring, single) on Qwen3-0.6B bf16 and k4 and LFM3-1.7B q8 and k4, and all 16 greedy
+tokens match. No case was order-dependent, so nothing here loosens a fixture. Warm
+prompt throughput on the RTX 3050 (100 tokens, one call, Rust against Go): Qwen3 bf16
+5484 against 4883 tok/s, Qwen3 k4 2796 against 2786, LFM3 q8 1172 against 1154, LFM3
+k4 1169 against 1149; the 328-token ring prompt runs 1264 against 1260 (q8) and 1244
+against 1227 (k4). Both sides pay the same per-call scratch allocation, and a cold
+first call is slower on both (Qwen3 bf16 2305 against 1469).

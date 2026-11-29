@@ -1,7 +1,9 @@
 # Handoff
 
 State as of 2026-11-29. Read `MAP.md` for the plan, `DECISIONS.md` for the ADRs,
-`NOTES.md` for traps and measurements.
+`CUTOVER.md` for what must be true before the Go tree is replaced, `CUDA-PLAN.md`
+for the device backend phases, and `NOTES.md`
+for traps and measurements.
 
 ## Where the port stands
 
@@ -35,10 +37,18 @@ Two timing tests are ignored by default.
   on logits for Qwen3-0.6B and MiniCPM5-2B.
 - `model`: `HFConfig` (105 fields), architecture detection, every `ArchSpec` and
   `ArchNames` table, and bit-exact load-time RoPE tables.
-- `app`: the `mantle` binary. `run` is wired end to end (model, prompt, system,
-  steps, temperature, top-k/p, penalty, seed, context, cache type, tokenizer
-  overrides, reasoning split, token display). Output is text-identical to the Go
-  binary on Qwen3-0.6B with f32 KV on CPU. Other commands are not implemented.
+- `quantize` is byte-identical to Go for q8, k4, mixed and gq4; the mcf encoders
+  are single-threaded, so Rust wall clock is 2-5x Go's (LFM3 q8 112s vs 33s).
+- `cuda` (excluded from the root workspace; build with `--manifest-path cuda/Cargo.toml`):
+  owns the 20 `.cu` kernels, builds them with nvcc, wraps all 73 entry points
+  (432 fixtures), and has a device decode for dense BF16: Qwen3-0.6B matches Go
+  CUDA bit for bit at every layer and runs at 112 vs 103 tok/s.
+- `app`: the `mantle` binary with `run` and `inspect` subcommands, matching Go's
+  CLI shape. `run` is wired end to end and text-identical to Go on Qwen3-0.6B,
+  LFM3-1.7B and the quantized variants; `inspect` prints header, sections, tensor
+  index with filter and limit, quant records, the chat template, raw
+  tokenizer/config/vocab payloads, the model info section and a hex tensor dump.
+  `pack`, `quantize`, `trace`, `pull`, `benchmark` and `compare` are open.
 
 `mcf` is integrated too: reader, writer, tensor index, quant metadata, and the
 q/k/uq/gq payload codecs. 66 tests, writer byte-identical to Go, 33 of 34 real
@@ -104,6 +114,11 @@ Go commit `599c250`. See [gemm/benchmarks.csv](gemm/benchmarks.csv) for timings.
   generation loop. Hidden states and logits are bit-identical to Go on Qwen3-0.6B,
   MiniCPM5-2B, LFM3-1.7B and LFM2.5-1.2B, and the binary's text output is identical
   to Go's on Qwen3-0.6B and LFM3-1.7B with f32 KV on CPU.
+- Batched prefill is ported and bit-exact against Go's batched path at lengths 1, 2,
+  7, 17, 64 and 257 on Qwen3 bf16/k4, MiniCPM5 and LFM3. Falls back to the exact
+  token-by-token path for any layer kind it cannot batch and reports the reason.
+  Prompt throughput on 31 tokens: 112.8 vs Go 48.2 tok/s; on 257 tokens 124.3 vs
+  57.3 for Qwen3 and 52.3 vs 19.0 for LFM3.
 - Quantized models run too: `Packed4` decode and quantized embeddings landed, so
   Qwen3-0.6B.k4, LFM3-1.7B.q8 and LFM3-1.7B.k4 produce text identical to Go.
 - Generation speed against Go on CPU, f32 KV, 32 greedy tokens, same prompt:
@@ -133,3 +148,34 @@ Go commit `599c250`. See [gemm/benchmarks.csv](gemm/benchmarks.csv) for timings.
 - Fusing unpack and dot speeds up the raw Packed4 decode port by 1.20-1.38x on
   one core. Large raw K4 cases still trail Go there (0.73-0.75x) but reach
   1.01-1.61x on 12 cores. These timings don't establish CLI throughput parity.
+
+## Text parity sweep (2026-11-29)
+
+Rust `mantle run` versus the Go binary, CPU, f32 KV, greedy, same prompt. Every
+model below produced identical text:
+
+| Model | Format |
+| --- | --- |
+| Qwen3-0.6B, Qwen3-0.6B.k4 | bf16, k4 |
+| Qwen3-1.7B, Qwen3-1.7B.k4 | bf16, k4 |
+| MiniCPM5-2B, MiniCPM5-2B.k4m | bf16, k4 |
+| LFM2.5-1.2B-Instruct, .k4 | bf16, k4 |
+| LiquidAI--LFM2.5-350M | bf16 |
+| LFM3-1.7B, .q8, .k4 | bf16, q8, k4 |
+| gemma-3-270m-it, .k4 | bf16, k4 |
+| gemma-4-E2B-it, E2B.q8, E4B.k4 | bf16, q8, k4 (Go needs `--text-only`) |
+| functiongemma-270m-it | bf16 |
+| LFM2.5-1.2B-Thinking | bf16 |
+| Qwen3.5-0.8B, 2B, 2B.k4 | bf16, k4 |
+| granite-4.0-350M | bf16 |
+| Falcon-H1-Tiny-90M-Instruct | bf16 |
+
+Generation TPS on 12-token samples ranged from 7.1 (MiniCPM5-2B bf16) to 97.0
+(gemma-3-270m k4); prompt TPS from 9.7 (gemma-4-E4B k4) to 186.8 (LFM2.5-350M).
+Twenty-three model files are verified text-identical. Every text architecture in the corpus now runs. Gemma 3/4 are bit-identical per layer and end to end, but their batched prefill
+falls back to token-by-token, so Gemma prompt TPS trails Go's batch path. On a quiet
+machine Gemma 3 decode is 59.0 gen TPS unpinned and 32.4 pinned to one core, against
+Go's 50.7 and 25.9; an earlier table showing Rust behind was taken while CUDA and
+quantize agents were compiling.
+Not yet runnable:
+Qwen3.5, Granite, Falcon-H1, LFM3-VL/Omni and DSpark.

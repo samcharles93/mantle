@@ -1,6 +1,6 @@
 # Mantle to Rust: port map
 
-Engine order and object model: `ENGINE-PLAN.md`.
+Engine order and object model: `ENGINE-PLAN.md`. Cutover criteria: `CUTOVER.md`. CUDA phases: `CUDA-PLAN.md`.
 
 Goal: a pure Rust `mantle` that runs models from MCF files on CPU and CUDA, at least
 as fast as the Go implementation, with the quantized CPU path using AVX-VNNI.
@@ -25,7 +25,7 @@ parity test passes.
 | Batched GEMM (BF16, quant, f32) + activation quantization | `matmat_bf16.go`, `matmat_quant.go`, `gemm*.go`, `quant_act.go` | done 2026-11-29: 86 cases bit-exact. BF16 10.4x, GEMM 5.5x, packed 1.27x, repacked 1.30-1.48x, cached 1.03-1.11x; some large all-core cases still 0.7-0.9x |
 | Activation quantization | `quant_act.go` | done: shared by prefill and decode |
 | Attention decode (`RunAttnHeads`, KV dtypes) | `attnpool.go`, `attn.go` | done 2026-11-29: 28/28 fixtures bit-exact; f32/f16 3.1-5.6x, q8 1.04-1.48x. Optimised under ADR-008 (backlog below): 29/29 + 12 bench outputs bit-exact, now f32 8.1-9.6x, f16 14.6-16.0x, q8 9.4-13.8x of pinned Go |
-| Attention batched prefill | `attn_batch.go` | open |
+| Attention batched prefill | `attn_batch.go` | done 2026-11-29: `attn::prefill::run_attn_prefill`; bit-exact against the per-row kernel for f32/f16/q8, sliding windows, softcap and rings; rows run in parallel over the existing pool. f16 1.15x, q8 1.05x per tile of four rows; see NOTES.md |
 | FFN and fused FFN | `ffn.go`, `fused_ffn.go` | open |
 | Norms, activations, rope, softmax (fast exp) | `ops.go` | done 2026-11-29: 56/56 fixtures bit-exact; SIMD 1.2-9x, scalar fast_exp 0.76x |
 | DotF16, DotQ8, StoreKV | `ops.go` neighbours | open |
@@ -47,6 +47,11 @@ parity test passes.
 | Stop-token construction and generation defaults | `internal/inference/stop_tokens.go`, `loader.go:365` | done 2026-11-29: Go tests ported plus JSON edge cases |
 | Chat template resolution (path override, tokenizer config, LFM2 default) | `internal/inference/render.go`, `model/chat_template.go` | done 2026-11-29: precedence and source labels unit-tested |
 | Graph and architectures | `internal/graph`, `internal/graph/archs` | done 2026-11-29: 6 graphs field-identical, detection over 34 MCFs |
+| Gemma 3 / Gemma 4 (text) | `simd/loader.go`, `forward.rs` | done 2026-11-29: 7 model/dtype combos bit-identical, 3,234 loader refs; batched prefill falls back |
+| Qwen3.5 (text) and gated DeltaNet | `loader.go`, `deltanet.go` | done 2026-11-29: 3 model files bit-identical, 162 delta refs |
+| Granite (dense and MoE-hybrid) | `loader.go`, MoE path | done 2026-11-29: bit-identical; MoE block implemented but unexercised (granite sets 0 local experts) |
+| Falcon-H1 (Mamba hybrid) | `loader.go:1369`, `mamba.go` | done 2026-11-29: 387 refs, hidden/logits/KV/SSM bit-identical, 16/16 greedy |
+| DSpark speculative decoding | `model/dspark.go`, `simd/dspark_*.go`, `inference/speculative.go` | done 2026-11-29: 3 fixtures (bf16, k4m draft, edge) bit-exact; `run --draft-model` text-identical to Go |
 | Config parsing, arch specs, RoPE tables | `internal/model` | done 2026-11-29: 3,465 field comparisons, 46 rope profiles, 35 tests |
 | Sampling and logits | `internal/logits` | done 2026-11-29: 256 calls bit-exact; RNG is not Go's |
 | Reasoning splitter | `internal/reasoning` | done 2026-11-29: 208 cases, deltas and budgets identical |
@@ -65,18 +70,29 @@ parity test passes.
 | Forward pass, dense (llama/qwen3) | `runtime.go:68` `forwardTokenState` | done 2026-11-29: every hidden state and logit bit-identical on Qwen3-0.6B and MiniCPM5-2B; 16/16 greedy |
 | Forward pass, LFM2/LFM3 hybrid | `runtime_decode.go`, `shortconv.go` | done 2026-11-29: hidden and logits bit-identical on LFM3-1.7B and LFM2.5-1.2B; 16/16 greedy |
 | Token generation loop (stop sets, steps, reset, streaming) | `internal/inference/engine.go`, `speculative.go` | done 2026-11-29: 9 fake-model cases identical to Go |
-| Token runtime, batched prefill | `internal/inference`, `runtime*.go` | open; this is the path LFM3, Gemma, Qwen3.5, Granite and Falcon-H1 actually use |
+| Batched prefill | `runtime_batch.go`, `attn_batch.go`, `runtime_prefill.go` | done 2026-11-29: bit-exact at lengths 1-257 on 4 models; prompt 112.8 vs Go 48.2 tok/s |
 | Graph executor | `internal/inference/engine_impl.go:292`, `internal/backend/simd/graph.go` | graph is built only for llama, qwen2/qwen3, mistral, mamba, deltanet; every other arch runs the direct runtime |
-| Speculative decoding (DSpark) | `internal/inference/speculative.go`, `simd/dspark*.go` | open; two DSpark models in the corpus need it |
+| Speculative decoding (DSpark) | `internal/inference/speculative.go`, `simd/dspark*.go` | done 2026-11-29 (see above) |
 
-### T4 CUDA - open
+### T4 CUDA
+
+| Unit | Go source | State |
+| --- | --- | --- |
+| Kernel ownership, nvcc build, FFI, 3 kernels | `internal/backend/cuda/native` | done 2026-11-29: 20 `.cu` files copied into `rust/cuda/kernels`, 58 fixtures bit-exact |
+| All 73 kernel entry points wrapped | `internal/backend/cuda/native` | done 2026-11-29: 372 fixtures bit-exact, SASS-identical benches |
+| Host orchestration: weight upload, decode graph, prefill, graph capture | `internal/backend/cuda` | milestone A done 2026-11-29: Qwen3-0.6B resident, f16 KV, one token per `forward_token` on one stream; bit-identical to Go CUDA on 28 layer residuals, logits and 16/16 greedy tokens, 99-105 vs 103 tok/s. Prefill, graph capture, quantized residency and streaming fallback open |
+| Reference kernel fixes (partial row block, softmax tail) | `cuda/kernels` | done 2026-11-29: valid shapes unchanged, 60 CPU-reference cases |
+| Device decode, quantized weights and LFM3 hybrid | `internal/backend/cuda` | done 2026-11-29: q8/k4/bf16 bit-identical, 16/16 greedy; q8 62 vs Go 60, llama.cpp 75.3 |
+| Device decode performance: graph capture, fast int8 kernel | `internal/backend/cuda` | claimed 2026-11-29; goal is to reach llama.cpp's 75.3 tok/s on q8 |
 
 ### T5 CLI
 
 | Unit | Go source | State |
 | --- | --- | --- |
 | `run` (dense models) | `cmd/mantle/run.go` | done 2026-11-29: output text-identical to Go on Qwen3-0.6B CPU |
-| `inspect`, `pack`, `quantize`, `trace`, `pull`, benchmarks | `cmd/mantle` | open |
+| `inspect` (all flags; byte-identical to Go, gated by `app/tests/inspect_parity.rs`) | `cmd/mantle/inspect.go` | done 2026-11-29 |
+| `quantize` | `cmd/mantle/quantize.go`, `quantize_recipe.go` | done 2026-11-29: q8/k4/mixed/gq4 byte-identical to Go; encoders serial, slower than Go |
+| `pack`, `trace`, `pull`, `benchmark`, `compare` | `cmd/mantle` | open |
 
 ### T6 Audio - open
 
@@ -114,7 +130,7 @@ Bit-exact, no ADR needed:
 | Attention GQA grouping | done 2026-11-29: up to 4 heads per KV row pass when `scores_buf` holds that many windows; f16 2.1-2.4x, q8 1.45-1.68x, f32 1.27-1.35x. See NOTES.md |
 | F16C KV conversion | done 2026-11-29: f16 1.17-1.52x. Conversion differs from Go only on the 1022 sNaN patterns (quiet bit); outputs stay identical, `snan_f16_hd16` fixture added |
 | Q8 KV vectorisation | done 2026-11-29: K across positions, V across `d`, per-lane order kept; q8 3.6-4.7x |
-| Batched prefill attention | tile query rows against key blocks instead of one decode pass per row, keeping the in-order V accumulation |
+| Batched prefill attention | done 2026-11-29: tile query rows against key blocks instead of one decode pass per row, keeping the in-order V accumulation; see NOTES.md |
 | VNNI quant GEMM | done: VEX `vpdpbusd` for repacked and cached weights, with an AVX2 fallback. Cached serial cases are 1.07-1.28x the AVX2 baseline |
 | Packed4 decode matvec | done: raw AVX2/VNNI and repacked 8x1, with scalar fallback. Fusing raw unpack and dot is 1.20-1.38x the initial port on one core |
 | Interleaved quant GEMM kernels | done: unsigned packed 2x2/2x4 and repacked 8x4/8x2/8x1. The repacked VNNI path uses VEX `vpdpbusd` |

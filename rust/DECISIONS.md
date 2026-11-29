@@ -141,3 +141,48 @@ the measured benefit and the tolerance it accepts.
 
 Consequences: a port failure stays distinguishable from an optimization. Numerics
 changes are visible in this log and can be rejected without blocking the exact work.
+
+## ADR-009: Reference kernel bugs are remediated, not preserved
+
+Status: accepted (2026-11-29)
+
+Context: wrapping the CUDA kernels found two bugs that only appear on shapes the Go
+tests never use. `fused_rmsnorm_matvec` folds uninitialised shared memory for a
+partial final row block because it returns before the reduction, and `softmax_rows`
+faults on column counts that are not a multiple of four because it loads `float4` at
+an unaligned row start. The kernels now live in `rust/cuda/kernels` and are ours.
+
+Decision: fix both in the Rust copies. Outputs for shapes Go handles correctly must
+stay bit-identical; shapes that were undefined in Go must match a CPU reference
+written for the test. Parity fixtures for the valid shapes stay unchanged.
+
+Consequences: ADR-003's "port the bug" rule applies only where the original has
+defined behaviour. A bug in undefined territory is a defect to fix, with a fixture
+that pins both sides of the boundary.
+
+## ADR-010: A fast int8 decode path may diverge in float order
+
+Status: accepted (2026-11-29), amended the same day
+
+Context: the bit-identical CUDA decode reproduces Go exactly, but on LFM3 q8 it is
+about 18% behind llama.cpp (62 vs 75.3 tok/s), and the gap is partly the preserved
+int8 decode kernel: one row per warp with a warp reduction, rather than an int8 dot
+with a wider block accumulation.
+
+Decision: the fast q8 kernel (`kernels/quant_decode.cu`) quantizes each activation
+to int8 per 32-element block and dots it with `__dp4a`, as llama.cpp's Q8_0 path
+does. It is the default (`Int8Decode::Fast`). Its gate is a bounded logit
+difference against the exact kernel, not token equality: on LFM3-1.7B q8 the largest
+difference before greedy divergence is 0.80 (4.3% of max |logit|), and greedy
+output splits from the exact kernel at token 37 on a 0.134 top-2 margin. The test
+(`tests/int8_fast.rs`) fails above 8% of max |logit|. Measured 77.4 tok/s fast
+against 59.0 exact and llama.cpp's 75.3.
+
+The original token-equality gate is withdrawn. Bit-exactness against Go is a
+porting tool, not a product requirement: once Mantle moves past the reference
+there is nothing left to be bit-exact with. Kernels are held to a stated numeric
+contract and a measured error bound instead.
+
+Consequences: two numeric contracts exist for q8 CUDA. `Int8Decode::Exact` stays
+in the tree, proven bit-identical to Go CUDA by the fixtures, and is what the
+parity tests select. k4 is unaffected: fast and exact agree on all 128 tokens.
