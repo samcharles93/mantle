@@ -68,7 +68,7 @@ It started out just creating the kernels in pure go and trying to work with Go a
 Now, I didn't need the model container format (MCF). But, trying to decode GGUF was just stupidly difficult (tokenisers not being recognised, spewing stop tokens, model didn't produce cohesive responses), and safetensors, while possible and it worked, was slow.
 therefore, I decided to embark on stuffing up another containerised model format. and here we are, MCF and Mantle...
 
-Anyway, If you'd like to test this out now, you must have Go v1.27 and enable `GOEXPERIMENT=simd` for all build/run/test commands (the `justfile` sets it for every recipe; `just --list` shows them).
+Anyway, If you'd like to test this out now, you must have Go v1.27 and enable `GOEXPERIMENT=simd` for all build/run/test commands.
 
 You will need to clone a safetensors model from HF and pack it using the CLI `bin/mantle pack -in /path/to/safetensors/ -out /path/to/model.mcf`,
 You can also add the `--dedup` flag to remove duplicated tensors from the resulting model container. For most models, this does nothing, but in testing, Qwen3-0.6B has a duplicated tensor in attn and embd. and it reduced the model file by 300mb with no quality hit.
