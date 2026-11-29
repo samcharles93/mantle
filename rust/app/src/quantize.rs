@@ -148,7 +148,7 @@ pub struct QuantizeArgs {
     #[arg(long = "output", alias = "out")]
     pub output: Option<PathBuf>,
 
-    /// Quantization method: k6|k4|k3|k2|q8|q4|uqN|gqN (gqN-32|gqN-64|gqN-128; gqN means gqN-128)
+    /// Quantization method: k6|k4|k3|k2|q8|uqN|gqN (gqN-32|gqN-64|gqN-128; gqN means gqN-128)
     #[arg(long, default_value = "k4")]
     pub method: String,
 
@@ -263,9 +263,15 @@ fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeError> {
         "k3" => Some(("k3", DType::K3, 3, 'k')),
         "k2" => Some(("k2", DType::K2, 2, 'k')),
         "q8" => Some(("q8", DType::Q8, 8, 'q')),
-        "q4" => Some(("q4", DType::Q4, 4, 'q')),
         _ => None,
     };
+    if trimmed == "q4" {
+        // The reader still loads q4 containers; only producing them stopped.
+        return Err(QuantizeError::invalid(
+            "method \"q4\" is retired: k4 runs on the same 4-bit kernels at 4.31 bits per \
+             weight instead of 4.50; use k4",
+        ));
+    }
     if let Some((name, dtype, bits, family)) = fixed {
         return Ok(QuantMethod {
             name: name.to_string(),
@@ -384,7 +390,6 @@ fn parse_recipe(value: &str) -> Result<Recipe, QuantizeError> {
 fn upgraded_method(base: &QuantMethod) -> Option<QuantMethod> {
     let name = match base.family {
         'k' if base.bits < 6 => "k6".to_string(),
-        'q' if base.bits < 8 => "q8".to_string(),
         'g' if base.bits < 6 => format!("gq6-{}", base.block_size),
         _ => return None,
     };
@@ -1493,7 +1498,7 @@ mod tests {
                 "model.vision_tower.encoder.layers.{layer}.self_attn.v_proj.weight"
             ));
         }
-        let base = parse_quant_method("q4").expect("q4");
+        let base = parse_quant_method("k4").expect("k4");
         let plan = plan_mixed_recipe(&names, &base);
         assert!(plan.contains_key("model.language_model.embed_tokens.weight"));
         for layer in [0, 3, 6, 7] {
@@ -1507,9 +1512,16 @@ mod tests {
         assert_eq!(
             plan.get("model.vision_tower.encoder.layers.2.self_attn.v_proj.weight")
                 .map(|m| m.name.as_str()),
-            Some("q8")
+            Some("k6")
         );
         assert!(!plan.contains_key("model.vision_tower.encoder.layers.1.self_attn.v_proj.weight"));
+    }
+
+    #[test]
+    fn q4_is_not_produced() {
+        let err = parse_quant_method("q4").expect_err("q4 is retired");
+        assert!(err.to_string().contains("use k4"), "{err}");
+        assert!(parse_quant_method("k4").is_ok());
     }
 
     #[test]

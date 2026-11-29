@@ -90,6 +90,8 @@ is in the constant's doc comment, and greedy agreement is printed for informatio
 
 ## Known deviations
 
+- `mantle quantize` no longer produces `q4` (Go does); k4 is smaller on the same
+  kernels. The reader still loads `q4` containers, so the format is unchanged.
 - `mantle inspect`: stdout, exit code and the `error: ...` lines match Go. Not
   matched: clap's usage text for a missing `--model` or a bad flag (Go prints
   urfave help), single-dash long flags (`-model`), and Go's `(tensor index parse
