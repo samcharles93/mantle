@@ -177,7 +177,7 @@ mod avx2 {
 
     /// Port of `fastExpVec` (`ops_avx2.go:108`). No FMA is used: Go's version is
     /// a chain of `Mul`/`Add` operations.
-    #[inline]
+    #[inline(always)]
     unsafe fn fast_exp8(x: __m256) -> __m256 {
         // SAFETY: pure register work; the caller holds an AVX2 context.
         unsafe {
@@ -215,7 +215,7 @@ mod avx2 {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     unsafe fn sigmoid8(x: __m256) -> __m256 {
         // SAFETY: pure register work; the caller holds an AVX2 context.
         unsafe {
@@ -225,13 +225,13 @@ mod avx2 {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     unsafe fn silu8(x: __m256) -> __m256 {
         // SAFETY: pure register work; the caller holds an AVX2 context.
         unsafe { _mm256_mul_ps(x, sigmoid8(x)) }
     }
 
-    #[inline]
+    #[inline(always)]
     unsafe fn gelu8(x: __m256) -> __m256 {
         // SAFETY: pure register work; the caller holds an AVX2 context.
         unsafe {

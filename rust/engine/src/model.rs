@@ -93,7 +93,28 @@ pub struct ModelFile {
     by_name: HashMap<String, usize>,
 }
 
-/// A weight matrix backed by the model mapping.
+/// Where a matrix payload lives.
+///
+/// Most weights are borrowed slices of the read-only container mapping. A
+/// load-time transform that reorders rows (the interleaved fused q+gate split)
+/// cannot stay a view, so it owns a reordered copy. Either way `Mat` is cheap
+/// to clone: an `Arc` plus a byte range.
+#[derive(Clone, Debug)]
+enum MatBacking {
+    Mapped(Arc<Mmap>),
+    Owned(Arc<Vec<u8>>),
+}
+
+impl MatBacking {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Mapped(mapping) => mapping,
+            Self::Owned(data) => data,
+        }
+    }
+}
+
+/// A weight matrix backed by the model mapping or an owned payload.
 ///
 /// Cloning a `Mat` clones two pointers plus a range; the mapping stays alive
 /// until the last tensor referencing it is dropped. `raw()` is the whole payload,
@@ -104,7 +125,7 @@ pub struct Mat {
     pub cols: usize,
     pub stride: usize,
     pub dtype: DType,
-    mapping: Arc<Mmap>,
+    backing: MatBacking,
     range: Range<usize>,
 }
 
@@ -141,8 +162,41 @@ impl Mat {
             cols,
             stride: cols,
             dtype: entry.dtype,
-            mapping: Arc::clone(&model.mapping),
+            backing: MatBacking::Mapped(Arc::clone(&model.mapping)),
             range: start..end,
+        })
+    }
+
+    /// Build a matrix over an owned payload, for a load-time row reorder.
+    ///
+    /// `data` must be exactly `rows * cols * element_size(dtype)` bytes.
+    pub fn from_owned(
+        rows: usize,
+        cols: usize,
+        dtype: DType,
+        data: Vec<u8>,
+    ) -> Result<Self, ModelError> {
+        let elem = element_size(dtype).ok_or(ModelError::BadDtype(
+            dtype,
+            "owned matrix element size is not fixed",
+        ))?;
+        let want = rows
+            .checked_mul(cols)
+            .and_then(|n| n.checked_mul(elem))
+            .ok_or_else(|| ModelError::Shape("owned matrix size overflow".to_string()))?;
+        if data.len() != want {
+            return Err(ModelError::Shape(format!(
+                "owned matrix is {} bytes, shape [{rows},{cols}] needs {want}",
+                data.len()
+            )));
+        }
+        Ok(Self {
+            rows,
+            cols,
+            stride: cols,
+            dtype,
+            backing: MatBacking::Owned(Arc::new(data)),
+            range: 0..want,
         })
     }
 
@@ -175,7 +229,7 @@ impl Mat {
             cols,
             stride: cols,
             dtype: entry.dtype,
-            mapping: Arc::clone(&model.mapping),
+            backing: MatBacking::Mapped(Arc::clone(&model.mapping)),
             range: start..end,
         })
     }
@@ -220,7 +274,7 @@ impl Mat {
             cols: self.cols,
             stride: self.stride,
             dtype: self.dtype,
-            mapping: Arc::clone(&self.mapping),
+            backing: self.backing.clone(),
             range: begin..stop,
         })
     }
@@ -230,7 +284,7 @@ impl Mat {
     }
 
     pub fn raw(&self) -> &[u8] {
-        &self.mapping[self.range.clone()]
+        &self.backing.bytes()[self.range.clone()]
     }
 }
 

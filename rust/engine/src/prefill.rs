@@ -1,0 +1,1914 @@
+//! Batched prompt prefill for the dense and LFM2/LFM3-hybrid decoders.
+//!
+//! Port of the Go reference's batched prefill path:
+//!
+//! - `runtime_prefill.go` `prefillTokens` (the entry point and its fallback);
+//! - `runtime_batch.go` `batchIneligibleReason`, `sizeBatchScratch`,
+//!   `batchPrefillChunk.forEachRow`, `projectRowsWithQuant`,
+//!   `addBlockResidual`, `finishLogits`, and the chunk loop;
+//! - `attn_batch.go` `attentionBlock`, `activateFFNRow`, `batchLayerRoPE`;
+//! - `shortconv.go` `shortConvBlock`.
+//!
+//! Two invariants are preserved exactly:
+//!
+//! - The support gate is evaluated against the whole prompt before the first
+//!   KV store, so a refusal is always reversible and the caller can fall back
+//!   to the per-token path. Everything the gate refuses takes that path; the
+//!   decision is recorded in [`crate::forward::Model::prefill_stats`] and
+//!   counted by [`crate::forward::Model::prefill_fallback_count`].
+//! - Each chunk runs the same projection dispatcher Go uses: small-batch BF16,
+//!   cached/packed 4-bit quantized GEMM, the tiled `gemm_par_wt`, or one
+//!   matvec per row. The thresholds are Go's, so the result matches the
+//!   reference at every batch size. They are also why Go's BF16 output changes
+//!   in the last bits above the 16-row small-batch threshold: the two kernels
+//!   order one output's sum differently. That quirk is preserved, not fixed.
+//!
+//! `Scratch` is sized once from the chunk capacity when the model is built;
+//! one chunk reuses it for every position, like Go's `sizeBatchScratch`.
+//!
+//! Attention inside a chunk runs tiled ([`attend_rows`]): rows of consecutive
+//! positions share one K-row conversion and one V-row read, and tiles run in
+//! parallel over the same physical-core-capped rayon pool the kernels use. A
+//! chunk that wraps the attention ring keeps the per-row store-and-attend order
+//! the sequential path uses, because a later row's store can overwrite a slot an
+//! earlier row still reads.
+
+use mantle_attn::prefill::run_attn_prefill;
+use mantle_attn::{AttnContext, run_attn_heads};
+use mantle_gemm::bf16::{Bf16Mat, SMALL_BATCH_MAX_ROWS, matmat_bf16};
+use mantle_gemm::gemm::{MatMut, MatRef, WeightRef, gemm_par_wt, select_gemm_config};
+use mantle_gemm::quant::{can_batch_quant, matmat_quant};
+use mantle_kernels::cpu;
+use mantle_ops::fastmath::{gelu_vec, silu_vec};
+use mantle_ops::norm::rms_norm;
+use mcf::DType;
+use rayon::prelude::*;
+
+use crate::forward::{
+    ForwardConfig, ForwardError, Model, Scratch, add_residual, apply_attn_output_gate,
+    apply_rope_checked, bytes_as_f32, embed_row, head_norm, matvec, quant_mat_for_batch,
+    residual_scale, shape_error,
+};
+use crate::kv::AttnCache;
+use crate::runtime::{HiddenTaps, Instance, Layer, LoadedVec, Weight};
+
+/// Go's `defaultMaxBatch`: prompt positions one chunk processes.
+const DEFAULT_MAX_BATCH: usize = 64;
+const MAX_BATCH_LIMIT: usize = 4096;
+const MAX_BATCH_ENV: &str = "MANTLE_CPU_MAX_BATCH";
+const ENABLED_ENV: &str = "MANTLE_CPU_BATCHED_PREFILL";
+/// Rows one prefill attention tile covers; overriding shrinks it, never grows it.
+const PREFILL_TILE_ENV: &str = "MANTLE_PREFILL_TILE";
+const DEFAULT_PREFILL_TILE: usize = mantle_attn::prefill::MAX_TILE_ROWS;
+/// Score floats one worker may spend on a tile. A tile needs
+/// `rows * group * window`, so a long window lowers the row count instead of
+/// growing the buffer.
+const TILE_SCORE_BUDGET: usize = 1 << 16;
+
+/// What the last [`crate::forward::Model::prefill`] call did.
+#[derive(Clone, Debug, Default)]
+pub struct PrefillStats {
+    /// True when the prompt ran through the batched chunks.
+    pub batched: bool,
+    /// Number of prompt positions processed.
+    pub prompt_tokens: usize,
+    /// Number of chunks the prompt was split into (0 when it fell back).
+    pub chunks: usize,
+    /// Why the batched path was refused; `None` when it ran.
+    pub fallback_reason: Option<String>,
+}
+
+/// `cpuMaxBatch`: `MANTLE_CPU_MAX_BATCH` clamped to `[1, 4096]`, else 64.
+pub(crate) fn env_max_batch() -> usize {
+    match std::env::var(MAX_BATCH_ENV) {
+        Ok(value) => value
+            .trim()
+            .parse::<i64>()
+            .map(|n| n.clamp(1, MAX_BATCH_LIMIT as i64) as usize)
+            .unwrap_or(DEFAULT_MAX_BATCH),
+        Err(_) => DEFAULT_MAX_BATCH,
+    }
+}
+
+/// `cpuBatchedPrefillEnabled`: enabled by default; `0`/`false`/`off`/`no`
+/// disables it. The string list is Go's, including `n`.
+pub(crate) fn env_enabled() -> bool {
+    match std::env::var(ENABLED_ENV) {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "f" | "false" | "off" | "no" | "n"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// `MANTLE_PREFILL_TILE`: rows per prefill attention tile, clamped to
+/// `[1, MAX_TILE_ROWS]`. Unset or unparsable gives the maximum.
+fn env_prefill_tile() -> usize {
+    match std::env::var(PREFILL_TILE_ENV) {
+        Ok(value) => value
+            .trim()
+            .parse::<i64>()
+            .map(|n| n.clamp(1, DEFAULT_PREFILL_TILE as i64) as usize)
+            .unwrap_or(DEFAULT_PREFILL_TILE),
+        Err(_) => DEFAULT_PREFILL_TILE,
+    }
+}
+
+/// The `[chunk,width]` buffers one chunk reuses. Widths mirror
+/// `sizeBatchScratch`, including the model-wide FFN width and the widest
+/// recurrent kernel state.
+pub(crate) struct BatchScratch {
+    pub(crate) max_batch: usize,
+    pub(crate) hidden: usize,
+    pub(crate) q_dim: usize,
+    pub(crate) kv_stride: usize,
+    pub(crate) ffn: usize,
+    pub(crate) x: Vec<f32>,
+    pub(crate) norm: Vec<f32>,
+    pub(crate) proj: Vec<f32>,
+    pub(crate) q: Vec<f32>,
+    pub(crate) k: Vec<f32>,
+    pub(crate) v: Vec<f32>,
+    pub(crate) attn: Vec<f32>,
+    pub(crate) up: Vec<f32>,
+    pub(crate) gate: Vec<f32>,
+    pub(crate) act: Vec<f32>,
+    pub(crate) sc_proj: Vec<f32>,
+    pub(crate) sc_bx: Vec<f32>,
+    pub(crate) sc_conv: Vec<f32>,
+    pub(crate) attn_gate: Vec<f32>,
+    pub(crate) sc_state: Vec<f32>,
+}
+
+impl BatchScratch {
+    /// `sizeBatchScratch`. Returns `None` when the hidden width is missing, as
+    /// Go leaves `MaxBatch` at zero in that case.
+    pub(crate) fn new(instance: &Instance, max_batch: usize) -> Option<Self> {
+        let hidden = instance.config.embedding_length;
+        if hidden == 0 {
+            return None;
+        }
+        let q_dim = if instance.max_q_dim > 0 {
+            instance.max_q_dim
+        } else {
+            hidden
+        };
+        let kv_stride = if instance.max_kv_stride > 0 {
+            instance.max_kv_stride
+        } else {
+            hidden
+        };
+        let mut ffn = instance.config.ffn_length;
+        let mut conv_state = 0usize;
+        for layer in &instance.layers {
+            ffn = ffn.max(layer.ffn_up.rows());
+            ffn = ffn.max(layer.ffn_gate.rows());
+            ffn = ffn.max(layer.ffn_down.cols());
+            if layer.is_recurrent
+                && let Some(conv) = &layer.short_conv
+                && conv.kernel.cols > 0
+            {
+                conv_state = conv_state.max(conv.kernel.cols - 1);
+            }
+        }
+        if ffn == 0 {
+            ffn = hidden;
+        }
+        let n = max_batch;
+        Some(Self {
+            max_batch: n,
+            hidden,
+            q_dim,
+            kv_stride,
+            ffn,
+            x: vec![0.0; n * hidden],
+            norm: vec![0.0; n * hidden],
+            proj: vec![0.0; n * hidden],
+            q: vec![0.0; n * q_dim],
+            k: vec![0.0; n * kv_stride],
+            v: vec![0.0; n * kv_stride],
+            attn: vec![0.0; n * q_dim],
+            up: vec![0.0; n * ffn],
+            gate: vec![0.0; n * ffn],
+            act: vec![0.0; n * ffn],
+            sc_proj: vec![0.0; n * 3 * hidden],
+            sc_bx: vec![0.0; n * hidden],
+            sc_conv: vec![0.0; n * hidden],
+            attn_gate: vec![0.0; n * q_dim],
+            sc_state: vec![0.0; conv_state * hidden],
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Support gate
+// ---------------------------------------------------------------------------
+
+/// `supportedGemmWeight`: f32 data, or f16/bf16 raw storage.
+fn supported_gemm_weight(weight: &Weight) -> bool {
+    matches!(
+        weight,
+        Weight::Dense { mat, .. }
+            if matches!(mat.dtype, DType::F32 | DType::F16 | DType::BF16)
+    )
+}
+
+/// `batchProjectable`: anything the GEMM reads, plus any quantized payload the
+/// batched or per-row decode kernels can consume.
+fn batch_projectable(weight: &Weight) -> bool {
+    supported_gemm_weight(weight)
+        || (!weight.raw().is_empty() && weight.mat().dtype.requires_aligned64())
+}
+
+/// `batchLayerIneligible`. `ffn_width` is layer 0's FFN width, as in Go.
+fn batch_layer_ineligible(instance: &Instance, index: usize, ffn_width: usize) -> Option<String> {
+    let layer = &instance.layers[index];
+    let hidden = instance.config.embedding_length;
+    let head_dim = instance.head_dim;
+    let q_dim = instance.head_count * head_dim;
+    let kv_stride = instance.max_kv_stride;
+    let why = |message: &str| format!("layer {index}: {message}");
+
+    if layer.mamba.is_some() {
+        // Go's batched path has no Mamba block and its gate refuses the layer.
+        return Some(why("mamba block"));
+    }
+    if layer.layer_scale != 1.0 {
+        return Some(why("non-unit layer scale"));
+    }
+    if layer.fused_q_gate {
+        return Some(why("fused q gate"));
+    }
+    if layer.no_rope {
+        return Some(why("rope disabled"));
+    }
+    for norm in [&layer.attn_q_norm, &layer.attn_k_norm]
+        .into_iter()
+        .flatten()
+    {
+        if norm.len() != head_dim {
+            return Some(why("per-head q/k norm is not [headDim]"));
+        }
+    }
+    if layer.wq_bias.is_some() || layer.wk_bias.is_some() || layer.wv_bias.is_some() {
+        return Some(why("qkv bias"));
+    }
+    if layer.attn_norm.len() != hidden {
+        return Some(why("attention norm is not [hidden]"));
+    }
+    if layer.ffn_norm.len() != hidden {
+        return Some(why("ffn norm is not [hidden]"));
+    }
+    for norm in [&layer.post_attn_norm, &layer.post_ffn_norm]
+        .into_iter()
+        .flatten()
+    {
+        if norm.len() != hidden {
+            return Some(why("post-block norm is not [hidden]"));
+        }
+    }
+    if layer.ffn_up.rows() != ffn_width || layer.ffn_up.cols() != hidden {
+        return Some(why("ffn up projection shape differs"));
+    }
+    if layer.ffn_gate.rows() != ffn_width || layer.ffn_gate.cols() != hidden {
+        return Some(why("ffn gate projection shape differs"));
+    }
+    if layer.ffn_down.rows() != hidden || layer.ffn_down.cols() != ffn_width {
+        return Some(why("ffn down projection shape differs"));
+    }
+    for weight in [&layer.ffn_up, &layer.ffn_gate, &layer.ffn_down] {
+        if !batch_projectable(weight) {
+            return Some(why("unsupported FFN weight dtype"));
+        }
+    }
+
+    if layer.delta_net.is_some() {
+        // The batched path has no Gated DeltaNet block; Go's gate also refuses
+        // it (it is recurrent without a short-conv block).
+        return Some(why(
+            "gated deltanet layer runs the exact token-by-token path",
+        ));
+    }
+
+    if layer.is_recurrent {
+        return batch_shortconv_ineligible(instance, layer, &why);
+    }
+
+    if layer.shared_kv_source.is_some() {
+        return Some(why("shared KV source"));
+    }
+    if layer.value_from_key {
+        return Some(why("value-from-key projection"));
+    }
+    if layer.apply_v_norm {
+        return Some(why("value norm"));
+    }
+    if !layer.attn_type.is_empty()
+        && layer.attn_type != "full_attention"
+        && layer.attn_type != "sliding_attention"
+    {
+        return Some(why("non-full attention type"));
+    }
+    if let Some(gate) = &layer.attn_gate
+        && ((gate.rows() != q_dim && gate.rows() != instance.head_count) || gate.cols() != hidden)
+    {
+        return Some(why("attention gate is not [qDim|heads,hidden]"));
+    }
+    if layer.head_dim != head_dim || layer.head_kv == 0 {
+        return Some(why("head dim or kv head count differs from the instance"));
+    }
+    if layer.head_kv * head_dim != kv_stride {
+        return Some(why("kv stride differs from the instance maximum"));
+    }
+    if layer.attn_cache.cache_len() == 0 || layer.attn_cache.kv_stride() != kv_stride {
+        return Some(why(
+            "attention cache is not a full-size ring of the instance kv stride",
+        ));
+    }
+    let (Some(wq), Some(wk), Some(wv), Some(wo)) = (&layer.wq, &layer.wk, &layer.wv, &layer.wo)
+    else {
+        return Some(why("attention projections are missing"));
+    };
+    if wq.rows() != q_dim || wq.cols() != hidden {
+        return Some(why("query projection is not [qDim,hidden]"));
+    }
+    if wk.rows() != kv_stride || wk.cols() != hidden {
+        return Some(why("key projection is not [kvDim,hidden]"));
+    }
+    if wv.rows() != kv_stride || wv.cols() != hidden {
+        return Some(why("value projection is not [kvDim,hidden]"));
+    }
+    if wo.rows() != hidden || wo.cols() != q_dim {
+        return Some(why("output projection is not [hidden,qDim]"));
+    }
+    for weight in [
+        Some(wq),
+        Some(wk),
+        Some(wv),
+        Some(wo),
+        layer.attn_gate.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !batch_projectable(weight) {
+            return Some(why("unsupported projection weight dtype"));
+        }
+    }
+    None
+}
+
+/// `batchShortConvIneligible`: the batched conv reads the decoded f32 kernel
+/// rows directly, so the shapes and state size must match the per-token block.
+fn batch_shortconv_ineligible(
+    instance: &Instance,
+    layer: &Layer,
+    why: &dyn Fn(&str) -> String,
+) -> Option<String> {
+    let hidden = instance.config.embedding_length;
+    let Some(conv) = &layer.short_conv else {
+        return Some(why("recurrent layer has no short-conv weights"));
+    };
+    if conv.kernel.cols < 1 {
+        return Some(why("short-conv kernel length is zero"));
+    }
+    if conv.kernel.rows != hidden {
+        return Some(why("short-conv kernel is not f32 [hidden,kernelLen]"));
+    }
+    if conv.in_proj.rows() != 3 * hidden || conv.in_proj.cols() != hidden {
+        return Some(why("short-conv in projection is not [3*hidden,hidden]"));
+    }
+    if conv.out_proj.rows() != hidden || conv.out_proj.cols() != hidden {
+        return Some(why("short-conv out projection is not [hidden,hidden]"));
+    }
+    if conv.state.len() != (conv.kernel.cols - 1) * hidden {
+        return Some(why("short-conv state size does not match the kernel"));
+    }
+    for weight in [&conv.in_proj, &conv.out_proj] {
+        if !batch_projectable(weight) {
+            return Some(why("unsupported short-conv projection weight dtype"));
+        }
+    }
+    None
+}
+
+/// `batchIneligibleReason`: the first failed gate condition, or `None` when the
+/// whole prompt can run batched. Pure: it never touches state.
+pub(crate) fn ineligible_reason(
+    instance: &Instance,
+    tokens: &[i32],
+    pos: usize,
+    max_context: usize,
+    scores_len: usize,
+    max_batch: usize,
+) -> Option<String> {
+    let cfg = &instance.config;
+    let hidden = cfg.embedding_length;
+    let n = tokens.len();
+    if matches!(cfg.arch.as_str(), "gemma3_text" | "gemma4") {
+        // The Gemma block path (one-centred norms, per-layer inputs, shared KV,
+        // local/global rope and BF16 activation rounding) runs exactly in the
+        // per-token forward; batching it is a separate optimisation.
+        return Some(format!(
+            "architecture {} runs the exact token-by-token path",
+            cfg.arch
+        ));
+    }
+    if instance.gemma4_per_layer.is_some() {
+        return Some("per-layer input model runs the exact token-by-token path".into());
+    }
+    if n < 2 {
+        return Some(format!("prompt has {n} token(s); a batch needs at least 2"));
+    }
+    if hidden == 0 || cfg.vocab_size == 0 {
+        return Some("config is missing embedding length or vocab size".into());
+    }
+    if instance.head_count == 0 || instance.head_dim == 0 {
+        return Some("config is missing head count or head dim".into());
+    }
+    if max_batch == 0 {
+        return Some("batch scratch is not allocated".into());
+    }
+    if pos + n > max_context {
+        return Some(format!(
+            "batch of {n} at position {pos} exceeds context {max_context}"
+        ));
+    }
+    if scores_len < pos + n {
+        return Some("attention scores scratch is smaller than the prompt window".into());
+    }
+    if instance.embeddings.rows() != cfg.vocab_size || instance.embeddings.cols() != hidden {
+        return Some("embeddings are not [vocab,hidden]".into());
+    }
+    if instance.output.rows() != cfg.vocab_size || instance.output.cols() != hidden {
+        return Some("output projection is not [vocab,hidden]".into());
+    }
+    if !batch_projectable(&instance.output) {
+        return Some("output projection dtype is not supported".into());
+    }
+    for &tok in tokens {
+        if tok < 0 || tok as usize >= cfg.vocab_size {
+            return Some(format!("token id {tok} is out of range"));
+        }
+    }
+    if instance.layers.is_empty() {
+        return Some("model has no layers".into());
+    }
+    let ffn_width = instance.layers[0].ffn_up.rows();
+    if ffn_width == 0 {
+        return Some("layer 0 has no dense FFN weights".into());
+    }
+    for index in 0..instance.layers.len() {
+        if let Some(reason) = batch_layer_ineligible(instance, index, ffn_width) {
+            return Some(reason);
+        }
+    }
+    let chunk = n.min(max_batch);
+    let q_dim = instance.head_count * instance.head_dim;
+    let kv_stride = instance.max_kv_stride;
+    // The buffers are allocated at exactly this capacity, so the check below
+    // mirrors Go's and documents the invariant rather than guarding a runtime
+    // allocation.
+    let need = chunk
+        .checked_mul(hidden)
+        .zip(chunk.checked_mul(q_dim))
+        .zip(chunk.checked_mul(kv_stride))
+        .zip(chunk.checked_mul(ffn_width));
+    if need.is_none() {
+        return Some("batch scratch size overflows".into());
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+/// Which rows of a chunk produce logits (Go's `logitEmit`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Emit {
+    None,
+    Last,
+    All,
+}
+
+/// What one chunk produced.
+struct ChunkResult {
+    /// Selected rows' logits, in row order.
+    rows: Vec<Vec<f32>>,
+    /// Every row's final residual before the output norm, when requested.
+    hidden: Option<Vec<f32>>,
+}
+
+/// `prefillTokens`: batched chunks when eligible, otherwise the exact
+/// per-token loop.
+pub(crate) fn prefill(model: &mut Model, tokens: &[i32]) -> Result<Vec<f32>, ForwardError> {
+    if tokens.is_empty() {
+        return Err(shape_error("prompt", "no tokens to prefill"));
+    }
+    if tokens.len() > model.max_context().saturating_sub(model.pos) {
+        return Err(ForwardError::ContextExceeded {
+            pos: model.pos,
+            max: model.max_context(),
+        });
+    }
+
+    let disabled = model.batch.is_none();
+    let reason = if disabled {
+        Some("batched prefill is disabled".to_string())
+    } else {
+        ineligible_reason(
+            &model.instance,
+            tokens,
+            model.pos,
+            model.max_context(),
+            model.scratch.scores.len(),
+            model.max_batch,
+        )
+    };
+
+    if let Some(reason) = reason {
+        model.prefill_fallbacks += 1;
+        model.prefill_stats = PrefillStats {
+            batched: false,
+            prompt_tokens: tokens.len(),
+            chunks: 0,
+            fallback_reason: Some(reason),
+        };
+        let mut last = Vec::new();
+        for &tok in tokens {
+            last = model.forward_token(tok)?;
+        }
+        return Ok(last);
+    }
+
+    // Pre-flight every KV slot the prompt will touch, exactly as Go does. This
+    // only allocates backing storage; no cache contents change, so a later
+    // error could still be surfaced without pretending the prompt ran.
+    let start_pos = model.pos;
+    preflight_caches(&mut model.instance, start_pos, tokens.len());
+
+    let result = {
+        let Model {
+            instance,
+            scratch,
+            batch,
+            config,
+            hidden_taps,
+            ..
+        } = model;
+        let batch = batch.as_mut().expect("gate accepted without scratch");
+        run_chunks(
+            instance,
+            scratch,
+            batch,
+            config,
+            hidden_taps,
+            tokens,
+            start_pos,
+            Emit::Last,
+            false,
+        )
+    };
+
+    match result {
+        Ok(result) => {
+            model.pos += tokens.len();
+            model.prefill_stats = PrefillStats {
+                batched: true,
+                prompt_tokens: tokens.len(),
+                chunks: tokens.len().div_ceil(model.max_batch),
+                fallback_reason: None,
+            };
+            Ok(result.rows.into_iter().next_back().unwrap_or_default())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Whether a causal batch of `n` tokens would run the batched path right now.
+/// Go's `CanBatchForward`; `n == 0` is refused.
+pub fn can_batch(model: &Model, n: usize) -> bool {
+    if n == 0 || model.batch.is_none() {
+        return false;
+    }
+    let probe = vec![0i32; n];
+    ineligible_reason(
+        &model.instance,
+        &probe,
+        model.pos,
+        model.max_context(),
+        model.scratch.scores.len(),
+        model.max_batch,
+    )
+    .is_none()
+}
+
+/// Go's `ForwardTokens`: every position's logits, in order, through the batched
+/// path when eligible and the exact per-token path otherwise.
+pub(crate) fn forward_tokens(
+    model: &mut Model,
+    tokens: &[i32],
+) -> Result<Vec<Vec<f32>>, ForwardError> {
+    if tokens.is_empty() {
+        return Err(shape_error("prompt", "no tokens to process"));
+    }
+    if tokens.len() > model.max_context().saturating_sub(model.pos) {
+        return Err(ForwardError::ContextExceeded {
+            pos: model.pos,
+            max: model.max_context(),
+        });
+    }
+    if can_batch(model, tokens.len()) {
+        let start_pos = model.pos;
+        preflight_caches(&mut model.instance, start_pos, tokens.len());
+        let result = {
+            let Model {
+                instance,
+                scratch,
+                batch,
+                config,
+                hidden_taps,
+                ..
+            } = model;
+            let batch = batch.as_mut().expect("gate accepted without scratch");
+            run_chunks(
+                instance,
+                scratch,
+                batch,
+                config,
+                hidden_taps,
+                tokens,
+                start_pos,
+                Emit::All,
+                false,
+            )
+        }?;
+        model.pos += tokens.len();
+        return Ok(result.rows);
+    }
+    let mut rows = Vec::with_capacity(tokens.len());
+    for &tok in tokens {
+        rows.push(model.forward_token(tok)?);
+    }
+    Ok(rows)
+}
+
+/// Go's `ForwardBlockNonCausal`: one block at `Pos..Pos+n-1` where every row
+/// attends to the cached context and to all block rows. The block's K/V rows are
+/// written to the cache but `Pos` is left unchanged, so the next store at those
+/// positions replaces them. Returns every row's logits and final residual.
+#[allow(clippy::type_complexity)]
+pub(crate) fn block_non_causal(
+    model: &mut Model,
+    tokens: &[i32],
+) -> Result<Vec<(Vec<f32>, Vec<f32>)>, ForwardError> {
+    let n = tokens.len();
+    if !(2..=model.max_batch).contains(&n) {
+        return Err(shape_error(
+            "non-causal block",
+            format!("{n} tokens outside [2,{}]", model.max_batch),
+        ));
+    }
+    if tokens.len() > model.max_context().saturating_sub(model.pos) {
+        return Err(ForwardError::ContextExceeded {
+            pos: model.pos,
+            max: model.max_context(),
+        });
+    }
+    if let Some(reason) = ineligible_reason(
+        &model.instance,
+        tokens,
+        model.pos,
+        model.max_context(),
+        model.scratch.scores.len(),
+        model.max_batch,
+    ) {
+        return Err(ForwardError::Unsupported {
+            tensor: "non-causal block".to_string(),
+            message: reason,
+        });
+    }
+    if let Some(reason) = non_causal_ineligible(&model.instance) {
+        return Err(ForwardError::Unsupported {
+            tensor: "non-causal block".to_string(),
+            message: reason,
+        });
+    }
+    // A non-causal block stores every row before any row attends, which is only
+    // valid while the block does not wrap the ring.
+    for (index, layer) in model.instance.layers.iter().enumerate() {
+        let cache_len = layer.attn_cache.cache_len();
+        if cache_len > 0 && model.pos + n > cache_len {
+            return Err(shape_error(
+                "non-causal block",
+                format!(
+                    "layer {index} cache of {cache_len} cannot hold positions up to {}",
+                    model.pos + n
+                ),
+            ));
+        }
+    }
+    let start_pos = model.pos;
+    preflight_caches(&mut model.instance, start_pos, n);
+    // The draft path runs even when batched prefill is disabled, exactly as
+    // Go's ForwardBlockNonCausal does; allocate a local chunk buffer then.
+    let mut local;
+    let result = {
+        let Model {
+            instance,
+            scratch,
+            batch,
+            config,
+            hidden_taps,
+            ..
+        } = model;
+        let batch = match batch.as_mut() {
+            Some(batch) => batch,
+            None => {
+                local = BatchScratch::new(instance, n).ok_or_else(|| {
+                    shape_error("non-causal block", "cannot allocate a batch scratch")
+                })?;
+                &mut local
+            }
+        };
+        run_chunks(
+            instance,
+            scratch,
+            batch,
+            config,
+            hidden_taps,
+            tokens,
+            start_pos,
+            Emit::All,
+            true,
+        )?
+    };
+    let hidden = result
+        .hidden
+        .ok_or_else(|| shape_error("non-causal block", "hidden rows were not captured"))?;
+    let hidden_width = model.dims.hidden;
+    let rows = result
+        .rows
+        .into_iter()
+        .enumerate()
+        .map(|(r, logits)| {
+            let start = r * hidden_width;
+            (logits, hidden[start..start + hidden_width].to_vec())
+        })
+        .collect();
+    Ok(rows)
+}
+
+/// Why a non-causal block of `n` tokens cannot run (Go's
+/// `batchIneligibleReasonMode(tokens, true)`). Used at draft load time.
+pub(crate) fn block_non_causal_ineligible(model: &Model, n: usize) -> Option<String> {
+    if n < 2 || n > model.max_batch {
+        return Some(format!(
+            "block of {n} tokens outside [2,{}]",
+            model.max_batch
+        ));
+    }
+    let probe = vec![0i32; n];
+    if let Some(reason) = ineligible_reason(
+        &model.instance,
+        &probe,
+        model.pos,
+        model.max_context(),
+        model.scratch.scores.len(),
+        model.max_batch,
+    ) {
+        return Some(reason);
+    }
+    non_causal_ineligible(&model.instance)
+}
+
+/// Layer features a non-causal block does not reproduce (Go's
+/// `nonCausalIneligible`).
+fn non_causal_ineligible(instance: &Instance) -> Option<String> {
+    for (index, layer) in instance.layers.iter().enumerate() {
+        let why = |what: &str| format!("layer {index}: {what}");
+        if layer.is_recurrent {
+            return Some(why("recurrent block in a non-causal block"));
+        }
+        if layer.delta_net.is_some() {
+            return Some(why("deltanet block in a non-causal block"));
+        }
+        if layer.mamba.is_some() {
+            return Some(why("mamba block in a non-causal block"));
+        }
+        if layer.moe.is_some() {
+            return Some(why("mixture-of-experts FFN in a non-causal block"));
+        }
+        if layer.gemma4_ple.is_some() || layer.gemma4_moe.is_some() {
+            return Some(why("gemma4 block in a non-causal block"));
+        }
+        if layer.attn_gate.is_some() || layer.fused_q_gate {
+            return Some(why("gated attention in a non-causal block"));
+        }
+        if layer.attn_window > 0 || layer.attn_type == "sliding_attention" {
+            return Some(why("sliding window in a non-causal block"));
+        }
+        if layer.post_attn_norm.is_some() || layer.post_ffn_norm.is_some() {
+            return Some(why("sandwich norm in a non-causal block"));
+        }
+    }
+    None
+}
+
+/// `EnsurePos` for every attention cache and every position the prompt writes.
+fn preflight_caches(instance: &mut Instance, start_pos: usize, n: usize) {
+    for layer in &mut instance.layers {
+        let cache = &mut layer.attn_cache;
+        let cache_len = cache.cache_len();
+        if cache_len == 0 {
+            continue;
+        }
+        for r in 0..n {
+            cache.ensure_pos((start_pos + r) % cache_len);
+        }
+    }
+}
+
+/// Record one layer's residual rows into the tap buffer. Disabled capture is a
+/// length check, as in Go.
+fn capture_tap_batch(taps: &mut HiddenTaps, layer: i32, rows: usize, x: &[f32], hidden: usize) {
+    let slot = taps.slot_for(layer);
+    if slot < 0 {
+        return;
+    }
+    for r in 0..rows {
+        let start = r * hidden;
+        taps.store_row(slot, r, &x[start..start + hidden]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_chunks(
+    instance: &mut Instance,
+    scratch: &mut Scratch,
+    batch: &mut BatchScratch,
+    config: &ForwardConfig,
+    taps: &mut HiddenTaps,
+    tokens: &[i32],
+    start_pos: usize,
+    emit: Emit,
+    non_causal: bool,
+) -> Result<ChunkResult, ForwardError> {
+    let max_batch = batch.max_batch;
+    let mut rows = Vec::new();
+    let mut all_hidden = Vec::new();
+    let mut captured = false;
+    let mut start = 0usize;
+    while start < tokens.len() {
+        let end = (start + max_batch).min(tokens.len());
+        let chunk_emit = match emit {
+            Emit::All => Emit::All,
+            Emit::Last if end == tokens.len() => Emit::Last,
+            _ => Emit::None,
+        };
+        let mut hidden_rows = Vec::new();
+        let result = chunk_forward(
+            instance,
+            scratch,
+            batch,
+            config,
+            taps,
+            &tokens[start..end],
+            start_pos + start,
+            chunk_emit,
+            non_causal,
+            if non_causal {
+                Some(&mut hidden_rows)
+            } else {
+                None
+            },
+        )?;
+        rows.extend(result);
+        if non_causal {
+            all_hidden.extend_from_slice(&hidden_rows);
+            captured = true;
+        }
+        start = end;
+    }
+    Ok(ChunkResult {
+        rows,
+        hidden: if captured { Some(all_hidden) } else { None },
+    })
+}
+
+/// Go's `batchHeadRows`: a small BF16 batch or a batched quantized projection.
+fn batch_head_rows(weight: &Weight, n: usize) -> bool {
+    use_small_batch_bf16(weight, n) || (n >= 2 && can_batch_quant(&quant_mat_for_batch(weight)))
+}
+
+/// Apply the LM-head multiplier and final softcap (Go's `finishLogits`).
+fn finish_logits(config: &ForwardConfig, logits: &mut [f32]) {
+    if config.lm_head_multiplier != 0.0 && config.lm_head_multiplier != 1.0 {
+        let scale = config.lm_head_multiplier;
+        for value in logits.iter_mut() {
+            *value *= scale;
+        }
+    }
+    if config.final_logit_softcap > 0.0 {
+        let softcap = config.final_logit_softcap;
+        for value in logits.iter_mut() {
+            *value = mantle_ops::activations::fast_tanh(*value / softcap) * softcap;
+        }
+    }
+}
+
+/// `batchPrefillChunk.forEachRow`.
+#[allow(clippy::too_many_arguments)]
+fn chunk_forward(
+    instance: &mut Instance,
+    scratch: &mut Scratch,
+    batch: &mut BatchScratch,
+    config: &ForwardConfig,
+    taps: &mut HiddenTaps,
+    tokens: &[i32],
+    start_pos: usize,
+    emit: Emit,
+    non_causal: bool,
+    hidden_out: Option<&mut Vec<f32>>,
+) -> Result<Vec<Vec<f32>>, ForwardError> {
+    let n = tokens.len();
+    let hidden = batch.hidden;
+    let eps = instance.rms_epsilon;
+    let use_gelu = instance.config.hidden_act.contains("gelu");
+
+    // Taps describe the forward just performed, so the row counter restarts
+    // per chunk.
+    taps.reset_rows();
+
+    for (r, &tok) in tokens.iter().enumerate() {
+        embed_row(
+            &instance.embeddings,
+            tok as usize,
+            &mut batch.x[r * hidden..(r + 1) * hidden],
+        )?;
+    }
+    if config.embedding_multiplier != 0.0 && config.embedding_multiplier != 1.0 {
+        let scale = config.embedding_multiplier;
+        for value in &mut batch.x[..n * hidden] {
+            *value *= scale;
+        }
+    }
+    if instance.mu_p_scale != 1.0 {
+        let scale = instance.mu_p_scale;
+        for value in &mut batch.x[..n * hidden] {
+            *value *= scale;
+        }
+    }
+
+    // Hidden taps: the embedding output (layer -1) then each layer's post-FFN
+    // residual. Read-only.
+    capture_tap_batch(taps, -1, n, &batch.x, hidden);
+
+    for index in 0..instance.layers.len() {
+        for r in 0..n {
+            let row = r * hidden;
+            rms_norm(
+                &mut batch.norm[row..row + hidden],
+                &batch.x[row..row + hidden],
+                &instance.layers[index].attn_norm.values,
+                eps,
+            );
+        }
+        if instance.layers[index].is_recurrent {
+            shortconv_block(instance, scratch, batch, index, n)?;
+        } else {
+            attention_block(
+                instance, scratch, batch, config, index, start_pos, n, non_causal,
+            )?;
+        }
+        add_block_residual(
+            batch,
+            instance.layers[index].post_attn_norm.as_ref(),
+            n,
+            eps,
+            residual_scale(config),
+        );
+
+        for r in 0..n {
+            let row = r * hidden;
+            rms_norm(
+                &mut batch.norm[row..row + hidden],
+                &batch.x[row..row + hidden],
+                &instance.layers[index].ffn_norm.values,
+                eps,
+            );
+        }
+        ffn_block(instance, scratch, batch, index, n, use_gelu)?;
+        add_block_residual(
+            batch,
+            instance.layers[index].post_ffn_norm.as_ref(),
+            n,
+            eps,
+            residual_scale(config),
+        );
+        capture_tap_batch(taps, index as i32, n, &batch.x, hidden);
+    }
+
+    if let Some(out) = hidden_out {
+        out.clear();
+        out.extend_from_slice(&batch.x[..n * hidden]);
+    }
+
+    let vocab = instance.config.vocab_size;
+    match emit {
+        Emit::None => Ok(Vec::new()),
+        Emit::Last => {
+            // `FusedRMSNormMatVec` on the last row. CPU ops have no fused
+            // kernel, so this is the same RMSNorm + matvec the per-token output
+            // head runs.
+            let row = (n - 1) * hidden;
+            rms_norm(
+                &mut scratch.norm[..hidden],
+                &batch.x[row..row + hidden],
+                &instance.output_norm.values,
+                eps,
+            );
+            matvec(
+                &mut scratch.logits[..vocab],
+                &instance.output,
+                &scratch.norm[..hidden],
+                &mut scratch.quant_q16,
+                &mut scratch.quant_scales,
+            )?;
+            finish_logits(config, &mut scratch.logits[..vocab]);
+            Ok(vec![scratch.logits[..vocab].to_vec()])
+        }
+        Emit::All if batch_head_rows(&instance.output, n) => {
+            for r in 0..n {
+                let row = r * hidden;
+                rms_norm(
+                    &mut batch.norm[row..row + hidden],
+                    &batch.x[row..row + hidden],
+                    &instance.output_norm.values,
+                    eps,
+                );
+            }
+            let mut block = vec![0.0f32; n * vocab];
+            project_rows(
+                &mut block,
+                &instance.output,
+                &batch.norm[..n * hidden],
+                n,
+                &mut scratch.quant_q16,
+                &mut scratch.quant_scales,
+            )?;
+            let mut rows = Vec::with_capacity(n);
+            for r in 0..n {
+                let mut row = block[r * vocab..(r + 1) * vocab].to_vec();
+                finish_logits(config, &mut row);
+                rows.push(row);
+            }
+            Ok(rows)
+        }
+        Emit::All => {
+            let mut rows = Vec::with_capacity(n);
+            for r in 0..n {
+                let row = r * hidden;
+                rms_norm(
+                    &mut scratch.norm[..hidden],
+                    &batch.x[row..row + hidden],
+                    &instance.output_norm.values,
+                    eps,
+                );
+                matvec(
+                    &mut scratch.logits[..vocab],
+                    &instance.output,
+                    &scratch.norm[..hidden],
+                    &mut scratch.quant_q16,
+                    &mut scratch.quant_scales,
+                )?;
+                finish_logits(config, &mut scratch.logits[..vocab]);
+                rows.push(scratch.logits[..vocab].to_vec());
+            }
+            Ok(rows)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Projection dispatcher
+// ---------------------------------------------------------------------------
+
+/// `useSmallBatchBF16`.
+fn use_small_batch_bf16(weight: &Weight, n: usize) -> bool {
+    (1..=SMALL_BATCH_MAX_ROWS).contains(&n)
+        && cpu::features().avx2
+        && matches!(
+            weight,
+            Weight::Dense { mat, .. } if mat.dtype == DType::BF16
+        )
+        && !weight.raw().is_empty()
+}
+
+/// `projectRowsWithQuant`: small-batch BF16, batched quantized, tiled GEMM, or
+/// one matvec per row, in Go's order.
+pub(crate) fn project_rows(
+    dst: &mut [f32],
+    weight: &Weight,
+    src: &[f32],
+    n: usize,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    let rows = weight.rows();
+    let cols = weight.cols();
+    if rows == 0 || cols == 0 || n == 0 {
+        return Ok(());
+    }
+    if dst.len() < n * rows || src.len() < n * cols {
+        return Err(shape_error(
+            weight.name(),
+            format!(
+                "batched projection needs {n} rows but buffers hold {} x {}",
+                dst.len(),
+                src.len()
+            ),
+        ));
+    }
+    let dst = &mut dst[..n * rows];
+    let src = &src[..n * cols];
+
+    if use_small_batch_bf16(weight, n) {
+        let mat = weight.mat();
+        let w = Bf16Mat {
+            rows: mat.rows,
+            cols: mat.cols,
+            stride: mat.stride,
+            raw: mat.raw(),
+        };
+        matmat_bf16(dst, &w, src, n);
+        return Ok(());
+    }
+    if n >= 2 {
+        let quant = quant_mat_for_batch(weight);
+        if can_batch_quant(&quant) {
+            matmat_quant(dst, &quant, src, n);
+            return Ok(());
+        }
+    }
+    if n > 1 && supported_gemm_weight(weight) {
+        let config = select_gemm_config(n, cols, rows);
+        let weight_ref = weight_ref(weight)?;
+        let mut c = MatMut {
+            rows: n,
+            cols: rows,
+            stride: rows,
+            data: dst,
+        };
+        let a = MatRef {
+            rows: n,
+            cols,
+            stride: cols,
+            data: src,
+        };
+        gemm_par_wt(config, &mut c, &a, &weight_ref, 1.0, 0.0, 0);
+        return Ok(());
+    }
+    for r in 0..n {
+        matvec(
+            &mut dst[r * rows..(r + 1) * rows],
+            weight,
+            &src[r * cols..(r + 1) * cols],
+            quant_q16,
+            quant_scales,
+        )?;
+    }
+    Ok(())
+}
+
+/// The `GemmParWT` weight view for a dense f32/f16/bf16 projection.
+fn weight_ref(weight: &Weight) -> Result<WeightRef<'_>, ForwardError> {
+    let Weight::Dense { mat, .. } = weight else {
+        return Err(shape_error(
+            weight.name(),
+            "tiled GEMM needs a dense weight",
+        ));
+    };
+    match mat.dtype {
+        DType::F32 => {
+            let data = bytes_as_f32(mat.raw())
+                .ok_or_else(|| shape_error(weight.name(), "f32 payload cannot be viewed as f32"))?;
+            Ok(WeightRef::F32(MatRef {
+                rows: mat.rows,
+                cols: mat.cols,
+                stride: mat.stride,
+                data,
+            }))
+        }
+        DType::F16 | DType::BF16 => Ok(WeightRef::Raw {
+            rows: mat.rows,
+            cols: mat.cols,
+            stride: mat.stride,
+            dtype: mat.dtype,
+            raw: mat.raw(),
+        }),
+        other => Err(shape_error(
+            weight.name(),
+            format!("tiled GEMM dtype {other}"),
+        )),
+    }
+}
+
+fn project(
+    scratch: &mut Scratch,
+    dst: &mut [f32],
+    weight: &Weight,
+    src: &[f32],
+    n: usize,
+) -> Result<(), ForwardError> {
+    project_rows(
+        dst,
+        weight,
+        src,
+        n,
+        &mut scratch.quant_q16,
+        &mut scratch.quant_scales,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Attention block
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn attention_block(
+    instance: &mut Instance,
+    scratch: &mut Scratch,
+    batch: &mut BatchScratch,
+    config: &ForwardConfig,
+    index: usize,
+    start_pos: usize,
+    n: usize,
+    non_causal: bool,
+) -> Result<(), ForwardError> {
+    let n_head = instance.head_count;
+    let head_dim = instance.head_dim;
+    let hidden = batch.hidden;
+    let q_dim = batch.q_dim;
+    let kv_stride = batch.kv_stride;
+    let eps = instance.rms_epsilon;
+
+    let BatchScratch {
+        norm,
+        proj,
+        q,
+        k,
+        v,
+        attn,
+        attn_gate,
+        ..
+    } = batch;
+    let norm_s = &norm[..n * hidden];
+
+    let (window, scale, cache_len) = {
+        let layer = &instance.layers[index];
+        let kv_heads = layer.head_kv;
+        let (wq, wk, wv) = match (&layer.wq, &layer.wk, &layer.wv) {
+            (Some(wq), Some(wk), Some(wv)) => (wq, wk, wv),
+            _ => {
+                return Err(shape_error(
+                    &format!("layer {index} attention"),
+                    "missing attention projections",
+                ));
+            }
+        };
+        project(scratch, &mut q[..n * q_dim], wq, norm_s, n)?;
+        project(scratch, &mut k[..n * kv_stride], wk, norm_s, n)?;
+        project(scratch, &mut v[..n * kv_stride], wv, norm_s, n)?;
+
+        for r in 0..n {
+            if let Some(weight) = &layer.attn_q_norm {
+                head_norm(
+                    &mut q[r * q_dim..(r + 1) * q_dim],
+                    weight,
+                    head_dim,
+                    n_head,
+                    eps,
+                    &mut scratch.head_tmp,
+                )?;
+            }
+            if let Some(weight) = &layer.attn_k_norm {
+                head_norm(
+                    &mut k[r * kv_stride..(r + 1) * kv_stride],
+                    weight,
+                    head_dim,
+                    kv_heads,
+                    eps,
+                    &mut scratch.head_tmp,
+                )?;
+            }
+        }
+
+        let apply =
+            !layer.no_rope && (!instance.rope_local_only || layer.attn_type != "full_attention");
+        if apply {
+            let (inv_freq, rope_scale) = layer.rope(instance);
+            if !inv_freq.is_empty() {
+                for r in 0..n {
+                    let pos = start_pos + r;
+                    apply_rope_checked(
+                        &mut q[r * q_dim..(r + 1) * q_dim],
+                        n_head,
+                        head_dim,
+                        pos,
+                        inv_freq,
+                        rope_scale,
+                    )?;
+                    apply_rope_checked(
+                        &mut k[r * kv_stride..(r + 1) * kv_stride],
+                        kv_heads,
+                        head_dim,
+                        pos,
+                        inv_freq,
+                        rope_scale,
+                    )?;
+                }
+            }
+        }
+
+        let mut scale = layer.attn_scale;
+        if scale == 0.0 {
+            scale = (1.0 / (head_dim as f64).sqrt()) as f32;
+        }
+        (layer.attn_window, scale, layer.attn_cache.cache_len())
+    };
+    let softcap = config.attn_logit_softcap;
+
+    // Position t lives in cache slot t%cacheLen. Storing every row before
+    // attending is only equivalent while the chunk does not wrap the ring;
+    // once it wraps, interleave store and attend per row, as Go does. A
+    // non-causal block refuses a wrapping chunk before it reaches here.
+    if non_causal {
+        for r in 0..n {
+            store_row(instance, index, start_pos, r, kv_stride, &k[..], &v[..]);
+        }
+        if n > 0 {
+            let last = (start_pos + n - 1) % cache_len;
+            instance.layers[index].attn_cache.ensure_pos(last);
+        }
+        attend_rows(
+            instance,
+            softcap,
+            index,
+            start_pos,
+            n,
+            &q[..],
+            &mut attn[..],
+            true,
+        );
+    } else if start_pos + n > cache_len {
+        for r in 0..n {
+            store_row(instance, index, start_pos, r, kv_stride, &k[..], &v[..]);
+            attend_row(
+                instance,
+                scratch,
+                &q[..],
+                &mut attn[..],
+                index,
+                start_pos,
+                r,
+                n_head,
+                head_dim,
+                kv_stride,
+                window,
+                scale,
+                softcap,
+                cache_len,
+            );
+        }
+    } else {
+        for r in 0..n {
+            store_row(instance, index, start_pos, r, kv_stride, &k[..], &v[..]);
+        }
+        if n > 0 {
+            let last = (start_pos + n - 1) % cache_len;
+            instance.layers[index].attn_cache.ensure_pos(last);
+        }
+        attend_rows(
+            instance,
+            softcap,
+            index,
+            start_pos,
+            n,
+            &q[..],
+            &mut attn[..],
+            false,
+        );
+    }
+
+    let layer = &instance.layers[index];
+    if let Some(gate_weight) = &layer.attn_gate {
+        let gate_rows = gate_weight.rows();
+        project(
+            scratch,
+            &mut attn_gate[..n * gate_rows],
+            gate_weight,
+            norm_s,
+            n,
+        )?;
+        if gate_rows == n_head && n_head != q_dim {
+            for r in 0..n {
+                let row = &mut attn[r * q_dim..(r + 1) * q_dim];
+                let gate = &attn_gate[r * gate_rows..(r + 1) * gate_rows];
+                for h in 0..n_head {
+                    let s = mantle_ops::activations::sigmoid(gate[h]);
+                    for value in &mut row[h * head_dim..(h + 1) * head_dim] {
+                        *value *= s;
+                    }
+                }
+            }
+        } else {
+            for r in 0..n {
+                apply_attn_output_gate(
+                    &attn_gate[r * gate_rows..(r + 1) * gate_rows],
+                    &mut scratch.gate_sig,
+                    &mut attn[r * q_dim..(r + 1) * q_dim],
+                    n_head,
+                    head_dim,
+                );
+            }
+        }
+    }
+
+    let wo = layer
+        .wo
+        .as_ref()
+        .ok_or_else(|| shape_error(&format!("layer {index} o_proj"), "missing weight"))?;
+    project(scratch, &mut proj[..n * hidden], wo, &attn[..n * q_dim], n)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_row(
+    instance: &mut Instance,
+    index: usize,
+    start_pos: usize,
+    r: usize,
+    kv_stride: usize,
+    k: &[f32],
+    v: &[f32],
+) {
+    let cache = &mut instance.layers[index].attn_cache;
+    let cache_pos = (start_pos + r) % cache.cache_len();
+    cache.ensure_pos(cache_pos);
+    cache.store(
+        cache_pos,
+        &k[r * kv_stride..(r + 1) * kv_stride],
+        &v[r * kv_stride..(r + 1) * kv_stride],
+    );
+}
+
+/// Attend every row of the chunk in tiles of consecutive positions.
+///
+/// Caller contract: the chunk does not wrap the attention ring, so every store
+/// is already in the cache and rows write disjoint output rows while reading
+/// only the cache. A tile shares one K-row conversion and one V-row read across
+/// its rows ([`run_attn_prefill`]); tiles are independent, so they run in
+/// parallel. Each worker keeps its own score and output scratch, so nothing is
+/// shared but the cache and the read-only query rows.
+#[allow(clippy::too_many_arguments)]
+fn attend_rows(
+    instance: &Instance,
+    softcap: f32,
+    index: usize,
+    start_pos: usize,
+    n: usize,
+    q: &[f32],
+    attn: &mut [f32],
+    non_causal: bool,
+) {
+    let layer = &instance.layers[index];
+    let cache_len = layer.attn_cache.cache_len();
+    if n == 0 || cache_len == 0 {
+        return;
+    }
+    let n_head = instance.head_count;
+    let head_dim = instance.head_dim;
+    let kv_heads = layer.head_kv;
+    let kv_stride = instance.max_kv_stride;
+    let window = layer.attn_window;
+    let mut scale = layer.attn_scale;
+    if scale == 0.0 {
+        scale = (1.0 / (head_dim as f64).sqrt()) as f32;
+    }
+    let cache: &AttnCache = &layer.attn_cache;
+    let q_dim = n_head * head_dim;
+    // Widest grouping one pass can hold: heads that share a KV head are grouped
+    // up to MAX_GROUP, so this bounds the score buffer from above.
+    let group = n_head.min(mantle_attn::simd::MAX_GROUP);
+    // Widest window any row of the chunk reads.
+    let widest = if window > 0 {
+        window.min(start_pos + n)
+    } else {
+        start_pos + n
+    };
+    let want = env_prefill_tile();
+    let rows = (TILE_SCORE_BUDGET / (group * widest.max(1))).clamp(1, want);
+    let scores_len = mantle_attn::prefill::tile_scores_len(rows, group, widest);
+    let out_len = mantle_attn::prefill::tile_out_len(head_dim);
+
+    attn[..n * q_dim]
+        .par_chunks_mut(rows * q_dim)
+        .enumerate()
+        .for_each_init(
+            || (vec![0.0f32; scores_len], vec![0.0f32; out_len]),
+            |(scores, tile_out), (tile, rows_out)| {
+                let first = tile * rows;
+                let mut ctxs: Vec<AttnContext<'_, '_>> = Vec::with_capacity(rows);
+                for (local, out_row) in rows_out.chunks_mut(q_dim).enumerate() {
+                    let r = first + local;
+                    // A non-causal block's rows all read the whole block from
+                    // position zero through its last row.
+                    let (pos, start) = if non_causal {
+                        (start_pos + n - 1, 0)
+                    } else {
+                        let pos = start_pos + r;
+                        let start = if window > 0 {
+                            pos.saturating_sub(window - 1)
+                        } else {
+                            0
+                        };
+                        (pos, start)
+                    };
+                    let (k8, k8s) = match cache.k_q8() {
+                        Some((k, s)) => (Some(k), Some(s)),
+                        None => (None, None),
+                    };
+                    let (v8, v8s) = match cache.v_q8() {
+                        Some((v, s)) => (Some(v), Some(s)),
+                        None => (None, None),
+                    };
+                    ctxs.push(AttnContext {
+                        q: &q[r * q_dim..(r + 1) * q_dim],
+                        cache_k: cache.k_f32(),
+                        cache_v: cache.v_f32(),
+                        cache_k16: cache.k_f16(),
+                        cache_v16: cache.v_f16(),
+                        cache_kq8: k8,
+                        cache_vq8: v8,
+                        cache_kq8s: k8s,
+                        cache_vq8s: v8s,
+                        attn_out: out_row,
+                        ops: None,
+                        pos,
+                        start,
+                        kv_stride,
+                        head_dim,
+                        n_head,
+                        kv_heads,
+                        scale,
+                        softcap,
+                        cache_len,
+                    });
+                }
+                run_attn_prefill(&mut ctxs, scores, tile_out);
+            },
+        );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attend_row(
+    instance: &Instance,
+    scratch: &mut Scratch,
+    q: &[f32],
+    attn: &mut [f32],
+    index: usize,
+    start_pos: usize,
+    r: usize,
+    n_head: usize,
+    head_dim: usize,
+    kv_stride: usize,
+    window: usize,
+    scale: f32,
+    softcap: f32,
+    cache_len: usize,
+) {
+    let pos = start_pos + r;
+    let start = if window > 0 {
+        pos.saturating_sub(window - 1)
+    } else {
+        0
+    };
+    let cache: &AttnCache = &instance.layers[index].attn_cache;
+    let (k8, k8s) = match cache.k_q8() {
+        Some((k, s)) => (Some(k), Some(s)),
+        None => (None, None),
+    };
+    let (v8, v8s) = match cache.v_q8() {
+        Some((v, s)) => (Some(v), Some(s)),
+        None => (None, None),
+    };
+    let mut ctx = AttnContext {
+        q: &q[r * n_head * head_dim..],
+        cache_k: cache.k_f32(),
+        cache_v: cache.v_f32(),
+        cache_k16: cache.k_f16(),
+        cache_v16: cache.v_f16(),
+        cache_kq8: k8,
+        cache_vq8: v8,
+        cache_kq8s: k8s,
+        cache_vq8s: v8s,
+        attn_out: &mut attn[r * n_head * head_dim..],
+        ops: None,
+        pos,
+        start,
+        kv_stride,
+        head_dim,
+        n_head,
+        kv_heads: instance.layers[index].head_kv,
+        scale,
+        softcap,
+        cache_len,
+    };
+    run_attn_heads(&mut ctx, &mut scratch.scores, 0, n_head);
+}
+
+// ---------------------------------------------------------------------------
+// Recurrent short-conv block
+// ---------------------------------------------------------------------------
+
+fn shortconv_block(
+    instance: &mut Instance,
+    scratch: &mut Scratch,
+    batch: &mut BatchScratch,
+    index: usize,
+    n: usize,
+) -> Result<(), ForwardError> {
+    let hidden = batch.hidden;
+    let in_rows = 3 * hidden;
+    let BatchScratch {
+        norm,
+        proj,
+        sc_proj,
+        sc_bx,
+        sc_conv,
+        sc_state,
+        ..
+    } = batch;
+    let norm_s = &norm[..n * hidden];
+
+    {
+        let conv = instance.layers[index]
+            .short_conv
+            .as_ref()
+            .ok_or_else(|| shape_error(&format!("layer {index}"), "missing short-conv"))?;
+        project(
+            scratch,
+            &mut sc_proj[..n * in_rows],
+            &conv.in_proj,
+            norm_s,
+            n,
+        )?;
+    }
+
+    for r in 0..n {
+        let row = &sc_proj[r * in_rows..(r + 1) * in_rows];
+        let bx = &mut sc_bx[r * hidden..(r + 1) * hidden];
+        for i in 0..hidden {
+            bx[i] = row[i] * row[2 * hidden + i];
+        }
+    }
+
+    {
+        let conv = instance.layers[index]
+            .short_conv
+            .as_ref()
+            .ok_or_else(|| shape_error(&format!("layer {index}"), "missing short-conv"))?;
+        let kernel = &conv.kernel;
+        let kernel_len = kernel.cols;
+        let state = &conv.state;
+        for r in 0..n {
+            let conv_row = &mut sc_conv[r * hidden..(r + 1) * hidden];
+            for i in 0..hidden {
+                let row = kernel.row(i);
+                let mut sum = 0.0f32;
+                for k in 0..kernel_len - 1 {
+                    let j = r as isize - kernel_len as isize + 1 + k as isize;
+                    let value = if j >= 0 {
+                        sc_bx[j as usize * hidden + i]
+                    } else {
+                        state[(r + k) * hidden + i]
+                    };
+                    sum += row[k] * value;
+                }
+                sum += row[kernel_len - 1] * sc_bx[r * hidden + i];
+                conv_row[i] = sum;
+            }
+            let c = &sc_proj[r * in_rows + hidden..r * in_rows + 2 * hidden];
+            for i in 0..hidden {
+                conv_row[i] *= c[i];
+            }
+        }
+    }
+
+    {
+        let conv = instance.layers[index]
+            .short_conv
+            .as_ref()
+            .ok_or_else(|| shape_error(&format!("layer {index}"), "missing short-conv"))?;
+        project(
+            scratch,
+            &mut proj[..n * hidden],
+            &conv.out_proj,
+            &sc_conv[..n * hidden],
+            n,
+        )?;
+    }
+
+    let conv = instance.layers[index]
+        .short_conv
+        .as_mut()
+        .ok_or_else(|| shape_error(&format!("layer {index}"), "missing short-conv"))?;
+    let kernel_len = conv.kernel.cols;
+    if kernel_len > 1 {
+        let state = &mut conv.state;
+        let old = &mut sc_state[..(kernel_len - 1) * hidden];
+        old.copy_from_slice(&state[..(kernel_len - 1) * hidden]);
+        for k in 0..kernel_len - 1 {
+            let dst = &mut state[k * hidden..(k + 1) * hidden];
+            let row = n as isize - kernel_len as isize + 1 + k as isize;
+            if row >= 0 {
+                let r = row as usize;
+                dst.copy_from_slice(&sc_bx[r * hidden..(r + 1) * hidden]);
+            } else {
+                let r = n + k;
+                dst.copy_from_slice(&old[r * hidden..(r + 1) * hidden]);
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// FFN block
+// ---------------------------------------------------------------------------
+
+fn ffn_block(
+    instance: &Instance,
+    scratch: &mut Scratch,
+    batch: &mut BatchScratch,
+    index: usize,
+    n: usize,
+    use_gelu: bool,
+) -> Result<(), ForwardError> {
+    let hidden = batch.hidden;
+    let ffn = batch.ffn;
+    let layer = &instance.layers[index];
+    let BatchScratch {
+        norm,
+        proj,
+        up,
+        gate,
+        act,
+        ..
+    } = batch;
+    let norm_s = &norm[..n * hidden];
+
+    project(scratch, &mut up[..n * ffn], &layer.ffn_up, norm_s, n)?;
+    project(scratch, &mut gate[..n * ffn], &layer.ffn_gate, norm_s, n)?;
+    for r in 0..n {
+        let act_row = &mut act[r * ffn..(r + 1) * ffn];
+        let gate_row = &gate[r * ffn..(r + 1) * ffn];
+        let up_row = &up[r * ffn..(r + 1) * ffn];
+        if use_gelu {
+            gelu_vec(act_row, gate_row);
+        } else {
+            silu_vec(act_row, gate_row);
+        }
+        for i in 0..ffn {
+            act_row[i] *= up_row[i];
+        }
+    }
+    project(
+        scratch,
+        &mut proj[..n * hidden],
+        &layer.ffn_down,
+        &act[..n * ffn],
+        n,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Residual add
+// ---------------------------------------------------------------------------
+
+fn add_block_residual(
+    batch: &mut BatchScratch,
+    post_norm: Option<&LoadedVec>,
+    n: usize,
+    eps: f32,
+    scale: f32,
+) {
+    let hidden = batch.hidden;
+    let BatchScratch { x, norm, proj, .. } = batch;
+    if let Some(weight) = post_norm {
+        for r in 0..n {
+            let row = r * hidden;
+            rms_norm(
+                &mut norm[row..row + hidden],
+                &proj[row..row + hidden],
+                &weight.values,
+                eps,
+            );
+            add_residual(
+                &mut x[row..row + hidden],
+                &norm[row..row + hidden],
+                hidden,
+                scale,
+            );
+        }
+        return;
+    }
+    for r in 0..n {
+        let row = r * hidden;
+        add_residual(
+            &mut x[row..row + hidden],
+            &proj[row..row + hidden],
+            hidden,
+            scale,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::forward::Model;
+    use crate::kv::AttnCache;
+    use crate::loader::{LoadOptions, load_model};
+
+    /// Force the ring cache shorter than the prompt so the store/attend
+    /// interleave branch runs. Quantized weights keep the batched kernels
+    /// bit-identical to the per-token path, so any difference is this branch.
+    #[test]
+    fn ring_wrap_matches_token_by_token() {
+        let dir = std::env::var("MANTLE_MCF_DIR").unwrap_or_else(|_| "/work/models/mcf".into());
+        let path = Path::new(&dir).join("Qwen3-0.6B.k4.mcf");
+        if !path.exists() {
+            return;
+        }
+        let instance = load_model(&path, 0, &LoadOptions::default()).expect("load model");
+        let vocab = instance.config.vocab_size;
+        let ids: Vec<i32> = (0..24).map(|i| ((i * 7 + 3) % vocab) as i32).collect();
+
+        let mut batched = Model::new(instance).expect("model");
+        let instance = load_model(&path, 0, &LoadOptions::default()).expect("load model");
+        let mut reference = Model::new(instance).expect("model");
+        shrink_caches(&mut batched, 12);
+        shrink_caches(&mut reference, 12);
+
+        batched.prefill(&ids[..7]).expect("first prefill");
+        for &tok in &ids[..7] {
+            reference.forward_token(tok).expect("forward");
+        }
+        // Positions 7..17 wrap a 12-slot ring.
+        let a = batched.prefill(&ids[7..17]).expect("wrapped prefill");
+        let mut b = Vec::new();
+        for &tok in &ids[7..17] {
+            b = reference.forward_token(tok).expect("forward");
+        }
+        assert_eq!(batched.position(), reference.position());
+        assert_eq!(a.len(), b.len());
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "logits[{i}]: {x} != {y}");
+        }
+        for (index, (la, lb)) in batched
+            .instance
+            .layers
+            .iter()
+            .zip(&reference.instance.layers)
+            .enumerate()
+        {
+            assert_eq!(
+                la.attn_cache.k_f32().map(<[f32]>::len),
+                lb.attn_cache.k_f32().map(<[f32]>::len),
+                "layer {index} cache length"
+            );
+            let ka = la.attn_cache.k_f32().unwrap_or(&[]);
+            let kb = lb.attn_cache.k_f32().unwrap_or(&[]);
+            assert_eq!(ka, kb, "layer {index} K");
+            let va = la.attn_cache.v_f32().unwrap_or(&[]);
+            let vb = lb.attn_cache.v_f32().unwrap_or(&[]);
+            assert_eq!(va, vb, "layer {index} V");
+        }
+    }
+
+    fn shrink_caches(model: &mut Model, cache_len: usize) {
+        for layer in &mut model.instance.layers {
+            if layer.attn_cache.kv_stride() == 0 {
+                continue;
+            }
+            let dtype = layer.attn_cache.dtype();
+            let stride = layer.attn_cache.kv_stride();
+            layer.attn_cache = AttnCache::new(dtype, stride, cache_len);
+        }
+    }
+}

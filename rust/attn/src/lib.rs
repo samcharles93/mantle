@@ -19,6 +19,10 @@
 //! * Softmax supplied by the caller through [`SoftmaxOp`], or the default
 //!   `ops::softmax` when no op is set.
 //!
+//! Batched prefill attention lives in [`prefill`]: a tile of consecutive query
+//! rows shares one K-row conversion and one V-row read, and every output lane is
+//! bit-identical to [`run_attn_heads`] on the same row.
+//!
 //! # Parity
 //!
 //! Outputs are bit-identical to the Go kernel on the reference machine
@@ -26,6 +30,7 @@
 //! AVX-512/AVX2/scalar dispatch mirrors Go's; the f16, q8 and value-vector
 //! kernels live in [`simd`].
 
+pub mod prefill;
 pub mod simd;
 
 use mantle_ops::fastmath::fast_exp;

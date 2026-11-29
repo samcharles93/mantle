@@ -100,6 +100,7 @@ impl Weight {
 #[derive(Clone, Debug)]
 pub struct ConvKernel {
     pub name: String,
+    pub dtype: mcf::DType,
     pub rows: usize,
     pub cols: usize,
     pub data: Vec<f32>,
@@ -123,6 +124,89 @@ pub struct ShortConvLayer {
     pub state: Vec<f32>,
 }
 
+/// The Gated DeltaNet (`linear_attention`) block of one Qwen3.5 layer.
+///
+/// Mirrors `core.DeltaNetLayer`: five projections, a depthwise conv kernel, the
+/// gated norm weights and the per-value-head gates, plus the two recurrent
+/// buffers with the exact lengths Go allocates at load time.
+pub struct DeltaNetLayer {
+    pub qkv_proj: Weight,
+    pub a_proj: Weight,
+    pub b_proj: Weight,
+    pub z_proj: Weight,
+    pub out_proj: Weight,
+    pub conv: ConvKernel,
+    pub norm: LoadedVec,
+    pub a_log: LoadedVec,
+    pub dt_bias: LoadedVec,
+    pub num_key_heads: usize,
+    pub num_value_heads: usize,
+    pub head_key_dim: usize,
+    pub head_value_dim: usize,
+    pub key_dim: usize,
+    pub value_dim: usize,
+    /// `(kernel_len - 1) * conv_dim` floats, oldest first.
+    pub conv_state: Vec<f32>,
+    /// `num_value_heads * head_key_dim * head_value_dim` floats.
+    pub recurrent_state: Vec<f32>,
+}
+
+/// The Mamba block of one Falcon-H1 hybrid layer (`core.MambaLayer`).
+///
+/// The block runs beside the attention block, not instead of it: Falcon-H1 adds
+/// the two branch outputs before the residual. `conv_state` and `ssm_state` are
+/// the exact lengths Go allocates at load time (`(kernel - 1) * conv_channels`
+/// and `heads * head_dim * d_state`).
+pub struct MambaLayer {
+    pub in_proj: Weight,
+    pub out_proj: Weight,
+    pub conv: ConvKernel,
+    /// `conv1d.bias`, absent when the checkpoint does not store one.
+    pub conv_bias: Option<LoadedVec>,
+    pub a_log: LoadedVec,
+    pub d: LoadedVec,
+    pub dt_bias: LoadedVec,
+    /// The per-block RMS norm, only for checkpoints that set `mamba_rms_norm`.
+    pub norm: Option<LoadedVec>,
+    pub inner: usize,
+    pub head_count: usize,
+    pub head_dim: usize,
+    pub d_state: usize,
+    pub groups: usize,
+    pub group_size: usize,
+    pub conv_kernel: usize,
+    pub conv_channels: usize,
+    /// `(conv_kernel - 1) * conv_channels` floats, oldest first.
+    pub conv_state: Vec<f32>,
+    /// `head_count * head_dim * d_state` floats, per head and channel.
+    pub ssm_state: Vec<f32>,
+}
+
+/// One expert of a mixture-of-experts FFN (`core.MoEExpert`).
+pub struct MoEExpert {
+    pub up: Weight,
+    pub gate: Weight,
+    pub down: Weight,
+}
+
+/// The always-on shared expert (`core.MoEShared`).
+pub struct MoEShared {
+    pub up: Weight,
+    pub gate: Weight,
+    pub down: Weight,
+    pub intermediate: usize,
+}
+
+/// A mixture-of-experts block (`core.MoELayer`).
+pub struct MoELayer {
+    pub router: Weight,
+    pub expert_bias: LoadedVec,
+    pub shared: MoEShared,
+    pub experts: Vec<MoEExpert>,
+    pub top_k: usize,
+    pub route_scale: f32,
+}
+
 /// A 1-D tensor decoded to f32 (norms, biases), with its source name and dtype.
 #[derive(Clone, Debug)]
 pub struct LoadedVec {
@@ -138,6 +222,179 @@ impl LoadedVec {
 
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+}
+
+/// Hidden-state capture for a loaded model (Go's `core.HiddenTaps`).
+///
+/// The buffer holds only the rows of the most recent forward, not a
+/// whole-context cache. Capture is opt-in and costs one length check per tap
+/// site when disabled. `layers` lists decoder layer indices in concatenation
+/// order; `-1` selects the embedding output. The list is caller-supplied and
+/// never inferred from the container.
+#[derive(Clone, Debug)]
+pub struct HiddenTaps {
+    layers: Vec<i32>,
+    slots: Vec<i32>,
+    embedding_slot: i32,
+    host: Vec<f32>,
+    hidden: usize,
+    capacity: usize,
+    rows: usize,
+}
+
+impl Default for HiddenTaps {
+    fn default() -> Self {
+        Self {
+            layers: Vec::new(),
+            slots: Vec::new(),
+            embedding_slot: -1,
+            host: Vec::new(),
+            hidden: 0,
+            capacity: 0,
+            rows: 0,
+        }
+    }
+}
+
+impl HiddenTaps {
+    /// Go's `SetHiddenTapLayers` validation and allocation.
+    pub fn configure(
+        &mut self,
+        layers: &[i32],
+        capacity: usize,
+        layer_count: usize,
+        hidden: usize,
+    ) -> Result<(), String> {
+        if layers.is_empty() {
+            *self = Self::default();
+            return Ok(());
+        }
+        if hidden == 0 {
+            return Err("model has no embedding length".to_string());
+        }
+        if capacity == 0 {
+            return Err("capacity must be positive".to_string());
+        }
+        let mut previous = -2i32;
+        for &layer in layers {
+            if layer < -1 || layer >= layer_count as i32 {
+                return Err(format!(
+                    "hidden tap layer {layer} out of range [-1, {}]",
+                    layer_count as i32 - 1
+                ));
+            }
+            if layer <= previous {
+                return Err(format!(
+                    "hidden tap layers must be strictly increasing: {layer} follows {previous}"
+                ));
+            }
+            previous = layer;
+        }
+        let row_floats = capacity
+            .checked_mul(hidden)
+            .ok_or_else(|| "row size overflows usize".to_string())?;
+        let total = row_floats
+            .checked_mul(layers.len())
+            .ok_or_else(|| "buffer size overflows usize".to_string())?;
+        let mut slots = vec![-1i32; layer_count];
+        let mut embedding_slot = -1i32;
+        for (slot, &layer) in layers.iter().enumerate() {
+            if layer == -1 {
+                embedding_slot = slot as i32;
+            } else {
+                slots[layer as usize] = slot as i32;
+            }
+        }
+        *self = Self {
+            layers: layers.to_vec(),
+            slots,
+            embedding_slot,
+            host: vec![0.0; total],
+            hidden,
+            capacity,
+            rows: 0,
+        };
+        Ok(())
+    }
+
+    pub fn enabled(&self) -> bool {
+        !self.layers.is_empty()
+    }
+
+    pub fn layers(&self) -> &[i32] {
+        &self.layers
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// The whole slot-major buffer, `layers.len() * capacity * hidden` floats.
+    pub fn host(&self) -> &[f32] {
+        &self.host
+    }
+
+    /// The tap slot for decoder `layer`, or -1 when it is not tapped.
+    /// `layer == -1` selects the embedding output.
+    pub fn slot_for(&self, layer: i32) -> i32 {
+        if !self.enabled() {
+            return -1;
+        }
+        if layer == -1 {
+            return self.embedding_slot;
+        }
+        if layer < 0 || layer as usize >= self.slots.len() {
+            return -1;
+        }
+        self.slots[layer as usize]
+    }
+
+    /// One tap row, or `None` when the slot or row is out of range.
+    pub fn row(&self, slot: usize, row: usize) -> Option<&[f32]> {
+        if slot >= self.layers.len() || row >= self.capacity || self.hidden == 0 {
+            return None;
+        }
+        let base = (slot * self.capacity + row) * self.hidden;
+        self.host.get(base..base + self.hidden)
+    }
+
+    /// Start a forward: `rows` always describes the forward just performed.
+    pub fn reset_rows(&mut self) {
+        if !self.layers.is_empty() {
+            self.rows = 0;
+        }
+    }
+
+    /// Go's `StoreRow`: an untapped slot or out-of-range row is ignored.
+    pub fn store_row(&mut self, slot: i32, row: usize, x: &[f32]) {
+        if slot < 0 || row >= self.capacity || x.len() < self.hidden {
+            return;
+        }
+        let base = (slot as usize * self.capacity + row) * self.hidden;
+        let Some(dst) = self.host.get_mut(base..base + self.hidden) else {
+            return;
+        };
+        dst.copy_from_slice(&x[..self.hidden]);
+        if row + 1 > self.rows {
+            self.rows = row + 1;
+        }
+    }
+
+    /// Store row `row` for the tap slot of `layer`, when tapped.
+    pub fn store(&mut self, layer: i32, row: usize, x: &[f32]) {
+        let slot = self.slot_for(layer);
+        if slot >= 0 {
+            self.store_row(slot, row, x);
+        }
     }
 }
 
@@ -163,6 +420,91 @@ pub struct ModelConfig {
     pub attention_bias: bool,
     pub hidden_act: String,
     pub cache_type: KvDtype,
+    /// `embedding_multiplier`; 0 and 1 both mean unscaled, as in Go.
+    pub embedding_multiplier: f32,
+    /// `lm_head_multiplier`; Go derives it from `logits_scaling` when unset.
+    pub lm_head_multiplier: f32,
+    /// `final_logit_softcapping`; 0 disables it.
+    pub final_logit_softcap: f32,
+    /// `attn_logit_softcapping`; 0 disables it.
+    pub attn_logit_softcap: f32,
+    /// `residual_multiplier`, normalised to 1 when unset.
+    pub residual_scale: f32,
+    /// `attention_in_multiplier`; 0 and 1 both mean unscaled, as in Go.
+    pub attention_in_multiplier: f32,
+    /// `attention_out_multiplier`; 0 and 1 both mean unscaled, as in Go.
+    pub attention_out_multiplier: f32,
+    /// `ssm_in_multiplier`; applied to the Mamba block input when not 0 or 1.
+    pub ssm_in_multiplier: f32,
+    /// `ssm_out_multiplier`; applied to the Mamba block output when not 0 or 1.
+    pub ssm_out_multiplier: f32,
+    /// `mamba_rms_norm`: the gated RMS norm instead of the gate multiply.
+    pub mamba_rms_norm: bool,
+    /// `mamba_norm_before_gate`: norm before gating, or after.
+    pub mamba_norm_before_gate: bool,
+    /// `time_step_min`, `time_step_max`, `time_step_floor` (Go keeps f64).
+    pub time_step_min: f64,
+    pub time_step_max: f64,
+    pub time_step_floor: f64,
+    /// Mamba block geometry, all zero when the model has no Mamba layers.
+    pub mamba_inner: usize,
+    pub mamba_head_count: usize,
+    pub mamba_head_dim: usize,
+    pub mamba_d_state: usize,
+    pub mamba_groups: usize,
+    pub mamba_conv_channels: usize,
+    pub mamba_conv_kernel: usize,
+}
+
+/// The Gemma 4 per-layer input model (`core.Gemma4PerLayerInputModel`).
+///
+/// `embeddings` is `[vocab, layer_count * hidden_size]`; `projection` maps the
+/// residual stream to the same total width, one segment per decoder layer.
+pub struct Gemma4PerLayerInputs {
+    pub embeddings: Weight,
+    pub projection: Weight,
+    pub projection_norm: LoadedVec,
+    /// `hidden_size_per_layer_input`, the width of one segment.
+    pub hidden_size: usize,
+    pub layer_count: usize,
+    pub embedding_scale: f32,
+    pub projection_scale: f32,
+    pub input_scale: f32,
+}
+
+impl Gemma4PerLayerInputs {
+    pub fn total_size(&self) -> usize {
+        self.layer_count * self.hidden_size
+    }
+}
+
+/// One layer's per-layer input gate/projection (`core.Gemma4PLELayer`).
+pub struct Gemma4PleLayer {
+    pub input_gate: Weight,
+    pub projection: Weight,
+    pub post_norm: LoadedVec,
+}
+
+/// One expert of a Gemma 4 MoE block. Unused by the E2B/E4B checkpoints, which
+/// set `enable_moe_block: false`; the loader rejects a checkpoint that enables
+/// the block rather than silently running the dense FFN.
+pub struct Gemma4MoEExpert {
+    pub gate_up: Weight,
+    pub down: Weight,
+}
+
+/// A Gemma 4 MoE block (`core.Gemma4MoELayer`).
+pub struct Gemma4MoELayer {
+    pub router_proj: Weight,
+    pub router_scale: Vec<f32>,
+    pub router_per_expert_scale: Vec<f32>,
+    pub pre_norm2: Vec<f32>,
+    pub post_norm1: Vec<f32>,
+    pub post_norm2: Vec<f32>,
+    pub experts: Vec<Gemma4MoEExpert>,
+    pub top_k: usize,
+    pub intermediate: usize,
+    pub scalar_root_size: f32,
 }
 
 /// One decoder layer.
@@ -189,7 +531,18 @@ pub struct Layer {
     pub rope_inv_freq: Option<Vec<f64>>,
     pub rope_attn_scale: f32,
     pub layer_scale: f32,
+    /// The raw `layer_scalar` tensor behind [`Layer::layer_scale`], when the
+    /// architecture stores one; kept for the loader manifest.
+    pub layer_scalar: Option<LoadedVec>,
     pub ffn_activation: String,
+    /// Go's `RoundActivationsBF16`, set for every `gemma4` layer.
+    pub round_activations_bf16: bool,
+    /// Gemma 4 per-layer input gate/projection, when the config declares one.
+    pub gemma4_ple: Option<Gemma4PleLayer>,
+    /// Gemma 4 MoE block, when `enable_moe_block` is set. The E2B/E4B
+    /// checkpoints leave it disabled, so this is `None` for every model in the
+    /// corpus.
+    pub gemma4_moe: Option<Gemma4MoELayer>,
 
     pub attn_norm: LoadedVec,
     pub post_attn_norm: Option<LoadedVec>,
@@ -211,8 +564,20 @@ pub struct Layer {
 
     pub attn_gate: Option<Weight>,
 
-    /// The recurrent short-conv block; set exactly when `is_recurrent`.
+    /// The recurrent short-conv block; set exactly when `is_recurrent` and the
+    /// layer is an LFM2/LFM3 conv layer.
     pub short_conv: Option<ShortConvLayer>,
+
+    /// The Gated DeltaNet block; set exactly when `is_recurrent` and the layer
+    /// is a Qwen3.5 `linear_attention` layer.
+    pub delta_net: Option<DeltaNetLayer>,
+
+    /// The Mamba block of a Falcon-H1 hybrid layer. It runs alongside the
+    /// attention block and its output is added to the attention output.
+    pub mamba: Option<MambaLayer>,
+
+    /// A mixture-of-experts FFN block that replaces the dense FFN.
+    pub moe: Option<MoELayer>,
 
     pub ffn_up: Weight,
     pub ffn_gate: Weight,
@@ -266,6 +631,8 @@ pub struct Instance {
     pub rope_attn_scale_local: f32,
     pub mu_p_scale: f32,
     pub rope_local_only: bool,
+    /// Present only when the config sets `hidden_size_per_layer_input`.
+    pub gemma4_per_layer: Option<Gemma4PerLayerInputs>,
 }
 
 impl Instance {
@@ -278,5 +645,48 @@ impl Instance {
             self.max_context,
             self.rope_attn_scale,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HiddenTaps;
+
+    #[test]
+    fn hidden_taps_slots_and_rows() {
+        let mut taps = HiddenTaps::default();
+        assert!(!taps.enabled());
+        assert_eq!(taps.slot_for(-1), -1);
+        taps.configure(&[-1, 1, 3], 2, 4, 3).expect("configure");
+        assert!(taps.enabled());
+        assert_eq!(taps.slot_for(-1), 0);
+        assert_eq!(taps.slot_for(0), -1);
+        assert_eq!(taps.slot_for(1), 1);
+        assert_eq!(taps.slot_for(3), 2);
+        assert_eq!(taps.slot_for(4), -1);
+        assert_eq!(taps.rows(), 0);
+        taps.store(1, 0, &[1.0, 2.0, 3.0]);
+        taps.store(3, 1, &[4.0, 5.0, 6.0]);
+        assert_eq!(taps.rows(), 2);
+        assert_eq!(taps.row(1, 0), Some(&[1.0, 2.0, 3.0][..]));
+        assert_eq!(taps.row(2, 1), Some(&[4.0, 5.0, 6.0][..]));
+        // An untapped layer or out-of-range row is ignored.
+        taps.store(0, 0, &[9.0, 9.0, 9.0]);
+        taps.store(1, 2, &[9.0, 9.0, 9.0]);
+        assert_eq!(taps.row(0, 0), Some(&[0.0, 0.0, 0.0][..]));
+        taps.reset_rows();
+        assert_eq!(taps.rows(), 0);
+    }
+
+    #[test]
+    fn hidden_tap_lists_are_validated() {
+        let mut taps = HiddenTaps::default();
+        assert!(taps.configure(&[0, 0], 1, 4, 3).is_err());
+        assert!(taps.configure(&[4], 1, 4, 3).is_err());
+        assert!(taps.configure(&[-2], 1, 4, 3).is_err());
+        assert!(taps.configure(&[0], 0, 4, 3).is_err());
+        taps.configure(&[], 1, 4, 3).expect("empty disables");
+        assert!(!taps.enabled());
+        assert!(taps.host().is_empty());
     }
 }

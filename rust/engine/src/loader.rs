@@ -13,19 +13,24 @@
 //! are rejected with [`LoadError::Unsupported`] rather than guessed at.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use mantle_gemm::layout::{MAX_BLOCKS_PER_ROW, is_packed4_dtype};
 use mantle_gemm::quant::{QuantMat, build_packed4x8, build_quant_cache};
 use mantle_kernels::cpu;
 use mantle_model::{
-    ArchNames, ArchSpec, HFConfig, detect_arch, gomath, layer_zero_tail_rope_for_config,
-    load_hf_config_bytes, rope_scaling_for_config, rotary_dim_for_config,
+    ArchNames, ArchSpec, HFConfig, detect_arch, gomath, layer_rope_for_config,
+    layer_zero_tail_rope_for_config, load_hf_config_bytes, rope_scaling_for_config,
+    rotary_dim_for_config, round_float32_to_bf16,
 };
 use mcf::{DType, SectionType};
 
 use crate::kv::{AttnCache, KvDtype};
 use crate::model::{Mat, ModelError, ModelFile, element_size};
-use crate::runtime::{ConvKernel, Instance, Layer, LoadedVec, ModelConfig, ShortConvLayer, Weight};
+use crate::runtime::{
+    ConvKernel, Gemma4PerLayerInputs, Gemma4PleLayer, Instance, Layer, LoadedVec, MambaLayer,
+    ModelConfig, ShortConvLayer, Weight,
+};
 
 /// Errors from loading a dense model.
 ///
@@ -172,16 +177,87 @@ pub fn load_model_with_config(
     let mut cfg = load_hf_config_bytes(config_json)?;
     let spec = detect_arch(&mut cfg)?;
     ensure_supported_arch(&spec)?;
-    if cfg.vision_config.is_some() || cfg.audio_encoder_config.is_some() {
+    if (cfg.vision_config.is_some() || cfg.audio_encoder_config.is_some())
+        && !matches!(spec.name.as_str(), "gemma4" | "qwen3_5")
+    {
         return Err(LoadError::Unsupported(
             "vision/audio towers are outside the dense text slice".to_string(),
         ));
     }
+    load_model_with_spec(model, cfg, &spec, None, max_context, opts)
+}
+
+/// Tensor-sharing inputs for a DSpark draft: the draft container carries
+/// neither an embedding nor an LM head, so both come from the paired target.
+pub(crate) struct SharedTensors {
+    pub embeddings: Weight,
+    pub output: Weight,
+}
+
+/// The architecture naming of a Qwen3 DSpark draft (`model.DSparkDraftSpec`):
+/// standard Qwen3 decoder layers with the `model.` prefix stripped, no
+/// embedding, no LM-head candidates, and `norm.weight` as the output norm.
+pub(crate) fn dspark_draft_spec() -> ArchSpec {
+    fn name(template: &'static str) -> Option<mantle_model::NameFn> {
+        Some(Arc::new(move |layer: i64| {
+            template.replace("%d", &layer.to_string())
+        }))
+    }
+    fn names(first: &'static str, second: &'static str) -> Option<mantle_model::NameListFn> {
+        Some(Arc::new(move |layer: i64| {
+            let layer = layer.to_string();
+            vec![first.replace("%d", &layer), second.replace("%d", &layer)]
+        }))
+    }
+    ArchSpec {
+        name: "qwen3_dspark".to_string(),
+        has_qk_norm: true,
+        names: ArchNames {
+            embedding: String::new(),
+            output_norm: "norm.weight".to_string(),
+            output_candidates: None,
+            attn_norm: name("layers.%d.input_layernorm.weight"),
+            ffn_norm: name("layers.%d.post_attention_layernorm.weight"),
+            q_norm_candidates: names(
+                "layers.%d.self_attn.q_norm.weight",
+                "layers.%d.self_attn.q_layernorm.weight",
+            ),
+            k_norm_candidates: names(
+                "layers.%d.self_attn.k_norm.weight",
+                "layers.%d.self_attn.k_layernorm.weight",
+            ),
+            wq: name("layers.%d.self_attn.q_proj.weight"),
+            wk: name("layers.%d.self_attn.k_proj.weight"),
+            wv: name("layers.%d.self_attn.v_proj.weight"),
+            wo: name("layers.%d.self_attn.o_proj.weight"),
+            wq_bias: name("layers.%d.self_attn.q_proj.bias"),
+            wk_bias: name("layers.%d.self_attn.k_proj.bias"),
+            wv_bias: name("layers.%d.self_attn.v_proj.bias"),
+            ffn_up: name("layers.%d.mlp.up_proj.weight"),
+            ffn_gate: name("layers.%d.mlp.gate_proj.weight"),
+            ffn_down: name("layers.%d.mlp.down_proj.weight"),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}
+
+/// Load a draft decoder with an explicit architecture spec and optional shared
+/// embeddings/output, skipping architecture detection. The DSpark draft config
+/// declares `Qwen3DSparkModel`, which `detect_arch` does not map.
+fn load_model_with_spec(
+    model: &ModelFile,
+    mut cfg: HFConfig,
+    spec: &ArchSpec,
+    shared: Option<SharedTensors>,
+    max_context: usize,
+    opts: &LoadOptions,
+) -> Result<Instance, LoadError> {
     let names = &spec.names;
 
-    validate_layer_types(&cfg, &spec)?;
+    validate_layer_types(&cfg, spec)?;
 
-    let block_count = block_count_for_config(&cfg, &spec)?;
+    let block_count = block_count_for_config(&cfg, spec)?;
     if cfg.max_position_embeddings <= 0 {
         return Err(LoadError::Shape {
             name: "config".to_string(),
@@ -281,7 +357,7 @@ pub fn load_model_with_config(
     let vocab_size = to_usize(cfg.vocab_size, "vocab_size")?;
     let max_position = to_usize(cfg.max_position_embeddings, "max_position_embeddings")?;
 
-    let (layer_cfgs, layer_types) = build_layer_load_configs(&cfg, &spec, block_count, head_dim)?;
+    let (layer_cfgs, layer_types) = build_layer_load_configs(&cfg, spec, block_count, head_dim)?;
     let mut head_count_kv = Vec::with_capacity(block_count);
     let mut max_head_dim = head_dim;
     let mut max_head_kv = 0usize;
@@ -356,7 +432,7 @@ pub fn load_model_with_config(
     )?;
     let num_dense_layers = cfg.num_dense_layers.clamp(0, block_count as i64) as usize;
 
-    let config = ModelConfig {
+    let mut config = ModelConfig {
         arch: spec.name.clone(),
         block_count,
         embedding_length: hidden_size,
@@ -376,27 +452,58 @@ pub fn load_model_with_config(
         attention_bias: cfg.attention_bias,
         hidden_act: cfg.hidden_activation.clone(),
         cache_type: opts.cache_type,
+        embedding_multiplier: cfg.embedding_multiplier as f32,
+        lm_head_multiplier: lm_head_multiplier(&cfg) as f32,
+        final_logit_softcap: cfg.final_logit_softcapping as f32,
+        attn_logit_softcap: cfg.attn_logit_softcapping as f32,
+        residual_scale: if cfg.residual_multiplier != 0.0 {
+            cfg.residual_multiplier as f32
+        } else {
+            1.0
+        },
+        attention_in_multiplier: cfg.attention_in_multiplier as f32,
+        attention_out_multiplier: cfg.attention_out_multiplier as f32,
+        ssm_in_multiplier: cfg.ssm_in_multiplier as f32,
+        ssm_out_multiplier: cfg.ssm_out_multiplier as f32,
+        mamba_rms_norm: cfg.mamba_rms_norm,
+        mamba_norm_before_gate: cfg.mamba_norm_before_gate,
+        time_step_min: cfg.time_step_min,
+        time_step_max: cfg.time_step_max,
+        time_step_floor: cfg.time_step_floor,
+        mamba_inner: 0,
+        mamba_head_count: 0,
+        mamba_head_dim: 0,
+        mamba_d_state: 0,
+        mamba_groups: 0,
+        mamba_conv_channels: 0,
+        mamba_conv_kernel: 0,
     };
 
-    let embeddings = load_mat(model, &names.embedding, false, opts)?;
     let output_norm = load_vec(model, &names.output_norm)?;
-    let output_candidates = match &names.output_candidates {
-        Some(candidates) => candidates(),
-        None => vec![names.embedding.clone()],
-    };
-    let output = load_mat_candidates(model, &output_candidates, false, opts)?.ok_or_else(|| {
-        LoadError::MissingCandidates {
-            what: "output projection".to_string(),
-            candidates: output_candidates.clone(),
-        }
-    })?;
+    let (embeddings, output) =
+        match shared {
+            Some(shared) => (shared.embeddings, shared.output),
+            None => {
+                let embeddings = load_mat(model, &names.embedding, false, opts)?;
+                let output_candidates = match &names.output_candidates {
+                    Some(candidates) => candidates(),
+                    None => vec![names.embedding.clone()],
+                };
+                let output = load_mat_candidates(model, &output_candidates, false, opts)?
+                    .ok_or_else(|| LoadError::MissingCandidates {
+                        what: "output projection".to_string(),
+                        candidates: output_candidates.clone(),
+                    })?;
+                (embeddings, output)
+            }
+        };
 
     let mut layers = Vec::with_capacity(block_count);
     for (index, lc) in layer_cfgs.iter().enumerate() {
         layers.push(load_layer(
             model,
             &cfg,
-            &spec,
+            spec,
             index,
             lc,
             max_context,
@@ -405,15 +512,27 @@ pub fn load_model_with_config(
         )?);
     }
 
+    // Go records the Mamba geometry on the model config from the first layer and
+    // rejects any later layer that disagrees.
+    let mamba = mamba_geometry(&layers)?;
+    config.mamba_inner = mamba.inner;
+    config.mamba_head_count = mamba.head_count;
+    config.mamba_head_dim = mamba.head_dim;
+    config.mamba_d_state = mamba.d_state;
+    config.mamba_groups = mamba.groups;
+    config.mamba_conv_channels = mamba.conv_channels;
+    config.mamba_conv_kernel = mamba.conv_kernel;
+
     let mu_p_scale = if cfg.mup_enabled && hidden_size > 0 {
         (hidden_size as f64).sqrt() as f32
     } else {
         1.0
     };
+    let gemma4_per_layer = load_gemma4_per_layer_inputs(model, &cfg, spec, block_count, opts)?;
     let (rope_inv_freq, rope_attn_scale, rope_inv_freq_local, rope_attn_scale_local) =
         instance_rope(&config);
 
-    Ok(Instance {
+    let mut instance = Instance {
         config,
         embeddings,
         output_norm,
@@ -432,14 +551,177 @@ pub fn load_model_with_config(
         rope_attn_scale_local,
         mu_p_scale,
         rope_local_only: spec.rope_local_only,
-    })
+        gemma4_per_layer,
+    };
+    adjust_gemma_norms(&mut instance, &cfg);
+    Ok(instance)
+}
+
+/// Load the decoder half of a DSpark draft, sharing the paired target's
+/// embedding and LM head. Go's `loadModelFromSource(hf, DSparkDraftSpec(), ...)`
+/// with `SharedEmbeddings`/`SharedOutput` set.
+pub(crate) fn load_dspark_draft_instance(
+    model: &ModelFile,
+    config_json: &[u8],
+    target: &Instance,
+    max_context: usize,
+    opts: &LoadOptions,
+) -> Result<Instance, LoadError> {
+    let cfg = load_hf_config_bytes(config_json)?;
+    let spec = dspark_draft_spec();
+    let shared = SharedTensors {
+        embeddings: target.embeddings.clone(),
+        output: target.output.clone(),
+    };
+    load_model_with_spec(model, cfg, &spec, Some(shared), max_context, opts)
+}
+
+/// Go's `loadGemma4PerLayerInputModel`.
+fn load_gemma4_per_layer_inputs(
+    model: &ModelFile,
+    cfg: &HFConfig,
+    spec: &ArchSpec,
+    block_count: usize,
+    opts: &LoadOptions,
+) -> Result<Option<Gemma4PerLayerInputs>, LoadError> {
+    if cfg.hidden_size_per_layer_input <= 0 {
+        return Ok(None);
+    }
+    let names = &spec.names;
+    let embedding_name = &names.per_layer_embedding;
+    let projection_name = &names.per_layer_model_projection;
+    let norm_name = &names.per_layer_projection_norm;
+    if embedding_name.is_empty() || projection_name.is_empty() || norm_name.is_empty() {
+        return Err(LoadError::Unsupported(
+            "gemma4 per-layer input tensor names are not defined".to_string(),
+        ));
+    }
+    let hidden_per_layer = to_usize(
+        cfg.hidden_size_per_layer_input,
+        "hidden_size_per_layer_input",
+    )?;
+    let hidden = to_usize(cfg.hidden_size, "hidden_size")?;
+    let total = hidden_per_layer
+        .checked_mul(block_count)
+        .ok_or_else(|| LoadError::Shape {
+            name: embedding_name.clone(),
+            message: "per-layer width overflow".to_string(),
+        })?;
+
+    let embeddings = load_mat(model, embedding_name, false, opts)?;
+    let projection = load_mat(model, projection_name, false, opts)?;
+    let projection_norm = load_vec(model, norm_name)?;
+    if embeddings.cols() != total {
+        return Err(LoadError::Shape {
+            name: embeddings.name().to_string(),
+            message: format!(
+                "per-layer embeddings width {} incompatible with layers={block_count} hidden={hidden_per_layer}",
+                embeddings.cols()
+            ),
+        });
+    }
+    if projection.rows() != total || projection.cols() != hidden {
+        return Err(LoadError::Shape {
+            name: projection.name().to_string(),
+            message: format!(
+                "per-layer projection shape [{},{}] incompatible with total={total} hidden={hidden}",
+                projection.rows(),
+                projection.cols()
+            ),
+        });
+    }
+    if projection_norm.len() != hidden_per_layer {
+        return Err(LoadError::Shape {
+            name: projection_norm.name.clone(),
+            message: format!(
+                "per-layer projection norm len {} incompatible with hidden={hidden_per_layer}",
+                projection_norm.len()
+            ),
+        });
+    }
+
+    Ok(Some(Gemma4PerLayerInputs {
+        embeddings,
+        projection,
+        projection_norm,
+        hidden_size: hidden_per_layer,
+        layer_count: block_count,
+        embedding_scale: round_float32_to_bf16((hidden_per_layer as f32).sqrt()),
+        projection_scale: round_float32_to_bf16(1.0 / (hidden as f32).sqrt()),
+        input_scale: round_float32_to_bf16(std::f32::consts::FRAC_1_SQRT_2),
+    }))
+}
+
+/// Go's `adjustGemmaNorms`: Gemma 2 and Gemma 3 norm weights are stored
+/// one-centred, so `1.0` is added after load. `gemma4` and `gemma3n` opt out.
+fn adjust_gemma_norms(instance: &mut Instance, cfg: &HFConfig) {
+    if !needs_one_centered_rms_norm(cfg) {
+        return;
+    }
+    let add_one = |norm: &mut LoadedVec| {
+        for value in &mut norm.values {
+            *value += 1.0;
+        }
+    };
+    add_one(&mut instance.output_norm);
+    for layer in &mut instance.layers {
+        add_one(&mut layer.attn_norm);
+        if let Some(norm) = &mut layer.post_attn_norm {
+            add_one(norm);
+        }
+        add_one(&mut layer.ffn_norm);
+        if let Some(norm) = &mut layer.post_ffn_norm {
+            add_one(norm);
+        }
+        if let Some(norm) = &mut layer.attn_q_norm {
+            add_one(norm);
+        }
+        if let Some(norm) = &mut layer.attn_k_norm {
+            add_one(norm);
+        }
+    }
+}
+
+/// Go's `needsOneCenteredRMSNorm`.
+fn needs_one_centered_rms_norm(cfg: &HFConfig) -> bool {
+    let mut tags = Vec::with_capacity(1 + cfg.architectures.len());
+    tags.push(cfg.model_type.clone());
+    tags.extend(cfg.architectures.iter().cloned());
+    let mut one_centered = false;
+    for raw in tags {
+        let tag = raw.trim().to_ascii_lowercase();
+        if tag.contains("gemma4") || tag.contains("gemma3n") {
+            return false;
+        }
+        if tag == "gemma"
+            || tag.contains("gemma2")
+            || tag.contains("gemma3")
+            || tag.contains("qwen3_5")
+        {
+            one_centered = true;
+        }
+    }
+    one_centered
+}
+
+/// Go's `lmHeadMultiplier`: `logits_scaling` is a divisor, so the runtime
+/// multiplier is its reciprocal.
+fn lm_head_multiplier(cfg: &HFConfig) -> f64 {
+    if cfg.lm_head_multiplier != 0.0 {
+        return cfg.lm_head_multiplier;
+    }
+    if cfg.logits_scaling > 0.0 {
+        return 1.0 / cfg.logits_scaling;
+    }
+    0.0
 }
 
 /// Architectures whose tensor naming this unit implements. A model of any
 /// other family is rejected rather than loaded with guessed names.
 fn ensure_supported_arch(spec: &ArchSpec) -> Result<(), LoadError> {
     match spec.name.as_str() {
-        "llama" | "qwen3" | "mistral" | "smollm3" | "lfm2" | "lfm3" => Ok(()),
+        "llama" | "qwen3" | "mistral" | "smollm3" | "lfm2" | "lfm3" | "gemma3_text" | "gemma4"
+        | "qwen3_5" | "granite" | "granitemoehybrid" | "falcon_h1" => Ok(()),
         other => Err(LoadError::Unsupported(format!(
             "architecture {other} is outside the implemented text slice"
         ))),
@@ -580,8 +862,10 @@ fn build_layer_load_configs(
             out.push(lc);
             continue;
         }
-        // Gemma attention features (per-layer rope, v-norms, shared KV) are
-        // outside this unit; the architecture guard rejects those models.
+        // Gemma attention features (per-layer rope, v-norms, shared KV) apply
+        // to gemma4 and gemma3n_text only; gemma3_text keeps the instance rope
+        // vectors and its 1/sqrt(head_dim) score scale.
+        apply_gemma_attention_config(&mut lc, cfg, &spec.name, index)?;
         if spec.zero_tail_partial_rope {
             let (inv_freq, attn_scale) =
                 layer_zero_tail_rope_for_config(cfg, &lc.attn_type, lc.head_dim as i64).map_err(
@@ -595,7 +879,98 @@ fn build_layer_load_configs(
         }
         out.push(lc);
     }
+    apply_gemma_shared_kv_config(&mut out, &layer_types, cfg, &spec.name)?;
     Ok((out, layer_types))
+}
+
+/// Go's `usesGemmaAttentionFeatures`: gemma4 and gemma3n_text only.
+fn uses_gemma_attention_features(arch: &str) -> bool {
+    matches!(arch, "gemma4" | "gemma3n_text")
+}
+
+/// Go's `applyGemmaAttentionConfig`.
+fn apply_gemma_attention_config(
+    lc: &mut LayerLoadConfig,
+    cfg: &HFConfig,
+    arch: &str,
+    layer: usize,
+) -> Result<(), LoadError> {
+    if !uses_gemma_attention_features(arch) {
+        return Ok(());
+    }
+    lc.apply_v_norm = true;
+    lc.attn_scale = 1.0;
+    if arch == "gemma4" && lc.attn_type == "full_attention" && cfg.global_head_dim > 0 {
+        lc.head_dim = to_usize(cfg.global_head_dim, "global_head_dim")?;
+    }
+    if arch == "gemma4" && lc.attn_type == "full_attention" && cfg.attention_k_eq_v {
+        lc.value_from_key = true;
+        if cfg.num_global_key_value_heads > 0 {
+            lc.head_kv = to_usize(cfg.num_global_key_value_heads, "num_global_key_value_heads")?;
+        }
+    }
+    let (inv_freq, attn_scale) = layer_rope_for_config(cfg, &lc.attn_type, lc.head_dim as i64)
+        .map_err(|err| LoadError::Shape {
+            name: format!("layer {layer} rope"),
+            message: err.to_string(),
+        })?;
+    lc.rope_inv_freq = Some(inv_freq);
+    lc.rope_attn_scale = attn_scale;
+    Ok(())
+}
+
+/// Go's `applyGemmaSharedKVConfig`. The last layer of each attention type in
+/// the prefix becomes a full-KV source; every trailing layer reads the most
+/// recent source of its own type.
+fn apply_gemma_shared_kv_config(
+    out: &mut [LayerLoadConfig],
+    layer_types: &[String],
+    cfg: &HFConfig,
+    arch: &str,
+) -> Result<(), LoadError> {
+    if !uses_gemma_attention_features(arch)
+        || cfg.num_kv_shared_layers <= 0
+        || layer_types.len() != out.len()
+    {
+        return Ok(());
+    }
+    let shared_layers = cfg.num_kv_shared_layers as usize;
+    let Some(first_shared) = out.len().checked_sub(shared_layers) else {
+        return Ok(());
+    };
+    if first_shared == 0 {
+        return Ok(());
+    }
+    let prev = &layer_types[..first_shared];
+    for index in 0..prev.len() {
+        let last = prev
+            .iter()
+            .rposition(|layer_type| layer_type == &prev[index])
+            .unwrap_or(index);
+        if index == last {
+            out[index].store_full_kv = true;
+        }
+    }
+    for index in first_shared..out.len() {
+        let layer_type = &layer_types[index];
+        let mut source = None;
+        for j in (0..first_shared).rev() {
+            if &prev[j] == layer_type {
+                source = Some(j);
+                break;
+            }
+        }
+        match source {
+            Some(source) => out[index].shared_kv_source = Some(source),
+            None => {
+                return Err(LoadError::Shape {
+                    name: format!("layer {index}"),
+                    message: format!("no shared kv source for type {layer_type:?}"),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn derive_layer_types(cfg: &HFConfig, block_count: usize) -> Vec<String> {
@@ -737,6 +1112,58 @@ fn load_layer(
     let hidden = to_usize(cfg.hidden_size, "hidden_size")?;
 
     if lc.head_kv == 0 {
+        if names.delta_qkv_proj.is_some() {
+            // Qwen3.5 `linear_attention` layer: a Gated DeltaNet block instead of
+            // a short-conv or attention block.
+            let delta = load_delta_net_layer(model, cfg, names, index, opts)?;
+            return Ok(Layer {
+                index,
+                is_recurrent: true,
+                head_kv: 0,
+                head_dim,
+                kv_head_dim: head_dim,
+                attn_type: lc.attn_type.clone(),
+                attn_window: lc.attn_window,
+                attn_scale: 0.0,
+                no_rope: cfg.no_rope_layer_interval > 0
+                    && (i + 1) % cfg.no_rope_layer_interval == 0,
+                fused_q_gate: false,
+                value_from_key: false,
+                apply_v_norm: false,
+                shared_kv_source: None,
+                store_full_kv: false,
+                rope_inv_freq: None,
+                rope_attn_scale: 0.0,
+                layer_scale: 1.0,
+                layer_scalar: None,
+                ffn_activation: cfg.hidden_activation.clone(),
+                round_activations_bf16: false,
+                gemma4_ple: None,
+                gemma4_moe: None,
+                attn_norm,
+                post_attn_norm,
+                ffn_norm,
+                post_ffn_norm,
+                attn_q_norm: None,
+                attn_k_norm: None,
+                wq: None,
+                wk: None,
+                wv: None,
+                wo: None,
+                wq_bias: None,
+                wk_bias: None,
+                wv_bias: None,
+                attn_gate: None,
+                short_conv: None,
+                delta_net: Some(delta),
+                mamba: None,
+                moe: None,
+                ffn_up,
+                ffn_gate,
+                ffn_down,
+                attn_cache: AttnCache::new(opts.cache_type, 0, 0),
+            });
+        }
         // Recurrent short-conv layer (LFM2/LFM3 `conv` layer type).
         let (kernel_name, in_name, out_name) = match (
             &names.short_conv_kernel,
@@ -819,7 +1246,11 @@ fn load_layer(
             rope_inv_freq: None,
             rope_attn_scale: 0.0,
             layer_scale: 1.0,
+            layer_scalar: None,
             ffn_activation: cfg.hidden_activation.clone(),
+            round_activations_bf16: false,
+            gemma4_ple: None,
+            gemma4_moe: None,
             attn_norm,
             post_attn_norm,
             ffn_norm,
@@ -840,6 +1271,9 @@ fn load_layer(
                 out_proj,
                 state: vec![0.0; state_len],
             }),
+            delta_net: None,
+            mamba: None,
+            moe: None,
             ffn_up,
             ffn_gate,
             ffn_down,
@@ -889,7 +1323,8 @@ fn load_layer(
     };
 
     let q_name = require_name(&names.wq, i, "q_proj")?;
-    let (wq, mut attn_gate) = load_attention_q_and_gate(model, cfg, &q_name, q_dim, hidden, opts)?;
+    let (wq, mut attn_gate) =
+        load_attention_q_and_gate(model, cfg, &q_name, q_dim, hidden, head_dim, opts)?;
     let wk = load_mat(model, &require_name(&names.wk, i, "k_proj")?, true, opts)?;
     let wv = load_v_projection(model, lc.value_from_key, names, i, opts)?;
     let wo = load_mat(model, &require_name(&names.wo, i, "o_proj")?, true, opts)?;
@@ -987,11 +1422,97 @@ fn load_layer(
             ),
         });
     }
-    if names.mamba_in_proj.is_some() {
-        return Err(LoadError::Unsupported(format!(
-            "layer {index}: Mamba tensors are outside the dense slice"
-        )));
+    let mamba = load_mamba_layer(model, cfg, names, index, opts)?;
+
+    let mut round_activations_bf16 = false;
+    let mut layer_scale = 1.0f32;
+    let mut layer_scalar = None;
+    let mut gemma4_ple = None;
+    let gemma4_moe = None;
+    if spec.name == "gemma4" {
+        round_activations_bf16 = true;
+        if let Some(name_fn) = &names.layer_scalar {
+            let scalar = load_vec(model, &name_fn(i))?;
+            if scalar.len() != 1 {
+                return Err(LoadError::Shape {
+                    name: scalar.name.clone(),
+                    message: format!(
+                        "layer {index}: gemma4 layer scalar len {} incompatible with 1",
+                        scalar.len()
+                    ),
+                });
+            }
+            layer_scale = scalar.values[0];
+            layer_scalar = Some(scalar);
+        }
+        if cfg.hidden_size_per_layer_input > 0 {
+            let input_gate_name =
+                require_name(&names.per_layer_input_gate, i, "per_layer_input_gate")?;
+            let projection_name =
+                require_name(&names.per_layer_input_proj, i, "per_layer_input_projection")?;
+            let norm_name = require_name(
+                &names.post_per_layer_input_norm,
+                i,
+                "post_per_layer_input_norm",
+            )?;
+            let input_gate = load_mat(model, &input_gate_name, false, opts)?;
+            let projection = load_mat(model, &projection_name, false, opts)?;
+            let post_norm = load_vec(model, &norm_name)?;
+            let hidden_per_layer = to_usize(
+                cfg.hidden_size_per_layer_input,
+                "hidden_size_per_layer_input",
+            )?;
+            if input_gate.rows() != hidden_per_layer || input_gate.cols() != hidden {
+                return Err(LoadError::Shape {
+                    name: input_gate.name().to_string(),
+                    message: format!(
+                        "per-layer input gate shape [{},{}] incompatible with [{hidden_per_layer},{hidden}]",
+                        input_gate.rows(),
+                        input_gate.cols()
+                    ),
+                });
+            }
+            if projection.rows() != hidden || projection.cols() != hidden_per_layer {
+                return Err(LoadError::Shape {
+                    name: projection.name().to_string(),
+                    message: format!(
+                        "per-layer projection shape [{},{}] incompatible with [{hidden},{hidden_per_layer}]",
+                        projection.rows(),
+                        projection.cols()
+                    ),
+                });
+            }
+            if post_norm.len() != hidden {
+                return Err(LoadError::Shape {
+                    name: post_norm.name.clone(),
+                    message: format!(
+                        "post per-layer input norm len {} incompatible with hidden={hidden}",
+                        post_norm.len()
+                    ),
+                });
+            }
+            gemma4_ple = Some(Gemma4PleLayer {
+                input_gate,
+                projection,
+                post_norm,
+            });
+        }
+        if cfg.enable_moe_block {
+            return Err(LoadError::Unsupported(format!(
+                "layer {index}: gemma4 MoE block is not used by the text models in this unit"
+            )));
+        }
     }
+
+    // AFMoE-style mixture-of-experts layers replace the dense FFN from
+    // `num_dense_layers` onward. No model in this unit's corpus sets experts,
+    // but the loader and runtime implement the block so a checkpoint that does
+    // is not silently run as dense.
+    let moe = if names.moe_router.is_some() && cfg.num_experts > 0 && index >= num_dense_layers {
+        Some(load_moe_layer(model, cfg, names, index, opts)?)
+    } else {
+        None
+    };
 
     let kv_stride = lc.head_kv * head_dim;
     let mut cache_len = max_context;
@@ -1017,8 +1538,12 @@ fn load_layer(
         store_full_kv: lc.store_full_kv,
         rope_inv_freq: lc.rope_inv_freq.clone(),
         rope_attn_scale: lc.rope_attn_scale,
-        layer_scale: 1.0,
+        layer_scale,
+        layer_scalar,
         ffn_activation: cfg.hidden_activation.clone(),
+        round_activations_bf16,
+        gemma4_ple,
+        gemma4_moe,
         attn_norm,
         post_attn_norm,
         ffn_norm,
@@ -1034,6 +1559,9 @@ fn load_layer(
         wv_bias,
         attn_gate,
         short_conv: None,
+        delta_net: None,
+        mamba,
+        moe,
         ffn_up,
         ffn_gate,
         ffn_down,
@@ -1085,6 +1613,7 @@ fn load_conv_kernel(model: &ModelFile, name: &str) -> Result<ConvKernel, LoadErr
     }
     Ok(ConvKernel {
         name: name.to_string(),
+        dtype: entry.dtype,
         rows: channels,
         cols: kernel_len,
         data,
@@ -1167,24 +1696,82 @@ fn load_attention_q_and_gate(
     q_name: &str,
     q_dim: usize,
     hidden: usize,
+    head_dim: usize,
     opts: &LoadOptions,
 ) -> Result<(Weight, Option<Weight>), LoadError> {
+    // Go's `loadInterleavedHeadBlocksFromPayload` only splits dense payloads;
+    // quantized payloads cannot be row-split, so they fall through to the full
+    // fused matrix, which the runtime splits after projection.
     if cfg.attn_output_gate
         && let Some(entry) = model.tensor(q_name)
         && entry.shape.len() == 2
         && entry.shape[0] == 2 * q_dim
         && entry.shape[1] == hidden
+        && !entry.dtype.requires_aligned64()
     {
-        // The interleaved per-head fused Q+gate split reorders rows into new
-        // buffers in Go; `Mat` is a borrowed view and cannot own that layout.
-        if !entry.dtype.requires_aligned64() {
-            return Err(LoadError::Unsupported(format!(
-                "{q_name}: interleaved fused Q+gate split (dtype {}) is outside this unit",
-                entry.dtype
-            )));
+        // The fused tensor interleaves rows per head as
+        // [q_0 | gate_0 | q_1 | gate_1 ...]; split it into two contiguous
+        // [qDim, hidden] matrices. The reorder cannot be a view, so each half
+        // owns a reordered copy.
+        if head_dim == 0 || !q_dim.is_multiple_of(head_dim) {
+            return Err(LoadError::Shape {
+                name: q_name.to_string(),
+                message: format!("q dim {q_dim} is not a whole number of {head_dim}-row heads"),
+            });
         }
-        // Quantized payloads cannot be row-split; fall through to the full
-        // fused matrix, which the runtime splits after projection.
+        let head_count = q_dim / head_dim;
+        let elem = element_size(entry.dtype).ok_or_else(|| LoadError::Shape {
+            name: q_name.to_string(),
+            message: format!("dtype {} has no element size", entry.dtype),
+        })?;
+        let block = head_dim
+            .checked_mul(hidden)
+            .and_then(|n| n.checked_mul(elem))
+            .ok_or_else(|| LoadError::Shape {
+                name: q_name.to_string(),
+                message: "fused q+gate block size overflow".to_string(),
+            })?;
+        let raw = model.bytes(q_name)?;
+        let want = block
+            .checked_mul(head_count)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| LoadError::Shape {
+                name: q_name.to_string(),
+                message: "fused q+gate size overflow".to_string(),
+            })?;
+        if raw.len() < want {
+            return Err(LoadError::Shape {
+                name: q_name.to_string(),
+                message: format!(
+                    "fused q+gate payload {} bytes, split needs {want}",
+                    raw.len()
+                ),
+            });
+        }
+        let mut q_data = vec![0u8; head_count * block];
+        let mut gate_data = vec![0u8; head_count * block];
+        for head in 0..head_count {
+            let base = 2 * head * block;
+            q_data[head * block..(head + 1) * block].copy_from_slice(&raw[base..base + block]);
+            gate_data[head * block..(head + 1) * block]
+                .copy_from_slice(&raw[base + block..base + 2 * block]);
+        }
+        let map_owned = |err: ModelError| LoadError::Shape {
+            name: q_name.to_string(),
+            message: err.to_string(),
+        };
+        let q_mat = Mat::from_owned(q_dim, hidden, entry.dtype, q_data).map_err(map_owned)?;
+        let gate_mat = Mat::from_owned(q_dim, hidden, entry.dtype, gate_data).map_err(map_owned)?;
+        return Ok((
+            Weight::Dense {
+                name: q_name.to_string(),
+                mat: q_mat,
+            },
+            Some(Weight::Dense {
+                name: q_name.to_string(),
+                mat: gate_mat,
+            }),
+        ));
     }
     let wq = load_mat(model, q_name, true, opts)?;
     Ok((wq, None))
@@ -1211,7 +1798,663 @@ fn split_fused_gate_up(fused: Weight) -> Result<(Weight, Weight), LoadError> {
     }
 }
 
-fn load_mat(
+/// Go's `loadDeltaNetLayer`: the Qwen3.5 gated linear-attention block.
+fn load_delta_net_layer(
+    model: &ModelFile,
+    cfg: &HFConfig,
+    names: &ArchNames,
+    layer: usize,
+    opts: &LoadOptions,
+) -> Result<crate::runtime::DeltaNetLayer, LoadError> {
+    let i = layer as i64;
+    let require = |field: &str, name: &Option<mantle_model::NameFn>| -> Result<String, LoadError> {
+        name.as_ref()
+            .map(|f| f(i))
+            .ok_or_else(|| LoadError::Unsupported(format!("layer {layer}: {field} has no name")))
+    };
+    let qkv_name = require("delta qkv_proj", &names.delta_qkv_proj)?;
+    let a_name = require("delta a_proj", &names.delta_a_proj)?;
+    let b_name = require("delta b_proj", &names.delta_b_proj)?;
+    let z_name = require("delta z_proj", &names.delta_z_proj)?;
+    let out_name = require("delta out_proj", &names.delta_out_proj)?;
+    let conv_name = require("delta conv", &names.delta_conv)?;
+    let norm_name = require("delta norm", &names.delta_norm)?;
+    let a_log_name = require("delta a_log", &names.delta_a_log)?;
+    let dt_bias_name = require("delta dt_bias", &names.delta_dt_bias)?;
+
+    let qkv_proj = load_mat(model, &qkv_name, true, opts)?;
+    let a_proj = load_mat(model, &a_name, true, opts)?;
+    let b_proj = load_mat(model, &b_name, true, opts)?;
+    let z_proj = load_mat(model, &z_name, true, opts)?;
+    let out_proj = load_mat(model, &out_name, true, opts)?;
+    let conv = load_conv_kernel(model, &conv_name)?;
+    let norm = load_vec(model, &norm_name)?;
+    let a_log = load_vec(model, &a_log_name)?;
+    let dt_bias = load_vec(model, &dt_bias_name)?;
+
+    let key_heads = cfg.linear_num_key_heads;
+    let value_heads = cfg.linear_num_value_heads;
+    let head_key_dim = cfg.linear_key_head_dim;
+    let head_value_dim = cfg.linear_value_head_dim;
+    let hidden = cfg.hidden_size;
+    if key_heads <= 0 || value_heads <= 0 || head_key_dim <= 0 || head_value_dim <= 0 {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: format!("layer {layer}: linear attention config is incomplete"),
+        });
+    }
+    if value_heads % key_heads != 0 {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: format!(
+                "layer {layer}: linear attention value_heads={value_heads} not divisible by key_heads={key_heads}"
+            ),
+        });
+    }
+    let key_heads = to_usize(key_heads, "linear_num_key_heads")?;
+    let value_heads = to_usize(value_heads, "linear_num_value_heads")?;
+    let head_key_dim = to_usize(head_key_dim, "linear_key_head_dim")?;
+    let head_value_dim = to_usize(head_value_dim, "linear_value_head_dim")?;
+    let hidden = to_usize(hidden, "hidden_size")?;
+    let key_dim = key_heads * head_key_dim;
+    let value_dim = value_heads * head_value_dim;
+    let conv_dim = 2 * key_dim + value_dim;
+
+    let shape = |name: &str, weight: &Weight, want_rows: usize, want_cols: usize| {
+        if weight.rows() != want_rows || weight.cols() != want_cols {
+            return Err(LoadError::Shape {
+                name: name.to_string(),
+                message: format!(
+                    "layer {layer}: shape [{},{}] incompatible with [{want_rows},{want_cols}]",
+                    weight.rows(),
+                    weight.cols()
+                ),
+            });
+        }
+        Ok(())
+    };
+    shape(&qkv_name, &qkv_proj, conv_dim, hidden)?;
+    shape(&z_name, &z_proj, value_dim, hidden)?;
+    shape(&a_name, &a_proj, value_heads, hidden)?;
+    shape(&b_name, &b_proj, value_heads, hidden)?;
+    shape(&out_name, &out_proj, hidden, value_dim)?;
+    if conv.rows != conv_dim {
+        return Err(LoadError::Shape {
+            name: conv_name,
+            message: format!(
+                "layer {layer}: conv channels {} incompatible with conv_dim={conv_dim}",
+                conv.rows
+            ),
+        });
+    }
+    if norm.len() != head_value_dim {
+        return Err(LoadError::Shape {
+            name: norm.name.clone(),
+            message: format!(
+                "layer {layer}: norm length {} incompatible with head_value_dim={head_value_dim}",
+                norm.len()
+            ),
+        });
+    }
+    if a_log.len() != value_heads || dt_bias.len() != value_heads {
+        return Err(LoadError::Shape {
+            name: a_log.name.clone(),
+            message: format!(
+                "layer {layer}: A_log/dt_bias lengths incompatible with value_heads={value_heads}"
+            ),
+        });
+    }
+    let conv_state_len = conv
+        .cols
+        .saturating_sub(1)
+        .checked_mul(conv_dim)
+        .ok_or_else(|| LoadError::Shape {
+            name: conv_name.clone(),
+            message: "delta conv state size overflow".to_string(),
+        })?;
+    let state_len = value_heads
+        .checked_mul(head_key_dim)
+        .and_then(|n| n.checked_mul(head_value_dim))
+        .ok_or_else(|| LoadError::Shape {
+            name: conv_name,
+            message: "delta recurrent state size overflow".to_string(),
+        })?;
+
+    Ok(crate::runtime::DeltaNetLayer {
+        qkv_proj,
+        a_proj,
+        b_proj,
+        z_proj,
+        out_proj,
+        conv,
+        norm,
+        a_log,
+        dt_bias,
+        num_key_heads: key_heads,
+        num_value_heads: value_heads,
+        head_key_dim,
+        head_value_dim,
+        key_dim,
+        value_dim,
+        conv_state: vec![0.0; conv_state_len],
+        recurrent_state: vec![0.0; state_len],
+    })
+}
+
+/// Mamba geometry Go records on the model config from the first Mamba layer.
+#[derive(Clone, Copy, Debug, Default)]
+struct MambaGeometry {
+    inner: usize,
+    head_count: usize,
+    head_dim: usize,
+    d_state: usize,
+    groups: usize,
+    conv_channels: usize,
+    conv_kernel: usize,
+}
+
+/// Go's cross-layer check: every Mamba layer must agree on the geometry.
+fn mamba_geometry(layers: &[Layer]) -> Result<MambaGeometry, LoadError> {
+    let mut found: Option<MambaGeometry> = None;
+    for (index, layer) in layers.iter().enumerate() {
+        let Some(ml) = &layer.mamba else {
+            continue;
+        };
+        let geometry = MambaGeometry {
+            inner: ml.inner,
+            head_count: ml.head_count,
+            head_dim: ml.head_dim,
+            d_state: ml.d_state,
+            groups: ml.groups,
+            conv_channels: ml.conv_channels,
+            conv_kernel: ml.conv_kernel,
+        };
+        match found {
+            None => found = Some(geometry),
+            Some(previous)
+                if previous.inner != geometry.inner
+                    || previous.head_count != geometry.head_count
+                    || previous.head_dim != geometry.head_dim
+                    || previous.d_state != geometry.d_state
+                    || previous.groups != geometry.groups
+                    || previous.conv_channels != geometry.conv_channels
+                    || previous.conv_kernel != geometry.conv_kernel =>
+            {
+                return Err(LoadError::Shape {
+                    name: format!("layer {index} mamba"),
+                    message: "inconsistent mamba dimensions across layers".to_string(),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(found.unwrap_or_default())
+}
+
+/// Go's `loadMambaLayer`: the Falcon-H1 Mamba block.
+///
+/// The dimension inference and every shape check mirror the Go function, which
+/// derives the head count from `A_log`, the inner width from `out_proj`, and
+/// `d_state` from the conv channels when the config leaves it unset.
+fn load_mamba_layer(
+    model: &ModelFile,
+    cfg: &HFConfig,
+    names: &ArchNames,
+    layer: usize,
+    opts: &LoadOptions,
+) -> Result<Option<MambaLayer>, LoadError> {
+    let (
+        Some(in_proj_fn),
+        Some(out_proj_fn),
+        Some(conv_fn),
+        Some(a_log_fn),
+        Some(d_fn),
+        Some(dt_bias_fn),
+    ) = (
+        &names.mamba_in_proj,
+        &names.mamba_out_proj,
+        &names.mamba_conv,
+        &names.mamba_a_log,
+        &names.mamba_d,
+        &names.mamba_dt_bias,
+    )
+    else {
+        return Ok(None);
+    };
+    let i = layer as i64;
+    let in_proj_name = in_proj_fn(i);
+    let out_proj_name = out_proj_fn(i);
+    let conv_name = conv_fn(i);
+    let a_log_name = a_log_fn(i);
+    let d_name = d_fn(i);
+    let dt_bias_name = dt_bias_fn(i);
+    let shape_err = |name: &str, message: String| LoadError::Shape {
+        name: name.to_string(),
+        message: format!("layer {layer}: {message}"),
+    };
+
+    let in_proj = load_mat(model, &in_proj_name, true, opts)?;
+    let out_proj = load_mat(model, &out_proj_name, true, opts)?;
+    let conv = load_conv_kernel(model, &conv_name)?;
+    let conv_bias = match &names.mamba_conv_bias {
+        Some(name_fn) => match load_vec(model, &name_fn(i)) {
+            Ok(vector) => Some(vector),
+            Err(LoadError::MissingTensor { .. }) => None,
+            Err(err) => return Err(err),
+        },
+        None => None,
+    };
+    let conv_bias_empty = conv_bias.as_ref().is_none_or(|bias| bias.is_empty());
+    if cfg.mamba_conv_bias && conv_bias_empty {
+        return Err(shape_err(
+            &conv_name,
+            "mamba conv bias expected but missing".to_string(),
+        ));
+    }
+    if let Some(bias) = &conv_bias
+        && !bias.is_empty()
+        && bias.len() != conv.rows
+    {
+        return Err(shape_err(
+            &bias.name,
+            format!(
+                "mamba conv bias length {} incompatible with channels={}",
+                bias.len(),
+                conv.rows
+            ),
+        ));
+    }
+    let a_log = load_vec(model, &a_log_name)?;
+    let d = load_vec(model, &d_name)?;
+    let dt_bias = load_vec(model, &dt_bias_name)?;
+    let norm = match &names.mamba_norm {
+        Some(name_fn) => match load_vec(model, &name_fn(i)) {
+            Ok(vector) => Some(vector),
+            Err(LoadError::MissingTensor { .. }) => None,
+            Err(err) => return Err(err),
+        },
+        None => None,
+    };
+
+    let hidden = to_usize(cfg.hidden_size, "hidden_size")?;
+    if in_proj.cols() != hidden {
+        return Err(shape_err(
+            &in_proj_name,
+            format!(
+                "mamba in_proj cols {} incompatible with hidden={hidden}",
+                in_proj.cols()
+            ),
+        ));
+    }
+    if out_proj.rows() != hidden {
+        return Err(shape_err(
+            &out_proj_name,
+            format!(
+                "mamba out_proj rows {} incompatible with hidden={hidden}",
+                out_proj.rows()
+            ),
+        ));
+    }
+    let inner = out_proj.cols();
+    if inner == 0 {
+        return Err(shape_err(
+            &out_proj_name,
+            "invalid mamba inner dimension".to_string(),
+        ));
+    }
+    let head_count = a_log.len();
+    if head_count == 0 || d.len() != head_count || dt_bias.len() != head_count {
+        return Err(shape_err(
+            &a_log_name,
+            "mamba A/D/dt_bias head counts mismatch".to_string(),
+        ));
+    }
+    if !inner.is_multiple_of(head_count) {
+        return Err(shape_err(
+            &out_proj_name,
+            format!("mamba inner={inner} not divisible by heads={head_count}"),
+        ));
+    }
+    let head_dim = inner / head_count;
+    if head_dim == 0 {
+        return Err(shape_err(
+            &out_proj_name,
+            format!("mamba inner={inner} gives a zero head dim"),
+        ));
+    }
+
+    let groups = if cfg.mamba_n_groups <= 0 {
+        1
+    } else {
+        to_usize(cfg.mamba_n_groups, "mamba_n_groups")?
+    };
+    if !head_count.is_multiple_of(groups) {
+        return Err(shape_err(
+            &a_log_name,
+            format!("mamba heads={head_count} not divisible by groups={groups}"),
+        ));
+    }
+    let group_size = head_count / groups;
+    let conv_channels = conv.rows;
+    if conv_channels == 0 {
+        return Err(shape_err(
+            &conv_name,
+            "invalid mamba conv channels".to_string(),
+        ));
+    }
+    let d_state = if cfg.mamba_d_state <= 0 {
+        let remaining = conv_channels.checked_sub(inner).ok_or_else(|| {
+            shape_err(
+                &conv_name,
+                format!("mamba conv channels {conv_channels} incompatible with inner={inner}"),
+            )
+        })?;
+        if remaining == 0 || !remaining.is_multiple_of(2) {
+            return Err(shape_err(
+                &conv_name,
+                format!("mamba conv channels {conv_channels} incompatible with inner={inner}"),
+            ));
+        }
+        let d_state = remaining / (2 * groups);
+        if d_state == 0 {
+            return Err(shape_err(
+                &conv_name,
+                "invalid inferred mamba d_state".to_string(),
+            ));
+        }
+        d_state
+    } else {
+        let d_state = to_usize(cfg.mamba_d_state, "mamba_d_state")?;
+        let want_channels = inner
+            .checked_add(
+                2usize
+                    .checked_mul(groups)
+                    .and_then(|v| v.checked_mul(d_state))
+                    .ok_or_else(|| {
+                        shape_err(&conv_name, "mamba channel size overflow".to_string())
+                    })?,
+            )
+            .ok_or_else(|| shape_err(&conv_name, "mamba channel size overflow".to_string()))?;
+        if conv_channels != want_channels {
+            return Err(shape_err(
+                &conv_name,
+                format!(
+                    "mamba conv channels {conv_channels} incompatible with inner={inner} groups={groups} d_state={d_state}"
+                ),
+            ));
+        }
+        d_state
+    };
+
+    if cfg.mamba_n_heads > 0 && cfg.mamba_n_heads != head_count as i64 {
+        return Err(shape_err(
+            &a_log_name,
+            format!(
+                "mamba head count {head_count} != config mamba_n_heads {}",
+                cfg.mamba_n_heads
+            ),
+        ));
+    }
+    if cfg.mamba_d_head > 0 && cfg.mamba_d_head != head_dim as i64 {
+        return Err(shape_err(
+            &out_proj_name,
+            format!(
+                "mamba head_dim {head_dim} != config mamba_d_head {}",
+                cfg.mamba_d_head
+            ),
+        ));
+    }
+
+    let two_groups_dstate = groups
+        .checked_mul(d_state)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| shape_err(&in_proj_name, "mamba in_proj size overflow".to_string()))?;
+    let d_in_proj = inner
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(two_groups_dstate))
+        .and_then(|v| v.checked_add(head_count))
+        .ok_or_else(|| shape_err(&in_proj_name, "mamba in_proj size overflow".to_string()))?;
+    if in_proj.rows() != d_in_proj {
+        return Err(shape_err(
+            &in_proj_name,
+            format!(
+                "mamba in_proj rows {} incompatible with expected {d_in_proj}",
+                in_proj.rows()
+            ),
+        ));
+    }
+    if cfg.mamba_rms_norm && norm.is_none() {
+        return Err(shape_err(
+            &conv_name,
+            "mamba rms norm enabled but missing norm weights".to_string(),
+        ));
+    }
+
+    let kernel_len = conv.cols;
+    if kernel_len < 1 {
+        return Err(shape_err(
+            &conv_name,
+            "invalid mamba conv kernel length".to_string(),
+        ));
+    }
+    let conv_len = (kernel_len - 1)
+        .checked_mul(conv_channels)
+        .ok_or_else(|| shape_err(&conv_name, "mamba conv state too large".to_string()))?;
+    let ssm_len = head_count
+        .checked_mul(head_dim)
+        .and_then(|n| n.checked_mul(d_state))
+        .ok_or_else(|| shape_err(&out_proj_name, "mamba ssm state too large".to_string()))?;
+
+    Ok(Some(MambaLayer {
+        in_proj,
+        out_proj,
+        conv,
+        conv_bias,
+        a_log,
+        d,
+        dt_bias,
+        norm,
+        inner,
+        head_count,
+        head_dim,
+        d_state,
+        groups,
+        group_size,
+        conv_kernel: kernel_len,
+        conv_channels,
+        conv_state: vec![0.0; conv_len],
+        ssm_state: vec![0.0; ssm_len],
+    }))
+}
+
+/// Go's `loadMoELayer`: router, optional expert bias, shared expert and the
+/// per-expert gate/up/down projections.
+fn load_moe_layer(
+    model: &ModelFile,
+    cfg: &HFConfig,
+    names: &ArchNames,
+    layer: usize,
+    opts: &LoadOptions,
+) -> Result<crate::runtime::MoELayer, LoadError> {
+    let i = layer as i64;
+    if cfg.num_experts <= 0 {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: format!("layer {layer}: num_experts must be positive for a MoE layer"),
+        });
+    }
+    if cfg.moe_intermediate_size <= 0 {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: format!("layer {layer}: moe_intermediate_size must be positive"),
+        });
+    }
+    let (Some(router_fn), Some(up_fn), Some(gate_fn), Some(down_fn)) = (
+        &names.moe_router,
+        &names.moe_expert_up,
+        &names.moe_expert_gate,
+        &names.moe_expert_down,
+    ) else {
+        return Err(LoadError::Unsupported(format!(
+            "layer {layer}: MoE tensor names are not defined for this architecture"
+        )));
+    };
+    let hidden = to_usize(cfg.hidden_size, "hidden_size")?;
+    let num_experts = to_usize(cfg.num_experts, "num_experts")?;
+    let moe_intermediate = to_usize(cfg.moe_intermediate_size, "moe_intermediate_size")?;
+    let top_k = if cfg.num_experts_per_tok <= 0 {
+        1
+    } else {
+        to_usize(cfg.num_experts_per_tok, "num_experts_per_tok")?
+    };
+    if top_k > num_experts {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: format!(
+                "layer {layer}: num_experts_per_tok {top_k} exceeds num_experts {num_experts}"
+            ),
+        });
+    }
+    let num_shared = if cfg.num_shared_experts <= 0 {
+        1
+    } else {
+        to_usize(cfg.num_shared_experts, "num_shared_experts")?
+    };
+    let shared_intermediate = moe_intermediate * num_shared;
+
+    let router_name = router_fn(i);
+    let router = load_mat(model, &router_name, true, opts)?;
+    if router.rows() != num_experts || router.cols() != hidden {
+        return Err(LoadError::Shape {
+            name: router_name,
+            message: format!(
+                "layer {layer}: router shape [{},{}] incompatible with [{num_experts},{hidden}]",
+                router.rows(),
+                router.cols()
+            ),
+        });
+    }
+    let mut expert_bias = LoadedVec {
+        name: names
+            .moe_expert_bias
+            .as_ref()
+            .map(|f| f(i))
+            .unwrap_or_default(),
+        dtype: mcf::DType::F32,
+        values: vec![0.0f32; num_experts],
+    };
+    if let Some(bias_fn) = &names.moe_expert_bias {
+        let name = bias_fn(i);
+        if model.tensor(&name).is_some() {
+            let bias = load_vec(model, &name)?;
+            if bias.len() != num_experts {
+                return Err(LoadError::Shape {
+                    name: bias.name.clone(),
+                    message: format!(
+                        "layer {layer}: expert_bias len {} incompatible with experts={num_experts}",
+                        bias.len()
+                    ),
+                });
+            }
+            expert_bias = bias;
+        }
+    }
+
+    let (Some(shared_up_fn), Some(shared_gate_fn), Some(shared_down_fn)) = (
+        &names.moe_shared_up,
+        &names.moe_shared_gate,
+        &names.moe_shared_down,
+    ) else {
+        return Err(LoadError::Unsupported(format!(
+            "layer {layer}: MoE shared-expert tensor names are not defined"
+        )));
+    };
+    let shared_up_name = shared_up_fn(i);
+    let shared_gate_name = shared_gate_fn(i);
+    let shared_down_name = shared_down_fn(i);
+    let shared_up = load_mat(model, &shared_up_name, true, opts)?;
+    let shared_gate = load_mat(model, &shared_gate_name, true, opts)?;
+    let shared_down = load_mat(model, &shared_down_name, true, opts)?;
+    for (name, weight) in [
+        (&shared_up_name, &shared_up),
+        (&shared_gate_name, &shared_gate),
+    ] {
+        if weight.cols() != hidden || weight.rows() != shared_intermediate {
+            return Err(LoadError::Shape {
+                name: name.clone(),
+                message: format!(
+                    "layer {layer}: shared expert shape [{},{}] incompatible with [{shared_intermediate},{hidden}]",
+                    weight.rows(),
+                    weight.cols()
+                ),
+            });
+        }
+    }
+    if shared_down.rows() != hidden || shared_down.cols() != shared_intermediate {
+        return Err(LoadError::Shape {
+            name: shared_down_name,
+            message: format!(
+                "layer {layer}: shared down shape [{},{}] incompatible with [{hidden},{shared_intermediate}]",
+                shared_down.rows(),
+                shared_down.cols()
+            ),
+        });
+    }
+
+    let mut experts = Vec::with_capacity(num_experts);
+    for expert in 0..num_experts {
+        let up_name = up_fn(i, expert as i64);
+        let gate_name = gate_fn(i, expert as i64);
+        let down_name = down_fn(i, expert as i64);
+        let up = load_mat(model, &up_name, true, opts)?;
+        let gate = load_mat(model, &gate_name, true, opts)?;
+        let down = load_mat(model, &down_name, true, opts)?;
+        for (name, weight) in [(&up_name, &up), (&gate_name, &gate)] {
+            if weight.cols() != hidden || weight.rows() != moe_intermediate {
+                return Err(LoadError::Shape {
+                    name: name.clone(),
+                    message: format!(
+                        "layer {layer} expert {expert}: shape [{},{}] incompatible with [{moe_intermediate},{hidden}]",
+                        weight.rows(),
+                        weight.cols()
+                    ),
+                });
+            }
+        }
+        if down.rows() != hidden || down.cols() != moe_intermediate {
+            return Err(LoadError::Shape {
+                name: down_name,
+                message: format!(
+                    "layer {layer} expert {expert}: down shape [{},{}] incompatible with [{hidden},{moe_intermediate}]",
+                    down.rows(),
+                    down.cols()
+                ),
+            });
+        }
+        experts.push(crate::runtime::MoEExpert { up, gate, down });
+    }
+
+    let route_scale = if cfg.route_scale == 0.0 {
+        1.0
+    } else {
+        cfg.route_scale as f32
+    };
+    Ok(crate::runtime::MoELayer {
+        router,
+        expert_bias,
+        shared: crate::runtime::MoEShared {
+            up: shared_up,
+            gate: shared_gate,
+            down: shared_down,
+            intermediate: shared_intermediate,
+        },
+        experts,
+        top_k,
+        route_scale,
+    })
+}
+
+pub(crate) fn load_mat(
     model: &ModelFile,
     name: &str,
     allow_repack: bool,
@@ -1357,7 +2600,7 @@ fn load_mat_candidates(
     Ok(None)
 }
 
-fn load_vec(model: &ModelFile, name: &str) -> Result<LoadedVec, LoadError> {
+pub(crate) fn load_vec(model: &ModelFile, name: &str) -> Result<LoadedVec, LoadError> {
     let entry = model.tensor(name).ok_or_else(|| LoadError::MissingTensor {
         name: name.to_string(),
     })?;
@@ -1972,7 +3215,7 @@ mod tests {
     #[test]
     fn unsupported_architecture_is_typed() {
         let spec = ArchSpec {
-            name: "gemma3_text".to_string(),
+            name: "gemma3n_text".to_string(),
             ..ArchSpec::default()
         };
         assert!(matches!(
@@ -2016,6 +3259,27 @@ mod tests {
             attention_bias: false,
             hidden_act: String::new(),
             cache_type: KvDtype::F32,
+            embedding_multiplier: 0.0,
+            lm_head_multiplier: 0.0,
+            final_logit_softcap: 0.0,
+            attn_logit_softcap: 0.0,
+            residual_scale: 1.0,
+            attention_in_multiplier: 0.0,
+            attention_out_multiplier: 0.0,
+            ssm_in_multiplier: 0.0,
+            ssm_out_multiplier: 0.0,
+            mamba_rms_norm: false,
+            mamba_norm_before_gate: false,
+            time_step_min: 0.0,
+            time_step_max: 0.0,
+            time_step_floor: 0.0,
+            mamba_inner: 0,
+            mamba_head_count: 0,
+            mamba_head_dim: 0,
+            mamba_d_state: 0,
+            mamba_groups: 0,
+            mamba_conv_channels: 0,
+            mamba_conv_kernel: 0,
         };
         let (inv, scale, local, local_scale) = instance_rope(&config);
         assert_eq!(inv.len(), 64);

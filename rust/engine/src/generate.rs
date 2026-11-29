@@ -18,11 +18,60 @@ use std::collections::BTreeSet;
 
 use mantle_decoding::sampler::Sampler;
 
-/// The model surface the loop needs. Batched prefill is a runtime concern; the
-/// default falls back to one token at a time.
+/// The model surface the loop needs.
+///
+/// `prefill` is Go's `prefillForwarder` hook: a model that can advance through
+/// several prompt tokens at once overrides it, and the default falls back to
+/// one `forward_token` per position. Either way the returned logits belong to
+/// the last input position and the model state must end where the per-token
+/// path would leave it.
 pub trait Model {
     fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String>;
     fn reset(&mut self);
+
+    fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
+        let mut logits = Vec::new();
+        for &id in ids {
+            logits = self.forward_token(id)?;
+        }
+        Ok(logits)
+    }
+
+    /// The draft half of a speculative pair. `None` (the default) runs the
+    /// plain per-token loop.
+    fn speculative_draft(&mut self) -> Option<&mut dyn SpeculativeDraft> {
+        None
+    }
+}
+
+/// Speculation settings (Go's `Speculator`). `tokens` is the draft block
+/// length; `confidence` is the sampling-time acceptance threshold (0 disables
+/// the override, giving exact rejection sampling).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Speculator {
+    pub tokens: usize,
+    pub confidence: f64,
+}
+
+/// The draft half of a speculative pair (Go's `SpeculativeDraft`).
+pub trait SpeculativeDraft {
+    fn speculator(&self) -> Speculator;
+    /// How many drafted tokens a verification batch can still hold.
+    fn room(&self) -> usize;
+    /// Discard injected positions at and after `pos`; 0 resets.
+    fn truncate(&mut self, pos: usize);
+    /// Draft up to `n` tokens after `anchor` and verify them against the target
+    /// in one batched forward. `disagree` decides per row whether the target
+    /// rejects `drafted`; it receives a mutable copy of the row because samplers
+    /// apply the repetition penalty in place. Returns the accepted tokens
+    /// (always starting with `anchor`) and the target distribution for the next
+    /// position.
+    fn speculate(
+        &mut self,
+        anchor: i32,
+        n: usize,
+        disagree: &mut dyn FnMut(&mut [f32], i32, f32) -> bool,
+    ) -> Result<(Vec<i32>, Vec<f32>), String>;
 }
 
 /// Token decoding for stream output.
@@ -104,6 +153,11 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         &self.model
     }
 
+    /// Mutable access, for callers that toggle model-side settings between runs.
+    pub fn model_mut(&mut self) -> &mut M {
+        &mut self.model
+    }
+
     /// Drop model and context state.
     pub fn reset(&mut self) {
         self.model.reset();
@@ -132,10 +186,17 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         let prompt_started = std::time::Instant::now();
         let start = self.context.len();
         let new_tokens = &all_tokens[start..];
-        let mut logits = Vec::new();
-        for &id in new_tokens {
-            logits = self.model.forward_token(id)?;
-        }
+        // Go prefers the prefill hook for a multi-token prompt and leaves the
+        // single-token (and empty) case to the per-token loop.
+        let logits = if new_tokens.len() > 1 {
+            self.model.prefill(new_tokens)?
+        } else {
+            let mut last = Vec::new();
+            for &id in new_tokens {
+                last = self.model.forward_token(id)?;
+            }
+            last
+        };
         stats.prompt_tokens = new_tokens.len();
         stats.prompt_duration = prompt_started.elapsed();
         self.context.extend_from_slice(new_tokens);
@@ -146,33 +207,142 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         }
 
         let generation_started = std::time::Instant::now();
-        let mut next = self
-            .sampler
-            .sample(&mut logits, &self.context, &self.stop_ids);
-        while stats.tokens_generated < limit {
-            // Sampler indices are token ids; a vocabulary never exceeds i32.
-            let tok = next as i32;
-            if self.stop.contains(tok) {
-                break;
-            }
-            self.context.push(tok);
-            stats.tokens_generated += 1;
-            if let Some(callback) = stream.as_mut()
-                && let Ok(text) = self.decoder.decode(&[tok])
-                && !text.is_empty()
+        if self.model.speculative_draft().is_some() {
+            if let Some(next) = self.run_speculative(logits, limit, &mut stream, &mut stats)?
+                && stats.tokens_generated < limit
             {
-                (*callback)(&text);
+                // Context edge: the draft block no longer fits; finish with the
+                // plain per-token loop from the distribution returned. Go skips
+                // this when the edge coincided with the step limit.
+                self.run_plain(next, limit, &mut stream, &mut stats)?;
             }
-            // Go forwards and samples once more even when the limit is reached;
-            // the model state and RNG position depend on it.
-            logits = self.model.forward_token(tok)?;
-            next = self
-                .sampler
-                .sample(&mut logits, &self.context, &self.stop_ids);
+        } else {
+            self.run_plain(logits, limit, &mut stream, &mut stats)?;
         }
 
         stats.generation_duration = generation_started.elapsed();
         Ok((self.context.clone(), stats))
+    }
+
+    /// Go's `generatePlain`. After the last committed token the loop still
+    /// forwards and samples once more, because a following run depends on the
+    /// model state and the RNG position.
+    fn run_plain(
+        &mut self,
+        mut logits: Vec<f32>,
+        limit: usize,
+        stream: &mut Option<&mut dyn FnMut(&str)>,
+        stats: &mut Stats,
+    ) -> Result<(), String> {
+        let mut next = self
+            .sampler
+            .sample(&mut logits, &self.context, &self.stop_ids) as i32;
+        while stats.tokens_generated < limit {
+            if self.stop.contains(next) {
+                break;
+            }
+            self.context.push(next);
+            stats.tokens_generated += 1;
+            Self::emit(stream, &self.decoder, next);
+            logits = self.model.forward_token(next)?;
+            next = self
+                .sampler
+                .sample(&mut logits, &self.context, &self.stop_ids) as i32;
+        }
+        Ok(())
+    }
+
+    /// Go's `generateSpeculative`. Returns `Some(next)` when the context can no
+    /// longer hold a draft block, so the caller finishes with `run_plain`; the
+    /// returned logits are the target distribution for the next position.
+    fn run_speculative(
+        &mut self,
+        mut q: Vec<f32>,
+        limit: usize,
+        stream: &mut Option<&mut dyn FnMut(&str)>,
+        stats: &mut Stats,
+    ) -> Result<Option<Vec<f32>>, String> {
+        while stats.tokens_generated < limit {
+            let anchor = self.sampler.sample(&mut q, &self.context, &self.stop_ids) as i32;
+            if self.stop.contains(anchor) {
+                return Ok(None);
+            }
+            self.context.push(anchor);
+            stats.tokens_generated += 1;
+            Self::emit(stream, &self.decoder, anchor);
+
+            let (spec, room) = match self.model.speculative_draft() {
+                Some(draft) => (draft.speculator(), draft.room()),
+                None => return Err("speculative draft disappeared".to_string()),
+            };
+            let mut n = spec.tokens;
+            let remaining = limit - stats.tokens_generated;
+            n = n.min(remaining);
+            n = n.min(room);
+            if n < 2 {
+                // Context edge: commit the anchor plainly and let the plain
+                // loop finish the tail.
+                let next = self
+                    .model
+                    .forward_token(anchor)
+                    .map_err(|e| e.to_string())?;
+                return Ok(Some(next));
+            }
+            // The penalty window for row i must include the round's accepted
+            // prefix (anchor + drafted[:i]), matching the per-token loop where
+            // every committed token is in the window.
+            let mut run_toks = self.context.clone();
+            let confidence = spec.confidence;
+            let (accepted, next) = {
+                let draft = match self.model.speculative_draft() {
+                    Some(draft) => draft,
+                    None => return Err("speculative draft disappeared".to_string()),
+                };
+                let mut disagree = |row: &mut [f32], drafted: i32, conf: f32| -> bool {
+                    let sampled = self.sampler.sample(row, &run_toks, &self.stop_ids) as i32;
+                    if sampled == drafted {
+                        run_toks.push(drafted);
+                        return false;
+                    }
+                    !(confidence > 0.0 && conf >= confidence as f32)
+                };
+                draft
+                    .speculate(anchor, n, &mut disagree)
+                    .map_err(|e| format!("speculate: {e}"))?
+            };
+            if accepted.first() != Some(&anchor) {
+                return Err(format!(
+                    "speculate: accepted block {accepted:?} does not start with anchor {anchor}"
+                ));
+            }
+            q = next;
+            let mut stopped = false;
+            for &tok in &accepted[1..] {
+                if stats.tokens_generated >= limit {
+                    break;
+                }
+                if self.stop.contains(tok) {
+                    stopped = true;
+                    break;
+                }
+                self.context.push(tok);
+                stats.tokens_generated += 1;
+                Self::emit(stream, &self.decoder, tok);
+            }
+            if stopped {
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
+
+    fn emit(stream: &mut Option<&mut dyn FnMut(&str)>, decoder: &D, tok: i32) {
+        if let Some(callback) = stream.as_mut()
+            && let Ok(text) = decoder.decode(&[tok])
+            && !text.is_empty()
+        {
+            (**callback)(&text);
+        }
     }
 }
 
@@ -318,6 +488,139 @@ mod tests {
         let (out, stats) = g.run(&[0], 2, None).unwrap();
         assert_eq!(out, vec![0, 3, 4]);
         assert_eq!(stats.tokens_generated, 2);
+    }
+
+    struct StubDraft {
+        tokens: usize,
+        confidence: f64,
+        drafted: i32,
+        conf: f32,
+        row: Vec<f32>,
+    }
+
+    impl SpeculativeDraft for StubDraft {
+        fn speculator(&self) -> Speculator {
+            Speculator {
+                tokens: self.tokens,
+                confidence: self.confidence,
+            }
+        }
+
+        fn room(&self) -> usize {
+            16
+        }
+
+        fn truncate(&mut self, _pos: usize) {}
+
+        fn speculate(
+            &mut self,
+            anchor: i32,
+            _n: usize,
+            disagree: &mut dyn FnMut(&mut [f32], i32, f32) -> bool,
+        ) -> Result<(Vec<i32>, Vec<f32>), String> {
+            let mut row = self.row.clone();
+            let accepted = if disagree(&mut row, self.drafted, self.conf) {
+                vec![anchor]
+            } else {
+                vec![anchor, self.drafted]
+            };
+            Ok((accepted, self.row.clone()))
+        }
+    }
+
+    struct SpecModel {
+        draft: StubDraft,
+    }
+
+    impl Model for SpecModel {
+        fn forward_token(&mut self, _id: i32) -> Result<Vec<f32>, String> {
+            let mut v = vec![0.0f32; 16];
+            v[5] = 10.0;
+            Ok(v)
+        }
+
+        fn reset(&mut self) {}
+
+        fn speculative_draft(&mut self) -> Option<&mut dyn SpeculativeDraft> {
+            Some(&mut self.draft)
+        }
+    }
+
+    fn spec_row() -> Vec<f32> {
+        let mut v = vec![0.0f32; 16];
+        v[7] = 10.0;
+        v
+    }
+
+    fn speculative_output(confidence: f64, conf: f32, drafted: i32) -> Vec<i32> {
+        let model = SpecModel {
+            draft: StubDraft {
+                tokens: 4,
+                confidence,
+                drafted,
+                conf,
+                row: spec_row(),
+            },
+        };
+        let mut g = Generator::new(model, greedy(), FakeDecoder, vec![]);
+        let (out, _) = g.run(&[0, 1], 4, None).unwrap();
+        out
+    }
+
+    #[test]
+    fn speculative_acceptance_matches_the_target_sample() {
+        // The row's argmax is 7. A drafted 7 is accepted; a drafted 9 is not.
+        assert!(speculative_output(0.0, 0.0, 7).contains(&7));
+        assert!(!speculative_output(0.0, 1.0, 9).contains(&9));
+    }
+
+    #[test]
+    fn confidence_override_accepts_a_rejected_draft() {
+        // A target mismatch is still accepted when the draft is confident
+        // enough; a low confidence leaves the rejection in place.
+        assert!(speculative_output(0.9, 0.95, 9).contains(&9));
+        assert!(!speculative_output(0.9, 0.5, 9).contains(&9));
+        assert!(!speculative_output(1.1, 1.0, 9).contains(&9));
+    }
+
+    #[test]
+    fn prefill_hook_runs_once_for_a_multi_token_prompt() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct Counting {
+            forward: Rc<Cell<usize>>,
+            prefill: Rc<Cell<usize>>,
+        }
+        impl Model for Counting {
+            fn forward_token(&mut self, _id: i32) -> Result<Vec<f32>, String> {
+                self.forward.set(self.forward.get() + 1);
+                Ok(vec![0.0, 1.0])
+            }
+            fn prefill(&mut self, _ids: &[i32]) -> Result<Vec<f32>, String> {
+                self.prefill.set(self.prefill.get() + 1);
+                Ok(vec![0.0, 1.0])
+            }
+            fn reset(&mut self) {}
+        }
+
+        let forward = Rc::new(Cell::new(0));
+        let prefill = Rc::new(Cell::new(0));
+        let model = Counting {
+            forward: Rc::clone(&forward),
+            prefill: Rc::clone(&prefill),
+        };
+        let mut g = Generator::new(model, greedy(), FakeDecoder, vec![]);
+
+        // Three new tokens go through the hook once, not three forwards.
+        let _ = g.run(&[0, 1, 2], 0, None).unwrap();
+        assert_eq!(prefill.get(), 1);
+        assert_eq!(forward.get(), 0);
+
+        // Extending the context by one token takes the single-token path.
+        let _ = g.run(&[0, 1, 2, 3], 0, None).unwrap();
+        assert_eq!(prefill.get(), 1);
+        assert_eq!(forward.get(), 1);
     }
 
     #[test]

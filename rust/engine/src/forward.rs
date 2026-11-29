@@ -45,20 +45,22 @@
 
 use mantle_attn::{AttnContext, run_attn_heads};
 use mantle_gemm::layout::{is_packed4_dtype, quant_layout};
-use mantle_gemm::quant::{Packed4x8Ref, QuantMat, dequantize_row, matvec_packed4};
+use mantle_gemm::quant::{Packed4x8Ref, QuantCacheRef, QuantMat, dequantize_row, matvec_packed4};
 use mantle_gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
 use mantle_kernels::quant::QuantVec;
 use mantle_kernels::{bf16, cpu, parallel};
-use mantle_ops::activations::fast_tanh;
+use mantle_ops::activations::{fast_tanh, sigmoid, silu, softplus};
 use mantle_ops::elementwise::add;
-use mantle_ops::fastmath::{gelu_vec, sigmoid_vec, silu_vec};
+use mantle_ops::fastmath::{fast_exp, gelu_vec, sigmoid_vec, silu_vec};
 use mantle_ops::norm::rms_norm;
 use mantle_ops::rope::apply_rope;
 use mcf::DType;
 
 use crate::kv::AttnCache;
 use crate::model::Mat;
-use crate::runtime::{Instance, Layer, LoadedVec, Weight};
+use crate::prefill::{BatchScratch, PrefillStats};
+use crate::profile::{self, Phase};
+use crate::runtime::{HiddenTaps, Instance, Layer, LoadedVec, Weight};
 
 /// Logit and residual multipliers that live on the Go graph config, not on the
 /// dense loader's `ModelConfig`.
@@ -78,6 +80,32 @@ pub struct ForwardConfig {
     pub embedding_multiplier: f32,
     /// `residual_multiplier`; 0 is normalised to 1, as `ResidualScale` does.
     pub residual_scale: f32,
+    /// Whether the batched prefill path may run. Go's
+    /// `MANTLE_CPU_BATCHED_PREFILL=0` forces the same fallback; this field
+    /// also lets tests exercise the per-token path without touching the
+    /// process environment.
+    pub prefill_enabled: bool,
+    /// Chunk size for batched prefill. 0 reads `MANTLE_CPU_MAX_BATCH` and then
+    /// falls back to 64, exactly as Go's `cpuMaxBatch` does; any positive
+    /// value is clamped to `[1, 4096]`.
+    pub prefill_max_batch: usize,
+}
+
+impl ForwardConfig {
+    /// The multipliers and softcaps the loaded config declares. The dense
+    /// fixtures set none, so this is [`Default`] for them; Gemma and Granite
+    /// set one or more.
+    pub fn from_instance(instance: &Instance) -> Self {
+        let cfg = &instance.config;
+        Self {
+            lm_head_multiplier: cfg.lm_head_multiplier,
+            final_logit_softcap: cfg.final_logit_softcap,
+            attn_logit_softcap: cfg.attn_logit_softcap,
+            embedding_multiplier: cfg.embedding_multiplier,
+            residual_scale: cfg.residual_scale,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for ForwardConfig {
@@ -88,6 +116,8 @@ impl Default for ForwardConfig {
             attn_logit_softcap: 0.0,
             embedding_multiplier: 0.0,
             residual_scale: 0.0,
+            prefill_enabled: true,
+            prefill_max_batch: 0,
         }
     }
 }
@@ -122,7 +152,7 @@ impl std::fmt::Display for ForwardError {
 
 impl std::error::Error for ForwardError {}
 
-fn shape_error(tensor: &str, message: impl Into<String>) -> ForwardError {
+pub(crate) fn shape_error(tensor: &str, message: impl Into<String>) -> ForwardError {
     ForwardError::Shape {
         tensor: tensor.to_string(),
         message: message.into(),
@@ -136,46 +166,99 @@ fn unsupported(tensor: &str, message: impl Into<String>) -> ForwardError {
     }
 }
 
-/// Dimensions the scratch buffers are sized from.
-#[derive(Clone, Copy, Debug)]
-struct Dims {
-    hidden: usize,
-    vocab: usize,
-    max_q_dim: usize,
-    max_kv_stride: usize,
-    ffn: usize,
-    gate: usize,
-    head_dim: usize,
-    scores: usize,
-    quant_blocks: usize,
+/// Widest Mamba block dimensions across the decoder layers. All zero when the
+/// model has no Mamba layers.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MambaDims {
+    /// `2 * inner + 2 * groups * d_state + heads`, the in-projection width.
+    pub(crate) proj: usize,
+    pub(crate) inner: usize,
+    pub(crate) conv_channels: usize,
+    pub(crate) groups_dstate: usize,
+    pub(crate) heads: usize,
 }
 
-struct Scratch {
-    x: Vec<f32>,
-    norm: Vec<f32>,
-    norm2: Vec<f32>,
-    q: Vec<f32>,
-    k: Vec<f32>,
-    v: Vec<f32>,
-    attn_out: Vec<f32>,
-    attn_proj: Vec<f32>,
-    ffn_up: Vec<f32>,
-    ffn_gate: Vec<f32>,
-    ffn_act: Vec<f32>,
+/// Dimensions the scratch buffers are sized from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Dims {
+    pub(crate) hidden: usize,
+    pub(crate) vocab: usize,
+    pub(crate) max_q_dim: usize,
+    pub(crate) max_kv_stride: usize,
+    pub(crate) ffn: usize,
+    pub(crate) gate: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) scores: usize,
+    pub(crate) quant_blocks: usize,
+    /// Gemma 4 per-layer input total width; zero when the model has no
+    /// per-layer input model.
+    pub(crate) per_layer_total: usize,
+    /// Widest Gated DeltaNet `[Q|K|V]` projection, zero without delta layers.
+    pub(crate) delta_conv: usize,
+    /// Widest delta key and value widths.
+    pub(crate) delta_key: usize,
+    pub(crate) delta_value: usize,
+    /// Widest delta per-value-head width, also covering the per-head gate
+    /// vectors `A_log`/`dt_bias`/`in_proj_a`/`in_proj_b`.
+    pub(crate) delta_head: usize,
+    pub(crate) mamba: MambaDims,
+}
+
+pub(crate) struct Scratch {
+    pub(crate) x: Vec<f32>,
+    pub(crate) norm: Vec<f32>,
+    pub(crate) norm2: Vec<f32>,
+    pub(crate) q: Vec<f32>,
+    pub(crate) k: Vec<f32>,
+    pub(crate) v: Vec<f32>,
+    pub(crate) attn_out: Vec<f32>,
+    pub(crate) attn_proj: Vec<f32>,
+    pub(crate) ffn_up: Vec<f32>,
+    pub(crate) ffn_gate: Vec<f32>,
+    pub(crate) ffn_act: Vec<f32>,
     /// Fused Q+gate rows; a standalone gate uses the prefix instead.
-    gate: Vec<f32>,
-    gate_sig: Vec<f32>,
+    pub(crate) gate: Vec<f32>,
+    pub(crate) gate_sig: Vec<f32>,
     /// Short-conv scratch: in-projection output `[3*hidden]`, gated input
     /// `[hidden]`, convolution output (then the out-projection input) `[hidden]`.
-    sc_proj: Vec<f32>,
-    sc_bx: Vec<f32>,
-    sc_conv: Vec<f32>,
-    head_tmp: Vec<f32>,
-    logits: Vec<f32>,
+    pub(crate) sc_proj: Vec<f32>,
+    pub(crate) sc_bx: Vec<f32>,
+    pub(crate) sc_conv: Vec<f32>,
+    pub(crate) head_tmp: Vec<f32>,
+    pub(crate) logits: Vec<f32>,
     /// Sized for the largest GQA group so grouped attention stays engaged.
-    scores: Vec<f32>,
-    quant_q16: Vec<i16>,
-    quant_scales: Vec<f32>,
+    pub(crate) scores: Vec<f32>,
+    pub(crate) quant_q16: Vec<i16>,
+    pub(crate) quant_scales: Vec<f32>,
+    /// Gemma 4 per-layer input scratch: the projected residual, the scaled
+    /// token embedding, and the combined per-layer inputs (all `[layer_count *
+    /// hidden_per_layer]`). Empty when the model has no per-layer input model.
+    pub(crate) per_layer_proj: Vec<f32>,
+    pub(crate) per_layer_tok: Vec<f32>,
+    pub(crate) per_layer_input: Vec<f32>,
+    /// Gated DeltaNet scratch, sized from the widest delta layer.
+    pub(crate) delta_qkv: Vec<f32>,
+    pub(crate) delta_conv: Vec<f32>,
+    pub(crate) delta_a: Vec<f32>,
+    pub(crate) delta_b: Vec<f32>,
+    pub(crate) delta_z: Vec<f32>,
+    pub(crate) delta_q: Vec<f32>,
+    pub(crate) delta_k: Vec<f32>,
+    pub(crate) delta_v: Vec<f32>,
+    pub(crate) delta_out: Vec<f32>,
+    pub(crate) delta_head: Vec<f32>,
+    /// Falcon-H1 Mamba block scratch, sized from the widest Mamba layer.
+    pub(crate) mamba_in: Vec<f32>,
+    pub(crate) mamba_proj: Vec<f32>,
+    pub(crate) mamba_conv: Vec<f32>,
+    pub(crate) mamba_z: Vec<f32>,
+    /// The conv input, then reused as the SiLU/gated-norm temporary.
+    pub(crate) mamba_x: Vec<f32>,
+    pub(crate) mamba_b: Vec<f32>,
+    pub(crate) mamba_c: Vec<f32>,
+    pub(crate) mamba_dt: Vec<f32>,
+    pub(crate) mamba_y: Vec<f32>,
+    pub(crate) mamba_out: Vec<f32>,
 }
 
 impl Scratch {
@@ -202,6 +285,29 @@ impl Scratch {
             scores: vec![0.0; d.scores.max(1)],
             quant_q16: vec![0; d.quant_blocks * 32],
             quant_scales: vec![0.0; d.quant_blocks.max(1)],
+            per_layer_proj: vec![0.0; d.per_layer_total],
+            per_layer_tok: vec![0.0; d.per_layer_total],
+            per_layer_input: vec![0.0; d.per_layer_total],
+            delta_qkv: vec![0.0; d.delta_conv],
+            delta_conv: vec![0.0; d.delta_conv],
+            delta_a: vec![0.0; d.delta_head],
+            delta_b: vec![0.0; d.delta_head],
+            delta_z: vec![0.0; d.delta_value],
+            delta_q: vec![0.0; d.delta_key],
+            delta_k: vec![0.0; d.delta_key],
+            delta_v: vec![0.0; d.delta_value],
+            delta_out: vec![0.0; d.delta_value],
+            delta_head: vec![0.0; d.delta_head],
+            mamba_in: vec![0.0; d.hidden],
+            mamba_proj: vec![0.0; d.mamba.proj],
+            mamba_conv: vec![0.0; d.mamba.conv_channels],
+            mamba_z: vec![0.0; d.mamba.inner],
+            mamba_x: vec![0.0; d.mamba.conv_channels.max(d.mamba.inner)],
+            mamba_b: vec![0.0; d.mamba.groups_dstate],
+            mamba_c: vec![0.0; d.mamba.groups_dstate],
+            mamba_dt: vec![0.0; d.mamba.heads],
+            mamba_y: vec![0.0; d.mamba.inner],
+            mamba_out: vec![0.0; d.hidden],
         }
     }
 }
@@ -223,30 +329,84 @@ struct AttnParams {
 
 /// A loaded dense decoder plus its reusable per-token state.
 pub struct Model {
-    instance: Instance,
-    config: ForwardConfig,
-    dims: Dims,
-    scratch: Scratch,
-    pos: usize,
+    pub(crate) instance: Instance,
+    pub(crate) config: ForwardConfig,
+    pub(crate) dims: Dims,
+    pub(crate) scratch: Scratch,
+    pub(crate) pos: usize,
+    /// `[chunk,width]` buffers for the batched prefill path, sized once from
+    /// the chunk capacity. `None` when batched prefill is disabled.
+    pub(crate) batch: Option<BatchScratch>,
+    pub(crate) max_batch: usize,
+    pub(crate) prefill_stats: PrefillStats,
+    pub(crate) prefill_fallbacks: u64,
+    /// Opt-in hidden-tap capture for the current forward (Go's `HiddenTaps`).
+    pub(crate) hidden_taps: HiddenTaps,
 }
 
 impl Model {
     /// Validate every weight the dense path reads and allocate the scratch
     /// buffers. The instance is consumed because the model owns the caches.
     pub fn new(instance: Instance) -> Result<Self, ForwardError> {
-        Self::with_config(instance, ForwardConfig::default())
+        let config = ForwardConfig::from_instance(&instance);
+        Self::with_config(instance, config)
     }
 
     pub fn with_config(instance: Instance, config: ForwardConfig) -> Result<Self, ForwardError> {
         let dims = validate(&instance)?;
         let scratch = Scratch::new(dims);
+        let max_batch = if config.prefill_max_batch > 0 {
+            config.prefill_max_batch.clamp(1, 4096)
+        } else {
+            crate::prefill::env_max_batch()
+        };
+        let batch = if config.prefill_enabled && crate::prefill::env_enabled() {
+            BatchScratch::new(&instance, max_batch)
+        } else {
+            None
+        };
         Ok(Self {
             instance,
             config,
             dims,
             scratch,
             pos: 0,
+            batch,
+            max_batch,
+            prefill_stats: PrefillStats::default(),
+            prefill_fallbacks: 0,
+            hidden_taps: HiddenTaps::default(),
         })
+    }
+
+    /// Enable capture of decoder-layer residual outputs (Go's
+    /// `SetHiddenTapLayers`). An empty list disables capture and releases the
+    /// buffer.
+    pub fn set_hidden_tap_layers(
+        &mut self,
+        layers: &[i32],
+        capacity: usize,
+    ) -> Result<(), ForwardError> {
+        let layer_count = self.instance.layers.len();
+        let hidden = self.dims.hidden;
+        self.hidden_taps
+            .configure(layers, capacity, layer_count, hidden)
+            .map_err(|message| shape_error("hidden taps", message))
+    }
+
+    /// The most recent capture. `rows` is authoritative.
+    pub fn hidden_taps(&self) -> &HiddenTaps {
+        &self.hidden_taps
+    }
+
+    pub fn clear_hidden_taps(&mut self) {
+        self.hidden_taps = HiddenTaps::default();
+    }
+
+    /// Move the position counter without touching the caches. Go assigns
+    /// `Instance.Pos` directly when a verification block is rolled back.
+    pub fn set_position(&mut self, pos: usize) {
+        self.pos = pos;
     }
 
     pub fn instance(&self) -> &Instance {
@@ -271,14 +431,23 @@ impl Model {
 
     /// Clear the position. The KV caches are not zeroed, exactly as Go's
     /// `Reset`: attention only reads `[start, pos]` and every one of those
-    /// positions is written by the store before it is read. The short-conv
-    /// state *is* zeroed, also as Go's `Reset` does, because the convolution
-    /// reads it before any store on the first token of a new sequence.
+    /// positions is written by the store before it is read. The short-conv,
+    /// DeltaNet and Mamba states *are* zeroed, also as Go's `Reset` does,
+    /// because a recurrent block reads them before any store on the first token
+    /// of a new sequence.
     pub fn reset(&mut self) {
         self.pos = 0;
         for layer in &mut self.instance.layers {
             if let Some(conv) = &mut layer.short_conv {
                 conv.state.fill(0.0);
+            }
+            if let Some(delta) = &mut layer.delta_net {
+                delta.conv_state.fill(0.0);
+                delta.recurrent_state.fill(0.0);
+            }
+            if let Some(mamba) = &mut layer.mamba {
+                mamba.conv_state.fill(0.0);
+                mamba.ssm_state.fill(0.0);
             }
         }
     }
@@ -290,6 +459,52 @@ impl Model {
     /// cannot avoid.
     pub fn forward_token(&mut self, tok: i32) -> Result<Vec<f32>, ForwardError> {
         self.run_token_with_taps(tok, &mut |_, _| {})
+    }
+
+    /// Advance the model through a prompt and return the logits of the final
+    /// position.
+    ///
+    /// Eligible dense and LFM2/LFM3-hybrid models run the prompt as chunks of
+    /// at most [`Self::max_batch`] positions through the batched GEMM path, in
+    /// the Go reference's image. Everything the gate refuses, and any single
+    /// token, falls through to the exact per-token path.
+    ///
+    /// The KV cache, the short-conv state and the position end where a
+    /// token-by-token pass would leave them. The numeric result matches Go's
+    /// batched path bit for bit; on BF16 weights longer than the 16-row
+    /// small-batch threshold that path is not itself bit-identical to Go's
+    /// token-by-token path (the two projection kernels differ in the last
+    /// bits), and this port keeps Go's batched result.
+    pub fn prefill(&mut self, tokens: &[i32]) -> Result<Vec<f32>, ForwardError> {
+        crate::prefill::prefill(self, tokens)
+    }
+
+    /// Whether a causal batch of `n` tokens would run the batched path. Go's
+    /// `CanBatchForward`.
+    pub fn can_batch(&self, n: usize) -> bool {
+        crate::prefill::can_batch(self, n)
+    }
+
+    /// Every position's logits, in order (Go's `ForwardTokens`). Batched when
+    /// eligible, otherwise the exact per-token loop.
+    pub fn forward_tokens(&mut self, tokens: &[i32]) -> Result<Vec<Vec<f32>>, ForwardError> {
+        crate::prefill::forward_tokens(self, tokens)
+    }
+
+    /// Describe the most recent [`Self::prefill`] call: whether it ran
+    /// batched, how many chunks it used, and why it fell back when it did.
+    pub fn prefill_stats(&self) -> &PrefillStats {
+        &self.prefill_stats
+    }
+
+    /// Number of [`Self::prefill`] calls that took the per-token fallback.
+    /// This is the non-silent report for unsupported layer kinds and dtypes.
+    pub fn prefill_fallback_count(&self) -> u64 {
+        self.prefill_fallbacks
+    }
+
+    pub fn max_batch(&self) -> usize {
+        self.max_batch
     }
 
     /// `forward_token` plus a tap after the embedding output (`layer == -1`)
@@ -325,18 +540,46 @@ impl Model {
             });
         }
 
-        self.embed(tok as usize)?;
+        let _token = profile::scope(Phase::Token);
+        self.hidden_taps.reset_rows();
+        {
+            let _embed = profile::scope(Phase::Embed);
+            self.embed(tok as usize)?;
+        }
+        self.store_tap(-1);
         tap(-1, &self.scratch.x);
 
         let eps = self.instance.rms_epsilon;
-        for index in 0..self.instance.layers.len() {
-            self.decoder_layer(index, pos, eps)?;
-            tap(index as i32, &self.scratch.x);
+        {
+            let _layers = profile::scope(Phase::Layers);
+            for index in 0..self.instance.layers.len() {
+                self.decoder_layer(index, pos, eps)?;
+                self.store_tap(index as i32);
+                tap(index as i32, &self.scratch.x);
+            }
         }
 
         self.output_head()?;
         self.pos += 1;
-        Ok(self.scratch.logits.clone())
+        let logits = {
+            let _clone = profile::scope(Phase::LogitsClone);
+            self.scratch.logits.clone()
+        };
+        Ok(logits)
+    }
+
+    /// Record the residual stream as row 0 of `layer`'s tap slot. Read-only: it
+    /// cannot change a numeric result.
+    fn store_tap(&mut self, layer: i32) {
+        let Model {
+            hidden_taps,
+            scratch,
+            ..
+        } = self;
+        let slot = hidden_taps.slot_for(layer);
+        if slot >= 0 {
+            hidden_taps.store_row(slot, 0, &scratch.x);
+        }
     }
 
     fn embed(&mut self, tok: usize) -> Result<(), ForwardError> {
@@ -359,6 +602,73 @@ impl Model {
                 *v *= scale;
             }
         }
+        if self.instance.gemma4_per_layer.is_some() {
+            self.prepare_per_layer_inputs(tok)?;
+        }
+        Ok(())
+    }
+
+    /// Go's `computeGemma4PerLayerInputs`: project the scaled embedding into
+    /// the per-layer input space, add the per-layer token embedding, and scale.
+    fn prepare_per_layer_inputs(&mut self, tok: usize) -> Result<(), ForwardError> {
+        let Model {
+            instance, scratch, ..
+        } = self;
+        let Some(per_layer) = &instance.gemma4_per_layer else {
+            return Ok(());
+        };
+        let hidden = instance.config.embedding_length;
+        let eps = instance.rms_epsilon;
+        let total = per_layer.total_size();
+        let per_layer_hidden = per_layer.hidden_size;
+        let embedding_scale = per_layer.embedding_scale;
+        let projection_scale = per_layer.projection_scale;
+        let input_scale = per_layer.input_scale;
+        let Scratch {
+            x,
+            quant_q16,
+            quant_scales,
+            per_layer_proj,
+            per_layer_tok,
+            per_layer_input,
+            ..
+        } = scratch;
+        matvec(
+            &mut per_layer_proj[..total],
+            &per_layer.projection,
+            &x[..hidden],
+            quant_q16,
+            quant_scales,
+        )?;
+        embed_row(&per_layer.embeddings, tok, &mut per_layer_tok[..total])?;
+        if embedding_scale != 1.0 {
+            for value in &mut per_layer_tok[..total] {
+                *value *= embedding_scale;
+            }
+        }
+        if projection_scale != 1.0 {
+            for value in &mut per_layer_proj[..total] {
+                *value *= projection_scale;
+            }
+        }
+        for layer_index in 0..per_layer.layer_count {
+            let start = layer_index * per_layer_hidden;
+            let end = start + per_layer_hidden;
+            rms_norm(
+                &mut per_layer_input[start..end],
+                &per_layer_proj[start..end],
+                &per_layer.projection_norm.values,
+                eps,
+            );
+            for i in start..end {
+                per_layer_input[i] += per_layer_tok[i];
+            }
+            if input_scale != 1.0 {
+                for value in &mut per_layer_input[start..end] {
+                    *value *= input_scale;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -373,6 +683,7 @@ impl Model {
             ..
         } = self;
         {
+            let _norm = profile::scope(Phase::OutputNorm);
             let Scratch { x, norm, .. } = scratch;
             rms_norm(
                 &mut norm[..hidden],
@@ -382,6 +693,7 @@ impl Model {
             );
         }
         {
+            let _head = profile::scope(Phase::LmHead);
             let Scratch {
                 norm,
                 logits,
@@ -415,8 +727,14 @@ impl Model {
     fn decoder_layer(&mut self, index: usize, pos: usize, eps: f32) -> Result<(), ForwardError> {
         let hidden = self.dims.hidden;
         let scale = residual_scale(&self.config);
+        let round_bf16 = uses_gemma4_bf16_rounding(&self.instance.layers[index]);
+        let gemma4_block = {
+            let layer = &self.instance.layers[index];
+            layer.gemma4_ple.is_some() || layer.gemma4_moe.is_some() || layer.layer_scale != 1.0
+        };
 
         {
+            let _norm = profile::scope(Phase::AttnNorm);
             let layer = &self.instance.layers[index];
             let Scratch { x, norm, .. } = &mut self.scratch;
             rms_norm(
@@ -427,7 +745,36 @@ impl Model {
             );
         }
 
-        if self.instance.layers[index].is_recurrent {
+        let attn_in_scale = self.instance.config.attention_in_multiplier;
+        let attn_out_scale = self.instance.config.attention_out_multiplier;
+        let scale_in = attn_in_scale != 0.0 && attn_in_scale != 1.0;
+        let scale_out = attn_out_scale != 0.0 && attn_out_scale != 1.0;
+        let has_mamba = self.instance.layers[index].mamba.is_some();
+        let attn_timer = profile::scope(Phase::Attention);
+        if has_mamba {
+            // Go's `computeAttentionBranch` for a Falcon-H1 layer: the Mamba
+            // block reads the unscaled normed state, while the attention block
+            // reads it through `attention_in_multiplier`. The two outputs are
+            // scaled by `attention_out_multiplier`, added, and the sum becomes
+            // the residual branch.
+            mamba(&mut self.instance, &mut self.scratch, index)?;
+        }
+        if scale_in {
+            for value in &mut self.scratch.norm[..hidden] {
+                *value *= attn_in_scale;
+            }
+        }
+        if has_mamba {
+            attention(
+                &mut self.instance,
+                &mut self.scratch,
+                &self.config,
+                index,
+                pos,
+            )?;
+        } else if self.instance.layers[index].delta_net.is_some() {
+            delta_net(&mut self.instance, &mut self.scratch, index)?;
+        } else if self.instance.layers[index].is_recurrent {
             short_conv(&mut self.instance, &mut self.scratch, index)?;
         } else {
             attention(
@@ -438,7 +785,22 @@ impl Model {
                 pos,
             )?;
         }
+        if scale_out {
+            for value in &mut self.scratch.attn_proj[..hidden] {
+                *value *= attn_out_scale;
+            }
+        }
+        if has_mamba {
+            let Scratch {
+                attn_proj,
+                mamba_out,
+                ..
+            } = &mut self.scratch;
+            add(&mut attn_proj[..hidden], &mamba_out[..hidden]);
+        }
+        drop(attn_timer);
 
+        let residual_timer = profile::scope(Phase::PostAttnResidual);
         if self.instance.layers[index].post_attn_norm.is_some() {
             {
                 let weight = self.instance.layers[index]
@@ -458,8 +820,13 @@ impl Model {
             let Scratch { x, attn_proj, .. } = &mut self.scratch;
             add_residual(x, attn_proj, hidden, scale);
         }
+        if round_bf16 {
+            round_bf16_in_place(&mut self.scratch.x[..hidden]);
+        }
+        drop(residual_timer);
 
         {
+            let _norm = profile::scope(Phase::FfnNorm);
             let layer = &self.instance.layers[index];
             let Scratch { x, norm, .. } = &mut self.scratch;
             rms_norm(
@@ -469,9 +836,24 @@ impl Model {
                 eps,
             );
         }
+        if round_bf16 {
+            round_bf16_in_place(&mut self.scratch.norm[..hidden]);
+        }
 
-        ffn(&self.instance, &mut self.scratch, index)?;
+        if gemma4_block {
+            self.gemma4_ffn_block(index, eps)?;
+            return Ok(());
+        }
 
+        let ffn_timer = profile::scope(Phase::Ffn);
+        if self.instance.layers[index].moe.is_some() {
+            moe(&self.instance, &mut self.scratch, index)?;
+        } else {
+            ffn(&self.instance, &mut self.scratch, index)?;
+        }
+        drop(ffn_timer);
+
+        let tail_timer = profile::scope(Phase::PostFfnResidual);
         if self.instance.layers[index].post_ffn_norm.is_some() {
             {
                 let weight = self.instance.layers[index]
@@ -489,6 +871,173 @@ impl Model {
             let Scratch { x, norm2, .. } = &mut self.scratch;
             add_residual(x, norm2, hidden, scale);
         }
+        drop(tail_timer);
+        Ok(())
+    }
+
+    /// Go's `runGemma4FFNBlock` for the dense (non-MoE) branch: the rounded
+    /// dense FFN, the optional post-FFN norm, the per-layer input residual
+    /// (PLE), and the layer scale. Every step rounds to BF16 where Go does.
+    fn gemma4_ffn_block(&mut self, index: usize, eps: f32) -> Result<(), ForwardError> {
+        let Model {
+            instance, scratch, ..
+        } = self;
+        let layer = &instance.layers[index];
+        let hidden = instance.config.embedding_length;
+        let ffn_len = layer.ffn_up.rows();
+        let use_gelu = layer.ffn_activation.to_ascii_lowercase().contains("gelu");
+
+        // `roundedDenseFFN`: gate/up, BF16 round both, exact activation,
+        // rounded product, down, BF16 round.
+        {
+            let Scratch {
+                norm,
+                norm2,
+                ffn_up,
+                ffn_gate,
+                ffn_act,
+                quant_q16,
+                quant_scales,
+                ..
+            } = scratch;
+            if ffn_len > ffn_up.len() || ffn_len > ffn_gate.len() || ffn_len > ffn_act.len() {
+                return Err(shape_error(
+                    layer.ffn_up.name(),
+                    "FFN scratch shorter than the layer width",
+                ));
+            }
+            let x = &norm[..hidden];
+            matvec(
+                &mut ffn_up[..ffn_len],
+                &layer.ffn_up,
+                x,
+                quant_q16,
+                quant_scales,
+            )?;
+            matvec(
+                &mut ffn_gate[..ffn_len],
+                &layer.ffn_gate,
+                x,
+                quant_q16,
+                quant_scales,
+            )?;
+            round_bf16_in_place(&mut ffn_up[..ffn_len]);
+            round_bf16_in_place(&mut ffn_gate[..ffn_len]);
+            for i in 0..ffn_len {
+                let gate = ffn_gate[i];
+                let act = if use_gelu {
+                    gemma4_gelu_tanh_exact(gate)
+                } else {
+                    gemma4_silu_exact(gate)
+                };
+                ffn_act[i] = round_bf16(round_bf16(act) * ffn_up[i]);
+            }
+            matvec(
+                &mut norm2[..hidden],
+                &layer.ffn_down,
+                &ffn_act[..ffn_len],
+                quant_q16,
+                quant_scales,
+            )?;
+            round_bf16_in_place(&mut norm2[..hidden]);
+        }
+
+        // Dense branch residual: optional post-FFN norm, round, add, round.
+        if let Some(post_norm) = &layer.post_ffn_norm {
+            let Scratch { norm, norm2, .. } = scratch;
+            rms_norm(
+                &mut norm[..hidden],
+                &norm2[..hidden],
+                &post_norm.values,
+                eps,
+            );
+            round_bf16_in_place(&mut norm[..hidden]);
+            let Scratch { x, norm, .. } = scratch;
+            add_residual(x, norm, hidden, 1.0);
+            round_bf16_in_place(&mut x[..hidden]);
+        } else {
+            let Scratch { x, norm2, .. } = scratch;
+            add_residual(x, norm2, hidden, 1.0);
+            round_bf16_in_place(&mut x[..hidden]);
+        }
+
+        // Per-layer input (PLE) residual.
+        if let (Some(ple), Some(per_layer)) = (&layer.gemma4_ple, &instance.gemma4_per_layer) {
+            let per_layer_hidden = per_layer.hidden_size;
+            let start = index * per_layer_hidden;
+            let end = start + per_layer_hidden;
+            let Scratch {
+                x,
+                norm,
+                norm2,
+                attn_proj,
+                ffn_gate,
+                ffn_act,
+                per_layer_input,
+                quant_q16,
+                quant_scales,
+                ..
+            } = scratch;
+            if per_layer_hidden > ffn_gate.len() || per_layer_hidden > ffn_act.len() {
+                return Err(shape_error(
+                    per_layer.projection.name(),
+                    "per-layer scratch shorter than the per-layer width",
+                ));
+            }
+            if end > per_layer_input.len() {
+                return Err(shape_error(
+                    per_layer.embeddings.name(),
+                    "per-layer inputs shorter than this layer's segment",
+                ));
+            }
+            for i in 0..hidden {
+                attn_proj[i] = round_bf16(x[i]);
+            }
+            let rounded_x = &attn_proj[..hidden];
+            matvec(
+                &mut ffn_gate[..per_layer_hidden],
+                &ple.input_gate,
+                rounded_x,
+                quant_q16,
+                quant_scales,
+            )?;
+            round_bf16_in_place(&mut ffn_gate[..per_layer_hidden]);
+            for i in 0..per_layer_hidden {
+                let gate = ffn_gate[i];
+                let act = if use_gelu {
+                    gemma4_gelu_tanh_exact(gate)
+                } else {
+                    gemma4_silu_exact(gate)
+                };
+                ffn_act[i] = round_bf16(round_bf16(act) * per_layer_input[start + i]);
+            }
+            matvec(
+                &mut norm2[..hidden],
+                &ple.projection,
+                &ffn_act[..per_layer_hidden],
+                quant_q16,
+                quant_scales,
+            )?;
+            round_bf16_in_place(&mut norm2[..hidden]);
+            rms_norm(
+                &mut norm[..hidden],
+                &norm2[..hidden],
+                &ple.post_norm.values,
+                eps,
+            );
+            round_bf16_in_place(&mut norm[..hidden]);
+            add_residual(x, norm, hidden, 1.0);
+            round_bf16_in_place(&mut x[..hidden]);
+        }
+
+        // Layer scale.
+        if layer.layer_scale != 0.0 && layer.layer_scale != 1.0 {
+            let Scratch { x, .. } = scratch;
+            for value in &mut x[..hidden] {
+                *value *= layer.layer_scale;
+                *value = round_bf16(*value);
+            }
+        }
         Ok(())
     }
 }
@@ -499,12 +1048,16 @@ impl crate::generate::Model for Model {
             .map_err(|err| err.to_string())
     }
 
+    fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
+        Model::prefill(self, ids).map_err(|err| err.to_string())
+    }
+
     fn reset(&mut self) {
         Model::reset(self);
     }
 }
 
-fn residual_scale(config: &ForwardConfig) -> f32 {
+pub(crate) fn residual_scale(config: &ForwardConfig) -> f32 {
     if config.residual_scale == 0.0 {
         1.0
     } else {
@@ -512,9 +1065,44 @@ fn residual_scale(config: &ForwardConfig) -> f32 {
     }
 }
 
+/// Go's `usesGemma4BF16Rounding`: the block rounds activations to BF16 when it
+/// has a per-layer input, an MoE block, or a non-unit layer scale.
+fn uses_gemma4_bf16_rounding(layer: &Layer) -> bool {
+    layer.gemma4_ple.is_some() || layer.gemma4_moe.is_some() || layer.layer_scale != 1.0
+}
+
+/// Go's `model.RoundFloat32ToBF16`: round-to-nearest-even on the high 16 bits.
+pub(crate) fn round_bf16(value: f32) -> f32 {
+    let bits = value.to_bits();
+    let lsb = (bits >> 16) & 1;
+    let bias = 0x7FFF + lsb;
+    f32::from_bits(bits.wrapping_add(bias) & 0xFFFF_0000)
+}
+
+pub(crate) fn round_bf16_in_place(values: &mut [f32]) {
+    for value in values.iter_mut() {
+        *value = round_bf16(*value);
+    }
+}
+
+/// Go's `gemma4SiluExact`: `x / (1 + exp(-x))` in f64, as Go's `math.Exp`.
+fn gemma4_silu_exact(x: f32) -> f32 {
+    x / (1.0 + (-(x as f64)).exp()) as f32
+}
+
+/// Go's `gemma4GeluTanhExact`, including the f32 inner term and f64 `tanh`.
+fn gemma4_gelu_tanh_exact(x: f32) -> f32 {
+    // The literal is Go's untyped `sqrt2OverPi`; truncating it here would
+    // obscure that the two sides use the same constant.
+    #[allow(clippy::excessive_precision)]
+    const SQRT_2_OVER_PI: f32 = 0.797_884_560_802_865_4;
+    let inner = SQRT_2_OVER_PI * (x + 0.044_715_f32 * x * x * x);
+    0.5 * x * (1.0 + (inner as f64).tanh() as f32)
+}
+
 /// `addResidualScaled`: scale the branch output first when requested, then add.
 /// The branch buffers are scratch, so Go's in-place scaling is not observable.
-fn add_residual(dst: &mut [f32], src: &[f32], hidden: usize, scale: f32) {
+pub(crate) fn add_residual(dst: &mut [f32], src: &[f32], hidden: usize, scale: f32) {
     if scale == 1.0 {
         add(&mut dst[..hidden], &src[..hidden]);
         return;
@@ -567,17 +1155,56 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
     let mut max_head_dim = 0usize;
     let mut quant_blocks = 0usize;
     let mut group = 1usize;
+    let mut delta_conv = 0usize;
+    let mut delta_key = 0usize;
+    let mut delta_value = 0usize;
+    let mut delta_head = 0usize;
+    let mut mamba = MambaDims::default();
 
     for (index, layer) in instance.layers.iter().enumerate() {
         let label = |what: &str| format!("layer {index} {what}");
-        if layer.layer_scale != 1.0 {
+        if layer.mamba.is_some() && layer.is_recurrent {
+            return Err(shape_error(
+                &label("mamba"),
+                "Mamba block on a recurrent layer",
+            ));
+        }
+        if layer.gemma4_moe.is_some() {
             return Err(unsupported(
                 &label("layer"),
-                format!(
-                    "layer_scale {} needs the gemma4 block path",
-                    layer.layer_scale
-                ),
+                "gemma4 MoE block is not used by the text models in this unit",
             ));
+        }
+        if !layer.layer_scale.is_finite() {
+            return Err(shape_error(&label("layer"), "layer_scale is not finite"));
+        }
+        if let Some(ple) = &layer.gemma4_ple {
+            let hidden_per_layer = instance
+                .gemma4_per_layer
+                .as_ref()
+                .map_or(0, |model| model.hidden_size);
+            if hidden_per_layer == 0 {
+                return Err(shape_error(
+                    &label("per-layer input"),
+                    "PLE layer without an instance per-layer input model",
+                ));
+            }
+            check_mat(
+                &ple.input_gate,
+                hidden_per_layer,
+                hidden,
+                &label("per_layer_input_gate"),
+            )?;
+            check_mat(
+                &ple.projection,
+                hidden,
+                hidden_per_layer,
+                &label("per_layer_projection"),
+            )?;
+            check_vec(&ple.post_norm, hidden, "post per-layer input norm")?;
+            for weight in [&ple.input_gate, &ple.projection] {
+                quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
+            }
         }
         let head_dim = layer.head_dim;
         if head_dim == 0 {
@@ -612,6 +1239,104 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         .flatten()
         {
             quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
+        }
+
+        if let Some(delta) = &layer.delta_net {
+            if !layer.is_recurrent {
+                return Err(shape_error(
+                    &label("delta"),
+                    "delta block on a non-recurrent layer",
+                ));
+            }
+            if layer.short_conv.is_some() {
+                return Err(shape_error(
+                    &label("delta"),
+                    "delta and short-conv blocks are both present",
+                ));
+            }
+            if layer.head_kv != 0 {
+                return Err(shape_error(
+                    &label("delta"),
+                    format!("head_kv {} on a delta layer", layer.head_kv),
+                ));
+            }
+            let key_heads = delta.num_key_heads;
+            let value_heads = delta.num_value_heads;
+            let head_key = delta.head_key_dim;
+            let head_value = delta.head_value_dim;
+            if key_heads == 0
+                || value_heads == 0
+                || head_key == 0
+                || head_value == 0
+                || !value_heads.is_multiple_of(key_heads)
+            {
+                return Err(shape_error(&label("delta"), "invalid DeltaNet head shape"));
+            }
+            let key_dim = delta.key_dim;
+            let value_dim = delta.value_dim;
+            let conv_dim = 2 * key_dim + value_dim;
+            if key_dim != key_heads * head_key || value_dim != value_heads * head_value {
+                return Err(shape_error(
+                    &label("delta"),
+                    "DeltaNet key/value width does not match its heads",
+                ));
+            }
+            check_mat(&delta.qkv_proj, conv_dim, hidden, &label("delta qkv_proj"))?;
+            check_mat(&delta.a_proj, value_heads, hidden, &label("delta a_proj"))?;
+            check_mat(&delta.b_proj, value_heads, hidden, &label("delta b_proj"))?;
+            check_mat(&delta.z_proj, value_dim, hidden, &label("delta z_proj"))?;
+            check_mat(&delta.out_proj, hidden, value_dim, &label("delta out_proj"))?;
+            if delta.conv.rows != conv_dim || delta.conv.cols == 0 {
+                return Err(shape_error(
+                    &delta.conv.name,
+                    format!(
+                        "conv is [{} {}], want [{conv_dim}, kernel]",
+                        delta.conv.rows, delta.conv.cols
+                    ),
+                ));
+            }
+            check_vec(&delta.norm, head_value, &label("delta norm"))?;
+            check_vec(&delta.a_log, value_heads, &label("delta a_log"))?;
+            check_vec(&delta.dt_bias, value_heads, &label("delta dt_bias"))?;
+            let conv_state_want = (delta.conv.cols - 1)
+                .checked_mul(conv_dim)
+                .ok_or_else(|| shape_error(&delta.conv.name, "conv state size overflow"))?;
+            if delta.conv_state.len() != conv_state_want {
+                return Err(shape_error(
+                    &label("delta"),
+                    format!(
+                        "conv state has {} values, want {conv_state_want}",
+                        delta.conv_state.len()
+                    ),
+                ));
+            }
+            let state_want = value_heads
+                .checked_mul(head_key)
+                .and_then(|n| n.checked_mul(head_value))
+                .ok_or_else(|| shape_error(&label("delta"), "state size overflow"))?;
+            if delta.recurrent_state.len() != state_want {
+                return Err(shape_error(
+                    &label("delta"),
+                    format!(
+                        "recurrent state has {} values, want {state_want}",
+                        delta.recurrent_state.len()
+                    ),
+                ));
+            }
+            for weight in [
+                &delta.qkv_proj,
+                &delta.a_proj,
+                &delta.b_proj,
+                &delta.z_proj,
+                &delta.out_proj,
+            ] {
+                quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
+            }
+            delta_conv = delta_conv.max(conv_dim);
+            delta_key = delta_key.max(key_dim);
+            delta_value = delta_value.max(value_dim);
+            delta_head = delta_head.max(value_heads).max(head_value);
+            continue;
         }
 
         if layer.is_recurrent {
@@ -812,8 +1537,133 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
             quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
         }
 
+        if let Some(ml) = &layer.mamba {
+            let mlabel = |what: &str| format!("layer {index} mamba {what}");
+            let inner = ml.inner;
+            let head_count = ml.head_count;
+            let mamba_head_dim = ml.head_dim;
+            let d_state = ml.d_state;
+            let groups = ml.groups;
+            let conv_channels = ml.conv_channels;
+            if inner == 0 || head_count == 0 || mamba_head_dim == 0 || d_state == 0 || groups == 0 {
+                return Err(shape_error(&mlabel("block"), "zero Mamba dimension"));
+            }
+            if inner != head_count * mamba_head_dim {
+                return Err(shape_error(
+                    &mlabel("block"),
+                    "inner width does not match heads * head_dim",
+                ));
+            }
+            if !head_count.is_multiple_of(groups) || ml.group_size != head_count / groups {
+                return Err(shape_error(
+                    &mlabel("block"),
+                    "group size does not match heads and groups",
+                ));
+            }
+            let groups_dstate = groups
+                .checked_mul(d_state)
+                .ok_or_else(|| shape_error(&mlabel("block"), "group state size overflow"))?;
+            if conv_channels != inner + 2 * groups_dstate {
+                return Err(shape_error(
+                    &ml.conv.name,
+                    format!(
+                        "conv channels {conv_channels} do not match inner={inner} groups={groups} d_state={d_state}"
+                    ),
+                ));
+            }
+            if ml.conv.rows != conv_channels
+                || ml.conv.cols != ml.conv_kernel
+                || ml.conv_kernel == 0
+            {
+                return Err(shape_error(
+                    &ml.conv.name,
+                    format!(
+                        "conv is [{} {}], want [{conv_channels}, {}]",
+                        ml.conv.rows, ml.conv.cols, ml.conv_kernel
+                    ),
+                ));
+            }
+            let d_in_proj = inner
+                .checked_mul(2)
+                .and_then(|v| v.checked_add(2 * groups_dstate))
+                .and_then(|v| v.checked_add(head_count))
+                .ok_or_else(|| shape_error(&mlabel("block"), "in-projection size overflow"))?;
+            check_mat(&ml.in_proj, d_in_proj, hidden, &mlabel("in_proj"))?;
+            check_mat(&ml.out_proj, hidden, inner, &mlabel("out_proj"))?;
+            if let Some(bias) = &ml.conv_bias {
+                check_vec(bias, conv_channels, &mlabel("conv bias"))?;
+            }
+            check_vec(&ml.a_log, head_count, &mlabel("a_log"))?;
+            check_vec(&ml.d, head_count, &mlabel("D"))?;
+            check_vec(&ml.dt_bias, head_count, &mlabel("dt_bias"))?;
+            if let Some(norm) = &ml.norm {
+                check_vec(norm, inner, &mlabel("norm"))?;
+            }
+            let want_conv_state = (ml.conv_kernel - 1)
+                .checked_mul(conv_channels)
+                .ok_or_else(|| shape_error(&mlabel("block"), "conv state size overflow"))?;
+            if ml.conv_state.len() != want_conv_state {
+                return Err(shape_error(
+                    &mlabel("block"),
+                    format!(
+                        "conv state has {} values, want {want_conv_state}",
+                        ml.conv_state.len()
+                    ),
+                ));
+            }
+            let want_ssm_state = head_count
+                .checked_mul(mamba_head_dim)
+                .and_then(|n| n.checked_mul(d_state))
+                .ok_or_else(|| shape_error(&mlabel("block"), "ssm state size overflow"))?;
+            if ml.ssm_state.len() != want_ssm_state {
+                return Err(shape_error(
+                    &mlabel("block"),
+                    format!(
+                        "ssm state has {} values, want {want_ssm_state}",
+                        ml.ssm_state.len()
+                    ),
+                ));
+            }
+            for weight in [&ml.in_proj, &ml.out_proj] {
+                quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
+            }
+            mamba.proj = mamba.proj.max(d_in_proj);
+            mamba.inner = mamba.inner.max(inner);
+            mamba.conv_channels = mamba.conv_channels.max(conv_channels);
+            mamba.groups_dstate = mamba.groups_dstate.max(groups_dstate);
+            mamba.heads = mamba.heads.max(head_count);
+        }
+
         group = group.max((instance.head_count / layer.head_kv).clamp(1, 4));
     }
+    let per_layer_total = match &instance.gemma4_per_layer {
+        Some(model) => {
+            let total = model.total_size();
+            if model.layer_count != instance.layers.len() || model.hidden_size == 0 {
+                return Err(shape_error(
+                    model.embeddings.name(),
+                    "per-layer input model does not cover the decoder layers",
+                ));
+            }
+            check_embedding(&model.embeddings, vocab, total)?;
+            check_mat(
+                &model.projection,
+                total,
+                hidden,
+                "per-layer model projection",
+            )?;
+            check_vec(
+                &model.projection_norm,
+                model.hidden_size,
+                "per-layer projection norm",
+            )?;
+            for weight in [&model.embeddings, &model.projection] {
+                quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
+            }
+            total
+        }
+        None => 0,
+    };
     quant_blocks = quant_blocks.max(quant_blocks_of(&instance.output)?);
 
     let max_q_dim = instance.head_count * max_head_dim;
@@ -837,6 +1687,12 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         head_dim: max_head_dim,
         scores: group * instance.max_context,
         quant_blocks,
+        per_layer_total,
+        delta_conv,
+        delta_key,
+        delta_value,
+        delta_head,
+        mamba,
     })
 }
 
@@ -1075,6 +1931,7 @@ fn attention(
             )
         })?;
 
+        let qkv_timer = profile::scope(Phase::QkvProj);
         if params.fused {
             matvec(&mut gate[..2 * q_dim], wq, x, quant_q16, quant_scales)?;
             split_fused_q_gate(gate, 2 * q_dim, &mut q[..q_dim], params.head_dim)?;
@@ -1111,6 +1968,8 @@ fn attention(
             }
         }
 
+        drop(qkv_timer);
+        let qk_timer = profile::scope(Phase::QkNormRope);
         if let Some(weight) = &layer.attn_q_norm {
             head_norm(q, weight, params.head_dim, n_head, eps, head_tmp)?;
         }
@@ -1150,9 +2009,11 @@ fn attention(
             }
         }
 
+        drop(qk_timer);
         if !params.fused
             && let Some(gate_weight) = &layer.attn_gate
         {
+            let _gate = profile::scope(Phase::QkvProj);
             let rows = gate_weight.rows();
             matvec(&mut gate[..rows], gate_weight, x, quant_q16, quant_scales)?;
         }
@@ -1169,6 +2030,7 @@ fn attention(
     };
 
     if params.kv_idx == index {
+        let _store = profile::scope(Phase::KvStore);
         let cache = &mut instance.layers[index].attn_cache;
         let cache_len = cache.cache_len();
         let cache_pos = pos % cache_len;
@@ -1178,6 +2040,7 @@ fn attention(
 
     let layer = &instance.layers[index];
     let cache: &AttnCache = &instance.layers[params.kv_idx].attn_cache;
+    let heads_timer = profile::scope(Phase::AttnHeads);
     run_attention(
         cache,
         &q[..q_dim],
@@ -1207,6 +2070,8 @@ fn attention(
         );
     }
 
+    drop(heads_timer);
+    let _oproj = profile::scope(Phase::OProj);
     matvec(
         &mut attn_proj[..hidden],
         layer.wo.as_ref().ok_or_else(|| {
@@ -1286,7 +2151,7 @@ fn run_attention(
 /// Per-head RMSNorm, Go's `applyHeadRMSNorm`. The norm writes through a
 /// temporary so the head slice can be read immutably; the arithmetic is the
 /// same as the in-place Go call.
-fn head_norm(
+pub(crate) fn head_norm(
     x: &mut [f32],
     weight: &LoadedVec,
     head_dim: usize,
@@ -1320,7 +2185,7 @@ fn head_norm(
     Ok(())
 }
 
-fn apply_rope_checked(
+pub(crate) fn apply_rope_checked(
     x: &mut [f32],
     heads: usize,
     head_dim: usize,
@@ -1391,7 +2256,7 @@ fn split_fused_q_gate(
 
 /// `applyAttnOutputGate`: sigmoid of a per-element gate, or one gate value per
 /// head when the gate has exactly `n_head` rows.
-fn apply_attn_output_gate(
+pub(crate) fn apply_attn_output_gate(
     gate: &[f32],
     sig: &mut [f32],
     attn_out: &mut [f32],
@@ -1556,6 +2421,726 @@ fn short_conv(
 // FFN block
 // ---------------------------------------------------------------------------
 
+/// Go's `DeltaNet` (`deltanet.go:16`): the Qwen3.5 gated linear-attention
+/// block for one token step.
+///
+/// Everything is kept in the order Go uses. The recurrent state and the conv
+/// state live on the layer, so `reset` must zero them for a new sequence; the
+/// loader allocates both with Go's exact lengths.
+fn delta_net(
+    instance: &mut Instance,
+    scratch: &mut Scratch,
+    index: usize,
+) -> Result<(), ForwardError> {
+    let hidden = instance.config.embedding_length;
+    let eps = instance.rms_epsilon;
+    let label = format!("layer {index} delta");
+
+    let layer = &mut instance.layers[index];
+    let dl = layer
+        .delta_net
+        .as_mut()
+        .ok_or_else(|| shape_error(&label, "missing delta weights"))?;
+    let key_heads = dl.num_key_heads;
+    let value_heads = dl.num_value_heads;
+    let head_key_dim = dl.head_key_dim;
+    let head_value_dim = dl.head_value_dim;
+    let key_dim = dl.key_dim;
+    let value_dim = dl.value_dim;
+    if head_key_dim == 0 || head_value_dim == 0 || key_heads == 0 || value_heads == 0 {
+        return Err(shape_error(&label, "zero delta head dimension"));
+    }
+    let conv_dim = 2 * key_dim + value_dim;
+
+    // Split the projections' immutable borrows from the mutable recurrent
+    // state so one layer can be read and advanced in the same scope.
+    let qkv_proj = &dl.qkv_proj;
+    let a_proj = &dl.a_proj;
+    let b_proj = &dl.b_proj;
+    let z_proj = &dl.z_proj;
+    let out_proj = &dl.out_proj;
+    let conv = &dl.conv;
+    let norm_values = &dl.norm.values;
+    let a_log = &dl.a_log.values;
+    let dt_bias = &dl.dt_bias.values;
+    let conv_state = &mut dl.conv_state;
+    let state_all = &mut dl.recurrent_state;
+
+    let Scratch {
+        norm,
+        delta_qkv,
+        delta_conv,
+        delta_a,
+        delta_b,
+        delta_z,
+        delta_q,
+        delta_k,
+        delta_v,
+        delta_out,
+        delta_head,
+        attn_proj,
+        quant_q16,
+        quant_scales,
+        ..
+    } = scratch;
+
+    if hidden > norm.len()
+        || hidden > attn_proj.len()
+        || conv_dim > delta_qkv.len()
+        || conv_dim > delta_conv.len()
+        || value_heads > delta_a.len()
+        || value_heads > delta_b.len()
+        || value_dim > delta_z.len()
+        || key_dim > delta_q.len()
+        || key_dim > delta_k.len()
+        || value_dim > delta_v.len()
+        || value_dim > delta_out.len()
+        || head_value_dim > delta_head.len()
+    {
+        return Err(shape_error(
+            &label,
+            "delta scratch shorter than the layer widths",
+        ));
+    }
+
+    let x = &norm[..hidden];
+    matvec(
+        &mut delta_qkv[..conv_dim],
+        qkv_proj,
+        x,
+        quant_q16,
+        quant_scales,
+    )?;
+    matvec(
+        &mut delta_a[..value_heads],
+        a_proj,
+        x,
+        quant_q16,
+        quant_scales,
+    )?;
+    matvec(
+        &mut delta_b[..value_heads],
+        b_proj,
+        x,
+        quant_q16,
+        quant_scales,
+    )?;
+    matvec(
+        &mut delta_z[..value_dim],
+        z_proj,
+        x,
+        quant_q16,
+        quant_scales,
+    )?;
+
+    depthwise_conv(
+        &mut delta_conv[..conv_dim],
+        &delta_qkv[..conv_dim],
+        conv,
+        None,
+        conv_state,
+    );
+    for value in &mut delta_conv[..conv_dim] {
+        *value = silu(*value);
+    }
+
+    // Flat contiguous split `[Q_all | K_all | V_all]`.
+    delta_q[..key_dim].copy_from_slice(&delta_conv[..key_dim]);
+    delta_k[..key_dim].copy_from_slice(&delta_conv[key_dim..2 * key_dim]);
+    delta_v[..value_dim].copy_from_slice(&delta_conv[2 * key_dim..conv_dim]);
+
+    delta_out[..value_dim].fill(0.0);
+
+    let group = if key_heads > 0 && value_heads > key_heads {
+        value_heads / key_heads
+    } else {
+        1
+    };
+    let scale = (1.0f64 / (head_key_dim as f64).sqrt()) as f32;
+    let state_per_head = head_key_dim * head_value_dim;
+
+    for hv in 0..value_heads {
+        let hk = if group > 1 { hv / group } else { hv };
+        l2_norm_in_place(&mut delta_q[hk * head_key_dim..(hk + 1) * head_key_dim]);
+        l2_norm_in_place(&mut delta_k[hk * head_key_dim..(hk + 1) * head_key_dim]);
+        let q_head = &delta_q[hk * head_key_dim..(hk + 1) * head_key_dim];
+        let k_head = &delta_k[hk * head_key_dim..(hk + 1) * head_key_dim];
+        let v_head = &delta_v[hv * head_value_dim..(hv + 1) * head_value_dim];
+        let z_head = &delta_z[hv * head_value_dim..(hv + 1) * head_value_dim];
+        let out_start = hv * head_value_dim;
+        let state_start = hv * state_per_head;
+        let state = &mut state_all[state_start..state_start + state_per_head];
+
+        let g = -fast_exp(a_log[hv]) * softplus(delta_a[hv] + dt_bias[hv]);
+        let beta = sigmoid(delta_b[hv]);
+        let decay = fast_exp(g);
+        for value in state.iter_mut() {
+            *value *= decay;
+        }
+
+        let delta = &mut delta_head[..head_value_dim];
+        for v in 0..head_value_dim {
+            let mut kv_mem = 0.0f32;
+            for k in 0..head_key_dim {
+                kv_mem += state[k * head_value_dim + v] * k_head[k];
+            }
+            delta[v] = (v_head[v] - kv_mem) * beta;
+        }
+        for (k, &kk) in k_head.iter().enumerate() {
+            let base = k * head_value_dim;
+            for v in 0..head_value_dim {
+                state[base + v] += kk * delta[v];
+            }
+        }
+        for v in 0..head_value_dim {
+            let mut sum = 0.0f32;
+            for k in 0..head_key_dim {
+                sum += state[k * head_value_dim + v] * (q_head[k] * scale);
+            }
+            delta_out[out_start + v] = sum;
+        }
+
+        // `RMSNormGated(..., normBeforeGate=true)`: norm through a copy so the
+        // source and destination can be the same slice as in Go.
+        delta_head[..head_value_dim]
+            .copy_from_slice(&delta_out[out_start..out_start + head_value_dim]);
+        rms_norm(
+            &mut delta_out[out_start..out_start + head_value_dim],
+            &delta_head[..head_value_dim],
+            norm_values,
+            eps,
+        );
+        for v in 0..head_value_dim {
+            delta_out[out_start + v] *= silu(z_head[v]);
+        }
+    }
+
+    // The out projection consumes the whole value vector.
+    matvec(
+        &mut attn_proj[..hidden],
+        out_proj,
+        &delta_out[..value_dim],
+        quant_q16,
+        quant_scales,
+    )?;
+    Ok(())
+}
+
+/// `clampTimeStep` (`mamba.go:177`). Go keeps the bounds as float64 and casts
+/// each comparison, so the port does the same.
+fn clamp_time_step(value: f32, min: f64, max: f64, floor: f64) -> f32 {
+    let mut value = value;
+    if floor > 0.0 && value < floor as f32 {
+        value = floor as f32;
+    }
+    if min > 0.0 && value < min as f32 {
+        value = min as f32;
+    }
+    if max > 0.0 && value > max as f32 {
+        value = max as f32;
+    }
+    value
+}
+
+/// Go's `RMSNormGated` (`ops.go:161`) for the `mamba_rms_norm` variant.
+///
+/// Go calls it with `dst` and `src` the same slice; the port reads `dst`
+/// through `tmp`, which is the same elementwise result because the norm's
+/// reduction runs before the scale is applied.
+fn rms_norm_gated(
+    dst: &mut [f32],
+    gate: &[f32],
+    weight: &[f32],
+    eps: f32,
+    norm_before_gate: bool,
+    tmp: &mut [f32],
+) {
+    let n = dst.len().min(gate.len()).min(tmp.len());
+    if norm_before_gate {
+        tmp[..n].copy_from_slice(&dst[..n]);
+        rms_norm(&mut dst[..n], &tmp[..n], weight, eps);
+        for i in 0..n {
+            dst[i] *= silu(gate[i]);
+        }
+    } else {
+        for i in 0..n {
+            tmp[i] = dst[i] * silu(gate[i]);
+        }
+        rms_norm(&mut dst[..n], &tmp[..n], weight, eps);
+    }
+}
+
+/// Go's `Mamba` (`mamba.go:13`): the Falcon-H1 Mamba block for one token step.
+///
+/// The block runs beside attention, not instead of it. Go's CPU path does not
+/// implement the `mambaFastPath` hook (only CUDA does), so this is a port of
+/// the scalar body: input projection, depthwise conv with state, SiLU, the SSM
+/// scan, the gate multiply (or gated RMS norm), and the output projection. The
+/// scan's per-head, per-channel order and its state layout are load-bearing for
+/// bit parity.
+fn mamba(instance: &mut Instance, scratch: &mut Scratch, index: usize) -> Result<(), ForwardError> {
+    let hidden = instance.config.embedding_length;
+    let eps = instance.rms_epsilon;
+    let ssm_in = instance.config.ssm_in_multiplier;
+    let ssm_out = instance.config.ssm_out_multiplier;
+    let ts_min = instance.config.time_step_min;
+    let ts_max = instance.config.time_step_max;
+    let ts_floor = instance.config.time_step_floor;
+    let rms_norm_enabled = instance.config.mamba_rms_norm;
+    let norm_before_gate = instance.config.mamba_norm_before_gate;
+    let label = format!("layer {index} mamba");
+
+    let layer = &mut instance.layers[index];
+    let ml = layer
+        .mamba
+        .as_mut()
+        .ok_or_else(|| shape_error(&label, "missing Mamba weights"))?;
+    let inner = ml.inner;
+    let head_count = ml.head_count;
+    let head_dim = ml.head_dim;
+    let d_state = ml.d_state;
+    let groups = ml.groups;
+    let group_size = ml.group_size;
+    let conv_channels = ml.conv_channels;
+    let groups_dstate = groups
+        .checked_mul(d_state)
+        .ok_or_else(|| shape_error(&label, "group state size overflow"))?;
+    let d_in_proj = inner
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(2 * groups_dstate))
+        .and_then(|v| v.checked_add(head_count))
+        .ok_or_else(|| shape_error(&label, "in-projection size overflow"))?;
+
+    // Split the immutable weights from the mutable recurrent state so one layer
+    // can be read and advanced in the same scope.
+    let in_proj = &ml.in_proj;
+    let out_proj = &ml.out_proj;
+    let conv = &ml.conv;
+    let a_log = ml.a_log.values.as_slice();
+    let d_vec = ml.d.values.as_slice();
+    let dt_bias = ml.dt_bias.values.as_slice();
+    let norm_values = ml.norm.as_ref().map(|norm| norm.values.as_slice());
+    let conv_bias = ml.conv_bias.as_ref().map(|bias| bias.values.as_slice());
+    let conv_state = &mut ml.conv_state;
+    let ssm_state = &mut ml.ssm_state;
+
+    let Scratch {
+        norm,
+        mamba_in,
+        mamba_proj,
+        mamba_conv,
+        mamba_z,
+        mamba_x,
+        mamba_b,
+        mamba_c,
+        mamba_dt,
+        mamba_y,
+        mamba_out,
+        quant_q16,
+        quant_scales,
+        ..
+    } = scratch;
+
+    if hidden > norm.len()
+        || hidden > mamba_in.len()
+        || hidden > mamba_out.len()
+        || d_in_proj > mamba_proj.len()
+        || conv_channels > mamba_conv.len()
+        || conv_channels > mamba_x.len()
+        || inner > mamba_x.len()
+        || inner > mamba_z.len()
+        || inner > mamba_y.len()
+        || groups_dstate > mamba_b.len()
+        || groups_dstate > mamba_c.len()
+        || head_count > mamba_dt.len()
+    {
+        return Err(shape_error(
+            &label,
+            "scratch buffers are shorter than the block widths",
+        ));
+    }
+    let want_conv_state = (conv.cols.saturating_sub(1))
+        .checked_mul(conv_channels)
+        .ok_or_else(|| shape_error(&label, "conv state size overflow"))?;
+    if conv_state.len() < want_conv_state {
+        return Err(shape_error(
+            &label,
+            format!(
+                "conv state has {} values, want {want_conv_state}",
+                conv_state.len()
+            ),
+        ));
+    }
+    let want_ssm_state = head_count
+        .checked_mul(head_dim)
+        .and_then(|n| n.checked_mul(d_state))
+        .ok_or_else(|| shape_error(&label, "ssm state size overflow"))?;
+    if ssm_state.len() < want_ssm_state {
+        return Err(shape_error(
+            &label,
+            format!(
+                "ssm state has {} values, want {want_ssm_state}",
+                ssm_state.len()
+            ),
+        ));
+    }
+
+    let scale_in = ssm_in != 0.0 && ssm_in != 1.0;
+    let input: &[f32] = if scale_in {
+        for i in 0..hidden {
+            mamba_in[i] = norm[i] * ssm_in;
+        }
+        &mamba_in[..hidden]
+    } else {
+        &norm[..hidden]
+    };
+    matvec(
+        &mut mamba_proj[..d_in_proj],
+        in_proj,
+        input,
+        quant_q16,
+        quant_scales,
+    )?;
+
+    // `[z | conv_input | dt]`.
+    mamba_z[..inner].copy_from_slice(&mamba_proj[..inner]);
+    mamba_x[..conv_channels].copy_from_slice(&mamba_proj[inner..inner + conv_channels]);
+    mamba_dt[..head_count]
+        .copy_from_slice(&mamba_proj[inner + conv_channels..inner + conv_channels + head_count]);
+
+    depthwise_conv(
+        &mut mamba_conv[..conv_channels],
+        &mamba_x[..conv_channels],
+        conv,
+        conv_bias,
+        conv_state,
+    );
+    // Go's `Silu` over the conv output, vectorised in whole eight-lane chunks
+    // with a scalar tail, which `silu_vec` reproduces.
+    silu_vec(&mut mamba_x[..conv_channels], &mamba_conv[..conv_channels]);
+
+    // `[x | B | C]` from the activated conv output.
+    mamba_b[..groups_dstate].copy_from_slice(&mamba_x[inner..inner + groups_dstate]);
+    mamba_c[..groups_dstate]
+        .copy_from_slice(&mamba_x[inner + groups_dstate..inner + 2 * groups_dstate]);
+
+    for h in 0..head_count {
+        let value = softplus(mamba_dt[h] + dt_bias[h]);
+        mamba_dt[h] = clamp_time_step(value, ts_min, ts_max, ts_floor);
+    }
+
+    // `mambaScan`: the state layout is `(head * head_dim + channel) * d_state`.
+    let x_inner = &mamba_x[..inner];
+    for h in 0..head_count {
+        let group = h / group_size;
+        let a = -fast_exp(a_log[h]);
+        let dt_h = mamba_dt[h];
+        let d_a = fast_exp(a * dt_h);
+        let b_group = &mamba_b[group * d_state..(group + 1) * d_state];
+        let c_group = &mamba_c[group * d_state..(group + 1) * d_state];
+        for p in 0..head_dim {
+            let xhp = x_inner[h * head_dim + p];
+            let state_base = (h * head_dim + p) * d_state;
+            let mut sum = 0.0f32;
+            for n in 0..d_state {
+                let idx = state_base + n;
+                // Go evaluates `state*dA + dt*B[n]*x` without fusing the FMA.
+                ssm_state[idx] = ssm_state[idx] * d_a + dt_h * b_group[n] * xhp;
+                sum += c_group[n] * ssm_state[idx];
+            }
+            mamba_y[h * head_dim + p] = sum + d_vec[h] * xhp;
+        }
+    }
+
+    if rms_norm_enabled && let Some(weight) = norm_values {
+        rms_norm_gated(
+            &mut mamba_y[..inner],
+            &mamba_z[..inner],
+            weight,
+            eps,
+            norm_before_gate,
+            &mut mamba_x[..inner],
+        );
+    } else {
+        // `y[i] *= Silu(z[i])`, vectorised exactly as Go does.
+        silu_vec(&mut mamba_x[..inner], &mamba_z[..inner]);
+        for i in 0..inner {
+            mamba_y[i] *= mamba_x[i];
+        }
+    }
+
+    matvec(
+        &mut mamba_out[..hidden],
+        out_proj,
+        &mamba_y[..inner],
+        quant_q16,
+        quant_scales,
+    )?;
+    if ssm_out != 0.0 && ssm_out != 1.0 {
+        for value in &mut mamba_out[..hidden] {
+            *value *= ssm_out;
+        }
+    }
+    Ok(())
+}
+
+/// `mambaDepthwiseConv` (`mamba.go:127`), shared by Mamba and DeltaNet.
+fn depthwise_conv(
+    out: &mut [f32],
+    input: &[f32],
+    kernel: &crate::runtime::ConvKernel,
+    bias: Option<&[f32]>,
+    state: &mut [f32],
+) {
+    let kernel_len = kernel.cols;
+    let channels = kernel.rows;
+    if kernel_len == 0 || channels == 0 || out.len() < channels || input.len() < channels {
+        return;
+    }
+    for channel in 0..channels {
+        let row = kernel.row(channel);
+        let mut sum = bias
+            .filter(|b| b.len() == channels)
+            .map_or(0.0, |b| b[channel]);
+        for k in 0..kernel_len - 1 {
+            sum += row[k] * state[k * channels + channel];
+        }
+        sum += row[kernel_len - 1] * input[channel];
+        out[channel] = sum;
+    }
+    if kernel_len > 1 {
+        if kernel_len == 2 {
+            state[..channels].copy_from_slice(&input[..channels]);
+        } else {
+            state.copy_within(channels..(kernel_len - 1) * channels, 0);
+            state[(kernel_len - 2) * channels..(kernel_len - 1) * channels]
+                .copy_from_slice(&input[..channels]);
+        }
+    }
+}
+
+/// `deltaNetL2NormInPlace` (`deltanet.go:129`).
+fn l2_norm_in_place(x: &mut [f32]) {
+    let mut sum = 0.0f32;
+    for value in x.iter() {
+        sum += value * value;
+    }
+    let scale = (1.0f64 / ((sum + 1e-6) as f64).sqrt()) as f32;
+    for value in x.iter_mut() {
+        *value *= scale;
+    }
+}
+
+/// Go's `MoE` (`moe.go:30`): shared expert plus the top-k routed experts.
+///
+/// The router is a sigmoid gate, top-k is a stable partial selection, and the
+/// weights are the raw gate values renormalized and scaled by `route_scale`.
+/// Scratch is allocated per call; no model in this unit's corpus enables the
+/// block, so it is not on a hot path.
+fn moe(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), ForwardError> {
+    let layer = &instance.layers[index];
+    let some = layer
+        .moe
+        .as_ref()
+        .ok_or_else(|| shape_error(&format!("layer {index} moe"), "missing MoE block"))?;
+    let hidden = instance.config.embedding_length;
+    let Scratch {
+        norm,
+        norm2,
+        quant_q16,
+        quant_scales,
+        ..
+    } = scratch;
+    if hidden > norm.len() || hidden > norm2.len() {
+        return Err(shape_error(
+            &format!("layer {index} moe"),
+            "scratch shorter than hidden",
+        ));
+    }
+    let x = &norm[..hidden];
+    let mut accum = vec![0.0f32; hidden];
+    let mut expert_out = vec![0.0f32; hidden];
+    let mut up = vec![0.0f32; some.shared.intermediate.max(1)];
+    let mut gate = vec![0.0f32; some.shared.intermediate.max(1)];
+    let mut act = vec![0.0f32; some.shared.intermediate.max(1)];
+
+    // The shared expert is always active.
+    ffn_project(
+        &mut expert_out,
+        &some.shared.up,
+        &some.shared.gate,
+        &some.shared.down,
+        x,
+        &mut up,
+        &mut gate,
+        &mut act,
+        quant_q16,
+        quant_scales,
+    )?;
+    accum.copy_from_slice(&expert_out);
+
+    let experts = some.experts.len();
+    let mut raw = vec![0.0f32; experts.max(1)];
+    let mut sel = vec![0.0f32; experts.max(1)];
+    matvec(
+        &mut raw[..experts],
+        &some.router,
+        x,
+        quant_q16,
+        quant_scales,
+    )?;
+    for (i, value) in raw[..experts].iter_mut().enumerate() {
+        *value = sigmoid(*value);
+        let bias = some.expert_bias.values.get(i).copied().unwrap_or(0.0);
+        sel[i] = *value + bias;
+    }
+    let mut indices = vec![0usize; experts.max(1)];
+    let mut weights = vec![0.0f32; experts.max(1)];
+    select_top_k(
+        &sel[..experts],
+        &raw[..experts],
+        some.top_k,
+        some.route_scale,
+        &mut indices,
+        &mut weights,
+    );
+
+    for slot in 0..some.top_k.min(experts) {
+        let expert_id = indices[slot];
+        let weight = weights[slot];
+        if weight == 0.0 || expert_id >= experts {
+            continue;
+        }
+        let expert = &some.experts[expert_id];
+        let intermediate = expert.up.rows();
+        if intermediate > up.len() {
+            up.resize(intermediate, 0.0);
+            gate.resize(intermediate, 0.0);
+            act.resize(intermediate, 0.0);
+        }
+        ffn_project(
+            &mut expert_out,
+            &expert.up,
+            &expert.gate,
+            &expert.down,
+            x,
+            &mut up,
+            &mut gate,
+            &mut act,
+            quant_q16,
+            quant_scales,
+        )?;
+        for (value, out) in accum.iter_mut().zip(expert_out.iter()) {
+            *value += weight * out;
+        }
+    }
+    norm2[..hidden].copy_from_slice(&accum);
+    Ok(())
+}
+
+/// Go's `FFNProject`: up and gate projections, `silu(gate) * up`, then down.
+#[allow(clippy::too_many_arguments)]
+fn ffn_project(
+    out: &mut [f32],
+    up_w: &Weight,
+    gate_w: &Weight,
+    down_w: &Weight,
+    x: &[f32],
+    up: &mut [f32],
+    gate: &mut [f32],
+    act: &mut [f32],
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    let intermediate = up_w.rows();
+    if intermediate == 0
+        || intermediate > up.len()
+        || intermediate > gate.len()
+        || intermediate > act.len()
+    {
+        return Err(shape_error(
+            up_w.name(),
+            "FFN scratch shorter than the projection",
+        ));
+    }
+    matvec(&mut up[..intermediate], up_w, x, quant_q16, quant_scales)?;
+    matvec(
+        &mut gate[..intermediate],
+        gate_w,
+        x,
+        quant_q16,
+        quant_scales,
+    )?;
+    for i in 0..intermediate {
+        act[i] = silu(gate[i]) * up[i];
+    }
+    matvec(out, down_w, &act[..intermediate], quant_q16, quant_scales)?;
+    Ok(())
+}
+
+/// Go's `SelectTopK`/`selectTopKSmall`: a stable partial selection whose
+/// per-slot order matches Go's insertion sort.
+fn select_top_k(
+    sel: &[f32],
+    raw: &[f32],
+    k: usize,
+    route_scale: f32,
+    indices: &mut [usize],
+    weights: &mut [f32],
+) {
+    if k > sel.len() || k == 0 || k > indices.len() || k > weights.len() {
+        return;
+    }
+    if k > 8 {
+        // Go's SelectTopK only implements the small-k branch and leaves the
+        // outputs untouched above eight, so the routed experts contribute
+        // nothing. Preserved rather than fixed.
+        return;
+    }
+    let mut best_idx = [usize::MAX; 8];
+    let mut best_score = [f32::NEG_INFINITY; 8];
+    for slot in 0..k {
+        best_idx[slot] = usize::MAX;
+        best_score[slot] = -f32::MAX;
+    }
+    for (i, &score) in sel.iter().enumerate() {
+        let mut pos = k;
+        for (j, &best) in best_score.iter().enumerate().take(k) {
+            if score > best {
+                pos = j;
+                break;
+            }
+        }
+        if pos == k {
+            continue;
+        }
+        for j in (pos + 1..k).rev() {
+            best_idx[j] = best_idx[j - 1];
+            best_score[j] = best_score[j - 1];
+        }
+        best_idx[pos] = i;
+        best_score[pos] = score;
+    }
+    indices[..k].copy_from_slice(&best_idx[..k]);
+    let mut denom = 0.0f32;
+    for &id in indices.iter().take(k) {
+        if id < raw.len() {
+            denom += raw[id];
+        }
+    }
+    if denom == 0.0 {
+        denom = 1.0;
+    }
+    for slot in 0..k {
+        let id = indices[slot];
+        weights[slot] = if id < raw.len() {
+            (raw[id] / denom) * route_scale
+        } else {
+            0.0
+        };
+    }
+}
+
 fn ffn(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), ForwardError> {
     let layer = &instance.layers[index];
     let hidden = instance.config.embedding_length;
@@ -1578,6 +3163,7 @@ fn ffn(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), F
         ));
     }
     let x = &norm[..hidden];
+    let gate_timer = profile::scope(Phase::GateUp);
     matvec(
         &mut ffn_up[..ffn_len],
         &layer.ffn_up,
@@ -1592,7 +3178,9 @@ fn ffn(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), F
         quant_q16,
         quant_scales,
     )?;
+    drop(gate_timer);
 
+    let act_timer = profile::scope(Phase::FfnAct);
     let use_gelu = layer.ffn_activation.to_ascii_lowercase().contains("gelu");
     if use_gelu {
         gelu_vec(&mut ffn_act[..ffn_len], &ffn_gate[..ffn_len]);
@@ -1602,7 +3190,9 @@ fn ffn(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), F
     for i in 0..ffn_len {
         ffn_act[i] *= ffn_up[i];
     }
+    drop(act_timer);
 
+    let _down = profile::scope(Phase::Down);
     matvec(
         &mut norm2[..hidden],
         &layer.ffn_down,
@@ -1617,7 +3207,7 @@ fn ffn(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), F
 // Matrix-vector products
 // ---------------------------------------------------------------------------
 
-fn matvec(
+pub(crate) fn matvec(
     dst: &mut [f32],
     weight: &Weight,
     x: &[f32],
@@ -1871,7 +3461,7 @@ fn f32_matvec(
 // Embedding row lookup
 // ---------------------------------------------------------------------------
 
-fn quant_mat(weight: &Weight) -> QuantMat<'_> {
+pub(crate) fn quant_mat(weight: &Weight) -> QuantMat<'_> {
     let mat = weight.mat();
     QuantMat {
         rows: mat.rows,
@@ -1887,7 +3477,46 @@ fn quant_mat(weight: &Weight) -> QuantMat<'_> {
     }
 }
 
-fn embed_row(weight: &Weight, tok: usize, out: &mut [f32]) -> Result<(), ForwardError> {
+/// The quant view the batched GEMM dispatcher reads, including the load-time
+/// int8 cache. `quant_mat` deliberately leaves the cache out for the packed-4
+/// decode matvec, which must read the repacked payload instead.
+pub(crate) fn quant_mat_for_batch(weight: &Weight) -> QuantMat<'_> {
+    let mat = weight.mat();
+    QuantMat {
+        rows: mat.rows,
+        cols: mat.cols,
+        dtype: mat.dtype,
+        raw: mat.raw(),
+        cache: weight.quant_cache().map(|cache| QuantCacheRef {
+            q: &cache.q,
+            scales: &cache.scales,
+            blocks_per_row: cache.blocks_per_row,
+        }),
+        packed4x8: weight.packed4().map(|packed| Packed4x8Ref {
+            data: &packed.data,
+            groups: packed.groups,
+            blocks_per_row: packed.blocks_per_row,
+        }),
+    }
+}
+
+/// Borrow a little-endian f32 payload, mirroring `bytes_as_u16`. MCF aligns
+/// tensor payloads to at least four bytes, so the alignment check is
+/// validation-first rather than an assumption.
+pub(crate) fn bytes_as_f32(raw: &[u8]) -> Option<&[f32]> {
+    if cfg!(target_endian = "big") || raw.is_empty() || !raw.len().is_multiple_of(4) {
+        return None;
+    }
+    if !(raw.as_ptr() as usize).is_multiple_of(4) {
+        return None;
+    }
+    // SAFETY: the length is a whole number of f32 and the pointer satisfies
+    // f32's alignment. The shared result borrows the same immutable mapping for
+    // the same lifetime, so no aliasing rule is broken.
+    Some(unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<f32>(), raw.len() / 4) })
+}
+
+pub(crate) fn embed_row(weight: &Weight, tok: usize, out: &mut [f32]) -> Result<(), ForwardError> {
     let mat = weight.mat();
     if !matches!(weight, Weight::Dense { .. }) {
         return dequantize_row(out, &quant_mat(weight), tok)
@@ -1964,6 +3593,40 @@ mod tests {
         let mut fused = vec![0.0; 7];
         let mut q = vec![0.0; 4];
         assert!(split_fused_q_gate(&mut fused, 7, &mut q, 2).is_err());
+    }
+
+    #[test]
+    fn round_bf16_rounds_to_nearest_even() {
+        assert_eq!(round_bf16(1.0).to_bits(), 0x3f80_0000);
+        assert_eq!(round_bf16(-1.0).to_bits(), 0xbf80_0000);
+        // 0.1 (0x3dcc_cccd) rounds up to 0x3dcd_0000.
+        assert_eq!(round_bf16(0.1).to_bits(), 0x3dcd_0000);
+        // Midpoint with an even low mantissa bit rounds down, odd rounds up.
+        assert_eq!(
+            round_bf16(f32::from_bits(0x3f80_8000)).to_bits(),
+            0x3f80_0000
+        );
+        assert_eq!(
+            round_bf16(f32::from_bits(0x3f81_8000)).to_bits(),
+            0x3f82_0000
+        );
+        assert_eq!(
+            round_bf16(f32::from_bits(0xbf80_8000)).to_bits(),
+            0xbf80_0000
+        );
+        assert_eq!(round_bf16(f32::INFINITY).to_bits(), 0x7f80_0000);
+        assert_eq!(round_bf16(0.0).to_bits(), 0.0f32.to_bits());
+    }
+
+    #[test]
+    fn gemma4_exact_activations_match_the_f64_formula() {
+        for x in [-3.0f32, -0.5, 0.0, 0.5, 1.0, 7.5] {
+            let silu = x / (1.0 + (-(x as f64)).exp()) as f32;
+            assert_eq!(gemma4_silu_exact(x).to_bits(), silu.to_bits());
+            let inner = 0.797_884_6f32 * (x + 0.044_715f32 * x * x * x);
+            let gelu = 0.5 * x * (1.0 + (inner as f64).tanh() as f32);
+            assert_eq!(gemma4_gelu_tanh_exact(x).to_bits(), gelu.to_bits());
+        }
     }
 
     #[test]
