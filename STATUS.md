@@ -165,4 +165,4 @@ authentication path are exercised only on CPU here.
    shapes already carry the width) and `vocab_size_per_layer_input` (the PLE table's row count is
    never validated, so a smaller PLE vocab would mis-index silently).
 
-CUDA build: `CUDA=1 task build -f`, then run with `LD_LIBRARY_PATH=/usr/local/cuda-13.2/targets/x86_64-linux/lib`.
+CUDA build: `just build-cuda`, then run with `LD_LIBRARY_PATH=/usr/local/cuda-13.2/targets/x86_64-linux/lib`.

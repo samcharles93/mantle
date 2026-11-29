@@ -51,7 +51,7 @@ completion criteria.
    gate so a machine without nvcc still builds.
 2. Delete the Go tree. The frozen reference at `/work/apps/mantle-go` remains the
    only copy of the old implementation; `/work/models/mcf` is unaffected.
-3. Replace `Taskfile.yml` with cargo tasks, and rewrite `README.md`, `AGENTS.md`
+3. Point the `justfile` recipes at cargo, and rewrite `README.md`, `AGENTS.md`
    and `STATUS.md` for the Rust project. Keep `model-container-file.md`; it is the
    format spec and stays language-neutral.
 4. Port or drop the CI: build, lint, test, and the CUDA build on a runner with a

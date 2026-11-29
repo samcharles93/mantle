@@ -8,7 +8,7 @@ STEPS="${2:-128}"
 
 if [ ! -f "$MANTLE_BIN" ]; then
     echo "Error: mantle binary not found at $MANTLE_BIN"
-    echo "Run: CUDA=1 task build -f"
+    echo "Run: just build-cuda"
     exit 1
 fi
 

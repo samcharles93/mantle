@@ -27,7 +27,7 @@ Run commands from the repo root. CUDA work still requires `GOEXPERIMENT=simd`.
   Good package-level sweep after changes.
 - `GOEXPERIMENT=simd go fmt ./internal/backend/cuda/...`
   Formats Go files in this package tree.
-- `CUDA=1 task build -f`
+- `just build-cuda`
   Rebuilds the CUDA-enabled binary and native kernels.
 
 Use `MANTLE_CUDA_TRACE=1` only for debugging; do not leave trace-only behavior coupled to normal execution.
