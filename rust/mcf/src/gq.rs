@@ -4,10 +4,12 @@ use crate::dtype::DType;
 use crate::error::{McfError, Result};
 use crate::fp::bf16_to_f32;
 use crate::le;
+use crate::parallel;
 use crate::quant_encode::{
     best_scale, check_encode_shape, grid_for_bits, nearest_bf16_scale, pack_codes,
 };
 use crate::quant_payload::{QUANT_BLOCK_SIZE, align64, checked_add, checked_mul, to_usize};
+use rayon::prelude::*;
 
 const GQ_BASE_32: u16 = 0x0050;
 const GQ_BASE_64: u16 = 0x0060;
@@ -139,47 +141,69 @@ pub fn encode_gq_payload(
 
     let total = to_usize(layout.total_bytes)?;
     let mut payload = vec![0u8; total];
-    for (index, scale) in scales.iter().enumerate() {
-        let offset = layout
-            .scale_off
-            .checked_add((index as u64) * 2)
-            .ok_or(McfError::InvalidInput("mcf: gq* payload too large"))?;
-        le::set_u16(&mut payload, to_usize(offset)?, *scale)
-            .ok_or(McfError::InvalidInput("mcf: gq* payload too large"))?;
-    }
-
-    let blocks_per_row = to_usize(layout.blocks_per_row)?;
-    let block_bytes = to_usize(layout.block_data_bytes)?;
+    let scale_off = to_usize(layout.scale_off)?;
+    let scale_len = to_usize(layout.scale_bytes)?;
     let data_off = to_usize(layout.data_off)?;
     let data_len = to_usize(layout.data_bytes)?;
-    let data = payload
-        .get_mut(data_off..data_off + data_len)
+    let (head, tail) = payload.split_at_mut(data_off);
+    let scale_area = head
+        .get_mut(scale_off..scale_off + scale_len)
+        .ok_or(McfError::InvalidInput("mcf: gq* payload too large"))?;
+    let data = tail
+        .get_mut(..data_len)
         .ok_or(McfError::InvalidInput("mcf: gq* payload too large"))?;
 
-    for row in 0..rows {
-        let row_codes = codes
-            .get(row * cols..(row + 1) * cols)
-            .ok_or(McfError::InvalidInput("mcf: gq* code length mismatch"))?;
-        for block in 0..blocks_per_row {
-            let mut q = [0i8; 32];
-            let start = block * 32;
-            let end = (start + 32).min(cols);
-            for (slot, code) in q
-                .iter_mut()
-                .zip(row_codes.get(start..end).unwrap_or_default())
+    let groups_per_row = to_usize(layout.groups_per_row)?;
+    let blocks_per_row = to_usize(layout.blocks_per_row)?;
+    let block_bytes = to_usize(layout.block_data_bytes)?;
+
+    let chunk = parallel::chunk_len(rows);
+    scale_area
+        .par_chunks_mut(chunk * groups_per_row * 2)
+        .enumerate()
+        .for_each(|(chunk_index, scale_slice)| {
+            let start = chunk_index * chunk * groups_per_row;
+            for (i, &scale) in scales[start..start + scale_slice.len() / 2]
+                .iter()
+                .enumerate()
             {
-                if i32::from(*code) < lo || i32::from(*code) > hi {
-                    return Err(McfError::InvalidInput("mcf: gq* code out of range"));
-                }
-                *slot = *code;
+                scale_slice[i * 2..i * 2 + 2].copy_from_slice(&scale.to_le_bytes());
             }
-            let offset = (row * blocks_per_row + block) * block_bytes;
-            let dst = data
-                .get_mut(offset..offset + block_bytes)
-                .ok_or(McfError::InvalidInput("mcf: gq* payload too large"))?;
-            pack_codes(dst, &q, bits)?;
-        }
-    }
+        });
+
+    data.par_chunks_mut(chunk * blocks_per_row * block_bytes)
+        .enumerate()
+        .try_for_each(|(chunk_index, data_slice)| -> Result<()> {
+            let row0 = chunk_index * chunk;
+            let chunk_rows = data_slice.len() / (blocks_per_row * block_bytes);
+            let mut q = [0i8; 32];
+            for local_row in 0..chunk_rows {
+                let row = row0 + local_row;
+                let row_codes = codes
+                    .get(row * cols..(row + 1) * cols)
+                    .ok_or(McfError::InvalidInput("mcf: gq* code length mismatch"))?;
+                for block in 0..blocks_per_row {
+                    q.fill(0);
+                    let start = block * 32;
+                    let end = (start + 32).min(cols);
+                    for (slot, code) in q
+                        .iter_mut()
+                        .zip(row_codes.get(start..end).unwrap_or_default())
+                    {
+                        if i32::from(*code) < lo || i32::from(*code) > hi {
+                            return Err(McfError::InvalidInput("mcf: gq* code out of range"));
+                        }
+                        *slot = *code;
+                    }
+                    let offset = (local_row * blocks_per_row + block) * block_bytes;
+                    let dst = data_slice
+                        .get_mut(offset..offset + block_bytes)
+                        .ok_or(McfError::InvalidInput("mcf: gq* payload too large"))?;
+                    pack_codes(dst, &q, bits)?;
+                }
+            }
+            Ok(())
+        })?;
     Ok(payload)
 }
 
@@ -302,40 +326,51 @@ pub fn encode_gq_tensor(
     let hi = (1i32 << (bits - 1)) - 1;
     let grid = grid_for_bits(bits);
 
-    let mut codes = vec![0i8; blocks_per_row * 32];
-    let mut q = [0i8; 32];
-    for row in 0..rows {
-        let row_src = src
-            .get(row * cols..(row + 1) * cols)
-            .ok_or(McfError::InvalidInput("mcf: gq* source length mismatch"))?;
-        codes.fill(0);
-        for g in 0..groups_per_row {
-            let c0 = g * group;
-            let c1 = (c0 + group).min(cols);
-            let x = row_src
-                .get(c0..c1)
-                .ok_or(McfError::InvalidInput("mcf: gq* group out of range"))?;
-            let code_slice = codes
-                .get_mut(c0..c1)
-                .ok_or(McfError::InvalidInput("mcf: gq* group out of range"))?;
-            let scale = best_scale(x, lo, hi, true, grid);
-            let h = nearest_bf16_scale(x, code_slice, scale, lo, hi);
-            let offset = (row * groups_per_row + g) * 2;
-            le::set_u16(scales, offset, h)
-                .ok_or(McfError::InvalidInput("mcf: gq* payload too large"))?;
-        }
-        for block in 0..blocks_per_row {
-            q.copy_from_slice(
-                codes
-                    .get(block * 32..(block + 1) * 32)
-                    .ok_or(McfError::InvalidInput("mcf: gq* block out of range"))?,
-            );
-            let offset = (row * blocks_per_row + block) * block_bytes;
-            let dst = data
-                .get_mut(offset..offset + block_bytes)
-                .ok_or(McfError::InvalidInput("mcf: gq* payload too large"))?;
-            pack_codes(dst, &q, bits)?;
-        }
-    }
+    let chunk = parallel::chunk_len(rows);
+    scales
+        .par_chunks_mut(chunk * groups_per_row * 2)
+        .zip(data.par_chunks_mut(chunk * blocks_per_row * block_bytes))
+        .enumerate()
+        .try_for_each(|(chunk_index, (scale_slice, data_slice))| -> Result<()> {
+            let row0 = chunk_index * chunk;
+            let chunk_rows = scale_slice.len() / (groups_per_row * 2);
+            let mut codes = vec![0i8; blocks_per_row * 32];
+            let mut q = [0i8; 32];
+            for local_row in 0..chunk_rows {
+                let row = row0 + local_row;
+                let row_src = src
+                    .get(row * cols..(row + 1) * cols)
+                    .ok_or(McfError::InvalidInput("mcf: gq* source length mismatch"))?;
+                codes.fill(0);
+                for g in 0..groups_per_row {
+                    let c0 = g * group;
+                    let c1 = (c0 + group).min(cols);
+                    let x = row_src
+                        .get(c0..c1)
+                        .ok_or(McfError::InvalidInput("mcf: gq* group out of range"))?;
+                    let code_slice = codes
+                        .get_mut(c0..c1)
+                        .ok_or(McfError::InvalidInput("mcf: gq* group out of range"))?;
+                    let scale = best_scale(x, lo, hi, true, grid);
+                    let h = nearest_bf16_scale(x, code_slice, scale, lo, hi);
+                    let offset = (local_row * groups_per_row + g) * 2;
+                    le::set_u16(scale_slice, offset, h)
+                        .ok_or(McfError::InvalidInput("mcf: gq* payload too large"))?;
+                }
+                for block in 0..blocks_per_row {
+                    q.copy_from_slice(
+                        codes
+                            .get(block * 32..(block + 1) * 32)
+                            .ok_or(McfError::InvalidInput("mcf: gq* block out of range"))?,
+                    );
+                    let offset = (local_row * blocks_per_row + block) * block_bytes;
+                    let dst = data_slice
+                        .get_mut(offset..offset + block_bytes)
+                        .ok_or(McfError::InvalidInput("mcf: gq* payload too large"))?;
+                    pack_codes(dst, &q, bits)?;
+                }
+            }
+            Ok(())
+        })?;
     Ok((dtype, payload))
 }

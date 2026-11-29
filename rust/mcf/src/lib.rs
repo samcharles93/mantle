@@ -25,8 +25,9 @@
 //! - `QuantInfo` records are decoded explicitly rather than by casting the
 //!   payload to a struct, so Go's pointer-alignment check has no Rust
 //!   equivalent and is not performed.
-//! - The q*/k*/gq* encoders run row-by-row instead of using a worker pool.
-//!   Rows are independent, so the payload is byte-identical.
+//! - The q*/k*/gq*/uq* encoders split independent rows into contiguous chunks
+//!   across rayon's global pool, mirroring Go's `parallelRows`. Rows write
+//!   disjoint regions, so the payload is byte-identical at any worker count.
 //! - [`gq_name`] returns `Option`, and [`ModelInfo`] extras use the typed
 //!   [`ExtrasValue`] enum instead of Go's `any`; callers range-check values
 //!   before converting to `U32`/`F32`.
@@ -41,6 +42,7 @@ mod gq;
 mod header;
 mod le;
 mod modelinfo;
+mod parallel;
 mod quant_encode;
 mod quant_payload;
 mod quantinfo;

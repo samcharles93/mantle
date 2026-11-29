@@ -4,9 +4,11 @@ use crate::dtype::DType;
 use crate::error::{McfError, Result};
 use crate::fp::{float32_to_fp16, fp16_to_f32};
 use crate::le;
+use crate::parallel;
 use crate::quant_payload::{
     QUANT_BLOCK_SIZE, QUANT_SUPER_BLOCKS, align64, checked_add, checked_mul, to_usize,
 };
+use rayon::prelude::*;
 
 /// Whether `dtype` is in the uq* family.
 pub fn is_uq_dtype(dtype: DType) -> bool {
@@ -134,42 +136,84 @@ pub fn encode_uq_payload(
 
     let total = to_usize(layout.total_bytes)?;
     let mut out = vec![0u8; total];
-    for (index, value) in codebooks.iter().enumerate() {
-        let offset = layout
-            .codebook_off
-            .checked_add((index as u64) * 2)
-            .ok_or(McfError::InvalidInput("mcf: uq payload too large"))?;
-        put_f16_le(&mut out, offset, float32_to_fp16(*value))?;
-    }
-    for (index, value) in scales.iter().enumerate() {
-        let offset = layout
-            .scale_off
-            .checked_add((index as u64) * 2)
-            .ok_or(McfError::InvalidInput("mcf: uq payload too large"))?;
-        put_f16_le(&mut out, offset, float32_to_fp16(*value))?;
-    }
+    let codebook_off = to_usize(layout.codebook_off)?;
+    let codebook_len = to_usize(layout.codebook_bytes)?;
+    let scale_off = to_usize(layout.scale_off)?;
+    let scale_len = to_usize(layout.scale_bytes)?;
+    let data_off = to_usize(layout.data_off)?;
+    let data_len = to_usize(layout.data_bytes)?;
 
-    let mut bit_pos: u64 = 0;
-    for &value in indices {
-        if u64::from(value) >= layout.codebook_elems {
-            return Err(McfError::InvalidInput("mcf: uq index out of range"));
-        }
-        for bit in 0..layout.bits {
-            if value & (1u8 << bit) != 0 {
-                let byte_off = layout
-                    .data_off
-                    .checked_add(bit_pos / 8)
-                    .ok_or(McfError::InvalidInput("mcf: uq payload too large"))?;
-                let byte_index = to_usize(byte_off)?;
-                let slot = out
-                    .get_mut(byte_index)
-                    .ok_or(McfError::InvalidInput("mcf: uq payload too large"))?;
-                *slot |= 1u8 << (bit_pos % 8);
+    let (head, tail) = out.split_at_mut(data_off);
+    let (codebook_head, scale_area) = head.split_at_mut(scale_off);
+    let codebook_area = codebook_head
+        .get_mut(codebook_off..codebook_off + codebook_len)
+        .ok_or(McfError::InvalidInput("mcf: uq payload too large"))?;
+    let scale_area = scale_area
+        .get_mut(..scale_len)
+        .ok_or(McfError::InvalidInput("mcf: uq payload too large"))?;
+    let data = tail
+        .get_mut(..data_len)
+        .ok_or(McfError::InvalidInput("mcf: uq payload too large"))?;
+
+    let levels = to_usize(layout.codebook_elems)?;
+    let supers_per_chunk = parallel::chunk_len(to_usize(layout.super_count)?);
+    let codebook_values_per_chunk = supers_per_chunk * levels;
+    codebook_area
+        .par_chunks_mut(codebook_values_per_chunk * 2)
+        .zip(codebooks.par_chunks(codebook_values_per_chunk))
+        .for_each(|(dst, src)| {
+            for (i, &value) in src.iter().enumerate() {
+                dst[i * 2..i * 2 + 2].copy_from_slice(&float32_to_fp16(value).to_le_bytes());
             }
-            bit_pos += 1;
-        }
-    }
+        });
+
+    let blocks_per_chunk = parallel::chunk_len(to_usize(layout.total_blocks)?);
+    scale_area
+        .par_chunks_mut(blocks_per_chunk * 2)
+        .zip(scales.par_chunks(blocks_per_chunk))
+        .for_each(|(dst, src)| {
+            for (i, &value) in src.iter().enumerate() {
+                dst[i * 2..i * 2 + 2].copy_from_slice(&float32_to_fp16(value).to_le_bytes());
+            }
+        });
+
+    // Indices pack into one continuous LSB-first bit stream. Split it only on
+    // byte boundaries so every chunk owns whole bytes: `group` indices fill
+    // `group * bits / 8` bytes exactly. Chunk starts then have a local bit
+    // position of zero, which keeps the writes disjoint.
+    let bits = layout.bits as usize;
+    let group = 8 / gcd(bits, 8);
+    let per = parallel::chunk_len(indices.len()).next_multiple_of(group);
+    let chunk_bytes = per * bits / 8;
+    data.par_chunks_mut(chunk_bytes)
+        .zip(indices.par_chunks(per))
+        .try_for_each(|(dst, chunk)| -> Result<()> {
+            let mut bit_pos = 0usize;
+            for &value in chunk {
+                if u64::from(value) >= layout.codebook_elems {
+                    return Err(McfError::InvalidInput("mcf: uq index out of range"));
+                }
+                for bit in 0..layout.bits {
+                    if value & (1u8 << bit) != 0 {
+                        dst[bit_pos >> 3] |= 1u8 << (bit_pos & 7);
+                    }
+                    bit_pos += 1;
+                }
+            }
+            Ok(())
+        })?;
     Ok(out)
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    let mut a = a;
+    let mut b = b;
+    while b != 0 {
+        let next = a % b;
+        a = b;
+        b = next;
+    }
+    a
 }
 
 /// Decodes one row of a uq* payload into `dst` (length at least `cols`).
@@ -296,11 +340,6 @@ pub fn decode_uq_row(
     Ok(())
 }
 
-fn put_f16_le(buf: &mut [u8], offset: u64, bits: u16) -> Result<()> {
-    let index = to_usize(offset)?;
-    le::set_u16(buf, index, bits).ok_or(McfError::InvalidInput("mcf: uq payload too large"))
-}
-
 /// Quantizes a rank-2 f32 tensor into a uq* payload.
 ///
 /// Each 256-element super-block gets one codebook of `2^bits` levels: taken
@@ -337,91 +376,101 @@ pub fn encode_uq_tensor(
     let mut scales = vec![0f32; to_usize(layout.total_blocks)?];
     let mut indices = vec![0u8; rows * cols];
 
-    for super_index in 0..layout.super_count {
-        let sb = to_usize(super_index)?;
-        let row = to_usize(super_index / layout.super_blocks_per_row)?;
-        let sb_in_row = super_index % layout.super_blocks_per_row;
-        let col0 = to_usize(
-            sb_in_row
-                .checked_mul(crate::quant_payload::QUANT_SUPER_SIZE)
-                .ok_or(McfError::InvalidInput("mcf: uq layout overflow"))?,
-        )?;
-        let mut vals = Vec::new();
-        let end = (col0 + crate::quant_payload::QUANT_SUPER_SIZE as usize).min(cols);
-        if let Some(row_values) = src.get(row * cols..(row + 1) * cols)
-            && let Some(slice) = row_values.get(col0..end)
-        {
-            vals.extend_from_slice(slice);
-        }
-        let levels_arr: Vec<f32> = match codebooks {
-            Some(books) if sb < books.len() && books[sb].len() == levels => books[sb].clone(),
-            _ => derive_uq_codebook(&vals, levels),
-        };
-        let mut sorted = levels_arr;
-        sorted.sort_by(|a, b| go_f32_cmp(*a, *b));
-        let dst_start = sb
-            .checked_mul(levels)
-            .ok_or(McfError::InvalidInput("mcf: uq layout overflow"))?;
-        cb.get_mut(dst_start..dst_start + levels)
-            .ok_or(McfError::InvalidInput("mcf: uq layout overflow"))?
-            .copy_from_slice(&sorted);
-    }
-
-    for row in 0..rows {
-        let block_base = (row as u64)
-            .checked_mul(layout.blocks_per_row)
-            .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?;
-        let super_base = (row as u64)
-            .checked_mul(layout.super_blocks_per_row)
-            .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?;
-        for block in 0..layout.blocks_per_row {
-            let col0 = to_usize(block * QUANT_BLOCK_SIZE)?;
-            let remaining = cols.saturating_sub(col0);
-            if remaining == 0 {
-                break;
-            }
-            let n = remaining.min(32);
-            let super_index = super_base + block / QUANT_SUPER_BLOCKS;
-            let level_start = to_usize(
-                super_index
-                    .checked_mul(layout.codebook_elems)
-                    .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?,
-            )?;
-            let levels_arr = cb
-                .get(level_start..level_start + levels)
-                .ok_or(McfError::InvalidInput("mcf: uq layout overflow"))?;
-
-            let mut max_abs = 0f32;
-            for col in col0..col0 + n {
-                let value = *src
-                    .get(row * cols + col)
-                    .ok_or(McfError::InvalidInput("mcf: uq source length mismatch"))?;
-                max_abs = max_abs.max(abs_f32(value));
-            }
-            let mut cb_max = 0f32;
-            for level in levels_arr {
-                cb_max = cb_max.max(abs_f32(*level));
-            }
-            let scale = if cb_max > 0.0 { max_abs / cb_max } else { 0.0 };
-            let scale_index = to_usize(block_base + block)?;
-            *scales
-                .get_mut(scale_index)
-                .ok_or(McfError::InvalidInput("mcf: uq layout overflow"))? = scale;
-            for i in 0..n {
-                let value = *src
-                    .get(row * cols + col0 + i)
-                    .ok_or(McfError::InvalidInput("mcf: uq source length mismatch"))?;
-                let best = if scale > 0.0 {
-                    nearest_level(levels_arr, value / scale)
-                } else {
-                    0
+    let total_supers = to_usize(layout.super_count)?;
+    let supers_per_row = to_usize(layout.super_blocks_per_row)?;
+    let supers_per_chunk = parallel::chunk_len(total_supers);
+    cb.par_chunks_mut(supers_per_chunk * levels)
+        .enumerate()
+        .for_each(|(chunk_index, cb_slice)| {
+            for local in 0..cb_slice.len() / levels {
+                let sb = chunk_index * supers_per_chunk + local;
+                let row = sb / supers_per_row;
+                let sb_in_row = sb % supers_per_row;
+                let col0 = sb_in_row * crate::quant_payload::QUANT_SUPER_SIZE as usize;
+                let mut vals = Vec::new();
+                let end = (col0 + crate::quant_payload::QUANT_SUPER_SIZE as usize).min(cols);
+                if let Some(row_values) = src.get(row * cols..(row + 1) * cols)
+                    && let Some(slice) = row_values.get(col0..end)
+                {
+                    vals.extend_from_slice(slice);
+                }
+                let levels_arr: Vec<f32> = match codebooks {
+                    Some(books) if sb < books.len() && books[sb].len() == levels => {
+                        books[sb].clone()
+                    }
+                    _ => derive_uq_codebook(&vals, levels),
                 };
-                *indices
-                    .get_mut(row * cols + col0 + i)
-                    .ok_or(McfError::InvalidInput("mcf: uq source length mismatch"))? = best as u8;
+                let mut sorted = levels_arr;
+                sorted.sort_by(|a, b| go_f32_cmp(*a, *b));
+                cb_slice[local * levels..(local + 1) * levels].copy_from_slice(&sorted);
             }
-        }
-    }
+        });
+
+    let blocks_per_row = to_usize(layout.blocks_per_row)?;
+    let chunk = parallel::chunk_len(rows);
+    scales
+        .par_chunks_mut(chunk * blocks_per_row)
+        .zip(indices.par_chunks_mut(chunk * cols))
+        .enumerate()
+        .try_for_each(|(chunk_index, (scale_slice, index_slice))| -> Result<()> {
+            let row0 = chunk_index * chunk;
+            let chunk_rows = scale_slice.len() / blocks_per_row;
+            for local_row in 0..chunk_rows {
+                let row = row0 + local_row;
+                let super_base = (row as u64)
+                    .checked_mul(layout.super_blocks_per_row)
+                    .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?;
+                for block in 0..blocks_per_row {
+                    let col0 = block * QUANT_BLOCK_SIZE as usize;
+                    let remaining = cols.saturating_sub(col0);
+                    if remaining == 0 {
+                        break;
+                    }
+                    let n = remaining.min(32);
+                    let super_index = super_base + (block as u64) / QUANT_SUPER_BLOCKS;
+                    let level_start = to_usize(
+                        super_index
+                            .checked_mul(layout.codebook_elems)
+                            .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?,
+                    )?;
+                    let levels_arr = cb
+                        .get(level_start..level_start + levels)
+                        .ok_or(McfError::InvalidInput("mcf: uq layout overflow"))?;
+
+                    let mut max_abs = 0f32;
+                    for col in col0..col0 + n {
+                        let value = *src
+                            .get(row * cols + col)
+                            .ok_or(McfError::InvalidInput("mcf: uq source length mismatch"))?;
+                        max_abs = max_abs.max(abs_f32(value));
+                    }
+                    let mut cb_max = 0f32;
+                    for level in levels_arr {
+                        cb_max = cb_max.max(abs_f32(*level));
+                    }
+                    let scale = if cb_max > 0.0 { max_abs / cb_max } else { 0.0 };
+                    let scale_index = local_row * blocks_per_row + block;
+                    *scale_slice
+                        .get_mut(scale_index)
+                        .ok_or(McfError::InvalidInput("mcf: uq layout overflow"))? = scale;
+                    for i in 0..n {
+                        let value = *src
+                            .get(row * cols + col0 + i)
+                            .ok_or(McfError::InvalidInput("mcf: uq source length mismatch"))?;
+                        let best = if scale > 0.0 {
+                            nearest_level(levels_arr, value / scale)
+                        } else {
+                            0
+                        };
+                        *index_slice
+                            .get_mut(local_row * cols + col0 + i)
+                            .ok_or(McfError::InvalidInput("mcf: uq source length mismatch"))? =
+                            best as u8;
+                    }
+                }
+            }
+            Ok(())
+        })?;
 
     let payload = encode_uq_payload(&shape, dtype, &cb, &scales, &indices)?;
     Ok((dtype, payload))

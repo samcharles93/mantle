@@ -9,7 +9,9 @@ use crate::dtype::DType;
 use crate::error::{McfError, Result};
 use crate::fp::{bf16_from_f32, bf16_to_f32, float32_to_fp16, fp16_to_f32};
 use crate::le;
+use crate::parallel;
 use crate::quant_payload::{align64, to_usize};
+use rayon::prelude::*;
 
 /// Signed code range writers use for a bit width.
 pub fn quant_code_range(bits: u32) -> (i32, i32) {
@@ -309,34 +311,53 @@ pub fn encode_q_tensor(src: &[f32], rows: usize, cols: usize, bits: u32) -> Resu
 
     let total = to_usize(size)?;
     let mut payload = vec![0u8; total];
+    let scale_len = to_usize(
+        (total_blocks as u64)
+            .checked_mul(2)
+            .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?,
+    )?;
     let (scales, data) = payload.split_at_mut(data_off);
+    let scales = scales
+        .get_mut(..scale_len)
+        .ok_or(McfError::InvalidInput("mcf: quant payload too large"))?;
     let (lo, hi) = quant_code_range(bits);
     let grid = grid_for_bits(bits);
-    let mut q = [0i8; 32];
 
-    for row in 0..rows {
-        for block in 0..blocks_per_row {
-            let start = block * 32;
-            let end = (start + 32).min(cols);
-            let x = src
-                .get(row * cols + start..row * cols + end)
-                .ok_or(McfError::InvalidInput(
-                    "mcf: quant tensor source length mismatch",
-                ))?;
-            let scale = best_scale(x, lo, hi, true, grid);
-            let h = float32_to_fp16(scale);
-            quantize_with_scale(x, &mut q[..x.len()], fp16_to_f32(h), lo, hi);
-            q[x.len()..].fill(0);
-            let block_index = row * blocks_per_row + block;
-            le::set_u16(scales, block_index * 2, h)
-                .ok_or(McfError::InvalidInput("mcf: quant payload too large"))?;
-            let offset = block_index * block_bytes;
-            let dst = data
-                .get_mut(offset..offset + block_bytes)
-                .ok_or(McfError::InvalidInput("mcf: quant payload too large"))?;
-            pack_codes(dst, &q, bits)?;
-        }
-    }
+    let chunk = parallel::chunk_len(rows);
+    let scale_chunk = chunk * blocks_per_row * 2;
+    let data_chunk = chunk * blocks_per_row * block_bytes;
+    scales
+        .par_chunks_mut(scale_chunk)
+        .zip(data.par_chunks_mut(data_chunk))
+        .enumerate()
+        .try_for_each(|(chunk_index, (scale_slice, data_slice))| -> Result<()> {
+            let row0 = chunk_index * chunk;
+            let chunk_rows = scale_slice.len() / (blocks_per_row * 2);
+            let mut q = [0i8; 32];
+            for local_row in 0..chunk_rows {
+                let row = row0 + local_row;
+                for block in 0..blocks_per_row {
+                    let start = block * 32;
+                    let end = (start + 32).min(cols);
+                    let x = src.get(row * cols + start..row * cols + end).ok_or(
+                        McfError::InvalidInput("mcf: quant tensor source length mismatch"),
+                    )?;
+                    let scale = best_scale(x, lo, hi, true, grid);
+                    let h = float32_to_fp16(scale);
+                    quantize_with_scale(x, &mut q[..x.len()], fp16_to_f32(h), lo, hi);
+                    q[x.len()..].fill(0);
+                    let block_index = local_row * blocks_per_row + block;
+                    le::set_u16(scale_slice, block_index * 2, h)
+                        .ok_or(McfError::InvalidInput("mcf: quant payload too large"))?;
+                    let offset = block_index * block_bytes;
+                    let dst = data_slice
+                        .get_mut(offset..offset + block_bytes)
+                        .ok_or(McfError::InvalidInput("mcf: quant payload too large"))?;
+                    pack_codes(dst, &q, bits)?;
+                }
+            }
+            Ok(())
+        })?;
     Ok(payload)
 }
 
@@ -371,67 +392,89 @@ pub fn encode_k_tensor(src: &[f32], rows: usize, cols: usize, bits: u32) -> Resu
 
     let total = to_usize(size)?;
     let mut payload = vec![0u8; total];
+    let super_len = to_usize(super_bytes)?;
     let (supers, rest) = payload.split_at_mut(sub_off);
+    let supers = supers
+        .get_mut(..super_len)
+        .ok_or(McfError::InvalidInput("mcf: quant payload too large"))?;
     let (subs_area, data) = rest.split_at_mut(data_off - sub_off);
     let subs = subs_area
         .get_mut(..total_blocks)
         .ok_or(McfError::InvalidInput("mcf: quant payload too large"))?;
     let (lo, hi) = quant_code_range(bits);
     let grid = grid_for_bits(bits);
-    let mut q = [0i8; 32];
-    let mut best_q = [0i8; 32];
-    let mut block_scales = [0f32; 8];
 
-    for row in 0..rows {
-        for super_block in 0..super_per_row {
-            let b0 = super_block * 8;
-            let b1 = (b0 + 8).min(blocks_per_row);
-            let mut smax = 0f32;
-            for block in b0..b1 {
-                let start = block * 32;
-                let end = (start + 32).min(cols);
-                let x =
-                    src.get(row * cols + start..row * cols + end)
-                        .ok_or(McfError::InvalidInput(
-                            "mcf: quant tensor source length mismatch",
-                        ))?;
-                let scale = best_scale(x, lo, hi, false, grid);
-                block_scales[block - b0] = scale;
-                smax = smax.max(scale);
-            }
-            let h = float32_to_fp16(smax * 32.0 / 63.0);
-            let super_scale = fp16_to_f32(h);
-            le::set_u16(supers, (row * super_per_row + super_block) * 2, h)
-                .ok_or(McfError::InvalidInput("mcf: quant payload too large"))?;
-            for block in b0..b1 {
-                let start = block * 32;
-                let end = (start + 32).min(cols);
-                let x =
-                    src.get(row * cols + start..row * cols + end)
-                        .ok_or(McfError::InvalidInput(
-                            "mcf: quant tensor source length mismatch",
-                        ))?;
-                let sub = fit_sub_scale(
-                    x,
-                    &mut q,
-                    &mut best_q,
-                    block_scales[block - b0],
-                    super_scale,
-                    lo,
-                    hi,
-                );
-                let block_index = row * blocks_per_row + block;
-                *subs
-                    .get_mut(block_index)
-                    .ok_or(McfError::InvalidInput("mcf: quant payload too large"))? = sub;
-                let offset = block_index * block_bytes;
-                let dst = data
-                    .get_mut(offset..offset + block_bytes)
-                    .ok_or(McfError::InvalidInput("mcf: quant payload too large"))?;
-                pack_codes(dst, &best_q, bits)?;
-            }
-        }
-    }
+    let chunk = parallel::chunk_len(rows);
+    let super_chunk = chunk * super_per_row * 2;
+    let sub_chunk = chunk * blocks_per_row;
+    let data_chunk = chunk * blocks_per_row * block_bytes;
+    supers
+        .par_chunks_mut(super_chunk)
+        .zip(subs.par_chunks_mut(sub_chunk))
+        .zip(data.par_chunks_mut(data_chunk))
+        .enumerate()
+        .try_for_each(
+            |(chunk_index, ((super_slice, sub_slice), data_slice))| -> Result<()> {
+                let row0 = chunk_index * chunk;
+                let chunk_rows = super_slice.len() / (super_per_row * 2);
+                let mut q = [0i8; 32];
+                let mut best_q = [0i8; 32];
+                let mut block_scales = [0f32; 8];
+                for local_row in 0..chunk_rows {
+                    let row = row0 + local_row;
+                    for super_block in 0..super_per_row {
+                        let b0 = super_block * 8;
+                        let b1 = (b0 + 8).min(blocks_per_row);
+                        let mut smax = 0f32;
+                        for block in b0..b1 {
+                            let start = block * 32;
+                            let end = (start + 32).min(cols);
+                            let x = src.get(row * cols + start..row * cols + end).ok_or(
+                                McfError::InvalidInput("mcf: quant tensor source length mismatch"),
+                            )?;
+                            let scale = best_scale(x, lo, hi, false, grid);
+                            block_scales[block - b0] = scale;
+                            smax = smax.max(scale);
+                        }
+                        let h = float32_to_fp16(smax * 32.0 / 63.0);
+                        let super_scale = fp16_to_f32(h);
+                        le::set_u16(
+                            super_slice,
+                            (local_row * super_per_row + super_block) * 2,
+                            h,
+                        )
+                        .ok_or(McfError::InvalidInput("mcf: quant payload too large"))?;
+                        for block in b0..b1 {
+                            let start = block * 32;
+                            let end = (start + 32).min(cols);
+                            let x = src.get(row * cols + start..row * cols + end).ok_or(
+                                McfError::InvalidInput("mcf: quant tensor source length mismatch"),
+                            )?;
+                            let sub = fit_sub_scale(
+                                x,
+                                &mut q,
+                                &mut best_q,
+                                block_scales[block - b0],
+                                super_scale,
+                                lo,
+                                hi,
+                            );
+                            let block_index = local_row * blocks_per_row + block;
+                            *sub_slice
+                                .get_mut(block_index)
+                                .ok_or(McfError::InvalidInput("mcf: quant payload too large"))? =
+                                sub;
+                            let offset = block_index * block_bytes;
+                            let dst = data_slice
+                                .get_mut(offset..offset + block_bytes)
+                                .ok_or(McfError::InvalidInput("mcf: quant payload too large"))?;
+                            pack_codes(dst, &best_q, bits)?;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
     Ok(payload)
 }
 
