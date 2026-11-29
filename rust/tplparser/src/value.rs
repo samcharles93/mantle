@@ -136,14 +136,17 @@ fn write_json(value: &Value, out: &mut String) -> Result<(), JsonError> {
 }
 
 /// Go's `json.Marshal` string escaping: quote, backslash, C escapes for
-/// `\n`/`\r`/`\t`, `\u00XX` for other control bytes, and the HTML-safe escapes
-/// that Go's default encoder applies to `<`, `>` and `&`.
+/// `\b`/`\f`/`\n`/`\r`/`\t` (Go 1.22 added the first two), `\u00XX` for other
+/// control bytes, and the HTML-safe escapes that Go's default encoder applies
+/// to `<`, `>` and `&`.
 fn write_json_string(s: &str, out: &mut String) {
     out.push('"');
     for ch in s.chars() {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
@@ -349,9 +352,13 @@ pub(crate) fn go_quote(s: &str) -> String {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\u{7}' => out.push_str("\\a"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\u{b}' => out.push_str("\\v"),
             c if c.is_control() => {
                 let code = c as u32;
                 if code < 0x80 {
@@ -434,5 +441,18 @@ impl<'de> Visitor<'de> for ValueVisitor {
             out.insert(key, value);
         }
         Ok(Value::Object(out))
+    }
+}
+
+#[cfg(test)]
+mod escape_tests {
+    use super::*;
+
+    /// Go 1.22+ `json.Marshal` and `strconv.Quote` short escapes.
+    #[test]
+    fn control_escapes_match_go() {
+        let v = Value::String("\u{7}\u{8}\u{c}\u{b}\u{1}".into());
+        assert_eq!(go_json_string(&v).unwrap(), r#""\u0007\b\f\u000b\u0001""#);
+        assert_eq!(go_quote("\u{7}\u{8}\u{c}\u{b}\u{1}"), r#""\a\b\f\v\x01""#);
     }
 }

@@ -1,0 +1,1090 @@
+//! `mantle pack`: a safetensors checkpoint directory into one `.mcf` file.
+//!
+//! Byte-identical to Go's `mcf.Pack` (`pkg/mcf/pack.go`) for the same input and
+//! flags. The section order, tensor order (byte order of names), alignment,
+//! casts, deduplication decisions and the re-encoded `tokenizer_config.json`
+//! all follow the reference. Two deliberate differences, both recorded in
+//! `CUTOVER.md`: `--quant-embed` accepts only `none` (Go's int8/int4 embedding
+//! output drops its scale, so nothing can read it), and a relative
+//! `--model-safetensors` is joined to `--input` once (Go joins it twice, which
+//! breaks relative input directories).
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use clap::{ArgAction, Args};
+use mcf::{
+    AUDIO_TOKENIZER_VERSION, Arch, CT_GIDX_SUFFIX, CT_PACKED_SUFFIX, CT_SCALE_SUFFIX,
+    CT_SHAPE_SUFFIX, CT_ZERO_SUFFIX, CompressedTensorsScheme, CompressedTensorsTensor, DType,
+    ExtrasValue, FLAG_TENSOR_DATA_ALIGNED64, ModelInfo, QUANT_INFO_VERSION, QuantDomain,
+    QuantRecord, SafetensorsModel, SectionType, SectionWriter, TENSOR_INDEX_VERSION,
+    TensorIndexRecord, Writer, bf16_from_f32, bf16_to_f32, compressed_tensors_module,
+    encode_audio_tokenizer_section, encode_model_info, encode_quant_info_section,
+    encode_tensor_index_section, float32_to_fp16, fp16_to_f32, gq_params,
+    parse_compressed_tensors_scheme, transcode_compressed_tensors,
+};
+use tplparser::{Value, go_json_string};
+
+const RESOURCE_SECTION_VERSION: u32 = 1;
+const TENSOR_DATA_VERSION: u32 = 1;
+const MODEL_INFO_VERSION: u32 = 1;
+const CHUNK: usize = 1 << 20;
+/// `MANTLE_PACK_OUT_DIR`: where a defaulted output path goes.
+const PACK_OUT_DIR_ENV: &str = "MANTLE_PACK_OUT_DIR";
+
+/// Arguments for `mantle pack`, mirroring the Go flag set.
+#[derive(Args, Debug)]
+pub struct PackArgs {
+    /// Model directory containing config/tokenizer/vocab/etc
+    #[arg(long = "input", alias = "in")]
+    pub input: PathBuf,
+
+    /// Output .mcf path (default: ./out/<input-dir-name>.mcf or $MANTLE_PACK_OUT_DIR)
+    #[arg(long = "output", alias = "out")]
+    pub output: Option<PathBuf>,
+
+    /// Deduplicate byte-identical tensors by aliasing TensorIndex entries
+    /// (safe, behaviour-preserving)
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub dedup: bool,
+
+    /// Optional safetensors file override (relative to --input unless absolute)
+    #[arg(long = "model-safetensors")]
+    pub model_safetensors: Option<PathBuf>,
+
+    /// Alignment (bytes) between tensor payloads in TensorData; 1 disables
+    /// padding and 0 means the default 64, as in Go
+    #[arg(long = "tensor-align", default_value_t = 64)]
+    pub tensor_align: u64,
+
+    /// Float casting: keep|f16|bf16
+    #[arg(long, default_value = "keep")]
+    pub cast: String,
+
+    /// Embedding quantization: none (int8/int4 are not supported; see `mantle quantize`)
+    #[arg(long = "quant-embed", default_value = "none")]
+    pub quant_embed: String,
+
+    /// Do not embed config/tokenizer/vocab/merges sections
+    #[arg(long = "no-resources")]
+    pub no_resources: bool,
+
+    /// Log packing progress every N tensors (0 uses default)
+    #[arg(long = "progress-every", default_value_t = 50)]
+    pub progress_every: usize,
+
+    /// Override config.json path
+    #[arg(long = "config-json")]
+    pub config_json: Option<PathBuf>,
+    /// Override generation_config.json path
+    #[arg(long = "generation-config-json")]
+    pub generation_config_json: Option<PathBuf>,
+    /// Override tokenizer.json path
+    #[arg(long = "tokenizer-json")]
+    pub tokenizer_json: Option<PathBuf>,
+    /// Override tokenizer_config.json path
+    #[arg(long = "tokenizer-config-json")]
+    pub tokenizer_config_json: Option<PathBuf>,
+    /// Override processor_config.json path (multimodal models)
+    #[arg(long = "processor-config-json")]
+    pub processor_config_json: Option<PathBuf>,
+    /// Override audio_tokenizer/ codec directory path (audio models; packs section 0x0107)
+    #[arg(long = "audio-tokenizer-dir")]
+    pub audio_tokenizer_dir: Option<PathBuf>,
+    /// Override vocab.json path
+    #[arg(long = "vocab-json")]
+    pub vocab_json: Option<PathBuf>,
+    /// Override merges.txt path
+    #[arg(long = "merges-txt")]
+    pub merges_txt: Option<PathBuf>,
+}
+
+/// Converts whole input elements into `out`, returning the bytes written.
+type Convert = fn(&[u8], &mut [u8]) -> usize;
+
+/// A pack failure, printed as `pack: <message>`.
+#[derive(Debug)]
+pub struct PackError(String);
+
+impl std::fmt::Display for PackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PackError {}
+
+impl From<mcf::McfError> for PackError {
+    fn from(error: mcf::McfError) -> Self {
+        Self(error.to_string())
+    }
+}
+
+impl From<io::Error> for PackError {
+    fn from(error: io::Error) -> Self {
+        Self(error.to_string())
+    }
+}
+
+fn fail<T>(message: impl Into<String>) -> Result<T, PackError> {
+    Err(PackError(message.into()))
+}
+
+/// Entry point used by the binary.
+pub fn run(args: PackArgs) -> Result<(), PackError> {
+    let (out_path, defaulted) = resolve_pack_out(&args.input, args.output.as_deref())
+        .map_err(|e| PackError(format!("pack: resolve output: {e}")))?;
+    if defaulted {
+        eprintln!("using default output path path={}", out_path.display());
+    }
+    let options = PackOptions::from_args(&args, out_path)?;
+    pack(&options).map_err(|e| PackError(format!("pack: {e}")))
+}
+
+/// Resolved pack inputs; [`pack`] takes no CLI types.
+pub struct PackOptions {
+    pub input_dir: PathBuf,
+    pub model_path: PathBuf,
+    pub output: PathBuf,
+    pub dedup: bool,
+    /// 0 disables padding between tensors.
+    pub align: u64,
+    pub cast: Cast,
+    pub include_resources: bool,
+    pub progress_every: usize,
+    pub resources: Resources,
+    pub audio_tokenizer_dir: Option<PathBuf>,
+}
+
+/// Explicit resource paths; unset ones default to `<input>/<file name>`.
+#[derive(Default)]
+pub struct Resources {
+    pub config_json: Option<PathBuf>,
+    pub generation_config_json: Option<PathBuf>,
+    pub tokenizer_json: Option<PathBuf>,
+    pub tokenizer_config_json: Option<PathBuf>,
+    pub processor_config_json: Option<PathBuf>,
+    pub vocab_json: Option<PathBuf>,
+    pub merges_txt: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cast {
+    Keep,
+    F16,
+    Bf16,
+}
+
+impl PackOptions {
+    fn from_args(args: &PackArgs, output: PathBuf) -> Result<Self, PackError> {
+        let cast = match args.cast.trim().to_lowercase().as_str() {
+            "" | "keep" => Cast::Keep,
+            "f16" => Cast::F16,
+            "bf16" => Cast::Bf16,
+            other => {
+                return fail(format!(
+                    "pack: mcf: unsupported --cast {other:?} (use keep|f16|bf16)"
+                ));
+            }
+        };
+        match args.quant_embed.as_str() {
+            "" | "none" => {}
+            "int8" | "int4" => {
+                return fail(format!(
+                    "pack: --quant-embed {} is not supported: the reference writes the codes \
+                     without their scale; pack with none and run `mantle quantize`",
+                    args.quant_embed
+                ));
+            }
+            other => {
+                return fail(format!(
+                    "pack: mcf: unsupported --quant-embed {other:?} (use none)"
+                ));
+            }
+        }
+        let model_path = match &args.model_safetensors {
+            Some(path) if path.is_absolute() => path.clone(),
+            Some(path) => args.input.join(path),
+            None => args.input.clone(),
+        };
+        Ok(Self {
+            input_dir: args.input.clone(),
+            model_path,
+            output,
+            dedup: args.dedup,
+            align: match args.tensor_align {
+                0 => 64,
+                1 => 0,
+                n => n,
+            },
+            cast,
+            include_resources: !args.no_resources,
+            progress_every: if args.progress_every == 0 {
+                50
+            } else {
+                args.progress_every
+            },
+            resources: Resources {
+                config_json: args.config_json.clone(),
+                generation_config_json: args.generation_config_json.clone(),
+                tokenizer_json: args.tokenizer_json.clone(),
+                tokenizer_config_json: args.tokenizer_config_json.clone(),
+                processor_config_json: args.processor_config_json.clone(),
+                vocab_json: args.vocab_json.clone(),
+                merges_txt: args.merges_txt.clone(),
+            },
+            audio_tokenizer_dir: args.audio_tokenizer_dir.clone(),
+        })
+    }
+}
+
+/// Go's `filepath.Base` on a path as given: trailing separators dropped, the
+/// last element returned, `.` for empty input.
+fn go_base(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let trimmed = text.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return if text.is_empty() {
+            ".".into()
+        } else {
+            "/".into()
+        };
+    }
+    trimmed.rsplit('/').next().unwrap_or(trimmed).to_string()
+}
+
+/// Go's `clipaths.ResolvePackOut`: the given path (parent created), or
+/// `$MANTLE_PACK_OUT_DIR/<input base>.mcf`, defaulting the directory to `./out`.
+fn resolve_pack_out(input: &Path, output: Option<&Path>) -> io::Result<(PathBuf, bool)> {
+    if let Some(out) = output.filter(|p| !p.as_os_str().is_empty()) {
+        if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        return Ok((out.to_path_buf(), false));
+    }
+    let cleaned: PathBuf = input.components().collect();
+    let base = go_base(&cleaned);
+    if base.is_empty() || base == "." || base == "/" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid input directory: {:?}", input.display().to_string()),
+        ));
+    }
+    let dir = std::env::var(PACK_OUT_DIR_ENV)
+        .ok()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("out"));
+    fs::create_dir_all(&dir)?;
+    Ok((dir.join(format!("{base}.mcf")), true))
+}
+
+/// Packs a checkpoint. See the module documentation for the contract.
+pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
+    let st = SafetensorsModel::open(&opts.model_path)?;
+    let out = fs::File::create(&opts.output)?;
+    let mut w = Writer::new(out)?;
+    let input = &opts.input_dir;
+    let res = &opts.resources;
+    let or_default =
+        |path: &Option<PathBuf>, name: &str| path.clone().unwrap_or_else(|| input.join(name));
+
+    if opts.include_resources {
+        write_optional_file(
+            &mut w,
+            SectionType::HF_CONFIG_JSON,
+            &or_default(&res.config_json, "config.json"),
+        )?;
+        write_optional_file(
+            &mut w,
+            SectionType::HF_GENERATION_CONFIG_JSON,
+            &or_default(&res.generation_config_json, "generation_config.json"),
+        )?;
+        write_optional_file(
+            &mut w,
+            SectionType::TOKENIZER_JSON,
+            &or_default(&res.tokenizer_json, "tokenizer.json"),
+        )?;
+        write_optional_file(
+            &mut w,
+            SectionType::VOCAB_JSON,
+            &or_default(&res.vocab_json, "vocab.json"),
+        )?;
+        let tok_cfg = tokenizer_config_with_template(
+            &or_default(&res.tokenizer_config_json, "tokenizer_config.json"),
+            &input.join("chat_template.jinja"),
+        )?;
+        if !tok_cfg.is_empty() {
+            w.write_section(
+                SectionType::TOKENIZER_CONFIG_JSON,
+                RESOURCE_SECTION_VERSION,
+                &tok_cfg,
+            )?;
+        }
+        write_optional_file(
+            &mut w,
+            SectionType::MERGES_TXT,
+            &or_default(&res.merges_txt, "merges.txt"),
+        )?;
+        write_optional_file(
+            &mut w,
+            SectionType::PROCESSOR_CONFIG_JSON,
+            &or_default(&res.processor_config_json, "processor_config.json"),
+        )?;
+        write_audio_tokenizer(&mut w, input, opts.audio_tokenizer_dir.as_deref())?;
+    }
+
+    let info = model_info_from_hf_config(input).unwrap_or_else(|| ModelInfo {
+        model_name: go_base(input),
+        ..ModelInfo::default()
+    });
+    w.write_section(
+        SectionType::MODEL_INFO,
+        MODEL_INFO_VERSION,
+        &encode_model_info(&info)?,
+    )?;
+
+    let scheme = match read_if_exists(&or_default(&res.config_json, "config.json"))? {
+        Some(bytes) => parse_compressed_tensors_scheme(&bytes)?,
+        None => None,
+    };
+    if scheme.is_some() && opts.align != 64 {
+        return fail("mcf: pack: compressed-tensors import needs 64-byte tensor alignment");
+    }
+    if let Some(scheme) = &scheme {
+        eprintln!(
+            "pack: compressed-tensors checkpoint, importing pack-quantized weights as gq* (bits {:?})",
+            scheme.bits
+        );
+    }
+    if opts.align == 64 {
+        w.add_flags(FLAG_TENSOR_DATA_ALIGNED64)?;
+    }
+
+    // Byte comparisons for dedup read back what was just written; the writer
+    // does not buffer, so a second handle sees every byte.
+    let readback = if opts.dedup {
+        Some(fs::File::open(&opts.output)?)
+    } else {
+        None
+    };
+    let mut td = w.begin_section(SectionType::TENSOR_DATA, TENSOR_DATA_VERSION)?;
+    let (records, quant) = write_tensors(&mut td, &st, opts, scheme.as_ref(), readback.as_ref())?;
+    td.end()?;
+
+    w.write_section(
+        SectionType::TENSOR_INDEX,
+        TENSOR_INDEX_VERSION,
+        &encode_tensor_index_section(&records)?,
+    )?;
+    if !quant.is_empty() {
+        let mut order: Vec<&str> = records.iter().map(|r| r.name.as_str()).collect();
+        order.sort_unstable();
+        let index: HashMap<&str, u32> = order
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (*n, i as u32))
+            .collect();
+        // `quant` is a BTreeMap, so records come out in sorted name order.
+        let qrecs: Vec<QuantRecord> = quant
+            .iter()
+            .map(|(name, rec)| QuantRecord {
+                tensor_index: index[name.as_str()],
+                ..*rec
+            })
+            .collect();
+        w.write_section(
+            SectionType::QUANT_INFO,
+            QUANT_INFO_VERSION,
+            &encode_quant_info_section(&qrecs)?,
+        )?;
+        eprintln!("pack: imported {} pack-quantized tensors", qrecs.len());
+    }
+    eprintln!("pack: wrote tensor index with {} records", records.len());
+    w.finalise()?;
+    Ok(())
+}
+
+type Written = (Vec<TensorIndexRecord>, BTreeMap<String, QuantRecord>);
+
+fn write_tensors(
+    td: &mut SectionWriter<'_, fs::File>,
+    st: &SafetensorsModel,
+    opts: &PackOptions,
+    scheme: Option<&CompressedTensorsScheme>,
+    readback: Option<&fs::File>,
+) -> Result<Written, PackError> {
+    let names = st.sorted_names();
+    let total = names.len();
+    let mut records = Vec::with_capacity(total);
+    let mut quant = BTreeMap::new();
+    let mut dedup = readback.map(Deduper::new);
+    let (mut dedup_count, mut dedup_bytes) = (0usize, 0u64);
+    let mut in_buf = vec![0u8; CHUNK];
+    let mut out_buf = vec![0u8; CHUNK];
+
+    for (processed, name) in names.iter().enumerate() {
+        let processed = processed + 1;
+        if let Some(scheme) = scheme
+            && let Some((module, packed)) = compressed_tensors_module(name)
+        {
+            if name.ends_with(CT_ZERO_SUFFIX) || name.ends_with(CT_GIDX_SUFFIX) {
+                return fail(format!(
+                    "mcf: pack: {name}: asymmetric or act-order compressed-tensors weights are unsupported"
+                ));
+            }
+            if !packed {
+                continue;
+            }
+            let out_name = format!("{module}.weight");
+            if st.tensor(&out_name).is_some() {
+                return fail(format!("mcf: pack: {out_name} exists alongside {name}"));
+            }
+            let (dtype, payload, rows, cols) = transcode_module(st, module, scheme)
+                .map_err(|e| PackError(format!("mcf: pack: {module}: {e}")))?;
+            td.align(64)?;
+            let offset = td.current_abs_offset()?;
+            td.write_all(&payload)?;
+            records.push(TensorIndexRecord {
+                name: out_name.clone(),
+                dtype,
+                shape: vec![rows as u64, cols as u64],
+                data_off: offset,
+                data_size: payload.len() as u64,
+            });
+            let group = gq_params(dtype).map_or(0, |(_, g)| g);
+            quant.insert(
+                out_name,
+                QuantRecord {
+                    tensor_index: 0,
+                    method: dtype.0 as u8,
+                    domain: QuantDomain::Weights as u8,
+                    block_size: group as u16,
+                    super_size: 0,
+                    min_clip: 0.0,
+                    max_clip: 0.0,
+                },
+            );
+            continue;
+        }
+
+        let Some(tensor) = st.tensor(name) else {
+            return fail(format!("mcf: safetensors tensor disappeared: {name}"));
+        };
+        let info = &tensor.info;
+        let (in_dtype, elem) = safetensors_dtype(&info.dtype)
+            .map_err(|e| PackError(format!("mcf: tensor {name:?}: {e}")))?;
+        let (shape, n_elem) = shape_to_u64(&info.shape)
+            .map_err(|e| PackError(format!("mcf: tensor {name:?}: {e}")))?;
+        let in_bytes = info.size();
+        let want = n_elem.checked_mul(elem as u64);
+        if want != Some(in_bytes) {
+            return fail(format!(
+                "mcf: tensor {name:?}: dtype/shape mismatch (want {} bytes, have {in_bytes})",
+                want.unwrap_or(u64::MAX)
+            ));
+        }
+        if opts.align != 0 {
+            td.align(opts.align)?;
+        }
+        let start = td.current_abs_offset()?;
+
+        let convert: Option<Convert> = match opts.cast {
+            Cast::Keep => None,
+            Cast::Bf16 => cast_fn(&info.dtype, "bf16")
+                .map_err(|e| PackError(format!("mcf: tensor {name:?}: cast bf16: {e}")))?,
+            Cast::F16 => cast_fn(&info.dtype, "f16")
+                .map_err(|e| PackError(format!("mcf: tensor {name:?}: cast f16: {e}")))?,
+        };
+        let out_dtype = match opts.cast {
+            Cast::Keep => in_dtype,
+            Cast::Bf16 => DType::BF16,
+            Cast::F16 => DType::F16,
+        };
+        let mut hash = WordHash::default();
+        let mut written = 0u64;
+        let mut done = 0u64;
+        // Whole elements per chunk, so conversions never straddle a boundary.
+        let step = (CHUNK / elem * elem) as u64;
+        while done < in_bytes {
+            let n = step.min(in_bytes - done) as usize;
+            tensor.file.read_at(info.start + done, &mut in_buf[..n])?;
+            let bytes: &[u8] = match convert {
+                None => &in_buf[..n],
+                Some(f) => {
+                    let m = f(&in_buf[..n], &mut out_buf);
+                    &out_buf[..m]
+                }
+            };
+            td.write_all(bytes)?;
+            if dedup.is_some() {
+                hash.update(bytes);
+            }
+            written += bytes.len() as u64;
+            done += n as u64;
+        }
+
+        let mut data_off = start;
+        if let Some(dedup) = &mut dedup {
+            let key = DedupKey {
+                sum: hash.finish(),
+                dtype: out_dtype,
+                size: written,
+                rank: shape.len(),
+            };
+            match dedup.find(&key, &shape, start)? {
+                Some((offset, existing)) => {
+                    td.truncate_abs(start)?;
+                    data_off = offset;
+                    dedup_count += 1;
+                    dedup_bytes += written;
+                    eprintln!("dedup: {name} -> {existing} (off={offset} size={written})");
+                }
+                None => dedup.add(key, start, &shape, name),
+            }
+        }
+        records.push(TensorIndexRecord {
+            name: name.clone(),
+            dtype: out_dtype,
+            shape,
+            data_off,
+            data_size: written,
+        });
+        if processed % opts.progress_every == 0 || processed == total {
+            let pct = 100.0 * processed as f64 / total as f64;
+            eprintln!("pack: {processed}/{total} tensors ({pct:.1}%)");
+        }
+    }
+    if dedup_count > 0 {
+        eprintln!(
+            "pack: deduped {dedup_count} tensors, saved {:.2} MiB",
+            dedup_bytes as f64 / (1u64 << 20) as f64
+        );
+    }
+    Ok((records, quant))
+}
+
+/// Reads one module's pack-quantized parts and transcodes them to gq*.
+fn transcode_module(
+    st: &SafetensorsModel,
+    module: &str,
+    scheme: &CompressedTensorsScheme,
+) -> Result<(DType, Vec<u8>, usize, usize), String> {
+    let get = |suffix: &str| {
+        let name = format!("{module}{suffix}");
+        st.tensor(&name)
+            .ok_or_else(|| format!("safetensors: tensor not found: {name}"))
+    };
+    let (packed_ref, scale_ref, shape_ref) = (
+        get(CT_PACKED_SUFFIX)?,
+        get(CT_SCALE_SUFFIX)?,
+        get(CT_SHAPE_SUFFIX)?,
+    );
+    let read = |r: &mcf::SafetensorsTensorRef| r.read_all().map_err(|e| e.to_string());
+    let (packed, scale, shape_raw) = (read(packed_ref)?, read(scale_ref)?, read(shape_ref)?);
+    let (pinfo, sinfo) = (&packed_ref.info, &scale_ref.info);
+    if !pinfo.dtype.eq_ignore_ascii_case("I32") || pinfo.shape.len() != 2 {
+        return Err("weight_packed must be a rank-2 I32 tensor".into());
+    }
+    if sinfo.shape.len() != 2 {
+        return Err("weight_scale must be rank-2".into());
+    }
+    let (rows, cols): (i64, i64) = match shape_ref.info.dtype.to_ascii_uppercase().as_str() {
+        "I64" => {
+            if shape_raw.len() != 16 {
+                return Err("weight_shape must hold two values".into());
+            }
+            let word =
+                |i: usize| i64::from_le_bytes(shape_raw[i..i + 8].try_into().unwrap_or([0; 8]));
+            (word(0), word(8))
+        }
+        "I32" => {
+            if shape_raw.len() != 8 {
+                return Err("weight_shape must hold two values".into());
+            }
+            let word = |i: usize| {
+                i64::from(i32::from_le_bytes(
+                    shape_raw[i..i + 4].try_into().unwrap_or([0; 4]),
+                ))
+            };
+            (word(0), word(4))
+        }
+        other => return Err(format!("weight_shape dtype {other} unsupported")),
+    };
+    if rows <= 0
+        || cols <= 0
+        || rows > i64::from(i32::MAX)
+        || cols > i64::from(i32::MAX)
+        || pinfo.shape[0] != rows
+        || sinfo.shape[0] != rows
+    {
+        return Err(format!(
+            "inconsistent shapes: weight_shape ({rows}, {cols}), packed {:?}, scale {:?}",
+            pinfo.shape, sinfo.shape
+        ));
+    }
+    let (rows, cols) = (rows as usize, cols as usize);
+    let (dtype, payload) = transcode_compressed_tensors(
+        &CompressedTensorsTensor {
+            packed: &packed,
+            packed_cols: pinfo.shape[1] as usize,
+            scale: &scale,
+            scale_dtype: &sinfo.dtype,
+            scale_cols: sinfo.shape[1] as usize,
+            rows,
+            cols,
+        },
+        scheme,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok((dtype, payload, rows, cols))
+}
+
+fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>, PackError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn write_optional_file(
+    w: &mut Writer<fs::File>,
+    ty: SectionType,
+    path: &Path,
+) -> Result<(), PackError> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    w.write_section_from_reader(ty, RESOURCE_SECTION_VERSION, &mut file)?;
+    Ok(())
+}
+
+/// Section 0x0107 from `audio_tokenizer/` (config.json and model.safetensors).
+/// A missing directory is skipped; a partial one is an error.
+fn write_audio_tokenizer(
+    w: &mut Writer<fs::File>,
+    input: &Path,
+    dir: Option<&Path>,
+) -> Result<(), PackError> {
+    let dir = dir.map_or_else(|| input.join("audio_tokenizer"), Path::to_path_buf);
+    let meta = match fs::metadata(&dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.is_dir() {
+        return fail(format!(
+            "mcf: pack: audio tokenizer path {} is not a directory",
+            dir.display()
+        ));
+    }
+    let read = |name: &str| {
+        fs::read(dir.join(name)).map_err(|e| PackError(format!("mcf: pack: audio_tokenizer: {e}")))
+    };
+    let (config, safetensors) = (read("config.json")?, read("model.safetensors")?);
+    let blob = encode_audio_tokenizer_section(&config, &safetensors);
+    w.write_section(SectionType::AUDIO_TOKENIZER, AUDIO_TOKENIZER_VERSION, &blob)?;
+    eprintln!(
+        "pack: wrote audio_tokenizer section 0x0107 (config {} bytes, safetensors {} bytes)",
+        config.len(),
+        safetensors.len()
+    );
+    Ok(())
+}
+
+/// Go's `loadTokenizerConfigWithTemplate`: the config, with `chat_template.jinja`
+/// embedded when the config has no non-blank template, re-encoded as Go's
+/// `json.Marshal` of a `map[string]any` (sorted keys, HTML escapes, float64
+/// numbers). An empty decoded map passes the original bytes through.
+fn tokenizer_config_with_template(
+    cfg_path: &Path,
+    template_path: &Path,
+) -> Result<Vec<u8>, PackError> {
+    let cfg_bytes = read_if_exists(cfg_path)?;
+    let template = read_if_exists(template_path)?;
+    if cfg_bytes.is_none() && template.is_none() {
+        return Ok(Vec::new());
+    }
+    let raw = cfg_bytes.unwrap_or_default();
+    let mut map = BTreeMap::new();
+    if !raw.is_empty() {
+        let value: Value = serde_json::from_slice(&raw)
+            .map_err(|e| PackError(format!("mcf: tokenizer_config.json: {e}")))?;
+        match value {
+            Value::Object(object) => map = object,
+            _ => return fail("mcf: tokenizer_config.json: not a JSON object"),
+        }
+    }
+    if let Some(bytes) = template {
+        let tpl = String::from_utf8_lossy(&bytes).trim().to_string();
+        let existing_blank = match map.get("chat_template") {
+            Some(Value::String(s)) => s.trim().is_empty(),
+            _ => true,
+        };
+        if !tpl.is_empty() && existing_blank {
+            map.insert("chat_template".into(), Value::String(tpl));
+            eprintln!(
+                "pack: embedded chat template from {}",
+                template_path.display()
+            );
+        }
+    }
+    if map.is_empty() {
+        return Ok(raw);
+    }
+    go_json_string(&Value::Object(map))
+        .map(String::into_bytes)
+        .map_err(|e| PackError(e.to_string()))
+}
+
+/// Go's `loadModelInfoFromHFConfig`: reads `<input>/config.json` (never the
+/// `--config-json` override, as in Go). `None` when it is missing or not a
+/// JSON object.
+fn model_info_from_hf_config(dir: &Path) -> Option<ModelInfo> {
+    let bytes = fs::read(dir.join("config.json")).ok()?;
+    let serde_json::Value::Object(m) = serde_json::from_slice(&bytes).ok()? else {
+        return None;
+    };
+    let mut info = ModelInfo {
+        model_name: go_base(dir),
+        ..ModelInfo::default()
+    };
+    if let Some(serde_json::Value::String(mt)) = m.get("model_type") {
+        let lower = mt.to_lowercase();
+        info.arch = if lower.contains("llama") {
+            Arch::LLAMA
+        } else if lower.contains("mistral") {
+            Arch::MISTRAL
+        } else if lower.contains("qwen") {
+            Arch::QWEN
+        } else if lower.contains("gemma") {
+            Arch::GEMMA
+        } else if lower.contains("smollm3") {
+            Arch::SMOLLM3
+        } else {
+            Arch::UNKNOWN
+        };
+        info.extras
+            .insert("hf.model_type".into(), ExtrasValue::Str(mt.clone()));
+    }
+    let read_u32 = |key: &str| -> u32 {
+        match m.get(key).and_then(serde_json::Value::as_f64) {
+            Some(t) if (0.0..=f64::from(u32::MAX)).contains(&t) => t as u32,
+            _ => 0,
+        }
+    };
+    info.vocab_size = read_u32("vocab_size");
+    info.hidden_size = read_u32("hidden_size");
+    info.layer_count = read_u32("num_hidden_layers");
+    info.head_count = read_u32("num_attention_heads");
+    info.head_count_kv = read_u32("num_key_value_heads");
+    info.context_length = read_u32("max_position_embeddings");
+    if let Some(serde_json::Value::Object(rope)) = m.get("rope_scaling")
+        && !rope.is_empty()
+    {
+        info.extras
+            .insert("hf.rope_scaling".into(), ExtrasValue::Str("present".into()));
+    }
+    if let Some(theta) = m.get("rope_theta").and_then(serde_json::Value::as_f64)
+        && theta.is_finite()
+        && theta.abs() <= f64::from(f32::MAX)
+    {
+        info.rope_freq_base = theta as f32;
+    }
+    info.extras
+        .insert("hf.config_json_present".into(), ExtrasValue::U32(1));
+    Some(info)
+}
+
+fn safetensors_dtype(dtype: &str) -> Result<(DType, usize), String> {
+    Ok(match dtype.to_ascii_uppercase().as_str() {
+        "F32" => (DType::F32, 4),
+        "F16" => (DType::F16, 2),
+        "BF16" => (DType::BF16, 2),
+        "F64" => (DType::F64, 8),
+        "I8" => (DType::I8, 1),
+        "U8" => (DType::U8, 1),
+        "I16" => (DType::I16, 2),
+        "U16" => (DType::U16, 2),
+        "I32" => (DType::I32, 4),
+        "U32" => (DType::U32, 4),
+        "I64" => (DType::I64, 8),
+        "U64" => (DType::U64, 8),
+        _ => return Err(format!("unsupported safetensors dtype {dtype:?}")),
+    })
+}
+
+fn shape_to_u64(shape: &[i64]) -> Result<(Vec<u64>, u64), String> {
+    let mut n = 1u64;
+    let mut out = Vec::with_capacity(shape.len());
+    for &d in shape {
+        if d <= 0 {
+            return Err(format!("invalid dim {d}"));
+        }
+        n = n.checked_mul(d as u64).ok_or("tensor too large")?;
+        out.push(d as u64);
+    }
+    Ok((out, n))
+}
+
+/// The element converter for a cast, `None` when the input already has the
+/// target type (a plain copy). Returns the bytes written into `out`.
+fn cast_fn(input: &str, target: &str) -> Result<Option<Convert>, String> {
+    let f: Convert = match (input.to_ascii_uppercase().as_str(), target) {
+        ("BF16", "bf16") | ("F16", "f16") => return Ok(None),
+        ("F32", "bf16") => |src, dst| map_f32(src, dst, |u| bf16_from_f32(f32::from_bits(u))),
+        ("F32", "f16") => |src, dst| map_f32(src, dst, |u| float32_to_fp16(f32::from_bits(u))),
+        ("F16", "bf16") => |src, dst| map_u16(src, dst, |u| bf16_from_f32(fp16_to_f32(u))),
+        ("BF16", "f16") => |src, dst| map_u16(src, dst, |u| float32_to_fp16(bf16_to_f32(u))),
+        _ => return Err(format!("cannot cast {input:?} to {target}")),
+    };
+    Ok(Some(f))
+}
+
+fn map_f32(src: &[u8], dst: &mut [u8], f: impl Fn(u32) -> u16) -> usize {
+    for (i, b) in src.as_chunks::<4>().0.iter().enumerate() {
+        let v = f(u32::from_le_bytes(*b));
+        dst[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    src.len() / 2
+}
+
+fn map_u16(src: &[u8], dst: &mut [u8], f: impl Fn(u16) -> u16) -> usize {
+    for (i, b) in src.as_chunks::<2>().0.iter().enumerate() {
+        let v = f(u16::from_le_bytes(*b));
+        dst[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    src.len()
+}
+
+/// A streaming 64-bit hash of the bytes written for one tensor. It is only a
+/// lookup key: a match is confirmed by comparing the bytes, so any function
+/// gives Go's SHA-256 dedup decisions (equal bytes always share a key).
+#[derive(Default)]
+struct WordHash {
+    state: u64,
+    carry: [u8; 8],
+    carry_len: usize,
+    len: u64,
+}
+
+impl WordHash {
+    fn mix(&mut self, word: u64) {
+        self.state = (self.state ^ word)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .rotate_left(29);
+    }
+
+    fn update(&mut self, mut bytes: &[u8]) {
+        self.len += bytes.len() as u64;
+        if self.carry_len > 0 {
+            let take = (8 - self.carry_len).min(bytes.len());
+            self.carry[self.carry_len..self.carry_len + take].copy_from_slice(&bytes[..take]);
+            self.carry_len += take;
+            bytes = &bytes[take..];
+            if self.carry_len < 8 {
+                return;
+            }
+            self.mix(u64::from_le_bytes(self.carry));
+            self.carry_len = 0;
+        }
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            self.mix(u64::from_le_bytes(*word));
+        }
+        self.carry[..rest.len()].copy_from_slice(rest);
+        self.carry_len = rest.len();
+    }
+
+    fn finish(mut self) -> u64 {
+        if self.carry_len > 0 {
+            let mut last = [0u8; 8];
+            last[..self.carry_len].copy_from_slice(&self.carry[..self.carry_len]);
+            self.mix(u64::from_le_bytes(last));
+        }
+        let len = self.len;
+        self.mix(len);
+        self.state
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DedupKey {
+    sum: u64,
+    dtype: DType,
+    size: u64,
+    rank: usize,
+}
+
+/// Go's `tensorDeduper`: candidates share a key and shape, and the first one
+/// whose bytes in the output equal the new payload wins, in insertion order.
+struct Deduper<'a> {
+    file: &'a fs::File,
+    seen: HashMap<DedupKey, Vec<(u64, Vec<u64>, String)>>,
+    a: Vec<u8>,
+    b: Vec<u8>,
+}
+
+impl<'a> Deduper<'a> {
+    fn new(file: &'a fs::File) -> Self {
+        Self {
+            file,
+            seen: HashMap::new(),
+            a: vec![0u8; CHUNK / 2],
+            b: vec![0u8; CHUNK / 2],
+        }
+    }
+
+    fn find(
+        &mut self,
+        key: &DedupKey,
+        shape: &[u64],
+        new_off: u64,
+    ) -> Result<Option<(u64, String)>, PackError> {
+        let Some(candidates) = self.seen.get(key) else {
+            return Ok(None);
+        };
+        for (offset, cand_shape, name) in candidates {
+            if cand_shape.as_slice() != shape {
+                continue;
+            }
+            if ranges_equal(
+                self.file,
+                *offset,
+                new_off,
+                key.size,
+                &mut self.a,
+                &mut self.b,
+            )? {
+                return Ok(Some((*offset, name.clone())));
+            }
+        }
+        Ok(None)
+    }
+
+    fn add(&mut self, key: DedupKey, offset: u64, shape: &[u64], name: &str) {
+        self.seen
+            .entry(key)
+            .or_default()
+            .push((offset, shape.to_vec(), name.to_string()));
+    }
+}
+
+fn ranges_equal(
+    file: &fs::File,
+    a_off: u64,
+    b_off: u64,
+    size: u64,
+    a: &mut [u8],
+    b: &mut [u8],
+) -> io::Result<bool> {
+    let mut done = 0u64;
+    while done < size {
+        let n = (a.len() as u64).min(size - done) as usize;
+        read_exact_at(file, a_off + done, &mut a[..n])?;
+        read_exact_at(file, b_off + done, &mut b[..n])?;
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
+        done += n as u64;
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &fs::File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &fs::File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn go_base_matches_filepath_base() {
+        for (input, want) in [
+            ("a/b", "b"),
+            ("a/b/", "b"),
+            ("b", "b"),
+            ("", "."),
+            ("/", "/"),
+            ("///", "/"),
+        ] {
+            assert_eq!(go_base(Path::new(input)), want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn word_hash_is_chunking_invariant() {
+        let data: Vec<u8> = (0..1000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let mut whole = WordHash::default();
+        whole.update(&data);
+        let mut parts = WordHash::default();
+        for chunk in data.chunks(13) {
+            parts.update(chunk);
+        }
+        assert_eq!(whole.finish(), parts.finish());
+        let mut other = WordHash::default();
+        other.update(&data[..999]);
+        let mut whole = WordHash::default();
+        whole.update(&data);
+        assert_ne!(whole.finish(), other.finish());
+    }
+
+    #[test]
+    fn casts_match_the_reference_conversions() {
+        let f = cast_fn("F32", "bf16").unwrap().unwrap();
+        let src = 1.0f32.to_le_bytes();
+        let mut dst = [0u8; 2];
+        assert_eq!(f(&src, &mut dst), 2);
+        assert_eq!(u16::from_le_bytes(dst), 0x3F80);
+        assert!(cast_fn("BF16", "bf16").unwrap().is_none());
+        assert!(cast_fn("I64", "f16").is_err());
+    }
+
+    #[test]
+    fn tokenizer_config_is_reencoded_like_go() {
+        let dir = std::env::temp_dir().join(format!("mantle-pack-tok-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("tokenizer_config.json");
+        fs::write(&cfg, r#"{"z": 1.0, "a": "<s>", "model_max_length": 1e30}"#).unwrap();
+        let tpl = dir.join("chat_template.jinja");
+        fs::write(&tpl, "  {{ x }}\n").unwrap();
+        let out = tokenizer_config_with_template(&cfg, &tpl).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            r#"{"a":"\u003cs\u003e","chat_template":"{{ x }}","model_max_length":1e+30,"z":1}"#
+        );
+        fs::write(&cfg, "{}").unwrap();
+        fs::remove_file(&tpl).unwrap();
+        assert_eq!(tokenizer_config_with_template(&cfg, &tpl).unwrap(), b"{}");
+        fs::remove_dir_all(&dir).ok();
+    }
+}

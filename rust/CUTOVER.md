@@ -14,7 +14,9 @@ completion criteria.
   splitter, stop tokens, generation defaults, streaming.
 - **Formats and data:** MCF reader/writer and every quant codec, tokenizers, chat
   templates, config and arch specs, rope tables, graph metadata.
-- **CLI:** `run` and `inspect`, with raw payload inspection.
+- **CLI:** `run`, `inspect` (raw payload inspection), `quantize`, and `pack`
+  (byte-identical to Go on gemma-3-270m, Qwen3 W4A16 compressed-tensors,
+  LFM3-1.7B, LFM3-Omni-2B, LFM3-VL-2B and MiniCPM5-2B, plus f16/bf16 casts).
 - **CUDA:** kernels owned and built in `rust/cuda`; device decode and batched
   prefill for dense and LFM3 models, reachable from `mantle run --backend
   auto|cpu|cuda` in a binary built with `--features cuda` (`just build-cuda`).
@@ -92,6 +94,9 @@ is in the constant's doc comment, and greedy agreement is printed for informatio
 
 ## Known deviations
 
+- `mantle pack --quant-embed` accepts only `none`: Go's int8/int4 embedding
+  output drops the scale, so nothing can read it. A relative
+  `--model-safetensors` is joined to `--input` once (Go joins it twice).
 - The CUDA backend keeps an f16 KV cache whatever `--cache-type` says, and runs
   only when the whole model fits on the device; `auto` falls back to the CPU and
   prints why. DSpark drafting is CPU-only.

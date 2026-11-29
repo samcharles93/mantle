@@ -23,6 +23,7 @@ use mcf::{File, SectionType};
 use tplparser::resolve::resolve_chat_template;
 
 mod inspect;
+mod pack;
 mod quantize;
 use tplparser::{Message, Value, render_prompt_template};
 
@@ -45,6 +46,10 @@ enum Commands {
     Inspect(inspect::InspectArgs),
     /// Quantise an existing .mcf
     Quantize(quantize::QuantizeArgs),
+    /// Pack a Safetensors model directory into a single .mcf file
+    /// (compressed-tensors pack-quantized checkpoints import as gq* without
+    /// re-quantizing)
+    Pack(pack::PackArgs),
 }
 
 /// Arguments for `mantle run`.
@@ -161,6 +166,7 @@ fn main() {
         Commands::Run(args) => run(*args),
         Commands::Inspect(args) => inspect::run(args),
         Commands::Quantize(args) => quantize::run(args).map_err(Into::into),
+        Commands::Pack(args) => pack::run(args).map_err(Into::into),
     };
     if let Err(err) = result {
         if err.is::<inspect::Exit>() {

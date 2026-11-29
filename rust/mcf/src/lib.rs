@@ -35,6 +35,7 @@
 //!   out-of-range section.
 
 mod audio_tokenizer;
+mod compressed_tensors;
 mod dtype;
 mod error;
 mod fp;
@@ -47,6 +48,7 @@ mod quant_encode;
 mod quant_payload;
 mod quantinfo;
 mod reader;
+mod safetensors;
 mod section;
 mod tensor_index;
 mod uq;
@@ -56,6 +58,11 @@ pub use audio_tokenizer::{
     AUDIO_TOKENIZER_HEADER_SIZE, AUDIO_TOKENIZER_MAGIC, AUDIO_TOKENIZER_VERSION,
     AudioTokenizerPayload, DecodedAudioTokenizer, decode_audio_tokenizer_section,
     encode_audio_tokenizer_section,
+};
+pub use compressed_tensors::{
+    CT_GIDX_SUFFIX, CT_PACKED_SUFFIX, CT_SCALE_SUFFIX, CT_SHAPE_SUFFIX, CT_ZERO_SUFFIX,
+    CompressedTensorsScheme, CompressedTensorsTensor, compressed_tensors_module,
+    parse_compressed_tensors_scheme, transcode_compressed_tensors,
 };
 pub use dtype::DType;
 pub use error::{McfError, Result};
@@ -82,6 +89,10 @@ pub use quantinfo::{
     QuantRecord, encode_quant_info_section, validate_quant_record,
 };
 pub use reader::{File, SECTION_ALIGN};
+pub use safetensors::{
+    SAFETENSORS_INDEX_FILE, SafetensorsFile, SafetensorsModel, SafetensorsTensorInfo,
+    SafetensorsTensorRef,
+};
 pub use section::{SECTION_SIZE, Section, SectionType};
 pub use tensor_index::{
     TENSOR_INDEX_ENTRY_SIZE, TENSOR_INDEX_FLAG_NAMES_UTF8, TENSOR_INDEX_FLAG_SORTED_BY_NAME,
