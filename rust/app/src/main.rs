@@ -8,21 +8,24 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use clap::Parser;
+use clap::{Args, Parser, Subcommand};
 use mantle_decoding::gen_config::{build_stop_tokens, parse_hf_generation_defaults};
 use mantle_decoding::reasoning::Splitter;
 use mantle_decoding::sampler::{Sampler, SamplerConfig};
+use mantle_engine::dspark::load_dspark_for_target;
 use mantle_engine::forward::Model as ForwardModel;
-use mantle_engine::generate::{Decoder as GenDecoder, Generator};
+use mantle_engine::generate::{Decoder as GenDecoder, Generator, Model as GenModel};
 use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::{LoadOptions, load_model};
 use mantle_tokenizer::Tokenizer;
 use mantle_tokenizer::from_mcf::{TokenizerPaths, load_tokenizer_bytes};
 use mcf::{File, SectionType};
 use tplparser::resolve::resolve_chat_template;
+
+mod inspect;
+mod quantize;
 use tplparser::{Message, Value, render_prompt_template};
 
-/// Run a model from an MCF container.
 #[derive(Parser, Debug)]
 #[command(
     name = "mantle",
@@ -30,6 +33,23 @@ use tplparser::{Message, Value, render_prompt_template};
     about = "Model execution from MCF containers"
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Run a model from an MCF container
+    Run(RunArgs),
+    /// Inspect the contents of an .mcf container
+    Inspect(inspect::InspectArgs),
+    /// Quantise an existing .mcf
+    Quantize(quantize::QuantizeArgs),
+}
+
+/// Arguments for `mantle run`.
+#[derive(Args, Debug)]
+struct RunArgs {
     /// Path to the .mcf model
     #[arg(short = 'm', long = "model")]
     model: PathBuf,
@@ -97,6 +117,18 @@ struct Cli {
     /// Override the tokenizer_config.json path
     #[arg(long = "tokenizer-config")]
     tokenizer_config: Option<PathBuf>,
+
+    /// DSpark draft MCF; enables speculative decoding against it
+    #[arg(long = "draft-model", env = "MANTLE_DRAFT_MODEL")]
+    draft_model: Option<PathBuf>,
+
+    /// Draft block length; 0 uses the draft config's block_size
+    #[arg(long = "draft-tokens", default_value_t = 0)]
+    draft_tokens: usize,
+
+    /// Confidence threshold for accepting a drafted token the target rejects; 0 is exact rejection sampling
+    #[arg(long = "draft-confidence", default_value_t = 0.0)]
+    draft_confidence: f64,
 }
 
 struct TokenizerDecoder<'a>(&'a Tokenizer);
@@ -113,26 +145,33 @@ impl GenDecoder for TokenizerDecoder<'_> {
 }
 
 fn main() {
-    if let Err(err) = run(Cli::parse()) {
-        eprintln!("mantle: {err}");
+    let cli = Cli::parse();
+    let result: Result<(), Box<dyn std::error::Error>> = match cli.command {
+        Commands::Run(args) => run(args),
+        Commands::Inspect(args) => inspect::run(args),
+        Commands::Quantize(args) => quantize::run(args).map_err(Into::into),
+    };
+    if let Err(err) = result {
+        if err.is::<inspect::Exit>() {
+            eprintln!("{err}");
+        } else {
+            eprintln!("mantle: {err}");
+        }
         std::process::exit(1);
     }
 }
 
-fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+fn run(cli: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
     let cache_type = match cli.cache_type.as_str() {
         "f16" => KvDtype::F16,
         "q8" => KvDtype::Q8,
         _ => KvDtype::F32,
     };
-    let instance = load_model(
-        &cli.model,
-        cli.max_context,
-        &LoadOptions {
-            build_quant_cache: true,
-            cache_type,
-        },
-    )?;
+    let load_opts = LoadOptions {
+        build_quant_cache: true,
+        cache_type,
+    };
+    let instance = load_model(&cli.model, cli.max_context, &load_opts)?;
     let arch = instance.config.arch.clone();
 
     let container = File::map(&cli.model)?;
@@ -197,10 +236,30 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         &gen_defaults.eos_token_ids,
     );
 
-    let model = ForwardModel::new(instance)?;
     let decoder = TokenizerDecoder(&tokenizer);
-    let mut generator = Generator::new(model, sampler, decoder, stop);
+    match &cli.draft_model {
+        Some(draft) => {
+            let model = load_dspark_for_target(
+                instance,
+                draft,
+                &load_opts,
+                cli.draft_tokens,
+                cli.draft_confidence,
+            )?;
+            generate(&cli, Generator::new(model, sampler, decoder, stop), &tokens)
+        }
+        None => {
+            let model = ForwardModel::new(instance)?;
+            generate(&cli, Generator::new(model, sampler, decoder, stop), &tokens)
+        }
+    }
+}
 
+fn generate<M: GenModel, D: GenDecoder>(
+    cli: &RunArgs,
+    mut generator: Generator<M, D>,
+    tokens: &[i32],
+) -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let mut stdout = std::io::stdout();
     let reasoning_enabled = !cli.reasoning_format.eq_ignore_ascii_case("none");
@@ -219,7 +278,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             let _ = stdout.flush();
         };
-        generator.run(&tokens, cli.steps, Some(&mut stream))?
+        generator.run(tokens, cli.steps, Some(&mut stream))?
     };
     if reasoning_enabled {
         for delta in splitter.flush() {
@@ -251,7 +310,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn render_prompt(
-    cli: &Cli,
+    cli: &RunArgs,
     tokenizer: &Tokenizer,
     tok_cfg: &[u8],
     hf_cfg: &[u8],

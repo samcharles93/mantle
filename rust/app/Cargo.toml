@@ -10,7 +10,7 @@ name = "mantle"
 path = "src/main.rs"
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 serde_json = "1"
 mcf = { path = "../mcf" }
 mantle-decoding = { path = "../decoding" }
