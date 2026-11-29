@@ -192,7 +192,8 @@ model below produced identical text:
 Generation TPS on 12-token samples ranged from 7.1 (MiniCPM5-2B bf16) to 97.0
 (gemma-3-270m k4); prompt TPS from 9.7 (gemma-4-E4B k4) to 186.8 (LFM2.5-350M).
 Twenty-three model files are verified text-identical. Every text architecture in the corpus now runs. Gemma 3/4 are bit-identical per layer and end to end, but their batched prefill
-falls back to token-by-token, so Gemma prompt TPS trails Go's batch path. On a quiet
+falls back to token-by-token for Gemma 4. Gemma 3 batches since 2026-11-30:
+256-token prompt 65 to 584-746 tok/s bf16, 145 to 1540 k4 (gemma-3-270m-it). On a quiet
 machine Gemma 3 decode is 59.0 gen TPS unpinned and 32.4 pinned to one core, against
 Go's 50.7 and 25.9; an earlier table showing Rust behind was taken while CUDA and
 quantize agents were compiling.

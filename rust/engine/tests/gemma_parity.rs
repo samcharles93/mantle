@@ -356,10 +356,10 @@ fn gemma4_quant_forward_matches_go() {
 }
 
 #[test]
-fn gemma_prefill_falls_back_and_matches() {
+fn gemma4_prefill_falls_back_and_matches() {
     // E4B is left out only to keep the suite's runtime down; the gate is the
     // same architecture string, exercised by E2B.
-    for name in GEMMA3.iter().copied().chain(["gemma-4-E2B-it"]) {
+    for name in ["gemma-4-E2B-it"] {
         let Some(fixture) = Fixture::load(&fixture_root().join(name)) else {
             continue;
         };
@@ -369,7 +369,7 @@ fn gemma_prefill_falls_back_and_matches() {
         let mut model = Model::new(instance).expect("build forward model");
         let logits = model.prefill(&fixture.meta.prompt).expect("prefill");
         let stats = model.prefill_stats();
-        assert!(!stats.batched, "{name}: Gemma prefill must fall back");
+        assert!(!stats.batched, "{name}: Gemma 4 prefill must fall back");
         assert!(
             stats.fallback_reason.is_some(),
             "{name}: the fallback must be reported"
@@ -384,6 +384,47 @@ fn gemma_prefill_falls_back_and_matches() {
         for (i, (a, b)) in logits.iter().zip(want).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "{name} prefill logits[{i}]");
         }
+    }
+}
+
+/// Gemma 3 prefill batches. Against Go's token-by-token logits it holds the
+/// bound `gemma_prefill.rs` measured against Mantle's own per-token path
+/// (ADR-010): quantized weights are bit-exact, BF16 differs only by the GEMM's
+/// above-16-row rounding.
+#[test]
+fn gemma3_prefill_batches_within_bound() {
+    const MAX_REL_LOGIT_DELTA: f32 = 1e-3;
+    for name in GEMMA3 {
+        let Some(fixture) = Fixture::load(&fixture_root().join(name)) else {
+            continue;
+        };
+        let Some(instance) = load_instance(name) else {
+            continue;
+        };
+        let mut model = Model::new(instance).expect("build forward model");
+        let logits = model.prefill(&fixture.meta.prompt).expect("prefill");
+        let stats = model.prefill_stats();
+        let n = fixture.meta.prompt.len();
+        if n >= 2 {
+            assert!(
+                stats.batched,
+                "{name}: Gemma 3 prefill fell back: {:?}",
+                stats.fallback_reason
+            );
+        }
+        let want = &fixture.logits[(n - 1) * fixture.meta.vocab..n * fixture.meta.vocab];
+        assert_eq!(logits.len(), want.len(), "{name}: prefill logits length");
+        let peak = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let delta = logits
+            .iter()
+            .zip(want)
+            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        let rel = delta / peak.max(f32::MIN_POSITIVE);
+        println!("{name}: {n} tokens, rel logit delta {rel:.3e}");
+        assert!(
+            rel <= MAX_REL_LOGIT_DELTA,
+            "{name}: rel logit delta {rel:.3e} over {MAX_REL_LOGIT_DELTA}"
+        );
     }
 }
 

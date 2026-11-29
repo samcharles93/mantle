@@ -107,7 +107,8 @@ is in the constant's doc comment, and greedy agreement is printed for informatio
   above 16 rows; the port matches the batched output.
 - Gemma 3/4 checkpoints with vision or audio configs load text-only without a
   flag; the Go CLI refuses without `--text-only`. Rust keeps the text path.
-- Gemma 3/4 prefill is token-by-token; Go batches Gemma 3.
+- Gemma 4 prefill is token-by-token (Go's is too). Gemma 3 batches, within
+  `gemma_prefill.rs`'s measured bound of the per-token path (k4 bit-exact).
 - CPU tiled prefill attention (`attn::prefill`) shares K/V rows across up to 4
   rows per tile and runs tiles in parallel; ring-wrapping chunks keep the per-row
   store-and-attend order.

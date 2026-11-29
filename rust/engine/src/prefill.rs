@@ -406,10 +406,9 @@ pub(crate) fn ineligible_reason(
     let cfg = &instance.config;
     let hidden = cfg.embedding_length;
     let n = tokens.len();
-    if matches!(cfg.arch.as_str(), "gemma3_text" | "gemma4") {
-        // The Gemma block path (one-centred norms, per-layer inputs, shared KV,
-        // local/global rope and BF16 activation rounding) runs exactly in the
-        // per-token forward; batching it is a separate optimisation.
+    if cfg.arch == "gemma4" {
+        // Gemma 4's block (per-layer inputs, shared KV, BF16 activation
+        // rounding) runs only in the per-token forward. Gemma 3 batches.
         return Some(format!(
             "architecture {} runs the exact token-by-token path",
             cfg.arch
