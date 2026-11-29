@@ -1,0 +1,1 @@
+../../../.claude/skills/mantle-simd-codegen-traps/SKILL.md
