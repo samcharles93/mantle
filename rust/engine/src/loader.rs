@@ -133,18 +133,17 @@ pub struct LoadOptions {
     pub build_quant_cache: bool,
     /// Keep an int8 `q8` copy in heap.
     ///
-    /// Off (the default) means the decode kernel reads the on-disk block layout
-    /// in place: the same int8 blocks, the same block scales widened by an exact
-    /// f16 to f32 conversion, folded in the same order, so results are
-    /// bit-identical and the model costs its file size instead of twice that.
-    /// `kernels::quant`'s `ondisk_f16_scales_match_the_f32_cache` pins the
-    /// equivalence of the two scale paths.
+    /// Off (the default) means the decode matvec and the batched prefill GEMM
+    /// both read the on-disk block layout in place: the same int8 blocks, the
+    /// same block scales widened by an exact f16 to f32 conversion, folded in
+    /// the same order, so results are bit-identical and the model costs its
+    /// file size instead of twice that. `kernels::quant`'s
+    /// `ondisk_f16_scales_match_the_f32_cache` and `gemm::quant`'s
+    /// `raw_q8_matches_cached_q8` pin the two scale paths. Prefill speed is the
+    /// same either way (LFM3-1.7B.q8, 256 tokens: 108.5 raw, 107.6 cached tok/s).
     ///
     /// On is for callers whose kernels index a resident int8 cache: the CUDA
-    /// backend, and anything that wants the batched prefill GEMM for `q8`. With
-    /// the copy gone, prefill on a `q8` model falls back from the int8 GEMM to
-    /// the dense GEMM, measured at 2.7x slower prompt processing on
-    /// LFM3-1.7B.q8 (110 to 40 tok/s) with identical logits.
+    /// backend uploads it to the device.
     pub cache_q8: bool,
     pub cache_type: KvDtype,
 }

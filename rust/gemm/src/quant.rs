@@ -90,6 +90,95 @@ fn valid_cache<'a>(w: &QuantMat<'a>) -> Option<QuantCacheRef<'a>> {
     w.cache.filter(|c| cache_valid(w, c))
 }
 
+/// Per-block weight scales of an element-order int8 matrix, `[rows, blocks]`.
+#[derive(Clone, Copy, Debug)]
+enum BlockScales<'a> {
+    /// The resident cache's widened scales.
+    F32(&'a [f32]),
+    /// Raw `q8` scales as stored on disk (IEEE half, little-endian).
+    F16(&'a [u16]),
+}
+
+/// An element-order int8 weight the signed micro-kernels can fold:
+/// `q` is `[rows, blocks*32]`, `scales` is `[rows, blocks]`.
+#[derive(Clone, Copy, Debug)]
+struct Int8Weights<'a> {
+    q: &'a [i8],
+    scales: BlockScales<'a>,
+}
+
+impl Int8Weights<'_> {
+    /// Row `i`'s scales as f32: borrowed for the cache, widened into `buf` for
+    /// raw `q8`. The widening is exact, so both sources fold the same values.
+    fn scale_row<'b>(&'b self, i: usize, blocks: usize, buf: &'b mut [f32]) -> &'b [f32] {
+        match self.scales {
+            BlockScales::F32(scales) => &scales[i * blocks..(i + 1) * blocks],
+            BlockScales::F16(scales) => {
+                let src = &scales[i * blocks..(i + 1) * blocks];
+                for (dst, &bits) in buf[..blocks].iter_mut().zip(src) {
+                    *dst = fp16_to_f32(bits);
+                }
+                &buf[..blocks]
+            }
+        }
+    }
+}
+
+/// A raw `q8` payload viewed in place. The Q-family layout is `rows*blocks`
+/// f16 scales, then `rows*blocks*32` int8 at `data_off`, which is the cache's
+/// element order with half-width scales, so no copy is needed. `None` unless
+/// the layout validates, every row is whole blocks, the scale region is
+/// 2-byte aligned and the host is little-endian.
+fn raw_q8<'a>(w: &QuantMat<'a>) -> Option<Int8Weights<'a>> {
+    if w.dtype != DType::Q8 || cfg!(target_endian = "big") || !w.cols.is_multiple_of(32) {
+        return None;
+    }
+    let layout = quant_layout(w.rows, w.cols, w.dtype, w.raw.len()).ok()?;
+    if layout.family != Family::Q || layout.bits != 8 || layout.blocks_per_row * 32 != w.cols {
+        return None;
+    }
+    let data = w
+        .raw
+        .get(layout.data_off..layout.data_off.checked_add(layout.data_bytes)?)?;
+    let scale_bytes = w.raw.get(
+        layout.scale_off
+            ..layout
+                .scale_off
+                .checked_add(layout.scale_count.checked_mul(2)?)?,
+    )?;
+    if data.len() < w.rows * w.cols
+        || scale_bytes.len() < w.rows * layout.blocks_per_row * 2
+        || !(scale_bytes.as_ptr() as usize).is_multiple_of(2)
+    {
+        return None;
+    }
+    // SAFETY: every byte is a valid i8; the u16 view is whole elements, the
+    // pointer was checked for 2-byte alignment, the host is little-endian (so
+    // the native value is the on-disk value), and both views borrow `w.raw`
+    // immutably for its lifetime.
+    let (q, scales) = unsafe {
+        (
+            std::slice::from_raw_parts(data.as_ptr().cast::<i8>(), data.len()),
+            std::slice::from_raw_parts(scale_bytes.as_ptr().cast::<u16>(), scale_bytes.len() / 2),
+        )
+    };
+    Some(Int8Weights {
+        q,
+        scales: BlockScales::F16(scales),
+    })
+}
+
+/// The element-order int8 source of `w`: the resident cache when it is
+/// valid, otherwise a raw `q8` payload read from the mapping.
+fn int8_weights<'a>(w: &QuantMat<'a>) -> Option<Int8Weights<'a>> {
+    valid_cache(w)
+        .map(|cache| Int8Weights {
+            q: cache.q,
+            scales: BlockScales::F32(cache.scales),
+        })
+        .or_else(|| raw_q8(w))
+}
+
 /// An int8 cache rebuilt from a raw payload, mirroring `BuildQuantCache` for
 /// the signed q*/k*/gq* families. UQ codebook payloads have no int8 cache and
 /// are rejected, exactly as `canBatchQuant` rejects them.
@@ -334,7 +423,7 @@ pub fn can_batch_quant(w: &QuantMat<'_>) -> bool {
         return false;
     }
     let blocks_per_row = w.cols / 32;
-    if valid_cache(w).is_some() {
+    if int8_weights(w).is_some() {
         return blocks_per_row <= MAX_BLOCKS_PER_ROW;
     }
     is_packed4_dtype(w.dtype) && blocks_per_row <= MAX_BLOCKS_PER_ROW
@@ -362,7 +451,7 @@ struct Needs {
 
 impl Needs {
     fn for_weight(w: &QuantMat<'_>) -> Self {
-        if valid_cache(w).is_some() {
+        if int8_weights(w).is_some() {
             return Self {
                 normal: true,
                 ..Self::default()
@@ -1001,7 +1090,7 @@ fn matmat_quant_impl(dst: &mut [f32], w: &QuantMat<'_>, x: &[f32], n: usize, ser
     // The repacked kernels consume whole 8-row groups, so a parallel split
     // must not straddle one. Every chunk start is therefore a multiple of 8;
     // the final chunk also owns any R % 8 tail.
-    let per = if valid_cache(w).is_none() && valid_packed4x8(w).is_some() {
+    let per = if int8_weights(w).is_none() && valid_packed4x8(w).is_some() {
         let groups = (w.rows / 8).max(1);
         let chunks = threads.min(groups);
         (groups.div_ceil(chunks) * 8).max(8)
@@ -1041,8 +1130,8 @@ fn matmat_quant_range(
     i1: usize,
 ) {
     let blocks = w.cols / 32;
-    if let Some(cache) = valid_cache(w) {
-        cached_range(dst, ld, &t.rows, cache, n, blocks, i0, i1);
+    if let Some(weights) = int8_weights(w) {
+        cached_range(dst, ld, &t.rows, weights, n, blocks, i0, i1);
         return;
     }
     let layout = match quant_layout(w.rows, w.cols, w.dtype, w.raw.len()) {
@@ -1082,15 +1171,17 @@ fn cached_range(
     dst: &mut [f32],
     ld: usize,
     rows: &QuantRows,
-    cache: QuantCacheRef<'_>,
+    weights: Int8Weights<'_>,
     n: usize,
     blocks: usize,
     i0: usize,
     i1: usize,
 ) {
     let row_len = blocks * BLOCK;
-    let w_row = |i: usize| &cache.q[i * row_len..(i + 1) * row_len];
-    let s_row = |i: usize| &cache.scales[i * blocks..(i + 1) * blocks];
+    let w_row = |i: usize| &weights.q[i * row_len..(i + 1) * row_len];
+    // Scratch for widened f16 scales; unused when the cache supplies f32.
+    let mut sbuf0 = vec![0.0f32; blocks];
+    let mut sbuf1 = vec![0.0f32; blocks];
     let grouped = n / 4 * 4;
 
     if grouped > 0 {
@@ -1099,9 +1190,9 @@ fn cached_range(
         while i + 1 < i1 {
             pair_accumulate(
                 w_row(i),
-                s_row(i),
+                weights.scale_row(i, blocks, &mut sbuf0),
                 w_row(i + 1),
-                s_row(i + 1),
+                weights.scale_row(i + 1, blocks, &mut sbuf1),
                 &rows.q8,
                 &rows.scales,
                 grouped,
@@ -1120,7 +1211,7 @@ fn cached_range(
                 ld,
                 rows,
                 w_row(i),
-                s_row(i),
+                weights.scale_row(i, blocks, &mut sbuf0),
                 0..grouped,
                 blocks,
                 i - i0,
@@ -1139,7 +1230,8 @@ fn cached_range(
                 let mut out = [[0.0f32; 8]; 3];
                 while i + 8 <= i1 {
                     for j in 0..8 {
-                        for (b, &v) in s_row(i + j).iter().enumerate() {
+                        let s_row = weights.scale_row(i + j, blocks, &mut sbuf0);
+                        for (b, &v) in s_row.iter().enumerate() {
                             ws8[b * 8 + j] = v;
                         }
                     }
@@ -1188,7 +1280,7 @@ fn cached_range(
                 ld,
                 rows,
                 w_row(i),
-                s_row(i),
+                weights.scale_row(i, blocks, &mut sbuf0),
                 grouped..n,
                 blocks,
                 i - i0,
@@ -2604,6 +2696,55 @@ mod avx2 {
 mod tests {
     use super::*;
 
+    /// Raw `q8` read from the payload must fold exactly what the resident
+    /// int8 cache folds: same int8, scales widened exactly, same order. Row
+    /// counts hit the pair, eight-row and single-row arms; `n` covers whole
+    /// groups of four plus every tail length; both serial and all-core.
+    #[test]
+    fn raw_q8_matches_cached_q8() {
+        let cols = 512usize;
+        for rows in [37usize, 300] {
+            let src: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as f32 / 8e6 - 1.0)
+                .collect();
+            let raw = mcf::encode_q_tensor(&src, rows, cols, 8).expect("encode q8");
+            let raw_w = QuantMat {
+                rows,
+                cols,
+                dtype: DType::Q8,
+                raw: &raw,
+                cache: None,
+                packed4x8: None,
+            };
+            assert!(can_batch_quant(&raw_w) || !cpu::features().avx2);
+            if !cpu::features().avx2 {
+                return;
+            }
+            let built = build_quant_cache(&raw_w).expect("build cache");
+            let cached_w = QuantMat {
+                cache: Some(QuantCacheRef {
+                    q: &built.q,
+                    scales: &built.scales,
+                    blocks_per_row: built.blocks_per_row,
+                }),
+                ..raw_w
+            };
+            for n in 1..=9usize {
+                let x: Vec<f32> = (0..n * cols)
+                    .map(|i| ((i * 7919) % 2003) as f32 / 1001.0 - 1.0)
+                    .collect();
+                let mut want = vec![0.0f32; n * rows];
+                let mut got = vec![0.0f32; n * rows];
+                matmat_quant_serial(&mut want, &cached_w, &x, n);
+                matmat_quant_serial(&mut got, &raw_w, &x, n);
+                let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&want), "serial rows={rows} n={n}");
+                matmat_quant(&mut got, &raw_w, &x, n);
+                assert_eq!(bits(&got), bits(&want), "parallel rows={rows} n={n}");
+            }
+        }
+    }
+
     /// Two matrices over one activation, above `MIN_WORK`, with row counts that
     /// do not divide the chunk size evenly: the grouped dispatch must reproduce
     /// the separate calls bit for bit.
@@ -2801,10 +2942,9 @@ mod tests {
         for wrows in [1usize, 2, 7, 8, 9, 13, 16, 19] {
             let q = pattern_i8(wrows * row_len, 3 + wrows as i32);
             let ws: Vec<f32> = (0..wrows * blocks).map(|i| scale(i * 7)).collect();
-            let cache = QuantCacheRef {
+            let cache = Int8Weights {
                 q: &q,
-                scales: &ws,
-                blocks_per_row: blocks,
+                scales: BlockScales::F32(&ws),
             };
             for n in 1..=9usize {
                 let mut xq = pattern_i8(n * row_len, 11 + n as i32);
