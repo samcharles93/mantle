@@ -736,8 +736,19 @@ fn lm_head_multiplier(cfg: &HFConfig) -> f64 {
 /// other family is rejected rather than loaded with guessed names.
 fn ensure_supported_arch(spec: &ArchSpec) -> Result<(), LoadError> {
     match spec.name.as_str() {
-        "llama" | "qwen3" | "mistral" | "smollm3" | "lfm2" | "lfm3" | "gemma3_text" | "gemma4"
-        | "qwen3_5" | "granite" | "granitemoehybrid" | "falcon_h1" => Ok(()),
+        "llama"
+        | "qwen3"
+        | "mistral"
+        | "smollm3"
+        | "lfm2"
+        | "lfm3"
+        | "gemma3_text"
+        | "gemma4"
+        | "qwen3_5"
+        | "granite"
+        | "granitemoehybrid"
+        | "falcon_h1"
+        | "nemotron_labs_sigma" => Ok(()),
         other => Err(LoadError::Unsupported(format!(
             "architecture {other} is outside the implemented text slice"
         ))),

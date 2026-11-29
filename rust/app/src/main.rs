@@ -12,6 +12,10 @@ use clap::{Args, Parser, Subcommand};
 use mantle_decoding::gen_config::{build_stop_tokens, parse_hf_generation_defaults};
 use mantle_decoding::reasoning::Splitter;
 use mantle_decoding::sampler::{Sampler, SamplerConfig};
+use mantle_engine::diffusion::{
+    GammaBounds, LastStep, SampleConfig, Sampler as DiffSampler, Sigma, SpecConfig,
+    SplitMix64Noise, TimeSchedule,
+};
 use mantle_engine::dspark::load_dspark_for_target;
 use mantle_engine::forward::Model as ForwardModel;
 use mantle_engine::generate::{Decoder as GenDecoder, Generator, Model as GenModel};
@@ -63,8 +67,49 @@ struct RunArgs {
     system: Option<String>,
 
     /// Maximum tokens to generate; -1 means until a stop token
-    #[arg(short = 'n', long = "steps", default_value_t = 128)]
-    steps: i64,
+    #[arg(short = 'n', long = "max-tokens", default_value_t = 128)]
+    max_tokens: i64,
+
+    /// Decoder: ar, diffusion or spec (default: diffusion for a diffusion
+    /// checkpoint, ar otherwise)
+    #[arg(long = "mode", default_value = "auto", value_parser = ["auto", "ar", "diffusion", "spec"])]
+    mode: String,
+
+    /// Denoising steps per block; NFE per block is steps + 1, doubled with CFG
+    #[arg(long = "steps")]
+    diffusion_steps: Option<usize>,
+
+    /// Tokens decoded per block (also the speculative draft width)
+    #[arg(long = "block-length")]
+    block_length: Option<usize>,
+
+    /// Diffusion transition: ddpm, ddim or fresh_x0
+    #[arg(long = "sampler", value_parser = ["ddpm", "ddim", "fresh_x0"])]
+    sampler: Option<String>,
+
+    /// Gamma grid: log_snr or edm_sigma
+    #[arg(long = "time-schedule", value_parser = ["log_snr", "edm_sigma"])]
+    time_schedule: Option<String>,
+
+    /// Classifier-free guidance weight; 1 disables the second pass
+    #[arg(long = "cfg")]
+    cfg: Option<f64>,
+
+    /// Score temperature: divides epsilon; 1 is off
+    #[arg(long = "score-temp")]
+    score_temp: Option<f64>,
+
+    /// Final readout: argmax or softmax
+    #[arg(long = "last-step", value_parser = ["argmax", "softmax"])]
+    last_step: Option<String>,
+
+    /// Gamma endpoints: checkpoint (the stored values) or legacy (-3, 6)
+    #[arg(long = "gamma-bounds", value_parser = ["checkpoint", "legacy"])]
+    gamma_bounds: Option<String>,
+
+    /// Stop when the decoded text contains this string (repeatable)
+    #[arg(long = "stop-string")]
+    stop_string: Vec<String>,
 
     /// Sampling temperature; 0 is greedy
     #[arg(long = "temp", alias = "temperature")]
@@ -194,11 +239,13 @@ fn run(cli: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| container.read_section(s))
         .transpose()?
         .unwrap_or_default();
+    let hf_cfg: serde_json::Value = serde_json::from_slice(&hf_cfg).unwrap_or_default();
 
     let prompt_text = if cli.no_template {
         cli.prompt.clone()
     } else {
-        render_prompt(&cli, &tokenizer, &tok_cfg, &hf_cfg, &arch)?
+        let hf_cfg_bytes = serde_json::to_vec(&hf_cfg).unwrap_or_default();
+        render_prompt(&cli, &tokenizer, &tok_cfg, &hf_cfg_bytes, &arch)?
     };
 
     let token_ids: Vec<u32> = tokenizer.encode(&prompt_text)?;
@@ -236,6 +283,25 @@ fn run(cli: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
         tokenizer.eos_id().map(|id| id as i32).unwrap_or(-1),
         &gen_defaults.eos_token_ids,
     );
+
+    // A continuous-diffusion checkpoint runs its own sampler; every other
+    // architecture (and `--mode ar`) keeps the token loop.
+    let mode = parse_mode(&cli.mode)?;
+    let sigma_model = hf_cfg
+        .get("model_type")
+        .and_then(|value| value.as_str())
+        .is_some_and(is_sigma);
+    let mode = match mode {
+        None if sigma_model => Mode::Diffusion,
+        None => Mode::Ar,
+        Some(mode) => mode,
+    };
+    if mode != Mode::Ar {
+        if !sigma_model {
+            return Err("--mode diffusion and --mode spec need a nemotron_labs_sigma model".into());
+        }
+        return diffusion_run(&cli, &tokenizer, &tokens, mode);
+    }
 
     let decoder = TokenizerDecoder(&tokenizer);
     match &cli.draft_model {
@@ -279,7 +345,7 @@ fn generate<M: GenModel, D: GenDecoder>(
             }
             let _ = stdout.flush();
         };
-        generator.run(tokens, cli.steps, Some(&mut stream))?
+        generator.run(tokens, cli.max_tokens, Some(&mut stream))?
     };
     if reasoning_enabled {
         for delta in splitter.flush() {
@@ -364,4 +430,197 @@ fn render_prompt(
         Ok(r) if r.matched => Ok(r.output),
         _ => Ok(cli.prompt.clone()),
     }
+}
+
+/// Which decoder `mantle run` drives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// The dense autoregressive token loop. On a diffusion checkpoint this is
+    /// the `ar_head` readout.
+    Ar,
+    /// Block-diffusion sampling: DDIM, DDPM or the native `fresh_x0`.
+    Diffusion,
+    /// Self-speculative decoding: the diffusion head drafts, the AR head
+    /// verifies.
+    Spec,
+}
+
+fn parse_mode(text: &str) -> Result<Option<Mode>, Box<dyn std::error::Error>> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(None),
+        "ar" => Ok(Some(Mode::Ar)),
+        "diffusion" => Ok(Some(Mode::Diffusion)),
+        "spec" => Ok(Some(Mode::Spec)),
+        other => Err(format!("mode must be auto, ar, diffusion or spec, not {other}").into()),
+    }
+}
+
+fn is_sigma(model_type: &str) -> bool {
+    model_type
+        .trim()
+        .to_ascii_lowercase()
+        .contains("nemotron_labs_sigma")
+}
+
+/// The block sampler and the speculative decoder.
+///
+/// Flags override the checkpoint's own defaults; anything left unset follows the
+/// native contract of a `phased_dmd` checkpoint (2 NFE, 32-token blocks,
+/// `fresh_x0`, no CFG, no score temperature, `log_snr`) or the reference
+/// defaults for the base and instruct models.
+fn diffusion_run(
+    cli: &RunArgs,
+    tokenizer: &Tokenizer,
+    prompt_tokens: &[i32],
+    mode: Mode,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut sigma = Sigma::load(&cli.model, cli.max_context)?;
+    let native = sigma.config.native_family == "phased_dmd";
+    let steps = cli.diffusion_steps.unwrap_or(if native {
+        sigma.config.native_nfe.saturating_sub(1).max(1)
+    } else {
+        32
+    });
+    let block_length = cli.block_length.unwrap_or(if native {
+        sigma.config.block_size.max(2)
+    } else {
+        64
+    });
+    let sampler = match cli.sampler.as_deref() {
+        None if native => DiffSampler::FreshX0,
+        None => DiffSampler::Ddpm,
+        Some(text) => DiffSampler::parse(text).ok_or("sampler must be ddpm, ddim or fresh_x0")?,
+    };
+    let time_schedule = match cli.time_schedule.as_deref() {
+        None if native => TimeSchedule::LogSnr,
+        None => TimeSchedule::EdmSigma,
+        Some(text) => {
+            TimeSchedule::parse(text).ok_or("time-schedule must be log_snr or edm_sigma")?
+        }
+    };
+    let last_step = match cli.last_step.as_deref() {
+        None => LastStep::Argmax,
+        Some(text) => LastStep::parse(text).ok_or("last-step must be argmax or softmax")?,
+    };
+    let gamma_bounds = match cli.gamma_bounds.as_deref() {
+        None => GammaBounds::Checkpoint,
+        Some(text) => {
+            GammaBounds::parse(text).ok_or("gamma-bounds must be checkpoint or legacy")?
+        }
+    };
+    let score_temp = cli.score_temp.unwrap_or(if native { 1.0 } else { 0.75 });
+    let cfg = cli.cfg.unwrap_or(1.0);
+    let bounds = match gamma_bounds {
+        GammaBounds::Checkpoint => sigma.gamma_bounds,
+        GammaBounds::Legacy => [-3.0, 6.0],
+    };
+
+    let mut noise = SplitMix64Noise::new(cli.seed as u64);
+    let mut stdout = std::io::stdout();
+    let mut text = String::new();
+    let mut stopped = false;
+    let stops = cli.stop_string.clone();
+    let mut stream = |block: &[i32]| {
+        let ids: Vec<u32> = block.iter().map(|&id| id as u32).collect();
+        if let Ok(piece) = tokenizer.decode(&ids) {
+            text.push_str(&piece);
+            print!("{piece}");
+            let _ = stdout.flush();
+        }
+        if stops.iter().any(|needle| text.contains(needle)) {
+            stopped = true;
+            return false;
+        }
+        true
+    };
+    let started = Instant::now();
+    let max_new = cli.max_tokens.max(0) as usize;
+    match mode {
+        Mode::Diffusion => {
+            let config = SampleConfig {
+                steps,
+                block_length,
+                sampler,
+                time_schedule,
+                cfg,
+                score_temp,
+                last_step,
+                gamma_bounds,
+                time_rho: 7.0,
+            };
+            println!(
+                "mode=diffusion sampler={} schedule={} steps={} block={} cfg={cfg} \
+                 score-temp={score_temp} gamma-bounds={:?} ({:.6}, {:.6})",
+                sampler.name(),
+                time_schedule.name(),
+                steps,
+                block_length,
+                gamma_bounds,
+                bounds[0],
+                bounds[1]
+            );
+            let (tokens, stats) =
+                sigma.generate(prompt_tokens, max_new, &config, &mut noise, &mut stream)?;
+            let elapsed = started.elapsed().as_secs_f64();
+            println!();
+            println!(
+                "stats: {} tokens in {:.2}s ({:.2} gen TPS), {} blocks, {} NFE ({:.1} per block), \
+                 denoise {:.2}s, commit {:.2}s{}",
+                tokens.len(),
+                elapsed,
+                tokens.len() as f64 / elapsed.max(1e-9),
+                stats.blocks,
+                stats.nfe,
+                stats.nfe as f64 / stats.blocks.max(1) as f64,
+                stats.denoise.as_secs_f64(),
+                stats.commit.as_secs_f64(),
+                if stopped {
+                    ", stopped on a stop string"
+                } else {
+                    ""
+                }
+            );
+        }
+        Mode::Spec => {
+            let config = SpecConfig {
+                draft_width: block_length,
+                diffusion_calls: steps,
+                gamma_bounds,
+            };
+            println!(
+                "mode=spec draft-width={} diffusion-calls={} gamma-bounds={:?} \
+                 ({:.6}, {:.6})",
+                block_length, steps, gamma_bounds, bounds[0], bounds[1]
+            );
+            let (tokens, stats) = sigma.generate_speculative(
+                prompt_tokens,
+                max_new,
+                &config,
+                &mut noise,
+                &mut stream,
+            )?;
+            let elapsed = started.elapsed().as_secs_f64();
+            println!();
+            println!(
+                "stats: {} tokens in {:.2}s ({:.2} gen TPS), {} rounds, {} draft tokens accepted \
+                 (AL {:.2}), {} NFE, draft {:.2}s, verify {:.2}s{}",
+                tokens.len(),
+                elapsed,
+                tokens.len() as f64 / elapsed.max(1e-9),
+                stats.rounds,
+                stats.accepted,
+                stats.mean_accepted_length,
+                stats.nfe,
+                stats.draft.as_secs_f64(),
+                stats.verify.as_secs_f64(),
+                if stopped {
+                    ", stopped on a stop string"
+                } else {
+                    ""
+                }
+            );
+        }
+        Mode::Ar => unreachable!("ar mode runs the token loop"),
+    }
+    Ok(())
 }

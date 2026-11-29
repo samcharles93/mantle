@@ -1,0 +1,1782 @@
+//! Continuous diffusion decoding for `nemotron_labs_sigma`.
+//!
+//! The denoiser is the dense backbone applied to a block of continuous rows,
+//! plus a diffusion head and a noise-dependent prior term in the clean-embedding
+//! space. This module owns the numeric contract from
+//! `research/looped-and-diffusion.md` 5.8:
+//!
+//! - activations stay f32 (`Input::Rows` through the batched chunk path, bf16
+//!   weights widened to f32 with f32 accumulation, no activation rounding);
+//! - the sampling state `z`, the gamma grid and every sampler update are f64;
+//! - `E`, `gamma_bounds.endpoint_values` and `noise_schedule.increment_values`
+//!   are read as the f32 files they are and never quantised;
+//! - the output prior and the `softmax(logits) @ E` reduction run in f32 with
+//!   f64 accumulators, using exact `exp`.
+//!
+//! The reference implementation is `modeling_nemotron_labs_sigma.py`
+//! (`_denoise_block` for one NFE, `generate` for the sampler). Parity is against
+//! that code, not against Go: see ADR-011.
+
+use std::path::Path;
+
+use crate::forward::{ForwardError, Model as ForwardModel, Scratch};
+use crate::loader::{LoadError, LoadOptions, load_mat, load_model_with_config};
+use crate::model::ModelFile;
+use crate::prefill::{block_bidirectional, block_without_prefix, project_rows};
+use crate::runtime::Weight;
+use mantle_model::load_hf_config_bytes;
+use mcf::SectionType;
+use serde::Deserialize;
+
+/// `_gamma_embed` width: 32 sines and 32 cosines.
+pub const GAMMA_EMBED: usize = 64;
+
+/// The diffusion keys a `nemotron_labs_sigma` config carries in section 0x0100.
+/// Missing keys take the reference's defaults.
+#[derive(Clone, Debug, Deserialize)]
+pub struct SigmaConfig {
+    #[serde(default = "default_embed_dim")]
+    pub embed_dim: usize,
+    #[serde(default = "default_block_size")]
+    pub block_size: usize,
+    #[serde(default = "yes")]
+    pub replaid_selfcond: bool,
+    #[serde(default = "yes")]
+    pub replaid_clean_ar_embedding: bool,
+    #[serde(default)]
+    pub replaid_disable_output_prior: bool,
+    #[serde(default)]
+    pub replaid_disable_time_conditioning: bool,
+    #[serde(default)]
+    pub include_ar_head: bool,
+    #[serde(default)]
+    pub native_family: String,
+    #[serde(default)]
+    pub native_nfe: usize,
+    #[serde(default = "legacy")]
+    pub schedule_parameterization: String,
+    #[serde(default)]
+    pub schedule_degree: usize,
+}
+
+fn default_embed_dim() -> usize {
+    16
+}
+
+fn default_block_size() -> usize {
+    32
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn legacy() -> String {
+    "legacy".to_string()
+}
+
+impl Default for SigmaConfig {
+    fn default() -> Self {
+        Self {
+            embed_dim: default_embed_dim(),
+            block_size: default_block_size(),
+            replaid_selfcond: true,
+            replaid_clean_ar_embedding: true,
+            replaid_disable_output_prior: false,
+            replaid_disable_time_conditioning: false,
+            include_ar_head: false,
+            native_family: String::new(),
+            native_nfe: 0,
+            schedule_parameterization: legacy(),
+            schedule_degree: 0,
+        }
+    }
+}
+
+impl SigmaConfig {
+    /// Parse the diffusion keys out of the raw HF config section. Unknown keys
+    /// are ignored, as `serde_json` does for the dense config too.
+    pub fn from_json(raw: &[u8]) -> Result<Self, LoadError> {
+        load_hf_config_bytes(raw)?;
+        let mut cfg: Self = serde_json::from_slice(raw)
+            .map_err(|err| LoadError::Unsupported(format!("nemotron_labs_sigma config: {err}")))?;
+        if cfg.embed_dim == 0 {
+            cfg.embed_dim = default_embed_dim();
+        }
+        if cfg.block_size == 0 {
+            cfg.block_size = default_block_size();
+        }
+        Ok(cfg)
+    }
+}
+
+/// One denoiser evaluation, in the order the reference computes it.
+#[derive(Clone, Debug, Default)]
+pub struct Denoise {
+    /// Conditional logits, `[rows, vocab]` f32. The discrete readout uses
+    /// these: guidance never touches them.
+    pub logits: Vec<f32>,
+    /// `softmax(conditional logits) @ E`, `[rows, embed_dim]` f64.
+    pub x_cond: Vec<f64>,
+    /// The guided estimate, `x_cond` when the guidance scale is 1.
+    pub x_guided: Vec<f64>,
+    /// Denoiser calls this evaluation cost: 1, or 2 with guidance.
+    pub nfe: u32,
+    /// The projected input rows of the conditional branch, `[rows, hidden]`,
+    /// filled only when [`Sigma::capture`] is on.
+    pub h: Vec<f32>,
+    /// The conditional encoder output before the head, `[rows, hidden]`, filled
+    /// only when [`Sigma::capture`] is on.
+    pub hidden: Vec<f32>,
+}
+
+/// A loaded Sigma model: the dense backbone plus the diffusion tensors.
+pub struct Sigma {
+    pub model: ForwardModel,
+    pub config: SigmaConfig,
+    /// `diffusion_head.weight`, `[vocab, hidden]`.
+    head: Weight,
+    /// `replaid_input_linear.weight`, `[hidden, embed_dim]`.
+    input_linear: Weight,
+    /// `replaid_selfcond_linear.weight`, `[hidden, embed_dim]`.
+    selfcond_linear: Option<Weight>,
+    /// `replaid_gamma_linear.weight`, `[hidden, 64]`.
+    gamma_linear: Weight,
+    /// The clean-embedding table, `[vocab, embed_dim]` row-major, rows
+    /// re-normalised as `m / (|m| + 1e-8)`.
+    e: Vec<f32>,
+    /// `gamma_0`, `gamma_1` from the checkpoint (clean, noisy).
+    pub gamma_bounds: [f64; 2],
+    vocab: usize,
+    hidden: usize,
+    /// Keep the projected input rows and the encoder output on every call, for
+    /// the reference-comparison test. Off in sampling.
+    pub capture: bool,
+}
+
+impl Sigma {
+    /// Load a `nemotron_labs_sigma` container.
+    pub fn load(path: impl AsRef<Path>, max_context: usize) -> Result<Self, LoadError> {
+        let path = path.as_ref();
+        let model = ModelFile::map(path)?;
+        let container = mcf::File::map(path)?;
+        let section = container
+            .section(SectionType::HF_CONFIG_JSON)
+            .ok_or_else(|| LoadError::Unsupported(format!("{}: no HF config", path.display())))?;
+        let config_json = container.section_data(section)?;
+        let config = SigmaConfig::from_json(config_json)?;
+        let instance = load_model_with_config(
+            &model,
+            config_json,
+            max_context,
+            &LoadOptions {
+                build_quant_cache: false,
+                cache_q8: false,
+                cache_type: crate::kv::KvDtype::F32,
+            },
+        )?;
+        if instance.config.arch != "nemotron_labs_sigma" {
+            return Err(LoadError::Unsupported(format!(
+                "{} is {}, not nemotron_labs_sigma",
+                path.display(),
+                instance.config.arch
+            )));
+        }
+        let hidden = instance.config.embedding_length;
+        let vocab = instance.config.vocab_size;
+        let embed_dim = config.embed_dim;
+
+        let opts = LoadOptions::default();
+        let head = load_mat(&model, "diffusion_head.weight", false, &opts)?;
+        if head.rows() != vocab || head.cols() != hidden {
+            return Err(LoadError::Shape {
+                name: "diffusion_head.weight".to_string(),
+                message: format!(
+                    "[{},{}] is not [{vocab},{hidden}]",
+                    head.rows(),
+                    head.cols()
+                ),
+            });
+        }
+        let input_linear = load_mat(&model, "replaid_input_linear.weight", false, &opts)?;
+        let gamma_linear = load_mat(&model, "replaid_gamma_linear.weight", false, &opts)?;
+        if input_linear.rows() != hidden || input_linear.cols() != embed_dim {
+            return Err(LoadError::Shape {
+                name: "replaid_input_linear.weight".to_string(),
+                message: format!(
+                    "[{},{}] is not [{hidden},{embed_dim}]",
+                    input_linear.rows(),
+                    input_linear.cols()
+                ),
+            });
+        }
+        if gamma_linear.rows() != hidden || gamma_linear.cols() != GAMMA_EMBED {
+            return Err(LoadError::Shape {
+                name: "replaid_gamma_linear.weight".to_string(),
+                message: format!(
+                    "[{},{}] is not [{hidden},{GAMMA_EMBED}]",
+                    gamma_linear.rows(),
+                    gamma_linear.cols()
+                ),
+            });
+        }
+        let selfcond_linear = if config.replaid_selfcond {
+            let weight = load_mat(&model, "replaid_selfcond_linear.weight", false, &opts)?;
+            if weight.rows() != hidden || weight.cols() != embed_dim {
+                return Err(LoadError::Shape {
+                    name: "replaid_selfcond_linear.weight".to_string(),
+                    message: format!(
+                        "[{},{}] is not [{hidden},{embed_dim}]",
+                        weight.rows(),
+                        weight.cols()
+                    ),
+                });
+            }
+            Some(weight)
+        } else {
+            None
+        };
+
+        let e = normalise_embedding_table(
+            &model.read_f32("replaid_embedding_matrix.matrix")?,
+            vocab,
+            embed_dim,
+        )?;
+        let bounds = model.read_f32("gamma_bounds.endpoint_values")?;
+        if bounds.len() != 2 {
+            return Err(LoadError::Shape {
+                name: "gamma_bounds.endpoint_values".to_string(),
+                message: format!("{} values, expected 2", bounds.len()),
+            });
+        }
+        let gamma_bounds = [f64::from(bounds[0]), f64::from(bounds[1])];
+
+        let model =
+            ForwardModel::new(instance).map_err(|err| LoadError::Unsupported(err.to_string()))?;
+        Ok(Self {
+            model,
+            config,
+            head,
+            input_linear,
+            selfcond_linear,
+            gamma_linear,
+            e,
+            gamma_bounds,
+            vocab,
+            hidden,
+            capture: false,
+        })
+    }
+
+    pub fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    pub fn embed_dim(&self) -> usize {
+        self.config.embed_dim
+    }
+
+    /// The clean-embedding table, `[vocab, embed_dim]`.
+    pub fn embedding_table(&self) -> &[f32] {
+        &self.e
+    }
+
+    /// Bidirectional block of continuous rows over the committed prefix.
+    pub fn block_cond(&mut self, rows: &[f32]) -> Result<Vec<f32>, ForwardError> {
+        block_bidirectional(&mut self.model, rows)
+    }
+
+    /// The same block with no prefix at all: the unconditional CFG branch.
+    pub fn block_isolated(&mut self, rows: &[f32]) -> Result<Vec<f32>, ForwardError> {
+        block_without_prefix(&mut self.model, rows)
+    }
+
+    /// One denoiser evaluation of a block, the reference's `_denoise_block`.
+    ///
+    /// `z` is the noise state `[rows, embed_dim]` in f64, `gamma` the negative
+    /// log-SNR at this step, `x_sc` the previous conditional mean for
+    /// self-conditioning, and `guidance` the CFG scale (1 means one pass).
+    pub fn denoise(
+        &mut self,
+        z: &[f64],
+        rows: usize,
+        gamma: f64,
+        x_sc: Option<&[f64]>,
+        guidance: f64,
+    ) -> Result<Denoise, ForwardError> {
+        let ed = self.config.embed_dim;
+        let hidden = self.hidden;
+        if rows == 0 || z.len() != rows * ed {
+            return Err(shape_error(format!(
+                "noise state of {} values is not {rows} rows of {ed}",
+                z.len()
+            )));
+        }
+        if let Some(x_sc) = x_sc
+            && x_sc.len() != rows * ed
+        {
+            return Err(shape_error(format!(
+                "self-conditioning of {} values is not {rows} rows of {ed}",
+                x_sc.len()
+            )));
+        }
+
+        // VP identities, all in f64.
+        let alpha_sq = sigmoid(-gamma);
+        let sigma_sq = sigmoid(gamma);
+        let alpha = alpha_sq.sqrt();
+        let z_var = alpha_sq / ed as f64 + sigma_sq;
+
+        // x_in = z / sqrt(z_var), in f32 from here on.
+        let mut x_in = vec![0.0f32; rows * ed];
+        let inv = 1.0 / z_var.sqrt();
+        for (dst, &src) in x_in.iter_mut().zip(z) {
+            *dst = (src * inv) as f32;
+        }
+
+        let mut h = vec![0.0f32; rows * hidden];
+        project(
+            &mut self.model.scratch,
+            &mut h,
+            &self.input_linear,
+            &x_in,
+            rows,
+        )?;
+        let mut h_uncond = h.clone();
+        if let Some(x_sc) = x_sc
+            && let Some(weight) = &self.selfcond_linear
+        {
+            // The reference scales the estimate by sqrt(embed_dim) before the
+            // projection, in f32.
+            let scale = (ed as f64).sqrt();
+            let mut scaled = vec![0.0f32; rows * ed];
+            for (dst, &src) in scaled.iter_mut().zip(x_sc) {
+                *dst = (src * scale) as f32;
+            }
+            let mut add = vec![0.0f32; rows * hidden];
+            project(&mut self.model.scratch, &mut add, weight, &scaled, rows)?;
+            for (value, extra) in h.iter_mut().zip(&add) {
+                *value += *extra;
+            }
+        }
+        if !self.config.replaid_disable_time_conditioning {
+            let embed = gamma_embed(gamma);
+            let time_rows = vec![embed; rows].concat();
+            let mut add = vec![0.0f32; rows * hidden];
+            project(
+                &mut self.model.scratch,
+                &mut add,
+                &self.gamma_linear,
+                &time_rows,
+                rows,
+            )?;
+            for (value, extra) in h.iter_mut().zip(&add) {
+                *value += *extra;
+            }
+            for (value, extra) in h_uncond.iter_mut().zip(&add) {
+                *value += *extra;
+            }
+        }
+
+        let mut out = Denoise::default();
+        if self.capture {
+            out.h = h.clone();
+        }
+        self.evaluate_block(&h, rows, z, alpha, sigma_sq, &mut out)?;
+        out.nfe = 1;
+        if guidance != 1.0 {
+            let mut uncond = Denoise::default();
+            let hidden_u = block_without_prefix(&mut self.model, &h_uncond)?;
+            self.finish_block(&hidden_u, rows, z, alpha, sigma_sq, &mut uncond)?;
+            out.nfe = 2;
+            out.x_guided = uncond
+                .x_cond
+                .iter()
+                .zip(&out.x_cond)
+                .map(|(u, c)| u + guidance * (c - u))
+                .collect();
+        } else {
+            out.x_guided = out.x_cond.clone();
+        }
+        Ok(out)
+    }
+
+    /// Conditional branch: the block with the clean prefix, head, prior and
+    /// embedding reduction.
+    fn evaluate_block(
+        &mut self,
+        h: &[f32],
+        rows: usize,
+        z: &[f64],
+        alpha: f64,
+        sigma_sq: f64,
+        out: &mut Denoise,
+    ) -> Result<(), ForwardError> {
+        let hidden = block_bidirectional(&mut self.model, h)?;
+        self.finish_block(&hidden, rows, z, alpha, sigma_sq, out)
+    }
+
+    /// Head and prior on block rows, then `softmax @ E`.
+    fn finish_block(
+        &mut self,
+        hidden_rows: &[f32],
+        rows: usize,
+        z: &[f64],
+        alpha: f64,
+        sigma_sq: f64,
+        out: &mut Denoise,
+    ) -> Result<(), ForwardError> {
+        let width = self.hidden;
+        let vocab = self.vocab;
+        let ed = self.config.embed_dim;
+        let instance = self.model.instance();
+        let (norm_weight, eps) = (instance.output_norm.values.clone(), instance.rms_epsilon);
+        if hidden_rows.len() != rows * width {
+            return Err(shape_error(format!(
+                "block of {} values is not {rows} rows of {width}",
+                hidden_rows.len()
+            )));
+        }
+        let mut normed = vec![0.0f32; rows * width];
+        for r in 0..rows {
+            let row = r * width;
+            mantle_ops::norm::rms_norm(
+                &mut normed[row..row + width],
+                &hidden_rows[row..row + width],
+                &norm_weight,
+                eps,
+            );
+        }
+
+        // The encoder's output is the final norm applied to the residual stream;
+        // the head reads that, not the raw rows.
+        if self.capture {
+            out.hidden = normed.clone();
+        }
+
+        // The head is a plain [vocab, hidden] projection of the normed rows.
+        let mut logits = vec![0.0f32; rows * vocab];
+        project(
+            &mut self.model.scratch,
+            &mut logits,
+            &self.head,
+            &normed,
+            rows,
+        )?;
+
+        if !self.config.replaid_disable_output_prior {
+            add_prior(&mut logits, z, rows, vocab, ed, alpha / sigma_sq, &self.e);
+        }
+
+        out.x_cond = softmax_e(&logits, &self.e, rows, vocab, ed);
+        out.logits = logits;
+        Ok(())
+    }
+}
+
+/// `dst[rows, w.rows] = src[rows, w.cols] @ w^T` through the shared dispatcher,
+/// reusing the forward model's activation-quantisation scratch.
+fn project(
+    scratch: &mut Scratch,
+    dst: &mut [f32],
+    weight: &Weight,
+    src: &[f32],
+    rows: usize,
+) -> Result<(), ForwardError> {
+    project_rows(
+        dst,
+        weight,
+        src,
+        rows,
+        &mut scratch.quant_q16,
+        &mut scratch.quant_scales,
+    )
+}
+
+fn shape_error(message: String) -> ForwardError {
+    ForwardError::Shape {
+        tensor: "nemotron_labs_sigma".to_string(),
+        message,
+    }
+}
+
+/// `x / (1 + exp(-x))`'s denominator, in f64: `sigmoid(x)`.
+fn sigmoid(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// `_gamma_embed`: 32 sines then 32 cosines of `exp(linspace(-5, 5, 32)) * gamma`.
+pub fn gamma_embed(gamma: f64) -> [f32; GAMMA_EMBED] {
+    let half = GAMMA_EMBED / 2;
+    let mut out = [0.0f32; GAMMA_EMBED];
+    for (i, value) in out.iter_mut().enumerate().take(half) {
+        let t = -5.0 + 10.0 * (i as f64) / ((half - 1) as f64);
+        let freq = t.exp();
+        *value = (freq * gamma).sin() as f32;
+    }
+    for (i, value) in out.iter_mut().enumerate().skip(half) {
+        let t = -5.0 + 10.0 * ((i - half) as f64) / ((half - 1) as f64);
+        let freq = t.exp();
+        *value = (freq * gamma).cos() as f32;
+    }
+    out
+}
+
+/// Rows of `E` re-normalised to the unit sphere as `m / (|m| + 1e-8)`.
+fn normalise_embedding_table(
+    raw: &[f32],
+    vocab: usize,
+    embed_dim: usize,
+) -> Result<Vec<f32>, LoadError> {
+    if raw.len() != vocab * embed_dim {
+        return Err(LoadError::Shape {
+            name: "replaid_embedding_matrix.matrix".to_string(),
+            message: format!("{} values, expected {}", raw.len(), vocab * embed_dim),
+        });
+    }
+    let mut out = raw.to_vec();
+    for row in out.chunks_mut(embed_dim) {
+        let mut sum = 0.0f64;
+        for &value in row.iter() {
+            sum += f64::from(value) * f64::from(value);
+        }
+        let norm = sum.sqrt() as f32;
+        let scale = 1.0 / (norm + 1e-8);
+        for value in row.iter_mut() {
+            *value *= scale;
+        }
+    }
+    Ok(out)
+}
+
+/// Add the output prior `(alpha / sigma^2) * z @ E^T` to `[rows, vocab]` logits.
+///
+/// The coefficient reaches 225 at the clean end of the schedule, so this term
+/// is f32 logits plus an f64-dot-product nudge, never a lower-precision
+/// epilogue on the head.
+pub fn add_prior(
+    logits: &mut [f32],
+    z: &[f64],
+    rows: usize,
+    vocab: usize,
+    embed_dim: usize,
+    coef: f64,
+    e: &[f32],
+) {
+    debug_assert_eq!(logits.len(), rows * vocab);
+    debug_assert_eq!(z.len(), rows * embed_dim);
+    debug_assert_eq!(e.len(), vocab * embed_dim);
+    for r in 0..rows {
+        let zr = &z[r * embed_dim..(r + 1) * embed_dim];
+        let row = &mut logits[r * vocab..(r + 1) * vocab];
+        for (v, value) in row.iter_mut().enumerate() {
+            let er = &e[v * embed_dim..(v + 1) * embed_dim];
+            let mut prior = 0.0f64;
+            for i in 0..embed_dim {
+                prior += zr[i] * f64::from(er[i]);
+            }
+            *value += (coef * prior) as f32;
+        }
+    }
+}
+
+/// `softmax(logits) @ E` for every row, the reference's `F.softmax(logits) @ E`.
+///
+/// Max-subtracted softmax with exact `exp`, weights accumulated in f64, and the
+/// 16 outputs summed in f64 over all `vocab` rows. `logits` is `[rows, vocab]`,
+/// `e` is `[vocab, embed_dim]`.
+pub fn softmax_e(
+    logits: &[f32],
+    e: &[f32],
+    rows: usize,
+    vocab: usize,
+    embed_dim: usize,
+) -> Vec<f64> {
+    debug_assert_eq!(logits.len(), rows * vocab);
+    debug_assert_eq!(e.len(), vocab * embed_dim);
+    let mut out = vec![0.0f64; rows * embed_dim];
+    for r in 0..rows {
+        let row = &logits[r * vocab..(r + 1) * vocab];
+        let mut max = f32::NEG_INFINITY;
+        for &value in row {
+            if value > max {
+                max = value;
+            }
+        }
+        let mut sum = 0.0f64;
+        let dst = &mut out[r * embed_dim..(r + 1) * embed_dim];
+        if embed_dim == 16 {
+            // The shipped table width: two eight-lane accumulators, so the sum
+            // order is fixed and does not depend on the table layout.
+            let mut acc0 = [0.0f64; 8];
+            let mut acc1 = [0.0f64; 8];
+            for (v, &logit) in row.iter().enumerate() {
+                let w = f64::from((f64::from(logit) - f64::from(max)).exp() as f32);
+                sum += w;
+                let row_e = &e[v * embed_dim..(v + 1) * embed_dim];
+                for i in 0..8 {
+                    acc0[i] += w * f64::from(row_e[i]);
+                    acc1[i] += w * f64::from(row_e[i + 8]);
+                }
+            }
+            for i in 0..8 {
+                dst[i] = acc0[i] / sum;
+                dst[i + 8] = acc1[i] / sum;
+            }
+            continue;
+        }
+        let mut acc = vec![0.0f64; embed_dim];
+        for (v, &logit) in row.iter().enumerate() {
+            let w = f64::from((f64::from(logit) - f64::from(max)).exp() as f32);
+            sum += w;
+            let row_e = &e[v * embed_dim..(v + 1) * embed_dim];
+            for i in 0..embed_dim {
+                acc[i] += w * f64::from(row_e[i]);
+            }
+        }
+        for i in 0..embed_dim {
+            dst[i] = acc[i] / sum;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Naive f64 reference: max-subtracted softmax in f64, then `sum p_v E[v]`.
+    fn reference_softmax_e(
+        logits: &[f32],
+        e: &[f32],
+        rows: usize,
+        vocab: usize,
+        embed_dim: usize,
+    ) -> Vec<f64> {
+        let mut out = vec![0.0f64; rows * embed_dim];
+        for r in 0..rows {
+            let row = &logits[r * vocab..(r + 1) * vocab];
+            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let weights: Vec<f64> = row
+                .iter()
+                .map(|&x| (f64::from(x) - f64::from(max)).exp())
+                .collect();
+            let sum: f64 = weights.iter().sum();
+            for (v, &w) in weights.iter().enumerate() {
+                for i in 0..embed_dim {
+                    out[r * embed_dim + i] += w * f64::from(e[v * embed_dim + i]);
+                }
+            }
+            for i in 0..embed_dim {
+                out[r * embed_dim + i] /= sum;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn softmax_e_matches_the_f64_reference() {
+        let mut state = 12345u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f32 / 2147483648.0) - 0.5
+        };
+        for (vocab, embed_dim, rows) in [(7usize, 16usize, 2usize), (33, 4, 3), (16, 16, 5)] {
+            let logits: Vec<f32> = (0..rows * vocab).map(|_| next() * 20.0).collect();
+            let e: Vec<f32> = (0..vocab * embed_dim).map(|_| next()).collect();
+            let got = softmax_e(&logits, &e, rows, vocab, embed_dim);
+            let want = reference_softmax_e(&logits, &e, rows, vocab, embed_dim);
+            for (index, (g, w)) in got.iter().zip(&want).enumerate() {
+                // The weights are f32 by contract (the reference's softmax
+                // output precision) and only the accumulation is f64, so the
+                // gap to an all-f64 reference is f32 rounding on the weights.
+                assert!(
+                    (g - w).abs() <= 1e-6 * w.abs().max(1.0),
+                    "vocab {vocab} embed {embed_dim} index {index}: {g} vs {w}"
+                );
+            }
+            // Each output row is a convex combination of table rows, so its
+            // magnitude is bounded by the largest row entry.
+            let bound = e.iter().fold(0.0f32, |m, v| m.max(v.abs())) as f64 + 1e-9;
+            for value in &got {
+                assert!(value.abs() <= bound, "convex combination left the hull");
+            }
+        }
+    }
+
+    #[test]
+    fn softmax_e_is_invariant_to_a_logit_offset() {
+        // A shifted logit row cannot change the mixture: the softmax removes it.
+        let vocab = 11;
+        let embed_dim = 16;
+        let rows = 1;
+        let e: Vec<f32> = (0..vocab * embed_dim).map(|i| (i as f32).sin()).collect();
+        let logits: Vec<f32> = (0..vocab).map(|i| (i as f32) * 0.37).collect();
+        let shifted: Vec<f32> = logits.iter().map(|x| x + 10.0).collect();
+        let a = softmax_e(&logits, &e, rows, vocab, embed_dim);
+        let b = softmax_e(&shifted, &e, rows, vocab, embed_dim);
+        for (x, y) in a.iter().zip(&b) {
+            assert!((x - y).abs() < 1e-6, "{x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn prior_term_matches_a_hand_calculation() {
+        // Two rows, three vocab entries, embed_dim 2: the prior is
+        // coef * (z . E[v]) added to each logit.
+        let vocab = 3;
+        let embed_dim = 2;
+        let rows = 2;
+        let e = vec![1.0f32, 0.0, 0.0, 1.0, 0.5, 0.5];
+        let z = vec![2.0f64, -1.0, -3.0, 4.0];
+        let coef = 225.0;
+        let mut logits = vec![0.0f32; rows * vocab];
+        add_prior(&mut logits, &z, rows, vocab, embed_dim, coef, &e);
+        let expected: [f64; 6] = [
+            225.0 * 2.0,
+            -225.0,
+            225.0 * (0.5 * (2.0 - 1.0)),
+            225.0 * -3.0,
+            225.0 * 4.0,
+            225.0 * (0.5 * (-3.0 + 4.0)),
+        ];
+        for (index, (&got, want)) in logits.iter().zip(expected).enumerate() {
+            assert!(
+                (f64::from(got) - want).abs() <= 1e-3 * want.abs(),
+                "index {index}: {got} vs {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn gamma_embed_matches_the_reference_formula() {
+        // Freqs are exp(linspace(-5, 5, 32)); 32 sines then 32 cosines. The
+        // expected values are the reference `_gamma_embed` at gamma = 1.
+        // Torch computes these in fp32, so agreement is at f32 trig accuracy,
+        // not exact.
+        let embed = gamma_embed(1.0);
+        let pairs = [
+            (0usize, 0.006_737_896_f32),
+            (1, 0.009_302_858),
+            (2, 0.012_844_157),
+            (31, -0.687_693_66),
+            (32, 0.999_977_3),
+            (63, -0.726_000_96),
+        ];
+        for (index, want) in pairs {
+            let got = embed[index];
+            assert!(
+                (got - want).abs() <= 1e-5 * want.abs().max(1.0),
+                "index {index}: {got} vs {want}"
+            );
+        }
+        // The second half is the cosine of the same angles.
+        for i in 0..32 {
+            let s = embed[i];
+            let c = embed[i + 32];
+            assert!(
+                (s * s + c * c - 1.0).abs() < 1e-5,
+                "row {i} is not on the circle"
+            );
+        }
+    }
+
+    #[test]
+    fn log_snr_grid_is_linear_in_gamma() {
+        let (gamma_0, gamma_1) = (-5.415_039_062_5, 4.854_888_183_593_75);
+        let grid = TimeSchedule::LogSnr.grid(32, gamma_0, gamma_1, 7.0);
+        assert_eq!(grid.len(), 33);
+        assert!((grid[0] - gamma_1).abs() < 1e-12);
+        assert!((grid[32] - gamma_0).abs() < 1e-12);
+        let step = grid[1] - grid[0];
+        for pair in grid.windows(2) {
+            assert!((pair[1] - pair[0] - step).abs() < 1e-12);
+        }
+        // Noisy first, clean last: gamma decreases along the grid.
+        assert!(step < 0.0);
+    }
+
+    #[test]
+    fn edm_sigma_grid_is_the_karras_warp() {
+        let (gamma_0, gamma_1) = (-5.415_039_062_5, 4.854_888_183_593_75);
+        let grid = TimeSchedule::EdmSigma.grid(8, gamma_0, gamma_1, 7.0);
+        assert_eq!(grid.len(), 9);
+        assert!((grid[0] - gamma_1).abs() < 1e-9, "{}", grid[0]);
+        assert!((grid[8] - gamma_0).abs() < 1e-9, "{}", grid[8]);
+        for pair in grid.windows(2) {
+            assert!(pair[1] < pair[0], "grid must be monotone: {pair:?}");
+        }
+        // The middle point is the rho-warp of sigma, not a linear gamma step.
+        let rho = 7.0f64;
+        let sigma_max = (gamma_1 / 2.0).exp();
+        let sigma_min = (gamma_0 / 2.0).exp();
+        let mid = (sigma_max.powf(1.0 / rho)
+            + 0.5 * (sigma_min.powf(1.0 / rho) - sigma_max.powf(1.0 / rho)))
+        .powf(rho);
+        assert!((grid[4] - 2.0 * mid.ln()).abs() < 1e-9, "{}", grid[4]);
+    }
+
+    /// Independent hand calculation of the DDIM definition.
+    #[test]
+    fn ddim_step_matches_a_hand_calculation() {
+        let (gamma_t, gamma_s) = (-2.0f64, -4.0f64);
+        let z = [0.3f64, -1.2];
+        let x = [0.9f64, 0.1];
+        let alpha_t = sigmoid(-gamma_t).sqrt();
+        let sigma_t = sigmoid(gamma_t).sqrt();
+        let alpha_s = sigmoid(-gamma_s).sqrt();
+        let sigma_s = sigmoid(gamma_s).sqrt();
+        let expect: Vec<f64> = (0..2)
+            .map(|i| {
+                let eps = (z[i] - alpha_t * x[i]) / sigma_t;
+                alpha_s * x[i] + sigma_s * eps
+            })
+            .collect();
+        let mut noise = InjectedNoise::new(Vec::new());
+        let mut got = z.to_vec();
+        transition(
+            Sampler::Ddim,
+            &mut got,
+            &x,
+            gamma_t,
+            gamma_s,
+            1.0,
+            &mut noise,
+        );
+        for (a, b) in got.iter().zip(&expect) {
+            assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+        }
+        // DDIM draws no noise.
+        assert_eq!(noise.remaining(), 0);
+    }
+
+    /// A DDIM step between two identical gammas reconstructs its own state:
+    /// `alpha x_hat + sigma eps` with `eps = (z - alpha x_hat)/sigma` is `z`.
+    #[test]
+    fn ddim_step_across_one_point_is_the_identity() {
+        let gamma = -1.5f64;
+        let z = [0.4f64, -0.7, 2.0];
+        let x = [0.2f64, 0.5, -0.1];
+        let mut got = z;
+        let mut noise = InjectedNoise::new(Vec::new());
+        transition(Sampler::Ddim, &mut got, &x, gamma, gamma, 1.0, &mut noise);
+        for (a, b) in got.iter().zip(&z) {
+            assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+        }
+    }
+
+    /// DDPM against the ancestral update written out by hand, with the noise
+    /// injected so the comparison is exact.
+    #[test]
+    fn ddpm_step_matches_a_hand_calculation() {
+        let (gamma_t, gamma_s) = (-1.0f64, -3.0f64);
+        let z = [0.6f64, -0.2];
+        let x = [-0.4f64, 0.8];
+        let draw = [0.25f64, -1.5];
+        let alpha_sq_t = sigmoid(-gamma_t);
+        let sigma_t = sigmoid(gamma_t).sqrt();
+        let alpha_t = alpha_sq_t.sqrt();
+        let alpha_sq_s = sigmoid(-gamma_s);
+        let alpha_s = alpha_sq_s.sqrt();
+        // c = -expm1(gamma_s - gamma_t) = 1 - exp(gamma_s - gamma_t)
+        let c = -(gamma_s - gamma_t).exp_m1();
+        let expect: Vec<f64> = (0..2)
+            .map(|i| {
+                let eps = (z[i] - alpha_t * x[i]) / sigma_t;
+                let x64 = x[i];
+                (1.0 - c) * (alpha_sq_s / alpha_sq_t).sqrt() * z[i]
+                    + c * alpha_s * x64
+                    + (c * (1.0 - alpha_sq_s)).max(0.0).sqrt() * draw[i]
+                    + 0.0 * eps
+            })
+            .collect();
+        let mut noise = InjectedNoise::new(draw.to_vec());
+        let mut got = z.to_vec();
+        transition(
+            Sampler::Ddpm,
+            &mut got,
+            &x,
+            gamma_t,
+            gamma_s,
+            1.0,
+            &mut noise,
+        );
+        for (a, b) in got.iter().zip(&expect) {
+            assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+        }
+        assert_eq!(noise.remaining(), 0);
+    }
+
+    #[test]
+    fn ddpm_at_one_point_adds_nothing() {
+        let gamma = -2.5f64;
+        let z = [0.3f64, 1.1];
+        let x = [0.7f64, -0.2];
+        let mut got = z;
+        let mut noise = InjectedNoise::new(vec![9.0, 9.0]);
+        transition(Sampler::Ddpm, &mut got, &x, gamma, gamma, 1.0, &mut noise);
+        // c = 0, so the noise term vanishes and the state is untouched.
+        for (a, b) in got.iter().zip(&z) {
+            assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn score_temperature_rescales_epsilon() {
+        let (gamma_t, gamma_s) = (-2.0f64, -4.0f64);
+        let z = [0.5f64];
+        let x = [0.8f64];
+        let alpha_t = sigmoid(-gamma_t).sqrt();
+        let sigma_t = sigmoid(gamma_t).sqrt();
+        let alpha_s = sigmoid(-gamma_s).sqrt();
+        let sigma_s = sigmoid(gamma_s).sqrt();
+        let temp = 0.3f64;
+        let eps = (z[0] - alpha_t * x[0]) / sigma_t / temp;
+        let x64 = (z[0] - sigma_t * eps) / alpha_t;
+        let expect = alpha_s * x64 + sigma_s * eps;
+        let mut noise = InjectedNoise::new(Vec::new());
+        let mut got = z;
+        transition(
+            Sampler::Ddim,
+            &mut got,
+            &x,
+            gamma_t,
+            gamma_s,
+            temp,
+            &mut noise,
+        );
+        assert!((got[0] - expect).abs() < 1e-12, "{} vs {expect}", got[0]);
+    }
+
+    #[test]
+    fn fresh_x0_renoises_the_clean_estimate() {
+        let (gamma_s, draw) = (-4.0f64, 0.75f64);
+        let x = [0.2f64];
+        let alpha_s = sigmoid(-gamma_s).sqrt();
+        let sigma_s = sigmoid(gamma_s).sqrt();
+        // gamma_t is only used for epsilon, which fresh_x0 ignores.
+        let mut noise = InjectedNoise::new(vec![draw]);
+        let mut got = [5.0f64];
+        transition(
+            Sampler::FreshX0,
+            &mut got,
+            &x,
+            -1.0,
+            gamma_s,
+            1.0,
+            &mut noise,
+        );
+        let expect = alpha_s * x[0] + sigma_s * draw;
+        assert!((got[0] - expect).abs() < 1e-12, "{} vs {expect}", got[0]);
+    }
+
+    #[test]
+    fn acceptance_takes_the_longest_agreeing_prefix() {
+        // next_ar predicts draft[0]; ar_pred[j] predicts draft[j + 1].
+        let draft = [10, 11, 12, 13];
+        // All four agree.
+        assert_eq!(acceptance(&draft, 10, &[11, 12, 13, 99]), (4, 99));
+        // First mismatch at index 1: draft[0] accepted, ar_pred[0] is the bonus.
+        assert_eq!(acceptance(&draft, 10, &[77, 12, 13, 14]), (1, 77));
+        // Immediate mismatch: nothing accepted, next_ar is the bonus.
+        assert_eq!(acceptance(&draft, 55, &[10, 11, 12, 13]), (0, 55));
+        // A later mismatch keeps only the leading run, not a longer agreeing
+        // tail: draft[2] == ar_pred[1] but draft[1] != ar_pred[0].
+        assert_eq!(acceptance(&draft, 10, &[99, 12, 13, 14]), (1, 99));
+    }
+
+    #[test]
+    fn embedding_table_rows_are_renormalised() {
+        let raw = vec![3.0f32, 4.0, 0.0, 0.0, 0.0, 2.0];
+        let table = normalise_embedding_table(&raw, 2, 3).expect("table");
+        // 3,4,0 has norm 5; 0,0,2 has norm 2.
+        assert!((table[0] - 0.6).abs() < 1e-6);
+        assert!((table[1] - 0.8).abs() < 1e-6);
+        assert!((table[5] - 1.0).abs() < 1e-6);
+        // A zero row stays at zero rather than dividing by 1e-8.
+        let zeros = normalise_embedding_table(&[0.0f32, 0.0], 1, 2).expect("zeros");
+        assert!(zeros.iter().all(|v| *v == 0.0));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schedules, samplers and the noise stream
+// ---------------------------------------------------------------------------
+
+/// The gamma grid: how the negative log-SNR walks from noisy to clean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeSchedule {
+    /// Linear in gamma from `gamma_1` (noisy) to `gamma_0` (clean).
+    LogSnr,
+    /// Karras rho-warped grid over `sigma = exp(gamma / 2)`.
+    EdmSigma,
+}
+
+impl TimeSchedule {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "log_snr" | "logsnr" => Some(Self::LogSnr),
+            "edm_sigma" | "edm" => Some(Self::EdmSigma),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::LogSnr => "log_snr",
+            Self::EdmSigma => "edm_sigma",
+        }
+    }
+
+    /// `steps + 1` gammas, noisy first, built in f64 like the reference: the
+    /// endpoints drift if the grid is built in f32.
+    pub fn grid(self, steps: usize, gamma_0: f64, gamma_1: f64, rho: f64) -> Vec<f64> {
+        let steps = steps.max(1);
+        match self {
+            Self::LogSnr => (0..=steps)
+                .map(|i| gamma_1 + (gamma_0 - gamma_1) * (i as f64) / (steps as f64))
+                .collect(),
+            Self::EdmSigma => {
+                let rho = if rho > 0.0 { rho } else { 7.0 };
+                let sigma_max = (gamma_1 / 2.0).exp();
+                let sigma_min = (gamma_0 / 2.0).exp();
+                let inv = 1.0 / rho;
+                let last = steps as f64;
+                (0..=steps)
+                    .map(|i| {
+                        let sigma = (sigma_max.powf(inv)
+                            + (i as f64) / last * (sigma_min.powf(inv) - sigma_max.powf(inv)))
+                        .powf(rho);
+                        2.0 * sigma.max(1e-30).ln()
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
+/// The transition applied between two grid points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sampler {
+    /// Ancestral: re-noise with `c` of the next level's variance.
+    Ddpm,
+    /// Deterministic: step straight to `alpha_s x_hat + sigma_s eps`.
+    Ddim,
+    /// The Phased DMD native transition: re-noise the clean estimate with fresh
+    /// Gaussian noise at the next level.
+    FreshX0,
+}
+
+impl Sampler {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "ddpm" => Some(Self::Ddpm),
+            "ddim" => Some(Self::Ddim),
+            "fresh_x0" | "freshx0" => Some(Self::FreshX0),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ddpm => "ddpm",
+            Self::Ddim => "ddim",
+            Self::FreshX0 => "fresh_x0",
+        }
+    }
+}
+
+/// The final readout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastStep {
+    Argmax,
+    Softmax,
+}
+
+impl LastStep {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "argmax" => Some(Self::Argmax),
+            "softmax" => Some(Self::Softmax),
+            _ => None,
+        }
+    }
+}
+
+/// Which gamma endpoints to use.
+///
+/// The shipped base and instruct configs omit `schedule_parameterization`, so
+/// the reference builds `legacy` bounds (-3, 6) and loads the checkpoint's own
+/// `gamma_bounds.endpoint_values` as an unexpected key. The checkpoint values
+/// are the ones the weights were trained with, so they are the default;
+/// `Legacy` exists to reproduce the alternative, and the run prints which one
+/// it used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GammaBounds {
+    Checkpoint,
+    Legacy,
+}
+
+impl GammaBounds {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "checkpoint" | "ckpt" => Some(Self::Checkpoint),
+            "legacy" => Some(Self::Legacy),
+            _ => None,
+        }
+    }
+}
+
+/// A standard normal stream.
+///
+/// Torch's generator cannot be reproduced outside torch, so a run that must
+/// match a recorded one takes its noise from [`InjectedNoise`].
+pub trait NoiseSource {
+    /// Fill `out` with N(0, 1) samples.
+    fn fill_normal(&mut self, out: &mut [f64]);
+    /// One U(0, 1) sample, for the softmax readout.
+    fn uniform(&mut self) -> f64;
+}
+
+/// SplitMix64 seeded per stream, Box-Muller for the normals, with the second
+/// value of each pair kept for the next draw.
+pub struct SplitMix64Noise {
+    state: u64,
+    spare: Option<f64>,
+}
+
+impl SplitMix64Noise {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            state: seed
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(0x1234_5678_9ABC_DEF0),
+            spare: None,
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform on (0, 1); the offset keeps `ln` away from zero.
+    fn unit_open(&mut self) -> f64 {
+        let bits = self.next_u64() >> 11;
+        (bits as f64 + 0.5) * (1.0 / (1u64 << 53) as f64)
+    }
+
+    fn pair(&mut self) -> (f64, f64) {
+        let u1 = self.unit_open();
+        let u2 = self.unit_open();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = std::f64::consts::TAU * u2;
+        (r * theta.cos(), r * theta.sin())
+    }
+}
+
+impl NoiseSource for SplitMix64Noise {
+    fn fill_normal(&mut self, out: &mut [f64]) {
+        let mut index = 0;
+        if let (Some(spare), Some(slot)) = (self.spare.take(), out.first_mut()) {
+            *slot = spare;
+            index = 1;
+        }
+        while index + 1 < out.len() {
+            let (a, b) = self.pair();
+            out[index] = a;
+            out[index + 1] = b;
+            index += 2;
+        }
+        if index < out.len() {
+            let (a, b) = self.pair();
+            out[index] = a;
+            self.spare = Some(b);
+        }
+    }
+
+    fn uniform(&mut self) -> f64 {
+        self.unit_open()
+    }
+}
+
+/// Replays a recorded stream and refuses to run past its end: a fixture run must
+/// not quietly invent the noise it was supposed to be compared on.
+pub struct InjectedNoise {
+    stream: Vec<f64>,
+    at: usize,
+}
+
+impl InjectedNoise {
+    pub fn new(stream: Vec<f64>) -> Self {
+        Self { stream, at: 0 }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.stream.len().saturating_sub(self.at)
+    }
+}
+
+impl NoiseSource for InjectedNoise {
+    fn fill_normal(&mut self, out: &mut [f64]) {
+        assert!(
+            self.at + out.len() <= self.stream.len(),
+            "injected noise exhausted: wanted {} more values, {} left",
+            out.len(),
+            self.remaining()
+        );
+        out.copy_from_slice(&self.stream[self.at..self.at + out.len()]);
+        self.at += out.len();
+    }
+
+    /// Maps a recorded normal draw through the normal CDF, so one stream serves
+    /// both draws. Only the softmax readout uses it.
+    fn uniform(&mut self) -> f64 {
+        let mut one = [0.0f64];
+        self.fill_normal(&mut one);
+        let u = 0.5 * (1.0 + erf(one[0] / std::f64::consts::SQRT_2));
+        u.clamp(f64::MIN_POSITIVE, 1.0 - f64::EPSILON)
+    }
+}
+
+/// Abramowitz and Stegun 7.1.26: absolute error below 1.5e-7, far inside what a
+/// replay of a recorded draw needs.
+fn erf(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let x = x.abs();
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let poly = ((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736)
+        * t
+        + 0.254_829_592;
+    sign * (1.0 - poly * t * (-x * x).exp())
+}
+
+/// Everything the block driver needs that is not a weight.
+#[derive(Clone, Debug)]
+pub struct SampleConfig {
+    /// Denoising steps per block. NFE per block is `steps + 1`, doubled with
+    /// guidance.
+    pub steps: usize,
+    /// Tokens decoded per block.
+    pub block_length: usize,
+    pub sampler: Sampler,
+    pub time_schedule: TimeSchedule,
+    /// Classifier-free guidance weight, in clean-embedding space.
+    pub cfg: f64,
+    /// Score temperature: divides `epsilon`. 1.0 is off.
+    pub score_temp: f64,
+    pub last_step: LastStep,
+    pub gamma_bounds: GammaBounds,
+    /// Karras rho for the `edm_sigma` grid.
+    pub time_rho: f64,
+}
+
+impl Default for SampleConfig {
+    fn default() -> Self {
+        Self {
+            steps: 32,
+            block_length: 32,
+            sampler: Sampler::Ddpm,
+            time_schedule: TimeSchedule::EdmSigma,
+            cfg: 1.0,
+            score_temp: 1.0,
+            last_step: LastStep::Argmax,
+            gamma_bounds: GammaBounds::Checkpoint,
+            time_rho: 7.0,
+        }
+    }
+}
+
+/// What a sampling run cost.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SampleStats {
+    /// Denoiser calls, summed over blocks.
+    pub nfe: usize,
+    pub blocks: usize,
+    /// Denoising time, excluding the prompt prefill and the commit passes.
+    pub denoise: std::time::Duration,
+    /// Commit-pass time.
+    pub commit: std::time::Duration,
+}
+
+/// Watches every denoiser call. The fixture comparison needs the per-NFE
+/// state, which the driver itself has no reason to keep.
+pub trait StepObserver {
+    fn on_step(&mut self, block: usize, step: usize, gamma: f64, out: &Denoise, z: &[f64]);
+}
+
+/// The observer a plain run uses.
+pub struct NoObserver;
+
+impl StepObserver for NoObserver {
+    fn on_step(&mut self, _block: usize, _step: usize, _gamma: f64, _out: &Denoise, _z: &[f64]) {}
+}
+
+/// The speculative decoder's fixed contract, from `generation_config.json`.
+#[derive(Clone, Debug)]
+pub struct SpecConfig {
+    /// Rows the diffusion head drafts per round.
+    pub draft_width: usize,
+    /// Denoiser calls per round; the native release uses 1.
+    pub diffusion_calls: usize,
+    pub gamma_bounds: GammaBounds,
+}
+
+impl Default for SpecConfig {
+    fn default() -> Self {
+        Self {
+            draft_width: 32,
+            diffusion_calls: 1,
+            gamma_bounds: GammaBounds::Checkpoint,
+        }
+    }
+}
+
+/// What the speculative decoder did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpecStats {
+    pub rounds: usize,
+    /// Drafted tokens accepted, excluding bonus tokens.
+    pub accepted: usize,
+    pub committed: usize,
+    /// The paper's AL: accepted draft tokens per round.
+    pub mean_accepted_length: f64,
+    pub nfe: usize,
+    pub draft: std::time::Duration,
+    pub verify: std::time::Duration,
+}
+
+/// One grid transition.
+///
+/// `z` is updated in place from the guided estimate at `gamma_t` to the state at
+/// `gamma_s`. Guidance and score temperature have already been applied to
+/// `x_guided`; the score temperature rescales `epsilon` here because it changes
+/// the transition, not the estimate the readout sees.
+pub fn transition(
+    sampler: Sampler,
+    z: &mut [f64],
+    x_guided: &[f64],
+    gamma_t: f64,
+    gamma_s: f64,
+    score_temp: f64,
+    noise: &mut dyn NoiseSource,
+) {
+    debug_assert_eq!(z.len(), x_guided.len());
+    let alpha_sq_t = sigmoid(-gamma_t);
+    let sigma_t = sigmoid(gamma_t).sqrt();
+    let alpha_t = alpha_sq_t.sqrt();
+    let alpha_sq_s = sigmoid(-gamma_s);
+    let alpha_s = alpha_sq_s.sqrt();
+    let sigma_s = sigmoid(gamma_s).sqrt();
+
+    let mut x64 = vec![0.0f64; z.len()];
+    let mut eps = vec![0.0f64; z.len()];
+    for index in 0..z.len() {
+        let x = x_guided[index];
+        x64[index] = x;
+        eps[index] = (z[index] - alpha_t * x) / sigma_t.max(1e-8);
+    }
+    if score_temp != 1.0 {
+        for index in 0..z.len() {
+            eps[index] /= score_temp;
+            x64[index] = (z[index] - sigma_t * eps[index]) / alpha_t.max(1e-8);
+        }
+    }
+    match sampler {
+        Sampler::Ddim => {
+            for index in 0..z.len() {
+                z[index] = alpha_s * x64[index] + sigma_s * eps[index];
+            }
+        }
+        Sampler::FreshX0 => {
+            let mut fresh = vec![0.0f64; z.len()];
+            noise.fill_normal(&mut fresh);
+            for index in 0..z.len() {
+                z[index] = alpha_s * x64[index] + sigma_s * fresh[index];
+            }
+        }
+        Sampler::Ddpm => {
+            // c = -expm1(gamma_s - gamma_t) = 1 - exp(gamma_s - gamma_t), in (0, 1)
+            // because gamma decreases along the grid.
+            let c = 1.0 - (gamma_s - gamma_t).exp();
+            let retain = (1.0 - c) * (alpha_sq_s / alpha_sq_t).sqrt();
+            let noise_scale = (c * (1.0 - alpha_sq_s)).max(0.0).sqrt();
+            let mut fresh = vec![0.0f64; z.len()];
+            noise.fill_normal(&mut fresh);
+            for index in 0..z.len() {
+                z[index] =
+                    retain * z[index] + c * alpha_s * x64[index] + noise_scale * fresh[index];
+            }
+        }
+    }
+}
+
+/// The longest agreeing draft prefix and the AR head's own token at the
+/// mismatch: `draft[j]` is accepted while it equals the AR prediction for
+/// position `j`, which is `next_ar` for `j == 0` and `ar_pred[j - 1]` after it.
+pub fn acceptance(draft: &[i32], next_ar: i32, ar_pred: &[i32]) -> (usize, i32) {
+    debug_assert!(ar_pred.len() >= draft.len());
+    let mut k = 0usize;
+    while k < draft.len() {
+        let expected = if k == 0 { next_ar } else { ar_pred[k - 1] };
+        if draft[k] != expected {
+            break;
+        }
+        k += 1;
+    }
+    let bonus = if k == 0 { next_ar } else { ar_pred[k - 1] };
+    (k, bonus)
+}
+
+fn argmax(row: &[f32]) -> i32 {
+    let mut best = 0usize;
+    for (i, &value) in row.iter().enumerate() {
+        if value > row[best] {
+            best = i;
+        }
+    }
+    best as i32
+}
+
+/// The final readout: greedy, or one multinomial draw per row.
+fn readout(
+    logits: &[f32],
+    rows: usize,
+    vocab: usize,
+    last_step: LastStep,
+    noise: &mut dyn NoiseSource,
+) -> Vec<i32> {
+    match last_step {
+        LastStep::Argmax => (0..rows)
+            .map(|r| argmax(&logits[r * vocab..(r + 1) * vocab]))
+            .collect(),
+        LastStep::Softmax => (0..rows)
+            .map(|r| sample_row(&logits[r * vocab..(r + 1) * vocab], noise.uniform()))
+            .collect(),
+    }
+}
+
+/// One multinomial draw from a row of logits, max-subtracted and accumulated in
+/// f64 so a long tail cannot lose the head of the distribution.
+fn sample_row(row: &[f32], unit: f64) -> i32 {
+    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let weights: Vec<f64> = row
+        .iter()
+        .map(|&value| (f64::from(value) - f64::from(max)).exp())
+        .collect();
+    let total: f64 = weights.iter().sum();
+    let target = unit * total;
+    let mut running = 0.0f64;
+    for (index, weight) in weights.iter().enumerate() {
+        running += weight;
+        if running >= target {
+            return index as i32;
+        }
+    }
+    (row.len() - 1) as i32
+}
+
+fn unsupported(message: &str) -> ForwardError {
+    ForwardError::Unsupported {
+        tensor: "nemotron_labs_sigma".to_string(),
+        message: message.to_string(),
+    }
+}
+
+impl Sigma {
+    /// The gamma endpoints this run uses, printed by the caller so the choice is
+    /// never implicit.
+    pub fn gamma_endpoints(&self, bounds: GammaBounds) -> (f64, f64) {
+        match bounds {
+            GammaBounds::Checkpoint => (self.gamma_bounds[0], self.gamma_bounds[1]),
+            GammaBounds::Legacy => (-3.0, 6.0),
+        }
+    }
+
+    /// Resolve a sampling config against the checkpoint's own contract.
+    ///
+    /// A `phased_dmd` checkpoint is trained for exactly `native_nfe` denoiser
+    /// calls, so any other step count evaluates an untrained phase endpoint. The
+    /// reference refuses it, keyed on the explicit `native_family` and
+    /// `native_nfe` keys; so does this.
+    pub fn resolve_config(&self, config: &SampleConfig) -> Result<SampleConfig, ForwardError> {
+        let resolved = config.clone();
+        let native = self.config.native_family == "phased_dmd";
+        if native {
+            let nfe = self.config.native_nfe;
+            if nfe > 0 && resolved.steps + 1 != nfe {
+                return Err(unsupported(&format!(
+                    "this Phased DMD checkpoint is trained for exactly NFE={nfe}; \
+                     steps={} would evaluate an untrained phase endpoint",
+                    resolved.steps
+                )));
+            }
+        } else if resolved.sampler == Sampler::FreshX0 {
+            return Err(unsupported(
+                "fresh_x0 is the native sampler of Phased DMD checkpoints only",
+            ));
+        }
+        if resolved.steps == 0 {
+            return Err(unsupported("steps must be at least 1"));
+        }
+        if resolved.block_length < 2 || resolved.block_length > self.model.max_batch() {
+            return Err(unsupported(&format!(
+                "block length {} is outside [2,{}]",
+                resolved.block_length,
+                self.model.max_batch()
+            )));
+        }
+        Ok(resolved)
+    }
+
+    /// The block sampler, the reference's `generate`.
+    ///
+    /// `on_block` receives each committed block in order; returning `false`
+    /// stops sampling. Stop strings and token budgets live in the caller, so the
+    /// engine never needs a tokenizer.
+    pub fn generate(
+        &mut self,
+        prompt: &[i32],
+        max_new: usize,
+        config: &SampleConfig,
+        noise: &mut dyn NoiseSource,
+        on_block: &mut dyn FnMut(&[i32]) -> bool,
+    ) -> Result<(Vec<i32>, SampleStats), ForwardError> {
+        self.generate_with_observer(prompt, max_new, config, noise, on_block, &mut NoObserver)
+    }
+
+    /// [`Sigma::generate`] with a per-NFE observer attached, for the reference
+    /// comparison.
+    pub fn generate_with_observer(
+        &mut self,
+        prompt: &[i32],
+        max_new: usize,
+        config: &SampleConfig,
+        noise: &mut dyn NoiseSource,
+        on_block: &mut dyn FnMut(&[i32]) -> bool,
+        observer: &mut dyn StepObserver,
+    ) -> Result<(Vec<i32>, SampleStats), ForwardError> {
+        let config = self.resolve_config(config)?;
+        let block = config.block_length;
+        if max_new == 0 || prompt.is_empty() {
+            return Ok((Vec::new(), SampleStats::default()));
+        }
+        let (gamma_0, gamma_1) = self.gamma_endpoints(config.gamma_bounds);
+        let grid = config
+            .time_schedule
+            .grid(config.steps, gamma_0, gamma_1, config.time_rho);
+        let ed = self.config.embed_dim;
+
+        self.model.reset();
+        let mut stats = SampleStats::default();
+        // The prompt is encoded once, causally, before the first block.
+        crate::prefill::encode_clean(&mut self.model, prompt)?;
+
+        let mut committed: Vec<i32> = Vec::with_capacity(max_new);
+        let mut z = vec![0.0f64; block * ed];
+        let mut x_sc: Option<Vec<f64>> = None;
+        while committed.len() < max_new {
+            let block_index = stats.blocks;
+            noise.fill_normal(&mut z);
+            let mut tokens = Vec::new();
+            for (i, &gamma) in grid.iter().enumerate() {
+                let started = std::time::Instant::now();
+                let out = self.denoise(&z, block, gamma, x_sc.as_deref(), config.cfg)?;
+                stats.denoise += started.elapsed();
+                stats.nfe += out.nfe as usize;
+                observer.on_step(block_index, i, gamma, &out, &z);
+                if i == grid.len() - 1 {
+                    tokens = readout(&out.logits, block, self.vocab, config.last_step, noise);
+                    break;
+                }
+                // Guidance and score temperature are extrapolations and are
+                // never fed back; the self-conditioning signal is the raw
+                // conditional mean, rounded to f32 as the reference does.
+                if self.config.replaid_selfcond {
+                    x_sc = Some(out.x_cond.iter().map(|v| f64::from(*v as f32)).collect());
+                }
+                transition(
+                    config.sampler,
+                    &mut z,
+                    &out.x_guided,
+                    gamma,
+                    grid[i + 1],
+                    config.score_temp,
+                    noise,
+                );
+            }
+            let take = (max_new - committed.len()).min(tokens.len());
+            let block_tokens: Vec<i32> = tokens[..take].to_vec();
+            committed.extend_from_slice(&block_tokens);
+            stats.blocks += 1;
+            if !on_block(&block_tokens) || committed.len() >= max_new {
+                break;
+            }
+            // Commit pass: the block's tokens are encoded causally at their own
+            // positions, which is what makes them visible to the next block.
+            let started = std::time::Instant::now();
+            crate::prefill::encode_clean(&mut self.model, &block_tokens)?;
+            stats.commit += started.elapsed();
+        }
+        Ok((committed, stats))
+    }
+
+    /// Self-speculative decoding, the reference's `generate_speculative`.
+    ///
+    /// The diffusion head drafts a block from pure noise, the AR head scores it
+    /// in one causal pass, the longest agreeing prefix is kept and the AR head's
+    /// own token is appended at the mismatch. Acceptance changes how many tokens
+    /// a round commits, never which ones, so the output is the model's greedy AR
+    /// output.
+    pub fn generate_speculative(
+        &mut self,
+        prompt: &[i32],
+        max_new: usize,
+        config: &SpecConfig,
+        noise: &mut dyn NoiseSource,
+        on_block: &mut dyn FnMut(&[i32]) -> bool,
+    ) -> Result<(Vec<i32>, SpecStats), ForwardError> {
+        if !self.config.include_ar_head {
+            return Err(unsupported(
+                "self-speculative decoding needs the AR head; this checkpoint ships \
+                 diffusion weights only, so use the block sampler",
+            ));
+        }
+        if self.model.instance.output.name() != "ar_head.weight" {
+            return Err(unsupported(
+                "self-speculative decoding needs `ar_head.weight` as the output projection",
+            ));
+        }
+        let block = config.draft_width;
+        if block < 2 || block > self.model.max_batch() {
+            return Err(unsupported(&format!(
+                "draft width {block} is outside [2,{}]",
+                self.model.max_batch()
+            )));
+        }
+        if config.diffusion_calls == 0 {
+            return Err(unsupported("diffusion_calls must be at least 1"));
+        }
+        if max_new == 0 || prompt.is_empty() {
+            return Ok((Vec::new(), SpecStats::default()));
+        }
+        let ed = self.config.embed_dim;
+        let (gamma_0, gamma_1) = self.gamma_endpoints(config.gamma_bounds);
+        let grid = TimeSchedule::LogSnr.grid(config.diffusion_calls, gamma_0, gamma_1, 7.0);
+
+        self.model.reset();
+        let mut stats = SpecStats::default();
+        let width = self.hidden;
+        let prompt_hidden = crate::prefill::encode_clean(&mut self.model, prompt)?;
+        let mut next_ar = self.ar_argmax(
+            &prompt_hidden[(prompt.len() - 1) * width..prompt.len() * width],
+            1,
+        )?[0];
+
+        let mut committed: Vec<i32> = Vec::with_capacity(max_new);
+        let mut z = vec![0.0f64; block * ed];
+        while committed.len() < max_new {
+            let base = self.model.position();
+
+            // 1. Draft a whole block from pure noise. Drafts never use
+            //    self-conditioning or guidance.
+            let started = std::time::Instant::now();
+            noise.fill_normal(&mut z);
+            let mut draft = Vec::new();
+            for i in 0..config.diffusion_calls {
+                let out = self.denoise(&z, block, grid[i], None, 1.0)?;
+                stats.nfe += out.nfe as usize;
+                if i + 1 == config.diffusion_calls {
+                    draft = (0..block)
+                        .map(|r| argmax(&out.logits[r * self.vocab..(r + 1) * self.vocab]))
+                        .collect();
+                    break;
+                }
+                transition(
+                    Sampler::FreshX0,
+                    &mut z,
+                    &out.x_guided,
+                    grid[i],
+                    grid[i + 1],
+                    1.0,
+                    noise,
+                );
+            }
+            stats.draft += started.elapsed();
+
+            // 2. Verify: one causal pass over the draft, writing its K/V.
+            let started = std::time::Instant::now();
+            let hidden = crate::prefill::encode_clean(&mut self.model, &draft)?;
+            let ar_pred = self.ar_argmax(&hidden, block)?;
+            stats.verify += started.elapsed();
+
+            // 3. Longest agreeing prefix, then the AR head's own token.
+            let (k, bonus) = acceptance(&draft, next_ar, &ar_pred);
+            let take = (max_new - committed.len()).min(k + 1);
+            let mut new_ids: Vec<i32> = draft[..k].to_vec();
+            new_ids.push(bonus);
+            new_ids.truncate(take);
+            committed.extend_from_slice(&new_ids);
+            stats.accepted += k.min(take);
+            stats.rounds += 1;
+
+            // 4. Cache: the verify pass wrote rows past the accepted prefix;
+            //    leave them unreachable, then give the bonus token its own keys,
+            //    which differ from the draft's at that position.
+            self.model.set_position(base + k.min(take));
+            if take == k + 1 {
+                let bonus_hidden = crate::prefill::encode_clean(&mut self.model, &[bonus])?;
+                next_ar = self.ar_argmax(&bonus_hidden, 1)?[0];
+            } else if k > 0 {
+                next_ar = ar_pred[take - 1];
+            }
+
+            if !on_block(&new_ids) || committed.len() >= max_new {
+                break;
+            }
+        }
+        stats.committed = committed.len();
+        stats.mean_accepted_length = if stats.rounds == 0 {
+            0.0
+        } else {
+            stats.accepted as f64 / stats.rounds as f64
+        };
+        Ok((committed, stats))
+    }
+
+    /// Greedy tokens of already-encoded rows through the output projection: the
+    /// AR head on a checkpoint that ships one.
+    fn ar_argmax(&mut self, hidden_rows: &[f32], rows: usize) -> Result<Vec<i32>, ForwardError> {
+        let width = self.hidden;
+        let norm_weight = self.model.instance.output_norm.values.clone();
+        let eps = self.model.instance.rms_epsilon;
+        let vocab = self.vocab;
+        let mut normed = vec![0.0f32; rows * width];
+        for r in 0..rows {
+            let row = r * width;
+            mantle_ops::norm::rms_norm(
+                &mut normed[row..row + width],
+                &hidden_rows[row..row + width],
+                &norm_weight,
+                eps,
+            );
+        }
+        let mut logits = vec![0.0f32; rows * vocab];
+        project_rows(
+            &mut logits,
+            &self.model.instance.output,
+            &normed,
+            rows,
+            &mut self.model.scratch.quant_q16,
+            &mut self.model.scratch.quant_scales,
+        )?;
+        Ok((0..rows)
+            .map(|r| argmax(&logits[r * vocab..(r + 1) * vocab]))
+            .collect())
+    }
+}

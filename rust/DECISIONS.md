@@ -220,7 +220,6 @@ with f64 accumulators, exact `exp` in the attention softmax until `fast_exp` is
 measured against the oracle (ADR-006), and deterministic reduction order.
 
 Consequences: no Go-equivalence tests exist for these architectures, and their
-fixtures are generated from the reference instead (`rust/oracle/sigma/` on
-branch `park/sigma`, where the Sigma implementation is parked). A
+fixtures are generated from the reference instead (`rust/oracle/sigma/`). A
 change that touches the diffusion path is gated on committed-token equality in
 f32 mode plus the recorded per-NFE tolerances, not on bit identity.

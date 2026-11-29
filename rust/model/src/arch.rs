@@ -17,8 +17,8 @@ use crate::error::ModelError;
 use crate::modelspec::{
     ArchSpec, afmoe_spec, falcon_h1_spec, gemma_spec, gemma3_conditional_spec, gemma3_spec,
     gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, lfm2_spec, lfm3_omni_spec,
-    lfm3_spec, lfm3_vl_spec, llama_spec, mistral_spec, mistral3_spec, qwen3_spec, qwen35_spec,
-    smol_lm3_spec,
+    lfm3_spec, lfm3_vl_spec, llama_spec, mistral_spec, mistral3_spec, nemotron_labs_sigma_spec,
+    qwen3_spec, qwen35_spec, smol_lm3_spec,
 };
 
 /// Deserializes `T`, turning JSON `null` into `T::default()` like Go does.
@@ -831,6 +831,10 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
     if has_arch("dspark") {
         return Err(ModelError::Dspark);
     }
+    if has_arch("nemotron_labs_sigma") || has_arch("nemotronslabsigma") {
+        apply_sigma_rope_geometry(cfg);
+        return Ok(nemotron_labs_sigma_spec());
+    }
     if has_arch("falcon_h1") {
         return Ok(falcon_h1_spec());
     }
@@ -914,6 +918,36 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
         model_type: cfg.model_type.clone(),
         architectures: cfg.architectures.clone(),
     })
+}
+
+/// The YaRN factor of a `nemotron_labs_sigma` config.
+///
+/// `_yarn_inv_freq` ignores the nominal `factor` and uses
+/// `max_position_embeddings / original_max_position_embeddings` (0.25 at 4096
+/// context, 0.5 at 8192), which is the geometry the model was trained with.
+/// Taking the config's explicit 16.0 would be silently wrong, so both rope
+/// objects are rewritten here, where detection already mutates the config.
+fn apply_sigma_rope_geometry(cfg: &mut HFConfig) {
+    let original = cfg
+        .rope_parameters
+        .as_ref()
+        .map(|params| params.original_max_position_embeddings)
+        .or_else(|| {
+            cfg.rope_scaling
+                .as_ref()
+                .map(|scaling| scaling.original_max_position_embeddings)
+        })
+        .unwrap_or(0);
+    if original <= 0 || cfg.max_position_embeddings <= 0 {
+        return;
+    }
+    let factor = cfg.max_position_embeddings as f64 / original as f64;
+    if let Some(params) = cfg.rope_parameters.as_mut() {
+        params.factor = factor;
+    }
+    if let Some(scaling) = cfg.rope_scaling.as_mut() {
+        scaling.factor = factor;
+    }
 }
 
 fn gemma_bf16_multiplier(hidden_size: i64) -> f64 {
