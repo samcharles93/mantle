@@ -1,0 +1,374 @@
+//! Incremental `<think>` splitter.
+//!
+//! Port of `internal/reasoning/splitter.go`. It tracks parser state across
+//! `push` calls so a tag arriving across chunk boundaries is held back until it
+//! can be resolved, then emitted on `flush`.
+//!
+//! Deviation: the Go code lowercases the whole buffer with `strings.ToLower` and
+//! indexes the raw buffer with those offsets. When a non-ASCII rune lowercases
+//! to a different byte length (for example `U+0130` -> `i`), those offsets shift
+//! and Go can slice mid-rune. This port advances by the matched source span
+//! instead, so a tag spelled with such a rune still stays aligned. It also
+//! recognises the two non-ASCII runes whose simple lowercase is a tag letter
+//! (`U+0130` to `i`, `U+212A` to `k`). No model emits tags in those spellings.
+
+/// Kind of a streamed delta.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeltaKind {
+    Content,
+    Reasoning,
+}
+
+/// One ordered piece of output from the splitter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Delta {
+    pub kind: DeltaKind,
+    pub text: String,
+}
+
+/// Final split of the whole stream.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SplitResult {
+    pub content: String,
+    pub reasoning: String,
+}
+
+const THINK_OPEN: &str = "<think>";
+const THINK_CLOSE: &str = "</think>";
+
+/// Incremental thinking-block splitter.
+#[derive(Debug, Default)]
+pub struct Splitter {
+    raw: String,
+    content: String,
+    reasoning: String,
+    cursor: usize,
+    in_think: bool,
+    reasoning_budget: i32,
+    has_reasoning_budget: bool,
+    reasoning_chars: i32,
+}
+
+impl Splitter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the maximum number of reasoning characters to emit. Negative means
+    /// unlimited; unset also means unlimited.
+    pub fn set_reasoning_budget(&mut self, budget: i32) {
+        self.reasoning_budget = budget;
+        self.has_reasoning_budget = true;
+    }
+
+    /// Feed a streamed chunk and return the deltas it completes.
+    pub fn push(&mut self, delta: &str) -> Vec<Delta> {
+        if delta.is_empty() {
+            return Vec::new();
+        }
+        self.raw.push_str(delta);
+        self.process(false)
+    }
+
+    /// Emit text held back in case it was the start of a tag split across
+    /// chunks. Must be called at end of stream.
+    pub fn flush(&mut self) -> Vec<Delta> {
+        self.process(true)
+    }
+
+    pub fn result(&self) -> SplitResult {
+        SplitResult {
+            content: self.content.clone(),
+            reasoning: self.reasoning.clone(),
+        }
+    }
+
+    fn process(&mut self, flush: bool) -> Vec<Delta> {
+        if self.cursor >= self.raw.len() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut i = self.cursor;
+
+        while i < self.raw.len() {
+            if self.in_think {
+                match find_tag(&self.raw[i..], THINK_CLOSE) {
+                    None => {
+                        let mut emit_end = self.raw.len();
+                        if !flush {
+                            emit_end -= partial_suffix_len(&self.raw[i..], THINK_CLOSE.as_bytes());
+                        }
+                        if emit_end > i {
+                            let text = self.raw[i..emit_end].to_owned();
+                            self.append_reasoning(&text, &mut out);
+                        }
+                        i = emit_end;
+                        break;
+                    }
+                    Some((start, end)) => {
+                        let start = i + start;
+                        let end = i + end;
+                        let text = self.raw[i..start].to_owned();
+                        self.append_reasoning(&text, &mut out);
+                        i = end;
+                        self.in_think = false;
+                    }
+                }
+                continue;
+            }
+
+            match find_tag(&self.raw[i..], THINK_OPEN) {
+                None => {
+                    let mut emit_end = self.raw.len();
+                    if !flush {
+                        emit_end -= partial_suffix_len(&self.raw[i..], THINK_OPEN.as_bytes());
+                    }
+                    if emit_end > i {
+                        let text = self.raw[i..emit_end].to_owned();
+                        self.append_content(&text, &mut out);
+                    }
+                    i = emit_end;
+                    break;
+                }
+                Some((start, end)) => {
+                    let start = i + start;
+                    let end = i + end;
+                    if start > i {
+                        let text = self.raw[i..start].to_owned();
+                        self.append_content(&text, &mut out);
+                    }
+                    i = end;
+                    self.in_think = true;
+                }
+            }
+        }
+
+        self.cursor = i;
+        out
+    }
+
+    fn append_content(&mut self, text: &str, out: &mut Vec<Delta>) {
+        if text.is_empty() {
+            return;
+        }
+        self.content.push_str(text);
+        out.push(Delta {
+            kind: DeltaKind::Content,
+            text: text.to_owned(),
+        });
+    }
+
+    fn append_reasoning(&mut self, text: &str, out: &mut Vec<Delta>) {
+        let trimmed = self.limit_reasoning(text);
+        if trimmed.is_empty() {
+            return;
+        }
+        self.reasoning.push_str(&trimmed);
+        out.push(Delta {
+            kind: DeltaKind::Reasoning,
+            text: trimmed,
+        });
+    }
+
+    fn limit_reasoning(&mut self, text: &str) -> String {
+        if !self.has_reasoning_budget || self.reasoning_budget < 0 {
+            return text.to_owned();
+        }
+        let remaining = self.reasoning_budget - self.reasoning_chars;
+        if remaining <= 0 {
+            return String::new();
+        }
+        let count = text.chars().count() as i32;
+        if count <= remaining {
+            self.reasoning_chars += count;
+            return text.to_owned();
+        }
+        self.reasoning_chars = self.reasoning_budget;
+        text.chars().take(remaining as usize).collect()
+    }
+}
+
+/// Case-insensitive tag search, returning the byte range of the matched source
+/// span in `hay`.
+fn find_tag(hay: &str, tag: &str) -> Option<(usize, usize)> {
+    let mut tag_chars = tag.chars();
+    let first = tag_chars.next()?;
+    for (idx, ch) in hay.char_indices() {
+        if !tag_char_matches(ch, first) {
+            continue;
+        }
+        let mut it = hay[idx..].char_indices();
+        let mut ok = true;
+        let mut end = idx;
+        for tc in tag.chars() {
+            match it.next() {
+                Some((off, c)) if tag_char_matches(c, tc) => {
+                    end = idx + off + c.len_utf8();
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            return Some((idx, end));
+        }
+    }
+    None
+}
+
+/// Whether `c` lowercases to the ASCII tag character `t`, for the subset of
+/// non-ASCII characters whose simple lowercase is an ASCII letter in the tags
+/// used here.
+fn tag_char_matches(c: char, t: char) -> bool {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase() == t;
+    }
+    match (c, t) {
+        ('\u{0130}', 'i') => true, // LATIN CAPITAL LETTER I WITH DOT ABOVE
+        ('\u{212A}', 'k') => true, // KELVIN SIGN
+        _ => false,
+    }
+}
+
+/// Longest suffix of `text` that is a proper prefix of `tag`, byte-based and
+/// case-insensitive, matching Go's `partialSuffixLen` on a lowercased buffer.
+fn partial_suffix_len(text: &str, tag: &[u8]) -> usize {
+    let bytes = text.as_bytes();
+    let max_n = tag.len().saturating_sub(1).min(bytes.len());
+    for n in (1..=max_n).rev() {
+        if suffix_matches(&bytes[bytes.len() - n..], &tag[..n]) {
+            return n;
+        }
+    }
+    0
+}
+
+fn suffix_matches(suffix: &[u8], tag_prefix: &[u8]) -> bool {
+    suffix.len() == tag_prefix.len()
+        && suffix
+            .iter()
+            .zip(tag_prefix)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(deltas: &[Delta]) -> Vec<(DeltaKind, &str)> {
+        deltas.iter().map(|d| (d.kind, d.text.as_str())).collect()
+    }
+
+    #[test]
+    fn push_splits_open_and_close() {
+        let mut s = Splitter::new();
+        assert_eq!(
+            kinds(&s.push("<think>abc")),
+            vec![(DeltaKind::Reasoning, "abc")]
+        );
+        assert_eq!(
+            kinds(&s.push("</think>Hello")),
+            vec![(DeltaKind::Content, "Hello")]
+        );
+        assert_eq!(
+            s.result(),
+            SplitResult {
+                content: "Hello".into(),
+                reasoning: "abc".into()
+            }
+        );
+    }
+
+    #[test]
+    fn tag_across_chunks() {
+        let mut s = Splitter::new();
+        assert_eq!(kinds(&s.push("hello")), vec![(DeltaKind::Content, "hello")]);
+        assert!(s.push("<th").is_empty());
+        assert_eq!(
+            kinds(&s.push("ink>reasoning</th")),
+            vec![(DeltaKind::Reasoning, "reasoning")]
+        );
+        assert_eq!(
+            kinds(&s.push("ink>more")),
+            vec![(DeltaKind::Content, "more")]
+        );
+    }
+
+    #[test]
+    fn flush_releases_partial_tag() {
+        let mut s = Splitter::new();
+        assert_eq!(
+            kinds(&s.push("hello<th")),
+            vec![(DeltaKind::Content, "hello")]
+        );
+        assert_eq!(kinds(&s.flush()), vec![(DeltaKind::Content, "<th")]);
+    }
+
+    #[test]
+    fn budget_zero_suppresses_reasoning() {
+        let mut s = Splitter::new();
+        s.set_reasoning_budget(0);
+        let deltas = s.push("<think>secret reasoning</think>visible");
+        assert_eq!(
+            deltas
+                .iter()
+                .filter(|d| d.kind == DeltaKind::Reasoning)
+                .count(),
+            0
+        );
+        assert_eq!(s.result().content, "visible");
+    }
+
+    #[test]
+    fn budget_counts_chars() {
+        let mut s = Splitter::new();
+        s.set_reasoning_budget(5);
+        s.push("<think>ABCDEFGHIJ</think>hello");
+        assert_eq!(s.result().reasoning, "ABCDE");
+        assert_eq!(s.result().content, "hello");
+    }
+
+    #[test]
+    fn budget_negative_is_unlimited() {
+        let mut s = Splitter::new();
+        s.set_reasoning_budget(-1);
+        s.push("<think>all reasoning</think>content");
+        assert_eq!(s.result().reasoning, "all reasoning");
+    }
+
+    #[test]
+    fn preserves_delta_order() {
+        let mut s = Splitter::new();
+        assert_eq!(
+            kinds(&s.push("A<think>R</think>B")),
+            vec![
+                (DeltaKind::Content, "A"),
+                (DeltaKind::Reasoning, "R"),
+                (DeltaKind::Content, "B"),
+            ]
+        );
+    }
+
+    #[test]
+    fn uppercase_and_special_case_tags() {
+        let mut s = Splitter::new();
+        s.push("<THINK>r</THINK>c");
+        assert_eq!(s.result().reasoning, "r");
+        assert_eq!(s.result().content, "c");
+
+        let mut s = Splitter::new();
+        s.push("<th\u{0130}nk>dotless</th\u{0130}nk>c");
+        assert_eq!(s.result().reasoning, "dotless");
+        assert_eq!(s.result().content, "c");
+    }
+
+    #[test]
+    fn unicode_content_preserved() {
+        let mut s = Splitter::new();
+        s.push("héllo 世界 🎉<think>思考</think>ok");
+        assert_eq!(s.result().content, "héllo 世界 🎉ok");
+        assert_eq!(s.result().reasoning, "思考");
+    }
+}

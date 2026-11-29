@@ -1,0 +1,300 @@
+//! The `mantle` binary.
+//!
+//! Today it owns `run`: load an MCF container, resolve and render the chat
+//! template, tokenize, generate, and stream the text out. The other commands
+//! (inspect, pack, quantize, trace) are separate units.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use clap::Parser;
+use mantle_decoding::gen_config::{build_stop_tokens, parse_hf_generation_defaults};
+use mantle_decoding::reasoning::Splitter;
+use mantle_decoding::sampler::{Sampler, SamplerConfig};
+use mantle_engine::forward::Model as ForwardModel;
+use mantle_engine::generate::{Decoder as GenDecoder, Generator};
+use mantle_engine::kv::KvDtype;
+use mantle_engine::loader::{LoadOptions, load_model};
+use mantle_tokenizer::Tokenizer;
+use mantle_tokenizer::from_mcf::{TokenizerPaths, load_tokenizer_bytes};
+use mcf::{File, SectionType};
+use tplparser::resolve::resolve_chat_template;
+use tplparser::{Message, Value, render_prompt_template};
+
+/// Run a model from an MCF container.
+#[derive(Parser, Debug)]
+#[command(
+    name = "mantle",
+    version,
+    about = "Model execution from MCF containers"
+)]
+struct Cli {
+    /// Path to the .mcf model
+    #[arg(short = 'm', long = "model")]
+    model: PathBuf,
+
+    /// User prompt
+    #[arg(long, default_value = "")]
+    prompt: String,
+
+    /// Optional system message
+    #[arg(long)]
+    system: Option<String>,
+
+    /// Maximum tokens to generate; -1 means until a stop token
+    #[arg(short = 'n', long = "steps", default_value_t = 128)]
+    steps: i64,
+
+    /// Sampling temperature; 0 is greedy
+    #[arg(long = "temp", alias = "temperature")]
+    temperature: Option<f32>,
+
+    /// Top-k cut-off
+    #[arg(long = "top-k", alias = "top_k")]
+    top_k: Option<i32>,
+
+    /// Top-p cut-off
+    #[arg(long = "top-p", alias = "top_p")]
+    top_p: Option<f32>,
+
+    /// Repetition penalty
+    #[arg(long = "repeat-penalty", alias = "repeat_penalty")]
+    repeat_penalty: Option<f32>,
+
+    /// Sampling seed
+    #[arg(long, default_value_t = 0)]
+    seed: i64,
+
+    /// Maximum context; 0 uses the model maximum
+    #[arg(long = "max-context", default_value_t = 0)]
+    max_context: usize,
+
+    /// KV cache type
+    #[arg(long = "cache-type", default_value = "f32", value_parser = ["f32", "f16", "q8"])]
+    cache_type: String,
+
+    /// Send the prompt to the model without a chat template
+    #[arg(long = "no-template")]
+    no_template: bool,
+
+    /// Print the prompt token ids
+    #[arg(long = "show-tokens")]
+    show_tokens: bool,
+
+    /// Reasoning budget: -1 unrestricted, 0 suppresses reasoning, N caps it
+    #[arg(long = "reasoning-budget", default_value_t = -1)]
+    reasoning_budget: i32,
+
+    /// Reasoning format: "auto" splits <think> blocks, "none" prints raw text
+    #[arg(long = "reasoning-format", default_value = "auto")]
+    reasoning_format: String,
+
+    /// Override the tokenizer.json path
+    #[arg(long = "tokenizer-json")]
+    tokenizer_json: Option<PathBuf>,
+
+    /// Override the tokenizer_config.json path
+    #[arg(long = "tokenizer-config")]
+    tokenizer_config: Option<PathBuf>,
+}
+
+struct TokenizerDecoder<'a>(&'a Tokenizer);
+
+impl GenDecoder for TokenizerDecoder<'_> {
+    fn decode(&self, ids: &[i32]) -> Result<String, String> {
+        let ids: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
+        self.0.decode(&ids).map_err(|err| err.to_string())
+    }
+
+    fn vocab_size(&self) -> Option<usize> {
+        Some(self.0.decoder_len())
+    }
+}
+
+fn main() {
+    if let Err(err) = run(Cli::parse()) {
+        eprintln!("mantle: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let cache_type = match cli.cache_type.as_str() {
+        "f16" => KvDtype::F16,
+        "q8" => KvDtype::Q8,
+        _ => KvDtype::F32,
+    };
+    let instance = load_model(
+        &cli.model,
+        cli.max_context,
+        &LoadOptions {
+            build_quant_cache: true,
+            cache_type,
+        },
+    )?;
+    let arch = instance.config.arch.clone();
+
+    let container = File::map(&cli.model)?;
+    let paths = TokenizerPaths {
+        tokenizer_json: cli.tokenizer_json.clone(),
+        tokenizer_config: cli.tokenizer_config.clone(),
+    };
+    let (tok_json, tok_cfg) = load_tokenizer_bytes(&container, &paths)?;
+    let tokenizer = Tokenizer::from_slices(&tok_json, &tok_cfg)?;
+
+    let gen_bytes = container
+        .section(SectionType::HF_GENERATION_CONFIG_JSON)
+        .map(|s| container.read_section(s))
+        .transpose()?
+        .unwrap_or_default();
+    let gen_defaults = parse_hf_generation_defaults(&gen_bytes);
+    let hf_cfg = container
+        .section(SectionType::HF_CONFIG_JSON)
+        .map(|s| container.read_section(s))
+        .transpose()?
+        .unwrap_or_default();
+
+    let prompt_text = if cli.no_template {
+        cli.prompt.clone()
+    } else {
+        render_prompt(&cli, &tokenizer, &tok_cfg, &hf_cfg, &arch)?
+    };
+
+    let token_ids: Vec<u32> = tokenizer.encode(&prompt_text)?;
+    if cli.show_tokens {
+        println!("Input tokens ({}): {token_ids:?}", token_ids.len());
+    }
+    let tokens: Vec<i32> = token_ids.iter().map(|&id| id as i32).collect();
+
+    let temperature = cli
+        .temperature
+        .or(gen_defaults.temperature.map(|v| v as f32))
+        .unwrap_or(0.8);
+    let top_k = cli
+        .top_k
+        .or(gen_defaults.top_k.map(|v| v as i32))
+        .unwrap_or(40);
+    let top_p = cli
+        .top_p
+        .or(gen_defaults.top_p.map(|v| v as f32))
+        .unwrap_or(0.95);
+    let repeat_penalty = cli
+        .repeat_penalty
+        .or(gen_defaults.repetition_penalty.map(|v| v as f32))
+        .unwrap_or(1.1);
+    let sampler = Sampler::new(SamplerConfig {
+        seed: cli.seed,
+        temperature,
+        top_k,
+        top_p,
+        repeat_penalty,
+        ..Default::default()
+    });
+
+    let stop = build_stop_tokens(
+        tokenizer.eos_id().map(|id| id as i32).unwrap_or(-1),
+        &gen_defaults.eos_token_ids,
+    );
+
+    let model = ForwardModel::new(instance)?;
+    let decoder = TokenizerDecoder(&tokenizer);
+    let mut generator = Generator::new(model, sampler, decoder, stop);
+
+    let started = Instant::now();
+    let mut stdout = std::io::stdout();
+    let reasoning_enabled = !cli.reasoning_format.eq_ignore_ascii_case("none");
+    let mut splitter = Splitter::new();
+    if reasoning_enabled && cli.reasoning_budget >= 0 {
+        splitter.set_reasoning_budget(cli.reasoning_budget);
+    }
+    let (all_tokens, stats) = {
+        let mut stream = |text: &str| {
+            if reasoning_enabled {
+                for delta in splitter.push(text) {
+                    print!("{}", delta.text);
+                }
+            } else {
+                print!("{text}");
+            }
+            let _ = stdout.flush();
+        };
+        generator.run(&tokens, cli.steps, Some(&mut stream))?
+    };
+    if reasoning_enabled {
+        for delta in splitter.flush() {
+            print!("{}", delta.text);
+        }
+    }
+    println!();
+
+    let elapsed = started.elapsed().as_secs_f64();
+    let generated = stats.tokens_generated;
+    let tps = if elapsed > 0.0 {
+        generated as f64 / elapsed
+    } else {
+        0.0
+    };
+    println!(
+        "Stats: {tps:.2} TPS ({generated} tokens in {elapsed:.2}s, {} prompt tokens, context {})",
+        stats.prompt_tokens,
+        all_tokens.len()
+    );
+    Ok(())
+}
+
+fn render_prompt(
+    cli: &Cli,
+    tokenizer: &Tokenizer,
+    tok_cfg: &[u8],
+    hf_cfg: &[u8],
+    arch: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    // The HF tokenizer config carries the template as a plain string on every
+    // model in the corpus; a missing or non-string value means no template.
+    let cfg_value: serde_json::Value = serde_json::from_slice(tok_cfg).unwrap_or_default();
+    let tokenizer_template = cfg_value
+        .get("chat_template")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let resolved = resolve_chat_template("", tokenizer_template, arch, hf_cfg);
+
+    let bos = tokenizer
+        .bos_id()
+        .map(|id| tokenizer.token_string(id).to_string())
+        .unwrap_or_default();
+    let eos = tokenizer
+        .eos_id()
+        .map(|id| tokenizer.token_string(id).to_string())
+        .unwrap_or_default();
+
+    let mut messages = Vec::new();
+    if let Some(system) = &cli.system {
+        messages.push(Message {
+            role: "system".to_string(),
+            content: Some(Value::String(system.clone())),
+            ..Default::default()
+        });
+    }
+    messages.push(Message {
+        role: "user".to_string(),
+        content: Some(Value::String(cli.prompt.clone())),
+        ..Default::default()
+    });
+
+    let rendered = render_prompt_template(
+        &resolved.template,
+        &bos,
+        &eos,
+        tokenizer.add_bos(),
+        &messages,
+        &[],
+        true,
+        false,
+        arch,
+    );
+    match rendered {
+        Ok(r) if r.matched => Ok(r.output),
+        _ => Ok(cli.prompt.clone()),
+    }
+}

@@ -1,0 +1,25 @@
+//! Mantle model config layer, ported from `internal/model`.
+//!
+//! Scope: HF `config.json` parsing with its `text_config` merge and rope
+//! profile synthesis, architecture detection, the architecture naming tables,
+//! and the load-time RoPE inverse-frequency and cos/sin tables. Weight
+//! loading, tokenizers, sampling and the runtime are not part of this crate.
+
+pub mod arch;
+pub mod error;
+pub mod gomath;
+pub mod modelspec;
+pub mod rope;
+
+pub use arch::{
+    AudioEncoderHFConfig, AudioTowerHFConfig, FlexInt, HFConfig, RopeParams, RopeScalingConfig,
+    SlidingWindowPatternConfig, VisionHFConfig, detect_arch, has_moe, load_hf_config_bytes,
+    round_float32_to_bf16,
+};
+pub use error::ModelError;
+pub use modelspec::{ArchNames, ArchSpec, ExpertFn, NameFn, NameListFn, OutputFn};
+pub use rope::{
+    RopeScaling, RopeTables, apply_rope_scaling, layer_rope_for_config,
+    layer_zero_tail_rope_for_config, precompute_rope_tables, rope_scaling_for_config,
+    rope_table_row, rotary_dim_for_config,
+};

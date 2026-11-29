@@ -1,0 +1,74 @@
+use std::fmt;
+use std::io;
+
+/// Errors produced by the MCF container code.
+///
+/// The variants mirror the sentinel errors in the Go reference
+/// (`ErrInvalidMagic`, `ErrUnsupportedMajor`, `ErrUnsupportedMinor`,
+/// `ErrCorruptFile`) and add the argument/IO cases those functions returned as
+/// ad-hoc errors.
+#[derive(Debug)]
+pub enum McfError {
+    /// Magic bytes are not `MCF\0`, or the fixed header failed its structural
+    /// validity checks (Go reports both as `ErrInvalidMagic`).
+    InvalidMagic,
+    /// The file's major version is not the version this reader implements.
+    UnsupportedMajor(u16),
+    /// A section payload version this reader does not implement.
+    UnsupportedMinor(u32),
+    /// Structurally invalid container or section payload.
+    Corrupt(&'static str),
+    /// A writer/encoder was given input it cannot encode.
+    InvalidInput(&'static str),
+    /// A tensor name is not valid UTF-8 (names are stored as raw bytes).
+    InvalidUtf8(std::str::Utf8Error),
+    /// Audio tokenizer section payload failure; the message matches the Go
+    /// decoder's `audio_tokenizer: ...` diagnostics.
+    AudioTokenizer(String),
+    /// Underlying I/O failure.
+    Io(io::Error),
+}
+
+impl fmt::Display for McfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidMagic => f.write_str("invalid MCF magic"),
+            Self::UnsupportedMajor(major) => {
+                write!(f, "unsupported MCF major version {major}")
+            }
+            Self::UnsupportedMinor(version) => {
+                write!(f, "unsupported MCF minor version {version}")
+            }
+            Self::Corrupt(what) => write!(f, "corrupt MCF file: {what}"),
+            Self::InvalidInput(what) => write!(f, "invalid MCF input: {what}"),
+            Self::InvalidUtf8(err) => write!(f, "invalid UTF-8: {err}"),
+            Self::AudioTokenizer(msg) => f.write_str(msg),
+            Self::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for McfError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::InvalidUtf8(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for McfError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<std::str::Utf8Error> for McfError {
+    fn from(err: std::str::Utf8Error) -> Self {
+        Self::InvalidUtf8(err)
+    }
+}
+
+/// Result alias used throughout the crate.
+pub type Result<T> = std::result::Result<T, McfError>;

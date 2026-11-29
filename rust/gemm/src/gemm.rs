@@ -1,0 +1,1446 @@
+//! Tiled/packed GEMM, ported from `gemm.go`, `gemm_kernel.go`,
+//! `gemm_batch.go` and `gemm_config.go`.
+//!
+//! [`gemm_par`] is the `GemmPar` entry point; [`gemm_par_wt`] is `GemmParWT`,
+//! which computes `C = alpha * A * Wᵀ + beta * C` for the weight layout every
+//! projection uses.
+//!
+//! The per-output floating-point order is preserved exactly. For one output
+//! element, every SIMD kernel accumulates `c = fma(b, a, c)` over k in
+//! ascending order; the trailing columns of a tile (fewer than eight) use
+//! separate multiply and add. The scalar tails are not fused, and the port
+//! keeps that. Go updates one C row at a time with four accumulators; this
+//! port runs a register-blocked 6x16 micro-kernel over the same outputs,
+//! which changes which independent outputs share a pass and nothing else.
+//!
+//! # A Go bug preserved on purpose
+//!
+//! `blockUpdateGenericSIMD` and the unpacked `blockUpdateAlpha1SIMD` read the
+//! B tile's 32-column chunk at `kk*Stride + j` instead of `kk*Stride + j0 + j`.
+//! For the second and later column tiles (`j0 > 0`) that reads columns
+//! `[0, 32)` instead of `[j0, j0+32)`. The packed kernel does not have the
+//! bug. The consequence is in the Go reference too: serial `GemmPar`
+//! (`workers <= 1`) passes a nil pack buffer and takes the unpacked kernel, so
+//! its result can differ from the parallel call, which packs and takes the
+//! correct path. This port reproduces both results.
+//!
+//! `GemmPar` never sets `GemmConfig::b_transposed`; `GemmParWT` is the
+//! transposed entry. `gemm_par` ignores that flag (no runtime caller sets it).
+
+use mantle_kernels::{cpu, parallel};
+use mcf::{DType, bf16_to_f32, fp16_to_f32};
+use rayon::prelude::*;
+
+/// Default tile sizes, matching `gemm_config.go` (tuned for 256³).
+pub const DEFAULT_TILE_M: usize = 32;
+pub const DEFAULT_TILE_N: usize = 32;
+pub const DEFAULT_TILE_K: usize = 16;
+pub const MAX_TILE_M: usize = 64;
+pub const MAX_TILE_N: usize = 64;
+pub const MAX_TILE_K: usize = 64;
+
+/// A row-major f32 matrix view (the `Mat` fields the GEMM reads).
+#[derive(Clone, Copy, Debug)]
+pub struct MatRef<'a> {
+    pub rows: usize,
+    pub cols: usize,
+    pub stride: usize,
+    pub data: &'a [f32],
+}
+
+/// A row-major f32 matrix view for the output.
+#[derive(Debug)]
+pub struct MatMut<'a> {
+    pub rows: usize,
+    pub cols: usize,
+    pub stride: usize,
+    pub data: &'a mut [f32],
+}
+
+/// Runtime-configurable tiling parameters (`TilingConfig`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TilingConfig {
+    pub tile_m: usize,
+    pub tile_n: usize,
+    pub tile_k: usize,
+}
+
+impl TilingConfig {
+    pub fn to_gemm_config(self) -> GemmConfig {
+        GemmConfig {
+            tile_m: self.tile_m,
+            tile_n: self.tile_n,
+            tile_k: self.tile_k,
+            use_simd: true,
+            use_packed_b: true,
+            b_transposed: false,
+        }
+    }
+}
+
+/// Tiling plus execution flags (`GemmConfig`). `use_simd` and `use_packed_b`
+/// are carried for parity with the Go struct; the kernels dispatch on the
+/// host ISA instead, as the Go code does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GemmConfig {
+    pub tile_m: usize,
+    pub tile_n: usize,
+    pub tile_k: usize,
+    pub use_simd: bool,
+    pub use_packed_b: bool,
+    pub b_transposed: bool,
+}
+
+fn env_tile(name: &str) -> Option<usize> {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+}
+
+/// `DefaultTilingConfig`: defaults with `MANTLE_TILE_M/N/K` overrides.
+pub fn default_tiling_config() -> TilingConfig {
+    TilingConfig {
+        tile_m: env_tile("MANTLE_TILE_M").unwrap_or(DEFAULT_TILE_M),
+        tile_n: env_tile("MANTLE_TILE_N").unwrap_or(DEFAULT_TILE_N),
+        tile_k: env_tile("MANTLE_TILE_K").unwrap_or(DEFAULT_TILE_K),
+    }
+}
+
+/// `DefaultGemmConfig`.
+pub fn default_gemm_config() -> GemmConfig {
+    default_tiling_config().to_gemm_config()
+}
+
+/// `SelectGemmConfig`: raises `tile_k` for wider inner dimensions, then clamps
+/// every tile to `[1, maxTile*]`.
+pub fn select_gemm_config(_m: usize, k: usize, _n: usize) -> GemmConfig {
+    let mut cfg = default_gemm_config();
+    cfg.tile_k = if k >= 192 {
+        32
+    } else if k >= 96 {
+        24
+    } else {
+        cfg.tile_k
+    };
+    cfg.tile_m = clamp_tile(cfg.tile_m, MAX_TILE_M);
+    cfg.tile_n = clamp_tile(cfg.tile_n, MAX_TILE_N);
+    cfg.tile_k = clamp_tile(cfg.tile_k, MAX_TILE_K);
+    cfg
+}
+
+fn clamp_tile(v: usize, max: usize) -> usize {
+    v.clamp(1, max)
+}
+
+fn check_mat(data: &[f32], rows: usize, cols: usize, stride: usize, what: &str) {
+    assert!(stride >= cols, "{what}: stride shorter than cols");
+    if rows == 0 || cols == 0 {
+        return;
+    }
+    let needed = (rows - 1)
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(cols))
+        .unwrap_or_else(|| panic!("{what}: dimensions overflow"));
+    assert!(
+        data.len() >= needed,
+        "{what}: buffer holds {} elements, need {needed}",
+        data.len()
+    );
+}
+
+fn check_tiles(cfg: &GemmConfig) {
+    assert!(
+        cfg.tile_m > 0 && cfg.tile_n > 0 && cfg.tile_k > 0,
+        "gemm: tile dimensions must be positive"
+    );
+    assert!(
+        cfg.tile_m <= MAX_TILE_M && cfg.tile_n <= MAX_TILE_N && cfg.tile_k <= MAX_TILE_K,
+        "gemm: tile exceeds max tile size"
+    );
+}
+
+/// `GemmPar`: `C = alpha*A*B + beta*C`, blocked and parallel over output rows.
+///
+/// `workers <= 0` uses the current rayon thread count. Serial calls
+/// (`workers <= 1`) take the same unpacked kernel as Go, including the
+/// 32-column bug described in the module docs.
+///
+/// # Panics
+///
+/// Go's contract: panics with `"gemm: dimension mismatch"` on bad shapes.
+/// Additionally panics on tile sizes outside `1..=64` and on short buffers.
+pub fn gemm_par(
+    cfg: GemmConfig,
+    c: &mut MatMut<'_>,
+    a: &MatRef<'_>,
+    b: &MatRef<'_>,
+    alpha: f32,
+    beta: f32,
+    workers: isize,
+) {
+    assert!(
+        a.cols == b.rows && c.rows == a.rows && c.cols == b.cols,
+        "gemm: dimension mismatch"
+    );
+    if c.rows == 0 || c.cols == 0 {
+        return;
+    }
+    check_tiles(&cfg);
+    check_mat(a.data, a.rows, a.cols, a.stride, "gemm A");
+    check_mat(b.data, b.rows, b.cols, b.stride, "gemm B");
+    check_mat(c.data, c.rows, c.cols, c.stride, "gemm C");
+
+    let mut workers = if workers <= 0 {
+        parallel_workers()
+    } else {
+        workers as usize
+    };
+    workers = workers.min(c.rows);
+    if workers <= 1 {
+        // Go passes a nil pack buffer on the serial path, selecting the
+        // unpacked kernel.
+        let mut empty: [f32; 0] = [];
+        gemm_range_rows(&cfg, c, a, b, alpha, beta, 0, &mut empty);
+        return;
+    }
+    parallel::init();
+    workers = workers.min(rayon::current_num_threads().max(1));
+    if workers <= 1 {
+        let mut empty: [f32; 0] = [];
+        gemm_range_rows(&cfg, c, a, b, alpha, beta, 0, &mut empty);
+        return;
+    }
+
+    let chunk = c.rows.div_ceil(workers);
+    let ranges: Vec<(usize, usize)> = (0..c.rows)
+        .step_by(chunk)
+        .map(|rs| (rs, (rs + chunk).min(c.rows)))
+        .collect();
+    let cols = c.cols;
+    let stride = c.stride;
+    let parts: Vec<Vec<f32>> = ranges
+        .par_iter()
+        .map(|&(rs, re)| {
+            let width = re - rs;
+            let mut buf = vec![0.0f32; width * cols];
+            for (local, row) in (rs..re).enumerate() {
+                buf[local * cols..(local + 1) * cols]
+                    .copy_from_slice(&c.data[row * stride..row * stride + cols]);
+            }
+            let mut local_c = MatMut {
+                rows: width,
+                cols,
+                stride: cols,
+                data: &mut buf,
+            };
+            let mut pack_b = vec![0.0f32; MAX_TILE_K * MAX_TILE_N];
+            gemm_range_rows(&cfg, &mut local_c, a, b, alpha, beta, rs, &mut pack_b);
+            buf
+        })
+        .collect();
+    copy_back(c, &ranges, &parts, cols, stride);
+}
+
+fn copy_back(
+    c: &mut MatMut<'_>,
+    ranges: &[(usize, usize)],
+    parts: &[Vec<f32>],
+    cols: usize,
+    stride: usize,
+) {
+    for (&(rs, re), buf) in ranges.iter().zip(parts) {
+        for (local, row) in (rs..re).enumerate() {
+            c.data[row * stride..row * stride + cols]
+                .copy_from_slice(&buf[local * cols..(local + 1) * cols]);
+        }
+    }
+}
+
+fn parallel_workers() -> usize {
+    parallel::init();
+    rayon::current_num_threads().max(1)
+}
+
+fn normalize_workers(workers: isize, tiles: usize) -> usize {
+    let requested = if workers <= 0 {
+        parallel_workers()
+    } else {
+        workers as usize
+    };
+    requested.min(tiles).min(parallel_workers()).max(1)
+}
+
+/// Writes weight rows `[0, c.rows)`; `row_base` is the corresponding first A
+/// row.
+#[allow(clippy::too_many_arguments)]
+fn gemm_range_rows(
+    cfg: &GemmConfig,
+    c: &mut MatMut<'_>,
+    a: &MatRef<'_>,
+    b: &MatRef<'_>,
+    alpha: f32,
+    beta: f32,
+    row_base: usize,
+    pack_b: &mut [f32],
+) {
+    if alpha == 1.0 && beta == 0.0 {
+        gemm_alpha1_beta0(cfg, c, a, b, row_base, pack_b);
+        return;
+    }
+
+    if beta == 0.0 {
+        for i in 0..c.rows {
+            c.data[i * c.stride..i * c.stride + c.cols].fill(0.0);
+        }
+    } else if beta != 1.0 {
+        for i in 0..c.rows {
+            let row = &mut c.data[i * c.stride..i * c.stride + c.cols];
+            for v in row.iter_mut() {
+                *v *= beta;
+            }
+        }
+    }
+
+    let tm = cfg.tile_m;
+    let tn = cfg.tile_n;
+    let tk = cfg.tile_k;
+    let n = b.cols;
+    let k = a.cols;
+    for i0 in (0..c.rows).step_by(tm) {
+        let i_max = (i0 + tm).min(c.rows);
+        for k0 in (0..k).step_by(tk) {
+            let k_max = (k0 + tk).min(k);
+            for j0 in (0..n).step_by(tn) {
+                let j_max = (j0 + tn).min(n);
+                block_update_generic(c, a, b, alpha, row_base, i0, i_max, j0, j_max, k0, k_max);
+            }
+        }
+    }
+}
+
+fn gemm_alpha1_beta0(
+    cfg: &GemmConfig,
+    c: &mut MatMut<'_>,
+    a: &MatRef<'_>,
+    b: &MatRef<'_>,
+    row_base: usize,
+    pack_b: &mut [f32],
+) {
+    let tm = cfg.tile_m;
+    let tn = cfg.tile_n;
+    let tk = cfg.tile_k;
+    let avx2 = cpu::features().avx2;
+
+    if avx2 && pack_b.len() >= tk * tn {
+        // Packed path (parallel workers).
+        for i in 0..c.rows {
+            c.data[i * c.stride..i * c.stride + c.cols].fill(0.0);
+        }
+        let n = b.cols;
+        let k = a.cols;
+        for k0 in (0..k).step_by(tk) {
+            let k_max = (k0 + tk).min(k);
+            let k_inner = k_max - k0;
+            for j0 in (0..n).step_by(tn) {
+                let j_max = (j0 + tn).min(n);
+                let width = j_max - j0;
+                if pack_b.len() < k_inner * width {
+                    for i0 in (0..c.rows).step_by(tm) {
+                        let i_max = (i0 + tm).min(c.rows);
+                        block_update_alpha1(c, a, b, row_base, i0, i_max, j0, j_max, k0, k_max);
+                    }
+                    continue;
+                }
+                pack_b_tile(pack_b, b, k0, k_max, j0, j_max);
+                for i0 in (0..c.rows).step_by(tm) {
+                    let i_max = (i0 + tm).min(c.rows);
+                    block_update_alpha1_packed(
+                        c, a, pack_b, 0, row_base, i0, i_max, j0, width, k0, k_inner,
+                    );
+                }
+            }
+        }
+        return;
+    }
+
+    // Unpacked path (serial call: Go passes a nil pack buffer).
+    for i in 0..c.rows {
+        c.data[i * c.stride..i * c.stride + c.cols].fill(0.0);
+    }
+    let n = b.cols;
+    let k = a.cols;
+    for i0 in (0..c.rows).step_by(tm) {
+        let i_max = (i0 + tm).min(c.rows);
+        for k0 in (0..k).step_by(tk) {
+            let k_max = (k0 + tk).min(k);
+            for j0 in (0..n).step_by(tn) {
+                let j_max = (j0 + tn).min(n);
+                block_update_alpha1(c, a, b, row_base, i0, i_max, j0, j_max, k0, k_max);
+            }
+        }
+    }
+}
+
+/// `packBTile`: `dst[kk*width+jj] = B[k0+kk, j0+jj]`.
+fn pack_b_tile(dst: &mut [f32], b: &MatRef<'_>, k0: usize, k_max: usize, j0: usize, j_max: usize) {
+    let width = j_max - j0;
+    let k_inner = k_max - k0;
+    if width == 0 || k_inner == 0 {
+        return;
+    }
+    assert!(
+        width <= MAX_TILE_N && k_inner <= MAX_TILE_K,
+        "packBTile exceeds max tile size"
+    );
+    for kk in 0..k_inner {
+        let src = (k0 + kk) * b.stride + j0;
+        dst[kk * width..(kk + 1) * width].copy_from_slice(&b.data[src..src + width]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn block_update_generic(
+    c: &mut MatMut<'_>,
+    a: &MatRef<'_>,
+    b: &MatRef<'_>,
+    alpha: f32,
+    row_base: usize,
+    i0: usize,
+    i_max: usize,
+    j0: usize,
+    j_max: usize,
+    k0: usize,
+    k_max: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if cpu::features().avx2 {
+            // SAFETY: avx2 detected; all slices below are bounds-checked
+            // before the intrinsic loads.
+            unsafe {
+                avx2::update_generic(c, a, b, alpha, row_base, i0, i_max, j0, j_max, k0, k_max);
+            }
+            return;
+        }
+    }
+    let width = j_max - j0;
+    for i in i0..i_max {
+        let a_row = (row_base + i) * a.stride;
+        let c_off = i * c.stride + j0;
+        for kk in k0..k_max {
+            let aik = a.data[a_row + kk] * alpha;
+            let b_off = kk * b.stride + j0;
+            for j in 0..width {
+                c.data[c_off + j] += aik * b.data[b_off + j];
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn block_update_alpha1(
+    c: &mut MatMut<'_>,
+    a: &MatRef<'_>,
+    b: &MatRef<'_>,
+    row_base: usize,
+    i0: usize,
+    i_max: usize,
+    j0: usize,
+    j_max: usize,
+    k0: usize,
+    k_max: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if cpu::features().avx2 {
+            // SAFETY: avx2 detected; slices bounds-checked before loads.
+            unsafe {
+                avx2::update_alpha1(c, a, b, row_base, i0, i_max, j0, j_max, k0, k_max);
+            }
+            return;
+        }
+    }
+    let width = j_max - j0;
+    for i in i0..i_max {
+        let a_row = (row_base + i) * a.stride;
+        let c_off = i * c.stride + j0;
+        for kk in k0..k_max {
+            let aik = a.data[a_row + kk];
+            let b_off = kk * b.stride + j0;
+            for j in 0..width {
+                c.data[c_off + j] += aik * b.data[b_off + j];
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn block_update_alpha1_packed(
+    c: &mut MatMut<'_>,
+    a: &MatRef<'_>,
+    pack_b: &[f32],
+    c_col_base: usize,
+    row_base: usize,
+    i0: usize,
+    i_max: usize,
+    j0: usize,
+    width: usize,
+    k0: usize,
+    k_inner: usize,
+) {
+    if width == 0 || k_inner == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if cpu::features().avx2 {
+            // SAFETY: avx2 detected; pack_b holds k_inner*width values and
+            // the columns are bounds-checked before loads.
+            unsafe {
+                avx2::update_alpha1_packed(
+                    c, a, pack_b, c_col_base, row_base, i0, i_max, j0, width, k0, k_inner,
+                );
+            }
+            return;
+        }
+    }
+    for i in i0..i_max {
+        let a_row = (row_base + i) * a.stride;
+        let c_off = i * c.stride + (j0 - c_col_base);
+        for j in 0..width {
+            for kk in 0..k_inner {
+                let aik = a.data[a_row + k0 + kk];
+                c.data[c_off + j] += aik * pack_b[kk * width + j];
+            }
+        }
+    }
+}
+
+// --- GEMM with a transposed weight operand (GemmParWT) ----------------------
+
+/// Weight operand for [`gemm_par_wt`]: f32 data, or f16/bf16 raw bytes in the
+/// standard `[out, in]` layout.
+#[derive(Clone, Copy, Debug)]
+pub enum WeightRef<'a> {
+    F32(MatRef<'a>),
+    Raw {
+        rows: usize,
+        cols: usize,
+        stride: usize,
+        dtype: DType,
+        raw: &'a [u8],
+    },
+}
+
+impl WeightRef<'_> {
+    fn rows(&self) -> usize {
+        match self {
+            Self::F32(m) => m.rows,
+            Self::Raw { rows, .. } => *rows,
+        }
+    }
+    fn cols(&self) -> usize {
+        match self {
+            Self::F32(m) => m.cols,
+            Self::Raw { cols, .. } => *cols,
+        }
+    }
+    fn mat_elem(&self, row: usize, col: usize) -> f32 {
+        match self {
+            Self::F32(m) => m.data[row * m.stride + col],
+            Self::Raw {
+                stride, dtype, raw, ..
+            } => {
+                let off = (row * stride + col) * 2;
+                let u = u16::from_le_bytes([raw[off], raw[off + 1]]);
+                match *dtype {
+                    DType::BF16 => bf16_to_f32(u),
+                    DType::F16 => fp16_to_f32(u),
+                    _ => panic!("gemm: GemmParWT supports f32/f16/bf16 weights only"),
+                }
+            }
+        }
+    }
+}
+
+fn supported_weight(w: &WeightRef<'_>) -> bool {
+    match w {
+        WeightRef::F32(_) => true,
+        WeightRef::Raw { dtype, .. } => *dtype == DType::F16 || *dtype == DType::BF16,
+    }
+}
+
+/// `GemmParWT`: `C = alpha*A*Wᵀ + beta*C`, with `A [m,k]`, `W [n,k]`, `C
+/// [m,n]`.
+///
+/// Parallelism is over output columns: each worker packs a weight tile once
+/// and applies it to every row block. `alpha == 1` uses the packed AVX2 path
+/// (even with one worker); any other alpha, or a host without AVX2, uses the
+/// serial per-element fallback. That is exactly Go's choice.
+///
+/// # Panics
+///
+/// Panics with Go's messages on a dimension mismatch or an unsupported weight
+/// dtype.
+pub fn gemm_par_wt(
+    cfg: GemmConfig,
+    c: &mut MatMut<'_>,
+    a: &MatRef<'_>,
+    w: &WeightRef<'_>,
+    alpha: f32,
+    beta: f32,
+    workers: isize,
+) {
+    assert!(
+        a.cols == w.cols() && c.rows == a.rows && c.cols == w.rows(),
+        "gemm: dimension mismatch (want A[m,k] * W[n,k]^T -> C[m,n])"
+    );
+    assert!(
+        supported_weight(w),
+        "gemm: GemmParWT supports f32/f16/bf16 weights only (got quint8 style Raw storage)"
+    );
+    if c.rows == 0 || c.cols == 0 {
+        return;
+    }
+    check_tiles(&cfg);
+    check_mat(a.data, a.rows, a.cols, a.stride, "gemm A");
+    check_mat(c.data, c.rows, c.cols, c.stride, "gemm C");
+    if let WeightRef::F32(m) = w {
+        check_mat(m.data, m.rows, m.cols, m.stride, "gemm W");
+    }
+    let mut cfg = cfg;
+    cfg.b_transposed = true;
+
+    let tk = cfg.tile_k;
+    let tn = cfg.tile_n;
+    if tk == 0 || tn == 0 || !cpu::features().avx2 || alpha != 1.0 {
+        gemm_serial_wt(&cfg, c, a, w, alpha, beta);
+        return;
+    }
+
+    scale_rows_beta(c, 0, c.rows, beta);
+    let n = c.cols;
+    let n_tiles = n.div_ceil(tn);
+    let workers = normalize_workers(workers, n_tiles);
+    let per_worker = n_tiles.div_ceil(workers);
+    let mut ranges = Vec::new();
+    for t in 0..workers {
+        let cs = t * per_worker * tn;
+        if cs >= n {
+            break;
+        }
+        let ce = (cs + per_worker * tn).min(n);
+        ranges.push((cs, ce));
+    }
+    let stride = c.stride;
+    let rows = c.rows;
+    let parts: Vec<Vec<f32>> = ranges
+        .par_iter()
+        .map(|&(cs, ce)| {
+            let width = ce - cs;
+            let mut buf = vec![0.0f32; rows * width];
+            for i in 0..rows {
+                for (jj, slot) in buf[i * width..(i + 1) * width].iter_mut().enumerate() {
+                    *slot = c.data[i * stride + cs + jj];
+                }
+            }
+            let mut local_c = MatMut {
+                rows,
+                cols: width,
+                stride: width,
+                data: &mut buf,
+            };
+            let mut pack_b = vec![0.0f32; MAX_TILE_K * MAX_TILE_N];
+            gemm_range_cols_wt(&cfg, &mut local_c, a, w, cs, ce, cs, &mut pack_b);
+            buf
+        })
+        .collect();
+    for (&(cs, ce), buf) in ranges.iter().zip(&parts) {
+        let width = ce - cs;
+        for i in 0..rows {
+            c.data[i * stride + cs..i * stride + ce]
+                .copy_from_slice(&buf[i * width..(i + 1) * width]);
+        }
+    }
+}
+
+fn scale_rows_beta(c: &mut MatMut<'_>, rs: usize, re: usize, beta: f32) {
+    if beta == 1.0 {
+        return;
+    }
+    for i in rs..re {
+        let row = &mut c.data[i * c.stride..i * c.stride + c.cols];
+        if beta == 0.0 {
+            row.fill(0.0);
+        } else {
+            for v in row.iter_mut() {
+                *v *= beta;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemm_range_cols_wt(
+    cfg: &GemmConfig,
+    c: &mut MatMut<'_>,
+    a: &MatRef<'_>,
+    w: &WeightRef<'_>,
+    cs: usize,
+    ce: usize,
+    c_col_base: usize,
+    pack_b: &mut [f32],
+) {
+    let tm = cfg.tile_m;
+    let tn = cfg.tile_n;
+    let tk = cfg.tile_k;
+    let k = a.cols;
+    for j0 in (cs..ce).step_by(tn) {
+        let j_max = (j0 + tn).min(ce);
+        let width = j_max - j0;
+        for k0 in (0..k).step_by(tk) {
+            let k_max = (k0 + tk).min(k);
+            let k_inner = k_max - k0;
+            pack_b_tile_wt(pack_b, w, k0, k_max, j0, j_max);
+            for i0 in (0..c.rows).step_by(tm) {
+                let i_max = (i0 + tm).min(c.rows);
+                block_update_alpha1_packed(
+                    c, a, pack_b, c_col_base, 0, i0, i_max, j0, width, k0, k_inner,
+                );
+            }
+        }
+    }
+}
+
+/// `packBTileWT`: `dst[kk*width+jj] = decode(W[j0+jj, k0+kk])`.
+fn pack_b_tile_wt(
+    dst: &mut [f32],
+    w: &WeightRef<'_>,
+    k0: usize,
+    k_max: usize,
+    j0: usize,
+    j_max: usize,
+) {
+    let width = j_max - j0;
+    let k_inner = k_max - k0;
+    if width == 0 || k_inner == 0 {
+        return;
+    }
+    assert!(
+        width <= MAX_TILE_N && k_inner <= MAX_TILE_K,
+        "packBTileWT exceeds max tile size"
+    );
+    for jj in 0..width {
+        for kk in 0..k_inner {
+            dst[kk * width + jj] = w.mat_elem(j0 + jj, k0 + kk);
+        }
+    }
+}
+
+fn gemm_serial_wt(
+    cfg: &GemmConfig,
+    c: &mut MatMut<'_>,
+    a: &MatRef<'_>,
+    w: &WeightRef<'_>,
+    alpha: f32,
+    beta: f32,
+) {
+    scale_rows_beta(c, 0, c.rows, beta);
+    if alpha == 0.0 {
+        return;
+    }
+    let tm = cfg.tile_m;
+    let tn = cfg.tile_n;
+    let tk = cfg.tile_k;
+    let k = a.cols;
+    for i0 in (0..c.rows).step_by(tm) {
+        let i_max = (i0 + tm).min(c.rows);
+        for k0 in (0..k).step_by(tk) {
+            let k_max = (k0 + tk).min(k);
+            for j0 in (0..c.cols).step_by(tn) {
+                let j_max = (j0 + tn).min(c.cols);
+                block_update_wt(c, a, w, alpha, i0, i_max, j0, j_max, k0, k_max);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn block_update_wt(
+    c: &mut MatMut<'_>,
+    a: &MatRef<'_>,
+    w: &WeightRef<'_>,
+    alpha: f32,
+    i0: usize,
+    i_max: usize,
+    j0: usize,
+    j_max: usize,
+    k0: usize,
+    k_max: usize,
+) {
+    for i in i0..i_max {
+        let a_base = i * a.stride;
+        let c_base = i * c.stride;
+        for j in j0..j_max {
+            let mut sum = 0.0f32;
+            for k in k0..k_max {
+                sum += a.data[a_base + k] * w.mat_elem(j, k);
+            }
+            c.data[c_base + j] += alpha * sum;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{MatMut, MatRef};
+    use core::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn load(p: *const f32) -> __m256 {
+        // SAFETY: the caller guarantees eight readable f32 at `p`.
+        unsafe { _mm256_loadu_ps(p) }
+    }
+
+    #[inline(always)]
+    unsafe fn store(p: *mut f32, v: __m256) {
+        // SAFETY: the caller guarantees eight writable f32 at `p`.
+        unsafe { _mm256_storeu_ps(p, v) };
+    }
+
+    /// Register-blocked `MR x (8*NV)` update: `MR` C rows by `NV` eight-lane
+    /// column vectors held in registers across the whole k range, so
+    /// `MR * NV` independent FMA chains are in flight (twelve at 6x16, enough
+    /// to cover FMA latency on both ports; Go's kernels run four).
+    ///
+    /// Per output this is exactly Go's sequence: load C, then for each k in
+    /// ascending order `c = fma(b[k], a[k] (* alpha), c)` with B as the first
+    /// operand, then store. Only the grouping of independent outputs differs.
+    ///
+    /// # Safety
+    ///
+    /// avx2 and fma must be available; `c` must address `MR` rows of
+    /// `8*NV` writable values at stride `ldc`, `a` `MR` rows of `kc` values at
+    /// stride `lda`, and `b` `kc` rows of `8*NV` values at stride `ldb`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn micro<const MR: usize, const NV: usize, const SCALE: bool>(
+        c: *mut f32,
+        ldc: usize,
+        a: *const f32,
+        lda: usize,
+        alpha: f32,
+        b: *const f32,
+        ldb: usize,
+        kc: usize,
+    ) {
+        // SAFETY: the caller's contract covers every offset below.
+        unsafe {
+            let mut acc = [[_mm256_setzero_ps(); NV]; MR];
+            for (r, row) in acc.iter_mut().enumerate() {
+                for (v, slot) in row.iter_mut().enumerate() {
+                    *slot = load(c.add(r * ldc + 8 * v));
+                }
+            }
+            for kk in 0..kc {
+                let mut bv = [_mm256_setzero_ps(); NV];
+                for (v, slot) in bv.iter_mut().enumerate() {
+                    *slot = load(b.add(kk * ldb + 8 * v));
+                }
+                for (r, row) in acc.iter_mut().enumerate() {
+                    let x = *a.add(r * lda + kk);
+                    let av = _mm256_set1_ps(if SCALE { x * alpha } else { x });
+                    for (slot, &bvv) in row.iter_mut().zip(&bv) {
+                        *slot = _mm256_fmadd_ps(bvv, av, *slot);
+                    }
+                }
+            }
+            for (r, row) in acc.iter().enumerate() {
+                for (v, &slot) in row.iter().enumerate() {
+                    store(c.add(r * ldc + 8 * v), slot);
+                }
+            }
+        }
+    }
+
+    /// [`micro`] for a runtime row count `1..=6`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn micro_rows<const NV: usize, const SCALE: bool>(
+        mr: usize,
+        c: *mut f32,
+        ldc: usize,
+        a: *const f32,
+        lda: usize,
+        alpha: f32,
+        b: *const f32,
+        ldb: usize,
+        kc: usize,
+    ) {
+        // SAFETY: forwarded caller contract for `mr` rows.
+        unsafe {
+            match mr {
+                6 => micro::<6, NV, SCALE>(c, ldc, a, lda, alpha, b, ldb, kc),
+                5 => micro::<5, NV, SCALE>(c, ldc, a, lda, alpha, b, ldb, kc),
+                4 => micro::<4, NV, SCALE>(c, ldc, a, lda, alpha, b, ldb, kc),
+                3 => micro::<3, NV, SCALE>(c, ldc, a, lda, alpha, b, ldb, kc),
+                2 => micro::<2, NV, SCALE>(c, ldc, a, lda, alpha, b, ldb, kc),
+                _ => micro::<1, NV, SCALE>(c, ldc, a, lda, alpha, b, ldb, kc),
+            }
+        }
+    }
+
+    /// The shared body of Go's three SIMD block updates over a `rows x
+    /// width` C block and `kc` values of k:
+    ///
+    /// - columns below `width / 8 * 8` are fused, one FMA per k;
+    /// - when `bug` is set, the first `width / 32 * 32` of those read B from
+    ///   `b_bug` (B column 0 instead of `j0`), the Go defect described in the
+    ///   module docs; the rest read from `b`;
+    /// - the last `width % 8` columns use a separate multiply and add per k.
+    ///
+    /// `c`, `a` and `b`/`b_bug` point at the block's first C element, the
+    /// first row's `a[k0]` and B row `k0` at the relevant column.
+    ///
+    /// # Safety
+    ///
+    /// avx2 and fma must be available and every pointer must cover the block
+    /// it addresses (`rows` x `width` of C, `rows` x `kc` of A, `kc` x
+    /// `width` of B from `b`, and `kc` x `width / 32 * 32` from `b_bug` when
+    /// `bug` is set).
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn block<const SCALE: bool>(
+        c: *mut f32,
+        ldc: usize,
+        a: *const f32,
+        lda: usize,
+        alpha: f32,
+        b: *const f32,
+        b_bug: *const f32,
+        ldb: usize,
+        rows: usize,
+        width: usize,
+        kc: usize,
+        bug: bool,
+    ) {
+        let w32 = if bug { width / 32 * 32 } else { 0 };
+        let w8 = width / 8 * 8;
+        // SAFETY: the caller's contract covers every block offset below.
+        unsafe {
+            for r0 in (0..rows).step_by(6) {
+                let mr = (rows - r0).min(6);
+                let cr = c.add(r0 * ldc);
+                let ar = a.add(r0 * lda);
+                let mut j = 0;
+                while j < w32 {
+                    micro_rows::<2, SCALE>(
+                        mr,
+                        cr.add(j),
+                        ldc,
+                        ar,
+                        lda,
+                        alpha,
+                        b_bug.add(j),
+                        ldb,
+                        kc,
+                    );
+                    j += 16;
+                }
+                while j + 16 <= w8 {
+                    micro_rows::<2, SCALE>(mr, cr.add(j), ldc, ar, lda, alpha, b.add(j), ldb, kc);
+                    j += 16;
+                }
+                if j < w8 {
+                    micro_rows::<1, SCALE>(mr, cr.add(j), ldc, ar, lda, alpha, b.add(j), ldb, kc);
+                }
+            }
+            for r in 0..rows {
+                for j in w8..width {
+                    let cj = c.add(r * ldc + j);
+                    for kk in 0..kc {
+                        let x = *a.add(r * lda + kk);
+                        let aik = if SCALE { x * alpha } else { x };
+                        *cj += aik * *b.add(kk * ldb + j);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Panics unless `data` holds `rows` rows of `width` values starting at
+    /// `start`, `stride` apart.
+    fn check_block(
+        data: &[f32],
+        start: usize,
+        stride: usize,
+        rows: usize,
+        width: usize,
+        what: &str,
+    ) {
+        if rows == 0 || width == 0 {
+            return;
+        }
+        let end = (rows - 1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(start))
+            .and_then(|v| v.checked_add(width));
+        assert!(
+            end.is_some_and(|e| e <= data.len()),
+            "gemm: {what} block out of range"
+        );
+    }
+
+    /// `blockUpdateGenericSIMD`, including the 32-column `j0` omission.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn update_generic(
+        c: &mut MatMut<'_>,
+        a: &MatRef<'_>,
+        b: &MatRef<'_>,
+        alpha: f32,
+        row_base: usize,
+        i0: usize,
+        i_max: usize,
+        j0: usize,
+        j_max: usize,
+        k0: usize,
+        k_max: usize,
+    ) {
+        let (rows, width, kc) = (i_max - i0, j_max - j0, k_max - k0);
+        check_block(c.data, i0 * c.stride + j0, c.stride, rows, width, "C");
+        check_block(
+            a.data,
+            (row_base + i0) * a.stride + k0,
+            a.stride,
+            rows,
+            kc,
+            "A",
+        );
+        check_block(b.data, k0 * b.stride + j0, b.stride, kc, width, "B");
+        // SAFETY: the three blocks were checked above; the buggy columns
+        // `[0, width/32*32)` lie inside `[0, j0 + width)` of the same B rows.
+        unsafe {
+            block::<true>(
+                c.data.as_mut_ptr().add(i0 * c.stride + j0),
+                c.stride,
+                a.data.as_ptr().add((row_base + i0) * a.stride + k0),
+                a.stride,
+                alpha,
+                b.data.as_ptr().add(k0 * b.stride + j0),
+                b.data.as_ptr().add(k0 * b.stride),
+                b.stride,
+                rows,
+                width,
+                kc,
+                kc > 4,
+            )
+        }
+    }
+
+    /// `blockUpdateAlpha1SIMD`, the unpacked serial `alpha == 1, beta == 0`
+    /// kernel, including the same 32-column `j0` omission.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn update_alpha1(
+        c: &mut MatMut<'_>,
+        a: &MatRef<'_>,
+        b: &MatRef<'_>,
+        row_base: usize,
+        i0: usize,
+        i_max: usize,
+        j0: usize,
+        j_max: usize,
+        k0: usize,
+        k_max: usize,
+    ) {
+        let (rows, width, kc) = (i_max - i0, j_max - j0, k_max - k0);
+        check_block(c.data, i0 * c.stride + j0, c.stride, rows, width, "C");
+        check_block(
+            a.data,
+            (row_base + i0) * a.stride + k0,
+            a.stride,
+            rows,
+            kc,
+            "A",
+        );
+        check_block(b.data, k0 * b.stride + j0, b.stride, kc, width, "B");
+        // SAFETY: as in `update_generic`.
+        unsafe {
+            block::<false>(
+                c.data.as_mut_ptr().add(i0 * c.stride + j0),
+                c.stride,
+                a.data.as_ptr().add((row_base + i0) * a.stride + k0),
+                a.stride,
+                1.0,
+                b.data.as_ptr().add(k0 * b.stride + j0),
+                b.data.as_ptr().add(k0 * b.stride),
+                b.stride,
+                rows,
+                width,
+                kc,
+                kc > 4,
+            )
+        }
+    }
+
+    /// `blockUpdateAlpha1SIMDPacked` (no column defect: the pack starts at
+    /// `j0`).
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn update_alpha1_packed(
+        c: &mut MatMut<'_>,
+        a: &MatRef<'_>,
+        pack_b: &[f32],
+        c_col_base: usize,
+        row_base: usize,
+        i0: usize,
+        i_max: usize,
+        j0: usize,
+        width: usize,
+        k0: usize,
+        k_inner: usize,
+    ) {
+        let rows = i_max - i0;
+        let c_start = i0 * c.stride + (j0 - c_col_base);
+        check_block(c.data, c_start, c.stride, rows, width, "C");
+        check_block(
+            a.data,
+            (row_base + i0) * a.stride + k0,
+            a.stride,
+            rows,
+            k_inner,
+            "A",
+        );
+        check_block(pack_b, 0, width, k_inner, width, "packed B");
+        // SAFETY: the three blocks were checked above.
+        unsafe {
+            block::<false>(
+                c.data.as_mut_ptr().add(c_start),
+                c.stride,
+                a.data.as_ptr().add((row_base + i0) * a.stride + k0),
+                a.stride,
+                1.0,
+                pack_b.as_ptr(),
+                pack_b.as_ptr(),
+                width,
+                rows,
+                width,
+                k_inner,
+                false,
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mat(rows: usize, cols: usize, seed: f32) -> Vec<f32> {
+        (0..rows * cols)
+            .map(|i| ((i as f32) * 0.017 + seed).sin() * 0.5)
+            .collect()
+    }
+
+    /// Go's per-output semantics for the three SIMD block updates, written
+    /// out scalar: fused `b.mul_add(a, c)` per k for columns below
+    /// `width/8*8`, separate multiply and add for the rest, and (unpacked
+    /// kernels with `k_inner > 4`) B read from column `j` instead of `j0 + j`
+    /// for the first `width/32*32` columns.
+    #[allow(clippy::too_many_arguments)]
+    fn reference_block(
+        c: &mut [f32],
+        ldc: usize,
+        a: &[f32],
+        lda: usize,
+        b: &[f32],
+        ldb: usize,
+        alpha: Option<f32>,
+        i0: usize,
+        i_max: usize,
+        j0: usize,
+        width: usize,
+        k0: usize,
+        kc: usize,
+        bug: bool,
+    ) {
+        for i in i0..i_max {
+            for j in 0..width {
+                let src = if bug && kc > 4 && j < width / 32 * 32 {
+                    j
+                } else {
+                    j0 + j
+                };
+                let slot = &mut c[i * ldc + j0 + j];
+                for kk in k0..k0 + kc {
+                    let x = a[i * lda + kk];
+                    let aik = alpha.map_or(x, |al| x * al);
+                    let bv = b[kk * ldb + src];
+                    if j < width / 8 * 8 {
+                        *slot = bv.mul_add(aik, *slot);
+                    } else {
+                        *slot += aik * bv;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn block_updates_match_go_semantics() {
+        if !(cpu::features().avx2 && cpu::features().fma) {
+            return;
+        }
+        let (m, k, n) = (14usize, 24usize, 100usize);
+        let a_data = mat(m, k, 0.37);
+        let b_data = mat(k, n, -0.53);
+        let a = MatRef {
+            rows: m,
+            cols: k,
+            stride: k,
+            data: &a_data,
+        };
+        let b = MatRef {
+            rows: k,
+            cols: n,
+            stride: n,
+            data: &b_data,
+        };
+        let start = mat(m, n, 0.11);
+        for (i0, i_max) in [(0usize, 14usize), (3, 10), (5, 6), (0, 7)] {
+            for (j0, width) in [
+                (0usize, 64usize),
+                (32, 64),
+                (36, 33),
+                (7, 1),
+                (40, 8),
+                (10, 47),
+                (64, 36),
+            ] {
+                for (k0, kc) in [(0usize, 1usize), (2, 4), (3, 5), (0, 16), (5, 17), (0, 24)] {
+                    let bounds = format!("rows {i0}..{i_max} cols {j0}+{width} k {k0}+{kc}");
+                    let alpha = 0.75f32;
+                    for (scaled, bug) in [(true, true), (false, true), (false, false)] {
+                        let mut got = start.clone();
+                        let mut want = start.clone();
+                        let mut cm = MatMut {
+                            rows: m,
+                            cols: n,
+                            stride: n,
+                            data: &mut got,
+                        };
+                        if !bug {
+                            let mut pack = vec![0.0f32; MAX_TILE_K * MAX_TILE_N];
+                            pack_b_tile(&mut pack, &b, k0, k0 + kc, j0, j0 + width);
+                            block_update_alpha1_packed(
+                                &mut cm, &a, &pack, 0, 0, i0, i_max, j0, width, k0, kc,
+                            );
+                        } else if scaled {
+                            block_update_generic(
+                                &mut cm,
+                                &a,
+                                &b,
+                                alpha,
+                                0,
+                                i0,
+                                i_max,
+                                j0,
+                                j0 + width,
+                                k0,
+                                k0 + kc,
+                            );
+                        } else {
+                            block_update_alpha1(
+                                &mut cm,
+                                &a,
+                                &b,
+                                0,
+                                i0,
+                                i_max,
+                                j0,
+                                j0 + width,
+                                k0,
+                                k0 + kc,
+                            );
+                        }
+                        reference_block(
+                            &mut want,
+                            n,
+                            &a_data,
+                            k,
+                            &b_data,
+                            n,
+                            scaled.then_some(alpha),
+                            i0,
+                            i_max,
+                            j0,
+                            width,
+                            k0,
+                            kc,
+                            bug,
+                        );
+                        for (idx, (g, w)) in got.iter().zip(&want).enumerate() {
+                            assert_eq!(
+                                g.to_bits(),
+                                w.to_bits(),
+                                "{bounds} scaled={scaled} bug={bug} at ({}, {})",
+                                idx / n,
+                                idx % n
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn select_config_matches_go() {
+        let cfg = select_gemm_config(256, 256, 256);
+        assert_eq!((cfg.tile_m, cfg.tile_n, cfg.tile_k), (32, 32, 32));
+        let cfg = select_gemm_config(10, 100, 10);
+        assert_eq!(cfg.tile_k, 24);
+        let cfg = select_gemm_config(10, 10, 10);
+        assert_eq!(cfg.tile_k, 16);
+    }
+
+    fn run_par(alpha: f32, beta: f32, m: usize, k: usize, n: usize, workers: isize) -> Vec<f32> {
+        let a = mat(m, k, 0.1);
+        let b = mat(k, n, 0.7);
+        let mut c = mat(m, n, 1.3);
+        let av = MatRef {
+            rows: m,
+            cols: k,
+            stride: k,
+            data: &a,
+        };
+        let bv = MatRef {
+            rows: k,
+            cols: n,
+            stride: n,
+            data: &b,
+        };
+        let mut cv = MatMut {
+            rows: m,
+            cols: n,
+            stride: n,
+            data: &mut c,
+        };
+        let cfg = select_gemm_config(m, k, n);
+        gemm_par(cfg, &mut cv, &av, &bv, alpha, beta, workers);
+        c
+    }
+
+    #[test]
+    fn parallel_rows_match_serial_rows() {
+        // alpha=1, beta=0 makes serial and parallel take different kernels in
+        // Go, so restrict this check to shapes where the unpacked 32-column
+        // bug cannot fire (n <= tile_n).
+        for &(m, k, n) in &[(7usize, 9usize, 8usize), (17, 33, 32)] {
+            let serial = run_par(1.0, 0.0, m, k, n, 1);
+            let parallel = run_par(1.0, 0.0, m, k, n, 4);
+            for (a, b) in serial.iter().zip(&parallel) {
+                assert_eq!(a.to_bits(), b.to_bits(), "m={m} k={k} n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn gemm_matches_direct_definition_small() {
+        let (m, k, n) = (5usize, 6usize, 7usize);
+        let a = mat(m, k, 0.2);
+        let b = mat(k, n, 0.9);
+        let mut c = vec![0.0f32; m * n];
+        let av = MatRef {
+            rows: m,
+            cols: k,
+            stride: k,
+            data: &a,
+        };
+        let bv = MatRef {
+            rows: k,
+            cols: n,
+            stride: n,
+            data: &b,
+        };
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        let mut cfg = select_gemm_config(m, k, n);
+        // Force the generic SIMD path so the direct scalar definition is the
+        // same accumulation order.
+        cfg.tile_m = m;
+        cfg.tile_n = n;
+        cfg.tile_k = k;
+        {
+            let mut cv = MatMut {
+                rows: m,
+                cols: n,
+                stride: n,
+                data: &mut c,
+            };
+            gemm_par(cfg, &mut cv, &av, &bv, alpha, beta, 1);
+        }
+        let mut want = vec![0.0f32; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut sum = 0.0f32;
+                for kk in 0..k {
+                    sum += a[i * k + kk] * b[kk * n + j];
+                }
+                want[i * n + j] = sum;
+            }
+        }
+        for (x, y) in c.iter().zip(&want) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+    }
+
+    #[test]
+    fn wt_matches_direct_definition() {
+        let (m, k, n) = (5usize, 6usize, 7usize);
+        let a = mat(m, k, 0.3);
+        let w = mat(n, k, 0.8);
+        let mut c = vec![0.0f32; m * n];
+        let av = MatRef {
+            rows: m,
+            cols: k,
+            stride: k,
+            data: &a,
+        };
+        let wv = WeightRef::F32(MatRef {
+            rows: n,
+            cols: k,
+            stride: k,
+            data: &w,
+        });
+        let alpha = 0.5f32;
+        let beta = 0.0f32;
+        let cfg = select_gemm_config(m, k, n);
+        {
+            let mut cv = MatMut {
+                rows: m,
+                cols: n,
+                stride: n,
+                data: &mut c,
+            };
+            gemm_par_wt(cfg, &mut cv, &av, &wv, alpha, beta, 1);
+        }
+        let mut want = vec![0.0f32; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut sum = 0.0f32;
+                for kk in 0..k {
+                    sum += a[i * k + kk] * w[j * k + kk];
+                }
+                want[i * n + j] = alpha * sum;
+            }
+        }
+        for (x, y) in c.iter().zip(&want) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+    }
+}

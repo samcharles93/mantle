@@ -1,0 +1,595 @@
+//! Symmetric scalar encoders for the q* and k* families, plus the shared
+//! scale-search helpers used by gq*.
+//!
+//! Each 32-element block gets the scale that minimises its reconstruction
+//! error weighted by x^2. Codes span the full two's-complement range of the bit
+//! width ([-8, 7] at 4 bits); 8-bit codes stay in [-127, 127].
+
+use crate::dtype::DType;
+use crate::error::{McfError, Result};
+use crate::fp::{bf16_from_f32, bf16_to_f32, float32_to_fp16, fp16_to_f32};
+use crate::le;
+use crate::quant_payload::{align64, to_usize};
+
+/// Signed code range writers use for a bit width.
+pub fn quant_code_range(bits: u32) -> (i32, i32) {
+    if bits >= 8 {
+        return (-127, 127);
+    }
+    if bits == 0 {
+        return (0, 0);
+    }
+    let n = 1i32 << (bits - 1);
+    (-n, n - 1)
+}
+
+/// Candidate span for the scale search, as fractions of the largest code
+/// magnitude the group's largest |x| maps onto.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScaleGrid {
+    from: f64,
+    to: f64,
+    steps: u32,
+}
+
+pub(crate) fn grid_for_bits(bits: u32) -> ScaleGrid {
+    if bits >= 8 {
+        ScaleGrid {
+            from: 0.9,
+            to: 1.0,
+            steps: 10,
+        }
+    } else {
+        ScaleGrid {
+            from: 0.85,
+            to: 1.2,
+            steps: 24,
+        }
+    }
+}
+
+/// Scale minimising `sum(x^2 * (x - s*q)^2)`, where `q = clamp(round(x/s))`.
+pub(crate) fn best_scale(x: &[f32], lo: i32, hi: i32, signed: bool, grid: ScaleGrid) -> f32 {
+    let mut amax = 0f32;
+    let mut xm = 0f32;
+    for &value in x {
+        let abs = value.abs();
+        if abs > amax {
+            amax = abs;
+            xm = value;
+        }
+    }
+    if amax == 0.0 {
+        return 0.0;
+    }
+    let mut sign = 1.0f64;
+    if signed && xm > 0.0 && -lo > hi {
+        sign = -1.0;
+    }
+    let nmax = f64::from(-lo);
+    let mut best_score = -1.0f64;
+    let mut best_s = 0.0f64;
+
+    try_scale(
+        x,
+        f64::from(hi),
+        sign,
+        amax,
+        lo,
+        hi,
+        &mut best_score,
+        &mut best_s,
+    );
+    try_scale(x, nmax, sign, amax, lo, hi, &mut best_score, &mut best_s);
+    for step in 0..=grid.steps {
+        let factor = grid.from + (grid.to - grid.from) * f64::from(step) / f64::from(grid.steps);
+        try_scale(
+            x,
+            nmax * factor,
+            sign,
+            amax,
+            lo,
+            hi,
+            &mut best_score,
+            &mut best_s,
+        );
+    }
+    for _ in 0..2 {
+        if best_s == 0.0 {
+            break;
+        }
+        let (score, s) = fit_score(x, 1.0 / best_s, lo, hi);
+        if score <= best_score {
+            break;
+        }
+        best_score = score;
+        best_s = s;
+    }
+    best_s as f32
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_scale(
+    x: &[f32],
+    target: f64,
+    sign: f64,
+    amax: f32,
+    lo: i32,
+    hi: i32,
+    best_score: &mut f64,
+    best_s: &mut f64,
+) {
+    let (score, s) = fit_score(x, sign * target / f64::from(amax), lo, hi);
+    if score > *best_score {
+        *best_score = score;
+        *best_s = s;
+    }
+}
+
+/// Quantizes with the inverse scale and returns the x^2-weighted least-squares
+/// scale for the resulting codes plus its score.
+fn fit_score(x: &[f32], iscale: f64, lo: i32, hi: i32) -> (f64, f64) {
+    let mut sxq = 0f64;
+    let mut sqq = 0f64;
+    for &value in x {
+        let v = f64::from(value);
+        let q = f64::from(clamp_code((v * iscale).round(), lo, hi));
+        let weight = v * v;
+        sxq += weight * v * q;
+        sqq += weight * q * q;
+    }
+    if sqq == 0.0 {
+        return (-1.0, 0.0);
+    }
+    (sxq * sxq / sqq, sxq / sqq)
+}
+
+fn clamp_code(value: f64, lo: i32, hi: i32) -> i32 {
+    if value < f64::from(lo) {
+        return lo;
+    }
+    if value > f64::from(hi) {
+        return hi;
+    }
+    value as i32
+}
+
+/// Fills `q` with the nearest codes under scale `s` and returns the
+/// x^2-weighted squared reconstruction error.
+pub(crate) fn quantize_with_scale(x: &[f32], q: &mut [i8], s: f32, lo: i32, hi: i32) -> f64 {
+    q.fill(0);
+    if s == 0.0 {
+        let mut error = 0f64;
+        for &value in x {
+            let v = f64::from(value);
+            let sq = v * v;
+            error += sq * sq;
+        }
+        return error;
+    }
+    let inv = 1.0 / f64::from(s);
+    let mut error = 0f64;
+    for (slot, &value) in q.iter_mut().zip(x.iter()) {
+        let v = f64::from(value);
+        let code = clamp_code((v * inv).round(), lo, hi);
+        *slot = code as i8;
+        let delta = v - f64::from(s) * f64::from(code);
+        error += v * v * delta * delta;
+    }
+    error
+}
+
+/// Rounds `s` to bf16, also trying the bf16 values either side of it, and
+/// keeps whichever gives the lowest weighted error for `x`, leaving its codes
+/// in `q`.
+pub(crate) fn nearest_bf16_scale(x: &[f32], q: &mut [i8], s: f32, lo: i32, hi: i32) -> u16 {
+    let h = bf16_from_f32(s);
+    if s == 0.0 {
+        quantize_with_scale(x, q, 0.0, lo, hi);
+        return h;
+    }
+    let mut tmp = vec![0i8; x.len()];
+    let mut best = h;
+    let mut best_error = f64::INFINITY;
+    for candidate in [h.wrapping_sub(1), h, h.wrapping_add(1)] {
+        if candidate & 0x7F80 == 0x7F80 || (candidate ^ h) & 0x8000 != 0 {
+            continue;
+        }
+        let error = quantize_with_scale(x, &mut tmp, bf16_to_f32(candidate), lo, hi);
+        if error < best_error {
+            best = candidate;
+            best_error = error;
+            q.copy_from_slice(&tmp);
+        }
+    }
+    best
+}
+
+/// Writes 32 signed codes as `bits`-wide two's-complement fields, LSB first.
+pub(crate) fn pack_codes(dst: &mut [u8], q: &[i8; 32], bits: u32) -> Result<()> {
+    if bits == 0 || bits > 32 {
+        return Err(McfError::InvalidInput("mcf: invalid code block size"));
+    }
+    let expected = (32 * bits / 8) as usize;
+    if dst.len() < expected {
+        return Err(McfError::InvalidInput("mcf: invalid code block size"));
+    }
+    dst.fill(0);
+    match bits {
+        8 => {
+            for (slot, &value) in dst.iter_mut().zip(q.iter()) {
+                *slot = value as u8;
+            }
+        }
+        4 => {
+            for i in (0..32).step_by(2) {
+                dst[i / 2] = ((q[i] as u8) & 0x0F) | ((q[i + 1] as u8) << 4);
+            }
+        }
+        _ => {
+            let mask = (1u32 << bits) - 1;
+            let mut bit_pos = 0usize;
+            for &value in q {
+                let unsigned = u32::from(value as u8) & mask;
+                for bit in 0..bits {
+                    if unsigned >> bit & 1 == 1 {
+                        dst[bit_pos >> 3] |= 1 << (bit_pos & 7);
+                    }
+                    bit_pos += 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_encode_shape(src: &[f32], rows: usize, cols: usize) -> Result<()> {
+    if rows == 0 || cols == 0 {
+        return Err(McfError::InvalidInput("mcf: invalid quant tensor shape"));
+    }
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?;
+    if src.len() != expected {
+        return Err(McfError::InvalidInput(
+            "mcf: quant tensor source length mismatch",
+        ));
+    }
+    if src
+        .iter()
+        .any(|value| value.is_nan() || value.is_infinite())
+    {
+        return Err(McfError::InvalidInput(
+            "mcf: quant tensor contains NaN or Inf",
+        ));
+    }
+    Ok(())
+}
+
+/// Maps a q* bit width to its dtype.
+pub fn q_dtype_for_bits(bits: u32) -> Result<DType> {
+    match bits {
+        8 => Ok(DType::Q8),
+        4 => Ok(DType::Q4),
+        _ => Err(McfError::InvalidInput("mcf: unsupported q* bit width")),
+    }
+}
+
+/// Maps a k* bit width to its dtype.
+pub fn k_dtype_for_bits(bits: u32) -> Result<DType> {
+    match bits {
+        6 => Ok(DType::K6),
+        4 => Ok(DType::K4),
+        3 => Ok(DType::K3),
+        2 => Ok(DType::K2),
+        _ => Err(McfError::InvalidInput("mcf: unsupported k* bit width")),
+    }
+}
+
+/// Encodes a row-major rank-2 tensor as a q4 or q8 payload.
+pub fn encode_q_tensor(src: &[f32], rows: usize, cols: usize, bits: u32) -> Result<Vec<u8>> {
+    let dtype = q_dtype_for_bits(bits)?;
+    check_encode_shape(src, rows, cols)?;
+    let shape = [rows as u64, cols as u64];
+    let size = crate::quant_payload::quant_payload_size(&shape, dtype)?;
+
+    let blocks_per_row = cols.div_ceil(32);
+    let total_blocks = rows
+        .checked_mul(blocks_per_row)
+        .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?;
+    let block_bytes = (32 * bits / 8) as usize;
+    let data_off = to_usize(
+        align64(
+            (total_blocks as u64)
+                .checked_mul(2)
+                .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?,
+        )
+        .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?,
+    )?;
+
+    let total = to_usize(size)?;
+    let mut payload = vec![0u8; total];
+    let (scales, data) = payload.split_at_mut(data_off);
+    let (lo, hi) = quant_code_range(bits);
+    let grid = grid_for_bits(bits);
+    let mut q = [0i8; 32];
+
+    for row in 0..rows {
+        for block in 0..blocks_per_row {
+            let start = block * 32;
+            let end = (start + 32).min(cols);
+            let x = src
+                .get(row * cols + start..row * cols + end)
+                .ok_or(McfError::InvalidInput(
+                    "mcf: quant tensor source length mismatch",
+                ))?;
+            let scale = best_scale(x, lo, hi, true, grid);
+            let h = float32_to_fp16(scale);
+            quantize_with_scale(x, &mut q[..x.len()], fp16_to_f32(h), lo, hi);
+            q[x.len()..].fill(0);
+            let block_index = row * blocks_per_row + block;
+            le::set_u16(scales, block_index * 2, h)
+                .ok_or(McfError::InvalidInput("mcf: quant payload too large"))?;
+            let offset = block_index * block_bytes;
+            let dst = data
+                .get_mut(offset..offset + block_bytes)
+                .ok_or(McfError::InvalidInput("mcf: quant payload too large"))?;
+            pack_codes(dst, &q, bits)?;
+        }
+    }
+    Ok(payload)
+}
+
+/// Encodes a row-major rank-2 tensor as a k2, k3, k4 or k6 payload.
+pub fn encode_k_tensor(src: &[f32], rows: usize, cols: usize, bits: u32) -> Result<Vec<u8>> {
+    let dtype = k_dtype_for_bits(bits)?;
+    check_encode_shape(src, rows, cols)?;
+    let shape = [rows as u64, cols as u64];
+    let size = crate::quant_payload::quant_payload_size(&shape, dtype)?;
+
+    let blocks_per_row = cols.div_ceil(32);
+    let super_per_row = blocks_per_row.div_ceil(8);
+    let total_blocks = rows
+        .checked_mul(blocks_per_row)
+        .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?;
+    let block_bytes = (32 * bits / 8) as usize;
+    let super_bytes = (rows as u64)
+        .checked_mul(super_per_row as u64)
+        .and_then(|value| value.checked_mul(2))
+        .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?;
+    let sub_off = to_usize(
+        align64(super_bytes).ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?,
+    )?;
+    let data_off = to_usize(
+        align64(
+            (sub_off as u64)
+                .checked_add(total_blocks as u64)
+                .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?,
+        )
+        .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?,
+    )?;
+
+    let total = to_usize(size)?;
+    let mut payload = vec![0u8; total];
+    let (supers, rest) = payload.split_at_mut(sub_off);
+    let (subs_area, data) = rest.split_at_mut(data_off - sub_off);
+    let subs = subs_area
+        .get_mut(..total_blocks)
+        .ok_or(McfError::InvalidInput("mcf: quant payload too large"))?;
+    let (lo, hi) = quant_code_range(bits);
+    let grid = grid_for_bits(bits);
+    let mut q = [0i8; 32];
+    let mut best_q = [0i8; 32];
+    let mut block_scales = [0f32; 8];
+
+    for row in 0..rows {
+        for super_block in 0..super_per_row {
+            let b0 = super_block * 8;
+            let b1 = (b0 + 8).min(blocks_per_row);
+            let mut smax = 0f32;
+            for block in b0..b1 {
+                let start = block * 32;
+                let end = (start + 32).min(cols);
+                let x =
+                    src.get(row * cols + start..row * cols + end)
+                        .ok_or(McfError::InvalidInput(
+                            "mcf: quant tensor source length mismatch",
+                        ))?;
+                let scale = best_scale(x, lo, hi, false, grid);
+                block_scales[block - b0] = scale;
+                smax = smax.max(scale);
+            }
+            let h = float32_to_fp16(smax * 32.0 / 63.0);
+            let super_scale = fp16_to_f32(h);
+            le::set_u16(supers, (row * super_per_row + super_block) * 2, h)
+                .ok_or(McfError::InvalidInput("mcf: quant payload too large"))?;
+            for block in b0..b1 {
+                let start = block * 32;
+                let end = (start + 32).min(cols);
+                let x =
+                    src.get(row * cols + start..row * cols + end)
+                        .ok_or(McfError::InvalidInput(
+                            "mcf: quant tensor source length mismatch",
+                        ))?;
+                let sub = fit_sub_scale(
+                    x,
+                    &mut q,
+                    &mut best_q,
+                    block_scales[block - b0],
+                    super_scale,
+                    lo,
+                    hi,
+                );
+                let block_index = row * blocks_per_row + block;
+                *subs
+                    .get_mut(block_index)
+                    .ok_or(McfError::InvalidInput("mcf: quant payload too large"))? = sub;
+                let offset = block_index * block_bytes;
+                let dst = data
+                    .get_mut(offset..offset + block_bytes)
+                    .ok_or(McfError::InvalidInput("mcf: quant payload too large"))?;
+                pack_codes(dst, &best_q, bits)?;
+            }
+        }
+    }
+    Ok(payload)
+}
+
+fn fit_sub_scale(
+    x: &[f32],
+    q: &mut [i8; 32],
+    best_q: &mut [i8; 32],
+    scale: f32,
+    super_scale: f32,
+    lo: i32,
+    hi: i32,
+) -> u8 {
+    best_q.fill(0);
+    if super_scale == 0.0 || scale == 0.0 {
+        return 0;
+    }
+    let base = (scale / super_scale * 32.0).floor() as i64;
+    let start = (base - 1).max(0);
+    let end = (base + 2).min(63);
+    let mut best_error = f64::INFINITY;
+    let mut best = 0u8;
+    let mut u = start;
+    while u <= end {
+        let candidate = super_scale * u as f32 / 32.0;
+        let error = quantize_with_scale(x, &mut q[..x.len()], candidate, lo, hi);
+        if error < best_error {
+            best_error = error;
+            best = u as u8;
+            best_q[..x.len()].copy_from_slice(&q[..x.len()]);
+        }
+        u += 1;
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn splitmix(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn unit(state: &mut u64) -> f64 {
+        (splitmix(state) >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn synthetic_weights(rows: usize, cols: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed;
+        let mut out = vec![0f32; rows * cols];
+        for row in 0..rows {
+            let row_scale = 0.01 + 0.04 * unit(&mut state);
+            for col in 0..cols {
+                let mut value = (unit(&mut state) * 2.0 - 1.0) * row_scale;
+                if splitmix(&mut state).is_multiple_of(200) {
+                    value *= 6.0;
+                }
+                out[row * cols + col] = value as f32;
+            }
+        }
+        out
+    }
+
+    fn absmax_error(x: &[f32], hi: i32) -> f64 {
+        let mut amax = 0f64;
+        for &value in x {
+            amax = amax.max(f64::from(value).abs());
+        }
+        if amax == 0.0 {
+            return 0.0;
+        }
+        let s = amax / f64::from(hi);
+        let mut error = 0f64;
+        for &value in x {
+            let v = f64::from(value);
+            let q = (v / s).round().clamp(f64::from(-hi), f64::from(hi));
+            let delta = v - s * q;
+            error += v * v * delta * delta;
+        }
+        error
+    }
+
+    fn unpack_codes(src: &[u8], bits: u32) -> [i8; 32] {
+        let mut out = [0i8; 32];
+        let mut bit_pos = 0usize;
+        for slot in &mut out {
+            let mut value = 0u32;
+            for bit in 0..bits as usize {
+                if src[bit_pos >> 3] >> (bit_pos & 7) & 1 == 1 {
+                    value |= 1 << bit;
+                }
+                bit_pos += 1;
+            }
+            let shift = 32 - bits;
+            *slot = ((value << shift) as i32 >> shift) as i8;
+        }
+        out
+    }
+
+    #[test]
+    fn best_scale_never_worse_than_absmax() {
+        let data = synthetic_weights(64, 256, 1);
+        for bits in [2u32, 3, 4, 6, 8] {
+            for signed in [false, true] {
+                let (lo, hi) = quant_code_range(bits);
+                let mut new_error = 0f64;
+                let mut old_error = 0f64;
+                let (groups, remainder) = data.as_chunks::<32>();
+                assert!(remainder.is_empty());
+                for group in groups {
+                    let scale = best_scale(group, lo, hi, signed, grid_for_bits(bits));
+                    let mut q = [0i8; 32];
+                    let error = quantize_with_scale(group, &mut q, scale, lo, hi);
+                    let old = absmax_error(group, -lo - i32::from(bits < 8));
+                    assert!(
+                        error <= old * (1.0 + 1e-9),
+                        "bits={bits} signed={signed}: error {error} worse than absmax {old}"
+                    );
+                    new_error += error;
+                    old_error += old;
+                }
+                if bits < 8 {
+                    assert!(
+                        new_error < 0.95 * old_error,
+                        "bits={bits} signed={signed}: total error {new_error} not clearly below absmax {old_error}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn best_scale_zero_group() {
+        assert_eq!(best_scale(&[0f32; 32], -8, 7, true, grid_for_bits(4)), 0.0);
+    }
+
+    #[test]
+    fn pack_codes_round_trip() {
+        for bits in [2u32, 3, 4, 6, 8] {
+            let (lo, hi) = quant_code_range(bits);
+            let mut q = [0i8; 32];
+            for (i, slot) in q.iter_mut().enumerate() {
+                *slot = (lo + (i as i32 % (hi - lo + 1))) as i8;
+            }
+            let mut buf = vec![0u8; (32 * bits / 8) as usize];
+            pack_codes(&mut buf, &q, bits).expect("pack");
+            assert_eq!(unpack_codes(&buf, bits), q, "bits={bits}");
+        }
+    }
+
+    #[test]
+    fn quant_code_ranges() {
+        assert_eq!(quant_code_range(8), (-127, 127));
+        assert_eq!(quant_code_range(4), (-8, 7));
+        assert_eq!(quant_code_range(2), (-2, 1));
+    }
+}

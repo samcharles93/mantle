@@ -1,0 +1,93 @@
+//! Model Container Format (MCF) reader and writer.
+//!
+//! MCF is a single-file, random-access container for model data. All
+//! multi-byte fields are little-endian, section references are absolute file
+//! offsets, sections start on 8-byte boundaries, and quantized payload
+//! sub-regions are 64-byte aligned.
+//!
+//! This is a port of `pkg/mcf` from the Go implementation. Parsing is
+//! bounds-checked and overflow-safe, unknown sections are tolerated, and no
+//! parsing path panics on malformed input.
+//!
+//! ## Deviations from the Go reference
+//!
+//! - [`File::open`] is file-backed and reads sections on demand instead of
+//!   memory-mapping the whole container. [`File::from_bytes`] keeps the
+//!   container resident and can return borrowed section slices. Because a
+//!   file-backed section is not resident, [`File::audio_tokenizer_payload`]
+//!   returns an owned payload.
+//! - [`TensorIndex::name`] returns `Result<&str>`: Rust strings must be valid
+//!   UTF-8, while Go exposed invalid names as unchecked strings. Raw bytes are
+//!   available through [`TensorIndex::name_bytes`].
+//! - Arithmetic that Go performed on wrapping `uint64` (table offsets, name
+//!   ranges, payload geometry) is checked here. Malformed files that Go could
+//!   accidentally accept through wraparound are rejected.
+//! - `QuantInfo` records are decoded explicitly rather than by casting the
+//!   payload to a struct, so Go's pointer-alignment check has no Rust
+//!   equivalent and is not performed.
+//! - The q*/k*/gq* encoders run row-by-row instead of using a worker pool.
+//!   Rows are independent, so the payload is byte-identical.
+//! - [`gq_name`] returns `Option`, and [`ModelInfo`] extras use the typed
+//!   [`ExtrasValue`] enum instead of Go's `any`; callers range-check values
+//!   before converting to `U32`/`F32`.
+//! - [`File::section_data`] returns `Result` rather than Go's `nil` on an
+//!   out-of-range section.
+
+mod audio_tokenizer;
+mod dtype;
+mod error;
+mod fp;
+mod gq;
+mod header;
+mod le;
+mod modelinfo;
+mod quant_encode;
+mod quant_payload;
+mod quantinfo;
+mod reader;
+mod section;
+mod tensor_index;
+mod uq;
+mod writer;
+
+pub use audio_tokenizer::{
+    AUDIO_TOKENIZER_HEADER_SIZE, AUDIO_TOKENIZER_MAGIC, AUDIO_TOKENIZER_VERSION,
+    AudioTokenizerPayload, DecodedAudioTokenizer, decode_audio_tokenizer_section,
+    encode_audio_tokenizer_section,
+};
+pub use dtype::DType;
+pub use error::{McfError, Result};
+pub use fp::{bf16_from_f32, bf16_to_f32, float32_to_fp16, fp16_to_f32};
+pub use gq::{
+    GQPayloadLayout, decode_gq_row, encode_gq_payload, encode_gq_tensor, gq_dtype, gq_name,
+    gq_params, gq_payload_layout_for, is_gq_dtype,
+};
+pub use header::{
+    CURRENT_MAJOR, CURRENT_MINOR, FLAG_TENSOR_DATA_ALIGNED64, HEADER_SIZE, Header, MAGIC,
+};
+pub use modelinfo::{
+    Arch, ExtrasValue, KV_FLOAT32, KV_STRING, KV_UINT32, MODEL_INFO_VERSION_V1, ModelInfo,
+    RopeType, encode_model_info,
+};
+pub use quant_encode::{
+    encode_k_tensor, encode_q_tensor, k_dtype_for_bits, q_dtype_for_bits, quant_code_range,
+};
+pub use quant_payload::{
+    QUANT_BLOCK_SIZE, QUANT_SUPER_BLOCKS, QUANT_SUPER_SIZE, align64, quant_payload_size,
+};
+pub use quantinfo::{
+    QUANT_INFO_HEADER_SIZE, QUANT_INFO_VERSION, QUANT_RECORD_SIZE, QuantDomain, QuantInfo,
+    QuantRecord, encode_quant_info_section, validate_quant_record,
+};
+pub use reader::{File, SECTION_ALIGN};
+pub use section::{SECTION_SIZE, Section, SectionType};
+pub use tensor_index::{
+    TENSOR_INDEX_ENTRY_SIZE, TENSOR_INDEX_FLAG_NAMES_UTF8, TENSOR_INDEX_FLAG_SORTED_BY_NAME,
+    TENSOR_INDEX_HEADER_SIZE, TENSOR_INDEX_VERSION, TensorIndex, TensorIndexEntry,
+    TensorIndexHeader, TensorIndexRecord, encode_tensor_index_section,
+};
+pub use uq::{
+    UQPayloadLayout, decode_uq_row, encode_uq_payload, encode_uq_tensor, is_uq_dtype, uq_bits,
+    uq_dtype_for_bits, uq_payload_layout_for,
+};
+pub use writer::{SectionWriter, WriteTarget, Writer};

@@ -1,0 +1,18 @@
+[package]
+name = "mantle-ops"
+description = "Elementwise and reduction ops ported from Mantle's Go backend"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Standalone crate: the parent workspace at rust/ does not include this crate.
+
+[dependencies]
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bench]]
+name = "ops"
+harness = false

@@ -1,0 +1,347 @@
+//! KV cache storage and writes.
+//!
+//! Port of `core.AttnCache` (`internal/backend/core/types.go:143`) and
+//! `DefaultOps.StoreKV` (`internal/backend/simd/ops_runtime.go:104`).
+//!
+//! Two Go behaviours are easy to get wrong and are preserved deliberately:
+//!
+//! - f32 to f16 **truncates** (`mant >> 13`), it does not round to nearest.
+//!   f32 subnormals become signed zero and f16 overflow becomes infinity.
+//!   `half`'s `f16::from_f32` rounds and would differ on most values.
+//! - q8 rounding is `int32(v * inv + 0.5)` for non-negative and
+//!   `int32(v * inv - 0.5)` for negative, with `int32` truncating toward zero,
+//!   which is round-half-away-from-zero.
+
+/// Positions are materialised in pages of this many entries, matching
+/// `kvCachePageSize`.
+pub const KV_CACHE_PAGE: usize = 256;
+
+/// Element encoding of one cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvDtype {
+    F32,
+    F16,
+    Q8,
+}
+
+/// Backing storage for one attention cache.
+#[derive(Debug)]
+pub enum KvStorage {
+    F32 {
+        k: Vec<f32>,
+        v: Vec<f32>,
+    },
+    F16 {
+        k: Vec<u16>,
+        v: Vec<u16>,
+    },
+    Q8 {
+        k: Vec<i8>,
+        v: Vec<i8>,
+        k_scales: Vec<f32>,
+        v_scales: Vec<f32>,
+    },
+}
+
+/// One layer's KV cache. Positions up to `cap` are materialised; the cache
+/// grows in pages until `cache_len` and then wraps.
+#[derive(Debug)]
+pub struct AttnCache {
+    storage: KvStorage,
+    kv_stride: usize,
+    cache_len: usize,
+    cap: usize,
+}
+
+impl AttnCache {
+    /// Create an empty cache. `cache_len` is the maximum number of positions,
+    /// which the engine sets from the effective context length.
+    pub fn new(dtype: KvDtype, kv_stride: usize, cache_len: usize) -> Self {
+        let storage = match dtype {
+            KvDtype::F32 => KvStorage::F32 {
+                k: Vec::new(),
+                v: Vec::new(),
+            },
+            KvDtype::F16 => KvStorage::F16 {
+                k: Vec::new(),
+                v: Vec::new(),
+            },
+            KvDtype::Q8 => KvStorage::Q8 {
+                k: Vec::new(),
+                v: Vec::new(),
+                k_scales: Vec::new(),
+                v_scales: Vec::new(),
+            },
+        };
+        Self {
+            storage,
+            kv_stride,
+            cache_len,
+            cap: 0,
+        }
+    }
+
+    pub fn dtype(&self) -> KvDtype {
+        match self.storage {
+            KvStorage::F32 { .. } => KvDtype::F32,
+            KvStorage::F16 { .. } => KvDtype::F16,
+            KvStorage::Q8 { .. } => KvDtype::Q8,
+        }
+    }
+
+    pub fn kv_stride(&self) -> usize {
+        self.kv_stride
+    }
+
+    pub fn cache_len(&self) -> usize {
+        self.cache_len
+    }
+
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// Materialise positions up to and including `pos`, in pages, capped at
+    /// `cache_len`. A no-op when already materialised.
+    pub fn ensure_pos(&mut self, pos: usize) {
+        let needed = pos + 1;
+        if needed <= self.cap {
+            return;
+        }
+        let pages = needed.div_ceil(KV_CACHE_PAGE) * KV_CACHE_PAGE;
+        let new_cap = pages.min(self.cache_len);
+        if new_cap <= self.cap {
+            return;
+        }
+        let grow = new_cap - self.cap;
+        let stride = self.kv_stride;
+        match &mut self.storage {
+            KvStorage::F32 { k, v } => {
+                k.resize(k.len() + grow * stride, 0.0);
+                v.resize(v.len() + grow * stride, 0.0);
+            }
+            KvStorage::F16 { k, v } => {
+                k.resize(k.len() + grow * stride, 0);
+                v.resize(v.len() + grow * stride, 0);
+            }
+            KvStorage::Q8 {
+                k,
+                v,
+                k_scales,
+                v_scales,
+            } => {
+                k.resize(k.len() + grow * stride, 0);
+                v.resize(v.len() + grow * stride, 0);
+                k_scales.resize(k_scales.len() + grow, 0.0);
+                v_scales.resize(v_scales.len() + grow, 0.0);
+            }
+        }
+        self.cap = new_cap;
+    }
+
+    /// Write one position. `pos` must already be materialised and inside
+    /// `cache_len`; the caller applies ring wrapping.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the inputs are shorter than `kv_stride`, when `pos` is not
+    /// materialised, or when a q8 scale slot is missing. Go panics on the same
+    /// conditions through slice bounds.
+    pub fn store(&mut self, pos: usize, k: &[f32], v: &[f32]) {
+        assert!(
+            k.len() >= self.kv_stride && v.len() >= self.kv_stride,
+            "kv vectors shorter than stride"
+        );
+        assert!(pos < self.cap, "kv position not materialised");
+        let stride = self.kv_stride;
+        let off = pos * stride;
+        match &mut self.storage {
+            KvStorage::F32 { k: dk, v: dv } => {
+                dk[off..off + stride].copy_from_slice(&k[..stride]);
+                dv[off..off + stride].copy_from_slice(&v[..stride]);
+            }
+            KvStorage::F16 { k: dk, v: dv } => {
+                for i in 0..stride {
+                    dk[off + i] = f32_to_f16_trunc(k[i]);
+                    dv[off + i] = f32_to_f16_trunc(v[i]);
+                }
+            }
+            KvStorage::Q8 {
+                k: dk,
+                v: dv,
+                k_scales,
+                v_scales,
+            } => {
+                store_q8(&k[..stride], &mut dk[off..off + stride], k_scales, pos);
+                store_q8(&v[..stride], &mut dv[off..off + stride], v_scales, pos);
+            }
+        }
+    }
+
+    pub fn k_f32(&self) -> Option<&[f32]> {
+        match &self.storage {
+            KvStorage::F32 { k, .. } => Some(k),
+            _ => None,
+        }
+    }
+
+    pub fn v_f32(&self) -> Option<&[f32]> {
+        match &self.storage {
+            KvStorage::F32 { v, .. } => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn k_f16(&self) -> Option<&[u16]> {
+        match &self.storage {
+            KvStorage::F16 { k, .. } => Some(k),
+            _ => None,
+        }
+    }
+
+    pub fn v_f16(&self) -> Option<&[u16]> {
+        match &self.storage {
+            KvStorage::F16 { v, .. } => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn k_q8(&self) -> Option<(&[i8], &[f32])> {
+        match &self.storage {
+            KvStorage::Q8 { k, k_scales, .. } => Some((k, k_scales)),
+            _ => None,
+        }
+    }
+
+    pub fn v_q8(&self) -> Option<(&[i8], &[f32])> {
+        match &self.storage {
+            KvStorage::Q8 { v, v_scales, .. } => Some((v, v_scales)),
+            _ => None,
+        }
+    }
+}
+
+/// f32 to f16 with Go's truncating conversion.
+///
+/// Reproduces `core.Float32ToFloat16`: the mantissa is shifted right by 13
+/// with no rounding, f32 subnormals become signed zero, and f16 overflow
+/// becomes infinity. NaN stays NaN with the quiet bit set.
+pub fn f32_to_f16_trunc(f: f32) -> u16 {
+    let bits = f.to_bits();
+    let sign = ((bits >> 31) & 1) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x7F_FFFF;
+
+    let (out_exp, out_mant) = match exp {
+        0 => (0u16, 0u16),
+        0xFF => {
+            if mant != 0 {
+                (0x1F, 0x200)
+            } else {
+                (0x1F, 0)
+            }
+        }
+        _ => {
+            let new_exp = exp - 127 + 15;
+            if new_exp >= 31 {
+                (0x1F, 0)
+            } else if new_exp <= 0 {
+                (0, 0)
+            } else {
+                (new_exp as u16, (mant >> 13) as u16)
+            }
+        }
+    };
+    (sign << 15) | (out_exp << 10) | out_mant
+}
+
+/// Per-position q8 quantization, matching `storeQ8`.
+fn store_q8(src: &[f32], dst: &mut [i8], scales: &mut [f32], pos: usize) {
+    let mut max_abs = 0.0f32;
+    for &v in src {
+        let a = if v < 0.0 { -v } else { v };
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    if max_abs == 0.0 {
+        scales[pos] = 0.0;
+        dst.fill(0);
+        return;
+    }
+    scales[pos] = max_abs / 127.0;
+    let inv = 127.0 / max_abs;
+    for (d, &v) in dst.iter_mut().zip(src) {
+        let q = if v < 0.0 {
+            (v * inv - 0.5) as i32
+        } else {
+            (v * inv + 0.5) as i32
+        }
+        .clamp(-127, 127);
+        *d = q as i8;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_truncates_not_rounds() {
+        // 1/3 in f32 has mantissa 0x2AAAAB; Go keeps the top 10 bits, 0x155.
+        assert_eq!(f32_to_f16_trunc(1.0 / 3.0), 0x3555);
+        // Nearest-even would round up to 0x3556.
+        assert_ne!(f32_to_f16_trunc(1.0 / 3.0), 0x3556);
+    }
+
+    #[test]
+    fn half_edge_values() {
+        assert_eq!(f32_to_f16_trunc(0.0), 0x0000);
+        assert_eq!(f32_to_f16_trunc(-0.0), 0x8000);
+        assert_eq!(f32_to_f16_trunc(1.0), 0x3C00);
+        assert_eq!(f32_to_f16_trunc(-2.0), 0xC000);
+        // f32 subnormal flushes to signed zero.
+        assert_eq!(f32_to_f16_trunc(f32::from_bits(1)), 0x0000);
+        assert_eq!(f32_to_f16_trunc(-f32::from_bits(1)), 0x8000);
+        // f16 overflow becomes infinity.
+        assert_eq!(f32_to_f16_trunc(70000.0), 0x7C00);
+        assert_eq!(f32_to_f16_trunc(-70000.0), 0xFC00);
+        // NaN keeps sign and sets the quiet bit.
+        assert_eq!(f32_to_f16_trunc(f32::NAN), 0x7E00);
+        assert_eq!(f32_to_f16_trunc(-f32::NAN), 0xFE00);
+    }
+
+    #[test]
+    fn cache_grows_in_pages_and_caps() {
+        let mut c = AttnCache::new(KvDtype::F32, 4, 600);
+        c.ensure_pos(0);
+        assert_eq!(c.cap(), 256);
+        assert_eq!(c.k_f32().unwrap().len(), 256 * 4);
+        c.ensure_pos(300);
+        assert_eq!(c.cap(), 512);
+        c.ensure_pos(599);
+        assert_eq!(c.cap(), 600);
+        c.ensure_pos(599);
+        assert_eq!(c.cap(), 600);
+    }
+
+    #[test]
+    fn q8_rounds_half_away_from_zero_and_clamps() {
+        let mut c = AttnCache::new(KvDtype::Q8, 4, 8);
+        c.ensure_pos(0);
+        c.store(0, &[1.0, -1.0, 0.5, -0.5], &[0.0, 0.0, 0.0, 0.0]);
+        let (k, scales) = c.k_q8().unwrap();
+        assert_eq!(scales[0], 1.0 / 127.0);
+        assert_eq!(&k[..4], &[127, -127, 64, -64]);
+    }
+
+    #[test]
+    fn zero_vector_q8_gets_zero_scale() {
+        let mut c = AttnCache::new(KvDtype::Q8, 3, 4);
+        c.ensure_pos(0);
+        c.store(0, &[0.0, 0.0, 0.0], &[0.0, 0.0, 0.0]);
+        let (k, scales) = c.k_q8().unwrap();
+        assert_eq!(scales[0], 0.0);
+        assert_eq!(&k[..3], &[0, 0, 0]);
+    }
+}

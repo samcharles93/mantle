@@ -1,0 +1,380 @@
+//! MCF container reader.
+//!
+//! The reader validates the fixed header and section directory eagerly, and
+//! reads section payloads on demand. Opening a file does **not** load tensor
+//! data into memory, so multi-gigabyte containers can be inspected cheaply.
+//! `File::from_bytes` keeps the whole container in memory and can hand out
+//! borrowed section slices; `File::open` is file-backed and copies each
+//! requested section.
+
+use std::fs::File as StdFile;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::Arc;
+
+use memmap2::Mmap;
+
+use crate::audio_tokenizer::{AudioTokenizerPayload, decode_audio_tokenizer_section};
+use crate::error::{McfError, Result};
+use crate::header::{HEADER_SIZE, Header};
+use crate::section::{SECTION_SIZE, Section, SectionType};
+
+/// Section starts must be aligned to this many bytes.
+pub const SECTION_ALIGN: u64 = 8;
+
+enum Backing {
+    Memory(Vec<u8>),
+    Mmap(Arc<Mmap>),
+    Handle(StdFile),
+}
+
+/// A validated MCF container.
+pub struct File {
+    backing: Backing,
+    len: u64,
+    header: Header,
+    sections: Vec<Section>,
+}
+
+impl File {
+    /// Opens and validates an MCF file without mapping or loading its payloads.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let mut file = StdFile::open(path).map_err(|err| {
+            McfError::Io(std::io::Error::new(
+                err.kind(),
+                format!("{}: {err}", path.display()),
+            ))
+        })?;
+        let len = file.metadata()?.len();
+        if len < HEADER_SIZE as u64 {
+            return Err(McfError::Corrupt("file shorter than fixed header"));
+        }
+
+        let mut header_bytes = [0u8; HEADER_SIZE];
+        read_exact_at(&mut file, 0, &mut header_bytes)?;
+        let header = Header::decode(&header_bytes)
+            .ok_or(McfError::Corrupt("file shorter than fixed header"))?;
+        header.validate(len)?;
+
+        let (dir_start, dir_end) = directory_range(&header, len)?;
+        let dir_size = dir_end - dir_start;
+        let dir_len = usize::try_from(dir_size)
+            .map_err(|_| McfError::Corrupt("section directory too large for this platform"))?;
+        let mut dir = vec![0u8; dir_len];
+        read_exact_at(&mut file, dir_start, &mut dir)?;
+        let sections = decode_directory(&dir, header.section_count)?;
+        validate_sections(&sections, &header, len, dir_start, dir_end)?;
+
+        Ok(Self {
+            backing: Backing::Handle(file),
+            len,
+            header,
+            sections,
+        })
+    }
+
+    /// Validates an in-memory container. Section payloads remain borrowed from
+    /// `data`, which this type owns.
+    pub fn from_bytes(data: Vec<u8>) -> Result<Self> {
+        let (len, header, sections) = parse(&data)?;
+        Ok(Self {
+            backing: Backing::Memory(data),
+            len,
+            header,
+            sections,
+        })
+    }
+
+    /// Opens a container through a read-only memory map.
+    ///
+    /// Section and tensor payloads are then borrowed directly from the mapping,
+    /// so multi-gigabyte weights can be read without copying. The mapping is
+    /// treated as immutable: modifying the container while it is mapped is
+    /// undefined behaviour, which is the same contract as `mmap` in the Go
+    /// loader.
+    pub fn map(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let file = StdFile::open(path).map_err(|err| {
+            McfError::Io(std::io::Error::new(
+                err.kind(),
+                format!("{}: {err}", path.display()),
+            ))
+        })?;
+        let len = file.metadata()?.len();
+        if len < HEADER_SIZE as u64 {
+            return Err(McfError::Corrupt("file shorter than fixed header"));
+        }
+        // SAFETY: the file is opened read-only, the mapping is never written
+        // through, and callers are told not to mutate the container.
+        let mmap = Arc::new(unsafe { Mmap::map(&file) }.map_err(|err| {
+            McfError::Io(std::io::Error::new(
+                err.kind(),
+                format!("{}: mmap: {err}", path.display()),
+            ))
+        })?);
+        let (len, header, sections) = parse(&mmap)?;
+        Ok(Self {
+            backing: Backing::Mmap(mmap),
+            len,
+            header,
+            sections,
+        })
+    }
+
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+
+    /// Section directory in file order (the writer stores it sorted by type).
+    pub fn sections(&self) -> &[Section] {
+        &self.sections
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the first section with the given type, matching the Go reader.
+    pub fn section(&self, ty: SectionType) -> Option<&Section> {
+        self.sections.iter().find(|section| section.ty == ty)
+    }
+
+    /// Borrowed container bytes, available only for `from_bytes` files.
+    pub fn data(&self) -> Option<&[u8]> {
+        match &self.backing {
+            Backing::Memory(data) => Some(data),
+            Backing::Mmap(map) => Some(&map[..]),
+            Backing::Handle(_) => None,
+        }
+    }
+
+    /// The shared read-only mapping, when this container was opened with
+    /// [`File::map`]. Cloning the `Arc` keeps the mapping alive independently of
+    /// the `File`, which is what lets weight views outlive the reader.
+    pub fn mapped(&self) -> Option<Arc<Mmap>> {
+        match &self.backing {
+            Backing::Mmap(map) => Some(Arc::clone(map)),
+            _ => None,
+        }
+    }
+
+    /// Borrowed section payload. Returns an error for file-backed containers,
+    /// because the bytes are not resident; use [`File::read_section`] instead.
+    pub fn section_data(&self, section: &Section) -> Result<&[u8]> {
+        match &self.backing {
+            Backing::Memory(data) => {
+                let (start, end) = self.section_range(section)?;
+                data.get(start..end)
+                    .ok_or(McfError::Corrupt("section out of bounds"))
+            }
+            Backing::Mmap(map) => {
+                let (start, end) = self.section_range(section)?;
+                map.get(start..end)
+                    .ok_or(McfError::Corrupt("section out of bounds"))
+            }
+            Backing::Handle(_) => Err(McfError::Corrupt(
+                "section data is not resident for file-backed containers",
+            )),
+        }
+    }
+
+    /// Reads a section payload, copying it out of the container.
+    pub fn read_section(&self, section: &Section) -> Result<Vec<u8>> {
+        let size = usize::try_from(section.size)
+            .map_err(|_| McfError::Corrupt("section too large for this platform"))?;
+        let mut out = vec![0u8; size];
+        match &self.backing {
+            Backing::Memory(data) => {
+                let (start, end) = self.section_range(section)?;
+                let bytes = data
+                    .get(start..end)
+                    .ok_or(McfError::Corrupt("section out of bounds"))?;
+                out.copy_from_slice(bytes);
+                Ok(out)
+            }
+            Backing::Mmap(map) => {
+                let (start, end) = self.section_range(section)?;
+                let bytes = map
+                    .get(start..end)
+                    .ok_or(McfError::Corrupt("section out of bounds"))?;
+                out.copy_from_slice(bytes);
+                Ok(out)
+            }
+            Backing::Handle(file) => {
+                let mut file = file.try_clone()?;
+                read_exact_at(&mut file, section.offset, &mut out)?;
+                Ok(out)
+            }
+        }
+    }
+
+    /// Reads an arbitrary absolute byte range after bounds checking it.
+    pub fn read_range(&self, offset: u64, size: u64) -> Result<Vec<u8>> {
+        let end = offset
+            .checked_add(size)
+            .ok_or(McfError::Corrupt("range offset overflow"))?;
+        if end > self.len {
+            return Err(McfError::Corrupt("range out of bounds"));
+        }
+        let size = usize::try_from(size)
+            .map_err(|_| McfError::Corrupt("range too large for this platform"))?;
+        let mut out = vec![0u8; size];
+        match &self.backing {
+            Backing::Memory(data) => {
+                let start = usize::try_from(offset)
+                    .map_err(|_| McfError::Corrupt("range out of bounds"))?;
+                let end = start
+                    .checked_add(size)
+                    .ok_or(McfError::Corrupt("range out of bounds"))?;
+                let bytes = data
+                    .get(start..end)
+                    .ok_or(McfError::Corrupt("range out of bounds"))?;
+                out.copy_from_slice(bytes);
+                Ok(out)
+            }
+            Backing::Mmap(map) => {
+                let start = usize::try_from(offset)
+                    .map_err(|_| McfError::Corrupt("range out of bounds"))?;
+                let end = start
+                    .checked_add(size)
+                    .ok_or(McfError::Corrupt("range out of bounds"))?;
+                let bytes = map
+                    .get(start..end)
+                    .ok_or(McfError::Corrupt("range out of bounds"))?;
+                out.copy_from_slice(bytes);
+                Ok(out)
+            }
+            Backing::Handle(file) => {
+                let mut file = file.try_clone()?;
+                read_exact_at(&mut file, offset, &mut out)?;
+                Ok(out)
+            }
+        }
+    }
+
+    /// Decodes the optional audio tokenizer section (0x0107).
+    ///
+    /// Returns `None` when the section is absent, mirroring the Go method. A
+    /// present but malformed payload is an error. The returned payload is
+    /// owned because file-backed sections are read on demand.
+    pub fn audio_tokenizer_payload(&self) -> Result<Option<AudioTokenizerPayload>> {
+        let Some(section) = self.section(SectionType::AUDIO_TOKENIZER) else {
+            return Ok(None);
+        };
+        let data = self.read_section(section)?;
+        decode_audio_tokenizer_section(&data).map(|decoded| Some(decoded.to_owned_payload()))
+    }
+
+    fn section_range(&self, section: &Section) -> Result<(usize, usize)> {
+        let end = section
+            .offset
+            .checked_add(section.size)
+            .ok_or(McfError::Corrupt("section offset overflow"))?;
+        if end > self.len {
+            return Err(McfError::Corrupt("section out of bounds"));
+        }
+        let start = usize::try_from(section.offset)
+            .map_err(|_| McfError::Corrupt("section out of bounds"))?;
+        let end = usize::try_from(end).map_err(|_| McfError::Corrupt("section out of bounds"))?;
+        Ok((start, end))
+    }
+}
+
+fn read_exact_at(file: &mut StdFile, offset: u64, buf: &mut [u8]) -> Result<()> {
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(buf)?;
+    Ok(())
+}
+
+/// Validates a container's header and section directory from borrowed bytes.
+fn parse(data: &[u8]) -> Result<(u64, Header, Vec<Section>)> {
+    let len = data.len() as u64;
+    if data.len() < HEADER_SIZE {
+        return Err(McfError::Corrupt("file shorter than fixed header"));
+    }
+    let header_bytes = data
+        .get(0..HEADER_SIZE)
+        .ok_or(McfError::Corrupt("file shorter than fixed header"))?;
+    let header =
+        Header::decode(header_bytes).ok_or(McfError::Corrupt("file shorter than fixed header"))?;
+    header.validate(len)?;
+
+    let (dir_start, dir_end) = directory_range(&header, len)?;
+    let start = usize::try_from(dir_start)
+        .map_err(|_| McfError::Corrupt("section directory out of range"))?;
+    let end = usize::try_from(dir_end)
+        .map_err(|_| McfError::Corrupt("section directory out of range"))?;
+    let dir = data
+        .get(start..end)
+        .ok_or(McfError::Corrupt("section directory out of bounds"))?;
+    let sections = decode_directory(dir, header.section_count)?;
+    validate_sections(&sections, &header, len, dir_start, dir_end)?;
+    Ok((len, header, sections))
+}
+
+fn directory_range(header: &Header, file_len: u64) -> Result<(u64, u64)> {
+    let dir_size = u64::from(header.section_count)
+        .checked_mul(SECTION_SIZE as u64)
+        .ok_or(McfError::Corrupt("section directory size overflow"))?;
+    let dir_start = header.section_dir_offset;
+    if dir_start < u64::from(header.header_size) {
+        return Err(McfError::Corrupt("section directory overlaps header"));
+    }
+    let dir_end = dir_start
+        .checked_add(dir_size)
+        .ok_or(McfError::Corrupt("section directory offset overflow"))?;
+    if dir_end > file_len {
+        return Err(McfError::Corrupt("section directory out of bounds"));
+    }
+    Ok((dir_start, dir_end))
+}
+
+fn decode_directory(dir: &[u8], section_count: u32) -> Result<Vec<Section>> {
+    let count = usize::try_from(section_count)
+        .map_err(|_| McfError::Corrupt("too many sections for this platform"))?;
+    let mut sections = Vec::with_capacity(count);
+    for index in 0..count {
+        sections.push(Section::decode_at(dir, index)?);
+    }
+    Ok(sections)
+}
+
+fn validate_sections(
+    sections: &[Section],
+    header: &Header,
+    file_len: u64,
+    dir_start: u64,
+    dir_end: u64,
+) -> Result<()> {
+    for section in sections {
+        if section.size > file_len {
+            return Err(McfError::Corrupt("section size out of range"));
+        }
+        let end = section
+            .offset
+            .checked_add(section.size)
+            .ok_or(McfError::Corrupt("section offset overflow"))?;
+        if end > file_len {
+            return Err(McfError::Corrupt("section out of bounds"));
+        }
+        if section.offset < u64::from(header.header_size) {
+            return Err(McfError::Corrupt("section overlaps header"));
+        }
+        if ranges_overlap(section.offset, end, dir_start, dir_end) {
+            return Err(McfError::Corrupt("section overlaps section directory"));
+        }
+        if section.offset % SECTION_ALIGN != 0 {
+            return Err(McfError::Corrupt("section offset is not 8-byte aligned"));
+        }
+    }
+    Ok(())
+}
+
+fn ranges_overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
+    a0 < b1 && b0 < a1
+}

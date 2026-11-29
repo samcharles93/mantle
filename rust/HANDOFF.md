@@ -1,0 +1,135 @@
+# Handoff
+
+State as of 2026-11-29. Read `MAP.md` for the plan, `DECISIONS.md` for the ADRs,
+`NOTES.md` for traps and measurements.
+
+## Where the port stands
+
+Workspace `rust/` has three crates integrated, all green (`cargo test --release`,
+407 tests at the last full run):
+
+- `kernels`: BF16 matvec, quantized cached matvec (AVX2, VEX VNNI, AVX-512 VNNI),
+  row-parallel wrappers, physical-core pool cap.
+- `ops`: RMSNorm, LayerNorm, softmax, fast exp, SiLU, GELU, softplus, dot, add,
+  add_scaled, RoPE, with AVX2 and AVX-512 tiers.
+- `tokenizer`: BPE, specials, byte fallback, config loader, and tokenizer payloads
+  from MCF sections with path overrides.
+- `decoding`: sampler (repetition penalty, greedy, top-k, min-p, top-p), the
+  `<think>` reasoning splitter, and `generation_config.json` defaults plus
+  stop-token construction.
+- `attn`: decode attention (`run_attn_heads`) for f32, f16 and q8 KV, ring and
+  sliding windows, softcap, GQA, pluggable softmax.
+- `tplparser`: ChatML, Gemma, Qwen3 and Mistral3 renderers plus the architecture
+  dispatch. No template engine: `internal/tplparser` is five hand-written
+  renderers chosen by architecture and template substrings. Also resolves which
+  template to use: flag override, tokenizer config, LFM2 default, `:file` suffix.
+- `graph`: node graph, liveness allocator, fusers, HF config parsing, architecture
+  detection and the llama/mistral/qwen3/mamba/deltanet builders.
+- `gemm`: batched BF16, quantized and f32 GEMM, activation quantization, quant cache
+  construction and layout decoding.
+- `engine`: KV cache storage and writes (f32, f16, q8, ring, paged growth), read-only
+  model file access over a shared mmap (`Mat` views are two pointers plus a range),
+  the token generation loop (stop sets, steps, context reuse, streaming), a dense
+  loader (`runtime::Instance`, `loader::load_model`) matching Go on four models, and
+  a dense forward pass (`forward::Model`) that is bit-identical to Go per layer and
+  on logits for Qwen3-0.6B and MiniCPM5-2B.
+- `model`: `HFConfig` (105 fields), architecture detection, every `ArchSpec` and
+  `ArchNames` table, and bit-exact load-time RoPE tables.
+- `app`: the `mantle` binary. `run` is wired end to end (model, prompt, system,
+  steps, temperature, top-k/p, penalty, seed, context, cache type, tokenizer
+  overrides, reasoning split, token display). Output is text-identical to the Go
+  binary on Qwen3-0.6B with f32 KV on CPU. Other commands are not implemented.
+
+`mcf` is integrated too: reader, writer, tensor index, quant metadata, and the
+q/k/uq/gq payload codecs. 66 tests, writer byte-identical to Go, 33 of 34 real
+containers parse (the 34th is a corrupt file, skipped with a message).
+
+## Commands
+
+```sh
+cd /work/apps/mantle/rust
+cargo test --release
+cargo clippy --release --all-targets -- -D warnings
+cargo bench --bench kernels     # needs kernels fixtures
+cargo bench --manifest-path ops/Cargo.toml --bench ops
+```
+
+Fixtures are generated from the frozen Go reference and are gitignored:
+
+```sh
+cd /work/apps/mantle-go
+GOEXPERIMENT=simd go run ./tools/mcf-fixtures -out /work/apps/mantle/rust/fixtures -procs 12 -timings go_timings_multi.json
+GOEXPERIMENT=simd go run ./tools/ops-fixtures -out /work/apps/mantle/rust/ops/fixtures
+GOEXPERIMENT=simd go run ./tools/tokenizer-fixtures -out /work/apps/mantle/rust/tokenizer/fixtures
+```
+
+## Next units, in order
+
+1. Batched GEMM for prefill (`matmat_bf16.go`, `matmat_quant.go`, `gemm*.go`).
+2. Attention decode and batched attention (`attn.go`, `attn_batch.go`).
+3. FFN and fused FFN.
+4. Activation quantization (`quant_act.go`), uncached quant matvec, Packed4.
+5. Engine: Ops trait, Instance, KV cache, batched prefill scheduling.
+6. CUDA host layer (kernels stay `.cu`).
+7. CLI and MCF tooling. Then audio. `serve` is out of scope.
+
+## Open issues
+
+- AVX-512 tiers are compile-verified only; this machine has no AVX-512.
+- BF16 matvec has no AVX-512 tier yet (Go has `matVecRangeBF16AVX512`).
+- Scalar `fast_exp`, `sigmoid` and `gelu` are 0.76x to 0.87x of Go because the port
+  reproduces Go's saturating float-to-int NaN semantics. SIMD paths are the hot ones.
+- `gemma-3-270m-it.uq8.mcf` in `/work/models/mcf` starts with 16 zero bytes instead
+  of the MCF magic. It is not a valid container; 633 MB of zeros.
+- Latent MCF writer defect: UQ payloads for rows whose `cols` is not a multiple of
+  32 are packed as one bit stream but read as whole blocks, so they cannot be
+  decoded. Preserved by the port; needs a versioned fix.
+- Sampler RNG: Rust uses SplitMix64, not Go's `math/rand`. Selection logic is
+  proved identical on replayed draws; seeded sampling does not reproduce Go.
+- Attention q8 KV is only 1.04x to 1.48x of Go because the port keeps Go's scalar
+  left-to-right `DotQ8`. Vectorising across cache positions (each dot still
+  sequential) is the first backlog item; see MAP.md.
+- Mistral rendering takes an explicit `today`; when unset it falls back to the
+  current UTC date, where Go used local time. Recorded fixtures pass a fixed date.
+- Fixtures for every crate are gitignored and regenerated from the Go reference;
+  `tplparser`'s is 2.2 MB, so it is not committed.
+- Graph parity is fixture-driven for llama (MiniCPM5) and dense qwen3 only. Mistral,
+  Mamba and DeltaNet have no model in the corpus and are unit-tested; Qwen3 MoE,
+  sliding windows and non-empty rope tables are unit-tested. Loader inference from
+  tensor shapes (`internal/model`) is still unported.
+- The graph is a fast path, not the general runtime. `engine_impl.go:292` builds a
+  graph only for llama, qwen2/qwen3, mistral, mamba and deltanet; every other arch
+  (gemma3/4, lfm2, lfm3, qwen3_5, granite, falcon_h1) returns early and runs the
+  direct per-token runtime. So the direct runtime is the priority for LFM3 and
+  Gemma, and the graph covers the models with the least tuning pressure.
+- Falcon-H1 is arch `falcon_h1` with Mamba layers, not arch `mamba`; LFM3 is arch
+  `lfm3` with shortconv plus attention, not `deltanet`. That is why the mamba and
+  deltanet builders have no fixtures despite hybrid models existing.
+- Two MiniCPM5-DSpark models fail detection and need the speculative runtime,
+  which is unported.
+- Dense and LFM2/LFM3 hybrid models run end to end in Rust: loader, forward and
+  generation loop. Hidden states and logits are bit-identical to Go on Qwen3-0.6B,
+  MiniCPM5-2B, LFM3-1.7B and LFM2.5-1.2B, and the binary's text output is identical
+  to Go's on Qwen3-0.6B and LFM3-1.7B with f32 KV on CPU.
+- Throughput is unproven: the CLI currently reports 6.0 tok/s on LFM3-1.7B against
+  Go's 9.3 under load, while the forward-only bench measured 10.3 tok/s. A pinned
+  A/B on a quiet machine is needed before drawing conclusions.
+- Quantized models are blocked: `Packed4` weights are rejected because the
+  single-row packed-4 matvec and a quantized embedding lookup are not ported. The
+  int8-cached `Weight::Quant` path is implemented but no corpus model reaches it.
+- The loader rejects LFM3 shortconv, MoE, DeltaNet and Mamba layers, UQ caches,
+  multimodal towers, and dense interleaved fused Q+gate splits with typed errors.
+- `mcf::File::map` maps the container read-only; section and tensor payloads are
+  borrowed, so weights are read with no copy. The mapping must not be modified while
+  open.
+- Attention decode is optimised under ADR-008: 29 fixtures plus the 12 bench outputs
+  bit-exact, grouped GQA scoring, Q8 across positions, F16C. Against pinned Go the
+  final kernel is 8.1-9.6x for f32, 14.6-16.0x for f16 and 9.4-13.8x for q8. The
+  forward pass must size the scores buffer at
+  `min(n_head / kv_heads, 4) * max_window` for grouping to engage; a single window
+  still works, one head at a time.
+- Quantized prefill GEMM now clears its gate: packed 1.27x, repacked 1.30-1.48x,
+  cached 1.03-1.11x single-core, all 86 cases still bit-exact and only VEX-encoded
+  `vpdpbusd` in the binary. Cases still below parity: k4 1024x2048 at n=16/129
+  all-core (0.66-0.80), k4 256x1024 at n=64/129, gq4-64/128 at n=64 (0.89-0.99), and
+  some cached large-n all-core runs.

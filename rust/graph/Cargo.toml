@@ -1,0 +1,12 @@
+[package]
+name = "mantle-graph"
+description = "Mantle model graph construction and config parsing, ported from internal/graph"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+mcf = { path = "../mcf" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

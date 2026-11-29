@@ -1,0 +1,927 @@
+//! Architecture specs: tensor naming tables and per-architecture flags.
+//!
+//! Mirrors `internal/model/modelspec.go` table for table. The name functions
+//! are called by the loader to locate tensors; a wrong template is a load
+//! failure, so nothing here is inferred.
+
+use std::sync::Arc;
+
+use crate::arch::HFConfig;
+
+/// A zero-argument candidate list, e.g. output projection names.
+pub type OutputFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+/// A per-layer tensor name.
+pub type NameFn = Arc<dyn Fn(i64) -> String + Send + Sync>;
+/// A per-layer candidate list.
+pub type NameListFn = Arc<dyn Fn(i64) -> Vec<String> + Send + Sync>;
+/// A per-layer, per-expert tensor name.
+pub type ExpertFn = Arc<dyn Fn(i64, i64) -> String + Send + Sync>;
+
+/// Every tensor name template of an architecture (Go's `ArchNames`).
+#[derive(Clone, Default)]
+pub struct ArchNames {
+    pub embedding: String,
+    pub output_norm: String,
+    pub output_candidates: Option<OutputFn>,
+
+    pub attn_norm: Option<NameFn>,
+    pub ffn_norm: Option<NameFn>,
+    pub attn_norm_candidates: Option<NameListFn>,
+    pub ffn_norm_candidates: Option<NameListFn>,
+    pub post_attn_norm_candidates: Option<NameListFn>,
+    pub post_ffn_norm_candidates: Option<NameListFn>,
+
+    pub q_norm_candidates: Option<NameListFn>,
+    pub k_norm_candidates: Option<NameListFn>,
+
+    pub wq: Option<NameFn>,
+    pub wk: Option<NameFn>,
+    pub wv: Option<NameFn>,
+    pub wo: Option<NameFn>,
+    pub attn_gate: Option<NameFn>,
+
+    pub wq_bias: Option<NameFn>,
+    pub wk_bias: Option<NameFn>,
+    pub wv_bias: Option<NameFn>,
+
+    pub ffn_up: Option<NameFn>,
+    pub ffn_gate: Option<NameFn>,
+    pub ffn_down: Option<NameFn>,
+    pub ffn_gate_up: Option<NameFn>,
+
+    pub per_layer_embedding: String,
+    pub per_layer_model_projection: String,
+    pub per_layer_projection_norm: String,
+    pub per_layer_input_gate: Option<NameFn>,
+    pub per_layer_input_proj: Option<NameFn>,
+    pub post_per_layer_input_norm: Option<NameFn>,
+    pub layer_scalar: Option<NameFn>,
+    pub altup_projection: Option<NameFn>,
+    pub altup_unembed_projection: Option<NameFn>,
+    pub altup_correct_output_scale: Option<NameFn>,
+    pub altup_correction_coefs: Option<NameFn>,
+    pub altup_prediction_coefs: Option<NameFn>,
+    pub altup_modality_router: Option<NameFn>,
+    pub altup_router_norm: Option<NameFn>,
+    pub laurel_left: Option<NameFn>,
+    pub laurel_right: Option<NameFn>,
+    pub laurel_post_norm: Option<NameFn>,
+
+    pub gemma4_router_proj: Option<NameFn>,
+    pub gemma4_router_scale: Option<NameFn>,
+    pub gemma4_router_per_expert_scale: Option<NameFn>,
+    pub gemma4_experts_gate_up: Option<NameFn>,
+    pub gemma4_experts_down: Option<NameFn>,
+    pub gemma4_pre_ffn_norm2: Option<NameFn>,
+    pub gemma4_post_ffn_norm1: Option<NameFn>,
+    pub gemma4_post_ffn_norm2: Option<NameFn>,
+
+    pub moe_router: Option<NameFn>,
+    pub moe_expert_bias: Option<NameFn>,
+    pub moe_shared_up: Option<NameFn>,
+    pub moe_shared_gate: Option<NameFn>,
+    pub moe_shared_down: Option<NameFn>,
+    pub moe_expert_up: Option<ExpertFn>,
+    pub moe_expert_gate: Option<ExpertFn>,
+    pub moe_expert_down: Option<ExpertFn>,
+
+    pub short_conv_kernel: Option<NameFn>,
+    pub short_conv_in_proj: Option<NameFn>,
+    pub short_conv_out_proj: Option<NameFn>,
+
+    pub delta_qkv_proj: Option<NameFn>,
+    pub delta_a_proj: Option<NameFn>,
+    pub delta_b_proj: Option<NameFn>,
+    pub delta_z_proj: Option<NameFn>,
+    pub delta_out_proj: Option<NameFn>,
+    pub delta_conv: Option<NameFn>,
+    pub delta_norm: Option<NameFn>,
+    pub delta_a_log: Option<NameFn>,
+    pub delta_dt_bias: Option<NameFn>,
+
+    pub mamba_in_proj: Option<NameFn>,
+    pub mamba_out_proj: Option<NameFn>,
+    pub mamba_conv: Option<NameFn>,
+    pub mamba_conv_bias: Option<NameFn>,
+    pub mamba_a_log: Option<NameFn>,
+    pub mamba_d: Option<NameFn>,
+    pub mamba_dt_bias: Option<NameFn>,
+    pub mamba_norm: Option<NameFn>,
+}
+
+/// One architecture (Go's `ArchSpec`).
+#[derive(Clone, Default)]
+pub struct ArchSpec {
+    pub name: String,
+    pub has_qk_norm: bool,
+    pub use_layer_types: bool,
+    pub rope_local_only: bool,
+    /// Zero-tail partial RoPE: the leading frequencies follow the full
+    /// `head_dim` progression and the tail is zero, so those dimensions pass
+    /// through unrotated (LFM3).
+    pub zero_tail_partial_rope: bool,
+    pub names: ArchNames,
+}
+
+/// Formats a Go-style template with `%d` placeholders consumed in order.
+fn fmt_d(template: &str, args: &[i64]) -> String {
+    let mut out = String::with_capacity(template.len() + 8);
+    let mut rest = template;
+    let mut args = args.iter();
+    while let Some(index) = rest.find("%d") {
+        out.push_str(&rest[..index]);
+        if let Some(value) = args.next() {
+            out.push_str(&value.to_string());
+        }
+        rest = &rest[index + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn n(template: &'static str) -> Option<NameFn> {
+    ns(template)
+}
+
+fn ns(template: impl Into<String>) -> Option<NameFn> {
+    let template = template.into();
+    Some(Arc::new(move |layer: i64| fmt_d(&template, &[layer])))
+}
+
+fn nl(template: impl Into<String>) -> Option<NameListFn> {
+    let template = template.into();
+    Some(Arc::new(move |layer: i64| vec![fmt_d(&template, &[layer])]))
+}
+
+fn nl2(first: impl Into<String>, second: impl Into<String>) -> Option<NameListFn> {
+    let first = first.into();
+    let second = second.into();
+    Some(Arc::new(move |layer: i64| {
+        vec![fmt_d(&first, &[layer]), fmt_d(&second, &[layer])]
+    }))
+}
+
+fn n2(template: impl Into<String>) -> Option<ExpertFn> {
+    let template = template.into();
+    Some(Arc::new(move |layer: i64, expert: i64| {
+        fmt_d(&template, &[layer, expert])
+    }))
+}
+
+/// Go's `QNormCandidates: func(layer int) []string { return nil }`: the
+/// function exists but returns no candidates.
+fn empty_list() -> Option<NameListFn> {
+    Some(Arc::new(|_layer: i64| Vec::new()))
+}
+
+fn outputs(items: &'static [&'static str]) -> Option<OutputFn> {
+    Some(Arc::new(move || {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }))
+}
+
+fn standard_outputs() -> Option<OutputFn> {
+    outputs(&[
+        "lm_head.weight",
+        "model.lm_head.weight",
+        "output.weight",
+        "model.output.weight",
+        "model.embed_tokens.weight",
+    ])
+}
+
+// ---- Mistral ----
+
+/// Mistral decoder naming.
+pub fn mistral_spec() -> ArchSpec {
+    ArchSpec {
+        name: "mistral".to_string(),
+        names: ArchNames {
+            embedding: "model.embed_tokens.weight".to_string(),
+            output_norm: "model.norm.weight".to_string(),
+            output_candidates: standard_outputs(),
+            attn_norm: n("model.layers.%d.input_layernorm.weight"),
+            ffn_norm: n("model.layers.%d.post_attention_layernorm.weight"),
+            attn_norm_candidates: nl("model.layers.%d.input_layernorm.weight"),
+            ffn_norm_candidates: nl("model.layers.%d.post_attention_layernorm.weight"),
+            q_norm_candidates: empty_list(),
+            k_norm_candidates: empty_list(),
+            wq: n("model.layers.%d.self_attn.q_proj.weight"),
+            wk: n("model.layers.%d.self_attn.k_proj.weight"),
+            wv: n("model.layers.%d.self_attn.v_proj.weight"),
+            wo: n("model.layers.%d.self_attn.o_proj.weight"),
+            ffn_up: n("model.layers.%d.mlp.up_proj.weight"),
+            ffn_gate: n("model.layers.%d.mlp.gate_proj.weight"),
+            ffn_down: n("model.layers.%d.mlp.down_proj.weight"),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}
+
+/// SmolLM3 naming (same tensors as Mistral).
+pub fn smol_lm3_spec() -> ArchSpec {
+    ArchSpec {
+        name: "smollm3".to_string(),
+        names: ArchNames {
+            embedding: "model.embed_tokens.weight".to_string(),
+            output_norm: "model.norm.weight".to_string(),
+            output_candidates: standard_outputs(),
+            attn_norm: n("model.layers.%d.input_layernorm.weight"),
+            ffn_norm: n("model.layers.%d.post_attention_layernorm.weight"),
+            attn_norm_candidates: nl("model.layers.%d.input_layernorm.weight"),
+            ffn_norm_candidates: nl("model.layers.%d.post_attention_layernorm.weight"),
+            q_norm_candidates: empty_list(),
+            k_norm_candidates: empty_list(),
+            wq: n("model.layers.%d.self_attn.q_proj.weight"),
+            wk: n("model.layers.%d.self_attn.k_proj.weight"),
+            wv: n("model.layers.%d.self_attn.v_proj.weight"),
+            wo: n("model.layers.%d.self_attn.o_proj.weight"),
+            ffn_up: n("model.layers.%d.mlp.up_proj.weight"),
+            ffn_gate: n("model.layers.%d.mlp.gate_proj.weight"),
+            ffn_down: n("model.layers.%d.mlp.down_proj.weight"),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}
+
+/// Mistral3 multimodal text-decoder naming (`language_model.*`).
+pub fn mistral3_spec() -> ArchSpec {
+    const P: &str = "language_model.model.";
+    ArchSpec {
+        name: "mistral3".to_string(),
+        names: ArchNames {
+            embedding: format!("{P}embed_tokens.weight"),
+            output_norm: format!("{P}norm.weight"),
+            output_candidates: outputs(&[
+                "language_model.lm_head.weight",
+                "language_model.model.lm_head.weight",
+                "language_model.output.weight",
+                "language_model.model.output.weight",
+                "language_model.model.embed_tokens.weight",
+            ]),
+            attn_norm: ns(format!("{P}layers.%d.input_layernorm.weight")),
+            ffn_norm: ns(format!("{P}layers.%d.post_attention_layernorm.weight")),
+            attn_norm_candidates: nl(format!("{P}layers.%d.input_layernorm.weight")),
+            ffn_norm_candidates: nl(format!("{P}layers.%d.post_attention_layernorm.weight")),
+            q_norm_candidates: empty_list(),
+            k_norm_candidates: empty_list(),
+            wq: ns(format!("{P}layers.%d.self_attn.q_proj.weight")),
+            wk: ns(format!("{P}layers.%d.self_attn.k_proj.weight")),
+            wv: ns(format!("{P}layers.%d.self_attn.v_proj.weight")),
+            wo: ns(format!("{P}layers.%d.self_attn.o_proj.weight")),
+            ffn_up: ns(format!("{P}layers.%d.mlp.up_proj.weight")),
+            ffn_gate: ns(format!("{P}layers.%d.mlp.gate_proj.weight")),
+            ffn_down: ns(format!("{P}layers.%d.mlp.down_proj.weight")),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}
+
+// ---- Qwen ----
+
+/// Qwen3 naming with q/k norms and attention biases.
+pub fn qwen3_spec() -> ArchSpec {
+    ArchSpec {
+        name: "qwen3".to_string(),
+        has_qk_norm: true,
+        names: ArchNames {
+            embedding: "model.embed_tokens.weight".to_string(),
+            output_norm: "model.norm.weight".to_string(),
+            output_candidates: standard_outputs(),
+            attn_norm: n("model.layers.%d.input_layernorm.weight"),
+            ffn_norm: n("model.layers.%d.post_attention_layernorm.weight"),
+            q_norm_candidates: nl2(
+                "model.layers.%d.self_attn.q_norm.weight",
+                "model.layers.%d.self_attn.q_layernorm.weight",
+            ),
+            k_norm_candidates: nl2(
+                "model.layers.%d.self_attn.k_norm.weight",
+                "model.layers.%d.self_attn.k_layernorm.weight",
+            ),
+            wq: n("model.layers.%d.self_attn.q_proj.weight"),
+            wk: n("model.layers.%d.self_attn.k_proj.weight"),
+            wv: n("model.layers.%d.self_attn.v_proj.weight"),
+            wo: n("model.layers.%d.self_attn.o_proj.weight"),
+            wq_bias: n("model.layers.%d.self_attn.q_proj.bias"),
+            wk_bias: n("model.layers.%d.self_attn.k_proj.bias"),
+            wv_bias: n("model.layers.%d.self_attn.v_proj.bias"),
+            ffn_up: n("model.layers.%d.mlp.up_proj.weight"),
+            ffn_gate: n("model.layers.%d.mlp.gate_proj.weight"),
+            ffn_down: n("model.layers.%d.mlp.down_proj.weight"),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}
+
+/// Qwen3.5 naming: linear-attention layers plus the language-model prefix.
+pub fn qwen35_spec() -> ArchSpec {
+    const P: &str = "model.language_model.";
+    ArchSpec {
+        name: "qwen3_5".to_string(),
+        has_qk_norm: true,
+        use_layer_types: true,
+        names: ArchNames {
+            embedding: format!("{P}embed_tokens.weight"),
+            output_norm: format!("{P}norm.weight"),
+            output_candidates: outputs(&[
+                "model.language_model.lm_head.weight",
+                "model.language_model.embed_tokens.weight",
+            ]),
+            attn_norm: ns(format!("{P}layers.%d.input_layernorm.weight")),
+            ffn_norm: ns(format!("{P}layers.%d.post_attention_layernorm.weight")),
+            q_norm_candidates: nl(format!("{P}layers.%d.self_attn.q_norm.weight")),
+            k_norm_candidates: nl(format!("{P}layers.%d.self_attn.k_norm.weight")),
+            wq: ns(format!("{P}layers.%d.self_attn.q_proj.weight")),
+            wk: ns(format!("{P}layers.%d.self_attn.k_proj.weight")),
+            wv: ns(format!("{P}layers.%d.self_attn.v_proj.weight")),
+            wo: ns(format!("{P}layers.%d.self_attn.o_proj.weight")),
+            ffn_up: ns(format!("{P}layers.%d.mlp.up_proj.weight")),
+            ffn_gate: ns(format!("{P}layers.%d.mlp.gate_proj.weight")),
+            ffn_down: ns(format!("{P}layers.%d.mlp.down_proj.weight")),
+            delta_qkv_proj: ns(format!("{P}layers.%d.linear_attn.in_proj_qkv.weight")),
+            delta_a_proj: ns(format!("{P}layers.%d.linear_attn.in_proj_a.weight")),
+            delta_b_proj: ns(format!("{P}layers.%d.linear_attn.in_proj_b.weight")),
+            delta_z_proj: ns(format!("{P}layers.%d.linear_attn.in_proj_z.weight")),
+            delta_out_proj: ns(format!("{P}layers.%d.linear_attn.out_proj.weight")),
+            delta_conv: ns(format!("{P}layers.%d.linear_attn.conv1d.weight")),
+            delta_norm: ns(format!("{P}layers.%d.linear_attn.norm.weight")),
+            delta_a_log: ns(format!("{P}layers.%d.linear_attn.A_log")),
+            delta_dt_bias: ns(format!("{P}layers.%d.linear_attn.dt_bias")),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}
+
+// ---- Falcon ----
+
+/// Falcon-H1 naming: attention and Mamba tensors per layer.
+pub fn falcon_h1_spec() -> ArchSpec {
+    ArchSpec {
+        name: "falcon_h1".to_string(),
+        names: ArchNames {
+            embedding: "model.embed_tokens.weight".to_string(),
+            output_norm: "model.final_layernorm.weight".to_string(),
+            output_candidates: outputs(&["model.embed_tokens.weight"]),
+            attn_norm_candidates: nl("model.layers.%d.input_layernorm.weight"),
+            ffn_norm_candidates: nl("model.layers.%d.pre_ff_layernorm.weight"),
+            wq: n("model.layers.%d.self_attn.q_proj.weight"),
+            wk: n("model.layers.%d.self_attn.k_proj.weight"),
+            wv: n("model.layers.%d.self_attn.v_proj.weight"),
+            wo: n("model.layers.%d.self_attn.o_proj.weight"),
+            ffn_up: n("model.layers.%d.feed_forward.up_proj.weight"),
+            ffn_gate: n("model.layers.%d.feed_forward.gate_proj.weight"),
+            ffn_down: n("model.layers.%d.feed_forward.down_proj.weight"),
+            mamba_in_proj: n("model.layers.%d.mamba.in_proj.weight"),
+            mamba_out_proj: n("model.layers.%d.mamba.out_proj.weight"),
+            mamba_conv: n("model.layers.%d.mamba.conv1d.weight"),
+            mamba_conv_bias: n("model.layers.%d.mamba.conv1d.bias"),
+            mamba_a_log: n("model.layers.%d.mamba.A_log"),
+            mamba_d: n("model.layers.%d.mamba.D"),
+            mamba_dt_bias: n("model.layers.%d.mamba.dt_bias"),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}
+
+// ---- Llama ----
+
+/// Llama naming.
+pub fn llama_spec() -> ArchSpec {
+    ArchSpec {
+        name: "llama".to_string(),
+        names: ArchNames {
+            embedding: "model.embed_tokens.weight".to_string(),
+            output_norm: "model.norm.weight".to_string(),
+            output_candidates: standard_outputs(),
+            attn_norm: n("model.layers.%d.input_layernorm.weight"),
+            ffn_norm: n("model.layers.%d.post_attention_layernorm.weight"),
+            q_norm_candidates: empty_list(),
+            k_norm_candidates: empty_list(),
+            wq: n("model.layers.%d.self_attn.q_proj.weight"),
+            wk: n("model.layers.%d.self_attn.k_proj.weight"),
+            wv: n("model.layers.%d.self_attn.v_proj.weight"),
+            wo: n("model.layers.%d.self_attn.o_proj.weight"),
+            ffn_up: n("model.layers.%d.mlp.up_proj.weight"),
+            ffn_gate: n("model.layers.%d.mlp.gate_proj.weight"),
+            ffn_down: n("model.layers.%d.mlp.down_proj.weight"),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}
+
+// ---- LFM2 / LFM3 ----
+
+/// LFM2 naming: short-conv and attention hybrid.
+pub fn lfm2_spec() -> ArchSpec {
+    ArchSpec {
+        name: "lfm2".to_string(),
+        has_qk_norm: true,
+        use_layer_types: true,
+        names: ArchNames {
+            embedding: "model.embed_tokens.weight".to_string(),
+            output_norm: "model.embedding_norm.weight".to_string(),
+            output_candidates: outputs(&[
+                "model.output.weight",
+                "lm_head.weight",
+                "model.lm_head.weight",
+                "output.weight",
+                "model.embed_tokens.weight",
+            ]),
+            attn_norm: n("model.layers.%d.operator_norm.weight"),
+            ffn_norm: n("model.layers.%d.ffn_norm.weight"),
+            q_norm_candidates: nl("model.layers.%d.self_attn.q_layernorm.weight"),
+            k_norm_candidates: nl("model.layers.%d.self_attn.k_layernorm.weight"),
+            wq: n("model.layers.%d.self_attn.q_proj.weight"),
+            wk: n("model.layers.%d.self_attn.k_proj.weight"),
+            wv: n("model.layers.%d.self_attn.v_proj.weight"),
+            wo: n("model.layers.%d.self_attn.out_proj.weight"),
+            ffn_up: n("model.layers.%d.feed_forward.w3.weight"),
+            ffn_gate: n("model.layers.%d.feed_forward.w1.weight"),
+            ffn_down: n("model.layers.%d.feed_forward.w2.weight"),
+            short_conv_kernel: n("model.layers.%d.conv.conv.weight"),
+            short_conv_in_proj: n("model.layers.%d.conv.in_proj.weight"),
+            short_conv_out_proj: n("model.layers.%d.conv.out_proj.weight"),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}
+
+/// LFM3 naming: LFM2 plus q/k norms, sandwich norms, output gate and zero-tail
+/// partial RoPE.
+pub fn lfm3_spec() -> ArchSpec {
+    let mut spec = lfm2_spec();
+    spec.name = "lfm3".to_string();
+    spec.zero_tail_partial_rope = true;
+    spec.names.q_norm_candidates = nl("model.layers.%d.self_attn.q_norm.weight");
+    spec.names.k_norm_candidates = nl("model.layers.%d.self_attn.k_norm.weight");
+    spec.names.wo = n("model.layers.%d.self_attn.o_proj.weight");
+    spec.names.attn_gate = n("model.layers.%d.self_attn.gate_proj.weight");
+    spec.names.post_attn_norm_candidates = nl("model.layers.%d.post_operator_norm.weight");
+    spec.names.post_ffn_norm_candidates = nl("model.layers.%d.post_ffn_norm.weight");
+    spec
+}
+
+/// LFM3-VL: the LFM3 text decoder under `model.language_model.`.
+pub fn lfm3_vl_spec() -> ArchSpec {
+    let mut spec = lfm3_spec();
+    spec.name = "lfm3_vl".to_string();
+    prefix_arch_names(&mut spec.names, "model.language_model.");
+    spec
+}
+
+/// LFM3-Omni: LFM3-VL naming plus the tokenizer-pinned vision markers.
+pub fn lfm3_omni_spec(cfg: &mut HFConfig) -> ArchSpec {
+    let mut spec = lfm3_vl_spec();
+    spec.name = "lfm3_omni".to_string();
+    if cfg.vision_start_token_id == 0 {
+        cfg.vision_start_token_id = 125_009;
+    }
+    if cfg.vision_end_token_id == 0 {
+        cfg.vision_end_token_id = 125_010;
+    }
+    spec
+}
+
+fn rewrite_name(name: &str, prefix: &str) -> String {
+    match name.find("model.") {
+        Some(index) => {
+            let mut out = String::with_capacity(name.len() + prefix.len());
+            out.push_str(&name[..index]);
+            out.push_str(prefix);
+            out.push_str(&name[index + "model.".len()..]);
+            out
+        }
+        None => name.to_string(),
+    }
+}
+
+fn prefixed_name(name: &Option<NameFn>, prefix: &str) -> Option<NameFn> {
+    name.as_ref().map(|name| {
+        let name = name.clone();
+        let prefix = prefix.to_string();
+        Arc::new(move |layer: i64| rewrite_name(&name(layer), &prefix)) as NameFn
+    })
+}
+
+fn prefixed_list(list: &Option<NameListFn>, prefix: &str) -> Option<NameListFn> {
+    list.as_ref().map(|list| {
+        let list = list.clone();
+        let prefix = prefix.to_string();
+        Arc::new(move |layer: i64| {
+            list(layer)
+                .iter()
+                .map(|name| rewrite_name(name, &prefix))
+                .collect()
+        }) as NameListFn
+    })
+}
+
+fn prefixed_output(output: &Option<OutputFn>, prefix: &str) -> Option<OutputFn> {
+    output.as_ref().map(|output| {
+        let output = output.clone();
+        let prefix = prefix.to_string();
+        Arc::new(move || {
+            output()
+                .iter()
+                .map(|name| rewrite_name(name, &prefix))
+                .collect()
+        }) as OutputFn
+    })
+}
+
+/// Rewrites every tensor name to live under `prefix` instead of `model.`, the
+/// way Go's `prefixArchNames` does. Only the fields the reference touches are
+/// rewritten; the rest keep their templates.
+pub fn prefix_arch_names(names: &mut ArchNames, prefix: &str) {
+    names.embedding = rewrite_name(&names.embedding, prefix);
+    names.output_norm = rewrite_name(&names.output_norm, prefix);
+    names.output_candidates = prefixed_output(&names.output_candidates, prefix);
+    names.attn_norm = prefixed_name(&names.attn_norm, prefix);
+    names.ffn_norm = prefixed_name(&names.ffn_norm, prefix);
+    names.attn_norm_candidates = prefixed_list(&names.attn_norm_candidates, prefix);
+    names.ffn_norm_candidates = prefixed_list(&names.ffn_norm_candidates, prefix);
+    names.post_attn_norm_candidates = prefixed_list(&names.post_attn_norm_candidates, prefix);
+    names.post_ffn_norm_candidates = prefixed_list(&names.post_ffn_norm_candidates, prefix);
+    names.q_norm_candidates = prefixed_list(&names.q_norm_candidates, prefix);
+    names.k_norm_candidates = prefixed_list(&names.k_norm_candidates, prefix);
+    names.wq = prefixed_name(&names.wq, prefix);
+    names.wk = prefixed_name(&names.wk, prefix);
+    names.wv = prefixed_name(&names.wv, prefix);
+    names.wo = prefixed_name(&names.wo, prefix);
+    names.attn_gate = prefixed_name(&names.attn_gate, prefix);
+    names.wq_bias = prefixed_name(&names.wq_bias, prefix);
+    names.wk_bias = prefixed_name(&names.wk_bias, prefix);
+    names.wv_bias = prefixed_name(&names.wv_bias, prefix);
+    names.ffn_up = prefixed_name(&names.ffn_up, prefix);
+    names.ffn_gate = prefixed_name(&names.ffn_gate, prefix);
+    names.ffn_down = prefixed_name(&names.ffn_down, prefix);
+    names.ffn_gate_up = prefixed_name(&names.ffn_gate_up, prefix);
+    names.short_conv_kernel = prefixed_name(&names.short_conv_kernel, prefix);
+    names.short_conv_in_proj = prefixed_name(&names.short_conv_in_proj, prefix);
+    names.short_conv_out_proj = prefixed_name(&names.short_conv_out_proj, prefix);
+    names.per_layer_input_gate = prefixed_name(&names.per_layer_input_gate, prefix);
+    names.per_layer_input_proj = prefixed_name(&names.per_layer_input_proj, prefix);
+    names.post_per_layer_input_norm = prefixed_name(&names.post_per_layer_input_norm, prefix);
+    names.layer_scalar = prefixed_name(&names.layer_scalar, prefix);
+    names.altup_projection = prefixed_name(&names.altup_projection, prefix);
+    names.altup_unembed_projection = prefixed_name(&names.altup_unembed_projection, prefix);
+    names.altup_correct_output_scale = prefixed_name(&names.altup_correct_output_scale, prefix);
+    names.altup_correction_coefs = prefixed_name(&names.altup_correction_coefs, prefix);
+    names.altup_prediction_coefs = prefixed_name(&names.altup_prediction_coefs, prefix);
+    names.altup_modality_router = prefixed_name(&names.altup_modality_router, prefix);
+    names.altup_router_norm = prefixed_name(&names.altup_router_norm, prefix);
+    names.laurel_left = prefixed_name(&names.laurel_left, prefix);
+    names.laurel_right = prefixed_name(&names.laurel_right, prefix);
+    names.laurel_post_norm = prefixed_name(&names.laurel_post_norm, prefix);
+    names.moe_router = prefixed_name(&names.moe_router, prefix);
+    names.moe_expert_bias = prefixed_name(&names.moe_expert_bias, prefix);
+    names.moe_shared_up = prefixed_name(&names.moe_shared_up, prefix);
+    names.moe_shared_gate = prefixed_name(&names.moe_shared_gate, prefix);
+    names.moe_shared_down = prefixed_name(&names.moe_shared_down, prefix);
+    names.delta_qkv_proj = prefixed_name(&names.delta_qkv_proj, prefix);
+    names.delta_a_proj = prefixed_name(&names.delta_a_proj, prefix);
+    names.delta_b_proj = prefixed_name(&names.delta_b_proj, prefix);
+    names.delta_z_proj = prefixed_name(&names.delta_z_proj, prefix);
+    names.delta_out_proj = prefixed_name(&names.delta_out_proj, prefix);
+    names.delta_conv = prefixed_name(&names.delta_conv, prefix);
+    names.delta_norm = prefixed_name(&names.delta_norm, prefix);
+    names.delta_a_log = prefixed_name(&names.delta_a_log, prefix);
+    names.delta_dt_bias = prefixed_name(&names.delta_dt_bias, prefix);
+    names.mamba_in_proj = prefixed_name(&names.mamba_in_proj, prefix);
+    names.mamba_out_proj = prefixed_name(&names.mamba_out_proj, prefix);
+    names.mamba_conv = prefixed_name(&names.mamba_conv, prefix);
+    names.mamba_norm = prefixed_name(&names.mamba_norm, prefix);
+    names.mamba_conv_bias = prefixed_name(&names.mamba_conv_bias, prefix);
+    names.mamba_a_log = prefixed_name(&names.mamba_a_log, prefix);
+    names.mamba_d = prefixed_name(&names.mamba_d, prefix);
+    names.mamba_dt_bias = prefixed_name(&names.mamba_dt_bias, prefix);
+    names.per_layer_embedding = rewrite_name(&names.per_layer_embedding, prefix);
+    names.per_layer_model_projection = rewrite_name(&names.per_layer_model_projection, prefix);
+    names.per_layer_projection_norm = rewrite_name(&names.per_layer_projection_norm, prefix);
+}
+
+// ---- Granite ----
+
+/// GraniteMoeHybrid: attention layers with a shared fused gate+up MLP.
+pub fn granite_moe_hybrid_spec() -> ArchSpec {
+    ArchSpec {
+        name: "granitemoehybrid".to_string(),
+        names: ArchNames {
+            embedding: "model.embed_tokens.weight".to_string(),
+            output_norm: "model.norm.weight".to_string(),
+            output_candidates: standard_outputs(),
+            attn_norm: n("model.layers.%d.input_layernorm.weight"),
+            ffn_norm: n("model.layers.%d.post_attention_layernorm.weight"),
+            wq: n("model.layers.%d.self_attn.q_proj.weight"),
+            wk: n("model.layers.%d.self_attn.k_proj.weight"),
+            wv: n("model.layers.%d.self_attn.v_proj.weight"),
+            wo: n("model.layers.%d.self_attn.o_proj.weight"),
+            ffn_gate_up: n("model.layers.%d.shared_mlp.input_linear.weight"),
+            ffn_down: n("model.layers.%d.shared_mlp.output_linear.weight"),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}
+
+/// IBM Granite naming with fallback norm names.
+pub fn granite_spec() -> ArchSpec {
+    ArchSpec {
+        name: "granite".to_string(),
+        names: ArchNames {
+            embedding: "model.embed_tokens.weight".to_string(),
+            output_norm: "model.norm.weight".to_string(),
+            output_candidates: standard_outputs(),
+            attn_norm: n("model.layers.%d.input_layernorm.weight"),
+            ffn_norm: n("model.layers.%d.post_attention_layernorm.weight"),
+            attn_norm_candidates: nl2(
+                "model.layers.%d.input_layernorm.weight",
+                "model.layers.%d.attn_norm.weight",
+            ),
+            ffn_norm_candidates: nl2(
+                "model.layers.%d.post_attention_layernorm.weight",
+                "model.layers.%d.ffn_norm.weight",
+            ),
+            q_norm_candidates: empty_list(),
+            k_norm_candidates: empty_list(),
+            wq: n("model.layers.%d.self_attn.q_proj.weight"),
+            wk: n("model.layers.%d.self_attn.k_proj.weight"),
+            wv: n("model.layers.%d.self_attn.v_proj.weight"),
+            wo: n("model.layers.%d.self_attn.o_proj.weight"),
+            ffn_up: n("model.layers.%d.mlp.up_proj.weight"),
+            ffn_gate: n("model.layers.%d.mlp.gate_proj.weight"),
+            ffn_down: n("model.layers.%d.mlp.down_proj.weight"),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}
+
+// ---- Gemma ----
+
+/// Gemma (v1) naming.
+pub fn gemma_spec() -> ArchSpec {
+    ArchSpec {
+        name: "gemma".to_string(),
+        has_qk_norm: true,
+        names: ArchNames {
+            embedding: "model.embed_tokens.weight".to_string(),
+            output_norm: "model.norm.weight".to_string(),
+            output_candidates: standard_outputs(),
+            attn_norm: n("model.layers.%d.input_layernorm.weight"),
+            ffn_norm: n("model.layers.%d.post_attention_layernorm.weight"),
+            attn_norm_candidates: nl("model.layers.%d.input_layernorm.weight"),
+            ffn_norm_candidates: nl("model.layers.%d.post_attention_layernorm.weight"),
+            q_norm_candidates: nl2(
+                "model.layers.%d.self_attn.q_norm.weight",
+                "model.layers.%d.self_attn.q_layernorm.weight",
+            ),
+            k_norm_candidates: nl2(
+                "model.layers.%d.self_attn.k_norm.weight",
+                "model.layers.%d.self_attn.k_layernorm.weight",
+            ),
+            wq: n("model.layers.%d.self_attn.q_proj.weight"),
+            wk: n("model.layers.%d.self_attn.k_proj.weight"),
+            wv: n("model.layers.%d.self_attn.v_proj.weight"),
+            wo: n("model.layers.%d.self_attn.o_proj.weight"),
+            ffn_up: n("model.layers.%d.mlp.up_proj.weight"),
+            ffn_gate: n("model.layers.%d.mlp.gate_proj.weight"),
+            ffn_down: n("model.layers.%d.mlp.down_proj.weight"),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}
+
+/// Gemma3 text decoder naming.
+pub fn gemma3_spec() -> ArchSpec {
+    ArchSpec {
+        name: "gemma3_text".to_string(),
+        has_qk_norm: true,
+        names: ArchNames {
+            embedding: "model.embed_tokens.weight".to_string(),
+            output_norm: "model.norm.weight".to_string(),
+            output_candidates: standard_outputs(),
+            attn_norm: n("model.layers.%d.input_layernorm.weight"),
+            ffn_norm: n("model.layers.%d.pre_feedforward_layernorm.weight"),
+            attn_norm_candidates: nl("model.layers.%d.input_layernorm.weight"),
+            ffn_norm_candidates: nl("model.layers.%d.pre_feedforward_layernorm.weight"),
+            post_attn_norm_candidates: nl("model.layers.%d.post_attention_layernorm.weight"),
+            post_ffn_norm_candidates: nl("model.layers.%d.post_feedforward_layernorm.weight"),
+            q_norm_candidates: nl2(
+                "model.layers.%d.self_attn.q_norm.weight",
+                "model.layers.%d.self_attn.q_layernorm.weight",
+            ),
+            k_norm_candidates: nl2(
+                "model.layers.%d.self_attn.k_norm.weight",
+                "model.layers.%d.self_attn.k_layernorm.weight",
+            ),
+            wq: n("model.layers.%d.self_attn.q_proj.weight"),
+            wk: n("model.layers.%d.self_attn.k_proj.weight"),
+            wv: n("model.layers.%d.self_attn.v_proj.weight"),
+            wo: n("model.layers.%d.self_attn.o_proj.weight"),
+            ffn_up: n("model.layers.%d.mlp.up_proj.weight"),
+            ffn_gate: n("model.layers.%d.mlp.gate_proj.weight"),
+            ffn_down: n("model.layers.%d.mlp.down_proj.weight"),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}
+
+/// Gemma3 multimodal (`Gemma3ForConditionalGeneration`) naming.
+pub fn gemma3_conditional_spec() -> ArchSpec {
+    const P: &str = "language_model.model.";
+    ArchSpec {
+        name: "gemma3_text".to_string(),
+        has_qk_norm: true,
+        names: ArchNames {
+            embedding: format!("{P}embed_tokens.weight"),
+            output_norm: format!("{P}norm.weight"),
+            output_candidates: outputs(&[
+                "language_model.lm_head.weight",
+                "language_model.model.embed_tokens.weight",
+            ]),
+            attn_norm: ns(format!("{P}layers.%d.input_layernorm.weight")),
+            ffn_norm: ns(format!("{P}layers.%d.pre_feedforward_layernorm.weight")),
+            attn_norm_candidates: nl(format!("{P}layers.%d.input_layernorm.weight")),
+            ffn_norm_candidates: nl(format!("{P}layers.%d.pre_feedforward_layernorm.weight")),
+            post_attn_norm_candidates: nl(format!("{P}layers.%d.post_attention_layernorm.weight")),
+            post_ffn_norm_candidates: nl(format!("{P}layers.%d.post_feedforward_layernorm.weight")),
+            q_norm_candidates: nl2(
+                format!("{P}layers.%d.self_attn.q_norm.weight"),
+                format!("{P}layers.%d.self_attn.q_layernorm.weight"),
+            ),
+            k_norm_candidates: nl2(
+                format!("{P}layers.%d.self_attn.k_norm.weight"),
+                format!("{P}layers.%d.self_attn.k_layernorm.weight"),
+            ),
+            wq: ns(format!("{P}layers.%d.self_attn.q_proj.weight")),
+            wk: ns(format!("{P}layers.%d.self_attn.k_proj.weight")),
+            wv: ns(format!("{P}layers.%d.self_attn.v_proj.weight")),
+            wo: ns(format!("{P}layers.%d.self_attn.o_proj.weight")),
+            ffn_up: ns(format!("{P}layers.%d.mlp.up_proj.weight")),
+            ffn_gate: ns(format!("{P}layers.%d.mlp.gate_proj.weight")),
+            ffn_down: ns(format!("{P}layers.%d.mlp.down_proj.weight")),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}
+
+/// Gemma4 naming under `model.language_model.`, with per-layer inputs,
+/// AltUp-style scalars and the fused expert tensors.
+pub fn gemma4_spec() -> ArchSpec {
+    const P: &str = "model.language_model.";
+    ArchSpec {
+        name: "gemma4".to_string(),
+        has_qk_norm: true,
+        use_layer_types: true,
+        names: ArchNames {
+            embedding: format!("{P}embed_tokens.weight"),
+            output_norm: format!("{P}norm.weight"),
+            output_candidates: outputs(&[
+                "model.language_model.lm_head.weight",
+                "model.language_model.embed_tokens.weight",
+            ]),
+            attn_norm: ns(format!("{P}layers.%d.input_layernorm.weight")),
+            ffn_norm: ns(format!("{P}layers.%d.pre_feedforward_layernorm.weight")),
+            attn_norm_candidates: nl(format!("{P}layers.%d.input_layernorm.weight")),
+            ffn_norm_candidates: nl(format!("{P}layers.%d.pre_feedforward_layernorm.weight")),
+            post_attn_norm_candidates: nl(format!("{P}layers.%d.post_attention_layernorm.weight")),
+            post_ffn_norm_candidates: nl(format!("{P}layers.%d.post_feedforward_layernorm.weight")),
+            q_norm_candidates: nl2(
+                format!("{P}layers.%d.self_attn.q_norm.weight"),
+                format!("{P}layers.%d.self_attn.q_layernorm.weight"),
+            ),
+            k_norm_candidates: nl2(
+                format!("{P}layers.%d.self_attn.k_norm.weight"),
+                format!("{P}layers.%d.self_attn.k_layernorm.weight"),
+            ),
+            wq: ns(format!("{P}layers.%d.self_attn.q_proj.weight")),
+            wk: ns(format!("{P}layers.%d.self_attn.k_proj.weight")),
+            wv: ns(format!("{P}layers.%d.self_attn.v_proj.weight")),
+            wo: ns(format!("{P}layers.%d.self_attn.o_proj.weight")),
+            ffn_up: ns(format!("{P}layers.%d.mlp.up_proj.weight")),
+            ffn_gate: ns(format!("{P}layers.%d.mlp.gate_proj.weight")),
+            ffn_down: ns(format!("{P}layers.%d.mlp.down_proj.weight")),
+            per_layer_embedding: format!("{P}embed_tokens_per_layer.weight"),
+            per_layer_model_projection: format!("{P}per_layer_model_projection.weight"),
+            per_layer_projection_norm: format!("{P}per_layer_projection_norm.weight"),
+            per_layer_input_gate: ns(format!("{P}layers.%d.per_layer_input_gate.weight")),
+            per_layer_input_proj: ns(format!("{P}layers.%d.per_layer_projection.weight")),
+            post_per_layer_input_norm: ns(format!("{P}layers.%d.post_per_layer_input_norm.weight")),
+            layer_scalar: ns(format!("{P}layers.%d.layer_scalar")),
+            gemma4_router_proj: ns(format!("{P}layers.%d.router.proj.weight")),
+            gemma4_router_scale: ns(format!("{P}layers.%d.router.scale")),
+            gemma4_router_per_expert_scale: ns(format!("{P}layers.%d.router.per_expert_scale")),
+            gemma4_experts_gate_up: ns(format!("{P}layers.%d.experts.gate_up_proj")),
+            gemma4_experts_down: ns(format!("{P}layers.%d.experts.down_proj")),
+            gemma4_pre_ffn_norm2: ns(format!("{P}layers.%d.pre_feedforward_layernorm_2.weight")),
+            gemma4_post_ffn_norm1: ns(format!("{P}layers.%d.post_feedforward_layernorm_1.weight")),
+            gemma4_post_ffn_norm2: ns(format!("{P}layers.%d.post_feedforward_layernorm_2.weight")),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}
+
+/// Gemma 3n naming: per-layer inputs, AltUp and Laurel tensors.
+pub fn gemma3n_spec() -> ArchSpec {
+    const P: &str = "model.language_model.";
+    ArchSpec {
+        name: "gemma3n_text".to_string(),
+        has_qk_norm: true,
+        use_layer_types: true,
+        names: ArchNames {
+            embedding: format!("{P}embed_tokens.weight"),
+            output_norm: format!("{P}norm.weight"),
+            output_candidates: outputs(&[
+                "model.language_model.lm_head.weight",
+                "lm_head.weight",
+                "model.language_model.embed_tokens.weight",
+            ]),
+            attn_norm: ns(format!("{P}layers.%d.input_layernorm.weight")),
+            ffn_norm: ns(format!("{P}layers.%d.pre_feedforward_layernorm.weight")),
+            attn_norm_candidates: nl(format!("{P}layers.%d.input_layernorm.weight")),
+            ffn_norm_candidates: nl(format!("{P}layers.%d.pre_feedforward_layernorm.weight")),
+            post_attn_norm_candidates: nl(format!("{P}layers.%d.post_attention_layernorm.weight")),
+            post_ffn_norm_candidates: nl(format!("{P}layers.%d.post_feedforward_layernorm.weight")),
+            q_norm_candidates: nl(format!("{P}layers.%d.self_attn.q_norm.weight")),
+            k_norm_candidates: nl(format!("{P}layers.%d.self_attn.k_norm.weight")),
+            wq: ns(format!("{P}layers.%d.self_attn.q_proj.weight")),
+            wk: ns(format!("{P}layers.%d.self_attn.k_proj.weight")),
+            wv: ns(format!("{P}layers.%d.self_attn.v_proj.weight")),
+            wo: ns(format!("{P}layers.%d.self_attn.o_proj.weight")),
+            ffn_up: ns(format!("{P}layers.%d.mlp.up_proj.weight")),
+            ffn_gate: ns(format!("{P}layers.%d.mlp.gate_proj.weight")),
+            ffn_down: ns(format!("{P}layers.%d.mlp.down_proj.weight")),
+            per_layer_embedding: format!("{P}embed_tokens_per_layer.weight"),
+            per_layer_model_projection: format!("{P}per_layer_model_projection.weight"),
+            per_layer_projection_norm: format!("{P}per_layer_projection_norm.weight"),
+            per_layer_input_gate: ns(format!("{P}layers.%d.per_layer_input_gate.weight")),
+            per_layer_input_proj: ns(format!("{P}layers.%d.per_layer_projection.weight")),
+            post_per_layer_input_norm: ns(format!("{P}layers.%d.post_per_layer_input_norm.weight")),
+            altup_projection: ns(format!("{P}altup_projections.%d.weight")),
+            altup_unembed_projection: ns(format!("{P}altup_unembed_projections.%d.weight")),
+            altup_correct_output_scale: ns(format!("{P}layers.%d.altup.correct_output_scale")),
+            altup_correction_coefs: ns(format!("{P}layers.%d.altup.correction_coefs.weight")),
+            altup_prediction_coefs: ns(format!("{P}layers.%d.altup.prediction_coefs.weight")),
+            altup_modality_router: ns(format!("{P}layers.%d.altup.modality_router.weight")),
+            altup_router_norm: ns(format!("{P}layers.%d.altup.router_norm.weight")),
+            laurel_left: ns(format!("{P}layers.%d.laurel.linear_left.weight")),
+            laurel_right: ns(format!("{P}layers.%d.laurel.linear_right.weight")),
+            laurel_post_norm: ns(format!("{P}layers.%d.laurel.post_laurel_norm.weight")),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}
+
+// ---- AFMoE ----
+
+/// AFMoE naming: attention, MoE experts and the shared-expert branch.
+pub fn afmoe_spec() -> ArchSpec {
+    ArchSpec {
+        name: "afmoe".to_string(),
+        has_qk_norm: true,
+        rope_local_only: true,
+        names: ArchNames {
+            embedding: "model.embed_tokens.weight".to_string(),
+            output_norm: "model.norm.weight".to_string(),
+            output_candidates: standard_outputs(),
+            attn_norm_candidates: nl("model.layers.%d.input_layernorm.weight"),
+            post_attn_norm_candidates: nl("model.layers.%d.post_attention_layernorm.weight"),
+            ffn_norm_candidates: nl("model.layers.%d.pre_mlp_layernorm.weight"),
+            post_ffn_norm_candidates: nl("model.layers.%d.post_mlp_layernorm.weight"),
+            q_norm_candidates: nl("model.layers.%d.self_attn.q_norm.weight"),
+            k_norm_candidates: nl("model.layers.%d.self_attn.k_norm.weight"),
+            wq: n("model.layers.%d.self_attn.q_proj.weight"),
+            wk: n("model.layers.%d.self_attn.k_proj.weight"),
+            wv: n("model.layers.%d.self_attn.v_proj.weight"),
+            wo: n("model.layers.%d.self_attn.o_proj.weight"),
+            attn_gate: n("model.layers.%d.self_attn.gate_proj.weight"),
+            ffn_up: n("model.layers.%d.mlp.up_proj.weight"),
+            ffn_gate: n("model.layers.%d.mlp.gate_proj.weight"),
+            ffn_down: n("model.layers.%d.mlp.down_proj.weight"),
+            moe_router: n("model.layers.%d.mlp.router.gate.weight"),
+            moe_expert_bias: n("model.layers.%d.mlp.expert_bias"),
+            moe_shared_up: n("model.layers.%d.mlp.shared_experts.up_proj.weight"),
+            moe_shared_gate: n("model.layers.%d.mlp.shared_experts.gate_proj.weight"),
+            moe_shared_down: n("model.layers.%d.mlp.shared_experts.down_proj.weight"),
+            moe_expert_up: n2("model.layers.%d.mlp.experts.%d.up_proj.weight"),
+            moe_expert_gate: n2("model.layers.%d.mlp.experts.%d.gate_proj.weight"),
+            moe_expert_down: n2("model.layers.%d.mlp.experts.%d.down_proj.weight"),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}

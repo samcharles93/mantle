@@ -1,0 +1,305 @@
+//! Tolerance and precedence tests for the config parser and detector.
+//!
+//! Go's `encoding/json` ignores unknown keys, accepts `null` for any field and
+//! leaves the zero value, and the reference tolerates a `null` top-level
+//! config. These tests pin that behaviour plus the merge/default precedence
+//! rules that the corpus does not reach.
+
+use mantle_model::{ModelError, RopeParams, detect_arch, has_moe, load_hf_config_bytes};
+
+#[test]
+fn null_top_level_config_is_the_zero_value() {
+    let cfg = load_hf_config_bytes(b"null").expect("null config");
+    assert_eq!(cfg, mantle_model::HFConfig::default());
+    assert!(
+        load_hf_config_bytes(b"").is_err(),
+        "empty input is an error"
+    );
+}
+
+#[test]
+fn unknown_fields_ignored_and_nulls_default() {
+    let raw = br#"{
+        "hidden_size": null,
+        "rope_theta": null,
+        "layer_types": null,
+        "architectures": null,
+        "something_unknown": {"nested": [1, 2, 3]}
+    }"#;
+    let cfg = load_hf_config_bytes(raw).expect("load");
+    assert_eq!(cfg.hidden_size, 0);
+    assert_eq!(cfg.rope_theta, 0.0);
+    assert!(cfg.layer_types.is_empty());
+    assert!(cfg.architectures.is_empty());
+}
+
+#[test]
+fn flex_int_takes_the_max_of_an_array() {
+    let raw = br#"{"intermediate_size": [1024, 4096, 2048]}"#;
+    let cfg = load_hf_config_bytes(raw).expect("load");
+    assert_eq!(cfg.intermediate_size.value(), 4096);
+
+    let raw = br#"{"intermediate_size": [-5, -1]}"#;
+    let cfg = load_hf_config_bytes(raw).expect("load");
+    assert_eq!(cfg.intermediate_size.value(), 0);
+
+    let raw = br#"{"intermediate_size": 3072}"#;
+    let cfg = load_hf_config_bytes(raw).expect("load");
+    assert_eq!(cfg.intermediate_size.value(), 3072);
+}
+
+#[test]
+fn flex_int_rejects_non_integers() {
+    for raw in [
+        br#"{"intermediate_size": 1.5}"#.as_slice(),
+        br#"{"intermediate_size": [1.5, 2]}"#.as_slice(),
+        br#"{"intermediate_size": "4096"}"#.as_slice(),
+        br#"{"intermediate_size": true}"#.as_slice(),
+    ] {
+        let error = load_hf_config_bytes(raw).expect_err("must reject");
+        assert!(
+            matches!(error, ModelError::Json(_)),
+            "unexpected error {error:?}"
+        );
+    }
+}
+
+#[test]
+fn sliding_window_pattern_accepts_int_or_mask() {
+    let cfg = load_hf_config_bytes(br#"{"sliding_window_pattern": 4}"#).expect("int");
+    assert_eq!(cfg.sliding_window_pattern.every_n, 4);
+    assert!(cfg.sliding_window_pattern.pattern.is_empty());
+    // Detection copies the period into global_attn_every_n_layers.
+    assert_eq!(cfg.global_attn_every_n_layers, 4);
+
+    let cfg =
+        load_hf_config_bytes(br#"{"sliding_window_pattern": [true, null, false]}"#).expect("mask");
+    assert_eq!(cfg.sliding_window_pattern.pattern, vec![true, false, false]);
+
+    assert!(load_hf_config_bytes(br#"{"sliding_window_pattern": "4"}"#).is_err());
+}
+
+#[test]
+fn text_config_merges_pattern_mask_and_never_overrides() {
+    let raw = br#"{
+        "model_type": "gemma3",
+        "hidden_size": 1024,
+        "global_attn_every_n_layers": 0,
+        "text_config": {
+            "hidden_size": 2048,
+            "num_hidden_layers": 4,
+            "sliding_window": 512,
+            "sliding_window_pattern": [true, false, true, false],
+            "global_attn_every_n_layers": 0
+        }
+    }"#;
+    let cfg = load_hf_config_bytes(raw).expect("load");
+    assert_eq!(
+        cfg.hidden_size, 1024,
+        "top-level hidden_size is not overridden"
+    );
+    assert_eq!(cfg.num_hidden_layers, 4, "missing fields are filled");
+    assert_eq!(cfg.sliding_window, 512);
+    assert_eq!(
+        cfg.sliding_window_pattern.pattern,
+        vec![true, false, true, false]
+    );
+    assert_eq!(cfg.global_attn_every_n_layers, 0);
+}
+
+#[test]
+fn shared_kv_layers_precedence() {
+    let cfg = load_hf_config_bytes(
+        br#"{"shared_kv_layers": 0, "attention.shared_kv_layers": 5, "num_kv_shared_layers": 7}"#,
+    )
+    .expect("load");
+    assert_eq!(cfg.shared_kv_layers_alt, 5);
+    assert_eq!(cfg.shared_kv_layers, 5, "the alt spelling wins");
+
+    let cfg =
+        load_hf_config_bytes(br#"{"attention.shared_kv_layers": 0, "num_kv_shared_layers": 7}"#)
+            .expect("load");
+    assert_eq!(
+        cfg.shared_kv_layers, 7,
+        "num_kv_shared_layers is the fallback"
+    );
+}
+
+#[test]
+fn block_dim_fills_hidden_size() {
+    let cfg = load_hf_config_bytes(br#"{"block_dim": 768}"#).expect("load");
+    assert_eq!(cfg.hidden_size, 768);
+    let cfg = load_hf_config_bytes(br#"{"block_dim": 768, "hidden_size": 1024}"#).expect("load");
+    assert_eq!(cfg.hidden_size, 1024, "an explicit hidden_size wins");
+}
+
+#[test]
+fn unsupported_architecture_reports_the_names() {
+    let mut cfg = mantle_model::HFConfig {
+        model_type: "nonesuch".to_string(),
+        architectures: vec!["NoSuchForCausalLM".to_string()],
+        ..mantle_model::HFConfig::default()
+    };
+    let error = match detect_arch(&mut cfg) {
+        Ok(_) => panic!("must reject the unsupported architecture"),
+        Err(error) => error,
+    };
+    match error {
+        ModelError::UnsupportedArchitecture {
+            model_type,
+            architectures,
+        } => {
+            assert_eq!(model_type, "nonesuch");
+            assert_eq!(architectures, vec!["NoSuchForCausalLM".to_string()]);
+        }
+        other => panic!("unexpected error {other:?}"),
+    }
+}
+
+#[test]
+fn detection_order_falcon_then_lfm_then_qwen_then_gemma() {
+    for (model_type, want) in [
+        ("falcon_h1", "falcon_h1"),
+        ("lfm", "lfm2"),
+        ("lfm3", "lfm3"),
+        ("lfm3_vl", "lfm3_vl"),
+        ("lfm3_omni", "lfm3_omni"),
+        ("qwen3_5", "qwen3_5"),
+        ("qwen3", "qwen3"),
+        ("gemma4", "gemma4"),
+        ("gemma3_text", "gemma3_text"),
+        ("gemma", "gemma"),
+    ] {
+        let mut cfg = mantle_model::HFConfig {
+            model_type: model_type.to_string(),
+            ..mantle_model::HFConfig::default()
+        };
+        let spec = detect_arch(&mut cfg).unwrap_or_else(|err| panic!("{model_type}: {err}"));
+        assert_eq!(spec.name, want, "model_type {model_type}");
+    }
+}
+
+#[test]
+fn moe_rejection_precedes_every_arch_except_afmoe_and_gemma4() {
+    let mut llama = mantle_model::HFConfig {
+        model_type: "llama".to_string(),
+        num_experts: 8,
+        ..mantle_model::HFConfig::default()
+    };
+    assert!(matches!(
+        detect_arch(&mut llama),
+        Err(ModelError::MoeUnsupported)
+    ));
+
+    let mut layer_type_moe = mantle_model::HFConfig {
+        model_type: "qwen3".to_string(),
+        layer_types: vec!["MoE".to_string()],
+        ..mantle_model::HFConfig::default()
+    };
+    assert!(has_moe(&layer_type_moe));
+    assert!(matches!(
+        detect_arch(&mut layer_type_moe),
+        Err(ModelError::MoeUnsupported)
+    ));
+
+    let mut afmoe = mantle_model::HFConfig {
+        model_type: "afmoe".to_string(),
+        num_experts: 64,
+        ..mantle_model::HFConfig::default()
+    };
+    assert_eq!(detect_arch(&mut afmoe).expect("afmoe").name, "afmoe");
+
+    // A DSpark MoE model is rejected as MoE first: MoE is checked before the
+    // DSpark branch.
+    let mut dspark_moe = mantle_model::HFConfig {
+        model_type: "dspark".to_string(),
+        num_experts: 8,
+        ..mantle_model::HFConfig::default()
+    };
+    assert!(matches!(
+        detect_arch(&mut dspark_moe),
+        Err(ModelError::MoeUnsupported)
+    ));
+}
+
+#[test]
+fn vision_config_fields_are_parsed() {
+    let raw = br#"{
+        "model_type": "lfm3_vl",
+        "vision_config": {
+            "model_type": "lfm3_vision",
+            "hidden_size": 1024,
+            "in_channels": 3,
+            "patch_size": 14,
+            "conv_kernel_size": 3,
+            "intermediate_size": 4096,
+            "num_hidden_layers": 12,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 4,
+            "layer_types": ["full_attention", "conv"],
+            "norm_eps": 1e-5,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 1,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0}
+        }
+    }"#;
+    let cfg = load_hf_config_bytes(raw).expect("load");
+    let vision = cfg.vision_config.as_ref().expect("vision config");
+    assert_eq!(vision.model_type, "lfm3_vision");
+    assert_eq!(vision.hidden_size, 1024);
+    assert_eq!(vision.in_channels, 3);
+    assert_eq!(vision.patch_size, 14);
+    assert_eq!(vision.conv_kernel_size, 3);
+    assert_eq!(vision.intermediate_size, 4096);
+    assert_eq!(vision.num_hidden_layers, 12);
+    assert_eq!(vision.num_attention_heads, 8);
+    assert_eq!(vision.num_key_value_heads, 4);
+    assert_eq!(vision.layer_types, vec!["full_attention", "conv"]);
+    assert_eq!(vision.norm_eps, 1e-5);
+    assert_eq!(vision.spatial_merge_size, 2);
+    assert_eq!(vision.temporal_patch_size, 1);
+    let rope = vision.rope_parameters.as_ref().expect("vision rope");
+    assert_eq!(rope.rope_type, "default");
+    assert_eq!(rope.rope_theta, 10_000.0);
+}
+
+#[test]
+fn rope_parameters_keys_are_normalized_and_nulls_skipped() {
+    let raw = br#"{
+        "rope_parameters": {
+            " Full_Attention ": {"rope_type": "default", "rope_theta": 1000000.0},
+            "sliding_attention": null,
+            "Sliding_Attention": {"rope_type": "default", "rope_theta": 10000.0}
+        }
+    }"#;
+    let cfg = load_hf_config_bytes(raw).expect("load");
+    let by_type = cfg.rope_parameters_by_type.as_ref().expect("profiles");
+    assert_eq!(by_type.len(), 2);
+    assert_eq!(by_type["full_attention"].rope_theta, 1_000_000.0);
+    assert_eq!(by_type["sliding_attention"].rope_theta, 10_000.0);
+    // Go unmarshals the keyed object into the flat `*ropeParams` pointer too:
+    // every key is unknown, so it allocates a zero profile and keeps it.
+    assert_eq!(cfg.rope_parameters, Some(RopeParams::default()));
+}
+
+#[test]
+fn gemma3n_synthesis_preserves_existing_profiles() {
+    let raw = br#"{
+        "model_type": "gemma3n",
+        "rope_theta": 500000.0,
+        "rope_local_base_freq": 20000.0,
+        "rope_parameters": {
+            "full_attention": {"rope_type": "yarn", "rope_theta": 2000000.0, "factor": 2.0}
+        }
+    }"#;
+    let cfg = load_hf_config_bytes(raw).expect("load");
+    let by_type = cfg.rope_parameters_by_type.as_ref().expect("profiles");
+    assert_eq!(by_type["full_attention"].rope_type, "yarn");
+    assert_eq!(by_type["full_attention"].rope_theta, 2_000_000.0);
+    assert_eq!(by_type["sliding_attention"].rope_theta, 20_000.0);
+    // The keyed object also populated the flat pointer with its zero value,
+    // so synthesis does not replace it.
+    let flat = cfg.rope_parameters.as_ref().expect("flat profile");
+    assert!(flat.rope_type.is_empty());
+    assert_eq!(flat.rope_theta, 0.0);
+}

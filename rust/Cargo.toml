@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["app", "attn", "decoding", "engine", "gemm", "graph", "kernels", "mcf", "model", "ops", "tokenizer", "tplparser"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = "thin"
+debug = true
+
+[profile.bench]
+inherits = "release"

@@ -1,0 +1,12 @@
+//! Mantle execution engine.
+//!
+//! The direct per-token runtime that LFM3, Gemma, Qwen3.5, Granite and
+//! Falcon-H1 execute on. The graph executor is a separate fast path for
+//! llama and qwen3; this crate is the general one.
+
+pub mod forward;
+pub mod generate;
+pub mod kv;
+pub mod loader;
+pub mod model;
+pub mod runtime;
