@@ -20,10 +20,10 @@ parity test passes.
 | Quantized cached matvec (+ VNNI) | `matvec_quant.go:174` `matVecRangeQuantCached` | done 2026-11-29: 3/3 fixtures bit-exact, 4.19x serial, 3.86x at 12 threads; AVX-512 tier compile-only |
 | Row-parallel matvec + core cap | `matvec.go` pool | done 2026-11-29: bit-identical, pool at physical cores |
 | BF16 matvec, AVX-512 tier | `matvec.go:850` `matVecRangeBF16AVX512` | open; needs AVX-512 hardware to verify |
-| Quantized uncached matvec (q8/q4/k*) | `matvec_quant.go:259` | open |
-| Packed4 4-bit matvec | `matvec_quant.go` `matVecRangePacked4` | open |
+| Quantized uncached matvec (non-Packed4) | `matvec_quant.go:259` | open |
+| Packed4 4-bit matvec | `matvec_packed4.go` `matVecRangePacked4` | done: 9 Go fixtures bit-exact, raw and repacked paths |
 | Batched GEMM (BF16, quant, f32) + activation quantization | `matmat_bf16.go`, `matmat_quant.go`, `gemm*.go`, `quant_act.go` | done 2026-11-29: 86 cases bit-exact. BF16 10.4x, GEMM 5.5x, packed 1.27x, repacked 1.30-1.48x, cached 1.03-1.11x; some large all-core cases still 0.7-0.9x |
-| Activation quantization | `quant_act.go` | open |
+| Activation quantization | `quant_act.go` | done: shared by prefill and decode |
 | Attention decode (`RunAttnHeads`, KV dtypes) | `attnpool.go`, `attn.go` | done 2026-11-29: 28/28 fixtures bit-exact; f32/f16 3.1-5.6x, q8 1.04-1.48x. Optimised under ADR-008 (backlog below): 29/29 + 12 bench outputs bit-exact, now f32 8.1-9.6x, f16 14.6-16.0x, q8 9.4-13.8x of pinned Go |
 | Attention batched prefill | `attn_batch.go` | open |
 | FFN and fused FFN | `ffn.go`, `fused_ffn.go` | open |
@@ -115,11 +115,11 @@ Bit-exact, no ADR needed:
 | F16C KV conversion | done 2026-11-29: f16 1.17-1.52x. Conversion differs from Go only on the 1022 sNaN patterns (quiet bit); outputs stay identical, `snan_f16_hd16` fixture added |
 | Q8 KV vectorisation | done 2026-11-29: K across positions, V across `d`, per-lane order kept; q8 3.6-4.7x |
 | Batched prefill attention | tile query rows against key blocks instead of one decode pass per row, keeping the in-order V accumulation |
-| VNNI quant GEMM | done 2026-11-29 in the prefill family: VEX `vpdpbusd` for packed and repacked weights. The signed cached path keeps `pair_accumulate`, already above 1.0x |
-| Packed4 decode matvec | prefill repacked path done; the single-row decode kernel is still open (the loader's `Packed4` weights have no cache and the forward rejects them) |
-| Interleaved quant GEMM kernels | done 2026-11-29: `Packed4x8` consumed directly, unsigned 2x2/2x4 and repacked 8x4/8x2/8x1 ported with VEX `vpdpbusd`. Packed 1.27x, repacked 1.30-1.48x |
-| BF16 GEMM tile | 2x4 (8 accumulators) to 3x4 or 4x3 within 16 registers, lane layout and `hsum8` order unchanged |
-| f32 GEMM micro-kernel | register-blocked 6x16, accumulating in k order |
+| VNNI quant GEMM | done: VEX `vpdpbusd` for repacked and cached weights, with an AVX2 fallback. Cached serial cases are 1.07-1.28x the AVX2 baseline |
+| Packed4 decode matvec | done: raw AVX2/VNNI and repacked 8x1, with scalar fallback. Fusing raw unpack and dot is 1.20-1.38x the initial port on one core |
+| Interleaved quant GEMM kernels | done: unsigned packed 2x2/2x4 and repacked 8x4/8x2/8x1. The repacked VNNI path uses VEX `vpdpbusd` |
+| BF16 GEMM tile | done: 3x4 retains the Go lane layout and `hsum8` order; 16 fixtures bit-exact, 1.09-1.38x before/after |
+| f32 GEMM micro-kernel | done: register-blocked 6x16 tile, 1.57-2.27x before/after with the alpha=0.5 WT control unchanged; 9 fixtures bit-exact |
 | DeltaNet, Mamba scan, shortconv | vectorise over the contiguous axis; state layout changes are free, on-disk format untouched |
 | SSE/AVX assists | LLVM emits VEX inside `#[target_feature]` and `vzeroupper` on exit; verify with `cpu_core/assists.sse_avx_mix` |
 

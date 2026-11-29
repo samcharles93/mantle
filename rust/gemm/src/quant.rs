@@ -2601,9 +2601,15 @@ mod tests {
         }
         // SAFETY: each buffer holds three blocks, and the ISA was detected above.
         unsafe {
-            assert_eq!(avx2::packed_decode_row(&raw, &ws, &xp, &xs, &bias).to_bits(), want.to_bits());
+            assert_eq!(
+                avx2::packed_decode_row(&raw, &ws, &xp, &xs, &bias).to_bits(),
+                want.to_bits()
+            );
             if features.avxvnni {
-                assert_eq!(avx2::packed_decode_row_vnni(&raw, &ws, &xp, &xs, &bias).to_bits(), want.to_bits());
+                assert_eq!(
+                    avx2::packed_decode_row_vnni(&raw, &ws, &xp, &xs, &bias).to_bits(),
+                    want.to_bits()
+                );
             }
         }
     }

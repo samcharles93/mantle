@@ -11,7 +11,7 @@ From the repository root, regenerate the synthetic fixtures:
 ```sh
 for name in mcf ops attn gemm kv generate reasoning sampler; do
     rust/oracle/run.sh "$name" || exit
- done
+done
 ```
 
 With the model corpus available at `/work/models/mcf`, also run:
@@ -19,7 +19,7 @@ With the model corpus available at `/work/models/mcf`, also run:
 ```sh
 for name in tokenizer tpl graph model loader forward lfm; do
     rust/oracle/run.sh "$name" || exit
- done
+done
 cd rust
 cargo test --locked --release --workspace
 ```

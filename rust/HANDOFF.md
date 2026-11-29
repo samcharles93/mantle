@@ -5,8 +5,8 @@ State as of 2026-11-29. Read `MAP.md` for the plan, `DECISIONS.md` for the ADRs,
 
 ## Where the port stands
 
-Workspace `rust/` has three crates integrated, all green (`cargo test --release`,
-407 tests at the last full run):
+The Rust workspace passed 419 release tests, including the real-model corpus.
+Two timing tests are ignored by default.
 
 - `kernels`: BF16 matvec, quantized cached matvec (AVX2, VEX VNNI, AVX-512 VNNI),
   row-parallel wrappers, physical-core pool cap.
@@ -25,8 +25,8 @@ Workspace `rust/` has three crates integrated, all green (`cargo test --release`
   template to use: flag override, tokenizer config, LFM2 default, `:file` suffix.
 - `graph`: node graph, liveness allocator, fusers, HF config parsing, architecture
   detection and the llama/mistral/qwen3/mamba/deltanet builders.
-- `gemm`: batched BF16, quantized and f32 GEMM, activation quantization, quant cache
-  construction and layout decoding.
+- `gemm`: batched BF16, quantized and f32 GEMM, Packed4 decode matvec, activation
+  quantization, quant cache construction and layout decoding.
 - `engine`: KV cache storage and writes (f32, f16, q8, ring, paged growth), read-only
   model file access over a shared mmap (`Mat` views are two pointers plus a range),
   the token generation loop (stop sets, steps, context reuse, streaming), a dense
@@ -54,24 +54,17 @@ cargo bench --bench kernels     # needs kernels fixtures
 cargo bench --manifest-path ops/Cargo.toml --bench ops
 ```
 
-Fixtures are generated from the frozen Go reference and are gitignored:
-
-```sh
-cd /work/apps/mantle-go
-GOEXPERIMENT=simd go run ./tools/mcf-fixtures -out /work/apps/mantle/rust/fixtures -procs 12 -timings go_timings_multi.json
-GOEXPERIMENT=simd go run ./tools/ops-fixtures -out /work/apps/mantle/rust/ops/fixtures
-GOEXPERIMENT=simd go run ./tools/tokenizer-fixtures -out /work/apps/mantle/rust/tokenizer/fixtures
-```
+See [oracle/README.md](oracle/README.md) to regenerate the ignored fixtures from
+Go commit `599c250`. See [gemm/benchmarks.csv](gemm/benchmarks.csv) for timings.
 
 ## Next units, in order
 
-1. Batched GEMM for prefill (`matmat_bf16.go`, `matmat_quant.go`, `gemm*.go`).
-2. Attention decode and batched attention (`attn.go`, `attn_batch.go`).
-3. FFN and fused FFN.
-4. Activation quantization (`quant_act.go`), uncached quant matvec, Packed4.
-5. Engine: Ops trait, Instance, KV cache, batched prefill scheduling.
-6. CUDA host layer (kernels stay `.cu`).
-7. CLI and MCF tooling. Then audio. `serve` is out of scope.
+1. Batched attention and engine prefill scheduling. The GEMM kernels are ready;
+   the Rust CLI still prefills one token at a time.
+2. Fused FFN and uncached non-Packed4 quantized matvec.
+3. MoE, DeltaNet and Mamba layers.
+4. CUDA host layer (kernels stay `.cu`).
+5. Remaining CLI and MCF tooling. Then audio. `serve` is out of scope.
 
 ## Open issues
 
@@ -114,11 +107,12 @@ GOEXPERIMENT=simd go run ./tools/tokenizer-fixtures -out /work/apps/mantle/rust/
 - Throughput is unproven: the CLI currently reports 6.0 tok/s on LFM3-1.7B against
   Go's 9.3 under load, while the forward-only bench measured 10.3 tok/s. A pinned
   A/B on a quiet machine is needed before drawing conclusions.
-- Quantized models are blocked: `Packed4` weights are rejected because the
-  single-row packed-4 matvec and a quantized embedding lookup are not ported. The
-  int8-cached `Weight::Quant` path is implemented but no corpus model reaches it.
-- The loader rejects LFM3 shortconv, MoE, DeltaNet and Mamba layers, UQ caches,
-  multimodal towers, and dense interleaved fused Q+gate splits with typed errors.
+- Packed4 decode and quantized embedding lookup match Go bit for bit on the K4
+  Qwen3-0.6B, LFM3-1.7B, LFM2.5-1.2B-Instruct and K4M MiniCPM5-2B models.
+  MiniCPM5-K4M also exercises the cached K6 matvec. All four produced identical
+  CLI text over 16 greedy tokens with f32 KV.
+- The loader still rejects MoE, DeltaNet and Mamba layers, UQ caches, multimodal
+  towers and dense interleaved fused Q+gate splits with typed errors.
 - `mcf::File::map` maps the container read-only; section and tensor payloads are
   borrowed, so weights are read with no copy. The mapping must not be modified while
   open.
@@ -128,8 +122,10 @@ GOEXPERIMENT=simd go run ./tools/tokenizer-fixtures -out /work/apps/mantle/rust/
   forward pass must size the scores buffer at
   `min(n_head / kv_heads, 4) * max_window` for grouping to engage; a single window
   still works, one head at a time.
-- Quantized prefill GEMM now clears its gate: packed 1.27x, repacked 1.30-1.48x,
-  cached 1.03-1.11x single-core, all 86 cases still bit-exact and only VEX-encoded
-  `vpdpbusd` in the binary. Cases still below parity: k4 1024x2048 at n=16/129
-  all-core (0.66-0.80), k4 256x1024 at n=64/129, gq4-64/128 at n=64 (0.89-0.99), and
-  some cached large-n all-core runs.
+- All 86 GEMM and 9 Packed4 decode cases match the pinned Go oracle bit for bit.
+  On one P-core, signed cached GEMM is 1.07-1.28x the AVX2 baseline, BF16 tiling is
+  1.09-1.38x, and the f32 micro-kernel is 1.57-2.27x (the alpha=0.5 WT control is
+  unchanged). All 73 `vpdpbusd` instructions in the bench binary use VEX.
+- Fusing unpack and dot speeds up the raw Packed4 decode port by 1.20-1.38x on
+  one core. Large raw K4 cases still trail Go there (0.73-0.75x) but reach
+  1.01-1.61x on 12 cores. These timings don't establish CLI throughput parity.

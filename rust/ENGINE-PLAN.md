@@ -77,11 +77,10 @@ Go fixture before the next:
 
 ## Status
 
-The dense forward is done: `forward::Model` reproduces Go's hidden states and logits
-bit for bit on Qwen3-0.6B and MiniCPM5-2B, and drives the ported generation loop.
-Qwen3-0.6B BF16 runs at about 30 tok/s on twelve cores and 16 tok/s pinned to one.
-Remaining: the CLI binary, the LFM3 hybrid loader and forward, the packed-4 decode
-matvec with a quantized embedding lookup, then MoE and recurrent layers.
+The CLI runs dense Qwen3/MiniCPM5 and hybrid LFM2/LFM3 models. Their BF16 and
+Packed4 fixtures match Go's hidden states and logits bit for bit. The loader
+uses the quantized payload for embeddings and raw or repacked weights for
+Packed4 projections. MoE, DeltaNet, Mamba and batched prefill are still open.
 
 ## Open decisions
 
