@@ -11,6 +11,10 @@ default: build
 build:
     cargo build --release -p mantle-app
 
+# Build the mantle binary with the CUDA backend (needs nvcc)
+build-cuda:
+    cargo build --release -p mantle-app --features cuda
+
 # Default test tier (one small model)
 test *args:
     cargo test -j 4 {{ args }}

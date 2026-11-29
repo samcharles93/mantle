@@ -20,6 +20,9 @@ mantle-engine = { path = "../engine" }
 mantle-gemm = { path = "../gemm" }
 mcf = { path = "../mcf" }
 
+[dev-dependencies]
+mantle-decoding = { path = "../decoding" }
+
 # Standalone crate. The parent `rust/` manifest is a workspace whose member list
 # this crate may not edit, so Cargo's documented opt-out is required here.
 

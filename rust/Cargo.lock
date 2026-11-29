@@ -167,6 +167,7 @@ name = "mantle-app"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "mantle-cuda",
  "mantle-decoding",
  "mantle-engine",
  "mantle-tokenizer",
@@ -182,6 +183,15 @@ dependencies = [
  "mantle-ops",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mantle-cuda"
+version = "0.1.0"
+dependencies = [
+ "mantle-engine",
+ "mantle-gemm",
+ "mcf",
 ]
 
 [[package]]

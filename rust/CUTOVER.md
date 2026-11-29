@@ -15,8 +15,9 @@ completion criteria.
 - **Formats and data:** MCF reader/writer and every quant codec, tokenizers, chat
   templates, config and arch specs, rope tables, graph metadata.
 - **CLI:** `run` and `inspect`, with raw payload inspection.
-- **CUDA:** kernels owned and built in `rust/cuda`; `rmsnorm`, `add_vectors`,
-  `round_bf16` wrapped and bit-exact. No device runtime yet.
+- **CUDA:** kernels owned and built in `rust/cuda`; device decode and batched
+  prefill for dense and LFM3 models, reachable from `mantle run --backend
+  auto|cpu|cuda` in a binary built with `--features cuda` (`just build-cuda`).
 
 ## Remaining
 
@@ -26,6 +27,7 @@ completion criteria.
 | MoE beyond the Granite path (AFMoE) | same gate; the MoE block exists but is unexercised |
 | CUDA remaining kernels | every fixture bit-exact against Go CUDA |
 | CUDA host layer: weight upload, decode graph, prefill, KV | done for dense and LFM3 decode and batched prefill; graph capture and streaming residency open |
+| CUDA partial offload (`--gpu-layers`) and `--cuda-weight-mode` | Go's offload plan reproduced; text parity with layers split across CPU and GPU |
 | ~~CUDA q8 decode at llama.cpp parity~~ | done 2026-11-29: 77.4 tok/s vs 75.3, logit delta 4.3% within the ADR-010 bound |
 | LFM3-VL / Omni, Qwen3.5 vision tower, Gemma vision/audio | multimodal fixtures match Go |
 | ~~DSpark speculative decoding~~ | done 2026-11-29: fixtures bit-exact, CLI text-identical on both drafts |
@@ -90,6 +92,9 @@ is in the constant's doc comment, and greedy agreement is printed for informatio
 
 ## Known deviations
 
+- The CUDA backend keeps an f16 KV cache whatever `--cache-type` says, and runs
+  only when the whole model fits on the device; `auto` falls back to the CPU and
+  prints why. DSpark drafting is CPU-only.
 - `mantle quantize` no longer produces `q4` (Go does); k4 is smaller on the same
   kernels. The reader still loads `q4` containers, so the format is unchanged.
 - `mantle inspect`: stdout, exit code and the `error: ...` lines match Go. Not

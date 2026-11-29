@@ -87,10 +87,21 @@ struct RunArgs {
     seed: i64,
 
     /// Maximum context; 0 uses the model maximum
-    #[arg(long = "max-context", default_value_t = 0)]
+    #[arg(
+        short = 'c',
+        long = "max-context",
+        visible_aliases = ["max-ctx", "ctx"],
+        env = "MANTLE_MAX_CONTEXT",
+        default_value_t = 4096
+    )]
     max_context: usize,
 
-    /// KV cache type
+    /// Execution backend. `auto` takes CUDA when the binary was built with it,
+    /// a device is present and the model fits the device path, else CPU.
+    #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda"])]
+    backend: String,
+
+    /// KV cache type (CPU; the CUDA backend keeps an f16 cache)
     #[arg(long = "cache-type", default_value = "f32", value_parser = ["f32", "f16", "q8"])]
     cache_type: String,
 
@@ -172,8 +183,8 @@ fn run(cli: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
         cache_q8: false,
         cache_type,
     };
-    let instance = load_model(&cli.model, cli.max_context, &load_opts)?;
-    let arch = instance.config.arch.clone();
+    let engine = load_engine(&cli, &load_opts)?;
+    let arch = engine.arch().to_string();
 
     let container = File::map(&cli.model)?;
     let paths = TokenizerPaths {
@@ -238,10 +249,23 @@ fn run(cli: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let decoder = TokenizerDecoder(&tokenizer);
+    // A single arm without the `cuda` feature; the match is the cfg seam.
+    #[allow(clippy::infallible_destructuring_match)]
+    let instance = match engine {
+        Engine::Cpu(instance) => instance,
+        #[cfg(feature = "cuda")]
+        Engine::Cuda(device) => {
+            return generate(
+                &cli,
+                Generator::new(*device, sampler, decoder, stop),
+                &tokens,
+            );
+        }
+    };
     match &cli.draft_model {
         Some(draft) => {
             let model = load_dspark_for_target(
-                instance,
+                *instance,
                 draft,
                 &load_opts,
                 cli.draft_tokens,
@@ -250,10 +274,82 @@ fn run(cli: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
             generate(&cli, Generator::new(model, sampler, decoder, stop), &tokens)
         }
         None => {
-            let model = ForwardModel::new(instance)?;
+            let model = ForwardModel::new(*instance)?;
             generate(&cli, Generator::new(model, sampler, decoder, stop), &tokens)
         }
     }
+}
+
+/// The model a run executes on, chosen once before the prompt is built.
+enum Engine {
+    Cpu(Box<mantle_engine::runtime::Instance>),
+    #[cfg(feature = "cuda")]
+    Cuda(Box<mantle_cuda::DeviceModel>),
+}
+
+impl Engine {
+    fn arch(&self) -> &str {
+        match self {
+            Engine::Cpu(instance) => &instance.config.arch,
+            #[cfg(feature = "cuda")]
+            Engine::Cuda(device) => device.arch(),
+        }
+    }
+}
+
+/// Resolve `--backend` and load the model on it.
+///
+/// `cuda` is explicit: any device failure is an error. `auto` takes CUDA when
+/// it is built in, a device answers and the model loads on it; otherwise it
+/// says why on stderr and runs on the CPU. DSpark drafting is CPU-only.
+fn load_engine(
+    cli: &RunArgs,
+    load_opts: &LoadOptions,
+) -> Result<Engine, Box<dyn std::error::Error>> {
+    let backend = cli.backend.trim().to_ascii_lowercase();
+    if backend == "cuda" && cli.draft_model.is_some() {
+        return Err("--draft-model runs on the CPU backend only".into());
+    }
+    let try_cuda = match backend.as_str() {
+        "cpu" => false,
+        "cuda" => true,
+        _ => cli.draft_model.is_none(),
+    };
+    if try_cuda {
+        match load_cuda(cli) {
+            Ok(engine) => return Ok(engine),
+            Err(error) if backend == "cuda" => return Err(error),
+            Err(error) => {
+                if cfg!(feature = "cuda") {
+                    eprintln!("backend auto: using CPU ({error})");
+                }
+            }
+        }
+    }
+    let instance = load_model(&cli.model, cli.max_context, load_opts)?;
+    Ok(Engine::Cpu(Box::new(instance)))
+}
+
+#[cfg(feature = "cuda")]
+fn load_cuda(cli: &RunArgs) -> Result<Engine, Box<dyn std::error::Error>> {
+    use mantle_cuda::{Cuda, DeviceModel, DeviceOptions};
+    let cuda = Cuda::new()?;
+    let options = DeviceOptions {
+        // 0 means the model maximum, as on the CPU; the loader clamps to it.
+        max_context: if cli.max_context == 0 {
+            usize::MAX
+        } else {
+            cli.max_context
+        },
+        ..DeviceOptions::default()
+    };
+    let device = DeviceModel::load(cuda, &cli.model, &options)?;
+    Ok(Engine::Cuda(Box::new(device)))
+}
+
+#[cfg(not(feature = "cuda"))]
+fn load_cuda(_cli: &RunArgs) -> Result<Engine, Box<dyn std::error::Error>> {
+    Err("this binary was built without CUDA (cargo build --features cuda)".into())
 }
 
 fn generate<M: GenModel, D: GenDecoder>(
@@ -363,5 +459,62 @@ fn render_prompt(
     match rendered {
         Ok(r) if r.matched => Ok(r.output),
         _ => Ok(cli.prompt.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_args(extra: &[&str]) -> RunArgs {
+        let mut argv = vec!["mantle", "run", "--model", "m.mcf", "--prompt", "p"];
+        argv.extend_from_slice(extra);
+        match Cli::try_parse_from(argv).expect("parse").command {
+            Commands::Run(args) => *args,
+            other => panic!("expected run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn max_context_defaults_to_go_and_takes_its_aliases() {
+        assert_eq!(run_args(&[]).max_context, 4096);
+        for flag in ["-c", "--max-context", "--max-ctx", "--ctx"] {
+            assert_eq!(run_args(&[flag, "512"]).max_context, 512, "{flag}");
+        }
+    }
+
+    #[test]
+    fn backend_is_auto_by_default_and_validated() {
+        assert_eq!(run_args(&[]).backend, "auto");
+        assert_eq!(run_args(&["--backend", "cpu"]).backend, "cpu");
+        let argv = [
+            "mantle",
+            "run",
+            "--model",
+            "m",
+            "--prompt",
+            "p",
+            "--backend",
+            "tpu",
+        ];
+        assert!(Cli::try_parse_from(argv).is_err());
+    }
+
+    #[test]
+    fn draft_model_refuses_an_explicit_cuda_backend() {
+        let args = run_args(&["--backend", "cuda", "--draft-model", "d.mcf"]);
+        let load_opts = LoadOptions::default();
+        let error = load_engine(&args, &load_opts).err().expect("must refuse");
+        assert!(error.to_string().contains("CPU backend only"), "{error}");
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[test]
+    fn explicit_cuda_without_the_feature_says_how_to_build_it() {
+        let args = run_args(&["--backend", "cuda"]);
+        let error = load_engine(&args, &LoadOptions::default())
+            .err()
+            .expect("must refuse");
+        assert!(error.to_string().contains("--features cuda"), "{error}");
     }
 }

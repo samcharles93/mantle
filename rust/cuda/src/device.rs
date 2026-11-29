@@ -40,6 +40,7 @@
 //! sliding windows. MoE, DeltaNet, Mamba, vision and Gemma 4 per-layer inputs
 //! are rejected with a typed error at load.
 
+mod generate;
 mod prefill;
 
 pub use prefill::PrefillStats;
@@ -532,6 +533,12 @@ pub struct DeviceModel {
     /// instead of the tiled kernel, as the reference does when the tiled
     /// kernel is unavailable.
     untiled_prefill_attention: bool,
+    /// The engine architecture string (`HFConfig` detection), for callers that
+    /// pick a chat template without loading a CPU instance.
+    arch: String,
+    /// A failed [`DeviceModel::reset`] from the generator's infallible
+    /// `reset`, returned by the next forward instead of being dropped.
+    reset_error: Option<DeviceError>,
 }
 
 impl DeviceModel {
@@ -632,6 +639,8 @@ impl DeviceModel {
             pos: 0,
             prefill_stats: PrefillStats::default(),
             untiled_prefill_attention: false,
+            arch: config.arch.clone(),
+            reset_error: None,
             residency: ResidencyReport {
                 weight_tensors,
                 weight_bytes,
@@ -667,6 +676,11 @@ impl DeviceModel {
     /// The residency decision made at load.
     pub fn residency(&self) -> &ResidencyReport {
         &self.residency
+    }
+
+    /// The architecture the engine detected for this container.
+    pub fn arch(&self) -> &str {
+        &self.arch
     }
 
     /// Clear the position and the short-conv state. KV rows are not zeroed:
