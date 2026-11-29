@@ -1,0 +1,2641 @@
+//! Device-resident model weights and the dense/hybrid decode path.
+//!
+//! Milestones A and B of the CUDA host layer. The model runs entirely on
+//! device, following the per-layer order of `engine::forward` and the kernel
+//! selection of the Go reference's CUDA fast paths (`internal/backend/cuda`):
+//!
+//! - dense BF16/F32 projections use `cublasGemmEx`, exactly as Go's
+//!   `projectInto` / `FFNBlock`;
+//! - cached int8 weights use `mantleCudaQuantMatVecInt8BlocksF32`, with the
+//!   fused multi-segment launch for attention Q|gate|K|V and FFN up|gate
+//!   (Go's `tryFusedAttnProjections` / `runQuantFFNDirect`);
+//! - raw `q4` / `k4` weights use `mantleCudaQuantMatVecQ4F32` /
+//!   `mantleCudaQuantMatVecK4F32` on the on-disk payload, no int8 expansion;
+//! - the LFM2/LFM3 short-conv block uses `mantleCudaShortConvDepthwise`.
+//!
+//! # Residency
+//!
+//! Every weight is uploaded once at load and never moves again. The loader
+//! plans the resident bytes, asks the runtime for free device memory, and
+//! either accepts a full-device residency or returns
+//! [`DeviceError::InsufficientVram`]. There is no silent per-layer streaming;
+//! that is the next milestone.
+//!
+//! The token embedding is deliberately not resident: one row is produced on the
+//! host per token (exactly Go's `Embeddings.RowTo`) and queued to the device.
+//! That matches the reference bit for bit, keeps quantized embedding tables off
+//! the device, and costs one asynchronous 8 KiB copy per token.
+//!
+//! # Synchronisation
+//!
+//! One stream, no intermediate synchronisation. `forward_token` returns only
+//! after the blocking download of the logits; `forward_token_argmax` downloads
+//! only the selected index. Both are the sampling boundary.
+//!
+//! # Supported subset
+//!
+//! Dense or quantized attention and SiLU FFN layers, the LFM2/LFM3 short-conv
+//! block, per-head Q/K norms, attention output gates, sandwich post-attention
+//! and post-FFN norms, optional projection biases, partial (zero-tail) RoPE and
+//! sliding windows. MoE, DeltaNet, Mamba, vision and Gemma 4 per-layer inputs
+//! are rejected with a typed error at load.
+
+mod prefill;
+
+pub use prefill::PrefillStats;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::rc::Rc;
+
+use mantle_engine::kv::KvDtype;
+use mantle_engine::loader::{self, LoadError, LoadOptions};
+use mantle_engine::model::Mat;
+use mantle_engine::runtime::{ConvKernel, Instance, Layer, LoadedVec, Weight};
+use mantle_gemm::quant::{QuantMat, dequantize_row};
+use mcf::DType as ModelDType;
+
+use crate::{
+    Blas, Cuda, CudaError, DType, DeviceBuffer, QuantActivation, QuantSegment, add_vectors,
+    apply_rope_pair, argmax_into, attention_inner_f16_cache, attn_gate_scale, convert_f32_to_bf16,
+    logit_softcap, quant_decode_dp4a, quant_decode_dp4a_multi, quant_decode_quantize_x,
+    quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4,
+    rmsnorm, rmsnorm_batched, rmsnorm_batched_pair, scale_f32_in_place, shortconv_depthwise,
+    shortconv_depthwise_exact, silu_mul, store_kv_pairs_f16,
+};
+
+/// Errors from device loading and decoding.
+#[derive(Debug)]
+pub enum DeviceError {
+    /// A CUDA runtime, cuBLAS or validation failure.
+    Cuda(CudaError),
+    /// The model could not be loaded by the engine loader.
+    Load(LoadError),
+    /// The container declares something outside the device subset.
+    Unsupported(String),
+    /// A tensor does not have the shape the device path validated at load.
+    Shape { tensor: String, message: String },
+    /// The planned resident set does not fit in the available device memory.
+    InsufficientVram { needed: usize, free: usize },
+    /// The position is past the cache allocated at load.
+    ContextExceeded { pos: usize, max: usize },
+    /// The token id is outside the embedding table.
+    TokenOutOfRange { token: u32, vocab: usize },
+    /// A quantized payload is malformed.
+    Quant { tensor: String, message: String },
+}
+
+impl std::fmt::Display for DeviceError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cuda(error) => write!(formatter, "{error}"),
+            Self::Load(error) => write!(formatter, "{error}"),
+            Self::Unsupported(message) => write!(formatter, "unsupported on device: {message}"),
+            Self::Shape { tensor, message } => write!(formatter, "{tensor}: {message}"),
+            Self::InsufficientVram { needed, free } => write!(
+                formatter,
+                "model needs {needed} device bytes, {free} available"
+            ),
+            Self::ContextExceeded { pos, max } => {
+                write!(formatter, "context length exceeded: {pos} >= {max}")
+            }
+            Self::TokenOutOfRange { token, vocab } => {
+                write!(formatter, "token id {token} out of range (vocab {vocab})")
+            }
+            Self::Quant { tensor, message } => write!(formatter, "{tensor}: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for DeviceError {}
+
+impl From<CudaError> for DeviceError {
+    fn from(error: CudaError) -> Self {
+        Self::Cuda(error)
+    }
+}
+
+impl From<LoadError> for DeviceError {
+    fn from(error: LoadError) -> Self {
+        Self::Load(error)
+    }
+}
+
+fn shape(tensor: &str, message: impl Into<String>) -> DeviceError {
+    DeviceError::Shape {
+        tensor: tensor.to_string(),
+        message: message.into(),
+    }
+}
+
+fn unsupported(message: impl Into<String>) -> DeviceError {
+    DeviceError::Unsupported(message.into())
+}
+
+fn quant_error(tensor: &str, message: impl Into<String>) -> DeviceError {
+    DeviceError::Quant {
+        tensor: tensor.to_string(),
+        message: message.into(),
+    }
+}
+
+/// Which cached-int8 decode kernel a device model runs.
+///
+/// The two are separate numeric contracts (ADR-010). [`Self::Exact`] is the
+/// reference kernel: one warp per row with a per-element float fold, bit
+/// identical to Go CUDA. [`Self::Fast`] quantizes each activation to int8 per
+/// 32-element block and dots it against the int8 weights with `__dp4a`; the
+/// integer dots are exact, but the activation quantization and the per-lane
+/// float fold are not, so logits differ in the low bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Int8Decode {
+    /// Bit-identical to Go CUDA.
+    Exact,
+    /// int8 `__dp4a` decode with per-block activation quantization.
+    #[default]
+    Fast,
+}
+
+/// Load-time options for the device model.
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceOptions {
+    /// Positions the KV cache is allocated for. The loader clamps it to the
+    /// container's `max_position_embeddings`.
+    pub max_context: usize,
+    /// Optional ceiling on resident bytes. `None` accepts whatever the device
+    /// reports as free.
+    pub vram_budget: Option<usize>,
+    /// Cached-int8 decode kernel. See [`Int8Decode`].
+    pub int8_decode: Int8Decode,
+}
+
+impl Default for DeviceOptions {
+    fn default() -> Self {
+        Self {
+            max_context: 4096,
+            vram_budget: None,
+            int8_decode: Int8Decode::Fast,
+        }
+    }
+}
+
+/// How a resident matrix is laid out on device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResidentLayout {
+    /// The container's BF16 bytes, unchanged.
+    DenseBf16,
+    /// f32 bytes, unchanged.
+    DenseF32,
+    /// Dequantized int8 codes (`rows * blocks_per_row * 32`) and one f32 scale
+    /// per 32-element block.
+    CachedInt8 { blocks_per_row: usize },
+    /// The raw `q4` payload: f16 scales and 16-byte packed blocks.
+    RawQ4 { blocks_per_row: usize },
+    /// The raw `k4` payload: f16 super scales, u8 sub scales and 16-byte packed
+    /// blocks.
+    RawK4 { blocks_per_row: usize },
+}
+
+impl ResidentLayout {
+    fn tag(self) -> u8 {
+        match self {
+            Self::DenseBf16 => 1,
+            Self::DenseF32 => 2,
+            Self::CachedInt8 { .. } => 3,
+            Self::RawQ4 { .. } => 4,
+            Self::RawK4 { .. } => 5,
+        }
+    }
+
+    fn blocks_per_row(self) -> Option<usize> {
+        match self {
+            Self::CachedInt8 { blocks_per_row }
+            | Self::RawQ4 { blocks_per_row }
+            | Self::RawK4 { blocks_per_row } => Some(blocks_per_row),
+            _ => None,
+        }
+    }
+}
+
+/// The device buffers behind one resident matrix.
+#[derive(Clone)]
+struct ResidentBuffers {
+    primary: Rc<DeviceBuffer>,
+    /// f32 per-block scales (int8 cache), f16 block scales (q4) or f16 super
+    /// scales (k4).
+    scales: Option<Rc<DeviceBuffer>>,
+    /// k4 per-block u8 sub scales.
+    sub_scales: Option<Rc<DeviceBuffer>>,
+}
+
+/// One matrix resident on device.
+#[derive(Clone)]
+struct Resident {
+    name: String,
+    layout: ResidentLayout,
+    rows: usize,
+    cols: usize,
+    stride: usize,
+    buffers: ResidentBuffers,
+}
+
+impl Resident {
+    fn new(
+        name: &str,
+        layout: ResidentLayout,
+        rows: usize,
+        cols: usize,
+        stride: usize,
+        buffers: ResidentBuffers,
+    ) -> Self {
+        Self {
+            name: name.to_string(),
+            layout,
+            rows,
+            cols,
+            stride,
+            buffers,
+        }
+    }
+
+    fn cached_int8(&self) -> Option<(&DeviceBuffer, &DeviceBuffer, usize)> {
+        match self.layout {
+            ResidentLayout::CachedInt8 { blocks_per_row } => {
+                let scales = self.buffers.scales.as_deref()?;
+                Some((&self.buffers.primary, scales, blocks_per_row))
+            }
+            _ => None,
+        }
+    }
+
+    /// `out = W * x`. `bf16` must be `x.len()` long; it is only written for
+    /// BF16 weights.
+    fn matvec(
+        &self,
+        cuda: &Cuda,
+        blas: &Blas,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        bf16: &mut DeviceBuffer,
+    ) -> Result<(), DeviceError> {
+        if x.len() != self.cols {
+            return Err(shape(
+                &self.name,
+                format!(
+                    "input is {} elements, weight has {} columns",
+                    x.len(),
+                    self.cols
+                ),
+            ));
+        }
+        match self.layout {
+            ResidentLayout::DenseBf16 => {
+                convert_activation(cuda, bf16, x, self)?;
+                blas.matvec_bf16(
+                    out,
+                    &self.buffers.primary,
+                    bf16,
+                    self.rows,
+                    self.cols,
+                    self.stride,
+                )?;
+            }
+            ResidentLayout::DenseF32 => {
+                blas.matvec_f32(
+                    out,
+                    &self.buffers.primary,
+                    x,
+                    self.rows,
+                    self.cols,
+                    self.stride,
+                )?;
+            }
+            ResidentLayout::CachedInt8 { blocks_per_row } => {
+                let scales = self
+                    .buffers
+                    .scales
+                    .as_ref()
+                    .ok_or_else(|| shape(&self.name, "cached int8 matrix has no scales"))?;
+                quant_matvec_int8_blocks(
+                    cuda,
+                    &self.buffers.primary,
+                    scales,
+                    x,
+                    out,
+                    self.rows,
+                    blocks_per_row,
+                    self.cols,
+                )?;
+            }
+            ResidentLayout::RawQ4 { blocks_per_row } => {
+                let scales = self
+                    .buffers
+                    .scales
+                    .as_ref()
+                    .ok_or_else(|| shape(&self.name, "q4 matrix has no scales"))?;
+                quant_matvec_q4(
+                    cuda,
+                    &self.buffers.primary,
+                    scales,
+                    x,
+                    out,
+                    self.rows,
+                    blocks_per_row,
+                    self.cols,
+                )?;
+            }
+            ResidentLayout::RawK4 { blocks_per_row } => {
+                let super_scales = self
+                    .buffers
+                    .scales
+                    .as_ref()
+                    .ok_or_else(|| shape(&self.name, "k4 matrix has no super scales"))?;
+                let sub_scales = self
+                    .buffers
+                    .sub_scales
+                    .as_ref()
+                    .ok_or_else(|| shape(&self.name, "k4 matrix has no sub scales"))?;
+                quant_matvec_k4(
+                    cuda,
+                    &self.buffers.primary,
+                    super_scales,
+                    sub_scales,
+                    x,
+                    out,
+                    self.rows,
+                    blocks_per_row,
+                    self.cols,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The attention half of one layer.
+struct DeviceAttention {
+    wq: Resident,
+    wk: Resident,
+    wv: Resident,
+    wo: Resident,
+    /// Standalone LFM3 output gate (`gate_proj`), applied before `wo`.
+    gate: Option<Resident>,
+    gate_per_head: bool,
+    /// Q/K head norms repeated to `heads * head_dim` (the batched kernels read
+    /// a head-sized prefix, the safe wrappers check the full width).
+    q_norm: Option<DeviceBuffer>,
+    k_norm: Option<DeviceBuffer>,
+    q_bias: Option<DeviceBuffer>,
+    k_bias: Option<DeviceBuffer>,
+    v_bias: Option<DeviceBuffer>,
+    rope_inv_freq: Rc<DeviceBuffer>,
+    rope_half: usize,
+    rope_scale: f32,
+    apply_rope: bool,
+    head_dim: usize,
+    kv_heads: usize,
+    kv_stride: usize,
+    window: usize,
+    scale: f32,
+    /// Why the batched prefill gate refuses this layer's RoPE setup, if it
+    /// does (the reference's `batchedLayerEligible` NoRoPE and table checks).
+    prefill_blocker: Option<String>,
+}
+
+/// The LFM2/LFM3 short-conv block of one recurrent layer.
+///
+/// Go's `ShortConvBlock` fast path is quantized-only: a dense BF16/F32 in- or
+/// out-projection makes `ensureQuantMat` fail and the reference runs the
+/// depthwise stage on the host with separate multiply and add. The ordinary
+/// CUDA kernel contracts those into FMA, a different rounding, so `exact`
+/// selects the non-contracting kernel for the dense case. Both stay on device.
+struct DeviceShortConv {
+    /// Row-major `[embd, klen]` f32, uploaded once.
+    kernel: DeviceBuffer,
+    /// `embd * (klen - 1)` f32, oldest-first; updated in place per token.
+    state: DeviceBuffer,
+    in_proj: Resident,
+    out_proj: Resident,
+    embd: usize,
+    klen: usize,
+    exact: bool,
+}
+
+/// Per-layer resident parameters.
+struct DeviceLayer {
+    attn_norm: DeviceBuffer,
+    post_attn_norm: Option<DeviceBuffer>,
+    ffn_norm: DeviceBuffer,
+    post_ffn_norm: Option<DeviceBuffer>,
+    attention: Option<DeviceAttention>,
+    short_conv: Option<DeviceShortConv>,
+    ffn_up: Resident,
+    ffn_gate: Resident,
+    ffn_down: Resident,
+}
+
+/// One layer's f16 KV cache, allocated once for the layer's cache length.
+struct DeviceKv {
+    k: DeviceBuffer,
+    v: DeviceBuffer,
+    kv_stride: usize,
+    cache_len: usize,
+}
+
+/// Reusable per-token device buffers. Sized once from the model's maximum
+/// layer width; every layer must fit inside them.
+struct Scratch {
+    x: DeviceBuffer,
+    norm: DeviceBuffer,
+    norm2: DeviceBuffer,
+    q: DeviceBuffer,
+    k: DeviceBuffer,
+    v: DeviceBuffer,
+    /// Post-head-norm Q and K. Kept separate from the projection buffers so
+    /// the batched norm can run without aliasing its input.
+    q_normed: DeviceBuffer,
+    k_normed: DeviceBuffer,
+    attn_out: DeviceBuffer,
+    gate: DeviceBuffer,
+    proj: DeviceBuffer,
+    ffn_up: DeviceBuffer,
+    ffn_gate: DeviceBuffer,
+    ffn_act: DeviceBuffer,
+    sc_proj: DeviceBuffer,
+    sc_conv: DeviceBuffer,
+    logits: DeviceBuffer,
+    /// Quantized activation for the fast cached-int8 path: one int8 block of
+    /// 32 per weight block, plus one f32 scale per block.
+    x_quant: DeviceBuffer,
+    x_scale: DeviceBuffer,
+    bf16_hidden: DeviceBuffer,
+    bf16_q: DeviceBuffer,
+    bf16_ffn: DeviceBuffer,
+    argmax_idx: DeviceBuffer,
+    host_logits: Vec<f32>,
+}
+
+/// What was made resident, and why the loader accepted it.
+#[derive(Clone, Copy, Debug)]
+pub struct ResidencyReport {
+    pub weight_tensors: usize,
+    pub weight_bytes: usize,
+    pub kv_bytes: usize,
+    pub scratch_bytes: usize,
+    pub total_needed: usize,
+    pub free_before: usize,
+    pub total_vram: usize,
+}
+
+/// Dimensions shared by every layer of the supported model.
+#[derive(Clone, Copy, Debug)]
+struct Dims {
+    hidden: usize,
+    vocab: usize,
+    ffn: usize,
+    head_count: usize,
+    q_dim: usize,
+    kv_stride: usize,
+    max_context: usize,
+}
+
+/// A decoder resident on one CUDA device.
+pub struct DeviceModel {
+    /// Destroyed before `cuda` because fields drop in declaration order.
+    blas: Blas,
+    cuda: Cuda,
+    layers: Vec<DeviceLayer>,
+    /// `None` for a short-conv layer.
+    kv: Vec<Option<DeviceKv>>,
+    scratch: Scratch,
+    /// The embedding weight, kept for the per-token host row lookup.
+    embedding: Weight,
+    output: Resident,
+    output_norm: DeviceBuffer,
+    /// Holds the latest host embedding row until its queued copy completes.
+    host_token_row: Vec<f32>,
+    dims: Dims,
+    rms_epsilon: f32,
+    embedding_multiplier: f32,
+    mu_p_scale: f32,
+    residual_scale: f32,
+    lm_head_multiplier: f32,
+    final_logit_softcap: f32,
+    attn_logit_softcap: f32,
+    /// Cached-int8 decode kernel selected at load.
+    int8_decode: Int8Decode,
+    pos: usize,
+    residency: ResidencyReport,
+    /// What the last [`DeviceModel::prefill`] call did.
+    prefill_stats: PrefillStats,
+    /// Test hook: run prefill attention through the per-row batch kernels
+    /// instead of the tiled kernel, as the reference does when the tiled
+    /// kernel is unavailable.
+    untiled_prefill_attention: bool,
+}
+
+impl DeviceModel {
+    /// Load `path`, plan residency, upload every weight once and allocate the
+    /// KV cache and scratch buffers.
+    pub fn load(
+        cuda: Cuda,
+        path: impl AsRef<Path>,
+        options: &DeviceOptions,
+    ) -> Result<Self, DeviceError> {
+        if options.max_context == 0 {
+            return Err(unsupported("max_context must be greater than zero"));
+        }
+        let load_options = LoadOptions {
+            build_quant_cache: true,
+            cache_type: KvDtype::F16,
+        };
+        let instance = loader::load_model(path, options.max_context, &load_options)?;
+        validate_supported(&instance)?;
+        let dims = dims_of(&instance)?;
+
+        let (free_before, total_vram) = cuda.mem_info()?;
+        let planned_matrices = planned_weight_bytes(&instance)?;
+        let (aux_bytes, aux_tensors) = planned_aux_bytes(&instance)?;
+        let planned_weights = planned_matrices
+            .checked_add(aux_bytes)
+            .ok_or_else(|| shape("residency", "resident size overflows usize"))?;
+        let kv_bytes = planned_kv_bytes(&instance)?;
+        let scratch_bytes = scratch_bytes(&dims);
+        let total_needed = planned_weights
+            .checked_add(kv_bytes)
+            .and_then(|value| value.checked_add(scratch_bytes))
+            .ok_or_else(|| shape("residency", "allocation size overflows usize"))?;
+        let budget = options.vram_budget.unwrap_or(free_before);
+        if total_needed > budget {
+            return Err(DeviceError::InsufficientVram {
+                needed: total_needed,
+                free: budget,
+            });
+        }
+
+        let blas = Blas::new(&cuda)?;
+        let mut cache: WeightCache = HashMap::new();
+        let output = upload_weight(&cuda, &instance.output, &mut cache)?;
+        let output_norm = upload_values(&cuda, &instance.output_norm)?;
+
+        let mut layers = Vec::with_capacity(instance.layers.len());
+        for (index, layer) in instance.layers.iter().enumerate() {
+            layers.push(upload_layer(&cuda, &instance, index, layer, &mut cache)?);
+        }
+        let weight_tensors = cache.len() + aux_tensors;
+        let weight_bytes = cache
+            .values()
+            .map(|buffers| {
+                buffers.primary.byte_len()
+                    + buffers.scales.as_ref().map_or(0, |b| b.byte_len())
+                    + buffers.sub_scales.as_ref().map_or(0, |b| b.byte_len())
+            })
+            .sum::<usize>()
+            + aux_bytes;
+
+        let mut kv = Vec::with_capacity(instance.layers.len());
+        for layer in &instance.layers {
+            kv.push(allocate_kv(&cuda, layer, dims.max_context)?);
+        }
+
+        let scratch = Scratch::new(&cuda, &dims)?;
+        debug_assert_eq!(total_needed, weight_bytes + kv_bytes + scratch_bytes);
+
+        let config = &instance.config;
+        let embedding = instance.embeddings.clone();
+        Ok(Self {
+            blas,
+            cuda,
+            layers,
+            kv,
+            scratch,
+            embedding,
+            output,
+            output_norm,
+            host_token_row: vec![0.0; dims.hidden],
+            dims,
+            rms_epsilon: instance.rms_epsilon,
+            embedding_multiplier: config.embedding_multiplier,
+            mu_p_scale: instance.mu_p_scale,
+            residual_scale: if config.residual_scale == 0.0 {
+                1.0
+            } else {
+                config.residual_scale
+            },
+            lm_head_multiplier: config.lm_head_multiplier,
+            final_logit_softcap: config.final_logit_softcap,
+            attn_logit_softcap: config.attn_logit_softcap,
+            int8_decode: options.int8_decode,
+            pos: 0,
+            prefill_stats: PrefillStats::default(),
+            untiled_prefill_attention: false,
+            residency: ResidencyReport {
+                weight_tensors,
+                weight_bytes,
+                kv_bytes,
+                scratch_bytes,
+                total_needed,
+                free_before,
+                total_vram,
+            },
+        })
+    }
+
+    /// Vocabulary size of the resident model.
+    pub fn vocab_size(&self) -> usize {
+        self.dims.vocab
+    }
+
+    /// Hidden width of the resident model.
+    pub fn hidden_size(&self) -> usize {
+        self.dims.hidden
+    }
+
+    /// Positions the KV cache was allocated for.
+    pub fn max_context(&self) -> usize {
+        self.dims.max_context
+    }
+
+    /// Current position; the number of tokens forwarded since the last reset.
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// The residency decision made at load.
+    pub fn residency(&self) -> &ResidencyReport {
+        &self.residency
+    }
+
+    /// Clear the position and the short-conv state. KV rows are not zeroed:
+    /// attention only reads positions that were written at or before the
+    /// current one.
+    pub fn reset(&mut self) -> Result<(), DeviceError> {
+        self.pos = 0;
+        for layer in &mut self.layers {
+            if let Some(conv) = &mut layer.short_conv {
+                scale_f32_in_place(&self.cuda, &mut conv.state, 0.0)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run one token and return its logits.
+    pub fn forward_token(&mut self, token: u32) -> Result<Vec<f32>, DeviceError> {
+        self.run_core(token, None)?;
+        self.scratch
+            .logits
+            .download(&self.cuda, &mut self.scratch.host_logits)?;
+        Ok(self.scratch.host_logits.clone())
+    }
+
+    /// Run one token and return only the greedy token id, using the device
+    /// argmax so the logits vector never crosses the bus.
+    pub fn forward_token_argmax(&mut self, token: u32) -> Result<u32, DeviceError> {
+        self.run_core(token, None)?;
+        argmax_into(
+            &self.cuda,
+            &self.scratch.logits,
+            &mut self.scratch.argmax_idx,
+        )?;
+        let mut index = [0i32; 1];
+        self.scratch
+            .argmax_idx
+            .download_i32(&self.cuda, &mut index)?;
+        Ok(index[0].max(0) as u32)
+    }
+
+    /// `forward_token` plus the residual stream after the embedding and after
+    /// every decoder layer.
+    ///
+    /// The tap reads are blocking downloads, one per layer, so this is a
+    /// diagnostic path only.
+    pub fn forward_token_with_taps(
+        &mut self,
+        token: u32,
+    ) -> Result<(Vec<f32>, Vec<Vec<f32>>), DeviceError> {
+        let mut taps = Vec::new();
+        self.run_core(token, Some(&mut taps))?;
+        self.scratch
+            .logits
+            .download(&self.cuda, &mut self.scratch.host_logits)?;
+        Ok((self.scratch.host_logits.clone(), taps))
+    }
+
+    /// Copies rows `[0, rows)` of `layer`'s f16 K/V cache to the host.
+    ///
+    /// Diagnostic only; used by the parity tests to compare against Go.
+    pub fn kv_snapshot(
+        &self,
+        layer: usize,
+        rows: usize,
+    ) -> Result<(Vec<u16>, Vec<u16>), DeviceError> {
+        let cache = self
+            .kv
+            .get(layer)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| shape("kv snapshot", format!("layer {layer} has no KV cache")))?;
+        if rows > cache.cache_len {
+            return Err(shape(
+                "kv snapshot",
+                format!("{rows} rows requested, cache holds {}", cache.cache_len),
+            ));
+        }
+        let mut k = vec![0u16; cache.k.len()];
+        let mut v = vec![0u16; cache.v.len()];
+        cache.k.download_u16(&self.cuda, &mut k)?;
+        cache.v.download_u16(&self.cuda, &mut v)?;
+        let end = rows * cache.kv_stride;
+        k.truncate(end);
+        v.truncate(end);
+        Ok((k, v))
+    }
+
+    /// Produce one embedding row on the host, exactly as Go's `RowTo` does,
+    /// and queue it into `scratch.x`.
+    fn load_embedding_row(&mut self, token: u32) -> Result<(), DeviceError> {
+        let mut row = std::mem::take(&mut self.host_token_row);
+        // Queued on the stream; the next synchronisation is the sampling
+        // boundary, by which point the copy has executed.
+        let result = host_embedding_row(&self.embedding, token, &mut row).and_then(|()| {
+            self.scratch
+                .x
+                .upload_f32_at(&self.cuda, 0, &row)
+                .map_err(DeviceError::from)
+        });
+        self.host_token_row = row;
+        result
+    }
+
+    fn run_core(
+        &mut self,
+        token: u32,
+        mut taps: Option<&mut Vec<Vec<f32>>>,
+    ) -> Result<(), DeviceError> {
+        if token as usize >= self.dims.vocab {
+            return Err(DeviceError::TokenOutOfRange {
+                token,
+                vocab: self.dims.vocab,
+            });
+        }
+        let pos = self.pos;
+        if pos >= self.dims.max_context {
+            return Err(DeviceError::ContextExceeded {
+                pos,
+                max: self.dims.max_context,
+            });
+        }
+
+        self.load_embedding_row(token)?;
+
+        let DeviceModel {
+            blas,
+            cuda,
+            layers,
+            kv,
+            scratch,
+            embedding: _,
+            output,
+            output_norm,
+            host_token_row: _,
+            dims,
+            rms_epsilon,
+            embedding_multiplier,
+            mu_p_scale,
+            residual_scale,
+            lm_head_multiplier,
+            final_logit_softcap,
+            attn_logit_softcap,
+            int8_decode,
+            pos: model_pos,
+            ..
+        } = self;
+
+        if *embedding_multiplier != 0.0 && *embedding_multiplier != 1.0 {
+            scale_f32_in_place(cuda, &mut scratch.x, *embedding_multiplier)?;
+        }
+        if *mu_p_scale != 1.0 {
+            scale_f32_in_place(cuda, &mut scratch.x, *mu_p_scale)?;
+        }
+        if let Some(taps) = taps.as_deref_mut() {
+            let mut row = vec![0.0; dims.hidden];
+            scratch.x.download(cuda, &mut row)?;
+            taps.push(row);
+        }
+
+        for (index, layer) in layers.iter_mut().enumerate() {
+            rmsnorm(
+                cuda,
+                &mut scratch.norm,
+                &scratch.x,
+                &layer.attn_norm,
+                *rms_epsilon,
+            )?;
+
+            if let Some(conv) = &mut layer.short_conv {
+                run_shortconv(cuda, blas, scratch, conv, *int8_decode)?;
+            } else {
+                let attention = layer
+                    .attention
+                    .as_ref()
+                    .ok_or_else(|| unsupported(format!("layer {index}: no attention block")))?;
+                let cache = kv[index]
+                    .as_mut()
+                    .ok_or_else(|| unsupported(format!("layer {index}: no KV cache")))?;
+                run_attention(
+                    cuda,
+                    blas,
+                    scratch,
+                    attention,
+                    cache,
+                    pos,
+                    *rms_epsilon,
+                    *attn_logit_softcap,
+                    dims.head_count,
+                    *int8_decode,
+                )?;
+            }
+
+            // Sandwich post-attention norm, then the residual.
+            if let Some(post) = &layer.post_attn_norm {
+                rmsnorm(cuda, &mut scratch.norm2, &scratch.proj, post, *rms_epsilon)?;
+                residual(cuda, &mut scratch.x, &mut scratch.norm2, *residual_scale)?;
+            } else {
+                residual(cuda, &mut scratch.x, &mut scratch.proj, *residual_scale)?;
+            }
+
+            rmsnorm(
+                cuda,
+                &mut scratch.norm,
+                &scratch.x,
+                &layer.ffn_norm,
+                *rms_epsilon,
+            )?;
+            run_ffn(cuda, blas, scratch, layer, *int8_decode)?;
+
+            if let Some(post) = &layer.post_ffn_norm {
+                rmsnorm(cuda, &mut scratch.norm, &scratch.proj, post, *rms_epsilon)?;
+                residual(cuda, &mut scratch.x, &mut scratch.norm, *residual_scale)?;
+            } else {
+                residual(cuda, &mut scratch.x, &mut scratch.proj, *residual_scale)?;
+            }
+
+            if let Some(taps) = taps.as_deref_mut() {
+                let mut row = vec![0.0; dims.hidden];
+                scratch.x.download(cuda, &mut row)?;
+                taps.push(row);
+            }
+        }
+
+        rmsnorm(
+            cuda,
+            &mut scratch.norm,
+            &scratch.x,
+            output_norm,
+            *rms_epsilon,
+        )?;
+        matvec_selected(
+            cuda,
+            blas,
+            *int8_decode,
+            output,
+            &mut scratch.logits,
+            &scratch.norm,
+            &mut scratch.bf16_hidden,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+        )?;
+        let scale = branch_scale(*lm_head_multiplier);
+        if scale != 1.0 {
+            scale_f32_in_place(cuda, &mut scratch.logits, scale)?;
+        }
+        if *final_logit_softcap > 0.0 {
+            logit_softcap(cuda, &mut scratch.logits, *final_logit_softcap)?;
+        }
+
+        *model_pos += 1;
+        Ok(())
+    }
+}
+
+/// Fills `row` with the embedding of `token`, widening BF16 and dequantizing
+/// quantized tables exactly as Go's `Mat.RowTo` does.
+fn host_embedding_row(
+    embedding: &Weight,
+    token: u32,
+    row: &mut Vec<f32>,
+) -> Result<(), DeviceError> {
+    let rows = embedding.rows();
+    if token as usize >= rows {
+        return Err(DeviceError::TokenOutOfRange { token, vocab: rows });
+    }
+    row.clear();
+    row.resize(embedding.cols(), 0.0);
+    match embedding {
+        Weight::Dense { mat, .. } => copy_dense_row(mat, token as usize, row),
+        quantized => {
+            let view = quant_view(quantized)?;
+            dequantize_row(row, &view, token as usize)
+                .map_err(|message| quant_error(quantized.name(), message))
+        }
+    }
+}
+
+/// `0` and `1` both mean "unscaled", as the engine's multipliers do.
+fn branch_scale(value: f32) -> f32 {
+    if value == 0.0 { 1.0 } else { value }
+}
+
+fn residual(
+    cuda: &Cuda,
+    x: &mut DeviceBuffer,
+    branch: &mut DeviceBuffer,
+    scale: f32,
+) -> Result<(), DeviceError> {
+    if scale != 1.0 {
+        scale_f32_in_place(cuda, branch, scale)?;
+    }
+    add_vectors(cuda, x, branch)?;
+    Ok(())
+}
+
+/// Converts the f32 activation into the BF16 scratch the GEMM reads.
+fn convert_activation(
+    cuda: &Cuda,
+    bf16: &mut DeviceBuffer,
+    x: &DeviceBuffer,
+    weight: &Resident,
+) -> Result<(), DeviceError> {
+    if weight.cols != x.len() {
+        return Err(shape(
+            &weight.name,
+            format!(
+                "input is {} elements, weight has {} columns",
+                x.len(),
+                weight.cols
+            ),
+        ));
+    }
+    if bf16.len() != x.len() {
+        return Err(shape(
+            &weight.name,
+            format!(
+                "activation scratch is {} elements, input is {}",
+                bf16.len(),
+                x.len()
+            ),
+        ));
+    }
+    convert_f32_to_bf16(cuda, bf16, x)?;
+    Ok(())
+}
+
+/// `out = W * x` on whichever cached-int8 kernel the model selected.
+///
+/// [`Int8Decode::Fast`] quantizes `x` into the scratch block buffers first; a
+/// matrix that is not a cached-int8 resident takes its usual path regardless,
+/// so a k4/q4/bf16 model is unaffected by the option.
+#[allow(clippy::too_many_arguments)]
+fn matvec_selected(
+    cuda: &Cuda,
+    blas: &Blas,
+    mode: Int8Decode,
+    weight: &Resident,
+    out: &mut DeviceBuffer,
+    x: &DeviceBuffer,
+    bf16: &mut DeviceBuffer,
+    x_quant: &mut DeviceBuffer,
+    x_scale: &mut DeviceBuffer,
+) -> Result<(), DeviceError> {
+    if mode == Int8Decode::Fast
+        && let Some((q, scales, blocks_per_row)) = weight.cached_int8()
+    {
+        quant_decode_quantize_x(cuda, x_quant, x_scale, x, weight.cols, blocks_per_row)?;
+        quant_decode_dp4a(
+            cuda,
+            q,
+            scales,
+            x_quant,
+            x_scale,
+            out,
+            weight.rows,
+            blocks_per_row,
+            weight.cols,
+        )?;
+        return Ok(());
+    }
+    weight.matvec(cuda, blas, out, x, bf16)
+}
+
+/// The feed-forward half of one layer: up, gate, SiLU multiply, down.
+fn run_ffn(
+    cuda: &Cuda,
+    blas: &Blas,
+    scratch: &mut Scratch,
+    layer: &DeviceLayer,
+    mode: Int8Decode,
+) -> Result<(), DeviceError> {
+    let up = &layer.ffn_up;
+    let gate = &layer.ffn_gate;
+    let fused = up
+        .cached_int8()
+        .zip(gate.cached_int8())
+        .filter(|((_, _, up_bpr), (_, _, gate_bpr))| up.cols == gate.cols && up_bpr == gate_bpr);
+
+    if let Some(((up_q, up_scales, bpr), (gate_q, gate_scales, _))) = fused {
+        let mut segments = [
+            QuantSegment {
+                q: up_q,
+                scales: up_scales,
+                y: &mut scratch.ffn_up,
+                rows: up.rows,
+            },
+            QuantSegment {
+                q: gate_q,
+                scales: gate_scales,
+                y: &mut scratch.ffn_gate,
+                rows: gate.rows,
+            },
+        ];
+        if mode == Int8Decode::Fast {
+            quant_decode_quantize_x(
+                cuda,
+                &mut scratch.x_quant,
+                &mut scratch.x_scale,
+                &scratch.norm,
+                up.cols,
+                bpr,
+            )?;
+            quant_decode_dp4a_multi(
+                cuda,
+                &mut segments,
+                &scratch.x_quant,
+                &scratch.x_scale,
+                up.cols,
+                bpr,
+            )?;
+        } else {
+            quant_matvec_int8_blocks_multi(
+                cuda,
+                &mut segments,
+                &scratch.norm,
+                None,
+                QuantActivation::None,
+                up.cols,
+                bpr,
+            )?;
+        }
+    } else {
+        up.matvec(
+            cuda,
+            blas,
+            &mut scratch.ffn_up,
+            &scratch.norm,
+            &mut scratch.bf16_hidden,
+        )?;
+        gate.matvec(
+            cuda,
+            blas,
+            &mut scratch.ffn_gate,
+            &scratch.norm,
+            &mut scratch.bf16_hidden,
+        )?;
+    }
+
+    silu_mul(
+        cuda,
+        &mut scratch.ffn_act,
+        &scratch.ffn_gate,
+        &scratch.ffn_up,
+    )?;
+    matvec_selected(
+        cuda,
+        blas,
+        mode,
+        &layer.ffn_down,
+        &mut scratch.proj,
+        &scratch.ffn_act,
+        &mut scratch.bf16_ffn,
+        &mut scratch.x_quant,
+        &mut scratch.x_scale,
+    )?;
+    Ok(())
+}
+
+/// The short-conv block: `out_proj(c * conv(b * xg))`, with the conv state
+/// carried on the layer. The kernel order matches `engine::forward::short_conv`.
+fn run_shortconv(
+    cuda: &Cuda,
+    blas: &Blas,
+    scratch: &mut Scratch,
+    conv: &mut DeviceShortConv,
+    mode: Int8Decode,
+) -> Result<(), DeviceError> {
+    matvec_selected(
+        cuda,
+        blas,
+        mode,
+        &conv.in_proj,
+        &mut scratch.sc_proj,
+        &scratch.norm,
+        &mut scratch.bf16_hidden,
+        &mut scratch.x_quant,
+        &mut scratch.x_scale,
+    )?;
+    let embd = conv.embd;
+    let klen = conv.klen;
+    if conv.exact {
+        shortconv_depthwise_exact(
+            cuda,
+            &scratch.sc_proj,
+            &conv.kernel,
+            &mut conv.state,
+            &mut scratch.sc_conv,
+            embd,
+            klen,
+        )?;
+    } else {
+        shortconv_depthwise(
+            cuda,
+            &scratch.sc_proj,
+            &conv.kernel,
+            &mut conv.state,
+            &mut scratch.sc_conv,
+            embd,
+            klen,
+        )?;
+    }
+    matvec_selected(
+        cuda,
+        blas,
+        mode,
+        &conv.out_proj,
+        &mut scratch.proj,
+        &scratch.sc_conv,
+        &mut scratch.bf16_hidden,
+        &mut scratch.x_quant,
+        &mut scratch.x_scale,
+    )?;
+    Ok(())
+}
+
+/// Whether the depthwise stage must use the host's non-contracting arithmetic.
+/// Go's device fast path needs both projections quantized; one dense projection
+/// makes `ensureQuantMat` fail and the reference runs the host convolution.
+fn shortconv_is_exact(conv: &mantle_engine::runtime::ShortConvLayer) -> bool {
+    let quantized = |weight: &Weight| {
+        matches!(
+            weight,
+            Weight::Quant { .. } | Weight::Packed4 { .. } | Weight::QuantRaw { .. }
+        )
+    };
+    !(quantized(&conv.in_proj) && quantized(&conv.out_proj))
+}
+
+/// The attention half of one layer, in the Go device fast path's order:
+/// Q|gate|K|V projections, biases, per-head Q/K norms, RoPE, KV store,
+/// attention, output gate, output projection.
+#[allow(clippy::too_many_arguments)]
+fn run_attention(
+    cuda: &Cuda,
+    blas: &Blas,
+    scratch: &mut Scratch,
+    attention: &DeviceAttention,
+    cache: &mut DeviceKv,
+    pos: usize,
+    eps: f32,
+    softcap: f32,
+    n_head: usize,
+    mode: Int8Decode,
+) -> Result<(), DeviceError> {
+    let q_dim = n_head * attention.head_dim;
+    let kv_stride = attention.kv_stride;
+
+    // Go fuses Wq|gate|Wk|Wv when every projection is cached int8 with a
+    // common width. The fused kernel is bit-identical to four launches.
+    let gate_cached = attention.gate.as_ref().and_then(Resident::cached_int8);
+    let compatible = |blocks_per_row: usize| {
+        attention
+            .wk
+            .cached_int8()
+            .is_some_and(|(_, _, b)| b == blocks_per_row)
+            && attention
+                .wv
+                .cached_int8()
+                .is_some_and(|(_, _, b)| b == blocks_per_row)
+            && match &attention.gate {
+                Some(_) => gate_cached.is_some_and(|(_, _, b)| b == blocks_per_row),
+                None => true,
+            }
+            && attention.wk.cols == attention.wq.cols
+            && attention.wv.cols == attention.wq.cols
+            && attention
+                .gate
+                .as_ref()
+                .is_none_or(|gate| gate.cols == attention.wq.cols)
+    };
+    let fused = match (
+        attention.wq.cached_int8(),
+        attention.wk.cached_int8(),
+        attention.wv.cached_int8(),
+    ) {
+        (Some(q), Some(k), Some(v)) if compatible(q.2) => Some((q, k, v)),
+        _ => None,
+    };
+
+    if let Some(((q, q_scales, bpr), (k, k_scales, _), (v, v_scales, _))) = fused {
+        let mut segments = Vec::with_capacity(4);
+        segments.push(QuantSegment {
+            q,
+            scales: q_scales,
+            y: &mut scratch.q,
+            rows: attention.wq.rows,
+        });
+        if let (Some(gate), Some((g, g_scales, _))) = (&attention.gate, gate_cached) {
+            segments.push(QuantSegment {
+                q: g,
+                scales: g_scales,
+                y: &mut scratch.gate,
+                rows: gate.rows,
+            });
+        }
+        segments.push(QuantSegment {
+            q: k,
+            scales: k_scales,
+            y: &mut scratch.k,
+            rows: attention.wk.rows,
+        });
+        segments.push(QuantSegment {
+            q: v,
+            scales: v_scales,
+            y: &mut scratch.v,
+            rows: attention.wv.rows,
+        });
+        if mode == Int8Decode::Fast {
+            quant_decode_quantize_x(
+                cuda,
+                &mut scratch.x_quant,
+                &mut scratch.x_scale,
+                &scratch.norm,
+                attention.wq.cols,
+                bpr,
+            )?;
+            quant_decode_dp4a_multi(
+                cuda,
+                &mut segments,
+                &scratch.x_quant,
+                &scratch.x_scale,
+                attention.wq.cols,
+                bpr,
+            )?;
+        } else {
+            quant_matvec_int8_blocks_multi(
+                cuda,
+                &mut segments,
+                &scratch.norm,
+                None,
+                QuantActivation::None,
+                attention.wq.cols,
+                bpr,
+            )?;
+        }
+    } else {
+        matvec_selected(
+            cuda,
+            blas,
+            mode,
+            &attention.wq,
+            &mut scratch.q,
+            &scratch.norm,
+            &mut scratch.bf16_hidden,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+        )?;
+        if let Some(gate) = &attention.gate {
+            matvec_selected(
+                cuda,
+                blas,
+                mode,
+                gate,
+                &mut scratch.gate,
+                &scratch.norm,
+                &mut scratch.bf16_hidden,
+                &mut scratch.x_quant,
+                &mut scratch.x_scale,
+            )?;
+        }
+        matvec_selected(
+            cuda,
+            blas,
+            mode,
+            &attention.wk,
+            &mut scratch.k,
+            &scratch.norm,
+            &mut scratch.bf16_hidden,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+        )?;
+        matvec_selected(
+            cuda,
+            blas,
+            mode,
+            &attention.wv,
+            &mut scratch.v,
+            &scratch.norm,
+            &mut scratch.bf16_hidden,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+        )?;
+    }
+
+    if let Some(bias) = &attention.q_bias {
+        add_vectors(cuda, &mut scratch.q, bias)?;
+    }
+    if let Some(bias) = &attention.k_bias {
+        add_vectors(cuda, &mut scratch.k, bias)?;
+    }
+    if let Some(bias) = &attention.v_bias {
+        add_vectors(cuda, &mut scratch.v, bias)?;
+    }
+
+    // Per-head Q/K norms. The batched kernels keep their output in a separate
+    // buffer; a layer without a norm copies its projection through unchanged
+    // so the following ops have one source.
+    match (&attention.q_norm, &attention.k_norm) {
+        (Some(q_norm), Some(k_norm)) => rmsnorm_batched_pair(
+            cuda,
+            &mut scratch.q_normed,
+            &scratch.q,
+            q_norm,
+            &mut scratch.k_normed,
+            &scratch.k,
+            k_norm,
+            eps,
+            attention.head_dim,
+            n_head,
+            attention.kv_heads,
+        )?,
+        (q_norm, k_norm) => {
+            if let Some(q_norm) = q_norm {
+                rmsnorm_batched(
+                    cuda,
+                    &mut scratch.q_normed,
+                    &scratch.q,
+                    q_norm,
+                    eps,
+                    attention.head_dim,
+                    n_head,
+                )?;
+            } else {
+                scratch
+                    .q
+                    .copy_device_range(cuda, &scratch.q_normed, 0, &scratch.q, 0, q_dim)?;
+            }
+            if let Some(k_norm) = k_norm {
+                rmsnorm_batched(
+                    cuda,
+                    &mut scratch.k_normed,
+                    &scratch.k,
+                    k_norm,
+                    eps,
+                    attention.head_dim,
+                    attention.kv_heads,
+                )?;
+            } else {
+                scratch.k.copy_device_range(
+                    cuda,
+                    &scratch.k_normed,
+                    0,
+                    &scratch.k,
+                    0,
+                    kv_stride,
+                )?;
+            }
+        }
+    }
+
+    if attention.apply_rope && attention.rope_half > 0 {
+        apply_rope_pair(
+            cuda,
+            &mut scratch.q_normed,
+            &mut scratch.k_normed,
+            &attention.rope_inv_freq,
+            pos as i32,
+            attention.rope_scale,
+            attention.head_dim,
+            attention.rope_half,
+            n_head,
+            attention.kv_heads,
+        )?;
+    }
+
+    let cache_pos = pos % cache.cache_len;
+    store_kv_pairs_f16(
+        cuda,
+        &mut cache.k,
+        &mut cache.v,
+        &scratch.k_normed,
+        &scratch.v,
+        cache_pos,
+        kv_stride,
+    )?;
+
+    let start = if attention.window > 0 {
+        pos.saturating_sub(attention.window - 1)
+    } else {
+        0
+    };
+    attention_inner_f16_cache(
+        cuda,
+        &scratch.q_normed,
+        &cache.k,
+        &cache.v,
+        &mut scratch.attn_out,
+        pos,
+        start,
+        kv_stride,
+        attention.head_dim,
+        n_head,
+        attention.kv_heads,
+        cache.cache_len,
+        attention.scale,
+        softcap,
+    )?;
+
+    if attention.gate.is_some() {
+        attn_gate_scale(
+            cuda,
+            &mut scratch.attn_out,
+            &scratch.gate,
+            1,
+            q_dim,
+            n_head,
+            attention.head_dim,
+            attention.gate_per_head,
+        )?;
+    }
+
+    matvec_selected(
+        cuda,
+        blas,
+        mode,
+        &attention.wo,
+        &mut scratch.proj,
+        &scratch.attn_out,
+        &mut scratch.bf16_q,
+        &mut scratch.x_quant,
+        &mut scratch.x_scale,
+    )?;
+    Ok(())
+}
+
+impl Scratch {
+    fn new(cuda: &Cuda, dims: &Dims) -> Result<Self, CudaError> {
+        let quant_cols = dims.hidden.max(dims.ffn).max(dims.q_dim);
+        let quant_blocks = quant_cols.div_ceil(32);
+        Ok(Self {
+            x: cuda.alloc_f32(dims.hidden)?,
+            norm: cuda.alloc_f32(dims.hidden)?,
+            norm2: cuda.alloc_f32(dims.hidden)?,
+            q: cuda.alloc_f32(dims.q_dim)?,
+            k: cuda.alloc_f32(dims.kv_stride)?,
+            v: cuda.alloc_f32(dims.kv_stride)?,
+            q_normed: cuda.alloc_f32(dims.q_dim)?,
+            k_normed: cuda.alloc_f32(dims.kv_stride)?,
+            attn_out: cuda.alloc_f32(dims.q_dim)?,
+            gate: cuda.alloc_f32(dims.q_dim)?,
+            proj: cuda.alloc_f32(dims.hidden)?,
+            ffn_up: cuda.alloc_f32(dims.ffn)?,
+            ffn_gate: cuda.alloc_f32(dims.ffn)?,
+            ffn_act: cuda.alloc_f32(dims.ffn)?,
+            sc_proj: cuda.alloc_f32(3 * dims.hidden)?,
+            sc_conv: cuda.alloc_f32(dims.hidden)?,
+            logits: cuda.alloc_f32(dims.vocab)?,
+            x_quant: cuda.alloc_i8(quant_blocks * 32)?,
+            x_scale: cuda.alloc_f32(quant_blocks)?,
+            bf16_hidden: cuda.alloc_bf16(dims.hidden)?,
+            bf16_q: cuda.alloc_bf16(dims.q_dim)?,
+            bf16_ffn: cuda.alloc_bf16(dims.ffn)?,
+            argmax_idx: cuda.alloc_i32(1)?,
+            host_logits: vec![0.0; dims.vocab],
+        })
+    }
+
+    /// Quantized-activation block count the fast decode path is sized for.
+    fn quant_blocks(dims: &Dims) -> usize {
+        dims.hidden.max(dims.ffn).max(dims.q_dim).div_ceil(32)
+    }
+}
+
+fn scratch_bytes(dims: &Dims) -> usize {
+    // x, norm, norm2, proj, sc_conv: five hidden-sized vectors.
+    // q, q_normed, attn_out, gate: four q_dim-sized vectors.
+    // sc_proj: 3*hidden.
+    let f32_elems = 5 * dims.hidden
+        + 4 * dims.q_dim
+        + 3 * dims.kv_stride
+        + 3 * dims.ffn
+        + 3 * dims.hidden
+        + dims.vocab
+        + Scratch::quant_blocks(dims);
+    let bf16_elems = dims.hidden + dims.q_dim + dims.ffn;
+    let i32_elems = 1;
+    let i8_elems = Scratch::quant_blocks(dims) * 32;
+    f32_elems * 4 + bf16_elems * 2 + i32_elems * 4 + i8_elems
+}
+
+// ---------------------------------------------------------------------------
+// Loading
+// ---------------------------------------------------------------------------
+
+/// The head geometry of a layer that runs attention; `None` for a recurrent
+/// (short-conv) layer.
+fn attention_shape(layer: &Layer) -> Option<(usize, usize)> {
+    if layer.is_recurrent || layer.head_kv == 0 || layer.head_dim == 0 {
+        None
+    } else {
+        Some((layer.head_dim, layer.head_kv))
+    }
+}
+
+fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
+    let hidden = instance.config.embedding_length;
+    let vocab = instance.config.vocab_size;
+    let mut ffn = 0usize;
+    let mut kv_stride = 0usize;
+    let mut head_dim = instance.head_dim;
+    let mut have_attention = false;
+    for layer in &instance.layers {
+        ffn = ffn.max(layer.ffn_up.rows());
+        if let Some((layer_dim, _)) = attention_shape(layer) {
+            have_attention = true;
+            kv_stride = kv_stride.max(layer.kv_stride());
+            head_dim = layer_dim;
+        }
+    }
+    if !have_attention {
+        return Err(unsupported("model has no attention layers"));
+    }
+    if ffn == 0 {
+        return Err(unsupported("model has no decoder layers"));
+    }
+    let q_dim = instance.head_count * head_dim;
+    Ok(Dims {
+        hidden,
+        vocab,
+        ffn,
+        head_count: instance.head_count,
+        q_dim,
+        kv_stride,
+        max_context: instance.max_context,
+    })
+}
+
+/// Reject anything the device path does not execute, before any allocation.
+fn validate_supported(instance: &Instance) -> Result<(), DeviceError> {
+    if instance.gemma4_per_layer.is_some() {
+        return Err(unsupported("Gemma 4 per-layer input model"));
+    }
+    if instance.mu_p_scale.is_nan() || instance.mu_p_scale.is_infinite() {
+        return Err(unsupported("non-finite mu_p scale"));
+    }
+    let hidden = instance.config.embedding_length;
+    let n_head = instance.head_count;
+    let mut attention_geometry: Option<(usize, usize)> = None;
+    let mut ffn_width: Option<usize> = None;
+    for (index, layer) in instance.layers.iter().enumerate() {
+        let what = |detail: &str| unsupported(format!("layer {index}: {detail}"));
+        if layer.moe.is_some() {
+            return Err(what("mixture-of-experts FFN"));
+        }
+        if layer.mamba.is_some() {
+            return Err(what("Mamba block"));
+        }
+        if layer.delta_net.is_some() {
+            return Err(what("DeltaNet block"));
+        }
+        if layer.gemma4_ple.is_some() || layer.gemma4_moe.is_some() || layer.layer_scale != 1.0 {
+            return Err(what("Gemma 4 FFN block"));
+        }
+        if layer.fused_q_gate {
+            return Err(what("fused Q+gate projection"));
+        }
+        if layer.value_from_key {
+            return Err(what("value projection derived from key"));
+        }
+        if layer.apply_v_norm {
+            return Err(what("V head norm"));
+        }
+        if layer.shared_kv_source.is_some() {
+            return Err(what("shared KV source"));
+        }
+        // An empty activation means the loader did not populate it; the
+        // engine's dense FFN defaults to SiLU in that case.
+        let activation = layer.ffn_activation.to_ascii_lowercase();
+        if !activation.is_empty() && activation != "silu" {
+            return Err(what(&format!(
+                "non-SiLU FFN activation {:?}",
+                layer.ffn_activation
+            )));
+        }
+        if layer.attn_norm.len() != hidden || layer.ffn_norm.len() != hidden {
+            return Err(what("norm width differs from hidden size"));
+        }
+        for norm in [&layer.post_attn_norm, &layer.post_ffn_norm]
+            .into_iter()
+            .flatten()
+        {
+            if norm.len() != hidden {
+                return Err(what("sandwich norm width differs from hidden size"));
+            }
+        }
+        let width = layer.ffn_up.rows();
+        match ffn_width {
+            None => ffn_width = Some(width),
+            Some(want) if want != width => {
+                return Err(what("FFN width differs between layers"));
+            }
+            Some(_) => {}
+        }
+        check_weight_shape(&layer.ffn_up, hidden, width, "ffn_up")?;
+        check_weight_shape(&layer.ffn_gate, hidden, width, "ffn_gate")?;
+        check_weight_shape(&layer.ffn_down, width, hidden, "ffn_down")?;
+        require_device_weight(&layer.ffn_up, &format!("layer {index} ffn_up"))?;
+        require_device_weight(&layer.ffn_gate, &format!("layer {index} ffn_gate"))?;
+        require_device_weight(&layer.ffn_down, &format!("layer {index} ffn_down"))?;
+
+        if layer.is_recurrent {
+            let Some(conv) = &layer.short_conv else {
+                return Err(what("recurrent layer has no short-conv weights"));
+            };
+            validate_shortconv(conv, hidden, &what)?;
+            require_device_weight(&conv.in_proj, &format!("layer {index} shortconv in_proj"))?;
+            require_device_weight(&conv.out_proj, &format!("layer {index} shortconv out_proj"))?;
+            if layer.wq.is_some() || layer.wk.is_some() {
+                return Err(what("recurrent layer also carries attention weights"));
+            }
+            continue;
+        }
+
+        // Attention layer.
+        if layer.short_conv.is_some() {
+            return Err(what("attention layer also carries short-conv weights"));
+        }
+        let (head_dim, kv_heads) =
+            attention_shape(layer).ok_or_else(|| what("attention layer has no head shape"))?;
+        if head_dim == 0 || kv_heads == 0 || !n_head.is_multiple_of(kv_heads) {
+            return Err(what("head count is not a multiple of the KV head count"));
+        }
+        if layer.kv_head_dim != 0 && layer.kv_head_dim != head_dim {
+            return Err(what("KV head dimension differs from the head dimension"));
+        }
+        match attention_geometry {
+            None => attention_geometry = Some((head_dim, kv_heads)),
+            Some((want_dim, want_kv)) => {
+                if head_dim != want_dim || kv_heads != want_kv {
+                    return Err(what("per-layer head shape"));
+                }
+            }
+        }
+        let wq = layer.wq.as_ref().ok_or_else(|| what("missing q_proj"))?;
+        let wk = layer.wk.as_ref().ok_or_else(|| what("missing k_proj"))?;
+        let wv = layer.wv.as_ref().ok_or_else(|| what("missing v_proj"))?;
+        let wo = layer.wo.as_ref().ok_or_else(|| what("missing o_proj"))?;
+        check_weight_shape(wq, hidden, n_head * head_dim, "q_proj")?;
+        check_weight_shape(wk, hidden, kv_heads * head_dim, "k_proj")?;
+        check_weight_shape(wv, hidden, kv_heads * head_dim, "v_proj")?;
+        check_weight_shape(wo, n_head * head_dim, hidden, "o_proj")?;
+        for (weight, name) in [
+            (wq, "q_proj"),
+            (wk, "k_proj"),
+            (wv, "v_proj"),
+            (wo, "o_proj"),
+        ] {
+            require_device_weight(weight, &format!("layer {index} {name}"))?;
+        }
+        if let Some(norm) = &layer.attn_q_norm
+            && norm.len() != head_dim
+        {
+            return Err(what("Q norm width differs from head dimension"));
+        }
+        if let Some(norm) = &layer.attn_k_norm
+            && norm.len() != head_dim
+        {
+            return Err(what("K norm width differs from head dimension"));
+        }
+        for (bias, width, name) in [
+            (layer.wq_bias.as_ref(), n_head * head_dim, "q bias"),
+            (layer.wk_bias.as_ref(), kv_heads * head_dim, "k bias"),
+            (layer.wv_bias.as_ref(), kv_heads * head_dim, "v bias"),
+        ] {
+            if let Some(bias) = bias
+                && bias.len() != width
+            {
+                return Err(what(&format!("{name} width differs from its projection")));
+            }
+        }
+        if let Some(gate) = &layer.attn_gate {
+            if gate.rows() != n_head && gate.rows() != n_head * head_dim {
+                return Err(what(
+                    "attention gate has neither one row per head nor one per element",
+                ));
+            }
+            check_weight_shape(gate, hidden, gate.rows(), "attn_gate")?;
+            require_device_weight(gate, &format!("layer {index} attn_gate"))?;
+        }
+    }
+    if attention_geometry.is_none() {
+        return Err(unsupported("model has no attention layers"));
+    }
+
+    require_device_embedding(&instance.embeddings)?;
+    if instance.embeddings.cols() != hidden || instance.embeddings.rows() == 0 {
+        return Err(shape(
+            instance.embeddings.name(),
+            "embedding width differs from hidden size",
+        ));
+    }
+    require_device_weight(&instance.output, "output projection")?;
+    check_weight_shape(
+        &instance.output,
+        hidden,
+        instance.output.rows(),
+        "output projection",
+    )?;
+    if instance.output.rows() != instance.config.vocab_size {
+        return Err(shape(
+            instance.output.name(),
+            format!(
+                "output has {} rows, vocab is {}",
+                instance.output.rows(),
+                instance.config.vocab_size
+            ),
+        ));
+    }
+    if instance.output_norm.len() != hidden {
+        return Err(shape(
+            &instance.output_norm.name,
+            "output norm width differs from hidden size",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_shortconv(
+    conv: &mantle_engine::runtime::ShortConvLayer,
+    hidden: usize,
+    what: &impl Fn(&str) -> DeviceError,
+) -> Result<(), DeviceError> {
+    if conv.kernel.cols == 0 {
+        return Err(what("short-conv kernel length is zero"));
+    }
+    if conv.kernel.rows != hidden {
+        return Err(what(
+            "short-conv kernel channel count differs from hidden size",
+        ));
+    }
+    let state_want = (conv.kernel.cols - 1)
+        .checked_mul(hidden)
+        .ok_or_else(|| what("short-conv state size overflows"))?;
+    if conv.state.len() != state_want {
+        return Err(what("short-conv state has the wrong length"));
+    }
+    if conv.in_proj.rows() != 3 * hidden || conv.out_proj.rows() != hidden {
+        return Err(what("short-conv projection shape differs from hidden size"));
+    }
+    Ok(())
+}
+
+fn check_weight_shape(
+    weight: &Weight,
+    cols: usize,
+    rows: usize,
+    name: &str,
+) -> Result<(), DeviceError> {
+    if weight.cols() != cols || weight.rows() != rows {
+        return Err(shape(
+            weight.name(),
+            format!(
+                "{name} is [{}, {}], want [{rows}, {cols}]",
+                weight.rows(),
+                weight.cols()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate that a weight family can be made resident.
+fn require_device_weight(weight: &Weight, name: &str) -> Result<(), DeviceError> {
+    match weight {
+        Weight::Dense { mat, .. } => match mat.dtype {
+            ModelDType::BF16 | ModelDType::F32 => Ok(()),
+            other => Err(unsupported(format!(
+                "{name}: dense dtype {other} is not BF16 or F32"
+            ))),
+        },
+        Weight::Quant {
+            name: tensor,
+            cache,
+            mat,
+        } => {
+            let rows = mat.rows;
+            let cols = mat.cols;
+            let bpr = cache.blocks_per_row;
+            let want_q = rows
+                .checked_mul(bpr)
+                .and_then(|v| v.checked_mul(32))
+                .ok_or_else(|| quant_error(tensor, "cache size overflows"))?;
+            let want_scales = rows
+                .checked_mul(bpr)
+                .ok_or_else(|| quant_error(tensor, "cache size overflows"))?;
+            if bpr * 32 < cols {
+                return Err(quant_error(tensor, "cache blocks do not cover the columns"));
+            }
+            if cache.q.len() < want_q || cache.scales.len() < want_scales {
+                return Err(quant_error(tensor, "quant cache is the wrong length"));
+            }
+            Ok(())
+        }
+        Weight::Packed4 {
+            name: tensor, mat, ..
+        }
+        | Weight::QuantRaw { name: tensor, mat } => match mat.dtype {
+            ModelDType::Q4 | ModelDType::K4 => Ok(()),
+            other => Err(unsupported(format!(
+                "{tensor}: raw quantized dtype {other} is not q4 or k4"
+            ))),
+        },
+    }
+}
+
+/// The embedding may be dense or quantized; it is decoded one row at a time.
+fn require_device_embedding(weight: &Weight) -> Result<(), DeviceError> {
+    match weight {
+        Weight::Dense { mat, .. } => match mat.dtype {
+            ModelDType::BF16 | ModelDType::F32 => Ok(()),
+            other => Err(unsupported(format!(
+                "{}: embedding dtype {other} is not BF16 or F32",
+                weight.name()
+            ))),
+        },
+        Weight::Quant { .. } | Weight::Packed4 { .. } | Weight::QuantRaw { .. } => {
+            // `dequantize_row` handles every block family.
+            Ok(())
+        }
+    }
+}
+
+fn planned_weight_bytes(instance: &Instance) -> Result<usize, DeviceError> {
+    let mut seen: HashMap<(usize, usize, u8), usize> = HashMap::new();
+    let mut total = 0usize;
+    account_weight(&instance.output, &mut seen, &mut total)?;
+    for layer in &instance.layers {
+        for weight in [
+            layer.wq.as_ref(),
+            layer.wk.as_ref(),
+            layer.wv.as_ref(),
+            layer.wo.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            account_weight(weight, &mut seen, &mut total)?;
+        }
+        if let Some(gate) = &layer.attn_gate {
+            account_weight(gate, &mut seen, &mut total)?;
+        }
+        if let Some(conv) = &layer.short_conv {
+            account_weight(&conv.in_proj, &mut seen, &mut total)?;
+            account_weight(&conv.out_proj, &mut seen, &mut total)?;
+        }
+        account_weight(&layer.ffn_up, &mut seen, &mut total)?;
+        account_weight(&layer.ffn_gate, &mut seen, &mut total)?;
+        account_weight(&layer.ffn_down, &mut seen, &mut total)?;
+    }
+    Ok(total)
+}
+
+fn account_weight(
+    weight: &Weight,
+    seen: &mut HashMap<(usize, usize, u8), usize>,
+    total: &mut usize,
+) -> Result<(), DeviceError> {
+    let (key, bytes) = match weight {
+        Weight::Dense { mat, .. } => {
+            let layout = match mat.dtype {
+                ModelDType::BF16 => ResidentLayout::DenseBf16,
+                ModelDType::F32 => ResidentLayout::DenseF32,
+                other => {
+                    return Err(unsupported(format!(
+                        "{}: dense dtype {other} is not BF16 or F32",
+                        weight.name()
+                    )));
+                }
+            };
+            let elems = mat
+                .rows
+                .checked_mul(mat.stride)
+                .ok_or_else(|| shape(weight.name(), "resident size overflows usize"))?;
+            let bytes = elems
+                .checked_mul(match layout {
+                    ResidentLayout::DenseBf16 => 2,
+                    _ => 4,
+                })
+                .ok_or_else(|| shape(weight.name(), "resident size overflows usize"))?;
+            (
+                (mat.raw().as_ptr() as usize, mat.raw().len(), layout.tag()),
+                bytes,
+            )
+        }
+        Weight::Quant { mat, cache, .. } => {
+            let layout = ResidentLayout::CachedInt8 {
+                blocks_per_row: cache.blocks_per_row,
+            };
+            let bytes = cache
+                .q
+                .len()
+                .checked_add(
+                    cache
+                        .scales
+                        .len()
+                        .checked_mul(4)
+                        .ok_or_else(|| quant_error(weight.name(), "scale size overflows"))?,
+                )
+                .ok_or_else(|| quant_error(weight.name(), "resident size overflows"))?;
+            (
+                (mat.raw().as_ptr() as usize, mat.raw().len(), layout.tag()),
+                bytes,
+            )
+        }
+        Weight::Packed4 { mat, .. } | Weight::QuantRaw { mat, .. } => {
+            let (layout, bytes) = raw_quant_residency(weight, mat)?;
+            (
+                (mat.raw().as_ptr() as usize, mat.raw().len(), layout.tag()),
+                bytes,
+            )
+        }
+    };
+    if seen.contains_key(&key) {
+        return Ok(());
+    }
+    seen.insert(key, bytes);
+    *total = total
+        .checked_add(bytes)
+        .ok_or_else(|| shape("residency", "resident size overflows usize"))?;
+    Ok(())
+}
+
+/// Norms, biases, replicated head norms, RoPE tables, conv kernels and conv
+/// state: the resident f32 vectors that are not matrix-shaped. Returns
+/// `(bytes, tensor count)` in the same shape the upload path allocates.
+fn planned_aux_bytes(instance: &Instance) -> Result<(usize, usize), DeviceError> {
+    let mut bytes = 0usize;
+    let mut count = 0usize;
+    let mut add = |elements: usize| -> Result<(), DeviceError> {
+        bytes = bytes
+            .checked_add(
+                elements
+                    .checked_mul(4)
+                    .ok_or_else(|| shape("residency", "auxiliary size overflows usize"))?,
+            )
+            .ok_or_else(|| shape("residency", "auxiliary size overflows usize"))?;
+        count += 1;
+        Ok(())
+    };
+    add(instance.output_norm.len())?;
+    let n_head = instance.head_count;
+    for layer in &instance.layers {
+        add(layer.attn_norm.len())?;
+        add(layer.ffn_norm.len())?;
+        if let Some(norm) = &layer.post_attn_norm {
+            add(norm.len())?;
+        }
+        if let Some(norm) = &layer.post_ffn_norm {
+            add(norm.len())?;
+        }
+        if let Some(conv) = &layer.short_conv {
+            add(conv
+                .kernel
+                .data
+                .len()
+                .checked_add(conv.state.len())
+                .ok_or_else(|| shape("residency", "conv state size overflows usize"))?)?;
+        }
+        if let Some(norm) = &layer.attn_q_norm {
+            add(norm
+                .len()
+                .checked_mul(n_head)
+                .ok_or_else(|| shape("residency", "Q norm size overflows usize"))?)?;
+        }
+        if let Some(norm) = &layer.attn_k_norm {
+            add(norm
+                .len()
+                .checked_mul(layer.head_kv)
+                .ok_or_else(|| shape("residency", "K norm size overflows usize"))?)?;
+        }
+        for bias in [
+            layer.wq_bias.as_ref(),
+            layer.wk_bias.as_ref(),
+            layer.wv_bias.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            add(bias.len())?;
+        }
+        let (inv_freq, _) = layer.rope(instance);
+        add(inv_freq.len().max(1))?;
+    }
+    Ok((bytes, count))
+}
+
+fn planned_kv_bytes(instance: &Instance) -> Result<usize, DeviceError> {
+    let mut total = 0usize;
+    for layer in &instance.layers {
+        let stride = layer.kv_stride();
+        if stride == 0 || layer.is_recurrent {
+            continue;
+        }
+        let cache_len = layer.attn_cache.cache_len().min(instance.max_context);
+        let bytes = cache_len
+            .checked_mul(stride)
+            .and_then(|v| v.checked_mul(2)) // k and v
+            .and_then(|v| v.checked_mul(2)) // f16
+            .ok_or_else(|| shape("kv cache", "allocation size overflows usize"))?;
+        total = total
+            .checked_add(bytes)
+            .ok_or_else(|| shape("kv cache", "allocation size overflows usize"))?;
+    }
+    Ok(total)
+}
+
+type WeightCache = HashMap<(usize, usize, u8), ResidentBuffers>;
+
+fn upload_weight(
+    cuda: &Cuda,
+    weight: &Weight,
+    cache: &mut WeightCache,
+) -> Result<Resident, DeviceError> {
+    match weight {
+        Weight::Dense { mat, .. } => {
+            let layout = match mat.dtype {
+                ModelDType::BF16 => ResidentLayout::DenseBf16,
+                ModelDType::F32 => ResidentLayout::DenseF32,
+                other => {
+                    return Err(unsupported(format!(
+                        "{}: dense dtype {other} is not BF16 or F32",
+                        weight.name()
+                    )));
+                }
+            };
+            let key = (mat.raw().as_ptr() as usize, mat.raw().len(), layout.tag());
+            let buffers = if let Some(buffers) = cache.get(&key) {
+                buffers.clone()
+            } else {
+                let dtype = match layout {
+                    ResidentLayout::DenseBf16 => DType::BF16,
+                    _ => DType::F32,
+                };
+                let elems = mat
+                    .rows
+                    .checked_mul(mat.stride)
+                    .ok_or_else(|| shape(weight.name(), "resident size overflows usize"))?;
+                let bytes = elems
+                    .checked_mul(dtype.size())
+                    .ok_or_else(|| shape(weight.name(), "resident size overflows usize"))?;
+                if mat.raw().len() < bytes {
+                    return Err(shape(
+                        weight.name(),
+                        format!("payload {} bytes, matrix needs {bytes}", mat.raw().len()),
+                    ));
+                }
+                let buffer = cuda.alloc_typed(dtype, elems)?;
+                buffer.upload_bytes(cuda, &mat.raw()[..bytes])?;
+                let buffers = ResidentBuffers {
+                    primary: Rc::new(buffer),
+                    scales: None,
+                    sub_scales: None,
+                };
+                cache.insert(key, buffers.clone());
+                buffers
+            };
+            Ok(Resident::new(
+                weight.name(),
+                layout,
+                mat.rows,
+                mat.cols,
+                mat.stride,
+                buffers,
+            ))
+        }
+        Weight::Quant { mat, cache: qc, .. } => {
+            let layout = ResidentLayout::CachedInt8 {
+                blocks_per_row: qc.blocks_per_row,
+            };
+            let key = (mat.raw().as_ptr() as usize, mat.raw().len(), layout.tag());
+            let buffers = if let Some(buffers) = cache.get(&key) {
+                buffers.clone()
+            } else {
+                let q = cuda.alloc_i8(qc.q.len())?;
+                q.upload_i8(cuda, &qc.q)?;
+                let scales = cuda.alloc_f32(qc.scales.len())?;
+                scales.upload(cuda, &qc.scales)?;
+                let buffers = ResidentBuffers {
+                    primary: Rc::new(q),
+                    scales: Some(Rc::new(scales)),
+                    sub_scales: None,
+                };
+                cache.insert(key, buffers.clone());
+                buffers
+            };
+            Ok(Resident::new(
+                weight.name(),
+                layout,
+                mat.rows,
+                mat.cols,
+                mat.cols,
+                buffers,
+            ))
+        }
+        Weight::Packed4 { mat, .. } | Weight::QuantRaw { mat, .. } => {
+            let (layout, regions) = raw_quant_regions(weight, mat)?;
+            let key = (mat.raw().as_ptr() as usize, mat.raw().len(), layout.tag());
+            let buffers = if let Some(buffers) = cache.get(&key) {
+                buffers.clone()
+            } else {
+                let primary = cuda.alloc_u8(regions.data.len())?;
+                primary.upload_u8(cuda, regions.data)?;
+                let scales = cuda.alloc_f16(regions.scales.len() / 2)?;
+                scales.upload_bytes(cuda, regions.scales)?;
+                let sub_scales = match regions.sub {
+                    Some(sub) => {
+                        let buffer = cuda.alloc_u8(sub.len())?;
+                        buffer.upload_u8(cuda, sub)?;
+                        Some(Rc::new(buffer))
+                    }
+                    None => None,
+                };
+                let buffers = ResidentBuffers {
+                    primary: Rc::new(primary),
+                    scales: Some(Rc::new(scales)),
+                    sub_scales,
+                };
+                cache.insert(key, buffers.clone());
+                buffers
+            };
+            Ok(Resident::new(
+                weight.name(),
+                layout,
+                mat.rows,
+                mat.cols,
+                mat.cols,
+                buffers,
+            ))
+        }
+    }
+}
+
+struct RawRegions<'a> {
+    data: &'a [u8],
+    scales: &'a [u8],
+    sub: Option<&'a [u8]>,
+}
+
+/// Residency bytes for a raw q4/k4 payload, computed from the shape so a
+/// malformed payload is rejected before any allocation.
+fn raw_quant_residency(weight: &Weight, mat: &Mat) -> Result<(ResidentLayout, usize), DeviceError> {
+    let blocks_per_row = mat
+        .cols
+        .checked_add(31)
+        .ok_or_else(|| quant_error(weight.name(), "block count overflows"))?
+        / 32;
+    let total_blocks = mat
+        .rows
+        .checked_mul(blocks_per_row)
+        .ok_or_else(|| quant_error(weight.name(), "block count overflows"))?;
+    match mat.dtype {
+        ModelDType::Q4 => {
+            let data_bytes = total_blocks
+                .checked_mul(16)
+                .ok_or_else(|| quant_error(weight.name(), "q4 data size overflows"))?;
+            let scale_bytes = total_blocks
+                .checked_mul(2)
+                .ok_or_else(|| quant_error(weight.name(), "q4 scale size overflows"))?;
+            Ok((
+                ResidentLayout::RawQ4 { blocks_per_row },
+                data_bytes
+                    .checked_add(scale_bytes)
+                    .ok_or_else(|| quant_error(weight.name(), "q4 size overflows"))?,
+            ))
+        }
+        ModelDType::K4 => {
+            let super_blocks_per_row = blocks_per_row.div_ceil(8);
+            let super_count = mat
+                .rows
+                .checked_mul(super_blocks_per_row)
+                .ok_or_else(|| quant_error(weight.name(), "k4 super count overflows"))?;
+            let super_bytes = super_count
+                .checked_mul(2)
+                .ok_or_else(|| quant_error(weight.name(), "k4 super size overflows"))?;
+            let data_bytes = total_blocks
+                .checked_mul(16)
+                .ok_or_else(|| quant_error(weight.name(), "k4 data size overflows"))?;
+            let total = super_bytes
+                .checked_add(total_blocks)
+                .and_then(|v| v.checked_add(data_bytes))
+                .ok_or_else(|| quant_error(weight.name(), "k4 size overflows"))?;
+            Ok((ResidentLayout::RawK4 { blocks_per_row }, total))
+        }
+        other => Err(unsupported(format!(
+            "{}: raw quantized dtype {other} is not q4 or k4",
+            weight.name()
+        ))),
+    }
+}
+
+/// Splits a raw q4/k4 payload into its scale, sub-scale and data regions with
+/// the same alignment Go's `parseQ4PayloadView` / `parseK4PayloadView` uses.
+fn raw_quant_regions<'a>(
+    weight: &Weight,
+    mat: &'a Mat,
+) -> Result<(ResidentLayout, RawRegions<'a>), DeviceError> {
+    let (layout, _) = raw_quant_residency(weight, mat)?;
+    let raw = mat.raw();
+    let blocks_per_row = layout
+        .blocks_per_row()
+        .ok_or_else(|| quant_error(weight.name(), "raw layout has no block count"))?;
+    let total_blocks = mat
+        .rows
+        .checked_mul(blocks_per_row)
+        .ok_or_else(|| quant_error(weight.name(), "block count overflows"))?;
+    let data_bytes = total_blocks
+        .checked_mul(16)
+        .ok_or_else(|| quant_error(weight.name(), "data size overflows"))?;
+    match layout {
+        ResidentLayout::RawQ4 { .. } => {
+            let scale_bytes = total_blocks
+                .checked_mul(2)
+                .ok_or_else(|| quant_error(weight.name(), "q4 scale size overflows"))?;
+            let data_off = align64(scale_bytes)
+                .ok_or_else(|| quant_error(weight.name(), "q4 layout overflows"))?;
+            let end = data_off
+                .checked_add(data_bytes)
+                .ok_or_else(|| quant_error(weight.name(), "q4 layout overflows"))?;
+            if end > raw.len() {
+                return Err(quant_error(
+                    weight.name(),
+                    format!("q4 payload {} bytes, layout needs {end}", raw.len()),
+                ));
+            }
+            Ok((
+                layout,
+                RawRegions {
+                    data: &raw[data_off..end],
+                    scales: &raw[..scale_bytes],
+                    sub: None,
+                },
+            ))
+        }
+        ResidentLayout::RawK4 { .. } => {
+            let super_blocks_per_row = blocks_per_row.div_ceil(8);
+            let super_count = mat
+                .rows
+                .checked_mul(super_blocks_per_row)
+                .ok_or_else(|| quant_error(weight.name(), "k4 super count overflows"))?;
+            let super_bytes = super_count
+                .checked_mul(2)
+                .ok_or_else(|| quant_error(weight.name(), "k4 super size overflows"))?;
+            let sub_off = align64(super_bytes)
+                .ok_or_else(|| quant_error(weight.name(), "k4 layout overflows"))?;
+            let sub_end = sub_off
+                .checked_add(total_blocks)
+                .ok_or_else(|| quant_error(weight.name(), "k4 layout overflows"))?;
+            let data_off = align64(sub_end)
+                .ok_or_else(|| quant_error(weight.name(), "k4 layout overflows"))?;
+            let end = data_off
+                .checked_add(data_bytes)
+                .ok_or_else(|| quant_error(weight.name(), "k4 layout overflows"))?;
+            if end > raw.len() || sub_end > raw.len() {
+                return Err(quant_error(
+                    weight.name(),
+                    format!("k4 payload {} bytes, layout needs {end}", raw.len()),
+                ));
+            }
+            Ok((
+                layout,
+                RawRegions {
+                    data: &raw[data_off..end],
+                    scales: &raw[..super_bytes],
+                    sub: Some(&raw[sub_off..sub_end]),
+                },
+            ))
+        }
+        _ => Err(quant_error(weight.name(), "raw layout has no region split")),
+    }
+}
+
+fn align64(value: usize) -> Option<usize> {
+    value.checked_add(63).map(|v| v & !63)
+}
+
+fn upload_values(cuda: &Cuda, values: &LoadedVec) -> Result<DeviceBuffer, DeviceError> {
+    Ok(cuda.alloc_from(&values.values)?)
+}
+
+fn upload_repeated(
+    cuda: &Cuda,
+    values: &LoadedVec,
+    repeats: usize,
+    name: &str,
+) -> Result<DeviceBuffer, DeviceError> {
+    if values.values.is_empty() {
+        return Err(shape(name, "empty norm weight"));
+    }
+    let total = values
+        .values
+        .len()
+        .checked_mul(repeats)
+        .ok_or_else(|| shape(name, "replicated norm size overflows usize"))?;
+    let mut host = Vec::with_capacity(total);
+    for _ in 0..repeats {
+        host.extend_from_slice(&values.values);
+    }
+    Ok(cuda.alloc_from(&host)?)
+}
+
+fn upload_conv_kernel(cuda: &Cuda, kernel: &ConvKernel) -> Result<DeviceBuffer, DeviceError> {
+    let want = kernel
+        .rows
+        .checked_mul(kernel.cols)
+        .ok_or_else(|| shape(&kernel.name, "conv kernel size overflows usize"))?;
+    if kernel.data.len() != want {
+        return Err(shape(
+            &kernel.name,
+            format!("conv kernel has {} values, want {want}", kernel.data.len()),
+        ));
+    }
+    Ok(cuda.alloc_from(&kernel.data)?)
+}
+
+fn allocate_kv(
+    cuda: &Cuda,
+    layer: &Layer,
+    max_context: usize,
+) -> Result<Option<DeviceKv>, DeviceError> {
+    let stride = layer.kv_stride();
+    if stride == 0 || layer.is_recurrent {
+        return Ok(None);
+    }
+    let cache_len = layer.attn_cache.cache_len().min(max_context);
+    let elems = cache_len
+        .checked_mul(stride)
+        .ok_or_else(|| shape("kv cache", "layer allocation overflows usize"))?;
+    Ok(Some(DeviceKv {
+        k: cuda.alloc_f16(elems)?,
+        v: cuda.alloc_f16(elems)?,
+        kv_stride: stride,
+        cache_len,
+    }))
+}
+
+fn upload_layer(
+    cuda: &Cuda,
+    instance: &Instance,
+    index: usize,
+    layer: &Layer,
+    cache: &mut WeightCache,
+) -> Result<DeviceLayer, DeviceError> {
+    let ffn_up = upload_weight(cuda, &layer.ffn_up, cache)?;
+    let ffn_gate = upload_weight(cuda, &layer.ffn_gate, cache)?;
+    let ffn_down = upload_weight(cuda, &layer.ffn_down, cache)?;
+
+    if layer.is_recurrent {
+        let conv = layer
+            .short_conv
+            .as_ref()
+            .ok_or_else(|| unsupported(format!("layer {index}: missing short-conv weights")))?;
+        let exact = shortconv_is_exact(conv);
+        return Ok(DeviceLayer {
+            attn_norm: upload_values(cuda, &layer.attn_norm)?,
+            post_attn_norm: match &layer.post_attn_norm {
+                Some(norm) => Some(upload_values(cuda, norm)?),
+                None => None,
+            },
+            ffn_norm: upload_values(cuda, &layer.ffn_norm)?,
+            post_ffn_norm: match &layer.post_ffn_norm {
+                Some(norm) => Some(upload_values(cuda, norm)?),
+                None => None,
+            },
+            attention: None,
+            short_conv: Some(DeviceShortConv {
+                kernel: upload_conv_kernel(cuda, &conv.kernel)?,
+                state: cuda.alloc_from(&conv.state)?,
+                in_proj: upload_weight(cuda, &conv.in_proj, cache)?,
+                out_proj: upload_weight(cuda, &conv.out_proj, cache)?,
+                embd: conv.kernel.rows,
+                klen: conv.kernel.cols,
+                exact,
+            }),
+            ffn_up,
+            ffn_gate,
+            ffn_down,
+        });
+    }
+
+    let wq = layer
+        .wq
+        .as_ref()
+        .ok_or_else(|| unsupported(format!("layer {index}: missing q_proj")))?;
+    let wk = layer
+        .wk
+        .as_ref()
+        .ok_or_else(|| unsupported(format!("layer {index}: missing k_proj")))?;
+    let wv = layer
+        .wv
+        .as_ref()
+        .ok_or_else(|| unsupported(format!("layer {index}: missing v_proj")))?;
+    let wo = layer
+        .wo
+        .as_ref()
+        .ok_or_else(|| unsupported(format!("layer {index}: missing o_proj")))?;
+
+    let (inv_freq, rope_scale) = layer.rope(instance);
+    let rope = if inv_freq.is_empty() {
+        // A 1-element placeholder keeps the buffer non-empty; `apply_rope`
+        // stays false when the table is empty.
+        Rc::new(cuda.alloc_from(&[0.0f32])?)
+    } else {
+        let host: Vec<f32> = inv_freq.iter().map(|value| *value as f32).collect();
+        Rc::new(cuda.alloc_from(&host)?)
+    };
+    let apply_rope = !layer.no_rope
+        && !inv_freq.is_empty()
+        && !(instance.rope_local_only && layer.attn_type == "full_attention");
+    // The reference's batched gate: `layer.NoRoPE`, or a RoPE-applying layer
+    // whose table is empty or longer than half the head dimension.
+    let go_applies_rope =
+        !layer.no_rope && !(instance.rope_local_only && layer.attn_type == "full_attention");
+    let prefill_blocker = if layer.no_rope {
+        Some(format!("layer {index}: NoRoPE layer"))
+    } else if go_applies_rope && (inv_freq.is_empty() || inv_freq.len() * 2 > layer.head_dim) {
+        Some(format!(
+            "layer {index}: RoPE table of {} entries does not fit head dimension {}",
+            inv_freq.len(),
+            layer.head_dim
+        ))
+    } else {
+        None
+    };
+    let gate_per_head = layer.attn_gate.as_ref().is_some_and(|gate| {
+        gate.rows() == instance.head_count && instance.head_count * layer.head_dim != gate.rows()
+    });
+
+    Ok(DeviceLayer {
+        attn_norm: upload_values(cuda, &layer.attn_norm)?,
+        post_attn_norm: match &layer.post_attn_norm {
+            Some(norm) => Some(upload_values(cuda, norm)?),
+            None => None,
+        },
+        ffn_norm: upload_values(cuda, &layer.ffn_norm)?,
+        post_ffn_norm: match &layer.post_ffn_norm {
+            Some(norm) => Some(upload_values(cuda, norm)?),
+            None => None,
+        },
+        attention: Some(DeviceAttention {
+            wq: upload_weight(cuda, wq, cache)?,
+            wk: upload_weight(cuda, wk, cache)?,
+            wv: upload_weight(cuda, wv, cache)?,
+            wo: upload_weight(cuda, wo, cache)?,
+            gate: match &layer.attn_gate {
+                Some(gate) => Some(upload_weight(cuda, gate, cache)?),
+                None => None,
+            },
+            gate_per_head,
+            q_norm: match &layer.attn_q_norm {
+                Some(norm) => Some(upload_repeated(
+                    cuda,
+                    norm,
+                    instance.head_count,
+                    &format!("layer {index} q norm"),
+                )?),
+                None => None,
+            },
+            k_norm: match &layer.attn_k_norm {
+                Some(norm) => Some(upload_repeated(
+                    cuda,
+                    norm,
+                    layer.head_kv,
+                    &format!("layer {index} k norm"),
+                )?),
+                None => None,
+            },
+            q_bias: match &layer.wq_bias {
+                Some(bias) => Some(upload_values(cuda, bias)?),
+                None => None,
+            },
+            k_bias: match &layer.wk_bias {
+                Some(bias) => Some(upload_values(cuda, bias)?),
+                None => None,
+            },
+            v_bias: match &layer.wv_bias {
+                Some(bias) => Some(upload_values(cuda, bias)?),
+                None => None,
+            },
+            rope_inv_freq: rope,
+            rope_half: inv_freq.len(),
+            rope_scale,
+            apply_rope,
+            head_dim: layer.head_dim,
+            kv_heads: layer.head_kv,
+            kv_stride: layer.kv_stride(),
+            window: layer.attn_window,
+            scale: if layer.attn_scale == 0.0 {
+                (1.0 / (layer.head_dim as f64).sqrt()) as f32
+            } else {
+                layer.attn_scale
+            },
+            prefill_blocker,
+        }),
+        short_conv: None,
+        ffn_up,
+        ffn_gate,
+        ffn_down,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Host-side helpers
+// ---------------------------------------------------------------------------
+
+/// Copies one dense embedding row into `out`, widening BF16 exactly as Go's
+/// `Mat.RowTo` does.
+fn copy_dense_row(mat: &Mat, row: usize, out: &mut [f32]) -> Result<(), DeviceError> {
+    if row >= mat.rows || out.len() < mat.cols {
+        return Err(shape(
+            "embedding",
+            "row out of range or destination too short",
+        ));
+    }
+    match mat.dtype {
+        ModelDType::F32 => {
+            let start = row
+                .checked_mul(mat.stride)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| shape("embedding", "row offset overflows"))?;
+            let need = mat
+                .cols
+                .checked_mul(4)
+                .ok_or_else(|| shape("embedding", "row size overflows"))?;
+            let bytes = mat
+                .raw()
+                .get(start..start + need)
+                .ok_or_else(|| shape("embedding", "row is outside the payload"))?;
+            for (slot, chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *slot = f32::from_le_bytes(*chunk);
+            }
+            Ok(())
+        }
+        ModelDType::BF16 => {
+            let start = row
+                .checked_mul(mat.stride)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(|| shape("embedding", "row offset overflows"))?;
+            let need = mat
+                .cols
+                .checked_mul(2)
+                .ok_or_else(|| shape("embedding", "row size overflows"))?;
+            let bytes = mat
+                .raw()
+                .get(start..start + need)
+                .ok_or_else(|| shape("embedding", "row is outside the payload"))?;
+            for (slot, chunk) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                let bits = u16::from_le_bytes(*chunk) as u32;
+                *slot = f32::from_bits(bits << 16);
+            }
+            Ok(())
+        }
+        other => Err(unsupported(format!(
+            "embedding dtype {other} is not BF16 or F32"
+        ))),
+    }
+}
+
+/// A raw-view `QuantMat` for `dequantize_row` (no cache, no repack).
+fn quant_view(weight: &Weight) -> Result<QuantMat<'_>, DeviceError> {
+    let mat = weight.mat();
+    if !matches!(mat.dtype, ModelDType::Q4 | ModelDType::K4 | ModelDType::Q8) {
+        return Err(unsupported(format!(
+            "{}: row dequant for dtype {} is outside the device subset",
+            weight.name(),
+            mat.dtype
+        )));
+    }
+    Ok(QuantMat {
+        rows: mat.rows,
+        cols: mat.cols,
+        dtype: mat.dtype,
+        raw: mat.raw(),
+        cache: None,
+        packed4x8: None,
+    })
+}

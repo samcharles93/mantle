@@ -1,0 +1,1076 @@
+//! Fused attention: RoPE, KV-cache stores, decode attention and prefill.
+
+#![allow(clippy::too_many_arguments)]
+
+use crate::ffi;
+use crate::{Cuda, CudaError, DeviceBuffer, check, dim};
+
+fn require(
+    operation: &'static str,
+    buffer: &DeviceBuffer,
+    needed: usize,
+    name: &'static str,
+) -> Result<(), CudaError> {
+    let got = buffer.len;
+    if got < needed {
+        return Err(CudaError::invalid(
+            operation,
+            format!("{name} holds {got} elements, kernel needs {needed}"),
+        ));
+    }
+    Ok(())
+}
+
+fn require_f16(
+    operation: &'static str,
+    buffer: &DeviceBuffer,
+    needed: usize,
+    name: &'static str,
+) -> Result<(), CudaError> {
+    if buffer.dtype() != crate::DType::F16 {
+        return Err(CudaError::invalid(
+            operation,
+            format!("{name} must be an f16 buffer, got {:?}", buffer.dtype()),
+        ));
+    }
+    require(operation, buffer, needed, name)
+}
+
+fn require_i8(
+    operation: &'static str,
+    buffer: &DeviceBuffer,
+    needed: usize,
+    name: &'static str,
+) -> Result<(), CudaError> {
+    if buffer.dtype() != crate::DType::I8 {
+        return Err(CudaError::invalid(
+            operation,
+            format!("{name} must be an i8 buffer, got {:?}", buffer.dtype()),
+        ));
+    }
+    require(operation, buffer, needed, name)
+}
+
+fn require_f32(
+    operation: &'static str,
+    buffer: &DeviceBuffer,
+    needed: usize,
+    name: &'static str,
+) -> Result<(), CudaError> {
+    if buffer.dtype() != crate::DType::F32 {
+        return Err(CudaError::invalid(
+            operation,
+            format!("{name} must be an f32 buffer, got {:?}", buffer.dtype()),
+        ));
+    }
+    require(operation, buffer, needed, name)
+}
+
+fn check_rope_dims(
+    operation: &'static str,
+    head_dim: usize,
+    half: usize,
+    n_heads: usize,
+) -> Result<(i32, i32, i32), CudaError> {
+    let head_dim_cuda = dim(operation, "head_dim", head_dim)?;
+    let half_cuda = dim(operation, "half", half)?;
+    let n_heads_cuda = dim(operation, "n_heads", n_heads)?;
+    if half * 2 > head_dim {
+        return Err(CudaError::invalid(
+            operation,
+            format!("half * 2 ({}) exceeds head_dim ({head_dim})", half * 2),
+        ));
+    }
+    Ok((head_dim_cuda, half_cuda, n_heads_cuda))
+}
+
+/// Applies RoPE in place to one `[n_heads, head_dim]` tensor.
+pub fn apply_rope_inplace(
+    cuda: &Cuda,
+    x: &mut DeviceBuffer,
+    inv_freq: &DeviceBuffer,
+    pos: i32,
+    attn_scale: f32,
+    head_dim: usize,
+    half: usize,
+    n_heads: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaApplyRoPEInplaceF32";
+    if pos < 0 {
+        return Err(CudaError::invalid(OP, "pos must be non-negative"));
+    }
+    let (head_dim_cuda, half_cuda, n_heads_cuda) = check_rope_dims(OP, head_dim, half, n_heads)?;
+    require(OP, x, n_heads * head_dim, "x")?;
+    require(OP, inv_freq, half, "inv_freq")?;
+    let x_ptr = x.f32_ptr(OP)?;
+    let inv_ptr = inv_freq.f32_const(OP)?;
+    // SAFETY: x covers n_heads*head_dim f32 elements, inv_freq covers half,
+    // and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaApplyRoPEInplaceF32(
+                x_ptr,
+                inv_ptr,
+                pos,
+                attn_scale,
+                head_dim_cuda,
+                half_cuda,
+                n_heads_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Applies RoPE in place to both a Q tensor and a K tensor in one launch.
+pub fn apply_rope_pair(
+    cuda: &Cuda,
+    x_q: &mut DeviceBuffer,
+    x_k: &mut DeviceBuffer,
+    inv_freq: &DeviceBuffer,
+    pos: i32,
+    attn_scale: f32,
+    head_dim: usize,
+    half: usize,
+    n_heads_q: usize,
+    n_heads_k: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaApplyRoPEPairF32";
+    if pos < 0 {
+        return Err(CudaError::invalid(OP, "pos must be non-negative"));
+    }
+    let head_dim_cuda = dim(OP, "head_dim", head_dim)?;
+    let half_cuda = dim(OP, "half", half)?;
+    let n_heads_q_cuda = dim(OP, "n_heads_q", n_heads_q)?;
+    let n_heads_k_cuda = dim(OP, "n_heads_k", n_heads_k)?;
+    if half * 2 > head_dim {
+        return Err(CudaError::invalid(
+            OP,
+            format!("half * 2 ({}) exceeds head_dim ({head_dim})", half * 2),
+        ));
+    }
+    require(OP, x_q, n_heads_q * head_dim, "x_q")?;
+    require(OP, x_k, n_heads_k * head_dim, "x_k")?;
+    require(OP, inv_freq, half, "inv_freq")?;
+    let q_ptr = x_q.f32_ptr(OP)?;
+    let k_ptr = x_k.f32_ptr(OP)?;
+    let inv_ptr = inv_freq.f32_const(OP)?;
+    // SAFETY: Q and K cover their head-major f32 lengths, inv_freq covers
+    // half, and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaApplyRoPEPairF32(
+                q_ptr,
+                k_ptr,
+                inv_ptr,
+                pos,
+                attn_scale,
+                head_dim_cuda,
+                half_cuda,
+                n_heads_q_cuda,
+                n_heads_k_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Applies RoPE to `n_rows` consecutive `[n_heads, head_dim]` rows.
+pub fn apply_rope_rows(
+    cuda: &Cuda,
+    x: &mut DeviceBuffer,
+    inv_freq: &DeviceBuffer,
+    start_pos: i32,
+    attn_scale: f32,
+    head_dim: usize,
+    half: usize,
+    n_heads: usize,
+    n_rows: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaApplyRoPERowsF32";
+    if start_pos < 0 {
+        return Err(CudaError::invalid(OP, "start_pos must be non-negative"));
+    }
+    let (head_dim_cuda, half_cuda, n_heads_cuda) = check_rope_dims(OP, head_dim, half, n_heads)?;
+    let n_rows_cuda = dim(OP, "n_rows", n_rows)?;
+    let total = n_rows
+        .checked_mul(n_heads)
+        .and_then(|value| value.checked_mul(head_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * n_heads * head_dim overflows"))?;
+    require(OP, x, total, "x")?;
+    require(OP, inv_freq, half, "inv_freq")?;
+    let x_ptr = x.f32_ptr(OP)?;
+    let inv_ptr = inv_freq.f32_const(OP)?;
+    // SAFETY: x covers n_rows*n_heads*head_dim f32 elements, inv_freq covers
+    // half, and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaApplyRoPERowsF32(
+                x_ptr,
+                inv_ptr,
+                start_pos,
+                attn_scale,
+                head_dim_cuda,
+                half_cuda,
+                n_heads_cuda,
+                n_rows_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Converts one `f32` row to `f16` at `cache_pos * kv_stride`.
+pub fn store_kv_f16_row(
+    cuda: &Cuda,
+    cache: &mut DeviceBuffer,
+    src: &DeviceBuffer,
+    cache_pos: usize,
+    kv_stride: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaStoreKVF16Row";
+    let offset = cache_pos
+        .checked_mul(kv_stride)
+        .ok_or_else(|| CudaError::invalid(OP, "cache_pos * kv_stride overflows"))?;
+    require_f16(OP, cache, offset + kv_stride, "cache")?;
+    require_f32(OP, src, kv_stride, "src")?;
+    let cache_pos_cuda = crate::count(OP, "cache_pos", cache_pos)?;
+    let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
+    let cache_ptr = cache.u16_ptr(OP)?;
+    let src_ptr = src.f32_const(OP)?;
+    // SAFETY: cache covers (cache_pos+1)*kv_stride f16 elements, src covers
+    // kv_stride f32 elements, and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaStoreKVF16Row(
+                cache_ptr,
+                src_ptr,
+                cache_pos_cuda,
+                kv_stride_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Converts rows `row0..n_rows` of K and V to `f16` in one launch.
+///
+/// This is the store half of [`attention_prefill_f16`], and it must be issued
+/// **after** it on the same stream: the attention launch reads the chunk's own
+/// positions from the caller's f32 rows and every older position from the
+/// cache, so a chunk longer than the ring needs no per-row interleaving. Only
+/// the last `modulo_len` rows are stored when the chunk is longer than that;
+/// the earlier ones would be overwritten within the same chunk anyway.
+pub fn store_kv_f16_rows(
+    cuda: &Cuda,
+    cache_k: &mut DeviceBuffer,
+    cache_v: &mut DeviceBuffer,
+    k: &DeviceBuffer,
+    v: &DeviceBuffer,
+    start_pos: usize,
+    row0: usize,
+    n_rows: usize,
+    kv_stride: usize,
+    modulo_len: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaStoreKVF16Rows";
+    if n_rows <= row0 || n_rows - row0 > modulo_len {
+        return Err(CudaError::invalid(
+            OP,
+            format!("invalid rows: row0={row0}, n_rows={n_rows}, modulo_len={modulo_len}"),
+        ));
+    }
+    let cache_elems = modulo_len
+        .checked_mul(kv_stride)
+        .ok_or_else(|| CudaError::invalid(OP, "modulo_len * kv_stride overflows"))?;
+    let row_elems = n_rows
+        .checked_mul(kv_stride)
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * kv_stride overflows"))?;
+    require_f16(OP, cache_k, cache_elems, "cache_k")?;
+    require_f16(OP, cache_v, cache_elems, "cache_v")?;
+    require_f32(OP, k, row_elems, "k")?;
+    require_f32(OP, v, row_elems, "v")?;
+    let start_pos_cuda = crate::count(OP, "start_pos", start_pos)?;
+    let row0_cuda = crate::count(OP, "row0", row0)?;
+    let n_rows_cuda = dim(OP, "n_rows", n_rows)?;
+    let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
+    let modulo_cuda = dim(OP, "modulo_len", modulo_len)?;
+    let cache_k_ptr = cache_k.u16_ptr(OP)?;
+    let cache_v_ptr = cache_v.u16_ptr(OP)?;
+    let k_ptr = k.f32_const(OP)?;
+    let v_ptr = v.f32_const(OP)?;
+    // SAFETY: both caches cover modulo_len*kv_stride f16 elements, K/V cover
+    // n_rows*kv_stride f32 elements, no two rows collide, and the stream is
+    // live.
+    check(
+        unsafe {
+            ffi::mantleCudaStoreKVF16Rows(
+                cache_k_ptr,
+                cache_v_ptr,
+                k_ptr,
+                v_ptr,
+                start_pos_cuda,
+                row0_cuda,
+                n_rows_cuda,
+                kv_stride_cuda,
+                modulo_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Absmax-quantizes one `f32` row to int8 and broadcasts its scale.
+pub fn store_kv_q8_row_broadcast(
+    cuda: &Cuda,
+    q_cache: &mut DeviceBuffer,
+    scales: &mut DeviceBuffer,
+    src: &DeviceBuffer,
+    cache_pos: usize,
+    kv_stride: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaStoreKVQ8RowBroadcast";
+    store_q8_layout(OP, q_cache, scales, cache_pos, kv_stride, blocks_per_row)?;
+    require_f32(OP, src, kv_stride, "src")?;
+    let cache_pos_cuda = crate::count(OP, "cache_pos", cache_pos)?;
+    let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
+    let bpr_cuda = dim(OP, "blocks_per_row", blocks_per_row)?;
+    let q_ptr = q_cache.i8_ptr(OP)?;
+    let scales_ptr = scales.f32_ptr(OP)?;
+    let src_ptr = src.f32_const(OP)?;
+    // SAFETY: cache/scales cover the row, src covers kv_stride f32 elements,
+    // and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaStoreKVQ8RowBroadcast(
+                q_ptr,
+                scales_ptr,
+                src_ptr,
+                cache_pos_cuda,
+                kv_stride_cuda,
+                bpr_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+fn store_q8_layout(
+    operation: &'static str,
+    q_cache: &DeviceBuffer,
+    scales: &DeviceBuffer,
+    cache_pos: usize,
+    kv_stride: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    if blocks_per_row * 32 < kv_stride {
+        return Err(CudaError::invalid(
+            operation,
+            "blocks_per_row * 32 must cover kv_stride",
+        ));
+    }
+    let q_offset = cache_pos
+        .checked_mul(kv_stride)
+        .ok_or_else(|| CudaError::invalid(operation, "cache_pos * kv_stride overflows"))?;
+    let scale_offset = cache_pos
+        .checked_mul(blocks_per_row)
+        .ok_or_else(|| CudaError::invalid(operation, "cache_pos * blocks_per_row overflows"))?;
+    require_i8(operation, q_cache, q_offset + kv_stride, "q_cache")?;
+    require_f32(operation, scales, scale_offset + blocks_per_row, "scales")
+}
+
+/// Converts a K/V pair to `f16` at `cache_pos` in one launch.
+pub fn store_kv_pairs_f16(
+    cuda: &Cuda,
+    k_cache: &mut DeviceBuffer,
+    v_cache: &mut DeviceBuffer,
+    k_src: &DeviceBuffer,
+    v_src: &DeviceBuffer,
+    cache_pos: usize,
+    kv_stride: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaStoreKVPairsF16";
+    let end = cache_pos
+        .checked_mul(kv_stride)
+        .and_then(|value| value.checked_add(kv_stride))
+        .ok_or_else(|| CudaError::invalid(OP, "cache offset overflows"))?;
+    require_f16(OP, k_cache, end, "k_cache")?;
+    require_f16(OP, v_cache, end, "v_cache")?;
+    require_f32(OP, k_src, kv_stride, "k_src")?;
+    require_f32(OP, v_src, kv_stride, "v_src")?;
+    let cache_pos_cuda = crate::count(OP, "cache_pos", cache_pos)?;
+    let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
+    let k_cache_ptr = k_cache.u16_ptr(OP)?;
+    let v_cache_ptr = v_cache.u16_ptr(OP)?;
+    let k_src_ptr = k_src.f32_const(OP)?;
+    let v_src_ptr = v_src.f32_const(OP)?;
+    // SAFETY: both caches cover the destination row, both sources cover
+    // kv_stride f32 elements, and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaStoreKVPairsF16(
+                k_cache_ptr,
+                v_cache_ptr,
+                k_src_ptr,
+                v_src_ptr,
+                cache_pos_cuda,
+                kv_stride_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Absmax-quantizes a K/V pair to int8 and broadcasts both scales.
+pub fn store_kv_pairs_q8_row_broadcast(
+    cuda: &Cuda,
+    k_q8: &mut DeviceBuffer,
+    k_scales: &mut DeviceBuffer,
+    v_q8: &mut DeviceBuffer,
+    v_scales: &mut DeviceBuffer,
+    k_src: &DeviceBuffer,
+    v_src: &DeviceBuffer,
+    cache_pos: usize,
+    kv_stride: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaStoreKVPairsQ8RowBroadcast";
+    store_q8_layout(OP, k_q8, k_scales, cache_pos, kv_stride, blocks_per_row)?;
+    store_q8_layout(OP, v_q8, v_scales, cache_pos, kv_stride, blocks_per_row)?;
+    require_f32(OP, k_src, kv_stride, "k_src")?;
+    require_f32(OP, v_src, kv_stride, "v_src")?;
+    let cache_pos_cuda = crate::count(OP, "cache_pos", cache_pos)?;
+    let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
+    let bpr_cuda = dim(OP, "blocks_per_row", blocks_per_row)?;
+    let k_q8_ptr = k_q8.i8_ptr(OP)?;
+    let k_scales_ptr = k_scales.f32_ptr(OP)?;
+    let v_q8_ptr = v_q8.i8_ptr(OP)?;
+    let v_scales_ptr = v_scales.f32_ptr(OP)?;
+    let k_src_ptr = k_src.f32_const(OP)?;
+    let v_src_ptr = v_src.f32_const(OP)?;
+    // SAFETY: both caches and scale strips cover the row, both sources cover
+    // kv_stride f32 elements, and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaStoreKVPairsQ8RowBroadcast(
+                k_q8_ptr,
+                k_scales_ptr,
+                v_q8_ptr,
+                v_scales_ptr,
+                k_src_ptr,
+                v_src_ptr,
+                cache_pos_cuda,
+                kv_stride_cuda,
+                bpr_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Whether the device runs [`attention_prefill_f16`] for this head layout.
+pub fn attention_prefill_f16_supported(
+    _cuda: &Cuda,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+) -> Result<bool, CudaError> {
+    let head_dim_cuda = dim(
+        "mantleCudaAttentionPrefillF16Supported",
+        "head_dim",
+        head_dim,
+    )?;
+    let n_head_cuda = dim("mantleCudaAttentionPrefillF16Supported", "n_head", n_head)?;
+    let kv_heads_cuda = dim(
+        "mantleCudaAttentionPrefillF16Supported",
+        "kv_heads",
+        kv_heads,
+    )?;
+    // SAFETY: the query only reads static values and the current device's
+    // attributes.
+    Ok(unsafe {
+        ffi::mantleCudaAttentionPrefillF16Supported(head_dim_cuda, n_head_cuda, kv_heads_cuda) != 0
+    })
+}
+
+fn check_attention_shape(
+    operation: &'static str,
+    q: &DeviceBuffer,
+    out: &DeviceBuffer,
+    cache_k: &DeviceBuffer,
+    cache_v: &DeviceBuffer,
+    n_rows: usize,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+) -> Result<(), CudaError> {
+    let q_elems = n_rows
+        .checked_mul(n_head)
+        .and_then(|value| value.checked_mul(head_dim))
+        .ok_or_else(|| CudaError::invalid(operation, "query shape overflows"))?;
+    let cache_elems = cache_len
+        .checked_mul(kv_stride)
+        .ok_or_else(|| CudaError::invalid(operation, "cache_len * kv_stride overflows"))?;
+    require_f32(operation, q, q_elems, "q")?;
+    require_f32(operation, out, q_elems, "out")?;
+    require_f16(operation, cache_k, cache_elems, "cache_k")?;
+    require_f16(operation, cache_v, cache_elems, "cache_v")?;
+    if kv_stride < kv_heads * head_dim {
+        return Err(CudaError::invalid(
+            operation,
+            "kv_stride must cover kv_heads * head_dim",
+        ));
+    }
+    Ok(())
+}
+
+/// `prefillAttentionOK`'s ring half: refuse a chunk the ring cannot hold.
+fn check_prefill_ring(
+    operation: &'static str,
+    n: usize,
+    start_pos: usize,
+    cache_len: usize,
+    window: usize,
+) -> Result<(), CudaError> {
+    let no_wrap = start_pos.saturating_add(n) <= cache_len;
+    let window_ring = window > 0 && window <= cache_len;
+    if no_wrap || window_ring {
+        return Ok(());
+    }
+    Err(CudaError::invalid(
+        operation,
+        format!(
+            "chunk [{start_pos}, {}) does not fit cache_len {cache_len} and has no \
+             sliding window inside it; store the chunk row by row instead",
+            start_pos.saturating_add(n)
+        ),
+    ))
+}
+
+/// Prefill attention over an f16 KV cache.
+///
+/// `k_new`/`v_new` are the chunk's own `[n, kv_stride]` rows, or `None` for
+/// shared-KV layers that read every position from the cache.
+///
+/// # Ordering
+///
+/// This launch reads positions below `start_pos` from the cache at slot
+/// `t % cache_len` and the chunk's own positions from `k_new`/`v_new`; the
+/// caller stores the chunk into the cache **after** it. That order is what lets
+/// a chunk longer than a sliding-window ring run without per-row interleaving,
+/// and it is why [`crate::attn::store_kv_f16_rows`] must not run first on the
+/// same stream.
+///
+/// # Ring constraint
+///
+/// The launch is refused unless one of these holds, matching the reference
+/// host's `prefillAttentionOK`:
+///
+/// * `start_pos + n <= cache_len`, so the chunk and every position it reads are
+///   resident in their own slots; or
+/// * `window > 0 && window <= cache_len`, a sliding window whose ring covers it.
+///
+/// Without one of them the chunk covers more positions than the ring can hold,
+/// and the rows would read slots the sequential path had already overwritten.
+/// A caller whose store ring is shorter than `cache_len` must also keep
+/// `cache_len <= modulo_len`, as the reference host does.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_prefill_f16(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    k_new: Option<&DeviceBuffer>,
+    v_new: Option<&DeviceBuffer>,
+    cache_k: &DeviceBuffer,
+    cache_v: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    n: usize,
+    start_pos: usize,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+    scale: f32,
+    softcap: f32,
+    window: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaAttentionPrefillF16";
+    if k_new.is_some() != v_new.is_some() {
+        return Err(CudaError::invalid(
+            OP,
+            "k_new and v_new must both be present or both be absent",
+        ));
+    }
+    check_attention_shape(
+        OP, q, out, cache_k, cache_v, n, kv_stride, head_dim, n_head, kv_heads, cache_len,
+    )?;
+    if let (Some(k_new), Some(v_new)) = (k_new, v_new) {
+        let row_elems = n
+            .checked_mul(kv_stride)
+            .ok_or_else(|| CudaError::invalid(OP, "n * kv_stride overflows"))?;
+        require_f32(OP, k_new, row_elems, "k_new")?;
+        require_f32(OP, v_new, row_elems, "v_new")?;
+    }
+    if !attention_prefill_f16_supported(cuda, head_dim, n_head, kv_heads)? {
+        return Err(CudaError::invalid(
+            OP,
+            "head layout is not supported by the prefill kernel on this device",
+        ));
+    }
+    check_prefill_ring(OP, n, start_pos, cache_len, window)?;
+    let n_cuda = dim(OP, "n", n)?;
+    let start_cuda = crate::count(OP, "start_pos", start_pos)?;
+    let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
+    let head_dim_cuda = dim(OP, "head_dim", head_dim)?;
+    let n_head_cuda = dim(OP, "n_head", n_head)?;
+    let kv_heads_cuda = dim(OP, "kv_heads", kv_heads)?;
+    let cache_len_cuda = dim(OP, "cache_len", cache_len)?;
+    let window_cuda = crate::count(OP, "window", window)?;
+    let q_ptr = q.f32_const(OP)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    let cache_k_ptr = cache_k.u16_const(OP)?;
+    let cache_v_ptr = cache_v.u16_const(OP)?;
+    let k_ptr = match k_new {
+        Some(buffer) => buffer.f32_const(OP)?,
+        None => std::ptr::null(),
+    };
+    let v_ptr = match v_new {
+        Some(buffer) => buffer.f32_const(OP)?,
+        None => std::ptr::null(),
+    };
+    // SAFETY: query/output/caches cover their checked shapes, k_new/v_new are
+    // both null or both cover n*kv_stride f32 elements, and the stream is
+    // live.
+    check(
+        unsafe {
+            ffi::mantleCudaAttentionPrefillF16(
+                q_ptr,
+                k_ptr,
+                v_ptr,
+                cache_k_ptr,
+                cache_v_ptr,
+                out_ptr,
+                n_cuda,
+                start_cuda,
+                kv_stride_cuda,
+                head_dim_cuda,
+                n_head_cuda,
+                kv_heads_cuda,
+                cache_len_cuda,
+                scale,
+                softcap,
+                window_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+struct CacheSides<'a> {
+    cache_k_f16: Option<&'a DeviceBuffer>,
+    cache_v_f16: Option<&'a DeviceBuffer>,
+    cache_k_q8: Option<&'a DeviceBuffer>,
+    cache_v_q8: Option<&'a DeviceBuffer>,
+    cache_k_scales: Option<&'a DeviceBuffer>,
+    cache_v_scales: Option<&'a DeviceBuffer>,
+    use_q8_k: bool,
+    use_q8_v: bool,
+}
+
+fn check_mixed_sides(
+    operation: &'static str,
+    sides: &CacheSides<'_>,
+    cache_len: usize,
+    kv_stride: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    let cache_elems = cache_len
+        .checked_mul(kv_stride)
+        .ok_or_else(|| CudaError::invalid(operation, "cache_len * kv_stride overflows"))?;
+    let scale_elems = cache_len
+        .checked_mul(blocks_per_row)
+        .ok_or_else(|| CudaError::invalid(operation, "cache_len * blocks_per_row overflows"))?;
+    for (use_q8, q8, f16, scales, side) in [
+        (
+            sides.use_q8_k,
+            sides.cache_k_q8,
+            sides.cache_k_f16,
+            sides.cache_k_scales,
+            "K",
+        ),
+        (
+            sides.use_q8_v,
+            sides.cache_v_q8,
+            sides.cache_v_f16,
+            sides.cache_v_scales,
+            "V",
+        ),
+    ] {
+        if use_q8 {
+            let q8 = q8.ok_or_else(|| {
+                CudaError::invalid(operation, format!("cache_{side}_q8 is required"))
+            })?;
+            let scales = scales.ok_or_else(|| {
+                CudaError::invalid(operation, format!("cache_{side}_scales is required"))
+            })?;
+            require_i8(operation, q8, cache_elems, "q8 cache")?;
+            require_f32(operation, scales, scale_elems, "q8 scales")?;
+        } else {
+            let f16 = f16.ok_or_else(|| {
+                CudaError::invalid(operation, format!("cache_{side}_f16 is required"))
+            })?;
+            require_f16(operation, f16, cache_elems, "f16 cache")?;
+        }
+    }
+    Ok(())
+}
+
+fn mixed_ptrs(
+    operation: &'static str,
+    sides: &CacheSides<'_>,
+) -> Result<
+    (
+        *const u16,
+        *const u16,
+        *const i8,
+        *const i8,
+        *const f32,
+        *const f32,
+    ),
+    CudaError,
+> {
+    let f16_ptr = |buffer: Option<&DeviceBuffer>| -> Result<*const u16, CudaError> {
+        buffer.map_or(Ok(std::ptr::null()), |value| value.u16_const(operation))
+    };
+    let i8_ptr = |buffer: Option<&DeviceBuffer>| -> Result<*const i8, CudaError> {
+        buffer.map_or(Ok(std::ptr::null()), |value| value.i8_const(operation))
+    };
+    let f32_ptr = |buffer: Option<&DeviceBuffer>| -> Result<*const f32, CudaError> {
+        buffer.map_or(Ok(std::ptr::null()), |value| value.f32_const(operation))
+    };
+    Ok((
+        f16_ptr(sides.cache_k_f16)?,
+        f16_ptr(sides.cache_v_f16)?,
+        i8_ptr(sides.cache_k_q8)?,
+        i8_ptr(sides.cache_v_q8)?,
+        f32_ptr(sides.cache_k_scales)?,
+        f32_ptr(sides.cache_v_scales)?,
+    ))
+}
+
+/// Decode attention for one query row over an f16 cache.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_inner_f16_cache(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    cache_k: &DeviceBuffer,
+    cache_v: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    pos: usize,
+    start: usize,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+    scale: f32,
+    softcap: f32,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaAttentionInnerF16CacheF32";
+    check_attention_shape(
+        OP, q, out, cache_k, cache_v, 1, kv_stride, head_dim, n_head, kv_heads, cache_len,
+    )?;
+    if start > pos {
+        return Err(CudaError::invalid(OP, "start must not exceed pos"));
+    }
+    let pos_cuda = crate::count(OP, "pos", pos)?;
+    let start_cuda = crate::count(OP, "start", start)?;
+    let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
+    let head_dim_cuda = dim(OP, "head_dim", head_dim)?;
+    let n_head_cuda = dim(OP, "n_head", n_head)?;
+    let kv_heads_cuda = dim(OP, "kv_heads", kv_heads)?;
+    let cache_len_cuda = dim(OP, "cache_len", cache_len)?;
+    let q_ptr = q.f32_const(OP)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    let cache_k_ptr = cache_k.u16_const(OP)?;
+    let cache_v_ptr = cache_v.u16_const(OP)?;
+    // SAFETY: q/out cover n_head*head_dim f32 elements, caches cover
+    // cache_len*kv_stride f16 elements, and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaAttentionInnerF16CacheF32(
+                q_ptr,
+                cache_k_ptr,
+                cache_v_ptr,
+                out_ptr,
+                pos_cuda,
+                start_cuda,
+                kv_stride_cuda,
+                head_dim_cuda,
+                n_head_cuda,
+                kv_heads_cuda,
+                cache_len_cuda,
+                scale,
+                softcap,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Decode attention for one query row over mixed f16/Q8 caches.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_inner_mixed_cache(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    cache_k_f16: Option<&DeviceBuffer>,
+    cache_v_f16: Option<&DeviceBuffer>,
+    cache_k_q8: Option<&DeviceBuffer>,
+    cache_v_q8: Option<&DeviceBuffer>,
+    cache_k_scales: Option<&DeviceBuffer>,
+    cache_v_scales: Option<&DeviceBuffer>,
+    use_q8_k: bool,
+    use_q8_v: bool,
+    pos: usize,
+    start: usize,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+    blocks_per_row: usize,
+    scale: f32,
+    softcap: f32,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaAttentionInnerMixedCacheF32";
+    let q_elems = n_head * head_dim;
+    require_f32(OP, q, q_elems, "q")?;
+    require_f32(OP, out, q_elems, "out")?;
+    if kv_stride < kv_heads * head_dim {
+        return Err(CudaError::invalid(
+            OP,
+            "kv_stride must cover kv_heads * head_dim",
+        ));
+    }
+    if start > pos {
+        return Err(CudaError::invalid(OP, "start must not exceed pos"));
+    }
+    let sides = CacheSides {
+        cache_k_f16,
+        cache_v_f16,
+        cache_k_q8,
+        cache_v_q8,
+        cache_k_scales,
+        cache_v_scales,
+        use_q8_k,
+        use_q8_v,
+    };
+    check_mixed_sides(OP, &sides, cache_len, kv_stride, blocks_per_row)?;
+    let (kf16, vf16, kq8, vq8, ksc, vsc) = mixed_ptrs(OP, &sides)?;
+    let pos_cuda = crate::count(OP, "pos", pos)?;
+    let start_cuda = crate::count(OP, "start", start)?;
+    let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
+    let head_dim_cuda = dim(OP, "head_dim", head_dim)?;
+    let n_head_cuda = dim(OP, "n_head", n_head)?;
+    let kv_heads_cuda = dim(OP, "kv_heads", kv_heads)?;
+    let cache_len_cuda = dim(OP, "cache_len", cache_len)?;
+    let q_ptr = q.f32_const(OP)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    // SAFETY: q/out cover their f32 shapes, each cache side is present and
+    // sized for its selected layout, and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaAttentionInnerMixedCacheF32(
+                q_ptr,
+                kf16,
+                vf16,
+                kq8,
+                vq8,
+                ksc,
+                vsc,
+                out_ptr,
+                i32::from(use_q8_k),
+                i32::from(use_q8_v),
+                pos_cuda,
+                start_cuda,
+                kv_stride_cuda,
+                head_dim_cuda,
+                n_head_cuda,
+                kv_heads_cuda,
+                cache_len_cuda,
+                scale,
+                softcap,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Batched decode attention over an f16 cache, one block per (row, head).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_inner_f16_cache_batch(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    cache_k: &DeviceBuffer,
+    cache_v: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    n_tokens: usize,
+    start_pos: usize,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+    scale: f32,
+    softcap: f32,
+    window: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaAttentionInnerF16CacheF32Batch";
+    check_attention_shape(
+        OP, q, out, cache_k, cache_v, n_tokens, kv_stride, head_dim, n_head, kv_heads, cache_len,
+    )?;
+    let n_tokens_cuda = dim(OP, "n_tokens", n_tokens)?;
+    let start_cuda = crate::count(OP, "start_pos", start_pos)?;
+    let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
+    let head_dim_cuda = dim(OP, "head_dim", head_dim)?;
+    let n_head_cuda = dim(OP, "n_head", n_head)?;
+    let kv_heads_cuda = dim(OP, "kv_heads", kv_heads)?;
+    let cache_len_cuda = dim(OP, "cache_len", cache_len)?;
+    let window_cuda = crate::count(OP, "window", window)?;
+    let q_ptr = q.f32_const(OP)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    let cache_k_ptr = cache_k.u16_const(OP)?;
+    let cache_v_ptr = cache_v.u16_const(OP)?;
+    // SAFETY: q/out cover n_tokens*n_head*head_dim f32 elements, caches cover
+    // cache_len*kv_stride f16 elements, and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaAttentionInnerF16CacheF32Batch(
+                q_ptr,
+                cache_k_ptr,
+                cache_v_ptr,
+                out_ptr,
+                n_tokens_cuda,
+                start_cuda,
+                kv_stride_cuda,
+                head_dim_cuda,
+                n_head_cuda,
+                kv_heads_cuda,
+                cache_len_cuda,
+                scale,
+                softcap,
+                window_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Batched decode attention over mixed f16/Q8 caches.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_inner_mixed_cache_batch(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    cache_k_f16: Option<&DeviceBuffer>,
+    cache_v_f16: Option<&DeviceBuffer>,
+    cache_k_q8: Option<&DeviceBuffer>,
+    cache_v_q8: Option<&DeviceBuffer>,
+    cache_k_scales: Option<&DeviceBuffer>,
+    cache_v_scales: Option<&DeviceBuffer>,
+    use_q8_k: bool,
+    use_q8_v: bool,
+    n_tokens: usize,
+    start_pos: usize,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+    blocks_per_row: usize,
+    scale: f32,
+    softcap: f32,
+    window: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaAttentionInnerMixedCacheF32Batch";
+    let q_elems = n_tokens
+        .checked_mul(n_head)
+        .and_then(|value| value.checked_mul(head_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "query shape overflows"))?;
+    require_f32(OP, q, q_elems, "q")?;
+    require_f32(OP, out, q_elems, "out")?;
+    if kv_stride < kv_heads * head_dim {
+        return Err(CudaError::invalid(
+            OP,
+            "kv_stride must cover kv_heads * head_dim",
+        ));
+    }
+    let sides = CacheSides {
+        cache_k_f16,
+        cache_v_f16,
+        cache_k_q8,
+        cache_v_q8,
+        cache_k_scales,
+        cache_v_scales,
+        use_q8_k,
+        use_q8_v,
+    };
+    check_mixed_sides(OP, &sides, cache_len, kv_stride, blocks_per_row)?;
+    let (kf16, vf16, kq8, vq8, ksc, vsc) = mixed_ptrs(OP, &sides)?;
+    let n_tokens_cuda = dim(OP, "n_tokens", n_tokens)?;
+    let start_cuda = crate::count(OP, "start_pos", start_pos)?;
+    let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
+    let head_dim_cuda = dim(OP, "head_dim", head_dim)?;
+    let n_head_cuda = dim(OP, "n_head", n_head)?;
+    let kv_heads_cuda = dim(OP, "kv_heads", kv_heads)?;
+    let cache_len_cuda = dim(OP, "cache_len", cache_len)?;
+    let window_cuda = crate::count(OP, "window", window)?;
+    let q_ptr = q.f32_const(OP)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    // SAFETY: q/out cover their f32 shapes, each cache side is present and
+    // sized for its selected layout, and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaAttentionInnerMixedCacheF32Batch(
+                q_ptr,
+                kf16,
+                vf16,
+                kq8,
+                vq8,
+                ksc,
+                vsc,
+                out_ptr,
+                i32::from(use_q8_k),
+                i32::from(use_q8_v),
+                n_tokens_cuda,
+                start_cuda,
+                kv_stride_cuda,
+                head_dim_cuda,
+                n_head_cuda,
+                kv_heads_cuda,
+                cache_len_cuda,
+                scale,
+                softcap,
+                window_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}

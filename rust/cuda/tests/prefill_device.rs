@@ -1,0 +1,422 @@
+//! Milestone 4 parity gate: batched prefill on the device model.
+//!
+//! The Go CUDA fixture (`tools/cuda-prefill-fixtures`) runs the reference's
+//! batched prefill (`GraphRuntime.PrefillTokens`) on four containers and records,
+//! per case, the logits after the whole prompt and sixteen greedy tokens that
+//! continue from it:
+//!
+//! - `multi`: a 100-token prompt in one call;
+//! - `split`: the same prompt in two calls, so the second batch starts at a
+//!   non-zero position and reads the first one's KV from the cache;
+//! - `ring` (LFM3 only): 328 tokens, past the 256-slot sliding-window ring of
+//!   the sliding layers, so the tiled kernel stores only the last 256 rows;
+//! - `single`: one token, which the reference's gate refuses.
+//!
+//! The test asserts raw-bit equality of the logits (and of the logits after the
+//! first call of a split case), 16/16 greedy tokens, and that the batched or
+//! fallback path matches the one the reference took. Every model runs with
+//! `Int8Decode::Exact`. Prompt tokens per second are printed for both sides.
+//!
+//! Without a CUDA device, a container or the fixtures the test prints why it
+//! skipped.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
+
+use mantle_cuda::{Cuda, DeviceError, DeviceModel, DeviceOptions, Int8Decode};
+
+const MODEL_DIR: &str = "/work/models/mcf";
+const GREEDY: usize = 16;
+
+fn fixture_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join("prefill_device")
+}
+
+fn device_or_skip() -> Option<Cuda> {
+    match Cuda::new() {
+        Ok(cuda) => Some(cuda),
+        Err(error) if error.is_unavailable() => {
+            eprintln!("skipping prefill device parity: {error}");
+            None
+        }
+        Err(error) => panic!("CUDA device exists but initialization failed: {error}"),
+    }
+}
+
+fn read_f32(path: &Path) -> Vec<f32> {
+    let bytes = fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect()
+}
+
+fn read_i32(path: &Path) -> Vec<i32> {
+    let bytes = fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| i32::from_le_bytes(*chunk))
+        .collect()
+}
+
+fn read_meta(path: &Path) -> HashMap<String, String> {
+    let text =
+        fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect()
+}
+
+fn parse_list<T: std::str::FromStr>(text: &str) -> Vec<T>
+where
+    T::Err: std::fmt::Debug,
+{
+    text.split(',')
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse().expect("list element"))
+        .collect()
+}
+
+fn argmax(values: &[f32]) -> usize {
+    let mut best = 0;
+    for index in 1..values.len() {
+        if values[index] > values[best] {
+            best = index;
+        }
+    }
+    best
+}
+
+fn bit_mismatches(a: &[f32], b: &[f32]) -> (usize, Option<usize>) {
+    assert_eq!(a.len(), b.len(), "compared vectors differ in length");
+    let mut count = 0;
+    let mut first = None;
+    for (index, (x, y)) in a.iter().zip(b).enumerate() {
+        if x.to_bits() != y.to_bits() {
+            count += 1;
+            first.get_or_insert(index);
+        }
+    }
+    (count, first)
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
+}
+
+/// The containers do not fit together on a 4 GB card.
+static GPU_LOCK: Mutex<()> = Mutex::new(());
+
+struct Case {
+    name: String,
+    dir: PathBuf,
+    meta: HashMap<String, String>,
+}
+
+/// Cases recorded for one container, in name order.
+fn cases_for(model_file: &str) -> Vec<Case> {
+    let Ok(tags) = fs::read_dir(fixture_root()) else {
+        return Vec::new();
+    };
+    let mut cases = Vec::new();
+    for tag in tags.flatten() {
+        let Ok(entries) = fs::read_dir(tag.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let meta_path = entry.path().join("meta.txt");
+            if !meta_path.exists() {
+                continue;
+            }
+            let meta = read_meta(&meta_path);
+            if meta.get("model").map(String::as_str) == Some(model_file) {
+                cases.push(Case {
+                    name: entry.file_name().to_string_lossy().into_owned(),
+                    dir: entry.path(),
+                    meta,
+                });
+            }
+        }
+    }
+    cases.sort_by(|a, b| a.name.cmp(&b.name));
+    cases
+}
+
+fn model_path(model_file: &str) -> PathBuf {
+    let dir = std::env::var("MANTLE_MODEL_DIR").unwrap_or_else(|_| MODEL_DIR.to_string());
+    Path::new(&dir).join(model_file)
+}
+
+/// Loads `model_file` with the fixtures' context and exact int8 decode.
+/// `None` when something needed is absent, after saying why.
+fn load(model_file: &str, cases: &[Case]) -> Option<DeviceModel> {
+    if cases.is_empty() {
+        eprintln!(
+            "skipping {model_file}: no fixtures under {}",
+            fixture_root().display()
+        );
+        return None;
+    }
+    let path = model_path(model_file);
+    if !path.exists() {
+        eprintln!("skipping {model_file}: {} does not exist", path.display());
+        return None;
+    }
+    let cuda = device_or_skip()?;
+    let context: usize = cases[0].meta["context"].parse().expect("context");
+    let options = DeviceOptions {
+        max_context: context,
+        vram_budget: None,
+        int8_decode: Int8Decode::Exact,
+    };
+    match DeviceModel::load(cuda, &path, &options) {
+        Ok(model) => Some(model),
+        Err(DeviceError::InsufficientVram { needed, free }) => {
+            eprintln!(
+                "{model_file}: DEFERRED, needs {} MiB and {} MiB are free (no silent degradation)",
+                needed / 1048576,
+                free / 1048576,
+            );
+            None
+        }
+        Err(other) => panic!("load {model_file}: {other}"),
+    }
+}
+
+struct Run {
+    logits: Vec<f32>,
+    first_call_logits: Vec<f32>,
+    seconds: f64,
+}
+
+/// Feeds the prompt through `prefill` in the recorded calls.
+fn run_prefill(model: &mut DeviceModel, prompt: &[u32], call_lens: &[usize]) -> Run {
+    assert_eq!(call_lens.iter().sum::<usize>(), prompt.len());
+    let start = Instant::now();
+    let mut logits = Vec::new();
+    let mut first_call_logits = Vec::new();
+    let mut offset = 0;
+    for (call, &len) in call_lens.iter().enumerate() {
+        logits = model
+            .prefill(&prompt[offset..offset + len])
+            .unwrap_or_else(|error| panic!("prefill call {call}: {error}"));
+        if call == 0 {
+            first_call_logits = logits.clone();
+        }
+        offset += len;
+    }
+    Run {
+        logits,
+        first_call_logits,
+        seconds: start.elapsed().as_secs_f64(),
+    }
+}
+
+fn check_case(model: &mut DeviceModel, case: &Case) -> usize {
+    let meta = &case.meta;
+    assert_eq!(meta.get("backend").map(String::as_str), Some("cuda"));
+    let prompt: Vec<u32> = parse_list(&meta["prompt_tokens"]);
+    let call_lens: Vec<usize> = parse_list(&meta["call_lens"]);
+    let expected_logits = read_f32(&case.dir.join("logits.f32"));
+    let expected_greedy = read_i32(&case.dir.join("greedy.i32"));
+    assert_eq!(expected_greedy.len(), GREEDY);
+    assert_eq!(model.vocab_size(), expected_logits.len());
+    let go_batched = match meta["go_path"].as_str() {
+        "batched" => true,
+        "token-by-token" => false,
+        other => panic!("{}: unknown go_path {other}", case.name),
+    };
+    let label = format!("{}/{}", meta["model"], case.name);
+
+    // Warm-up, then a reset, so the timed run does not pay first-use costs
+    // (the fixture's Go figures are taken the same way).
+    model.reset().expect("reset");
+    let cold = run_prefill(model, &prompt, &call_lens);
+    model.reset().expect("reset");
+    let warm = run_prefill(model, &prompt, &call_lens);
+    let repeat = bit_mismatches(&cold.logits, &warm.logits);
+    assert_eq!(
+        repeat.0, 0,
+        "{label}: prefill after a reset is not repeatable"
+    );
+    let stats = model.last_prefill().clone();
+    eprintln!(
+        "{label}: rust path {} ({} batch(es), reason {:?}); go path {}",
+        if stats.batched {
+            "batched"
+        } else {
+            "token-by-token"
+        },
+        stats.chunks,
+        stats.fallback_reason,
+        meta["go_path"],
+    );
+    let total = prompt.len() as f64;
+    let go_cold: f64 = meta["cold_prefill_tps"].parse().expect("cold tps");
+    let go_warm: f64 = meta["warm_prefill_tps"].parse().expect("warm tps");
+    eprintln!(
+        "{label}: prompt tok/s rust {:.1} warm ({:.1} cold), go {:.1} warm ({:.1} cold)",
+        total / warm.seconds,
+        total / cold.seconds,
+        go_warm,
+        go_cold,
+    );
+    assert_eq!(
+        stats.batched, go_batched,
+        "{label}: batched/fallback decision differs from the reference ({:?})",
+        stats.fallback_reason
+    );
+    if !stats.batched {
+        assert!(
+            stats.fallback_reason.is_some(),
+            "{label}: a fallback must say why"
+        );
+    }
+
+    let mut failures = 0;
+    let logits = bit_mismatches(&warm.logits, &expected_logits);
+    eprintln!(
+        "{label}: prompt logits {} bit mismatches (first {:?}), max |diff| {:.6e}, argmax {} vs {}",
+        logits.0,
+        logits.1,
+        max_abs_diff(&warm.logits, &expected_logits),
+        argmax(&warm.logits),
+        argmax(&expected_logits),
+    );
+    if logits.0 != 0 {
+        failures += 1;
+    }
+    let first_path = case.dir.join("logits_first.f32");
+    if first_path.exists() {
+        let first = bit_mismatches(&warm.first_call_logits, &read_f32(&first_path));
+        eprintln!("{label}: first-call logits {} bit mismatches", first.0);
+        if first.0 != 0 {
+            failures += 1;
+        }
+    }
+
+    let mut current = warm.logits;
+    let mut matched = 0;
+    for expected in &expected_greedy {
+        let token = argmax(&current);
+        if token as i32 == *expected {
+            matched += 1;
+        }
+        current = model
+            .forward_token(token as u32)
+            .unwrap_or_else(|error| panic!("{label}: greedy token {token}: {error}"));
+    }
+    eprintln!("{label}: greedy {matched}/{GREEDY}");
+    if matched != GREEDY {
+        failures += 1;
+    }
+    failures
+}
+
+fn run_model(model_file: &str) {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let cases = cases_for(model_file);
+    let Some(mut model) = load(model_file, &cases) else {
+        return;
+    };
+    let mut failures = 0;
+    for case in &cases {
+        failures += check_case(&mut model, case);
+    }
+    assert_eq!(
+        failures, 0,
+        "{model_file}: {failures} case failure(s), see above"
+    );
+}
+
+#[test]
+fn qwen3_bf16_prefill_matches_go_cuda() {
+    run_model("Qwen3-0.6B.mcf");
+}
+
+#[test]
+fn qwen3_k4_prefill_matches_go_cuda() {
+    run_model("Qwen3-0.6B.k4.mcf");
+}
+
+#[test]
+fn lfm3_q8_prefill_matches_go_cuda() {
+    run_model("LFM3-1.7B.q8.mcf");
+}
+
+#[test]
+fn lfm3_k4_prefill_matches_go_cuda() {
+    run_model("LFM3-1.7B.k4.mcf");
+}
+
+/// The per-row attention fallbacks (`BatchRows` and `PerRow`) are the
+/// reference's answer when the tiled kernel is unavailable. No fixture covers
+/// them, so they are held to the tiled result: the same greedy tokens and
+/// logits within the f32 reassociation the two kernels differ by.
+#[test]
+fn untiled_attention_fallbacks_agree_with_tiled() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let model_file = "LFM3-1.7B.q8.mcf";
+    let cases = cases_for(model_file);
+    let Some(mut model) = load(model_file, &cases) else {
+        return;
+    };
+    let Some(ring) = cases.iter().find(|case| case.name == "ring") else {
+        eprintln!("skipping untiled fallback check: no ring fixture");
+        return;
+    };
+    let prompt: Vec<u32> = parse_list(&ring.meta["prompt_tokens"]);
+    let tiled = {
+        model.reset().expect("reset");
+        model.prefill(&prompt).expect("tiled prefill")
+    };
+    model.force_untiled_prefill_attention(true);
+    model.reset().expect("reset");
+    let untiled = model.prefill(&prompt).expect("untiled prefill");
+    model.force_untiled_prefill_attention(false);
+    let (count, _) = bit_mismatches(&tiled, &untiled);
+    let diff = max_abs_diff(&tiled, &untiled);
+    eprintln!(
+        "ring prompt, tiled vs per-row fallbacks: {count} bit mismatches, max |diff| {diff:.6e}, \
+         argmax {} vs {}",
+        argmax(&tiled),
+        argmax(&untiled)
+    );
+    assert_eq!(argmax(&tiled), argmax(&untiled));
+    assert!(diff < 1e-2, "fallback attention drifted by {diff}");
+}
+
+#[test]
+fn prefill_rejects_what_it_cannot_run_without_touching_state() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let model_file = "Qwen3-0.6B.mcf";
+    let cases = cases_for(model_file);
+    let Some(mut model) = load(model_file, &cases) else {
+        return;
+    };
+    assert!(model.prefill(&[]).is_err(), "an empty prompt is an error");
+    let too_long = vec![1u32; model.max_context() + 1];
+    match model.prefill(&too_long) {
+        Err(DeviceError::ContextExceeded { .. }) => {}
+        other => panic!("expected ContextExceeded, got {:?}", other.map(|v| v.len())),
+    }
+    let vocab = u32::try_from(model.vocab_size()).expect("vocab fits u32");
+    match model.prefill(&[1, vocab]) {
+        Err(DeviceError::TokenOutOfRange { token, .. }) => assert_eq!(token, vocab),
+        other => panic!("expected TokenOutOfRange, got {:?}", other.map(|v| v.len())),
+    }
+    assert_eq!(model.position(), 0, "a rejected prefill must not advance");
+}

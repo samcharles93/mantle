@@ -1,0 +1,23 @@
+[package]
+name = "mantle-cuda"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+name = "mantle_cuda"
+
+[dependencies]
+# The device decode path loads weights through the engine loader so residency
+# is decided from the same `Instance` the CPU forward sees.
+mantle-engine = { path = "../engine" }
+mantle-gemm = { path = "../gemm" }
+mcf = { path = "../mcf" }
+
+# Standalone crate. The parent `rust/` manifest is a workspace whose member list
+# this crate may not edit, so Cargo's documented opt-out is required here.
+
+[[bench]]
+name = "kernels"
+harness = false

@@ -1,0 +1,271 @@
+//! Compiles the preserved CUDA C kernels with `nvcc` into a static archive and
+//! links the CUDA runtime.
+//!
+//! The flags mirror `/work/apps/mantle-go/scripts/build_cuda.sh`: `-O3 -lineinfo`,
+//! a single `sm_<cap>` gencode for the installed GPU (plus PTX when the toolkit
+//! cannot emit native SASS for it), and the same host-GCC fallback because nvcc
+//! rejects a `g++` newer than the maximum in `crt/host_config.h`.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The kernel set from `build_cuda.sh`. All sources are copied into `kernels/`,
+/// so the Rust tree owns and builds them without reading the Go tree.
+const KERNELS: &[&str] = &[
+    "softmax",
+    "fused_rmsnorm_matvec",
+    "rmsnorm",
+    "add_vectors",
+    "shortconv",
+    "round_bf16",
+    "scale_round_bf16",
+    "attn_fused",
+    "mamba_depthwise_conv",
+    "mamba_activation",
+    "mamba_ssm_scan",
+    "mamba_dt",
+    "rmsnorm_gated",
+    "deltanet_l2norm",
+    "deltanet_recurrent",
+    "moe_router",
+    "moe_accumulate",
+    "quant_batch",
+    "quant_decode",
+    "attn_prefill",
+    "vision",
+];
+
+fn main() {
+    println!("cargo:rerun-if-changed=kernels");
+    for kernel in KERNELS {
+        println!("cargo:rerun-if-changed=kernels/{kernel}.cu");
+    }
+    println!("cargo:rerun-if-changed=kernels/softmax.h");
+    println!("cargo:rerun-if-env-changed=MANTLE_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=MANTLE_CUDA_HOST_COMPILER");
+    println!("cargo:rerun-if-env-changed=NVCC");
+
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let kernel_dir = manifest_dir.join("kernels");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+
+    let nvcc = resolve_nvcc();
+    let cuda_lib = cuda_lib_dir(&nvcc);
+    let arch_flags = arch_flags(&nvcc);
+    let host_flags = host_flags(&nvcc);
+
+    let mut objects = Vec::with_capacity(KERNELS.len());
+    for kernel in KERNELS {
+        let source = kernel_dir.join(format!("{kernel}.cu"));
+        let object = out_dir.join(format!("{kernel}.o"));
+        let mut command = Command::new(&nvcc);
+        command
+            .arg("-O3")
+            .arg("-lineinfo")
+            .args(&host_flags)
+            .args(&arch_flags)
+            .arg(format!("-I{}", kernel_dir.display()))
+            .arg("-c")
+            .arg(&source)
+            .arg("-o")
+            .arg(&object);
+        run(&mut command, &format!("nvcc ({kernel}.cu)"));
+        objects.push(object);
+    }
+
+    let archive = out_dir.join("libmantle_cuda_kernels.a");
+    let mut ar = Command::new("ar");
+    ar.arg("rcs").arg(&archive).args(&objects);
+    run(&mut ar, "ar (kernel archive)");
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=mantle_cuda_kernels");
+    println!("cargo:rustc-link-search=native={}", cuda_lib.display());
+    println!("cargo:rustc-link-lib=dylib=cudart");
+    // The dense decode path uses `cublasGemmEx` for every projection, matching
+    // the Go reference host layer (the `.cu` kernels deliberately contain no
+    // dense matvec).
+    println!("cargo:rustc-link-lib=dylib=cublas");
+    // The nvcc host objects carry C++ runtime references.
+    println!("cargo:rustc-link-lib=dylib=stdc++");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", cuda_lib.display());
+}
+
+fn run(command: &mut Command, what: &str) {
+    let status = command
+        .status()
+        .unwrap_or_else(|error| panic!("failed to run {what}: {error}"));
+    if !status.success() {
+        panic!("{what} failed with {status}");
+    }
+}
+
+fn resolve_nvcc() -> PathBuf {
+    let requested = env::var("NVCC").unwrap_or_else(|_| "nvcc".to_owned());
+    let path = if requested.contains('/') {
+        PathBuf::from(&requested)
+    } else {
+        find_in_path(&requested)
+            .unwrap_or_else(|| panic!("{requested} not found in PATH; install the CUDA toolkit"))
+    };
+    fs::canonicalize(&path).unwrap_or(path)
+}
+
+fn cuda_lib_dir(nvcc: &Path) -> PathBuf {
+    // <cuda>/bin/nvcc -> <cuda>
+    let root = nvcc
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new("/usr/local/cuda"));
+    let candidates = [
+        root.join("lib64"),
+        root.join("targets/x86_64-linux/lib"),
+        PathBuf::from("/usr/local/cuda/lib64"),
+        PathBuf::from("/usr/lib/x86_64-linux-gnu"),
+    ];
+    for candidate in &candidates {
+        if candidate.join("libcudart.so").exists() || candidate.join("libcudart_static.a").exists()
+        {
+            return candidate.clone();
+        }
+    }
+    panic!(
+        "libcudart not found under {} or the standard CUDA directories",
+        root.display()
+    );
+}
+
+fn arch_flags(nvcc: &Path) -> Vec<String> {
+    let detected = env::var("MANTLE_CUDA_ARCH")
+        .ok()
+        .and_then(|value| normalize_cap(&value))
+        .or_else(detected_cap)
+        .unwrap_or(86);
+
+    let supported = supported_caps(nvcc);
+    let target = supported
+        .iter()
+        .copied()
+        .filter(|cap| *cap <= detected)
+        .max()
+        .or_else(|| supported.iter().copied().min())
+        .unwrap_or(detected);
+
+    let mut flags = vec![
+        "-gencode".to_owned(),
+        format!("arch=compute_{target},code=sm_{target}"),
+    ];
+    if target < detected {
+        // nvcc lacks native SASS for the installed GPU; ship PTX for forward JIT.
+        flags.push("-gencode".to_owned());
+        flags.push(format!("arch=compute_{target},code=compute_{target}"));
+    }
+    flags
+}
+
+fn normalize_cap(value: &str) -> Option<u32> {
+    let digits: String = value.chars().filter(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+fn detected_cap() -> Option<u32> {
+    let output = Command::new("nvidia-smi")
+        .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines().next().and_then(normalize_cap)
+}
+
+fn supported_caps(nvcc: &Path) -> Vec<u32> {
+    let Ok(output) = Command::new(nvcc).arg("--help").output() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut caps = Vec::new();
+    for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if let Some(digits) = token.strip_prefix("sm_")
+            && let Ok(cap) = digits.parse::<u32>()
+            && !caps.contains(&cap)
+        {
+            caps.push(cap);
+        }
+    }
+    caps.sort_unstable();
+    caps
+}
+
+fn host_flags(nvcc: &Path) -> Vec<String> {
+    if let Ok(compiler) = env::var("MANTLE_CUDA_HOST_COMPILER") {
+        return vec!["-ccbin".to_owned(), compiler];
+    }
+    let Some(max_gcc) = host_gcc_limit(nvcc) else {
+        return Vec::new();
+    };
+    let Some(default_gcc) = gcc_major("g++") else {
+        return Vec::new();
+    };
+    if default_gcc <= max_gcc {
+        return Vec::new();
+    }
+    for major in (10..=max_gcc).rev() {
+        let candidate = format!("g++-{major}");
+        if find_in_path(&candidate).is_some() {
+            return vec!["-ccbin".to_owned(), candidate];
+        }
+    }
+    panic!(
+        "nvcc supports host GCC <= {max_gcc}, default g++ is {default_gcc}, and no \
+         g++-N fallback (10..={max_gcc}) is installed; set MANTLE_CUDA_HOST_COMPILER"
+    );
+}
+
+fn host_gcc_limit(nvcc: &Path) -> Option<u32> {
+    let root = nvcc.parent().and_then(Path::parent)?;
+    let mut paths = vec![root.join("include/crt/host_config.h")];
+    paths.push(PathBuf::from("/usr/local/cuda/include/crt/host_config.h"));
+    for path in paths {
+        let Ok(text) = fs::read_to_string(path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let Some(rest) = line.split("gcc versions later than").nth(1) else {
+                continue;
+            };
+            let digits: String = rest
+                .trim_start()
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if let Ok(limit) = digits.parse() {
+                return Some(limit);
+            }
+        }
+    }
+    None
+}
+
+fn gcc_major(compiler: &str) -> Option<u32> {
+    let output = Command::new(compiler).arg("-dumpversion").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.trim().split('.').next()?.parse().ok()
+}
+
+fn find_in_path(program: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path)
+        .map(|dir| dir.join(program))
+        .find(|candidate| candidate.is_file())
+}

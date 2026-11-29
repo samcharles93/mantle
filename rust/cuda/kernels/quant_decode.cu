@@ -1,0 +1,270 @@
+#include <cuda_runtime.h>
+#include <cstdint>
+
+// Fast cached-int8 decode matvec (ADR-010).
+//
+// The exact path in softmax.cu keeps one warp per row and one 32-element block
+// per lane-step, so each lane loads a single weight byte per block and folds
+// fmaf(scale * q, x, sum) in float. That is bit-identical to Go CUDA and it is
+// latency-bound: on LFM3-1.7B q8 it reaches about 115 GB/s of a 192 GB/s peak.
+//
+// This kernel trades bit-identity for weight bandwidth, the way llama.cpp's
+// Q8_0 dot does: the activation is quantized to int8 per 32-element block, then
+// the row dot is a __dp4a over four bytes at a time with 16 weight bytes per
+// lane. The integer dots are exact; the float fold is per lane
+// (w_scale * x_scale) * idot reduced across the warp, which is a different
+// summation order from the exact kernel. The exact kernel stays in the tree and
+// is the parity reference; this one is selected explicitly by the host.
+//
+// Layout assumptions, both checked by the host wrappers:
+//   - q holds rows * blocksPerRow * 32 int8, one contiguous 32-byte block per
+//     (row, block); 16-byte aligned.
+//   - scales holds rows * blocksPerRow f32.
+//   - xq holds blocksPerRow * 32 int8, one contiguous 32-byte block per block;
+//     16-byte aligned. xs holds blocksPerRow f32.
+
+#define QD_WARP 32
+#define QD_ROWS_PER_BLOCK 8
+#define QD_BLOCK 32
+// Blocks covered by one warp iteration: 16 blocks * 32B = 512B, and each of the
+// 32 lanes loads one aligned 16-byte half of a block.
+#define QD_BLOCKS_PER_STEP 16
+
+__device__ __forceinline__ float qd_warp_reduce_sum(float value) {
+#pragma unroll
+  for (int offset = QD_WARP / 2; offset > 0; offset >>= 1)
+    value += __shfl_down_sync(0xffffffffu, value, offset);
+  return value;
+}
+
+__device__ __forceinline__ int qd_dot16(const uint4 w, const uint4 x) {
+  // Both operands hold signed int8 lanes; the int overload sign-extends them.
+  int d = __dp4a(static_cast<int>(w.x), static_cast<int>(x.x), 0);
+  d = __dp4a(static_cast<int>(w.y), static_cast<int>(x.y), d);
+  d = __dp4a(static_cast<int>(w.z), static_cast<int>(x.z), d);
+  d = __dp4a(static_cast<int>(w.w), static_cast<int>(x.w), d);
+  return d;
+}
+
+// One row per warp. `lane` covers bytes [lane*16, lane*16+16) of each 512-byte
+// step, which is the second half of block 2*(lane/2) or the first half of it.
+// Both halves of a block share the same block scale, so the per-lane float
+// contribution is (w_scale * x_scale) * idot for whichever half it owns.
+__device__ __forceinline__ float qd_row_dot(const int8_t *__restrict__ q,
+                                            const float *__restrict__ scales,
+                                            const int8_t *__restrict__ xq,
+                                            const float *__restrict__ xs,
+                                            int row_block_base, int full_blocks,
+                                            int blocks_per_row, int cols,
+                                            int lane) {
+  float sum = 0.0f;
+  const int8_t *wrow = q + (size_t)row_block_base * QD_BLOCK;
+  int b = 0;
+  for (; b + QD_BLOCKS_PER_STEP <= full_blocks; b += QD_BLOCKS_PER_STEP) {
+    const uint4 w = *reinterpret_cast<const uint4 *>(wrow + b * QD_BLOCK + lane * 16);
+    const uint4 x = *reinterpret_cast<const uint4 *>(xq + b * QD_BLOCK + lane * 16);
+    const int blk = b + (lane >> 1);
+    const float s = __ldg(scales + row_block_base + blk) * __ldg(xs + blk);
+    sum = fmaf(s, static_cast<float>(qd_dot16(w, x)), sum);
+  }
+  // Whole blocks that did not fill a 16-block step: one 16-byte half per lane
+  // pair, so at most 15 blocks remain and every lane still loads 16 bytes.
+  if (b < full_blocks) {
+    const int remaining = full_blocks - b;
+    const int half = lane & 1;
+    const int blk_in_step = lane >> 1;
+    if (blk_in_step < remaining) {
+      const int blk = b + blk_in_step;
+      const uint4 w = *reinterpret_cast<const uint4 *>(wrow + blk * QD_BLOCK + half * 16);
+      const uint4 x = *reinterpret_cast<const uint4 *>(xq + blk * QD_BLOCK + half * 16);
+      const float s = __ldg(scales + row_block_base + blk) * __ldg(xs + blk);
+      sum = fmaf(s, static_cast<float>(qd_dot16(w, x)), sum);
+    }
+  }
+  if (full_blocks < blocks_per_row) {
+    // Partial final block (cols not a multiple of 32). Kept scalar so the
+    // kernel covers every shape the exact path covers, including the
+    // one-element tail an odd hidden width produces.
+    const int rem = cols - (full_blocks << 5);
+    if (rem > 0 && lane < rem) {
+      const int blk = full_blocks;
+      const int c = (blk << 5) + lane;
+      const float s = __ldg(scales + row_block_base + blk) * __ldg(xs + blk);
+      const int qv = __ldg(wrow + (size_t)blk * QD_BLOCK + lane);
+      const int xv = __ldg(xq + (size_t)blk * QD_BLOCK + lane);
+      sum = fmaf(s * static_cast<float>(qv), static_cast<float>(xv), sum);
+    }
+  }
+  return sum;
+}
+
+__global__ void quant_decode_dp4a_kernel(const int8_t *__restrict__ q,
+                                         const float *__restrict__ scales,
+                                         const int8_t *__restrict__ xq,
+                                         const float *__restrict__ xs,
+                                         float *__restrict__ y, int rows,
+                                         int blocks_per_row, int cols) {
+  const int lane = threadIdx.x & (QD_WARP - 1);
+  const int warp = threadIdx.x / QD_WARP;
+  const int warps_per_block = blockDim.x / QD_WARP;
+  const int row = blockIdx.x * warps_per_block + warp;
+  if (row >= rows)
+    return;
+  const int full_blocks = min(blocks_per_row, cols >> 5);
+  const float sum = qd_row_dot(q, scales, xq, xs, row * blocks_per_row,
+                               full_blocks, blocks_per_row, cols, lane);
+  const float total = qd_warp_reduce_sum(sum);
+  if (lane == 0)
+    y[row] = total;
+}
+
+// Multi-segment launch: up to four cached-int8 matrices that share one
+// quantized activation, dispatched per warp exactly like the exact multi
+// kernel (segments concatenated, warp resolves its global row to a segment).
+#define QD_MAX_SEGS 4
+
+struct QuantDecodeSeg {
+  const int8_t *q;
+  const float *scales;
+  float *y;
+  int rows;
+};
+
+struct QuantDecodeSegArray {
+  QuantDecodeSeg seg[QD_MAX_SEGS];
+  int nSegs;
+  int totalRows;
+};
+
+__global__ void quant_decode_dp4a_multi_kernel(QuantDecodeSegArray sa,
+                                              const int8_t *__restrict__ xq,
+                                              const float *__restrict__ xs,
+                                              int cols, int blocksPerRow) {
+  const QuantDecodeSeg *segs = sa.seg;
+  const int nSegs = sa.nSegs;
+  const int lane = threadIdx.x & (QD_WARP - 1);
+  const int warp = threadIdx.x / QD_WARP;
+  const int warps_per_block = blockDim.x / QD_WARP;
+  const int grow = blockIdx.x * warps_per_block + warp;
+
+  int seg = 0;
+  int lrow = grow;
+  while (seg < nSegs - 1 && lrow >= segs[seg].rows) {
+    lrow -= segs[seg].rows;
+    seg++;
+  }
+  if (grow >= sa.totalRows || lrow >= segs[seg].rows)
+    return;
+
+  const int full_blocks = min(blocksPerRow, cols >> 5);
+  const float sum =
+      qd_row_dot(segs[seg].q, segs[seg].scales, xq, xs, lrow * blocksPerRow,
+                 full_blocks, blocksPerRow, cols, lane);
+  const float total = qd_warp_reduce_sum(sum);
+  if (lane == 0)
+    segs[seg].y[lrow] = total;
+}
+
+// Per-32-block int8 activation quantizer with one f32 scale per block.
+// d = amax / 127; xq = round(x / d) clamped to [-127, 127]. A zero block
+// produces d = 0 and xq = 0, so its contribution is exactly zero.
+__global__ void quant_decode_quantize_x_kernel(const float *__restrict__ x,
+                                               int8_t *__restrict__ xq,
+                                               float *__restrict__ xs, int cols,
+                                               int blocks_per_row) {
+  const int blk = blockIdx.x;
+  if (blk >= blocks_per_row)
+    return;
+  const int base = blk * QD_BLOCK;
+  const int n = min(QD_BLOCK, cols - base);
+  const int lane = threadIdx.x;
+
+  float value = 0.0f;
+  if (lane < n)
+    value = __ldg(x + base + lane);
+  float amax = fabsf(value);
+#pragma unroll
+  for (int offset = QD_WARP / 2; offset > 0; offset >>= 1)
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+  const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+  int quantized = 0;
+  if (d > 0.0f && lane < n) {
+    const float scaled = value * (1.0f / d);
+    quantized = __float2int_rn(scaled);
+    quantized = max(-127, min(127, quantized));
+  }
+  if (lane < n)
+    xq[base + lane] = static_cast<int8_t>(quantized);
+  if (lane == 0)
+    xs[blk] = d;
+}
+
+extern "C" {
+
+// Quantizes `x` [cols] into int8 blocks with one f32 scale per 32 elements.
+int mantleCudaQuantDecodeQuantizeX(const float *x, int8_t *xq, float *xs,
+                                   int cols, int blocksPerRow,
+                                   cudaStream_t stream) {
+  if (!x || !xq || !xs || cols <= 0 || blocksPerRow <= 0)
+    return cudaErrorInvalidValue;
+  if (blocksPerRow * QD_BLOCK < cols)
+    return cudaErrorInvalidValue;
+  quant_decode_quantize_x_kernel<<<blocksPerRow, QD_WARP, 0, stream>>>(
+      x, xq, xs, cols, blocksPerRow);
+  return (int)cudaGetLastError();
+}
+
+int mantleCudaQuantDecodeDp4a(const int8_t *q, const float *scales,
+                              const int8_t *xq, const float *xs, float *y,
+                              int rows, int blocksPerRow, int cols,
+                              cudaStream_t stream) {
+  if (!q || !scales || !xq || !xs || !y || rows <= 0 || blocksPerRow <= 0 ||
+      cols <= 0)
+    return cudaErrorInvalidValue;
+  if (blocksPerRow * QD_BLOCK < cols)
+    return cudaErrorInvalidValue;
+  const int threads = QD_ROWS_PER_BLOCK * QD_WARP;
+  const int grid = (rows + QD_ROWS_PER_BLOCK - 1) / QD_ROWS_PER_BLOCK;
+  quant_decode_dp4a_kernel<<<grid, threads, 0, stream>>>(
+      q, scales, xq, xs, y, rows, blocksPerRow, cols);
+  return (int)cudaGetLastError();
+}
+
+int mantleCudaQuantDecodeDp4aMulti(
+    const int8_t *q0, const float *s0, float *y0, int rows0,
+    const int8_t *q1, const float *s1, float *y1, int rows1,
+    const int8_t *q2, const float *s2, float *y2, int rows2,
+    const int8_t *q3, const float *s3, float *y3, int rows3, int nSegs,
+    const int8_t *xq, const float *xs, int cols, int blocksPerRow,
+    cudaStream_t stream) {
+  if (nSegs < 1 || nSegs > QD_MAX_SEGS || !xq || !xs || cols <= 0 ||
+      blocksPerRow <= 0)
+    return cudaErrorInvalidValue;
+  if (blocksPerRow * QD_BLOCK < cols)
+    return cudaErrorInvalidValue;
+  QuantDecodeSegArray sa;
+  const int8_t *qp[QD_MAX_SEGS] = {q0, q1, q2, q3};
+  const float *sp[QD_MAX_SEGS] = {s0, s1, s2, s3};
+  float *yp[QD_MAX_SEGS] = {y0, y1, y2, y3};
+  const int rp[QD_MAX_SEGS] = {rows0, rows1, rows2, rows3};
+  int total = 0;
+  for (int i = 0; i < QD_MAX_SEGS; i++) {
+    sa.seg[i] = QuantDecodeSeg{nullptr, nullptr, nullptr, 0};
+  }
+  for (int i = 0; i < nSegs; i++) {
+    if (!qp[i] || !sp[i] || !yp[i] || rp[i] <= 0)
+      return cudaErrorInvalidValue;
+    sa.seg[i] = QuantDecodeSeg{qp[i], sp[i], yp[i], rp[i]};
+    total += rp[i];
+  }
+  sa.nSegs = nSegs;
+  sa.totalRows = total;
+  const int threads = QD_ROWS_PER_BLOCK * QD_WARP;
+  const int grid = (total + QD_ROWS_PER_BLOCK - 1) / QD_ROWS_PER_BLOCK;
+  quant_decode_dp4a_multi_kernel<<<grid, threads, 0, stream>>>(sa, xq, xs,
+                                                              cols,
+                                                              blocksPerRow);
+  return (int)cudaGetLastError();
+}
+
+} // extern "C"

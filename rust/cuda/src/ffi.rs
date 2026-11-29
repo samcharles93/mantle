@@ -1,0 +1,945 @@
+//! Minimal bindings over the CUDA runtime and the preserved kernel launches.
+//!
+//! Only the calls this crate needs are declared. The kernel entry points are the
+//! `extern "C"` launch wrappers compiled from `kernels/*.cu` by `build.rs`, which
+//! is why no driver-API loading or module management is required.
+
+use std::ffi::{CStr, c_char, c_void};
+
+pub(crate) type CudaStream = *mut c_void;
+
+pub(crate) const CUDA_SUCCESS: i32 = 0;
+pub(crate) const CUDA_MEMCPY_HOST_TO_DEVICE: i32 = 1;
+pub(crate) const CUDA_MEMCPY_DEVICE_TO_HOST: i32 = 2;
+pub(crate) const CUDA_MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
+
+unsafe extern "C" {
+    pub(crate) fn cudaGetDeviceCount(count: *mut i32) -> i32;
+    pub(crate) fn cudaGetErrorString(code: i32) -> *const c_char;
+    pub(crate) fn cudaStreamCreate(stream: *mut CudaStream) -> i32;
+    pub(crate) fn cudaStreamDestroy(stream: CudaStream) -> i32;
+    pub(crate) fn cudaStreamSynchronize(stream: CudaStream) -> i32;
+    pub(crate) fn cudaMalloc(ptr: *mut *mut c_void, size: usize) -> i32;
+    pub(crate) fn cudaFree(ptr: *mut c_void) -> i32;
+    pub(crate) fn cudaMemcpyAsync(
+        dst: *mut c_void,
+        src: *const c_void,
+        size: usize,
+        kind: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
+
+    // cuBLAS. The Go reference host layer calls `cublasGemmEx` for every dense
+    // projection; the safe wrapper in `blas` preserves that call shape so the
+    // device path sees the same GEMM the reference does.
+    pub(crate) fn cublasCreate_v2(handle: *mut *mut c_void) -> i32;
+    pub(crate) fn cublasDestroy_v2(handle: *mut c_void) -> i32;
+    pub(crate) fn cublasSetStream_v2(handle: *mut c_void, stream: CudaStream) -> i32;
+    pub(crate) fn cublasGemmEx(
+        handle: *mut c_void,
+        transa: i32,
+        transb: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: *const c_void,
+        a: *const c_void,
+        atype: i32,
+        lda: i32,
+        b: *const c_void,
+        btype: i32,
+        ldb: i32,
+        beta: *const c_void,
+        c: *mut c_void,
+        ctype: i32,
+        ldc: i32,
+        compute_type: i32,
+        algo: i32,
+    ) -> i32;
+
+    // Normalisation and elementwise kernels.
+    pub(crate) fn mantleCudaRMSNormF32(
+        out: *mut f32,
+        x: *const f32,
+        weight: *const f32,
+        eps: f32,
+        n: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaRMSNormBatchedF32(
+        out: *mut f32,
+        x: *const f32,
+        weight: *const f32,
+        eps: f32,
+        head_dim: i32,
+        n_heads: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaRMSNormResidualF32(
+        out: *mut f32,
+        x: *const f32,
+        weight: *const f32,
+        eps: f32,
+        n: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaRMSNormBatchedPairF32(
+        out_q: *mut f32,
+        x_q: *const f32,
+        w_q: *const f32,
+        out_k: *mut f32,
+        x_k: *const f32,
+        w_k: *const f32,
+        eps: f32,
+        head_dim: i32,
+        n_heads_q: i32,
+        n_heads_k: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaRMSNormGatedF32(
+        out: *mut f32,
+        y: *const f32,
+        z: *const f32,
+        weight: *const f32,
+        eps: f32,
+        n: i32,
+        norm_before_gate: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaAddVectorsF32(
+        dst: *mut f32,
+        src: *const f32,
+        n: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaScaleAddF32(
+        dst: *mut f32,
+        src: *const f32,
+        scale: f32,
+        n: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaRoundBF16InPlaceF32(data: *mut f32, n: i32, stream: CudaStream) -> i32;
+    pub(crate) fn mantleCudaScaleRoundBF16InPlaceF32(
+        data: *mut f32,
+        scale: f32,
+        n: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaSiluF32InPlace(x: *mut f32, n: i32, stream: CudaStream) -> i32;
+    pub(crate) fn mantleCudaSiluMulF32(
+        gate: *const f32,
+        up: *const f32,
+        out: *mut f32,
+        n: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaGeluMulF32(
+        gate: *const f32,
+        up: *const f32,
+        out: *mut f32,
+        n: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaScaleF32InPlace(
+        x: *mut f32,
+        n: i32,
+        scale: f32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaAttnGateScaleF32(
+        attn: *mut f32,
+        gate: *const f32,
+        n_rows: i32,
+        q_dim: i32,
+        n_head: i32,
+        head_dim: i32,
+        per_head: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaTranspose3DF32(
+        dst: *mut f32,
+        src: *const f32,
+        d0: i32,
+        d1: i32,
+        d2: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaConvertF32ToF16(
+        input: *const f32,
+        out: *mut u16,
+        n: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaConvertF32ToBF16(
+        input: *const f32,
+        out: *mut u16,
+        n: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaSoftmaxRowsF32(
+        data: *mut f32,
+        rows: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaLogitSoftcapF32(
+        data: *mut f32,
+        softcap: f32,
+        n: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaArgMaxF32(
+        x: *const f32,
+        n: i32,
+        out_idx: *mut i32,
+        stream: CudaStream,
+    ) -> i32;
+
+    // Fused RMSNorm + matvec.
+    pub(crate) fn launchFusedRMSNormMatVecBF16(
+        out: *mut f32,
+        w: *const u16,
+        x: *const f32,
+        norm_weight: *const f32,
+        eps: f32,
+        rows: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn launchFusedRMSNormMatVecF32(
+        out: *mut f32,
+        w: *const f32,
+        x: *const f32,
+        norm_weight: *const f32,
+        eps: f32,
+        rows: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+
+    // Single-vector quantized matvec and dequantization.
+    pub(crate) fn mantleCudaQuantMatVecInt8BlocksF32(
+        q: *const i8,
+        scales: *const f32,
+        x: *const f32,
+        y: *mut f32,
+        rows: i32,
+        blocks_per_row: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaQuantMatVecInt8BlocksF32Legacy(
+        q: *const i8,
+        scales: *const f32,
+        x: *const f32,
+        y: *mut f32,
+        rows: i32,
+        blocks_per_row: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecInt8BlocksF32Multi(
+        q0: *const i8,
+        s0: *const f32,
+        y0: *mut f32,
+        rows0: i32,
+        q1: *const i8,
+        s1: *const f32,
+        y1: *mut f32,
+        rows1: i32,
+        q2: *const i8,
+        s2: *const f32,
+        y2: *mut f32,
+        rows2: i32,
+        q3: *const i8,
+        s3: *const f32,
+        y3: *mut f32,
+        rows3: i32,
+        n_segs: i32,
+        x_up: *const f32,
+        x_gate: *const f32,
+        act: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    // Fast cached-int8 decode path (ADR-010). The activation is quantized to
+    // int8 blocks first, then dotted against the int8 weights with `__dp4a`.
+    pub(crate) fn mantleCudaQuantDecodeQuantizeX(
+        x: *const f32,
+        xq: *mut i8,
+        xs: *mut f32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantDecodeDp4a(
+        q: *const i8,
+        scales: *const f32,
+        xq: *const i8,
+        xs: *const f32,
+        y: *mut f32,
+        rows: i32,
+        blocks_per_row: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantDecodeDp4aMulti(
+        q0: *const i8,
+        s0: *const f32,
+        y0: *mut f32,
+        rows0: i32,
+        q1: *const i8,
+        s1: *const f32,
+        y1: *mut f32,
+        rows1: i32,
+        q2: *const i8,
+        s2: *const f32,
+        y2: *mut f32,
+        rows2: i32,
+        q3: *const i8,
+        s3: *const f32,
+        y3: *mut f32,
+        rows3: i32,
+        n_segs: i32,
+        xq: *const i8,
+        xs: *const f32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaQuantMatVecQ4F32(
+        q_data: *const u8,
+        scales_f16: *const u16,
+        x: *const f32,
+        y: *mut f32,
+        rows: i32,
+        blocks_per_row: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaQuantMatVecK4F32(
+        q_data: *const u8,
+        super_scales_f16: *const u16,
+        sub_scales: *const u8,
+        x: *const f32,
+        y: *mut f32,
+        rows: i32,
+        blocks_per_row: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaDequantizeQ4ToF16(
+        q_data: *const u8,
+        scales_f16: *const u16,
+        out_f16: *mut u16,
+        rows: i32,
+        blocks_per_row: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaDequantizeK4ToF16(
+        q_data: *const u8,
+        super_scales_f16: *const u16,
+        sub_scales: *const u8,
+        out_f16: *mut u16,
+        rows: i32,
+        blocks_per_row: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+
+    // Batched quantized matvec (GEMM), three weight layouts and four engines.
+    pub(crate) fn mantleCudaQuantBatchMMASupported() -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecCachedBatch(
+        q: *const i8,
+        scales: *const f32,
+        x: *const f32,
+        y: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecCachedBatchDp4a(
+        q: *const i8,
+        scales: *const f32,
+        x: *const f32,
+        xq: *mut i8,
+        xsc: *mut f32,
+        y: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecCachedBatchMMA(
+        q: *const i8,
+        scales: *const f32,
+        x: *const f32,
+        xq: *mut i8,
+        xsc: *mut f32,
+        y: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecCachedBatchMMAHilo(
+        q: *const i8,
+        scales: *const f32,
+        x: *const f32,
+        xq: *mut i8,
+        xsc: *mut f32,
+        xq2: *mut i8,
+        xsc2: *mut f32,
+        y: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecK4Batch(
+        q_data: *const u8,
+        super_scales_f16: *const u16,
+        sub_scales: *const u8,
+        x: *const f32,
+        y: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecK4BatchDp4a(
+        q_data: *const u8,
+        super_scales_f16: *const u16,
+        sub_scales: *const u8,
+        x: *const f32,
+        xq: *mut i8,
+        xsc: *mut f32,
+        y: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecK4BatchMMA(
+        q_data: *const u8,
+        super_scales_f16: *const u16,
+        sub_scales: *const u8,
+        x: *const f32,
+        xq: *mut i8,
+        xsc: *mut f32,
+        y: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecK4BatchMMAHilo(
+        q_data: *const u8,
+        super_scales_f16: *const u16,
+        sub_scales: *const u8,
+        x: *const f32,
+        xq: *mut i8,
+        xsc: *mut f32,
+        xq2: *mut i8,
+        xsc2: *mut f32,
+        y: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecQ4Batch(
+        q_data: *const u8,
+        scales_f16: *const u16,
+        x: *const f32,
+        y: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecQ4BatchDp4a(
+        q_data: *const u8,
+        scales_f16: *const u16,
+        x: *const f32,
+        xq: *mut i8,
+        xsc: *mut f32,
+        y: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecQ4BatchMMA(
+        q_data: *const u8,
+        scales_f16: *const u16,
+        x: *const f32,
+        xq: *mut i8,
+        xsc: *mut f32,
+        y: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecQ4BatchMMAHilo(
+        q_data: *const u8,
+        scales_f16: *const u16,
+        x: *const f32,
+        xq: *mut i8,
+        xsc: *mut f32,
+        xq2: *mut i8,
+        xsc2: *mut f32,
+        y: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+
+    // Fused attention: RoPE and KV-cache stores.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaApplyRoPEInplaceF32(
+        x: *mut f32,
+        inv_freq: *const f32,
+        pos: i32,
+        attn_scale: f32,
+        head_dim: i32,
+        half: i32,
+        n_heads: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaApplyRoPEPairF32(
+        x_q: *mut f32,
+        x_k: *mut f32,
+        inv_freq: *const f32,
+        pos: i32,
+        attn_scale: f32,
+        head_dim: i32,
+        half: i32,
+        n_heads_q: i32,
+        n_heads_k: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaStoreKVF16Row(
+        cache: *mut u16,
+        src: *const f32,
+        cache_pos: i32,
+        kv_stride: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaStoreKVQ8RowBroadcast(
+        q_cache: *mut i8,
+        scales: *mut f32,
+        src: *const f32,
+        cache_pos: i32,
+        kv_stride: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaStoreKVPairsF16(
+        k_cache: *mut u16,
+        v_cache: *mut u16,
+        k_src: *const f32,
+        v_src: *const f32,
+        cache_pos: i32,
+        kv_stride: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaStoreKVPairsQ8RowBroadcast(
+        k_q_cache: *mut i8,
+        k_scales: *mut f32,
+        v_q_cache: *mut i8,
+        v_scales: *mut f32,
+        k_src: *const f32,
+        v_src: *const f32,
+        cache_pos: i32,
+        kv_stride: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+
+    // Prefill attention.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaApplyRoPERowsF32(
+        x: *mut f32,
+        inv_freq: *const f32,
+        start_pos: i32,
+        attn_scale: f32,
+        head_dim: i32,
+        half: i32,
+        n_heads: i32,
+        n_rows: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaStoreKVF16Rows(
+        cache_k: *mut u16,
+        cache_v: *mut u16,
+        k: *const f32,
+        v: *const f32,
+        start_pos: i32,
+        row0: i32,
+        n_rows: i32,
+        kv_stride: i32,
+        modulo_len: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaAttentionPrefillF16Supported(
+        head_dim: i32,
+        n_head: i32,
+        kv_heads: i32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAttentionPrefillF16(
+        q: *const f32,
+        k_new: *const f32,
+        v_new: *const f32,
+        cache_k: *const u16,
+        cache_v: *const u16,
+        out: *mut f32,
+        n: i32,
+        start_pos: i32,
+        kv_stride: i32,
+        head_dim: i32,
+        n_head: i32,
+        kv_heads: i32,
+        cache_len: i32,
+        scale: f32,
+        softcap: f32,
+        window: i32,
+        stream: CudaStream,
+    ) -> i32;
+
+    // Decode attention over f16 and mixed f16/Q8 caches.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAttentionInnerF16CacheF32(
+        q: *const f32,
+        cache_k: *const u16,
+        cache_v: *const u16,
+        out: *mut f32,
+        pos: i32,
+        start: i32,
+        kv_stride: i32,
+        head_dim: i32,
+        n_head: i32,
+        kv_heads: i32,
+        cache_len: i32,
+        scale: f32,
+        softcap: f32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAttentionInnerMixedCacheF32(
+        q: *const f32,
+        cache_k_f16: *const u16,
+        cache_v_f16: *const u16,
+        cache_k_q8: *const i8,
+        cache_v_q8: *const i8,
+        cache_k_scales: *const f32,
+        cache_v_scales: *const f32,
+        out: *mut f32,
+        use_q8_k: i32,
+        use_q8_v: i32,
+        pos: i32,
+        start: i32,
+        kv_stride: i32,
+        head_dim: i32,
+        n_head: i32,
+        kv_heads: i32,
+        cache_len: i32,
+        scale: f32,
+        softcap: f32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAttentionInnerF16CacheF32Batch(
+        q: *const f32,
+        cache_k: *const u16,
+        cache_v: *const u16,
+        out: *mut f32,
+        n_tokens: i32,
+        start_pos: i32,
+        kv_stride: i32,
+        head_dim: i32,
+        n_head: i32,
+        kv_heads: i32,
+        cache_len: i32,
+        scale: f32,
+        softcap: f32,
+        window: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAttentionInnerMixedCacheF32Batch(
+        q: *const f32,
+        cache_k_f16: *const u16,
+        cache_v_f16: *const u16,
+        cache_k_q8: *const i8,
+        cache_v_q8: *const i8,
+        cache_k_scales: *const f32,
+        cache_v_scales: *const f32,
+        out: *mut f32,
+        use_q8_k: i32,
+        use_q8_v: i32,
+        n_tokens: i32,
+        start_pos: i32,
+        kv_stride: i32,
+        head_dim: i32,
+        n_head: i32,
+        kv_heads: i32,
+        cache_len: i32,
+        scale: f32,
+        softcap: f32,
+        window: i32,
+        stream: CudaStream,
+    ) -> i32;
+
+    // Recurrent and MoE kernels.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaShortConvDepthwise(
+        proj: *const f32,
+        conv_w: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        embd: i32,
+        klen: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaShortConvDepthwiseExact(
+        proj: *const f32,
+        conv_w: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        embd: i32,
+        klen: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaShortConvDepthwiseBatch(
+        proj: *const f32,
+        conv_w: *const f32,
+        state: *const f32,
+        out: *mut f32,
+        bx_all: *mut f32,
+        n: i32,
+        embd: i32,
+        klen: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaShortConvStateRotate(
+        state: *const f32,
+        bx_all: *const f32,
+        new_state: *mut f32,
+        n: i32,
+        embd: i32,
+        klen: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMambaDepthwiseConv(
+        input: *const f32,
+        conv_w: *const f32,
+        bias: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        channels: i32,
+        klen: i32,
+        has_bias: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMambaSSMScan(
+        x: *const f32,
+        dt: *const f32,
+        b: *const f32,
+        c: *const f32,
+        a_log: *const f32,
+        d_vec: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        head_count: i32,
+        head_dim: i32,
+        d_state: i32,
+        group_size: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaMambaDtSoftplusClampF32(
+        dt: *mut f32,
+        bias: *const f32,
+        n: i32,
+        t_min: f32,
+        t_max: f32,
+        t_floor: f32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaDeltaNetL2NormF32(
+        x: *mut f32,
+        eps: f32,
+        head_dim: i32,
+        n_heads: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaDeltaNetRecurrentF32(
+        state: *mut f32,
+        q: *const f32,
+        k_buf: *const f32,
+        v: *const f32,
+        a_log: *const f32,
+        delta_a: *const f32,
+        delta_b: *const f32,
+        dt_bias: *const f32,
+        out: *mut f32,
+        scale: f32,
+        head_key_dim: i32,
+        head_value_dim: i32,
+        n_value_heads: i32,
+        n_key_heads: i32,
+        group_size: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMoERouterF32(
+        raw: *mut f32,
+        bias: *const f32,
+        bias_len: i32,
+        k: i32,
+        route_scale: f32,
+        num_experts: i32,
+        idx_out: *mut i32,
+        weights_out: *mut f32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaMoEAccumulateF32(
+        accum: *mut f32,
+        src: *const f32,
+        w: f32,
+        n: i32,
+        stream: CudaStream,
+    ) -> i32;
+
+    // Vision tower.
+    pub(crate) fn mantleCudaVisionRoPEF32(
+        x: *mut f32,
+        cos_t: *const f32,
+        sin_t: *const f32,
+        n: i32,
+        heads: i32,
+        head_dim: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaVisionAttnSegmentsF32(
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        out: *mut f32,
+        seg_start: *const i32,
+        seg_len: *const i32,
+        n_seg: i32,
+        n: i32,
+        heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        scale: f32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaVisionConv2dGatedF32(
+        input: *const f32,
+        conv_w: *const f32,
+        out: *mut f32,
+        frame_start: *const i32,
+        frame_h: *const i32,
+        frame_w: *const i32,
+        n_frames: i32,
+        n: i32,
+        max_frame_tokens: i32,
+        channels: i32,
+        k_size: i32,
+        merge: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaLayerNormRowsF32(
+        out: *mut f32,
+        x: *const f32,
+        weight: *const f32,
+        bias: *const f32,
+        eps: f32,
+        rows: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaGeluExactBiasF32(
+        x: *mut f32,
+        bias: *const f32,
+        rows: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaAddBiasRowsF32(
+        out: *mut f32,
+        bias: *const f32,
+        rows: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+}
+
+/// Copies the runtime's message for `code` into a `String`.
+///
+/// The pointer returned by `cudaGetErrorString` is a static string owned by the
+/// runtime, so copying it here is always valid.
+pub(crate) fn error_message(code: i32) -> String {
+    if code == CUDA_SUCCESS {
+        return "success".to_owned();
+    }
+    // SAFETY: the runtime maps every error code to a NUL-terminated static string.
+    let pointer = unsafe { cudaGetErrorString(code) };
+    if pointer.is_null() {
+        return format!("unknown CUDA error {code}");
+    }
+    // SAFETY: non-null and NUL-terminated by the runtime contract above.
+    unsafe { CStr::from_ptr(pointer) }
+        .to_string_lossy()
+        .into_owned()
+}

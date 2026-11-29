@@ -1,0 +1,544 @@
+//! Normalisation and elementwise kernels.
+
+#![allow(clippy::too_many_arguments)]
+
+use crate::ffi;
+use crate::{Cuda, CudaError, DType, DeviceBuffer, check, dim};
+
+fn same_len(
+    operation: &'static str,
+    buffers: &[(&DeviceBuffer, &'static str)],
+    expected: usize,
+) -> Result<(), CudaError> {
+    for (buffer, name) in buffers {
+        if buffer.len != expected {
+            return Err(CudaError::invalid(
+                operation,
+                format!("{name} has {} elements, expected {expected}", buffer.len),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Batched RMSNorm, one block per head.
+///
+/// `out`, `x` and `weight` hold `n_heads * head_dim` `f32` elements.
+pub fn rmsnorm_batched(
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    x: &DeviceBuffer,
+    weight: &DeviceBuffer,
+    eps: f32,
+    head_dim: usize,
+    n_heads: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaRMSNormBatchedF32";
+    let total = head_dim
+        .checked_mul(n_heads)
+        .ok_or_else(|| CudaError::invalid(OP, "head_dim * n_heads overflows usize"))?;
+    same_len(OP, &[(out, "out"), (x, "x"), (weight, "weight")], total)?;
+    let head_dim_cuda = dim(OP, "head_dim", head_dim)?;
+    let n_heads_cuda = dim(OP, "n_heads", n_heads)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    let x_ptr = x.f32_const(OP)?;
+    let weight_ptr = weight.f32_const(OP)?;
+    // SAFETY: all three buffers hold `total` f32 elements, the dimension ints
+    // match them, and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaRMSNormBatchedF32(
+                out_ptr,
+                x_ptr,
+                weight_ptr,
+                eps,
+                head_dim_cuda,
+                n_heads_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// RMSNorm over `rows` consecutive vectors of `width`, one block per row.
+///
+/// The same launch as [`rmsnorm_batched`], but every row shares one weight
+/// vector of `width` elements (the kernel reads a `width`-sized prefix), so a
+/// `[n, hidden]` activation does not need `n` copies of its norm weight.
+/// `out` and `x` hold `rows * width` elements.
+pub fn rmsnorm_rows(
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    x: &DeviceBuffer,
+    weight: &DeviceBuffer,
+    eps: f32,
+    width: usize,
+    rows: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaRMSNormBatchedF32";
+    let total = width
+        .checked_mul(rows)
+        .ok_or_else(|| CudaError::invalid(OP, "width * rows overflows usize"))?;
+    same_len(OP, &[(out, "out"), (x, "x")], total)?;
+    weight.require_len(width, OP)?;
+    let width_cuda = dim(OP, "width", width)?;
+    let rows_cuda = dim(OP, "rows", rows)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    let x_ptr = x.f32_const(OP)?;
+    let weight_ptr = weight.f32_const(OP)?;
+    // SAFETY: out and x hold width*rows f32 elements, weight holds at least
+    // width, the dimension ints match them, and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaRMSNormBatchedF32(
+                out_ptr,
+                x_ptr,
+                weight_ptr,
+                eps,
+                width_cuda,
+                rows_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Fused RMSNorm plus residual add: `out[i] += x[i] * scale * weight[i]`.
+///
+/// Bit-identical to RMSNorm into a temporary followed by `add_vectors`.
+pub fn rmsnorm_residual(
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    x: &DeviceBuffer,
+    weight: &DeviceBuffer,
+    eps: f32,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaRMSNormResidualF32";
+    let n = x.len;
+    same_len(OP, &[(out, "out"), (weight, "weight")], n)?;
+    let n_cuda = dim(OP, "n", n)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    let x_ptr = x.f32_const(OP)?;
+    let weight_ptr = weight.f32_const(OP)?;
+    // SAFETY: all buffers hold `n` f32 elements and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaRMSNormResidualF32(out_ptr, x_ptr, weight_ptr, eps, n_cuda, cuda.stream)
+        },
+        OP,
+    )
+}
+
+/// Batched RMSNorm over Q and K tensors in one launch.
+///
+/// `x_q`/`w_q` hold `n_heads_q * head_dim`, `x_k`/`w_k` hold
+/// `n_heads_k * head_dim`.
+pub fn rmsnorm_batched_pair(
+    cuda: &Cuda,
+    out_q: &mut DeviceBuffer,
+    x_q: &DeviceBuffer,
+    w_q: &DeviceBuffer,
+    out_k: &mut DeviceBuffer,
+    x_k: &DeviceBuffer,
+    w_k: &DeviceBuffer,
+    eps: f32,
+    head_dim: usize,
+    n_heads_q: usize,
+    n_heads_k: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaRMSNormBatchedPairF32";
+    let total_q = head_dim
+        .checked_mul(n_heads_q)
+        .ok_or_else(|| CudaError::invalid(OP, "head_dim * n_heads_q overflows usize"))?;
+    let total_k = head_dim
+        .checked_mul(n_heads_k)
+        .ok_or_else(|| CudaError::invalid(OP, "head_dim * n_heads_k overflows usize"))?;
+    same_len(OP, &[(out_q, "out_q"), (x_q, "x_q"), (w_q, "w_q")], total_q)?;
+    same_len(OP, &[(out_k, "out_k"), (x_k, "x_k"), (w_k, "w_k")], total_k)?;
+    let head_dim_cuda = dim(OP, "head_dim", head_dim)?;
+    let n_heads_q_cuda = dim(OP, "n_heads_q", n_heads_q)?;
+    let n_heads_k_cuda = dim(OP, "n_heads_k", n_heads_k)?;
+    let out_q_ptr = out_q.f32_ptr(OP)?;
+    let x_q_ptr = x_q.f32_const(OP)?;
+    let w_q_ptr = w_q.f32_const(OP)?;
+    let out_k_ptr = out_k.f32_ptr(OP)?;
+    let x_k_ptr = x_k.f32_const(OP)?;
+    let w_k_ptr = w_k.f32_const(OP)?;
+    // SAFETY: all six buffers hold their head-major f32 lengths and the stream
+    // is live.
+    check(
+        unsafe {
+            ffi::mantleCudaRMSNormBatchedPairF32(
+                out_q_ptr,
+                x_q_ptr,
+                w_q_ptr,
+                out_k_ptr,
+                x_k_ptr,
+                w_k_ptr,
+                eps,
+                head_dim_cuda,
+                n_heads_q_cuda,
+                n_heads_k_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Fused RMSNorm with a SiLU gate.
+///
+/// `norm_before_gate` selects `rmsnorm(y) * silu(z)` when true, or
+/// `rmsnorm(y * silu(z))` when false. All buffers hold `n` f32 elements.
+pub fn rmsnorm_gated(
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    y: &DeviceBuffer,
+    z: &DeviceBuffer,
+    weight: &DeviceBuffer,
+    eps: f32,
+    norm_before_gate: bool,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaRMSNormGatedF32";
+    let n = y.len;
+    same_len(OP, &[(out, "out"), (z, "z"), (weight, "weight")], n)?;
+    let n_cuda = dim(OP, "n", n)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    let y_ptr = y.f32_const(OP)?;
+    let z_ptr = z.f32_const(OP)?;
+    let weight_ptr = weight.f32_const(OP)?;
+    // SAFETY: all four buffers hold `n` f32 elements and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaRMSNormGatedF32(
+                out_ptr,
+                y_ptr,
+                z_ptr,
+                weight_ptr,
+                eps,
+                n_cuda,
+                i32::from(norm_before_gate),
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// `data[i] = bf16_round(data[i] * scale)` in place.
+pub fn scale_round_bf16(cuda: &Cuda, data: &mut DeviceBuffer, scale: f32) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaScaleRoundBF16InPlaceF32";
+    let n_cuda = dim(OP, "n", data.len)?;
+    let data_ptr = data.f32_ptr(OP)?;
+    // SAFETY: `data` holds `n` f32 elements and is mutated in place on a live
+    // stream; `&mut` gives exclusive access.
+    check(
+        unsafe { ffi::mantleCudaScaleRoundBF16InPlaceF32(data_ptr, scale, n_cuda, cuda.stream) },
+        OP,
+    )
+}
+
+/// `x[i] = x[i] / (1 + exp(-x[i]))` in place.
+pub fn silu_f32_in_place(cuda: &Cuda, x: &mut DeviceBuffer) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaSiluF32InPlace";
+    let n_cuda = dim(OP, "n", x.len)?;
+    let x_ptr = x.f32_ptr(OP)?;
+    // SAFETY: `x` holds `n` f32 elements and is mutated in place on a live
+    // stream; `&mut` gives exclusive access.
+    check(
+        unsafe { ffi::mantleCudaSiluF32InPlace(x_ptr, n_cuda, cuda.stream) },
+        OP,
+    )
+}
+
+/// `out[i] = silu(gate[i]) * up[i]`.
+pub fn silu_mul(
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    gate: &DeviceBuffer,
+    up: &DeviceBuffer,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaSiluMulF32";
+    let n = gate.len;
+    same_len(OP, &[(out, "out"), (up, "up")], n)?;
+    let n_cuda = dim(OP, "n", n)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    let gate_ptr = gate.f32_const(OP)?;
+    let up_ptr = up.f32_const(OP)?;
+    // SAFETY: all three buffers hold `n` f32 elements and the stream is live.
+    check(
+        unsafe { ffi::mantleCudaSiluMulF32(gate_ptr, up_ptr, out_ptr, n_cuda, cuda.stream) },
+        OP,
+    )
+}
+
+/// `out[i] = gelu(gate[i]) * up[i]` (the tanh approximation used by the kernel).
+pub fn gelu_mul(
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    gate: &DeviceBuffer,
+    up: &DeviceBuffer,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaGeluMulF32";
+    let n = gate.len;
+    same_len(OP, &[(out, "out"), (up, "up")], n)?;
+    let n_cuda = dim(OP, "n", n)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    let gate_ptr = gate.f32_const(OP)?;
+    let up_ptr = up.f32_const(OP)?;
+    // SAFETY: all three buffers hold `n` f32 elements and the stream is live.
+    check(
+        unsafe { ffi::mantleCudaGeluMulF32(gate_ptr, up_ptr, out_ptr, n_cuda, cuda.stream) },
+        OP,
+    )
+}
+
+/// `x[i] *= scale` in place.
+pub fn scale_f32_in_place(cuda: &Cuda, x: &mut DeviceBuffer, scale: f32) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaScaleF32InPlace";
+    let n_cuda = dim(OP, "n", x.len)?;
+    let x_ptr = x.f32_ptr(OP)?;
+    // SAFETY: `x` holds `n` f32 elements and is mutated in place on a live
+    // stream; `&mut` gives exclusive access.
+    check(
+        unsafe { ffi::mantleCudaScaleF32InPlace(x_ptr, n_cuda, scale, cuda.stream) },
+        OP,
+    )
+}
+
+/// `dst[i] += src[i] * scale`.
+pub fn scale_add(
+    cuda: &Cuda,
+    dst: &mut DeviceBuffer,
+    src: &DeviceBuffer,
+    scale: f32,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaScaleAddF32";
+    let n = dst.len;
+    same_len(OP, &[(src, "src")], n)?;
+    let n_cuda = dim(OP, "n", n)?;
+    let dst_ptr = dst.f32_ptr(OP)?;
+    let src_ptr = src.f32_const(OP)?;
+    // SAFETY: both buffers hold `n` f32 elements and the stream is live.
+    check(
+        unsafe { ffi::mantleCudaScaleAddF32(dst_ptr, src_ptr, scale, n_cuda, cuda.stream) },
+        OP,
+    )
+}
+
+/// Transposes a contiguous `[d0, d1, d2]` tensor into `[d1, d0, d2]`.
+pub fn transpose_3d(
+    cuda: &Cuda,
+    dst: &mut DeviceBuffer,
+    src: &DeviceBuffer,
+    d0: usize,
+    d1: usize,
+    d2: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaTranspose3DF32";
+    let total = d0
+        .checked_mul(d1)
+        .and_then(|value| value.checked_mul(d2))
+        .ok_or_else(|| CudaError::invalid(OP, "d0 * d1 * d2 overflows usize"))?;
+    same_len(OP, &[(dst, "dst"), (src, "src")], total)?;
+    let d0_cuda = dim(OP, "d0", d0)?;
+    let d1_cuda = dim(OP, "d1", d1)?;
+    let d2_cuda = dim(OP, "d2", d2)?;
+    let dst_ptr = dst.f32_ptr(OP)?;
+    let src_ptr = src.f32_const(OP)?;
+    // SAFETY: both buffers hold d0*d1*d2 f32 elements and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaTranspose3DF32(dst_ptr, src_ptr, d0_cuda, d1_cuda, d2_cuda, cuda.stream)
+        },
+        OP,
+    )
+}
+
+/// Scales attention output rows by `sigmoid(gate)`.
+///
+/// With `per_head`, `gate` holds `n_rows * n_head` values and each head's gate
+/// scales `head_dim` elements; otherwise it holds `n_rows * q_dim` values, one
+/// per element.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_gate_scale(
+    cuda: &Cuda,
+    attn: &mut DeviceBuffer,
+    gate: &DeviceBuffer,
+    n_rows: usize,
+    q_dim: usize,
+    n_head: usize,
+    head_dim: usize,
+    per_head: bool,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaAttnGateScaleF32";
+    let total = n_rows
+        .checked_mul(q_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * q_dim overflows usize"))?;
+    attn.require_len(total, OP)?;
+    let gate_len = if per_head {
+        n_rows
+            .checked_mul(n_head)
+            .ok_or_else(|| CudaError::invalid(OP, "n_rows * n_head overflows usize"))?
+    } else {
+        total
+    };
+    gate.require_len(gate_len, OP)?;
+    if per_head && head_dim == 0 {
+        return Err(CudaError::invalid(OP, "head_dim must be greater than zero"));
+    }
+    let n_rows_cuda = dim(OP, "n_rows", n_rows)?;
+    let q_dim_cuda = dim(OP, "q_dim", q_dim)?;
+    let n_head_cuda = dim(OP, "n_head", n_head)?;
+    let head_dim_cuda = dim(OP, "head_dim", head_dim)?;
+    let attn_ptr = attn.f32_ptr(OP)?;
+    let gate_ptr = gate.f32_const(OP)?;
+    // SAFETY: `attn` covers n_rows*q_dim f32 elements and `gate` covers the
+    // per-head or per-element length checked above; the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaAttnGateScaleF32(
+                attn_ptr,
+                gate_ptr,
+                n_rows_cuda,
+                q_dim_cuda,
+                n_head_cuda,
+                head_dim_cuda,
+                i32::from(per_head),
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Converts `n` `f32` elements to `f16` raw bits.
+pub fn convert_f32_to_f16(
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    input: &DeviceBuffer,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaConvertF32ToF16";
+    let n = input.len;
+    if out.len != n || out.dtype() != DType::F16 {
+        return Err(CudaError::invalid(
+            OP,
+            format!(
+                "out must be {n} f16 elements, got {} {:?}",
+                out.len,
+                out.dtype()
+            ),
+        ));
+    }
+    let n_cuda = dim(OP, "n", n)?;
+    let out_ptr: *mut u16 = out.typed_ptr(DType::F16, OP)?.cast();
+    let input_ptr = input.f32_const(OP)?;
+    // SAFETY: `input` holds `n` f32 elements, `out` holds `n` u16 elements of
+    // f16 storage, and the stream is live.
+    check(
+        unsafe { ffi::mantleCudaConvertF32ToF16(input_ptr, out_ptr, n_cuda, cuda.stream) },
+        OP,
+    )
+}
+
+/// Converts `n` `f32` elements to `bf16` raw bits.
+pub fn convert_f32_to_bf16(
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    input: &DeviceBuffer,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaConvertF32ToBF16";
+    let n = input.len;
+    if out.len != n || out.dtype() != DType::BF16 {
+        return Err(CudaError::invalid(
+            OP,
+            format!(
+                "out must be {n} bf16 elements, got {} {:?}",
+                out.len,
+                out.dtype()
+            ),
+        ));
+    }
+    let n_cuda = dim(OP, "n", n)?;
+    let out_ptr: *mut u16 = out.typed_ptr(DType::BF16, OP)?.cast();
+    let input_ptr = input.f32_const(OP)?;
+    // SAFETY: `input` holds `n` f32 elements, `out` holds `n` u16 elements of
+    // bf16 storage, and the stream is live.
+    check(
+        unsafe { ffi::mantleCudaConvertF32ToBF16(input_ptr, out_ptr, n_cuda, cuda.stream) },
+        OP,
+    )
+}
+
+/// In-place row-wise softmax over a `[rows, cols]` `f32` matrix.
+///
+/// Accepts any positive `cols`. Rows whose start is not 16-byte aligned (which
+/// happens when `cols` is not a multiple of four) use scalar loads; aligned
+/// rows keep the vector path.
+pub fn softmax_rows(
+    cuda: &Cuda,
+    data: &mut DeviceBuffer,
+    rows: usize,
+    cols: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaSoftmaxRowsF32";
+    let total = rows
+        .checked_mul(cols)
+        .ok_or_else(|| CudaError::invalid(OP, "rows * cols overflows usize"))?;
+    data.require_len(total, OP)?;
+    let rows_cuda = dim(OP, "rows", rows)?;
+    let cols_cuda = dim(OP, "cols", cols)?;
+    let data_ptr = data.f32_ptr(OP)?;
+    // SAFETY: `data` covers rows*cols f32 elements and is mutated in place on
+    // a live stream; `&mut` gives exclusive access.
+    check(
+        unsafe { ffi::mantleCudaSoftmaxRowsF32(data_ptr, rows_cuda, cols_cuda, cuda.stream) },
+        OP,
+    )
+}
+
+/// In-place logit softcap: `data[i] = tanh(data[i] / softcap) * softcap`.
+///
+/// A non-positive `softcap` is a no-op, matching the Go layer.
+pub fn logit_softcap(cuda: &Cuda, data: &mut DeviceBuffer, softcap: f32) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaLogitSoftcapF32";
+    if softcap <= 0.0 {
+        return Ok(());
+    }
+    let n_cuda = dim(OP, "n", data.len)?;
+    let data_ptr = data.f32_ptr(OP)?;
+    // SAFETY: `data` holds `n` f32 elements and is mutated in place on a live
+    // stream; `&mut` gives exclusive access.
+    check(
+        unsafe { ffi::mantleCudaLogitSoftcapF32(data_ptr, softcap, n_cuda, cuda.stream) },
+        OP,
+    )
+}
+
+/// Writes the index of the largest element of `x` into `out_idx[0]`.
+///
+/// Ties keep the lower index, matching the kernel's strict `>` comparison.
+pub fn argmax_into(
+    cuda: &Cuda,
+    x: &DeviceBuffer,
+    out_idx: &mut DeviceBuffer,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaArgMaxF32";
+    if out_idx.len < 1 || out_idx.dtype() != DType::I32 {
+        return Err(CudaError::invalid(
+            OP,
+            "out_idx must hold at least one i32 element",
+        ));
+    }
+    let n_cuda = dim(OP, "n", x.len)?;
+    let x_ptr = x.f32_const(OP)?;
+    let out_ptr = out_idx.i32_ptr(OP)?;
+    // SAFETY: `x` holds `n` f32 elements, `out_idx` holds at least one i32, and
+    // the stream is live.
+    check(
+        unsafe { ffi::mantleCudaArgMaxF32(x_ptr, n_cuda, out_ptr, cuda.stream) },
+        OP,
+    )
+}

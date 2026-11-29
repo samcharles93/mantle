@@ -1,0 +1,1948 @@
+#include <climits>
+#include <cstdint>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <float.h>
+
+#define WARP_SIZE 32
+#define Q8_BLOCK_SIZE 32
+
+constexpr size_t QUANT_MATVEC_X_SHARED_LIMIT = 48 * 1024;
+
+__device__ __forceinline__ float warp_reduce_max(float val)
+{
+#pragma unroll
+  for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
+  {
+    val = fmaxf(val, __shfl_down_sync(0xffffffff, val, offset));
+  }
+  return __shfl_sync(0xffffffff, val, 0);
+}
+
+__device__ __forceinline__ float warp_reduce_sum(float val)
+{
+#pragma unroll
+  for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
+  {
+    val += __shfl_down_sync(0xffffffff, val, offset);
+  }
+  return __shfl_sync(0xffffffff, val, 0);
+}
+
+__device__ __forceinline__ int8_t decode_q4_nibble(uint8_t packed,
+                                                   int idx_in_block)
+{
+  const uint8_t nib = (idx_in_block & 1) ? (packed >> 4) : (packed & 0x0F);
+  return (nib < 8) ? static_cast<int8_t>(nib)
+                   : static_cast<int8_t>(static_cast<int>(nib) - 16);
+}
+
+__device__ __forceinline__ float f16_to_f32(uint16_t raw)
+{
+  return __half2float(__ushort_as_half(raw));
+}
+
+// quant_matvec_k4_f32_rows_kernel computes ROWS rows per warp. Each lane
+// handles whole 32-element blocks (blocks lane, lane+32, ...). It loads a
+// block's 32 activations and their sum (for the sign-folding correction) into
+// registers once and reuses them for all ROWS rows; for each row it makes one
+// 16-byte load of the block's nibbles and loads the block's two scales. Each
+// block's dot product is accumulated in float and scaled once, then the warp
+// reduces each row's partial sums. The kernel handles only whole blocks: the
+// launcher sends widths with a partial last block, and buffers not aligned to
+// 16 bytes, to the per-element kernels.
+template <int ROWS>
+__global__ void quant_matvec_k4_f32_rows_kernel(
+    const uint8_t *__restrict__ q_data,
+    const uint16_t *__restrict__ super_scales_f16,
+    const uint8_t *__restrict__ sub_scales,
+    const float *__restrict__ x, float *__restrict__ y,
+    int rows, int blocks_per_row)
+{
+  const int lane = threadIdx.x & (WARP_SIZE - 1);
+  const int warp = threadIdx.x / WARP_SIZE;
+  const int warps_per_block = blockDim.x / WARP_SIZE;
+  const int row0 = (blockIdx.x * warps_per_block + warp) * ROWS;
+  if (row0 >= rows)
+    return;
+  const int super_blocks_per_row = (blocks_per_row + 7) / 8;
+
+  float sum[ROWS];
+#pragma unroll
+  for (int r = 0; r < ROWS; r++)
+    sum[r] = 0.0f;
+
+  for (int b = lane; b < blocks_per_row; b += WARP_SIZE)
+  {
+    const float4 *xb = reinterpret_cast<const float4 *>(x + b * 32);
+    float xv[32];
+    float xsum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; k++)
+    {
+      const float4 v = __ldg(xb + k);
+      xv[4 * k] = v.x;
+      xv[4 * k + 1] = v.y;
+      xv[4 * k + 2] = v.z;
+      xv[4 * k + 3] = v.w;
+      xsum += (v.x + v.y) + (v.z + v.w);
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS; r++)
+    {
+      const int row = row0 + r;
+      if (row >= rows)
+        break;
+      const int blk = row * blocks_per_row + b;
+      // All three loads issue before any of them is used: a branch on the
+      // scales here would serialise the nibble load behind them.
+      const uint8_t u6 = __ldg(sub_scales + blk) & 0x3F;
+      const float super_scale = f16_to_f32(
+          __ldg(super_scales_f16 + row * super_blocks_per_row + (b >> 3)));
+      const uint4 qv = __ldg(reinterpret_cast<const uint4 *>(q_data) + blk);
+      const uint32_t words[4] = {qv.x, qv.y, qv.z, qv.w};
+      float dot = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 4; w++)
+      {
+        // Element 8w+k is nibble k of word w (low nibble first). In 4-bit
+        // two's complement, u = nib ^ 8 is the value plus 8, in [0, 15];
+        // the -8 is applied once per block as -8*sum(x) below.
+        const uint32_t wu = words[w] ^ 0x88888888u;
+#pragma unroll
+        for (int k = 0; k < 8; k++)
+        {
+          // 0x4B000000 | u is the float 2^23 + u, so subtracting 2^23 gives
+          // u exactly, avoiding the quarter-rate integer-to-float conversion.
+          const float u =
+              __uint_as_float(0x4B000000u | ((wu >> (4 * k)) & 0xFu)) - 8388608.0f;
+          dot = fmaf(u, xv[8 * w + k], dot);
+        }
+      }
+      dot = fmaf(-8.0f, xsum, dot);
+      // A block with a zero scale contributes nothing, even when x is
+      // non-finite, matching the per-element kernels.
+      if (super_scale != 0.0f && u6 != 0)
+        sum[r] = fmaf(super_scale * (static_cast<float>(u6) * (1.0f / 32.0f)),
+                      dot, sum[r]);
+    }
+  }
+
+#pragma unroll
+  for (int r = 0; r < ROWS; r++)
+  {
+    const float total = warp_reduce_sum(sum[r]);
+    if (lane == 0 && row0 + r < rows)
+      y[row0 + r] = total;
+  }
+}
+
+extern "C"
+{
+
+  __global__ void quant_matvec_int8_blocks_f32_kernel(
+      const int8_t *__restrict__ q, const float *__restrict__ scales,
+      const float *__restrict__ x, float *__restrict__ y, int rows,
+      int blocks_per_row, int cols)
+  {
+    const int tid = threadIdx.x;
+    const int lane = tid & (WARP_SIZE - 1);
+    const int warp = tid / WARP_SIZE;
+    const int warps_per_block = blockDim.x / WARP_SIZE;
+    const int row = blockIdx.x * warps_per_block + warp;
+    if (row >= rows)
+      return;
+
+    float sum = 0.0f;
+    const int row_block_base = row * blocks_per_row;
+    const int full_blocks = min(blocks_per_row, cols >> 5);
+
+    for (int b = 0; b < full_blocks; b++)
+    {
+      const float s = __ldg(scales + row_block_base + b);
+      if (s == 0.0f)
+      {
+        continue;
+      }
+      const int8_t *qb = q + (row_block_base + b) * 32;
+      const float *xb = x + b * 32;
+      if (lane < 8)
+      {
+        const char4 qv = reinterpret_cast<const char4 *>(qb)[lane];
+        const float4 xv = reinterpret_cast<const float4 *>(xb)[lane];
+        float dot = static_cast<float>(qv.x) * xv.x;
+        dot = fmaf(static_cast<float>(qv.y), xv.y, dot);
+        dot = fmaf(static_cast<float>(qv.z), xv.z, dot);
+        dot = fmaf(static_cast<float>(qv.w), xv.w, dot);
+        sum = fmaf(s, dot, sum);
+      }
+    }
+
+    for (int b = full_blocks; b < blocks_per_row; b++)
+    {
+      const int col_base = b * 32;
+      const int n = min(32, cols - col_base);
+      if (n <= 0)
+      {
+        break;
+      }
+
+      const float s = __ldg(scales + row_block_base + b);
+      if (s == 0.0f)
+      {
+        continue;
+      }
+      const int8_t *qb = q + (row_block_base + b) * 32;
+      for (int i = lane; i < n; i += WARP_SIZE)
+      {
+        const float xv = __ldg(x + col_base + i);
+        const int8_t qv = __ldg(qb + i);
+        sum = fmaf(s * static_cast<float>(qv), xv, sum);
+      }
+    }
+
+    const float warp_sum = warp_reduce_sum(sum);
+    if (lane == 0)
+    {
+      y[row] = warp_sum;
+    }
+  }
+
+  __global__ void quant_matvec_int8_blocks_f32_xshared_kernel(
+      const int8_t *__restrict__ q, const float *__restrict__ scales,
+      const float *__restrict__ x, float *__restrict__ y, int rows,
+      int blocks_per_row, int cols)
+  {
+    extern __shared__ float shared_x[];
+
+    const int tid = threadIdx.x;
+    for (int i = tid; i < cols; i += blockDim.x)
+    {
+      shared_x[i] = __ldg(x + i);
+    }
+    __syncthreads();
+
+    const int lane = tid & (WARP_SIZE - 1);
+    const int warp = tid / WARP_SIZE;
+    const int warps_per_block = blockDim.x / WARP_SIZE;
+    const int row = blockIdx.x * warps_per_block + warp;
+    if (row >= rows)
+      return;
+
+    float sum = 0.0f;
+    const int row_block_base = row * blocks_per_row;
+    const int full_blocks = min(blocks_per_row, cols >> 5);
+
+    for (int b = 0; b < full_blocks; b++)
+    {
+      const float s = __ldg(scales + row_block_base + b);
+      if (s == 0.0f)
+      {
+        continue;
+      }
+      const int8_t qv = __ldg(q + (row_block_base + b) * 32 + lane);
+      sum = fmaf(s * static_cast<float>(qv), shared_x[b * 32 + lane], sum);
+    }
+
+    if (full_blocks < blocks_per_row)
+    {
+      const int rem = cols - (full_blocks << 5);
+      if (rem > 0 && lane < rem)
+      {
+        const float s = __ldg(scales + row_block_base + full_blocks);
+        if (s != 0.0f)
+        {
+          const int8_t qv = __ldg(q + (row_block_base + full_blocks) * 32 + lane);
+          sum = fmaf(s * static_cast<float>(qv),
+                     shared_x[(full_blocks * 32) + lane], sum);
+        }
+      }
+    }
+
+    const float warp_sum = warp_reduce_sum(sum);
+    if (lane == 0)
+    {
+      y[row] = warp_sum;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Fused multi-segment decode matvec.
+  //
+  // One launch computes up to 4 quantized matvecs that share the same input
+  // vector x (e.g. Wq | gate | Wk | Wv, or FFN Up | Gate). One warp per row;
+  // the b-loop is unrolled 8 deep so each lane keeps 8 independent 1-byte
+  // weight loads in flight (decode is weight-bandwidth bound and the
+  // per-lane 1-byte loads of the xshared kernel are latency-bound).
+  //
+  // Bit-stability: every output row is computed exactly like
+  // quant_matvec_int8_blocks_f32_xshared_kernel would compute it — lane l
+  // accumulates elements c = b*32 + l for ascending block b via
+  // sum = fmaf(s * (float)q[c], x[c], sum), blocks with s == 0 skipped, and a
+  // final warp_reduce_sum. When act != 0 the x vector is applied inline as
+  // x[c] = act(xGate[c]) * xUp[c] with the exact expressions the
+  // silu_mul/gelu_mul kernels use, so the fused launch is bit-identical to
+  // running the activation kernel and then the matvec over its output.
+  // ---------------------------------------------------------------------------
+
+#define QMV_MAX_SEGS 4
+#define QMV_UNROLL 32
+#define QMV_ROWS_PER_BLOCK_DEF 8 // warps per block, one row per warp
+
+  struct QuantMatVecSeg
+  {
+    const int8_t *q;
+    const float *scales;
+    float *y;
+    int rows;
+  };
+
+  // Passed by value as a single kernel parameter (a bare array parameter
+  // would decay to a host pointer).
+  struct QuantMatVecSegArray
+  {
+    QuantMatVecSeg seg[QMV_MAX_SEGS];
+    int nSegs;
+    int totalRows;
+  };
+
+  __device__ __forceinline__ float qmv_apply_act(int act, float g, float u)
+  {
+    if (act == 1) // silu — identical expression to silu_mul_f32_kernel
+    {
+      const float s = 1.0f / (1.0f + __expf(-g));
+      return (g * s) * u;
+    }
+    if (act == 2) // gelu — identical expression to gelu_mul_f32_kernel
+    {
+      const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+      const float a = 0.5f * g * (1.0f + static_cast<float>(tanh(static_cast<double>(inner))));
+      return a * u;
+    }
+    return u;
+  }
+
+  // Row dot-product with the activation mode compiled in (ACT: 0 none,
+  // 1 silu, 2 gelu) so the act == 0 decode path has no per-element branch and
+  // unrolls cleanly. Bit-identical to the legacy xshared kernel per row.
+  extern "C++" {
+  template <int ACT>
+  __device__ __forceinline__ void qmv_row_dot(
+      const int8_t *__restrict__ q, const float *__restrict__ scales,
+      const float *__restrict__ xUp, const float *__restrict__ xGate,
+      int row_block_base, int full_blocks, int blocksPerRow, int cols,
+      int lane, float &sum)
+  {
+    int b = 0;
+    for (; b + QMV_UNROLL <= full_blocks; b += QMV_UNROLL)
+    {
+      // One coalesced 128B scale load per warp covers QMV_UNROLL blocks; the
+      // per-block scale is then broadcast with a shuffle. This keeps the
+      // scale stream from doubling the L2 sector traffic (a warp-uniform
+      // scalar load per block costs one 32B sector per 32 weight bytes).
+      // The shuffled value is bit-identical to a direct load of scales[bb].
+      const float sv = __ldg(scales + row_block_base + b + lane);
+      int8_t qv[QMV_UNROLL];
+      float xv[QMV_UNROLL];
+#pragma unroll
+      for (int u = 0; u < QMV_UNROLL; u++)
+      {
+        const int bb = row_block_base + b + u;
+        const int c = (b + u) * 32 + lane;
+        qv[u] = __ldg(q + (size_t)bb * 32 + lane);
+        if (ACT == 0)
+          xv[u] = __ldg(xUp + c);
+        else
+          xv[u] = qmv_apply_act(ACT, __ldg(xGate + c), __ldg(xUp + c));
+      }
+#pragma unroll
+      for (int u = 0; u < QMV_UNROLL; u++)
+      {
+        const float s = __shfl_sync(0xffffffffu, sv, u);
+        if (s != 0.0f)
+          sum = fmaf(s * static_cast<float>(qv[u]), xv[u], sum);
+      }
+    }
+    for (; b < full_blocks; b++)
+    {
+      const float s = __ldg(scales + row_block_base + b);
+      if (s == 0.0f)
+        continue;
+      const int8_t qv = __ldg(q + (size_t)(row_block_base + b) * 32 + lane);
+      const int c = b * 32 + lane;
+      const float xv = (ACT == 0) ? __ldg(xUp + c)
+                                  : qmv_apply_act(ACT, __ldg(xGate + c), __ldg(xUp + c));
+      sum = fmaf(s * static_cast<float>(qv), xv, sum);
+    }
+    if (full_blocks < blocksPerRow)
+    {
+      const int rem = cols - (full_blocks << 5);
+      if (rem > 0 && lane < rem)
+      {
+        const float s = __ldg(scales + row_block_base + full_blocks);
+        if (s != 0.0f)
+        {
+          const int8_t qv = __ldg(q + (size_t)(row_block_base + full_blocks) * 32 + lane);
+          const int c = (full_blocks * 32) + lane;
+          const float xv = (ACT == 0) ? __ldg(xUp + c)
+                                      : qmv_apply_act(ACT, __ldg(xGate + c), __ldg(xUp + c));
+          sum = fmaf(s * static_cast<float>(qv), xv, sum);
+        }
+      }
+    }
+  }
+
+  } // extern "C++"
+
+  __global__ void quant_matvec_int8_blocks_f32_multi_act_kernel(
+      QuantMatVecSegArray sa,
+      const float *__restrict__ xUp,
+      const float *__restrict__ xGate, // may be null when act == 0
+      int act,
+      int cols,
+      int blocksPerRow)
+  {
+    const QuantMatVecSeg *segs = sa.seg;
+    const int nSegs = sa.nSegs;
+    const int totalRows = sa.totalRows;
+
+    const int lane = threadIdx.x & (WARP_SIZE - 1);
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int wpb = blockDim.x / WARP_SIZE;
+
+    // Resolve this warp's global row to (segment, local row).
+    const int grow = blockIdx.x * wpb + warp;
+    int seg = 0;
+    int lrow = grow;
+    while (seg < nSegs - 1 && lrow >= segs[seg].rows)
+    {
+      lrow -= segs[seg].rows;
+      seg++;
+    }
+    if (grow >= totalRows || lrow >= segs[seg].rows)
+      return;
+
+    const int8_t *q = segs[seg].q;
+    const float *scales = segs[seg].scales;
+    const int row_block_base = lrow * blocksPerRow;
+    const int full_blocks = min(blocksPerRow, cols >> 5);
+
+    float sum = 0.0f;
+    if (act == 0)
+      qmv_row_dot<0>(q, scales, xUp, xGate, row_block_base, full_blocks,
+                     blocksPerRow, cols, lane, sum);
+    else if (act == 1)
+      qmv_row_dot<1>(q, scales, xUp, xGate, row_block_base, full_blocks,
+                     blocksPerRow, cols, lane, sum);
+    else
+      qmv_row_dot<2>(q, scales, xUp, xGate, row_block_base, full_blocks,
+                     blocksPerRow, cols, lane, sum);
+
+    const float warp_sum = warp_reduce_sum(sum);
+    if (lane == 0)
+    {
+      segs[seg].y[lrow] = warp_sum;
+    }
+  }
+
+  __global__ void softmax_rows_optimized_kernel(float *__restrict__ __align__(16)
+                                                    data,
+                                                int rows, int cols)
+  {
+    __shared__ float shared_max[8];
+    __shared__ float shared_sum[8];
+
+    const int row = blockIdx.x;
+    if (row >= rows)
+      return;
+
+    const int tid = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const int warp = tid / WARP_SIZE;
+    const int warps_per_block = blockDim.x / WARP_SIZE;
+
+    float *row_ptr = data + static_cast<size_t>(row) * cols;
+    // The float4 loads need a 16-byte aligned address. The base pointer is
+    // 16-byte aligned, so a row starts aligned exactly when its element offset
+    // is a multiple of four; rows of widths that are not a multiple of four
+    // alternate between aligned and unaligned. Keep the vector path for
+    // aligned rows and use scalar loads for the others (including the tail of
+    // an aligned row whose width is not a multiple of four).
+    const bool vectorized = (static_cast<size_t>(row) * cols & 3) == 0;
+
+    float local_max = -INFINITY;
+    for (int i = tid * 4; i < cols; i += blockDim.x * 4)
+    {
+      if (vectorized && i + 3 < cols)
+      {
+        float4 vals = reinterpret_cast<float4 *>(&row_ptr[i])[0];
+        local_max =
+            fmaxf(local_max, fmaxf(fmaxf(vals.x, vals.y), fmaxf(vals.z, vals.w)));
+      }
+      else
+      {
+#pragma unroll
+        for (int j = 0; j < 4 && (i + j) < cols; j++)
+        {
+          local_max = fmaxf(local_max, row_ptr[i + j]);
+        }
+      }
+    }
+
+    float warp_max = warp_reduce_max(local_max);
+    if (lane == 0)
+      shared_max[warp] = warp_max;
+    __syncthreads();
+
+    if (warp == 0)
+    {
+      float val = (lane < warps_per_block) ? shared_max[lane] : -INFINITY;
+      float block_max = warp_reduce_max(val);
+      if (lane == 0)
+        shared_max[0] = block_max;
+    }
+    __syncthreads();
+
+    const float row_max = shared_max[0];
+
+    float local_sum = 0.0f;
+    for (int i = tid * 4; i < cols; i += blockDim.x * 4)
+    {
+      if (vectorized && i + 3 < cols)
+      {
+        float4 vals = reinterpret_cast<float4 *>(&row_ptr[i])[0];
+        vals.x = __expf(vals.x - row_max);
+        vals.y = __expf(vals.y - row_max);
+        vals.z = __expf(vals.z - row_max);
+        vals.w = __expf(vals.w - row_max);
+        local_sum += vals.x + vals.y + vals.z + vals.w;
+        reinterpret_cast<float4 *>(&row_ptr[i])[0] = vals;
+      }
+      else
+      {
+#pragma unroll
+        for (int j = 0; j < 4 && (i + j) < cols; j++)
+        {
+          float e = __expf(row_ptr[i + j] - row_max);
+          row_ptr[i + j] = e;
+          local_sum += e;
+        }
+      }
+    }
+
+    float warp_sum = warp_reduce_sum(local_sum);
+    if (lane == 0)
+      shared_sum[warp] = warp_sum;
+    __syncthreads();
+
+    if (warp == 0)
+    {
+      float val = (lane < warps_per_block) ? shared_sum[lane] : 0.0f;
+      float block_sum = warp_reduce_sum(val);
+      if (lane == 0)
+        shared_sum[0] = block_sum;
+    }
+    __syncthreads();
+
+    float inv_sum = 1.0f / (shared_sum[0] + FLT_EPSILON);
+
+    for (int i = tid * 4; i < cols; i += blockDim.x * 4)
+    {
+      if (vectorized && i + 3 < cols)
+      {
+        float4 vals = reinterpret_cast<float4 *>(&row_ptr[i])[0];
+        vals.x *= inv_sum;
+        vals.y *= inv_sum;
+        vals.z *= inv_sum;
+        vals.w *= inv_sum;
+        reinterpret_cast<float4 *>(&row_ptr[i])[0] = vals;
+      }
+      else
+      {
+#pragma unroll
+        for (int j = 0; j < 4 && (i + j) < cols; j++)
+        {
+          row_ptr[i + j] *= inv_sum;
+        }
+      }
+    }
+  }
+
+  __global__ void
+  quant_matvec_q4_f32_kernel(const uint8_t *__restrict__ q_data,
+                             const uint16_t *__restrict__ scales_f16,
+                             const float *__restrict__ x, float *__restrict__ y,
+                             int rows, int blocks_per_row, int cols)
+  {
+    const int tid = threadIdx.x;
+    const int lane = tid & (WARP_SIZE - 1);
+    const int warp = tid / WARP_SIZE;
+    const int warps_per_block = blockDim.x / WARP_SIZE;
+    const int row = blockIdx.x * warps_per_block + warp;
+    if (row >= rows)
+      return;
+
+    float sum = 0.0f;
+    const int row_block_base = row * blocks_per_row;
+    const int full_blocks = min(blocks_per_row, cols >> 5);
+
+    for (int b = 0; b < full_blocks; b++)
+    {
+      const float s = f16_to_f32(__ldg(scales_f16 + row_block_base + b));
+      if (s == 0.0f)
+      {
+        continue;
+      }
+      const uint8_t *qb = q_data + (row_block_base + b) * 16;
+      const uint8_t packed = __ldg(qb + (lane >> 1));
+      const int8_t qv = decode_q4_nibble(packed, lane);
+      const float xv = __ldg(x + b * 32 + lane);
+      sum = fmaf(s * static_cast<float>(qv), xv, sum);
+    }
+
+    if (full_blocks < blocks_per_row)
+    {
+      const int rem = cols - (full_blocks << 5);
+      if (rem > 0 && lane < rem)
+      {
+        const float s =
+            f16_to_f32(__ldg(scales_f16 + row_block_base + full_blocks));
+        if (s != 0.0f)
+        {
+          const uint8_t *qb = q_data + (row_block_base + full_blocks) * 16;
+          const uint8_t packed = __ldg(qb + (lane >> 1));
+          const int8_t qv = decode_q4_nibble(packed, lane);
+          const float xv = __ldg(x + full_blocks * 32 + lane);
+          sum = fmaf(s * static_cast<float>(qv), xv, sum);
+        }
+      }
+    }
+
+    const float warp_sum = warp_reduce_sum(sum);
+    if (lane == 0)
+    {
+      y[row] = warp_sum;
+    }
+  }
+
+  __global__ void quant_matvec_q4_f32_xshared_kernel(
+      const uint8_t *__restrict__ q_data, const uint16_t *__restrict__ scales_f16,
+      const float *__restrict__ x, float *__restrict__ y, int rows,
+      int blocks_per_row, int cols)
+  {
+    extern __shared__ float shared_x[];
+
+    const int tid = threadIdx.x;
+    for (int i = tid; i < cols; i += blockDim.x)
+    {
+      shared_x[i] = __ldg(x + i);
+    }
+    __syncthreads();
+
+    const int lane = tid & (WARP_SIZE - 1);
+    const int warp = tid / WARP_SIZE;
+    const int warps_per_block = blockDim.x / WARP_SIZE;
+    const int row = blockIdx.x * warps_per_block + warp;
+    if (row >= rows)
+      return;
+
+    float sum = 0.0f;
+    const int row_block_base = row * blocks_per_row;
+    const int full_blocks = min(blocks_per_row, cols >> 5);
+
+    for (int b = 0; b < full_blocks; b++)
+    {
+      const float s = f16_to_f32(__ldg(scales_f16 + row_block_base + b));
+      if (s == 0.0f)
+      {
+        continue;
+      }
+      const uint8_t *qb = q_data + (row_block_base + b) * 16;
+      const uint8_t packed = __ldg(qb + (lane >> 1));
+      const int8_t qv = decode_q4_nibble(packed, lane);
+      sum = fmaf(s * static_cast<float>(qv), shared_x[b * 32 + lane], sum);
+    }
+
+    if (full_blocks < blocks_per_row)
+    {
+      const int rem = cols - (full_blocks << 5);
+      if (rem > 0 && lane < rem)
+      {
+        const float s =
+            f16_to_f32(__ldg(scales_f16 + row_block_base + full_blocks));
+        if (s != 0.0f)
+        {
+          const uint8_t *qb = q_data + (row_block_base + full_blocks) * 16;
+          const uint8_t packed = __ldg(qb + (lane >> 1));
+          const int8_t qv = decode_q4_nibble(packed, lane);
+          sum = fmaf(s * static_cast<float>(qv),
+                     shared_x[(full_blocks * 32) + lane], sum);
+        }
+      }
+    }
+
+    const float warp_sum = warp_reduce_sum(sum);
+    if (lane == 0)
+    {
+      y[row] = warp_sum;
+    }
+  }
+
+  __global__ void
+  quant_matvec_k4_f32_kernel(const uint8_t *__restrict__ q_data,
+                             const uint16_t *__restrict__ super_scales_f16,
+                             const uint8_t *__restrict__ sub_scales,
+                             const float *__restrict__ x, float *__restrict__ y,
+                             int rows, int blocks_per_row, int cols)
+  {
+    const int tid = threadIdx.x;
+    const int lane = tid & (WARP_SIZE - 1);
+    const int warp = tid / WARP_SIZE;
+    const int warps_per_block = blockDim.x / WARP_SIZE;
+    const int row = blockIdx.x * warps_per_block + warp;
+    if (row >= rows)
+      return;
+
+    const int super_blocks_per_row = (blocks_per_row + 7) / 8;
+    float sum = 0.0f;
+    const int row_block_base = row * blocks_per_row;
+    const int row_super_base = row * super_blocks_per_row;
+    const int full_blocks = min(blocks_per_row, cols >> 5);
+
+    for (int b = 0; b < full_blocks; b++)
+    {
+      const float super_scale =
+          f16_to_f32(__ldg(super_scales_f16 + row_super_base + (b >> 3)));
+      const uint8_t u6 = __ldg(sub_scales + row_block_base + b) & 0x3F;
+      if (super_scale == 0.0f || u6 == 0)
+      {
+        continue;
+      }
+      const float s = super_scale * (static_cast<float>(u6) * (1.0f / 32.0f));
+      const uint8_t *qb = q_data + (row_block_base + b) * 16;
+      const uint8_t packed = __ldg(qb + (lane >> 1));
+      const int8_t qv = decode_q4_nibble(packed, lane);
+      const float xv = __ldg(x + b * 32 + lane);
+      sum = fmaf(s * static_cast<float>(qv), xv, sum);
+    }
+
+    if (full_blocks < blocks_per_row)
+    {
+      const int rem = cols - (full_blocks << 5);
+      if (rem > 0 && lane < rem)
+      {
+        const float super_scale =
+            f16_to_f32(__ldg(super_scales_f16 + row_super_base + (full_blocks >> 3)));
+        const uint8_t u6 = __ldg(sub_scales + row_block_base + full_blocks) & 0x3F;
+        if (super_scale != 0.0f && u6 != 0)
+        {
+          const float s = super_scale * (static_cast<float>(u6) * (1.0f / 32.0f));
+          const uint8_t *qb = q_data + (row_block_base + full_blocks) * 16;
+          const uint8_t packed = __ldg(qb + (lane >> 1));
+          const int8_t qv = decode_q4_nibble(packed, lane);
+          const float xv = __ldg(x + full_blocks * 32 + lane);
+          sum = fmaf(s * static_cast<float>(qv), xv, sum);
+        }
+      }
+    }
+
+    const float warp_sum = warp_reduce_sum(sum);
+    if (lane == 0)
+    {
+      y[row] = warp_sum;
+    }
+  }
+
+  __global__ void quant_matvec_k4_f32_xshared_kernel(
+      const uint8_t *__restrict__ q_data,
+      const uint16_t *__restrict__ super_scales_f16,
+      const uint8_t *__restrict__ sub_scales,
+      const float *__restrict__ x, float *__restrict__ y,
+      int rows, int blocks_per_row, int cols)
+  {
+    extern __shared__ float shared_x[];
+
+    const int tid = threadIdx.x;
+    for (int i = tid; i < cols; i += blockDim.x)
+    {
+      shared_x[i] = __ldg(x + i);
+    }
+    __syncthreads();
+
+    const int lane = tid & (WARP_SIZE - 1);
+    const int warp = tid / WARP_SIZE;
+    const int warps_per_block = blockDim.x / WARP_SIZE;
+    const int row = blockIdx.x * warps_per_block + warp;
+    if (row >= rows)
+      return;
+
+    const int super_blocks_per_row = (blocks_per_row + 7) / 8;
+    float sum = 0.0f;
+    const int row_block_base = row * blocks_per_row;
+    const int row_super_base = row * super_blocks_per_row;
+    const int full_blocks = min(blocks_per_row, cols >> 5);
+
+    for (int b = 0; b < full_blocks; b++)
+    {
+      const float super_scale =
+          f16_to_f32(__ldg(super_scales_f16 + row_super_base + (b >> 3)));
+      const uint8_t u6 = __ldg(sub_scales + row_block_base + b) & 0x3F;
+      if (super_scale == 0.0f || u6 == 0)
+      {
+        continue;
+      }
+      const float s = super_scale * (static_cast<float>(u6) * (1.0f / 32.0f));
+      const uint8_t *qb = q_data + (row_block_base + b) * 16;
+      const uint8_t packed = __ldg(qb + (lane >> 1));
+      const int8_t qv = decode_q4_nibble(packed, lane);
+      sum = fmaf(s * static_cast<float>(qv), shared_x[b * 32 + lane], sum);
+    }
+
+    if (full_blocks < blocks_per_row)
+    {
+      const int rem = cols - (full_blocks << 5);
+      if (rem > 0 && lane < rem)
+      {
+        const float super_scale =
+            f16_to_f32(__ldg(super_scales_f16 + row_super_base + (full_blocks >> 3)));
+        const uint8_t u6 = __ldg(sub_scales + row_block_base + full_blocks) & 0x3F;
+        if (super_scale != 0.0f && u6 != 0)
+        {
+          const float s = super_scale * (static_cast<float>(u6) * (1.0f / 32.0f));
+          const uint8_t *qb = q_data + (row_block_base + full_blocks) * 16;
+          const uint8_t packed = __ldg(qb + (lane >> 1));
+          const int8_t qv = decode_q4_nibble(packed, lane);
+          sum = fmaf(s * static_cast<float>(qv),
+                     shared_x[(full_blocks * 32) + lane], sum);
+        }
+      }
+    }
+
+    const float warp_sum = warp_reduce_sum(sum);
+    if (lane == 0)
+    {
+      y[row] = warp_sum;
+    }
+  }
+
+  __global__ void dequantize_q4_to_f16_kernel(
+      const uint8_t *__restrict__ q_data, const uint16_t *__restrict__ scales_f16,
+      uint16_t *__restrict__ out_f16, int rows, int blocks_per_row, int cols)
+  {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = rows * cols;
+    if (idx >= total)
+      return;
+
+    const int row = idx / cols;
+    const int col = idx - row * cols;
+    const int block = col >> 5; // /32
+    const int in_block = col & 31;
+
+    const int row_block_base = row * blocks_per_row;
+    const float s = f16_to_f32(scales_f16[row_block_base + block]);
+    if (s == 0.0f)
+    {
+      out_f16[idx] = __half_as_ushort(__float2half(0.0f));
+      return;
+    }
+
+    const uint8_t packed =
+        q_data[(row_block_base + block) * 16 + (in_block >> 1)];
+    const int8_t qv = decode_q4_nibble(packed, in_block);
+    out_f16[idx] = __half_as_ushort(__float2half(s * static_cast<float>(qv)));
+  }
+
+  __global__ void
+  dequantize_k4_to_f16_kernel(const uint8_t *__restrict__ q_data,
+                              const uint16_t *__restrict__ super_scales_f16,
+                              const uint8_t *__restrict__ sub_scales,
+                              uint16_t *__restrict__ out_f16, int rows,
+                              int blocks_per_row, int cols)
+  {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = rows * cols;
+    if (idx >= total)
+      return;
+
+    const int row = idx / cols;
+    const int col = idx - row * cols;
+    const int block = col >> 5; // /32
+    const int in_block = col & 31;
+
+    const int row_block_base = row * blocks_per_row;
+    const int super_blocks_per_row = (blocks_per_row + 7) / 8;
+    const int row_super_base = row * super_blocks_per_row;
+
+    const float super_scale =
+        f16_to_f32(super_scales_f16[row_super_base + (block / 8)]);
+    const uint8_t u6 = sub_scales[row_block_base + block] & 0x3F;
+    if (super_scale == 0.0f || u6 == 0)
+    {
+      out_f16[idx] = __half_as_ushort(__float2half(0.0f));
+      return;
+    }
+    const float s = super_scale * (static_cast<float>(u6) * (1.0f / 32.0f));
+    const uint8_t packed =
+        q_data[(row_block_base + block) * 16 + (in_block >> 1)];
+    const int8_t qv = decode_q4_nibble(packed, in_block);
+    out_f16[idx] = __half_as_ushort(__float2half(s * static_cast<float>(qv)));
+  }
+
+  __global__ void silu_mul_f32_kernel(const float *__restrict__ gate,
+                                      const float *__restrict__ up,
+                                      float *__restrict__ out, int n)
+  {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n)
+      return;
+    const float g = gate[idx];
+    const float u = up[idx];
+    const float s = 1.0f / (1.0f + __expf(-g));
+    out[idx] = (g * s) * u;
+  }
+
+  __global__ void gelu_mul_f32_kernel(const float *__restrict__ gate,
+                                      const float *__restrict__ up,
+                                      float *__restrict__ out, int n)
+  {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n)
+      return;
+    const float g = gate[idx];
+    const float u = up[idx];
+    const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+    const float act = 0.5f * g * (1.0f + static_cast<float>(tanh(static_cast<double>(inner))));
+    out[idx] = act * u;
+  }
+
+  __global__ void convert_f32_to_f16_kernel(const float *__restrict__ in,
+                                            uint16_t *__restrict__ out, int n)
+  {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n)
+      return;
+    out[idx] = __half_as_ushort(__float2half(in[idx]));
+  }
+
+  __device__ __forceinline__ uint16_t f32_to_bf16(float f)
+  {
+    uint32_t i = __float_as_uint(f);
+    uint32_t r = i + 0x7FFF + ((i >> 16) & 1);
+    return static_cast<uint16_t>(r >> 16);
+  }
+
+  __global__ void convert_f32_to_bf16_kernel(const float *__restrict__ in,
+                                             uint16_t *__restrict__ out, int n)
+  {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n)
+      return;
+    out[idx] = f32_to_bf16(in[idx]);
+  }
+
+  __global__ void argmax_f32_kernel(const float *__restrict__ x, int n,
+                                    int *__restrict__ out_idx)
+  {
+    extern __shared__ unsigned char smem[];
+    float *s_val = reinterpret_cast<float *>(smem);
+    int *s_idx = reinterpret_cast<int *>(s_val + blockDim.x);
+
+    const int tid = threadIdx.x;
+    float best_val = -FLT_MAX;
+    int best_idx = 0;
+    for (int i = tid; i < n; i += blockDim.x)
+    {
+      const float v = x[i];
+      if (v > best_val)
+      {
+        best_val = v;
+        best_idx = i;
+      }
+    }
+    s_val[tid] = best_val;
+    s_idx[tid] = best_idx;
+    __syncthreads();
+
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1)
+    {
+      if (tid < stride)
+      {
+        const float v = s_val[tid + stride];
+        const int idx = s_idx[tid + stride];
+        if (v > s_val[tid])
+        {
+          s_val[tid] = v;
+          s_idx[tid] = idx;
+        }
+      }
+      __syncthreads();
+    }
+    if (tid == 0)
+    {
+      out_idx[0] = s_idx[0];
+    }
+  }
+
+  __global__ void attention_inner_f16_cache_f32_kernel(
+      const float *__restrict__ q, const uint16_t *__restrict__ cache_k,
+      const uint16_t *__restrict__ cache_v, float *__restrict__ out, int pos,
+      int start, int kv_stride, int head_dim, int n_head, int kv_heads,
+      int cache_len, float scale, float softcap)
+  {
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (h >= n_head)
+      return;
+
+    const int kv_head = (h * kv_heads) / n_head;
+    const float *qh = q + h * head_dim;
+    float *out_h = out + h * head_dim;
+
+    for (int d = tid; d < head_dim; d += blockDim.x)
+    {
+      out_h[d] = 0.0f;
+    }
+    __syncthreads();
+
+    __shared__ float partial[256];
+    __shared__ float s_m;
+    __shared__ float s_l;
+    __shared__ float s_alpha;
+    __shared__ float s_beta;
+
+    if (tid == 0)
+    {
+      s_m = -INFINITY;
+      s_l = 0.0f;
+    }
+    __syncthreads();
+
+    const bool use_ring = cache_len > 0 && cache_len < (pos + 1);
+
+    for (int t = start; t <= pos; t++)
+    {
+      const int cache_pos = use_ring ? (t % cache_len) : t;
+      const int k_base = cache_pos * kv_stride + kv_head * head_dim;
+
+      float dot_part = 0.0f;
+      for (int d = tid; d < head_dim; d += blockDim.x)
+      {
+        const float kf = f16_to_f32(cache_k[k_base + d]);
+        dot_part += qh[d] * kf;
+      }
+      partial[tid] = dot_part;
+      __syncthreads();
+
+      for (int stride = blockDim.x / 2; stride > 0; stride >>= 1)
+      {
+        if (tid < stride)
+        {
+          partial[tid] += partial[tid + stride];
+        }
+        __syncthreads();
+      }
+
+      if (tid == 0)
+      {
+        float s = partial[0] * scale;
+        if (softcap > 0.0f)
+        {
+          s = tanhf(s / softcap) * softcap;
+        }
+        const float m_new = fmaxf(s_m, s);
+        s_alpha = __expf(s_m - m_new);
+        s_beta = __expf(s - m_new);
+        s_l = s_l * s_alpha + s_beta;
+        s_m = m_new;
+      }
+      __syncthreads();
+
+      const int v_base = cache_pos * kv_stride + kv_head * head_dim;
+      for (int d = tid; d < head_dim; d += blockDim.x)
+      {
+        const float vf = f16_to_f32(cache_v[v_base + d]);
+        out_h[d] = out_h[d] * s_alpha + s_beta * vf;
+      }
+      __syncthreads();
+    }
+
+    for (int d = tid; d < head_dim; d += blockDim.x)
+    {
+      out_h[d] = out_h[d] / (s_l + 1e-12f);
+    }
+  }
+
+  // Batched variant of attention_inner_f16_cache_f32_kernel. One block per
+  // (query row, head) pair: blockIdx.x selects the query row and blockIdx.y the
+  // head, so a single launch processes `n_tokens` rows. Query row `row` lives
+  // at q + row*n_head*head_dim and attends ring positions 0..(start_pos+row)
+  // with a zero window start. The per-block body is the same online-softmax
+  // recurrence as the single-query kernel, so the result is bit-identical to
+  // calling it once per row with pos = start_pos + row and start = 0.
+  __global__ void attention_inner_f16_cache_f32_batch_kernel(
+      const float *__restrict__ q, const uint16_t *__restrict__ cache_k,
+      const uint16_t *__restrict__ cache_v, float *__restrict__ out,
+      int n_tokens, int start_pos, int kv_stride, int head_dim, int n_head,
+      int kv_heads, int cache_len, float scale, float softcap, int window)
+  {
+    const int row = blockIdx.x;
+    const int h = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (row >= n_tokens || h >= n_head)
+      return;
+
+    const int pos = start_pos + row;
+    const int start = window > 0 ? max(pos - window + 1, 0) : 0;
+    const int kv_head = (h * kv_heads) / n_head;
+    const float *qh = q + ((size_t)row * n_head + h) * head_dim;
+    float *out_h = out + ((size_t)row * n_head + h) * head_dim;
+
+    for (int d = tid; d < head_dim; d += blockDim.x)
+    {
+      out_h[d] = 0.0f;
+    }
+    __syncthreads();
+
+    __shared__ float partial[256];
+    __shared__ float s_m;
+    __shared__ float s_l;
+    __shared__ float s_alpha;
+    __shared__ float s_beta;
+
+    if (tid == 0)
+    {
+      s_m = -INFINITY;
+      s_l = 0.0f;
+    }
+    __syncthreads();
+
+    const bool use_ring = cache_len > 0 && cache_len < (pos + 1);
+
+    for (int t = start; t <= pos; t++)
+    {
+      const int cache_pos = use_ring ? (t % cache_len) : t;
+      const int k_base = cache_pos * kv_stride + kv_head * head_dim;
+
+      float dot_part = 0.0f;
+      for (int d = tid; d < head_dim; d += blockDim.x)
+      {
+        const float kf = f16_to_f32(cache_k[k_base + d]);
+        dot_part += qh[d] * kf;
+      }
+      partial[tid] = dot_part;
+      __syncthreads();
+
+      for (int stride = blockDim.x / 2; stride > 0; stride >>= 1)
+      {
+        if (tid < stride)
+        {
+          partial[tid] += partial[tid + stride];
+        }
+        __syncthreads();
+      }
+
+      if (tid == 0)
+      {
+        float s = partial[0] * scale;
+        if (softcap > 0.0f)
+        {
+          s = tanhf(s / softcap) * softcap;
+        }
+        const float m_new = fmaxf(s_m, s);
+        s_alpha = __expf(s_m - m_new);
+        s_beta = __expf(s - m_new);
+        s_l = s_l * s_alpha + s_beta;
+        s_m = m_new;
+      }
+      __syncthreads();
+
+      const int v_base = cache_pos * kv_stride + kv_head * head_dim;
+      for (int d = tid; d < head_dim; d += blockDim.x)
+      {
+        const float vf = f16_to_f32(cache_v[v_base + d]);
+        out_h[d] = out_h[d] * s_alpha + s_beta * vf;
+      }
+      __syncthreads();
+    }
+
+    for (int d = tid; d < head_dim; d += blockDim.x)
+    {
+      out_h[d] = out_h[d] / (s_l + 1e-12f);
+    }
+  }
+  __global__ void attention_inner_mixed_cache_f32_kernel(
+      const float *__restrict__ q,
+      const uint16_t *__restrict__ cache_k_f16,
+      const uint16_t *__restrict__ cache_v_f16,
+      const int8_t *__restrict__ cache_k_q8,
+      const int8_t *__restrict__ cache_v_q8,
+      const float *__restrict__ cache_k_scales,
+      const float *__restrict__ cache_v_scales,
+      float *__restrict__ out,
+      int use_q8_k, int use_q8_v, int pos, int start, int kv_stride, int head_dim,
+      int n_head, int kv_heads, int cache_len, float scale, float softcap)
+  {
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & (WARP_SIZE - 1);
+    const int warp = tid / WARP_SIZE;
+    const int warp_count = blockDim.x / WARP_SIZE;
+
+    if (h >= n_head)
+      return;
+
+    const int kv_head = (h * kv_heads) / n_head;
+    const float *qh = q + h * head_dim;
+    float *out_h = out + h * head_dim;
+    const bool use_q8_k_cache = use_q8_k != 0;
+    const bool use_q8_v_cache = use_q8_v != 0;
+    const bool register_out = head_dim <= blockDim.x;
+
+    float out_acc = 0.0f;
+
+    // Zero out shared/global memory if not using the register optimization
+    if (!register_out)
+    {
+      for (int d = tid; d < head_dim; d += blockDim.x)
+      {
+        out_h[d] = 0.0f;
+      }
+      __syncthreads();
+    }
+
+    __shared__ float partial[WARP_SIZE];
+    __shared__ float s_m;
+    __shared__ float s_l;
+    __shared__ float s_alpha;
+    __shared__ float s_beta;
+
+    if (tid == 0)
+    {
+      s_m = -INFINITY;
+      s_l = 0.0f;
+    }
+    __syncthreads();
+
+    // Reusable constants for block-wise indexing
+    const int blocks_per_head = head_dim / 32;
+    const int scale_stride = kv_stride / 32;
+
+    const bool use_ring = cache_len > 0 && cache_len < (pos + 1);
+
+    for (int t = start; t <= pos; t++)
+    {
+      const int cache_pos = use_ring ? (t % cache_len) : t;
+      const int kv_base = cache_pos * kv_stride + kv_head * head_dim;
+      const int head_scale_base = (cache_pos * scale_stride) + (kv_head * blocks_per_head);
+
+      // --- 1. Dot Product (Q @ K) ---
+      float dot_part = 0.0f;
+      if (use_q8_k_cache)
+      {
+        const int8_t *k_q8 = cache_k_q8 + kv_base;
+        for (int d = tid; d < head_dim; d += blockDim.x)
+        {
+          float k_scale = cache_k_scales[head_scale_base + (d / 32)];
+          dot_part += qh[d] * (static_cast<float>(k_q8[d]) * k_scale);
+        }
+      }
+      else
+      {
+        const uint16_t *k_f16 = cache_k_f16 + kv_base;
+        for (int d = tid; d < head_dim; d += blockDim.x)
+        {
+          dot_part += qh[d] * f16_to_f32(k_f16[d]);
+        }
+      }
+
+      // Intra-block reduction for dot product
+      dot_part = warp_reduce_sum(dot_part);
+      if (lane == 0)
+        partial[warp] = dot_part;
+      __syncthreads();
+
+      if (warp == 0)
+      {
+        float block_dot = (lane < warp_count) ? partial[lane] : 0.0f;
+        block_dot = warp_reduce_sum(block_dot);
+        if (lane == 0)
+          partial[0] = block_dot;
+      }
+      __syncthreads();
+
+      // --- 2. Online Softmax Update ---
+      if (tid == 0)
+      {
+        float s = partial[0] * scale;
+        if (softcap > 0.0f)
+          s = tanhf(s / softcap) * softcap;
+
+        const float m_new = fmaxf(s_m, s);
+        s_alpha = __expf(s_m - m_new);
+        s_beta = __expf(s - m_new);
+        s_l = s_l * s_alpha + s_beta;
+        s_m = m_new;
+      }
+      __syncthreads();
+
+      // --- 3. Weighted Sum (Score @ V) ---
+      if (register_out)
+      {
+        if (tid < head_dim)
+        {
+          float v_val;
+          if (use_q8_v_cache)
+          {
+            float v_scale = cache_v_scales[head_scale_base + (tid / 32)];
+            v_val = static_cast<float>(cache_v_q8[kv_base + tid]) * v_scale;
+          }
+          else
+          {
+            v_val = f16_to_f32(cache_v_f16[kv_base + tid]);
+          }
+          out_acc = out_acc * s_alpha + s_beta * v_val;
+        }
+      }
+      else
+      {
+        for (int d = tid; d < head_dim; d += blockDim.x)
+        {
+          float v_val;
+          if (use_q8_v_cache)
+          {
+            float v_scale = cache_v_scales[head_scale_base + (d / 32)];
+            v_val = static_cast<float>(cache_v_q8[kv_base + d]) * v_scale;
+          }
+          else
+          {
+            v_val = f16_to_f32(cache_v_f16[kv_base + d]);
+          }
+          out_h[d] = out_h[d] * s_alpha + s_beta * v_val;
+        }
+      }
+      __syncthreads();
+    }
+
+    // --- 4. Final Normalization ---
+    const float inv_l = 1.0f / (s_l + 1e-12f);
+    if (register_out)
+    {
+      if (tid < head_dim)
+        out_h[tid] = out_acc * inv_l;
+    }
+    else
+    {
+      for (int d = tid; d < head_dim; d += blockDim.x)
+      {
+        out_h[d] *= inv_l;
+      }
+    }
+  }
+
+  // Batched variant of attention_inner_mixed_cache_f32_kernel. Same (query row,
+  // head) block mapping and the same online-softmax recurrence as the
+  // single-query mixed kernel; query row `row` lives at q +
+  // row*n_head*head_dim and attends ring positions 0..(start_pos+row) with a
+  // zero window start. Numerically identical to calling the single-query mixed
+  // kernel once per row with pos = start_pos + row and start = 0.
+  __global__ void attention_inner_mixed_cache_f32_batch_kernel(
+      const float *__restrict__ q,
+      const uint16_t *__restrict__ cache_k_f16,
+      const uint16_t *__restrict__ cache_v_f16,
+      const int8_t *__restrict__ cache_k_q8,
+      const int8_t *__restrict__ cache_v_q8,
+      const float *__restrict__ cache_k_scales,
+      const float *__restrict__ cache_v_scales,
+      float *__restrict__ out,
+      int use_q8_k, int use_q8_v, int n_tokens, int start_pos, int kv_stride,
+      int head_dim, int n_head, int kv_heads, int cache_len, float scale,
+      float softcap, int window)
+  {
+    const int row = blockIdx.x;
+    const int h = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int lane = tid & (WARP_SIZE - 1);
+    const int warp = tid / WARP_SIZE;
+    const int warp_count = blockDim.x / WARP_SIZE;
+
+    if (row >= n_tokens || h >= n_head)
+      return;
+
+    const int pos = start_pos + row;
+    const int start = window > 0 ? max(pos - window + 1, 0) : 0;
+    const int kv_head = (h * kv_heads) / n_head;
+    const float *qh = q + ((size_t)row * n_head + h) * head_dim;
+    float *out_h = out + ((size_t)row * n_head + h) * head_dim;
+    const bool use_q8_k_cache = use_q8_k != 0;
+    const bool use_q8_v_cache = use_q8_v != 0;
+    const bool register_out = head_dim <= blockDim.x;
+
+    float out_acc = 0.0f;
+
+    // Zero out shared/global memory if not using the register optimization
+    if (!register_out)
+    {
+      for (int d = tid; d < head_dim; d += blockDim.x)
+      {
+        out_h[d] = 0.0f;
+      }
+      __syncthreads();
+    }
+
+    __shared__ float partial[WARP_SIZE];
+    __shared__ float s_m;
+    __shared__ float s_l;
+    __shared__ float s_alpha;
+    __shared__ float s_beta;
+
+    if (tid == 0)
+    {
+      s_m = -INFINITY;
+      s_l = 0.0f;
+    }
+    __syncthreads();
+
+    // Reusable constants for block-wise indexing
+    const int blocks_per_head = head_dim / 32;
+    const int scale_stride = kv_stride / 32;
+
+    const bool use_ring = cache_len > 0 && cache_len < (pos + 1);
+
+    for (int t = start; t <= pos; t++)
+    {
+      const int cache_pos = use_ring ? (t % cache_len) : t;
+      const int kv_base = cache_pos * kv_stride + kv_head * head_dim;
+      const int head_scale_base = (cache_pos * scale_stride) + (kv_head * blocks_per_head);
+
+      // --- 1. Dot Product (Q @ K) ---
+      float dot_part = 0.0f;
+      if (use_q8_k_cache)
+      {
+        const int8_t *k_q8 = cache_k_q8 + kv_base;
+        for (int d = tid; d < head_dim; d += blockDim.x)
+        {
+          float k_scale = cache_k_scales[head_scale_base + (d / 32)];
+          dot_part += qh[d] * (static_cast<float>(k_q8[d]) * k_scale);
+        }
+      }
+      else
+      {
+        const uint16_t *k_f16 = cache_k_f16 + kv_base;
+        for (int d = tid; d < head_dim; d += blockDim.x)
+        {
+          dot_part += qh[d] * f16_to_f32(k_f16[d]);
+        }
+      }
+
+      // Intra-block reduction for dot product
+      dot_part = warp_reduce_sum(dot_part);
+      if (lane == 0)
+        partial[warp] = dot_part;
+      __syncthreads();
+
+      if (warp == 0)
+      {
+        float block_dot = (lane < warp_count) ? partial[lane] : 0.0f;
+        block_dot = warp_reduce_sum(block_dot);
+        if (lane == 0)
+          partial[0] = block_dot;
+      }
+      __syncthreads();
+
+      // --- 2. Online Softmax Update ---
+      if (tid == 0)
+      {
+        float s = partial[0] * scale;
+        if (softcap > 0.0f)
+          s = tanhf(s / softcap) * softcap;
+
+        const float m_new = fmaxf(s_m, s);
+        s_alpha = __expf(s_m - m_new);
+        s_beta = __expf(s - m_new);
+        s_l = s_l * s_alpha + s_beta;
+        s_m = m_new;
+      }
+      __syncthreads();
+
+      // --- 3. Weighted Sum (Score @ V) ---
+      if (register_out)
+      {
+        if (tid < head_dim)
+        {
+          float v_val;
+          if (use_q8_v_cache)
+          {
+            float v_scale = cache_v_scales[head_scale_base + (tid / 32)];
+            v_val = static_cast<float>(cache_v_q8[kv_base + tid]) * v_scale;
+          }
+          else
+          {
+            v_val = f16_to_f32(cache_v_f16[kv_base + tid]);
+          }
+          out_acc = out_acc * s_alpha + s_beta * v_val;
+        }
+      }
+      else
+      {
+        for (int d = tid; d < head_dim; d += blockDim.x)
+        {
+          float v_val;
+          if (use_q8_v_cache)
+          {
+            float v_scale = cache_v_scales[head_scale_base + (d / 32)];
+            v_val = static_cast<float>(cache_v_q8[kv_base + d]) * v_scale;
+          }
+          else
+          {
+            v_val = f16_to_f32(cache_v_f16[kv_base + d]);
+          }
+          out_h[d] = out_h[d] * s_alpha + s_beta * v_val;
+        }
+      }
+      __syncthreads();
+    }
+
+    // --- 4. Final Normalization ---
+    const float inv_l = 1.0f / (s_l + 1e-12f);
+    if (register_out)
+    {
+      if (tid < head_dim)
+        out_h[tid] = out_acc * inv_l;
+    }
+    else
+    {
+      for (int d = tid; d < head_dim; d += blockDim.x)
+      {
+        out_h[d] *= inv_l;
+      }
+    }
+  }
+
+  __global__ void logit_softcap_f32_kernel(float *__restrict__ data,
+                                           float softcap, int n)
+  {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n)
+      return;
+    data[idx] = tanhf(data[idx] / softcap) * softcap;
+  }
+
+  int mantleCudaSoftmaxRowsF32(float *data, int rows, int cols,
+                               cudaStream_t stream)
+  {
+    if (!data || rows <= 0 || cols <= 0)
+      return cudaErrorInvalidValue;
+    if (rows > INT_MAX / cols)
+      return cudaErrorInvalidValue;
+
+    const int threads = 256;
+    dim3 block(threads);
+    dim3 grid(rows);
+
+    softmax_rows_optimized_kernel<<<grid, block, 0, stream>>>(data, rows, cols);
+
+    cudaError_t err = cudaGetLastError();
+    return (int)err;
+  }
+
+  static void qmv_launch_multi(QuantMatVecSegArray sa,
+                               const float *xUp, const float *xGate, int act,
+                               int cols, int blocksPerRow, cudaStream_t stream)
+  {
+    const int threads = QMV_ROWS_PER_BLOCK_DEF * WARP_SIZE;
+    dim3 block(threads);
+    dim3 grid((sa.totalRows + QMV_ROWS_PER_BLOCK_DEF - 1) / QMV_ROWS_PER_BLOCK_DEF);
+    quant_matvec_int8_blocks_f32_multi_act_kernel<<<grid, block, 0, stream>>>(
+        sa, xUp, xGate, act, cols, blocksPerRow);
+  }
+
+  // Legacy single-matvec entry: always uses the original per-lane kernels.
+  // Kept for bit-parity tests and as an explicit fallback.
+  int mantleCudaQuantMatVecInt8BlocksF32Legacy(const int8_t *q, const float *scales,
+                                               const float *x, float *y, int rows,
+                                               int blocksPerRow, int cols,
+                                               cudaStream_t stream)
+  {
+    if (!q || !scales || !x || !y || rows <= 0 || blocksPerRow <= 0 || cols <= 0)
+      return cudaErrorInvalidValue;
+    const int threads = 256;
+    const int warps_per_block = threads / WARP_SIZE;
+    dim3 block(threads);
+    dim3 grid((rows + warps_per_block - 1) / warps_per_block);
+    const size_t shared_x_bytes = static_cast<size_t>(cols) * sizeof(float);
+    const bool use_xshared =
+        shared_x_bytes > 0 && shared_x_bytes <= QUANT_MATVEC_X_SHARED_LIMIT;
+    if (use_xshared)
+    {
+      quant_matvec_int8_blocks_f32_xshared_kernel<<<grid, block, shared_x_bytes,
+                                                    stream>>>(
+          q, scales, x, y, rows, blocksPerRow, cols);
+    }
+    else
+    {
+      quant_matvec_int8_blocks_f32_kernel<<<grid, block, 0, stream>>>(
+          q, scales, x, y, rows, blocksPerRow, cols);
+    }
+    return (int)cudaGetLastError();
+  }
+
+  int mantleCudaQuantMatVecInt8BlocksF32(const int8_t *q, const float *scales,
+                                         const float *x, float *y, int rows,
+                                         int blocksPerRow, int cols,
+                                         cudaStream_t stream)
+  {
+    if (!q || !scales || !x || !y || rows <= 0 || blocksPerRow <= 0 || cols <= 0)
+      return cudaErrorInvalidValue;
+    // Route through the fused kernel (single segment, no activation); it is
+    // bit-identical to the legacy kernels but keeps wide loads in flight.
+    QuantMatVecSegArray sa;
+    sa.seg[0] = {q, scales, y, rows};
+    sa.nSegs = 1;
+    sa.totalRows = rows;
+    qmv_launch_multi(sa, x, nullptr, 0, cols, blocksPerRow, stream);
+    return (int)cudaGetLastError();
+  }
+
+  // Fused multi-segment matvec: segs i in [0, nSegs) all multiply the same
+  // xUp [cols] (optionally activated by xGate with act) into their own y.
+  // act: 0 = none, 1 = silu, 2 = gelu (applied as act(xGate[c]) * xUp[c]).
+  int mantleCudaQuantMatVecInt8BlocksF32Multi(
+      const int8_t *q0, const float *s0, float *y0, int rows0,
+      const int8_t *q1, const float *s1, float *y1, int rows1,
+      const int8_t *q2, const float *s2, float *y2, int rows2,
+      const int8_t *q3, const float *s3, float *y3, int rows3,
+      int nSegs,
+      const float *xUp, const float *xGate, int act,
+      int cols, int blocksPerRow, cudaStream_t stream)
+  {
+    if (nSegs < 1 || nSegs > QMV_MAX_SEGS || !xUp || cols <= 0 || blocksPerRow <= 0)
+      return cudaErrorInvalidValue;
+    if (act != 0 && !xGate)
+      return cudaErrorInvalidValue;
+    if (act < 0 || act > 2)
+      return cudaErrorInvalidValue;
+    const int8_t *qs[QMV_MAX_SEGS] = {q0, q1, q2, q3};
+    const float *ss[QMV_MAX_SEGS] = {s0, s1, s2, s3};
+    float *ys[QMV_MAX_SEGS] = {y0, y1, y2, y3};
+    const int rws[QMV_MAX_SEGS] = {rows0, rows1, rows2, rows3};
+    QuantMatVecSegArray sa;
+    sa.nSegs = nSegs;
+    sa.totalRows = 0;
+    for (int i = 0; i < nSegs; i++)
+    {
+      if (!qs[i] || !ss[i] || !ys[i] || rws[i] <= 0)
+        return cudaErrorInvalidValue;
+      sa.seg[i] = {qs[i], ss[i], ys[i], rws[i]};
+      sa.totalRows += rws[i];
+    }
+    qmv_launch_multi(sa, xUp, xGate, act, cols, blocksPerRow, stream);
+    return (int)cudaGetLastError();
+  }
+
+  int mantleCudaQuantMatVecQ4F32(const uint8_t *qData, const uint16_t *scalesF16,
+                                 const float *x, float *y, int rows,
+                                 int blocksPerRow, int cols,
+                                 cudaStream_t stream)
+  {
+    if (!qData || !scalesF16 || !x || !y || rows <= 0 || blocksPerRow <= 0 ||
+        cols <= 0)
+      return cudaErrorInvalidValue;
+    const int threads = 256;
+    const int warps_per_block = threads / WARP_SIZE;
+    dim3 block(threads);
+    dim3 grid((rows + warps_per_block - 1) / warps_per_block);
+    const size_t shared_x_bytes = static_cast<size_t>(cols) * sizeof(float);
+    const bool use_xshared =
+        shared_x_bytes > 0 && shared_x_bytes <= QUANT_MATVEC_X_SHARED_LIMIT;
+    if (use_xshared)
+    {
+      quant_matvec_q4_f32_xshared_kernel<<<grid, block, shared_x_bytes, stream>>>(
+          qData, scalesF16, x, y, rows, blocksPerRow, cols);
+    }
+    else
+    {
+      quant_matvec_q4_f32_kernel<<<grid, block, 0, stream>>>(
+          qData, scalesF16, x, y, rows, blocksPerRow, cols);
+    }
+    return (int)cudaGetLastError();
+  }
+
+  int mantleCudaQuantMatVecK4F32(const uint8_t *qData,
+                                  const uint16_t *superScalesF16,
+                                  const uint8_t *subScales, const float *x,
+                                  float *y, int rows, int blocksPerRow, int cols,
+                                  cudaStream_t stream)
+  {
+    if (!qData || !superScalesF16 || !subScales || !x || !y || rows <= 0 ||
+        blocksPerRow <= 0 || cols <= 0)
+      return cudaErrorInvalidValue;
+    const int threads = 256;
+    const int warps_per_block = threads / WARP_SIZE;
+    dim3 block(threads);
+    // Widths of whole blocks, with nibbles and activations aligned to 16
+    // bytes, take the vectorised kernel. Matrices of at least 1024 rows use
+    // four rows per warp so each activation load serves four rows; smaller
+    // ones, which would launch few warps at four rows each, use one.
+    const bool aligned = (reinterpret_cast<uintptr_t>(qData) & 15) == 0 &&
+                         (reinterpret_cast<uintptr_t>(x) & 15) == 0;
+    if (aligned && cols == blocksPerRow * 32)
+    {
+      constexpr int kRowsPerWarp = 4;
+      if (rows >= 1024)
+      {
+        const int rows_per_block = warps_per_block * kRowsPerWarp;
+        dim3 grid((rows + rows_per_block - 1) / rows_per_block);
+        quant_matvec_k4_f32_rows_kernel<kRowsPerWarp><<<grid, block, 0, stream>>>(
+            qData, superScalesF16, subScales, x, y, rows, blocksPerRow);
+      }
+      else
+      {
+        dim3 grid((rows + warps_per_block - 1) / warps_per_block);
+        quant_matvec_k4_f32_rows_kernel<1><<<grid, block, 0, stream>>>(
+            qData, superScalesF16, subScales, x, y, rows, blocksPerRow);
+      }
+      return (int)cudaGetLastError();
+    }
+    dim3 grid((rows + warps_per_block - 1) / warps_per_block);
+    const size_t shared_x_bytes = static_cast<size_t>(cols) * sizeof(float);
+    const bool use_xshared =
+        shared_x_bytes > 0 && shared_x_bytes <= QUANT_MATVEC_X_SHARED_LIMIT;
+    if (use_xshared)
+    {
+      quant_matvec_k4_f32_xshared_kernel<<<grid, block, shared_x_bytes, stream>>>(
+          qData, superScalesF16, subScales, x, y, rows, blocksPerRow, cols);
+    }
+    else
+    {
+      quant_matvec_k4_f32_kernel<<<grid, block, 0, stream>>>(
+          qData, superScalesF16, subScales, x, y, rows, blocksPerRow, cols);
+    }
+    return (int)cudaGetLastError();
+  }
+
+  int mantleCudaDequantizeQ4ToF16(const uint8_t *qData, const uint16_t *scalesF16,
+                                  uint16_t *outF16, int rows, int blocksPerRow,
+                                  int cols, cudaStream_t stream)
+  {
+    if (!qData || !scalesF16 || !outF16 || rows <= 0 || blocksPerRow <= 0 ||
+        cols <= 0)
+      return cudaErrorInvalidValue;
+    const int total = rows * cols;
+    const int threads = 256;
+    const int blocks = (total + threads - 1) / threads;
+    dequantize_q4_to_f16_kernel<<<blocks, threads, 0, stream>>>(
+        qData, scalesF16, outF16, rows, blocksPerRow, cols);
+    return (int)cudaGetLastError();
+  }
+
+  int mantleCudaDequantizeK4ToF16(const uint8_t *qData,
+                                  const uint16_t *superScalesF16,
+                                  const uint8_t *subScales, uint16_t *outF16,
+                                  int rows, int blocksPerRow, int cols,
+                                  cudaStream_t stream)
+  {
+    if (!qData || !superScalesF16 || !subScales || !outF16 || rows <= 0 ||
+        blocksPerRow <= 0 || cols <= 0)
+      return cudaErrorInvalidValue;
+    const int total = rows * cols;
+    const int threads = 256;
+    const int blocks = (total + threads - 1) / threads;
+    dequantize_k4_to_f16_kernel<<<blocks, threads, 0, stream>>>(
+        qData, superScalesF16, subScales, outF16, rows, blocksPerRow, cols);
+    return (int)cudaGetLastError();
+  }
+
+  int mantleCudaSiluMulF32(const float *gate, const float *up, float *out, int n,
+                           cudaStream_t stream)
+  {
+    if (!gate || !up || !out || n <= 0)
+      return cudaErrorInvalidValue;
+    const int threads = 256;
+    const int blocks = (n + threads - 1) / threads;
+    silu_mul_f32_kernel<<<blocks, threads, 0, stream>>>(gate, up, out, n);
+    return (int)cudaGetLastError();
+  }
+
+  int mantleCudaGeluMulF32(const float *gate, const float *up, float *out, int n,
+                           cudaStream_t stream)
+  {
+    if (!gate || !up || !out || n <= 0)
+      return cudaErrorInvalidValue;
+    const int threads = 256;
+    const int blocks = (n + threads - 1) / threads;
+    gelu_mul_f32_kernel<<<blocks, threads, 0, stream>>>(gate, up, out, n);
+    return (int)cudaGetLastError();
+  }
+
+  int mantleCudaConvertF32ToF16(const float *in, uint16_t *out, int n,
+                                cudaStream_t stream)
+  {
+    if (!in || !out || n <= 0)
+      return cudaErrorInvalidValue;
+    const int threads = 256;
+    const int blocks = (n + threads - 1) / threads;
+    convert_f32_to_f16_kernel<<<blocks, threads, 0, stream>>>(in, out, n);
+    return (int)cudaGetLastError();
+  }
+
+  int mantleCudaConvertF32ToBF16(const float *in, uint16_t *out, int n,
+                                 cudaStream_t stream)
+  {
+    if (!in || !out || n <= 0)
+      return cudaErrorInvalidValue;
+    const int threads = 256;
+    const int blocks = (n + threads - 1) / threads;
+    convert_f32_to_bf16_kernel<<<blocks, threads, 0, stream>>>(in, out, n);
+    return (int)cudaGetLastError();
+  }
+
+  int mantleCudaArgMaxF32(const float *x, int n, int *outIdx,
+                          cudaStream_t stream)
+  {
+    if (!x || !outIdx || n <= 0)
+      return cudaErrorInvalidValue;
+    const int threads = 256;
+    const size_t shmem = threads * (sizeof(float) + sizeof(int));
+    argmax_f32_kernel<<<1, threads, shmem, stream>>>(x, n, outIdx);
+    return (int)cudaGetLastError();
+  }
+
+  int mantleCudaLogitSoftcapF32(float *data, float softcap, int n,
+                                cudaStream_t stream)
+  {
+    if (!data || n <= 0 || softcap <= 0.0f)
+      return cudaErrorInvalidValue;
+    const int threads = 256;
+    const int blocks = (n + threads - 1) / threads;
+    logit_softcap_f32_kernel<<<blocks, threads, 0, stream>>>(data, softcap, n);
+    return (int)cudaGetLastError();
+  }
+
+  int mantleCudaAttentionInnerF16CacheF32(const float *q, const uint16_t *cacheK,
+                                          const uint16_t *cacheV, float *out,
+                                          int pos, int start, int kvStride,
+                                          int headDim, int nHead, int kvHeads,
+                                          int cacheLen, float scale,
+                                          float softcap, cudaStream_t stream)
+  {
+    if (!q || !cacheK || !cacheV || !out || pos < 0 || start < 0 || start > pos ||
+        kvStride <= 0 || headDim <= 0 || nHead <= 0 || kvHeads <= 0 ||
+        cacheLen <= 0)
+    {
+      return cudaErrorInvalidValue;
+    }
+    const int threads = 256;
+    dim3 block(threads);
+    dim3 grid(nHead);
+    attention_inner_f16_cache_f32_kernel<<<grid, block, 0, stream>>>(
+        q, cacheK, cacheV, out, pos, start, kvStride, headDim, nHead, kvHeads,
+        cacheLen, scale, softcap);
+    return (int)cudaGetLastError();
+  }
+
+  int mantleCudaAttentionInnerMixedCacheF32(
+      const float *q, const uint16_t *cacheKF16, const uint16_t *cacheVF16,
+      const int8_t *cacheKQ8, const int8_t *cacheVQ8, const float *cacheKScales,
+      const float *cacheVScales, float *out, int useQ8K, int useQ8V, int pos,
+      int start, int kvStride, int headDim, int nHead, int kvHeads, int cacheLen,
+      float scale, float softcap, cudaStream_t stream)
+  {
+    if (!q || !out || pos < 0 || start < 0 || start > pos || kvStride <= 0 ||
+        headDim <= 0 || nHead <= 0 || kvHeads <= 0 || cacheLen <= 0)
+    {
+      return cudaErrorInvalidValue;
+    }
+    if (useQ8K)
+    {
+      if (!cacheKQ8 || !cacheKScales)
+        return cudaErrorInvalidValue;
+    }
+    else if (!cacheKF16)
+    {
+      return cudaErrorInvalidValue;
+    }
+    if (useQ8V)
+    {
+      if (!cacheVQ8 || !cacheVScales)
+        return cudaErrorInvalidValue;
+    }
+    else if (!cacheVF16)
+    {
+      return cudaErrorInvalidValue;
+    }
+
+    const int threads = 256;
+    dim3 block(threads);
+    dim3 grid(nHead);
+    attention_inner_mixed_cache_f32_kernel<<<grid, block, 0, stream>>>(
+        q, cacheKF16, cacheVF16, cacheKQ8, cacheVQ8, cacheKScales, cacheVScales,
+        out, useQ8K, useQ8V, pos, start, kvStride, headDim, nHead, kvHeads,
+        cacheLen, scale, softcap);
+    return (int)cudaGetLastError();
+  }
+
+  int mantleCudaAttentionInnerF16CacheF32Batch(
+      const float *q, const uint16_t *cacheK, const uint16_t *cacheV,
+      float *out, int nTokens, int startPos, int kvStride, int headDim,
+      int nHead, int kvHeads, int cacheLen, float scale, float softcap,
+      int window, cudaStream_t stream)
+  {
+    if (!q || !cacheK || !cacheV || !out || nTokens <= 0 || startPos < 0 ||
+        kvStride <= 0 || headDim <= 0 || nHead <= 0 || kvHeads <= 0 ||
+        cacheLen <= 0)
+    {
+      return cudaErrorInvalidValue;
+    }
+    const int threads = 256;
+    dim3 block(threads);
+    // grid.x is the query row (large limit), grid.y the head (small).
+    dim3 grid(nTokens, nHead);
+    attention_inner_f16_cache_f32_batch_kernel<<<grid, block, 0, stream>>>(
+        q, cacheK, cacheV, out, nTokens, startPos, kvStride, headDim, nHead,
+        kvHeads, cacheLen, scale, softcap, window);
+    return (int)cudaGetLastError();
+  }
+
+  int mantleCudaAttentionInnerMixedCacheF32Batch(
+      const float *q, const uint16_t *cacheKF16, const uint16_t *cacheVF16,
+      const int8_t *cacheKQ8, const int8_t *cacheVQ8, const float *cacheKScales,
+      const float *cacheVScales, float *out, int useQ8K, int useQ8V,
+      int nTokens, int startPos, int kvStride, int headDim, int nHead,
+      int kvHeads, int cacheLen, float scale, float softcap,
+      int window, cudaStream_t stream)
+  {
+    if (!q || !out || nTokens <= 0 || startPos < 0 || kvStride <= 0 ||
+        headDim <= 0 || nHead <= 0 || kvHeads <= 0 || cacheLen <= 0)
+    {
+      return cudaErrorInvalidValue;
+    }
+    if (useQ8K)
+    {
+      if (!cacheKQ8 || !cacheKScales)
+        return cudaErrorInvalidValue;
+    }
+    else if (!cacheKF16)
+    {
+      return cudaErrorInvalidValue;
+    }
+    if (useQ8V)
+    {
+      if (!cacheVQ8 || !cacheVScales)
+        return cudaErrorInvalidValue;
+    }
+    else if (!cacheVF16)
+    {
+      return cudaErrorInvalidValue;
+    }
+
+    const int threads = 256;
+    dim3 block(threads);
+    dim3 grid(nTokens, nHead);
+    attention_inner_mixed_cache_f32_batch_kernel<<<grid, block, 0, stream>>>(
+        q, cacheKF16, cacheVF16, cacheKQ8, cacheVQ8, cacheKScales, cacheVScales,
+        out, useQ8K, useQ8V, nTokens, startPos, kvStride, headDim, nHead,
+        kvHeads, cacheLen, scale, softcap, window);
+    return (int)cudaGetLastError();
+  }
+}
