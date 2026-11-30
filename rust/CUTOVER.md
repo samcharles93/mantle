@@ -14,9 +14,11 @@ completion criteria.
   splitter, stop tokens, generation defaults, streaming.
 - **Formats and data:** MCF reader/writer and every quant codec, tokenizers, chat
   templates, config and arch specs, rope tables, graph metadata.
-- **CLI:** `run`, `inspect` (raw payload inspection), `quantize`, and `pack`
+- **CLI:** `run`, `inspect` (raw payload inspection), `quantize`, `pack`
   (byte-identical to Go on gemma-3-270m, Qwen3 W4A16 compressed-tensors,
-  LFM3-1.7B, LFM3-Omni-2B, LFM3-VL-2B and MiniCPM5-2B, plus f16/bf16 casts).
+  LFM3-1.7B, LFM3-Omni-2B, LFM3-VL-2B and MiniCPM5-2B, plus f16/bf16 casts)
+  and `benchmark` (same header, table and average as Go; see the memory-line
+  deviation below).
 - **CUDA:** kernels owned and built in `rust/cuda`; device decode and batched
   prefill for dense and LFM3 models, reachable from `mantle run --backend
   auto|cpu|cuda` in a binary built with `--features cuda` (`just build-cuda`).
@@ -33,7 +35,7 @@ completion criteria.
 | ~~CUDA q8 decode at llama.cpp parity~~ | done 2026-11-29: 77.4 tok/s vs 75.3, logit delta 4.3% within the ADR-010 bound |
 | LFM3-VL / Omni, Qwen3.5 vision tower, Gemma vision/audio | multimodal fixtures match Go |
 | ~~DSpark speculative decoding~~ | done 2026-11-29: fixtures bit-exact, CLI text-identical on both drafts |
-| `quantize`, `pack`, `trace`, `pull`, `benchmark`, `compare` | quantize byte-identical output; the rest text/output parity |
+| `trace`, `pull`, `compare` | output parity against Go |
 | ~~Batched prefill on CUDA~~ | done 2026-11-29: Qwen3 bf16/k4 and LFM3 q8/k4 prompt logits bit-identical to Go CUDA, 16/16 greedy; warm tok/s 0.99x to 1.12x of Go |
 | ~~Fix the two CUDA reference kernel bugs~~ | done 2026-11-29: 60 CPU-reference cases, 372 valid-shape fixtures unchanged |
 
@@ -94,6 +96,11 @@ is in the constant's doc comment, and greedy agreement is printed for informatio
 
 ## Known deviations
 
+- `benchmark` prints one `Memory:` line with process RSS; Go prints its
+  runtime's alloc/sys. Go's `GOMAXPROCS` line is replaced by the CPU count.
+  The `Total` column is tokens over prompt plus generation time; Go's repeats
+  the generation rate. On Qwen3-0.6B.k4 (CPU, 32 steps): Rust 82.5 gen TPS
+  against Go's 41.5, load 280 ms against 425 ms.
 - `mantle pack --quant-embed` accepts only `none`: Go's int8/int4 embedding
   output drops the scale, so nothing can read it. A relative
   `--model-safetensors` is joined to `--input` once (Go joins it twice).

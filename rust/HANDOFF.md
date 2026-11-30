@@ -43,12 +43,13 @@ Two timing tests are ignored by default.
   owns the 20 `.cu` kernels, builds them with nvcc, wraps all 73 entry points
   (432 fixtures), and has a device decode for dense BF16: Qwen3-0.6B matches Go
   CUDA bit for bit at every layer and runs at 112 vs 103 tok/s.
-- `app`: the `mantle` binary with `run` and `inspect` subcommands, matching Go's
-  CLI shape. `run` is wired end to end and text-identical to Go on Qwen3-0.6B,
-  LFM3-1.7B and the quantized variants; `inspect` prints header, sections, tensor
-  index with filter and limit, quant records, the chat template, raw
-  tokenizer/config/vocab payloads, the model info section and a hex tensor dump.
-  `pack`, `quantize`, `trace`, `pull`, `benchmark` and `compare` are open.
+- `app`: the `mantle` binary with `run`, `inspect`, `quantize`, `pack` and
+  `benchmark`, matching Go's CLI shape. `run` is wired end to end and
+  text-identical to Go on Qwen3-0.6B, LFM3-1.7B and the quantized variants;
+  `inspect` prints header, sections, tensor index with filter and limit, quant
+  records, the chat template, raw tokenizer/config/vocab payloads, the model info
+  section and a hex tensor dump; `pack` and `quantize` are byte-identical; see
+  `CUTOVER.md` for their gates. `trace`, `pull` and `compare` are open.
 
 `mcf` is integrated too: reader, writer, tensor index, quant metadata, and the
 q/k/uq/gq payload codecs. 66 tests, writer byte-identical to Go, 33 of 34 real

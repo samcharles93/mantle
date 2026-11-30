@@ -1,0 +1,381 @@
+//! `mantle benchmark`, ported from Go's `cmd/mantle/benchmark.go`.
+//!
+//! Loads the model once, runs `--warmup` discarded generations, then `--runs`
+//! measured ones over the same prompt. The chat template is applied and the
+//! messages are a single user turn, as in Go; sampling follows the model's
+//! `generation_config.json` with Go's seed (42), and the generated text is
+//! never printed. Timings are the generator's own, so terminal output is not
+//! part of them.
+//!
+//! Deviations from Go, both cosmetic: the memory line reports process RSS from
+//! `/proc/self/status` (Go prints its runtime's alloc/sys and there is no
+//! equivalent), and the `GOMAXPROCS` line is replaced by the CPU count alone.
+
+use std::time::{Duration, Instant};
+
+use clap::Args;
+use mantle_decoding::gen_config::build_stop_tokens;
+use mantle_decoding::sampler::{Sampler, SamplerConfig};
+use mantle_engine::forward::Model as ForwardModel;
+use mantle_engine::generate::Stats;
+use mantle_engine::generate::{Decoder as GenDecoder, Generator, Model as GenModel};
+use mantle_engine::kv::KvDtype;
+use mantle_engine::loader::LoadOptions;
+use mantle_tokenizer::from_mcf::TokenizerPaths;
+
+use crate::{BackendRequest, Engine, TokenizerDecoder, prepare_model, render_prompt};
+
+/// Go's fixed benchmark seed.
+const SEED: i64 = 42;
+
+/// Arguments for `mantle benchmark`, mirroring the Go flag set.
+#[derive(Args, Debug)]
+pub struct BenchmarkArgs {
+    /// Path to the .mcf model
+    #[arg(short = 'm', long = "model")]
+    pub model: std::path::PathBuf,
+
+    /// Maximum context; 0 uses the model maximum
+    #[arg(
+        short = 'c',
+        long = "max-context",
+        visible_aliases = ["max-ctx", "ctx"],
+        env = "MANTLE_MAX_CONTEXT",
+        default_value_t = 4096
+    )]
+    pub max_context: usize,
+
+    /// Execution backend; `auto` takes CUDA when built in and the model fits
+    #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda"])]
+    pub backend: String,
+
+    /// KV cache type (CPU; the CUDA backend keeps an f16 cache)
+    #[arg(long = "cache-type", default_value = "f32", value_parser = ["f32", "f16", "q8"])]
+    pub cache_type: String,
+
+    /// Prompt text for benchmarking
+    #[arg(
+        short = 'p',
+        long,
+        default_value = "Explain the theory of relativity in simple terms."
+    )]
+    pub prompt: String,
+
+    /// Number of tokens to generate per run
+    #[arg(
+        short = 'n',
+        long = "steps",
+        default_value_t = 128,
+        allow_hyphen_values = true
+    )]
+    pub steps: i64,
+
+    /// Number of warmup runs
+    #[arg(long, default_value_t = 1)]
+    pub warmup: usize,
+
+    /// Number of benchmark runs
+    #[arg(long, default_value_t = 3)]
+    pub runs: usize,
+}
+
+/// One measured run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunResult {
+    pub prompt_tps: f64,
+    pub gen_tps: f64,
+    pub total_tps: f64,
+    /// Prompt plus generation time; the wall clock without printing.
+    pub duration: Duration,
+    pub tokens: usize,
+}
+
+impl RunResult {
+    fn from_stats(stats: &Stats) -> Self {
+        let prompt = stats.prompt_duration.as_secs_f64();
+        let generation = stats.generation_duration.as_secs_f64();
+        let duration = stats.prompt_duration + stats.generation_duration;
+        let total = duration.as_secs_f64();
+        Self {
+            prompt_tps: if prompt > 0.0 {
+                stats.prompt_tokens as f64 / prompt
+            } else {
+                0.0
+            },
+            gen_tps: if generation > 0.0 {
+                stats.tokens_generated as f64 / generation
+            } else {
+                0.0
+            },
+            total_tps: if total > 0.0 {
+                stats.tokens_generated as f64 / total
+            } else {
+                0.0
+            },
+            duration,
+            tokens: stats.tokens_generated,
+        }
+    }
+}
+
+/// The results table and its average row, formatted like Go's.
+fn results_table(rows: &[RunResult]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    out.push_str("=== Results ===\n");
+    let _ = writeln!(
+        out,
+        "{:<6} {:>10} {:>10} {:>10} {:>10} {:>8}",
+        "Run", "Prompt", "Gen", "Total", "Duration", "Tokens"
+    );
+    let _ = writeln!(
+        out,
+        "{:<6} {:>10} {:>10} {:>10} {:>10} {:>8}",
+        "---", "tps", "tps", "tps", "", ""
+    );
+    let (mut sum_prompt, mut sum_gen, mut sum_total) = (0.0, 0.0, 0.0);
+    for (i, r) in rows.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "{:<6} {:>10.2} {:>10.2} {:>10.2} {:>10} {:>8}",
+            i + 1,
+            r.prompt_tps,
+            r.gen_tps,
+            r.total_tps,
+            format!("{:.3}s", r.duration.as_secs_f64()),
+            r.tokens
+        );
+        sum_prompt += r.prompt_tps;
+        sum_gen += r.gen_tps;
+        sum_total += r.total_tps;
+    }
+    if !rows.is_empty() {
+        let n = rows.len() as f64;
+        let _ = writeln!(
+            out,
+            "\n{:<6} {:>10.2} {:>10.2} {:>10.2}",
+            "Avg",
+            sum_prompt / n,
+            sum_gen / n,
+            sum_total / n
+        );
+    }
+    out
+}
+
+/// Resident set size in MiB, from `/proc/self/status` on Linux.
+fn resident_mib() -> Option<f64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+    let kib: f64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib / 1024.0)
+}
+
+/// Entry point used by the binary.
+pub fn run(args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let stat = std::fs::metadata(&args.model)
+        .map_err(|e| format!("benchmark: stat model path {:?}: {e}", args.model.display()))?;
+    let is_mcf = args
+        .model
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mcf"));
+    if stat.is_dir() || !is_mcf {
+        return Err("benchmark only supports .mcf files".into());
+    }
+    let cache_type = match args.cache_type.as_str() {
+        "f16" => KvDtype::F16,
+        "q8" => KvDtype::Q8,
+        _ => KvDtype::F32,
+    };
+    let load_opts = LoadOptions {
+        build_quant_cache: true,
+        cache_q8: false,
+        cache_type,
+    };
+    let tokenizer_paths = TokenizerPaths::default();
+    let load_start = Instant::now();
+    let prepared = prepare_model(
+        BackendRequest {
+            model: &args.model,
+            tokenizer_paths: &tokenizer_paths,
+            backend: &args.backend,
+            max_context: args.max_context,
+            cuda_permitted: true,
+        },
+        &load_opts,
+    )?;
+    let load_time = load_start.elapsed();
+
+    let crate::Prepared {
+        engine,
+        tokenizer,
+        gen_defaults,
+        tok_cfg,
+        hf_cfg,
+        arch,
+    } = prepared;
+    let prompt_text = render_prompt(None, &args.prompt, &tokenizer, &tok_cfg, &hf_cfg, &arch)?;
+    let tokens: Vec<i32> = tokenizer
+        .encode(&prompt_text)?
+        .iter()
+        .map(|&id| id as i32)
+        .collect();
+    let sampler = Sampler::new(SamplerConfig {
+        seed: SEED,
+        temperature: gen_defaults.temperature.map(|v| v as f32).unwrap_or(0.8),
+        top_k: gen_defaults.top_k.map(|v| v as i32).unwrap_or(40),
+        top_p: gen_defaults.top_p.map(|v| v as f32).unwrap_or(0.95),
+        repeat_penalty: gen_defaults
+            .repetition_penalty
+            .map(|v| v as f32)
+            .unwrap_or(1.1),
+        ..Default::default()
+    });
+    let stop = build_stop_tokens(
+        tokenizer.eos_id().map(|id| id as i32).unwrap_or(-1),
+        &gen_defaults.eos_token_ids,
+    );
+
+    let size_gib = stat.len() as f64 / (1024.0 * 1024.0 * 1024.0);
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    println!("=== Mantle Benchmark ===");
+    println!("Model:    {} ({size_gib:.1} GB)", args.model.display());
+    println!("Backend:  {}", args.backend);
+    println!("CPUs:     {cpus}");
+    println!("Load:     {load_time:.0?}");
+    println!("Steps:    {} tokens", args.steps);
+    println!("Warmup:   {} runs", args.warmup);
+    println!("Runs:     {}", args.runs);
+    println!();
+
+    let decoder = TokenizerDecoder(&tokenizer);
+    // A single arm without the `cuda` feature; the match is the cfg seam.
+    #[allow(clippy::infallible_destructuring_match)]
+    let results = match engine {
+        Engine::Cpu(instance) => {
+            let model = ForwardModel::new(*instance)?;
+            let generator = Generator::new(model, sampler, decoder, stop);
+            bench_runs(generator, &tokens, &args)?
+        }
+        #[cfg(feature = "cuda")]
+        Engine::Cuda(device) => {
+            let generator = Generator::new(*device, sampler, decoder, stop);
+            bench_runs(generator, &tokens, &args)?
+        }
+    };
+    print_report(&results);
+    Ok(())
+}
+
+fn print_report(results: &[RunResult]) {
+    print!("{}", results_table(results));
+    if let Some(mib) = resident_mib() {
+        println!("\nMemory: {mib:.1} MB RSS");
+    }
+}
+
+/// Warmup, then the measured runs. Each run re-prefills the same prompt: the
+/// generator resets when the input does not continue its previous context.
+fn bench_runs<M: GenModel, D: GenDecoder>(
+    mut generator: Generator<M, D>,
+    tokens: &[i32],
+    args: &BenchmarkArgs,
+) -> Result<Vec<RunResult>, String> {
+    for _ in 0..args.warmup {
+        generator.run(tokens, args.steps, None)?;
+    }
+    let mut results = Vec::with_capacity(args.runs);
+    for _ in 0..args.runs {
+        let (_, stats) = generator.run(tokens, args.steps, None)?;
+        results.push(RunResult::from_stats(&stats));
+    }
+    Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    fn sample(prompt_tps: f64, gen_tps: f64, total_tps: f64, ms: u64, tokens: usize) -> RunResult {
+        RunResult {
+            prompt_tps,
+            gen_tps,
+            total_tps,
+            duration: Duration::from_millis(ms),
+            tokens,
+        }
+    }
+
+    #[test]
+    fn stats_split_prompt_and_generation() {
+        let stats = Stats {
+            prompt_tokens: 10,
+            tokens_generated: 20,
+            prompt_duration: Duration::from_millis(100),
+            generation_duration: Duration::from_millis(400),
+        };
+        let r = RunResult::from_stats(&stats);
+        assert_eq!(r.prompt_tps, 100.0);
+        assert_eq!(r.gen_tps, 50.0);
+        assert_eq!(r.total_tps, 40.0);
+        assert_eq!(r.duration, Duration::from_millis(500));
+        assert_eq!(r.tokens, 20);
+        let zero = RunResult::from_stats(&Stats::default());
+        assert_eq!(
+            (zero.prompt_tps, zero.gen_tps, zero.total_tps),
+            (0.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn table_matches_the_go_layout() {
+        let rows = [
+            sample(12.345, 67.891, 40.0, 1234, 128),
+            sample(10.0, 60.0, 35.5, 2000, 64),
+        ];
+        let table = results_table(&rows);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines[0], "=== Results ===");
+        assert_eq!(
+            lines[1],
+            "Run        Prompt        Gen      Total   Duration   Tokens"
+        );
+        // The last two columns are blank, so Go's row ends in padding.
+        assert_eq!(
+            lines[2].trim_end(),
+            "---           tps        tps        tps"
+        );
+        assert_eq!(
+            lines[3],
+            "1           12.35      67.89      40.00     1.234s      128"
+        );
+        assert_eq!(lines[5], "");
+        assert_eq!(lines[6], "Avg         11.17      63.95      37.75");
+    }
+
+    fn parse(extra: &[&str]) -> BenchmarkArgs {
+        let mut argv = vec!["mantle", "benchmark", "--model", "m.mcf"];
+        argv.extend_from_slice(extra);
+        match crate::Cli::try_parse_from(argv).expect("parse").command {
+            crate::Commands::Benchmark(args) => args,
+            other => panic!("expected benchmark, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn args_default_like_go() {
+        let args = parse(&[]);
+        assert_eq!(args.warmup, 1);
+        assert_eq!(args.runs, 3);
+        assert_eq!(args.steps, 128);
+        assert_eq!(args.max_context, 4096);
+        assert_eq!(args.backend, "auto");
+        assert_eq!(
+            args.prompt,
+            "Explain the theory of relativity in simple terms."
+        );
+        assert_eq!(parse(&["-p", "hi", "-n", "8"]).steps, 8);
+    }
+}

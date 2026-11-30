@@ -1,15 +1,16 @@
 //! The `mantle` binary.
 //!
-//! Today it owns `run`: load an MCF container, resolve and render the chat
-//! template, tokenize, generate, and stream the text out. The other commands
-//! (inspect, pack, quantize, trace) are separate units.
+//! `run` loads an MCF container, resolves and renders the chat template,
+//! tokenizes, generates and streams the text out; `benchmark` runs the same
+//! pipeline without rendering. The other commands (inspect, pack, quantize,
+//! trace) are separate units.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand};
-use mantle_decoding::gen_config::{build_stop_tokens, parse_hf_generation_defaults};
+use mantle_decoding::gen_config::{GenDefaults, build_stop_tokens, parse_hf_generation_defaults};
 use mantle_decoding::reasoning::Splitter;
 use mantle_decoding::sampler::{Sampler, SamplerConfig};
 use mantle_engine::dspark::load_dspark_for_target;
@@ -22,6 +23,7 @@ use mantle_tokenizer::from_mcf::{TokenizerPaths, load_tokenizer_bytes};
 use mcf::{File, SectionType};
 use tplparser::resolve::resolve_chat_template;
 
+mod benchmark;
 mod inspect;
 mod pack;
 mod quantize;
@@ -50,6 +52,8 @@ enum Commands {
     /// (compressed-tensors pack-quantized checkpoints import as gq* without
     /// re-quantizing)
     Pack(pack::PackArgs),
+    /// Run standardized performance benchmarks
+    Benchmark(benchmark::BenchmarkArgs),
 }
 
 /// Arguments for `mantle run`.
@@ -167,6 +171,7 @@ fn main() {
         Commands::Inspect(args) => inspect::run(args),
         Commands::Quantize(args) => quantize::run(args).map_err(Into::into),
         Commands::Pack(args) => pack::run(args).map_err(Into::into),
+        Commands::Benchmark(args) => benchmark::run(args),
     };
     if let Err(err) = result {
         if err.is::<inspect::Exit>() {
@@ -176,6 +181,58 @@ fn main() {
         }
         std::process::exit(1);
     }
+}
+
+/// Where to load the model: the flags `run` and `benchmark` share.
+pub(crate) struct BackendRequest<'a> {
+    pub(crate) model: &'a Path,
+    pub(crate) tokenizer_paths: &'a TokenizerPaths,
+    pub(crate) backend: &'a str,
+    pub(crate) max_context: usize,
+    /// False for `run --draft-model`, which is CPU-only.
+    pub(crate) cuda_permitted: bool,
+}
+
+/// What both commands need once the container is open.
+pub(crate) struct Prepared {
+    pub(crate) engine: Engine,
+    pub(crate) tokenizer: Tokenizer,
+    pub(crate) gen_defaults: GenDefaults,
+    pub(crate) tok_cfg: Vec<u8>,
+    pub(crate) hf_cfg: Vec<u8>,
+    pub(crate) arch: String,
+}
+
+/// Loads the model on the requested backend and copies out the tokenizer
+/// bytes, the generation defaults and the two config sections.
+pub(crate) fn prepare_model(
+    req: BackendRequest<'_>,
+    load_opts: &LoadOptions,
+) -> Result<Prepared, Box<dyn std::error::Error>> {
+    let engine = load_engine(&req, load_opts)?;
+    let arch = engine.arch().to_string();
+    let container = File::map(req.model)?;
+    let (tok_json, tok_cfg) = load_tokenizer_bytes(&container, req.tokenizer_paths)?;
+    let tokenizer = Tokenizer::from_slices(&tok_json, &tok_cfg)?;
+    let gen_bytes = container
+        .section(SectionType::HF_GENERATION_CONFIG_JSON)
+        .map(|s| container.read_section(s))
+        .transpose()?
+        .unwrap_or_default();
+    let gen_defaults = parse_hf_generation_defaults(&gen_bytes);
+    let hf_cfg = container
+        .section(SectionType::HF_CONFIG_JSON)
+        .map(|s| container.read_section(s))
+        .transpose()?
+        .unwrap_or_default();
+    Ok(Prepared {
+        engine,
+        tokenizer,
+        gen_defaults,
+        tok_cfg,
+        hf_cfg,
+        arch,
+    })
 }
 
 fn run(cli: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
@@ -189,33 +246,39 @@ fn run(cli: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
         cache_q8: false,
         cache_type,
     };
-    let engine = load_engine(&cli, &load_opts)?;
-    let arch = engine.arch().to_string();
-
-    let container = File::map(&cli.model)?;
-    let paths = TokenizerPaths {
+    let tokenizer_paths = TokenizerPaths {
         tokenizer_json: cli.tokenizer_json.clone(),
         tokenizer_config: cli.tokenizer_config.clone(),
     };
-    let (tok_json, tok_cfg) = load_tokenizer_bytes(&container, &paths)?;
-    let tokenizer = Tokenizer::from_slices(&tok_json, &tok_cfg)?;
-
-    let gen_bytes = container
-        .section(SectionType::HF_GENERATION_CONFIG_JSON)
-        .map(|s| container.read_section(s))
-        .transpose()?
-        .unwrap_or_default();
-    let gen_defaults = parse_hf_generation_defaults(&gen_bytes);
-    let hf_cfg = container
-        .section(SectionType::HF_CONFIG_JSON)
-        .map(|s| container.read_section(s))
-        .transpose()?
-        .unwrap_or_default();
+    let Prepared {
+        engine,
+        tokenizer,
+        gen_defaults,
+        tok_cfg,
+        hf_cfg,
+        arch,
+    } = prepare_model(
+        BackendRequest {
+            model: &cli.model,
+            tokenizer_paths: &tokenizer_paths,
+            backend: &cli.backend,
+            max_context: cli.max_context,
+            cuda_permitted: cli.draft_model.is_none(),
+        },
+        &load_opts,
+    )?;
 
     let prompt_text = if cli.no_template {
         cli.prompt.clone()
     } else {
-        render_prompt(&cli, &tokenizer, &tok_cfg, &hf_cfg, &arch)?
+        render_prompt(
+            cli.system.as_deref(),
+            &cli.prompt,
+            &tokenizer,
+            &tok_cfg,
+            &hf_cfg,
+            &arch,
+        )?
     };
 
     let token_ids: Vec<u32> = tokenizer.encode(&prompt_text)?;
@@ -309,20 +372,20 @@ impl Engine {
 /// it is built in, a device answers and the model loads on it; otherwise it
 /// says why on stderr and runs on the CPU. DSpark drafting is CPU-only.
 fn load_engine(
-    cli: &RunArgs,
+    req: &BackendRequest<'_>,
     load_opts: &LoadOptions,
 ) -> Result<Engine, Box<dyn std::error::Error>> {
-    let backend = cli.backend.trim().to_ascii_lowercase();
-    if backend == "cuda" && cli.draft_model.is_some() {
+    let backend = req.backend.trim().to_ascii_lowercase();
+    if backend == "cuda" && !req.cuda_permitted {
         return Err("--draft-model runs on the CPU backend only".into());
     }
     let try_cuda = match backend.as_str() {
         "cpu" => false,
         "cuda" => true,
-        _ => cli.draft_model.is_none(),
+        _ => req.cuda_permitted,
     };
     if try_cuda {
-        match load_cuda(cli) {
+        match load_cuda(req) {
             Ok(engine) => return Ok(engine),
             Err(error) if backend == "cuda" => return Err(error),
             Err(error) => {
@@ -332,29 +395,29 @@ fn load_engine(
             }
         }
     }
-    let instance = load_model(&cli.model, cli.max_context, load_opts)?;
+    let instance = load_model(req.model, req.max_context, load_opts)?;
     Ok(Engine::Cpu(Box::new(instance)))
 }
 
 #[cfg(feature = "cuda")]
-fn load_cuda(cli: &RunArgs) -> Result<Engine, Box<dyn std::error::Error>> {
+fn load_cuda(req: &BackendRequest<'_>) -> Result<Engine, Box<dyn std::error::Error>> {
     use mantle_cuda::{Cuda, DeviceModel, DeviceOptions};
     let cuda = Cuda::new()?;
     let options = DeviceOptions {
         // 0 means the model maximum, as on the CPU; the loader clamps to it.
-        max_context: if cli.max_context == 0 {
+        max_context: if req.max_context == 0 {
             usize::MAX
         } else {
-            cli.max_context
+            req.max_context
         },
         ..DeviceOptions::default()
     };
-    let device = DeviceModel::load(cuda, &cli.model, &options)?;
+    let device = DeviceModel::load(cuda, req.model, &options)?;
     Ok(Engine::Cuda(Box::new(device)))
 }
 
 #[cfg(not(feature = "cuda"))]
-fn load_cuda(_cli: &RunArgs) -> Result<Engine, Box<dyn std::error::Error>> {
+fn load_cuda(_req: &BackendRequest<'_>) -> Result<Engine, Box<dyn std::error::Error>> {
     Err("this binary was built without CUDA (cargo build --features cuda)".into())
 }
 
@@ -413,7 +476,8 @@ fn generate<M: GenModel, D: GenDecoder>(
 }
 
 fn render_prompt(
-    cli: &RunArgs,
+    system: Option<&str>,
+    prompt: &str,
     tokenizer: &Tokenizer,
     tok_cfg: &[u8],
     hf_cfg: &[u8],
@@ -438,16 +502,16 @@ fn render_prompt(
         .unwrap_or_default();
 
     let mut messages = Vec::new();
-    if let Some(system) = &cli.system {
+    if let Some(system) = system {
         messages.push(Message {
             role: "system".to_string(),
-            content: Some(Value::String(system.clone())),
+            content: Some(Value::String(system.to_string())),
             ..Default::default()
         });
     }
     messages.push(Message {
         role: "user".to_string(),
-        content: Some(Value::String(cli.prompt.clone())),
+        content: Some(Value::String(prompt.to_string())),
         ..Default::default()
     });
 
@@ -464,7 +528,7 @@ fn render_prompt(
     );
     match rendered {
         Ok(r) if r.matched => Ok(r.output),
-        _ => Ok(cli.prompt.clone()),
+        _ => Ok(prompt.to_string()),
     }
 }
 
@@ -510,15 +574,29 @@ mod tests {
     fn draft_model_refuses_an_explicit_cuda_backend() {
         let args = run_args(&["--backend", "cuda", "--draft-model", "d.mcf"]);
         let load_opts = LoadOptions::default();
-        let error = load_engine(&args, &load_opts).err().expect("must refuse");
+        let paths = TokenizerPaths::default();
+        let error = load_engine(&bench_request(&args, &paths), &load_opts)
+            .err()
+            .expect("must refuse");
         assert!(error.to_string().contains("CPU backend only"), "{error}");
+    }
+
+    fn bench_request<'a>(args: &'a RunArgs, paths: &'a TokenizerPaths) -> BackendRequest<'a> {
+        BackendRequest {
+            model: &args.model,
+            tokenizer_paths: paths,
+            backend: &args.backend,
+            max_context: args.max_context,
+            cuda_permitted: args.draft_model.is_none(),
+        }
     }
 
     #[cfg(not(feature = "cuda"))]
     #[test]
     fn explicit_cuda_without_the_feature_says_how_to_build_it() {
         let args = run_args(&["--backend", "cuda"]);
-        let error = load_engine(&args, &LoadOptions::default())
+        let paths = TokenizerPaths::default();
+        let error = load_engine(&bench_request(&args, &paths), &LoadOptions::default())
             .err()
             .expect("must refuse");
         assert!(error.to_string().contains("--features cuda"), "{error}");
