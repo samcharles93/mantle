@@ -64,8 +64,11 @@ glibc is 2.41, the local one 2.44), so build there: rsync `rust/` to
 `LIBRARY_PATH=/usr/local/cuda-13.5/lib64` for the cuda feature; models live in
 `/mnt/ai_models/mcf`. CPU builds take about 45 s and the CUDA build about 60 s.
 2026-12-01, CPU: granite-4.2-3b bf16 3.56 gen / 3.33 prompt TPS, gemma-4-E4B-it.k4
-5.27 gen / 4.43 prompt TPS, granite answered correctly. CUDA there is pending the
-GPU being free (Sam's llama-server holds it).
+5.27 gen / 4.43 prompt TPS, granite answered correctly. CUDA (full-VRAM, 32-token
+runs): Qwen3-1.7B.k4 142 gen / 578 prompt TPS, LFM3-1.7B.q8 128 / 656,
+granite-4.2-3b bf16 41 gen / 580 prompt (11.5x its CPU rate). Text is identical
+between CPU and CUDA on Qwen3-1.7B.k4 and LFM3-1.7B.q8; gemma-4 is refused on
+the device ("Gemma 4 per-layer input model"), as designed.
 
 ## Commands
 
