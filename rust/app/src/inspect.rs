@@ -109,7 +109,7 @@ pub struct InspectArgs {
 
 /// A diagnostic that is already in its final stderr form (`error: ...`).
 #[derive(Debug)]
-pub struct Exit(String);
+pub struct Exit(pub(crate) String);
 
 impl fmt::Display for Exit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -364,26 +364,26 @@ impl From<&InspectArgs> for Opts {
 // HF config summary
 
 #[derive(Default)]
-struct HfConfigSummary {
-    model_type: String,
-    text_model_type: String,
-    architectures: Vec<String>,
-    hidden_size: i64,
-    intermediate: i64,
-    num_layers: i64,
-    head_count: i64,
-    head_dim: i64,
-    kv_heads: i64,
-    max_position: i64,
-    vocab_size: i64,
-    rms_norm_eps: f64,
-    rope_theta: f64,
-    rope_type: String,
-    rope_factor: f64,
-    rope_orig_ctx: i64,
-    rope_low: f64,
-    rope_high: f64,
-    rope_attn: f64,
+pub(crate) struct HfConfigSummary {
+    pub(crate) model_type: String,
+    pub(crate) text_model_type: String,
+    pub(crate) architectures: Vec<String>,
+    pub(crate) hidden_size: i64,
+    pub(crate) intermediate: i64,
+    pub(crate) num_layers: i64,
+    pub(crate) head_count: i64,
+    pub(crate) head_dim: i64,
+    pub(crate) kv_heads: i64,
+    pub(crate) max_position: i64,
+    pub(crate) vocab_size: i64,
+    pub(crate) rms_norm_eps: f64,
+    pub(crate) rope_theta: f64,
+    pub(crate) rope_type: String,
+    pub(crate) rope_factor: f64,
+    pub(crate) rope_orig_ctx: i64,
+    pub(crate) rope_low: f64,
+    pub(crate) rope_high: f64,
+    pub(crate) rope_attn: f64,
 }
 
 fn any_string(v: Option<&Value>) -> String {
@@ -399,7 +399,7 @@ fn any_float(v: Option<&Value>) -> f64 {
     v.and_then(Value::as_f64).unwrap_or(0.0)
 }
 
-fn parse_hf_config(raw: &[u8]) -> HfConfigSummary {
+pub(crate) fn parse_hf_config(raw: &[u8]) -> HfConfigSummary {
     if raw.is_empty() {
         return HfConfigSummary::default();
     }
@@ -1063,7 +1063,7 @@ fn section_type_name(t: SectionType) -> String {
     name.to_owned()
 }
 
-fn dtype_name(dt: u16) -> String {
+pub(crate) fn dtype_name(dt: u16) -> String {
     let name = match DType(dt) {
         DType::F32 => "f32",
         DType::F16 => "f16",

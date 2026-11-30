@@ -24,9 +24,12 @@ use mcf::{File, SectionType};
 use tplparser::resolve::resolve_chat_template;
 
 mod benchmark;
+mod compare;
 mod inspect;
 mod pack;
+mod paths;
 mod quantize;
+mod show;
 use tplparser::{Message, Value, render_prompt_template};
 
 #[derive(Parser, Debug)]
@@ -54,6 +57,16 @@ enum Commands {
     Pack(pack::PackArgs),
     /// Run standardized performance benchmarks
     Benchmark(benchmark::BenchmarkArgs),
+    /// Compare a model's next-token distributions with a reference model over
+    /// a text (KL, top-1 agreement, perplexity)
+    Compare(compare::CompareArgs),
+    /// Show high-level metadata for an .mcf model
+    Show(show::ShowArgs),
+    /// List available MCF models
+    #[command(name = "list-models", alias = "ls", alias = "models")]
+    ListModels(show::ListModelsArgs),
+    /// Print version information
+    Version,
 }
 
 /// Arguments for `mantle run`.
@@ -172,6 +185,13 @@ fn main() {
         Commands::Quantize(args) => quantize::run(args).map_err(Into::into),
         Commands::Pack(args) => pack::run(args).map_err(Into::into),
         Commands::Benchmark(args) => benchmark::run(args),
+        Commands::Compare(args) => compare::run(args),
+        Commands::Show(args) => show::run_show(args),
+        Commands::ListModels(args) => show::run_list_models(args),
+        Commands::Version => {
+            show::run_version();
+            Ok(())
+        }
     };
     if let Err(err) = result {
         if err.is::<inspect::Exit>() {

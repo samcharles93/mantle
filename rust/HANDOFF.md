@@ -49,7 +49,7 @@ Two timing tests are ignored by default.
   `inspect` prints header, sections, tensor index with filter and limit, quant
   records, the chat template, raw tokenizer/config/vocab payloads, the model info
   section and a hex tensor dump; `pack` and `quantize` are byte-identical; see
-  `CUTOVER.md` for their gates. `trace`, `pull` and `compare` are open.
+  `CUTOVER.md` for their gates. `trace`, `pull` and `config` are open.
 
 `mcf` is integrated too: reader, writer, tensor index, quant metadata, and the
 q/k/uq/gq payload codecs. 66 tests, writer byte-identical to Go, 33 of 34 real

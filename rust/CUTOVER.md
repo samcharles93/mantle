@@ -17,8 +17,9 @@ completion criteria.
 - **CLI:** `run`, `inspect` (raw payload inspection), `quantize`, `pack`
   (byte-identical to Go on gemma-3-270m, Qwen3 W4A16 compressed-tensors,
   LFM3-1.7B, LFM3-Omni-2B, LFM3-VL-2B and MiniCPM5-2B, plus f16/bf16 casts)
-  and `benchmark` (same header, table and average as Go; see the memory-line
-  deviation below).
+  `benchmark` (same header, table and average as Go; see the memory-line
+  deviation below), `compare`, `show`, `list-models` (aliases `ls`, `models`)
+  and `version`.
 - **CUDA:** kernels owned and built in `rust/cuda`; device decode and batched
   prefill for dense and LFM3 models, reachable from `mantle run --backend
   auto|cpu|cuda` in a binary built with `--features cuda` (`just build-cuda`).
@@ -35,7 +36,7 @@ completion criteria.
 | ~~CUDA q8 decode at llama.cpp parity~~ | done 2026-11-29: 77.4 tok/s vs 75.3, logit delta 4.3% within the ADR-010 bound |
 | LFM3-VL / Omni, Qwen3.5 vision tower, Gemma vision/audio | multimodal fixtures match Go |
 | ~~DSpark speculative decoding~~ | done 2026-11-29: fixtures bit-exact, CLI text-identical on both drafts |
-| `trace`, `pull`, `compare` | output parity against Go |
+| `trace`, `pull`, `config` | see the notes below; `trace` needs forward-pass capture, `config` needs run's flag precedence, `pull` needs an HTTP client or the `hf` CLI |
 | ~~Batched prefill on CUDA~~ | done 2026-11-29: Qwen3 bf16/k4 and LFM3 q8/k4 prompt logits bit-identical to Go CUDA, 16/16 greedy; warm tok/s 0.99x to 1.12x of Go |
 | ~~Fix the two CUDA reference kernel bugs~~ | done 2026-11-29: 60 CPU-reference cases, 372 valid-shape fixtures unchanged |
 
@@ -96,6 +97,12 @@ is in the constant's doc comment, and greedy agreement is printed for informatio
 
 ## Known deviations
 
+- `compare`'s stdout is identical to Go's; its `--json` differs in the last
+  bits (Go's pure-Go `math.Exp` against the platform libm), so compare it by
+  value.
+- `show`/`list-models`/`version` match Go for everything but the version number
+  (the Rust crate carries its own until the cutover) and the absence of the
+  interactive model chooser, where both binaries print the same non-TTY error.
 - `benchmark` prints one `Memory:` line with process RSS; Go prints its
   runtime's alloc/sys. Go's `GOMAXPROCS` line is replaced by the CPU count.
   The `Total` column is tokens over prompt plus generation time; Go's repeats
