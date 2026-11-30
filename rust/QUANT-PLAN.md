@@ -48,7 +48,7 @@ Gaps that block Inkling:
   (per-expert views over one payload, no copies).
 - **Provenance.** The container should say how it was produced. `QuantInfo` records carry the
   dtype only. Requirement: method, budget and search version in `ModelInfo` extras
-  (key/value map, no format change), e.g. `mcf.quant.method=rco`, `mcf.quant.budget_bytes=...`.
+  (key/value map, no format change), for example `mcf.quant.method=rco`, `mcf.quant.budget_bytes=...`.
 - **Protected tensors.** The rule is explicit: embeddings and head never below q8/k6
   (heavy-tailed; measured on gemma-3-270m), router gate weights and bias in f32, controller
   weights and norms unquantised. The search must enforce this rather than rely on the caller.
