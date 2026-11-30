@@ -32,7 +32,7 @@ completion criteria.
 | MoE beyond the Granite path (AFMoE) | same gate; the MoE block exists but is unexercised |
 | CUDA remaining kernels | every fixture bit-exact against Go CUDA |
 | CUDA host layer: weight upload, decode graph, prefill, KV | done for dense and LFM3 decode and batched prefill; graph capture and streaming residency open |
-| CUDA partial offload (`--gpu-layers`) and `--cuda-weight-mode` | Go's offload plan reproduced; text parity with layers split across CPU and GPU |
+| CUDA partial offload (`--gpu-layers`) and `--cuda-weight-mode` | not planned: the Go PCIe/CPU-layer offload was too slow to be worth porting; the device path keeps full-VRAM residency |
 | ~~CUDA q8 decode at llama.cpp parity~~ | done 2026-11-29: 77.4 tok/s vs 75.3, logit delta 4.3% within the ADR-010 bound |
 | LFM3-VL / Omni, Qwen3.5 vision tower, Gemma vision/audio | multimodal fixtures match Go |
 | ~~DSpark speculative decoding~~ | done 2026-11-29: fixtures bit-exact, CLI text-identical on both drafts |

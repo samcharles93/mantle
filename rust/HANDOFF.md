@@ -55,6 +55,18 @@ Two timing tests are ignored by default.
 q/k/uq/gq payload codecs. 66 tests, writer byte-identical to Go, 33 of 34 real
 containers parse (the 34th is a corrupt file, skipped with a message).
 
+## Remote testing (carina)
+
+Carina (`ssh sam@carina`, Debian 13, i7-6700K, 47 GiB RAM, RTX 3060 12 GiB with
+CUDA 13.5) runs the larger models. The local binary cannot be copied (carina's
+glibc is 2.41, the local one 2.44), so build there: rsync `rust/` to
+`~/mantle/rust`, `PATH=/usr/local/cuda-13.5/bin:$PATH` and
+`LIBRARY_PATH=/usr/local/cuda-13.5/lib64` for the cuda feature; models live in
+`/mnt/ai_models/mcf`. CPU builds take about 45 s and the CUDA build about 60 s.
+2026-12-01, CPU: granite-4.2-3b bf16 3.56 gen / 3.33 prompt TPS, gemma-4-E4B-it.k4
+5.27 gen / 4.43 prompt TPS, granite answered correctly. CUDA there is pending the
+GPU being free (Sam's llama-server holds it).
+
 ## Commands
 
 ```sh
