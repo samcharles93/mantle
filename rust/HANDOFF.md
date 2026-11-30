@@ -105,7 +105,7 @@ Go commit `599c250`. See [gemm/benchmarks.csv](gemm/benchmarks.csv) for timings.
 ## Inkling-2-Mini
 
 Requirements, the expert-format decision and the unit breakdown are in
-[INKLING-PLAN.md](INKLING-PLAN.md). Short version: the architecture is about 90
+[INKLING-PLAN.md](INKLING-PLAN.md) and, for the container, [QUANT-PLAN.md](QUANT-PLAN.md). Short version: the architecture is about 90
 percent of the work and format-independent; the 12 GiB card only holds a
 3-bit-class container, so the faithful NVFP4/MXFP8 checkpoint (19.5 GB) is a
 CPU-only target and the GPU baseline needs IQ3_S import (B3) or a Mantle-native

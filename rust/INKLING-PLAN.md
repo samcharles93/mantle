@@ -73,9 +73,11 @@ like llama.cpp comparison on the 3060. B4 is the only route that keeps Mantle a
 quantiser rather than an importer, and it is the largest piece of new research.
 
 Recommendation: A0..A2 and B1 first (CPU, lossy, architecture proven against the
-HF oracle), then B3 for the GPU baseline, with B2 and B4 as follow-ups. B3 needs
-the explicit format sign-off AGENTS.md requires, plus `model-container-file.md`
-in the same change.
+HF oracle). The GPU container is then a quantisation problem, not an import
+problem: see [QUANT-PLAN.md](QUANT-PLAN.md) for the optimisation requirements
+(search, rank-3 experts, native low-bit kernels, acceptance gates). B3 stays as
+the fastest yardstick (import the file llama.cpp already runs) but is no longer
+the recommended end state.
 
 ### C. GPU execution
 
