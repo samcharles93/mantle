@@ -102,6 +102,17 @@ cargo test -p mantle-engine --test self_baseline -- --ignored
 See [oracle/README.md](oracle/README.md) to regenerate the ignored fixtures from
 Go commit `599c250`. See [gemm/benchmarks.csv](gemm/benchmarks.csv) for timings.
 
+## Inkling-2-Mini
+
+Requirements, the expert-format decision and the unit breakdown are in
+[INKLING-PLAN.md](INKLING-PLAN.md). Short version: the architecture is about 90
+percent of the work and format-independent; the 12 GiB card only holds a
+3-bit-class container, so the faithful NVFP4/MXFP8 checkpoint (19.5 GB) is a
+CPU-only target and the GPU baseline needs IQ3_S import (B3) or a Mantle-native
+GSQ-RCO search (B4). The Go tree's GGUF reader transcodes Q8_0 only and is
+unwired; the assignment/codebook/budget flags exist in both quantizers, the
+search that produces their input does not.
+
 ## Next units, in order
 
 1. Batched attention and engine prefill scheduling. The GEMM kernels are ready;

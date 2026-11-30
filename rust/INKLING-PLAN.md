@@ -1,0 +1,113 @@
+# Inkling-2-Mini requirements and plan
+
+Written 2026-12-01. Architecture facts and reference citations live in
+[research/looped-and-diffusion.md](research/looped-and-diffusion.md) section 4A;
+this file is the work breakdown, the gates, and the one decision the owner has
+to make.
+
+## The baseline to match or beat
+
+llama.cpp on carina (RTX 3060 12 GiB) runs the ISTA-DASLab GSQ-RCO IQ3_S GGUF:
+
+| | |
+| --- | --- |
+| File | `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf`, 10.6 GiB, 3.06 bpw |
+| Flags | `-ngl 99 -c 98304 -np 1 -ctk q4_0 -ctv q4_0 -ub 256 -fa on --jinja` |
+| Speed | about 49 tok/s fully on the GPU at 96k context |
+| Requirement | llama.cpp >= b12611 |
+
+The model is 26.39 B parameters in 24 layers, with layers 6..17 executed three
+times (`num_passes` 3). Experts are 14.59 GiB of the 19.5 GB HF checkpoint:
+NVFP4 (4.25 bpw) in layers 0..19 and MXFP8 (8.5 bpw) in layers 20..23.
+
+## Why the expert format decides the hardware
+
+A 3060 has 12 GiB, so full-residency CUDA needs the whole container near 11 GiB.
+
+| Format | Bits/weight | 26.39 B in that format | Fits the 3060 |
+| --- | --- | --- | --- |
+| BF16 | 16 | about 49 GiB | no |
+| Native NVFP4/MXFP8 mix | about 4.4 | about 19.5 GB | no |
+| Mantle k4 / gq4-32 | 4.31 / 4.6 | 14.2 / 15.2 GiB | no |
+| Mantle gq3-32 | 3.31 | 10.9 GiB | only with embeddings re-quantised and little headroom |
+| llama.cpp IQ3_S | 3.06 | 10.6 GiB | yes, with q4_0 KV |
+
+So the route that reproduces Sam's 49 tok/s is a 3-bit container. The faithful
+NVFP4/MXFP8 container fits carina's 47 GiB of RAM on the CPU but not the GPU,
+and CPU decode of 5.5 GB of expert bytes per token is roughly 4 to 6 tok/s
+(research 4A, section 8). Partial expert offload exists in llama.cpp
+(`--n-cpu-moe`) and is the reason it fits at all; Go's PCIe/CPU-layer offload
+was too slow to be worth porting, so Mantle's CUDA path is full-VRAM only.
+
+## Workstreams
+
+### A. Architecture and runtime (format-independent, about 90 percent of the work)
+
+| Unit | Content | Gate |
+| --- | --- | --- |
+| A0 | `inkling2_loop` arch spec, tensor-name hooks for every row of research table 4A.5, loader allow-list, vision tower ignored, refuse `is_varloop` | fixtures load; `inspect` shows every tensor; a tiny config loads |
+| A1 | Single pass (`--loops 1`): block attention residual (block-state list, per-query softmax over rows), no-RoPE attention with L2 clip, log scale on full layers, relative bias gather, sink logit, sigmoid output gate, k/v depthwise convolutions (static and dynamic taps), post-attention and post-MLP convolutions with state, softcapped top-8 MoE with selection bias and `route_scale`, final input attention and logit softcap, head trimmed to 200,058 | HF `Inkling2LoopForCausalLM` with `loop_num_passes = 1` on the tiny config: per-block taps and logits within the ADR-010 bound; greedy tokens equal |
+| A2 | Execution plan: layers 6..17 visited three times, per-visit attention cache and conv state, per-pass cache offset, message attention and four controller gates per loop layer per pass | HF oracle at `loop_num_passes` 2 and 3: taps, messages, gates and logits; greedy tokens equal |
+| A3 | Batched prefill (loop-major; exact because caches are per pass, no last-loop analogue), routed-expert grouping | prefill logits equal the token-by-token path within the measured bound; prompt TPS recorded |
+| A4 | Optional MTP speculative decoding from `mtp.safetensors` (`target_layer_ids` index executed steps, not physical layers) | 16/16 greedy with the drafter; speed recorded |
+
+Blockers in current code, from research 4A.6: the MoE block requires a shared
+expert and `silu` (Inkling has neither), expert weights are per-expert `Weight`s
+while the checkpoint is one stacked tensor with interleaved gate and up rows,
+`Layer` has one `AttnCache` and no conv-state slot per visit, and there is no
+relative bias or sink input in the attention path.
+
+### B. Expert format (one decision)
+
+| Route | What it needs | Fidelity | GPU fit |
+| --- | --- | --- | --- |
+| B1 Pack-time requant to k4/gq4 | nothing new; `pack --cast` then `quantize` | lossy against 4-bit-trained weights; first end-to-end run only | no |
+| B2 Native NVFP4 and MXFP8 dtypes (0x80, 0x81; research 4A.7 route 2) | MCF spec entry, reader/writer, pack passthrough, CPU decode kernels, later CUDA | exact to the HF checkpoint | no (19.5 GB) |
+| B3 IQ3_S import as a versioned MCF dtype | dtype code, block layout, decode kernels; no requantisation | exact to the GGUF Sam runs; llama.cpp is the oracle | yes |
+| B4 Mantle-native GSQ-RCO search (finish the Go start in Rust) | assignment search, codebook search, per-tensor budget; quantize already consumes their JSON | depends on the search quality | yes if under about 3.3 bpw |
+
+B1 unblocks an end-to-end CPU run of the real architecture immediately and
+retires the most risk. B2 is the faithful long-term format for the model as
+published. B3 is the only route that runs Sam's exact file and gives a like-for-
+like llama.cpp comparison on the 3060. B4 is the only route that keeps Mantle a
+quantiser rather than an importer, and it is the largest piece of new research.
+
+Recommendation: A0..A2 and B1 first (CPU, lossy, architecture proven against the
+HF oracle), then B3 for the GPU baseline, with B2 and B4 as follow-ups. B3 needs
+the explicit format sign-off AGENTS.md requires, plus `model-container-file.md`
+in the same change.
+
+### C. GPU execution
+
+| Unit | Content | Gate |
+| --- | --- | --- |
+| C1 | MoE on the device: routed expert GEMMs, top-8 gather, softcapped activations | device logits equal the CPU path within the ADR-010 bound |
+| C2 | Inkling on the device with full residency | 16/16 greedy against the CPU path; TPS recorded against llama.cpp's 49 |
+| C3 | Per-visit KV and conv state on the device, 96k context | memory report matches the research 4A.4 table (32 KiB/token at 3 passes) |
+
+C1 is required for any GPU route; it is blocked today by the device loader
+rejecting MoE layers.
+
+## Where the Go GSQ/RCO work stopped
+
+- `pkg/mcf/gguf.go` (544 lines, tested) parses GGUF v3 and transcodes one quant
+  type, Q8_0, into the MCF q-family exactly. No other ggml type is in the table,
+  IQ3_S is not present, and nothing calls the reader: it is not wired into
+  `pack` or any command.
+- The GSQ/RCO *consumer* side is complete in Go and ported to Rust:
+  `quantize --assignments` (RCO/SLQ per-tensor choice), `--codebooks` (SLQ
+  codebooks) and `--budget-bytes` (the RCO budget guarantee).
+- The *producer* side, the search that emits those JSON files, is not in the
+  tree in either language. The GSQ-RCO project's own tooling produced the files
+  and the GGUF being run today.
+
+So B3 means adding the IQ3_S block layout and decode, and B4 means writing the
+search.
+
+## Open decisions
+
+1. Expert format route (B1/B2/B3/B4 above). Needed before any expert kernels.
+2. Whether a GGUF-derived dtype belongs in MCF (B3), or MCF stays independent of
+   llama.cpp formats and the GPU route is B4 instead.
+3. Whether the HF checkpoint (19.5 GB, `thinkingmachines/Inkling-2-Mini`) is
+   downloaded for B1/B2, or the GGUF is the only input (B3/B4).
