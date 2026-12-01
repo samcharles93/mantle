@@ -26,10 +26,8 @@ fn tiny_container() -> PathBuf {
 #[test]
 fn tiny_container_loads_and_validates_every_tensor() {
     let path = tiny_container();
-    if !path.exists() {
-        eprintln!("skip: {} not present", path.display());
-        return;
-    }
+    // The fixture is committed, so a missing file is a broken checkout.
+    assert!(path.exists(), "fixture missing: {}", path.display());
     let weights = InklingWeights::open(&path).expect("load");
     assert_eq!(weights.config.hidden_size, 64);
     assert_eq!(weights.config.num_hidden_layers, 12);
@@ -48,16 +46,15 @@ fn tiny_container_loads_and_validates_every_tensor() {
     assert_eq!(w13.shape, vec![4, 32, 64]);
     assert!(matches!(w13.dtype, DType::F32 | DType::BF16));
 
-    let data = weights.tensor_data().expect("tensor data");
     let embed_bytes = weights
-        .bytes(data, "model.llm.embed.weight")
+        .bytes("model.llm.embed.weight")
         .expect("embedding bytes");
     assert_eq!(embed_bytes.len(), 64 * 64 * 4);
     let w13_bytes = weights
-        .bytes(data, "model.llm.layers.3.mlp.experts.w13_weight")
+        .bytes("model.llm.layers.3.mlp.experts.w13_weight")
         .expect("expert bytes");
     assert_eq!(w13_bytes.len(), 4 * 32 * 64 * 4);
-    assert!(weights.bytes(data, "no.such.tensor").is_none());
+    assert!(weights.bytes("no.such.tensor").is_none());
 }
 
 #[test]

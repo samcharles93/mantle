@@ -83,8 +83,17 @@ def tensor_list(value):
     return value.detach().to(torch.float32).numpy().tolist()
 
 
+MECHANISM_CLASSES = {
+    "Inkling2LoopBlockAttentionResidual",
+    "Inkling2LoopMessageAttentionResidual",
+    "Inkling2LoopRelativePositionBias",
+    "Inkling2LoopDynamicShortConvolution",
+    "Inkling2LoopShortConvolution",
+}
+
+
 def run(model, input_ids):
-    captured = {"steps": [], "routers": [], "gates": []}
+    captured = {"steps": [], "routers": [], "gates": [], "mechanisms": []}
     handles = []
 
     def layer_hook(module, args, output):
@@ -118,6 +127,14 @@ def run(model, input_ids):
             handles.append(module.register_forward_hook(router_hook))
         elif cls == "Inkling2LoopMessageGate":
             handles.append(module.register_forward_hook(gate_hook))
+        elif cls in MECHANISM_CLASSES:
+            def mechanism_hook(module, args, output, cls=cls):
+                value = output[0] if isinstance(output, tuple) else output
+                captured["mechanisms"].append(
+                    {"class": cls, "output": tensor_list(value)}
+                )
+
+            handles.append(module.register_forward_hook(mechanism_hook))
     with torch.no_grad():
         out = model(input_ids=input_ids, use_cache=False)
     for handle in handles:
@@ -169,12 +186,13 @@ def main() -> None:
         result["passes"].append(capture)
         print(
             f"passes={passes}: {len(capture['steps'])} executed steps, "
-            f"{len(capture['routers'])} router calls, {len(capture['gates'])} gate calls",
+            f"{len(capture['routers'])} router calls, {len(capture['gates'])} gate calls, "
+            f"{len(capture['mechanisms'])} mechanism outputs",
             file=sys.stderr,
         )
 
     out = Path(__file__).with_name("tiny.json")
-    out.write_text(json.dumps(result, indent=1))
+    out.write_text(json.dumps(result, separators=(",", ":")))
     print(f"wrote {out} ({out.stat().st_size} bytes)", file=sys.stderr)
 
     # The same weights as a loadable checkpoint, so the Rust loader can be

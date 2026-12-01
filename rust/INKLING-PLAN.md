@@ -156,6 +156,13 @@ Recorded from the first review pass so the next stage does not relitigate them:
   generator), not an available gate.
 - The loop gate (passes 2 and 3) is A2. Keep it out of A1's acceptance.
 
+- The forward on the published container needs native NVFP4/MXFP8 expert
+  decode (the B2 kernel work). A1 gates on the tiny container only; running the
+  real weights is a later stage.
+- The forward's first green should be a step-by-step diff at the first layer
+  that diverges (inputs and outputs per executed step, plus the mechanism
+  captures), not an aggregate logit delta.
+
 ## Open decisions
 
 1. Expert format route (B1/B2/B3/B4 above). Needed before any expert kernels.

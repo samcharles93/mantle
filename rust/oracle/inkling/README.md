@@ -17,9 +17,14 @@ Contents, per pass in `passes[]`:
   indices.
 - `gates[]`: message-gate outputs, one per loop layer per gate (q, k, v, mlp);
   empty at one pass by construction.
+- `mechanisms[]`: outputs of the block-attention residual, the message
+  attention residual (passes 2 and 3 only), the relative-position bias, and the
+  static and dynamic short convolutions, tagged by class. These make the
+  forward testable mechanism by mechanism; the fixture is compact JSON.
 - `logits`: full-sequence logits (vocab 64).
 
-Expected counts: 12 steps at 1 pass, 18 at 2, 24 at 3; 0, 24 and 48 gate calls.
+Expected counts: 12 steps at 1 pass, 18 at 2, 24 at 3; 0, 24 and 48 gate calls;
+84, 132 and 180 mechanism outputs.
 
 ## The tiny checkpoint
 
@@ -27,8 +32,10 @@ Expected counts: 12 steps at 1 pass, 18 at 2, 24 at 3; 0, 24 and 48 gate calls.
 (`config.json`, `generation_config.json`, `model.safetensors`, 1.8 MB), written
 by `save_pretrained` in the published checkpoint's tensor naming, so the Rust
 loader can be developed against real names (`model.llm.attn_res.…`,
-`layers.N.attn.wq_du.weight`, …). `mantle pack --input tiny-model` builds a
-1.7 MiB container; `inspect` reports `inkling2_loop_text`. `run` still stops at
+`layers.N.attn.wq_du.weight`, …). `tiny-model/tiny.mcf` (1.7 MiB) is the committed container the engine tests
+load; it was built from this directory with `mantle pack --input tiny-model
+--output tiny-model/tiny.mcf` (dedup on, 64-byte tensor alignment). `inspect`
+reports `inkling2_loop_text`. `run` still stops at
 "moe models are not supported by this runtime" until the loader work (A1).
 
 ## Regenerating

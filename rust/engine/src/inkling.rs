@@ -451,7 +451,8 @@ impl InklingConfig {
     }
 }
 
-/// One tensor's location in the container.
+/// One tensor's location in the container. Raw bytes plus dtype and shape;
+/// typed accessors and quant layouts are built on top by the forward.
 #[derive(Clone, Debug)]
 pub struct TensorView {
     pub dtype: DType,
@@ -573,9 +574,12 @@ impl InklingWeights {
             .map_err(|err| format!("inkling: tensor data: {err}"))
     }
 
-    /// Tensor bytes within `data`, which must come from [`Self::tensor_data`].
-    pub fn bytes<'a>(&self, data: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    /// Tensor bytes, sliced straight from the mapped payload. The borrow is
+    /// derived from `self`, so a caller cannot accidentally pass another
+    /// container's data.
+    pub fn bytes(&self, name: &str) -> Option<&[u8]> {
         let view = self.tensors.get(name)?;
+        let data = self.tensor_data().ok()?;
         let start = usize::try_from(view.offset.checked_sub(self.data_base)?).ok()?;
         let end = start.checked_add(usize::try_from(view.size).ok()?)?;
         data.get(start..end)
