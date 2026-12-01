@@ -274,6 +274,12 @@ Read this before starting a forward unit in a fresh session.
   `cargo test -p mantle-engine -p mantle-app --features full-parity` and report
   it separately. Until the Inkling wiring commit, the Inkling work is additive
   in `engine/src/inkling.rs` and cannot reach another model.
+  That command is about 40 minutes on this laptop, and two suites are almost
+  all of it: `gemma_prefill` 19m18s and `inspect_matches_go` 17m50s. Everything
+  else in the tier finishes in under two minutes. Run the tier without those
+  two per commit, and the full tier once before the wiring commit lands and
+  again afterwards. Both suites are unoptimised debug builds, so `--release`
+  is worth timing before accepting 40 minutes as the cost.
 - One commit per mechanism. Each gate ties three sources: weights from
   `tiny.mcf`, input from `tiny.json`, expected output from `tiny.json`.
   Report `max|diff|` and the tolerance per mechanism, and show that the
