@@ -145,6 +145,17 @@ is in the constant's doc comment, and greedy agreement is printed for informatio
 
 ## Known deviations
 
+- **The towers' attention softmax is `f32::exp`, not `fast_exp`.** Unifying the
+  scoring path put both tower attentions and the decoder's `cached_attention` on
+  one softmax, which uses `f32::exp` because that is what HF computes. The towers
+  previously went through `ops::softmax`'s `fast_exp`, so their features and
+  logits moved by 1e-7 to 3e-7: vision 1.34e-6 to 1.65e-6 and 2.32e-6 to
+  2.05e-6 against a 1e-4 tolerance, audio 7.75e-7 to 9.54e-7 and 5.05e-4 to
+  5.05e-4 against 5e-3. `rust/NOTES.md` has the before/after table under "One
+  scoring path and one softmax path for attention". This is the documented
+  cause of that shift; it is not drift and nothing should restore `fast_exp` to
+  shrink the numbers.
+
 - `compare`'s stdout is identical to Go's; its `--json` differs in the last
   bits (Go's pure-Go `math.Exp` against the platform libm), so compare it by
   value.
