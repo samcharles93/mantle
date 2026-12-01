@@ -155,6 +155,20 @@ Recorded from the first review pass so the next stage does not relitigate them:
   greedy tokens, so "greedy tokens equal" is an A1 deliverable (extend the
   generator), not an available gate.
 - The loop gate (passes 2 and 3) is A2. Keep it out of A1's acceptance.
+- Six attention consumers read the **normed** attention input, not the residual:
+  q, k, v (each through its own norm on full layers), the relative-position
+  bias, the sink projection and the output gate. In the reference the layer
+  calls `self_attn(hidden_states=input_layernorm(x))` and the module reuses that
+  tensor for all of them (`modeling_inkling2.py:640-680`). Feeding any of them
+  the raw residual is wrong by about 5e-4 on the sink.
+- A mechanism gate for layer N > 0 takes its input from the captured
+  `model.layers.N.attention_input` entry, not from `steps[N].input`: the step
+  input is the residual before the block residual runs. Layer 0 is the only
+  layer whose attention input is the step input, because it has no attention
+  query.
+- Epsilon values are read from the loaded config (`rms_norm_eps`), never
+  hardcoded in a gate. Both current checkpoints are 1e-6, so a literal passes
+  today and hides the block-stack/value-norm split.
 
 - The two unweighted norms use different epsilons: the block-attention stack
   constructs its norm with the class default, a literal 1e-6, while the value
