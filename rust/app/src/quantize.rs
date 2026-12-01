@@ -148,7 +148,8 @@ pub struct QuantizeArgs {
     #[arg(long = "output", alias = "out")]
     pub output: Option<PathBuf>,
 
-    /// Quantization method: k6|k4|k3|k2|q8|uqN|gqN (gqN-32|gqN-64|gqN-128; gqN means gqN-128)
+    /// Quantization method: keep|k6|k4|k3|k2|q8|uqN|gqN (gqN-32|gqN-64|gqN-128;
+    /// gqN means gqN-128). `keep` copies a tensor through in its source dtype
     #[arg(long, default_value = "k4")]
     pub method: String,
 
@@ -242,6 +243,9 @@ pub fn run(args: QuantizeArgs) -> Result<(), QuantizeError> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct QuantMethod {
     pub(crate) name: String,
+    /// Keep the tensor in its source dtype and copy its payload unchanged.
+    /// `dtype` is meaningless for a keep method.
+    pub(crate) keep: bool,
     pub(crate) dtype: DType,
     pub(crate) bits: u32,
     pub(crate) block_size: u32,
@@ -256,6 +260,19 @@ pub(crate) fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeErr
     let super_size = QUANT_SUPER_SIZE as u32;
     let lower_trimmed = value.to_lowercase();
     let trimmed = lower_trimmed.trim();
+    if trimmed == "keep" {
+        // No dtype of its own: a kept tensor keeps whatever the source stored,
+        // so this placeholder must never reach an encoder.
+        return Ok(QuantMethod {
+            name: "keep".to_string(),
+            keep: true,
+            dtype: DType::BF16,
+            bits: 0,
+            block_size: 0,
+            super_size: 0,
+            family: 'x',
+        });
+    }
 
     let fixed = match trimmed {
         "k6" => Some(("k6", DType::K6, 6, 'k')),
@@ -274,6 +291,7 @@ pub(crate) fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeErr
     }
     if let Some((name, dtype, bits, family)) = fixed {
         return Ok(QuantMethod {
+            keep: false,
             name: name.to_string(),
             dtype,
             bits,
@@ -311,6 +329,7 @@ pub(crate) fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeErr
         }
         let dtype = uq_dtype_for_bits(bits as u32)?;
         return Ok(QuantMethod {
+            keep: false,
             name: lower,
             dtype,
             bits: bits as u32,
@@ -353,6 +372,7 @@ fn parse_gq_method(name: &str) -> Result<QuantMethod, QuantizeError> {
     let name = gq_name(dtype)
         .ok_or_else(|| QuantizeError::invalid(format!("unsupported method {name:?}")))?;
     Ok(QuantMethod {
+        keep: false,
         name,
         dtype,
         bits: bits as u32,
@@ -389,6 +409,7 @@ fn parse_recipe(value: &str) -> Result<Recipe, QuantizeError> {
 /// The higher-precision method the mixed recipe uses for sensitive tensors.
 fn upgraded_method(base: &QuantMethod) -> Option<QuantMethod> {
     let name = match base.family {
+        'x' => return None,
         'k' if base.bits < 6 => "k6".to_string(),
         'g' if base.bits < 6 => format!("gq6-{}", base.block_size),
         _ => return None,
@@ -1282,7 +1303,20 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
 
     let output = std::fs::File::create(&opts.output)?;
     let mut writer = Writer::new(output)?;
-    if opts.method.dtype.requires_aligned64() {
+    // A per-tensor plan can pick a 64-byte-aligned dtype while the global method
+    // does not, so the flag follows everything the plan can apply.
+    let plan_quantizes = opts.method.dtype.requires_aligned64()
+        || recipe_plan
+            .values()
+            .any(|method| method.dtype.requires_aligned64())
+        || opts.assignments.as_ref().is_some_and(|assignments| {
+            assignments.default_method.dtype.requires_aligned64()
+                || assignments
+                    .globs
+                    .iter()
+                    .any(|glob| glob.method.dtype.requires_aligned64())
+        });
+    if plan_quantizes {
         writer.add_flags(FLAG_TENSOR_DATA_ALIGNED64)?;
     }
 
@@ -1323,7 +1357,6 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
             }
             let shape = shape_as_u64(&info.shape);
 
-            let should_quantize = info.shape.len() == 2 && is_quantizable_dtype(info.dtype);
             let mut method = opts.method.clone();
             if let Some(assignments) = &opts.assignments {
                 method = assignments.method_for(name);
@@ -1331,6 +1364,10 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
             if let Some(upgraded) = recipe_plan.get(name) {
                 method = upgraded.clone();
             }
+            // `keep` copies the payload through untouched, which is what a
+            // leave-one-out experiment needs: quantise one tensor, keep the rest.
+            let should_quantize =
+                info.shape.len() == 2 && is_quantizable_dtype(info.dtype) && !method.keep;
 
             let (payload, out_dtype, min_clip, max_clip) = if should_quantize {
                 let mut values = read_tensor_f32(&file, &index, &info, name, &data_section)?;
@@ -1441,6 +1478,48 @@ mod tests {
         let method = parse_quant_method("UQ3").expect("uq3");
         assert_eq!(method.name, "uq3");
         assert_eq!(method.family, 'u');
+    }
+
+    /// `keep` copies a tensor through untouched, which is what a leave-one-out
+    /// experiment needs: one tensor quantised, every other tensor identical to
+    /// the source.
+    #[test]
+    fn keep_is_a_method_of_its_own() {
+        let method = parse_quant_method("KEEP").expect("keep");
+        assert!(method.keep);
+        assert_eq!(method.name, "keep");
+        assert_eq!(method.family, 'x');
+        assert!(!method.dtype.requires_aligned64());
+        assert!(
+            upgraded_method(&method).is_none(),
+            "the mixed recipe cannot upgrade a kept tensor"
+        );
+        // A keep base must not make the writer claim 64-byte alignment.
+        assert!(!parse_quant_method("k4").expect("k4").keep);
+    }
+
+    /// An assignment file that names `keep` for a tensor must leave it alone
+    /// while still quantising the tensors that name a real method.
+    #[test]
+    fn assignments_can_keep_one_tensor() {
+        let dir = std::env::temp_dir().join(format!("mantle-quantize-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("assignments.json");
+        std::fs::write(
+            &path,
+            r#"{
+              "default": "keep",
+              "tensors": {"model.layers.0.self_attn.q_proj.weight": "k4"}
+            }"#,
+        )
+        .unwrap();
+        let assignments = load_quant_assignments(&path).expect("assignments");
+        assert!(assignments.default_method.keep);
+        assert!(assignments.method_for("model.norm.weight").keep);
+        let chosen = assignments.method_for("model.layers.0.self_attn.q_proj.weight");
+        assert_eq!(chosen.name, "k4");
+        assert!(!chosen.keep);
     }
 
     #[test]

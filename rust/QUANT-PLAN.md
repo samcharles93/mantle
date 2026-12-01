@@ -261,7 +261,7 @@ when the pattern is a linear followed by a norm, but must be verified per archit
 | Q3 | Baseline container under the section 3a constraints: control tensors frozen, nothing promoted, expert reductions per layer group, bf16 dense reduced only where measured cheaper | at most 11 GiB; `compare` numbers recorded as the baseline to beat |
 | ~~Q4a~~ done 2026-12-02 | `mantle probe`: captures the activation each tensor's matvec consumes (`engine/src/taps.rs`), then scores every candidate method analytically as layer-output MSE plus exact payload bytes. One forward, no gradient search. `mantle allocate` solves the assignment as a multiple-choice knapsack over that table and writes the existing `--assignments` JSON | works: 197/198 tensors on Qwen3-0.6B in one pass. The table discriminates strongly (marginal value of the k4 to k6 upgrade spans 55,000x across tensors) and reproduces the released builds' shape (loop layers and output projections worth bits, gate/up experts not) |
 | Q4 | Allocation under a per-role floor, scored by *end-to-end* sensitivity rather than per-tensor reconstruction | beats uniform at equal bytes; see the measured failure of the local-only objective below |
-| Q4b | Leave-one-out sensitivity: KL against the source with exactly one tensor quantised, per tensor per method, then a knapsack over those deltas | the ranking differs from the local-MSE ranking on at least the tensors where the two allocations above diverged, and the resulting container beats uniform at equal bytes |
+| Q4b | Leave-one-out sensitivity: KL against the source with exactly one tensor quantised, per tensor per method, then a knapsack over those deltas. Unblocked by `keep`; measured cost is about 11 s per tensor per method | ranking check done (see the table above: it differs from the local-MSE ranking). Remaining gate: the resulting container beats uniform at equal bytes |
 | Q5 | Codebook learning for `uq2`/`uq3` | beats Q4 at equal bytes, or is dropped on evidence |
 | Q6 | Expert-aware allocation | beats Q5 at equal bytes |
 | Q7 | Native CUDA 3-bit decode and grouped expert GEMM | GPU `compare` matches CPU; TPS recorded against 49 |
@@ -290,6 +290,28 @@ softmax into 28 residual layers with a small local error and a large task
 error). The released pipeline behaves as if it knows this: RCO's objective is
 end-to-end KL through a real forward of the mixed model across 300 steps, and
 its per-tensor database only supplies candidates, never the score.
+
+`keep` (done 2026-12-02) makes the corrected measurement possible: `quantize`
+now accepts `keep` per tensor, so a container with exactly one tensor quantised
+and everything else byte-identical to the source costs one `quantize` run
+(0.7 s on Qwen3-0.6B) plus one `compare` (about 10 s).
+
+Measured leave-one-out at k4 on Qwen3-0.6B against the source:
+
+| Tensor | Leave-one-out KL | top-1 | Local-MSE rank |
+| --- | --- | --- | --- |
+| `lm_head.weight` | 0.02449 | 88.5% | 35 |
+| `layers.27.mlp.down_proj` | 0.01366 | 91.4% | 1 |
+| `layers.0.self_attn.v_proj` | 0.00487 | 98.6% | 185 |
+| `layers.0.mlp.down_proj` | 0.00116 | 97.1% | 190 |
+| `layers.0.self_attn.k_proj` (k2) | 0.04454 | 91.4% | 181 |
+
+The local-MSE ranking is not the sensitivity ranking. `lm_head` is 35th locally
+and the most damaging tensor measured; three of the five tensors sit in the
+bottom twenty locally while all five are among the top five of the sample. One
+`k_proj` at k2 costs 0.044 KL, about a sixth of what quantising every tensor to
+k4 costs (0.265), which is precisely the tensor the local knapsack chose to
+demote.
 
 So the corrected requirement is an end-to-end signal. In cost order:
 
