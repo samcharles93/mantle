@@ -301,6 +301,7 @@ dependencies = [
  "mantle-model",
  "mantle-ops",
  "mantle-testkit",
+ "mantle-tokenizer",
  "mcf",
  "memmap2",
  "rayon",

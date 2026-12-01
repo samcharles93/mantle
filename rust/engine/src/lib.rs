@@ -12,6 +12,7 @@ pub mod inkling;
 pub mod kv;
 pub mod loader;
 pub mod model;
+pub mod multimodal;
 pub mod prefill;
 pub mod profile;
 pub mod runner;

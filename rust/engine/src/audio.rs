@@ -92,6 +92,9 @@ pub struct AudioConfig {
     pub rope_theta: f64,
     /// Decoder hidden size: the projector's output width.
     pub text_hidden_size: usize,
+    /// The decoder token one audio placeholder is, expanded into one token per
+    /// projected row.
+    pub audio_token_id: i32,
 }
 
 impl AudioConfig {
@@ -266,6 +269,12 @@ pub fn audio_config_from_hf_config(
         conv_kernel_size: to_usize(conv_kernel_size, "audio conv_L_cache")?,
         rope_theta,
         text_hidden_size: to_usize(cfg.hidden_size, "text hidden_size")?,
+        audio_token_id: i32::try_from(cfg.audio_token_id).map_err(|_| {
+            invalid(
+                "audio_encoder_config",
+                &format!("audio_token_id {} is not a token id", cfg.audio_token_id),
+            )
+        })?,
     }))
 }
 

@@ -144,7 +144,7 @@ fn load(
             tokenizer_paths: &paths,
             backend,
             max_context,
-            cuda_permitted: true,
+            cpu_only: None,
         },
         &load_opts,
     )?;

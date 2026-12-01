@@ -732,3 +732,50 @@ and both the decoder and the audio tower call it.
 
 If the loops are ever merged and the last bits move, that is not a blocked path:
 under ADR-010 the gate becomes a measured bound rather than bit equality.
+
+## The media expansion is not gated where the reference fixtures start
+
+Go's `TestLFM3VLReferenceLogits` and the Omni equivalent begin from the fixture's
+already-expanded `tokens` and splice feature rows at the media ids. Neither runs
+the placeholder expansion, so a wrong timestamp format, a wrong per-segment row
+count or a wrong audio token count passes both of them: the fixture's tokens are
+the input, not the output, of the code under test.
+
+`engine/tests/multimodal.rs` therefore starts one step earlier. Each case's prompt
+is the fixture's tokens with the block between the outermost vision markers
+collapsed to its single placeholder, which is what the chat template renders from
+the media content blocks, and expansion has to reproduce the fixture's tokens
+exactly before any logit is compared. That is the only place the expansion's
+output is checked against a reference at all.
+
+## A video segment's timestamp is text, and the tokenizer is the caller's
+
+One segment per temporal patch pair, and the segment's timestamp is
+`<{(4k+1)/(2*fps)}.1f seconds>`: the mean of its first and last frame's time, each
+at `index/fps`. The engine holds no tokenizer, so `expand_prompt` takes the
+encoder from the caller, and the binary passes its own `Tokenizer::encode`.
+
+- `video_processor.fps` is where the rate comes from, defaulted to 2 when the
+  processor declares nothing; it is this expansion's only consumer. At 2 fps the
+  four-frame fixture's two segments read `<0.2 seconds>` and `<1.2 seconds>`, so a
+  port that timed the segments per frame or at 1 fps lands on different tokens.
+- `Tokenizer::encode` prepends BOS when `add_bos_token` is set. LFM3's is false,
+  so a timestamp tokenizes to the six ids the fixture holds. A checkpoint that
+  sets the flag would splice a BOS mid-prompt, and nothing in the corpus exercises
+  that; the timestamp would then need encoding without BOS.
+
+## The splice lives in both prefill paths, not just the batched one
+
+The batched chunk initialises its rows in one place, and it is tempting to treat
+that as the whole splice. A single-token prompt never reaches it: the batch gate
+refuses one position, so the per-token loop runs and reads its row through
+`Model::embed`. Both take the override, and the default tier's
+`input_rows_override_the_token_embedding_in_both_paths` shows it: substituting a
+row for another position's token gives the logits that token gives, `0` difference
+on the batched path and `0` on the per-token path, while ignoring the override
+moves the same logits by 6.67.
+
+The count checks are the same kind of thing. An embed slice shorter than the
+prompt, or a row that is not the hidden width, is refused before any position
+runs; a placeholder count that disagrees with the media count is refused before
+any tower runs. Neither truncates.

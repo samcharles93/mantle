@@ -37,6 +37,19 @@ pub trait Model {
         Ok(logits)
     }
 
+    /// Prefill with per-position input rows, parallel to `ids`: `Some(row)`
+    /// replaces the token embedding at that position and `None` keeps it.
+    ///
+    /// The default refuses, because a driver without the splice would
+    /// otherwise run a media prompt as text and drop the media silently.
+    fn prefill_embeds(
+        &mut self,
+        _ids: &[i32],
+        _embeds: &[Option<Vec<f32>>],
+    ) -> Result<Vec<f32>, String> {
+        Err("this model driver does not accept input embedding overrides".to_string())
+    }
+
     /// The draft half of a speculative pair. `None` (the default) runs the
     /// plain per-token loop.
     fn speculative_draft(&mut self) -> Option<&mut dyn SpeculativeDraft> {
@@ -172,6 +185,34 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         &mut self,
         all_tokens: &[i32],
         steps: i64,
+        stream: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<(Vec<i32>, Stats), String> {
+        self.run_with(all_tokens, None, steps, stream)
+    }
+
+    /// `run` with the prompt's media rows, parallel to `all_tokens`.
+    pub fn run_embeds(
+        &mut self,
+        all_tokens: &[i32],
+        embeds: &[Option<Vec<f32>>],
+        steps: i64,
+        stream: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<(Vec<i32>, Stats), String> {
+        if embeds.len() != all_tokens.len() {
+            return Err(format!(
+                "prompt embeds: {} row(s) for {} token(s)",
+                embeds.len(),
+                all_tokens.len()
+            ));
+        }
+        self.run_with(all_tokens, Some(embeds), steps, stream)
+    }
+
+    fn run_with(
+        &mut self,
+        all_tokens: &[i32],
+        embeds: Option<&[Option<Vec<f32>>]>,
+        steps: i64,
         mut stream: Option<&mut dyn FnMut(&str)>,
     ) -> Result<(Vec<i32>, Stats), String> {
         let mut stats = Stats::default();
@@ -188,14 +229,18 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         let new_tokens = &all_tokens[start..];
         // Go prefers the prefill hook for a multi-token prompt and leaves the
         // single-token (and empty) case to the per-token loop.
-        let logits = if new_tokens.len() > 1 {
-            self.model.prefill(new_tokens)?
-        } else {
-            let mut last = Vec::new();
-            for &id in new_tokens {
-                last = self.model.forward_token(id)?;
+        let logits = match embeds.map(|embeds| &embeds[start..]) {
+            Some(embeds) if !new_tokens.is_empty() => {
+                self.model.prefill_embeds(new_tokens, embeds)?
             }
-            last
+            _ if new_tokens.len() > 1 => self.model.prefill(new_tokens)?,
+            _ => {
+                let mut last = Vec::new();
+                for &id in new_tokens {
+                    last = self.model.forward_token(id)?;
+                }
+                last
+            }
         };
         stats.prompt_tokens = new_tokens.len();
         stats.prompt_duration = prompt_started.elapsed();

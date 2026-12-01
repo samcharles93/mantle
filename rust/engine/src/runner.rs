@@ -80,6 +80,23 @@ impl Model for Runner {
         }
     }
 
+    fn prefill_embeds(
+        &mut self,
+        ids: &[i32],
+        embeds: &[Option<Vec<f32>>],
+    ) -> Result<Vec<f32>, String> {
+        match self {
+            Self::Dense(model) => model
+                .prefill_embeds(ids, embeds)
+                .map_err(|err| err.to_string()),
+            Self::Inkling(_) => Err(
+                "inkling2_loop: no media splice; this driver does not accept input \
+                 embedding overrides"
+                    .to_string(),
+            ),
+        }
+    }
+
     fn speculative_draft(&mut self) -> Option<&mut dyn SpeculativeDraft> {
         match self {
             Self::Dense(model) => model.speculative_draft(),

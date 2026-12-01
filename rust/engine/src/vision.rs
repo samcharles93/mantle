@@ -94,6 +94,15 @@ pub struct VisionConfig {
     pub projector_bias: bool,
     /// Decoder hidden size: the projector's output width.
     pub text_hidden_size: usize,
+    /// The decoder token one image placeholder is, and one video placeholder.
+    pub image_token_id: i32,
+    pub video_token_id: i32,
+    /// The delimiters a video segment's rows are wrapped in.
+    pub vision_start_token_id: i32,
+    pub vision_end_token_id: i32,
+    /// Frame sampling rate the processor declares. A video segment's timestamp
+    /// text is derived from it.
+    pub video_fps: f64,
 }
 
 impl VisionConfig {
@@ -204,6 +213,15 @@ pub fn vision_config_from_hf_config(
         ));
     }
 
+    let token_id = |value: i64, name: &str| -> Result<i32, LoadError> {
+        i32::try_from(value).map_err(|_| {
+            invalid(
+                "vision_config",
+                &format!("{name} {value} is not a token id"),
+            )
+        })
+    };
+
     // The tower's own defaults are the canonical LFM3-VL front end: half-and-half
     // normalisation, [65536, 16777216] pixels for an image and [4096, 25165824]
     // for a video frame. A packed processor block replaces them whole.
@@ -220,7 +238,15 @@ pub fn vision_config_from_hf_config(
         video_min_pixels: 4096,
         video_max_pixels: 25165824,
     };
+    // Two frames per second, as the processor's own default; a declared rate
+    // replaces it. The timestamps the video expansion writes come from here.
+    let mut video_fps = 2.0;
     if let Some(processor) = processor {
+        if let Some(video) = &processor.video_processor
+            && video.fps > 0.0
+        {
+            video_fps = video.fps;
+        }
         if let Some(size) = processor
             .video_processor
             .as_ref()
@@ -281,6 +307,11 @@ pub fn vision_config_from_hf_config(
         projector_layer_norm_eps: cfg.projector_layer_norm_eps as f32,
         projector_bias: cfg.projector_bias,
         text_hidden_size: to_usize(cfg.hidden_size, "text hidden_size")?,
+        image_token_id: token_id(cfg.image_token_id, "image_token_id")?,
+        video_token_id: token_id(cfg.video_token_id, "video_token_id")?,
+        vision_start_token_id: token_id(cfg.vision_start_token_id, "vision_start_token_id")?,
+        vision_end_token_id: token_id(cfg.vision_end_token_id, "vision_end_token_id")?,
+        video_fps,
     }))
 }
 
@@ -1290,6 +1321,7 @@ mod tests {
         assert_eq!(vision.preprocess.max_pixels, 4096);
         assert_eq!(vision.preprocess.video_min_pixels, 8192);
         assert_eq!(vision.preprocess.video_max_pixels, 16384);
+        assert_eq!(vision.video_fps, 3.0, "the processor's frame rate");
 
         // A block missing a size keeps the tower default on that side only.
         let processor = mantle_model::load_processor_config_bytes(
@@ -1303,6 +1335,10 @@ mod tests {
         assert_eq!(
             vision.preprocess.patch_size, 16,
             "patch size from vision_config"
+        );
+        assert_eq!(
+            vision.video_fps, 2.0,
+            "a processor without a video block keeps the tower's frame rate"
         );
     }
 
