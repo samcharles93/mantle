@@ -1278,6 +1278,262 @@ fn rms_norm_into(dst: &mut [f32], x: &[f32], weight: &[f32], eps: f32) {
     rms_norm(dst, x, weight, eps);
 }
 
+const PREFILL_CHUNK: usize = 64;
+
+/// The previous pass's block rows and last hidden for a prefill chunk.
+struct PreviousPass<'a> {
+    rows: &'a [Vec<f32>],
+    hidden: &'a [f32],
+    count: usize,
+}
+
+impl InklingModel {
+    /// Runs a prompt chunk layer-major, returning the last position's logits.
+    ///
+    /// Every position goes through the same layer function as the token path,
+    /// in layer order, with the caches and convolution states carried across
+    /// positions and chunks. The block-state stack is one row per boundary
+    /// layer, each covering the chunk's positions.
+    fn prefill_chunk(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
+        let hidden = self.instance.config.embedding_length;
+        let n = ids.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let start = self.position;
+        let layers = self.instance.layers.len();
+        let loop_start = self.instance.config.loop_layer_start.min(layers);
+        let loop_end = self.instance.config.loop_layer_end.min(layers);
+        let eps = self.instance.rms_epsilon;
+        let vocab = self.instance.config.vocab_size;
+
+        let mut x_seq = vec![0.0f32; n * hidden];
+        for (position, &id) in ids.iter().enumerate() {
+            if id < 0 || id as usize >= vocab {
+                return Err(format!("token {id} is outside the vocabulary"));
+            }
+            let mut row = vec![0.0f32; hidden];
+            embed_row(&self.instance.embeddings, id as usize, &mut row)
+                .map_err(|err| err.to_string())?;
+            if let Some(norm) = &self.instance.embedding_norm {
+                let mut normed = vec![0.0f32; hidden];
+                rms_norm_into(&mut normed, &row, &norm.values, eps);
+                row = normed;
+            }
+            x_seq[position * hidden..(position + 1) * hidden].copy_from_slice(&row);
+        }
+
+        let stack_rows = self.plan.scratch.block_rows.len();
+        let mut stack: Vec<Vec<f32>> = vec![vec![0.0f32; n * hidden]; stack_rows];
+        let mut stack_count = 0usize;
+
+        for index in 0..loop_start {
+            self.prefill_layer(
+                index,
+                0,
+                start,
+                &mut stack,
+                &mut stack_count,
+                &mut x_seq,
+                None,
+            )?;
+        }
+        let pre_hidden = x_seq.clone();
+        let pre_count = stack_count;
+        for index in loop_start..loop_end {
+            self.prefill_layer(
+                index,
+                0,
+                start,
+                &mut stack,
+                &mut stack_count,
+                &mut x_seq,
+                None,
+            )?;
+        }
+        let mut previous_rows = extract_rows(&stack, pre_count + 1, stack_count, n, hidden);
+        let mut previous_hidden = x_seq.clone();
+        for pass in 1..self.passes {
+            x_seq.copy_from_slice(&pre_hidden);
+            stack_count = pre_count;
+            for index in loop_start..loop_end {
+                let count = previous_rows.len();
+                self.prefill_layer(
+                    index,
+                    pass,
+                    start,
+                    &mut stack,
+                    &mut stack_count,
+                    &mut x_seq,
+                    Some(PreviousPass {
+                        rows: &previous_rows,
+                        hidden: &previous_hidden,
+                        count,
+                    }),
+                )?;
+            }
+            previous_rows = extract_rows(&stack, pre_count + 1, stack_count, n, hidden);
+            previous_hidden.copy_from_slice(&x_seq);
+        }
+        for index in loop_end..layers {
+            self.prefill_layer(
+                index,
+                0,
+                start,
+                &mut stack,
+                &mut stack_count,
+                &mut x_seq,
+                None,
+            )?;
+        }
+
+        let query = self
+            .instance
+            .attention_residual_output_query
+            .as_ref()
+            .ok_or("model has no final block-attention query")?;
+        let mut logits = Vec::new();
+        for position in 0..n {
+            let scratch = &mut self.plan.scratch;
+            for row in 0..stack_count {
+                scratch.block_flat[row * hidden..(row + 1) * hidden]
+                    .copy_from_slice(&stack[row][position * hidden..(position + 1) * hidden]);
+            }
+            scratch.block_flat[stack_count * hidden..(stack_count + 1) * hidden]
+                .copy_from_slice(&x_seq[position * hidden..(position + 1) * hidden]);
+            let rows = stack_count + 1;
+            block_residual_rows(
+                &scratch.block_flat[..rows * hidden],
+                &mut scratch.block_normed[..rows * hidden],
+                &mut scratch.block_outs,
+                rows,
+                &[&query.values],
+                hidden,
+            )?;
+            rms_norm_into(
+                &mut scratch.mlp_normed[..hidden],
+                &scratch.block_outs[0][..hidden],
+                &self.instance.output_norm.values,
+                eps,
+            );
+            matvec_into(
+                &mut scratch.logits[..vocab],
+                &self.instance.output,
+                &scratch.mlp_normed[..hidden],
+                &mut scratch.quant_q16,
+                &mut scratch.quant_scales,
+            )?;
+            let cap = self.instance.config.final_logit_softcap;
+            if cap != 0.0 {
+                for value in &mut scratch.logits[..vocab] {
+                    *value = softcap(*value, cap);
+                }
+            }
+            let trim = self.instance.config.unpadded_vocab_size;
+            let keep = if trim > 0 && trim < vocab {
+                trim
+            } else {
+                vocab
+            };
+            logits = scratch.logits[..keep].to_vec();
+        }
+        self.position = start + n;
+        Ok(logits)
+    }
+
+    /// Runs one layer over every position of the chunk, in position order, so
+    /// each cache write is visible to the later positions.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_layer(
+        &mut self,
+        index: usize,
+        visit: usize,
+        position0: usize,
+        stack: &mut [Vec<f32>],
+        stack_count: &mut usize,
+        x_seq: &mut [f32],
+        previous: Option<PreviousPass<'_>>,
+    ) -> Result<(), String> {
+        let hidden = self.instance.config.embedding_length;
+        let n = x_seq.len() / hidden;
+        let boundary = index.is_multiple_of(self.instance.config.block_residual_layers.max(1));
+        let loop_start = self.instance.config.loop_layer_start;
+        for position in 0..n {
+            {
+                let scratch = &mut self.plan.scratch;
+                scratch.x[..hidden]
+                    .copy_from_slice(&x_seq[position * hidden..(position + 1) * hidden]);
+                scratch.input[..hidden].copy_from_slice(&scratch.x[..hidden]);
+                scratch.block_count = *stack_count;
+                for row in 0..*stack_count {
+                    scratch.block_rows[row][..hidden]
+                        .copy_from_slice(&stack[row][position * hidden..(position + 1) * hidden]);
+                }
+            }
+            let messages = if let Some(previous) = previous.as_ref() {
+                let scratch = &mut self.plan.scratch;
+                for row in 0..previous.count {
+                    scratch.previous_rows[row][..hidden].copy_from_slice(
+                        &previous.rows[row][position * hidden..(position + 1) * hidden],
+                    );
+                }
+                scratch.previous_count = previous.count;
+                scratch.previous_hidden[..hidden]
+                    .copy_from_slice(&previous.hidden[position * hidden..(position + 1) * hidden]);
+                Some(self.compute_messages(index - loop_start, hidden)?)
+            } else {
+                None
+            };
+            self.run_layer(index, visit, position0 + position, messages.as_deref())?;
+            if let Some(messages) = messages {
+                self.plan.scratch.message_out = messages;
+            }
+            let scratch = &mut self.plan.scratch;
+            x_seq[position * hidden..(position + 1) * hidden].copy_from_slice(&scratch.x[..hidden]);
+            if boundary {
+                stack[*stack_count][position * hidden..(position + 1) * hidden]
+                    .copy_from_slice(&scratch.block_rows[*stack_count][..hidden]);
+            }
+        }
+        if boundary {
+            *stack_count += 1;
+        }
+        Ok(())
+    }
+
+    /// Prefills in explicit chunks, for exercising the cache across chunks.
+    #[cfg(test)]
+    pub(crate) fn prefill_with_chunk(
+        &mut self,
+        ids: &[i32],
+        chunk: usize,
+    ) -> Result<Vec<f32>, String> {
+        let mut logits = Vec::new();
+        for chunk_ids in ids.chunks(chunk.max(1)) {
+            logits = self.prefill_chunk(chunk_ids)?;
+        }
+        Ok(logits)
+    }
+}
+
+/// Copies rows `from..to` of a chunk-sized stack out of the layer-major
+/// buffers.
+fn extract_rows(
+    stack: &[Vec<f32>],
+    from: usize,
+    to: usize,
+    positions: usize,
+    hidden: usize,
+) -> Vec<Vec<f32>> {
+    if from >= to {
+        return Vec::new();
+    }
+    stack[from..to]
+        .iter()
+        .map(|row| row[..positions * hidden].to_vec())
+        .collect()
+}
+
 impl generate::Model for InklingModel {
     fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String> {
         if id < 0 || id as usize >= self.instance.config.vocab_size {
@@ -1293,8 +1549,8 @@ impl generate::Model for InklingModel {
 
     fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
         let mut logits = Vec::new();
-        for &id in ids {
-            logits = self.forward_token(id)?;
+        for chunk in ids.chunks(PREFILL_CHUNK) {
+            logits = self.prefill_chunk(chunk)?;
         }
         Ok(logits)
     }
@@ -1359,6 +1615,115 @@ mod tests {
             best.as_secs_f64() * 1e6 / tokens.len() as f64,
             tokens.len()
         );
+    }
+
+    #[test]
+    fn prefill_matches_the_token_path() {
+        let container = tiny_path("tiny-model/tiny.mcf");
+        let ids: Vec<i32> = (1..=24).collect();
+        let next = 25;
+        for passes in [1usize, 2, 3] {
+            let load = || {
+                InklingModel::new(
+                    crate::loader::load_model(
+                        &container,
+                        0,
+                        &crate::loader::LoadOptions::default(),
+                    )
+                    .expect("load tiny"),
+                    passes,
+                )
+                .expect("model")
+            };
+            let mut token_model = load();
+            let mut want = Vec::new();
+            for &id in &ids {
+                want = token_model.forward_token(id).expect("token");
+            }
+            let want_next = token_model.forward_token(next).expect("next token");
+
+            let mut whole = load();
+            let got = whole.prefill(&ids).expect("prefill");
+            let whole_diff = max_abs(&got, &want);
+            let got_next = whole.forward_token(next).expect("next token");
+            let next_diff = max_abs(&got_next, &want_next);
+
+            let mut chunked = load();
+            let got_chunked = chunked.prefill_with_chunk(&ids, 5).expect("chunked");
+            let chunked_diff = max_abs(&got_chunked, &want);
+            let got_chunked_next = chunked.forward_token(next).expect("next token");
+            let chunked_next_diff = max_abs(&got_chunked_next, &want_next);
+
+            println!(
+                "passes {passes}: prefill {whole_diff:.3e}, next token {next_diff:.3e}, \
+                 chunked {chunked_diff:.3e}, chunked next {chunked_next_diff:.3e}"
+            );
+            assert!(
+                whole_diff < 1e-6,
+                "passes {passes} prefill {whole_diff:.3e}"
+            );
+            assert!(
+                next_diff < 1e-6,
+                "passes {passes} next token {next_diff:.3e}"
+            );
+            assert!(
+                chunked_diff < 1e-6,
+                "passes {passes} chunked prefill {chunked_diff:.3e}"
+            );
+            assert!(
+                chunked_next_diff < 1e-6,
+                "passes {passes} chunked next token {chunked_next_diff:.3e}"
+            );
+        }
+    }
+
+    /// Times the 24-token prompt through both paths. Run with
+    /// `cargo test --release -p mantle-engine --lib bench_inkling_prefill -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing benchmark"]
+    fn bench_inkling_prefill() {
+        let container = tiny_path("tiny-model/tiny.mcf");
+        let ids: Vec<i32> = (1..=24).collect();
+        for passes in [1usize, 3] {
+            let mut token_best = std::time::Duration::MAX;
+            let mut prefill_best = std::time::Duration::MAX;
+            for _ in 0..5 {
+                let mut model = InklingModel::new(
+                    crate::loader::load_model(
+                        &container,
+                        0,
+                        &crate::loader::LoadOptions::default(),
+                    )
+                    .expect("load tiny"),
+                    passes,
+                )
+                .expect("model");
+                let start = std::time::Instant::now();
+                for &id in &ids {
+                    model.forward_token(id).expect("token");
+                }
+                token_best = token_best.min(start.elapsed());
+
+                let mut model = InklingModel::new(
+                    crate::loader::load_model(
+                        &container,
+                        0,
+                        &crate::loader::LoadOptions::default(),
+                    )
+                    .expect("load tiny"),
+                    passes,
+                )
+                .expect("model");
+                let start = std::time::Instant::now();
+                model.prefill(&ids).expect("prefill");
+                prefill_best = prefill_best.min(start.elapsed());
+            }
+            println!(
+                "passes {passes}: token {:.1} us/token, prefill {:.1} us/token",
+                token_best.as_secs_f64() * 1e6 / ids.len() as f64,
+                prefill_best.as_secs_f64() * 1e6 / ids.len() as f64
+            );
+        }
     }
 
     #[test]

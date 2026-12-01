@@ -611,6 +611,24 @@ get no runtime fields until the code that reads them exists.
 - `--loops` defaults to the checkpoint's `loop_num_passes` and is validated
   against it before the plan allocates the per-visit state.
 
+### A3 batched prefill (2026-12-01)
+
+- The Inkling prefill runs the prompt in 64-token chunks, layer-major, and is
+  bit-identical to the token-by-token path at 1, 2 and 3 passes, including a
+  5-token chunk size that exercises the cache across chunk boundaries. The
+  token after a prefill also matches. The block stack is per chunk; every
+  chunk runs all loop passes before the next, so the previous pass's messages
+  are available for its positions. Each pass's cache is per visit, so there is
+  no last-loop analogue to special-case.
+- Tiny timing, 24-token prompt, release, best of five: 1 pass 54.5 us/token
+  against 60.1 token-by-token; 3 passes 172.0 against 178.0. The gain is from
+  keeping the plan's buffers and skipping the per-layer re-entry; the
+  projections and attention are still per position and are the next
+  optimisation.
+- A prefill layer row must set the plan's `input` as well as `x`: the block
+  residual reads `input` as its partial state. Setting only `x` leaves the
+  previous token's input in place and moves the logits by 0.48.
+
 ## Open decisions
 
 1. Expert format route (B1/B2/B3/B4 above). Needed before any expert kernels.
