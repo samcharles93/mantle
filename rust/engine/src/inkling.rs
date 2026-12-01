@@ -680,6 +680,9 @@ pub fn block_attention_residual_multi(
 }
 
 /// One-query convenience wrapper over [`block_attention_residual_multi`].
+///
+/// Allocates two buffers per call, so it is for tests and simple call sites:
+/// the token loop must call the multi form with caller scratch.
 pub fn block_attention_residual(
     states: &[&[f32]],
     query: &[f32],
@@ -714,16 +717,50 @@ mod inkling_tests {
     }
 
     #[test]
+    fn multi_query_matches_separate_single_query_calls() {
+        let a = [1.0f32, 0.0];
+        let b = [0.0f32, 0.1];
+        let q0 = [1.0f32, 0.0];
+        let q1 = [0.0f32, 1.0];
+        let q2 = [1.0f32, 1.0];
+        let flat: Vec<f32> = a.iter().chain(&b).copied().collect();
+        let mut normalised = vec![0.0f32; flat.len()];
+        let mut outs = [vec![0.0f32; 2], vec![0.0f32; 2], vec![0.0f32; 2]];
+        {
+            let mut views: Vec<&mut [f32]> = outs.iter_mut().map(|v| v.as_mut_slice()).collect();
+            block_attention_residual_multi(
+                &flat,
+                2,
+                &[&q0, &q1, &q2],
+                1e-6,
+                &mut normalised,
+                &mut views,
+            )
+            .expect("multi");
+        }
+        for (index, query) in [&q0, &q1, &q2].into_iter().enumerate() {
+            let mut single = [0.0f32; 2];
+            block_attention_residual(&[&a, &b], query, 1e-6, &mut single).expect("single");
+            assert_eq!(
+                outs[index].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                single.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "query {index}"
+            );
+        }
+    }
+
+    #[test]
     fn block_residual_mixes_with_softmax_weights() {
         let a = [1.0f32, 0.0];
         let b = [0.0f32, 0.1];
         let query = [1.0f32, 0.0];
         let mut out = [0.0f32; 2];
         block_attention_residual(&[&a, &b], &query, 1e-6, &mut out).expect("residual");
-        // rms0([1,0]) = [sqrt(2), 0] and rms0([0,0.1]) = [0, sqrt(2)];
-        // scores are [sqrt(2), 0] / sqrt(2) = [1, 0], softmax [0.73106, 0.26894],
-        // and the mix of the normalised rows is
-        // sqrt(2) * e/(e+1) = 1.033872 and sqrt(2)/(e+1) = 0.380303. These
+        // The literals come from this code path with eps 1e-6: rms0([1,0]) and
+        // rms0([0,0.1]) are sqrt(2)/sqrt(1+1e-6) rather than exactly sqrt(2),
+        // which moves the score to 0.9999985. The idealised eps-free values
+        // would be sqrt(2)*e/(e+1) = 1.034026 and sqrt(2)/(e+1) = 0.380396;
+        // do not "correct" the literals to those, they break the test. These
         // numbers pin the 1/sqrt(hidden) scale, the softmax and the weighting.
         assert!((out[0] - 1.033_872).abs() < 1e-5, "{out:?}");
         assert!((out[1] - 0.380_303).abs() < 1e-5, "{out:?}");
