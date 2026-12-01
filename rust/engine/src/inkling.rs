@@ -609,6 +609,33 @@ pub fn rms0(dst: &mut [f32], src: &[f32], eps: f32) {
     }
 }
 
+/// Row-major f32 matvec over a container tensor payload: `out[r] = W[r] . x`.
+///
+/// The tiny container is all f32; the published one carries BF16 and native
+/// expert dtypes, which get their own typed views.
+pub fn dense_matvec_f32(
+    weight: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> Result<(), String> {
+    if x.len() != cols || out.len() != rows || weight.len() != rows * cols * 4 {
+        return Err("inkling: f32 matvec shape mismatch".into());
+    }
+    for (row, slot) in out.iter_mut().enumerate() {
+        let mut sum = 0.0f32;
+        for (col, value) in x.iter().enumerate() {
+            let at = (row * cols + col) * 4;
+            let w =
+                f32::from_le_bytes([weight[at], weight[at + 1], weight[at + 2], weight[at + 3]]);
+            sum += w * value;
+        }
+        *slot = sum;
+    }
+    Ok(())
+}
+
 /// The block attention residual for several queries over one stack.
 ///
 /// `states` is row-major `rows * hidden`; it holds the block states plus the
