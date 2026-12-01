@@ -54,7 +54,9 @@ from an earlier session:
    identical either way. Symlink the fixture roots from the main tree
    (`ln -s /work/apps/mantle/rust/engine/fixtures <worktree>/rust/engine/fixtures`)
    and set `MANTLE_STRICT_FIXTURES=1`, which turns a missing fixture into a failure
-   instead of a silent skip.
+   instead of a silent skip. Run that tier with `--release`: in a debug build
+   `dspark_parity` alone exceeded 19 minutes here against 71 seconds in release, so
+   the "40 minutes" figure below is a debug figure and not the cost you are paying.
 9. **Stop and ask on structural decisions.** A change that rewrites public
    structure (a new model type, a new container section, a new dependency) gets
    raised before it is built, not after.
