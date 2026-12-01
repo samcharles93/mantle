@@ -49,6 +49,28 @@ pub fn silu(x: f32) -> f32 {
     fast_silu(x)
 }
 
+/// Exact f32 sigmoid: `1 / (1 + exp(-x))`.
+///
+/// The oracle gates compare against torch, which computes sigmoid from the
+/// exact exponential; [`sigmoid`] above is the Go fast approximation and is
+/// not accurate enough for that comparison.
+#[inline]
+pub fn exact_sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// Softcapped SwiGLU unit: `cap_g * tanh(gate / cap_g) * sigmoid(gate) *
+/// cap_u * tanh(up / cap_u)`.
+///
+/// The sigmoid sees the raw gate and the caps bound only the two linear
+/// factors. This is not SiLU: `silu(gate) * up` leaves the gate unbounded.
+/// `gate_cap` and `up_cap` must be finite and non-zero; the MoE op validates
+/// that before calling.
+#[inline]
+pub fn softcapped_swiglu(gate: f32, up: f32, gate_cap: f32, up_cap: f32) -> f32 {
+    gate_cap * (gate / gate_cap).tanh() * exact_sigmoid(gate) * up_cap * (up / up_cap).tanh()
+}
+
 /// `Gelu` (`ops.go:142`), the `gelu_pytorch_tanh` approximation:
 /// `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`.
 #[inline]
@@ -95,6 +117,26 @@ mod tests {
         assert_eq!(gelu(0.0), 0.0);
         assert!(gelu(1.0) > 0.8 && gelu(1.0) < 0.9);
         assert!(gelu(-1.0) < 0.0 && gelu(-1.0) > -0.2);
+    }
+
+    #[test]
+    fn exact_sigmoid_matches_the_exponential() {
+        assert_eq!(exact_sigmoid(0.0), 0.5);
+        assert!((exact_sigmoid(1.0) - 0.731_058_6).abs() < 1e-6);
+        assert!((exact_sigmoid(-1.0) - 0.268_941_4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn softcapped_swiglu_caps_the_gate_and_is_not_silu() {
+        let gate = 10.0f32;
+        let up = 1.0f32;
+        let got = softcapped_swiglu(gate, up, 4.0, 25.0);
+        let want =
+            4.0 * (10.0f32 / 4.0).tanh() * exact_sigmoid(10.0) * 25.0 * (1.0f32 / 25.0).tanh();
+        assert!((got - want).abs() < 1e-6);
+        // SiLU leaves the gate unbounded; the softcap makes it about 4.
+        assert!((got - silu(gate) * up).abs() > 1.0);
+        assert_eq!(softcapped_swiglu(0.0, 1.0, 4.0, 25.0), 0.0);
     }
 
     #[test]

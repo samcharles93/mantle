@@ -262,7 +262,28 @@ Recorded from the first review pass so the next stage does not relitigate them:
 - The post-attention and post-MLP convolutions have no pre-conv capture: their
   inputs are the attention and MoE outputs. The shared static primitive is
   covered by the sliding k/v gates; their wiring is only visible to the layer
-  diff.
+  diff. The post-MLP capture does give the MoE an end-to-end gate: run the
+  router, experts and post-MLP convolution from the captured `mlp_input` and
+  compare against `post_mlp_convolution`. Use the same trick for the attention
+  output once the attention op exists.
+- `w13_weight` is interleaved: even rows are the gate half, odd rows the up
+  half, while the in-memory reference tensor is contiguous halves.
+  `w2_weight` equals the reference `down_proj` `[experts, hidden, moe]`; the
+  checkpoint was loaded into the reference model to verify both. The MoE gate
+  asserts the interleaved reading; the halves misreading is 1.2e-2 to 1.6e-2
+  off the post-MLP capture.
+- The router selection bias (`mlp.gate.bias`) is all zeros in the tiny
+  checkpoint, so the fixture cannot show that the bias selects without
+  weighting the expert output. `topk_router` is unit-tested with a nonzero
+  bias; the gate compares the selected experts and weights. The reference's
+  `topk(sorted=False)` order is unspecified, so the gate sorts both selections
+  by expert.
+- The MoE activation is `4*tanh(g/4) * sigmoid(g) * 25*tanh(u/25)` with the
+  sigmoid on the raw gate, not SiLU. The post-MLP convolution capture pins it
+  end to end; `softcapped_swiglu` also has a crafted unit test showing the
+  difference from SiLU. The reference accumulates experts per expert across
+  tokens; `routed_experts` accumulates per token across experts, within the
+  same f32 tolerance.
 - The oracle captures every attention pre-processing step separately (bias,
   plain/scaled/log-scaled L2 clips, log scale, sink), so a wrong mechanism is
   localised without falling back to the layer diff.
@@ -362,6 +383,10 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
   - dynamic short convolutions, layers 5 and 11 (full k and v): 3.0e-8 to
     6.0e-8. The raw attention input is 9.9e-2 to 1.3e-1, the swapped query
     2.8e-2 to 5.0e-2, and the dropped norm weight 1.7e-2 to 2.2e-2 off.
+  - softcapped MoE, layers 0, 3, 5 and 11: router logits 7.5e-8 to 1.8e-7,
+    selection weights 4.8e-7 to 9.5e-7, and the post-MLP convolution 2.8e-9 to
+    4.2e-9. The raw MLP input is 4.2e-3 to 8.4e-3 off; the contiguous-halves
+    reading of `w13` is 1.2e-2 to 1.6e-2 off.
 - Next, in order: the softcapped MoE, the final input attention, the head trim,
   and the pass-1 layer diff. The post-attention and post-MLP convolutions share
   the gated static primitive and wait for inputs the layer diff will supply.

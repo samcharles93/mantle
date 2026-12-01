@@ -80,8 +80,10 @@ Rust gates assert each. What remains invisible: no captured vector reaches
 either clip threshold (q peaks at 1.08 against 22.627, k at 0.41, rel at 0.85
 against 8), so the clamp branches are covered only by crafted unit tests; the
 dynamic convolution's `static_w` is still all zeros, so its static tap
-orientation is unit-test-only; and the post-attention and post-MLP convolutions
-have no pre-conv capture.
+orientation is unit-test-only; the router's selection bias is all zeros, so its
+selection-only role is unit-tested; and the post-attention convolution has no
+pre-conv capture. The post-MLP convolution does have one, which is what lets a
+gate cover the MoE end to end.
 
 ## The tiny checkpoint
 

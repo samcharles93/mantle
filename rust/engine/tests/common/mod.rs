@@ -193,6 +193,15 @@ pub fn mechanism_query_values(pass: &Value, name: &str, query: usize) -> Vec<f32
     json_values(&mechanism_query(pass, name, query)["output"])
 }
 
+/// `routers[index]`: one router capture per executed step.
+pub fn router(pass: &Value, index: usize) -> &Value {
+    pass["routers"]
+        .as_array()
+        .expect("routers array")
+        .get(index)
+        .unwrap_or_else(|| panic!("no router {index} in the tiny reference"))
+}
+
 /// The input recorded for executed step `step` (one layer call).
 pub fn step_input(pass: &Value, step: usize) -> Vec<f32> {
     let steps = pass["steps"].as_array().expect("steps array");

@@ -20,6 +20,7 @@ pub mod conv;
 pub mod cpu;
 pub mod elementwise;
 pub mod fastmath;
+pub mod moe;
 pub mod norm;
 pub mod position;
 pub mod reduce;
@@ -28,12 +29,13 @@ pub mod softmax;
 
 mod gomath;
 
-pub use activations::{gelu, sigmoid, silu, softplus};
+pub use activations::{exact_sigmoid, gelu, sigmoid, silu, softcapped_swiglu, softplus};
 pub use attention::{block_attention_residual, block_attention_residual_multi};
 pub use clip::{l2_clip_headwise, scaled_l2_clip_headwise};
 pub use conv::{DynamicConvGeometry, short_conv_dynamic, short_conv_static};
 pub use elementwise::{add, add_scalar, add_scaled};
 pub use fastmath::{fast_exp, fast_exp_vec, fast_exp_vec8, gelu_vec, sigmoid_vec, silu_vec};
+pub use moe::{MoeGeometry, RouterGeometry, routed_experts, topk_router};
 pub use norm::{bf16_to_f32, layer_norm, rms_norm, rms_norm_gated, rms_norm_scalar, rms0};
 pub use position::{RelativeBiasGeometry, log_scale_positions, relative_position_bias};
 pub use reduce::{dot, dot_scalar};

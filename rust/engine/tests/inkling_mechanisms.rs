@@ -8,9 +8,9 @@ mod common;
 
 use mantle_engine::inkling::{F32Tensor, InklingWeights};
 use mantle_ops::{
-    DynamicConvGeometry, RelativeBiasGeometry, l2_clip_headwise, log_scale_positions,
-    relative_position_bias, rms_norm, rms0, scaled_l2_clip_headwise, short_conv_dynamic,
-    short_conv_static,
+    DynamicConvGeometry, MoeGeometry, RelativeBiasGeometry, RouterGeometry, l2_clip_headwise,
+    log_scale_positions, relative_position_bias, rms_norm, rms0, routed_experts,
+    scaled_l2_clip_headwise, short_conv_dynamic, short_conv_static, topk_router,
 };
 use mantle_testkit::max_abs_diff_checked;
 use serde_json::Value;
@@ -1085,5 +1085,286 @@ fn full_dynamic_convs_match_the_reference() {
                 "layer {layer} {name} raw-input error {raw_input:.3e} is not above the tolerance"
             );
         }
+    }
+}
+
+/// Captured router selection as per-token `(expert, weight)` pairs sorted by
+/// expert: the reference's `topk(sorted=False)` order is unspecified.
+fn captured_selection(capture: &Value, seq: usize, top_k: usize) -> Vec<Vec<(u32, f32)>> {
+    let indices = capture["indices"].as_array().expect("indices");
+    let weights = capture["weights"].as_array().expect("weights");
+    assert_eq!(indices.len(), seq);
+    assert_eq!(weights.len(), seq);
+    (0..seq)
+        .map(|token| {
+            let row = indices[token].as_array().expect("index row");
+            let row_weights = weights[token].as_array().expect("weight row");
+            assert_eq!(row.len(), top_k);
+            assert_eq!(row_weights.len(), top_k);
+            let mut pairs: Vec<(u32, f32)> = row
+                .iter()
+                .zip(row_weights)
+                .map(|(index, weight)| {
+                    (
+                        index.as_u64().expect("expert index") as u32,
+                        weight.as_f64().expect("routing weight") as f32,
+                    )
+                })
+                .collect();
+            pairs.sort_by_key(|pair| pair.0);
+            pairs
+        })
+        .collect()
+}
+
+/// Our selection in the same per-token, sorted-by-expert form.
+fn our_selection(
+    indices: &[u32],
+    weights: &[f32],
+    seq: usize,
+    top_k: usize,
+) -> Vec<Vec<(u32, f32)>> {
+    (0..seq)
+        .map(|token| {
+            let mut pairs: Vec<(u32, f32)> = (0..top_k)
+                .map(|slot| (indices[token * top_k + slot], weights[token * top_k + slot]))
+                .collect();
+            pairs.sort_by_key(|pair| pair.0);
+            pairs
+        })
+        .collect()
+}
+
+/// Reorder an interleaved `w13` into the contiguous-halves reading, so feeding
+/// it to the interleaved op computes the wrong layout.
+fn halves_gate_up(gate_up: &[f32], experts: usize, moe: usize, hidden: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; gate_up.len()];
+    for expert in 0..experts {
+        let base = expert * 2 * moe * hidden;
+        for unit in 0..moe {
+            let gate_src = base + unit * hidden;
+            let up_src = base + (moe + unit) * hidden;
+            let gate_dst = base + 2 * unit * hidden;
+            let up_dst = base + (2 * unit + 1) * hidden;
+            out[gate_dst..gate_dst + hidden].copy_from_slice(&gate_up[gate_src..gate_src + hidden]);
+            out[up_dst..up_dst + hidden].copy_from_slice(&gate_up[up_src..up_src + hidden]);
+        }
+    }
+    out
+}
+
+/// The softcapped MoE end to end: MLP input, MLP norm, router, experts and the
+/// post-MLP convolution.
+///
+/// The router captures pin the gate matrix, the sigmoid scores, the selected
+/// experts, the renormalised weights and `route_scale`. The post-MLP
+/// convolution capture pins the expert maths: the interleaved `w13` gate/up
+/// rows, the softcapped SwiGLU activation, the down projection and the
+/// weighted sum. The fixture's routing bias is all zeros, so the
+/// "bias selects only, it does not weight" rule is covered by the ops unit
+/// test; the wrong-layout check is the contiguous-halves reading of `w13`.
+#[test]
+fn softcapped_moe_matches_the_reference() {
+    let weights = weights();
+    let doc = common::tiny_reference();
+    let pass = common::tiny_pass(&doc, 0);
+    let seq = common::seq_len(&doc);
+    let config = &weights.config;
+    let hidden = config.hidden_size;
+    let experts = config.n_routed_experts;
+    let moe = config.moe_intermediate_size;
+    let top_k = config.num_experts_per_tok;
+    let kernel = config.conv_kernel_size;
+    let route_scale = config.route_scale as f32;
+    let gate_cap = config.mlp_gate_softcap as f32;
+    let up_cap = config.mlp_up_softcap as f32;
+    for layer in [0usize, 3, 5, 11] {
+        let raw = common::mechanism_values(pass, &format!("model.layers.{layer}.mlp_input"));
+        let norm = weights
+            .f32_tensor(&format!("model.llm.layers.{layer}.mlp_norm.weight"))
+            .expect("mlp norm");
+        let router_weight = weights
+            .f32_tensor(&format!("model.llm.layers.{layer}.mlp.gate.weight"))
+            .expect("router weight");
+        let bias = weights
+            .f32_tensor(&format!("model.llm.layers.{layer}.mlp.gate.bias"))
+            .expect("router bias");
+        let w13 = weights
+            .f32_tensor(&format!("model.llm.layers.{layer}.mlp.experts.w13_weight"))
+            .expect("expert gate/up");
+        let w2 = weights
+            .f32_tensor(&format!("model.llm.layers.{layer}.mlp.experts.w2_weight"))
+            .expect("expert down");
+        let conv_weight = weights
+            .f32_tensor(&format!("model.llm.layers.{layer}.mlp_sconv.weight"))
+            .expect("post-MLP convolution");
+        assert_eq!(router_weight.shape, vec![experts as u64, hidden as u64]);
+        assert_eq!(bias.shape, vec![experts as u64]);
+        assert_eq!(
+            w13.shape,
+            vec![experts as u64, (2 * moe) as u64, hidden as u64]
+        );
+        assert_eq!(w2.shape, vec![experts as u64, hidden as u64, moe as u64]);
+        assert_eq!(conv_weight.shape, vec![hidden as u64, 1, kernel as u64]);
+
+        let x = norm_flat(&weights, &norm, &raw);
+        let capture = common::router(pass, layer);
+        let want_logits = common::json_values(&capture["logits"]);
+        let want_selection = captured_selection(capture, seq, top_k);
+
+        let mut logits = vec![0.0f32; seq * experts];
+        let mut route_weights = vec![0.0f32; seq * top_k];
+        let mut indices = vec![0u32; seq * top_k];
+        topk_router(
+            &mut logits,
+            &mut route_weights,
+            &mut indices,
+            &x,
+            &router_weight.values,
+            &bias.values,
+            RouterGeometry {
+                seq,
+                hidden,
+                experts,
+                top_k,
+                route_scale,
+            },
+        )
+        .expect("router");
+        let logits_diff = max_abs_diff_checked(&logits, &want_logits, "router logits");
+        let selection = our_selection(&indices, &route_weights, seq, top_k);
+        let mut selection_diff = 0.0f32;
+        for (want, got) in want_selection.iter().zip(&selection) {
+            let want_indices: Vec<u32> = want.iter().map(|pair| pair.0).collect();
+            let got_indices: Vec<u32> = got.iter().map(|pair| pair.0).collect();
+            assert_eq!(want_indices, got_indices, "layer {layer} selected experts");
+            for ((_, want_weight), (_, got_weight)) in want.iter().zip(got) {
+                selection_diff = selection_diff.max((want_weight - got_weight).abs());
+            }
+        }
+
+        let moe_geometry = MoeGeometry {
+            seq,
+            hidden,
+            experts,
+            moe,
+            top_k,
+            gate_cap,
+            up_cap,
+        };
+        let mut moe_out = vec![0.0f32; seq * hidden];
+        routed_experts(
+            &mut moe_out,
+            &x,
+            &w13.values,
+            &w2.values,
+            &indices,
+            &route_weights,
+            moe_geometry,
+        )
+        .expect("experts");
+        let mut conv = vec![0.0f32; seq * hidden];
+        short_conv_static(
+            &mut conv,
+            &moe_out,
+            &conv_weight.values,
+            seq,
+            hidden,
+            kernel,
+        )
+        .expect("post-MLP convolution");
+        let expected =
+            common::mechanism_values(pass, &format!("model.layers.{layer}.post_mlp_convolution"));
+        let diff = max_abs_diff_checked(&conv, &expected, "post-MLP convolution");
+
+        // The raw MLP input, without `mlp_norm`, through the same chain.
+        let mut raw_logits = vec![0.0f32; seq * experts];
+        let mut raw_weights = vec![0.0f32; seq * top_k];
+        let mut raw_indices = vec![0u32; seq * top_k];
+        topk_router(
+            &mut raw_logits,
+            &mut raw_weights,
+            &mut raw_indices,
+            &raw,
+            &router_weight.values,
+            &bias.values,
+            RouterGeometry {
+                seq,
+                hidden,
+                experts,
+                top_k,
+                route_scale,
+            },
+        )
+        .expect("router");
+        let mut raw_moe = vec![0.0f32; seq * hidden];
+        routed_experts(
+            &mut raw_moe,
+            &raw,
+            &w13.values,
+            &w2.values,
+            &raw_indices,
+            &raw_weights,
+            moe_geometry,
+        )
+        .expect("experts");
+        let mut raw_conv = vec![0.0f32; seq * hidden];
+        short_conv_static(
+            &mut raw_conv,
+            &raw_moe,
+            &conv_weight.values,
+            seq,
+            hidden,
+            kernel,
+        )
+        .expect("post-MLP convolution");
+        let raw_error = max_abs_diff_checked(&raw_conv, &expected, "raw MLP input");
+
+        // The contiguous-halves reading of the interleaved w13.
+        let halves = halves_gate_up(&w13.values, experts, moe, hidden);
+        let mut halves_out = vec![0.0f32; seq * hidden];
+        routed_experts(
+            &mut halves_out,
+            &x,
+            &halves,
+            &w2.values,
+            &indices,
+            &route_weights,
+            moe_geometry,
+        )
+        .expect("experts");
+        let mut halves_conv = vec![0.0f32; seq * hidden];
+        short_conv_static(
+            &mut halves_conv,
+            &halves_out,
+            &conv_weight.values,
+            seq,
+            hidden,
+            kernel,
+        )
+        .expect("post-MLP convolution");
+        let layout_error = max_abs_diff_checked(&halves_conv, &expected, "halves w13 layout");
+
+        println!(
+            "moe layer {layer}: router logits {logits_diff:.3e}, selection {selection_diff:.3e}, \
+             post-MLP conv {diff:.3e}, raw input {raw_error:.3e}, halves layout {layout_error:.3e}"
+        );
+        assert!(
+            logits_diff < PROJECTION_TOL,
+            "layer {layer} router logits {logits_diff:.3e}"
+        );
+        assert!(
+            selection_diff < PROJECTION_TOL,
+            "layer {layer} routing weights {selection_diff:.3e}"
+        );
+        assert!(diff < PROJECTION_TOL, "layer {layer} MoE {diff:.3e}");
+        assert!(
+            PROJECTION_TOL < raw_error,
+            "layer {layer} raw-input error {raw_error:.3e} is not above the tolerance"
+        );
+        assert!(
+            PROJECTION_TOL < layout_error,
+            "layer {layer} halves-layout error {layout_error:.3e} is not above the tolerance"
+        );
     }
 }
