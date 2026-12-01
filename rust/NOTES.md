@@ -694,6 +694,12 @@ the four-frame fixture (grid `[2 16 16]`), whose two slots' own rows differ by
 reference video features, because HF's reference for video is the logits, not the
 tower output.
 
+Both towers still carry their own attention loop: audio's causal window with Q/K
+norm and RoPE, and vision's bidirectional per-frame segment-masked form. Inkling
+has a third, so the two fold into one shared op with an optional sink logit, an
+optional additive per-distance bias, a window and grouped queries, and the mask
+as a mode. Until that op lands, do not add a fourth copy of either loop.
+
 ## LFM3-VL did not load at all before the tower landed
 
 `ensure_supported_arch` listed `lfm3` and `lfm3_omni` but not `lfm3_vl`, so
