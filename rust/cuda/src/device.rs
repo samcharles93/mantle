@@ -61,11 +61,12 @@ use mcf::DType as ModelDType;
 
 use crate::{
     Blas, Cuda, CudaError, DType, DeviceBuffer, QuantActivation, QuantSegment, add_vectors,
-    apply_rope_pair, argmax_into, attention_inner_f16_cache, attn_gate_scale, convert_f32_to_bf16,
-    logit_softcap, quant_decode_dp4a, quant_decode_dp4a_multi, quant_decode_quantize_x,
-    quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4,
-    rmsnorm, rmsnorm_batched, rmsnorm_batched_pair, scale_f32_in_place, shortconv_depthwise,
-    shortconv_depthwise_exact, silu_mul, store_kv_pairs_f16,
+    apply_rope_pair, argmax_into, attention_inner_f16_cache, attention_inner_mixed_cache,
+    attn_gate_scale, convert_f32_to_bf16, logit_softcap, quant_decode_dp4a,
+    quant_decode_dp4a_multi, quant_decode_quantize_x, quant_matvec_int8_blocks,
+    quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4, rmsnorm, rmsnorm_batched,
+    rmsnorm_batched_pair, scale_f32_in_place, shortconv_depthwise, shortconv_depthwise_exact,
+    silu_mul, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
 };
 
 /// Errors from device loading and decoding.
@@ -160,6 +161,16 @@ pub enum Int8Decode {
     Fast,
 }
 
+/// Element encoding for the device KV cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeviceKvType {
+    /// IEEE binary16 keys and values.
+    #[default]
+    F16,
+    /// Per-row absmax-quantized int8 keys and values with f32 block scales.
+    Q8,
+}
+
 /// Load-time options for the device model.
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceOptions {
@@ -171,6 +182,8 @@ pub struct DeviceOptions {
     pub vram_budget: Option<usize>,
     /// Cached-int8 decode kernel. See [`Int8Decode`].
     pub int8_decode: Int8Decode,
+    /// KV cache storage dtype. See [`DeviceKvType`].
+    pub kv_type: DeviceKvType,
 }
 
 impl Default for DeviceOptions {
@@ -179,6 +192,7 @@ impl Default for DeviceOptions {
             max_context: 4096,
             vram_budget: None,
             int8_decode: Int8Decode::Fast,
+            kv_type: DeviceKvType::F16,
         }
     }
 }
@@ -438,12 +452,41 @@ struct DeviceLayer {
     ffn_down: Resident,
 }
 
-/// One layer's f16 KV cache, allocated once for the layer's cache length.
+/// Backing storage for one attention layer's device KV cache.
+enum DeviceKvStorage {
+    F16 {
+        k: DeviceBuffer,
+        v: DeviceBuffer,
+    },
+    Q8 {
+        k: DeviceBuffer,
+        k_scales: DeviceBuffer,
+        v: DeviceBuffer,
+        v_scales: DeviceBuffer,
+        blocks_per_row: usize,
+    },
+}
+
+/// One layer's device KV cache, allocated once for the layer's cache length.
 struct DeviceKv {
-    k: DeviceBuffer,
-    v: DeviceBuffer,
+    storage: DeviceKvStorage,
     kv_stride: usize,
     cache_len: usize,
+}
+
+impl DeviceKv {
+    fn byte_len(&self) -> usize {
+        match &self.storage {
+            DeviceKvStorage::F16 { k, v } => k.byte_len() + v.byte_len(),
+            DeviceKvStorage::Q8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+                ..
+            } => k.byte_len() + k_scales.byte_len() + v.byte_len() + v_scales.byte_len(),
+        }
+    }
 }
 
 /// Reusable per-token device buffers. Sized once from the model's maximum
@@ -528,6 +571,8 @@ pub struct DeviceModel {
     attn_logit_softcap: f32,
     /// Cached-int8 decode kernel selected at load.
     int8_decode: Int8Decode,
+    /// KV cache storage dtype selected at load.
+    kv_type: DeviceKvType,
     pos: usize,
     residency: ResidencyReport,
     /// What the last [`DeviceModel::prefill`] call did.
@@ -560,10 +605,13 @@ impl DeviceModel {
             // The device kernels index a resident int8 cache, so q8 keeps its
             // copy here; the CPU runtime reads the on-disk blocks instead.
             cache_q8: true,
-            cache_type: KvDtype::F16,
+            cache_type: match options.kv_type {
+                DeviceKvType::F16 => KvDtype::F16,
+                DeviceKvType::Q8 => KvDtype::Q8,
+            },
         };
         let instance = loader::load_model(path, options.max_context, &load_options)?;
-        validate_supported(&instance)?;
+        validate_supported(&instance, options.kv_type)?;
         let dims = dims_of(&instance)?;
 
         let (free_before, total_vram) = cuda.mem_info()?;
@@ -572,7 +620,7 @@ impl DeviceModel {
         let planned_weights = planned_matrices
             .checked_add(aux_bytes)
             .ok_or_else(|| shape("residency", "resident size overflows usize"))?;
-        let kv_bytes = planned_kv_bytes(&instance)?;
+        let kv_bytes = planned_kv_bytes(&instance, options.kv_type)?;
         let scratch_bytes = scratch_bytes(&dims);
         let total_needed = planned_weights
             .checked_add(kv_bytes)
@@ -608,10 +656,17 @@ impl DeviceModel {
 
         let mut kv = Vec::with_capacity(instance.layers.len());
         for layer in &instance.layers {
-            kv.push(allocate_kv(&cuda, layer, dims.max_context)?);
+            kv.push(allocate_kv(
+                &cuda,
+                layer,
+                dims.max_context,
+                options.kv_type,
+            )?);
         }
 
         let scratch = Scratch::new(&cuda, &dims)?;
+        let actual_kv_bytes: usize = kv.iter().flatten().map(DeviceKv::byte_len).sum();
+        debug_assert_eq!(kv_bytes, actual_kv_bytes);
         debug_assert_eq!(total_needed, weight_bytes + kv_bytes + scratch_bytes);
 
         let config = &instance.config;
@@ -639,6 +694,7 @@ impl DeviceModel {
             final_logit_softcap: config.final_logit_softcap,
             attn_logit_softcap: config.attn_logit_softcap,
             int8_decode: options.int8_decode,
+            kv_type: options.kv_type,
             pos: 0,
             prefill_stats: PrefillStats::default(),
             untiled_prefill_attention: false,
@@ -684,6 +740,11 @@ impl DeviceModel {
     /// The architecture the engine detected for this container.
     pub fn arch(&self) -> &str {
         &self.arch
+    }
+
+    /// KV cache storage dtype selected at load.
+    pub fn kv_type(&self) -> DeviceKvType {
+        self.kv_type
     }
 
     /// Clear the position and the short-conv state. KV rows are not zeroed:
@@ -744,6 +805,7 @@ impl DeviceModel {
     /// Copies rows `[0, rows)` of `layer`'s f16 K/V cache to the host.
     ///
     /// Diagnostic only; used by the parity tests to compare against Go.
+    /// Returns [`DeviceError::Unsupported`] when the cache uses Q8 storage.
     pub fn kv_snapshot(
         &self,
         layer: usize,
@@ -754,16 +816,25 @@ impl DeviceModel {
             .get(layer)
             .and_then(Option::as_ref)
             .ok_or_else(|| shape("kv snapshot", format!("layer {layer} has no KV cache")))?;
+        let DeviceKvStorage::F16 {
+            k: cache_k,
+            v: cache_v,
+        } = &cache.storage
+        else {
+            return Err(unsupported(format!(
+                "layer {layer}: f16 KV snapshot is not available for Q8 KV cache"
+            )));
+        };
         if rows > cache.cache_len {
             return Err(shape(
                 "kv snapshot",
                 format!("{rows} rows requested, cache holds {}", cache.cache_len),
             ));
         }
-        let mut k = vec![0u16; cache.k.len()];
-        let mut v = vec![0u16; cache.v.len()];
-        cache.k.download_u16(&self.cuda, &mut k)?;
-        cache.v.download_u16(&self.cuda, &mut v)?;
+        let mut k = vec![0u16; cache_k.len()];
+        let mut v = vec![0u16; cache_v.len()];
+        cache_k.download_u16(&self.cuda, &mut k)?;
+        cache_v.download_u16(&self.cuda, &mut v)?;
         let end = rows * cache.kv_stride;
         k.truncate(end);
         v.truncate(end);
@@ -1449,37 +1520,83 @@ fn run_attention(
     }
 
     let cache_pos = pos % cache.cache_len;
-    store_kv_pairs_f16(
-        cuda,
-        &mut cache.k,
-        &mut cache.v,
-        &scratch.k_normed,
-        &scratch.v,
-        cache_pos,
-        kv_stride,
-    )?;
-
     let start = if attention.window > 0 {
         pos.saturating_sub(attention.window - 1)
     } else {
         0
     };
-    attention_inner_f16_cache(
-        cuda,
-        &scratch.q_normed,
-        &cache.k,
-        &cache.v,
-        &mut scratch.attn_out,
-        pos,
-        start,
-        kv_stride,
-        attention.head_dim,
-        n_head,
-        attention.kv_heads,
-        cache.cache_len,
-        attention.scale,
-        softcap,
-    )?;
+    match &mut cache.storage {
+        DeviceKvStorage::F16 { k, v } => {
+            store_kv_pairs_f16(
+                cuda,
+                k,
+                v,
+                &scratch.k_normed,
+                &scratch.v,
+                cache_pos,
+                kv_stride,
+            )?;
+            attention_inner_f16_cache(
+                cuda,
+                &scratch.q_normed,
+                k,
+                v,
+                &mut scratch.attn_out,
+                pos,
+                start,
+                kv_stride,
+                attention.head_dim,
+                n_head,
+                attention.kv_heads,
+                cache.cache_len,
+                attention.scale,
+                softcap,
+            )?;
+        }
+        DeviceKvStorage::Q8 {
+            k,
+            k_scales,
+            v,
+            v_scales,
+            blocks_per_row,
+        } => {
+            store_kv_pairs_q8_row_broadcast(
+                cuda,
+                k,
+                k_scales,
+                v,
+                v_scales,
+                &scratch.k_normed,
+                &scratch.v,
+                cache_pos,
+                kv_stride,
+                *blocks_per_row,
+            )?;
+            attention_inner_mixed_cache(
+                cuda,
+                &scratch.q_normed,
+                &mut scratch.attn_out,
+                None,
+                None,
+                Some(k),
+                Some(v),
+                Some(k_scales),
+                Some(v_scales),
+                true,
+                true,
+                pos,
+                start,
+                kv_stride,
+                attention.head_dim,
+                n_head,
+                attention.kv_heads,
+                cache.cache_len,
+                *blocks_per_row,
+                attention.scale,
+                softcap,
+            )?;
+        }
+    }
 
     if attention.gate.is_some() {
         attn_gate_scale(
@@ -1631,7 +1748,7 @@ fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
 }
 
 /// Reject anything the device path does not execute, before any allocation.
-fn validate_supported(instance: &Instance) -> Result<(), DeviceError> {
+fn validate_supported(instance: &Instance, kv_type: DeviceKvType) -> Result<(), DeviceError> {
     let config = &instance.config;
     if config.arch == "inkling2_loop" {
         return Err(unsupported("inkling2_loop looped decoder architecture"));
@@ -1866,6 +1983,15 @@ fn validate_supported(instance: &Instance) -> Result<(), DeviceError> {
         }
         if layer.attn_cache.cache_len() == 0 {
             return Err(what("attention layer has no KV cache capacity"));
+        }
+        // The mixed-cache attention kernels index Q8 scale strips by
+        // `head_dim / 32` per head and `kv_stride / 32` per row.
+        if kv_type == DeviceKvType::Q8
+            && (!head_dim.is_multiple_of(32) || !layer.kv_stride().is_multiple_of(32))
+        {
+            return Err(what(
+                "Q8 KV cache requires head_dim and kv_stride to be multiples of 32",
+            ));
         }
         match attention_geometry {
             None => attention_geometry = Some((head_dim, kv_heads)),
@@ -2233,7 +2359,7 @@ fn planned_aux_bytes(instance: &Instance) -> Result<(usize, usize), DeviceError>
     Ok((bytes, count))
 }
 
-fn planned_kv_bytes(instance: &Instance) -> Result<usize, DeviceError> {
+fn planned_kv_bytes(instance: &Instance, kv_type: DeviceKvType) -> Result<usize, DeviceError> {
     let mut total = 0usize;
     for layer in &instance.layers {
         let stride = layer.kv_stride();
@@ -2241,11 +2367,32 @@ fn planned_kv_bytes(instance: &Instance) -> Result<usize, DeviceError> {
             continue;
         }
         let cache_len = layer.attn_cache.cache_len().min(instance.max_context);
-        let bytes = cache_len
-            .checked_mul(stride)
-            .and_then(|v| v.checked_mul(2)) // k and v
-            .and_then(|v| v.checked_mul(2)) // f16
-            .ok_or_else(|| shape("kv cache", "allocation size overflows usize"))?;
+        let bytes = match kv_type {
+            DeviceKvType::F16 => cache_len
+                .checked_mul(stride)
+                .and_then(|v| v.checked_mul(2)) // k and v
+                .and_then(|v| v.checked_mul(2)) // f16
+                .ok_or_else(|| shape("kv cache", "allocation size overflows usize"))?,
+            DeviceKvType::Q8 => {
+                if !stride.is_multiple_of(32) {
+                    return Err(unsupported(format!(
+                        "Q8 KV cache requires kv_stride ({stride}) to be a multiple of 32"
+                    )));
+                }
+                let q_bytes = cache_len
+                    .checked_mul(stride)
+                    .and_then(|v| v.checked_mul(2)) // k and v i8
+                    .ok_or_else(|| shape("kv cache", "allocation size overflows usize"))?;
+                let scale_bytes = cache_len
+                    .checked_mul(stride / 32)
+                    .and_then(|v| v.checked_mul(4)) // f32 scales
+                    .and_then(|v| v.checked_mul(2)) // k and v
+                    .ok_or_else(|| shape("kv cache", "allocation size overflows usize"))?;
+                q_bytes
+                    .checked_add(scale_bytes)
+                    .ok_or_else(|| shape("kv cache", "allocation size overflows usize"))?
+            }
+        };
         total = total
             .checked_add(bytes)
             .ok_or_else(|| shape("kv cache", "allocation size overflows usize"))?;
@@ -2565,6 +2712,7 @@ fn allocate_kv(
     cuda: &Cuda,
     layer: &Layer,
     max_context: usize,
+    kv_type: DeviceKvType,
 ) -> Result<Option<DeviceKv>, DeviceError> {
     let stride = layer.kv_stride();
     if stride == 0 || layer.is_recurrent {
@@ -2574,9 +2722,32 @@ fn allocate_kv(
     let elems = cache_len
         .checked_mul(stride)
         .ok_or_else(|| shape("kv cache", "layer allocation overflows usize"))?;
+    let storage = match kv_type {
+        DeviceKvType::F16 => DeviceKvStorage::F16 {
+            k: cuda.alloc_f16(elems)?,
+            v: cuda.alloc_f16(elems)?,
+        },
+        DeviceKvType::Q8 => {
+            if !stride.is_multiple_of(32) {
+                return Err(unsupported(format!(
+                    "Q8 KV cache requires kv_stride ({stride}) to be a multiple of 32"
+                )));
+            }
+            let blocks_per_row = stride / 32;
+            let scale_elems = cache_len
+                .checked_mul(blocks_per_row)
+                .ok_or_else(|| shape("kv cache", "scale allocation overflows usize"))?;
+            DeviceKvStorage::Q8 {
+                k: cuda.alloc_i8(elems)?,
+                k_scales: cuda.alloc_f32(scale_elems)?,
+                v: cuda.alloc_i8(elems)?,
+                v_scales: cuda.alloc_f32(scale_elems)?,
+                blocks_per_row,
+            }
+        }
+    };
     Ok(Some(DeviceKv {
-        k: cuda.alloc_f16(elems)?,
-        v: cuda.alloc_f16(elems)?,
+        storage,
         kv_stride: stride,
         cache_len,
     }))
@@ -2839,8 +3010,8 @@ mod tests {
     use mcf::DType as ModelDType;
 
     use super::{
-        Cuda, DeviceError, DeviceModel, DeviceOptions, dims_of, planned_weight_bytes,
-        validate_supported,
+        Cuda, DeviceError, DeviceKvType, DeviceModel, DeviceOptions, dims_of, planned_kv_bytes,
+        planned_weight_bytes, validate_supported,
     };
 
     fn tiny_inkling_path() -> PathBuf {
@@ -2882,16 +3053,15 @@ mod tests {
         }
     }
 
-    /// Minimal dense attention instance that lies inside the device subset.
-    /// Individual tests mutate one field at a time to verify that each
-    /// unsupported mechanism is refused on its own.
-    fn minimal_supported_instance() -> Instance {
+    /// Minimal dense attention instance with parameterized head geometry.
+    fn supported_instance_with_heads(
+        head_count: usize,
+        head_kv: usize,
+        head_dim: usize,
+    ) -> Instance {
         let hidden = 16;
         let ffn = 32;
         let vocab = 24;
-        let head_count = 4;
-        let head_kv = 2;
-        let head_dim = 4;
         let max_context = 16;
         let q_dim = head_count * head_dim;
         let kv_stride = head_kv * head_dim;
@@ -3024,7 +3194,7 @@ mod tests {
             max_head_kv: head_kv,
             max_q_dim: q_dim,
             max_kv_stride: kv_stride,
-            rope_inv_freq: vec![1.0, 0.1],
+            rope_inv_freq: vec![1.0; (head_dim / 2).max(1)],
             rope_attn_scale: 1.0,
             rope_inv_freq_local: None,
             rope_attn_scale_local: 1.0,
@@ -3035,6 +3205,13 @@ mod tests {
             vision: None,
             declared_towers: Vec::new(),
         }
+    }
+
+    /// Minimal dense attention instance that lies inside the device subset.
+    /// Individual tests mutate one field at a time to verify that each
+    /// unsupported mechanism is refused on its own.
+    fn minimal_supported_instance() -> Instance {
+        supported_instance_with_heads(4, 2, 4)
     }
 
     fn assert_unsupported(result: Result<(), DeviceError>, label: &str) {
@@ -3055,7 +3232,7 @@ mod tests {
             cache_type: KvDtype::F16,
         };
         let instance = loader::load_model(&path, 64, &opts).expect("load inkling checkpoint");
-        match validate_supported(&instance) {
+        match validate_supported(&instance, DeviceKvType::F16) {
             Err(DeviceError::Unsupported(message)) => {
                 assert!(message.contains("inkling2_loop"), "{message}");
             }
@@ -3085,7 +3262,8 @@ mod tests {
     #[test]
     fn baseline_instance_and_multimodal_towers_are_accepted() {
         let mut instance = minimal_supported_instance();
-        validate_supported(&instance).expect("baseline dense instance should pass");
+        validate_supported(&instance, DeviceKvType::F16)
+            .expect("baseline dense instance should pass");
         dims_of(&instance).expect("dims_of baseline");
         planned_weight_bytes(&instance).expect("planned_weight_bytes baseline");
 
@@ -3094,7 +3272,61 @@ mod tests {
         // A matching unpadded_vocab_size and zero per-layer head_count are neutral.
         instance.config.unpadded_vocab_size = instance.config.vocab_size;
         instance.layers[0].head_count = 0;
-        validate_supported(&instance).expect("text decoder with declared towers should pass");
+        validate_supported(&instance, DeviceKvType::F16)
+            .expect("text decoder with declared towers should pass");
+    }
+
+    #[test]
+    fn q8_kv_requires_32_aligned_head_dim_and_kv_stride() {
+        // head_dim = 4, kv_stride = 8: valid for F16, rejected for Q8.
+        let non_aligned = supported_instance_with_heads(4, 2, 4);
+        validate_supported(&non_aligned, DeviceKvType::F16)
+            .expect("F16 accepts head_dim not divisible by 32");
+        assert_unsupported(
+            validate_supported(&non_aligned, DeviceKvType::Q8),
+            "Q8 rejects head_dim=4, kv_stride=8",
+        );
+
+        // head_dim = 16, head_kv = 2 -> kv_stride = 32 is divisible by 32,
+        // but head_dim is not (mixed-cache kernel indexes blocks_per_head = head_dim / 32).
+        let unaligned_head = supported_instance_with_heads(4, 2, 16);
+        validate_supported(&unaligned_head, DeviceKvType::F16)
+            .expect("F16 accepts head_dim=16, kv_stride=32");
+        assert_unsupported(
+            validate_supported(&unaligned_head, DeviceKvType::Q8),
+            "Q8 rejects head_dim=16 even when kv_stride=32",
+        );
+
+        // head_dim = 32, head_kv = 2 -> kv_stride = 64: valid for both F16 and Q8.
+        let aligned = supported_instance_with_heads(4, 2, 32);
+        validate_supported(&aligned, DeviceKvType::F16).expect("F16 accepts head_dim=32");
+        validate_supported(&aligned, DeviceKvType::Q8).expect("Q8 accepts head_dim=32");
+    }
+
+    #[test]
+    fn planned_kv_bytes_q8_matches_formula_and_is_smaller_than_f16() {
+        let instance = supported_instance_with_heads(4, 2, 64);
+        let cache_len = instance.layers[0]
+            .attn_cache
+            .cache_len()
+            .min(instance.max_context);
+        let kv_stride = instance.layers[0].kv_stride();
+        let f16_bytes = planned_kv_bytes(&instance, DeviceKvType::F16).expect("planned f16 bytes");
+        let q8_bytes = planned_kv_bytes(&instance, DeviceKvType::Q8).expect("planned q8 bytes");
+        let expected_f16 = cache_len * kv_stride * 2 * 2;
+        let expected_q8 = cache_len * kv_stride * 2 + cache_len * (kv_stride / 32) * 4 * 2;
+        assert_eq!(f16_bytes, expected_f16);
+        assert_eq!(q8_bytes, expected_q8);
+        assert!(
+            q8_bytes < f16_bytes,
+            "Q8 KV bytes ({q8_bytes}) must be strictly smaller than F16 ({f16_bytes})"
+        );
+
+        let unaligned = supported_instance_with_heads(4, 2, 4);
+        assert_unsupported(
+            planned_kv_bytes(&unaligned, DeviceKvType::Q8).map(|_| ()),
+            "planned_kv_bytes Q8 rejects unaligned kv_stride",
+        );
     }
 
     #[test]
@@ -3108,7 +3340,7 @@ mod tests {
         for (label, mutate) in cases {
             let mut instance = minimal_supported_instance();
             mutate(&mut instance.layers[0]);
-            assert_unsupported(validate_supported(&instance), label);
+            assert_unsupported(validate_supported(&instance, DeviceKvType::F16), label);
             assert_unsupported(dims_of(&instance).map(|_| ()), label);
             assert_unsupported(planned_weight_bytes(&instance).map(|_| ()), label);
         }
@@ -3171,7 +3403,7 @@ mod tests {
         for (label, mutate) in cases {
             let mut instance = minimal_supported_instance();
             mutate(&mut instance);
-            assert_unsupported(validate_supported(&instance), label);
+            assert_unsupported(validate_supported(&instance, DeviceKvType::F16), label);
         }
     }
 
@@ -3244,7 +3476,7 @@ mod tests {
         for (label, mutate) in cases {
             let mut instance = minimal_supported_instance();
             mutate(&mut instance.layers[0]);
-            assert_unsupported(validate_supported(&instance), label);
+            assert_unsupported(validate_supported(&instance, DeviceKvType::F16), label);
         }
     }
 }

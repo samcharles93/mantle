@@ -145,6 +145,7 @@ fn load(model_file: &str, cases: &[Case]) -> Option<DeviceModel> {
         max_context: context,
         vram_budget: None,
         int8_decode: Int8Decode::Exact,
+        ..DeviceOptions::default()
     };
     match DeviceModel::load(cuda, &path, &options) {
         Ok(model) => Some(model),

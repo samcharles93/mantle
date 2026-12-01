@@ -88,6 +88,7 @@ fn qwen3_device_decode_matches_go_cuda() {
         max_context: context,
         vram_budget: None,
         int8_decode: Int8Decode::Exact,
+        ..DeviceOptions::default()
     };
     let mut model = DeviceModel::load(cuda, &model, &options).expect("load device model");
     let residency = *model.residency();
@@ -233,6 +234,7 @@ fn unsupported_option_is_typed() {
             max_context: 0,
             vram_budget: None,
             int8_decode: Int8Decode::Exact,
+            ..DeviceOptions::default()
         },
     );
     match result {
