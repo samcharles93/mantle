@@ -220,12 +220,18 @@ Read this before starting a forward unit in a fresh session.
 
 Forward progress as of 2026-12-01, so a fresh session can pick up:
 
-- Primitives, unit tested, not wired into a model: `rms0`,
-  `block_attention_residual_multi` with its single-query wrapper,
-  `dense_matvec_f32` (gate scaffolding, not for the token loop).
+- Primitives, unit tested, not wired into a model: `rms0`, `rms_norm`,
+  `block_attention_residual_multi` with its single-query wrapper, and
+  `F32Tensor` (a decoded f32/bf16/f16 view over a container tensor, with
+  `matvec` and `matvec_transposed`; native expert dtypes are refused).
+- Fixture helpers live in `engine/tests/common/mod.rs`: `tiny_reference`,
+  `tiny_pass`, `mechanism`/`mechanism_query` lookup, `step_input` and
+  `attention_input` (which encodes the layer 0 rule). A gate must use them
+  rather than re-deriving the JSON layout.
 - Gated against the pass-1 captures: the sink projection on layer 0
   (`max|diff|` 1.2e-7 at 1e-5), which fixed the input question: the sink reads
-  the normed attention input.
+  the normed attention input. The gate takes `rms_norm_eps` from the loaded
+  config and asserts the raw-input error exceeds its tolerance.
 - Next, in order: value norm, q clip (both forms), k clip, rel clip, relative
   bias; then the four convolution states, the softcapped MoE, the final input
   attention, the head trim, and the pass-1 layer diff.

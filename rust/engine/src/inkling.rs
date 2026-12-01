@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use mcf::{DType, File, SectionType, TensorIndex};
+use mcf::{DType, File, SectionType, TensorIndex, bf16_to_f32, fp16_to_f32};
 
 use serde::Deserialize;
 
@@ -592,6 +592,137 @@ impl InklingWeights {
     pub fn tensor_count(&self) -> usize {
         self.tensors.len()
     }
+
+    /// A dense tensor decoded to `f32`.
+    ///
+    /// The tiny container is `f32` throughout and the published backbone is
+    /// BF16; both decode here, as does F16. The native expert dtypes
+    /// (`NVFP4`, `MXFP8`) are compound payloads with their own kernels and are
+    /// refused rather than misread as dense elements.
+    pub fn f32_tensor(&self, name: &str) -> Result<F32Tensor, String> {
+        let view = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("inkling: no tensor {name}"))?;
+        let bytes = self
+            .bytes(name)
+            .ok_or_else(|| format!("inkling: tensor {name} lies outside the tensor data"))?;
+        let values = decode_f32(name, view.dtype, bytes)?;
+        Ok(F32Tensor {
+            shape: view.shape.clone(),
+            values,
+        })
+    }
+}
+
+/// Decode a dense payload to `f32`. Ragged payloads are refused so a
+/// truncated container cannot read past the tensor's elements.
+fn decode_f32(name: &str, dtype: DType, bytes: &[u8]) -> Result<Vec<f32>, String> {
+    let width = match dtype {
+        DType::F32 => 4,
+        DType::BF16 | DType::F16 => 2,
+        other => {
+            return Err(format!(
+                "inkling: {name} has dtype {other}; only f32, bf16 and f16 are dense here"
+            ));
+        }
+    };
+    if !bytes.len().is_multiple_of(width) {
+        return Err(format!(
+            "inkling: {name} has {} bytes, not a whole number of {width}-byte elements",
+            bytes.len()
+        ));
+    }
+    Ok(match dtype {
+        DType::F32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect(),
+        DType::BF16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| bf16_to_f32(u16::from_le_bytes(*chunk)))
+            .collect(),
+        DType::F16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| fp16_to_f32(u16::from_le_bytes(*chunk)))
+            .collect(),
+        _ => unreachable!("dtype width checked above"),
+    })
+}
+
+/// A dense container tensor decoded to `f32`, with the two contractions the
+/// forward needs over a weight matrix.
+///
+/// The decode copies. Gate and layer-diff weights are small; the token loop's
+/// hot matrices will want a borrowed typed view when the wiring lands.
+pub struct F32Tensor {
+    pub shape: Vec<u64>,
+    pub values: Vec<f32>,
+}
+
+impl F32Tensor {
+    /// Rows and columns of a rank-2 tensor.
+    pub fn rows_cols(&self) -> Result<(usize, usize), String> {
+        let [rows, cols] = self.shape.as_slice() else {
+            return Err(format!(
+                "inkling: expected a rank-2 tensor, got {:?}",
+                self.shape
+            ));
+        };
+        let rows = usize::try_from(*rows)
+            .map_err(|_| format!("inkling: row count {rows} overflows usize"))?;
+        let cols = usize::try_from(*cols)
+            .map_err(|_| format!("inkling: column count {cols} overflows usize"))?;
+        Ok((rows, cols))
+    }
+
+    /// `out[r] = sum_c self[r, c] * x[c]`.
+    pub fn matvec(&self, x: &[f32], out: &mut [f32]) -> Result<(), String> {
+        let (rows, cols) = self.rows_cols()?;
+        if x.len() != cols || out.len() != rows || self.values.len() != rows * cols {
+            return Err(format!(
+                "inkling: matvec shape mismatch: {:?} times {} into {}",
+                self.shape,
+                x.len(),
+                out.len()
+            ));
+        }
+        for (row, slot) in out.iter_mut().enumerate() {
+            let weights = &self.values[row * cols..(row + 1) * cols];
+            *slot = weights.iter().zip(x).map(|(w, v)| w * v).sum();
+        }
+        Ok(())
+    }
+
+    /// `out[c] = sum_r self[r, c] * x[r]`.
+    ///
+    /// The relative-position projection is stored `[d_rel, extent]` and
+    /// contracts over its first axis, so it needs this orientation.
+    pub fn matvec_transposed(&self, x: &[f32], out: &mut [f32]) -> Result<(), String> {
+        let (rows, cols) = self.rows_cols()?;
+        if x.len() != rows || out.len() != cols || self.values.len() != rows * cols {
+            return Err(format!(
+                "inkling: transposed matvec shape mismatch: {:?} times {} into {}",
+                self.shape,
+                x.len(),
+                out.len()
+            ));
+        }
+        out.fill(0.0);
+        for (row, weights) in self.values.chunks_exact(cols).enumerate() {
+            let x = x[row];
+            for (slot, weight) in out.iter_mut().zip(weights) {
+                *slot += weight * x;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `rms0(x) = x / sqrt(mean(x^2) + eps)` with no weight.
@@ -609,29 +740,23 @@ pub fn rms0(dst: &mut [f32], src: &[f32], eps: f32) {
     }
 }
 
-/// Row-major f32 matvec over a container tensor payload: `out[r] = W[r] . x`.
+/// Weighted RMSNorm: `rms0(x; eps) * weight`.
 ///
-/// The tiny container is all f32; the published one carries BF16 and native
-/// expert dtypes, which get their own typed views.
-pub fn dense_matvec_f32(
-    weight: &[u8],
-    rows: usize,
-    cols: usize,
-    x: &[f32],
-    out: &mut [f32],
-) -> Result<(), String> {
-    if x.len() != cols || out.len() != rows || weight.len() != rows * cols * 4 {
-        return Err("inkling: f32 matvec shape mismatch".into());
+/// The layer input norms (`attn_norm`, the three full-layer input norms and
+/// the post-attention norm) are this form; the block stack and the value norm
+/// use bare [`rms0`].
+pub fn rms_norm(dst: &mut [f32], src: &[f32], weight: &[f32], eps: f32) -> Result<(), String> {
+    if src.len() != weight.len() || dst.len() != src.len() {
+        return Err(format!(
+            "inkling: rms_norm shape mismatch: {} values, {} weights, {} outputs",
+            src.len(),
+            weight.len(),
+            dst.len()
+        ));
     }
-    for (row, slot) in out.iter_mut().enumerate() {
-        let mut sum = 0.0f32;
-        for (col, value) in x.iter().enumerate() {
-            let at = (row * cols + col) * 4;
-            let w =
-                f32::from_le_bytes([weight[at], weight[at + 1], weight[at + 2], weight[at + 3]]);
-            sum += w * value;
-        }
-        *slot = sum;
+    rms0(dst, src, eps);
+    for (value, weight) in dst.iter_mut().zip(weight) {
+        *value *= weight;
     }
     Ok(())
 }
@@ -774,6 +899,69 @@ mod inkling_tests {
                 "query {index}"
             );
         }
+    }
+
+    #[test]
+    fn rms_norm_scales_by_the_weight_after_the_rms() {
+        let src = [3.0f32, 4.0];
+        let weight = [2.0f32, 0.5];
+        let mut out = [0.0f32; 2];
+        rms_norm(&mut out, &src, &weight, 0.0).expect("rms_norm");
+        let scale = 1.0 / 12.5f32.sqrt();
+        assert!((out[0] - 3.0 * scale * 2.0).abs() < 1e-6);
+        assert!((out[1] - 4.0 * scale * 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn f32_tensor_contracts_both_orientations() {
+        // [[1, 2, 3], [4, 5, 6]]
+        let tensor = F32Tensor {
+            shape: vec![2, 3],
+            values: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        };
+        let mut rows = [0.0f32; 2];
+        tensor
+            .matvec(&[1.0, 10.0, 100.0], &mut rows)
+            .expect("matvec");
+        assert_eq!(rows, [321.0, 654.0]);
+        let mut cols = [0.0f32; 3];
+        tensor
+            .matvec_transposed(&[1.0, 10.0], &mut cols)
+            .expect("transposed");
+        assert_eq!(cols, [41.0, 52.0, 63.0]);
+    }
+
+    #[test]
+    fn f32_tensor_refuses_a_bad_shape() {
+        let tensor = F32Tensor {
+            shape: vec![2, 3],
+            values: vec![0.0; 6],
+        };
+        assert!(tensor.matvec(&[1.0], &mut [0.0; 2]).is_err());
+        assert!(tensor.matvec_transposed(&[1.0], &mut [0.0; 3]).is_err());
+        assert!(
+            F32Tensor {
+                shape: vec![6],
+                values: vec![0.0; 6],
+            }
+            .rows_cols()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn half_payloads_decode_to_f32() {
+        // BF16 0x3F80 is 1.0 and F16 0xC000 is -2.0.
+        assert_eq!(
+            decode_f32("bf16", DType::BF16, &[0x80, 0x3F]).unwrap(),
+            [1.0]
+        );
+        assert_eq!(
+            decode_f32("f16", DType::F16, &[0x00, 0xC0]).unwrap(),
+            [-2.0]
+        );
+        assert!(decode_f32("f32", DType::F32, &[0, 0, 0]).is_err());
+        assert!(decode_f32("nvfp4", DType::NVFP4, &[0]).is_err());
     }
 
     #[test]

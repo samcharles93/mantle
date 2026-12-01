@@ -7,9 +7,12 @@
 
 #![allow(dead_code)]
 
+use std::path::PathBuf;
+
 use mantle_engine::kv::KvDtype;
 use mantle_engine::runtime::{LoadedVec, Weight};
 use serde::Deserialize;
+use serde_json::Value;
 
 /// One tensor as the Go loader names and shapes it, for comparison against
 /// `loader.json`.
@@ -84,4 +87,124 @@ pub fn cache_kind(dtype: KvDtype) -> String {
         KvDtype::Q8 => "q8",
     }
     .to_string()
+}
+
+/// A path under `rust/oracle/inkling/`.
+pub fn oracle_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("oracle")
+        .join("inkling")
+        .join(name)
+}
+
+/// The committed tiny container the Inkling gates load.
+pub fn tiny_container() -> PathBuf {
+    oracle_path("tiny-model").join("tiny.mcf")
+}
+
+/// The whole tiny reference fixture. `tiny_pass` borrows one pass out of it.
+pub fn tiny_reference() -> Value {
+    let path = oracle_path("tiny.json");
+    let raw = std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    serde_json::from_slice(&raw).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+/// `passes[index]` of the tiny reference.
+pub fn tiny_pass(doc: &Value, index: usize) -> &Value {
+    let passes = doc["passes"].as_array().expect("passes array");
+    passes
+        .get(index)
+        .unwrap_or_else(|| panic!("no pass {index} in the tiny reference"))
+}
+
+/// Copy a JSON array of numbers into `out`, row-major, panicking on any other
+/// leaf so a malformed fixture fails loudly instead of reading as zeros.
+pub fn flatten_f32(value: &Value, out: &mut Vec<f32>) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|item| flatten_f32(item, out)),
+        Value::Number(number) => {
+            let number = number
+                .as_f64()
+                .unwrap_or_else(|| panic!("non-finite JSON number {number}"));
+            out.push(number as f32);
+        }
+        other => panic!("unexpected JSON leaf {other}"),
+    }
+}
+
+/// A JSON tensor as flat `f32` values.
+pub fn json_values(value: &Value) -> Vec<f32> {
+    let mut values = Vec::new();
+    flatten_f32(value, &mut values);
+    values
+}
+
+fn mechanism_entries<'a>(pass: &'a Value, name: &str) -> Vec<&'a Value> {
+    pass["mechanisms"]
+        .as_array()
+        .expect("mechanisms array")
+        .iter()
+        .filter(|entry| entry["name"] == name)
+        .collect()
+}
+
+/// The one mechanism entry called `name`.
+pub fn mechanism<'a>(pass: &'a Value, name: &str) -> &'a Value {
+    let entries = mechanism_entries(pass, name);
+    assert_eq!(
+        entries.len(),
+        1,
+        "expected one mechanism entry {name}, found {}",
+        entries.len()
+    );
+    entries[0]
+}
+
+/// Mechanism entry `name` with the given query index. Full layers capture
+/// three block-residual outputs; every other mechanism has a single entry.
+pub fn mechanism_query<'a>(pass: &'a Value, name: &str, query: usize) -> &'a Value {
+    let entries: Vec<&Value> = mechanism_entries(pass, name)
+        .into_iter()
+        .filter(|entry| entry["query"].as_u64() == Some(query as u64))
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "expected one mechanism entry {name} query {query}, found {}",
+        entries.len()
+    );
+    entries[0]
+}
+
+/// Flat output values of the one mechanism entry called `name`.
+pub fn mechanism_values(pass: &Value, name: &str) -> Vec<f32> {
+    json_values(&mechanism(pass, name)["output"])
+}
+
+/// Flat output values of mechanism entry `name` at `query`.
+pub fn mechanism_query_values(pass: &Value, name: &str, query: usize) -> Vec<f32> {
+    json_values(&mechanism_query(pass, name, query)["output"])
+}
+
+/// The input recorded for executed step `step` (one layer call).
+pub fn step_input(pass: &Value, step: usize) -> Vec<f32> {
+    let steps = pass["steps"].as_array().expect("steps array");
+    let entry = steps
+        .get(step)
+        .unwrap_or_else(|| panic!("no step {step} in the tiny reference"));
+    json_values(&entry["input"])
+}
+
+/// The pre-norm attention input for layer `layer`.
+///
+/// Layer 0 has no attention query, so its input is the step input. For every
+/// later layer the block residual runs first and the captured
+/// `attention_input` query 0 is the tensor the six attention consumers read;
+/// `steps[layer].input` is the residual before that block.
+pub fn attention_input(pass: &Value, layer: usize) -> Vec<f32> {
+    if layer == 0 {
+        return step_input(pass, 0);
+    }
+    mechanism_query_values(pass, &format!("model.layers.{layer}.attention_input"), 0)
 }

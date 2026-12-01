@@ -1,98 +1,66 @@
-//! The first mechanism-level gate: the attention sink projection.
+//! Mechanism-level gates for the Inkling-2-Mini attention pre-processing.
 //!
-//! Sink logits are `W_sink x` where `x` is layer 0's attention input, which is
-//! the raw embedding (layer 0 has no attention query, so no block residual).
-//! The weights come from the committed container, the input from the captured
-//! step, and the expected output from the captured `sink_proj` entry, so this
-//! ties fixture, container and primitive together for one mechanism.
+//! Each gate ties three sources: weights from `tiny.mcf`, input from
+//! `tiny.json`, expected output from a captured mechanism entry. The sink
+//! projection was the first; the rest follow in forward order.
 
-use std::path::PathBuf;
+mod common;
 
-use mantle_engine::inkling::{InklingWeights, dense_matvec_f32, rms0};
+use mantle_engine::inkling::{InklingWeights, rms_norm};
 
-fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("oracle")
-        .join("inkling")
-        .join(name)
-}
+/// Largest accepted deviation for gates that run a dense projection. A 64-term
+/// f32 dot product against torch's CPU linear lands around 1e-7.
+const PROJECTION_TOL: f32 = 1e-5;
 
-fn flatten(value: &serde_json::Value, out: &mut Vec<f32>) {
-    match value {
-        serde_json::Value::Array(items) => items.iter().for_each(|item| flatten(item, out)),
-        serde_json::Value::Number(number) => out.push(number.as_f64().unwrap_or(0.0) as f32),
-        _ => panic!("unexpected JSON leaf"),
-    }
+fn weights() -> InklingWeights {
+    InklingWeights::open(common::tiny_container()).expect("load tiny container")
 }
 
 #[test]
 fn layer0_sink_matches_the_reference() {
-    let container = fixture("tiny-model").join("tiny.mcf");
-    let reference = fixture("tiny.json");
-    assert!(container.exists(), "missing {}", container.display());
-    assert!(reference.exists(), "missing {}", reference.display());
+    let weights = weights();
+    let doc = common::tiny_reference();
+    let pass = common::tiny_pass(&doc, 0);
 
-    let weights = InklingWeights::open(&container).expect("load container");
-    let sink = weights
-        .tensor("model.llm.layers.0.attn.attn_sink_proj.weight")
-        .expect("sink weights");
-    assert_eq!(sink.shape, vec![4, 64]);
-    let w = weights
-        .bytes("model.llm.layers.0.attn.attn_sink_proj.weight")
-        .expect("bytes");
+    let hidden = weights.config.hidden_size;
+    let input = common::step_input(pass, 0);
+    let expected = common::mechanism_values(pass, "model.layers.0.self_attn.sink_proj");
     let norm = weights
-        .tensor("model.llm.layers.0.attn_norm.weight")
+        .f32_tensor("model.llm.layers.0.attn_norm.weight")
         .expect("attn norm");
-    assert_eq!(norm.shape, vec![64]);
-    let norm_bytes = weights
-        .bytes("model.llm.layers.0.attn_norm.weight")
-        .expect("norm bytes");
-    let norm_weight: Vec<f32> = norm_bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect();
+    let sink = weights
+        .f32_tensor("model.llm.layers.0.attn.attn_sink_proj.weight")
+        .expect("sink weights");
+    let (sink_rows, sink_cols) = sink.rows_cols().expect("sink shape");
+    assert_eq!(sink_cols, hidden);
 
-    let raw = std::fs::read(&reference).expect("reference");
-    let doc: serde_json::Value = serde_json::from_slice(&raw).expect("json");
-    let pass = &doc["passes"][0];
-    let mut input = Vec::new();
-    flatten(&pass["steps"][0]["input"], &mut input);
-    let expected: Vec<f32> = {
-        let entry = pass["mechanisms"]
-            .as_array()
-            .expect("mechanisms")
-            .iter()
-            .find(|m| m["name"] == "model.layers.0.self_attn.sink_proj")
-            .expect("sink entry");
-        let mut values = Vec::new();
-        flatten(&entry["output"], &mut values);
-        values
-    };
-    let seq = input.len() / 64;
+    let seq = input.len() / hidden;
     assert_eq!(seq, 7);
-    assert_eq!(expected.len(), seq * 4);
+    assert_eq!(expected.len(), seq * sink_rows);
 
+    let eps = weights.config.rms_norm_eps as f32;
     let mut diff = 0.0f32;
-    let mut normed = vec![0.0f32; 64];
+    let mut wrong = 0.0f32;
+    let mut normed = vec![0.0f32; hidden];
     for position in 0..seq {
-        // The sink reads the attention input through `rms(x; attn_norm)`.
-        rms0(
-            &mut normed,
-            &input[position * 64..(position + 1) * 64],
-            1e-6,
-        );
-        for (value, weight) in normed.iter_mut().zip(&norm_weight) {
-            *value *= weight;
-        }
-        let mut logits = [0.0f32; 4];
-        dense_matvec_f32(w, 4, 64, &normed, &mut logits).expect("matvec");
-        for head in 0..4 {
-            diff = diff.max((logits[head] - expected[position * 4 + head]).abs());
+        let x = &input[position * hidden..(position + 1) * hidden];
+        // The sink reads the normed attention input, `rms(x) * attn_norm`, not
+        // the raw input. Layer 0 has no attention query, so the step input is
+        // the attention input.
+        rms_norm(&mut normed, x, &norm.values, eps).expect("rms_norm");
+        let mut logits = vec![0.0f32; sink_rows];
+        sink.matvec(&normed, &mut logits).expect("matvec");
+        let mut raw_logits = vec![0.0f32; sink_rows];
+        sink.matvec(x, &mut raw_logits).expect("matvec");
+        for head in 0..sink_rows {
+            diff = diff.max((logits[head] - expected[position * sink_rows + head]).abs());
+            wrong = wrong.max((raw_logits[head] - expected[position * sink_rows + head]).abs());
         }
     }
-    assert!(diff < 1e-5, "sink max |diff| {diff:.3e}");
-    println!("layer 0 sink: max |diff| {diff:.3e}");
+    println!("layer 0 sink: max |diff| {diff:.3e}, wrong input {wrong:.3e}");
+    assert!(diff < PROJECTION_TOL, "sink max |diff| {diff:.3e}");
+    assert!(
+        PROJECTION_TOL < wrong,
+        "wrong-input error {wrong:.3e} does not exceed the {PROJECTION_TOL:.0e} tolerance"
+    );
 }
