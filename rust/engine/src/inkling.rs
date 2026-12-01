@@ -33,6 +33,14 @@ pub struct InklingConfig {
     #[serde(default)]
     pub sliding_window_size: usize,
     #[serde(default)]
+    pub swa_num_attention_heads: usize,
+    #[serde(default)]
+    pub swa_num_key_value_heads: usize,
+    #[serde(default)]
+    pub swa_head_dim: usize,
+    #[serde(default)]
+    pub is_varloop: bool,
+    #[serde(default)]
     pub d_rel: usize,
     #[serde(default)]
     pub rel_extent: usize,
@@ -131,6 +139,7 @@ impl InklingConfig {
                     ("core_end", "loop_layer_index_end"),
                     ("num_passes", "loop_num_passes"),
                     ("gate_rank", "loop_gate_rank"),
+                    ("is_varloop", "is_varloop"),
                 ] {
                     if let Some(entry) = loop_config.get(from) {
                         object
@@ -142,6 +151,9 @@ impl InklingConfig {
         }
         let mut config: Self =
             serde_json::from_value(value).map_err(|err| format!("inkling config: {err}"))?;
+        if config.is_varloop {
+            return Err("inkling: is_varloop checkpoints are not supported".to_string());
+        }
         if config.layer_types.is_empty() {
             // The reference derives the list from the layer index, not from
             // `n_layers_per_attn_res_block`: every sixth layer is full.
@@ -257,8 +269,38 @@ impl InklingConfig {
         }
     }
 
-    fn kv_heads(&self) -> usize {
-        self.num_key_value_heads
+    /// Head counts per layer type; the `swa_*` fields fall back to the base
+    /// values when a config omits them.
+    pub fn heads_for(&self, layer: usize) -> usize {
+        if self.is_full(layer) || self.swa_num_attention_heads == 0 {
+            self.num_attention_heads
+        } else {
+            self.swa_num_attention_heads
+        }
+    }
+
+    pub fn kv_heads_for(&self, layer: usize) -> usize {
+        if self.is_full(layer) || self.swa_num_key_value_heads == 0 {
+            self.num_key_value_heads
+        } else {
+            self.swa_num_key_value_heads
+        }
+    }
+
+    pub fn head_dim_for(&self, layer: usize) -> usize {
+        if self.is_full(layer) || self.swa_head_dim == 0 {
+            self.head_dim
+        } else {
+            self.swa_head_dim
+        }
+    }
+
+    pub fn q_dim_for(&self, layer: usize) -> usize {
+        self.heads_for(layer) * self.head_dim_for(layer)
+    }
+
+    pub fn kv_dim_for(&self, layer: usize) -> usize {
+        self.kv_heads_for(layer) * self.head_dim_for(layer)
     }
 
     /// The shape a checkpoint tensor must have.
@@ -270,10 +312,6 @@ impl InklingConfig {
     /// width instead.
     pub fn expected_shape(&self, name: &str, dtype: &str) -> Result<Vec<u64>, String> {
         let h = self.hidden_size as u64;
-        let q_dim = self.q_dim() as u64;
-        let kv_dim = self.kv_dim() as u64;
-        let heads = self.num_attention_heads as u64;
-        let head_dim = self.head_dim as u64;
         let experts = self.n_routed_experts as u64;
         let moe = self.moe_intermediate_size as u64;
         let conv = self.conv_kernel_size as u64;
@@ -314,6 +352,11 @@ impl InklingConfig {
             .and_then(|(index, _)| index.parse::<usize>().ok())
             .ok_or_else(|| format!("inkling: unknown tensor {name}"))?;
         let full = self.is_full(layer);
+        let layer_heads = self.heads_for(layer) as u64;
+        let layer_head_dim = self.head_dim_for(layer) as u64;
+        let layer_q_dim = self.q_dim_for(layer) as u64;
+        let layer_kv_dim = self.kv_dim_for(layer) as u64;
+        let layer_kv_heads = self.kv_heads_for(layer) as u64;
         let suffix = name
             .split_once(&format!(".layers.{layer}."))
             .map(|(_, rest)| rest)
@@ -334,18 +377,22 @@ impl InklingConfig {
                 "mlp.experts.w2_weight" => {
                     vec![experts, h, if packed { moe / 2 } else { moe }]
                 }
-                "attn.wq_du.weight" | "attn.gate_attn.weight" => vec![q_dim, h],
-                "attn.wk_dv.weight" | "attn.wv_dv.weight" => vec![kv_dim, h],
-                "attn.wo_ud.weight" => vec![h, q_dim],
-                "attn.wr_du.weight" => vec![heads * d_rel, h],
+                "attn.wq_du.weight" | "attn.gate_attn.weight" => vec![layer_q_dim, h],
+                "attn.wk_dv.weight" | "attn.wv_dv.weight" => vec![layer_kv_dim, h],
+                "attn.wo_ud.weight" => vec![h, layer_q_dim],
+                "attn.wr_du.weight" => vec![layer_heads * d_rel, h],
                 "attn.rel_logits_proj.proj" => vec![d_rel, self.rel_logits_width(layer) as u64],
-                "attn.attn_sink_proj.weight" => vec![heads, h],
-                "attn.q_l2_clip.scale" => vec![heads, head_dim],
-                "attn.rel_l2_clip.scale" => vec![heads, d_rel],
-                "attn.k_sconv.weight" | "attn.v_sconv.weight" if !full => vec![kv_dim, 1, conv],
-                "attn.k_sconv.static_w" | "attn.v_sconv.static_w" if full => vec![conv, kv_dim],
+                "attn.attn_sink_proj.weight" => vec![layer_heads, h],
+                "attn.q_l2_clip.scale" => vec![layer_heads, layer_head_dim],
+                "attn.rel_l2_clip.scale" => vec![layer_heads, d_rel],
+                "attn.k_sconv.weight" | "attn.v_sconv.weight" if !full => {
+                    vec![layer_kv_dim, 1, conv]
+                }
+                "attn.k_sconv.static_w" | "attn.v_sconv.static_w" if full => {
+                    vec![conv, layer_kv_dim]
+                }
                 "attn.k_sconv.weight_proj" | "attn.v_sconv.weight_proj" if full => {
-                    vec![self.kv_heads() as u64 * d_rel, h]
+                    vec![layer_kv_heads * conv, h]
                 }
                 rest if rest.starts_with("controllers.") && self.is_loop_layer(layer) => {
                     let gate = rest.strip_prefix("controllers.").unwrap_or("");

@@ -76,8 +76,17 @@ fn published_checkpoint() -> PathBuf {
 fn published_checkpoint_matches_the_inventory_exactly() {
     let dir = published_checkpoint();
     let config_path = dir.join("config.json");
-    let weights_path = dir.join("model.safetensors");
-    if !config_path.exists() || !weights_path.exists() {
+    // The published checkpoint is sharded: the directory holds one shard plus
+    // `model.safetensors.index.json`. Opening the directory resolves either
+    // layout, and an explicit MANTLE_INKLING_DIR must not skip silently.
+    let sharded =
+        dir.join("model.safetensors").exists() || dir.join("model.safetensors.index.json").exists();
+    if !config_path.exists() || !sharded {
+        assert!(
+            std::env::var_os("MANTLE_INKLING_DIR").is_none(),
+            "MANTLE_INKLING_DIR is set but {} has no config.json or shards",
+            dir.display()
+        );
         eprintln!("skip: {} not present", dir.display());
         return;
     }
@@ -92,8 +101,12 @@ fn published_checkpoint_matches_the_inventory_exactly() {
     assert_eq!(config.scoring_func, "sigmoid");
     assert!(config.is_full(5) && config.is_full(23), "every sixth layer");
     assert!(!config.is_full(0));
+    assert!(!config.is_varloop);
+    assert_eq!(config.swa_num_attention_heads, config.num_attention_heads);
+    assert_eq!(config.swa_num_key_value_heads, config.num_key_value_heads);
+    assert_eq!(config.swa_head_dim, config.head_dim);
 
-    let model = mcf::SafetensorsModel::open(&weights_path).expect("safetensors");
+    let model = mcf::SafetensorsModel::open(&dir).expect("safetensors");
     let names = model.sorted_names();
     let companions: Vec<String> = names
         .iter()
