@@ -3,13 +3,13 @@
 //! `run` loads an MCF container, resolves and renders the chat template,
 //! tokenizes, generates and streams the text out; `benchmark` runs the same
 //! pipeline without rendering. The other commands (inspect, pack, quantize,
-//! trace) are separate units.
+//! config, trace) are separate units.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use mantle_decoding::gen_config::{GenDefaults, build_stop_tokens, parse_hf_generation_defaults};
 use mantle_decoding::reasoning::Splitter;
 use mantle_decoding::sampler::{Sampler, SamplerConfig};
@@ -25,6 +25,7 @@ use tplparser::resolve::resolve_chat_template;
 
 mod benchmark;
 mod compare;
+mod config;
 mod inspect;
 mod pack;
 mod paths;
@@ -65,6 +66,8 @@ enum Commands {
     /// List available MCF models
     #[command(name = "list-models", alias = "ls", alias = "models")]
     ListModels(show::ListModelsArgs),
+    /// Manage global mantle configuration
+    Config(config::ConfigArgs),
     /// Print version information
     Version,
 }
@@ -75,6 +78,10 @@ struct RunArgs {
     /// Path to the .mcf model
     #[arg(short = 'm', long = "model")]
     model: PathBuf,
+
+    /// Path to directory containing .mcf models
+    #[arg(long = "models-path", alias = "path", env = "MANTLE_MODELS_DIR")]
+    models_path: Option<String>,
 
     /// User prompt
     #[arg(long, default_value = "")]
@@ -178,9 +185,13 @@ impl GenDecoder for TokenizerDecoder<'_> {
 }
 
 fn main() {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
     let result: Result<(), Box<dyn std::error::Error>> = match cli.command {
-        Commands::Run(args) => run(*args),
+        Commands::Run(args) => {
+            let run_matches = matches.subcommand_matches("run").expect("run matches");
+            run(*args, run_matches)
+        }
         Commands::Inspect(args) => inspect::run(args),
         Commands::Quantize(args) => quantize::run(args).map_err(Into::into),
         Commands::Pack(args) => pack::run(args).map_err(Into::into),
@@ -188,6 +199,7 @@ fn main() {
         Commands::Compare(args) => compare::run(args),
         Commands::Show(args) => show::run_show(args),
         Commands::ListModels(args) => show::run_list_models(args),
+        Commands::Config(args) => config::run(args),
         Commands::Version => {
             show::run_version();
             Ok(())
@@ -255,7 +267,12 @@ pub(crate) fn prepare_model(
     })
 }
 
-fn run(cli: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
+fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = config::load_config();
+    config::apply_run_config(&mut cli, &cfg, |id| config::was_set(matches, id));
+    let model_flag = cli.model.to_string_lossy();
+    let model = paths::resolve_model_path(Some(&model_flag), cli.models_path.as_deref())?;
+
     let cache_type = match cli.cache_type.as_str() {
         "f16" => KvDtype::F16,
         "q8" => KvDtype::Q8,
@@ -279,7 +296,7 @@ fn run(cli: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
         arch,
     } = prepare_model(
         BackendRequest {
-            model: &cli.model,
+            model: &model,
             tokenizer_paths: &tokenizer_paths,
             backend: &cli.backend,
             max_context: cli.max_context,
@@ -307,30 +324,7 @@ fn run(cli: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     let tokens: Vec<i32> = token_ids.iter().map(|&id| id as i32).collect();
 
-    let temperature = cli
-        .temperature
-        .or(gen_defaults.temperature.map(|v| v as f32))
-        .unwrap_or(0.8);
-    let top_k = cli
-        .top_k
-        .or(gen_defaults.top_k.map(|v| v as i32))
-        .unwrap_or(40);
-    let top_p = cli
-        .top_p
-        .or(gen_defaults.top_p.map(|v| v as f32))
-        .unwrap_or(0.95);
-    let repeat_penalty = cli
-        .repeat_penalty
-        .or(gen_defaults.repetition_penalty.map(|v| v as f32))
-        .unwrap_or(1.1);
-    let sampler = Sampler::new(SamplerConfig {
-        seed: cli.seed,
-        temperature,
-        top_k,
-        top_p,
-        repeat_penalty,
-        ..Default::default()
-    });
+    let sampler = Sampler::new(sampler_config(&cli, &cfg, &gen_defaults));
 
     let stop = build_stop_tokens(
         tokenizer.eos_id().map(|id| id as i32).unwrap_or(-1),
@@ -366,6 +360,40 @@ fn run(cli: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
             let model = ForwardModel::new(*instance)?;
             generate(&cli, Generator::new(model, sampler, decoder, stop), &tokens)
         }
+    }
+}
+
+/// The sampler a run starts with: the flag, else the model's
+/// `generation_config`, else Go's default.
+///
+/// `min_p` is the one sampling key `run` takes from the config file. Go applies
+/// it inline under an `IsSet("min-p")` guard, after the `ResolveRequest` that
+/// discards the config's temperature, top-k, top-p and repeat penalty.
+fn sampler_config(
+    cli: &RunArgs,
+    cfg: &config::Config,
+    gen_defaults: &GenDefaults,
+) -> SamplerConfig {
+    SamplerConfig {
+        seed: cli.seed,
+        temperature: cli
+            .temperature
+            .or(gen_defaults.temperature.map(|v| v as f32))
+            .unwrap_or(0.8),
+        top_k: cli
+            .top_k
+            .or(gen_defaults.top_k.map(|v| v as i32))
+            .unwrap_or(40),
+        top_p: cli
+            .top_p
+            .or(gen_defaults.top_p.map(|v| v as f32))
+            .unwrap_or(0.95),
+        min_p: cfg.min_p.map(|v| v as f32).unwrap_or_default(),
+        repeat_penalty: cli
+            .repeat_penalty
+            .or(gen_defaults.repetition_penalty.map(|v| v as f32))
+            .unwrap_or(1.1),
+        ..Default::default()
     }
 }
 
@@ -557,11 +585,125 @@ mod tests {
     use super::*;
 
     fn run_args(extra: &[&str]) -> RunArgs {
+        applied(extra, &config::Config::default())
+    }
+
+    /// `run`'s args after the config file has filled in what the flags left
+    /// unset, parsed the way `main` parses them so the set/unset test is the
+    /// real one.
+    fn applied(extra: &[&str], cfg: &config::Config) -> RunArgs {
         let mut argv = vec!["mantle", "run", "--model", "m.mcf", "--prompt", "p"];
         argv.extend_from_slice(extra);
-        match Cli::try_parse_from(argv).expect("parse").command {
+        let matches = Cli::command().try_get_matches_from(argv).expect("parse");
+        let run_matches = matches.subcommand_matches("run").expect("run matches");
+        let mut args = match Commands::from_arg_matches(&matches).expect("args") {
             Commands::Run(args) => *args,
             other => panic!("expected run, got {other:?}"),
+        };
+        config::apply_run_config(&mut args, cfg, |id| config::was_set(run_matches, id));
+        args
+    }
+
+    fn config_file() -> config::Config {
+        config::Config {
+            models_dir: "/cfg/models".to_string(),
+            temperature: Some(0.3),
+            top_k: Some(5),
+            top_p: Some(0.5),
+            min_p: Some(0.02),
+            repeat_penalty: Some(1.3),
+            max_context: Some(2048),
+            steps: Some(64),
+            seed: Some(7),
+            backend: "cpu".to_string(),
+            ..config::Config::default()
+        }
+    }
+
+    #[test]
+    fn config_values_apply_where_the_flag_was_not_set() {
+        let args = applied(&[], &config_file());
+        assert_eq!(args.models_path.as_deref(), Some("/cfg/models"));
+        assert_eq!(args.max_context, 2048);
+        assert_eq!(args.steps, 64);
+        assert_eq!(args.seed, 7);
+        assert_eq!(args.backend, "cpu");
+    }
+
+    /// Go's `run` writes the config's temperature, top-k, top-p and repeat
+    /// penalty and then `inference.ResolveRequest` overwrites them from the
+    /// model's `generation_config`, so they never reach the sampler. `min_p` is
+    /// applied inline and does. Asserting only the first half would pass on a
+    /// port that dropped `min_p` too.
+    #[test]
+    fn config_sampling_keys_are_inert_except_min_p() {
+        let cfg = config_file();
+        let args = applied(&[], &cfg);
+        assert_eq!(args.temperature, None);
+        assert_eq!(args.top_k, None);
+        assert_eq!(args.top_p, None);
+        assert_eq!(args.repeat_penalty, None);
+
+        let defaults = GenDefaults::default();
+        let sampler = sampler_config(&args, &cfg, &defaults);
+        assert_eq!(sampler.temperature, 0.8, "Go's default, not the config's");
+        assert_eq!(sampler.top_k, 40);
+        assert_eq!(sampler.top_p, 0.95);
+        assert_eq!(sampler.repeat_penalty, 1.1);
+        assert_eq!(sampler.min_p, 0.02, "config min_p is applied");
+        assert_eq!(
+            sampler_config(&args, &config::Config::default(), &defaults).min_p,
+            0.0,
+            "and the port's own default stands when the file has none"
+        );
+    }
+
+    /// `steps`, `seed`, `max_context` and `backend` all carry defaults, so the
+    /// test has to be the argument's source and not `Option::is_some`.
+    #[test]
+    fn an_explicit_flag_beats_the_config_file() {
+        let cfg = config_file();
+        assert_eq!(applied(&["-c", "512"], &cfg).max_context, 512);
+        assert_eq!(applied(&["-n", "5"], &cfg).steps, 5);
+        assert_eq!(applied(&["--seed", "3"], &cfg).seed, 3);
+        assert_eq!(applied(&["--backend", "auto"], &cfg).backend, "auto");
+        assert_eq!(
+            applied(&["--models-path", "/flag/models"], &cfg)
+                .models_path
+                .as_deref(),
+            Some("/flag/models")
+        );
+    }
+
+    /// The aliases a flag answers to all count as set, which is what Go's
+    /// `IsSet("temp")`, `IsSet("temperature")`, ... check.
+    #[test]
+    fn sampling_flags_and_their_aliases_reach_the_sampler() {
+        let cfg = config_file();
+        let defaults = GenDefaults::default();
+        for flag in ["--temp", "--temperature"] {
+            let args = applied(&[flag, "0.9"], &cfg);
+            assert_eq!(
+                sampler_config(&args, &cfg, &defaults).temperature,
+                0.9,
+                "{flag}"
+            );
+        }
+        for flag in ["--top-k", "--top_k"] {
+            let args = applied(&[flag, "9"], &cfg);
+            assert_eq!(sampler_config(&args, &cfg, &defaults).top_k, 9, "{flag}");
+        }
+        for flag in ["--top-p", "--top_p"] {
+            let args = applied(&[flag, "0.8"], &cfg);
+            assert_eq!(sampler_config(&args, &cfg, &defaults).top_p, 0.8, "{flag}");
+        }
+        for flag in ["--repeat-penalty", "--repeat_penalty"] {
+            let args = applied(&[flag, "1.9"], &cfg);
+            assert_eq!(
+                sampler_config(&args, &cfg, &defaults).repeat_penalty,
+                1.9,
+                "{flag}"
+            );
         }
     }
 

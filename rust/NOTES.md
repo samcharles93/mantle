@@ -444,3 +444,79 @@ Two gaps, both deliberate:
   rounding, and `post_ffn_hidden` is not the layer output there because the PLE
   residual and the layer scale follow it. The gate runs on Qwen3-0.6B for exactly
   this reason and says nothing about Gemma 4.
+
+## The config file is written in yaml.v3's scalar style
+
+`config init` and `config show` write `serde_yaml_ng`'s document, then restyle the
+scalars in `config::go_yaml`, because serde and yaml.v3 disagree in two places a
+config file reaches:
+
+- an empty string is `''` for serde and `""` for yaml.v3, which every `config init`
+  hits on `tooldefs_dir` and `system_prompt_template`;
+- an integral float keeps its fraction for serde (`1.0`) and loses it for yaml.v3
+  (`1`), which a hand-edited `temperature: 1` reaches.
+
+A float big enough for exponent notation still spells differently (`1e20` against
+yaml.v3's `1e+20`); the comment on `go_yaml` says so and every config float is a
+small probability or penalty.
+
+Gate, both binaries against a throwaway `XDG_CONFIG_HOME`, stdout and the written
+file diffed: `config path`, `config show` with no file, `config init`, `config show`
+after `init`, `config init` over an existing file, `config show` on a hand-written
+file (comment, unknown key, integral float, quoted `"true"`, `:` in a value), `config
+show` on a malformed file, and no `HOME`/relative `XDG_CONFIG_HOME`: zero
+differences in every case. Exit codes agree too: `init` overwriting is 1, everything
+else 0. `init`'s stderr matches Go's `config:` messages; Go also emits an INFO log
+line on stderr there, which this binary has no logger for yet, and an I/O failure's
+text is Rust's, not Go's (`os error 13` against `permission denied`).
+
+`log_level`, `log_format`, `tooldefs_dir`, `system_prompt_template` and
+`server_address` are written and read by nothing outside `serve`, which is out of
+scope, so they are inert keys the port still prints. `stream_mode` is inert for the
+same reason in `run`: Go's `applyRunConfig` sets it, but this `run` streams
+unconditionally and has no stream-mode flag to apply it to. The four sampling keys
+and `min_p` are the next section.
+
+`run`'s precedence is Go's: a config value applies only where the flag was not set,
+where "set" is `ArgMatches::value_source` being `CommandLine` or `EnvVariable`, the
+same set urfave/cli marks when it fills a flag from its environment. `Option::is_some`
+would be wrong for `steps`, `seed`, `max_context` and `backend`, which all carry
+defaults. `models_dir` therefore resolves flag, then `MANTLE_MODELS_DIR`, then the
+config file, which is Go's order because `applyRunConfig` skips a flag the environment
+already set.
+
+## Four config sampling keys are inert in `run`, and that is Go's behaviour
+
+`temperature`, `top_k`, `top_p` and `repeat_penalty` are written by `config init` and
+read by `run`, and in both binaries they then do nothing. Go's `applyRunConfig`
+assigns them into `temp`/`topK`/`topP`/`repeatPenalty`, but `run` next calls
+`inference.ResolveRequest(baseOpts, genDefaults)` with those four in `baseOpts` only
+when the flag was explicitly set, and reassigns `temp = previewReq.Temperature` and
+friends from the result. So the config's values are overwritten by the model's
+`generation_config` before any sampler sees them. The port preserves that: `run`
+reads the keys and does not apply them. This is a Go defect kept on purpose, not an
+unfinished port; fixing it here would make `--show-config` describe a run that did not
+happen.
+
+`min_p` is the exception and is applied from the config file when `--min-p` is absent.
+Go does that inline in the action, after the `ResolveRequest` that discards the other
+four, and the guard is `IsSet("min-p")`, which is false when the flag is absent.
+
+Evidence, on gemma-3-270m-it.k4, a config file holding `temperature: 0.3`, `top_k: 5`,
+`top_p: 0.4`, `repeat_penalty: 1.7`, `steps: 7`, `seed: 11`, `max_context: 2048`,
+`backend: cpu` and `--show-config`:
+
+```
+kv cache config cache_type_k=f16 cache_type_v=f16 max_context=2048
+sampling config temp=0.8 temp_source=default top_k=64 top_k_source=generation_config
+  top_p=0.95 top_p_source=generation_config repeat_penalty=1.1 repeat_penalty_source=default
+```
+
+`max_context` followed the file (4096 without it) while the four sampling values are
+the ones a run with no config file prints. The Rust tests hold both halves: one
+asserts the four are left unset and the sampler keeps Go's defaults, one asserts the
+config's `min_p` is used and that it falls back to the port's own default.
+
+`min_p`'s default is a separate, older difference: Go's `--min-p` default is 0.05 and
+`SamplerConfig::default()` here is 0.0, so a run with no flag and no config samples
+without a min-p cut-off on the Rust side. Unchanged by this unit and not gated by it.
