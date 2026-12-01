@@ -69,3 +69,11 @@ from an earlier session:
     a per-mechanism table of `max|diff|`, tolerance and wrong-input error; the
     assumptions you corrected, including any of your own earlier claims; the
     trap lines you added; and an explicit list of what you did not run.
+15. **Code says why, never where the work stands.** Comments, errors, logs and
+    test names explain why the code is the way it is, in natural technical
+    English with conventional terms. They never cite plan documents
+    (`*-PLAN.md`, `HANDOFF.md`, `CUTOVER.md`), unit or phase names, migration
+    history or what comes next: those documents change, and the code must stand
+    alone. Cite an ADR only where it records a decision that constrains the
+    code. An error states what is true now: `dtype NVFP4 is not supported by
+    this build`, not "awaits the expert-format route".
