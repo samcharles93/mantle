@@ -398,7 +398,14 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
     let (mut records, quant) =
         write_tensors(&mut td, &st, opts, scheme.as_ref(), readback.as_ref())?;
     for (prefix, path) in &opts.extra_weights {
-        write_extra_tensors(&mut td, prefix, path, opts.align, &mut records)?;
+        // The CLI example is `mtp=mtp.safetensors`, so a relative path is
+        // resolved against the checkpoint directory, not the caller's cwd.
+        let resolved = if path.is_absolute() {
+            path.clone()
+        } else {
+            input.join(path)
+        };
+        write_extra_tensors(&mut td, prefix, &resolved, opts.align, &mut records)?;
     }
     td.end()?;
     if records
@@ -1520,7 +1527,8 @@ mod tests {
             cast: Cast::Keep,
             include_resources: true,
             dequant_experts: false,
-            extra_weights: vec![("mtp".into(), dir.join("extra.safetensors"))],
+            // Relative to `input_dir`, as the CLI example shows.
+            extra_weights: vec![("mtp".into(), PathBuf::from("extra.safetensors"))],
             progress_every: 50,
             resources: Resources::default(),
             audio_tokenizer_dir: None,
