@@ -24,6 +24,9 @@ use std::path::{Path, PathBuf};
 
 use mantle_engine::forward::Model;
 use mantle_engine::loader::{LoadOptions, load_model};
+use mantle_testkit::{
+    argmax_i32 as argmax, max_abs_diff_checked as max_abs_diff, model_dir, read_f32,
+};
 use serde::Deserialize;
 
 const HIDDEN_TOLERANCE: f32 = 1e-3;
@@ -74,55 +77,11 @@ impl Fixture {
     }
 }
 
-fn read_f32(path: &Path) -> Vec<f32> {
-    let bytes = std::fs::read(path).expect("read fixture");
-    let (words, remainder) = bytes.as_chunks::<4>();
-    assert!(
-        remainder.is_empty(),
-        "{}: not whole f32 words",
-        path.display()
-    );
-    words
-        .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
-        .collect()
-}
-
 fn fixture_dir(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures")
         .join("forward")
         .join(name)
-}
-
-fn model_dir() -> PathBuf {
-    PathBuf::from(
-        std::env::var("MANTLE_MCF_DIR").unwrap_or_else(|_| "/work/models/mcf".to_string()),
-    )
-}
-
-fn max_abs_diff(got: &[f32], want: &[f32], what: &str) -> f32 {
-    assert_eq!(got.len(), want.len(), "{what}: length mismatch");
-    let mut worst = 0.0f32;
-    for (a, b) in got.iter().zip(want) {
-        let diff = (a - b).abs();
-        if diff > worst {
-            worst = diff;
-        }
-    }
-    worst
-}
-
-fn argmax(x: &[f32]) -> i32 {
-    let mut best = 0usize;
-    let mut best_v = x[0];
-    for (i, &v) in x.iter().enumerate().skip(1) {
-        if v > best_v {
-            best_v = v;
-            best = i;
-        }
-    }
-    best as i32
 }
 
 /// Load one model and replay the fixture: per-layer hidden states, per-token

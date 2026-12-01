@@ -8,6 +8,7 @@
 //! ```
 
 use mantle_kernels::{bf16, quant};
+use mantle_testkit::{read_f32, read_i8, read_u16};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -59,31 +60,8 @@ fn load_meta(dir: &Path) -> Option<Meta> {
     Some(serde_json::from_slice(&data).expect("parse meta.json"))
 }
 
-fn read_u16(path: &Path) -> Vec<u16> {
-    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let (chunks, _) = bytes.as_chunks::<2>();
-    chunks.iter().map(|c| u16::from_le_bytes(*c)).collect()
-}
-
-fn read_i8(path: &Path) -> Vec<i8> {
-    std::fs::read(path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
-        .into_iter()
-        .map(|b| b as i8)
-        .collect()
-}
-
 fn read_i16(path: &Path) -> Vec<i16> {
     read_u16(path).into_iter().map(|v| v as i16).collect()
-}
-
-fn read_f32(path: &Path) -> Vec<f32> {
-    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let (chunks, _) = bytes.as_chunks::<4>();
-    chunks
-        .iter()
-        .map(|c| f32::from_bits(u32::from_le_bytes(*c)))
-        .collect()
 }
 
 fn assert_bit_equal(name: &str, got: &[f32], want: &[f32]) {

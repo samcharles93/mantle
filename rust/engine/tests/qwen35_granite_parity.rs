@@ -28,8 +28,13 @@ use std::path::{Path, PathBuf};
 
 use mantle_engine::forward::Model;
 use mantle_engine::loader::{LoadOptions, load_model};
-use mantle_engine::runtime::{Layer, LoadedVec, Weight};
+use mantle_engine::runtime::Layer;
+use mantle_testkit::{argmax_i32 as argmax, model_dir, read_f32};
 use serde::Deserialize;
+
+mod common;
+
+use common::{KvMeta, TensorRef, bits32, bits64, cache_kind, f64_bits, vec_ref, weight_ref};
 
 const QWEN35: &[&str] = &["Qwen3.5-0.8B", "Qwen3.5-2B"];
 const QWEN35_QUANT: &[&str] = &["Qwen3.5-2B.k4"];
@@ -45,12 +50,6 @@ fn fixture_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/qwen35-granite")
 }
 
-fn model_dir() -> PathBuf {
-    PathBuf::from(
-        std::env::var("MANTLE_MCF_DIR").unwrap_or_else(|_| "/work/models/mcf".to_string()),
-    )
-}
-
 fn load_instance(name: &str) -> Option<mantle_engine::runtime::Instance> {
     let path = model_dir().join(format!("{name}.mcf"));
     if !path.exists() {
@@ -58,32 +57,6 @@ fn load_instance(name: &str) -> Option<mantle_engine::runtime::Instance> {
         return None;
     }
     Some(load_model(&path, 0, &LoadOptions::default()).expect("load model"))
-}
-
-fn read_f32(path: &Path) -> Vec<f32> {
-    let bytes = std::fs::read(path).expect("read fixture");
-    let (words, remainder) = bytes.as_chunks::<4>();
-    assert!(
-        remainder.is_empty(),
-        "{}: not whole f32 words",
-        path.display()
-    );
-    words
-        .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
-        .collect()
-}
-
-fn argmax(x: &[f32]) -> i32 {
-    let mut best = 0usize;
-    let mut best_v = x[0];
-    for (i, &v) in x.iter().enumerate().skip(1) {
-        if v > best_v {
-            best_v = v;
-            best = i;
-        }
-    }
-    best as i32
 }
 
 // ---------------------------------------------------------------------------
@@ -103,16 +76,6 @@ struct Meta {
     logits_file: String,
     kv_file: String,
     kv: Vec<KvMeta>,
-}
-
-#[derive(Deserialize)]
-struct KvMeta {
-    layer: usize,
-    stride: usize,
-    cache_len: usize,
-    present: bool,
-    offset: i64,
-    float32s: usize,
 }
 
 struct Fixture {
@@ -381,16 +344,6 @@ fn qwen35_granite_prefill_falls_back_and_matches() {
 // Loader manifest
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize, PartialEq)]
-struct TensorRef {
-    field: String,
-    name: String,
-    dtype: String,
-    rows: usize,
-    cols: usize,
-    stride: usize,
-}
-
 #[derive(Deserialize)]
 struct DeltaFixture {
     num_key_heads: usize,
@@ -479,43 +432,6 @@ struct ModelFixture {
 #[derive(Deserialize)]
 struct LoaderFixture {
     models: Vec<ModelFixture>,
-}
-
-fn bits32(value: f32) -> String {
-    format!("0x{:08x}", value.to_bits())
-}
-
-fn bits64(value: f64) -> String {
-    format!("0x{:016x}", value.to_bits())
-}
-
-fn f64_bits(values: &Option<Vec<f64>>) -> Vec<String> {
-    values
-        .as_ref()
-        .map(|values| values.iter().map(|&v| bits64(v)).collect())
-        .unwrap_or_default()
-}
-
-fn weight_ref(field: &str, weight: &Weight) -> TensorRef {
-    TensorRef {
-        field: field.to_string(),
-        name: weight.name().to_string(),
-        dtype: format!("{}", weight.mat().dtype),
-        rows: weight.rows(),
-        cols: weight.cols(),
-        stride: weight.stride(),
-    }
-}
-
-fn vec_ref(field: &str, vector: &LoadedVec) -> TensorRef {
-    TensorRef {
-        field: field.to_string(),
-        name: vector.name.clone(),
-        dtype: format!("{}", vector.dtype),
-        rows: 1,
-        cols: vector.values.len(),
-        stride: vector.values.len(),
-    }
 }
 
 fn layer_tensors(layer: &Layer) -> Vec<TensorRef> {
@@ -951,15 +867,6 @@ fn compare_loader(name: &str) {
         "{name}: reference count"
     );
     println!("{name} loader: {references} tensor references match");
-}
-
-fn cache_kind(dtype: mantle_engine::kv::KvDtype) -> String {
-    match dtype {
-        mantle_engine::kv::KvDtype::F32 => "f32",
-        mantle_engine::kv::KvDtype::F16 => "f16",
-        mantle_engine::kv::KvDtype::Q8 => "q8",
-    }
-    .to_string()
 }
 
 #[test]

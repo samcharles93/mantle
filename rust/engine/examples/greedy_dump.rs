@@ -17,6 +17,7 @@ use std::io::Write;
 use mantle_engine::forward::Model as ForwardModel;
 use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::{LoadOptions, load_model};
+use mantle_testkit::argmax_i32 as argmax;
 
 const PROMPT: [i32; 8] = [1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000];
 const STEPS: usize = 16;
@@ -94,16 +95,6 @@ fn dump(model_path: &str, out_path: &str, prompt: &[i32]) {
         rows[0].len(),
         &ids[prompt.len()..]
     );
-}
-
-fn argmax(v: &[f32]) -> i32 {
-    let mut best = 0usize;
-    for (i, &x) in v.iter().enumerate() {
-        if x > v[best] {
-            best = i;
-        }
-    }
-    best as i32
 }
 
 struct Dump {

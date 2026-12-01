@@ -21,6 +21,7 @@ mantle-gemm = { path = "../gemm" }
 mcf = { path = "../mcf" }
 
 [dev-dependencies]
+mantle-testkit = { path = "../testkit" }
 mantle-decoding = { path = "../decoding" }
 
 # Standalone crate. The parent `rust/` manifest is a workspace whose member list

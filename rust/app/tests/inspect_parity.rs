@@ -9,6 +9,7 @@
 // Run with `--features full-parity`.
 #![cfg(feature = "full-parity")]
 
+use mantle_testkit::{go_bin, model_dir};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -36,18 +37,6 @@ const BOOL_FLAGS: [&str; 15] = [
     "--modelinfo",
     "--tensor-data",
 ];
-
-fn go_bin() -> PathBuf {
-    std::env::var_os("MANTLE_GO_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/work/apps/mantle-go/bin/mantle"))
-}
-
-fn model_dir() -> PathBuf {
-    std::env::var_os("MANTLE_MCF_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/work/models/mcf"))
-}
 
 fn run(bin: &std::path::Path, args: &[String]) -> Output {
     Command::new(bin)

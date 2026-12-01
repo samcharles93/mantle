@@ -9,6 +9,7 @@ license.workspace = true
 rayon = "1"
 
 [dev-dependencies]
+mantle-testkit = { path = "../testkit" }
 mcf = { path = "../mcf" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

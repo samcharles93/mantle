@@ -170,6 +170,7 @@ dependencies = [
  "mantle-cuda",
  "mantle-decoding",
  "mantle-engine",
+ "mantle-testkit",
  "mantle-tokenizer",
  "mcf",
  "serde_json",
@@ -181,6 +182,7 @@ name = "mantle-attn"
 version = "0.1.0"
 dependencies = [
  "mantle-ops",
+ "mantle-testkit",
  "serde",
  "serde_json",
 ]
@@ -213,6 +215,7 @@ dependencies = [
  "mantle-kernels",
  "mantle-model",
  "mantle-ops",
+ "mantle-testkit",
  "mcf",
  "memmap2",
  "rayon",
@@ -225,6 +228,7 @@ name = "mantle-gemm"
 version = "0.1.0"
 dependencies = [
  "mantle-kernels",
+ "mantle-testkit",
  "mcf",
  "rayon",
  "serde",
@@ -244,6 +248,7 @@ dependencies = [
 name = "mantle-kernels"
 version = "0.1.0"
 dependencies = [
+ "mantle-testkit",
  "mcf",
  "rayon",
  "serde",
@@ -254,6 +259,7 @@ dependencies = [
 name = "mantle-model"
 version = "0.1.0"
 dependencies = [
+ "mantle-testkit",
  "serde",
  "serde_json",
 ]
@@ -262,14 +268,20 @@ dependencies = [
 name = "mantle-ops"
 version = "0.1.0"
 dependencies = [
+ "mantle-testkit",
  "serde",
  "serde_json",
 ]
 
 [[package]]
+name = "mantle-testkit"
+version = "0.1.0"
+
+[[package]]
 name = "mantle-tokenizer"
 version = "0.1.0"
 dependencies = [
+ "mantle-testkit",
  "mcf",
  "regex",
  "serde",
@@ -280,6 +292,7 @@ dependencies = [
 name = "mcf"
 version = "0.1.0"
 dependencies = [
+ "mantle-testkit",
  "memmap2",
  "rayon",
  "serde",
@@ -438,6 +451,7 @@ dependencies = [
 name = "tplparser"
 version = "0.1.0"
 dependencies = [
+ "mantle-testkit",
  "serde",
  "serde_json",
 ]

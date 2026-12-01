@@ -5,6 +5,7 @@
 //! Go tool dumped in `fixtures/bench_inputs`, so the data is identical. The Go
 //! baseline is `fixtures/bench.txt`, written by the same tool run.
 
+use mantle_testkit::{read_f32, read_i8, read_i32, read_u16};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -93,37 +94,6 @@ impl<'a> Builder<'a> {
         let ns = best_of(self.cuda, inner, launch);
         self.rows.push(Row { op, case, ns });
     }
-}
-
-fn read_f32(path: &Path) -> Vec<f32> {
-    read_bytes(path)
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| f32::from_bits(u32::from_le_bytes(*chunk)))
-        .collect()
-}
-
-fn read_u16(path: &Path) -> Vec<u16> {
-    read_bytes(path)
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|chunk| u16::from_le_bytes(*chunk))
-        .collect()
-}
-
-fn read_i8(path: &Path) -> Vec<i8> {
-    read_bytes(path).iter().map(|byte| *byte as i8).collect()
-}
-
-fn read_i32(path: &Path) -> Vec<i32> {
-    read_bytes(path)
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| i32::from_le_bytes(*chunk))
-        .collect()
 }
 
 fn read_bytes(path: &Path) -> Vec<u8> {

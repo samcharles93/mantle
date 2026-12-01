@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use mantle_cuda::{Cuda, DeviceModel, DeviceOptions};
 use mantle_decoding::sampler::{Sampler, SamplerConfig};
 use mantle_engine::generate::{Decoder, Generator, Model};
+use mantle_testkit::argmax_i32 as argmax;
 
 struct NoText;
 
@@ -47,15 +48,6 @@ fn through_generator(model: DeviceModel) -> Vec<Vec<i32>> {
             tokens[prompt.len()..].to_vec()
         })
         .collect()
-}
-
-fn argmax(x: &[f32]) -> i32 {
-    x.iter()
-        .enumerate()
-        .fold((0, f32::NEG_INFINITY), |best, (i, &v)| {
-            if v > best.1 { (i, v) } else { best }
-        })
-        .0 as i32
 }
 
 /// One prompt on a fresh model, driven by hand.

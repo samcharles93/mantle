@@ -12,6 +12,7 @@ use std::ffi::OsStr;
 use std::process::Command;
 
 use mantle_engine::loader::{LoadOptions, load_model};
+use mantle_testkit::model_dir;
 
 const PROBE_ENV: &str = "MANTLE_MEM_PROBE_MODEL";
 
@@ -30,12 +31,6 @@ const CASES: [(&str, f64); 2] = [
     ("Qwen3-0.6B.mcf", MAX_ANON_FRACTION_BF16),
     ("Qwen3-0.6B.k4.mcf", MAX_ANON_FRACTION_K4),
 ];
-
-fn model_dir() -> std::path::PathBuf {
-    std::path::PathBuf::from(
-        std::env::var("MANTLE_MCF_DIR").unwrap_or_else(|_| "/work/models/mcf".to_string()),
-    )
-}
 
 fn rss_anon_bytes() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");

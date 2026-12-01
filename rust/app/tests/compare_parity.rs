@@ -12,20 +12,9 @@
 // Loads two models per side: `--features full-parity`.
 #![cfg(feature = "full-parity")]
 
+use mantle_testkit::{go_bin, model_dir};
 use std::path::PathBuf;
 use std::process::Command;
-
-fn go_bin() -> PathBuf {
-    std::env::var_os("MANTLE_GO_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/work/apps/mantle-go/bin/mantle"))
-}
-
-fn model_dir() -> PathBuf {
-    std::env::var_os("MANTLE_MCF_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/work/models/mcf"))
-}
 
 const TEXT: &str =
     "The quick brown fox jumps over the lazy dog. Mantle executes models from containers.\n";

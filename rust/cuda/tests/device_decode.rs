@@ -15,12 +15,11 @@
 // Run with `--features full-parity`.
 #![cfg(feature = "full-parity")]
 
-use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use mantle_cuda::{Cuda, DeviceError, DeviceModel, DeviceOptions, Int8Decode};
+use mantle_testkit::{argmax, max_abs_diff, read_f32, read_i32, read_meta};
 
 const MODEL_PATH: &str = "/work/models/mcf/Qwen3-0.6B.mcf";
 /// A hidden-state divergence above this is a bug, per the milestone gate.
@@ -48,56 +47,6 @@ fn device_or_skip() -> Option<Cuda> {
         }
         Err(error) => panic!("CUDA device exists but initialization failed: {error}"),
     }
-}
-
-fn read_f32(path: &Path) -> Vec<f32> {
-    let bytes = fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
-        .collect()
-}
-
-fn read_i32(path: &Path) -> Vec<i32> {
-    let bytes = fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| i32::from_le_bytes(*chunk))
-        .collect()
-}
-
-fn read_meta(path: &Path) -> HashMap<String, String> {
-    let text =
-        fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    let mut meta = HashMap::new();
-    for line in text.lines() {
-        if let Some((key, value)) = line.split_once('=') {
-            meta.insert(key.to_string(), value.to_string());
-        }
-    }
-    meta
-}
-
-fn argmax(values: &[f32]) -> usize {
-    let mut best = 0;
-    for index in 1..values.len() {
-        if values[index] > values[best] {
-            best = index;
-        }
-    }
-    best
-}
-
-fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len(), "compared vectors differ in length");
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0f32, f32::max)
 }
 
 #[test]

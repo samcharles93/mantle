@@ -25,3 +25,6 @@ mantle-engine = { path = "../engine" }
 mantle-cuda = { path = "../cuda", optional = true }
 mantle-tokenizer = { path = "../tokenizer" }
 tplparser = { path = "../tplparser" }
+
+[dev-dependencies]
+mantle-testkit = { path = "../testkit" }

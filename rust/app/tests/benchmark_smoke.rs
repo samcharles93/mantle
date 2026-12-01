@@ -2,14 +2,8 @@
 //! and one measured run, then the table and its average. Skips, with a named
 //! reason, when the model is absent.
 
-use std::path::PathBuf;
+use mantle_testkit::model_dir;
 use std::process::Command;
-
-fn model_dir() -> PathBuf {
-    std::env::var_os("MANTLE_MCF_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/work/models/mcf"))
-}
 
 #[test]
 fn benchmark_reports_one_run() {

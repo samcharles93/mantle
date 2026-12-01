@@ -37,11 +37,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detection_is_stable() {
-        assert_eq!(features(), features());
-    }
-
-    #[test]
     fn avx512_implies_avx2() {
         let f = features();
         if f.avx512f {

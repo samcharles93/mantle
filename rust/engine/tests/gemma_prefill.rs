@@ -9,31 +9,15 @@
 // Model-loading parity: run with `--features full-parity`.
 #![cfg(feature = "full-parity")]
 
-use std::path::PathBuf;
-
 use mantle_engine::forward::Model;
 use mantle_engine::loader::{LoadOptions, load_model};
+use mantle_testkit::{argmax, model_dir};
 
 /// `max |logit delta| / max |logit|` between batched and per-token prefill.
 /// Measured 2026-11-30: k4 is bit-exact at every length; bf16 peaks at
 /// 4.27e-5 (functiongemma-270m-it, 700 tokens), all from the BF16 GEMM above
 /// 16 rows. 1e-3 leaves headroom without hiding a real defect.
 const MAX_REL_LOGIT_DELTA: f32 = 1e-3;
-
-fn model_dir() -> PathBuf {
-    std::env::var("MANTLE_MCF_DIR")
-        .unwrap_or_else(|_| "/work/models/mcf".into())
-        .into()
-}
-
-fn argmax(x: &[f32]) -> usize {
-    x.iter()
-        .enumerate()
-        .fold((0, f32::NEG_INFINITY), |best, (i, &v)| {
-            if v > best.1 { (i, v) } else { best }
-        })
-        .0
-}
 
 fn prompt(length: usize) -> Vec<i32> {
     // Deterministic ids inside every Gemma 3 vocabulary, skipping the

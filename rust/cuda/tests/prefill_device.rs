@@ -31,6 +31,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use mantle_cuda::{Cuda, DeviceError, DeviceModel, DeviceOptions, Int8Decode};
+use mantle_testkit::{argmax, max_abs_diff, read_f32, read_i32, read_meta};
 
 const MODEL_DIR: &str = "/work/models/mcf";
 const GREEDY: usize = 16;
@@ -57,35 +58,6 @@ fn device_or_skip() -> Option<Cuda> {
     }
 }
 
-fn read_f32(path: &Path) -> Vec<f32> {
-    let bytes = fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
-        .collect()
-}
-
-fn read_i32(path: &Path) -> Vec<i32> {
-    let bytes = fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| i32::from_le_bytes(*chunk))
-        .collect()
-}
-
-fn read_meta(path: &Path) -> HashMap<String, String> {
-    let text =
-        fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    text.lines()
-        .filter_map(|line| line.split_once('='))
-        .map(|(key, value)| (key.to_string(), value.to_string()))
-        .collect()
-}
-
 fn parse_list<T: std::str::FromStr>(text: &str) -> Vec<T>
 where
     T::Err: std::fmt::Debug,
@@ -94,16 +66,6 @@ where
         .filter(|part| !part.is_empty())
         .map(|part| part.parse().expect("list element"))
         .collect()
-}
-
-fn argmax(values: &[f32]) -> usize {
-    let mut best = 0;
-    for index in 1..values.len() {
-        if values[index] > values[best] {
-            best = index;
-        }
-    }
-    best
 }
 
 fn bit_mismatches(a: &[f32], b: &[f32]) -> (usize, Option<usize>) {
@@ -117,13 +79,6 @@ fn bit_mismatches(a: &[f32], b: &[f32]) -> (usize, Option<usize>) {
         }
     }
     (count, first)
-}
-
-fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0f32, f32::max)
 }
 
 /// The containers do not fit together on a 4 GB card.

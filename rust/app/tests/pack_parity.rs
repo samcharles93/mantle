@@ -14,14 +14,9 @@
 // Runs two packers over ~1 GB of checkpoints: `--features full-parity`.
 #![cfg(feature = "full-parity")]
 
+use mantle_testkit::go_bin;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-fn go_bin() -> PathBuf {
-    std::env::var_os("MANTLE_GO_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/work/apps/mantle-go/bin/mantle"))
-}
 
 fn hf_dir() -> PathBuf {
     std::env::var_os("MANTLE_HF_DIR")

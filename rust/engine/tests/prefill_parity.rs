@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 
 use mantle_engine::forward::{ForwardConfig, Model};
 use mantle_engine::loader::{LoadOptions, load_model};
+use mantle_testkit::{argmax_i32 as argmax, max_abs_diff, model_dir, read_f32};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -75,20 +76,6 @@ impl Fixture {
     }
 }
 
-fn read_f32(path: &Path) -> Vec<f32> {
-    let bytes = std::fs::read(path).expect("read fixture");
-    let (words, remainder) = bytes.as_chunks::<4>();
-    assert!(
-        remainder.is_empty(),
-        "{}: not whole f32 words",
-        path.display()
-    );
-    words
-        .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
-        .collect()
-}
-
 /// Corpus metadata for the prefill fixtures, or a printed reason when the
 /// generated set is absent.
 fn load_root() -> Option<Root> {
@@ -110,37 +97,11 @@ fn fixture_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/prefill")
 }
 
-fn model_dir() -> PathBuf {
-    PathBuf::from(
-        std::env::var("MANTLE_MCF_DIR").unwrap_or_else(|_| "/work/models/mcf".to_string()),
-    )
-}
-
-fn argmax(x: &[f32]) -> i32 {
-    let mut best = 0usize;
-    let mut best_v = x[0];
-    for (i, &v) in x.iter().enumerate().skip(1) {
-        if v > best_v {
-            best_v = v;
-            best = i;
-        }
-    }
-    best as i32
-}
-
 fn assert_bits(got: &[f32], want: &[f32], what: &str) {
     assert_eq!(got.len(), want.len(), "{what}: length mismatch");
     for (i, (a, b)) in got.iter().zip(want).enumerate() {
         assert_eq!(a.to_bits(), b.to_bits(), "{what}[{i}]: {a} != {b}");
     }
-}
-
-fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len(), "max_abs_diff length mismatch");
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0f32, f32::max)
 }
 
 /// The K/V rows at both captured positions, in the fixture's layer order.

@@ -48,10 +48,10 @@ a pass.
 
 | Tier | Command | Contents |
 | --- | --- | --- |
-| default | `cargo test` | unit, kernel and format tests, one end-to-end model (Qwen3-0.6B.k4) and the weight-residency check. 451 tests, 28 s wall measured in a debug build. |
-| parity | `cargo test --features full-parity` | every model-loading parity test: engine `forward`, `lfm`, `gemma`, `qwen35_granite`, `falcon`, `dspark`, `prefill`, plus `inspect_parity`. 491 tests, 11 min wall measured in release; `inspect_parity` alone is 6 min of it. |
+| default | `cargo test` | unit, kernel and format tests, one end-to-end model (Qwen3-0.6B.k4) and the weight-residency check. 506 tests, 28 s wall measured in a debug build. |
+| parity | `cargo test --features full-parity` | every model-loading parity test: engine `forward`, `lfm`, `gemma`, `qwen35_granite`, `falcon`, `dspark`, `prefill`, plus `inspect_parity`. 552 tests, 11 min wall measured in release; `inspect_parity` alone is 6 min of it. |
 | cuda default | `cargo test --manifest-path cuda/Cargo.toml` | the 58 kernel fixture tests, under a second. Needs `nvcc` and `LIBRARY_PATH=/usr/local/cuda-13.2/lib64` here. |
-| cuda parity | `cargo test --manifest-path cuda/Cargo.toml --features full-parity` | the kernel fixtures plus 13 device tests (device decode, LFM3 device, prefill device, int8 fast). 26 s measured, and it needs the model corpus and a GPU. |
+| cuda parity | `cargo test --manifest-path cuda/Cargo.toml --features full-parity` | the kernel fixtures plus 14 device tests (device decode, LFM3 device, prefill device, int8 fast). 26 s measured, and it needs the model corpus and a GPU. |
 
 `rust/cuda` is excluded from the workspace, so its tier is a second manifest
 rather than a second feature.

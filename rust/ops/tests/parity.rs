@@ -8,6 +8,7 @@
 //! ```
 
 use mantle_ops as ops;
+use mantle_testkit::{read_f32, read_f64};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -73,24 +74,6 @@ fn load_meta(dir: &Path) -> Option<Meta> {
         return None;
     };
     Some(serde_json::from_slice(&data).expect("parse meta.json"))
-}
-
-fn read_f32(path: &Path) -> Vec<f32> {
-    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let (chunks, _) = bytes.as_chunks::<4>();
-    chunks
-        .iter()
-        .map(|c| f32::from_bits(u32::from_le_bytes(*c)))
-        .collect()
-}
-
-fn read_f64(path: &Path) -> Vec<f64> {
-    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let (chunks, _) = bytes.as_chunks::<8>();
-    chunks
-        .iter()
-        .map(|c| f64::from_bits(u64::from_le_bytes(*c)))
-        .collect()
 }
 
 fn f32_of(bits: u32) -> f32 {

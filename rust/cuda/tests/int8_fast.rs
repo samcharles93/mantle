@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use mantle_cuda::{Cuda, DeviceModel, DeviceOptions, Int8Decode};
+use mantle_testkit::argmax;
 
 /// Prompt shared with the `lfm3_device` fixture ("Explain why the sky is blue.").
 const PROMPT: [u32; 7] = [89509, 3420, 278, 11622, 355, 6542, 22];
@@ -28,16 +29,6 @@ struct Run {
     tokens: Vec<u32>,
     logits: Vec<Vec<f32>>,
     tps: f64,
-}
-
-fn argmax(values: &[f32]) -> u32 {
-    let mut best = 0;
-    for (i, &v) in values.iter().enumerate() {
-        if v > values[best] {
-            best = i;
-        }
-    }
-    best as u32
 }
 
 fn run(cuda: Cuda, path: &PathBuf, kernel: Int8Decode) -> Run {
@@ -62,7 +53,7 @@ fn run(cuda: Cuda, path: &PathBuf, kernel: Int8Decode) -> Run {
     let mut logits = Vec::with_capacity(STEPS);
     let started = Instant::now();
     for _ in 0..STEPS {
-        let next = argmax(&current);
+        let next = argmax(&current) as u32;
         tokens.push(next);
         logits.push(std::mem::take(&mut current));
         current = model.forward_token(next).expect("decode forward");

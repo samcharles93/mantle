@@ -12,6 +12,7 @@
 //!
 //! Without fixtures or a CUDA device the tests print why they skipped.
 
+use mantle_testkit::{read_bytes, read_f32, read_i8, read_i32, read_meta, read_u16};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -115,50 +116,6 @@ fn cases_or_skip(op: &str) -> Option<Vec<Case>> {
         return None;
     }
     Some(cases)
-}
-
-fn read_meta(path: &Path) -> HashMap<String, String> {
-    let text = fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
-    text.lines()
-        .filter_map(|line| line.split_once('='))
-        .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
-        .collect()
-}
-
-fn read_bytes(path: &Path) -> Vec<u8> {
-    fs::read(path).unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()))
-}
-
-fn read_f32(path: &Path) -> Vec<f32> {
-    read_bytes(path)
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| f32::from_bits(u32::from_le_bytes(*chunk)))
-        .collect()
-}
-
-fn read_u16(path: &Path) -> Vec<u16> {
-    read_bytes(path)
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|chunk| u16::from_le_bytes(*chunk))
-        .collect()
-}
-
-fn read_i32(path: &Path) -> Vec<i32> {
-    read_bytes(path)
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| i32::from_le_bytes(*chunk))
-        .collect()
-}
-
-fn read_i8(path: &Path) -> Vec<i8> {
-    read_bytes(path).iter().map(|byte| *byte as i8).collect()
 }
 
 fn assert_bit_equal_bits(case: &str, got: &[u32], want: &[u32]) {

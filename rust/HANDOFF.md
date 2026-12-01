@@ -109,6 +109,18 @@ Model-loading parity is the `full-parity` feature, not `#[ignore]`, and a missin
 fixture or model prints why it skipped (`cargo test -- --nocapture` to see it on a
 passing run).
 
+Shared test helpers live in [testkit/src/lib.rs](testkit/src/lib.rs), because
+Cargo compiles each `tests/*.rs` into its own crate and a helper cannot be shared
+by `mod` alone. Use it rather than retyping `read_f32`, `argmax`, `model_dir` or
+the meta-fixture reader. Helpers only the engine parity suites need are in
+[engine/tests/common/mod.rs](engine/tests/common/mod.rs).
+
+Where a call site needed a different shape, the shared helper is imported under
+the old name (`argmax_i32 as argmax`, `max_abs_diff_checked as max_abs_diff`), so
+no call site changed. The shared readers assert a whole-element file length: the
+engine parity suites checked that before the helpers merged and it is the case
+that catches a truncated or half-regenerated fixture.
+
 The default tier pins the forward pass against the last committed Rust run, not
 against Go: `rust/testdata/greedy_qwen3-0.6b-k4.json` holds the greedy tokens and
 one logits hash per row. Regenerate it only when the arithmetic changed on

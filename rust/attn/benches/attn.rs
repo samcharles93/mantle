@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use mantle_attn::prefill::{MAX_TILE_ROWS, run_attn_prefill, tile_out_len, tile_scores_len};
 use mantle_attn::{AttnContext, run_attn_heads};
+use mantle_testkit::{read_f32, read_i8, read_u16};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -62,29 +63,6 @@ struct Case {
 
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures")
-}
-
-fn read_u16(path: &Path) -> Vec<u16> {
-    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let (chunks, _) = bytes.as_chunks::<2>();
-    chunks.iter().map(|c| u16::from_le_bytes(*c)).collect()
-}
-
-fn read_i8(path: &Path) -> Vec<i8> {
-    std::fs::read(path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
-        .into_iter()
-        .map(|b| b as i8)
-        .collect()
-}
-
-fn read_f32(path: &Path) -> Vec<f32> {
-    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let (chunks, _) = bytes.as_chunks::<4>();
-    chunks
-        .iter()
-        .map(|c| f32::from_bits(u32::from_le_bytes(*c)))
-        .collect()
 }
 
 fn time_best(n: usize, mut f: impl FnMut()) -> u64 {

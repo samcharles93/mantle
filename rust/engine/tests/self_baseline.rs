@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use mantle_engine::forward::Model;
 use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::{LoadOptions, load_model};
+use mantle_testkit::{argmax_i32 as argmax, model_dir};
 use serde::{Deserialize, Serialize};
 
 /// The smallest model in the corpus: `k4`, so the quantized decode path is in
@@ -42,24 +43,8 @@ struct Baseline {
     logits_fnv64: Vec<String>,
 }
 
-fn model_dir() -> PathBuf {
-    PathBuf::from(
-        std::env::var("MANTLE_MCF_DIR").unwrap_or_else(|_| "/work/models/mcf".to_string()),
-    )
-}
-
 fn baseline_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(BASELINE)
-}
-
-fn argmax(values: &[f32]) -> i32 {
-    let mut best = 0;
-    for (i, &v) in values.iter().enumerate() {
-        if v > values[best] {
-            best = i;
-        }
-    }
-    best as i32
 }
 
 /// FNV-1a over the little-endian bytes of every logit's bits. Order-sensitive

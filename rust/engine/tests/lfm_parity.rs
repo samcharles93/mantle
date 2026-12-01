@@ -27,6 +27,9 @@ use std::path::{Path, PathBuf};
 use mantle_engine::forward::Model;
 use mantle_engine::loader::{LoadOptions, load_model};
 use mantle_engine::runtime::{Instance, Layer};
+use mantle_testkit::{
+    argmax_i32 as argmax, max_abs_diff_checked as max_abs_diff, model_dir, read_f32,
+};
 use serde::Deserialize;
 
 /// A hidden-tap difference above this is a bug, per the port's parity gate.
@@ -117,31 +120,11 @@ impl Fixture {
     }
 }
 
-fn read_f32(path: &Path) -> Vec<f32> {
-    let bytes = std::fs::read(path).expect("read fixture");
-    let (words, remainder) = bytes.as_chunks::<4>();
-    assert!(
-        remainder.is_empty(),
-        "{}: not whole f32 words",
-        path.display()
-    );
-    words
-        .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
-        .collect()
-}
-
 fn fixture_dir(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures")
         .join("lfm")
         .join(name)
-}
-
-fn model_dir() -> PathBuf {
-    PathBuf::from(
-        std::env::var("MANTLE_MCF_DIR").unwrap_or_else(|_| "/work/models/mcf".to_string()),
-    )
 }
 
 fn load_instance(name: &str) -> Option<Instance> {
@@ -161,18 +144,6 @@ fn load_instance(name: &str) -> Option<Instance> {
         return None;
     }
     Some(load_model(&path, 0, &LoadOptions::default()).expect("load model"))
-}
-
-fn argmax(x: &[f32]) -> i32 {
-    let mut best = 0usize;
-    let mut best_v = x[0];
-    for (i, &v) in x.iter().enumerate().skip(1) {
-        if v > best_v {
-            best_v = v;
-            best = i;
-        }
-    }
-    best as i32
 }
 
 fn run_forward(name: &str, require_exact: bool) {
@@ -271,18 +242,6 @@ fn run_forward(name: &str, require_exact: bool) {
         "{name}: logits difference {logits_diff:.3e} exceeds {LOGIT_TOLERANCE:.0e}"
     );
     assert!(greedy_match, "{name}: greedy continuation differs");
-}
-
-fn max_abs_diff(got: &[f32], want: &[f32], what: &str) -> f32 {
-    assert_eq!(got.len(), want.len(), "{what}: length mismatch");
-    let mut worst = 0.0f32;
-    for (a, b) in got.iter().zip(want) {
-        let diff = (a - b).abs();
-        if diff > worst {
-            worst = diff;
-        }
-    }
-    worst
 }
 
 // ---------------------------------------------------------------------------
