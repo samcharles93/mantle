@@ -23,12 +23,12 @@ use std::fmt;
 use mantle_audio::FeatureExtractorConfig;
 use mantle_model::{HFConfig, ProcessorConfig};
 use mantle_ops::activations::{exact_silu, gelu_exact};
-use mantle_ops::conv::{Conv2dGeometry, conv2d_s2_p1_k3};
+use mantle_ops::conv::{Conv2dGeometry, conv2d_3x3};
 use mantle_ops::norm::{layer_norm, rms_norm};
 use mantle_ops::rope::apply_rope;
 use mantle_ops::softmax::softmax;
 
-use crate::forward::{MatvecScratch, matvec};
+use crate::forward::{MatvecScratch, ShortConvScratch, linear, short_conv_token};
 use crate::loader::{
     LoadError, LoadOptions, expect_len, expect_shaped, invalid, load_conv_kernel, load_mat,
     load_vec, to_usize,
@@ -57,6 +57,14 @@ impl fmt::Display for AudioError {
 }
 
 impl std::error::Error for AudioError {}
+
+/// Failures out of the engine's shared kernels keep the tower's error type, so
+/// the tower's own call sites stay plain `?`.
+impl From<crate::forward::ForwardError> for AudioError {
+    fn from(err: crate::forward::ForwardError) -> Self {
+        Self::Shape(err.to_string())
+    }
+}
 
 /// The audio tower's shape, resolved from the HF config and the processor's
 /// feature extractor block.
@@ -266,17 +274,6 @@ fn silu_in_place(x: &mut [f32]) {
     for value in x.iter_mut() {
         *value = exact_silu(*value);
     }
-}
-
-/// One matvec through the engine's shared kernel.
-fn linear(
-    dst: &mut [f32],
-    weight: &Weight,
-    x: &[f32],
-    scratch: &mut MatvecScratch,
-) -> Result<(), AudioError> {
-    matvec(dst, weight, x, &mut scratch.q16, &mut scratch.scales)
-        .map_err(|err| AudioError::Shape(format!("{}: {err}", weight.name())))
 }
 
 /// A 3x3 convolution's taps and bias, read out as f32.
@@ -783,10 +780,11 @@ impl AudioTower {
             width,
             out_channels: channels,
             groups,
+            stride: 2,
         };
         let (out_height, out_width) = (geometry.out_height(), geometry.out_width());
         let mut dst = vec![0.0f32; channels * out_height * out_width];
-        conv2d_s2_p1_k3(&mut dst, src, &taps.weight, &taps.bias, geometry)
+        conv2d_3x3(&mut dst, src, &taps.weight, &taps.bias, geometry)
             .map_err(|err| AudioError::Shape(format!("audio: {err}")))?;
         Ok((dst, out_height, out_width))
     }
@@ -1002,9 +1000,12 @@ impl AudioTower {
         Ok(())
     }
 
-    /// One LFM2 short-conv block: pre-norm, `in_proj` into three chunks, a
-    /// gated causal depthwise convolution, a multiply by the third chunk and the
-    /// output projection, added to the residual stream.
+    /// One LFM2 short-conv block: pre-norm, then one shared short-conv step per
+    /// token, added to the residual stream.
+    ///
+    /// The clip has no state of its own: the step's recurrent buffer starts
+    /// zeroed and every token advances it, which is the same arithmetic as
+    /// holding the whole clip's gated inputs.
     fn short_conv(
         &self,
         block: &ShortConvBlock,
@@ -1016,10 +1017,11 @@ impl AudioTower {
     ) -> Result<(), AudioError> {
         let cfg = &self.cfg;
         let hidden = cfg.hidden_size;
-        let kernel_len = cfg.conv_kernel_size;
-        let pad = kernel_len - 1;
-
-        let mut projected = vec![0.0f32; tokens * 3 * hidden];
+        let mut state = vec![0.0f32; (cfg.conv_kernel_size - 1) * hidden];
+        let mut proj = vec![0.0f32; 3 * hidden];
+        let mut gated = vec![0.0f32; hidden];
+        let mut conv = vec![0.0f32; hidden];
+        let mut residual = vec![0.0f32; hidden];
         for t in 0..tokens {
             rms_norm(
                 normed,
@@ -1027,46 +1029,20 @@ impl AudioTower {
                 &operator_norm.values,
                 cfg.norm_eps,
             );
-            linear(
-                &mut projected[t * 3 * hidden..(t + 1) * 3 * hidden],
-                &block.in_proj,
-                normed,
-                scratch,
-            )?;
-        }
-        // Chunk 0 gates chunk 2; chunk 1 multiplies the convolution's output.
-        let mut gated = vec![0.0f32; tokens * hidden];
-        for t in 0..tokens {
-            let base = t * 3 * hidden;
-            for channel in 0..hidden {
-                gated[t * hidden + channel] =
-                    projected[base + channel] * projected[base + 2 * hidden + channel];
-            }
-        }
-        let mut convolved = vec![0.0f32; tokens * hidden];
-        for t in 0..tokens {
-            let gate_base = t * 3 * hidden + hidden;
-            for channel in 0..hidden {
-                let taps = block.kernel.row(channel);
-                let mut acc = 0.0f32;
-                for (index, tap) in taps.iter().enumerate() {
-                    let source = t + index;
-                    if source < pad {
-                        continue;
-                    }
-                    acc += tap * gated[(source - pad) * hidden + channel];
-                }
-                convolved[t * hidden + channel] = acc * projected[gate_base + channel];
-            }
-        }
-
-        let mut residual = vec![0.0f32; hidden];
-        for t in 0..tokens {
-            linear(
+            short_conv_token(
                 &mut residual,
+                normed,
+                &block.in_proj,
                 &block.out_proj,
-                &convolved[t * hidden..(t + 1) * hidden],
-                scratch,
+                &block.kernel,
+                &mut state,
+                ShortConvScratch {
+                    proj: &mut proj,
+                    gated: &mut gated,
+                    conv: &mut conv,
+                    quant_q16: &mut scratch.q16,
+                    quant_scales: &mut scratch.scales,
+                },
             )?;
             for d in 0..hidden {
                 h[t * hidden + d] += residual[d];

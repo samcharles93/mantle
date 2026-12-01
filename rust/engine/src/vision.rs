@@ -22,11 +22,12 @@ use std::fmt;
 
 use mantle_model::{HFConfig, ProcessorConfig};
 use mantle_ops::activations::{exact_silu, gelu_exact};
+use mantle_ops::conv::{Conv2dGeometry, conv2d_3x3};
 use mantle_ops::norm::{layer_norm, rms_norm};
 use mantle_ops::softmax::softmax;
 use mantle_ops::vision::PreprocessConfig;
 
-use crate::forward::{MatvecScratch, matvec};
+use crate::forward::{MatvecScratch, linear};
 use crate::loader::{
     LoadError, LoadOptions, expect_len, expect_shaped, invalid, load_mat, load_vec, to_usize,
 };
@@ -56,6 +57,14 @@ impl fmt::Display for VisionError {
 }
 
 impl std::error::Error for VisionError {}
+
+/// Failures out of the engine's shared kernels keep the tower's error type, so
+/// the tower's own call sites stay plain `?`.
+impl From<crate::forward::ForwardError> for VisionError {
+    fn from(err: crate::forward::ForwardError) -> Self {
+        Self::Shape(err.to_string())
+    }
+}
 
 /// The vision tower's shape, resolved from the HF config and the processor's
 /// image and video blocks.
@@ -273,17 +282,6 @@ pub fn vision_config_from_hf_config(
         projector_bias: cfg.projector_bias,
         text_hidden_size: to_usize(cfg.hidden_size, "text hidden_size")?,
     }))
-}
-
-/// One matvec through the engine's shared kernel.
-fn linear(
-    dst: &mut [f32],
-    weight: &Weight,
-    x: &[f32],
-    scratch: &mut MatvecScratch,
-) -> Result<(), VisionError> {
-    matvec(dst, weight, x, &mut scratch.q16, &mut scratch.scales)
-        .map_err(|err| VisionError::Shape(format!("{}: {err}", weight.name())))
 }
 
 /// One attention segment: the patches of a single frame, `[start, end)` of the
@@ -956,8 +954,6 @@ impl VisionTower {
     ) -> Result<(), VisionError> {
         let cfg = &self.cfg;
         let hidden = cfg.hidden_size;
-        let side = cfg.conv_kernel_size;
-        let pad = side / 2;
         let merge = cfg.preprocess.merge_size.max(1);
         let patches = h.len() / hidden;
 
@@ -998,31 +994,21 @@ impl VisionTower {
                         projected[base + channel] * projected[base + 2 * hidden + channel];
                 }
             }
-            for channel in 0..hidden {
-                let taps = block.kernel.row(channel);
-                for y in 0..height {
-                    for x in 0..width {
-                        let mut acc = 0.0f32;
-                        for ky in 0..side {
-                            let source_y = y as isize + ky as isize - pad as isize;
-                            if source_y < 0 || source_y >= height as isize {
-                                continue;
-                            }
-                            for kx in 0..side {
-                                let source_x = x as isize + kx as isize - pad as isize;
-                                if source_x < 0 || source_x >= width as isize {
-                                    continue;
-                                }
-                                acc += taps[ky * side + kx]
-                                    * raster[channel * plane
-                                        + source_y as usize * width
-                                        + source_x as usize];
-                            }
-                        }
-                        convolved[channel * plane + y * width + x] = acc;
-                    }
-                }
-            }
+            conv2d_3x3(
+                &mut convolved[..hidden * plane],
+                &raster[..hidden * plane],
+                &block.kernel.data,
+                &[],
+                Conv2dGeometry {
+                    in_channels: hidden,
+                    height,
+                    width,
+                    out_channels: hidden,
+                    groups: hidden,
+                    stride: 1,
+                },
+            )
+            .map_err(|err| VisionError::Shape(format!("vision: {err}")))?;
             // Back to payload order, gated by chunk 1.
             for index in 0..plane {
                 let patch = frame.start + index;

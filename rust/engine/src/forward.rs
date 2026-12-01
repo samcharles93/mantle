@@ -68,7 +68,8 @@ use crate::model::Mat;
 use crate::prefill::{BatchScratch, PrefillStats};
 use crate::profile::{self, Phase};
 use crate::runtime::{
-    HiddenTaps, Instance, Layer, LoadedVec, MoEActivation, MoEExperts, MoELayer, TraceSink, Weight,
+    ConvKernel, HiddenTaps, Instance, Layer, LoadedVec, MoEActivation, MoEExperts, MoELayer,
+    TraceSink, Weight,
 };
 
 /// Logit and residual multipliers that live on the Go graph config, not on the
@@ -2521,11 +2522,9 @@ fn rms_norm_no_weight(dst: &mut [f32], eps: f32) {
 // Short-conv block (LFM2/LFM3 recurrent layers)
 // ---------------------------------------------------------------------------
 
-/// Go's `ShortConv` (`shortconv.go:9`).
-///
-/// The operation order is load-bearing: in-projection, `b * xg`, the causal
-/// depthwise convolution accumulating taps in `k` order with separate multiply
-/// and add, the state shift-append, `c * conv`, then the out-projection.
+/// Go's `ShortConv` (`shortconv.go:9`): one token of the layer's recurrent
+/// block, with the weights and the recurrent state passed through to
+/// [`short_conv_token`].
 fn short_conv(
     instance: &mut Instance,
     scratch: &mut Scratch,
@@ -2539,34 +2538,6 @@ fn short_conv(
             "recurrent layer has no short-conv weights",
         ));
     };
-    let kernel_len = conv.kernel.cols;
-    if kernel_len == 0 {
-        return Err(shape_error(
-            &conv.kernel.name,
-            "short-conv kernel length is zero",
-        ));
-    }
-    if conv.kernel.rows != hidden {
-        return Err(shape_error(
-            &conv.kernel.name,
-            format!(
-                "short-conv kernel has {} channels, hidden is {hidden}",
-                conv.kernel.rows
-            ),
-        ));
-    }
-    let state_len = (kernel_len - 1) * hidden;
-    if conv.state.len() < state_len {
-        return Err(shape_error(
-            &conv.kernel.name,
-            format!(
-                "short-conv state has {} values, want {state_len}",
-                conv.state.len()
-            ),
-        ));
-    }
-    let in_rows = 3 * hidden;
-
     let Scratch {
         norm,
         sc_proj,
@@ -2577,69 +2548,21 @@ fn short_conv(
         quant_scales,
         ..
     } = scratch;
-    if sc_proj.len() < in_rows
-        || sc_bx.len() < hidden
-        || sc_conv.len() < hidden
-        || attn_proj.len() < hidden
-        || norm.len() < hidden
-    {
-        return Err(shape_error(
-            &format!("layer {index} short-conv"),
-            "scratch buffers are too small",
-        ));
-    }
-
-    matvec(
-        &mut sc_proj[..in_rows],
-        &conv.in_proj,
-        &norm[..hidden],
-        quant_q16,
-        quant_scales,
-    )?;
-
-    // The in-projection is [b | c | xg], each `hidden` wide.
-    for i in 0..hidden {
-        let b = sc_proj[i];
-        let xg = sc_proj[2 * hidden + i];
-        sc_bx[i] = b * xg;
-    }
-
-    {
-        let kernel = &conv.kernel;
-        let state = &mut conv.state[..state_len];
-        for i in 0..hidden {
-            let row = kernel.row(i);
-            let mut sum = 0.0f32;
-            for k in 0..kernel_len - 1 {
-                sum += row[k] * state[k * hidden + i];
-            }
-            sum += row[kernel_len - 1] * sc_bx[i];
-            sc_conv[i] = sum;
-        }
-        // Shift left and append the current gated input.
-        if kernel_len > 1 {
-            if kernel_len == 2 {
-                state.copy_from_slice(&sc_bx[..hidden]);
-            } else {
-                state.copy_within(hidden.., 0);
-                state[(kernel_len - 2) * hidden..].copy_from_slice(&sc_bx[..hidden]);
-            }
-        }
-    }
-
-    for i in 0..hidden {
-        let c = sc_proj[hidden + i];
-        sc_conv[i] *= c;
-    }
-
-    matvec(
+    short_conv_token(
         &mut attn_proj[..hidden],
+        &norm[..hidden],
+        &conv.in_proj,
         &conv.out_proj,
-        &sc_conv[..hidden],
-        quant_q16,
-        quant_scales,
-    )?;
-    Ok(())
+        &conv.kernel,
+        &mut conv.state,
+        ShortConvScratch {
+            proj: &mut sc_proj[..3 * hidden],
+            gated: &mut sc_bx[..hidden],
+            conv: &mut sc_conv[..hidden],
+            quant_q16,
+            quant_scales,
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3660,6 +3583,130 @@ pub(crate) fn matvec(
             "uncached quantized matvec is not ported for this dtype",
         )),
     }
+}
+
+/// One matvec through the shared kernel, with the scratch the towers size once
+/// per encode call.
+pub(crate) fn linear(
+    dst: &mut [f32],
+    weight: &Weight,
+    x: &[f32],
+    scratch: &mut MatvecScratch,
+) -> Result<(), ForwardError> {
+    matvec(dst, weight, x, &mut scratch.q16, &mut scratch.scales)
+}
+
+/// The working buffers one [`short_conv_token`] call writes into.
+pub(crate) struct ShortConvScratch<'a> {
+    /// The in-projection row, `[3 * channels]`.
+    pub(crate) proj: &'a mut [f32],
+    /// The gated convolution input, `[channels]`.
+    pub(crate) gated: &'a mut [f32],
+    /// The convolution output, reused as the out-projection input, `[channels]`.
+    pub(crate) conv: &'a mut [f32],
+    pub(crate) quant_q16: &'a mut [i16],
+    pub(crate) quant_scales: &'a mut [f32],
+}
+
+/// One position of an LFM2/LFM3 short-conv block: the in-projection of an
+/// already normed input, the gated causal depthwise convolution, the gate the
+/// third chunk supplies, and the out-projection.
+///
+/// `state` is the recurrent gated-convolution input, `(kernel - 1) * channels`
+/// oldest first, and it must be zero at the start of a sequence. A caller with
+/// the whole sequence runs every token through it in order from a zeroed state,
+/// which is the same arithmetic as holding the gated inputs.
+///
+/// The operation order is load-bearing: in-projection, `b * xg`, the
+/// convolution accumulating taps in stored order with separate multiply and
+/// add, the state shift-append, `c * conv`, then the out-projection.
+pub(crate) fn short_conv_token(
+    dst: &mut [f32],
+    x: &[f32],
+    in_proj: &Weight,
+    out_proj: &Weight,
+    kernel: &ConvKernel,
+    state: &mut [f32],
+    buffers: ShortConvScratch<'_>,
+) -> Result<(), ForwardError> {
+    let channels = kernel.rows;
+    let kernel_len = kernel.cols;
+    if kernel_len == 0 || channels == 0 {
+        return Err(shape_error(
+            &kernel.name,
+            format!("short-conv kernel is [{channels}, {kernel_len}]"),
+        ));
+    }
+    let state_len = (kernel_len - 1) * channels;
+    if x.len() < channels || dst.len() < channels {
+        return Err(shape_error(
+            &kernel.name,
+            format!(
+                "short-conv input {} and output {} need {channels} channels",
+                x.len(),
+                dst.len()
+            ),
+        ));
+    }
+    if state.len() < state_len {
+        return Err(shape_error(
+            &kernel.name,
+            format!(
+                "short-conv state has {} values, want {state_len}",
+                state.len()
+            ),
+        ));
+    }
+    let ShortConvScratch {
+        proj,
+        gated,
+        conv,
+        quant_q16,
+        quant_scales,
+    } = buffers;
+    if proj.len() < 3 * channels || gated.len() < channels || conv.len() < channels {
+        return Err(shape_error(
+            &kernel.name,
+            format!(
+                "short-conv buffers hold {} / {} / {} values, want {} / {channels} / {channels}",
+                proj.len(),
+                gated.len(),
+                conv.len(),
+                3 * channels
+            ),
+        ));
+    }
+    let gated = &mut gated[..channels];
+    let conv = &mut conv[..channels];
+    let proj = &mut proj[..3 * channels];
+
+    matvec(proj, in_proj, x, quant_q16, quant_scales)?;
+    // The in-projection is [b | c | xg], each `channels` wide.
+    for channel in 0..channels {
+        gated[channel] = proj[channel] * proj[2 * channels + channel];
+    }
+    for channel in 0..channels {
+        let row = kernel.row(channel);
+        let mut sum = 0.0f32;
+        for k in 0..kernel_len - 1 {
+            sum += row[k] * state[k * channels + channel];
+        }
+        sum += row[kernel_len - 1] * gated[channel];
+        conv[channel] = sum;
+    }
+    // Shift left and append the current gated input.
+    if kernel_len > 1 {
+        if kernel_len == 2 {
+            state[..channels].copy_from_slice(gated);
+        } else {
+            state.copy_within(channels..state_len, 0);
+            state[state_len - channels..state_len].copy_from_slice(gated);
+        }
+    }
+    for channel in 0..channels {
+        conv[channel] *= proj[channels + channel];
+    }
+    matvec(dst, out_proj, conv, quant_q16, quant_scales)
 }
 
 /// `N` matvecs over one activation, with one activation quantisation and one

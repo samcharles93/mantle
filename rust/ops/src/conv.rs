@@ -248,8 +248,8 @@ pub fn short_conv_dynamic_step(
     })
 }
 
-/// Geometry of a stride-2, pad-1, 3x3 convolution over one `(height, width)`
-/// plane with `in_channels` channels.
+/// Geometry of a 3x3 convolution over one `(height, width)` plane with
+/// `in_channels` channels. `stride` must be non-zero.
 #[derive(Clone, Copy, Debug)]
 pub struct Conv2dGeometry {
     pub in_channels: usize,
@@ -259,29 +259,31 @@ pub struct Conv2dGeometry {
     /// `groups == in_channels` is depthwise, `groups == 1` is dense. Both must
     /// divide the channel counts, as in PyTorch.
     pub groups: usize,
+    /// Input pixels between output pixels; 1 keeps the plane's size.
+    pub stride: usize,
 }
 
 impl Conv2dGeometry {
-    /// `ceil(height / 2)`: pad 1 on each side with stride 2.
+    /// `ceil(height / stride)`: pad 1 on each side with a 3-tap window.
     pub fn out_height(&self) -> usize {
-        self.height.div_ceil(2)
+        self.height.div_ceil(self.stride)
     }
 
-    /// `ceil(width / 2)`.
+    /// `ceil(width / stride)`.
     pub fn out_width(&self) -> usize {
-        self.width.div_ceil(2)
+        self.width.div_ceil(self.stride)
     }
 }
 
-/// 3x3 2D convolution, stride 2, zero padding 1, over a channel-major plane.
+/// 3x3 2D convolution with zero padding 1 over a channel-major plane.
 ///
 /// `x` is `[in_channels][height][width]` with width fastest and `dst` is
 /// `[out_channels][out_height][out_width]` in the same layout. `weight` is
 /// `[out_channels][in_channels / groups][3][3]` as PyTorch stores it, `bias` is
 /// `[out_channels]` or empty for none. Output pixel `(oy, ox)` reads input pixel
-/// `(2*oy - 1 + ky, 2*ox - 1 + kx)`, so the odd rows and columns land on the
-/// padding.
-pub fn conv2d_s2_p1_k3(
+/// `(stride*oy - 1 + ky, stride*ox - 1 + kx)`, so at stride 2 the odd rows and
+/// columns land on the padding.
+pub fn conv2d_3x3(
     dst: &mut [f32],
     x: &[f32],
     weight: &[f32],
@@ -294,22 +296,25 @@ pub fn conv2d_s2_p1_k3(
         width,
         out_channels,
         groups,
+        stride,
     } = geometry;
-    let out_height = geometry.out_height();
-    let out_width = geometry.out_width();
     if in_channels == 0
         || height == 0
         || width == 0
         || out_channels == 0
         || groups == 0
+        || stride == 0
         || !in_channels.is_multiple_of(groups)
         || !out_channels.is_multiple_of(groups)
     {
         return Err(format!(
-            "ops: 3x3 stride-2 conv needs positive, group-divisible channels: \
-             in {in_channels}, out {out_channels}, groups {groups}"
+            "ops: 3x3 conv needs positive, group-divisible channels and a \
+             positive stride: in {in_channels}, out {out_channels}, groups \
+             {groups}, stride {stride}"
         ));
     }
+    let out_height = geometry.out_height();
+    let out_width = geometry.out_width();
     let per_group = in_channels / groups;
     if x.len() != in_channels * height * width
         || dst.len() != out_channels * out_height * out_width
@@ -317,7 +322,7 @@ pub fn conv2d_s2_p1_k3(
         || (!bias.is_empty() && bias.len() != out_channels)
     {
         return Err(format!(
-            "ops: 3x3 stride-2 conv shape mismatch: x {}, dst {}, weight {}, \
+            "ops: 3x3 conv shape mismatch: x {}, dst {}, weight {}, \
              bias {} for {:?}",
             x.len(),
             dst.len(),
@@ -339,13 +344,13 @@ pub fn conv2d_s2_p1_k3(
                     let c = channel_in + ci;
                     let taps = weight_base + ci * 9;
                     for ky in 0..3 {
-                        let iy = 2 * oy + ky;
+                        let iy = stride * oy + ky;
                         if iy == 0 || iy > height {
                             continue;
                         }
                         let iy = iy - 1;
                         for kx in 0..3 {
-                            let ix = 2 * ox + kx;
+                            let ix = stride * ox + kx;
                             if ix == 0 || ix > width {
                                 continue;
                             }
@@ -498,8 +503,8 @@ mod tests {
     }
 
     #[test]
-    fn conv2d_s2_p1_k3_pads_and_downsamples_by_half() {
-        // Centre tap only, 3x3 input: output (oy, ox) reads input
+    fn conv2d_3x3_pads_by_one_and_steps_by_stride() {
+        // Centre tap only, 3x3 input at stride 2: output (oy, ox) reads input
         // (2*oy, 2*ox), so the four output pixels are the input's corners.
         let geometry = Conv2dGeometry {
             in_channels: 1,
@@ -507,10 +512,11 @@ mod tests {
             width: 3,
             out_channels: 1,
             groups: 1,
+            stride: 2,
         };
         let mut dst = [0.0f32; 4];
         let x: Vec<f32> = (1..=9).map(|v| v as f32).collect();
-        conv2d_s2_p1_k3(
+        conv2d_3x3(
             &mut dst,
             &x,
             &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
@@ -528,13 +534,14 @@ mod tests {
             width: 5,
             out_channels: 1,
             groups: 1,
+            stride: 2,
         };
         assert_eq!((geometry.out_height(), geometry.out_width()), (1, 3));
         let mut dst = [0.0f32; 3];
-        let x = [1.0f32, 2.0, 3.0, 4.0, 5.0];
-        conv2d_s2_p1_k3(
+        let row = [1.0f32, 2.0, 3.0, 4.0, 5.0];
+        conv2d_3x3(
             &mut dst,
-            &x,
+            &row,
             &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
             &[0.5],
             geometry,
@@ -552,6 +559,33 @@ mod tests {
             assert!((got - want).abs() < 1e-6, "{dst:?}");
         }
 
+        // Stride 1 pad 1 keeps the plane's size and still zero-pads the border:
+        // the same 3x3 input and a full 1..9 tap set, dense.
+        let geometry = Conv2dGeometry {
+            in_channels: 1,
+            height: 3,
+            width: 3,
+            out_channels: 1,
+            groups: 1,
+            stride: 1,
+        };
+        assert_eq!((geometry.out_height(), geometry.out_width()), (3, 3));
+        let mut dst = [0.0f32; 9];
+        conv2d_3x3(
+            &mut dst,
+            &x,
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+            &[],
+            geometry,
+        )
+        .expect("stride 1");
+        // The top-left output sees input rows 0..2 x columns 0..1, which are
+        // taps 5, 6, 8 and 9.
+        assert!((dst[0] - 94.0).abs() < 1e-6, "{dst:?}");
+        // The centre sees the whole plane against the whole tap set.
+        assert!((dst[4] - 285.0).abs() < 1e-6, "{dst:?}");
+        assert!((dst[8] - 94.0).abs() < 1e-6, "{dst:?}");
+
         // Depthwise: two channels, two groups; channel 1's tap reads channel 1.
         let geometry = Conv2dGeometry {
             in_channels: 2,
@@ -559,22 +593,38 @@ mod tests {
             width: 1,
             out_channels: 2,
             groups: 2,
+            stride: 2,
         };
         let mut dst = [0.0f32; 2];
         let mut weight = vec![0.0f32; 2 * 9];
         weight[4] = 3.0; // channel 0 centre tap
         weight[9 + 4] = 4.0; // channel 1 centre tap
-        conv2d_s2_p1_k3(&mut dst, &[1.0, 2.0], &weight, &[], geometry).expect("depthwise");
+        conv2d_3x3(&mut dst, &[1.0, 2.0], &weight, &[], geometry).expect("depthwise");
         assert_eq!(dst, [3.0, 8.0]);
 
-        // Ragged inputs are refused rather than read past the end.
+        // Ragged inputs are refused rather than read past the end, and a zero
+        // stride is refused rather than dividing by it.
         assert!(
-            conv2d_s2_p1_k3(&mut dst, &[1.0], &weight, &[], geometry).is_err(),
+            conv2d_3x3(&mut dst, &[1.0], &weight, &[], geometry).is_err(),
             "short input"
         );
         assert!(
-            conv2d_s2_p1_k3(&mut dst, &[1.0, 2.0], &weight, &[1.0], geometry).is_err(),
+            conv2d_3x3(&mut dst, &[1.0, 2.0], &weight, &[1.0], geometry).is_err(),
             "short bias"
+        );
+        assert!(
+            conv2d_3x3(
+                &mut dst,
+                &[1.0, 2.0],
+                &weight,
+                &[],
+                Conv2dGeometry {
+                    stride: 0,
+                    ..geometry
+                }
+            )
+            .is_err(),
+            "zero stride"
         );
     }
 }
