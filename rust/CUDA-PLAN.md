@@ -118,7 +118,10 @@ all go through the safe wrappers; `device.rs` has no `unsafe`.
   and E4B k4 on `carina` (RTX 3060 12 GiB). Worst measured: `5.12e-2` per layer
   and `8.43e-2` relative logits (Gemma 3 270m k4); E4B k4 `2.52e-2` /
   `4.54e-2`. Wall-clock on `carina`: 76.64 gen tok/s (E2B q8), 57.71 gen tok/s
-  (E4B k4), with byte-identical CPU and CUDA CLI output over 16 greedy tokens.
+  (E4B k4), with byte-identical Rust CPU and Rust CUDA CLI output over 16 greedy
+  tokens. Rust CUDA also matches Go CUDA exactly on Gemma 3 270m k4 over 16
+  greedy tokens; Go CPU and Go CUDA disagree on that same prompt, so CPU parity
+  here is a tolerance gate, not a bit-equality gate.
 - The gate uses a natural prompt on purpose. Arbitrary token ids can create
   near-tie attention scores where one f16 KV ulp flips the greedy token; Go's
   CPU and CUDA binaries disagree on such prompts too. The device cannot be bit-
