@@ -694,11 +694,44 @@ the four-frame fixture (grid `[2 16 16]`), whose two slots' own rows differ by
 reference video features, because HF's reference for video is the logits, not the
 tower output.
 
-Both towers still carry their own attention loop: audio's causal window with Q/K
-norm and RoPE, and vision's bidirectional per-frame segment-masked form. Inkling
-has a third, so the two fold into one shared op with an optional sink logit, an
-optional additive per-distance bias, a window and grouped queries, and the mask
-as a mode. Until that op lands, do not add a fourth copy of either loop.
+## One scoring path and one softmax path for attention
+
+`ops::attention` now holds everything three callers share:
+
+- `scaled_dot` is the only score: a head-width dot at the caller's scale.
+- `attention_softmax` is the only softmax: max, `f32::exp`, one reciprocal, weights
+  in place. A masked-out score arrives as `-inf` and leaves as weight zero.
+- `cached_attention` adds the causal and window masks, the sink logit and the
+  per-distance bias on top of those two.
+- `encoder_attention` adds nothing: every query of a segment scores every key of
+  that segment, in both directions.
+
+The encoder form is a separate function, not a third `AttentionMask` mode, because
+its segment boundary is the slice it is handed: a mode would have to carry a
+per-query segment index, and the vision tower's caller already has the bounds. Do
+not fold it into the mask enum.
+
+The audio tower calls `cached_attention` per token. Its window is exactly the
+cached form's: `first = t + 1 - window.min(t + 1)` is "distance < window", and an
+absent window (`usize::MAX`) is the plain causal mask. Its Q/K RMSNorm and 1D RoPE
+stay in `engine::audio`, as the vision tower's per-head norms and axial 2D RoPE stay
+in `engine::vision`; those are tower-specific and the op takes post-RoPE Q/K.
+
+Both towers used to softmax through `ops::softmax` (`fast_exp`); the shared path
+uses `f32::exp`, which is what HF computes. That is a change in arithmetic, not a
+rounding move, so the tower gates were measured on both sides of it:
+
+| Gate | before | after | tolerance |
+| --- | ---: | ---: | ---: |
+| vision 256x256 features | 1.3e-6 | 1.6e-6 | 1e-4 |
+| vision 100x70 features | 2.3e-6 | 2.0e-6 | 1e-4 |
+| vision whole-video against per-slot rows | 0 | 0 | bit equality |
+| audio features, reference log-mel | 7.7e-7 | 9.5e-7 | 5e-3 |
+| audio features, from the WAV | 5.0455e-4 | 5.0457e-4 | 5e-3 |
+
+Do not "restore" `fast_exp` here to make a diff smaller: `cached_attention` is
+bit-identical to what it computed before the extraction, which is the contract the
+decoder is held to.
 
 ## LFM3-VL did not load at all before the tower landed
 

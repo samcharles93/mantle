@@ -100,10 +100,41 @@ pub fn block_attention_residual(
     block_attention_residual_multi(&flat, rows, &[query], eps, &mut normalised, &mut [out])
 }
 
-/// Which keys a query may attend to.
+/// The dot of one query head against one key head, at the caller's scaling.
+fn scaled_dot(query: &[f32], key: &[f32], scaling: f32) -> f32 {
+    let dot: f32 = query.iter().zip(key).map(|(a, b)| a * b).sum();
+    dot * scaling
+}
+
+/// Softmax over one head's scores, in place.
 ///
-/// The vision tower's bidirectional per-frame segment mask is a further mode
-/// on this enum when it moves onto this op; it is not an encoder mode today.
+/// `extra` is a logit that joins the denominator and carries no value: the
+/// attention sink. Scores that were masked out arrive as `f32::NEG_INFINITY`
+/// and leave with weight zero.
+fn attention_softmax(scores: &mut [f32], extra: Option<f32>) -> Result<(), String> {
+    let mut max = extra.unwrap_or(f32::NEG_INFINITY);
+    for &score in scores.iter() {
+        max = max.max(score);
+    }
+    let mut denom = extra.map_or(0.0, |extra| (extra - max).exp());
+    for score in scores.iter_mut() {
+        *score = (*score - max).exp();
+        denom += *score;
+    }
+    if denom == 0.0 || !denom.is_finite() {
+        return Err("ops: attention softmax is not finite".into());
+    }
+    let inv = 1.0 / denom;
+    for score in scores.iter_mut() {
+        *score *= inv;
+    }
+    Ok(())
+}
+
+/// Which keys a cached query may attend to.
+///
+/// Both variants are causal. A model whose queries see a whole segment uses
+/// [`encoder_attention`], not a mask here.
 #[derive(Clone, Copy, Debug)]
 pub enum AttentionMask {
     /// Every key up to the query position.
@@ -216,8 +247,6 @@ pub fn cached_attention(
     for head in 0..heads {
         let kv_head = head / groups;
         let q_head = &query[head * head_dim..(head + 1) * head_dim];
-        let sink = sinks.map(|sinks| sinks[head]);
-        let mut max = sink.unwrap_or(f32::NEG_INFINITY);
         for (key, score) in scores.iter_mut().enumerate() {
             let distance = position - key;
             if let AttentionMask::CausalWindow(window) = mask
@@ -228,8 +257,7 @@ pub fn cached_attention(
             }
             let key_head =
                 &keys[key * stride + kv_head * head_dim..key * stride + (kv_head + 1) * head_dim];
-            let dot: f32 = q_head.iter().zip(key_head).map(|(a, b)| a * b).sum();
-            let mut value = dot * scaling;
+            let mut value = scaled_dot(q_head, key_head, scaling);
             if let Some((states, proj, d_rel, extent)) = extent
                 && distance < extent
             {
@@ -242,20 +270,11 @@ pub fn cached_attention(
                 value += bias;
             }
             *score = value;
-            max = max.max(value);
         }
-        let mut denom = sink.map_or(0.0, |sink| (sink - max).exp());
-        for &score in scores.iter() {
-            denom += (score - max).exp();
-        }
-        if denom == 0.0 || !denom.is_finite() {
-            return Err("ops: cached attention softmax is not finite".into());
-        }
-        let inv = 1.0 / denom;
+        attention_softmax(scores, sinks.map(|sinks| sinks[head]))?;
         let out_head = &mut out[head * head_dim..(head + 1) * head_dim];
         out_head.fill(0.0);
-        for (key, &score) in scores.iter().enumerate() {
-            let weight = (score - max).exp() * inv;
+        for (key, &weight) in scores.iter().enumerate() {
             if weight == 0.0 {
                 continue;
             }
@@ -346,6 +365,109 @@ pub fn cached_attention_multi(
             scores,
             per_query,
         )?;
+    }
+    Ok(())
+}
+
+/// Geometry of one encoder attention pass.
+#[derive(Clone, Copy, Debug)]
+pub struct EncoderAttentionGeometry {
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub scaling: f32,
+}
+
+/// Queries, keys and values of one encoder attention segment.
+pub struct EncoderAttentionInputs<'a> {
+    /// `queries * heads * head_dim`, row-major by query position.
+    pub query: &'a [f32],
+    /// `keys * kv_heads * head_dim`, row-major by key position.
+    pub keys: &'a [f32],
+    /// Same shape and order as `keys`.
+    pub values: &'a [f32],
+}
+
+/// Runs every query of one segment against every key of that segment.
+///
+/// This is the bidirectional encoder form: a query scores the whole segment in
+/// both directions, and the segment boundary is the slice it is handed, so a
+/// caller that keeps its queries and keys in one buffer splits them into
+/// segments and calls this once per segment. `out` and `query` share their
+/// shape; `scores` is caller scratch of at least `keys.len() / (kv_heads *
+/// head_dim)` floats.
+pub fn encoder_attention(
+    out: &mut [f32],
+    inputs: EncoderAttentionInputs<'_>,
+    scores: &mut [f32],
+    geometry: EncoderAttentionGeometry,
+) -> Result<(), String> {
+    let EncoderAttentionInputs {
+        query,
+        keys,
+        values,
+    } = inputs;
+    let EncoderAttentionGeometry {
+        heads,
+        kv_heads,
+        head_dim,
+        scaling,
+    } = geometry;
+    let stride = kv_heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| "ops: attention kv width overflows".to_string())?;
+    let q_width = heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| "ops: attention query width overflows".to_string())?;
+    if heads == 0
+        || kv_heads == 0
+        || head_dim == 0
+        || !heads.is_multiple_of(kv_heads)
+        || query.is_empty()
+        || !query.len().is_multiple_of(q_width)
+        || out.len() < query.len()
+        || keys.is_empty()
+        || !keys.len().is_multiple_of(stride)
+        || values.len() != keys.len()
+        || scores.len() < keys.len() / stride
+    {
+        return Err(format!(
+            "ops: encoder attention shape mismatch: heads {heads}, kv_heads \
+             {kv_heads}, head_dim {head_dim}, query {}, keys {}, values {}, \
+             scores {}",
+            query.len(),
+            keys.len(),
+            values.len(),
+            scores.len()
+        ));
+    }
+    let key_count = keys.len() / stride;
+    let query_count = query.len() / q_width;
+    let groups = heads / kv_heads;
+    let scores = &mut scores[..key_count];
+    for head in 0..heads {
+        let kv_head = head / groups;
+        for query_index in 0..query_count {
+            let q_base = query_index * q_width + head * head_dim;
+            let q_head = &query[q_base..q_base + head_dim];
+            for (key, score) in scores.iter_mut().enumerate() {
+                let k_base = key * stride + kv_head * head_dim;
+                *score = scaled_dot(q_head, &keys[k_base..k_base + head_dim], scaling);
+            }
+            attention_softmax(scores, None)?;
+            let out_base = query_index * q_width + head * head_dim;
+            let out_head = &mut out[out_base..out_base + head_dim];
+            out_head.fill(0.0);
+            for (key, &weight) in scores.iter().enumerate() {
+                if weight == 0.0 {
+                    continue;
+                }
+                let v_base = key * stride + kv_head * head_dim;
+                for (slot, value) in out_head.iter_mut().zip(&values[v_base..v_base + head_dim]) {
+                    *slot += weight * value;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -599,5 +721,106 @@ mod tests {
             .expect("single");
             assert_eq!(&multi_out[query * 2..(query + 1) * 2], &single);
         }
+    }
+
+    fn one_segment(heads: usize, kv_heads: usize, head_dim: usize) -> EncoderAttentionGeometry {
+        EncoderAttentionGeometry {
+            heads,
+            kv_heads,
+            head_dim,
+            scaling: 1.0 / (head_dim as f32).sqrt(),
+        }
+    }
+
+    #[test]
+    fn encoder_attention_scores_in_both_directions() {
+        // One head of width one; the query and both keys score zero, so each
+        // query mixes both values. A causal query at position 0 would keep only
+        // the first.
+        let mut out = [0.0f32; 2];
+        let mut scores = [0.0f32; 2];
+        encoder_attention(
+            &mut out,
+            EncoderAttentionInputs {
+                query: &[0.0, 0.0],
+                keys: &[0.0, 0.0],
+                values: &[1.0, 3.0],
+            },
+            &mut scores,
+            one_segment(1, 1, 1),
+        )
+        .expect("attention");
+        assert!((out[0] - 2.0).abs() < 1e-6, "{out:?}");
+        assert!((out[1] - 2.0).abs() < 1e-6, "{out:?}");
+    }
+
+    #[test]
+    fn encoder_attention_matches_a_scalar_reference_over_one_segment() {
+        // Two query heads read one kv head, three queries, three keys: the
+        // reference below is the definition, with the head grouping, the scaled
+        // dot, the softmax and the value mixing written out.
+        const HEADS: usize = 2;
+        const KV_HEADS: usize = 1;
+        const HEAD_DIM: usize = 2;
+        const ROWS: usize = 3;
+        let stride = KV_HEADS * HEAD_DIM;
+        let query: Vec<f32> = (0..ROWS * HEADS * HEAD_DIM)
+            .map(|i| 0.3 * (i as f32) - 1.0)
+            .collect();
+        let keys: Vec<f32> = (0..ROWS * stride).map(|i| 0.7 - 0.2 * (i as f32)).collect();
+        let values: Vec<f32> = (0..ROWS * stride).map(|i| 1.0 + i as f32).collect();
+        let geometry = one_segment(HEADS, KV_HEADS, HEAD_DIM);
+        let scaling = geometry.scaling;
+
+        let mut out = vec![0.0f32; query.len()];
+        let mut scores = [0.0f32; ROWS];
+        encoder_attention(
+            &mut out,
+            EncoderAttentionInputs {
+                query: &query,
+                keys: &keys,
+                values: &values,
+            },
+            &mut scores,
+            geometry,
+        )
+        .expect("attention");
+
+        let mut want = vec![0.0f32; query.len()];
+        for row in 0..ROWS {
+            for head in 0..HEADS {
+                let kv_head = head * KV_HEADS / HEADS;
+                let q_base = row * HEADS * HEAD_DIM + head * HEAD_DIM;
+                let mut logits = [0.0f64; ROWS];
+                for (key, logit) in logits.iter_mut().enumerate() {
+                    let k_base = key * stride + kv_head * HEAD_DIM;
+                    let dot: f64 = (0..HEAD_DIM)
+                        .map(|d| query[q_base + d] as f64 * keys[k_base + d] as f64)
+                        .sum();
+                    *logit = dot * scaling as f64;
+                }
+                let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let weights: Vec<f64> = logits.iter().map(|logit| (logit - max).exp()).collect();
+                let total: f64 = weights.iter().sum();
+                for d in 0..HEAD_DIM {
+                    let mixed: f64 = (0..ROWS)
+                        .map(|key| {
+                            weights[key] / total
+                                * values[key * stride + kv_head * HEAD_DIM + d] as f64
+                        })
+                        .sum();
+                    want[q_base + d] = mixed as f32;
+                }
+            }
+        }
+        let moved = out
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            moved < 1e-6,
+            "max|diff| {moved:e}: got {out:?}, want {want:?}"
+        );
     }
 }

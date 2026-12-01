@@ -23,10 +23,12 @@ use std::fmt;
 use mantle_audio::FeatureExtractorConfig;
 use mantle_model::{HFConfig, ProcessorConfig};
 use mantle_ops::activations::{exact_silu, gelu_exact};
+use mantle_ops::attention::{
+    AttentionMask, CachedAttentionGeometry, CachedAttentionInputs, cached_attention,
+};
 use mantle_ops::conv::{Conv2dGeometry, conv2d_3x3};
 use mantle_ops::norm::{layer_norm, rms_norm};
 use mantle_ops::rope::apply_rope;
-use mantle_ops::softmax::softmax;
 
 use crate::forward::{MatvecScratch, ShortConvScratch, linear, short_conv_token};
 use crate::loader::{
@@ -882,7 +884,6 @@ impl AudioTower {
         let head_dim = cfg.head_dim;
         let q_dim = heads * head_dim;
         let kv_dim = kv_heads * head_dim;
-        let groups = heads / kv_heads;
 
         let mut q = vec![0.0f32; tokens * q_dim];
         let mut k = vec![0.0f32; tokens * kv_dim];
@@ -954,35 +955,35 @@ impl AudioTower {
             );
         }
 
-        let scale = 1.0 / (head_dim as f32).sqrt();
         let mut attended = vec![0.0f32; tokens * q_dim];
-        let mut scores = Vec::with_capacity(cfg.sliding_window.min(tokens));
+        let mut scores = vec![0.0f32; tokens];
+        // Query t sees keys in [t - window + 1, t], which is the cached form's
+        // window at position t; an unbounded window is the plain causal mask.
+        let mask = match cfg.sliding_window {
+            usize::MAX => AttentionMask::Causal,
+            window => AttentionMask::CausalWindow(window),
+        };
         for t in 0..tokens {
-            // Query t sees keys in [t - window + 1, t].
-            let first = t + 1 - cfg.sliding_window.min(t + 1);
-            scores.clear();
-            for hi in 0..heads {
-                let kvh = hi / groups;
-                let q_base = t * q_dim + hi * head_dim;
-                for key in first..=t {
-                    let k_base = key * kv_dim + kvh * head_dim;
-                    let mut dot = 0.0f32;
-                    for d in 0..head_dim {
-                        dot += q[q_base + d] * k[k_base + d];
-                    }
-                    scores.push(dot * scale);
-                }
-                softmax(&mut scores);
-                let out_base = t * q_dim + hi * head_dim;
-                for (index, key) in (first..=t).enumerate() {
-                    let v_base = key * kv_dim + kvh * head_dim;
-                    let weight = scores[index];
-                    for d in 0..head_dim {
-                        attended[out_base + d] += weight * v[v_base + d];
-                    }
-                }
-                scores.clear();
-            }
+            cached_attention(
+                &mut attended[t * q_dim..(t + 1) * q_dim],
+                CachedAttentionInputs {
+                    query: &q[t * q_dim..(t + 1) * q_dim],
+                    keys: &k,
+                    values: &v,
+                    sinks: None,
+                    bias: None,
+                },
+                &mut scores,
+                CachedAttentionGeometry {
+                    heads,
+                    kv_heads,
+                    head_dim,
+                    position: t,
+                    mask,
+                    scaling: 1.0 / (head_dim as f32).sqrt(),
+                },
+            )
+            .map_err(AudioError::Shape)?;
         }
 
         let mut projected = vec![0.0f32; hidden];
