@@ -9,10 +9,10 @@
 //! one visit.
 
 use mantle_ops::{
-    AttentionMask, CachedAttentionGeometry, CachedAttentionInputs, DynamicConvStepGeometry,
-    block_attention_residual_multi, cached_attention, exact_sigmoid, l2_clip_headwise,
-    log_scale_positions, rms_norm, rms0, scaled_l2_clip_headwise, short_conv_dynamic_step,
-    short_conv_static_step, softcap,
+    AttentionMask, CachedAttentionBatch, CachedAttentionGeometry, CachedAttentionInputs,
+    DynamicConvStepGeometry, block_attention_residual_multi, cached_attention,
+    cached_attention_multi, exact_sigmoid, l2_clip_headwise, log_scale_positions, rms_norm, rms0,
+    scaled_l2_clip_headwise, short_conv_dynamic_step, short_conv_static_step, softcap,
 };
 
 use crate::forward::{
@@ -923,6 +923,7 @@ impl InklingModel {
                 kv_heads,
                 head_dim,
                 position,
+                count: 1,
                 mask: if full {
                     AttentionMask::Causal
                 } else if layer.attn_window > 0 {
@@ -1279,6 +1280,9 @@ fn rms_norm_into(dst: &mut [f32], x: &[f32], weight: &[f32], eps: f32) {
 }
 
 const PREFILL_CHUNK: usize = 64;
+/// Below this many multiply-adds a batched projection is slower than one
+/// matvec per row.
+const PREFILL_GEMM_MIN_WORK: usize = 1 << 18;
 
 /// The previous pass's block rows and last hidden for a prefill chunk.
 struct PreviousPass<'a> {
@@ -1294,7 +1298,11 @@ impl InklingModel {
     /// in layer order, with the caches and convolution states carried across
     /// positions and chunks. The block-state stack is one row per boundary
     /// layer, each covering the chunk's positions.
-    fn prefill_chunk(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
+    fn prefill_chunk(
+        &mut self,
+        ids: &[i32],
+        mut capture: Option<&mut Vec<Vec<f32>>>,
+    ) -> Result<Vec<f32>, String> {
         let hidden = self.instance.config.embedding_length;
         let n = ids.len();
         if n == 0 {
@@ -1337,6 +1345,9 @@ impl InklingModel {
                 &mut x_seq,
                 None,
             )?;
+            if let Some(capture) = capture.as_deref_mut() {
+                capture.push(x_seq.to_vec());
+            }
         }
         let pre_hidden = x_seq.clone();
         let pre_count = stack_count;
@@ -1350,6 +1361,9 @@ impl InklingModel {
                 &mut x_seq,
                 None,
             )?;
+            if let Some(capture) = capture.as_deref_mut() {
+                capture.push(x_seq.to_vec());
+            }
         }
         let mut previous_rows = extract_rows(&stack, pre_count + 1, stack_count, n, hidden);
         let mut previous_hidden = x_seq.clone();
@@ -1371,6 +1385,9 @@ impl InklingModel {
                         count,
                     }),
                 )?;
+                if let Some(capture) = capture.as_deref_mut() {
+                    capture.push(x_seq.to_vec());
+                }
             }
             previous_rows = extract_rows(&stack, pre_count + 1, stack_count, n, hidden);
             previous_hidden.copy_from_slice(&x_seq);
@@ -1385,6 +1402,9 @@ impl InklingModel {
                 &mut x_seq,
                 None,
             )?;
+            if let Some(capture) = capture.as_deref_mut() {
+                capture.push(x_seq.to_vec());
+            }
         }
 
         let query = self
@@ -1441,8 +1461,9 @@ impl InklingModel {
         Ok(logits)
     }
 
-    /// Runs one layer over every position of the chunk, in position order, so
-    /// each cache write is visible to the later positions.
+    /// Runs one layer over every position of the chunk. The dense projections
+    /// and the attention run once for the whole chunk; the stateful
+    /// convolutions and the routed expert block stay per position.
     #[allow(clippy::too_many_arguments)]
     fn prefill_layer(
         &mut self,
@@ -1454,45 +1475,619 @@ impl InklingModel {
         x_seq: &mut [f32],
         previous: Option<PreviousPass<'_>>,
     ) -> Result<(), String> {
-        let hidden = self.instance.config.embedding_length;
+        let instance = &self.instance;
+        let layer = &instance.layers[index];
+        let hidden = instance.config.embedding_length;
+        let head_dim = layer.head_dim;
+        let heads = layer.head_count;
+        let kv_heads = layer.head_kv;
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let full = layer.attn_type == "full_attention";
+        let eps = instance.rms_epsilon;
+        let config = &instance.config;
         let n = x_seq.len() / hidden;
-        let boundary = index.is_multiple_of(self.instance.config.block_residual_layers.max(1));
-        let loop_start = self.instance.config.loop_layer_start;
+        if n == 0 {
+            return Ok(());
+        }
+        if heads == 0 || kv_heads == 0 || head_dim == 0 {
+            return Err(format!("layer {index}: zero attention geometry"));
+        }
+        if !heads.is_multiple_of(kv_heads) {
+            return Err(format!(
+                "layer {index}: query heads are not a multiple of kv heads"
+            ));
+        }
+        let boundary = index.is_multiple_of(config.block_residual_layers.max(1));
+        let loop_start = config.loop_layer_start;
+        let d_rel = config.d_rel;
+        if d_rel == 0 {
+            return Err(format!("layer {index}: zero relative width"));
+        }
+        let (states, scratch) = (&mut self.plan.states, &mut self.plan.scratch);
+        let state = &mut states[index][visit];
+        let ss = &mut *scratch;
+
+        let mut q_in = vec![0.0f32; n * hidden];
+        let mut k_in = vec![0.0f32; n * hidden];
+        let mut v_in = vec![0.0f32; n * hidden];
+        let mut q_normed = vec![0.0f32; n * hidden];
+        let mut k_normed = vec![0.0f32; n * hidden];
+        let mut v_normed = vec![0.0f32; n * hidden];
+        let mut messages_seq = vec![0.0f32; n * 4 * hidden];
+
+        // 1. Block-residual attention inputs, optional messages and gates, and
+        // the input norms, one position at a time.
         for position in 0..n {
-            {
-                let scratch = &mut self.plan.scratch;
-                scratch.x[..hidden]
-                    .copy_from_slice(&x_seq[position * hidden..(position + 1) * hidden]);
-                scratch.input[..hidden].copy_from_slice(&scratch.x[..hidden]);
-                scratch.block_count = *stack_count;
-                for row in 0..*stack_count {
-                    scratch.block_rows[row][..hidden]
-                        .copy_from_slice(&stack[row][position * hidden..(position + 1) * hidden]);
-                }
+            let range = position * hidden..(position + 1) * hidden;
+            match layer.block_residual.as_ref() {
+                Some(queries) => match &queries.attn {
+                    None => {
+                        q_in[range.clone()].copy_from_slice(&x_seq[range.clone()]);
+                        k_in[range.clone()].copy_from_slice(&x_seq[range.clone()]);
+                        v_in[range.clone()].copy_from_slice(&x_seq[range.clone()]);
+                    }
+                    Some(attn) => {
+                        for row in 0..*stack_count {
+                            ss.block_rows[row][..hidden]
+                                .copy_from_slice(&stack[row][range.clone()]);
+                        }
+                        fill_flat(
+                            &mut ss.block_flat,
+                            &ss.block_rows[..*stack_count],
+                            &x_seq[range.clone()],
+                            *stack_count,
+                            hidden,
+                        );
+                        let rows = *stack_count + 1;
+                        let mut views: Vec<&[f32]> = Vec::with_capacity(queries.attn_rows);
+                        for row in 0..queries.attn_rows {
+                            views.push(&attn.values[row * hidden..(row + 1) * hidden]);
+                        }
+                        block_residual_rows(
+                            &ss.block_flat[..rows * hidden],
+                            &mut ss.block_normed[..rows * hidden],
+                            &mut ss.block_outs,
+                            rows,
+                            &views,
+                            hidden,
+                        )?;
+                        q_in[range.clone()].copy_from_slice(&ss.block_outs[0][..hidden]);
+                        let source = if queries.attn_rows == 1 { 0 } else { 1 };
+                        k_in[range.clone()].copy_from_slice(&ss.block_outs[source][..hidden]);
+                        let source = if queries.attn_rows == 1 { 0 } else { 2 };
+                        v_in[range.clone()].copy_from_slice(&ss.block_outs[source][..hidden]);
+                    }
+                },
+                None => return Err(format!("layer {index}: missing block residual queries")),
             }
-            let messages = if let Some(previous) = previous.as_ref() {
-                let scratch = &mut self.plan.scratch;
+
+            if let Some(previous) = previous.as_ref() {
+                // The messages are the four cross-pass queries over the
+                // previous pass's rows and last hidden at this position.
                 for row in 0..previous.count {
-                    scratch.previous_rows[row][..hidden].copy_from_slice(
-                        &previous.rows[row][position * hidden..(position + 1) * hidden],
-                    );
+                    ss.previous_rows[row][..hidden]
+                        .copy_from_slice(&previous.rows[row][range.clone()]);
                 }
-                scratch.previous_count = previous.count;
-                scratch.previous_hidden[..hidden]
-                    .copy_from_slice(&previous.hidden[position * hidden..(position + 1) * hidden]);
-                Some(self.compute_messages(index - loop_start, hidden)?)
-            } else {
-                None
-            };
-            self.run_layer(index, visit, position0 + position, messages.as_deref())?;
-            if let Some(messages) = messages {
-                self.plan.scratch.message_out = messages;
+                ss.previous_count = previous.count;
+                ss.previous_hidden[..hidden].copy_from_slice(&previous.hidden[range.clone()]);
+                let rows = previous.count + 1;
+                fill_flat(
+                    &mut ss.block_flat,
+                    &ss.previous_rows[..previous.count],
+                    &ss.previous_hidden,
+                    previous.count,
+                    hidden,
+                );
+                let queries = instance
+                    .message_queries
+                    .as_ref()
+                    .ok_or("model has no cross-pass message queries")?;
+                let base = (index - loop_start) * 4 * hidden;
+                let mut views: Vec<&[f32]> = Vec::with_capacity(4);
+                for query in 0..4 {
+                    views.push(&queries.values[base + query * hidden..base + (query + 1) * hidden]);
+                }
+                block_residual_rows(
+                    &ss.block_flat[..rows * hidden],
+                    &mut ss.block_normed[..rows * hidden],
+                    &mut ss.block_outs,
+                    rows,
+                    &views,
+                    hidden,
+                )?;
+                for query in 0..4 {
+                    messages_seq[position * 4 * hidden + query * hidden
+                        ..position * 4 * hidden + (query + 1) * hidden]
+                        .copy_from_slice(&ss.block_outs[query][..hidden]);
+                }
+                let controllers = layer
+                    .controllers
+                    .as_ref()
+                    .ok_or_else(|| format!("layer {index}: missing message gates"))?;
+                let base = position * 4 * hidden;
+                for (slot, gate, input, message) in [
+                    (
+                        0usize,
+                        &controllers.attn,
+                        &mut q_in,
+                        &messages_seq[base..base + hidden],
+                    ),
+                    (
+                        1,
+                        &controllers.key,
+                        &mut k_in,
+                        &messages_seq[base + hidden..base + 2 * hidden],
+                    ),
+                    (
+                        2,
+                        &controllers.value,
+                        &mut v_in,
+                        &messages_seq[base + 2 * hidden..base + 3 * hidden],
+                    ),
+                ] {
+                    message_gate_into(
+                        &mut ss.gate_out[slot][..hidden],
+                        gate,
+                        &input[range.clone()],
+                        message,
+                        eps,
+                        MessageGateScratch {
+                            hidden_norm: &mut ss.gate_hidden_norm[..hidden],
+                            message_norm: &mut ss.gate_message_norm[..hidden],
+                            concat: &mut ss.gate_concat[..2 * hidden],
+                            rank: &mut ss.gate_rank,
+                            forget: &mut ss.gate_forget[..hidden],
+                            gain: &mut ss.gate_gain[..hidden],
+                            quant_q16: &mut ss.quant_q16,
+                            quant_scales: &mut ss.quant_scales,
+                        },
+                    )?;
+                    input[range.clone()].copy_from_slice(&ss.gate_out[slot][..hidden]);
+                }
             }
-            let scratch = &mut self.plan.scratch;
-            x_seq[position * hidden..(position + 1) * hidden].copy_from_slice(&scratch.x[..hidden]);
+
+            rms_norm_into(
+                &mut q_normed[range.clone()],
+                &q_in[range.clone()],
+                &layer.attn_norm.values,
+                eps,
+            );
+            if full || previous.is_some() {
+                let (k_weight, v_weight) = if full {
+                    (
+                        &layer
+                            .key_input_norm
+                            .as_ref()
+                            .ok_or_else(|| format!("layer {index}: missing key input norm"))?
+                            .values,
+                        &layer
+                            .value_input_norm
+                            .as_ref()
+                            .ok_or_else(|| format!("layer {index}: missing value input norm"))?
+                            .values,
+                    )
+                } else {
+                    (&layer.attn_norm.values, &layer.attn_norm.values)
+                };
+                rms_norm_into(
+                    &mut k_normed[range.clone()],
+                    &k_in[range.clone()],
+                    k_weight,
+                    eps,
+                );
+                rms_norm_into(
+                    &mut v_normed[range.clone()],
+                    &v_in[range.clone()],
+                    v_weight,
+                    eps,
+                );
+            } else {
+                k_normed[range.clone()].copy_from_slice(&q_normed[range.clone()]);
+                v_normed[range.clone()].copy_from_slice(&q_normed[range.clone()]);
+            }
+        }
+
+        // 2. Dense projections for the whole chunk.
+        let wq = layer
+            .wq
+            .as_ref()
+            .ok_or_else(|| format!("layer {index}: missing wq"))?;
+        let wk = layer
+            .wk
+            .as_ref()
+            .ok_or_else(|| format!("layer {index}: missing wk"))?;
+        let wv = layer
+            .wv
+            .as_ref()
+            .ok_or_else(|| format!("layer {index}: missing wv"))?;
+        let wo = layer
+            .wo
+            .as_ref()
+            .ok_or_else(|| format!("layer {index}: missing wo"))?;
+        let mut q_all = vec![0.0f32; n * q_dim];
+        let mut k_all = vec![0.0f32; n * kv_dim];
+        let mut v_all = vec![0.0f32; n * kv_dim];
+        project_batch(
+            &mut q_all,
+            wq,
+            &q_normed,
+            n,
+            &mut ss.quant_q16,
+            &mut ss.quant_scales,
+        )
+        .map_err(|err| err.to_string())?;
+        project_batch(
+            &mut k_all,
+            wk,
+            &k_normed,
+            n,
+            &mut ss.quant_q16,
+            &mut ss.quant_scales,
+        )
+        .map_err(|err| err.to_string())?;
+        project_batch(
+            &mut v_all,
+            wv,
+            &v_normed,
+            n,
+            &mut ss.quant_q16,
+            &mut ss.quant_scales,
+        )
+        .map_err(|err| err.to_string())?;
+        let bias = layer
+            .relative_bias
+            .as_ref()
+            .ok_or_else(|| format!("layer {index}: missing relative bias"))?;
+        let mut rel_all = vec![0.0f32; n * heads * d_rel];
+        project_batch(
+            &mut rel_all,
+            &bias.w,
+            &q_normed,
+            n,
+            &mut ss.quant_q16,
+            &mut ss.quant_scales,
+        )
+        .map_err(|err| err.to_string())?;
+        let sink_weight = layer
+            .attn_sink
+            .as_ref()
+            .ok_or_else(|| format!("layer {index}: missing attention sink"))?;
+        let mut sink_all = vec![0.0f32; n * heads];
+        project_batch(
+            &mut sink_all,
+            sink_weight,
+            &q_normed,
+            n,
+            &mut ss.quant_q16,
+            &mut ss.quant_scales,
+        )
+        .map_err(|err| err.to_string())?;
+        let gate_weight = layer
+            .attn_gate
+            .as_ref()
+            .ok_or_else(|| format!("layer {index}: missing attention gate"))?;
+        let mut gate_all = vec![0.0f32; n * q_dim];
+        project_batch(
+            &mut gate_all,
+            gate_weight,
+            &q_normed,
+            n,
+            &mut ss.quant_q16,
+            &mut ss.quant_scales,
+        )
+        .map_err(|err| err.to_string())?;
+
+        // 3. Per-position convolutions, clips, log scales and cache stores.
+        let q_scale = layer
+            .q_l2_clip
+            .as_ref()
+            .ok_or_else(|| format!("layer {index}: missing query clip scale"))?;
+        for position in 0..n {
+            let absolute = position0 + position;
+            let k_range = position * kv_dim..(position + 1) * kv_dim;
+            ss.k[..kv_dim].copy_from_slice(&k_all[k_range.clone()]);
+            depthwise_step_into(
+                &mut ss.conv_out[..kv_dim],
+                &ss.k[..kv_dim],
+                DepthwiseStepInputs {
+                    dynamic_input: &k_normed[position * hidden..(position + 1) * hidden],
+                    conv: &layer.key_conv,
+                    state: &mut state.conv[0],
+                    dynamic_row: &mut ss.dynamic_row,
+                    quant_q16: &mut ss.quant_q16,
+                    quant_scales: &mut ss.quant_scales,
+                },
+            )?;
+            ss.k[..kv_dim].copy_from_slice(&ss.conv_out[..kv_dim]);
+            l2_clip_headwise(
+                &mut ss.k_clipped[..kv_dim],
+                &ss.k[..kv_dim],
+                head_dim,
+                config.qk_l2_clip_threshold,
+            )
+            .map_err(|err| err.to_string())?;
+            k_all[k_range].copy_from_slice(&ss.k_clipped[..kv_dim]);
+
+            ss.v[..kv_dim].copy_from_slice(&v_all[position * kv_dim..(position + 1) * kv_dim]);
+            depthwise_step_into(
+                &mut ss.conv_out[..kv_dim],
+                &ss.v[..kv_dim],
+                DepthwiseStepInputs {
+                    dynamic_input: &v_normed[position * hidden..(position + 1) * hidden],
+                    conv: &layer.value_conv,
+                    state: &mut state.conv[1],
+                    dynamic_row: &mut ss.dynamic_row,
+                    quant_q16: &mut ss.quant_q16,
+                    quant_scales: &mut ss.quant_scales,
+                },
+            )?;
+            ss.v[..kv_dim].copy_from_slice(&ss.conv_out[..kv_dim]);
+            for head in 0..kv_heads {
+                let head_range = head * head_dim..(head + 1) * head_dim;
+                rms0(
+                    &mut ss.v_normed[head_range.clone()],
+                    &ss.v[head_range.clone()],
+                    eps,
+                );
+                ss.v[head_range.clone()].copy_from_slice(&ss.v_normed[head_range]);
+            }
+            v_all[position * kv_dim..(position + 1) * kv_dim].copy_from_slice(&ss.v[..kv_dim]);
+
+            ss.q[..q_dim].copy_from_slice(&q_all[position * q_dim..(position + 1) * q_dim]);
+            scaled_l2_clip_headwise(
+                &mut ss.q_clipped[..q_dim],
+                &ss.q[..q_dim],
+                &q_scale.values,
+                head_dim,
+                config.qk_l2_clip_threshold,
+            )
+            .map_err(|err| err.to_string())?;
+            if full {
+                log_scale_positions(
+                    &mut q_all[position * q_dim..(position + 1) * q_dim],
+                    &ss.q_clipped[..q_dim],
+                    q_dim,
+                    &[absolute],
+                    config.log_scaling_alpha,
+                    config.log_scaling_n_floor,
+                )
+                .map_err(|err| err.to_string())?;
+            } else {
+                q_all[position * q_dim..(position + 1) * q_dim]
+                    .copy_from_slice(&ss.q_clipped[..q_dim]);
+            }
+
+            ss.rel[..heads * d_rel].copy_from_slice(
+                &rel_all[position * heads * d_rel..(position + 1) * heads * d_rel],
+            );
+            scaled_l2_clip_headwise(
+                &mut ss.rel_clipped[..heads * d_rel],
+                &ss.rel[..heads * d_rel],
+                &bias.clip_scale.values,
+                d_rel,
+                config.rel_l2_clip_threshold,
+            )
+            .map_err(|err| err.to_string())?;
+            if full {
+                log_scale_positions(
+                    &mut rel_all[position * heads * d_rel..(position + 1) * heads * d_rel],
+                    &ss.rel_clipped[..heads * d_rel],
+                    heads * d_rel,
+                    &[absolute],
+                    config.log_scaling_alpha,
+                    config.log_scaling_n_floor,
+                )
+                .map_err(|err| err.to_string())?;
+            } else {
+                rel_all[position * heads * d_rel..(position + 1) * heads * d_rel]
+                    .copy_from_slice(&ss.rel_clipped[..heads * d_rel]);
+            }
+
+            state.cache.ensure_pos(absolute);
+            state.cache.store(
+                absolute,
+                &k_all[position * kv_dim..(position + 1) * kv_dim],
+                &v_all[position * kv_dim..(position + 1) * kv_dim],
+            );
+        }
+
+        // 4. One attention call for the whole chunk.
+        let key_count = position0 + n;
+        let stride = state.cache.kv_stride();
+        let k_cache = state
+            .cache
+            .k_f32()
+            .ok_or_else(|| format!("layer {index}: attention cache is not f32"))?;
+        let v_cache = state
+            .cache
+            .v_f32()
+            .ok_or_else(|| format!("layer {index}: attention cache is not f32"))?;
+        let mask = if full {
+            AttentionMask::Causal
+        } else if layer.attn_window > 0 {
+            AttentionMask::CausalWindow(layer.attn_window)
+        } else {
+            return Err(format!("layer {index}: sliding layer has no window"));
+        };
+        let mut attn_out = vec![0.0f32; n * q_dim];
+        cached_attention_multi(
+            &mut attn_out,
+            CachedAttentionBatch {
+                queries: &q_all,
+                keys: &k_cache[..key_count * stride],
+                values: &v_cache[..key_count * stride],
+                sinks: Some(&sink_all),
+                bias: Some((&rel_all, bias.proj.values.as_slice(), d_rel)),
+            },
+            &mut ss.scores[..key_count],
+            CachedAttentionGeometry {
+                heads,
+                kv_heads,
+                head_dim,
+                position: position0,
+                count: n,
+                mask,
+                scaling: layer.attn_scale,
+            },
+        )
+        .map_err(|err| err.to_string())?;
+        for position in 0..n {
+            let range = position * q_dim..(position + 1) * q_dim;
+            for (value, gate) in attn_out[range.clone()]
+                .iter_mut()
+                .zip(&gate_all[range.clone()])
+            {
+                *value *= exact_sigmoid(*gate);
+            }
+        }
+        let mut attn_hidden = vec![0.0f32; n * hidden];
+        project_batch(
+            &mut attn_hidden,
+            wo,
+            &attn_out,
+            n,
+            &mut ss.quant_q16,
+            &mut ss.quant_scales,
+        )
+        .map_err(|err| err.to_string())?;
+
+        // 5. Post-attention convolution, residual, block stack and the routed
+        // block, one position at a time.
+        let block = layer
+            .moe
+            .as_ref()
+            .ok_or_else(|| format!("layer {index}: no routed block"))?;
+        for position in 0..n {
+            let range = position * hidden..(position + 1) * hidden;
+            ss.attn_hidden[..hidden].copy_from_slice(&attn_hidden[range.clone()]);
+            depthwise_step_into(
+                &mut ss.conv_out[..hidden],
+                &ss.attn_hidden[..hidden],
+                DepthwiseStepInputs {
+                    dynamic_input: &ss.attn_hidden[..hidden],
+                    conv: &layer.post_attn_conv,
+                    state: &mut state.conv[2],
+                    dynamic_row: &mut ss.dynamic_row,
+                    quant_q16: &mut ss.quant_q16,
+                    quant_scales: &mut ss.quant_scales,
+                },
+            )?;
+            let residual = if boundary {
+                stack[*stack_count][range.clone()].copy_from_slice(&x_seq[range.clone()]);
+                ss.conv_out[..hidden].to_vec()
+            } else {
+                let mut residual = x_seq[range.clone()].to_vec();
+                for (value, attn) in residual.iter_mut().zip(&ss.conv_out[..hidden]) {
+                    *value += attn;
+                }
+                residual
+            };
+            ss.residual[..hidden].copy_from_slice(&residual);
+            // A boundary layer has already written its input row; the MLP
+            // residual includes it, as the per-token path's block count does.
+            let mut base_rows = *stack_count;
             if boundary {
-                stack[*stack_count][position * hidden..(position + 1) * hidden]
-                    .copy_from_slice(&scratch.block_rows[*stack_count][..hidden]);
+                base_rows += 1;
+            }
+            for row in 0..base_rows {
+                ss.block_flat[row * hidden..(row + 1) * hidden]
+                    .copy_from_slice(&stack[row][range.clone()]);
+            }
+            ss.block_flat[base_rows * hidden..(base_rows + 1) * hidden]
+                .copy_from_slice(&ss.residual[..hidden]);
+            let rows = base_rows + 1;
+            let queries = layer
+                .block_residual
+                .as_ref()
+                .ok_or_else(|| format!("layer {index}: missing block residual queries"))?;
+            block_residual_rows(
+                &ss.block_flat[..rows * hidden],
+                &mut ss.block_normed[..rows * hidden],
+                &mut ss.block_outs,
+                rows,
+                &[&queries.ffn.values],
+                hidden,
+            )?;
+            ss.mlp_input[..hidden].copy_from_slice(&ss.block_outs[0][..hidden]);
+            if previous.is_some() {
+                let controllers = layer
+                    .controllers
+                    .as_ref()
+                    .ok_or_else(|| format!("layer {index}: missing message gates"))?;
+                let base = position * 4 * hidden + 3 * hidden;
+                message_gate_into(
+                    &mut ss.gate_out[3][..hidden],
+                    &controllers.mlp,
+                    &ss.mlp_input[..hidden],
+                    &messages_seq[base..base + hidden],
+                    eps,
+                    MessageGateScratch {
+                        hidden_norm: &mut ss.gate_hidden_norm[..hidden],
+                        message_norm: &mut ss.gate_message_norm[..hidden],
+                        concat: &mut ss.gate_concat[..2 * hidden],
+                        rank: &mut ss.gate_rank,
+                        forget: &mut ss.gate_forget[..hidden],
+                        gain: &mut ss.gate_gain[..hidden],
+                        quant_q16: &mut ss.quant_q16,
+                        quant_scales: &mut ss.quant_scales,
+                    },
+                )?;
+                ss.mlp_input[..hidden].copy_from_slice(&ss.gate_out[3][..hidden]);
+            }
+            rms_norm_into(
+                &mut ss.mlp_normed[..hidden],
+                &ss.mlp_input[..hidden],
+                &layer.ffn_norm.values,
+                eps,
+            );
+            let (intermediate, gate_up_len) = moe_scratch_widths(block);
+            let experts = block.experts.len();
+            let top_k = block.top_k;
+            if ss.moe_logits.len() < experts
+                || ss.moe_indices.len() < top_k
+                || ss.moe_weights.len() < top_k
+                || ss.moe_act.len() < intermediate
+                || ss.moe_up.len() < intermediate
+                || ss.moe_gate.len() < intermediate
+                || ss.moe_gate_up.len() < gate_up_len
+            {
+                return Err(format!("layer {index}: MoE scratch is undersized"));
+            }
+            let mut moe_scratch = MoeScratch {
+                logits: &mut ss.moe_logits[..experts],
+                indices: &mut ss.moe_indices[..top_k],
+                weights: &mut ss.moe_weights[..top_k],
+                out: &mut ss.moe_out[..hidden],
+                gate_up: &mut ss.moe_gate_up[..gate_up_len.max(1)],
+                act: &mut ss.moe_act[..intermediate],
+                expert_out: &mut ss.moe_expert_out[..hidden],
+                up: &mut ss.moe_up[..intermediate],
+                gate: &mut ss.moe_gate[..intermediate],
+            };
+            moe_block(
+                block,
+                hidden,
+                &ss.mlp_normed[..hidden],
+                &mut ss.quant_q16,
+                &mut ss.quant_scales,
+                &mut moe_scratch,
+            )
+            .map_err(|err| err.to_string())?;
+            depthwise_step_into(
+                &mut ss.conv_out[..hidden],
+                &ss.moe_out[..hidden],
+                DepthwiseStepInputs {
+                    dynamic_input: &ss.moe_out[..hidden],
+                    conv: &layer.post_ffn_conv,
+                    state: &mut state.conv[3],
+                    dynamic_row: &mut ss.dynamic_row,
+                    quant_q16: &mut ss.quant_q16,
+                    quant_scales: &mut ss.quant_scales,
+                },
+            )?;
+            for slot in 0..hidden {
+                x_seq[range.start + slot] = residual[slot] + ss.conv_out[slot];
             }
         }
         if boundary {
@@ -1510,9 +2105,42 @@ impl InklingModel {
     ) -> Result<Vec<f32>, String> {
         let mut logits = Vec::new();
         for chunk_ids in ids.chunks(chunk.max(1)) {
-            logits = self.prefill_chunk(chunk_ids)?;
+            logits = self.prefill_chunk(chunk_ids, None)?;
         }
         Ok(logits)
+    }
+}
+
+/// Batches a projection when the GEMM is worth its setup; small matrices are
+/// faster with one matvec per row. The tiny fixture exercises the matvec
+/// branch, the published model the GEMM.
+fn project_batch(
+    dst: &mut [f32],
+    weight: &Weight,
+    src: &[f32],
+    n: usize,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), String> {
+    let work = n
+        .saturating_mul(weight.rows())
+        .saturating_mul(weight.cols());
+    if n >= 2 && work >= PREFILL_GEMM_MIN_WORK {
+        crate::prefill::project_rows(dst, weight, src, n, quant_q16, quant_scales)
+            .map_err(|err| err.to_string())
+    } else {
+        let rows = weight.rows();
+        let cols = weight.cols();
+        for row in 0..n {
+            matvec_into(
+                &mut dst[row * rows..(row + 1) * rows],
+                weight,
+                &src[row * cols..(row + 1) * cols],
+                quant_q16,
+                quant_scales,
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -1550,7 +2178,7 @@ impl generate::Model for InklingModel {
     fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
         let mut logits = Vec::new();
         for chunk in ids.chunks(PREFILL_CHUNK) {
-            logits = self.prefill_chunk(chunk)?;
+            logits = self.prefill_chunk(chunk, None)?;
         }
         Ok(logits)
     }

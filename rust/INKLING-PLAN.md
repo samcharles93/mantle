@@ -625,6 +625,17 @@ get no runtime fields until the code that reads them exists.
   keeping the plan's buffers and skipping the per-layer re-entry; the
   projections and attention are still per position and are the next
   optimisation.
+- The chunk's dense projections are batched with `prefill::project_rows` when
+  the work exceeds 2^18 multiply-adds, and the attention uses
+  `ops::cached_attention_multi` once per layer; below the threshold one
+  matvec per row is faster and keeps the tiny prefill bit-exact. Tiny timing
+  after batching: 1 pass 52.1 against 59.6 us/token, 3 passes 166.0 against
+  176.1. The tiny fixture takes the matvec branch, so the GEMM branch is only
+  exercised at published sizes.
+- The batched layer's block residual must slice the stack rows at the
+  position (`stack[row][position * hidden..]`); passing whole sequence rows to
+  `fill_flat` reads position 0 for every position and moves layer 1 by
+  1.7e-1.
 - A prefill layer row must set the plan's `input` as well as `x`: the block
   residual reads `input` as its partial state. Setting only `x` leaves the
   previous token's input in place and moves the logits by 0.48.

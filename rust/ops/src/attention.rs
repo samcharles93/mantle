@@ -118,8 +118,9 @@ pub struct CachedAttentionGeometry {
     pub heads: usize,
     pub kv_heads: usize,
     pub head_dim: usize,
-    /// The query position; the cache holds `position + 1` keys.
+    /// The first query position; a single call uses `count = 1`.
     pub position: usize,
+    pub count: usize,
     pub mask: AttentionMask,
     pub scaling: f32,
 }
@@ -159,6 +160,7 @@ pub fn cached_attention(
         kv_heads,
         head_dim,
         position,
+        count: _,
         mask,
         scaling,
     } = geometry;
@@ -267,6 +269,87 @@ pub fn cached_attention(
     Ok(())
 }
 
+/// A batch of contiguous queries against one cache, positions `start..start+count`.
+pub struct CachedAttentionBatch<'a> {
+    /// `[count, heads * head_dim]`.
+    pub queries: &'a [f32],
+    pub keys: &'a [f32],
+    pub values: &'a [f32],
+    /// `[count, heads]`.
+    pub sinks: Option<&'a [f32]>,
+    /// `[count, heads * d_rel]` states, the `[d_rel, extent]` table, and `d_rel`.
+    pub bias: Option<(&'a [f32], &'a [f32], usize)>,
+}
+
+/// Runs `count` contiguous queries against one cache by reusing
+/// [`cached_attention`] for each; every query's mask and bias are evaluated at
+/// its own position.
+pub fn cached_attention_multi(
+    out: &mut [f32],
+    batch: CachedAttentionBatch<'_>,
+    scores: &mut [f32],
+    geometry: CachedAttentionGeometry,
+) -> Result<(), String> {
+    let CachedAttentionBatch {
+        queries,
+        keys,
+        values,
+        sinks,
+        bias,
+    } = batch;
+    let count = geometry.count;
+    let width = geometry
+        .heads
+        .checked_mul(geometry.head_dim)
+        .ok_or_else(|| "ops: attention query width overflows".to_string())?;
+    if count == 0
+        || queries.len() < count * width
+        || out.len() < count * width
+        || sinks.is_some_and(|sinks| sinks.len() < count * geometry.heads)
+        || bias.is_some_and(|(states, _, d_rel)| states.len() < count * geometry.heads * d_rel)
+    {
+        return Err(format!(
+            "ops: cached attention batch shape mismatch: count {count}, width {width}, \
+             queries {}, outputs {}, sinks {}",
+            queries.len(),
+            out.len(),
+            sinks.map_or(0, |sinks| sinks.len())
+        ));
+    }
+    for query in 0..count {
+        let per_query = CachedAttentionGeometry {
+            heads: geometry.heads,
+            kv_heads: geometry.kv_heads,
+            head_dim: geometry.head_dim,
+            position: geometry.position + query,
+            count: 1,
+            mask: geometry.mask,
+            scaling: geometry.scaling,
+        };
+        let sink_slice = sinks.map(|sinks| {
+            let begin = query * geometry.heads;
+            &sinks[begin..begin + geometry.heads]
+        });
+        let bias_slice = bias.map(|(states, table, d_rel)| {
+            let begin = query * geometry.heads * d_rel;
+            (&states[begin..begin + geometry.heads * d_rel], table, d_rel)
+        });
+        cached_attention(
+            &mut out[query * width..(query + 1) * width],
+            CachedAttentionInputs {
+                query: &queries[query * width..(query + 1) * width],
+                keys,
+                values,
+                sinks: sink_slice,
+                bias: bias_slice,
+            },
+            scores,
+            per_query,
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,6 +410,7 @@ mod tests {
             kv_heads: 1,
             head_dim: 1,
             position,
+            count: 1,
             mask,
             scaling: 1.0,
         }
@@ -442,6 +526,7 @@ mod tests {
             kv_heads: 1,
             head_dim: 1,
             position: 0,
+            count: 1,
             mask: AttentionMask::Causal,
             scaling: 1.0,
         };
@@ -462,5 +547,57 @@ mod tests {
         .expect("attention");
         assert!((out[0] - 7.0).abs() < 1e-4, "{out:?}");
         assert!((out[1] - 7.0).abs() < 1e-4, "{out:?}");
+    }
+
+    #[test]
+    fn cached_attention_multi_matches_individual_queries() {
+        // Three queries over four keys, a window of three and a distance bias.
+        let geometry = |position: usize, count: usize| CachedAttentionGeometry {
+            heads: 1,
+            kv_heads: 1,
+            head_dim: 2,
+            position,
+            count,
+            mask: AttentionMask::CausalWindow(3),
+            scaling: 0.5,
+        };
+        let queries = [0.1f32, 0.2, 0.3, -0.1, -0.2, 0.4];
+        let keys: Vec<f32> = (0..8).map(|index| index as f32 * 0.1 - 0.3).collect();
+        let values: Vec<f32> = (0..8).map(|index| index as f32 * 0.2 + 0.1).collect();
+        let sinks = [0.5f32, -0.2, 0.0];
+        let states = [0.3f32, -0.4, 0.7];
+        let table = [1.0f32, 2.0, 3.0, 4.0];
+        let mut multi_out = [0.0f32; 6];
+        let mut scores = [0.0f32; 8];
+        cached_attention_multi(
+            &mut multi_out,
+            CachedAttentionBatch {
+                queries: &queries,
+                keys: &keys,
+                values: &values,
+                sinks: Some(&sinks),
+                bias: Some((&states, &table, 1)),
+            },
+            &mut scores,
+            geometry(0, 3),
+        )
+        .expect("multi");
+        for query in 0..3 {
+            let mut single = [0.0f32; 2];
+            cached_attention(
+                &mut single,
+                CachedAttentionInputs {
+                    query: &queries[query * 2..(query + 1) * 2],
+                    keys: &keys,
+                    values: &values,
+                    sinks: Some(&sinks[query..query + 1]),
+                    bias: Some((&states[query..query + 1], &table, 1)),
+                },
+                &mut scores,
+                geometry(query, 1),
+            )
+            .expect("single");
+            assert_eq!(&multi_out[query * 2..(query + 1) * 2], &single);
+        }
     }
 }
