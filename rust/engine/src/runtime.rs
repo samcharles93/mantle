@@ -115,6 +115,54 @@ impl ConvKernel {
     }
 }
 
+/// The block-attention residual queries for one layer: the attention input
+/// rows (three on a full layer, one on a sliding layer) and the FFN input row.
+pub struct BlockResidualQueries {
+    pub attn: LoadedVec,
+    pub attn_rows: usize,
+    pub ffn: LoadedVec,
+}
+
+/// Relative-position bias weights, clip scale, projection and extent.
+pub struct RelativeBias {
+    pub w: Weight,
+    pub clip_scale: LoadedVec,
+    pub proj: Weight,
+    pub extent: usize,
+}
+
+/// A dynamic depthwise convolution: a static `[kernel, channels]` table in
+/// backward-distance order plus a per-token projection.
+pub struct DynamicConv {
+    pub static_w: Vec<f32>,
+    pub weight_proj: Weight,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub kernel: usize,
+}
+
+/// A depthwise convolution's weights. Its state belongs to the execution plan.
+pub enum DepthwiseConv {
+    Static(ConvKernel),
+    Dynamic(DynamicConv),
+}
+
+impl DepthwiseConv {
+    pub fn channels(&self) -> usize {
+        match self {
+            Self::Static(kernel) => kernel.rows,
+            Self::Dynamic(dynamic) => dynamic.heads * dynamic.head_dim,
+        }
+    }
+
+    pub fn kernel(&self) -> usize {
+        match self {
+            Self::Static(kernel) => kernel.cols,
+            Self::Dynamic(dynamic) => dynamic.kernel,
+        }
+    }
+}
+
 /// The recurrent short-conv block of one LFM2/LFM3 layer.
 ///
 /// `state` is Go's `ShortConvState.Buf`: `(kernel_len - 1) * hidden` floats, the
@@ -498,6 +546,8 @@ pub struct ModelConfig {
     pub context_length: usize,
     pub vocab_size: usize,
     pub sliding_window: usize,
+    /// The layer spacing the block-attention residual groups; 0 when unused.
+    pub block_residual_layers: usize,
     pub layer_types: Vec<String>,
     pub attention_bias: bool,
     pub hidden_act: String,
@@ -597,6 +647,8 @@ pub struct Gemma4MoELayer {
 pub struct Layer {
     pub index: usize,
     pub is_recurrent: bool,
+    /// Query head count resolved from the config, one source for every layer.
+    pub head_count: usize,
     pub head_kv: usize,
     pub head_dim: usize,
     pub kv_head_dim: usize,
@@ -646,6 +698,24 @@ pub struct Layer {
 
     pub attn_gate: Option<Weight>,
 
+    /// The block-attention residual queries for this layer.
+    pub block_residual: Option<BlockResidualQueries>,
+    /// Relative-position bias weights and extent.
+    pub relative_bias: Option<RelativeBias>,
+    /// The attention sink projection, one row per head.
+    pub attn_sink: Option<Weight>,
+    /// The query L2 clip scale, `[heads * head_dim]`.
+    pub q_l2_clip: Option<LoadedVec>,
+    /// The key and value input norms of a full layer.
+    pub key_input_norm: Option<LoadedVec>,
+    pub value_input_norm: Option<LoadedVec>,
+    /// The key and value depthwise convolutions.
+    pub key_conv: Option<DepthwiseConv>,
+    pub value_conv: Option<DepthwiseConv>,
+    /// The post-attention and post-FFN depthwise convolutions.
+    pub post_attn_conv: Option<DepthwiseConv>,
+    pub post_ffn_conv: Option<DepthwiseConv>,
+
     /// The recurrent short-conv block; set exactly when `is_recurrent` and the
     /// layer is an LFM2/LFM3 conv layer.
     pub short_conv: Option<ShortConvLayer>,
@@ -661,9 +731,9 @@ pub struct Layer {
     /// A mixture-of-experts FFN block that replaces the dense FFN.
     pub moe: Option<MoELayer>,
 
-    pub ffn_up: Weight,
-    pub ffn_gate: Weight,
-    pub ffn_down: Weight,
+    pub ffn_up: Option<Weight>,
+    pub ffn_gate: Option<Weight>,
+    pub ffn_down: Option<Weight>,
 
     pub attn_cache: AttnCache,
 }
@@ -726,6 +796,10 @@ pub struct Instance {
     pub layers: Vec<Layer>,
 
     pub max_context: usize,
+    /// The embedding norm, when the architecture has one.
+    pub embedding_norm: Option<LoadedVec>,
+    /// The final block-attention residual query.
+    pub attention_residual_output_query: Option<LoadedVec>,
     pub rms_epsilon: f32,
     pub head_dim: usize,
     pub head_count: usize,

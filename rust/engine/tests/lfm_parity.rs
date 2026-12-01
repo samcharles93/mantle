@@ -314,9 +314,18 @@ fn layer_tensors(layer: &Layer) -> Vec<TensorRef> {
             out.push(weight_ref(field("attn_gate"), gate));
         }
     }
-    out.push(weight_ref(field("ffn_gate"), &layer.ffn_gate));
-    out.push(weight_ref(field("ffn_down"), &layer.ffn_down));
-    out.push(weight_ref(field("ffn_up"), &layer.ffn_up));
+    out.push(weight_ref(
+        field("ffn_gate"),
+        layer.ffn_gate.as_ref().expect("dense ffn gate"),
+    ));
+    out.push(weight_ref(
+        field("ffn_down"),
+        layer.ffn_down.as_ref().expect("dense ffn down"),
+    ));
+    out.push(weight_ref(
+        field("ffn_up"),
+        layer.ffn_up.as_ref().expect("dense ffn up"),
+    ));
     if layer.is_recurrent {
         let conv = layer.short_conv.as_ref().expect("recurrent short-conv");
         out.push(TensorRef {

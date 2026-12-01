@@ -535,9 +535,18 @@ fn layer_tensors(layer: &Layer) -> Vec<TensorRef> {
     if let Some(wo) = &layer.wo {
         out.push(weight_ref(&field("wo"), wo));
     }
-    out.push(weight_ref(&field("ffn_gate"), &layer.ffn_gate));
-    out.push(weight_ref(&field("ffn_up"), &layer.ffn_up));
-    out.push(weight_ref(&field("ffn_down"), &layer.ffn_down));
+    out.push(weight_ref(
+        &field("ffn_gate"),
+        layer.ffn_gate.as_ref().expect("dense ffn gate"),
+    ));
+    out.push(weight_ref(
+        &field("ffn_up"),
+        layer.ffn_up.as_ref().expect("dense ffn up"),
+    ));
+    out.push(weight_ref(
+        &field("ffn_down"),
+        layer.ffn_down.as_ref().expect("dense ffn down"),
+    ));
     if let Some(mamba) = &layer.mamba {
         out.push(weight_ref(&field("mamba_in_proj"), &mamba.in_proj));
         out.push(weight_ref(&field("mamba_out_proj"), &mamba.out_proj));

@@ -940,7 +940,12 @@ impl Model {
         } = self;
         let layer = &instance.layers[index];
         let hidden = instance.config.embedding_length;
-        let ffn_len = layer.ffn_up.rows();
+        let (Some(up_weight), Some(gate_weight), Some(down_weight)) =
+            (&layer.ffn_up, &layer.ffn_gate, &layer.ffn_down)
+        else {
+            return Err(shape_error("gemma4 ffn", "missing dense FFN"));
+        };
+        let ffn_len = up_weight.rows();
         let use_gelu = layer.ffn_activation.to_ascii_lowercase().contains("gelu");
 
         // `roundedDenseFFN`: gate/up, BF16 round both, exact activation,
@@ -958,21 +963,21 @@ impl Model {
             } = scratch;
             if ffn_len > ffn_up.len() || ffn_len > ffn_gate.len() || ffn_len > ffn_act.len() {
                 return Err(shape_error(
-                    layer.ffn_up.name(),
+                    up_weight.name(),
                     "FFN scratch shorter than the layer width",
                 ));
             }
             let x = &norm[..hidden];
             matvec(
                 &mut ffn_up[..ffn_len],
-                &layer.ffn_up,
+                up_weight,
                 x,
                 quant_q16,
                 quant_scales,
             )?;
             matvec(
                 &mut ffn_gate[..ffn_len],
-                &layer.ffn_gate,
+                gate_weight,
                 x,
                 quant_q16,
                 quant_scales,
@@ -990,7 +995,7 @@ impl Model {
             }
             matvec(
                 &mut norm2[..hidden],
-                &layer.ffn_down,
+                down_weight,
                 &ffn_act[..ffn_len],
                 quant_q16,
                 quant_scales,
@@ -1297,24 +1302,28 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
             check_vec(norm, hidden, "post norm")?;
         }
 
-        // Every layer, conv included, carries a SwiGLU FFN.
-        let ffn_len = layer.ffn_up.rows();
-        if ffn_len == 0 {
-            return Err(shape_error(layer.ffn_up.name(), "zero FFN width"));
-        }
-        check_mat(&layer.ffn_up, ffn_len, hidden, &label("ffn_up"))?;
-        check_mat(&layer.ffn_gate, ffn_len, hidden, &label("ffn_gate"))?;
-        check_mat(&layer.ffn_down, hidden, ffn_len, &label("ffn_down"))?;
-        max_ffn = max_ffn.max(ffn_len);
-        for weight in [
-            Some(&layer.ffn_up),
-            Some(&layer.ffn_gate),
-            Some(&layer.ffn_down),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
+        // A layer has a dense SwiGLU FFN, a routed block, or both.
+        match (&layer.ffn_up, &layer.ffn_gate, &layer.ffn_down) {
+            (Some(up), Some(gate), Some(down)) => {
+                let ffn_len = up.rows();
+                if ffn_len == 0 {
+                    return Err(shape_error(up.name(), "zero FFN width"));
+                }
+                check_mat(up, ffn_len, hidden, &label("ffn_up"))?;
+                check_mat(gate, ffn_len, hidden, &label("ffn_gate"))?;
+                check_mat(down, hidden, ffn_len, &label("ffn_down"))?;
+                max_ffn = max_ffn.max(ffn_len);
+                for weight in [up, gate, down] {
+                    quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
+                }
+            }
+            (None, None, None) if layer.moe.is_some() => {}
+            _ => {
+                return Err(shape_error(
+                    &label("ffn"),
+                    "dense FFN weights are incomplete",
+                ));
+            }
         }
 
         if let Some(delta) = &layer.delta_net {
@@ -3436,7 +3445,15 @@ fn ffn_project(
 fn ffn(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), ForwardError> {
     let layer = &instance.layers[index];
     let hidden = instance.config.embedding_length;
-    let ffn_len = layer.ffn_up.rows();
+    let (Some(up_weight), Some(gate_weight), Some(down_weight)) =
+        (&layer.ffn_up, &layer.ffn_gate, &layer.ffn_down)
+    else {
+        return Err(shape_error(
+            &format!("layer {index} ffn"),
+            "missing dense FFN",
+        ));
+    };
+    let ffn_len = up_weight.rows();
 
     let Scratch {
         norm,
@@ -3450,7 +3467,7 @@ fn ffn(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), F
     } = scratch;
     if ffn_len > ffn_up.len() || ffn_len > ffn_gate.len() || ffn_len > ffn_act.len() {
         return Err(shape_error(
-            layer.ffn_up.name(),
+            up_weight.name(),
             "FFN scratch shorter than the layer width",
         ));
     }
@@ -3458,7 +3475,7 @@ fn ffn(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), F
     let gate_timer = profile::scope(Phase::GateUp);
     matvec_group(
         [&mut ffn_up[..ffn_len], &mut ffn_gate[..ffn_len]],
-        [&layer.ffn_up, &layer.ffn_gate],
+        [up_weight, gate_weight],
         x,
         quant_q16,
         quant_scales,
@@ -3480,7 +3497,7 @@ fn ffn(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), F
     let _down = profile::scope(Phase::Down);
     matvec(
         &mut norm2[..hidden],
-        &layer.ffn_down,
+        down_weight,
         &ffn_act[..ffn_len],
         quant_q16,
         quant_scales,

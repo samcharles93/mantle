@@ -573,12 +573,6 @@ fn load_model_with_spec(
     if ffn_length <= 0 {
         ffn_length = infer_ffn_length(model, names, 0);
     }
-    if ffn_length <= 0 {
-        return Err(LoadError::Shape {
-            name: "config".to_string(),
-            message: "intermediate_size missing and could not infer ffn length".to_string(),
-        });
-    }
     if cfg.moe_intermediate_size > 0 {
         let num_shared = if cfg.num_shared_experts <= 0 {
             1
@@ -589,6 +583,12 @@ fn load_model_with_spec(
         ffn_length = ffn_length
             .max(shared_intermediate)
             .max(cfg.moe_intermediate_size);
+    }
+    if ffn_length <= 0 {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: "intermediate_size missing and could not infer ffn length".to_string(),
+        });
     }
     let ffn_length = to_usize(ffn_length, "ffn_length")?;
 
@@ -643,6 +643,10 @@ fn load_model_with_spec(
         context_length: max_position,
         vocab_size,
         sliding_window: to_usize(cfg.sliding_window.max(0), "sliding_window")?,
+        block_residual_layers: to_usize(
+            cfg.n_layers_per_attn_res_block.max(0),
+            "n_layers_per_attn_res_block",
+        )?,
         layer_types: layer_types.clone(),
         attention_bias: cfg.attention_bias,
         hidden_act: cfg.hidden_activation.clone(),
@@ -675,6 +679,16 @@ fn load_model_with_spec(
     };
 
     let output_norm = load_vec(model, &names.output_norm)?;
+    let embedding_norm = if names.embedding_norm.is_empty() {
+        None
+    } else {
+        Some(load_vec(model, &names.embedding_norm)?)
+    };
+    let attention_residual_output_query = if names.attention_residual_output.is_empty() {
+        None
+    } else {
+        Some(load_vec(model, &names.attention_residual_output)?)
+    };
     let (embeddings, output) =
         match shared {
             Some(shared) => (shared.embeddings, shared.output),
@@ -734,6 +748,8 @@ fn load_model_with_spec(
         output,
         layers,
         max_context,
+        embedding_norm,
+        attention_residual_output_query,
         rms_epsilon: rms_epsilon as f32,
         head_dim: max_head_dim,
         head_count,
@@ -918,9 +934,8 @@ fn lm_head_multiplier(cfg: &HFConfig) -> f64 {
 fn ensure_supported_arch(spec: &ArchSpec) -> Result<(), LoadError> {
     match spec.name.as_str() {
         "llama" | "qwen3" | "mistral" | "smollm3" | "lfm2" | "lfm3" | "lfm3_omni"
-        | "gemma3_text" | "gemma4" | "qwen3_5" | "granite" | "granitemoehybrid" | "falcon_h1" => {
-            Ok(())
-        }
+        | "gemma3_text" | "gemma4" | "qwen3_5" | "granite" | "granitemoehybrid" | "falcon_h1"
+        | "inkling2_loop" => Ok(()),
         other => Err(LoadError::Unsupported(format!(
             "architecture {other} is outside the implemented text slice"
         ))),
@@ -1307,6 +1322,282 @@ fn is_non_attention_layer_type(layer_type: &str) -> bool {
     }
 }
 
+/// The mechanism-specific blocks a block-attention layer adds to `Layer`.
+#[derive(Default)]
+struct BlockAttentionFields {
+    block_residual: Option<crate::runtime::BlockResidualQueries>,
+    relative_bias: Option<crate::runtime::RelativeBias>,
+    attn_sink: Option<Weight>,
+    q_l2_clip: Option<LoadedVec>,
+    key_input_norm: Option<LoadedVec>,
+    value_input_norm: Option<LoadedVec>,
+    key_conv: Option<crate::runtime::DepthwiseConv>,
+    value_conv: Option<crate::runtime::DepthwiseConv>,
+    post_attn_conv: Option<crate::runtime::DepthwiseConv>,
+    post_ffn_conv: Option<crate::runtime::DepthwiseConv>,
+}
+
+/// A 1-D or row-major query tensor decoded like a norm, with its row count
+/// checked against the layer geometry.
+fn load_query_rows(
+    model: &ModelFile,
+    name: &str,
+    width: usize,
+    rows: usize,
+) -> Result<LoadedVec, LoadError> {
+    let entry = model.tensor(name).ok_or_else(|| LoadError::MissingTensor {
+        name: name.to_string(),
+    })?;
+    let dtype = entry.dtype;
+    let values = model.read_f32(name)?;
+    if width == 0 || values.len() != rows * width {
+        return Err(LoadError::Shape {
+            name: name.to_string(),
+            message: format!("{} values, expected {rows} rows of {width}", values.len()),
+        });
+    }
+    Ok(LoadedVec {
+        name: name.to_string(),
+        dtype,
+        values,
+    })
+}
+
+/// A depthwise convolution: the sliding form stores one `[channels, 1,
+/// kernel]` tensor, the full form a `[kernel, channels]` static table plus a
+/// per-token projection.
+struct DepthwiseConvNames<'a> {
+    static_weight: Option<&'a mantle_model::NameFn>,
+    dynamic_static: Option<&'a mantle_model::NameFn>,
+    dynamic_proj: Option<&'a mantle_model::NameFn>,
+}
+
+struct DepthwiseConvGeometry {
+    index: usize,
+    full: bool,
+    channels: usize,
+    heads: usize,
+    head_dim: usize,
+    hidden: usize,
+    kernel: usize,
+}
+
+fn load_depthwise_conv(
+    model: &ModelFile,
+    names: DepthwiseConvNames<'_>,
+    geometry: DepthwiseConvGeometry,
+    opts: &LoadOptions,
+) -> Result<crate::runtime::DepthwiseConv, LoadError> {
+    let DepthwiseConvGeometry {
+        index,
+        full,
+        channels,
+        heads,
+        head_dim,
+        hidden,
+        kernel,
+    } = geometry;
+    if !full {
+        let name = names.static_weight.ok_or_else(|| {
+            LoadError::Unsupported(format!(
+                "layer {index}: sliding depthwise convolution name is not defined"
+            ))
+        })?(index as i64);
+        let conv = load_conv_kernel(model, &name)?;
+        if conv.rows != channels || conv.cols != kernel {
+            return Err(LoadError::Shape {
+                name,
+                message: format!(
+                    "depthwise convolution is [{} channels, {} taps], expected [{channels}, {kernel}]",
+                    conv.rows, conv.cols
+                ),
+            });
+        }
+        return Ok(crate::runtime::DepthwiseConv::Static(conv));
+    }
+    let static_name = names.dynamic_static.ok_or_else(|| {
+        LoadError::Unsupported(format!(
+            "layer {index}: dynamic depthwise static table name is not defined"
+        ))
+    })?(index as i64);
+    let proj_name = names.dynamic_proj.ok_or_else(|| {
+        LoadError::Unsupported(format!(
+            "layer {index}: dynamic depthwise projection name is not defined"
+        ))
+    })?(index as i64);
+    let static_w = model.read_f32(&static_name)?;
+    if static_w.len() != kernel * channels {
+        return Err(LoadError::Shape {
+            name: static_name,
+            message: format!(
+                "{} values, expected {kernel} taps over {channels} channels",
+                static_w.len()
+            ),
+        });
+    }
+    let weight_proj = load_mat(model, &proj_name, true, opts)?;
+    if weight_proj.rows() != heads * kernel || weight_proj.cols() != hidden {
+        return Err(LoadError::Shape {
+            name: proj_name,
+            message: format!(
+                "projection is [{},{}], expected [{} , {hidden}]",
+                weight_proj.rows(),
+                weight_proj.cols(),
+                heads * kernel
+            ),
+        });
+    }
+    Ok(crate::runtime::DepthwiseConv::Dynamic(
+        crate::runtime::DynamicConv {
+            static_w,
+            weight_proj,
+            heads,
+            head_dim,
+            kernel,
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_block_attention_fields(
+    model: &ModelFile,
+    cfg: &HFConfig,
+    names: &ArchNames,
+    index: usize,
+    lc: &LayerLoadConfig,
+    hidden: usize,
+    opts: &LoadOptions,
+) -> Result<BlockAttentionFields, LoadError> {
+    let Some(attn_query) = &names.block_residual_attn else {
+        return Ok(BlockAttentionFields::default());
+    };
+    let i = index as i64;
+    let full = lc.attn_type == "full_attention";
+    let kernel = to_usize(cfg.conv_kernel_size, "conv_kernel_size")?;
+    let kv_dim = lc
+        .head_kv
+        .checked_mul(lc.head_dim)
+        .ok_or_else(|| LoadError::Shape {
+            name: format!("layer {index}"),
+            message: "kv width overflows".to_string(),
+        })?;
+
+    let block_residual = if index == 0 {
+        // Layer 0 has no attention query: its input is the embedding.
+        None
+    } else {
+        let attn_name = attn_query(i - 1);
+        let rows = if full { 3 } else { 1 };
+        let attn = load_query_rows(model, &attn_name, hidden, rows)?;
+        let ffn_name = require_name(&names.block_residual_ffn, i, "block residual ffn query")?;
+        let ffn = load_query_rows(model, &ffn_name, hidden, 1)?;
+        Some(crate::runtime::BlockResidualQueries {
+            attn,
+            attn_rows: rows,
+            ffn,
+        })
+    };
+
+    let rel_w_name = require_name(&names.rel_bias_w, i, "relative bias w")?;
+    let rel_clip_name = require_name(&names.rel_bias_clip, i, "relative bias clip")?;
+    let rel_proj_name = require_name(&names.rel_bias_proj, i, "relative bias projection")?;
+    let d_rel = to_usize(cfg.d_rel, "d_rel")?;
+    let relative_bias = crate::runtime::RelativeBias {
+        w: load_mat(model, &rel_w_name, true, opts)?,
+        clip_scale: load_query_rows(model, &rel_clip_name, d_rel, lc.head_count)?,
+        proj: load_mat(model, &rel_proj_name, true, opts)?,
+        extent: lc.rel_bias_extent,
+    };
+
+    let sink_name = require_name(&names.attn_sink, i, "attention sink")?;
+    let attn_sink = load_mat(model, &sink_name, true, opts)?;
+    let q_clip_name = require_name(&names.q_l2_clip, i, "query clip scale")?;
+    let q_l2_clip = load_query_rows(model, &q_clip_name, lc.head_dim, lc.head_count)?;
+
+    let (key_input_norm, value_input_norm) = if full {
+        let key_name = require_name(&names.key_input_norm, i, "key input norm")?;
+        let value_name = require_name(&names.value_input_norm, i, "value input norm")?;
+        (
+            Some(load_vec(model, &key_name)?),
+            Some(load_vec(model, &value_name)?),
+        )
+    } else {
+        (None, None)
+    };
+
+    let key_conv = load_depthwise_conv(
+        model,
+        DepthwiseConvNames {
+            static_weight: names.key_conv.as_ref(),
+            dynamic_static: names.key_conv_static.as_ref(),
+            dynamic_proj: names.key_conv_proj.as_ref(),
+        },
+        DepthwiseConvGeometry {
+            index,
+            full,
+            channels: kv_dim,
+            heads: lc.head_kv,
+            head_dim: lc.head_dim,
+            hidden,
+            kernel,
+        },
+        opts,
+    )?;
+    let value_conv = load_depthwise_conv(
+        model,
+        DepthwiseConvNames {
+            static_weight: names.value_conv.as_ref(),
+            dynamic_static: names.value_conv_static.as_ref(),
+            dynamic_proj: names.value_conv_proj.as_ref(),
+        },
+        DepthwiseConvGeometry {
+            index,
+            full,
+            channels: kv_dim,
+            heads: lc.head_kv,
+            head_dim: lc.head_dim,
+            hidden,
+            kernel,
+        },
+        opts,
+    )?;
+    let post_attn_name = require_name(&names.post_attn_conv, i, "post-attention convolution")?;
+    let post_attn = load_conv_kernel(model, &post_attn_name)?;
+    if post_attn.rows != hidden || post_attn.cols != kernel {
+        return Err(LoadError::Shape {
+            name: post_attn_name,
+            message: format!(
+                "post-attention convolution is [{} channels, {} taps], expected [{hidden}, {kernel}]",
+                post_attn.rows, post_attn.cols
+            ),
+        });
+    }
+    let post_ffn_name = require_name(&names.post_ffn_conv, i, "post-FFN convolution")?;
+    let post_ffn = load_conv_kernel(model, &post_ffn_name)?;
+    if post_ffn.rows != hidden || post_ffn.cols != kernel {
+        return Err(LoadError::Shape {
+            name: post_ffn_name,
+            message: format!(
+                "post-FFN convolution is [{} channels, {} taps], expected [{hidden}, {kernel}]",
+                post_ffn.rows, post_ffn.cols
+            ),
+        });
+    }
+
+    Ok(BlockAttentionFields {
+        block_residual,
+        relative_bias: Some(relative_bias),
+        attn_sink: Some(attn_sink),
+        q_l2_clip: Some(q_l2_clip),
+        key_input_norm,
+        value_input_norm,
+        key_conv: Some(key_conv),
+        value_conv: Some(value_conv),
+        post_attn_conv: Some(crate::runtime::DepthwiseConv::Static(post_attn)),
+        post_ffn_conv: Some(crate::runtime::DepthwiseConv::Static(post_ffn)),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_layer(
     model: &ModelFile,
@@ -1327,11 +1618,19 @@ fn load_layer(
         )));
     }
 
-    let attn_candidates = norm_candidates(
-        names.attn_norm.as_ref(),
-        names.attn_norm_candidates.as_ref(),
-        i,
-    );
+    // A full layer's pre-attention input norm is the query input norm; it
+    // plays the same role as the single sliding-layer `attn_norm`.
+    let attn_candidates = if lc.attn_type == "full_attention"
+        && let Some(q_input_norm) = &names.q_input_norm
+    {
+        vec![q_input_norm(i)]
+    } else {
+        norm_candidates(
+            names.attn_norm.as_ref(),
+            names.attn_norm_candidates.as_ref(),
+            i,
+        )
+    };
     let attn_norm = require_vec_candidates(
         model,
         &attn_candidates,
@@ -1361,44 +1660,50 @@ fn load_layer(
         None => None,
     };
 
-    let (ffn_gate, ffn_up, ffn_down) = if let Some(name_fn) = &names.ffn_gate_up {
-        let fused = load_mat(model, &name_fn(i), true, opts)?;
-        let (rows, cols) = fused.mat().rows_cols();
-        if !rows.is_multiple_of(2) || cols == 0 {
-            return Err(LoadError::Shape {
-                name: name_fn(i),
-                message: format!("fused gate+up is [{rows},{cols}], want even rows"),
-            });
-        }
-        let (gate, up) = split_fused_gate_up(fused)?;
-        let down = load_mat(
-            model,
-            &require_name(&names.ffn_down, i, "ffn_down")?,
-            true,
-            opts,
-        )?;
-        (gate, up, down)
+    let dense_ffn = if names.ffn_gate_up.is_some() || names.ffn_gate.is_some() {
+        let (gate, up, down) = if let Some(name_fn) = &names.ffn_gate_up {
+            let fused = load_mat(model, &name_fn(i), true, opts)?;
+            let (rows, cols) = fused.mat().rows_cols();
+            if !rows.is_multiple_of(2) || cols == 0 {
+                return Err(LoadError::Shape {
+                    name: name_fn(i),
+                    message: format!("fused gate+up is [{rows},{cols}], want even rows"),
+                });
+            }
+            let (gate, up) = split_fused_gate_up(fused)?;
+            let down = load_mat(
+                model,
+                &require_name(&names.ffn_down, i, "ffn_down")?,
+                true,
+                opts,
+            )?;
+            (gate, up, down)
+        } else {
+            let gate = load_mat(
+                model,
+                &require_name(&names.ffn_gate, i, "ffn_gate")?,
+                true,
+                opts,
+            )?;
+            let down = load_mat(
+                model,
+                &require_name(&names.ffn_down, i, "ffn_down")?,
+                true,
+                opts,
+            )?;
+            let up = load_mat(
+                model,
+                &require_name(&names.ffn_up, i, "ffn_up")?,
+                true,
+                opts,
+            )?;
+            (gate, up, down)
+        };
+        (Some(gate), Some(up), Some(down))
     } else {
-        let gate = load_mat(
-            model,
-            &require_name(&names.ffn_gate, i, "ffn_gate")?,
-            true,
-            opts,
-        )?;
-        let down = load_mat(
-            model,
-            &require_name(&names.ffn_down, i, "ffn_down")?,
-            true,
-            opts,
-        )?;
-        let up = load_mat(
-            model,
-            &require_name(&names.ffn_up, i, "ffn_up")?,
-            true,
-            opts,
-        )?;
-        (gate, up, down)
+        (None, None, None)
     };
+    let (ffn_gate, ffn_up, ffn_down) = dense_ffn;
 
     let head_dim = lc.head_dim;
     let hidden = to_usize(cfg.hidden_size, "hidden_size")?;
@@ -1411,6 +1716,7 @@ fn load_layer(
             return Ok(Layer {
                 index,
                 is_recurrent: true,
+                head_count: lc.head_count,
                 head_kv: 0,
                 head_dim,
                 kv_head_dim: head_dim,
@@ -1446,6 +1752,16 @@ fn load_layer(
                 wk_bias: None,
                 wv_bias: None,
                 attn_gate: None,
+                block_residual: None,
+                relative_bias: None,
+                attn_sink: None,
+                q_l2_clip: None,
+                key_input_norm: None,
+                value_input_norm: None,
+                key_conv: None,
+                value_conv: None,
+                post_attn_conv: None,
+                post_ffn_conv: None,
                 short_conv: None,
                 delta_net: Some(delta),
                 mamba: None,
@@ -1523,6 +1839,7 @@ fn load_layer(
         return Ok(Layer {
             index,
             is_recurrent: true,
+            head_count: lc.head_count,
             head_kv: 0,
             head_dim,
             kv_head_dim: head_dim,
@@ -1557,6 +1874,16 @@ fn load_layer(
             wk_bias: None,
             wv_bias: None,
             attn_gate: None,
+            block_residual: None,
+            relative_bias: None,
+            attn_sink: None,
+            q_l2_clip: None,
+            key_input_norm: None,
+            value_input_norm: None,
+            key_conv: None,
+            value_conv: None,
+            post_attn_conv: None,
+            post_ffn_conv: None,
             short_conv: Some(ShortConvLayer {
                 kernel,
                 in_proj,
@@ -1806,23 +2133,39 @@ fn load_layer(
         None
     };
 
+    let block_attention = names.block_residual_attn.is_some();
+    let block_fields = load_block_attention_fields(model, cfg, names, index, lc, hidden, opts)?;
+    if ffn_up.is_none() && moe.is_none() {
+        return Err(LoadError::Shape {
+            name: format!("layer {index}"),
+            message: "has neither a dense FFN nor a routed block".to_string(),
+        });
+    }
     let kv_stride = lc.head_kv * head_dim;
     let mut cache_len = max_context;
     if lc.attn_type == "sliding_attention" && lc.attn_window > 0 && !lc.store_full_kv {
         cache_len = cache_len.min(lc.attn_window);
     }
-    let attn_cache = AttnCache::new(opts.cache_type, kv_stride, cache_len);
+    // A block-attention architecture's per-visit caches belong to its
+    // execution plan, so the layer's own cache stays empty.
+    let attn_cache = if block_attention {
+        AttnCache::new(opts.cache_type, 0, 0)
+    } else {
+        AttnCache::new(opts.cache_type, kv_stride, cache_len)
+    };
 
     Ok(Layer {
         index,
         is_recurrent: false,
+        head_count: lc.head_count,
         head_kv: lc.head_kv,
         head_dim,
         kv_head_dim: head_dim,
         attn_type: lc.attn_type.clone(),
         attn_window: lc.attn_window,
         attn_scale: lc.attn_scale,
-        no_rope: cfg.no_rope_layer_interval > 0 && (i + 1) % cfg.no_rope_layer_interval == 0,
+        no_rope: spec.no_rope
+            || (cfg.no_rope_layer_interval > 0 && (i + 1) % cfg.no_rope_layer_interval == 0),
         fused_q_gate,
         value_from_key: lc.value_from_key,
         apply_v_norm: lc.apply_v_norm,
@@ -1850,6 +2193,16 @@ fn load_layer(
         wk_bias,
         wv_bias,
         attn_gate,
+        block_residual: block_fields.block_residual,
+        relative_bias: block_fields.relative_bias,
+        attn_sink: block_fields.attn_sink,
+        q_l2_clip: block_fields.q_l2_clip,
+        key_input_norm: block_fields.key_input_norm,
+        value_input_norm: block_fields.value_input_norm,
+        key_conv: block_fields.key_conv,
+        value_conv: block_fields.value_conv,
+        post_attn_conv: block_fields.post_attn_conv,
+        post_ffn_conv: block_fields.post_ffn_conv,
         short_conv: None,
         delta_net: None,
         mamba,
@@ -3234,9 +3587,9 @@ mod tests {
     fn layer_checksums(index: usize, layer: &Layer) -> Vec<Value> {
         let items: [(&str, Option<&Weight>); 8] = [
             ("attn_gate", layer.attn_gate.as_ref()),
-            ("ffn_down", Some(&layer.ffn_down)),
-            ("ffn_gate", Some(&layer.ffn_gate)),
-            ("ffn_up", Some(&layer.ffn_up)),
+            ("ffn_down", layer.ffn_down.as_ref()),
+            ("ffn_gate", layer.ffn_gate.as_ref()),
+            ("ffn_up", layer.ffn_up.as_ref()),
             ("wk", layer.wk.as_ref()),
             ("wo", layer.wo.as_ref()),
             ("wq", layer.wq.as_ref()),
@@ -3350,30 +3703,28 @@ mod tests {
         }
         // A fused gate+up tensor is split into two row views that keep the same
         // source name; Go emits gate, up, down for that case and gate, down, up
-        // otherwise.
-        let fused = layer.ffn_gate.name() == layer.ffn_up.name();
-        tensors.push(weight_ref(
-            &format!("layers.{}.ffn_gate", layer.index),
-            &layer.ffn_gate,
-        ));
-        if fused {
+        // otherwise. A routed-only layer has no dense FFN entries.
+        if let (Some(gate), Some(up), Some(down)) =
+            (&layer.ffn_gate, &layer.ffn_up, &layer.ffn_down)
+        {
+            let fused = gate.name() == up.name();
             tensors.push(weight_ref(
-                &format!("layers.{}.ffn_up", layer.index),
-                &layer.ffn_up,
+                &format!("layers.{}.ffn_gate", layer.index),
+                gate,
             ));
-            tensors.push(weight_ref(
-                &format!("layers.{}.ffn_down", layer.index),
-                &layer.ffn_down,
-            ));
-        } else {
-            tensors.push(weight_ref(
-                &format!("layers.{}.ffn_down", layer.index),
-                &layer.ffn_down,
-            ));
-            tensors.push(weight_ref(
-                &format!("layers.{}.ffn_up", layer.index),
-                &layer.ffn_up,
-            ));
+            if fused {
+                tensors.push(weight_ref(&format!("layers.{}.ffn_up", layer.index), up));
+                tensors.push(weight_ref(
+                    &format!("layers.{}.ffn_down", layer.index),
+                    down,
+                ));
+            } else {
+                tensors.push(weight_ref(
+                    &format!("layers.{}.ffn_down", layer.index),
+                    down,
+                ));
+                tensors.push(weight_ref(&format!("layers.{}.ffn_up", layer.index), up));
+            }
         }
 
         json!({
@@ -3481,7 +3832,14 @@ mod tests {
         let mut raw = 0usize;
         let mut cached = 0usize;
         for layer in &on_disk.layers {
-            for weight in [&layer.ffn_gate, &layer.ffn_up, &layer.ffn_down] {
+            for weight in [
+                layer.ffn_gate.as_ref(),
+                layer.ffn_up.as_ref(),
+                layer.ffn_down.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 if matches!(weight.mat().dtype, DType::Q8) {
                     match weight {
                         Weight::QuantRaw { .. } => raw += 1,
@@ -3504,7 +3862,14 @@ mod tests {
         let resident = load_model(&path, 0, &options).expect("load resident");
         let mut resident_cached = 0usize;
         for layer in &resident.layers {
-            for weight in [&layer.ffn_gate, &layer.ffn_up, &layer.ffn_down] {
+            for weight in [
+                layer.ffn_gate.as_ref(),
+                layer.ffn_up.as_ref(),
+                layer.ffn_down.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 if weight.quant_cache().is_some() {
                     resident_cached += 1;
                 }
@@ -3646,8 +4011,15 @@ mod tests {
             "k6"
         );
         assert!(layer.wv.as_ref().expect("wv").quant_cache().is_some());
-        assert!(layer.ffn_down.quant_cache().is_some());
-        assert!(layer.ffn_gate.packed4().is_some());
+        assert!(
+            layer
+                .ffn_down
+                .as_ref()
+                .expect("down")
+                .quant_cache()
+                .is_some()
+        );
+        assert!(layer.ffn_gate.as_ref().expect("gate").packed4().is_some());
         // The lm_head is k6, so it also gets an int8 cache.
         assert_eq!(format!("{}", instance.output.mat().dtype), "k6");
         assert!(instance.output.quant_cache().is_some());
@@ -3714,6 +4086,7 @@ mod tests {
             context_length: 40960,
             vocab_size: 151936,
             sliding_window: 0,
+            block_residual_layers: 0,
             layer_types: Vec::new(),
             attention_bias: false,
             hidden_act: String::new(),
@@ -3749,6 +4122,51 @@ mod tests {
         assert_eq!(bits64(inv[0]), "0x3ff0000000000000");
         let expected_last = 1.0 / gomath::pow(1_000_000.0, 126.0 / 128.0);
         assert_eq!(inv[63].to_bits(), expected_last.to_bits());
+    }
+
+    /// The tiny Inkling container loads through the shared loader and lands
+    /// in the shared `Instance`/`Layer` fields.
+    #[test]
+    fn tiny_inkling_loads_into_the_shared_layers() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/inkling/tiny-model/tiny.mcf");
+        let instance = load_model(&path, 0, &LoadOptions::default()).expect("load tiny");
+        assert_eq!(instance.config.arch, "inkling2_loop");
+        assert_eq!(instance.layers.len(), 12);
+        assert_eq!(instance.config.block_residual_layers, 3);
+        assert!(instance.embedding_norm.is_some());
+        assert!(instance.attention_residual_output_query.is_some());
+
+        let sliding = &instance.layers[0];
+        assert!(
+            sliding.block_residual.is_none(),
+            "layer 0 has no attention query"
+        );
+        assert_eq!(sliding.head_count, 4);
+        assert_eq!(sliding.head_kv, 2);
+        assert!(sliding.relative_bias.is_some());
+        assert!(sliding.attn_sink.is_some());
+        assert!(sliding.q_l2_clip.is_some());
+        assert!(sliding.key_input_norm.is_none());
+        assert!(matches!(
+            sliding.key_conv,
+            Some(crate::runtime::DepthwiseConv::Static(_))
+        ));
+        assert!(sliding.ffn_up.is_none());
+        assert!(sliding.moe.is_some());
+        assert_eq!(sliding.attn_cache.cache_len(), 0);
+
+        let full = &instance.layers[5];
+        let queries = full.block_residual.as_ref().expect("block residual");
+        assert_eq!(queries.attn_rows, 3);
+        assert_eq!(queries.attn.values.len(), 3 * 64);
+        assert!(full.key_input_norm.is_some());
+        assert!(full.value_input_norm.is_some());
+        assert!(matches!(
+            full.key_conv,
+            Some(crate::runtime::DepthwiseConv::Dynamic(_))
+        ));
+        assert_eq!(full.relative_bias.as_ref().expect("bias").extent, 16);
     }
 
     /// The softcapped activation refuses zero caps, and the message has no

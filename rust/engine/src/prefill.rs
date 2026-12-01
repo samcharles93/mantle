@@ -162,9 +162,15 @@ impl BatchScratch {
         let mut ffn = instance.config.ffn_length;
         let mut conv_state = 0usize;
         for layer in &instance.layers {
-            ffn = ffn.max(layer.ffn_up.rows());
-            ffn = ffn.max(layer.ffn_gate.rows());
-            ffn = ffn.max(layer.ffn_down.cols());
+            if let Some(up) = &layer.ffn_up {
+                ffn = ffn.max(up.rows());
+            }
+            if let Some(gate) = &layer.ffn_gate {
+                ffn = ffn.max(gate.rows());
+            }
+            if let Some(down) = &layer.ffn_down {
+                ffn = ffn.max(down.cols());
+            }
             if layer.is_recurrent
                 && let Some(conv) = &layer.short_conv
                 && conv.kernel.cols > 0
@@ -268,16 +274,23 @@ fn batch_layer_ineligible(instance: &Instance, index: usize, ffn_width: usize) -
             return Some(why("post-block norm is not [hidden]"));
         }
     }
-    if layer.ffn_up.rows() != ffn_width || layer.ffn_up.cols() != hidden {
+    if layer.moe.is_some() {
+        return Some(why("mixture-of-experts FFN on the batched path"));
+    }
+    let (Some(up), Some(gate), Some(down)) = (&layer.ffn_up, &layer.ffn_gate, &layer.ffn_down)
+    else {
+        return Some(why("missing dense FFN weights"));
+    };
+    if up.rows() != ffn_width || up.cols() != hidden {
         return Some(why("ffn up projection shape differs"));
     }
-    if layer.ffn_gate.rows() != ffn_width || layer.ffn_gate.cols() != hidden {
+    if gate.rows() != ffn_width || gate.cols() != hidden {
         return Some(why("ffn gate projection shape differs"));
     }
-    if layer.ffn_down.rows() != hidden || layer.ffn_down.cols() != ffn_width {
+    if down.rows() != hidden || down.cols() != ffn_width {
         return Some(why("ffn down projection shape differs"));
     }
-    for weight in [&layer.ffn_up, &layer.ffn_gate, &layer.ffn_down] {
+    for weight in [up, gate, down] {
         if !batch_projectable(weight) {
             return Some(why("unsupported FFN weight dtype"));
         }
@@ -454,7 +467,7 @@ pub(crate) fn ineligible_reason(
     if instance.layers.is_empty() {
         return Some("model has no layers".into());
     }
-    let ffn_width = instance.layers[0].ffn_up.rows();
+    let ffn_width = instance.layers[0].ffn_up.as_ref().map_or(0, Weight::rows);
     if ffn_width == 0 {
         return Some("layer 0 has no dense FFN weights".into());
     }
@@ -1770,8 +1783,13 @@ fn ffn_block(
     } = batch;
     let norm_s = &norm[..n * hidden];
 
-    project(scratch, &mut up[..n * ffn], &layer.ffn_up, norm_s, n)?;
-    project(scratch, &mut gate[..n * ffn], &layer.ffn_gate, norm_s, n)?;
+    let (Some(up_weight), Some(gate_weight), Some(down_weight)) =
+        (&layer.ffn_up, &layer.ffn_gate, &layer.ffn_down)
+    else {
+        return Err(shape_error("batch ffn", "missing dense FFN weights"));
+    };
+    project(scratch, &mut up[..n * ffn], up_weight, norm_s, n)?;
+    project(scratch, &mut gate[..n * ffn], gate_weight, norm_s, n)?;
     for r in 0..n {
         let act_row = &mut act[r * ffn..(r + 1) * ffn];
         let gate_row = &gate[r * ffn..(r + 1) * ffn];
@@ -1788,7 +1806,7 @@ fn ffn_block(
     project(
         scratch,
         &mut proj[..n * hidden],
-        &layer.ffn_down,
+        down_weight,
         &act[..n * ffn],
         n,
     )
