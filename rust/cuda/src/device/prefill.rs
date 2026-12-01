@@ -36,25 +36,26 @@
 //! # Order
 //!
 //! Everything is queued on the one stream. Attention follows the reference's
-//! three-way choice: the tiled prefill kernel (then `store_kv_f16_rows`, which
-//! must follow it), the per-row batch kernel after a batched store when the
-//! chunk does not wrap the ring, and a per-row store-and-attend loop when it
-//! does. The only host synchronisation is the logits download.
+//! three-way choice: the f16 tiled prefill kernel (then `store_kv_f16_rows`,
+//! which must follow it), the per-row batch kernel after storing all chunk rows
+//! when the chunk does not wrap the ring (using the mixed-cache kernel for Q8),
+//! and a per-row store-and-attend loop when it wraps the ring. The only host
+//! synchronisation is the logits download.
 
 use crate::{
     Blas, Cuda, CudaError, DeviceBuffer, GemmShape, add_bias_rows, add_vectors, apply_rope_rows,
-    attention_inner_f16_cache, attention_inner_f16_cache_batch, attention_prefill_f16,
-    attention_prefill_f16_supported, attn_gate_scale, convert_f32_to_bf16, logit_softcap,
-    quant_batch_mma_supported, quant_matvec_cached_batch, quant_matvec_cached_batch_mma_hilo,
-    quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo, quant_matvec_q4_batch,
-    quant_matvec_q4_batch_mma_hilo, rmsnorm, rmsnorm_rows, scale_add, scale_f32_in_place,
-    shortconv_depthwise_batch, shortconv_state_rotate, silu_mul, store_kv_f16_row,
-    store_kv_f16_rows,
+    attention_inner_f16_cache, attention_inner_f16_cache_batch, attention_inner_mixed_cache,
+    attention_inner_mixed_cache_batch, attention_prefill_f16, attention_prefill_f16_supported,
+    attn_gate_scale, convert_f32_to_bf16, logit_softcap, quant_batch_mma_supported,
+    quant_matvec_cached_batch, quant_matvec_cached_batch_mma_hilo, quant_matvec_k4_batch,
+    quant_matvec_k4_batch_mma_hilo, quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo, rmsnorm,
+    rmsnorm_rows, scale_add, scale_f32_in_place, shortconv_depthwise_batch, shortconv_state_rotate,
+    silu_mul, store_kv_f16_row, store_kv_f16_rows, store_kv_pairs_q8_row_broadcast,
 };
 
 use super::{
-    DeviceAttention, DeviceError, DeviceKv, DeviceLayer, DeviceModel, DeviceShortConv, Resident,
-    ResidentLayout, branch_scale, host_embedding_row, shape,
+    DeviceAttention, DeviceError, DeviceKv, DeviceKvStorage, DeviceLayer, DeviceModel,
+    DeviceShortConv, Resident, ResidentLayout, Scratch, branch_scale, host_embedding_row, shape,
 };
 
 /// What the last [`DeviceModel::prefill`] call did.
@@ -257,6 +258,7 @@ impl DeviceModel {
                 run_attention_batch(
                     &gemm,
                     batch,
+                    scratch,
                     attention,
                     cache,
                     AttentionArgs {
@@ -771,7 +773,11 @@ fn choose_attention_path(
 ) -> Result<AttentionPath, CudaError> {
     let no_wrap = start_pos + n <= cache.cache_len;
     let window_ring = attention.window > 0 && attention.window <= cache.cache_len;
-    let tiled_ok = !untiled
+    // The tiled prefill kernel reads an f16 cache; Q8 caches always take the
+    // mixed-cache batch or per-row paths.
+    let is_f16 = matches!(cache.storage, DeviceKvStorage::F16 { .. });
+    let tiled_ok = is_f16
+        && !untiled
         && (no_wrap || window_ring)
         && attention_prefill_f16_supported(cuda, attention.head_dim, n_head, attention.kv_heads)?;
     Ok(if tiled_ok {
@@ -788,6 +794,7 @@ fn choose_attention_path(
 fn run_attention_batch(
     gemm: &Gemm,
     batch: &mut Batch,
+    row_scratch: &mut Scratch,
     attention: &DeviceAttention,
     cache: &mut DeviceKv,
     args: AttentionArgs,
@@ -876,13 +883,23 @@ fn run_attention_batch(
     let path = choose_attention_path(cuda, attention, cache, start_pos, n, n_head, untiled)?;
     match path {
         AttentionPath::Tiled => {
+            let DeviceKvStorage::F16 {
+                k: cache_k,
+                v: cache_v,
+            } = &mut cache.storage
+            else {
+                return Err(shape(
+                    "prefill",
+                    "tiled prefill attention requires an f16 KV cache",
+                ));
+            };
             attention_prefill_f16(
                 cuda,
                 q_normed,
                 Some(k_normed),
                 Some(v),
-                &cache.k,
-                &cache.v,
+                cache_k,
+                cache_v,
                 attn,
                 n,
                 start_pos,
@@ -900,8 +917,8 @@ fn run_attention_batch(
             let row0 = n.saturating_sub(cache.cache_len);
             store_kv_f16_rows(
                 cuda,
-                &mut cache.k,
-                &mut cache.v,
+                cache_k,
+                cache_v,
                 k_normed,
                 v,
                 start_pos,
@@ -911,42 +928,107 @@ fn run_attention_batch(
                 cache.cache_len,
             )?;
         }
-        AttentionPath::BatchRows => {
-            store_kv_f16_rows(
-                cuda,
-                &mut cache.k,
-                &mut cache.v,
-                k_normed,
-                v,
-                start_pos,
-                0,
-                n,
-                kv_stride,
-                cache.cache_len,
-            )?;
-            attention_inner_f16_cache_batch(
-                cuda,
-                q_normed,
-                &cache.k,
-                &cache.v,
-                attn,
-                n,
-                start_pos,
-                kv_stride,
-                attention.head_dim,
-                n_head,
-                attention.kv_heads,
-                cache.cache_len,
-                attention.scale,
-                softcap,
-                attention.window,
-            )?;
-        }
+        AttentionPath::BatchRows => match &mut cache.storage {
+            DeviceKvStorage::F16 {
+                k: cache_k,
+                v: cache_v,
+            } => {
+                store_kv_f16_rows(
+                    cuda,
+                    cache_k,
+                    cache_v,
+                    k_normed,
+                    v,
+                    start_pos,
+                    0,
+                    n,
+                    kv_stride,
+                    cache.cache_len,
+                )?;
+                attention_inner_f16_cache_batch(
+                    cuda,
+                    q_normed,
+                    cache_k,
+                    cache_v,
+                    attn,
+                    n,
+                    start_pos,
+                    kv_stride,
+                    attention.head_dim,
+                    n_head,
+                    attention.kv_heads,
+                    cache.cache_len,
+                    attention.scale,
+                    softcap,
+                    attention.window,
+                )?;
+            }
+            DeviceKvStorage::Q8 {
+                k: cache_k,
+                k_scales,
+                v: cache_v,
+                v_scales,
+                blocks_per_row,
+            } => {
+                let k_row = &row_scratch.k;
+                let v_row = &row_scratch.v;
+                for row in 0..n {
+                    let pos = start_pos + row;
+                    let cache_pos = pos % cache.cache_len;
+                    k_row.copy_device_range(
+                        cuda,
+                        k_row,
+                        0,
+                        k_normed,
+                        row * kv_stride,
+                        kv_stride,
+                    )?;
+                    v_row.copy_device_range(cuda, v_row, 0, v, row * kv_stride, kv_stride)?;
+                    store_kv_pairs_q8_row_broadcast(
+                        cuda,
+                        cache_k,
+                        k_scales,
+                        cache_v,
+                        v_scales,
+                        k_row,
+                        v_row,
+                        cache_pos,
+                        kv_stride,
+                        *blocks_per_row,
+                    )?;
+                }
+                attention_inner_mixed_cache_batch(
+                    cuda,
+                    q_normed,
+                    attn,
+                    None,
+                    None,
+                    Some(cache_k),
+                    Some(cache_v),
+                    Some(k_scales),
+                    Some(v_scales),
+                    true,
+                    true,
+                    n,
+                    start_pos,
+                    kv_stride,
+                    attention.head_dim,
+                    n_head,
+                    attention.kv_heads,
+                    cache.cache_len,
+                    *blocks_per_row,
+                    attention.scale,
+                    softcap,
+                    attention.window,
+                )?;
+            }
+        },
         AttentionPath::PerRow => {
             per_row_attention(
                 cuda,
                 attention,
                 cache,
+                row_scratch,
                 start_pos,
                 n,
                 n_head,
@@ -975,12 +1057,13 @@ fn run_attention_batch(
 /// Store and attend one row at a time, in position order. A row's store can
 /// overwrite a slot an earlier row still reads, so the order is the contract.
 /// The kernels take whole buffers, so each row travels through one-row
-/// staging buffers.
+/// staging buffers from the model's reusable decode scratch.
 #[allow(clippy::too_many_arguments)]
 fn per_row_attention(
     cuda: &Cuda,
     attention: &DeviceAttention,
     cache: &mut DeviceKv,
+    row_scratch: &mut Scratch,
     start_pos: usize,
     n: usize,
     n_head: usize,
@@ -994,40 +1077,90 @@ fn per_row_attention(
 ) -> Result<(), CudaError> {
     let q_dim = n_head * attention.head_dim;
     let kv_stride = attention.kv_stride;
-    let q_row = cuda.alloc_f32(q_dim)?;
-    let mut out_row = cuda.alloc_f32(q_dim)?;
-    let k_row = cuda.alloc_f32(kv_stride)?;
-    let v_row = cuda.alloc_f32(kv_stride)?;
+    let q_row = &row_scratch.q;
+    let out_row = &mut row_scratch.attn_out;
+    let k_row = &row_scratch.k;
+    let v_row = &row_scratch.v;
     for row in 0..n {
         let pos = start_pos + row;
-        q_row.copy_device_range(cuda, &q_row, 0, q_normed, row * q_dim, q_dim)?;
-        k_row.copy_device_range(cuda, &k_row, 0, k_normed, row * kv_stride, kv_stride)?;
-        v_row.copy_device_range(cuda, &v_row, 0, v, row * kv_stride, kv_stride)?;
+        q_row.copy_device_range(cuda, q_row, 0, q_normed, row * q_dim, q_dim)?;
+        k_row.copy_device_range(cuda, k_row, 0, k_normed, row * kv_stride, kv_stride)?;
+        v_row.copy_device_range(cuda, v_row, 0, v, row * kv_stride, kv_stride)?;
         let cache_pos = pos % cache.cache_len;
-        store_kv_f16_row(cuda, &mut cache.k, &k_row, cache_pos, kv_stride)?;
-        store_kv_f16_row(cuda, &mut cache.v, &v_row, cache_pos, kv_stride)?;
         let start = if attention.window > 0 {
             pos.saturating_sub(attention.window - 1)
         } else {
             0
         };
-        attention_inner_f16_cache(
-            cuda,
-            &q_row,
-            &cache.k,
-            &cache.v,
-            &mut out_row,
-            pos,
-            start,
-            kv_stride,
-            attention.head_dim,
-            n_head,
-            attention.kv_heads,
-            cache.cache_len,
-            attention.scale,
-            softcap,
-        )?;
-        attn.copy_device_range(cuda, attn, row * q_dim, &out_row, 0, q_dim)?;
+        match &mut cache.storage {
+            DeviceKvStorage::F16 {
+                k: cache_k,
+                v: cache_v,
+            } => {
+                store_kv_f16_row(cuda, cache_k, k_row, cache_pos, kv_stride)?;
+                store_kv_f16_row(cuda, cache_v, v_row, cache_pos, kv_stride)?;
+                attention_inner_f16_cache(
+                    cuda,
+                    q_row,
+                    cache_k,
+                    cache_v,
+                    out_row,
+                    pos,
+                    start,
+                    kv_stride,
+                    attention.head_dim,
+                    n_head,
+                    attention.kv_heads,
+                    cache.cache_len,
+                    attention.scale,
+                    softcap,
+                )?;
+            }
+            DeviceKvStorage::Q8 {
+                k: cache_k,
+                k_scales,
+                v: cache_v,
+                v_scales,
+                blocks_per_row,
+            } => {
+                store_kv_pairs_q8_row_broadcast(
+                    cuda,
+                    cache_k,
+                    k_scales,
+                    cache_v,
+                    v_scales,
+                    k_row,
+                    v_row,
+                    cache_pos,
+                    kv_stride,
+                    *blocks_per_row,
+                )?;
+                attention_inner_mixed_cache(
+                    cuda,
+                    q_row,
+                    out_row,
+                    None,
+                    None,
+                    Some(cache_k),
+                    Some(cache_v),
+                    Some(k_scales),
+                    Some(v_scales),
+                    true,
+                    true,
+                    pos,
+                    start,
+                    kv_stride,
+                    attention.head_dim,
+                    n_head,
+                    attention.kv_heads,
+                    cache.cache_len,
+                    *blocks_per_row,
+                    attention.scale,
+                    softcap,
+                )?;
+            }
+        }
+        attn.copy_device_range(cuda, attn, row * q_dim, out_row, 0, q_dim)?;
     }
     Ok(())
 }

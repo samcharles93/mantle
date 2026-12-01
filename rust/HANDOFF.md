@@ -124,24 +124,27 @@ that catches a truncated or half-regenerated fixture.
 
 ### Residuals from the helper merge
 
-Both are open, and the first is why that change is not yet proven.
+The `max_abs_diff` residual is closed; the `argmax` behaviour change remains
+pinned by unit tests.
 
-**`max_abs_diff` in `cuda` is unverified here by construction.** `rust/Cargo.toml`
-excludes `cuda`, so none of the workspace test runs compiles the four CUDA test
-files, and the shared `max_abs_diff` now asserts equal lengths across seven call
-sites in three files (`device_decode.rs` 3, `lfm3_device.rs` 2,
-`prefill_device.rs` 2). Two of those files, `lfm3_device.rs` and
-`prefill_device.rs`, previously compared the shared prefix. The change is
-deliberate and stricter, but no gate on this machine exercises it. Run
-`cd rust/cuda && cargo test` on a device host before treating it as proven. If a
-CUDA fixture carries trailing data, the assert fires there and nowhere else.
+**`max_abs_diff` in `cuda` is now verified (closed at `b85d91f`).** Because
+`rust/Cargo.toml` excludes `cuda`, workspace runs never compiled the CUDA tests
+after `max_abs_diff` became equal-length across seven call sites in three files
+(`device_decode.rs` 3, `lfm3_device.rs` 2, `prefill_device.rs` 2). Verified on
+the local RTX 3050 (4 GiB):
 
-The compile half is closable without a device. `nvcc` is at
-`/usr/local/cuda-13.2/bin/nvcc` and `libcudart.so` is present here, so
-`cd rust/cuda && cargo test --no-run` with
-`LIBRARY_PATH=/usr/local/cuda-13.2/lib64` (after `scripts/build_cuda.sh`)
-compiles and links those four test files on this laptop. That catches a compile
-or link error in them; only the run needs a device host.
+- `MANTLE_STRICT_FIXTURES=1 cargo test --manifest-path cuda/Cargo.toml`: 64
+  passed, 0 failed, 0 ignored, 0 skipped (6 unit, 58 kernel parity).
+- `MANTLE_STRICT_FIXTURES=1 cargo test --release --manifest-path cuda/Cargo.toml --features full-parity`:
+  78 passed, 0 failed, 0 ignored, 0 skipped, 0 deferred (`device_decode` 2,
+  `generate_device` 1, `int8_fast` 2, `lfm3_device` 3, `prefill_device` 6,
+  `parity` 58, unit 6). All seven `max_abs_diff` call sites (and the equal-length
+  `bit_mismatches` checks in `lfm3_device.rs` and `prefill_device.rs`) passed
+  with no trailing fixture data.
+- `cargo test -p mantle-app --features cuda`: 55 passed, 0 failed, 0 ignored.
+
+See `rust/AGENTS.md` Rule 8 for the CUDA compile/lint gate that prevents future
+silent breakage across the workspace exclusion.
 
 **`argmax` on an empty slice now returns 0 instead of panicking** in
 `cuda/tests/generate_device.rs` and `engine/tests/gemma_prefill.rs`, whose

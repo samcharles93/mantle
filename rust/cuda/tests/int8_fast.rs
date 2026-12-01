@@ -36,6 +36,7 @@ fn run(cuda: Cuda, path: &PathBuf, kernel: Int8Decode) -> Run {
         max_context: CONTEXT,
         vram_budget: None,
         int8_decode: kernel,
+        ..DeviceOptions::default()
     };
     let mut model = DeviceModel::load(cuda, path, &options).expect("load device model");
 

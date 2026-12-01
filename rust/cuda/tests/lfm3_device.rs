@@ -118,6 +118,7 @@ fn run_lfm3(tag: &str) {
         max_context: context,
         vram_budget: None,
         int8_decode: Int8Decode::Exact,
+        ..DeviceOptions::default()
     };
     let loaded = DeviceModel::load(cuda, &model_path, &options);
     let mut model = match loaded {

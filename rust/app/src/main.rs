@@ -135,11 +135,13 @@ struct RunArgs {
     max_context: usize,
 
     /// Execution backend. `auto` takes CUDA when the binary was built with it,
-    /// a device is present and the model fits the device path, else CPU.
+    /// a device is present and the model fits the device path, else CPU; `cuda`
+    /// requires a device but falls back to CPU for architectures with no device
+    /// path.
     #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda"])]
     backend: String,
 
-    /// KV cache type (CPU; the CUDA backend keeps an f16 cache)
+    /// KV cache type (`f32`, `f16`, or `q8` on CPU; `f16` for `f32`/`f16` or `q8` on CUDA)
     #[arg(long = "cache-type", default_value = "f32", value_parser = ["f32", "f16", "q8"])]
     cache_type: String,
 
@@ -562,11 +564,44 @@ impl Engine {
     }
 }
 
+enum CudaLoadError {
+    /// The model architecture or layer features have no device path.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    Unsupported(String),
+    /// Binary built without CUDA, no GPU/driver, VRAM exhausted, or load error.
+    Failed(Box<dyn std::error::Error>),
+}
+
+/// Decide whether a CUDA load error falls back to the CPU or aborts loading.
+///
+/// Per ADR-015, a model outside the device subset (`Unsupported`) explains why
+/// on stderr and runs on the CPU even under `--backend cuda`. Hard build,
+/// device, memory and container errors (`Failed`) remain errors under
+/// `--backend cuda` and fall back to the CPU under `--backend auto`.
+fn resolve_cuda_fallback(
+    backend: &str,
+    cuda_built: bool,
+    error: CudaLoadError,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let label = if backend == "cuda" { "cuda" } else { "auto" };
+    match error {
+        CudaLoadError::Unsupported(reason) => {
+            Ok(Some(format!("backend {label}: using CPU ({reason})")))
+        }
+        CudaLoadError::Failed(error) if backend == "cuda" => Err(error),
+        CudaLoadError::Failed(error) => {
+            Ok(cuda_built.then(|| format!("backend {label}: using CPU ({error})")))
+        }
+    }
+}
+
 /// Resolve `--backend` and load the model on it.
 ///
-/// `cuda` is explicit: any device failure is an error. `auto` takes CUDA when
-/// it is built in, a device answers and the model loads on it; otherwise it
-/// says why on stderr and runs on the CPU. DSpark drafting is CPU-only.
+/// Under `cuda`, models whose architecture or layer features have no device
+/// path explain why on stderr and fall back to the CPU (ADR-015); build,
+/// device, memory and load failures remain errors. `auto` falls back to the CPU
+/// on any device error (printing the reason when CUDA is built in). DSpark
+/// drafting is CPU-only.
 fn load_engine(
     req: &BackendRequest<'_>,
     load_opts: &LoadOptions,
@@ -583,12 +618,13 @@ fn load_engine(
         _ => req.cpu_only.is_none(),
     };
     if try_cuda {
-        match load_cuda(req) {
+        match load_cuda(req, load_opts) {
             Ok(engine) => return Ok(engine),
-            Err(error) if backend == "cuda" => return Err(error),
             Err(error) => {
-                if cfg!(feature = "cuda") {
-                    eprintln!("backend auto: using CPU ({error})");
+                if let Some(notice) =
+                    resolve_cuda_fallback(&backend, cfg!(feature = "cuda"), error)?
+                {
+                    eprintln!("{notice}");
                 }
             }
         }
@@ -598,9 +634,19 @@ fn load_engine(
 }
 
 #[cfg(feature = "cuda")]
-fn load_cuda(req: &BackendRequest<'_>) -> Result<Engine, Box<dyn std::error::Error>> {
-    use mantle_cuda::{Cuda, DeviceModel, DeviceOptions};
-    let cuda = Cuda::new()?;
+fn device_kv_type(cache_type: KvDtype) -> mantle_cuda::DeviceKvType {
+    match cache_type {
+        KvDtype::Q8 => mantle_cuda::DeviceKvType::Q8,
+        // Device caches do not have an f32 layout; the default f32 flag maps to
+        // f16 on device so `--backend cuda` works without requiring `--cache-type f16`.
+        KvDtype::F16 | KvDtype::F32 => mantle_cuda::DeviceKvType::F16,
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn load_cuda(req: &BackendRequest<'_>, load_opts: &LoadOptions) -> Result<Engine, CudaLoadError> {
+    use mantle_cuda::{Cuda, DeviceError, DeviceModel, DeviceOptions};
+    let cuda = Cuda::new().map_err(|err| CudaLoadError::Failed(Box::new(err)))?;
     let options = DeviceOptions {
         // 0 means the model maximum, as on the CPU; the loader clamps to it.
         max_context: if req.max_context == 0 {
@@ -608,15 +654,21 @@ fn load_cuda(req: &BackendRequest<'_>) -> Result<Engine, Box<dyn std::error::Err
         } else {
             req.max_context
         },
+        kv_type: device_kv_type(load_opts.cache_type),
         ..DeviceOptions::default()
     };
-    let device = DeviceModel::load(cuda, req.model, &options)?;
-    Ok(Engine::Cuda(Box::new(device)))
+    match DeviceModel::load(cuda, req.model, &options) {
+        Ok(device) => Ok(Engine::Cuda(Box::new(device))),
+        Err(DeviceError::Unsupported(reason)) => Err(CudaLoadError::Unsupported(reason)),
+        Err(err) => Err(CudaLoadError::Failed(Box::new(err))),
+    }
 }
 
 #[cfg(not(feature = "cuda"))]
-fn load_cuda(_req: &BackendRequest<'_>) -> Result<Engine, Box<dyn std::error::Error>> {
-    Err("this binary was built without CUDA (cargo build --features cuda)".into())
+fn load_cuda(_req: &BackendRequest<'_>, _load_opts: &LoadOptions) -> Result<Engine, CudaLoadError> {
+    Err(CudaLoadError::Failed(
+        "this binary was built without CUDA (cargo build --features cuda)".into(),
+    ))
 }
 
 fn generate<M: GenModel, D: GenDecoder>(
@@ -1037,5 +1089,119 @@ mod tests {
         let error = video_frames(&empty).expect_err("no frames is an error");
         std::fs::remove_dir_all(&empty).ok();
         assert!(error.to_string().contains("no image frames"), "{error}");
+    }
+
+    #[test]
+    fn cuda_fallback_policy_matches_backend_and_error_kind() {
+        // Unsupported architecture falls back with an explanation under both `cuda` and `auto`.
+        let notice = resolve_cuda_fallback(
+            "cuda",
+            true,
+            CudaLoadError::Unsupported("inkling2_loop looped decoder architecture".into()),
+        )
+        .expect("cuda unsupported must fall back");
+        assert_eq!(
+            notice.as_deref(),
+            Some("backend cuda: using CPU (inkling2_loop looped decoder architecture)")
+        );
+
+        let notice = resolve_cuda_fallback(
+            "auto",
+            true,
+            CudaLoadError::Unsupported("layer 0: mixture-of-experts FFN".into()),
+        )
+        .expect("auto unsupported must fall back");
+        assert_eq!(
+            notice.as_deref(),
+            Some("backend auto: using CPU (layer 0: mixture-of-experts FFN)")
+        );
+
+        // Hard failures remain errors under explicit `cuda`, regardless of feature build.
+        let err = resolve_cuda_fallback(
+            "cuda",
+            true,
+            CudaLoadError::Failed("model needs 8000 device bytes, 4000 available".into()),
+        )
+        .expect_err("cuda hard failure must error");
+        assert!(err.to_string().contains("4000 available"), "{err}");
+
+        let err = resolve_cuda_fallback(
+            "cuda",
+            false,
+            CudaLoadError::Failed("this binary was built without CUDA".into()),
+        )
+        .expect_err("cuda without feature must error");
+        assert!(err.to_string().contains("without CUDA"), "{err}");
+
+        // Under `auto`, hard failures fall back; the stderr notice prints only when CUDA is built in.
+        let notice = resolve_cuda_fallback(
+            "auto",
+            true,
+            CudaLoadError::Failed("no CUDA device is visible".into()),
+        )
+        .expect("auto hard failure must fall back");
+        assert_eq!(
+            notice.as_deref(),
+            Some("backend auto: using CPU (no CUDA device is visible)")
+        );
+
+        let notice = resolve_cuda_fallback(
+            "auto",
+            false,
+            CudaLoadError::Failed("this binary was built without CUDA".into()),
+        )
+        .expect("auto without cuda feature must fall back quietly");
+        assert_eq!(notice, None);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn device_kv_type_maps_cache_types_for_cuda() {
+        assert!(matches!(
+            device_kv_type(KvDtype::Q8),
+            mantle_cuda::DeviceKvType::Q8
+        ));
+        assert!(matches!(
+            device_kv_type(KvDtype::F16),
+            mantle_cuda::DeviceKvType::F16
+        ));
+        assert!(matches!(
+            device_kv_type(KvDtype::F32),
+            mantle_cuda::DeviceKvType::F16
+        ));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn explicit_cuda_falls_back_to_cpu_for_unsupported_architecture() {
+        if let Err(error) = mantle_cuda::Cuda::new() {
+            if error.is_unavailable() {
+                return;
+            }
+            panic!("CUDA initialization failed: {error}");
+        }
+        let model =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/inkling/tiny-model/tiny.mcf");
+        assert!(
+            model.exists(),
+            "missing test checkpoint {}",
+            model.display()
+        );
+        let paths = TokenizerPaths::default();
+        let req = BackendRequest {
+            model: &model,
+            tokenizer_paths: &paths,
+            backend: "cuda",
+            max_context: 64,
+            cpu_only: None,
+        };
+        let engine = load_engine(&req, &LoadOptions::default())
+            .expect("unsupported architecture must fall back to CPU under --backend cuda");
+        assert!(
+            matches!(engine, Engine::Cpu(_)),
+            "expected CPU fallback for inkling2_loop, got CUDA engine ({})",
+            engine.arch()
+        );
+        assert_eq!(engine.arch(), "inkling2_loop");
     }
 }
