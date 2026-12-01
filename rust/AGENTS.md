@@ -1,0 +1,55 @@
+# Rust workspace working contract
+
+Applies to everything under `rust/`. The repo-root `AGENTS.md` still applies.
+
+Architecture work in progress has its own ground truth. Read these before
+writing code in their area, and treat them as authority over anything remembered
+from an earlier session:
+
+- `rust/INKLING-PLAN.md`: workstreams, the trap list, "How a forward unit is
+  gated and reported", and the forward progress list.
+- `rust/oracle/inkling/README.md`: what each oracle capture contains and how to
+  reconstruct a gate's input.
+- `rust/HANDOFF.md`: open residuals from finished work.
+- `rust/DECISIONS.md`: accepted ADRs.
+
+## Rules earned from review
+
+1. **Gates before claims.** Run the suites, then report the numbers. Never write
+   "clippy clean" or "tests pass" before the command has finished.
+2. **Measure at the commit, in a worktree.** `git worktree add
+   /work/worktrees/<name> <commit>`. More than one agent commits here and the
+   counts move under you, so a number from the shared tree is unattributable.
+3. **A gate must show its own discrimination.** Print the wrong-input or
+   wrong-form error beside the residual: `max|diff| 1.2e-7, raw input 4.9e-4`.
+   A tolerance without a demonstrated separation proves nothing.
+4. **State what a fixture cannot see.** No-op branches pass whatever you write.
+   In the Inkling tiny checkpoint every norm weight and clip scale is all ones,
+   no vector reaches a clip threshold, and the log scale is the identity for
+   short prompts. Say which branch a fixture leaves untested, and cover the
+   active branch with a crafted unit test.
+5. **Derive, do not restate.** Shapes, layer types, head counts, extents and
+   epsilons come from the loaded config or the container. A literal that
+   happens to be right today is a bug waiting for a checkpoint with a different
+   value.
+6. **Anything that must survive a session goes in the repo in the same commit.**
+   New trap, new caveat, new "this fixture cannot see X": add it to the plan or
+   the oracle README. Guidance left in chat is treated as lost.
+7. **No speculative API and no near-duplicates.** A helper nothing calls gets
+   deleted, not kept for later. Test-side helpers go in `mantle_testkit` or
+   `engine/tests/common`; a second copy of a function that already exists in
+   the crate needs a reason.
+8. **Do not break the other architectures.** Commits touching shared code
+   (`loader.rs`, `runtime.rs`, `forward.rs`, `prefill.rs`, the `model` crate a
+   model runs through, or the app) run the Go-parity tier:
+   `cargo test -p mantle-engine -p mantle-app --features full-parity`. It is
+   about 40 minutes, so per commit run it without `gemma_prefill` and
+   `inspect_matches_go`, and run the whole tier around any structural commit.
+   The default workspace run does not include this tier at all.
+9. **Stop and ask on structural decisions.** A change that rewrites public
+   structure (a new model type, a new container section, a new dependency) gets
+   raised before it is built, not after.
+10. **Report in this shape**: commit hash per unit; the three gate numbers;
+    a per-mechanism table of `max|diff|`, tolerance and wrong-input error; the
+    assumptions you corrected, including any of your own earlier claims; the
+    trap lines you added; and an explicit list of what you did not run.
