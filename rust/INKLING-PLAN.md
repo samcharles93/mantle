@@ -147,6 +147,20 @@ Recorded from the first review pass so the next stage does not relitigate them:
   `kv_heads * conv` both give 8. A green tiny run proves nothing about those
   four numbers; only the published checkpoint discriminates them, which is why
   its gate must actually execute.
+- The three L2 clips are largely inert on the tiny fixture. Every learned
+  `q_l2_clip.scale` and `rel_l2_clip.scale` is all ones (the reference
+  initialiser and the captured state agree), and every per-head norm sits far
+  below its threshold: q peaks at 1.03 against 22.627, k at 0.33, rel at 0.58
+  against 8.0. So a clip gate here proves the projection, the per-head
+  rescaling and the `min(.., 1)` branch, but it cannot distinguish a correct
+  clip from one with the scale multiply removed or the clip skipped entirely.
+  The published checkpoint, and a fixture with pre-threshold norms, are the
+  only places those two mistakes show.
+- The log scale is exactly the identity on the tiny fixture: the prompt is 7
+  tokens and `log_scaling_n_floor` is 8, so `max((position + 1) / 8, 1)` is 1
+  at every position and the captured `log_scale` output equals the `l2_clip`
+  output bit for bit. A gate that omitted the log scale would pass. Only a
+  prompt reaching position 8 exercises it.
 - `passes = 1` being the plain model is an assumption, not a verified fact: the
   one-pass fixture runs the loop layer classes with the message path disabled.
   It is still the right first gate, but do not state equality as measured.
@@ -241,9 +255,13 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
 - Gated: the value norm on layers 0, 3, 5 and 11 (`max|diff|` 2.38e-7 at
   1e-6), starting from the captured value-convolution output; the L2-form
   error is 1.8 to 2.1 and the wrong-source error 3.3 to 4.8.
-- Next, in order: q clip (both forms), k clip, rel clip, relative bias; then
-  the four convolution states, the softcapped MoE, the final input attention,
-  the head trim, and the pass-1 layer diff.
+- Gated: the sliding query clip on layers 0 and 3 (`max|diff|` 8.9e-8 and
+  1.2e-7 at 1e-5). The raw-input error is 6.9e-4 on layer 0 and 0.168 on
+  layer 3; normalising `steps[3].input` instead of the captured
+  `attention_input` is 0.368 off.
+- Next, in order: q clip with the log scale (full layers), k clip, rel clip,
+  relative bias; then the four convolution states, the softcapped MoE, the
+  final input attention, the head trim, and the pass-1 layer diff.
 - Not started and needed before the layer diff: the wiring decision (extend
   `Layer`/`Instance`, whose `ffn_up`/`ffn_gate`/`ffn_down` and `attn_norm` are
   mandatory and have no Inkling tensor, or a separate Inkling model), and the

@@ -6,8 +6,9 @@
 
 mod common;
 
-use mantle_engine::inkling::{InklingWeights, rms_norm, rms0};
+use mantle_engine::inkling::{F32Tensor, InklingWeights, rms_norm, rms0, scaled_l2_clip_headwise};
 use mantle_testkit::max_abs_diff_checked;
+use serde_json::Value;
 
 /// Largest accepted deviation for gates that run a dense projection. A 64-term
 /// f32 dot product against torch's CPU linear lands around 1e-7.
@@ -19,6 +20,40 @@ const ELEMENTWISE_TOL: f32 = 1e-6;
 
 fn weights() -> InklingWeights {
     InklingWeights::open(common::tiny_container()).expect("load tiny container")
+}
+
+/// The normed attention input for `layer`: `rms(raw) * input_norm`, with the
+/// config epsilon. The raw tensor comes from [`common::attention_input`],
+/// which encodes the layer 0 rule; on full layers the q input norm is
+/// `q_input_norm`, on sliding layers `attn_norm`.
+fn normed_attention_input(weights: &InklingWeights, pass: &Value, layer: usize) -> Vec<f32> {
+    let raw = common::attention_input(pass, layer);
+    let name = if weights.config.is_full(layer) {
+        format!("model.llm.layers.{layer}.q_input_norm.weight")
+    } else {
+        format!("model.llm.layers.{layer}.attn_norm.weight")
+    };
+    let weight = weights.f32_tensor(&name).expect("input norm weight");
+    norm_flat(weights, &weight, &raw)
+}
+
+/// Applies a weighted RMSNorm to every position of a flat `[seq, hidden]`
+/// tensor.
+fn norm_flat(weights: &InklingWeights, weight: &F32Tensor, raw: &[f32]) -> Vec<f32> {
+    let hidden = weights.config.hidden_size;
+    assert!(hidden > 0 && raw.len().is_multiple_of(hidden));
+    let mut normed = vec![0.0f32; raw.len()];
+    for position in 0..raw.len() / hidden {
+        let range = position * hidden..(position + 1) * hidden;
+        rms_norm(
+            &mut normed[range.clone()],
+            &raw[range],
+            &weight.values,
+            weights.config.rms_norm_eps as f32,
+        )
+        .expect("rms_norm");
+    }
+    normed
 }
 
 #[test]
@@ -136,5 +171,99 @@ fn value_norm_matches_the_reference() {
             ELEMENTWISE_TOL < form,
             "layer {layer} L2-form error {form:.3e} is not above the tolerance"
         );
+    }
+}
+
+/// Runs `wq * x` per position, then the scaled L2 clip, over a flat input.
+fn q_clip(
+    wq: &F32Tensor,
+    scale: &[f32],
+    x: &[f32],
+    seq: usize,
+    head_dim: usize,
+    threshold: f32,
+) -> Vec<f32> {
+    let (q_dim, hidden) = wq.rows_cols().expect("wq shape");
+    assert_eq!(x.len(), seq * hidden);
+    let mut out = vec![0.0f32; seq * q_dim];
+    let mut q = vec![0.0f32; q_dim];
+    for position in 0..seq {
+        wq.matvec(&x[position * hidden..(position + 1) * hidden], &mut q)
+            .expect("q matvec");
+        scaled_l2_clip_headwise(
+            &mut out[position * q_dim..(position + 1) * q_dim],
+            &q,
+            scale,
+            head_dim,
+            threshold,
+        )
+        .expect("q clip");
+    }
+    out
+}
+
+/// The scaled L2 clip on sliding layers' query projection.
+///
+/// The input is the normed attention input, `rms(attention_input) * attn_norm`.
+/// On this fixture the learned clip scale is all ones and every per-head norm
+/// is far below the clip threshold, so the gate pins the projection and the
+/// identity branch only: see the fixture coverage traps in INKLING-PLAN.md.
+#[test]
+fn sliding_q_clip_matches_the_reference() {
+    let weights = weights();
+    let doc = common::tiny_reference();
+    let pass = common::tiny_pass(&doc, 0);
+    let threshold = weights.config.qk_l2_clip_threshold as f32;
+    for layer in [0usize, 3] {
+        assert!(
+            !weights.config.is_full(layer),
+            "layer {layer} is not sliding"
+        );
+        let head_dim = weights.config.head_dim_for(layer);
+        let seq = 7;
+        let x = normed_attention_input(&weights, pass, layer);
+        let raw = common::attention_input(pass, layer);
+        let wq = weights
+            .f32_tensor(&format!("model.llm.layers.{layer}.attn.wq_du.weight"))
+            .expect("wq");
+        let scale = weights
+            .f32_tensor(&format!("model.llm.layers.{layer}.attn.q_l2_clip.scale"))
+            .expect("q clip scale");
+        assert_eq!(scale.values.len(), weights.config.q_dim_for(layer));
+        let expected =
+            common::mechanism_values(pass, &format!("model.layers.{layer}.self_attn.q_proj.norm"));
+
+        let got = q_clip(&wq, &scale.values, &x, seq, head_dim, threshold);
+        let wrong_input = q_clip(&wq, &scale.values, &raw, seq, head_dim, threshold);
+        let diff = max_abs_diff_checked(&got, &expected, "sliding q clip");
+        let wrong = max_abs_diff_checked(&wrong_input, &expected, "raw attention input");
+
+        // For N > 0 the layer input is the captured attention input, not the
+        // step input; normalising the step input is the wrong reconstruction.
+        let mut wrong_step = 0.0f32;
+        if layer > 0 {
+            let step = common::step_input(pass, layer);
+            let norm_weight = weights
+                .f32_tensor(&format!("model.llm.layers.{layer}.attn_norm.weight"))
+                .expect("attn norm");
+            let normed_step = norm_flat(&weights, &norm_weight, &step);
+            let got_step = q_clip(&wq, &scale.values, &normed_step, seq, head_dim, threshold);
+            wrong_step = max_abs_diff_checked(&got_step, &expected, "step input");
+        }
+        println!(
+            "sliding q clip layer {layer}: max |diff| {diff:.3e}, raw input {wrong:.3e}, \
+             step input {wrong_step:.3e}"
+        );
+        assert!(diff < PROJECTION_TOL, "layer {layer} q clip {diff:.3e}");
+        assert!(
+            PROJECTION_TOL < wrong,
+            "layer {layer} raw-input error {wrong:.3e} is not above the tolerance"
+        );
+        if layer > 0 {
+            assert!(
+                PROJECTION_TOL < wrong_step,
+                "layer {layer} step-input error {wrong_step:.3e} is not above the tolerance"
+            );
+        }
     }
 }
