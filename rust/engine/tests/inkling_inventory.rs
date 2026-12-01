@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use mantle_engine::inkling::InklingConfig;
+use mantle_engine::inkling::{InklingConfig, TensorWidth};
 
 fn model_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -60,8 +60,14 @@ fn tiny_checkpoint_matches_the_inventory_exactly() {
 fn check_shapes(model: &mcf::SafetensorsModel, config: &InklingConfig, names: &[&String]) {
     for name in names {
         let tensor = model.tensor(name).unwrap_or_else(|| panic!("{name}"));
+        let width =
+            if tensor.info.dtype.eq_ignore_ascii_case("U8") && name.contains(".mlp.experts.") {
+                TensorWidth::Nvfp4Packed
+            } else {
+                TensorWidth::Logical
+            };
         let want = config
-            .expected_shape(name, &tensor.info.dtype)
+            .expected_shape(name, width)
             .unwrap_or_else(|err| panic!("{err}"));
         let got: Vec<u64> = tensor.info.shape.iter().map(|&dim| dim as u64).collect();
         assert_eq!(got, want, "{name} shape (dtype {})", tensor.info.dtype);

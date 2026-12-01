@@ -18,8 +18,29 @@
 //!   carry a static tap table plus a per-head dynamic projection.
 
 use std::collections::BTreeMap;
+use std::path::Path;
+
+use mcf::{DType, File, SectionType, TensorIndex};
 
 use serde::Deserialize;
+
+/// How a source stores NVFP4 expert codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TensorWidth {
+    /// One element per slot: dense checkpoints, and every MCF container (the
+    /// native expert dtypes record the logical width).
+    Logical,
+    /// Two NVFP4 codes per byte, as a safetensors checkpoint stores them.
+    Nvfp4Packed,
+}
+
+/// True for the companion tensors `pack` folds into a native expert payload.
+/// A container that still carries them is malformed for Mantle's loader.
+pub fn is_expert_companion(name: &str) -> bool {
+    name.ends_with("_weight_scale")
+        || name.ends_with("_weight_amax")
+        || name.ends_with("_outer_scale_denominator")
+}
 
 /// Fields of a text `config.json` the decoder needs. Unknown keys are ignored
 /// (the real config carries vision and quantization blocks too).
@@ -305,12 +326,12 @@ impl InklingConfig {
 
     /// The shape a checkpoint tensor must have.
     ///
-    /// Expert tensors are dtype-aware: the published NVFP4 stores them packed
-    /// (`U8` with the last dimension halved), MXFP8 stores full-width
-    /// `F8_E4M3`, and the dense tiny checkpoint stores `F32` at full width. In
-    /// a packed MCF container the native dtypes carry the logical (unpacked)
-    /// width instead.
-    pub fn expected_shape(&self, name: &str, dtype: &str) -> Result<Vec<u64>, String> {
+    /// `width` says how the source stores expert codes. The published NVFP4
+    /// safetensors packs two codes per byte (`U8`, last dimension halved);
+    /// MXFP8 is full width; an MCF container carries the native dtype at
+    /// logical width. The caller states which it holds, so the loader and the
+    /// checkpoint tests share these rules instead of restating them.
+    pub fn expected_shape(&self, name: &str, width: TensorWidth) -> Result<Vec<u64>, String> {
         let h = self.hidden_size as u64;
         let experts = self.n_routed_experts as u64;
         let moe = self.moe_intermediate_size as u64;
@@ -318,7 +339,7 @@ impl InklingConfig {
         let d_rel = self.d_rel as u64;
         let gate_rank = self.loop_gate_rank as u64;
         let vocab = self.vocab_size as u64;
-        let packed = dtype.eq_ignore_ascii_case("U8");
+        let packed = width == TensorWidth::Nvfp4Packed;
 
         match name {
             "model.llm.embed.weight" | "model.llm.unembed.weight" => return Ok(vec![vocab, h]),
@@ -427,5 +448,144 @@ impl InklingConfig {
             .cloned()
             .collect();
         (missing, extra)
+    }
+}
+
+/// One tensor's location in the container.
+#[derive(Clone, Debug)]
+pub struct TensorView {
+    pub dtype: DType,
+    pub shape: Vec<u64>,
+    /// Absolute file offset (MCF references are absolute).
+    pub offset: u64,
+    pub size: u64,
+}
+
+/// The Inkling decoder's weights, validated against the config and held as
+/// views into the container's tensor-data payload.
+///
+/// `tensor_data` borrows the mapping once; `bytes` slices a tensor out of that
+/// borrow. No copy is made and no self-referential struct is needed.
+pub struct InklingWeights {
+    file: File,
+    data_base: u64,
+    pub config: InklingConfig,
+    tensors: BTreeMap<String, TensorView>,
+}
+
+impl InklingWeights {
+    /// Maps `path`, parses the config, and validates every inventory tensor:
+    /// present, correctly shaped for its layer type, expert dtypes recognised,
+    /// and no stray expert companions (a container carrying `_weight_scale` or
+    /// `_amax` tensors claims a format its payload does not hold).
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let file =
+            File::map(path).map_err(|err| format!("inkling: map {}: {err}", path.display()))?;
+        let config_section = file
+            .section(SectionType::HF_CONFIG_JSON)
+            .ok_or_else(|| "inkling: container has no HF config section".to_string())?;
+        let config = InklingConfig::parse(
+            file.section_data(config_section)
+                .map_err(|err| format!("inkling: config section: {err}"))?,
+        )?;
+        let index_section = file
+            .section(SectionType::TENSOR_INDEX)
+            .ok_or_else(|| "inkling: container has no tensor index".to_string())?;
+        let index_bytes = file
+            .section_data(index_section)
+            .map_err(|err| format!("inkling: tensor index: {err}"))?;
+        let index = TensorIndex::parse(index_bytes)
+            .map_err(|err| format!("inkling: tensor index: {err}"))?;
+        let mut tensors = BTreeMap::new();
+        for slot in 0..index.count() {
+            let entry = index
+                .entry(slot)
+                .map_err(|err| format!("inkling: tensor index entry {slot}: {err}"))?;
+            let name = index
+                .name(slot)
+                .map_err(|err| format!("inkling: tensor name {slot}: {err}"))?
+                .to_string();
+            if is_expert_companion(&name) {
+                return Err(format!(
+                    "inkling: container carries the expert companion {name}; a native expert \
+                     payload already folds it"
+                ));
+            }
+            let shape = index
+                .shape(slot)
+                .map_err(|err| format!("inkling: tensor shape {slot}: {err}"))?;
+            tensors.insert(
+                name,
+                TensorView {
+                    dtype: entry.dtype,
+                    shape,
+                    offset: entry.data_off,
+                    size: entry.data_size,
+                },
+            );
+        }
+
+        for name in config.tensor_names() {
+            let view = tensors
+                .get(&name)
+                .ok_or_else(|| format!("inkling: missing tensor {name}"))?;
+            let want = config.expected_shape(&name, TensorWidth::Logical)?;
+            if view.shape != want {
+                return Err(format!(
+                    "inkling: {name} has shape {:?}, expected {want:?}",
+                    view.shape
+                ));
+            }
+            if name.contains(".mlp.experts.") {
+                let known = matches!(
+                    view.dtype,
+                    DType::F32 | DType::F16 | DType::BF16 | DType::NVFP4 | DType::MXFP8
+                );
+                if !known {
+                    return Err(format!(
+                        "inkling: {name} has expert dtype {} which the loader does not decode",
+                        view.dtype
+                    ));
+                }
+            }
+        }
+
+        let data_section = file
+            .section(SectionType::TENSOR_DATA)
+            .ok_or_else(|| "inkling: container has no tensor data".to_string())?;
+        Ok(Self {
+            data_base: data_section.offset,
+            file,
+            config,
+            tensors,
+        })
+    }
+
+    /// The container's tensor-data payload, borrowed from the mapping.
+    pub fn tensor_data(&self) -> Result<&[u8], String> {
+        let section = self
+            .file
+            .section(SectionType::TENSOR_DATA)
+            .ok_or_else(|| "inkling: container has no tensor data".to_string())?;
+        self.file
+            .section_data(section)
+            .map_err(|err| format!("inkling: tensor data: {err}"))
+    }
+
+    /// Tensor bytes within `data`, which must come from [`Self::tensor_data`].
+    pub fn bytes<'a>(&self, data: &'a [u8], name: &str) -> Option<&'a [u8]> {
+        let view = self.tensors.get(name)?;
+        let start = usize::try_from(view.offset.checked_sub(self.data_base)?).ok()?;
+        let end = start.checked_add(usize::try_from(view.size).ok()?)?;
+        data.get(start..end)
+    }
+
+    pub fn tensor(&self, name: &str) -> Option<&TensorView> {
+        self.tensors.get(name)
+    }
+
+    pub fn tensor_count(&self) -> usize {
+        self.tensors.len()
     }
 }
