@@ -170,6 +170,12 @@ Recorded from the first review pass so the next stage does not relitigate them:
   weight multiply; `rms_norm` has a unit test with a non-uniform weight, and
   the gate path passes the loaded weight, which is the only coverage this
   blind spot can get here.
+- Every learned block-residual query is zero in the tiny checkpoint (the
+  reference initialiser calls `init.zeros_`), so all three full-layer attention
+  inputs are the same tensor and the q/k/v query split is invisible. The
+  dynamic convolution gate asserts that identity rather than pretending to
+  test the split; the op's unit test uses distinct queries, and the published
+  checkpoint and layer diff are the real discriminator.
 - Changing `input_ids` does not preserve the old prefix bit for bit. Torch
   selects and blocks kernels by tensor shape, so a longer sequence rounds
   differently: extending the prompt from 7 to 24 tokens moved step inputs and
@@ -347,8 +353,11 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
     6.0e-8 at 1e-5. The raw attention input is 3.1e-4 on layer 0 and 7.0e-2
     to 8.5e-2 on layer 3; reversing each stored kernel is 1.1e-2 to 2.0e-2
     off.
-- Next, in order: the dynamic k/v convolutions on full layers, the softcapped
-  MoE, the final input attention, the head trim, and the pass-1 layer diff.
+  - dynamic short convolutions, layers 5 and 11 (full k and v): 4.5e-8 each
+    at 1e-5; the raw attention input is 9.3e-2 to 1.4e-1 off.
+- Next, in order: the softcapped MoE, the final input attention, the head trim,
+  and the pass-1 layer diff. The post-attention and post-MLP convolutions share
+  the gated static primitive and wait for inputs the layer diff will supply.
 - Not started and needed before the layer diff: the wiring decision (extend
   `Layer`/`Instance`, whose `ffn_up`/`ffn_gate`/`ffn_down` and `attn_norm` are
   mandatory and have no Inkling tensor, or a separate Inkling model).

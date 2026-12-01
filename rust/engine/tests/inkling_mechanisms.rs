@@ -8,8 +8,9 @@ mod common;
 
 use mantle_engine::inkling::{F32Tensor, InklingWeights};
 use mantle_ops::{
-    RelativeBiasGeometry, l2_clip_headwise, log_scale_positions, relative_position_bias, rms_norm,
-    rms0, scaled_l2_clip_headwise, short_conv_static,
+    DynamicConvGeometry, RelativeBiasGeometry, l2_clip_headwise, log_scale_positions,
+    relative_position_bias, rms_norm, rms0, scaled_l2_clip_headwise, short_conv_dynamic,
+    short_conv_static,
 };
 use mantle_testkit::max_abs_diff_checked;
 use serde_json::Value;
@@ -823,6 +824,119 @@ fn sliding_short_convs_match_the_reference() {
                 PROJECTION_TOL < orientation,
                 "layer {layer} {name} reversed-kernel error {orientation:.3e} is not above \
                  the tolerance"
+            );
+        }
+    }
+}
+
+/// The dynamic short convolutions on full layers' key and value paths.
+///
+/// Full layers take distinct block-residual queries: k reads query 1 through
+/// `k_input_norm`, v reads query 2 through `v_input_norm`, and the same normed
+/// tensor feeds both the projection and the per-token taps. The fixture cannot
+/// see a swapped query: its learned block-residual queries are all zeros, so
+/// queries 0, 1 and 2 are the same tensor, which this gate asserts. It cannot
+/// see a swapped input norm either, since every norm weight is ones. The
+/// raw-input check is the discrimination available here; the query and norm
+/// wiring is left to the published checkpoint and the layer diff. The
+/// fixture's dynamic `static_w` is also all zeros, so the static part of the
+/// taps is covered by the crafted `ops::conv` test; the `weight_proj` taps are
+/// fully exercised.
+#[test]
+fn full_dynamic_convs_match_the_reference() {
+    let weights = weights();
+    let doc = common::tiny_reference();
+    let pass = common::tiny_pass(&doc, 0);
+    let seq = common::seq_len(&doc);
+    let kernel = weights.config.conv_kernel_size;
+    let hidden = weights.config.hidden_size;
+    for layer in [5usize, 11] {
+        assert!(weights.config.is_full(layer));
+        let kv_heads = weights.config.kv_heads_for(layer);
+        let head_dim = weights.config.head_dim_for(layer);
+        let kv_dim = weights.config.kv_dim_for(layer);
+        for (name, query, norm, projection, conv) in [
+            ("k", 1, "k_input_norm", "attn.wk_dv.weight", "attn.k_sconv"),
+            ("v", 2, "v_input_norm", "attn.wv_dv.weight", "attn.v_sconv"),
+        ] {
+            let proj = weights
+                .f32_tensor(&format!("model.llm.layers.{layer}.{projection}"))
+                .expect("kv projection");
+            let static_weight = weights
+                .f32_tensor(&format!("model.llm.layers.{layer}.{conv}.static_w"))
+                .expect("dynamic static taps");
+            let weight_proj = weights
+                .f32_tensor(&format!("model.llm.layers.{layer}.{conv}.weight_proj"))
+                .expect("dynamic tap projection");
+            assert_eq!(static_weight.shape, vec![kernel as u64, kv_dim as u64]);
+            assert_eq!(
+                weight_proj.shape,
+                vec![(kv_heads * kernel) as u64, hidden as u64]
+            );
+            let expected = common::mechanism_values(
+                pass,
+                &format!("model.layers.{layer}.self_attn.{name}_proj.sconv"),
+            );
+            let geometry = DynamicConvGeometry {
+                seq,
+                heads: kv_heads,
+                head_dim,
+                kernel,
+            };
+
+            let normed = normed_attention_query(&weights, pass, layer, query, norm);
+            let states = common::project_seq(&proj, &normed, seq);
+            let dynamic = common::project_seq(&weight_proj, &normed, seq);
+            let mut got = vec![0.0f32; states.len()];
+            short_conv_dynamic(&mut got, &states, &static_weight.values, &dynamic, geometry)
+                .expect("dynamic conv");
+
+            // The learned block-residual queries are all zeros in the tiny
+            // checkpoint, so q, k and v attention inputs are the same tensor.
+            // Assert that rather than pretend a query swap is visible here.
+            let inputs: Vec<Vec<f32>> = (0..3)
+                .map(|q| {
+                    common::mechanism_query_values(
+                        pass,
+                        &format!("model.layers.{layer}.attention_input"),
+                        q,
+                    )
+                })
+                .collect();
+            assert_eq!(inputs[0], inputs[1], "layer {layer}: queries differ");
+            assert_eq!(inputs[1], inputs[2], "layer {layer}: queries differ");
+
+            // The raw query, without the input norm, is the older mistake.
+            let raw = common::mechanism_query_values(
+                pass,
+                &format!("model.layers.{layer}.attention_input"),
+                query,
+            );
+            let raw_states = common::project_seq(&proj, &raw, seq);
+            let raw_dynamic = common::project_seq(&weight_proj, &raw, seq);
+            let mut raw_error = vec![0.0f32; states.len()];
+            short_conv_dynamic(
+                &mut raw_error,
+                &raw_states,
+                &static_weight.values,
+                &raw_dynamic,
+                geometry,
+            )
+            .expect("dynamic conv");
+
+            let diff = max_abs_diff_checked(&got, &expected, "dynamic short conv");
+            let raw_input = max_abs_diff_checked(&raw_error, &expected, "raw attention input");
+            println!(
+                "dynamic conv layer {layer} {name}: max |diff| {diff:.3e}, raw input \
+                 {raw_input:.3e}"
+            );
+            assert!(
+                diff < PROJECTION_TOL,
+                "layer {layer} {name} conv {diff:.3e}"
+            );
+            assert!(
+                PROJECTION_TOL < raw_input,
+                "layer {layer} {name} raw-input error {raw_input:.3e} is not above the tolerance"
             );
         }
     }
