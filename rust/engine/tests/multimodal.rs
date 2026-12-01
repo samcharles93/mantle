@@ -41,9 +41,13 @@ use mantle_tokenizer::Tokenizer;
 use mantle_tokenizer::from_mcf::{TokenizerPaths, load_tokenizer_bytes};
 use serde::Deserialize;
 
-/// Last-position logit tolerance, from the Go reference test: bf16 weights
-/// computed in f32 on both sides, observed near 2e-5.
-const LOGIT_TOLERANCE: f32 = 2e-3;
+/// Last-position logit tolerance, from the Go reference test, which splits it:
+/// bf16 weights computed in f32 on both sides give ~2e-5 on a text-only prompt,
+/// while an audio prompt adds the tower's f32 drift through the spliced rows and
+/// reaches ~1.2e-2 with 38 of them, so Go allows 2e-2 there. Both are still more
+/// than a thousand times below the error a structural bug produces.
+const TEXT_LOGIT_TOLERANCE: f32 = 2e-3;
+const AUDIO_LOGIT_TOLERANCE: f32 = 2e-2;
 
 #[derive(Deserialize)]
 struct ReferenceCase {
@@ -239,6 +243,13 @@ fn check_case(
         .prefill_embeds(&expanded.tokens, &expanded.embeds)
         .unwrap_or_else(|error| panic!("{}: prefill: {error}", case.name));
     let diff = top_logit_diff(&logits, case);
+    // Go raises the bound for a prompt that spliced tower rows, because the
+    // tower's own f32 drift rides into the decoder. Same split here.
+    let tolerance = if case.name.starts_with("audio") {
+        AUDIO_LOGIT_TOLERANCE
+    } else {
+        TEXT_LOGIT_TOLERANCE
+    };
     let stats = model.prefill_stats();
     let path = if stats.batched {
         format!("batched in {} chunk(s)", stats.chunks)
@@ -250,7 +261,7 @@ fn check_case(
     };
     println!(
         "{}: tokens {}/{} exact, {} spliced row(s) {width} wide; logits max|diff| {diff:e} \
-         (tolerance {LOGIT_TOLERANCE:e}); reversed rows {reversed_diff:e}; prefill {path}",
+         (tolerance {tolerance:e}); reversed rows {reversed_diff:e}; prefill {path}",
         case.name,
         expanded.tokens.len(),
         case.tokens.len(),
@@ -263,12 +274,12 @@ fn check_case(
     let argmax = argmax_i32(&logits);
     assert_eq!(argmax, case.top_ids[0], "{}: argmax", case.name);
     assert!(
-        diff <= LOGIT_TOLERANCE,
-        "{}: logits max|diff| {diff:e} exceeds {LOGIT_TOLERANCE:e}",
+        diff <= tolerance,
+        "{}: logits max|diff| {diff:e} exceeds {tolerance:e}",
         case.name
     );
     assert!(
-        reversed_diff > 20.0 * LOGIT_TOLERANCE,
+        reversed_diff > 20.0 * tolerance,
         "{}: a reversed splice must move the logits: {reversed_diff:e} is not above \
          {} times the tolerance",
         case.name,
