@@ -301,11 +301,16 @@ Read this before starting a forward unit in a fresh session.
   existing ops are unchanged, so those commits are additive too. A change to an
   existing op or engine path is what needs the parity tier.
   That command is about 40 minutes on this laptop, and two suites are almost
-  all of it: `gemma_prefill` 19m18s and `inspect_matches_go` 17m50s. Everything
-  else in the tier finishes in under two minutes. Run the tier without those
-  two per commit, and the full tier once before the wiring commit lands and
-  again afterwards. Both suites are unoptimised debug builds, so `--release`
-  is worth timing before accepting 40 minutes as the cost.
+  all of it: `gemma_prefill` 19m18s and `inspect_matches_go` 17m50s. The rest
+  is roughly three minutes; its heaviest pieces are the engine lib tests
+  (74 s), the app core tests (64 s) and pack parity (62 s). Skip the two by
+  test name, not suite file:
+  `-- --skip gemma3_batched_prefill_tracks_token_by_token --skip
+  inspect_matches_go`. `--skip gemma_prefill` matches nothing: the file is
+  `gemma_prefill.rs`, but its test name does not contain the suite name. Run
+  the full tier once before the wiring commit lands and again afterwards. Both
+  slow suites are unoptimised debug builds, so `--release` is worth timing
+  before accepting 40 minutes as the cost.
 - One commit per mechanism. Each gate ties three sources: weights from
   `tiny.mcf`, input from `tiny.json`, expected output from `tiny.json`.
   Report `max|diff|` and the tolerance per mechanism, and show that the
