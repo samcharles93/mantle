@@ -259,11 +259,49 @@ when the pattern is a linear followed by a norm, but must be verified per archit
 | Q1 | Rank-3 expert quantisation: codecs, `quantize`, loader slicing | an expert-stacked tensor quantises and decodes per slice, byte-exact round trip |
 | Q2 | Provenance in `ModelInfo` extras; protected-tensor enforcement | `inspect` shows the method and budget; a low-bit embedding assignment is refused |
 | Q3 | Baseline container under the section 3a constraints: control tensors frozen, nothing promoted, expert reductions per layer group, bf16 dense reduced only where measured cheaper | at most 11 GiB; `compare` numbers recorded as the baseline to beat |
-| Q4 | Allocation with calibrated reconstruction costs, ordered by the released builds' sensitivity ranking (loop layers, `attn_output`, down projections, query projection first; gate/up experts last; norms and controllers frozen) | beats Q3's KL at equal bytes, and its per-tensor means land within about 1 bpw of the released IQ3_S allocation in each layer group |
-| Q4a | Per-tensor reconstruction probe: one forward per candidate width over cached activations, reporting layer-output MSE per tensor and width as JSON, no gradient search | the table reproduces the released builds' ranking in section 3b on the same tensors; runs in one pass per candidate over a fixed corpus |
+| ~~Q4a~~ done 2026-12-02 | `mantle probe`: captures the activation each tensor's matvec consumes (`engine/src/taps.rs`), then scores every candidate method analytically as layer-output MSE plus exact payload bytes. One forward, no gradient search. `mantle allocate` solves the assignment as a multiple-choice knapsack over that table and writes the existing `--assignments` JSON | works: 197/198 tensors on Qwen3-0.6B in one pass. The table discriminates strongly (marginal value of the k4 to k6 upgrade spans 55,000x across tensors) and reproduces the released builds' shape (loop layers and output projections worth bits, gate/up experts not) |
+| Q4 | Allocation under a per-role floor, scored by *end-to-end* sensitivity rather than per-tensor reconstruction | beats uniform at equal bytes; see the measured failure of the local-only objective below |
+| Q4b | Leave-one-out sensitivity: KL against the source with exactly one tensor quantised, per tensor per method, then a knapsack over those deltas | the ranking differs from the local-MSE ranking on at least the tensors where the two allocations above diverged, and the resulting container beats uniform at equal bytes |
 | Q5 | Codebook learning for `uq2`/`uq3` | beats Q4 at equal bytes, or is dropped on evidence |
 | Q6 | Expert-aware allocation | beats Q5 at equal bytes |
 | Q7 | Native CUDA 3-bit decode and grouped expert GEMM | GPU `compare` matches CPU; TPS recorded against 49 |
+
+### Measured: a per-tensor local objective does not allocate well
+
+Two experiments on Qwen3-0.6B (source `Qwen3-0.6B.mcf`, 28-token calibration
+capture, 139-position held-out text, `mantle compare` as the judge):
+
+| Assignment | Payload | Summed local `abs_mse` | mean KL | top-1 |
+| --- | --- | --- | --- | --- |
+| uniform k4 | 321.3 MB | 26.86 | 0.265 | 74.1% |
+| knapsack over k2/k3/k4/k6/q8 at the k4 budget | 321.1 MB | 1.88 | **1.548** | 40.3% |
+| uniform k6 | 470.3 MB | 1.91 | 0.037 | 91.4% |
+| knapsack floored at k4, at the k6 budget | 431.6 MB | 0.31 | **0.070** | 84.2% |
+
+The unconstrained knapsack cut summed local error by 93% against uniform k4 and
+made end-to-end KL six times worse. Adding a floor at k4 fixed the gross damage
+but still lost to uniform k6 at equal bytes while leaving 39 MB unspent.
+
+Root cause, in two parts: the probe scores a tensor on activations from the
+*unquantised* prefix, so it never sees the activation shift that earlier
+quantisation causes; and a local output error carries no information about
+downstream amplification, which is large here (a 2-bit `k_proj` survives
+softmax into 28 residual layers with a small local error and a large task
+error). The released pipeline behaves as if it knows this: RCO's objective is
+end-to-end KL through a real forward of the mixed model across 300 steps, and
+its per-tensor database only supplies candidates, never the score.
+
+So the corrected requirement is an end-to-end signal. In cost order:
+
+1. **Leave-one-out sensitivity** (Q4b): quantise one tensor at a time from full
+   precision, measure KL against the source, then knapsack over those deltas.
+   No autograd needed, one forward per tensor per method, and it does see
+   downstream amplification. Blind to interactions between quantised tensors.
+2. **Sequential reconstruction**: score each tensor on activations produced by
+   the already-quantised prefix. Fixes the activation shift, still local.
+3. **RCO-style search**: a differentiable mixture over candidates with the
+   budget manifold and a KL objective. The only option that sees both effects;
+   also the most expensive, and the one the reference uses.
 
 Q0 to Q3 are prerequisites for everything else and are independent of which search method
 wins. Q4a is the cheapest step in the whole list and needs no new search code: it turns the

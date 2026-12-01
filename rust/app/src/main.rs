@@ -25,12 +25,14 @@ use mantle_tokenizer::from_mcf::{TokenizerPaths, load_tokenizer_bytes};
 use mcf::{File, SectionType};
 use tplparser::resolve::resolve_chat_template;
 
+mod allocate;
 mod benchmark;
 mod compare;
 mod config;
 mod inspect;
 mod pack;
 mod paths;
+mod probe;
 mod quantize;
 mod show;
 mod trace;
@@ -55,6 +57,11 @@ enum Commands {
     Inspect(inspect::InspectArgs),
     /// Quantise an existing .mcf
     Quantize(quantize::QuantizeArgs),
+    /// Measure what each candidate quantisation costs every tensor, for
+    /// allocation
+    Probe(probe::ProbeArgs),
+    /// Choose one quantisation method per tensor under a byte budget
+    Allocate(allocate::AllocateArgs),
     /// Pack a Safetensors model directory into a single .mcf file
     /// (compressed-tensors pack-quantized checkpoints import as gq* without
     /// re-quantizing)
@@ -221,6 +228,8 @@ fn main() {
         }
         Commands::Inspect(args) => inspect::run(args),
         Commands::Quantize(args) => quantize::run(args).map_err(Into::into),
+        Commands::Probe(args) => probe::run(args),
+        Commands::Allocate(args) => allocate::run(args),
         Commands::Pack(args) => pack::run(args).map_err(Into::into),
         Commands::Benchmark(args) => benchmark::run(args),
         Commands::Compare(args) => compare::run(args),

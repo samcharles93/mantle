@@ -3538,6 +3538,9 @@ pub(crate) fn matvec(
     let dst = &mut dst[..rows];
     let name = weight.name();
     profile::mark(Phase::Matvec);
+    // A probe scores a candidate quantisation on the rows this matvec actually
+    // consumes. With no session open this is one relaxed load.
+    crate::taps::record(name, &x[..cols]);
 
     match weight {
         Weight::Dense { mat, .. } => dense_matvec(dst, mat, x, name),
@@ -3808,6 +3811,7 @@ fn matvec_group<const N: usize>(
     if N >= 2 && packed4 {
         let mats: [QuantMat<'_>; N] = std::array::from_fn(|i| quant_mat(weight[i]));
         let refs: [&QuantMat<'_>; N] = std::array::from_fn(|i| &mats[i]);
+        crate::taps::record_group(&weight, x);
         let slices = take_dst!();
         return matvec_packed4_group(slices, refs, x)
             .map_err(|message| shape_error(weight[0].name(), message));
@@ -3847,6 +3851,7 @@ fn matvec_group<const N: usize>(
             let q: [&[i8]; N] = std::array::from_fn(|i| caches[i].q.as_slice());
             let scales: [WScales<'_>; N] =
                 std::array::from_fn(|i| WScales::F32(caches[i].scales.as_slice()));
+            crate::taps::record_group(&weight, x);
             let slices = take_dst!();
             parallel::quant_matvec_group(slices, q, scales, bpr, &qx, cols);
             return Ok(());
@@ -3870,6 +3875,7 @@ fn matvec_group<const N: usize>(
                 .collect::<Option<Vec<_>>>()
                 .and_then(|v| <[&[u16]; N]>::try_from(v).ok());
             if let Some(words) = words {
+                crate::taps::record_group(&weight, x);
                 let slices = take_dst!();
                 parallel::bf16_matvec_group(slices, words, stride, cols, x);
                 return Ok(());

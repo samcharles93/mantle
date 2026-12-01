@@ -240,18 +240,18 @@ pub fn run(args: QuantizeArgs) -> Result<(), QuantizeError> {
 
 /// A parsed quantization method.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct QuantMethod {
-    name: String,
-    dtype: DType,
-    bits: u32,
-    block_size: u32,
-    super_size: u32,
-    family: char,
+pub(crate) struct QuantMethod {
+    pub(crate) name: String,
+    pub(crate) dtype: DType,
+    pub(crate) bits: u32,
+    pub(crate) block_size: u32,
+    pub(crate) super_size: u32,
+    pub(crate) family: char,
 }
 
 /// Parses a `--method` value. Error text is the inner Go message, without the
 /// `quantize:` prefix the caller adds.
-fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeError> {
+pub(crate) fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeError> {
     let block_size = QUANT_BLOCK_SIZE as u32;
     let super_size = QUANT_SUPER_SIZE as u32;
     let lower_trimmed = value.to_lowercase();
@@ -362,7 +362,7 @@ fn parse_gq_method(name: &str) -> Result<QuantMethod, QuantizeError> {
     })
 }
 
-fn is_quantizable_dtype(dtype: DType) -> bool {
+pub(crate) fn is_quantizable_dtype(dtype: DType) -> bool {
     matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
 }
 
@@ -837,11 +837,11 @@ fn same_path(a: &Path, b: &Path) -> bool {
 // Tensor reading
 // ---------------------------------------------------------------------------
 
-struct TensorInfo {
-    dtype: DType,
-    shape: Vec<usize>,
-    data_off: u64,
-    data_size: u64,
+pub(crate) struct TensorInfo {
+    pub(crate) dtype: DType,
+    pub(crate) shape: Vec<usize>,
+    pub(crate) data_off: u64,
+    pub(crate) data_size: u64,
 }
 
 fn tensor_info_at(index: &TensorIndex<'_>, position: usize) -> Result<TensorInfo, QuantizeError> {
@@ -865,7 +865,10 @@ fn tensor_info_at(index: &TensorIndex<'_>, position: usize) -> Result<TensorInfo
     })
 }
 
-fn tensor_info(index: &TensorIndex<'_>, name: &str) -> Result<TensorInfo, QuantizeError> {
+pub(crate) fn tensor_info(
+    index: &TensorIndex<'_>,
+    name: &str,
+) -> Result<TensorInfo, QuantizeError> {
     let position = index
         .find(name)
         .ok_or_else(|| QuantizeError::invalid("mcfstore: tensor not found"))?;
@@ -988,7 +991,7 @@ fn read_tensor_raw(
     Ok(raw)
 }
 
-fn read_tensor_f32(
+pub(crate) fn read_tensor_f32(
     file: &File,
     index: &TensorIndex<'_>,
     info: &TensorInfo,
@@ -1063,7 +1066,7 @@ fn clamp_value(value: f32, minimum: f32, maximum: f32) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn quantize_tensor(
+pub(crate) fn quantize_tensor(
     name: &str,
     source: &mut [f32],
     rows: usize,
