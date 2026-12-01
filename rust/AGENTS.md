@@ -53,7 +53,19 @@ from an earlier session:
     review names a blocking defect, close its items (docs in a `docs:` commit,
     code in the next unit) and continue with the next unit in the plan. Idling
     for a review costs a round trip and produces nothing.
-11. **Report in this shape**: commit hash per unit; the three gate numbers;
+11. **Generic crates get only generic code.** If a function hard-codes one
+    checkpoint's layout, activation or constant, it is model-specific whatever its
+    doc comment says. Parameterise it explicitly or keep it in that model's code.
+    Mechanism names are generic; model names are not.
+12. **A gate exercises the production path.** A reference copy kept beside the real
+    code is not a gate, and a `pub` entry point that exists only for a test is not a
+    production path. If the gate cannot reach the real code, change the code's own
+    tests rather than widening its surface.
+13. **Extend the shared spec, config, loader and `Layer`; do not fork them.** A
+    parallel stack built beside the shared one gets rejected, and the cost is paid
+    again by the next architecture. When something cannot be expressed, say what is
+    missing and propose the extension.
+14. **Report in this shape**: commit hash per unit; the three gate numbers;
     a per-mechanism table of `max|diff|`, tolerance and wrong-input error; the
     assumptions you corrected, including any of your own earlier claims; the
     trap lines you added; and an explicit list of what you did not run.
