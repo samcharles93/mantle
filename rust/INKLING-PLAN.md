@@ -234,6 +234,14 @@ Read this before starting a forward unit in a fresh session.
 - Run `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D
   warnings` and `cargo fmt --all -- --check` **before** the report, and quote
   the numbers. A clippy claim made before the run has been wrong once.
+- The default workspace **does not** run the Go-parity suites: they sit behind
+  `#![cfg(feature = "full-parity")]`. Those suites are the only guard over the
+  six existing architectures, so any commit that touches shared engine code
+  (`loader.rs`, `runtime.rs`, `forward.rs`, `prefill.rs`, the `model` crate, or
+  the app) must also run
+  `cargo test -p mantle-engine -p mantle-app --features full-parity` and report
+  it separately. Until the Inkling wiring commit, the Inkling work is additive
+  in `engine/src/inkling.rs` and cannot reach another model.
 - One commit per mechanism. Each gate ties three sources: weights from
   `tiny.mcf`, input from `tiny.json`, expected output from `tiny.json`.
   Report `max|diff|` and the tolerance per mechanism, and show that the
