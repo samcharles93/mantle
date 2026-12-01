@@ -39,29 +39,23 @@ from an earlier session:
    deleted, not kept for later. Test-side helpers go in `mantle_testkit` or
    `engine/tests/common`; a second copy of a function that already exists in
    the crate needs a reason.
-8. **Do not break the other architectures.** Commits touching shared code
-   (`loader.rs`, `runtime.rs`, `forward.rs`, `prefill.rs`, the `model` crate a
-   model runs through, or the app) run the Go-parity tier:
-   `cargo test -p mantle-engine -p mantle-app --features full-parity`. It is
-   about 40 minutes, so per commit skip the two slow suites by **test name**,
-   copying these flags exactly:
-   `-- --skip gemma3_batched_prefill_tracks_token_by_token --skip inspect_matches_go`.
-   `--skip gemma_prefill` silently matches nothing: the file is `gemma_prefill.rs`,
-   but no test name contains that string, so that suite runs in full. Run the whole
-   tier around any structural commit. The default workspace run does not include
-   this tier at all. **In a fresh worktree that tier proves nothing:** fixture
-   directories are gitignored, so the Go comparisons self-skip and the pass count is
-   identical either way. Symlink the fixture roots from the main tree
-   (`ln -s /work/apps/mantle/rust/engine/fixtures <worktree>/rust/engine/fixtures`)
-   and set `MANTLE_STRICT_FIXTURES=1`, which turns a missing fixture into a failure
-   instead of a silent skip. Run that tier with `--release`: in a debug build
-   `dspark_parity` alone exceeded 19 minutes here against 71 seconds in release, so
-   the "40 minutes" figure below is a debug figure and not the cost you are paying.
-   Every commit that changes a shared type also runs, first:
-   `cargo clippy --all-targets --features full-parity -p mantle-engine -p mantle-app -- -D warnings`.
-   It needs no fixtures or model and takes seconds warm. It is the only cheap gate
-   that compiles and lints the `full-parity` test files; without the feature they
-   build to nothing, so a shape change or a lint there never reaches the default tier.
+8. **Do not break the other architectures, and do it cheaply.**
+   - Every commit that touches shared code (`loader.rs`, `runtime.rs`,
+     `forward.rs`, `prefill.rs`, the `model` crate, `ops`, or the app) runs
+     `cargo clippy --all-targets --features full-parity -p mantle-engine -p mantle-app -- -D warnings`.
+     It takes seconds and is the only cheap gate that compiles the `full-parity`
+     test files, which the default tier builds to nothing.
+   - The Go-parity tier runs **once per finished unit**, at its last commit, not
+     per commit and never as a before/after pair: it compares against fixed Go
+     fixtures, so one green run at the head decides. If it fails, bisect then.
+     Command: `MANTLE_STRICT_FIXTURES=1 cargo test --release -p mantle-engine -p mantle-app --features full-parity`.
+     Always `--release` (debug is more than ten times slower).
+   - One parity tier on the machine at a time. Check `ps` first; if another
+     agent's tier is running, wait for it or reuse its result at the same commit.
+   - In a fresh worktree the fixture directories are missing (gitignored) and the
+     Go comparisons self-skip, so symlink them first:
+     `ln -s /work/apps/mantle/rust/engine/fixtures <worktree>/rust/engine/fixtures`.
+     `MANTLE_STRICT_FIXTURES=1` turns a missing fixture into a failure.
 9. **Stop and ask on structural decisions.** A change that rewrites public
    structure (a new model type, a new container section, a new dependency) gets
    raised before it is built, not after.
