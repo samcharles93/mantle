@@ -49,3 +49,59 @@ fn tiny_checkpoint_matches_the_inventory_exactly() {
     );
     assert_eq!(available.len(), 350, "the reference checkpoint's tensors");
 }
+
+fn published_checkpoint() -> PathBuf {
+    std::env::var_os("MANTLE_INKLING_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/work/models/hf_repos/Inkling-2-Mini"))
+}
+
+/// The published 20 GB checkpoint, where `config.json` uses the HF aliases and
+/// nests the loop topology. Catches config-parsing drift that the tiny model
+/// cannot: it is flat and complete, so it never exercised the aliases.
+#[test]
+fn published_checkpoint_matches_the_inventory_exactly() {
+    let dir = published_checkpoint();
+    let config_path = dir.join("config.json");
+    let weights_path = dir.join("model.safetensors");
+    if !config_path.exists() || !weights_path.exists() {
+        eprintln!("skip: {} not present", dir.display());
+        return;
+    }
+    let config =
+        InklingConfig::parse(&std::fs::read(&config_path).expect("config")).expect("parse");
+    // The aliases, the nested loop block and the derived layer list.
+    assert_eq!(config.max_position_embeddings, 1048576, "model_max_length");
+    assert_eq!(config.conv_kernel_size, 4, "sconv_kernel_size");
+    assert_eq!(config.moe_intermediate_size, 1152, "intermediate_size");
+    assert_eq!(config.loop_layers(), 12, "loop_config");
+    assert_eq!(config.loop_num_passes, 3);
+    assert_eq!(config.scoring_func, "sigmoid");
+    assert!(config.is_full(5) && config.is_full(23), "every sixth layer");
+    assert!(!config.is_full(0));
+
+    let model = mcf::SafetensorsModel::open(&weights_path).expect("safetensors");
+    let names = model.sorted_names();
+    let companions: Vec<String> = names
+        .iter()
+        .filter(|name| {
+            name.starts_with("model.llm.")
+                && (name.ends_with("_weight_scale")
+                    || name.ends_with("_weight_amax")
+                    || name.ends_with("_outer_scale_denominator"))
+        })
+        .cloned()
+        .collect();
+    assert_eq!(companions.len(), 128, "expert scale companions");
+    let available: BTreeMap<String, ()> = names
+        .into_iter()
+        .filter(|name| name.starts_with("model.llm.") && !companions.contains(name))
+        .map(|name| (name, ()))
+        .collect();
+    let (missing, extra) = config.inventory_diff(&available);
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "published inventory differs:\n  missing: {missing:#?}\n  extra: {extra:#?}"
+    );
+    assert_eq!(available.len(), 694, "the published decoder tensors");
+}

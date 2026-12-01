@@ -63,7 +63,7 @@ was too slow to be worth porting, so Mantle's CUDA path is full-VRAM only.
 | Unit | Content | Gate |
 | --- | --- | --- |
 | A0 | `inkling2_loop` arch spec and detection (done 2026-12-01: recognition, MoE-gate exemption, and every name the current `Layer` shape can express, pinned by `model/tests/inkling.rs`). Remaining: loader/runtime fields for the block-attention queries, controllers, relative bias and sink, L2 clips, k/v convolutions and rank-3 stacked experts; loader allow-list; refuse `is_varloop` | the published config detects as `inkling2_loop`; after the loader work, fixtures load and `inspect` shows every tensor |
-| A1 | Config parser and tensor inventory (done 2026-12-01: `engine::inkling::InklingConfig`, exact 350-name match against the tiny checkpoint, including the attention-residual query indexing, full-versus-sliding convolutions and loop-only controllers). Remaining: shape validation, weight views, and the single pass (`--loops 1`): block attention residual (block-state list, per-query softmax over rows), no-RoPE attention with L2 clip, log scale on full layers, relative bias gather, sink logit, sigmoid output gate, k/v depthwise convolutions (static and dynamic taps), post-attention and post-MLP convolutions with state, softcapped top-8 MoE with selection bias and `route_scale`, final input attention and logit softcap, head trimmed to 200,058 | HF `Inkling2LoopForCausalLM` with `loop_num_passes = 1` on the tiny config: per-block taps and logits within the ADR-010 bound; greedy tokens equal |
+| A1 | Config parser and tensor inventory (done 2026-12-01, both spellings: `engine::inkling::InklingConfig` parses the published `config.json` through its HF aliases and nested `loop_config`, derives `layer_types` from the layer index, and matches both checkpoints exactly: tiny 350 names, published 694 plus 128 expert companions deliberately excluded). Remaining: shape validation, weight views, and the single pass (`--loops 1`): block attention residual (block-state list, per-query softmax over rows), no-RoPE attention with L2 clip, log scale on full layers, relative bias gather, sink logit, sigmoid output gate, k/v depthwise convolutions (static and dynamic taps), post-attention and post-MLP convolutions with state, softcapped top-8 MoE with selection bias and `route_scale`, final input attention and logit softcap, head trimmed to 200,058 | HF `Inkling2LoopForCausalLM` with `loop_num_passes = 1` on the tiny config: per-block taps and logits within the ADR-010 bound; greedy tokens equal |
 | A2 | Execution plan: layers 6..17 visited three times, per-visit attention cache and conv state, per-pass cache offset, message attention and four controller gates per loop layer per pass | HF oracle at `loop_num_passes` 2 and 3: taps, messages, gates and logits; greedy tokens equal |
 | A3 | Batched prefill (loop-major; exact because caches are per pass, no last-loop analogue), routed-expert grouping | prefill logits equal the token-by-token path within the measured bound; prompt TPS recorded |
 | A4 | MTP speculative decoding: 3 layers plus a markov head, 54 tensors, 317.9 M parameters (0.59 GiB bf16), `mtp_config` from `config.json` (`block_size` 8, `markov_rank` 256, `target_layer_ids` [5, 23, 41, 48] indexing executed steps). Weights are `mtp.`-prefixed tensors per ADR-013, never a section | 16/16 greedy with the drafter; speed recorded |
@@ -123,6 +123,32 @@ rejecting MoE layers.
 
 So B3 means adding the IQ3_S block layout and decode, and B4 means writing the
 search.
+
+## Traps for A1 shape validation and the forward
+
+Recorded from the first review pass so the next stage does not relitigate them:
+
+- `w13_weight` is `[experts, 2*moe_inter, hidden]` only in the dense tiny
+  checkpoint. The published container stores it packed: `U8 [128, 2304, 1152]`
+  and `w2_weight U8 [128, 2304, 576]`, with the last dimension halved by NVFP4
+  packing and the middle dimension the row count. Shape validation must be
+  dtype-aware, or refuse native expert payloads explicitly for the first pass.
+- `rel_logits_proj.proj` is `[d_rel, sliding_window_size]` on sliding layers and
+  `[d_rel, rel_extent]` on full ones; the tiny fixture proves both widths.
+- `q_l2_clip.scale` is `[heads, head_dim]` and `rel_l2_clip.scale` is
+  `[heads, d_rel]` using the layer type's head count; the bias' extent is the
+  layer's, not the config's.
+- The loop range must start on an attention-residual block boundary because the
+  reference drops `num_pre_loop_blocks + 1` block states between passes; the
+  `+1` assumes exactly one block state was appended during the first pass.
+- `passes = 1` being the plain model is an assumption, not a verified fact: the
+  one-pass fixture runs the loop layer classes with the message path disabled.
+  It is still the right first gate, but do not state equality as measured.
+- Engine tests load MCF files, so the tiny container must be committed or
+  buildable in-test before the forward can be gated; and `tiny.json` has no
+  greedy tokens, so "greedy tokens equal" is an A1 deliverable (extend the
+  generator), not an available gate.
+- The loop gate (passes 2 and 3) is A2. Keep it out of A1's acceptance.
 
 ## Open decisions
 

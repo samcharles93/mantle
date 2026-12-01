@@ -54,7 +54,7 @@ pub struct InklingConfig {
     pub rms_norm_eps: f64,
     #[serde(default)]
     pub conv_kernel_size: usize,
-    #[serde(default)]
+    #[serde(default = "default_hidden_act")]
     pub hidden_act: String,
     #[serde(default)]
     pub layer_types: Vec<String>,
@@ -82,8 +82,26 @@ pub struct InklingConfig {
     pub qk_l2_clip_threshold: f64,
     #[serde(default)]
     pub rel_l2_clip_threshold: f64,
-    #[serde(default)]
+    #[serde(default = "default_scoring_func")]
     pub scoring_func: String,
+}
+
+fn default_hidden_act() -> String {
+    "silu".to_string()
+}
+
+fn default_scoring_func() -> String {
+    "sigmoid".to_string()
+}
+
+/// Copies `from` to `to` when `to` is absent, leaving both when it is set.
+fn alias(object: &mut serde_json::Map<String, serde_json::Value>, from: &str, to: &str) {
+    if object.contains_key(to) {
+        return;
+    }
+    if let Some(value) = object.get(from).cloned() {
+        object.insert(to.to_string(), value);
+    }
 }
 
 impl InklingConfig {
@@ -99,7 +117,45 @@ impl InklingConfig {
                 root.insert(key.clone(), entry.clone());
             }
         }
-        serde_json::from_value(value).map_err(|err| format!("inkling config: {err}"))
+        // The published `config.json` uses the HF aliases and keeps the loop
+        // topology under `loop_config`; the tiny reference config spells the
+        // fields out flat. Accept both spellings.
+        if let Some(object) = value.as_object_mut() {
+            alias(object, "model_max_length", "max_position_embeddings");
+            alias(object, "sconv_kernel_size", "conv_kernel_size");
+            alias(object, "intermediate_size", "moe_intermediate_size");
+            if let Some(serde_json::Value::Object(loop_config)) = object.get("loop_config").cloned()
+            {
+                for (from, to) in [
+                    ("core_start", "loop_layer_index_start"),
+                    ("core_end", "loop_layer_index_end"),
+                    ("num_passes", "loop_num_passes"),
+                    ("gate_rank", "loop_gate_rank"),
+                ] {
+                    if let Some(entry) = loop_config.get(from) {
+                        object
+                            .entry(to.to_string())
+                            .or_insert_with(|| entry.clone());
+                    }
+                }
+            }
+        }
+        let mut config: Self =
+            serde_json::from_value(value).map_err(|err| format!("inkling config: {err}"))?;
+        if config.layer_types.is_empty() {
+            // The reference derives the list from the layer index, not from
+            // `n_layers_per_attn_res_block`: every sixth layer is full.
+            config.layer_types = (0..config.num_hidden_layers)
+                .map(|layer| {
+                    if (layer + 1) % 6 == 0 {
+                        "hybrid".to_string()
+                    } else {
+                        "hybrid_sliding".to_string()
+                    }
+                })
+                .collect();
+        }
+        Ok(config)
     }
 
     pub fn q_dim(&self) -> usize {
