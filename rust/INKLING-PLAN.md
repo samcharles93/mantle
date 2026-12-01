@@ -5,6 +5,18 @@ Written 2026-12-01. Architecture facts and reference citations live in
 this file is the work breakdown, the gates, and the one decision the owner has
 to make.
 
+## The packed source container
+
+`/work/models/mcf/Inkling-2-Mini.mcf`: 20,187,979,248 bytes (20.19 GB,
+18.80 GiB), header v1.3, 8 sections, 1,170 tensors, built 2026-12-01 with
+`mantle pack --extra-weights mtp=mtp.safetensors`. Dtype breakdown from
+`inspect`: 40 NVFP4 (10.68 GiB, the routed experts of layers 0-19), 8 MXFP8
+(3.92 GiB, layers 20-23), 1,048 BF16 (4.18 GiB, backbone, embeddings, vision
+tower, MTP), 74 F32 (948 KiB, control tensors). The size matches the source
+directory because the experts stay in their published formats. `tokenizer.json`
+is embedded; the checkpoint's `tiktoken/tokenizer.model` is not, which is one
+thing to check against HF tokenisation once the architecture runs.
+
 ## The baseline to match or beat
 
 llama.cpp on carina (RTX 3060 12 GiB) runs the ISTA-DASLab GSQ-RCO IQ3_S GGUF:
