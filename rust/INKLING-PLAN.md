@@ -279,9 +279,12 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
 - Gated: the key clip on layers 0, 3, 5 and 11 (exact, since no head reaches
   the threshold, at 1e-6); feeding the value convolution output instead is
   0.18 to 0.33 off.
-- Next, in order: rel clip, relative bias; then the four convolution states,
-  the softcapped MoE, the final input attention, the head trim, and the
-  pass-1 layer diff.
+- Gated: the relative-state clip on layers 0 and 3 (sliding, 6.0e-8) and
+  5 and 11 (full, with the log scale, 1.2e-7 and 1.5e-7) at 1e-5; the
+  raw-input error is 5.4e-4 on layer 0 and 0.11 to 0.25 elsewhere.
+- Next, in order: relative bias; then the four convolution states, the
+  softcapped MoE, the final input attention, the head trim, and the pass-1
+  layer diff.
 - Not started and needed before the layer diff: the wiring decision (extend
   `Layer`/`Instance`, whose `ffn_up`/`ffn_gate`/`ffn_down` and `attn_norm` are
   mandatory and have no Inkling tensor, or a separate Inkling model), and the

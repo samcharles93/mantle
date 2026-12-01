@@ -392,3 +392,120 @@ fn key_clip_matches_the_reference() {
         );
     }
 }
+
+/// Runs `wr * x` per position, then the scaled L2 clip at `d_rel` width.
+fn rel_clip(
+    wr: &F32Tensor,
+    scale: &[f32],
+    x: &[f32],
+    seq: usize,
+    d_rel: usize,
+    threshold: f32,
+) -> Vec<f32> {
+    let (rel_dim, hidden) = wr.rows_cols().expect("wr shape");
+    assert_eq!(x.len(), seq * hidden);
+    let mut out = vec![0.0f32; seq * rel_dim];
+    let mut states = vec![0.0f32; rel_dim];
+    for position in 0..seq {
+        wr.matvec(&x[position * hidden..(position + 1) * hidden], &mut states)
+            .expect("rel matvec");
+        scaled_l2_clip_headwise(
+            &mut out[position * rel_dim..(position + 1) * rel_dim],
+            &states,
+            scale,
+            d_rel,
+            threshold,
+        )
+        .expect("rel clip");
+    }
+    out
+}
+
+/// The scaled L2 clip on the relative-position states, plus the log scale on
+/// full layers. The clip width is `d_rel`, one vector per head.
+#[test]
+fn relative_clip_matches_the_reference() {
+    let weights = weights();
+    let doc = common::tiny_reference();
+    let pass = common::tiny_pass(&doc, 0);
+    let threshold = weights.config.rel_l2_clip_threshold as f32;
+    let alpha = weights.config.log_scaling_alpha as f32;
+    let floor = weights.config.log_scaling_n_floor;
+    let d_rel = weights.config.d_rel;
+    let positions: Vec<usize> = (0..7).collect();
+    for layer in [0usize, 3, 5, 11] {
+        let heads = weights.config.heads_for(layer);
+        let wr = weights
+            .f32_tensor(&format!("model.llm.layers.{layer}.attn.wr_du.weight"))
+            .expect("wr");
+        let scale = weights
+            .f32_tensor(&format!("model.llm.layers.{layer}.attn.rel_l2_clip.scale"))
+            .expect("rel clip scale");
+        assert_eq!(scale.values.len(), heads * d_rel);
+        let x = normed_attention_input(&weights, pass, layer);
+        let raw = common::attention_input(pass, layer);
+        let base = format!("model.layers.{layer}.self_attn.relative_position_bias.norm");
+
+        let clipped = rel_clip(&wr, &scale.values, &x, 7, d_rel, threshold);
+        let wrong_clipped = rel_clip(&wr, &scale.values, &raw, 7, d_rel, threshold);
+
+        if weights.config.is_full(layer) {
+            let want_clip = common::mechanism_values(pass, &format!("{base}.l2_clip"));
+            let want_log = common::mechanism_values(pass, &format!("{base}.log_scale"));
+            let want = common::mechanism_values(pass, &base);
+            assert_eq!(
+                want_clip, want_log,
+                "layer {layer}: the fixture log scale is not the identity"
+            );
+            let mut scaled = vec![0.0f32; clipped.len()];
+            log_scale_positions(
+                &mut scaled,
+                &clipped,
+                heads * d_rel,
+                &positions,
+                alpha,
+                floor,
+            )
+            .expect("log scale");
+            let mut wrong = vec![0.0f32; wrong_clipped.len()];
+            log_scale_positions(
+                &mut wrong,
+                &wrong_clipped,
+                heads * d_rel,
+                &positions,
+                alpha,
+                floor,
+            )
+            .expect("log scale");
+            let diff_clip = max_abs_diff_checked(&clipped, &want_clip, "rel clip stage");
+            let diff = max_abs_diff_checked(&scaled, &want, "rel clip and log scale");
+            let wrong_input = max_abs_diff_checked(&wrong, &want, "raw attention input");
+            println!(
+                "relative clip layer {layer} (full): clip {diff_clip:.3e}, combined {diff:.3e}, \
+                 raw input {wrong_input:.3e}"
+            );
+            assert!(
+                diff_clip < PROJECTION_TOL,
+                "layer {layer} clip {diff_clip:.3e}"
+            );
+            assert!(diff < PROJECTION_TOL, "layer {layer} combined {diff:.3e}");
+            assert!(
+                PROJECTION_TOL < wrong_input,
+                "layer {layer} raw-input error {wrong_input:.3e} is not above the tolerance"
+            );
+        } else {
+            let want = common::mechanism_values(pass, &base);
+            let diff = max_abs_diff_checked(&clipped, &want, "rel clip");
+            let wrong_input = max_abs_diff_checked(&wrong_clipped, &want, "raw attention input");
+            println!(
+                "relative clip layer {layer} (sliding): max |diff| {diff:.3e}, \
+                 raw input {wrong_input:.3e}"
+            );
+            assert!(diff < PROJECTION_TOL, "layer {layer} rel clip {diff:.3e}");
+            assert!(
+                PROJECTION_TOL < wrong_input,
+                "layer {layer} raw-input error {wrong_input:.3e} is not above the tolerance"
+            );
+        }
+    }
+}
