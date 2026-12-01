@@ -75,6 +75,7 @@ fn bit_mismatches(a: &[f32], b: &[f32]) -> (usize, Option<usize>) {
 static GPU_LOCK: Mutex<()> = Mutex::new(());
 
 fn run_lfm3(tag: &str) {
+    let _gpu_guard = mantle_testkit::gpu_lock();
     let _guard = GPU_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let dir = fixture_root().join(tag);
     if !dir.join("meta.txt").exists() {

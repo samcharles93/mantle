@@ -223,6 +223,7 @@ fn run_device_token_by_token(model: &mut DeviceModel, prompt: &[u32]) -> Vec<f32
 
 #[test]
 fn qwen3_k4_q8_kv_matches_cpu_q8_and_discriminates_from_f16() {
+    let _gpu_guard = mantle_testkit::gpu_lock();
     let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = model_path(
         "MANTLE_QWEN3_K4_MODEL",
@@ -248,6 +249,7 @@ fn qwen3_k4_q8_kv_matches_cpu_q8_and_discriminates_from_f16() {
         vram_budget: None,
         int8_decode: Int8Decode::Exact,
         kv_type: DeviceKvType::F16,
+        ..DeviceOptions::default()
     };
     let mut f16_model =
         DeviceModel::load(Cuda::new().expect("cuda"), &path, &f16_options).expect("load F16 model");
@@ -263,6 +265,7 @@ fn qwen3_k4_q8_kv_matches_cpu_q8_and_discriminates_from_f16() {
         vram_budget: None,
         int8_decode: Int8Decode::Exact,
         kv_type: DeviceKvType::Q8,
+        ..DeviceOptions::default()
     };
     let mut q8_model =
         DeviceModel::load(Cuda::new().expect("cuda"), &path, &q8_options).expect("load Q8 model");
@@ -371,6 +374,7 @@ fn qwen3_k4_q8_kv_matches_cpu_q8_and_discriminates_from_f16() {
 
 #[test]
 fn lfm3_k4_q8_kv_sliding_ring_wrap_and_hybrid_decode() {
+    let _gpu_guard = mantle_testkit::gpu_lock();
     let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = model_path("MANTLE_LFM3_K4_MODEL", "/work/models/mcf/LFM3-1.7B.k4.mcf");
     if !path.exists() {
@@ -419,6 +423,7 @@ fn lfm3_k4_q8_kv_sliding_ring_wrap_and_hybrid_decode() {
         vram_budget: None,
         int8_decode: Int8Decode::Exact,
         kv_type: DeviceKvType::F16,
+        ..DeviceOptions::default()
     };
     let mut f16_model =
         DeviceModel::load(Cuda::new().expect("cuda"), &path, &f16_options).expect("load F16 LFM3");
@@ -433,6 +438,7 @@ fn lfm3_k4_q8_kv_sliding_ring_wrap_and_hybrid_decode() {
         vram_budget: None,
         int8_decode: Int8Decode::Exact,
         kv_type: DeviceKvType::Q8,
+        ..DeviceOptions::default()
     };
     let mut q8_model =
         DeviceModel::load(Cuda::new().expect("cuda"), &path, &q8_options).expect("load Q8 LFM3");

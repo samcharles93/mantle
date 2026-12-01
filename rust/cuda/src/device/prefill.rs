@@ -60,7 +60,7 @@ use super::{
 };
 
 /// What the last [`DeviceModel::prefill`] call did.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PrefillStats {
     /// True when the prompt ran as one batched pass.
     pub batched: bool,

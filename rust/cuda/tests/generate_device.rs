@@ -64,6 +64,7 @@ fn by_hand(mut model: DeviceModel, prompt: &[i32]) -> Vec<i32> {
 
 #[test]
 fn device_generation_matches_manual_loop_and_resets() {
+    let _gpu_guard = mantle_testkit::gpu_lock();
     let cuda_probe = match Cuda::new() {
         Ok(cuda) => cuda,
         Err(error) if error.is_unavailable() => {

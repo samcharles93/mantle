@@ -68,6 +68,7 @@ fn run(cuda: Cuda, path: &PathBuf, kernel: Int8Decode) -> Run {
 }
 
 fn gate(env_key: &str, fallback: &str) {
+    let _gpu_guard = mantle_testkit::gpu_lock();
     let path = PathBuf::from(std::env::var(env_key).unwrap_or_else(|_| fallback.to_string()));
     if !path.exists() {
         mantle_testkit::skip!(

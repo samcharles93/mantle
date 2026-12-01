@@ -7,6 +7,8 @@
 use std::ffi::{CStr, c_char, c_void};
 
 pub(crate) type CudaStream = *mut c_void;
+pub(crate) type CudaGraph = *mut c_void;
+pub(crate) type CudaGraphExec = *mut c_void;
 
 pub(crate) const CUDA_SUCCESS: i32 = 0;
 pub(crate) const CUDA_MEMCPY_HOST_TO_DEVICE: i32 = 1;
@@ -19,6 +21,16 @@ unsafe extern "C" {
     pub(crate) fn cudaStreamCreate(stream: *mut CudaStream) -> i32;
     pub(crate) fn cudaStreamDestroy(stream: CudaStream) -> i32;
     pub(crate) fn cudaStreamSynchronize(stream: CudaStream) -> i32;
+    pub(crate) fn cudaStreamBeginCapture(stream: CudaStream, mode: i32) -> i32;
+    pub(crate) fn cudaStreamEndCapture(stream: CudaStream, graph: *mut CudaGraph) -> i32;
+    pub(crate) fn cudaGraphInstantiateWithFlags(
+        exec: *mut CudaGraphExec,
+        graph: CudaGraph,
+        flags: u64,
+    ) -> i32;
+    pub(crate) fn cudaGraphLaunch(exec: CudaGraphExec, stream: CudaStream) -> i32;
+    pub(crate) fn cudaGraphDestroy(graph: CudaGraph) -> i32;
+    pub(crate) fn cudaGraphExecDestroy(exec: CudaGraphExec) -> i32;
     pub(crate) fn cudaMalloc(ptr: *mut *mut c_void, size: usize) -> i32;
     pub(crate) fn cudaFree(ptr: *mut c_void) -> i32;
     pub(crate) fn cudaMemcpyAsync(

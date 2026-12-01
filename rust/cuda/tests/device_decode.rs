@@ -51,6 +51,7 @@ fn device_or_skip() -> Option<Cuda> {
 
 #[test]
 fn qwen3_device_decode_matches_go_cuda() {
+    let _gpu_guard = mantle_testkit::gpu_lock();
     let dir = fixture_dir();
     if !dir.join("meta.txt").exists() {
         mantle_testkit::skip!(

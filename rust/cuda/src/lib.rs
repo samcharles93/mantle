@@ -17,6 +17,7 @@ mod blas;
 mod device;
 mod elementwise;
 mod ffi;
+mod graph;
 mod matvec;
 mod recurrent;
 mod vision;
@@ -271,6 +272,73 @@ impl Cuda {
         check(
             unsafe { ffi::cudaStreamSynchronize(self.stream) },
             "cudaStreamSynchronize",
+        )
+    }
+
+    pub(crate) fn begin_graph_capture(&self) -> Result<(), CudaError> {
+        // SAFETY: `self.stream` is live; mode 0 is the runtime's global capture mode.
+        check(
+            unsafe { ffi::cudaStreamBeginCapture(self.stream, 0) },
+            "cudaStreamBeginCapture",
+        )
+    }
+
+    pub(crate) fn end_graph_capture(&self) -> Result<ffi::CudaGraph, CudaError> {
+        let mut graph: ffi::CudaGraph = std::ptr::null_mut();
+        // SAFETY: `graph` is a valid out-parameter and `self.stream` is live.
+        let code = unsafe { ffi::cudaStreamEndCapture(self.stream, &mut graph) };
+        let result = check(code, "cudaStreamEndCapture");
+        if result.is_err() && !graph.is_null() {
+            let _ = Self::destroy_graph(graph);
+        }
+        result?;
+        if graph.is_null() {
+            return Err(CudaError::invalid(
+                "cudaStreamEndCapture",
+                "runtime returned a null graph",
+            ));
+        }
+        Ok(graph)
+    }
+
+    pub(crate) fn instantiate_graph(
+        graph: ffi::CudaGraph,
+    ) -> Result<ffi::CudaGraphExec, CudaError> {
+        let mut exec: ffi::CudaGraphExec = std::ptr::null_mut();
+        // SAFETY: `exec` is a valid out-parameter and `graph` is a captured graph.
+        let code = unsafe { ffi::cudaGraphInstantiateWithFlags(&mut exec, graph, 0) };
+        let result = check(code, "cudaGraphInstantiateWithFlags");
+        if result.is_err() && !exec.is_null() {
+            let _ = Self::destroy_graph_exec(exec);
+        }
+        result?;
+        if exec.is_null() {
+            return Err(CudaError::invalid(
+                "cudaGraphInstantiateWithFlags",
+                "runtime returned a null graph executable",
+            ));
+        }
+        Ok(exec)
+    }
+
+    pub(crate) fn launch_graph(&self, exec: ffi::CudaGraphExec) -> Result<(), CudaError> {
+        // SAFETY: `exec` is an instantiated graph and `self.stream` is live.
+        check(
+            unsafe { ffi::cudaGraphLaunch(exec, self.stream) },
+            "cudaGraphLaunch",
+        )
+    }
+
+    pub(crate) fn destroy_graph(graph: ffi::CudaGraph) -> Result<(), CudaError> {
+        // SAFETY: `graph` was returned by cudaStreamEndCapture and is destroyed once.
+        check(unsafe { ffi::cudaGraphDestroy(graph) }, "cudaGraphDestroy")
+    }
+
+    pub(crate) fn destroy_graph_exec(exec: ffi::CudaGraphExec) -> Result<(), CudaError> {
+        // SAFETY: `exec` was returned by cudaGraphInstantiateWithFlags and is destroyed once.
+        check(
+            unsafe { ffi::cudaGraphExecDestroy(exec) },
+            "cudaGraphExecDestroy",
         )
     }
 

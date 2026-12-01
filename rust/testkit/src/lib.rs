@@ -181,6 +181,33 @@ macro_rules! skip {
         eprintln!($($arg)*);
     }};
 }
+/// Serializes GPU model loads across Cargo test binaries.
+#[must_use = "the GPU lock is released when the guard is dropped"]
+pub struct GpuLock(fs::File);
+
+impl Drop for GpuLock {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.unlock() {
+            eprintln!("mantle GPU lock: {error}");
+        }
+    }
+}
+
+/// Blocks until this process owns the shared full-parity GPU lock.
+pub fn gpu_lock() -> GpuLock {
+    let path = std::env::temp_dir().join("mantle-cuda-full-parity.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    file.lock()
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    GpuLock(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +290,44 @@ mod tests {
         fs::write(&path, [0u8; 6]).expect("write");
         let _ = read_f32(&path);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn gpu_lock_can_be_reacquired_after_drop() {
+        let first = gpu_lock();
+        drop(first);
+        let second = gpu_lock();
+        drop(second);
+    }
+
+    #[test]
+    fn gpu_lock_serializes_threads_in_one_process() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::thread;
+        use std::time::Duration;
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let ready = Arc::new(Barrier::new(3));
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let live = Arc::clone(&live);
+                let ready = Arc::clone(&ready);
+                thread::spawn(move || {
+                    ready.wait();
+                    let _guard = gpu_lock();
+                    assert_eq!(live.fetch_add(1, Ordering::SeqCst), 0);
+                    thread::sleep(Duration::from_millis(20));
+                    live.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        ready.wait();
+        for thread in threads {
+            thread.join().expect("GPU lock thread");
+        }
     }
 
     #[test]

@@ -124,6 +124,7 @@ fn cpu_model(path: &PathBuf, max_context: usize) -> CpuModel {
 
 #[test]
 fn gemma_device_matches_cpu_per_layer() {
+    let _gpu_guard = mantle_testkit::gpu_lock();
     let _guard = GPU_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     if !cuda_available() {
         return;
@@ -245,6 +246,7 @@ fn gemma_device_matches_cpu_per_layer() {
 /// must still match the CPU prompt.
 #[test]
 fn gemma_device_prefill_falls_back_to_the_token_path() {
+    let _gpu_guard = mantle_testkit::gpu_lock();
     let _guard = GPU_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     if !cuda_available() {
         return;
@@ -292,6 +294,7 @@ fn gemma_device_prefill_falls_back_to_the_token_path() {
 /// `debug_assert`, so a debug run of this test is what proves the accounting.
 #[test]
 fn gemma_device_residency_report_is_consistent() {
+    let _gpu_guard = mantle_testkit::gpu_lock();
     let _guard = GPU_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     if !cuda_available() {
         return;

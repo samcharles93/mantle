@@ -62,6 +62,7 @@ use mantle_engine::runtime::{ConvKernel, Instance, Layer, LoadedVec, Weight};
 use mantle_gemm::quant::{QuantMat, dequantize_row};
 use mcf::DType as ModelDType;
 
+use crate::graph::{CudaGraphExec, capture_graph};
 use crate::{
     Blas, Cuda, CudaError, DType, DeviceBuffer, QuantActivation, QuantSegment, add_vectors,
     add_vectors_n, apply_rope_inplace, apply_rope_pair, argmax_into, attention_inner_f16_cache,
@@ -155,7 +156,7 @@ fn quant_error(tensor: &str, message: impl Into<String>) -> DeviceError {
 /// 32-element block and dots it against the int8 weights with `__dp4a`; the
 /// integer dots are exact, but the activation quantization and the per-lane
 /// float fold are not, so logits differ in the low bits.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub enum Int8Decode {
     /// Bit-identical to Go CUDA.
     Exact,
@@ -187,6 +188,9 @@ pub struct DeviceOptions {
     pub int8_decode: Int8Decode,
     /// KV cache storage dtype. See [`DeviceKvType`].
     pub kv_type: DeviceKvType,
+    /// Replay static quantized FFN kernel sequences. `MANTLE_CUDA_GRAPHS=0`
+    /// disables it without a CLI flag.
+    pub graph_replay: bool,
 }
 
 impl Default for DeviceOptions {
@@ -196,12 +200,184 @@ impl Default for DeviceOptions {
             vram_budget: None,
             int8_decode: Int8Decode::Fast,
             kv_type: DeviceKvType::F16,
+            graph_replay: true,
         }
     }
 }
 
+fn graphs_env_enabled(value: Option<&str>) -> bool {
+    !matches!(
+        value,
+        Some(
+            "0" | "f" | "F" | "false" | "False" | "FALSE" | "off" | "OFF" | "no" | "NO" | "n" | "N"
+        )
+    )
+}
+
+/// Counts of direct FFN launches, graph launches, and replay fallbacks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GraphStats {
+    /// FFN sequences submitted directly to the stream.
+    pub direct_launches: u64,
+    /// FFN sequences submitted through a graph executable.
+    pub graph_launches: u64,
+    /// Why replay fell back to direct launches.
+    pub fallback_reasons: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct QuantGraphMatrix {
+    layout: ResidentLayout,
+    data: usize,
+    scales: usize,
+    sub_scales: usize,
+    rows: usize,
+    cols: usize,
+}
+
+impl QuantGraphMatrix {
+    fn new(weight: &Resident) -> Option<Self> {
+        match weight.layout {
+            ResidentLayout::CachedInt8 { .. }
+            | ResidentLayout::RawQ4 { .. }
+            | ResidentLayout::RawK4 { .. } => {}
+            ResidentLayout::DenseBf16 | ResidentLayout::DenseF32 => return None,
+        }
+        let scales = weight.buffers.scales.as_deref()?;
+        Some(Self {
+            layout: weight.layout,
+            data: weight.buffers.primary.address(),
+            scales: scales.address(),
+            sub_scales: weight
+                .buffers
+                .sub_scales
+                .as_deref()
+                .map_or(0, DeviceBuffer::address),
+            rows: weight.rows,
+            cols: weight.cols,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct FfnGraphKey {
+    up: QuantGraphMatrix,
+    gate: QuantGraphMatrix,
+    down: QuantGraphMatrix,
+    norm: usize,
+    x_quant: usize,
+    x_scale: usize,
+    ffn_up: usize,
+    ffn_gate: usize,
+    ffn_act: usize,
+    proj: usize,
+    width: usize,
+    hidden: usize,
+    mode: Int8Decode,
+    activation: FfnActivation,
+    gemma4_round: bool,
+}
+
+struct GraphCache {
+    enabled: bool,
+    execs: HashMap<FfnGraphKey, CudaGraphExec>,
+    stats: GraphStats,
+}
+
+impl GraphCache {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            execs: HashMap::new(),
+            stats: GraphStats::default(),
+        }
+    }
+
+    fn fallback(&mut self, reason: String) {
+        eprintln!("CUDA FFN graph replay disabled, using direct launches: {reason}");
+        self.stats.fallback_reasons.push(reason);
+        self.enabled = false;
+    }
+
+    fn run<F>(&mut self, cuda: &Cuda, key: FfnGraphKey, mut direct: F) -> Result<(), DeviceError>
+    where
+        F: FnMut(&Cuda) -> Result<(), DeviceError>,
+    {
+        if !self.enabled {
+            direct(cuda)?;
+            self.stats.direct_launches += 1;
+            return Ok(());
+        }
+
+        let launch_result = self.execs.get(&key).map(|exec| exec.launch(cuda));
+        match launch_result {
+            Some(Ok(())) => {
+                self.stats.graph_launches += 1;
+                return Ok(());
+            }
+            Some(Err(error)) => {
+                self.fallback(format!("FFN graph launch failed: {error}"));
+                direct(cuda)?;
+                self.stats.direct_launches += 1;
+                return Ok(());
+            }
+            None => {}
+        }
+
+        // The first direct sequence warms up the kernels outside capture mode.
+        self.stats.direct_launches += 1;
+        match capture_graph(cuda, &mut direct) {
+            Ok(exec) => match exec.launch(cuda) {
+                Ok(()) => {
+                    self.execs.insert(key, exec);
+                    self.stats.graph_launches += 1;
+                    Ok(())
+                }
+                Err(error) => {
+                    drop(exec);
+                    self.fallback(format!("FFN graph launch failed: {error}"));
+                    direct(cuda)?;
+                    self.stats.direct_launches += 1;
+                    Ok(())
+                }
+            },
+            Err(reason) => {
+                self.fallback(format!("FFN graph capture failed: {reason}"));
+                direct(cuda)?;
+                self.stats.direct_launches += 1;
+                Ok(())
+            }
+        }
+    }
+}
+
+fn ffn_graph_key(
+    layer: &DeviceLayer,
+    scratch: &Scratch,
+    hidden: usize,
+    mode: Int8Decode,
+) -> Option<FfnGraphKey> {
+    Some(FfnGraphKey {
+        up: QuantGraphMatrix::new(&layer.ffn_up)?,
+        gate: QuantGraphMatrix::new(&layer.ffn_gate)?,
+        down: QuantGraphMatrix::new(&layer.ffn_down)?,
+        norm: scratch.norm.address(),
+        x_quant: scratch.x_quant.address(),
+        x_scale: scratch.x_scale.address(),
+        ffn_up: scratch.ffn_up.address(),
+        ffn_gate: scratch.ffn_gate.address(),
+        ffn_act: scratch.ffn_act.address(),
+        proj: scratch.proj.address(),
+        width: layer.ffn_width,
+        hidden,
+        mode,
+        activation: layer.ffn_activation,
+        gemma4_round: layer.gemma4_round,
+    })
+}
+
 /// How a resident matrix is laid out on device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum ResidentLayout {
     /// The container's BF16 bytes, unchanged.
     DenseBf16,
@@ -405,7 +581,7 @@ impl Resident {
 }
 
 /// Per-layer feed-forward (and per-layer-input) gated activation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum FfnActivation {
     Silu,
     Gelu,
@@ -669,6 +845,7 @@ impl Dims {
 /// A decoder resident on one CUDA device.
 pub struct DeviceModel {
     /// Destroyed before `cuda` because fields drop in declaration order.
+    graphs: GraphCache,
     blas: Blas,
     cuda: Cuda,
     layers: Vec<DeviceLayer>,
@@ -745,6 +922,8 @@ impl DeviceModel {
         if options.max_context == 0 {
             return Err(unsupported("max_context must be greater than zero"));
         }
+        let graphs_enabled =
+            graphs_env_enabled(std::env::var("MANTLE_CUDA_GRAPHS").ok().as_deref());
         validate_supported(&instance, options.kv_type)?;
         let dims = dims_of(&instance)?;
 
@@ -836,6 +1015,7 @@ impl DeviceModel {
             .as_ref()
             .map_or_else(Vec::new, |pl| vec![0.0; pl.total_size()]);
         Ok(Self {
+            graphs: GraphCache::new(options.graph_replay && graphs_enabled),
             blas,
             cuda,
             layers,
@@ -911,6 +1091,11 @@ impl DeviceModel {
     /// KV cache storage dtype selected at load.
     pub fn kv_type(&self) -> DeviceKvType {
         self.kv_type
+    }
+
+    /// Direct launches, graph launches and replay fallback reasons so far.
+    pub fn graph_stats(&self) -> &GraphStats {
+        &self.graphs.stats
     }
 
     /// Clear the position and the short-conv state. KV rows are not zeroed:
@@ -1119,6 +1304,7 @@ impl DeviceModel {
         self.load_per_layer_inputs(token)?;
 
         let DeviceModel {
+            graphs,
             blas,
             cuda,
             layers,
@@ -1212,9 +1398,18 @@ impl DeviceModel {
                     dims,
                     *rms_epsilon,
                     *int8_decode,
+                    Some(&mut *graphs),
                 )?;
             } else {
-                run_ffn(cuda, blas, scratch, layer, dims.hidden, *int8_decode)?;
+                run_ffn(
+                    cuda,
+                    blas,
+                    scratch,
+                    layer,
+                    dims.hidden,
+                    *int8_decode,
+                    Some(&mut *graphs),
+                )?;
 
                 if let Some(post) = &layer.post_ffn_norm {
                     rmsnorm(cuda, &mut scratch.norm, &scratch.proj, post, *rms_epsilon)?;
@@ -1377,6 +1572,7 @@ fn matvec_selected(
 /// A Gemma 4 block rounds both projections to BF16 before the activation, the
 /// activation product, and the down projection, as the reference's
 /// `roundedDenseFFN` does.
+#[allow(clippy::too_many_arguments)]
 fn run_ffn(
     cuda: &Cuda,
     blas: &Blas,
@@ -1384,7 +1580,16 @@ fn run_ffn(
     layer: &DeviceLayer,
     hidden: usize,
     mode: Int8Decode,
+    graphs: Option<&mut GraphCache>,
 ) -> Result<(), DeviceError> {
+    if let Some(graphs) = graphs
+        && let Some(key) = ffn_graph_key(layer, scratch, hidden, mode)
+    {
+        return graphs.run(cuda, key, |cuda| {
+            run_ffn(cuda, blas, scratch, layer, hidden, mode, None)
+        });
+    }
+
     let up = &layer.ffn_up;
     let gate = &layer.ffn_gate;
     let width = layer.ffn_width;
@@ -1501,9 +1706,10 @@ fn run_gemma4_ffn_block(
     dims: &Dims,
     eps: f32,
     mode: Int8Decode,
+    graphs: Option<&mut GraphCache>,
 ) -> Result<(), DeviceError> {
     let hidden = dims.hidden;
-    run_ffn(cuda, blas, scratch, layer, hidden, mode)?;
+    run_ffn(cuda, blas, scratch, layer, hidden, mode, graphs)?;
 
     // Round the branch output, then its post-FFN norm when the layer has one,
     // and round the update as the reference does.
@@ -3687,9 +3893,20 @@ mod tests {
     use mcf::DType as ModelDType;
 
     use super::{
-        Cuda, DeviceError, DeviceKvType, DeviceModel, DeviceOptions, dims_of, planned_kv_bytes,
-        planned_weight_bytes, validate_supported,
+        Cuda, DeviceError, DeviceKvType, DeviceModel, DeviceOptions, dims_of, graphs_env_enabled,
+        planned_kv_bytes, planned_weight_bytes, validate_supported,
     };
+
+    #[test]
+    fn cuda_graph_env_switch_matches_go() {
+        assert!(graphs_env_enabled(None));
+        assert!(!graphs_env_enabled(Some("0")));
+        assert!(!graphs_env_enabled(Some("false")));
+        assert!(!graphs_env_enabled(Some("OFF")));
+        assert!(graphs_env_enabled(Some("1")));
+        assert!(graphs_env_enabled(Some("true")));
+        assert!(graphs_env_enabled(Some("unrecognised")));
+    }
 
     fn tiny_inkling_path() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/inkling/tiny-model/tiny.mcf")

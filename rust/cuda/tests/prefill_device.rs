@@ -292,6 +292,7 @@ fn check_case(model: &mut DeviceModel, case: &Case) -> usize {
 }
 
 fn run_model(model_file: &str) {
+    let _gpu_guard = mantle_testkit::gpu_lock();
     let _guard = GPU_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let cases = cases_for(model_file);
     let Some(mut model) = load(model_file, &cases) else {
@@ -334,6 +335,7 @@ fn lfm3_k4_prefill_matches_go_cuda() {
 /// differ by.
 #[test]
 fn untiled_attention_fallbacks_agree_with_tiled() {
+    let _gpu_guard = mantle_testkit::gpu_lock();
     let _guard = GPU_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let model_file = "LFM3-1.7B.q8.mcf";
     let cases = cases_for(model_file);
@@ -372,6 +374,7 @@ fn untiled_attention_fallbacks_agree_with_tiled() {
 
 #[test]
 fn prefill_rejects_what_it_cannot_run_without_touching_state() {
+    let _gpu_guard = mantle_testkit::gpu_lock();
     let _guard = GPU_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let model_file = "Qwen3-0.6B.mcf";
     let cases = cases_for(model_file);
