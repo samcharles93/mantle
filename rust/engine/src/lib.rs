@@ -7,6 +7,7 @@
 pub mod dspark;
 pub mod forward;
 pub mod generate;
+pub mod inkling;
 pub mod kv;
 pub mod loader;
 pub mod model;
