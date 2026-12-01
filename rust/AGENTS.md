@@ -49,7 +49,11 @@ from an earlier session:
 9. **Stop and ask on structural decisions.** A change that rewrites public
    structure (a new model type, a new container section, a new dependency) gets
    raised before it is built, not after.
-10. **Report in this shape**: commit hash per unit; the three gate numbers;
+10. **A review is not a stop signal.** Reviews arrive asynchronously. Unless a
+    review names a blocking defect, close its items (docs in a `docs:` commit,
+    code in the next unit) and continue with the next unit in the plan. Idling
+    for a review costs a round trip and produces nothing.
+11. **Report in this shape**: commit hash per unit; the three gate numbers;
     a per-mechanism table of `max|diff|`, tolerance and wrong-input error; the
     assumptions you corrected, including any of your own earlier claims; the
     trap lines you added; and an explicit list of what you did not run.
