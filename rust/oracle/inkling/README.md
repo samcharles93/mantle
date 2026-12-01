@@ -35,6 +35,34 @@ Contents, per pass in `passes[]`:
 Expected counts: 12 steps at 1 pass, 18 at 2, 24 at 3; 0, 24 and 48 gate calls;
 156, 240 and 324 mechanism outputs.
 
+## Reconstructing the input for a mechanism gate
+
+Each capture is one tensor, so a gate reconstructs its input from the capture
+before it. Per layer N:
+
+- attention input, pre-norm: `steps[0].input` for layer 0, otherwise the
+  `model.layers.N.attention_input` entry (queries 0, 1, 2 on a full layer).
+  `steps[N].input` is the residual *before* the block residual and is the wrong
+  tensor for N > 0.
+- the weighted norm on top of it: `attn_norm` on sliding layers, one of
+  `q_input_norm` / `k_input_norm` / `v_input_norm` on full layers.
+- mlp input, pre-norm: `model.layers.N.mlp_input`, normalised with `mlp_norm`.
+- final: `model.final_input`, normalised with `norm`.
+- convolution outputs are their own entries (`...k_proj.sconv`,
+  `...v_proj.sconv`, `post_attention_convolution`, `post_mlp_convolution`).
+
+The relative-distance matrix a bias gate needs is `query position - key
+position` over absolute positions. The reference gathers with
+`clamp(0, extent - 1)` and then zeroes every distance below 0 or at or above
+the extent, where the extent is `sliding_window_size` on sliding layers and
+`rel_extent` on full ones (`modeling_inkling2.py:197-228`).
+
+Coverage limit: this prompt is 7 tokens, so the largest distance is 6, below
+both extents (8 on sliding layers, 16 on full). Neither the clamp nor the
+extent mask is exercised by any pass in this file. A bias gate written against
+it cannot tell a correct mask from a missing one; extend `input_ids` past 16
+tokens before relying on that gate. Everything else here is unaffected.
+
 ## The tiny checkpoint
 
 `tiny-model/` holds the same random weights as a loadable checkpoint
