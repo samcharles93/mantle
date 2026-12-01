@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use mcf::{DType, File, SectionType, TensorIndex};
+use mcf::{DType, File, Section, SectionType, TensorIndex};
 use memmap2::Mmap;
 
 /// Errors from opening or reading a model.
@@ -91,6 +91,9 @@ pub struct ModelFile {
     mapping: Arc<Mmap>,
     tensors: Vec<TensorEntry>,
     by_name: HashMap<String, usize>,
+    /// The section directory, so a caller can read a resource section (the
+    /// processor config, for one) without opening the container a second time.
+    sections: Vec<Section>,
 }
 
 /// Where a matrix payload lives.
@@ -286,6 +289,60 @@ impl Mat {
         })
     }
 
+    /// Build a matrix view over a tensor whose declared shape is not a matrix.
+    ///
+    /// The multimodal towers store a 1x1 convolution's weight as a rank-4
+    /// `[rows][cols][1][1]` tensor and a length-1 convolution's as a rank-3
+    /// `[rows][cols][1]` one; both are matrices over the same row-major payload.
+    /// The view covers the payload in that order, so it requires the element
+    /// count to match exactly. Dense dtypes only: a quantized payload's block
+    /// layout is defined against the declared rank.
+    pub fn from_model_shaped(
+        model: &ModelFile,
+        name: &str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, ModelError> {
+        let entry = model
+            .tensor(name)
+            .ok_or(ModelError::Missing("matrix by that name"))?;
+        let elem = element_size(entry.dtype).ok_or(ModelError::BadDtype(
+            entry.dtype,
+            "shaped matrix needs a fixed element size",
+        ))?;
+        let count: usize = entry.shape.iter().product();
+        if count != rows * cols {
+            return Err(ModelError::Shape(format!(
+                "{name}: {:?} holds {count} values, shape [{rows},{cols}] needs {}",
+                entry.shape,
+                rows * cols
+            )));
+        }
+        let want = count
+            .checked_mul(elem)
+            .ok_or_else(|| ModelError::Shape(format!("{name}: size overflow")))?;
+        let len = usize::try_from(entry.len)
+            .map_err(|_| ModelError::Shape(format!("{name}: length too large")))?;
+        let start = usize::try_from(entry.offset)
+            .map_err(|_| ModelError::Shape(format!("{name}: offset too large")))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| ModelError::Shape(format!("{name}: range overflow")))?;
+        if len != want || end > model.mapping.len() {
+            return Err(ModelError::Shape(format!(
+                "{name}: payload {len} bytes, shape [{rows},{cols}] needs {want}"
+            )));
+        }
+        Ok(Self {
+            rows,
+            cols,
+            stride: cols,
+            dtype: entry.dtype,
+            backing: MatBacking::Mapped(Arc::clone(&model.mapping)),
+            range: start..end,
+        })
+    }
+
     /// A view over rows `start..end`, sharing the same mapping.
     ///
     /// This is how a fused gate+up tensor becomes two matrices without copying
@@ -380,11 +437,21 @@ impl ModelFile {
             mapping,
             tensors,
             by_name,
+            sections: file.sections().to_vec(),
         })
     }
 
     pub fn mapping(&self) -> &Arc<Mmap> {
         &self.mapping
+    }
+
+    /// Borrowed payload of the first section of `ty`, or `None` when the
+    /// container does not carry it.
+    pub fn section_bytes(&self, ty: SectionType) -> Option<&[u8]> {
+        let section = self.sections.iter().find(|section| section.ty == ty)?;
+        let start = usize::try_from(section.offset).ok()?;
+        let len = usize::try_from(section.size).ok()?;
+        self.mapping.get(start..start.checked_add(len)?)
     }
 
     pub fn tensor_count(&self) -> usize {

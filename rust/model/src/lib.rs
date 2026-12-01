@@ -27,8 +27,8 @@ pub use modelspec::{
     OutputFn, RouterScoreKind,
 };
 pub use processor::{
-    ImageProcessorConfig, ProcessorConfig, ProcessorSize, VideoProcessorConfig,
-    load_processor_config_bytes,
+    ImageProcessorConfig, ProcessorConfig, ProcessorFeatureExtractor, ProcessorSize,
+    VideoProcessorConfig, load_processor_config_bytes,
 };
 pub use rope::{
     RopeScaling, RopeTables, apply_rope_scaling, layer_rope_for_config,

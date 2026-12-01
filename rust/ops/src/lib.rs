@@ -35,11 +35,14 @@ pub mod vision;
 mod gomath;
 
 pub use activations::{
-    exact_sigmoid, fast_softcap, gelu, sigmoid, silu, softcap, softcapped_swiglu, softplus,
+    exact_sigmoid, exact_silu, fast_softcap, gelu, gelu_exact, sigmoid, silu, softcap,
+    softcapped_swiglu, softplus,
 };
 pub use attention::{block_attention_residual, block_attention_residual_multi};
 pub use clip::{l2_clip_headwise, scaled_l2_clip_headwise};
-pub use conv::{DynamicConvGeometry, short_conv_dynamic, short_conv_static};
+pub use conv::{
+    Conv2dGeometry, DynamicConvGeometry, conv2d_s2_p1_k3, short_conv_dynamic, short_conv_static,
+};
 pub use elementwise::{add, add_scalar, add_scaled};
 pub use fastmath::{fast_exp, fast_exp_vec, fast_exp_vec8, gelu_vec, sigmoid_vec, silu_vec};
 pub use norm::{bf16_to_f32, layer_norm, rms_norm, rms_norm_gated, rms_norm_scalar, rms0};

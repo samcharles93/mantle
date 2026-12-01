@@ -8,9 +8,15 @@
 //!
 //! LFM2/LFM3 layers are recurrent (`conv` layer type, short-conv block) or
 //! attention (`full_attention` / `sliding_attention`, with per-head q/k norms,
-//! an output gate and zero-tail partial RoPE). MoE, DeltaNet, Mamba and
-//! multi-modal towers, and architectures outside llama/qwen/mistral/lfm2/lfm3,
-//! are rejected with [`LoadError::Unsupported`] rather than guessed at.
+//! an output gate and zero-tail partial RoPE). MoE, DeltaNet and Mamba layers,
+//! and architectures outside the implemented slice, are rejected with
+//! [`LoadError::Unsupported`] rather than guessed at.
+//!
+//! A multimodal checkpoint carries its towers beside the decoder: the audio
+//! tower is built here when the config declares `audio_encoder_config`. A tower
+//! a build cannot construct is recorded on the instance rather than failing the
+//! load, so the decoder still runs and only a request for that media fails, with
+//! the model and the tower named.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -27,12 +33,13 @@ use mantle_model::{
 };
 use mcf::{DType, SectionType};
 
+use crate::audio;
 use crate::kv::{AttnCache, KvDtype};
 use crate::model::{Mat, ModelError, ModelFile, element_size};
 use crate::runtime::{
     ConvKernel, Gemma4PerLayerInputs, Gemma4PleLayer, Instance, Layer, LoadedVec, MambaLayer,
     MoEActivation, MoEExpert, MoEExperts, MoEShared, ModelConfig, ShortConvLayer, StackedExperts,
-    Weight,
+    Tower, Weight,
 };
 
 /// Errors from loading a dense model.
@@ -256,14 +263,40 @@ fn load_detected_model(
 ) -> Result<Instance, LoadError> {
     validate_spec_inventory(model, &cfg, &spec)?;
     ensure_supported_arch(&spec)?;
-    if (cfg.vision_config.is_some() || cfg.audio_encoder_config.is_some())
-        && !matches!(spec.name.as_str(), "gemma4" | "qwen3_5")
-    {
-        return Err(LoadError::Unsupported(
-            "vision/audio towers are outside the dense text slice".to_string(),
-        ));
+    let declared_vision = cfg.vision_config.is_some();
+    let audio_config = declared_audio_config(model, &cfg)?;
+    let mut instance = load_model_with_spec(model, cfg, &spec, shared, max_context, opts)?;
+    if let Some(audio_config) = audio_config {
+        instance.audio = Some(audio::load_audio_tower(model, &audio_config, opts)?);
+        instance.declared_towers.push(Tower::Audio);
     }
-    load_model_with_spec(model, cfg, &spec, shared, max_context, opts)
+    if declared_vision {
+        instance.declared_towers.push(Tower::Vision);
+    }
+    Ok(instance)
+}
+
+/// The audio tower's config, when the container declares an audio encoder.
+///
+/// The feature extractor comes from the packed `processor_config.json`; a
+/// container packed without one falls back to the canonical front end, which is
+/// what a caller with no processor config gets from Go.
+fn declared_audio_config(
+    model: &ModelFile,
+    cfg: &HFConfig,
+) -> Result<Option<audio::AudioConfig>, LoadError> {
+    if cfg.audio_encoder_config.is_none() {
+        return Ok(None);
+    }
+    let processor = model
+        .section_bytes(SectionType::PROCESSOR_CONFIG_JSON)
+        .map(mantle_model::load_processor_config_bytes)
+        .transpose()?
+        .flatten();
+    let Some(audio_config) = audio::audio_config_from_hf_config(cfg, processor.as_ref())? else {
+        return Ok(None);
+    };
+    Ok(Some(audio_config))
 }
 
 /// Validate a container against the inventory its architecture spec declares.
@@ -710,6 +743,8 @@ fn load_model_with_spec(
         mu_p_scale,
         rope_local_only: spec.rope_local_only,
         gemma4_per_layer,
+        audio: None,
+        declared_towers: Vec::new(),
     };
     adjust_gemma_norms(&mut instance, &cfg);
     Ok(instance)
@@ -878,8 +913,10 @@ fn lm_head_multiplier(cfg: &HFConfig) -> f64 {
 /// other family is rejected rather than loaded with guessed names.
 fn ensure_supported_arch(spec: &ArchSpec) -> Result<(), LoadError> {
     match spec.name.as_str() {
-        "llama" | "qwen3" | "mistral" | "smollm3" | "lfm2" | "lfm3" | "gemma3_text" | "gemma4"
-        | "qwen3_5" | "granite" | "granitemoehybrid" | "falcon_h1" => Ok(()),
+        "llama" | "qwen3" | "mistral" | "smollm3" | "lfm2" | "lfm3" | "lfm3_omni"
+        | "gemma3_text" | "gemma4" | "qwen3_5" | "granite" | "granitemoehybrid" | "falcon_h1" => {
+            Ok(())
+        }
         other => Err(LoadError::Unsupported(format!(
             "architecture {other} is outside the implemented text slice"
         ))),
@@ -938,7 +975,7 @@ fn infer_ffn_length(model: &ModelFile, names: &ArchNames, layer: i64) -> i64 {
         .unwrap_or(0)
 }
 
-fn to_usize(value: i64, what: &str) -> Result<usize, LoadError> {
+pub(crate) fn to_usize(value: i64, what: &str) -> Result<usize, LoadError> {
     if value < 0 {
         return Err(LoadError::Shape {
             name: "config".to_string(),
@@ -1813,7 +1850,7 @@ fn load_layer(
 /// Go's `loadConvKernel`: read a rank-3 `[channels, 1, kernel_len]` tensor and
 /// decode it to f32, whatever the on-disk dtype. The in-channel dimension must
 /// be 1 (a depthwise convolution).
-fn load_conv_kernel(model: &ModelFile, name: &str) -> Result<ConvKernel, LoadError> {
+pub(crate) fn load_conv_kernel(model: &ModelFile, name: &str) -> Result<ConvKernel, LoadError> {
     let entry = model.tensor(name).ok_or_else(|| LoadError::MissingTensor {
         name: name.to_string(),
     })?;

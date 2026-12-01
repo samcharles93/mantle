@@ -4,7 +4,9 @@
 //! `internal/backend/simd/vision_lfm3vl.go:74-131` takes `patch_size`,
 //! `merge_size`, `temporal_patch_size`, `image_mean`, `image_std`,
 //! `rescale_factor` and `size` from `image_processor`, and `fps` and `size`
-//! from `video_processor`. Everything else in the file (`do_*` switches,
+//! from `video_processor`; the audio config build in
+//! `internal/backend/simd/audio_lfm3omni.go:71-160` takes the whole
+//! `feature_extractor` block. Everything else in the file (`do_*` switches,
 //! `resample`, `max_frames`, `auto_map`, ...) is never read, so it is not
 //! parsed here.
 
@@ -27,6 +29,40 @@ pub struct ProcessorConfig {
     pub image_processor: Option<ImageProcessorConfig>,
     #[serde(default)]
     pub video_processor: Option<VideoProcessorConfig>,
+    #[serde(default)]
+    pub feature_extractor: Option<ProcessorFeatureExtractor>,
+}
+
+/// The `feature_extractor` block, the log-mel front end's parameters.
+///
+/// This is the JSON surface of `mantle_audio::FeatureExtractorConfig`, which
+/// carries no serde dependency because `mantle-audio` depends on nothing. The
+/// fields are the defaults-as-zero form Go decodes into that struct: a block
+/// replaces the whole configuration rather than merging with the canonical
+/// values, so a missing `log_floor` decodes to 0 and is rejected by the audio
+/// config build rather than silently defaulting to -12.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+pub struct ProcessorFeatureExtractor {
+    #[serde(default, deserialize_with = "null_or")]
+    pub feature_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub sampling_rate: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub n_fft: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub hop_length: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub win_length: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub log_floor: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub normalization_offset: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub normalization_divisor: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub encoder_stride: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub padding_value: f64,
 }
 
 /// A processor `size` block: the pixel bounds `smart_resize` scales into.

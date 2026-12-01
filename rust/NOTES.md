@@ -584,3 +584,72 @@ config's `min_p` is used and that it falls back to the port's own default.
 `min_p`'s default is a separate, older difference: Go's `--min-p` default is 0.05 and
 `SamplerConfig::default()` here is 0.0, so a run with no flag and no config samples
 without a min-p cut-off on the Rust side. Unchanged by this unit and not gated by it.
+
+## A declared multimodal tower is not a load error
+
+`LFM3-Omni-2B` declares both `audio_encoder_config` and `vision_config` in one
+container. The loader builds what this build can construct (the audio tower) and
+records the rest in `Instance::declared_towers`; `Instance::require_tower` then
+refuses a request that needs an unbuilt tower with the model and the tower named:
+
+```
+lfm3_omni: vision tower declared but not built in this binary
+```
+
+Two rules follow, and the vision lane has to match them when its tower lands:
+
+- Never fail the load because of a tower the build cannot construct. A checkpoint
+  whose text decoder runs is worth loading; Go reaches the same state with
+  `--text-only`, and defers the failure to the request.
+- Never answer a media request with text. The refusal is named at request time,
+  never an empty result and never a silent fallback.
+
+Gate: `engine/tests/audio_tower.rs` asserts the audio tower loads through
+`load_model` and that the vision request is refused by name.
+
+## The audio projector is not the FFN activation
+
+Go's `Gelu` (`ops.go:142`) is the `gelu_pytorch_tanh` approximation every decoder
+FFN uses. The multimodal projectors use the exact erf form instead
+(`geluExact`, `vision_lfm3vl.go:654`), exposed here as
+`mantle_ops::activations::gelu_exact`. The two differ by up to 4.4e-4, which is
+above the 5e-3 feature tolerance only by a factor of ten, so swapping one for the
+other looks like accumulated noise rather than a wrong function. Go's
+`math.Erf` is ported (`ops::gomath::go_erf`) so the value matches Go's, not
+glibc's.
+
+The projector's LayerNorm also uses `nn.LayerNorm`'s default eps of 1e-5, not the
+`projector_layer_norm_eps: 1e-6` that the Omni config carries; the fixture cannot
+tell them apart at 5e-3, and this port follows Go.
+
+The SiLU is the exact division form (`x / (1 + exp(-x))` with the exponential in
+f64 narrowed to f32), not `mantle_ops::activations::silu`, which is Go's fast
+approximation.
+
+## The audio feature fixture has two useful residuals
+
+`engine/tests/audio_tower.rs` reports two numbers for the same comparison against
+`lfm3omni_feats.f32`, because they measure different things:
+
+| Input to the tower | max abs diff | What it isolates |
+| --- | ---: | --- |
+| the reference log-mel (`lfm3omni_mel.f32`) | 7.7e-7 | the tower and projector alone |
+| the front end's own log-mel from the WAV | 5.0e-4 | the port end to end, front end included |
+
+Go's reference test reports the second number only, because it feeds the tower the
+mel it just computed. Feeding the reference mel is the sharper gate: a structural
+tower bug lands between 0.07 and 0.9, and the wrong-input variant in the test (the
+same mel with every frame rotated by one) measures 0.22, and the log-mel itself
+matches the reference to 2.5e-2.
+
+## The processor's feature_extractor block has no serde type in mantle-audio
+
+`mantle-audio` depends on nothing, deliberately, so `FeatureExtractorConfig` there
+has no `Deserialize`. The JSON block is parsed in `mantle_model::processor`
+(`ProcessorFeatureExtractor`) and converted once, in the engine's audio config
+build. Do not add serde to `mantle-audio` to remove the copy: the conversion is
+also where a block that disagrees with the tower's `num_mel_bins` is refused.
+
+A block replaces the whole front-end configuration rather than merging with the
+canonical defaults, which is what Go's unmarshal into a zeroed struct does: a
+block missing `log_floor` decodes to 0 and is rejected, not defaulted to -12.

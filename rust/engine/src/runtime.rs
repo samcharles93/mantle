@@ -9,7 +9,9 @@
 //! quant cache and packed-4 layouts live in [`mantle_gemm`]. This module only
 //! holds the shapes the runtime reads.
 
+use crate::audio::AudioTower;
 use crate::kv::{AttnCache, KvDtype};
+use crate::loader::LoadError;
 use crate::model::Mat;
 use mantle_gemm::quant::{BuiltPacked4x8, BuiltQuantCache};
 use mantle_model::RopeTables;
@@ -688,6 +690,32 @@ impl Layer {
     }
 }
 
+/// A multimodal tower a container can declare beside the text decoder.
+///
+/// A tower declares itself in the config (`vision_config`,
+/// `audio_encoder_config`); whether this build constructs it is a property of
+/// the build, not of the container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tower {
+    Vision,
+    Audio,
+}
+
+impl Tower {
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Vision => "vision",
+            Self::Audio => "audio",
+        }
+    }
+}
+
+impl std::fmt::Display for Tower {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.noun())
+    }
+}
+
 /// The loaded model.
 pub struct Instance {
     pub config: ModelConfig,
@@ -712,9 +740,47 @@ pub struct Instance {
     pub rope_local_only: bool,
     /// Present only when the config sets `hidden_size_per_layer_input`.
     pub gemma4_per_layer: Option<Gemma4PerLayerInputs>,
+
+    /// The audio tower, when the container declares one and this build built
+    /// it.
+    pub audio: Option<AudioTower>,
+    /// Towers the container declares, whether or not this build built them.
+    ///
+    /// A declared tower is not a load error: the text decoder still runs, and
+    /// the refusal waits for a request that needs the tower.
+    pub declared_towers: Vec<Tower>,
 }
 
 impl Instance {
+    /// Checks a request that needs `tower`, naming the model and the tower when
+    /// this load cannot serve it.
+    ///
+    /// A tower the container declares but this build did not construct is a
+    /// request error, not a load error: the failure is named at the point a
+    /// caller actually asks for media, and never degrades to text silently.
+    pub fn require_tower(&self, tower: Tower) -> Result<(), LoadError> {
+        if !self.declared_towers.contains(&tower) {
+            return Err(LoadError::Unsupported(format!(
+                "{}: no {} tower",
+                self.config.arch,
+                tower.noun()
+            )));
+        }
+        let built = match tower {
+            Tower::Audio => self.audio.is_some(),
+            // This build has no vision tower at all.
+            Tower::Vision => false,
+        };
+        if !built {
+            return Err(LoadError::Unsupported(format!(
+                "{}: {} tower declared but not built in this binary",
+                self.config.arch,
+                tower.noun()
+            )));
+        }
+        Ok(())
+    }
+
     /// Build the cos/sin tables for the full context, exactly as Go's
     /// `PrecomputeRoPETables` does. The loader leaves them uninitialised, so
     /// the caller decides when the memory is worth it.
