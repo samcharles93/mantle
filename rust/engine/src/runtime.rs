@@ -117,6 +117,32 @@ impl ConvKernel {
     }
 }
 
+/// One of a loop layer's four message gates.
+///
+/// `down` projects the concatenated normalised hidden state and message to
+/// `loop_gate_rank`; `forget` and `gain` project that rank back to the hidden
+/// width.
+pub struct MessageGate {
+    pub down: Weight,
+    pub forget: Weight,
+    pub gain: Weight,
+}
+
+/// The four message gates of a loop layer.
+pub struct LayerControllers {
+    pub attn: MessageGate,
+    pub key: MessageGate,
+    pub value: MessageGate,
+    pub mlp: MessageGate,
+}
+
+/// The cross-pass message queries, four per loop layer in reference order
+/// (query, key, value, mlp).
+pub struct MessageQueries {
+    pub values: Vec<f32>,
+    pub rows: usize,
+}
+
 /// The block-attention residual queries for one layer: the attention input
 /// rows (three on a full layer, one on a sliding layer) and the FFN input row.
 pub struct BlockResidualQueries {
@@ -728,6 +754,8 @@ pub struct Layer {
     /// The post-attention and post-FFN depthwise convolutions.
     pub post_attn_conv: Option<DepthwiseConv>,
     pub post_ffn_conv: Option<DepthwiseConv>,
+    /// The four message gates of a loop layer.
+    pub controllers: Option<LayerControllers>,
 
     /// The recurrent short-conv block; set exactly when `is_recurrent` and the
     /// layer is an LFM2/LFM3 conv layer.
@@ -813,6 +841,8 @@ pub struct Instance {
     pub embedding_norm: Option<LoadedVec>,
     /// The final block-attention residual query.
     pub attention_residual_output_query: Option<LoadedVec>,
+    /// The cross-pass message queries, when the model loops.
+    pub message_queries: Option<MessageQueries>,
     pub rms_epsilon: f32,
     pub head_dim: usize,
     pub head_count: usize,

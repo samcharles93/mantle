@@ -688,6 +688,44 @@ fn load_model_with_spec(
     } else {
         Some(load_vec(model, &names.attention_residual_output)?)
     };
+    let message_queries = if names.middle_cycle_queries.is_empty() {
+        None
+    } else {
+        let loop_layers = cfg.loop_layers();
+        let hidden = to_usize(cfg.hidden_size, "hidden_size")?;
+        let queries = model.read_f32(&names.middle_cycle_queries)?;
+        let kv = model.read_f32(&names.middle_cycle_kv_queries)?;
+        if queries.len() != 2 * loop_layers * hidden || kv.len() != 2 * loop_layers * hidden {
+            return Err(LoadError::Shape {
+                name: names.middle_cycle_queries.clone(),
+                message: format!(
+                    "message query tensors are {} and {} values, expected {} each",
+                    2 * loop_layers * hidden,
+                    2 * loop_layers * hidden,
+                    queries.len()
+                ),
+            });
+        }
+        let mut values = vec![0.0f32; loop_layers * 4 * hidden];
+        for layer in 0..loop_layers {
+            let q = &queries[layer * 2 * hidden..(layer * 2 + 1) * hidden];
+            let m = &queries[(layer * 2 + 1) * hidden..(layer * 2 + 2) * hidden];
+            let k = &kv[layer * 2 * hidden..(layer * 2 + 1) * hidden];
+            let v = &kv[(layer * 2 + 1) * hidden..(layer * 2 + 2) * hidden];
+            let dst = &mut values[layer * 4 * hidden..(layer + 1) * 4 * hidden];
+            // Reference order: query, key, value, mlp. The two checkpoint
+            // tensors split them as (query, mlp) and (key, value); the pass-2
+            // message captures pin the order.
+            dst[..hidden].copy_from_slice(q);
+            dst[hidden..2 * hidden].copy_from_slice(k);
+            dst[2 * hidden..3 * hidden].copy_from_slice(v);
+            dst[3 * hidden..4 * hidden].copy_from_slice(m);
+        }
+        Some(crate::runtime::MessageQueries {
+            values,
+            rows: loop_layers,
+        })
+    };
     let (embeddings, output) =
         match shared {
             Some(shared) => (shared.embeddings, shared.output),
@@ -749,6 +787,7 @@ fn load_model_with_spec(
         max_context,
         embedding_norm,
         attention_residual_output_query,
+        message_queries,
         rms_epsilon: rms_epsilon as f32,
         head_dim: max_head_dim,
         head_count,
@@ -1335,6 +1374,7 @@ struct BlockAttentionFields {
     value_conv: Option<crate::runtime::DepthwiseConv>,
     post_attn_conv: Option<crate::runtime::DepthwiseConv>,
     post_ffn_conv: Option<crate::runtime::DepthwiseConv>,
+    controllers: Option<crate::runtime::LayerControllers>,
 }
 
 /// A 1-D or row-major query tensor decoded like a norm, with its row count
@@ -1593,8 +1633,62 @@ fn load_block_attention_fields(
         });
     }
 
+    let controllers = if cfg.is_loop_layer(index) {
+        let (Some(down_fn), Some(forget_fn), Some(gain_fn)) = (
+            &names.controller_down,
+            &names.controller_forget,
+            &names.controller_gain,
+        ) else {
+            return Err(LoadError::Unsupported(format!(
+                "layer {index}: controller tensor names are not defined"
+            )));
+        };
+        let rank = to_usize(cfg.loop_gate_rank, "loop_gate_rank")?;
+        let load_gate = |gate: &str| -> Result<crate::runtime::MessageGate, LoadError> {
+            let down_name = down_fn(i, gate);
+            let forget_name = forget_fn(i, gate);
+            let gain_name = gain_fn(i, gate);
+            let down = load_mat(model, &down_name, true, opts)?;
+            if down.rows() != rank || down.cols() != 2 * hidden {
+                return Err(LoadError::Shape {
+                    name: down_name,
+                    message: format!(
+                        "[{},{}] incompatible with [{rank},{}]",
+                        down.rows(),
+                        down.cols(),
+                        2 * hidden
+                    ),
+                });
+            }
+            let forget = load_mat(model, &forget_name, true, opts)?;
+            let gain = load_mat(model, &gain_name, true, opts)?;
+            for (name, weight) in [(&forget_name, &forget), (&gain_name, &gain)] {
+                if weight.rows() != hidden || weight.cols() != rank {
+                    return Err(LoadError::Shape {
+                        name: name.clone(),
+                        message: format!(
+                            "[{},{}] incompatible with [{hidden},{rank}]",
+                            weight.rows(),
+                            weight.cols()
+                        ),
+                    });
+                }
+            }
+            Ok(crate::runtime::MessageGate { down, forget, gain })
+        };
+        Some(crate::runtime::LayerControllers {
+            attn: load_gate("attn")?,
+            key: load_gate("k")?,
+            value: load_gate("v")?,
+            mlp: load_gate("mlp")?,
+        })
+    } else {
+        None
+    };
+
     Ok(BlockAttentionFields {
         block_residual,
+        controllers,
         relative_bias: Some(relative_bias),
         attn_sink: Some(attn_sink),
         q_l2_clip: Some(q_l2_clip),
@@ -1771,6 +1865,7 @@ fn load_layer(
                 value_conv: None,
                 post_attn_conv: None,
                 post_ffn_conv: None,
+                controllers: None,
                 short_conv: None,
                 delta_net: Some(delta),
                 mamba: None,
@@ -1893,6 +1988,7 @@ fn load_layer(
             value_conv: None,
             post_attn_conv: None,
             post_ffn_conv: None,
+            controllers: None,
             short_conv: Some(ShortConvLayer {
                 kernel,
                 in_proj,
@@ -2212,6 +2308,7 @@ fn load_layer(
         value_conv: block_fields.value_conv,
         post_attn_conv: block_fields.post_attn_conv,
         post_ffn_conv: block_fields.post_ffn_conv,
+        controllers: block_fields.controllers,
         short_conv: None,
         delta_net: None,
         mamba,
@@ -4187,6 +4284,13 @@ mod tests {
         assert_eq!(instance.config.block_residual_layers, 3);
         assert!(instance.embedding_norm.is_some());
         assert!(instance.attention_residual_output_query.is_some());
+        let message_queries = instance.message_queries.as_ref().expect("message queries");
+        assert_eq!(message_queries.rows, 6);
+        assert_eq!(message_queries.values.len(), 6 * 4 * 64);
+        assert!(instance.layers[3].controllers.is_some());
+        assert!(instance.layers[2].controllers.is_none());
+        assert!(instance.layers[8].controllers.is_some());
+        assert!(instance.layers[9].controllers.is_none());
 
         let sliding = &instance.layers[0];
         let layer0 = sliding.block_residual.as_ref().expect("ffn query");

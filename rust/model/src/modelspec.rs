@@ -17,6 +17,8 @@ pub type NameFn = Arc<dyn Fn(i64) -> String + Send + Sync>;
 pub type NameListFn = Arc<dyn Fn(i64) -> Vec<String> + Send + Sync>;
 /// A per-layer, per-expert tensor name.
 pub type ExpertFn = Arc<dyn Fn(i64, i64) -> String + Send + Sync>;
+/// A per-layer, per-gate tensor name.
+pub type GateNameFn = Arc<dyn Fn(i64, &str) -> String + Send + Sync>;
 
 /// Every tensor name template of an architecture (Go's `ArchNames`).
 #[derive(Clone, Default)]
@@ -64,6 +66,11 @@ pub struct ArchNames {
     pub value_conv_proj: Option<NameFn>,
     pub post_attn_conv: Option<NameFn>,
     pub post_ffn_conv: Option<NameFn>,
+    pub controller_down: Option<GateNameFn>,
+    pub controller_forget: Option<GateNameFn>,
+    pub controller_gain: Option<GateNameFn>,
+    pub middle_cycle_queries: String,
+    pub middle_cycle_kv_queries: String,
 
     pub wq_bias: Option<NameFn>,
     pub wk_bias: Option<NameFn>,
@@ -229,6 +236,14 @@ fn nl2(first: impl Into<String>, second: impl Into<String>) -> Option<NameListFn
     let second = second.into();
     Some(Arc::new(move |layer: i64| {
         vec![fmt_d(&first, &[layer]), fmt_d(&second, &[layer])]
+    }))
+}
+
+fn ng(template: &'static str) -> Option<GateNameFn> {
+    Some(Arc::new(move |layer: i64, gate: &str| {
+        template
+            .replace("%d", &layer.to_string())
+            .replace("%s", gate)
     }))
 }
 
@@ -765,6 +780,11 @@ pub fn inkling2_spec() -> ArchSpec {
             value_conv_proj: n("model.llm.layers.%d.attn.v_sconv.weight_proj"),
             post_attn_conv: n("model.llm.layers.%d.attn_sconv.weight"),
             post_ffn_conv: n("model.llm.layers.%d.mlp_sconv.weight"),
+            controller_down: ng("model.llm.layers.%d.controllers.%s.down_weight"),
+            controller_forget: ng("model.llm.layers.%d.controllers.%s.forget_weight"),
+            controller_gain: ng("model.llm.layers.%d.controllers.%s.gain_weight"),
+            middle_cycle_queries: "model.llm.middle_cycle_cross_pass_queries".to_string(),
+            middle_cycle_kv_queries: "model.llm.middle_cycle_cross_pass_kv_queries".to_string(),
             ..ArchNames::default()
         },
     }
