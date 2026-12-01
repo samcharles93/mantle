@@ -245,6 +245,7 @@ dependencies = [
  "mantle-cuda",
  "mantle-decoding",
  "mantle-engine",
+ "mantle-gemm",
  "mantle-testkit",
  "mantle-tokenizer",
  "mcf",
