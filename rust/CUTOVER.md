@@ -114,6 +114,16 @@ is in the constant's doc comment, and greedy agreement is printed for informatio
 - The CUDA backend keeps an f16 KV cache whatever `--cache-type` says, and runs
   only when the whole model fits on the device; `auto` falls back to the CPU and
   prints why. DSpark drafting is CPU-only.
+- The tokeniser follows HF where the Go reference approximated it. Go's
+  `regexp` lacks lookahead, so patterns with `(?!\S)` were replaced by a
+  llama.cpp-compatible pattern; leading and repeated whitespace, punctuation
+  runs and single-digit splits differed, and `<0xNN>` byte-fallback tokens
+  decoded to literal text. Both are now HF behaviour (verified on the real
+  checkpoints and on Inkling). 35 fixture cases still differ and are listed in
+  `tokenizer/tests/parity.rs` (`HF_GAPS`): emoji/ZWJ/variation selectors,
+  combining marks, backslash and symbol runs, Gemma newline/tab handling.
+  Generation text parity with Go was measured on prompts that do not hit these
+  edges; a prompt sweep that does would now diverge from Go by design.
 - `mantle quantize` no longer produces `q4` (Go does); k4 is smaller on the same
   kernels. The reader still loads `q4` containers, so the format is unchanged.
 - `mantle inspect`: stdout, exit code and the `error: ...` lines match Go. Not

@@ -18,8 +18,13 @@ use crate::normalizer::PatternSpec;
 use crate::regex_compat;
 
 pub enum PreTokenizer {
-    /// `regexPretok`: `FindAllString` with a compiled pattern.
-    Regex(Regex),
+    /// HF `Split` with a regex pattern. `invert` keeps only the matches;
+    /// otherwise the unmatched gaps take part according to `behavior`.
+    Regex {
+        regex: Regex,
+        behavior: SplitBehavior,
+        invert: bool,
+    },
     /// `splitPretok`: `strings.Split` on a literal string plus a behaviour.
     Split {
         pattern: Vec<u8>,
@@ -41,14 +46,11 @@ pub enum SplitBehavior {
 impl PreTokenizer {
     pub fn split(&self, text: &[u8]) -> Vec<Vec<u8>> {
         match self {
-            Self::Regex(regex) => {
-                let spans = regex_compat::find_spans(regex, text);
-                spans
-                    .into_iter()
-                    .filter_map(|(start, end)| text.get(start..end))
-                    .map(<[u8]>::to_vec)
-                    .collect()
-            }
+            Self::Regex {
+                regex,
+                behavior,
+                invert,
+            } => split_regex(regex, text, *behavior, *invert),
             Self::Split {
                 pattern,
                 behavior,
@@ -124,6 +126,92 @@ impl PreTokenizer {
     }
 }
 
+/// HF `Split` over regex matches: the matches and the unmatched gaps between
+/// them are both pieces, merged or dropped according to `behavior`. `invert`
+/// keeps only the matches. Empty pieces are dropped, as HF drops them.
+fn split_regex(regex: &Regex, text: &[u8], behavior: SplitBehavior, invert: bool) -> Vec<Vec<u8>> {
+    let spans = regex_compat::find_spans(regex, text);
+    if invert {
+        return spans
+            .into_iter()
+            .filter_map(|(start, end)| text.get(start..end))
+            .filter(|piece| !piece.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect();
+    }
+    // Ordered (is_match, range) segments.
+    let mut segments: Vec<(bool, (usize, usize))> = Vec::with_capacity(spans.len() * 2 + 1);
+    let mut position = 0usize;
+    for (start, end) in spans {
+        if start > position {
+            segments.push((false, (position, start)));
+        }
+        segments.push((true, (start, end)));
+        position = end.max(position);
+    }
+    if position < text.len() {
+        segments.push((false, (position, text.len())));
+    }
+    let piece = |(start, end): (usize, usize)| text.get(start..end).map(<[u8]>::to_vec);
+    let mut out: Vec<Vec<u8>> = Vec::with_capacity(segments.len());
+    match behavior {
+        SplitBehavior::Isolated => {
+            for (_, range) in segments {
+                if let Some(bytes) = piece(range).filter(|b| !b.is_empty()) {
+                    out.push(bytes);
+                }
+            }
+        }
+        SplitBehavior::Removed => {
+            for (is_match, range) in segments {
+                if !is_match && let Some(bytes) = piece(range).filter(|b| !b.is_empty()) {
+                    out.push(bytes);
+                }
+            }
+        }
+        SplitBehavior::MergedWithPrevious => {
+            for (is_match, range) in segments {
+                let Some(bytes) = piece(range) else { continue };
+                if is_match && !bytes.is_empty() {
+                    match out.last_mut() {
+                        Some(previous) => previous.extend_from_slice(&bytes),
+                        None => out.push(bytes),
+                    }
+                } else if !bytes.is_empty() {
+                    out.push(bytes);
+                }
+            }
+        }
+        SplitBehavior::MergedWithNext => {
+            let mut pending: Vec<u8> = Vec::new();
+            for (is_match, range) in segments {
+                let Some(bytes) = piece(range) else { continue };
+                if is_match {
+                    pending.extend_from_slice(&bytes);
+                    continue;
+                }
+                if !pending.is_empty() {
+                    let mut merged = std::mem::take(&mut pending);
+                    merged.extend_from_slice(&bytes);
+                    if !merged.is_empty() {
+                        out.push(merged);
+                    }
+                } else if !bytes.is_empty() {
+                    out.push(bytes);
+                }
+            }
+            if !pending.is_empty() {
+                out.push(pending);
+            }
+        }
+    }
+    if out.is_empty() {
+        vec![text.to_vec()]
+    } else {
+        out
+    }
+}
+
 /// Builds a pre-tokenizer, returning `None` for unsupported types as Go does.
 pub fn build(spec: &PreTokenizerSpec) -> Result<Option<PreTokenizer>, Error> {
     match spec.kind.as_str() {
@@ -138,9 +226,34 @@ pub fn build(spec: &PreTokenizerSpec) -> Result<Option<PreTokenizer>, Error> {
             if !spec.pattern.regex.is_empty()
                 && let Some(regex) = regex_compat::compile(&spec.pattern.regex)?
             {
-                return Ok(Some(PreTokenizer::Regex(regex)));
+                return Ok(Some(PreTokenizer::Regex {
+                    regex,
+                    behavior: parse_behavior(&spec.behavior),
+                    invert: spec.invert,
+                }));
             }
             Ok(None)
+        }
+        "Punctuation" => {
+            // HF `Punctuation`: runs of Unicode punctuation (`P*`) and symbols
+            // (`S*`) become pieces, everything between them stays a piece.
+            // `behavior: Contiguous` groups adjacent punctuation; anything else
+            // splits one character at a time.
+            let contiguous = spec.behavior.eq_ignore_ascii_case("contiguous");
+            let pattern = if contiguous {
+                r"[\p{P}\p{S}]+"
+            } else {
+                r"[\p{P}\p{S}]"
+            };
+            let regex = Regex::new(pattern).map_err(|err| Error::Regex {
+                pattern: pattern.to_string(),
+                message: err.to_string(),
+            })?;
+            Ok(Some(PreTokenizer::Regex {
+                regex,
+                behavior: split_behavior_of(spec),
+                invert: false,
+            }))
         }
         "Sequence" => {
             if spec.pretokenizers.is_empty() {
@@ -159,6 +272,16 @@ pub fn build(spec: &PreTokenizerSpec) -> Result<Option<PreTokenizer>, Error> {
             }
         }
         _ => Ok(None),
+    }
+}
+
+/// The piece behaviour for a spec: `Contiguous` (HF's punctuation grouping)
+/// keeps every piece, like `Isolated`.
+fn split_behavior_of(spec: &PreTokenizerSpec) -> SplitBehavior {
+    if spec.behavior.eq_ignore_ascii_case("contiguous") {
+        SplitBehavior::Isolated
+    } else {
+        parse_behavior(&spec.behavior)
     }
 }
 
@@ -267,9 +390,9 @@ mod tests {
             .into_iter()
             .map(|p| String::from_utf8(p).expect("UTF-8"))
             .collect();
-        // The second step keeps only its matches, so letters are dropped. This
-        // is Go's `regexPretok.Split` behaviour (Falcon-H1 relies on it).
-        assert_eq!(parts, vec!["1", "2"]);
+        // HF `Split` keeps the unmatched gaps and the matches, so the second
+        // step returns "a","1","b" for "a1b" and "2" for "2".
+        assert_eq!(parts, vec!["a", "1", "b", "2"]);
 
         // A chain whose steps match nothing returns the original text.
         let spec: PreTokenizerSpec = serde_json::from_str(

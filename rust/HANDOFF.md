@@ -55,6 +55,25 @@ Two timing tests are ignored by default.
 q/k/uq/gq payload codecs. 66 tests, writer byte-identical to Go, 33 of 34 real
 containers parse (the 34th is a corrupt file, skipped with a message).
 
+## Tokeniser audit (2026-12-01)
+
+The Inkling-2-Mini tokenizers were validated first: `tokenizer.json` and
+`tiktoken/tokenizer.model` hold the same 200,058 entries once `tokenizer.json`'s
+byte-level alphabet is decoded, and the container carries `tokenizer.json`
+unchanged; `tokenizer/tests/inkling.rs` pins ids from HF for plain, unicode,
+space, newline and special-token inputs, from both the HF files and the MCF.
+
+The audit then found that the shared tokeniser differed from HF for model
+patterns needing lookahead: Go substituted a llama.cpp-compatible pattern, so
+leading/repeated whitespace, punctuation runs and `\p{N}` splits were wrong
+(e.g. a fixture whose decode lost its period), and `<0xNN>` byte-fallback
+tokens decoded as literal text. The Rust tokeniser now compiles the original
+pattern (`\s+(?!\S)` becomes a captured greedy whitespace run adjusted by one
+character when more text follows), implements the `Punctuation` pretokenizer,
+and decodes byte fallback to bytes. Fixtures are regenerated from HF by
+`tokenizer/tools/gen_hf_fixtures.py`; 35 cases remain listed in `HF_GAPS`
+(`tokenizer/tests/parity.rs`) as tracked work.
+
 ## Remote testing (carina)
 
 Carina (`ssh sam@carina`, Debian 13, i7-6700K, 47 GiB RAM, RTX 3060 12 GiB with

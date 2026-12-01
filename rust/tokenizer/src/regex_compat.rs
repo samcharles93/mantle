@@ -22,11 +22,22 @@ pub const GPT2_PATTERN: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\
 /// patterns it cannot compile with Go `regexp`.
 pub const LLAMA_COMPAT_PATTERN: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+";
 
-/// Substrings that make the Go reference swap in [`LLAMA_COMPAT_PATTERN`].
-///
-/// Kept byte-for-byte identical to `compileHFRegexPattern` so a model that
-/// hits the same branch in Go hits it here.
-const UNSUPPORTED_TOKENS: [&str; 8] = [r"(?!\S)", "(?i:", "(?=", "(?<", "(?>", r"\G", r"\A", r"\z"];
+/// Lookahead before a non-space, the trailing-whitespace idiom in the
+/// GPT-4/o200k pattern family. `\s+(?!\S)` matches a whitespace run that ends
+/// the text (a greedy `\s+` followed by "no non-space next" can only satisfy
+/// the assertion at the end), so it rewrites to `\s+\z` and the original
+/// pattern compiles with the `regex` crate.
+const TRAILING_WS_LOOKAHEAD: &str = r"\s+(?!\S)";
+
+/// Named group that replaces `\s+(?!\S)`. A greedy whitespace run followed by
+/// "not a non-space" gives back one character when more text follows (the next
+/// match is then ` space + word`), and the whole run at end of text. The
+/// capture identifies that alternative so [`find_spans`] can adjust the span.
+pub const WS_LOOKAHEAD_GROUP: &str = "__mcf_ws_lookahead";
+
+/// Substrings still forcing [`LLAMA_COMPAT_PATTERN`]. Go's `regexp` lacks them
+/// all; the `regex` crate supports `(?i:...)`, so it is not listed here.
+const UNSUPPORTED_TOKENS: [&str; 6] = ["(?=", "(?<", "(?>", r"\G", r"\A", r"(?!"];
 
 /// Compiles a Go-style pattern for the `regex` crate.
 ///
@@ -36,13 +47,17 @@ pub fn compile(pattern: &str) -> Result<Option<Regex>, Error> {
     if pattern.is_empty() {
         return Ok(None);
     }
+    let lookahead_rewritten = pattern.replace(
+        TRAILING_WS_LOOKAHEAD,
+        &format!(r"(?P<{WS_LOOKAHEAD_GROUP}>\s+)"),
+    );
     let rewritten = if UNSUPPORTED_TOKENS
         .iter()
-        .any(|needle| pattern.contains(needle))
+        .any(|needle| lookahead_rewritten.contains(needle))
     {
         LLAMA_COMPAT_PATTERN
     } else {
-        pattern
+        lookahead_rewritten.as_str()
     };
     let translated = translate_perl_classes(rewritten);
     Regex::new(&translated)
@@ -146,11 +161,47 @@ pub fn translate_perl_classes(pattern: &str) -> String {
 /// which is what Go's `regexp` does.
 pub fn find_spans(regex: &Regex, text: &[u8]) -> Vec<(usize, usize)> {
     let runes = RuneText::new(text);
+    let haystack = runes.as_str();
     let mut spans = Vec::new();
-    for m in regex.find_iter(runes.as_str()) {
-        if let Some(span) = runes.span_to_orig(m.start(), m.end()) {
+    if !regex
+        .capture_names()
+        .any(|name| name == Some(WS_LOOKAHEAD_GROUP))
+    {
+        for m in regex.find_iter(haystack) {
+            if let Some(span) = runes.span_to_orig(m.start(), m.end()) {
+                spans.push(span);
+            }
+        }
+        return spans;
+    }
+    let mut position = 0usize;
+    while position < haystack.len() {
+        let Some(captures) = regex.captures_at(haystack, position) else {
+            break;
+        };
+        let whole = captures.get(0).expect("the whole match exists");
+        let (start, mut end) = (whole.start(), whole.end());
+        if end <= start {
+            position = if end > position { end } else { position + 1 };
+            continue;
+        }
+        if captures.name(WS_LOOKAHEAD_GROUP).is_some() && end < haystack.len() {
+            // A run of two or more gives its last character back. A single
+            // character followed by text makes `\s+(?!\S)` fail in HF, where
+            // the following `\s+` alternative matches the same character, so
+            // the span is unchanged. Every model pattern in the corpus pairs
+            // the lookahead alternative with a trailing `\s+`.
+            if haystack[start..end].chars().nth(1).is_some() {
+                end -= haystack[start..end]
+                    .chars()
+                    .next_back()
+                    .map_or(1, char::len_utf8);
+            }
+        }
+        if let Some(span) = runes.span_to_orig(start, end) {
             spans.push(span);
         }
+        position = if end > position { end } else { position + 1 };
     }
     spans
 }
@@ -211,14 +262,35 @@ mod tests {
     }
 
     #[test]
-    fn pcre_features_trigger_the_go_fallback() {
+    fn model_patterns_compile_natively() {
+        // `(?i:...)` is Rust regex syntax, and `\s+(?!\S)` rewrites to a named
+        // greedy-whitespace capture, so the model's own pattern is used.
         let original = r"(?i:'s|'t|\s+(?!\S))";
         let re = compile(original).expect("compile").expect("non-empty");
-        // The fallback separates the upright apostrophe contraction.
+        assert!(re.as_str().contains("(?i:"));
+        assert!(re.as_str().contains(WS_LOOKAHEAD_GROUP));
         let text = b"it's fine";
         let spans = find_spans(&re, text);
         let parts: Vec<&[u8]> = spans.iter().map(|&(s, e)| &text[s..e]).collect();
-        assert_eq!(parts, vec![&b"it"[..], b"'s", b" fine"]);
+        // The lone space is the span the trailing `\s+` alternative would take.
+        assert_eq!(parts, vec![&b"'s"[..], b" "]);
+
+        // Anything else that needs lookaround still falls back.
+        let re = compile("a(?=b)").expect("compile").expect("non-empty");
+        assert_eq!(re.as_str(), translated(LLAMA_COMPAT_PATTERN).as_str());
+
+        // A realistic pattern: the letter alternative takes the second space
+        // with the word, the rewritten whitespace run keeps one character back
+        // when text follows, and it takes the whole run at end of text.
+        let ws = translated(r"[^\r\n\p{L}\p{N}]?\p{L}+|\s+(?!\S)|\s+");
+        let pieces = |text: &[u8]| -> Vec<Vec<u8>> {
+            find_spans(&ws, text)
+                .into_iter()
+                .map(|(s, e)| text[s..e].to_vec())
+                .collect()
+        };
+        assert_eq!(pieces(b"  x"), vec![b" ".to_vec(), b" x".to_vec()]);
+        assert_eq!(pieces(b"x  "), vec![b"x".to_vec(), b"  ".to_vec()]);
     }
 
     #[test]

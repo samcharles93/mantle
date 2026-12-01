@@ -227,20 +227,24 @@ impl Tokenizer {
                 .ok_or(Error::TokenIdOutOfRange(id))?;
             let token_bytes = token.as_bytes();
 
-            // Note the order: special-shaped tokens (including `<0xNN>` byte
-            // fallback tokens) are emitted literally before byte fallback runs.
-            // This is Go's behaviour and round-trips Gemma byte fallback to
-            // literal text.
-            if special::is_special_shape(token_bytes) {
-                out.extend_from_slice(token_bytes);
-                continue;
-            }
+            // A `<0xNN>` token is a byte, not text: HF's ByteFallback decoder
+            // emits the raw byte, so it is checked before the special-shaped
+            // literal path. (The Go reference emitted it literally, which
+            // turned a lone CR into the text "<0x0D>".)
             if self.decoder_byte_fallback {
                 if let Some(byte) = decode_byte_fallback(token) {
                     out.push(byte);
-                } else {
-                    out.extend_from_slice(token_bytes);
+                    continue;
                 }
+                if special::is_special_shape(token_bytes) {
+                    out.extend_from_slice(token_bytes);
+                    continue;
+                }
+                out.extend_from_slice(token_bytes);
+                continue;
+            }
+            if special::is_special_shape(token_bytes) {
+                out.extend_from_slice(token_bytes);
                 continue;
             }
             for ch in token.chars() {
@@ -799,17 +803,17 @@ mod tests {
     }
 
     #[test]
-    fn byte_fallback_encodes_and_decodes_literal_tokens() {
-        // The decoder checks the special shape before byte fallback, so a
-        // `<0x41>` token decodes to its literal text. Go does the same.
+    fn byte_fallback_decodes_to_its_byte() {
+        // HF's ByteFallback decoder turns `<0x41>` back into the byte A. The Go
+        // reference emitted the literal text, which broke CRLF round trips.
         let json = r#"{
             "model":{"type":"BPE","vocab":{"a":0,"<0x41>":1},"merges":[],"byte_fallback":true},
             "decoder":{"type":"Sequence","decoders":[{"type":"ByteFallback"}]}
         }"#;
         let tok = tokenizer(json);
         assert_eq!(tok.encode("A").expect("encode"), vec![1]);
-        assert_eq!(tok.decode(&[1]).expect("decode"), "<0x41>");
-        assert_eq!(tok.decode_bytes(&[1]).expect("decode"), b"<0x41>");
+        assert_eq!(tok.decode(&[1]).expect("decode"), "A");
+        assert_eq!(tok.decode_bytes(&[1]).expect("decode"), b"A");
     }
 
     #[test]
