@@ -290,6 +290,13 @@ Recorded from the first review pass so the next stage does not relitigate them:
   not slower (`ops/benches/routing.rs`: 1.77 against 2.45 us/token at 128
   experts and top 8). Inkling declares `ExactSigmoid`; the existing
   architectures keep `FastSigmoid` so their outputs do not change.
+- The Inkling MoE activation is the softcapped SwiGLU with caps from
+  `mlp_gate_softcap` and `mlp_up_softcap`, carried on the block's
+  `MoEActivation`. `hidden_activation` is the dense-FFN field and defaults to
+  `silu`; reading it for the experts silently selects the wrong activation.
+- A layer's query head count comes from `LayerLoadConfig.head_count`, resolved
+  once by the loader. A consumer that re-derives it from the `swa_*` fields is
+  a second source that can drift from the forward.
 - The shared MoE block carries three facts explicitly: the shared expert is
   optional, expert storage is per-expert weights or one stacked interleaved
   tensor, and the activation is `Silu` or the softcapped SwiGLU with its caps.
@@ -477,6 +484,34 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
 - Decided 2026-12-01 (ADR-016): Inkling loads through the shared path, and only
   the forward driver is Inkling-specific. There is no separate model, loader,
   matvec or MoE.
+
+### Accepted Layer/Instance wiring (step 4 review, 2026-12-01)
+
+Single pass only. Loop controllers, cross-pass queries and pass counts are A2 and
+get no runtime fields until the code that reads them exists.
+
+- Per layer: `block_residual: Option<BlockResidualQueries { attn: LoadedVec,
+  attn_rows: usize, ffn: LoadedVec }>`, `relative_bias`, `attn_sink`,
+  `q_l2_clip`, `key_input_norm`, `value_input_norm`, `key_conv`, `value_conv`,
+  `post_attn_conv`, `post_ffn_conv` and `head_count`.
+- `ffn_up`/`ffn_gate`/`ffn_down` become `Option<Weight>`. The loader rejects a
+  layer with neither a dense FFN nor a MoE block, so the forward has no
+  "neither" branch. Both are allowed only where a spec declares both.
+- `Instance.embedding_norm` and `Instance.attention_residual_output_query`.
+- `ModelConfig.block_residual_layers` (the old block size).
+- `RelativeBias.extent` is filled from `LayerLoadConfig.rel_bias_extent`; the
+  inventory reads the same resolved geometry, so the forward and the shape
+  checks cannot disagree.
+- Depthwise convolution needs a stateful step form in `ops::conv` for both
+  orientations, sharing the causal-window code with the sequence forms.
+  `forward::depthwise_conv` stays separate: it is Mamba's bias-and-no-residual
+  form, not Inkling's `(conv + x) / scale`.
+- Per-visit KV caches, conv state, the block-state stack and per-query scratch
+  are owned by the execution plan, keyed by `(layer, visit)` from the start
+  (one visit now). The driver implements the `generate.rs` runner trait, so
+  reset, prefix reuse and truncation go through it and `generate`, the
+  benchmark and the app need no architecture branch. Inkling layers build an
+  empty `AttnCache::new(cache_type, 0, 0)`.
 
 ## Open decisions
 
