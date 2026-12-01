@@ -165,6 +165,12 @@ Recorded from the first review pass so the next stage does not relitigate them:
 - The oracle captures every attention pre-processing step separately (bias,
   plain/scaled/log-scaled L2 clips, log scale, sink), so a wrong mechanism is
   localised without falling back to the layer diff.
+- The oracle also captures the value norm; only the attention output gate and
+  the softmax path rely on the layer diff.
+- Forward tests live in `engine/tests/` and must use `mantle_testkit` and
+  `engine/tests/common` helpers (`read_f32`, `argmax`, `max_abs_diff_checked`,
+  `skip!`, `bits32`) rather than local copies, which the testkit refactor
+  removed.
 - The forward's first green should be a step-by-step diff at the first layer
   that diverges (inputs and outputs per executed step, plus the mechanism
   captures), not an aggregate logit delta.

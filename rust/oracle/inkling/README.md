@@ -23,14 +23,17 @@ Contents, per pass in `passes[]`:
   the `class`, and a `query` index: the block residual returns one tensor per
   query, three of them for a full layer's attention input (q, k, v). The L2
   clip variants (plain, scaled and log-scaled), the log scale and the attention
-  sink projection (`class: "sink_proj"`) are captured too, so every attention
-  pre-processing step has its own gate. These
+  sink projection (`class: "sink_proj"`) and the value norm (`class: "v_norm"`,
+  the unweighted RMSNorm after the value convolution) are captured too, so every
+  attention pre-processing step outside the attention op has its own gate. The
+  attention output gate and the score/softmax path sit inside the attention op
+  and are covered by the layer diff, not separately hooked. These
   make the forward testable mechanism by mechanism; the fixture is compact
   JSON.
 - `logits`: full-sequence logits (vocab 64).
 
 Expected counts: 12 steps at 1 pass, 18 at 2, 24 at 3; 0, 24 and 48 gate calls;
-144, 222 and 300 mechanism outputs.
+156, 240 and 324 mechanism outputs.
 
 ## The tiny checkpoint
 

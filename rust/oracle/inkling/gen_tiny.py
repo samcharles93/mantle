@@ -131,14 +131,23 @@ def run(model, input_ids):
             handles.append(module.register_forward_hook(router_hook))
         elif cls == "Inkling2LoopMessageGate":
             handles.append(module.register_forward_hook(gate_hook))
-        elif name.endswith(".sink_proj") or cls in MECHANISM_CLASSES:
+        elif (
+            name.endswith(".sink_proj")
+            or name.endswith(".v_proj.norm")
+            or cls in MECHANISM_CLASSES
+        ):
             def mechanism_hook(module, args, output, cls=cls, name=name):
                 # The block attention residual returns one tensor per query
                 # (three on full layers: q, k, v inputs); every other class
                 # returns a single tensor. Record each query separately and
                 # tag the module so the fixture is self-describing.
                 values = output if isinstance(output, (tuple, list)) else (output,)
-                label = "sink_proj" if name.endswith(".sink_proj") else cls
+                if name.endswith(".sink_proj"):
+                    label = "sink_proj"
+                elif name.endswith(".v_proj.norm"):
+                    label = "v_norm"
+                else:
+                    label = cls
                 for query, value in enumerate(values):
                     captured["mechanisms"].append(
                         {
