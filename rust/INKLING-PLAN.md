@@ -640,6 +640,13 @@ get no runtime fields until the code that reads them exists.
   residual reads `input` as its partial state. Setting only `x` leaves the
   previous token's input in place and moves the logits by 0.48.
 
+- The Cargo workspace excludes `cuda` (`exclude = ["cuda"]`), so the workspace
+  test, clippy and parity gates never compile the device model. A shared
+  `Layer` change can break it invisibly: making the dense FFN weights
+  `Option<Weight>` did. The CUDA owner compiles `cuda/` and runs its
+  `--features full-parity` device tests; do not assume a green workspace tier
+  covers the device path.
+
 ## Open decisions
 
 1. Expert format route (B1/B2/B3/B4 above). Needed before any expert kernels.
