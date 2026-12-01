@@ -141,6 +141,12 @@ Recorded from the first review pass so the next stage does not relitigate them:
 - The loop range must start on an attention-residual block boundary because the
   reference drops `num_pre_loop_blocks + 1` block states between passes; the
   `+1` assumes exactly one block state was appended during the first pass.
+- The tiny config has `d_rel = 4`, `conv_kernel_size = 4`, `rel_extent = 16`
+  and `sliding_window_size = 8`, so rules that mix d_rel, conv kernel, rel
+  extent or window width are degenerate there: `kv_heads * d_rel` and
+  `kv_heads * conv` both give 8. A green tiny run proves nothing about those
+  four numbers; only the published checkpoint discriminates them, which is why
+  its gate must actually execute.
 - `passes = 1` being the plain model is an assumption, not a verified fact: the
   one-pass fixture runs the loop layer classes with the message path disabled.
   It is still the right first gate, but do not state equality as measured.

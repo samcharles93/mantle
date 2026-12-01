@@ -48,6 +48,11 @@ fn tiny_checkpoint_matches_the_inventory_exactly() {
         "inventory differs:\n  missing: {missing:#?}\n  extra: {extra:#?}"
     );
     assert_eq!(available.len(), 350, "the reference checkpoint's tensors");
+    println!(
+        "tiny checkpoint: {} tensors checked against {}",
+        available.len(),
+        dir.display()
+    );
     let names: Vec<&String> = available.keys().collect();
     check_shapes(&model, &config, &names);
 }
@@ -130,6 +135,12 @@ fn published_checkpoint_matches_the_inventory_exactly() {
         "published inventory differs:\n  missing: {missing:#?}\n  extra: {extra:#?}"
     );
     assert_eq!(available.len(), 694, "the published decoder tensors");
+    println!(
+        "published checkpoint: {} tensors checked against {} ({} companions excluded)",
+        available.len(),
+        dir.display(),
+        companions.len()
+    );
     let names: Vec<&String> = available.keys().collect();
     check_shapes(&model, &config, &names);
 }
