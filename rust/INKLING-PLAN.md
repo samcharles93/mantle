@@ -244,11 +244,23 @@ Recorded from the first review pass so the next stage does not relitigate them:
   decode (the B2 kernel work). A1 gates on the tiny container only; running the
   real weights is a later stage.
 - The value-norm gate starts from the captured `v_proj.sconv` output, and the k
-  clip gate from the captured `k_proj.sconv` output, because the convolutions
-  are a later unit. The normed-attention-input rule for k and v therefore
-  closes only at the convolution gate: it must project the normed input,
-  convolve, then norm. Do not read a green value-norm gate as proof that the
-  value path takes the right input.
+  clip gate from the captured `k_proj.sconv` output. The sliding convolution
+  gate now projects the normed input itself, so the normed-input rule is closed
+  for k and v on sliding layers; the dynamic gate closes it on full layers
+  through queries 1 and 2. Do not read a green value-norm gate alone as proof
+  that the value path takes the right input.
+- The static short convolution stores its depthwise kernel in PyTorch's
+  convolution orientation: `weight[c, j]` multiplies the token
+  `kernel - 1 - j` steps back, so the stored tap order is reversed against
+  backward distance. The dynamic form's `static_w` is `[kernel, channels]` in
+  backward-distance order. The sliding k/v gate exercises the static
+  orientation (reversing it is 1.1e-2 to 2.0e-2 off); the fixture's dynamic
+  `static_w` is all zeros, so only the crafted `ops::conv` unit test covers
+  that orientation.
+- The post-attention and post-MLP convolutions have no pre-conv capture: their
+  inputs are the attention and MoE outputs. The shared static primitive is
+  covered by the sliding k/v gates; their wiring is only visible to the layer
+  diff.
 - The oracle captures every attention pre-processing step separately (bias,
   plain/scaled/log-scaled L2 clips, log scale, sink), so a wrong mechanism is
   localised without falling back to the layer diff.
@@ -331,8 +343,12 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
   - relative bias, layers 0 and 3 (sliding, extent 8): 3.7e-9 and 2.8e-9;
     layers 5 and 11 (full, extent 16): 5.6e-9 at a 1e-7 tolerance. Dropping
     the mask is 1.7e-2 to 2.2e-2 off; the raw input is 2.4e-5 to 1.4e-2 off.
-- Next, in order: the four convolution states, the softcapped MoE, the final
-  input attention, the head trim, and the pass-1 layer diff.
+  - static short convolutions, layers 0 and 3 (sliding k and v): 4.5e-8 to
+    6.0e-8 at 1e-5. The raw attention input is 3.1e-4 on layer 0 and 7.0e-2
+    to 8.5e-2 on layer 3; reversing each stored kernel is 1.1e-2 to 2.0e-2
+    off.
+- Next, in order: the dynamic k/v convolutions on full layers, the softcapped
+  MoE, the final input attention, the head trim, and the pass-1 layer diff.
 - Not started and needed before the layer diff: the wiring decision (extend
   `Layer`/`Instance`, whose `ffn_up`/`ffn_gate`/`ffn_down` and `attn_norm` are
   mandatory and have no Inkling tensor, or a separate Inkling model).

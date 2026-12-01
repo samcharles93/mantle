@@ -9,7 +9,7 @@ mod common;
 use mantle_engine::inkling::{F32Tensor, InklingWeights};
 use mantle_ops::{
     RelativeBiasGeometry, l2_clip_headwise, log_scale_positions, relative_position_bias, rms_norm,
-    rms0, scaled_l2_clip_headwise,
+    rms0, scaled_l2_clip_headwise, short_conv_static,
 };
 use mantle_testkit::max_abs_diff_checked;
 use serde_json::Value;
@@ -730,5 +730,100 @@ fn relative_bias_matches_the_reference() {
             BIAS_TOL < wrong_input,
             "layer {layer} raw-input error {wrong_input:.3e} is not above the tolerance"
         );
+    }
+}
+
+/// The static short convolutions on sliding layers' key and value paths.
+///
+/// The first gate that closes the normed-attention-input rule for k and v: it
+/// projects the normed input itself, runs the container's depthwise kernel,
+/// and compares against the captured convolution output that the value-norm
+/// and key-clip gates start from. The orientation check reverses each stored
+/// kernel, which is the mistake the reference's PyTorch convolution layout
+/// invites.
+#[test]
+fn sliding_short_convs_match_the_reference() {
+    let weights = weights();
+    let doc = common::tiny_reference();
+    let pass = common::tiny_pass(&doc, 0);
+    let seq = common::seq_len(&doc);
+    let kernel = weights.config.conv_kernel_size;
+    for layer in [0usize, 3] {
+        assert!(!weights.config.is_full(layer));
+        let kv_dim = weights.config.kv_dim_for(layer);
+        let normed = normed_attention_input(&weights, pass, layer);
+        let raw = common::attention_input(pass, layer);
+        for (name, projection, conv) in [
+            ("k", "attn.wk_dv.weight", "attn.k_sconv.weight"),
+            ("v", "attn.wv_dv.weight", "attn.v_sconv.weight"),
+        ] {
+            let proj = weights
+                .f32_tensor(&format!("model.llm.layers.{layer}.{projection}"))
+                .expect("kv projection");
+            let weight = weights
+                .f32_tensor(&format!("model.llm.layers.{layer}.{conv}"))
+                .expect("static conv");
+            assert_eq!(weight.shape, vec![kv_dim as u64, 1, kernel as u64]);
+            let expected = common::mechanism_values(
+                pass,
+                &format!("model.layers.{layer}.self_attn.{name}_proj.sconv"),
+            );
+
+            let states = common::project_seq(&proj, &normed, seq);
+            let mut got = vec![0.0f32; states.len()];
+            short_conv_static(&mut got, &states, &weight.values, seq, kv_dim, kernel)
+                .expect("static conv");
+
+            let raw_states = common::project_seq(&proj, &raw, seq);
+            let mut wrong_input = vec![0.0f32; raw_states.len()];
+            short_conv_static(
+                &mut wrong_input,
+                &raw_states,
+                &weight.values,
+                seq,
+                kv_dim,
+                kernel,
+            )
+            .expect("static conv");
+
+            let values = &weight.values;
+            let reversed: Vec<f32> = (0..kv_dim)
+                .flat_map(|channel| {
+                    (0..kernel).map(move |tap| values[channel * kernel + (kernel - 1 - tap)])
+                })
+                .collect();
+            let mut wrong_orientation = vec![0.0f32; states.len()];
+            short_conv_static(
+                &mut wrong_orientation,
+                &states,
+                &reversed,
+                seq,
+                kv_dim,
+                kernel,
+            )
+            .expect("static conv");
+
+            let diff = max_abs_diff_checked(&got, &expected, "static short conv");
+            let raw_error = max_abs_diff_checked(&wrong_input, &expected, "raw attention input");
+            let orientation =
+                max_abs_diff_checked(&wrong_orientation, &expected, "reversed kernel");
+            println!(
+                "static conv layer {layer} {name}: max |diff| {diff:.3e}, raw input \
+                 {raw_error:.3e}, reversed kernel {orientation:.3e}"
+            );
+            assert!(
+                diff < PROJECTION_TOL,
+                "layer {layer} {name} conv {diff:.3e}"
+            );
+            assert!(
+                PROJECTION_TOL < raw_error,
+                "layer {layer} {name} raw-input error {raw_error:.3e} is not above the tolerance"
+            );
+            assert!(
+                PROJECTION_TOL < orientation,
+                "layer {layer} {name} reversed-kernel error {orientation:.3e} is not above \
+                 the tolerance"
+            );
+        }
     }
 }
