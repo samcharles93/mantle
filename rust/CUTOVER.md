@@ -51,13 +51,18 @@ payload, no decoder).
 | V2 | Image decode, `smart_resize`, bicubic AA, patchify, video frames (`ops`) | `lfm3vl_resized_*.u8`, `lfm3vl_image_*_pixels.f32`, `lfm3vl_video_pixels.f32` | yes, no model needed |
 | V3 | LFM3-VL vision tower plus projector (`engine`) | `lfm3vl_image_*_feats.f32` | `LFM3-VL-2B.mcf` |
 | V4 | Vision placeholder expansion and splice, `run --image`/`--video` | `lfm3vl_reference.json` cases; greedy equal to Go | same checkpoint |
-| M1 | `afmoe` MoE wiring: delete the refusal at `loader.rs:1046`, make `load_moe_layer` live | synthetic tiny afmoe container, greedy equal to Go | open decision: build the container |
-| M2 | `gemma4` MoE block (softmax router, stacked 3-D experts, two extra norms, dense+MoE) | synthetic tiny gemma4-MoE container, greedy equal to Go | open decision: same |
+| M1 (deferred) | `afmoe` MoE wiring: delete the refusal at `loader.rs:1046`, make `load_moe_layer` live | synthetic tiny afmoe container, greedy equal to Go | open decision: build the container |
+| M2 (deferred) | `gemma4` MoE block (softmax router, stacked 3-D experts, two extra norms, dense+MoE) | synthetic tiny gemma4-MoE container, greedy equal to Go | open decision: same |
 | U1 | Device q8 KV cache (`--cache-type q8` currently lies: device is f16) | device logits equal CPU q8 within the ADR-010 bound | needs a GPU host (`carina`) |
 | U2 | Gemma 3/4 on the device (currently refused) | device logits equal CPU per layer | `carina` |
 | U3 | Graceful device refusal for MoE, DeltaNet, Mamba, vision | `--backend cuda` prints why and runs CPU, instead of erroring | CPU-only |
 | U4 | CUDA graph capture | wall-clock only, no output change | `carina` |
 | X1 | Move `rust/*` to the root, delete Go, rewrite CI and docs | `cargo test`, clippy, fmt green at the root; CI green | gate 1-7 below |
+
+Owner decisions, 2026-12-01: image decoding uses `png` plus `jpeg-decoder`; `pull`
+shells out to `curl` instead of linking TLS (ADR-014); CUDA parity is behaviour
+parity, not device coverage (ADR-015); MoE is **deferred past the cutover**, so M1
+and M2 are not closeout blockers.
 
 Ordering: C1 and A1 and V1-V2 first because they need no checkpoint and no GPU;
 then V3-V4 and A2-A3 (one checkpoint each); C2 and C3; then U1-U3; M1-M2 last

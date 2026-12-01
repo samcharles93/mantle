@@ -311,3 +311,47 @@ Consequences: `mantle pack` gains extra weight inputs by prefix
 inside `config.json`. The Inkling source container is the checkpoint's own
 bytes plus the drafter and the resource sections. The spec moved from
 `pkg/mcf/model-container-file.md` to the repository root on 2026-12-01.
+
+## ADR-014: Three crates for the closeout, and `pull` shells out to curl
+
+Status: accepted (2026-12-01)
+
+Context: three closeout units need something the allow-list does not have. Vision
+needs PNG and JPEG decoding; the Go path uses `image/png` and `image/jpeg` from the
+stdlib. `config` needs YAML write that matches `yaml.v3` byte for byte. `pull` needs
+HTTPS, which no crate in the workspace provides.
+
+Decision: `png` and `jpeg-decoder` are approved, for image input only, each pinned
+and pulled directly (not through `image`). `serde_yaml_ng` is used as ADR-005 already
+allows, for the first time. `pull` does not link an HTTP or TLS crate: it invokes
+`curl` with the same URLs Go uses, reads the files from a temporary directory, and
+feeds them to the existing `pack`. A missing `curl` is a typed error naming it.
+
+Consequences: the binary stays free of a TLS stack and its patch burden, at the cost
+of a runtime dependency on `curl` and error text that differs from Go's. `pull`
+parity gates on the packed container's hash and on the file list derived from a
+recorded API response, not on transport messages. Two small decoders replace a
+format framework, so unsupported formats (WebP, GIF, BMP) are a typed error rather
+than a new dependency.
+
+## ADR-015: CUDA parity means behaviour parity, not device coverage
+
+Status: accepted (2026-12-01)
+
+Context: Go's CUDA backend is the SIMD forward with a device `core.Ops` swapped in,
+so every architecture "runs on CUDA" while each unsupported op silently falls back
+to the host (`cuda.go:61,81`; `ops.go:397`). Only the fallback counters show it. Rust
+reimplemented the forward per architecture, so it has to earn each one explicitly.
+
+Decision: CUDA parity means the same commands produce the same text on a machine
+with a device, not that every architecture executes on the device. Concretely: add
+the device q8 KV cache (today `--cache-type q8` is silently f16 on device), add the
+Gemma 3/4 device path where the device is actually faster, and make MoE, DeltaNet,
+Mamba and vision models refuse the device with a printed reason that names the
+missing path, then run on the CPU. No device implementations for MoE, DeltaNet or
+Mamba, and no managed-memory or partial-offload residency.
+
+Consequences: a user asking for CUDA on a model whose device path does not exist gets
+one line of explanation and a CPU run, which is what Go effectively gives them with
+no explanation. The alternative, device paths for arches Go leaves on the host,
+buys nothing measurable and costs weeks.
