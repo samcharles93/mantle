@@ -78,7 +78,7 @@ relative bias or sink input in the attention path.
 
 | Route | What it needs | Fidelity | GPU fit |
 | --- | --- | --- | --- |
-| B1 Pack-time requant to k4/gq4 | nothing new; `pack --cast` then `quantize` | lossy against 4-bit-trained weights; first end-to-end run only | no |
+| B1 Pack-time requant to k4/gq4 | nothing new, but the route changed when `pack` started storing experts natively: `pack --dequant-experts` (bf16 experts, about 53 GB on disk as an intermediate) then `quantize --method k4`. `pack --cast` is keep/f16/bf16 only and cannot produce a k4 container on its own | lossy against 4-bit-trained weights; first end-to-end run only | no |
 | B2 Native NVFP4 and MXFP8 dtypes (0x80, 0x81; research 4A.7 route 2) | MCF spec entry, reader/writer, pack passthrough, CPU decode kernels, later CUDA | exact to the HF checkpoint | no (19.5 GB) |
 | ~~B3 IQ3_S import as a versioned MCF dtype~~ | rejected 2026-12-01: quantising a quantisation is not a path worth having. The GGUF IQ3_S file is a yardstick for speed and quality, never a source. | | |
 | B4 Mantle-native GSQ-RCO search (finish the Go start in Rust) | assignment search, codebook search, per-tensor budget; quantize already consumes their JSON | depends on the search quality | yes if under about 3.3 bpw |
