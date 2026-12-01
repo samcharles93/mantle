@@ -2036,15 +2036,17 @@ fn run_attention(
             .copy_device_range(cuda, &scratch.v, 0, &scratch.k, 0, kv_stride)?;
     }
 
+    // Scratch vectors are sized to the model maximum, while a bias is sized
+    // to its own layer. Add only that layer's prefix.
     if let Some(bias) = &attention.q_bias {
-        add_vectors(cuda, &mut scratch.q, bias)?;
+        add_vectors_n(cuda, &mut scratch.q, bias, q_dim)?;
     }
     if owns_kv {
         if let Some(bias) = &attention.k_bias {
-            add_vectors(cuda, &mut scratch.k, bias)?;
+            add_vectors_n(cuda, &mut scratch.k, bias, kv_stride)?;
         }
         if let Some(bias) = &attention.v_bias {
-            add_vectors(cuda, &mut scratch.v, bias)?;
+            add_vectors_n(cuda, &mut scratch.v, bias, kv_stride)?;
         }
     }
 

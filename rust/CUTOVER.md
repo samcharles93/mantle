@@ -56,7 +56,7 @@ payload, no decoder).
 | ~~U1~~ done `b8e21fb` | Device q8 KV cache (`DeviceKvType::Q8` decode + prefill, wired to `--cache-type q8` in `b4e06ba`) | `q8_kv_device.rs` within ADR-010 bounds: Qwen3-0.6B.k4 rel `9.000e-2` <= `0.15` (10/16 greedy, 3.41x below F16-vs-CPU-Q8), LFM3-1.7B.k4 rel `2.336e-2` <= `0.05` (16/16 greedy), 56.25% of F16 KV bytes | RTX 3050 (`82/82` strict `full-parity` CUDA) |
 | ~~U2~~ done `db93f63` / `cd032e4` | Gemma 3/4 on the device: shared KV, `value_from_key`, V head norm, per-layer head/FFN widths, GELU FFN, BF16 activation rounding, layer scale and per-layer inputs | `gemma_device.rs`: f16 CPU/device KV, 6-token natural prompt, <= `1e-1` relative per-layer and <= `2e-1` relative logits, 8/8 greedy, exact token-by-token prefill fallback and residency accounting. Five containers: Gemma 3 270m bf16/k4, Gemma 4 E2B k4/q8, E4B k4 | RTX 3050 and `carina` (RTX 3060 12 GiB) |
 | ~~U3~~ done `b4e06ba` | Graceful device refusal for unsupported architectures (MoE, DeltaNet, Mamba, Inkling, etc.; ADR-015) | `--backend cuda` prints `backend cuda: using CPU (<reason>)` on stderr and falls back to CPU on `DeviceError::Unsupported` while keeping hard failures fatal; `58/58` `mantle-app --features cuda` | RTX 3050 + CPU (`57/57` default, `58/58` cuda) |
-| U4 | CUDA graph capture | wall-clock only, no output change | `carina` |
+| ~~U4~~ done `3fdfb36` | Internal static FFN graph replay, no CLI flag | `graph_replay.rs`: graph-on/graph-off f32 bit equality on prompt logits, 16 greedy steps, argmax, taps, prefill and reset; 3332 graph launches, 28 warm-up direct launches, 0 fallbacks. `carina` gen tok/s graph-on vs off: 77.79 vs 76.63 (E2B q8), 58.18 vs 57.71 (E4B k4) | RTX 3050 and `carina` |
 | X1 | Move `rust/*` to the root, delete Go, rewrite CI and docs | `cargo test`, clippy, fmt green at the root; CI green | gate 1-7 below |
 
 Owner decisions, 2026-12-01: image decoding uses `png` plus `jpeg-decoder`; `pull`
@@ -64,14 +64,14 @@ shells out to `curl` instead of linking TLS (ADR-014); CUDA parity is behaviour
 parity, not device coverage (ADR-015); MoE is **deferred past the cutover**, so M1
 and M2 are not closeout blockers.
 
-Status 2026-12-02: the workspace default tier is 635 passed / 0 failed / 5 ignored
-at the consolidated head, and the strict Go-parity tier is 200 passed / 0 failed /
-7 ignored over the same engine and app code. On the CUDA side, U1 (`b8e21fb`) and
-U3 (`b4e06ba`) are done. U2 is done at `db93f63` / `cd032e4`: `67/67` default
-CUDA, `86/86` strict `full-parity` CUDA, `61/61` `mantle-app --features cuda`,
-and the Gemma gate on five containers across the RTX 3050 and `carina`. A3 and
-V4 are done at `5f27fd2` / `e545343`. U4 is in progress; C3 and X1 remain on the
-list.
+Status 2026-12-02: the CUDA list is closed. U1 (`b8e21fb`), U2 (`db93f63` /
+`cd032e4`), U3 (`b4e06ba`) and U4 (`3fdfb36`) are done. Final gates on the
+consolidated head: `637` passed / `0` failed / `5` ignored workspace default,
+`200` passed / `0` failed / `7` ignored strict Go-parity, `68/68` default CUDA,
+`88/88` strict `full-parity` CUDA, `61/61` `mantle-app --features cuda`, and
+clippy plus rustfmt clean. The Gemma device gate ran on five containers across
+the RTX 3050 and `carina`. A3 and V4 are done at `5f27fd2` / `e545343`; C3 and
+X1 remain on the list.
 
 Ordering: C1 and A1 and V1-V2 first because they need no checkpoint and no GPU;
 then V3-V4 and A2-A3 (one checkpoint each); C2 and C3; then U1-U3; M1-M2 last
@@ -88,7 +88,9 @@ have, to reach a speed Go does not reach. U3 is the honest substitute.
 
 Dropped deliberately: `--gpu-layers` managed/prefetch offload (already a
 non-goal), `--use-graph`, the quant-prefill A/B switches, `--cuda-weight-mode
-dequant`, `--tile-*`, the unified-memory fallback.
+dequant`, `--tile-*`, the unified-memory fallback. U4 is an internal static FFN
+replay with no CLI surface; it does not reinstate the dropped `--use-graph`
+software DAG path.
 
 ## Verification gates for the cutover itself
 

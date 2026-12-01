@@ -165,6 +165,13 @@ impl DeviceModel {
                     "layer {index}: BF16 activation rounding runs the exact token-by-token path"
                 ));
             }
+            // A recurrent layer has no attention block, but the batched FFN
+            // still runs whole-buffer kernels on `n * max_ffn` scratch.
+            if layer.ffn_width != dims.max_ffn {
+                return Some(format!(
+                    "layer {index}: FFN width differs from the model maximum"
+                ));
+            }
             let Some(attention) = &layer.attention else {
                 continue;
             };
@@ -176,10 +183,7 @@ impl DeviceModel {
                     "layer {index}: shared or derived K/V runs the exact token-by-token path"
                 ));
             }
-            if attention.q_dim != dims.max_q_dim
-                || attention.kv_stride != dims.max_kv_stride
-                || layer.ffn_width != dims.max_ffn
-            {
+            if attention.q_dim != dims.max_q_dim || attention.kv_stride != dims.max_kv_stride {
                 return Some(format!(
                     "layer {index}: per-layer widths differ from the model maximum"
                 ));

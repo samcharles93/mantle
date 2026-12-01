@@ -78,7 +78,9 @@ all go through the safe wrappers; `device.rs` has no `unsafe`.
    328-token prompt past LFM3's 256-slot sliding ring, and a one-token prompt.
    Warm prompt tok/s against Go: 5484 vs 4883 (Qwen3 bf16), 2796 vs 2786 (k4), 1172
    vs 1154 (LFM3 q8), 1169 vs 1149 (LFM3 k4). See NOTES.md.
-5. **Graph capture** for the per-token path once the sequence is stable.
+5. **Graph capture** for the per-token path once the sequence is stable. Done
+   2026-12-02 as an internal static quantized-FFN replay (`3fdfb36`), not a
+   whole-token graph; see the status section.
 6. Remaining layers in model-coverage order: Mamba, DeltaNet, MoE, vision.
 
 ## Constraints
@@ -131,7 +133,31 @@ all go through the safe wrappers; `device.rs` has no `unsafe`.
   architectures without a device path to the CPU, and `--gpu-layers` managed or
   prefetch offload is a documented non-goal. A plan that does not fit fails with
   `DeviceError::InsufficientVram`; it does not silently stream.
-- Open: CUDA graph capture (milestone 5).
+- U4 done 2026-12-02 (`3fdfb36`). `cudaStreamBeginCapture` /
+  `EndCapture` / `cudaGraphInstantiateWithFlags` / `cudaGraphLaunch` wrap the
+  position-independent quantized FFN sequence for CachedInt8, RawQ4 and RawK4
+  weights. Host embedding decode, H2D uploads, dynamic attention `pos`, argmax,
+  logits download and host bookkeeping stay on the direct path. Replay is on by
+  default, `MANTLE_CUDA_GRAPHS=0` disables it, and there is no CLI flag. A
+  capture or launch failure disables replay for that model and records the
+  reason. `tests/graph_replay.rs` proves f32 bit equality between graph-on and
+  graph-off over prompt logits, 16 greedy steps, argmax, taps, prefill and reset;
+  a strict run records 3332 graph launches, 28 warm-up direct launches and zero
+  fallbacks. Wall-clock on `carina` over 64 greedy tokens: E2B q8 77.79 vs
+  76.63 gen tok/s and E4B k4 58.18 vs 57.71 gen tok/s, graph-on vs off. Gemma
+  prompt tok/s is lower with replay because its exact token-by-token prefill
+  warms up the graph during the prompt phase. No output change was measured.
+- Known numeric limit: the device fuses activation and multiply in one kernel
+  and rounds the product to BF16, while the CPU reference rounds the activation
+  before multiplying (`engine/src/forward.rs:1050`, `:1140`). Separating the two
+  would need exact SiLU/GELU kernels plus a rounded multiply kernel. The Gemma
+  gate measures the resulting divergence and pins greedy agreement instead of
+  claiming bit equality; no text divergence showed up on the five containers
+  tested. Whole-token graph capture and per-layer PCIe streaming are not
+  requirements (see CUTOVER).
+- Review fixes applied with U4: biased heterogeneous layers add only their own
+  q/k/v prefix, and the batched-prefill width gate now runs before the recurrent
+  layer branch, so a narrow short-conv FFN cannot reach whole-buffer kernels.
 - Tiled prefill attention is kernel-complete: six fixtures bit-exact against Go
   CUDA (f16 cache, shared-KV consumers, sliding window, GQA 4:1), benched in
   `benches/kernels.rs` beside the per-row batch kernel. What a caller would have got
