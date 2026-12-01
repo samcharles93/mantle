@@ -575,6 +575,14 @@ get no runtime fields until the code that reads them exists.
   separately before `attn_norm`; the full layer gates its three block-residual
   outputs before the q/k/v input norms; the MLP gates its block-residual
   output before `mlp_norm`.
+- Checkpoint shapes for the loop work: each loop layer's four controllers
+  have `down_weight [rank, 2*hidden]`, `forget_weight [hidden, rank]` and
+  `gain_weight [hidden, rank]`. The message queries are two tensors,
+  `middle_cycle_cross_pass_queries` and `middle_cycle_cross_pass_kv_queries`,
+  each `[2 * loop_layers, hidden]`; the reference holds one
+  `[loop_layers, 4, hidden]` parameter, so the loader must assemble the four
+  queries from the two tensors and the pass-2 message captures must pin the
+  order.
 - The loop schedule: pre-loop layers once; the first loop pass with no
   messages; each later pass restarts from the pre-loop hidden and block stack
   and takes messages from the previous pass (`block_states` after
