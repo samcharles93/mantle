@@ -20,9 +20,10 @@ use mantle_gemm::layout::{MAX_BLOCKS_PER_ROW, is_packed4_dtype};
 use mantle_gemm::quant::{QuantMat, build_packed4x8, build_quant_cache};
 use mantle_kernels::cpu;
 use mantle_model::{
-    ArchNames, ArchSpec, HFConfig, LayerGeometry, TensorWidth, detect_arch, gomath,
-    is_expert_companion, layer_rope_for_config, layer_zero_tail_rope_for_config,
-    load_hf_config_bytes, rope_scaling_for_config, rotary_dim_for_config, round_float32_to_bf16,
+    ArchNames, ArchSpec, HFConfig, LayerGeometry, MoEActivationKind, MoEExpertLayout,
+    RouterScoreKind, TensorWidth, detect_arch, gomath, is_expert_companion, layer_rope_for_config,
+    layer_zero_tail_rope_for_config, load_hf_config_bytes, rope_scaling_for_config,
+    rotary_dim_for_config, round_float32_to_bf16,
 };
 use mcf::{DType, SectionType};
 
@@ -30,7 +31,8 @@ use crate::kv::{AttnCache, KvDtype};
 use crate::model::{Mat, ModelError, ModelFile, element_size};
 use crate::runtime::{
     ConvKernel, Gemma4PerLayerInputs, Gemma4PleLayer, Instance, Layer, LoadedVec, MambaLayer,
-    ModelConfig, ShortConvLayer, Weight,
+    MoEActivation, MoEExpert, MoEExperts, MoEShared, ModelConfig, ShortConvLayer, StackedExperts,
+    Weight,
 };
 
 /// Errors from loading a dense model.
@@ -1748,7 +1750,7 @@ fn load_layer(
     // but the loader and runtime implement the block so a checkpoint that does
     // is not silently run as dense.
     let moe = if names.moe_router.is_some() && cfg.num_experts > 0 && index >= num_dense_layers {
-        Some(load_moe_layer(model, cfg, names, index, opts)?)
+        Some(load_moe_layer(model, cfg, spec, index, opts)?)
     } else {
         None
     };
@@ -2506,15 +2508,17 @@ fn load_mamba_layer(
     }))
 }
 
-/// Go's `loadMoELayer`: router, optional expert bias, shared expert and the
-/// per-expert gate/up/down projections.
-fn load_moe_layer(
+/// Go's `loadMoELayer`, generalised over the routed-block layouts: an optional
+/// shared expert, per-expert or stacked gate/up storage, the activation the
+/// architecture declares and the router's sigmoid.
+pub(crate) fn load_moe_layer(
     model: &ModelFile,
     cfg: &HFConfig,
-    names: &ArchNames,
+    spec: &ArchSpec,
     layer: usize,
     opts: &LoadOptions,
 ) -> Result<crate::runtime::MoELayer, LoadError> {
+    let names = &spec.names;
     let i = layer as i64;
     if cfg.num_experts <= 0 {
         return Err(LoadError::Shape {
@@ -2528,14 +2532,9 @@ fn load_moe_layer(
             message: format!("layer {layer}: moe_intermediate_size must be positive"),
         });
     }
-    let (Some(router_fn), Some(up_fn), Some(gate_fn), Some(down_fn)) = (
-        &names.moe_router,
-        &names.moe_expert_up,
-        &names.moe_expert_gate,
-        &names.moe_expert_down,
-    ) else {
+    let Some(router_fn) = &names.moe_router else {
         return Err(LoadError::Unsupported(format!(
-            "layer {layer}: MoE tensor names are not defined for this architecture"
+            "layer {layer}: MoE router tensor name is not defined for this architecture"
         )));
     };
     let hidden = to_usize(cfg.hidden_size, "hidden_size")?;
@@ -2554,12 +2553,6 @@ fn load_moe_layer(
             ),
         });
     }
-    let num_shared = if cfg.num_shared_experts <= 0 {
-        1
-    } else {
-        to_usize(cfg.num_shared_experts, "num_shared_experts")?
-    };
-    let shared_intermediate = moe_intermediate * num_shared;
 
     let router_name = router_fn(i);
     let router = load_mat(model, &router_name, true, opts)?;
@@ -2599,80 +2592,164 @@ fn load_moe_layer(
         }
     }
 
-    let (Some(shared_up_fn), Some(shared_gate_fn), Some(shared_down_fn)) = (
+    let shared = match (
         &names.moe_shared_up,
         &names.moe_shared_gate,
         &names.moe_shared_down,
-    ) else {
-        return Err(LoadError::Unsupported(format!(
-            "layer {layer}: MoE shared-expert tensor names are not defined"
-        )));
-    };
-    let shared_up_name = shared_up_fn(i);
-    let shared_gate_name = shared_gate_fn(i);
-    let shared_down_name = shared_down_fn(i);
-    let shared_up = load_mat(model, &shared_up_name, true, opts)?;
-    let shared_gate = load_mat(model, &shared_gate_name, true, opts)?;
-    let shared_down = load_mat(model, &shared_down_name, true, opts)?;
-    for (name, weight) in [
-        (&shared_up_name, &shared_up),
-        (&shared_gate_name, &shared_gate),
-    ] {
-        if weight.cols() != hidden || weight.rows() != shared_intermediate {
-            return Err(LoadError::Shape {
-                name: name.clone(),
-                message: format!(
-                    "layer {layer}: shared expert shape [{},{}] incompatible with [{shared_intermediate},{hidden}]",
-                    weight.rows(),
-                    weight.cols()
-                ),
-            });
-        }
-    }
-    if shared_down.rows() != hidden || shared_down.cols() != shared_intermediate {
-        return Err(LoadError::Shape {
-            name: shared_down_name,
-            message: format!(
-                "layer {layer}: shared down shape [{},{}] incompatible with [{hidden},{shared_intermediate}]",
-                shared_down.rows(),
-                shared_down.cols()
-            ),
-        });
-    }
-
-    let mut experts = Vec::with_capacity(num_experts);
-    for expert in 0..num_experts {
-        let up_name = up_fn(i, expert as i64);
-        let gate_name = gate_fn(i, expert as i64);
-        let down_name = down_fn(i, expert as i64);
-        let up = load_mat(model, &up_name, true, opts)?;
-        let gate = load_mat(model, &gate_name, true, opts)?;
-        let down = load_mat(model, &down_name, true, opts)?;
-        for (name, weight) in [(&up_name, &up), (&gate_name, &gate)] {
-            if weight.cols() != hidden || weight.rows() != moe_intermediate {
+    ) {
+        (Some(up_fn), Some(gate_fn), Some(down_fn)) => {
+            let num_shared = if cfg.num_shared_experts <= 0 {
+                1
+            } else {
+                to_usize(cfg.num_shared_experts, "num_shared_experts")?
+            };
+            let shared_intermediate =
+                moe_intermediate
+                    .checked_mul(num_shared)
+                    .ok_or_else(|| LoadError::Shape {
+                        name: "config".to_string(),
+                        message: format!("layer {layer}: shared expert width overflow"),
+                    })?;
+            let shared_up_name = up_fn(i);
+            let shared_gate_name = gate_fn(i);
+            let shared_down_name = down_fn(i);
+            let shared_up = load_mat(model, &shared_up_name, true, opts)?;
+            let shared_gate = load_mat(model, &shared_gate_name, true, opts)?;
+            let shared_down = load_mat(model, &shared_down_name, true, opts)?;
+            for (name, weight) in [
+                (&shared_up_name, &shared_up),
+                (&shared_gate_name, &shared_gate),
+            ] {
+                if weight.cols() != hidden || weight.rows() != shared_intermediate {
+                    return Err(LoadError::Shape {
+                        name: name.clone(),
+                        message: format!(
+                            "layer {layer}: shared expert shape [{},{}] incompatible with [{shared_intermediate},{hidden}]",
+                            weight.rows(),
+                            weight.cols()
+                        ),
+                    });
+                }
+            }
+            if shared_down.rows() != hidden || shared_down.cols() != shared_intermediate {
                 return Err(LoadError::Shape {
-                    name: name.clone(),
+                    name: shared_down_name,
                     message: format!(
-                        "layer {layer} expert {expert}: shape [{},{}] incompatible with [{moe_intermediate},{hidden}]",
-                        weight.rows(),
-                        weight.cols()
+                        "layer {layer}: shared down shape [{},{}] incompatible with [{hidden},{shared_intermediate}]",
+                        shared_down.rows(),
+                        shared_down.cols()
                     ),
                 });
             }
+            Some(MoEShared {
+                up: shared_up,
+                gate: shared_gate,
+                down: shared_down,
+                intermediate: shared_intermediate,
+            })
         }
-        if down.rows() != hidden || down.cols() != moe_intermediate {
-            return Err(LoadError::Shape {
-                name: down_name,
-                message: format!(
-                    "layer {layer} expert {expert}: down shape [{},{}] incompatible with [{hidden},{moe_intermediate}]",
-                    down.rows(),
-                    down.cols()
-                ),
-            });
+        (None, None, None) => None,
+        _ => {
+            return Err(LoadError::Unsupported(format!(
+                "layer {layer}: a shared expert needs all three tensor names"
+            )));
         }
-        experts.push(crate::runtime::MoEExpert { up, gate, down });
-    }
+    };
 
+    let experts = match spec.moe_expert_layout {
+        MoEExpertLayout::Separate => {
+            let (Some(up_fn), Some(gate_fn), Some(down_fn)) = (
+                &names.moe_expert_up,
+                &names.moe_expert_gate,
+                &names.moe_expert_down,
+            ) else {
+                return Err(LoadError::Unsupported(format!(
+                    "layer {layer}: per-expert MoE tensor names are not defined"
+                )));
+            };
+            let mut experts = Vec::with_capacity(num_experts);
+            for expert in 0..num_experts {
+                let up_name = up_fn(i, expert as i64);
+                let gate_name = gate_fn(i, expert as i64);
+                let down_name = down_fn(i, expert as i64);
+                let up = load_mat(model, &up_name, true, opts)?;
+                let gate = load_mat(model, &gate_name, true, opts)?;
+                let down = load_mat(model, &down_name, true, opts)?;
+                for (name, weight) in [(&up_name, &up), (&gate_name, &gate)] {
+                    if weight.cols() != hidden || weight.rows() != moe_intermediate {
+                        return Err(LoadError::Shape {
+                            name: name.clone(),
+                            message: format!(
+                                "layer {layer} expert {expert}: shape [{},{}] incompatible with [{moe_intermediate},{hidden}]",
+                                weight.rows(),
+                                weight.cols()
+                            ),
+                        });
+                    }
+                }
+                if down.rows() != hidden || down.cols() != moe_intermediate {
+                    return Err(LoadError::Shape {
+                        name: down_name,
+                        message: format!(
+                            "layer {layer} expert {expert}: down shape [{},{}] incompatible with [{hidden},{moe_intermediate}]",
+                            down.rows(),
+                            down.cols()
+                        ),
+                    });
+                }
+                experts.push(MoEExpert { up, gate, down });
+            }
+            MoEExperts::Separate(experts)
+        }
+        MoEExpertLayout::Interleaved => {
+            let (Some(gate_up_fn), Some(down_fn)) =
+                (&names.moe_experts_gate_up, &names.moe_experts_down)
+            else {
+                return Err(LoadError::Unsupported(format!(
+                    "layer {layer}: stacked MoE tensor names are not defined"
+                )));
+            };
+            let gate_up_name = gate_up_fn(i);
+            let down_name = down_fn(i);
+            let gate_up_rows = moe_intermediate
+                .checked_mul(2)
+                .ok_or_else(|| LoadError::Shape {
+                    name: gate_up_name.clone(),
+                    message: "gate/up row count overflow".to_string(),
+                })?;
+            let gate_up =
+                load_stacked_weight(model, &gate_up_name, [num_experts, gate_up_rows, hidden])?;
+            let down =
+                load_stacked_weight(model, &down_name, [num_experts, hidden, moe_intermediate])?;
+            MoEExperts::Interleaved(Box::new(StackedExperts {
+                gate_up,
+                down,
+                experts: num_experts,
+                intermediate: moe_intermediate,
+            }))
+        }
+    };
+
+    let activation = match spec.moe_activation {
+        MoEActivationKind::Silu => MoEActivation::Silu,
+        MoEActivationKind::SoftcappedSwiglu => {
+            let gate_cap = cfg.mlp_gate_softcap as f32;
+            let up_cap = cfg.mlp_up_softcap as f32;
+            if !gate_cap.is_finite() || gate_cap == 0.0 || !up_cap.is_finite() || up_cap == 0.0 {
+                return Err(LoadError::Shape {
+                    name: "config".to_string(),
+                    message: format!(
+                        "layer {layer}: softcapped SwiGLU needs finite non-zero caps, got                          {gate_cap} and {up_cap}"
+                    ),
+                });
+            }
+            MoEActivation::SoftcappedSwiglu { gate_cap, up_cap }
+        }
+    };
+    let router_score = match spec.moe_router_score {
+        RouterScoreKind::FastSigmoid => mantle_ops::RouterScore::FastSigmoid,
+        RouterScoreKind::ExactSigmoid => mantle_ops::RouterScore::ExactSigmoid,
+    };
     let route_scale = if cfg.route_scale == 0.0 {
         1.0
     } else {
@@ -2681,16 +2758,46 @@ fn load_moe_layer(
     Ok(crate::runtime::MoELayer {
         router,
         expert_bias,
-        shared: crate::runtime::MoEShared {
-            up: shared_up,
-            gate: shared_gate,
-            down: shared_down,
-            intermediate: shared_intermediate,
-        },
+        shared,
         experts,
+        activation,
+        router_score,
         top_k,
         route_scale,
     })
+}
+
+/// A dense stacked expert payload as a flattened weight view.
+fn load_stacked_weight(
+    model: &ModelFile,
+    name: &str,
+    want: [usize; 3],
+) -> Result<Weight, LoadError> {
+    let entry = model.tensor(name).ok_or_else(|| LoadError::MissingTensor {
+        name: name.to_string(),
+    })?;
+    if entry.shape.as_slice() != want.as_slice() {
+        return Err(LoadError::Shape {
+            name: name.to_string(),
+            message: format!("has shape {:?}, expected {want:?}", entry.shape),
+        });
+    }
+    match entry.dtype {
+        DType::F32 | DType::BF16 | DType::F16 => {
+            let mat = Mat::from_model_flattened(model, name)?;
+            Ok(Weight::Dense {
+                name: name.to_string(),
+                mat,
+            })
+        }
+        dtype @ (DType::NVFP4 | DType::MXFP8) => Err(LoadError::NativeExpert {
+            name: name.to_string(),
+            dtype,
+        }),
+        other => Err(LoadError::Unsupported(format!(
+            "{name}: stacked expert dtype {other} is outside the dense slice"
+        ))),
+    }
 }
 
 pub(crate) fn load_mat(

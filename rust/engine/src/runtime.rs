@@ -182,14 +182,59 @@ pub struct MambaLayer {
     pub ssm_state: Vec<f32>,
 }
 
-/// One expert of a mixture-of-experts FFN (`core.MoEExpert`).
+/// One expert of a mixture-of-experts FFN with separate gate and up weights.
+#[derive(Clone)]
 pub struct MoEExpert {
     pub up: Weight,
     pub gate: Weight,
     pub down: Weight,
 }
 
-/// The always-on shared expert (`core.MoEShared`).
+/// Stacked expert tensors: `gate_up` is `[experts, 2*intermediate, hidden]`
+/// with even rows gate and odd rows up; `down` is `[experts, hidden,
+/// intermediate]`. The weights are flattened views over the rank-3 payloads.
+#[derive(Clone)]
+pub struct StackedExperts {
+    pub gate_up: Weight,
+    pub down: Weight,
+    pub experts: usize,
+    pub intermediate: usize,
+}
+
+/// Where a routed block's experts live.
+#[derive(Clone)]
+pub enum MoEExperts {
+    /// One `(gate, up, down)` weight triple per expert.
+    Separate(Vec<MoEExpert>),
+    /// One stacked gate/up tensor with interleaved rows and one stacked down
+    /// tensor.
+    Interleaved(Box<StackedExperts>),
+}
+
+impl MoEExperts {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Separate(experts) => experts.len(),
+            Self::Interleaved(stacked) => stacked.experts,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// The routed-expert activation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MoEActivation {
+    /// `silu(gate) * up`.
+    Silu,
+    /// `softcap(gate, gate_cap) * sigmoid(gate) * softcap(up, up_cap)`.
+    SoftcappedSwiglu { gate_cap: f32, up_cap: f32 },
+}
+
+/// The always-on shared expert.
+#[derive(Clone)]
 pub struct MoEShared {
     pub up: Weight,
     pub gate: Weight,
@@ -197,12 +242,16 @@ pub struct MoEShared {
     pub intermediate: usize,
 }
 
-/// A mixture-of-experts block (`core.MoELayer`).
+/// A mixture-of-experts block.
+#[derive(Clone)]
 pub struct MoELayer {
     pub router: Weight,
     pub expert_bias: LoadedVec,
-    pub shared: MoEShared,
-    pub experts: Vec<MoEExpert>,
+    /// The always-on expert, absent for architectures that route every expert.
+    pub shared: Option<MoEShared>,
+    pub experts: MoEExperts,
+    pub activation: MoEActivation,
+    pub router_score: mantle_ops::RouterScore,
     pub top_k: usize,
     pub route_scale: f32,
 }

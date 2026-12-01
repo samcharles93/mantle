@@ -22,7 +22,10 @@ pub use arch::{
 };
 pub use error::ModelError;
 pub use inventory::{LayerGeometry, TensorInventory, TensorWidth, is_expert_companion};
-pub use modelspec::{ArchNames, ArchSpec, ExpertFn, NameFn, NameListFn, OutputFn};
+pub use modelspec::{
+    ArchNames, ArchSpec, ExpertFn, MoEActivationKind, MoEExpertLayout, NameFn, NameListFn,
+    OutputFn, RouterScoreKind,
+};
 pub use processor::{
     ImageProcessorConfig, ProcessorConfig, ProcessorSize, VideoProcessorConfig,
     load_processor_config_bytes,

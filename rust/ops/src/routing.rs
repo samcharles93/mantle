@@ -1,0 +1,189 @@
+//! Routed mixture-of-experts selection.
+//!
+//! One implementation of the router contract: sigmoid scores, a selection
+//! bias that changes only the ranking, the chosen experts' raw scores
+//! renormalised to sum one, then `route_scale`. The caller computes the router
+//! logits; this module turns them into the selection, so every architecture
+//! shares the same top-k order and tie-break.
+
+use crate::activations::{exact_sigmoid, sigmoid};
+
+/// Which sigmoid the router applies to its logits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouterScore {
+    /// The fast approximation the Go-derived architectures use.
+    FastSigmoid,
+    /// The exact exponential the reference comparisons use.
+    ExactSigmoid,
+}
+
+impl RouterScore {
+    #[inline]
+    pub fn apply(self, logit: f32) -> f32 {
+        match self {
+            Self::FastSigmoid => sigmoid(logit),
+            Self::ExactSigmoid => exact_sigmoid(logit),
+        }
+    }
+}
+
+/// Selects up to `top_k` experts for one token.
+///
+/// The slot order is the reference runtime's insertion sort: descending by
+/// `score + bias`, the earlier expert first on a tie. A `top_k` above eight
+/// leaves the outputs untouched, preserving the reference runtime's
+/// behaviour; callers pre-fill zero weights and skip them.
+pub fn select_routed_experts(
+    logits: &[f32],
+    bias: &[f32],
+    top_k: usize,
+    route_scale: f32,
+    score: RouterScore,
+    indices: &mut [usize],
+    weights: &mut [f32],
+) -> Result<(), String> {
+    let experts = logits.len();
+    if experts == 0
+        || bias.len() != experts
+        || top_k == 0
+        || top_k > experts
+        || indices.len() < top_k
+        || weights.len() < top_k
+    {
+        return Err(format!(
+            "ops: router shape mismatch: experts {experts}, top_k {top_k}, bias {}, \
+             indices {}, weights {}",
+            bias.len(),
+            indices.len(),
+            weights.len()
+        ));
+    }
+    if top_k > 8 {
+        return Ok(());
+    }
+    let mut best_idx = [usize::MAX; 8];
+    let mut best_score = [-f32::MAX; 8];
+    for (i, &logit) in logits.iter().enumerate() {
+        let candidate = score.apply(logit) + bias[i];
+        let mut pos = top_k;
+        for (j, &best) in best_score.iter().enumerate().take(top_k) {
+            if candidate > best {
+                pos = j;
+                break;
+            }
+        }
+        if pos == top_k {
+            continue;
+        }
+        for j in (pos + 1..top_k).rev() {
+            best_idx[j] = best_idx[j - 1];
+            best_score[j] = best_score[j - 1];
+        }
+        best_idx[pos] = i;
+        best_score[pos] = candidate;
+    }
+    indices[..top_k].copy_from_slice(&best_idx[..top_k]);
+    let mut denom = 0.0f32;
+    for &id in indices.iter().take(top_k) {
+        if id < experts {
+            denom += score.apply(logits[id]);
+        }
+    }
+    if denom == 0.0 {
+        denom = 1.0;
+    }
+    for slot in 0..top_k {
+        let id = indices[slot];
+        weights[slot] = if id < experts {
+            (score.apply(logits[id]) / denom) * route_scale
+        } else {
+            0.0
+        };
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn score(logit: f32) -> f32 {
+        exact_sigmoid(logit)
+    }
+
+    #[test]
+    fn bias_changes_selection_not_weights() {
+        // Raw scores pick expert 1 (logit 2); the bias pushes expert 0 first.
+        let mut indices = [usize::MAX; 1];
+        let mut weights = [0.0f32; 1];
+        select_routed_experts(
+            &[1.0, 2.0, 0.0],
+            &[10.0, 0.0, 0.0],
+            1,
+            8.0,
+            RouterScore::ExactSigmoid,
+            &mut indices,
+            &mut weights,
+        )
+        .expect("router");
+        assert_eq!(indices, [0], "selection must use the bias");
+        assert!(
+            (weights[0] - 8.0).abs() < 1e-6,
+            "the weight is the raw score"
+        );
+    }
+
+    #[test]
+    fn ties_prefer_the_lower_index_and_slots_sort_descending() {
+        let mut indices = [usize::MAX; 3];
+        let mut weights = [0.0f32; 3];
+        select_routed_experts(
+            &[1.0, 1.0, 2.0],
+            &[0.0, 0.0, 0.0],
+            3,
+            1.0,
+            RouterScore::ExactSigmoid,
+            &mut indices,
+            &mut weights,
+        )
+        .expect("router");
+        assert_eq!(indices, [2, 0, 1], "descending, lower index first on a tie");
+        let total: f32 = weights.iter().sum();
+        assert!((total - 1.0).abs() < 1e-6, "weights renormalise to one");
+        assert!((weights[0] - score(2.0) / (2.0 * score(1.0) + score(2.0))).abs() < 1e-6);
+    }
+
+    #[test]
+    fn top_k_above_eight_leaves_the_outputs_untouched() {
+        let mut indices = [7usize; 9];
+        let mut weights = [0.5f32; 9];
+        select_routed_experts(
+            &[0.0; 10],
+            &[0.0; 10],
+            9,
+            8.0,
+            RouterScore::FastSigmoid,
+            &mut indices,
+            &mut weights,
+        )
+        .expect("router");
+        assert_eq!(indices, [7usize; 9]);
+        assert_eq!(weights, [0.5f32; 9]);
+    }
+
+    #[test]
+    fn shape_mismatches_are_refused() {
+        let mut indices = [0usize; 1];
+        let mut weights = [0.0f32; 1];
+        let error = select_routed_experts(
+            &[0.0, 1.0],
+            &[0.0],
+            1,
+            1.0,
+            RouterScore::FastSigmoid,
+            &mut indices,
+            &mut weights,
+        );
+        assert!(error.is_err());
+    }
+}

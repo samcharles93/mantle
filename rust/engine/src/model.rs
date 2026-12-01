@@ -200,6 +200,58 @@ impl Mat {
         })
     }
 
+    /// Build a dense view over a rank-3 tensor, flattening the leading
+    /// dimensions into rows. The last dimension is the column count.
+    ///
+    /// Stacked expert tensors are `[experts, rows, cols]`; the expert loop
+    /// slices contiguous row ranges out of this view.
+    pub fn from_model_flattened(model: &ModelFile, name: &str) -> Result<Self, ModelError> {
+        let entry = model
+            .tensor(name)
+            .ok_or(ModelError::Missing("tensor by that name"))?;
+        let (rows, cols) = match entry.shape.as_slice() {
+            [a, b, c] => (
+                a.checked_mul(*b)
+                    .ok_or_else(|| ModelError::Shape(format!("{name}: row count overflow")))?,
+                *c,
+            ),
+            other => {
+                return Err(ModelError::Shape(format!(
+                    "{name}: rank {} is not a stack of matrices",
+                    other.len()
+                )));
+            }
+        };
+        let elem = element_size(entry.dtype).ok_or(ModelError::BadDtype(
+            entry.dtype,
+            "stacked matrix element size is not fixed",
+        ))?;
+        let want = rows
+            .checked_mul(cols)
+            .and_then(|n| n.checked_mul(elem))
+            .ok_or_else(|| ModelError::Shape(format!("{name}: size overflow")))?;
+        let len = usize::try_from(entry.len)
+            .map_err(|_| ModelError::Shape(format!("{name}: length too large")))?;
+        if len < want {
+            return Err(ModelError::Shape(format!(
+                "{name}: payload {len} bytes, matrix needs {want}"
+            )));
+        }
+        let start = usize::try_from(entry.offset)
+            .map_err(|_| ModelError::Shape(format!("{name}: offset too large")))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| ModelError::Shape(format!("{name}: range overflow")))?;
+        Ok(Self {
+            rows,
+            cols,
+            stride: cols,
+            dtype: entry.dtype,
+            backing: MatBacking::Mapped(Arc::clone(&model.mapping)),
+            range: start..end,
+        })
+    }
+
     /// Build a view over any rank-2 tensor payload, including quantized dtypes.
     ///
     /// [`Mat::from_model`] requires a fixed element size; this entry point is

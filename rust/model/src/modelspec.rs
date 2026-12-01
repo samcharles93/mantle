@@ -85,6 +85,10 @@ pub struct ArchNames {
     pub moe_expert_up: Option<ExpertFn>,
     pub moe_expert_gate: Option<ExpertFn>,
     pub moe_expert_down: Option<ExpertFn>,
+    /// One stacked `[experts, 2*intermediate, hidden]` gate/up tensor.
+    pub moe_experts_gate_up: Option<NameFn>,
+    /// One stacked `[experts, hidden, intermediate]` down tensor.
+    pub moe_experts_down: Option<NameFn>,
 
     pub short_conv_kernel: Option<NameFn>,
     pub short_conv_in_proj: Option<NameFn>,
@@ -110,6 +114,36 @@ pub struct ArchNames {
     pub mamba_norm: Option<NameFn>,
 }
 
+/// Where a routed block's gate and up projections live.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MoEExpertLayout {
+    /// One gate and one up weight per expert.
+    #[default]
+    Separate,
+    /// One stacked tensor, even rows gate and odd rows up.
+    Interleaved,
+}
+
+/// The routed-expert activation. The caps live on the loaded block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MoEActivationKind {
+    /// `silu(gate) * up`.
+    #[default]
+    Silu,
+    /// `softcap(gate) * sigmoid(gate) * softcap(up)`.
+    SoftcappedSwiglu,
+}
+
+/// Which sigmoid the router applies to its logits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RouterScoreKind {
+    /// The fast approximation the Go-derived architectures use.
+    #[default]
+    FastSigmoid,
+    /// The exact exponential the reference comparisons use.
+    ExactSigmoid,
+}
+
 /// One architecture (Go's `ArchSpec`).
 #[derive(Clone, Default)]
 pub struct ArchSpec {
@@ -122,6 +156,12 @@ pub struct ArchSpec {
     /// through unrotated (LFM3).
     pub zero_tail_partial_rope: bool,
     pub names: ArchNames,
+    /// Where the routed experts live, and how their gate/up rows are laid out.
+    pub moe_expert_layout: MoEExpertLayout,
+    /// The routed-expert activation.
+    pub moe_activation: MoEActivationKind,
+    /// The router's sigmoid.
+    pub moe_router_score: RouterScoreKind,
     /// The complete tensor set, when the architecture declares one. The loader
     /// refuses a container that misses a name, mis-shapes one, or carries an
     /// unlisted tensor in the architecture's own namespace.
@@ -591,6 +631,8 @@ pub fn prefix_arch_names(names: &mut ArchNames, prefix: &str) {
     names.moe_shared_up = prefixed_name(&names.moe_shared_up, prefix);
     names.moe_shared_gate = prefixed_name(&names.moe_shared_gate, prefix);
     names.moe_shared_down = prefixed_name(&names.moe_shared_down, prefix);
+    names.moe_experts_gate_up = prefixed_name(&names.moe_experts_gate_up, prefix);
+    names.moe_experts_down = prefixed_name(&names.moe_experts_down, prefix);
     names.delta_qkv_proj = prefixed_name(&names.delta_qkv_proj, prefix);
     names.delta_a_proj = prefixed_name(&names.delta_a_proj, prefix);
     names.delta_b_proj = prefixed_name(&names.delta_b_proj, prefix);
@@ -636,6 +678,9 @@ pub fn inkling2_spec() -> ArchSpec {
         rope_local_only: false,
         zero_tail_partial_rope: false,
         inventory: Some(Arc::new(crate::inkling::InklingInventory)),
+        moe_expert_layout: MoEExpertLayout::Interleaved,
+        moe_activation: MoEActivationKind::SoftcappedSwiglu,
+        moe_router_score: RouterScoreKind::ExactSigmoid,
         names: ArchNames {
             embedding: "model.llm.embed.weight".to_string(),
             output_norm: "model.llm.norm.weight".to_string(),
@@ -655,6 +700,8 @@ pub fn inkling2_spec() -> ArchSpec {
             attn_gate: n("model.llm.layers.%d.attn.gate_attn.weight"),
             moe_router: n("model.llm.layers.%d.mlp.gate.weight"),
             moe_expert_bias: n("model.llm.layers.%d.mlp.gate.bias"),
+            moe_experts_gate_up: n("model.llm.layers.%d.mlp.experts.w13_weight"),
+            moe_experts_down: n("model.llm.layers.%d.mlp.experts.w2_weight"),
             ..ArchNames::default()
         },
     }

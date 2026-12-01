@@ -105,7 +105,7 @@ fn expected_shape(
     width: TensorWidth,
 ) -> Result<Vec<u64>, String> {
     let h = as_usize(cfg.hidden_size) as u64;
-    let experts = as_usize(cfg.n_routed_experts) as u64;
+    let experts = as_usize(cfg.num_experts) as u64;
     let moe = as_usize(cfg.moe_intermediate_size) as u64;
     let conv = as_usize(cfg.conv_kernel_size) as u64;
     let d_rel = as_usize(cfg.d_rel) as u64;
@@ -243,7 +243,7 @@ impl TensorInventory for InklingInventory {
             ("rel_extent", cfg.rel_extent),
             ("sliding_window", cfg.sliding_window),
             ("conv_kernel_size", cfg.conv_kernel_size),
-            ("n_routed_experts", cfg.n_routed_experts),
+            ("num_experts", cfg.num_experts),
             ("moe_intermediate_size", cfg.moe_intermediate_size),
             (
                 "n_layers_per_attn_res_block",

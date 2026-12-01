@@ -54,11 +54,12 @@ use mantle_gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
 use mantle_kernels::quant::BLOCK;
 use mantle_kernels::quant::{QuantVec, WScales};
 use mantle_kernels::{bf16, cpu, parallel};
-use mantle_ops::activations::{fast_tanh, sigmoid, silu, softplus};
+use mantle_ops::activations::{fast_tanh, sigmoid, silu, softcapped_swiglu, softplus};
 use mantle_ops::elementwise::add;
 use mantle_ops::fastmath::{fast_exp, gelu_vec, sigmoid_vec, silu_vec};
 use mantle_ops::norm::rms_norm;
 use mantle_ops::rope::apply_rope;
+use mantle_ops::routing::select_routed_experts;
 use mcf::DType;
 use rayon::prelude::*;
 
@@ -66,7 +67,9 @@ use crate::kv::AttnCache;
 use crate::model::Mat;
 use crate::prefill::{BatchScratch, PrefillStats};
 use crate::profile::{self, Phase};
-use crate::runtime::{HiddenTaps, Instance, Layer, LoadedVec, TraceSink, Weight};
+use crate::runtime::{
+    HiddenTaps, Instance, Layer, LoadedVec, MoEActivation, MoEExperts, MoELayer, TraceSink, Weight,
+};
 
 /// Logit and residual multipliers that live on the Go graph config, not on the
 /// dense loader's `ModelConfig`.
@@ -3144,15 +3147,165 @@ fn l2_norm_in_place(x: &mut [f32]) {
     }
 }
 
-/// Go's `MoE` (`moe.go:30`): shared expert plus the top-k routed experts.
+/// Runs one routed block for a single token.
 ///
-/// The router is a sigmoid gate, top-k is a stable partial selection, and the
-/// weights are the raw gate values renormalized and scaled by `route_scale`.
-/// Scratch is allocated per call; no model in this unit's corpus enables the
-/// block, so it is not on a hot path.
+/// The caller owns the buffers: `logits` is `[experts]`, `indices` and
+/// `weights` are `[top_k]`, and `out` is `[hidden]`. The router matvec stays
+/// in the engine; [`select_routed_experts`] owns the selection.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_block(
+    block: &MoELayer,
+    hidden: usize,
+    x: &[f32],
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+    logits: &mut [f32],
+    indices: &mut [usize],
+    weights: &mut [f32],
+    out: &mut [f32],
+) -> Result<(), ForwardError> {
+    let experts = block.experts.len();
+    if experts == 0
+        || hidden == 0
+        || x.len() < hidden
+        || logits.len() < experts
+        || indices.len() < block.top_k
+        || weights.len() < block.top_k
+        || out.len() < hidden
+    {
+        return Err(shape_error(
+            "moe block",
+            "scratch shorter than the block's shape",
+        ));
+    }
+    out[..hidden].fill(0.0);
+    let mut expert_out = vec![0.0f32; hidden];
+
+    if let Some(shared) = &block.shared {
+        let intermediate = shared.intermediate.max(1);
+        let mut up = vec![0.0f32; intermediate];
+        let mut gate = vec![0.0f32; intermediate];
+        let mut act = vec![0.0f32; intermediate];
+        ffn_project(
+            &mut expert_out,
+            &shared.up,
+            &shared.gate,
+            &shared.down,
+            x,
+            &mut up,
+            &mut gate,
+            &mut act,
+            block.activation,
+            quant_q16,
+            quant_scales,
+        )?;
+        out[..hidden].copy_from_slice(&expert_out[..hidden]);
+    }
+
+    matvec(
+        &mut logits[..experts],
+        &block.router,
+        &x[..hidden],
+        quant_q16,
+        quant_scales,
+    )?;
+    select_routed_experts(
+        &logits[..experts],
+        &block.expert_bias.values,
+        block.top_k,
+        block.route_scale,
+        block.router_score,
+        indices,
+        weights,
+    )
+    .map_err(|message| shape_error("moe router", &message))?;
+
+    match &block.experts {
+        MoEExperts::Separate(expert_list) => {
+            for slot in 0..block.top_k.min(experts) {
+                let expert_id = indices[slot];
+                let weight = weights[slot];
+                if weight == 0.0 || expert_id >= experts {
+                    continue;
+                }
+                let expert = &expert_list[expert_id];
+                let intermediate = expert.up.rows().max(1);
+                let mut up = vec![0.0f32; intermediate];
+                let mut gate = vec![0.0f32; intermediate];
+                let mut act = vec![0.0f32; intermediate];
+                ffn_project(
+                    &mut expert_out,
+                    &expert.up,
+                    &expert.gate,
+                    &expert.down,
+                    x,
+                    &mut up,
+                    &mut gate,
+                    &mut act,
+                    block.activation,
+                    quant_q16,
+                    quant_scales,
+                )?;
+                for (value, expert_value) in out[..hidden].iter_mut().zip(&expert_out[..hidden]) {
+                    *value += weight * expert_value;
+                }
+            }
+        }
+        MoEExperts::Interleaved(stacked) => {
+            let intermediate = stacked.intermediate;
+            let mut gate_up_out = vec![0.0f32; 2 * intermediate];
+            let mut act = vec![0.0f32; intermediate];
+            let gate_up = stacked.gate_up.mat();
+            let down = stacked.down.mat();
+            for slot in 0..block.top_k.min(experts) {
+                let expert_id = indices[slot];
+                let weight = weights[slot];
+                if weight == 0.0 || expert_id >= experts {
+                    continue;
+                }
+                let row = expert_id * 2 * intermediate;
+                let gate_up_view = Weight::Dense {
+                    name: stacked.gate_up.name().to_string(),
+                    mat: gate_up
+                        .slice_rows(row, row + 2 * intermediate)
+                        .map_err(|err| shape_error(stacked.gate_up.name(), err.to_string()))?,
+                };
+                matvec(&mut gate_up_out, &gate_up_view, x, quant_q16, quant_scales)?;
+                for unit in 0..intermediate {
+                    act[unit] = activated(
+                        gate_up_out[2 * unit],
+                        gate_up_out[2 * unit + 1],
+                        block.activation,
+                    );
+                }
+                let row = expert_id * hidden;
+                let down_view = Weight::Dense {
+                    name: stacked.down.name().to_string(),
+                    mat: down
+                        .slice_rows(row, row + hidden)
+                        .map_err(|err| shape_error(stacked.down.name(), err.to_string()))?,
+                };
+                matvec(
+                    &mut expert_out[..hidden],
+                    &down_view,
+                    &act,
+                    quant_q16,
+                    quant_scales,
+                )?;
+                for (value, expert_value) in out[..hidden].iter_mut().zip(&expert_out[..hidden]) {
+                    *value += weight * expert_value;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Go's `MoE` (`moe.go:30`): the shared expert, when present, plus the top-k
+/// routed experts.
 fn moe(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), ForwardError> {
     let layer = &instance.layers[index];
-    let some = layer
+    let block = layer
         .moe
         .as_ref()
         .ok_or_else(|| shape_error(&format!("layer {index} moe"), "missing MoE block"))?;
@@ -3170,88 +3323,40 @@ fn moe(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), F
             "scratch shorter than hidden",
         ));
     }
-    let x = &norm[..hidden];
-    let mut accum = vec![0.0f32; hidden];
-    let mut expert_out = vec![0.0f32; hidden];
-    let mut up = vec![0.0f32; some.shared.intermediate.max(1)];
-    let mut gate = vec![0.0f32; some.shared.intermediate.max(1)];
-    let mut act = vec![0.0f32; some.shared.intermediate.max(1)];
-
-    // The shared expert is always active.
-    ffn_project(
-        &mut expert_out,
-        &some.shared.up,
-        &some.shared.gate,
-        &some.shared.down,
-        x,
-        &mut up,
-        &mut gate,
-        &mut act,
+    let experts = block.experts.len().max(1);
+    let top_k = block.top_k.max(1);
+    let mut logits = vec![0.0f32; experts];
+    let mut indices = vec![0usize; top_k];
+    let mut weights = vec![0.0f32; top_k];
+    let mut out = vec![0.0f32; hidden];
+    moe_block(
+        block,
+        hidden,
+        &norm[..hidden],
         quant_q16,
         quant_scales,
-    )?;
-    accum.copy_from_slice(&expert_out);
-
-    let experts = some.experts.len();
-    let mut raw = vec![0.0f32; experts.max(1)];
-    let mut sel = vec![0.0f32; experts.max(1)];
-    matvec(
-        &mut raw[..experts],
-        &some.router,
-        x,
-        quant_q16,
-        quant_scales,
-    )?;
-    for (i, value) in raw[..experts].iter_mut().enumerate() {
-        *value = sigmoid(*value);
-        let bias = some.expert_bias.values.get(i).copied().unwrap_or(0.0);
-        sel[i] = *value + bias;
-    }
-    let mut indices = vec![0usize; experts.max(1)];
-    let mut weights = vec![0.0f32; experts.max(1)];
-    select_top_k(
-        &sel[..experts],
-        &raw[..experts],
-        some.top_k,
-        some.route_scale,
+        &mut logits,
         &mut indices,
         &mut weights,
-    );
-
-    for slot in 0..some.top_k.min(experts) {
-        let expert_id = indices[slot];
-        let weight = weights[slot];
-        if weight == 0.0 || expert_id >= experts {
-            continue;
-        }
-        let expert = &some.experts[expert_id];
-        let intermediate = expert.up.rows();
-        if intermediate > up.len() {
-            up.resize(intermediate, 0.0);
-            gate.resize(intermediate, 0.0);
-            act.resize(intermediate, 0.0);
-        }
-        ffn_project(
-            &mut expert_out,
-            &expert.up,
-            &expert.gate,
-            &expert.down,
-            x,
-            &mut up,
-            &mut gate,
-            &mut act,
-            quant_q16,
-            quant_scales,
-        )?;
-        for (value, out) in accum.iter_mut().zip(expert_out.iter()) {
-            *value += weight * out;
-        }
-    }
-    norm2[..hidden].copy_from_slice(&accum);
+        &mut out,
+    )?;
+    norm2[..hidden].copy_from_slice(&out[..hidden]);
     Ok(())
 }
 
-/// Go's `FFNProject`: up and gate projections, `silu(gate) * up`, then down.
+/// The routed-expert activation for one gate/up pair.
+#[inline]
+fn activated(gate: f32, up: f32, activation: MoEActivation) -> f32 {
+    match activation {
+        MoEActivation::Silu => silu(gate) * up,
+        MoEActivation::SoftcappedSwiglu { gate_cap, up_cap } => {
+            softcapped_swiglu(gate, up, gate_cap, up_cap)
+        }
+    }
+}
+
+/// Go's `FFNProject`: up and gate projections, the block's activation, then
+/// down.
 #[allow(clippy::too_many_arguments)]
 fn ffn_project(
     out: &mut [f32],
@@ -3262,6 +3367,7 @@ fn ffn_project(
     up: &mut [f32],
     gate: &mut [f32],
     act: &mut [f32],
+    activation: MoEActivation,
     quant_q16: &mut [i16],
     quant_scales: &mut [f32],
 ) -> Result<(), ForwardError> {
@@ -3285,73 +3391,10 @@ fn ffn_project(
         quant_scales,
     )?;
     for i in 0..intermediate {
-        act[i] = silu(gate[i]) * up[i];
+        act[i] = activated(gate[i], up[i], activation);
     }
     matvec(out, down_w, &act[..intermediate], quant_q16, quant_scales)?;
     Ok(())
-}
-
-/// Go's `SelectTopK`/`selectTopKSmall`: a stable partial selection whose
-/// per-slot order matches Go's insertion sort.
-fn select_top_k(
-    sel: &[f32],
-    raw: &[f32],
-    k: usize,
-    route_scale: f32,
-    indices: &mut [usize],
-    weights: &mut [f32],
-) {
-    if k > sel.len() || k == 0 || k > indices.len() || k > weights.len() {
-        return;
-    }
-    if k > 8 {
-        // Go's SelectTopK only implements the small-k branch and leaves the
-        // outputs untouched above eight, so the routed experts contribute
-        // nothing. Preserved rather than fixed.
-        return;
-    }
-    let mut best_idx = [usize::MAX; 8];
-    let mut best_score = [f32::NEG_INFINITY; 8];
-    for slot in 0..k {
-        best_idx[slot] = usize::MAX;
-        best_score[slot] = -f32::MAX;
-    }
-    for (i, &score) in sel.iter().enumerate() {
-        let mut pos = k;
-        for (j, &best) in best_score.iter().enumerate().take(k) {
-            if score > best {
-                pos = j;
-                break;
-            }
-        }
-        if pos == k {
-            continue;
-        }
-        for j in (pos + 1..k).rev() {
-            best_idx[j] = best_idx[j - 1];
-            best_score[j] = best_score[j - 1];
-        }
-        best_idx[pos] = i;
-        best_score[pos] = score;
-    }
-    indices[..k].copy_from_slice(&best_idx[..k]);
-    let mut denom = 0.0f32;
-    for &id in indices.iter().take(k) {
-        if id < raw.len() {
-            denom += raw[id];
-        }
-    }
-    if denom == 0.0 {
-        denom = 1.0;
-    }
-    for slot in 0..k {
-        let id = indices[slot];
-        weights[slot] = if id < raw.len() {
-            (raw[id] / denom) * route_scale
-        } else {
-            0.0
-        };
-    }
 }
 
 fn ffn(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), ForwardError> {
@@ -4068,5 +4111,428 @@ mod tests {
         assert!(bytes_as_u16(&odd).is_none());
         let even = [0u8; 4];
         assert_eq!(bytes_as_u16(&even).map(|s| s.len()), Some(2));
+    }
+
+    fn tiny_oracle_path(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../oracle/inkling")
+            .join(name)
+    }
+
+    fn oracle_values(value: &serde_json::Value) -> Vec<f32> {
+        fn walk(value: &serde_json::Value, out: &mut Vec<f32>) {
+            match value {
+                serde_json::Value::Array(items) => {
+                    items.iter().for_each(|item| walk(item, out));
+                }
+                serde_json::Value::Number(number) => {
+                    out.push(number.as_f64().unwrap_or_else(|| panic!("{number}")) as f32);
+                }
+                other => panic!("unexpected JSON leaf {other}"),
+            }
+        }
+        let mut out = Vec::new();
+        walk(value, &mut out);
+        out
+    }
+
+    fn mechanism_output(pass: &serde_json::Value, name: &str) -> Vec<f32> {
+        let entry = pass["mechanisms"]
+            .as_array()
+            .expect("mechanisms")
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .unwrap_or_else(|| panic!("missing mechanism {name}"));
+        oracle_values(&entry["output"])
+    }
+
+    fn sorted_selection(indices: &[usize], weights: &[f32], top_k: usize) -> Vec<Vec<(u32, f32)>> {
+        indices
+            .chunks_exact(top_k)
+            .zip(weights.chunks_exact(top_k))
+            .map(|(row, row_weights)| {
+                let mut pairs: Vec<(u32, f32)> = row
+                    .iter()
+                    .zip(row_weights)
+                    .map(|(&index, &weight)| (index as u32, weight))
+                    .collect();
+                pairs.sort_by_key(|pair| pair.0);
+                pairs
+            })
+            .collect()
+    }
+
+    fn captured_selection(
+        capture: &serde_json::Value,
+        seq: usize,
+        top_k: usize,
+    ) -> Vec<Vec<(u32, f32)>> {
+        let indices = capture["indices"].as_array().expect("indices");
+        let weights = capture["weights"].as_array().expect("weights");
+        assert_eq!(indices.len(), seq);
+        assert_eq!(weights.len(), seq);
+        (0..seq)
+            .map(|token| {
+                let row = indices[token].as_array().expect("index row");
+                let row_weights = weights[token].as_array().expect("weight row");
+                assert_eq!(row.len(), top_k);
+                assert_eq!(row_weights.len(), top_k);
+                let mut pairs: Vec<(u32, f32)> = row
+                    .iter()
+                    .zip(row_weights)
+                    .map(|(index, weight)| {
+                        (
+                            index.as_u64().expect("expert index") as u32,
+                            weight.as_f64().expect("weight") as f32,
+                        )
+                    })
+                    .collect();
+                pairs.sort_by_key(|pair| pair.0);
+                pairs
+            })
+            .collect()
+    }
+
+    /// Runs the production block over a whole sequence, returning the block
+    /// outputs, the router logits and the selection.
+    fn run_moe_seq(
+        block: &MoELayer,
+        input: &[f32],
+        seq: usize,
+        experts: usize,
+        top_k: usize,
+        hidden: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<usize>, Vec<f32>) {
+        let mut quant_q16: Vec<i16> = Vec::new();
+        let mut quant_scales: Vec<f32> = Vec::new();
+        let mut logits = vec![0.0f32; experts];
+        let mut indices = vec![0usize; top_k];
+        let mut weights = vec![0.0f32; top_k];
+        let mut out = vec![0.0f32; hidden];
+        let mut seq_logits = vec![0.0f32; seq * experts];
+        let mut seq_weights = vec![0.0f32; seq * top_k];
+        let mut seq_indices = vec![0usize; seq * top_k];
+        let mut seq_out = vec![0.0f32; seq * hidden];
+        for position in 0..seq {
+            let x = &input[position * hidden..(position + 1) * hidden];
+            moe_block(
+                block,
+                hidden,
+                x,
+                &mut quant_q16,
+                &mut quant_scales,
+                &mut logits,
+                &mut indices,
+                &mut weights,
+                &mut out,
+            )
+            .expect("moe block");
+            seq_logits[position * experts..(position + 1) * experts].copy_from_slice(&logits);
+            seq_weights[position * top_k..(position + 1) * top_k].copy_from_slice(&weights);
+            seq_indices[position * top_k..(position + 1) * top_k].copy_from_slice(&indices);
+            seq_out[position * hidden..(position + 1) * hidden].copy_from_slice(&out);
+        }
+        (seq_out, seq_logits, seq_indices, seq_weights)
+    }
+
+    /// The routed block against the tiny oracle through the production loader
+    /// and forward: router matvec, shared selection, interleaved experts, then
+    /// the post-MLP convolution.
+    #[test]
+    fn moe_block_matches_the_tiny_oracle() {
+        let container = tiny_oracle_path("tiny-model/tiny.mcf");
+        assert!(
+            container.exists(),
+            "fixture missing: {}",
+            container.display()
+        );
+        let reference = tiny_oracle_path("tiny.json");
+        let raw = std::fs::read(&reference)
+            .unwrap_or_else(|error| panic!("{}: {error}", reference.display()));
+        let doc: serde_json::Value = serde_json::from_slice(&raw).expect("tiny.json");
+        let pass = &doc["passes"][0];
+        let opened = crate::loader::open_container(&container).expect("open container");
+        let cfg = &opened.config;
+        let model = &opened.model;
+        let hidden = cfg.hidden_size as usize;
+        let seq = doc["input_ids"][0].as_array().expect("input_ids").len();
+        let experts = cfg.num_experts as usize;
+        let top_k = cfg.num_experts_per_tok as usize;
+        let moe = cfg.moe_intermediate_size as usize;
+        let kernel = cfg.conv_kernel_size as usize;
+        let opts = crate::loader::LoadOptions::default();
+        const TOL: f32 = 1e-5;
+
+        for layer in [0usize, 3, 5, 11] {
+            let block = crate::loader::load_moe_layer(model, cfg, &opened.spec, layer, &opts)
+                .expect("moe block");
+            let raw_input = mechanism_output(pass, &format!("model.layers.{layer}.mlp_input"));
+            let norm_weight = model
+                .read_f32(&format!("model.llm.layers.{layer}.mlp_norm.weight"))
+                .expect("mlp norm");
+            let mut normed = vec![0.0f32; raw_input.len()];
+            for position in 0..seq {
+                let range = position * hidden..(position + 1) * hidden;
+                rms_norm(
+                    &mut normed[range.clone()],
+                    &raw_input[range],
+                    &norm_weight,
+                    cfg.rms_norm_eps as f32,
+                );
+            }
+
+            let (out, logits, indices, weights) =
+                run_moe_seq(&block, &normed, seq, experts, top_k, hidden);
+            let capture = &pass["routers"][layer];
+            let want_logits = oracle_values(&capture["logits"]);
+            let logits_diff =
+                mantle_testkit::max_abs_diff_checked(&logits, &want_logits, "router logits");
+            let want_selection = captured_selection(capture, seq, top_k);
+            let got_selection = sorted_selection(&indices, &weights, top_k);
+            let mut selection_diff = 0.0f32;
+            for (want, got) in want_selection.iter().zip(&got_selection) {
+                let want_ids: Vec<u32> = want.iter().map(|pair| pair.0).collect();
+                let got_ids: Vec<u32> = got.iter().map(|pair| pair.0).collect();
+                assert_eq!(want_ids, got_ids, "layer {layer} selected experts");
+                for ((_, want_weight), (_, got_weight)) in want.iter().zip(got) {
+                    selection_diff = selection_diff.max((want_weight - got_weight).abs());
+                }
+            }
+
+            let conv_weight = model
+                .read_f32(&format!("model.llm.layers.{layer}.mlp_sconv.weight"))
+                .expect("post-MLP convolution");
+            let mut conv = vec![0.0f32; seq * hidden];
+            mantle_ops::conv::short_conv_static(&mut conv, &out, &conv_weight, seq, hidden, kernel)
+                .expect("post-MLP convolution");
+            let expected =
+                mechanism_output(pass, &format!("model.layers.{layer}.post_mlp_convolution"));
+            let conv_diff =
+                mantle_testkit::max_abs_diff_checked(&conv, &expected, "post-MLP convolution");
+
+            let (raw_out, ..) = run_moe_seq(&block, &raw_input, seq, experts, top_k, hidden);
+            let mut raw_conv = vec![0.0f32; seq * hidden];
+            mantle_ops::conv::short_conv_static(
+                &mut raw_conv,
+                &raw_out,
+                &conv_weight,
+                seq,
+                hidden,
+                kernel,
+            )
+            .expect("post-MLP convolution");
+            let raw_error =
+                mantle_testkit::max_abs_diff_checked(&raw_conv, &expected, "raw MLP input");
+
+            let w13 = model
+                .read_f32(&format!("model.llm.layers.{layer}.mlp.experts.w13_weight"))
+                .expect("expert gate/up");
+            let mut halves = vec![0.0f32; w13.len()];
+            for expert in 0..experts {
+                for unit in 0..moe {
+                    let gate_src = (expert * 2 * moe + 2 * unit) * hidden;
+                    let up_src = gate_src + hidden;
+                    let gate_dst = (expert * 2 * moe + unit) * hidden;
+                    let up_dst = gate_dst + moe * hidden;
+                    halves[gate_dst..gate_dst + hidden]
+                        .copy_from_slice(&w13[gate_src..gate_src + hidden]);
+                    halves[up_dst..up_dst + hidden].copy_from_slice(&w13[up_src..up_src + hidden]);
+                }
+            }
+            let bytes: Vec<u8> = halves
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            let mat = crate::model::Mat::from_owned(experts * 2 * moe, hidden, DType::F32, bytes)
+                .expect("halves matrix");
+            let MoEExperts::Interleaved(stacked) = &block.experts else {
+                panic!("the tiny experts are interleaved");
+            };
+            let halves_block = MoELayer {
+                router: block.router.clone(),
+                expert_bias: block.expert_bias.clone(),
+                shared: None,
+                experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
+                    gate_up: Weight::Dense {
+                        name: "halves".to_string(),
+                        mat,
+                    },
+                    down: stacked.down.clone(),
+                    experts,
+                    intermediate: moe,
+                })),
+                activation: block.activation,
+                router_score: block.router_score,
+                top_k: block.top_k,
+                route_scale: block.route_scale,
+            };
+            let (halves_out, ..) = run_moe_seq(&halves_block, &normed, seq, experts, top_k, hidden);
+            let mut halves_conv = vec![0.0f32; seq * hidden];
+            mantle_ops::conv::short_conv_static(
+                &mut halves_conv,
+                &halves_out,
+                &conv_weight,
+                seq,
+                hidden,
+                kernel,
+            )
+            .expect("post-MLP convolution");
+            let layout_error =
+                mantle_testkit::max_abs_diff_checked(&halves_conv, &expected, "halves layout");
+
+            // The fast Go sigmoid against the exact one the block uses: the
+            // oracle is torch, whose sigmoid is exact. This measures what the
+            // choice costs on the fixture's logits.
+            let mut fast_block = block.clone();
+            fast_block.router_score = mantle_ops::routing::RouterScore::FastSigmoid;
+            let (_, _, fast_indices, fast_weights) =
+                run_moe_seq(&fast_block, &normed, seq, experts, top_k, hidden);
+            let fast_selection = sorted_selection(&fast_indices, &fast_weights, top_k);
+            let mut fast_diff = 0.0f32;
+            for (exact, fast) in got_selection.iter().zip(&fast_selection) {
+                for ((exact_id, exact_weight), (fast_id, fast_weight)) in exact.iter().zip(fast) {
+                    if exact_id == fast_id {
+                        fast_diff = fast_diff.max((exact_weight - fast_weight).abs());
+                    }
+                }
+            }
+
+            println!(
+                "moe block layer {layer}: router logits {logits_diff:.3e}, selection \
+                 {selection_diff:.3e}, post-MLP conv {conv_diff:.3e}, raw input \
+                 {raw_error:.3e}, halves layout {layout_error:.3e}, fast sigmoid {fast_diff:.3e}"
+            );
+            assert!(
+                logits_diff < TOL,
+                "layer {layer} router logits {logits_diff:.3e}"
+            );
+            assert!(
+                selection_diff < TOL,
+                "layer {layer} routing weights {selection_diff:.3e}"
+            );
+            assert!(conv_diff < TOL, "layer {layer} MoE {conv_diff:.3e}");
+            assert!(
+                TOL < raw_error,
+                "layer {layer} raw-input error {raw_error:.3e} is not above the tolerance"
+            );
+            assert!(
+                TOL < layout_error,
+                "layer {layer} halves-layout error {layout_error:.3e} is not above the tolerance"
+            );
+        }
+    }
+
+    fn synthetic_f32(rows: usize, cols: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(rows * cols * 4);
+        for index in 0..rows * cols {
+            let value = ((index as f32) * 0.001).sin() * 0.05;
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out
+    }
+
+    /// Times the routed block at a published-model scale: 32 experts, top 8,
+    /// hidden 512, expert width 256. Run with
+    /// `cargo test -p mantle-engine --lib bench_moe_block -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing benchmark"]
+    fn bench_moe_block() {
+        let hidden = 512usize;
+        let moe = 256usize;
+        let experts = 32usize;
+        let top_k = 8usize;
+        let router = Weight::Dense {
+            name: "router".to_string(),
+            mat: crate::model::Mat::from_owned(
+                experts,
+                hidden,
+                DType::F32,
+                synthetic_f32(experts, hidden),
+            )
+            .expect("router"),
+        };
+        let gate_up = Weight::Dense {
+            name: "gate_up".to_string(),
+            mat: crate::model::Mat::from_owned(
+                experts * 2 * moe,
+                hidden,
+                DType::F32,
+                synthetic_f32(experts * 2 * moe, hidden),
+            )
+            .expect("gate_up"),
+        };
+        let down = Weight::Dense {
+            name: "down".to_string(),
+            mat: crate::model::Mat::from_owned(
+                experts * hidden,
+                moe,
+                DType::F32,
+                synthetic_f32(experts * hidden, moe),
+            )
+            .expect("down"),
+        };
+        let block = MoELayer {
+            router,
+            expert_bias: LoadedVec {
+                name: "bias".to_string(),
+                dtype: DType::F32,
+                values: vec![0.0f32; experts],
+            },
+            shared: None,
+            experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
+                gate_up,
+                down,
+                experts,
+                intermediate: moe,
+            })),
+            activation: MoEActivation::Silu,
+            router_score: mantle_ops::routing::RouterScore::FastSigmoid,
+            top_k,
+            route_scale: 8.0,
+        };
+        let x = vec![0.01f32; hidden];
+        let mut quant_q16: Vec<i16> = Vec::new();
+        let mut quant_scales: Vec<f32> = Vec::new();
+        let mut logits = vec![0.0f32; experts];
+        let mut indices = vec![0usize; top_k];
+        let mut weights = vec![0.0f32; top_k];
+        let mut out = vec![0.0f32; hidden];
+        for _ in 0..20 {
+            moe_block(
+                &block,
+                hidden,
+                &x,
+                &mut quant_q16,
+                &mut quant_scales,
+                &mut logits,
+                &mut indices,
+                &mut weights,
+                &mut out,
+            )
+            .expect("moe block");
+        }
+        let iters = 200usize;
+        let start = std::time::Instant::now();
+        for _ in 0..iters {
+            moe_block(
+                &block,
+                hidden,
+                std::hint::black_box(&x),
+                &mut quant_q16,
+                &mut quant_scales,
+                &mut logits,
+                &mut indices,
+                &mut weights,
+                &mut out,
+            )
+            .expect("moe block");
+            std::hint::black_box(&out);
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "moe block: {:.1} us/token ({experts} experts, top {top_k}, hidden {hidden}, \
+             width {moe})",
+            elapsed.as_secs_f64() * 1e6 / iters as f64
+        );
     }
 }

@@ -274,16 +274,29 @@ Recorded from the first review pass so the next stage does not relitigate them:
   off the post-MLP capture.
 - The router selection bias (`mlp.gate.bias`) is all zeros in the tiny
   checkpoint, so the fixture cannot show that the bias selects without
-  weighting the expert output. `topk_router` is unit-tested with a nonzero
-  bias; the gate compares the selected experts and weights. The reference's
-  `topk(sorted=False)` order is unspecified, so the gate sorts both selections
-  by expert.
+  weighting the expert output. `ops::routing::select_routed_experts` is
+  unit-tested with a nonzero bias; the production gate compares the selected
+  experts and weights. The reference's `topk(sorted=False)` order is
+  unspecified, so the gate sorts both selections by expert.
 - The MoE activation is `4*tanh(g/4) * sigmoid(g) * 25*tanh(u/25)` with the
   sigmoid on the raw gate, not SiLU. The post-MLP convolution capture pins it
   end to end; `softcapped_swiglu` also has a crafted unit test showing the
   difference from SiLU. The reference accumulates experts per expert across
-  tokens; `routed_experts` accumulates per token across experts, within the
-  same f32 tolerance.
+  tokens; the production block accumulates per token across experts, within
+  the same f32 tolerance.
+- The router sigmoid is an explicit block field. The fast Go approximation
+  moves the fixture's routing weights by 1.2e-6 to 2.9e-6, inside the 1e-5
+  gate but above the 4.8e-7 the exact sigmoid reaches, and the exact form is
+  not slower (`ops/benches/routing.rs`: 1.77 against 2.45 us/token at 128
+  experts and top 8). Inkling declares `ExactSigmoid`; the existing
+  architectures keep `FastSigmoid` so their outputs do not change.
+- The shared MoE block carries three facts explicitly: the shared expert is
+  optional, expert storage is per-expert weights or one stacked interleaved
+  tensor, and the activation is `Silu` or the softcapped SwiGLU with its caps.
+  The loader sets all three from the spec and config; the runtime never infers
+  them from the container. Selection is `ops::routing::select_routed_experts`
+  and the router matvec stays in the engine; `k > 8` still leaves the outputs
+  untouched, preserving the reference runtime's behaviour.
 - The block states the model appends are the **inputs** of the boundary layers
   (0, 3, 6 and 9 at a block size of 3), not their outputs: the loop appends
   `hidden_states` before reassigning it to the layer's output. The final input
@@ -298,10 +311,13 @@ Recorded from the first review pass so the next stage does not relitigate them:
   ones. Inkling is an architecture on the shared path (ADR-016); when a
   mechanism cannot be expressed, extend `Layer`, `Instance` or `MoELayer` and
   say what is missing.
-- Model-specific code labelled generic: `ops::moe` hard-codes the interleaved
-  `w13` layout and the softcapped SwiGLU and takes dense f32 slices of every
-  expert, so it cannot run the published NVFP4/MXFP8 weights. It is Inkling's
-  block, not a generic op; the production MoE block is the gate target.
+- Model-specific code labelled generic: `ops::moe` hard-coded the interleaved
+  `w13` layout and the softcapped SwiGLU and took dense f32 slices of every
+  expert. It is deleted; the router's pure selection is the generic
+  `ops::routing` function and the block maths lives in `MoELayer` and
+  `forward::moe_block`. The production gate is
+  `forward::tests::moe_block_matches_the_tiny_oracle`, through the shared
+  loader and the forward.
 - A gate that measures a copy proves the copy. The production path is
   `loader.rs`, `Instance`/`Layer` and the forward; a reference implementation
   lives in `engine/tests/common` only where the production code cannot be
@@ -436,17 +452,25 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
   - dynamic short convolutions, layers 5 and 11 (full k and v): 3.0e-8 to
     6.0e-8. The raw attention input is 9.9e-2 to 1.3e-1, the swapped query
     2.8e-2 to 5.0e-2, and the dropped norm weight 1.7e-2 to 2.2e-2 off.
-  - softcapped MoE, layers 0, 3, 5 and 11: router logits 7.5e-8 to 1.8e-7,
-    selection weights 4.8e-7 to 9.5e-7, and the post-MLP convolution 2.8e-9 to
-    4.2e-9. The raw MLP input is 4.2e-3 to 8.4e-3 off; the contiguous-halves
-    reading of `w13` is 1.2e-2 to 1.6e-2 off.
+  - softcapped MoE through the production block and loader
+    (`forward::tests::moe_block_matches_the_tiny_oracle`), layers 0, 3, 5 and
+    11: router logits 6.0e-8 to 1.2e-7, selection weights 4.8e-7, and the
+    post-MLP convolution 3.3e-9 to 4.2e-9. The raw MLP input is 4.2e-3 to
+    8.4e-3 off; the contiguous-halves reading of `w13` is 1.2e-2 to 1.5e-2
+    off; the fast sigmoid move the routing weights by 1.2e-6 to 2.9e-6. These
+    replace the earlier numbers, which measured a reference copy in `ops::moe`.
   - final input attention, output norm, head and logit softcap: the block
     residual is 2.4e-7 and the logits 1.5e-7 at a 1e-6 tolerance. Using the
     boundary layers' outputs instead of their inputs is 0.50 off, the partial
     state alone is 0.60, a dropped final norm weight 5.7e-2, and a dropped
     softcap 4.8e-5.
-- Next, in order: generalise the shared MoE block and move the router and
-  experts onto it, consolidate the softcap copies, then send the `Layer` and
+- Benchmarks for the shared routed block: `ops/benches/routing.rs` measures
+  the router selection at 128 experts and top 8 (1.77 us/token exact, 2.45 us
+  fast on this laptop); `forward::tests::bench_moe_block` measures the whole
+  block at 32 experts, top 8, hidden 512, width 256 (4.57 ms/token in release,
+  dense f32). Run the latter with `cargo test --release -p mantle-engine
+  --lib bench_moe_block -- --ignored --nocapture`.
+- Next, in order: consolidate the softcap copies, then send the `Layer` and
   `Instance` field list for review, extend them, write the forward driver and
   run the pass-1 layer diff. The post-attention and post-MLP convolutions share
   the gated static primitive and wait for inputs the layer diff will supply.

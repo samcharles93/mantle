@@ -499,8 +499,6 @@ pub struct HFConfig {
     #[serde(default, deserialize_with = "null_or")]
     pub n_layers_per_attn_res_block: i64,
     #[serde(default, deserialize_with = "null_or")]
-    pub n_routed_experts: i64,
-    #[serde(default, deserialize_with = "null_or")]
     pub conv_kernel_size: i64,
     #[serde(default, deserialize_with = "null_or")]
     pub loop_layer_index_start: i64,
@@ -703,6 +701,7 @@ fn normalize_inkling_config(root: &mut Value) {
         json_alias(object, "sconv_kernel_size", "conv_kernel_size");
         json_alias(object, "intermediate_size", "moe_intermediate_size");
         json_alias(object, "sliding_window_size", "sliding_window");
+        json_alias(object, "n_routed_experts", "num_experts");
         json_alias(object, "hidden_act", "hidden_activation");
         fold_loop_config(object);
     }
@@ -882,7 +881,6 @@ fn merge_text_config_missing(cfg: &mut HFConfig, root: &Value) -> Result<(), Mod
     fill_int!(log_scaling_n_floor);
     fill_positive_float!(log_scaling_alpha);
     fill_int!(n_layers_per_attn_res_block);
-    fill_int!(n_routed_experts);
     fill_int!(conv_kernel_size);
     fill_int!(loop_layer_index_start);
     fill_int!(loop_layer_index_end);
