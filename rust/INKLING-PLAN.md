@@ -479,6 +479,17 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
   layer 0's attention norm weight moves the logits by 0.27, well above the
   1e-5 gate. `tiny.json` still has no greedy token sequence, so the equality is
   the last-token argmax, not a generated run.
+- The cached attention step is `ops::cached_attention`: one query against a
+  key/value cache, a mask mode (causal or causal windowed), an optional
+  per-head sink logit and an optional per-distance bias table. The audio and
+  vision towers will add their mask modes when they move onto it.
+- The driver's execution plan holds state only. Every per-token buffer (q/k/v
+  and their norms, scores, the attention output, the block stack and its
+  outputs, the MoE scratch and the quantisation scratch) is sized at
+  construction. Tiny token time is 57.7 us/token against 69.7 before the
+  plan-owned buffers and the shared op.
+- Inkling accepts only an f32 attention cache; `Runner::load` refuses any
+  other `--cache-type` with an error naming the architecture and the type.
 - The block-state stack is per position: each token's layer inputs build a
   fresh stack, and only the attention caches and the four convolution states
   per (layer, visit) persist. A driver that carries the stack across tokens
