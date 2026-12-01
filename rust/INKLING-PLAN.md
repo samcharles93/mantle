@@ -170,6 +170,13 @@ Recorded from the first review pass so the next stage does not relitigate them:
   weight multiply; `rms_norm` has a unit test with a non-uniform weight, and
   the gate path passes the loaded weight, which is the only coverage this
   blind spot can get here.
+- Remedy for that class: the checkpoint's initialisation makes learned values
+  inert (norm weights and clip scales ones, block-residual queries zero), so no
+  gate can see the routing they control. One deliberate perturbation pass in
+  `gen_tiny.py` (nonzero queries, non-uniform norm weights and clip scales),
+  one regeneration and one re-measurement of every gate removes the whole
+  class. Until that happens, a layer diff on this fixture cannot see a swapped
+  query or a dropped norm weight, and only the published checkpoint can.
 - Every learned block-residual query is zero in the tiny checkpoint (the
   reference initialiser calls `init.zeros_`), so all three full-layer attention
   inputs are the same tensor and the q/k/v query split is invisible. The
