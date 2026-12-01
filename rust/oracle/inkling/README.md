@@ -2,8 +2,8 @@
 
 `tiny.json` is the reference forward for a random tiny `Inkling2LoopTextConfig`
 (12 layers, hidden 64, 4 experts, loop layers 3..8, attention-residual block
-size 3), produced by `gen_tiny.py` with transformers main in float32 on CPU.
-It is the gate for the Inkling single-pass and loop work in
+size 3) on a 24-token prompt, produced by `gen_tiny.py` with transformers main
+in float32 on CPU. It is the gate for the Inkling single-pass and loop work in
 [INKLING-PLAN.md](../../INKLING-PLAN.md) (A1, A2): `passes = 1` is the plain
 12-layer model with no messages, `passes = 2` and `3` add the loop.
 
@@ -33,7 +33,8 @@ Contents, per pass in `passes[]`:
 - `logits`: full-sequence logits (vocab 64).
 
 Expected counts: 12 steps at 1 pass, 18 at 2, 24 at 3; 0, 24 and 48 gate calls;
-156, 240 and 324 mechanism outputs.
+156, 240 and 324 mechanism outputs. These are hook calls, so they do not depend
+on the prompt length; only the captured tensors grow.
 
 ## Reconstructing the input for a mechanism gate
 
@@ -57,11 +58,19 @@ position` over absolute positions. The reference gathers with
 the extent, where the extent is `sliding_window_size` on sliding layers and
 `rel_extent` on full ones (`modeling_inkling2.py:197-228`).
 
-Coverage limit: this prompt is 7 tokens, so the largest distance is 6, below
-both extents (8 on sliding layers, 16 on full). Neither the clamp nor the
-extent mask is exercised by any pass in this file. A bias gate written against
-it cannot tell a correct mask from a missing one; extend `input_ids` past 16
-tokens before relying on that gate. Everything else here is unaffected.
+Distance coverage: the 24-token prompt reaches distances up to 23, so both
+extents are exercised. Sliding layers (extent 8) mask the negative half and
+every distance at or above 8; full layers (extent 16) mask the negative half
+and distances 16..23. The sliding window also starts dropping keys at position
+8, and the log scale leaves the identity from position 8 (position 7 has
+`(7 + 1) / 8 == 1`). The bias captures zero exactly the masked distances and
+nothing else, so a bias gate sees the mask and the clamp.
+
+Remaining blind spots are the learned parameters, not the prompt shape: every
+norm weight and clip scale in the tiny checkpoint is all ones, and no captured
+vector reaches either clip threshold (q peaks at 1.10 against 22.627, k at
+0.42, rel at 0.73 against 8). The Rust unit tests cover the dropped-weight
+multiply and both clamp branches with crafted vectors; the fixture gates cannot.
 
 ## The tiny checkpoint
 
@@ -87,5 +96,16 @@ python3 -m venv /work/scratch/inkling-venv
 /work/scratch/inkling-venv/bin/python gen_tiny.py
 ```
 
-The run is deterministic (one seed, float32, eager attention), so a
-regenerated file differs only if the reference implementation changed.
+The run is deterministic (one seed, float32, eager attention), so the same
+script reproduces the file bit for bit, and the checkpoint is independent of
+the prompt. Changing `input_ids` does not preserve the old prefix bit for bit:
+torch selects and blocks its kernels by tensor shape, so a longer sequence
+rounds differently. Extending the prompt from 7 to 24 tokens moved step
+inputs and outputs by at most 5.3e-8, router outputs by 4.8e-7, gates by
+6.0e-7, logits by 2.1e-7 and mechanism captures by 1.55e-6, with the safetensors
+byte-identical. Re-measure every gate after a prompt change instead of reusing
+the old numbers.
+
+`gen_tiny.py` writes a 24-token prompt because both relative extents (8 and
+16), the log-scale floor (8) and the sliding window only become visible past
+position 7.

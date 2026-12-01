@@ -110,6 +110,11 @@ pub fn tiny_reference() -> Value {
     serde_json::from_slice(&raw).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
+/// Number of prompt tokens in the tiny reference.
+pub fn seq_len(doc: &Value) -> usize {
+    doc["input_ids"][0].as_array().expect("input_ids row").len()
+}
+
 /// `passes[index]` of the tiny reference.
 pub fn tiny_pass(doc: &Value, index: usize) -> &Value {
     let passes = doc["passes"].as_array().expect("passes array");

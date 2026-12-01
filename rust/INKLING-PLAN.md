@@ -142,30 +142,47 @@ Recorded from the first review pass so the next stage does not relitigate them:
   reference drops `num_pre_loop_blocks + 1` block states between passes; the
   `+1` assumes exactly one block state was appended during the first pass.
 - The tiny config has `d_rel = 4`, `conv_kernel_size = 4`, `rel_extent = 16`
-  and `sliding_window_size = 8`, so rules that mix d_rel, conv kernel, rel
-  extent or window width are degenerate there: `kv_heads * d_rel` and
-  `kv_heads * conv` both give 8. A green tiny run proves nothing about those
-  four numbers; only the published checkpoint discriminates them, which is why
-  its gate must actually execute.
-- The three L2 clips are largely inert on the tiny fixture. Every learned
+  and `sliding_window_size = 8`. The 24-token prompt reaches distances up to
+  23, so the relative-bias gate now discriminates the two extents (8 and 16).
+  Two coincidences remain: `kv_heads * d_rel` and `kv_heads * conv` both give
+  8, so a rule that mixes the rel width with the conv width is degenerate;
+  and the sliding window's key drop lives inside the attention op, which is
+  not captured, so only the layer diff can see it.
+- The three L2 clips are inert on the tiny fixture. Every learned
   `q_l2_clip.scale` and `rel_l2_clip.scale` is all ones (the reference
   initialiser and the captured state agree), and every per-head norm sits far
-  below its threshold: q peaks at 1.03 against 22.627, k at 0.33, rel at 0.58
-  against 8.0. So a clip gate here proves the projection, the per-head
-  rescaling and the `min(.., 1)` branch, but it cannot distinguish a correct
-  clip from one with the scale multiply removed or the clip skipped entirely.
-  The published checkpoint, and a fixture with pre-threshold norms, are the
-  only places those two mistakes show.
-- The log scale is exactly the identity on the tiny fixture: the prompt is 7
-  tokens and `log_scaling_n_floor` is 8, so `max((position + 1) / 8, 1)` is 1
-  at every position and the captured `log_scale` output equals the `l2_clip`
-  output bit for bit. A gate that omitted the log scale would pass. Only a
-  prompt reaching position 8 exercises it.
+  below its threshold on the 24-token prompt too: q peaks at 1.10 against
+  22.627, k at 0.42, rel at 0.73 against 8.0. So a clip gate here proves the
+  projection, the per-head rescaling and the `min(.., 1)` branch, but it
+  cannot distinguish a correct clip from one with the scale multiply removed
+  or the clip skipped entirely. The clamp branches are covered by unit tests
+  with crafted vectors; the fixture cannot exercise them.
+- The log scale is the identity while `(position + 1) <= log_scaling_n_floor`,
+  positions 0..7 at the fixture's floor of 8, and strictly positive above it.
+  The 24-token prompt spans both regimes: the captured `l2_clip` and
+  `log_scale` stages agree exactly through position 7 and differ above (up to
+  5.0e-2 on q and 3.8e-2 on the relative states). The full-layer gates assert
+  that boundary as well as their own output.
 - Every RMSNorm weight in the tiny checkpoint is all ones (`attn_norm`, the
   three full-layer input norms, `mlp_norm`, `embed_norm`, `norm`). A gate that
   applies the norm but ignores its learned weight passes on this fixture. The
   captured norm outputs pin the epsilon and the mean-square form, not the
-  weight multiply.
+  weight multiply; `rms_norm` has a unit test with a non-uniform weight, and
+  the gate path passes the loaded weight, which is the only coverage this
+  blind spot can get here.
+- Changing `input_ids` does not preserve the old prefix bit for bit. Torch
+  selects and blocks kernels by tensor shape, so a longer sequence rounds
+  differently: extending the prompt from 7 to 24 tokens moved step inputs and
+  outputs by at most 5.3e-8, routers by 4.8e-7, gates by 6.0e-7, logits by
+  2.1e-7 and mechanism captures by 1.55e-6, while the safetensors and the
+  packed container stayed byte-identical. Re-measure every gate after a prompt
+  change; the old numbers do not carry over.
+- The relative-bias capture zeroes exactly the masked distances and nothing
+  else: on sliding layers 1648 of 2304 slots (negative distance and distance
+  at or above 8), on full layers 1248 (at or above 16). A bias gate must
+  compare the whole tensor and, separately, show that a clamp-and-gather
+  without the mask moves the output above its tolerance; the mask is doing
+  real work on 54 to 72 percent of the tensor.
 - `passes = 1` being the plain model is an assumption, not a verified fact: the
   one-pass fixture runs the loop layer classes with the message path disabled.
   It is still the right first gate, but do not state equality as measured.
@@ -261,34 +278,28 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
   `tiny_pass`, `mechanism`/`mechanism_query` lookup, `step_input` and
   `attention_input` (which encodes the layer 0 rule). A gate must use them
   rather than re-deriving the JSON layout.
-- Gated against the pass-1 captures: the sink projection on layer 0
-  (`max|diff|` 1.2e-7 at 1e-5), which fixed the input question: the sink reads
-  the normed attention input. The gate takes `rms_norm_eps` from the loaded
-  config and asserts the raw-input error (4.96e-4) exceeds its tolerance.
-- Gated: the value norm on layers 0, 3, 5 and 11 (`max|diff|` 2.38e-7 at
-  1e-6), starting from the captured value-convolution output; the L2-form
-  error is 1.8 to 2.1 and the wrong-source error 3.3 to 4.8.
-- Gated: the sliding query clip on layers 0 and 3 (`max|diff|` 8.9e-8 and
-  1.2e-7 at 1e-5). The raw-input error is 6.9e-4 on layer 0 and 0.168 on
-  layer 3; normalising `steps[3].input` instead of the captured
-  `attention_input` is 0.368 off.
-- Gated: the full-layer query clip and log scale on layers 5 and 11 (`max|diff|`
-  1.2e-7 and 8.9e-8 at 1e-5), with the clip and log-scale stages compared
-  separately against their captures; the raw-input error is 0.27. The log
-  scale is the identity on this fixture.
-- Gated: the key clip on layers 0, 3, 5 and 11 (exact, since no head reaches
-  the threshold, at 1e-6); feeding the value convolution output instead is
-  0.18 to 0.33 off.
-- Gated: the relative-state clip on layers 0 and 3 (sliding, 6.0e-8) and
-  5 and 11 (full, with the log scale, 1.2e-7 and 1.5e-7) at 1e-5; the
-  raw-input error is 5.4e-4 on layer 0 and 0.11 to 0.25 elsewhere.
+- Gated against the 24-token pass-1 captures, all at a 1e-5 tolerance unless
+  noted:
+  - sink, layer 0: 1.2e-7; raw input 4.96e-4.
+  - value norm, layers 0, 3, 5, 11: 3.6e-7 to 4.8e-7; the L2 sum form is 2.0
+    to 2.3 off and the wrong convolution source 4.1 to 5.2.
+  - key clip, layers 0, 3, 5, 11: exact, since no head reaches 22.627; the
+    wrong convolution source is 0.28 to 0.41.
+  - sliding query clip, layers 0 and 3: 8.9e-8 and 1.2e-7; raw input 7.9e-4
+    and 0.168; normalising `steps[3].input` instead of the captured
+    `attention_input` is 0.426 off.
+  - full-layer query clip and log scale, layers 5 and 11: 1.2e-7 and 1.8e-7,
+    with both stages compared separately; raw input 0.28 and 0.36. The
+    captures show the log scale leaving the identity above position 7.
+  - relative-state clip, layers 0 and 3 (sliding): 7.5e-8 and 8.9e-8; layers
+    5 and 11 (full, with the log scale): 1.0e-7 and 1.2e-7; raw input 5.4e-4
+    to 0.25.
 - Next, in order: relative bias; then the four convolution states, the
   softcapped MoE, the final input attention, the head trim, and the pass-1
   layer diff.
 - Not started and needed before the layer diff: the wiring decision (extend
   `Layer`/`Instance`, whose `ffn_up`/`ffn_gate`/`ffn_down` and `attn_norm` are
-  mandatory and have no Inkling tensor, or a separate Inkling model), and the
-  typed weight view over the container.
+  mandatory and have no Inkling tensor, or a separate Inkling model).
 
 ## Open decisions
 

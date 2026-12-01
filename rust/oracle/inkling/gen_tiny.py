@@ -175,7 +175,10 @@ def main() -> None:
     model = Inkling2LoopForCausalLM(base).to(torch.float32).eval()
     state = model.state_dict()
 
-    input_ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7]], dtype=torch.long)
+    # 24 tokens: past both relative extents (8 sliding, 16 full), past the
+    # log-scale floor (8) and far enough past the sliding window for the window
+    # to drop keys from position 8.
+    input_ids = torch.tensor([list(range(1, 25))], dtype=torch.long)
     result = {
         "config": {
             "hidden_size": base.hidden_size,

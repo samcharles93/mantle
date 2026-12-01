@@ -18,8 +18,9 @@ use serde_json::Value;
 const PROJECTION_TOL: f32 = 1e-5;
 
 /// Largest accepted deviation for gates that apply an elementwise norm or clip
-/// to a captured tensor.
-const ELEMENTWISE_TOL: f32 = 1e-6;
+/// to a captured tensor. The 24-token value norm measures 4.8e-7, a few ulps;
+/// the smallest wrong-source error any such gate asserts against is 0.18.
+const ELEMENTWISE_TOL: f32 = 1e-5;
 
 fn weights() -> InklingWeights {
     InklingWeights::open(common::tiny_container()).expect("load tiny container")
@@ -78,7 +79,7 @@ fn layer0_sink_matches_the_reference() {
     assert_eq!(sink_cols, hidden);
 
     let seq = input.len() / hidden;
-    assert_eq!(seq, 7);
+    assert_eq!(seq, common::seq_len(&doc));
     assert_eq!(expected.len(), seq * sink_rows);
 
     let eps = weights.config.rms_norm_eps as f32;
@@ -119,6 +120,7 @@ fn value_norm_matches_the_reference() {
     let weights = weights();
     let doc = common::tiny_reference();
     let pass = common::tiny_pass(&doc, 0);
+    let seq = common::seq_len(&doc);
     let eps = weights.config.rms_norm_eps as f32;
     for layer in [0usize, 3, 5, 11] {
         let kv_heads = weights.config.kv_heads_for(layer);
@@ -133,7 +135,7 @@ fn value_norm_matches_the_reference() {
             pass,
             &format!("model.layers.{layer}.self_attn.k_proj.sconv"),
         );
-        assert_eq!(conv.len(), 7 * kv_heads * head_dim);
+        assert_eq!(conv.len(), seq * kv_heads * head_dim);
         assert_eq!(conv.len(), expected.len());
         assert_eq!(conv.len(), other.len());
 
@@ -205,6 +207,32 @@ fn q_clip(
     out
 }
 
+/// Splits the difference between a pre-log-scale stage and a scaled stage into
+/// the rows where the log factor is 1 (`position + 1 <= floor`) and the rows
+/// above it.
+fn stage_split(
+    unscaled: &[f32],
+    scaled: &[f32],
+    seq: usize,
+    width: usize,
+    floor: usize,
+) -> (f32, f32) {
+    assert_eq!(unscaled.len(), seq * width);
+    assert_eq!(scaled.len(), seq * width);
+    let mut identity = 0.0f32;
+    let mut above = 0.0f32;
+    for position in 0..seq {
+        let range = position * width..(position + 1) * width;
+        let diff = max_abs_diff_checked(&unscaled[range.clone()], &scaled[range], "log stage");
+        if position < floor {
+            identity = identity.max(diff);
+        } else {
+            above = above.max(diff);
+        }
+    }
+    (identity, above)
+}
+
 /// The scaled L2 clip on sliding layers' query projection.
 ///
 /// The input is the normed attention input, `rms(attention_input) * attn_norm`.
@@ -217,13 +245,13 @@ fn sliding_q_clip_matches_the_reference() {
     let doc = common::tiny_reference();
     let pass = common::tiny_pass(&doc, 0);
     let threshold = weights.config.qk_l2_clip_threshold as f32;
+    let seq = common::seq_len(&doc);
     for layer in [0usize, 3] {
         assert!(
             !weights.config.is_full(layer),
             "layer {layer} is not sliding"
         );
         let head_dim = weights.config.head_dim_for(layer);
-        let seq = 7;
         let x = normed_attention_input(&weights, pass, layer);
         let raw = common::attention_input(pass, layer);
         let wq = weights
@@ -274,11 +302,10 @@ fn sliding_q_clip_matches_the_reference() {
 /// The log-scaled query clip on full layers: scaled clip then per-position
 /// log scale.
 ///
-/// The log scale is the identity on this fixture (7 positions against a floor
-/// of 8), so the two captured stages hold identical values and this gate
-/// cannot discriminate a missing log scale. It still pins the projection, the
-/// clip's scaled form on a full layer, and the stage order: the log scale
-/// multiplies the clipped states, not the raw projection.
+/// The log scale is the identity while `(position + 1) <= floor` and strictly
+/// positive above it. The fixture has 24 positions against a floor of 8, so
+/// the gate asserts that boundary against the two captured stages, then
+/// compares its own clip and log-scale outputs to each stage separately.
 #[test]
 fn full_q_clip_and_log_scale_match_the_reference() {
     let weights = weights();
@@ -287,7 +314,8 @@ fn full_q_clip_and_log_scale_match_the_reference() {
     let threshold = weights.config.qk_l2_clip_threshold as f32;
     let alpha = weights.config.log_scaling_alpha as f32;
     let floor = weights.config.log_scaling_n_floor;
-    let positions: Vec<usize> = (0..7).collect();
+    let seq = common::seq_len(&doc);
+    let positions: Vec<usize> = (0..seq).collect();
     for layer in [5usize, 11] {
         assert!(weights.config.is_full(layer), "layer {layer} is not full");
         let head_dim = weights.config.head_dim_for(layer);
@@ -301,7 +329,7 @@ fn full_q_clip_and_log_scale_match_the_reference() {
         let x = normed_attention_input(&weights, pass, layer);
         let raw = common::attention_input(pass, layer);
 
-        let clipped = q_clip(&wq, &scale.values, &x, 7, head_dim, threshold);
+        let clipped = q_clip(&wq, &scale.values, &x, seq, head_dim, threshold);
         let mut scaled = vec![0.0f32; clipped.len()];
         log_scale_positions(&mut scaled, &clipped, q_dim, &positions, alpha, floor)
             .expect("log scale");
@@ -310,17 +338,22 @@ fn full_q_clip_and_log_scale_match_the_reference() {
         let want_clip = common::mechanism_values(pass, &format!("{base}.l2_clip"));
         let want_log = common::mechanism_values(pass, &format!("{base}.log_scale"));
         let want = common::mechanism_values(pass, &base);
-        // The fixture's own log-scale stage must be the identity here.
+        // The captured stages must agree up to the floor and differ above it.
+        let (identity, scaled_suffix) = stage_split(&want_clip, &want_log, seq, q_dim, floor);
         assert_eq!(
-            want_clip, want_log,
-            "layer {layer}: the fixture log scale is not the identity"
+            identity, 0.0,
+            "layer {layer}: the fixture log scale is not the identity up to position {floor}"
+        );
+        assert!(
+            scaled_suffix > 0.0,
+            "layer {layer}: the fixture log scale never leaves the identity"
         );
 
         let diff_clip = max_abs_diff_checked(&clipped, &want_clip, "full q clip stage");
         let diff_log = max_abs_diff_checked(&scaled, &want_log, "full q log scale stage");
         let diff = max_abs_diff_checked(&scaled, &want, "full q clip and log scale");
 
-        let wrong_clipped = q_clip(&wq, &scale.values, &raw, 7, head_dim, threshold);
+        let wrong_clipped = q_clip(&wq, &scale.values, &raw, seq, head_dim, threshold);
         let mut wrong = vec![0.0f32; wrong_clipped.len()];
         log_scale_positions(&mut wrong, &wrong_clipped, q_dim, &positions, alpha, floor)
             .expect("log scale");
@@ -328,7 +361,7 @@ fn full_q_clip_and_log_scale_match_the_reference() {
 
         println!(
             "full q clip layer {layer}: clip {diff_clip:.3e}, log scale {diff_log:.3e}, \
-             combined {diff:.3e}, raw input {wrong_input:.3e}"
+             combined {diff:.3e}, raw input {wrong_input:.3e}, log factor up to {scaled_suffix:.3e}"
         );
         assert!(
             diff_clip < PROJECTION_TOL,
@@ -359,6 +392,7 @@ fn key_clip_matches_the_reference() {
     let doc = common::tiny_reference();
     let pass = common::tiny_pass(&doc, 0);
     let threshold = weights.config.qk_l2_clip_threshold as f32;
+    let seq = common::seq_len(&doc);
     for layer in [0usize, 3, 5, 11] {
         let kv_heads = weights.config.kv_heads_for(layer);
         let head_dim = weights.config.head_dim_for(layer);
@@ -372,7 +406,7 @@ fn key_clip_matches_the_reference() {
             pass,
             &format!("model.layers.{layer}.self_attn.v_proj.sconv"),
         );
-        assert_eq!(conv.len(), 7 * kv_heads * head_dim);
+        assert_eq!(conv.len(), seq * kv_heads * head_dim);
         assert_eq!(conv.len(), expected.len());
         assert_eq!(conv.len(), other.len());
 
@@ -432,7 +466,8 @@ fn relative_clip_matches_the_reference() {
     let alpha = weights.config.log_scaling_alpha as f32;
     let floor = weights.config.log_scaling_n_floor;
     let d_rel = weights.config.d_rel;
-    let positions: Vec<usize> = (0..7).collect();
+    let seq = common::seq_len(&doc);
+    let positions: Vec<usize> = (0..seq).collect();
     for layer in [0usize, 3, 5, 11] {
         let heads = weights.config.heads_for(layer);
         let wr = weights
@@ -446,16 +481,22 @@ fn relative_clip_matches_the_reference() {
         let raw = common::attention_input(pass, layer);
         let base = format!("model.layers.{layer}.self_attn.relative_position_bias.norm");
 
-        let clipped = rel_clip(&wr, &scale.values, &x, 7, d_rel, threshold);
-        let wrong_clipped = rel_clip(&wr, &scale.values, &raw, 7, d_rel, threshold);
+        let clipped = rel_clip(&wr, &scale.values, &x, seq, d_rel, threshold);
+        let wrong_clipped = rel_clip(&wr, &scale.values, &raw, seq, d_rel, threshold);
 
         if weights.config.is_full(layer) {
             let want_clip = common::mechanism_values(pass, &format!("{base}.l2_clip"));
             let want_log = common::mechanism_values(pass, &format!("{base}.log_scale"));
             let want = common::mechanism_values(pass, &base);
+            let (identity, scaled_suffix) =
+                stage_split(&want_clip, &want_log, seq, heads * d_rel, floor);
             assert_eq!(
-                want_clip, want_log,
-                "layer {layer}: the fixture log scale is not the identity"
+                identity, 0.0,
+                "layer {layer}: the fixture log scale is not the identity up to position {floor}"
+            );
+            assert!(
+                scaled_suffix > 0.0,
+                "layer {layer}: the fixture log scale never leaves the identity"
             );
             let mut scaled = vec![0.0f32; clipped.len()];
             log_scale_positions(
@@ -482,7 +523,7 @@ fn relative_clip_matches_the_reference() {
             let wrong_input = max_abs_diff_checked(&wrong, &want, "raw attention input");
             println!(
                 "relative clip layer {layer} (full): clip {diff_clip:.3e}, combined {diff:.3e}, \
-                 raw input {wrong_input:.3e}"
+                 raw input {wrong_input:.3e}, log factor up to {scaled_suffix:.3e}"
             );
             assert!(
                 diff_clip < PROJECTION_TOL,

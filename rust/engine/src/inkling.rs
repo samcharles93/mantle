@@ -1001,7 +1001,9 @@ mod inkling_tests {
     }
 
     #[test]
-    fn rms_norm_scales_by_the_weight_after_the_rms() {
+    fn rms_norm_applies_a_non_uniform_weight() {
+        // Every norm weight in the tiny checkpoint is ones, so the fixture
+        // gates cannot see a dropped weight multiply. This test can.
         let src = [3.0f32, 4.0];
         let weight = [2.0f32, 0.5];
         let mut out = [0.0f32; 2];
@@ -1009,10 +1011,15 @@ mod inkling_tests {
         let scale = 1.0 / 12.5f32.sqrt();
         assert!((out[0] - 3.0 * scale * 2.0).abs() < 1e-6);
         assert!((out[1] - 4.0 * scale * 0.5).abs() < 1e-6);
+        let mut unweighted = [0.0f32; 2];
+        rms0(&mut unweighted, &src, 0.0);
+        assert_ne!(out, unweighted);
     }
 
     #[test]
     fn l2_clip_only_shrinks_rows_above_the_threshold() {
+        // No captured vector on the tiny fixture reaches a threshold, so the
+        // clamp branch is covered here with crafted rows.
         let src = [3.0f32, 4.0, 0.3, 0.4];
         let mut out = [0.0f32; 4];
         l2_clip_headwise(&mut out, &src, 2, 10.0).expect("clip");
@@ -1020,6 +1027,11 @@ mod inkling_tests {
 
         l2_clip_headwise(&mut out, &src, 2, 1.0).expect("clip");
         assert!((out[0] - 0.6).abs() < 1e-6 && (out[1] - 0.8).abs() < 1e-6);
+        let norm = (out[0] * out[0] + out[1] * out[1]).sqrt();
+        assert!(
+            (norm - 1.0).abs() < 1e-6,
+            "the clamped row is the threshold"
+        );
         assert_eq!(&out[2..], &src[2..], "the short row stays put");
     }
 
@@ -1031,6 +1043,11 @@ mod inkling_tests {
         scaled_l2_clip_headwise(&mut out, &src, &scale, 2, 5.0).expect("clip");
         // Scaled to (6, 8), norm 10, factor 0.5.
         assert!((out[0] - 3.0).abs() < 1e-6 && (out[1] - 4.0).abs() < 1e-6);
+        let norm = (out[0] * out[0] + out[1] * out[1]).sqrt();
+        assert!(
+            (norm - 5.0).abs() < 1e-6,
+            "the scaled clamp hits the threshold"
+        );
         assert!(scaled_l2_clip_headwise(&mut out, &src, &[1.0], 2, 5.0).is_err());
         assert!(l2_clip_headwise(&mut out, &src, 3, 5.0).is_err());
     }
