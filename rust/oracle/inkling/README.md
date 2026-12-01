@@ -21,6 +21,16 @@ Contents, per pass in `passes[]`:
 
 Expected counts: 12 steps at 1 pass, 18 at 2, 24 at 3; 0, 24 and 48 gate calls.
 
+## The tiny checkpoint
+
+`tiny-model/` holds the same random weights as a loadable checkpoint
+(`config.json`, `generation_config.json`, `model.safetensors`, 1.8 MB), written
+by `save_pretrained` in the published checkpoint's tensor naming, so the Rust
+loader can be developed against real names (`model.llm.attn_res.…`,
+`layers.N.attn.wq_du.weight`, …). `mantle pack --input tiny-model` builds a
+1.7 MiB container; `inspect` reports `inkling2_loop_text`. `run` still stops at
+"moe models are not supported by this runtime" until the loader work (A1).
+
 ## Regenerating
 
 Requires transformers main (the 5.22 release has base Inkling but not

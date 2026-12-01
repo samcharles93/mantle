@@ -17,6 +17,11 @@ directory because the experts stay in their published formats. `tokenizer.json`
 is embedded; the checkpoint's `tiktoken/tokenizer.model` is not, which is one
 thing to check against HF tokenisation once the architecture runs.
 
+The tiny oracle is ready: `rust/oracle/inkling/` holds the reference forward at
+1, 2 and 3 passes (`tiny.json`, 350-tensor weights in `tiny-model/`, generator
+and README). `mantle pack` builds a 1.7 MiB container from it, so A1 can be
+developed and gated against real checkpoint names before the full model.
+
 ## The baseline to match or beat
 
 llama.cpp on carina (RTX 3060 12 GiB) runs the ISTA-DASLab GSQ-RCO IQ3_S GGUF:

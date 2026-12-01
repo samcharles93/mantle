@@ -177,6 +177,13 @@ def main() -> None:
     out.write_text(json.dumps(result, indent=1))
     print(f"wrote {out} ({out.stat().st_size} bytes)", file=sys.stderr)
 
+    # The same weights as a loadable checkpoint, so the Rust loader can be
+    # developed and tested against a real container before the full model.
+    model_dir = Path(__file__).with_name("tiny-model")
+    model_dir.mkdir(exist_ok=True)
+    model.save_pretrained(model_dir, safe_serialization=True)
+    print(f"wrote {model_dir} ({sum(p.stat().st_size for p in model_dir.glob('*'))} bytes)", file=sys.stderr)
+
 
 if __name__ == "__main__":
     main()
