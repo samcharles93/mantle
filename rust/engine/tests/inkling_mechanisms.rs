@@ -7,7 +7,8 @@
 mod common;
 
 use mantle_engine::inkling::{
-    F32Tensor, InklingWeights, log_scale_positions, rms_norm, rms0, scaled_l2_clip_headwise,
+    F32Tensor, InklingWeights, l2_clip_headwise, log_scale_positions, rms_norm, rms0,
+    scaled_l2_clip_headwise,
 };
 use mantle_testkit::max_abs_diff_checked;
 use serde_json::Value;
@@ -341,6 +342,53 @@ fn full_q_clip_and_log_scale_match_the_reference() {
         assert!(
             PROJECTION_TOL < wrong_input,
             "layer {layer} raw-input error {wrong_input:.3e} is not above the tolerance"
+        );
+    }
+}
+
+/// The plain L2 clip on the key projection, after the key convolution.
+///
+/// Both layer types use the unscaled form and the config's
+/// `qk_l2_clip_threshold`. As with the value norm, the gate starts from the
+/// captured convolution output; the convolution gate closes the normed-input
+/// rule for k. No per-head norm here reaches the threshold, so this pins the
+/// identity branch.
+#[test]
+fn key_clip_matches_the_reference() {
+    let weights = weights();
+    let doc = common::tiny_reference();
+    let pass = common::tiny_pass(&doc, 0);
+    let threshold = weights.config.qk_l2_clip_threshold as f32;
+    for layer in [0usize, 3, 5, 11] {
+        let kv_heads = weights.config.kv_heads_for(layer);
+        let head_dim = weights.config.head_dim_for(layer);
+        let conv = common::mechanism_values(
+            pass,
+            &format!("model.layers.{layer}.self_attn.k_proj.sconv"),
+        );
+        let expected =
+            common::mechanism_values(pass, &format!("model.layers.{layer}.self_attn.k_proj.norm"));
+        let other = common::mechanism_values(
+            pass,
+            &format!("model.layers.{layer}.self_attn.v_proj.sconv"),
+        );
+        assert_eq!(conv.len(), 7 * kv_heads * head_dim);
+        assert_eq!(conv.len(), expected.len());
+        assert_eq!(conv.len(), other.len());
+
+        let mut got = vec![0.0f32; conv.len()];
+        l2_clip_headwise(&mut got, &conv, head_dim, threshold).expect("k clip");
+        let mut wrong = vec![0.0f32; conv.len()];
+        l2_clip_headwise(&mut wrong, &other, head_dim, threshold).expect("k clip");
+        let diff = max_abs_diff_checked(&got, &expected, "key clip");
+        let wrong_input = max_abs_diff_checked(&wrong, &expected, "value conv input");
+        println!(
+            "key clip layer {layer}: max |diff| {diff:.3e}, wrong conv source {wrong_input:.3e}"
+        );
+        assert!(diff < ELEMENTWISE_TOL, "layer {layer} key clip {diff:.3e}");
+        assert!(
+            ELEMENTWISE_TOL < wrong_input,
+            "layer {layer} wrong-source error {wrong_input:.3e} is not above the tolerance"
         );
     }
 }
