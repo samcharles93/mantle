@@ -49,7 +49,7 @@ payload, no decoder).
 | A3 | Audio placeholder expansion, embed splice, `run --audio` | prompt tokens exact, greedy equal to Go | same checkpoint plus `lfm3omni_test.wav` |
 | ~~V1~~ done `099a378` | `ProcessorConfig`, vision config build (`model`) | unit tests on the two JSON blobs | yes |
 | ~~V2~~ done `66cd178` | Image decode, `smart_resize`, bicubic AA, patchify, video frames (`ops`) | `lfm3vl_resized_*.u8`, `lfm3vl_image_*_pixels.f32`, `lfm3vl_video_pixels.f32` | yes, no model needed |
-| V3 | LFM3-VL vision tower plus projector (`engine`) | `lfm3vl_image_*_feats.f32` | `LFM3-VL-2B.mcf` |
+| ~~V3~~ done `ed91133` | LFM3-VL vision tower plus projector (`engine`) | `lfm3vl_image_*_feats.f32`: 1.3e-6 and 2.3e-6 against Go's 1e-4 tolerance | `LFM3-VL-2B.mcf` |
 | V4 | Vision placeholder expansion and splice, `run --image`/`--video` | `lfm3vl_reference.json` cases; greedy equal to Go | same checkpoint |
 | M1 (deferred) | `afmoe` MoE wiring: delete the refusal at `loader.rs:1046`, make `load_moe_layer` live | synthetic tiny afmoe container, greedy equal to Go | open decision: build the container |
 | M2 (deferred) | `gemma4` MoE block (softmax router, stacked 3-D experts, two extra norms, dense+MoE) | synthetic tiny gemma4-MoE container, greedy equal to Go | open decision: same |
@@ -68,8 +68,8 @@ Status 2026-12-01: the workspace default tier is 608 passed / 0 failed at
 `deb2570`. The strict Go-parity tier is green at `deb2570` with no count recorded,
 because that log holds two appended runs and 183 across 31 binaries is their sum;
 the last clean single run is 174 passed / 0 failed across 26 binaries at `8f58ce0`,
-which `deb2570` differs from by docs and a one-line test fix. V3, V4, A3, C3,
-U1-U3 and X1 remain.
+which `deb2570` differs from by docs and a one-line test fix. V4, A3, C3, U1-U3
+and X1 remain.
 
 Ordering: C1 and A1 and V1-V2 first because they need no checkpoint and no GPU;
 then V3-V4 and A2-A3 (one checkpoint each); C2 and C3; then U1-U3; M1-M2 last
