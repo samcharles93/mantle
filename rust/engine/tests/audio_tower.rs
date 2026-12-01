@@ -170,7 +170,7 @@ fn the_tower_reproduces_the_reference_projections() {
     let (mel, _) = reference_mel();
 
     let clips = tower
-        .encode(&[mel.clone()])
+        .encode(std::slice::from_ref(&mel))
         .expect("encode the fixture clip");
     assert_eq!(clips.len(), 1, "one clip in, one clip out");
     assert_eq!(
