@@ -355,3 +355,30 @@ Consequences: a user asking for CUDA on a model whose device path does not exist
 one line of explanation and a CPU run, which is what Go effectively gives them with
 no explanation. The alternative, device paths for arches Go leaves on the host,
 buys nothing measurable and costs weeks.
+
+## ADR-016: Inkling loads through the shared model path
+
+Status: accepted (2026-12-01), owner-directed.
+
+Context: the first Inkling implementation put a config parser, a tensor
+inventory and f32 weight copies in `engine::inkling`, duplicating `HFConfig`,
+`inkling2_spec`, `ModelFile`, `Weight` and the engine matvec. Its forward also
+needs per-visit KV caches, four convolution states per layer, a block-state
+stack and controller gates, which the current `Layer` cannot express directly.
+
+Decision: Inkling is an architecture on the shared path, never a parallel
+stack. Its config fields live in `HFConfig`; its tensor set is an inventory
+attached to `inkling2_spec` and validated by `loader.rs`; its weights load as
+`Weight` views over the model mapping, with no f32 decode copies; its forward
+consumes the shared `Instance`/`Layer`, `AttnCache` and `matvec`. Only the
+forward driver differs: the pass schedule, the block-state stack and the
+controller gates. `Layer`, `Instance` and `MoELayer` are extended where a
+mechanism cannot be expressed, not forked. Per-layer attention geometry is
+resolved once in the loader's `build_layer_load_configs`; no architecture
+re-derives it.
+
+Consequences: `engine::inkling` does not exist. The next block-attention or
+looped architecture extends the same fields and reuses the same inventory and
+per-layer geometry hooks. Native expert dtypes stay refused by the loader with
+a typed error until the expert-format route is chosen; when it is, they become
+`Weight` variants, not a second loader.

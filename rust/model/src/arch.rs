@@ -473,6 +473,56 @@ pub struct HFConfig {
     #[serde(default, deserialize_with = "null_or")]
     pub moe_num_experts_used: i64,
 
+    // Inkling-2-Mini (`inkling2_loop`). The published config nests these under
+    // `text_config`, uses the HF aliases for `max_position_embeddings`,
+    // `conv_kernel_size`, `moe_intermediate_size`, `sliding_window` and
+    // `hidden_activation`, and keeps the loop topology in `loop_config`;
+    // `load_hf_config_bytes` folds all of that into these fields before
+    // deserialising, and normalises the layer types to the generic
+    // `full_attention` / `sliding_attention`.
+    #[serde(default, deserialize_with = "null_or")]
+    pub swa_num_attention_heads: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub swa_num_key_value_heads: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub swa_head_dim: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub is_varloop: bool,
+    #[serde(default, deserialize_with = "null_or")]
+    pub d_rel: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub rel_extent: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub log_scaling_n_floor: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub log_scaling_alpha: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub n_layers_per_attn_res_block: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub n_routed_experts: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub conv_kernel_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub loop_layer_index_start: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub loop_layer_index_end: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub loop_num_passes: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub loop_gate_rank: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub unpadded_vocab_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub mlp_gate_softcap: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub mlp_up_softcap: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub qk_l2_clip_threshold: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub rel_l2_clip_threshold: f64,
+    #[serde(default = "default_scoring_func", deserialize_with = "null_or")]
+    pub scoring_func: String,
+
     #[serde(default)]
     pub vision_config: Option<VisionHFConfig>,
     #[serde(default, deserialize_with = "null_or")]
@@ -512,10 +562,15 @@ pub fn round_float32_to_bf16(f: f32) -> f32 {
     f32::from_bits(bits.wrapping_add(bias) & 0xFFFF_0000)
 }
 
+fn default_scoring_func() -> String {
+    "sigmoid".to_string()
+}
+
 /// Parses a `config.json` blob, applying the same merge, synthesis and
 /// defaulting steps as Go's `LoadHFConfigBytes`.
 pub fn load_hf_config_bytes(raw: &[u8]) -> Result<HFConfig, ModelError> {
-    let root: Value = serde_json::from_slice(raw)?;
+    let mut root: Value = serde_json::from_slice(raw)?;
+    normalize_inkling_config(&mut root);
     let mut cfg: HFConfig = if root.is_null() {
         HFConfig::default()
     } else {
@@ -538,7 +593,155 @@ pub fn load_hf_config_bytes(raw: &[u8]) -> Result<HFConfig, ModelError> {
     if cfg.hidden_size == 0 && cfg.block_dim > 0 {
         cfg.hidden_size = cfg.block_dim;
     }
+    finish_inkling_config(&mut cfg);
     Ok(cfg)
+}
+
+/// True when the config names the Inkling-2 looped architecture.
+pub fn is_inkling2_loop_config(cfg: &HFConfig) -> bool {
+    let text = |value: &str| value.to_ascii_lowercase().contains("inkling2_loop");
+    text(&cfg.model_type) || cfg.architectures.iter().any(|arch| text(arch))
+}
+
+impl HFConfig {
+    fn as_usize(value: i64) -> usize {
+        usize::try_from(value).unwrap_or(0)
+    }
+
+    /// Number of looped decoder layers, `core_end - core_start`.
+    pub fn loop_layers(&self) -> usize {
+        Self::as_usize(self.loop_layer_index_end)
+            .saturating_sub(Self::as_usize(self.loop_layer_index_start))
+    }
+
+    /// True when `layer` is inside the loop range.
+    pub fn is_loop_layer(&self, layer: usize) -> bool {
+        layer >= Self::as_usize(self.loop_layer_index_start)
+            && layer < Self::as_usize(self.loop_layer_index_end)
+    }
+
+    /// True when the layer type is full attention. Configs that spell their
+    /// types differently are normalised to `full_attention` and
+    /// `sliding_attention` at load.
+    pub fn is_full_attention_layer(&self, layer: usize) -> bool {
+        self.layer_types
+            .get(layer)
+            .is_some_and(|kind| kind == "full_attention")
+    }
+}
+
+/// True when a raw `config.json` names the Inkling-2 looped architecture,
+/// checking the root and the nested `text_config`.
+fn json_mentions_inkling2_loop(root: &Value) -> bool {
+    let mentions = |object: &serde_json::Map<String, Value>| {
+        let names = |value: &Value| {
+            value
+                .as_str()
+                .is_some_and(|text| text.to_ascii_lowercase().contains("inkling2_loop"))
+        };
+        object.get("model_type").is_some_and(names)
+            || object
+                .get("architectures")
+                .and_then(Value::as_array)
+                .is_some_and(|archs| archs.iter().any(names))
+    };
+    let Some(top) = root.as_object() else {
+        return false;
+    };
+    if mentions(top) {
+        return true;
+    }
+    top.get("text_config")
+        .and_then(Value::as_object)
+        .is_some_and(mentions)
+}
+
+/// Copies `from` to `to` when `to` is absent, leaving both when it is set.
+fn json_alias(object: &mut serde_json::Map<String, Value>, from: &str, to: &str) {
+    if object.contains_key(to) {
+        return;
+    }
+    if let Some(value) = object.get(from).cloned() {
+        object.insert(to.to_string(), value);
+    }
+}
+
+/// Folds a nested `loop_config` into the flat loop fields.
+fn fold_loop_config(object: &mut serde_json::Map<String, Value>) {
+    let Some(Value::Object(loop_config)) = object.get("loop_config").cloned() else {
+        return;
+    };
+    for (from, to) in [
+        ("core_start", "loop_layer_index_start"),
+        ("core_end", "loop_layer_index_end"),
+        ("num_passes", "loop_num_passes"),
+        ("gate_rank", "loop_gate_rank"),
+        ("is_varloop", "is_varloop"),
+    ] {
+        if let Some(entry) = loop_config.get(from) {
+            object
+                .entry(to.to_string())
+                .or_insert_with(|| entry.clone());
+        }
+    }
+}
+
+/// Applies the Inkling HF aliases and the nested `loop_config` to the raw JSON.
+///
+/// Scoped to configs that name the architecture, so no other model's
+/// `intermediate_size` or `model_max_length` is reinterpreted.
+fn normalize_inkling_config(root: &mut Value) {
+    if !json_mentions_inkling2_loop(root) {
+        return;
+    }
+    let Some(top) = root.as_object_mut() else {
+        return;
+    };
+    let mut text = top.get("text_config").and_then(Value::as_object).cloned();
+    for object in std::iter::once(&mut *top).chain(text.as_mut()) {
+        json_alias(object, "model_max_length", "max_position_embeddings");
+        json_alias(object, "sconv_kernel_size", "conv_kernel_size");
+        json_alias(object, "intermediate_size", "moe_intermediate_size");
+        json_alias(object, "sliding_window_size", "sliding_window");
+        json_alias(object, "hidden_act", "hidden_activation");
+        fold_loop_config(object);
+    }
+    if let Some(text) = text {
+        top.insert("text_config".to_string(), Value::Object(text));
+    }
+}
+
+/// Fills the Inkling fields a config may omit.
+fn finish_inkling_config(cfg: &mut HFConfig) {
+    if !is_inkling2_loop_config(cfg) {
+        return;
+    }
+    if cfg.layer_types.is_empty() {
+        // The reference derives the list from the layer index, not from
+        // `n_layers_per_attn_res_block`: every sixth layer is full.
+        cfg.layer_types = (0..cfg.num_hidden_layers.max(0))
+            .map(|layer| {
+                if (layer + 1) % 6 == 0 {
+                    "full_attention".to_string()
+                } else {
+                    "sliding_attention".to_string()
+                }
+            })
+            .collect();
+    } else {
+        // The checkpoint spells its layer types `hybrid` / `hybrid_sliding`.
+        // Everything downstream works with the generic names.
+        for kind in &mut cfg.layer_types {
+            *kind = if kind == "hybrid" {
+                "full_attention".to_string()
+            } else {
+                "sliding_attention".to_string()
+            };
+        }
+    }
+    if cfg.hidden_activation.is_empty() {
+        cfg.hidden_activation = "silu".to_string();
+    }
 }
 
 /// Fills missing numeric and structural fields from a nested `text_config`.
@@ -669,6 +872,27 @@ fn merge_text_config_missing(cfg: &mut HFConfig, root: &Value) -> Result<(), Mod
     fill_int!(num_experts_per_tok);
     fill_int!(moe_num_experts);
     fill_int!(moe_num_experts_used);
+
+    fill_int!(swa_num_attention_heads);
+    fill_int!(swa_num_key_value_heads);
+    fill_int!(swa_head_dim);
+    fill_true!(is_varloop);
+    fill_int!(d_rel);
+    fill_int!(rel_extent);
+    fill_int!(log_scaling_n_floor);
+    fill_positive_float!(log_scaling_alpha);
+    fill_int!(n_layers_per_attn_res_block);
+    fill_int!(n_routed_experts);
+    fill_int!(conv_kernel_size);
+    fill_int!(loop_layer_index_start);
+    fill_int!(loop_layer_index_end);
+    fill_int!(loop_num_passes);
+    fill_int!(loop_gate_rank);
+    fill_int!(unpadded_vocab_size);
+    fill_positive_float!(mlp_gate_softcap);
+    fill_positive_float!(mlp_up_softcap);
+    fill_positive_float!(qk_l2_clip_threshold);
+    fill_positive_float!(rel_l2_clip_threshold);
 
     Ok(())
 }
@@ -833,8 +1057,8 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
         return Err(ModelError::Dspark);
     }
     if has_arch("inkling2_loop") {
-        // Not loadable yet: recognition only, so `inspect` and the loader
-        // report the architecture instead of "unknown". See INKLING-PLAN.md.
+        // The spec names and inventories the tensors; the loader rejects the
+        // architecture until its runtime block exists.
         return Ok(inkling2_spec());
     }
     if has_arch("falcon_h1") {

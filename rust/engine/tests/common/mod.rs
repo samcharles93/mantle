@@ -9,8 +9,8 @@
 
 use std::path::PathBuf;
 
-use mantle_engine::inkling::F32Tensor;
 use mantle_engine::kv::KvDtype;
+use mantle_engine::model::ModelFile;
 use mantle_engine::runtime::{LoadedVec, Weight};
 use serde::Deserialize;
 use serde_json::Value;
@@ -211,21 +211,67 @@ pub fn step_input(pass: &Value, step: usize) -> Vec<f32> {
     json_values(&entry["input"])
 }
 
-/// Project a flat `[seq, hidden]` input through a `[rows, hidden]` weight,
-/// returning `[seq, rows]` row-major.
-pub fn project_seq(weight: &F32Tensor, input: &[f32], seq: usize) -> Vec<f32> {
-    let (rows, hidden) = weight.rows_cols().expect("projection shape");
-    assert_eq!(input.len(), seq * hidden);
-    let mut out = vec![0.0f32; seq * rows];
-    for position in 0..seq {
-        weight
-            .matvec(
-                &input[position * hidden..(position + 1) * hidden],
-                &mut out[position * rows..(position + 1) * rows],
-            )
-            .expect("matvec");
+/// A dense tensor decoded to f32, for gates that contract weights themselves.
+///
+/// The runtime path reads `Weight` views over the mapping; a mechanism gate
+/// needs plain values to feed the shared ops, so this is the test-side
+/// reference view. It is not used by the engine.
+pub struct DenseTensor {
+    pub shape: Vec<usize>,
+    pub values: Vec<f32>,
+}
+
+impl DenseTensor {
+    /// Decode `name` from the shared loader's model view.
+    pub fn load(model: &ModelFile, name: &str) -> Self {
+        let entry = model
+            .tensor(name)
+            .unwrap_or_else(|| panic!("missing tensor {name}"));
+        Self {
+            shape: entry.shape.clone(),
+            values: model
+                .read_f32(name)
+                .unwrap_or_else(|err| panic!("{name}: {err}")),
+        }
     }
-    out
+
+    /// Row and column count for a rank-2 matrix; a rank-1 tensor is one row.
+    pub fn rows_cols(&self) -> (usize, usize) {
+        match self.shape.as_slice() {
+            [cols] => (1, *cols),
+            [rows, cols] => (*rows, *cols),
+            other => panic!("expected a rank-1 or rank-2 tensor, got {other:?}"),
+        }
+    }
+
+    /// `out[r] = sum_c self[r, c] * x[c]`.
+    pub fn matvec(&self, x: &[f32], out: &mut [f32]) {
+        let (rows, cols) = self.rows_cols();
+        assert_eq!(x.len(), cols, "matvec input width");
+        assert_eq!(out.len(), rows, "matvec output width");
+        for (row, slot) in out.iter_mut().enumerate() {
+            *slot = self.values[row * cols..(row + 1) * cols]
+                .iter()
+                .zip(x)
+                .map(|(weight, value)| weight * value)
+                .sum();
+        }
+    }
+
+    /// Project a flat `[seq, cols]` input through the tensor, returning
+    /// `[seq, rows]` row-major.
+    pub fn project_seq(&self, input: &[f32], seq: usize) -> Vec<f32> {
+        let (rows, cols) = self.rows_cols();
+        assert_eq!(input.len(), seq * cols);
+        let mut out = vec![0.0f32; seq * rows];
+        for position in 0..seq {
+            self.matvec(
+                &input[position * cols..(position + 1) * cols],
+                &mut out[position * rows..(position + 1) * rows],
+            );
+        }
+        out
+    }
 }
 
 /// The pre-norm attention input for layer `layer`.

@@ -8,15 +8,18 @@
 pub mod arch;
 pub mod error;
 pub mod gomath;
+pub mod inkling;
+pub mod inventory;
 pub mod modelspec;
 pub mod rope;
 
 pub use arch::{
     AudioEncoderHFConfig, AudioTowerHFConfig, FlexInt, HFConfig, RopeParams, RopeScalingConfig,
-    SlidingWindowPatternConfig, VisionHFConfig, detect_arch, has_moe, load_hf_config_bytes,
-    round_float32_to_bf16,
+    SlidingWindowPatternConfig, VisionHFConfig, detect_arch, has_moe, is_inkling2_loop_config,
+    load_hf_config_bytes, round_float32_to_bf16,
 };
 pub use error::ModelError;
+pub use inventory::{LayerGeometry, TensorInventory, TensorWidth, is_expert_companion};
 pub use modelspec::{ArchNames, ArchSpec, ExpertFn, NameFn, NameListFn, OutputFn};
 pub use rope::{
     RopeScaling, RopeTables, apply_rope_scaling, layer_rope_for_config,

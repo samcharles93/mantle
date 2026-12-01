@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use crate::arch::HFConfig;
+use crate::inventory::TensorInventory;
 
 /// A zero-argument candidate list, e.g. output projection names.
 pub type OutputFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
@@ -121,6 +122,10 @@ pub struct ArchSpec {
     /// through unrotated (LFM3).
     pub zero_tail_partial_rope: bool,
     pub names: ArchNames,
+    /// The complete tensor set, when the architecture declares one. The loader
+    /// refuses a container that misses a name, mis-shapes one, or carries an
+    /// unlisted tensor in the architecture's own namespace.
+    pub inventory: Option<Arc<dyn TensorInventory>>,
 }
 
 /// Formats a Go-style template with `%d` placeholders consumed in order.
@@ -613,12 +618,10 @@ pub fn prefix_arch_names(names: &mut ArchNames, prefix: &str) {
 /// Inkling-2-Mini (`inkling2_loop`): a looped MoE decoder with block attention
 /// residuals, no RoPE, and per-pass caches.
 ///
-/// This spec maps the tensors the current `Layer` shape can name. It is not yet
-/// loadable: the block-attention-residual queries, message controllers,
-/// relative-bias and sink projections, L2 clips, key/value convolutions and the
-/// stacked expert tensors (`mlp.experts.w13_weight` / `w2_weight`, rank 3) have
-/// no fields in [`ArchNames`]. Those arrive with the runtime work in
-/// `INKLING-PLAN.md` (A1). Names below come from the published checkpoint:
+/// [`ArchNames`] maps the tensors the common layer shape can name; the full
+/// set lives in the inventory ([`crate::inkling::InklingInventory`]), which
+/// the loader validates before any weight is read. Names come from the
+/// published checkpoint:
 ///
 /// - `attn_res.{attn,mlp}_queries.N`, `attn_res.output_query`
 /// - `layers.N.attn.{wr_du,rel_logits_proj.proj,attn_sink_proj.weight}`
@@ -632,6 +635,7 @@ pub fn inkling2_spec() -> ArchSpec {
         use_layer_types: true,
         rope_local_only: false,
         zero_tail_partial_rope: false,
+        inventory: Some(Arc::new(crate::inkling::InklingInventory)),
         names: ArchNames {
             embedding: "model.llm.embed.weight".to_string(),
             output_norm: "model.llm.norm.weight".to_string(),

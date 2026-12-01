@@ -1,14 +1,16 @@
-//! Weight views over the tiny Inkling container.
+//! Container validation through the shared loader.
 //!
 //! `rust/oracle/inkling/tiny-model/tiny.mcf` is packed from the tiny
 //! checkpoint (`gen_tiny.py` writes the safetensors, `mantle pack` the
 //! container). The loader must accept it, validate every inventory tensor
-//! against the config, and hand out zero-copy slices of the tensor-data
-//! payload. A hand-built container carrying an expert companion is refused.
+//! against the shared config and spec, and expose zero-copy views of the
+//! tensor-data payload. A hand-built container carrying an expert companion is
+//! refused.
 
 use std::path::PathBuf;
 
-use mantle_engine::inkling::{InklingWeights, is_expert_companion};
+use mantle_engine::loader::open_container;
+use mantle_model::is_expert_companion;
 use mcf::{
     DType, FLAG_TENSOR_DATA_ALIGNED64, SectionType, TENSOR_INDEX_VERSION, TensorIndexRecord,
     Writer, encode_tensor_index_section,
@@ -28,33 +30,52 @@ fn tiny_container_loads_and_validates_every_tensor() {
     let path = tiny_container();
     // The fixture is committed, so a missing file is a broken checkout.
     assert!(path.exists(), "fixture missing: {}", path.display());
-    let weights = InklingWeights::open(&path).expect("load");
-    assert_eq!(weights.config.hidden_size, 64);
-    assert_eq!(weights.config.num_hidden_layers, 12);
-    assert_eq!(weights.config.loop_layers(), 6);
-    assert_eq!(weights.tensor_count(), 350);
+    let opened = open_container(&path).expect("load");
+    assert_eq!(opened.config.hidden_size, 64);
+    assert_eq!(opened.config.num_hidden_layers, 12);
+    assert_eq!(opened.config.loop_layers(), 6);
+    assert_eq!(opened.model.tensor_count(), 350);
 
-    let embed = weights
+    // Per-layer geometry resolved by the shared loader: normalised layer
+    // types, the sliding window, and the per-type head overrides.
+    assert_eq!(opened.layer_configs.len(), 12);
+    let sliding = &opened.layer_configs[0];
+    assert_eq!(sliding.attn_type, "sliding_attention");
+    assert_eq!(sliding.attn_window, 8);
+    assert_eq!(
+        (sliding.head_count, sliding.head_kv, sliding.head_dim),
+        (4, 2, 16)
+    );
+    let full = &opened.layer_configs[5];
+    assert_eq!(full.attn_type, "full_attention");
+    assert_eq!(full.attn_window, 0);
+    assert_eq!((full.head_count, full.head_kv, full.head_dim), (4, 2, 16));
+
+    let embed = opened
+        .model
         .tensor("model.llm.embed.weight")
         .expect("embedding view");
     assert_eq!(embed.dtype, DType::F32);
     assert_eq!(embed.shape, vec![64, 64]);
 
-    let w13 = weights
+    let w13 = opened
+        .model
         .tensor("model.llm.layers.3.mlp.experts.w13_weight")
         .expect("expert view");
     assert_eq!(w13.shape, vec![4, 32, 64]);
     assert!(matches!(w13.dtype, DType::F32 | DType::BF16));
 
-    let embed_bytes = weights
+    let embed_bytes = opened
+        .model
         .bytes("model.llm.embed.weight")
         .expect("embedding bytes");
     assert_eq!(embed_bytes.len(), 64 * 64 * 4);
-    let w13_bytes = weights
+    let w13_bytes = opened
+        .model
         .bytes("model.llm.layers.3.mlp.experts.w13_weight")
         .expect("expert bytes");
     assert_eq!(w13_bytes.len(), 4 * 32 * 64 * 4);
-    assert!(weights.bytes("no.such.tensor").is_none());
+    assert!(opened.model.bytes("no.such.tensor").is_err());
 }
 
 #[test]
@@ -111,9 +132,9 @@ fn a_container_with_an_expert_companion_is_refused() {
             .expect("index section");
         writer.finalise().expect("finalise");
     }
-    let error = match InklingWeights::open(&path) {
+    let error = match open_container(&path) {
         Ok(_) => panic!("must refuse a container carrying a companion"),
-        Err(error) => error,
+        Err(error) => error.to_string(),
     };
     assert!(error.contains("companion"), "{error}");
     std::fs::remove_dir_all(&dir).ok();

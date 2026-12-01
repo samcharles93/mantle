@@ -1,0 +1,76 @@
+//! Architecture tensor inventories: the names and shapes a container must hold.
+//!
+//! An [`ArchSpec`](crate::ArchSpec) that declares an inventory is validated
+//! against it by the loader. The safetensors fixtures use the same rules, so a
+//! checkpoint and a packed container cannot drift apart.
+
+use crate::arch::HFConfig;
+
+/// How a source stores NVFP4 expert codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TensorWidth {
+    /// One element per slot: dense checkpoints, and every MCF container (the
+    /// native expert dtypes record the logical width).
+    Logical,
+    /// Two NVFP4 codes per byte, as a safetensors checkpoint stores them.
+    Nvfp4Packed,
+}
+
+/// One layer's attention widths, as the loader resolved them from the config.
+///
+/// The loader derives these once in `build_layer_load_configs`; an inventory
+/// checks tensor shapes against them rather than restating the per-type
+/// overrides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerGeometry {
+    pub full_attention: bool,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+}
+
+/// An architecture's full tensor set.
+pub trait TensorInventory: Send + Sync {
+    /// Every tensor name the forward reads, sorted and deduplicated.
+    fn tensor_names(&self, cfg: &HFConfig) -> Vec<String>;
+
+    /// The shape a checkpoint tensor must have.
+    ///
+    /// `layers` is the per-layer geometry the loader resolved. `width` says
+    /// how the source stores expert codes; the caller states it, so an
+    /// on-disk checkpoint and an MCF container share these rules instead of
+    /// restating them.
+    fn expected_shape(
+        &self,
+        cfg: &HFConfig,
+        layers: &[LayerGeometry],
+        name: &str,
+        width: TensorWidth,
+    ) -> Result<Vec<u64>, String>;
+
+    /// Config values the architecture refuses. Default: nothing.
+    fn validate_config(&self, _cfg: &HFConfig) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// True for a name in the architecture's own namespace that the inventory
+    /// did not list: a typo or format drift the loader must refuse. Names
+    /// outside the namespace (vision towers, the MTP drafter) are allowed.
+    fn refuses_unlisted(&self, _cfg: &HFConfig, _name: &str) -> bool {
+        false
+    }
+
+    /// True for a routed-expert tensor, whose dtype the loader checks against
+    /// the formats it can decode.
+    fn is_expert_tensor(&self, _cfg: &HFConfig, _name: &str) -> bool {
+        false
+    }
+}
+
+/// True for the companion tensors `mantle pack` folds into a native expert
+/// payload. A container that still carries them is malformed for the loader.
+pub fn is_expert_companion(name: &str) -> bool {
+    name.ends_with("_weight_scale")
+        || name.ends_with("_weight_amax")
+        || name.ends_with("_outer_scale_denominator")
+}

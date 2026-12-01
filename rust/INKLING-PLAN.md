@@ -63,7 +63,7 @@ was too slow to be worth porting, so Mantle's CUDA path is full-VRAM only.
 | Unit | Content | Gate |
 | --- | --- | --- |
 | A0 | `inkling2_loop` arch spec and detection (done 2026-12-01: recognition, MoE-gate exemption, and every name the current `Layer` shape can express, pinned by `model/tests/inkling.rs`). Remaining: loader/runtime fields for the block-attention queries, controllers, relative bias and sink, L2 clips, k/v convolutions and rank-3 stacked experts; loader allow-list; refuse `is_varloop` | the published config detects as `inkling2_loop`; after the loader work, fixtures load and `inspect` shows every tensor |
-| A1 | Config parser and tensor inventory (done 2026-12-01, both spellings: `engine::inkling::InklingConfig` parses the published `config.json` through its HF aliases and nested `loop_config`, derives `layer_types` from the layer index, and matches both checkpoints exactly: tiny 350 names, published 694 plus 128 expert companions deliberately excluded). Shape validation is done too (2026-12-01): `expected_shape` is dtype-aware (packed NVFP4, full-width MXFP8, dense tiny) and per-layer-type (including `weight_proj` as `kv_heads * conv_kernel`), and every tensor in both checkpoints matches. The published gate opens the sharded directory and fails rather than skips when `MANTLE_INKLING_DIR` is set. Weight views are done (2026-12-01): `InklingWeights::open` maps a container, validates every inventory tensor against the config at logical width, rejects expert companions, and hands out zero-copy slices of the tensor-data payload; the tiny container is committed as `rust/oracle/inkling/tiny-model/tiny.mcf`. Remaining: the single pass (`--loops 1`): block attention residual (block-state list, per-query softmax over rows), no-RoPE attention with L2 clip, log scale on full layers, relative bias gather, sink logit, sigmoid output gate, k/v depthwise convolutions (static and dynamic taps), post-attention and post-MLP convolutions with state, softcapped top-8 MoE with selection bias and `route_scale`, final input attention and logit softcap, head trimmed to 200,058 | HF `Inkling2LoopForCausalLM` with `loop_num_passes = 1` on the tiny config: per-block taps and logits within the ADR-010 bound; greedy tokens equal |
+| A1 | Config, inventory and loading (done 2026-12-01 on the shared path: `HFConfig` carries the published fields, folds the HF aliases and nested `loop_config`, normalises `hybrid` to `full_attention`, and aliases `sliding_window_size` onto `sliding_window`; `inkling2_spec` carries `InklingInventory` with the exact tensor set and dtype-aware shapes (packed NVFP4, full-width MXFP8, dense tiny); `loader.rs` validates both checkpoints (tiny 350 names, published 694 plus 128 excluded companions) and resolves per-layer geometry once in `build_layer_load_configs`, including the sliding head overrides. The tiny container is committed as `rust/oracle/inkling/tiny-model/tiny.mcf`). Remaining: the single pass (`--loops 1`): block attention residual (block-state list, per-query softmax over rows), no-RoPE attention with L2 clip, log scale on full layers, relative bias gather, sink logit, sigmoid output gate, k/v depthwise convolutions (static and dynamic taps), post-attention and post-MLP convolutions with state, softcapped top-8 MoE with selection bias and `route_scale`, final input attention and logit softcap, head trimmed to 200,058 | HF `Inkling2LoopForCausalLM` with `loop_num_passes = 1` on the tiny config: per-block taps and logits within the ADR-010 bound; greedy tokens equal |
 | A2 | Execution plan: layers 6..17 visited three times, per-visit attention cache and conv state, per-pass cache offset, message attention and four controller gates per loop layer per pass | HF oracle at `loop_num_passes` 2 and 3: taps, messages, gates and logits; greedy tokens equal |
 | A3 | Batched prefill (loop-major; exact because caches are per pass, no last-loop analogue), routed-expert grouping | prefill logits equal the token-by-token path within the measured bound; prompt TPS recorded |
 | A4 | MTP speculative decoding: 3 layers plus a markov head, 54 tensors, 317.9 M parameters (0.59 GiB bf16), `mtp_config` from `config.json` (`block_size` 8, `markov_rank` 256, `target_layer_ids` [5, 23, 41, 48] indexing executed steps). Weights are `mtp.`-prefixed tensors per ADR-013, never a section | 16/16 greedy with the drafter; speed recorded |
@@ -293,6 +293,43 @@ Recorded from the first review pass so the next stage does not relitigate them:
   takes one position's rows, so a sequence call must loop positions; the stack
   rows are full-sequence tensors. The epsilon is the block class's default
   1e-6, not the config's `rms_norm_eps`.
+- The parallel-stack fork is the failure mode this work keeps inviting: a
+  second config parser, inventory, weight view and matvec beside the shared
+  ones. Inkling is an architecture on the shared path (ADR-016); when a
+  mechanism cannot be expressed, extend `Layer`, `Instance` or `MoELayer` and
+  say what is missing.
+- Model-specific code labelled generic: `ops::moe` hard-codes the interleaved
+  `w13` layout and the softcapped SwiGLU and takes dense f32 slices of every
+  expert, so it cannot run the published NVFP4/MXFP8 weights. It is Inkling's
+  block, not a generic op; the production MoE block is the gate target.
+- A gate that measures a copy proves the copy. The production path is
+  `loader.rs`, `Instance`/`Layer` and the forward; a reference implementation
+  lives in `engine/tests/common` only where the production code cannot be
+  reached yet, and is replaced when it can.
+- The "shared softcap" claim was overstated: `ops::softcap` uses std `tanh`,
+  while `forward.rs` and `prefill.rs` still inline `fast_tanh(v / cap) * cap`.
+  Until they are consolidated there are three copies and two tanh choices;
+  do not call it a shared op.
+- `hybrid` is the checkpoint's spelling for a full-attention layer.
+  `load_hf_config_bytes` normalises it to `full_attention` and every other
+  entry to `sliding_attention`, and aliases `sliding_window_size` onto
+  `sliding_window`. Nothing after config load may test for `hybrid` or carry a
+  second sliding-window field.
+- `build_layer_load_configs` applies the `swa_num_attention_heads`,
+  `swa_num_key_value_heads` and `swa_head_dim` overrides to sliding layers
+  only. Both checkpoints set them equal to the base values, so the tiny and
+  published fixtures cannot see the override; `sliding_head_overrides_apply_per_layer_type`
+  in `loader.rs` covers it with a crafted config.
+- The loader refuses a missing or mis-shaped inventory tensor, an expert
+  companion, an unlisted `model.llm.*` name, and a native NVFP4/MXFP8 expert
+  payload with a typed error. The tiny container is dense f32, so the native
+  refusal is not exercised by any committed fixture.
+- Gate-side geometry comes from `LayerLoadConfig`, resolved by
+  `open_container` or `resolve_layer_configs`, the same values the forward
+  builds `Layer` from. A test that re-derives head counts or the sliding
+  window from the config is a second source that can drift; the relative-bias
+  extent is the one exception until its `Layer` block exists, and a gate reads
+  the captured projection's width instead.
 - The output norm, `unembed` and the logit softcap are covered end to end by
   the final logits capture. The tiny head is 64 rows and untrimmed, so the
   published 200,058 trim boundary is not exercised. The softcap changes the
@@ -358,9 +395,11 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
   `position::{log_scale_positions, relative_position_bias}`,
   `conv::{short_conv_static, short_conv_dynamic}` and
   `attention::{block_attention_residual_multi, block_attention_residual}`.
-  `engine::inkling` holds only the config, inventory and weight validation,
-  plus `F32Tensor` (a decoded f32/bf16/f16 view over a container tensor, with
-  `matvec` and `matvec_transposed`; native expert dtypes are refused).
+  `engine::inkling` no longer exists: the config is `mantle_model::HFConfig`,
+  the inventory is on `inkling2_spec`, and `loader::open_container` validates
+  the container and resolves the per-layer geometry. The gates read weights
+  through the shared `ModelFile`; `F32Tensor` is gone, and the gate-side
+  contraction reference is `common::DenseTensor`.
 - Fixture helpers live in `engine/tests/common/mod.rs`: `tiny_reference`,
   `tiny_pass`, `mechanism`/`mechanism_query` lookup, `step_input` and
   `attention_input` (which encodes the layer 0 rule). A gate must use them
@@ -406,12 +445,14 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
     boundary layers' outputs instead of their inputs is 0.50 off, the partial
     state alone is 0.60, a dropped final norm weight 5.7e-2, and a dropped
     softcap 4.8e-5.
-- Next, in order: the softcapped MoE, the final input attention, the head trim,
-  and the pass-1 layer diff. The post-attention and post-MLP convolutions share
+- Next, in order: generalise the shared MoE block and move the router and
+  experts onto it, consolidate the softcap copies, then send the `Layer` and
+  `Instance` field list for review, extend them, write the forward driver and
+  run the pass-1 layer diff. The post-attention and post-MLP convolutions share
   the gated static primitive and wait for inputs the layer diff will supply.
-- Not started and needed before the layer diff: the wiring decision (extend
-  `Layer`/`Instance`, whose `ffn_up`/`ffn_gate`/`ffn_down` and `attn_norm` are
-  mandatory and have no Inkling tensor, or a separate Inkling model).
+- Decided 2026-12-01 (ADR-016): Inkling loads through the shared path, and only
+  the forward driver is Inkling-specific. There is no separate model, loader,
+  matvec or MoE.
 
 ## Open decisions
 

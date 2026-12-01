@@ -6,7 +6,9 @@
 
 mod common;
 
-use mantle_engine::inkling::{F32Tensor, InklingWeights};
+use common::DenseTensor;
+use mantle_engine::loader::{OpenedContainer, open_container};
+use mantle_model::HFConfig;
 use mantle_ops::{
     DynamicConvGeometry, MoeGeometry, RelativeBiasGeometry, RouterGeometry,
     block_attention_residual, l2_clip_headwise, log_scale_positions, relative_position_bias,
@@ -35,8 +37,12 @@ const FINAL_TOL: f32 = 1e-6;
 /// 2.4e-5, so the bias gate can hold a tighter bound than the projections.
 const BIAS_TOL: f32 = 1e-7;
 
-fn weights() -> InklingWeights {
-    InklingWeights::open(common::tiny_container()).expect("load tiny container")
+fn tiny() -> OpenedContainer {
+    open_container(common::tiny_container()).expect("load tiny container")
+}
+
+fn layer_is_full(loaded: &OpenedContainer, layer: usize) -> bool {
+    loaded.layer_configs[layer].attn_type == "full_attention"
 }
 
 /// The normed attention input for one block-residual query: `rms(raw) *
@@ -44,7 +50,7 @@ fn weights() -> InklingWeights {
 /// and one `attn_norm`; full layers have distinct q, k and v queries, and the
 /// k/v convolutions read queries 1 and 2 through their own input norms.
 fn normed_attention_query(
-    weights: &InklingWeights,
+    loaded: &OpenedContainer,
     pass: &Value,
     layer: usize,
     query: usize,
@@ -60,26 +66,27 @@ fn normed_attention_query(
             query,
         )
     };
-    let weight = weights
-        .f32_tensor(&format!("model.llm.layers.{layer}.{norm}.weight"))
-        .expect("input norm weight");
-    norm_flat(weights, &weight, &raw)
+    let weight = DenseTensor::load(
+        &loaded.model,
+        &format!("model.llm.layers.{layer}.{norm}.weight"),
+    );
+    norm_flat(&loaded.config, &weight.values, &raw)
 }
 
 /// The normed q input for `layer`: `q_input_norm` on full layers, `attn_norm`
 /// on sliding ones.
-fn normed_attention_input(weights: &InklingWeights, pass: &Value, layer: usize) -> Vec<f32> {
-    let norm = if weights.config.is_full(layer) {
+fn normed_attention_input(loaded: &OpenedContainer, pass: &Value, layer: usize) -> Vec<f32> {
+    let norm = if layer_is_full(loaded, layer) {
         "q_input_norm"
     } else {
         "attn_norm"
     };
-    normed_attention_query(weights, pass, layer, 0, norm)
+    normed_attention_query(loaded, pass, layer, 0, norm)
 }
 
 /// The wrong norm: RMS-normalise each position but drop the learned weight.
-fn norm_flat_unweighted(weights: &InklingWeights, raw: &[f32]) -> Vec<f32> {
-    let hidden = weights.config.hidden_size;
+fn norm_flat_unweighted(cfg: &HFConfig, raw: &[f32]) -> Vec<f32> {
+    let hidden = cfg.hidden_size as usize;
     assert!(hidden > 0 && raw.len().is_multiple_of(hidden));
     let mut normed = vec![0.0f32; raw.len()];
     for position in 0..raw.len() / hidden {
@@ -87,7 +94,7 @@ fn norm_flat_unweighted(weights: &InklingWeights, raw: &[f32]) -> Vec<f32> {
         rms0(
             &mut normed[range.clone()],
             &raw[range],
-            weights.config.rms_norm_eps as f32,
+            cfg.rms_norm_eps as f32,
         );
     }
     normed
@@ -95,8 +102,8 @@ fn norm_flat_unweighted(weights: &InklingWeights, raw: &[f32]) -> Vec<f32> {
 
 /// Applies a weighted RMSNorm to every position of a flat `[seq, hidden]`
 /// tensor.
-fn norm_flat(weights: &InklingWeights, weight: &F32Tensor, raw: &[f32]) -> Vec<f32> {
-    let hidden = weights.config.hidden_size;
+fn norm_flat(cfg: &HFConfig, weight: &[f32], raw: &[f32]) -> Vec<f32> {
+    let hidden = cfg.hidden_size as usize;
     assert!(hidden > 0 && raw.len().is_multiple_of(hidden));
     let mut normed = vec![0.0f32; raw.len()];
     for position in 0..raw.len() / hidden {
@@ -104,8 +111,8 @@ fn norm_flat(weights: &InklingWeights, weight: &F32Tensor, raw: &[f32]) -> Vec<f
         rms_norm(
             &mut normed[range.clone()],
             &raw[range],
-            &weight.values,
-            weights.config.rms_norm_eps as f32,
+            weight,
+            cfg.rms_norm_eps as f32,
         );
     }
     normed
@@ -113,27 +120,25 @@ fn norm_flat(weights: &InklingWeights, weight: &F32Tensor, raw: &[f32]) -> Vec<f
 
 #[test]
 fn layer0_sink_matches_the_reference() {
-    let weights = weights();
+    let loaded = tiny();
+    let cfg = &loaded.config;
+    let model = &loaded.model;
     let doc = common::tiny_reference();
     let pass = common::tiny_pass(&doc, 0);
 
-    let hidden = weights.config.hidden_size;
+    let hidden = cfg.hidden_size as usize;
     let input = common::step_input(pass, 0);
     let expected = common::mechanism_values(pass, "model.layers.0.self_attn.sink_proj");
-    let norm = weights
-        .f32_tensor("model.llm.layers.0.attn_norm.weight")
-        .expect("attn norm");
-    let sink = weights
-        .f32_tensor("model.llm.layers.0.attn.attn_sink_proj.weight")
-        .expect("sink weights");
-    let (sink_rows, sink_cols) = sink.rows_cols().expect("sink shape");
+    let norm = DenseTensor::load(model, "model.llm.layers.0.attn_norm.weight");
+    let sink = DenseTensor::load(model, "model.llm.layers.0.attn.attn_sink_proj.weight");
+    let (sink_rows, sink_cols) = sink.rows_cols();
     assert_eq!(sink_cols, hidden);
 
     let seq = input.len() / hidden;
     assert_eq!(seq, common::seq_len(&doc));
     assert_eq!(expected.len(), seq * sink_rows);
 
-    let eps = weights.config.rms_norm_eps as f32;
+    let eps = cfg.rms_norm_eps as f32;
     let mut diff = 0.0f32;
     let mut wrong = 0.0f32;
     let mut dropped = 0.0f32;
@@ -145,14 +150,13 @@ fn layer0_sink_matches_the_reference() {
         // the attention input.
         rms_norm(&mut normed, x, &norm.values, eps);
         let mut logits = vec![0.0f32; sink_rows];
-        sink.matvec(&normed, &mut logits).expect("matvec");
+        sink.matvec(&normed, &mut logits);
         let mut raw_logits = vec![0.0f32; sink_rows];
-        sink.matvec(x, &mut raw_logits).expect("matvec");
+        sink.matvec(x, &mut raw_logits);
         let mut unweighted = vec![0.0f32; hidden];
         rms0(&mut unweighted, x, eps);
         let mut weight_logits = vec![0.0f32; sink_rows];
-        sink.matvec(&unweighted, &mut weight_logits)
-            .expect("matvec");
+        sink.matvec(&unweighted, &mut weight_logits);
         for head in 0..sink_rows {
             diff = diff.max((logits[head] - expected[position * sink_rows + head]).abs());
             wrong = wrong.max((raw_logits[head] - expected[position * sink_rows + head]).abs());
@@ -183,14 +187,16 @@ fn layer0_sink_matches_the_reference() {
 /// different call site.
 #[test]
 fn value_norm_matches_the_reference() {
-    let weights = weights();
+    let loaded = tiny();
+    let cfg = &loaded.config;
     let doc = common::tiny_reference();
     let pass = common::tiny_pass(&doc, 0);
     let seq = common::seq_len(&doc);
-    let eps = weights.config.rms_norm_eps as f32;
+    let eps = cfg.rms_norm_eps as f32;
     for layer in [0usize, 3, 5, 11] {
-        let kv_heads = weights.config.kv_heads_for(layer);
-        let head_dim = weights.config.head_dim_for(layer);
+        let geometry = &loaded.layer_configs[layer];
+        let kv_heads = geometry.head_kv;
+        let head_dim = geometry.head_dim;
         let conv = common::mechanism_values(
             pass,
             &format!("model.layers.{layer}.self_attn.v_proj.sconv"),
@@ -247,14 +253,14 @@ fn value_norm_matches_the_reference() {
 
 /// Runs `wq * x` per position, then the scaled L2 clip, over a flat input.
 fn q_clip(
-    wq: &F32Tensor,
+    wq: &DenseTensor,
     scale: &[f32],
     x: &[f32],
     seq: usize,
     head_dim: usize,
     threshold: f32,
 ) -> Vec<f32> {
-    let projected = common::project_seq(wq, x, seq);
+    let projected = wq.project_seq(x, seq);
     let q_dim = projected.len() / seq;
     let mut out = vec![0.0f32; projected.len()];
     for position in 0..seq {
@@ -306,32 +312,39 @@ fn stage_split(
 /// still covered only by the unit test.
 #[test]
 fn sliding_q_clip_matches_the_reference() {
-    let weights = weights();
+    let loaded = tiny();
+    let cfg = &loaded.config;
+    let model = &loaded.model;
     let doc = common::tiny_reference();
     let pass = common::tiny_pass(&doc, 0);
-    let threshold = weights.config.qk_l2_clip_threshold as f32;
+    let threshold = cfg.qk_l2_clip_threshold as f32;
     let seq = common::seq_len(&doc);
     for layer in [0usize, 3] {
         assert!(
-            !weights.config.is_full(layer),
+            !layer_is_full(&loaded, layer),
             "layer {layer} is not sliding"
         );
-        let head_dim = weights.config.head_dim_for(layer);
-        let x = normed_attention_input(&weights, pass, layer);
+        let head_dim = loaded.layer_configs[layer].head_dim;
+        let x = normed_attention_input(&loaded, pass, layer);
         let raw = common::attention_input(pass, layer);
-        let wq = weights
-            .f32_tensor(&format!("model.llm.layers.{layer}.attn.wq_du.weight"))
-            .expect("wq");
-        let scale = weights
-            .f32_tensor(&format!("model.llm.layers.{layer}.attn.q_l2_clip.scale"))
-            .expect("q clip scale");
-        assert_eq!(scale.values.len(), weights.config.q_dim_for(layer));
+        let wq = DenseTensor::load(
+            model,
+            &format!("model.llm.layers.{layer}.attn.wq_du.weight"),
+        );
+        let scale = DenseTensor::load(
+            model,
+            &format!("model.llm.layers.{layer}.attn.q_l2_clip.scale"),
+        );
+        assert_eq!(
+            scale.values.len(),
+            loaded.layer_configs[layer].head_count * head_dim
+        );
         let expected =
             common::mechanism_values(pass, &format!("model.layers.{layer}.self_attn.q_proj.norm"));
 
         let got = q_clip(&wq, &scale.values, &x, seq, head_dim, threshold);
         let wrong_input = q_clip(&wq, &scale.values, &raw, seq, head_dim, threshold);
-        let unweighted = norm_flat_unweighted(&weights, &raw);
+        let unweighted = norm_flat_unweighted(cfg, &raw);
         let wrong_weight = q_clip(&wq, &scale.values, &unweighted, seq, head_dim, threshold);
         let diff = max_abs_diff_checked(&got, &expected, "sliding q clip");
         let wrong = max_abs_diff_checked(&wrong_input, &expected, "raw attention input");
@@ -342,10 +355,9 @@ fn sliding_q_clip_matches_the_reference() {
         let mut wrong_step = 0.0f32;
         if layer > 0 {
             let step = common::step_input(pass, layer);
-            let norm_weight = weights
-                .f32_tensor(&format!("model.llm.layers.{layer}.attn_norm.weight"))
-                .expect("attn norm");
-            let normed_step = norm_flat(&weights, &norm_weight, &step);
+            let norm_weight =
+                DenseTensor::load(model, &format!("model.llm.layers.{layer}.attn_norm.weight"));
+            let normed_step = norm_flat(cfg, &norm_weight.values, &step);
             let got_step = q_clip(&wq, &scale.values, &normed_step, seq, head_dim, threshold);
             wrong_step = max_abs_diff_checked(&got_step, &expected, "step input");
         }
@@ -380,25 +392,29 @@ fn sliding_q_clip_matches_the_reference() {
 /// compares its own clip and log-scale outputs to each stage separately.
 #[test]
 fn full_q_clip_and_log_scale_match_the_reference() {
-    let weights = weights();
+    let loaded = tiny();
+    let cfg = &loaded.config;
+    let model = &loaded.model;
     let doc = common::tiny_reference();
     let pass = common::tiny_pass(&doc, 0);
-    let threshold = weights.config.qk_l2_clip_threshold as f32;
-    let alpha = weights.config.log_scaling_alpha as f32;
-    let floor = weights.config.log_scaling_n_floor;
+    let threshold = cfg.qk_l2_clip_threshold as f32;
+    let alpha = cfg.log_scaling_alpha as f32;
+    let floor = cfg.log_scaling_n_floor as usize;
     let seq = common::seq_len(&doc);
     let positions: Vec<usize> = (0..seq).collect();
     for layer in [5usize, 11] {
-        assert!(weights.config.is_full(layer), "layer {layer} is not full");
-        let head_dim = weights.config.head_dim_for(layer);
-        let q_dim = weights.config.q_dim_for(layer);
-        let wq = weights
-            .f32_tensor(&format!("model.llm.layers.{layer}.attn.wq_du.weight"))
-            .expect("wq");
-        let scale = weights
-            .f32_tensor(&format!("model.llm.layers.{layer}.attn.q_l2_clip.scale"))
-            .expect("q clip scale");
-        let x = normed_attention_input(&weights, pass, layer);
+        assert!(layer_is_full(&loaded, layer), "layer {layer} is not full");
+        let head_dim = loaded.layer_configs[layer].head_dim;
+        let q_dim = loaded.layer_configs[layer].head_count * head_dim;
+        let wq = DenseTensor::load(
+            model,
+            &format!("model.llm.layers.{layer}.attn.wq_du.weight"),
+        );
+        let scale = DenseTensor::load(
+            model,
+            &format!("model.llm.layers.{layer}.attn.q_l2_clip.scale"),
+        );
+        let x = normed_attention_input(&loaded, pass, layer);
         let raw = common::attention_input(pass, layer);
 
         let clipped = q_clip(&wq, &scale.values, &x, seq, head_dim, threshold);
@@ -431,7 +447,7 @@ fn full_q_clip_and_log_scale_match_the_reference() {
             .expect("log scale");
         let wrong_input = max_abs_diff_checked(&wrong, &want, "raw attention input");
 
-        let swapped = normed_attention_query(&weights, pass, layer, 1, "q_input_norm");
+        let swapped = normed_attention_query(&loaded, pass, layer, 1, "q_input_norm");
         let swapped_clipped = q_clip(&wq, &scale.values, &swapped, seq, head_dim, threshold);
         let mut swapped_scaled = vec![0.0f32; swapped_clipped.len()];
         log_scale_positions(
@@ -445,7 +461,7 @@ fn full_q_clip_and_log_scale_match_the_reference() {
         .expect("log scale");
         let swapped_query = max_abs_diff_checked(&swapped_scaled, &want, "swapped query");
 
-        let unweighted = norm_flat_unweighted(&weights, &raw);
+        let unweighted = norm_flat_unweighted(cfg, &raw);
         let weight_clipped = q_clip(&wq, &scale.values, &unweighted, seq, head_dim, threshold);
         let mut weight_scaled = vec![0.0f32; weight_clipped.len()];
         log_scale_positions(
@@ -497,14 +513,16 @@ fn full_q_clip_and_log_scale_match_the_reference() {
 /// identity branch.
 #[test]
 fn key_clip_matches_the_reference() {
-    let weights = weights();
+    let loaded = tiny();
+    let cfg = &loaded.config;
     let doc = common::tiny_reference();
     let pass = common::tiny_pass(&doc, 0);
-    let threshold = weights.config.qk_l2_clip_threshold as f32;
+    let threshold = cfg.qk_l2_clip_threshold as f32;
     let seq = common::seq_len(&doc);
     for layer in [0usize, 3, 5, 11] {
-        let kv_heads = weights.config.kv_heads_for(layer);
-        let head_dim = weights.config.head_dim_for(layer);
+        let geometry = &loaded.layer_configs[layer];
+        let kv_heads = geometry.head_kv;
+        let head_dim = geometry.head_dim;
         let conv = common::mechanism_values(
             pass,
             &format!("model.layers.{layer}.self_attn.k_proj.sconv"),
@@ -538,14 +556,14 @@ fn key_clip_matches_the_reference() {
 
 /// Runs `wr * x` per position, then the scaled L2 clip at `d_rel` width.
 fn rel_clip(
-    wr: &F32Tensor,
+    wr: &DenseTensor,
     scale: &[f32],
     x: &[f32],
     seq: usize,
     d_rel: usize,
     threshold: f32,
 ) -> Vec<f32> {
-    let projected = common::project_seq(wr, x, seq);
+    let projected = wr.project_seq(x, seq);
     let rel_dim = projected.len() / seq;
     let mut out = vec![0.0f32; projected.len()];
     for position in 0..seq {
@@ -568,34 +586,38 @@ fn rel_clip(
 /// is asserted; the clip threshold remains out of reach.
 #[test]
 fn relative_clip_matches_the_reference() {
-    let weights = weights();
+    let loaded = tiny();
+    let cfg = &loaded.config;
+    let model = &loaded.model;
     let doc = common::tiny_reference();
     let pass = common::tiny_pass(&doc, 0);
-    let threshold = weights.config.rel_l2_clip_threshold as f32;
-    let alpha = weights.config.log_scaling_alpha as f32;
-    let floor = weights.config.log_scaling_n_floor;
-    let d_rel = weights.config.d_rel;
+    let threshold = cfg.rel_l2_clip_threshold as f32;
+    let alpha = cfg.log_scaling_alpha as f32;
+    let floor = cfg.log_scaling_n_floor as usize;
+    let d_rel = cfg.d_rel as usize;
     let seq = common::seq_len(&doc);
     let positions: Vec<usize> = (0..seq).collect();
     for layer in [0usize, 3, 5, 11] {
-        let heads = weights.config.heads_for(layer);
-        let wr = weights
-            .f32_tensor(&format!("model.llm.layers.{layer}.attn.wr_du.weight"))
-            .expect("wr");
-        let scale = weights
-            .f32_tensor(&format!("model.llm.layers.{layer}.attn.rel_l2_clip.scale"))
-            .expect("rel clip scale");
+        let heads = loaded.layer_configs[layer].head_count;
+        let wr = DenseTensor::load(
+            model,
+            &format!("model.llm.layers.{layer}.attn.wr_du.weight"),
+        );
+        let scale = DenseTensor::load(
+            model,
+            &format!("model.llm.layers.{layer}.attn.rel_l2_clip.scale"),
+        );
         assert_eq!(scale.values.len(), heads * d_rel);
-        let x = normed_attention_input(&weights, pass, layer);
+        let x = normed_attention_input(&loaded, pass, layer);
         let raw = common::attention_input(pass, layer);
         let base = format!("model.layers.{layer}.self_attn.relative_position_bias.norm");
 
         let clipped = rel_clip(&wr, &scale.values, &x, seq, d_rel, threshold);
         let wrong_clipped = rel_clip(&wr, &scale.values, &raw, seq, d_rel, threshold);
-        let unweighted = norm_flat_unweighted(&weights, &raw);
+        let unweighted = norm_flat_unweighted(cfg, &raw);
         let weight_clipped = rel_clip(&wr, &scale.values, &unweighted, seq, d_rel, threshold);
 
-        if weights.config.is_full(layer) {
+        if layer_is_full(&loaded, layer) {
             let want_clip = common::mechanism_values(pass, &format!("{base}.l2_clip"));
             let want_log = common::mechanism_values(pass, &format!("{base}.log_scale"));
             let want = common::mechanism_values(pass, &base);
@@ -688,14 +710,14 @@ fn relative_clip_matches_the_reference() {
 /// changes the output.
 fn bias_without_mask(
     states: &[f32],
-    proj: &F32Tensor,
+    proj: &DenseTensor,
     heads: usize,
     seq: usize,
     kv_len: usize,
     d_rel: usize,
     distances: &[i64],
 ) -> Vec<f32> {
-    let (rows, extent) = proj.rows_cols().expect("proj shape");
+    let (rows, extent) = proj.rows_cols();
     assert_eq!(rows, d_rel);
     let mut out = vec![0.0f32; heads * seq * kv_len];
     for head in 0..heads {
@@ -723,34 +745,37 @@ fn bias_without_mask(
 /// mask moves the output above the tolerance.
 #[test]
 fn relative_bias_matches_the_reference() {
-    let weights = weights();
+    let loaded = tiny();
+    let cfg = &loaded.config;
+    let model = &loaded.model;
     let doc = common::tiny_reference();
     let pass = common::tiny_pass(&doc, 0);
     let seq = common::seq_len(&doc);
-    let d_rel = weights.config.d_rel;
-    let threshold = weights.config.rel_l2_clip_threshold as f32;
-    let alpha = weights.config.log_scaling_alpha as f32;
-    let floor = weights.config.log_scaling_n_floor;
+    let d_rel = cfg.d_rel as usize;
+    let threshold = cfg.rel_l2_clip_threshold as f32;
+    let alpha = cfg.log_scaling_alpha as f32;
+    let floor = cfg.log_scaling_n_floor as usize;
     let positions: Vec<usize> = (0..seq).collect();
     let distances: Vec<i64> = (0..seq)
         .flat_map(|query| (0..seq).map(move |key| query as i64 - key as i64))
         .collect();
     for layer in [0usize, 3, 5, 11] {
-        let heads = weights.config.heads_for(layer);
-        let extent = weights.config.rel_logits_width(layer);
-        let wr = weights
-            .f32_tensor(&format!("model.llm.layers.{layer}.attn.wr_du.weight"))
-            .expect("wr");
-        let scale = weights
-            .f32_tensor(&format!("model.llm.layers.{layer}.attn.rel_l2_clip.scale"))
-            .expect("rel clip scale");
-        let proj = weights
-            .f32_tensor(&format!(
-                "model.llm.layers.{layer}.attn.rel_logits_proj.proj"
-            ))
-            .expect("rel proj");
-        assert_eq!(proj.shape, vec![d_rel as u64, extent as u64]);
-        let x = normed_attention_input(&weights, pass, layer);
+        let heads = loaded.layer_configs[layer].head_count;
+        let wr = DenseTensor::load(
+            model,
+            &format!("model.llm.layers.{layer}.attn.wr_du.weight"),
+        );
+        let scale = DenseTensor::load(
+            model,
+            &format!("model.llm.layers.{layer}.attn.rel_l2_clip.scale"),
+        );
+        let proj = DenseTensor::load(
+            model,
+            &format!("model.llm.layers.{layer}.attn.rel_logits_proj.proj"),
+        );
+        let extent = proj.shape[1];
+        assert_eq!(proj.shape[0], d_rel);
+        let x = normed_attention_input(&loaded, pass, layer);
         let raw = common::attention_input(pass, layer);
         let expected = common::mechanism_values(
             pass,
@@ -759,7 +784,7 @@ fn relative_bias_matches_the_reference() {
 
         let mut states = rel_clip(&wr, &scale.values, &x, seq, d_rel, threshold);
         let mut wrong_states = rel_clip(&wr, &scale.values, &raw, seq, d_rel, threshold);
-        if weights.config.is_full(layer) {
+        if layer_is_full(&loaded, layer) {
             let mut scaled = vec![0.0f32; states.len()];
             log_scale_positions(
                 &mut scaled,
@@ -852,38 +877,37 @@ fn relative_bias_matches_the_reference() {
 /// dropping it is asserted too.
 #[test]
 fn sliding_short_convs_match_the_reference() {
-    let weights = weights();
+    let loaded = tiny();
+    let cfg = &loaded.config;
+    let model = &loaded.model;
     let doc = common::tiny_reference();
     let pass = common::tiny_pass(&doc, 0);
     let seq = common::seq_len(&doc);
-    let kernel = weights.config.conv_kernel_size;
+    let kernel = cfg.conv_kernel_size as usize;
     for layer in [0usize, 3] {
-        assert!(!weights.config.is_full(layer));
-        let kv_dim = weights.config.kv_dim_for(layer);
-        let normed = normed_attention_input(&weights, pass, layer);
+        assert!(!layer_is_full(&loaded, layer));
+        let geometry = &loaded.layer_configs[layer];
+        let kv_dim = geometry.head_kv * geometry.head_dim;
+        let normed = normed_attention_input(&loaded, pass, layer);
         let raw = common::attention_input(pass, layer);
         for (name, projection, conv) in [
             ("k", "attn.wk_dv.weight", "attn.k_sconv.weight"),
             ("v", "attn.wv_dv.weight", "attn.v_sconv.weight"),
         ] {
-            let proj = weights
-                .f32_tensor(&format!("model.llm.layers.{layer}.{projection}"))
-                .expect("kv projection");
-            let weight = weights
-                .f32_tensor(&format!("model.llm.layers.{layer}.{conv}"))
-                .expect("static conv");
-            assert_eq!(weight.shape, vec![kv_dim as u64, 1, kernel as u64]);
+            let proj = DenseTensor::load(model, &format!("model.llm.layers.{layer}.{projection}"));
+            let weight = DenseTensor::load(model, &format!("model.llm.layers.{layer}.{conv}"));
+            assert_eq!(weight.shape, vec![kv_dim, 1, kernel]);
             let expected = common::mechanism_values(
                 pass,
                 &format!("model.layers.{layer}.self_attn.{name}_proj.sconv"),
             );
 
-            let states = common::project_seq(&proj, &normed, seq);
+            let states = proj.project_seq(&normed, seq);
             let mut got = vec![0.0f32; states.len()];
             short_conv_static(&mut got, &states, &weight.values, seq, kv_dim, kernel)
                 .expect("static conv");
 
-            let raw_states = common::project_seq(&proj, &raw, seq);
+            let raw_states = proj.project_seq(&raw, seq);
             let mut wrong_input = vec![0.0f32; raw_states.len()];
             short_conv_static(
                 &mut wrong_input,
@@ -895,8 +919,8 @@ fn sliding_short_convs_match_the_reference() {
             )
             .expect("static conv");
 
-            let unweighted = norm_flat_unweighted(&weights, &raw);
-            let unweighted_states = common::project_seq(&proj, &unweighted, seq);
+            let unweighted = norm_flat_unweighted(cfg, &raw);
+            let unweighted_states = proj.project_seq(&unweighted, seq);
             let mut wrong_weight = vec![0.0f32; unweighted_states.len()];
             short_conv_static(
                 &mut wrong_weight,
@@ -969,35 +993,33 @@ fn sliding_short_convs_match_the_reference() {
 /// fully exercised.
 #[test]
 fn full_dynamic_convs_match_the_reference() {
-    let weights = weights();
+    let loaded = tiny();
+    let cfg = &loaded.config;
+    let model = &loaded.model;
     let doc = common::tiny_reference();
     let pass = common::tiny_pass(&doc, 0);
     let seq = common::seq_len(&doc);
-    let kernel = weights.config.conv_kernel_size;
-    let hidden = weights.config.hidden_size;
+    let kernel = cfg.conv_kernel_size as usize;
+    let hidden = cfg.hidden_size as usize;
     for layer in [5usize, 11] {
-        assert!(weights.config.is_full(layer));
-        let kv_heads = weights.config.kv_heads_for(layer);
-        let head_dim = weights.config.head_dim_for(layer);
-        let kv_dim = weights.config.kv_dim_for(layer);
+        assert!(layer_is_full(&loaded, layer));
+        let layer_geometry = &loaded.layer_configs[layer];
+        let kv_heads = layer_geometry.head_kv;
+        let head_dim = layer_geometry.head_dim;
+        let kv_dim = kv_heads * head_dim;
         for (name, query, norm, projection, conv) in [
             ("k", 1, "k_input_norm", "attn.wk_dv.weight", "attn.k_sconv"),
             ("v", 2, "v_input_norm", "attn.wv_dv.weight", "attn.v_sconv"),
         ] {
-            let proj = weights
-                .f32_tensor(&format!("model.llm.layers.{layer}.{projection}"))
-                .expect("kv projection");
-            let static_weight = weights
-                .f32_tensor(&format!("model.llm.layers.{layer}.{conv}.static_w"))
-                .expect("dynamic static taps");
-            let weight_proj = weights
-                .f32_tensor(&format!("model.llm.layers.{layer}.{conv}.weight_proj"))
-                .expect("dynamic tap projection");
-            assert_eq!(static_weight.shape, vec![kernel as u64, kv_dim as u64]);
-            assert_eq!(
-                weight_proj.shape,
-                vec![(kv_heads * kernel) as u64, hidden as u64]
+            let proj = DenseTensor::load(model, &format!("model.llm.layers.{layer}.{projection}"));
+            let static_weight =
+                DenseTensor::load(model, &format!("model.llm.layers.{layer}.{conv}.static_w"));
+            let weight_proj = DenseTensor::load(
+                model,
+                &format!("model.llm.layers.{layer}.{conv}.weight_proj"),
             );
+            assert_eq!(static_weight.shape, vec![kernel, kv_dim]);
+            assert_eq!(weight_proj.shape, vec![kv_heads * kernel, hidden]);
             let expected = common::mechanism_values(
                 pass,
                 &format!("model.layers.{layer}.self_attn.{name}_proj.sconv"),
@@ -1009,9 +1031,9 @@ fn full_dynamic_convs_match_the_reference() {
                 kernel,
             };
 
-            let normed = normed_attention_query(&weights, pass, layer, query, norm);
-            let states = common::project_seq(&proj, &normed, seq);
-            let dynamic = common::project_seq(&weight_proj, &normed, seq);
+            let normed = normed_attention_query(&loaded, pass, layer, query, norm);
+            let states = proj.project_seq(&normed, seq);
+            let dynamic = weight_proj.project_seq(&normed, seq);
             let mut got = vec![0.0f32; states.len()];
             short_conv_dynamic(&mut got, &states, &static_weight.values, &dynamic, geometry)
                 .expect("dynamic conv");
@@ -1019,9 +1041,9 @@ fn full_dynamic_convs_match_the_reference() {
             // A swapped query (the q input) and a dropped input norm are the
             // two wiring mistakes the full path invites; the perturbed
             // checkpoint makes both visible.
-            let swapped = normed_attention_query(&weights, pass, layer, 0, norm);
-            let swapped_states = common::project_seq(&proj, &swapped, seq);
-            let swapped_dynamic = common::project_seq(&weight_proj, &swapped, seq);
+            let swapped = normed_attention_query(&loaded, pass, layer, 0, norm);
+            let swapped_states = proj.project_seq(&swapped, seq);
+            let swapped_dynamic = weight_proj.project_seq(&swapped, seq);
             let mut query_error = vec![0.0f32; states.len()];
             short_conv_dynamic(
                 &mut query_error,
@@ -1037,9 +1059,9 @@ fn full_dynamic_convs_match_the_reference() {
                 &format!("model.layers.{layer}.attention_input"),
                 query,
             );
-            let unweighted = norm_flat_unweighted(&weights, &raw);
-            let unweighted_states = common::project_seq(&proj, &unweighted, seq);
-            let unweighted_dynamic = common::project_seq(&weight_proj, &unweighted, seq);
+            let unweighted = norm_flat_unweighted(cfg, &raw);
+            let unweighted_states = proj.project_seq(&unweighted, seq);
+            let unweighted_dynamic = weight_proj.project_seq(&unweighted, seq);
             let mut weight_error = vec![0.0f32; states.len()];
             short_conv_dynamic(
                 &mut weight_error,
@@ -1051,8 +1073,8 @@ fn full_dynamic_convs_match_the_reference() {
             .expect("dynamic conv");
 
             // The raw query, without any input norm, is the older mistake.
-            let raw_states = common::project_seq(&proj, &raw, seq);
-            let raw_dynamic = common::project_seq(&weight_proj, &raw, seq);
+            let raw_states = proj.project_seq(&raw, seq);
+            let raw_dynamic = weight_proj.project_seq(&raw, seq);
             let mut raw_error = vec![0.0f32; states.len()];
             short_conv_dynamic(
                 &mut raw_error,
@@ -1171,49 +1193,43 @@ fn halves_gate_up(gate_up: &[f32], experts: usize, moe: usize, hidden: usize) ->
 /// test; the wrong-layout check is the contiguous-halves reading of `w13`.
 #[test]
 fn softcapped_moe_matches_the_reference() {
-    let weights = weights();
+    let loaded = tiny();
+    let cfg = &loaded.config;
+    let model = &loaded.model;
     let doc = common::tiny_reference();
     let pass = common::tiny_pass(&doc, 0);
     let seq = common::seq_len(&doc);
-    let config = &weights.config;
-    let hidden = config.hidden_size;
-    let experts = config.n_routed_experts;
-    let moe = config.moe_intermediate_size;
-    let top_k = config.num_experts_per_tok;
-    let kernel = config.conv_kernel_size;
-    let route_scale = config.route_scale as f32;
-    let gate_cap = config.mlp_gate_softcap as f32;
-    let up_cap = config.mlp_up_softcap as f32;
+    let hidden = cfg.hidden_size as usize;
+    let experts = cfg.n_routed_experts as usize;
+    let moe = cfg.moe_intermediate_size as usize;
+    let top_k = cfg.num_experts_per_tok as usize;
+    let kernel = cfg.conv_kernel_size as usize;
+    let route_scale = cfg.route_scale as f32;
+    let gate_cap = cfg.mlp_gate_softcap as f32;
+    let up_cap = cfg.mlp_up_softcap as f32;
     for layer in [0usize, 3, 5, 11] {
         let raw = common::mechanism_values(pass, &format!("model.layers.{layer}.mlp_input"));
-        let norm = weights
-            .f32_tensor(&format!("model.llm.layers.{layer}.mlp_norm.weight"))
-            .expect("mlp norm");
-        let router_weight = weights
-            .f32_tensor(&format!("model.llm.layers.{layer}.mlp.gate.weight"))
-            .expect("router weight");
-        let bias = weights
-            .f32_tensor(&format!("model.llm.layers.{layer}.mlp.gate.bias"))
-            .expect("router bias");
-        let w13 = weights
-            .f32_tensor(&format!("model.llm.layers.{layer}.mlp.experts.w13_weight"))
-            .expect("expert gate/up");
-        let w2 = weights
-            .f32_tensor(&format!("model.llm.layers.{layer}.mlp.experts.w2_weight"))
-            .expect("expert down");
-        let conv_weight = weights
-            .f32_tensor(&format!("model.llm.layers.{layer}.mlp_sconv.weight"))
-            .expect("post-MLP convolution");
-        assert_eq!(router_weight.shape, vec![experts as u64, hidden as u64]);
-        assert_eq!(bias.shape, vec![experts as u64]);
-        assert_eq!(
-            w13.shape,
-            vec![experts as u64, (2 * moe) as u64, hidden as u64]
+        let norm = DenseTensor::load(model, &format!("model.llm.layers.{layer}.mlp_norm.weight"));
+        let router_weight =
+            DenseTensor::load(model, &format!("model.llm.layers.{layer}.mlp.gate.weight"));
+        let bias = DenseTensor::load(model, &format!("model.llm.layers.{layer}.mlp.gate.bias"));
+        let w13 = DenseTensor::load(
+            model,
+            &format!("model.llm.layers.{layer}.mlp.experts.w13_weight"),
         );
-        assert_eq!(w2.shape, vec![experts as u64, hidden as u64, moe as u64]);
-        assert_eq!(conv_weight.shape, vec![hidden as u64, 1, kernel as u64]);
+        let w2 = DenseTensor::load(
+            model,
+            &format!("model.llm.layers.{layer}.mlp.experts.w2_weight"),
+        );
+        let conv_weight =
+            DenseTensor::load(model, &format!("model.llm.layers.{layer}.mlp_sconv.weight"));
+        assert_eq!(router_weight.shape, vec![experts, hidden]);
+        assert_eq!(bias.shape, vec![experts]);
+        assert_eq!(w13.shape, vec![experts, 2 * moe, hidden]);
+        assert_eq!(w2.shape, vec![experts, hidden, moe]);
+        assert_eq!(conv_weight.shape, vec![hidden, 1, kernel]);
 
-        let x = norm_flat(&weights, &norm, &raw);
+        let x = norm_flat(cfg, &norm.values, &raw);
         let capture = common::router(pass, layer);
         let want_logits = common::json_values(&capture["logits"]);
         let want_selection = captured_selection(capture, seq, top_k);
@@ -1379,13 +1395,7 @@ fn softcapped_moe_matches_the_reference() {
 /// position at a time: the residual attends over the rows at each position.
 /// The stack rows are full-sequence tensors, and the epsilon is the block
 /// class's default 1e-6, not the config's `rms_norm_eps`.
-fn block_residual_seq(
-    weights: &InklingWeights,
-    stack: &[Vec<f32>],
-    query: &[f32],
-    seq: usize,
-) -> Vec<f32> {
-    let hidden = weights.config.hidden_size;
+fn block_residual_seq(hidden: usize, stack: &[Vec<f32>], query: &[f32], seq: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; seq * hidden];
     for position in 0..seq {
         let range = position * hidden..(position + 1) * hidden;
@@ -1410,36 +1420,31 @@ fn block_residual_seq(
 /// is not exercised.
 #[test]
 fn final_input_and_logits_match_the_reference() {
-    let weights = weights();
+    let loaded = tiny();
+    let cfg = &loaded.config;
+    let model = &loaded.model;
     let doc = common::tiny_reference();
     let pass = common::tiny_pass(&doc, 0);
     let seq = common::seq_len(&doc);
-    let config = &weights.config;
-    let hidden = config.hidden_size;
-    let vocab = config.vocab_size;
-    let last_layer = config.num_hidden_layers - 1;
-    let stride = config.n_layers_per_attn_res_block;
+    let hidden = cfg.hidden_size as usize;
+    let vocab = cfg.vocab_size as usize;
+    let last_layer = cfg.num_hidden_layers as usize - 1;
+    let stride = cfg.n_layers_per_attn_res_block as usize;
     assert!(stride > 0 && vocab > 0);
     assert_eq!(
-        config.vocab_size, config.unpadded_vocab_size,
+        cfg.vocab_size, cfg.unpadded_vocab_size,
         "the tiny head is untrimmed, so the trim boundary is unexercised"
     );
-    let block_layers: Vec<usize> = (0..config.num_hidden_layers)
+    let block_layers: Vec<usize> = (0..cfg.num_hidden_layers as usize)
         .filter(|layer| layer % stride == 0)
         .collect();
 
-    let query = weights
-        .f32_tensor("model.llm.attn_res.output_query")
-        .expect("final input query");
-    assert_eq!(query.shape, vec![hidden as u64]);
-    let norm = weights
-        .f32_tensor("model.llm.norm.weight")
-        .expect("output norm");
-    let unembed = weights
-        .f32_tensor("model.llm.unembed.weight")
-        .expect("unembed");
-    assert_eq!(unembed.shape, vec![vocab as u64, hidden as u64]);
-    let cap = config.final_logit_softcapping as f32;
+    let query = DenseTensor::load(model, "model.llm.attn_res.output_query");
+    assert_eq!(query.shape, vec![hidden]);
+    let norm = DenseTensor::load(model, "model.llm.norm.weight");
+    let unembed = DenseTensor::load(model, "model.llm.unembed.weight");
+    assert_eq!(unembed.shape, vec![vocab, hidden]);
+    let cap = cfg.final_logit_softcapping as f32;
 
     // The appended states are the inputs of the boundary layers.
     let mut stack: Vec<Vec<f32>> = block_layers
@@ -1448,12 +1453,12 @@ fn final_input_and_logits_match_the_reference() {
         .collect();
     stack.push(common::json_values(&pass["steps"][last_layer]["output"]));
     let rows = stack.len();
-    let final_out = block_residual_seq(&weights, &stack, &query.values, seq);
+    let final_out = block_residual_seq(cfg.hidden_size as usize, &stack, &query.values, seq);
     let expected_final = common::mechanism_values(pass, "model.final_input");
     let final_diff = max_abs_diff_checked(&final_out, &expected_final, "final input");
 
-    let normed = norm_flat(&weights, &norm, &final_out);
-    let mut logits = common::project_seq(&unembed, &normed, seq);
+    let normed = norm_flat(cfg, &norm.values, &final_out);
+    let mut logits = unembed.project_seq(&normed, seq);
     for value in &mut logits {
         *value = softcap(*value, cap);
     }
@@ -1466,9 +1471,10 @@ fn final_input_and_logits_match_the_reference() {
         .map(|&layer| common::json_values(&pass["steps"][layer]["output"]))
         .collect();
     wrong_stack.push(common::json_values(&pass["steps"][last_layer]["output"]));
-    let wrong_final = block_residual_seq(&weights, &wrong_stack, &query.values, seq);
-    let wrong_normed = norm_flat(&weights, &norm, &wrong_final);
-    let mut wrong_logits = common::project_seq(&unembed, &wrong_normed, seq);
+    let wrong_final =
+        block_residual_seq(cfg.hidden_size as usize, &wrong_stack, &query.values, seq);
+    let wrong_normed = norm_flat(cfg, &norm.values, &wrong_final);
+    let mut wrong_logits = unembed.project_seq(&wrong_normed, seq);
     for value in &mut wrong_logits {
         *value = softcap(*value, cap);
     }
@@ -1477,24 +1483,25 @@ fn final_input_and_logits_match_the_reference() {
 
     // Only the partial state, dropping the block stack.
     let partial_stack = vec![stack.last().expect("partial state").clone()];
-    let partial_only = block_residual_seq(&weights, &partial_stack, &query.values, seq);
-    let partial_normed = norm_flat(&weights, &norm, &partial_only);
-    let mut partial_logits = common::project_seq(&unembed, &partial_normed, seq);
+    let partial_only =
+        block_residual_seq(cfg.hidden_size as usize, &partial_stack, &query.values, seq);
+    let partial_normed = norm_flat(cfg, &norm.values, &partial_only);
+    let mut partial_logits = unembed.project_seq(&partial_normed, seq);
     for value in &mut partial_logits {
         *value = softcap(*value, cap);
     }
     let dropped_stack = max_abs_diff_checked(&partial_logits, &expected_logits, "partial only");
 
     // The final norm without its learned weight.
-    let unweighted = norm_flat_unweighted(&weights, &final_out);
-    let mut weight_logits = common::project_seq(&unembed, &unweighted, seq);
+    let unweighted = norm_flat_unweighted(cfg, &final_out);
+    let mut weight_logits = unembed.project_seq(&unweighted, seq);
     for value in &mut weight_logits {
         *value = softcap(*value, cap);
     }
     let dropped_weight = max_abs_diff_checked(&weight_logits, &expected_logits, "unweighted norm");
 
     // Logits without the softcap.
-    let raw_logits = common::project_seq(&unembed, &normed, seq);
+    let raw_logits = unembed.project_seq(&normed, seq);
     let no_softcap = max_abs_diff_checked(&raw_logits, &expected_logits, "no softcap");
 
     println!(

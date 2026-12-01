@@ -12,6 +12,7 @@
 //! multi-modal towers, and architectures outside llama/qwen/mistral/lfm2/lfm3,
 //! are rejected with [`LoadError::Unsupported`] rather than guessed at.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -19,9 +20,9 @@ use mantle_gemm::layout::{MAX_BLOCKS_PER_ROW, is_packed4_dtype};
 use mantle_gemm::quant::{QuantMat, build_packed4x8, build_quant_cache};
 use mantle_kernels::cpu;
 use mantle_model::{
-    ArchNames, ArchSpec, HFConfig, detect_arch, gomath, layer_rope_for_config,
-    layer_zero_tail_rope_for_config, load_hf_config_bytes, rope_scaling_for_config,
-    rotary_dim_for_config, round_float32_to_bf16,
+    ArchNames, ArchSpec, HFConfig, LayerGeometry, TensorWidth, detect_arch, gomath,
+    is_expert_companion, layer_rope_for_config, layer_zero_tail_rope_for_config,
+    load_hf_config_bytes, rope_scaling_for_config, rotary_dim_for_config, round_float32_to_bf16,
 };
 use mcf::{DType, SectionType};
 
@@ -61,6 +62,11 @@ pub enum LoadError {
     },
     /// The architecture or layer kind is outside this unit.
     Unsupported(String),
+    /// A native expert payload (NVFP4/MXFP8) that this build cannot decode.
+    NativeExpert {
+        name: String,
+        dtype: DType,
+    },
 }
 
 impl std::fmt::Display for LoadError {
@@ -77,6 +83,12 @@ impl std::fmt::Display for LoadError {
             Self::Shape { name, message } => write!(f, "{name}: {message}"),
             Self::Quant { name, message } => write!(f, "{name}: {message}"),
             Self::Unsupported(message) => write!(f, "unsupported: {message}"),
+            Self::NativeExpert { name, dtype } => {
+                write!(
+                    f,
+                    "{name}: native expert dtype {dtype} is not decodable yet"
+                )
+            }
         }
     }
 }
@@ -167,16 +179,8 @@ pub fn load_model(
     max_context: usize,
     opts: &LoadOptions,
 ) -> Result<Instance, LoadError> {
-    let path = path.as_ref();
-    let container = mcf::File::map(path)?;
-    let section = container
-        .section(SectionType::HF_CONFIG_JSON)
-        .ok_or_else(|| {
-            LoadError::Unsupported(format!("{}: missing HF config section", path.display()))
-        })?;
-    let config_json = container.section_data(section)?;
-    let model = ModelFile::map(path)?;
-    load_model_with_config(&model, config_json, max_context, opts)
+    let (model, cfg, spec) = map_and_detect(path.as_ref())?;
+    load_detected_model(&model, cfg, spec, None, max_context, opts)
 }
 
 /// Load from an already mapped [`ModelFile`] and the HF config bytes.
@@ -191,6 +195,64 @@ pub fn load_model_with_config(
 ) -> Result<Instance, LoadError> {
     let mut cfg = load_hf_config_bytes(config_json)?;
     let spec = detect_arch(&mut cfg)?;
+    load_detected_model(model, cfg, spec, None, max_context, opts)
+}
+
+/// A mapped container with its parsed config and detected architecture.
+///
+/// The shared front half of [`load_model`]: map, parse, detect, resolve the
+/// per-layer geometry and validate the inventory the spec declares.
+pub struct OpenedContainer {
+    pub model: ModelFile,
+    pub config: HFConfig,
+    pub spec: ArchSpec,
+    /// The per-layer attention geometry. Resolved for a spec that declares an
+    /// inventory, the architectures whose runtime fields are still being
+    /// built; empty otherwise, because those may need model inspection.
+    pub layer_configs: Vec<LayerLoadConfig>,
+}
+
+/// Map a container, parse its config, detect the architecture, resolve the
+/// per-layer geometry and validate the tensor inventory.
+pub fn open_container(path: impl AsRef<Path>) -> Result<OpenedContainer, LoadError> {
+    let (model, config, spec) = map_and_detect(path.as_ref())?;
+    validate_spec_inventory(&model, &config, &spec)?;
+    let layer_configs = if spec.inventory.is_some() {
+        resolve_layer_configs(&config, &spec)?
+    } else {
+        Vec::new()
+    };
+    Ok(OpenedContainer {
+        model,
+        config,
+        spec,
+        layer_configs,
+    })
+}
+
+fn map_and_detect(path: &Path) -> Result<(ModelFile, HFConfig, ArchSpec), LoadError> {
+    let container = mcf::File::map(path)?;
+    let section = container
+        .section(SectionType::HF_CONFIG_JSON)
+        .ok_or_else(|| {
+            LoadError::Unsupported(format!("{}: missing HF config section", path.display()))
+        })?;
+    let config_json = container.section_data(section)?;
+    let model = ModelFile::map(path)?;
+    let mut cfg = load_hf_config_bytes(config_json)?;
+    let spec = detect_arch(&mut cfg)?;
+    Ok((model, cfg, spec))
+}
+
+fn load_detected_model(
+    model: &ModelFile,
+    cfg: HFConfig,
+    spec: ArchSpec,
+    shared: Option<SharedTensors>,
+    max_context: usize,
+    opts: &LoadOptions,
+) -> Result<Instance, LoadError> {
+    validate_spec_inventory(model, &cfg, &spec)?;
     ensure_supported_arch(&spec)?;
     if (cfg.vision_config.is_some() || cfg.audio_encoder_config.is_some())
         && !matches!(spec.name.as_str(), "gemma4" | "qwen3_5")
@@ -199,7 +261,86 @@ pub fn load_model_with_config(
             "vision/audio towers are outside the dense text slice".to_string(),
         ));
     }
-    load_model_with_spec(model, cfg, &spec, None, max_context, opts)
+    load_model_with_spec(model, cfg, &spec, shared, max_context, opts)
+}
+
+/// Validate a container against the inventory its architecture spec declares.
+///
+/// A spec without an inventory is skipped, so this is a no-op for every
+/// architecture that predates the inventory hook. A missing name, a wrong
+/// shape, an expert companion, a native expert payload, or an unlisted tensor
+/// in the architecture's own namespace is an error naming the tensor.
+fn validate_spec_inventory(
+    model: &ModelFile,
+    cfg: &HFConfig,
+    spec: &ArchSpec,
+) -> Result<(), LoadError> {
+    let Some(inventory) = &spec.inventory else {
+        return Ok(());
+    };
+    for entry in model.tensors() {
+        if is_expert_companion(&entry.name) {
+            return Err(LoadError::Unsupported(format!(
+                "container carries the expert companion {}; a native expert payload \
+                 already folds it",
+                entry.name
+            )));
+        }
+    }
+    inventory
+        .validate_config(cfg)
+        .map_err(|message| LoadError::Shape {
+            name: "config".to_string(),
+            message,
+        })?;
+    let geometry: Vec<LayerGeometry> = resolve_layer_configs(cfg, spec)?
+        .iter()
+        .map(LayerLoadConfig::geometry)
+        .collect();
+    let expected: BTreeSet<String> = inventory.tensor_names(cfg).into_iter().collect();
+    for name in &expected {
+        let entry = model
+            .tensor(name)
+            .ok_or_else(|| LoadError::MissingTensor { name: name.clone() })?;
+        let want = inventory
+            .expected_shape(cfg, &geometry, name, TensorWidth::Logical)
+            .map_err(|message| LoadError::Shape {
+                name: name.clone(),
+                message,
+            })?;
+        let got: Vec<u64> = entry.shape.iter().map(|&dim| dim as u64).collect();
+        if got != want {
+            return Err(LoadError::Shape {
+                name: name.clone(),
+                message: format!("has shape {got:?}, expected {want:?}"),
+            });
+        }
+        if inventory.is_expert_tensor(cfg, name) {
+            match entry.dtype {
+                DType::F32 | DType::F16 | DType::BF16 => {}
+                dtype @ (DType::NVFP4 | DType::MXFP8) => {
+                    return Err(LoadError::NativeExpert {
+                        name: name.clone(),
+                        dtype,
+                    });
+                }
+                other => {
+                    return Err(LoadError::Unsupported(format!(
+                        "{name}: expert dtype {other} is not decoded by this loader"
+                    )));
+                }
+            }
+        }
+    }
+    for entry in model.tensors() {
+        if !expected.contains(&entry.name) && inventory.refuses_unlisted(cfg, &entry.name) {
+            return Err(LoadError::Unsupported(format!(
+                "{}: tensor is not in the {} inventory",
+                entry.name, spec.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Tensor-sharing inputs for a DSpark draft: the draft container carries
@@ -809,12 +950,16 @@ fn to_usize(value: i64, what: &str) -> Result<usize, LoadError> {
 }
 
 /// One layer's resolved attention configuration (Go's `layerLoadConfig`).
+///
+/// The loader derives every field once from the config; the forward builds
+/// its `Layer` from this and a gate reads the same values.
 #[derive(Clone, Debug)]
-struct LayerLoadConfig {
-    attn_type: String,
-    attn_window: usize,
-    head_kv: usize,
-    head_dim: usize,
+pub struct LayerLoadConfig {
+    pub attn_type: String,
+    pub attn_window: usize,
+    pub head_count: usize,
+    pub head_kv: usize,
+    pub head_dim: usize,
     attn_scale: f32,
     value_from_key: bool,
     apply_v_norm: bool,
@@ -822,6 +967,18 @@ struct LayerLoadConfig {
     store_full_kv: bool,
     rope_inv_freq: Option<Vec<f64>>,
     rope_attn_scale: f32,
+}
+
+impl LayerLoadConfig {
+    /// The widths an inventory checks tensor shapes against.
+    pub fn geometry(&self) -> LayerGeometry {
+        LayerGeometry {
+            full_attention: self.attn_type == "full_attention",
+            heads: self.head_count,
+            kv_heads: self.head_kv,
+            head_dim: self.head_dim,
+        }
+    }
 }
 
 fn build_layer_load_configs(
@@ -838,8 +995,9 @@ fn build_layer_load_configs(
             message: "num_attention_heads must be set".to_string(),
         });
     }
+    let default_head_count = to_usize(head_count, "num_attention_heads")?;
     let default_kv_heads = if cfg.num_key_value_heads <= 0 {
-        to_usize(head_count, "num_attention_heads")?
+        default_head_count
     } else {
         to_usize(cfg.num_key_value_heads, "num_key_value_heads")?
     };
@@ -849,6 +1007,7 @@ fn build_layer_load_configs(
         let mut lc = LayerLoadConfig {
             attn_type: "full_attention".to_string(),
             attn_window: 0,
+            head_count: default_head_count,
             head_kv: default_kv_heads,
             head_dim: default_head_dim,
             attn_scale: (1.0 / (default_head_dim as f64).sqrt()) as f32,
@@ -868,6 +1027,7 @@ fn build_layer_load_configs(
         if lc.attn_type == "sliding_attention" && cfg.sliding_window > 0 {
             lc.attn_window = to_usize(cfg.sliding_window, "sliding_window")?;
         }
+        apply_attention_type_geometry(&mut lc, cfg)?;
         if cfg.attention_multiplier != 0.0 {
             lc.attn_scale = cfg.attention_multiplier as f32;
         }
@@ -896,6 +1056,70 @@ fn build_layer_load_configs(
     }
     apply_gemma_shared_kv_config(&mut out, &layer_types, cfg, &spec.name)?;
     Ok((out, layer_types))
+}
+
+/// Applies the config's per-attention-type head overrides.
+///
+/// Only sliding layers have a per-type override today; a zero field keeps the
+/// base value. The score scale follows the resolved head dimension unless
+/// `attention_multiplier` overrides it later.
+fn apply_attention_type_geometry(
+    lc: &mut LayerLoadConfig,
+    cfg: &HFConfig,
+) -> Result<(), LoadError> {
+    if lc.attn_type != "sliding_attention" {
+        return Ok(());
+    }
+    if cfg.swa_num_attention_heads > 0 {
+        lc.head_count = to_usize(cfg.swa_num_attention_heads, "swa_num_attention_heads")?;
+    }
+    if cfg.swa_num_key_value_heads > 0 {
+        lc.head_kv = to_usize(cfg.swa_num_key_value_heads, "swa_num_key_value_heads")?;
+    }
+    if cfg.swa_head_dim > 0 {
+        lc.head_dim = to_usize(cfg.swa_head_dim, "swa_head_dim")?;
+    }
+    if lc.head_count == 0 || lc.head_dim == 0 {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: format!("layer type {} has zero heads or head_dim", lc.attn_type),
+        });
+    }
+    lc.attn_scale = (1.0 / (lc.head_dim as f64).sqrt()) as f32;
+    Ok(())
+}
+
+/// Resolve the per-layer attention geometry from a config, without a model.
+///
+/// This runs the same [`build_layer_load_configs`] a load runs, so a gate
+/// reads the values the forward uses rather than re-deriving them. A spec
+/// with an inventory requires an explicit or hidden-size-derived head
+/// dimension; model-based inference is not available here.
+pub fn resolve_layer_configs(
+    cfg: &HFConfig,
+    spec: &ArchSpec,
+) -> Result<Vec<LayerLoadConfig>, LoadError> {
+    let block_count = block_count_for_config(cfg, spec)?;
+    if cfg.num_attention_heads <= 0 {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: "num_attention_heads must be set".to_string(),
+        });
+    }
+    let head_dim = if cfg.head_dim > 0 {
+        cfg.head_dim
+    } else if cfg.hidden_size % cfg.num_attention_heads == 0 {
+        cfg.hidden_size / cfg.num_attention_heads
+    } else {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: "head_dim is unset and hidden_size is not divisible by the head count"
+                .to_string(),
+        });
+    };
+    let head_dim = to_usize(head_dim, "head_dim")?;
+    let (configs, _) = build_layer_load_configs(cfg, spec, block_count, head_dim)?;
+    Ok(configs)
 }
 
 /// Go's `usesGemmaAttentionFeatures`: gemma4 and gemma3n_text only.
@@ -3377,5 +3601,47 @@ mod tests {
         assert_eq!(bits64(inv[0]), "0x3ff0000000000000");
         let expected_last = 1.0 / gomath::pow(1_000_000.0, 126.0 / 128.0);
         assert_eq!(inv[63].to_bits(), expected_last.to_bits());
+    }
+
+    /// The tiny and published checkpoints set the sliding head counts equal to
+    /// the base values, so they cannot show that the per-type override applies
+    /// to sliding layers only. This config makes them differ.
+    #[test]
+    fn sliding_head_overrides_apply_per_layer_type() {
+        let raw = br#"{
+            "model_type": "inkling2_loop_text",
+            "hidden_size": 64, "num_hidden_layers": 6,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+            "swa_num_attention_heads": 3, "swa_num_key_value_heads": 1,
+            "swa_head_dim": 8, "sliding_window_size": 8,
+            "d_rel": 4, "rel_extent": 16, "conv_kernel_size": 4,
+            "n_routed_experts": 4, "moe_intermediate_size": 16,
+            "n_layers_per_attn_res_block": 3, "vocab_size": 64,
+            "unpadded_vocab_size": 64, "rms_norm_eps": 1e-6
+        }"#;
+        let mut cfg = load_hf_config_bytes(raw).expect("config");
+        let spec = detect_arch(&mut cfg).expect("architecture");
+        let configs = resolve_layer_configs(&cfg, &spec).expect("layer configs");
+        assert_eq!(configs.len(), 6);
+        assert_eq!(configs[0].attn_type, "sliding_attention");
+        assert_eq!(configs[0].attn_window, 8);
+        assert_eq!(
+            (
+                configs[0].head_count,
+                configs[0].head_kv,
+                configs[0].head_dim
+            ),
+            (3, 1, 8)
+        );
+        assert_eq!(configs[5].attn_type, "full_attention");
+        assert_eq!(configs[5].attn_window, 0);
+        assert_eq!(
+            (
+                configs[5].head_count,
+                configs[5].head_kv,
+                configs[5].head_dim
+            ),
+            (4, 2, 16)
+        );
     }
 }
