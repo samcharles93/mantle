@@ -55,7 +55,8 @@ use crate::{
 
 use super::{
     DeviceAttention, DeviceError, DeviceKv, DeviceKvStorage, DeviceLayer, DeviceModel,
-    DeviceShortConv, Resident, ResidentLayout, Scratch, branch_scale, host_embedding_row, shape,
+    DeviceShortConv, FfnActivation, Resident, ResidentLayout, Scratch, branch_scale,
+    host_embedding_row, shape,
 };
 
 /// What the last [`DeviceModel::prefill`] call did.
@@ -141,12 +142,47 @@ impl DeviceModel {
         if n < 2 {
             return Some("fewer than two tokens: the reference needs at least two rows".into());
         }
+        // The batch kernels run one SiLU FFN, one shared head geometry and its
+        // own KV per layer. Gemma 4 (`gemma4`) and every model with per-layer
+        // inputs, shared KV, a value stream from the key, the V head norm, a
+        // rounded block or a GELU FFN runs the exact per-token path instead,
+        // as the reference does for `gemma4`.
+        if self.per_layer.is_some() || self.arch == "gemma4" {
+            return Some(format!(
+                "architecture {} runs the exact token-by-token path",
+                self.arch
+            ));
+        }
+        let dims = &self.dims;
         for (index, layer) in self.layers.iter().enumerate() {
+            if layer.ffn_activation != FfnActivation::Silu {
+                return Some(format!(
+                    "layer {index}: batched prefill runs a SiLU feed-forward only"
+                ));
+            }
+            if layer.gemma4_round {
+                return Some(format!(
+                    "layer {index}: BF16 activation rounding runs the exact token-by-token path"
+                ));
+            }
             let Some(attention) = &layer.attention else {
                 continue;
             };
             if let Some(reason) = &attention.prefill_blocker {
                 return Some(reason.clone());
+            }
+            if !attention.owns_kv || attention.value_from_key || attention.v_ones.is_some() {
+                return Some(format!(
+                    "layer {index}: shared or derived K/V runs the exact token-by-token path"
+                ));
+            }
+            if attention.q_dim != dims.max_q_dim
+                || attention.kv_stride != dims.max_kv_stride
+                || layer.ffn_width != dims.max_ffn
+            {
+                return Some(format!(
+                    "layer {index}: per-layer widths differ from the model maximum"
+                ));
             }
             if !attention.kv_stride.is_multiple_of(32) {
                 return Some(format!(
@@ -391,9 +427,9 @@ impl Batch {
     fn new(cuda: &Cuda, model: &DeviceModel, n: usize) -> Result<Self, CudaError> {
         let dims = &model.dims;
         let hidden = dims.hidden;
-        let widest = hidden.max(dims.ffn).max(dims.q_dim);
+        let widest = hidden.max(dims.max_ffn).max(dims.max_q_dim);
         let blocks = widest.div_ceil(32);
-        let mut bf16_lens = vec![n * hidden, n * dims.q_dim, n * dims.ffn, hidden];
+        let mut bf16_lens = vec![n * hidden, n * dims.max_q_dim, n * dims.max_ffn, hidden];
         bf16_lens.sort_unstable();
         bf16_lens.dedup();
         let bf16 = bf16_lens
@@ -422,16 +458,16 @@ impl Batch {
             proj: cuda.alloc_f32(n * hidden)?,
             down: cuda.alloc_f32(n * hidden)?,
             branch: cuda.alloc_f32(n * hidden)?,
-            q: cuda.alloc_f32(n * dims.q_dim)?,
-            q_normed: cuda.alloc_f32(n * dims.q_dim)?,
-            attn: cuda.alloc_f32(n * dims.q_dim)?,
-            gate: cuda.alloc_f32(n * dims.q_dim)?,
-            k: cuda.alloc_f32(n * dims.kv_stride)?,
-            k_normed: cuda.alloc_f32(n * dims.kv_stride)?,
-            v: cuda.alloc_f32(n * dims.kv_stride)?,
-            up: cuda.alloc_f32(n * dims.ffn)?,
-            ffn_gate: cuda.alloc_f32(n * dims.ffn)?,
-            act: cuda.alloc_f32(n * dims.ffn)?,
+            q: cuda.alloc_f32(n * dims.max_q_dim)?,
+            q_normed: cuda.alloc_f32(n * dims.max_q_dim)?,
+            attn: cuda.alloc_f32(n * dims.max_q_dim)?,
+            gate: cuda.alloc_f32(n * dims.max_q_dim)?,
+            k: cuda.alloc_f32(n * dims.max_kv_stride)?,
+            k_normed: cuda.alloc_f32(n * dims.max_kv_stride)?,
+            v: cuda.alloc_f32(n * dims.max_kv_stride)?,
+            up: cuda.alloc_f32(n * dims.max_ffn)?,
+            ffn_gate: cuda.alloc_f32(n * dims.max_ffn)?,
+            act: cuda.alloc_f32(n * dims.max_ffn)?,
             last: cuda.alloc_f32(hidden)?,
             conv,
             gemm: GemmScratch {
@@ -824,9 +860,17 @@ fn run_attention_batch(
         ..
     } = batch;
 
+    // The batched path is gated to models whose layers own their KV, so both
+    // projections are resident here.
+    let (Some(wk), Some(wv)) = (attention.wk.as_ref(), attention.wv.as_ref()) else {
+        return Err(shape(
+            "prefill attention",
+            "a shared-KV layer cannot batch its projections",
+        ));
+    };
     gemm.project(scratch, &attention.wq, normed, q, n)?;
-    gemm.project(scratch, &attention.wk, normed, k, n)?;
-    gemm.project(scratch, &attention.wv, normed, v, n)?;
+    gemm.project(scratch, wk, normed, k, n)?;
+    gemm.project(scratch, wv, normed, v, n)?;
     if let Some(bias) = &attention.q_bias {
         add_bias_rows(cuda, q, bias, n, q_dim)?;
     }
