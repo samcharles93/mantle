@@ -43,9 +43,13 @@ from an earlier session:
    (`loader.rs`, `runtime.rs`, `forward.rs`, `prefill.rs`, the `model` crate a
    model runs through, or the app) run the Go-parity tier:
    `cargo test -p mantle-engine -p mantle-app --features full-parity`. It is
-   about 40 minutes, so per commit run it without `gemma_prefill` and
-   `inspect_matches_go`, and run the whole tier around any structural commit.
-   The default workspace run does not include this tier at all.
+   about 40 minutes, so per commit skip the two slow suites by **test name**,
+   copying these flags exactly:
+   `-- --skip gemma3_batched_prefill_tracks_token_by_token --skip inspect_matches_go`.
+   `--skip gemma_prefill` silently matches nothing: the file is `gemma_prefill.rs`,
+   but no test name contains that string, so that suite runs in full. Run the whole
+   tier around any structural commit. The default workspace run does not include
+   this tier at all.
 9. **Stop and ask on structural decisions.** A change that rewrites public
    structure (a new model type, a new container section, a new dependency) gets
    raised before it is built, not after.
