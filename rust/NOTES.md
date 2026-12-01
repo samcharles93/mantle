@@ -710,3 +710,25 @@ decoder independently of either implementation, plus the parity tier for every
 other model. What the loader change must not do is change the text path, and it
 does not: the tower is built after the decoder and nothing in the forward reads
 `Instance::vision`.
+
+## Two short-conv step forms, and why they are not one
+
+`ops::short_conv_static_step` / `short_conv_dynamic_step` (the Inkling path) and
+`forward::short_conv_token` (the decoder and the audio tower) both step a
+depthwise causal convolution with a shift register, and they stay apart because
+their arithmetic differs:
+
+- The `ops` form returns `(sum + x) / scale`, with `scale = sqrt(kernel + 1)` for
+  the static case: Inkling's post-conv normalisation.
+- The decoder's returns `sum`, adding nothing and dividing by nothing.
+
+Sharing the loop would mean a scale parameter and a tap-order parameter, to save
+about ten lines. Two parameters that only one caller ever sets is a worse API than
+the duplication, so the loops stay separate until a third caller wants one of them.
+
+The shared part is the glue, not the arithmetic: `short_conv_token` holds the
+in-projection, the gate multiply, the third-chunk multiply and the out-projection,
+and both the decoder and the audio tower call it.
+
+If the loops are ever merged and the last bits move, that is not a blocked path:
+under ADR-010 the gate becomes a measured bound rather than bit equality.
