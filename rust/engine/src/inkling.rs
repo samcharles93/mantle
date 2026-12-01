@@ -860,6 +860,75 @@ pub fn log_scale_positions(
     Ok(())
 }
 
+/// Shape of one relative-bias contraction, grouped so the primitive keeps a
+/// readable argument list.
+#[derive(Clone, Copy, Debug)]
+pub struct RelativeBiasGeometry {
+    pub heads: usize,
+    pub seq: usize,
+    pub kv_len: usize,
+    pub d_rel: usize,
+}
+
+/// The hidden-states-conditioned relative-position bias.
+///
+/// `states` is flat `[seq, heads, d_rel]` (the clipped relative states),
+/// `proj` is the container's `[d_rel, extent]` table, and `distances` is flat
+/// `[seq, kv_len]` holding `query position - key position`. Each head's state
+/// vector contracts with the table at the key's backward distance. Entries
+/// whose distance is negative or at least `extent` are exactly zero and are
+/// never used to index the table; `dst` is `[heads, seq, kv_len]`.
+pub fn relative_position_bias(
+    dst: &mut [f32],
+    states: &[f32],
+    proj: &F32Tensor,
+    geometry: RelativeBiasGeometry,
+    distances: &[i64],
+) -> Result<(), String> {
+    let RelativeBiasGeometry {
+        heads,
+        seq,
+        kv_len,
+        d_rel,
+    } = geometry;
+    let (proj_rows, extent) = proj.rows_cols()?;
+    if heads == 0
+        || proj_rows != d_rel
+        || states.len() != seq * heads * d_rel
+        || distances.len() != seq * kv_len
+        || dst.len() != heads * seq * kv_len
+    {
+        return Err(format!(
+            "inkling: relative bias shape mismatch: states {}, proj {:?}, \
+             {} distances, {} outputs",
+            states.len(),
+            proj.shape,
+            distances.len(),
+            dst.len()
+        ));
+    }
+    for head in 0..heads {
+        for query in 0..seq {
+            let state = &states[(query * heads + head) * d_rel..][..d_rel];
+            for key in 0..kv_len {
+                let distance = distances[query * kv_len + key];
+                let slot = (head * seq + query) * kv_len + key;
+                dst[slot] = if distance < 0 || distance as usize >= extent {
+                    0.0
+                } else {
+                    let column = distance as usize;
+                    state
+                        .iter()
+                        .enumerate()
+                        .map(|(row, value)| value * proj.values[row * extent + column])
+                        .sum()
+                };
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The block attention residual for several queries over one stack.
 ///
 /// `states` is row-major `rows * hidden`; it holds the block states plus the
@@ -1064,6 +1133,27 @@ mod inkling_tests {
         let want = 1.0 + 0.1 * (9.0f32 / 8.0).ln();
         assert!((one[0] - want).abs() < 1e-7);
         assert!(log_scale_positions(&mut out, &src, 2, &[0], 0.1, 8).is_err());
+    }
+
+    #[test]
+    fn relative_bias_zeroes_distances_outside_the_table() {
+        // proj [2, 3]: distance 0 -> [1, 0], 1 -> [0, 1], 2 -> [1, 1].
+        let proj = F32Tensor {
+            shape: vec![2, 3],
+            values: vec![1.0, 0.0, 1.0, 0.0, 1.0, 1.0],
+        };
+        let states = [1.0f32, 0.0, 0.0, 1.0];
+        let distances = [0i64, 1, 2, 3, -1, 0, 1, 5];
+        let mut out = [9.0f32; 8];
+        let geometry = RelativeBiasGeometry {
+            heads: 1,
+            seq: 2,
+            kv_len: 4,
+            d_rel: 2,
+        };
+        relative_position_bias(&mut out, &states, &proj, geometry, &distances)
+            .expect("relative bias");
+        assert_eq!(out, [1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
     }
 
     #[test]

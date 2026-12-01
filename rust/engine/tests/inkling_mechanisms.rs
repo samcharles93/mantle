@@ -7,8 +7,8 @@
 mod common;
 
 use mantle_engine::inkling::{
-    F32Tensor, InklingWeights, l2_clip_headwise, log_scale_positions, rms_norm, rms0,
-    scaled_l2_clip_headwise,
+    F32Tensor, InklingWeights, RelativeBiasGeometry, l2_clip_headwise, log_scale_positions,
+    relative_position_bias, rms_norm, rms0, scaled_l2_clip_headwise,
 };
 use mantle_testkit::max_abs_diff_checked;
 use serde_json::Value;
@@ -21,6 +21,11 @@ const PROJECTION_TOL: f32 = 1e-5;
 /// to a captured tensor. The 24-token value norm measures 4.8e-7, a few ulps;
 /// the smallest wrong-source error any such gate asserts against is 0.18.
 const ELEMENTWISE_TOL: f32 = 1e-5;
+
+/// Largest accepted deviation for the relative-bias contraction. Its four-term
+/// dot products land within 6e-9, while the smallest wrong-input error is
+/// 2.4e-5, so the bias gate can hold a tighter bound than the projections.
+const BIAS_TOL: f32 = 1e-7;
 
 fn weights() -> InklingWeights {
     InklingWeights::open(common::tiny_container()).expect("load tiny container")
@@ -548,5 +553,157 @@ fn relative_clip_matches_the_reference() {
                 "layer {layer} raw-input error {wrong_input:.3e} is not above the tolerance"
             );
         }
+    }
+}
+
+/// The relative contraction with the reference's distance clamp but without
+/// the out-of-range mask. The gate uses it to show that dropping the mask
+/// changes the output.
+fn bias_without_mask(
+    states: &[f32],
+    proj: &F32Tensor,
+    heads: usize,
+    seq: usize,
+    kv_len: usize,
+    d_rel: usize,
+    distances: &[i64],
+) -> Vec<f32> {
+    let (rows, extent) = proj.rows_cols().expect("proj shape");
+    assert_eq!(rows, d_rel);
+    let mut out = vec![0.0f32; heads * seq * kv_len];
+    for head in 0..heads {
+        for query in 0..seq {
+            let state = &states[(query * heads + head) * d_rel..][..d_rel];
+            for key in 0..kv_len {
+                let column = distances[query * kv_len + key].clamp(0, extent as i64 - 1) as usize;
+                out[(head * seq + query) * kv_len + key] = state
+                    .iter()
+                    .enumerate()
+                    .map(|(row, value)| value * proj.values[row * extent + column])
+                    .sum();
+            }
+        }
+    }
+    out
+}
+
+/// The relative-position bias on sliding and full layers.
+///
+/// The 24-token prompt reaches distances past both extents (8 sliding, 16
+/// full), so this gate covers the extent mask and the clamp, not only the
+/// negative-distance half. It asserts the masked region is exactly zero,
+/// compares the full bias against the capture, and checks that dropping the
+/// mask moves the output above the tolerance.
+#[test]
+fn relative_bias_matches_the_reference() {
+    let weights = weights();
+    let doc = common::tiny_reference();
+    let pass = common::tiny_pass(&doc, 0);
+    let seq = common::seq_len(&doc);
+    let d_rel = weights.config.d_rel;
+    let threshold = weights.config.rel_l2_clip_threshold as f32;
+    let alpha = weights.config.log_scaling_alpha as f32;
+    let floor = weights.config.log_scaling_n_floor;
+    let positions: Vec<usize> = (0..seq).collect();
+    let distances: Vec<i64> = (0..seq)
+        .flat_map(|query| (0..seq).map(move |key| query as i64 - key as i64))
+        .collect();
+    for layer in [0usize, 3, 5, 11] {
+        let heads = weights.config.heads_for(layer);
+        let extent = weights.config.rel_logits_width(layer);
+        let wr = weights
+            .f32_tensor(&format!("model.llm.layers.{layer}.attn.wr_du.weight"))
+            .expect("wr");
+        let scale = weights
+            .f32_tensor(&format!("model.llm.layers.{layer}.attn.rel_l2_clip.scale"))
+            .expect("rel clip scale");
+        let proj = weights
+            .f32_tensor(&format!(
+                "model.llm.layers.{layer}.attn.rel_logits_proj.proj"
+            ))
+            .expect("rel proj");
+        assert_eq!(proj.shape, vec![d_rel as u64, extent as u64]);
+        let x = normed_attention_input(&weights, pass, layer);
+        let raw = common::attention_input(pass, layer);
+        let expected = common::mechanism_values(
+            pass,
+            &format!("model.layers.{layer}.self_attn.relative_position_bias"),
+        );
+
+        let mut states = rel_clip(&wr, &scale.values, &x, seq, d_rel, threshold);
+        let mut wrong_states = rel_clip(&wr, &scale.values, &raw, seq, d_rel, threshold);
+        if weights.config.is_full(layer) {
+            let mut scaled = vec![0.0f32; states.len()];
+            log_scale_positions(
+                &mut scaled,
+                &states,
+                heads * d_rel,
+                &positions,
+                alpha,
+                floor,
+            )
+            .expect("log scale");
+            states = scaled;
+            let mut wrong = vec![0.0f32; wrong_states.len()];
+            log_scale_positions(
+                &mut wrong,
+                &wrong_states,
+                heads * d_rel,
+                &positions,
+                alpha,
+                floor,
+            )
+            .expect("log scale");
+            wrong_states = wrong;
+        }
+
+        let geometry = RelativeBiasGeometry {
+            heads,
+            seq,
+            kv_len: seq,
+            d_rel,
+        };
+        let mut got = vec![0.0f32; heads * seq * seq];
+        relative_position_bias(&mut got, &states, &proj, geometry, &distances)
+            .expect("relative bias");
+        let mut wrong = vec![0.0f32; heads * seq * seq];
+        relative_position_bias(&mut wrong, &wrong_states, &proj, geometry, &distances)
+            .expect("relative bias");
+
+        // The capture's zeros must be exactly the masked distances, and the
+        // gate's own masked entries must be exactly zero.
+        let mut masked = 0usize;
+        for head in 0..heads {
+            for query in 0..seq {
+                for key in 0..seq {
+                    let distance = distances[query * seq + key];
+                    if distance < 0 || distance as usize >= extent {
+                        let slot = (head * seq + query) * seq + key;
+                        assert_eq!(got[slot], 0.0, "layer {layer} masked bias is not zero");
+                        assert_eq!(expected[slot], 0.0, "layer {layer} capture is not zero");
+                        masked += 1;
+                    }
+                }
+            }
+        }
+        assert!(masked > 0, "layer {layer} has no masked distances");
+
+        let diff = max_abs_diff_checked(&got, &expected, "relative bias");
+        let without_mask = bias_without_mask(&states, &proj, heads, seq, seq, d_rel, &distances);
+        let dropped = max_abs_diff_checked(&without_mask, &expected, "mask dropped");
+        let wrong_input = max_abs_diff_checked(&wrong, &expected, "raw attention input");
+        println!(
+            "relative bias layer {layer} (extent {extent}): max |diff| {diff:.3e}, \
+             mask dropped {dropped:.3e}, raw input {wrong_input:.3e}, masked slots {masked}"
+        );
+        assert!(diff < BIAS_TOL, "layer {layer} bias {diff:.3e}");
+        assert!(
+            BIAS_TOL < dropped,
+            "layer {layer} dropped-mask error {dropped:.3e} is not above the tolerance"
+        );
+        assert!(
+            BIAS_TOL < wrong_input,
+            "layer {layer} raw-input error {wrong_input:.3e} is not above the tolerance"
+        );
     }
 }

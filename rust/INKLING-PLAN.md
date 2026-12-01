@@ -179,10 +179,16 @@ Recorded from the first review pass so the next stage does not relitigate them:
   change; the old numbers do not carry over.
 - The relative-bias capture zeroes exactly the masked distances and nothing
   else: on sliding layers 1648 of 2304 slots (negative distance and distance
-  at or above 8), on full layers 1248 (at or above 16). A bias gate must
+  at or above 8), on full layers 1248 (the same negative-distance half plus
+  distance at or above 16). A bias gate must
   compare the whole tensor and, separately, show that a clamp-and-gather
   without the mask moves the output above its tolerance; the mask is doing
   real work on 54 to 72 percent of the tensor.
+- The bias gate holds a tighter tolerance (1e-7) than the projection gates
+  (1e-5). Its contraction is only `d_rel` terms, so it matches the capture to
+  6e-9, but the raw-input signal at the bias output is small: 2.4e-5 on
+  layer 0. At 1e-5 the wrong-input check would pass with only 2.4x margin;
+  at 1e-7 it keeps about 240x.
 - `passes = 1` being the plain model is an assumption, not a verified fact: the
   one-pass fixture runs the loop layer classes with the message path disabled.
   It is still the right first gate, but do not state equality as measured.
@@ -294,9 +300,11 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
   - relative-state clip, layers 0 and 3 (sliding): 7.5e-8 and 8.9e-8; layers
     5 and 11 (full, with the log scale): 1.0e-7 and 1.2e-7; raw input 5.4e-4
     to 0.25.
-- Next, in order: relative bias; then the four convolution states, the
-  softcapped MoE, the final input attention, the head trim, and the pass-1
-  layer diff.
+  - relative bias, layers 0 and 3 (sliding, extent 8): 3.7e-9 and 2.8e-9;
+    layers 5 and 11 (full, extent 16): 5.6e-9 at a 1e-7 tolerance. Dropping
+    the mask is 1.7e-2 to 2.2e-2 off; the raw input is 2.4e-5 to 1.4e-2 off.
+- Next, in order: the four convolution states, the softcapped MoE, the final
+  input attention, the head trim, and the pass-1 layer diff.
 - Not started and needed before the layer diff: the wiring decision (extend
   `Layer`/`Instance`, whose `ffn_up`/`ffn_gate`/`ffn_down` and `attn_norm` are
   mandatory and have no Inkling tensor, or a separate Inkling model).
