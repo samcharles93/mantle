@@ -194,11 +194,12 @@ pub struct MoEExpert {
 
 /// Stacked expert tensors: `gate_up` is `[experts, 2*intermediate, hidden]`
 /// with even rows gate and odd rows up; `down` is `[experts, hidden,
-/// intermediate]`. The weights are flattened views over the rank-3 payloads.
+/// intermediate]`. The mats are flattened views over the rank-3 payloads;
+/// the loader admits only dense stacked experts.
 #[derive(Clone)]
 pub struct StackedExperts {
-    pub gate_up: Weight,
-    pub down: Weight,
+    pub gate_up: Mat,
+    pub down: Mat,
     pub experts: usize,
     pub intermediate: usize,
 }

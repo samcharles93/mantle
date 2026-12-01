@@ -591,7 +591,7 @@ pub fn load_hf_config_bytes(raw: &[u8]) -> Result<HFConfig, ModelError> {
     if cfg.hidden_size == 0 && cfg.block_dim > 0 {
         cfg.hidden_size = cfg.block_dim;
     }
-    finish_inkling_config(&mut cfg);
+    finish_inkling_config(&mut cfg)?;
     Ok(cfg)
 }
 
@@ -710,10 +710,10 @@ fn normalize_inkling_config(root: &mut Value) {
     }
 }
 
-/// Fills the Inkling fields a config may omit.
-fn finish_inkling_config(cfg: &mut HFConfig) {
+/// Fills the Inkling fields a config may omit and normalises its layer types.
+fn finish_inkling_config(cfg: &mut HFConfig) -> Result<(), ModelError> {
     if !is_inkling2_loop_config(cfg) {
-        return;
+        return Ok(());
     }
     if cfg.layer_types.is_empty() {
         // The reference derives the list from the layer index, not from
@@ -729,18 +729,25 @@ fn finish_inkling_config(cfg: &mut HFConfig) {
             .collect();
     } else {
         // The checkpoint spells its layer types `hybrid` / `hybrid_sliding`.
-        // Everything downstream works with the generic names.
-        for kind in &mut cfg.layer_types {
-            *kind = if kind == "hybrid" {
-                "full_attention".to_string()
-            } else {
-                "sliding_attention".to_string()
+        // Everything downstream works with the generic names; any other
+        // spelling is an architecture this build does not know.
+        for (layer, kind) in cfg.layer_types.iter_mut().enumerate() {
+            *kind = match kind.as_str() {
+                "hybrid" => "full_attention".to_string(),
+                "hybrid_sliding" => "sliding_attention".to_string(),
+                other => {
+                    return Err(ModelError::UnsupportedLayerType {
+                        layer,
+                        value: other.to_string(),
+                    });
+                }
             };
         }
     }
     if cfg.hidden_activation.is_empty() {
         cfg.hidden_activation = "silu".to_string();
     }
+    Ok(())
 }
 
 /// Fills missing numeric and structural fields from a nested `text_config`.
@@ -1045,8 +1052,7 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
         model_type.contains(needle) || archs.iter().any(|arch| arch.contains(needle))
     };
 
-    // Most MoE models are not supported yet. AFMoE, Gemma4 and Inkling are
-    // explicit.
+    // Most MoE models are rejected. AFMoE, Gemma4 and Inkling are explicit.
     if has_moe(cfg) && !has_arch("afmoe") && !has_arch("gemma4") && !has_arch("inkling2_loop") {
         return Err(ModelError::MoeUnsupported);
     }
@@ -1055,8 +1061,8 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
         return Err(ModelError::Dspark);
     }
     if has_arch("inkling2_loop") {
-        // The spec names and inventories the tensors; the loader rejects the
-        // architecture until its runtime block exists.
+        // The spec names and inventories the tensors; `ensure_supported_arch`
+        // rejects the architecture because this build has no forward for it.
         return Ok(inkling2_spec());
     }
     if has_arch("falcon_h1") {

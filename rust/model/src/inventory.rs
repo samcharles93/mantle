@@ -27,6 +27,8 @@ pub struct LayerGeometry {
     pub heads: usize,
     pub kv_heads: usize,
     pub head_dim: usize,
+    /// Relative-bias width: the sliding window or `rel_extent`.
+    pub rel_bias_extent: usize,
 }
 
 /// An architecture's full tensor set.

@@ -71,8 +71,8 @@ pub enum LoadError {
     },
     /// The architecture or layer kind is outside this unit.
     Unsupported(String),
-    /// A native expert payload (NVFP4/MXFP8) that this build cannot decode.
-    NativeExpert {
+    /// A dtype this build cannot decode.
+    UnsupportedDtype {
         name: String,
         dtype: DType,
     },
@@ -92,11 +92,8 @@ impl std::fmt::Display for LoadError {
             Self::Shape { name, message } => write!(f, "{name}: {message}"),
             Self::Quant { name, message } => write!(f, "{name}: {message}"),
             Self::Unsupported(message) => write!(f, "unsupported: {message}"),
-            Self::NativeExpert { name, dtype } => {
-                write!(
-                    f,
-                    "{name}: native expert dtype {dtype} is not decodable yet"
-                )
+            Self::UnsupportedDtype { name, dtype } => {
+                write!(f, "{name}: dtype {dtype} is not supported by this build")
             }
         }
     }
@@ -188,8 +185,15 @@ pub fn load_model(
     max_context: usize,
     opts: &LoadOptions,
 ) -> Result<Instance, LoadError> {
-    let (model, cfg, spec) = map_and_detect(path.as_ref())?;
-    load_detected_model(&model, cfg, spec, None, max_context, opts)
+    let opened = open_container(path)?;
+    load_opened_model(
+        &opened.model,
+        opened.config,
+        opened.spec,
+        None,
+        max_context,
+        opts,
+    )
 }
 
 /// Load from an already mapped [`ModelFile`] and the HF config bytes.
@@ -204,20 +208,21 @@ pub fn load_model_with_config(
 ) -> Result<Instance, LoadError> {
     let mut cfg = load_hf_config_bytes(config_json)?;
     let spec = detect_arch(&mut cfg)?;
-    load_detected_model(model, cfg, spec, None, max_context, opts)
+    validate_spec_inventory(model, &cfg, &spec)?;
+    load_opened_model(model, cfg, spec, None, max_context, opts)
 }
 
 /// A mapped container with its parsed config and detected architecture.
 ///
-/// The shared front half of [`load_model`]: map, parse, detect, resolve the
-/// per-layer geometry and validate the inventory the spec declares.
+/// [`load_model`] starts here: map, parse, detect, resolve the per-layer
+/// geometry and validate the inventory the spec declares.
 pub struct OpenedContainer {
     pub model: ModelFile,
     pub config: HFConfig,
     pub spec: ArchSpec,
     /// The per-layer attention geometry. Resolved for a spec that declares an
-    /// inventory, the architectures whose runtime fields are still being
-    /// built; empty otherwise, because those may need model inspection.
+    /// inventory; empty otherwise, because other architectures may need model
+    /// inspection to infer their head dimension.
     pub layer_configs: Vec<LayerLoadConfig>,
 }
 
@@ -253,7 +258,7 @@ fn map_and_detect(path: &Path) -> Result<(ModelFile, HFConfig, ArchSpec), LoadEr
     Ok((model, cfg, spec))
 }
 
-fn load_detected_model(
+fn load_opened_model(
     model: &ModelFile,
     cfg: HFConfig,
     spec: ArchSpec,
@@ -261,7 +266,6 @@ fn load_detected_model(
     max_context: usize,
     opts: &LoadOptions,
 ) -> Result<Instance, LoadError> {
-    validate_spec_inventory(model, &cfg, &spec)?;
     ensure_supported_arch(&spec)?;
     let declared_vision = cfg.vision_config.is_some();
     let audio_config = declared_audio_config(model, &cfg)?;
@@ -354,7 +358,7 @@ fn validate_spec_inventory(
             match entry.dtype {
                 DType::F32 | DType::F16 | DType::BF16 => {}
                 dtype @ (DType::NVFP4 | DType::MXFP8) => {
-                    return Err(LoadError::NativeExpert {
+                    return Err(LoadError::UnsupportedDtype {
                         name: name.clone(),
                         dtype,
                     });
@@ -999,6 +1003,9 @@ pub struct LayerLoadConfig {
     pub head_count: usize,
     pub head_kv: usize,
     pub head_dim: usize,
+    /// The relative-bias projection width: the sliding window on sliding
+    /// layers, `rel_extent` on full ones.
+    pub rel_bias_extent: usize,
     attn_scale: f32,
     value_from_key: bool,
     apply_v_norm: bool,
@@ -1016,6 +1023,7 @@ impl LayerLoadConfig {
             heads: self.head_count,
             kv_heads: self.head_kv,
             head_dim: self.head_dim,
+            rel_bias_extent: self.rel_bias_extent,
         }
     }
 }
@@ -1049,6 +1057,7 @@ fn build_layer_load_configs(
             head_count: default_head_count,
             head_kv: default_kv_heads,
             head_dim: default_head_dim,
+            rel_bias_extent: 0,
             attn_scale: (1.0 / (default_head_dim as f64).sqrt()) as f32,
             value_from_key: false,
             apply_v_norm: false,
@@ -1066,6 +1075,11 @@ fn build_layer_load_configs(
         if lc.attn_type == "sliding_attention" && cfg.sliding_window > 0 {
             lc.attn_window = to_usize(cfg.sliding_window, "sliding_window")?;
         }
+        lc.rel_bias_extent = if lc.attn_type == "full_attention" {
+            to_usize(cfg.rel_extent.max(0), "rel_extent")?
+        } else {
+            lc.attn_window
+        };
         apply_attention_type_geometry(&mut lc, cfg)?;
         if cfg.attention_multiplier != 0.0 {
             lc.attn_scale = cfg.attention_multiplier as f32;
@@ -2755,9 +2769,9 @@ pub(crate) fn load_moe_layer(
                     message: "gate/up row count overflow".to_string(),
                 })?;
             let gate_up =
-                load_stacked_weight(model, &gate_up_name, [num_experts, gate_up_rows, hidden])?;
+                load_stacked_mat(model, &gate_up_name, [num_experts, gate_up_rows, hidden])?;
             let down =
-                load_stacked_weight(model, &down_name, [num_experts, hidden, moe_intermediate])?;
+                load_stacked_mat(model, &down_name, [num_experts, hidden, moe_intermediate])?;
             MoEExperts::Interleaved(Box::new(StackedExperts {
                 gate_up,
                 down,
@@ -2776,7 +2790,7 @@ pub(crate) fn load_moe_layer(
                 return Err(LoadError::Shape {
                     name: "config".to_string(),
                     message: format!(
-                        "layer {layer}: softcapped SwiGLU needs finite non-zero caps, got                          {gate_cap} and {up_cap}"
+                        "layer {layer}: softcapped SwiGLU needs finite non-zero caps, got {gate_cap} and {up_cap}"
                     ),
                 });
             }
@@ -2804,12 +2818,8 @@ pub(crate) fn load_moe_layer(
     })
 }
 
-/// A dense stacked expert payload as a flattened weight view.
-fn load_stacked_weight(
-    model: &ModelFile,
-    name: &str,
-    want: [usize; 3],
-) -> Result<Weight, LoadError> {
+/// A dense stacked expert payload as a flattened matrix view.
+fn load_stacked_mat(model: &ModelFile, name: &str, want: [usize; 3]) -> Result<Mat, LoadError> {
     let entry = model.tensor(name).ok_or_else(|| LoadError::MissingTensor {
         name: name.to_string(),
     })?;
@@ -2820,14 +2830,8 @@ fn load_stacked_weight(
         });
     }
     match entry.dtype {
-        DType::F32 | DType::BF16 | DType::F16 => {
-            let mat = Mat::from_model_flattened(model, name)?;
-            Ok(Weight::Dense {
-                name: name.to_string(),
-                mat,
-            })
-        }
-        dtype @ (DType::NVFP4 | DType::MXFP8) => Err(LoadError::NativeExpert {
+        DType::F32 | DType::BF16 | DType::F16 => Ok(Mat::from_model_flattened(model, name)?),
+        dtype @ (DType::NVFP4 | DType::MXFP8) => Err(LoadError::UnsupportedDtype {
             name: name.to_string(),
             dtype,
         }),
@@ -3745,6 +3749,53 @@ mod tests {
         assert_eq!(bits64(inv[0]), "0x3ff0000000000000");
         let expected_last = 1.0 / gomath::pow(1_000_000.0, 126.0 / 128.0);
         assert_eq!(inv[63].to_bits(), expected_last.to_bits());
+    }
+
+    /// The softcapped activation refuses zero caps, and the message has no
+    /// formatting artefacts.
+    #[test]
+    fn softcapped_activation_requires_caps() {
+        let container =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/inkling/tiny-model/tiny.mcf");
+        let opened = open_container(&container).expect("open container");
+        let mut cfg = opened.config.clone();
+        cfg.mlp_gate_softcap = 0.0;
+        let error = match load_moe_layer(
+            &opened.model,
+            &cfg,
+            &opened.spec,
+            0,
+            &LoadOptions::default(),
+        ) {
+            Ok(_) => panic!("zero caps must be refused"),
+            Err(error) => error.to_string(),
+        };
+        assert_eq!(
+            error,
+            "config: layer 0: softcapped SwiGLU needs finite non-zero caps, got 0 and 25"
+        );
+    }
+
+    /// A config with no `layer_types` derives them from the layer index:
+    /// full attention exactly at layers 5, 11, 17 and 23.
+    #[test]
+    fn derived_layer_types_are_full_every_sixth_layer() {
+        let raw = br#"{
+            "model_type": "inkling2_loop_text",
+            "hidden_size": 64, "num_hidden_layers": 24,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+            "sliding_window": 8
+        }"#;
+        let mut cfg = load_hf_config_bytes(raw).expect("config");
+        let spec = detect_arch(&mut cfg).expect("architecture");
+        let configs = resolve_layer_configs(&cfg, &spec).expect("layer configs");
+        let full: Vec<usize> = configs
+            .iter()
+            .enumerate()
+            .filter(|(_, config)| config.attn_type == "full_attention")
+            .map(|(layer, _)| layer)
+            .collect();
+        assert_eq!(full, [5, 11, 17, 23]);
     }
 
     /// The tiny and published checkpoints set the sliding head counts equal to

@@ -30,6 +30,8 @@ pub enum ModelError {
     OddHeadDim(i64),
     /// Zero-tail partial RoPE only supports the default rope type.
     ZeroTailRopeType(String),
+    /// A layer type outside the architecture's declared spellings.
+    UnsupportedLayerType { layer: usize, value: String },
 }
 
 impl fmt::Display for ModelError {
@@ -58,6 +60,12 @@ impl fmt::Display for ModelError {
             }
             Self::ZeroTailRopeType(name) => {
                 write!(f, "zero-tail rope does not support rope_type {name:?}")
+            }
+            Self::UnsupportedLayerType { layer, value } => {
+                write!(
+                    f,
+                    "layer_types[{layer}]={value:?} is not a supported layer type"
+                )
             }
         }
     }

@@ -9,25 +9,15 @@
 //! - sliding layers carry a depthwise `k_sconv`/`v_sconv` weight, full layers
 //!   carry a static tap table plus a per-head dynamic projection.
 //!
-//! Per-layer head counts and widths come from [`LayerGeometry`], which the
-//! loader resolves from the config's per-attention-type overrides. The one
-//! width that has no runtime field yet is the relative-bias extent; it is
-//! derived here from the layer type.
+//! Per-layer head counts, widths and the relative-bias extent come from
+//! [`LayerGeometry`], which the loader resolves from the config's
+//! per-attention-type overrides.
 
 use crate::arch::HFConfig;
 use crate::inventory::{LayerGeometry, TensorInventory, TensorWidth};
 
 fn as_usize(value: i64) -> usize {
     usize::try_from(value).unwrap_or(0)
-}
-
-/// Bias width of a layer's relative-state projection.
-fn rel_logits_width(cfg: &HFConfig, geometry: &LayerGeometry) -> usize {
-    if geometry.full_attention {
-        as_usize(cfg.rel_extent)
-    } else {
-        as_usize(cfg.sliding_window)
-    }
 }
 
 fn tensor_names(cfg: &HFConfig) -> Vec<String> {
@@ -179,7 +169,7 @@ fn expected_shape(
         "attn.wk_dv.weight" | "attn.wv_dv.weight" => vec![layer_kv_dim, h],
         "attn.wo_ud.weight" => vec![h, layer_q_dim],
         "attn.wr_du.weight" => vec![layer_heads * d_rel, h],
-        "attn.rel_logits_proj.proj" => vec![d_rel, rel_logits_width(cfg, geometry) as u64],
+        "attn.rel_logits_proj.proj" => vec![d_rel, geometry.rel_bias_extent as u64],
         "attn.attn_sink_proj.weight" => vec![layer_heads, h],
         "attn.q_l2_clip.scale" => vec![layer_heads, layer_head_dim],
         "attn.rel_l2_clip.scale" => vec![layer_heads, d_rel],

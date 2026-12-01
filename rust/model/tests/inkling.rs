@@ -60,13 +60,14 @@ fn published_config_detects_and_parses() {
     assert_eq!(cfg.num_attention_heads, 24);
     assert_eq!(cfg.num_key_value_heads, 8);
     assert_eq!(cfg.vocab_size, 201024);
-    // Full attention every sixth layer; the rest are sliding.
-    let full = cfg
+    // Full attention every sixth layer; the rest are sliding. The published
+    // config has no `layer_types`, so this also covers the derived list.
+    let full: Vec<usize> = cfg
         .layer_types
         .iter()
-        .filter(|kind| kind.as_str() == "full_attention")
-        .count();
-    if !cfg.layer_types.is_empty() {
-        assert_eq!(full, 4, "layers 5, 11, 17, 23 are the global ones");
-    }
+        .enumerate()
+        .filter(|(_, kind)| kind.as_str() == "full_attention")
+        .map(|(layer, _)| layer)
+        .collect();
+    assert_eq!(full, [5, 11, 17, 23]);
 }

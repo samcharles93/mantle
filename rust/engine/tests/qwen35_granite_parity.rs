@@ -548,8 +548,21 @@ fn moe_tensors(layer: &Layer) -> Option<Vec<TensorRef>> {
         // No container in this fixture set stacks its experts; the shapes are
         // still reported so a stacked checkpoint compares field by field.
         MoEExperts::Interleaved(stacked) => {
-            out.push(weight_ref(&field("experts_gate_up"), &stacked.gate_up));
-            out.push(weight_ref(&field("experts_down"), &stacked.down));
+            for (name, matrix) in [
+                ("experts_gate_up", &stacked.gate_up),
+                ("experts_down", &stacked.down),
+            ] {
+                out.push(TensorRef {
+                    field: field(name),
+                    // `Mat` carries no name; the assertion compares field,
+                    // shape and dtype, so the label stands in for it.
+                    name: field(name),
+                    dtype: format!("{}", matrix.dtype),
+                    rows: matrix.rows,
+                    cols: matrix.cols,
+                    stride: matrix.stride,
+                });
+            }
         }
     }
     out.sort_by(|a, b| a.field.cmp(&b.field));

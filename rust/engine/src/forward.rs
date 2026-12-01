@@ -3147,152 +3147,177 @@ fn l2_norm_in_place(x: &mut [f32]) {
     }
 }
 
+/// Caller-owned buffers for one routed block.
+pub(crate) struct MoeScratch<'a> {
+    pub logits: &'a mut [f32],
+    pub indices: &'a mut [usize],
+    pub weights: &'a mut [f32],
+    pub out: &'a mut [f32],
+    pub gate_up: &'a mut [f32],
+    pub act: &'a mut [f32],
+    pub expert_out: &'a mut [f32],
+    pub up: &'a mut [f32],
+    pub gate: &'a mut [f32],
+}
+
+/// The widest expert (and shared-expert) activation a block needs, and the
+/// gate/up width the stacked layout writes.
+fn moe_scratch_widths(block: &MoELayer) -> (usize, usize) {
+    let shared = block
+        .shared
+        .as_ref()
+        .map_or(0, |shared| shared.intermediate);
+    match &block.experts {
+        MoEExperts::Separate(experts) => {
+            let intermediate = experts
+                .iter()
+                .map(|expert| expert.up.rows())
+                .max()
+                .unwrap_or(0);
+            (intermediate.max(shared), 0)
+        }
+        MoEExperts::Interleaved(stacked) => {
+            (stacked.intermediate.max(shared), 2 * stacked.intermediate)
+        }
+    }
+}
+
 /// Runs one routed block for a single token.
 ///
 /// The caller owns the buffers: `logits` is `[experts]`, `indices` and
 /// `weights` are `[top_k]`, and `out` is `[hidden]`. The router matvec stays
 /// in the engine; [`select_routed_experts`] owns the selection.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_block(
     block: &MoELayer,
     hidden: usize,
     x: &[f32],
     quant_q16: &mut [i16],
     quant_scales: &mut [f32],
-    logits: &mut [f32],
-    indices: &mut [usize],
-    weights: &mut [f32],
-    out: &mut [f32],
+    scratch: &mut MoeScratch<'_>,
 ) -> Result<(), ForwardError> {
     let experts = block.experts.len();
+    let top_k = block.top_k;
+    let (intermediate, gate_up_len) = moe_scratch_widths(block);
     if experts == 0
         || hidden == 0
         || x.len() < hidden
-        || logits.len() < experts
-        || indices.len() < block.top_k
-        || weights.len() < block.top_k
-        || out.len() < hidden
+        || scratch.logits.len() < experts
+        || scratch.indices.len() < top_k
+        || scratch.weights.len() < top_k
+        || scratch.out.len() < hidden
+        || scratch.act.len() < intermediate
+        || scratch.expert_out.len() < hidden
+        || scratch.up.len() < intermediate
+        || scratch.gate.len() < intermediate
+        || (gate_up_len > 0 && scratch.gate_up.len() < gate_up_len)
     {
         return Err(shape_error(
             "moe block",
             "scratch shorter than the block's shape",
         ));
     }
-    out[..hidden].fill(0.0);
-    let mut expert_out = vec![0.0f32; hidden];
+    let out = &mut scratch.out[..hidden];
+    out.fill(0.0);
 
     if let Some(shared) = &block.shared {
-        let intermediate = shared.intermediate.max(1);
-        let mut up = vec![0.0f32; intermediate];
-        let mut gate = vec![0.0f32; intermediate];
-        let mut act = vec![0.0f32; intermediate];
+        let width = shared.intermediate;
         ffn_project(
-            &mut expert_out,
+            &mut scratch.expert_out[..hidden],
             &shared.up,
             &shared.gate,
             &shared.down,
             x,
-            &mut up,
-            &mut gate,
-            &mut act,
+            &mut scratch.up[..width],
+            &mut scratch.gate[..width],
+            &mut scratch.act[..width],
             block.activation,
             quant_q16,
             quant_scales,
         )?;
-        out[..hidden].copy_from_slice(&expert_out[..hidden]);
+        out.copy_from_slice(&scratch.expert_out[..hidden]);
     }
 
-    matvec(
-        &mut logits[..experts],
-        &block.router,
-        &x[..hidden],
-        quant_q16,
-        quant_scales,
-    )?;
+    {
+        let logits = &mut scratch.logits[..experts];
+        matvec(logits, &block.router, &x[..hidden], quant_q16, quant_scales)?;
+    }
     select_routed_experts(
-        &logits[..experts],
+        &scratch.logits[..experts],
         &block.expert_bias.values,
-        block.top_k,
+        top_k,
         block.route_scale,
         block.router_score,
-        indices,
-        weights,
+        &mut scratch.indices[..top_k],
+        &mut scratch.weights[..top_k],
     )
     .map_err(|message| shape_error("moe router", &message))?;
 
     match &block.experts {
         MoEExperts::Separate(expert_list) => {
-            for slot in 0..block.top_k.min(experts) {
-                let expert_id = indices[slot];
-                let weight = weights[slot];
+            for slot in 0..top_k.min(experts) {
+                let expert_id = scratch.indices[slot];
+                let weight = scratch.weights[slot];
                 if weight == 0.0 || expert_id >= experts {
                     continue;
                 }
                 let expert = &expert_list[expert_id];
-                let intermediate = expert.up.rows().max(1);
-                let mut up = vec![0.0f32; intermediate];
-                let mut gate = vec![0.0f32; intermediate];
-                let mut act = vec![0.0f32; intermediate];
+                let width = expert.up.rows();
                 ffn_project(
-                    &mut expert_out,
+                    &mut scratch.expert_out[..hidden],
                     &expert.up,
                     &expert.gate,
                     &expert.down,
                     x,
-                    &mut up,
-                    &mut gate,
-                    &mut act,
+                    &mut scratch.up[..width],
+                    &mut scratch.gate[..width],
+                    &mut scratch.act[..width],
                     block.activation,
                     quant_q16,
                     quant_scales,
                 )?;
-                for (value, expert_value) in out[..hidden].iter_mut().zip(&expert_out[..hidden]) {
+                for (value, expert_value) in out.iter_mut().zip(&scratch.expert_out[..hidden]) {
                     *value += weight * expert_value;
                 }
             }
         }
         MoEExperts::Interleaved(stacked) => {
-            let intermediate = stacked.intermediate;
-            let mut gate_up_out = vec![0.0f32; 2 * intermediate];
-            let mut act = vec![0.0f32; intermediate];
-            let gate_up = stacked.gate_up.mat();
-            let down = stacked.down.mat();
-            for slot in 0..block.top_k.min(experts) {
-                let expert_id = indices[slot];
-                let weight = weights[slot];
+            let width = stacked.intermediate;
+            for slot in 0..top_k.min(experts) {
+                let expert_id = scratch.indices[slot];
+                let weight = scratch.weights[slot];
                 if weight == 0.0 || expert_id >= experts {
                     continue;
                 }
-                let row = expert_id * 2 * intermediate;
-                let gate_up_view = Weight::Dense {
-                    name: stacked.gate_up.name().to_string(),
-                    mat: gate_up
-                        .slice_rows(row, row + 2 * intermediate)
-                        .map_err(|err| shape_error(stacked.gate_up.name(), err.to_string()))?,
-                };
-                matvec(&mut gate_up_out, &gate_up_view, x, quant_q16, quant_scales)?;
-                for unit in 0..intermediate {
-                    act[unit] = activated(
-                        gate_up_out[2 * unit],
-                        gate_up_out[2 * unit + 1],
+                let row = expert_id * 2 * width;
+                let gate_up_view = stacked
+                    .gate_up
+                    .slice_rows(row, row + 2 * width)
+                    .map_err(|err| shape_error("moe gate/up", err.to_string()))?;
+                dense_matvec(
+                    &mut scratch.gate_up[..2 * width],
+                    &gate_up_view,
+                    &x[..hidden],
+                    "moe gate/up",
+                )?;
+                for unit in 0..width {
+                    scratch.act[unit] = activated(
+                        scratch.gate_up[2 * unit],
+                        scratch.gate_up[2 * unit + 1],
                         block.activation,
                     );
                 }
                 let row = expert_id * hidden;
-                let down_view = Weight::Dense {
-                    name: stacked.down.name().to_string(),
-                    mat: down
-                        .slice_rows(row, row + hidden)
-                        .map_err(|err| shape_error(stacked.down.name(), err.to_string()))?,
-                };
-                matvec(
-                    &mut expert_out[..hidden],
+                let down_view = stacked
+                    .down
+                    .slice_rows(row, row + hidden)
+                    .map_err(|err| shape_error("moe down", err.to_string()))?;
+                dense_matvec(
+                    &mut scratch.expert_out[..hidden],
                     &down_view,
-                    &act,
-                    quant_q16,
-                    quant_scales,
+                    &scratch.act[..width],
+                    "moe down",
                 )?;
-                for (value, expert_value) in out[..hidden].iter_mut().zip(&expert_out[..hidden]) {
+                for (value, expert_value) in out.iter_mut().zip(&scratch.expert_out[..hidden]) {
                     *value += weight * expert_value;
                 }
             }
@@ -3323,25 +3348,36 @@ fn moe(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), F
             "scratch shorter than hidden",
         ));
     }
+    let (intermediate, gate_up_len) = moe_scratch_widths(block);
     let experts = block.experts.len().max(1);
     let top_k = block.top_k.max(1);
     let mut logits = vec![0.0f32; experts];
     let mut indices = vec![0usize; top_k];
     let mut weights = vec![0.0f32; top_k];
-    let mut out = vec![0.0f32; hidden];
+    let mut gate_up = vec![0.0f32; gate_up_len.max(1)];
+    let mut act = vec![0.0f32; intermediate.max(1)];
+    let mut expert_out = vec![0.0f32; hidden];
+    let mut up = vec![0.0f32; intermediate.max(1)];
+    let mut gate = vec![0.0f32; intermediate.max(1)];
+    let mut moe_scratch = MoeScratch {
+        logits: &mut logits,
+        indices: &mut indices,
+        weights: &mut weights,
+        out: &mut norm2[..hidden],
+        gate_up: &mut gate_up,
+        act: &mut act,
+        expert_out: &mut expert_out,
+        up: &mut up,
+        gate: &mut gate,
+    };
     moe_block(
         block,
         hidden,
         &norm[..hidden],
         quant_q16,
         quant_scales,
-        &mut logits,
-        &mut indices,
-        &mut weights,
-        &mut out,
-    )?;
-    norm2[..hidden].copy_from_slice(&out[..hidden]);
-    Ok(())
+        &mut moe_scratch,
+    )
 }
 
 /// The routed-expert activation for one gate/up pair.
@@ -4205,10 +4241,27 @@ mod tests {
     ) -> (Vec<f32>, Vec<f32>, Vec<usize>, Vec<f32>) {
         let mut quant_q16: Vec<i16> = Vec::new();
         let mut quant_scales: Vec<f32> = Vec::new();
+        let (intermediate, gate_up_len) = moe_scratch_widths(block);
         let mut logits = vec![0.0f32; experts];
         let mut indices = vec![0usize; top_k];
         let mut weights = vec![0.0f32; top_k];
         let mut out = vec![0.0f32; hidden];
+        let mut gate_up = vec![0.0f32; gate_up_len.max(1)];
+        let mut act = vec![0.0f32; intermediate.max(1)];
+        let mut expert_out = vec![0.0f32; hidden];
+        let mut up = vec![0.0f32; intermediate.max(1)];
+        let mut gate = vec![0.0f32; intermediate.max(1)];
+        let mut scratch = MoeScratch {
+            logits: &mut logits,
+            indices: &mut indices,
+            weights: &mut weights,
+            out: &mut out,
+            gate_up: &mut gate_up,
+            act: &mut act,
+            expert_out: &mut expert_out,
+            up: &mut up,
+            gate: &mut gate,
+        };
         let mut seq_logits = vec![0.0f32; seq * experts];
         let mut seq_weights = vec![0.0f32; seq * top_k];
         let mut seq_indices = vec![0usize; seq * top_k];
@@ -4221,16 +4274,14 @@ mod tests {
                 x,
                 &mut quant_q16,
                 &mut quant_scales,
-                &mut logits,
-                &mut indices,
-                &mut weights,
-                &mut out,
+                &mut scratch,
             )
             .expect("moe block");
-            seq_logits[position * experts..(position + 1) * experts].copy_from_slice(&logits);
-            seq_weights[position * top_k..(position + 1) * top_k].copy_from_slice(&weights);
-            seq_indices[position * top_k..(position + 1) * top_k].copy_from_slice(&indices);
-            seq_out[position * hidden..(position + 1) * hidden].copy_from_slice(&out);
+            seq_logits[position * experts..(position + 1) * experts]
+                .copy_from_slice(scratch.logits);
+            seq_weights[position * top_k..(position + 1) * top_k].copy_from_slice(scratch.weights);
+            seq_indices[position * top_k..(position + 1) * top_k].copy_from_slice(scratch.indices);
+            seq_out[position * hidden..(position + 1) * hidden].copy_from_slice(scratch.out);
         }
         (seq_out, seq_logits, seq_indices, seq_weights)
     }
@@ -4353,10 +4404,7 @@ mod tests {
                 expert_bias: block.expert_bias.clone(),
                 shared: None,
                 experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
-                    gate_up: Weight::Dense {
-                        name: "halves".to_string(),
-                        mat,
-                    },
+                    gate_up: mat,
                     down: stacked.down.clone(),
                     experts,
                     intermediate: moe,
@@ -4451,26 +4499,20 @@ mod tests {
             )
             .expect("router"),
         };
-        let gate_up = Weight::Dense {
-            name: "gate_up".to_string(),
-            mat: crate::model::Mat::from_owned(
-                experts * 2 * moe,
-                hidden,
-                DType::F32,
-                synthetic_f32(experts * 2 * moe, hidden),
-            )
-            .expect("gate_up"),
-        };
-        let down = Weight::Dense {
-            name: "down".to_string(),
-            mat: crate::model::Mat::from_owned(
-                experts * hidden,
-                moe,
-                DType::F32,
-                synthetic_f32(experts * hidden, moe),
-            )
-            .expect("down"),
-        };
+        let gate_up = crate::model::Mat::from_owned(
+            experts * 2 * moe,
+            hidden,
+            DType::F32,
+            synthetic_f32(experts * 2 * moe, hidden),
+        )
+        .expect("gate_up");
+        let down = crate::model::Mat::from_owned(
+            experts * hidden,
+            moe,
+            DType::F32,
+            synthetic_f32(experts * hidden, moe),
+        )
+        .expect("down");
         let block = MoELayer {
             router,
             expert_bias: LoadedVec {
@@ -4497,6 +4539,22 @@ mod tests {
         let mut indices = vec![0usize; top_k];
         let mut weights = vec![0.0f32; top_k];
         let mut out = vec![0.0f32; hidden];
+        let mut gate_up_scratch = vec![0.0f32; 2 * moe];
+        let mut act = vec![0.0f32; moe];
+        let mut expert_out = vec![0.0f32; hidden];
+        let mut up = vec![0.0f32; moe];
+        let mut gate = vec![0.0f32; moe];
+        let mut scratch = MoeScratch {
+            logits: &mut logits,
+            indices: &mut indices,
+            weights: &mut weights,
+            out: &mut out,
+            gate_up: &mut gate_up_scratch,
+            act: &mut act,
+            expert_out: &mut expert_out,
+            up: &mut up,
+            gate: &mut gate,
+        };
         for _ in 0..20 {
             moe_block(
                 &block,
@@ -4504,10 +4562,7 @@ mod tests {
                 &x,
                 &mut quant_q16,
                 &mut quant_scales,
-                &mut logits,
-                &mut indices,
-                &mut weights,
-                &mut out,
+                &mut scratch,
             )
             .expect("moe block");
         }
@@ -4520,13 +4575,10 @@ mod tests {
                 std::hint::black_box(&x),
                 &mut quant_q16,
                 &mut quant_scales,
-                &mut logits,
-                &mut indices,
-                &mut weights,
-                &mut out,
+                &mut scratch,
             )
             .expect("moe block");
-            std::hint::black_box(&out);
+            std::hint::black_box(&scratch.out);
         }
         let elapsed = start.elapsed();
         println!(
