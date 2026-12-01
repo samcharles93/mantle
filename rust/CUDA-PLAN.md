@@ -107,6 +107,11 @@ all go through the safe wrappers; `device.rs` has no `unsafe`.
   that do not fit (MoE, DeltaNet, Mamba, and Inkling fall back to CPU per
   ADR-015). Prefill covers what decode does (dense and LFM3 with F16 or Q8 KV;
   no Gemma or shared KV yet).
+- The partial Gemma 3/4 work is on `wip/cuda-u2` (`2dd2434`): prefix-length-safe
+  wrappers and initial `device.rs` changes, not wired into `device/prefill.rs`
+  and with no `gemma_device.rs` gate. It does not compile yet, with 79 errors
+  mostly from missing `DeviceLayer`/`DeviceAttention` fields and unresolved
+  helpers, so U2 stays open.
 - Tiled prefill attention is kernel-complete: six fixtures bit-exact against Go
   CUDA (f16 cache, shared-KV consumers, sliding window, GQA 4:1), benched in
   `benches/kernels.rs` beside the per-row batch kernel. What a caller would have got
