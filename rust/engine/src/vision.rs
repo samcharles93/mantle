@@ -22,9 +22,9 @@ use std::fmt;
 
 use mantle_model::{HFConfig, ProcessorConfig};
 use mantle_ops::activations::{exact_silu, gelu_exact};
+use mantle_ops::attention::{EncoderAttentionGeometry, EncoderAttentionInputs, encoder_attention};
 use mantle_ops::conv::{Conv2dGeometry, conv2d_3x3};
 use mantle_ops::norm::{layer_norm, rms_norm};
-use mantle_ops::softmax::softmax;
 use mantle_ops::vision::PreprocessConfig;
 
 use crate::forward::{MatvecScratch, linear};
@@ -831,7 +831,6 @@ impl VisionTower {
         let head_dim = cfg.head_dim;
         let q_dim = heads * head_dim;
         let kv_dim = kv_heads * head_dim;
-        let groups = heads / kv_heads;
         let patches = h.len() / hidden;
 
         let mut q = vec![0.0f32; patches * q_dim];
@@ -890,38 +889,35 @@ impl VisionTower {
         apply_axial_rope(&mut q, cos, sin, patches, heads, head_dim);
         apply_axial_rope(&mut k, cos, sin, patches, kv_heads, head_dim);
 
-        let scale = 1.0 / (head_dim as f32).sqrt();
         let mut attended = vec![0.0f32; patches * q_dim];
-        let mut scores = Vec::new();
+        let widest = frames
+            .iter()
+            .map(|frame| frame.end - frame.start)
+            .max()
+            .unwrap_or(0);
+        let mut scores = vec![0.0f32; widest];
+        let geometry = EncoderAttentionGeometry {
+            heads,
+            kv_heads,
+            head_dim,
+            scaling: 1.0 / (head_dim as f32).sqrt(),
+        };
+        // One segment per frame: a patch attends to its own frame and no other,
+        // so the frame bounds are the segment bounds.
         for frame in frames {
-            let length = frame.end - frame.start;
-            if scores.len() < length * length {
-                scores = vec![0.0f32; length * length];
-            }
-            scores.truncate(length * length);
-            for hi in 0..heads {
-                let kvh = hi / groups;
-                for qi in 0..length {
-                    let q_base = (frame.start + qi) * q_dim + hi * head_dim;
-                    let row = &mut scores[qi * length..(qi + 1) * length];
-                    for (ki, score) in row.iter_mut().enumerate() {
-                        let k_base = (frame.start + ki) * kv_dim + kvh * head_dim;
-                        let mut dot = 0.0f32;
-                        for d in 0..head_dim {
-                            dot += q[q_base + d] * k[k_base + d];
-                        }
-                        *score = dot * scale;
-                    }
-                    softmax(row);
-                    let out_base = (frame.start + qi) * q_dim + hi * head_dim;
-                    for (ki, weight) in row.iter().enumerate() {
-                        let v_base = (frame.start + ki) * kv_dim + kvh * head_dim;
-                        for d in 0..head_dim {
-                            attended[out_base + d] += *weight * v[v_base + d];
-                        }
-                    }
-                }
-            }
+            let q_rows = frame.start * q_dim..frame.end * q_dim;
+            let kv_rows = frame.start * kv_dim..frame.end * kv_dim;
+            encoder_attention(
+                &mut attended[q_rows.clone()],
+                EncoderAttentionInputs {
+                    query: &q[q_rows],
+                    keys: &k[kv_rows.clone()],
+                    values: &v[kv_rows],
+                },
+                &mut scores,
+                geometry,
+            )
+            .map_err(VisionError::Shape)?;
         }
 
         let mut projected = vec![0.0f32; hidden];

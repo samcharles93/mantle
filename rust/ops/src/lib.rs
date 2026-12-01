@@ -39,13 +39,14 @@ pub use activations::{
     softcapped_swiglu, softplus,
 };
 pub use attention::{
-    AttentionMask, CachedAttentionGeometry, CachedAttentionInputs, block_attention_residual,
-    block_attention_residual_multi, cached_attention,
+    AttentionMask, CachedAttentionGeometry, CachedAttentionInputs, EncoderAttentionGeometry,
+    EncoderAttentionInputs, block_attention_residual, block_attention_residual_multi,
+    cached_attention, encoder_attention,
 };
 pub use clip::{l2_clip_headwise, scaled_l2_clip_headwise};
 pub use conv::{
-    Conv2dGeometry, DynamicConvGeometry, DynamicConvStepGeometry, conv2d_3x3,
-    short_conv_dynamic, short_conv_dynamic_step, short_conv_static, short_conv_static_step,
+    Conv2dGeometry, DynamicConvGeometry, DynamicConvStepGeometry, conv2d_3x3, short_conv_dynamic,
+    short_conv_dynamic_step, short_conv_static, short_conv_static_step,
 };
 pub use elementwise::{add, add_scalar, add_scaled};
 pub use fastmath::{fast_exp, fast_exp_vec, fast_exp_vec8, gelu_vec, sigmoid_vec, silu_vec};
