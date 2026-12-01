@@ -472,6 +472,35 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
     boundary layers' outputs instead of their inputs is 0.50 off, the partial
     state alone is 0.60, a dropped final norm weight 5.7e-2, and a dropped
     softcap 4.8e-5.
+- The single-pass driver is gated end to end. The tiny prompt runs through
+  `loader::load_model` and `inkling::InklingModel`, and every layer's input and
+  output is compared with the oracle: the largest layer deviation is 7.2e-7
+  (layer 0 input), the logits 1.5e-7, and the greedy argmax matches. Zeroing
+  layer 0's attention norm weight moves the logits by 0.27, well above the
+  1e-5 gate. `tiny.json` still has no greedy token sequence, so the equality is
+  the last-token argmax, not a generated run.
+- The block-state stack is per position: each token's layer inputs build a
+  fresh stack, and only the attention caches and the four convolution states
+  per (layer, visit) persist. A driver that carries the stack across tokens
+  would mix positions.
+- Layer 0 has an FFN query but no attention query. `BlockResidualQueries.attn`
+  is `Option` for exactly that reason; dropping the whole block residual for
+  layer 0 loses `mlp_queries.0` and moves every later layer.
+- The attention sink is one extra softmax logit per head with a zero value. It
+  must stay in the denominator: dropping the column entirely is not the same
+  as giving it no value.
+- The sliding key drop is `distance >= window`. The relative bias's zero
+  outside the extent is not a key mask: on full layers those keys still
+  attend with zero bias.
+- The dynamic k/v convolution projects its per-token taps from the normed k/v
+  input, not from the attention q input.
+- The attention output gate is the exact sigmoid of the gate projection; the
+  reference is torch's.
+- The driver uses an f32 attention cache. The f16 and q8 cache types are not
+  wired for Inkling; `--cache-type` is ignored by the driver for now.
+- `trace` remains a dense-decoder feature; `Runner` exposes `dense_mut` and
+  the Inkling driver does not implement per-token traces.
+
 - Benchmarks for the shared routed block: `ops/benches/routing.rs` measures
   the router selection at 128 experts and top 8 (1.77 us/token exact, 2.45 us
   fast on this laptop); `forward::tests::bench_moe_block` measures the whole
@@ -509,9 +538,9 @@ get no runtime fields until the code that reads them exists.
 - Per-visit KV caches, conv state, the block-state stack and per-query scratch
   are owned by the execution plan, keyed by `(layer, visit)` from the start
   (one visit now). The driver implements the `generate.rs` runner trait, so
-  reset, prefix reuse and truncation go through it and `generate`, the
-  benchmark and the app need no architecture branch. Inkling layers build an
-  empty `AttnCache::new(cache_type, 0, 0)`.
+  reset and prefill go through it and `generate`, the benchmark and the app
+  call one `Runner` type. Prefix reuse and truncation arrive with A2. Inkling
+  layers build an empty `AttnCache::new(cache_type, 0, 0)`.
 
 ## Open decisions
 
