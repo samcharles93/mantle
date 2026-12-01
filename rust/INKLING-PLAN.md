@@ -156,6 +156,12 @@ Recorded from the first review pass so the next stage does not relitigate them:
   generator), not an available gate.
 - The loop gate (passes 2 and 3) is A2. Keep it out of A1's acceptance.
 
+- The value norm is `rms_norm_no_weight` with the config's `rms_norm_eps`
+  (mean square plus eps inside the root), not `l2_norm_in_place` (sum plus a
+  fixed 1e-6). The two look interchangeable and are not.
+- The value norm runs before the KV cache store, so the cache holds normalised
+  values. Storing the convolution output and normalising on read matches on
+  short prompts and drifts once the sliding ring wraps.
 - A layer has four convolution states (k, v, post-attention, post-MLP). The
   post blocks normalise `(conv + x) / sqrt(kernel + 1)` and the dynamic k/v
   blocks `(conv + x) / sqrt(2*kernel + 1)`; the two must not share a constant.

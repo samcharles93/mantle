@@ -593,3 +593,99 @@ impl InklingWeights {
         self.tensors.len()
     }
 }
+
+/// `rms0(x) = x / sqrt(mean(x^2) + eps)` with no weight, the norm Inkling uses
+/// for the value path and the block-attention stack.
+///
+/// This is not [`crate::forward`]'s `l2_norm_in_place`: that divides by
+/// `sqrt(sum(x^2) + 1e-6)`, a sum with a fixed epsilon. The reference uses the
+/// mean square with the config's epsilon.
+pub fn rms_norm_no_weight(dst: &mut [f32], src: &[f32], eps: f32) {
+    let mean_square = src.iter().map(|v| v * v).sum::<f32>() / src.len().max(1) as f32;
+    let scale = 1.0 / (mean_square + eps).sqrt();
+    for (out, value) in dst.iter_mut().zip(src) {
+        *out = value * scale;
+    }
+}
+
+/// The block attention residual: each row of `states` is normalised, scored
+/// against `query` with a `1/sqrt(hidden)` scale, and the softmax weights mix
+/// the rows into `out`.
+///
+/// The reference stacks the block states and the current partial sum, so the
+/// caller passes every row. `query` holds one query per sublayer input (one for
+/// a sliding or mlp input, three for a full layer's q, k and v inputs).
+pub fn block_attention_residual(
+    states: &[&[f32]],
+    query: &[f32],
+    eps: f32,
+    out: &mut [f32],
+) -> Result<(), String> {
+    let Some(hidden) = states.first().map(|row| row.len()) else {
+        return Err("inkling: block residual needs at least one state".into());
+    };
+    if query.len() != hidden || out.len() != hidden {
+        return Err("inkling: block residual shape mismatch".into());
+    }
+    if states.iter().any(|row| row.len() != hidden) {
+        return Err("inkling: block residual rows differ in width".into());
+    }
+    let scale = 1.0 / (hidden as f32).sqrt();
+    let mut normalised = vec![0.0f32; states.len() * hidden];
+    let mut scores = Vec::with_capacity(states.len());
+    for (index, row) in states.iter().enumerate() {
+        let slot = &mut normalised[index * hidden..(index + 1) * hidden];
+        rms_norm_no_weight(slot, row, eps);
+        let dot: f32 = slot.iter().zip(query).map(|(a, b)| a * b).sum();
+        scores.push(dot * scale);
+    }
+    // Softmax over the rows.
+    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut total = 0.0f32;
+    for score in &mut scores {
+        *score = (*score - max).exp();
+        total += *score;
+    }
+    out.fill(0.0);
+    for (index, weight) in scores.iter().enumerate() {
+        let w = weight / total;
+        for (slot, value) in out
+            .iter_mut()
+            .zip(&normalised[index * hidden..(index + 1) * hidden])
+        {
+            *slot += w * value;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod inkling_tests {
+    use super::*;
+
+    #[test]
+    fn rms0_uses_the_mean_square_not_the_sum() {
+        let src = [3.0f32, 4.0];
+        let mut out = [0.0f32; 2];
+        rms_norm_no_weight(&mut out, &src, 0.0);
+        let scale = 1.0 / (12.5f32).sqrt();
+        assert!((out[0] - 3.0 * scale).abs() < 1e-6);
+        assert!((out[1] - 4.0 * scale).abs() < 1e-6);
+        // The L2 form (sum, fixed 1e-6) would give 1/sqrt(25.000001): 0.2.
+        let l2 = 1.0 / (25.0f32 + 1e-6).sqrt();
+        assert!((scale - l2).abs() > 0.05);
+    }
+
+    #[test]
+    fn block_residual_mixes_with_softmax_weights() {
+        let a = [1.0f32, 0.0];
+        let b = [0.0f32, 0.1];
+        let query = [1.0f32, 0.0];
+        let mut out = [0.0f32; 2];
+        block_attention_residual(&[&a, &b], &query, 1e-6, &mut out).expect("residual");
+        // rms0 of each row is [1,0] and [0,1]; row a scores 1 against the query
+        // and row b scores 0, so the mix must favour a.
+        assert!(out[0] > out[1], "{out:?}");
+        assert!(out.iter().all(|v| v.is_finite()));
+    }
+}
