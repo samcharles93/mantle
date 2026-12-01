@@ -77,6 +77,12 @@ pub struct PackArgs {
     #[arg(long = "no-resources")]
     pub no_resources: bool,
 
+    /// Dequantise NVFP4/MXFP8 expert tensors (Inkling-2-Mini) to bf16 on
+    /// import. Inflates the model to about 53 GB; use it only for a bring-up
+    /// artefact, never as the container you intend to run or ship.
+    #[arg(long = "dequant-experts")]
+    pub dequant_experts: bool,
+
     /// Log packing progress every N tensors (0 uses default)
     #[arg(long = "progress-every", default_value_t = 50)]
     pub progress_every: usize,
@@ -159,6 +165,7 @@ pub struct PackOptions {
     pub align: u64,
     pub cast: Cast,
     pub include_resources: bool,
+    pub dequant_experts: bool,
     pub progress_every: usize,
     pub resources: Resources,
     pub audio_tokenizer_dir: Option<PathBuf>,
@@ -227,6 +234,7 @@ impl PackOptions {
             },
             cast,
             include_resources: !args.no_resources,
+            dequant_experts: args.dequant_experts,
             progress_every: if args.progress_every == 0 {
                 50
             } else {
@@ -482,6 +490,15 @@ fn write_tensors(
         // quantised tensor plus companion scale, amax and denominator tensors.
         // They are dequantised to bf16 here, once, so the container holds
         // model weights and never a quantised quant.
+        if (is_expert_companion(st, name) || expert_import(st, name).is_some())
+            && !opts.dequant_experts
+        {
+            return fail(format!(
+                "mcf: pack: {name} is an NVFP4/MXFP8 expert tensor; nothing is written \
+                 implicitly. Pass --dequant-experts to inflate it to bf16 (about 53 GB \
+                 for Inkling-2-Mini), or quantise the checkpoint instead"
+            ));
+        }
         if is_expert_companion(st, name) {
             continue;
         }
@@ -1289,6 +1306,7 @@ mod tests {
             align: 64,
             cast: Cast::Keep,
             include_resources: true,
+            dequant_experts: true,
             progress_every: 50,
             resources: Resources::default(),
             audio_tokenizer_dir: None,
@@ -1325,6 +1343,73 @@ mod tests {
         assert_eq!(v(0), 0.0);
         assert_eq!(v(1), 0.5 * 2.0);
         assert_eq!(v(15), -6.0 * 2.0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Without `--dequant-experts`, an expert tensor is refused rather than
+    /// silently inflated.
+    #[test]
+    fn expert_tensors_are_refused_without_the_flag() {
+        let dir =
+            std::env::temp_dir().join(format!("mantle-pack-experts-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = "model.layers.0.mlp.experts.w2_weight";
+        let codes = [0u8; 8];
+        let mut tensors: Vec<(&str, &str, Vec<u64>, &[u8])> = vec![
+            (base, "U8", vec![1, 1, 8], &codes),
+            (
+                "model.layers.0.mlp.experts.w2_weight_scale",
+                "F8_E4M3",
+                vec![1, 1, 1],
+                &[0x38],
+            ),
+        ];
+        let amax: Vec<u8> = 1.0f32.to_le_bytes().to_vec();
+        let denom: Vec<u8> = 1.0f32.to_le_bytes().to_vec();
+        tensors.push((
+            "model.layers.0.mlp.experts.w2_weight_amax",
+            "F32",
+            vec![1],
+            &amax,
+        ));
+        tensors.push((
+            "model.layers.0.mlp.experts.w2_weight_outer_scale_denominator",
+            "F32",
+            vec![1],
+            &denom,
+        ));
+        let mut entries = Vec::new();
+        let mut data = Vec::new();
+        for (name, dtype, shape, bytes) in &tensors {
+            let start = data.len() as u64;
+            data.extend_from_slice(bytes);
+            entries.push(format!(
+                "{:?}:{{\"dtype\":{dtype:?},\"shape\":{shape:?},\"data_offsets\":[{start},{}]}}",
+                name,
+                data.len() as u64
+            ));
+        }
+        let header = format!("{{{}}}", entries.join(","));
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.extend_from_slice(&data);
+        std::fs::write(dir.join("model.safetensors"), &file).unwrap();
+        let options = PackOptions {
+            input_dir: dir.clone(),
+            model_path: dir.clone(),
+            output: dir.join("out.mcf"),
+            dedup: false,
+            align: 64,
+            cast: Cast::Keep,
+            include_resources: true,
+            dequant_experts: false,
+            progress_every: 50,
+            resources: Resources::default(),
+            audio_tokenizer_dir: None,
+        };
+        let error = pack(&options).expect_err("must refuse");
+        assert!(error.to_string().contains("--dequant-experts"), "{error}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
