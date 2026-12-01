@@ -49,7 +49,12 @@ from an earlier session:
    `--skip gemma_prefill` silently matches nothing: the file is `gemma_prefill.rs`,
    but no test name contains that string, so that suite runs in full. Run the whole
    tier around any structural commit. The default workspace run does not include
-   this tier at all.
+   this tier at all. **In a fresh worktree that tier proves nothing:** fixture
+   directories are gitignored, so the Go comparisons self-skip and the pass count is
+   identical either way. Symlink the fixture roots from the main tree
+   (`ln -s /work/apps/mantle/rust/engine/fixtures <worktree>/rust/engine/fixtures`)
+   and set `MANTLE_STRICT_FIXTURES=1`, which turns a missing fixture into a failure
+   instead of a silent skip.
 9. **Stop and ask on structural decisions.** A change that rewrites public
    structure (a new model type, a new container section, a new dependency) gets
    raised before it is built, not after.
