@@ -123,6 +123,119 @@ pub fn short_conv_dynamic(
     })
 }
 
+/// Geometry of a stride-2, pad-1, 3x3 convolution over one `(height, width)`
+/// plane with `in_channels` channels.
+#[derive(Clone, Copy, Debug)]
+pub struct Conv2dGeometry {
+    pub in_channels: usize,
+    pub height: usize,
+    pub width: usize,
+    pub out_channels: usize,
+    /// `groups == in_channels` is depthwise, `groups == 1` is dense. Both must
+    /// divide the channel counts, as in PyTorch.
+    pub groups: usize,
+}
+
+impl Conv2dGeometry {
+    /// `ceil(height / 2)`: pad 1 on each side with stride 2.
+    pub fn out_height(&self) -> usize {
+        self.height.div_ceil(2)
+    }
+
+    /// `ceil(width / 2)`.
+    pub fn out_width(&self) -> usize {
+        self.width.div_ceil(2)
+    }
+}
+
+/// 3x3 2D convolution, stride 2, zero padding 1, over a channel-major plane.
+///
+/// `x` is `[in_channels][height][width]` with width fastest and `dst` is
+/// `[out_channels][out_height][out_width]` in the same layout. `weight` is
+/// `[out_channels][in_channels / groups][3][3]` as PyTorch stores it, `bias` is
+/// `[out_channels]` or empty for none. Output pixel `(oy, ox)` reads input pixel
+/// `(2*oy - 1 + ky, 2*ox - 1 + kx)`, so the odd rows and columns land on the
+/// padding.
+pub fn conv2d_s2_p1_k3(
+    dst: &mut [f32],
+    x: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    geometry: Conv2dGeometry,
+) -> Result<(), String> {
+    let Conv2dGeometry {
+        in_channels,
+        height,
+        width,
+        out_channels,
+        groups,
+    } = geometry;
+    let out_height = geometry.out_height();
+    let out_width = geometry.out_width();
+    if in_channels == 0
+        || height == 0
+        || width == 0
+        || out_channels == 0
+        || groups == 0
+        || !in_channels.is_multiple_of(groups)
+        || !out_channels.is_multiple_of(groups)
+    {
+        return Err(format!(
+            "ops: 3x3 stride-2 conv needs positive, group-divisible channels: \
+             in {in_channels}, out {out_channels}, groups {groups}"
+        ));
+    }
+    let per_group = in_channels / groups;
+    if x.len() != in_channels * height * width
+        || dst.len() != out_channels * out_height * out_width
+        || weight.len() != out_channels * per_group * 9
+        || (!bias.is_empty() && bias.len() != out_channels)
+    {
+        return Err(format!(
+            "ops: 3x3 stride-2 conv shape mismatch: x {}, dst {}, weight {}, \
+             bias {} for {:?}",
+            x.len(),
+            dst.len(),
+            weight.len(),
+            bias.len(),
+            geometry
+        ));
+    }
+
+    let out_group = out_channels / groups;
+    for co in 0..out_channels {
+        let channel_in = (co / out_group) * per_group;
+        let weight_base = co * per_group * 9;
+        let base = co * out_height * out_width;
+        for oy in 0..out_height {
+            for ox in 0..out_width {
+                let mut acc = if bias.is_empty() { 0.0 } else { bias[co] };
+                for ci in 0..per_group {
+                    let c = channel_in + ci;
+                    let taps = weight_base + ci * 9;
+                    for ky in 0..3 {
+                        let iy = 2 * oy + ky;
+                        if iy == 0 || iy > height {
+                            continue;
+                        }
+                        let iy = iy - 1;
+                        for kx in 0..3 {
+                            let ix = 2 * ox + kx;
+                            if ix == 0 || ix > width {
+                                continue;
+                            }
+                            acc +=
+                                weight[taps + ky * 3 + kx] * x[(c * height + iy) * width + ix - 1];
+                        }
+                    }
+                }
+                dst[base + oy * out_width + ox] = acc;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +278,86 @@ mod tests {
         }
         assert!(short_conv_dynamic(&mut out, &x, &static_weight, &dynamic[..2], geometry).is_err());
         assert!(short_conv_static(&mut out, &x, &[1.0], 3, 1, 2).is_err());
+    }
+
+    #[test]
+    fn conv2d_s2_p1_k3_pads_and_downsamples_by_half() {
+        // Centre tap only, 3x3 input: output (oy, ox) reads input
+        // (2*oy, 2*ox), so the four output pixels are the input's corners.
+        let geometry = Conv2dGeometry {
+            in_channels: 1,
+            height: 3,
+            width: 3,
+            out_channels: 1,
+            groups: 1,
+        };
+        let mut dst = [0.0f32; 4];
+        let x: Vec<f32> = (1..=9).map(|v| v as f32).collect();
+        conv2d_s2_p1_k3(
+            &mut dst,
+            &x,
+            &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            &[],
+            geometry,
+        )
+        .expect("centre tap");
+        assert_eq!(dst, [1.0, 3.0, 7.0, 9.0]);
+
+        // Stride 2 pad 1: a 1x5 input has 3 output columns, the first and last
+        // half on padding.
+        let geometry = Conv2dGeometry {
+            in_channels: 1,
+            height: 1,
+            width: 5,
+            out_channels: 1,
+            groups: 1,
+        };
+        assert_eq!((geometry.out_height(), geometry.out_width()), (1, 3));
+        let mut dst = [0.0f32; 3];
+        let x = [1.0f32, 2.0, 3.0, 4.0, 5.0];
+        conv2d_s2_p1_k3(
+            &mut dst,
+            &x,
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+            &[0.5],
+            geometry,
+        )
+        .expect("row");
+        // Only the ky=1 row survives a 1-row input, so the taps are 4, 5, 6 for
+        // kx = 0, 1, 2. The first output pixel reads padding through kx = 0 and
+        // the last reads past the input through kx = 2.
+        let want = [
+            0.5 + 5.0 * 1.0 + 6.0 * 2.0,
+            0.5 + 4.0 * 2.0 + 5.0 * 3.0 + 6.0 * 4.0,
+            0.5 + 4.0 * 4.0 + 5.0 * 5.0,
+        ];
+        for (got, want) in dst.iter().zip(want) {
+            assert!((got - want).abs() < 1e-6, "{dst:?}");
+        }
+
+        // Depthwise: two channels, two groups; channel 1's tap reads channel 1.
+        let geometry = Conv2dGeometry {
+            in_channels: 2,
+            height: 1,
+            width: 1,
+            out_channels: 2,
+            groups: 2,
+        };
+        let mut dst = [0.0f32; 2];
+        let mut weight = vec![0.0f32; 2 * 9];
+        weight[4] = 3.0; // channel 0 centre tap
+        weight[9 + 4] = 4.0; // channel 1 centre tap
+        conv2d_s2_p1_k3(&mut dst, &[1.0, 2.0], &weight, &[], geometry).expect("depthwise");
+        assert_eq!(dst, [3.0, 8.0]);
+
+        // Ragged inputs are refused rather than read past the end.
+        assert!(
+            conv2d_s2_p1_k3(&mut dst, &[1.0], &weight, &[], geometry).is_err(),
+            "short input"
+        );
+        assert!(
+            conv2d_s2_p1_k3(&mut dst, &[1.0, 2.0], &weight, &[1.0], geometry).is_err(),
+            "short bias"
+        );
     }
 }

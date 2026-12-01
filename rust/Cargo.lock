@@ -294,6 +294,7 @@ name = "mantle-engine"
 version = "0.1.0"
 dependencies = [
  "mantle-attn",
+ "mantle-audio",
  "mantle-decoding",
  "mantle-gemm",
  "mantle-kernels",

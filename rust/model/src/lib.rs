@@ -24,8 +24,8 @@ pub use error::ModelError;
 pub use inventory::{LayerGeometry, TensorInventory, TensorWidth, is_expert_companion};
 pub use modelspec::{ArchNames, ArchSpec, ExpertFn, NameFn, NameListFn, OutputFn};
 pub use processor::{
-    ImageProcessorConfig, ProcessorConfig, ProcessorSize, VideoProcessorConfig,
-    load_processor_config_bytes,
+    ImageProcessorConfig, ProcessorConfig, ProcessorFeatureExtractor, ProcessorSize,
+    VideoProcessorConfig, load_processor_config_bytes,
 };
 pub use rope::{
     RopeScaling, RopeTables, apply_rope_scaling, layer_rope_for_config,

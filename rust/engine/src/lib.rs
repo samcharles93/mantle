@@ -4,6 +4,7 @@
 //! Falcon-H1 execute on. The graph executor is a separate fast path for
 //! llama and qwen3; this crate is the general one.
 
+pub mod audio;
 pub mod dspark;
 pub mod forward;
 pub mod generate;

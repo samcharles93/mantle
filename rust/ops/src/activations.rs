@@ -3,7 +3,7 @@
 //! entry points.
 
 use crate::fastmath::fast_exp;
-use crate::gomath::go_log1p;
+use crate::gomath::{go_erf, go_log1p};
 
 /// `fastSigmoid` (`ops.go:96`). Saturates outside ±10 before calling the fast
 /// exponential.
@@ -89,6 +89,30 @@ pub fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + fast_tanh(inner))
 }
 
+/// Exact GELU (`geluExact`, `vision_lfm3vl.go:654`):
+/// `0.5 * x * (1 + erf(x / sqrt(2)))`, with `erf` in f64 narrowed to f32.
+///
+/// This is a different function from [`gelu`], the `gelu_pytorch_tanh`
+/// approximation the decoders' FFNs use: HF's `gelu` (the multimodal
+/// projectors' `hidden_act`) is the erf form. The two disagree by up to about
+/// 1e-3, so a projector that mixes them up fails its fixture by more than f32
+/// noise.
+#[inline]
+pub fn gelu_exact(x: f32) -> f32 {
+    0.5 * x * (1.0 + go_erf(x as f64 / core::f64::consts::SQRT_2) as f32)
+}
+
+/// Exact SiLU: `x / (1 + exp(-x))`, with `exp` in f64 narrowed to f32 and then a
+/// division, as the multimodal towers compute it.
+///
+/// Not [`silu`], which is Go's fast approximation. The division form and the f32
+/// narrowing after the f64 exponential are both load-bearing: `x * (1/(1+e))`
+/// rounds differently.
+#[inline]
+pub fn exact_silu(x: f32) -> f32 {
+    x / (1.0 + (-(x as f64)).exp() as f32)
+}
+
 /// `Softplus` (`ops.go:149`). The `log1p` uses the ported Go `math.Log1p`, not
 /// the platform libm, to keep the last bits identical.
 #[inline]
@@ -126,6 +150,32 @@ mod tests {
         assert_eq!(gelu(0.0), 0.0);
         assert!(gelu(1.0) > 0.8 && gelu(1.0) < 0.9);
         assert!(gelu(-1.0) < 0.0 && gelu(-1.0) > -0.2);
+    }
+
+    #[test]
+    fn gelu_exact_is_the_erf_form_not_the_tanh_form() {
+        assert_eq!(gelu_exact(0.0), 0.0);
+        // Known values of x * Phi(x).
+        assert!((gelu_exact(1.0) - 0.841_344_8).abs() < 1e-6);
+        assert!((gelu_exact(-1.0) + 0.158_655_25).abs() < 1e-6);
+        assert!((gelu_exact(2.0) - 1.954_499_7).abs() < 1e-6);
+        // The tanh approximation differs by more than f32 noise, which is why
+        // the projectors cannot use it.
+        for x in [1.0f32, -3.0, 2.5, -2.5] {
+            assert!(
+                (gelu(x) - gelu_exact(x)).abs() > 1e-4,
+                "gelu({x}) and gelu_exact({x}) must not be interchangeable"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_silu_divides_after_narrowing() {
+        assert_eq!(exact_silu(0.0), 0.0);
+        assert!((exact_silu(1.0) - 0.731_058_6).abs() < 1e-6);
+        assert!((exact_silu(-1.0) + 0.268_941_4).abs() < 1e-6);
+        // Same function as the fast approximation, but not bit-identical to it.
+        assert!((exact_silu(2.0) - silu(2.0)).abs() < 1e-3);
     }
 
     #[test]
