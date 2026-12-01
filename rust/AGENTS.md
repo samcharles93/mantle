@@ -57,11 +57,11 @@ from an earlier session:
    instead of a silent skip. Run that tier with `--release`: in a debug build
    `dspark_parity` alone exceeded 19 minutes here against 71 seconds in release, so
    the "40 minutes" figure below is a debug figure and not the cost you are paying.
-   Every commit that changes a shared type also runs the compile-only check first:
-   `cargo check --all-targets --features full-parity -p mantle-engine -p mantle-app`.
-   It needs no fixtures or model and takes seconds warm. It is the only cheap check
-   that builds the `full-parity` test files, where a shape change breaks code the
-   default tier never compiles.
+   Every commit that changes a shared type also runs, first:
+   `cargo clippy --all-targets --features full-parity -p mantle-engine -p mantle-app -- -D warnings`.
+   It needs no fixtures or model and takes seconds warm. It is the only cheap gate
+   that compiles and lints the `full-parity` test files; without the feature they
+   build to nothing, so a shape change or a lint there never reaches the default tier.
 9. **Stop and ask on structural decisions.** A change that rewrites public
    structure (a new model type, a new container section, a new dependency) gets
    raised before it is built, not after.
