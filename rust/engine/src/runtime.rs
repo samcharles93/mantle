@@ -13,6 +13,7 @@ use crate::audio::AudioTower;
 use crate::kv::{AttnCache, KvDtype};
 use crate::loader::LoadError;
 use crate::model::Mat;
+use crate::vision::VisionTower;
 use mantle_gemm::quant::{BuiltPacked4x8, BuiltQuantCache};
 use mantle_model::RopeTables;
 use mantle_model::rope::RopeScaling;
@@ -93,12 +94,13 @@ impl Weight {
     }
 }
 
-/// A short-convolution kernel (`conv.conv.weight`).
+/// A depthwise convolution kernel: one contiguous tap row per channel.
 ///
-/// Go's `loadConvKernel` reads the rank-3 `[channels, 1, kernel_len]` tensor and
-/// decodes it to f32 regardless of the on-disk dtype, so this copies the values
-/// out of the mapping rather than keeping a view. `rows` is the channel count
-/// (the model hidden size) and `cols` is the kernel length; `data` is row-major.
+/// Go's `loadConvKernel` reads the rank-3 `[channels, 1, kernel_len]` short-conv
+/// tensor and decodes it to f32 regardless of the on-disk dtype, so this copies
+/// the values out of the mapping rather than keeping a view. A 2-D spatial
+/// kernel is `[channels, 1, k, k]`, which makes `cols` the flattened `k * k`.
+/// `rows` is the channel count (the model hidden size); `data` is row-major.
 #[derive(Clone, Debug)]
 pub struct ConvKernel {
     pub name: String,
@@ -830,6 +832,9 @@ pub struct Instance {
     /// The audio tower, when the container declares one and this build built
     /// it.
     pub audio: Option<AudioTower>,
+    /// The vision tower, when the container declares one and this build built
+    /// it.
+    pub vision: Option<VisionTower>,
     /// Towers the container declares, whether or not this build built them.
     ///
     /// A declared tower is not a load error: the text decoder still runs, and
@@ -854,8 +859,7 @@ impl Instance {
         }
         let built = match tower {
             Tower::Audio => self.audio.is_some(),
-            // This build has no vision tower at all.
-            Tower::Vision => false,
+            Tower::Vision => self.vision.is_some(),
         };
         if !built {
             return Err(LoadError::Unsupported(format!(

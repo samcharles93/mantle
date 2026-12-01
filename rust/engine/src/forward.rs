@@ -3509,6 +3509,25 @@ fn ffn(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), F
 // Matrix-vector products
 // ---------------------------------------------------------------------------
 
+/// Matvec activation scratch for the multimodal towers, sized once per encode
+/// call rather than once per matvec.
+///
+/// The buffers only hold anything for a quantized weight; a dense one ignores
+/// them. Both are sized from the widest activation the caller feeds a matvec.
+pub(crate) struct MatvecScratch {
+    pub(crate) q16: Vec<i16>,
+    pub(crate) scales: Vec<f32>,
+}
+
+impl MatvecScratch {
+    pub(crate) fn new(columns: usize) -> Self {
+        Self {
+            q16: vec![0i16; columns],
+            scales: vec![0.0f32; columns / 32 + 1],
+        }
+    }
+}
+
 pub(crate) fn matvec(
     dst: &mut [f32],
     weight: &Weight,

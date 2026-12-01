@@ -267,7 +267,7 @@ fn a_text_prompt_matches_the_reference_logits() {
 }
 
 #[test]
-fn a_declared_tower_this_build_lacks_is_refused_by_name() {
+fn the_omni_container_builds_both_towers_it_declares() {
     let Some(instance) = load_omni() else {
         return;
     };
@@ -278,12 +278,10 @@ fn a_declared_tower_this_build_lacks_is_refused_by_name() {
     instance
         .require_tower(Tower::Audio)
         .expect("the audio tower is built");
-    let err = instance
+    // The Omni checkpoint is the VL checkpoint with an audio encoder merged in,
+    // so it carries the vision tower's tensors as well.
+    instance
         .require_tower(Tower::Vision)
-        .expect_err("no vision tower in this build");
-    let message = err.to_string();
-    assert!(
-        message.contains("lfm3_omni") && message.contains("vision tower declared but not built"),
-        "unexpected refusal: {message}"
-    );
+        .expect("the vision tower is built");
+    assert!(instance.vision.is_some(), "the vision tower is resident");
 }

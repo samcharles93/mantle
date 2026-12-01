@@ -588,15 +588,21 @@ without a min-p cut-off on the Rust side. Unchanged by this unit and not gated b
 ## A declared multimodal tower is not a load error
 
 `LFM3-Omni-2B` declares both `audio_encoder_config` and `vision_config` in one
-container. The loader builds what this build can construct (the audio tower) and
+container, and carries the tensors for both: it is the VL checkpoint with an
+audio encoder merged in. The loader builds every tower it can construct and
 records the rest in `Instance::declared_towers`; `Instance::require_tower` then
 refuses a request that needs an unbuilt tower with the model and the tower named:
 
 ```
-lfm3_omni: vision tower declared but not built in this binary
+gemma4: vision tower declared but not built in this binary
 ```
 
-Two rules follow, and the vision lane has to match them when its tower lands:
+What decides whether this build constructs the vision tower is
+`vision_config.model_type`, not the presence of tensor names: `lfm3_vl_vision` is
+built, and `gemma4_vision` (which `gemma-4-E2B-it` declares) is only recorded. A
+container declaring no vision encoder is refused with `no vision tower`.
+
+Two rules follow:
 
 - Never fail the load because of a tower the build cannot construct. A checkpoint
   whose text decoder runs is worth loading; Go reaches the same state with
@@ -604,8 +610,10 @@ Two rules follow, and the vision lane has to match them when its tower lands:
 - Never answer a media request with text. The refusal is named at request time,
   never an empty result and never a silent fallback.
 
-Gate: `engine/tests/audio_tower.rs` asserts the audio tower loads through
-`load_model` and that the vision request is refused by name.
+Gate: `engine/tests/vision_tower.rs` loads `gemma-4-E2B-it.k4` (declared, not
+built) and `Qwen3-0.6B.k4` (nothing declared) and asserts both refusals;
+`engine/tests/audio_tower.rs` asserts the Omni container builds both towers it
+declares.
 
 ## The audio projector is not the FFN activation
 
@@ -620,7 +628,9 @@ glibc's.
 
 The projector's LayerNorm also uses `nn.LayerNorm`'s default eps of 1e-5, not the
 `projector_layer_norm_eps: 1e-6` that the Omni config carries; the fixture cannot
-tell them apart at 5e-3, and this port follows Go.
+tell them apart at 5e-3, and this port follows Go. The vision projector is the
+other way round: it does read the config's epsilon, so the two towers must not
+share one projector struct's constants.
 
 The SiLU is the exact division form (`x / (1 + exp(-x))` with the exponential in
 f64 narrowed to f32), not `mantle_ops::activations::silu`, which is Go's fast
@@ -653,3 +663,44 @@ also where a block that disagrees with the tower's `num_mel_bins` is refused.
 A block replaces the whole front-end configuration rather than merging with the
 canonical defaults, which is what Go's unmarshal into a zeroed struct does: a
 block missing `log_floor` decodes to 0 and is rejected, not defaulted to -12.
+
+## The vision payload order is the tower's index space
+
+The patch payload `mantle_ops::vision` produces is merge-block-major, and that
+order is what the vision tower indexes everything by: the axial RoPE position of
+a patch, the merge the projector folds, and the sequence the attention layers run
+over. Only the depthwise convolution reindexes onto the raster grid, because a
+3x3 window needs spatial neighbours; it maps back before multiplying the output
+gate. So a payload in raster order gives a finite, plausible-looking feature set
+that is entirely wrong: 0.25 on the 256 image, 0.21 on the 100x70 one.
+
+Gate, `engine/tests/vision_tower.rs`, against the HF reference features, Go's
+tolerance of 1e-4:
+
+| Case | max abs diff | raster-ordered payload |
+| --- | ---: | ---: |
+| 256x256 image, grid [1 16 16] | 1.3e-6 | 2.5e-1 |
+| 100x70 image resized to 320x224, grid [1 14 20] | 2.3e-6 | 2.1e-1 |
+
+The second case is the one that matters: it runs the resize path and a
+non-square, non-256 grid, so a positional table built for a square grid or a
+raster walk that assumes a power-of-two width fails there and passes on the
+square image.
+
+Attention never crosses a frame, so a video is exactly as many single-frame
+encodes as it has temporal slots, and the test asserts that at zero difference on
+the four-frame fixture (grid `[2 16 16]`), whose two slots' own rows differ by
+0.19. That equality is the only gate on the temporal axis: no fixture carries
+reference video features, because HF's reference for video is the logits, not the
+tower output.
+
+## LFM3-VL did not load at all before the tower landed
+
+`ensure_supported_arch` listed `lfm3` and `lfm3_omni` but not `lfm3_vl`, so
+`LFM3-VL-2B.mcf` was refused as outside the text slice. There is therefore no
+before/after logit number for that container: the gate is the HF reference's
+text-only prompt (top-10 logits at 2e-3 and eight greedy tokens), which pins the
+decoder independently of either implementation, plus the parity tier for every
+other model. What the loader change must not do is change the text path, and it
+does not: the tower is built after the decoder and nothing in the forward reads
+`Instance::vision`.

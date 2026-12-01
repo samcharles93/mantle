@@ -41,6 +41,7 @@ use crate::runtime::{
     MoEActivation, MoEExpert, MoEExperts, MoEShared, ModelConfig, ShortConvLayer, StackedExperts,
     Tower, Weight,
 };
+use crate::vision;
 
 /// Errors from loading a dense model.
 ///
@@ -268,39 +269,31 @@ fn load_opened_model(
 ) -> Result<Instance, LoadError> {
     ensure_supported_arch(&spec)?;
     let declared_vision = cfg.vision_config.is_some();
-    let audio_config = declared_audio_config(model, &cfg)?;
+    // Both towers read their preprocessing out of the packed processor config,
+    // so it is parsed once here.
+    let processor = if declared_vision || cfg.audio_encoder_config.is_some() {
+        model
+            .section_bytes(SectionType::PROCESSOR_CONFIG_JSON)
+            .map(mantle_model::load_processor_config_bytes)
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
+    let audio_config = audio::audio_config_from_hf_config(&cfg, processor.as_ref())?;
+    let vision_config = vision::vision_config_from_hf_config(&cfg, processor.as_ref())?;
     let mut instance = load_model_with_spec(model, cfg, &spec, shared, max_context, opts)?;
     if let Some(audio_config) = audio_config {
         instance.audio = Some(audio::load_audio_tower(model, &audio_config, opts)?);
         instance.declared_towers.push(Tower::Audio);
     }
+    if let Some(vision_config) = vision_config {
+        instance.vision = Some(vision::load_vision_tower(model, &vision_config, opts)?);
+    }
     if declared_vision {
         instance.declared_towers.push(Tower::Vision);
     }
     Ok(instance)
-}
-
-/// The audio tower's config, when the container declares an audio encoder.
-///
-/// The feature extractor comes from the packed `processor_config.json`; a
-/// container packed without one falls back to the canonical front end, which is
-/// what a caller with no processor config gets from Go.
-fn declared_audio_config(
-    model: &ModelFile,
-    cfg: &HFConfig,
-) -> Result<Option<audio::AudioConfig>, LoadError> {
-    if cfg.audio_encoder_config.is_none() {
-        return Ok(None);
-    }
-    let processor = model
-        .section_bytes(SectionType::PROCESSOR_CONFIG_JSON)
-        .map(mantle_model::load_processor_config_bytes)
-        .transpose()?
-        .flatten();
-    let Some(audio_config) = audio::audio_config_from_hf_config(cfg, processor.as_ref())? else {
-        return Ok(None);
-    };
-    Ok(Some(audio_config))
 }
 
 /// Validate a container against the inventory its architecture spec declares.
@@ -770,6 +763,7 @@ fn load_model_with_spec(
         rope_local_only: spec.rope_local_only,
         gemma4_per_layer,
         audio: None,
+        vision: None,
         declared_towers: Vec::new(),
     };
     adjust_gemma_norms(&mut instance, &cfg);
@@ -939,7 +933,7 @@ fn lm_head_multiplier(cfg: &HFConfig) -> f64 {
 /// other family is rejected rather than loaded with guessed names.
 fn ensure_supported_arch(spec: &ArchSpec) -> Result<(), LoadError> {
     match spec.name.as_str() {
-        "llama" | "qwen3" | "mistral" | "smollm3" | "lfm2" | "lfm3" | "lfm3_omni"
+        "llama" | "qwen3" | "mistral" | "smollm3" | "lfm2" | "lfm3" | "lfm3_vl" | "lfm3_omni"
         | "gemma3_text" | "gemma4" | "qwen3_5" | "granite" | "granitemoehybrid" | "falcon_h1"
         | "inkling2_loop" => Ok(()),
         other => Err(LoadError::Unsupported(format!(
@@ -3207,6 +3201,42 @@ fn load_stacked_mat(model: &ModelFile, name: &str, want: [usize; 3]) -> Result<M
             "{name}: stacked expert dtype {other} is outside the dense slice"
         ))),
     }
+}
+
+/// A shape or consistency error naming the tensor or config block it is about.
+pub(crate) fn invalid(name: &str, message: &str) -> LoadError {
+    LoadError::Shape {
+        name: name.to_string(),
+        message: message.to_string(),
+    }
+}
+
+/// Checks a decoded 1-D tensor against the length the config declares.
+pub(crate) fn expect_len(vec: &LoadedVec, want: usize, name: &str) -> Result<(), LoadError> {
+    if vec.len() != want {
+        return Err(invalid(name, &format!("{} values, want {want}", vec.len())));
+    }
+    Ok(())
+}
+
+/// Checks a loaded matrix against the shape the config declares.
+pub(crate) fn expect_shaped(
+    weight: &Weight,
+    rows: usize,
+    cols: usize,
+    name: &str,
+) -> Result<(), LoadError> {
+    if weight.rows() != rows || weight.cols() != cols {
+        return Err(invalid(
+            name,
+            &format!(
+                "shape [{} {}], want [{rows} {cols}]",
+                weight.rows(),
+                weight.cols()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn load_mat(

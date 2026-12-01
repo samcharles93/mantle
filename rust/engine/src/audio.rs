@@ -28,8 +28,11 @@ use mantle_ops::norm::{layer_norm, rms_norm};
 use mantle_ops::rope::apply_rope;
 use mantle_ops::softmax::softmax;
 
-use crate::forward::matvec;
-use crate::loader::{LoadError, LoadOptions, load_conv_kernel, load_mat, load_vec, to_usize};
+use crate::forward::{MatvecScratch, matvec};
+use crate::loader::{
+    LoadError, LoadOptions, expect_len, expect_shaped, invalid, load_conv_kernel, load_mat,
+    load_vec, to_usize,
+};
 use crate::model::{Mat, ModelFile};
 use crate::runtime::{ConvKernel, LoadedVec, Weight};
 
@@ -258,31 +261,6 @@ pub fn audio_config_from_hf_config(
     }))
 }
 
-fn invalid(name: &str, message: &str) -> LoadError {
-    LoadError::Shape {
-        name: name.to_string(),
-        message: message.to_string(),
-    }
-}
-
-/// Matvec scratch, one per encode call rather than one per matvec.
-///
-/// The buffers only hold anything for a quantized weight; a dense one ignores
-/// them. Both are sized from the widest activation the tower feeds a matvec.
-struct Scratch {
-    q16: Vec<i16>,
-    scales: Vec<f32>,
-}
-
-impl Scratch {
-    fn new(columns: usize) -> Self {
-        Self {
-            q16: vec![0i16; columns],
-            scales: vec![0.0f32; columns / 32 + 1],
-        }
-    }
-}
-
 /// In-place SiLU, in the exact form the tower uses.
 fn silu_in_place(x: &mut [f32]) {
     for value in x.iter_mut() {
@@ -295,7 +273,7 @@ fn linear(
     dst: &mut [f32],
     weight: &Weight,
     x: &[f32],
-    scratch: &mut Scratch,
+    scratch: &mut MatvecScratch,
 ) -> Result<(), AudioError> {
     matvec(dst, weight, x, &mut scratch.q16, &mut scratch.scales)
         .map_err(|err| AudioError::Shape(format!("{}: {err}", weight.name())))
@@ -376,7 +354,7 @@ pub struct AudioTower {
     projector: Projector,
     /// RoPE inverse frequencies, `head_dim / 2` of them, full rotation.
     inv_freq: Vec<f64>,
-    /// Widest activation any tower matvec consumes, for [`Scratch`].
+    /// Widest activation any tower matvec consumes, for [`MatvecScratch`].
     matvec_columns: usize,
 }
 
@@ -642,27 +620,6 @@ pub fn load_audio_tower(
     })
 }
 
-fn expect_len(vec: &LoadedVec, want: usize, name: &str) -> Result<(), LoadError> {
-    if vec.len() != want {
-        return Err(invalid(name, &format!("{} values, want {want}", vec.len())));
-    }
-    Ok(())
-}
-
-fn expect_shaped(weight: &Weight, rows: usize, cols: usize, name: &str) -> Result<(), LoadError> {
-    if weight.rows() != rows || weight.cols() != cols {
-        return Err(invalid(
-            name,
-            &format!(
-                "shape [{} {}], want [{rows} {cols}]",
-                weight.rows(),
-                weight.cols()
-            ),
-        ));
-    }
-    Ok(())
-}
-
 impl AudioTower {
     pub fn config(&self) -> &AudioConfig {
         &self.cfg
@@ -690,7 +647,7 @@ impl AudioTower {
                     "audio: clip {index} has ragged mel rows"
                 )));
             }
-            let mut scratch = Scratch::new(self.matvec_columns);
+            let mut scratch = MatvecScratch::new(self.matvec_columns);
             let (sequence, tokens) = self.downsample(mel, frames, &mut scratch)?;
             let encoded = self.stack(&sequence, tokens, &mut scratch)?;
             let want = cfg.num_encoder_tokens(frames);
@@ -720,7 +677,7 @@ impl AudioTower {
         &self,
         mel: &[Vec<f64>],
         frames: usize,
-        scratch: &mut Scratch,
+        scratch: &mut MatvecScratch,
     ) -> Result<(Vec<f32>, usize), AudioError> {
         let cfg = &self.cfg;
         let channels = cfg.conv_channels;
@@ -844,7 +801,7 @@ impl AudioTower {
         width: usize,
         weight: &Weight,
         bias: &LoadedVec,
-        scratch: &mut Scratch,
+        scratch: &mut MatvecScratch,
     ) -> Result<Vec<f32>, AudioError> {
         let pixels = height * width;
         let mut dst = vec![0.0f32; src.len()];
@@ -868,7 +825,7 @@ impl AudioTower {
         &self,
         sequence: &[f32],
         tokens: usize,
-        scratch: &mut Scratch,
+        scratch: &mut MatvecScratch,
     ) -> Result<Vec<f32>, AudioError> {
         let cfg = &self.cfg;
         let hidden = cfg.hidden_size;
@@ -918,7 +875,7 @@ impl AudioTower {
         h: &mut [f32],
         tokens: usize,
         normed: &mut [f32],
-        scratch: &mut Scratch,
+        scratch: &mut MatvecScratch,
     ) -> Result<(), AudioError> {
         let cfg = &self.cfg;
         let hidden = cfg.hidden_size;
@@ -1055,7 +1012,7 @@ impl AudioTower {
         h: &mut [f32],
         tokens: usize,
         normed: &mut [f32],
-        scratch: &mut Scratch,
+        scratch: &mut MatvecScratch,
     ) -> Result<(), AudioError> {
         let cfg = &self.cfg;
         let hidden = cfg.hidden_size;
@@ -1125,7 +1082,7 @@ impl AudioTower {
         h: &mut [f32],
         tokens: usize,
         normed: &mut [f32],
-        scratch: &mut Scratch,
+        scratch: &mut MatvecScratch,
     ) -> Result<(), AudioError> {
         let cfg = &self.cfg;
         let hidden = cfg.hidden_size;
@@ -1154,7 +1111,7 @@ impl AudioTower {
     }
 
     /// The projector: LayerNorm, `linear_1`, exact GELU, `linear_2`.
-    fn project(&self, x: &[f32], scratch: &mut Scratch) -> Result<Vec<f32>, AudioError> {
+    fn project(&self, x: &[f32], scratch: &mut MatvecScratch) -> Result<Vec<f32>, AudioError> {
         let cfg = &self.cfg;
         let hidden = cfg.hidden_size;
         let out_dim = cfg.text_hidden_size;

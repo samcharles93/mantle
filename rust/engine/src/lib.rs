@@ -16,3 +16,4 @@ pub mod prefill;
 pub mod profile;
 pub mod runner;
 pub mod runtime;
+pub mod vision;
