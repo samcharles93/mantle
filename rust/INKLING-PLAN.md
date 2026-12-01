@@ -293,7 +293,7 @@ Recorded from the first review pass so the next stage does not relitigate them:
 - The shared MoE block carries three facts explicitly: the shared expert is
   optional, expert storage is per-expert weights or one stacked interleaved
   tensor, and the activation is `Silu` or the softcapped SwiGLU with its caps.
-  The loader sets all three from the spec and config; the runtime never infers
+  The loader sets all four from the spec and config; the runtime never infers
   them from the container. Selection is `ops::routing::select_routed_experts`
   and the router matvec stays in the engine; `k > 8` still leaves the outputs
   untouched, preserving the reference runtime's behaviour.
@@ -458,7 +458,7 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
     11: router logits 6.0e-8 to 1.2e-7, selection weights 4.8e-7, and the
     post-MLP convolution 3.3e-9 to 4.2e-9. The raw MLP input is 4.2e-3 to
     8.4e-3 off; the contiguous-halves reading of `w13` is 1.2e-2 to 1.5e-2
-    off; the fast sigmoid move the routing weights by 1.2e-6 to 2.9e-6. These
+    off; the fast sigmoid moves the routing weights by 1.2e-6 to 2.9e-6. These
     replace the earlier numbers, which measured a reference copy in `ops::moe`.
   - final input attention, output norm, head and logit softcap: the block
     residual is 2.4e-7 and the logits 1.5e-7 at a 1e-6 tolerance. Using the
@@ -471,9 +471,8 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
   block at 32 experts, top 8, hidden 512, width 256 (4.57 ms/token in release,
   dense f32). Run the latter with `cargo test --release -p mantle-engine
   --lib bench_moe_block -- --ignored --nocapture`.
-- Next, in order: consolidate the softcap copies, then send the `Layer` and
-  `Instance` field list for review, extend them, write the forward driver and
-  run the pass-1 layer diff. The post-attention and post-MLP convolutions share
+- Next: send the `Layer` and `Instance` field list for review, extend them,
+  write the forward driver and run the pass-1 layer diff. The post-attention and post-MLP convolutions share
   the gated static primitive and wait for inputs the layer diff will supply.
 - Decided 2026-12-01 (ADR-016): Inkling loads through the shared path, and only
   the forward driver is Inkling-specific. There is no separate model, loader,
