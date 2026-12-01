@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 use mantle_engine::forward::Model;
 use mantle_engine::loader::{LoadOptions, load_model};
-use mantle_engine::runtime::Layer;
+use mantle_engine::runtime::{Layer, MoEExperts};
 use mantle_testkit::{argmax_i32 as argmax, model_dir, read_f32};
 use serde::Deserialize;
 
@@ -522,25 +522,35 @@ fn moe_tensors(layer: &Layer) -> Option<Vec<TensorRef>> {
     let moe = layer.moe.as_ref()?;
     let index = layer.index;
     let field = |name: &str| format!("layers.{index}.moe.{name}");
-    let mut out = vec![
-        weight_ref(&field("router"), &moe.router),
-        weight_ref(&field("shared_up"), &moe.shared.up),
-        weight_ref(&field("shared_gate"), &moe.shared.gate),
-        weight_ref(&field("shared_down"), &moe.shared.down),
-    ];
+    let mut out = vec![weight_ref(&field("router"), &moe.router)];
+    if let Some(shared) = &moe.shared {
+        out.push(weight_ref(&field("shared_up"), &shared.up));
+        out.push(weight_ref(&field("shared_gate"), &shared.gate));
+        out.push(weight_ref(&field("shared_down"), &shared.down));
+    }
     if !moe.expert_bias.name.is_empty() {
         out.push(vec_ref(&field("expert_bias"), &moe.expert_bias));
     }
-    for (expert, e) in moe.experts.iter().enumerate() {
-        out.push(weight_ref(&field(&format!("expert.{expert}.up")), &e.up));
-        out.push(weight_ref(
-            &field(&format!("expert.{expert}.gate")),
-            &e.gate,
-        ));
-        out.push(weight_ref(
-            &field(&format!("expert.{expert}.down")),
-            &e.down,
-        ));
+    match &moe.experts {
+        MoEExperts::Separate(experts) => {
+            for (expert, e) in experts.iter().enumerate() {
+                out.push(weight_ref(&field(&format!("expert.{expert}.up")), &e.up));
+                out.push(weight_ref(
+                    &field(&format!("expert.{expert}.gate")),
+                    &e.gate,
+                ));
+                out.push(weight_ref(
+                    &field(&format!("expert.{expert}.down")),
+                    &e.down,
+                ));
+            }
+        }
+        // No container in this fixture set stacks its experts; the shapes are
+        // still reported so a stacked checkpoint compares field by field.
+        MoEExperts::Interleaved(stacked) => {
+            out.push(weight_ref(&field("experts_gate_up"), &stacked.gate_up));
+            out.push(weight_ref(&field("experts_down"), &stacked.down));
+        }
     }
     out.sort_by(|a, b| a.field.cmp(&b.field));
     Some(out)
