@@ -7,6 +7,14 @@ in float32 on CPU. It is the gate for the Inkling single-pass and loop work in
 [INKLING-PLAN.md](../../INKLING-PLAN.md) (A1, A2): `passes = 1` is the plain
 12-layer model with no messages, `passes = 2` and `3` add the loop.
 
+The checkpoint's learned constants are perturbed: every RMSNorm weight and L2
+clip scale becomes `1 + 0.1 * N(0, 1)` and every block-residual query becomes
+`0.1 * N(0, 1)`, from `PERTURB_SEED`. The reference initialiser sets the norm
+weights and clip scales to 1 and the queries to 0, which makes those values
+invisible to any gate: a dropped weight, dropped scale or swapped query would
+pass. Only those parameters differ from the unperturbed checkpoint (26 query
+tensors, 30 norm weights, 24 clip scales; every other tensor is bit-identical).
+
 Contents, per pass in `passes[]`:
 
 - `steps[]`: every executed decoder step in order, with the layer class
@@ -66,11 +74,14 @@ and distances 16..23. The sliding window also starts dropping keys at position
 `(7 + 1) / 8 == 1`). The bias captures zero exactly the masked distances and
 nothing else, so a bias gate sees the mask and the clamp.
 
-Remaining blind spots are the learned parameters, not the prompt shape: every
-norm weight and clip scale in the tiny checkpoint is all ones, and no captured
-vector reaches either clip threshold (q peaks at 1.10 against 22.627, k at
-0.42, rel at 0.73 against 8). The Rust unit tests cover the dropped-weight
-multiply and both clamp branches with crafted vectors; the fixture gates cannot.
+The perturbation removes the learned-parameter blind spots: dropped norm
+weights, dropped clip scales and swapped q/k/v queries are now visible, and the
+Rust gates assert each. What remains invisible: no captured vector reaches
+either clip threshold (q peaks at 1.08 against 22.627, k at 0.41, rel at 0.85
+against 8), so the clamp branches are covered only by crafted unit tests; the
+dynamic convolution's `static_w` is still all zeros, so its static tap
+orientation is unit-test-only; and the post-attention and post-MLP convolutions
+have no pre-conv capture.
 
 ## The tiny checkpoint
 
@@ -80,8 +91,8 @@ by `save_pretrained` in the published checkpoint's tensor naming, so the Rust
 loader can be developed against real names (`model.llm.attn_res.…`,
 `layers.N.attn.wq_du.weight`, …). `tiny-model/tiny.mcf` (1.7 MiB) is the committed container the engine tests
 load; it was built from this directory with `mantle pack --input tiny-model
---output tiny-model/tiny.mcf` (dedup on, 64-byte tensor alignment). `inspect`
-reports `inkling2_loop_text`. `run` still stops at
+--output tiny-model/tiny.mcf --dedup` (64-byte tensor alignment), including the
+perturbed learned constants. `inspect` reports `inkling2_loop_text`. `run` still stops at
 "moe models are not supported by this runtime" until the loader work (A1).
 
 ## Regenerating

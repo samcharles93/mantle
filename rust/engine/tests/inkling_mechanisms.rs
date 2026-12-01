@@ -71,6 +71,22 @@ fn normed_attention_input(weights: &InklingWeights, pass: &Value, layer: usize) 
     normed_attention_query(weights, pass, layer, 0, norm)
 }
 
+/// The wrong norm: RMS-normalise each position but drop the learned weight.
+fn norm_flat_unweighted(weights: &InklingWeights, raw: &[f32]) -> Vec<f32> {
+    let hidden = weights.config.hidden_size;
+    assert!(hidden > 0 && raw.len().is_multiple_of(hidden));
+    let mut normed = vec![0.0f32; raw.len()];
+    for position in 0..raw.len() / hidden {
+        let range = position * hidden..(position + 1) * hidden;
+        rms0(
+            &mut normed[range.clone()],
+            &raw[range],
+            weights.config.rms_norm_eps as f32,
+        );
+    }
+    normed
+}
+
 /// Applies a weighted RMSNorm to every position of a flat `[seq, hidden]`
 /// tensor.
 fn norm_flat(weights: &InklingWeights, weight: &F32Tensor, raw: &[f32]) -> Vec<f32> {
@@ -114,6 +130,7 @@ fn layer0_sink_matches_the_reference() {
     let eps = weights.config.rms_norm_eps as f32;
     let mut diff = 0.0f32;
     let mut wrong = 0.0f32;
+    let mut dropped = 0.0f32;
     let mut normed = vec![0.0f32; hidden];
     for position in 0..seq {
         let x = &input[position * hidden..(position + 1) * hidden];
@@ -125,16 +142,30 @@ fn layer0_sink_matches_the_reference() {
         sink.matvec(&normed, &mut logits).expect("matvec");
         let mut raw_logits = vec![0.0f32; sink_rows];
         sink.matvec(x, &mut raw_logits).expect("matvec");
+        let mut unweighted = vec![0.0f32; hidden];
+        rms0(&mut unweighted, x, eps);
+        let mut weight_logits = vec![0.0f32; sink_rows];
+        sink.matvec(&unweighted, &mut weight_logits)
+            .expect("matvec");
         for head in 0..sink_rows {
             diff = diff.max((logits[head] - expected[position * sink_rows + head]).abs());
             wrong = wrong.max((raw_logits[head] - expected[position * sink_rows + head]).abs());
+            dropped =
+                dropped.max((weight_logits[head] - expected[position * sink_rows + head]).abs());
         }
     }
-    println!("layer 0 sink: max |diff| {diff:.3e}, wrong input {wrong:.3e}");
+    println!(
+        "layer 0 sink: max |diff| {diff:.3e}, raw input {wrong:.3e}, dropped norm weight \
+         {dropped:.3e}"
+    );
     assert!(diff < PROJECTION_TOL, "sink max |diff| {diff:.3e}");
     assert!(
         PROJECTION_TOL < wrong,
         "wrong-input error {wrong:.3e} does not exceed the {PROJECTION_TOL:.0e} tolerance"
+    );
+    assert!(
+        PROJECTION_TOL < dropped,
+        "dropped-weight error {dropped:.3e} does not exceed the {PROJECTION_TOL:.0e} tolerance"
     );
 }
 
@@ -263,9 +294,10 @@ fn stage_split(
 /// The scaled L2 clip on sliding layers' query projection.
 ///
 /// The input is the normed attention input, `rms(attention_input) * attn_norm`.
-/// On this fixture the learned clip scale is all ones and every per-head norm
-/// is far below the clip threshold, so the gate pins the projection and the
-/// identity branch only: see the fixture coverage traps in INKLING-PLAN.md.
+/// The perturbed fixture has a non-unit clip scale and a non-uniform norm
+/// weight, so dropping either multiplication is visible and both are asserted.
+/// No per-head norm reaches the clip threshold, so the clamp branch itself is
+/// still covered only by the unit test.
 #[test]
 fn sliding_q_clip_matches_the_reference() {
     let weights = weights();
@@ -293,8 +325,11 @@ fn sliding_q_clip_matches_the_reference() {
 
         let got = q_clip(&wq, &scale.values, &x, seq, head_dim, threshold);
         let wrong_input = q_clip(&wq, &scale.values, &raw, seq, head_dim, threshold);
+        let unweighted = norm_flat_unweighted(&weights, &raw);
+        let wrong_weight = q_clip(&wq, &scale.values, &unweighted, seq, head_dim, threshold);
         let diff = max_abs_diff_checked(&got, &expected, "sliding q clip");
         let wrong = max_abs_diff_checked(&wrong_input, &expected, "raw attention input");
+        let dropped = max_abs_diff_checked(&wrong_weight, &expected, "unweighted norm");
 
         // For N > 0 the layer input is the captured attention input, not the
         // step input; normalising the step input is the wrong reconstruction.
@@ -310,12 +345,16 @@ fn sliding_q_clip_matches_the_reference() {
         }
         println!(
             "sliding q clip layer {layer}: max |diff| {diff:.3e}, raw input {wrong:.3e}, \
-             step input {wrong_step:.3e}"
+             dropped norm weight {dropped:.3e}, step input {wrong_step:.3e}"
         );
         assert!(diff < PROJECTION_TOL, "layer {layer} q clip {diff:.3e}");
         assert!(
             PROJECTION_TOL < wrong,
             "layer {layer} raw-input error {wrong:.3e} is not above the tolerance"
+        );
+        assert!(
+            PROJECTION_TOL < dropped,
+            "layer {layer} dropped-weight error {dropped:.3e} is not above the tolerance"
         );
         if layer > 0 {
             assert!(
@@ -386,9 +425,38 @@ fn full_q_clip_and_log_scale_match_the_reference() {
             .expect("log scale");
         let wrong_input = max_abs_diff_checked(&wrong, &want, "raw attention input");
 
+        let swapped = normed_attention_query(&weights, pass, layer, 1, "q_input_norm");
+        let swapped_clipped = q_clip(&wq, &scale.values, &swapped, seq, head_dim, threshold);
+        let mut swapped_scaled = vec![0.0f32; swapped_clipped.len()];
+        log_scale_positions(
+            &mut swapped_scaled,
+            &swapped_clipped,
+            q_dim,
+            &positions,
+            alpha,
+            floor,
+        )
+        .expect("log scale");
+        let swapped_query = max_abs_diff_checked(&swapped_scaled, &want, "swapped query");
+
+        let unweighted = norm_flat_unweighted(&weights, &raw);
+        let weight_clipped = q_clip(&wq, &scale.values, &unweighted, seq, head_dim, threshold);
+        let mut weight_scaled = vec![0.0f32; weight_clipped.len()];
+        log_scale_positions(
+            &mut weight_scaled,
+            &weight_clipped,
+            q_dim,
+            &positions,
+            alpha,
+            floor,
+        )
+        .expect("log scale");
+        let dropped = max_abs_diff_checked(&weight_scaled, &want, "unweighted norm");
+
         println!(
             "full q clip layer {layer}: clip {diff_clip:.3e}, log scale {diff_log:.3e}, \
-             combined {diff:.3e}, raw input {wrong_input:.3e}, log factor up to {scaled_suffix:.3e}"
+             combined {diff:.3e}, raw input {wrong_input:.3e}, swapped query {swapped_query:.3e}, \
+             dropped norm weight {dropped:.3e}, log factor up to {scaled_suffix:.3e}"
         );
         assert!(
             diff_clip < PROJECTION_TOL,
@@ -402,6 +470,14 @@ fn full_q_clip_and_log_scale_match_the_reference() {
         assert!(
             PROJECTION_TOL < wrong_input,
             "layer {layer} raw-input error {wrong_input:.3e} is not above the tolerance"
+        );
+        assert!(
+            PROJECTION_TOL < swapped_query,
+            "layer {layer} swapped-query error {swapped_query:.3e} is not above the tolerance"
+        );
+        assert!(
+            PROJECTION_TOL < dropped,
+            "layer {layer} dropped-weight error {dropped:.3e} is not above the tolerance"
         );
     }
 }
@@ -481,7 +557,9 @@ fn rel_clip(
 }
 
 /// The scaled L2 clip on the relative-position states, plus the log scale on
-/// full layers. The clip width is `d_rel`, one vector per head.
+/// full layers. The clip width is `d_rel`, one vector per head. The perturbed
+/// fixture makes the clip scale and the norm weight matter, so dropping either
+/// is asserted; the clip threshold remains out of reach.
 #[test]
 fn relative_clip_matches_the_reference() {
     let weights = weights();
@@ -508,6 +586,8 @@ fn relative_clip_matches_the_reference() {
 
         let clipped = rel_clip(&wr, &scale.values, &x, seq, d_rel, threshold);
         let wrong_clipped = rel_clip(&wr, &scale.values, &raw, seq, d_rel, threshold);
+        let unweighted = norm_flat_unweighted(&weights, &raw);
+        let weight_clipped = rel_clip(&wr, &scale.values, &unweighted, seq, d_rel, threshold);
 
         if weights.config.is_full(layer) {
             let want_clip = common::mechanism_values(pass, &format!("{base}.l2_clip"));
@@ -543,12 +623,24 @@ fn relative_clip_matches_the_reference() {
                 floor,
             )
             .expect("log scale");
+            let mut weight_scaled = vec![0.0f32; weight_clipped.len()];
+            log_scale_positions(
+                &mut weight_scaled,
+                &weight_clipped,
+                heads * d_rel,
+                &positions,
+                alpha,
+                floor,
+            )
+            .expect("log scale");
             let diff_clip = max_abs_diff_checked(&clipped, &want_clip, "rel clip stage");
             let diff = max_abs_diff_checked(&scaled, &want, "rel clip and log scale");
             let wrong_input = max_abs_diff_checked(&wrong, &want, "raw attention input");
+            let dropped = max_abs_diff_checked(&weight_scaled, &want, "unweighted norm");
             println!(
                 "relative clip layer {layer} (full): clip {diff_clip:.3e}, combined {diff:.3e}, \
-                 raw input {wrong_input:.3e}, log factor up to {scaled_suffix:.3e}"
+                 raw input {wrong_input:.3e}, dropped norm weight {dropped:.3e}, log factor up \
+                 to {scaled_suffix:.3e}"
             );
             assert!(
                 diff_clip < PROJECTION_TOL,
@@ -559,18 +651,27 @@ fn relative_clip_matches_the_reference() {
                 PROJECTION_TOL < wrong_input,
                 "layer {layer} raw-input error {wrong_input:.3e} is not above the tolerance"
             );
+            assert!(
+                PROJECTION_TOL < dropped,
+                "layer {layer} dropped-weight error {dropped:.3e} is not above the tolerance"
+            );
         } else {
             let want = common::mechanism_values(pass, &base);
             let diff = max_abs_diff_checked(&clipped, &want, "rel clip");
             let wrong_input = max_abs_diff_checked(&wrong_clipped, &want, "raw attention input");
+            let dropped = max_abs_diff_checked(&weight_clipped, &want, "unweighted norm");
             println!(
                 "relative clip layer {layer} (sliding): max |diff| {diff:.3e}, \
-                 raw input {wrong_input:.3e}"
+                 raw input {wrong_input:.3e}, dropped norm weight {dropped:.3e}"
             );
             assert!(diff < PROJECTION_TOL, "layer {layer} rel clip {diff:.3e}");
             assert!(
                 PROJECTION_TOL < wrong_input,
                 "layer {layer} raw-input error {wrong_input:.3e} is not above the tolerance"
+            );
+            assert!(
+                PROJECTION_TOL < dropped,
+                "layer {layer} dropped-weight error {dropped:.3e} is not above the tolerance"
             );
         }
     }
@@ -741,7 +842,8 @@ fn relative_bias_matches_the_reference() {
 /// and compares against the captured convolution output that the value-norm
 /// and key-clip gates start from. The orientation check reverses each stored
 /// kernel, which is the mistake the reference's PyTorch convolution layout
-/// invites.
+/// invites, and the perturbed fixture makes the input norm weight matter, so
+/// dropping it is asserted too.
 #[test]
 fn sliding_short_convs_match_the_reference() {
     let weights = weights();
@@ -787,6 +889,19 @@ fn sliding_short_convs_match_the_reference() {
             )
             .expect("static conv");
 
+            let unweighted = norm_flat_unweighted(&weights, &raw);
+            let unweighted_states = common::project_seq(&proj, &unweighted, seq);
+            let mut wrong_weight = vec![0.0f32; unweighted_states.len()];
+            short_conv_static(
+                &mut wrong_weight,
+                &unweighted_states,
+                &weight.values,
+                seq,
+                kv_dim,
+                kernel,
+            )
+            .expect("static conv");
+
             let values = &weight.values;
             let reversed: Vec<f32> = (0..kv_dim)
                 .flat_map(|channel| {
@@ -806,11 +921,13 @@ fn sliding_short_convs_match_the_reference() {
 
             let diff = max_abs_diff_checked(&got, &expected, "static short conv");
             let raw_error = max_abs_diff_checked(&wrong_input, &expected, "raw attention input");
+            let dropped = max_abs_diff_checked(&wrong_weight, &expected, "unweighted norm");
             let orientation =
                 max_abs_diff_checked(&wrong_orientation, &expected, "reversed kernel");
             println!(
                 "static conv layer {layer} {name}: max |diff| {diff:.3e}, raw input \
-                 {raw_error:.3e}, reversed kernel {orientation:.3e}"
+                 {raw_error:.3e}, dropped norm weight {dropped:.3e}, reversed kernel \
+                 {orientation:.3e}"
             );
             assert!(
                 diff < PROJECTION_TOL,
@@ -819,6 +936,11 @@ fn sliding_short_convs_match_the_reference() {
             assert!(
                 PROJECTION_TOL < raw_error,
                 "layer {layer} {name} raw-input error {raw_error:.3e} is not above the tolerance"
+            );
+            assert!(
+                PROJECTION_TOL < dropped,
+                "layer {layer} {name} dropped-weight error {dropped:.3e} is not above the \
+                 tolerance"
             );
             assert!(
                 PROJECTION_TOL < orientation,
@@ -833,13 +955,10 @@ fn sliding_short_convs_match_the_reference() {
 ///
 /// Full layers take distinct block-residual queries: k reads query 1 through
 /// `k_input_norm`, v reads query 2 through `v_input_norm`, and the same normed
-/// tensor feeds both the projection and the per-token taps. The fixture cannot
-/// see a swapped query: its learned block-residual queries are all zeros, so
-/// queries 0, 1 and 2 are the same tensor, which this gate asserts. It cannot
-/// see a swapped input norm either, since every norm weight is ones. The
-/// raw-input check is the discrimination available here; the query and norm
-/// wiring is left to the published checkpoint and the layer diff. The
-/// fixture's dynamic `static_w` is also all zeros, so the static part of the
+/// tensor feeds both the projection and the per-token taps. The perturbed
+/// fixture has nonzero queries and non-uniform input norms, so a swapped query
+/// and a dropped norm weight are both visible and both are asserted here. The
+/// fixture's dynamic `static_w` is still all zeros, so the static part of the
 /// taps is covered by the crafted `ops::conv` test; the `weight_proj` taps are
 /// fully exercised.
 #[test]
@@ -891,27 +1010,41 @@ fn full_dynamic_convs_match_the_reference() {
             short_conv_dynamic(&mut got, &states, &static_weight.values, &dynamic, geometry)
                 .expect("dynamic conv");
 
-            // The learned block-residual queries are all zeros in the tiny
-            // checkpoint, so q, k and v attention inputs are the same tensor.
-            // Assert that rather than pretend a query swap is visible here.
-            let inputs: Vec<Vec<f32>> = (0..3)
-                .map(|q| {
-                    common::mechanism_query_values(
-                        pass,
-                        &format!("model.layers.{layer}.attention_input"),
-                        q,
-                    )
-                })
-                .collect();
-            assert_eq!(inputs[0], inputs[1], "layer {layer}: queries differ");
-            assert_eq!(inputs[1], inputs[2], "layer {layer}: queries differ");
+            // A swapped query (the q input) and a dropped input norm are the
+            // two wiring mistakes the full path invites; the perturbed
+            // checkpoint makes both visible.
+            let swapped = normed_attention_query(&weights, pass, layer, 0, norm);
+            let swapped_states = common::project_seq(&proj, &swapped, seq);
+            let swapped_dynamic = common::project_seq(&weight_proj, &swapped, seq);
+            let mut query_error = vec![0.0f32; states.len()];
+            short_conv_dynamic(
+                &mut query_error,
+                &swapped_states,
+                &static_weight.values,
+                &swapped_dynamic,
+                geometry,
+            )
+            .expect("dynamic conv");
 
-            // The raw query, without the input norm, is the older mistake.
             let raw = common::mechanism_query_values(
                 pass,
                 &format!("model.layers.{layer}.attention_input"),
                 query,
             );
+            let unweighted = norm_flat_unweighted(&weights, &raw);
+            let unweighted_states = common::project_seq(&proj, &unweighted, seq);
+            let unweighted_dynamic = common::project_seq(&weight_proj, &unweighted, seq);
+            let mut weight_error = vec![0.0f32; states.len()];
+            short_conv_dynamic(
+                &mut weight_error,
+                &unweighted_states,
+                &static_weight.values,
+                &unweighted_dynamic,
+                geometry,
+            )
+            .expect("dynamic conv");
+
+            // The raw query, without any input norm, is the older mistake.
             let raw_states = common::project_seq(&proj, &raw, seq);
             let raw_dynamic = common::project_seq(&weight_proj, &raw, seq);
             let mut raw_error = vec![0.0f32; states.len()];
@@ -925,14 +1058,27 @@ fn full_dynamic_convs_match_the_reference() {
             .expect("dynamic conv");
 
             let diff = max_abs_diff_checked(&got, &expected, "dynamic short conv");
+            let swapped_query = max_abs_diff_checked(&query_error, &expected, "swapped query");
+            let dropped_weight = max_abs_diff_checked(&weight_error, &expected, "unweighted norm");
             let raw_input = max_abs_diff_checked(&raw_error, &expected, "raw attention input");
             println!(
-                "dynamic conv layer {layer} {name}: max |diff| {diff:.3e}, raw input \
+                "dynamic conv layer {layer} {name}: max |diff| {diff:.3e}, swapped query \
+                 {swapped_query:.3e}, dropped norm weight {dropped_weight:.3e}, raw input \
                  {raw_input:.3e}"
             );
             assert!(
                 diff < PROJECTION_TOL,
                 "layer {layer} {name} conv {diff:.3e}"
+            );
+            assert!(
+                PROJECTION_TOL < swapped_query,
+                "layer {layer} {name} swapped-query error {swapped_query:.3e} is not above \
+                 the tolerance"
+            );
+            assert!(
+                PROJECTION_TOL < dropped_weight,
+                "layer {layer} {name} dropped-weight error {dropped_weight:.3e} is not above \
+                 the tolerance"
             );
             assert!(
                 PROJECTION_TOL < raw_input,

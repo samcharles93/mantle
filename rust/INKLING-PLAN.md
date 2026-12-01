@@ -148,41 +148,30 @@ Recorded from the first review pass so the next stage does not relitigate them:
   8, so a rule that mixes the rel width with the conv width is degenerate;
   and the sliding window's key drop lives inside the attention op, which is
   not captured, so only the layer diff can see it.
-- The three L2 clips are inert on the tiny fixture. Every learned
-  `q_l2_clip.scale` and `rel_l2_clip.scale` is all ones (the reference
-  initialiser and the captured state agree), and every per-head norm sits far
-  below its threshold on the 24-token prompt too: q peaks at 1.10 against
-  22.627, k at 0.42, rel at 0.73 against 8.0. So a clip gate here proves the
-  projection, the per-head rescaling and the `min(.., 1)` branch, but it
-  cannot distinguish a correct clip from one with the scale multiply removed
-  or the clip skipped entirely. The clamp branches are covered by unit tests
-  with crafted vectors; the fixture cannot exercise them.
+- The three L2 clips still never reach their thresholds on the perturbed
+  fixture: q peaks at 1.08 against 22.627, k at 0.41, rel at 0.85 against
+  8.0. The clamp branch is covered only by crafted unit tests. The scale
+  multiply, which the original fixture could not see because every scale was
+  one, is now non-unit and asserted: a dropped scale fails the clip gates.
 - The log scale is the identity while `(position + 1) <= log_scaling_n_floor`,
   positions 0..7 at the fixture's floor of 8, and strictly positive above it.
   The 24-token prompt spans both regimes: the captured `l2_clip` and
   `log_scale` stages agree exactly through position 7 and differ above (up to
   5.0e-2 on q and 3.8e-2 on the relative states). The full-layer gates assert
   that boundary as well as their own output.
-- Every RMSNorm weight in the tiny checkpoint is all ones (`attn_norm`, the
-  three full-layer input norms, `mlp_norm`, `embed_norm`, `norm`). A gate that
-  applies the norm but ignores its learned weight passes on this fixture. The
-  captured norm outputs pin the epsilon and the mean-square form, not the
-  weight multiply; `rms_norm` has a unit test with a non-uniform weight, and
-  the gate path passes the loaded weight, which is the only coverage this
-  blind spot can get here.
-- Remedy for that class: the checkpoint's initialisation makes learned values
-  inert (norm weights and clip scales ones, block-residual queries zero), so no
-  gate can see the routing they control. One deliberate perturbation pass in
-  `gen_tiny.py` (nonzero queries, non-uniform norm weights and clip scales),
-  one regeneration and one re-measurement of every gate removes the whole
-  class. Until that happens, a layer diff on this fixture cannot see a swapped
-  query or a dropped norm weight, and only the published checkpoint can.
-- Every learned block-residual query is zero in the tiny checkpoint (the
-  reference initialiser calls `init.zeros_`), so all three full-layer attention
-  inputs are the same tensor and the q/k/v query split is invisible. The
-  dynamic convolution gate asserts that identity rather than pretending to
-  test the split; the op's unit test uses distinct queries, and the published
-  checkpoint and layer diff are the real discriminator.
+- The tiny checkpoint perturbs the values the reference initialiser fixes:
+  every RMSNorm weight and clip scale is `1 + 0.1 * N(0, 1)`, every
+  block-residual query is `0.1 * N(0, 1)`, from `PERTURB_SEED`. A diff against
+  the unperturbed checkpoint shows exactly 26 query tensors, 30 norm weights
+  and 24 clip scales changed, nothing else. This is what makes a dropped norm
+  weight, a dropped clip scale and a swapped q/k/v query visible; the gates
+  assert dropped-weight errors of 1.7e-2 to 7.1e-2 and swapped-query errors of
+  2.8e-2 to 9.7e-2 against a 1e-5 tolerance.
+- Remaining blind spots after the perturbation: the clip thresholds are still
+  unreached (unit tests only), the dynamic convolution's `static_w` is still
+  zero (the crafted `ops::conv` test covers its orientation), the post-attention
+  and post-MLP convolutions have no pre-conv capture, and the log scale stays
+  at 1 below `log_scaling_n_floor`.
 - Changing `input_ids` does not preserve the old prefix bit for bit. Torch
   selects and blocks kernels by tensor shape, so a longer sequence rounds
   differently: extending the prompt from 7 to 24 tokens moved step inputs and
@@ -341,32 +330,38 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
   `tiny_pass`, `mechanism`/`mechanism_query` lookup, `step_input` and
   `attention_input` (which encodes the layer 0 rule). A gate must use them
   rather than re-deriving the JSON layout.
-- Gated against the 24-token pass-1 captures, all at a 1e-5 tolerance unless
-  noted. Numbers are from the ops move; the shared `rms_norm` sums in a
-  different order and moved some residuals by an ulp:
-  - sink, layer 0: 8.9e-8; raw input 4.96e-4.
-  - value norm, layers 0, 3, 5, 11: 3.6e-7 to 4.8e-7; the L2 sum form is 2.0
-    to 2.3 off and the wrong convolution source 4.1 to 5.2.
+- The fixture passed one perturbation round (2026-12-01): norm weights, clip
+  scales and block-residual queries are no longer the initialiser's constants.
+  The gates now assert a dropped norm weight and a swapped q/k/v query, not
+  just catch a wrong input.
+- Gated against the perturbed 24-token pass-1 captures, all at a 1e-5
+  tolerance unless noted:
+  - sink, layer 0: 1.0e-7; raw input 3.8e-2, dropped norm weight 4.1e-2.
+  - value norm, layers 0, 3, 5, 11: 3.6e-7 to 4.8e-7; the L2 sum form is 1.9
+    to 2.3 off and the wrong convolution source 4.0 to 5.3.
   - key clip, layers 0, 3, 5, 11: exact, since no head reaches 22.627; the
-    wrong convolution source is 0.28 to 0.41.
-  - sliding query clip, layers 0 and 3: 8.9e-8 each; raw input 7.9e-4 and
-    0.168; normalising `steps[3].input` instead of the captured
-    `attention_input` is 0.426 off.
-  - full-layer query clip and log scale, layers 5 and 11: 8.9e-8 and 1.2e-7,
-    with both stages compared separately; raw input 0.28 and 0.36. The
+    wrong convolution source is 0.25 to 0.42.
+  - sliding query clip, layers 0 and 3: 8.9e-8 and 1.2e-7; raw input 5.8e-2
+    and 0.155, dropped norm weight 5.2e-2 and 6.4e-2; normalising
+    `steps[3].input` instead of the captured `attention_input` is 0.447 off.
+  - full-layer query clip and log scale, layers 5 and 11: 1.5e-7 and 1.2e-7,
+    with both stages compared separately; raw input 0.30 and 0.35, swapped
+    query 9.7e-2 and 7.6e-2, dropped norm weight 6.0e-2 and 6.3e-2. The
     captures show the log scale leaving the identity above position 7.
-  - relative-state clip, layers 0 and 3 (sliding): 1.5e-7 and 8.9e-8; layers
-    5 and 11 (full, with the log scale): 6.0e-8 and 1.5e-7; raw input 5.4e-4
-    to 0.25.
-  - relative bias, layers 0 and 3 (sliding, extent 8): 3.7e-9 and 2.8e-9;
-    layers 5 and 11 (full, extent 16): 5.6e-9 at a 1e-7 tolerance. Dropping
-    the mask is 1.7e-2 to 2.2e-2 off; the raw input is 2.4e-5 to 1.4e-2 off.
-  - static short convolutions, layers 0 and 3 (sliding k and v): 4.5e-8 to
-    6.0e-8 at 1e-5. The raw attention input is 3.1e-4 on layer 0 and 7.0e-2
-    to 8.5e-2 on layer 3; reversing each stored kernel is 1.1e-2 to 2.0e-2
+  - relative-state clip, layers 0 and 3 (sliding): 7.5e-8 and 8.9e-8; layers
+    5 and 11 (full, with the log scale): 1.2e-7 and 8.9e-8; raw input 5.2e-2
+    to 0.30, dropped norm weight 3.9e-2 to 7.1e-2.
+  - relative bias, layers 0 and 3 (sliding, extent 8): 4.7e-9 and 5.6e-9;
+    layers 5 and 11 (full, extent 16): 5.6e-9 and 7.5e-9 at a 1e-7 tolerance.
+    Dropping the mask is 1.9e-2 to 2.3e-2 off; the raw input is 2.5e-3 to
+    1.7e-2 off.
+  - static short convolutions, layers 0 and 3 (sliding k and v): 3.0e-8 to
+    6.0e-8. The raw attention input is 2.3e-2 to 8.9e-2, the dropped norm
+    weight 2.2e-2 to 2.5e-2, and reversing each stored kernel 1.0e-2 to 2.0e-2
     off.
-  - dynamic short convolutions, layers 5 and 11 (full k and v): 4.5e-8 each
-    at 1e-5; the raw attention input is 9.3e-2 to 1.4e-1 off.
+  - dynamic short convolutions, layers 5 and 11 (full k and v): 3.0e-8 to
+    6.0e-8. The raw attention input is 9.9e-2 to 1.3e-1, the swapped query
+    2.8e-2 to 5.0e-2, and the dropped norm weight 1.7e-2 to 2.2e-2 off.
 - Next, in order: the softcapped MoE, the final input attention, the head trim,
   and the pass-1 layer diff. The post-attention and post-MLP convolutions share
   the gated static primitive and wait for inputs the layer diff will supply.

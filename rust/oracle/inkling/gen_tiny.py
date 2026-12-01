@@ -24,6 +24,11 @@ but not Inkling2):
 
 Output: `tiny.json` next to this script. Deterministic: one seed, float32 CPU,
 eager attention.
+
+The checkpoint's learned constants are perturbed after initialisation (see
+`perturb_learned_constants`): the reference sets every norm weight and clip
+scale to 1 and every block-residual query to 0, which hides those values from
+the gates. The perturbation is seeded separately and touches nothing else.
 """
 
 import json
@@ -34,6 +39,8 @@ import torch
 from transformers import Inkling2LoopForCausalLM, Inkling2LoopTextConfig
 
 SEED = 20261201
+PERTURB_SEED = 20261202
+PERTURB_STD = 0.1
 PASSES = (1, 2, 3)
 LAYER_CLASSES = {
     "Inkling2LoopSlidingDecoderLayer",
@@ -77,6 +84,26 @@ def tiny_config(passes: int) -> Inkling2LoopTextConfig:
         bos_token_id=None,
         attn_implementation="eager",
     )
+
+
+def perturb_learned_constants(model) -> None:
+    """Break the constants the reference initialiser leaves behind.
+
+    Every RMSNorm weight and L2 clip scale starts at 1 and every block-residual
+    query at 0, so a fixture built from the unperturbed checkpoint cannot see a
+    dropped weight multiply, a dropped clip scale or a swapped query. This
+    touches only those parameters, with its own seeded generator, so every other
+    weight stays exactly as the reference initialised it.
+    """
+    generator = torch.Generator().manual_seed(PERTURB_SEED)
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if name.endswith("norm.weight") or name.endswith("norm.scale"):
+                noise = torch.randn(parameter.shape, generator=generator, dtype=torch.float32)
+                parameter.mul_(1.0 + PERTURB_STD * noise)
+            elif name.endswith("query"):
+                noise = torch.randn(parameter.shape, generator=generator, dtype=torch.float32)
+                parameter.copy_(PERTURB_STD * noise)
 
 
 def tensor_list(value):
@@ -173,6 +200,7 @@ def main() -> None:
     torch.use_deterministic_algorithms(True)
     base = tiny_config(PASSES[0])
     model = Inkling2LoopForCausalLM(base).to(torch.float32).eval()
+    perturb_learned_constants(model)
     state = model.state_dict()
 
     # 24 tokens: past both relative extents (8 sliding, 16 full), past the
