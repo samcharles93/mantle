@@ -115,5 +115,23 @@ all go through the safe wrappers; `device.rs` has no `unsafe`.
   chunk's KV store must be issued after the attention launch on the same stream.
 - Fast int8 decode (ADR-010) is in `kernels/quant_decode.cu` behind
   `DeviceOptions::int8_decode` (default `Fast`). Parity tests pin `Exact`. The
-  ADR-010 gate (greedy identical to `Exact`, logit delta recorded) and a clean
-  benchmark against llama.cpp's 75.3 tok/s are still open.
+  `int8_fast.rs` ADR-010 gate passed at `b85d91f` on the local RTX 3050 (within
+  the `0.08` relative `|logit delta|` bound): `LFM3-1.7B.k4.mcf` reached 128/128
+  greedy identical (`0.000e0` max `|logit delta|`, 52.49 exact / 102.67 fast
+  tok/s) and `LFM3-1.7B.q8.mcf` reached 37/128 greedy identical (`8.048e-1` max
+  `|logit delta|`, `4.332e-2` of max `|logit|`, 46.69 exact / 76.76 fast tok/s).
+  A dedicated quiet-machine benchmark against llama.cpp's 75.3 tok/s remains
+  open.
+- Load-time validation and strict parity gate (`1463e6e` / `b85d91f`, 2026-12-02):
+  `DeviceModel` handles optional dense FFN weights (`ffn_up`/`ffn_gate`/`ffn_down`)
+  with `DeviceError::Unsupported` and explicitly rejects unsupported mechanisms
+  at load time (Inkling `inkling2_loop`, loop passes, block residuals, attention
+  sinks/relative bias, L2 clip, log scaling, extra convs/norms; Gemma 4, MoE,
+  Mamba, DeltaNet, non-SiLU activations, per-layer `head_count` mismatches,
+  non-unit attention/SSM multipliers, trimmed `unpadded_vocab_size`, and zero
+  KV cache capacity) while preserving text-only loading of multimodal containers
+  (`declared_towers`/`audio`/`vision`). Verified on the local RTX 3050 (4 GiB):
+  under `MANTLE_STRICT_FIXTURES=1`, 78/78 `full-parity` tests pass (0 failed,
+  0 ignored, 0 skipped, 0 deferred, including 6 unit tests covering
+  `rust/oracle/inkling/tiny-model/tiny.mcf` refusal) and 64/64 default CUDA
+  tests pass; `cargo test -p mantle-app --features cuda` passes 55/55.
