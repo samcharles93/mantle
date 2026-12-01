@@ -54,7 +54,7 @@ payload, no decoder).
 | M1 (deferred) | `afmoe` MoE wiring: delete the refusal at `loader.rs:1046`, make `load_moe_layer` live | synthetic tiny afmoe container, greedy equal to Go | open decision: build the container |
 | M2 (deferred) | `gemma4` MoE block (softmax router, stacked 3-D experts, two extra norms, dense+MoE) | synthetic tiny gemma4-MoE container, greedy equal to Go | open decision: same |
 | ~~U1~~ done `b8e21fb` | Device q8 KV cache (`DeviceKvType::Q8` decode + prefill, wired to `--cache-type q8` in `b4e06ba`) | `q8_kv_device.rs` within ADR-010 bounds: Qwen3-0.6B.k4 rel `9.000e-2` <= `0.15` (10/16 greedy, 3.41x below F16-vs-CPU-Q8), LFM3-1.7B.k4 rel `2.336e-2` <= `0.05` (16/16 greedy), 56.25% of F16 KV bytes | RTX 3050 (`82/82` strict `full-parity` CUDA) |
-| ~~U2~~ done `09225e7` / `dfb6d3c` | Gemma 3/4 on the device: shared KV, `value_from_key`, V head norm, per-layer head/FFN widths, GELU FFN, BF16 activation rounding, layer scale and per-layer inputs | `gemma_device.rs`: f16 CPU/device KV, 6-token natural prompt, <= `1e-1` relative per-layer and <= `2e-1` relative logits, 8/8 greedy, exact token-by-token prefill fallback and residency accounting. Five containers: Gemma 3 270m bf16/k4, Gemma 4 E2B k4/q8, E4B k4 | RTX 3050 and `carina` (RTX 3060 12 GiB) |
+| ~~U2~~ done `db93f63` / `cd032e4` | Gemma 3/4 on the device: shared KV, `value_from_key`, V head norm, per-layer head/FFN widths, GELU FFN, BF16 activation rounding, layer scale and per-layer inputs | `gemma_device.rs`: f16 CPU/device KV, 6-token natural prompt, <= `1e-1` relative per-layer and <= `2e-1` relative logits, 8/8 greedy, exact token-by-token prefill fallback and residency accounting. Five containers: Gemma 3 270m bf16/k4, Gemma 4 E2B k4/q8, E4B k4 | RTX 3050 and `carina` (RTX 3060 12 GiB) |
 | ~~U3~~ done `b4e06ba` | Graceful device refusal for unsupported architectures (MoE, DeltaNet, Mamba, Inkling, etc.; ADR-015) | `--backend cuda` prints `backend cuda: using CPU (<reason>)` on stderr and falls back to CPU on `DeviceError::Unsupported` while keeping hard failures fatal; `58/58` `mantle-app --features cuda` | RTX 3050 + CPU (`57/57` default, `58/58` cuda) |
 | U4 | CUDA graph capture | wall-clock only, no output change | `carina` |
 | X1 | Move `rust/*` to the root, delete Go, rewrite CI and docs | `cargo test`, clippy, fmt green at the root; CI green | gate 1-7 below |
@@ -67,7 +67,7 @@ and M2 are not closeout blockers.
 Status 2026-12-02: the workspace default tier is 635 passed / 0 failed / 5 ignored
 at the consolidated head, and the strict Go-parity tier is 200 passed / 0 failed /
 7 ignored over the same engine and app code. On the CUDA side, U1 (`b8e21fb`) and
-U3 (`b4e06ba`) are done. U2 is done at `09225e7` / `dfb6d3c`: `67/67` default
+U3 (`b4e06ba`) are done. U2 is done at `db93f63` / `cd032e4`: `67/67` default
 CUDA, `86/86` strict `full-parity` CUDA, `61/61` `mantle-app --features cuda`,
 and the Gemma gate on five containers across the RTX 3050 and `carina`. A3 and
 V4 are done at `5f27fd2` / `e545343`. U4 is in progress; C3 and X1 remain on the

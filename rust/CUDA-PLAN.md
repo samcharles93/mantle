@@ -103,7 +103,7 @@ all go through the safe wrappers; `device.rs` has no `unsafe`.
   residuals, the prompt logits and 16/16 greedy tokens; decode is 99-105 tok/s
   against Go's 103 on the same 8-token prompt.
 - Device prefill (milestone 4) done: bit-identical to Go CUDA, see milestone 4.
-- Gemma 3/4 decode done 2026-12-02 (`09225e7`, `dfb6d3c`). The device path runs
+- Gemma 3/4 decode done 2026-12-02 (`db93f63`, `cd032e4`). The device path runs
   per-layer head dimensions and FFN widths, shared-KV consumers, the
   `value_from_key` value stream, the weightless V head norm, per-layer input
   (PLE) gated residuals, BF16 activation rounding, layer scales, GELU FFNs and
