@@ -398,6 +398,36 @@ impl HiddenTaps {
     }
 }
 
+/// Per-token activation capture for the trace surface (Go's `tokenTrace`).
+///
+/// Every method is read-only and fires at most once per token per layer, in
+/// layer order. Each method defaults to nothing, so a sink records only the
+/// vectors it wants and the rest cost one branch. Recording cannot change a
+/// numeric result; the forward pass hands over buffers it would otherwise keep
+/// to itself.
+///
+/// The Gemma 4 per-layer input vectors (`per_layer_residual_outputs`,
+/// `per_layer_inputs_raw`, `per_layer_inputs_projected`) are not on this sink:
+/// they are outside the unit that added it, so a trace of a Gemma 4 model is
+/// missing them rather than reporting them as empty.
+pub trait TraceSink {
+    /// Go's `hidden_states`: the residual stream after the embedding
+    /// (`layer == -1`) and after each decoder layer.
+    fn hidden_state(&mut self, _layer: i32, _values: &[f32]) {}
+
+    /// Go's `attention_outputs`: the attention branch output after any
+    /// post-attention norm, before its residual add.
+    fn attention_output(&mut self, _layer: usize, _values: &[f32]) {}
+
+    /// Go's `ffn_outputs`: the FFN block output after any post-FFN norm,
+    /// before its residual add.
+    fn ffn_output(&mut self, _layer: usize, _values: &[f32]) {}
+
+    /// Go's `post_ffn_hidden_states`: the residual after the FFN add, taken
+    /// before the Gemma 4 per-layer input residual and layer scale.
+    fn post_ffn_hidden(&mut self, _layer: usize, _values: &[f32]) {}
+}
+
 /// The subset of the Go `core.ModelConfig` the dense runtime needs.
 #[derive(Clone, Debug)]
 pub struct ModelConfig {

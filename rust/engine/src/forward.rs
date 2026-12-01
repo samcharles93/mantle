@@ -66,7 +66,7 @@ use crate::kv::AttnCache;
 use crate::model::Mat;
 use crate::prefill::{BatchScratch, PrefillStats};
 use crate::profile::{self, Phase};
-use crate::runtime::{HiddenTaps, Instance, Layer, LoadedVec, Weight};
+use crate::runtime::{HiddenTaps, Instance, Layer, LoadedVec, TraceSink, Weight};
 
 /// Logit and residual multipliers that live on the Go graph config, not on the
 /// dense loader's `ModelConfig`.
@@ -464,7 +464,7 @@ impl Model {
     /// trait requires ownership, so this is the one allocation the token loop
     /// cannot avoid.
     pub fn forward_token(&mut self, tok: i32) -> Result<Vec<f32>, ForwardError> {
-        self.run_token_with_taps(tok, &mut |_, _| {})
+        self.run_token::<dyn TraceSink>(tok, None)
     }
 
     /// Advance the model through a prompt and return the logits of the final
@@ -524,13 +524,30 @@ impl Model {
         tok: i32,
         tap: &mut dyn FnMut(i32, &[f32]),
     ) -> Result<Vec<f32>, ForwardError> {
-        self.run_token_with_taps(tok, tap)
+        let mut sink = HiddenTapSink(tap);
+        self.run_token(tok, Some(&mut sink))
     }
 
-    fn run_token_with_taps(
+    /// `forward_token` plus the per-token captures of Go's `tokenTrace`:
+    /// hidden states, attention outputs, FFN outputs and post-FFN residuals.
+    ///
+    /// Same read-only contract as [`Self::forward_token_with_taps`]. A sink
+    /// that records nothing leaves the arithmetic and the timing of the token
+    /// path alone; see [`TraceSink`].
+    pub fn forward_token_with_trace(
         &mut self,
         tok: i32,
-        tap: &mut dyn FnMut(i32, &[f32]),
+        trace: &mut dyn TraceSink,
+    ) -> Result<Vec<f32>, ForwardError> {
+        self.run_token(tok, Some(trace))
+    }
+
+    /// The token loop. `trace` is the only capture switch: `None` costs one
+    /// test per capture site and no other work.
+    fn run_token<T: TraceSink + ?Sized>(
+        &mut self,
+        tok: i32,
+        mut trace: Option<&mut T>,
     ) -> Result<Vec<f32>, ForwardError> {
         if tok < 0 || tok as usize >= self.dims.vocab {
             return Err(ForwardError::TokenOutOfRange {
@@ -553,15 +570,19 @@ impl Model {
             self.embed(tok as usize)?;
         }
         self.store_tap(-1);
-        tap(-1, &self.scratch.x);
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.hidden_state(-1, &self.scratch.x);
+        }
 
         let eps = self.instance.rms_epsilon;
         {
             let _layers = profile::scope(Phase::Layers);
             for index in 0..self.instance.layers.len() {
-                self.decoder_layer(index, pos, eps)?;
+                self.decoder_layer(index, pos, eps, trace.as_deref_mut())?;
                 self.store_tap(index as i32);
-                tap(index as i32, &self.scratch.x);
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.hidden_state(index as i32, &self.scratch.x);
+                }
             }
         }
 
@@ -730,7 +751,13 @@ impl Model {
         Ok(())
     }
 
-    fn decoder_layer(&mut self, index: usize, pos: usize, eps: f32) -> Result<(), ForwardError> {
+    fn decoder_layer<T: TraceSink + ?Sized>(
+        &mut self,
+        index: usize,
+        pos: usize,
+        eps: f32,
+        mut trace: Option<&mut T>,
+    ) -> Result<(), ForwardError> {
         let hidden = self.dims.hidden;
         let scale = residual_scale(&self.config);
         let round_bf16 = uses_gemma4_bf16_rounding(&self.instance.layers[index]);
@@ -820,9 +847,15 @@ impl Model {
                     rms_norm(&mut norm2[..hidden], &attn_proj[..hidden], weight, eps);
                 }
             }
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.attention_output(index, &self.scratch.norm2[..hidden]);
+            }
             let Scratch { x, norm2, .. } = &mut self.scratch;
             add_residual(x, norm2, hidden, scale);
         } else {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.attention_output(index, &self.scratch.attn_proj[..hidden]);
+            }
             let Scratch { x, attn_proj, .. } = &mut self.scratch;
             add_residual(x, attn_proj, hidden, scale);
         }
@@ -847,7 +880,7 @@ impl Model {
         }
 
         if gemma4_block {
-            self.gemma4_ffn_block(index, eps)?;
+            self.gemma4_ffn_block(index, eps, trace)?;
             return Ok(());
         }
 
@@ -871,11 +904,20 @@ impl Model {
                     rms_norm(&mut norm[..hidden], &norm2[..hidden], weight, eps);
                 }
             }
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.ffn_output(index, &self.scratch.norm[..hidden]);
+            }
             let Scratch { x, norm, .. } = &mut self.scratch;
             add_residual(x, norm, hidden, scale);
         } else {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.ffn_output(index, &self.scratch.norm2[..hidden]);
+            }
             let Scratch { x, norm2, .. } = &mut self.scratch;
             add_residual(x, norm2, hidden, scale);
+        }
+        if let Some(trace) = trace {
+            trace.post_ffn_hidden(index, &self.scratch.x[..hidden]);
         }
         drop(tail_timer);
         Ok(())
@@ -884,7 +926,12 @@ impl Model {
     /// Go's `runGemma4FFNBlock` for the dense (non-MoE) branch: the rounded
     /// dense FFN, the optional post-FFN norm, the per-layer input residual
     /// (PLE), and the layer scale. Every step rounds to BF16 where Go does.
-    fn gemma4_ffn_block(&mut self, index: usize, eps: f32) -> Result<(), ForwardError> {
+    fn gemma4_ffn_block<T: TraceSink + ?Sized>(
+        &mut self,
+        index: usize,
+        eps: f32,
+        mut trace: Option<&mut T>,
+    ) -> Result<(), ForwardError> {
         let Model {
             instance, scratch, ..
         } = self;
@@ -950,21 +997,32 @@ impl Model {
 
         // Dense branch residual: optional post-FFN norm, round, add, round.
         if let Some(post_norm) = &layer.post_ffn_norm {
-            let Scratch { norm, norm2, .. } = scratch;
-            rms_norm(
-                &mut norm[..hidden],
-                &norm2[..hidden],
-                &post_norm.values,
-                eps,
-            );
-            round_bf16_in_place(&mut norm[..hidden]);
+            {
+                let Scratch { norm, norm2, .. } = scratch;
+                rms_norm(
+                    &mut norm[..hidden],
+                    &norm2[..hidden],
+                    &post_norm.values,
+                    eps,
+                );
+                round_bf16_in_place(&mut norm[..hidden]);
+            }
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.ffn_output(index, &scratch.norm[..hidden]);
+            }
             let Scratch { x, norm, .. } = scratch;
             add_residual(x, norm, hidden, 1.0);
             round_bf16_in_place(&mut x[..hidden]);
         } else {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.ffn_output(index, &scratch.norm2[..hidden]);
+            }
             let Scratch { x, norm2, .. } = scratch;
             add_residual(x, norm2, hidden, 1.0);
             round_bf16_in_place(&mut x[..hidden]);
+        }
+        if let Some(trace) = trace {
+            trace.post_ffn_hidden(index, &scratch.x[..hidden]);
         }
 
         // Per-layer input (PLE) residual.
@@ -1050,7 +1108,7 @@ impl Model {
 
 impl crate::generate::Model for Model {
     fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String> {
-        self.run_token_with_taps(id, &mut |_, _| {})
+        self.run_token::<dyn TraceSink>(id, None)
             .map_err(|err| err.to_string())
     }
 
@@ -1060,6 +1118,16 @@ impl crate::generate::Model for Model {
 
     fn reset(&mut self) {
         Model::reset(self);
+    }
+}
+
+/// The hidden-tap closure as a [`TraceSink`], so the token loop takes one sink
+/// and the closure API keeps working without a second capture mechanism.
+struct HiddenTapSink<'a>(&'a mut dyn FnMut(i32, &[f32]));
+
+impl TraceSink for HiddenTapSink<'_> {
+    fn hidden_state(&mut self, layer: i32, values: &[f32]) {
+        (self.0)(layer, values)
     }
 }
 

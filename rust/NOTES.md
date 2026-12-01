@@ -379,3 +379,68 @@ prompt throughput on the RTX 3050 (100 tokens, one call, Rust against Go): Qwen3
 k4 1169 against 1149; the 328-token ring prompt runs 1264 against 1260 (q8) and 1244
 against 1227 (k4). Both sides pay the same per-call scratch allocation, and a cold
 first call is slower on both (Qwen3 bf16 2305 against 1469).
+
+## Trace sink: captures, disabled cost, and the Gemma 4 gap
+
+`runtime::TraceSink` plus `Model::forward_token_with_trace` are the per-token
+capture the `trace` subcommand needs, ported from Go's `tokenTrace` in
+`internal/backend/simd/trace.go`. The forward pass already had one tap path, the
+residual-stream closure behind `forward_token_with_taps` and `HiddenTaps`; that
+closure is now one small `TraceSink` implementation (`HiddenTapSink`), so there is
+one capture mechanism rather than two.
+
+What a sink receives, per token, in call order:
+
+| Method | Go field | Taken at |
+| --- | --- | --- |
+| `hidden_state(-1)` | `inputs_embeds` / `hidden_states[0]` | after the embedding |
+| `attention_output(l)` | `attention_outputs[l]` | attention branch after any post-attention norm, before its residual add |
+| `ffn_output(l)` | `ffn_outputs[l]` | FFN block after any post-FFN norm, before its residual add |
+| `post_ffn_hidden(l)` | `post_ffn_hidden_states[l]` | residual after the FFN add, before the Gemma 4 PLE residual and layer scale |
+| `hidden_state(l)` | `hidden_states[l+1]` | after the whole layer |
+
+That is the whole surface, and it is exactly Go's trace. The residual *between*
+the two adds is not captured, so the gate checks the two residual identities
+composed: `(residual_before + attention_output) + ffn_output` against
+`post_ffn_hidden`. A fifth arrow for the middle residual would exist only for the
+test.
+
+Disabled cost: `forward_token` passes `None`, so each capture site is one
+`Option` test (four per layer: attention output, FFN output, post-FFN residual,
+layer output; plus one for the embedding) and nothing else. No allocation, no
+copy, no data-dependent branch. The arithmetic is untouched, which the
+self-baseline gate confirms: regenerating `testdata/greedy_qwen3-0.6b-k4.json`
+after this change rewrites the file with identical bytes, so the pinned logits
+hashes still match without being regenerated.
+
+Gate: `engine/tests/trace_capture.rs` records one Qwen3-0.6B.k4 forward and
+checks the composed identity per layer, plus `post_ffn_hidden ==
+hidden_states[layer+1]`. Both are **exact-bit** on this model: all 28 layers, 0 of
+1024 lanes differ, max|diff| 0. It is exact because the test repeats the same two
+f32 adds in the forward's operand order on a model with `residual_scale` 1 and no
+BF16 rounding.
+
+What the check cannot see, and the numbers behind it:
+
+- One lane of the attention branch moved by one ULP is absorbed by the residual
+  add: the composed value is bit-identical, so the check passes. That is a limit
+  of the composed form, not of the sink. Every lane moved by one ULP is caught:
+  650 of 1024 lanes differ, max|diff| 1.19e-7.
+- Capturing `attention_output` or `ffn_output` after its residual add instead of
+  before it is caught at 1024 of 1024 lanes, max|diff| 5.5e-1 and 9.6e-1, which
+  is the size of the branch the wrong capture adds twice.
+- Qwen3-0.6B has no post-attention norm and no post-FFN norm, so the gate cannot
+  tell which side of those norms a capture sits on, and it has no MoE, short-conv
+  or DeltaNet layer to speak for those branches.
+
+Two gaps, both deliberate:
+
+- **Gemma 4 per-layer inputs are not captured.** `per_layer_residual_outputs`,
+  `per_layer_inputs_raw` and `per_layer_inputs_projected` are absent from the
+  sink, so a Gemma 4 trace is missing them rather than reporting empty rows.
+  They belong to a later unit.
+- **Gemma 4 residual identities are rounding-limited.** A Gemma 4 block rounds
+  every residual add to BF16, so the composed identity holds only up to that
+  rounding, and `post_ffn_hidden` is not the layer output there because the PLE
+  residual and the layer scale follow it. The gate runs on Qwen3-0.6B for exactly
+  this reason and says nothing about Gemma 4.
