@@ -49,11 +49,12 @@ pub struct BenchmarkArgs {
     #[arg(long = "loops")]
     pub loops: Option<usize>,
 
-    /// Execution backend; `auto` takes CUDA when built in and the model fits
+    /// Execution backend; `auto` takes CUDA when built in and the model fits;
+    /// `cuda` falls back to CPU for unsupported architectures
     #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda"])]
     pub backend: String,
 
-    /// KV cache type (CPU; the CUDA backend keeps an f16 cache)
+    /// KV cache type (`f32`, `f16`, or `q8` on CPU; `f16` for `f32`/`f16` or `q8` on CUDA)
     #[arg(long = "cache-type", default_value = "f32", value_parser = ["f32", "f16", "q8"])]
     pub cache_type: String,
 
