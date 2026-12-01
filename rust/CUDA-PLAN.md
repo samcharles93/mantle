@@ -103,15 +103,32 @@ all go through the safe wrappers; `device.rs` has no `unsafe`.
   residuals, the prompt logits and 16/16 greedy tokens; decode is 99-105 tok/s
   against Go's 103 on the same 8-token prompt.
 - Device prefill (milestone 4) done: bit-identical to Go CUDA, see milestone 4.
-- Open: Gemma 3/4 on device, CUDA graph capture, and streaming fallback for models
-  that do not fit (MoE, DeltaNet, Mamba, and Inkling fall back to CPU per
-  ADR-015). Prefill covers what decode does (dense and LFM3 with F16 or Q8 KV;
-  no Gemma or shared KV yet).
-- The partial Gemma 3/4 work is on `wip/cuda-u2` (`2dd2434`): prefix-length-safe
-  wrappers and initial `device.rs` changes, not wired into `device/prefill.rs`
-  and with no `gemma_device.rs` gate. It does not compile yet, with 79 errors
-  mostly from missing `DeviceLayer`/`DeviceAttention` fields and unresolved
-  helpers, so U2 stays open.
+- Gemma 3/4 decode done 2026-12-02 (`09225e7`, `dfb6d3c`). The device path runs
+  per-layer head dimensions and FFN widths, shared-KV consumers, the
+  `value_from_key` value stream, the weightless V head norm, per-layer input
+  (PLE) gated residuals, BF16 activation rounding, layer scales, GELU FFNs and
+  prefix-length-safe elementwise wrappers. Batched prefill refuses these models
+  and runs the exact token-by-token path, because the batch kernels run one SiLU
+  FFN, one shared head geometry and one KV cache per layer. The gate in
+  `tests/gemma_device.rs` compares device and CPU with the same f16 KV storage
+  over a natural six-token prompt, pins <= `1e-1` relative per-layer and <=
+  `2e-1` relative logits, and requires 8/8 greedy tokens, the exact prefill
+  fallback and a consistent residency report. Verified on five containers:
+  Gemma 3 270m bf16/k4 and Gemma 4 E2B k4 on the RTX 3050, plus Gemma 4 E2B q8
+  and E4B k4 on `carina` (RTX 3060 12 GiB). Worst measured: `5.12e-2` per layer
+  and `8.43e-2` relative logits (Gemma 3 270m k4); E4B k4 `2.52e-2` /
+  `4.54e-2`. Wall-clock on `carina`: 76.64 gen tok/s (E2B q8), 57.71 gen tok/s
+  (E4B k4), with byte-identical CPU and CUDA CLI output over 16 greedy tokens.
+- The gate uses a natural prompt on purpose. Arbitrary token ids can create
+  near-tie attention scores where one f16 KV ulp flips the greedy token; Go's
+  CPU and CUDA binaries disagree on such prompts too. The device cannot be bit-
+  identical to the CPU reference for these architectures, so the gate measures
+  the divergence and pins greedy agreement instead of claiming exact equality.
+- Streaming per-layer PCIe residency is not a requirement. ADR-015 sends the
+  architectures without a device path to the CPU, and `--gpu-layers` managed or
+  prefetch offload is a documented non-goal. A plan that does not fit fails with
+  `DeviceError::InsufficientVram`; it does not silently stream.
+- Open: CUDA graph capture (milestone 5).
 - Tiled prefill attention is kernel-complete: six fixtures bit-exact against Go
   CUDA (f16 cache, shared-KV consumers, sliding window, GQA 4:1), benched in
   `benches/kernels.rs` beside the per-row batch kernel. What a caller would have got

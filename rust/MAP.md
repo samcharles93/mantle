@@ -80,10 +80,10 @@ parity test passes.
 | --- | --- | --- |
 | Kernel ownership, nvcc build, FFI, 3 kernels | `internal/backend/cuda/native` | done 2026-11-29: 20 `.cu` files copied into `rust/cuda/kernels`, 58 fixtures bit-exact |
 | All 73 kernel entry points wrapped | `internal/backend/cuda/native` | done 2026-11-29: 372 fixtures bit-exact, SASS-identical benches |
-| Host orchestration: weight upload, decode graph, prefill, graph capture | `internal/backend/cuda` | milestone A done 2026-11-29: Qwen3-0.6B resident, f16 KV, one token per `forward_token` on one stream; bit-identical to Go CUDA on 28 layer residuals, logits and 16/16 greedy tokens, 99-105 vs 103 tok/s. Prefill, graph capture, quantized residency and streaming fallback open |
+| Host orchestration: weight upload, decode, prefill | `internal/backend/cuda` | milestone A done 2026-11-29: Qwen3-0.6B resident, f16 KV, one token per `forward_token` on one stream; bit-identical to Go CUDA on 28 layer residuals, logits and 16/16 greedy tokens, 99-105 vs 103 tok/s. Batched prefill, Q8 KV, quantized residency and Gemma 3/4 decode done; graph capture open, streaming fallback is a non-goal |
 | Reference kernel fixes (partial row block, softmax tail) | `cuda/kernels` | done 2026-11-29: valid shapes unchanged, 60 CPU-reference cases |
 | Device decode, quantized weights and LFM3 hybrid | `internal/backend/cuda` | done 2026-11-29: q8/k4/bf16 bit-identical, 16/16 greedy; q8 62 vs Go 60, llama.cpp 75.3 |
-| Device decode performance: graph capture, fast int8 kernel | `internal/backend/cuda` | claimed 2026-11-29; goal is to reach llama.cpp's 75.3 tok/s on q8 |
+| Device decode performance: graph capture, fast int8 kernel | `internal/backend/cuda` | fast int8 done 2026-12-02; graph capture open |
 
 ### T5 CLI
 

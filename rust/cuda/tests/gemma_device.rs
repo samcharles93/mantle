@@ -79,8 +79,8 @@ struct Case {
     name: &'static str,
     env: &'static str,
     fallback: &'static str,
-    /// Bound on `max |logit delta| / max |logit|`, about 2x the worst measured
-    /// value on the RTX 3050 Laptop.
+    /// Bound on `max |logit delta| / max |logit|`, with headroom over the
+    /// worst measured value on the RTX 3050 and Carina.
     logit_bound: f32,
 }
 
