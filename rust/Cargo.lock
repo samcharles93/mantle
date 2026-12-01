@@ -188,6 +188,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mantle-audio"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "mantle-cuda"
 version = "0.1.0"
 dependencies = [

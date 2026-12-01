@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 exclude = ["cuda"]
-members = ["app", "attn", "decoding", "engine", "gemm", "graph", "kernels", "mcf", "model", "ops", "testkit", "tokenizer", "tplparser"]
+members = ["app", "attn", "audio", "decoding", "engine", "gemm", "graph", "kernels", "mcf", "model", "ops", "testkit", "tokenizer", "tplparser"]
 
 [workspace.package]
 version = "0.1.0"
