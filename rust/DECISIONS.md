@@ -224,3 +224,44 @@ fixtures are generated from the reference instead (`rust/oracle/sigma/` on
 branch `park/sigma`, where the Sigma implementation is parked). A
 change that touches the diffusion path is gated on committed-token equality in
 f32 mode plus the recorded per-NFE tolerances, not on bit identity.
+
+## ADR-012: NVFP4 (0x80) and MXFP8 (0x81) as MCF dtypes
+
+Status: accepted (2026-12-01), owner-approved. Implementation follows in the
+same change as the `model-container-file.md` spec entry, per AGENTS.md.
+
+Context: Inkling-2-Mini publishes its routed experts in NVIDIA NVFP4 (layers
+0-19) and MXFP8 (layers 20-23). Neither is a single-element dtype in the
+safetensors sense: both are compound block layouts built from U8 and F8_E4M3
+tensors plus separate scale, amax and denominator tensors. Dequantising them to
+bf16 on import costs 53 GB for 26.39 B parameters, which is not a usable
+container, and there is no higher-precision copy of these weights to quantise
+from.
+
+Decision: two optional, versioned dtype codes carry the published expert
+formats unchanged.
+
+```
+0x80 DTypeNVFP4   rank-3 [experts, rows, cols]; cols % 16 == 0
+     ExpertFactor  f32 x experts      (amax / outer_scale_denominator, folded at pack time)
+     BlockScales   E4M3 x (experts*rows*cols/16)
+     Codes         E2M1 pairs, even element in the low nibble, row major
+0x81 DTypeMXFP8   rank-3 [experts, rows, cols]; cols % 32 == 0
+     BlockScales   E8M0 bytes x (experts*rows*cols/32), value 2^(s - 127)
+     Codes         E4M3, row major
+```
+
+Each region is 64-byte aligned, little-endian fields, `QuantRecord.BlockSize` 16
+or 32 with `SuperSize` 0, and files using either code set
+`FlagTensorDataAligned64`, following the gq* precedent (v1.2).
+
+Consequences:
+
+- `mantle pack` stores the checkpoint's experts in these dtypes, so the source
+  container is 19.5 GB, the size of the safetensors, rather than 53 GB.
+- The runtime dequantises per tensor on demand (exact in f32, then bf16 or
+  straight into kernels). The CPU path comes first; CUDA needs native kernels
+  before this model fits a 12 GiB card.
+- Deployment containers are quantised from these values, once. A GGUF IQ3_S
+  file is a speed and quality yardstick, never a source: importing a lossy
+  deployment quant and re-quantising it is out of scope.
