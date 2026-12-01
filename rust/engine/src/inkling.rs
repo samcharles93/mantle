@@ -4,20 +4,23 @@
 //! attention residuals over the inputs of the block-boundary layers. The stack
 //! is one token wide: each position's rows are computed from that position's
 //! layer inputs, so only the attention caches and the four convolution states
-//! per layer carry across tokens. Those belong to the execution plan, keyed by
-//! `(layer, visit)`; the single-pass model uses one visit.
+//! per layer carry across tokens. Those, and every per-token buffer, belong to
+//! the execution plan, keyed by `(layer, visit)`; the single-pass model uses
+//! one visit.
 
 use mantle_ops::{
-    DynamicConvStepGeometry, block_attention_residual_multi, exact_sigmoid, l2_clip_headwise,
+    AttentionMask, CachedAttentionGeometry, CachedAttentionInputs, DynamicConvStepGeometry,
+    block_attention_residual_multi, cached_attention, exact_sigmoid, l2_clip_headwise,
     log_scale_positions, rms_norm, rms0, scaled_l2_clip_headwise, short_conv_dynamic_step,
     short_conv_static_step, softcap,
 };
 
-use crate::forward::{MoeScratch, embed_row, matvec, moe_block, moe_scratch_widths};
+use crate::forward::{
+    MoeScratch, embed_row, matvec, moe_block, moe_scratch_widths, quant_blocks_of,
+};
 use crate::generate;
 use crate::kv::{AttnCache, KvDtype};
-use crate::runtime::{DepthwiseConv, Instance, Layer, Weight};
-use mcf::DType;
+use crate::runtime::{DepthwiseConv, Instance, Weight};
 
 /// The block-attention residual's unweighted RMS epsilon, the class default
 /// rather than the config's `rms_norm_eps`.
@@ -31,15 +34,71 @@ struct VisitState {
     conv: [Vec<f32>; 4],
 }
 
-/// Per-generation state: one entry per layer and visit, plus the decoded
-/// relative-bias projections.
+/// Every per-token buffer, sized once from the model.
+struct PlanScratch {
+    /// The current layer input/output and the next one, swapped per layer.
+    x: Vec<f32>,
+    next: Vec<f32>,
+    /// The layer input and the post-attention residual, kept across the layer.
+    input: Vec<f32>,
+    layer_input: Vec<f32>,
+    residual: Vec<f32>,
+    q_input: Vec<f32>,
+    k_input: Vec<f32>,
+    v_input: Vec<f32>,
+    q_normed: Vec<f32>,
+    k_normed: Vec<f32>,
+    v_normed: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    q_clipped: Vec<f32>,
+    k_clipped: Vec<f32>,
+    rel: Vec<f32>,
+    rel_clipped: Vec<f32>,
+    sinks: Vec<f32>,
+    attn_out: Vec<f32>,
+    attn_hidden: Vec<f32>,
+    gate: Vec<f32>,
+    scores: Vec<f32>,
+    conv_out: Vec<f32>,
+    dynamic_row: Vec<f32>,
+    /// The block-state stack rows for the current token, and where they are
+    /// filled.
+    block_rows: Vec<Vec<f32>>,
+    block_count: usize,
+    block_flat: Vec<f32>,
+    block_normed: Vec<f32>,
+    block_outs: [Vec<f32>; 3],
+    mlp_input: Vec<f32>,
+    mlp_normed: Vec<f32>,
+    logits: Vec<f32>,
+    moe_logits: Vec<f32>,
+    moe_indices: Vec<usize>,
+    moe_weights: Vec<f32>,
+    moe_out: Vec<f32>,
+    moe_gate_up: Vec<f32>,
+    moe_act: Vec<f32>,
+    moe_expert_out: Vec<f32>,
+    moe_up: Vec<f32>,
+    moe_gate: Vec<f32>,
+    quant_q16: Vec<i16>,
+    quant_scales: Vec<f32>,
+}
+
+/// Per-generation state: one cache and conv set per layer and visit, plus the
+/// per-token scratch. No weights are held here.
 struct ExecutionPlan {
     states: Vec<Vec<VisitState>>,
-    rel_proj: Vec<Option<Vec<f32>>>,
+    scratch: PlanScratch,
 }
 
 impl ExecutionPlan {
     fn new(instance: &Instance) -> Result<Self, String> {
+        let hidden = instance.config.embedding_length;
+        if hidden == 0 {
+            return Err("model has no embedding width".into());
+        }
         let visits = 1usize;
         let states = instance
             .layers
@@ -62,18 +121,135 @@ impl ExecutionPlan {
                     .collect()
             })
             .collect();
-        let rel_proj = instance
+
+        let mut max_q = hidden;
+        let mut max_kv = hidden;
+        let mut max_heads = 1;
+        let mut max_conv = hidden;
+        let mut block = 1usize;
+        let mut moe_experts = 1usize;
+        let mut moe_top_k = 1usize;
+        let mut moe_intermediate = 1usize;
+        let mut moe_gate_up = 1usize;
+        let mut quant_blocks = 0usize;
+        let mut consider = |weight: Option<&Weight>| -> Result<(), String> {
+            if let Some(weight) = weight {
+                quant_blocks =
+                    quant_blocks.max(quant_blocks_of(weight).map_err(|err| err.to_string())?);
+            }
+            Ok(())
+        };
+        for layer in &instance.layers {
+            max_q = max_q.max(layer.head_count * layer.head_dim);
+            max_kv = max_kv.max(layer.head_kv * layer.head_dim);
+            max_heads = max_heads.max(layer.head_count);
+            max_conv = max_conv.max(layer.head_kv * layer.head_dim);
+            block = block.max(instance.config.block_residual_layers.max(1));
+            for weight in [
+                layer.wq.as_ref(),
+                layer.wk.as_ref(),
+                layer.wv.as_ref(),
+                layer.wo.as_ref(),
+                layer.attn_gate.as_ref(),
+                layer.attn_sink.as_ref(),
+                layer.relative_bias.as_ref().map(|bias| &bias.w),
+                layer.ffn_up.as_ref(),
+                layer.ffn_gate.as_ref(),
+                layer.ffn_down.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                consider(Some(weight))?;
+            }
+            if let Some(moe) = &layer.moe {
+                consider(Some(&moe.router))?;
+                moe_experts = moe_experts.max(moe.experts.len());
+                moe_top_k = moe_top_k.max(moe.top_k);
+                let (intermediate, gate_up_len) = moe_scratch_widths(moe);
+                moe_intermediate = moe_intermediate.max(intermediate);
+                moe_gate_up = moe_gate_up.max(gate_up_len.max(1));
+                if let Some(shared) = &moe.shared {
+                    consider(Some(&shared.up))?;
+                    consider(Some(&shared.gate))?;
+                    consider(Some(&shared.down))?;
+                }
+                match &moe.experts {
+                    crate::runtime::MoEExperts::Separate(experts) => {
+                        for expert in experts {
+                            consider(Some(&expert.up))?;
+                            consider(Some(&expert.gate))?;
+                            consider(Some(&expert.down))?;
+                        }
+                    }
+                    crate::runtime::MoEExperts::Interleaved(_) => {}
+                }
+            }
+        }
+        consider(Some(&instance.embeddings))?;
+        consider(Some(&instance.output))?;
+        // The block-attention residual supports at most eight rows.
+        let block_layers = instance.config.block_residual_layers.max(1);
+        let boundary_rows = instance
             .layers
             .iter()
-            .map(|layer| {
-                layer
-                    .relative_bias
-                    .as_ref()
-                    .map(|bias| weight_f32(&bias.proj))
-                    .transpose()
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { states, rel_proj })
+            .enumerate()
+            .filter(|(layer, _)| layer.is_multiple_of(block_layers))
+            .count();
+        if boundary_rows + 1 > 8 {
+            return Err(format!(
+                "block attention residual needs {} rows, at most 8 are supported",
+                boundary_rows + 1
+            ));
+        }
+        let max_heads_rel = max_heads * instance.config.d_rel.max(1);
+        let scratch = PlanScratch {
+            x: vec![0.0; hidden],
+            next: vec![0.0; hidden],
+            input: vec![0.0; hidden],
+            layer_input: vec![0.0; hidden],
+            residual: vec![0.0; hidden],
+            q_input: vec![0.0; hidden],
+            k_input: vec![0.0; hidden],
+            v_input: vec![0.0; hidden],
+            q_normed: vec![0.0; hidden],
+            k_normed: vec![0.0; hidden],
+            v_normed: vec![0.0; hidden],
+            q: vec![0.0; max_q],
+            k: vec![0.0; max_kv],
+            v: vec![0.0; max_kv],
+            q_clipped: vec![0.0; max_q],
+            k_clipped: vec![0.0; max_kv],
+            rel: vec![0.0; max_heads_rel],
+            rel_clipped: vec![0.0; max_heads_rel],
+            sinks: vec![0.0; max_heads],
+            attn_out: vec![0.0; max_q],
+            attn_hidden: vec![0.0; hidden],
+            gate: vec![0.0; max_q],
+            scores: vec![0.0; instance.max_context.max(1)],
+            conv_out: vec![0.0; max_conv.max(hidden)],
+            dynamic_row: vec![0.0; max_conv],
+            block_rows: vec![vec![0.0; hidden]; boundary_rows],
+            block_count: 0,
+            block_flat: vec![0.0; (boundary_rows + 1) * hidden],
+            block_normed: vec![0.0; (boundary_rows + 1) * hidden],
+            block_outs: [vec![0.0; hidden], vec![0.0; hidden], vec![0.0; hidden]],
+            mlp_input: vec![0.0; hidden],
+            mlp_normed: vec![0.0; hidden],
+            logits: vec![0.0; instance.config.vocab_size],
+            moe_logits: vec![0.0; moe_experts],
+            moe_indices: vec![0; moe_top_k],
+            moe_weights: vec![0.0; moe_top_k],
+            moe_out: vec![0.0; hidden],
+            moe_gate_up: vec![0.0; moe_gate_up],
+            moe_act: vec![0.0; moe_intermediate],
+            moe_expert_out: vec![0.0; hidden],
+            moe_up: vec![0.0; moe_intermediate],
+            moe_gate: vec![0.0; moe_intermediate],
+            quant_q16: vec![0; quant_blocks * 32],
+            quant_scales: vec![0.0; quant_blocks],
+        };
+        Ok(Self { states, scratch })
     }
 
     fn reset(&mut self, instance: &Instance) {
@@ -91,6 +267,7 @@ impl ExecutionPlan {
                 }
             }
         }
+        self.scratch.block_count = 0;
     }
 }
 
@@ -107,10 +284,12 @@ pub struct InklingModel {
 }
 
 /// One layer's input and output for the current token, in execution order.
-pub struct LayerCapture {
-    pub layer: usize,
-    pub input: Vec<f32>,
-    pub output: Vec<f32>,
+// Read by the layer-diff test; the production path only fills the entries.
+#[allow(dead_code)]
+pub(crate) struct LayerCapture {
+    pub(crate) layer: usize,
+    pub(crate) input: Vec<f32>,
+    pub(crate) output: Vec<f32>,
 }
 
 impl InklingModel {
@@ -135,70 +314,102 @@ impl InklingModel {
 
     /// Runs one token through the whole stack, optionally recording each
     /// layer's input and output for a layer-by-layer comparison.
-    pub fn forward_captured(
+    pub(crate) fn forward_captured(
         &mut self,
         token: usize,
         mut capture: Option<&mut Vec<LayerCapture>>,
     ) -> Result<Vec<f32>, String> {
         let hidden = self.instance.config.embedding_length;
-        if hidden == 0 {
-            return Err("model has no embedding width".into());
-        }
-        let mut x = vec![0.0f32; hidden];
-        embed_row(&self.instance.embeddings, token, &mut x).map_err(|err| err.to_string())?;
-        if let Some(norm) = &self.instance.embedding_norm {
-            x = rms_norm_vec(&x, &norm.values, self.instance.rms_epsilon);
+        {
+            let scratch = &mut self.plan.scratch;
+            embed_row(&self.instance.embeddings, token, &mut scratch.x[..hidden])
+                .map_err(|err| err.to_string())?;
+            if let Some(norm) = &self.instance.embedding_norm {
+                rms_norm_into(
+                    &mut scratch.next[..hidden],
+                    &scratch.x[..hidden],
+                    &norm.values,
+                    self.instance.rms_epsilon,
+                );
+                std::mem::swap(&mut scratch.x, &mut scratch.next);
+            }
+            scratch.block_count = 0;
         }
 
         let position = self.position;
-        let mut block_states: Vec<Vec<f32>> = Vec::new();
         for index in 0..self.instance.layers.len() {
-            let input = x.clone();
-            x = self.run_layer(index, &input, &mut block_states, position)?;
+            let input = {
+                let scratch = &mut self.plan.scratch;
+                scratch.input[..hidden].copy_from_slice(&scratch.x[..hidden]);
+                scratch.input.clone()
+            };
+            self.run_layer(index, position)?;
             if let Some(capture) = capture.as_deref_mut() {
+                let output = self.plan.scratch.x[..hidden].to_vec();
                 capture.push(LayerCapture {
                     layer: index,
                     input,
-                    output: x.clone(),
+                    output,
                 });
             }
         }
 
-        let mut rows: Vec<&[f32]> = block_states.iter().map(|row| row.as_slice()).collect();
-        rows.push(&x);
         let query = self
             .instance
             .attention_residual_output_query
             .as_ref()
             .ok_or("model has no final block-attention query")?;
-        let final_input = block_residual(&rows, &query.values, hidden)?;
-        let normed = rms_norm_vec(
-            &final_input,
-            &self.instance.output_norm.values,
-            self.instance.rms_epsilon,
+        let instance = &self.instance;
+        let scratch = &mut self.plan.scratch;
+        let count = scratch.block_count;
+        fill_flat(
+            &mut scratch.block_flat,
+            &scratch.block_rows,
+            &scratch.x,
+            count,
+            hidden,
         );
-        let mut logits = matvec_vec(&self.instance.output, &normed)?;
-        let cap = self.instance.config.final_logit_softcap;
+        let rows = count + 1;
+        block_residual_rows(
+            &scratch.block_flat[..rows * hidden],
+            &mut scratch.block_normed[..rows * hidden],
+            &mut scratch.block_outs,
+            rows,
+            &[&query.values],
+            hidden,
+        )?;
+        rms_norm_into(
+            &mut scratch.mlp_normed[..hidden],
+            &scratch.block_outs[0][..hidden],
+            &instance.output_norm.values,
+            instance.rms_epsilon,
+        );
+        let vocab = instance.config.vocab_size;
+        matvec_into(
+            &mut scratch.logits[..vocab],
+            &instance.output,
+            &scratch.mlp_normed[..hidden],
+            &mut scratch.quant_q16,
+            &mut scratch.quant_scales,
+        )?;
+        let cap = instance.config.final_logit_softcap;
         if cap != 0.0 {
-            for value in &mut logits {
+            for value in &mut scratch.logits[..vocab] {
                 *value = softcap(*value, cap);
             }
         }
-        let trim = self.instance.config.unpadded_vocab_size;
-        if trim > 0 && trim < logits.len() {
-            logits.truncate(trim);
-        }
+        let trim = instance.config.unpadded_vocab_size;
+        let keep = if trim > 0 && trim < vocab {
+            trim
+        } else {
+            vocab
+        };
+        let logits = scratch.logits[..keep].to_vec();
         self.position += 1;
         Ok(logits)
     }
 
-    fn run_layer(
-        &mut self,
-        index: usize,
-        input: &[f32],
-        block_states: &mut Vec<Vec<f32>>,
-        position: usize,
-    ) -> Result<Vec<f32>, String> {
+    fn run_layer(&mut self, index: usize, position: usize) -> Result<(), String> {
         let instance = &self.instance;
         let layer = &instance.layers[index];
         let hidden = instance.config.embedding_length;
@@ -211,7 +422,7 @@ impl InklingModel {
         let eps = instance.rms_epsilon;
         let config = &instance.config;
 
-        if layer.head_count == 0 || layer.head_kv == 0 || head_dim == 0 {
+        if heads == 0 || kv_heads == 0 || head_dim == 0 {
             return Err(format!("layer {index}: zero attention geometry"));
         }
         if !heads.is_multiple_of(kv_heads) {
@@ -219,36 +430,58 @@ impl InklingModel {
                 "layer {index}: query heads are not a multiple of kv heads"
             ));
         }
-        let groups = heads / kv_heads;
 
-        // 1. Attention inputs: one block residual on sliding layers and three
-        // on full layers. Layer 0 has no attention query and uses the step
-        // input for all three.
-        let (q_input, k_input, v_input) = match &layer.block_residual {
+        let (states, scratch) = (&mut self.plan.states, &mut self.plan.scratch);
+        let state = &mut states[index][0];
+        let ss = &mut *scratch;
+        ss.layer_input[..hidden].copy_from_slice(&ss.input[..hidden]);
+
+        // 1. Attention inputs.
+        match layer.block_residual.as_ref() {
             Some(queries) => match &queries.attn {
-                None => (input.to_vec(), input.to_vec(), input.to_vec()),
+                None => {
+                    ss.q_input[..hidden].copy_from_slice(&ss.layer_input[..hidden]);
+                    ss.k_input[..hidden].copy_from_slice(&ss.layer_input[..hidden]);
+                    ss.v_input[..hidden].copy_from_slice(&ss.layer_input[..hidden]);
+                }
                 Some(attn) => {
-                    let mut rows: Vec<&[f32]> =
-                        block_states.iter().map(|row| row.as_slice()).collect();
-                    rows.push(input);
-                    let mut query_views: Vec<&[f32]> = Vec::with_capacity(queries.attn_rows);
+                    let count = ss.block_count;
+                    fill_flat(&mut ss.block_flat, &ss.block_rows, &ss.input, count, hidden);
+                    let rows = count + 1;
+                    let mut views: Vec<&[f32]> = Vec::with_capacity(queries.attn_rows);
                     for row in 0..queries.attn_rows {
-                        query_views.push(&attn.values[row * hidden..(row + 1) * hidden]);
+                        views.push(&attn.values[row * hidden..(row + 1) * hidden]);
                     }
-                    let outs = block_residual_multi(&rows, &query_views, hidden)?;
+                    block_residual_rows(
+                        &ss.block_flat[..rows * hidden],
+                        &mut ss.block_normed[..rows * hidden],
+                        &mut ss.block_outs,
+                        rows,
+                        &views,
+                        hidden,
+                    )?;
                     if queries.attn_rows == 1 {
-                        (outs[0].clone(), outs[0].clone(), outs[0].clone())
+                        ss.q_input[..hidden].copy_from_slice(&ss.block_outs[0][..hidden]);
+                        ss.k_input[..hidden].copy_from_slice(&ss.block_outs[0][..hidden]);
+                        ss.v_input[..hidden].copy_from_slice(&ss.block_outs[0][..hidden]);
                     } else {
-                        (outs[0].clone(), outs[1].clone(), outs[2].clone())
+                        ss.q_input[..hidden].copy_from_slice(&ss.block_outs[0][..hidden]);
+                        ss.k_input[..hidden].copy_from_slice(&ss.block_outs[1][..hidden]);
+                        ss.v_input[..hidden].copy_from_slice(&ss.block_outs[2][..hidden]);
                     }
                 }
             },
             None => return Err(format!("layer {index}: missing block residual queries")),
-        };
+        }
 
-        // 2. Input norms: full layers have one per query, sliding layers one.
-        let q_normed = rms_norm_vec(&q_input, &layer.attn_norm.values, eps);
-        let (k_normed, v_normed) = if full {
+        // 2. Input norms.
+        rms_norm_into(
+            &mut ss.q_normed[..hidden],
+            &ss.q_input[..hidden],
+            &layer.attn_norm.values,
+            eps,
+        );
+        if full {
             let k_norm = layer
                 .key_input_norm
                 .as_ref()
@@ -257,13 +490,22 @@ impl InklingModel {
                 .value_input_norm
                 .as_ref()
                 .ok_or_else(|| format!("layer {index}: missing value input norm"))?;
-            (
-                rms_norm_vec(&k_input, &k_norm.values, eps),
-                rms_norm_vec(&v_input, &v_norm.values, eps),
-            )
+            rms_norm_into(
+                &mut ss.k_normed[..hidden],
+                &ss.k_input[..hidden],
+                &k_norm.values,
+                eps,
+            );
+            rms_norm_into(
+                &mut ss.v_normed[..hidden],
+                &ss.v_input[..hidden],
+                &v_norm.values,
+                eps,
+            );
         } else {
-            (q_normed.clone(), q_normed.clone())
-        };
+            ss.k_normed[..hidden].copy_from_slice(&ss.q_normed[..hidden]);
+            ss.v_normed[..hidden].copy_from_slice(&ss.q_normed[..hidden]);
+        }
 
         // 3. Projections.
         let wq = layer
@@ -282,73 +524,97 @@ impl InklingModel {
             .wo
             .as_ref()
             .ok_or_else(|| format!("layer {index}: missing wo"))?;
-        let mut q = matvec_vec(wq, &q_normed)?;
-        let mut k = matvec_vec(wk, &k_normed)?;
-        let mut v = matvec_vec(wv, &v_normed)?;
-        if q.len() != q_dim || k.len() != kv_dim || v.len() != kv_dim {
-            return Err(format!("layer {index}: projection width mismatch"));
-        }
+        matvec_into(
+            &mut ss.q[..q_dim],
+            wq,
+            &ss.q_normed[..hidden],
+            &mut ss.quant_q16,
+            &mut ss.quant_scales,
+        )?;
+        matvec_into(
+            &mut ss.k[..kv_dim],
+            wk,
+            &ss.k_normed[..hidden],
+            &mut ss.quant_q16,
+            &mut ss.quant_scales,
+        )?;
+        matvec_into(
+            &mut ss.v[..kv_dim],
+            wv,
+            &ss.v_normed[..hidden],
+            &mut ss.quant_q16,
+            &mut ss.quant_scales,
+        )?;
 
         // 4. Key and value convolutions, then their norms.
-        let (states, rel_proj) = (&mut self.plan.states, &self.plan.rel_proj);
-        let state = &mut states[index][0];
-        k = depthwise_step(
-            &layer.key_conv,
-            &k,
-            &k_normed,
-            &mut state.conv[0],
-            kv_heads,
-            head_dim,
+        depthwise_step_into(
+            &mut ss.conv_out[..kv_dim],
+            &ss.k[..kv_dim],
+            DepthwiseStepInputs {
+                dynamic_input: &ss.k_normed[..hidden],
+                conv: &layer.key_conv,
+                state: &mut state.conv[0],
+                dynamic_row: &mut ss.dynamic_row,
+                quant_q16: &mut ss.quant_q16,
+                quant_scales: &mut ss.quant_scales,
+            },
         )?;
-        let mut clipped = vec![0.0f32; kv_dim];
-        l2_clip_headwise(&mut clipped, &k, head_dim, config.qk_l2_clip_threshold)
-            .map_err(|err| err.to_string())?;
-        k = clipped;
-        v = depthwise_step(
-            &layer.value_conv,
-            &v,
-            &v_normed,
-            &mut state.conv[1],
-            kv_heads,
+        ss.k[..kv_dim].copy_from_slice(&ss.conv_out[..kv_dim]);
+        l2_clip_headwise(
+            &mut ss.k_clipped[..kv_dim],
+            &ss.k[..kv_dim],
             head_dim,
+            config.qk_l2_clip_threshold,
+        )
+        .map_err(|err| err.to_string())?;
+        ss.k[..kv_dim].copy_from_slice(&ss.k_clipped[..kv_dim]);
+        depthwise_step_into(
+            &mut ss.conv_out[..kv_dim],
+            &ss.v[..kv_dim],
+            DepthwiseStepInputs {
+                dynamic_input: &ss.v_normed[..hidden],
+                conv: &layer.value_conv,
+                state: &mut state.conv[1],
+                dynamic_row: &mut ss.dynamic_row,
+                quant_q16: &mut ss.quant_q16,
+                quant_scales: &mut ss.quant_scales,
+            },
         )?;
-        let mut v_normed_out = vec![0.0f32; kv_dim];
+        ss.v[..kv_dim].copy_from_slice(&ss.conv_out[..kv_dim]);
         for head in 0..kv_heads {
             let range = head * head_dim..(head + 1) * head_dim;
-            rms0(&mut v_normed_out[range.clone()], &v[range], eps);
+            rms0(&mut ss.v_normed[range.clone()], &ss.v[range.clone()], eps);
+            ss.v[range.clone()].copy_from_slice(&ss.v_normed[range]);
         }
-        v = v_normed_out;
 
         // 5. Query clip and the full-layer log scale.
         let q_scale = layer
             .q_l2_clip
             .as_ref()
             .ok_or_else(|| format!("layer {index}: missing query clip scale"))?;
-        let mut q_clipped = vec![0.0f32; q_dim];
         scaled_l2_clip_headwise(
-            &mut q_clipped,
-            &q,
+            &mut ss.q_clipped[..q_dim],
+            &ss.q[..q_dim],
             &q_scale.values,
             head_dim,
             config.qk_l2_clip_threshold,
         )
         .map_err(|err| err.to_string())?;
-        q = q_clipped;
         if full {
-            let mut scaled = vec![0.0f32; q_dim];
             log_scale_positions(
-                &mut scaled,
-                &q,
+                &mut ss.q[..q_dim],
+                &ss.q_clipped[..q_dim],
                 q_dim,
                 &[position],
                 config.log_scaling_alpha,
                 config.log_scaling_n_floor,
             )
             .map_err(|err| err.to_string())?;
-            q = scaled;
+        } else {
+            ss.q[..q_dim].copy_from_slice(&ss.q_clipped[..q_dim]);
         }
 
-        // 6. Relative states: the bias reads the q input.
+        // 6. Relative states.
         let bias = layer
             .relative_bias
             .as_ref()
@@ -357,45 +623,51 @@ impl InklingModel {
         if d_rel == 0 {
             return Err(format!("layer {index}: zero relative width"));
         }
-        let mut rel = matvec_vec(&bias.w, &q_normed)?;
-        let mut rel_clipped = vec![0.0f32; heads * d_rel];
+        matvec_into(
+            &mut ss.rel[..heads * d_rel],
+            &bias.w,
+            &ss.q_normed[..hidden],
+            &mut ss.quant_q16,
+            &mut ss.quant_scales,
+        )?;
         scaled_l2_clip_headwise(
-            &mut rel_clipped,
-            &rel,
+            &mut ss.rel_clipped[..heads * d_rel],
+            &ss.rel[..heads * d_rel],
             &bias.clip_scale.values,
             d_rel,
             config.rel_l2_clip_threshold,
         )
         .map_err(|err| err.to_string())?;
-        rel = rel_clipped;
         if full {
-            let mut scaled = vec![0.0f32; heads * d_rel];
             log_scale_positions(
-                &mut scaled,
-                &rel,
+                &mut ss.rel[..heads * d_rel],
+                &ss.rel_clipped[..heads * d_rel],
                 heads * d_rel,
                 &[position],
                 config.log_scaling_alpha,
                 config.log_scaling_n_floor,
             )
             .map_err(|err| err.to_string())?;
-            rel = scaled;
+        } else {
+            ss.rel[..heads * d_rel].copy_from_slice(&ss.rel_clipped[..heads * d_rel]);
         }
-        let proj = rel_proj[index]
-            .as_deref()
-            .ok_or_else(|| format!("layer {index}: missing relative projection"))?;
-        let extent = bias.extent;
 
-        // 7. Attention sink.
+        // 7. Sink and attention.
         let sink_weight = layer
             .attn_sink
             .as_ref()
             .ok_or_else(|| format!("layer {index}: missing attention sink"))?;
-        let sinks = matvec_vec(sink_weight, &q_normed)?;
-
-        // 8. Store the keys and values, then the causal attention.
+        matvec_into(
+            &mut ss.sinks[..heads],
+            sink_weight,
+            &ss.q_normed[..hidden],
+            &mut ss.quant_q16,
+            &mut ss.quant_scales,
+        )?;
         state.cache.ensure_pos(position);
-        state.cache.store(position, &k, &v);
+        state
+            .cache
+            .store(position, &ss.k[..kv_dim], &ss.v[..kv_dim]);
         let k_all = state
             .cache
             .k_f32()
@@ -405,152 +677,285 @@ impl InklingModel {
             .v_f32()
             .ok_or_else(|| format!("layer {index}: attention cache is not f32"))?;
         let stride = state.cache.kv_stride();
-        let window = if full { usize::MAX } else { layer.attn_window };
-        let mut attn_out = vec![0.0f32; q_dim];
-        let scale = layer.attn_scale;
-        let mut scores = vec![f32::NEG_INFINITY; position + 1];
-        for head in 0..heads {
-            let kv_head = head / groups;
-            let q_head = &q[head * head_dim..(head + 1) * head_dim];
-            let rel_head = &rel[head * d_rel..(head + 1) * d_rel];
-            let mut max = sinks[head];
-            for (key, score) in scores.iter_mut().enumerate() {
-                *score = f32::NEG_INFINITY;
-                let distance = position - key;
-                if distance >= window {
-                    continue;
-                }
-                let key_head = &k_all
-                    [key * stride + kv_head * head_dim..key * stride + (kv_head + 1) * head_dim];
-                let dot: f32 = q_head.iter().zip(key_head).map(|(a, b)| a * b).sum();
-                let mut value = dot * scale;
-                if distance < extent {
-                    let bias: f32 = rel_head
-                        .iter()
-                        .enumerate()
-                        .map(|(row, state)| state * proj[row * extent + distance])
-                        .sum();
-                    value += bias;
-                }
-                *score = value;
-                max = max.max(value);
-            }
-            let mut denom = (sinks[head] - max).exp();
-            for &score in &scores {
-                denom += (score - max).exp();
-            }
-            if denom == 0.0 || !denom.is_finite() {
-                return Err(format!("layer {index}: attention softmax is not finite"));
-            }
-            let inv = 1.0 / denom;
-            let out_head = &mut attn_out[head * head_dim..(head + 1) * head_dim];
-            for (key, &score) in scores.iter().enumerate() {
-                let weight = (score - max).exp() * inv;
-                if weight == 0.0 {
-                    continue;
-                }
-                let value_head = &v_all
-                    [key * stride + kv_head * head_dim..key * stride + (kv_head + 1) * head_dim];
-                for (slot, value) in out_head.iter_mut().zip(value_head) {
-                    *slot += weight * value;
-                }
-            }
-        }
+        let key_count = position + 1;
+        cached_attention(
+            &mut ss.attn_out[..q_dim],
+            CachedAttentionInputs {
+                query: &ss.q[..q_dim],
+                keys: &k_all[..key_count * stride],
+                values: &v_all[..key_count * stride],
+                sinks: Some(&ss.sinks[..heads]),
+                bias: Some((&ss.rel[..heads * d_rel], bias.proj.values.as_slice(), d_rel)),
+            },
+            &mut ss.scores[..key_count],
+            CachedAttentionGeometry {
+                heads,
+                kv_heads,
+                head_dim,
+                position,
+                mask: if full {
+                    AttentionMask::Causal
+                } else if layer.attn_window > 0 {
+                    AttentionMask::CausalWindow(layer.attn_window)
+                } else {
+                    return Err(format!("layer {index}: sliding layer has no window"));
+                },
+                scaling: layer.attn_scale,
+            },
+        )
+        .map_err(|err| err.to_string())?;
 
-        // 9. Sigmoid output gate and the output projection.
+        // 8. Output gate and projection.
         let gate_weight = layer
             .attn_gate
             .as_ref()
             .ok_or_else(|| format!("layer {index}: missing attention gate"))?;
-        let gate = matvec_vec(gate_weight, &q_normed)?;
-        for (value, gate) in attn_out.iter_mut().zip(&gate) {
+        matvec_into(
+            &mut ss.gate[..q_dim],
+            gate_weight,
+            &ss.q_normed[..hidden],
+            &mut ss.quant_q16,
+            &mut ss.quant_scales,
+        )?;
+        for (value, gate) in ss.attn_out[..q_dim].iter_mut().zip(&ss.gate[..q_dim]) {
             *value *= exact_sigmoid(*gate);
         }
-        let mut attn_hidden = matvec_vec(wo, &attn_out)?;
-
-        // 10. Post-attention convolution and the residual rule.
-        attn_hidden = depthwise_step(
-            &layer.post_attn_conv,
-            &attn_hidden,
-            &attn_hidden,
-            &mut state.conv[2],
-            1,
-            hidden,
+        matvec_into(
+            &mut ss.attn_hidden[..hidden],
+            wo,
+            &ss.attn_out[..q_dim],
+            &mut ss.quant_q16,
+            &mut ss.quant_scales,
         )?;
+
+        // 9. Post-attention convolution and the residual rule.
+        depthwise_step_into(
+            &mut ss.conv_out[..hidden],
+            &ss.attn_hidden[..hidden],
+            DepthwiseStepInputs {
+                dynamic_input: &ss.attn_hidden[..hidden],
+                conv: &layer.post_attn_conv,
+                state: &mut state.conv[2],
+                dynamic_row: &mut ss.dynamic_row,
+                quant_q16: &mut ss.quant_q16,
+                quant_scales: &mut ss.quant_scales,
+            },
+        )?;
+        ss.attn_hidden[..hidden].copy_from_slice(&ss.conv_out[..hidden]);
         let block_layers = config.block_residual_layers.max(1);
         let boundary = index.is_multiple_of(block_layers);
-        let residual = if boundary {
-            block_states.push(input.to_vec());
-            attn_hidden
-        } else {
-            let mut sum = input.to_vec();
-            for (value, attn) in sum.iter_mut().zip(&attn_hidden) {
-                *value += attn;
+        if boundary {
+            if ss.block_count >= ss.block_rows.len() {
+                return Err(format!("layer {index}: block-state stack overflow"));
             }
-            sum
-        };
+            ss.block_rows[ss.block_count][..hidden].copy_from_slice(&ss.layer_input[..hidden]);
+            ss.block_count += 1;
+            ss.residual[..hidden].copy_from_slice(&ss.attn_hidden[..hidden]);
+        } else {
+            for slot in 0..hidden {
+                ss.residual[slot] = ss.layer_input[slot] + ss.attn_hidden[slot];
+            }
+        }
 
-        // 11. The MLP input block residual, the routed block and its conv.
+        // 10. The MLP input residual, the routed block and its convolution.
         let queries = layer
             .block_residual
             .as_ref()
             .ok_or_else(|| format!("layer {index}: missing block residual queries"))?;
-        let mut rows: Vec<&[f32]> = block_states.iter().map(|row| row.as_slice()).collect();
-        rows.push(&residual);
-        let mlp_input = block_residual(&rows, &queries.ffn.values, hidden)?;
-        let mlp_normed = rms_norm_vec(&mlp_input, &layer.ffn_norm.values, eps);
+        let count = ss.block_count;
+        fill_flat(
+            &mut ss.block_flat,
+            &ss.block_rows,
+            &ss.residual,
+            count,
+            hidden,
+        );
+        let rows = count + 1;
+        block_residual_rows(
+            &ss.block_flat[..rows * hidden],
+            &mut ss.block_normed[..rows * hidden],
+            &mut ss.block_outs,
+            rows,
+            &[&queries.ffn.values],
+            hidden,
+        )?;
+        ss.mlp_input[..hidden].copy_from_slice(&ss.block_outs[0][..hidden]);
+        rms_norm_into(
+            &mut ss.mlp_normed[..hidden],
+            &ss.mlp_input[..hidden],
+            &layer.ffn_norm.values,
+            eps,
+        );
         let block = layer
             .moe
             .as_ref()
             .ok_or_else(|| format!("layer {index}: no routed block"))?;
         let (intermediate, gate_up_len) = moe_scratch_widths(block);
-        let experts = block.experts.len().max(1);
-        let top_k = block.top_k.max(1);
-        let mut logits = vec![0.0f32; experts];
-        let mut indices = vec![0usize; top_k];
-        let mut weights = vec![0.0f32; top_k];
-        let mut out = vec![0.0f32; hidden];
-        let mut gate_up = vec![0.0f32; gate_up_len.max(1)];
-        let mut act = vec![0.0f32; intermediate.max(1)];
-        let mut expert_out = vec![0.0f32; hidden];
-        let mut up = vec![0.0f32; intermediate.max(1)];
-        let mut gate = vec![0.0f32; intermediate.max(1)];
-        let mut scratch = MoeScratch {
-            logits: &mut logits,
-            indices: &mut indices,
-            weights: &mut weights,
-            out: &mut out,
-            gate_up: &mut gate_up,
-            act: &mut act,
-            expert_out: &mut expert_out,
-            up: &mut up,
-            gate: &mut gate,
+        let experts = block.experts.len();
+        let top_k = block.top_k;
+        if ss.moe_logits.len() < experts
+            || ss.moe_indices.len() < top_k
+            || ss.moe_weights.len() < top_k
+            || ss.moe_act.len() < intermediate
+            || ss.moe_up.len() < intermediate
+            || ss.moe_gate.len() < intermediate
+            || ss.moe_gate_up.len() < gate_up_len
+            || ss.moe_out.len() < hidden
+            || ss.moe_expert_out.len() < hidden
+        {
+            return Err(format!("layer {index}: MoE scratch is undersized"));
+        }
+        let mut moe_scratch = MoeScratch {
+            logits: &mut ss.moe_logits[..experts],
+            indices: &mut ss.moe_indices[..top_k],
+            weights: &mut ss.moe_weights[..top_k],
+            out: &mut ss.moe_out[..hidden],
+            gate_up: &mut ss.moe_gate_up[..gate_up_len.max(1)],
+            act: &mut ss.moe_act[..intermediate],
+            expert_out: &mut ss.moe_expert_out[..hidden],
+            up: &mut ss.moe_up[..intermediate],
+            gate: &mut ss.moe_gate[..intermediate],
         };
-        let mut q16: Vec<i16> = Vec::new();
-        let mut q_scales: Vec<f32> = Vec::new();
         moe_block(
             block,
             hidden,
-            &mlp_normed,
-            &mut q16,
-            &mut q_scales,
-            &mut scratch,
+            &ss.mlp_normed[..hidden],
+            &mut ss.quant_q16,
+            &mut ss.quant_scales,
+            &mut moe_scratch,
         )
         .map_err(|err| err.to_string())?;
-        let moe_out = depthwise_step(
-            &layer.post_ffn_conv,
-            &out,
-            &out,
-            &mut state.conv[3],
-            1,
-            hidden,
+        depthwise_step_into(
+            &mut ss.conv_out[..hidden],
+            &ss.moe_out[..hidden],
+            DepthwiseStepInputs {
+                dynamic_input: &ss.moe_out[..hidden],
+                conv: &layer.post_ffn_conv,
+                state: &mut state.conv[3],
+                dynamic_row: &mut ss.dynamic_row,
+                quant_q16: &mut ss.quant_q16,
+                quant_scales: &mut ss.quant_scales,
+            },
         )?;
-        let mut output = residual;
-        for (value, ffn) in output.iter_mut().zip(&moe_out) {
-            *value += ffn;
+        for slot in 0..hidden {
+            ss.next[slot] = ss.residual[slot] + ss.conv_out[slot];
         }
-        Ok(output)
+        std::mem::swap(&mut ss.x, &mut ss.next);
+        Ok(())
     }
+}
+
+/// Fills the block-state rows plus `partial` into the flat stack.
+fn fill_flat(
+    flat: &mut [f32],
+    block_rows: &[Vec<f32>],
+    partial: &[f32],
+    count: usize,
+    hidden: usize,
+) {
+    for row in 0..count {
+        flat[row * hidden..(row + 1) * hidden].copy_from_slice(&block_rows[row][..hidden]);
+    }
+    flat[count * hidden..(count + 1) * hidden].copy_from_slice(&partial[..hidden]);
+}
+
+fn block_residual_rows(
+    flat: &[f32],
+    normed: &mut [f32],
+    outs: &mut [Vec<f32>; 3],
+    rows: usize,
+    queries: &[&[f32]],
+    hidden: usize,
+) -> Result<(), String> {
+    let mut views: Vec<&mut [f32]> = outs[..queries.len()]
+        .iter_mut()
+        .map(|out| &mut out[..hidden])
+        .collect();
+    block_attention_residual_multi(flat, rows, queries, BLOCK_RESIDUAL_EPS, normed, &mut views)
+        .map_err(|err| err.to_string())
+}
+
+/// One depthwise convolution step over `channels`, with the state carried in
+/// the plan.
+struct DepthwiseStepInputs<'a> {
+    dynamic_input: &'a [f32],
+    conv: &'a Option<DepthwiseConv>,
+    state: &'a mut [f32],
+    dynamic_row: &'a mut [f32],
+    quant_q16: &'a mut [i16],
+    quant_scales: &'a mut [f32],
+}
+
+fn depthwise_step_into(
+    dst: &mut [f32],
+    x: &[f32],
+    inputs: DepthwiseStepInputs<'_>,
+) -> Result<(), String> {
+    let DepthwiseStepInputs {
+        dynamic_input,
+        conv,
+        state,
+        dynamic_row,
+        quant_q16,
+        quant_scales,
+    } = inputs;
+    let Some(conv) = conv else {
+        dst.copy_from_slice(&x[..dst.len()]);
+        return Ok(());
+    };
+    let channels = conv.channels();
+    if channels != x.len() || dst.len() != channels {
+        return Err(format!(
+            "depthwise convolution has {channels} channels for {} values",
+            x.len()
+        ));
+    }
+    match conv {
+        DepthwiseConv::Static(kernel) => {
+            short_conv_static_step(dst, x, &kernel.data, state, channels, kernel.cols)
+        }
+        DepthwiseConv::Dynamic(dynamic) => {
+            let width = dynamic.heads * dynamic.kernel;
+            if dynamic_row.len() < width {
+                return Err("dynamic convolution scratch is undersized".into());
+            }
+            matvec(
+                &mut dynamic_row[..width],
+                &dynamic.weight_proj,
+                dynamic_input,
+                quant_q16,
+                quant_scales,
+            )
+            .map_err(|err| err.to_string())?;
+            short_conv_dynamic_step(
+                dst,
+                x,
+                &dynamic.static_w,
+                &dynamic_row[..width],
+                state,
+                DynamicConvStepGeometry {
+                    heads: dynamic.heads,
+                    head_dim: dynamic.head_dim,
+                    kernel: dynamic.kernel,
+                },
+            )
+        }
+    }
+    .map_err(|err| err.to_string())
+}
+
+fn matvec_into(
+    dst: &mut [f32],
+    weight: &Weight,
+    x: &[f32],
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), String> {
+    matvec(dst, weight, x, quant_q16, quant_scales).map_err(|err| err.to_string())
+}
+
+fn rms_norm_into(dst: &mut [f32], x: &[f32], weight: &[f32], eps: f32) {
+    rms_norm(dst, x, weight, eps);
 }
 
 impl generate::Model for InklingModel {
@@ -575,144 +980,10 @@ impl generate::Model for InklingModel {
     }
 }
 
-/// One depthwise convolution step over `channels`, with the state carried in
-/// the plan.
-fn depthwise_step(
-    conv: &Option<DepthwiseConv>,
-    x: &[f32],
-    dynamic_input: &[f32],
-    state: &mut [f32],
-    heads: usize,
-    head_dim: usize,
-) -> Result<Vec<f32>, String> {
-    let Some(conv) = conv else {
-        return Ok(x.to_vec());
-    };
-    let channels = conv.channels();
-    if channels != x.len() {
-        return Err(format!(
-            "depthwise convolution has {channels} channels for {} values",
-            x.len()
-        ));
-    }
-    let mut out = vec![0.0f32; channels];
-    match conv {
-        DepthwiseConv::Static(kernel) => {
-            short_conv_static_step(&mut out, x, &kernel.data, state, channels, kernel.cols)
-        }
-        DepthwiseConv::Dynamic(dynamic) => {
-            let dynamic_row = matvec_vec(&dynamic.weight_proj, dynamic_input)?;
-            if dynamic_row.len() != dynamic.heads * dynamic.kernel {
-                return Err("dynamic convolution projection width mismatch".into());
-            }
-            short_conv_dynamic_step(
-                &mut out,
-                x,
-                &dynamic.static_w,
-                &dynamic_row,
-                state,
-                DynamicConvStepGeometry {
-                    heads: dynamic.heads,
-                    head_dim: dynamic.head_dim,
-                    kernel: dynamic.kernel,
-                },
-            )
-        }
-    }
-    .map_err(|err| err.to_string())?;
-    let _ = (heads, head_dim);
-    Ok(out)
-}
-
-fn matvec_vec(weight: &Weight, x: &[f32]) -> Result<Vec<f32>, String> {
-    let mut out = vec![0.0f32; weight.rows()];
-    let mut q16: Vec<i16> = Vec::new();
-    let mut scales: Vec<f32> = Vec::new();
-    matvec(&mut out, weight, x, &mut q16, &mut scales).map_err(|err| err.to_string())?;
-    Ok(out)
-}
-
-fn rms_norm_vec(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
-    let mut out = vec![0.0f32; x.len()];
-    rms_norm(&mut out, x, weight, eps);
-    out
-}
-
-fn block_residual(rows: &[&[f32]], query: &[f32], hidden: usize) -> Result<Vec<f32>, String> {
-    let mut outs = block_residual_multi(rows, &[query], hidden)?;
-    Ok(outs.remove(0))
-}
-
-fn block_residual_multi(
-    rows: &[&[f32]],
-    queries: &[&[f32]],
-    hidden: usize,
-) -> Result<Vec<Vec<f32>>, String> {
-    let flat: Vec<f32> = rows.iter().flat_map(|row| row.iter().copied()).collect();
-    let mut normalised = vec![0.0f32; flat.len()];
-    let mut outs: Vec<Vec<f32>> = queries.iter().map(|_| vec![0.0f32; hidden]).collect();
-    {
-        let mut views: Vec<&mut [f32]> = outs.iter_mut().map(|out| out.as_mut_slice()).collect();
-        block_attention_residual_multi(
-            &flat,
-            rows.len(),
-            queries,
-            BLOCK_RESIDUAL_EPS,
-            &mut normalised,
-            &mut views,
-        )
-        .map_err(|err| err.to_string())?;
-    }
-    Ok(outs)
-}
-
-/// Decodes a dense control tensor to f32. The relative-bias projection is a
-/// small lookup table, not a model weight, so a copy is cheaper than a
-/// transposed matvec over the mapping.
-fn weight_f32(weight: &Weight) -> Result<Vec<f32>, String> {
-    let Weight::Dense { mat, .. } = weight else {
-        return Err("relative projection must be dense".into());
-    };
-    let raw = mat.raw();
-    let count = mat.rows * mat.cols;
-    Ok(match mat.dtype {
-        DType::F32 => {
-            let (chunks, _) = raw.as_chunks::<4>();
-            chunks
-                .iter()
-                .take(count)
-                .map(|chunk| f32::from_le_bytes(*chunk))
-                .collect()
-        }
-        DType::BF16 => {
-            let (chunks, _) = raw.as_chunks::<2>();
-            chunks
-                .iter()
-                .take(count)
-                .map(|chunk| mcf::bf16_to_f32(u16::from_le_bytes(*chunk)))
-                .collect()
-        }
-        DType::F16 => {
-            let (chunks, _) = raw.as_chunks::<2>();
-            chunks
-                .iter()
-                .take(count)
-                .map(|chunk| mcf::fp16_to_f32(u16::from_le_bytes(*chunk)))
-                .collect()
-        }
-        other => return Err(format!("relative projection dtype {other} is not dense")),
-    })
-}
-
-// The layer argument exists to document which block each state belongs to.
-#[allow(dead_code)]
-fn _layer_kind(layer: &Layer) -> &str {
-    &layer.attn_type
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generate::Model as _;
     use std::path::PathBuf;
 
     fn tiny_path(name: &str) -> PathBuf {
@@ -743,6 +1014,31 @@ mod tests {
             .zip(b)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max)
+    }
+
+    /// Token time on the tiny model. Run with
+    /// `cargo test --release -p mantle-engine --lib bench_inkling_token -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing benchmark"]
+    fn bench_inkling_token() {
+        let container = tiny_path("tiny-model/tiny.mcf");
+        let tokens: Vec<i32> = (1..=24).collect();
+        let options = crate::loader::LoadOptions::default();
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..5 {
+            let instance = crate::loader::load_model(&container, 0, &options).expect("load");
+            let mut model = InklingModel::new(instance).expect("model");
+            let start = std::time::Instant::now();
+            for &token in &tokens {
+                model.forward_token(token).expect("token");
+            }
+            best = best.min(start.elapsed());
+        }
+        println!(
+            "inkling token: {:.1} us/token ({}-token prompt, tiny)",
+            best.as_secs_f64() * 1e6 / tokens.len() as f64,
+            tokens.len()
+        );
     }
 
     #[test]

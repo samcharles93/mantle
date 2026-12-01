@@ -1905,7 +1905,7 @@ fn validate_weight_payload(weight: &Weight) -> Result<(), ForwardError> {
     }
 }
 
-fn quant_blocks_of(weight: &Weight) -> Result<usize, ForwardError> {
+pub(crate) fn quant_blocks_of(weight: &Weight) -> Result<usize, ForwardError> {
     match weight {
         Weight::Quant { cache, .. } => Ok(cache.blocks_per_row),
         // Decoded straight from the mapping, which needs the same activation

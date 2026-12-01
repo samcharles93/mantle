@@ -165,7 +165,7 @@ pub fn run(args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::err
     }
 
     let Some(model) = runner.dense_mut() else {
-        return Err(Exit("error: trace requires a dense decoder".into()).into());
+        return Err(Exit(format!("error: trace does not support {arch}")).into());
     };
     let prompt_text = if args.no_template {
         args.prompt.clone()

@@ -1511,10 +1511,16 @@ fn load_block_attention_fields(
     let rel_clip_name = require_name(&names.rel_bias_clip, i, "relative bias clip")?;
     let rel_proj_name = require_name(&names.rel_bias_proj, i, "relative bias projection")?;
     let d_rel = to_usize(cfg.d_rel, "d_rel")?;
+    if lc.rel_bias_extent == 0 {
+        return Err(LoadError::Shape {
+            name: rel_proj_name,
+            message: "relative-bias extent is zero".to_string(),
+        });
+    }
     let relative_bias = crate::runtime::RelativeBias {
         w: load_mat(model, &rel_w_name, true, opts)?,
         clip_scale: load_query_rows(model, &rel_clip_name, d_rel, lc.head_count)?,
-        proj: load_mat(model, &rel_proj_name, true, opts)?,
+        proj: load_query_rows(model, &rel_proj_name, lc.rel_bias_extent, d_rel)?,
         extent: lc.rel_bias_extent,
     };
 

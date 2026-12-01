@@ -129,7 +129,8 @@ pub struct BlockResidualQueries {
 pub struct RelativeBias {
     pub w: Weight,
     pub clip_scale: LoadedVec,
-    pub proj: Weight,
+    /// The `[d_rel, extent]` bias table, decoded like a norm.
+    pub proj: LoadedVec,
     pub extent: usize,
 }
 

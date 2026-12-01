@@ -6,6 +6,7 @@
 use crate::forward::{ForwardError, Model as DenseModel};
 use crate::generate::{Model, SpeculativeDraft};
 use crate::inkling::InklingModel;
+use crate::kv::KvDtype;
 use crate::runtime::Instance;
 
 /// A loaded model the generation loop can drive.
@@ -18,6 +19,18 @@ impl Runner {
     /// Build the driver for an instance's architecture.
     pub fn load(instance: Instance) -> Result<Self, ForwardError> {
         if instance.config.arch == "inkling2_loop" {
+            let cache = instance.config.cache_type;
+            if cache != KvDtype::F32 {
+                let name = match cache {
+                    KvDtype::F32 => "f32",
+                    KvDtype::F16 => "f16",
+                    KvDtype::Q8 => "q8",
+                };
+                return Err(ForwardError::Unsupported {
+                    tensor: "inkling2_loop".to_string(),
+                    message: format!("cache type {name} is not supported by this driver; use f32"),
+                });
+            }
             InklingModel::new(instance)
                 .map(|model| Self::Inkling(Box::new(model)))
                 .map_err(|message| ForwardError::Unsupported {
@@ -72,5 +85,30 @@ impl Model for Runner {
             Self::Dense(model) => model.speculative_draft(),
             Self::Inkling(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::loader::{LoadOptions, load_model};
+    use std::path::Path;
+
+    #[test]
+    fn inkling_refuses_a_non_f32_cache() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../oracle/inkling/tiny-model/tiny.mcf");
+        let options = LoadOptions {
+            cache_type: KvDtype::F16,
+            ..LoadOptions::default()
+        };
+        let instance = load_model(&path, 0, &options).expect("load tiny");
+        let error = match Runner::load(instance) {
+            Ok(_) => panic!("a non-f32 cache must be refused"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("inkling2_loop"), "{error}");
+        assert!(error.contains("f16"), "{error}");
+        assert!(error.contains("use f32"), "{error}");
     }
 }
