@@ -31,7 +31,8 @@ fn tiny_checkpoint_matches_the_inventory_exactly() {
         );
         return;
     }
-    let config = InklingConfig::parse(&std::fs::read(&config_path).expect("config")).expect("parse");
+    let config =
+        InklingConfig::parse(&std::fs::read(&config_path).expect("config")).expect("parse");
     assert_eq!(config.num_hidden_layers, 12);
     assert_eq!(config.loop_layers(), 6);
 

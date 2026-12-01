@@ -111,7 +111,8 @@ impl InklingConfig {
     }
 
     pub fn loop_layers(&self) -> usize {
-        self.loop_layer_index_end.saturating_sub(self.loop_layer_index_start)
+        self.loop_layer_index_end
+            .saturating_sub(self.loop_layer_index_start)
     }
 
     pub fn is_full(&self, layer: usize) -> bool {
