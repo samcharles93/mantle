@@ -45,6 +45,19 @@ from an earlier session:
      `cargo clippy --all-targets --features full-parity -p mantle-engine -p mantle-app -- -D warnings`.
      It takes seconds and is the only cheap gate that compiles the `full-parity`
      test files, which the default tier builds to nothing.
+   - `rust/Cargo.toml` sets `exclude = ["cuda"]`, so workspace `cargo test`,
+     `cargo clippy --all-targets --features full-parity`, and the Go-parity tier
+     never compile `rust/cuda` or `mantle-app --features cuda`. Whenever `nvcc`
+     is available on the host, every commit that touches shared code
+     (`loader.rs`, `runtime.rs`, the `model` crate, or `app`) also runs the
+     CUDA compile/lint gate from `rust/` with the local toolkit on `PATH` and
+     `LIBRARY_PATH` (e.g. `PATH=/usr/local/cuda-13.2/bin:$PATH` and
+     `LIBRARY_PATH=/usr/local/cuda-13.2/lib64`; see `HANDOFF.md` and `justfile`
+     for `lint`, `build-cuda`, `test-cuda`, and `test-cuda-full`). If `nvcc` is
+     absent on the host, state explicitly in the report that the CUDA compile
+     gate did not run; never assume a green workspace tier covers CUDA.
+     - `cargo clippy --all-targets --features full-parity --manifest-path cuda/Cargo.toml -- -D warnings`
+     - `cargo clippy --all-targets --features cuda -p mantle-app -- -D warnings`
    - The Go-parity tier runs **once per finished unit**, at its last commit, not
      per commit and never as a before/after pair: it compares against fixed Go
      fixtures, so one green run at the head decides. If it fails, bisect then.
@@ -61,7 +74,9 @@ from an earlier session:
      indistinguishable from one and the pass count a sum that belongs to neither.
    - In a fresh worktree the fixture directories are missing (gitignored) and the
      Go comparisons self-skip, so symlink them first:
-     `ln -s /work/apps/mantle/rust/engine/fixtures <worktree>/rust/engine/fixtures`.
+     `ln -s /work/apps/mantle/rust/engine/fixtures <worktree>/rust/engine/fixtures`,
+     and when running CUDA tests (`just test-cuda` / `just test-cuda-full`),
+     `ln -s /work/apps/mantle/rust/cuda/fixtures <worktree>/rust/cuda/fixtures`.
      `MANTLE_STRICT_FIXTURES=1` turns a missing fixture into a failure.
 9. **Stop and ask on structural decisions.** A change that rewrites public
    structure (a new model type, a new container section, a new dependency) gets
