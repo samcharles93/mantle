@@ -228,6 +228,12 @@ Recorded from the first review pass so the next stage does not relitigate them:
 - The value norm is `rms0` with the config's `rms_norm_eps`
   (mean square plus eps inside the root), not `l2_norm_in_place` (sum plus a
   fixed 1e-6). The two look interchangeable and are not.
+- Generic attention and sequence maths belongs in `mantle-ops`, not in
+  `engine::inkling` (root AGENTS.md, architecture and package layout). The
+  first pass put `rms0`, the clips, the log scale, the short convolutions, the
+  relative bias and the block residual in the Inkling module and duplicated
+  `ops::rms_norm`; they now live in `mantle-ops`, and only the config,
+  inventory and weight validation stay model-specific.
 - The value norm runs before the KV cache store, so the cache holds normalised
   values. Storing the convolution output and normalising on read matches on
   short prompts and drifts once the sliding ring wraps.
@@ -272,8 +278,10 @@ Read this before starting a forward unit in a fresh session.
   (`loader.rs`, `runtime.rs`, `forward.rs`, `prefill.rs`, the `model` crate, or
   the app) must also run
   `cargo test -p mantle-engine -p mantle-app --features full-parity` and report
-  it separately. Until the Inkling wiring commit, the Inkling work is additive
-  in `engine/src/inkling.rs` and cannot reach another model.
+  it separately. The model-specific Inkling work is additive in
+  `engine/src/inkling.rs`; its generic ops now live in `mantle-ops` and the
+  existing ops are unchanged, so those commits are additive too. A change to an
+  existing op or engine path is what needs the parity tier.
   That command is about 40 minutes on this laptop, and two suites are almost
   all of it: `gemma_prefill` 19m18s and `inspect_matches_go` 17m50s. Everything
   else in the tier finishes in under two minutes. Run the tier without those
@@ -291,29 +299,34 @@ Read this before starting a forward unit in a fresh session.
 
 Forward progress as of 2026-12-01, so a fresh session can pick up:
 
-- Primitives, unit tested, not wired into a model: `rms0`, `rms_norm`,
-  `block_attention_residual_multi` with its single-query wrapper, and
-  `F32Tensor` (a decoded f32/bf16/f16 view over a container tensor, with
+- Generic ops, unit tested, live in `mantle-ops`: `norm::rms0`,
+  `clip::{l2_clip_headwise, scaled_l2_clip_headwise}`,
+  `position::{log_scale_positions, relative_position_bias}`,
+  `conv::{short_conv_static, short_conv_dynamic}` and
+  `attention::{block_attention_residual_multi, block_attention_residual}`.
+  `engine::inkling` holds only the config, inventory and weight validation,
+  plus `F32Tensor` (a decoded f32/bf16/f16 view over a container tensor, with
   `matvec` and `matvec_transposed`; native expert dtypes are refused).
 - Fixture helpers live in `engine/tests/common/mod.rs`: `tiny_reference`,
   `tiny_pass`, `mechanism`/`mechanism_query` lookup, `step_input` and
   `attention_input` (which encodes the layer 0 rule). A gate must use them
   rather than re-deriving the JSON layout.
 - Gated against the 24-token pass-1 captures, all at a 1e-5 tolerance unless
-  noted:
-  - sink, layer 0: 1.2e-7; raw input 4.96e-4.
+  noted. Numbers are from the ops move; the shared `rms_norm` sums in a
+  different order and moved some residuals by an ulp:
+  - sink, layer 0: 8.9e-8; raw input 4.96e-4.
   - value norm, layers 0, 3, 5, 11: 3.6e-7 to 4.8e-7; the L2 sum form is 2.0
     to 2.3 off and the wrong convolution source 4.1 to 5.2.
   - key clip, layers 0, 3, 5, 11: exact, since no head reaches 22.627; the
     wrong convolution source is 0.28 to 0.41.
-  - sliding query clip, layers 0 and 3: 8.9e-8 and 1.2e-7; raw input 7.9e-4
-    and 0.168; normalising `steps[3].input` instead of the captured
+  - sliding query clip, layers 0 and 3: 8.9e-8 each; raw input 7.9e-4 and
+    0.168; normalising `steps[3].input` instead of the captured
     `attention_input` is 0.426 off.
-  - full-layer query clip and log scale, layers 5 and 11: 1.2e-7 and 1.8e-7,
+  - full-layer query clip and log scale, layers 5 and 11: 8.9e-8 and 1.2e-7,
     with both stages compared separately; raw input 0.28 and 0.36. The
     captures show the log scale leaving the identity above position 7.
-  - relative-state clip, layers 0 and 3 (sliding): 7.5e-8 and 8.9e-8; layers
-    5 and 11 (full, with the log scale): 1.0e-7 and 1.2e-7; raw input 5.4e-4
+  - relative-state clip, layers 0 and 3 (sliding): 1.5e-7 and 8.9e-8; layers
+    5 and 11 (full, with the log scale): 6.0e-8 and 1.5e-7; raw input 5.4e-4
     to 0.25.
   - relative bias, layers 0 and 3 (sliding, extent 8): 3.7e-9 and 2.8e-9;
     layers 5 and 11 (full, extent 16): 5.6e-9 at a 1e-7 tolerance. Dropping

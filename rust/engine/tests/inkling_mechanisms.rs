@@ -6,9 +6,10 @@
 
 mod common;
 
-use mantle_engine::inkling::{
-    F32Tensor, InklingWeights, RelativeBiasGeometry, l2_clip_headwise, log_scale_positions,
-    relative_position_bias, rms_norm, rms0, scaled_l2_clip_headwise,
+use mantle_engine::inkling::{F32Tensor, InklingWeights};
+use mantle_ops::{
+    RelativeBiasGeometry, l2_clip_headwise, log_scale_positions, relative_position_bias, rms_norm,
+    rms0, scaled_l2_clip_headwise,
 };
 use mantle_testkit::max_abs_diff_checked;
 use serde_json::Value;
@@ -31,19 +32,42 @@ fn weights() -> InklingWeights {
     InklingWeights::open(common::tiny_container()).expect("load tiny container")
 }
 
-/// The normed attention input for `layer`: `rms(raw) * input_norm`, with the
-/// config epsilon. The raw tensor comes from [`common::attention_input`],
-/// which encodes the layer 0 rule; on full layers the q input norm is
-/// `q_input_norm`, on sliding layers `attn_norm`.
-fn normed_attention_input(weights: &InklingWeights, pass: &Value, layer: usize) -> Vec<f32> {
-    let raw = common::attention_input(pass, layer);
-    let name = if weights.config.is_full(layer) {
-        format!("model.llm.layers.{layer}.q_input_norm.weight")
+/// The normed attention input for one block-residual query: `rms(raw) *
+/// input_norm`, with the config epsilon. Sliding layers have a single query
+/// and one `attn_norm`; full layers have distinct q, k and v queries, and the
+/// k/v convolutions read queries 1 and 2 through their own input norms.
+fn normed_attention_query(
+    weights: &InklingWeights,
+    pass: &Value,
+    layer: usize,
+    query: usize,
+    norm: &str,
+) -> Vec<f32> {
+    let raw = if layer == 0 {
+        assert_eq!(query, 0, "layer 0 has a single attention input");
+        common::step_input(pass, 0)
     } else {
-        format!("model.llm.layers.{layer}.attn_norm.weight")
+        common::mechanism_query_values(
+            pass,
+            &format!("model.layers.{layer}.attention_input"),
+            query,
+        )
     };
-    let weight = weights.f32_tensor(&name).expect("input norm weight");
+    let weight = weights
+        .f32_tensor(&format!("model.llm.layers.{layer}.{norm}.weight"))
+        .expect("input norm weight");
     norm_flat(weights, &weight, &raw)
+}
+
+/// The normed q input for `layer`: `q_input_norm` on full layers, `attn_norm`
+/// on sliding ones.
+fn normed_attention_input(weights: &InklingWeights, pass: &Value, layer: usize) -> Vec<f32> {
+    let norm = if weights.config.is_full(layer) {
+        "q_input_norm"
+    } else {
+        "attn_norm"
+    };
+    normed_attention_query(weights, pass, layer, 0, norm)
 }
 
 /// Applies a weighted RMSNorm to every position of a flat `[seq, hidden]`
@@ -59,8 +83,7 @@ fn norm_flat(weights: &InklingWeights, weight: &F32Tensor, raw: &[f32]) -> Vec<f
             &raw[range],
             &weight.values,
             weights.config.rms_norm_eps as f32,
-        )
-        .expect("rms_norm");
+        );
     }
     normed
 }
@@ -96,7 +119,7 @@ fn layer0_sink_matches_the_reference() {
         // The sink reads the normed attention input, `rms(x) * attn_norm`, not
         // the raw input. Layer 0 has no attention query, so the step input is
         // the attention input.
-        rms_norm(&mut normed, x, &norm.values, eps).expect("rms_norm");
+        rms_norm(&mut normed, x, &norm.values, eps);
         let mut logits = vec![0.0f32; sink_rows];
         sink.matvec(&normed, &mut logits).expect("matvec");
         let mut raw_logits = vec![0.0f32; sink_rows];
@@ -193,16 +216,14 @@ fn q_clip(
     head_dim: usize,
     threshold: f32,
 ) -> Vec<f32> {
-    let (q_dim, hidden) = wq.rows_cols().expect("wq shape");
-    assert_eq!(x.len(), seq * hidden);
-    let mut out = vec![0.0f32; seq * q_dim];
-    let mut q = vec![0.0f32; q_dim];
+    let projected = common::project_seq(wq, x, seq);
+    let q_dim = projected.len() / seq;
+    let mut out = vec![0.0f32; projected.len()];
     for position in 0..seq {
-        wq.matvec(&x[position * hidden..(position + 1) * hidden], &mut q)
-            .expect("q matvec");
+        let range = position * q_dim..(position + 1) * q_dim;
         scaled_l2_clip_headwise(
-            &mut out[position * q_dim..(position + 1) * q_dim],
-            &q,
+            &mut out[range.clone()],
+            &projected[range],
             scale,
             head_dim,
             threshold,
@@ -441,16 +462,14 @@ fn rel_clip(
     d_rel: usize,
     threshold: f32,
 ) -> Vec<f32> {
-    let (rel_dim, hidden) = wr.rows_cols().expect("wr shape");
-    assert_eq!(x.len(), seq * hidden);
-    let mut out = vec![0.0f32; seq * rel_dim];
-    let mut states = vec![0.0f32; rel_dim];
+    let projected = common::project_seq(wr, x, seq);
+    let rel_dim = projected.len() / seq;
+    let mut out = vec![0.0f32; projected.len()];
     for position in 0..seq {
-        wr.matvec(&x[position * hidden..(position + 1) * hidden], &mut states)
-            .expect("rel matvec");
+        let range = position * rel_dim..(position + 1) * rel_dim;
         scaled_l2_clip_headwise(
-            &mut out[position * rel_dim..(position + 1) * rel_dim],
-            &states,
+            &mut out[range.clone()],
+            &projected[range],
             scale,
             d_rel,
             threshold,
@@ -664,11 +683,17 @@ fn relative_bias_matches_the_reference() {
             d_rel,
         };
         let mut got = vec![0.0f32; heads * seq * seq];
-        relative_position_bias(&mut got, &states, &proj, geometry, &distances)
+        relative_position_bias(&mut got, &states, &proj.values, geometry, &distances)
             .expect("relative bias");
         let mut wrong = vec![0.0f32; heads * seq * seq];
-        relative_position_bias(&mut wrong, &wrong_states, &proj, geometry, &distances)
-            .expect("relative bias");
+        relative_position_bias(
+            &mut wrong,
+            &wrong_states,
+            &proj.values,
+            geometry,
+            &distances,
+        )
+        .expect("relative bias");
 
         // The capture's zeros must be exactly the masked distances, and the
         // gate's own masked entries must be exactly zero.

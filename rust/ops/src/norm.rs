@@ -73,6 +73,29 @@ pub fn rms_norm_scalar(dst: &mut [f32], src: &[f32], weight: &[f32], eps: f32) {
     }
 }
 
+/// Unweighted RMSNorm: `dst[i] = src[i] * scale`, with the mean square plus
+/// `eps` inside the root.
+///
+/// The reference's `Inkling2UnweightedRMSNorm` uses this form with the config's
+/// `rms_norm_eps` for the value norm and a literal 1e-6 for the block stack.
+/// It is not the L2 form (sum of squares with a fixed 1e-6), and the two look
+/// interchangeable on short vectors.
+pub fn rms0(dst: &mut [f32], src: &[f32], eps: f32) {
+    assert_eq!(dst.len(), src.len(), "dst and src length mismatch");
+    let n = src.len();
+    if n == 0 {
+        return;
+    }
+    let mut sum = 0.0f32;
+    for v in src {
+        sum += v * v;
+    }
+    let scale = scale_from_sum(sum, n, eps);
+    for i in 0..n {
+        dst[i] = src[i] * scale;
+    }
+}
+
 /// In-place form, used after gating. The sum is complete before the first store,
 /// so reading and writing the same buffer is safe.
 fn rms_norm_in_place(dst: &mut [f32], weight: &[f32], eps: f32) {
@@ -472,6 +495,19 @@ mod tests {
         for i in 0..n {
             assert_eq!(after[i].to_bits(), want[i].to_bits(), "after {i}");
         }
+    }
+
+    #[test]
+    fn unweighted_rms_uses_the_mean_square_not_the_sum() {
+        let src = [3.0f32, 4.0];
+        let mut out = [0.0f32; 2];
+        rms0(&mut out, &src, 0.0);
+        let scale = 1.0 / (12.5f32).sqrt();
+        assert!((out[0] - 3.0 * scale).abs() < 1e-6);
+        assert!((out[1] - 4.0 * scale).abs() < 1e-6);
+        // The L2 form (sum, fixed 1e-6) would give 1/sqrt(25.000001): 0.2.
+        let l2 = 1.0 / (25.0f32 + 1e-6).sqrt();
+        assert!((scale - l2).abs() > 0.05);
     }
 
     #[test]

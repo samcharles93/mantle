@@ -9,6 +9,7 @@
 
 use std::path::PathBuf;
 
+use mantle_engine::inkling::F32Tensor;
 use mantle_engine::kv::KvDtype;
 use mantle_engine::runtime::{LoadedVec, Weight};
 use serde::Deserialize;
@@ -199,6 +200,23 @@ pub fn step_input(pass: &Value, step: usize) -> Vec<f32> {
         .get(step)
         .unwrap_or_else(|| panic!("no step {step} in the tiny reference"));
     json_values(&entry["input"])
+}
+
+/// Project a flat `[seq, hidden]` input through a `[rows, hidden]` weight,
+/// returning `[seq, rows]` row-major.
+pub fn project_seq(weight: &F32Tensor, input: &[f32], seq: usize) -> Vec<f32> {
+    let (rows, hidden) = weight.rows_cols().expect("projection shape");
+    assert_eq!(input.len(), seq * hidden);
+    let mut out = vec![0.0f32; seq * rows];
+    for position in 0..seq {
+        weight
+            .matvec(
+                &input[position * hidden..(position + 1) * hidden],
+                &mut out[position * rows..(position + 1) * rows],
+            )
+            .expect("matvec");
+    }
+    out
 }
 
 /// The pre-norm attention input for layer `layer`.

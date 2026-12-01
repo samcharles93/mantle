@@ -1,17 +1,27 @@
-//! Elementwise and reduction ops ported from Mantle's Go backend
-//! (`internal/backend/simd/ops.go`, `ops_avx2.go`, `ops_avx512.go`, plus the
-//! fast exponential in `internal/backend/core/cpu_fallback.go`).
+//! Elementwise, reduction, attention and sequence ops for model forwards.
 //!
-//! Every op is validated bit-for-bit against golden fixtures dumped by the Go
-//! reference (see `tests/parity.rs`). The arithmetic order of each Go kernel is
-//! preserved: the SIMD paths keep FMA where Go used `MulAdd`, and the scalar
-//! paths never contract a multiply and an add.
+//! The ops ported from Mantle's Go backend (`internal/backend/simd/ops.go`,
+//! `ops_avx2.go`, `ops_avx512.go`, plus the fast exponential in
+//! `internal/backend/core/cpu_fallback.go`) are validated bit-for-bit against
+//! golden fixtures dumped by the Go reference (see `tests/parity.rs`). The
+//! arithmetic order of each Go kernel is preserved: the SIMD paths keep FMA
+//! where Go used `MulAdd`, and the scalar paths never contract a multiply and
+//! an add.
+//!
+//! The attention and sequence ops (`clip`, `conv`, `position`, `attention`)
+//! reproduce the Hugging Face Inkling-2 reference in `modeling_inkling2.py` and
+//! carry their own unit tests; they are architecture-agnostic building blocks
+//! shared by model forwards, not Inkling-specific code.
 
 pub mod activations;
+pub mod attention;
+pub mod clip;
+pub mod conv;
 pub mod cpu;
 pub mod elementwise;
 pub mod fastmath;
 pub mod norm;
+pub mod position;
 pub mod reduce;
 pub mod rope;
 pub mod softmax;
@@ -19,9 +29,13 @@ pub mod softmax;
 mod gomath;
 
 pub use activations::{gelu, sigmoid, silu, softplus};
+pub use attention::{block_attention_residual, block_attention_residual_multi};
+pub use clip::{l2_clip_headwise, scaled_l2_clip_headwise};
+pub use conv::{short_conv_dynamic, short_conv_static};
 pub use elementwise::{add, add_scalar, add_scaled};
 pub use fastmath::{fast_exp, fast_exp_vec, fast_exp_vec8, gelu_vec, sigmoid_vec, silu_vec};
-pub use norm::{bf16_to_f32, layer_norm, rms_norm, rms_norm_gated, rms_norm_scalar};
+pub use norm::{bf16_to_f32, layer_norm, rms_norm, rms_norm_gated, rms_norm_scalar, rms0};
+pub use position::{RelativeBiasGeometry, log_scale_positions, relative_position_bias};
 pub use reduce::{dot, dot_scalar};
 pub use rope::{apply_rope, apply_rope_scalar};
 pub use softmax::softmax;
