@@ -48,6 +48,10 @@ from an earlier session:
    - The Go-parity tier runs **once per finished unit**, at its last commit, not
      per commit and never as a before/after pair: it compares against fixed Go
      fixtures, so one green run at the head decides. If it fails, bisect then.
+     Two finished units merged back to back may share one run at the later head.
+     A unit is never merged into `main` with its tier deferred to work still in
+     progress: `main` gets a green tier before anything new lands on it, and is
+     pushed once that tier is green.
      Command: `MANTLE_STRICT_FIXTURES=1 cargo test --release -p mantle-engine -p mantle-app --features full-parity`.
      Always `--release` (debug is more than ten times slower).
    - One parity tier on the machine at a time. Check `ps` first; if another
