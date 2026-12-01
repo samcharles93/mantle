@@ -41,14 +41,14 @@ payload, no decoder).
 
 | # | Unit | Gate | Proof exists locally |
 | --- | --- | --- | --- |
-| C1 | `config` subcommand (`init`/`show`/`path`) plus `run` flag precedence | YAML byte-identical to Go, and `run --show-config` diff | Go binary at `/work/apps/mantle-go/bin/mantle` |
-| C2 | `trace` subcommand: forward hooks (attention out, FFN out), `--chat-template`, Go-style trace JSON | trace JSON identical to a fresh Go trace on Qwen3-0.6B, HTML escaping included | needs one Go trace run (cheap, Qwen3-0.6B only) |
+| ~~C1~~ done `1957432` | `config` subcommand (`init`/`show`/`path`) plus `run` flag precedence | YAML byte-identical to Go, and `run --show-config` diff | Go binary at `/work/apps/mantle-go/bin/mantle` |
+| ~~C2~~ done `4ef8996` | `trace` subcommand: forward hooks (attention out, FFN out), `--chat-template`, Go-style trace JSON | trace JSON identical to a fresh Go trace on Qwen3-0.6B, HTML escaping included | needs one Go trace run (cheap, Qwen3-0.6B only) |
 | C3 | `pull` subcommand (network, then `pack`) | recorded HF API JSON to file list, packed `.mcf` hash equal to a Go `pull` of the same repo | open decision: HTTP transport |
-| A1 | `mantle-audio` crate: WAV, FFT, STFT, mel, constants | byte/float equal to `internal/audio` fixtures (`logmel_fixtures.json`, `mel_filters_*.json`) | yes, committed in the Go tree |
-| A2 | Omni audio tower plus projector (`engine`) | `lfm3omni_{mel,feats}.f32` and `lfm3omni_reference.json` | `LFM3-Omni-2B.mcf` |
+| ~~A1~~ done `9335f78` | `mantle-audio` crate: WAV, FFT, STFT, mel, constants | byte/float equal to `internal/audio` fixtures (`logmel_fixtures.json`, `mel_filters_*.json`) | yes, committed in the Go tree |
+| ~~A2~~ done `bebe56e` | Omni audio tower plus projector (`engine`) | `lfm3omni_{mel,feats}.f32` and `lfm3omni_reference.json` | `LFM3-Omni-2B.mcf` |
 | A3 | Audio placeholder expansion, embed splice, `run --audio` | prompt tokens exact, greedy equal to Go | same checkpoint plus `lfm3omni_test.wav` |
-| V1 | `ProcessorConfig`, vision config build (`model`) | unit tests on the two JSON blobs | yes |
-| V2 | Image decode, `smart_resize`, bicubic AA, patchify, video frames (`ops`) | `lfm3vl_resized_*.u8`, `lfm3vl_image_*_pixels.f32`, `lfm3vl_video_pixels.f32` | yes, no model needed |
+| ~~V1~~ done `099a378` | `ProcessorConfig`, vision config build (`model`) | unit tests on the two JSON blobs | yes |
+| ~~V2~~ done `66cd178` | Image decode, `smart_resize`, bicubic AA, patchify, video frames (`ops`) | `lfm3vl_resized_*.u8`, `lfm3vl_image_*_pixels.f32`, `lfm3vl_video_pixels.f32` | yes, no model needed |
 | V3 | LFM3-VL vision tower plus projector (`engine`) | `lfm3vl_image_*_feats.f32` | `LFM3-VL-2B.mcf` |
 | V4 | Vision placeholder expansion and splice, `run --image`/`--video` | `lfm3vl_reference.json` cases; greedy equal to Go | same checkpoint |
 | M1 (deferred) | `afmoe` MoE wiring: delete the refusal at `loader.rs:1046`, make `load_moe_layer` live | synthetic tiny afmoe container, greedy equal to Go | open decision: build the container |
@@ -63,6 +63,11 @@ Owner decisions, 2026-12-01: image decoding uses `png` plus `jpeg-decoder`; `pul
 shells out to `curl` instead of linking TLS (ADR-014); CUDA parity is behaviour
 parity, not device coverage (ADR-015); MoE is **deferred past the cutover**, so M1
 and M2 are not closeout blockers.
+
+Status 2026-12-01: the workspace default tier is 608 passed / 0 failed and the
+strict Go-parity tier is 183 passed / 0 failed at `deb2570`, the first run covering
+the shared-path refactor and the closeout commits together. V3, V4, A3, C3, U1-U3
+and X1 remain.
 
 Ordering: C1 and A1 and V1-V2 first because they need no checkpoint and no GPU;
 then V3-V4 and A2-A3 (one checkpoint each); C2 and C3; then U1-U3; M1-M2 last
