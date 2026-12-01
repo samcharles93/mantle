@@ -98,6 +98,108 @@ the experts alone are 14.59 GiB, so an 11 GiB container must take expert bits be
 precision. Where it does so is exactly what the search decides; a uniform method decides it by
 accident.
 
+## 3b. How the released GSQ-RCO builds were made
+
+Measured 2026-12-02 from the upstream sources (`IST-DASLab/GSQ`, `IST-DASLab/RCO`, both
+shallow-cloned and read at their default branches) and from the four published per-tensor
+allocations (`tensor-allocation/Inkling-2-Mini-GSQ-RCO-<ID>.rco-allocation.txt`). This is the
+reference pipeline the requirements below are measured against.
+
+### The pipeline, as actually run
+
+1. **Teacher is the released checkpoint.** The reference log-probabilities come from the
+   NVFP4/MXFP8 model itself (`RCO/src/metrics.py`, `compute_reference_log_probs`), not from a
+   bf16 copy. Our section 3a rule 5 matches this.
+2. **Per-tensor candidate database.** Each of 169 tensors is quantised at every candidate
+   format by GSQ (`RCO/run_quantize.py` writes `<layer>/<bw>.pth`, so a database is one file
+   per tensor per width). GSQ itself is GPTQ then Gumbel: `src/prior/gptq.py` supplies the
+   Hessian-initialised codes and scales, then `src/quantization/gumbel_quantizer_2bit.py`
+   puts one learnable logit per weight slot over the grid, samples Gumbel noise, anneals
+   temperature high to low and logit scale low to high, and trains with Lion on the
+   layer-wise MSE between the real and quantised MLP output (`models/base.py:444`
+   `calculate_mse` compares `forward_with_quantized` against the fp forward). Config
+   defaults: `gsq_bits 2` (also 3, 4, ternary), `groupsize 128`, `std 0.01`, `strength 6`,
+   `temperature [2, 0.05]`, `scale [100, 500]`, `num_epochs 10`, GPTQ `nsamples 512`,
+   `percdamp 0.1`, `blocksize 128`.
+3. **Two separate ladders.** The README states it and the allocations confirm it: dense
+   tensors choose among `IQ4_XS, Q4_K, Q5_K, Q6_K, Q8_0`, `ffn_gate_up_exps` among
+   `IQ1_S ... IQ3_S`, and `ffn_down_exps` between `Q2_0` and `IQ4_NL`. The ladders differ
+   because a down projection has 1152 columns and only low-bit types tile that row length.
+4. **RCO search.** `RCO/rco_search_quant.py` with `--bitwidths 2..8`, `--target-avg-bits B`,
+   `--objective kl`, `--n-steps 300`, `--lr 0.1`, `--tau 1.0 -> 0.01`, `--n-gumbel-samples 1`,
+   `--calibration-data fineweb_edu`, `--calibration-samples 256`,
+   `--calibration-seq-length 2048`, `--batch-size 4`. Groups are layers (or layer-expert
+   pairs for MoE); each group's weight is its parameter count.
+   - The model is made differentiable in the bitwidth by `WeightInterpolation`: the weights
+     become `W_ref + sum_b p_b * (W_b - W_ref)`, so a forward pass costs `n_bw` weight
+     versions in memory and gives `dL/dalpha` through a real forward.
+   - Each step samples Gumbel noise, solves an exact knapsack by DP over the budget
+     (`budget_constrained_argmax`), takes the straight-through gradient through the softmax,
+     projects it onto the budget tangent plane (`manifold.py: project_gradient`), steps Adam,
+     then retracts along the cost vector by bisection (`manifold.py: retraction`) so the
+     budget holds to `1e-4` bits, and re-projects the moment (`vector_transport`).
+   - Objective is KL against the cached teacher log-probs over the top 10 reference tokens
+     per position (`metrics.py: compute_kl_loss` with `topk`), not a per-layer proxy. This
+     is what makes the assignment non-decomposable, and why the paper needs a manifold
+     rather than a greedy knapsack.
+   - Final rounding is a second DP over the learned probabilities (`round_with_budget_dp`),
+     then assembly.
+5. **Fixed tensors are excluded from the search**, not merely given a high bit-width. In the
+   released builds 535 of 704 tensors are pinned: every norm, conv, bias, clip and relative
+   table at F32, plus `token_embd.weight`, `attn_rel.weight`, `attn_sink_proj.weight` and the
+   loop controllers at BF16.
+
+### What the allocations say about Inkling specifically
+
+Bits per weight of the attention tensors at the 3.50 bpw build, mean over `attn_q`, `attn_k`,
+`attn_v`, `attn_output`, `attn_gate`:
+
+| Layer group | IQ2_S | Q2_K_XL | IQ3_XXS | IQ3_S |
+| --- | --- | --- | --- | --- |
+| loop layers 6-17 (run 3x) | 5.13 | 5.50 | 5.73 | 6.42 |
+| every other layer | 4.55 | 4.58 | 4.91 | 5.42 |
+
+Routed experts, mean of gate_up and down:
+
+| Layer group | IQ2_S | Q2_K_XL | IQ3_XXS | IQ3_S |
+| --- | --- | --- | --- | --- |
+| early L0-5 | 1.84 | 1.86 | 1.97 | 2.56 |
+| loop L6-17 | 2.93 | 3.22 | 3.53 | 3.68 |
+| late L18-23 | 2.32 | 2.83 | 3.42 | 3.60 |
+
+Ranking tensor roles by how much they gain between IQ2_S and IQ3_S
+(`attn_output` +1.52, `ffn_down_exps` +1.19, `attn_q` +1.10, `attn_gate` +0.98, `attn_v`
++0.90, `attn_k` +0.89, `ffn_gate_up_exps` +0.57, every norm/conv/controller +0.00) gives the
+sensitivity order the search found: the loop-reused layers, then `attn_output`, then the down
+projections, then the query projection; the gate/up half of each expert is the cheapest place
+to spend, and the norms, convs and controllers are never worth touching.
+
+Two consequences for our pipeline:
+
+- A per-tensor sensitivity table over this model puts bits in the same places by hand, so a
+  knapsack over measured reconstruction costs should recover most of what RCO's gradient
+  search found, at a fraction of the cost. That is the Q4 unit below, and the allocations
+  give it a target to be judged against.
+- Because MCF can express per-expert tensors (rank-3 stacked experts) where GGUF cannot, we
+  can allocate per expert rather than per layer. RCO had to group the 128 experts of a layer
+  together; the released builds therefore cannot show whether that mattered.
+
+### What Mantle is missing, in order of cost
+
+1. **No teacher-scored cost table.** `quantize` picks a method per tensor from flags and
+   never measures what the reduction cost. GSQ's own unit of measurement is the layer-wise
+   output MSE, which needs one forward per candidate width over cached activations.
+2. **No calibrated initialisation and no learned grid.** We have RTN with min/max clipping
+   (`quantize.rs: min_max_finite`, `quantize_tensor`) and a k-means codebook for `uq*`. GSQ
+   starts from GPTQ (Hessian) and then learns the grid by gradient. Neither exists here.
+3. **No end-to-end objective.** `--budget-bytes` is a size assertion, not a search, and there
+   is no way to ask for the assignment that minimises KL at that budget.
+4. **No reference cache or batch driver.** Already listed in section 1; RCO needs it too, so
+   it is shared work, not a detour.
+5. **No nominal-to-actual bits table.** RCO's `--bitwidth-map` maps a nominal width to its
+   real bpw so the budget is exact. Our `QuantRecord` has block sizes but no bpw accessor,
+   which the knapsack needs.
+
 ## 4. The search itself
 
 Per the design note, the search is external tooling. Its requirements, in the order the
@@ -157,10 +259,13 @@ when the pattern is a linear followed by a norm, but must be verified per archit
 | Q1 | Rank-3 expert quantisation: codecs, `quantize`, loader slicing | an expert-stacked tensor quantises and decodes per slice, byte-exact round trip |
 | Q2 | Provenance in `ModelInfo` extras; protected-tensor enforcement | `inspect` shows the method and budget; a low-bit embedding assignment is refused |
 | Q3 | Baseline container under the section 3a constraints: control tensors frozen, nothing promoted, expert reductions per layer group, bf16 dense reduced only where measured cheaper | at most 11 GiB; `compare` numbers recorded as the baseline to beat |
-| Q4 | Allocation with calibrated reconstruction costs | beats Q3's KL at equal bytes |
+| Q4 | Allocation with calibrated reconstruction costs, ordered by the released builds' sensitivity ranking (loop layers, `attn_output`, down projections, query projection first; gate/up experts last; norms and controllers frozen) | beats Q3's KL at equal bytes, and its per-tensor means land within about 1 bpw of the released IQ3_S allocation in each layer group |
+| Q4a | Per-tensor reconstruction probe: one forward per candidate width over cached activations, reporting layer-output MSE per tensor and width as JSON, no gradient search | the table reproduces the released builds' ranking in section 3b on the same tensors; runs in one pass per candidate over a fixed corpus |
 | Q5 | Codebook learning for `uq2`/`uq3` | beats Q4 at equal bytes, or is dropped on evidence |
 | Q6 | Expert-aware allocation | beats Q5 at equal bytes |
 | Q7 | Native CUDA 3-bit decode and grouped expert GEMM | GPU `compare` matches CPU; TPS recorded against 49 |
 
 Q0 to Q3 are prerequisites for everything else and are independent of which search method
-wins. Q7 is independent of the search and can proceed in parallel once Q3 fixes the format.
+wins. Q4a is the cheapest step in the whole list and needs no new search code: it turns the
+existing per-tensor quantiser into a measured cost table, and a knapsack over that table is
+Q4. Q7 is independent of the search and can proceed in parallel once Q3 fixes the format.

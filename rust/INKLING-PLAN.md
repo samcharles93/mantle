@@ -122,7 +122,7 @@ CPU (carina's 47 GiB) or a card with at least about 20 GiB.
 | ~~B1 Pack-time requant to k4/gq4~~ | retired 2026-12-02: `pack --dequant-experts` then uniform `quantize --method k4` ignores the trained precision map, re-grids the NVFP4 experts at no size gain and demotes the MXFP8 layers to 4 bits. `--dequant-experts` stays only to produce a bf16 reference for `compare` | | |
 | B2 Native NVFP4 and MXFP8 dtypes (0x80, 0x81; research 4A.7 route 2) | done: MCF spec entry, reader/writer, pack passthrough, `decode_to_bf16`. Open: CPU expert matvec that reads the native layout (exact against `decode_to_bf16`), then the loader accepts the dtypes instead of refusing them (`engine/src/loader.rs:353`, `:3296`); later CUDA | exact to the HF checkpoint | no (17.59 GiB text decoder) |
 | ~~B3 IQ3_S import as a versioned MCF dtype~~ | rejected 2026-12-01: quantising a quantisation is not a path worth having. The GGUF IQ3_S file is a yardstick for speed and quality, never a source. | | |
-| B4 Mantle-native GSQ-RCO search (finish the Go start in Rust) | assignment search, codebook search, per-tensor budget; quantize already consumes their JSON | depends on the search quality | yes if under about 3.3 bpw |
+| B4 Mantle-native GSQ-RCO search (finish the Go start in Rust) | assignment search, codebook search, per-tensor budget; quantize already consumes their JSON. The reference pipeline is documented in [QUANT-PLAN.md](QUANT-PLAN.md) section 3b from the upstream sources and the four released allocations: GPTQ then Gumbel-Softmax per-tensor grids, two candidate ladders (dense vs `gate_up` vs `down`), then a KL search over per-layer bitwidths with an exact budget manifold | depends on the search quality | yes if under about 3.3 bpw |
 
 B2 is the faithful format and the first end-to-end run: the native container
 already exists, so the missing piece is the CPU expert kernel, not a bf16
@@ -137,6 +137,11 @@ then a B4 search over the trained precision map: see
 `mantle pack` stores its NVFP4 and MXFP8 experts natively by default, and
 `--dequant-experts` exists only for a bf16 `compare` reference. The llama.cpp
 IQ3_S container is a speed and quality yardstick only.
+
+Where B4 should spend its bits is not a guess: the released RCO allocations put
+the loop layers at 6.42 bpw against 5.42 for the rest at the 3.50 bpw build, and
+low-bit the early expert layers (1.84 at the 2.75 bpw build) harder than the
+loop and late ones. The ranking, per group, is in QUANT-PLAN section 3b.
 
 ### C. GPU execution
 
