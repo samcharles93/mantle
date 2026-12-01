@@ -6,7 +6,9 @@
 
 mod common;
 
-use mantle_engine::inkling::{F32Tensor, InklingWeights, rms_norm, rms0, scaled_l2_clip_headwise};
+use mantle_engine::inkling::{
+    F32Tensor, InklingWeights, log_scale_positions, rms_norm, rms0, scaled_l2_clip_headwise,
+};
 use mantle_testkit::max_abs_diff_checked;
 use serde_json::Value;
 
@@ -265,5 +267,80 @@ fn sliding_q_clip_matches_the_reference() {
                 "layer {layer} step-input error {wrong_step:.3e} is not above the tolerance"
             );
         }
+    }
+}
+
+/// The log-scaled query clip on full layers: scaled clip then per-position
+/// log scale.
+///
+/// The log scale is the identity on this fixture (7 positions against a floor
+/// of 8), so the two captured stages hold identical values and this gate
+/// cannot discriminate a missing log scale. It still pins the projection, the
+/// clip's scaled form on a full layer, and the stage order: the log scale
+/// multiplies the clipped states, not the raw projection.
+#[test]
+fn full_q_clip_and_log_scale_match_the_reference() {
+    let weights = weights();
+    let doc = common::tiny_reference();
+    let pass = common::tiny_pass(&doc, 0);
+    let threshold = weights.config.qk_l2_clip_threshold as f32;
+    let alpha = weights.config.log_scaling_alpha as f32;
+    let floor = weights.config.log_scaling_n_floor;
+    let positions: Vec<usize> = (0..7).collect();
+    for layer in [5usize, 11] {
+        assert!(weights.config.is_full(layer), "layer {layer} is not full");
+        let head_dim = weights.config.head_dim_for(layer);
+        let q_dim = weights.config.q_dim_for(layer);
+        let wq = weights
+            .f32_tensor(&format!("model.llm.layers.{layer}.attn.wq_du.weight"))
+            .expect("wq");
+        let scale = weights
+            .f32_tensor(&format!("model.llm.layers.{layer}.attn.q_l2_clip.scale"))
+            .expect("q clip scale");
+        let x = normed_attention_input(&weights, pass, layer);
+        let raw = common::attention_input(pass, layer);
+
+        let clipped = q_clip(&wq, &scale.values, &x, 7, head_dim, threshold);
+        let mut scaled = vec![0.0f32; clipped.len()];
+        log_scale_positions(&mut scaled, &clipped, q_dim, &positions, alpha, floor)
+            .expect("log scale");
+
+        let base = format!("model.layers.{layer}.self_attn.q_proj.norm");
+        let want_clip = common::mechanism_values(pass, &format!("{base}.l2_clip"));
+        let want_log = common::mechanism_values(pass, &format!("{base}.log_scale"));
+        let want = common::mechanism_values(pass, &base);
+        // The fixture's own log-scale stage must be the identity here.
+        assert_eq!(
+            want_clip, want_log,
+            "layer {layer}: the fixture log scale is not the identity"
+        );
+
+        let diff_clip = max_abs_diff_checked(&clipped, &want_clip, "full q clip stage");
+        let diff_log = max_abs_diff_checked(&scaled, &want_log, "full q log scale stage");
+        let diff = max_abs_diff_checked(&scaled, &want, "full q clip and log scale");
+
+        let wrong_clipped = q_clip(&wq, &scale.values, &raw, 7, head_dim, threshold);
+        let mut wrong = vec![0.0f32; wrong_clipped.len()];
+        log_scale_positions(&mut wrong, &wrong_clipped, q_dim, &positions, alpha, floor)
+            .expect("log scale");
+        let wrong_input = max_abs_diff_checked(&wrong, &want, "raw attention input");
+
+        println!(
+            "full q clip layer {layer}: clip {diff_clip:.3e}, log scale {diff_log:.3e}, \
+             combined {diff:.3e}, raw input {wrong_input:.3e}"
+        );
+        assert!(
+            diff_clip < PROJECTION_TOL,
+            "layer {layer} clip {diff_clip:.3e}"
+        );
+        assert!(
+            diff_log < PROJECTION_TOL,
+            "layer {layer} log {diff_log:.3e}"
+        );
+        assert!(diff < PROJECTION_TOL, "layer {layer} combined {diff:.3e}");
+        assert!(
+            PROJECTION_TOL < wrong_input,
+            "layer {layer} raw-input error {wrong_input:.3e} is not above the tolerance"
+        );
     }
 }

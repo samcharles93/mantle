@@ -823,6 +823,44 @@ pub fn scaled_l2_clip_headwise(
     l2_clip_in_place(dst, head_dim, threshold);
     Ok(())
 }
+
+/// Per-position log scaling: `x * (1 + alpha * ln(max((position + 1) / floor, 1)))`.
+///
+/// `positions` holds the absolute position id of each `width`-wide row. The
+/// full layers apply this after the scaled L2 clip on their queries and on the
+/// relative-position states.
+pub fn log_scale_positions(
+    dst: &mut [f32],
+    src: &[f32],
+    width: usize,
+    positions: &[usize],
+    alpha: f32,
+    floor: usize,
+) -> Result<(), String> {
+    if width == 0 || src.len() != dst.len() || floor == 0 || src.len() != width * positions.len() {
+        return Err(format!(
+            "inkling: log scale shape mismatch: {} values into {}, width {width}, \
+             {} positions, floor {floor}",
+            src.len(),
+            dst.len(),
+            positions.len()
+        ));
+    }
+    for ((row, position), src_row) in dst
+        .chunks_exact_mut(width)
+        .zip(positions)
+        .zip(src.chunks_exact(width))
+    {
+        let ratio = ((position + 1) as f32 / floor as f32).max(1.0);
+        let scale = 1.0 + alpha * ratio.ln();
+        for (slot, value) in row.iter_mut().zip(src_row) {
+            *slot = value * scale;
+        }
+    }
+    Ok(())
+}
+
+/// The block attention residual for several queries over one stack.
 ///
 /// `states` is row-major `rows * hidden`; it holds the block states plus the
 /// current partial sum. Every row is normalised once into `normalised` (caller
@@ -995,6 +1033,20 @@ mod inkling_tests {
         assert!((out[0] - 3.0).abs() < 1e-6 && (out[1] - 4.0).abs() < 1e-6);
         assert!(scaled_l2_clip_headwise(&mut out, &src, &[1.0], 2, 5.0).is_err());
         assert!(l2_clip_headwise(&mut out, &src, 3, 5.0).is_err());
+    }
+
+    #[test]
+    fn log_scale_is_the_identity_below_the_floor() {
+        let src = [2.0f32; 4];
+        let mut out = [0.0f32; 4];
+        log_scale_positions(&mut out, &src, 2, &[0, 7], 0.1, 8).expect("log scale");
+        assert_eq!(out, src, "positions below the floor clamp to a unit scale");
+
+        let mut one = [0.0f32; 2];
+        log_scale_positions(&mut one, &[1.0f32; 2], 2, &[8], 0.1, 8).expect("log scale");
+        let want = 1.0 + 0.1 * (9.0f32 / 8.0).ln();
+        assert!((one[0] - want).abs() < 1e-7);
+        assert!(log_scale_positions(&mut out, &src, 2, &[0], 0.1, 8).is_err());
     }
 
     #[test]

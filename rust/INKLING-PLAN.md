@@ -161,6 +161,11 @@ Recorded from the first review pass so the next stage does not relitigate them:
   at every position and the captured `log_scale` output equals the `l2_clip`
   output bit for bit. A gate that omitted the log scale would pass. Only a
   prompt reaching position 8 exercises it.
+- Every RMSNorm weight in the tiny checkpoint is all ones (`attn_norm`, the
+  three full-layer input norms, `mlp_norm`, `embed_norm`, `norm`). A gate that
+  applies the norm but ignores its learned weight passes on this fixture. The
+  captured norm outputs pin the epsilon and the mean-square form, not the
+  weight multiply.
 - `passes = 1` being the plain model is an assumption, not a verified fact: the
   one-pass fixture runs the loop layer classes with the message path disabled.
   It is still the right first gate, but do not state equality as measured.
@@ -259,9 +264,13 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
   1.2e-7 at 1e-5). The raw-input error is 6.9e-4 on layer 0 and 0.168 on
   layer 3; normalising `steps[3].input` instead of the captured
   `attention_input` is 0.368 off.
-- Next, in order: q clip with the log scale (full layers), k clip, rel clip,
-  relative bias; then the four convolution states, the softcapped MoE, the
-  final input attention, the head trim, and the pass-1 layer diff.
+- Gated: the full-layer query clip and log scale on layers 5 and 11 (`max|diff|`
+  1.2e-7 and 8.9e-8 at 1e-5), with the clip and log-scale stages compared
+  separately against their captures; the raw-input error is 0.27. The log
+  scale is the identity on this fixture.
+- Next, in order: k clip, rel clip, relative bias; then the four convolution
+  states, the softcapped MoE, the final input attention, the head trim, and the
+  pass-1 layer diff.
 - Not started and needed before the layer diff: the wiring decision (extend
   `Layer`/`Instance`, whose `ffn_up`/`ffn_gate`/`ffn_down` and `attn_norm` are
   mandatory and have no Inkling tensor, or a separate Inkling model), and the
