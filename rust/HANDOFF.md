@@ -128,12 +128,20 @@ Both are open, and the first is why that change is not yet proven.
 
 **`max_abs_diff` in `cuda` is unverified here by construction.** `rust/Cargo.toml`
 excludes `cuda`, so none of the workspace test runs compiles the four CUDA test
-files, and the shared `max_abs_diff` now asserts equal lengths where
-`cuda/tests/lfm3_device.rs` and `cuda/tests/prefill_device.rs` previously
-compared the shared prefix across nine call sites. The change is deliberate and
-stricter, but no gate on this machine exercises it. Run
+files, and the shared `max_abs_diff` now asserts equal lengths across seven call
+sites in three files (`device_decode.rs` 3, `lfm3_device.rs` 2,
+`prefill_device.rs` 2). Two of those files, `lfm3_device.rs` and
+`prefill_device.rs`, previously compared the shared prefix. The change is
+deliberate and stricter, but no gate on this machine exercises it. Run
 `cd rust/cuda && cargo test` on a device host before treating it as proven. If a
 CUDA fixture carries trailing data, the assert fires there and nowhere else.
+
+The compile half is closable without a device. `nvcc` is at
+`/usr/local/cuda-13.2/bin/nvcc` and `libcudart.so` is present here, so
+`cd rust/cuda && cargo test --no-run` with
+`LIBRARY_PATH=/usr/local/cuda-13.2/lib64` (after `scripts/build_cuda.sh`)
+compiles and links those four test files on this laptop. That catches a compile
+or link error in them; only the run needs a device host.
 
 **`argmax` on an empty slice now returns 0 instead of panicking** in
 `cuda/tests/generate_device.rs` and `engine/tests/gemma_prefill.rs`, whose
