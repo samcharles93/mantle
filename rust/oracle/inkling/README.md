@@ -95,9 +95,10 @@ loader can be developed against real names (`model.llm.attn_res.…`,
 `layers.N.attn.wq_du.weight`, …). `tiny-model/tiny.mcf` (1.7 MiB) is the committed container the engine tests
 load; it was built from this directory with `mantle pack --input tiny-model
 --output tiny-model/tiny.mcf --dedup` (64-byte tensor alignment), including the
-perturbed learned constants. `inspect` reports `inkling2_loop_text`. `run` still refuses the architecture
-in the loader's `ensure_supported_arch` until the forward driver exists; the
-container itself validates against the shared inventory.
+perturbed learned constants. `inspect` reports `inkling2_loop_text`. The single-pass model loads through
+the shared loader and runs through `inkling::InklingModel`; `run` drives it
+through the shared `Runner`. The loop passes, messages and controller gates are
+A2 and not implemented.
 
 ## Regenerating
 
