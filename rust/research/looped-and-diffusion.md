@@ -3,7 +3,7 @@
 Status: research only, no engine code changed. Written 2026-11-29, extended 2026-11-30 (Inkling-2-Mini, Sigma numerics). Scope rules come from
 `/work/apps/mantle/AGENTS.md` (runtime behaviour is decided explicitly by the runtime and
 caller, never inferred from container contents; format changes are versioned optional
-sections) and `/work/apps/mantle/pkg/mcf/model-container-file.md` (the MCF spec; there is no
+sections) and `/work/apps/mantle/model-container-file.md` (the MCF spec; there is no
 copy under `rust/`).
 
 Models covered, in the order of the brief:
@@ -106,7 +106,7 @@ All paths are under `/work/apps/mantle/rust` unless stated.
 - Equivalence bar: ADR-003 (`DECISIONS.md:47-62`) is defined against the Go oracle. None of these four exists in Go, so
   a new ADR is needed for an HF or vLLM-reference oracle bar (section 8).
 - MCF rules that constrain proposals: all references are absolute offsets, sections are optional, readers tolerate
-  unknown sections (`pkg/mcf/model-container-file.md:8-26`); the current section list is at lines 37-55; `Dedup`
+  unknown sections (`model-container-file.md:8-26`); the current section list is at lines 37-55; `Dedup`
   aliases byte-identical tensor payloads (`pkg/mcf/pack.go:44-48`, `dedup.go`).
 
 ## 2. NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16 (looped nGPT)

@@ -109,6 +109,8 @@ These unique identifiers bind `TensorDType` (for fast dispatch) to the QuantInfo
 | 0x45 | DTypeUQ7 | UQ-Super (v1.1) | 7-bit indices + f16 codebook, block 32, super 256 | Non-uniform codebook weights. |
 | 0x46 | DTypeUQ8 | UQ-Super (v1.1) | 8-bit indices + f16 codebook, block 32, super 256 | Non-uniform codebook weights. |
 | 0x50-0x56 | DTypeGQ (b=2..8, G=32) | Group (v1.2) | b-bit codes, bf16 scale per 32 columns | Symmetric group weights (GSQ, compressed-tensors). |
+| 0x80 | DTypeNVFP4 | Native block (v1.3) | E2M1 codes, E4M3 scale per 16, per-expert f32 factor, rank 3 | Published NVFP4 expert weights (Inkling-2-Mini). |
+| 0x81 | DTypeMXFP8 | Native block (v1.3) | E4M3 values, E8M0 scale per 32, rank 3 | Published MXFP8 expert weights. |
 | 0x60-0x66 | DTypeGQ (b=2..8, G=64) | Group (v1.2) | b-bit codes, bf16 scale per 64 columns | Symmetric group weights. |
 | 0x70-0x76 | DTypeGQ (b=2..8, G=128) | Group (v1.2) | b-bit codes, bf16 scale per 128 columns | Symmetric group weights. |
 
@@ -124,6 +126,32 @@ uq5-uq8 are deprecated for writers: their per-super-block codebook costs 2^b f16
 
 The `gq*` family is introduced in **v1.2** (header minor version 2). Readers that predate it reject these
 `TensorDType` values when they must materialize those tensors; no earlier file changes meaning.
+
+The `nvfp4` and `mxfp8` dtypes (0x80, 0x81) are introduced in **v1.3** (header minor version 3). Both are rank-3
+`[experts, rows, cols]` compound payloads carrying a checkpoint's published expert bytes unchanged; each region is
+64-byte aligned and files using them set the 64-byte aligned flag. Readers that predate them reject these
+`TensorDType` values when they must materialize those tensors; no earlier file changes meaning. A writer sets
+header minor 3 only for files that use them, so a container without these dtypes stays byte-identical to a v1.2
+writer.
+
+#### NVFP4 (0x80) and MXFP8 (0x81) payload layout
+
+`cols` must be a multiple of 16 for NVFP4 and 32 for MXFP8. Regions appear in this order:
+
+```
+NVFP4
+  ExpertFactor   f32 x experts                    offset 0
+  BlockScales    E4M3 x experts*rows*cols/16      offset align64(4 * experts)
+  Codes          E2M1 pairs, even element in the low nibble, row major,
+                 experts*rows*cols/2 bytes        offset align64(scales end)
+MXFP8
+  BlockScales    E8M0 x experts*rows*cols/32      offset 0, scale value 2^(s - 127)
+  Codes          E4M3 x experts*rows*cols         offset align64(scales end)
+```
+
+Packing folds `amax / outer_scale_denominator` into `ExpertFactor`, so the per-expert factor is stored once and
+the dequantised value is `E2M1[code] * E4M3[scale] * factor[expert]`. `QuantRecord.BlockSize` is 16 or 32 and
+`SuperSize` is 0. The payload ends after the codes region; there is no trailing padding region.
 
 ### 2) Domain Logic and Rules
 

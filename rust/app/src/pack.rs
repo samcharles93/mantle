@@ -22,8 +22,9 @@ use mcf::{
     QUANT_INFO_VERSION, QuantDomain, QuantRecord, SafetensorsModel, SectionType, SectionWriter,
     TENSOR_INDEX_VERSION, TensorIndexRecord, Writer, bf16_from_f32, bf16_to_f32,
     compressed_tensors_module, dequantize_experts_to_bf16, encode_audio_tokenizer_section,
-    encode_model_info, encode_quant_info_section, encode_tensor_index_section, float32_to_fp16,
-    fp16_to_f32, gq_params, parse_compressed_tensors_scheme, transcode_compressed_tensors,
+    encode_model_info, encode_native_experts, encode_quant_info_section,
+    encode_tensor_index_section, float32_to_fp16, fp16_to_f32, gq_params,
+    parse_compressed_tensors_scheme, transcode_compressed_tensors,
 };
 use tplparser::{Value, go_json_string};
 
@@ -76,6 +77,11 @@ pub struct PackArgs {
     /// Do not embed config/tokenizer/vocab/merges sections
     #[arg(long = "no-resources")]
     pub no_resources: bool,
+
+    /// Additional safetensors file whose tensors join the container under a
+    /// name prefix, e.g. `--extra-weights mtp=mtp.safetensors` (repeatable).
+    #[arg(long = "extra-weights", value_parser = parse_named_path)]
+    pub extra_weights: Vec<(String, PathBuf)>,
 
     /// Dequantise NVFP4/MXFP8 expert tensors (Inkling-2-Mini) to bf16 on
     /// import. Inflates the model to about 53 GB; use it only for a bring-up
@@ -166,6 +172,8 @@ pub struct PackOptions {
     pub cast: Cast,
     pub include_resources: bool,
     pub dequant_experts: bool,
+    /// `(prefix, path)` for each extra weights file.
+    pub extra_weights: Vec<(String, PathBuf)>,
     pub progress_every: usize,
     pub resources: Resources,
     pub audio_tokenizer_dir: Option<PathBuf>,
@@ -235,6 +243,7 @@ impl PackOptions {
             cast,
             include_resources: !args.no_resources,
             dequant_experts: args.dequant_experts,
+            extra_weights: args.extra_weights.clone(),
             progress_every: if args.progress_every == 0 {
                 50
             } else {
@@ -386,8 +395,18 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
         None
     };
     let mut td = w.begin_section(SectionType::TENSOR_DATA, TENSOR_DATA_VERSION)?;
-    let (records, quant) = write_tensors(&mut td, &st, opts, scheme.as_ref(), readback.as_ref())?;
+    let (mut records, quant) =
+        write_tensors(&mut td, &st, opts, scheme.as_ref(), readback.as_ref())?;
+    for (prefix, path) in &opts.extra_weights {
+        write_extra_tensors(&mut td, prefix, path, opts.align, &mut records)?;
+    }
     td.end()?;
+    if records
+        .iter()
+        .any(|r| r.dtype == mcf::NVFP4 || r.dtype == mcf::MXFP8)
+    {
+        w.require_minor(3)?;
+    }
 
     w.write_section(
         SectionType::TENSOR_INDEX,
@@ -487,23 +506,20 @@ fn write_tensors(
         }
 
         // Inkling-2-Mini: NVFP4 and MXFP8 expert tensors arrive as one stacked
-        // quantised tensor plus companion scale, amax and denominator tensors.
-        // They are dequantised to bf16 here, once, so the container holds
-        // model weights and never a quantised quant.
-        if (is_expert_companion(st, name) || expert_import(st, name).is_some())
-            && !opts.dequant_experts
-        {
-            return fail(format!(
-                "mcf: pack: {name} is an NVFP4/MXFP8 expert tensor; nothing is written \
-                 implicitly. Pass --dequant-experts to inflate it to bf16 (about 53 GB \
-                 for Inkling-2-Mini), or quantise the checkpoint instead"
-            ));
-        }
+        // tensor plus companion scale, amax and denominator tensors. They are
+        // stored in their published formats (ADR-012), never as a quantised
+        // quant; --dequant-experts exists only for a bring-up artefact.
         if is_expert_companion(st, name) {
             continue;
         }
         if let Some(import) = expert_import(st, name) {
-            let (dtype, shape, payload) = dequantise_expert(&import)?;
+            let (dtype, shape, payload) = if opts.dequant_experts {
+                experts.dequantised += 1;
+                dequantise_expert(&import)?
+            } else {
+                experts.native += 1;
+                pack_expert_native(&import)?
+            };
             if opts.align != 0 {
                 td.align(opts.align)?;
             }
@@ -610,12 +626,16 @@ fn write_tensors(
             eprintln!("pack: {processed}/{total} tensors ({pct:.1}%)");
         }
     }
-    if experts.total() > 0 {
+    if experts.native > 0 {
+        eprintln!(
+            "pack: stored {} expert tensors natively ({} NVFP4, {} MXFP8)",
+            experts.native, experts.nvfp4, experts.mxfp8
+        );
+    }
+    if experts.dequantised > 0 {
         eprintln!(
             "pack: dequantised {} expert tensors to bf16 ({} NVFP4, {} MXFP8)",
-            experts.total(),
-            experts.nvfp4,
-            experts.mxfp8
+            experts.dequantised, experts.nvfp4, experts.mxfp8
         );
     }
     if dedup_count > 0 {
@@ -974,16 +994,75 @@ impl WordHash {
     }
 }
 
-#[derive(Default)]
-struct ExpertCounts {
-    nvfp4: usize,
-    mxfp8: usize,
+/// Parses `NAME=PATH` for `--extra-weights`.
+fn parse_named_path(raw: &str) -> Result<(String, PathBuf), String> {
+    let (name, path) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("expected NAME=PATH, got {raw:?}"))?;
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(format!("component name {name:?} must be [A-Za-z0-9_-]+"));
+    }
+    if path.is_empty() {
+        return Err("component path is empty".into());
+    }
+    Ok((name.to_string(), PathBuf::from(path)))
 }
 
-impl ExpertCounts {
-    fn total(&self) -> usize {
-        self.nvfp4 + self.mxfp8
+/// Copies an extra weights file's tensors under `prefix.` (ADR-013: auxiliary
+/// components are namespaced tensors, never a section).
+fn write_extra_tensors(
+    td: &mut SectionWriter<'_, fs::File>,
+    prefix: &str,
+    path: &Path,
+    align: u64,
+    records: &mut Vec<TensorIndexRecord>,
+) -> Result<(), PackError> {
+    let model = SafetensorsModel::open(path)?;
+    let names = model.sorted_names();
+    for name in &names {
+        let tensor = model
+            .tensor(name)
+            .ok_or_else(|| PackError(format!("mcf: safetensors tensor disappeared: {name}")))?;
+        let info = &tensor.info;
+        let (dtype, elem) = safetensors_dtype(&info.dtype)
+            .map_err(|e| PackError(format!("mcf: tensor {name:?}: {e}")))?;
+        let (shape, n_elem) = shape_to_u64(&info.shape)
+            .map_err(|e| PackError(format!("mcf: tensor {name:?}: {e}")))?;
+        if n_elem.checked_mul(elem as u64) != Some(info.size()) {
+            return fail(format!("mcf: tensor {name:?}: dtype/shape mismatch"));
+        }
+        if align != 0 {
+            td.align(align)?;
+        }
+        let offset = td.current_abs_offset()?;
+        let bytes = tensor.read_all()?;
+        td.write_all(&bytes)?;
+        records.push(TensorIndexRecord {
+            name: format!("{prefix}.{name}"),
+            dtype,
+            shape,
+            data_off: offset,
+            data_size: bytes.len() as u64,
+        });
     }
+    eprintln!(
+        "pack: added {} tensors from {prefix} ({})",
+        names.len(),
+        path.display()
+    );
+    Ok(())
+}
+
+#[derive(Default)]
+struct ExpertCounts {
+    native: usize,
+    dequantised: usize,
+    nvfp4: usize,
+    mxfp8: usize,
 }
 
 /// An Inkling-2-Mini expert tensor and the companions its format needs.
@@ -1076,6 +1155,56 @@ fn dequantise_expert(import: &ExpertImport<'_>) -> Result<(DType, Vec<u64>, Vec<
         vec![experts as u64, rows as u64, cols as u64],
         out,
     ))
+}
+
+/// Assembles the native NVFP4/MXFP8 payload for one stacked expert tensor,
+/// folding `amax / outer_scale_denominator` into the per-expert factors.
+fn pack_expert_native(import: &ExpertImport<'_>) -> Result<(DType, Vec<u64>, Vec<u8>), PackError> {
+    let info = &import.packed.info;
+    if info.shape.len() != 3 {
+        return fail(format!(
+            "mcf: expert tensor requires rank 3, got {:?}",
+            info.shape
+        ));
+    }
+    let (experts, rows, packed_cols) = (
+        info.shape[0] as usize,
+        info.shape[1] as usize,
+        info.shape[2] as usize,
+    );
+    let shape = vec![
+        experts as u64,
+        rows as u64,
+        import.format.columns(packed_cols) as u64,
+    ];
+    let codes = import.packed.read_all()?;
+    let scales = import.scale.read_all()?;
+    let factors: Option<Vec<f32>> = match import.format {
+        ExpertFormat::NvFp4 => {
+            let amax = import
+                .amax
+                .ok_or_else(|| PackError("mcf: NVFP4 experts need amax".into()))
+                .and_then(read_f32_tensor)?;
+            let denominator = import
+                .denominator
+                .ok_or_else(|| {
+                    PackError("mcf: NVFP4 experts need an outer scale denominator".into())
+                })
+                .and_then(read_f32_tensor)?
+                .first()
+                .copied()
+                .ok_or_else(|| PackError("mcf: empty outer scale denominator".into()))?;
+            Some(amax.iter().map(|a| a / denominator).collect())
+        }
+        ExpertFormat::MxFp8 => None,
+    };
+    let payload = encode_native_experts(import.format, &shape, &codes, &scales, factors.as_deref())
+        .map_err(|e| PackError(e.to_string()))?;
+    let dtype = match import.format {
+        ExpertFormat::NvFp4 => mcf::NVFP4,
+        ExpertFormat::MxFp8 => mcf::MXFP8,
+    };
+    Ok((dtype, shape, payload))
 }
 
 fn read_f32_tensor(tensor: &mcf::SafetensorsTensorRef) -> Result<Vec<f32>, PackError> {
@@ -1307,6 +1436,7 @@ mod tests {
             cast: Cast::Keep,
             include_resources: true,
             dequant_experts: true,
+            extra_weights: Vec::new(),
             progress_every: 50,
             resources: Resources::default(),
             audio_tokenizer_dir: None,
@@ -1346,10 +1476,73 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Without `--dequant-experts`, an expert tensor is refused rather than
-    /// silently inflated.
+    fn write_st(path: &std::path::Path, tensors: &[(&str, &str, Vec<u64>, Vec<u8>)]) {
+        let mut entries = Vec::new();
+        let mut data = Vec::new();
+        for (name, dtype, shape, bytes) in tensors {
+            let start = data.len() as u64;
+            data.extend_from_slice(bytes);
+            entries.push(format!(
+                "{:?}:{{\"dtype\":{dtype:?},\"shape\":{shape:?},\"data_offsets\":[{start},{}]}}",
+                name,
+                data.len() as u64
+            ));
+        }
+        let header = format!("{{{}}}", entries.join(","));
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.extend_from_slice(&data);
+        std::fs::write(path, file).unwrap();
+    }
+
+    /// An extra weights file joins the container under its prefix, so MTP or a
+    /// vision tower need no section (ADR-013).
     #[test]
-    fn expert_tensors_are_refused_without_the_flag() {
+    fn extra_weights_join_under_a_prefix() {
+        let dir = std::env::temp_dir().join(format!("mantle-pack-extra-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_st(
+            &dir.join("model.safetensors"),
+            &[("w", "BF16", vec![2], vec![0, 63, 0, 64])],
+        );
+        write_st(
+            &dir.join("extra.safetensors"),
+            &[("x", "BF16", vec![2], vec![0, 63, 0, 63])],
+        );
+        let output = dir.join("out.mcf");
+        let options = PackOptions {
+            input_dir: dir.clone(),
+            model_path: dir.join("model.safetensors"),
+            output: output.clone(),
+            dedup: false,
+            align: 64,
+            cast: Cast::Keep,
+            include_resources: true,
+            dequant_experts: false,
+            extra_weights: vec![("mtp".into(), dir.join("extra.safetensors"))],
+            progress_every: 50,
+            resources: Resources::default(),
+            audio_tokenizer_dir: None,
+        };
+        pack(&options).expect("pack");
+        let mapped = mcf::File::map(&output).expect("map");
+        let section = mapped
+            .section(mcf::SectionType::TENSOR_INDEX)
+            .expect("index");
+        let bytes = mapped.read_section(section).expect("read");
+        let index = mcf::TensorIndex::parse(&bytes).expect("parse");
+        let id = index.find("mtp.x").expect("prefixed tensor");
+        assert_eq!(index.entry(id).expect("entry").dtype, mcf::DType::BF16);
+        assert_eq!(index.shape(id).expect("shape"), vec![2]);
+        assert!(index.find("x").is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Experts pack in their published formats by default: NVFP4 here, with
+    /// the header marked v1.3 and the companions folded away.
+    #[test]
+    fn expert_tensors_pack_natively_by_default() {
         let dir =
             std::env::temp_dir().join(format!("mantle-pack-experts-off-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1395,21 +1588,51 @@ mod tests {
         file.extend_from_slice(header.as_bytes());
         file.extend_from_slice(&data);
         std::fs::write(dir.join("model.safetensors"), &file).unwrap();
+        let output = dir.join("out.mcf");
         let options = PackOptions {
             input_dir: dir.clone(),
             model_path: dir.clone(),
-            output: dir.join("out.mcf"),
+            output: output.clone(),
             dedup: false,
             align: 64,
             cast: Cast::Keep,
             include_resources: true,
             dequant_experts: false,
+            extra_weights: Vec::new(),
             progress_every: 50,
             resources: Resources::default(),
             audio_tokenizer_dir: None,
         };
-        let error = pack(&options).expect_err("must refuse");
-        assert!(error.to_string().contains("--dequant-experts"), "{error}");
+        pack(&options).expect("pack");
+
+        let file = std::fs::read(&output).unwrap();
+        let header = mcf::Header::decode(&file[..mcf::HEADER_SIZE]).expect("header");
+        assert_eq!(header.minor, 3, "a native expert file is v1.3");
+
+        let mapped = mcf::File::map(&output).expect("map");
+        let section = mapped
+            .section(mcf::SectionType::TENSOR_INDEX)
+            .expect("index section");
+        let bytes = mapped.read_section(section).expect("read");
+        let index = mcf::TensorIndex::parse(&bytes).expect("parse index");
+        let id = index.find(base).expect("expert tensor present");
+        let entry = index.entry(id).expect("entry");
+        assert_eq!(entry.dtype, mcf::NVFP4);
+        assert_eq!(index.shape(id).expect("shape"), vec![1, 1, 16]);
+        assert!(index.find(&format!("{base}_scale")).is_none());
+
+        let mut payload = vec![0u8; entry.data_size as usize];
+        {
+            use std::os::unix::fs::FileExt;
+            let handle = std::fs::File::open(&output).unwrap();
+            handle.read_exact_at(&mut payload, entry.data_off).unwrap();
+        }
+        let layout =
+            mcf::native_experts_layout(mcf::ExpertFormat::NvFp4, &[1, 1, 16], payload.len())
+                .expect("layout");
+        let mut out = vec![0u8; 16 * 2];
+        mcf::decode_native_experts_to_bf16(&payload, &layout, &mut out).expect("decode");
+        assert!(out.iter().all(|b| *b == 0), "zero codes decode to zero");
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -1065,6 +1065,8 @@ fn section_type_name(t: SectionType) -> String {
 
 pub(crate) fn dtype_name(dt: u16) -> String {
     let name = match DType(dt) {
+        DType::NVFP4 => "nvfp4",
+        DType::MXFP8 => "mxfp8",
         DType::F32 => "f32",
         DType::F16 => "f16",
         DType::BF16 => "bf16",

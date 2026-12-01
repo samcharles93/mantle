@@ -45,6 +45,7 @@ mod gq;
 mod header;
 mod le;
 mod modelinfo;
+mod native_experts;
 mod parallel;
 mod quant_encode;
 mod quant_payload;
@@ -81,6 +82,10 @@ pub use header::{
 pub use modelinfo::{
     Arch, ExtrasValue, KV_FLOAT32, KV_STRING, KV_UINT32, MODEL_INFO_VERSION_V1, ModelInfo,
     RopeType, encode_model_info,
+};
+pub use native_experts::{
+    MXFP8, NVFP4, NativeExpertLayout, decode_to_bf16 as decode_native_experts_to_bf16,
+    encode as encode_native_experts, layout_for as native_experts_layout,
 };
 pub use quant_encode::{
     encode_k_tensor, encode_q_tensor, k_dtype_for_bits, q_dtype_for_bits, quant_code_range,

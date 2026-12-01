@@ -308,5 +308,6 @@ GiB against 19.5 GB does not justify touching it).
 
 Consequences: `mantle pack` gains extra weight inputs by prefix
 (`--extra-weights mtp=mtp.safetensors`) and copies component config already
-inside `config.json`. The Inkling source container is about 20.1 GB. At cutover
-the spec moves from `pkg/mcf/model-container-file.md` to the repository root.
+inside `config.json`. The Inkling source container is the checkpoint's own
+bytes plus the drafter and the resource sections. The spec moved from
+`pkg/mcf/model-container-file.md` to the repository root on 2026-12-01.

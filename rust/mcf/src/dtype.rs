@@ -44,6 +44,11 @@ impl DType {
     pub const UQ7: Self = Self(0x0045);
     pub const UQ8: Self = Self(0x0046);
 
+    /// Native NVFP4 expert payload (v1.3); compound regions.
+    pub const NVFP4: Self = Self(0x0080);
+    /// Native MXFP8 expert payload (v1.3); compound regions.
+    pub const MXFP8: Self = Self(0x0081);
+
     pub fn is_uq(self) -> bool {
         crate::uq::is_uq_dtype(self)
     }
@@ -70,6 +75,8 @@ impl DType {
                 | Self::UQ6
                 | Self::UQ7
                 | Self::UQ8
+                | Self::NVFP4
+                | Self::MXFP8
         ) || self.is_gq()
     }
 }
@@ -108,6 +115,8 @@ impl fmt::Display for DType {
             Self::UQ6 => f.write_str("uq6"),
             Self::UQ7 => f.write_str("uq7"),
             Self::UQ8 => f.write_str("uq8"),
+            Self::NVFP4 => f.write_str("nvfp4"),
+            Self::MXFP8 => f.write_str("mxfp8"),
             other => write!(f, "dtype(0x{:04X})", other.0),
         }
     }

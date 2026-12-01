@@ -57,6 +57,8 @@ pub struct Writer<W: WriteTarget> {
     open: bool,
     closed: bool,
     flags: u64,
+    /// Header minor version; raised only for features the file actually uses.
+    minor: u16,
 }
 
 impl<W: WriteTarget> Writer<W> {
@@ -72,6 +74,7 @@ impl<W: WriteTarget> Writer<W> {
             open: false,
             closed: false,
             flags: 0,
+            minor: CURRENT_MINOR,
         };
         writer.write_zeros(HEADER_SIZE as u64)?;
         writer.align_to(SECTION_ALIGN)?;
@@ -101,6 +104,17 @@ impl<W: WriteTarget> Writer<W> {
         let written = io::copy(reader, &mut self.target)?;
         self.record(ty, version, offset, written);
         Ok(written)
+    }
+
+    /// Raises the header minor version, never lowering it. Callers set this
+    /// only when the file uses a feature introduced in that version, so files
+    /// that do not stay byte-identical to older writers.
+    pub fn require_minor(&mut self, minor: u16) -> Result<()> {
+        if self.closed {
+            return Err(McfError::InvalidInput("mcf: writer already finalised"));
+        }
+        self.minor = self.minor.max(minor);
+        Ok(())
     }
 
     /// ORs flags into the file header.
@@ -156,7 +170,7 @@ impl<W: WriteTarget> Writer<W> {
         let header = Header {
             magic: MAGIC,
             major: CURRENT_MAJOR,
-            minor: CURRENT_MINOR,
+            minor: self.minor,
             header_size: HEADER_SIZE as u32,
             section_count,
             section_dir_offset,
