@@ -64,15 +64,15 @@ shells out to `curl` instead of linking TLS (ADR-014); CUDA parity is behaviour
 parity, not device coverage (ADR-015); MoE is **deferred past the cutover**, so M1
 and M2 are not closeout blockers.
 
-Status 2026-12-02: the workspace default tier is 608 passed / 0 failed at
-`deb2570`. The strict Go-parity tier is green at `deb2570` with no count recorded,
-because that log holds two appended runs and 183 across 31 binaries is their sum;
-the last clean single run is 174 passed / 0 failed across 26 binaries at `8f58ce0`,
-which `deb2570` differs from by docs and a one-line test fix. On
-`cuda_paths_next_steps`, U1 (`b8e21fb`) and U3 (`b4e06ba`) are done and verified
-on the local RTX 3050 (`66/66` default CUDA, `82/82` strict `full-parity` CUDA,
-`57/57` `mantle-app`, `58/58` `mantle-app --features cuda`), leaving U2 and U4 on
-the CUDA list alongside V4, A3, C3 and X1.
+Status 2026-12-02: the workspace default tier is 635 passed / 0 failed / 5 ignored
+at the consolidated head, and the strict Go-parity tier is 200 passed / 0 failed /
+7 ignored over the same engine and app code. The head moved after that run only by
+a CUDA-gated test line and a plan note, neither compiled by the tier. Earlier
+counts were 608 passed at `deb2570` and 174 passed at `8f58ce0`. On the merged
+CUDA work, U1 (`b8e21fb`) and U3 (`b4e06ba`) are done; the merged head passes
+`82/82` strict `full-parity` CUDA and `61/61` `mantle-app --features cuda`, and
+the branch also recorded `66/66` default CUDA. U2 and U4 remain on the CUDA list
+alongside V4, A3, C3 and X1.
 
 Ordering: C1 and A1 and V1-V2 first because they need no checkpoint and no GPU;
 then V3-V4 and A2-A3 (one checkpoint each); C2 and C3; then U1-U3; M1-M2 last
