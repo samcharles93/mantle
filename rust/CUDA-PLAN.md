@@ -103,9 +103,10 @@ all go through the safe wrappers; `device.rs` has no `unsafe`.
   residuals, the prompt logits and 16/16 greedy tokens; decode is 99-105 tok/s
   against Go's 103 on the same 8-token prompt.
 - Device prefill (milestone 4) done: bit-identical to Go CUDA, see milestone 4.
-- Not started: graph capture, streaming fallback for models that do not fit, and
-  every other architecture. Prefill covers only what decode does (no Gemma, MoE,
-  DeltaNet, Mamba, shared KV, q8 KV cache).
+- Open: Gemma 3/4 on device, CUDA graph capture, and streaming fallback for models
+  that do not fit (MoE, DeltaNet, Mamba, and Inkling fall back to CPU per
+  ADR-015). Prefill covers what decode does (dense and LFM3 with F16 or Q8 KV;
+  no Gemma or shared KV yet).
 - Tiled prefill attention is kernel-complete: six fixtures bit-exact against Go
   CUDA (f16 cache, shared-KV consumers, sliding window, GQA 4:1), benched in
   `benches/kernels.rs` beside the per-row batch kernel. What a caller would have got
@@ -135,3 +136,18 @@ all go through the safe wrappers; `device.rs` has no `unsafe`.
   0 ignored, 0 skipped, 0 deferred, including 6 unit tests covering
   `rust/oracle/inkling/tiny-model/tiny.mcf` refusal) and 64/64 default CUDA
   tests pass; `cargo test -p mantle-app --features cuda` passes 55/55.
+- Device Q8 KV cache and graceful `--backend cuda` CPU fallback (`b8e21fb` /
+  `b4e06ba`, 2026-12-02): `DeviceKvType::Q8` (default `F16`) is supported in
+  device decode (`store_kv_pairs_q8_row_broadcast` + `attention_inner_mixed_cache`)
+  and non-wrapping/ring-wrapping prefill (`BatchRows` via
+  `attention_inner_mixed_cache_batch`, `PerRow` on ring wrap), wired to
+  `--cache-type q8` (`f32`/`f16` select `F16`), and verified against CPU Q8 in
+  `tests/q8_kv_device.rs` at 56.25% (9/16) of F16 KV bytes (`Qwen3-0.6B.k4`:
+  10/16 greedy, `9.000e-2` rel <= `0.15`, 3.41x below F16-vs-CPU-Q8;
+  `LFM3-1.7B.k4`: 16/16 greedy, `2.336e-2` rel <= `0.05`, ring-wrap split vs
+  whole `0.000e0`). Under `--backend cuda`, `DeviceError::Unsupported` prints
+  `backend cuda: using CPU (<reason>)` on stderr and falls back to CPU per
+  ADR-015 while keeping build, device, VRAM, and load failures fatal. Verified on
+  the local RTX 3050: `66/66` default CUDA tests, `82/82` strict `full-parity`
+  CUDA tests (0 failed, 0 ignored, 0 skipped, 0 deferred), `57/57` default
+  `mantle-app`, and `58/58` `mantle-app --features cuda`.

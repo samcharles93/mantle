@@ -53,9 +53,9 @@ payload, no decoder).
 | V4 | Vision placeholder expansion and splice, `run --image`/`--video` | `lfm3vl_reference.json` cases; greedy equal to Go | same checkpoint |
 | M1 (deferred) | `afmoe` MoE wiring: delete the refusal at `loader.rs:1046`, make `load_moe_layer` live | synthetic tiny afmoe container, greedy equal to Go | open decision: build the container |
 | M2 (deferred) | `gemma4` MoE block (softmax router, stacked 3-D experts, two extra norms, dense+MoE) | synthetic tiny gemma4-MoE container, greedy equal to Go | open decision: same |
-| U1 | Device q8 KV cache (`--cache-type q8` currently lies: device is f16) | device logits equal CPU q8 within the ADR-010 bound | needs a GPU host (`carina`) |
+| ~~U1~~ done `b8e21fb` | Device q8 KV cache (`DeviceKvType::Q8` decode + prefill, wired to `--cache-type q8` in `b4e06ba`) | `q8_kv_device.rs` within ADR-010 bounds: Qwen3-0.6B.k4 rel `9.000e-2` <= `0.15` (10/16 greedy, 3.41x below F16-vs-CPU-Q8), LFM3-1.7B.k4 rel `2.336e-2` <= `0.05` (16/16 greedy), 56.25% of F16 KV bytes | RTX 3050 (`82/82` strict `full-parity` CUDA) |
 | U2 | Gemma 3/4 on the device (currently refused) | device logits equal CPU per layer | `carina` |
-| U3 | Graceful device refusal for MoE, DeltaNet, Mamba, vision | `--backend cuda` prints why and runs CPU, instead of erroring | CPU-only |
+| ~~U3~~ done `b4e06ba` | Graceful device refusal for unsupported architectures (MoE, DeltaNet, Mamba, Inkling, etc.; ADR-015) | `--backend cuda` prints `backend cuda: using CPU (<reason>)` on stderr and falls back to CPU on `DeviceError::Unsupported` while keeping hard failures fatal; `58/58` `mantle-app --features cuda` | RTX 3050 + CPU (`57/57` default, `58/58` cuda) |
 | U4 | CUDA graph capture | wall-clock only, no output change | `carina` |
 | X1 | Move `rust/*` to the root, delete Go, rewrite CI and docs | `cargo test`, clippy, fmt green at the root; CI green | gate 1-7 below |
 
@@ -64,12 +64,15 @@ shells out to `curl` instead of linking TLS (ADR-014); CUDA parity is behaviour
 parity, not device coverage (ADR-015); MoE is **deferred past the cutover**, so M1
 and M2 are not closeout blockers.
 
-Status 2026-12-01: the workspace default tier is 608 passed / 0 failed at
+Status 2026-12-02: the workspace default tier is 608 passed / 0 failed at
 `deb2570`. The strict Go-parity tier is green at `deb2570` with no count recorded,
 because that log holds two appended runs and 183 across 31 binaries is their sum;
 the last clean single run is 174 passed / 0 failed across 26 binaries at `8f58ce0`,
-which `deb2570` differs from by docs and a one-line test fix. V4, A3, C3, U1-U3
-and X1 remain.
+which `deb2570` differs from by docs and a one-line test fix. On
+`cuda_paths_next_steps`, U1 (`b8e21fb`) and U3 (`b4e06ba`) are done and verified
+on the local RTX 3050 (`66/66` default CUDA, `82/82` strict `full-parity` CUDA,
+`57/57` `mantle-app`, `58/58` `mantle-app --features cuda`), leaving U2 and U4 on
+the CUDA list alongside V4, A3, C3 and X1.
 
 Ordering: C1 and A1 and V1-V2 first because they need no checkpoint and no GPU;
 then V3-V4 and A2-A3 (one checkpoint each); C2 and C3; then U1-U3; M1-M2 last
@@ -159,9 +162,13 @@ is in the constant's doc comment, and greedy agreement is printed for informatio
 - `mantle pack --quant-embed` accepts only `none`: Go's int8/int4 embedding
   output drops the scale, so nothing can read it. A relative
   `--model-safetensors` is joined to `--input` once (Go joins it twice).
-- The CUDA backend keeps an f16 KV cache whatever `--cache-type` says, and runs
-  only when the whole model fits on the device; `auto` falls back to the CPU and
-  prints why. DSpark drafting is CPU-only.
+- The CUDA backend supports `f16` KV cache (used for `--cache-type f16` and the
+  default `f32`) and native `q8` KV cache (`--cache-type q8`), runs full-VRAM
+  only (the whole model must fit on the device), and falls back cleanly to CPU
+  with a one-line stderr explanation for unsupported architectures under both
+  `auto` and `cuda` (ADR-015); hard build, device, VRAM, or container failures
+  still error under `cuda` and fall back under `auto`. DSpark drafting is
+  CPU-only.
 - The tokeniser follows HF where the Go reference approximated it. Go's
   `regexp` lacks lookahead, so patterns with `(?!\S)` were replaced by a
   llama.cpp-compatible pattern; leading and repeated whitespace, punctuation
