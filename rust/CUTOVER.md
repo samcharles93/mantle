@@ -6,8 +6,10 @@ completion criteria.
 
 ## Supported today
 
-- **Architectures:** llama, qwen2/qwen3, lfm2, lfm3 (text). Verified text-identical
-  to the Go binary on twelve model files covering bf16, q8 and k4.
+- **Architectures (text):** llama, qwen2/qwen3, qwen3.5 (DeltaNet), gemma 3, gemma 4,
+  granite, falcon-h1 (Mamba hybrid), lfm2, lfm3, afmoe. Verified text-identical to the
+  Go binary on 23 model files covering bf16, q8 and k4. Qwen3.5, Granite and Falcon-H1
+  run; the `HANDOFF.md` line saying they do not is stale.
 - **Engine:** dense and hybrid forward, batched prefill, KV cache f32/f16/q8 with
   ring and sliding windows, per-token and batched paths.
 - **Decoding:** sampler (greedy, top-k, top-p, min-p, repetition penalty), reasoning
@@ -24,21 +26,55 @@ completion criteria.
   prefill for dense and LFM3 models, reachable from `mantle run --backend
   auto|cpu|cuda` in a binary built with `--features cuda` (`just build-cuda`).
 
-## Remaining
+## Closeout: parity minus `serve`
 
-| Item | Gate |
-| --- | --- |
-| Gemma 3 / Gemma 4 loader and forward | per-layer hidden taps and logits bit-exact, 16-token greedy, loader refs |
-| MoE beyond the Granite path (AFMoE) | same gate; the MoE block exists but is unexercised |
-| CUDA remaining kernels | every fixture bit-exact against Go CUDA |
-| CUDA host layer: weight upload, decode graph, prefill, KV | done for dense and LFM3 decode and batched prefill; graph capture and streaming residency open |
-| CUDA partial offload (`--gpu-layers`) and `--cuda-weight-mode` | not planned: the Go PCIe/CPU-layer offload was too slow to be worth porting; the device path keeps full-VRAM residency |
-| ~~CUDA q8 decode at llama.cpp parity~~ | done 2026-11-29: 77.4 tok/s vs 75.3, logit delta 4.3% within the ADR-010 bound |
-| LFM3-VL / Omni, Qwen3.5 vision tower, Gemma vision/audio | multimodal fixtures match Go |
-| ~~DSpark speculative decoding~~ | done 2026-11-29: fixtures bit-exact, CLI text-identical on both drafts |
-| `trace`, `pull`, `config` | see the notes below; `trace` needs forward-pass capture, `config` needs run's flag precedence, `pull` needs an HTTP client or the `hf` CLI |
-| ~~Batched prefill on CUDA~~ | done 2026-11-29: Qwen3 bf16/k4 and LFM3 q8/k4 prompt logits bit-identical to Go CUDA, 16/16 greedy; warm tok/s 0.99x to 1.12x of Go |
-| ~~Fix the two CUDA reference kernel bugs~~ | done 2026-11-29: 60 CPU-reference cases, 372 valid-shape fixtures unchanged |
+Scope for the last stretch: the Rust binary does everything the Go binary does,
+except `serve`. `internal/api` and `internal/webui` stay out of scope (ADR-002).
+
+Research on 2026-12-01 found four items that are **not** parity gaps, because the
+Go tree cannot do them either. They are new capability, not porting, and are out
+of scope here: Qwen3.5-VL and Gemma vision/audio towers (no vision path exists in
+Go outside `vision_lfm3vl.go`), `qwen3_moe`/`mixtral`/`granitemoe` (refused by
+`internal/model/arch.go:785`; Go's MoE surface is exactly `afmoe` plus `gemma4`),
+and Omni speech output (Go has constants, an FSQ quantiser and a stored codec
+payload, no decoder).
+
+| # | Unit | Gate | Proof exists locally |
+| --- | --- | --- | --- |
+| C1 | `config` subcommand (`init`/`show`/`path`) plus `run` flag precedence | YAML byte-identical to Go, and `run --show-config` diff | Go binary at `/work/apps/mantle-go/bin/mantle` |
+| C2 | `trace` subcommand: forward hooks (attention out, FFN out), `--chat-template`, Go-style trace JSON | trace JSON identical to a fresh Go trace on Qwen3-0.6B, HTML escaping included | needs one Go trace run (cheap, Qwen3-0.6B only) |
+| C3 | `pull` subcommand (network, then `pack`) | recorded HF API JSON to file list, packed `.mcf` hash equal to a Go `pull` of the same repo | open decision: HTTP transport |
+| A1 | `mantle-audio` crate: WAV, FFT, STFT, mel, constants | byte/float equal to `internal/audio` fixtures (`logmel_fixtures.json`, `mel_filters_*.json`) | yes, committed in the Go tree |
+| A2 | Omni audio tower plus projector (`engine`) | `lfm3omni_{mel,feats}.f32` and `lfm3omni_reference.json` | `LFM3-Omni-2B.mcf` |
+| A3 | Audio placeholder expansion, embed splice, `run --audio` | prompt tokens exact, greedy equal to Go | same checkpoint plus `lfm3omni_test.wav` |
+| V1 | `ProcessorConfig`, vision config build (`model`) | unit tests on the two JSON blobs | yes |
+| V2 | Image decode, `smart_resize`, bicubic AA, patchify, video frames (`ops`) | `lfm3vl_resized_*.u8`, `lfm3vl_image_*_pixels.f32`, `lfm3vl_video_pixels.f32` | yes, no model needed |
+| V3 | LFM3-VL vision tower plus projector (`engine`) | `lfm3vl_image_*_feats.f32` | `LFM3-VL-2B.mcf` |
+| V4 | Vision placeholder expansion and splice, `run --image`/`--video` | `lfm3vl_reference.json` cases; greedy equal to Go | same checkpoint |
+| M1 | `afmoe` MoE wiring: delete the refusal at `loader.rs:1046`, make `load_moe_layer` live | synthetic tiny afmoe container, greedy equal to Go | open decision: build the container |
+| M2 | `gemma4` MoE block (softmax router, stacked 3-D experts, two extra norms, dense+MoE) | synthetic tiny gemma4-MoE container, greedy equal to Go | open decision: same |
+| U1 | Device q8 KV cache (`--cache-type q8` currently lies: device is f16) | device logits equal CPU q8 within the ADR-010 bound | needs a GPU host (`carina`) |
+| U2 | Gemma 3/4 on the device (currently refused) | device logits equal CPU per layer | `carina` |
+| U3 | Graceful device refusal for MoE, DeltaNet, Mamba, vision | `--backend cuda` prints why and runs CPU, instead of erroring | CPU-only |
+| U4 | CUDA graph capture | wall-clock only, no output change | `carina` |
+| X1 | Move `rust/*` to the root, delete Go, rewrite CI and docs | `cargo test`, clippy, fmt green at the root; CI green | gate 1-7 below |
+
+Ordering: C1 and A1 and V1-V2 first because they need no checkpoint and no GPU;
+then V3-V4 and A2-A3 (one checkpoint each); C2 and C3; then U1-U3; M1-M2 last
+because their gate has to be manufactured; X1 when the list is empty.
+
+### Why the CUDA list is short
+
+Go CUDA is not a device forward. It loads the SIMD runtime and swaps in a device
+`core.Ops`, so every architecture "runs" on CUDA with per-op host fallback that
+is only visible in `MANTLE_CUDA_TRACE` counters (`cuda.go:61,81`; `ops.go:397`).
+Rust reimplemented the forward, so it has to earn each architecture. Matching Go
+on MoE, DeltaNet and Mamba would mean writing device paths Go does not really
+have, to reach a speed Go does not reach. U3 is the honest substitute.
+
+Dropped deliberately: `--gpu-layers` managed/prefetch offload (already a
+non-goal), `--use-graph`, the quant-prefill A/B switches, `--cuda-weight-mode
+dequant`, `--tile-*`, the unified-memory fallback.
 
 ## Verification gates for the cutover itself
 
