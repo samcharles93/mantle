@@ -188,7 +188,16 @@ Recorded from the first review pass so the next stage does not relitigate them:
   (1e-5). Its contraction is only `d_rel` terms, so it matches the capture to
   6e-9, but the raw-input signal at the bias output is small: 2.4e-5 on
   layer 0. At 1e-5 the wrong-input check would pass with only 2.4x margin;
-  at 1e-7 it keeps about 240x.
+  at 1e-7 it keeps about 240x. That bound is tied to reading the captured
+  states: it is the first gate whose tolerance will move when the forward
+  computes its own input, so re-derive it at the layer diff instead of
+  carrying the literal.
+- `common::mechanism_values` selects by name, and `mechanism_query` by name
+  plus query, then asserts a unique match. That holds in a pass-1 capture; in
+  passes 2 and 3 the loop layers execute twice per pass and emit the same
+  mechanism name twice. An A2 gate must select by occurrence as well. The
+  uniqueness assert makes the ambiguity fail loudly today, so do not relax it
+  to `first()`.
 - `passes = 1` being the plain model is an assumption, not a verified fact: the
   one-pass fixture runs the loop layer classes with the message path disabled.
   It is still the right first gate, but do not state equality as measured.
