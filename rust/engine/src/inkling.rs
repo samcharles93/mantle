@@ -247,6 +247,123 @@ impl InklingConfig {
         names
     }
 
+    /// Bias width of a layer's relative-state projection: `sliding_window_size`
+    /// on sliding layers, `rel_extent` on full ones.
+    pub fn rel_logits_width(&self, layer: usize) -> usize {
+        if self.is_full(layer) {
+            self.rel_extent
+        } else {
+            self.sliding_window_size
+        }
+    }
+
+    fn kv_heads(&self) -> usize {
+        self.num_key_value_heads
+    }
+
+    /// The shape a checkpoint tensor must have.
+    ///
+    /// Expert tensors are dtype-aware: the published NVFP4 stores them packed
+    /// (`U8` with the last dimension halved), MXFP8 stores full-width
+    /// `F8_E4M3`, and the dense tiny checkpoint stores `F32` at full width. In
+    /// a packed MCF container the native dtypes carry the logical (unpacked)
+    /// width instead.
+    pub fn expected_shape(&self, name: &str, dtype: &str) -> Result<Vec<u64>, String> {
+        let h = self.hidden_size as u64;
+        let q_dim = self.q_dim() as u64;
+        let kv_dim = self.kv_dim() as u64;
+        let heads = self.num_attention_heads as u64;
+        let head_dim = self.head_dim as u64;
+        let experts = self.n_routed_experts as u64;
+        let moe = self.moe_intermediate_size as u64;
+        let conv = self.conv_kernel_size as u64;
+        let d_rel = self.d_rel as u64;
+        let gate_rank = self.loop_gate_rank as u64;
+        let vocab = self.vocab_size as u64;
+        let packed = dtype.eq_ignore_ascii_case("U8");
+
+        match name {
+            "model.llm.embed.weight" | "model.llm.unembed.weight" => return Ok(vec![vocab, h]),
+            "model.llm.embed_norm.weight" | "model.llm.norm.weight" => return Ok(vec![h]),
+            "model.llm.attn_res.output_query" => return Ok(vec![h]),
+            "model.llm.middle_cycle_cross_pass_queries"
+            | "model.llm.middle_cycle_cross_pass_kv_queries" => {
+                return Ok(vec![2 * self.loop_layers() as u64, h]);
+            }
+            _ => {}
+        }
+        if let Some(rest) = name.strip_prefix("model.llm.attn_res.mlp_queries.") {
+            rest.parse::<usize>()
+                .map_err(|_| format!("inkling: bad query index {rest}"))?;
+            return Ok(vec![h]);
+        }
+        if let Some(rest) = name.strip_prefix("model.llm.attn_res.attn_queries.") {
+            let index: usize = rest
+                .parse()
+                .map_err(|_| format!("inkling: bad query index {rest}"))?;
+            // Query `index` feeds layer `index + 1`.
+            return Ok(if self.is_full(index + 1) {
+                vec![3, h]
+            } else {
+                vec![h]
+            });
+        }
+        let layer = name
+            .strip_prefix("model.llm.layers.")
+            .and_then(|rest| rest.split_once('.'))
+            .and_then(|(index, _)| index.parse::<usize>().ok())
+            .ok_or_else(|| format!("inkling: unknown tensor {name}"))?;
+        let full = self.is_full(layer);
+        let suffix = name
+            .split_once(&format!(".layers.{layer}."))
+            .map(|(_, rest)| rest)
+            .unwrap_or("");
+        let dims =
+            match suffix {
+                "mlp_norm.weight" => vec![h],
+                "attn_norm.weight" if !full => vec![h],
+                "q_input_norm.weight" | "k_input_norm.weight" | "v_input_norm.weight" if full => {
+                    vec![h]
+                }
+                "mlp_sconv.weight" | "attn_sconv.weight" => vec![h, 1, conv],
+                "mlp.gate.weight" => vec![experts, h],
+                "mlp.gate.bias" => vec![experts],
+                "mlp.experts.w13_weight" => {
+                    vec![experts, 2 * moe, if packed { h / 2 } else { h }]
+                }
+                "mlp.experts.w2_weight" => {
+                    vec![experts, h, if packed { moe / 2 } else { moe }]
+                }
+                "attn.wq_du.weight" | "attn.gate_attn.weight" => vec![q_dim, h],
+                "attn.wk_dv.weight" | "attn.wv_dv.weight" => vec![kv_dim, h],
+                "attn.wo_ud.weight" => vec![h, q_dim],
+                "attn.wr_du.weight" => vec![heads * d_rel, h],
+                "attn.rel_logits_proj.proj" => vec![d_rel, self.rel_logits_width(layer) as u64],
+                "attn.attn_sink_proj.weight" => vec![heads, h],
+                "attn.q_l2_clip.scale" => vec![heads, head_dim],
+                "attn.rel_l2_clip.scale" => vec![heads, d_rel],
+                "attn.k_sconv.weight" | "attn.v_sconv.weight" if !full => vec![kv_dim, 1, conv],
+                "attn.k_sconv.static_w" | "attn.v_sconv.static_w" if full => vec![conv, kv_dim],
+                "attn.k_sconv.weight_proj" | "attn.v_sconv.weight_proj" if full => {
+                    vec![self.kv_heads() as u64 * d_rel, h]
+                }
+                rest if rest.starts_with("controllers.") && self.is_loop_layer(layer) => {
+                    let gate = rest.strip_prefix("controllers.").unwrap_or("");
+                    match gate {
+                        "attn.down_weight" | "k.down_weight" | "v.down_weight"
+                        | "mlp.down_weight" => vec![gate_rank, 2 * h],
+                        "attn.forget_weight" | "k.forget_weight" | "v.forget_weight"
+                        | "mlp.forget_weight" => vec![h, gate_rank],
+                        "attn.gain_weight" | "k.gain_weight" | "v.gain_weight"
+                        | "mlp.gain_weight" => vec![h, gate_rank],
+                        _ => return Err(format!("inkling: unknown tensor {name}")),
+                    }
+                }
+                _ => return Err(format!("inkling: unknown tensor {name}")),
+            };
+        Ok(dims)
+    }
+
     /// Names in `available` that the inventory does not expect, and expected
     /// names the checkpoint does not carry.
     pub fn inventory_diff(&self, available: &BTreeMap<String, ()>) -> (Vec<String>, Vec<String>) {

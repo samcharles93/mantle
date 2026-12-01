@@ -48,6 +48,19 @@ fn tiny_checkpoint_matches_the_inventory_exactly() {
         "inventory differs:\n  missing: {missing:#?}\n  extra: {extra:#?}"
     );
     assert_eq!(available.len(), 350, "the reference checkpoint's tensors");
+    let names: Vec<&String> = available.keys().collect();
+    check_shapes(&model, &config, &names);
+}
+
+fn check_shapes(model: &mcf::SafetensorsModel, config: &InklingConfig, names: &[&String]) {
+    for name in names {
+        let tensor = model.tensor(name).unwrap_or_else(|| panic!("{name}"));
+        let want = config
+            .expected_shape(name, &tensor.info.dtype)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let got: Vec<u64> = tensor.info.shape.iter().map(|&dim| dim as u64).collect();
+        assert_eq!(got, want, "{name} shape (dtype {})", tensor.info.dtype);
+    }
 }
 
 fn published_checkpoint() -> PathBuf {
@@ -104,4 +117,6 @@ fn published_checkpoint_matches_the_inventory_exactly() {
         "published inventory differs:\n  missing: {missing:#?}\n  extra: {extra:#?}"
     );
     assert_eq!(available.len(), 694, "the published decoder tensors");
+    let names: Vec<&String> = available.keys().collect();
+    check_shapes(&model, &config, &names);
 }
