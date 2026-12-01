@@ -6,10 +6,60 @@
 //! and `Inkling2DynamicShortConvolution` (`modeling_inkling2.py:340-455`); the
 //! arithmetic is generic to any depthwise causal convolution.
 
-/// Shared causal window for both forms.
+/// One position of a depthwise causal convolution with residual and scale.
 ///
-/// `tap(t, channel, lag)` weights the token `lag` steps back. The result is
-/// `(conv + x) / scale`.
+/// `x` and `dst` are one token's `channels`; `state` is `(kernel - 1) *
+/// channels`, oldest first, so `state[(kernel - 1 - lag) * channels + channel]`
+/// is the sample `lag` steps back. `tap(channel, lag)` is the weight for lag 0
+/// (the current token) through `kernel - 1`. The result is `(conv + x) / scale`.
+fn short_conv_step(
+    dst: &mut [f32],
+    x: &[f32],
+    state: &mut [f32],
+    channels: usize,
+    kernel: usize,
+    scale: f32,
+    tap: impl Fn(usize, usize) -> f32,
+) -> Result<(), String> {
+    let history = (kernel - 1)
+        .checked_mul(channels)
+        .ok_or_else(|| "ops: short conv state size overflows".to_string())?;
+    if channels == 0
+        || kernel == 0
+        || x.len() < channels
+        || dst.len() < channels
+        || state.len() < history
+    {
+        return Err(format!(
+            "ops: short conv step shape mismatch: x {}, dst {}, state {}, \
+             channels {channels}, kernel {kernel}",
+            x.len(),
+            dst.len(),
+            state.len()
+        ));
+    }
+    for channel in 0..channels {
+        let mut sum = 0.0f32;
+        for lag in 0..kernel {
+            let sample = if lag == 0 {
+                x[channel]
+            } else {
+                state[(kernel - 1 - lag) * channels + channel]
+            };
+            sum += tap(channel, lag) * sample;
+        }
+        dst[channel] = (sum + x[channel]) / scale;
+    }
+    if kernel > 1 {
+        state.copy_within(channels..history, 0);
+        state[history - channels..history].copy_from_slice(&x[..channels]);
+    }
+    Ok(())
+}
+
+/// Shared causal window: one [`short_conv_step`] per position with the padded
+/// sequence start. `tap(t, channel, lag)` may depend on the position, which is
+/// what the dynamic form's per-token projection needs.
 fn short_conv_window(
     dst: &mut [f32],
     x: &[f32],
@@ -28,16 +78,21 @@ fn short_conv_window(
             dst.len()
         ));
     }
+    let history = (kernel - 1)
+        .checked_mul(channels)
+        .ok_or_else(|| "ops: short conv state size overflows".to_string())?;
+    let mut state = vec![0.0f32; history];
     for t in 0..seq {
-        let taps = kernel.min(t + 1);
-        for channel in 0..channels {
-            let mut sum = 0.0f32;
-            for lag in 0..taps {
-                sum += tap(t, channel, lag) * x[(t - lag) * channels + channel];
-            }
-            let residual = x[t * channels + channel];
-            dst[t * channels + channel] = (sum + residual) / scale;
-        }
+        let range = t * channels..(t + 1) * channels;
+        short_conv_step(
+            &mut dst[range.clone()],
+            &x[range],
+            &mut state,
+            channels,
+            kernel,
+            scale,
+            |channel, lag| tap(t, channel, lag),
+        )?;
     }
     Ok(())
 }
@@ -66,6 +121,31 @@ pub fn short_conv_static(
     }
     let scale = ((kernel + 1) as f32).sqrt();
     short_conv_window(dst, x, seq, channels, kernel, scale, |_, channel, lag| {
+        weight[channel * kernel + (kernel - 1 - lag)]
+    })
+}
+
+/// One position of the static form, with state carried between calls.
+///
+/// The state layout is `(kernel - 1) * channels`, oldest first. The stored
+/// weight keeps PyTorch's convolution orientation, as in [`short_conv_static`].
+pub fn short_conv_static_step(
+    dst: &mut [f32],
+    x: &[f32],
+    weight: &[f32],
+    state: &mut [f32],
+    channels: usize,
+    kernel: usize,
+) -> Result<(), String> {
+    if weight.len() != channels * kernel {
+        return Err(format!(
+            "ops: static short conv has {} weights for {channels} channels \
+             and kernel {kernel}",
+            weight.len()
+        ));
+    }
+    let scale = ((kernel + 1) as f32).sqrt();
+    short_conv_step(dst, x, state, channels, kernel, scale, |channel, lag| {
         weight[channel * kernel + (kernel - 1 - lag)]
     })
 }
@@ -120,6 +200,51 @@ pub fn short_conv_dynamic(
     short_conv_window(dst, x, seq, channels, kernel, scale, |t, channel, lag| {
         let head = channel / head_dim;
         static_weight[lag * channels + channel] + dynamic[(t * heads + head) * kernel + lag]
+    })
+}
+
+/// Geometry of one dynamic step: the per-token projection supplies `heads *
+/// kernel` taps for the current position.
+#[derive(Clone, Copy, Debug)]
+pub struct DynamicConvStepGeometry {
+    pub heads: usize,
+    pub head_dim: usize,
+    pub kernel: usize,
+}
+
+/// One position of the dynamic form, with state carried between calls.
+///
+/// `static_weight` is `[kernel, channels]` in backward-distance order, as in
+/// [`short_conv_dynamic`]. `dynamic` is the current position's `heads * kernel`
+/// projection row. The state layout is `(kernel - 1) * channels`, oldest first.
+pub fn short_conv_dynamic_step(
+    dst: &mut [f32],
+    x: &[f32],
+    static_weight: &[f32],
+    dynamic: &[f32],
+    state: &mut [f32],
+    geometry: DynamicConvStepGeometry,
+) -> Result<(), String> {
+    let DynamicConvStepGeometry {
+        heads,
+        head_dim,
+        kernel,
+    } = geometry;
+    let channels = heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| "ops: dynamic short conv channel count overflows".to_string())?;
+    if static_weight.len() != kernel * channels || dynamic.len() != heads * kernel {
+        return Err(format!(
+            "ops: dynamic short conv step shape mismatch: static {}, dynamic {} \
+             for {heads} heads and kernel {kernel}",
+            static_weight.len(),
+            dynamic.len()
+        ));
+    }
+    let scale = ((2 * kernel + 1) as f32).sqrt();
+    short_conv_step(dst, x, state, channels, kernel, scale, |channel, lag| {
+        let head = channel / head_dim;
+        static_weight[lag * channels + channel] + dynamic[head * kernel + lag]
     })
 }
 
@@ -278,6 +403,98 @@ mod tests {
         }
         assert!(short_conv_dynamic(&mut out, &x, &static_weight, &dynamic[..2], geometry).is_err());
         assert!(short_conv_static(&mut out, &x, &[1.0], 3, 1, 2).is_err());
+    }
+
+    #[test]
+    fn step_forms_match_the_sequence_forms() {
+        // Static: two channels, kernel 3, four positions.
+        let channels = 2usize;
+        let kernel = 3usize;
+        let seq = 4usize;
+        let x: Vec<f32> = (0..seq * channels)
+            .map(|index| index as f32 * 0.5 - 1.0)
+            .collect();
+        let weight: Vec<f32> = (0..channels * kernel)
+            .map(|index| 0.25 + index as f32 * 0.1)
+            .collect();
+        let mut sequence = vec![0.0f32; x.len()];
+        short_conv_static(&mut sequence, &x, &weight, seq, channels, kernel).expect("static");
+        let mut stepped = vec![0.0f32; x.len()];
+        let mut state = vec![0.0f32; (kernel - 1) * channels];
+        for t in 0..seq {
+            short_conv_static_step(
+                &mut stepped[t * channels..(t + 1) * channels],
+                &x[t * channels..(t + 1) * channels],
+                &weight,
+                &mut state,
+                channels,
+                kernel,
+            )
+            .expect("static step");
+        }
+        assert_eq!(sequence, stepped, "static step and sequence differ");
+
+        // Dynamic: two heads of width 2, kernel 2, three positions.
+        let heads = 2usize;
+        let head_dim = 2usize;
+        let channels = heads * head_dim;
+        let kernel = 2usize;
+        let seq = 3usize;
+        let x: Vec<f32> = (0..seq * channels)
+            .map(|index| index as f32 * 0.2 + 0.3)
+            .collect();
+        let static_weight: Vec<f32> = (0..kernel * channels)
+            .map(|index| 0.1 * index as f32)
+            .collect();
+        let dynamic: Vec<f32> = (0..seq * heads * kernel)
+            .map(|index| (index as f32).sin())
+            .collect();
+        let mut sequence = vec![0.0f32; x.len()];
+        short_conv_dynamic(
+            &mut sequence,
+            &x,
+            &static_weight,
+            &dynamic,
+            DynamicConvGeometry {
+                seq,
+                heads,
+                head_dim,
+                kernel,
+            },
+        )
+        .expect("dynamic");
+        let mut stepped = vec![0.0f32; x.len()];
+        let mut state = vec![0.0f32; (kernel - 1) * channels];
+        for t in 0..seq {
+            let row = &dynamic[t * heads * kernel..(t + 1) * heads * kernel];
+            short_conv_dynamic_step(
+                &mut stepped[t * channels..(t + 1) * channels],
+                &x[t * channels..(t + 1) * channels],
+                &static_weight,
+                row,
+                &mut state,
+                DynamicConvStepGeometry {
+                    heads,
+                    head_dim,
+                    kernel,
+                },
+            )
+            .expect("dynamic step");
+        }
+        assert_eq!(sequence, stepped, "dynamic step and sequence differ");
+    }
+
+    #[test]
+    fn conv_state_drops_the_oldest_sample() {
+        // Kernel 2, one channel: after one step the state holds that token.
+        let mut state = [0.0f32; 1];
+        let mut out = [0.0f32; 1];
+        short_conv_static_step(&mut out, &[2.0], &[1.0, 1.0], &mut state, 1, 2).expect("step one");
+        assert_eq!(state, [2.0]);
+        // The next step reads it as lag 1: (1.0 * 3.0 + 1.0 * 2.0 + 3.0) / sqrt(3).
+        short_conv_static_step(&mut out, &[3.0], &[1.0, 1.0], &mut state, 1, 2).expect("step two");
+        assert!((out[0] - 8.0 / 3.0f32.sqrt()).abs() < 1e-6, "{out:?}");
+        assert_eq!(state, [3.0]);
     }
 
     #[test]
