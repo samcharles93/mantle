@@ -198,7 +198,7 @@ def run(model, input_ids):
 def main() -> None:
     torch.manual_seed(SEED)
     torch.use_deterministic_algorithms(True)
-    base = tiny_config(PASSES[0])
+    base = tiny_config(PASSES[-1])
     model = Inkling2LoopForCausalLM(base).to(torch.float32).eval()
     perturb_learned_constants(model)
     state = model.state_dict()

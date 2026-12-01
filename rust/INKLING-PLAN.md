@@ -553,6 +553,35 @@ get no runtime fields until the code that reads them exists.
   call one `Runner` type. Prefix reuse and truncation arrive with A2. Inkling
   layers build an empty `AttnCache::new(cache_type, 0, 0)`.
 
+### A2 progress (2026-12-01)
+
+- The tiny checkpoint advertises `loop_num_passes = 3`, the published
+  architecture's maximum; each oracle pass still builds its own config with
+  the pass count it runs. The tensors are unchanged, the container is repacked
+  and the pass-1 inventory, weight and layer-diff gates still match.
+  `gen_tiny.py` now saves the checkpoint from the maximum-pass config.
+- The runtime pass count is explicit: `InklingModel::new(instance, passes)`
+  validates `1 <= passes <= config.loop_num_passes` from the loaded config.
+- Reference shapes for the loop work: each loop layer has four message gates
+  (q, k, v, mlp). A gate runs an unweighted RMS over both inputs with the
+  config epsilon, concatenates them, projects to `loop_gate_rank`, then
+  `forget = tanh(forget_proj(rank))` and `message_gate = tanh(message_proj
+  (rank))`, and returns `(1 - forget) * hidden + message_gate * message`.
+  The message residual is four queries per loop layer
+  (`middle_cycle_cross_pass_queries`, shape `[loop_layers, 4, hidden]`) over
+  the previous pass's block states plus its last hidden, with the same
+  unweighted RMS and `1/sqrt(hidden)` scaling.
+- With messages, the sliding layer gates the attention input for q, k and v
+  separately before `attn_norm`; the full layer gates its three block-residual
+  outputs before the q/k/v input norms; the MLP gates its block-residual
+  output before `mlp_norm`.
+- The loop schedule: pre-loop layers once; the first loop pass with no
+  messages; each later pass restarts from the pre-loop hidden and block stack
+  and takes messages from the previous pass (`block_states` after
+  `num_pre_loop_blocks + 1` plus the previous last hidden); post-loop layers
+  once with the last pass's stack; then the final input. Each pass uses its
+  own cache and conv state per loop layer.
+
 ## Open decisions
 
 1. Expert format route (B1/B2/B3/B4 above). Needed before any expert kernels.

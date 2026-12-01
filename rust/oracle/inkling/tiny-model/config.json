@@ -32,7 +32,7 @@
   "loop_gate_rank": 8,
   "loop_layer_index_end": 9,
   "loop_layer_index_start": 3,
-  "loop_num_passes": 1,
+  "loop_num_passes": 3,
   "max_position_embeddings": 64,
   "mlp_gate_softcap": 4.0,
   "mlp_up_softcap": 25.0,
