@@ -199,6 +199,41 @@ Recorded from the first review pass so the next stage does not relitigate them:
   that diverges (inputs and outputs per executed step, plus the mechanism
   captures), not an aggregate logit delta.
 
+## How a forward unit is gated and reported
+
+Read this before starting a forward unit in a fresh session.
+
+- Measure the gates in a worktree at the commit being reported, never in the
+  shared tree. Two agents commit to this tree and the count moves under you:
+  `git worktree add /work/worktrees/<name> <commit>`.
+- Run `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D
+  warnings` and `cargo fmt --all -- --check` **before** the report, and quote
+  the numbers. A clippy claim made before the run has been wrong once.
+- One commit per mechanism. Each gate ties three sources: weights from
+  `tiny.mcf`, input from `tiny.json`, expected output from `tiny.json`.
+  Report `max|diff|` and the tolerance per mechanism, and show that the
+  tolerance is tighter than the known wrong-input error.
+- Guidance that must survive a session goes into this file in the same commit.
+  Chat-only review findings are treated as lost.
+- No A2 (loop passes, per-visit caches, messages, gates), no prefill batching,
+  no MTP, no CUDA work inside A1.
+
+Forward progress as of 2026-12-01, so a fresh session can pick up:
+
+- Primitives, unit tested, not wired into a model: `rms0`,
+  `block_attention_residual_multi` with its single-query wrapper,
+  `dense_matvec_f32` (gate scaffolding, not for the token loop).
+- Gated against the pass-1 captures: the sink projection on layer 0
+  (`max|diff|` 1.2e-7 at 1e-5), which fixed the input question: the sink reads
+  the normed attention input.
+- Next, in order: value norm, q clip (both forms), k clip, rel clip, relative
+  bias; then the four convolution states, the softcapped MoE, the final input
+  attention, the head trim, and the pass-1 layer diff.
+- Not started and needed before the layer diff: the wiring decision (extend
+  `Layer`/`Instance`, whose `ffn_up`/`ffn_gate`/`ffn_down` and `attn_norm` are
+  mandatory and have no Inkling tensor, or a separate Inkling model), and the
+  typed weight view over the container.
+
 ## Open decisions
 
 1. Expert format route (B1/B2/B3/B4 above). Needed before any expert kernels.
