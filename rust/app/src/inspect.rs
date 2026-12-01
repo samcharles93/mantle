@@ -1210,7 +1210,7 @@ fn go_is_print(c: char) -> bool {
 }
 
 /// Go's `%q` (`strconv.Quote`).
-fn go_quote(s: &str) -> String {
+pub(crate) fn go_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -1237,7 +1237,7 @@ fn go_quote(s: &str) -> String {
 }
 
 /// Go's `os.PathError` text for the errors a missing or unreadable path hits.
-fn go_io_message(err: &std::io::Error) -> String {
+pub(crate) fn go_io_message(err: &std::io::Error) -> String {
     match err.raw_os_error() {
         Some(2) => "no such file or directory".to_owned(),
         Some(13) => "permission denied".to_owned(),

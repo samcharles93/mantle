@@ -31,6 +31,7 @@ mod pack;
 mod paths;
 mod quantize;
 mod show;
+mod trace;
 use tplparser::{Message, Value, render_prompt_template};
 
 #[derive(Parser, Debug)]
@@ -68,6 +69,8 @@ enum Commands {
     ListModels(show::ListModelsArgs),
     /// Manage global mantle configuration
     Config(config::ConfigArgs),
+    /// Trace prompt activations for runtime debugging
+    Trace(Box<trace::TraceArgs>),
     /// Print version information
     Version,
 }
@@ -158,6 +161,10 @@ struct RunArgs {
     #[arg(long = "tokenizer-config")]
     tokenizer_config: Option<PathBuf>,
 
+    /// Chat template override: template text or a path to a .jinja file
+    #[arg(long = "chat-template")]
+    chat_template: Option<String>,
+
     /// DSpark draft MCF; enables speculative decoding against it
     #[arg(long = "draft-model", env = "MANTLE_DRAFT_MODEL")]
     draft_model: Option<PathBuf>,
@@ -200,6 +207,10 @@ fn main() {
         Commands::Show(args) => show::run_show(args),
         Commands::ListModels(args) => show::run_list_models(args),
         Commands::Config(args) => config::run(args),
+        Commands::Trace(args) => {
+            let trace_matches = matches.subcommand_matches("trace").expect("trace matches");
+            trace::run(*args, trace_matches)
+        }
         Commands::Version => {
             show::run_version();
             Ok(())
@@ -315,6 +326,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
             &tok_cfg,
             &hf_cfg,
             &arch,
+            cli.chat_template.as_deref(),
         )?
     };
 
@@ -530,6 +542,7 @@ fn render_prompt(
     tok_cfg: &[u8],
     hf_cfg: &[u8],
     arch: &str,
+    template_override: Option<&str>,
 ) -> Result<String, Box<dyn std::error::Error>> {
     // The HF tokenizer config carries the template as a plain string on every
     // model in the corpus; a missing or non-string value means no template.
@@ -538,7 +551,12 @@ fn render_prompt(
         .get("chat_template")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let resolved = resolve_chat_template("", tokenizer_template, arch, hf_cfg);
+    let resolved = resolve_chat_template(
+        template_override.unwrap_or(""),
+        tokenizer_template,
+        arch,
+        hf_cfg,
+    );
 
     let bos = tokenizer
         .bos_id()

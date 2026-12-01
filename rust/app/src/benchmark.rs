@@ -214,7 +214,15 @@ pub fn run(args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
         hf_cfg,
         arch,
     } = prepared;
-    let prompt_text = render_prompt(None, &args.prompt, &tokenizer, &tok_cfg, &hf_cfg, &arch)?;
+    let prompt_text = render_prompt(
+        None,
+        &args.prompt,
+        &tokenizer,
+        &tok_cfg,
+        &hf_cfg,
+        &arch,
+        None,
+    )?;
     let tokens: Vec<i32> = tokenizer
         .encode(&prompt_text)?
         .iter()

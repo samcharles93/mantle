@@ -445,6 +445,70 @@ Two gaps, both deliberate:
   residual and the layer scale follow it. The gate runs on Qwen3-0.6B for exactly
   this reason and says nothing about Gemma 4.
 
+## The trace JSON is written by hand, because Go's bytes are not serde's
+
+`mantle trace` writes Go's `json.MarshalIndent(v, "", "  ")` output plus the
+newline `writeJSON` appends, and it has to be the same bytes. `serde` gets three
+things differently, so `app/src/trace.rs` emits the document itself: field order
+from the Go struct, the two-space layout, and each value spelled the way Go
+spells it.
+
+- **Escaping.** Go's encoder is HTML-safe by default: `<`, `>` and `&` become
+  `\u003c`, `\u003e` and `\u0026`, and U+2028/U+2029 are escaped unconditionally.
+  Both reachable in practice — every ChatML rendered prompt opens with
+  `<|im_start|>`, and an ampersand only needs a prompt to contain one. `serde`
+  leaves them raw. Control characters other than `\n`, `\r` and `\t` are
+  `\u00XX` with lowercase hex; `serde` writes `\b` and `\f` instead. Non-ASCII
+  stays raw (`Ċ`, the Qwen byte-level escape for a newline, appears in every
+  `tokens` array).
+- **Float spelling.** Go uses `strconv.AppendFloat` at the value's own width:
+  shortest round-trip digits, `f` form unless the magnitude is below 1e-6 or at
+  least 1e21, and in `e` form a two-digit padded exponent except that Go drops a
+  leading zero on a negative one (`1e-07` prints as `1e-7`). The cutoffs compare
+  as `float32` for an `f32` field, so the nearest `f32` to 1e-6 stays positional.
+- **Float ties.** Rust's shortest spelling rounds an exact decimal tie away from
+  zero and Go's Ryu rounds it to even, so `1.39453125f32` is `1.3945313` from
+  `Display` and `1.3945312` from Go, and `202.974029541015625f64` is
+  `202.97402954101563` against `202.97402954101562`. These are not rare: one
+  9-token Qwen3 prompt hits both. The writer therefore takes the digit count from
+  Rust's shortest form and the digits from one `{:.N e}` format at that length,
+  which is correctly rounded with ties to even and agrees with Ryu.
+
+The summary file is the same writer over Go's `traceSummary`, including its
+`omitempty` set (the three per-layer fields, and the three capture arrays when
+they are empty) and its default path: Go's `filepath.Ext` stops at the last
+separator, so only a dot in the file name is an extension, and `.x` counts.
+
+Gate, one Qwen3-0.6B.k4 run against `cmd/mantle`'s `trace`: the trace JSON
+(23,290,654 bytes) and its summary (26,634 bytes) are byte-identical, and so are
+the same pair for gemma-3-270m-it.k4, Falcon-H1-Tiny-90M-Instruct, `--system`,
+`--no-template` with `<`, `>` and `&` in the prompt, a non-ASCII prompt,
+`--summary-out` and a nested `--out` that has to be created. `app/src/trace.rs`
+pins the field order, the escaping and the tie spelling on a hand-built trace so
+the gate survives the Go binary.
+
+What the port does not do:
+
+- **Gemma 4 per-layer vectors are printed as a reason, not as arrays.**
+  `per_layer_residual_outputs`, `per_layer_inputs_raw` and
+  `per_layer_inputs_projected` are outside the sink (above), so a model with
+  per-layer inputs gets one stderr line naming them as not captured and the JSON
+  omits them, which is also what Go's `omitempty` does for every model without
+  them. Go cannot trace `gemma-4-E2B-it.k4` at all without `--text-only`, so the
+  two sides cannot be diffed on it here.
+- **`--hf-config` is not ported.** Go's loader applies it before the model is
+  built; the Rust loader reads the config section from the container itself, so
+  the flag needs a loader seam rather than a flag. `--no-quant-cache` is absent
+  for the same reason it is absent from the ported `run`.
+- **The CUDA refusal names a Rust type.** The wording is Go's
+  (`error: trace requires CPU SIMD runtime, got %T`) but `%T` prints
+  `mantle_cuda::DeviceModel` where Go prints `*cuda.GraphRuntime`, and this build
+  has no `cuda` feature, so the message it reaches first is `load mcf model: this
+  binary was built without CUDA`.
+- **Chatter is plainer.** Go logs four INFO lines through its logger; this binary
+  prints `loading MCF model path=...` and the `trace saved ...` summary on stderr
+  and nothing on stdout, which is the shape Go's terminal output has.
+
 ## The config file is written in yaml.v3's scalar style
 
 `config init` and `config show` write `serde_yaml_ng`'s document, then restyle the
