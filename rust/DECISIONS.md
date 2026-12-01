@@ -265,3 +265,48 @@ Consequences:
 - Deployment containers are quantised from these values, once. A GGUF IQ3_S
   file is a speed and quality yardstick, never a source: importing a lossy
   deployment quant and re-quantising it is out of scope.
+
+## ADR-013: Keeping MCF universal
+
+Status: accepted (2026-12-01), owner-directed. The format should need changes
+only when a new numeric format makes one unavoidable.
+
+Context: every new model has so far wanted a new home in the container: an
+audio tokenizer (section 0x0107), NVFP4/MXFP8 experts (two dtype codes), an MTP
+drafter (a second safetensors file), execution plans (loops, per-visit caches).
+Treating each as its own section guarantees a steady stream of format changes.
+Inkling-2-Mini carries all four at once, which makes the policy worth fixing
+now.
+
+Decision, four rules:
+
+1. Auxiliary component weights are ordinary tensors in the tensor index, under
+   a reserved name prefix (`mtp.`, `visual.`, `audio.`, `draft.`). The tensor
+   index is the universal weight namespace; a component is data, not structure.
+   For Inkling the drafter arrives as `mtp.layers.0...`, `mtp.markov_head...`,
+   `mtp.fuse_weight`, `mtp.mask_embed`, `mtp.norm.weight` (54 tensors, 317.9 M
+   parameters, 0.59 GiB bf16).
+2. Component configuration stays in the existing JSON sections. Inkling's
+   `mtp_config` is already a key of `config.json` (0x0100: `block_size` 8,
+   `markov_rank` 256, `target_layer_ids` [5, 23, 41, 48], which index executed
+   steps, not physical layers). No component gets a section for its keys.
+3. One reserved generic section, 0x0108 AuxData, is the single place for
+   future non-tensor auxiliary blobs (execution plans, schedules, manifests).
+   Its payload, specified with its first user, is a deterministic sequence of
+   named entries (name, kind json|bytes, length, payload) sorted by name;
+   readers ignore unknown entries. No feature gets its own section again. The
+   number is reserved here so nobody else claims it.
+4. New numeric formats are dtype codes, not sections. 0x0080-0x00BF is the
+   numeric-format range; 0x80 NVFP4 and 0x81 MXFP8 take two codes. Each code is
+   documented with its rank handling and payload regions when implemented.
+   Rank lives in the tensor index's dimension list, so new layouts are defined
+   as "leading dims + [rows, cols]", never as special cases for one rank.
+
+Not decided here: whether MTP runs (a runtime flag, never inferred from the
+container), and whether the drafter is quantised (it stays bf16 for now; 0.59
+GiB against 19.5 GB does not justify touching it).
+
+Consequences: `mantle pack` gains extra weight inputs by prefix
+(`--extra-weights mtp=mtp.safetensors`) and copies component config already
+inside `config.json`. The Inkling source container is about 20.1 GB. At cutover
+the spec moves from `pkg/mcf/model-container-file.md` to the repository root.
