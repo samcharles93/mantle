@@ -5,6 +5,7 @@
 //! pipeline without rendering. The other commands (inspect, pack, quantize,
 //! config, trace) are separate units.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -17,6 +18,7 @@ use mantle_engine::dspark::load_dspark_for_target;
 use mantle_engine::generate::{Decoder as GenDecoder, Generator, Model as GenModel};
 use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::{LoadOptions, load_model};
+use mantle_engine::multimodal::MediaInput;
 use mantle_engine::runner::Runner;
 use mantle_tokenizer::Tokenizer;
 use mantle_tokenizer::from_mcf::{TokenizerPaths, load_tokenizer_bytes};
@@ -180,6 +182,18 @@ struct RunArgs {
     /// Confidence threshold for accepting a drafted token the target rejects; 0 is exact rejection sampling
     #[arg(long = "draft-confidence", default_value_t = 0.0)]
     draft_confidence: f64,
+
+    /// Path to an image (PNG/JPEG) to attach to the prompt; repeatable
+    #[arg(long = "image")]
+    image: Vec<PathBuf>,
+
+    /// Path to a video: a directory of frame images (sorted by name) or one image file, attached as a video; repeatable
+    #[arg(long = "video")]
+    video: Vec<PathBuf>,
+
+    /// Path to a WAV clip (16 kHz mono/stereo, 16-bit PCM or 32-bit float) to attach to the prompt; repeatable
+    #[arg(long = "audio")]
+    audio: Vec<PathBuf>,
 }
 
 struct TokenizerDecoder<'a>(&'a Tokenizer);
@@ -236,8 +250,8 @@ pub(crate) struct BackendRequest<'a> {
     pub(crate) tokenizer_paths: &'a TokenizerPaths,
     pub(crate) backend: &'a str,
     pub(crate) max_context: usize,
-    /// False for `run --draft-model`, which is CPU-only.
-    pub(crate) cuda_permitted: bool,
+    /// The reason this request has no device path, if it has none.
+    pub(crate) cpu_only: Option<&'static str>,
 }
 
 /// What both commands need once the container is open.
@@ -287,6 +301,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
     config::apply_run_config(&mut cli, &cfg, |id| config::was_set(matches, id));
     let model_flag = cli.model.to_string_lossy();
     let model = paths::resolve_model_path(Some(&model_flag), cli.models_path.as_deref())?;
+    let media = load_media(&cli)?;
 
     let cache_type = match cli.cache_type.as_str() {
         "f16" => KvDtype::F16,
@@ -315,7 +330,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
             tokenizer_paths: &tokenizer_paths,
             backend: &cli.backend,
             max_context: cli.max_context,
-            cuda_permitted: cli.draft_model.is_none(),
+            cpu_only: cpu_only(&cli),
         },
         &load_opts,
     )?;
@@ -331,6 +346,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
             &hf_cfg,
             &arch,
             cli.chat_template.as_deref(),
+            &media,
         )?
     };
 
@@ -358,9 +374,43 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
                 &cli,
                 Generator::new(*device, sampler, decoder, stop),
                 &tokens,
+                None,
             );
         }
     };
+
+    // The towers encode on the CPU, so the media path is resolved here, before
+    // the instance moves into a driver.
+    let expanded = if media.is_empty() {
+        None
+    } else {
+        let mut encode_text = |text: &str| {
+            tokenizer
+                .encode(text)
+                .map(|ids| ids.into_iter().map(|id| id as i32).collect::<Vec<i32>>())
+                .map_err(|err| err.to_string())
+        };
+        Some(mantle_engine::multimodal::expand_prompt(
+            &instance,
+            &media,
+            &tokens,
+            &mut encode_text,
+        )?)
+    };
+    let (prompt_tokens, embeds) = match &expanded {
+        Some(expanded) => {
+            if cli.show_tokens {
+                println!(
+                    "Expanded tokens ({}): {:?}",
+                    expanded.tokens.len(),
+                    expanded.tokens
+                );
+            }
+            (expanded.tokens.as_slice(), Some(expanded.embeds.as_slice()))
+        }
+        None => (tokens.as_slice(), None),
+    };
+
     match &cli.draft_model {
         Some(draft) => {
             let model = load_dspark_for_target(
@@ -370,16 +420,95 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
                 cli.draft_tokens,
                 cli.draft_confidence,
             )?;
-            generate(&cli, Generator::new(model, sampler, decoder, stop), &tokens)
+            generate(
+                &cli,
+                Generator::new(model, sampler, decoder, stop),
+                prompt_tokens,
+                embeds,
+            )
         }
         None => {
             let passes = cli
                 .loops
                 .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
             let model = Runner::load_with_passes(*instance, passes)?;
-            generate(&cli, Generator::new(model, sampler, decoder, stop), &tokens)
+            generate(
+                &cli,
+                Generator::new(model, sampler, decoder, stop),
+                prompt_tokens,
+                embeds,
+            )
         }
     }
+}
+
+/// Why a run has no device backend, when it has none.
+///
+/// Media prompts are refused on the device rather than run as text: the towers
+/// and the embedding splice are CPU paths.
+fn cpu_only(cli: &RunArgs) -> Option<&'static str> {
+    if cli.draft_model.is_some() {
+        return Some("--draft-model runs on the CPU backend only");
+    }
+    if !cli.image.is_empty() || !cli.video.is_empty() || !cli.audio.is_empty() {
+        return Some("media prompts run on the CPU backend only");
+    }
+    None
+}
+
+/// Reads the media the flags name, in flag order.
+fn load_media(cli: &RunArgs) -> Result<MediaInput, Box<dyn std::error::Error>> {
+    let mut media = MediaInput::default();
+    for path in &cli.image {
+        media.images.push(
+            std::fs::read(path)
+                .map_err(|error| format!("read image {}: {error}", path.display()))?,
+        );
+    }
+    for path in &cli.video {
+        media.videos.push(
+            video_frames(path)
+                .map_err(|error| format!("load video {}: {error}", path.display()))?,
+        );
+    }
+    for path in &cli.audio {
+        media.audio.push(
+            std::fs::read(path)
+                .map_err(|error| format!("read audio {}: {error}", path.display()))?,
+        );
+    }
+    Ok(media)
+}
+
+/// Reads a video: a directory of frame images sorted by name, or a single image
+/// file as a one-frame video.
+fn video_frames(path: &Path) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
+    if !path.is_dir() {
+        return Ok(vec![std::fs::read(path)?]);
+    }
+    let mut names: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let lowered = name.to_ascii_lowercase();
+        if [".png", ".jpg", ".jpeg"]
+            .iter()
+            .any(|suffix| lowered.ends_with(suffix))
+        {
+            names.push(name);
+        }
+    }
+    names.sort();
+    if names.is_empty() {
+        return Err(format!("no image frames in {}", path.display()).into());
+    }
+    names
+        .iter()
+        .map(|name| std::fs::read(path.join(name)).map_err(Into::into))
+        .collect()
 }
 
 /// The sampler a run starts with: the flag, else the model's
@@ -443,13 +572,15 @@ fn load_engine(
     load_opts: &LoadOptions,
 ) -> Result<Engine, Box<dyn std::error::Error>> {
     let backend = req.backend.trim().to_ascii_lowercase();
-    if backend == "cuda" && !req.cuda_permitted {
-        return Err("--draft-model runs on the CPU backend only".into());
+    if backend == "cuda"
+        && let Some(why) = req.cpu_only
+    {
+        return Err(why.into());
     }
     let try_cuda = match backend.as_str() {
         "cpu" => false,
         "cuda" => true,
-        _ => req.cuda_permitted,
+        _ => req.cpu_only.is_none(),
     };
     if try_cuda {
         match load_cuda(req) {
@@ -492,6 +623,7 @@ fn generate<M: GenModel, D: GenDecoder>(
     cli: &RunArgs,
     mut generator: Generator<M, D>,
     tokens: &[i32],
+    embeds: Option<&[Option<Vec<f32>>]>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let mut stdout = std::io::stdout();
@@ -511,7 +643,11 @@ fn generate<M: GenModel, D: GenDecoder>(
             }
             let _ = stdout.flush();
         };
-        generator.run(tokens, cli.steps, Some(&mut stream))?
+        let result = match embeds {
+            Some(embeds) => generator.run_embeds(tokens, embeds, cli.steps, Some(&mut stream)),
+            None => generator.run(tokens, cli.steps, Some(&mut stream)),
+        };
+        result?
     };
     if reasoning_enabled {
         for delta in splitter.flush() {
@@ -542,6 +678,9 @@ fn generate<M: GenModel, D: GenDecoder>(
     Ok(())
 }
 
+// The message-content seam has one parameter per input the template reads, as
+// Go's `RenderPromptTemplate` call does; grouping them would only move the list.
+#[allow(clippy::too_many_arguments)]
 fn render_prompt(
     system: Option<&str>,
     prompt: &str,
@@ -550,6 +689,7 @@ fn render_prompt(
     hf_cfg: &[u8],
     arch: &str,
     template_override: Option<&str>,
+    media: &MediaInput,
 ) -> Result<String, Box<dyn std::error::Error>> {
     // The HF tokenizer config carries the template as a plain string on every
     // model in the corpus; a missing or non-string value means no template.
@@ -584,7 +724,7 @@ fn render_prompt(
     }
     messages.push(Message {
         role: "user".to_string(),
-        content: Some(Value::String(prompt.to_string())),
+        content: Some(media_content(prompt, media)),
         ..Default::default()
     });
 
@@ -603,6 +743,40 @@ fn render_prompt(
         Ok(r) if r.matched => Ok(r.output),
         _ => Ok(prompt.to_string()),
     }
+}
+
+/// The user message's content: the prompt alone, or one block per attached
+/// item followed by the text block.
+///
+/// The markers themselves are the template's: a chatml template renders an
+/// image, video or audio block as `<|vision_start|><|image|><|vision_end|>` and
+/// its siblings, which is the placeholder the engine expands.
+fn media_content(prompt: &str, media: &MediaInput) -> Value {
+    if media.is_empty() {
+        return Value::String(prompt.to_string());
+    }
+    let mut blocks: Vec<Value> =
+        Vec::with_capacity(media.images.len() + media.videos.len() + media.audio.len() + 1);
+    let block = |kind: &str| {
+        Value::Object(BTreeMap::from([(
+            "type".to_string(),
+            Value::String(kind.to_string()),
+        )]))
+    };
+    for _ in &media.images {
+        blocks.push(block("image"));
+    }
+    for _ in &media.videos {
+        blocks.push(block("video"));
+    }
+    for _ in &media.audio {
+        blocks.push(block("audio"));
+    }
+    blocks.push(Value::Object(BTreeMap::from([
+        ("type".to_string(), Value::String("text".to_string())),
+        ("text".to_string(), Value::String(prompt.to_string())),
+    ])));
+    Value::Array(blocks)
 }
 
 #[cfg(test)]
@@ -774,7 +948,7 @@ mod tests {
             tokenizer_paths: paths,
             backend: &args.backend,
             max_context: args.max_context,
-            cuda_permitted: args.draft_model.is_none(),
+            cpu_only: cpu_only(args),
         }
     }
 
@@ -787,5 +961,81 @@ mod tests {
             .err()
             .expect("must refuse");
         assert!(error.to_string().contains("--features cuda"), "{error}");
+    }
+
+    #[test]
+    fn media_refuses_an_explicit_cuda_backend() {
+        let args = run_args(&["--backend", "cuda", "--image", "a.png"]);
+        let error = load_engine(
+            &bench_request(&args, &TokenizerPaths::default()),
+            &LoadOptions::default(),
+        )
+        .err()
+        .expect("must refuse");
+        assert!(
+            error
+                .to_string()
+                .contains("media prompts run on the CPU backend only"),
+            "{error}"
+        );
+    }
+
+    /// The media flags are read and the user message becomes one block per item
+    /// followed by the text block, which is what the chat template turns into
+    /// the vision and audio markers.
+    #[test]
+    fn media_flags_build_one_block_per_item_before_the_text() {
+        let args = run_args(&["--image", "i.png", "--video", "clips", "--audio", "a.wav"]);
+        assert_eq!(args.image.len(), 1);
+        assert_eq!(args.video.len(), 1);
+        assert_eq!(args.audio.len(), 1);
+
+        let media = MediaInput {
+            images: vec![vec![1]],
+            videos: vec![vec![vec![2]]],
+            audio: vec![vec![3]],
+        };
+        let content = media_content("hi", &media);
+        let blocks = content.as_array().expect("an array of content blocks");
+        let kinds: Vec<&str> = blocks
+            .iter()
+            .map(|block| block.get("type").and_then(Value::as_str).expect("a type"))
+            .collect();
+        assert_eq!(kinds, ["image", "video", "audio", "text"]);
+        assert_eq!(
+            blocks[3].get("text"),
+            Some(&Value::String("hi".to_string()))
+        );
+        assert_eq!(
+            media_content("hi", &MediaInput::default()),
+            Value::String("hi".to_string()),
+            "a text-only run keeps a plain string"
+        );
+    }
+
+    #[test]
+    fn a_video_directory_reads_its_frames_in_name_order() {
+        let dir = std::env::temp_dir().join("mantle_video_frames_test");
+        std::fs::create_dir_all(&dir).expect("create the frame directory");
+        for name in ["frame10.png", "frame2.PNG", "frame1.jpg", "notes.txt"] {
+            std::fs::write(dir.join(name), name.as_bytes()).expect("write a frame");
+        }
+        let frames = video_frames(&dir).expect("read the frames");
+        std::fs::remove_dir_all(&dir).ok();
+        let names: Vec<String> = frames
+            .iter()
+            .map(|bytes| String::from_utf8(bytes.clone()).expect("utf-8"))
+            .collect();
+        assert_eq!(
+            names,
+            ["frame1.jpg", "frame10.png", "frame2.PNG"],
+            "byte order of the names, image suffixes only"
+        );
+
+        let empty = std::env::temp_dir().join("mantle_video_frames_test_empty");
+        std::fs::create_dir_all(&empty).expect("create the directory");
+        let error = video_frames(&empty).expect_err("no frames is an error");
+        std::fs::remove_dir_all(&empty).ok();
+        assert!(error.to_string().contains("no image frames"), "{error}");
     }
 }

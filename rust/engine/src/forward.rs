@@ -468,7 +468,18 @@ impl Model {
     /// trait requires ownership, so this is the one allocation the token loop
     /// cannot avoid.
     pub fn forward_token(&mut self, tok: i32) -> Result<Vec<f32>, ForwardError> {
-        self.run_token::<dyn TraceSink>(tok, None)
+        self.run_token::<dyn TraceSink>(tok, None, None)
+    }
+
+    /// `forward_token` with the position's input row supplied instead of read
+    /// from the token embedding, which is how a projected media row reaches the
+    /// decoder.
+    pub fn forward_token_with_embed(
+        &mut self,
+        tok: i32,
+        input: &[f32],
+    ) -> Result<Vec<f32>, ForwardError> {
+        self.run_token::<dyn TraceSink>(tok, None, Some(input))
     }
 
     /// Advance the model through a prompt and return the logits of the final
@@ -486,7 +497,38 @@ impl Model {
     /// token-by-token path (the two projection kernels differ in the last
     /// bits), and this port keeps Go's batched result.
     pub fn prefill(&mut self, tokens: &[i32]) -> Result<Vec<f32>, ForwardError> {
-        crate::prefill::prefill(self, tokens)
+        crate::prefill::prefill(self, tokens, None)
+    }
+
+    /// `prefill` with per-position input rows.
+    ///
+    /// `embeds` is parallel to `tokens`: `Some(row)` replaces the token
+    /// embedding at that position and `None` keeps it, which is how the media
+    /// rows a tower projects are spliced into the prompt. A row count or a row
+    /// width that disagrees with the prompt is refused before any position
+    /// runs, so a splice that lost a position cannot fall back to text.
+    pub fn prefill_embeds(
+        &mut self,
+        tokens: &[i32],
+        embeds: &[Option<Vec<f32>>],
+    ) -> Result<Vec<f32>, ForwardError> {
+        if embeds.len() != tokens.len() {
+            return Err(shape_error(
+                "prompt embeds",
+                format!("{} row(s) for {} token(s)", embeds.len(), tokens.len()),
+            ));
+        }
+        let hidden = self.dims.hidden;
+        for (index, row) in embeds.iter().enumerate() {
+            let Some(row) = row else { continue };
+            if row.len() != hidden {
+                return Err(shape_error(
+                    "prompt embeds",
+                    format!("row {index} is {} wide, want {hidden}", row.len()),
+                ));
+            }
+        }
+        crate::prefill::prefill(self, tokens, Some(embeds))
     }
 
     /// Whether a causal batch of `n` tokens would run the batched path. Go's
@@ -529,7 +571,7 @@ impl Model {
         tap: &mut dyn FnMut(i32, &[f32]),
     ) -> Result<Vec<f32>, ForwardError> {
         let mut sink = HiddenTapSink(tap);
-        self.run_token(tok, Some(&mut sink))
+        self.run_token(tok, Some(&mut sink), None)
     }
 
     /// `forward_token` plus the per-token captures of Go's `tokenTrace`:
@@ -543,15 +585,17 @@ impl Model {
         tok: i32,
         trace: &mut dyn TraceSink,
     ) -> Result<Vec<f32>, ForwardError> {
-        self.run_token(tok, Some(trace))
+        self.run_token(tok, Some(trace), None)
     }
 
     /// The token loop. `trace` is the only capture switch: `None` costs one
-    /// test per capture site and no other work.
+    /// test per capture site and no other work. `input` replaces the position's
+    /// input row when it is `Some`.
     fn run_token<T: TraceSink + ?Sized>(
         &mut self,
         tok: i32,
         mut trace: Option<&mut T>,
+        input: Option<&[f32]>,
     ) -> Result<Vec<f32>, ForwardError> {
         if tok < 0 || tok as usize >= self.dims.vocab {
             return Err(ForwardError::TokenOutOfRange {
@@ -571,7 +615,7 @@ impl Model {
         self.hidden_taps.reset_rows();
         {
             let _embed = profile::scope(Phase::Embed);
-            self.embed(tok as usize)?;
+            self.embed(tok as usize, input)?;
         }
         self.store_tap(-1);
         if let Some(trace) = trace.as_deref_mut() {
@@ -613,13 +657,24 @@ impl Model {
         }
     }
 
-    fn embed(&mut self, tok: usize) -> Result<(), ForwardError> {
+    fn embed(&mut self, tok: usize, input: Option<&[f32]>) -> Result<(), ForwardError> {
         let hidden = self.dims.hidden;
         {
             let Model {
                 instance, scratch, ..
             } = self;
-            embed_row(&instance.embeddings, tok, &mut scratch.x[..hidden])?;
+            match input {
+                Some(row) => {
+                    if row.len() != hidden {
+                        return Err(shape_error(
+                            "input embed",
+                            format!("row is {} wide, want {hidden}", row.len()),
+                        ));
+                    }
+                    scratch.x[..hidden].copy_from_slice(row);
+                }
+                None => embed_row(&instance.embeddings, tok, &mut scratch.x[..hidden])?,
+            }
         }
         let scale = self.config.embedding_multiplier;
         if scale != 0.0 && scale != 1.0 {
@@ -1117,12 +1172,20 @@ impl Model {
 
 impl crate::generate::Model for Model {
     fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String> {
-        self.run_token::<dyn TraceSink>(id, None)
+        self.run_token::<dyn TraceSink>(id, None, None)
             .map_err(|err| err.to_string())
     }
 
     fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
         Model::prefill(self, ids).map_err(|err| err.to_string())
+    }
+
+    fn prefill_embeds(
+        &mut self,
+        ids: &[i32],
+        embeds: &[Option<Vec<f32>>],
+    ) -> Result<Vec<f32>, String> {
+        Model::prefill_embeds(self, ids, embeds).map_err(|err| err.to_string())
     }
 
     fn reset(&mut self) {

@@ -204,7 +204,7 @@ pub fn run(args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             tokenizer_paths: &tokenizer_paths,
             backend: &args.backend,
             max_context: args.max_context,
-            cuda_permitted: true,
+            cpu_only: None,
         },
         &load_opts,
     )?;
@@ -226,6 +226,7 @@ pub fn run(args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
         &hf_cfg,
         &arch,
         None,
+        &mantle_engine::multimodal::MediaInput::default(),
     )?;
     let tokens: Vec<i32> = tokenizer
         .encode(&prompt_text)?

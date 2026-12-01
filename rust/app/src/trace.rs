@@ -137,7 +137,7 @@ pub fn run(args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::err
             tokenizer_paths: &tokenizer_paths,
             backend: &backend,
             max_context: args.max_context,
-            cuda_permitted: true,
+            cpu_only: None,
         },
         &load_opts,
     )
@@ -178,6 +178,7 @@ pub fn run(args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::err
             &hf_cfg,
             &arch,
             args.chat_template.as_deref(),
+            &mantle_engine::multimodal::MediaInput::default(),
         )
         .map_err(|err| Exit(format!("error: render prompt: {err}")))?
     };

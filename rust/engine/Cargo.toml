@@ -22,6 +22,9 @@ serde_json = "1"
 
 [dev-dependencies]
 mantle-testkit = { path = "../testkit" }
+# The media gate reproduces a reference prompt's tokens, so it needs the model's
+# own tokenizer to encode a video segment's timestamp text.
+mantle-tokenizer = { path = "../tokenizer" }
 
 # Model-loading parity against the Go oracle. Costs minutes and gigabytes of
 # RSS; the default tier runs one small model instead.

@@ -514,8 +514,13 @@ struct ChunkResult {
 }
 
 /// `prefillTokens`: batched chunks when eligible, otherwise the exact
-/// per-token loop.
-pub(crate) fn prefill(model: &mut Model, tokens: &[i32]) -> Result<Vec<f32>, ForwardError> {
+/// per-token loop. `embeds` is parallel to `tokens` and overrides the input row
+/// at the positions it holds.
+pub(crate) fn prefill(
+    model: &mut Model,
+    tokens: &[i32],
+    embeds: Option<&[Option<Vec<f32>>]>,
+) -> Result<Vec<f32>, ForwardError> {
     if tokens.is_empty() {
         return Err(shape_error("prompt", "no tokens to prefill"));
     }
@@ -549,8 +554,11 @@ pub(crate) fn prefill(model: &mut Model, tokens: &[i32]) -> Result<Vec<f32>, For
             fallback_reason: Some(reason),
         };
         let mut last = Vec::new();
-        for &tok in tokens {
-            last = model.forward_token(tok)?;
+        for (index, &tok) in tokens.iter().enumerate() {
+            last = match embeds.and_then(|embeds| embeds[index].as_deref()) {
+                Some(row) => model.forward_token_with_embed(tok, row)?,
+                None => model.forward_token(tok)?,
+            };
         }
         return Ok(last);
     }
@@ -581,6 +589,7 @@ pub(crate) fn prefill(model: &mut Model, tokens: &[i32]) -> Result<Vec<f32>, For
             start_pos,
             Emit::Last,
             false,
+            embeds,
         )
     };
 
@@ -655,6 +664,7 @@ pub(crate) fn forward_tokens(
                 start_pos,
                 Emit::All,
                 false,
+                None,
             )
         }?;
         model.pos += tokens.len();
@@ -755,6 +765,7 @@ pub(crate) fn block_non_causal(
             start_pos,
             Emit::All,
             true,
+            None,
         )?
     };
     let hidden = result
@@ -867,6 +878,7 @@ fn run_chunks(
     start_pos: usize,
     emit: Emit,
     non_causal: bool,
+    embeds: Option<&[Option<Vec<f32>>]>,
 ) -> Result<ChunkResult, ForwardError> {
     let max_batch = batch.max_batch;
     let mut rows = Vec::new();
@@ -896,6 +908,7 @@ fn run_chunks(
             } else {
                 None
             },
+            embeds.map(|embeds| &embeds[start..end]),
         )?;
         rows.extend(result);
         if non_causal {
@@ -944,6 +957,7 @@ fn chunk_forward(
     emit: Emit,
     non_causal: bool,
     hidden_out: Option<&mut Vec<f32>>,
+    embeds: Option<&[Option<Vec<f32>>]>,
 ) -> Result<Vec<Vec<f32>>, ForwardError> {
     let n = tokens.len();
     let hidden = batch.hidden;
@@ -955,11 +969,19 @@ fn chunk_forward(
     taps.reset_rows();
 
     for (r, &tok) in tokens.iter().enumerate() {
-        embed_row(
-            &instance.embeddings,
-            tok as usize,
-            &mut batch.x[r * hidden..(r + 1) * hidden],
-        )?;
+        let row = &mut batch.x[r * hidden..(r + 1) * hidden];
+        match embeds.and_then(|embeds| embeds[r].as_deref()) {
+            Some(override_row) => {
+                if override_row.len() != hidden {
+                    return Err(shape_error(
+                        "input embed",
+                        format!("row {r} is {} wide, want {hidden}", override_row.len()),
+                    ));
+                }
+                row.copy_from_slice(override_row);
+            }
+            None => embed_row(&instance.embeddings, tok as usize, row)?,
+        }
     }
     if config.embedding_multiplier != 0.0 && config.embedding_multiplier != 1.0 {
         let scale = config.embedding_multiplier;
@@ -1933,5 +1955,114 @@ mod tests {
             let stride = layer.attn_cache.kv_stride();
             layer.attn_cache = AttnCache::new(dtype, stride, cache_len);
         }
+    }
+
+    /// An input-row override is a splice, on both prefill paths: a supplied row
+    /// must give exactly the logits the token that row came from gives at that
+    /// position.
+    ///
+    /// Neither path has a reference logit vector of its own here, so the
+    /// equivalence is the gate: the row is read through the same embedding a
+    /// token uses, and substituting it for another position's token has to be
+    /// indistinguishable from writing that token in the prompt. The token that
+    /// was overridden stays in the prompt to make the two differ when the
+    /// override is ignored.
+    #[test]
+    fn input_rows_override_the_token_embedding_in_both_paths() {
+        use std::path::Path;
+
+        use crate::forward::{Model as ForwardModel, embed_row};
+        use crate::loader::{LoadOptions, load_model};
+
+        let dir = std::env::var("MANTLE_MCF_DIR").unwrap_or_else(|_| "/work/models/mcf".into());
+        let path = Path::new(&dir).join("Qwen3-0.6B.k4.mcf");
+        if !path.exists() {
+            mantle_testkit::skip!("skip: {} not present", path.display());
+            return;
+        }
+        let load = || {
+            let instance = load_model(&path, 0, &LoadOptions::default()).expect("load model");
+            ForwardModel::new(instance).expect("build the forward runtime")
+        };
+        let mut spliced = load();
+        let mut reference = load();
+
+        let prompt = [1000, 2000, 3000];
+        let substitute: i32 = 7000;
+        let mut row = vec![0.0f32; spliced.instance().config.embedding_length];
+        embed_row(
+            &spliced.instance().embeddings,
+            substitute as usize,
+            &mut row,
+        )
+        .expect("read the substitute's embedding row");
+
+        // Wrong input: a row count that does not cover the prompt, and a row
+        // that is not the hidden width. Both are refused before anything runs.
+        let short = spliced
+            .prefill_embeds(&prompt, &[None, Some(row.clone())])
+            .expect_err("two rows for three tokens")
+            .to_string();
+        let mut narrow_row = row.clone();
+        narrow_row.truncate(row.len() / 2);
+        let narrow = spliced
+            .prefill_embeds(&prompt, &[None, Some(narrow_row), None])
+            .expect_err("a half-width row")
+            .to_string();
+        assert_eq!(spliced.position(), 0, "a refused splice runs nothing");
+
+        // The batched path: three positions with the substitute at position 1.
+        let with_override = spliced
+            .prefill_embeds(&prompt, &[None, Some(row.clone()), None])
+            .expect("prefill the spliced prompt");
+        let batched = spliced.prefill_stats().batched;
+        let wanted = reference
+            .prefill(&[prompt[0], substitute, prompt[2]])
+            .expect("prefill the substituted prompt");
+        let batched_diff = max_diff(&with_override, &wanted);
+
+        // Without the override the prompt is the original, which differs.
+        spliced.reset();
+        let plain = spliced.prefill(&prompt).expect("prefill the plain prompt");
+        let ignored = max_diff(&plain, &wanted);
+
+        // The per-token path: one position, which the batch gate refuses.
+        reference.reset();
+        let single_wanted = reference.forward_token(substitute).expect("forward");
+        spliced.reset();
+        let single = spliced
+            .prefill_embeds(&[prompt[1]], &[Some(row)])
+            .expect("prefill one spliced position");
+        let single_batched = spliced.prefill_stats().batched;
+        let single_diff = max_diff(&single, &single_wanted);
+
+        println!(
+            "override vs the same token: batched {batched_diff:e} (batched path: {batched}), \
+             per token {single_diff:e} (batched path: {single_batched}); \
+             override ignored {ignored:e}"
+        );
+        println!("  short embeds: {short}");
+        println!("  narrow row:   {narrow}");
+
+        assert!(batched, "three positions run the batched path");
+        assert!(!single_batched, "one position runs the per-token path");
+        assert_eq!(batched_diff, 0.0, "a spliced row must equal its token");
+        assert_eq!(single_diff, 0.0, "the per-token path must splice too");
+        assert!(
+            ignored > 1.0,
+            "the gate must separate an ignored override: {ignored:e}"
+        );
+        assert!(
+            short.contains("2 row(s) for 3 token(s)"),
+            "unexpected refusal: {short}"
+        );
+        assert!(narrow.contains("wide"), "unexpected refusal: {narrow}");
+    }
+
+    fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
     }
 }
