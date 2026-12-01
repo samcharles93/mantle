@@ -590,6 +590,27 @@ get no runtime fields until the code that reads them exists.
   once with the last pass's stack; then the final input. Each pass uses its
   own cache and conv state per loop layer.
 
+### A2 gated (2026-12-01)
+
+- The loop driver matches the oracle at 2 and 3 passes: every executed step's
+  input and output is within 7.2e-7 (layer 0 input; later steps are 3e-8 to
+  6e-8) and the logits within 1.8e-7 at a 1e-5 tolerance. Zeroing one message
+  gate's forget projection moves the two-pass logits by 2.2e-4, so the gate
+  discriminates.
+- The checkpoint's two message-query tensors split the reference's four
+  queries as (query, mlp) and (key, value); the pass-2 and pass-3 step diffs
+  pin that order.
+- The block-state stack is per position. A later pass restarts from the
+  pre-loop hidden and stack; its messages come from the rows appended after
+  the first one (`pre_count + 1`) plus the previous pass's last hidden.
+- On a sliding loop layer the three attention inputs are gated separately and
+  each is normalised by `attn_norm`; the single-pass shortcut that copies the
+  q norm to k and v is wrong once messages are present.
+- The attention caches and four convolution states are per (layer, visit); a
+  pass never reads another pass's cache.
+- `--loops` defaults to the checkpoint's `loop_num_passes` and is validated
+  against it before the plan allocates the per-visit state.
+
 ## Open decisions
 
 1. Expert format route (B1/B2/B3/B4 above). Needed before any expert kernels.
