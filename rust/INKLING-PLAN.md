@@ -162,6 +162,9 @@ Recorded from the first review pass so the next stage does not relitigate them:
 - The forward on the published container needs native NVFP4/MXFP8 expert
   decode (the B2 kernel work). A1 gates on the tiny container only; running the
   real weights is a later stage.
+- The oracle captures every attention pre-processing step separately (bias,
+  plain/scaled/log-scaled L2 clips, log scale, sink), so a wrong mechanism is
+  localised without falling back to the layer diff.
 - The forward's first green should be a step-by-step diff at the first layer
   that diverges (inputs and outputs per executed step, plus the mechanism
   captures), not an aggregate logit delta.

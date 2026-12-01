@@ -21,13 +21,16 @@ Contents, per pass in `passes[]`:
   attention residual (passes 2 and 3 only), the relative-position bias, and the
   static and dynamic short convolutions. Each entry carries the module `name`,
   the `class`, and a `query` index: the block residual returns one tensor per
-  query, three of them for a full layer's attention input (q, k, v). These
+  query, three of them for a full layer's attention input (q, k, v). The L2
+  clip variants (plain, scaled and log-scaled), the log scale and the attention
+  sink projection (`class: "sink_proj"`) are captured too, so every attention
+  pre-processing step has its own gate. These
   make the forward testable mechanism by mechanism; the fixture is compact
   JSON.
 - `logits`: full-sequence logits (vocab 64).
 
 Expected counts: 12 steps at 1 pass, 18 at 2, 24 at 3; 0, 24 and 48 gate calls;
-88, 138 and 188 mechanism outputs.
+144, 222 and 300 mechanism outputs.
 
 ## The tiny checkpoint
 
