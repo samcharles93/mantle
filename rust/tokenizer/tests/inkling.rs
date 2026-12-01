@@ -88,7 +88,7 @@ fn hf_tokenizer_json_matches_transformers() {
     let dir = checkpoint();
     let json_path = dir.join("tokenizer.json");
     if !json_path.exists() {
-        eprintln!("skip: {} not present", json_path.display());
+        mantle_testkit::skip!("skip: {} not present", json_path.display());
         return;
     }
     let json = std::fs::read(&json_path).expect("tokenizer.json");
@@ -101,7 +101,7 @@ fn hf_tokenizer_json_matches_transformers() {
 fn container_tokenizer_matches_hf() {
     let path = container();
     if !path.exists() {
-        eprintln!("skip: {} not present", path.display());
+        mantle_testkit::skip!("skip: {} not present", path.display());
         return;
     }
     let file = mcf::File::map(&path).expect("map container");

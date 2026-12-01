@@ -61,7 +61,7 @@ impl Fixture {
     fn load(dir: &Path) -> Option<Self> {
         let meta_path = dir.join("meta.json");
         if !meta_path.exists() {
-            eprintln!(
+            mantle_testkit::skip!(
                 "skip: {} absent; generate with tools/prefill-fixtures in the Go reference",
                 meta_path.display()
             );
@@ -81,7 +81,7 @@ impl Fixture {
 fn load_root() -> Option<Root> {
     let root_path = fixture_root().join("meta.json");
     if !root_path.exists() {
-        eprintln!(
+        mantle_testkit::skip!(
             "skip: {} absent; generate with tools/prefill-fixtures in the Go reference",
             root_path.display()
         );
@@ -164,7 +164,7 @@ fn replay_all() -> usize {
         let stem = name.trim_end_matches(".mcf");
         let model_path = model_dir().join(name);
         if !model_path.exists() {
-            eprintln!("skip {name}: {} not present", model_path.display());
+            mantle_testkit::skip!("skip {name}: {} not present", model_path.display());
             continue;
         }
         let instance = load_model(&model_path, 0, &LoadOptions::default()).expect("load model");
@@ -223,7 +223,7 @@ fn prefill_state_equals_token_by_token() {
         let stem = name.trim_end_matches(".mcf");
         let model_path = model_dir().join(name);
         if !model_path.exists() {
-            eprintln!("skip {name}: {} not present", model_path.display());
+            mantle_testkit::skip!("skip {name}: {} not present", model_path.display());
             continue;
         }
         for &length in &[7usize, 17, 64, 257] {
@@ -313,7 +313,7 @@ fn chunk_size_invariance_follows_the_go_kernel_threshold() {
         let stem = name.trim_end_matches(".mcf");
         let model_path = model_dir().join(name);
         if !model_path.exists() {
-            eprintln!("skip {name}: {} not present", model_path.display());
+            mantle_testkit::skip!("skip {name}: {} not present", model_path.display());
             continue;
         }
         let quantized = stem.contains(".k4") || stem.contains(".q8");
@@ -407,7 +407,7 @@ fn disabled_batch_falls_back_exactly() {
     };
     let model_path = model_dir().join(name);
     if !model_path.exists() {
-        eprintln!("skip {name}: {} not present", model_path.display());
+        mantle_testkit::skip!("skip {name}: {} not present", model_path.display());
         return;
     }
     let dir = fixture_root()
@@ -465,7 +465,7 @@ fn prompt_tokens_per_second() {
     for name in models {
         let path = model_dir().join(name);
         if !path.exists() {
-            eprintln!("skip {name}: {} not present", path.display());
+            mantle_testkit::skip!("skip {name}: {} not present", path.display());
             continue;
         }
         let dir = fixture_root()

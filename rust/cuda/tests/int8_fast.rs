@@ -69,7 +69,7 @@ fn run(cuda: Cuda, path: &PathBuf, kernel: Int8Decode) -> Run {
 fn gate(env_key: &str, fallback: &str) {
     let path = PathBuf::from(std::env::var(env_key).unwrap_or_else(|_| fallback.to_string()));
     if !path.exists() {
-        eprintln!(
+        mantle_testkit::skip!(
             "skipping int8 gate: model {} does not exist",
             path.display()
         );
@@ -78,7 +78,7 @@ fn gate(env_key: &str, fallback: &str) {
     match Cuda::new() {
         Ok(_) => {}
         Err(error) if error.is_unavailable() => {
-            eprintln!("skipping int8 gate: {error}");
+            mantle_testkit::skip!("skipping int8 gate: {error}");
             return;
         }
         Err(error) => panic!("CUDA device exists but initialization failed: {error}"),

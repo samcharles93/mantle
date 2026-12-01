@@ -99,7 +99,7 @@ fn dspark_matches_go() {
 fn run_fixture(dir: &Path) {
     let path = dir.join("dspark_cases.json");
     let Ok(data) = std::fs::read(&path) else {
-        eprintln!(
+        mantle_testkit::skip!(
             "skip: {} absent; generate with tools/dspark-fixtures in the Go reference",
             path.display()
         );
@@ -109,7 +109,7 @@ fn run_fixture(dir: &Path) {
     let target = models_dir().join(&fixture.target);
     let draft = models_dir().join(&fixture.draft);
     if !target.exists() || !draft.exists() {
-        eprintln!("skip: {} or {} absent", target.display(), draft.display());
+        mantle_testkit::skip!("skip: {} or {} absent", target.display(), draft.display());
         return;
     }
 

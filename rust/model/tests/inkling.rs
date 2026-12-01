@@ -49,7 +49,7 @@ fn detection_exempts_inkling_from_the_moe_gate() {
 fn published_config_detects_and_parses() {
     let path = checkpoint().join("config.json");
     let Ok(raw) = std::fs::read(&path) else {
-        eprintln!("skip: {} not present", path.display());
+        mantle_testkit::skip!("skip: {} not present", path.display());
         return;
     };
     let mut cfg: HFConfig = load_hf_config_bytes(&raw).expect("parse config.json");

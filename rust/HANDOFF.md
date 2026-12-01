@@ -107,7 +107,8 @@ cargo bench --manifest-path ops/Cargo.toml --bench ops
 The two tiers are defined in [CUTOVER.md](CUTOVER.md#verification-gates-for-the-cutover-itself).
 Model-loading parity is the `full-parity` feature, not `#[ignore]`, and a missing
 fixture or model prints why it skipped (`cargo test -- --nocapture` to see it on a
-passing run).
+passing run). Set `MANTLE_STRICT_FIXTURES=1` to turn those skips into failures,
+which is what stops CI reporting green for a test that never ran.
 
 Shared test helpers live in [testkit/src/lib.rs](testkit/src/lib.rs), because
 Cargo compiles each `tests/*.rs` into its own crate and a helper cannot be shared

@@ -58,7 +58,7 @@ fn load() -> Option<FixtureFile> {
         .join("fixtures")
         .join("render_cases.json");
     let Ok(raw) = std::fs::read(&path) else {
-        eprintln!(
+        mantle_testkit::skip!(
             "skip: {} absent; generate with tools/tpl-fixtures in the Go reference",
             path.display()
         );

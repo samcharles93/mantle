@@ -9,7 +9,7 @@ use std::process::Command;
 fn benchmark_reports_one_run() {
     let model = model_dir().join("Qwen3-0.6B.k4.mcf");
     if !model.exists() {
-        eprintln!("skip: {} not present", model.display());
+        mantle_testkit::skip!("skip: {} not present", model.display());
         return;
     }
     let output = Command::new(env!("CARGO_BIN_EXE_mantle"))

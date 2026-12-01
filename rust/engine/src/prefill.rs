@@ -1856,7 +1856,7 @@ mod tests {
         let dir = std::env::var("MANTLE_MCF_DIR").unwrap_or_else(|_| "/work/models/mcf".into());
         let path = Path::new(&dir).join("Qwen3-0.6B.k4.mcf");
         if !path.exists() {
-            eprintln!("skip: {} not present", path.display());
+            mantle_testkit::skip!("skip: {} not present", path.display());
             return;
         }
         let instance = load_model(&path, 0, &LoadOptions::default()).expect("load model");

@@ -51,7 +51,7 @@ fn device_or_skip() -> Option<Cuda> {
     match Cuda::new() {
         Ok(cuda) => Some(cuda),
         Err(error) if error.is_unavailable() => {
-            eprintln!("skipping prefill device parity: {error}");
+            mantle_testkit::skip!("skipping prefill device parity: {error}");
             None
         }
         Err(error) => panic!("CUDA device exists but initialization failed: {error}"),
@@ -128,7 +128,7 @@ fn model_path(model_file: &str) -> PathBuf {
 /// `None` when something needed is absent, after saying why.
 fn load(model_file: &str, cases: &[Case]) -> Option<DeviceModel> {
     if cases.is_empty() {
-        eprintln!(
+        mantle_testkit::skip!(
             "skipping {model_file}: no fixtures under {}",
             fixture_root().display()
         );
@@ -136,7 +136,7 @@ fn load(model_file: &str, cases: &[Case]) -> Option<DeviceModel> {
     }
     let path = model_path(model_file);
     if !path.exists() {
-        eprintln!("skipping {model_file}: {} does not exist", path.display());
+        mantle_testkit::skip!("skipping {model_file}: {} does not exist", path.display());
         return None;
     }
     let cuda = device_or_skip()?;
@@ -340,7 +340,7 @@ fn untiled_attention_fallbacks_agree_with_tiled() {
         return;
     };
     let Some(ring) = cases.iter().find(|case| case.name == "ring") else {
-        eprintln!("skipping untiled fallback check: no ring fixture");
+        mantle_testkit::skip!("skipping untiled fallback check: no ring fixture");
         return;
     };
     let prompt: Vec<u32> = parse_list(&ring.meta["prompt_tokens"]);

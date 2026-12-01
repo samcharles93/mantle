@@ -101,7 +101,7 @@ impl Fixture {
     fn load(dir: &Path) -> Option<Self> {
         let meta_path = dir.join("meta.json");
         if !meta_path.exists() {
-            eprintln!(
+            mantle_testkit::skip!(
                 "skip: {} absent; generate with tools/lfm-fixtures in the Go reference",
                 meta_path.display()
             );
@@ -130,7 +130,7 @@ fn fixture_dir(name: &str) -> PathBuf {
 fn load_instance(name: &str) -> Option<Instance> {
     let meta_path = fixture_dir(name).join("meta.json");
     if !meta_path.exists() {
-        eprintln!(
+        mantle_testkit::skip!(
             "skip {name}: {} absent; generate with tools/lfm-fixtures in the Go reference",
             meta_path.display()
         );
@@ -140,7 +140,7 @@ fn load_instance(name: &str) -> Option<Instance> {
         serde_json::from_slice(&std::fs::read(&meta_path).expect("read meta.json")).expect("meta");
     let path = model_dir().join(&meta.model);
     if !path.exists() {
-        eprintln!("skip {name}: {} not present", path.display());
+        mantle_testkit::skip!("skip {name}: {} not present", path.display());
         return None;
     }
     Some(load_model(&path, 0, &LoadOptions::default()).expect("load model"))
@@ -148,11 +148,11 @@ fn load_instance(name: &str) -> Option<Instance> {
 
 fn run_forward(name: &str, require_exact: bool) {
     let Some(fixture) = Fixture::load(&fixture_dir(name)) else {
-        eprintln!("skip: no fixture for {name}");
+        mantle_testkit::skip!("skip: no fixture for {name}");
         return;
     };
     let Some(instance) = load_instance(name) else {
-        eprintln!("skip: model for {name} not present");
+        mantle_testkit::skip!("skip: model for {name} not present");
         return;
     };
     let mut model = Model::new(instance).expect("build forward model");
@@ -336,12 +336,12 @@ fn layer_tensors(layer: &Layer) -> Vec<TensorRef> {
 fn compare_loader(name: &str) {
     let dir = fixture_dir(name);
     let Some(text) = std::fs::read_to_string(dir.join("loader.json")).ok() else {
-        eprintln!("skip: no loader fixture for {name}");
+        mantle_testkit::skip!("skip: no loader fixture for {name}");
         return;
     };
     let expected: LoaderFixture = serde_json::from_str(&text).expect("parse loader.json");
     let Some(instance) = load_instance(name) else {
-        eprintln!("skip: model for {name} not present");
+        mantle_testkit::skip!("skip: model for {name} not present");
         return;
     };
 

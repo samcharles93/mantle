@@ -67,7 +67,7 @@ fn device_generation_matches_manual_loop_and_resets() {
     let cuda_probe = match Cuda::new() {
         Ok(cuda) => cuda,
         Err(error) if error.is_unavailable() => {
-            eprintln!("skip: {error}");
+            mantle_testkit::skip!("skip: {error}");
             return;
         }
         Err(error) => panic!("CUDA device exists but initialization failed: {error}"),
@@ -80,7 +80,7 @@ fn device_generation_matches_manual_loop_and_resets() {
     for name in ["Qwen3-0.6B.k4.mcf", "LFM3-1.7B.q8.mcf"] {
         let path = dir.join(name);
         if !path.exists() {
-            eprintln!("skip: {} not present", path.display());
+            mantle_testkit::skip!("skip: {} not present", path.display());
             continue;
         }
         let options = DeviceOptions {

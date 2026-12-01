@@ -58,7 +58,7 @@ impl Fixture {
     fn load(dir: &Path) -> Option<Self> {
         let meta_path = dir.join("meta.json");
         if !meta_path.exists() {
-            eprintln!(
+            mantle_testkit::skip!(
                 "skip: {} absent; generate with tools/forward-fixtures in the Go reference",
                 meta_path.display()
             );
@@ -90,7 +90,7 @@ fn run_case(name: &str, exact: bool) -> Option<String> {
     let fixture = Fixture::load(&fixture_dir(name))?;
     let model_path = model_dir().join(&fixture.meta.model);
     if !model_path.exists() {
-        eprintln!("skip {name}: {} not present", model_path.display());
+        mantle_testkit::skip!("skip {name}: {} not present", model_path.display());
         return None;
     }
     let instance = load_model(&model_path, 0, &LoadOptions::default()).expect("load model");
@@ -220,7 +220,7 @@ fn model_drives_the_generation_loop() {
     };
     let model_path = model_dir().join(&fixture.meta.model);
     if !model_path.exists() {
-        eprintln!("skip: {} not present", model_path.display());
+        mantle_testkit::skip!("skip: {} not present", model_path.display());
         return;
     }
     let instance = load_model(&model_path, 0, &LoadOptions::default()).expect("load model");
@@ -248,7 +248,7 @@ fn rejects_tokens_outside_the_vocabulary() {
     };
     let model_path = model_dir().join(&fixture.meta.model);
     if !model_path.exists() {
-        eprintln!("skip: {} not present", model_path.display());
+        mantle_testkit::skip!("skip: {} not present", model_path.display());
         return;
     }
     let instance = load_model(&model_path, 0, &LoadOptions::default()).expect("load model");
@@ -277,7 +277,7 @@ fn rejects_positions_past_the_context() {
     };
     let model_path = model_dir().join(&fixture.meta.model);
     if !model_path.exists() {
-        eprintln!("skip: {} not present", model_path.display());
+        mantle_testkit::skip!("skip: {} not present", model_path.display());
         return;
     }
     let instance = load_model(&model_path, 1, &LoadOptions::default()).expect("load model");
@@ -306,7 +306,7 @@ fn qwen3_decode_tokens_per_second() {
     };
     let model_path = model_dir().join(&fixture.meta.model);
     if !model_path.exists() {
-        eprintln!("skip: {} not present", model_path.display());
+        mantle_testkit::skip!("skip: {} not present", model_path.display());
         return;
     }
     let instance = load_model(&model_path, 0, &LoadOptions::default()).expect("load model");

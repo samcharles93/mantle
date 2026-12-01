@@ -36,7 +36,7 @@ fn device_or_skip() -> Option<Cuda> {
     match Cuda::new() {
         Ok(cuda) => Some(cuda),
         Err(error) if error.is_unavailable() => {
-            eprintln!("skipping CUDA parity: {error}");
+            mantle_testkit::skip!("skipping CUDA parity: {error}");
             None
         }
         Err(error) => panic!("CUDA device exists but initialization failed: {error}"),
@@ -84,12 +84,12 @@ impl Case {
 fn cases_or_skip(op: &str) -> Option<Vec<Case>> {
     let root = fixtures_root();
     if !root.is_dir() {
-        eprintln!("skipping {op}: no fixtures at {}", root.display());
+        mantle_testkit::skip!("skipping {op}: no fixtures at {}", root.display());
         return None;
     }
     let op_dir = root.join(op);
     let Ok(entries) = fs::read_dir(&op_dir) else {
-        eprintln!("skipping {op}: no case directory at {}", op_dir.display());
+        mantle_testkit::skip!("skipping {op}: no case directory at {}", op_dir.display());
         return None;
     };
     let mut dirs: Vec<PathBuf> = entries
@@ -112,7 +112,7 @@ fn cases_or_skip(op: &str) -> Option<Vec<Case>> {
         });
     }
     if cases.is_empty() {
-        eprintln!("skipping {op}: no cases");
+        mantle_testkit::skip!("skipping {op}: no cases");
         return None;
     }
     Some(cases)

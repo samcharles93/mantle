@@ -40,7 +40,7 @@ fn check_model(path: &Path) {
         // A zeroed or truncated container is a data problem, not a parser
         // failure. Report it and keep checking the rest of the corpus.
         Err(mcf::McfError::InvalidMagic) => {
-            eprintln!("skipping {}: invalid MCF magic", path.display());
+            mantle_testkit::skip!("skipping {}: invalid MCF magic", path.display());
             return;
         }
         Err(err) => panic!("{}: cannot open: {err}", path.display()),

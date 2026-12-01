@@ -172,7 +172,7 @@ mod tests {
     fn quant_method_names_the_family() {
         let path = model_dir().join("Qwen3-0.6B.k4.mcf");
         if !path.exists() {
-            eprintln!("skip: {} not present", path.display());
+            mantle_testkit::skip!("skip: {} not present", path.display());
             return;
         }
         let file = File::map(&path).expect("map");

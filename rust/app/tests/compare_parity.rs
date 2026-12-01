@@ -23,7 +23,7 @@ const TEXT: &str =
 fn compare_prints_what_go_prints() {
     let go = go_bin();
     if !go.exists() {
-        eprintln!("skip: Go binary {} not present", go.display());
+        mantle_testkit::skip!("skip: Go binary {} not present", go.display());
         return;
     }
     let (reference, candidate) = (
@@ -32,7 +32,7 @@ fn compare_prints_what_go_prints() {
     );
     for path in [&reference, &candidate] {
         if !path.exists() {
-            eprintln!("skip: {} not present", path.display());
+            mantle_testkit::skip!("skip: {} not present", path.display());
             return;
         }
     }

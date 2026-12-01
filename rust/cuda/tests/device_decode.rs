@@ -42,7 +42,7 @@ fn device_or_skip() -> Option<Cuda> {
     match Cuda::new() {
         Ok(cuda) => Some(cuda),
         Err(error) if error.is_unavailable() => {
-            eprintln!("skipping device decode parity: {error}");
+            mantle_testkit::skip!("skipping device decode parity: {error}");
             None
         }
         Err(error) => panic!("CUDA device exists but initialization failed: {error}"),
@@ -53,7 +53,7 @@ fn device_or_skip() -> Option<Cuda> {
 fn qwen3_device_decode_matches_go_cuda() {
     let dir = fixture_dir();
     if !dir.join("meta.txt").exists() {
-        eprintln!(
+        mantle_testkit::skip!(
             "skipping device decode parity: no fixture at {}",
             dir.display()
         );
@@ -61,7 +61,7 @@ fn qwen3_device_decode_matches_go_cuda() {
     }
     let model = model_path();
     if !model.exists() {
-        eprintln!(
+        mantle_testkit::skip!(
             "skipping device decode parity: model {} does not exist",
             model.display()
         );
@@ -223,7 +223,7 @@ fn unsupported_option_is_typed() {
     };
     let model = model_path();
     if !model.exists() {
-        eprintln!("skip: {} does not exist", model.display());
+        mantle_testkit::skip!("skip: {} does not exist", model.display());
         return;
     }
     let result = DeviceModel::load(

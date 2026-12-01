@@ -37,7 +37,7 @@ fn gemma3_batched_prefill_tracks_token_by_token() {
     ] {
         let path = model_dir().join(name);
         if !path.exists() {
-            eprintln!("skip: {} not present", path.display());
+            mantle_testkit::skip!("skip: {} not present", path.display());
             continue;
         }
         for length in [7usize, 17, 64, 257, 700] {

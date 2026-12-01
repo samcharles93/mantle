@@ -49,7 +49,7 @@ fn device_or_skip() -> Option<Cuda> {
     match Cuda::new() {
         Ok(cuda) => Some(cuda),
         Err(error) if error.is_unavailable() => {
-            eprintln!("skipping LFM3 device parity: {error}");
+            mantle_testkit::skip!("skipping LFM3 device parity: {error}");
             None
         }
         Err(error) => panic!("CUDA device exists but initialization failed: {error}"),
@@ -78,12 +78,12 @@ fn run_lfm3(tag: &str) {
     let _guard = GPU_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let dir = fixture_root().join(tag);
     if !dir.join("meta.txt").exists() {
-        eprintln!("skipping LFM3 {tag}: no fixture at {}", dir.display());
+        mantle_testkit::skip!("skipping LFM3 {tag}: no fixture at {}", dir.display());
         return;
     }
     let model_path = model_for(tag);
     if !model_path.exists() {
-        eprintln!(
+        mantle_testkit::skip!(
             "skipping LFM3 {tag}: model {} does not exist",
             model_path.display()
         );

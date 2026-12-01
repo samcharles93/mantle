@@ -25,7 +25,7 @@ fn tiny_checkpoint_matches_the_inventory_exactly() {
     let config_path = dir.join("config.json");
     let weights_path = dir.join("model.safetensors");
     if !config_path.exists() || !weights_path.exists() {
-        eprintln!(
+        mantle_testkit::skip!(
             "skip: {} not present; run rust/oracle/inkling/gen_tiny.py",
             dir.display()
         );
@@ -98,7 +98,7 @@ fn published_checkpoint_matches_the_inventory_exactly() {
             "MANTLE_INKLING_DIR is set but {} has no config.json or shards",
             dir.display()
         );
-        eprintln!("skip: {} not present", dir.display());
+        mantle_testkit::skip!("skip: {} not present", dir.display());
         return;
     }
     let config =

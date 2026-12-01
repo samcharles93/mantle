@@ -46,7 +46,7 @@ fn fixture_root() -> PathBuf {
 fn load_instance(name: &str) -> Option<Instance> {
     let path = model_dir().join(format!("{name}.mcf"));
     if !path.exists() {
-        eprintln!("skip {name}: {} not present", path.display());
+        mantle_testkit::skip!("skip {name}: {} not present", path.display());
         return None;
     }
     Some(load_model(&path, 0, &LoadOptions::default()).expect("load model"))
@@ -94,7 +94,7 @@ impl Fixture {
     fn load(dir: &Path) -> Option<Self> {
         let meta_path = dir.join("meta.json");
         if !meta_path.exists() {
-            eprintln!(
+            mantle_testkit::skip!(
                 "skip: {} absent; generate with tools/falcon-fixtures in the Go reference",
                 meta_path.display()
             );
@@ -122,11 +122,11 @@ type MambaCapture = BTreeMap<(usize, usize), (Vec<f32>, Vec<f32>)>;
 
 fn run_forward(name: &str) {
     let Some(fixture) = Fixture::load(&fixture_root().join(name)) else {
-        eprintln!("skip: no forward fixture for {name}");
+        mantle_testkit::skip!("skip: no forward fixture for {name}");
         return;
     };
     let Some(instance) = load_instance(name) else {
-        eprintln!("skip: model for {name} not present");
+        mantle_testkit::skip!("skip: model for {name} not present");
         return;
     };
     let mut model = Model::new(instance).expect("build forward model");
@@ -355,11 +355,11 @@ fn falcon_forward_matches_go() {
 #[test]
 fn falcon_prefill_falls_back_and_matches() {
     let Some(fixture) = Fixture::load(&fixture_root().join(MODEL)) else {
-        eprintln!("skip: no forward fixture for {MODEL}");
+        mantle_testkit::skip!("skip: no forward fixture for {MODEL}");
         return;
     };
     let Some(instance) = load_instance(MODEL) else {
-        eprintln!("skip: model for {MODEL} not present");
+        mantle_testkit::skip!("skip: model for {MODEL} not present");
         return;
     };
     let mut model = Model::new(instance).expect("build forward model");
@@ -389,7 +389,7 @@ fn falcon_prefill_falls_back_and_matches() {
 #[test]
 fn reset_zeroes_mamba_state() {
     let Some(instance) = load_instance(MODEL) else {
-        eprintln!("skip: model for {MODEL} not present");
+        mantle_testkit::skip!("skip: model for {MODEL} not present");
         return;
     };
     let mut model = Model::new(instance).expect("build forward model");
@@ -581,7 +581,7 @@ fn compare_loader(name: &str) {
     let text = match std::fs::read_to_string(fixture_root().join("loader.json")) {
         Ok(text) => text,
         Err(_) => {
-            eprintln!("skip: no loader manifest");
+            mantle_testkit::skip!("skip: no loader manifest");
             return;
         }
     };
@@ -591,11 +591,11 @@ fn compare_loader(name: &str) {
         .iter()
         .find(|m| m.file == format!("{name}.mcf"))
     else {
-        eprintln!("skip: {name} not in loader manifest");
+        mantle_testkit::skip!("skip: {name} not in loader manifest");
         return;
     };
     let Some(instance) = load_instance(name) else {
-        eprintln!("skip: model for {name} not present");
+        mantle_testkit::skip!("skip: model for {name} not present");
         return;
     };
     let cfg = &instance.config;

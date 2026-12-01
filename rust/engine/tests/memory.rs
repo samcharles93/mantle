@@ -70,7 +70,7 @@ fn loading_weights_does_not_copy_them_onto_the_heap() {
         return;
     }
     if !cfg!(target_os = "linux") {
-        eprintln!(
+        mantle_testkit::skip!(
             "skip: resident-anonymous measurement reads /proc/self/status, which is Linux only"
         );
         return;
@@ -79,7 +79,7 @@ fn loading_weights_does_not_copy_them_onto_the_heap() {
     for (name, bound) in CASES {
         let path = model_dir().join(name);
         if !path.exists() {
-            eprintln!("skip {name}: {} not present", path.display());
+            mantle_testkit::skip!("skip {name}: {} not present", path.display());
             continue;
         }
         let output = Command::new(&exe)

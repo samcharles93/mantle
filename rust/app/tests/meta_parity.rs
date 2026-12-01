@@ -35,7 +35,7 @@ fn run(bin: &PathBuf, args: &[&str], env: &[(&str, &str)]) -> String {
 fn show_matches_go() {
     let go = go_bin();
     if !go.exists() {
-        eprintln!("skip: Go binary {} not present", go.display());
+        mantle_testkit::skip!("skip: Go binary {} not present", go.display());
         return;
     }
     let rust = PathBuf::from(env!("CARGO_BIN_EXE_mantle"));
@@ -47,7 +47,7 @@ fn show_matches_go() {
     ] {
         let path = model_dir().join(name);
         if !path.exists() {
-            eprintln!("skip: {} not present", path.display());
+            mantle_testkit::skip!("skip: {} not present", path.display());
             continue;
         }
         let path = path.to_string_lossy().into_owned();
@@ -64,12 +64,12 @@ fn show_matches_go() {
 fn list_models_matches_go() {
     let go = go_bin();
     if !go.exists() {
-        eprintln!("skip: Go binary {} not present", go.display());
+        mantle_testkit::skip!("skip: Go binary {} not present", go.display());
         return;
     }
     let dir = model_dir();
     if !dir.is_dir() {
-        eprintln!("skip: {} not present", dir.display());
+        mantle_testkit::skip!("skip: {} not present", dir.display());
         return;
     }
     let dir = dir.to_string_lossy().into_owned();

@@ -3088,7 +3088,7 @@ mod tests {
     fn load(file: &str) -> Option<Instance> {
         let path = model_dir().join(file);
         if !path.exists() {
-            eprintln!("skip: {} not present", path.display());
+            mantle_testkit::skip!("skip: {} not present", path.display());
             return None;
         }
         Some(load_model(&path, 0, &LoadOptions::default()).expect("load model"))
@@ -3102,7 +3102,7 @@ mod tests {
     fn q8_weights_stay_in_the_mapping() {
         let path = model_dir().join("LFM3-1.7B.q8.mcf");
         if !path.exists() {
-            eprintln!("skip: {} not present", path.display());
+            mantle_testkit::skip!("skip: {} not present", path.display());
             return;
         }
         let on_disk = load_model(&path, 0, &LoadOptions::default()).expect("load on disk");
@@ -3194,7 +3194,7 @@ mod tests {
     fn dense_loader_matches_go_fixture() {
         let path = fixture_path();
         if !path.exists() {
-            eprintln!("skip: {} not generated", path.display());
+            mantle_testkit::skip!("skip: {} not generated", path.display());
             return;
         }
         let text = std::fs::read_to_string(&path).expect("read loader fixture");
@@ -3204,7 +3204,7 @@ mod tests {
         for expected in models {
             let file = expected["file"].as_str().expect("model file");
             let Some(instance) = load(file) else {
-                eprintln!("skip: {file} not present");
+                mantle_testkit::skip!("skip: {file} not present");
                 continue;
             };
             let ours = manifest(file, &instance);

@@ -47,7 +47,7 @@ fn pack(bin: &Path, input: &Path, output: &Path, flags: &[&str]) {
 fn pack_is_byte_identical_to_go() {
     let go = go_bin();
     if !go.exists() {
-        eprintln!("skip: Go binary {} not present", go.display());
+        mantle_testkit::skip!("skip: Go binary {} not present", go.display());
         return;
     }
     let rust = PathBuf::from(env!("CARGO_BIN_EXE_mantle"));
@@ -63,7 +63,7 @@ fn pack_is_byte_identical_to_go() {
     for (name, flags) in cases {
         let input = hf_dir().join(name);
         if !input.exists() {
-            eprintln!("skip: {} not present", input.display());
+            mantle_testkit::skip!("skip: {} not present", input.display());
             continue;
         }
         let want = scratch.join("go.mcf");

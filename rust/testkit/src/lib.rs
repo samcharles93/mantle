@@ -162,6 +162,25 @@ pub fn go_bin() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/work/apps/mantle-go/bin/mantle"))
 }
 
+/// Skip a test with a reason, and fail instead when `MANTLE_STRICT_FIXTURES` is set.
+///
+/// For the `eprintln!`-then-`return` sites, keeping their wording.
+///
+/// It fires for every reason a test cannot run, not only a missing fixture: a
+/// CUDA device that is unavailable and a fixture directory with no cases also
+/// route through here. `MANTLE_STRICT_FIXTURES` is therefore all-or-nothing. It
+/// asserts that nothing was skipped, which is what CI wants; it does not assert
+/// that a specific model or a GPU was present, so a CPU-only runner needs the
+/// CUDA tiers excluded rather than only the models present.
+#[macro_export]
+macro_rules! skip {
+    ($($arg:tt)*) => {{
+        if ::std::env::var_os("MANTLE_STRICT_FIXTURES").is_some() {
+            panic!($($arg)*);
+        }
+        eprintln!($($arg)*);
+    }};
+}
 #[cfg(test)]
 mod tests {
     use super::*;
