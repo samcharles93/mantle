@@ -52,6 +52,9 @@ from an earlier session:
      Always `--release` (debug is more than ten times slower).
    - One parity tier on the machine at a time. Check `ps` first; if another
      agent's tier is running, wait for it or reuse its result at the same commit.
+     Stop any earlier run in that worktree before launching, and give each run its
+     own log file: appending a second run to the same log makes two green results
+     indistinguishable from one and the pass count a sum that belongs to neither.
    - In a fresh worktree the fixture directories are missing (gitignored) and the
      Go comparisons self-skip, so symlink them first:
      `ln -s /work/apps/mantle/rust/engine/fixtures <worktree>/rust/engine/fixtures`.

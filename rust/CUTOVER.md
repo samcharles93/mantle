@@ -64,10 +64,12 @@ shells out to `curl` instead of linking TLS (ADR-014); CUDA parity is behaviour
 parity, not device coverage (ADR-015); MoE is **deferred past the cutover**, so M1
 and M2 are not closeout blockers.
 
-Status 2026-12-01: the workspace default tier is 608 passed / 0 failed and the
-strict Go-parity tier is 183 passed / 0 failed at `deb2570`, the first run covering
-the shared-path refactor and the closeout commits together. V3, V4, A3, C3, U1-U3
-and X1 remain.
+Status 2026-12-01: the workspace default tier is 608 passed / 0 failed at
+`deb2570`. The strict Go-parity tier is green at `deb2570` with no count recorded,
+because that log holds two appended runs and 183 across 31 binaries is their sum;
+the last clean single run is 174 passed / 0 failed across 26 binaries at `8f58ce0`,
+which `deb2570` differs from by docs and a one-line test fix. V3, V4, A3, C3,
+U1-U3 and X1 remain.
 
 Ordering: C1 and A1 and V1-V2 first because they need no checkpoint and no GPU;
 then V3-V4 and A2-A3 (one checkpoint each); C2 and C3; then U1-U3; M1-M2 last
