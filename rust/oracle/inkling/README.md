@@ -95,8 +95,9 @@ loader can be developed against real names (`model.llm.attn_res.…`,
 `layers.N.attn.wq_du.weight`, …). `tiny-model/tiny.mcf` (1.7 MiB) is the committed container the engine tests
 load; it was built from this directory with `mantle pack --input tiny-model
 --output tiny-model/tiny.mcf --dedup` (64-byte tensor alignment), including the
-perturbed learned constants. `inspect` reports `inkling2_loop_text`. `run` still stops at
-"moe models are not supported by this runtime" until the loader work (A1).
+perturbed learned constants. `inspect` reports `inkling2_loop_text`. `run` still refuses the architecture
+in the loader's `ensure_supported_arch` until the forward driver exists; the
+container itself validates against the shared inventory.
 
 ## Regenerating
 
