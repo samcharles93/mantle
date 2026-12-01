@@ -284,6 +284,20 @@ Recorded from the first review pass so the next stage does not relitigate them:
   difference from SiLU. The reference accumulates experts per expert across
   tokens; `routed_experts` accumulates per token across experts, within the
   same f32 tolerance.
+- The block states the model appends are the **inputs** of the boundary layers
+  (0, 3, 6 and 9 at a block size of 3), not their outputs: the loop appends
+  `hidden_states` before reassigning it to the layer's output. The final input
+  stack is those four tensors plus the last layer's output. Reconstructing it
+  from the boundary outputs moves the final logits by 0.50.
+- The block attention residual attends over rows per position. Its shared op
+  takes one position's rows, so a sequence call must loop positions; the stack
+  rows are full-sequence tensors. The epsilon is the block class's default
+  1e-6, not the config's `rms_norm_eps`.
+- The output norm, `unembed` and the logit softcap are covered end to end by
+  the final logits capture. The tiny head is 64 rows and untrimmed, so the
+  published 200,058 trim boundary is not exercised. The softcap changes the
+  fixture logits by at most 4.8e-5, which is why the logits gate uses a 1e-6
+  tolerance rather than 1e-5.
 - The oracle captures every attention pre-processing step separately (bias,
   plain/scaled/log-scaled L2 clips, log scale, sink), so a wrong mechanism is
   localised without falling back to the layer diff.
@@ -387,6 +401,11 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
     selection weights 4.8e-7 to 9.5e-7, and the post-MLP convolution 2.8e-9 to
     4.2e-9. The raw MLP input is 4.2e-3 to 8.4e-3 off; the contiguous-halves
     reading of `w13` is 1.2e-2 to 1.6e-2 off.
+  - final input attention, output norm, head and logit softcap: the block
+    residual is 2.4e-7 and the logits 1.5e-7 at a 1e-6 tolerance. Using the
+    boundary layers' outputs instead of their inputs is 0.50 off, the partial
+    state alone is 0.60, a dropped final norm weight 5.7e-2, and a dropped
+    softcap 4.8e-5.
 - Next, in order: the softcapped MoE, the final input attention, the head trim,
   and the pass-1 layer diff. The post-attention and post-MLP convolutions share
   the gated static primitive and wait for inputs the layer diff will supply.

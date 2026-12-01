@@ -59,8 +59,17 @@ pub fn exact_sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-/// Softcapped SwiGLU unit: `cap_g * tanh(gate / cap_g) * sigmoid(gate) *
-/// cap_u * tanh(up / cap_u)`.
+/// Softcap: `cap * tanh(x / cap)`.
+///
+/// Used by the logit head and both factors of the softcapped SwiGLU. `cap`
+/// must be finite and non-zero; callers validate it.
+#[inline]
+pub fn softcap(x: f32, cap: f32) -> f32 {
+    cap * (x / cap).tanh()
+}
+
+/// Softcapped SwiGLU unit: `softcap(gate, cap_g) * sigmoid(gate) *
+/// softcap(up, cap_u)`.
 ///
 /// The sigmoid sees the raw gate and the caps bound only the two linear
 /// factors. This is not SiLU: `silu(gate) * up` leaves the gate unbounded.
@@ -68,7 +77,7 @@ pub fn exact_sigmoid(x: f32) -> f32 {
 /// that before calling.
 #[inline]
 pub fn softcapped_swiglu(gate: f32, up: f32, gate_cap: f32, up_cap: f32) -> f32 {
-    gate_cap * (gate / gate_cap).tanh() * exact_sigmoid(gate) * up_cap * (up / up_cap).tanh()
+    softcap(gate, gate_cap) * exact_sigmoid(gate) * softcap(up, up_cap)
 }
 
 /// `Gelu` (`ops.go:142`), the `gelu_pytorch_tanh` approximation:
@@ -124,6 +133,14 @@ mod tests {
         assert_eq!(exact_sigmoid(0.0), 0.5);
         assert!((exact_sigmoid(1.0) - 0.731_058_6).abs() < 1e-6);
         assert!((exact_sigmoid(-1.0) - 0.268_941_4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn softcap_bounds_large_values() {
+        assert_eq!(softcap(0.0, 30.0), 0.0);
+        assert!((softcap(1.0, 30.0) - 0.999_629_6).abs() < 1e-6);
+        assert!((softcap(1000.0, 30.0) - 30.0).abs() < 1e-4);
+        assert!((softcap(-1000.0, 30.0) + 30.0).abs() < 1e-4);
     }
 
     #[test]

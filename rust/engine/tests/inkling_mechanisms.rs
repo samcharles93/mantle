@@ -8,9 +8,10 @@ mod common;
 
 use mantle_engine::inkling::{F32Tensor, InklingWeights};
 use mantle_ops::{
-    DynamicConvGeometry, MoeGeometry, RelativeBiasGeometry, RouterGeometry, l2_clip_headwise,
-    log_scale_positions, relative_position_bias, rms_norm, rms0, routed_experts,
-    scaled_l2_clip_headwise, short_conv_dynamic, short_conv_static, topk_router,
+    DynamicConvGeometry, MoeGeometry, RelativeBiasGeometry, RouterGeometry,
+    block_attention_residual, l2_clip_headwise, log_scale_positions, relative_position_bias,
+    rms_norm, rms0, routed_experts, scaled_l2_clip_headwise, short_conv_dynamic, short_conv_static,
+    softcap, topk_router,
 };
 use mantle_testkit::max_abs_diff_checked;
 use serde_json::Value;
@@ -23,6 +24,11 @@ const PROJECTION_TOL: f32 = 1e-5;
 /// to a captured tensor. The 24-token value norm measures 4.8e-7, a few ulps;
 /// the smallest wrong-source error any such gate asserts against is 0.18.
 const ELEMENTWISE_TOL: f32 = 1e-5;
+
+/// Largest accepted deviation for the final attention, output norm, head and
+/// logit softcap. The softcap changes the fixture's logits by at most 4.8e-5,
+/// so this gate uses 1e-6 to keep a dropped softcap visible.
+const FINAL_TOL: f32 = 1e-6;
 
 /// Largest accepted deviation for the relative-bias contraction. Its four-term
 /// dot products land within 6e-9, while the smallest wrong-input error is
@@ -1367,4 +1373,151 @@ fn softcapped_moe_matches_the_reference() {
             "layer {layer} halves-layout error {layout_error:.3e} is not above the tolerance"
         );
     }
+}
+
+/// Runs the block attention residual over a `[rows, seq, hidden]` stack, one
+/// position at a time: the residual attends over the rows at each position.
+/// The stack rows are full-sequence tensors, and the epsilon is the block
+/// class's default 1e-6, not the config's `rms_norm_eps`.
+fn block_residual_seq(
+    weights: &InklingWeights,
+    stack: &[Vec<f32>],
+    query: &[f32],
+    seq: usize,
+) -> Vec<f32> {
+    let hidden = weights.config.hidden_size;
+    let mut out = vec![0.0f32; seq * hidden];
+    for position in 0..seq {
+        let range = position * hidden..(position + 1) * hidden;
+        let rows: Vec<&[f32]> = stack.iter().map(|row| &row[range.clone()]).collect();
+        let mut slot = vec![0.0f32; hidden];
+        block_attention_residual(&rows, query, 1e-6, &mut slot).expect("block residual");
+        out[range].copy_from_slice(&slot);
+    }
+    out
+}
+
+/// The final input attention, the output norm, the head and the logit softcap.
+///
+/// The final block attention reads the block states appended during the model
+/// loop. Those are the layer **inputs** at the block-boundary layers, not
+/// their outputs: the reference appends `hidden_states` before reassigning it
+/// to the layer's output. The last layer's output is the partial state. The
+/// gate reconstructs that stack, runs the final query, normalises with the
+/// output norm, projects through `unembed` and applies the logit softcap,
+/// then compares against the captured `model.final_input` and the final
+/// logits. The tiny head is 64 rows, so the published 200,058 trim boundary
+/// is not exercised.
+#[test]
+fn final_input_and_logits_match_the_reference() {
+    let weights = weights();
+    let doc = common::tiny_reference();
+    let pass = common::tiny_pass(&doc, 0);
+    let seq = common::seq_len(&doc);
+    let config = &weights.config;
+    let hidden = config.hidden_size;
+    let vocab = config.vocab_size;
+    let last_layer = config.num_hidden_layers - 1;
+    let stride = config.n_layers_per_attn_res_block;
+    assert!(stride > 0 && vocab > 0);
+    assert_eq!(
+        config.vocab_size, config.unpadded_vocab_size,
+        "the tiny head is untrimmed, so the trim boundary is unexercised"
+    );
+    let block_layers: Vec<usize> = (0..config.num_hidden_layers)
+        .filter(|layer| layer % stride == 0)
+        .collect();
+
+    let query = weights
+        .f32_tensor("model.llm.attn_res.output_query")
+        .expect("final input query");
+    assert_eq!(query.shape, vec![hidden as u64]);
+    let norm = weights
+        .f32_tensor("model.llm.norm.weight")
+        .expect("output norm");
+    let unembed = weights
+        .f32_tensor("model.llm.unembed.weight")
+        .expect("unembed");
+    assert_eq!(unembed.shape, vec![vocab as u64, hidden as u64]);
+    let cap = config.final_logit_softcapping as f32;
+
+    // The appended states are the inputs of the boundary layers.
+    let mut stack: Vec<Vec<f32>> = block_layers
+        .iter()
+        .map(|&layer| common::step_input(pass, layer))
+        .collect();
+    stack.push(common::json_values(&pass["steps"][last_layer]["output"]));
+    let rows = stack.len();
+    let final_out = block_residual_seq(&weights, &stack, &query.values, seq);
+    let expected_final = common::mechanism_values(pass, "model.final_input");
+    let final_diff = max_abs_diff_checked(&final_out, &expected_final, "final input");
+
+    let normed = norm_flat(&weights, &norm, &final_out);
+    let mut logits = common::project_seq(&unembed, &normed, seq);
+    for value in &mut logits {
+        *value = softcap(*value, cap);
+    }
+    let expected_logits = common::json_values(&pass["logits"]);
+    let logits_diff = max_abs_diff_checked(&logits, &expected_logits, "logits");
+
+    // The boundary layers' outputs are the wrong block states.
+    let mut wrong_stack: Vec<Vec<f32>> = block_layers
+        .iter()
+        .map(|&layer| common::json_values(&pass["steps"][layer]["output"]))
+        .collect();
+    wrong_stack.push(common::json_values(&pass["steps"][last_layer]["output"]));
+    let wrong_final = block_residual_seq(&weights, &wrong_stack, &query.values, seq);
+    let wrong_normed = norm_flat(&weights, &norm, &wrong_final);
+    let mut wrong_logits = common::project_seq(&unembed, &wrong_normed, seq);
+    for value in &mut wrong_logits {
+        *value = softcap(*value, cap);
+    }
+    let boundary_outputs =
+        max_abs_diff_checked(&wrong_logits, &expected_logits, "boundary outputs");
+
+    // Only the partial state, dropping the block stack.
+    let partial_stack = vec![stack.last().expect("partial state").clone()];
+    let partial_only = block_residual_seq(&weights, &partial_stack, &query.values, seq);
+    let partial_normed = norm_flat(&weights, &norm, &partial_only);
+    let mut partial_logits = common::project_seq(&unembed, &partial_normed, seq);
+    for value in &mut partial_logits {
+        *value = softcap(*value, cap);
+    }
+    let dropped_stack = max_abs_diff_checked(&partial_logits, &expected_logits, "partial only");
+
+    // The final norm without its learned weight.
+    let unweighted = norm_flat_unweighted(&weights, &final_out);
+    let mut weight_logits = common::project_seq(&unembed, &unweighted, seq);
+    for value in &mut weight_logits {
+        *value = softcap(*value, cap);
+    }
+    let dropped_weight = max_abs_diff_checked(&weight_logits, &expected_logits, "unweighted norm");
+
+    // Logits without the softcap.
+    let raw_logits = common::project_seq(&unembed, &normed, seq);
+    let no_softcap = max_abs_diff_checked(&raw_logits, &expected_logits, "no softcap");
+
+    println!(
+        "final input: rows {rows}, final {final_diff:.3e}, logits {logits_diff:.3e}, boundary \
+         outputs {boundary_outputs:.3e}, partial only {dropped_stack:.3e}, dropped norm weight \
+         {dropped_weight:.3e}, no softcap {no_softcap:.3e}, cap {cap}"
+    );
+    assert!(final_diff < FINAL_TOL, "final input {final_diff:.3e}");
+    assert!(logits_diff < FINAL_TOL, "logits {logits_diff:.3e}");
+    assert!(
+        FINAL_TOL < boundary_outputs,
+        "boundary-output error {boundary_outputs:.3e} is not above the tolerance"
+    );
+    assert!(
+        FINAL_TOL < dropped_stack,
+        "partial-only error {dropped_stack:.3e} is not above the tolerance"
+    );
+    assert!(
+        FINAL_TOL < dropped_weight,
+        "dropped-weight error {dropped_weight:.3e} is not above the tolerance"
+    );
+    assert!(
+        FINAL_TOL < no_softcap,
+        "no-softcap error {no_softcap:.3e} is not above the tolerance"
+    );
 }

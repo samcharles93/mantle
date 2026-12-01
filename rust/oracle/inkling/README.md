@@ -83,7 +83,8 @@ dynamic convolution's `static_w` is still all zeros, so its static tap
 orientation is unit-test-only; the router's selection bias is all zeros, so its
 selection-only role is unit-tested; and the post-attention convolution has no
 pre-conv capture. The post-MLP convolution does have one, which is what lets a
-gate cover the MoE end to end.
+gate cover the MoE end to end. The tiny head is 64 rows and untrimmed, so the
+published 200,058 head-trim boundary is not exercised here.
 
 ## The tiny checkpoint
 
