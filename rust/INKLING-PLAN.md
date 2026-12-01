@@ -76,26 +76,67 @@ relative bias or sink input in the attention path.
 
 ### B. Expert format (one decision)
 
+#### Trained precision is the reference
+
+The published checkpoint mixes four storage precisions on purpose. Each tensor's
+trained format records how much precision the model needs there, so the
+quantisation path starts from that map, never from a uniform method. Measured
+from `Inkling-2-Mini.mcf` (1170 tensors, 18.78 GiB):
+
+| Trained format | Tensors | GiB | What it says |
+| --- | --- | --- | --- |
+| f32 | block-attention residual queries, cross-pass queries, router bias | 0.001 | selection and control signals; kept at full precision even next to 4-bit experts |
+| bf16 | router gate, loop controllers | 0.053 | routing decisions; tiny and sensitive |
+| bf16 | attention projections (`wq_du`, `wo_ud`, `gate_attn`, `wk_dv`, `wv_dv`, `wr_du`) | 1.218 | dense path the trainer chose not to quantise |
+| bf16 | `embed`, `unembed` (201,024 x 2,304 each) | 1.725 | the only large bf16 tensors |
+| NVFP4 (E2M1, E4M3 scale per 16, per-expert factor) | routed experts, layers 0-19 | 10.679 | quantisation-aware 4-bit; this *is* the trained weight |
+| MXFP8 (E4M3, E8M0 scale per 32) | routed experts, layers 20-23 | 3.916 | the last four layers were deliberately kept at 8 bits |
+| bf16 | vision tower, MTP drafter | 0.593, 0.592 | outside the text decoder |
+
+Rules that follow from the map, binding on every container route:
+
+1. Native storage is exact. NVFP4 and MXFP8 stay in their published layout
+   (ADR-012); the runtime decodes them, the container never re-grids them.
+2. f32 control tensors, the router gate and bias, and the loop controllers keep
+   their trained format in every container. Together they are 54 MiB.
+3. A tensor never moves to a different format at equal or lower bits without a
+   measured search. NVFP4 to `k4`/`gq4` is a re-grid (block 16 to 32,
+   non-uniform E2M1 levels to a uniform grid) at about the same size, so it is
+   strictly worse than native and is not a route.
+4. The MXFP8 layers are not demoted to 4 bits by default. The trainer spent 8
+   bits there; going lower is a search result with a measured cost, never an
+   assumption.
+5. Reductions are measured with `mantle compare` against the exact native
+   decode (`mcf::native_experts::decode_to_bf16`), not against a re-quantised
+   copy.
+
+What that means for the 3060: the text decoder is 17.59 GiB at trained
+precision, of which the experts are 14.59 GiB. The experts alone exceed the
+12 GiB card, so no container that respects rules 1-4 fits it. A 12 GiB
+container has to take experts below their trained precision, which is the B4
+search with rules 2-5 as hard constraints. The faithful container runs on the
+CPU (carina's 47 GiB) or a card with at least about 20 GiB.
+
 | Route | What it needs | Fidelity | GPU fit |
 | --- | --- | --- | --- |
-| B1 Pack-time requant to k4/gq4 | nothing new, but the route changed when `pack` started storing experts natively: `pack --dequant-experts` (bf16 experts, about 53 GB on disk as an intermediate) then `quantize --method k4`. `pack --cast` is keep/f16/bf16 only and cannot produce a k4 container on its own | lossy against 4-bit-trained weights; first end-to-end run only | no |
-| B2 Native NVFP4 and MXFP8 dtypes (0x80, 0x81; research 4A.7 route 2) | MCF spec entry, reader/writer, pack passthrough, CPU decode kernels, later CUDA | exact to the HF checkpoint | no (19.5 GB) |
+| ~~B1 Pack-time requant to k4/gq4~~ | retired 2026-12-02: `pack --dequant-experts` then uniform `quantize --method k4` ignores the trained precision map, re-grids the NVFP4 experts at no size gain and demotes the MXFP8 layers to 4 bits. `--dequant-experts` stays only to produce a bf16 reference for `compare` | | |
+| B2 Native NVFP4 and MXFP8 dtypes (0x80, 0x81; research 4A.7 route 2) | done: MCF spec entry, reader/writer, pack passthrough, `decode_to_bf16`. Open: CPU expert matvec that reads the native layout (exact against `decode_to_bf16`), then the loader accepts the dtypes instead of refusing them (`engine/src/loader.rs:353`, `:3296`); later CUDA | exact to the HF checkpoint | no (17.59 GiB text decoder) |
 | ~~B3 IQ3_S import as a versioned MCF dtype~~ | rejected 2026-12-01: quantising a quantisation is not a path worth having. The GGUF IQ3_S file is a yardstick for speed and quality, never a source. | | |
 | B4 Mantle-native GSQ-RCO search (finish the Go start in Rust) | assignment search, codebook search, per-tensor budget; quantize already consumes their JSON | depends on the search quality | yes if under about 3.3 bpw |
 
-B1 unblocks an end-to-end CPU run of the real architecture immediately and
-retires the most risk. B2 is the faithful long-term format for the model as
-published. B3 is the only route that runs Sam's exact file and gives a like-for-
-like llama.cpp comparison on the 3060. B4 is the only route that keeps Mantle a
-quantiser rather than an importer, and it is the largest piece of new research.
+B2 is the faithful format and the first end-to-end run: the native container
+already exists, so the missing piece is the CPU expert kernel, not a bf16
+detour. B4 is the only route to the 3060, because it is the only one that can
+lower expert precision deliberately; it runs under the rules above and is the
+largest piece of new research.
 
-Recommendation: A0..A2 and B1 first (CPU, lossy, architecture proven against the
-HF oracle). The GPU container is then a quantisation problem of the original
-weights, not an import problem: see [QUANT-PLAN.md](QUANT-PLAN.md). The source
-is always the published checkpoint; `mantle pack` now dequantises its NVFP4 and
-MXFP8 experts to bf16 on import, so the container holds weights and never a
-quantised quant. The llama.cpp IQ3_S container is a speed and quality yardstick
-only.
+Recommendation: A0..A2 and the B2 runtime first (CPU, exact, architecture
+proven against the HF oracle on the published weights). The GPU container is
+then a B4 search over the trained precision map: see
+[QUANT-PLAN.md](QUANT-PLAN.md). The source is always the published checkpoint;
+`mantle pack` stores its NVFP4 and MXFP8 experts natively by default, and
+`--dequant-experts` exists only for a bf16 `compare` reference. The llama.cpp
+IQ3_S container is a speed and quality yardstick only.
 
 ### C. GPU execution
 
@@ -649,7 +690,10 @@ get no runtime fields until the code that reads them exists.
 
 ## Open decisions
 
-1. Expert format route (B1/B2/B3/B4 above). Needed before any expert kernels.
+1. Settled 2026-12-02: B2 native for the faithful container, B4 under the
+   trained-precision rules for the 3060. B1 is retired and B3 rejected. Open
+   within B4: how far below trained precision each expert layer may go, which
+   only a measured search can answer.
 2. Whether a GGUF-derived dtype belongs in MCF (B3), or MCF stays independent of
    llama.cpp formats and the GPU route is B4 instead.
 3. Whether the HF checkpoint (19.5 GB, `thinkingmachines/Inkling-2-Mini`) is

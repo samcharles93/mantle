@@ -169,10 +169,14 @@ Go commit `599c250`. See [gemm/benchmarks.csv](gemm/benchmarks.csv) for timings.
 
 Requirements, the expert-format decision and the unit breakdown are in
 [INKLING-PLAN.md](INKLING-PLAN.md) and, for the container, [QUANT-PLAN.md](QUANT-PLAN.md). Short version: the architecture is about 90
-percent of the work and format-independent; the 12 GiB card only holds a
-3-bit-class container, so the faithful NVFP4/MXFP8 checkpoint (19.5 GB) is a
-CPU-only target and the GPU baseline needs IQ3_S import (B3) or a Mantle-native
-GSQ-RCO search (B4). The Go tree's GGUF reader transcodes Q8_0 only and is
+percent of the work and format-independent. Quantisation starts from the
+trained precision map (f32 control tensors, bf16 dense path, NVFP4 experts in
+layers 0-19, MXFP8 experts in layers 20-23), never from a uniform method: the
+faithful container is the native one (B2, 17.59 GiB text decoder, CPU until the
+card is larger), and the 12 GiB card needs a measured GSQ-RCO search (B4) that
+keeps the control tensors frozen and lowers experts below trained precision
+only where measured. B1 (bf16 then uniform k4) is retired and B3 (IQ3_S import)
+rejected. The Go tree's GGUF reader transcodes Q8_0 only and is
 unwired; the assignment/codebook/budget flags exist in both quantizers, the
 search that produces their input does not.
 

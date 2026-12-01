@@ -74,6 +74,30 @@ Two requirements follow:
 - **Rank-3 experts must be decodable per slice** so a grouped expert GEMM reads 8 experts at
   3 bits without materialising anything.
 
+## 3a. Constraints from the trained precision map
+
+The checkpoint's per-tensor formats are the starting point for every candidate (the map and
+the rules are in [INKLING-PLAN.md](INKLING-PLAN.md), "Trained precision is the reference").
+The search treats them as hard constraints, not hints:
+
+- f32 control tensors, the router gate and bias, and the loop controllers are frozen at their
+  trained format (54 MiB). They are never in the allocation's choice set.
+- Each tensor's trained format is its precision ceiling. No assignment promotes a tensor above
+  it, because there is no information to recover: an NVFP4 expert stored as `q8` costs twice
+  the bytes for the same weights.
+- Each expert tensor's baseline option is its native format at zero added error. Every lower
+  option is scored against the exact native decode, so the cost table measures what the
+  reduction loses relative to the trained weight, not relative to another quantisation.
+- The MXFP8 layers (20-23) and the NVFP4 layers (0-19) are separate groups in the allocation,
+  because the trainer already treated them differently.
+- The bf16 dense tensors (embeddings, attention) enter the allocation with their own bf16
+  ceiling and are reduced only where the measured cost per byte beats an expert reduction.
+
+The arithmetic that forces the search: the text decoder is 17.59 GiB at trained precision and
+the experts alone are 14.59 GiB, so an 11 GiB container must take expert bits below trained
+precision. Where it does so is exactly what the search decides; a uniform method decides it by
+accident.
+
 ## 4. The search itself
 
 Per the design note, the search is external tooling. Its requirements, in the order the
@@ -115,7 +139,8 @@ when the pattern is a linear followed by a norm, but must be verified per archit
 ## 5. Acceptance gates for Inkling on carina
 
 1. Container at most 11 GiB with q4 KV at 96k context (the llama.cpp baseline is 10.6 GiB).
-2. `compare` against the dequantised bf16 checkpoint, reference cached, on held-out text:
+2. `compare` against the exact native decode of the published checkpoint, reference
+   cached, on held-out text:
    mean KL and top-1 agreement bounds set by measurement (ADR-010), not guessed, with the
    llama.cpp IQ3_S result recorded as the yardstick.
 3. Greedy text on three prompts is coherent and matches one of the published quants in
@@ -131,7 +156,7 @@ when the pattern is a linear followed by a norm, but must be verified per archit
 | Q0 | Reference cache and batch compare | numbers identical to the current per-run path; one JSON row per candidate |
 | Q1 | Rank-3 expert quantisation: codecs, `quantize`, loader slicing | an expert-stacked tensor quantises and decodes per slice, byte-exact round trip |
 | Q2 | Provenance in `ModelInfo` extras; protected-tensor enforcement | `inspect` shows the method and budget; a low-bit embedding assignment is refused |
-| Q3 | Baseline container: mixed recipe (embeddings/head q8, backbone 4 to 6 bit, experts 3 bit) via existing methods | at most 11 GiB; `compare` numbers recorded as the baseline to beat |
+| Q3 | Baseline container under the section 3a constraints: control tensors frozen, nothing promoted, expert reductions per layer group, bf16 dense reduced only where measured cheaper | at most 11 GiB; `compare` numbers recorded as the baseline to beat |
 | Q4 | Allocation with calibrated reconstruction costs | beats Q3's KL at equal bytes |
 | Q5 | Codebook learning for `uq2`/`uq3` | beats Q4 at equal bytes, or is dropped on evidence |
 | Q6 | Expert-aware allocation | beats Q5 at equal bytes |
