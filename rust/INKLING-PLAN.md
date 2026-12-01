@@ -186,6 +186,12 @@ Recorded from the first review pass so the next stage does not relitigate them:
 - The forward on the published container needs native NVFP4/MXFP8 expert
   decode (the B2 kernel work). A1 gates on the tiny container only; running the
   real weights is a later stage.
+- The value-norm gate starts from the captured `v_proj.sconv` output, and the k
+  clip gate from the captured `k_proj.sconv` output, because the convolutions
+  are a later unit. The normed-attention-input rule for k and v therefore
+  closes only at the convolution gate: it must project the normed input,
+  convolve, then norm. Do not read a green value-norm gate as proof that the
+  value path takes the right input.
 - The oracle captures every attention pre-processing step separately (bias,
   plain/scaled/log-scaled L2 clips, log scale, sink), so a wrong mechanism is
   localised without falling back to the layer diff.
@@ -231,10 +237,13 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
 - Gated against the pass-1 captures: the sink projection on layer 0
   (`max|diff|` 1.2e-7 at 1e-5), which fixed the input question: the sink reads
   the normed attention input. The gate takes `rms_norm_eps` from the loaded
-  config and asserts the raw-input error exceeds its tolerance.
-- Next, in order: value norm, q clip (both forms), k clip, rel clip, relative
-  bias; then the four convolution states, the softcapped MoE, the final input
-  attention, the head trim, and the pass-1 layer diff.
+  config and asserts the raw-input error (4.96e-4) exceeds its tolerance.
+- Gated: the value norm on layers 0, 3, 5 and 11 (`max|diff|` 2.38e-7 at
+  1e-6), starting from the captured value-convolution output; the L2-form
+  error is 1.8 to 2.1 and the wrong-source error 3.3 to 4.8.
+- Next, in order: q clip (both forms), k clip, rel clip, relative bias; then
+  the four convolution states, the softcapped MoE, the final input attention,
+  the head trim, and the pass-1 layer diff.
 - Not started and needed before the layer diff: the wiring decision (extend
   `Layer`/`Instance`, whose `ffn_up`/`ffn_gate`/`ffn_down` and `attn_norm` are
   mandatory and have no Inkling tensor, or a separate Inkling model), and the

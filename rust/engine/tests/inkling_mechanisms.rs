@@ -6,11 +6,16 @@
 
 mod common;
 
-use mantle_engine::inkling::{InklingWeights, rms_norm};
+use mantle_engine::inkling::{InklingWeights, rms_norm, rms0};
+use mantle_testkit::max_abs_diff_checked;
 
 /// Largest accepted deviation for gates that run a dense projection. A 64-term
 /// f32 dot product against torch's CPU linear lands around 1e-7.
 const PROJECTION_TOL: f32 = 1e-5;
+
+/// Largest accepted deviation for gates that apply an elementwise norm or clip
+/// to a captured tensor.
+const ELEMENTWISE_TOL: f32 = 1e-6;
 
 fn weights() -> InklingWeights {
     InklingWeights::open(common::tiny_container()).expect("load tiny container")
@@ -63,4 +68,73 @@ fn layer0_sink_matches_the_reference() {
         PROJECTION_TOL < wrong,
         "wrong-input error {wrong:.3e} does not exceed the {PROJECTION_TOL:.0e} tolerance"
     );
+}
+
+/// The unweighted value norm after the value convolution, `rms0(v; rms_norm_eps)`.
+///
+/// The convolution is the next unit, so this gate starts from the captured
+/// `v_proj.sconv` output and checks the norm alone. Sliding and full layers
+/// both use the config epsilon here; the block stack's literal 1e-6 is a
+/// different call site.
+#[test]
+fn value_norm_matches_the_reference() {
+    let weights = weights();
+    let doc = common::tiny_reference();
+    let pass = common::tiny_pass(&doc, 0);
+    let eps = weights.config.rms_norm_eps as f32;
+    for layer in [0usize, 3, 5, 11] {
+        let kv_heads = weights.config.kv_heads_for(layer);
+        let head_dim = weights.config.head_dim_for(layer);
+        let conv = common::mechanism_values(
+            pass,
+            &format!("model.layers.{layer}.self_attn.v_proj.sconv"),
+        );
+        let expected =
+            common::mechanism_values(pass, &format!("model.layers.{layer}.self_attn.v_proj.norm"));
+        let other = common::mechanism_values(
+            pass,
+            &format!("model.layers.{layer}.self_attn.k_proj.sconv"),
+        );
+        assert_eq!(conv.len(), 7 * kv_heads * head_dim);
+        assert_eq!(conv.len(), expected.len());
+        assert_eq!(conv.len(), other.len());
+
+        let mut got = vec![0.0f32; conv.len()];
+        let mut wrong_source = vec![0.0f32; conv.len()];
+        let mut wrong_form = vec![0.0f32; conv.len()];
+        for head in 0..conv.len() / head_dim {
+            let range = head * head_dim..(head + 1) * head_dim;
+            rms0(&mut got[range.clone()], &conv[range.clone()], eps);
+            rms0(&mut wrong_source[range.clone()], &other[range.clone()], eps);
+            // The L2 form normalises by the sum with a fixed 1e-6, not the
+            // mean square with the config epsilon.
+            let scale =
+                1.0 / (conv[range.clone()].iter().map(|v| v * v).sum::<f32>() + 1e-6).sqrt();
+            for (slot, value) in wrong_form[range.clone()]
+                .iter_mut()
+                .zip(&conv[range.clone()])
+            {
+                *slot = value * scale;
+            }
+        }
+        let diff = max_abs_diff_checked(&got, &expected, "value norm");
+        let source = max_abs_diff_checked(&wrong_source, &expected, "wrong source");
+        let form = max_abs_diff_checked(&wrong_form, &expected, "l2 form");
+        println!(
+            "value norm layer {layer}: max |diff| {diff:.3e}, wrong source {source:.3e}, \
+             l2 form {form:.3e}"
+        );
+        assert!(
+            diff < ELEMENTWISE_TOL,
+            "layer {layer} value norm {diff:.3e}"
+        );
+        assert!(
+            ELEMENTWISE_TOL < source,
+            "layer {layer} wrong-source error {source:.3e} is not above the tolerance"
+        );
+        assert!(
+            ELEMENTWISE_TOL < form,
+            "layer {layer} L2-form error {form:.3e} is not above the tolerance"
+        );
+    }
 }
