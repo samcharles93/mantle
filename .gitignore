@@ -25,3 +25,7 @@ gha-creds-*.json
 scratchpad/
 traces/
 .sisyphus/
+
+# Python bytecode from the oracle fixture generators.
+__pycache__/
+*.pyc

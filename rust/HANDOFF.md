@@ -122,6 +122,26 @@ no call site changed. The shared readers assert a whole-element file length: the
 engine parity suites checked that before the helpers merged and it is the case
 that catches a truncated or half-regenerated fixture.
 
+### Residuals from the helper merge
+
+Both are open, and the first is why that change is not yet proven.
+
+**`max_abs_diff` in `cuda` is unverified here by construction.** `rust/Cargo.toml`
+excludes `cuda`, so none of the workspace test runs compiles the four CUDA test
+files, and the shared `max_abs_diff` now asserts equal lengths where
+`cuda/tests/lfm3_device.rs` and `cuda/tests/prefill_device.rs` previously
+compared the shared prefix across nine call sites. The change is deliberate and
+stricter, but no gate on this machine exercises it. Run
+`cd rust/cuda && cargo test` on a device host before treating it as proven. If a
+CUDA fixture carries trailing data, the assert fires there and nowhere else.
+
+**`argmax` on an empty slice now returns 0 instead of panicking** in
+`cuda/tests/generate_device.rs` and `engine/tests/gemma_prefill.rs`, whose
+`f32::NEG_INFINITY` folds returned 0. The leading-NaN tie-break changed for those
+two files as well: the seed freezes at index 0 where the fold let a later finite
+value win. Both are pinned by `testkit/src/lib.rs` tests rather than by the
+suites that call it, so a future edit there should keep the unit tests green.
+
 The default tier pins the forward pass against the last committed Rust run, not
 against Go: `rust/testdata/greedy_qwen3-0.6b-k4.json` holds the greedy tokens and
 one logits hash per row. Regenerate it only when the arithmetic changed on
