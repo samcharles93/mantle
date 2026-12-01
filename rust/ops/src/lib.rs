@@ -12,6 +12,10 @@
 //! reproduce the Hugging Face Inkling-2 reference in `modeling_inkling2.py` and
 //! carry their own unit tests; they are architecture-agnostic building blocks
 //! shared by model forwards, not Inkling-specific code.
+//!
+//! `vision` is the image and video preprocessing ported from
+//! `internal/backend/simd/vision_image.go`, gated on fixtures the Go reference
+//! dumped rather than on a checkpoint.
 
 pub mod activations;
 pub mod attention;
@@ -26,6 +30,7 @@ pub mod position;
 pub mod reduce;
 pub mod rope;
 pub mod softmax;
+pub mod vision;
 
 mod gomath;
 
@@ -41,3 +46,4 @@ pub use position::{RelativeBiasGeometry, log_scale_positions, relative_position_
 pub use reduce::{dot, dot_scalar};
 pub use rope::{apply_rope, apply_rope_scalar};
 pub use softmax::softmax;
+pub use vision::{PreprocessConfig, process_images, process_video_frames};
