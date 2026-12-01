@@ -1,0 +1,341 @@
+//! Inkling-2-Mini expert weight import: NVFP4 and MXFP8 stacked expert tensors
+//! dequantised to bf16, ported from transformers'
+//! `Inkling2LoopDequantizeExperts`.
+//!
+//! Both formats store all experts in one tensor, expert-major. Per expert the
+//! rows are contiguous.
+//!
+//! - NVFP4: `packed` is U8 with two E2M1 codes per byte (the even element in
+//!   the low nibble), `scale` is float8 E4M3 with one scale per 16 values, and
+//!   a per-expert factor `amax[e] / denominator` multiplies the result.
+//! - MXFP8: `packed` is float8 E4M3 values with one power-of-two scale byte per
+//!   32 values, whose value is `2^(scale - 127)`.
+//!
+//! Dequantisation is exact in f32; the bf16 output rounds once.
+
+use crate::error::{McfError, Result};
+use crate::fp::bf16_from_f32;
+use crate::fp8::{E2M1_VALUES, e4m3_to_f32};
+
+/// Which checkpoint expert format a tensor uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertFormat {
+    /// Codes packed two per byte, E4M3 block scale per 16, per-expert factor.
+    NvFp4,
+    /// E4M3 values, E8M0 block scale per 32.
+    MxFp8,
+}
+
+impl ExpertFormat {
+    /// Values per block: the scale divisor.
+    pub fn block(self) -> usize {
+        match self {
+            Self::NvFp4 => 16,
+            Self::MxFp8 => 32,
+        }
+    }
+
+    /// Output columns for a packed row of `packed_cols` bytes.
+    pub fn columns(self, packed_cols: usize) -> usize {
+        match self {
+            Self::NvFp4 => packed_cols * 2,
+            Self::MxFp8 => packed_cols,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NvFp4 => "NVFP4",
+            Self::MxFp8 => "MXFP8",
+        }
+    }
+}
+
+/// One stacked expert tensor and the companion payloads its format needs.
+#[derive(Clone, Copy, Debug)]
+pub struct ExpertTensor<'a> {
+    pub format: ExpertFormat,
+    /// Codes: two E2M1 per byte (NVFP4) or one E4M3 per byte (MXFP8).
+    pub packed: &'a [u8],
+    /// E4M3 scale per 16 values (NVFP4) or an E8M0 scale byte per 32 (MXFP8).
+    pub scale: &'a [u8],
+    /// Per-expert `amax`, NVFP4 only.
+    pub amax: Option<&'a [f32]>,
+    /// NVFP4 per-expert factor denominator.
+    pub denominator: f32,
+    pub experts: usize,
+    pub rows: usize,
+    pub packed_cols: usize,
+}
+
+/// Dequantises a stacked expert tensor into little-endian bf16 bytes.
+///
+/// `out` must hold `experts * rows * cols * 2` bytes, `cols` coming from
+/// [`ExpertFormat::columns`].
+pub fn dequantize_experts_to_bf16(t: &ExpertTensor<'_>, out: &mut [u8]) -> Result<()> {
+    let ExpertTensor {
+        format,
+        packed,
+        scale,
+        amax,
+        denominator,
+        experts,
+        rows,
+        packed_cols,
+    } = *t;
+    let cols = format.columns(packed_cols);
+    let block = format.block();
+    if experts == 0 || rows == 0 || packed_cols == 0 {
+        return Err(McfError::InvalidInput(
+            "mcf: expert tensor has an empty dimension",
+        ));
+    }
+    if !cols.is_multiple_of(block) {
+        return Err(McfError::InvalidInput(
+            "mcf: expert columns are not whole scale blocks",
+        ));
+    }
+    let scale_cols = cols / block;
+    let want_packed = experts
+        .checked_mul(rows)
+        .and_then(|n| n.checked_mul(packed_cols))
+        .ok_or(McfError::InvalidInput("mcf: expert tensor too large"))?;
+    if packed.len() != want_packed {
+        return Err(McfError::InvalidInput(
+            "mcf: expert packed payload size mismatch",
+        ));
+    }
+    let want_scale = experts
+        .checked_mul(rows)
+        .and_then(|n| n.checked_mul(scale_cols))
+        .ok_or(McfError::InvalidInput("mcf: expert tensor too large"))?;
+    if scale.len() != want_scale {
+        return Err(McfError::InvalidInput(
+            "mcf: expert scale payload size mismatch",
+        ));
+    }
+    let want_out = experts
+        .checked_mul(rows)
+        .and_then(|n| n.checked_mul(cols))
+        .and_then(|n| n.checked_mul(2))
+        .ok_or(McfError::InvalidInput("mcf: expert tensor too large"))?;
+    if out.len() != want_out {
+        return Err(McfError::InvalidInput(
+            "mcf: expert output buffer size mismatch",
+        ));
+    }
+    let factors: Option<Vec<f32>> = match format {
+        ExpertFormat::NvFp4 => {
+            let amax = amax.ok_or(McfError::InvalidInput("mcf: NVFP4 experts need amax"))?;
+            if amax.len() != experts {
+                return Err(McfError::InvalidInput("mcf: NVFP4 amax count mismatch"));
+            }
+            if !denominator.is_finite() || denominator == 0.0 {
+                return Err(McfError::InvalidInput(
+                    "mcf: NVFP4 denominator is not usable",
+                ));
+            }
+            Some(amax.iter().map(|a| a / denominator).collect())
+        }
+        ExpertFormat::MxFp8 => None,
+    };
+
+    for e in 0..experts {
+        let factor = factors.as_ref().map_or(1.0, |f| f[e]);
+        let packed_base = e * rows * packed_cols;
+        let scale_base = e * rows * scale_cols;
+        let out_base = e * rows * cols * 2;
+        for r in 0..rows {
+            let prow = &packed[packed_base + r * packed_cols..packed_base + (r + 1) * packed_cols];
+            let srow = &scale[scale_base + r * scale_cols..scale_base + (r + 1) * scale_cols];
+            let orow = &mut out[out_base + r * cols * 2..out_base + (r + 1) * cols * 2];
+            for c in 0..cols {
+                let value = match format {
+                    ExpertFormat::NvFp4 => {
+                        let byte = prow[c / 2];
+                        let code = if c % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                        E2M1_VALUES[usize::from(code)] * e4m3_to_f32(srow[c / block]) * factor
+                    }
+                    ExpertFormat::MxFp8 => {
+                        e4m3_to_f32(prow[c]) * pow2(i32::from(srow[c / block]) - 127)
+                    }
+                };
+                let bits = bf16_from_f32(value).to_le_bytes();
+                orow[c * 2] = bits[0];
+                orow[c * 2 + 1] = bits[1];
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pow2(exponent: i32) -> f32 {
+    if exponent >= -126 {
+        f32::from_bits(((exponent + 127) as u32) << 23)
+    } else if exponent >= -149 {
+        f32::from_bits(1u32 << (exponent + 149))
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fp::bf16_to_f32;
+
+    #[allow(clippy::too_many_arguments)]
+    fn dequant(
+        format: ExpertFormat,
+        packed: &[u8],
+        scale: &[u8],
+        amax: Option<&[f32]>,
+        denominator: f32,
+        experts: usize,
+        rows: usize,
+        packed_cols: usize,
+        out: &mut [u8],
+    ) -> Result<()> {
+        let t = ExpertTensor {
+            format,
+            packed,
+            scale,
+            amax,
+            denominator,
+            experts,
+            rows,
+            packed_cols,
+        };
+        dequantize_experts_to_bf16(&t, out)
+    }
+
+    fn read_bf16(bytes: &[u8], index: usize) -> f32 {
+        bf16_to_f32(u16::from_le_bytes([bytes[index * 2], bytes[index * 2 + 1]]))
+    }
+
+    #[test]
+    fn nvfp4_decodes_codes_scales_and_the_expert_factor() {
+        // One expert, one row, 16 values: packed 8 bytes, one E4M3 scale.
+        let mut packed = [0u8; 8];
+        // Codes 0..15 in order: even elements low nibble, odd high nibble.
+        for (i, byte) in packed.iter_mut().enumerate() {
+            *byte = (2 * i) as u8 | (((2 * i + 1) as u8) << 4);
+        }
+        let scale = [0x38u8]; // 1.0
+        let amax = [2.0f32];
+        let mut out = vec![0u8; 16 * 2];
+        dequant(
+            ExpertFormat::NvFp4,
+            &packed,
+            &scale,
+            Some(&amax),
+            1.0,
+            1,
+            1,
+            8,
+            &mut out,
+        )
+        .expect("dequant");
+        let want = [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        ];
+        // The per-expert factor is amax / denominator = 2.
+        for (c, &v) in want.iter().enumerate() {
+            assert_eq!(read_bf16(&out, c), v * 2.0, "col {c}");
+        }
+    }
+
+    #[test]
+    fn nvfp4_applies_a_per_expert_factor() {
+        // Two experts, one row, 16 values of code 1 (0.5), scale 1.0, amax 4/1.
+        let mut packed = [0u8; 16];
+        packed.fill(0x22); // both nibbles code 2 = 1.0
+        let scale = [0x38u8; 2]; // 1.0 per expert row
+        let amax = [4.0f32, 8.0];
+        let mut out = vec![0u8; 2 * 16 * 2];
+        dequant(
+            ExpertFormat::NvFp4,
+            &packed,
+            &scale,
+            Some(&amax),
+            2.0,
+            2,
+            1,
+            8,
+            &mut out,
+        )
+        .expect("dequant");
+        // amax / denominator: 4 / 2 = 2 for the first expert, 8 / 2 = 4.
+        assert_eq!(read_bf16(&out, 0), 2.0);
+        assert_eq!(read_bf16(&out, 16), 4.0);
+    }
+
+    #[test]
+    fn mxfp8_uses_the_e8m0_power_of_two_scale() {
+        let packed = [0x38u8; 32]; // 1.0 values
+        let scale = [127u8]; // 2^0
+        let mut out = vec![0u8; 32 * 2];
+        dequant(
+            ExpertFormat::MxFp8,
+            &packed,
+            &scale,
+            None,
+            1.0,
+            1,
+            1,
+            32,
+            &mut out,
+        )
+        .expect("dequant");
+        assert_eq!(read_bf16(&out, 0), 1.0);
+        let scale = [128u8]; // 2^1
+        dequant(
+            ExpertFormat::MxFp8,
+            &packed,
+            &scale,
+            None,
+            1.0,
+            1,
+            1,
+            32,
+            &mut out,
+        )
+        .expect("dequant");
+        assert_eq!(read_bf16(&out, 0), 2.0);
+    }
+
+    #[test]
+    fn shape_and_size_mismatches_are_refused() {
+        let packed = [0u8; 8];
+        let scale = [0x78u8];
+        let mut out = vec![0u8; 16 * 2];
+        assert!(
+            dequant(
+                ExpertFormat::NvFp4,
+                &packed,
+                &scale,
+                None,
+                1.0,
+                1,
+                1,
+                8,
+                &mut out
+            )
+            .is_err()
+        );
+        assert!(
+            dequant(
+                ExpertFormat::NvFp4,
+                &packed,
+                &scale,
+                Some(&[1.0]),
+                1.0,
+                1,
+                1,
+                8,
+                &mut out[..16]
+            )
+            .is_err()
+        );
+    }
+}

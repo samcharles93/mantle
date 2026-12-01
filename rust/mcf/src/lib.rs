@@ -38,7 +38,9 @@ mod audio_tokenizer;
 mod compressed_tensors;
 mod dtype;
 mod error;
+mod experts;
 mod fp;
+mod fp8;
 mod gq;
 mod header;
 mod le;
@@ -66,7 +68,9 @@ pub use compressed_tensors::{
 };
 pub use dtype::DType;
 pub use error::{McfError, Result};
+pub use experts::{ExpertFormat, ExpertTensor, dequantize_experts_to_bf16};
 pub use fp::{bf16_from_f32, bf16_to_f32, float32_to_fp16, fp16_to_f32};
+pub use fp8::{E2M1_VALUES, e4m3_to_f32};
 pub use gq::{
     GQPayloadLayout, decode_gq_row, encode_gq_payload, encode_gq_tensor, gq_dtype, gq_name,
     gq_params, gq_payload_layout_for, is_gq_dtype,

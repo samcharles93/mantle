@@ -63,7 +63,7 @@ relative bias or sink input in the attention path.
 | --- | --- | --- | --- |
 | B1 Pack-time requant to k4/gq4 | nothing new; `pack --cast` then `quantize` | lossy against 4-bit-trained weights; first end-to-end run only | no |
 | B2 Native NVFP4 and MXFP8 dtypes (0x80, 0x81; research 4A.7 route 2) | MCF spec entry, reader/writer, pack passthrough, CPU decode kernels, later CUDA | exact to the HF checkpoint | no (19.5 GB) |
-| B3 IQ3_S import as a versioned MCF dtype | dtype code, block layout, decode kernels; no requantisation | exact to the GGUF Sam runs; llama.cpp is the oracle | yes |
+| ~~B3 IQ3_S import as a versioned MCF dtype~~ | rejected 2026-12-01: quantising a quantisation is not a path worth having. The GGUF IQ3_S file is a yardstick for speed and quality, never a source. | | |
 | B4 Mantle-native GSQ-RCO search (finish the Go start in Rust) | assignment search, codebook search, per-tensor budget; quantize already consumes their JSON | depends on the search quality | yes if under about 3.3 bpw |
 
 B1 unblocks an end-to-end CPU run of the real architecture immediately and
@@ -73,11 +73,12 @@ like llama.cpp comparison on the 3060. B4 is the only route that keeps Mantle a
 quantiser rather than an importer, and it is the largest piece of new research.
 
 Recommendation: A0..A2 and B1 first (CPU, lossy, architecture proven against the
-HF oracle). The GPU container is then a quantisation problem, not an import
-problem: see [QUANT-PLAN.md](QUANT-PLAN.md) for the optimisation requirements
-(search, rank-3 experts, native low-bit kernels, acceptance gates). B3 stays as
-the fastest yardstick (import the file llama.cpp already runs) but is no longer
-the recommended end state.
+HF oracle). The GPU container is then a quantisation problem of the original
+weights, not an import problem: see [QUANT-PLAN.md](QUANT-PLAN.md). The source
+is always the published checkpoint; `mantle pack` now dequantises its NVFP4 and
+MXFP8 experts to bf16 on import, so the container holds weights and never a
+quantised quant. The llama.cpp IQ3_S container is a speed and quality yardstick
+only.
 
 ### C. GPU execution
 
