@@ -34,7 +34,9 @@ pub mod vision;
 
 mod gomath;
 
-pub use activations::{exact_sigmoid, gelu, sigmoid, silu, softcap, softcapped_swiglu, softplus};
+pub use activations::{
+    exact_sigmoid, fast_softcap, gelu, sigmoid, silu, softcap, softcapped_swiglu, softplus,
+};
 pub use attention::{block_attention_residual, block_attention_residual_multi};
 pub use clip::{l2_clip_headwise, scaled_l2_clip_headwise};
 pub use conv::{DynamicConvGeometry, short_conv_dynamic, short_conv_static};

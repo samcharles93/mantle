@@ -68,6 +68,15 @@ pub fn softcap(x: f32, cap: f32) -> f32 {
     cap * (x / cap).tanh()
 }
 
+/// Softcap with the fast tanh: `cap * fast_tanh(x / cap)`.
+///
+/// This is the arithmetic the Go-derived decoders use. Reference comparisons
+/// use [`softcap`], whose std `tanh` is exact.
+#[inline]
+pub fn fast_softcap(x: f32, cap: f32) -> f32 {
+    cap * fast_tanh(x / cap)
+}
+
 /// Softcapped SwiGLU unit: `softcap(gate, cap_g) * sigmoid(gate) *
 /// softcap(up, cap_u)`.
 ///
@@ -133,6 +142,19 @@ mod tests {
         assert_eq!(exact_sigmoid(0.0), 0.5);
         assert!((exact_sigmoid(1.0) - 0.731_058_6).abs() < 1e-6);
         assert!((exact_sigmoid(-1.0) - 0.268_941_4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fast_softcap_matches_the_inline_form() {
+        for (x, cap) in [
+            (0.0f32, 30.0f32),
+            (1.0, 30.0),
+            (100.0, 30.0),
+            (-100.0, 30.0),
+        ] {
+            let want = fast_tanh(x / cap) * cap;
+            assert_eq!(fast_softcap(x, cap).to_bits(), want.to_bits(), "x={x}");
+        }
     }
 
     #[test]

@@ -322,10 +322,11 @@ Recorded from the first review pass so the next stage does not relitigate them:
   `loader.rs`, `Instance`/`Layer` and the forward; a reference implementation
   lives in `engine/tests/common` only where the production code cannot be
   reached yet, and is replaced when it can.
-- The "shared softcap" claim was overstated: `ops::softcap` uses std `tanh`,
-  while `forward.rs` and `prefill.rs` still inline `fast_tanh(v / cap) * cap`.
-  Until they are consolidated there are three copies and two tanh choices;
-  do not call it a shared op.
+- There are two softcap variants and they are not interchangeable:
+  `ops::softcap` uses std `tanh` for the reference comparisons, and
+  `ops::fast_softcap` uses the Go fast tanh for the existing decoders. Both
+  call sites (`forward.rs`, `prefill.rs`) use the fast variant; the inline
+  copies are gone. A gate that compares to torch must use `softcap`.
 - `hybrid` is the checkpoint's spelling for a full-attention layer.
   `load_hf_config_bytes` normalises it to `full_attention` and every other
   entry to `sliding_attention`, and aliases `sliding_window_size` onto

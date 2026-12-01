@@ -913,7 +913,7 @@ fn finish_logits(config: &ForwardConfig, logits: &mut [f32]) {
     if config.final_logit_softcap > 0.0 {
         let softcap = config.final_logit_softcap;
         for value in logits.iter_mut() {
-            *value = mantle_ops::activations::fast_tanh(*value / softcap) * softcap;
+            *value = mantle_ops::activations::fast_softcap(*value, softcap);
         }
     }
 }

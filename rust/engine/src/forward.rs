@@ -54,7 +54,7 @@ use mantle_gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
 use mantle_kernels::quant::BLOCK;
 use mantle_kernels::quant::{QuantVec, WScales};
 use mantle_kernels::{bf16, cpu, parallel};
-use mantle_ops::activations::{fast_tanh, sigmoid, silu, softcapped_swiglu, softplus};
+use mantle_ops::activations::{fast_softcap, sigmoid, silu, softcapped_swiglu, softplus};
 use mantle_ops::elementwise::add;
 use mantle_ops::fastmath::{fast_exp, gelu_vec, sigmoid_vec, silu_vec};
 use mantle_ops::norm::rms_norm;
@@ -747,7 +747,7 @@ impl Model {
             let softcap = config.final_logit_softcap;
             if softcap > 0.0 {
                 for v in logits[..vocab].iter_mut() {
-                    *v = fast_tanh(*v / softcap) * softcap;
+                    *v = fast_softcap(*v, softcap);
                 }
             }
         }
