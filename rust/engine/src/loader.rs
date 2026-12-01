@@ -647,6 +647,12 @@ fn load_model_with_spec(
             cfg.n_layers_per_attn_res_block.max(0),
             "n_layers_per_attn_res_block",
         )?,
+        qk_l2_clip_threshold: cfg.qk_l2_clip_threshold as f32,
+        rel_l2_clip_threshold: cfg.rel_l2_clip_threshold as f32,
+        log_scaling_alpha: cfg.log_scaling_alpha as f32,
+        log_scaling_n_floor: to_usize(cfg.log_scaling_n_floor.max(0), "log_scaling_n_floor")?,
+        d_rel: to_usize(cfg.d_rel.max(0), "d_rel")?,
+        unpadded_vocab_size: to_usize(cfg.unpadded_vocab_size.max(0), "unpadded_vocab_size")?,
         layer_types: layer_types.clone(),
         attention_bias: cfg.attention_bias,
         hidden_act: cfg.hidden_activation.clone(),
@@ -1482,21 +1488,24 @@ fn load_block_attention_fields(
             message: "kv width overflows".to_string(),
         })?;
 
-    let block_residual = if index == 0 {
-        // Layer 0 has no attention query: its input is the embedding.
-        None
+    // Layer 0 has no attention query: its attention input is the step input.
+    let (attn, attn_rows) = if index == 0 {
+        (None, 0)
     } else {
         let attn_name = attn_query(i - 1);
         let rows = if full { 3 } else { 1 };
-        let attn = load_query_rows(model, &attn_name, hidden, rows)?;
-        let ffn_name = require_name(&names.block_residual_ffn, i, "block residual ffn query")?;
-        let ffn = load_query_rows(model, &ffn_name, hidden, 1)?;
-        Some(crate::runtime::BlockResidualQueries {
-            attn,
-            attn_rows: rows,
-            ffn,
-        })
+        (
+            Some(load_query_rows(model, &attn_name, hidden, rows)?),
+            rows,
+        )
     };
+    let ffn_name = require_name(&names.block_residual_ffn, i, "block residual ffn query")?;
+    let ffn = load_query_rows(model, &ffn_name, hidden, 1)?;
+    let block_residual = Some(crate::runtime::BlockResidualQueries {
+        attn,
+        attn_rows,
+        ffn,
+    });
 
     let rel_w_name = require_name(&names.rel_bias_w, i, "relative bias w")?;
     let rel_clip_name = require_name(&names.rel_bias_clip, i, "relative bias clip")?;
@@ -4087,6 +4096,12 @@ mod tests {
             vocab_size: 151936,
             sliding_window: 0,
             block_residual_layers: 0,
+            qk_l2_clip_threshold: 0.0,
+            rel_l2_clip_threshold: 0.0,
+            log_scaling_alpha: 0.0,
+            log_scaling_n_floor: 0,
+            d_rel: 0,
+            unpadded_vocab_size: 0,
             layer_types: Vec::new(),
             attention_bias: false,
             hidden_act: String::new(),
@@ -4138,10 +4153,8 @@ mod tests {
         assert!(instance.attention_residual_output_query.is_some());
 
         let sliding = &instance.layers[0];
-        assert!(
-            sliding.block_residual.is_none(),
-            "layer 0 has no attention query"
-        );
+        let layer0 = sliding.block_residual.as_ref().expect("ffn query");
+        assert!(layer0.attn.is_none(), "layer 0 has no attention query");
         assert_eq!(sliding.head_count, 4);
         assert_eq!(sliding.head_kv, 2);
         assert!(sliding.relative_bias.is_some());
@@ -4159,7 +4172,15 @@ mod tests {
         let full = &instance.layers[5];
         let queries = full.block_residual.as_ref().expect("block residual");
         assert_eq!(queries.attn_rows, 3);
-        assert_eq!(queries.attn.values.len(), 3 * 64);
+        assert_eq!(
+            queries
+                .attn
+                .as_ref()
+                .expect("attention queries")
+                .values
+                .len(),
+            3 * 64
+        );
         assert!(full.key_input_norm.is_some());
         assert!(full.value_input_norm.is_some());
         assert!(matches!(

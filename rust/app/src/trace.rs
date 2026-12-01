@@ -16,9 +16,10 @@ use std::fmt::{Display, LowerExp};
 use std::path::{Path, PathBuf};
 
 use clap::{ArgMatches, Args};
-use mantle_engine::forward::Model as ForwardModel;
+use mantle_engine::forward::Model as DenseModel;
 use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::LoadOptions;
+use mantle_engine::runner::Runner;
 use mantle_engine::runtime::TraceSink;
 use mantle_tokenizer::from_mcf::TokenizerPaths;
 
@@ -154,8 +155,8 @@ pub fn run(args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::err
             .into());
         }
     };
-    let mut model = ForwardModel::new(*instance)?;
-    if model.instance().gemma4_per_layer.is_some() {
+    let mut runner = Runner::load(*instance)?;
+    if runner.instance().gemma4_per_layer.is_some() {
         eprintln!(
             "trace: this model has per-layer inputs; per_layer_residual_outputs, \
              per_layer_inputs_raw and per_layer_inputs_projected are not captured, \
@@ -163,6 +164,9 @@ pub fn run(args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::err
         );
     }
 
+    let Some(model) = runner.dense_mut() else {
+        return Err(Exit("error: trace requires a dense decoder".into()).into());
+    };
     let prompt_text = if args.no_template {
         args.prompt.clone()
     } else {
@@ -183,7 +187,7 @@ pub fn run(args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::err
     let tokens: Vec<i32> = token_ids.iter().map(|&id| id as i32).collect();
 
     let mut trace =
-        collect(&mut model, &tokens).map_err(|err| Exit(format!("error: trace prompt: {err}")))?;
+        collect(model, &tokens).map_err(|err| Exit(format!("error: trace prompt: {err}")))?;
     trace.prompt = args.prompt.clone();
     trace.rendered_prompt = prompt_text;
     trace.tokens = token_ids
@@ -274,7 +278,7 @@ impl TraceSink for TokenCapture {
 
 /// Go's `Instance.TraceTokens`: reset, then one token at a time with the trace
 /// sink attached, so every capture is of the per-token path.
-fn collect(model: &mut ForwardModel, tokens: &[i32]) -> Result<PromptTrace, String> {
+fn collect(model: &mut DenseModel, tokens: &[i32]) -> Result<PromptTrace, String> {
     if tokens.is_empty() {
         return Err("no tokens to trace".into());
     }

@@ -118,7 +118,9 @@ impl ConvKernel {
 /// The block-attention residual queries for one layer: the attention input
 /// rows (three on a full layer, one on a sliding layer) and the FFN input row.
 pub struct BlockResidualQueries {
-    pub attn: LoadedVec,
+    /// The attention-input rows. Layer 0 has none: its attention input is the
+    /// step input.
+    pub attn: Option<LoadedVec>,
     pub attn_rows: usize,
     pub ffn: LoadedVec,
 }
@@ -548,6 +550,14 @@ pub struct ModelConfig {
     pub sliding_window: usize,
     /// The layer spacing the block-attention residual groups; 0 when unused.
     pub block_residual_layers: usize,
+    /// The query/key and relative-state L2 clip thresholds.
+    pub qk_l2_clip_threshold: f32,
+    pub rel_l2_clip_threshold: f32,
+    pub log_scaling_alpha: f32,
+    pub log_scaling_n_floor: usize,
+    pub d_rel: usize,
+    /// The head is trimmed to this many rows; 0 keeps the full vocabulary.
+    pub unpadded_vocab_size: usize,
     pub layer_types: Vec<String>,
     pub attention_bias: bool,
     pub hidden_act: String,

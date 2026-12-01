@@ -16,11 +16,11 @@ use std::time::{Duration, Instant};
 use clap::Args;
 use mantle_decoding::gen_config::build_stop_tokens;
 use mantle_decoding::sampler::{Sampler, SamplerConfig};
-use mantle_engine::forward::Model as ForwardModel;
 use mantle_engine::generate::Stats;
 use mantle_engine::generate::{Decoder as GenDecoder, Generator, Model as GenModel};
 use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::LoadOptions;
+use mantle_engine::runner::Runner;
 use mantle_tokenizer::from_mcf::TokenizerPaths;
 
 use crate::{BackendRequest, Engine, TokenizerDecoder, prepare_model, render_prompt};
@@ -261,7 +261,7 @@ pub fn run(args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     #[allow(clippy::infallible_destructuring_match)]
     let results = match engine {
         Engine::Cpu(instance) => {
-            let model = ForwardModel::new(*instance)?;
+            let model = Runner::load(*instance)?;
             let generator = Generator::new(model, sampler, decoder, stop);
             bench_runs(generator, &tokens, &args)?
         }

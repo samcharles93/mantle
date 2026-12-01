@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::Args;
-use mantle_engine::forward::Model as ForwardModel;
 use mantle_engine::generate::Model as GenModel;
 use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::LoadOptions;
+use mantle_engine::runner::Runner;
 use mantle_tokenizer::Tokenizer;
 use mantle_tokenizer::from_mcf::TokenizerPaths;
 
@@ -149,7 +149,7 @@ fn load(
         &load_opts,
     )?;
     let model: Box<dyn GenModel> = match prepared.engine {
-        Engine::Cpu(instance) => Box::new(ForwardModel::new(*instance)?),
+        Engine::Cpu(instance) => Box::new(Runner::load(*instance)?),
         #[cfg(feature = "cuda")]
         Engine::Cuda(device) => device,
     };

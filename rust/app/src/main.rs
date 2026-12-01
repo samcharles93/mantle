@@ -14,10 +14,10 @@ use mantle_decoding::gen_config::{GenDefaults, build_stop_tokens, parse_hf_gener
 use mantle_decoding::reasoning::Splitter;
 use mantle_decoding::sampler::{Sampler, SamplerConfig};
 use mantle_engine::dspark::load_dspark_for_target;
-use mantle_engine::forward::Model as ForwardModel;
 use mantle_engine::generate::{Decoder as GenDecoder, Generator, Model as GenModel};
 use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::{LoadOptions, load_model};
+use mantle_engine::runner::Runner;
 use mantle_tokenizer::Tokenizer;
 use mantle_tokenizer::from_mcf::{TokenizerPaths, load_tokenizer_bytes};
 use mcf::{File, SectionType};
@@ -369,7 +369,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
             generate(&cli, Generator::new(model, sampler, decoder, stop), &tokens)
         }
         None => {
-            let model = ForwardModel::new(*instance)?;
+            let model = Runner::load(*instance)?;
             generate(&cli, Generator::new(model, sampler, decoder, stop), &tokens)
         }
     }
