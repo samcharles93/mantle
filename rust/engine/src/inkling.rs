@@ -69,7 +69,23 @@ struct PlanScratch {
     block_count: usize,
     block_flat: Vec<f32>,
     block_normed: Vec<f32>,
-    block_outs: [Vec<f32>; 3],
+    block_outs: [Vec<f32>; 4],
+    /// The loop schedule: the hidden and block count at the loop start, the
+    /// previous pass's appended rows and last hidden, and the four message
+    /// queries' output.
+    pre_hidden: Vec<f32>,
+    pre_count: usize,
+    previous_rows: Vec<Vec<f32>>,
+    previous_count: usize,
+    previous_hidden: Vec<f32>,
+    message_out: Vec<f32>,
+    gate_out: [Vec<f32>; 4],
+    gate_hidden_norm: Vec<f32>,
+    gate_message_norm: Vec<f32>,
+    gate_concat: Vec<f32>,
+    gate_rank: Vec<f32>,
+    gate_forget: Vec<f32>,
+    gate_gain: Vec<f32>,
     mlp_input: Vec<f32>,
     mlp_normed: Vec<f32>,
     logits: Vec<f32>,
@@ -94,16 +110,23 @@ struct ExecutionPlan {
 }
 
 impl ExecutionPlan {
-    fn new(instance: &Instance) -> Result<Self, String> {
+    fn new(instance: &Instance, passes: usize) -> Result<Self, String> {
         let hidden = instance.config.embedding_length;
         if hidden == 0 {
             return Err("model has no embedding width".into());
         }
-        let visits = 1usize;
+        let loop_start = instance.config.loop_layer_start;
+        let loop_end = instance.config.loop_layer_end;
         let states = instance
             .layers
             .iter()
-            .map(|layer| {
+            .enumerate()
+            .map(|(index, layer)| {
+                let visits = if index >= loop_start && index < loop_end {
+                    passes.max(1)
+                } else {
+                    1
+                };
                 (0..visits)
                     .map(|_| VisitState {
                         cache: AttnCache::new(
@@ -233,7 +256,42 @@ impl ExecutionPlan {
             block_count: 0,
             block_flat: vec![0.0; (boundary_rows + 1) * hidden],
             block_normed: vec![0.0; (boundary_rows + 1) * hidden],
-            block_outs: [vec![0.0; hidden], vec![0.0; hidden], vec![0.0; hidden]],
+            block_outs: [
+                vec![0.0; hidden],
+                vec![0.0; hidden],
+                vec![0.0; hidden],
+                vec![0.0; hidden],
+            ],
+            pre_hidden: vec![0.0; hidden],
+            pre_count: 0,
+            previous_rows: vec![vec![0.0; hidden]; boundary_rows.max(1)],
+            previous_count: 0,
+            previous_hidden: vec![0.0; hidden],
+            message_out: vec![0.0; 4 * hidden],
+            gate_out: [
+                vec![0.0; hidden],
+                vec![0.0; hidden],
+                vec![0.0; hidden],
+                vec![0.0; hidden],
+            ],
+            gate_hidden_norm: vec![0.0; hidden],
+            gate_message_norm: vec![0.0; hidden],
+            gate_concat: vec![0.0; 2 * hidden],
+            gate_rank: vec![
+                0.0;
+                instance
+                    .layers
+                    .iter()
+                    .find_map(|layer| {
+                        layer
+                            .controllers
+                            .as_ref()
+                            .map(|controllers| controllers.attn.down.rows())
+                    })
+                    .unwrap_or(1)
+            ],
+            gate_forget: vec![0.0; hidden],
+            gate_gain: vec![0.0; hidden],
             mlp_input: vec![0.0; hidden],
             mlp_normed: vec![0.0; hidden],
             logits: vec![0.0; instance.config.vocab_size],
@@ -281,6 +339,7 @@ pub struct InklingModel {
     instance: Instance,
     plan: ExecutionPlan,
     position: usize,
+    passes: usize,
 }
 
 /// One layer's input and output for the current token, in execution order.
@@ -293,18 +352,25 @@ pub(crate) struct LayerCapture {
 }
 
 impl InklingModel {
-    pub fn new(instance: Instance) -> Result<Self, String> {
+    pub fn new(instance: Instance, passes: usize) -> Result<Self, String> {
         if instance.config.arch != "inkling2_loop" {
             return Err(format!(
                 "InklingModel needs the inkling2_loop architecture, got {}",
                 instance.config.arch
             ));
         }
-        let plan = ExecutionPlan::new(&instance)?;
+        if passes == 0 || passes > instance.config.loop_passes_max {
+            return Err(format!(
+                "loop passes {passes} outside 1..={}",
+                instance.config.loop_passes_max
+            ));
+        }
+        let plan = ExecutionPlan::new(&instance, passes)?;
         Ok(Self {
             instance,
             plan,
             position: 0,
+            passes,
         })
     }
 
@@ -337,21 +403,43 @@ impl InklingModel {
         }
 
         let position = self.position;
-        for index in 0..self.instance.layers.len() {
-            let input = {
+        let layers = self.instance.layers.len();
+        let loop_start = self.instance.config.loop_layer_start.min(layers);
+        let loop_end = self.instance.config.loop_layer_end.min(layers);
+
+        // Pre-loop layers run once.
+        for index in 0..loop_start {
+            self.run_captured(index, 0, position, None, &mut capture)?;
+        }
+        {
+            let scratch = &mut self.plan.scratch;
+            scratch.pre_hidden[..hidden].copy_from_slice(&scratch.x[..hidden]);
+            scratch.pre_count = scratch.block_count;
+            scratch.previous_count = 0;
+        }
+        // The first loop pass has no messages.
+        for index in loop_start..loop_end {
+            self.run_captured(index, 0, position, None, &mut capture)?;
+        }
+        self.save_previous()?;
+        // Each later pass restarts from the pre-loop state and takes the
+        // previous pass's rows and last hidden as messages.
+        for pass in 1..self.passes {
+            {
                 let scratch = &mut self.plan.scratch;
-                scratch.input[..hidden].copy_from_slice(&scratch.x[..hidden]);
-                scratch.input.clone()
-            };
-            self.run_layer(index, position)?;
-            if let Some(capture) = capture.as_deref_mut() {
-                let output = self.plan.scratch.x[..hidden].to_vec();
-                capture.push(LayerCapture {
-                    layer: index,
-                    input,
-                    output,
-                });
+                scratch.x[..hidden].copy_from_slice(&scratch.pre_hidden[..hidden]);
+                scratch.block_count = scratch.pre_count;
             }
+            for index in loop_start..loop_end {
+                let messages = self.compute_messages(index - loop_start, hidden)?;
+                self.run_captured(index, pass, position, Some(&messages), &mut capture)?;
+                self.plan.scratch.message_out = messages;
+            }
+            self.save_previous()?;
+        }
+        // Post-loop layers run once with the last pass's stack.
+        for index in loop_end..layers {
+            self.run_captured(index, 0, position, None, &mut capture)?;
         }
 
         let query = self
@@ -409,7 +497,106 @@ impl InklingModel {
         Ok(logits)
     }
 
-    fn run_layer(&mut self, index: usize, position: usize) -> Result<(), String> {
+    fn run_captured(
+        &mut self,
+        index: usize,
+        visit: usize,
+        position: usize,
+        messages: Option<&[f32]>,
+        capture: &mut Option<&mut Vec<LayerCapture>>,
+    ) -> Result<(), String> {
+        let hidden = self.instance.config.embedding_length;
+        let input = {
+            let scratch = &mut self.plan.scratch;
+            scratch.input[..hidden].copy_from_slice(&scratch.x[..hidden]);
+            scratch.input.clone()
+        };
+        self.run_layer(index, visit, position, messages)?;
+        if let Some(capture) = capture.as_deref_mut() {
+            let output = self.plan.scratch.x[..hidden].to_vec();
+            capture.push(LayerCapture {
+                layer: index,
+                input,
+                output,
+            });
+        }
+        Ok(())
+    }
+
+    /// Saves the rows appended by the pass just run and its last hidden for
+    /// the next pass's messages. The model skips the first appended row.
+    fn save_previous(&mut self) -> Result<(), String> {
+        let hidden = self.instance.config.embedding_length;
+        let scratch = &mut self.plan.scratch;
+        let start = scratch.pre_count + 1;
+        let count = scratch.block_count.saturating_sub(start);
+        if count > scratch.previous_rows.len() {
+            return Err(format!(
+                "previous-pass block rows {count} exceed {}",
+                scratch.previous_rows.len()
+            ));
+        }
+        for row in 0..count {
+            scratch.previous_rows[row][..hidden]
+                .copy_from_slice(&scratch.block_rows[start + row][..hidden]);
+        }
+        scratch.previous_count = count;
+        scratch.previous_hidden[..hidden].copy_from_slice(&scratch.x[..hidden]);
+        Ok(())
+    }
+
+    /// Runs the four cross-pass queries for one loop layer over the previous
+    /// pass's rows and last hidden.
+    fn compute_messages(&mut self, loop_idx: usize, hidden: usize) -> Result<Vec<f32>, String> {
+        let queries = self
+            .instance
+            .message_queries
+            .as_ref()
+            .ok_or("model has no cross-pass message queries")?;
+        if loop_idx * 4 * hidden + 4 * hidden > queries.values.len() {
+            return Err(format!("loop layer {loop_idx} has no message queries"));
+        }
+        let scratch = &mut self.plan.scratch;
+        let count = scratch.previous_count;
+        let rows = count + 1;
+        if rows > 8 {
+            return Err(format!("message residual needs {rows} rows, at most 8"));
+        }
+        fill_flat(
+            &mut scratch.block_flat,
+            &scratch.previous_rows,
+            &scratch.previous_hidden,
+            count,
+            hidden,
+        );
+        let base = loop_idx * 4 * hidden;
+        let mut views: Vec<&[f32]> = Vec::with_capacity(4);
+        for query in 0..4 {
+            views.push(&queries.values[base + query * hidden..base + (query + 1) * hidden]);
+        }
+        block_residual_rows(
+            &scratch.block_flat[..rows * hidden],
+            &mut scratch.block_normed[..rows * hidden],
+            &mut scratch.block_outs,
+            rows,
+            &views,
+            hidden,
+        )?;
+        let mut out = std::mem::take(&mut scratch.message_out);
+        for query in 0..4 {
+            out[query * hidden..(query + 1) * hidden]
+                .copy_from_slice(&scratch.block_outs[query][..hidden]);
+        }
+        Ok(out)
+    }
+
+    fn run_layer(
+        &mut self,
+        index: usize,
+        visit: usize,
+        position: usize,
+        messages: Option<&[f32]>,
+    ) -> Result<(), String> {
         let instance = &self.instance;
         let layer = &instance.layers[index];
         let hidden = instance.config.embedding_length;
@@ -432,7 +619,7 @@ impl InklingModel {
         }
 
         let (states, scratch) = (&mut self.plan.states, &mut self.plan.scratch);
-        let state = &mut states[index][0];
+        let state = &mut states[index][visit];
         let ss = &mut *scratch;
         ss.layer_input[..hidden].copy_from_slice(&ss.input[..hidden]);
 
@@ -474,6 +661,41 @@ impl InklingModel {
             None => return Err(format!("layer {index}: missing block residual queries")),
         }
 
+        // 1b. Message gates on the three attention inputs.
+        if let Some(messages) = messages {
+            let controllers = layer
+                .controllers
+                .as_ref()
+                .ok_or_else(|| format!("layer {index}: missing message gates"))?;
+            let h = hidden;
+            for (slot, gate, input, message) in [
+                (0usize, &controllers.attn, &ss.q_input, &messages[..h]),
+                (1, &controllers.key, &ss.k_input, &messages[h..2 * h]),
+                (2, &controllers.value, &ss.v_input, &messages[2 * h..3 * h]),
+            ] {
+                message_gate_into(
+                    &mut ss.gate_out[slot][..h],
+                    gate,
+                    &input[..h],
+                    message,
+                    eps,
+                    MessageGateScratch {
+                        hidden_norm: &mut ss.gate_hidden_norm[..h],
+                        message_norm: &mut ss.gate_message_norm[..h],
+                        concat: &mut ss.gate_concat[..2 * h],
+                        rank: &mut ss.gate_rank,
+                        forget: &mut ss.gate_forget[..h],
+                        gain: &mut ss.gate_gain[..h],
+                        quant_q16: &mut ss.quant_q16,
+                        quant_scales: &mut ss.quant_scales,
+                    },
+                )?;
+            }
+            ss.q_input[..h].copy_from_slice(&ss.gate_out[0][..h]);
+            ss.k_input[..h].copy_from_slice(&ss.gate_out[1][..h]);
+            ss.v_input[..h].copy_from_slice(&ss.gate_out[2][..h]);
+        }
+
         // 2. Input norms.
         rms_norm_into(
             &mut ss.q_normed[..hidden],
@@ -481,25 +703,33 @@ impl InklingModel {
             &layer.attn_norm.values,
             eps,
         );
-        if full {
-            let k_norm = layer
-                .key_input_norm
-                .as_ref()
-                .ok_or_else(|| format!("layer {index}: missing key input norm"))?;
-            let v_norm = layer
-                .value_input_norm
-                .as_ref()
-                .ok_or_else(|| format!("layer {index}: missing value input norm"))?;
+        if full || messages.is_some() {
+            let (k_weight, v_weight) = if full {
+                (
+                    &layer
+                        .key_input_norm
+                        .as_ref()
+                        .ok_or_else(|| format!("layer {index}: missing key input norm"))?
+                        .values,
+                    &layer
+                        .value_input_norm
+                        .as_ref()
+                        .ok_or_else(|| format!("layer {index}: missing value input norm"))?
+                        .values,
+                )
+            } else {
+                (&layer.attn_norm.values, &layer.attn_norm.values)
+            };
             rms_norm_into(
                 &mut ss.k_normed[..hidden],
                 &ss.k_input[..hidden],
-                &k_norm.values,
+                k_weight,
                 eps,
             );
             rms_norm_into(
                 &mut ss.v_normed[..hidden],
                 &ss.v_input[..hidden],
-                &v_norm.values,
+                v_weight,
                 eps,
             );
         } else {
@@ -780,6 +1010,30 @@ impl InklingModel {
             hidden,
         )?;
         ss.mlp_input[..hidden].copy_from_slice(&ss.block_outs[0][..hidden]);
+        if let Some(messages) = messages {
+            let controllers = layer
+                .controllers
+                .as_ref()
+                .ok_or_else(|| format!("layer {index}: missing message gates"))?;
+            message_gate_into(
+                &mut ss.gate_out[3][..hidden],
+                &controllers.mlp,
+                &ss.mlp_input[..hidden],
+                &messages[3 * hidden..4 * hidden],
+                eps,
+                MessageGateScratch {
+                    hidden_norm: &mut ss.gate_hidden_norm[..hidden],
+                    message_norm: &mut ss.gate_message_norm[..hidden],
+                    concat: &mut ss.gate_concat[..2 * hidden],
+                    rank: &mut ss.gate_rank,
+                    forget: &mut ss.gate_forget[..hidden],
+                    gain: &mut ss.gate_gain[..hidden],
+                    quant_q16: &mut ss.quant_q16,
+                    quant_scales: &mut ss.quant_scales,
+                },
+            )?;
+            ss.mlp_input[..hidden].copy_from_slice(&ss.gate_out[3][..hidden]);
+        }
         rms_norm_into(
             &mut ss.mlp_normed[..hidden],
             &ss.mlp_input[..hidden],
@@ -845,6 +1099,72 @@ impl InklingModel {
     }
 }
 
+struct MessageGateScratch<'a> {
+    hidden_norm: &'a mut [f32],
+    message_norm: &'a mut [f32],
+    concat: &'a mut [f32],
+    rank: &'a mut [f32],
+    forget: &'a mut [f32],
+    gain: &'a mut [f32],
+    quant_q16: &'a mut [i16],
+    quant_scales: &'a mut [f32],
+}
+
+/// `(1 - tanh(forget)) * hidden + tanh(gain) * message`, with both inputs
+/// unweighted-RMS normalised before the rank projection.
+fn message_gate_into(
+    out: &mut [f32],
+    gate: &crate::runtime::MessageGate,
+    hidden: &[f32],
+    message: &[f32],
+    eps: f32,
+    scratch: MessageGateScratch<'_>,
+) -> Result<(), String> {
+    let width = hidden.len();
+    let rank = gate.down.rows();
+    if out.len() < width
+        || message.len() < width
+        || scratch.hidden_norm.len() < width
+        || scratch.message_norm.len() < width
+        || scratch.concat.len() < 2 * width
+        || scratch.rank.len() < rank
+        || scratch.forget.len() < width
+        || scratch.gain.len() < width
+    {
+        return Err("message gate scratch is undersized".into());
+    }
+    rms0(&mut scratch.hidden_norm[..width], hidden, eps);
+    rms0(&mut scratch.message_norm[..width], message, eps);
+    scratch.concat[..width].copy_from_slice(&scratch.hidden_norm[..width]);
+    scratch.concat[width..2 * width].copy_from_slice(&scratch.message_norm[..width]);
+    matvec_into(
+        &mut scratch.rank[..rank],
+        &gate.down,
+        &scratch.concat[..2 * width],
+        scratch.quant_q16,
+        scratch.quant_scales,
+    )?;
+    matvec_into(
+        &mut scratch.forget[..width],
+        &gate.forget,
+        &scratch.rank[..rank],
+        scratch.quant_q16,
+        scratch.quant_scales,
+    )?;
+    matvec_into(
+        &mut scratch.gain[..width],
+        &gate.gain,
+        &scratch.rank[..rank],
+        scratch.quant_q16,
+        scratch.quant_scales,
+    )?;
+    for slot in 0..width {
+        out[slot] = (1.0 - scratch.forget[slot].tanh()) * hidden[slot]
+            + scratch.gain[slot].tanh() * message[slot];
+    }
+    Ok(())
+}
+
 /// Fills the block-state rows plus `partial` into the flat stack.
 fn fill_flat(
     flat: &mut [f32],
@@ -862,7 +1182,7 @@ fn fill_flat(
 fn block_residual_rows(
     flat: &[f32],
     normed: &mut [f32],
-    outs: &mut [Vec<f32>; 3],
+    outs: &mut [Vec<f32>; 4],
     rows: usize,
     queries: &[&[f32]],
     hidden: usize,
@@ -1027,7 +1347,7 @@ mod tests {
         let mut best = std::time::Duration::MAX;
         for _ in 0..5 {
             let instance = crate::loader::load_model(&container, 0, &options).expect("load");
-            let mut model = InklingModel::new(instance).expect("model");
+            let mut model = InklingModel::new(instance, 1).expect("model");
             let start = std::time::Instant::now();
             for &token in &tokens {
                 model.forward_token(token).expect("token");
@@ -1038,6 +1358,119 @@ mod tests {
             "inkling token: {:.1} us/token ({}-token prompt, tiny)",
             best.as_secs_f64() * 1e6 / tokens.len() as f64,
             tokens.len()
+        );
+    }
+
+    #[test]
+    fn tiny_loop_passes_match_the_layer_oracle() {
+        let container = tiny_path("tiny-model/tiny.mcf");
+        let reference = tiny_path("tiny.json");
+        let raw = std::fs::read(&reference).expect("tiny.json");
+        let doc: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+        let hidden = 64usize;
+        for (pass_index, passes) in [(1usize, 2usize), (2, 3)] {
+            let pass = &doc["passes"][pass_index];
+            let ids: Vec<i64> = doc["input_ids"][0]
+                .as_array()
+                .expect("input_ids")
+                .iter()
+                .map(|value| value.as_i64().expect("token"))
+                .collect();
+            let seq = ids.len();
+            let instance =
+                crate::loader::load_model(&container, 0, &crate::loader::LoadOptions::default())
+                    .expect("load tiny");
+            let mut model = InklingModel::new(instance, passes).expect("model");
+            let executed = pass["steps"].as_array().expect("steps").len();
+            let mut inputs = vec![vec![0.0f32; seq * hidden]; executed];
+            let mut outputs = vec![vec![0.0f32; seq * hidden]; executed];
+            let mut logits = Vec::new();
+            for (position, &id) in ids.iter().enumerate() {
+                let mut capture = Vec::new();
+                logits = model
+                    .forward_captured(id as usize, Some(&mut capture))
+                    .expect("forward");
+                assert_eq!(capture.len(), executed, "passes {passes}: execution count");
+                for (slot, entry) in capture.iter().enumerate() {
+                    let range = position * hidden..(position + 1) * hidden;
+                    inputs[slot][range.clone()].copy_from_slice(&entry.input);
+                    outputs[slot][range].copy_from_slice(&entry.output);
+                }
+            }
+            let mut first_bad = None;
+            for slot in 0..executed {
+                let want_input = flatten(&pass["steps"][slot]["input"]);
+                let want_output = flatten(&pass["steps"][slot]["output"]);
+                let input_diff = max_abs(&inputs[slot], &want_input);
+                let output_diff = max_abs(&outputs[slot], &want_output);
+                println!(
+                    "passes {passes} step {slot}: input {input_diff:.3e}, output {output_diff:.3e}"
+                );
+                if (input_diff > 1e-5 || output_diff > 1e-5) && first_bad.is_none() {
+                    first_bad = Some(slot);
+                }
+            }
+            assert!(
+                first_bad.is_none(),
+                "passes {passes}: first divergent step {first_bad:?}"
+            );
+            let want_logits = flatten(&pass["logits"]);
+            let vocab = want_logits.len() / seq;
+            let last = &want_logits[(seq - 1) * vocab..seq * vocab];
+            let diff = max_abs(&logits, last);
+            println!("passes {passes} logits: {diff:.3e}");
+            assert!(diff < 1e-5, "passes {passes} logits differ by {diff:.3e}");
+        }
+
+        // Dropping one message gate must move the two-pass logits.
+        let pass = &doc["passes"][1];
+        let ids: Vec<i64> = doc["input_ids"][0]
+            .as_array()
+            .expect("input_ids")
+            .iter()
+            .map(|value| value.as_i64().expect("token"))
+            .collect();
+        let seq = ids.len();
+        let mut broken =
+            crate::loader::load_model(&container, 0, &crate::loader::LoadOptions::default())
+                .expect("load tiny");
+        let gate = &broken.layers[3]
+            .controllers
+            .as_ref()
+            .expect("controllers")
+            .attn
+            .forget;
+        let (rows, cols) = (gate.rows(), gate.cols());
+        broken.layers[3]
+            .controllers
+            .as_mut()
+            .expect("controllers")
+            .attn
+            .forget = Weight::Dense {
+            name: "zeroed forget".to_string(),
+            mat: crate::model::Mat::from_owned(
+                rows,
+                cols,
+                mcf::DType::F32,
+                vec![0u8; rows * cols * 4],
+            )
+            .expect("zeroed mat"),
+        };
+        let mut broken_model = InklingModel::new(broken, 2).expect("model");
+        let mut broken_logits = Vec::new();
+        for &id in &ids {
+            broken_logits = broken_model
+                .forward_captured(id as usize, None)
+                .expect("forward");
+        }
+        let want_logits = flatten(&pass["logits"]);
+        let vocab = want_logits.len() / seq;
+        let last = &want_logits[(seq - 1) * vocab..seq * vocab];
+        let broken_diff = max_abs(&broken_logits, last);
+        println!("zeroed forget gate: {broken_diff:.3e}");
+        assert!(
+            broken_diff > 1e-5,
+            "zeroing a message gate moved the logits by only {broken_diff:.3e}"
         );
     }
 
@@ -1066,6 +1499,7 @@ mod tests {
         let mut model = InklingModel::new(
             crate::loader::load_model(&container, 0, &crate::loader::LoadOptions::default())
                 .expect("load tiny"),
+            1,
         )
         .expect("model");
         let layers = model.instance().layers.len();
@@ -1123,7 +1557,7 @@ mod tests {
             crate::loader::load_model(&container, 0, &crate::loader::LoadOptions::default())
                 .expect("load tiny");
         broken.layers[0].attn_norm.values.fill(0.0);
-        let mut broken_model = InklingModel::new(broken).expect("model");
+        let mut broken_model = InklingModel::new(broken, 1).expect("model");
         let mut broken_logits = Vec::new();
         for &id in &ids {
             broken_logits = broken_model

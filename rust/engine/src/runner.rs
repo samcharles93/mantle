@@ -16,8 +16,14 @@ pub enum Runner {
 }
 
 impl Runner {
-    /// Build the driver for an instance's architecture.
+    /// Build the driver for an instance's architecture with one loop pass.
     pub fn load(instance: Instance) -> Result<Self, ForwardError> {
+        Self::load_with_passes(instance, 1)
+    }
+
+    /// Build the driver with an explicit loop pass count, validated against
+    /// the checkpoint's maximum for the Inkling architecture.
+    pub fn load_with_passes(instance: Instance, passes: usize) -> Result<Self, ForwardError> {
         if instance.config.arch == "inkling2_loop" {
             let cache = instance.config.cache_type;
             if cache != KvDtype::F32 {
@@ -31,7 +37,7 @@ impl Runner {
                     message: format!("cache type {name} is not supported by this driver; use f32"),
                 });
             }
-            InklingModel::new(instance)
+            InklingModel::new(instance, passes)
                 .map(|model| Self::Inkling(Box::new(model)))
                 .map_err(|message| ForwardError::Unsupported {
                     tensor: "inkling".to_string(),

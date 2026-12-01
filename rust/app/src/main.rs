@@ -98,6 +98,10 @@ struct RunArgs {
     #[arg(short = 'n', long = "steps", default_value_t = 128)]
     steps: i64,
 
+    /// Loop passes for a looped model; defaults to the checkpoint's count
+    #[arg(long = "loops")]
+    loops: Option<usize>,
+
     /// Sampling temperature; 0 is greedy
     #[arg(long = "temp", alias = "temperature")]
     temperature: Option<f32>,
@@ -369,7 +373,10 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
             generate(&cli, Generator::new(model, sampler, decoder, stop), &tokens)
         }
         None => {
-            let model = Runner::load(*instance)?;
+            let passes = cli
+                .loops
+                .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
+            let model = Runner::load_with_passes(*instance, passes)?;
             generate(&cli, Generator::new(model, sampler, decoder, stop), &tokens)
         }
     }

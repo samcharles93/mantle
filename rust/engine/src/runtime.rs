@@ -579,6 +579,10 @@ pub struct ModelConfig {
     pub sliding_window: usize,
     /// The layer spacing the block-attention residual groups; 0 when unused.
     pub block_residual_layers: usize,
+    /// The looped layer range and the checkpoint's maximum pass count.
+    pub loop_layer_start: usize,
+    pub loop_layer_end: usize,
+    pub loop_passes_max: usize,
     /// The query/key and relative-state L2 clip thresholds.
     pub qk_l2_clip_threshold: f32,
     pub rel_l2_clip_threshold: f32,

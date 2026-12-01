@@ -45,6 +45,10 @@ pub struct BenchmarkArgs {
     )]
     pub max_context: usize,
 
+    /// Loop passes for a looped model; defaults to the checkpoint's count
+    #[arg(long = "loops")]
+    pub loops: Option<usize>,
+
     /// Execution backend; `auto` takes CUDA when built in and the model fits
     #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda"])]
     pub backend: String,
@@ -261,7 +265,10 @@ pub fn run(args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     #[allow(clippy::infallible_destructuring_match)]
     let results = match engine {
         Engine::Cpu(instance) => {
-            let model = Runner::load(*instance)?;
+            let passes = args
+                .loops
+                .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
+            let model = Runner::load_with_passes(*instance, passes)?;
             let generator = Generator::new(model, sampler, decoder, stop);
             bench_runs(generator, &tokens, &args)?
         }
