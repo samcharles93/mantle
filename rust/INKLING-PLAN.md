@@ -156,7 +156,11 @@ Recorded from the first review pass so the next stage does not relitigate them:
   generator), not an available gate.
 - The loop gate (passes 2 and 3) is A2. Keep it out of A1's acceptance.
 
-- The value norm is `rms_norm_no_weight` with the config's `rms_norm_eps`
+- The two unweighted norms use different epsilons: the block-attention stack
+  constructs its norm with the class default, a literal 1e-6, while the value
+  norm passes the config's `rms_norm_eps`. Both checkpoints set 1e-6, so no
+  fixture can catch a swap; the call sites must be explicit and are.
+- The value norm is `rms0` with the config's `rms_norm_eps`
   (mean square plus eps inside the root), not `l2_norm_in_place` (sum plus a
   fixed 1e-6). The two look interchangeable and are not.
 - The value norm runs before the KV cache store, so the cache holds normalised
