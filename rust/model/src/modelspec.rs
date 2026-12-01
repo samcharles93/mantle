@@ -608,6 +608,54 @@ pub fn prefix_arch_names(names: &mut ArchNames, prefix: &str) {
     names.per_layer_projection_norm = rewrite_name(&names.per_layer_projection_norm, prefix);
 }
 
+// ---- Inkling-2-Mini ----
+
+/// Inkling-2-Mini (`inkling2_loop`): a looped MoE decoder with block attention
+/// residuals, no RoPE, and per-pass caches.
+///
+/// This spec maps the tensors the current `Layer` shape can name. It is not yet
+/// loadable: the block-attention-residual queries, message controllers,
+/// relative-bias and sink projections, L2 clips, key/value convolutions and the
+/// stacked expert tensors (`mlp.experts.w13_weight` / `w2_weight`, rank 3) have
+/// no fields in [`ArchNames`]. Those arrive with the runtime work in
+/// `INKLING-PLAN.md` (A1). Names below come from the published checkpoint:
+///
+/// - `attn_res.{attn,mlp}_queries.N`, `attn_res.output_query`
+/// - `layers.N.attn.{wr_du,rel_logits_proj.proj,attn_sink_proj.weight}`
+/// - `layers.N.attn.{q,rel}_l2_clip.scale`, `attn.{k,v}_sconv.*`, `attn_sconv`, `mlp_sconv`
+/// - `layers.N.{q,k,v}_input_norm.weight` (full layers)
+/// - `layers.6..17.controllers.{attn,k,v,mlp}.{down,forget,gain}_weight`
+pub fn inkling2_spec() -> ArchSpec {
+    ArchSpec {
+        name: "inkling2_loop".to_string(),
+        has_qk_norm: false,
+        use_layer_types: true,
+        rope_local_only: false,
+        zero_tail_partial_rope: false,
+        names: ArchNames {
+            embedding: "model.llm.embed.weight".to_string(),
+            output_norm: "model.llm.norm.weight".to_string(),
+            output_candidates: outputs(&["model.llm.unembed.weight"]),
+            attn_norm: n("model.llm.layers.%d.attn_norm.weight"),
+            ffn_norm: n("model.llm.layers.%d.mlp_norm.weight"),
+            attn_norm_candidates: empty_list(),
+            ffn_norm_candidates: nl("model.llm.layers.%d.mlp_norm.weight"),
+            post_attn_norm_candidates: empty_list(),
+            post_ffn_norm_candidates: empty_list(),
+            q_norm_candidates: empty_list(),
+            k_norm_candidates: empty_list(),
+            wq: n("model.llm.layers.%d.attn.wq_du.weight"),
+            wk: n("model.llm.layers.%d.attn.wk_dv.weight"),
+            wv: n("model.llm.layers.%d.attn.wv_dv.weight"),
+            wo: n("model.llm.layers.%d.attn.wo_ud.weight"),
+            attn_gate: n("model.llm.layers.%d.attn.gate_attn.weight"),
+            moe_router: n("model.llm.layers.%d.mlp.gate.weight"),
+            moe_expert_bias: n("model.llm.layers.%d.mlp.gate.bias"),
+            ..ArchNames::default()
+        },
+    }
+}
+
 // ---- Granite ----
 
 /// GraniteMoeHybrid: attention layers with a shared fused gate+up MLP.

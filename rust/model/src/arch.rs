@@ -16,9 +16,9 @@ use serde_json::Value;
 use crate::error::ModelError;
 use crate::modelspec::{
     ArchSpec, afmoe_spec, falcon_h1_spec, gemma_spec, gemma3_conditional_spec, gemma3_spec,
-    gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, lfm2_spec, lfm3_omni_spec,
-    lfm3_spec, lfm3_vl_spec, llama_spec, mistral_spec, mistral3_spec, qwen3_spec, qwen35_spec,
-    smol_lm3_spec,
+    gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, inkling2_spec, lfm2_spec,
+    lfm3_omni_spec, lfm3_spec, lfm3_vl_spec, llama_spec, mistral_spec, mistral3_spec, qwen3_spec,
+    qwen35_spec, smol_lm3_spec,
 };
 
 /// Deserializes `T`, turning JSON `null` into `T::default()` like Go does.
@@ -823,13 +823,19 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
         model_type.contains(needle) || archs.iter().any(|arch| arch.contains(needle))
     };
 
-    // Most MoE models are not supported yet. AFMoE and Gemma4 are explicit.
-    if has_moe(cfg) && !has_arch("afmoe") && !has_arch("gemma4") {
+    // Most MoE models are not supported yet. AFMoE, Gemma4 and Inkling are
+    // explicit.
+    if has_moe(cfg) && !has_arch("afmoe") && !has_arch("gemma4") && !has_arch("inkling2_loop") {
         return Err(ModelError::MoeUnsupported);
     }
 
     if has_arch("dspark") {
         return Err(ModelError::Dspark);
+    }
+    if has_arch("inkling2_loop") {
+        // Not loadable yet: recognition only, so `inspect` and the loader
+        // report the architecture instead of "unknown". See INKLING-PLAN.md.
+        return Ok(inkling2_spec());
     }
     if has_arch("falcon_h1") {
         return Ok(falcon_h1_spec());
