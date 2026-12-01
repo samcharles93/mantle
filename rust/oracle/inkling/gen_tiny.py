@@ -128,11 +128,22 @@ def run(model, input_ids):
         elif cls == "Inkling2LoopMessageGate":
             handles.append(module.register_forward_hook(gate_hook))
         elif cls in MECHANISM_CLASSES:
-            def mechanism_hook(module, args, output, cls=cls):
-                value = output[0] if isinstance(output, tuple) else output
-                captured["mechanisms"].append(
-                    {"class": cls, "output": tensor_list(value)}
-                )
+            def mechanism_hook(module, args, output, cls=cls, name=name):
+                # The block attention residual returns one tensor per query
+                # (three on full layers: q, k, v inputs); every other class
+                # returns a single tensor. Record each query separately and
+                # tag the module so the fixture is self-describing.
+                values = output if isinstance(output, (tuple, list)) else (output,)
+                for query, value in enumerate(values):
+                    captured["mechanisms"].append(
+                        {
+                            "class": cls,
+                            "name": name,
+                            "query": query,
+                            "queries": len(values),
+                            "output": tensor_list(value),
+                        }
+                    )
 
             handles.append(module.register_forward_hook(mechanism_hook))
     with torch.no_grad():

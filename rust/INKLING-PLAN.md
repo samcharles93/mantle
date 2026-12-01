@@ -156,6 +156,9 @@ Recorded from the first review pass so the next stage does not relitigate them:
   generator), not an available gate.
 - The loop gate (passes 2 and 3) is A2. Keep it out of A1's acceptance.
 
+- A layer has four convolution states (k, v, post-attention, post-MLP). The
+  post blocks normalise `(conv + x) / sqrt(kernel + 1)` and the dynamic k/v
+  blocks `(conv + x) / sqrt(2*kernel + 1)`; the two must not share a constant.
 - The forward on the published container needs native NVFP4/MXFP8 expert
   decode (the B2 kernel work). A1 gates on the tiny container only; running the
   real weights is a later stage.
