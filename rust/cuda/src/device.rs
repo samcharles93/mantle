@@ -34,11 +34,14 @@
 //!
 //! # Supported subset
 //!
-//! Dense or quantized attention and SiLU FFN layers, the LFM2/LFM3 short-conv
-//! block, per-head Q/K norms, attention output gates, sandwich post-attention
-//! and post-FFN norms, optional projection biases, partial (zero-tail) RoPE and
-//! sliding windows. MoE, DeltaNet, Mamba, Gemma 4 per-layer/BF16-rounded
-//! blocks, and looped or block-attention architectures (including
+//! Dense or quantized attention and gated SiLU/GELU FFN layers (including
+//! heterogeneous per-layer head dimensions, KV head counts, and FFN widths),
+//! the LFM2/LFM3 short-conv block, per-head Q/K/V norms, `value_from_key`,
+//! shared-KV consumer layers, per-layer input (PLE) gated residuals, BF16
+//! activation rounding, per-layer residual scalars, attention output gates,
+//! sandwich post-attention and post-FFN norms, optional projection biases,
+//! partial (zero-tail) RoPE and sliding windows. MoE (including Gemma 4 MoE),
+//! DeltaNet, Mamba, and looped or block-attention architectures (including
 //! `inkling2_loop`) are rejected with a typed error at load. Multimodal
 //! containers whose text decoder lies inside this subset still load for
 //! text-only decoding.
@@ -48,7 +51,7 @@ mod prefill;
 
 pub use prefill::PrefillStats;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -61,12 +64,13 @@ use mcf::DType as ModelDType;
 
 use crate::{
     Blas, Cuda, CudaError, DType, DeviceBuffer, QuantActivation, QuantSegment, add_vectors,
-    apply_rope_pair, argmax_into, attention_inner_f16_cache, attention_inner_mixed_cache,
-    attn_gate_scale, convert_f32_to_bf16, logit_softcap, quant_decode_dp4a,
-    quant_decode_dp4a_multi, quant_decode_quantize_x, quant_matvec_int8_blocks,
-    quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4, rmsnorm, rmsnorm_batched,
-    rmsnorm_batched_pair, scale_f32_in_place, shortconv_depthwise, shortconv_depthwise_exact,
-    silu_mul, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
+    add_vectors_n, apply_rope_inplace, apply_rope_pair, argmax_into, attention_inner_f16_cache,
+    attention_inner_mixed_cache, attn_gate_scale, convert_f32_to_bf16_n, gelu_mul_n, logit_softcap,
+    quant_decode_dp4a, quant_decode_dp4a_multi, quant_decode_quantize_x, quant_matvec_int8_blocks,
+    quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4, rmsnorm, rmsnorm_rows,
+    rmsnorm_rows_pair, round_bf16, round_bf16_n, scale_f32_in_place, scale_round_bf16,
+    shortconv_depthwise, shortconv_depthwise_exact, silu_mul_n, store_kv_pairs_f16,
+    store_kv_pairs_q8_row_broadcast,
 };
 
 /// Errors from device loading and decoding.
@@ -286,8 +290,9 @@ impl Resident {
         }
     }
 
-    /// `out = W * x`. `bf16` must be `x.len()` long; it is only written for
-    /// BF16 weights.
+    /// `out = W * x`. `x` must hold at least `self.cols` elements, `out` at
+    /// least `self.rows`, and `bf16` at least `self.cols` (only written for
+    /// BF16 weights).
     fn matvec(
         &self,
         cuda: &Cuda,
@@ -296,13 +301,23 @@ impl Resident {
         x: &DeviceBuffer,
         bf16: &mut DeviceBuffer,
     ) -> Result<(), DeviceError> {
-        if x.len() != self.cols {
+        if x.len() < self.cols {
             return Err(shape(
                 &self.name,
                 format!(
-                    "input is {} elements, weight has {} columns",
+                    "input has {} elements, weight has {} columns",
                     x.len(),
                     self.cols
+                ),
+            ));
+        }
+        if out.len() < self.rows {
+            return Err(shape(
+                &self.name,
+                format!(
+                    "output has {} elements, weight has {} rows",
+                    out.len(),
+                    self.rows
                 ),
             ));
         }
@@ -390,19 +405,57 @@ impl Resident {
     }
 }
 
+/// Per-layer feed-forward (and per-layer-input) gated activation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FfnActivation {
+    Silu,
+    Gelu,
+}
+
+fn parse_ffn_activation(raw: &str) -> Result<FfnActivation, DeviceError> {
+    let lower = raw.to_ascii_lowercase();
+    if lower.is_empty() || lower == "silu" {
+        Ok(FfnActivation::Silu)
+    } else if lower.contains("gelu") {
+        Ok(FfnActivation::Gelu)
+    } else {
+        Err(unsupported(format!("FFN activation {raw:?}")))
+    }
+}
+
+fn apply_activation_mul(
+    cuda: &Cuda,
+    activation: FfnActivation,
+    out: &mut DeviceBuffer,
+    gate: &DeviceBuffer,
+    up: &DeviceBuffer,
+    n: usize,
+) -> Result<(), CudaError> {
+    match activation {
+        FfnActivation::Silu => silu_mul_n(cuda, out, gate, up, n),
+        FfnActivation::Gelu => gelu_mul_n(cuda, out, gate, up, n),
+    }
+}
+
 /// The attention half of one layer.
 struct DeviceAttention {
     wq: Resident,
-    wk: Resident,
-    wv: Resident,
+    /// Absent on shared-KV consumer layers.
+    wk: Option<Resident>,
+    /// Absent on shared-KV consumer layers and on `value_from_key` layers that
+    /// omit a separate value projection.
+    wv: Option<Resident>,
     wo: Resident,
     /// Standalone LFM3 output gate (`gate_proj`), applied before `wo`.
     gate: Option<Resident>,
     gate_per_head: bool,
-    /// Q/K head norms repeated to `heads * head_dim` (the batched kernels read
-    /// a head-sized prefix, the safe wrappers check the full width).
+    /// Per-head Q/K norm weights (`head_dim` elements, shared across heads via
+    /// `rmsnorm_rows` / `rmsnorm_rows_pair`).
     q_norm: Option<DeviceBuffer>,
     k_norm: Option<DeviceBuffer>,
+    /// All-ones `head_dim` weight vector for weightless per-head V RMSNorm on
+    /// non-consumer layers with `apply_v_norm`.
+    v_ones: Option<Rc<DeviceBuffer>>,
     q_bias: Option<DeviceBuffer>,
     k_bias: Option<DeviceBuffer>,
     v_bias: Option<DeviceBuffer>,
@@ -411,10 +464,13 @@ struct DeviceAttention {
     rope_scale: f32,
     apply_rope: bool,
     head_dim: usize,
+    q_dim: usize,
     kv_heads: usize,
     kv_stride: usize,
     window: usize,
     scale: f32,
+    value_from_key: bool,
+    shared_kv_source: Option<usize>,
     /// Why the batched prefill gate refuses this layer's RoPE setup, if it
     /// does (the reference's `batchedLayerEligible` NoRoPE and table checks).
     prefill_blocker: Option<String>,
@@ -439,6 +495,34 @@ struct DeviceShortConv {
     exact: bool,
 }
 
+/// Model-level Gemma 4 per-layer inputs.
+///
+/// `embeddings` remains on the host and is decoded row by row per token so the
+/// large `[vocab, layers * hidden_size]` table does not consume device VRAM.
+struct DevicePerLayerInputs {
+    embeddings: Weight,
+    projection: Resident,
+    projection_norm: DeviceBuffer,
+    hidden_size: usize,
+    layer_count: usize,
+    embedding_scale: f32,
+    projection_scale: f32,
+    input_scale: f32,
+}
+
+impl DevicePerLayerInputs {
+    fn total_size(&self) -> usize {
+        self.layer_count * self.hidden_size
+    }
+}
+
+/// One layer's Gemma 4 per-layer input (PLE) gated residual weights.
+struct DevicePleLayer {
+    input_gate: Resident,
+    projection: Resident,
+    post_norm: DeviceBuffer,
+}
+
 /// Per-layer resident parameters.
 struct DeviceLayer {
     attn_norm: DeviceBuffer,
@@ -450,6 +534,12 @@ struct DeviceLayer {
     ffn_up: Resident,
     ffn_gate: Resident,
     ffn_down: Resident,
+    ffn_width: usize,
+    ffn_activation: FfnActivation,
+    gemma4_round: bool,
+    ffn_round_bf16: bool,
+    layer_scale: f32,
+    ple: Option<DevicePleLayer>,
 }
 
 /// Backing storage for one attention layer's device KV cache.
@@ -498,10 +588,11 @@ struct Scratch {
     q: DeviceBuffer,
     k: DeviceBuffer,
     v: DeviceBuffer,
-    /// Post-head-norm Q and K. Kept separate from the projection buffers so
-    /// the batched norm can run without aliasing its input.
+    /// Post-head-norm Q, K, and optional V. Kept separate from the projection
+    /// buffers so the batched norm can run without aliasing its input.
     q_normed: DeviceBuffer,
     k_normed: DeviceBuffer,
+    v_normed: Option<DeviceBuffer>,
     attn_out: DeviceBuffer,
     gate: DeviceBuffer,
     proj: DeviceBuffer,
@@ -510,14 +601,19 @@ struct Scratch {
     ffn_act: DeviceBuffer,
     sc_proj: DeviceBuffer,
     sc_conv: DeviceBuffer,
+    /// Per-layer input staging (`[layers * ple_hidden]` each) when the model
+    /// uses Gemma 4 per-layer inputs. `ple_buf_b` holds the per-layer inputs
+    /// across the layer loop while `ple_buf_a` stages each layer's slice.
+    ple_buf_a: Option<DeviceBuffer>,
+    ple_buf_b: Option<DeviceBuffer>,
     logits: DeviceBuffer,
     /// Quantized activation for the fast cached-int8 path: one int8 block of
     /// 32 per weight block, plus one f32 scale per block.
     x_quant: DeviceBuffer,
     x_scale: DeviceBuffer,
-    bf16_hidden: DeviceBuffer,
-    bf16_q: DeviceBuffer,
-    bf16_ffn: DeviceBuffer,
+    /// BF16 activation staging sized to the widest matrix input across the
+    /// model (`hidden`, `max_q_dim`, `max_ffn`, `ple_hidden`).
+    bf16_act: DeviceBuffer,
     argmax_idx: DeviceBuffer,
     host_logits: Vec<f32>,
 }
@@ -534,15 +630,18 @@ pub struct ResidencyReport {
     pub total_vram: usize,
 }
 
-/// Dimensions shared by every layer of the supported model.
+/// Maximum dimensions across layers of the supported model.
 #[derive(Clone, Copy, Debug)]
 struct Dims {
     hidden: usize,
     vocab: usize,
-    ffn: usize,
+    max_ffn: usize,
     head_count: usize,
-    q_dim: usize,
-    kv_stride: usize,
+    max_q_dim: usize,
+    max_kv_stride: usize,
+    ple_hidden: usize,
+    ple_layer_count: usize,
+    has_v_norm: bool,
     max_context: usize,
 }
 
@@ -552,15 +651,18 @@ pub struct DeviceModel {
     blas: Blas,
     cuda: Cuda,
     layers: Vec<DeviceLayer>,
-    /// `None` for a short-conv layer.
+    /// `None` for short-conv layers and shared-KV consumer layers.
     kv: Vec<Option<DeviceKv>>,
     scratch: Scratch,
     /// The embedding weight, kept for the per-token host row lookup.
     embedding: Weight,
+    per_layer: Option<DevicePerLayerInputs>,
     output: Resident,
     output_norm: DeviceBuffer,
     /// Holds the latest host embedding row until its queued copy completes.
     host_token_row: Vec<f32>,
+    /// Holds the latest host per-layer embedding row when `per_layer` is set.
+    host_ple_row: Vec<f32>,
     dims: Dims,
     rms_epsilon: f32,
     embedding_multiplier: f32,
@@ -611,6 +713,17 @@ impl DeviceModel {
             },
         };
         let instance = loader::load_model(path, options.max_context, &load_options)?;
+        Self::from_instance(cuda, instance, options)
+    }
+
+    fn from_instance(
+        cuda: Cuda,
+        instance: Instance,
+        options: &DeviceOptions,
+    ) -> Result<Self, DeviceError> {
+        if options.max_context == 0 {
+            return Err(unsupported("max_context must be greater than zero"));
+        }
         validate_supported(&instance, options.kv_type)?;
         let dims = dims_of(&instance)?;
 
@@ -636,13 +749,43 @@ impl DeviceModel {
 
         let blas = Blas::new(&cuda)?;
         let mut cache: WeightCache = HashMap::new();
+        let mut v_ones_cache: HashMap<usize, Rc<DeviceBuffer>> = HashMap::new();
         let output = upload_weight(&cuda, &instance.output, &mut cache)?;
         let output_norm = upload_values(&cuda, &instance.output_norm)?;
 
+        let per_layer = match &instance.gemma4_per_layer {
+            Some(pl) => Some(DevicePerLayerInputs {
+                embeddings: pl.embeddings.clone(),
+                projection: upload_weight(&cuda, &pl.projection, &mut cache)?,
+                projection_norm: upload_values(&cuda, &pl.projection_norm)?,
+                hidden_size: pl.hidden_size,
+                layer_count: pl.layer_count,
+                embedding_scale: pl.embedding_scale,
+                projection_scale: pl.projection_scale,
+                input_scale: pl.input_scale,
+            }),
+            None => None,
+        };
+
         let mut layers = Vec::with_capacity(instance.layers.len());
         for (index, layer) in instance.layers.iter().enumerate() {
-            layers.push(upload_layer(&cuda, &instance, index, layer, &mut cache)?);
+            layers.push(upload_layer(
+                &cuda,
+                &instance,
+                index,
+                layer,
+                &mut cache,
+                &mut v_ones_cache,
+            )?);
         }
+        let actual_aux_bytes = actual_aux_bytes(
+            &output_norm,
+            per_layer.as_ref(),
+            &layers,
+            &v_ones_cache,
+        );
+        debug_assert_eq!(aux_bytes, actual_aux_bytes);
+
         let weight_tensors = cache.len() + aux_tensors;
         let weight_bytes = cache
             .values()
@@ -652,7 +795,7 @@ impl DeviceModel {
                     + buffers.sub_scales.as_ref().map_or(0, |b| b.byte_len())
             })
             .sum::<usize>()
-            + aux_bytes;
+            + actual_aux_bytes;
 
         let mut kv = Vec::with_capacity(instance.layers.len());
         for layer in &instance.layers {
@@ -667,10 +810,14 @@ impl DeviceModel {
         let scratch = Scratch::new(&cuda, &dims)?;
         let actual_kv_bytes: usize = kv.iter().flatten().map(DeviceKv::byte_len).sum();
         debug_assert_eq!(kv_bytes, actual_kv_bytes);
+        debug_assert_eq!(scratch_bytes, scratch.byte_len());
         debug_assert_eq!(total_needed, weight_bytes + kv_bytes + scratch_bytes);
 
         let config = &instance.config;
         let embedding = instance.embeddings.clone();
+        let host_ple_row = per_layer
+            .as_ref()
+            .map_or_else(Vec::new, |pl| vec![0.0; pl.total_size()]);
         Ok(Self {
             blas,
             cuda,
@@ -678,9 +825,11 @@ impl DeviceModel {
             kv,
             scratch,
             embedding,
+            per_layer,
             output,
             output_norm,
             host_token_row: vec![0.0; dims.hidden],
+            host_ple_row,
             dims,
             rms_epsilon: instance.rms_epsilon,
             embedding_multiplier: config.embedding_multiplier,

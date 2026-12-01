@@ -797,6 +797,26 @@ pub fn rmsnorm(
     )
 }
 
+/// `dst[i] += src[i]` for the first `n` elements. The launch is asynchronous.
+pub fn add_vectors_n(
+    cuda: &Cuda,
+    dst: &mut DeviceBuffer,
+    src: &DeviceBuffer,
+    n: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaAddVectorsF32";
+    dst.require_len(n, OP)?;
+    src.require_len(n, OP)?;
+    let n_cuda = dim(OP, "n", n)?;
+    let dst_ptr = dst.f32_ptr(OP)?;
+    let src_ptr = src.f32_const(OP)?;
+    // SAFETY: both buffers hold at least `n` f32 elements and the stream is live.
+    check(
+        unsafe { ffi::mantleCudaAddVectorsF32(dst_ptr, src_ptr, n_cuda, cuda.stream) },
+        OP,
+    )
+}
+
 /// `dst[i] += src[i]` for every element. The launch is asynchronous.
 pub fn add_vectors(
     cuda: &Cuda,
@@ -809,25 +829,27 @@ pub fn add_vectors(
             format!("shape mismatch: dst={}, src={}", dst.len, src.len),
         ));
     }
-    let n_cuda = dim("mantleCudaAddVectorsF32", "n", dst.len)?;
-    let dst_ptr = dst.f32_ptr("mantleCudaAddVectorsF32")?;
-    let src_ptr = src.f32_const("mantleCudaAddVectorsF32")?;
-    // SAFETY: both buffers hold `n` f32 elements and the stream is live.
+    add_vectors_n(cuda, dst, src, dst.len)
+}
+
+/// Rounds the first `n` elements in place to BF16 precision
+/// (round-to-nearest-even), keeping the values as `f32`. The launch is
+/// asynchronous.
+pub fn round_bf16_n(cuda: &Cuda, data: &mut DeviceBuffer, n: usize) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaRoundBF16InPlaceF32";
+    data.require_len(n, OP)?;
+    let n_cuda = dim(OP, "n", n)?;
+    let data_ptr = data.f32_ptr(OP)?;
+    // SAFETY: the buffer holds at least `n` f32 elements and is mutated in
+    // place on a live stream; `&mut` gives exclusive access for the call.
     check(
-        unsafe { ffi::mantleCudaAddVectorsF32(dst_ptr, src_ptr, n_cuda, cuda.stream) },
-        "mantleCudaAddVectorsF32",
+        unsafe { ffi::mantleCudaRoundBF16InPlaceF32(data_ptr, n_cuda, cuda.stream) },
+        OP,
     )
 }
 
 /// Rounds every element in place to BF16 precision (round-to-nearest-even),
 /// keeping the value as `f32`. The launch is asynchronous.
 pub fn round_bf16(cuda: &Cuda, data: &mut DeviceBuffer) -> Result<(), CudaError> {
-    let n_cuda = dim("mantleCudaRoundBF16InPlaceF32", "n", data.len)?;
-    let data_ptr = data.f32_ptr("mantleCudaRoundBF16InPlaceF32")?;
-    // SAFETY: the buffer holds `n` f32 elements and is mutated in place on a
-    // live stream; `&mut` gives exclusive access for the call.
-    check(
-        unsafe { ffi::mantleCudaRoundBF16InPlaceF32(data_ptr, n_cuda, cuda.stream) },
-        "mantleCudaRoundBF16InPlaceF32",
-    )
+    round_bf16_n(cuda, data, data.len)
 }
