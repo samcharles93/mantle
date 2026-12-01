@@ -109,3 +109,9 @@ the old numbers.
 `gen_tiny.py` writes a 24-token prompt because both relative extents (8 and
 16), the log-scale floor (8) and the sliding window only become visible past
 position 7.
+
+Size: the captured tensors grow with the prompt. Most entries are
+`[1, seq, ...]`, and the bias captures are `[1, heads, seq, seq]`, so the
+file is 23 MB at 24 tokens and would pass 70 MB at 64. If a later gate
+needs a longer prompt, round the float32 values to nine significant digits
+or emit binary before committing it.
