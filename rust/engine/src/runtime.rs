@@ -14,7 +14,7 @@ use crate::kv::{AttnCache, KvDtype};
 use crate::loader::LoadError;
 use crate::model::{Mat, NativeExpertMat};
 use crate::vision::VisionTower;
-use mantle_gemm::quant::{BuiltPacked4x8, BuiltQuantCache};
+use mantle_kernels::gemm::quant::{BuiltPacked4x8, BuiltQuantCache};
 use mantle_model::RopeTables;
 use mantle_model::rope::RopeScaling;
 use mcf::DType;

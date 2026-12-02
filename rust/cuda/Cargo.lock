@@ -99,13 +99,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
-name = "mantle-attn"
-version = "0.1.0"
-dependencies = [
- "mantle-ops",
-]
-
-[[package]]
 name = "mantle-audio"
 version = "0.1.0"
 
@@ -115,7 +108,7 @@ version = "0.1.0"
 dependencies = [
  "mantle-decoding",
  "mantle-engine",
- "mantle-gemm",
+ "mantle-kernels",
  "mantle-testkit",
  "mcf",
 ]
@@ -133,10 +126,8 @@ dependencies = [
 name = "mantle-engine"
 version = "0.1.0"
 dependencies = [
- "mantle-attn",
  "mantle-audio",
  "mantle-decoding",
- "mantle-gemm",
  "mantle-kernels",
  "mantle-model",
  "mantle-ops",
@@ -148,18 +139,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "mantle-gemm"
-version = "0.1.0"
-dependencies = [
- "mantle-kernels",
- "mcf",
- "rayon",
-]
-
-[[package]]
 name = "mantle-kernels"
 version = "0.1.0"
 dependencies = [
+ "mcf",
  "rayon",
 ]
 
@@ -176,6 +159,7 @@ name = "mantle-ops"
 version = "0.1.0"
 dependencies = [
  "jpeg-decoder",
+ "mantle-model",
  "png",
 ]
 

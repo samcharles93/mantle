@@ -18,7 +18,9 @@
 
 use crate::dtype::DType;
 use crate::error::{McfError, Result};
-use crate::experts::{ExpertFormat, ExpertTensor, dequantize_experts_to_bf16};
+use crate::experts::{
+    ExpertFormat, ExpertTensor, dequantize_experts_to_bf16, dequantize_experts_to_f32,
+};
 use crate::quant_payload::align64;
 
 /// NVFP4 expert tensor dtype.
@@ -167,7 +169,7 @@ pub fn encode(
 }
 
 /// The exact payload size for a shape.
-fn expected_len(format: ExpertFormat, shape: &[u64]) -> Result<usize> {
+pub(crate) fn expected_len(format: ExpertFormat, shape: &[u64]) -> Result<usize> {
     // layout_for validates against a length; compute it independently here.
     if shape.len() != 3 {
         return Err(err(
@@ -233,6 +235,40 @@ pub fn decode_to_bf16(payload: &[u8], layout: &NativeExpertLayout, out: &mut [u8
         },
     };
     dequantize_experts_to_bf16(&tensor, out)
+}
+
+/// Dequantises a native payload to `f32`, exact in f32.
+pub fn decode_to_f32(payload: &[u8], layout: &NativeExpertLayout, out: &mut [f32]) -> Result<()> {
+    if payload.len() as u64 != layout.total_bytes {
+        return Err(err("mcf: native expert payload size mismatch"));
+    }
+    let s = layout.scales_off as usize;
+    let scales = &payload[s..s + layout.scales_len as usize];
+    let c = layout.codes_off as usize;
+    let codes = &payload[c..c + layout.codes_len as usize];
+    let factors: Option<Vec<f32>> = layout.factors_off.map(|off| {
+        let off = off as usize;
+        payload[off..off + layout.factors_len as usize]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect()
+    });
+    let tensor = ExpertTensor {
+        format: layout.format,
+        packed: codes,
+        scale: scales,
+        amax: factors.as_deref(),
+        denominator: 1.0,
+        experts: layout.experts,
+        rows: layout.rows,
+        packed_cols: match layout.format {
+            ExpertFormat::NvFp4 => layout.cols / 2,
+            ExpertFormat::MxFp8 => layout.cols,
+        },
+    };
+    dequantize_experts_to_f32(&tensor, out)
 }
 
 #[cfg(test)]

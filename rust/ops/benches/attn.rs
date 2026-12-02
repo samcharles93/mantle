@@ -14,8 +14,8 @@ use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use mantle_attn::prefill::{MAX_TILE_ROWS, run_attn_prefill, tile_out_len, tile_scores_len};
-use mantle_attn::{AttnContext, run_attn_heads};
+use mantle_ops::attn::prefill::{MAX_TILE_ROWS, run_attn_prefill, tile_out_len, tile_scores_len};
+use mantle_ops::attn::{AttnContext, run_attn_heads};
 use mantle_testkit::{read_f32, read_i8, read_u16};
 use serde::Deserialize;
 
@@ -255,7 +255,7 @@ fn prefill_tiling() {
     for dtype in ["f16", "q8"] {
         for rows in [1usize, 2, 4] {
             let win = WINDOW.min(POS + rows - 1);
-            let group = (N_HEAD / KV_HEADS).min(mantle_attn::simd::MAX_GROUP);
+            let group = (N_HEAD / KV_HEADS).min(mantle_ops::attn::simd::MAX_GROUP);
             let mut scores = vec![0.0f32; tile_scores_len(rows, group, win)];
             let mut tile_out = vec![0.0f32; tile_out_len(HEAD_DIM)];
             let mut out = vec![0.0f32; rows * q_dim];

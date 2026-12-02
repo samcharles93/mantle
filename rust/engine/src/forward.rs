@@ -45,16 +45,16 @@
 
 use std::sync::OnceLock;
 
-use mantle_attn::{AttnContext, run_attn_heads, run_attn_heads_slice};
-use mantle_gemm::layout::{Family, is_packed4_dtype, quant_layout};
-use mantle_gemm::quant::{
+use mantle_kernels::gemm::layout::{Family, is_packed4_dtype, quant_layout};
+use mantle_kernels::gemm::quant::{
     Packed4x8Ref, QuantCacheRef, QuantMat, dequantize_row, matvec_packed4, matvec_packed4_group,
 };
-use mantle_gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
+use mantle_kernels::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
 use mantle_kernels::quant::BLOCK;
 use mantle_kernels::quant::{QuantVec, WScales};
 use mantle_kernels::{bf16, cpu, parallel};
 use mantle_ops::activations::{fast_softcap, sigmoid, silu, softcapped_swiglu, softplus};
+use mantle_ops::attn::{AttnContext, run_attn_heads, run_attn_heads_slice};
 use mantle_ops::elementwise::add;
 use mantle_ops::fastmath::{fast_exp, gelu_vec, sigmoid_vec, silu_vec};
 use mantle_ops::norm::rms_norm;
@@ -3277,7 +3277,43 @@ pub(crate) fn moe_block(
         }
         MoEExperts::Interleaved(stacked) => {
             let width = stacked.intermediate;
-            for slot in 0..top_k.min(experts) {
+            let mut active: [(usize, f32); 16] = [(0, 0.0); 16];
+            let mut active_len = 0usize;
+            let limit = top_k.min(experts);
+            if limit <= active.len()
+                && matches!(
+                    (&stacked.gate_up, &stacked.down),
+                    (StackedMat::Native(_), StackedMat::Native(_))
+                )
+            {
+                for slot in 0..limit {
+                    let expert_id = scratch.indices[slot];
+                    let weight = scratch.weights[slot];
+                    if weight != 0.0 && expert_id < experts {
+                        active[active_len] = (expert_id, weight);
+                        active_len += 1;
+                    }
+                }
+            }
+
+            if active_len >= 2
+                && let (StackedMat::Native(gu_native), StackedMat::Native(dn_native)) =
+                    (&stacked.gate_up, &stacked.down)
+            {
+                moe_interleaved_native_batch(
+                    out,
+                    gu_native,
+                    dn_native,
+                    &active[..active_len],
+                    &x[..hidden],
+                    width,
+                    hidden,
+                    block.activation,
+                )?;
+                return Ok(());
+            }
+
+            for slot in 0..limit {
                 let expert_id = scratch.indices[slot];
                 let weight = scratch.weights[slot];
                 if weight == 0.0 || expert_id >= experts {
@@ -3930,6 +3966,168 @@ fn dense_matvec(dst: &mut [f32], mat: &Mat, x: &[f32], name: &str) -> Result<(),
         }
         other => Err(unsupported(name, format!("dense matvec dtype {other}"))),
     }
+}
+
+#[derive(Default)]
+struct MoeBatchScratch {
+    gate_up: Vec<f32>,
+    act: Vec<f32>,
+    expert_out: Vec<f32>,
+}
+
+thread_local! {
+    static MOE_BATCH_SCRATCH: std::cell::RefCell<MoeBatchScratch> =
+        std::cell::RefCell::new(MoeBatchScratch::default());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_interleaved_native_batch(
+    out: &mut [f32],
+    gate_up: &NativeExpertMat,
+    down: &NativeExpertMat,
+    active: &[(usize, f32)],
+    x: &[f32],
+    width: usize,
+    hidden: usize,
+    activation: MoEActivation,
+) -> Result<(), ForwardError> {
+    let k = active.len();
+    let gu_rows = 2 * width;
+    if gate_up.layout.rows != gu_rows || gate_up.layout.cols != hidden {
+        return Err(shape_error(
+            "moe gate/up",
+            format!(
+                "expected [{gu_rows}, {hidden}], got [{}, {}]",
+                gate_up.layout.rows, gate_up.layout.cols
+            ),
+        ));
+    }
+    if down.layout.rows != hidden || down.layout.cols != width {
+        return Err(shape_error(
+            "moe down",
+            format!(
+                "expected [{hidden}, {width}], got [{}, {}]",
+                down.layout.rows, down.layout.cols
+            ),
+        ));
+    }
+
+    MOE_BATCH_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.gate_up.len() < k * gu_rows {
+            buf.gate_up.resize(k * gu_rows, 0.0);
+        }
+        if buf.act.len() < k * width {
+            buf.act.resize(k * width, 0.0);
+        }
+        if buf.expert_out.len() < k * hidden {
+            buf.expert_out.resize(k * hidden, 0.0);
+        }
+        let MoeBatchScratch {
+            gate_up: gu_buf,
+            act: act_buf,
+            expert_out: out_buf,
+        } = &mut *buf;
+
+        native_expert_matvec_batch(
+            &mut gu_buf[..k * gu_rows],
+            gate_up,
+            active,
+            |_| x,
+            "moe gate/up",
+        )?;
+
+        for slot in 0..k {
+            let gu = &gu_buf[slot * gu_rows..(slot + 1) * gu_rows];
+            let act = &mut act_buf[slot * width..(slot + 1) * width];
+            for unit in 0..width {
+                act[unit] = activated(gu[2 * unit], gu[2 * unit + 1], activation);
+            }
+        }
+
+        native_expert_matvec_batch(
+            &mut out_buf[..k * hidden],
+            down,
+            active,
+            |slot| &act_buf[slot * width..(slot + 1) * width],
+            "moe down",
+        )?;
+
+        for (slot, &(_, weight)) in active.iter().enumerate() {
+            let expert_out = &out_buf[slot * hidden..(slot + 1) * hidden];
+            for (value, &ev) in out.iter_mut().zip(expert_out) {
+                *value += weight * ev;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn native_expert_matvec_batch<'a>(
+    dst: &mut [f32],
+    mat: &NativeExpertMat,
+    active: &[(usize, f32)],
+    x_for_slot: impl Fn(usize) -> &'a [f32] + Sync,
+    name: &str,
+) -> Result<(), ForwardError> {
+    let k = active.len();
+    let rows = mat.layout.rows;
+    let cols = mat.layout.cols;
+    let format = mat.layout.format;
+    let packed_cols = match format {
+        ExpertFormat::NvFp4 => cols / 2,
+        ExpertFormat::MxFp8 => cols,
+    };
+    let scale_cols = cols / format.block();
+
+    let mut slices = Vec::with_capacity(k);
+    for &(expert, _) in active {
+        let s = mat.expert_slices(expert).ok_or_else(|| {
+            shape_error(
+                name,
+                format!("expert {expert} out of range ({})", mat.layout.experts),
+            )
+        })?;
+        slices.push(s);
+    }
+
+    const MIN_PARALLEL_WORK: usize = 16_384;
+    if k * rows * cols >= MIN_PARALLEL_WORK && rows >= 1 {
+        parallel::init();
+        let hw = rayon::current_num_threads().max(1);
+        let chunks_per_expert = ((hw * 4) / k).max(1).min(rows);
+        let per = rows.div_ceil(chunks_per_expert);
+        let mut jobs: Vec<(usize, usize, &mut [f32])> = Vec::with_capacity(k * chunks_per_expert);
+        for (slot, slot_dst) in dst.chunks_mut(rows).enumerate() {
+            let mut r0 = 0usize;
+            for chunk in slot_dst.chunks_mut(per) {
+                let len = chunk.len();
+                jobs.push((slot, r0, chunk));
+                r0 += len;
+            }
+        }
+        jobs.into_par_iter().for_each(|(slot, r0, out)| {
+            let r1 = r0 + out.len();
+            let (codes, scales, factor) = slices[slot];
+            let x = x_for_slot(slot);
+            let c_sub = &codes[r0 * packed_cols..r1 * packed_cols];
+            let s_sub = &scales[r0 * scale_cols..r1 * scale_cols];
+            match format {
+                ExpertFormat::NvFp4 => nvfp4_matvec_rows(out, c_sub, s_sub, factor, cols, x),
+                ExpertFormat::MxFp8 => mxfp8_matvec_rows(out, c_sub, s_sub, cols, x),
+            }
+        });
+    } else {
+        for (slot, slot_dst) in dst.chunks_mut(rows).enumerate() {
+            let (codes, scales, factor) = slices[slot];
+            let x = x_for_slot(slot);
+            match format {
+                ExpertFormat::NvFp4 => nvfp4_matvec_rows(slot_dst, codes, scales, factor, cols, x),
+                ExpertFormat::MxFp8 => mxfp8_matvec_rows(slot_dst, codes, scales, cols, x),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn stacked_matvec(

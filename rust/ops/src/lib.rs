@@ -19,6 +19,7 @@
 
 pub mod activations;
 pub mod attention;
+pub mod attn;
 pub mod clip;
 pub mod conv;
 pub mod cpu;
@@ -31,8 +32,6 @@ pub mod rope;
 pub mod routing;
 pub mod softmax;
 pub mod vision;
-
-mod gomath;
 
 pub use activations::{
     exact_sigmoid, exact_silu, fast_softcap, gelu, gelu_exact, sigmoid, silu, softcap,

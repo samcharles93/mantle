@@ -59,7 +59,7 @@ use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::{self, LoadError, LoadOptions};
 use mantle_engine::model::Mat;
 use mantle_engine::runtime::{ConvKernel, Instance, Layer, LoadedVec, Weight};
-use mantle_gemm::quant::{QuantMat, dequantize_row};
+use mantle_kernels::gemm::quant::{QuantMat, dequantize_row};
 use mcf::DType as ModelDType;
 
 use crate::graph::{CudaGraphExec, capture_graph};

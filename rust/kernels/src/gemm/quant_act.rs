@@ -12,7 +12,7 @@
 //! finite inputs, and this port keeps both. The AVX2 path is selected exactly
 //! where Go selects it: `HasAVX2`.
 
-use mantle_kernels::cpu;
+use crate::cpu;
 
 /// Symmetric magnitude bound. The signed int8 kernels and the unsigned 4-bit
 /// int16 reduction tree both depend on this never being 128.

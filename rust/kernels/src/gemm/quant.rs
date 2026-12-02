@@ -18,19 +18,19 @@
 //! micro-kernel, and the parity fixtures cover Go's cached, packed and
 //! repacked paths.
 //!
-//! The activation rows are quantized with [`crate::quant_act`], matching the
+//! The activation rows are quantized with [`crate::gemm::quant_act`], matching the
 //! Go `quantRows` contents that the kernels read. Go additionally keeps
 //! interleaved copies of the activations (pair order for the packed kernels,
 //! quad order plus scale/bias metadata for the repacked kernels); this port
 //! builds the same tables so the micro-kernels can consume the interleaved
 //! weight layouts directly instead of decoding nibbles per row.
 
-use crate::layout::{
+use crate::gemm::layout::{
     BLOCK, Family, MAX_BLOCKS_PER_ROW, QuantLayout, decode_packed4_row, is_packed4_dtype,
     packed4_row_scales, quant_layout,
 };
-use crate::quant_act::{QuantOutputs, quantize_activation_blocks};
-use mantle_kernels::{cpu, parallel};
+use crate::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
+use crate::{cpu, parallel};
 use mcf::{DType, bf16_to_f32, fp16_to_f32};
 use rayon::prelude::*;
 
@@ -217,7 +217,7 @@ pub fn build_quant_cache(w: &QuantMat<'_>) -> Result<BuiltQuantCache, String> {
         lo | (hi << 8)
     };
     match layout.family {
-        crate::layout::Family::Q => {
+        crate::gemm::layout::Family::Q => {
             for b in 0..total_blocks {
                 let scale = fp16_to_f32(u16_at(scales_raw, b));
                 scales[b] = scale;
@@ -228,7 +228,7 @@ pub fn build_quant_cache(w: &QuantMat<'_>) -> Result<BuiltQuantCache, String> {
                 decode_block(&mut q[b * BLOCK..(b + 1) * BLOCK], src, layout.bits);
             }
         }
-        crate::layout::Family::K => {
+        crate::gemm::layout::Family::K => {
             let sub_raw = w
                 .raw
                 .get(layout.sub_scale_off..layout.sub_scale_off + layout.sub_scale_count)
@@ -250,7 +250,7 @@ pub fn build_quant_cache(w: &QuantMat<'_>) -> Result<BuiltQuantCache, String> {
                 }
             }
         }
-        crate::layout::Family::G => {
+        crate::gemm::layout::Family::G => {
             for r in 0..w.rows {
                 for b in 0..layout.blocks_per_row {
                     let block = r * layout.blocks_per_row + b;
@@ -1338,7 +1338,7 @@ fn packed4_group_weight_scales(
     tmp: &mut [f32],
 ) {
     let bpr = layout.blocks_per_row;
-    if layout.family == crate::layout::Family::K
+    if layout.family == crate::gemm::layout::Family::K
         && bpr.is_multiple_of(8)
         && bpr <= MAX_BLOCKS_PER_ROW
     {

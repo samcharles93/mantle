@@ -73,6 +73,49 @@ pub struct ExpertTensor<'a> {
 /// `out` must hold `experts * rows * cols * 2` bytes, `cols` coming from
 /// [`ExpertFormat::columns`].
 pub fn dequantize_experts_to_bf16(t: &ExpertTensor<'_>, out: &mut [u8]) -> Result<()> {
+    let want_out = t
+        .experts
+        .checked_mul(t.rows)
+        .and_then(|n| n.checked_mul(t.format.columns(t.packed_cols)))
+        .and_then(|n| n.checked_mul(2))
+        .ok_or(McfError::InvalidInput("mcf: expert tensor too large"))?;
+    if out.len() != want_out {
+        return Err(McfError::InvalidInput(
+            "mcf: expert output buffer size mismatch",
+        ));
+    }
+    let mut dst = out.as_chunks_mut::<2>().0.iter_mut();
+    dequantize_experts_with(t, |value| {
+        let bits = bf16_from_f32(value).to_le_bytes();
+        let pair = dst.next().expect("length checked");
+        pair[0] = bits[0];
+        pair[1] = bits[1];
+    })
+}
+
+/// Dequantises a stacked expert tensor into `f32` values, exact in f32.
+///
+/// `out` must hold `experts * rows * cols` elements, `cols` coming from
+/// [`ExpertFormat::columns`].
+pub fn dequantize_experts_to_f32(t: &ExpertTensor<'_>, out: &mut [f32]) -> Result<()> {
+    let want_out = t
+        .experts
+        .checked_mul(t.rows)
+        .and_then(|n| n.checked_mul(t.format.columns(t.packed_cols)))
+        .ok_or(McfError::InvalidInput("mcf: expert tensor too large"))?;
+    if out.len() != want_out {
+        return Err(McfError::InvalidInput(
+            "mcf: expert output buffer size mismatch",
+        ));
+    }
+    let mut idx = 0usize;
+    dequantize_experts_with(t, |value| {
+        out[idx] = value;
+        idx += 1;
+    })
+}
+
+fn dequantize_experts_with(t: &ExpertTensor<'_>, mut emit: impl FnMut(f32)) -> Result<()> {
     let ExpertTensor {
         format,
         packed,
@@ -114,16 +157,6 @@ pub fn dequantize_experts_to_bf16(t: &ExpertTensor<'_>, out: &mut [u8]) -> Resul
             "mcf: expert scale payload size mismatch",
         ));
     }
-    let want_out = experts
-        .checked_mul(rows)
-        .and_then(|n| n.checked_mul(cols))
-        .and_then(|n| n.checked_mul(2))
-        .ok_or(McfError::InvalidInput("mcf: expert tensor too large"))?;
-    if out.len() != want_out {
-        return Err(McfError::InvalidInput(
-            "mcf: expert output buffer size mismatch",
-        ));
-    }
     let factors: Option<Vec<f32>> = match format {
         ExpertFormat::NvFp4 => {
             let amax = amax.ok_or(McfError::InvalidInput("mcf: NVFP4 experts need amax"))?;
@@ -144,11 +177,9 @@ pub fn dequantize_experts_to_bf16(t: &ExpertTensor<'_>, out: &mut [u8]) -> Resul
         let factor = factors.as_ref().map_or(1.0, |f| f[e]);
         let packed_base = e * rows * packed_cols;
         let scale_base = e * rows * scale_cols;
-        let out_base = e * rows * cols * 2;
         for r in 0..rows {
             let prow = &packed[packed_base + r * packed_cols..packed_base + (r + 1) * packed_cols];
             let srow = &scale[scale_base + r * scale_cols..scale_base + (r + 1) * scale_cols];
-            let orow = &mut out[out_base + r * cols * 2..out_base + (r + 1) * cols * 2];
             for c in 0..cols {
                 let value = match format {
                     ExpertFormat::NvFp4 => {
@@ -158,9 +189,7 @@ pub fn dequantize_experts_to_bf16(t: &ExpertTensor<'_>, out: &mut [u8]) -> Resul
                     }
                     ExpertFormat::MxFp8 => e4m3_to_f32(prow[c]) * e8m0_to_f32(srow[c / block]),
                 };
-                let bits = bf16_from_f32(value).to_le_bytes();
-                orow[c * 2] = bits[0];
-                orow[c * 2 + 1] = bits[1];
+                emit(value);
             }
         }
     }

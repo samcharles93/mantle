@@ -5,5 +5,6 @@
 pub mod bf16;
 pub mod cpu;
 pub mod f32;
+pub mod gemm;
 pub mod parallel;
 pub mod quant;

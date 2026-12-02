@@ -30,7 +30,7 @@ use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::LoadOptions;
 use mantle_engine::runner::Runner;
 use mantle_engine::taps;
-use mantle_gemm::quant::{QuantMat, dequantize_row};
+use mantle_kernels::gemm::quant::{QuantMat, dequantize_row};
 use mantle_tokenizer::Tokenizer;
 use mantle_tokenizer::from_mcf::TokenizerPaths;
 use mcf::{File, SectionType, TensorIndex};

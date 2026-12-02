@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use mantle_attn::{AttnContext, DefaultSoftmaxOp, SoftmaxOp, run_attn_heads};
+use mantle_ops::attn::{AttnContext, DefaultSoftmaxOp, SoftmaxOp, run_attn_heads};
 use mantle_ops::softmax::softmax;
 use mantle_testkit::{read_f32, read_i8, read_u16};
 use serde::Deserialize;

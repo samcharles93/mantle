@@ -9,7 +9,7 @@
 //! The AVX2 path fuses `x0*s + x1*c`; the scalar path does not, matching Go.
 
 use crate::cpu;
-use crate::gomath::{go_cos, go_sin, go_sincos};
+use mantle_model::gomath::{cos as go_cos, sin as go_sin, sincos as go_sincos};
 
 /// Apply RoPE in place.
 ///

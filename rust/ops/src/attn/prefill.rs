@@ -1,7 +1,7 @@
 //! Tiled batched-prefill attention.
 //!
 //! A prompt chunk is a run of consecutive positions, so nearly every row of a
-//! tile reads the same cache rows. [`crate::run_attn_heads`] is called once per
+//! tile reads the same cache rows. [`crate::attn::run_attn_heads`] is called once per
 //! row and loads and converts each K and V row again for every row of the
 //! chunk; this module runs a tile of rows together, so one K-row conversion and
 //! one V-row read feed every query vector in the tile.
@@ -20,7 +20,7 @@
 //!
 //! # Parity
 //!
-//! Every output lane is bit-identical to [`crate::run_attn_heads`] on the same
+//! Every output lane is bit-identical to [`crate::attn::run_attn_heads`] on the same
 //! inputs:
 //!
 //! * key dots run through the same grouped kernels the decode path uses, and a
@@ -40,9 +40,9 @@
 //! participating row set still changes; f32 and f16 rows share one converted K
 //! row across the interval.
 
-use mantle_ops::softmax::softmax as default_softmax;
+use crate::softmax::softmax as default_softmax;
 
-use crate::{AttnContext, fast_tanh, simd};
+use super::{AttnContext, fast_tanh, simd};
 
 /// Rows one tile may cover. A tile's score buffer is `rows * group * window`
 /// floats, so this is the memory knob as well as the reuse knob.
@@ -493,7 +493,7 @@ fn for_each_qv_chunk(mut from: usize, to: usize, mut f: impl FnMut(usize, usize)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run_attn_heads;
+    use crate::attn::run_attn_heads;
 
     /// Deterministic pseudo-random values in `[-1, 1)`, so a failure is
     /// reproducible and the cache stays inside f16's exact range.

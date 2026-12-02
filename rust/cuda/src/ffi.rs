@@ -335,6 +335,25 @@ unsafe extern "C" {
         cols: i32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn mantleCudaNvfp4MatVecF32(
+        codes: *const u8,
+        scales: *const u8,
+        factor: f32,
+        x: *const f32,
+        y: *mut f32,
+        rows: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaMxfp8MatVecF32(
+        codes: *const u8,
+        scales: *const u8,
+        x: *const f32,
+        y: *mut f32,
+        rows: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaQuantMatVecK4F32(
         q_data: *const u8,
         super_scales_f16: *const u16,

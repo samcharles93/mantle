@@ -383,7 +383,10 @@ fn parse_gq_method(name: &str) -> Result<QuantMethod, QuantizeError> {
 }
 
 pub(crate) fn is_quantizable_dtype(dtype: DType) -> bool {
-    matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
+    matches!(
+        dtype,
+        DType::F32 | DType::F16 | DType::BF16 | DType::NVFP4 | DType::MXFP8
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -980,7 +983,17 @@ fn read_tensor_raw(
 
     let elements = num_elements_u64(&info.shape)
         .map_err(|err| QuantizeError::tensor(name, format!("tensor {name}: {err}")))?;
-    let wanted = if info.dtype.requires_aligned64() {
+    let wanted = if matches!(info.dtype, DType::NVFP4 | DType::MXFP8) {
+        let format = match info.dtype {
+            DType::MXFP8 => mcf::ExpertFormat::MxFp8,
+            _ => mcf::ExpertFormat::NvFp4,
+        };
+        let len = usize::try_from(info.data_size)
+            .map_err(|_| QuantizeError::tensor(name, format!("tensor {name}: tensor too large")))?;
+        mcf::native_experts_layout(format, &shape_as_u64(&info.shape), len)
+            .map_err(|source| QuantizeError::tensor_mcf(name, source))?
+            .total_bytes
+    } else if info.dtype.requires_aligned64() {
         quant_payload_size(&shape_as_u64(&info.shape), info.dtype)
             .map_err(|source| QuantizeError::tensor_mcf(name, source))?
     } else {
@@ -1045,6 +1058,18 @@ pub(crate) fn read_tensor_f32(
             .take(elements)
             .map(|chunk| mcf::fp16_to_f32(u16::from_le_bytes(*chunk)))
             .collect()),
+        DType::NVFP4 | DType::MXFP8 => {
+            let format = match info.dtype {
+                DType::MXFP8 => mcf::ExpertFormat::MxFp8,
+                _ => mcf::ExpertFormat::NvFp4,
+            };
+            let layout = mcf::native_experts_layout(format, &shape_as_u64(&info.shape), raw.len())
+                .map_err(|source| QuantizeError::tensor_mcf(name, source))?;
+            let mut out = vec![0.0f32; elements];
+            mcf::decode_native_experts_to_f32(&raw, &layout, &mut out)
+                .map_err(|source| QuantizeError::tensor_mcf(name, source))?;
+            Ok(out)
+        }
         other => Err(QuantizeError::tensor(
             name,
             format!("tensor {name}: unsupported dtype {}", other.0),
@@ -1352,7 +1377,8 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
             }
 
             let info = tensor_info(&index, name)?;
-            if info.dtype.requires_aligned64() {
+            if info.dtype.requires_aligned64() && !matches!(info.dtype, DType::NVFP4 | DType::MXFP8)
+            {
                 return Err(QuantizeError::tensor(name, "already quantized"));
             }
             let shape = shape_as_u64(&info.shape);
@@ -1366,13 +1392,20 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
             }
             // `keep` copies the payload through untouched, which is what a
             // leave-one-out experiment needs: quantise one tensor, keep the rest.
-            let should_quantize =
-                info.shape.len() == 2 && is_quantizable_dtype(info.dtype) && !method.keep;
+            let should_quantize = matches!(info.shape.len(), 2 | 3)
+                && is_quantizable_dtype(info.dtype)
+                && !method.keep;
 
             let (payload, out_dtype, min_clip, max_clip) = if should_quantize {
                 let mut values = read_tensor_f32(&file, &index, &info, name, &data_section)?;
-                let rows = info.shape[0];
-                let cols = info.shape[1];
+                let (rows, cols) = if info.shape.len() == 3 {
+                    let rows = info.shape[0]
+                        .checked_mul(info.shape[1])
+                        .ok_or_else(|| QuantizeError::tensor(name, "tensor row count overflow"))?;
+                    (rows, info.shape[2])
+                } else {
+                    (info.shape[0], info.shape[1])
+                };
                 let codebooks = opts
                     .codebooks
                     .as_ref()
@@ -1729,5 +1762,109 @@ mod tests {
         )
         .expect_err("min above max");
         assert_eq!(error.to_string(), "min-clip greater than max-clip");
+    }
+
+    #[test]
+    fn quantize_decodes_and_quantizes_rank3_native_experts() {
+        let dir = std::env::temp_dir().join(format!("mantle-q-rank3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("src.mcf");
+        let dst = dir.join("dst.mcf");
+
+        let experts = 2usize;
+        let rows = 2usize;
+        let cols = 32usize;
+        let shape = [experts as u64, rows as u64, cols as u64];
+        let nv_codes = vec![0x31u8; experts * rows * cols / 2];
+        let nv_scales = vec![0x38u8; experts * rows * cols / 16];
+        let nv_payload = mcf::encode_native_experts(
+            mcf::ExpertFormat::NvFp4,
+            &shape,
+            &nv_codes,
+            &nv_scales,
+            Some(&[1.0f32, 0.5f32]),
+        )
+        .expect("encode nvfp4");
+        let mx_codes = vec![0x40u8; experts * rows * cols];
+        let mx_scales = vec![127u8; experts * rows * cols / 32];
+        let mx_payload = mcf::encode_native_experts(
+            mcf::ExpertFormat::MxFp8,
+            &shape,
+            &mx_codes,
+            &mx_scales,
+            None,
+        )
+        .expect("encode mxfp8");
+
+        let mut writer =
+            mcf::Writer::new(std::fs::File::create(&src).expect("create src")).expect("writer");
+        writer
+            .add_flags(mcf::FLAG_TENSOR_DATA_ALIGNED64)
+            .expect("flags");
+        let mut data = writer
+            .begin_section(mcf::SectionType::TENSOR_DATA, 1)
+            .expect("begin");
+        data.align(64).expect("align");
+        let nv_off = data.current_abs_offset().expect("off");
+        data.write_all(&nv_payload).expect("write nv");
+        data.align(64).expect("align");
+        let mx_off = data.current_abs_offset().expect("off");
+        data.write_all(&mx_payload).expect("write mx");
+        data.end().expect("end data");
+
+        let records = vec![
+            mcf::TensorIndexRecord {
+                name: "layers.0.mlp.experts.gate_up_proj".to_string(),
+                dtype: DType::NVFP4,
+                shape: shape.to_vec(),
+                data_off: nv_off,
+                data_size: nv_payload.len() as u64,
+            },
+            mcf::TensorIndexRecord {
+                name: "layers.20.mlp.experts.down_proj".to_string(),
+                dtype: DType::MXFP8,
+                shape: shape.to_vec(),
+                data_off: mx_off,
+                data_size: mx_payload.len() as u64,
+            },
+        ];
+        let idx_bytes = encode_tensor_index_section(&records).expect("encode idx");
+        writer
+            .write_section(
+                mcf::SectionType::TENSOR_INDEX,
+                mcf::TENSOR_INDEX_VERSION,
+                &idx_bytes,
+            )
+            .expect("write idx");
+        writer.finalise().expect("finish src");
+
+        run(QuantizeArgs {
+            input: src.clone(),
+            output: Some(dst.clone()),
+            method: "gq3-32".to_string(),
+            recipe: "uniform".to_string(),
+            min_clip: None,
+            max_clip: None,
+            assignments: None,
+            codebooks: None,
+            budget_bytes: None,
+        })
+        .expect("quantize rank3 native experts");
+
+        let out_file = mcf::File::map(&dst).expect("open dst");
+        let idx_sec = out_file
+            .section(mcf::SectionType::TENSOR_INDEX)
+            .expect("idx sec");
+        let out_idx = mcf::TensorIndex::parse(out_file.section_data(idx_sec).expect("idx data"))
+            .expect("parse idx");
+        assert_eq!(out_idx.count(), 2);
+        let want_dtype = mcf::gq_dtype(3, 32).expect("gq3-32 dtype");
+        for i in 0..2 {
+            let entry = out_idx.entry(i).expect("entry");
+            assert_eq!(entry.dtype, want_dtype);
+            assert_eq!(out_idx.shape(i).expect("shape"), shape);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -33,12 +33,12 @@
 //! the sequential path uses, because a later row's store can overwrite a slot an
 //! earlier row still reads.
 
-use mantle_attn::prefill::run_attn_prefill;
-use mantle_attn::{AttnContext, run_attn_heads};
-use mantle_gemm::bf16::{Bf16Mat, SMALL_BATCH_MAX_ROWS, matmat_bf16};
-use mantle_gemm::gemm::{MatMut, MatRef, WeightRef, gemm_par_wt, select_gemm_config};
-use mantle_gemm::quant::{can_batch_quant, matmat_quant};
 use mantle_kernels::cpu;
+use mantle_kernels::gemm::bf16::{Bf16Mat, SMALL_BATCH_MAX_ROWS, matmat_bf16};
+use mantle_kernels::gemm::gemm::{MatMut, MatRef, WeightRef, gemm_par_wt, select_gemm_config};
+use mantle_kernels::gemm::quant::{can_batch_quant, matmat_quant};
+use mantle_ops::attn::prefill::run_attn_prefill;
+use mantle_ops::attn::{AttnContext, run_attn_heads};
 use mantle_ops::fastmath::{gelu_vec, silu_vec};
 use mantle_ops::norm::rms_norm;
 use mcf::DType;
@@ -59,7 +59,7 @@ const MAX_BATCH_ENV: &str = "MANTLE_CPU_MAX_BATCH";
 const ENABLED_ENV: &str = "MANTLE_CPU_BATCHED_PREFILL";
 /// Rows one prefill attention tile covers; overriding shrinks it, never grows it.
 const PREFILL_TILE_ENV: &str = "MANTLE_PREFILL_TILE";
-const DEFAULT_PREFILL_TILE: usize = mantle_attn::prefill::MAX_TILE_ROWS;
+const DEFAULT_PREFILL_TILE: usize = mantle_ops::attn::prefill::MAX_TILE_ROWS;
 /// Score floats one worker may spend on a tile. A tile needs
 /// `rows * group * window`, so a long window lowers the row count instead of
 /// growing the buffer.
@@ -1571,7 +1571,7 @@ fn attend_rows(
     let q_dim = n_head * head_dim;
     // Widest grouping one pass can hold: heads that share a KV head are grouped
     // up to MAX_GROUP, so this bounds the score buffer from above.
-    let group = n_head.min(mantle_attn::simd::MAX_GROUP);
+    let group = n_head.min(mantle_ops::attn::simd::MAX_GROUP);
     // Widest window any row of the chunk reads.
     let widest = if window > 0 {
         window.min(start_pos + n)
@@ -1580,8 +1580,8 @@ fn attend_rows(
     };
     let want = env_prefill_tile();
     let rows = (TILE_SCORE_BUDGET / (group * widest.max(1))).clamp(1, want);
-    let scores_len = mantle_attn::prefill::tile_scores_len(rows, group, widest);
-    let out_len = mantle_attn::prefill::tile_out_len(head_dim);
+    let scores_len = mantle_ops::attn::prefill::tile_scores_len(rows, group, widest);
+    let out_len = mantle_ops::attn::prefill::tile_out_len(head_dim);
 
     attn[..n * q_dim]
         .par_chunks_mut(rows * q_dim)

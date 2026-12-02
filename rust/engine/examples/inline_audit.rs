@@ -10,8 +10,10 @@
 
 use std::time::Instant;
 
-use mantle_attn::simd::{accumulate_scaled_f32_group, accumulate_scaled_q8_group, dot_f16_group};
-use mantle_gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
+use mantle_kernels::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
+use mantle_ops::attn::simd::{
+    accumulate_scaled_f32_group, accumulate_scaled_q8_group, dot_f16_group,
+};
 
 fn cycles() -> u64 {
     // SAFETY: rdtsc is unprivileged, ordered with lfence.

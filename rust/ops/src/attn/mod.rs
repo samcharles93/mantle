@@ -33,8 +33,8 @@
 pub mod prefill;
 pub mod simd;
 
-use mantle_ops::fastmath::fast_exp;
-use mantle_ops::softmax::softmax as default_softmax;
+use crate::fastmath::fast_exp;
+use crate::softmax::softmax as default_softmax;
 
 /// Softmax hook for [`AttnContext::ops`]. Go calls `ctx.Ops.Softmax(scores)`
 /// when `ctx.Ops` is non-nil and the package-level `Softmax` otherwise; this

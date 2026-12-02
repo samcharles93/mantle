@@ -150,20 +150,20 @@ fn check_out_group<const G: usize>(out: &[f32], head_dim: usize, v_len: usize, w
 ///
 /// Panics when `b` is shorter than `a`, matching the Go slice bounds.
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    mantle_ops::dot(a, b)
+    crate::dot(a, b)
 }
 
 /// Scalar reference for [`dot_f32`], from `mantle-ops`.
 pub fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
-    mantle_ops::dot_scalar(a, b)
+    crate::dot_scalar(a, b)
 }
 
 /// [`dot_f32`] of `G` query rows against one key row, loading the row once.
 ///
 /// Lane `i` is bit-identical to `dot_f32(qs[i], k)`. The grouped kernel copies
-/// the AVX2 shape of `mantle_ops::dot`, so it only runs where `mantle-ops`
+/// the AVX2 shape of `crate::dot`, so it only runs where `mantle-ops`
 /// would pick that path; on AVX-512 hosts each head goes through
-/// `mantle_ops::dot` itself.
+/// `crate::dot` itself.
 ///
 /// # Panics
 ///
@@ -172,7 +172,7 @@ pub fn dot_f32_group<const G: usize>(qs: &[&[f32]; G], k: &[f32]) -> [f32; G] {
     check_group(qs, k.len(), "dot");
     #[cfg(target_arch = "x86_64")]
     {
-        let f = mantle_ops::cpu::features();
+        let f = crate::cpu::features();
         if !f.avx512f && f.avx2 && f.fma {
             // SAFETY: avx2 and fma are detected and `k` covers every row.
             return unsafe { avx2::dot_f32_group(qs, k) };
@@ -601,7 +601,7 @@ mod avx2 {
         out
     }
 
-    /// Grouped `mantle_ops::dot` (AVX2 path). Caller: features detected and
+    /// Grouped `crate::dot` (AVX2 path). Caller: features detected and
     /// `k` covers the equal-length query rows.
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn dot_f32_group<const G: usize>(qs: &[&[f32]; G], k: &[f32]) -> [f32; G] {

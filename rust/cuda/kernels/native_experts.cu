@@ -1,0 +1,168 @@
+#include <cuda_runtime.h>
+#include <cstdint>
+
+// Native NVFP4 and MXFP8 matvec kernels: y[row] = dot(W[row, ..], x[..])
+//
+// Reads the packed weights and block scales directly from device memory in
+// registers, with no intermediate BF16/F16/F32 expansion.
+
+#define NE_WARP 32
+#define NE_WARPS_PER_BLOCK 8
+
+__device__ __forceinline__ float ne_warp_reduce_sum(float value) {
+#pragma unroll
+  for (int offset = NE_WARP / 2; offset > 0; offset >>= 1) {
+    value += __shfl_down_sync(0xffffffffu, value, offset);
+  }
+  return value;
+}
+
+__device__ __forceinline__ float ne_decode_e2m1(uint32_t code) {
+  const float mags[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  uint32_t sign = (code & 8u) << 28;
+  uint32_t mag = code & 7u;
+  return __uint_as_float(__float_as_uint(mags[mag]) | sign);
+}
+
+__device__ __forceinline__ float ne_decode_e4m3(uint8_t bits) {
+  uint32_t sign = static_cast<uint32_t>(bits & 0x80u) << 24;
+  uint32_t abs = bits & 0x7Fu;
+  if (abs < 8u) {
+    return __uint_as_float(__float_as_uint(static_cast<float>(abs) * (1.0f / 512.0f)) | sign);
+  }
+  if (abs == 0x7Fu) {
+    return __uint_as_float(0x7FC00000u | sign);
+  }
+  return __uint_as_float(sign | ((abs << 20) + (120u << 23)));
+}
+
+__device__ __forceinline__ float ne_decode_e8m0(uint8_t bits) {
+  if (bits == 0u) {
+    return __uint_as_float(1u << 22);
+  }
+  return __uint_as_float(static_cast<uint32_t>(bits) << 23);
+}
+
+__device__ __forceinline__ float ne_dot_byte_pair(uint32_t byte_val, float x0, float x1) {
+  float w0 = ne_decode_e2m1(byte_val & 0x0Fu);
+  float w1 = ne_decode_e2m1((byte_val >> 4) & 0x0Fu);
+  return fmaf(w0, x0, w1 * x1);
+}
+
+__device__ __forceinline__ float ne_dot_u32_8(uint32_t packed4, const float4 x0, const float4 x1) {
+  float acc = ne_dot_byte_pair(packed4 & 0xFFu, x0.x, x0.y);
+  acc += ne_dot_byte_pair((packed4 >> 8) & 0xFFu, x0.z, x0.w);
+  acc += ne_dot_byte_pair((packed4 >> 16) & 0xFFu, x1.x, x1.y);
+  acc += ne_dot_byte_pair((packed4 >> 24) & 0xFFu, x1.z, x1.w);
+  return acc;
+}
+
+__global__ void nvfp4_matvec_f32_kernel(
+    const uint8_t *__restrict__ codes,
+    const uint8_t *__restrict__ scales,
+    float factor,
+    const float *__restrict__ x,
+    float *__restrict__ y,
+    int rows,
+    int cols) {
+  int warp_id = threadIdx.x / NE_WARP;
+  int lane = threadIdx.x & (NE_WARP - 1);
+  int row = blockIdx.x * NE_WARPS_PER_BLOCK + warp_id;
+  if (row >= rows) {
+    return;
+  }
+
+  int blocks_per_row = cols / 16;
+  int packed_cols = cols / 2;
+  const uint8_t *crow = codes + static_cast<size_t>(row) * packed_cols;
+  const uint8_t *srow = scales + static_cast<size_t>(row) * blocks_per_row;
+
+  float sum = 0.0f;
+  for (int b = lane; b < blocks_per_row; b += NE_WARP) {
+    const uint2 packed8 = reinterpret_cast<const uint2 *>(crow)[b];
+    const float4 *xp = reinterpret_cast<const float4 *>(x + static_cast<size_t>(b) * 16);
+    float dot = ne_dot_u32_8(packed8.x, __ldg(xp), __ldg(xp + 1));
+    dot += ne_dot_u32_8(packed8.y, __ldg(xp + 2), __ldg(xp + 3));
+    float scale = ne_decode_e4m3(__ldg(srow + b)) * factor;
+    sum = fmaf(scale, dot, sum);
+  }
+
+  sum = ne_warp_reduce_sum(sum);
+  if (lane == 0) {
+    y[row] = sum;
+  }
+}
+
+__global__ void mxfp8_matvec_f32_kernel(
+    const uint8_t *__restrict__ codes,
+    const uint8_t *__restrict__ scales,
+    const float *__restrict__ x,
+    float *__restrict__ y,
+    int rows,
+    int cols) {
+  int warp_id = threadIdx.x / NE_WARP;
+  int lane = threadIdx.x & (NE_WARP - 1);
+  int row = blockIdx.x * NE_WARPS_PER_BLOCK + warp_id;
+  if (row >= rows) {
+    return;
+  }
+
+  int blocks_per_row = cols / 32;
+  const uint8_t *crow = codes + static_cast<size_t>(row) * cols;
+  const uint8_t *srow = scales + static_cast<size_t>(row) * blocks_per_row;
+
+  float sum = 0.0f;
+  for (int b = 0; b < blocks_per_row; ++b) {
+    int col = b * 32 + lane;
+    float w = ne_decode_e4m3(__ldg(crow + col));
+    float xv = __ldg(x + col);
+    float scale = ne_decode_e8m0(__ldg(srow + b));
+    sum = fmaf(w * scale, xv, sum);
+  }
+
+  sum = ne_warp_reduce_sum(sum);
+  if (lane == 0) {
+    y[row] = sum;
+  }
+}
+
+extern "C" int mantleCudaNvfp4MatVecF32(
+    const uint8_t *codes,
+    const uint8_t *scales,
+    float factor,
+    const float *x,
+    float *y,
+    int rows,
+    int cols,
+    cudaStream_t stream) {
+  if (rows <= 0 || cols <= 0) {
+    return 0;
+  }
+  if (cols % 16 != 0) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  int grid = (rows + NE_WARPS_PER_BLOCK - 1) / NE_WARPS_PER_BLOCK;
+  int block = NE_WARP * NE_WARPS_PER_BLOCK;
+  nvfp4_matvec_f32_kernel<<<grid, block, 0, stream>>>(codes, scales, factor, x, y, rows, cols);
+  return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int mantleCudaMxfp8MatVecF32(
+    const uint8_t *codes,
+    const uint8_t *scales,
+    const float *x,
+    float *y,
+    int rows,
+    int cols,
+    cudaStream_t stream) {
+  if (rows <= 0 || cols <= 0) {
+    return 0;
+  }
+  if (cols % 32 != 0) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  int grid = (rows + NE_WARPS_PER_BLOCK - 1) / NE_WARPS_PER_BLOCK;
+  int block = NE_WARP * NE_WARPS_PER_BLOCK;
+  mxfp8_matvec_f32_kernel<<<grid, block, 0, stream>>>(codes, scales, x, y, rows, cols);
+  return static_cast<int>(cudaGetLastError());
+}

@@ -80,10 +80,7 @@ pub struct GQPayloadLayout {
 pub fn gq_payload_layout_for(shape: &[u64], dtype: DType) -> Result<GQPayloadLayout> {
     let (bits, group) =
         gq_params(dtype).ok_or(McfError::InvalidInput("mcf: dtype is not a gq* dtype"))?;
-    if shape.len() != 2 {
-        return Err(McfError::InvalidInput("mcf: quant tensors must be rank-2"));
-    }
-    let (rows, cols) = (shape[0], shape[1]);
+    let (rows, cols) = crate::quant_payload::quant_rows_cols(shape)?;
     if rows == 0 || cols == 0 {
         return Err(McfError::InvalidInput("mcf: invalid quant tensor shape"));
     }

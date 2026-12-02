@@ -17,7 +17,7 @@ full-parity = []
 # The device decode path loads weights through the engine loader so residency
 # is decided from the same `Instance` the CPU forward sees.
 mantle-engine = { path = "../engine" }
-mantle-gemm = { path = "../gemm" }
+mantle-kernels = { path = "../kernels" }
 mcf = { path = "../mcf" }
 
 [dev-dependencies]
