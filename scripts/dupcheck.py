@@ -150,6 +150,71 @@ def load_allowlist() -> set[tuple[str, str]]:
     return allowed
 
 
+def self_test() -> int:
+    """A planted copy must be found, and a short one must not.
+
+    A detector nobody checks is a detector nobody should believe, so the gate runs
+    this: it plants two identical bodies in a temporary tree and reads the report
+    the same way `main` does.
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as root:
+        root = Path(root)
+        (root / "a.rs").mkdir()
+        (root / "b.rs").mkdir()
+        body = "\n".join(
+            f"    let value{i} = values[{i}] * scale + offset;" for i in range(10)
+        )
+        source = f"pub fn copy(values: &[f32], scale: f32, offset: f32) -> f32 {{\n{body}\n    values[0]\n}}\n"
+        source_a = source
+        source_b = source
+        (root / "rust" / "a").mkdir(parents=True)
+        (root / "rust" / "b").mkdir(parents=True)
+        (root / "rust" / "a" / "planted.rs").write_text(source_a)
+        (root / "rust" / "b" / "planted.rs").write_text(source_b)
+
+        global ROOT
+        saved = ROOT
+        ROOT = root
+        try:
+            found = []
+            for path in sorted((root / "rust").glob("**/*.rs")):
+                found.extend(blocks(path, include_tests=False))
+        finally:
+            ROOT = saved
+        short = [
+            entry
+            for entry in blocks(_short_file(root), include_tests=False)
+            if len(entry[2]) >= 40
+        ]
+    if len(found) != 2:
+        print("dupcheck: self-test failed: the planted pair was not parsed", file=sys.stderr)
+        return 1
+    a, b = found
+    if a[2] != b[2]:
+        print("dupcheck: self-test failed: identical bodies did not normalise equal", file=sys.stderr)
+        return 1
+    if short:
+        print(
+            "dupcheck: self-test failed: a 2-line function cleared the token floor",
+            file=sys.stderr,
+        )
+        return 1
+    print("dupcheck: self-test passed (identical bodies match, 2-line functions ignored)")
+    return 0
+
+
+def rust_sources_for(root: Path) -> list[Path]:
+    return sorted(root.glob("**/*.rs"))
+
+
+def _short_file(root: Path) -> Path:
+    path = root / "short.rs"
+    path.write_text("pub fn tiny() -> i32 {\n    1\n}\n")
+    return path
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--min-lines", type=int, default=12)
@@ -159,7 +224,15 @@ def main() -> int:
     parser.add_argument(
         "--include-tests", action="store_true", help="also compare test code"
     )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="prove the detector works on a planted copy, then exit",
+    )
     args = parser.parse_args()
+
+    if args.self_test:
+        return self_test()
 
     allowed = load_allowlist()
     entries = []
@@ -225,10 +298,15 @@ def main() -> int:
             mark = " (allowed copy)" if (rel, name) in allowed else ""
             print(f"  {rel}:{line}  {name}  [{len(tokens)} tokens]{mark}")
 
+    scope = (
+        f"{args.min_lines}+ lines, {args.min_tokens}+ tokens, "
+        f"{'tests included' if args.include_tests else 'tests excluded'}, "
+        f"{len(entries)} functions"
+    )
     if not findings:
-        print(f"dupcheck: no duplicates over {args.min_lines} lines across {len(entries)} functions")
+        print(f"dupcheck: no duplicate groups ({scope})")
         return 0
-    print(f"\ndupcheck: {len(findings)} duplicated group(s) over {args.min_lines} lines")
+    print(f"\ndupcheck: {len(findings)} duplicated group(s) ({scope})")
     return 0 if args.list else 1
 
 

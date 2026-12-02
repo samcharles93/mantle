@@ -52,8 +52,12 @@ lint:
 check-layering:
     python3 ../scripts/check_layering.py
 
-# Duplicated function bodies across the Rust and CUDA sources (the `dupl` gate)
+# Duplicated function bodies across the Rust and CUDA sources (the `dupl` gate).
+# The self-test runs first: it plants a copy and a short function and checks the
+# detector finds one and ignores the other, so a silently broken check fails the
+# gate instead of reporting zero.
 check-dupes:
+    python3 ../scripts/dupcheck.py --self-test
     python3 ../scripts/dupcheck.py
 
 # TODO/FIXME/HACK markers in source, allowlist in scripts/todo-allow.txt

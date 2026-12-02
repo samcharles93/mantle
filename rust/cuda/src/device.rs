@@ -94,6 +94,8 @@ pub enum DeviceError {
     Quant { tensor: String, message: String },
 }
 
+use human_repr::HumanCount;
+
 impl std::fmt::Display for DeviceError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -103,7 +105,11 @@ impl std::fmt::Display for DeviceError {
             Self::Shape { tensor, message } => write!(formatter, "{tensor}: {message}"),
             Self::InsufficientVram { needed, free } => write!(
                 formatter,
-                "model needs {needed} device bytes, {free} available"
+                "model needs {} of device memory, {} free",
+                u64::try_from(*needed)
+                    .unwrap_or(u64::MAX)
+                    .human_count_bytes(),
+                u64::try_from(*free).unwrap_or(u64::MAX).human_count_bytes()
             ),
             Self::ContextExceeded { pos, max } => {
                 write!(formatter, "context length exceeded: {pos} >= {max}")

@@ -203,11 +203,15 @@ pub fn effort_note(template: &str, requested: &str) -> (String, Option<String>) 
             if names.iter().any(|n| n.eq_ignore_ascii_case(requested)) {
                 return (requested.to_string(), None);
             }
-            let nearest = names[0].clone();
+            // A name the template does not compare against is *not* the same as a
+            // name it rejects: every template in the corpus treats "not this
+            // literal" as the other branch, so coercing to the nearest name would
+            // invert the request. Pass it through and say what it will mean.
             (
-                nearest.clone(),
+                requested.to_string(),
                 Some(format!(
-                    "`{requested}` is not a level this template reads ({}). `{nearest}` used instead.",
+                    "model template distinguishes only {}; `{requested}` is passed through and means \
+                     anything else.",
                     named_list(&names)
                 )),
             )
@@ -620,13 +624,16 @@ mod tests {
     }
 
     #[test]
-    fn a_named_template_rejects_a_level_it_does_not_read() {
+    fn a_name_a_named_template_does_not_distinguish_is_passed_through() {
+        // Granite compares to "low" and appends its effort hint only for that
+        // literal, so anything else already means "more effort". Coercing "max"
+        // to "low" would invert the request.
         let template = "{% set low_effort = reasoning_effort == \"low\" %}";
         let (value, note) = effort_note(template, "max");
-        assert_eq!(value, "low");
+        assert_eq!(value, "max");
         assert_eq!(
             note.unwrap(),
-            "`max` is not a level this template reads ('low'). `low` used instead."
+            "model template distinguishes only 'low'; `max` is passed through and means anything else."
         );
     }
 
