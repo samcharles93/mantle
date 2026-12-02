@@ -26,6 +26,8 @@
 use std::io::{IsTerminal, Write};
 use std::time::Instant;
 
+use crate::human;
+
 /// Dim, not a colour: it composites against whatever foreground the user's theme
 /// already chose, so it reads correctly on light and dark backgrounds alike.
 const DIM: &str = "\x1b[2m";
@@ -126,7 +128,11 @@ impl Output {
 fn thought_block(tokens: usize, secs: f64) -> Option<String> {
     match tokens {
         0 => None,
-        _ => Some(format!("\n  ✓ thought · {tokens} tok · {secs:.1} s\n\n")),
+        _ => Some(format!(
+            "\n  ✓ thought · {} tok · {}\n\n",
+            human::count(tokens),
+            human::duration(secs)
+        )),
     }
 }
 
@@ -201,36 +207,40 @@ pub fn render_summary(summary: &RunSummary, colour: bool) -> String {
     let generate = if thought_tokens > 0 {
         (
             "generate",
-            format!("{gen_tps:.2} tok/s"),
-            format!("{gen_tokens} tok"),
-            format!("{gen_secs:.2} s incl {thought_tokens} think"),
+            human::rate(gen_tps),
+            format!("{} tok", human::count(gen_tokens)),
+            format!(
+                "{} incl {} think",
+                human::duration(gen_secs),
+                human::count(thought_tokens)
+            ),
         )
     } else {
         (
             "generate",
-            format!("{gen_tps:.2} tok/s"),
-            format!("{gen_tokens} tok"),
-            format!("{gen_secs:.2} s"),
+            human::rate(gen_tps),
+            format!("{} tok", human::count(gen_tokens)),
+            human::duration(gen_secs),
         )
     };
     let rows = [
         (
             "prefill",
-            format!("{prompt_tps:.2} tok/s"),
-            format!("{prompt_tokens} tok"),
-            format!("{prompt_secs:.2} s to first token"),
+            human::rate(prompt_tps),
+            format!("{} tok", human::count(prompt_tokens)),
+            format!("{} to first token", human::duration(prompt_secs)),
         ),
         generate,
         (
             "wall",
             String::new(),
             String::new(),
-            format!("{total_secs:.2} s total"),
+            format!("{} total", human::duration(total_secs)),
         ),
         (
             "context",
             String::new(),
-            format!("{context} tok"),
+            format!("{} tok", human::count(context)),
             String::new(),
         ),
     ];
@@ -291,7 +301,7 @@ mod tests {
     #[test]
     fn the_state_line_is_separated_on_both_sides() {
         let block = thought_block(358, 4.14).expect("a block that thought");
-        assert_eq!(block, "\n  ✓ thought · 358 tok · 4.1 s\n\n");
+        assert_eq!(block, "\n  ✓ thought · 358 tok · 4.14s\n\n");
         assert!(block.starts_with('\n') && block.ends_with("\n\n"));
     }
 
@@ -324,10 +334,20 @@ mod tests {
             "the generate row must reconcile with the thought count: {:?}",
             lines[1]
         );
+        assert!(
+            lines[0].contains("148.1 tok/s"),
+            "rates carry their unit and their scale: {:?}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains("100ms to first token"),
+            "durations read the way every other command prints them: {:?}",
+            lines[0]
+        );
         assert!(lines[2].contains("wall") && lines[2].contains("total"));
         assert!(
             lines[3].contains("context") && lines[3].contains("1664 tok"),
-            "{:?}",
+            "a four-digit count stays exact: {:?}",
             lines[3]
         );
         assert!(!block.contains('\x1b'), "styling is the caller's job");

@@ -248,6 +248,7 @@ name = "mantle-app"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "human-repr",
  "mantle-cuda",
  "mantle-decoding",
  "mantle-engine",

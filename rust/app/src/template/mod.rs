@@ -61,5 +61,23 @@ pub use error::{ChatMlError, GemmaError, Mistral3Error, Qwen3Error, RenderError}
 pub use jinja::effort_note;
 pub use json::{JsonFileError, load_messages_json, load_tools_json};
 pub use render::render;
+
+/// Where a fallback from the engine to a ported renderer is reported.
+///
+/// The templating module cannot print: it does not know whether the caller has a
+/// terminal, and a renderer that writes to stdout would corrupt a redirect. The
+/// app installs a reporter that sends the line to stderr in its own style.
+static FALLBACK_REPORT: std::sync::OnceLock<fn(&RenderError)> = std::sync::OnceLock::new();
+
+/// Installs the reporter for engine fallbacks. Call once, before rendering.
+pub fn set_fallback_reporter(report: fn(&RenderError)) {
+    let _ = FALLBACK_REPORT.set(report);
+}
+
+pub(crate) fn report_fallback(err: &RenderError) {
+    if let Some(report) = FALLBACK_REPORT.get() {
+        report(err);
+    }
+}
 pub use types::{Engine, Message, RenderOptions, Rendered, ToolCall, ToolCallFunction};
 pub use value::{JsonError, Value, go_json_number, go_json_string, go_sprint, go_sprint_number};

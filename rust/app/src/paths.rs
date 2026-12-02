@@ -113,21 +113,9 @@ pub fn discover_mcf_models(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(models)
 }
 
-/// Go's `cliux.FormatModelSize`: 1 KiB = 1024 bytes, one decimal place from
-/// KiB up, whole bytes below.
+/// A model size, in the same binary units every other command prints.
 pub fn format_model_size(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = 1024 * KB;
-    const GB: u64 = 1024 * MB;
-    if bytes >= GB {
-        format!("{:.1} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.1} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.1} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{bytes} B")
-    }
+    crate::human::bytes(bytes)
 }
 
 /// A left-aligned table with two spaces between columns and a dashed rule,
@@ -197,13 +185,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sizes_match_go() {
-        assert_eq!(format_model_size(0), "0 B");
-        assert_eq!(format_model_size(1023), "1023 B");
-        assert_eq!(format_model_size(1024), "1.0 KB");
-        assert_eq!(format_model_size(1536), "1.5 KB");
-        assert_eq!(format_model_size(5 * 1024 * 1024), "5.0 MB");
-        assert_eq!(format_model_size(3 * 1024 * 1024 * 1024 + 512), "3.0 GB");
+    fn sizes_read_like_every_other_command() {
+        assert_eq!(format_model_size(0), "0B");
+        assert_eq!(format_model_size(1023), "1023B");
+        assert_eq!(format_model_size(1024), "1KiB");
+        assert_eq!(format_model_size(1536), "1.5KiB");
+        assert_eq!(format_model_size(5 * 1024 * 1024), "5MiB");
+        assert_eq!(format_model_size(3 * 1024 * 1024 * 1024 + 512), "3GiB");
     }
 
     #[test]
@@ -216,11 +204,11 @@ mod tests {
     #[test]
     fn table_matches_go_layout() {
         let mut table = Table::new(&["NAME", "SIZE"]);
-        table.add_row(vec!["a.mcf".into(), "1.5 GB".into()]);
+        table.add_row(vec!["a.mcf".into(), "1.5GiB".into()]);
         table.add_row(vec!["longer-name.mcf".into(), "2 B".into()]);
         let want = "NAME             SIZE    \n\
                     ---------------  ------  \n\
-                    a.mcf            1.5 GB  \n\
+                    a.mcf            1.5GiB  \n\
                     longer-name.mcf  2 B     \n";
         assert_eq!(table.render(), want);
     }

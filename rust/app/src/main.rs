@@ -28,6 +28,7 @@ mod allocate;
 mod benchmark;
 mod compare;
 mod config;
+mod human;
 mod inspect;
 mod pack;
 mod paths;
@@ -361,6 +362,13 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
         &load_opts,
     )?;
 
+    // A template the engine cannot evaluate still renders through a ported
+    // renderer, and the prompt then differs from the model's own: say so.
+    mantle_app::template::set_fallback_reporter(|err| {
+        style::warning(&format!(
+            "model template could not be evaluated ({err}); rendered with the ported renderer instead."
+        ))
+    });
     let prompt_text = if cli.no_template {
         cli.prompt.clone()
     } else {

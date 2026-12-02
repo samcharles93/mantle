@@ -47,10 +47,15 @@ fn render_inner(opts: &RenderOptions<'_>) -> RenderResult {
         Ok(out) => Ok((out, true)),
         Err(err) => {
             // A template the engine cannot render still has a format worth
-            // matching, if a hand-written renderer knows this family.
+            // matching, if a hand-written renderer knows this family — but the
+            // caller has to hear about it, because the ported renderer does not
+            // read the template's variables and the prompt differs.
             let ported = render_ported(opts)?;
             match ported {
-                (_, true) => Ok(ported),
+                (_, true) => {
+                    crate::template::report_fallback(&err);
+                    Ok(ported)
+                }
                 _ => Err(err),
             }
         }

@@ -89,6 +89,39 @@ impl Object for ContextMap {
         self.0.get(key).cloned()
     }
 
+    /// Python dict access: every template in the corpus reads a message with
+    /// `message.get("content")`, which Jinja2 supports natively.
+    fn call_method(
+        self: &Arc<Self>,
+        _state: &mut minijinja::State<'_, '_>,
+        method: &str,
+        args: &[MjValue],
+    ) -> Result<MjValue, MjError> {
+        match (method, args) {
+            ("get", [key]) => Ok(self
+                .0
+                .get(key.as_str().unwrap_or_default())
+                .cloned()
+                .unwrap_or(MjValue::UNDEFINED)),
+            ("get", [key, fallback]) => Ok(self
+                .0
+                .get(key.as_str().unwrap_or_default())
+                .cloned()
+                .unwrap_or_else(|| fallback.clone())),
+            ("keys", []) => Ok(MjValue::from_iter(self.0.keys().cloned())),
+            ("values", []) => Ok(MjValue::from_iter(self.0.values().cloned())),
+            ("items", []) => {
+                Ok(MjValue::from_iter(self.0.iter().map(|(key, value)| {
+                    (MjValue::from(key.clone()), value.clone())
+                })))
+            }
+            _ => Err(MjError::new(
+                ErrorKind::UnknownMethod,
+                format!("map has no method named {method}"),
+            )),
+        }
+    }
+
     fn enumerate(self: &Arc<Self>) -> Enumerator {
         self.mapped_key_value_enumerator(|this| {
             Box::new(
@@ -438,9 +471,8 @@ fn messages(messages: &[Message]) -> MjValue {
 }
 
 fn tools(tools: &[Value]) -> MjValue {
-    if tools.is_empty() {
-        return MjValue::from(());
-    }
+    // An empty sequence, not `none`: templates guard with `is defined` and then
+    // take `| length`, and `none` is defined but has no length.
     MjValue::from_iter(tools.iter().map(from_value))
 }
 

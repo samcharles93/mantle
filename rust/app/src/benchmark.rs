@@ -136,19 +136,19 @@ fn results_table(rows: &[RunResult]) -> String {
     let _ = writeln!(
         out,
         "{:<6} {:>10} {:>10} {:>10} {:>10} {:>8}",
-        "---", "tps", "tps", "tps", "", ""
+        "---", "tok/s", "tok/s", "tok/s", "", "tok"
     );
     let (mut sum_prompt, mut sum_gen, mut sum_total) = (0.0, 0.0, 0.0);
     for (i, r) in rows.iter().enumerate() {
         let _ = writeln!(
             out,
-            "{:<6} {:>10.2} {:>10.2} {:>10.2} {:>10} {:>8}",
+            "{:<6} {:>10} {:>10} {:>10} {:>10} {:>8}",
             i + 1,
-            r.prompt_tps,
-            r.gen_tps,
-            r.total_tps,
-            format!("{:.3}s", r.duration.as_secs_f64()),
-            r.tokens
+            crate::human::rate_bare(r.prompt_tps),
+            crate::human::rate_bare(r.gen_tps),
+            crate::human::rate_bare(r.total_tps),
+            crate::human::duration(r.duration.as_secs_f64()),
+            crate::human::count(r.tokens)
         );
         sum_prompt += r.prompt_tps;
         sum_gen += r.gen_tps;
@@ -158,11 +158,11 @@ fn results_table(rows: &[RunResult]) -> String {
         let n = rows.len() as f64;
         let _ = writeln!(
             out,
-            "\n{:<6} {:>10.2} {:>10.2} {:>10.2}",
+            "\n{:<6} {:>10} {:>10} {:>10}",
             "Avg",
-            sum_prompt / n,
-            sum_gen / n,
-            sum_total / n
+            crate::human::rate_bare(sum_prompt / n),
+            crate::human::rate_bare(sum_gen / n),
+            crate::human::rate_bare(sum_total / n)
         );
     }
     out
@@ -254,13 +254,16 @@ pub fn run(args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
         &gen_defaults.eos_token_ids,
     );
 
-    let size_gib = stat.len() as f64 / (1024.0 * 1024.0 * 1024.0);
+    let size = crate::human::bytes(stat.len());
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     println!("=== Mantle Benchmark ===");
-    println!("Model:    {} ({size_gib:.1} GB)", args.model.display());
+    println!("Model:    {} ({size})", args.model.display());
     println!("Backend:  {}", args.backend);
     println!("CPUs:     {cpus}");
-    println!("Load:     {load_time:.0?}");
+    println!(
+        "Load:     {}",
+        crate::human::duration(load_time.as_secs_f64())
+    );
     println!("Steps:    {} tokens", args.steps);
     println!("Warmup:   {} runs", args.warmup);
     println!("Runs:     {}", args.runs);
@@ -291,7 +294,10 @@ pub fn run(args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
 fn print_report(results: &[RunResult]) {
     print!("{}", results_table(results));
     if let Some(mib) = resident_mib() {
-        println!("\nMemory: {mib:.1} MB RSS");
+        println!(
+            "\nMemory: {} RSS",
+            crate::human::bytes((mib * 1048576.0) as u64)
+        );
     }
 }
 
@@ -363,17 +369,17 @@ mod tests {
             lines[1],
             "Run        Prompt        Gen      Total   Duration   Tokens"
         );
-        // The last two columns are blank, so Go's row ends in padding.
         assert_eq!(
             lines[2].trim_end(),
-            "---           tps        tps        tps"
+            "---         tok/s      tok/s      tok/s                 tok"
         );
+        // Rates and durations come from the same formatter as the footer.
         assert_eq!(
             lines[3],
-            "1           12.35      67.89      40.00     1.234s      128"
+            "1            12.3       67.9       40.0      1.23s      128"
         );
         assert_eq!(lines[5], "");
-        assert_eq!(lines[6], "Avg         11.17      63.95      37.75");
+        assert_eq!(lines[6], "Avg          11.2       63.9       37.8");
     }
 
     fn parse(extra: &[&str]) -> BenchmarkArgs {

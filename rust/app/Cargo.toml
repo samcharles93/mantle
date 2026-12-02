@@ -17,6 +17,7 @@ full-parity = []
 cuda = ["dep:mantle-cuda"]
 
 [dependencies]
+human-repr = { version = "1", features = ["iec"] }
 minijinja = "3"
 clap = { version = "4", features = ["derive", "env"] }
 serde_json = "1"

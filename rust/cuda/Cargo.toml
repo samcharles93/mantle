@@ -14,7 +14,7 @@ name = "mantle_cuda"
 full-parity = []
 
 [dependencies]
-human-repr = { version = "1", default-features = false }
+human-repr = { version = "1", features = ["iec"] }
 # The device decode path loads weights through the engine loader so residency
 # is decided from the same `Instance` the CPU forward sees.
 mantle-engine = { path = "../engine" }
