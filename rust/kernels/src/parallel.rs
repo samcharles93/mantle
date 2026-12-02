@@ -338,3 +338,20 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod pool_tests {
+    /// `init` must build the pool at the physical-core count, not the logical
+    /// one: SMT siblings cost on these kernels (see `rust/NOTES.md`).
+    #[test]
+    fn init_caps_the_pool_at_physical_cores() {
+        super::init();
+        let logical = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let want = crate::cpu::physical_cores().unwrap_or(logical).clamp(1, logical);
+        let got = rayon::current_num_threads();
+        println!("pool: {got} threads (physical {want}, logical {logical})");
+        assert_eq!(got, want);
+    }
+}
