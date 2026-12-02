@@ -6,6 +6,7 @@
 //! tokenizer's tokens one at a time, as in Go, so the two sides score the same
 //! prefix sequence.
 
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -16,19 +17,21 @@ use mantle_engine::loader::LoadOptions;
 use mantle_engine::runner::Runner;
 use mantle_tokenizer::Tokenizer;
 use mantle_tokenizer::from_mcf::TokenizerPaths;
+use mcf::{File as McfFile, SectionType, TensorIndex};
 
 use crate::{BackendRequest, Engine, prepare_model};
 
-/// Arguments for `mantle compare`, mirroring the Go flag set.
+/// Arguments for `mantle compare`, mirroring the Go flag set plus
+/// reference caching and batch candidate evaluation.
 #[derive(Args, Debug)]
 pub struct CompareArgs {
-    /// Reference .mcf (for example the bf16 source)
+    /// Reference .mcf (for example the bf16 or native source)
     #[arg(long = "ref")]
     pub reference: PathBuf,
 
-    /// .mcf to evaluate
-    #[arg(short = 'm', long = "model")]
-    pub model: PathBuf,
+    /// .mcf candidate(s) to evaluate
+    #[arg(short = 'm', long = "model", required = true, num_args = 1..)]
+    pub model: Vec<PathBuf>,
 
     /// Plain text to evaluate over (no chat template)
     #[arg(long = "text-file")]
@@ -41,6 +44,14 @@ pub struct CompareArgs {
     /// Backend for both models: cpu|cuda
     #[arg(long = "backend", default_value = "cpu", value_parser = ["cpu", "cuda"])]
     pub backend: String,
+
+    /// Cache reference log-probabilities in this directory keyed by (model, text, max-tokens)
+    #[arg(long = "ref-cache")]
+    pub ref_cache: Option<PathBuf>,
+
+    /// Emit one JSON row per candidate to stdout (automatic when multiple models are passed)
+    #[arg(long = "jsonl")]
+    pub jsonl: bool,
 
     /// Also write the result as JSON to this path
     #[arg(long = "json")]
@@ -75,53 +86,102 @@ pub fn run(args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     let max_tokens = args.max_tokens as usize;
 
-    eprintln!("compare: loading reference {}", args.reference.display());
-    let (mut reference_model, reference_tokenizer) =
-        load(&args.reference, &args.backend, max_tokens + 1)?;
-    let mut tokens = encode(&reference_tokenizer, &text)?;
-    if tokens.len() > max_tokens {
-        tokens.truncate(max_tokens);
-    }
-    if tokens.len() < 2 {
-        return Err("compare: text has fewer than two tokens".into());
-    }
     let started = Instant::now();
-    let reference = score_reference(reference_model.as_mut(), &tokens)?;
-    drop(reference_model);
-    drop(reference_tokenizer);
+    let cache_path = match &args.ref_cache {
+        Some(dir) => Some(ref_cache_path(dir, &args.reference, &text, max_tokens)?),
+        None => None,
+    };
 
-    eprintln!(
-        "compare: loading model {}, {} positions",
-        args.model.display(),
-        reference.len()
-    );
-    let (mut model, tokenizer) = load(&args.model, &args.backend, tokens.len() + 1)?;
-    let own = encode(&tokenizer, &text)?;
-    if own.len() < tokens.len() || own[..tokens.len()] != tokens[..] {
-        return Err("compare: tokenizers disagree on the text; models are not comparable".into());
+    let (tokens, reference) = if let Some(path) = cache_path.as_ref().filter(|p| p.exists()) {
+        eprintln!("compare: loading cached reference {}", path.display());
+        read_ref_cache(path)?
+    } else {
+        eprintln!("compare: loading reference {}", args.reference.display());
+        let (mut reference_model, reference_tokenizer) =
+            load(&args.reference, &args.backend, max_tokens + 1)?;
+        let mut tokens = encode(&reference_tokenizer, &text)?;
+        if tokens.len() > max_tokens {
+            tokens.truncate(max_tokens);
+        }
+        if tokens.len() < 2 {
+            return Err("compare: text has fewer than two tokens".into());
+        }
+        let reference = score_reference(reference_model.as_mut(), &tokens)?;
+        drop(reference_model);
+        drop(reference_tokenizer);
+        if let Some(path) = &cache_path {
+            write_ref_cache(path, &tokens, &reference)?;
+            eprintln!("compare: cached reference to {}", path.display());
+        }
+        (tokens, reference)
+    };
+
+    let batch_mode = args.jsonl || args.model.len() > 1;
+    let mut batch_rows = Vec::with_capacity(args.model.len());
+
+    for model_path in &args.model {
+        let model_started = Instant::now();
+        eprintln!(
+            "compare: loading model {}, {} positions",
+            model_path.display(),
+            reference.len()
+        );
+        let (mut model, tokenizer) = load(model_path, &args.backend, tokens.len() + 1)?;
+        let own = encode(&tokenizer, &text)?;
+        if own.len() < tokens.len() || own[..tokens.len()] != tokens[..] {
+            return Err(format!(
+                "compare: {}: tokenizers disagree on the text; models are not comparable",
+                model_path.display()
+            )
+            .into());
+        }
+        let stats = score_candidate(model.as_mut(), &tokens, &reference)?;
+        drop(model);
+        drop(tokenizer);
+        eprintln!(
+            "compare: scored {} positions in {:.2}s",
+            stats.positions,
+            model_started.elapsed().as_secs_f64()
+        );
+
+        if batch_mode {
+            let (bytes, bpw) = container_size_and_bpw(model_path)?;
+            let row = batch_row_json(model_path, bytes, bpw, &stats);
+            println!("{row}");
+            batch_rows.push(row);
+        } else {
+            println!("positions      {}", stats.positions);
+            println!("mean KL        {:.5}", stats.mean_kl);
+            println!("median KL      {:.5}", stats.median_kl);
+            println!("p99 KL         {:.5}", stats.p99_kl);
+            println!("max KL         {:.5}", stats.max_kl);
+            println!("top-1 agree    {:.2}%", 100.0 * stats.top1_agree);
+            println!("ref PPL        {:.4}", stats.ref_ppl);
+            println!("model PPL      {:.4}", stats.model_ppl);
+
+            if let Some(path) = &args.json {
+                let body = stats_json(&stats);
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(path, body)?;
+            }
+        }
     }
-    let stats = score_candidate(model.as_mut(), &tokens, &reference)?;
-    eprintln!(
-        "compare: scored {} positions in {:.2}s",
-        stats.positions,
-        started.elapsed().as_secs_f64()
-    );
 
-    println!("positions      {}", stats.positions);
-    println!("mean KL        {:.5}", stats.mean_kl);
-    println!("median KL      {:.5}", stats.median_kl);
-    println!("p99 KL         {:.5}", stats.p99_kl);
-    println!("max KL         {:.5}", stats.max_kl);
-    println!("top-1 agree    {:.2}%", 100.0 * stats.top1_agree);
-    println!("ref PPL        {:.4}", stats.ref_ppl);
-    println!("model PPL      {:.4}", stats.model_ppl);
-
-    if let Some(path) = &args.json {
-        let body = stats_json(&stats);
+    if batch_mode && let Some(path) = &args.json {
+        let body = format!("[\n  {}\n]\n", batch_rows.join(",\n  "));
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(path, body)?;
+    }
+    if batch_mode {
+        eprintln!(
+            "compare: evaluated {} models in {:.2}s",
+            args.model.len(),
+            started.elapsed().as_secs_f64()
+        );
     }
     Ok(())
 }
@@ -294,6 +354,167 @@ fn stats_json(stats: &CompareStats) -> String {
     body
 }
 
+fn batch_row_json(model: &Path, bytes: u64, bpw: f64, stats: &CompareStats) -> String {
+    use tplparser::go_json_number;
+    let number = |v: f64| go_json_number(v).unwrap_or_else(|_| "null".into());
+    let model_json = serde_json::to_string(&model.display().to_string()).unwrap_or_default();
+    format!(
+        "{{\"model\":{},\"bytes\":{},\"bpw\":{},\"positions\":{},\"mean_kl\":{},\"median_kl\":{},\"p99_kl\":{},\"max_kl\":{},\"top1_agree\":{},\"ref_ppl\":{},\"model_ppl\":{}}}",
+        model_json,
+        bytes,
+        number(bpw),
+        stats.positions,
+        number(stats.mean_kl),
+        number(stats.median_kl),
+        number(stats.p99_kl),
+        number(stats.max_kl),
+        number(stats.top1_agree),
+        number(stats.ref_ppl),
+        number(stats.model_ppl),
+    )
+}
+
+fn container_size_and_bpw(path: &Path) -> Result<(u64, f64), Box<dyn std::error::Error>> {
+    let bytes = std::fs::metadata(path)?.len();
+    let file = McfFile::open(path)?;
+    let Some(section) = file.section(SectionType::TENSOR_INDEX) else {
+        return Ok((bytes, 0.0));
+    };
+    let index = TensorIndex::parse(file.section_data(section)?)?;
+    let mut elements = 0u64;
+    for i in 0..index.count() {
+        let shape = index.shape(i)?;
+        let count = shape.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d));
+        if let Some(c) = count {
+            elements = elements.saturating_add(c);
+        }
+    }
+    let bpw = if elements > 0 {
+        (bytes as f64) * 8.0 / (elements as f64)
+    } else {
+        0.0
+    };
+    Ok((bytes, bpw))
+}
+
+const REF_CACHE_MAGIC: &[u8; 8] = b"MCREF001";
+
+fn fnv1a_hash_pair(parts: &[&[u8]]) -> (u64, u64) {
+    let mut h1 = 0xcbf29ce484222325u64;
+    let mut h2 = 0x9e3779b97f4a7c15u64;
+    for part in parts {
+        for &b in *part {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 ^= u64::from(b);
+            h2 = h2.wrapping_mul(0xbf58476d1ce4e5b9);
+        }
+        h1 ^= 0xff;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= 0x55;
+        h2 = h2.wrapping_mul(0xbf58476d1ce4e5b9);
+    }
+    (h1, h2)
+}
+
+fn ref_cache_path(
+    dir: &Path,
+    reference: &Path,
+    text: &str,
+    max_tokens: usize,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let meta = std::fs::metadata(reference)?;
+    let len_bytes = meta.len().to_le_bytes();
+    let max_bytes = (max_tokens as u64).to_le_bytes();
+    let file = McfFile::open(reference)?;
+    let index_bytes = match file.section(SectionType::TENSOR_INDEX) {
+        Some(sec) => file.section_data(sec)?.to_vec(),
+        None => Vec::new(),
+    };
+    let (h1, h2) = fnv1a_hash_pair(&[&len_bytes, &index_bytes, text.as_bytes(), &max_bytes]);
+    Ok(dir.join(format!("{h1:016x}{h2:016x}.mcref")))
+}
+
+fn write_ref_cache(
+    path: &Path,
+    tokens: &[i32],
+    reference: &[PositionLogProbs],
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("mcref.tmp");
+    let vocab = reference.first().map_or(0, |p| p.log_probs.len());
+    {
+        let file = std::fs::File::create(&tmp)?;
+        let mut w = BufWriter::new(file);
+        w.write_all(REF_CACHE_MAGIC)?;
+        w.write_all(&(reference.len() as u64).to_le_bytes())?;
+        w.write_all(&(vocab as u64).to_le_bytes())?;
+        w.write_all(&(tokens.len() as u64).to_le_bytes())?;
+        for &tok in tokens {
+            w.write_all(&tok.to_le_bytes())?;
+        }
+        for pos in reference {
+            if pos.log_probs.len() != vocab {
+                return Err("compare: reference vocab length changed mid-run".into());
+            }
+            w.write_all(&(pos.argmax as u64).to_le_bytes())?;
+            for &lp in &pos.log_probs {
+                w.write_all(&lp.to_le_bytes())?;
+            }
+        }
+        w.flush()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn read_ref_cache(
+    path: &Path,
+) -> Result<(Vec<i32>, Vec<PositionLogProbs>), Box<dyn std::error::Error>> {
+    let file = std::fs::File::open(path)?;
+    let mut r = BufReader::new(file);
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic)?;
+    if &magic != REF_CACHE_MAGIC {
+        return Err(format!("compare: {}: invalid ref cache magic", path.display()).into());
+    }
+    let read_u64 = |reader: &mut BufReader<std::fs::File>| -> std::io::Result<usize> {
+        let mut buf = [0u8; 8];
+        reader.read_exact(&mut buf)?;
+        usize::try_from(u64::from_le_bytes(buf))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "overflow"))
+    };
+    let positions = read_u64(&mut r)?;
+    let vocab = read_u64(&mut r)?;
+    let token_len = read_u64(&mut r)?;
+    if positions == 0 || vocab == 0 || token_len < 2 {
+        return Err(format!("compare: {}: empty ref cache", path.display()).into());
+    }
+    let mut tokens = Vec::with_capacity(token_len);
+    for _ in 0..token_len {
+        let mut buf = [0u8; 4];
+        r.read_exact(&mut buf)?;
+        tokens.push(i32::from_le_bytes(buf));
+    }
+    let mut reference = Vec::with_capacity(positions);
+    for _ in 0..positions {
+        let argmax = read_u64(&mut r)?;
+        if argmax >= vocab {
+            return Err(format!("compare: {}: argmax out of bounds", path.display()).into());
+        }
+        let mut log_probs = vec![0.0f32; vocab];
+        for slot in &mut log_probs {
+            let mut buf = [0u8; 4];
+            r.read_exact(&mut buf)?;
+            *slot = f32::from_le_bytes(buf);
+        }
+        reference.push(PositionLogProbs { log_probs, argmax });
+    }
+    Ok((tokens, reference))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +575,58 @@ mod tests {
         };
         let want = "{\n  \"positions\": 3,\n  \"mean_kl\": 0.125,\n  \"median_kl\": 0.1,\n  \"p99_kl\": 0.5,\n  \"max_kl\": 1,\n  \"top1_agree\": 1,\n  \"ref_ppl\": 2.5,\n  \"model_ppl\": 2.75\n}\n";
         assert_eq!(stats_json(&stats), want);
+    }
+
+    #[test]
+    fn ref_cache_round_trips_tokens_and_log_probs() {
+        let dir = std::env::temp_dir().join(format!("mantle-ref-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = dir.join("test.mcref");
+        let tokens = vec![1i32, 42, 7];
+        let reference = vec![
+            PositionLogProbs {
+                log_probs: vec![-1.0, -0.5, -2.0],
+                argmax: 1,
+            },
+            PositionLogProbs {
+                log_probs: vec![-0.25, -3.0, -1.5],
+                argmax: 0,
+            },
+        ];
+        write_ref_cache(&cache, &tokens, &reference).expect("write cache");
+        let (got_tokens, got_ref) = read_ref_cache(&cache).expect("read cache");
+        assert_eq!(got_tokens, tokens);
+        assert_eq!(got_ref.len(), 2);
+        assert_eq!(got_ref[0].argmax, 1);
+        assert_eq!(got_ref[0].log_probs, reference[0].log_probs);
+        assert_eq!(got_ref[1].argmax, 0);
+        assert_eq!(got_ref[1].log_probs, reference[1].log_probs);
+
+        let bad = dir.join("bad.mcref");
+        std::fs::write(&bad, b"BADMAGIC").expect("write bad");
+        assert!(read_ref_cache(&bad).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_row_json_includes_bytes_bpw_and_stats() {
+        let stats = CompareStats {
+            positions: 10,
+            mean_kl: 0.25,
+            median_kl: 0.2,
+            p99_kl: 0.5,
+            max_kl: 0.75,
+            top1_agree: 0.9,
+            ref_ppl: 4.0,
+            model_ppl: 4.5,
+        };
+        let row = batch_row_json(Path::new("cand.mcf"), 1024, 3.25, &stats);
+        let parsed: serde_json::Value = serde_json::from_str(&row).expect("valid json");
+        assert_eq!(parsed["model"], "cand.mcf");
+        assert_eq!(parsed["bytes"], 1024);
+        assert_eq!(parsed["bpw"], 3.25);
+        assert_eq!(parsed["positions"], 10);
+        assert_eq!(parsed["mean_kl"], 0.25);
+        assert_eq!(parsed["top1_agree"], 0.9);
     }
 }

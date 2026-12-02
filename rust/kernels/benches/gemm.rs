@@ -11,9 +11,9 @@
 //! entries (or `GemmPar` with `workers = 1`); the all-core column uses the
 //! parallel entry.
 
-use mantle_gemm::bf16::{self, Bf16Mat};
-use mantle_gemm::gemm::{GemmConfig, MatMut, MatRef, WeightRef, gemm_par, gemm_par_wt};
-use mantle_gemm::quant::{
+use mantle_kernels::gemm::bf16::{self, Bf16Mat};
+use mantle_kernels::gemm::gemm::{GemmConfig, MatMut, MatRef, WeightRef, gemm_par, gemm_par_wt};
+use mantle_kernels::gemm::quant::{
     self, BuiltPacked4x8, Packed4x8Ref, QuantCacheRef, QuantMat, build_packed4x8, build_quant_cache,
 };
 use mcf::DType;

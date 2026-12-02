@@ -27,7 +27,7 @@
 //! `GemmPar` never sets `GemmConfig::b_transposed`; `GemmParWT` is the
 //! transposed entry. `gemm_par` ignores that flag (no runtime caller sets it).
 
-use mantle_kernels::{cpu, parallel};
+use crate::{cpu, parallel};
 use mcf::{DType, bf16_to_f32, fp16_to_f32};
 use rayon::prelude::*;
 

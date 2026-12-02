@@ -245,7 +245,7 @@ dependencies = [
  "mantle-cuda",
  "mantle-decoding",
  "mantle-engine",
- "mantle-gemm",
+ "mantle-kernels",
  "mantle-testkit",
  "mantle-tokenizer",
  "mcf",
@@ -253,16 +253,6 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "tplparser",
-]
-
-[[package]]
-name = "mantle-attn"
-version = "0.1.0"
-dependencies = [
- "mantle-ops",
- "mantle-testkit",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -277,7 +267,7 @@ name = "mantle-cuda"
 version = "0.1.0"
 dependencies = [
  "mantle-engine",
- "mantle-gemm",
+ "mantle-kernels",
  "mcf",
 ]
 
@@ -294,10 +284,8 @@ dependencies = [
 name = "mantle-engine"
 version = "0.1.0"
 dependencies = [
- "mantle-attn",
  "mantle-audio",
  "mantle-decoding",
- "mantle-gemm",
  "mantle-kernels",
  "mantle-model",
  "mantle-ops",
@@ -305,18 +293,6 @@ dependencies = [
  "mantle-tokenizer",
  "mcf",
  "memmap2",
- "rayon",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "mantle-gemm"
-version = "0.1.0"
-dependencies = [
- "mantle-kernels",
- "mantle-testkit",
- "mcf",
  "rayon",
  "serde",
  "serde_json",

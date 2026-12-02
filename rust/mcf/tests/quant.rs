@@ -302,7 +302,15 @@ fn uq_errors() {
     assert!(!is_uq_dtype(DType::K4));
     assert_eq!(uq_bits(DType::UQ4), Some(4));
     assert_eq!(uq_bits(DType::F32), None);
-    assert!(uq_payload_layout_for(&[4, 4, 4], DType::UQ4).is_err());
+    assert!(uq_payload_layout_for(&[2, 2, 4, 4], DType::UQ4).is_err());
+    assert_eq!(
+        uq_payload_layout_for(&[2, 2, 32], DType::UQ4)
+            .expect("rank3 uq4")
+            .total_bytes,
+        uq_payload_layout_for(&[4, 32], DType::UQ4)
+            .expect("rank2 uq4")
+            .total_bytes,
+    );
     assert!(uq_payload_layout_for(&[2, 64], DType::K4).is_err());
 
     let layout = uq_payload_layout_for(&[1, 32], DType::UQ2).expect("layout");
@@ -492,7 +500,11 @@ fn quant_payload_sizes() {
         96
     );
     assert!(quant_payload_size(&[1, 64], DType::F32).is_err());
-    assert!(quant_payload_size(&[1, 64, 4], DType::Q4).is_err());
+    assert_eq!(
+        quant_payload_size(&[2, 1, 64], DType::Q4).expect("rank3 q4"),
+        128
+    );
+    assert!(quant_payload_size(&[1, 1, 64, 4], DType::Q4).is_err());
     assert!(quant_payload_size(&[0, 64], DType::Q4).is_err());
 }
 

@@ -45,16 +45,16 @@
 
 use std::sync::OnceLock;
 
-use mantle_attn::{AttnContext, run_attn_heads, run_attn_heads_slice};
-use mantle_gemm::layout::{Family, is_packed4_dtype, quant_layout};
-use mantle_gemm::quant::{
+use mantle_kernels::gemm::layout::{Family, is_packed4_dtype, quant_layout};
+use mantle_kernels::gemm::quant::{
     Packed4x8Ref, QuantCacheRef, QuantMat, dequantize_row, matvec_packed4, matvec_packed4_group,
 };
-use mantle_gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
+use mantle_kernels::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
 use mantle_kernels::quant::BLOCK;
 use mantle_kernels::quant::{QuantVec, WScales};
 use mantle_kernels::{bf16, cpu, parallel};
 use mantle_ops::activations::{fast_softcap, sigmoid, silu, softcapped_swiglu, softplus};
+use mantle_ops::attn::{AttnContext, run_attn_heads, run_attn_heads_slice};
 use mantle_ops::elementwise::add;
 use mantle_ops::fastmath::{fast_exp, gelu_vec, sigmoid_vec, silu_vec};
 use mantle_ops::norm::rms_norm;

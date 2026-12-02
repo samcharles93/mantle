@@ -3,7 +3,7 @@
 //! entry points.
 
 use crate::fastmath::fast_exp;
-use crate::gomath::{go_erf, go_log1p};
+use mantle_model::gomath::{erf as go_erf, log1p as go_log1p};
 
 /// `fastSigmoid` (`ops.go:96`). Saturates outside ±10 before calling the fast
 /// exponential.

@@ -9,8 +9,8 @@
 
 use std::time::Instant;
 
-use mantle_attn::{AttnContext, run_attn_heads};
 use mantle_engine::kv::{AttnCache, KvDtype};
+use mantle_ops::attn::{AttnContext, run_attn_heads};
 
 const N_HEAD: usize = 16;
 const KV_HEAD: usize = 8;

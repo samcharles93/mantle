@@ -45,32 +45,9 @@ pub struct ArchNames {
     pub wo: Option<NameFn>,
     pub attn_gate: Option<NameFn>,
 
-    /// Block-attention residual queries: attention (`attn_queries.N` feeds
-    /// layer N+1) and FFN (`mlp_queries.N`), plus the final output query.
-    pub block_residual_attn: Option<NameFn>,
-    pub block_residual_ffn: Option<NameFn>,
-    pub attention_residual_output: String,
-    pub q_input_norm: Option<NameFn>,
-    pub key_input_norm: Option<NameFn>,
-    pub value_input_norm: Option<NameFn>,
-    pub rel_bias_w: Option<NameFn>,
-    pub rel_bias_clip: Option<NameFn>,
-    pub rel_bias_proj: Option<NameFn>,
-    pub attn_sink: Option<NameFn>,
-    pub q_l2_clip: Option<NameFn>,
-    pub key_conv: Option<NameFn>,
-    pub key_conv_static: Option<NameFn>,
-    pub key_conv_proj: Option<NameFn>,
-    pub value_conv: Option<NameFn>,
-    pub value_conv_static: Option<NameFn>,
-    pub value_conv_proj: Option<NameFn>,
-    pub post_attn_conv: Option<NameFn>,
-    pub post_ffn_conv: Option<NameFn>,
-    pub controller_down: Option<GateNameFn>,
-    pub controller_forget: Option<GateNameFn>,
-    pub controller_gain: Option<GateNameFn>,
-    pub middle_cycle_queries: String,
-    pub middle_cycle_kv_queries: String,
+    /// Inkling-2-Mini block-attention, relative-bias, depthwise-conv and loop
+    /// controller names (`None` for every other architecture).
+    pub inkling: Option<InklingNames>,
 
     pub wq_bias: Option<NameFn>,
     pub wk_bias: Option<NameFn>,
@@ -143,6 +120,35 @@ pub struct ArchNames {
     pub mamba_d: Option<NameFn>,
     pub mamba_dt_bias: Option<NameFn>,
     pub mamba_norm: Option<NameFn>,
+}
+
+/// Inkling-2-Mini-specific tensor name templates bolted onto [`ArchNames`].
+#[derive(Clone, Default)]
+pub struct InklingNames {
+    pub block_residual_attn: Option<NameFn>,
+    pub block_residual_ffn: Option<NameFn>,
+    pub attention_residual_output: String,
+    pub q_input_norm: Option<NameFn>,
+    pub key_input_norm: Option<NameFn>,
+    pub value_input_norm: Option<NameFn>,
+    pub rel_bias_w: Option<NameFn>,
+    pub rel_bias_clip: Option<NameFn>,
+    pub rel_bias_proj: Option<NameFn>,
+    pub attn_sink: Option<NameFn>,
+    pub q_l2_clip: Option<NameFn>,
+    pub key_conv: Option<NameFn>,
+    pub key_conv_static: Option<NameFn>,
+    pub key_conv_proj: Option<NameFn>,
+    pub value_conv: Option<NameFn>,
+    pub value_conv_static: Option<NameFn>,
+    pub value_conv_proj: Option<NameFn>,
+    pub post_attn_conv: Option<NameFn>,
+    pub post_ffn_conv: Option<NameFn>,
+    pub controller_down: Option<GateNameFn>,
+    pub controller_forget: Option<GateNameFn>,
+    pub controller_gain: Option<GateNameFn>,
+    pub middle_cycle_queries: String,
+    pub middle_cycle_kv_queries: String,
 }
 
 /// Where a routed block's gate and up projections live.
@@ -643,24 +649,6 @@ pub fn prefix_arch_names(names: &mut ArchNames, prefix: &str) {
     names.wv = prefixed_name(&names.wv, prefix);
     names.wo = prefixed_name(&names.wo, prefix);
     names.attn_gate = prefixed_name(&names.attn_gate, prefix);
-    names.block_residual_attn = prefixed_name(&names.block_residual_attn, prefix);
-    names.block_residual_ffn = prefixed_name(&names.block_residual_ffn, prefix);
-    names.q_input_norm = prefixed_name(&names.q_input_norm, prefix);
-    names.key_input_norm = prefixed_name(&names.key_input_norm, prefix);
-    names.value_input_norm = prefixed_name(&names.value_input_norm, prefix);
-    names.rel_bias_w = prefixed_name(&names.rel_bias_w, prefix);
-    names.rel_bias_clip = prefixed_name(&names.rel_bias_clip, prefix);
-    names.rel_bias_proj = prefixed_name(&names.rel_bias_proj, prefix);
-    names.attn_sink = prefixed_name(&names.attn_sink, prefix);
-    names.q_l2_clip = prefixed_name(&names.q_l2_clip, prefix);
-    names.key_conv = prefixed_name(&names.key_conv, prefix);
-    names.key_conv_static = prefixed_name(&names.key_conv_static, prefix);
-    names.key_conv_proj = prefixed_name(&names.key_conv_proj, prefix);
-    names.value_conv = prefixed_name(&names.value_conv, prefix);
-    names.value_conv_static = prefixed_name(&names.value_conv_static, prefix);
-    names.value_conv_proj = prefixed_name(&names.value_conv_proj, prefix);
-    names.post_attn_conv = prefixed_name(&names.post_attn_conv, prefix);
-    names.post_ffn_conv = prefixed_name(&names.post_ffn_conv, prefix);
     names.wq_bias = prefixed_name(&names.wq_bias, prefix);
     names.wk_bias = prefixed_name(&names.wk_bias, prefix);
     names.wv_bias = prefixed_name(&names.wv_bias, prefix);
@@ -761,30 +749,32 @@ pub fn inkling2_spec() -> ArchSpec {
             moe_expert_bias: n("model.llm.layers.%d.mlp.gate.bias"),
             moe_experts_gate_up: n("model.llm.layers.%d.mlp.experts.w13_weight"),
             moe_experts_down: n("model.llm.layers.%d.mlp.experts.w2_weight"),
-            block_residual_attn: n("model.llm.attn_res.attn_queries.%d"),
-            block_residual_ffn: n("model.llm.attn_res.mlp_queries.%d"),
-            attention_residual_output: "model.llm.attn_res.output_query".to_string(),
-            q_input_norm: n("model.llm.layers.%d.q_input_norm.weight"),
-            key_input_norm: n("model.llm.layers.%d.k_input_norm.weight"),
-            value_input_norm: n("model.llm.layers.%d.v_input_norm.weight"),
-            rel_bias_w: n("model.llm.layers.%d.attn.wr_du.weight"),
-            rel_bias_clip: n("model.llm.layers.%d.attn.rel_l2_clip.scale"),
-            rel_bias_proj: n("model.llm.layers.%d.attn.rel_logits_proj.proj"),
-            attn_sink: n("model.llm.layers.%d.attn.attn_sink_proj.weight"),
-            q_l2_clip: n("model.llm.layers.%d.attn.q_l2_clip.scale"),
-            key_conv: n("model.llm.layers.%d.attn.k_sconv.weight"),
-            key_conv_static: n("model.llm.layers.%d.attn.k_sconv.static_w"),
-            key_conv_proj: n("model.llm.layers.%d.attn.k_sconv.weight_proj"),
-            value_conv: n("model.llm.layers.%d.attn.v_sconv.weight"),
-            value_conv_static: n("model.llm.layers.%d.attn.v_sconv.static_w"),
-            value_conv_proj: n("model.llm.layers.%d.attn.v_sconv.weight_proj"),
-            post_attn_conv: n("model.llm.layers.%d.attn_sconv.weight"),
-            post_ffn_conv: n("model.llm.layers.%d.mlp_sconv.weight"),
-            controller_down: ng("model.llm.layers.%d.controllers.%s.down_weight"),
-            controller_forget: ng("model.llm.layers.%d.controllers.%s.forget_weight"),
-            controller_gain: ng("model.llm.layers.%d.controllers.%s.gain_weight"),
-            middle_cycle_queries: "model.llm.middle_cycle_cross_pass_queries".to_string(),
-            middle_cycle_kv_queries: "model.llm.middle_cycle_cross_pass_kv_queries".to_string(),
+            inkling: Some(InklingNames {
+                block_residual_attn: n("model.llm.attn_res.attn_queries.%d"),
+                block_residual_ffn: n("model.llm.attn_res.mlp_queries.%d"),
+                attention_residual_output: "model.llm.attn_res.output_query".to_string(),
+                q_input_norm: n("model.llm.layers.%d.q_input_norm.weight"),
+                key_input_norm: n("model.llm.layers.%d.k_input_norm.weight"),
+                value_input_norm: n("model.llm.layers.%d.v_input_norm.weight"),
+                rel_bias_w: n("model.llm.layers.%d.attn.wr_du.weight"),
+                rel_bias_clip: n("model.llm.layers.%d.attn.rel_l2_clip.scale"),
+                rel_bias_proj: n("model.llm.layers.%d.attn.rel_logits_proj.proj"),
+                attn_sink: n("model.llm.layers.%d.attn.attn_sink_proj.weight"),
+                q_l2_clip: n("model.llm.layers.%d.attn.q_l2_clip.scale"),
+                key_conv: n("model.llm.layers.%d.attn.k_sconv.weight"),
+                key_conv_static: n("model.llm.layers.%d.attn.k_sconv.static_w"),
+                key_conv_proj: n("model.llm.layers.%d.attn.k_sconv.weight_proj"),
+                value_conv: n("model.llm.layers.%d.attn.v_sconv.weight"),
+                value_conv_static: n("model.llm.layers.%d.attn.v_sconv.static_w"),
+                value_conv_proj: n("model.llm.layers.%d.attn.v_sconv.weight_proj"),
+                post_attn_conv: n("model.llm.layers.%d.attn_sconv.weight"),
+                post_ffn_conv: n("model.llm.layers.%d.mlp_sconv.weight"),
+                controller_down: ng("model.llm.layers.%d.controllers.%s.down_weight"),
+                controller_forget: ng("model.llm.layers.%d.controllers.%s.forget_weight"),
+                controller_gain: ng("model.llm.layers.%d.controllers.%s.gain_weight"),
+                middle_cycle_queries: "model.llm.middle_cycle_cross_pass_queries".to_string(),
+                middle_cycle_kv_queries: "model.llm.middle_cycle_cross_pass_kv_queries".to_string(),
+            }),
             ..ArchNames::default()
         },
     }

@@ -16,7 +16,7 @@
 //!
 //! That is what makes the output bit-identical to Go.
 
-use mantle_kernels::cpu;
+use crate::cpu;
 use rayon::prelude::*;
 
 /// Largest activation batch `MatMatBF16` accepts, matching

@@ -8,10 +8,8 @@ license = "MIT"
 
 [dependencies]
 memmap2 = "0.9"
-mantle-attn = { path = "../attn" }
 mantle-audio = { path = "../audio" }
 mantle-decoding = { path = "../decoding" }
-mantle-gemm = { path = "../gemm" }
 mantle-kernels = { path = "../kernels" }
 mantle-model = { path = "../model" }
 mcf = { path = "../mcf" }

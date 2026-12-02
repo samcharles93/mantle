@@ -85,7 +85,8 @@ pub use modelinfo::{
 };
 pub use native_experts::{
     MXFP8, NVFP4, NativeExpertLayout, decode_to_bf16 as decode_native_experts_to_bf16,
-    encode as encode_native_experts, layout_for as native_experts_layout,
+    decode_to_f32 as decode_native_experts_to_f32, encode as encode_native_experts,
+    layout_for as native_experts_layout,
 };
 pub use quant_encode::{
     encode_k_tensor, encode_q_tensor, k_dtype_for_bits, q_dtype_for_bits, quant_code_range,

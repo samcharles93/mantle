@@ -6,7 +6,7 @@
 //! over the mapped container, so nothing here copies payload bytes.
 //!
 //! The model config and RoPE resolution live in crate [`mantle_model`]; the
-//! quant cache and packed-4 layouts live in [`mantle_gemm`]. This module only
+//! quant cache and packed-4 layouts live in [`mantle_kernels::gemm`]. This module only
 //! holds the shapes the runtime reads.
 
 use crate::audio::AudioTower;
@@ -14,7 +14,7 @@ use crate::kv::{AttnCache, KvDtype};
 use crate::loader::LoadError;
 use crate::model::{Mat, NativeExpertMat};
 use crate::vision::VisionTower;
-use mantle_gemm::quant::{BuiltPacked4x8, BuiltQuantCache};
+use mantle_kernels::gemm::quant::{BuiltPacked4x8, BuiltQuantCache};
 use mantle_model::RopeTables;
 use mantle_model::rope::RopeScaling;
 use mcf::DType;

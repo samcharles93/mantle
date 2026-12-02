@@ -23,8 +23,25 @@ pub(crate) fn checked_mul(a: u64, b: u64) -> Option<u64> {
     a.checked_mul(b)
 }
 
-/// Exact quantized payload size for a rank-2 tensor. Includes internal 64-byte
-/// padding between sub-regions, but does not pad the final payload.
+/// Resolves `(rows, cols)` for a rank-2 `[rows, cols]` or rank-3
+/// `[experts, rows, cols]` quantized tensor.
+pub(crate) fn quant_rows_cols(shape: &[u64]) -> Result<(u64, u64)> {
+    match shape {
+        [rows, cols] => Ok((*rows, *cols)),
+        [experts, rows, cols] => {
+            let total_rows = checked_mul(*experts, *rows)
+                .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?;
+            Ok((total_rows, *cols))
+        }
+        _ => Err(McfError::InvalidInput(
+            "mcf: quant tensors must be rank-2 or rank-3",
+        )),
+    }
+}
+
+/// Exact quantized payload size for a rank-2 or rank-3 tensor. Includes
+/// internal 64-byte padding between sub-regions, but does not pad the final
+/// payload.
 pub fn quant_payload_size(shape: &[u64], dtype: DType) -> Result<u64> {
     if !dtype.requires_aligned64() {
         return Err(McfError::InvalidInput(
@@ -37,11 +54,14 @@ pub fn quant_payload_size(shape: &[u64], dtype: DType) -> Result<u64> {
     if dtype.is_gq() {
         return Ok(crate::gq::gq_payload_layout_for(shape, dtype)?.total_bytes);
     }
-    if shape.len() != 2 {
-        return Err(McfError::InvalidInput("mcf: quant tensors must be rank-2"));
+    if matches!(dtype, DType::NVFP4 | DType::MXFP8) {
+        let format = match dtype {
+            DType::MXFP8 => crate::ExpertFormat::MxFp8,
+            _ => crate::ExpertFormat::NvFp4,
+        };
+        return Ok(crate::native_experts::expected_len(format, shape)? as u64);
     }
-    let rows = shape[0];
-    let cols = shape[1];
+    let (rows, cols) = quant_rows_cols(shape)?;
     if rows == 0 || cols == 0 {
         return Err(McfError::InvalidInput("mcf: invalid quant tensor shape"));
     }

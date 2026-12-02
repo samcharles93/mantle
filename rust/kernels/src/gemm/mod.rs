@@ -27,6 +27,7 @@
 //! `// SAFETY:` comment.
 
 pub mod bf16;
+#[allow(clippy::module_inception)]
 pub mod gemm;
 pub mod layout;
 pub mod quant;

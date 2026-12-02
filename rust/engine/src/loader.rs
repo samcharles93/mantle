@@ -4,7 +4,7 @@
 //! `core.Instance`/`core.Layer`. Every weight is an
 //! [`engine::model::Mat`](crate::model::Mat) view over the mapped container;
 //! quantized weights additionally carry the int8 cache or 8-row 4-bit repack
-//! built by `mantle_gemm`, using the same conditions as the Go loader.
+//! built by `mantle_kernels::gemm`, using the same conditions as the Go loader.
 //!
 //! LFM2/LFM3 layers are recurrent (`conv` layer type, short-conv block) or
 //! attention (`full_attention` / `sliding_attention`, with per-head q/k norms,
@@ -22,9 +22,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use mantle_gemm::layout::{MAX_BLOCKS_PER_ROW, is_packed4_dtype};
-use mantle_gemm::quant::{QuantMat, build_packed4x8, build_quant_cache};
 use mantle_kernels::cpu;
+use mantle_kernels::gemm::layout::{MAX_BLOCKS_PER_ROW, is_packed4_dtype};
+use mantle_kernels::gemm::quant::{QuantMat, build_packed4x8, build_quant_cache};
 use mantle_model::{
     ArchNames, ArchSpec, HFConfig, LayerGeometry, MoEActivationKind, MoEExpertLayout,
     RouterScoreKind, TensorWidth, detect_arch, gomath, is_expert_companion, layer_rope_for_config,
@@ -682,48 +682,50 @@ fn load_model_with_spec(
     } else {
         Some(load_vec(model, &names.embedding_norm)?)
     };
-    let attention_residual_output_query = if names.attention_residual_output.is_empty() {
-        None
-    } else {
-        Some(load_vec(model, &names.attention_residual_output)?)
-    };
-    let message_queries = if names.middle_cycle_queries.is_empty() {
-        None
-    } else {
-        let loop_layers = cfg.loop_layers();
-        let hidden = to_usize(cfg.hidden_size, "hidden_size")?;
-        let queries = model.read_f32(&names.middle_cycle_queries)?;
-        let kv = model.read_f32(&names.middle_cycle_kv_queries)?;
-        if queries.len() != 2 * loop_layers * hidden || kv.len() != 2 * loop_layers * hidden {
-            return Err(LoadError::Shape {
-                name: names.middle_cycle_queries.clone(),
-                message: format!(
-                    "message query tensors are {} and {} values, expected {} each",
-                    2 * loop_layers * hidden,
-                    2 * loop_layers * hidden,
-                    queries.len()
-                ),
-            });
+    let inkling_names = names.inkling.as_ref();
+    let attention_residual_output_query =
+        match inkling_names.filter(|n| !n.attention_residual_output.is_empty()) {
+            None => None,
+            Some(ink) => Some(load_vec(model, &ink.attention_residual_output)?),
+        };
+    let message_queries = match inkling_names.filter(|n| !n.middle_cycle_queries.is_empty()) {
+        None => None,
+        Some(ink) => {
+            let loop_layers = cfg.loop_layers();
+            let hidden = to_usize(cfg.hidden_size, "hidden_size")?;
+            let queries = model.read_f32(&ink.middle_cycle_queries)?;
+            let kv = model.read_f32(&ink.middle_cycle_kv_queries)?;
+            if queries.len() != 2 * loop_layers * hidden || kv.len() != 2 * loop_layers * hidden {
+                return Err(LoadError::Shape {
+                    name: ink.middle_cycle_queries.clone(),
+                    message: format!(
+                        "message query tensors are {} and {} values, expected {} each",
+                        2 * loop_layers * hidden,
+                        2 * loop_layers * hidden,
+                        queries.len()
+                    ),
+                });
+            }
+            let mut values = vec![0.0f32; loop_layers * 4 * hidden];
+            for layer in 0..loop_layers {
+                let q = &queries[layer * 2 * hidden..(layer * 2 + 1) * hidden];
+                let m = &queries[(layer * 2 + 1) * hidden..(layer * 2 + 2) * hidden];
+                let k = &kv[layer * 2 * hidden..(layer * 2 + 1) * hidden];
+                let v = &kv[(layer * 2 + 1) * hidden..(layer * 2 + 2) * hidden];
+                let dst = &mut values[layer * 4 * hidden..(layer + 1) * 4 * hidden];
+                // Reference order: query, key, value, mlp. The two checkpoint
+                // tensors split them as (query, mlp) and (key, value); the pass-2
+                // message captures pin the order.
+                dst[..hidden].copy_from_slice(q);
+                dst[hidden..2 * hidden].copy_from_slice(k);
+                dst[2 * hidden..3 * hidden].copy_from_slice(v);
+                dst[3 * hidden..4 * hidden].copy_from_slice(m);
+            }
+            Some(crate::runtime::MessageQueries {
+                values,
+                rows: loop_layers,
+            })
         }
-        let mut values = vec![0.0f32; loop_layers * 4 * hidden];
-        for layer in 0..loop_layers {
-            let q = &queries[layer * 2 * hidden..(layer * 2 + 1) * hidden];
-            let m = &queries[(layer * 2 + 1) * hidden..(layer * 2 + 2) * hidden];
-            let k = &kv[layer * 2 * hidden..(layer * 2 + 1) * hidden];
-            let v = &kv[(layer * 2 + 1) * hidden..(layer * 2 + 2) * hidden];
-            let dst = &mut values[layer * 4 * hidden..(layer + 1) * 4 * hidden];
-            // Reference order: query, key, value, mlp. The two checkpoint
-            // tensors split them as (query, mlp) and (key, value); the pass-2
-            // message captures pin the order.
-            dst[..hidden].copy_from_slice(q);
-            dst[hidden..2 * hidden].copy_from_slice(k);
-            dst[2 * hidden..3 * hidden].copy_from_slice(v);
-            dst[3 * hidden..4 * hidden].copy_from_slice(m);
-        }
-        Some(crate::runtime::MessageQueries {
-            values,
-            rows: loop_layers,
-        })
     };
     let (embeddings, output) =
         match shared {
@@ -1507,7 +1509,10 @@ fn load_block_attention_fields(
     hidden: usize,
     opts: &LoadOptions,
 ) -> Result<BlockAttentionFields, LoadError> {
-    let Some(attn_query) = &names.block_residual_attn else {
+    let Some(ink) = &names.inkling else {
+        return Ok(BlockAttentionFields::default());
+    };
+    let Some(attn_query) = &ink.block_residual_attn else {
         return Ok(BlockAttentionFields::default());
     };
     let i = index as i64;
@@ -1532,7 +1537,7 @@ fn load_block_attention_fields(
             rows,
         )
     };
-    let ffn_name = require_name(&names.block_residual_ffn, i, "block residual ffn query")?;
+    let ffn_name = require_name(&ink.block_residual_ffn, i, "block residual ffn query")?;
     let ffn = load_query_rows(model, &ffn_name, hidden, 1)?;
     let block_residual = Some(crate::runtime::BlockResidualQueries {
         attn,
@@ -1540,9 +1545,9 @@ fn load_block_attention_fields(
         ffn,
     });
 
-    let rel_w_name = require_name(&names.rel_bias_w, i, "relative bias w")?;
-    let rel_clip_name = require_name(&names.rel_bias_clip, i, "relative bias clip")?;
-    let rel_proj_name = require_name(&names.rel_bias_proj, i, "relative bias projection")?;
+    let rel_w_name = require_name(&ink.rel_bias_w, i, "relative bias w")?;
+    let rel_clip_name = require_name(&ink.rel_bias_clip, i, "relative bias clip")?;
+    let rel_proj_name = require_name(&ink.rel_bias_proj, i, "relative bias projection")?;
     let d_rel = to_usize(cfg.d_rel, "d_rel")?;
     if lc.rel_bias_extent == 0 {
         return Err(LoadError::Shape {
@@ -1557,14 +1562,14 @@ fn load_block_attention_fields(
         extent: lc.rel_bias_extent,
     };
 
-    let sink_name = require_name(&names.attn_sink, i, "attention sink")?;
+    let sink_name = require_name(&ink.attn_sink, i, "attention sink")?;
     let attn_sink = load_mat(model, &sink_name, true, opts)?;
-    let q_clip_name = require_name(&names.q_l2_clip, i, "query clip scale")?;
+    let q_clip_name = require_name(&ink.q_l2_clip, i, "query clip scale")?;
     let q_l2_clip = load_query_rows(model, &q_clip_name, lc.head_dim, lc.head_count)?;
 
     let (key_input_norm, value_input_norm) = if full {
-        let key_name = require_name(&names.key_input_norm, i, "key input norm")?;
-        let value_name = require_name(&names.value_input_norm, i, "value input norm")?;
+        let key_name = require_name(&ink.key_input_norm, i, "key input norm")?;
+        let value_name = require_name(&ink.value_input_norm, i, "value input norm")?;
         (
             Some(load_vec(model, &key_name)?),
             Some(load_vec(model, &value_name)?),
@@ -1576,9 +1581,9 @@ fn load_block_attention_fields(
     let key_conv = load_depthwise_conv(
         model,
         DepthwiseConvNames {
-            static_weight: names.key_conv.as_ref(),
-            dynamic_static: names.key_conv_static.as_ref(),
-            dynamic_proj: names.key_conv_proj.as_ref(),
+            static_weight: ink.key_conv.as_ref(),
+            dynamic_static: ink.key_conv_static.as_ref(),
+            dynamic_proj: ink.key_conv_proj.as_ref(),
         },
         DepthwiseConvGeometry {
             index,
@@ -1594,9 +1599,9 @@ fn load_block_attention_fields(
     let value_conv = load_depthwise_conv(
         model,
         DepthwiseConvNames {
-            static_weight: names.value_conv.as_ref(),
-            dynamic_static: names.value_conv_static.as_ref(),
-            dynamic_proj: names.value_conv_proj.as_ref(),
+            static_weight: ink.value_conv.as_ref(),
+            dynamic_static: ink.value_conv_static.as_ref(),
+            dynamic_proj: ink.value_conv_proj.as_ref(),
         },
         DepthwiseConvGeometry {
             index,
@@ -1609,7 +1614,7 @@ fn load_block_attention_fields(
         },
         opts,
     )?;
-    let post_attn_name = require_name(&names.post_attn_conv, i, "post-attention convolution")?;
+    let post_attn_name = require_name(&ink.post_attn_conv, i, "post-attention convolution")?;
     let post_attn = load_conv_kernel(model, &post_attn_name)?;
     if post_attn.rows != hidden || post_attn.cols != kernel {
         return Err(LoadError::Shape {
@@ -1620,7 +1625,7 @@ fn load_block_attention_fields(
             ),
         });
     }
-    let post_ffn_name = require_name(&names.post_ffn_conv, i, "post-FFN convolution")?;
+    let post_ffn_name = require_name(&ink.post_ffn_conv, i, "post-FFN convolution")?;
     let post_ffn = load_conv_kernel(model, &post_ffn_name)?;
     if post_ffn.rows != hidden || post_ffn.cols != kernel {
         return Err(LoadError::Shape {
@@ -1634,9 +1639,9 @@ fn load_block_attention_fields(
 
     let controllers = if cfg.is_loop_layer(index) {
         let (Some(down_fn), Some(forget_fn), Some(gain_fn)) = (
-            &names.controller_down,
-            &names.controller_forget,
-            &names.controller_gain,
+            &ink.controller_down,
+            &ink.controller_forget,
+            &ink.controller_gain,
         ) else {
             return Err(LoadError::Unsupported(format!(
                 "layer {index}: controller tensor names are not defined"
@@ -1723,7 +1728,10 @@ fn load_layer(
     // A full layer's pre-attention input norm is the query input norm; it
     // plays the same role as the single sliding-layer `attn_norm`.
     let attn_candidates = if lc.attn_type == "full_attention"
-        && let Some(q_input_norm) = &names.q_input_norm
+        && let Some(q_input_norm) = names
+            .inkling
+            .as_ref()
+            .and_then(|ink| ink.q_input_norm.as_ref())
     {
         vec![q_input_norm(i)]
     } else {
@@ -2237,7 +2245,10 @@ fn load_layer(
         None
     };
 
-    let block_attention = names.block_residual_attn.is_some();
+    let block_attention = names
+        .inkling
+        .as_ref()
+        .is_some_and(|ink| ink.block_residual_attn.is_some());
     let block_fields = load_block_attention_fields(model, cfg, names, index, lc, hidden, opts)?;
     if ffn_up.is_none() && moe.is_none() {
         return Err(LoadError::Shape {
@@ -3604,7 +3615,7 @@ mod tests {
     use std::path::PathBuf;
 
     #[cfg(feature = "full-parity")]
-    use mantle_gemm::quant::{BuiltPacked4x8, BuiltQuantCache};
+    use mantle_kernels::gemm::quant::{BuiltPacked4x8, BuiltQuantCache};
     #[cfg(feature = "full-parity")]
     use serde_json::{Map, Value, json};
 
