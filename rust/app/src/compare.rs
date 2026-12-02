@@ -409,7 +409,10 @@ fn container_size_and_bpw(path: &Path) -> Result<(u64, f64), Box<dyn std::error:
     let Some(section) = file.section(SectionType::TENSOR_INDEX) else {
         return Ok((bytes, 0.0));
     };
-    let index = TensorIndex::parse(file.section_data(section)?)?;
+    // `section_data` only works for in-memory and mapped backings; a container
+    // opened by path is handle-backed, so copy the section out.
+    let index_bytes = file.read_section(section)?;
+    let index = TensorIndex::parse(&index_bytes)?;
     let mut elements = 0u64;
     for i in 0..index.count() {
         let shape = index.shape(i)?;
@@ -457,7 +460,7 @@ fn ref_cache_path(
     let max_bytes = (max_tokens as u64).to_le_bytes();
     let file = McfFile::open(reference)?;
     let index_bytes = match file.section(SectionType::TENSOR_INDEX) {
-        Some(sec) => file.section_data(sec)?.to_vec(),
+        Some(sec) => file.read_section(sec)?,
         None => Vec::new(),
     };
     let (h1, h2) = fnv1a_hash_pair(&[&len_bytes, &index_bytes, text.as_bytes(), &max_bytes]);
