@@ -72,17 +72,21 @@ score() {
   [ "$total" -gt 0 ] || die "no 2-D float tensors in $MODEL"
 
   : > "$DIR/loo.jsonl"
+  # `split` writes files and prints nothing, so the batches are the files it
+  # leaves behind, not its output.
+  shopt -s nullglob
   for method in "${methods[@]}"; do
     echo "leave_one_out: scoring $total tensors at $method" >&2
-    while IFS= read -r batch; do
+    rm -f "$DIR"/batch.*
+    split -l "$BATCH" "$DIR/tensors.txt" "$DIR/batch."
+    for batch in "$DIR"/batch.*; do
       models=()
       while IFS= read -r name; do
         [ -z "$name" ] && continue
         printf '{"default":"keep","tensors":{"%s":"%s"}}' "$name" "$method" > "$CAND/a.json"
         out=$CAND/$name.$method.mcf
-        # One rerun of quantize per tensor: `keep` makes every other tensor a
-        # byte copy, so the container differs from the source in exactly one
-        # tensor.
+        # One quantize per tensor: `keep` makes every other tensor a byte copy,
+        # so the container differs from the source in exactly one tensor.
         "$BIN" quantize --input "$MODEL" --assignments "$CAND/a.json" --output "$out" >/dev/null 2>&1 ||
           die "quantize failed for $name at $method"
         models+=(-m "$out")
@@ -90,14 +94,17 @@ score() {
       if [ "${#models[@]}" -gt 0 ]; then
         # One compare run per batch, so the reference is scored once and the
         # cache is reused for every candidate in it.
-        "$BIN" "${COMPARE[@]}" "${models[@]}" --jsonl >> "$DIR/loo.jsonl"
+        "$BIN" "${COMPARE[@]}" "${models[@]}" --jsonl >> "$DIR/loo.jsonl" ||
+          die "compare failed for batch $(basename "$batch") at $method"
         rows=$(wc -l < "$DIR/loo.jsonl")
         echo "leave_one_out: $rows rows scored" >&2
       fi
       rm -f "$CAND"/*.mcf
-    done < <(split -l "$BATCH" "$DIR/tensors.txt" "$DIR/batch.")
+    done
   done
+  shopt -u nullglob
   rm -f "$DIR"/batch.*
+  [ "$rows" -gt 0 ] || die "no candidate was scored"
 }
 
 table() {
