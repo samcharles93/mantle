@@ -69,7 +69,9 @@ pub use compressed_tensors::{
 };
 pub use dtype::DType;
 pub use error::{McfError, Result};
-pub use experts::{ExpertFormat, ExpertTensor, dequantize_experts_to_bf16};
+pub use experts::{
+    ExpertFormat, ExpertTensor, dequantize_experts_to_bf16, dequantize_experts_to_f32,
+};
 pub use fp::{bf16_from_f32, bf16_to_f32, float32_to_fp16, fp16_to_f32};
 pub use fp8::{E2M1_VALUES, e4m3_to_f32, e8m0_to_f32};
 pub use gq::{

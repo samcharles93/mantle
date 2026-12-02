@@ -5,7 +5,7 @@
 //! ```sh
 //! From the repository root:
 //! rust/oracle/run.sh gemm
-//! cd rust && cargo test --release -p mantle-gemm
+//! cd rust && cargo test --release -p mantle-kernels --test gemm_parity
 //! ```
 
 use mantle_kernels::gemm::bf16::{self, Bf16Mat};
@@ -85,7 +85,11 @@ struct Case {
 }
 
 fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures")
+    // `mantle-gemm` was folded into `mantle-kernels`; its fixtures live under
+    // their own name so this gate cannot silently read another suite's meta.
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join("gemm")
 }
 
 fn read_bytes(dir: &Path, name: &str) -> Vec<u8> {

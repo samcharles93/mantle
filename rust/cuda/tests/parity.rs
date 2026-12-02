@@ -2442,6 +2442,7 @@ fn moe_router_matches_go_bits() {
             bias_len,
             k,
             case.f32("route_scale"),
+            mantle_cuda::MOE_ROUTER_FAST_SIGMOID,
             experts,
             &mut idx,
             &mut weights,

@@ -167,7 +167,7 @@ and file-backed reads agree byte for byte on `Qwen3-0.6B.mcf`.
 
 ## Attention decode optimisations (ADR-008)
 
-Three bit-exact changes to `mantle-attn`, each gated on the Go fixtures (29 cases
+Three bit-exact changes to the attention kernels (now `mantle-ops::attn`), each gated on the Go fixtures (29 cases
 plus the 12 bench outputs, every case rerun at four scores-buffer sizes) and an
 alternating A/B pinned to CPU 4.
 
@@ -302,7 +302,7 @@ design:
 - The value loop only ever accumulates positions inside a query vector's own window:
   the interval excludes rows whose window has not opened or has already closed. That
   matters because a `p * v` term added outside a window would add `+0.0` to a lane
-  that could be exactly `-0.0`, and the negative-zero test in `attn/src/prefill.rs`
+  that could be exactly `-0.0`, and the negative-zero test in `ops/src/attn/prefill.rs`
   pins it.
 - A tile may not straddle the attention ring, and a chunk that wraps the ring keeps
   the per-row store-and-attend order: a later row's store can overwrite a slot an
@@ -312,7 +312,7 @@ q8 keeps the decode kernel's eight-positions-per-call shape, one position per la
 because the participating row set changes within a block of eight; f32 and f16 share
 one converted K row across the interval.
 
-Measured on the i5-12500H, single core, `cargo bench -p mantle-attn --bench attn`,
+Measured on the i5-12500H, single core, `cargo bench -p mantle-ops --bench attn`,
 GQA 4:1 (16 query heads over 4 KV heads), head_dim 128, 512-position window, best of
 200 (machine under load, so treat as ±10%):
 
@@ -812,147 +812,31 @@ The count checks are the same kind of thing. An embed slice shorter than the
 prompt, or a row that is not the hidden width, is refused before any position
 runs; a placeholder count that disagrees with the media count is refused before
 any tower runs. Neither truncates.
-## The config file is written in yaml.v3's scalar style
 
-`config init` and `config show` write `serde_yaml_ng`'s document, then restyle the
-scalars in `config::go_yaml`, because serde and yaml.v3 disagree in two places a
-config file reaches:
 
-- an empty string is `''` for serde and `""` for yaml.v3, which every `config init`
-  hits on `tooldefs_dir` and `system_prompt_template`;
-- an integral float keeps its fraction for serde (`1.0`) and loses it for yaml.v3
-  (`1`), which a hand-edited `temperature: 1` reaches.
+## Grouped expert prefill: one decode per expert per chunk
 
-A float big enough for exponent notation still spells differently (`1e20` against
-yaml.v3's `1e+20`); the comment on `go_yaml` says so and every config float is a
-small probability or penalty.
+`prefill_layer` used to call the routed block once per position, so each active
+expert's packed weights were decoded and read `top_k` times per token. It now
+splits the position loop around the block: stage 1 runs up to the FFN input,
+stage 2 runs `moe_block_seq` for the whole chunk, stage 3 runs the post-FFN
+convolution in position order because it carries state.
 
-Gate, both binaries against a throwaway `XDG_CONFIG_HOME`, stdout and the written
-file diffed: `config path`, `config show` with no file, `config init`, `config show`
-after `init`, `config init` over an existing file, `config show` on a hand-written
-file (comment, unknown key, integral float, quoted `"true"`, `:` in a value), `config
-show` on a malformed file, and no `HOME`/relative `XDG_CONFIG_HOME`: zero
-differences in every case. Exit codes agree too: `init` overwriting is 1, everything
-else 0. `init`'s stderr matches Go's `config:` messages; Go also emits an INFO log
-line on stderr there, which this binary has no logger for yet, and an I/O failure's
-text is Rust's, not Go's (`os error 13` against `permission denied`).
+`moe_block_seq` keeps the router and the top-k per token, then visits each
+distinct expert once. For a group of `g` tokens on expert `e`, each weight row is
+decoded into a small f32 buffer once and dotted against all `g` activations, so a
+64-token chunk turns 512 selections (64 x 8) into about 28 distinct expert visits
+for a 32-expert block, and about 126 for the published 128-expert block.
 
-`log_level`, `log_format`, `tooldefs_dir`, `system_prompt_template` and
-`server_address` are written and read by nothing outside `serve`, which is out of
-scope, so they are inert keys the port still prints. `stream_mode` is inert for the
-same reason in `run`: Go's `applyRunConfig` sets it, but this `run` streams
-unconditionally and has no stream-mode flag to apply it to. The four sampling keys
-and `min_p` are the next section.
+Measured on a synthetic 64-token chunk, 8/32 experts, hidden 512, moe 512:
+22.66 ms per token at a time against 7.49 ms grouped, 3.03x. That is a floor, not
+the model's number: at that size the expert weights fit in L3, so only the decode
+is amortised, while a published layer's expert weights fit no cache at all.
 
-`run`'s precedence is Go's: a config value applies only where the flag was not set,
-where "set" is `ArgMatches::value_source` being `CommandLine` or `EnvVariable`, the
-same set urfave/cli marks when it fills a flag from its environment. `Option::is_some`
-would be wrong for `steps`, `seed`, `max_context` and `backend`, which all carry
-defaults. `models_dir` therefore resolves flag, then `MANTLE_MODELS_DIR`, then the
-config file, which is Go's order because `applyRunConfig` skips a flag the environment
-already set.
-
-## Four config sampling keys are inert in `run`, and that is Go's behaviour
-
-`temperature`, `top_k`, `top_p` and `repeat_penalty` are written by `config init` and
-read by `run`, and in both binaries they then do nothing. Go's `applyRunConfig`
-assigns them into `temp`/`topK`/`topP`/`repeatPenalty`, but `run` next calls
-`inference.ResolveRequest(baseOpts, genDefaults)` with those four in `baseOpts` only
-when the flag was explicitly set, and reassigns `temp = previewReq.Temperature` and
-friends from the result. So the config's values are overwritten by the model's
-`generation_config` before any sampler sees them. The port preserves that: `run`
-reads the keys and does not apply them. This is a Go defect kept on purpose, not an
-unfinished port; fixing it here would make `--show-config` describe a run that did not
-happen.
-
-`min_p` is the exception and is applied from the config file when `--min-p` is absent.
-Go does that inline in the action, after the `ResolveRequest` that discards the other
-four, and the guard is `IsSet("min-p")`, which is false when the flag is absent.
-
-Evidence, on gemma-3-270m-it.k4, a config file holding `temperature: 0.3`, `top_k: 5`,
-`top_p: 0.4`, `repeat_penalty: 1.7`, `steps: 7`, `seed: 11`, `max_context: 2048`,
-`backend: cpu` and `--show-config`:
-
-```
-kv cache config cache_type_k=f16 cache_type_v=f16 max_context=2048
-sampling config temp=0.8 temp_source=default top_k=64 top_k_source=generation_config
-  top_p=0.95 top_p_source=generation_config repeat_penalty=1.1 repeat_penalty_source=default
-```
-
-`max_context` followed the file (4096 without it) while the four sampling values are
-the ones a run with no config file prints. The Rust tests hold both halves: one
-asserts the four are left unset and the sampler keeps Go's defaults, one asserts the
-config's `min_p` is used and that it falls back to the port's own default.
-
-`min_p`'s default is a separate, older difference: Go's `--min-p` default is 0.05 and
-`SamplerConfig::default()` here is 0.0, so a run with no flag and no config samples
-without a min-p cut-off on the Rust side. Unchanged by this unit and not gated by it.
-
-## A declared multimodal tower is not a load error
-
-`LFM3-Omni-2B` declares both `audio_encoder_config` and `vision_config` in one
-container. The loader builds what this build can construct (the audio tower) and
-records the rest in `Instance::declared_towers`; `Instance::require_tower` then
-refuses a request that needs an unbuilt tower with the model and the tower named:
-
-```
-lfm3_omni: vision tower declared but not built in this binary
-```
-
-Two rules follow, and the vision lane has to match them when its tower lands:
-
-- Never fail the load because of a tower the build cannot construct. A checkpoint
-  whose text decoder runs is worth loading; Go reaches the same state with
-  `--text-only`, and defers the failure to the request.
-- Never answer a media request with text. The refusal is named at request time,
-  never an empty result and never a silent fallback.
-
-Gate: `engine/tests/audio_tower.rs` asserts the audio tower loads through
-`load_model` and that the vision request is refused by name.
-
-## The audio projector is not the FFN activation
-
-Go's `Gelu` (`ops.go:142`) is the `gelu_pytorch_tanh` approximation every decoder
-FFN uses. The multimodal projectors use the exact erf form instead
-(`geluExact`, `vision_lfm3vl.go:654`), exposed here as
-`mantle_ops::activations::gelu_exact`. The two differ by up to 4.4e-4, which is
-above the 5e-3 feature tolerance only by a factor of ten, so swapping one for the
-other looks like accumulated noise rather than a wrong function. Go's
-`math.Erf` is ported (`ops::gomath::go_erf`) so the value matches Go's, not
-glibc's.
-
-The projector's LayerNorm also uses `nn.LayerNorm`'s default eps of 1e-5, not the
-`projector_layer_norm_eps: 1e-6` that the Omni config carries; the fixture cannot
-tell them apart at 5e-3, and this port follows Go.
-
-The SiLU is the exact division form (`x / (1 + exp(-x))` with the exponential in
-f64 narrowed to f32), not `mantle_ops::activations::silu`, which is Go's fast
-approximation.
-
-## The audio feature fixture has two useful residuals
-
-`engine/tests/audio_tower.rs` reports two numbers for the same comparison against
-`lfm3omni_feats.f32`, because they measure different things:
-
-| Input to the tower | max abs diff | What it isolates |
-| --- | ---: | --- |
-| the reference log-mel (`lfm3omni_mel.f32`) | 7.7e-7 | the tower and projector alone |
-| the front end's own log-mel from the WAV | 5.0e-4 | the port end to end, front end included |
-
-Go's reference test reports the second number only, because it feeds the tower the
-mel it just computed. Feeding the reference mel is the sharper gate: a structural
-tower bug lands between 0.07 and 0.9, and the wrong-input variant in the test (the
-same mel with every frame rotated by one) measures 0.22, and the log-mel itself
-matches the reference to 2.5e-2.
-
-## The processor's feature_extractor block has no serde type in mantle-audio
-
-`mantle-audio` depends on nothing, deliberately, so `FeatureExtractorConfig` there
-has no `Deserialize`. The JSON block is parsed in `mantle_model::processor`
-(`ProcessorFeatureExtractor`) and converted once, in the engine's audio config
-build. Do not add serde to `mantle-audio` to remove the copy: the conversion is
-also where a block that disagrees with the tower's `num_mel_bins` is refused.
-
-A block replaces the whole front-end configuration rather than merging with the
-canonical defaults, which is what Go's unmarshal into a zeroed struct does: a
-block missing `log_floor` decodes to 0 and is rejected, not defaulted to -12.
+The row dot matters more than the grouping. The first version called a scalar
+f32 loop and was 4.4x *slower* than the per-token path; it only became a win once
+it used `mantle_ops::dot`, the same AVX2/FMA reduction the Go kernels use. A
+grouped row and a per-token row now reduce in the same order, so the two paths
+differ only in how often the weights are decoded: 1.5e-8 on the NVFP4 fixture,
+2.7e-5 over a magnitude of 60 on MXFP8 (relatively the same), gated at 1e-6
+relative with the MXFP8 and shared-expert branches covered.

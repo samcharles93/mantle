@@ -10,6 +10,8 @@ extern "C" {
 //   biasLen                — number of valid bias entries (rest treated as 0)
 //   k                      — number of experts to select (k <= 8)
 //   routeScale             — final weight scaling factor
+//   scoreMode              — 0 = fast sigmoid (RouterScore::FastSigmoid),
+//                            1 = exact sigmoid (RouterScore::ExactSigmoid)
 //   numExperts             — total experts
 // Outputs:
 //   raw                    — overwritten with sigmoid(raw)        (no bias added)
@@ -31,6 +33,7 @@ __global__ void moe_router_f32_kernel(
     int biasLen,
     int k,
     float routeScale,
+    int scoreMode,
     int numExperts,
     int* __restrict__ idxOut,
     float* __restrict__ weightsOut
@@ -50,7 +53,11 @@ __global__ void moe_router_f32_kernel(
     // Phase 1: sigmoid(raw) into both sig[] and raw[]; sel[] = sig + bias
     for (int i = tid; i < numExperts; i += blockDim.x) {
         float v = raw[i];
-        float s = 1.0f / (1.0f + __expf(-v));
+        // scoreMode 0 is `RouterScore::FastSigmoid`, 1 is `ExactSigmoid`. The two
+        // must not be collapsed: a block configured for the exact score would
+        // otherwise route on a different sigmoid here than on the CPU.
+        float s = (scoreMode == 1) ? 1.0f / (1.0f + expf(-v))
+                                   : 1.0f / (1.0f + __expf(-v));
         sig[i] = s;
         raw[i] = s;
         float b = (bias != nullptr && i < biasLen) ? bias[i] : 0.0f;
@@ -133,12 +140,16 @@ int mantleCudaMoERouterF32(
     int biasLen,
     int k,
     float routeScale,
+    int scoreMode,
     int numExperts,
     int* idxOut,
     float* weightsOut,
     cudaStream_t stream
 ) {
     if (numExperts <= 0 || k <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (scoreMode != 0 && scoreMode != 1) {
         return cudaErrorInvalidValue;
     }
     int blockSize = nextPow2(numExperts);
@@ -148,7 +159,7 @@ int mantleCudaMoERouterF32(
                    + sizeof(float) * (size_t)blockSize
                    + sizeof(int)   * (size_t)blockSize;
     moe_router_f32_kernel<<<1, blockSize, shBytes, stream>>>(
-        raw, bias, biasLen, k, routeScale, numExperts, idxOut, weightsOut);
+        raw, bias, biasLen, k, routeScale, scoreMode, numExperts, idxOut, weightsOut);
     return cudaGetLastError();
 }
 

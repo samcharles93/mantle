@@ -37,8 +37,8 @@ taskset -c 4 rust/oracle/run.sh gemm -spawn-multi=false
 taskset -c 0,2,4,6,8-15 rust/oracle/run.sh gemm -spawn-multi=false \
     -procs 12 -dump=false -timings go_timings_multi.json
 cd rust
-taskset -c 4 cargo bench --locked -p mantle-gemm --bench gemm
-taskset -c 0,2,4,6,8-15 cargo bench --locked -p mantle-gemm --bench gemm
+taskset -c 4 cargo bench --locked -p mantle-kernels --bench gemm
+taskset -c 0,2,4,6,8-15 cargo bench --locked -p mantle-kernels --bench gemm
 ```
 
 Compare the serial column in the one-core run and the parallel column in the

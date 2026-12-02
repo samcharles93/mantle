@@ -3349,87 +3349,13 @@ pub fn moe_block(
     Ok(())
 }
 
-/// `row · x` in `f32`, AVX2/FMA when the host has it. Grouped prefill calls
-/// this once per (row, token), so a scalar loop here dominates the chunk.
+/// `row · x` for the grouped prefill path.
+///
+/// This is [`mantle_ops::dot`], the reference dot product the Go kernels use, so a
+/// grouped row and a per-token row reduce in the same order: the two paths differ
+/// only in how many times the weight row is decoded.
 fn dot_f32(row: &[f32], x: &[f32]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let features = cpu::features();
-        if features.avx2 && features.fma {
-            // SAFETY: runtime check confirmed AVX2 and FMA support.
-            return unsafe { dot_f32_avx2(row, x) };
-        }
-    }
-    dot_f32_scalar(row, x)
-}
-
-/// Portable `row · x` with eight partial sums.
-fn dot_f32_scalar(row: &[f32], x: &[f32]) -> f32 {
-    let n = row.len().min(x.len());
-    let (row, x) = (&row[..n], &x[..n]);
-    let (row_chunks, row_tail) = row.as_chunks::<8>();
-    let (x_chunks, _) = x.as_chunks::<8>();
-    let mut acc = [0.0f32; 8];
-    for (weights, values) in row_chunks.iter().zip(x_chunks) {
-        for lane in 0..8 {
-            acc[lane] = weights[lane].mul_add(values[lane], acc[lane]);
-        }
-    }
-    let mut total: f32 = acc.iter().sum();
-    let consumed = x_chunks.len() * 8;
-    for (weight, value) in row_tail.iter().zip(&x[consumed..]) {
-        total += weight * value;
-    }
-    total
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn dot_f32_avx2(row: &[f32], x: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
-    let n = row.len().min(x.len());
-    let mut acc0 = _mm256_setzero_ps();
-    let mut acc1 = _mm256_setzero_ps();
-    let mut i = 0usize;
-    while i + 16 <= n {
-        // SAFETY: both reads stay inside `row` and `x`, which are `n` long.
-        unsafe {
-            let w0 = _mm256_loadu_ps(row.as_ptr().add(i));
-            let w1 = _mm256_loadu_ps(row.as_ptr().add(i + 8));
-            let x0 = _mm256_loadu_ps(x.as_ptr().add(i));
-            let x1 = _mm256_loadu_ps(x.as_ptr().add(i + 8));
-            acc0 = _mm256_fmadd_ps(w0, x0, acc0);
-            acc1 = _mm256_fmadd_ps(w1, x1, acc1);
-        }
-        i += 16;
-    }
-    while i + 8 <= n {
-        // SAFETY: both reads stay inside `row` and `x`.
-        unsafe {
-            acc0 = _mm256_fmadd_ps(
-                _mm256_loadu_ps(row.as_ptr().add(i)),
-                _mm256_loadu_ps(x.as_ptr().add(i)),
-                acc0,
-            );
-        }
-        i += 8;
-    }
-    // SAFETY: `hsum_avx2` needs AVX2+FMA, active on this function.
-    let mut total = unsafe { hsum_avx2(_mm256_add_ps(acc0, acc1)) };
-    while i < n {
-        total += row[i] * x[i];
-        i += 1;
-    }
-    total
-}
-
-/// `(packed cols, scale cols)` of one row of a native expert payload.
-fn native_row_shape(format: ExpertFormat, cols: usize) -> (usize, usize) {
-    let packed = match format {
-        ExpertFormat::NvFp4 => cols / 2,
-        ExpertFormat::MxFp8 => cols,
-    };
-    (packed, cols / format.block())
+    mantle_ops::dot(row, x)
 }
 
 /// Decodes one row of a native expert payload to `f32`, exactly: no block is
@@ -3648,8 +3574,8 @@ pub(crate) fn moe_block_seq(
     let mut gate_up_out = vec![0.0f32; gate_up_rows * seq];
     let mut act_out = vec![0.0f32; width * seq];
     let mut down_out = vec![0.0f32; hidden * seq];
-    let gate_up_shape = native_row_shape(gate_up.layout.format, gate_up.layout.cols);
-    let down_shape = native_row_shape(down.layout.format, down.layout.cols);
+    let gate_up_shape = (gate_up.layout.packed_cols(), gate_up.layout.scale_cols());
+    let down_shape = (down.layout.packed_cols(), down.layout.scale_cols());
 
     let mut start = 0usize;
     while start < selections.len() {
@@ -4460,11 +4386,8 @@ fn native_expert_matvec_batch<'a>(
     let rows = mat.layout.rows;
     let cols = mat.layout.cols;
     let format = mat.layout.format;
-    let packed_cols = match format {
-        ExpertFormat::NvFp4 => cols / 2,
-        ExpertFormat::MxFp8 => cols,
-    };
-    let scale_cols = cols / format.block();
+    let packed_cols = mat.layout.packed_cols();
+    let scale_cols = mat.layout.scale_cols();
 
     let mut slices = Vec::with_capacity(k);
     for &(expert, _) in active {
@@ -4574,11 +4497,8 @@ fn native_expert_matvec(
         parallel::init();
         let hw = rayon::current_num_threads().max(1).min(rows);
         let per = rows.div_ceil(hw * 4);
-        let packed_cols = match format {
-            ExpertFormat::NvFp4 => cols / 2,
-            ExpertFormat::MxFp8 => cols,
-        };
-        let scale_cols = cols / format.block();
+        let packed_cols = mat.layout.packed_cols();
+        let scale_cols = mat.layout.scale_cols();
         dst.par_chunks_mut(per)
             .enumerate()
             .for_each(|(chunk, out)| {
@@ -4693,17 +4613,16 @@ fn mxfp8_matvec_rows_scalar(dst: &mut [f32], codes: &[u8], scales: &[u8], cols: 
     }
 }
 
+/// Horizontal sum of eight f32 lanes, reduced the way [`mantle_ops::dot`] reduces.
+///
+/// # Safety
+///
+/// Requires AVX2 and FMA, which every caller's `target_feature` already states.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn hsum_avx2(v: std::arch::x86_64::__m256) -> f32 {
-    use std::arch::x86_64::*;
-    let hi = _mm256_extractf128_ps(v, 1);
-    let lo = _mm256_castps256_ps128(v);
-    let sum128 = _mm_add_ps(lo, hi);
-    let shuf = _mm_movehdup_ps(sum128);
-    let sum64 = _mm_add_ps(sum128, shuf);
-    let shuf2 = _mm_movehl_ps(sum64, sum64);
-    _mm_cvtss_f32(_mm_add_ss(sum64, shuf2))
+    // SAFETY: AVX2 is active on this function.
+    unsafe { mantle_ops::hsum_avx2(v) }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -5622,6 +5541,7 @@ mod tests {
         );
     }
 
+    /// One expert of a stacked payload as f32, through the crate's own decoder.
     fn dequant_native_expert_f32(
         format: ExpertFormat,
         codes: &[u8],
@@ -5631,30 +5551,28 @@ mod tests {
         expert: usize,
     ) -> Vec<f32> {
         let [rows, cols] = shape;
-        let block = format.block();
         let packed_cols = match format {
             ExpertFormat::NvFp4 => cols / 2,
             ExpertFormat::MxFp8 => cols,
         };
-        let scale_cols = cols / block;
-        let mut out = Vec::with_capacity(rows * cols);
-        for r in 0..rows {
-            let prow =
-                &codes[(expert * rows + r) * packed_cols..(expert * rows + r + 1) * packed_cols];
-            let srow =
-                &scales[(expert * rows + r) * scale_cols..(expert * rows + r + 1) * scale_cols];
-            for c in 0..cols {
-                let val = match format {
-                    ExpertFormat::NvFp4 => {
-                        let byte = prow[c / 2];
-                        let code = if c % 2 == 0 { byte & 0x0F } else { byte >> 4 };
-                        E2M1_VALUES[usize::from(code)] * e4m3_to_f32(srow[c / block]) * factor
-                    }
-                    ExpertFormat::MxFp8 => e4m3_to_f32(prow[c]) * e8m0_to_f32(srow[c / block]),
-                };
-                out.push(val);
-            }
-        }
+        let codes_per_expert = rows * packed_cols;
+        let scales_per_expert = rows * (cols / format.block());
+        let factor = [factor];
+        let tensor = mcf::ExpertTensor {
+            format,
+            packed: &codes[expert * codes_per_expert..(expert + 1) * codes_per_expert],
+            scale: &scales[expert * scales_per_expert..(expert + 1) * scales_per_expert],
+            amax: match format {
+                ExpertFormat::NvFp4 => Some(&factor[..]),
+                ExpertFormat::MxFp8 => None,
+            },
+            denominator: 1.0,
+            experts: 1,
+            rows,
+            packed_cols,
+        };
+        let mut out = vec![0.0f32; rows * cols];
+        mcf::dequantize_experts_to_f32(&tensor, &mut out).expect("dequantise one expert");
         out
     }
 
@@ -5993,50 +5911,7 @@ mod tests {
             Some(&gu_factors),
         )
         .expect("encode gate_up");
-        let gu_native =
-            NativeExpertMat::from_owned(DType::NVFP4, [experts, 2 * moe, hidden], gu_payload)
-                .expect("native gate_up");
 
-        let dn_codes: Vec<u8> = (0..experts * hidden * moe / 2)
-            .map(|i| (((i * 7 + 3) & 0x0F) << 4) as u8 | ((i * 11 + 1) & 0x0F) as u8)
-            .collect();
-        let dn_scales = vec![0x30u8; experts * hidden * moe / 16];
-        let dn_factors: Vec<f32> = (0..experts).map(|e| 0.75 + 0.05 * e as f32).collect();
-        let dn_payload = mcf::encode_native_experts(
-            ExpertFormat::NvFp4,
-            &[experts as u64, hidden as u64, moe as u64],
-            &dn_codes,
-            &dn_scales,
-            Some(&dn_factors),
-        )
-        .expect("encode down");
-        let dn_native =
-            NativeExpertMat::from_owned(DType::NVFP4, [experts, hidden, moe], dn_payload)
-                .expect("native down");
-
-        let block = MoELayer {
-            router: Weight::Dense {
-                name: "router".to_string(),
-                mat: Mat::from_owned(experts, hidden, DType::F32, synthetic_f32(experts, hidden))
-                    .expect("router"),
-            },
-            expert_bias: LoadedVec {
-                name: "bias".to_string(),
-                dtype: DType::F32,
-                values: vec![0.0f32; experts],
-            },
-            shared: None,
-            experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
-                gate_up: StackedMat::Native(gu_native),
-                down: StackedMat::Native(dn_native),
-                experts,
-                intermediate: moe,
-            })),
-            activation: MoEActivation::Silu,
-            router_score: mantle_ops::routing::RouterScore::FastSigmoid,
-            top_k,
-            route_scale: 1.0,
-        };
         // Positions 3 and 5 repeat earlier rows, so at least one expert is
         // visited for a group of three or more tokens.
         let mut x_seq = vec![0.0f32; seq * hidden];
@@ -6048,16 +5923,141 @@ mod tests {
             }
         }
 
-        let (want, ..) = run_moe_seq(&block, &x_seq, seq, experts, top_k, hidden);
-        let mut got = vec![0.0f32; seq * hidden];
-        moe_block_seq(&block, hidden, &x_seq, &mut got).expect("grouped block");
+        // The published container mixes formats across layers, so the down
+        // projection is gated in both, and the shared expert (an always-on dense
+        // expert the routed output accumulates onto) is gated as well.
+        for (down_format, with_shared) in [
+            (ExpertFormat::NvFp4, false),
+            (ExpertFormat::MxFp8, false),
+            (ExpertFormat::NvFp4, true),
+        ] {
+            let (dn_payload, dn_dtype) = match down_format {
+                ExpertFormat::NvFp4 => (
+                    {
+                        let codes: Vec<u8> = (0..experts * hidden * moe / 2)
+                            .map(|i| {
+                                (((i * 7 + 3) & 0x0F) << 4) as u8 | ((i * 11 + 1) & 0x0F) as u8
+                            })
+                            .collect();
+                        let scales = vec![0x30u8; experts * hidden * moe / 16];
+                        let factors: Vec<f32> =
+                            (0..experts).map(|e| 0.75 + 0.05 * e as f32).collect();
+                        mcf::encode_native_experts(
+                            ExpertFormat::NvFp4,
+                            &[experts as u64, hidden as u64, moe as u64],
+                            &codes,
+                            &scales,
+                            Some(&factors),
+                        )
+                        .expect("encode down")
+                    },
+                    DType::NVFP4,
+                ),
+                ExpertFormat::MxFp8 => (
+                    {
+                        let codes: Vec<u8> = (0..experts * hidden * moe)
+                            .map(|i| match i % 4 {
+                                0 => 0x38,
+                                1 => 0x40,
+                                2 => 0xb8,
+                                _ => 0x30,
+                            })
+                            .collect();
+                        let scales: Vec<u8> = (0..experts * hidden * moe / 32)
+                            .map(|i| 125 + (i % 5) as u8)
+                            .collect();
+                        mcf::encode_native_experts(
+                            ExpertFormat::MxFp8,
+                            &[experts as u64, hidden as u64, moe as u64],
+                            &codes,
+                            &scales,
+                            None,
+                        )
+                        .expect("encode down")
+                    },
+                    DType::MXFP8,
+                ),
+            };
 
-        let mut worst = 0.0f32;
-        for (a, b) in got.iter().zip(&want) {
-            worst = worst.max((a - b).abs());
+            let shared = with_shared.then(|| {
+                let dense = |name: &str, rows: usize, cols: usize| Weight::Dense {
+                    name: name.to_string(),
+                    mat: Mat::from_owned(rows, cols, DType::F32, synthetic_f32(rows, cols))
+                        .expect("shared expert weight"),
+                };
+                crate::runtime::MoEShared {
+                    up: dense("shared_up", moe, hidden),
+                    gate: dense("shared_gate", moe, hidden),
+                    down: dense("shared_down", hidden, moe),
+                    intermediate: moe,
+                }
+            });
+
+            let block = MoELayer {
+                router: Weight::Dense {
+                    name: "router".to_string(),
+                    mat: Mat::from_owned(
+                        experts,
+                        hidden,
+                        DType::F32,
+                        synthetic_f32(experts, hidden),
+                    )
+                    .expect("router"),
+                },
+                expert_bias: LoadedVec {
+                    name: "bias".to_string(),
+                    dtype: DType::F32,
+                    values: vec![0.0f32; experts],
+                },
+                shared,
+                experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
+                    gate_up: StackedMat::Native(
+                        NativeExpertMat::from_owned(
+                            DType::NVFP4,
+                            [experts, 2 * moe, hidden],
+                            gu_payload.clone(),
+                        )
+                        .expect("native gate_up"),
+                    ),
+                    down: StackedMat::Native(
+                        NativeExpertMat::from_owned(
+                            dn_dtype,
+                            [experts, hidden, moe],
+                            dn_payload.clone(),
+                        )
+                        .expect("native down"),
+                    ),
+                    experts,
+                    intermediate: moe,
+                })),
+                activation: MoEActivation::Silu,
+                router_score: mantle_ops::routing::RouterScore::FastSigmoid,
+                top_k,
+                route_scale: 1.0,
+            };
+
+            let (want, ..) = run_moe_seq(&block, &x_seq, seq, experts, top_k, hidden);
+            let mut got = vec![0.0f32; seq * hidden];
+            moe_block_seq(&block, hidden, &x_seq, &mut got).expect("grouped block");
+
+            // Relative to the block's own magnitude: MXFP8 carries values up to
+            // 448 * 2^scale, where f32 reassociation is larger in absolute terms
+            // than it is for the NVFP4 fixture.
+            let magnitude = want.iter().fold(1.0f32, |acc, value| acc.max(value.abs()));
+            let mut worst = 0.0f32;
+            for (a, b) in got.iter().zip(&want) {
+                worst = worst.max((a - b).abs());
+            }
+            println!(
+                "grouped vs token path ({down_format:?}, shared {with_shared}): \
+                 {worst:e} over magnitude {magnitude:e}"
+            );
+            assert!(
+                worst <= 1e-6 * magnitude,
+                "grouped block diverges by {worst:e} over magnitude {magnitude:e} \
+                 with {down_format:?} down, shared {with_shared}"
+            );
         }
-        println!("grouped vs token path: {worst:e}");
-        assert!(worst < 1e-6, "grouped block diverges by {worst:e}");
     }
 
     /// `cargo test --release -p mantle-engine --lib bench_native_expert_matvec -- --ignored --nocapture`

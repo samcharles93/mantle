@@ -849,6 +849,7 @@ fn main() {
                 experts,
                 k,
                 1.0,
+                mantle_cuda::MOE_ROUTER_FAST_SIGMOID,
                 experts,
                 &mut idx,
                 &mut wd,

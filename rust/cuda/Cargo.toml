@@ -24,8 +24,10 @@ mcf = { path = "../mcf" }
 mantle-testkit = { path = "../testkit" }
 mantle-decoding = { path = "../decoding" }
 
-# Standalone crate. The parent `rust/` manifest is a workspace whose member list
-# this crate may not edit, so Cargo's documented opt-out is required here.
+# Standalone crate on purpose: `rust/Cargo.toml` lists `exclude = ["cuda"]`, so the
+# workspace gates (`cargo test`, clippy with `--features full-parity`) never build
+# this crate or its tests. Build and test it with `--manifest-path cuda/Cargo.toml`
+# (see `just test-cuda` and `just lint`).
 
 [[bench]]
 name = "kernels"

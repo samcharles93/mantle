@@ -16,6 +16,8 @@
 //!   `experts * rows * cols / 32`.
 //! - Codes: one E4M3 byte per value, row major, `experts * rows * cols`.
 
+use std::ops::Range;
+
 use crate::dtype::DType;
 use crate::error::{McfError, Result};
 use crate::experts::{
@@ -55,6 +57,54 @@ impl NativeExpertLayout {
             ExpertFormat::NvFp4 => NVFP4,
             ExpertFormat::MxFp8 => MXFP8,
         }
+    }
+
+    /// Code bytes in one row: two E2M1 codes per byte for `NVFP4`, one E4M3 per
+    /// value for `MXFP8`.
+    pub fn packed_cols(&self) -> usize {
+        match self.format {
+            ExpertFormat::NvFp4 => self.cols / 2,
+            ExpertFormat::MxFp8 => self.cols,
+        }
+    }
+
+    /// Scale bytes in one row: one per 16 values for `NVFP4`, one per 32 for
+    /// `MXFP8`.
+    pub fn scale_cols(&self) -> usize {
+        self.cols / self.format.block()
+    }
+
+    /// `(codes, scales, factors)` byte ranges for one expert, or `None` when
+    /// `expert` is out of range.
+    ///
+    /// This is the one place a caller should ask where an expert lives. The
+    /// per-expert strides are `rows * packed_cols()` bytes of codes and
+    /// `rows * scale_cols()` bytes of scales; a reader that re-derives them from
+    /// `cols` mis-slices the moment a third block format exists. The factor range
+    /// is empty for `MXFP8`, which carries no per-expert factor.
+    pub fn expert_ranges(
+        &self,
+        expert: usize,
+    ) -> Option<(Range<usize>, Range<usize>, Range<usize>)> {
+        if expert >= self.experts {
+            return None;
+        }
+        let codes_per_expert = self.rows * self.packed_cols();
+        let scales_per_expert = self.rows * self.scale_cols();
+        let codes_off = usize::try_from(self.codes_off).ok()?;
+        let scales_off = usize::try_from(self.scales_off).ok()?;
+        let codes =
+            codes_off + expert * codes_per_expert..codes_off + (expert + 1) * codes_per_expert;
+        let scales =
+            scales_off + expert * scales_per_expert..scales_off + (expert + 1) * scales_per_expert;
+        let factors = match self.factors_off {
+            Some(off) => {
+                let at = usize::try_from(off).ok()? + expert * 4;
+                at..at + 4
+            }
+            None => 0..0,
+        };
+        Some((codes, scales, factors))
     }
 }
 

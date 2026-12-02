@@ -173,8 +173,16 @@ extern "C" int mantleCudaMxfp8MatVecF32(
 //   mode 0 (silu)             : sigmoid(g) * g * u
 //   mode 1 (softcapped swiglu) : a(g) * sigmoid(g) * b(u), a(x)=gc*tanh(x/gc),
 //                                b(x)=uc*tanh(x/uc)
-// The exact forms on purpose: the CPU's `softcapped_swiglu` uses `tanh` and
-// `exp`, not the fast approximations.
+//
+// Mode 1 is exact on purpose: the CPU's `softcapped_swiglu` uses `tanh` and
+// `exp`, not the fast approximations, so the device matches it.
+//
+// Mode 0 deliberately differs: the CPU's `silu` goes through `fast_sigmoid`,
+// which saturates to 0/1 outside +/-10 and uses a polynomial `fast_exp` inside,
+// while this computes the exact sigmoid. Below |g| = 10 the two agree to about
+// 1e-6; past the clamp the unit differs by ~4.5e-5 relative. That is inside
+// ADR-010's bound, but a fixture with large gates is what would show it, so do
+// not read a small-gate parity number as a global guarantee.
 __device__ __forceinline__ float ne_softcap(float x, float cap) {
   return cap * tanhf(x / cap);
 }

@@ -14,7 +14,9 @@ name=${1:?Usage: run.sh <oracle name> [generator options]}
 shift
 args=()
 case "$name" in
-    attn|gemm|ops|tokenizer) out=$rust/$name/fixtures ;;
+    attn) out=$rust/ops/fixtures/attn ;;
+    gemm) out=$rust/kernels/fixtures/gemm ;;
+    ops|tokenizer) out=$rust/$name/fixtures ;;
     forward|lfm) out=$rust/engine/fixtures/$name; args=(-models "$models") ;;
     graph|model) out=$rust/$name/fixtures; args=(-models "$models") ;;
     tpl) out=$rust/tplparser/fixtures; args=(-models "$models") ;;

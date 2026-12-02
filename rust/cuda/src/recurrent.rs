@@ -543,7 +543,9 @@ pub fn deltanet_recurrent(
 ///
 /// `raw` holds `num_experts` f32 and is overwritten with `sigmoid(raw)`.
 /// `bias` may be absent (`bias_len == 0`). `idx_out` and `weights_out` hold `k`
-/// elements.
+/// elements. `score_mode` is the block's [`RouterScore`](mantle_engine::RouterScore)
+/// as the device kernel reads it: 0 for the fast sigmoid, 1 for the exact one. The
+/// two must agree with the CPU's selection for the block to route the same way.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_router(
     cuda: &Cuda,
@@ -552,6 +554,7 @@ pub fn moe_router(
     bias_len: usize,
     k: usize,
     route_scale: f32,
+    score_mode: i32,
     num_experts: usize,
     idx_out: &mut DeviceBuffer,
     weights_out: &mut DeviceBuffer,
@@ -567,6 +570,12 @@ pub fn moe_router(
         return Err(CudaError::invalid(
             OP,
             format!("bias_len = {bias_len} exceeds num_experts = {num_experts}"),
+        ));
+    }
+    if score_mode != 0 && score_mode != 1 {
+        return Err(CudaError::invalid(
+            OP,
+            format!("score_mode = {score_mode} must be 0 (fast) or 1 (exact)"),
         ));
     }
     require(OP, raw, num_experts, "raw")?;
@@ -596,6 +605,7 @@ pub fn moe_router(
                 bias_ptr,
                 bias_len_cuda,
                 k_cuda,
+                score_mode,
                 route_scale,
                 num_cuda,
                 idx_ptr,

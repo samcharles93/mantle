@@ -9,8 +9,9 @@
 
 use crate::ffi;
 use crate::{Blas, Cuda, CudaError, DType, DeviceBuffer, check, dim, moe_accumulate, moe_router};
+use mantle_engine::RouterScore;
 
-use mcf::ExpertFormat;
+use mcf::{ExpertFormat, NativeExpertLayout};
 
 /// One stacked expert tensor resident on the device: `[experts, rows, cols]`
 /// in its native payload layout.
@@ -23,10 +24,7 @@ pub struct NativeExpertWeights {
     codes: DeviceBuffer,
     scales: DeviceBuffer,
     factors: Vec<f32>,
-    format: ExpertFormat,
-    experts: usize,
-    rows: usize,
-    cols: usize,
+    layout: NativeExpertLayout,
 }
 
 impl NativeExpertWeights {
@@ -73,39 +71,30 @@ impl NativeExpertWeights {
             codes,
             scales,
             factors,
-            format,
-            experts: layout.experts,
-            rows: layout.rows,
-            cols: layout.cols,
+            layout,
         })
     }
 
     pub fn experts(&self) -> usize {
-        self.experts
+        self.layout.experts
     }
 
     pub fn rows(&self) -> usize {
-        self.rows
+        self.layout.rows
     }
 
     pub fn cols(&self) -> usize {
-        self.cols
+        self.layout.cols
     }
 
-    pub fn format(&self) -> ExpertFormat {
-        self.format
-    }
-
+    /// Bytes of codes in one expert; the layout owns this stride so the two
+    /// cannot drift.
     fn codes_per_expert(&self) -> usize {
-        let packed = match self.format {
-            ExpertFormat::NvFp4 => self.cols / 2,
-            ExpertFormat::MxFp8 => self.cols,
-        };
-        self.rows * packed
+        self.layout.rows * self.layout.packed_cols()
     }
 
     fn scales_per_expert(&self) -> usize {
-        self.rows * (self.cols / self.format.block())
+        self.layout.rows * self.layout.scale_cols()
     }
 
     /// `y = W[expert] * x`, decoded in registers.
@@ -120,30 +109,30 @@ impl NativeExpertWeights {
         y: &mut DeviceBuffer,
     ) -> Result<(), CudaError> {
         const OP: &str = "native expert matvec";
-        if expert >= self.experts {
+        if expert >= self.experts() {
             return Err(CudaError::invalid(
                 OP,
-                format!("expert {expert} outside {}", self.experts),
+                format!("expert {expert} outside {}", self.experts()),
             ));
         }
-        if x.dtype() != DType::F32 || x.len() < self.cols {
+        if x.dtype() != DType::F32 || x.len() < self.cols() {
             return Err(CudaError::invalid(
                 OP,
-                format!("x must hold {} f32 values", self.cols),
+                format!("x must hold {} f32 values", self.cols()),
             ));
         }
-        if y.dtype() != DType::F32 || y.len() < self.rows {
+        if y.dtype() != DType::F32 || y.len() < self.rows() {
             return Err(CudaError::invalid(
                 OP,
-                format!("y must hold {} f32 values", self.rows),
+                format!("y must hold {} f32 values", self.rows()),
             ));
         }
         if !(x.address()).is_multiple_of(16) {
             return Err(CudaError::invalid(OP, "x must be 16-byte aligned"));
         }
         let factor = self.factors.get(expert).copied().unwrap_or(1.0);
-        let rows = dim(OP, "rows", self.rows)?;
-        let cols = dim(OP, "cols", self.cols)?;
+        let rows = dim(OP, "rows", self.rows())?;
+        let cols = dim(OP, "cols", self.cols())?;
         let codes_base = self.codes.u8_const(OP)?;
         let scales_base = self.scales.u8_const(OP)?;
         let codes_offset = expert * self.codes_per_expert();
@@ -157,7 +146,7 @@ impl NativeExpertWeights {
         // SAFETY: the pointers cover rows x cols of the expert payload, the
         // activation holds cols f32 and the output rows f32, on a live stream.
         let status = unsafe {
-            match self.format {
+            match self.layout.format {
                 ExpertFormat::NvFp4 => ffi::mantleCudaNvfp4MatVecF32(
                     codes,
                     scales,
@@ -209,6 +198,21 @@ impl RoutedActivation {
     }
 }
 
+/// The device router's fast sigmoid: the reference runtime's kernel, and what the
+/// Go Cuda parity fixtures were generated with.
+pub const MOE_ROUTER_FAST_SIGMOID: i32 = 0;
+
+/// The device router's exact sigmoid, matching [`RouterScore::ExactSigmoid`].
+pub const MOE_ROUTER_EXACT_SIGMOID: i32 = 1;
+
+/// Maps the CPU's router score onto the device kernel's mode.
+fn score_mode(score: RouterScore) -> i32 {
+    match score {
+        RouterScore::FastSigmoid => MOE_ROUTER_FAST_SIGMOID,
+        RouterScore::ExactSigmoid => MOE_ROUTER_EXACT_SIGMOID,
+    }
+}
+
 /// Reusable device buffers for one routed block, sized from the block's shape.
 pub struct RoutedScratch {
     logits: DeviceBuffer,
@@ -252,6 +256,14 @@ impl RoutedScratch {
             expert_out: cuda.alloc_f32(hidden)?,
         })
     }
+
+    /// The selection the last [`routed_ffn`] made, as `(indices, weights)`.
+    ///
+    /// Both are host copies taken during the call, so this costs nothing extra and
+    /// is what a caller (or a parity test) needs to see the routing decision.
+    pub fn selection(&self) -> (&[i32], &[f32]) {
+        (&self.host_indices, &self.host_weights)
+    }
 }
 
 /// Applies the block activation to an interleaved gate/up pair.
@@ -291,6 +303,16 @@ fn activate(
 /// `out` is overwritten, not accumulated into, matching [`crate::moe_block`]'s
 /// CPU counterpart.
 ///
+/// The router score is the block's own: `RouterScore::ExactSigmoid` runs the exact
+/// sigmoid in the kernel rather than the fast one, so the device selects what the
+/// CPU selector selects.
+///
+/// Two divergences from [`mantle_ops::select_routed_experts`] remain, neither
+/// reachable on a shipped model: a `top_k` above eight selects here where the CPU
+/// selector leaves its outputs untouched, and the slot order is the kernel's
+/// descending argmax rather than the CPU's insertion sort, which agree whenever
+/// two experts do not score exactly equal.
+///
 /// shortcut: the top-k indices round-trip to the host so each selected expert's
 /// matvec can be launched by index. Fuse the loop into one kernel when this path
 /// reaches the C2 critical path; today it costs one synchronisation per block.
@@ -306,6 +328,7 @@ pub fn routed_ffn(
     down: &NativeExpertWeights,
     top_k: usize,
     route_scale: f32,
+    router_score: RouterScore,
     activation: RoutedActivation,
     scratch: &mut RoutedScratch,
     out: &mut DeviceBuffer,
@@ -369,6 +392,7 @@ pub fn routed_ffn(
         bias_len,
         top_k,
         route_scale,
+        score_mode(router_score),
         experts,
         &mut scratch.indices,
         &mut scratch.weights,
@@ -578,6 +602,7 @@ mod tests {
                 &d_down,
                 top_k,
                 1.0,
+                RouterScore::ExactSigmoid,
                 device_activation,
                 &mut device_scratch,
                 &mut d_out,
@@ -587,13 +612,22 @@ mod tests {
             let mut got = vec![0.0f32; hidden];
             d_out.download(&cuda, &mut got).expect("download");
 
+            // The device must pick the same experts, not merely a similar output:
+            // this is what the router score mode is for.
+            let (device_indices, _) = device_scratch.selection();
+            let cpu_indices: Vec<i32> = indices[..top_k].iter().map(|&i| i as i32).collect();
+            assert_eq!(
+                device_indices, cpu_indices,
+                "device routed {device_indices:?}, CPU routed {cpu_indices:?}"
+            );
+
             let mut worst = 0.0f32;
             for (a, b) in got.iter().zip(&cpu_out) {
                 worst = worst.max((a - b).abs());
             }
             println!("routed block {device_activation:?}: device vs CPU {worst:e}");
             assert!(
-                worst <= 1e-4,
+                worst <= 1e-6,
                 "device block differs from the CPU block by {worst:e}"
             );
         }

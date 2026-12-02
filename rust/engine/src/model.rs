@@ -466,29 +466,13 @@ impl NativeExpertMat {
     /// Returns `(codes, scales, factor)` for `expert`, or `None` if `expert`
     /// is out of range.
     pub fn expert_slices(&self, expert: usize) -> Option<(&[u8], &[u8], f32)> {
-        if expert >= self.layout.experts {
-            return None;
-        }
+        let (codes, scales, factors) = self.layout.expert_ranges(expert)?;
         let raw = self.raw();
-        let packed_cols = match self.layout.format {
-            mcf::ExpertFormat::NvFp4 => self.layout.cols / 2,
-            mcf::ExpertFormat::MxFp8 => self.layout.cols,
-        };
-        let scale_cols = self.layout.cols / self.layout.format.block();
-        let codes_per_expert = self.layout.rows * packed_cols;
-        let scales_per_expert = self.layout.rows * scale_cols;
-
-        let codes_start = self.layout.codes_off as usize + expert * codes_per_expert;
-        let scales_start = self.layout.scales_off as usize + expert * scales_per_expert;
-        let codes = raw.get(codes_start..codes_start + codes_per_expert)?;
-        let scales = raw.get(scales_start..scales_start + scales_per_expert)?;
-        let factor = match self.layout.factors_off {
-            Some(off) => {
-                let at = off as usize + expert * 4;
-                let bytes: [u8; 4] = raw.get(at..at + 4)?.try_into().ok()?;
-                f32::from_le_bytes(bytes)
-            }
-            None => 1.0,
+        let codes = raw.get(codes)?;
+        let scales = raw.get(scales)?;
+        let factor = match factors.is_empty() {
+            true => 1.0,
+            false => f32::from_le_bytes(raw.get(factors)?.try_into().ok()?),
         };
         Some((codes, scales, factor))
     }

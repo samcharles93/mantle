@@ -51,6 +51,8 @@ pub use elementwise::{add, add_scalar, add_scaled};
 pub use fastmath::{fast_exp, fast_exp_vec, fast_exp_vec8, gelu_vec, sigmoid_vec, silu_vec};
 pub use norm::{bf16_to_f32, layer_norm, rms_norm, rms_norm_gated, rms_norm_scalar, rms0};
 pub use position::{RelativeBiasGeometry, log_scale_positions, relative_position_bias};
+#[cfg(target_arch = "x86_64")]
+pub use reduce::hsum_avx2;
 pub use reduce::{dot, dot_scalar};
 pub use rope::{apply_rope, apply_rope_scalar};
 pub use routing::{RouterScore, select_routed_experts};

@@ -38,6 +38,19 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// Horizontal sum of eight f32 lanes, in the reference `tmp[0] + ... + tmp[7]`
+/// order, so a caller that reduces its own accumulators matches [`dot`].
+///
+/// # Safety
+///
+/// Requires AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub unsafe fn hsum_avx2(v: core::arch::x86_64::__m256) -> f32 {
+    // SAFETY: AVX2 is required by this function's target features.
+    unsafe { avx2::hsum_avx2(v) }
+}
+
 /// Scalar reference for `dot`.
 pub fn dot_scalar(a: &[f32], b: &[f32]) -> f32 {
     let mut sum = 0.0f32;
@@ -52,7 +65,9 @@ mod avx2 {
     use core::arch::x86_64::*;
 
     #[inline]
-    unsafe fn horizontal_sum(v: __m256) -> f32 {
+    /// Horizontal sum in Go's `tmp[0] + tmp[1] + ...` order.
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn hsum_avx2(v: __m256) -> f32 {
         let mut t = [0.0f32; 8];
         // SAFETY: t is eight f32 wide.
         unsafe { _mm256_storeu_ps(t.as_mut_ptr(), v) };
@@ -90,7 +105,7 @@ mod avx2 {
                 i += 8;
             }
 
-            let mut sum = horizontal_sum(_mm256_add_ps(acc0, acc1));
+            let mut sum = hsum_avx2(_mm256_add_ps(acc0, acc1));
             while i < n {
                 sum += *a.get_unchecked(i) * *b.get_unchecked(i);
                 i += 1;

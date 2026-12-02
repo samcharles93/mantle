@@ -882,6 +882,7 @@ unsafe extern "C" {
         bias: *const f32,
         bias_len: i32,
         k: i32,
+        score_mode: i32,
         route_scale: f32,
         num_experts: i32,
         idx_out: *mut i32,

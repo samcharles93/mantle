@@ -38,7 +38,7 @@ impl Mat { pub fn raw(&self) -> &[u8] { &self.mapping[self.range.clone()] } }
 Cloning a `Mat` clones two pointers; the map is dropped when the last tensor goes.
 No self-referential structs and no lifetimes threaded through the forward pass.
 
-Quantized weights additionally carry a built `QuantCache` (from `mantle-gemm`), so
+Quantized weights additionally carry a built `QuantCache` (from `mantle-kernels::gemm`), so
 `Weight` becomes:
 
 ```rust
@@ -53,7 +53,7 @@ Go fixture before the next:
 1. **Tensor access**: `loadMat`, `loadMatCandidates`, `loadVec`, shape validation,
    f32/bf16/f16 decode. This is mostly on top of `ModelFile`.
 2. **Quant caches and repacks**: `BuildQuantCache`, `Packed4x8` construction, using
-   `mantle-gemm` so the bytes match Go's.
+   `mantle-kernels::gemm` so the bytes match Go's.
 3. **Dense layer**: norms, `Wq/Wk/Wv/Wo`, optional biases, `FfnUp/FfnGate/FfnDown`,
    the fused Q+gate split (`splitFusedQGate`), and the interleaved head-block loader.
 4. **LFM3 hybrid**: shortconv kernels and projections, per-head q/k norms, the

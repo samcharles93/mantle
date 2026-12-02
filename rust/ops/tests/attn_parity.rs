@@ -58,7 +58,11 @@ struct Case {
 }
 
 fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures")
+    // `mantle-attn` was folded into `mantle-ops`, so its fixtures sit beside the
+    // ops ones under their own name rather than sharing `fixtures/meta.json`.
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join("attn")
 }
 
 /// Custom softmax: the default result scaled by half. Mirrors the Go

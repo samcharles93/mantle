@@ -1693,6 +1693,11 @@ pub fn quant_matvec_q4_batch_mma_hilo(
 
 /// Native `NVFP4` matvec: `y[r] = dot(W[r, ..], x[..])`, decoding E2M1 codes,
 /// E4M3 scales (per 16), and `factor` directly in registers.
+///
+/// This is the whole-tensor form: one expert, no offset. A routed block holds a
+/// stacked payload in one buffer per region and launches the same kernel at a
+/// per-expert byte offset instead (`NativeExpertWeights::matvec`), because a
+/// [`DeviceBuffer`] has no view type to hand this signature a slice.
 pub fn nvfp4_matvec_f32(
     cuda: &Cuda,
     codes: &DeviceBuffer,
@@ -1745,6 +1750,9 @@ pub fn nvfp4_matvec_f32(
 
 /// Native `MXFP8` matvec: `y[r] = dot(W[r, ..], x[..])`, decoding E4M3 codes
 /// and E8M0 scales (per 32) directly in registers.
+///
+/// This is the whole-tensor form; see [`nvfp4_matvec_f32`] for why a routed
+/// block launches the kernel at an offset instead.
 pub fn mxfp8_matvec_f32(
     cuda: &Cuda,
     codes: &DeviceBuffer,
@@ -1797,36 +1805,10 @@ pub fn mxfp8_matvec_f32(
 mod tests {
     use super::*;
 
-    const E2M1: [f32; 16] = [
-        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-    ];
-
-    fn e4m3_to_f32(bits: u8) -> f32 {
-        let sign = if bits & 0x80 != 0 { -1.0f32 } else { 1.0f32 };
-        let exp = i32::from((bits >> 3) & 0x0F);
-        let man = u32::from(bits & 0x7);
-        if exp == 0 {
-            return sign * (man as f32) * (1.0 / 512.0);
-        }
-        if exp == 0x0F && man == 0x7 {
-            return f32::NAN;
-        }
-        let p = exp - 7;
-        let scale = if p >= -126 {
-            f32::from_bits(((p + 127) as u32) << 23)
-        } else {
-            f32::from_bits(1u32 << (p + 149))
-        };
-        sign * (1.0 + man as f32 / 8.0) * scale
-    }
-
-    fn e8m0_to_f32(bits: u8) -> f32 {
-        if bits == 0 {
-            f32::from_bits(1 << 22)
-        } else {
-            f32::from_bits(u32::from(bits) << 23)
-        }
-    }
+    // The decoders come from `mcf`, the crate that owns the format: a local copy
+    // would make this test self-consistent instead of checking the kernels against
+    // the reference decoders the CPU path uses.
+    use mcf::{E2M1_VALUES, e4m3_to_f32, e8m0_to_f32};
 
     fn upload_u8(cuda: &Cuda, data: &[u8]) -> DeviceBuffer {
         let buf = cuda.alloc_u8(data.len()).expect("alloc u8");
@@ -1871,8 +1853,8 @@ mod tests {
                 let s = e4m3_to_f32(nv_scales[r * (cols / 16) + b]) * factor;
                 for i in 0..8 {
                     let byte = nv_codes[r * (cols / 2) + b * 8 + i];
-                    let lo = E2M1[usize::from(byte & 0x0F)];
-                    let hi = E2M1[usize::from(byte >> 4)];
+                    let lo = E2M1_VALUES[usize::from(byte & 0x0F)];
+                    let hi = E2M1_VALUES[usize::from(byte >> 4)];
                     want += s * (lo * x[b * 16 + i * 2] + hi * x[b * 16 + i * 2 + 1]);
                 }
             }

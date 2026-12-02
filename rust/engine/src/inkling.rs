@@ -1495,9 +1495,10 @@ impl InklingModel {
         Ok(logits)
     }
 
-    /// Runs one layer over every position of the chunk. The dense projections
-    /// and the attention run once for the whole chunk; the stateful
-    /// convolutions and the routed expert block stay per position.
+    /// Runs one layer over every position of the chunk. The dense projections,
+    /// the attention and the routed expert block run once for the whole chunk;
+    /// the stateful convolutions stay per position, stepped in order, which is
+    /// why the position loop is split around the routed block.
     #[allow(clippy::too_many_arguments)]
     fn prefill_layer(
         &mut self,
