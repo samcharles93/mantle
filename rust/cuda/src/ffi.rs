@@ -354,6 +354,15 @@ unsafe extern "C" {
         cols: i32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn mantleCudaMoeSwigluInterleavedF32(
+        gate_up: *const f32,
+        out: *mut f32,
+        n: i32,
+        mode: i32,
+        gate_cap: f32,
+        up_cap: f32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaQuantMatVecK4F32(
         q_data: *const u8,
         super_scales_f16: *const u16,

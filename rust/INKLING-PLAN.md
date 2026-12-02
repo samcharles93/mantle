@@ -147,12 +147,15 @@ loop and late ones. The ranking, per group, is in QUANT-PLAN section 3b.
 
 | Unit | Content | Gate |
 | --- | --- | --- |
-| C1 | MoE on the device: routed expert GEMMs, top-8 gather, softcapped activations | device logits equal the CPU path within the ADR-010 bound |
+| C1 | MoE on the device: routed expert GEMMs, top-8 gather, softcapped activations | device logits equal the CPU path within the ADR-010 bound. Done 2026-12-02 for the block itself: `NativeExpertWeights` reads each expert at a byte offset into the mapped payload, and `moe::routed_ffn` runs the router matvec, `moe_router`'s deterministic top-k, both native expert matvecs, the interleaved SwiGLU (silu and softcapped) and `moe_accumulate` on the device. Gated by `routed_ffn_matches_the_cpu_moe_block`: 1.9e-8 for silu and 1.8e-8 for softcapped swiglu against the engine's CPU `moe_block`. Open: the device loader still rejects MoE layers (only the block primitive exists, so nothing reaches it yet), and the top-k indices round-trip to the host once per block |
 | C2 | Inkling on the device with full residency | 16/16 greedy against the CPU path; TPS recorded against llama.cpp's 49 |
 | C3 | Per-visit KV and conv state on the device, 96k context | memory report matches the research 4A.4 table (32 KiB/token at 3 passes) |
 
-C1 is required for any GPU route; it is blocked today by the device loader
-rejecting MoE layers.
+C1 is required for any GPU route. The routed block now runs on the device; what
+still blocks a GPU route is the device loader rejecting MoE layers, which cannot
+lift until C2's remaining block features (relative bias, attention sink, L2
+clips, the depthwise convolutions and the block residual) stop being rejected
+too.
 
 ## Where the Go GSQ/RCO work stopped
 

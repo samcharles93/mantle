@@ -166,3 +166,60 @@ extern "C" int mantleCudaMxfp8MatVecF32(
   mxfp8_matvec_f32_kernel<<<grid, block, 0, stream>>>(codes, scales, x, y, rows, cols);
   return static_cast<int>(cudaGetLastError());
 }
+
+// Gated activation over an interleaved gate/up pair, matching the CPU block's
+// layout: gate_up[2i] is the gate row and gate_up[2i+1] the up row.
+//
+//   mode 0 (silu)             : sigmoid(g) * g * u
+//   mode 1 (softcapped swiglu) : a(g) * sigmoid(g) * b(u), a(x)=gc*tanh(x/gc),
+//                                b(x)=uc*tanh(x/uc)
+// The exact forms on purpose: the CPU's `softcapped_swiglu` uses `tanh` and
+// `exp`, not the fast approximations.
+__device__ __forceinline__ float ne_softcap(float x, float cap) {
+  return cap * tanhf(x / cap);
+}
+
+__global__ void moe_swiglu_interleaved_f32_kernel(
+    const float *__restrict__ gate_up,
+    float *__restrict__ out,
+    int n,
+    int mode,
+    float gate_cap,
+    float up_cap) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) {
+    return;
+  }
+  float g = gate_up[2 * i];
+  float u = gate_up[2 * i + 1];
+  float sig = 1.0f / (1.0f + expf(-g));
+  if (mode == 0) {
+    out[i] = sig * g * u;
+    return;
+  }
+  out[i] = ne_softcap(g, gate_cap) * sig * ne_softcap(u, up_cap);
+}
+
+extern "C" int mantleCudaMoeSwigluInterleavedF32(
+    const float *gate_up,
+    float *out,
+    int n,
+    int mode,
+    float gate_cap,
+    float up_cap,
+    cudaStream_t stream) {
+  if (n <= 0) {
+    return 0;
+  }
+  if (mode != 0 && mode != 1) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  if (mode == 1 && (!(gate_cap > 0.0f) || !(up_cap > 0.0f))) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  int block = 256;
+  int grid = (n + block - 1) / block;
+  moe_swiglu_interleaved_f32_kernel<<<grid, block, 0, stream>>>(
+      gate_up, out, n, mode, gate_cap, up_cap);
+  return static_cast<int>(cudaGetLastError());
+}

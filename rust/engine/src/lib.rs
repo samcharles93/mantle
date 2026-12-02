@@ -4,6 +4,10 @@
 //! Falcon-H1 execute on. The graph executor is a separate fast path for
 //! llama and qwen3; this crate is the general one.
 
+/// Re-exported so a routed block's configuration can be named without
+/// depending on `mantle-ops` directly.
+pub use mantle_ops::RouterScore;
+
 pub mod audio;
 pub mod dspark;
 pub mod forward;

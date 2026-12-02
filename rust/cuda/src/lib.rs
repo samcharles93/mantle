@@ -19,6 +19,7 @@ mod elementwise;
 mod ffi;
 mod graph;
 mod matvec;
+mod moe;
 mod recurrent;
 mod vision;
 
@@ -27,6 +28,7 @@ pub use blas::*;
 pub use device::*;
 pub use elementwise::*;
 pub use matvec::*;
+pub use moe::*;
 pub use recurrent::*;
 pub use vision::*;
 

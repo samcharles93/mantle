@@ -3143,7 +3143,7 @@ fn l2_norm_in_place(x: &mut [f32]) {
 }
 
 /// Caller-owned buffers for one routed block.
-pub(crate) struct MoeScratch<'a> {
+pub struct MoeScratch<'a> {
     pub logits: &'a mut [f32],
     pub indices: &'a mut [usize],
     pub weights: &'a mut [f32],
@@ -3182,7 +3182,7 @@ pub(crate) fn moe_scratch_widths(block: &MoELayer) -> (usize, usize) {
 /// The caller owns the buffers: `logits` is `[experts]`, `indices` and
 /// `weights` are `[top_k]`, and `out` is `[hidden]`. The router matvec stays
 /// in the engine; [`select_routed_experts`] owns the selection.
-pub(crate) fn moe_block(
+pub fn moe_block(
     block: &MoELayer,
     hidden: usize,
     x: &[f32],
