@@ -19,7 +19,7 @@ use mantle_ops::{
 };
 
 use crate::forward::{
-    MoeScratch, embed_row, matvec, moe_block, moe_scratch_widths, quant_blocks_of,
+    MoeScratch, embed_row, matvec, moe_block, moe_block_seq, moe_scratch_widths, quant_blocks_of,
 };
 use crate::generate;
 use crate::kv::{AttnCache, KvDtype};
@@ -1985,12 +1985,18 @@ impl InklingModel {
         .map_err(|err| err.to_string())
         .map_err(|err| err.to_string())?;
 
-        // 5. Post-attention convolution, residual, block stack and the routed
-        // block, one position at a time.
+        // 5. Post-attention convolution, the residual and block stack, the
+        // block residual and the FFN input, one position at a time. The post-FFN
+        // convolution carries state across positions, so it cannot join this
+        // stage; the routed block between them is run once for the whole chunk
+        // so each active expert's weights are decoded once per group rather
+        // than once per token.
         let block = layer
             .moe
             .as_ref()
             .ok_or_else(|| format!("layer {index}: no routed block"))?;
+        let mut mlp_seq = vec![0.0f32; n * hidden];
+        let mut residual_seq = vec![0.0f32; n * hidden];
         for position in 0..n {
             let range = position * hidden..(position + 1) * hidden;
             ss.attn_hidden[..hidden].copy_from_slice(&attn_hidden[range.clone()]);
@@ -2074,44 +2080,21 @@ impl InklingModel {
                 &layer.ffn_norm.values,
                 eps,
             );
-            let (intermediate, gate_up_len) = moe_scratch_widths(block);
-            let experts = block.experts.len();
-            let top_k = block.top_k;
-            if ss.moe_logits.len() < experts
-                || ss.moe_indices.len() < top_k
-                || ss.moe_weights.len() < top_k
-                || ss.moe_act.len() < intermediate
-                || ss.moe_up.len() < intermediate
-                || ss.moe_gate.len() < intermediate
-                || ss.moe_gate_up.len() < gate_up_len
-            {
-                return Err(format!("layer {index}: MoE scratch is undersized"));
-            }
-            let mut moe_scratch = MoeScratch {
-                logits: &mut ss.moe_logits[..experts],
-                indices: &mut ss.moe_indices[..top_k],
-                weights: &mut ss.moe_weights[..top_k],
-                out: &mut ss.moe_out[..hidden],
-                gate_up: &mut ss.moe_gate_up[..gate_up_len.max(1)],
-                act: &mut ss.moe_act[..intermediate],
-                expert_out: &mut ss.moe_expert_out[..hidden],
-                up: &mut ss.moe_up[..intermediate],
-                gate: &mut ss.moe_gate[..intermediate],
-            };
-            moe_block(
-                block,
-                hidden,
-                &ss.mlp_normed[..hidden],
-                &mut ss.quant_q16,
-                &mut ss.quant_scales,
-                &mut moe_scratch,
-            )
-            .map_err(|err| err.to_string())?;
+            mlp_seq[range.clone()].copy_from_slice(&ss.mlp_normed[..hidden]);
+            residual_seq[range].copy_from_slice(&residual[..hidden]);
+        }
+
+        // 6. The routed block for the whole chunk, then each position's
+        // post-FFN convolution and residual in order.
+        let mut moe_seq = vec![0.0f32; n * hidden];
+        moe_block_seq(block, hidden, &mlp_seq, &mut moe_seq).map_err(|err| err.to_string())?;
+        for position in 0..n {
+            let range = position * hidden..(position + 1) * hidden;
             depthwise_step_into(
                 &mut ss.conv_out[..hidden],
-                &ss.moe_out[..hidden],
+                &moe_seq[range.clone()],
                 DepthwiseStepInputs {
-                    dynamic_input: &ss.moe_out[..hidden],
+                    dynamic_input: &moe_seq[range.clone()],
                     conv: &layer.post_ffn_conv,
                     state: &mut state.conv[3],
                     dynamic_row: &mut ss.dynamic_row,
@@ -2121,7 +2104,7 @@ impl InklingModel {
             )?;
             add_into(
                 &mut x_seq[range.start..range.start + hidden],
-                &residual[..hidden],
+                &residual_seq[range],
                 &ss.conv_out[..hidden],
             );
         }

@@ -3349,6 +3349,392 @@ pub(crate) fn moe_block(
     Ok(())
 }
 
+/// `row · x` in `f32`, AVX2/FMA when the host has it. Grouped prefill calls
+/// this once per (row, token), so a scalar loop here dominates the chunk.
+fn dot_f32(row: &[f32], x: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let features = cpu::features();
+        if features.avx2 && features.fma {
+            // SAFETY: runtime check confirmed AVX2 and FMA support.
+            return unsafe { dot_f32_avx2(row, x) };
+        }
+    }
+    dot_f32_scalar(row, x)
+}
+
+/// Portable `row · x` with eight partial sums.
+fn dot_f32_scalar(row: &[f32], x: &[f32]) -> f32 {
+    let n = row.len().min(x.len());
+    let (row, x) = (&row[..n], &x[..n]);
+    let (row_chunks, row_tail) = row.as_chunks::<8>();
+    let (x_chunks, _) = x.as_chunks::<8>();
+    let mut acc = [0.0f32; 8];
+    for (weights, values) in row_chunks.iter().zip(x_chunks) {
+        for lane in 0..8 {
+            acc[lane] = weights[lane].mul_add(values[lane], acc[lane]);
+        }
+    }
+    let mut total: f32 = acc.iter().sum();
+    let consumed = x_chunks.len() * 8;
+    for (weight, value) in row_tail.iter().zip(&x[consumed..]) {
+        total += weight * value;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_avx2(row: &[f32], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = row.len().min(x.len());
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        // SAFETY: both reads stay inside `row` and `x`, which are `n` long.
+        unsafe {
+            let w0 = _mm256_loadu_ps(row.as_ptr().add(i));
+            let w1 = _mm256_loadu_ps(row.as_ptr().add(i + 8));
+            let x0 = _mm256_loadu_ps(x.as_ptr().add(i));
+            let x1 = _mm256_loadu_ps(x.as_ptr().add(i + 8));
+            acc0 = _mm256_fmadd_ps(w0, x0, acc0);
+            acc1 = _mm256_fmadd_ps(w1, x1, acc1);
+        }
+        i += 16;
+    }
+    while i + 8 <= n {
+        // SAFETY: both reads stay inside `row` and `x`.
+        unsafe {
+            acc0 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(row.as_ptr().add(i)),
+                _mm256_loadu_ps(x.as_ptr().add(i)),
+                acc0,
+            );
+        }
+        i += 8;
+    }
+    // SAFETY: `hsum_avx2` needs AVX2+FMA, active on this function.
+    let mut total = unsafe { hsum_avx2(_mm256_add_ps(acc0, acc1)) };
+    while i < n {
+        total += row[i] * x[i];
+        i += 1;
+    }
+    total
+}
+
+/// `(packed cols, scale cols)` of one row of a native expert payload.
+fn native_row_shape(format: ExpertFormat, cols: usize) -> (usize, usize) {
+    let packed = match format {
+        ExpertFormat::NvFp4 => cols / 2,
+        ExpertFormat::MxFp8 => cols,
+    };
+    (packed, cols / format.block())
+}
+
+/// Decodes one row of a native expert payload to `f32`, exactly: no block is
+/// rounded on the way in.
+///
+/// `codes` and `scales` must be that row's slices from
+/// [`NativeExpertMat::expert_slices`], so the block walk is whole.
+fn decode_native_expert_row(
+    format: ExpertFormat,
+    codes: &[u8],
+    scales: &[u8],
+    factor: f32,
+    out: &mut [f32],
+) {
+    match format {
+        ExpertFormat::NvFp4 => {
+            for (block, &scale_byte) in scales.iter().enumerate() {
+                let scale = e4m3_to_f32(scale_byte) * factor;
+                let bytes = &codes[block * 8..block * 8 + 8];
+                let values = &mut out[block * 16..block * 16 + 16];
+                for (pair, &byte) in bytes.iter().enumerate() {
+                    values[pair * 2] = E2M1_VALUES[usize::from(byte & 0x0F)] * scale;
+                    values[pair * 2 + 1] = E2M1_VALUES[usize::from(byte >> 4)] * scale;
+                }
+            }
+        }
+        ExpertFormat::MxFp8 => {
+            for (block, &scale_byte) in scales.iter().enumerate() {
+                let scale = e8m0_to_f32(scale_byte);
+                let bytes = &codes[block * 32..block * 32 + 32];
+                for (value, &byte) in out[block * 32..block * 32 + 32].iter_mut().zip(bytes) {
+                    *value = e4m3_to_f32(byte) * scale;
+                }
+            }
+        }
+    }
+}
+
+/// The quantised-activation scratch the block's dense weights need, as
+/// `(q16 length, scale count)`.
+fn moe_quant_scratch(block: &MoELayer) -> Result<(usize, usize), ForwardError> {
+    let mut blocks = quant_blocks_of(&block.router)?;
+    if let Some(shared) = &block.shared {
+        for weight in [&shared.up, &shared.gate, &shared.down] {
+            blocks = blocks.max(quant_blocks_of(weight)?);
+        }
+    }
+    Ok((blocks * 32, blocks))
+}
+
+/// Runs a routed block over `seq` rows of `xs`, which is `seq * hidden`
+/// row-major.
+///
+/// Router and selection stay per token, but the routed experts are then
+/// visited once per distinct expert for the whole chunk: a native `NVFP4` or
+/// `MXFP8` payload is decoded once per group instead of once per token, which
+/// is where a prefill chunk reads each active expert's weights once rather
+/// than `top_k` times per position. Dense or quantised stacked experts fall
+/// back to [`moe_block`] per token, because their weights carry no decode to
+/// amortise.
+///
+/// Numerics: a row's dot is a different summation order from
+/// [`native_expert_matvec`], so a chunk's result is equivalent rather than
+/// bit-identical to the per-token path.
+pub(crate) fn moe_block_seq(
+    block: &MoELayer,
+    hidden: usize,
+    xs: &[f32],
+    out: &mut [f32],
+) -> Result<(), ForwardError> {
+    if hidden == 0 || xs.is_empty() || !xs.len().is_multiple_of(hidden) || out.len() != xs.len() {
+        return Err(shape_error(
+            "moe block sequence",
+            "input and output must be whole hidden rows",
+        ));
+    }
+    let seq = xs.len() / hidden;
+    let experts = block.experts.len();
+    let top_k = block.top_k;
+    let limit = top_k.min(experts);
+    let (quant_q16_len, quant_scales_len) = moe_quant_scratch(block)?;
+    let mut quant_q16 = vec![0i16; quant_q16_len];
+    let mut quant_scales = vec![0.0f32; quant_scales_len];
+
+    let native = match &block.experts {
+        MoEExperts::Interleaved(stacked) => match (&stacked.gate_up, &stacked.down) {
+            (StackedMat::Native(gate_up), StackedMat::Native(down)) => {
+                Some((stacked.as_ref(), gate_up, down))
+            }
+            _ => None,
+        },
+        MoEExperts::Separate(_) => None,
+    };
+
+    let Some((stacked, gate_up, down)) = native else {
+        let (intermediate, gate_up_len) = moe_scratch_widths(block);
+        let mut logits = vec![0.0f32; experts];
+        let mut indices = vec![0usize; limit.max(1)];
+        let mut weights = vec![0.0f32; limit.max(1)];
+        let mut expert_out = vec![0.0f32; hidden];
+        let mut gate_up_buf = vec![0.0f32; gate_up_len.max(1)];
+        let mut act = vec![0.0f32; intermediate.max(1)];
+        let mut up = vec![0.0f32; intermediate.max(1)];
+        let mut gate = vec![0.0f32; intermediate.max(1)];
+        let mut row_out = vec![0.0f32; hidden];
+        let mut scratch = MoeScratch {
+            logits: &mut logits,
+            indices: &mut indices,
+            weights: &mut weights,
+            out: &mut row_out,
+            gate_up: &mut gate_up_buf,
+            act: &mut act,
+            expert_out: &mut expert_out,
+            up: &mut up,
+            gate: &mut gate,
+        };
+        for position in 0..seq {
+            let range = position * hidden..(position + 1) * hidden;
+            moe_block(
+                block,
+                hidden,
+                &xs[range.clone()],
+                &mut quant_q16,
+                &mut quant_scales,
+                &mut scratch,
+            )?;
+            out[range].copy_from_slice(&scratch.out[..hidden]);
+        }
+        return Ok(());
+    };
+
+    let width = stacked.intermediate;
+    let gate_up_rows = 2 * width;
+    if gate_up.layout.rows != gate_up_rows || gate_up.layout.cols != hidden {
+        return Err(shape_error(
+            "moe gate/up",
+            format!(
+                "expected [{gate_up_rows}, {hidden}], got [{}, {}]",
+                gate_up.layout.rows, gate_up.layout.cols
+            ),
+        ));
+    }
+    if down.layout.rows != hidden || down.layout.cols != width {
+        return Err(shape_error(
+            "moe down",
+            format!(
+                "expected [{hidden}, {width}], got [{}, {}]",
+                down.layout.rows, down.layout.cols
+            ),
+        ));
+    }
+
+    // A shared expert is one expert, so it keeps the per-token path.
+    if let Some(shared) = &block.shared {
+        let shared_width = shared.intermediate;
+        let mut up = vec![0.0f32; shared_width];
+        let mut gate = vec![0.0f32; shared_width];
+        let mut act = vec![0.0f32; shared_width];
+        let mut projected = vec![0.0f32; hidden];
+        for position in 0..seq {
+            let range = position * hidden..(position + 1) * hidden;
+            ffn_project(
+                &mut projected,
+                &shared.up,
+                &shared.gate,
+                &shared.down,
+                &xs[range.clone()],
+                &mut up,
+                &mut gate,
+                &mut act,
+                block.activation,
+                &mut quant_q16,
+                &mut quant_scales,
+            )?;
+            out[range].copy_from_slice(&projected);
+        }
+    } else {
+        out.fill(0.0);
+    }
+
+    let mut logits = vec![0.0f32; experts];
+    let mut indices = vec![0usize; limit.max(1)];
+    let mut weights = vec![0.0f32; limit.max(1)];
+    let mut selections: Vec<(usize, usize, f32)> = Vec::with_capacity(seq * limit);
+    for position in 0..seq {
+        let range = position * hidden..(position + 1) * hidden;
+        matvec(
+            &mut logits,
+            &block.router,
+            &xs[range],
+            &mut quant_q16,
+            &mut quant_scales,
+        )?;
+        select_routed_experts(
+            &logits,
+            &block.expert_bias.values,
+            top_k,
+            block.route_scale,
+            block.router_score,
+            &mut indices[..limit],
+            &mut weights[..limit],
+        )
+        .map_err(|message| shape_error("moe router", &message))?;
+        for slot in 0..limit {
+            let (expert, weight) = (indices[slot], weights[slot]);
+            if weight != 0.0 && expert < experts {
+                selections.push((expert, position, weight));
+            }
+        }
+    }
+    // Visiting order, so the output does not depend on the router's tie order.
+    selections.sort_unstable_by_key(|&(expert, position, _)| (expert, position));
+
+    // Sized once for the widest group so a chunk does not churn buffers per
+    // expert.
+    let mut gate_up_out = vec![0.0f32; gate_up_rows * seq];
+    let mut act_out = vec![0.0f32; width * seq];
+    let mut down_out = vec![0.0f32; hidden * seq];
+    let gate_up_shape = native_row_shape(gate_up.layout.format, gate_up.layout.cols);
+    let down_shape = native_row_shape(down.layout.format, down.layout.cols);
+
+    let mut start = 0usize;
+    while start < selections.len() {
+        let expert = selections[start].0;
+        let mut end = start + 1;
+        while end < selections.len() && selections[end].0 == expert {
+            end += 1;
+        }
+        let group = &selections[start..end];
+        let rows = group.len();
+        let (gu_codes, gu_scales, gu_factor) = gate_up.expert_slices(expert).ok_or_else(|| {
+            shape_error(
+                "moe gate/up",
+                format!("expert {expert} out of range ({})", gate_up.layout.experts),
+            )
+        })?;
+        let (dn_codes, dn_scales, dn_factor) = down.expert_slices(expert).ok_or_else(|| {
+            shape_error(
+                "moe down",
+                format!("expert {expert} out of range ({})", down.layout.experts),
+            )
+        })?;
+
+        // One decode per (row, expert) serves every token in the group.
+        gate_up_out[..gate_up_rows * rows]
+            .par_chunks_mut(rows)
+            .enumerate()
+            .for_each_init(
+                || vec![0.0f32; gate_up.layout.cols],
+                |decoded, (row, dst)| {
+                    let codes = &gu_codes[row * gate_up_shape.0..(row + 1) * gate_up_shape.0];
+                    let scales = &gu_scales[row * gate_up_shape.1..(row + 1) * gate_up_shape.1];
+                    decode_native_expert_row(
+                        gate_up.layout.format,
+                        codes,
+                        scales,
+                        gu_factor,
+                        decoded,
+                    );
+                    for (slot, &(_, position, _)) in group.iter().enumerate() {
+                        let x = &xs[position * hidden..position * hidden + gate_up.layout.cols];
+                        dst[slot] = dot_f32(decoded, x);
+                    }
+                },
+            );
+
+        act_out[..width * rows]
+            .par_chunks_mut(width)
+            .enumerate()
+            .for_each(|(slot, dst)| {
+                for (unit, value) in dst.iter_mut().enumerate() {
+                    *value = activated(
+                        gate_up_out[2 * unit * rows + slot],
+                        gate_up_out[(2 * unit + 1) * rows + slot],
+                        block.activation,
+                    );
+                }
+            });
+
+        down_out[..hidden * rows]
+            .par_chunks_mut(rows)
+            .enumerate()
+            .for_each_init(
+                || vec![0.0f32; down.layout.cols],
+                |decoded, (row, dst)| {
+                    let codes = &dn_codes[row * down_shape.0..(row + 1) * down_shape.0];
+                    let scales = &dn_scales[row * down_shape.1..(row + 1) * down_shape.1];
+                    decode_native_expert_row(down.layout.format, codes, scales, dn_factor, decoded);
+                    for (slot, value) in dst.iter_mut().enumerate() {
+                        *value = dot_f32(decoded, &act_out[slot * width..(slot + 1) * width]);
+                    }
+                },
+            );
+
+        for (slot, &(_, position, weight)) in group.iter().enumerate() {
+            let base = position * hidden;
+            for (offset, value) in out[base..base + hidden].iter_mut().enumerate() {
+                *value += weight * down_out[offset * rows + slot];
+            }
+        }
+        start = end;
+    }
+    Ok(())
+}
+
 /// Go's `MoE` (`moe.go:30`): the shared expert, when present, plus the top-k
 /// routed experts.
 fn moe(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), ForwardError> {
@@ -5490,6 +5876,188 @@ mod tests {
         for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
             assert!((g - w).abs() <= 1e-5, "dim {i}: got {g}, want {w}");
         }
+    }
+
+    /// Times a routed block over a prefill chunk both ways: one token at a
+    /// time, and grouped by expert. Run with
+    /// `cargo test --release -p mantle-engine --lib bench_moe_block_seq -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing benchmark"]
+    fn bench_moe_block_seq() {
+        let experts = 32usize;
+        let top_k = 8usize;
+        let hidden = 512usize;
+        let moe = 512usize;
+        let seq = 64usize;
+
+        let gu_codes = vec![0x31u8; experts * 2 * moe * hidden / 2];
+        let gu_scales = vec![0x38u8; experts * 2 * moe * hidden / 16];
+        let gu_factors = vec![0.5f32; experts];
+        let gu_payload = mcf::encode_native_experts(
+            ExpertFormat::NvFp4,
+            &[experts as u64, (2 * moe) as u64, hidden as u64],
+            &gu_codes,
+            &gu_scales,
+            Some(&gu_factors),
+        )
+        .expect("encode gate_up");
+        let dn_codes = vec![0x38u8; experts * hidden * moe];
+        let dn_scales = vec![127u8; experts * hidden * moe / 32];
+        let dn_payload = mcf::encode_native_experts(
+            ExpertFormat::MxFp8,
+            &[experts as u64, hidden as u64, moe as u64],
+            &dn_codes,
+            &dn_scales,
+            None,
+        )
+        .expect("encode down");
+        let block = MoELayer {
+            router: Weight::Dense {
+                name: "router".to_string(),
+                mat: Mat::from_owned(experts, hidden, DType::F32, synthetic_f32(experts, hidden))
+                    .expect("router"),
+            },
+            expert_bias: LoadedVec {
+                name: "bias".to_string(),
+                dtype: DType::F32,
+                values: vec![0.0f32; experts],
+            },
+            shared: None,
+            experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
+                gate_up: StackedMat::Native(
+                    NativeExpertMat::from_owned(
+                        DType::NVFP4,
+                        [experts, 2 * moe, hidden],
+                        gu_payload,
+                    )
+                    .expect("native gate_up"),
+                ),
+                down: StackedMat::Native(
+                    NativeExpertMat::from_owned(DType::MXFP8, [experts, hidden, moe], dn_payload)
+                        .expect("native down"),
+                ),
+                experts,
+                intermediate: moe,
+            })),
+            activation: MoEActivation::Silu,
+            router_score: mantle_ops::routing::RouterScore::FastSigmoid,
+            top_k,
+            route_scale: 1.0,
+        };
+
+        let mut x_seq = vec![0.0f32; seq * hidden];
+        for (index, value) in x_seq.iter_mut().enumerate() {
+            *value = ((index % 29) as f32 * 0.05 - 0.7).sin();
+        }
+        let mut grouped = vec![0.0f32; seq * hidden];
+
+        let mut best_token = f64::MAX;
+        let mut best_grouped = f64::MAX;
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            run_moe_seq(&block, &x_seq, seq, experts, top_k, hidden);
+            best_token = best_token.min(start.elapsed().as_secs_f64() * 1e3);
+
+            let start = std::time::Instant::now();
+            moe_block_seq(&block, hidden, &x_seq, &mut grouped).expect("grouped block");
+            best_grouped = best_grouped.min(start.elapsed().as_secs_f64() * 1e3);
+        }
+        println!(
+            "{seq} tokens, {top_k}/{experts} experts, hidden {hidden}, moe {moe}: \
+             per token {best_token:.2} ms, grouped {best_grouped:.2} ms, \
+             {:.2}x",
+            best_token / best_grouped
+        );
+    }
+
+    /// Grouped prefill against the per-token block on native experts: the same
+    /// selection, and each row's dot only reassociated.
+    #[test]
+    fn moe_block_seq_matches_the_token_path_for_native_experts() {
+        let experts = 4usize;
+        let top_k = 2usize;
+        let hidden = 32usize;
+        let moe = 32usize;
+        let seq = 6usize;
+
+        let gu_codes: Vec<u8> = (0..experts * 2 * moe * hidden / 2)
+            .map(|i| (((i * 3 + 1) & 0x0F) << 4) as u8 | ((i * 5 + 2) & 0x0F) as u8)
+            .collect();
+        let gu_scales = vec![0x38u8; experts * 2 * moe * hidden / 16];
+        let gu_factors: Vec<f32> = (0..experts).map(|e| 1.0 - 0.1 * e as f32).collect();
+        let gu_payload = mcf::encode_native_experts(
+            ExpertFormat::NvFp4,
+            &[experts as u64, (2 * moe) as u64, hidden as u64],
+            &gu_codes,
+            &gu_scales,
+            Some(&gu_factors),
+        )
+        .expect("encode gate_up");
+        let gu_native =
+            NativeExpertMat::from_owned(DType::NVFP4, [experts, 2 * moe, hidden], gu_payload)
+                .expect("native gate_up");
+
+        let dn_codes: Vec<u8> = (0..experts * hidden * moe / 2)
+            .map(|i| (((i * 7 + 3) & 0x0F) << 4) as u8 | ((i * 11 + 1) & 0x0F) as u8)
+            .collect();
+        let dn_scales = vec![0x30u8; experts * hidden * moe / 16];
+        let dn_factors: Vec<f32> = (0..experts).map(|e| 0.75 + 0.05 * e as f32).collect();
+        let dn_payload = mcf::encode_native_experts(
+            ExpertFormat::NvFp4,
+            &[experts as u64, hidden as u64, moe as u64],
+            &dn_codes,
+            &dn_scales,
+            Some(&dn_factors),
+        )
+        .expect("encode down");
+        let dn_native =
+            NativeExpertMat::from_owned(DType::NVFP4, [experts, hidden, moe], dn_payload)
+                .expect("native down");
+
+        let block = MoELayer {
+            router: Weight::Dense {
+                name: "router".to_string(),
+                mat: Mat::from_owned(experts, hidden, DType::F32, synthetic_f32(experts, hidden))
+                    .expect("router"),
+            },
+            expert_bias: LoadedVec {
+                name: "bias".to_string(),
+                dtype: DType::F32,
+                values: vec![0.0f32; experts],
+            },
+            shared: None,
+            experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
+                gate_up: StackedMat::Native(gu_native),
+                down: StackedMat::Native(dn_native),
+                experts,
+                intermediate: moe,
+            })),
+            activation: MoEActivation::Silu,
+            router_score: mantle_ops::routing::RouterScore::FastSigmoid,
+            top_k,
+            route_scale: 1.0,
+        };
+        // Positions 3 and 5 repeat earlier rows, so at least one expert is
+        // visited for a group of three or more tokens.
+        let mut x_seq = vec![0.0f32; seq * hidden];
+        for position in 0..seq {
+            let seed = position % 3;
+            for col in 0..hidden {
+                x_seq[position * hidden + col] =
+                    (((seed * 7 + col * 5) % 23) as f32 * 0.037 - 0.4).sin();
+            }
+        }
+
+        let (want, ..) = run_moe_seq(&block, &x_seq, seq, experts, top_k, hidden);
+        let mut got = vec![0.0f32; seq * hidden];
+        moe_block_seq(&block, hidden, &x_seq, &mut got).expect("grouped block");
+
+        let mut worst = 0.0f32;
+        for (a, b) in got.iter().zip(&want) {
+            worst = worst.max((a - b).abs());
+        }
+        println!("grouped vs token path: {worst:e}");
+        assert!(worst < 1e-6, "grouped block diverges by {worst:e}");
     }
 
     /// `cargo test --release -p mantle-engine --lib bench_native_expert_matvec -- --ignored --nocapture`
