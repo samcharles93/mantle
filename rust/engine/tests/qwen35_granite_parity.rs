@@ -566,10 +566,10 @@ fn moe_tensors(layer: &Layer) -> Option<Vec<TensorRef>> {
                     // `Mat` carries no name; the assertion compares field,
                     // shape and dtype, so the label stands in for it.
                     name: field(name),
-                    dtype: format!("{}", matrix.dtype),
-                    rows: matrix.rows,
-                    cols: matrix.cols,
-                    stride: matrix.stride,
+                    dtype: format!("{}", matrix.dtype()),
+                    rows: matrix.rows(),
+                    cols: matrix.cols(),
+                    stride: matrix.stride(),
                 });
             }
         }

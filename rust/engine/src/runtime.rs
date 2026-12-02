@@ -12,11 +12,12 @@
 use crate::audio::AudioTower;
 use crate::kv::{AttnCache, KvDtype};
 use crate::loader::LoadError;
-use crate::model::Mat;
+use crate::model::{Mat, NativeExpertMat};
 use crate::vision::VisionTower;
 use mantle_gemm::quant::{BuiltPacked4x8, BuiltQuantCache};
 use mantle_model::RopeTables;
 use mantle_model::rope::RopeScaling;
+use mcf::DType;
 
 /// One matrix the loader attached, with the tensor name it resolved to.
 ///
@@ -192,6 +193,10 @@ impl DepthwiseConv {
             Self::Dynamic(dynamic) => dynamic.kernel,
         }
     }
+
+    pub fn state_len(&self) -> usize {
+        mantle_ops::conv::short_conv_state_len(self.kernel(), self.channels())
+    }
 }
 
 /// The recurrent short-conv block of one LFM2/LFM3 layer.
@@ -271,14 +276,52 @@ pub struct MoEExpert {
     pub down: Weight,
 }
 
+/// One stacked rank-3 expert weight (`[experts, rows, cols]`), either a
+/// flattened dense [`Mat`] or a zero-copy native [`NativeExpertMat`]
+/// (`NVFP4` / `MXFP8`) decoded per block in `f32` during the matvec.
+#[derive(Clone, Debug)]
+pub enum StackedMat {
+    Dense(Mat),
+    Native(NativeExpertMat),
+}
+
+impl StackedMat {
+    pub fn dtype(&self) -> DType {
+        match self {
+            Self::Dense(mat) => mat.dtype,
+            Self::Native(native) => native.dtype,
+        }
+    }
+
+    pub fn rows(&self) -> usize {
+        match self {
+            Self::Dense(mat) => mat.rows,
+            Self::Native(native) => native.layout.experts * native.layout.rows,
+        }
+    }
+
+    pub fn cols(&self) -> usize {
+        match self {
+            Self::Dense(mat) => mat.cols,
+            Self::Native(native) => native.layout.cols,
+        }
+    }
+
+    pub fn stride(&self) -> usize {
+        match self {
+            Self::Dense(mat) => mat.stride,
+            Self::Native(native) => native.layout.cols,
+        }
+    }
+}
+
 /// Stacked expert tensors: `gate_up` is `[experts, 2*intermediate, hidden]`
 /// with even rows gate and odd rows up; `down` is `[experts, hidden,
-/// intermediate]`. The mats are flattened views over the rank-3 payloads;
-/// the loader admits only dense stacked experts.
+/// intermediate]`.
 #[derive(Clone)]
 pub struct StackedExperts {
-    pub gate_up: Mat,
-    pub down: Mat,
+    pub gate_up: StackedMat,
+    pub down: StackedMat,
     pub experts: usize,
     pub intermediate: usize,
 }

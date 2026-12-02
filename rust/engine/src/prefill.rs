@@ -1141,6 +1141,41 @@ fn use_small_batch_bf16(weight: &Weight, n: usize) -> bool {
         && !weight.raw().is_empty()
 }
 
+/// Below this many multiply-adds a batched projection is slower than one
+/// matvec per row.
+const PREFILL_GEMM_MIN_WORK: usize = 1 << 18;
+
+/// Projects `n` rows through `weight`, choosing batched GEMM or per-row matvec
+/// based on total work.
+pub(crate) fn project_batch(
+    dst: &mut [f32],
+    weight: &Weight,
+    src: &[f32],
+    n: usize,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    let work = n
+        .saturating_mul(weight.rows())
+        .saturating_mul(weight.cols());
+    if n >= 2 && work >= PREFILL_GEMM_MIN_WORK {
+        project_rows(dst, weight, src, n, quant_q16, quant_scales)
+    } else {
+        let rows = weight.rows();
+        let cols = weight.cols();
+        for row in 0..n {
+            matvec(
+                &mut dst[row * rows..(row + 1) * rows],
+                weight,
+                &src[row * cols..(row + 1) * cols],
+                quant_q16,
+                quant_scales,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// `projectRowsWithQuant`: small-batch BF16, batched quantized, tiled GEMM, or
 /// one matvec per row, in Go's order.
 pub(crate) fn project_rows(

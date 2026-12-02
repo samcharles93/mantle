@@ -56,6 +56,43 @@ pub fn add_scaled(dst: &mut [f32], src: &[f32], scale: f32) {
     }
 }
 
+/// Computes `dst[i] = (1 - tanh(forget[i])) * hidden[i] + tanh(gain[i]) * message[i]`.
+pub fn tanh_gated_blend(
+    dst: &mut [f32],
+    hidden: &[f32],
+    message: &[f32],
+    forget: &[f32],
+    gain: &[f32],
+) {
+    let n = dst.len();
+    assert!(hidden.len() >= n, "hidden shorter than dst");
+    assert!(message.len() >= n, "message shorter than dst");
+    assert!(forget.len() >= n, "forget shorter than dst");
+    assert!(gain.len() >= n, "gain shorter than dst");
+    for i in 0..n {
+        dst[i] = (1.0 - forget[i].tanh()) * hidden[i] + gain[i].tanh() * message[i];
+    }
+}
+
+/// Computes `dst[i] = a[i] + b[i]` over `dst.len()`.
+pub fn add_into(dst: &mut [f32], a: &[f32], b: &[f32]) {
+    let n = dst.len();
+    assert!(a.len() >= n, "a shorter than dst");
+    assert!(b.len() >= n, "b shorter than dst");
+    for i in 0..n {
+        dst[i] = a[i] + b[i];
+    }
+}
+
+/// Scales `dst[i] *= exact_sigmoid(gate[i])` over `dst.len()`.
+pub fn mul_exact_sigmoid(dst: &mut [f32], gate: &[f32]) {
+    let n = dst.len();
+    assert!(gate.len() >= n, "gate shorter than dst");
+    for (value, &g) in dst.iter_mut().zip(gate.iter()) {
+        *value *= crate::activations::exact_sigmoid(g);
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use core::arch::x86_64::*;

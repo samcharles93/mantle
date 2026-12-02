@@ -68,6 +68,13 @@ pub fn softcap(x: f32, cap: f32) -> f32 {
     cap * (x / cap).tanh()
 }
 
+/// Applies [`softcap`] in place over `dst`.
+pub fn softcap_vec(dst: &mut [f32], cap: f32) {
+    for value in dst.iter_mut() {
+        *value = softcap(*value, cap);
+    }
+}
+
 /// Softcap with the fast tanh: `cap * fast_tanh(x / cap)`.
 ///
 /// This is the arithmetic the Go-derived decoders use. Reference comparisons

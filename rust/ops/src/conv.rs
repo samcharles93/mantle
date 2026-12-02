@@ -97,6 +97,12 @@ fn short_conv_window(
     Ok(())
 }
 
+/// Number of `f32` elements required for the per-step state buffer of a
+/// short convolution with `kernel` taps over `channels`.
+pub fn short_conv_state_len(kernel: usize, channels: usize) -> usize {
+    kernel.saturating_sub(1) * channels
+}
+
 /// Static depthwise short convolution, `(conv + x) / sqrt(kernel + 1)`.
 ///
 /// `weight` is a `[channels, kernel]` depthwise kernel flattened, in PyTorch's

@@ -60,16 +60,16 @@ use mantle_ops::fastmath::{fast_exp, gelu_vec, sigmoid_vec, silu_vec};
 use mantle_ops::norm::rms_norm;
 use mantle_ops::rope::apply_rope;
 use mantle_ops::routing::select_routed_experts;
-use mcf::DType;
+use mcf::{DType, E2M1_VALUES, ExpertFormat, e4m3_to_f32, e8m0_to_f32};
 use rayon::prelude::*;
 
 use crate::kv::AttnCache;
-use crate::model::Mat;
+use crate::model::{Mat, NativeExpertMat};
 use crate::prefill::{BatchScratch, PrefillStats};
 use crate::profile::{self, Phase};
 use crate::runtime::{
     ConvKernel, HiddenTaps, Instance, Layer, LoadedVec, MoEActivation, MoEExperts, MoELayer,
-    TraceSink, Weight,
+    StackedMat, TraceSink, Weight,
 };
 
 /// Logit and residual multipliers that live on the Go graph config, not on the
@@ -3283,14 +3283,10 @@ pub(crate) fn moe_block(
                 if weight == 0.0 || expert_id >= experts {
                     continue;
                 }
-                let row = expert_id * 2 * width;
-                let gate_up_view = stacked
-                    .gate_up
-                    .slice_rows(row, row + 2 * width)
-                    .map_err(|err| shape_error("moe gate/up", err.to_string()))?;
-                dense_matvec(
+                stacked_matvec(
                     &mut scratch.gate_up[..2 * width],
-                    &gate_up_view,
+                    &stacked.gate_up,
+                    expert_id,
                     &x[..hidden],
                     "moe gate/up",
                 )?;
@@ -3301,14 +3297,10 @@ pub(crate) fn moe_block(
                         block.activation,
                     );
                 }
-                let row = expert_id * hidden;
-                let down_view = stacked
-                    .down
-                    .slice_rows(row, row + hidden)
-                    .map_err(|err| shape_error("moe down", err.to_string()))?;
-                dense_matvec(
+                stacked_matvec(
                     &mut scratch.expert_out[..hidden],
-                    &down_view,
+                    &stacked.down,
+                    expert_id,
                     &scratch.act[..width],
                     "moe down",
                 )?;
@@ -3940,6 +3932,312 @@ fn dense_matvec(dst: &mut [f32], mat: &Mat, x: &[f32], name: &str) -> Result<(),
     }
 }
 
+fn stacked_matvec(
+    dst: &mut [f32],
+    mat: &StackedMat,
+    expert: usize,
+    x: &[f32],
+    name: &str,
+) -> Result<(), ForwardError> {
+    match mat {
+        StackedMat::Dense(dense) => {
+            let rows = dst.len();
+            let row = expert * rows;
+            let view = dense
+                .slice_rows(row, row + rows)
+                .map_err(|err| shape_error(name, err.to_string()))?;
+            dense_matvec(dst, &view, x, name)
+        }
+        StackedMat::Native(native) => native_expert_matvec(dst, native, expert, x, name),
+    }
+}
+
+/// Evaluates `dst[r] = dot(W[expert, r, ..], x)` directly from a native
+/// `NVFP4` or `MXFP8` stacked expert payload, decoding each block in `f32`
+/// without materializing a decoded weight buffer.
+fn native_expert_matvec(
+    dst: &mut [f32],
+    mat: &NativeExpertMat,
+    expert: usize,
+    x: &[f32],
+    name: &str,
+) -> Result<(), ForwardError> {
+    let rows = mat.layout.rows;
+    let cols = mat.layout.cols;
+    if dst.len() != rows {
+        return Err(shape_error(
+            name,
+            format!("output len {} != expert rows {rows}", dst.len()),
+        ));
+    }
+    if x.len() < cols {
+        return Err(shape_error(
+            name,
+            format!("input len {} < expert cols {cols}", x.len()),
+        ));
+    }
+    let x = &x[..cols];
+    let (codes, scales, factor) = mat.expert_slices(expert).ok_or_else(|| {
+        shape_error(
+            name,
+            format!("expert {expert} out of range ({})", mat.layout.experts),
+        )
+    })?;
+
+    const MIN_PARALLEL_WORK: usize = 16_384;
+    let format = mat.layout.format;
+    if rows >= 2 && rows.saturating_mul(cols) >= MIN_PARALLEL_WORK {
+        parallel::init();
+        let hw = rayon::current_num_threads().max(1).min(rows);
+        let per = rows.div_ceil(hw * 4);
+        let packed_cols = match format {
+            ExpertFormat::NvFp4 => cols / 2,
+            ExpertFormat::MxFp8 => cols,
+        };
+        let scale_cols = cols / format.block();
+        dst.par_chunks_mut(per)
+            .enumerate()
+            .for_each(|(chunk, out)| {
+                let r0 = chunk * per;
+                let r1 = r0 + out.len();
+                let c_sub = &codes[r0 * packed_cols..r1 * packed_cols];
+                let s_sub = &scales[r0 * scale_cols..r1 * scale_cols];
+                match format {
+                    ExpertFormat::NvFp4 => nvfp4_matvec_rows(out, c_sub, s_sub, factor, cols, x),
+                    ExpertFormat::MxFp8 => mxfp8_matvec_rows(out, c_sub, s_sub, cols, x),
+                }
+            });
+    } else {
+        match format {
+            ExpertFormat::NvFp4 => nvfp4_matvec_rows(dst, codes, scales, factor, cols, x),
+            ExpertFormat::MxFp8 => mxfp8_matvec_rows(dst, codes, scales, cols, x),
+        }
+    }
+    Ok(())
+}
+
+fn nvfp4_matvec_rows(
+    dst: &mut [f32],
+    codes: &[u8],
+    scales: &[u8],
+    factor: f32,
+    cols: usize,
+    x: &[f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let features = cpu::features();
+        if features.avx2 && features.fma {
+            // SAFETY: runtime check confirmed AVX2 and FMA support.
+            unsafe { nvfp4_matvec_rows_avx2(dst, codes, scales, factor, cols, x) };
+            return;
+        }
+    }
+    nvfp4_matvec_rows_scalar(dst, codes, scales, factor, cols, x);
+}
+
+fn nvfp4_matvec_rows_scalar(
+    dst: &mut [f32],
+    codes: &[u8],
+    scales: &[u8],
+    factor: f32,
+    cols: usize,
+    x: &[f32],
+) {
+    let packed_cols = cols / 2;
+    let scale_cols = cols / 16;
+    for (r, out) in dst.iter_mut().enumerate() {
+        let prow = &codes[r * packed_cols..(r + 1) * packed_cols];
+        let srow = &scales[r * scale_cols..(r + 1) * scale_cols];
+        let mut row_sum = 0.0f32;
+        for (b, &scale_byte) in srow.iter().enumerate() {
+            let scale = e4m3_to_f32(scale_byte) * factor;
+            let pblock = &prow[b * 8..(b + 1) * 8];
+            let xblock = &x[b * 16..(b + 1) * 16];
+            let mut s0 = 0.0f32;
+            let mut s1 = 0.0f32;
+            for j in 0..4 {
+                let b0 = pblock[j * 2];
+                let b1 = pblock[j * 2 + 1];
+                s0 += E2M1_VALUES[usize::from(b0 & 0x0F)] * xblock[j * 4]
+                    + E2M1_VALUES[usize::from(b0 >> 4)] * xblock[j * 4 + 1];
+                s1 += E2M1_VALUES[usize::from(b1 & 0x0F)] * xblock[j * 4 + 2]
+                    + E2M1_VALUES[usize::from(b1 >> 4)] * xblock[j * 4 + 3];
+            }
+            row_sum += scale * (s0 + s1);
+        }
+        *out = row_sum;
+    }
+}
+
+fn mxfp8_matvec_rows(dst: &mut [f32], codes: &[u8], scales: &[u8], cols: usize, x: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let features = cpu::features();
+        if features.avx2 && features.fma {
+            // SAFETY: runtime check confirmed AVX2 and FMA support.
+            unsafe { mxfp8_matvec_rows_avx2(dst, codes, scales, cols, x) };
+            return;
+        }
+    }
+    mxfp8_matvec_rows_scalar(dst, codes, scales, cols, x);
+}
+
+fn mxfp8_matvec_rows_scalar(dst: &mut [f32], codes: &[u8], scales: &[u8], cols: usize, x: &[f32]) {
+    let scale_cols = cols / 32;
+    for (r, out) in dst.iter_mut().enumerate() {
+        let prow = &codes[r * cols..(r + 1) * cols];
+        let srow = &scales[r * scale_cols..(r + 1) * scale_cols];
+        let mut row_sum = 0.0f32;
+        for (b, &scale_byte) in srow.iter().enumerate() {
+            let scale = e8m0_to_f32(scale_byte);
+            let pblock = &prow[b * 32..(b + 1) * 32];
+            let xblock = &x[b * 32..(b + 1) * 32];
+            let mut s0 = 0.0f32;
+            let mut s1 = 0.0f32;
+            let mut s2 = 0.0f32;
+            let mut s3 = 0.0f32;
+            for j in (0..32).step_by(4) {
+                s0 += e4m3_to_f32(pblock[j]) * xblock[j];
+                s1 += e4m3_to_f32(pblock[j + 1]) * xblock[j + 1];
+                s2 += e4m3_to_f32(pblock[j + 2]) * xblock[j + 2];
+                s3 += e4m3_to_f32(pblock[j + 3]) * xblock[j + 3];
+            }
+            row_sum += scale * ((s0 + s1) + (s2 + s3));
+        }
+        *out = row_sum;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hsum_avx2(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps(v, 1);
+    let lo = _mm256_castps256_ps128(v);
+    let sum128 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum128);
+    let sum64 = _mm_add_ps(sum128, shuf);
+    let shuf2 = _mm_movehl_ps(sum64, sum64);
+    _mm_cvtss_f32(_mm_add_ss(sum64, shuf2))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn nvfp4_matvec_rows_avx2(
+    dst: &mut [f32],
+    codes: &[u8],
+    scales: &[u8],
+    factor: f32,
+    cols: usize,
+    x: &[f32],
+) {
+    use std::arch::x86_64::*;
+    let packed_cols = cols / 2;
+    let scale_cols = cols / 16;
+    let mag = _mm256_setr_ps(0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0);
+    let mask_lo = _mm256_set1_epi32(0x0F);
+    let mask_low3 = _mm256_set1_epi32(0x07);
+    let mask_sign = _mm256_set1_epi32(0x08);
+
+    for (r, out) in dst.iter_mut().enumerate() {
+        let prow = &codes[r * packed_cols..(r + 1) * packed_cols];
+        let srow = &scales[r * scale_cols..(r + 1) * scale_cols];
+        let mut row_acc = _mm256_setzero_ps();
+        for (b, &scale_byte) in srow.iter().enumerate() {
+            let scale = _mm256_set1_ps(e4m3_to_f32(scale_byte) * factor);
+            // SAFETY: `b * 8 + 8 <= packed_cols` and `b * 16 + 16 <= cols`.
+            unsafe {
+                let p_ptr = prow.as_ptr().add(b * 8).cast::<__m128i>();
+                let x_ptr = x.as_ptr().add(b * 16);
+                let bytes = _mm256_cvtepu8_epi32(_mm_loadl_epi64(p_ptr));
+                let lo_codes = _mm256_and_si256(bytes, mask_lo);
+                let hi_codes = _mm256_srli_epi32(bytes, 4);
+
+                let lo_mag = _mm256_permutevar8x32_ps(mag, _mm256_and_si256(lo_codes, mask_low3));
+                let lo_sgn = _mm256_slli_epi32(_mm256_and_si256(lo_codes, mask_sign), 28);
+                let w_lo = _mm256_xor_ps(lo_mag, _mm256_castsi256_ps(lo_sgn));
+
+                let hi_mag = _mm256_permutevar8x32_ps(mag, _mm256_and_si256(hi_codes, mask_low3));
+                let hi_sgn = _mm256_slli_epi32(_mm256_and_si256(hi_codes, mask_sign), 28);
+                let w_hi = _mm256_xor_ps(hi_mag, _mm256_castsi256_ps(hi_sgn));
+
+                let x0 = _mm256_loadu_ps(x_ptr);
+                let x1 = _mm256_loadu_ps(x_ptr.add(8));
+                let x_even = _mm256_castpd_ps(_mm256_permute4x64_pd(
+                    _mm256_castps_pd(_mm256_shuffle_ps(x0, x1, 0x88)),
+                    0xD8,
+                ));
+                let x_odd = _mm256_castpd_ps(_mm256_permute4x64_pd(
+                    _mm256_castps_pd(_mm256_shuffle_ps(x0, x1, 0xDD)),
+                    0xD8,
+                ));
+
+                let dot = _mm256_fmadd_ps(w_lo, x_even, _mm256_mul_ps(w_hi, x_odd));
+                row_acc = _mm256_fmadd_ps(scale, dot, row_acc);
+            }
+        }
+        // SAFETY: `hsum_avx2` requires AVX2+FMA, active on this function.
+        *out = unsafe { hsum_avx2(row_acc) };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mxfp8_matvec_rows_avx2(
+    dst: &mut [f32],
+    codes: &[u8],
+    scales: &[u8],
+    cols: usize,
+    x: &[f32],
+) {
+    use std::arch::x86_64::*;
+    let scale_cols = cols / 32;
+    let mask_sign = _mm256_set1_epi32(0x80);
+    let mask_abs = _mm256_set1_epi32(0x7F);
+    let exp_bias = _mm256_set1_epi32(120 << 23);
+    let sub_thresh = _mm256_set1_epi32(8);
+    let nan_code = _mm256_set1_epi32(0x7F);
+    let sub_scale = _mm256_set1_ps(1.0 / 512.0);
+    let nan_val = _mm256_set1_ps(f32::NAN);
+
+    for (r, out) in dst.iter_mut().enumerate() {
+        let prow = &codes[r * cols..(r + 1) * cols];
+        let srow = &scales[r * scale_cols..(r + 1) * scale_cols];
+        let mut row_acc = _mm256_setzero_ps();
+        for (b, &scale_byte) in srow.iter().enumerate() {
+            let scale = _mm256_set1_ps(e8m0_to_f32(scale_byte));
+            let mut block_acc = _mm256_setzero_ps();
+            for chunk in 0..4 {
+                let off = b * 32 + chunk * 8;
+                // SAFETY: `off + 8 <= cols`.
+                unsafe {
+                    let bytes =
+                        _mm256_cvtepu8_epi32(_mm_loadl_epi64(prow.as_ptr().add(off).cast()));
+                    let sign = _mm256_slli_epi32(_mm256_and_si256(bytes, mask_sign), 24);
+                    let abs = _mm256_and_si256(bytes, mask_abs);
+                    let norm_bits = _mm256_add_epi32(_mm256_slli_epi32(abs, 20), exp_bias);
+                    let sub_f = _mm256_mul_ps(_mm256_cvtepi32_ps(abs), sub_scale);
+                    let is_sub = _mm256_cmpgt_epi32(sub_thresh, abs);
+                    let mut mag_f = _mm256_blendv_ps(
+                        _mm256_castsi256_ps(norm_bits),
+                        sub_f,
+                        _mm256_castsi256_ps(is_sub),
+                    );
+                    let is_nan = _mm256_cmpeq_epi32(abs, nan_code);
+                    mag_f = _mm256_blendv_ps(mag_f, nan_val, _mm256_castsi256_ps(is_nan));
+                    let w = _mm256_or_ps(mag_f, _mm256_castsi256_ps(sign));
+                    let xv = _mm256_loadu_ps(x.as_ptr().add(off));
+                    block_acc = _mm256_fmadd_ps(w, xv, block_acc);
+                }
+            }
+            row_acc = _mm256_fmadd_ps(scale, block_acc, row_acc);
+        }
+        // SAFETY: `hsum_avx2` requires AVX2+FMA, active on this function.
+        *out = unsafe { hsum_avx2(row_acc) };
+    }
+}
+
 /// Borrow a little-endian u16 payload, mirroring Go's `RawUint16LE`: even length
 /// and a two-byte-aligned pointer. MCF aligns tensor payloads, so the byte-wise
 /// fallback below is defensive rather than used.
@@ -4556,7 +4854,7 @@ mod tests {
                 expert_bias: block.expert_bias.clone(),
                 shared: None,
                 experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
-                    gate_up: mat,
+                    gate_up: StackedMat::Dense(mat),
                     down: stacked.down.clone(),
                     experts,
                     intermediate: moe,
@@ -4674,8 +4972,8 @@ mod tests {
             },
             shared: None,
             experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
-                gate_up,
-                down,
+                gate_up: StackedMat::Dense(gate_up),
+                down: StackedMat::Dense(down),
                 experts,
                 intermediate: moe,
             })),
@@ -4738,5 +5036,317 @@ mod tests {
              width {moe})",
             elapsed.as_secs_f64() * 1e6 / iters as f64
         );
+    }
+
+    fn dequant_native_expert_f32(
+        format: ExpertFormat,
+        codes: &[u8],
+        scales: &[u8],
+        factor: f32,
+        shape: [usize; 2],
+        expert: usize,
+    ) -> Vec<f32> {
+        let [rows, cols] = shape;
+        let block = format.block();
+        let packed_cols = match format {
+            ExpertFormat::NvFp4 => cols / 2,
+            ExpertFormat::MxFp8 => cols,
+        };
+        let scale_cols = cols / block;
+        let mut out = Vec::with_capacity(rows * cols);
+        for r in 0..rows {
+            let prow =
+                &codes[(expert * rows + r) * packed_cols..(expert * rows + r + 1) * packed_cols];
+            let srow =
+                &scales[(expert * rows + r) * scale_cols..(expert * rows + r + 1) * scale_cols];
+            for c in 0..cols {
+                let val = match format {
+                    ExpertFormat::NvFp4 => {
+                        let byte = prow[c / 2];
+                        let code = if c % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                        E2M1_VALUES[usize::from(code)] * e4m3_to_f32(srow[c / block]) * factor
+                    }
+                    ExpertFormat::MxFp8 => e4m3_to_f32(prow[c]) * e8m0_to_f32(srow[c / block]),
+                };
+                out.push(val);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn native_expert_matvec_matches_f32_dequant_for_nvfp4_and_mxfp8() {
+        for &(rows, cols) in &[(3usize, 32usize), (512usize, 64usize)] {
+            let experts = 2usize;
+            let shape = [experts as u64, rows as u64, cols as u64];
+            let x: Vec<f32> = (0..cols).map(|i| ((i % 13) as f32 - 6.0) * 0.125).collect();
+
+            for (format, dtype) in [
+                (ExpertFormat::NvFp4, DType::NVFP4),
+                (ExpertFormat::MxFp8, DType::MXFP8),
+            ] {
+                let (codes, scales, factors) = match format {
+                    ExpertFormat::NvFp4 => (
+                        (0..experts * rows * cols / 2)
+                            .map(|i| (((i * 7 + 3) & 0x0F) << 4) as u8 | ((i * 5 + 1) & 0x0F) as u8)
+                            .collect::<Vec<u8>>(),
+                        (0..experts * rows * cols / 16)
+                            .map(|i| if i % 3 == 0 { 0x38 } else { 0x30 })
+                            .collect::<Vec<u8>>(),
+                        Some(vec![1.25f32, 0.375f32]),
+                    ),
+                    ExpertFormat::MxFp8 => (
+                        (0..experts * rows * cols)
+                            .map(|i| match i % 4 {
+                                0 => 0x38,
+                                1 => 0x40,
+                                2 => 0xb8,
+                                _ => 0x30,
+                            })
+                            .collect::<Vec<u8>>(),
+                        (0..experts * rows * cols / 32)
+                            .map(|i| 125 + (i % 5) as u8)
+                            .collect::<Vec<u8>>(),
+                        None,
+                    ),
+                };
+
+                let payload =
+                    mcf::encode_native_experts(format, &shape, &codes, &scales, factors.as_deref())
+                        .expect("encode native experts");
+                let native = NativeExpertMat::from_owned(dtype, [experts, rows, cols], payload)
+                    .expect("native mat");
+
+                for expert in 0..experts {
+                    let mut got = vec![0.0f32; rows];
+                    native_expert_matvec(&mut got, &native, expert, &x, "test")
+                        .expect("native_expert_matvec");
+
+                    let factor = factors.as_ref().map_or(1.0, |f| f[expert]);
+                    let weights = dequant_native_expert_f32(
+                        format,
+                        &codes,
+                        &scales,
+                        factor,
+                        [rows, cols],
+                        expert,
+                    );
+                    for r in 0..rows {
+                        let want: f32 = weights[r * cols..(r + 1) * cols]
+                            .iter()
+                            .zip(x.iter())
+                            .map(|(&w, &xv)| w * xv)
+                            .sum();
+                        assert!(
+                            (got[r] - want).abs() <= 1e-5,
+                            "{format:?} ({rows}x{cols}) expert {expert} row {r}: got {}, want {want}",
+                            got[r]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_expert_moe_block_matches_f32_dense() {
+        let experts = 2usize;
+        let top_k = 2usize;
+        let hidden = 32usize;
+        let moe = 32usize;
+
+        let gu_codes: Vec<u8> = (0..experts * 2 * moe * hidden / 2)
+            .map(|i| (((i * 3 + 1) & 0x0F) << 4) as u8 | ((i * 5 + 2) & 0x0F) as u8)
+            .collect();
+        let gu_scales = vec![0x38u8; experts * 2 * moe * hidden / 16];
+        let gu_factors = [1.0f32, 0.5f32];
+        let gu_payload = mcf::encode_native_experts(
+            ExpertFormat::NvFp4,
+            &[experts as u64, (2 * moe) as u64, hidden as u64],
+            &gu_codes,
+            &gu_scales,
+            Some(&gu_factors),
+        )
+        .expect("encode gate_up");
+        let gu_native =
+            NativeExpertMat::from_owned(DType::NVFP4, [experts, 2 * moe, hidden], gu_payload)
+                .expect("native gate_up");
+
+        let dn_codes: Vec<u8> = (0..experts * hidden * moe)
+            .map(|i| if i % 2 == 0 { 0x38 } else { 0xb0 })
+            .collect();
+        let dn_scales = vec![127u8; experts * hidden * moe / 32];
+        let dn_payload = mcf::encode_native_experts(
+            ExpertFormat::MxFp8,
+            &[experts as u64, hidden as u64, moe as u64],
+            &dn_codes,
+            &dn_scales,
+            None,
+        )
+        .expect("encode down");
+        let dn_native =
+            NativeExpertMat::from_owned(DType::MXFP8, [experts, hidden, moe], dn_payload)
+                .expect("native down");
+
+        let mut gu_f32 = Vec::new();
+        let mut dn_f32 = Vec::new();
+        for (e, &factor) in gu_factors.iter().enumerate() {
+            gu_f32.extend(dequant_native_expert_f32(
+                ExpertFormat::NvFp4,
+                &gu_codes,
+                &gu_scales,
+                factor,
+                [2 * moe, hidden],
+                e,
+            ));
+            dn_f32.extend(dequant_native_expert_f32(
+                ExpertFormat::MxFp8,
+                &dn_codes,
+                &dn_scales,
+                1.0,
+                [hidden, moe],
+                e,
+            ));
+        }
+        let gu_dense = Mat::from_owned(
+            experts * 2 * moe,
+            hidden,
+            DType::F32,
+            gu_f32.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        )
+        .expect("dense gate_up");
+        let dn_dense = Mat::from_owned(
+            experts * hidden,
+            moe,
+            DType::F32,
+            dn_f32.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        )
+        .expect("dense down");
+
+        let router = Weight::Dense {
+            name: "router".to_string(),
+            mat: Mat::from_owned(experts, hidden, DType::F32, synthetic_f32(experts, hidden))
+                .expect("router"),
+        };
+        let make_block = |gate_up: StackedMat, down: StackedMat| MoELayer {
+            router: router.clone(),
+            expert_bias: LoadedVec {
+                name: "bias".to_string(),
+                dtype: DType::F32,
+                values: vec![0.0f32; experts],
+            },
+            shared: None,
+            experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
+                gate_up,
+                down,
+                experts,
+                intermediate: moe,
+            })),
+            activation: MoEActivation::Silu,
+            router_score: mantle_ops::routing::RouterScore::FastSigmoid,
+            top_k,
+            route_scale: 1.0,
+        };
+
+        let native_block = make_block(StackedMat::Native(gu_native), StackedMat::Native(dn_native));
+        let dense_block = make_block(StackedMat::Dense(gu_dense), StackedMat::Dense(dn_dense));
+
+        let x: Vec<f32> = (0..hidden).map(|i| (i as f32 + 1.0) * 0.05).collect();
+        let run = |block: &MoELayer| {
+            let mut quant_q16 = Vec::new();
+            let mut quant_scales = Vec::new();
+            let mut logits = vec![0.0f32; experts];
+            let mut indices = vec![0usize; top_k];
+            let mut weights = vec![0.0f32; top_k];
+            let mut out = vec![0.0f32; hidden];
+            let mut gate_up = vec![0.0f32; 2 * moe];
+            let mut act = vec![0.0f32; moe];
+            let mut expert_out = vec![0.0f32; hidden];
+            let mut up = vec![0.0f32; moe];
+            let mut gate = vec![0.0f32; moe];
+            let mut scratch = MoeScratch {
+                logits: &mut logits,
+                indices: &mut indices,
+                weights: &mut weights,
+                out: &mut out,
+                gate_up: &mut gate_up,
+                act: &mut act,
+                expert_out: &mut expert_out,
+                up: &mut up,
+                gate: &mut gate,
+            };
+            moe_block(
+                block,
+                hidden,
+                &x,
+                &mut quant_q16,
+                &mut quant_scales,
+                &mut scratch,
+            )
+            .expect("moe_block");
+            out
+        };
+
+        let got = run(&native_block);
+        let want = run(&dense_block);
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert!((g - w).abs() <= 1e-5, "dim {i}: got {g}, want {w}");
+        }
+    }
+
+    /// `cargo test --release -p mantle-engine --lib bench_native_expert_matvec -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing benchmark"]
+    fn bench_native_expert_matvec() {
+        let experts = 1usize;
+        let rows = 2304usize;
+        let cols = 1152usize;
+        let x: Vec<f32> = (0..cols).map(|i| (i % 17) as f32 * 0.05).collect();
+
+        for (format, dtype) in [
+            (ExpertFormat::NvFp4, DType::NVFP4),
+            (ExpertFormat::MxFp8, DType::MXFP8),
+        ] {
+            let (codes, scales, factors) = match format {
+                ExpertFormat::NvFp4 => (
+                    vec![0x31u8; experts * rows * cols / 2],
+                    vec![0x38u8; experts * rows * cols / 16],
+                    Some(vec![1.0f32]),
+                ),
+                ExpertFormat::MxFp8 => (
+                    vec![0x38u8; experts * rows * cols],
+                    vec![127u8; experts * rows * cols / 32],
+                    None,
+                ),
+            };
+            let payload = mcf::encode_native_experts(
+                format,
+                &[experts as u64, rows as u64, cols as u64],
+                &codes,
+                &scales,
+                factors.as_deref(),
+            )
+            .expect("encode");
+            let mat =
+                NativeExpertMat::from_owned(dtype, [experts, rows, cols], payload).expect("mat");
+            let mut dst = vec![0.0f32; rows];
+            for _ in 0..10 {
+                native_expert_matvec(&mut dst, &mat, 0, &x, "bench").expect("warmup");
+            }
+            let iters = 100usize;
+            let start = std::time::Instant::now();
+            for _ in 0..iters {
+                native_expert_matvec(
+                    std::hint::black_box(&mut dst),
+                    &mat,
+                    0,
+                    std::hint::black_box(&x),
+                    "bench",
+                )
+                .expect("bench");
+            }
+            let us = start.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            println!("{format:?} ({rows}x{cols}): {us:.1} us/call");
+        }
     }
 }

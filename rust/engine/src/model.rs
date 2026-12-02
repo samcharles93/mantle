@@ -397,6 +397,114 @@ impl Mat {
     }
 }
 
+/// A rank-3 stacked expert tensor (`[experts, rows, cols]`) backed by a
+/// native `NVFP4` or `MXFP8` payload in the model mapping or an owned buffer.
+///
+/// Reads blocks directly from the backing storage without expanding to BF16.
+#[derive(Clone, Debug)]
+pub struct NativeExpertMat {
+    pub dtype: DType,
+    pub layout: mcf::NativeExpertLayout,
+    backing: MatBacking,
+    range: Range<usize>,
+}
+
+impl NativeExpertMat {
+    /// Build a zero-copy view over a native `NVFP4` or `MXFP8` stacked expert
+    /// tensor in `model`, validating its shape and compound block layout.
+    pub fn from_model(model: &ModelFile, name: &str, want: [usize; 3]) -> Result<Self, ModelError> {
+        let entry = model
+            .tensor(name)
+            .ok_or(ModelError::Missing("stacked expert tensor by that name"))?;
+        if entry.shape.as_slice() != want.as_slice() {
+            return Err(ModelError::Shape(format!(
+                "{name}: has shape {:?}, expected {want:?}",
+                entry.shape
+            )));
+        }
+        let format = native_expert_format(entry.dtype)?;
+        let start = usize::try_from(entry.offset)
+            .map_err(|_| ModelError::Shape(format!("{name}: offset too large")))?;
+        let len = usize::try_from(entry.len)
+            .map_err(|_| ModelError::Shape(format!("{name}: length too large")))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| ModelError::Shape(format!("{name}: range overflow")))?;
+        if end > model.mapping.len() {
+            return Err(ModelError::Shape(format!("{name}: payload out of range")));
+        }
+        let shape = want.map(|dim| dim as u64);
+        let layout = mcf::native_experts_layout(format, &shape, len)
+            .map_err(|err| ModelError::Shape(format!("{name}: {err}")))?;
+        Ok(Self {
+            dtype: entry.dtype,
+            layout,
+            backing: MatBacking::Mapped(Arc::clone(&model.mapping)),
+            range: start..end,
+        })
+    }
+
+    /// Build a view over an owned native `NVFP4` or `MXFP8` payload.
+    pub fn from_owned(dtype: DType, want: [usize; 3], data: Vec<u8>) -> Result<Self, ModelError> {
+        let format = native_expert_format(dtype)?;
+        let shape = want.map(|dim| dim as u64);
+        let len = data.len();
+        let layout = mcf::native_experts_layout(format, &shape, len)
+            .map_err(|err| ModelError::Shape(err.to_string()))?;
+        Ok(Self {
+            dtype,
+            layout,
+            backing: MatBacking::Owned(Arc::new(data)),
+            range: 0..len,
+        })
+    }
+
+    pub fn raw(&self) -> &[u8] {
+        &self.backing.bytes()[self.range.clone()]
+    }
+
+    /// Returns `(codes, scales, factor)` for `expert`, or `None` if `expert`
+    /// is out of range.
+    pub fn expert_slices(&self, expert: usize) -> Option<(&[u8], &[u8], f32)> {
+        if expert >= self.layout.experts {
+            return None;
+        }
+        let raw = self.raw();
+        let packed_cols = match self.layout.format {
+            mcf::ExpertFormat::NvFp4 => self.layout.cols / 2,
+            mcf::ExpertFormat::MxFp8 => self.layout.cols,
+        };
+        let scale_cols = self.layout.cols / self.layout.format.block();
+        let codes_per_expert = self.layout.rows * packed_cols;
+        let scales_per_expert = self.layout.rows * scale_cols;
+
+        let codes_start = self.layout.codes_off as usize + expert * codes_per_expert;
+        let scales_start = self.layout.scales_off as usize + expert * scales_per_expert;
+        let codes = raw.get(codes_start..codes_start + codes_per_expert)?;
+        let scales = raw.get(scales_start..scales_start + scales_per_expert)?;
+        let factor = match self.layout.factors_off {
+            Some(off) => {
+                let at = off as usize + expert * 4;
+                let bytes: [u8; 4] = raw.get(at..at + 4)?.try_into().ok()?;
+                f32::from_le_bytes(bytes)
+            }
+            None => 1.0,
+        };
+        Some((codes, scales, factor))
+    }
+}
+
+fn native_expert_format(dtype: DType) -> Result<mcf::ExpertFormat, ModelError> {
+    match dtype {
+        DType::NVFP4 => Ok(mcf::ExpertFormat::NvFp4),
+        DType::MXFP8 => Ok(mcf::ExpertFormat::MxFp8),
+        other => Err(ModelError::BadDtype(
+            other,
+            "not a native stacked expert dtype",
+        )),
+    }
+}
+
 impl ModelFile {
     /// Map a container and build its tensor table.
     pub fn map(path: impl AsRef<Path>) -> Result<Self, ModelError> {

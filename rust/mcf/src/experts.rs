@@ -15,7 +15,7 @@
 
 use crate::error::{McfError, Result};
 use crate::fp::bf16_from_f32;
-use crate::fp8::{E2M1_VALUES, e4m3_to_f32};
+use crate::fp8::{E2M1_VALUES, e4m3_to_f32, e8m0_to_f32};
 
 /// Which checkpoint expert format a tensor uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,9 +156,7 @@ pub fn dequantize_experts_to_bf16(t: &ExpertTensor<'_>, out: &mut [u8]) -> Resul
                         let code = if c % 2 == 0 { byte & 0x0F } else { byte >> 4 };
                         E2M1_VALUES[usize::from(code)] * e4m3_to_f32(srow[c / block]) * factor
                     }
-                    ExpertFormat::MxFp8 => {
-                        e4m3_to_f32(prow[c]) * pow2(i32::from(srow[c / block]) - 127)
-                    }
+                    ExpertFormat::MxFp8 => e4m3_to_f32(prow[c]) * e8m0_to_f32(srow[c / block]),
                 };
                 let bits = bf16_from_f32(value).to_le_bytes();
                 orow[c * 2] = bits[0];
@@ -167,16 +165,6 @@ pub fn dequantize_experts_to_bf16(t: &ExpertTensor<'_>, out: &mut [u8]) -> Resul
         }
     }
     Ok(())
-}
-
-fn pow2(exponent: i32) -> f32 {
-    if exponent >= -126 {
-        f32::from_bits(((exponent + 127) as u32) << 23)
-    } else if exponent >= -149 {
-        f32::from_bits(1u32 << (exponent + 149))
-    } else {
-        0.0
-    }
 }
 
 #[cfg(test)]

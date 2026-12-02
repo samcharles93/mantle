@@ -26,6 +26,12 @@ pub const E2M1_VALUES: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
 
+/// Decodes one MXFP8 E8M0 scale byte (`2^(bits - 127)`), exact in f32.
+#[inline]
+pub fn e8m0_to_f32(bits: u8) -> f32 {
+    pow2(i32::from(bits) - 127)
+}
+
 /// `2^exponent` exactly, including the f32 subnormal range.
 fn pow2(exponent: i32) -> f32 {
     if exponent >= -126 {

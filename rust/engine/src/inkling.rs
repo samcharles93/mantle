@@ -10,9 +10,12 @@
 
 use mantle_ops::{
     AttentionMask, CachedAttentionBatch, CachedAttentionGeometry, CachedAttentionInputs,
-    DynamicConvStepGeometry, block_attention_residual_multi, cached_attention,
-    cached_attention_multi, exact_sigmoid, l2_clip_headwise, log_scale_positions, rms_norm, rms0,
-    scaled_l2_clip_headwise, short_conv_dynamic_step, short_conv_static_step, softcap,
+    DynamicConvStepGeometry,
+    activations::softcap_vec,
+    block_attention_residual_multi, cached_attention, cached_attention_multi,
+    elementwise::{add_into, mul_exact_sigmoid, tanh_gated_blend},
+    l2_clip_headwise, log_scale_positions, rms_norm, rms0, scaled_l2_clip_headwise,
+    short_conv_dynamic_step, short_conv_static_step,
 };
 
 use crate::forward::{
@@ -20,6 +23,7 @@ use crate::forward::{
 };
 use crate::generate;
 use crate::kv::{AttnCache, KvDtype};
+use crate::prefill::project_batch;
 use crate::runtime::{DepthwiseConv, Instance, Weight};
 
 /// The block-attention residual's unweighted RMS epsilon, the class default
@@ -135,10 +139,28 @@ impl ExecutionPlan {
                             instance.max_context,
                         ),
                         conv: [
-                            vec![0.0; conv_state_len(&layer.key_conv)],
-                            vec![0.0; conv_state_len(&layer.value_conv)],
-                            vec![0.0; conv_state_len(&layer.post_attn_conv)],
-                            vec![0.0; conv_state_len(&layer.post_ffn_conv)],
+                            vec![0.0; layer.key_conv.as_ref().map_or(0, DepthwiseConv::state_len)],
+                            vec![
+                                0.0;
+                                layer
+                                    .value_conv
+                                    .as_ref()
+                                    .map_or(0, DepthwiseConv::state_len)
+                            ],
+                            vec![
+                                0.0;
+                                layer
+                                    .post_attn_conv
+                                    .as_ref()
+                                    .map_or(0, DepthwiseConv::state_len)
+                            ],
+                            vec![
+                                0.0;
+                                layer
+                                    .post_ffn_conv
+                                    .as_ref()
+                                    .map_or(0, DepthwiseConv::state_len)
+                            ],
                         ],
                     })
                     .collect()
@@ -315,10 +337,31 @@ impl ExecutionPlan {
             for state in visits {
                 state.cache = AttnCache::new(KvDtype::F32, layer.kv_stride(), instance.max_context);
                 for (slot, len) in [
-                    (0, conv_state_len(&layer.key_conv)),
-                    (1, conv_state_len(&layer.value_conv)),
-                    (2, conv_state_len(&layer.post_attn_conv)),
-                    (3, conv_state_len(&layer.post_ffn_conv)),
+                    (
+                        0,
+                        layer.key_conv.as_ref().map_or(0, DepthwiseConv::state_len),
+                    ),
+                    (
+                        1,
+                        layer
+                            .value_conv
+                            .as_ref()
+                            .map_or(0, DepthwiseConv::state_len),
+                    ),
+                    (
+                        2,
+                        layer
+                            .post_attn_conv
+                            .as_ref()
+                            .map_or(0, DepthwiseConv::state_len),
+                    ),
+                    (
+                        3,
+                        layer
+                            .post_ffn_conv
+                            .as_ref()
+                            .map_or(0, DepthwiseConv::state_len),
+                    ),
                 ] {
                     state.conv[slot].clear();
                     state.conv[slot].resize(len, 0.0);
@@ -327,11 +370,6 @@ impl ExecutionPlan {
         }
         self.scratch.block_count = 0;
     }
-}
-
-fn conv_state_len(conv: &Option<DepthwiseConv>) -> usize {
-    conv.as_ref()
-        .map_or(0, |conv| (conv.kernel() - 1) * conv.channels())
 }
 
 /// A block-attention decoder with one visit per layer.
@@ -391,7 +429,7 @@ impl InklingModel {
             embed_row(&self.instance.embeddings, token, &mut scratch.x[..hidden])
                 .map_err(|err| err.to_string())?;
             if let Some(norm) = &self.instance.embedding_norm {
-                rms_norm_into(
+                rms_norm(
                     &mut scratch.next[..hidden],
                     &scratch.x[..hidden],
                     &norm.values,
@@ -466,25 +504,24 @@ impl InklingModel {
             &[&query.values],
             hidden,
         )?;
-        rms_norm_into(
+        rms_norm(
             &mut scratch.mlp_normed[..hidden],
             &scratch.block_outs[0][..hidden],
             &instance.output_norm.values,
             instance.rms_epsilon,
         );
         let vocab = instance.config.vocab_size;
-        matvec_into(
+        matvec(
             &mut scratch.logits[..vocab],
             &instance.output,
             &scratch.mlp_normed[..hidden],
             &mut scratch.quant_q16,
             &mut scratch.quant_scales,
-        )?;
+        )
+        .map_err(|err| err.to_string())?;
         let cap = instance.config.final_logit_softcap;
         if cap != 0.0 {
-            for value in &mut scratch.logits[..vocab] {
-                *value = softcap(*value, cap);
-            }
+            softcap_vec(&mut scratch.logits[..vocab], cap);
         }
         let trim = instance.config.unpadded_vocab_size;
         let keep = if trim > 0 && trim < vocab {
@@ -697,7 +734,7 @@ impl InklingModel {
         }
 
         // 2. Input norms.
-        rms_norm_into(
+        rms_norm(
             &mut ss.q_normed[..hidden],
             &ss.q_input[..hidden],
             &layer.attn_norm.values,
@@ -720,13 +757,13 @@ impl InklingModel {
             } else {
                 (&layer.attn_norm.values, &layer.attn_norm.values)
             };
-            rms_norm_into(
+            rms_norm(
                 &mut ss.k_normed[..hidden],
                 &ss.k_input[..hidden],
                 k_weight,
                 eps,
             );
-            rms_norm_into(
+            rms_norm(
                 &mut ss.v_normed[..hidden],
                 &ss.v_input[..hidden],
                 v_weight,
@@ -754,27 +791,30 @@ impl InklingModel {
             .wo
             .as_ref()
             .ok_or_else(|| format!("layer {index}: missing wo"))?;
-        matvec_into(
+        matvec(
             &mut ss.q[..q_dim],
             wq,
             &ss.q_normed[..hidden],
             &mut ss.quant_q16,
             &mut ss.quant_scales,
-        )?;
-        matvec_into(
+        )
+        .map_err(|err| err.to_string())?;
+        matvec(
             &mut ss.k[..kv_dim],
             wk,
             &ss.k_normed[..hidden],
             &mut ss.quant_q16,
             &mut ss.quant_scales,
-        )?;
-        matvec_into(
+        )
+        .map_err(|err| err.to_string())?;
+        matvec(
             &mut ss.v[..kv_dim],
             wv,
             &ss.v_normed[..hidden],
             &mut ss.quant_q16,
             &mut ss.quant_scales,
-        )?;
+        )
+        .map_err(|err| err.to_string())?;
 
         // 4. Key and value convolutions, then their norms.
         depthwise_step_into(
@@ -853,13 +893,14 @@ impl InklingModel {
         if d_rel == 0 {
             return Err(format!("layer {index}: zero relative width"));
         }
-        matvec_into(
+        matvec(
             &mut ss.rel[..heads * d_rel],
             &bias.w,
             &ss.q_normed[..hidden],
             &mut ss.quant_q16,
             &mut ss.quant_scales,
-        )?;
+        )
+        .map_err(|err| err.to_string())?;
         scaled_l2_clip_headwise(
             &mut ss.rel_clipped[..heads * d_rel],
             &ss.rel[..heads * d_rel],
@@ -887,13 +928,14 @@ impl InklingModel {
             .attn_sink
             .as_ref()
             .ok_or_else(|| format!("layer {index}: missing attention sink"))?;
-        matvec_into(
+        matvec(
             &mut ss.sinks[..heads],
             sink_weight,
             &ss.q_normed[..hidden],
             &mut ss.quant_q16,
             &mut ss.quant_scales,
-        )?;
+        )
+        .map_err(|err| err.to_string())?;
         state.cache.ensure_pos(position);
         state
             .cache
@@ -941,23 +983,23 @@ impl InklingModel {
             .attn_gate
             .as_ref()
             .ok_or_else(|| format!("layer {index}: missing attention gate"))?;
-        matvec_into(
+        matvec(
             &mut ss.gate[..q_dim],
             gate_weight,
             &ss.q_normed[..hidden],
             &mut ss.quant_q16,
             &mut ss.quant_scales,
-        )?;
-        for (value, gate) in ss.attn_out[..q_dim].iter_mut().zip(&ss.gate[..q_dim]) {
-            *value *= exact_sigmoid(*gate);
-        }
-        matvec_into(
+        )
+        .map_err(|err| err.to_string())?;
+        mul_exact_sigmoid(&mut ss.attn_out[..q_dim], &ss.gate[..q_dim]);
+        matvec(
             &mut ss.attn_hidden[..hidden],
             wo,
             &ss.attn_out[..q_dim],
             &mut ss.quant_q16,
             &mut ss.quant_scales,
-        )?;
+        )
+        .map_err(|err| err.to_string())?;
 
         // 9. Post-attention convolution and the residual rule.
         depthwise_step_into(
@@ -983,9 +1025,11 @@ impl InklingModel {
             ss.block_count += 1;
             ss.residual[..hidden].copy_from_slice(&ss.attn_hidden[..hidden]);
         } else {
-            for slot in 0..hidden {
-                ss.residual[slot] = ss.layer_input[slot] + ss.attn_hidden[slot];
-            }
+            add_into(
+                &mut ss.residual[..hidden],
+                &ss.layer_input[..hidden],
+                &ss.attn_hidden[..hidden],
+            );
         }
 
         // 10. The MLP input residual, the routed block and its convolution.
@@ -1035,7 +1079,7 @@ impl InklingModel {
             )?;
             ss.mlp_input[..hidden].copy_from_slice(&ss.gate_out[3][..hidden]);
         }
-        rms_norm_into(
+        rms_norm(
             &mut ss.mlp_normed[..hidden],
             &ss.mlp_input[..hidden],
             &layer.ffn_norm.values,
@@ -1092,9 +1136,11 @@ impl InklingModel {
                 quant_scales: &mut ss.quant_scales,
             },
         )?;
-        for slot in 0..hidden {
-            ss.next[slot] = ss.residual[slot] + ss.conv_out[slot];
-        }
+        add_into(
+            &mut ss.next[..hidden],
+            &ss.residual[..hidden],
+            &ss.conv_out[..hidden],
+        );
         std::mem::swap(&mut ss.x, &mut ss.next);
         Ok(())
     }
@@ -1138,31 +1184,37 @@ fn message_gate_into(
     rms0(&mut scratch.message_norm[..width], message, eps);
     scratch.concat[..width].copy_from_slice(&scratch.hidden_norm[..width]);
     scratch.concat[width..2 * width].copy_from_slice(&scratch.message_norm[..width]);
-    matvec_into(
+    matvec(
         &mut scratch.rank[..rank],
         &gate.down,
         &scratch.concat[..2 * width],
         scratch.quant_q16,
         scratch.quant_scales,
-    )?;
-    matvec_into(
+    )
+    .map_err(|err| err.to_string())?;
+    matvec(
         &mut scratch.forget[..width],
         &gate.forget,
         &scratch.rank[..rank],
         scratch.quant_q16,
         scratch.quant_scales,
-    )?;
-    matvec_into(
+    )
+    .map_err(|err| err.to_string())?;
+    matvec(
         &mut scratch.gain[..width],
         &gate.gain,
         &scratch.rank[..rank],
         scratch.quant_q16,
         scratch.quant_scales,
-    )?;
-    for slot in 0..width {
-        out[slot] = (1.0 - scratch.forget[slot].tanh()) * hidden[slot]
-            + scratch.gain[slot].tanh() * message[slot];
-    }
+    )
+    .map_err(|err| err.to_string())?;
+    tanh_gated_blend(
+        &mut out[..width],
+        hidden,
+        message,
+        &scratch.forget[..width],
+        &scratch.gain[..width],
+    );
     Ok(())
 }
 
@@ -1265,24 +1317,7 @@ fn depthwise_step_into(
     .map_err(|err| err.to_string())
 }
 
-fn matvec_into(
-    dst: &mut [f32],
-    weight: &Weight,
-    x: &[f32],
-    quant_q16: &mut [i16],
-    quant_scales: &mut [f32],
-) -> Result<(), String> {
-    matvec(dst, weight, x, quant_q16, quant_scales).map_err(|err| err.to_string())
-}
-
-fn rms_norm_into(dst: &mut [f32], x: &[f32], weight: &[f32], eps: f32) {
-    rms_norm(dst, x, weight, eps);
-}
-
 const PREFILL_CHUNK: usize = 64;
-/// Below this many multiply-adds a batched projection is slower than one
-/// matvec per row.
-const PREFILL_GEMM_MIN_WORK: usize = 1 << 18;
 
 /// The previous pass's block rows and last hidden for a prefill chunk.
 struct PreviousPass<'a> {
@@ -1325,7 +1360,7 @@ impl InklingModel {
                 .map_err(|err| err.to_string())?;
             if let Some(norm) = &self.instance.embedding_norm {
                 let mut normed = vec![0.0f32; hidden];
-                rms_norm_into(&mut normed, &row, &norm.values, eps);
+                rms_norm(&mut normed, &row, &norm.values, eps);
                 row = normed;
             }
             x_seq[position * hidden..(position + 1) * hidden].copy_from_slice(&row);
@@ -1430,24 +1465,23 @@ impl InklingModel {
                 &[&query.values],
                 hidden,
             )?;
-            rms_norm_into(
+            rms_norm(
                 &mut scratch.mlp_normed[..hidden],
                 &scratch.block_outs[0][..hidden],
                 &self.instance.output_norm.values,
                 eps,
             );
-            matvec_into(
+            matvec(
                 &mut scratch.logits[..vocab],
                 &self.instance.output,
                 &scratch.mlp_normed[..hidden],
                 &mut scratch.quant_q16,
                 &mut scratch.quant_scales,
-            )?;
+            )
+            .map_err(|err| err.to_string())?;
             let cap = self.instance.config.final_logit_softcap;
             if cap != 0.0 {
-                for value in &mut scratch.logits[..vocab] {
-                    *value = softcap(*value, cap);
-                }
+                softcap_vec(&mut scratch.logits[..vocab], cap);
             }
             let trim = self.instance.config.unpadded_vocab_size;
             let keep = if trim > 0 && trim < vocab {
@@ -1647,7 +1681,7 @@ impl InklingModel {
                 }
             }
 
-            rms_norm_into(
+            rms_norm(
                 &mut q_normed[range.clone()],
                 &q_in[range.clone()],
                 &layer.attn_norm.values,
@@ -1670,13 +1704,13 @@ impl InklingModel {
                 } else {
                     (&layer.attn_norm.values, &layer.attn_norm.values)
                 };
-                rms_norm_into(
+                rms_norm(
                     &mut k_normed[range.clone()],
                     &k_in[range.clone()],
                     k_weight,
                     eps,
                 );
-                rms_norm_into(
+                rms_norm(
                     &mut v_normed[range.clone()],
                     &v_in[range.clone()],
                     v_weight,
@@ -1716,6 +1750,7 @@ impl InklingModel {
             &mut ss.quant_q16,
             &mut ss.quant_scales,
         )
+        .map_err(|err| err.to_string())
         .map_err(|err| err.to_string())?;
         project_batch(
             &mut k_all,
@@ -1725,6 +1760,7 @@ impl InklingModel {
             &mut ss.quant_q16,
             &mut ss.quant_scales,
         )
+        .map_err(|err| err.to_string())
         .map_err(|err| err.to_string())?;
         project_batch(
             &mut v_all,
@@ -1734,6 +1770,7 @@ impl InklingModel {
             &mut ss.quant_q16,
             &mut ss.quant_scales,
         )
+        .map_err(|err| err.to_string())
         .map_err(|err| err.to_string())?;
         let bias = layer
             .relative_bias
@@ -1748,6 +1785,7 @@ impl InklingModel {
             &mut ss.quant_q16,
             &mut ss.quant_scales,
         )
+        .map_err(|err| err.to_string())
         .map_err(|err| err.to_string())?;
         let sink_weight = layer
             .attn_sink
@@ -1762,6 +1800,7 @@ impl InklingModel {
             &mut ss.quant_q16,
             &mut ss.quant_scales,
         )
+        .map_err(|err| err.to_string())
         .map_err(|err| err.to_string())?;
         let gate_weight = layer
             .attn_gate
@@ -1776,6 +1815,7 @@ impl InklingModel {
             &mut ss.quant_q16,
             &mut ss.quant_scales,
         )
+        .map_err(|err| err.to_string())
         .map_err(|err| err.to_string())?;
 
         // 3. Per-position convolutions, clips, log scales and cache stores.
@@ -1932,15 +1972,7 @@ impl InklingModel {
             },
         )
         .map_err(|err| err.to_string())?;
-        for position in 0..n {
-            let range = position * q_dim..(position + 1) * q_dim;
-            for (value, gate) in attn_out[range.clone()]
-                .iter_mut()
-                .zip(&gate_all[range.clone()])
-            {
-                *value *= exact_sigmoid(*gate);
-            }
-        }
+        mul_exact_sigmoid(&mut attn_out[..n * q_dim], &gate_all[..n * q_dim]);
         let mut attn_hidden = vec![0.0f32; n * hidden];
         project_batch(
             &mut attn_hidden,
@@ -1950,6 +1982,7 @@ impl InklingModel {
             &mut ss.quant_q16,
             &mut ss.quant_scales,
         )
+        .map_err(|err| err.to_string())
         .map_err(|err| err.to_string())?;
 
         // 5. Post-attention convolution, residual, block stack and the routed
@@ -2035,7 +2068,7 @@ impl InklingModel {
                 )?;
                 ss.mlp_input[..hidden].copy_from_slice(&ss.gate_out[3][..hidden]);
             }
-            rms_norm_into(
+            rms_norm(
                 &mut ss.mlp_normed[..hidden],
                 &ss.mlp_input[..hidden],
                 &layer.ffn_norm.values,
@@ -2086,9 +2119,11 @@ impl InklingModel {
                     quant_scales: &mut ss.quant_scales,
                 },
             )?;
-            for slot in 0..hidden {
-                x_seq[range.start + slot] = residual[slot] + ss.conv_out[slot];
-            }
+            add_into(
+                &mut x_seq[range.start..range.start + hidden],
+                &residual[..hidden],
+                &ss.conv_out[..hidden],
+            );
         }
         if boundary {
             *stack_count += 1;
@@ -2108,39 +2143,6 @@ impl InklingModel {
             logits = self.prefill_chunk(chunk_ids, None)?;
         }
         Ok(logits)
-    }
-}
-
-/// Batches a projection when the GEMM is worth its setup; small matrices are
-/// faster with one matvec per row. The tiny fixture exercises the matvec
-/// branch, the published model the GEMM.
-fn project_batch(
-    dst: &mut [f32],
-    weight: &Weight,
-    src: &[f32],
-    n: usize,
-    quant_q16: &mut [i16],
-    quant_scales: &mut [f32],
-) -> Result<(), String> {
-    let work = n
-        .saturating_mul(weight.rows())
-        .saturating_mul(weight.cols());
-    if n >= 2 && work >= PREFILL_GEMM_MIN_WORK {
-        crate::prefill::project_rows(dst, weight, src, n, quant_q16, quant_scales)
-            .map_err(|err| err.to_string())
-    } else {
-        let rows = weight.rows();
-        let cols = weight.cols();
-        for row in 0..n {
-            matvec_into(
-                &mut dst[row * rows..(row + 1) * rows],
-                weight,
-                &src[row * cols..(row + 1) * cols],
-                quant_q16,
-                quant_scales,
-            )?;
-        }
-        Ok(())
     }
 }
 

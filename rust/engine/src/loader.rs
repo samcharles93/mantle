@@ -35,11 +35,11 @@ use mcf::{DType, SectionType};
 
 use crate::audio;
 use crate::kv::{AttnCache, KvDtype};
-use crate::model::{Mat, ModelError, ModelFile, element_size};
+use crate::model::{Mat, ModelError, ModelFile, NativeExpertMat, element_size};
 use crate::runtime::{
     ConvKernel, Gemma4PerLayerInputs, Gemma4PleLayer, Instance, Layer, LoadedVec, MambaLayer,
     MoEActivation, MoEExpert, MoEExperts, MoEShared, ModelConfig, ShortConvLayer, StackedExperts,
-    Tower, Weight,
+    StackedMat, Tower, Weight,
 };
 use crate::vision;
 
@@ -3276,67 +3276,13 @@ pub(crate) fn load_moe_layer(
     })
 }
 
-/// Decodes a native NVFP4 or MXFP8 stacked expert payload into BF16 rows.
-///
-/// Fidelity: `decode_to_bf16` rounds each value once to BF16. The published
-/// weights are NVFP4 (layers 0-19) and MXFP8 (layers 20-23), so this is an
-/// approximation of them rather than the trained values, and it is the same
-/// rounding HuggingFace's `Inkling2LoopDequantizeExperts` applies. Comparing
-/// against the native weights without that rounding needs a matvec that
-/// decodes blocks to f32 in place; that is not this path.
-///
-/// Cost: `experts * rows * cols * 2` host bytes, about twice the payload.
-fn stacked_mat_from_native(
+/// A stacked expert payload (`[experts, rows, cols]`), either a flattened
+/// dense matrix or a zero-copy native `NVFP4`/`MXFP8` block view.
+fn load_stacked_mat(
+    model: &ModelFile,
     name: &str,
-    dtype: DType,
-    want: &[usize; 3],
-    bytes: &[u8],
-) -> Result<Mat, LoadError> {
-    let shape = want.iter().map(|&dim| dim as u64).collect::<Vec<u64>>();
-    let layout =
-        mcf::native_experts_layout(expert_format(dtype), &shape, bytes.len()).map_err(|err| {
-            LoadError::Shape {
-                name: name.to_string(),
-                message: err.to_string(),
-            }
-        })?;
-    // Exactly what the decoder writes: one BF16 per value.
-    let out_len = layout
-        .experts
-        .checked_mul(layout.rows)
-        .and_then(|n| n.checked_mul(layout.cols))
-        .and_then(|n| n.checked_mul(2))
-        .ok_or_else(|| LoadError::Shape {
-            name: name.to_string(),
-            message: "decoded expert size overflow".to_string(),
-        })?;
-    let mut out = vec![0u8; out_len];
-    mcf::decode_native_experts_to_bf16(bytes, &layout, &mut out).map_err(|err| {
-        LoadError::Shape {
-            name: name.to_string(),
-            message: err.to_string(),
-        }
-    })?;
-    let rows = layout
-        .experts
-        .checked_mul(layout.rows)
-        .ok_or_else(|| LoadError::Shape {
-            name: name.to_string(),
-            message: "decoded expert row count overflow".to_string(),
-        })?;
-    Ok(Mat::from_owned(rows, layout.cols, DType::BF16, out)?)
-}
-
-/// The block format behind a native expert dtype.
-fn expert_format(dtype: DType) -> mcf::ExpertFormat {
-    match dtype {
-        DType::MXFP8 => mcf::ExpertFormat::MxFp8,
-        _ => mcf::ExpertFormat::NvFp4,
-    }
-}
-
-/// A dense stacked expert payload as a flattened matrix view.
-fn load_stacked_mat(model: &ModelFile, name: &str, want: [usize; 3]) -> Result<Mat, LoadError> {
+    want: [usize; 3],
+) -> Result<StackedMat, LoadError> {
     let entry = model.tensor(name).ok_or_else(|| LoadError::MissingTensor {
         name: name.to_string(),
     })?;
@@ -3347,24 +3293,14 @@ fn load_stacked_mat(model: &ModelFile, name: &str, want: [usize; 3]) -> Result<M
         });
     }
     match entry.dtype {
-        DType::F32 | DType::BF16 | DType::F16 => Ok(Mat::from_model_flattened(model, name)?),
-        // A native expert payload is a compound block layout, not a dense
-        // stack, so it has to be decoded before it can be a matrix.
-        //
-        // Fidelity: `decode_to_bf16` rounds each value once to BF16. The
-        // published weights are NVFP4 (layers 0-19) and MXFP8 (layers 20-23),
-        // so this is an approximation of them, not the trained values, and it
-        // is the same rounding HuggingFace's `Inkling2LoopDequantizeExperts`
-        // applies. Measuring against the native weights without that rounding
-        // needs a matvec that decodes blocks to f32 in place (B2b); it is not
-        // this path.
-        //
-        // Cost: `experts * rows * cols * 2` host bytes, about 2x the payload.
-        dtype @ (DType::NVFP4 | DType::MXFP8) => {
-            stacked_mat_from_native(name, dtype, &want, model.bytes(name)?)
+        DType::F32 | DType::BF16 | DType::F16 => {
+            Ok(StackedMat::Dense(Mat::from_model_flattened(model, name)?))
         }
+        DType::NVFP4 | DType::MXFP8 => Ok(StackedMat::Native(NativeExpertMat::from_model(
+            model, name, want,
+        )?)),
         other => Err(LoadError::Unsupported(format!(
-            "{name}: stacked expert dtype {other} is outside the dense slice"
+            "{name}: stacked expert dtype {other} is outside the stacked slice"
         ))),
     }
 }
@@ -4347,16 +4283,11 @@ mod tests {
     /// The tiny Inkling container loads through the shared loader and lands
     /// in the shared `Instance`/`Layer` fields.
     /// A native expert payload reaches the forward as BF16 rows in
-    /// `[experts][rows][cols]` order, decoded by the format crate.
-    ///
-    /// The gate is `decode_to_bf16` rather than an invented BF16 ground truth:
-    /// the published weights are NVFP4 and MXFP8, so the block decoder is the
-    /// only reference for these bytes. Ordering is pinned by changing one
-    /// expert's factor only and checking that exactly that expert's rows move,
-    /// which is what `StackedExperts` relies on when it indexes expert `e` at
-    /// rows `e * rows ..`.
+    /// Native stacked experts stay in their compound `NVFP4`/`MXFP8` layout
+    /// without expanding to BF16, and `expert_slices(e)` isolates expert `e`'s
+    /// codes, scales, and factor.
     #[test]
-    fn native_experts_decode_into_stacked_rows() {
+    fn native_experts_load_zero_copy_with_per_expert_slices() {
         const EXPERTS: usize = 2;
         const ROWS: usize = 2;
         const COLS: usize = 32;
@@ -4375,7 +4306,7 @@ mod tests {
                     vec![0x7fu8; EXPERTS * ROWS * COLS / 32],
                 ),
             };
-            let flat = |factors: [f32; EXPERTS]| {
+            let build = |factors: [f32; EXPERTS]| {
                 let payload = mcf::encode_native_experts(
                     format,
                     &shape,
@@ -4387,46 +4318,32 @@ mod tests {
                     },
                 )
                 .expect("encode native experts");
-                let mat = stacked_mat_from_native("w13", dtype, &[EXPERTS, ROWS, COLS], &payload)
-                    .expect("loader decodes native experts");
-                assert_eq!(
-                    (mat.rows, mat.cols, mat.dtype),
-                    (EXPERTS * ROWS, COLS, DType::BF16)
-                );
-                // What the decoder alone produces, so a reorder cannot hide.
-                let layout =
-                    mcf::native_experts_layout(format, &shape, payload.len()).expect("layout");
-                let mut reference = vec![0u8; EXPERTS * ROWS * COLS * 2];
-                mcf::decode_native_experts_to_bf16(&payload, &layout, &mut reference)
-                    .expect("decode");
-                assert_eq!(
-                    mat.raw(),
-                    reference.as_slice(),
-                    "loader decodes as the format crate"
-                );
-                mat.raw().to_vec()
+                NativeExpertMat::from_owned(dtype, [EXPERTS, ROWS, COLS], payload)
+                    .expect("native expert mat")
             };
 
-            let both_one = flat([1.0, 1.0]);
-            let half = ROWS * COLS * 2;
+            let both_one = build([1.0, 1.0]);
+            assert_eq!(both_one.dtype, dtype);
+            assert_eq!(both_one.layout.experts, EXPERTS);
+            assert_eq!(both_one.layout.rows, ROWS);
+            assert_eq!(both_one.layout.cols, COLS);
+            let (c0, s0, f0) = both_one.expert_slices(0).expect("expert 0");
+            let (c1, s1, f1) = both_one.expert_slices(1).expect("expert 1");
+            assert!(both_one.expert_slices(2).is_none());
+            assert_eq!(c0.len(), codes.len() / EXPERTS);
+            assert_eq!(s0.len(), scales.len() / EXPERTS);
+            assert_eq!(f0, 1.0);
+            assert_eq!(f1, 1.0);
+            assert_eq!(c0, &codes[..c0.len()]);
+            assert_eq!(c1, &codes[c0.len()..]);
+            assert_eq!(s0, &scales[..s0.len()]);
+            assert_eq!(s1, &scales[s0.len()..]);
+
             if format == mcf::ExpertFormat::NvFp4 {
-                // Only expert 1's factor changes, so only its rows may move.
-                let scaled = flat([1.0, 0.5]);
-                assert_eq!(
-                    both_one[..half],
-                    scaled[..half],
-                    "expert 0's rows must not depend on expert 1's factor"
-                );
-                assert_ne!(
-                    both_one[half..],
-                    scaled[half..],
-                    "expert 1's rows must follow its own factor"
-                );
+                let scaled = build([1.0, 0.5]);
+                assert_eq!(scaled.expert_slices(0).unwrap().2, 1.0);
+                assert_eq!(scaled.expert_slices(1).unwrap().2, 0.5);
             }
-            assert!(
-                both_one.chunks(2).any(|pair| pair != [0, 0]),
-                "the decode produced no values"
-            );
         }
     }
 
