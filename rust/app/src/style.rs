@@ -1,9 +1,19 @@
-//! Terminal styling for streamed output.
+//! Where a run's output goes, and what it looks like there.
 //!
-//! The reasoning splitter already marks each delta as [`DeltaKind::Reasoning`]
-//! or [`DeltaKind::Content`]; this decides how that difference looks. It exists
-//! because a model that thinks out loud otherwise prints one undifferentiated
-//! wall of text, with the plan and the answer in the same ink.
+//! One decision, made once at startup from `stdout.is_terminal()`, separates the
+//! answer from everything else:
+//!
+//! | | thinking, diagnostics, stats | the answer |
+//! | --- | --- | --- |
+//! | interactive | stdout, styled | stdout, styled |
+//! | piped or redirected | **stderr** | stdout, plain Markdown, no ANSI |
+//!
+//! So `mantle run ... > essay.md` and `mantle run ... | wl-copy` carry the answer
+//! and nothing else, with no `--raw` or `--no-stats` flag to remember. Reasoning
+//! deltas arrive already separated from content by the decoding crate.
+
+use std::io::{IsTerminal, Write};
+use std::time::Instant;
 
 use mantle_decoding::reasoning::DeltaKind;
 
@@ -24,12 +34,6 @@ pub struct ReasoningStyle {
 }
 
 impl ReasoningStyle {
-    /// Colour only on a terminal, and only when `NO_COLOR` is unset, so a pipe,
-    /// a log file or a test sees the same bytes as before.
-    pub fn auto() -> Self {
-        Self::new(use_colour())
-    }
-
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
@@ -64,16 +68,93 @@ impl ReasoningStyle {
             }
         }
     }
+}
 
-    /// Closes an unterminated thinking block, for a stream cut off by the token
-    /// limit while the model was still reasoning.
-    pub fn finish(&mut self) -> String {
-        if !(self.enabled && self.in_reasoning) {
-            return String::new();
+/// Everything printed for one run, and where each kind of it belongs.
+///
+/// Constructed once, from the terminal check, so the streams cannot disagree
+/// with the styling: a run either has a terminal to decorate or a stdout worth
+/// keeping clean, never both.
+pub struct Output {
+    tty: bool,
+    style: ReasoningStyle,
+    thinking_started: Option<Instant>,
+    thinking_chars: usize,
+}
+
+impl Output {
+    pub fn detect() -> Self {
+        let tty = std::io::stdout().is_terminal();
+        Self {
+            tty,
+            style: ReasoningStyle::new(tty && colour_allowed(tty, no_color(), term_dumb())),
+            thinking_started: None,
+            thinking_chars: 0,
         }
-        self.in_reasoning = false;
-        format!("\n{REASONING}[End thinking]{RESET}\n")
     }
+
+    /// The answer. Always stdout, never styled.
+    pub fn content(&self, text: &str) {
+        print!("{text}");
+    }
+
+    /// A reasoning delta: a styled live preview on a terminal, raw text on
+    /// stderr when stdout is redirected.
+    pub fn reasoning(&mut self, text: &str) {
+        self.thinking_started.get_or_insert_with(Instant::now);
+        self.thinking_chars += text.chars().count();
+        if self.tty {
+            print!("{}", self.style.render(DeltaKind::Reasoning, text));
+            let _ = std::io::stdout().flush();
+        } else {
+            let _ = std::io::stderr().write_all(text.as_bytes());
+            let _ = std::io::stderr().flush();
+        }
+    }
+
+    /// Closes the block: the marker, then a one-line summary of what it cost.
+    pub fn end_thinking(&mut self) {
+        let Some(started) = self.thinking_started.take() else {
+            return;
+        };
+        print!("{}", self.style.render(DeltaKind::Content, ""));
+        if self.tty {
+            let secs = started.elapsed().as_secs_f64();
+            println!(
+                "{REASONING}[thought {} chars in {secs:.1} s]{RESET}",
+                self.thinking_chars
+            );
+        }
+        self.thinking_chars = 0;
+    }
+
+    /// The run's figures: a rule and a dim table on a terminal, the plain line on
+    /// stderr when stdout is redirected.
+    pub fn summary(&self, summary: &RunSummary) {
+        let text = render_summary(summary, self.tty && self.style.enabled());
+        if self.tty {
+            print!("{}{text}", rule());
+        } else {
+            eprint!("{text}");
+        }
+    }
+}
+
+/// A line that is not part of the answer: the token echo, progress notes.
+///
+/// Kept as a free function because it is called before a run's [`Output`] exists,
+/// and two `Output`s could disagree about the terminal.
+pub fn diagnostic(text: &str) {
+    if std::io::stdout().is_terminal() {
+        println!("{text}");
+    } else {
+        eprintln!("{text}");
+    }
+}
+
+/// A horizontal rule above the footer, so it does not read as part of the answer.
+fn rule() -> String {
+    format!("{REASONING}{}{RESET}\n", "─".repeat(58))
 }
 
 /// Everything a run reports about itself.
@@ -159,14 +240,14 @@ pub fn render_summary(summary: &RunSummary, colour: bool) -> String {
     out
 }
 
-/// Whether stdout is a terminal and colour is not switched off.
-fn use_colour() -> bool {
-    use std::io::IsTerminal;
-    colour_allowed(
-        std::io::stdout().is_terminal(),
-        std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()),
-        std::env::var("TERM").is_ok_and(|term| term == "dumb"),
-    )
+/// `NO_COLOR` set to anything non-empty.
+fn no_color() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+}
+
+/// `TERM=dumb`, where escape sequences are noise.
+fn term_dumb() -> bool {
+    std::env::var("TERM").is_ok_and(|term| term == "dumb")
 }
 
 /// The decision itself, so it can be tested without a terminal.
@@ -199,7 +280,11 @@ mod tests {
     fn a_stream_that_never_thinks_is_untouched() {
         let mut style = ReasoningStyle::new(true);
         assert_eq!(style.render(DeltaKind::Content, "plain"), "plain");
-        assert_eq!(style.finish(), "");
+        assert_eq!(
+            style.render(DeltaKind::Content, ""),
+            "",
+            "no block to close, so no marker"
+        );
     }
 
     #[test]
@@ -207,16 +292,21 @@ mod tests {
         let mut style = ReasoningStyle::new(false);
         assert_eq!(style.render(DeltaKind::Reasoning, "plan"), "plan");
         assert_eq!(style.render(DeltaKind::Content, "answer"), "answer");
-        assert_eq!(style.finish(), "");
+        assert_eq!(style.render(DeltaKind::Content, ""), "");
     }
 
     #[test]
-    fn a_cut_off_thinking_block_is_closed_on_finish() {
+    fn an_empty_content_delta_closes_an_unterminated_block() {
+        // What Output::end_thinking does when generation stops mid-thought.
         let mut style = ReasoningStyle::new(true);
         let _ = style.render(DeltaKind::Reasoning, "still planning");
-        let closing = style.finish();
+        let closing = style.render(DeltaKind::Content, "");
         assert!(closing.contains("[End thinking]"));
-        assert_eq!(style.finish(), "", "closing twice adds nothing");
+        assert_eq!(
+            style.render(DeltaKind::Content, ""),
+            "",
+            "closing twice adds nothing"
+        );
     }
 
     fn sample() -> RunSummary {

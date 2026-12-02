@@ -373,7 +373,11 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
         .ends_with("<think>");
     let token_ids: Vec<u32> = tokenizer.encode(&prompt_text)?;
     if cli.show_tokens {
-        println!("Input tokens ({}): {token_ids:?}", token_ids.len());
+        // A diagnostic: it must not land in a redirected answer.
+        style::diagnostic(&format!(
+            "Input tokens ({}): {token_ids:?}",
+            token_ids.len()
+        ));
     }
     let tokens: Vec<i32> = token_ids.iter().map(|&id| id as i32).collect();
 
@@ -713,15 +717,22 @@ fn generate<M: GenModel, D: GenDecoder>(
     if reasoning_enabled && cli.reasoning_budget >= 0 {
         splitter.set_reasoning_budget(cli.reasoning_budget);
     }
-    let mut style = style::ReasoningStyle::auto();
+    let mut output = style::Output::detect();
     let (all_tokens, stats) = {
         let mut stream = |text: &str| {
             if reasoning_enabled {
                 for delta in splitter.push(text) {
-                    print!("{}", style.render(delta.kind, &delta.text));
+                    match delta.kind {
+                        mantle_decoding::reasoning::DeltaKind::Reasoning => {
+                            output.reasoning(&delta.text)
+                        }
+                        mantle_decoding::reasoning::DeltaKind::Content => {
+                            output.content(&delta.text)
+                        }
+                    }
                 }
             } else {
-                print!("{text}");
+                output.content(text);
             }
             let _ = stdout.flush();
         };
@@ -733,10 +744,13 @@ fn generate<M: GenModel, D: GenDecoder>(
     };
     if reasoning_enabled {
         for delta in splitter.flush() {
-            print!("{}", style.render(delta.kind, &delta.text));
+            match delta.kind {
+                mantle_decoding::reasoning::DeltaKind::Reasoning => output.reasoning(&delta.text),
+                mantle_decoding::reasoning::DeltaKind::Content => output.content(&delta.text),
+            }
         }
     }
-    print!("{}", style.finish());
+    output.end_thinking();
     println!();
 
     let total = started.elapsed().as_secs_f64();
@@ -763,7 +777,7 @@ fn generate<M: GenModel, D: GenDecoder>(
         total_secs: total,
         context: all_tokens.len(),
     };
-    print!("{}", style::render_summary(&summary, style.enabled()));
+    output.summary(&summary);
 
     Ok(())
 }
