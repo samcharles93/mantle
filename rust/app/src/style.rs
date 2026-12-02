@@ -88,7 +88,12 @@ impl Output {
     }
 
     /// The answer. Always stdout, always the model's own bytes.
-    pub fn content(&self, text: &str) {
+    ///
+    /// The first content delta also closes the thinking trace: that transition is
+    /// the end of the block, and waiting for the end of generation left the
+    /// ticker printing stale lines through the answer.
+    pub fn content(&mut self, text: &str) {
+        self.end_thinking();
         print!("{text}");
         let _ = std::io::stdout().flush();
     }
@@ -210,6 +215,12 @@ impl Trace {
         if state.tail.chars().count() > TAIL_CHARS {
             let excess = state.tail.chars().count() - TAIL_CHARS;
             state.tail = state.tail.chars().skip(excess).collect();
+            // Dropping the first partial word keeps a line from starting mid-word
+            // ("ural significance"), which reads like corruption rather than a
+            // window onto the text.
+            if let Some(space) = state.tail.find(' ') {
+                state.tail = state.tail[space + 1..].to_string();
+            }
         }
     }
 
@@ -469,6 +480,20 @@ mod tests {
         assert!(lines[2].contains("total"));
         assert!(lines[3].contains("context") && lines[3].contains("1664 tok"));
         assert!(!block.contains('\x1b'), "styling is the caller's job");
+    }
+
+    #[test]
+    fn the_tail_starts_on_a_word_boundary() {
+        let trace = Trace::start(Duration::from_secs(3600));
+        trace.push("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo");
+        let tail = trace.state.lock().expect("tail").tail.clone();
+        assert!(!tail.starts_with(' '), "{tail:?}");
+        assert!(
+            !tail.starts_with("lpha"),
+            "a partial word was kept: {tail:?}"
+        );
+        assert!(tail.chars().count() <= TAIL_CHARS, "{tail:?}");
+        drop(trace);
     }
 
     /// The ticker is the one piece with a thread and a clock, so it gets a test
