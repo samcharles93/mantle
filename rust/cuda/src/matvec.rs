@@ -1690,3 +1690,228 @@ pub fn quant_matvec_q4_batch_mma_hilo(
         BatchEngine::MmaHilo,
     )
 }
+
+/// Native `NVFP4` matvec: `y[r] = dot(W[r, ..], x[..])`, decoding E2M1 codes,
+/// E4M3 scales (per 16), and `factor` directly in registers.
+pub fn nvfp4_matvec_f32(
+    cuda: &Cuda,
+    codes: &DeviceBuffer,
+    scales: &DeviceBuffer,
+    factor: f32,
+    x: &DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    cols: usize,
+) -> Result<(), CudaError> {
+    let op = "nvfp4_matvec_f32";
+    if rows == 0 || cols == 0 {
+        return Ok(());
+    }
+    if !cols.is_multiple_of(16) {
+        return Err(CudaError::invalid(
+            op,
+            format!("cols {cols} must be a multiple of 16"),
+        ));
+    }
+    require_dtype(op, codes, DType::U8, "codes")?;
+    require_dtype(op, scales, DType::U8, "scales")?;
+    require_dtype(op, x, DType::F32, "x")?;
+    require_dtype(op, y, DType::F32, "y")?;
+    let need_codes = rows
+        .checked_mul(cols / 2)
+        .ok_or_else(|| CudaError::invalid(op, "codes size overflows usize"))?;
+    let need_scales = rows
+        .checked_mul(cols / 16)
+        .ok_or_else(|| CudaError::invalid(op, "scales size overflows usize"))?;
+    require(op, codes, need_codes, "codes")?;
+    require(op, scales, need_scales, "scales")?;
+    require(op, x, cols, "x")?;
+    require(op, y, rows, "y")?;
+
+    let status = unsafe {
+        ffi::mantleCudaNvfp4MatVecF32(
+            codes.u8_const(op)?,
+            scales.u8_const(op)?,
+            factor,
+            x.f32_const(op)?,
+            y.f32_ptr(op)?,
+            dim(op, "rows", rows)?,
+            dim(op, "cols", cols)?,
+            cuda.stream,
+        )
+    };
+    check(status, op)
+}
+
+/// Native `MXFP8` matvec: `y[r] = dot(W[r, ..], x[..])`, decoding E4M3 codes
+/// and E8M0 scales (per 32) directly in registers.
+pub fn mxfp8_matvec_f32(
+    cuda: &Cuda,
+    codes: &DeviceBuffer,
+    scales: &DeviceBuffer,
+    x: &DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    cols: usize,
+) -> Result<(), CudaError> {
+    let op = "mxfp8_matvec_f32";
+    if rows == 0 || cols == 0 {
+        return Ok(());
+    }
+    if !cols.is_multiple_of(32) {
+        return Err(CudaError::invalid(
+            op,
+            format!("cols {cols} must be a multiple of 32"),
+        ));
+    }
+    require_dtype(op, codes, DType::U8, "codes")?;
+    require_dtype(op, scales, DType::U8, "scales")?;
+    require_dtype(op, x, DType::F32, "x")?;
+    require_dtype(op, y, DType::F32, "y")?;
+    let need_codes = rows
+        .checked_mul(cols)
+        .ok_or_else(|| CudaError::invalid(op, "codes size overflows usize"))?;
+    let need_scales = rows
+        .checked_mul(cols / 32)
+        .ok_or_else(|| CudaError::invalid(op, "scales size overflows usize"))?;
+    require(op, codes, need_codes, "codes")?;
+    require(op, scales, need_scales, "scales")?;
+    require(op, x, cols, "x")?;
+    require(op, y, rows, "y")?;
+
+    let status = unsafe {
+        ffi::mantleCudaMxfp8MatVecF32(
+            codes.u8_const(op)?,
+            scales.u8_const(op)?,
+            x.f32_const(op)?,
+            y.f32_ptr(op)?,
+            dim(op, "rows", rows)?,
+            dim(op, "cols", cols)?,
+            cuda.stream,
+        )
+    };
+    check(status, op)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const E2M1: [f32; 16] = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ];
+
+    fn e4m3_to_f32(bits: u8) -> f32 {
+        let sign = if bits & 0x80 != 0 { -1.0f32 } else { 1.0f32 };
+        let exp = i32::from((bits >> 3) & 0x0F);
+        let man = u32::from(bits & 0x7);
+        if exp == 0 {
+            return sign * (man as f32) * (1.0 / 512.0);
+        }
+        if exp == 0x0F && man == 0x7 {
+            return f32::NAN;
+        }
+        let p = exp - 7;
+        let scale = if p >= -126 {
+            f32::from_bits(((p + 127) as u32) << 23)
+        } else {
+            f32::from_bits(1u32 << (p + 149))
+        };
+        sign * (1.0 + man as f32 / 8.0) * scale
+    }
+
+    fn e8m0_to_f32(bits: u8) -> f32 {
+        if bits == 0 {
+            f32::from_bits(1 << 22)
+        } else {
+            f32::from_bits(u32::from(bits) << 23)
+        }
+    }
+
+    fn upload_u8(cuda: &Cuda, data: &[u8]) -> DeviceBuffer {
+        let buf = cuda.alloc_u8(data.len()).expect("alloc u8");
+        buf.upload_u8(cuda, data).expect("upload u8");
+        buf
+    }
+
+    #[test]
+    fn native_nvfp4_and_mxfp8_matvec_match_f32_reference() {
+        let cuda = Cuda::new().expect("cuda device");
+        let rows = 67usize;
+        let cols = 544usize;
+        let x: Vec<f32> = (0..cols).map(|i| ((i % 13) as f32 - 6.0) * 0.125).collect();
+        let d_x = cuda.alloc_from(&x).expect("upload x");
+
+        let nv_codes: Vec<u8> = (0..rows * cols / 2)
+            .map(|i| (((i * 7 + 3) & 0x0F) << 4) as u8 | ((i * 5 + 1) & 0x0F) as u8)
+            .collect();
+        let nv_scales: Vec<u8> = (0..rows * cols / 16)
+            .map(|i| if i % 3 == 0 { 0x38 } else { 0x30 })
+            .collect();
+        let factor = 0.375f32;
+        let d_nv_codes = upload_u8(&cuda, &nv_codes);
+        let d_nv_scales = upload_u8(&cuda, &nv_scales);
+        let mut d_y = cuda.alloc_f32(rows).expect("alloc y");
+        nvfp4_matvec_f32(
+            &cuda,
+            &d_nv_codes,
+            &d_nv_scales,
+            factor,
+            &d_x,
+            &mut d_y,
+            rows,
+            cols,
+        )
+        .expect("nvfp4_matvec_f32");
+        let mut got = vec![0.0f32; rows];
+        d_y.download(&cuda, &mut got).expect("download nv y");
+        for r in 0..rows {
+            let mut want = 0.0f32;
+            for b in 0..(cols / 16) {
+                let s = e4m3_to_f32(nv_scales[r * (cols / 16) + b]) * factor;
+                for i in 0..8 {
+                    let byte = nv_codes[r * (cols / 2) + b * 8 + i];
+                    let lo = E2M1[usize::from(byte & 0x0F)];
+                    let hi = E2M1[usize::from(byte >> 4)];
+                    want += s * (lo * x[b * 16 + i * 2] + hi * x[b * 16 + i * 2 + 1]);
+                }
+            }
+            assert!(
+                (got[r] - want).abs() <= 1e-4,
+                "NVFP4 row {r}: got {}, want {want}",
+                got[r]
+            );
+        }
+
+        let mx_codes: Vec<u8> = (0..rows * cols)
+            .map(|i| match i % 5 {
+                0 => 0x38,
+                1 => 0x40,
+                2 => 0xb8,
+                3 => 0x05,
+                _ => 0x30,
+            })
+            .collect();
+        let mx_scales: Vec<u8> = (0..rows * cols / 32).map(|i| 125 + (i % 5) as u8).collect();
+        let d_mx_codes = upload_u8(&cuda, &mx_codes);
+        let d_mx_scales = upload_u8(&cuda, &mx_scales);
+        mxfp8_matvec_f32(&cuda, &d_mx_codes, &d_mx_scales, &d_x, &mut d_y, rows, cols)
+            .expect("mxfp8_matvec_f32");
+        d_y.download(&cuda, &mut got).expect("download mx y");
+        for r in 0..rows {
+            let mut want = 0.0f32;
+            for b in 0..(cols / 32) {
+                let s = e8m0_to_f32(mx_scales[r * (cols / 32) + b]);
+                for i in 0..32 {
+                    let w = e4m3_to_f32(mx_codes[r * cols + b * 32 + i]);
+                    want += w * s * x[b * 32 + i];
+                }
+            }
+            assert!(
+                (got[r] - want).abs() <= 1e-4,
+                "MXFP8 row {r}: got {}, want {want}",
+                got[r]
+            );
+        }
+    }
+}
