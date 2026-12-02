@@ -753,11 +753,18 @@ fn generate<M: GenModel, D: GenDecoder>(
     } else {
         0.0
     };
-    println!(
-        "Stats: {tps:.2} gen TPS ({generated} tokens in {gen_secs:.2}s), {prompt_tps:.2} prompt TPS ({} tokens in {prompt_secs:.2}s), total {total:.2}s, context {}",
-        stats.prompt_tokens,
-        all_tokens.len()
-    );
+    let summary = style::RunSummary {
+        gen_tps: tps,
+        gen_tokens: generated,
+        gen_secs,
+        prompt_tps,
+        prompt_tokens: stats.prompt_tokens,
+        prompt_secs,
+        total_secs: total,
+        context: all_tokens.len(),
+    };
+    print!("{}", style::render_summary(&summary, style.enabled()));
+
     Ok(())
 }
 

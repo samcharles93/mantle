@@ -76,6 +76,89 @@ impl ReasoningStyle {
     }
 }
 
+/// Everything a run reports about itself.
+pub struct RunSummary {
+    pub gen_tps: f64,
+    pub gen_tokens: usize,
+    pub gen_secs: f64,
+    pub prompt_tps: f64,
+    pub prompt_tokens: usize,
+    pub prompt_secs: f64,
+    pub total_secs: f64,
+    pub context: usize,
+}
+
+impl ReasoningStyle {
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+}
+
+/// The run's figures, one line when piped and a small table on a terminal.
+///
+/// The one-line form is kept byte for byte: `scripts/extract_model_output.sh`
+/// filters it by prefix, and a log should not depend on who read it.
+pub fn render_summary(summary: &RunSummary, colour: bool) -> String {
+    let RunSummary {
+        gen_tps,
+        gen_tokens,
+        gen_secs,
+        prompt_tps,
+        prompt_tokens,
+        prompt_secs,
+        total_secs,
+        context,
+    } = *summary;
+    let plain = format!(
+        "Stats: {gen_tps:.2} gen TPS ({gen_tokens} tokens in {gen_secs:.2}s), \
+         {prompt_tps:.2} prompt TPS ({prompt_tokens} tokens in {prompt_secs:.2}s), \
+         total {total_secs:.2}s, context {context}\n"
+    );
+    if !colour {
+        return plain;
+    }
+    // Right-aligned columns read down the tps column, which is the number a run
+    // is compared on. Seconds stay visible because they are the honest figure
+    // when a model reasons: tokens/s excludes everything before the first token.
+    let rows = [
+        (
+            "gen",
+            format!("{gen_tps:.2} tok/s"),
+            format!("{gen_tokens} tok"),
+            format!("{gen_secs:.2} s"),
+        ),
+        (
+            "prompt",
+            format!("{prompt_tps:.2} tok/s"),
+            format!("{prompt_tokens} tok"),
+            format!("{prompt_secs:.2} s"),
+        ),
+        (
+            "total",
+            String::new(),
+            String::new(),
+            format!("{total_secs:.2} s"),
+        ),
+        (
+            "context",
+            String::new(),
+            format!("{context} tok"),
+            String::new(),
+        ),
+    ];
+    let label = rows.iter().map(|row| row.0.len()).max().unwrap_or(0);
+    let tps = rows.iter().map(|row| row.1.len()).max().unwrap_or(0);
+    let tokens = rows.iter().map(|row| row.2.len()).max().unwrap_or(0);
+    let secs = rows.iter().map(|row| row.3.len()).max().unwrap_or(0);
+    let mut out = String::from("\n");
+    for (name, rate, count, time) in rows {
+        out.push_str(&format!(
+            "{REASONING}  {name:<label$}  {rate:>tps$}  {count:>tokens$}  {time:>secs$}{RESET}\n"
+        ));
+    }
+    out
+}
+
 /// Whether stdout is a terminal and colour is not switched off.
 fn use_colour() -> bool {
     use std::io::IsTerminal;
@@ -134,6 +217,45 @@ mod tests {
         let closing = style.finish();
         assert!(closing.contains("[End thinking]"));
         assert_eq!(style.finish(), "", "closing twice adds nothing");
+    }
+
+    fn sample() -> RunSummary {
+        RunSummary {
+            gen_tps: 61.77,
+            gen_tokens: 1649,
+            gen_secs: 26.69,
+            prompt_tps: 148.1,
+            prompt_tokens: 15,
+            prompt_secs: 0.1,
+            total_secs: 26.8,
+            context: 1664,
+        }
+    }
+
+    #[test]
+    fn the_plain_summary_is_the_line_the_logs_already_parse() {
+        let line = render_summary(&sample(), false);
+        assert_eq!(
+            line,
+            "Stats: 61.77 gen TPS (1649 tokens in 26.69s), 148.10 prompt TPS (15 tokens in 0.10s), \
+             total 26.80s, context 1664\n"
+        );
+    }
+
+    #[test]
+    fn the_styled_summary_is_one_row_per_figure() {
+        let block = render_summary(&sample(), true);
+        let lines: Vec<&str> = block.trim_end().lines().collect();
+        assert_eq!(lines.len(), 5, "blank line, four rows: {block:?}");
+        assert!(lines[0].is_empty());
+        assert!(lines[1].contains("gen") && lines[1].contains("61.77 tok/s"));
+        assert!(lines[2].contains("prompt") && lines[2].contains("148.10 tok/s"));
+        assert!(lines[3].contains("total") && lines[3].contains("26.80 s"));
+        assert!(lines[4].contains("context") && lines[4].contains("1664 tok"));
+        assert!(
+            lines[1].starts_with(REASONING),
+            "dim, like the thinking block"
+        );
     }
 
     #[test]
