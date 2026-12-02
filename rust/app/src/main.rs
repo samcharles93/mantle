@@ -166,6 +166,11 @@ struct RunArgs {
     #[arg(long = "reasoning-budget", default_value_t = -1)]
     reasoning_budget: i32,
 
+    /// Stream the thinking trace dim instead of printing progress lines, so the
+    /// reasoning stays on screen for debugging.
+    #[arg(long = "show-thinking", alias = "verbose-thinking")]
+    show_thinking: bool,
+
     /// Reasoning format: "auto" splits <think> blocks, "none" prints raw text
     #[arg(long = "reasoning-format", default_value = "auto")]
     reasoning_format: String,
@@ -717,7 +722,11 @@ fn generate<M: GenModel, D: GenDecoder>(
     if reasoning_enabled && cli.reasoning_budget >= 0 {
         splitter.set_reasoning_budget(cli.reasoning_budget);
     }
-    let mut output = style::Output::detect();
+    let mode = match cli.show_thinking {
+        true => style::ThinkingMode::Verbose,
+        false => style::ThinkingMode::Progress,
+    };
+    let mut output = style::Output::detect(mode);
     let (all_tokens, stats) = {
         let mut stream = |text: &str| {
             if reasoning_enabled {
