@@ -30,27 +30,23 @@ pub fn display_tags(template: &str) -> DisplayTags {
     if literals.is_empty() {
         return DisplayTags::default();
     }
-    // The reasoning tag is the literal concatenated with `reasoning_content`;
-    // the one after it on the same expression closes the block.
-    let (thinking_open, thinking_close) = match reasoning_marker(template) {
-        Some(at) => {
-            let before = literals
-                .iter()
-                .filter(|(pos, _, _)| *pos < at)
-                .max_by_key(|(pos, _, _)| *pos)
-                .map(|(_, token, _)| token.clone());
-            let after = literals
-                .iter()
-                .filter(|(pos, _, _)| *pos > at)
-                .min_by_key(|(pos, _, _)| *pos)
-                .map(|(_, token, _)| token.clone());
-            (before, after)
-        }
-        None => (None, None),
-    };
+    // The block is the pair of literals that wrap the reasoning field on the
+    // same line. Anchoring on the field's first mention is not enough: a template
+    // tests `is defined` on it before it wraps it, and the literal before that
+    // guard belongs to an earlier message.
+    let (thinking_open, thinking_close) = reasoning_block(template, &literals);
+    // Only the markers that wrap a message: a template also mentions tokens for
+    // features it may never use (tools, images), and stripping those from an
+    // answer would eat text that legitimately talks about them.
+    let wrapping = wrapping_lines(template);
     let mut framing: Vec<String> = Vec::new();
-    for (_, token, _) in literals {
-        if Some(&token) == thinking_open.as_ref() || framing.contains(&token) {
+    for (position, token, _) in literals {
+        if Some(&token) == thinking_open.as_ref()
+            || framing.contains(&token)
+            || !wrapping
+                .iter()
+                .any(|(start, end)| position >= *start && position < *end)
+        {
             continue;
         }
         framing.push(token);
@@ -62,11 +58,53 @@ pub fn display_tags(template: &str) -> DisplayTags {
     }
 }
 
-/// Position of the template's own reference to a message's reasoning.
-fn reasoning_marker(template: &str) -> Option<usize> {
-    template
-        .find("reasoning_content")
-        .or_else(|| template.find("reasoning_text"))
+/// Byte ranges of the lines that wrap a message field.
+fn wrapping_lines(template: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    for line in template.split_inclusive('\n') {
+        let end = start + line.len();
+        let wraps = [
+            "message.content",
+            "message.role",
+            "reasoning_content",
+            "message",
+        ]
+        .iter()
+        .any(|field| line.contains(field));
+        if wraps {
+            ranges.push((start, end));
+        }
+        start = end;
+    }
+    ranges
+}
+
+/// The literals that wrap a message's reasoning, when the template wraps it.
+fn reasoning_block(
+    template: &str,
+    literals: &[(usize, String, ())],
+) -> (Option<String>, Option<String>) {
+    let mut line_start = 0usize;
+    for (index, line) in template.split_inclusive('\n').enumerate() {
+        let line_end = line_start + line.len();
+        if line.contains("reasoning_content") || line.contains("reasoning_text") {
+            let on_line: Vec<&(usize, String, ())> = literals
+                .iter()
+                .filter(|(pos, _, _)| *pos >= line_start && *pos < line_end)
+                .collect();
+            if on_line.len() >= 2 {
+                let open = on_line.first().map(|(_, token, _)| token.clone());
+                let close = on_line.last().map(|(_, token, _)| token.clone());
+                if open != close {
+                    return (open, close);
+                }
+            }
+        }
+        let _ = index;
+        line_start = line_end;
+    }
+    (None, None)
 }
 
 /// Every quoted `<...>` token in the source, with its position.
@@ -131,6 +169,21 @@ mod tests {
     }
 
     #[test]
+    fn a_guard_that_mentions_the_field_does_not_win() {
+        // Inkling tests `is defined` on the field a line before it wraps it; the
+        // literal before that guard belongs to the effort message, not the block.
+        let template = r#"
+{{- "<|message_system|><|content_text|>Thinking effort level: " -}}{{- "<|end_message|>" -}}
+{%- if message.role == "assistant" and message.reasoning_content is defined -%}
+    {{- rtok ~ "<|content_thinking|>" ~ message.reasoning_content ~ "<|end_message|>" -}}
+{%- endif -%}
+"#;
+        let tags = display_tags(template);
+        assert_eq!(tags.thinking_open.as_deref(), Some("<|content_thinking|>"));
+        assert_eq!(tags.thinking_close.as_deref(), Some("<|end_message|>"));
+    }
+
+    #[test]
     fn every_framing_token_is_collected_but_the_thinking_one() {
         let tags = display_tags(INKLING);
         for token in [
@@ -159,11 +212,40 @@ mod tests {
     }
 
     #[test]
-    fn a_chatml_template_keeps_think_out_of_the_framing() {
-        // `<think>` is a literal but not a `<|…|>` marker; the ChatML default
-        // handles it, and nothing is stripped from the answer.
-        let tags = display_tags(r#"{% if enable_thinking %}<think>{% endif %}"#);
-        assert!(tags.framing.is_empty(), "{:?}", tags.framing);
+    fn a_chatml_template_has_no_block_and_keeps_its_feature_tokens() {
+        // `im_start`/`im_end` wrap the message and are stripped; `<tools>` is a
+        // feature the answer may legitimately mention, so it is not.
+        let template = r#"
+{%- if tools -%}{{- "<tools>" -}}{%- endif -%}
+{{- "<|im_start|>" ~ message.role ~ "\n" ~ message.content ~ "<|im_end|>" -}}
+"#;
+        let tags = display_tags(template);
         assert_eq!(tags.thinking_open, None);
+        assert!(tags.framing.iter().any(|t| t == "<|im_start|>"), "{tags:?}");
+        assert!(
+            !tags.framing.iter().any(|t| t == "<tools>"),
+            "a feature token is not framing: {tags:?}"
+        );
+    }
+
+    #[test]
+    fn the_derived_tags_split_an_inkling_stream() {
+        // End to end for the differentiator: the tags read from the template are
+        // the tags the splitter uses, so reasoning is dim and the answer plain.
+        let tags = display_tags(INKLING);
+        let open = tags.thinking_open.expect("open");
+        let close = tags.thinking_close.expect("close");
+        let mut splitter = mantle_decoding::reasoning::Splitter::with_tags(
+            mantle_decoding::reasoning::ThinkTags::new(open, close),
+        );
+        let stream = "<|message_model|><|content_thinking|>two times three is six<|end_message|><|message_model|><|content_text|>6";
+        let deltas = splitter.push(stream);
+        let kinds: Vec<mantle_decoding::reasoning::DeltaKind> =
+            deltas.iter().map(|d| d.kind).collect();
+        assert!(
+            kinds.contains(&mantle_decoding::reasoning::DeltaKind::Reasoning)
+                && kinds.contains(&mantle_decoding::reasoning::DeltaKind::Content),
+            "{kinds:?}"
+        );
     }
 }
