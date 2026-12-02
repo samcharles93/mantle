@@ -86,6 +86,15 @@ impl Model for Runner {
         }
     }
 
+    fn prefill_stats(&self) -> Option<&crate::prefill::PrefillStats> {
+        match self {
+            Self::Dense(model) => Some(model.prefill_stats()),
+            // The looped decoder runs its own pass and does not record the
+            // batching decision yet.
+            Self::Inkling(_) => None,
+        }
+    }
+
     fn prefill_embeds(
         &mut self,
         ids: &[i32],

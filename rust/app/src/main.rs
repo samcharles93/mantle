@@ -690,9 +690,15 @@ fn resolve_cuda_fallback(
             Ok(Some(format!("backend {label}: using CPU ({reason})")))
         }
         CudaLoadError::Failed(error) if backend == "cuda" => Err(error),
-        CudaLoadError::Failed(error) => {
-            Ok(cuda_built.then(|| format!("backend {label}: using CPU ({error})")))
-        }
+        CudaLoadError::Failed(error) => Ok(Some(match cuda_built {
+            true => format!("backend {label}: using CPU ({error})"),
+            // A CPU-only build cannot honour either backend, and staying silent
+            // about it costs whole measurement runs that look like CPU results.
+            false => format!(
+                "backend {label}: this build has no CUDA (just build-cuda); \
+                 running on the CPU"
+            ),
+        })),
     }
 }
 
@@ -772,6 +778,15 @@ fn load_cuda(_req: &BackendRequest<'_>, _load_opts: &LoadOptions) -> Result<Engi
     ))
 }
 
+/// Why the last prompt pass ran one token at a time, if it did.
+fn prefill_fallback<M: GenModel>(model: &M) -> Option<String> {
+    model
+        .prefill_stats()
+        .and_then(|stats| stats.fallback_reason.clone())
+        .map(|reason| reason.trim().to_string())
+        .filter(|reason| !reason.is_empty())
+}
+
 fn generate<M: GenModel, D: GenDecoder>(
     cli: &RunArgs,
     mut generator: Generator<M, D>,
@@ -839,6 +854,9 @@ fn generate<M: GenModel, D: GenDecoder>(
     output.end_thinking();
     println!();
 
+    if let Some(reason) = prefill_fallback(generator.model()) {
+        style::warning(&format!("prompt ran one token at a time: {reason}"));
+    }
     let total = started.elapsed().as_secs_f64();
     let gen_secs = stats.generation_duration.as_secs_f64();
     let prompt_secs = stats.prompt_duration.as_secs_f64();
@@ -1071,6 +1089,36 @@ mod tests {
             backend: "cpu".to_string(),
             ..config::Config::default()
         }
+    }
+
+    #[test]
+    fn a_build_without_cuda_says_so_under_auto() {
+        // Silence here is how a CPU-only build's numbers get read as GPU numbers.
+        let message =
+            resolve_cuda_fallback("auto", false, CudaLoadError::Failed("no driver".into()))
+                .expect("auto never fails")
+                .expect("a CPU-only build under auto has to warn");
+        assert!(message.contains("no CUDA"), "{message}");
+        assert!(message.contains("using the CPU") || message.contains("running on the CPU"));
+    }
+
+    #[test]
+    fn a_cuda_build_reports_the_real_failure_under_auto() {
+        let message =
+            resolve_cuda_fallback("auto", true, CudaLoadError::Failed("VRAM exhausted".into()))
+                .expect("auto never fails")
+                .expect("a device failure under auto falls back with its reason");
+        assert!(message.contains("VRAM exhausted"), "{message}");
+    }
+
+    #[test]
+    fn cuda_backend_aborts_when_the_build_has_cuda() {
+        let result =
+            resolve_cuda_fallback("cuda", true, CudaLoadError::Failed("VRAM exhausted".into()));
+        assert!(
+            result.is_err(),
+            "an explicit cuda request must not fall back"
+        );
     }
 
     #[test]
@@ -1353,13 +1401,18 @@ mod tests {
             Some("backend auto: using CPU (no CUDA device is visible)")
         );
 
+        // A build without CUDA used to fall back in silence, which is how a CPU
+        // run gets mistaken for a device one. It says so, and says how to build
+        // it, but still runs.
         let notice = resolve_cuda_fallback(
             "auto",
             false,
             CudaLoadError::Failed("this binary was built without CUDA".into()),
         )
-        .expect("auto without cuda feature must fall back quietly");
-        assert_eq!(notice, None);
+        .expect("auto without the cuda feature still runs")
+        .expect("and warns");
+        assert!(notice.contains("no CUDA"), "{notice}");
+        assert!(notice.contains("just build-cuda"), "{notice}");
     }
 
     #[cfg(feature = "cuda")]

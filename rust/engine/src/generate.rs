@@ -37,6 +37,15 @@ pub trait Model {
         Ok(logits)
     }
 
+    /// What the last prompt pass did, when the driver records it.
+    ///
+    /// A pass that refused to batch costs a decode step per prompt token, which
+    /// is the difference between a fast prompt and a slow one, so the reason is
+    /// worth surfacing rather than leaving in a struct nobody reads.
+    fn prefill_stats(&self) -> Option<&crate::prefill::PrefillStats> {
+        None
+    }
+
     /// Prefill with per-position input rows, parallel to `ids`: `Some(row)`
     /// replaces the token embedding at that position and `None` keeps it.
     ///
