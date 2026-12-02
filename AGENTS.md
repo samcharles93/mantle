@@ -134,16 +134,39 @@ propose a compliant alternative.
   `GOEXPERIMENT=simd go build -o bin/mantle ./cmd/mantle`, then regenerate the
   relevant `bin/mantle trace` outputs.
 
-## Required workflow before marking work complete
+## The gate
 
-- Run formatting:
-  - `gofmt ./...` (or `go fmt ./...` if that is the repo convention)
-- Run linting:
-  - `golangci-lint run`
-- Run tests:
-  - package-level tests for the changed area, then `go test ./...` for broader
-    changes
-- Builds are successful (including any relevant cross-checks for portability).
+One command, and it is what "done" means:
+
+| command | covers | needs |
+| --- | --- | --- |
+| `just check` | rustfmt (workspace + cuda crate), clippy `-D warnings` on both, the crate-layering check, the duplicate check, the TODO check, and the default test tier | nothing |
+| `just check-cuda` | the device tier: `rust/cuda` tests and clippy | a GPU |
+| `just test-full` | the Go-parity tier against the model corpus | `/work/models` |
+| `just wt-check [crate…]` | fmt, clippy and tests for only the crates changed since `main` | nothing |
+
+`just check` is the gate; the rest are tiers it deliberately does not cover.
+Never report a gate result you did not produce on that exact tree, and run the
+full gate on the merged tree even after a green `wt-check`, because a crate's own
+tests do not cover the crates that call it.
+
+Three checks in it are structural, not stylistic:
+
+- **`scripts/check_layering.py`** reads `cargo metadata` and holds the crate
+  dependency direction to the table in `rust/MAP.md`. A new edge, a crate that
+  leaves the workspace, or `mantle-gemm`/`mantle-attn` reappearing fails it. This
+  is the `depguard` idea: architecture as a check, not as prose.
+- **`scripts/dupcheck.py`** finds duplicated function bodies across the Rust and
+  CUDA sources, token-normalised, so a renamed copy still matches. `cargo clippy`
+  cannot do this and works one crate at a time. Deliberate copies go in
+  `scripts/dupcheck-allow.txt` with a reason.
+- **`scripts/check_todos.py`** rejects TODO/FIXME/HACK markers in source, because
+  tracked work belongs in the issue tracker. `shortcut:` comments are exempt: they
+  record a limit and its exit condition, which is the opposite of a placeholder.
+
+Tests must not depend on the ambient environment: `just` loads `.env`, so a test
+that reads `MANTLE_*` variables passes or fails depending on the caller's shell.
+Scrub them in the test (see `rust/app/tests/config_cmd.rs`).
 
 If you change anything about MCF structure, section semantics, alignment, or
 compatibility rules:

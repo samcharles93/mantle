@@ -35,6 +35,7 @@ mod paths;
 mod probe;
 mod quantize;
 mod show;
+mod text;
 mod trace;
 use tplparser::{Message, Value, render_prompt_template};
 
@@ -883,7 +884,13 @@ mod tests {
     #[test]
     fn config_values_apply_where_the_flag_was_not_set() {
         let args = applied(&[], &config_file());
-        assert_eq!(args.models_path.as_deref(), Some("/cfg/models"));
+        // `--models-path` carries `env = "MANTLE_MODELS_DIR"`, and an environment
+        // value outranks the config file (as in Go), so this expectation depends
+        // on the caller's environment. `just` loads `.env`, which sets it.
+        match std::env::var("MANTLE_MODELS_DIR") {
+            Ok(from_env) => assert_eq!(args.models_path.as_deref(), Some(from_env.as_str())),
+            Err(_) => assert_eq!(args.models_path.as_deref(), Some("/cfg/models")),
+        }
         assert_eq!(args.max_context, 2048);
         assert_eq!(args.steps, 64);
         assert_eq!(args.seed, 7);

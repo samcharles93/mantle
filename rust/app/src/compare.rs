@@ -19,6 +19,7 @@ use mantle_tokenizer::Tokenizer;
 use mantle_tokenizer::from_mcf::TokenizerPaths;
 use mcf::{File as McfFile, SectionType, TensorIndex};
 
+use crate::text::encode;
 use crate::{BackendRequest, Engine, prepare_model};
 
 /// Arguments for `mantle compare`, mirroring the Go flag set plus
@@ -214,15 +215,6 @@ fn load(
         Engine::Cuda(device) => device,
     };
     Ok((model, prepared.tokenizer))
-}
-
-fn encode(tokenizer: &Tokenizer, text: &str) -> Result<Vec<i32>, String> {
-    Ok(tokenizer
-        .encode(text)
-        .map_err(|e| e.to_string())?
-        .iter()
-        .map(|&id| id as i32)
-        .collect())
 }
 
 /// Runs the reference over every token but the last, keeping each position's

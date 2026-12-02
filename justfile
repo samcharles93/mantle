@@ -48,8 +48,58 @@ lint:
     cargo clippy --release --all-targets -- -D warnings
     cargo clippy --release --all-targets --manifest-path cuda/Cargo.toml -- -D warnings
 
-# lint, then the default test tier
-check: lint test
+# Crate dependency direction, from `cargo metadata` (rust/MAP.md as a gate)
+check-layering:
+    python3 ../scripts/check_layering.py
+
+# Duplicated function bodies across the Rust and CUDA sources (the `dupl` gate)
+check-dupes:
+    python3 ../scripts/dupcheck.py
+
+# TODO/FIXME/HACK markers in source, allowlist in scripts/todo-allow.txt
+check-todos:
+    python3 ../scripts/check_todos.py
+
+# The default gate: format, lint, architecture, duplication, placeholders, tests.
+# Run this before every commit; it is what CI would run if CI ran anything.
+check: lint check-layering check-dupes check-todos test
+
+# The device tier, which needs a GPU and is never covered by `check`
+check-cuda:
+    cargo test --release --manifest-path cuda/Cargo.toml
+    cargo clippy --release --all-targets --manifest-path cuda/Cargo.toml -- -D warnings
+
+# Fast loop: lint and test the crates whose sources changed since main, named as
+# directories (just wt-check app kernels). The full gate still runs once, on the
+# merged tree, because a crate's own tests do not cover the crates that call it.
+wt-check *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    base="$(git merge-base HEAD main 2>/dev/null || echo main)"
+    if [ -n "{{ args }}" ]; then
+        dirs="{{ args }}"
+    else
+        dirs="$( { git diff --name-only "$base"; git ls-files --others --exclude-standard; } \
+            | grep -E '^rust/[^/]+/' | cut -d/ -f2 | sort -u)"
+    fi
+    if [ -z "$dirs" ]; then
+        echo "wt-check: nothing changed since $base"
+        exit 0
+    fi
+    cargo fmt --all
+    for dir in $dirs; do
+        if [ ! -f "$dir/Cargo.toml" ]; then
+            continue
+        fi
+        if [ "$dir" = cuda ]; then
+            # Outside the workspace, and its tests need a GPU: not this loop.
+            echo "wt-check: skipping rust/cuda, use \`just check-cuda\`"
+            continue
+        fi
+        echo "wt-check: $dir"
+        cargo clippy --release --all-targets --no-deps --manifest-path "$dir/Cargo.toml" -- -D warnings
+        cargo test --manifest-path "$dir/Cargo.toml"
+    done
 
 # Run a test prompt (suffix selects a variant, e.g. `.k4`)
 run model suffix="": build

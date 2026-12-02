@@ -217,6 +217,16 @@ pub fn dot_blocks(q: &[i8], x: &[i16], out: &mut [i32]) {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn reduce_i32x8(v: std::arch::x86_64::__m256i) -> i32 {
+    let mut t = [0i32; 8];
+    // SAFETY: t is eight i32 wide.
+    unsafe { std::arch::x86_64::_mm256_storeu_si256(t.as_mut_ptr().cast(), v) };
+    // Integer addition is exact and associative, so this order is safe to keep.
+    t[0] + t[1] + t[2] + t[3] + t[4] + t[5] + t[6] + t[7]
+}
+
 mod avx2 {
     use core::arch::x86_64::*;
 
@@ -232,14 +242,6 @@ mod avx2 {
         unsafe { _mm256_loadu_si256(p as *const __m256i) }
     }
 
-    #[inline(always)]
-    unsafe fn reduce(v: __m256i) -> i32 {
-        let mut t = [0i32; 8];
-        // SAFETY: t is eight i32 wide.
-        unsafe { _mm256_storeu_si256(t.as_mut_ptr() as *mut __m256i, v) };
-        t[0] + t[1] + t[2] + t[3] + t[4] + t[5] + t[6] + t[7]
-    }
-
     #[target_feature(enable = "avx2")]
     pub unsafe fn dot_blocks(q: &[i8], x: &[i16], out: &mut [i32]) {
         // SAFETY: the caller checked both inputs hold `out.len() * 32`
@@ -253,7 +255,7 @@ mod avx2 {
                 let x1 = load_i16x16(x.as_ptr().add(base + 16));
                 let pair0 = _mm256_madd_epi16(q0, x0);
                 let pair1 = _mm256_madd_epi16(q1, x1);
-                *o = reduce(_mm256_add_epi32(pair0, pair1));
+                *o = super::reduce_i32x8(_mm256_add_epi32(pair0, pair1));
             }
         }
     }
@@ -339,16 +341,6 @@ mod vnni {
         unsafe { _mm256_loadu_si256(p as *const __m256i) }
     }
 
-    #[inline(always)]
-    unsafe fn reduce(v: __m256i) -> i32 {
-        let mut t = [0i32; 8];
-        // SAFETY: t is eight i32 wide.
-        unsafe { _mm256_storeu_si256(t.as_mut_ptr() as *mut __m256i, v) };
-        // Integer addition is exact and associative, so this order is safe to
-        // keep. The bit-exactness constraint is on the float scale combine.
-        t[0] + t[1] + t[2] + t[3] + t[4] + t[5] + t[6] + t[7]
-    }
-
     /// Same per-lane integer result as the AVX2 path: `vpdpwssd` accumulates the
     /// two pairwise products into one i32 lane, exactly what adding the two
     /// `vpmaddwd` results does.
@@ -370,7 +362,7 @@ mod vnni {
                     load_i8x16_as_i16(q.as_ptr().add(base + 16)),
                     load_i16x16(x.as_ptr().add(base + 16)),
                 );
-                *o = reduce(acc);
+                *o = super::reduce_i32x8(acc);
             }
         }
     }

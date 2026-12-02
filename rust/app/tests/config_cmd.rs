@@ -58,6 +58,15 @@ fn scratch(name: &str) -> PathBuf {
 
 fn run(xdg: &Path, args: &[&str], env: &[(&str, &str)]) -> (String, String, Option<i32>) {
     let mut command = Command::new(bin());
+    // The CLI takes `MANTLE_*` defaults from the environment, so scrub the
+    // ambient ones: otherwise the result depends on the caller's shell, and
+    // `just` loads a `.env` that sets several. Each case then supplies exactly
+    // the environment it means to test.
+    for (key, _) in std::env::vars() {
+        if key.starts_with("MANTLE_") {
+            command.env_remove(key);
+        }
+    }
     command.env("XDG_CONFIG_HOME", xdg).args(args);
     for (key, value) in env {
         command.env(key, value);

@@ -31,7 +31,6 @@ use mantle_engine::loader::LoadOptions;
 use mantle_engine::runner::Runner;
 use mantle_engine::taps;
 use mantle_kernels::gemm::quant::{QuantMat, dequantize_row};
-use mantle_tokenizer::Tokenizer;
 use mantle_tokenizer::from_mcf::TokenizerPaths;
 use mcf::{File, SectionType, TensorIndex};
 
@@ -39,6 +38,7 @@ use crate::quantize::{
     QuantMethod, TensorInfo, is_quantizable_dtype, parse_quant_method, quantize_tensor,
     read_tensor_f32, tensor_info,
 };
+use crate::text::encode;
 use crate::{BackendRequest, Engine, prepare_model};
 
 /// Arguments for `mantle probe`.
@@ -319,15 +319,6 @@ fn decode_payload(
             .map_err(|message| format!("probe: {message}"))?;
     }
     Ok(out)
-}
-
-fn encode(tokenizer: &Tokenizer, text: &str) -> Result<Vec<i32>, String> {
-    Ok(tokenizer
-        .encode(text)
-        .map_err(|e| e.to_string())?
-        .iter()
-        .map(|&id| id as i32)
-        .collect())
 }
 
 fn json_escape(value: &str) -> String {

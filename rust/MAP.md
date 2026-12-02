@@ -98,7 +98,9 @@ parity test passes.
 
 ## Crate dependencies
 
-The direction is one-way and is checked against the manifests, not just intended:
+The direction is one-way and is enforced by `scripts/check_layering.py`, which
+reads `cargo metadata` and fails on an edge this table does not allow (run it with
+`just check-layering`, or as part of `just check`):
 
 ```
 mcf, tplparser        (bottom: format and parser, no crate siblings)

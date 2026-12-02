@@ -1,0 +1,4 @@
+# Markers that predate the gate, one `path:line`. Re-check when the file moves.
+# The Go CUDA path is the frozen reference, so a known-issue marker there is
+# carried rather than deleted.
+internal/backend/cuda/ops.go:491
