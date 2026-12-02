@@ -39,6 +39,8 @@ const RESET: &str = "\x1b[0m";
 /// no formatting decision can touch it.
 pub struct Output {
     colour: bool,
+    /// Message-framing tokens to swallow, e.g. Inkling's `<|message_model|>`.
+    framing: &'static [&'static str],
     /// Set when the thinking block opens, so its cost is reported once.
     thinking: Option<Instant>,
     thinking_tokens: usize,
@@ -52,9 +54,33 @@ impl Output {
         let stderr_tty = std::io::stderr().is_terminal();
         Self {
             colour: colour_allowed(stderr_tty, no_color(), term_dumb()),
+            framing: &[],
             thinking: None,
             thinking_tokens: 0,
         }
+    }
+
+    /// Tokens the model emits as structure rather than text.
+    ///
+    /// A family whose template wraps each content block in its own markers would
+    /// otherwise spill `<|message_model|><|content_text|>` into the answer.
+    pub fn with_framing(mut self, framing: &'static [&'static str]) -> Self {
+        self.framing = framing;
+        self
+    }
+
+    /// `text` with every framing token removed.
+    fn unframed<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.framing.is_empty() || !self.framing.iter().any(|token| text.contains(token)) {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        let mut cleaned = text.to_string();
+        for token in self.framing {
+            if cleaned.contains(token) {
+                cleaned = cleaned.replace(token, "");
+            }
+        }
+        std::borrow::Cow::Owned(cleaned)
     }
 
     /// The answer. Always stdout, always the model's own bytes.
@@ -64,6 +90,7 @@ impl Output {
     /// state line at the bottom of the answer.
     pub fn content(&mut self, text: &str) {
         self.end_thinking();
+        let text = self.unframed(text);
         print!("{text}");
         let _ = std::io::stdout().flush();
     }
@@ -72,6 +99,7 @@ impl Output {
     pub fn reasoning(&mut self, text: &str) {
         self.thinking.get_or_insert_with(Instant::now);
         self.thinking_tokens += 1;
+        let text = self.unframed(text);
         let mut err = std::io::stderr();
         let _ = match self.colour {
             true => write!(err, "{DIM}{text}{RESET}"),

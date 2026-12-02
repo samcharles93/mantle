@@ -36,6 +36,38 @@ pub struct SplitResult {
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 
+/// One model family's spelling of a thinking block.
+///
+/// ChatML-family templates use `<think>`; Inkling wraps a turn as
+/// `<|message_model|><|content_thinking|>…<|end_message|>` and then
+/// `<|message_model|><|content_text|>…<|end_message|>`, so its block opens on one
+/// token and closes on the message terminator.
+#[derive(Clone, Copy, Debug)]
+pub struct ThinkTags {
+    pub open: &'static str,
+    pub close: &'static str,
+}
+
+impl ThinkTags {
+    pub const CHATML: Self = Self {
+        open: THINK_OPEN,
+        close: THINK_CLOSE,
+    };
+
+    pub const INKLING: Self = Self {
+        open: "<|content_thinking|>",
+        close: "<|end_message|>",
+    };
+
+    /// The tags for an architecture name, defaulting to ChatML.
+    pub fn for_arch(arch: &str) -> Self {
+        match arch.trim().to_ascii_lowercase().as_str() {
+            "inkling2_loop" | "inkling2" => Self::INKLING,
+            _ => Self::CHATML,
+        }
+    }
+}
+
 /// Incremental thinking-block splitter.
 #[derive(Debug, Default)]
 pub struct Splitter {
@@ -44,9 +76,16 @@ pub struct Splitter {
     reasoning: String,
     cursor: usize,
     in_think: bool,
+    tags: ThinkTags,
     reasoning_budget: i32,
     has_reasoning_budget: bool,
     reasoning_chars: i32,
+}
+
+impl Default for ThinkTags {
+    fn default() -> Self {
+        Self::CHATML
+    }
 }
 
 impl Splitter {
@@ -54,17 +93,22 @@ impl Splitter {
         Self::default()
     }
 
-    /// A splitter for a prompt that already opened the thinking block.
+    /// A splitter for a family whose block is spelled in its own vocabulary.
+    pub fn with_tags(tags: ThinkTags) -> Self {
+        Self {
+            tags,
+            ..Self::default()
+        }
+    }
+
+    /// Marks the block as already open, for a prompt that ended with the open tag.
     ///
     /// Chat templates end their generation prompt with the open tag (LFM3's
     /// `enable_thinking` branch, Qwen3's equivalent), so the model's stream
     /// contains the reasoning and the closing tag but never the opening one.
     /// Starting outside would classify a whole thinking block as content.
-    pub fn starting_inside_thinking() -> Self {
-        Self {
-            in_think: true,
-            ..Self::default()
-        }
+    pub fn start_inside_thinking(&mut self) {
+        self.in_think = true;
     }
 
     /// Set the maximum number of reasoning characters to emit. Negative means
@@ -105,11 +149,12 @@ impl Splitter {
 
         while i < self.raw.len() {
             if self.in_think {
-                match find_tag(&self.raw[i..], THINK_CLOSE) {
+                match find_tag(&self.raw[i..], self.tags.close) {
                     None => {
                         let mut emit_end = self.raw.len();
                         if !flush {
-                            emit_end -= partial_suffix_len(&self.raw[i..], THINK_CLOSE.as_bytes());
+                            emit_end -=
+                                partial_suffix_len(&self.raw[i..], self.tags.close.as_bytes());
                         }
                         if emit_end > i {
                             let text = self.raw[i..emit_end].to_owned();
@@ -130,8 +175,8 @@ impl Splitter {
                 continue;
             }
 
-            let open = find_tag(&self.raw[i..], THINK_OPEN);
-            let close = find_tag(&self.raw[i..], THINK_CLOSE);
+            let open = find_tag(&self.raw[i..], self.tags.open);
+            let close = find_tag(&self.raw[i..], self.tags.close);
             // In content mode a close tag with no open tag is framing rather
             // than text: either the prompt opened the block, or the model closes
             // a block it never opened. Whichever comes first wins, so a stray
@@ -162,8 +207,10 @@ impl Splitter {
                         // Hold back a tag still arriving across a chunk boundary,
                         // either kind: a partial `</think>` must not be printed as
                         // text any more than a partial `<think>` may be.
-                        let held = partial_suffix_len(&self.raw[i..], THINK_OPEN.as_bytes())
-                            .max(partial_suffix_len(&self.raw[i..], THINK_CLOSE.as_bytes()));
+                        let held =
+                            partial_suffix_len(&self.raw[i..], self.tags.open.as_bytes()).max(
+                                partial_suffix_len(&self.raw[i..], self.tags.close.as_bytes()),
+                            );
                         emit_end -= held;
                     }
                     if emit_end > i {
@@ -305,8 +352,52 @@ mod tests {
     }
 
     #[test]
+    fn inkling_frames_a_turn_with_its_own_tags() {
+        let mut s = Splitter::with_tags(ThinkTags::INKLING);
+        let deltas = s.push("<|message_model|><|content_thinking|>planning<|end_message|><|message_model|><|content_text|>answer");
+        let kinds: Vec<DeltaKind> = deltas.iter().map(|d| d.kind).collect();
+        assert!(
+            kinds.contains(&DeltaKind::Reasoning) && kinds.contains(&DeltaKind::Content),
+            "the block has to split at its own tags: {kinds:?}"
+        );
+        let reasoning: String = deltas
+            .iter()
+            .filter(|d| d.kind == DeltaKind::Reasoning)
+            .map(|d| d.text.as_str())
+            .collect();
+        assert_eq!(reasoning, "planning");
+        let content: String = deltas
+            .iter()
+            .filter(|d| d.kind == DeltaKind::Content)
+            .map(|d| d.text.as_str())
+            .collect();
+        assert!(
+            content.ends_with("answer"),
+            "the answer survives the framing: {content:?}"
+        );
+        assert!(
+            !content.contains("<|end_message|>"),
+            "the terminator is framing, not text: {content:?}"
+        );
+    }
+
+    #[test]
+    fn the_architecture_chooses_the_tags() {
+        assert_eq!(
+            ThinkTags::for_arch("Inkling2LoopForConditionalGeneration").open,
+            ThinkTags::CHATML.open
+        );
+        assert_eq!(
+            ThinkTags::for_arch("inkling2_loop").open,
+            "<|content_thinking|>"
+        );
+        assert_eq!(ThinkTags::for_arch("lfm3").open, "<think>");
+    }
+
+    #[test]
     fn starting_inside_a_prompt_opened_block_classifies_reasoning_first() {
-        let mut s = Splitter::starting_inside_thinking();
+        let mut s = Splitter::new();
+        s.start_inside_thinking();
         let deltas = s.push("planning</think>the answer");
         assert_eq!(
             kinds(&deltas),
@@ -337,7 +428,8 @@ mod tests {
 
     #[test]
     fn a_close_tag_arriving_in_two_chunks_is_held_back() {
-        let mut s = Splitter::starting_inside_thinking();
+        let mut s = Splitter::new();
+        s.start_inside_thinking();
         let first = s.push("plan</thi");
         assert_eq!(
             kinds(&first),

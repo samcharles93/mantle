@@ -469,6 +469,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
                 Generator::new(*device, sampler, decoder, stop),
                 &tokens,
                 prompt_opened_thinking,
+                arch.clone(),
                 None,
             );
         }
@@ -520,6 +521,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
                 Generator::new(model, sampler, decoder, stop),
                 prompt_tokens,
                 prompt_opened_thinking,
+                arch.clone(),
                 embeds,
             )
         }
@@ -533,6 +535,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
                 Generator::new(model, sampler, decoder, stop),
                 prompt_tokens,
                 prompt_opened_thinking,
+                arch.clone(),
                 embeds,
             )
         }
@@ -766,27 +769,52 @@ fn load_cuda(_req: &BackendRequest<'_>, _load_opts: &LoadOptions) -> Result<Engi
     ))
 }
 
+/// Tokens that frame a message rather than say anything, per family.
+///
+/// Inkling wraps every content block as `<|message_model|><|content_text|>…<|end_message|>`
+/// and every tool block with its own tags; none of that is text the reader wants.
+fn display_framing(arch: &str) -> &'static [&'static str] {
+    match arch.trim().to_ascii_lowercase().as_str() {
+        "inkling2_loop" | "inkling2" => &[
+            "<|message_model|>",
+            "<|message_user|>",
+            "<|message_system|>",
+            "<|message_tool|>",
+            "<|content_text|>",
+            "<|content_thinking|>",
+            "<|content_model_end_sampling|>",
+            "<|content_invoke_tool_json|>",
+            "<|end_message|>",
+        ],
+        _ => &[],
+    }
+}
+
 fn generate<M: GenModel, D: GenDecoder>(
     cli: &RunArgs,
     mut generator: Generator<M, D>,
     tokens: &[i32],
     prompt_opened_thinking: bool,
+    display_arch: String,
     embeds: Option<&[Option<Vec<f32>>]>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let mut stdout = std::io::stdout();
     let reasoning_enabled = !cli.reasoning_format.eq_ignore_ascii_case("none");
+    let tags = mantle_decoding::reasoning::ThinkTags::for_arch(&display_arch);
     let mut splitter = if prompt_opened_thinking {
         // The chat template ended the generation prompt with the open tag, so the
         // stream carries the reasoning and the close tag but never the open one.
-        Splitter::starting_inside_thinking()
+        let mut splitter = Splitter::with_tags(tags);
+        splitter.start_inside_thinking();
+        splitter
     } else {
-        Splitter::new()
+        Splitter::with_tags(tags)
     };
     if reasoning_enabled && cli.reasoning_budget >= 0 {
         splitter.set_reasoning_budget(cli.reasoning_budget);
     }
-    let mut output = style::Output::detect();
+    let mut output = style::Output::detect().with_framing(display_framing(&display_arch));
     let (all_tokens, stats) = {
         let mut stream = |text: &str| {
             if reasoning_enabled {
