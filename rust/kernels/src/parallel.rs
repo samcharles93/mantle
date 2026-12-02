@@ -349,7 +349,9 @@ mod pool_tests {
         let logical = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        let want = crate::cpu::physical_cores().unwrap_or(logical).clamp(1, logical);
+        let want = crate::cpu::physical_cores()
+            .unwrap_or(logical)
+            .clamp(1, logical);
         let got = rayon::current_num_threads();
         println!("pool: {got} threads (physical {want}, logical {logical})");
         assert_eq!(got, want);

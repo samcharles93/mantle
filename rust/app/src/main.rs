@@ -35,6 +35,7 @@ mod paths;
 mod probe;
 mod quantize;
 mod show;
+mod style;
 mod text;
 mod trace;
 use tplparser::{Message, Value, render_prompt_template};
@@ -694,11 +695,12 @@ fn generate<M: GenModel, D: GenDecoder>(
     if reasoning_enabled && cli.reasoning_budget >= 0 {
         splitter.set_reasoning_budget(cli.reasoning_budget);
     }
+    let mut style = style::ReasoningStyle::auto();
     let (all_tokens, stats) = {
         let mut stream = |text: &str| {
             if reasoning_enabled {
                 for delta in splitter.push(text) {
-                    print!("{}", delta.text);
+                    print!("{}", style.render(delta.kind, &delta.text));
                 }
             } else {
                 print!("{text}");
@@ -713,9 +715,10 @@ fn generate<M: GenModel, D: GenDecoder>(
     };
     if reasoning_enabled {
         for delta in splitter.flush() {
-            print!("{}", delta.text);
+            print!("{}", style.render(delta.kind, &delta.text));
         }
     }
+    print!("{}", style.finish());
     println!();
 
     let total = started.elapsed().as_secs_f64();
