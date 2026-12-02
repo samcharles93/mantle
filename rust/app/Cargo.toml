@@ -17,6 +17,7 @@ full-parity = []
 cuda = ["dep:mantle-cuda"]
 
 [dependencies]
+minijinja = "3"
 clap = { version = "4", features = ["derive", "env"] }
 serde_json = "1"
 mcf = { path = "../mcf" }
@@ -25,7 +26,6 @@ mantle-engine = { path = "../engine" }
 mantle-kernels = { path = "../kernels" }
 mantle-cuda = { path = "../cuda", optional = true }
 mantle-tokenizer = { path = "../tokenizer" }
-tplparser = { path = "../tplparser" }
 serde_yaml_ng = "0.10.0"
 serde = { version = "1", features = ["derive"] }
 

@@ -3,10 +3,10 @@
 
 use std::collections::BTreeMap;
 
-use crate::error::{GemmaError, RenderError};
-use crate::render::RenderResult;
-use crate::types::{Message, RenderOptions};
-use crate::value::{Value, go_sprint};
+use crate::template::error::{GemmaError, RenderError};
+use crate::template::render::RenderResult;
+use crate::template::types::{Message, RenderOptions};
+use crate::template::value::{Value, go_sprint};
 
 pub(crate) fn render_gemma3(opts: &RenderOptions<'_>) -> RenderResult {
     let mut b = String::new();

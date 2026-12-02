@@ -2,10 +2,10 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::error::{Mistral3Error, RenderError};
-use crate::render::RenderResult;
-use crate::types::{Message, RenderOptions};
-use crate::value::{Value, go_json_string, go_sprint_opt};
+use crate::template::error::{Mistral3Error, RenderError};
+use crate::template::render::RenderResult;
+use crate::template::types::{Message, RenderOptions};
+use crate::template::value::{Value, go_json_string, go_sprint_opt};
 
 pub(crate) fn render_mistral3(opts: &RenderOptions<'_>) -> RenderResult {
     let mut b = String::new();

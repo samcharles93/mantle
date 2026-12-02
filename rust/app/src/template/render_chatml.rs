@@ -1,10 +1,10 @@
 //! ChatML renderer (`render_chatml.go`).
 
-use crate::error::{ChatMlError, RenderError};
-use crate::render::RenderResult;
-use crate::render::write_disabled_thinking;
-use crate::types::{Message, RenderOptions};
-use crate::value::{Value, go_json_string};
+use crate::template::error::{ChatMlError, RenderError};
+use crate::template::render::RenderResult;
+use crate::template::render::write_disabled_thinking;
+use crate::template::types::{Message, RenderOptions};
+use crate::template::value::{Value, go_json_string};
 
 const THINK_CLOSE: &str = "</think>";
 
@@ -137,7 +137,7 @@ pub(crate) fn render_chatml(opts: &RenderOptions<'_>) -> RenderResult {
 }
 
 /// `jsonString` on an optional value: Go marshals a nil `any` as `null`.
-fn json_string(value: Option<&Value>) -> Result<String, crate::value::JsonError> {
+fn json_string(value: Option<&Value>) -> Result<String, crate::template::value::JsonError> {
     match value {
         Some(value) => go_json_string(value),
         None => Ok("null".to_string()),

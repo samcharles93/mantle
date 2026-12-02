@@ -330,7 +330,7 @@ fn summarize_compare(kls: &[f64], agree: usize, ref_nll: f64, model_nll: f64) ->
 /// Go's `json.MarshalIndent` of the stats struct: two-space indent, field
 /// order, Go float formatting, trailing newline.
 fn stats_json(stats: &CompareStats) -> String {
-    use tplparser::go_json_number;
+    use mantle_app::template::go_json_number;
     let number = |v: f64| go_json_number(v).unwrap_or_else(|_| "null".into());
     let body = format!(
         "{{\n  \"positions\": {},\n  \"mean_kl\": {},\n  \"median_kl\": {},\n  \"p99_kl\": {},\n  \"max_kl\": {},\n  \"top1_agree\": {},\n  \"ref_ppl\": {},\n  \"model_ppl\": {}\n}}\n",
@@ -347,7 +347,7 @@ fn stats_json(stats: &CompareStats) -> String {
 }
 
 fn batch_row_json(model: &Path, bytes: u64, bpw: f64, stats: &CompareStats) -> String {
-    use tplparser::go_json_number;
+    use mantle_app::template::go_json_number;
     let number = |v: f64| go_json_number(v).unwrap_or_else(|_| "null".into());
     let model_json = serde_json::to_string(&model.display().to_string()).unwrap_or_default();
     format!(

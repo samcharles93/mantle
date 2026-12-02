@@ -179,8 +179,10 @@ pub fn run(args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::err
             &arch,
             args.chat_template.as_deref(),
             &mantle_engine::multimodal::MediaInput::default(),
-        )
-        .map_err(|err| Exit(format!("error: render prompt: {err}")))?
+            None,
+            false,
+        )?
+        .0
     };
     let token_ids: Vec<u32> = tokenizer
         .encode(&prompt_text)

@@ -219,7 +219,9 @@ pub fn run(args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
         hf_cfg,
         arch,
     } = prepared;
-    let prompt_text = render_prompt(
+    // The benchmark holds its prompt and sampling fixed so runs compare; effort
+    // is the model's default here.
+    let (prompt_text, _) = render_prompt(
         None,
         &args.prompt,
         &tokenizer,
@@ -228,6 +230,8 @@ pub fn run(args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
         &arch,
         None,
         &mantle_engine::multimodal::MediaInput::default(),
+        None,
+        false,
     )?;
     let tokens: Vec<i32> = tokenizer
         .encode(&prompt_text)?

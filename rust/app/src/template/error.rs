@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use crate::value::{JsonError, go_quote};
+use crate::template::value::{JsonError, go_quote};
 
 /// A failed render. Rendering only fails on malformed message or tool data;
 /// the template source is never parsed, so no template can cause a failure.
@@ -17,6 +17,9 @@ pub enum RenderError {
     Gemma(GemmaError),
     Qwen3(Qwen3Error),
     Mistral3(Mistral3Error),
+    /// The template engine could not render the source, usually because the
+    /// template itself refused an input (`raise_exception`).
+    Template(String),
 }
 
 impl fmt::Display for RenderError {
@@ -26,6 +29,7 @@ impl fmt::Display for RenderError {
             Self::Gemma(e) => write!(f, "gemma: {e}"),
             Self::Qwen3(e) => write!(f, "qwen3: {e}"),
             Self::Mistral3(e) => write!(f, "mistral3: {e}"),
+            Self::Template(message) => write!(f, "template: {message}"),
         }
     }
 }

@@ -21,10 +21,12 @@ Two timing tests are ignored by default.
   stop-token construction.
 - `attn`: decode attention (`run_attn_heads`) for f32, f16 and q8 KV, ring and
   sliding windows, softcap, GQA, pluggable softmax.
-- `tplparser`: ChatML, Gemma, Qwen3 and Mistral3 renderers plus the architecture
-  dispatch. No template engine: `internal/tplparser` is five hand-written
-  renderers chosen by architecture and template substrings. Also resolves which
-  template to use: flag override, tokenizer config, LFM2 default, `:file` suffix.
+- Template rendering lives in the app (`app/src/template`), not a crate of its own:
+  the model's own Jinja template is evaluated with `minijinja`, and the five
+  hand-written renderers (ChatML, Gemma, Qwen3, Mistral3 plus the architecture
+  dispatch) remain for a prompt that arrives without a template. It also resolves
+  which template to use: flag override, tokenizer config, LFM2 default, `:file`
+  suffix.
 - `graph`: node graph, liveness allocator, fusers, HF config parsing, architecture
   detection and the llama/mistral/qwen3/mamba/deltanet builders.
 - `gemm`: batched BF16, quantized and f32 GEMM, Packed4 decode matvec, activation
@@ -208,7 +210,7 @@ search that produces their input does not.
 - Mistral rendering takes an explicit `today`; when unset it falls back to the
   current UTC date, where Go used local time. Recorded fixtures pass a fixed date.
 - Fixtures for every crate are gitignored and regenerated from the Go reference;
-  `tplparser`'s is 2.2 MB, so it is not committed.
+  the template fixtures are 2.2 MB, so they are not committed.
 - Graph parity is fixture-driven for llama (MiniCPM5) and dense qwen3 only. Mistral,
   Mamba and DeltaNet have no model in the corpus and are unit-tested; Qwen3 MoE,
   sliding windows and non-empty rope tables are unit-tested. Loader inference from

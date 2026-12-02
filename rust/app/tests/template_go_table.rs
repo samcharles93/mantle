@@ -4,10 +4,20 @@
 
 use std::collections::BTreeMap;
 
-use tplparser::{
-    Message, RenderOptions, ToolCall, ToolCallFunction, Value, go_json_string, load_messages_json,
-    load_tools_json, render,
+use mantle_app::template::{
+    Engine, Message, RenderOptions, ToolCall, ToolCallFunction, Value, go_json_string,
+    load_messages_json, load_tools_json, render,
 };
+
+/// These cases pin the hand-written renderers, which are what the Go fixtures
+/// were generated from. The engine renders a template differently by design, so
+/// every case here asks for the ported path explicitly.
+fn ported<'a>() -> RenderOptions<'a> {
+    RenderOptions {
+        engine: Engine::Ported,
+        ..Default::default()
+    }
+}
 
 fn user(content: &str) -> Message {
     Message {
@@ -62,7 +72,7 @@ fn render_arch_default_chatml() {
         add_bos: false,
         add_generation_prompt: true,
         messages: &messages,
-        ..RenderOptions::default()
+        ..ported()
     });
     assert_eq!(
         out,
@@ -82,7 +92,7 @@ fn render_template_signature_fallback() {
         template: "<|im_start|>{{ messages }}<|im_end|>",
         add_generation_prompt: false,
         messages: &messages,
-        ..RenderOptions::default()
+        ..ported()
     });
     assert_eq!(out, "<|im_start|>assistant\nok<|im_end|>\n");
 }
@@ -118,7 +128,7 @@ fn render_arch_gemma4() {
         add_bos: false,
         add_generation_prompt: true,
         messages: &messages,
-        ..RenderOptions::default()
+        ..ported()
     });
     assert_eq!(
         out,
@@ -140,7 +150,7 @@ fn render_unsupported() {
         arch: "unknown",
         template: "unsupported-template",
         messages: &messages,
-        ..RenderOptions::default()
+        ..ported()
     })
     .expect("render error");
     assert!(!rendered.matched);
@@ -160,7 +170,7 @@ fn render_honours_leading_bos_token() {
         bos_token: BOS,
         add_generation_prompt: true,
         messages: &messages,
-        ..RenderOptions::default()
+        ..ported()
     });
     assert!(out.starts_with(BOS));
     assert_eq!(
@@ -175,7 +185,7 @@ fn render_honours_leading_bos_token() {
         template: chatml,
         bos_token: BOS,
         messages: &messages,
-        ..RenderOptions::default()
+        ..ported()
     });
     assert_eq!(once.matches(BOS).count(), 1, "output: {once:?}");
     assert_eq!(once, "<s><|im_start|>user\nhi<|im_end|>\n");
@@ -188,7 +198,7 @@ fn render_honours_leading_bos_token() {
         bos_token: BOS,
         add_bos: true,
         messages: &messages,
-        ..RenderOptions::default()
+        ..ported()
     });
     assert!(!no_bos.contains(BOS), "output: {no_bos:?}");
     assert_eq!(no_bos, "<|im_start|>user\nhi<|im_end|>\n");
@@ -229,7 +239,7 @@ fn render_disable_thinking() {
             add_generation_prompt: true,
             disable_thinking,
             messages: &messages,
-            ..RenderOptions::default()
+            ..ported()
         });
         assert_eq!(out, want, "case {name}");
     }
@@ -252,7 +262,7 @@ fn render_chatml_lfm3_omni_audio_block() {
         add_bos: false,
         add_generation_prompt: true,
         messages: &messages,
-        ..RenderOptions::default()
+        ..ported()
     });
     assert!(out.contains(
         "<|im_start|>user\n<|vision_start|><|audio|><|vision_end|>what do you hear?<|im_end|>\n"
@@ -284,7 +294,7 @@ fn render_chatml_lfm3_omni_input_audio_alias() {
         arch: "lfm3_omni",
         add_generation_prompt: true,
         messages: &messages,
-        ..RenderOptions::default()
+        ..ported()
     });
     assert!(out.contains("<|vision_start|><|audio|><|vision_end|>hi"));
     assert_eq!(
@@ -304,7 +314,7 @@ fn render_mistral_default_system_uses_today() {
         eos_token: "</s>",
         messages: &messages,
         today: Some("2026-11-29"),
-        ..RenderOptions::default()
+        ..ported()
     });
     assert_eq!(
         out,
@@ -320,7 +330,7 @@ fn mistral_rejects_broken_alternation() {
         template: "[SYSTEM_PROMPT][INST]",
         arch: "mistral3",
         messages: &messages,
-        ..RenderOptions::default()
+        ..ported()
     })
     .expect_err("expected alternation error");
     assert_eq!(
@@ -343,7 +353,7 @@ fn qwen_rejects_non_text_tool_content() {
     let err = render(&RenderOptions {
         arch: "qwen3",
         messages: &messages,
-        ..RenderOptions::default()
+        ..ported()
     })
     .expect_err("expected invalid tool content");
     assert_eq!(err.to_string(), "qwen3: invalid tool content");
@@ -359,7 +369,7 @@ fn gemma_rejects_video_blocks() {
     let err = render(&RenderOptions {
         arch: "gemma3",
         messages: &messages,
-        ..RenderOptions::default()
+        ..ported()
     })
     .expect_err("expected unsupported content type");
     assert_eq!(err.to_string(), "gemma: unsupported content type \"video\"");
@@ -445,7 +455,7 @@ fn arch_matching_trims_and_lowercases() {
     let out = render_ok(&RenderOptions {
         arch: "  LFM2\t",
         messages: &messages,
-        ..RenderOptions::default()
+        ..ported()
     });
     assert_eq!(out, "<|im_start|>user\nhi<|im_end|>\n");
 }
@@ -463,7 +473,7 @@ fn chatml_system_role_is_case_insensitive() {
     let out = render_ok(&RenderOptions {
         arch: "lfm2",
         messages: &messages,
-        ..RenderOptions::default()
+        ..ported()
     });
     assert_eq!(
         out,
@@ -472,31 +482,20 @@ fn chatml_system_role_is_case_insensitive() {
 }
 
 #[test]
-fn render_prompt_template_matches_render() {
+fn a_template_with_a_leading_bos_gets_one_bos() {
     let messages = [user("hi")];
-    let direct = render_ok(&RenderOptions {
+    let shaped = render_ok(&RenderOptions {
         template: "{{- bos_token }}<tools>",
         bos_token: "<s>",
         add_generation_prompt: true,
         messages: &messages,
-        ..RenderOptions::default()
+        // The ported renderer is the one the Go fixtures pin; the engine never
+        // existed in the reference.
+        engine: mantle_app::template::Engine::Ported,
+        ..ported()
     });
-    let shaped = tplparser::render_prompt_template(
-        "{{- bos_token }}<tools>",
-        "<s>",
-        "</s>",
-        false,
-        &messages,
-        &[],
-        true,
-        false,
-        "",
-    )
-    .expect("render");
-    assert!(shaped.matched);
-    assert_eq!(shaped.output, direct);
     assert_eq!(
-        shaped.output,
+        shaped,
         "<s><|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
     );
 }

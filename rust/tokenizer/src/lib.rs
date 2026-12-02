@@ -6,7 +6,7 @@
 //! that distinction explicit: every entry point has a `&[u8]` form, and the
 //! `&str` forms are thin wrappers.
 //!
-//! Chat template rendering (`internal/tplparser`) is out of scope; only the
+//! Chat template rendering lives in the app (`app/src/template`); only the
 //! tokenizer's own `TokenizerConfig` values (ids and the raw chat template
 //! string) are carried across.
 //!

@@ -43,7 +43,7 @@ parity test passes.
 | Model load and tensor layout | `internal/model` | open; includes loader inference from tensor shapes |
 | Graph: vision and audio config structs | `internal/graph` | open; omitted from the graph port |
 | Tokenizer | `internal/tokenizer` | done 2026-11-29: 1235 cases, 13 models, ids and bytes identical; MCF section loading with path overrides |
-| Chat template rendering | `internal/tplparser` | done 2026-11-29: 262 cases, 55 MCF files, 11 template configs, byte-identical |
+| Chat template rendering | `internal/tplparser` | done 2026-11-29: 262 cases, 55 MCF files, 11 template configs, byte-identical. Rewritten 2026-12-03 in `app/src/template`: the model's own Jinja template is evaluated with `minijinja`, and the five ported renderers remain for prompts that arrive without one |
 | Stop-token construction and generation defaults | `internal/inference/stop_tokens.go`, `loader.go:365` | done 2026-11-29: Go tests ported plus JSON edge cases |
 | Chat template resolution (path override, tokenizer config, LFM2 default) | `internal/inference/render.go`, `model/chat_template.go` | done 2026-11-29: precedence and source labels unit-tested |
 | Graph and architectures | `internal/graph`, `internal/graph/archs` | done 2026-11-29: 6 graphs field-identical, detection over 34 MCFs |
@@ -103,7 +103,7 @@ reads `cargo metadata` and fails on an edge this table does not allow (run it wi
 `just check-layering`, or as part of `just check`):
 
 ```
-mcf, tplparser        (bottom: format and parser, no crate siblings)
+mcf                   (bottom: format, no crate siblings)
 kernels  -> mcf
 model    -> (nothing)
 ops      -> model
@@ -112,7 +112,7 @@ audio    -> (nothing)
 tokenizer-> mcf
 graph    -> mcf
 engine   -> kernels, ops, model, decoding, audio, tokenizer, mcf
-app      -> engine, kernels, mcf, tokenizer, tplparser (+ cuda behind `--features cuda`)
+app      -> engine, kernels, mcf, tokenizer (+ cuda behind `--features cuda`)
 cuda     -> engine, kernels, mcf        (outside the workspace, see below)
 ```
 

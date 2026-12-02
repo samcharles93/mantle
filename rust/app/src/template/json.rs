@@ -4,8 +4,8 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
-use crate::types::Message;
-use crate::value::Value;
+use crate::template::types::Message;
+use crate::template::value::Value;
 
 /// Failure modes of [`load_messages_json`] and [`load_tools_json`].
 #[derive(Debug)]

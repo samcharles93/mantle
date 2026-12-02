@@ -40,13 +40,11 @@ MEMBERS = {
     "mantle-testkit",
     "mantle-tokenizer",
     "mcf",
-    "tplparser",
 }
 
 # Normal dependencies each member may declare. Keep in step with `rust/MAP.md`.
 ALLOWED = {
     "mcf": set(),
-    "tplparser": set(),
     "mantle-audio": set(),
     "mantle-model": set(),
     "mantle-testkit": set(),
@@ -66,7 +64,6 @@ ALLOWED = {
     },
     "mantle-app": {
         "mcf",
-        "tplparser",
         "mantle-cuda",
         "mantle-decoding",
         "mantle-engine",

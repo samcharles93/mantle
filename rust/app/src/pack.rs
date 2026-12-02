@@ -15,6 +15,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use clap::{ArgAction, Args};
+use mantle_app::template::{Value, go_json_string};
 use mcf::{
     AUDIO_TOKENIZER_VERSION, Arch, CT_GIDX_SUFFIX, CT_PACKED_SUFFIX, CT_SCALE_SUFFIX,
     CT_SHAPE_SUFFIX, CT_ZERO_SUFFIX, CompressedTensorsScheme, CompressedTensorsTensor, DType,
@@ -26,7 +27,6 @@ use mcf::{
     encode_tensor_index_section, float32_to_fp16, fp16_to_f32, gq_params,
     parse_compressed_tensors_scheme, transcode_compressed_tensors,
 };
-use tplparser::{Value, go_json_string};
 
 const RESOURCE_SECTION_VERSION: u32 = 1;
 const TENSOR_DATA_VERSION: u32 = 1;

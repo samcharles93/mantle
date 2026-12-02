@@ -19,7 +19,7 @@ case "$name" in
     ops|tokenizer) out=$rust/$name/fixtures ;;
     forward|lfm) out=$rust/engine/fixtures/$name; args=(-models "$models") ;;
     graph|model) out=$rust/$name/fixtures; args=(-models "$models") ;;
-    tpl) out=$rust/tplparser/fixtures; args=(-models "$models") ;;
+    tpl) out=$rust/app/fixtures; args=(-models "$models") ;;
     loader) out=$rust/fixtures/loader; args=(-models "$models") ;;
     generate|kv) out=$rust/engine/fixtures ;;
     reasoning|sampler) out=$rust/decoding/fixtures ;;

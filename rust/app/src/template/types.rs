@@ -2,7 +2,7 @@
 
 use serde::Deserialize;
 
-use crate::value::Value;
+use crate::template::value::Value;
 
 /// One chat message. `content` is untyped because templates accept strings,
 /// content-block arrays, objects and numbers, exactly as Go's `any` does.
@@ -47,7 +47,23 @@ pub struct ToolCallFunction {
     pub arguments: Option<Value>,
 }
 
-/// Inputs to [`crate::render`].
+/// Which engine renders a prompt.
+///
+/// `Auto` prefers the Jinja engine whenever the model carries a template, and
+/// falls back to the hand-written renderers when it does not, or when the engine
+/// cannot render that source. The two explicit values exist so a test can pin one
+/// and so a caller can reproduce the reference behaviour exactly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Engine {
+    #[default]
+    Auto,
+    /// Only the hand-written renderers: byte-identical to the Go reference.
+    Ported,
+    /// Only the template engine.
+    Jinja,
+}
+
+/// Inputs to [`crate::template::render`].
 ///
 /// The Go renderer reads `time.Now()` for Mistral's default system prompt.
 /// That is a hidden input, so it is explicit here: `today` is the
@@ -69,6 +85,13 @@ pub struct RenderOptions<'a> {
     /// `YYYY-MM-DD` for Mistral's default system prompt; `None` means the
     /// current UTC date.
     pub today: Option<&'a str>,
+    /// The model's own effort request, as the caller typed it: a level name
+    /// (`low`) or a number (`0.45`). What a template does with it, and whether it
+    /// reads it at all, is the template's business; [`crate::template::effort_note`]
+    /// reports a mismatch.
+    pub reasoning_effort: Option<String>,
+    /// Which engine to use. See [`Engine`].
+    pub engine: Engine,
 }
 
 /// The result of a render attempt.

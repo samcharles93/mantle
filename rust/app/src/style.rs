@@ -136,6 +136,18 @@ pub fn diagnostic(text: &str) {
     eprintln!("{text}");
 }
 
+/// A warning: the run continues, but the caller asked for something the model
+/// cannot do exactly as asked. Amber and dim, because it is information rather
+/// than a failure, and stderr so it never lands in a redirected answer.
+pub fn warning(text: &str) {
+    let mut stderr = std::io::stderr();
+    if colour_allowed(stderr.is_terminal(), no_color(), term_dumb()) {
+        let _ = writeln!(stderr, "\x1b[2;33m  ! {text}\x1b[0m");
+    } else {
+        let _ = writeln!(stderr, "warning: {text}");
+    }
+}
+
 /// A horizontal rule above the footer.
 fn rule() -> String {
     "─".repeat(58)

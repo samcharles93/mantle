@@ -1,17 +1,20 @@
 //! Renderer selection.
 //!
-//! The Go package does not evaluate Jinja. It selects one of five hand-written
-//! renderers by architecture name, then by substring signatures in the
-//! template source, and each renderer reproduces the corresponding template's
-//! output directly. This module ports that dispatch exactly, including its
-//! order.
+//! The template engine is tried first, because a model that ships a template is
+//! described by it: only an engine can honour the variables a checkpoint declares
+//! without code per model. The hand-written renderers are the fallback — a model
+//! whose prompt arrives without a template is still described well enough by its
+//! architecture name.
+//!
+//! The hand-written dispatch itself is ported from the Go reference exactly,
+//! including its order: architecture name first, then substring signatures.
 
-use crate::error::RenderError;
-use crate::render_chatml::render_chatml;
-use crate::render_gemma::{render_gemma3, render_gemma4};
-use crate::render_mistral3::render_mistral3;
-use crate::render_qwen3::render_qwen3;
-use crate::types::{RenderOptions, Rendered};
+use crate::template::error::RenderError;
+use crate::template::render_chatml::render_chatml;
+use crate::template::render_gemma::{render_gemma3, render_gemma4};
+use crate::template::render_mistral3::render_mistral3;
+use crate::template::render_qwen3::render_qwen3;
+use crate::template::types::{Engine, RenderOptions, Rendered};
 
 pub(crate) type RenderResult = Result<(String, bool), RenderError>;
 
@@ -30,37 +33,32 @@ pub fn render(opts: &RenderOptions<'_>) -> Result<Rendered, RenderError> {
     })
 }
 
-/// The call shape of `tokenizer.RenderPromptTemplate`.
-#[allow(clippy::too_many_arguments)]
-pub fn render_prompt_template(
-    template: &str,
-    bos_token: &str,
-    eos_token: &str,
-    add_bos: bool,
-    messages: &[crate::types::Message],
-    tools: &[crate::value::Value],
-    add_generation_prompt: bool,
-    disable_thinking: bool,
-    arch: &str,
-) -> Result<Rendered, RenderError> {
-    render(&RenderOptions {
-        template,
-        arch,
-        bos_token,
-        eos_token,
-        add_bos,
-        add_generation_prompt,
-        disable_thinking,
-        messages,
-        tools,
-        today: None,
-    })
-}
-
 fn render_inner(opts: &RenderOptions<'_>) -> RenderResult {
     if opts.template.is_empty() {
+        // Nothing to evaluate: the architecture name is all we have.
         return render_by_arch_default(opts);
     }
+    match opts.engine {
+        Engine::Ported => return render_ported(opts),
+        Engine::Jinja => return crate::template::jinja::render(opts).map(|out| (out, true)),
+        Engine::Auto => {}
+    }
+    match crate::template::jinja::render(opts) {
+        Ok(out) => Ok((out, true)),
+        Err(err) => {
+            // A template the engine cannot render still has a format worth
+            // matching, if a hand-written renderer knows this family.
+            let ported = render_ported(opts)?;
+            match ported {
+                (_, true) => Ok(ported),
+                _ => Err(err),
+            }
+        }
+    }
+}
+
+/// The hand-written renderers: architecture name first, then signatures.
+fn render_ported(opts: &RenderOptions<'_>) -> RenderResult {
     let (out, ok) = render_by_arch_default(opts)?;
     if ok {
         return Ok((out, ok));

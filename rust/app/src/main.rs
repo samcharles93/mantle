@@ -23,7 +23,6 @@ use mantle_engine::runner::Runner;
 use mantle_tokenizer::Tokenizer;
 use mantle_tokenizer::from_mcf::{TokenizerPaths, load_tokenizer_bytes};
 use mcf::{File, SectionType};
-use tplparser::resolve::resolve_chat_template;
 
 mod allocate;
 mod benchmark;
@@ -38,7 +37,10 @@ mod show;
 mod style;
 mod text;
 mod trace;
-use tplparser::{Message, Value, render_prompt_template};
+use mantle_app::template::resolve::resolve_chat_template;
+use mantle_app::template::{
+    Engine as TemplateEngine, Message, RenderOptions as TemplateOptions, Value, effort_note,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -165,6 +167,17 @@ struct RunArgs {
     /// Reasoning budget: -1 unrestricted, 0 suppresses reasoning, N caps it
     #[arg(long = "reasoning-budget", default_value_t = -1)]
     reasoning_budget: i32,
+
+    /// Reasoning effort for the model's template: a level (`minimal`, `low`,
+    /// `medium`, `high`, `xhigh`, `max`) or a number. A template that wants the
+    /// other kind is coerced, and says so.
+    #[arg(long = "reasoning-effort", alias = "effort", value_name = "LEVEL")]
+    reasoning_effort: Option<String>,
+
+    /// Render the template as if thinking were disabled, for models whose
+    /// template declares `enable_thinking`.
+    #[arg(long = "no-thinking", alias = "no-reasoning")]
+    no_thinking: bool,
 
     /// Reasoning format: "auto" splits <think> blocks, "none" prints raw text
     #[arg(long = "reasoning-format", default_value = "auto")]
@@ -351,7 +364,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
     let prompt_text = if cli.no_template {
         cli.prompt.clone()
     } else {
-        render_prompt(
+        let (text, warning) = render_prompt(
             cli.system.as_deref(),
             &cli.prompt,
             &tokenizer,
@@ -360,11 +373,17 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
             &arch,
             cli.chat_template.as_deref(),
             &media,
-        )?
+            cli.reasoning_effort.as_deref(),
+            cli.no_thinking,
+        )?;
+        if let Some(warning) = warning {
+            style::warning(&warning);
+        }
+        text
     };
 
     // A template with a thinking switch ends the generation prompt with the open
-    // tag (`tplparser/src/render_chatml.rs`), so the splitter starts inside the
+    // tag (`template/render_chatml.rs`), so the splitter starts inside the
     // block. Without a template there is no such tag even though a model may
     // still close one; the splitter then treats the close tag as framing.
     let prompt_opened_thinking = prompt_text
@@ -795,7 +814,9 @@ fn render_prompt(
     arch: &str,
     template_override: Option<&str>,
     media: &MediaInput,
-) -> Result<String, Box<dyn std::error::Error>> {
+    effort: Option<&str>,
+    no_thinking: bool,
+) -> Result<(String, Option<String>), Box<dyn std::error::Error>> {
     // The HF tokenizer config carries the template as a plain string on every
     // model in the corpus; a missing or non-string value means no template.
     let cfg_value: serde_json::Value = serde_json::from_slice(tok_cfg).unwrap_or_default();
@@ -833,21 +854,34 @@ fn render_prompt(
         ..Default::default()
     });
 
-    let rendered = render_prompt_template(
-        &resolved.template,
-        &bos,
-        &eos,
-        tokenizer.add_bos(),
-        &messages,
-        &[],
-        true,
-        false,
+    // What the template wants to be told, and what to say when it is not what
+    // the caller asked for.
+    let (effort_value, effort_warning) = match effort {
+        Some(requested) => {
+            let (value, note) = effort_note(&resolved.template, requested);
+            (Some(value), note)
+        }
+        None => (None, None),
+    };
+    let rendered = mantle_app::template::render(&TemplateOptions {
+        template: &resolved.template,
         arch,
-    );
-    match rendered {
-        Ok(r) if r.matched => Ok(r.output),
-        _ => Ok(prompt.to_string()),
-    }
+        bos_token: &bos,
+        eos_token: &eos,
+        add_bos: tokenizer.add_bos(),
+        add_generation_prompt: true,
+        disable_thinking: no_thinking,
+        messages: &messages,
+        tools: &[],
+        today: None,
+        reasoning_effort: effort_value,
+        engine: TemplateEngine::Auto,
+    });
+    let text = match rendered {
+        Ok(r) if r.matched => r.output,
+        _ => prompt.to_string(),
+    };
+    Ok((text, effort_warning))
 }
 
 /// The user message's content: the prompt alone, or one block per attached

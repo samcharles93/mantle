@@ -1,9 +1,9 @@
 //! Qwen3 renderer (`render_qwen3.go`).
 
-use crate::error::{Qwen3Error, RenderError};
-use crate::render::{RenderResult, write_disabled_thinking};
-use crate::types::{Message, RenderOptions};
-use crate::value::{Value, go_json_string};
+use crate::template::error::{Qwen3Error, RenderError};
+use crate::template::render::{RenderResult, write_disabled_thinking};
+use crate::template::types::{Message, RenderOptions};
+use crate::template::value::{Value, go_json_string};
 
 /// Go's `m[key] != nil`: the key exists and its value is not JSON null.
 fn non_null<'a>(
