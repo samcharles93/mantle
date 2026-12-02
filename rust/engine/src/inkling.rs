@@ -24,6 +24,7 @@ use crate::forward::{
 use crate::generate;
 use crate::kv::{AttnCache, KvDtype};
 use crate::prefill::project_batch;
+use crate::profile::{self, Phase};
 use crate::runtime::{DepthwiseConv, Instance, Weight};
 
 /// The block-attention residual's unweighted RMS epsilon, the class default
@@ -1104,6 +1105,7 @@ impl InklingModel {
         {
             return Err(format!("layer {index}: MoE scratch is undersized"));
         }
+        let routed_timer = profile::scope(Phase::Ffn);
         let mut moe_scratch = MoeScratch {
             logits: &mut ss.moe_logits[..experts],
             indices: &mut ss.moe_indices[..top_k],
@@ -1124,6 +1126,7 @@ impl InklingModel {
             &mut moe_scratch,
         )
         .map_err(|err| err.to_string())?;
+        drop(routed_timer);
         depthwise_step_into(
             &mut ss.conv_out[..hidden],
             &ss.moe_out[..hidden],

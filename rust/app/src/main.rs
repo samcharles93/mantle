@@ -883,6 +883,11 @@ fn generate<M: GenModel, D: GenDecoder>(
         thought_tokens: output.thought_tokens(),
     };
     output.summary(&summary);
+    // The profile is opt-in through MANTLE_PROFILE; without this the counters were
+    // collected and never read outside `examples/token_profile`.
+    if mantle_engine::profile::enabled() {
+        mantle_engine::profile::dump(generated as u64);
+    }
 
     Ok(())
 }
