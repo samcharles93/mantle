@@ -96,6 +96,39 @@ parity test passes.
 
 ### T6 Audio - open
 
+## Crate dependencies
+
+The direction is one-way and is checked against the manifests, not just intended:
+
+```
+mcf, tplparser        (bottom: format and parser, no crate siblings)
+kernels  -> mcf
+model    -> (nothing)
+ops      -> model
+decoding -> ops
+audio    -> (nothing)
+tokenizer-> mcf
+graph    -> mcf
+engine   -> kernels, ops, model, decoding, audio, tokenizer, mcf
+app      -> engine, kernels, mcf, tokenizer, tplparser (+ cuda behind `--features cuda`)
+cuda     -> engine, kernels, mcf        (outside the workspace, see below)
+```
+
+Rules that follow from it:
+
+- `engine` never depends on `cuda`. A device path is reached through `app`, which
+  is the only crate that names `mantle-cuda`.
+- `cuda` sits outside the `rust/` workspace (`exclude = ["cuda"]`), so a green
+  workspace tier never covers it: build and test it with
+  `--manifest-path cuda/Cargo.toml` (`just test-cuda`, `just lint`).
+- `mantle-gemm` and `mantle-attn` no longer exist: the first is
+  `mantle-kernels::gemm`, the second `mantle-ops::attn`. Fixtures live under the
+  owning crate (`kernels/fixtures/gemm`, `ops/fixtures/attn`) and
+  `oracle/run.sh` writes them there.
+- The Go tree is the frozen parity oracle, not a dependency. Nothing under
+  `rust/` imports it; `full-parity` tests and `oracle/run.sh` invoke
+  `/work/apps/mantle-go` as a separate checkout, never at build time.
+
 ## Out of scope
 
 `internal/api` and `serve` (redesigned later, not ported). `internal/webui`,
