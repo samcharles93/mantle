@@ -26,8 +26,8 @@
 //! without an `ioctl` and survives a resize mid-thought.
 
 use std::io::{IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -42,13 +42,6 @@ const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '�
 
 /// How often the trace prints a progress line while the model is thinking.
 const TRACE_INTERVAL: Duration = Duration::from_millis(500);
-
-/// Cells a trace line may use. Appending means a wrapped line is harmless, so
-/// this is readability rather than correctness; it keeps a line scannable.
-const TRACE_BUDGET: usize = 88;
-
-/// How much of the reasoning tail a trace line shows.
-const TAIL_CHARS: usize = 44;
 
 /// How much of the thinking trace reaches stderr.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +60,8 @@ pub struct Output {
     colour: bool,
     mode: ThinkingMode,
     trace: Option<Trace>,
+    /// What the closed thinking block cost, for the footer to name.
+    thought_tokens: usize,
 }
 
 impl Output {
@@ -84,6 +79,7 @@ impl Output {
             colour,
             mode,
             trace,
+            thought_tokens: 0,
         }
     }
 
@@ -121,6 +117,7 @@ impl Output {
         let Some(trace) = self.trace.take() else {
             return;
         };
+        self.thought_tokens = trace.tokens();
         let settled = trace.finish();
         if let Some(line) = settled {
             let _ = writeln!(std::io::stderr(), "{}", self.dim(&line));
@@ -130,9 +127,23 @@ impl Output {
     /// The run's figures: a dim table on a terminal, the plain line otherwise.
     /// Both go to stderr, so a redirect keeps them out of the answer.
     pub fn summary(&self, summary: &RunSummary) {
-        let text = render_summary(summary, self.colour);
+        // A blank line and a rule: without them the first row continues the
+        // answer's last line, and the figures read as part of the essay.
+        let text = match self.colour {
+            true => format!(
+                "\n{}{DIM}{}{RESET}\n",
+                self.dim(&rule()),
+                render_summary(summary, true)
+            ),
+            false => render_summary(summary, false),
+        };
         let _ = write!(std::io::stderr(), "{text}");
         let _ = std::io::stderr().flush();
+    }
+
+    /// The thinking token count, once the block has closed.
+    pub fn thought_tokens(&self) -> usize {
+        self.thought_tokens
     }
 
     fn dim(&self, text: &str) -> String {
@@ -151,117 +162,89 @@ pub fn diagnostic(text: &str) {
 
 /// The append-only thinking trace.
 ///
-/// The sampling thread calls [`Trace::push`] once per reasoning token; a ticker
-/// thread prints at most one line per interval. The two share one small state
-/// behind a mutex that is never held across a write, so a slow terminal delays
-/// frames rather than tokens, and a tick that cannot take the lock simply skips.
+/// The sampling thread counts tokens; a ticker thread prints one line per
+/// interval. They share two atomics, so the sampling thread does one relaxed
+/// increment per token and never touches a lock, and the ticker can never block
+/// generation even when the terminal is slow.
+///
+/// It prints counters rather than text on purpose. A text preview sampled every
+/// half second is an arbitrary crop of a much larger span — consecutive lines
+/// are disjoint fragments of the reasoning and read as noise. The counters are
+/// the part that means something: a rising token count with a running clock is
+/// proof of progress, and `--show-thinking` is there for the reasoning itself.
 pub struct Trace {
-    state: Arc<Mutex<TraceState>>,
+    tokens: Arc<AtomicUsize>,
+    closed: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-    ticker: Option<JoinHandle<()>>,
-}
-
-struct TraceState {
-    tokens: usize,
-    /// The visible tail of the reasoning, whitespace-collapsed.
-    tail: String,
     started: Instant,
-    /// Set when the block closed, so the ticker stops without racing `finish`.
-    closed: bool,
+    ticker: Option<JoinHandle<()>>,
 }
 
 impl Trace {
     fn start(interval: Duration) -> Self {
-        let state = Arc::new(Mutex::new(TraceState {
-            tokens: 0,
-            tail: String::new(),
-            started: Instant::now(),
-            closed: false,
-        }));
+        let tokens = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
         let ticker = {
-            let state = Arc::clone(&state);
+            let tokens = Arc::clone(&tokens);
+            let closed = Arc::clone(&closed);
             let stop = Arc::clone(&stop);
             thread::spawn(move || {
                 // The first line waits one interval, so a model that thinks for
                 // 100 ms prints nothing at all.
                 while !sleep_unless_stopped(&stop, interval) {
-                    let line = match state.lock() {
-                        Ok(trace) if !trace.closed => trace.line(),
-                        // A poisoned lock means a panic elsewhere; stop quietly.
-                        Ok(_) | Err(_) => return,
-                    };
-                    match line {
-                        Some(text) => eprintln!("{text}"),
-                        None => return,
+                    if closed.load(Ordering::Relaxed) {
+                        return;
                     }
+                    eprintln!(
+                        "{}",
+                        trace_line(
+                            started.elapsed().as_secs_f64(),
+                            tokens.load(Ordering::Relaxed)
+                        )
+                    );
                 }
             })
         };
         Self {
-            state,
+            tokens,
+            closed,
             stop,
+            started,
             ticker: Some(ticker),
         }
     }
 
-    /// One reasoning token. Counts it and keeps the last few words for the line.
-    pub fn push(&self, text: &str) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        state.tokens += 1;
-        state.tail.push_str(text);
-        if state.tail.chars().count() > TAIL_CHARS {
-            let excess = state.tail.chars().count() - TAIL_CHARS;
-            state.tail = state.tail.chars().skip(excess).collect();
-            // Dropping the first partial word keeps a line from starting mid-word
-            // ("ural significance"), which reads like corruption rather than a
-            // window onto the text.
-            if let Some(space) = state.tail.find(' ') {
-                state.tail = state.tail[space + 1..].to_string();
-            }
-        }
+    /// One reasoning token.
+    pub fn push(&self, _text: &str) {
+        self.tokens.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Tokens counted so far.
+    pub fn tokens(&self) -> usize {
+        self.tokens.load(Ordering::Relaxed)
     }
 
     /// Stops the ticker and returns the settled line, if the model thought at all.
     pub fn finish(mut self) -> Option<String> {
-        let (tokens, secs) = {
-            let Ok(mut state) = self.state.lock() else {
-                return None;
-            };
-            state.closed = true;
-            (state.tokens, state.started.elapsed().as_secs_f64())
-        };
+        self.closed.store(true, Ordering::Relaxed);
         self.stop.store(true, Ordering::Relaxed);
         if let Some(ticker) = self.ticker.take() {
             let _ = ticker.join();
         }
+        let tokens = self.tokens.load(Ordering::Relaxed);
         match tokens {
             0 => None,
-            _ => Some(settled_line(tokens, secs)),
+            _ => Some(settled_line(tokens, self.started.elapsed().as_secs_f64())),
         }
-    }
-}
-
-impl TraceState {
-    /// The next trace line, or `None` once the block has closed.
-    fn line(&self) -> Option<String> {
-        if self.closed {
-            return None;
-        }
-        Some(trace_line(
-            self.started.elapsed().as_secs_f64(),
-            self.tokens,
-            &self.tail,
-        ))
     }
 }
 
 /// Sleeps for `interval`, returning true if the trace was stopped meanwhile.
 ///
-/// A stop flag rather than a channel: the ticker only ever needs to be told once,
-/// and polling in slices keeps the shutdown bounded without a timer wheel.
+/// A stop flag rather than a channel: the ticker only needs telling once, and
+/// polling in slices bounds the shutdown without a timer wheel.
 fn sleep_unless_stopped(stop: &AtomicBool, interval: Duration) -> bool {
     const SLICE: Duration = Duration::from_millis(25);
     let mut slept = Duration::ZERO;
@@ -276,34 +259,18 @@ fn sleep_unless_stopped(stop: &AtomicBool, interval: Duration) -> bool {
     stop.load(Ordering::Relaxed)
 }
 
-/// A progress line: spinner, token count, clock, and the last few words.
+/// A progress line: spinner, token count, clock.
 ///
-/// Kept under [`TRACE_BUDGET`] cells so it stays one scannable line. Truncation is
-/// by character, which is exact for the ASCII and Latin text this normally
-/// carries; a wide script can still exceed the budget, and appending is what makes
-/// that harmless.
-fn trace_line(secs: f64, tokens: usize, tail: &str) -> String {
+/// Three measured things and nothing else, so every line means exactly one thing
+/// and no line is a crop of another.
+fn trace_line(secs: f64, tokens: usize) -> String {
     let frame = FRAMES[((secs * 1000.0 / 80.0) as usize) % FRAMES.len()];
-    let head = format!("  {frame} thinking · {tokens} tok · {secs:.1} s");
-    let tail = collapse_whitespace(tail);
-    if tail.is_empty() {
-        return head;
-    }
-    let room = TRACE_BUDGET.saturating_sub(head.chars().count() + 3);
-    if room == 0 {
-        return head;
-    }
-    let shown: String = tail.chars().take(room).collect();
-    format!("{head} · {shown}")
+    format!("  {frame} thinking · {tokens} tok · {secs:.1} s")
 }
 
 /// What replaces the trace when the block closes.
 fn settled_line(tokens: usize, secs: f64) -> String {
     format!("  ✓ thought · {tokens} tok · {secs:.1} s")
-}
-
-fn collapse_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Everything a run reports about itself.
@@ -316,6 +283,13 @@ pub struct RunSummary {
     pub prompt_secs: f64,
     pub total_secs: f64,
     pub context: usize,
+    /// Tokens the thinking block used, already counted inside `gen_tokens`.
+    pub thought_tokens: usize,
+}
+
+/// A horizontal rule above the footer.
+fn rule() -> String {
+    "─".repeat(58)
 }
 
 /// The run's figures, one line when plain and a small table when styled.
@@ -332,6 +306,7 @@ pub fn render_summary(summary: &RunSummary, colour: bool) -> String {
         prompt_secs,
         total_secs,
         context,
+        thought_tokens,
     } = *summary;
     if !colour {
         return format!(
@@ -342,24 +317,40 @@ pub fn render_summary(summary: &RunSummary, colour: bool) -> String {
     }
     // Right-aligned columns read down the rate column, which is the figure a run
     // is compared on. Styling is the caller's job, so this stays plain text.
-    let rows = [
+    //
+    // Each label says what it counts. `prefill` and `generate` are the two loops;
+    // `generate` covers every decoded token, so when the model thought it is
+    // larger than the answer, and the note says so rather than leaving two
+    // counters that cannot be reconciled. `wall` is the whole call. `context` is
+    // what the cache holds: the prompt plus the generated tokens.
+    let generate = if thought_tokens > 0 {
         (
-            "gen",
+            "generate",
+            format!("{gen_tps:.2} tok/s"),
+            format!("{gen_tokens} tok"),
+            format!("{gen_secs:.2} s incl {thought_tokens} think"),
+        )
+    } else {
+        (
+            "generate",
             format!("{gen_tps:.2} tok/s"),
             format!("{gen_tokens} tok"),
             format!("{gen_secs:.2} s"),
-        ),
+        )
+    };
+    let rows = [
         (
-            "prompt",
+            "prefill",
             format!("{prompt_tps:.2} tok/s"),
             format!("{prompt_tokens} tok"),
-            format!("{prompt_secs:.2} s"),
+            format!("{prompt_secs:.2} s to first token"),
         ),
+        generate,
         (
-            "total",
+            "wall",
             String::new(),
             String::new(),
-            format!("{total_secs:.2} s"),
+            format!("{total_secs:.2} s total"),
         ),
         (
             "context",
@@ -374,9 +365,9 @@ pub fn render_summary(summary: &RunSummary, colour: bool) -> String {
     let secs = rows.iter().map(|row| row.3.len()).max().unwrap_or(0);
     let mut out = String::new();
     for (name, tps, tokens, time) in rows {
-        out.push_str(&format!(
-            "  {name:<label$}  {tps:>rate$}  {tokens:>count$}  {time:>secs$}\n"
-        ));
+        let line = format!("  {name:<label$}  {tps:>rate$}  {tokens:>count$}  {time:>secs$}");
+        out.push_str(line.trim_end());
+        out.push('\n');
     }
     out
 }
@@ -409,6 +400,7 @@ mod tests {
             prompt_secs: 0.1,
             total_secs: 26.8,
             context: 1664,
+            thought_tokens: 358,
         }
     }
 
@@ -421,39 +413,15 @@ mod tests {
     }
 
     #[test]
-    fn a_trace_line_carries_the_count_the_clock_and_the_tail() {
-        let line = trace_line(3.44, 214, "planning the structure");
-        assert!(
-            line.starts_with("  "),
-            "indented under the answer: {line:?}"
-        );
-        assert!(line.contains("thinking"), "{line:?}");
-        assert!(line.contains("214 tok"), "{line:?}");
-        assert!(line.contains("3.4 s"), "{line:?}");
-        assert!(line.ends_with("· planning the structure"), "{line:?}");
-        assert!(
-            line.chars().count() <= TRACE_BUDGET,
-            "line exceeds the budget: {} cells",
-            line.chars().count()
-        );
-    }
-
-    #[test]
-    fn a_long_tail_is_truncated_rather_than_wrapped() {
-        let tail = "word ".repeat(100);
-        let line = trace_line(1.0, 5, &tail);
-        assert!(
-            line.chars().count() <= TRACE_BUDGET,
-            "{}",
-            line.chars().count()
-        );
+    fn a_trace_line_is_counters_only() {
+        let line = trace_line(3.44, 214);
+        // 3.44 s at one frame per 80 ms lands on frame 43, which wraps to index 3.
+        assert_eq!(line, "  ⠸ thinking · 214 tok · 3.4 s");
     }
 
     #[test]
     fn the_frame_advances_with_the_clock() {
-        let first = trace_line(0.0, 1, "");
-        let later = trace_line(0.4, 1, "");
-        assert_ne!(first, later, "the spinner must move between lines");
+        assert_ne!(trace_line(0.0, 1), trace_line(0.4, 1), "the spinner moves");
     }
 
     #[test]
@@ -471,40 +439,55 @@ mod tests {
     }
 
     #[test]
-    fn the_styled_summary_is_a_four_row_table_without_escapes() {
+    fn the_styled_summary_labels_what_each_row_counts() {
         let block = render_summary(&sample(), true);
         let lines: Vec<&str> = block.lines().collect();
         assert_eq!(lines.len(), 4, "{block:?}");
-        assert!(lines[0].contains("gen") && lines[0].contains("61.77 tok/s"));
-        assert!(lines[1].contains("prompt") && lines[1].contains("148.10 tok/s"));
-        assert!(lines[2].contains("total"));
-        assert!(lines[3].contains("context") && lines[3].contains("1664 tok"));
+        assert!(
+            lines[0].contains("prefill") && lines[0].contains("to first token"),
+            "{:?}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("generate") && lines[1].contains("incl 358 think"),
+            "the generate row must reconcile with the thought count: {:?}",
+            lines[1]
+        );
+        assert!(lines[2].contains("wall") && lines[2].contains("total"));
+        assert!(
+            lines[3].contains("context") && lines[3].contains("1664 tok"),
+            "{:?}",
+            lines[3]
+        );
         assert!(!block.contains('\x1b'), "styling is the caller's job");
     }
 
     #[test]
-    fn the_tail_starts_on_a_word_boundary() {
-        let trace = Trace::start(Duration::from_secs(3600));
-        trace.push("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo");
-        let tail = trace.state.lock().expect("tail").tail.clone();
-        assert!(!tail.starts_with(' '), "{tail:?}");
-        assert!(
-            !tail.starts_with("lpha"),
-            "a partial word was kept: {tail:?}"
-        );
-        assert!(tail.chars().count() <= TAIL_CHARS, "{tail:?}");
-        drop(trace);
+    fn a_run_that_never_thought_has_no_thought_note() {
+        let mut summary = sample();
+        summary.thought_tokens = 0;
+        let block = render_summary(&summary, true);
+        assert!(!block.contains("thought"), "{block:?}");
+        assert!(block.contains("generate"), "{block:?}");
     }
 
     /// The ticker is the one piece with a thread and a clock, so it gets a test
     /// that it actually prints while tokens arrive and stops when finished.
     #[test]
-    fn the_trace_appends_while_thinking_and_stops_when_closed() {
+    fn the_trace_counts_tokens_and_settles_on_close() {
         let trace = Trace::start(Duration::from_millis(20));
         for _ in 0..3 {
             trace.push("thinking");
             thread::sleep(Duration::from_millis(30));
         }
-        assert!(!trace.finish().is_none(), "a block that thought settles");
+        assert_eq!(trace.tokens(), 3);
+        let settled = trace.finish().expect("a block that thought settles");
+        assert!(settled.contains("3 tok"), "{settled:?}");
+    }
+
+    #[test]
+    fn a_trace_with_no_tokens_settles_to_nothing() {
+        let trace = Trace::start(Duration::from_secs(3600));
+        assert!(trace.finish().is_none(), "nothing to report");
     }
 }

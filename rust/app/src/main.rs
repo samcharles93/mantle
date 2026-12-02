@@ -785,6 +785,7 @@ fn generate<M: GenModel, D: GenDecoder>(
         prompt_secs,
         total_secs: total,
         context: all_tokens.len(),
+        thought_tokens: output.thought_tokens(),
     };
     output.summary(&summary);
 

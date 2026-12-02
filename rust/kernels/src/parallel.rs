@@ -30,12 +30,22 @@ pub fn init() {
         let logical = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        let threads = cpu::physical_cores().unwrap_or(logical).clamp(1, logical);
+        let threads = pool_threads(logical, cpu::physical_cores());
         // An error means rayon's global pool already exists; keep its size.
         let _ = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build_global();
     });
+}
+
+/// The pool size `init` asks for: physical cores when the platform reports them,
+/// never more than the logical count the affinity mask allows.
+///
+/// Split out because the pool itself is process-global: a test that read
+/// `rayon::current_num_threads()` would pass or fail depending on which test
+/// touched rayon first.
+fn pool_threads(logical: usize, physical: Option<usize>) -> usize {
+    physical.unwrap_or(logical).clamp(1, logical.max(1))
 }
 
 fn workers_for(rows: usize) -> usize {
@@ -341,19 +351,35 @@ mod tests {
 
 #[cfg(test)]
 mod pool_tests {
-    /// `init` must build the pool at the physical-core count, not the logical
-    /// one: SMT siblings cost on these kernels (see `rust/NOTES.md`).
+    use super::pool_threads;
+
+    /// The pool must be capped at the physical-core count, not the logical one:
+    /// SMT siblings cost on these kernels (see `rust/NOTES.md`).
     #[test]
-    fn init_caps_the_pool_at_physical_cores() {
-        super::init();
+    fn the_pool_is_capped_at_physical_cores() {
+        assert_eq!(pool_threads(16, Some(12)), 12, "the i5-12500H case");
+        assert_eq!(pool_threads(16, None), 16, "no topology: use logical");
+        assert_eq!(
+            pool_threads(4, Some(12)),
+            4,
+            "never above the affinity mask"
+        );
+        assert_eq!(pool_threads(0, Some(0)), 1, "never zero");
+    }
+
+    #[test]
+    fn this_host_reports_a_physical_count() {
+        // A hybrid laptop has one; a container without topology may not. Either
+        // is fine, but the value has to be sane.
         let logical = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        let want = crate::cpu::physical_cores()
-            .unwrap_or(logical)
-            .clamp(1, logical);
-        let got = rayon::current_num_threads();
-        println!("pool: {got} threads (physical {want}, logical {logical})");
-        assert_eq!(got, want);
+        if let Some(physical) = crate::cpu::physical_cores() {
+            assert!(
+                physical >= 1 && physical <= logical,
+                "{physical} of {logical}"
+            );
+            println!("this host: {physical} physical, {logical} logical");
+        }
     }
 }
