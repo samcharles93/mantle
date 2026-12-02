@@ -54,6 +54,19 @@ impl Splitter {
         Self::default()
     }
 
+    /// A splitter for a prompt that already opened the thinking block.
+    ///
+    /// Chat templates end their generation prompt with the open tag (LFM3's
+    /// `enable_thinking` branch, Qwen3's equivalent), so the model's stream
+    /// contains the reasoning and the closing tag but never the opening one.
+    /// Starting outside would classify a whole thinking block as content.
+    pub fn starting_inside_thinking() -> Self {
+        Self {
+            in_think: true,
+            ..Self::default()
+        }
+    }
+
     /// Set the maximum number of reasoning characters to emit. Negative means
     /// unlimited; unset also means unlimited.
     pub fn set_reasoning_budget(&mut self, budget: i32) {
@@ -117,11 +130,41 @@ impl Splitter {
                 continue;
             }
 
-            match find_tag(&self.raw[i..], THINK_OPEN) {
+            let open = find_tag(&self.raw[i..], THINK_OPEN);
+            let close = find_tag(&self.raw[i..], THINK_CLOSE);
+            // In content mode a close tag with no open tag is framing rather
+            // than text: either the prompt opened the block, or the model closes
+            // a block it never opened. Whichever comes first wins, so a stray
+            // close tag is consumed rather than printed, but a real open tag
+            // still starts a block. Text before a stray close is already emitted
+            // as content and cannot be reclassified here; a caller that knows the
+            // prompt uses [`Splitter::starting_inside_thinking`] instead.
+            let stray_close = match (open, close) {
+                (Some((open_start, _)), Some((close_start, _))) if close_start < open_start => {
+                    close
+                }
+                (None, Some(_)) => close,
+                (Some(_), _) | (None, None) => None,
+            };
+            if let Some((start, end)) = stray_close {
+                let start = i + start;
+                if start > i {
+                    let text = self.raw[i..start].to_owned();
+                    self.append_content(&text, &mut out);
+                }
+                i += end;
+                continue;
+            }
+            match open {
                 None => {
                     let mut emit_end = self.raw.len();
                     if !flush {
-                        emit_end -= partial_suffix_len(&self.raw[i..], THINK_OPEN.as_bytes());
+                        // Hold back a tag still arriving across a chunk boundary,
+                        // either kind: a partial `</think>` must not be printed as
+                        // text any more than a partial `<think>` may be.
+                        let held = partial_suffix_len(&self.raw[i..], THINK_OPEN.as_bytes())
+                            .max(partial_suffix_len(&self.raw[i..], THINK_CLOSE.as_bytes()));
+                        emit_end -= held;
                     }
                     if emit_end > i {
                         let text = self.raw[i..emit_end].to_owned();
@@ -259,6 +302,51 @@ mod tests {
 
     fn kinds(deltas: &[Delta]) -> Vec<(DeltaKind, &str)> {
         deltas.iter().map(|d| (d.kind, d.text.as_str())).collect()
+    }
+
+    #[test]
+    fn starting_inside_a_prompt_opened_block_classifies_reasoning_first() {
+        let mut s = Splitter::starting_inside_thinking();
+        let deltas = s.push("planning</think>the answer");
+        assert_eq!(
+            kinds(&deltas),
+            vec![
+                (DeltaKind::Reasoning, "planning"),
+                (DeltaKind::Content, "the answer")
+            ]
+        );
+        let text: String = deltas.iter().map(|d| d.text.clone()).collect();
+        assert_eq!(text, "planningthe answer", "the close tag is consumed");
+    }
+
+    #[test]
+    fn a_close_tag_with_no_open_tag_never_reaches_the_text() {
+        // A no-template run: the model closes a block it never opened.
+        let mut s = Splitter::new();
+        let deltas = s.push("reasoning</think>answer");
+        assert_eq!(
+            kinds(&deltas),
+            vec![
+                (DeltaKind::Content, "reasoning"),
+                (DeltaKind::Content, "answer")
+            ]
+        );
+        let text: String = deltas.iter().map(|d| d.text.clone()).collect();
+        assert_eq!(text, "reasoninganswer");
+    }
+
+    #[test]
+    fn a_close_tag_arriving_in_two_chunks_is_held_back() {
+        let mut s = Splitter::starting_inside_thinking();
+        let first = s.push("plan</thi");
+        assert_eq!(
+            kinds(&first),
+            vec![(DeltaKind::Reasoning, "plan")],
+            "the partial tag must not be printed"
+        );
+        let second = s.push("nk>answer");
+        let text: String = second.iter().map(|d| d.text.clone()).collect();
+        assert_eq!(text, "answer");
     }
 
     #[test]

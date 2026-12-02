@@ -363,6 +363,14 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
         )?
     };
 
+    // A template with a thinking switch ends the generation prompt with the open
+    // tag (`tplparser/src/render_chatml.rs`), so the splitter starts inside the
+    // block. Without a template there is no such tag even though a model may
+    // still close one; the splitter then treats the close tag as framing.
+    let prompt_opened_thinking = prompt_text
+        .trim_end()
+        .to_ascii_lowercase()
+        .ends_with("<think>");
     let token_ids: Vec<u32> = tokenizer.encode(&prompt_text)?;
     if cli.show_tokens {
         println!("Input tokens ({}): {token_ids:?}", token_ids.len());
@@ -387,6 +395,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
                 &cli,
                 Generator::new(*device, sampler, decoder, stop),
                 &tokens,
+                prompt_opened_thinking,
                 None,
             );
         }
@@ -437,6 +446,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
                 &cli,
                 Generator::new(model, sampler, decoder, stop),
                 prompt_tokens,
+                prompt_opened_thinking,
                 embeds,
             )
         }
@@ -449,6 +459,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
                 &cli,
                 Generator::new(model, sampler, decoder, stop),
                 prompt_tokens,
+                prompt_opened_thinking,
                 embeds,
             )
         }
@@ -686,12 +697,19 @@ fn generate<M: GenModel, D: GenDecoder>(
     cli: &RunArgs,
     mut generator: Generator<M, D>,
     tokens: &[i32],
+    prompt_opened_thinking: bool,
     embeds: Option<&[Option<Vec<f32>>]>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let mut stdout = std::io::stdout();
     let reasoning_enabled = !cli.reasoning_format.eq_ignore_ascii_case("none");
-    let mut splitter = Splitter::new();
+    let mut splitter = if prompt_opened_thinking {
+        // The chat template ended the generation prompt with the open tag, so the
+        // stream carries the reasoning and the close tag but never the open one.
+        Splitter::starting_inside_thinking()
+    } else {
+        Splitter::new()
+    };
     if reasoning_enabled && cli.reasoning_budget >= 0 {
         splitter.set_reasoning_budget(cli.reasoning_budget);
     }
