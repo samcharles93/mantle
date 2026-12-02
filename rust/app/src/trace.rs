@@ -31,8 +31,12 @@ use crate::{BackendRequest, Engine, paths, prepare_model, render_prompt};
 #[derive(Args, Debug)]
 pub struct TraceArgs {
     /// Path to the .mcf model
+    #[arg(index = 1, value_name = "MODEL")]
+    model_pos: Option<PathBuf>,
+
+    /// Path to the .mcf model (same argument as the positional)
     #[arg(short = 'm', long = "model")]
-    model: PathBuf,
+    model: Option<PathBuf>,
 
     /// Path to directory containing .mcf models
     #[arg(long = "models-path", alias = "path", env = "MANTLE_MODELS_DIR")]
@@ -65,8 +69,12 @@ pub struct TraceArgs {
     chat_template: Option<String>,
 
     /// Prompt text to trace
+    #[arg(index = 2, value_name = "PROMPT")]
+    prompt_pos: Option<String>,
+
+    /// Prompt text to trace (same argument as the positional)
     #[arg(long = "prompt")]
-    prompt: String,
+    prompt: Option<String>,
 
     /// Optional system prompt
     #[arg(long = "system")]
@@ -87,8 +95,17 @@ pub struct TraceArgs {
 }
 
 /// Entry point used by the binary.
-pub fn run(args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>> {
-    if args.prompt.trim().is_empty() {
+pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>> {
+    let prompt = crate::either(
+        "trace",
+        args.prompt_pos.take(),
+        args.prompt.take(),
+        "prompt",
+    )?
+    .ok_or("trace: missing the prompt (positionally, or with --prompt)")?;
+    let model = crate::either("trace", args.model_pos.take(), args.model.take(), "model")?
+        .ok_or("trace: missing the model path (positionally, or with --model)")?;
+    if prompt.trim().is_empty() {
         return Err(Exit("error: --prompt is required".into()).into());
     }
     // Go forces the CPU whenever `--backend` was not set on the command line or
@@ -99,7 +116,7 @@ pub fn run(args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::err
         "cpu".to_string()
     };
 
-    let model_flag = args.model.to_string_lossy();
+    let model_flag = model.to_string_lossy();
     let model = paths::resolve_model_path(Some(&model_flag), args.models_path.as_deref())
         .map_err(|err| Exit(format!("error: resolve model: {err}")))?;
     let shown = model.to_string_lossy().into_owned();
@@ -168,11 +185,11 @@ pub fn run(args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::err
         return Err(Exit(format!("error: trace does not support {arch}")).into());
     };
     let prompt_text = if args.no_template {
-        args.prompt.clone()
+        prompt.clone()
     } else {
         render_prompt(
             args.system.as_deref(),
-            &args.prompt,
+            &prompt,
             &tokenizer,
             &tok_cfg,
             &hf_cfg,
@@ -191,7 +208,7 @@ pub fn run(args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::err
 
     let mut trace =
         collect(model, &tokens).map_err(|err| Exit(format!("error: trace prompt: {err}")))?;
-    trace.prompt = args.prompt.clone();
+    trace.prompt = prompt.clone();
     trace.rendered_prompt = prompt_text;
     trace.tokens = token_ids
         .iter()

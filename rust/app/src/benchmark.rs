@@ -32,8 +32,12 @@ const SEED: i64 = 42;
 #[derive(Args, Debug)]
 pub struct BenchmarkArgs {
     /// Path to the .mcf model
+    #[arg(index = 1, value_name = "MODEL")]
+    pub model_pos: Option<std::path::PathBuf>,
+
+    /// Path to the .mcf model (same argument as the positional)
     #[arg(short = 'm', long = "model")]
-    pub model: std::path::PathBuf,
+    pub model: Option<std::path::PathBuf>,
 
     /// Maximum context; 0 uses the model maximum
     #[arg(
@@ -59,6 +63,10 @@ pub struct BenchmarkArgs {
     pub cache_type: String,
 
     /// Prompt text for benchmarking
+    #[arg(index = 2, value_name = "PROMPT")]
+    pub prompt_pos: Option<String>,
+
+    /// Prompt text for benchmarking (same argument as the positional)
     #[arg(
         short = 'p',
         long,
@@ -177,11 +185,21 @@ fn resident_mib() -> Option<f64> {
 }
 
 /// Entry point used by the binary.
-pub fn run(args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let stat = std::fs::metadata(&args.model)
-        .map_err(|e| format!("benchmark: stat model path {:?}: {e}", args.model.display()))?;
-    let is_mcf = args
-        .model
+pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
+    args.prompt = args
+        .prompt_pos
+        .take()
+        .unwrap_or_else(|| std::mem::take(&mut args.prompt));
+    let model = crate::either(
+        "benchmark",
+        args.model_pos.take(),
+        args.model.take(),
+        "model",
+    )?
+    .ok_or("benchmark: missing the model path (positionally, or with --model)")?;
+    let stat = std::fs::metadata(&model)
+        .map_err(|e| format!("benchmark: stat model path {:?}: {e}", model.display()))?;
+    let is_mcf = model
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("mcf"));
     if stat.is_dir() || !is_mcf {
@@ -201,7 +219,7 @@ pub fn run(args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     let load_start = Instant::now();
     let prepared = prepare_model(
         BackendRequest {
-            model: &args.model,
+            model: &model,
             tokenizer_paths: &tokenizer_paths,
             backend: &args.backend,
             max_context: args.max_context,
@@ -257,7 +275,7 @@ pub fn run(args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     let size = crate::human::bytes(stat.len());
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     println!("=== Mantle Benchmark ===");
-    println!("Model:    {} ({size})", args.model.display());
+    println!("Model:    {} ({size})", model.display());
     println!("Backend:  {}", args.backend);
     println!("CPUs:     {cpus}");
     println!(

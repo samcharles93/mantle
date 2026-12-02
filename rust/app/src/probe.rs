@@ -45,12 +45,21 @@ use crate::{BackendRequest, Engine, prepare_model};
 #[derive(Args, Debug)]
 pub struct ProbeArgs {
     /// .mcf to probe (the full-precision or bf16 reference container)
+    #[arg(index = 1, value_name = "MODEL")]
+    pub model_pos: Option<PathBuf>,
+
+    /// .mcf to probe (same argument as the positional)
     #[arg(short = 'm', long = "model")]
-    pub model: PathBuf,
+    pub model: Option<PathBuf>,
 
     /// Plain text whose tokens drive the captured activations
+    #[arg(index = 2, value_name = "TEXT_FILE")]
+    pub text_file_pos: Option<PathBuf>,
+
+    /// Plain text whose tokens drive the captured activations (same argument as
+    /// the positional)
     #[arg(long = "text-file")]
-    pub text_file: PathBuf,
+    pub text_file: Option<PathBuf>,
 
     /// Candidate methods, comma separated (`k4,gq4-128,q8`)
     #[arg(long = "methods", default_value = "k2,k3,k4,k6,q8")]
@@ -65,8 +74,12 @@ pub struct ProbeArgs {
     pub rows: usize,
 
     /// Write the cost table here
+    #[arg(index = 3, value_name = "OUT")]
+    pub out_pos: Option<PathBuf>,
+
+    /// Write the cost table here (same argument as the positional)
     #[arg(long = "out")]
-    pub out: PathBuf,
+    pub out: Option<PathBuf>,
 }
 
 /// One candidate's measurement for one tensor.
@@ -87,7 +100,18 @@ struct Row {
     candidates: Vec<(String, Candidate)>,
 }
 
-pub fn run(args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let model_path = crate::either("probe", args.model_pos.take(), args.model.take(), "model")?
+        .ok_or("probe: missing the model path (positionally, or with --model)")?;
+    let text_file = crate::either(
+        "probe",
+        args.text_file_pos.take(),
+        args.text_file.take(),
+        "text-file",
+    )?
+    .ok_or("probe: missing the text file (positionally, or with --text-file)")?;
+    let out = crate::either("probe", args.out_pos.take(), args.out.take(), "out")?
+        .ok_or("probe: missing the output path (positionally, or with --out)")?;
     if args.rows == 0 || args.tokens == 0 {
         return Err("probe: --rows and --tokens must be greater than zero".into());
     }
@@ -114,7 +138,7 @@ pub fn run(args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let paths = TokenizerPaths::default();
     let prepared = prepare_model(
         BackendRequest {
-            model: &args.model,
+            model: &model_path,
             tokenizer_paths: &paths,
             backend: "cpu",
             max_context: args.tokens + 8,
@@ -122,7 +146,7 @@ pub fn run(args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         },
         &load_opts,
     )?;
-    let text = std::fs::read_to_string(&args.text_file)?;
+    let text = std::fs::read_to_string(&text_file)?;
     let tokens = encode(&prepared.tokenizer, &text)?;
     if tokens.len() < 2 {
         return Err("probe: the text file has fewer than two tokens".into());
@@ -131,7 +155,7 @@ pub fn run(args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     // Candidate methods apply to the file's 2-D quantizable tensors. Shape and
     // dtype come from the index, so no second model load is needed.
-    let file = File::open(&args.model)?;
+    let file = File::open(&model_path)?;
     let index_section = file
         .section(SectionType::TENSOR_INDEX)
         .ok_or("probe: missing tensor index section")?;
@@ -253,12 +277,12 @@ pub fn run(args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     if rows_out.is_empty() {
         return Err("probe: nothing captured matches a probeable tensor".into());
     }
-    if let Some(parent) = args.out.parent().filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(
-        &args.out,
-        table_json(&args, &method_names, &rows_out, &skipped, ran),
+        &out,
+        table_json(&model_path, &args, &method_names, &rows_out, &skipped, ran),
     )?;
 
     eprintln!(
@@ -270,7 +294,7 @@ pub fn run(args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     for note in &skipped {
         eprintln!("probe: skipped {note}");
     }
-    println!("{}", args.out.display());
+    println!("{}", out.display());
     Ok(())
 }
 
@@ -339,6 +363,7 @@ fn json_escape(value: &str) -> String {
 
 /// The cost table, as JSON.
 fn table_json(
+    model: &std::path::Path,
     args: &ProbeArgs,
     methods: &[String],
     rows: &[Row],
@@ -349,7 +374,7 @@ fn table_json(
     out.push_str("{\n");
     out.push_str(&format!(
         "  \"model\": \"{}\",\n",
-        json_escape(&args.model.display().to_string())
+        json_escape(&model.display().to_string())
     ));
     out.push_str(&format!("  \"tokens\": {tokens},\n"));
     out.push_str(&format!("  \"rows\": {},\n", args.rows));

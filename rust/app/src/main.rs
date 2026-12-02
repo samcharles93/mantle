@@ -54,6 +54,25 @@ struct Cli {
     command: Commands,
 }
 
+/// Coalesce an argument that a command accepts both positionally and by flag.
+///
+/// Both forms reach the same struct field's value; giving both is an error so
+/// neither silently wins. `None` means nobody supplied it, which is only an
+/// error where the command needs the value.
+pub(crate) fn either<T>(
+    command: &str,
+    positional: Option<T>,
+    flag: Option<T>,
+    flag_name: &str,
+) -> Result<Option<T>, String> {
+    match (positional, flag) {
+        (Some(_), Some(_)) => Err(format!(
+            "{command}: give the value once, positionally or with --{flag_name}"
+        )),
+        (positional, flag) => Ok(positional.or(flag)),
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Run a model from an MCF container
@@ -61,20 +80,24 @@ enum Commands {
     /// Inspect the contents of an .mcf container
     Inspect(inspect::InspectArgs),
     /// Quantise an existing .mcf
+    #[command(alias = "quant")]
     Quantize(quantize::QuantizeArgs),
     /// Measure what each candidate quantisation costs every tensor, for
     /// allocation
     Probe(probe::ProbeArgs),
     /// Choose one quantisation method per tensor under a byte budget
+    #[command(alias = "alloc")]
     Allocate(allocate::AllocateArgs),
     /// Pack a Safetensors model directory into a single .mcf file
     /// (compressed-tensors pack-quantized checkpoints import as gq* without
     /// re-quantizing)
     Pack(pack::PackArgs),
     /// Run standardized performance benchmarks
+    #[command(alias = "bench")]
     Benchmark(benchmark::BenchmarkArgs),
     /// Compare a model's next-token distributions with a reference model over
     /// a text (KL, top-1 agreement, perplexity)
+    #[command(alias = "cmp")]
     Compare(compare::CompareArgs),
     /// Show high-level metadata for an .mcf model
     Show(show::ShowArgs),
@@ -93,14 +116,22 @@ enum Commands {
 #[derive(Args, Debug)]
 struct RunArgs {
     /// Path to the .mcf model
+    #[arg(index = 1, value_name = "MODEL")]
+    model_pos: Option<PathBuf>,
+
+    /// Path to the .mcf model (same argument as the positional)
     #[arg(short = 'm', long = "model")]
-    model: PathBuf,
+    model: Option<PathBuf>,
 
     /// Path to directory containing .mcf models
     #[arg(long = "models-path", alias = "path", env = "MANTLE_MODELS_DIR")]
     models_path: Option<String>,
 
     /// User prompt
+    #[arg(index = 2, value_name = "PROMPT")]
+    prompt_pos: Option<String>,
+
+    /// User prompt (same argument as the positional)
     #[arg(long, default_value = "")]
     prompt: String,
 
@@ -323,10 +354,21 @@ pub(crate) fn prepare_model(
     })
 }
 
+/// Resolve `run`'s model and prompt from either form, leaving the prompt set.
+fn coalesce_run(cli: &mut RunArgs) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    cli.prompt = cli
+        .prompt_pos
+        .take()
+        .unwrap_or_else(|| std::mem::take(&mut cli.prompt));
+    either("run", cli.model_pos.take(), cli.model.take(), "model")?
+        .ok_or_else(|| "run: missing the model path (positionally, or with --model)".into())
+}
+
 fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config::load_config();
     config::apply_run_config(&mut cli, &cfg, |id| config::was_set(matches, id));
-    let model_flag = cli.model.to_string_lossy();
+    let model = coalesce_run(&mut cli)?;
+    let model_flag = model.to_string_lossy();
     let model = paths::resolve_model_path(Some(&model_flag), cli.models_path.as_deref())?;
     let media = load_media(&cli)?;
 
@@ -934,6 +976,41 @@ mod tests {
         applied(extra, &config::Config::default())
     }
 
+    #[test]
+    fn run_takes_the_model_and_prompt_positionally_or_by_flag() {
+        let mut positional = parse_run(&["m.mcf", "hello"]);
+        let mut flagged = parse_run(&["--model", "m.mcf", "--prompt", "hello"]);
+        for cli in [&mut positional, &mut flagged] {
+            let model = coalesce_run(cli).expect("model");
+            assert_eq!(model, PathBuf::from("m.mcf"));
+            assert_eq!(cli.prompt, "hello");
+        }
+
+        let mut both = parse_run(&["--model", "m.mcf", "other.mcf"]);
+        let error = coalesce_run(&mut both).expect_err("both forms must be refused");
+        assert!(error.to_string().contains("give the value once"), "{error}");
+
+        let mut neither = parse_run(&[]);
+        let error = coalesce_run(&mut neither).expect_err("a missing model is an error");
+        assert!(
+            error.to_string().contains("missing the model path"),
+            "{error}"
+        );
+    }
+
+    /// `run`'s argv exactly as typed, before the positional/flag coalescing.
+    fn parse_run(argv: &[&str]) -> RunArgs {
+        let mut full = vec!["mantle", "run"];
+        full.extend_from_slice(argv);
+        let matches = Cli::command()
+            .try_get_matches_from(full)
+            .unwrap_or_else(|err| panic!("parse {argv:?}: {err}"));
+        match Commands::from_arg_matches(&matches).expect("args") {
+            Commands::Run(args) => *args,
+            other => panic!("expected run, got {other:?}"),
+        }
+    }
+
     /// `run`'s args after the config file has filled in what the flags left
     /// unset, parsed the way `main` parses them so the set/unset test is the
     /// real one.
@@ -1097,7 +1174,7 @@ mod tests {
 
     fn bench_request<'a>(args: &'a RunArgs, paths: &'a TokenizerPaths) -> BackendRequest<'a> {
         BackendRequest {
-            model: &args.model,
+            model: args.model.as_ref().expect("the test argv sets --model"),
             tokenizer_paths: paths,
             backend: &args.backend,
             max_context: args.max_context,

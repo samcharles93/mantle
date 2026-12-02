@@ -39,10 +39,19 @@ const PACK_OUT_DIR_ENV: &str = "MANTLE_PACK_OUT_DIR";
 #[derive(Args, Debug)]
 pub struct PackArgs {
     /// Model directory containing config/tokenizer/vocab/etc
+    #[arg(index = 1, value_name = "INPUT")]
+    pub input_pos: Option<PathBuf>,
+
+    /// Model directory containing config/tokenizer/vocab/etc (same argument as
+    /// the positional)
     #[arg(long = "input", alias = "in")]
-    pub input: PathBuf,
+    pub input: Option<PathBuf>,
 
     /// Output .mcf path (default: ./out/<input-dir-name>.mcf or $MANTLE_PACK_OUT_DIR)
+    #[arg(index = 2, value_name = "OUTPUT")]
+    pub output_pos: Option<PathBuf>,
+
+    /// Output .mcf path (same argument as the positional)
     #[arg(long = "output", alias = "out")]
     pub output: Option<PathBuf>,
 
@@ -151,13 +160,20 @@ fn fail<T>(message: impl Into<String>) -> Result<T, PackError> {
 }
 
 /// Entry point used by the binary.
-pub fn run(args: PackArgs) -> Result<(), PackError> {
-    let (out_path, defaulted) = resolve_pack_out(&args.input, args.output.as_deref())
+pub fn run(mut args: PackArgs) -> Result<(), PackError> {
+    let input = crate::either("pack", args.input_pos.take(), args.input.take(), "input")
+        .map_err(PackError)?
+        .ok_or_else(|| {
+            PackError("pack: missing the input directory (positionally, or with --input)".into())
+        })?;
+    let output = crate::either("pack", args.output_pos.take(), args.output.take(), "output")
+        .map_err(PackError)?;
+    let (out_path, defaulted) = resolve_pack_out(&input, output.as_deref())
         .map_err(|e| PackError(format!("pack: resolve output: {e}")))?;
     if defaulted {
         eprintln!("using default output path path={}", out_path.display());
     }
-    let options = PackOptions::from_args(&args, out_path)?;
+    let options = PackOptions::from_args(&args, input, out_path)?;
     pack(&options).map_err(|e| PackError(format!("pack: {e}")))
 }
 
@@ -199,7 +215,7 @@ pub enum Cast {
 }
 
 impl PackOptions {
-    fn from_args(args: &PackArgs, output: PathBuf) -> Result<Self, PackError> {
+    fn from_args(args: &PackArgs, input: PathBuf, output: PathBuf) -> Result<Self, PackError> {
         let cast = match args.cast.trim().to_lowercase().as_str() {
             "" | "keep" => Cast::Keep,
             "f16" => Cast::F16,
@@ -227,11 +243,11 @@ impl PackOptions {
         }
         let model_path = match &args.model_safetensors {
             Some(path) if path.is_absolute() => path.clone(),
-            Some(path) => args.input.join(path),
-            None => args.input.clone(),
+            Some(path) => input.join(path),
+            None => input.clone(),
         };
         Ok(Self {
-            input_dir: args.input.clone(),
+            input_dir: input.clone(),
             model_path,
             output,
             dedup: args.dedup,

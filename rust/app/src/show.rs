@@ -15,6 +15,10 @@ use crate::paths::{Table, discover_mcf_models, format_model_size, models_dir, re
 #[derive(Args, Debug)]
 pub struct ShowArgs {
     /// Path to .mcf file
+    #[arg(index = 1, value_name = "MODEL")]
+    pub model_pos: Option<String>,
+
+    /// Path to .mcf file (same argument as the positional)
     #[arg(short = 'm', long = "model")]
     pub model: Option<String>,
 
@@ -27,6 +31,10 @@ pub struct ShowArgs {
 #[derive(Args, Debug)]
 pub struct ListModelsArgs {
     /// Path to directory containing .mcf models
+    #[arg(index = 1, value_name = "DIR")]
+    pub models_path_pos: Option<String>,
+
+    /// Path to directory containing .mcf models (same argument as the positional)
     #[arg(long = "models-path", alias = "path")]
     pub models_path: Option<String>,
 }
@@ -54,7 +62,9 @@ fn quant_method(file: &File) -> Option<String> {
 }
 
 /// `mantle show`.
-pub fn run_show(args: ShowArgs) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_show(mut args: ShowArgs) -> Result<(), Box<dyn std::error::Error>> {
+    args.model =
+        crate::either("show", args.model_pos.take(), args.model.take(), "model").map_err(Exit)?;
     let path = resolve_model_path(args.model.as_deref(), args.models_path.as_deref())
         .map_err(|e| Exit(format!("error: resolve model: {e}")))?;
     let stat = std::fs::metadata(&path)
@@ -96,7 +106,14 @@ pub fn run_show(args: ShowArgs) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// `mantle list-models`.
-pub fn run_list_models(args: ListModelsArgs) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_list_models(mut args: ListModelsArgs) -> Result<(), Box<dyn std::error::Error>> {
+    args.models_path = crate::either(
+        "list-models",
+        args.models_path_pos.take(),
+        args.models_path.take(),
+        "models-path",
+    )
+    .map_err(Exit)?;
     let Some(dir) = models_dir(args.models_path.as_deref()) else {
         return Err(Exit(
             "error: --models-path is required unless MANTLE_MODELS_DIR is set".into(),

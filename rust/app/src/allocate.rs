@@ -26,8 +26,12 @@ use clap::Args;
 #[derive(Args, Debug)]
 pub struct AllocateArgs {
     /// Cost table from `mantle probe`
+    #[arg(index = 1, value_name = "PROBE")]
+    pub probe_pos: Option<PathBuf>,
+
+    /// Cost table from `mantle probe` (same argument as the positional)
     #[arg(long = "probe")]
-    pub probe: PathBuf,
+    pub probe: Option<PathBuf>,
 
     /// Payload budget in bytes for the tensors in the table
     #[arg(long = "budget-bytes")]
@@ -43,8 +47,12 @@ pub struct AllocateArgs {
     pub allow: Option<String>,
 
     /// Write the assignment JSON here
+    #[arg(index = 2, value_name = "OUT")]
+    pub out_pos: Option<PathBuf>,
+
+    /// Write the assignment JSON here (same argument as the positional)
     #[arg(long = "out")]
-    pub out: PathBuf,
+    pub out: Option<PathBuf>,
 }
 
 /// Upper bound on dynamic-programming cells for the budget axis.
@@ -56,11 +64,20 @@ struct Entry {
     options: Vec<(String, u64, f64)>,
 }
 
-pub fn run(args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let probe = crate::either(
+        "allocate",
+        args.probe_pos.take(),
+        args.probe.take(),
+        "probe",
+    )?
+    .ok_or("allocate: missing the probe table (positionally, or with --probe)")?;
+    let out = crate::either("allocate", args.out_pos.take(), args.out.take(), "out")?
+        .ok_or("allocate: missing the output path (positionally, or with --out)")?;
     if args.budget_bytes == 0 {
         return Err("allocate: --budget-bytes must be greater than zero".into());
     }
-    let text = std::fs::read_to_string(&args.probe)?;
+    let text = std::fs::read_to_string(&probe)?;
     let table: serde_json::Value = serde_json::from_str(&text)?;
     let tensors = table
         .get("tensors")
@@ -235,13 +252,10 @@ pub fn run(args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
                 acc
             });
 
-    if let Some(parent) = args.out.parent().filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(
-        &args.out,
-        assignment_json(&args, &chosen, total, summed_error),
-    )?;
+    std::fs::write(&out, assignment_json(&args, &chosen, total, summed_error))?;
 
     eprintln!(
         "allocate: {} tensors, {total} bytes of {}, summed abs_mse {summed_error:.4e}, {} DP cells",
@@ -252,7 +266,7 @@ pub fn run(args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
     for (method, bytes) in &method_bytes {
         eprintln!("allocate: {method:10} {bytes:>12} bytes");
     }
-    println!("{}", args.out.display());
+    println!("{}", out.display());
     Ok(())
 }
 

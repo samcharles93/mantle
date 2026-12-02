@@ -19,8 +19,12 @@ use serde_json::{Map, Value};
 #[derive(Args, Debug)]
 pub struct InspectArgs {
     /// Path to the .mcf model
+    #[arg(index = 1, value_name = "MODEL")]
+    pub model_pos: Option<PathBuf>,
+
+    /// Path to the .mcf model (same argument as the positional)
     #[arg(short = 'm', long = "model")]
-    pub model: PathBuf,
+    pub model: Option<PathBuf>,
 
     /// Show all sections and raw resources
     #[arg(long)]
@@ -163,7 +167,7 @@ impl Out {
     }
 }
 
-pub fn run(args: InspectArgs) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(mut args: InspectArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut opts = Opts::from(&args);
     if args.all {
         opts.sections = true;
@@ -188,7 +192,12 @@ pub fn run(args: InspectArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let model = args.model.as_path();
+    let model = crate::either("inspect", args.model_pos.take(), args.model.take(), "model")
+        .map_err(Exit)?
+        .ok_or_else(|| {
+            Exit("error: inspect: missing the model path (positionally, or with --model)".into())
+        })?;
+    let model = model.as_path();
     let shown = model.to_string_lossy();
     let meta = std::fs::metadata(model).map_err(|err| {
         Exit(format!(

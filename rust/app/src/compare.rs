@@ -27,16 +27,28 @@ use crate::{BackendRequest, Engine, prepare_model};
 #[derive(Args, Debug)]
 pub struct CompareArgs {
     /// Reference .mcf (for example the bf16 or native source)
+    #[arg(index = 1, value_name = "REF")]
+    pub reference_pos: Option<PathBuf>,
+
+    /// Reference .mcf (same argument as the positional)
     #[arg(long = "ref")]
-    pub reference: PathBuf,
+    pub reference: Option<PathBuf>,
 
     /// .mcf candidate(s) to evaluate
-    #[arg(short = 'm', long = "model", required = true, num_args = 1..)]
+    #[arg(index = 3, value_name = "MODEL", num_args = 0..)]
+    pub model_pos: Vec<PathBuf>,
+
+    /// .mcf candidate(s) to evaluate (same argument as the positional)
+    #[arg(short = 'm', long = "model", num_args = 1..)]
     pub model: Vec<PathBuf>,
 
     /// Plain text to evaluate over (no chat template)
+    #[arg(index = 2, value_name = "TEXT_FILE")]
+    pub text_file_pos: Option<PathBuf>,
+
+    /// Plain text to evaluate over (same argument as the positional)
     #[arg(long = "text-file")]
-    pub text_file: PathBuf,
+    pub text_file: Option<PathBuf>,
 
     /// Evaluate at most this many tokens of the text
     #[arg(long = "max-tokens", default_value_t = 512)]
@@ -79,9 +91,34 @@ struct PositionLogProbs {
 }
 
 /// Entry point used by the binary.
-pub fn run(args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let text = std::fs::read_to_string(&args.text_file)
-        .map_err(|e| format!("compare: {}: {e}", args.text_file.display()))?;
+pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if args.model_pos.is_empty() {
+        args.model_pos = std::mem::take(&mut args.model);
+    } else if !args.model.is_empty() {
+        return Err("compare: give the candidates once, positionally or with --model".into());
+    }
+    if args.model_pos.is_empty() {
+        return Err(
+            "compare: missing the candidate model(s) (positionally, or with --model)".into(),
+        );
+    }
+    args.model = std::mem::take(&mut args.model_pos);
+    let reference = crate::either(
+        "compare",
+        args.reference_pos.take(),
+        args.reference.take(),
+        "ref",
+    )?
+    .ok_or("compare: missing the reference model (positionally, or with --ref)")?;
+    let text_file = crate::either(
+        "compare",
+        args.text_file_pos.take(),
+        args.text_file.take(),
+        "text-file",
+    )?
+    .ok_or("compare: missing the text file (positionally, or with --text-file)")?;
+    let text = std::fs::read_to_string(&text_file)
+        .map_err(|e| format!("compare: {}: {e}", text_file.display()))?;
     if args.max_tokens < 2 {
         return Err("compare: --max-tokens must be at least 2".into());
     }
@@ -89,7 +126,7 @@ pub fn run(args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let started = Instant::now();
     let cache_path = match &args.ref_cache {
-        Some(dir) => Some(ref_cache_path(dir, &args.reference, &text, max_tokens)?),
+        Some(dir) => Some(ref_cache_path(dir, &reference, &text, max_tokens)?),
         None => None,
     };
 
@@ -97,9 +134,9 @@ pub fn run(args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("compare: loading cached reference {}", path.display());
         read_ref_cache(path)?
     } else {
-        eprintln!("compare: loading reference {}", args.reference.display());
+        eprintln!("compare: loading reference {}", reference.display());
         let (mut reference_model, reference_tokenizer) =
-            load(&args.reference, &args.backend, max_tokens + 1)?;
+            load(&reference, &args.backend, max_tokens + 1)?;
         let mut tokens = encode(&reference_tokenizer, &text)?;
         if tokens.len() > max_tokens {
             tokens.truncate(max_tokens);

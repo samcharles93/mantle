@@ -141,10 +141,18 @@ impl From<std::io::Error> for QuantizeError {
 #[derive(Args, Debug)]
 pub struct QuantizeArgs {
     /// Input .mcf path
+    #[arg(index = 1, value_name = "INPUT")]
+    pub input_pos: Option<PathBuf>,
+
+    /// Input .mcf path (same argument as the positional)
     #[arg(long = "input", alias = "in")]
-    pub input: PathBuf,
+    pub input: Option<PathBuf>,
 
     /// Output .mcf path (default: <input-base>.quant.mcf)
+    #[arg(index = 2, value_name = "OUTPUT")]
+    pub output_pos: Option<PathBuf>,
+
+    /// Output .mcf path (same argument as the positional)
     #[arg(long = "output", alias = "out")]
     pub output: Option<PathBuf>,
 
@@ -179,8 +187,25 @@ pub struct QuantizeArgs {
 }
 
 /// Entry point used by the binary.
-pub fn run(args: QuantizeArgs) -> Result<(), QuantizeError> {
-    let (out_path, defaulted) = resolve_quant_out(&args.input, args.output.as_deref())
+pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
+    let input = crate::either(
+        "quantize",
+        args.input_pos.take(),
+        args.input.take(),
+        "input",
+    )
+    .map_err(QuantizeError::invalid)?
+    .ok_or_else(|| {
+        QuantizeError::invalid("quantize: missing the input path (positionally, or with --input)")
+    })?;
+    let output = crate::either(
+        "quantize",
+        args.output_pos.take(),
+        args.output.take(),
+        "output",
+    )
+    .map_err(QuantizeError::invalid)?;
+    let (out_path, defaulted) = resolve_quant_out(&input, output.as_deref())
         .map_err(|err| err.prefixed("quantize: resolve output: "))?;
     if defaulted {
         eprintln!("using default output path path={}", out_path.display());
@@ -198,7 +223,7 @@ pub fn run(args: QuantizeArgs) -> Result<(), QuantizeError> {
         }
     };
 
-    if same_path(&args.input, &out_path) {
+    if same_path(&input, &out_path) {
         return Err(QuantizeError::invalid(
             "quantize: input and output paths must differ",
         ));
@@ -221,7 +246,7 @@ pub fn run(args: QuantizeArgs) -> Result<(), QuantizeError> {
     };
 
     let opts = QuantizeOptions {
-        input: args.input,
+        input,
         output: out_path,
         method,
         recipe,
@@ -1840,7 +1865,9 @@ mod tests {
         writer.finalise().expect("finish src");
 
         run(QuantizeArgs {
-            input: src.clone(),
+            input_pos: None,
+            input: Some(src.clone()),
+            output_pos: None,
             output: Some(dst.clone()),
             method: "gq3-32".to_string(),
             recipe: "uniform".to_string(),
