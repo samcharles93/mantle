@@ -199,7 +199,7 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
             None,
             false,
         )?
-        .0
+        .text
     };
     let token_ids: Vec<u32> = tokenizer
         .encode(&prompt_text)

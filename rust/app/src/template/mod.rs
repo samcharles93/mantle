@@ -45,6 +45,7 @@
 //!   printable input, with Rust escaping for exotic control characters.
 //! - The Jinja engine is new: Go has nothing to compare it to.
 
+mod display;
 mod error;
 mod jinja;
 mod json;
@@ -57,6 +58,7 @@ pub mod resolve;
 mod types;
 mod value;
 
+pub use display::{DisplayTags, display_tags};
 pub use error::{ChatMlError, GemmaError, Mistral3Error, Qwen3Error, RenderError};
 pub use jinja::effort_note;
 pub use json::{JsonFileError, load_messages_json, load_tools_json};

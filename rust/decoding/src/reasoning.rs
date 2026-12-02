@@ -42,28 +42,31 @@ const THINK_CLOSE: &str = "</think>";
 /// `<|message_model|><|content_thinking|>…<|end_message|>` and then
 /// `<|message_model|><|content_text|>…<|end_message|>`, so its block opens on one
 /// token and closes on the message terminator.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThinkTags {
-    pub open: &'static str,
-    pub close: &'static str,
+    pub open: String,
+    pub close: String,
 }
 
 impl ThinkTags {
-    pub const CHATML: Self = Self {
-        open: THINK_OPEN,
-        close: THINK_CLOSE,
-    };
+    pub fn new(open: impl Into<String>, close: impl Into<String>) -> Self {
+        Self {
+            open: open.into(),
+            close: close.into(),
+        }
+    }
 
-    pub const INKLING: Self = Self {
-        open: "<|content_thinking|>",
-        close: "<|end_message|>",
-    };
+    pub fn chatml() -> Self {
+        Self::new(THINK_OPEN, THINK_CLOSE)
+    }
 
-    /// The tags for an architecture name, defaulting to ChatML.
+    /// The tags for an architecture name, used when the template does not spell
+    /// its own block. ChatML's `<think>` is the default because every template
+    /// without an explicit reasoning marker behaves that way.
     pub fn for_arch(arch: &str) -> Self {
         match arch.trim().to_ascii_lowercase().as_str() {
-            "inkling2_loop" | "inkling2" => Self::INKLING,
-            _ => Self::CHATML,
+            "inkling2_loop" | "inkling2" => Self::new("<|content_thinking|>", "<|end_message|>"),
+            _ => Self::chatml(),
         }
     }
 }
@@ -84,7 +87,7 @@ pub struct Splitter {
 
 impl Default for ThinkTags {
     fn default() -> Self {
-        Self::CHATML
+        Self::chatml()
     }
 }
 
@@ -149,7 +152,7 @@ impl Splitter {
 
         while i < self.raw.len() {
             if self.in_think {
-                match find_tag(&self.raw[i..], self.tags.close) {
+                match find_tag(&self.raw[i..], &self.tags.close) {
                     None => {
                         let mut emit_end = self.raw.len();
                         if !flush {
@@ -175,8 +178,8 @@ impl Splitter {
                 continue;
             }
 
-            let open = find_tag(&self.raw[i..], self.tags.open);
-            let close = find_tag(&self.raw[i..], self.tags.close);
+            let open = find_tag(&self.raw[i..], &self.tags.open);
+            let close = find_tag(&self.raw[i..], &self.tags.close);
             // In content mode a close tag with no open tag is framing rather
             // than text: either the prompt opened the block, or the model closes
             // a block it never opened. Whichever comes first wins, so a stray
@@ -353,7 +356,7 @@ mod tests {
 
     #[test]
     fn inkling_frames_a_turn_with_its_own_tags() {
-        let mut s = Splitter::with_tags(ThinkTags::INKLING);
+        let mut s = Splitter::with_tags(ThinkTags::for_arch("inkling2_loop"));
         let deltas = s.push("<|message_model|><|content_thinking|>planning<|end_message|><|message_model|><|content_text|>answer");
         let kinds: Vec<DeltaKind> = deltas.iter().map(|d| d.kind).collect();
         assert!(
@@ -385,7 +388,7 @@ mod tests {
     fn the_architecture_chooses_the_tags() {
         assert_eq!(
             ThinkTags::for_arch("Inkling2LoopForConditionalGeneration").open,
-            ThinkTags::CHATML.open
+            ThinkTags::chatml().open
         );
         assert_eq!(
             ThinkTags::for_arch("inkling2_loop").open,

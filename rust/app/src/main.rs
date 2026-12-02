@@ -411,10 +411,10 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
             "model template could not be evaluated ({err}); rendered with the ported renderer instead."
         ))
     });
-    let prompt_text = if cli.no_template {
-        cli.prompt.clone()
+    let (prompt_text, display) = if cli.no_template {
+        (cli.prompt.clone(), Default::default())
     } else {
-        let (text, warning) = render_prompt(
+        let rendered = render_prompt(
             cli.system.as_deref(),
             &cli.prompt,
             &tokenizer,
@@ -426,10 +426,10 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
             cli.reasoning_effort.as_deref(),
             cli.no_thinking,
         )?;
-        if let Some(warning) = warning {
+        if let Some(warning) = rendered.warning {
             style::warning(&warning);
         }
-        text
+        (rendered.text, rendered.display)
     };
 
     // A template with a thinking switch ends the generation prompt with the open
@@ -470,6 +470,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
                 &tokens,
                 prompt_opened_thinking,
                 arch.clone(),
+                display.clone(),
                 None,
             );
         }
@@ -522,6 +523,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
                 prompt_tokens,
                 prompt_opened_thinking,
                 arch.clone(),
+                display.clone(),
                 embeds,
             )
         }
@@ -536,6 +538,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
                 prompt_tokens,
                 prompt_opened_thinking,
                 arch.clone(),
+                display.clone(),
                 embeds,
             )
         }
@@ -769,39 +772,25 @@ fn load_cuda(_req: &BackendRequest<'_>, _load_opts: &LoadOptions) -> Result<Engi
     ))
 }
 
-/// Tokens that frame a message rather than say anything, per family.
-///
-/// Inkling wraps every content block as `<|message_model|><|content_text|>…<|end_message|>`
-/// and every tool block with its own tags; none of that is text the reader wants.
-fn display_framing(arch: &str) -> &'static [&'static str] {
-    match arch.trim().to_ascii_lowercase().as_str() {
-        "inkling2_loop" | "inkling2" => &[
-            "<|message_model|>",
-            "<|message_user|>",
-            "<|message_system|>",
-            "<|message_tool|>",
-            "<|content_text|>",
-            "<|content_thinking|>",
-            "<|content_model_end_sampling|>",
-            "<|content_invoke_tool_json|>",
-            "<|end_message|>",
-        ],
-        _ => &[],
-    }
-}
-
 fn generate<M: GenModel, D: GenDecoder>(
     cli: &RunArgs,
     mut generator: Generator<M, D>,
     tokens: &[i32],
     prompt_opened_thinking: bool,
     display_arch: String,
+    display: mantle_app::template::DisplayTags,
     embeds: Option<&[Option<Vec<f32>>]>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let mut stdout = std::io::stdout();
     let reasoning_enabled = !cli.reasoning_format.eq_ignore_ascii_case("none");
-    let tags = mantle_decoding::reasoning::ThinkTags::for_arch(&display_arch);
+    // What the template says about its own framing, else the ChatML default.
+    let tags = match (&display.thinking_open, &display.thinking_close) {
+        (Some(open), Some(close)) => {
+            mantle_decoding::reasoning::ThinkTags::new(open.clone(), close.clone())
+        }
+        _ => mantle_decoding::reasoning::ThinkTags::for_arch(&display_arch),
+    };
     let mut splitter = if prompt_opened_thinking {
         // The chat template ended the generation prompt with the open tag, so the
         // stream carries the reasoning and the close tag but never the open one.
@@ -814,7 +803,7 @@ fn generate<M: GenModel, D: GenDecoder>(
     if reasoning_enabled && cli.reasoning_budget >= 0 {
         splitter.set_reasoning_budget(cli.reasoning_budget);
     }
-    let mut output = style::Output::detect().with_framing(display_framing(&display_arch));
+    let mut output = style::Output::detect().with_framing(display.framing.clone());
     let (all_tokens, stats) = {
         let mut stream = |text: &str| {
             if reasoning_enabled {
@@ -894,7 +883,7 @@ fn render_prompt(
     media: &MediaInput,
     effort: Option<&str>,
     no_thinking: bool,
-) -> Result<(String, Option<String>), Box<dyn std::error::Error>> {
+) -> Result<RenderedPrompt, Box<dyn std::error::Error>> {
     // The HF tokenizer config carries the template as a plain string on every
     // model in the corpus; a missing or non-string value means no template.
     let cfg_value: serde_json::Value = serde_json::from_slice(tok_cfg).unwrap_or_default();
@@ -959,7 +948,20 @@ fn render_prompt(
         Ok(r) if r.matched => r.output,
         _ => prompt.to_string(),
     };
-    Ok((text, effort_warning))
+    Ok(RenderedPrompt {
+        text,
+        warning: effort_warning,
+        // Read from the same template the prompt came from, so a family's
+        // markers are never guessed at from its name.
+        display: mantle_app::template::display_tags(&resolved.template),
+    })
+}
+
+/// A rendered prompt, plus what its template says about how to display the reply.
+struct RenderedPrompt {
+    text: String,
+    warning: Option<String>,
+    display: mantle_app::template::DisplayTags,
 }
 
 /// The user message's content: the prompt alone, or one block per attached

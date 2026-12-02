@@ -40,7 +40,7 @@ const RESET: &str = "\x1b[0m";
 pub struct Output {
     colour: bool,
     /// Message-framing tokens to swallow, e.g. Inkling's `<|message_model|>`.
-    framing: &'static [&'static str],
+    framing: Vec<String>,
     /// Set when the thinking block opens, so its cost is reported once.
     thinking: Option<Instant>,
     thinking_tokens: usize,
@@ -54,7 +54,7 @@ impl Output {
         let stderr_tty = std::io::stderr().is_terminal();
         Self {
             colour: colour_allowed(stderr_tty, no_color(), term_dumb()),
-            framing: &[],
+            framing: Vec::new(),
             thinking: None,
             thinking_tokens: 0,
         }
@@ -64,20 +64,25 @@ impl Output {
     ///
     /// A family whose template wraps each content block in its own markers would
     /// otherwise spill `<|message_model|><|content_text|>` into the answer.
-    pub fn with_framing(mut self, framing: &'static [&'static str]) -> Self {
+    pub fn with_framing(mut self, framing: Vec<String>) -> Self {
         self.framing = framing;
         self
     }
 
     /// `text` with every framing token removed.
     fn unframed<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
-        if self.framing.is_empty() || !self.framing.iter().any(|token| text.contains(token)) {
+        if self.framing.is_empty()
+            || !self
+                .framing
+                .iter()
+                .any(|token| text.contains(token.as_str()))
+        {
             return std::borrow::Cow::Borrowed(text);
         }
         let mut cleaned = text.to_string();
-        for token in self.framing {
-            if cleaned.contains(token) {
-                cleaned = cleaned.replace(token, "");
+        for token in &self.framing {
+            if cleaned.contains(token.as_str()) {
+                cleaned = cleaned.replace(token.as_str(), "");
             }
         }
         std::borrow::Cow::Owned(cleaned)
@@ -116,7 +121,7 @@ impl Output {
         };
         let tokens = std::mem::take(&mut self.thinking_tokens);
         if let Some(block) = thought_block(tokens, started.elapsed().as_secs_f64()) {
-            let _ = write!(std::io::stderr(), "{}", self.dim(&block));
+            let _ = write!(std::io::stderr(), "{block}");
             let _ = std::io::stderr().flush();
         }
     }
@@ -140,13 +145,6 @@ impl Output {
     /// The thinking token count. Zero once the block has closed.
     pub fn thought_tokens(&self) -> usize {
         self.thinking_tokens
-    }
-
-    fn dim(&self, text: &str) -> String {
-        match self.colour {
-            true => format!("{DIM}{text}{RESET}"),
-            false => text.to_string(),
-        }
     }
 }
 
