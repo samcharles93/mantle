@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MARKER = re.compile(r"(?://|#|/\*|\*|<!--)[!<\-\s]*(TODO|FIXME|HACK|XXX)\b")
 SKIP_DIRS = {
     ".git",
+    ".crew",
     "target",
     "node_modules",
     "scratchpad",
