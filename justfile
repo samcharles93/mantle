@@ -9,7 +9,12 @@ bin := "target/release/mantle"
 # between runs.
 bin_cuda := "target/release/mantle-cuda"
 
-default: build
+# A bare `just` used to build, so asking what the file offered replaced whichever
+# binary was being measured.
+#
+# List the recipes
+default:
+    @just --list
 
 # Build the mantle binary (rust/target/release/mantle)
 build:
@@ -26,9 +31,10 @@ install-cuda:
     install -Dm755 target/release/mantle "$HOME/.local/bin/mantle"
     @echo "installed $HOME/.local/bin/mantle (cuda)"
 
-# Build the mantle binary with the CUDA backend (needs nvcc). Also leaves a copy
-# on `bin_cuda`, which no cuda-less recipe writes, so a measurement cannot be
-# silently served by a CPU binary.
+# `build-cuda` also leaves a copy on `bin_cuda`, which no cuda-less recipe
+# writes, so a measurement cannot be silently served by a CPU binary.
+#
+# Build with the CUDA backend (needs nvcc), and keep a copy on `bin_cuda`
 build-cuda:
     cargo build --release -p mantle-app --features cuda
     cp target/release/mantle {{ bin_cuda }}
@@ -74,6 +80,8 @@ check-layering:
 # The self-test runs first: it plants a copy and a short function and checks the
 # detector finds one and ignores the other, so a silently broken check fails the
 # gate instead of reporting zero.
+#
+# Duplicate scan, with its self-test first
 check-dupes:
     python3 ../scripts/dupcheck.py --self-test
     python3 ../scripts/dupcheck.py
