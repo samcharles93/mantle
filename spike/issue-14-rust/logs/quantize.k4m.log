@@ -1,0 +1,30 @@
+mixed recipe upgraded_tensors=18
+quantizing tensor progress=0/286 name=model.embed_tokens.weight
+quantizing tensor progress=50/286 name=model.layers.12.operator_norm.weight
+quantizing tensor progress=100/286 name=model.layers.16.post_operator_norm.weight
+quantizing tensor progress=150/286 name=model.layers.2.self_attn.k_norm.weight
+quantizing tensor progress=200/286 name=model.layers.23.ffn_norm.weight
+quantizing tensor progress=250/286 name=model.layers.6.self_attn.q_proj.weight
+	Command being timed: "/work/apps/mantle/rust/target/release/mantle quantize --input /work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.bf16.mcf --output /tmp/mantle-eval-quant-2602428/LFM3-1.7B.k4m.mcf --method k4 --recipe mixed"
+	User time (seconds): 486.55
+	System time (seconds): 1.56
+	Percent of CPU this job got: 1305%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:37.39
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 1541540
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 303414
+	Voluntary context switches: 7339
+	Involuntary context switches: 107340
+	Swaps: 0
+	File system inputs: 0
+	File system outputs: 0
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

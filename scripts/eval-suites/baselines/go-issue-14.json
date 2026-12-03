@@ -1,0 +1,42 @@
+{
+  "name": "go-issue-14",
+  "description": "Historical Go baseline from spike/issue-14/RESULTS.md (1967a8d initial + 043ab6a packed 4-bit parity)",
+  "git": {
+    "commit": "043ab6a",
+    "initial_commit": "1967a8d",
+    "source": "spike/issue-14/RESULTS.md"
+  },
+  "cpu": {
+    "mantle-bf16": {"size_mib": 3314, "pp_tps": 11.2, "tg_tps": 6.81, "peak_rss_mib": 3568, "commit": "1967a8d"},
+    "mantle-q8": {"size_mib": 1769, "pp_tps": 46.14, "tg_tps": 12.40, "peak_rss_mib": 4151, "commit": "043ab6a"},
+    "mantle-k4m": {"size_mib": 1015, "pp_tps": 44.33, "tg_tps": 12.55, "peak_rss_mib": 2064, "commit": "043ab6a"},
+    "mantle-k4": {"size_mib": 906, "pp_tps": 43.75, "tg_tps": 13.90, "peak_rss_mib": 1139, "commit": "043ab6a"},
+    "mantle-q4": {"size_mib": 945, "pp_tps": 33.0, "tg_tps": 10.01, "peak_rss_mib": 3328, "commit": "1967a8d"},
+    "llama-Q8_0": {"size_mib": 1761, "pp_tps": 115.2, "tg_tps": 16.2, "peak_rss_mib": 1845, "commit": "f7591a6a0"},
+    "llama-Q4_K_M": {"size_mib": 1049, "pp_tps": 178.7, "tg_tps": 24.6, "peak_rss_mib": 1812, "commit": "f7591a6a0"}
+  },
+  "cuda": {
+    "mantle-k4": {"size_mib": 906, "pp_tps": 558, "tg_tps": 37.9, "peak_vram_mib": 3129, "peak_rss_mib": 1866, "commit": "1967a8d"},
+    "mantle-q4": {"size_mib": 945, "pp_tps": 565, "tg_tps": 44.3, "peak_vram_mib": 3175, "peak_rss_mib": 1913, "commit": "1967a8d"},
+    "mantle-q8": {"size_mib": 1769, "pp_tps": 535, "tg_tps": 57.6, "peak_vram_mib": 2343, "peak_rss_mib": 4636, "commit": "1967a8d"},
+    "llama-Q4_K_M": {"size_mib": 1049, "pp_tps": 3643, "tg_tps": 132.5, "peak_vram_mib": 1266, "peak_rss_mib": 1510, "commit": "f7591a6a0"},
+    "llama-Q8_0": {"size_mib": 1761, "pp_tps": 3246, "tg_tps": 88.9, "peak_vram_mib": 1902, "peak_rss_mib": 2222, "commit": "f7591a6a0"}
+  },
+  "quantize": {
+    "q8": {"wall_s": 22.95, "cpu_s": 199.8, "peak_rss_mib": 3465, "commit": "1967a8d"},
+    "q4": {"wall_s": 39.92, "cpu_s": 412.1, "peak_rss_mib": 3465, "commit": "1967a8d"},
+    "k4": {"wall_s": 42.96, "cpu_s": 478.1, "peak_rss_mib": 3465, "commit": "1967a8d"},
+    "k6": {"wall_s": 41.53, "peak_rss_mib": 3460, "commit": "043ab6a"},
+    "k4m": {"wall_s": 35.94, "peak_rss_mib": 3456, "commit": "043ab6a"},
+    "gq4": {"wall_s": 33.72, "peak_rss_mib": 3488, "commit": "043ab6a"}
+  },
+  "quality": {
+    "ref_ppl": 15.8971,
+    "positions": 511,
+    "q8": {"mean_kl": 0.002573, "top1_pct": 96.28},
+    "k6": {"mean_kl": 0.019869, "top1_pct": 93.74},
+    "k4m": {"mean_kl": 0.098980, "top1_pct": 84.15},
+    "k4": {"mean_kl": 0.175549, "top1_pct": 76.52},
+    "gq4": {"mean_kl": 0.239519, "top1_pct": 73.58}
+  }
+}

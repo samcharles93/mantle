@@ -1,0 +1,208 @@
+{
+  "name": "main@ac77fbf",
+  "git": {
+    "commit": "ac77fbf",
+    "branch": "main"
+  },
+  "cpu": {
+    "mantle-bf16": {
+      "size_mib": 3314.5,
+      "pp_tps": 45.5,
+      "tg_tps": 11.2,
+      "peak_rss_mib": 3389,
+      "load_s": 0.354
+    },
+    "mantle-q8": {
+      "size_mib": 1769.2,
+      "pp_tps": 74.4,
+      "tg_tps": 18.2,
+      "peak_rss_mib": 1844,
+      "load_s": 0.321
+    },
+    "mantle-k6": {
+      "size_mib": 1318.5,
+      "pp_tps": 87.2,
+      "tg_tps": 17.4,
+      "peak_rss_mib": 3567,
+      "load_s": 14.13
+    },
+    "mantle-k4m": {
+      "size_mib": 1015.2,
+      "pp_tps": 137.5,
+      "tg_tps": 28.2,
+      "peak_rss_mib": 2474,
+      "load_s": 5.99
+    },
+    "mantle-k4": {
+      "size_mib": 906.4,
+      "pp_tps": 163.7,
+      "tg_tps": 34.2,
+      "peak_rss_mib": 1682,
+      "load_s": 0.734
+    },
+    "mantle-q4": {
+      "size_mib": 945.1,
+      "pp_tps": 152.6,
+      "tg_tps": 26.3,
+      "peak_rss_mib": 1720,
+      "load_s": 0.968
+    },
+    "mantle-gq4": {
+      "size_mib": 867.8,
+      "pp_tps": 147.8,
+      "tg_tps": 30.8,
+      "peak_rss_mib": 1642,
+      "load_s": 0.886
+    },
+    "llama-BF16": {
+      "size_mib": 3306.0,
+      "pp_tps": 107.34,
+      "tg_tps": 10.01,
+      "peak_rss_mib": 3390,
+      "load_s": 0.0
+    },
+    "llama-Q8_0": {
+      "size_mib": 1760.7,
+      "pp_tps": 83.64,
+      "tg_tps": 17.23,
+      "peak_rss_mib": 1844,
+      "load_s": 0.0
+    },
+    "llama-Q4_K_M": {
+      "size_mib": 1048.7,
+      "pp_tps": 142.59,
+      "tg_tps": 25.4,
+      "peak_rss_mib": 1812,
+      "load_s": 0.0
+    }
+  },
+  "cuda": {
+    "mantle-bf16": {
+      "size_mib": 3314.5,
+      "pp_tps": 973.6,
+      "tg_tps": 46.3,
+      "peak_rss_mib": 3911,
+      "load_s": 0.74,
+      "peak_vram_mib": 3468
+    },
+    "mantle-q8": {
+      "size_mib": 1769.2,
+      "pp_tps": 557.4,
+      "tg_tps": 78.7,
+      "peak_rss_mib": 4561,
+      "load_s": 1.42,
+      "peak_vram_mib": 2104
+    },
+    "mantle-q4": {
+      "size_mib": 945.1,
+      "pp_tps": 542.5,
+      "tg_tps": 48.4,
+      "peak_rss_mib": 2020,
+      "load_s": 0.935,
+      "peak_vram_mib": 1138
+    },
+    "mantle-k4": {
+      "size_mib": 906.4,
+      "pp_tps": 559.6,
+      "tg_tps": 104.9,
+      "peak_rss_mib": 1981,
+      "load_s": 0.862,
+      "peak_vram_mib": 1098
+    },
+    "llama-Q4_K_M": {
+      "size_mib": 1048.7,
+      "pp_tps": 3537.35,
+      "tg_tps": 129.81,
+      "peak_rss_mib": 1513,
+      "load_s": 0.0,
+      "peak_vram_mib": 1262
+    },
+    "llama-Q8_0": {
+      "size_mib": 1760.7,
+      "pp_tps": 3203.16,
+      "tg_tps": 89.41,
+      "peak_rss_mib": 2225,
+      "load_s": 0.0,
+      "peak_vram_mib": 1894
+    },
+    "llama-BF16": {
+      "size_mib": 3306.0,
+      "pp_tps": 2429.42,
+      "tg_tps": 51.03,
+      "peak_rss_mib": 3770,
+      "load_s": 0.0,
+      "peak_vram_mib": 3462
+    }
+  },
+  "quantize": {
+    "q8": {
+      "size_bytes": 1855702952,
+      "size_mib": 1769.7,
+      "wall_s": 17.69,
+      "cpu_s": 200.29,
+      "cpu_pct": "1132",
+      "peak_rss_mib": 1505
+    },
+    "k6": {
+      "size_bytes": 1382903464,
+      "size_mib": 1318.8,
+      "wall_s": 38.12,
+      "cpu_s": 503.34,
+      "cpu_pct": "1320",
+      "peak_rss_mib": 1505
+    },
+    "k4": {
+      "size_bytes": 950587048,
+      "size_mib": 906.6,
+      "wall_s": 36.66,
+      "cpu_s": 465.73,
+      "cpu_pct": "1270",
+      "peak_rss_mib": 1505
+    },
+    "k4m": {
+      "size_bytes": 1064619688,
+      "size_mib": 1015.3,
+      "wall_s": 37.39,
+      "cpu_s": 488.11,
+      "cpu_pct": "1305",
+      "peak_rss_mib": 1505
+    },
+    "gq4": {
+      "size_bytes": 910050728,
+      "size_mib": 867.9,
+      "wall_s": 33.09,
+      "cpu_s": 444.09,
+      "cpu_pct": "1341",
+      "peak_rss_mib": 1505
+    }
+  },
+  "quality": {
+    "positions": 511,
+    "ref_ppl": 14.9127,
+    "q8": {
+      "mean_kl": 0.00251,
+      "top1_pct": 95.89,
+      "model_ppl": 14.8303
+    },
+    "k6": {
+      "mean_kl": 0.018976,
+      "top1_pct": 92.76,
+      "model_ppl": 15.0972
+    },
+    "k4m": {
+      "mean_kl": 0.098176,
+      "top1_pct": 83.37,
+      "model_ppl": 15.7937
+    },
+    "k4": {
+      "mean_kl": 0.170773,
+      "top1_pct": 76.32,
+      "model_ppl": 17.6195
+    },
+    "gq4": {
+      "mean_kl": 0.233489,
+      "top1_pct": 73.58,
+      "model_ppl": 18.1398
+    }
+  }
+}

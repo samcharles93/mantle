@@ -1,0 +1,29 @@
+--- q8 (default) ---
+LFM3-1.7B.q8.mcf                   file=1.86GB cache_q8=false tokens=8
+  rss=1.80GB pss=1.80GB  anonymous(heap)=0.01GB  private_dirty=0.01GB private_clean=1.80GB
+  pss_file=1.80GB  pss_anon=0.01GB
+  can_batch(64)=false
+
+--- q8 (--cache-q8) ---
+LFM3-1.7B.q8.mcf                   file=1.86GB cache_q8=true tokens=8
+  rss=3.99GB pss=3.99GB  anonymous(heap)=2.19GB  private_dirty=2.19GB private_clean=1.80GB
+  pss_file=1.80GB  pss_anon=2.19GB
+  can_batch(64)=false
+
+--- k4 ---
+LFM3-1.7B.k4.mcf                   file=0.95GB cache_q8=false tokens=8
+  rss=1.64GB pss=1.63GB  anonymous(heap)=0.72GB  private_dirty=0.72GB private_clean=0.91GB
+  pss_file=0.91GB  pss_anon=0.72GB
+  can_batch(64)=false
+
+--- k4m ---
+LFM3-1.7B.k4m.mcf                  file=1.06GB cache_q8=false tokens=8
+  rss=2.44GB pss=2.44GB  anonymous(heap)=1.42GB  private_dirty=1.42GB private_clean=1.02GB
+  pss_file=1.02GB  pss_anon=1.42GB
+  can_batch(64)=false
+
+--- k6 ---
+LFM3-1.7B.k6.mcf                   file=1.38GB cache_q8=false tokens=8
+  rss=3.53GB pss=3.53GB  anonymous(heap)=2.19GB  private_dirty=2.19GB private_clean=1.33GB
+  pss_file=1.33GB  pss_anon=2.19GB
+  can_batch(64)=false

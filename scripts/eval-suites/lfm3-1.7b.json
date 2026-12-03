@@ -1,0 +1,163 @@
+{
+  "name": "lfm3-1.7b",
+  "title": "Quantised performance, size, and quality — LFM3-1.7B",
+  "model": {
+    "name": "LFM3-1.7B",
+    "params": 1728801536,
+    "bf16_ref": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.bf16.mcf",
+    "eval_text": "/work/models/mcf/parity/lfm3-1.7b/eval.txt",
+    "parity_manifest": "/work/models/mcf/parity/lfm3-1.7b/MANIFEST.md"
+  },
+  "binaries": {
+    "mantle_cpu": "rust/target/release/mantle",
+    "mantle_cuda": "rust/target/release/mantle-cuda",
+    "mem_report": "rust/target/release/examples/mem_report",
+    "token_profile": "rust/target/release/examples/token_profile",
+    "llama_cpu": "/work/tmp/llama-cpu/bin/llama-bench",
+    "llama_cuda": "/work/ai/llama.cpp/build/bin/llama-bench"
+  },
+  "prompts": {
+    "default": "Explain in one paragraph why the sky appears blue, then list three colours.",
+    "default_tokens": 25,
+    "matched_64": "The river had been falling all week, and by Friday the gravel bars stood well clear of the water. Nobody had expected the weather to turn, least of all the men who had spent the spring repairing the weir below the bridge. They worked in twos and",
+    "matched_96": "The river had been falling all week, and by Friday the gravel bars stood well clear of the water. Nobody had expected the weather to turn, least of all the men who had spent the spring repairing the weir below the bridge. They worked in twos and threes along the bank, lifting stones that the flood had scattered, and they talked about the old days when the mill still turned and the water was held high"
+  },
+  "cpu": {
+    "steps": 96,
+    "warmup": 1,
+    "runs": 2,
+    "repeats": 3,
+    "threads": 16,
+    "items": [
+      {"config": "mantle-bf16", "engine": "mantle", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.bf16.mcf", "parity": false},
+      {"config": "mantle-q8", "engine": "mantle", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.q8.mcf", "parity": true},
+      {"config": "mantle-k6", "engine": "mantle", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k6.mcf", "parity": true},
+      {"config": "mantle-k4m", "engine": "mantle", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k4m.mcf", "parity": true},
+      {"config": "mantle-k4", "engine": "mantle", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k4.mcf", "parity": true},
+      {"config": "mantle-q4", "engine": "mantle", "path": "/work/models/mcf/probe/lfm3/LFM3-1.7B.q4.mcf", "parity": false, "note": "legacy"},
+      {"config": "mantle-gq4", "engine": "mantle", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.gq4.mcf", "parity": true},
+      {"config": "llama-BF16", "engine": "llama", "path": "/work/models/gguf/liquidai/LFM3-1.7B/LFM3-1.7B-BF16.gguf", "parity": false},
+      {"config": "llama-Q8_0", "engine": "llama", "path": "/work/models/gguf/liquidai/LFM3-1.7B/LFM3-1.7B-Q8_0.gguf", "parity": true},
+      {"config": "llama-Q4_K_M", "engine": "llama", "path": "/work/models/gguf/liquidai/LFM3-1.7B/LFM3-1.7B-Q4_K_M.gguf", "parity": true}
+    ],
+    "ratios": [
+      {"name": "k4 vs Q4_K_M", "a": "mantle-k4", "b": "llama-Q4_K_M"},
+      {"name": "k4m vs Q4_K_M", "a": "mantle-k4m", "b": "llama-Q4_K_M"},
+      {"name": "gq4 vs Q4_K_M", "a": "mantle-gq4", "b": "llama-Q4_K_M"},
+      {"name": "q8 vs Q8_0", "a": "mantle-q8", "b": "llama-Q8_0"},
+      {"name": "bf16 vs BF16", "a": "mantle-bf16", "b": "llama-BF16"}
+    ]
+  },
+  "pairs": {
+    "threads": 16,
+    "pairs_64": {
+      "steps": 64,
+      "warmup": 1,
+      "runs": 1,
+      "repeats": 5,
+      "prompt_key": "default",
+      "items": [
+        {"pair": "k4_vs_Q4_K_M", "mantle": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k4.mcf", "llama": "/work/models/gguf/liquidai/LFM3-1.7B/LFM3-1.7B-Q4_K_M.gguf"},
+        {"pair": "k4m_vs_Q4_K_M", "mantle": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k4m.mcf", "llama": "/work/models/gguf/liquidai/LFM3-1.7B/LFM3-1.7B-Q4_K_M.gguf"},
+        {"pair": "q8_vs_Q8_0", "mantle": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.q8.mcf", "llama": "/work/models/gguf/liquidai/LFM3-1.7B/LFM3-1.7B-Q8_0.gguf"}
+      ]
+    },
+    "matched_96": {
+      "steps": 96,
+      "warmup": 1,
+      "runs": 2,
+      "repeats": 3,
+      "prompt_key": "matched_96",
+      "items": [
+        {"pair": "k4_vs_Q4_K_M", "mantle": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k4.mcf", "llama": "/work/models/gguf/liquidai/LFM3-1.7B/LFM3-1.7B-Q4_K_M.gguf"},
+        {"pair": "k4m_vs_Q4_K_M", "mantle": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k4m.mcf", "llama": "/work/models/gguf/liquidai/LFM3-1.7B/LFM3-1.7B-Q4_K_M.gguf"},
+        {"pair": "q8_vs_Q8_0", "mantle": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.q8.mcf", "llama": "/work/models/gguf/liquidai/LFM3-1.7B/LFM3-1.7B-Q8_0.gguf"},
+        {"pair": "bf16_vs_BF16", "mantle": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.bf16.mcf", "llama": "/work/models/gguf/liquidai/LFM3-1.7B/LFM3-1.7B-BF16.gguf"}
+      ]
+    }
+  },
+  "cuda": {
+    "steps": 64,
+    "warmup": 1,
+    "runs": 2,
+    "repeats": 3,
+    "items": [
+      {"config": "mantle-bf16", "engine": "mantle", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.bf16.mcf"},
+      {"config": "mantle-q8", "engine": "mantle", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.q8.mcf"},
+      {"config": "mantle-q4", "engine": "mantle", "path": "/work/models/mcf/probe/lfm3/LFM3-1.7B.q4.mcf"},
+      {"config": "mantle-k4", "engine": "mantle", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k4.mcf"},
+      {"config": "mantle-k4m", "engine": "mantle", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k4m.mcf"},
+      {"config": "mantle-k6", "engine": "mantle", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k6.mcf"},
+      {"config": "mantle-gq4", "engine": "mantle", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.gq4.mcf"},
+      {"config": "llama-Q4_K_M", "engine": "llama", "path": "/work/models/gguf/liquidai/LFM3-1.7B/LFM3-1.7B-Q4_K_M.gguf"},
+      {"config": "llama-Q8_0", "engine": "llama", "path": "/work/models/gguf/liquidai/LFM3-1.7B/LFM3-1.7B-Q8_0.gguf"},
+      {"config": "llama-BF16", "engine": "llama", "path": "/work/models/gguf/liquidai/LFM3-1.7B/LFM3-1.7B-BF16.gguf"}
+    ],
+    "ratios": [
+      {"name": "k4 vs Q4_K_M", "a": "mantle-k4", "b": "llama-Q4_K_M"},
+      {"name": "q8 vs Q8_0", "a": "mantle-q8", "b": "llama-Q8_0"}
+    ],
+    "matched_64": [
+      {"config": "mantle-bf16", "engine": "mantle", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.bf16.mcf"},
+      {"config": "mantle-q8", "engine": "mantle", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.q8.mcf"},
+      {"config": "mantle-k4", "engine": "mantle", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k4.mcf"},
+      {"config": "llama-Q4_K_M", "engine": "llama", "path": "/work/models/gguf/liquidai/LFM3-1.7B/LFM3-1.7B-Q4_K_M.gguf"},
+      {"config": "llama-Q8_0", "engine": "llama", "path": "/work/models/gguf/liquidai/LFM3-1.7B/LFM3-1.7B-Q8_0.gguf"}
+    ],
+    "small_model": [
+      {"config": "qwen3-0.6b-k4", "engine": "mantle", "path": "/work/models/mcf/Qwen3-0.6B.k4.mcf"},
+      {"config": "qwen3-0.6b-bf16", "engine": "mantle", "path": "/work/models/mcf/Qwen3-0.6B.mcf"}
+    ],
+    "mma_ab": [
+      {"label": "k4", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k4.mcf"},
+      {"label": "q8", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.q8.mcf"}
+    ]
+  },
+  "cache": {
+    "mem_report_targets": [
+      {"label": "q8 (default)", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.q8.mcf", "extra_args": ["--tokens", "8"]},
+      {"label": "q8 (--cache-q8)", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.q8.mcf", "extra_args": ["--cache-q8", "--tokens", "8"]},
+      {"label": "k4", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k4.mcf", "extra_args": ["--tokens", "8"]},
+      {"label": "k4m", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k4m.mcf", "extra_args": ["--tokens", "8"]},
+      {"label": "k6", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k6.mcf", "extra_args": ["--tokens", "8"]}
+    ],
+    "token_profile_ab": {
+      "label": "q8 MANTLE_CACHE_Q8=0 vs 1",
+      "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.q8.mcf",
+      "tokens": 64,
+      "warmup": 8,
+      "prefix": 0,
+      "pairs": 5
+    },
+    "inspect_quant": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k4m.mcf"
+  },
+  "quantize": {
+    "methods": [
+      {"name": "q8", "args": ["--method", "q8"]},
+      {"name": "k6", "args": ["--method", "k6"]},
+      {"name": "k4", "args": ["--method", "k4"]},
+      {"name": "k4m", "args": ["--method", "k4", "--recipe", "mixed"]},
+      {"name": "gq4", "args": ["--method", "gq4"]}
+    ],
+    "retired_methods": ["q4", "uq5", "uq6", "uq7", "uq8"]
+  },
+  "quality": {
+    "max_tokens": 512,
+    "candidates": [
+      {"label": "q8", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.q8.mcf"},
+      {"label": "k6", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k6.mcf"},
+      {"label": "k4m", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k4m.mcf"},
+      {"label": "k4", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k4.mcf"},
+      {"label": "gq4", "path": "/work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.gq4.mcf"}
+    ],
+    "llama_reference": {
+      "ref_ppl": 15.1374,
+      "positions": 512,
+      "chunks": 2,
+      "rows": [
+        {"name": "Q8_0", "mean_kl": 0.00143, "top1_pct": 97.8, "bpw": 8.54},
+        {"name": "Q4_K_M", "mean_kl": 0.06351, "top1_pct": 88.4, "bpw": 5.09}
+      ]
+    }
+  }
+}

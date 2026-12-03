@@ -1,0 +1,11 @@
+=== retired / deprecated method checks ===
+--- --method q4 (exit=1) ---
+mantle: quantize: method "q4" is retired: k4 runs on the same 4-bit kernels at 4.31 bits per weight instead of 4.50; use k4
+--- --method uq5 (exit=1) ---
+mantle: quantize: method "uq5" is deprecated: a uq5 codebook costs more than it saves; use k6, q8 or gq5
+--- --method uq6 (exit=1) ---
+mantle: quantize: method "uq6" is deprecated: a uq6 codebook costs more than it saves; use k6, q8 or gq6
+--- --method uq7 (exit=1) ---
+mantle: quantize: method "uq7" is deprecated: a uq7 codebook costs more than it saves; use k6, q8 or gq7
+--- --method uq8 (exit=1) ---
+mantle: quantize: method "uq8" is deprecated: a uq8 codebook costs more than it saves; use k6, q8 or gq8

@@ -1,0 +1,37 @@
+[
+  {
+    "label": "q8",
+    "rust_bytes": 1855702952,
+    "parity_bytes": 1855170160,
+    "same_bytes": false,
+    "same_sha256": false
+  },
+  {
+    "label": "k6",
+    "rust_bytes": 1382903464,
+    "parity_bytes": 1382557040,
+    "same_bytes": false,
+    "same_sha256": false
+  },
+  {
+    "label": "k4",
+    "rust_bytes": 950587048,
+    "parity_bytes": 950453616,
+    "same_bytes": false,
+    "same_sha256": false
+  },
+  {
+    "label": "k4m",
+    "rust_bytes": 1064619688,
+    "parity_bytes": 1064486256,
+    "same_bytes": false,
+    "same_sha256": false
+  },
+  {
+    "label": "gq4",
+    "rust_bytes": 910050728,
+    "parity_bytes": 909943920,
+    "same_bytes": false,
+    "same_sha256": false
+  }
+]

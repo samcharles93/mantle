@@ -1,0 +1,107 @@
+{
+  "mem_report": [
+    {
+      "label": "q8 (default)",
+      "file_gb": 1.86,
+      "rss_gb": 1.8,
+      "anon_gb": 0.01,
+      "pss_file_gb": 1.8,
+      "can_batch_64": "false"
+    },
+    {
+      "label": "q8 (--cache-q8)",
+      "file_gb": 1.86,
+      "rss_gb": 3.99,
+      "anon_gb": 2.19,
+      "pss_file_gb": 1.8,
+      "can_batch_64": "false"
+    },
+    {
+      "label": "k4",
+      "file_gb": 0.95,
+      "rss_gb": 1.64,
+      "anon_gb": 0.72,
+      "pss_file_gb": 0.91,
+      "can_batch_64": "false"
+    },
+    {
+      "label": "k4m",
+      "file_gb": 1.06,
+      "rss_gb": 2.44,
+      "anon_gb": 1.42,
+      "pss_file_gb": 1.02,
+      "can_batch_64": "false"
+    },
+    {
+      "label": "k6",
+      "file_gb": 1.38,
+      "rss_gb": 3.53,
+      "anon_gb": 2.19,
+      "pss_file_gb": 1.33,
+      "can_batch_64": "false"
+    }
+  ],
+  "token_profile_ab": [
+    {
+      "rep": 1,
+      "cache_q8": "0",
+      "ms_per_tok": 51.744,
+      "tok_s": 19.33
+    },
+    {
+      "rep": 1,
+      "cache_q8": "1",
+      "ms_per_tok": 52.004,
+      "tok_s": 19.23
+    },
+    {
+      "rep": 2,
+      "cache_q8": "1",
+      "ms_per_tok": 52.217,
+      "tok_s": 19.15
+    },
+    {
+      "rep": 2,
+      "cache_q8": "0",
+      "ms_per_tok": 51.654,
+      "tok_s": 19.36
+    },
+    {
+      "rep": 3,
+      "cache_q8": "0",
+      "ms_per_tok": 51.658,
+      "tok_s": 19.36
+    },
+    {
+      "rep": 3,
+      "cache_q8": "1",
+      "ms_per_tok": 51.656,
+      "tok_s": 19.36
+    },
+    {
+      "rep": 4,
+      "cache_q8": "1",
+      "ms_per_tok": 52.464,
+      "tok_s": 19.06
+    },
+    {
+      "rep": 4,
+      "cache_q8": "0",
+      "ms_per_tok": 52.036,
+      "tok_s": 19.22
+    },
+    {
+      "rep": 5,
+      "cache_q8": "0",
+      "ms_per_tok": 52.014,
+      "tok_s": 19.23
+    },
+    {
+      "rep": 5,
+      "cache_q8": "1",
+      "ms_per_tok": 52.298,
+      "tok_s": 19.12
+    }
+  ],
+  "inspect_quant": "MCF Inspect: /work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.k4m.mcf\nFile: LFM3-1.7B.k4m.mcf (1015.17 MiB)\nMCF Header: v1.2 sections=8 header=40B flags=tensor_data_aligned64\n\n------------------\n--- Parameters ---\n------------------\nmodel_type:              lfm3\narchitectures:           Lfm3ForCausalLM\nhidden_size:             2048\nintermediate_size:       7680\nnum_layers:              24\nnum_attention_heads:     16\nnum_key_value_heads:     4\nhead_dim:                128\nvocab_size:              128000\nmax_position_embeddings: 262144\n\n-------------------------\n--- Tokenizer Summary ---\n-------------------------\nadd_bos:                 false\nadd_eos:                 false\nbos:                     \"<|startoftext|>\" (id=124894)\neos:                     \"<|im_end|>\" (id=124900)\nunk:                     -\npad:                     \"<|pad|>\" (id=124893)\nchat_template:           present (12128 chars)\n\n----------------------\n--- Tensor Summary ---\n----------------------\ntensors:                 286\ndata_size:               998.05 MiB\ndtype_bf16:              132 (757.50 KiB)\ndtype_k6:                18 (343.24 MiB)\ndtype_k4:                136 (654.07 MiB)\nquant_records:           154"
+}
