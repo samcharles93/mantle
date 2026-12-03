@@ -1,0 +1,250 @@
+//! The tiled prefill attention against the row-at-a-time kernel it replaces.
+//!
+//! `attention_prefill_f16` stages `QV = PREFILL_WARPS * QPW` query vectors in
+//! one block, and it used to require the KV `group` to divide `QV`. Any layout
+//! with a non-power-of-two group (`granite-4.2-3b`: 40 heads over 8 KV heads,
+//! group 5) therefore fell back to the row-at-a-time path. The tile is now a run
+//! of `QV` consecutive `(row, head-in-group)` pairs, so the group only decides
+//! how many rows the block spans and whether its last row is partial.
+//!
+//! The reference here is the pair the fallback itself uses: store the chunk into
+//! the f16 cache, then `attention_inner_f16_cache_batch` over the whole chunk.
+//! Both paths apply the same causal (and sliding-window) bounds and stage K/V
+//! through f16, so they differ only in the order the sums are associated.
+//!
+//! Every case asserts the layout is supported first, so a gate regression that
+//! sent the layout back to the fallback fails here instead of comparing two runs
+//! of the same kernel.
+//!
+//! Without a CUDA device the tests print why they skipped.
+
+use mantle_cuda::{
+    Cuda, DType, DeviceBuffer, attention_inner_f16_cache_batch, attention_prefill_f16,
+    attention_prefill_f16_supported, store_kv_f16_rows,
+};
+
+/// `head_dim`s with a different queries-per-warp, hence a different tile width.
+const HEAD_DIMS: [usize; 2] = [64, 128];
+/// Groups around the interesting shapes: one head per KV head, the divisors of
+/// the 32-vector tile, the non-divisors, and a group equal to the whole tile.
+const GROUPS: [usize; 7] = [1, 2, 3, 4, 5, 8, 32];
+const KV_HEADS: usize = 8;
+/// Query rows: not a multiple of any tile, so the last block is partial too.
+const N: usize = 37;
+/// Positions already in the cache, so the chunk reads older keys as well.
+const START: usize = 11;
+const CACHE_LEN: usize = 128;
+
+fn device_or_skip() -> Option<Cuda> {
+    match Cuda::new() {
+        Ok(cuda) => Some(cuda),
+        Err(error) if error.is_unavailable() => {
+            println!("skipping tiled prefill attention: {error}");
+            None
+        }
+        Err(error) => panic!("cuda: {error}"),
+    }
+}
+
+fn alloc_f32(cuda: &Cuda, len: usize) -> DeviceBuffer {
+    cuda.alloc_typed(DType::F32, len)
+        .unwrap_or_else(|error| panic!("alloc {len} f32: {error}"))
+}
+
+fn upload_f32(cuda: &Cuda, values: &[f32]) -> DeviceBuffer {
+    cuda.alloc_from(values)
+        .unwrap_or_else(|error| panic!("upload f32: {error}"))
+}
+
+fn download(cuda: &Cuda, buffer: &DeviceBuffer, len: usize) -> Vec<f32> {
+    cuda.synchronize().expect("sync");
+    let mut out = vec![0.0f32; len];
+    buffer.download(cuda, &mut out).expect("download f32");
+    out
+}
+
+/// Deterministic pseudo-random values in [-1, 1), so a failure is reproducible.
+fn fill(len: usize, seed: u64) -> Vec<f32> {
+    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+    (0..len)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 40) as f32 / (1u32 << 23) as f32) - 1.0
+        })
+        .collect()
+}
+
+fn check(name: &str, got: &[f32], want: &[f32]) -> f32 {
+    assert_eq!(got.len(), want.len(), "{name}: length");
+    let mut worst = 0.0f32;
+    for (index, (got, want)) in got.iter().zip(want).enumerate() {
+        assert!(
+            got.is_finite() && want.is_finite(),
+            "{name}: [{index}] got {got:?} want {want:?}"
+        );
+        let diff = (got - want).abs();
+        let allowed = 1e-5 + 1e-5 * want.abs();
+        assert!(
+            diff <= allowed,
+            "{name}: [{index}] got {got:?} want {want:?} (|diff| = {diff:e}, allowed {allowed:e})"
+        );
+        worst = worst.max(diff);
+    }
+    worst
+}
+
+/// Runs both paths over the same cache and returns `max |tiled - row batch|`.
+fn compare(cuda: &Cuda, head_dim: usize, group: usize, window: usize) -> f32 {
+    let name = format!("head_dim {head_dim}, group {group}, window {window}");
+    let n_head = KV_HEADS * group;
+    let kv_stride = KV_HEADS * head_dim;
+    let q_dim = n_head * head_dim;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let softcap = 30.0;
+    assert!(
+        attention_prefill_f16_supported(cuda, head_dim, n_head, KV_HEADS)
+            .expect("prefill supported"),
+        "{name}: the tiled kernel must take this layout"
+    );
+
+    let q = upload_f32(cuda, &fill(N * q_dim, 1));
+    let chunk_k = upload_f32(cuda, &fill(N * kv_stride, 2));
+    let chunk_v = upload_f32(cuda, &fill(N * kv_stride, 3));
+    // Positions below the chunk, seeded through the store so the cache holds
+    // exactly the f16 bytes both paths read.
+    let older_k = upload_f32(cuda, &fill(START * kv_stride, 4));
+    let older_v = upload_f32(cuda, &fill(START * kv_stride, 5));
+    let mut cache_k = cuda
+        .alloc_typed(DType::F16, CACHE_LEN * kv_stride)
+        .expect("alloc cache k");
+    let mut cache_v = cuda
+        .alloc_typed(DType::F16, CACHE_LEN * kv_stride)
+        .expect("alloc cache v");
+    store_kv_f16_rows(
+        cuda,
+        &mut cache_k,
+        &mut cache_v,
+        &older_k,
+        &older_v,
+        0,
+        0,
+        START,
+        kv_stride,
+        CACHE_LEN,
+    )
+    .expect("store older positions");
+
+    // The tiled launch reads the chunk's own rows from its f32 inputs, so it
+    // runs before the store.
+    let mut tiled = alloc_f32(cuda, N * q_dim);
+    attention_prefill_f16(
+        cuda,
+        &q,
+        Some(&chunk_k),
+        Some(&chunk_v),
+        &cache_k,
+        &cache_v,
+        &mut tiled,
+        N,
+        START,
+        kv_stride,
+        head_dim,
+        n_head,
+        KV_HEADS,
+        CACHE_LEN,
+        scale,
+        softcap,
+        window,
+    )
+    .expect("tiled prefill attention");
+
+    // The fallback: store first, then one row per block over the whole chunk.
+    store_kv_f16_rows(
+        cuda,
+        &mut cache_k,
+        &mut cache_v,
+        &chunk_k,
+        &chunk_v,
+        START,
+        0,
+        N,
+        kv_stride,
+        CACHE_LEN,
+    )
+    .expect("store chunk");
+    let mut row_batch = alloc_f32(cuda, N * q_dim);
+    attention_inner_f16_cache_batch(
+        cuda,
+        &q,
+        &cache_k,
+        &cache_v,
+        &mut row_batch,
+        N,
+        START,
+        kv_stride,
+        head_dim,
+        n_head,
+        KV_HEADS,
+        CACHE_LEN,
+        scale,
+        softcap,
+        window,
+    )
+    .expect("row batch attention");
+
+    let worst = check(
+        &name,
+        &download(cuda, &tiled, N * q_dim),
+        &download(cuda, &row_batch, N * q_dim),
+    );
+    println!("{name}: max |delta| {worst:e}");
+    worst
+}
+
+#[test]
+fn divisible_and_indivisible_groups_take_the_tiled_path() {
+    let Some(cuda) = device_or_skip() else { return };
+    let _guard = mantle_testkit::gpu_lock();
+    for head_dim in HEAD_DIMS {
+        for group in GROUPS {
+            compare(&cuda, head_dim, group, 0);
+        }
+    }
+}
+
+/// A sliding window bounds the first row of a block differently from the last,
+/// which is where a tile that spans rows has to get its key range right.
+#[test]
+fn sliding_window_over_an_indivisible_group() {
+    let Some(cuda) = device_or_skip() else { return };
+    let _guard = mantle_testkit::gpu_lock();
+    compare(&cuda, 64, 5, 7);
+    compare(&cuda, 64, 3, 1);
+    compare(&cuda, 128, 8, 45);
+}
+
+/// A group wider than the tile stays on the per-row paths, so a layout the
+/// kernel cannot lay out never silently runs with the wrong head mapping.
+#[test]
+fn a_group_wider_than_the_tile_is_still_refused() {
+    let Some(cuda) = device_or_skip() else { return };
+    // 32 query vectors per tile at head_dim <= 256, 16 at head_dim 512.
+    assert!(
+        !attention_prefill_f16_supported(&cuda, 64, KV_HEADS * 33, KV_HEADS).expect("supported"),
+        "group 33 must not fit a 32-vector tile"
+    );
+    assert!(
+        !attention_prefill_f16_supported(&cuda, 512, KV_HEADS * 17, KV_HEADS).expect("supported"),
+        "group 17 must not fit a 16-vector tile"
+    );
+    assert!(
+        attention_prefill_f16_supported(&cuda, 64, KV_HEADS * 32, KV_HEADS).expect("supported"),
+        "group 32 is exactly one tile"
+    );
+    assert!(
+        !attention_prefill_f16_supported(&cuda, 48, KV_HEADS * 2, KV_HEADS).expect("supported"),
+        "head_dim 48 has no tiled kernel"
+    );
+}

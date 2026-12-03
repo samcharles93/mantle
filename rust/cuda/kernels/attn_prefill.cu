@@ -117,12 +117,14 @@ extern "C" __host__ int mantleCudaStoreKVF16Rows(
 #define PREFILL_WARPS 4
 #define PREFILL_KT 32                          // keys per tile, one per lane
 
-// One block per (row tile, kv head). The block's QV = PREFILL_WARPS * QPW
-// query vectors are the group's query heads for QV/group consecutive rows; each
-// warp owns QPW of them. Per 32-key tile, lane j scores key j against all QPW
-// of its warp's vectors (each K element loaded once for QPW FMAs), then each
-// vector updates its online softmax and accumulates V, every lane owning the
-// head dims lane, lane+32, ...
+// One block per (tile of QV query vectors, kv head). A query vector is one
+// (row, head-in-group) pair, and the tile is QV consecutive such pairs, so a
+// group that does not divide QV only leaves the block's last row partial - the
+// next block covers the rest of that row. Each warp owns QPW of the tile's
+// vectors. Per 32-key tile, lane j scores key j against all QPW of its warp's
+// vectors (each K element loaded once for QPW FMAs), then each vector updates
+// its online softmax and accumulates V, every lane owning the head dims lane,
+// lane+32, ...
 //
 // K and V tiles are staged as f16 (uint16_t) in shared memory — bit-identical
 // to staging prefill_f16_round floats, while halving shared-memory footprint
@@ -160,17 +162,22 @@ __global__ void __launch_bounds__(PREFILL_WARPS * 32) attention_prefill_f16_kern
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int rowsPerBlock = QV / group;
-    const int r0 = blockIdx.x * rowsPerBlock;
     const int kvHead = blockIdx.y;
     const int qStride = n_head * HD;
+    // The tile is QV consecutive (row, head-in-group) pairs, flat = r * group +
+    // headInGroup, so row r0..rLast and no divisibility assumption on group.
+    const int64_t flat0 = (int64_t)blockIdx.x * QV;
+    const int r0 = (int)(flat0 / group);
+    const int64_t lastRow = (flat0 + QV - 1) / group;
+    const int rLast = lastRow < (int64_t)(n - 1) ? (int)lastRow : n - 1;
 
     // Stage the block's query vectors (zero for rows past n).
     for (int idx = tid; idx < QV * HD; idx += blockDim.x) {
         const int qv = idx / HD;
         const int d = idx % HD;
-        const int r = r0 + qv / group;
-        const int h = kvHead * group + qv % group;
+        const int64_t flat = flat0 + qv;
+        const int r = (int)(flat / group);
+        const int h = kvHead * group + (int)(flat % group);
         qs[idx] = r < n ? q[(size_t)r * qStride + (size_t)h * HD + d] : 0.0f;
     }
 
@@ -179,8 +186,8 @@ __global__ void __launch_bounds__(PREFILL_WARPS * 32) attention_prefill_f16_kern
     float m[QPW], l[QPW], acc[QPW][DPL];
 #pragma unroll
     for (int i = 0; i < QPW; i++) {
-        const int qv = warp * QPW + i;
-        const int r = r0 + qv / group;
+        const int64_t flat = flat0 + warp * QPW + i;
+        const int r = (int)(flat / group);
         if (r < n) {
             vPos[i] = start_pos + r;
             vStart[i] = window > 0 ? max(vPos[i] - window + 1, 0) : 0;
@@ -194,7 +201,6 @@ __global__ void __launch_bounds__(PREFILL_WARPS * 32) attention_prefill_f16_kern
         for (int k = 0; k < DPL; k++) acc[i][k] = 0.0f;
     }
 
-    const int rLast = min(r0 + rowsPerBlock, n) - 1;
     const int keyEnd = start_pos + rLast;
     const int keyBegin = window > 0 ? max(start_pos + r0 - window + 1, 0) : 0;
     const size_t headOff = (size_t)kvHead * HD;
@@ -268,9 +274,9 @@ __global__ void __launch_bounds__(PREFILL_WARPS * 32) attention_prefill_f16_kern
 #pragma unroll
     for (int i = 0; i < QPW; i++) {
         if (vPos[i] < 0) continue;
-        const int qv = warp * QPW + i;
-        const int r = r0 + qv / group;
-        const int h = kvHead * group + qv % group;
+        const int64_t flat = flat0 + warp * QPW + i;
+        const int r = (int)(flat / group);
+        const int h = kvHead * group + (int)(flat % group);
         float* oh = out + (size_t)r * qStride + (size_t)h * HD;
         const float inv = 1.0f / (l[i] + 1e-12f);
 #pragma unroll
@@ -296,8 +302,9 @@ static int launchPrefill(const float* q, const float* kNew, const float* vNew, c
     cudaError_t e = cudaFuncSetAttribute(attention_prefill_f16_kernel<DPL, QPW>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
     if (e != cudaSuccess) return e;
-    const int rowsPerBlock = (PREFILL_WARPS * QPW) / group;
-    dim3 grid((n + rowsPerBlock - 1) / rowsPerBlock, nHead / group);
+    const int qv = PREFILL_WARPS * QPW;
+    const int blocks = (int)(((int64_t)n * group + qv - 1) / qv);
+    dim3 grid(blocks, nHead / group);
     attention_prefill_f16_kernel<DPL, QPW><<<grid, PREFILL_WARPS * 32, smem, stream>>>(
         q, kNew, vNew, cacheK, cacheV, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window);
     return cudaGetLastError();
@@ -309,9 +316,11 @@ static int launchPrefill(const float* q, const float* kNew, const float* vNew, c
 extern "C" __host__ int mantleCudaAttentionPrefillF16Supported(int headDim, int nHead, int kvHeads) {
     if (headDim <= 0 || nHead <= 0 || kvHeads <= 0 || nHead % kvHeads != 0) return 0;
     if (headDim != 32 && headDim != 64 && headDim != 128 && headDim != 256 && headDim != 512) return 0;
+    // A group wider than the tile would split one row's heads over several
+    // blocks for no gain, so it stays on the per-row paths.
     const int qv = prefillQV(headDim);
     const int group = nHead / kvHeads;
-    if (group > qv || qv % group != 0) return 0;
+    if (group > qv) return 0;
     int dev = 0, optin = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return 0;
     if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) return 0;
