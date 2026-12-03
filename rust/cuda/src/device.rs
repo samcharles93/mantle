@@ -65,13 +65,14 @@ use mcf::DType as ModelDType;
 
 use crate::graph::{CudaGraphExec, capture_graph};
 use crate::{
-    Blas, Cuda, CudaError, DType, DeviceBuffer, QuantActivation, QuantSegment, add_vectors,
-    add_vectors_n, apply_rope_inplace, apply_rope_pair, argmax_into, attention_inner_f16_cache,
-    attention_inner_mixed_cache, attn_gate_scale, convert_f32_to_bf16_n, gelu_mul_n, logit_softcap,
-    quant_decode_dp4a, quant_decode_dp4a_multi, quant_decode_quantize_x, quant_matvec_int8_blocks,
-    quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4, rmsnorm, rmsnorm_rows,
-    rmsnorm_rows_pair, round_bf16_n, scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise,
-    shortconv_depthwise_exact, silu_mul_n, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
+    AttentionSplits, Blas, Cuda, CudaError, DECODE_MAX_CHUNKS, DType, DeviceBuffer,
+    QuantActivation, QuantSegment, add_vectors, add_vectors_n, apply_rope_inplace, apply_rope_pair,
+    argmax_into, attention_inner_f16_cache, attention_inner_mixed_cache, attn_gate_scale,
+    convert_f32_to_bf16_n, gelu_mul_n, logit_softcap, quant_decode_dp4a, quant_decode_dp4a_multi,
+    quant_decode_quantize_x, quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi,
+    quant_matvec_k4, quant_matvec_q4, rmsnorm, rmsnorm_rows, rmsnorm_rows_pair, round_bf16_n,
+    scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise, shortconv_depthwise_exact,
+    silu_mul_n, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
 };
 
 /// Errors from device loading and decoding.
@@ -779,6 +780,8 @@ struct Scratch {
     k_normed: DeviceBuffer,
     v_normed: Option<DeviceBuffer>,
     attn_out: DeviceBuffer,
+    /// Per-chunk partials of the split decode attention, reused by every layer.
+    attn_splits: AttentionSplits,
     gate: DeviceBuffer,
     proj: DeviceBuffer,
     ffn_up: DeviceBuffer,
@@ -2268,6 +2271,7 @@ fn run_attention(
                 k,
                 v,
                 &mut scratch.attn_out,
+                &mut scratch.attn_splits,
                 pos,
                 start,
                 kv_stride,
@@ -2304,6 +2308,7 @@ fn run_attention(
                 cuda,
                 &scratch.q_normed,
                 &mut scratch.attn_out,
+                &mut scratch.attn_splits,
                 None,
                 None,
                 Some(k),
@@ -2384,6 +2389,7 @@ impl Scratch {
                 false => None,
             },
             attn_out: cuda.alloc_f32(dims.max_q_dim)?,
+            attn_splits: AttentionSplits::new(cuda, dims.max_q_dim, dims.head_count)?,
             gate: cuda.alloc_f32(dims.max_q_dim)?,
             proj: cuda.alloc_f32(dims.hidden)?,
             ffn_up: cuda.alloc_f32(dims.max_ffn)?,
@@ -2446,7 +2452,7 @@ impl Scratch {
         {
             total += buffer.byte_len();
         }
-        total
+        total + self.attn_splits.byte_len()
     }
 }
 
@@ -2455,13 +2461,16 @@ fn scratch_bytes(dims: &Dims) -> usize {
     // q, q_normed, attn_out, gate: four max_q_dim-sized vectors.
     // k, v, k_normed: three max_kv_stride-sized vectors.
     // sc_proj: 3*hidden.
+    // Decode partials: one weighted-V row per (query head, chunk) plus a max and
+    // a sum per head and chunk.
     let mut f32_elems = 5 * dims.hidden
         + 4 * dims.max_q_dim
         + 3 * dims.max_kv_stride
         + 3 * dims.max_ffn
         + 3 * dims.hidden
         + dims.vocab
-        + Scratch::quant_blocks(dims);
+        + Scratch::quant_blocks(dims)
+        + (dims.max_q_dim + 2 * dims.head_count) * DECODE_MAX_CHUNKS;
     if dims.has_v_norm {
         f32_elems += dims.max_kv_stride;
     }

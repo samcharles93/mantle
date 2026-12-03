@@ -6,6 +6,9 @@
 
 #define WARP_SIZE 32
 #define Q8_BLOCK_SIZE 32
+// Warps one decode-attention block runs, one (query head, KV chunk) each. Four
+// keeps a block at 128 threads so the scheduler packs twelve per SM.
+#define ATTN_DECODE_WARPS 4
 
 constexpr size_t QUANT_MATVEC_X_SHARED_LIMIT = 48 * 1024;
 
@@ -986,97 +989,240 @@ extern "C"
     }
   }
 
-  __global__ void attention_inner_f16_cache_f32_kernel(
-      const float *__restrict__ q, const uint16_t *__restrict__ cache_k,
-      const uint16_t *__restrict__ cache_v, float *__restrict__ out, int pos,
-      int start, int kv_stride, int head_dim, int n_head, int kv_heads,
-      int cache_len, float scale, float softcap)
+  // Decode attention, split over KV positions (FlashDecoding).
+  //
+  // One warp owns one (query head, KV chunk) pair. The dot product, the online
+  // softmax state and the weighted-V accumulator all stay inside the warp: the
+  // accumulator is a per-warp shared-memory row, the softmax scalars are
+  // registers, and nothing reaches a block barrier or an output-row
+  // read-modify-write inside the position loop. The old kernel paid about 11
+  // block barriers and one global read plus write of the output row per KV
+  // position.
+  //
+  // Splitting the scan over blocks is what fills the device. One block per head
+  // leaves 16 to 40 blocks on 16 SMs, and a single block walking every position
+  // reaches about 1.5% of memory bandwidth.
+  //
+  // The warps of a block take consecutive query heads of the same chunk, so the
+  // query heads sharing a KV head read the same K/V row from L1 instead of each
+  // re-reading it from DRAM.
+  //
+  // `attention_decode_reduce_kernel` merges the per-chunk partials. When the
+  // scan fits in one chunk the partial kernel normalises and writes the output
+  // row itself, so a short context keeps one launch per layer.
+  struct AttnDecodeArgs
   {
-    const int h = blockIdx.x;
-    const int tid = threadIdx.x;
-    if (h >= n_head)
+    const float *q;
+    const uint16_t *cache_k_f16;
+    const uint16_t *cache_v_f16;
+    const int8_t *cache_k_q8;
+    const int8_t *cache_v_q8;
+    const float *cache_k_scales;
+    const float *cache_v_scales;
+    float *out;
+    float *part_acc;
+    float *part_m;
+    float *part_l;
+    int pos;
+    int start;
+    int kv_stride;
+    int head_dim;
+    int n_head;
+    int kv_heads;
+    int cache_len;
+    float scale;
+    float softcap;
+    int use_q8_k;
+    int use_q8_v;
+    int n_chunks;
+  };
+
+  // The loop is bound by the latency of the K load feeding the dot product, not
+  // by issue rate or bandwidth, so two numbers in this kernel are load-bearing.
+  // `__launch_bounds__` pins the register budget at 40 so twelve 128-thread
+  // blocks stay resident per SM, which is the SM's 48-warp ceiling: dropping to
+  // 56 registers costs a third of the warps and 1.4x the time at 8K context on
+  // head_dim 128. The position loop below is unrolled two ways for the same
+  // reason, keeping two loads outstanding per warp. Both are measured on the
+  // reference RTX 3050 Laptop.
+  __launch_bounds__(ATTN_DECODE_WARPS * WARP_SIZE, 12)
+  __global__ void attention_decode_partial_kernel(const AttnDecodeArgs a)
+  {
+    const int lane = threadIdx.x & (WARP_SIZE - 1);
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int h = blockIdx.y * ATTN_DECODE_WARPS + warp;
+    const int chunk = blockIdx.x;
+    // A whole warp returns together, so the shuffle masks stay uniform.
+    if (h >= a.n_head || chunk >= a.n_chunks)
       return;
 
-    const int kv_head = (h * kv_heads) / n_head;
-    const float *qh = q + h * head_dim;
-    float *out_h = out + h * head_dim;
+    // Chunk `chunk` of `n_chunks` equal contiguous runs over start..=pos. The
+    // host keeps n_chunks <= pos - start + 1, so no run is empty and the
+    // reduce never sees a partial with a zero sum.
+    const int total = a.pos - a.start + 1;
+    const int per = (total + a.n_chunks - 1) / a.n_chunks;
+    const int lo = a.start + chunk * per;
+    const int hi = min(lo + per - 1, a.pos);
 
-    for (int d = tid; d < head_dim; d += blockDim.x)
+    const int kv_head = (h * a.kv_heads) / a.n_head;
+    const size_t head_off = static_cast<size_t>(kv_head) * a.head_dim;
+    const int scale_blocks = a.head_dim >> 5;
+    const int scale_stride = a.kv_stride >> 5;
+    const bool use_ring = a.cache_len > 0 && a.cache_len < (a.pos + 1);
+    const bool kq8 = a.use_q8_k != 0;
+    const bool vq8 = a.use_q8_v != 0;
+
+    // Two per-warp rows: the query, and the weighted-V accumulator. The
+    // accumulator is staged in shared memory because its length is only known at
+    // runtime, and a register array would need a compile-time bound to stay in
+    // registers at all.
+    extern __shared__ float sh[];
+    float *q_s = sh + static_cast<size_t>(warp) * a.head_dim;
+    float *acc_s =
+        sh + static_cast<size_t>(ATTN_DECODE_WARPS + warp) * a.head_dim;
+    const size_t q_off = static_cast<size_t>(h) * a.head_dim;
+    for (int d = lane; d < a.head_dim; d += WARP_SIZE)
     {
-      out_h[d] = 0.0f;
+      q_s[d] = a.q[q_off + d];
+      acc_s[d] = 0.0f;
     }
-    __syncthreads();
 
-    __shared__ float partial[256];
-    __shared__ float s_m;
-    __shared__ float s_l;
-    __shared__ float s_alpha;
-    __shared__ float s_beta;
+    float m = -INFINITY;
+    float l = 0.0f;
 
-    if (tid == 0)
+    // Two positions in flight: the loop is bound by the latency of the K load
+    // feeding the dot product, so an unrolled pair issues both positions' loads
+    // before either reduce and keeps two requests per warp outstanding.
+#pragma unroll 2
+    for (int t = lo; t <= hi; t++)
     {
-      s_m = -INFINITY;
-      s_l = 0.0f;
-    }
-    __syncthreads();
+      const int cache_pos = use_ring ? (t % a.cache_len) : t;
+      const size_t kv_base =
+          static_cast<size_t>(cache_pos) * a.kv_stride + head_off;
+      const size_t scale_base =
+          static_cast<size_t>(cache_pos) * scale_stride +
+          static_cast<size_t>(kv_head) * scale_blocks;
 
-    const bool use_ring = cache_len > 0 && cache_len < (pos + 1);
-
-    for (int t = start; t <= pos; t++)
-    {
-      const int cache_pos = use_ring ? (t % cache_len) : t;
-      const size_t k_base =
-          static_cast<size_t>(cache_pos) * kv_stride + static_cast<size_t>(kv_head) * head_dim;
-
-      float dot_part = 0.0f;
-      for (int d = tid; d < head_dim; d += blockDim.x)
+      float dot = 0.0f;
+      if (kq8)
       {
-        const float kf = f16_to_f32(cache_k[k_base + d]);
-        dot_part += qh[d] * kf;
-      }
-      partial[tid] = dot_part;
-      __syncthreads();
-
-      for (int stride = blockDim.x / 2; stride > 0; stride >>= 1)
-      {
-        if (tid < stride)
+        for (int d = lane; d < a.head_dim; d += WARP_SIZE)
         {
-          partial[tid] += partial[tid + stride];
+          dot = fmaf(q_s[d],
+                     static_cast<float>(a.cache_k_q8[kv_base + d]) *
+                         a.cache_k_scales[scale_base + (d >> 5)],
+                     dot);
         }
-        __syncthreads();
       }
-
-      if (tid == 0)
+      else
       {
-        float s = partial[0] * scale;
-        if (softcap > 0.0f)
+        for (int d = lane; d < a.head_dim; d += WARP_SIZE)
         {
-          s = tanhf(s / softcap) * softcap;
+          dot = fmaf(q_s[d], f16_to_f32(a.cache_k_f16[kv_base + d]), dot);
         }
-        const float m_new = fmaxf(s_m, s);
-        s_alpha = __expf(s_m - m_new);
-        s_beta = __expf(s - m_new);
-        s_l = s_l * s_alpha + s_beta;
-        s_m = m_new;
       }
-      __syncthreads();
 
-      const size_t v_base =
-          static_cast<size_t>(cache_pos) * kv_stride + static_cast<size_t>(kv_head) * head_dim;
-      for (int d = tid; d < head_dim; d += blockDim.x)
+      float s = warp_reduce_sum(dot) * a.scale;
+      if (a.softcap > 0.0f)
       {
-        const float vf = f16_to_f32(cache_v[v_base + d]);
-        out_h[d] = out_h[d] * s_alpha + s_beta * vf;
+        s = tanhf(s / a.softcap) * a.softcap;
       }
-      __syncthreads();
+
+      const float m_new = fmaxf(m, s);
+      const float alpha = __expf(m - m_new);
+      const float beta = __expf(s - m_new);
+      l = l * alpha + beta;
+      m = m_new;
+
+      if (vq8)
+      {
+        for (int d = lane; d < a.head_dim; d += WARP_SIZE)
+        {
+          const float vd = static_cast<float>(a.cache_v_q8[kv_base + d]) *
+                           a.cache_v_scales[scale_base + (d >> 5)];
+          acc_s[d] = fmaf(acc_s[d], alpha, beta * vd);
+        }
+      }
+      else
+      {
+        for (int d = lane; d < a.head_dim; d += WARP_SIZE)
+        {
+          const float vd = f16_to_f32(a.cache_v_f16[kv_base + d]);
+          acc_s[d] = fmaf(acc_s[d], alpha, beta * vd);
+        }
+      }
     }
 
-    for (int d = tid; d < head_dim; d += blockDim.x)
+    if (a.n_chunks == 1)
     {
-      out_h[d] = out_h[d] / (s_l + 1e-12f);
+      const float inv_l = 1.0f / (l + 1e-12f);
+      for (int d = lane; d < a.head_dim; d += WARP_SIZE)
+      {
+        a.out[q_off + d] = acc_s[d] * inv_l;
+      }
+      return;
+    }
+
+    const size_t row = static_cast<size_t>(h) * a.n_chunks + chunk;
+    float *acc_out = a.part_acc + row * a.head_dim;
+    for (int d = lane; d < a.head_dim; d += WARP_SIZE)
+    {
+      acc_out[d] = acc_s[d];
+    }
+    if (lane == 0)
+    {
+      a.part_m[row] = m;
+      a.part_l[row] = l;
     }
   }
 
+  // Merges the per-chunk partials of one query head with the online softmax
+  // merge the chunked scan itself used, in chunk order. One thread per query
+  // dim; the chunk scalars are broadcast to every thread.
+  __global__ void attention_decode_reduce_kernel(
+      const float *__restrict__ part_acc, const float *__restrict__ part_m,
+      const float *__restrict__ part_l, float *__restrict__ out, int head_dim,
+      int n_chunks)
+  {
+    const int h = blockIdx.x;
+    const int d = threadIdx.x;
+    if (d >= head_dim)
+      return;
+
+    const float *m_row = part_m + static_cast<size_t>(h) * n_chunks;
+    const float *l_row = part_l + static_cast<size_t>(h) * n_chunks;
+    const float *acc_row =
+        part_acc + static_cast<size_t>(h) * n_chunks * head_dim + d;
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float acc = 0.0f;
+    for (int c = 0; c < n_chunks; c++)
+    {
+      const float m_c = m_row[c];
+      // Every chunk covers at least one position, so `m_c` is finite; the
+      // guard keeps a zero-length chunk from turning the merge into exp(-inf -
+      // -inf) = NaN.
+      if (m_c == -INFINITY)
+        continue;
+      const float l_c = l_row[c];
+      const float acc_c = acc_row[static_cast<size_t>(c) * head_dim];
+      if (m == -INFINITY)
+      {
+        m = m_c;
+        l = l_c;
+        acc = acc_c;
+        continue;
+      }
+      const float m_new = fmaxf(m, m_c);
+      const float alpha = __expf(m - m_new);
+      const float beta = __expf(m_c - m_new);
+      l = l * alpha + l_c * beta;
+      acc = acc * alpha + acc_c * beta;
+      m = m_new;
+    }
+    out[static_cast<size_t>(h) * head_dim + d] = acc / (l + 1e-12f);
+  }
   // Batched variant of attention_inner_f16_cache_f32_kernel. One block per
   // (query row, head) pair: blockIdx.x selects the query row and blockIdx.y the
   // head, so a single launch processes `n_tokens` rows. Query row `row` lives
@@ -1177,178 +1323,6 @@ extern "C"
       out_h[d] = out_h[d] / (s_l + 1e-12f);
     }
   }
-  __global__ void attention_inner_mixed_cache_f32_kernel(
-      const float *__restrict__ q,
-      const uint16_t *__restrict__ cache_k_f16,
-      const uint16_t *__restrict__ cache_v_f16,
-      const int8_t *__restrict__ cache_k_q8,
-      const int8_t *__restrict__ cache_v_q8,
-      const float *__restrict__ cache_k_scales,
-      const float *__restrict__ cache_v_scales,
-      float *__restrict__ out,
-      int use_q8_k, int use_q8_v, int pos, int start, int kv_stride, int head_dim,
-      int n_head, int kv_heads, int cache_len, float scale, float softcap)
-  {
-    const int h = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int lane = tid & (WARP_SIZE - 1);
-    const int warp = tid / WARP_SIZE;
-    const int warp_count = blockDim.x / WARP_SIZE;
-
-    if (h >= n_head)
-      return;
-
-    const int kv_head = (h * kv_heads) / n_head;
-    const float *qh = q + h * head_dim;
-    float *out_h = out + h * head_dim;
-    const bool use_q8_k_cache = use_q8_k != 0;
-    const bool use_q8_v_cache = use_q8_v != 0;
-    const bool register_out = head_dim <= blockDim.x;
-
-    float out_acc = 0.0f;
-
-    // Zero out shared/global memory if not using the register optimization
-    if (!register_out)
-    {
-      for (int d = tid; d < head_dim; d += blockDim.x)
-      {
-        out_h[d] = 0.0f;
-      }
-      __syncthreads();
-    }
-
-    __shared__ float partial[WARP_SIZE];
-    __shared__ float s_m;
-    __shared__ float s_l;
-    __shared__ float s_alpha;
-    __shared__ float s_beta;
-
-    if (tid == 0)
-    {
-      s_m = -INFINITY;
-      s_l = 0.0f;
-    }
-    __syncthreads();
-
-    // Reusable constants for block-wise indexing
-    const int blocks_per_head = head_dim / 32;
-    const int scale_stride = kv_stride / 32;
-
-    const bool use_ring = cache_len > 0 && cache_len < (pos + 1);
-
-    for (int t = start; t <= pos; t++)
-    {
-      const int cache_pos = use_ring ? (t % cache_len) : t;
-      const size_t kv_base =
-          static_cast<size_t>(cache_pos) * kv_stride + static_cast<size_t>(kv_head) * head_dim;
-      const size_t head_scale_base =
-          static_cast<size_t>(cache_pos) * scale_stride +
-          static_cast<size_t>(kv_head) * blocks_per_head;
-
-      // --- 1. Dot Product (Q @ K) ---
-      float dot_part = 0.0f;
-      if (use_q8_k_cache)
-      {
-        const int8_t *k_q8 = cache_k_q8 + kv_base;
-        for (int d = tid; d < head_dim; d += blockDim.x)
-        {
-          float k_scale = cache_k_scales[head_scale_base + (d / 32)];
-          dot_part += qh[d] * (static_cast<float>(k_q8[d]) * k_scale);
-        }
-      }
-      else
-      {
-        const uint16_t *k_f16 = cache_k_f16 + kv_base;
-        for (int d = tid; d < head_dim; d += blockDim.x)
-        {
-          dot_part += qh[d] * f16_to_f32(k_f16[d]);
-        }
-      }
-
-      // Intra-block reduction for dot product
-      dot_part = warp_reduce_sum(dot_part);
-      if (lane == 0)
-        partial[warp] = dot_part;
-      __syncthreads();
-
-      if (warp == 0)
-      {
-        float block_dot = (lane < warp_count) ? partial[lane] : 0.0f;
-        block_dot = warp_reduce_sum(block_dot);
-        if (lane == 0)
-          partial[0] = block_dot;
-      }
-      __syncthreads();
-
-      // --- 2. Online Softmax Update ---
-      if (tid == 0)
-      {
-        float s = partial[0] * scale;
-        if (softcap > 0.0f)
-          s = tanhf(s / softcap) * softcap;
-
-        const float m_new = fmaxf(s_m, s);
-        s_alpha = __expf(s_m - m_new);
-        s_beta = __expf(s - m_new);
-        s_l = s_l * s_alpha + s_beta;
-        s_m = m_new;
-      }
-      __syncthreads();
-
-      // --- 3. Weighted Sum (Score @ V) ---
-      if (register_out)
-      {
-        if (tid < head_dim)
-        {
-          float v_val;
-          if (use_q8_v_cache)
-          {
-            float v_scale = cache_v_scales[head_scale_base + (tid / 32)];
-            v_val = static_cast<float>(cache_v_q8[kv_base + tid]) * v_scale;
-          }
-          else
-          {
-            v_val = f16_to_f32(cache_v_f16[kv_base + tid]);
-          }
-          out_acc = out_acc * s_alpha + s_beta * v_val;
-        }
-      }
-      else
-      {
-        for (int d = tid; d < head_dim; d += blockDim.x)
-        {
-          float v_val;
-          if (use_q8_v_cache)
-          {
-            float v_scale = cache_v_scales[head_scale_base + (d / 32)];
-            v_val = static_cast<float>(cache_v_q8[kv_base + d]) * v_scale;
-          }
-          else
-          {
-            v_val = f16_to_f32(cache_v_f16[kv_base + d]);
-          }
-          out_h[d] = out_h[d] * s_alpha + s_beta * v_val;
-        }
-      }
-      __syncthreads();
-    }
-
-    // --- 4. Final Normalization ---
-    const float inv_l = 1.0f / (s_l + 1e-12f);
-    if (register_out)
-    {
-      if (tid < head_dim)
-        out_h[tid] = out_acc * inv_l;
-    }
-    else
-    {
-      for (int d = tid; d < head_dim; d += blockDim.x)
-      {
-        out_h[d] *= inv_l;
-      }
-    }
-  }
-
   // Batched variant of attention_inner_mixed_cache_f32_kernel. Same (query row,
   // head) block mapping and the same online-softmax recurrence as the
   // single-query mixed kernel; query row `row` lives at q +
@@ -1831,12 +1805,34 @@ extern "C"
     return (int)cudaGetLastError();
   }
 
-  int mantleCudaAttentionInnerF16CacheF32(const float *q, const uint16_t *cacheK,
-                                          const uint16_t *cacheV, float *out,
-                                          int pos, int start, int kvStride,
-                                          int headDim, int nHead, int kvHeads,
-                                          int cacheLen, float scale,
-                                          float softcap, cudaStream_t stream)
+  // Launches the split decode attention: one block per (chunk, head group),
+  // then the reduce over chunks when the scan was split.
+  static void attention_decode_launch(const AttnDecodeArgs &a,
+                                     cudaStream_t stream)
+  {
+    const dim3 block(ATTN_DECODE_WARPS * WARP_SIZE);
+    const dim3 grid(static_cast<unsigned>(a.n_chunks),
+                    static_cast<unsigned>((a.n_head + ATTN_DECODE_WARPS - 1) /
+                                          ATTN_DECODE_WARPS));
+    const size_t shmem = static_cast<size_t>(2) * ATTN_DECODE_WARPS *
+                         static_cast<size_t>(a.head_dim) * sizeof(float);
+    attention_decode_partial_kernel<<<grid, block, shmem, stream>>>(a);
+    if (a.n_chunks > 1)
+    {
+      const int threads = ((a.head_dim + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
+      attention_decode_reduce_kernel<<<a.n_head, threads, 0, stream>>>(
+          a.part_acc, a.part_m, a.part_l, a.out, a.head_dim, a.n_chunks);
+    }
+  }
+
+  // Decode attention, f16 cache. One warp per (query head, KV chunk); the
+  // partial rows are merged by `attention_decode_reduce_kernel` unless the
+  // whole scan fits in one chunk.
+  int mantleCudaAttentionInnerF16CacheF32(
+      const float *q, const uint16_t *cacheK, const uint16_t *cacheV, float *out,
+      float *partAcc, float *partM, float *partL, int pos, int start,
+      int kvStride, int headDim, int nHead, int kvHeads, int cacheLen,
+      int nChunks, float scale, float softcap, cudaStream_t stream)
   {
     if (!q || !cacheK || !cacheV || !out || pos < 0 || start < 0 || start > pos ||
         kvStride <= 0 || headDim <= 0 || nHead <= 0 || kvHeads <= 0 ||
@@ -1844,21 +1840,42 @@ extern "C"
     {
       return cudaErrorInvalidValue;
     }
-    const int threads = 256;
-    dim3 block(threads);
-    dim3 grid(nHead);
-    attention_inner_f16_cache_f32_kernel<<<grid, block, 0, stream>>>(
-        q, cacheK, cacheV, out, pos, start, kvStride, headDim, nHead, kvHeads,
-        cacheLen, scale, softcap);
+    if (nChunks < 1 || nChunks > pos - start + 1 ||
+        (nChunks > 1 && (!partAcc || !partM || !partL)))
+    {
+      return cudaErrorInvalidValue;
+    }
+    AttnDecodeArgs a{};
+    a.q = q;
+    a.cache_k_f16 = cacheK;
+    a.cache_v_f16 = cacheV;
+    a.out = out;
+    a.part_acc = partAcc;
+    a.part_m = partM;
+    a.part_l = partL;
+    a.pos = pos;
+    a.start = start;
+    a.kv_stride = kvStride;
+    a.head_dim = headDim;
+    a.n_head = nHead;
+    a.kv_heads = kvHeads;
+    a.cache_len = cacheLen;
+    a.scale = scale;
+    a.softcap = softcap;
+    a.n_chunks = nChunks;
+    attention_decode_launch(a, stream);
     return (int)cudaGetLastError();
   }
 
+  // Decode attention, mixed f16/Q8 cache. The Q8 sides are dequantized in the
+  // position loop from the per-block scales the store writes.
   int mantleCudaAttentionInnerMixedCacheF32(
       const float *q, const uint16_t *cacheKF16, const uint16_t *cacheVF16,
       const int8_t *cacheKQ8, const int8_t *cacheVQ8, const float *cacheKScales,
-      const float *cacheVScales, float *out, int useQ8K, int useQ8V, int pos,
-      int start, int kvStride, int headDim, int nHead, int kvHeads, int cacheLen,
-      float scale, float softcap, cudaStream_t stream)
+      const float *cacheVScales, float *out, int useQ8K, int useQ8V,
+      float *partAcc, float *partM, float *partL, int pos, int start,
+      int kvStride, int headDim, int nHead, int kvHeads, int cacheLen,
+      int nChunks, float scale, float softcap, cudaStream_t stream)
   {
     if (!q || !out || pos < 0 || start < 0 || start > pos || kvStride <= 0 ||
         headDim <= 0 || nHead <= 0 || kvHeads <= 0 || cacheLen <= 0)
@@ -1883,14 +1900,36 @@ extern "C"
     {
       return cudaErrorInvalidValue;
     }
-
-    const int threads = 256;
-    dim3 block(threads);
-    dim3 grid(nHead);
-    attention_inner_mixed_cache_f32_kernel<<<grid, block, 0, stream>>>(
-        q, cacheKF16, cacheVF16, cacheKQ8, cacheVQ8, cacheKScales, cacheVScales,
-        out, useQ8K, useQ8V, pos, start, kvStride, headDim, nHead, kvHeads,
-        cacheLen, scale, softcap);
+    if (nChunks < 1 || nChunks > pos - start + 1 ||
+        (nChunks > 1 && (!partAcc || !partM || !partL)))
+    {
+      return cudaErrorInvalidValue;
+    }
+    AttnDecodeArgs a{};
+    a.q = q;
+    a.cache_k_f16 = cacheKF16;
+    a.cache_v_f16 = cacheVF16;
+    a.cache_k_q8 = cacheKQ8;
+    a.cache_v_q8 = cacheVQ8;
+    a.cache_k_scales = cacheKScales;
+    a.cache_v_scales = cacheVScales;
+    a.out = out;
+    a.part_acc = partAcc;
+    a.part_m = partM;
+    a.part_l = partL;
+    a.pos = pos;
+    a.start = start;
+    a.kv_stride = kvStride;
+    a.head_dim = headDim;
+    a.n_head = nHead;
+    a.kv_heads = kvHeads;
+    a.cache_len = cacheLen;
+    a.scale = scale;
+    a.softcap = softcap;
+    a.use_q8_k = useQ8K;
+    a.use_q8_v = useQ8V;
+    a.n_chunks = nChunks;
+    attention_decode_launch(a, stream);
     return (int)cudaGetLastError();
   }
 

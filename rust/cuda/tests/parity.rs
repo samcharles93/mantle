@@ -948,6 +948,34 @@ fn upload_f32_or_one(cuda: &Cuda, values: &[f32]) -> DeviceBuffer {
     }
 }
 
+/// Compares decode-attention output against the Go fixture within
+/// [`CPU_REFERENCE_ATOL`]/[`CPU_REFERENCE_RTOL`], treating a NaN on both sides
+/// as a match. The `large` fixtures record the overflow the reference itself
+/// produced at an unsaturating scale, so that is the value to reproduce. Returns
+/// the largest finite absolute delta seen.
+fn compare_decoded_f32(case: &str, got: &[f32], want: &[f32]) -> f32 {
+    assert_eq!(got.len(), want.len(), "case {case}: length mismatch");
+    let mut max_abs = 0.0f32;
+    for (index, (got, want)) in got.iter().zip(want).enumerate() {
+        if got.is_nan() && want.is_nan() {
+            continue;
+        }
+        assert!(
+            got.is_finite(),
+            "case {case}: [{index}] got {got:?} want {want:?}"
+        );
+        let diff = (got - want).abs();
+        let allowed = CPU_REFERENCE_ATOL + CPU_REFERENCE_RTOL * want.abs();
+        assert!(
+            diff <= allowed,
+            "case {case}: [{index}] got {got:?} want {want:?} \
+             (|diff| = {diff:e}, allowed {allowed:e})"
+        );
+        max_abs = max_abs.max(diff);
+    }
+    max_abs
+}
+
 fn compare_f32(case: &str, got: &[f32], want: &[f32]) {
     assert_bit_equal_bits(case, &f32_bits(got), &f32_bits(want));
 }
@@ -1795,12 +1823,15 @@ fn attention_inner_f16_matches_go_bits() {
         let ck = upload_u16(&cuda, &read_u16(&case.path("cache_k.bin")), DType::F16);
         let cv = upload_u16(&cuda, &read_u16(&case.path("cache_v.bin")), DType::F16);
         let mut out = alloc_typed(&cuda, DType::F32, q_dim);
+        let mut splits = mantle_cuda::AttentionSplits::new(&cuda, q_dim, case.usize("n_head"))
+            .expect("attention splits");
         mantle_cuda::attention_inner_f16_cache(
             &cuda,
             &q,
             &ck,
             &cv,
             &mut out,
+            &mut splits,
             case.usize("pos"),
             case.usize("start"),
             kv,
@@ -1812,14 +1843,19 @@ fn attention_inner_f16_matches_go_bits() {
             case.f32("softcap"),
         )
         .expect("attention inner f16");
-        compare_f32(
+        // Not bit-exact since decode attention splits its KV scan over blocks:
+        // the per-chunk partials are merged in chunk order, so the softmax
+        // recurrence sums the same terms in a different order. The fixture
+        // stays as the baseline for the value, within the reduction's error.
+        let delta = compare_decoded_f32(
             &case.name,
             &download_f32(&cuda, &out, q_dim),
             &read_f32(&case.path("out.bin")),
         );
+        println!("  {} max |delta| {delta:e}", case.name);
         checked += 1;
     }
-    println!("attention_inner_f16: {checked} cases bit-exact");
+    println!("attention_inner_f16: {checked} cases within tolerance");
 }
 
 #[test]
@@ -1842,10 +1878,13 @@ fn attention_inner_mixed_matches_go_bits() {
         let ksc = alloc_and_upload(&cuda, &read_f32(&case.path("cache_k_scales.bin")));
         let vsc = alloc_and_upload(&cuda, &read_f32(&case.path("cache_v_scales.bin")));
         let mut out = alloc_typed(&cuda, DType::F32, q_dim);
+        let mut splits = mantle_cuda::AttentionSplits::new(&cuda, q_dim, case.usize("n_head"))
+            .expect("attention splits");
         mantle_cuda::attention_inner_mixed_cache(
             &cuda,
             &q,
             &mut out,
+            &mut splits,
             Some(&kf16),
             Some(&vf16),
             Some(&kq8),
@@ -1866,14 +1905,17 @@ fn attention_inner_mixed_matches_go_bits() {
             case.f32("softcap"),
         )
         .expect("attention inner mixed");
-        compare_f32(
+        // Same reordering as the f16 case above: within tolerance, not
+        // bit-exact.
+        let delta = compare_decoded_f32(
             &case.name,
             &download_f32(&cuda, &out, q_dim),
             &read_f32(&case.path("out.bin")),
         );
+        println!("  {} max |delta| {delta:e}", case.name);
         checked += 1;
     }
-    println!("attention_inner_mixed: {checked} cases bit-exact");
+    println!("attention_inner_mixed: {checked} cases within tolerance");
 }
 
 #[test]
