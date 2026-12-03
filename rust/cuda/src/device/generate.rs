@@ -37,4 +37,8 @@ impl Model for DeviceModel {
             .collect::<Result<Vec<u32>, String>>()?;
         DeviceModel::prefill(self, &tokens).map_err(|e: DeviceError| e.to_string())
     }
+
+    fn prefill_fallback(&self) -> Option<String> {
+        self.last_prefill().fallback_reason.clone()
+    }
 }

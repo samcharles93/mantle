@@ -86,9 +86,9 @@ impl Model for Runner {
         }
     }
 
-    fn prefill_stats(&self) -> Option<&crate::prefill::PrefillStats> {
+    fn prefill_fallback(&self) -> Option<String> {
         match self {
-            Self::Dense(model) => Some(model.prefill_stats()),
+            Self::Dense(model) => model.prefill_stats().fallback_reason.clone(),
             // The looped decoder runs its own pass and does not record the
             // batching decision yet.
             Self::Inkling(_) => None,

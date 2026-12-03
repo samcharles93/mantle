@@ -37,12 +37,14 @@ pub trait Model {
         Ok(logits)
     }
 
-    /// What the last prompt pass did, when the driver records it.
+    /// Why the last prompt pass did not batch, when the driver records it.
     ///
     /// A pass that refused to batch costs a decode step per prompt token, which
     /// is the difference between a fast prompt and a slow one, so the reason is
-    /// worth surfacing rather than leaving in a struct nobody reads.
-    fn prefill_stats(&self) -> Option<&crate::prefill::PrefillStats> {
+    /// worth surfacing rather than leaving in a struct nobody reads. Owned rather
+    /// than borrowed because the CPU and device drivers keep that record in
+    /// different types.
+    fn prefill_fallback(&self) -> Option<String> {
         None
     }
 

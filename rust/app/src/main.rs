@@ -781,8 +781,7 @@ fn load_cuda(_req: &BackendRequest<'_>, _load_opts: &LoadOptions) -> Result<Engi
 /// Why the last prompt pass ran one token at a time, if it did.
 fn prefill_fallback<M: GenModel>(model: &M) -> Option<String> {
     model
-        .prefill_stats()
-        .and_then(|stats| stats.fallback_reason.clone())
+        .prefill_fallback()
         .map(|reason| reason.trim().to_string())
         .filter(|reason| !reason.is_empty())
 }
