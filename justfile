@@ -11,6 +11,17 @@ default: build
 build:
     cargo build --release -p mantle-app
 
+# Build and put `mantle` on PATH (~/.local/bin), so a bare `mantle` works
+install: build
+    install -Dm755 target/release/mantle "$HOME/.local/bin/mantle"
+    @echo "installed $HOME/.local/bin/mantle"
+
+# The same, with the CUDA backend compiled in
+install-cuda:
+    cargo build --release -p mantle-app --features cuda
+    install -Dm755 target/release/mantle "$HOME/.local/bin/mantle"
+    @echo "installed $HOME/.local/bin/mantle (cuda)"
+
 # Build the mantle binary with the CUDA backend (needs nvcc)
 build-cuda:
     cargo build --release -p mantle-app --features cuda
