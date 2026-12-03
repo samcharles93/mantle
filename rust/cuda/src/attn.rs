@@ -779,8 +779,21 @@ pub const DECODE_MAX_CHUNKS: usize = 64;
 /// `ATTN_DECODE_WARPS` in `kernels/softmax.cu`.
 const DECODE_WARPS_PER_BLOCK: usize = 4;
 
+/// Query heads one decode warp serves. Mirrors `decode_lanes` and
+/// `decode_lane_elems` in `kernels/softmax.cu`: a 16-lane reduction group at
+/// head_dim 64 puts two heads in a warp, and one head per warp elsewhere.
+pub fn decode_heads_per_warp(head_dim: usize) -> usize {
+    match head_dim {
+        64..=127 => 2,
+        _ => 1,
+    }
+}
+
 /// Fewest KV positions a split chunk keeps, so the per-chunk partial write
-/// stays amortised against the scan.
+/// stays amortised against the scan. Counted in query heads the chunk scans, so
+/// a warp serving two heads splits at half the positions: the partial write is
+/// per head and the work per chunk is per head, so the floor has to follow the
+/// head count or a short context ends up with half the blocks it had.
 const DECODE_MIN_CHUNK_POSITIONS: usize = 32;
 
 /// Blocks a decode launch aims to spread over the device. Sixteen SMs packing
@@ -845,12 +858,16 @@ impl AttentionSplits {
 /// device, capped by the partial rows [`AttentionSplits`] reserves, by the
 /// position count, and by [`DECODE_MIN_CHUNK_POSITIONS`] per chunk. One chunk
 /// means one launch and no reduce pass.
-pub fn decode_chunks(positions: usize, n_head: usize) -> usize {
-    let head_blocks = n_head.div_ceil(DECODE_WARPS_PER_BLOCK).max(1);
+pub fn decode_chunks(positions: usize, n_head: usize, head_dim: usize) -> usize {
+    let heads_per_warp = decode_heads_per_warp(head_dim);
+    let head_blocks = n_head
+        .div_ceil(DECODE_WARPS_PER_BLOCK * heads_per_warp)
+        .max(1);
     let by_fill = DECODE_TARGET_BLOCKS
         .div_ceil(head_blocks)
         .min(DECODE_MAX_CHUNKS);
-    let by_floor = positions.div_ceil(DECODE_MIN_CHUNK_POSITIONS).max(1);
+    let min_positions = (DECODE_MIN_CHUNK_POSITIONS / heads_per_warp).max(1);
+    let by_floor = positions.div_ceil(min_positions).max(1);
     by_fill.min(by_floor).min(positions.max(1))
 }
 
@@ -880,7 +897,7 @@ pub fn attention_inner_f16_cache(
     if start > pos {
         return Err(CudaError::invalid(OP, "start must not exceed pos"));
     }
-    let n_chunks = decode_chunks(pos - start + 1, n_head);
+    let n_chunks = decode_chunks(pos - start + 1, n_head, head_dim);
     splits.require_room(OP, n_head, head_dim, n_chunks)?;
     let (part_acc, part_m, part_l) = splits.pointers(OP)?;
     let pos_cuda = crate::count(OP, "pos", pos)?;
@@ -975,7 +992,7 @@ pub fn attention_inner_mixed_cache(
         use_q8_v,
     };
     check_mixed_sides(OP, &sides, cache_len, kv_stride, blocks_per_row)?;
-    let n_chunks = decode_chunks(pos - start + 1, n_head);
+    let n_chunks = decode_chunks(pos - start + 1, n_head, head_dim);
     splits.require_room(OP, n_head, head_dim, n_chunks)?;
     let (part_acc, part_m, part_l) = splits.pointers(OP)?;
     let (kf16, vf16, kq8, vq8, ksc, vsc) = mixed_ptrs(OP, &sides)?;

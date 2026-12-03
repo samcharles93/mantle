@@ -15,12 +15,25 @@
 use mantle_cuda::{
     AttentionSplits, Cuda, DType, DeviceBuffer, attention_inner_f16_cache,
     attention_inner_f16_cache_batch, attention_inner_mixed_cache,
-    attention_inner_mixed_cache_batch, convert_f32_to_f16, decode_chunks,
+    attention_inner_mixed_cache_batch, convert_f32_to_f16, decode_chunks, decode_heads_per_warp,
 };
 
-/// Context lengths that force a split scan: 7001 positions is 64 chunks at the
-/// minimum chunk size, 2001 is 63, 1261 is 40 and 97 is 4.
+/// Context lengths that force a split scan at every geometry below, from just
+/// past the shortest chunk floor (97 positions) to the longest (7001).
 const CONTEXTS: [usize; 4] = [97, 1261, 2001, 7001];
+
+/// Query head layouts `(head_dim, n_head, kv_heads, pad)`. The two head dims the
+/// device path runs in the corpus at GQA ratios 5 and 2; head_dim 64 at 12 heads,
+/// which leaves the last head block partly empty and whose group of 3 is not a
+/// power of two; and head_dim 64 with a padded stash stride, which drops the
+/// vector lane shape and takes the strided fallback. `pad` widens the KV stride
+/// past `kv_heads * head_dim`.
+const GEOMETRIES: [(usize, usize, usize, usize); 4] = [
+    (64, 40, 8, 0),
+    (128, 16, 8, 0),
+    (64, 12, 4, 0),
+    (64, 12, 4, 2),
+];
 
 fn device_or_skip() -> Option<Cuda> {
     match Cuda::new() {
@@ -116,96 +129,127 @@ fn check(name: &str, got: &[f32], want: &[f32]) {
 
 #[test]
 fn decode_chunks_policy() {
-    assert_eq!(decode_chunks(1, 40), 1, "one position cannot be split");
-    assert_eq!(decode_chunks(32, 40), 1, "one chunk at the minimum size");
-    assert_eq!(decode_chunks(33, 40), 2, "a second chunk for 33 positions");
-    // Granite 40 heads: ten blocks per chunk reaches 192 blocks at 20 chunks.
-    assert_eq!(decode_chunks(8192, 40), 20);
+    // Head dim 64 packs two heads into a warp, so a block covers eight heads.
+    assert_eq!(decode_heads_per_warp(64), 2);
+    assert_eq!(decode_heads_per_warp(128), 1);
+    assert_eq!(decode_heads_per_warp(32), 1);
+    assert_eq!(decode_chunks(1, 40, 64), 1, "one position cannot be split");
+    assert_eq!(
+        decode_chunks(16, 40, 64),
+        1,
+        "one chunk at the minimum size for a two-head warp"
+    );
+    assert_eq!(
+        decode_chunks(17, 40, 64),
+        2,
+        "a second chunk for 17 positions"
+    );
+    assert_eq!(
+        decode_chunks(32, 40, 128),
+        1,
+        "one chunk at the minimum size for a one-head warp"
+    );
+    // Granite 40 heads at head_dim 64: five blocks per chunk, so 39 chunks
+    // reach the 192-block target.
+    assert_eq!(decode_chunks(8192, 40, 64), 39);
+    // The same heads at head_dim 128 put one head in a warp: ten blocks per
+    // chunk reach the target at 20 chunks.
+    assert_eq!(decode_chunks(8192, 40, 128), 20);
     // Qwen3 16 heads: four blocks per chunk needs 48 chunks to fill.
-    assert_eq!(decode_chunks(8192, 16), 48);
-    assert_eq!(decode_chunks(8192, 8), 64, "capped by the partial rows");
-    assert_eq!(decode_chunks(1 << 20, 16), 48, "capped, not proportional");
+    assert_eq!(decode_chunks(8192, 16, 128), 48);
+    assert_eq!(
+        decode_chunks(8192, 8, 128),
+        64,
+        "capped by the partial rows"
+    );
+    assert_eq!(
+        decode_chunks(1 << 20, 16, 128),
+        48,
+        "capped, not proportional"
+    );
 }
 
 #[test]
 fn split_decode_matches_unsplit_f16() {
     let Some(cuda) = device_or_skip() else { return };
-    let head_dim = 64;
-    let n_head = 40;
-    let kv_heads = 8;
-    let kv_stride = kv_heads * head_dim;
-    let q_dim = n_head * head_dim;
-    let scale = 1.0 / (head_dim as f32).sqrt();
     let softcap = 30.0;
 
-    let q = upload_f32(&cuda, &fill(q_dim, 11));
+    for (head_dim, n_head, kv_heads, pad) in GEOMETRIES {
+        let kv_stride = kv_heads * head_dim + pad;
+        let q_dim = n_head * head_dim;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let q = upload_f32(&cuda, &fill(q_dim, 11));
 
-    for context in CONTEXTS {
-        // An exact ring that fits the context, then two sliding-window rings
-        // short enough that the wrap lands inside the split.
-        for (cache_len, label) in [(context + 1, "no ring"), (64, "ring 64"), (160, "ring 160")] {
-            let positions = cache_len * kv_stride;
-            let k_f32 = upload_f32(&cuda, &fill(positions, 7 + context as u64));
-            let v_f32 = upload_f32(&cuda, &fill(positions, 13 + context as u64));
-            let mut k = alloc(&cuda, DType::F16, positions);
-            let mut v = alloc(&cuda, DType::F16, positions);
-            convert_f32_to_f16(&cuda, &mut k, &k_f32).expect("k to f16");
-            convert_f32_to_f16(&cuda, &mut v, &v_f32).expect("v to f16");
+        for context in CONTEXTS {
+            // An exact ring that fits the context, then two sliding-window rings
+            // short enough that the wrap lands inside the split.
+            for (cache_len, label) in [(context + 1, "no ring"), (64, "ring 64"), (160, "ring 160")]
+            {
+                let positions = cache_len * kv_stride;
+                let k_f32 = upload_f32(&cuda, &fill(positions, 7 + context as u64));
+                let v_f32 = upload_f32(&cuda, &fill(positions, 13 + context as u64));
+                let mut k = alloc(&cuda, DType::F16, positions);
+                let mut v = alloc(&cuda, DType::F16, positions);
+                convert_f32_to_f16(&cuda, &mut k, &k_f32).expect("k to f16");
+                convert_f32_to_f16(&cuda, &mut v, &v_f32).expect("v to f16");
 
-            let pos = context - 1;
-            let start = 0;
-            let n_chunks = decode_chunks(pos - start + 1, n_head);
-            assert!(
-                n_chunks > 1,
-                "pos {pos} {label}: expected a split scan, got {n_chunks} chunk"
-            );
+                let pos = context - 1;
+                let start = 0;
+                let n_chunks = decode_chunks(pos - start + 1, n_head, head_dim);
+                assert!(
+                    n_chunks > 1,
+                    "hd {head_dim} pos {pos} {label}: expected a split scan, got {n_chunks} chunk"
+                );
 
-            let mut splits = AttentionSplits::new(&cuda, q_dim, n_head).expect("splits");
-            let mut split_out = alloc(&cuda, DType::F32, q_dim);
-            attention_inner_f16_cache(
-                &cuda,
-                &q,
-                &k,
-                &v,
-                &mut split_out,
-                &mut splits,
-                pos,
-                start,
-                kv_stride,
-                head_dim,
-                n_head,
-                kv_heads,
-                cache_len,
-                scale,
-                softcap,
-            )
-            .expect("split decode");
+                let mut splits = AttentionSplits::new(&cuda, q_dim, n_head).expect("splits");
+                let mut split_out = alloc(&cuda, DType::F32, q_dim);
+                attention_inner_f16_cache(
+                    &cuda,
+                    &q,
+                    &k,
+                    &v,
+                    &mut split_out,
+                    &mut splits,
+                    pos,
+                    start,
+                    kv_stride,
+                    head_dim,
+                    n_head,
+                    kv_heads,
+                    cache_len,
+                    scale,
+                    softcap,
+                )
+                .expect("split decode");
 
-            let mut unsplit_out = alloc(&cuda, DType::F32, q_dim);
-            attention_inner_f16_cache_batch(
-                &cuda,
-                &q,
-                &k,
-                &v,
-                &mut unsplit_out,
-                1,
-                pos,
-                kv_stride,
-                head_dim,
-                n_head,
-                kv_heads,
-                cache_len,
-                scale,
-                softcap,
-                0,
-            )
-            .expect("unsplit decode");
+                let mut unsplit_out = alloc(&cuda, DType::F32, q_dim);
+                attention_inner_f16_cache_batch(
+                    &cuda,
+                    &q,
+                    &k,
+                    &v,
+                    &mut unsplit_out,
+                    1,
+                    pos,
+                    kv_stride,
+                    head_dim,
+                    n_head,
+                    kv_heads,
+                    cache_len,
+                    scale,
+                    softcap,
+                    0,
+                )
+                .expect("unsplit decode");
 
-            check(
-                &format!("f16 pos {pos} {label} chunks {n_chunks}"),
-                &download(&cuda, &split_out, q_dim),
-                &download(&cuda, &unsplit_out, q_dim),
-            );
+                check(
+                    &format!(
+                        "f16 hd {head_dim} heads {n_head} pad {pad} pos {pos} {label} chunks {n_chunks}"
+                    ),
+                    &download(&cuda, &split_out, q_dim),
+                    &download(&cuda, &unsplit_out, q_dim),
+                );
+            }
         }
     }
 }
@@ -213,97 +257,104 @@ fn split_decode_matches_unsplit_f16() {
 #[test]
 fn split_decode_matches_unsplit_q8() {
     let Some(cuda) = device_or_skip() else { return };
-    let head_dim = 128;
-    let n_head = 16;
-    let kv_heads = 8;
-    let kv_stride = kv_heads * head_dim;
-    let blocks_per_row = kv_stride / 32;
-    let q_dim = n_head * head_dim;
-    let scale = 1.0 / (head_dim as f32).sqrt();
 
-    let q = upload_f32(&cuda, &fill(q_dim, 17));
+    for (head_dim, n_head, kv_heads, pad) in GEOMETRIES {
+        // The q8 layout puts one scale per 32-element block, so its stride is
+        // always a multiple of 32 and cannot be padded; the padded case is the
+        // f16 strided fallback only.
+        if pad != 0 {
+            continue;
+        }
+        let kv_stride = kv_heads * head_dim + pad;
+        let blocks_per_row = kv_stride / 32;
+        let q_dim = n_head * head_dim;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let q = upload_f32(&cuda, &fill(q_dim, 17));
 
-    for context in CONTEXTS {
-        // A ring shorter than every context, so the split chunks wrap too, then
-        // one ring that holds the whole context.
-        for rows in [128, context + 1] {
-            let positions = rows * kv_stride;
-            let (k_q8, k_scales) = quantize_q8(&fill(positions, 5), rows, kv_stride);
-            let (v_q8, v_scales) = quantize_q8(&fill(positions, 23), rows, kv_stride);
+        for context in CONTEXTS {
+            // A ring shorter than every context, so the split chunks wrap too,
+            // then one ring that holds the whole context.
+            for rows in [128, context + 1] {
+                let positions = rows * kv_stride;
+                let (k_q8, k_scales) = quantize_q8(&fill(positions, 5), rows, kv_stride);
+                let (v_q8, v_scales) = quantize_q8(&fill(positions, 23), rows, kv_stride);
 
-            let k = upload_i8(&cuda, &k_q8);
-            let v = upload_i8(&cuda, &v_q8);
-            let k_scales_dev = upload_f32(&cuda, &k_scales);
-            let v_scales_dev = upload_f32(&cuda, &v_scales);
+                let k = upload_i8(&cuda, &k_q8);
+                let v = upload_i8(&cuda, &v_q8);
+                let k_scales_dev = upload_f32(&cuda, &k_scales);
+                let v_scales_dev = upload_f32(&cuda, &v_scales);
 
-            let pos = context - 1;
-            let start = 0;
-            let n_chunks = decode_chunks(pos - start + 1, n_head);
-            assert!(
-                n_chunks > 1,
-                "pos {pos}: expected a split scan, got {n_chunks} chunk"
-            );
+                let pos = context - 1;
+                let start = 0;
+                let n_chunks = decode_chunks(pos - start + 1, n_head, head_dim);
+                assert!(
+                    n_chunks > 1,
+                    "hd {head_dim} pos {pos}: expected a split scan, got {n_chunks} chunk"
+                );
 
-            let mut splits = AttentionSplits::new(&cuda, q_dim, n_head).expect("splits");
-            let mut split_out = alloc(&cuda, DType::F32, q_dim);
-            attention_inner_mixed_cache(
-                &cuda,
-                &q,
-                &mut split_out,
-                &mut splits,
-                None,
-                None,
-                Some(&k),
-                Some(&v),
-                Some(&k_scales_dev),
-                Some(&v_scales_dev),
-                true,
-                true,
-                pos,
-                start,
-                kv_stride,
-                head_dim,
-                n_head,
-                kv_heads,
-                rows,
-                blocks_per_row,
-                scale,
-                0.0,
-            )
-            .expect("split q8 decode");
+                let mut splits = AttentionSplits::new(&cuda, q_dim, n_head).expect("splits");
+                let mut split_out = alloc(&cuda, DType::F32, q_dim);
+                attention_inner_mixed_cache(
+                    &cuda,
+                    &q,
+                    &mut split_out,
+                    &mut splits,
+                    None,
+                    None,
+                    Some(&k),
+                    Some(&v),
+                    Some(&k_scales_dev),
+                    Some(&v_scales_dev),
+                    true,
+                    true,
+                    pos,
+                    start,
+                    kv_stride,
+                    head_dim,
+                    n_head,
+                    kv_heads,
+                    rows,
+                    blocks_per_row,
+                    scale,
+                    0.0,
+                )
+                .expect("split q8 decode");
 
-            let mut unsplit_out = alloc(&cuda, DType::F32, q_dim);
-            attention_inner_mixed_cache_batch(
-                &cuda,
-                &q,
-                &mut unsplit_out,
-                None,
-                None,
-                Some(&k),
-                Some(&v),
-                Some(&k_scales_dev),
-                Some(&v_scales_dev),
-                true,
-                true,
-                1,
-                pos,
-                kv_stride,
-                head_dim,
-                n_head,
-                kv_heads,
-                rows,
-                blocks_per_row,
-                scale,
-                0.0,
-                0,
-            )
-            .expect("unsplit q8 decode");
+                let mut unsplit_out = alloc(&cuda, DType::F32, q_dim);
+                attention_inner_mixed_cache_batch(
+                    &cuda,
+                    &q,
+                    &mut unsplit_out,
+                    None,
+                    None,
+                    Some(&k),
+                    Some(&v),
+                    Some(&k_scales_dev),
+                    Some(&v_scales_dev),
+                    true,
+                    true,
+                    1,
+                    pos,
+                    kv_stride,
+                    head_dim,
+                    n_head,
+                    kv_heads,
+                    rows,
+                    blocks_per_row,
+                    scale,
+                    0.0,
+                    0,
+                )
+                .expect("unsplit q8 decode");
 
-            check(
-                &format!("q8 pos {pos} rows {rows} chunks {n_chunks}"),
-                &download(&cuda, &split_out, q_dim),
-                &download(&cuda, &unsplit_out, q_dim),
-            );
+                check(
+                    &format!(
+                        "q8 hd {head_dim} heads {n_head} pos {pos} rows {rows} chunks {n_chunks}"
+                    ),
+                    &download(&cuda, &split_out, q_dim),
+                    &download(&cuda, &unsplit_out, q_dim),
+                );
+            }
         }
     }
 }

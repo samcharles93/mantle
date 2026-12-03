@@ -409,3 +409,44 @@ is not a numerics change for them. `tests/prefill_tiled_group.rs` holds the
 tiled kernel to the store-then-row-batch pair the fallback uses for group 1, 2,
 3, 4, 5, 8 and 32 at head_dim 64 and 128, with and without a window, and asserts
 the gate still refuses group 33.
+||||||| parent of 3f11da0 (perf(cuda): split decode attention into sub-warp head groups)
+## ADR-018: A decode-attention warp serves one head per reduction group
+
+Status: accepted (2026-12-04).
+
+Context: the split decode attention (`1fad8af`) gained 35x at head_dim 128 and
+9x at head_dim 64. Both geometries read the same bytes per position, so hd64 was
+leaving about 8x on the table, and the cause was the warp shape: a full-warp
+reduction amortises five shuffles over four head dims per lane at hd128 and over
+two at hd64, so the reduce cost doubles per byte moved.
+
+Decision: one reduction group of `LANES` lanes owns one query head, and a warp
+runs `32 / LANES` heads. `decode_lanes` picks 16 lanes at head_dim 64 (two heads
+per warp) and 32 elsewhere. At head_dim 64 the lane's window is also a
+compile-time shape (`ELEMS = 4`), so `q` and the weighted-V accumulator live in
+registers and each array is read with one 8-byte vector load per lane; every
+other head layout keeps the runtime strided loops over shared memory. The
+register path asks for no shared memory.
+
+Measured on the RTX 3050 Laptop, `attn_contexts`, 8K cache, medians of seven
+interleaved rounds: hd64 40/8 f16 per launch 1340.9 us to 388.9 us (3.45x,
+43 GB/s of a 192 GB/s peak), hd128 16/8 f16 352.8 us to 342.8 us (unchanged
+within noise), hd128 16/8 q8 unchanged. End-to-end granite-4.2-3b.k4, f16 KV,
+greedy, `-c 4096`: decode 32.5 to 40.8 tok/s at 1501 prompt tokens and 22.3 to
+34.6 at 3501.
+
+Two parts of the shape carry the result, and neither is the reduction:
+2 heads in a warp is 1.47x, the vector lanes on top of it 1.21x, and moving the
+accumulator out of shared memory 1.14x again. That last one is the reason the
+kernel keeps a register path at all: the shared-memory accumulate puts one
+position's store and the next position's load of the same element on the
+dependency chain. Four heads in a warp (8 lanes, 16-byte windows) measured
+slower than two, and so did a four-way position unroll and a branch that skips
+the `exp` of an unchanged running max.
+
+Consequences: `decode_chunks` takes `head_dim`, because the head count per block
+and the per-chunk position floor both follow the warp shape; a chunk now holds
+16 positions at head_dim 64 rather than 32, which keeps the block count at short
+contexts where the wider warp would otherwise halve it. The strided path stays
+for every head layout without a compile-time window, and it is what a padded KV
+stride falls back to. Parity against the CPU reference is unchanged at 8.9e-8.

@@ -1037,24 +1037,103 @@ extern "C"
     int n_chunks;
   };
 
-  // The loop is bound by the latency of the K load feeding the dot product, not
-  // by issue rate or bandwidth, so two numbers in this kernel are load-bearing.
+} // extern "C": the templated decode kernel below cannot carry C linkage
+
+namespace
+{
+
+  // Sums `val` over one group of LANES lanes and broadcasts the total to the
+  // group. `mask` names the group's lanes and `base_lane` is its first lane, so
+  // the shuffles a group issues never name a lane outside it.
+  template <int LANES>
+  __device__ __forceinline__ float group_reduce_sum(float val, unsigned mask,
+                                                    int base_lane)
+  {
+#pragma unroll
+    for (int offset = LANES / 2; offset > 0; offset >>= 1)
+    {
+      val += __shfl_down_sync(mask, val, offset);
+    }
+    return __shfl_sync(mask, val, base_lane);
+  }
+
+  // Reads the `ELEMS` f16 head dims one lane owns. The lane's window is
+  // contiguous (`d0 .. d0 + ELEMS`), so the lanes of a group cover the head row
+  // and one vector load per lane per array fetches it.
+  template <int ELEMS>
+  __device__ __forceinline__ void load_f16_lane(const uint16_t *p,
+                                                float (&dst)[ELEMS])
+  {
+    static_assert(ELEMS == 4, "a decode lane carries 4 f16 head dims");
+    const uint2 raw = *reinterpret_cast<const uint2 *>(p);
+    dst[0] = f16_to_f32(raw.x & 0xFFFFu);
+    dst[1] = f16_to_f32(raw.x >> 16);
+    dst[2] = f16_to_f32(raw.y & 0xFFFFu);
+    dst[3] = f16_to_f32(raw.y >> 16);
+  }
+
+  // The int8 equivalent. Every element a lane owns sits in one 32-element scale
+  // block, so the caller passes the block's scale once.
+  template <int ELEMS>
+  __device__ __forceinline__ void load_q8_lane(const int8_t *p, float scale,
+                                               float (&dst)[ELEMS])
+  {
+    static_assert(ELEMS == 4, "a decode lane carries 4 int8 head dims");
+    const uint32_t raw = *reinterpret_cast<const uint32_t *>(p);
+#pragma unroll
+    for (int byte = 0; byte < 4; byte++)
+    {
+      dst[byte] = static_cast<float>(
+                      static_cast<int8_t>((raw >> (8 * byte)) & 0xFFu)) *
+                  scale;
+    }
+  }
+
+  // The loop is bound by the latency of the dependency chain through the
+  // reduce, the softmax scalars and the accumulator, not by issue rate or
+  // bandwidth, so two numbers in this kernel are load-bearing.
   // `__launch_bounds__` pins the register budget at 40 so twelve 128-thread
   // blocks stay resident per SM, which is the SM's 48-warp ceiling: dropping to
   // 56 registers costs a third of the warps and 1.4x the time at 8K context on
   // head_dim 128. The position loop below is unrolled two ways for the same
-  // reason, keeping two loads outstanding per warp. Both are measured on the
-  // reference RTX 3050 Laptop.
+  // reason, so a warp issues the next position's loads before it finishes the
+  // reduce of the one in flight. Both are measured on the reference RTX 3050
+  // Laptop, and both survive the wider lane shape at the same 40 registers.
+  //
+  // One reduction group of LANES lanes owns one query head, so a warp runs
+  // `WARP_SIZE / LANES` heads, each in its own shared-memory q and accumulator
+  // rows. At head_dim 128 a lane covers four head dims and a whole warp serves
+  // one head; at head_dim 64 two 16-lane groups serve two heads, which halves
+  // the shuffle count per byte and doubles the loads in flight per position.
+  //
+  // `ELEMS` is how many head dims one lane owns, when the head layout is a
+  // compile-time shape (`head_dim == LANES * ELEMS`); the lane's window is then
+  // contiguous and each array is read with one vector load. `ELEMS == 0` keeps
+  // the runtime strided loop that serves every other head_dim.
+  template <int LANES, int ELEMS>
   __launch_bounds__(ATTN_DECODE_WARPS * WARP_SIZE, 12)
   __global__ void attention_decode_partial_kernel(const AttnDecodeArgs a)
   {
+    constexpr int HEADS_PER_WARP = WARP_SIZE / LANES;
+    constexpr int HEADS_PER_BLOCK = ATTN_DECODE_WARPS * HEADS_PER_WARP;
+    constexpr int LANE_ELEMS = ELEMS > 0 ? ELEMS : 1;
     const int lane = threadIdx.x & (WARP_SIZE - 1);
     const int warp = threadIdx.x / WARP_SIZE;
-    const int h = blockIdx.y * ATTN_DECODE_WARPS + warp;
+    const int group = lane / LANES;
+    const int sub = lane & (LANES - 1);
+    const int d0 = ELEMS > 0 ? sub * ELEMS : sub;
+    const int h = blockIdx.y * HEADS_PER_BLOCK + warp * HEADS_PER_WARP + group;
     const int chunk = blockIdx.x;
-    // A whole warp returns together, so the shuffle masks stay uniform.
+    // Every lane of a group takes the same `h`, so a group returns as a whole
+    // and the group masks below stay uniform.
     if (h >= a.n_head || chunk >= a.n_chunks)
       return;
+    // A group that spans the warp names all 32 lanes; shifting by LANES there
+    // would be a 32-bit shift by 32.
+    const unsigned mask =
+        LANES == WARP_SIZE ? 0xFFFFFFFFu
+                           : (((1u << LANES) - 1u) << (group * LANES));
+    const int base_lane = group * LANES;
 
     // Chunk `chunk` of `n_chunks` equal contiguous runs over start..=pos. The
     // host keeps n_chunks <= pos - start + 1, so no run is empty and the
@@ -1072,19 +1151,37 @@ extern "C"
     const bool kq8 = a.use_q8_k != 0;
     const bool vq8 = a.use_q8_v != 0;
 
-    // Two per-warp rows: the query, and the weighted-V accumulator. The
-    // accumulator is staged in shared memory because its length is only known at
-    // runtime, and a register array would need a compile-time bound to stay in
-    // registers at all.
-    extern __shared__ float sh[];
-    float *q_s = sh + static_cast<size_t>(warp) * a.head_dim;
-    float *acc_s =
-        sh + static_cast<size_t>(ATTN_DECODE_WARPS + warp) * a.head_dim;
     const size_t q_off = static_cast<size_t>(h) * a.head_dim;
-    for (int d = lane; d < a.head_dim; d += WARP_SIZE)
+    // The query and the weighted-V accumulator live in registers when the lane
+    // shape is a compile-time constant. That is not just an addressing saving:
+    // accumulating through shared memory puts one position's store and the next
+    // position's load of the same element on the dependency chain, which at 8K
+    // context costs 15% of the launch. The runtime shapes keep both rows in
+    // shared memory, because their length is only known at launch.
+    float acc_r[LANE_ELEMS];
+    float q_r[LANE_ELEMS];
+    if constexpr (ELEMS > 0)
     {
-      q_s[d] = a.q[q_off + d];
-      acc_s[d] = 0.0f;
+#pragma unroll
+      for (int k = 0; k < ELEMS; k++)
+      {
+        q_r[k] = a.q[q_off + d0 + k];
+        acc_r[k] = 0.0f;
+      }
+    }
+
+    extern __shared__ float sh[];
+    const int row = warp * HEADS_PER_WARP + group;
+    float *q_s = sh + static_cast<size_t>(row) * a.head_dim;
+    float *acc_s =
+        sh + static_cast<size_t>(HEADS_PER_BLOCK + row) * a.head_dim;
+    if constexpr (ELEMS == 0)
+    {
+      for (int d = sub; d < a.head_dim; d += LANES)
+      {
+        q_s[d] = a.q[q_off + d];
+        acc_s[d] = 0.0f;
+      }
     }
 
     float m = -INFINITY;
@@ -1104,9 +1201,29 @@ extern "C"
           static_cast<size_t>(kv_head) * scale_blocks;
 
       float dot = 0.0f;
-      if (kq8)
+      if constexpr (ELEMS > 0)
       {
-        for (int d = lane; d < a.head_dim; d += WARP_SIZE)
+        // One 32-element scale block covers a lane's whole window.
+        const int scale_index = scale_base + (d0 >> 5);
+        float kvals[ELEMS];
+        if (kq8)
+        {
+          load_q8_lane<ELEMS>(a.cache_k_q8 + kv_base + d0,
+                              a.cache_k_scales[scale_index], kvals);
+        }
+        else
+        {
+          load_f16_lane<ELEMS>(a.cache_k_f16 + kv_base + d0, kvals);
+        }
+#pragma unroll
+        for (int k = 0; k < ELEMS; k++)
+        {
+          dot = fmaf(q_r[k], kvals[k], dot);
+        }
+      }
+      else if (kq8)
+      {
+        for (int d = sub; d < a.head_dim; d += LANES)
         {
           dot = fmaf(q_s[d],
                      static_cast<float>(a.cache_k_q8[kv_base + d]) *
@@ -1116,13 +1233,13 @@ extern "C"
       }
       else
       {
-        for (int d = lane; d < a.head_dim; d += WARP_SIZE)
+        for (int d = sub; d < a.head_dim; d += LANES)
         {
           dot = fmaf(q_s[d], f16_to_f32(a.cache_k_f16[kv_base + d]), dot);
         }
       }
 
-      float s = warp_reduce_sum(dot) * a.scale;
+      float s = group_reduce_sum<LANES>(dot, mask, base_lane) * a.scale;
       if (a.softcap > 0.0f)
       {
         s = tanhf(s / a.softcap) * a.softcap;
@@ -1134,9 +1251,28 @@ extern "C"
       l = l * alpha + beta;
       m = m_new;
 
-      if (vq8)
+      if constexpr (ELEMS > 0)
       {
-        for (int d = lane; d < a.head_dim; d += WARP_SIZE)
+        const int scale_index = scale_base + (d0 >> 5);
+        float vvals[ELEMS];
+        if (vq8)
+        {
+          load_q8_lane<ELEMS>(a.cache_v_q8 + kv_base + d0,
+                              a.cache_v_scales[scale_index], vvals);
+        }
+        else
+        {
+          load_f16_lane<ELEMS>(a.cache_v_f16 + kv_base + d0, vvals);
+        }
+#pragma unroll
+        for (int k = 0; k < ELEMS; k++)
+        {
+          acc_r[k] = fmaf(acc_r[k], alpha, beta * vvals[k]);
+        }
+      }
+      else if (vq8)
+      {
+        for (int d = sub; d < a.head_dim; d += LANES)
         {
           const float vd = static_cast<float>(a.cache_v_q8[kv_base + d]) *
                            a.cache_v_scales[scale_base + (d >> 5)];
@@ -1145,7 +1281,7 @@ extern "C"
       }
       else
       {
-        for (int d = lane; d < a.head_dim; d += WARP_SIZE)
+        for (int d = sub; d < a.head_dim; d += LANES)
         {
           const float vd = f16_to_f32(a.cache_v_f16[kv_base + d]);
           acc_s[d] = fmaf(acc_s[d], alpha, beta * vd);
@@ -1156,25 +1292,54 @@ extern "C"
     if (a.n_chunks == 1)
     {
       const float inv_l = 1.0f / (l + 1e-12f);
-      for (int d = lane; d < a.head_dim; d += WARP_SIZE)
+      if constexpr (ELEMS > 0)
       {
-        a.out[q_off + d] = acc_s[d] * inv_l;
+#pragma unroll
+        for (int k = 0; k < ELEMS; k++)
+        {
+          a.out[q_off + d0 + k] = acc_r[k] * inv_l;
+        }
+      }
+      else
+      {
+        for (int d = sub; d < a.head_dim; d += LANES)
+        {
+          a.out[q_off + d] = acc_s[d] * inv_l;
+        }
       }
       return;
     }
 
-    const size_t row = static_cast<size_t>(h) * a.n_chunks + chunk;
-    float *acc_out = a.part_acc + row * a.head_dim;
-    for (int d = lane; d < a.head_dim; d += WARP_SIZE)
+    const size_t part_row = static_cast<size_t>(h) * a.n_chunks + chunk;
+    float *acc_out = a.part_acc + part_row * a.head_dim;
+    if constexpr (ELEMS > 0)
     {
-      acc_out[d] = acc_s[d];
+#pragma unroll
+      for (int k = 0; k < ELEMS; k++)
+      {
+        acc_out[d0 + k] = acc_r[k];
+      }
     }
-    if (lane == 0)
+    else
     {
-      a.part_m[row] = m;
-      a.part_l[row] = l;
+      for (int d = sub; d < a.head_dim; d += LANES)
+      {
+        acc_out[d] = acc_s[d];
+      }
+    }
+    if (sub == 0)
+    {
+      a.part_m[part_row] = m;
+      a.part_l[part_row] = l;
     }
   }
+
+  // `extern "C"` reopens for the exported launchers; everything between the
+  // two markers is C++-only.
+} // namespace
+
+extern "C"
+{
 
   // Merges the per-chunk partials of one query head with the online softmax
   // merge the chunked scan itself used, in chunk order. One thread per query
@@ -1805,18 +1970,58 @@ extern "C"
     return (int)cudaGetLastError();
   }
 
+  // Lanes one reduction group spans for a given head_dim: a group owns one
+  // query head, and `WARP_SIZE / lanes` heads share a warp. A 64-dim head over
+  // 16 lanes puts two heads in a warp and halves the shuffles per byte; 128 and
+  // wider keep the whole warp on one head, which already covers four head dims
+  // per lane. Narrower layouts keep the full warp.
+  static int decode_lanes(int head_dim)
+  {
+    if (head_dim >= 128)
+      return 32;
+    if (head_dim >= 64)
+      return 16;
+    return 32;
+  }
+
+  // Head dims one lane owns, for a head layout that fits a compile-time shape:
+  // the lane's window is then contiguous and each array is read with one 8-byte
+  // vector load per lane. Zero keeps the runtime strided loop, which serves every
+  // other head_dim. The window needs the row offsets aligned to it, hence the
+  // stride check: a 64-dim head over 16 lanes is `sub * 4` f16 from the row
+  // start, so the strides have to be a multiple of four elements.
+  static int decode_lane_elems(int head_dim, int kv_stride)
+  {
+    if (head_dim == 64 && kv_stride % 4 == 0)
+      return 4;
+    return 0;
+  }
+
   // Launches the split decode attention: one block per (chunk, head group),
   // then the reduce over chunks when the scan was split.
   static void attention_decode_launch(const AttnDecodeArgs &a,
                                      cudaStream_t stream)
   {
     const dim3 block(ATTN_DECODE_WARPS * WARP_SIZE);
+    const int elems = decode_lane_elems(a.head_dim, a.kv_stride);
+    const int lanes = elems > 0 ? a.head_dim / elems : decode_lanes(a.head_dim);
+    const int heads = ATTN_DECODE_WARPS * (WARP_SIZE / lanes);
     const dim3 grid(static_cast<unsigned>(a.n_chunks),
-                    static_cast<unsigned>((a.n_head + ATTN_DECODE_WARPS - 1) /
-                                          ATTN_DECODE_WARPS));
-    const size_t shmem = static_cast<size_t>(2) * ATTN_DECODE_WARPS *
-                         static_cast<size_t>(a.head_dim) * sizeof(float);
-    attention_decode_partial_kernel<<<grid, block, shmem, stream>>>(a);
+                    static_cast<unsigned>((a.n_head + heads - 1) / heads));
+    // The register path keeps both rows off the shared memory, so it asks for
+    // none.
+    const size_t shmem = elems > 0
+                             ? 0
+                             : static_cast<size_t>(2) *
+                                   static_cast<size_t>(heads) *
+                                   static_cast<size_t>(a.head_dim) *
+                                   sizeof(float);
+    if (lanes == 16 && elems == 4)
+      attention_decode_partial_kernel<16, 4><<<grid, block, shmem, stream>>>(a);
+    else if (lanes == 16)
+      attention_decode_partial_kernel<16, 0><<<grid, block, shmem, stream>>>(a);
+    else
+      attention_decode_partial_kernel<32, 0><<<grid, block, shmem, stream>>>(a);
     if (a.n_chunks > 1)
     {
       const int threads = ((a.head_dim + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
