@@ -26,7 +26,7 @@
 # Environment (defaults target the small Qwen3 bring-up container):
 #   MANTLE_LOO_MODEL    source container      (/work/models/mcf/Qwen3-0.6B.mcf)
 #   MANTLE_LOO_TEXT     held-out text file    (/work/loo/heldout.txt)
-#   MANTLE_LOO_DIR      scratch directory     (/work/loo)
+#   MANTLE_LOO_DIR      scratch directory     (<repo>/scratchpad/loo)
 #   MANTLE_LOO_METHODS  candidate methods     ("k3 k4")
 #   MANTLE_LOO_BATCH    candidates per compare run (20)
 #   MANTLE_LOO_TOKENS   evaluation positions  (256)
@@ -36,7 +36,9 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 BIN=${MANTLE_BIN:-$here/rust/target/release/mantle}
 MODEL=${MANTLE_LOO_MODEL:-/work/models/mcf/Qwen3-0.6B.mcf}
 TEXT=${MANTLE_LOO_TEXT:-/work/loo/heldout.txt}
-DIR=${MANTLE_LOO_DIR:-/work/loo}
+# Scratch stays inside the checkout, under the gitignored scratchpad/, so a run
+# never drops container copies or result files into a shared directory.
+DIR=${MANTLE_LOO_DIR:-$here/scratchpad/loo}
 METHODS=${MANTLE_LOO_METHODS:-"k3 k4"}
 BATCH=${MANTLE_LOO_BATCH:-20}
 TOKENS=${MANTLE_LOO_TOKENS:-256}
