@@ -65,6 +65,9 @@ fn main() {
         command
             .arg("-O3")
             .arg("-lineinfo")
+            // Rust links a PIE, and a non-PIC object cannot be linked into one.
+            .arg("-Xcompiler")
+            .arg("-fPIC")
             .args(&host_flags)
             .args(&arch_flags)
             .arg(format!("-I{}", kernel_dir.display()))

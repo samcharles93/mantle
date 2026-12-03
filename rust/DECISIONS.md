@@ -382,3 +382,30 @@ looped architecture extends the same fields and reuses the same inventory and
 per-layer geometry hooks. Native expert dtypes stay refused by the loader with
 a typed error until the expert-format route is chosen; when it is, they become
 `Weight` variants, not a second loader.
+
+## ADR-017: The prefill attention tile is a run of query vectors, not rows
+
+Status: accepted (2026-12-04).
+
+Context: `attention_prefill_f16` staged 32 query vectors per block as the whole
+KV group of `32/group` consecutive rows, and refused any layout where `group`
+did not divide 32. `granite-4.2-3b` is 40 query heads over 8 KV heads, a group
+of 5, so the largest prefill cliff in the corpus (41x against a layout that
+tiles) was decided by an arithmetic accident in the gate.
+
+Decision: a block owns a run of 32 consecutive `(row, head-in-group)` pairs,
+flattened as `row * group + head_in_group`, and the pair count per block is the
+only place `group` appears. A group that does not divide 32 leaves the block's
+last row partial and the next block covers the rest of that row; no row is
+padded and no output is masked. The gate keeps refusing `group > 32` (a row
+wider than a tile, which would split one row's heads over several blocks for no
+gain) and any `head_dim` without a kernel.
+
+Consequences: the block count and the per-block key range are derived from the
+flat index range rather than from a row count, which is why `keyBegin`/`keyEnd`
+are computed from the first and last flat index. Layouts where `group` divides
+32 produce the same grid, the same staging and the same bits as before, so this
+is not a numerics change for them. `tests/prefill_tiled_group.rs` holds the
+tiled kernel to the store-then-row-batch pair the fallback uses for group 1, 2,
+3, 4, 5, 8 and 32 at head_dim 64 and 128, with and without a window, and asserts
+the gate still refuses group 33.

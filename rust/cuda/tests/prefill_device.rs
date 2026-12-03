@@ -372,6 +372,77 @@ fn untiled_attention_fallbacks_agree_with_tiled() {
     );
 }
 
+/// The attention tile is 32 query vectors, so a KV group of 5 (granite-4.2-3b:
+/// 40 query heads over 8 KV heads) does not divide it. That layout used to be
+/// refused and took the row-at-a-time attention; it now takes the tile, and the
+/// logits agree with the fallback within [`MAX_FALLBACK_REL_DELTA`]. The
+/// divisible group (qwen3: 16 over 8, group 2) is the control.
+fn tiled_versus_untiled(model_file: &str, prompt: &[u32]) {
+    let path = model_path(model_file);
+    if !path.exists() {
+        mantle_testkit::skip!("skipping {model_file}: {} does not exist", path.display());
+        return;
+    }
+    let Some(cuda) = device_or_skip() else { return };
+    let options = DeviceOptions {
+        max_context: 256,
+        vram_budget: None,
+        int8_decode: Int8Decode::Exact,
+        // Ambient `MANTLE_CUDA_GRAPHS` must not decide what this compares.
+        graph_replay: false,
+        ..DeviceOptions::default()
+    };
+    let mut model = match DeviceModel::load(cuda, &path, &options) {
+        Ok(model) => model,
+        Err(DeviceError::InsufficientVram { needed, free }) => {
+            eprintln!(
+                "{model_file}: DEFERRED, needs {} MiB and {} MiB are free",
+                needed / 1048576,
+                free / 1048576,
+            );
+            return;
+        }
+        Err(other) => panic!("load {model_file}: {other}"),
+    };
+    let tiled = model.prefill(prompt).expect("tiled prefill");
+    let stats = model.last_prefill().clone();
+    assert!(
+        stats.batched,
+        "{model_file}: the prompt must run batched, reason {:?}",
+        stats.fallback_reason
+    );
+    model.force_untiled_prefill_attention(true);
+    model.reset().expect("reset");
+    let untiled = model.prefill(prompt).expect("untiled prefill");
+    model.force_untiled_prefill_attention(false);
+    let (count, _) = bit_mismatches(&tiled, &untiled);
+    let diff = max_abs_diff(&tiled, &untiled);
+    let scale = untiled.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let rel = diff / scale;
+    eprintln!(
+        "{model_file}: tiled vs per-row attention: {count} bit mismatches, max |diff| {diff:.3e} \
+         ({rel:.3e} of max |logit|), argmax {} vs {}",
+        argmax(&tiled),
+        argmax(&untiled)
+    );
+    assert_eq!(argmax(&tiled), argmax(&untiled), "{model_file}: argmax");
+    assert!(
+        rel <= MAX_FALLBACK_REL_DELTA,
+        "{model_file}: tiled attention drifted by {rel:.3e} of max |logit|, bound \
+         {MAX_FALLBACK_REL_DELTA}"
+    );
+}
+
+#[test]
+fn non_power_of_two_gqa_group_matches_untiled() {
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let prompt: Vec<u32> = (100..196).collect();
+    // group 5, which does not divide the 32-vector tile, then group 2, which does.
+    tiled_versus_untiled("granite-4.2-3b.k4.mcf", &prompt);
+    tiled_versus_untiled("Qwen3-0.6B.k4.mcf", &prompt);
+}
+
 #[test]
 fn prefill_rejects_what_it_cannot_run_without_touching_state() {
     let _gpu_guard = mantle_testkit::gpu_lock();
