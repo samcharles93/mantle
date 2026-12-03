@@ -12,22 +12,23 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use mantle_cuda::{
-    Cuda, CudaError, DType, DeviceBuffer, add_bias_rows, add_vectors, apply_rope_inplace,
-    apply_rope_pair, apply_rope_rows, attention_inner_f16_cache, attention_inner_f16_cache_batch,
-    attention_inner_mixed_cache, attention_prefill_f16, attention_prefill_f16_supported,
-    attn_gate_scale, convert_f32_to_bf16, convert_f32_to_f16, deltanet_l2norm, deltanet_recurrent,
-    dequantize_k4_to_f16, dequantize_q4_to_f16, fused_rmsnorm_matvec_bf16,
-    fused_rmsnorm_matvec_f32, gelu_exact_bias, gelu_mul, layer_norm_rows, logit_softcap,
-    mamba_depthwise_conv, mamba_dt_softplus_clamp, mamba_ssm_scan, moe_accumulate, moe_router,
-    quant_batch_mma_supported, quant_matvec_cached_batch, quant_matvec_cached_batch_dp4a,
-    quant_matvec_cached_batch_mma, quant_matvec_cached_batch_mma_hilo, quant_matvec_int8_blocks,
-    quant_matvec_k4, quant_matvec_k4_batch, quant_matvec_k4_batch_dp4a, quant_matvec_q4,
-    quant_matvec_q4_batch, quant_matvec_q4_batch_dp4a, rmsnorm, rmsnorm_batched,
-    rmsnorm_batched_pair, rmsnorm_gated, rmsnorm_residual, round_bf16, scale_add,
-    scale_f32_in_place, scale_round_bf16, shortconv_depthwise, shortconv_depthwise_batch,
-    shortconv_state_rotate, silu_f32_in_place, silu_mul, softmax_rows, store_kv_f16_row,
-    store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast, store_kv_q8_row_broadcast, transpose_3d,
-    vision_attn_segments, vision_conv2d_gated, vision_rope,
+    AttentionSplits, Cuda, CudaError, DType, DeviceBuffer, add_bias_rows, add_vectors,
+    apply_rope_inplace, apply_rope_pair, apply_rope_rows, attention_inner_f16_cache,
+    attention_inner_f16_cache_batch, attention_inner_mixed_cache, attention_prefill_f16,
+    attention_prefill_f16_supported, attn_gate_scale, convert_f32_to_bf16, convert_f32_to_f16,
+    deltanet_l2norm, deltanet_recurrent, dequantize_k4_to_f16, dequantize_q4_to_f16,
+    fused_rmsnorm_matvec_bf16, fused_rmsnorm_matvec_f32, gelu_exact_bias, gelu_mul,
+    layer_norm_rows, logit_softcap, mamba_depthwise_conv, mamba_dt_softplus_clamp, mamba_ssm_scan,
+    moe_accumulate, moe_router, quant_batch_mma_supported, quant_matvec_cached_batch,
+    quant_matvec_cached_batch_dp4a, quant_matvec_cached_batch_mma,
+    quant_matvec_cached_batch_mma_hilo, quant_matvec_int8_blocks, quant_matvec_k4,
+    quant_matvec_k4_batch, quant_matvec_k4_batch_dp4a, quant_matvec_q4, quant_matvec_q4_batch,
+    quant_matvec_q4_batch_dp4a, rmsnorm, rmsnorm_batched, rmsnorm_batched_pair, rmsnorm_gated,
+    rmsnorm_residual, round_bf16, scale_add, scale_f32_in_place, scale_round_bf16,
+    shortconv_depthwise, shortconv_depthwise_batch, shortconv_state_rotate, silu_f32_in_place,
+    silu_mul, softmax_rows, store_kv_f16_row, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
+    store_kv_q8_row_broadcast, transpose_3d, vision_attn_segments, vision_conv2d_gated,
+    vision_rope,
 };
 
 const ROUNDS: usize = 7;
@@ -602,10 +603,24 @@ fn main() {
         let ckd = b.up_u16(&ck, DType::F16);
         let cvd = b.up_u16(&cv, DType::F16);
         let mut od = b.alloc(DType::F32, q_dim);
+        let mut splits = AttentionSplits::new(&cuda, q_dim, n_head).expect("splits");
         b.add("attention_inner_f16", "hd128_pos255", 50, || {
             attention_inner_f16_cache(
-                &cuda, &qd, &ckd, &cvd, &mut od, pos, 0, kv, head_dim, n_head, kv_heads, cache_len,
-                scale, 0.0,
+                &cuda,
+                &qd,
+                &ckd,
+                &cvd,
+                &mut od,
+                &mut splits,
+                pos,
+                0,
+                kv,
+                head_dim,
+                n_head,
+                kv_heads,
+                cache_len,
+                scale,
+                0.0,
             )
         });
     }
@@ -630,11 +645,13 @@ fn main() {
         let kscd = b.up(&ksc);
         let vscd = b.up(&vsc);
         let mut od = b.alloc(DType::F32, q_dim);
+        let mut splits = AttentionSplits::new(&cuda, q_dim, n_head).expect("splits");
         b.add("attention_inner_mixed", "hd128_q8", 50, || {
             attention_inner_mixed_cache(
                 &cuda,
                 &qd,
                 &mut od,
+                &mut splits,
                 Some(&ckd),
                 Some(&cvd),
                 Some(&kqd),

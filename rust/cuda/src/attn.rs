@@ -770,6 +770,90 @@ fn mixed_ptrs(
     ))
 }
 
+/// Upper bound on the KV chunks one decode launch splits its scan into.
+/// [`AttentionSplits`] reserves a partial row per (query head, chunk) for this
+/// many chunks, and the kernel rejects a launch that asks for more.
+pub const DECODE_MAX_CHUNKS: usize = 64;
+
+/// Warps one decode block runs, one (query head, KV chunk) each. Mirrors
+/// `ATTN_DECODE_WARPS` in `kernels/softmax.cu`.
+const DECODE_WARPS_PER_BLOCK: usize = 4;
+
+/// Fewest KV positions a split chunk keeps, so the per-chunk partial write
+/// stays amortised against the scan.
+const DECODE_MIN_CHUNK_POSITIONS: usize = 32;
+
+/// Blocks a decode launch aims to spread over the device. Sixteen SMs packing
+/// twelve 128-thread blocks each.
+const DECODE_TARGET_BLOCKS: usize = 192;
+
+/// Per-chunk partials of the split decode attention: a weighted-V row plus one
+/// max and one sum per (query head, KV chunk). One per model, reused by every
+/// layer and every position.
+pub struct AttentionSplits {
+    acc: DeviceBuffer,
+    m: DeviceBuffer,
+    l: DeviceBuffer,
+}
+
+impl AttentionSplits {
+    /// Sizes the partials for the model's widest query head layout.
+    pub fn new(cuda: &Cuda, max_q_dim: usize, head_count: usize) -> Result<Self, CudaError> {
+        Ok(Self {
+            acc: cuda.alloc_f32(max_q_dim * DECODE_MAX_CHUNKS)?,
+            m: cuda.alloc_f32(head_count * DECODE_MAX_CHUNKS)?,
+            l: cuda.alloc_f32(head_count * DECODE_MAX_CHUNKS)?,
+        })
+    }
+
+    /// Bytes the partials hold; the residency report is checked against it.
+    pub fn byte_len(&self) -> usize {
+        self.acc.byte_len() + self.m.byte_len() + self.l.byte_len()
+    }
+
+    fn pointers(
+        &mut self,
+        operation: &'static str,
+    ) -> Result<(*mut f32, *mut f32, *mut f32), CudaError> {
+        Ok((
+            self.acc.f32_ptr(operation)?,
+            self.m.f32_ptr(operation)?,
+            self.l.f32_ptr(operation)?,
+        ))
+    }
+
+    /// Rejects a launch whose partial rows do not fit.
+    fn require_room(
+        &self,
+        operation: &'static str,
+        n_head: usize,
+        head_dim: usize,
+        n_chunks: usize,
+    ) -> Result<(), CudaError> {
+        require_f32(
+            operation,
+            &self.acc,
+            n_head * head_dim * n_chunks,
+            "decode partial accumulators",
+        )?;
+        require_f32(operation, &self.m, n_head * n_chunks, "decode partial max")?;
+        require_f32(operation, &self.l, n_head * n_chunks, "decode partial sum")
+    }
+}
+
+/// KV chunks one decode launch splits its scan into: enough blocks to fill the
+/// device, capped by the partial rows [`AttentionSplits`] reserves, by the
+/// position count, and by [`DECODE_MIN_CHUNK_POSITIONS`] per chunk. One chunk
+/// means one launch and no reduce pass.
+pub fn decode_chunks(positions: usize, n_head: usize) -> usize {
+    let head_blocks = n_head.div_ceil(DECODE_WARPS_PER_BLOCK).max(1);
+    let by_fill = DECODE_TARGET_BLOCKS
+        .div_ceil(head_blocks)
+        .min(DECODE_MAX_CHUNKS);
+    let by_floor = positions.div_ceil(DECODE_MIN_CHUNK_POSITIONS).max(1);
+    by_fill.min(by_floor).min(positions.max(1))
+}
+
 /// Decode attention for one query row over an f16 cache.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_inner_f16_cache(
@@ -778,6 +862,7 @@ pub fn attention_inner_f16_cache(
     cache_k: &DeviceBuffer,
     cache_v: &DeviceBuffer,
     out: &mut DeviceBuffer,
+    splits: &mut AttentionSplits,
     pos: usize,
     start: usize,
     kv_stride: usize,
@@ -795,6 +880,9 @@ pub fn attention_inner_f16_cache(
     if start > pos {
         return Err(CudaError::invalid(OP, "start must not exceed pos"));
     }
+    let n_chunks = decode_chunks(pos - start + 1, n_head);
+    splits.require_room(OP, n_head, head_dim, n_chunks)?;
+    let (part_acc, part_m, part_l) = splits.pointers(OP)?;
     let pos_cuda = crate::count(OP, "pos", pos)?;
     let start_cuda = crate::count(OP, "start", start)?;
     let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
@@ -802,12 +890,14 @@ pub fn attention_inner_f16_cache(
     let n_head_cuda = dim(OP, "n_head", n_head)?;
     let kv_heads_cuda = dim(OP, "kv_heads", kv_heads)?;
     let cache_len_cuda = dim(OP, "cache_len", cache_len)?;
+    let n_chunks_cuda = dim(OP, "n_chunks", n_chunks)?;
     let q_ptr = q.f32_const(OP)?;
     let out_ptr = out.f32_ptr(OP)?;
     let cache_k_ptr = cache_k.u16_const(OP)?;
     let cache_v_ptr = cache_v.u16_const(OP)?;
     // SAFETY: q/out cover n_head*head_dim f32 elements, caches cover
-    // cache_len*kv_stride f16 elements, and the stream is live.
+    // cache_len*kv_stride f16 elements, the partials cover every chunk row,
+    // and the stream is live.
     check(
         unsafe {
             ffi::mantleCudaAttentionInnerF16CacheF32(
@@ -815,6 +905,9 @@ pub fn attention_inner_f16_cache(
                 cache_k_ptr,
                 cache_v_ptr,
                 out_ptr,
+                part_acc,
+                part_m,
+                part_l,
                 pos_cuda,
                 start_cuda,
                 kv_stride_cuda,
@@ -822,6 +915,7 @@ pub fn attention_inner_f16_cache(
                 n_head_cuda,
                 kv_heads_cuda,
                 cache_len_cuda,
+                n_chunks_cuda,
                 scale,
                 softcap,
                 cuda.stream,
@@ -837,6 +931,7 @@ pub fn attention_inner_mixed_cache(
     cuda: &Cuda,
     q: &DeviceBuffer,
     out: &mut DeviceBuffer,
+    splits: &mut AttentionSplits,
     cache_k_f16: Option<&DeviceBuffer>,
     cache_v_f16: Option<&DeviceBuffer>,
     cache_k_q8: Option<&DeviceBuffer>,
@@ -880,6 +975,9 @@ pub fn attention_inner_mixed_cache(
         use_q8_v,
     };
     check_mixed_sides(OP, &sides, cache_len, kv_stride, blocks_per_row)?;
+    let n_chunks = decode_chunks(pos - start + 1, n_head);
+    splits.require_room(OP, n_head, head_dim, n_chunks)?;
+    let (part_acc, part_m, part_l) = splits.pointers(OP)?;
     let (kf16, vf16, kq8, vq8, ksc, vsc) = mixed_ptrs(OP, &sides)?;
     let pos_cuda = crate::count(OP, "pos", pos)?;
     let start_cuda = crate::count(OP, "start", start)?;
@@ -888,10 +986,12 @@ pub fn attention_inner_mixed_cache(
     let n_head_cuda = dim(OP, "n_head", n_head)?;
     let kv_heads_cuda = dim(OP, "kv_heads", kv_heads)?;
     let cache_len_cuda = dim(OP, "cache_len", cache_len)?;
+    let n_chunks_cuda = dim(OP, "n_chunks", n_chunks)?;
     let q_ptr = q.f32_const(OP)?;
     let out_ptr = out.f32_ptr(OP)?;
     // SAFETY: q/out cover their f32 shapes, each cache side is present and
-    // sized for its selected layout, and the stream is live.
+    // sized for its selected layout, the partials cover every chunk row, and
+    // the stream is live.
     check(
         unsafe {
             ffi::mantleCudaAttentionInnerMixedCacheF32(
@@ -905,6 +1005,9 @@ pub fn attention_inner_mixed_cache(
                 out_ptr,
                 i32::from(use_q8_k),
                 i32::from(use_q8_v),
+                part_acc,
+                part_m,
+                part_l,
                 pos_cuda,
                 start_cuda,
                 kv_stride_cuda,
@@ -912,6 +1015,7 @@ pub fn attention_inner_mixed_cache(
                 n_head_cuda,
                 kv_heads_cuda,
                 cache_len_cuda,
+                n_chunks_cuda,
                 scale,
                 softcap,
                 cuda.stream,

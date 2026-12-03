@@ -686,13 +686,18 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
 
-    // Decode attention over f16 and mixed f16/Q8 caches.
+    // Decode attention over f16 and mixed f16/Q8 caches. `n_chunks` splits the
+    // KV scan over blocks; `> 1` also fills the per-chunk partials and launches
+    // the reduce pass.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaAttentionInnerF16CacheF32(
         q: *const f32,
         cache_k: *const u16,
         cache_v: *const u16,
         out: *mut f32,
+        part_acc: *mut f32,
+        part_m: *mut f32,
+        part_l: *mut f32,
         pos: i32,
         start: i32,
         kv_stride: i32,
@@ -700,6 +705,7 @@ unsafe extern "C" {
         n_head: i32,
         kv_heads: i32,
         cache_len: i32,
+        n_chunks: i32,
         scale: f32,
         softcap: f32,
         stream: CudaStream,
@@ -716,6 +722,9 @@ unsafe extern "C" {
         out: *mut f32,
         use_q8_k: i32,
         use_q8_v: i32,
+        part_acc: *mut f32,
+        part_m: *mut f32,
+        part_l: *mut f32,
         pos: i32,
         start: i32,
         kv_stride: i32,
@@ -723,6 +732,7 @@ unsafe extern "C" {
         n_head: i32,
         kv_heads: i32,
         cache_len: i32,
+        n_chunks: i32,
         scale: f32,
         softcap: f32,
         stream: CudaStream,

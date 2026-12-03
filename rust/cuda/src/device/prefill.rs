@@ -1133,6 +1133,7 @@ fn per_row_attention(
     let kv_stride = attention.kv_stride;
     let q_row = &row_scratch.q;
     let out_row = &mut row_scratch.attn_out;
+    let splits_row = &mut row_scratch.attn_splits;
     let k_row = &row_scratch.k;
     let v_row = &row_scratch.v;
     for row in 0..n {
@@ -1159,6 +1160,7 @@ fn per_row_attention(
                     cache_k,
                     cache_v,
                     out_row,
+                    splits_row,
                     pos,
                     start,
                     kv_stride,
@@ -1193,6 +1195,7 @@ fn per_row_attention(
                     cuda,
                     q_row,
                     out_row,
+                    splits_row,
                     None,
                     None,
                     Some(cache_k),
