@@ -93,7 +93,7 @@ __global__ void quant_matvec_k4_f32_rows_kernel(
       const int row = row0 + r;
       if (row >= rows)
         break;
-      const int blk = row * blocks_per_row + b;
+      const size_t blk = static_cast<size_t>(row) * blocks_per_row + b;
       // All three loads issue before any of them is used: a branch on the
       // scales here would serialise the nibble load behind them.
       const uint8_t u6 = __ldg(sub_scales + blk) & 0x3F;
@@ -154,7 +154,7 @@ extern "C"
       return;
 
     float sum = 0.0f;
-    const int row_block_base = row * blocks_per_row;
+    const size_t row_block_base = static_cast<size_t>(row) * blocks_per_row;
     const int full_blocks = min(blocks_per_row, cols >> 5);
 
     for (int b = 0; b < full_blocks; b++)
@@ -230,7 +230,7 @@ extern "C"
       return;
 
     float sum = 0.0f;
-    const int row_block_base = row * blocks_per_row;
+    const size_t row_block_base = static_cast<size_t>(row) * blocks_per_row;
     const int full_blocks = min(blocks_per_row, cols >> 5);
 
     for (int b = 0; b < full_blocks; b++)
@@ -330,7 +330,7 @@ extern "C"
   __device__ __forceinline__ void qmv_row_dot(
       const int8_t *__restrict__ q, const float *__restrict__ scales,
       const float *__restrict__ xUp, const float *__restrict__ xGate,
-      int row_block_base, int full_blocks, int blocksPerRow, int cols,
+      size_t row_block_base, int full_blocks, int blocksPerRow, int cols,
       int lane, float &sum)
   {
     int b = 0;
@@ -347,9 +347,9 @@ extern "C"
 #pragma unroll
       for (int u = 0; u < QMV_UNROLL; u++)
       {
-        const int bb = row_block_base + b + u;
+        const size_t bb = row_block_base + b + u;
         const int c = (b + u) * 32 + lane;
-        qv[u] = __ldg(q + (size_t)bb * 32 + lane);
+        qv[u] = __ldg(q + bb * 32 + lane);
         if (ACT == 0)
           xv[u] = __ldg(xUp + c);
         else
@@ -368,7 +368,7 @@ extern "C"
       const float s = __ldg(scales + row_block_base + b);
       if (s == 0.0f)
         continue;
-      const int8_t qv = __ldg(q + (size_t)(row_block_base + b) * 32 + lane);
+      const int8_t qv = __ldg(q + (row_block_base + b) * 32 + lane);
       const int c = b * 32 + lane;
       const float xv = (ACT == 0) ? __ldg(xUp + c)
                                   : qmv_apply_act(ACT, __ldg(xGate + c), __ldg(xUp + c));
@@ -382,7 +382,7 @@ extern "C"
         const float s = __ldg(scales + row_block_base + full_blocks);
         if (s != 0.0f)
         {
-          const int8_t qv = __ldg(q + (size_t)(row_block_base + full_blocks) * 32 + lane);
+          const int8_t qv = __ldg(q + (row_block_base + full_blocks) * 32 + lane);
           const int c = (full_blocks * 32) + lane;
           const float xv = (ACT == 0) ? __ldg(xUp + c)
                                       : qmv_apply_act(ACT, __ldg(xGate + c), __ldg(xUp + c));
@@ -424,7 +424,7 @@ extern "C"
 
     const int8_t *q = segs[seg].q;
     const float *scales = segs[seg].scales;
-    const int row_block_base = lrow * blocksPerRow;
+    const size_t row_block_base = static_cast<size_t>(lrow) * blocksPerRow;
     const int full_blocks = min(blocksPerRow, cols >> 5);
 
     float sum = 0.0f;
@@ -583,7 +583,7 @@ extern "C"
       return;
 
     float sum = 0.0f;
-    const int row_block_base = row * blocks_per_row;
+    const size_t row_block_base = static_cast<size_t>(row) * blocks_per_row;
     const int full_blocks = min(blocks_per_row, cols >> 5);
 
     for (int b = 0; b < full_blocks; b++)
@@ -647,7 +647,7 @@ extern "C"
       return;
 
     float sum = 0.0f;
-    const int row_block_base = row * blocks_per_row;
+    const size_t row_block_base = static_cast<size_t>(row) * blocks_per_row;
     const int full_blocks = min(blocks_per_row, cols >> 5);
 
     for (int b = 0; b < full_blocks; b++)
@@ -705,8 +705,8 @@ extern "C"
 
     const int super_blocks_per_row = (blocks_per_row + 7) / 8;
     float sum = 0.0f;
-    const int row_block_base = row * blocks_per_row;
-    const int row_super_base = row * super_blocks_per_row;
+    const size_t row_block_base = static_cast<size_t>(row) * blocks_per_row;
+    const size_t row_super_base = static_cast<size_t>(row) * super_blocks_per_row;
     const int full_blocks = min(blocks_per_row, cols >> 5);
 
     for (int b = 0; b < full_blocks; b++)
@@ -778,8 +778,8 @@ extern "C"
 
     const int super_blocks_per_row = (blocks_per_row + 7) / 8;
     float sum = 0.0f;
-    const int row_block_base = row * blocks_per_row;
-    const int row_super_base = row * super_blocks_per_row;
+    const size_t row_block_base = static_cast<size_t>(row) * blocks_per_row;
+    const size_t row_super_base = static_cast<size_t>(row) * super_blocks_per_row;
     const int full_blocks = min(blocks_per_row, cols >> 5);
 
     for (int b = 0; b < full_blocks; b++)
@@ -829,17 +829,18 @@ extern "C"
       const uint8_t *__restrict__ q_data, const uint16_t *__restrict__ scales_f16,
       uint16_t *__restrict__ out_f16, int rows, int blocks_per_row, int cols)
   {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total = rows * cols;
+    const size_t idx =
+        static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = static_cast<size_t>(rows) * cols;
     if (idx >= total)
       return;
 
-    const int row = idx / cols;
-    const int col = idx - row * cols;
+    const size_t row = idx / cols;
+    const int col = static_cast<int>(idx - row * cols);
     const int block = col >> 5; // /32
     const int in_block = col & 31;
 
-    const int row_block_base = row * blocks_per_row;
+    const size_t row_block_base = static_cast<size_t>(row) * blocks_per_row;
     const float s = f16_to_f32(scales_f16[row_block_base + block]);
     if (s == 0.0f)
     {
@@ -860,19 +861,20 @@ extern "C"
                               uint16_t *__restrict__ out_f16, int rows,
                               int blocks_per_row, int cols)
   {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total = rows * cols;
+    const size_t idx =
+        static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = static_cast<size_t>(rows) * cols;
     if (idx >= total)
       return;
 
-    const int row = idx / cols;
-    const int col = idx - row * cols;
+    const size_t row = idx / cols;
+    const int col = static_cast<int>(idx - row * cols);
     const int block = col >> 5; // /32
     const int in_block = col & 31;
 
-    const int row_block_base = row * blocks_per_row;
+    const size_t row_block_base = static_cast<size_t>(row) * blocks_per_row;
     const int super_blocks_per_row = (blocks_per_row + 7) / 8;
-    const int row_super_base = row * super_blocks_per_row;
+    const size_t row_super_base = static_cast<size_t>(row) * super_blocks_per_row;
 
     const float super_scale =
         f16_to_f32(super_scales_f16[row_super_base + (block / 8)]);
@@ -1023,7 +1025,8 @@ extern "C"
     for (int t = start; t <= pos; t++)
     {
       const int cache_pos = use_ring ? (t % cache_len) : t;
-      const int k_base = cache_pos * kv_stride + kv_head * head_dim;
+      const size_t k_base =
+          static_cast<size_t>(cache_pos) * kv_stride + static_cast<size_t>(kv_head) * head_dim;
 
       float dot_part = 0.0f;
       for (int d = tid; d < head_dim; d += blockDim.x)
@@ -1058,7 +1061,8 @@ extern "C"
       }
       __syncthreads();
 
-      const int v_base = cache_pos * kv_stride + kv_head * head_dim;
+      const size_t v_base =
+          static_cast<size_t>(cache_pos) * kv_stride + static_cast<size_t>(kv_head) * head_dim;
       for (int d = tid; d < head_dim; d += blockDim.x)
       {
         const float vf = f16_to_f32(cache_v[v_base + d]);
@@ -1122,7 +1126,8 @@ extern "C"
     for (int t = start; t <= pos; t++)
     {
       const int cache_pos = use_ring ? (t % cache_len) : t;
-      const int k_base = cache_pos * kv_stride + kv_head * head_dim;
+      const size_t k_base =
+          static_cast<size_t>(cache_pos) * kv_stride + static_cast<size_t>(kv_head) * head_dim;
 
       float dot_part = 0.0f;
       for (int d = tid; d < head_dim; d += blockDim.x)
@@ -1157,7 +1162,8 @@ extern "C"
       }
       __syncthreads();
 
-      const int v_base = cache_pos * kv_stride + kv_head * head_dim;
+      const size_t v_base =
+          static_cast<size_t>(cache_pos) * kv_stride + static_cast<size_t>(kv_head) * head_dim;
       for (int d = tid; d < head_dim; d += blockDim.x)
       {
         const float vf = f16_to_f32(cache_v[v_base + d]);
@@ -1233,8 +1239,11 @@ extern "C"
     for (int t = start; t <= pos; t++)
     {
       const int cache_pos = use_ring ? (t % cache_len) : t;
-      const int kv_base = cache_pos * kv_stride + kv_head * head_dim;
-      const int head_scale_base = (cache_pos * scale_stride) + (kv_head * blocks_per_head);
+      const size_t kv_base =
+          static_cast<size_t>(cache_pos) * kv_stride + static_cast<size_t>(kv_head) * head_dim;
+      const size_t head_scale_base =
+          static_cast<size_t>(cache_pos) * scale_stride +
+          static_cast<size_t>(kv_head) * blocks_per_head;
 
       // --- 1. Dot Product (Q @ K) ---
       float dot_part = 0.0f;
@@ -1412,8 +1421,11 @@ extern "C"
     for (int t = start; t <= pos; t++)
     {
       const int cache_pos = use_ring ? (t % cache_len) : t;
-      const int kv_base = cache_pos * kv_stride + kv_head * head_dim;
-      const int head_scale_base = (cache_pos * scale_stride) + (kv_head * blocks_per_head);
+      const size_t kv_base =
+          static_cast<size_t>(cache_pos) * kv_stride + static_cast<size_t>(kv_head) * head_dim;
+      const size_t head_scale_base =
+          static_cast<size_t>(cache_pos) * scale_stride +
+          static_cast<size_t>(kv_head) * blocks_per_head;
 
       // --- 1. Dot Product (Q @ K) ---
       float dot_part = 0.0f;
@@ -1728,9 +1740,9 @@ extern "C"
     if (!qData || !scalesF16 || !outF16 || rows <= 0 || blocksPerRow <= 0 ||
         cols <= 0)
       return cudaErrorInvalidValue;
-    const int total = rows * cols;
+    const size_t total = static_cast<size_t>(rows) * cols;
     const int threads = 256;
-    const int blocks = (total + threads - 1) / threads;
+    const int blocks = static_cast<int>((total + threads - 1) / threads);
     dequantize_q4_to_f16_kernel<<<blocks, threads, 0, stream>>>(
         qData, scalesF16, outF16, rows, blocksPerRow, cols);
     return (int)cudaGetLastError();
@@ -1745,9 +1757,9 @@ extern "C"
     if (!qData || !superScalesF16 || !subScales || !outF16 || rows <= 0 ||
         blocksPerRow <= 0 || cols <= 0)
       return cudaErrorInvalidValue;
-    const int total = rows * cols;
+    const size_t total = static_cast<size_t>(rows) * cols;
     const int threads = 256;
-    const int blocks = (total + threads - 1) / threads;
+    const int blocks = static_cast<int>((total + threads - 1) / threads);
     dequantize_k4_to_f16_kernel<<<blocks, threads, 0, stream>>>(
         qData, superScalesF16, subScales, outF16, rows, blocksPerRow, cols);
     return (int)cudaGetLastError();

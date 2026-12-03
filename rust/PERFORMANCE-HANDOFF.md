@@ -150,6 +150,21 @@ Each of these cost real time. They are facts about this tree, not opinions.
 - Attention rewrites are held to bit equality against Go fixtures. Any change to
   summation order fails, including one that reproduces the tree wrongly at
   head_dim 128.
+- Int index arithmetic in `kernels/*.cu` is guarded per argument, never per
+  product: `dim()` (`src/lib.rs:804`) rejects an argument too big for an int, but
+  `rows * cols`, `nRows * qDim` and `cache_pos * kv_stride` can still wrap while
+  every argument is legal, and a `(size_t)` cast applied *after* the multiply
+  (`q + (size_t)(row * bpr) * 32`) hides it. Those three are `size_t` now, matching
+  `transpose_3d_f32_kernel` and the KV writers in `attn_fused.cu` and
+  `attn_prefill.cu`, which always were. `quant_batch.cu:280`,
+  `quant_decode.cu:114`, `shortconv.cu:173` and `rmsnorm.cu`'s `head * head_dim`
+  are still int: the largest value this corpus reaches is 3.2x to 8x under the
+  wrap, so they were left alone rather than reflowed.
+- The q4 decode matvec bench moved 11% on a pure type change to `row_block_base`
+  (43813 to 38758 ns, interleaved A/B, min of five). Its codegen is sensitive to
+  index width, so A/B it within one session rather than against
+  `fixtures/bench.txt`: that file is four days stale and untouched kernels read
+  1.30x against it.
 - Qwen3.5's `Qwen3.5-0.8B.mcf` is 246 two-dimensional float tensors with
   `linear_attn` layers, and the quantisation sweep runs on it unchanged.
 

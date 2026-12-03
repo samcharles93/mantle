@@ -68,12 +68,17 @@ __global__ void attn_gate_scale_f32_kernel(
     int headDim,
     int perHead
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = nRows * qDim;
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)nRows * qDim;
     if (idx >= total) return;
-    int row = idx / qDim;
-    int i = idx % qDim;
-    float g = perHead ? gate[row * nHead + (i / headDim)] : gate[idx];
+    float g;
+    if (perHead) {
+        // Only the per-head layout needs the row split, and a 64-bit divide
+        // costs about 12% of this kernel on the 32K-element case.
+        g = gate[(idx / qDim) * nHead + ((idx % qDim) / headDim)];
+    } else {
+        g = gate[idx];
+    }
     attn[idx] *= 1.0f / (1.0f + __expf(-g));
 }
 
@@ -88,9 +93,9 @@ __host__ int mantleCudaAttnGateScaleF32(
     cudaStream_t stream
 ) {
     if (!attn || !gate || nRows <= 0 || qDim <= 0) return cudaErrorInvalidValue;
-    int total = nRows * qDim;
+    size_t total = (size_t)nRows * qDim;
     const int blockSize = 256;
-    int gridSize = (total + blockSize - 1) / blockSize;
+    int gridSize = (int)((total + blockSize - 1) / blockSize);
     attn_gate_scale_f32_kernel<<<gridSize, blockSize, 0, stream>>>(
         attn, gate, nRows, qDim, nHead, headDim, perHead);
     return cudaGetLastError();
