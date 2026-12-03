@@ -1,0 +1,20 @@
+version: "3"
+
+# Install targets only. `just` remains the gate (`just check`); this file exists
+# so `task install` works, which is the command in muscle memory here.
+tasks:
+  install:
+    desc: Build the release binary and put `mantle` on PATH (~/.local/bin)
+    dir: rust
+    cmds:
+      - cargo build --release -p mantle-app
+      - install -Dm755 target/release/mantle "$HOME/.local/bin/mantle"
+      - echo "installed $HOME/.local/bin/mantle"
+
+  install-cuda:
+    desc: The same, with the CUDA backend compiled in
+    dir: rust
+    cmds:
+      - cargo build --release -p mantle-app --features cuda
+      - install -Dm755 target/release/mantle "$HOME/.local/bin/mantle"
+      - echo "installed $HOME/.local/bin/mantle (cuda)"
