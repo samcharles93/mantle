@@ -1,7 +1,7 @@
 {
-  "name": "main@ac77fbf",
+  "name": "main@57fdccf",
   "git": {
-    "commit": "ac77fbf",
+    "commit": "57fdccf",
     "branch": "main"
   },
   "cpu": {
@@ -136,43 +136,43 @@
   },
   "quantize": {
     "q8": {
-      "size_bytes": 1855702952,
-      "size_mib": 1769.7,
-      "wall_s": 17.69,
-      "cpu_s": 200.29,
-      "cpu_pct": "1132",
+      "size_bytes": 1855170160,
+      "size_mib": 1769.2,
+      "wall_s": 19.08,
+      "cpu_s": 220.66,
+      "cpu_pct": "1156",
       "peak_rss_mib": 1505
     },
     "k6": {
-      "size_bytes": 1382903464,
-      "size_mib": 1318.8,
-      "wall_s": 38.12,
-      "cpu_s": 503.34,
-      "cpu_pct": "1320",
+      "size_bytes": 1382557040,
+      "size_mib": 1318.5,
+      "wall_s": 41.81,
+      "cpu_s": 558.09,
+      "cpu_pct": "1334",
       "peak_rss_mib": 1505
     },
     "k4": {
-      "size_bytes": 950587048,
-      "size_mib": 906.6,
-      "wall_s": 36.66,
-      "cpu_s": 465.73,
-      "cpu_pct": "1270",
+      "size_bytes": 950453616,
+      "size_mib": 906.4,
+      "wall_s": 39.1,
+      "cpu_s": 523.88,
+      "cpu_pct": "1339",
       "peak_rss_mib": 1505
     },
     "k4m": {
-      "size_bytes": 1064619688,
-      "size_mib": 1015.3,
-      "wall_s": 37.39,
-      "cpu_s": 488.11,
-      "cpu_pct": "1305",
+      "size_bytes": 1064486256,
+      "size_mib": 1015.2,
+      "wall_s": 41.24,
+      "cpu_s": 549.58,
+      "cpu_pct": "1332",
       "peak_rss_mib": 1505
     },
     "gq4": {
-      "size_bytes": 910050728,
-      "size_mib": 867.9,
-      "wall_s": 33.09,
-      "cpu_s": 444.09,
-      "cpu_pct": "1341",
+      "size_bytes": 909943920,
+      "size_mib": 867.8,
+      "wall_s": 47.98,
+      "cpu_s": 503.89,
+      "cpu_pct": "1050",
       "peak_rss_mib": 1505
     }
   },

@@ -24,28 +24,28 @@
       "load_end": "7.21 6.01 6.92 1/3956 2596628"
     },
     "quantize": {
-      "load_start": "2.40 7.09 7.51 1/3996 2602436",
-      "load_end": "12.54 9.55 8.38 1/3969 2605164",
+      "load_start": "2.43 1.24 1.06 2/3995 2648545",
+      "load_end": "15.29 8.02 3.74 2/3990 2650731",
       "produced": {
-        "q8": "/tmp/mantle-eval-quant-2602428/LFM3-1.7B.q8.mcf",
-        "k6": "/tmp/mantle-eval-quant-2602428/LFM3-1.7B.k6.mcf",
-        "k4": "/tmp/mantle-eval-quant-2602428/LFM3-1.7B.k4.mcf",
-        "k4m": "/tmp/mantle-eval-quant-2602428/LFM3-1.7B.k4m.mcf",
-        "gq4": "/tmp/mantle-eval-quant-2602428/LFM3-1.7B.gq4.mcf"
+        "q8": "/tmp/mantle-eval-quant-2648510/LFM3-1.7B.q8.mcf",
+        "k6": "/tmp/mantle-eval-quant-2648510/LFM3-1.7B.k6.mcf",
+        "k4": "/tmp/mantle-eval-quant-2648510/LFM3-1.7B.k4.mcf",
+        "k4m": "/tmp/mantle-eval-quant-2648510/LFM3-1.7B.k4m.mcf",
+        "gq4": "/tmp/mantle-eval-quant-2648510/LFM3-1.7B.gq4.mcf"
       }
     },
     "quality": {
-      "load_start": "12.54 9.55 8.38 1/3969 2605164",
-      "rust_quant_error": "mantle: model.layers.0.conv.conv.weight: read_f32: unsupported dtype q8"
+      "load_start": "15.29 8.02 3.74 2/3990 2650731",
+      "load_end": "11.83 10.06 5.91 1/3990 2657302"
     }
   },
-  "timestamp": "2026-12-03T20:53:48.146603+00:00",
+  "timestamp": "2026-12-03T21:58:23.716508+00:00",
   "host": "helix",
   "cpu_model": "12th Gen Intel(R) Core(TM) i5-12500H",
   "cpus": 16,
   "ram_gib": 62.5,
   "gpu": "NVIDIA GeForce RTX 3050 Laptop GPU (4096 MiB total, 3769 MiB free)",
-  "git_sha": "ac77fbf",
+  "git_sha": "57fdccf",
   "git_branch": "main",
   "git_dirty": true,
   "llama_commit": "f7591a6a0",

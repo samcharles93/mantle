@@ -414,6 +414,18 @@ pub(crate) fn is_quantizable_dtype(dtype: DType) -> bool {
     )
 }
 
+/// Whether a tensor's shape is a quantisable weight matrix:
+/// - rank 2: `[rows, cols]` projections and embeddings
+/// - rank 3: `[experts, rows, cols]` stacked MoE expert weights (`rows > 1`, `cols >= 32`),
+///   excluding `[channels, 1, kernel_len]` depthwise 1-D conv kernels loaded via `read_f32`.
+pub(crate) fn is_quantizable_shape(shape: &[usize]) -> bool {
+    match shape {
+        [_, _] => true,
+        [_, rows, cols] => *rows > 1 && *cols >= 32,
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Recipes
 // ---------------------------------------------------------------------------
@@ -1417,7 +1429,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
             }
             // `keep` copies the payload through untouched, which is what a
             // leave-one-out experiment needs: quantise one tensor, keep the rest.
-            let should_quantize = matches!(info.shape.len(), 2 | 3)
+            let should_quantize = is_quantizable_shape(&info.shape)
                 && is_quantizable_dtype(info.dtype)
                 && !method.keep;
 
@@ -1892,6 +1904,120 @@ mod tests {
             assert_eq!(entry.dtype, want_dtype);
             assert_eq!(out_idx.shape(i).expect("shape"), shape);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_quantizable_shape_excludes_depthwise_convs() {
+        assert!(!is_quantizable_shape(&[2048]));
+        assert!(is_quantizable_shape(&[2048, 2048]));
+        assert!(!is_quantizable_shape(&[2048, 1, 7]));
+        assert!(!is_quantizable_shape(&[6144, 1, 4]));
+        assert!(is_quantizable_shape(&[128, 2304, 1152]));
+        assert!(is_quantizable_shape(&[2, 2, 32]));
+        assert!(!is_quantizable_shape(&[32, 3, 7, 7]));
+    }
+
+    #[test]
+    fn quantize_preserves_rank3_depthwise_conv_kernel() {
+        let dir = std::env::temp_dir().join(format!("mantle-q-conv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("src.mcf");
+        let dst = dir.join("dst.mcf");
+
+        let proj_shape = [4u64, 32u64];
+        let proj_bytes: Vec<u8> = (0..(4 * 32))
+            .flat_map(|i| (0x3c00u16.wrapping_add(i as u16)).to_le_bytes())
+            .collect();
+        let conv_shape = [8u64, 1u64, 7u64];
+        let conv_bytes: Vec<u8> = (0..(8 * 7))
+            .flat_map(|i| (0x3f80u16.wrapping_add(i as u16)).to_le_bytes())
+            .collect();
+
+        let mut writer =
+            mcf::Writer::new(std::fs::File::create(&src).expect("create src")).expect("writer");
+        let mut data = writer
+            .begin_section(mcf::SectionType::TENSOR_DATA, 1)
+            .expect("begin");
+        let proj_off = data.current_abs_offset().expect("off");
+        data.write_all(&proj_bytes).expect("write proj");
+        let conv_off = data.current_abs_offset().expect("off");
+        data.write_all(&conv_bytes).expect("write conv");
+        data.end().expect("end data");
+
+        let records = vec![
+            mcf::TensorIndexRecord {
+                name: "model.layers.0.conv.conv.weight".to_string(),
+                dtype: DType::BF16,
+                shape: conv_shape.to_vec(),
+                data_off: conv_off,
+                data_size: conv_bytes.len() as u64,
+            },
+            mcf::TensorIndexRecord {
+                name: "model.layers.0.self_attn.q_proj.weight".to_string(),
+                dtype: DType::BF16,
+                shape: proj_shape.to_vec(),
+                data_off: proj_off,
+                data_size: proj_bytes.len() as u64,
+            },
+        ];
+        let idx_bytes = encode_tensor_index_section(&records).expect("encode idx");
+        writer
+            .write_section(
+                mcf::SectionType::TENSOR_INDEX,
+                mcf::TENSOR_INDEX_VERSION,
+                &idx_bytes,
+            )
+            .expect("write idx");
+        writer.finalise().expect("finish src");
+
+        run(QuantizeArgs {
+            input_pos: None,
+            input: Some(src),
+            output_pos: None,
+            output: Some(dst.clone()),
+            method: "q8".to_string(),
+            recipe: "uniform".to_string(),
+            min_clip: None,
+            max_clip: None,
+            assignments: None,
+            codebooks: None,
+            budget_bytes: None,
+        })
+        .expect("quantize preserves conv kernel");
+
+        let out_file = mcf::File::map(&dst).expect("open dst");
+        let idx_sec = out_file
+            .section(mcf::SectionType::TENSOR_INDEX)
+            .expect("idx sec");
+        let out_idx = mcf::TensorIndex::parse(out_file.section_data(idx_sec).expect("idx data"))
+            .expect("parse idx");
+        let data_sec = out_file
+            .section(mcf::SectionType::TENSOR_DATA)
+            .expect("data sec");
+        let out_data = out_file.section_data(data_sec).expect("data bytes");
+
+        let conv_pos = out_idx
+            .find("model.layers.0.conv.conv.weight")
+            .expect("conv");
+        let conv_entry = out_idx.entry(conv_pos).expect("conv entry");
+        assert_eq!(conv_entry.dtype, DType::BF16);
+        assert_eq!(out_idx.shape(conv_pos).expect("conv shape"), conv_shape);
+        let conv_start = (conv_entry.data_off - data_sec.offset) as usize;
+        assert_eq!(
+            &out_data[conv_start..conv_start + conv_entry.data_size as usize],
+            conv_bytes.as_slice()
+        );
+
+        let proj_pos = out_idx
+            .find("model.layers.0.self_attn.q_proj.weight")
+            .expect("proj");
+        assert_eq!(
+            out_idx.entry(proj_pos).expect("proj entry").dtype,
+            DType::Q8
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

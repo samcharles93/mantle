@@ -5,21 +5,21 @@ quantizing tensor progress=100/286 name=model.layers.16.post_operator_norm.weigh
 quantizing tensor progress=150/286 name=model.layers.2.self_attn.k_norm.weight
 quantizing tensor progress=200/286 name=model.layers.23.ffn_norm.weight
 quantizing tensor progress=250/286 name=model.layers.6.self_attn.q_proj.weight
-	Command being timed: "/work/apps/mantle/rust/target/release/mantle quantize --input /work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.bf16.mcf --output /tmp/mantle-eval-quant-2602428/LFM3-1.7B.k4m.mcf --method k4 --recipe mixed"
-	User time (seconds): 486.55
-	System time (seconds): 1.56
-	Percent of CPU this job got: 1305%
-	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:37.39
+	Command being timed: "/work/apps/mantle/rust/target/release/mantle quantize --input /work/models/mcf/parity/lfm3-1.7b/LFM3-1.7B.bf16.mcf --output /tmp/mantle-eval-quant-2648510/LFM3-1.7B.k4m.mcf --method k4 --recipe mixed"
+	User time (seconds): 547.84
+	System time (seconds): 1.74
+	Percent of CPU this job got: 1332%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:41.24
 	Average shared text size (kbytes): 0
 	Average unshared data size (kbytes): 0
 	Average stack size (kbytes): 0
 	Average total size (kbytes): 0
-	Maximum resident set size (kbytes): 1541540
+	Maximum resident set size (kbytes): 1541608
 	Average resident set size (kbytes): 0
 	Major (requiring I/O) page faults: 0
-	Minor (reclaiming a frame) page faults: 303414
-	Voluntary context switches: 7339
-	Involuntary context switches: 107340
+	Minor (reclaiming a frame) page faults: 353512
+	Voluntary context switches: 6762
+	Involuntary context switches: 135806
 	Swaps: 0
 	File system inputs: 0
 	File system outputs: 0

@@ -1,7 +1,9 @@
 # Performance handoff
 
-Written 2026-12-03 for the incoming coordinator. `main` is at `63f143d` and both
-gates are green. Nothing is half-applied and no worktree is dirty.
+Written 2026-12-03 for the incoming coordinator; numbers refreshed after the
+split decode attention (`1fad8af`, merged as `34e1004`). `main` is at `34e1004`.
+The gate was last run green on `1fad8af` before the merge, so re-run it on the
+merged tree before trusting anything here.
 
 Read `AGENTS.md`, `rust/AGENTS.md` and `rust/MAP.md` first. This document is the
 optimisation state, not the project state.
@@ -24,7 +26,9 @@ circulation.
 
 ## Current numbers
 
-Device, granite-4.2-3B.k4, ms per token, 40 layers, f16 KV (`MANTLE_PROFILE=1`):
+Device, granite-4.2-3B.k4, ms per token, 40 layers, f16 KV (`MANTLE_PROFILE=1`).
+Measured before the split decode attention, so the attention rows are stale. The
+matvec and ffn rows still hold.
 
 | phase | ctx 634 | ctx 2480 |
 | --- | ---: | ---: |
@@ -34,23 +38,45 @@ Device, granite-4.2-3B.k4, ms per token, 40 layers, f16 KV (`MANTLE_PROFILE=1`):
 | every weight matvec | 24.0% | 6.7% |
 | ffn block | 10.32 | 10.42 |
 
-The matvec path does not degrade with context. Attention eats everything.
+The matvec path does not degrade with context. Attention ate everything; the next
+two tables are what it costs now.
 
-Decode attention in isolation (`cargo run --release --manifest-path
-cuda/Cargo.toml --example attn_contexts`), granite geometry, cache 8192:
+End-to-end decode, greedy, interleaved A/B, binaries named
+(`mantle-cuda-baseline-8720492` against `mantle-cuda-merged`):
 
-| context | us/launch | GB/s | of 192 GB/s |
+| model / KV | prompt tokens | before | after |
 | --- | ---: | ---: | ---: |
-| 128 | 142-184 | 7-9 | 4-5% |
-| 512 | 557 | 9.4 | 5% |
-| 1024 | 1376 | 7.6 | 4% |
-| 8192 | 11023 | 7.6 | 4% |
+| Qwen3-0.6B f16 | 1501 | 17.7 | 172.5 |
+| Qwen3-0.6B f16 | 3501 | 7.86 | 124.7 |
+| Qwen3-0.6B f16 | 7001 | 3.98 | 83.8 |
+| Qwen3-0.6B q8 | 1501 | 20.19 | 152.17 |
+| Qwen3-0.6B q8 | 3501 | 9.13 | 103.32 |
+| granite-4.2-3B f16 | 1501 | 10.07 | 40.71 |
 
-Flat 1.34 us per position above 1024, knee at 512-1024 (2 MB L2 against a 5-10 MB
-working set). That is latency, not bandwidth: the GQA-shared ideal is 1.5 GB/s,
-so sharing is not the first win. The kernel (`attention_inner_f16_cache_f32_kernel`,
-`softmax.cu:987`) runs one block per query head, 64 of 256 threads carry data, and
-each of ~2480 positions pays a 64-element dot through an 11-barrier tree.
+`attn heads` on Qwen3-0.6B at 1501 went from 92.2% of the decode step to 46.9%.
+Attention is still the top cost, now against a step that is 9.7x shorter.
+
+Decode attention in isolation, per launch, cache 8192, the two geometries this
+corpus reaches:
+
+| geometry | before | after | note |
+| --- | ---: | ---: | --- |
+| hd128 16/8 f16 | 10193.5 us | 287.9 us | ~60% of 192 GB/s |
+| hd64 40/8 f16 | 11081.5 us | 1206.2 us | granite geometry, 9x |
+| hd128 16/8 q8 | not measured | 407 us | one kernel body serves f16 and q8 |
+
+Below about one KV chunk the launch stays single-pass, so short context pays no
+reduce kernel.
+
+## Why decode attention used to cost 1.34 us per position
+
+Historical, kept because the numbers above only make sense against it.
+`attention_inner_f16_cache_f32_kernel` (`softmax.cu:987`) ran one block per query
+head, 64 of 256 threads carrying data, and each position paid a 64-element dot
+through an 11-barrier tree plus a global read-modify-write of the output row. Flat
+1.34 us per position above 1024, knee at 512-1024 (2 MB L2 against a 5-10 MB
+working set). The pre-split sweep at contexts 128 / 512 / 1024 was 142-184 / 557 /
+1376 us at 4-5% of the card; those rows were not re-measured after the rewrite.
 
 CPU, Inkling-2-Mini, native NVFP4/MXFP8 experts decoded in place:
 
@@ -69,15 +95,18 @@ Qwen3.5 (CPU only, see barriers): 0.8B 18.42 gen / 18.95 prompt tok/s, 2B.k4
 
 ## Barriers, ordered
 
-1. **Decode attention on the device.** 75-92% of a token and 4% of the card. A
-   warp-per-head rewrite is 25-45% faster at short context but failed
-   `attention_inner_f16_matches_go_bits` by 1-2 ULP at head_dim 128
-   (1874/2048 elements on `hd128_h16_kv4_p31_s16_c16_ring`), so it was reverted.
-   Order: differential harness (warp against the wide kernel on random inputs at
-   head_dim 64/128/256, ring and non-ring) so bit-exactness is a fast local loop;
-   fix the head_dim 128 fold; shared-memory staging with double buffering;
-   GQA sharing last. Keep the wide kernel selectable for any head_dim the fold
-   gets wrong.
+1. **Decode attention is still 46.9% of a token** at 1501 on Qwen3-0.6B, against
+   92.2% before the split (`1fad8af`). The kernel is now one warp per (head, KV
+   chunk) with the scan split into chunks merged by a reduce kernel, GQA groups
+   reading each K/V row from L1. Two knobs in it are load-bearing and commented
+   as such: `__launch_bounds__` pinning 12 blocks/SM (without it, 56 registers
+   cost a third of the warps and 1.4x time at hd128), and a 2-way unroll of the
+   position loop so two loads stay outstanding. The remaining gap is geometry,
+   not the scan: **hd64 gains 9x where hd128 gains 35x**, because the 32-lane
+   reduction is amortised over two dims per lane at head_dim 64 instead of four.
+   Sub-warp splits close that and are not in this change. Do it against the
+   differential harness in `rust/cuda/tests/decode_split.rs`, which already
+   checks split against unsplit at the kernel level.
 2. **CPU native expert matvec.** 196.7 ms of a 430 ms token at ~18% of FMA peak.
    The lever is int8 with AVX-VNNI (4 MACs per instruction against 1 f32 FMA).
    It requires quantising activations per 16-value block, so results change
@@ -147,9 +176,13 @@ Each of these cost real time. They are facts about this tree, not opinions.
 - `dupcheck` is a 12-line, 40-token, tests-excluded scan compared as text. "No
   duplicates" from it is not a claim about duplication, and it cannot see the
   cross-language copies in `.cu` files. It runs a self-test in the gate.
-- Attention rewrites are held to bit equality against Go fixtures. Any change to
-  summation order fails, including one that reproduces the tree wrongly at
-  head_dim 128.
+- Attention rewrites used to be held to bit equality against the Go fixtures, and
+  that is why an earlier warp-per-head attempt was reverted. Decode attention no
+  longer is: splitting the KV scan over blocks reorders the softmax recurrence,
+  so `rust/cuda/tests/parity.rs` compares it within `CPU_REFERENCE_ATOL` (1e-6)
+  and `CPU_REFERENCE_RTOL` (1e-5), counting a NaN as a match only when both sides
+  are NaN and still failing finite against NaN. Measured delta is 8.9e-8. Widening
+  that bar is a decision, not a detail.
 - Int index arithmetic in `kernels/*.cu` is guarded per argument, never per
   product: `dim()` (`src/lib.rs:804`) rejects an argument too big for an int, but
   `rows * cols`, `nRows * qDim` and `cache_pos * kv_stride` can still wrap while
@@ -174,11 +207,22 @@ Each of these cost real time. They are facts about this tree, not opinions.
 2. Whether `libc` may be added for `madvise` on the cold prefill path.
 3. Whether DeltaNet gets a device block, and if so what it costs.
 4. Whether the batched quantised prefill regression is worth chasing or accepting.
+5. Whether the Qwen3 + Q8 KV greedy flip at 7K is accepted. Its last token moved B
+   to C under the split kernel. The pre-change binary already disagreed with
+   itself on that prompt (C on f16 KV, B on Q8 KV), and the kernel's own
+   split-versus-unsplit delta is 5.5e-6, so the tail is not stable to cache
+   numerics at that position. Parity for this path is now tolerance-based, so
+   nothing else catches a move like it.
 
 ## Where the last stage left off
 
 Stage 1 report emailed 2026-12-03. Landed since: `MANTLE_PROFILE` printing for
 both the looped decoder and the device, `just install` / `just install-cuda`,
 device phase timing and the attention sweep (`b755c21`), the device prefill
-notice (`63f143d`). The two `install` targets live in the `justfile`; there is
-deliberately no `Taskfile.yml`, because two runners is how a gate gets half-run.
+notice (`63f143d`), the int64 index widening (`ac77fbf`), and the split decode
+attention (`1fad8af`, merged `34e1004`). The two `install` targets live in the
+`justfile`; there is deliberately no `Taskfile.yml`, because two runners is how a
+gate gets half-run.
+
+Not run for `1fad8af`: `just test-full`. The three-model greedy identity check
+covered the same ground for this path, and no CPU kernel changed.

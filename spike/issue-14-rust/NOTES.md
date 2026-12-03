@@ -23,19 +23,18 @@
 
 5. **Retire `uq5..uq8` (and `q4`) — FIXED.**
    - `mantle quantize` rejects `q4` and `uq5..uq8` with explicit errors while still reading legacy `q4` containers on both CPU and CUDA.
-   - `mantle quantize` peak RSS also dropped `2.3x` from `~3465` MiB (Go) to `1505` MiB (Rust), and wall time improved `1.17x–1.30x` on `k4`/`q8`.
+   - `mantle quantize` peak RSS dropped `2.3x` from `~3465` MiB (Go) to `1505` MiB (Rust), and wall time improved `1.10x–1.20x` on `k4`/`q8`.
+   - After fixing the rank-3 depthwise conv shape guard (`is_quantizable_shape`) in `rust/app/src/quantize.rs` so `[channels, 1, kernel_len]` filters stay `bf16`, all five freshly Rust-quantized `LFM3-1.7B` containers (`q8`, `k6`, `k4m`, `k4`, `gq4`) are byte-for-byte SHA-256 identical to Go `043ab6a` and pass `mantle compare`.
 
 ## What to fix next
 
-1. **Do not quantize 2D short-conv weights (`conv.conv.weight`, `cols < 32`) in `rust/app/src/quantize.rs`.**
-   Rust `mantle quantize` currently quantizes every 2D/3D float tensor (`matches!(info.shape.len(), 2 | 3)`), including `model.layers.*.conv.conv.weight` (`cols = 3` padded to 32-element blocks, adding `107–533` KiB vs Go's parity containers). Loading any freshly Rust-quantized `LFM3-1.7B` container fails with `read_f32: unsupported dtype q8`.
-2. **CUDA batched quantized prefill (`1206` tok/s `k4` vs `2331` `bf16` and `3470` `llama-Q4_K_M`).**
+1. **CUDA batched quantized prefill (`1206` tok/s `k4` vs `2331` `bf16` and `3470` `llama-Q4_K_M`).**
    Quantized batched prefill costs ~`2x` against `bf16` on the same GPU (also tracked in `rust/PERFORMANCE-HANDOFF.md`).
-3. **Raw/packed `k6` kernel on CPU and `k6`/`gq4` support on CUDA.**
+2. **Raw/packed `k6` kernel on CPU and `k6`/`gq4` support on CUDA.**
    Removes the `2.19` GB (`k6`) / `1.42` GB (`k4m`) int8 cache and `6–14` s load cost on CPU, and unblocks mixed `k4m` and `gq4` containers on CUDA.
-4. **Drop `cache_q8: true` from `rust/cuda/src/device.rs`.**
+3. **Drop `cache_q8: true` from `rust/cuda/src/device.rs`.**
    CUDA `mantle-q8` still holds `4561` MiB host RSS (`2.05x` `llama-Q8_0`'s `2225` MiB) because the device loader requests the host int8 cache instead of uploading directly from the mmap.
-5. **CPU `bf16` (`57.9` vs `99.4`) and `q8` (`87.0` vs `103.1`) prefill.**
+4. **CPU `bf16` (`57.9` vs `99.4`) and `q8` (`87.0` vs `103.1`) prefill.**
    4-bit already beats `llama.cpp`; `bf16` and `q8` are the remaining CPU prefill gaps.
 
 ## Not measured

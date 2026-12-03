@@ -1,37 +1,47 @@
 [
   {
     "label": "q8",
-    "rust_bytes": 1855702952,
+    "rust_bytes": 1855170160,
     "parity_bytes": 1855170160,
-    "same_bytes": false,
-    "same_sha256": false
+    "same_bytes": true,
+    "same_sha256": true,
+    "rust_sha256": "1c64558bc19a",
+    "parity_sha256": "1c64558bc19a"
   },
   {
     "label": "k6",
-    "rust_bytes": 1382903464,
+    "rust_bytes": 1382557040,
     "parity_bytes": 1382557040,
-    "same_bytes": false,
-    "same_sha256": false
-  },
-  {
-    "label": "k4",
-    "rust_bytes": 950587048,
-    "parity_bytes": 950453616,
-    "same_bytes": false,
-    "same_sha256": false
+    "same_bytes": true,
+    "same_sha256": true,
+    "rust_sha256": "5ea58381b761",
+    "parity_sha256": "5ea58381b761"
   },
   {
     "label": "k4m",
-    "rust_bytes": 1064619688,
+    "rust_bytes": 1064486256,
     "parity_bytes": 1064486256,
-    "same_bytes": false,
-    "same_sha256": false
+    "same_bytes": true,
+    "same_sha256": true,
+    "rust_sha256": "095fa007f423",
+    "parity_sha256": "095fa007f423"
+  },
+  {
+    "label": "k4",
+    "rust_bytes": 950453616,
+    "parity_bytes": 950453616,
+    "same_bytes": true,
+    "same_sha256": true,
+    "rust_sha256": "86dfc4fe64a8",
+    "parity_sha256": "86dfc4fe64a8"
   },
   {
     "label": "gq4",
-    "rust_bytes": 910050728,
+    "rust_bytes": 909943920,
     "parity_bytes": 909943920,
-    "same_bytes": false,
-    "same_sha256": false
+    "same_bytes": true,
+    "same_sha256": true,
+    "rust_sha256": "51d3b41d30d7",
+    "parity_sha256": "51d3b41d30d7"
   }
 ]

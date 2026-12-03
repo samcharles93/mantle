@@ -1,7 +1,7 @@
 # Quantised performance, size, and quality — LFM3-1.7B
 
 Hardware: 12th Gen Intel(R) Core(TM) i5-12500H (16 threads), 62.5 GiB RAM, NVIDIA GeForce RTX 3050 Laptop GPU (4096 MiB total, 3769 MiB free).
-Mantle (Rust): `main@ac77fbf` (dirty), CPU binary `rust/target/release/mantle`, CUDA binary `rust/target/release/mantle-cuda`.
+Mantle (Rust): `main@57fdccf` (dirty), CPU binary `rust/target/release/mantle`, CUDA binary `rust/target/release/mantle-cuda`.
 Model: `LFM3-1.7B` (1,728,801,536 parameters). llama.cpp: commit `f7591a6a0` (CPU-only build `/work/tmp/llama-cpu/bin/llama-bench` with `-ngl 0`, CUDA build `/work/ai/llama.cpp/build/bin/llama-bench` with `-ngl 999`).
 All Mantle figures come from `mantle benchmark`; llama.cpp figures from `llama-bench`. Peak RSS from `/usr/bin/time -v`, peak VRAM from 100 ms `nvidia-smi` sampling.
 
@@ -11,8 +11,8 @@ Load averages recorded per section:
 - `pairs`: start `2.64 7.13 5.09 3/3917 2567353` -> end `14.65 12.45 9.01 1/4020 2583930`
 - `cuda`: start `2.49 8.52 7.98 2/4009 2586242` -> end `2.03 5.20 6.75 3/3962 2594875`
 - `cache`: start `2.03 5.20 6.75 3/3962 2594875` -> end `7.21 6.01 6.92 1/3956 2596628`
-- `quantize`: start `2.40 7.09 7.51 1/3996 2602436` -> end `12.54 9.55 8.38 1/3969 2605164`
-- `quality`: start `12.54 9.55 8.38 1/3969 2605164` -> end `-`
+- `quantize`: start `2.43 1.24 1.06 2/3995 2648545` -> end `15.29 8.02 3.74 2/3990 2650731`
+- `quality`: start `15.29 8.02 3.74 2/3990 2650731` -> end `11.83 10.06 5.91 1/3990 2657302`
 
 ## CPU
 
@@ -171,25 +171,23 @@ Calibration note: mantle `q8` reads `1.76x` llama `Q8_0`'s mean KL and `+1.91` p
 
 ### Freshly Rust-quantized containers (`mantle quantize` at current tree)
 
-Evaluation failed to load freshly quantized container: `mantle: model.layers.0.conv.conv.weight: read_f32: unsupported dtype q8`
-
-| method | rust bytes | Go parity bytes | delta bytes | same bytes |
-| --- | ---: | ---: | ---: | --- |
-| q8 | 1855702952 | 1855170160 | +532792 | False |
-| k6 | 1382903464 | 1382557040 | +346424 | False |
-| k4 | 950587048 | 950453616 | +133432 | False |
-| k4m | 1064619688 | 1064486256 | +133432 | False |
-| gq4 | 910050728 | 909943920 | +106808 | False |
+| method | bytes | same bytes as Go parity | same sha256 | mean KL | top-1 | model PPL |
+| --- | ---: | --- | --- | ---: | ---: | ---: |
+| q8 | 1855170160 | True | True | 0.00251 | 95.89% | 14.8303 |
+| k6 | 1382557040 | True | True | 0.01898 | 92.76% | 15.0972 |
+| k4m | 1064486256 | True | True | 0.09818 | 83.37% | 15.7937 |
+| k4 | 950453616 | True | True | 0.17077 | 76.32% | 17.6195 |
+| gq4 | 909943920 | True | True | 0.23349 | 73.58% | 18.1398 |
 
 ## Quantize timing
 
 | method | wall s | CPU s | CPU % | peak RSS MiB | output MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| q8 | 17.69 | 200.29 | 1132% | 1505 | 1770 |
-| k6 | 38.12 | 503.34 | 1320% | 1505 | 1319 |
-| k4 | 36.66 | 465.73 | 1270% | 1505 | 907 |
-| k4m | 37.39 | 488.11 | 1305% | 1505 | 1015 |
-| gq4 | 33.09 | 444.09 | 1341% | 1505 | 868 |
+| q8 | 19.08 | 220.66 | 1156% | 1505 | 1769 |
+| k6 | 41.81 | 558.09 | 1334% | 1505 | 1319 |
+| k4 | 39.10 | 523.88 | 1339% | 1505 | 906 |
+| k4m | 41.24 | 549.58 | 1332% | 1505 | 1015 |
+| gq4 | 47.98 | 503.89 | 1050% | 1505 | 868 |
 
 ## Retired formats (`q4`, `uq5..uq8`)
 
@@ -207,7 +205,7 @@ mantle: quantize: method "uq7" is deprecated: a uq7 codebook costs more than it 
 mantle: quantize: method "uq8" is deprecated: a uq8 codebook costs more than it saves; use k6, q8 or gq8
 ```
 
-## Comparison against baseline (`go-issue-14` -> `main@ac77fbf`)
+## Comparison against baseline (`go-issue-14` -> `main@57fdccf`)
 
 ### CPU delta
 
@@ -231,11 +229,11 @@ mantle: quantize: method "uq8" is deprecated: a uq8 codebook costs more than it 
 
 | method | base wall s | cur wall s | speedup | base RSS MiB | cur RSS MiB |
 | --- | ---: | ---: | --- | ---: | ---: |
-| q8 | 22.95 | 17.69 | 1.30x faster | 3465 | 1505 |
-| k6 | 41.53 | 38.12 | 1.09x faster | 3460 | 1505 |
-| k4 | 42.96 | 36.66 | 1.17x faster | 3465 | 1505 |
-| k4m | 35.94 | 37.39 | 0.96x faster | 3456 | 1505 |
-| gq4 | 33.72 | 33.09 | 1.02x faster | 3488 | 1505 |
+| q8 | 22.95 | 19.08 | 1.20x faster | 3465 | 1505 |
+| k6 | 41.53 | 41.81 | 0.99x faster | 3460 | 1505 |
+| k4 | 42.96 | 39.10 | 1.10x faster | 3465 | 1505 |
+| k4m | 35.94 | 41.24 | 0.87x faster | 3456 | 1505 |
+| gq4 | 33.72 | 47.98 | 0.70x faster | 3488 | 1505 |
 
 ## Automated findings
 
@@ -269,19 +267,18 @@ mantle: quantize: method "uq8" is deprecated: a uq8 codebook costs more than it 
 
 5. **Retire `uq5..uq8` (and `q4`) — FIXED.**
    - `mantle quantize` rejects `q4` and `uq5..uq8` with explicit errors while still reading legacy `q4` containers on both CPU and CUDA.
-   - `mantle quantize` peak RSS also dropped `2.3x` from `~3465` MiB (Go) to `1505` MiB (Rust), and wall time improved `1.17x–1.30x` on `k4`/`q8`.
+   - `mantle quantize` peak RSS dropped `2.3x` from `~3465` MiB (Go) to `1505` MiB (Rust), and wall time improved `1.10x–1.20x` on `k4`/`q8`.
+   - After fixing the rank-3 depthwise conv shape guard (`is_quantizable_shape`) in `rust/app/src/quantize.rs` so `[channels, 1, kernel_len]` filters stay `bf16`, all five freshly Rust-quantized `LFM3-1.7B` containers (`q8`, `k6`, `k4m`, `k4`, `gq4`) are byte-for-byte SHA-256 identical to Go `043ab6a` and pass `mantle compare`.
 
 ## What to fix next
 
-1. **Do not quantize 2D short-conv weights (`conv.conv.weight`, `cols < 32`) in `rust/app/src/quantize.rs`.**
-   Rust `mantle quantize` currently quantizes every 2D/3D float tensor (`matches!(info.shape.len(), 2 | 3)`), including `model.layers.*.conv.conv.weight` (`cols = 3` padded to 32-element blocks, adding `107–533` KiB vs Go's parity containers). Loading any freshly Rust-quantized `LFM3-1.7B` container fails with `read_f32: unsupported dtype q8`.
-2. **CUDA batched quantized prefill (`1206` tok/s `k4` vs `2331` `bf16` and `3470` `llama-Q4_K_M`).**
+1. **CUDA batched quantized prefill (`1206` tok/s `k4` vs `2331` `bf16` and `3470` `llama-Q4_K_M`).**
    Quantized batched prefill costs ~`2x` against `bf16` on the same GPU (also tracked in `rust/PERFORMANCE-HANDOFF.md`).
-3. **Raw/packed `k6` kernel on CPU and `k6`/`gq4` support on CUDA.**
+2. **Raw/packed `k6` kernel on CPU and `k6`/`gq4` support on CUDA.**
    Removes the `2.19` GB (`k6`) / `1.42` GB (`k4m`) int8 cache and `6–14` s load cost on CPU, and unblocks mixed `k4m` and `gq4` containers on CUDA.
-4. **Drop `cache_q8: true` from `rust/cuda/src/device.rs`.**
+3. **Drop `cache_q8: true` from `rust/cuda/src/device.rs`.**
    CUDA `mantle-q8` still holds `4561` MiB host RSS (`2.05x` `llama-Q8_0`'s `2225` MiB) because the device loader requests the host int8 cache instead of uploading directly from the mmap.
-5. **CPU `bf16` (`57.9` vs `99.4`) and `q8` (`87.0` vs `103.1`) prefill.**
+4. **CPU `bf16` (`57.9` vs `99.4`) and `q8` (`87.0` vs `103.1`) prefill.**
    4-bit already beats `llama.cpp`; `bf16` and `q8` are the remaining CPU prefill gaps.
 
 ## Not measured
