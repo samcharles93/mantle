@@ -29,3 +29,4 @@ traces/
 # Python bytecode from the oracle fixture generators.
 __pycache__/
 *.pyc
+.crew/
