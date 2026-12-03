@@ -4,6 +4,10 @@ set working-directory := "rust"
 
 mcf_dir := env("MCF_DIR", "/work/models/mcf")
 bin := "target/release/mantle"
+# The CUDA build lands on its own path: `build` writes `bin` without the feature,
+# so a shared `target/` would otherwise swap a measuring binary for a CPU one
+# between runs.
+bin_cuda := "target/release/mantle-cuda"
 
 default: build
 
@@ -22,9 +26,12 @@ install-cuda:
     install -Dm755 target/release/mantle "$HOME/.local/bin/mantle"
     @echo "installed $HOME/.local/bin/mantle (cuda)"
 
-# Build the mantle binary with the CUDA backend (needs nvcc)
+# Build the mantle binary with the CUDA backend (needs nvcc). Also leaves a copy
+# on `bin_cuda`, which no cuda-less recipe writes, so a measurement cannot be
+# silently served by a CPU binary.
 build-cuda:
     cargo build --release -p mantle-app --features cuda
+    cp target/release/mantle {{ bin_cuda }}
 
 # Default test tier (one small model)
 test *args:
@@ -115,6 +122,12 @@ wt-check *args:
         cargo clippy --release --all-targets --no-deps --manifest-path "$dir/Cargo.toml" -- -D warnings
         cargo test --manifest-path "$dir/Cargo.toml"
     done
+
+# Run a test prompt on the GPU (suffix selects a variant, e.g. `.k4`)
+run-cuda model suffix="": build-cuda
+    {{ bin_cuda }} run -m "{{ mcf_dir }}/{{ model }}{{ suffix }}.mcf" --steps 128 --show-tokens \
+        --backend cuda --system "You are a helpful assistant." \
+        --prompt "In 100 words, tell me about you."
 
 # Run a test prompt (suffix selects a variant, e.g. `.k4`)
 run model suffix="": build
