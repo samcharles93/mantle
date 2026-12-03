@@ -58,6 +58,7 @@ use std::rc::Rc;
 use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::{self, LoadError, LoadOptions};
 use mantle_engine::model::Mat;
+use mantle_engine::profile::Phase;
 use mantle_engine::runtime::{ConvKernel, Instance, Layer, LoadedVec, Weight};
 use mantle_kernels::gemm::quant::{QuantMat, dequantize_row};
 use mcf::DType as ModelDType;
@@ -1021,7 +1022,11 @@ impl DeviceModel {
             .as_ref()
             .map_or_else(Vec::new, |pl| vec![0.0; pl.total_size()]);
         Ok(Self {
-            graphs: GraphCache::new(options.graph_replay && graphs_enabled),
+            // A profile run replays no graphs: a captured FFN is one launch, so
+            // its inner phases would be invisible in the table.
+            graphs: GraphCache::new(
+                options.graph_replay && graphs_enabled && !mantle_engine::profile::enabled(),
+            ),
             blas,
             cuda,
             layers,
@@ -1338,7 +1343,10 @@ impl DeviceModel {
             taps.push(row);
         }
 
+        let _token = PhaseScope::new(cuda, Phase::Token);
+
         for (index, layer) in layers.iter_mut().enumerate() {
+            let _p = PhaseScope::new(cuda, Phase::AttnNorm);
             rmsnorm(
                 cuda,
                 &mut scratch.norm,
@@ -1346,7 +1354,9 @@ impl DeviceModel {
                 &layer.attn_norm,
                 *rms_epsilon,
             )?;
+            drop(_p);
 
+            let _p = PhaseScope::new(cuda, Phase::Attention);
             if let Some(conv) = &mut layer.short_conv {
                 run_shortconv(cuda, blas, scratch, conv, *int8_decode)?;
             } else {
@@ -1370,7 +1380,11 @@ impl DeviceModel {
                     *int8_decode,
                 )?;
             }
+            // The short-conv block has no phase of its own: it stands in for the
+            // attention block and is timed as one.
+            drop(_p);
 
+            let _p = PhaseScope::new(cuda, Phase::PostAttnResidual);
             // Sandwich post-attention norm, then the residual.
             if let Some(post) = &layer.post_attn_norm {
                 rmsnorm(cuda, &mut scratch.norm2, &scratch.proj, post, *rms_epsilon)?;
@@ -1381,7 +1395,9 @@ impl DeviceModel {
             if layer.gemma4_round {
                 round_bf16_n(cuda, &mut scratch.x, dims.hidden)?;
             }
+            drop(_p);
 
+            let _p = PhaseScope::new(cuda, Phase::FfnNorm);
             rmsnorm(
                 cuda,
                 &mut scratch.norm,
@@ -1392,8 +1408,10 @@ impl DeviceModel {
             if layer.gemma4_round {
                 round_bf16_n(cuda, &mut scratch.norm, dims.hidden)?;
             }
+            drop(_p);
 
             if layer.gemma4_round {
+                let _p = PhaseScope::new(cuda, Phase::Ffn);
                 run_gemma4_ffn_block(
                     cuda,
                     blas,
@@ -1406,7 +1424,9 @@ impl DeviceModel {
                     *int8_decode,
                     Some(&mut *graphs),
                 )?;
+                drop(_p);
             } else {
+                let _p = PhaseScope::new(cuda, Phase::Ffn);
                 run_ffn(
                     cuda,
                     blas,
@@ -1416,13 +1436,16 @@ impl DeviceModel {
                     *int8_decode,
                     Some(&mut *graphs),
                 )?;
+                drop(_p);
 
+                let _p = PhaseScope::new(cuda, Phase::PostFfnResidual);
                 if let Some(post) = &layer.post_ffn_norm {
                     rmsnorm(cuda, &mut scratch.norm, &scratch.proj, post, *rms_epsilon)?;
                     residual(cuda, &mut scratch.x, &mut scratch.norm, *residual_scale)?;
                 } else {
                     residual(cuda, &mut scratch.x, &mut scratch.proj, *residual_scale)?;
                 }
+                drop(_p);
             }
 
             if let Some(taps) = taps.as_deref_mut() {
@@ -1432,6 +1455,7 @@ impl DeviceModel {
             }
         }
 
+        let _p = PhaseScope::new(cuda, Phase::OutputNorm);
         rmsnorm(
             cuda,
             &mut scratch.norm,
@@ -1439,6 +1463,9 @@ impl DeviceModel {
             output_norm,
             *rms_epsilon,
         )?;
+        drop(_p);
+
+        let _p = PhaseScope::new(cuda, Phase::LmHead);
         matvec_selected(
             cuda,
             blas,
@@ -1457,6 +1484,7 @@ impl DeviceModel {
         if *final_logit_softcap > 0.0 {
             logit_softcap(cuda, &mut scratch.logits, *final_logit_softcap)?;
         }
+        drop(_p);
 
         *model_pos += 1;
         Ok(())
@@ -1553,6 +1581,7 @@ fn matvec_selected(
     x_quant: &mut DeviceBuffer,
     x_scale: &mut DeviceBuffer,
 ) -> Result<(), DeviceError> {
+    mantle_engine::profile::mark(Phase::Matvec);
     if mode == Int8Decode::Fast
         && let Some((q, scales, blocks_per_row)) = weight.cached_int8()
     {
@@ -1599,6 +1628,7 @@ fn run_ffn(
     let up = &layer.ffn_up;
     let gate = &layer.ffn_gate;
     let width = layer.ffn_width;
+    let _p = PhaseScope::new(cuda, Phase::GateUp);
     let fused = up
         .cached_int8()
         .zip(gate.cached_int8())
@@ -1628,6 +1658,7 @@ fn run_ffn(
                 up.cols,
                 bpr,
             )?;
+            mantle_engine::profile::mark(Phase::MatvecGroup);
             quant_decode_dp4a_multi(
                 cuda,
                 &mut segments,
@@ -1668,6 +1699,9 @@ fn run_ffn(
         round_bf16_n(cuda, &mut scratch.ffn_up, width)?;
         round_bf16_n(cuda, &mut scratch.ffn_gate, width)?;
     }
+    drop(_p);
+
+    let _p = PhaseScope::new(cuda, Phase::FfnAct);
     apply_activation_mul(
         cuda,
         layer.ffn_activation,
@@ -1679,6 +1713,9 @@ fn run_ffn(
     if layer.gemma4_round {
         round_bf16_n(cuda, &mut scratch.ffn_act, width)?;
     }
+    drop(_p);
+
+    let _p = PhaseScope::new(cuda, Phase::Down);
     matvec_selected(
         cuda,
         blas,
@@ -1693,6 +1730,7 @@ fn run_ffn(
     if layer.gemma4_round {
         round_bf16_n(cuda, &mut scratch.proj, hidden)?;
     }
+    drop(_p);
     Ok(())
 }
 
@@ -1859,6 +1897,43 @@ fn shortconv_is_exact(conv: &mantle_engine::runtime::ShortConvLayer) -> bool {
     !(quantized(&conv.in_proj) && quantized(&conv.out_proj))
 }
 
+/// Times one phase group in device time, into the engine's shared counters.
+///
+/// Every device call is asynchronous, so a scope that wrapped only the launches
+/// would measure the enqueue rather than the kernels. This syncs at both ends
+/// instead: a `MANTLE_PROFILE=1` run reports kernel time, and a production run
+/// pays one branch and no sync at all.
+///
+/// The table is the one `mantle_engine::profile::dump` prints, so device and CPU
+/// phases read the same way.
+struct PhaseScope<'a> {
+    cuda: &'a Cuda,
+    guard: Option<mantle_engine::profile::Guard>,
+}
+
+impl<'a> PhaseScope<'a> {
+    fn new(cuda: &'a Cuda, phase: Phase) -> Self {
+        let guard = if mantle_engine::profile::enabled() {
+            // A sync failure surfaces on the next device call, which cannot
+            // swallow it; a diagnostic scope must not invent an error path.
+            let _ = cuda.synchronize();
+            mantle_engine::profile::scope(phase)
+        } else {
+            None
+        };
+        Self { cuda, guard }
+    }
+}
+
+impl Drop for PhaseScope<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let _ = self.cuda.synchronize();
+            drop(guard);
+        }
+    }
+}
+
 /// The attention half of one layer, in the Go device fast path's order:
 /// Q|gate|K|V projections, biases, per-head Q/K/V norms, RoPE, KV store,
 /// attention, output gate, output projection.
@@ -1883,6 +1958,7 @@ fn run_attention(
     let kv_stride = attention.kv_stride;
     let kv_heads = attention.kv_heads;
     let owns_kv = attention.owns_kv;
+    let _p = PhaseScope::new(cuda, Phase::QkvProj);
 
     // Go fuses Wq|gate|Wk|Wv when every projection is cached int8 with a
     // common width. The fused kernel is bit-identical to four launches.
@@ -2055,7 +2131,9 @@ fn run_attention(
             add_vectors_n(cuda, &mut scratch.v, bias, kv_stride)?;
         }
     }
+    drop(_p);
 
+    let _p = PhaseScope::new(cuda, Phase::QkNormRope);
     // Per-head Q/K/V norms. The batched kernels keep their output in a
     // separate buffer; a layer without a norm copies its projection through
     // unchanged so the following ops have one source.
@@ -2156,6 +2234,11 @@ fn run_attention(
         }
     }
 
+    // The KV store and the head pass are timed as one phase: the store writes
+    // two rows, and splitting it would cost two more syncs per layer than the
+    // number it reports is worth.
+    drop(_p);
+    let _p = PhaseScope::new(cuda, Phase::AttnHeads);
     let cache_pos = pos % cache.cache_len;
     let start = if attention.window > 0 {
         pos.saturating_sub(attention.window - 1)
@@ -2255,7 +2338,9 @@ fn run_attention(
             attention.gate_per_head,
         )?;
     }
+    drop(_p);
 
+    let _p = PhaseScope::new(cuda, Phase::OProj);
     matvec_selected(
         cuda,
         blas,

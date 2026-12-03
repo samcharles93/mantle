@@ -254,7 +254,7 @@ impl DeviceModel {
         let gemm = Gemm {
             cuda,
             blas,
-            mma: quant_batch_mma_supported(cuda),
+            mma: quant_batch_mma_supported(cuda) && mma_env_enabled(),
         };
 
         // Embeddings: gathered and scaled on the host, one upload.
@@ -488,6 +488,12 @@ impl Batch {
 // ---------------------------------------------------------------------------
 // Projections
 // ---------------------------------------------------------------------------
+
+/// `MANTLE_CUDA_MMA=0` takes the exact per-row quantised batch instead of the
+/// tensor-core hi/lo split, so the two can be measured against each other.
+fn mma_env_enabled() -> bool {
+    !matches!(std::env::var("MANTLE_CUDA_MMA").as_deref(), Ok("0"))
+}
 
 /// The pieces a batched projection needs besides its buffers.
 struct Gemm<'a> {
