@@ -43,6 +43,8 @@ const INVALID_CODE: i32 = -2;
 pub enum DType {
     /// 32-bit float.
     F32,
+    /// 64-bit float.
+    F64,
     /// IEEE binary16, stored as raw `u16` bits on the host.
     F16,
     /// Brain float16, stored as raw `u16` bits on the host.
@@ -60,6 +62,7 @@ impl DType {
     pub const fn size(self) -> usize {
         match self {
             Self::F32 | Self::I32 => 4,
+            Self::F64 => 8,
             Self::F16 | Self::BF16 => 2,
             Self::I8 | Self::U8 => 1,
         }
@@ -236,6 +239,11 @@ impl Cuda {
         self.alloc_typed(DType::F32, len)
     }
 
+    /// Allocates `len` `f64` elements.
+    pub fn alloc_f64(&self, len: usize) -> Result<DeviceBuffer, CudaError> {
+        self.alloc_typed(DType::F64, len)
+    }
+
     /// Allocates `len` `f16` elements (raw bits on the host side).
     pub fn alloc_f16(&self, len: usize) -> Result<DeviceBuffer, CudaError> {
         self.alloc_typed(DType::F16, len)
@@ -265,6 +273,13 @@ impl Cuda {
     pub fn alloc_from(&self, data: &[f32]) -> Result<DeviceBuffer, CudaError> {
         let buffer = self.alloc(data.len())?;
         buffer.upload(self, data)?;
+        Ok(buffer)
+    }
+
+    /// Allocates a device buffer and copies `data` into it, synchronously.
+    pub fn alloc_from_f64(&self, data: &[f64]) -> Result<DeviceBuffer, CudaError> {
+        let buffer = self.alloc_f64(data.len())?;
+        buffer.upload_f64(self, data)?;
         Ok(buffer)
     }
 
@@ -408,6 +423,13 @@ impl DeviceBuffer {
     /// [`DeviceBuffer::len`].
     pub fn upload(&self, cuda: &Cuda, data: &[f32]) -> Result<(), CudaError> {
         let pointer = self.typed_ptr(DType::F32, "cudaMemcpyAsync (H2D)")?;
+        self.check_host_len(data.len(), "cudaMemcpyAsync (H2D)")?;
+        self.copy_to_device(cuda, pointer, data.as_ptr().cast())
+    }
+
+    /// Copies `data` into an `f64` buffer and waits.
+    pub fn upload_f64(&self, cuda: &Cuda, data: &[f64]) -> Result<(), CudaError> {
+        let pointer = self.typed_ptr(DType::F64, "cudaMemcpyAsync (H2D)")?;
         self.check_host_len(data.len(), "cudaMemcpyAsync (H2D)")?;
         self.copy_to_device(cuda, pointer, data.as_ptr().cast())
     }
@@ -745,6 +767,10 @@ impl DeviceBuffer {
 
     pub(crate) fn f32_const(&self, operation: &'static str) -> Result<*const f32, CudaError> {
         Ok(self.typed_ptr(DType::F32, operation)?.cast_const().cast())
+    }
+
+    pub(crate) fn f64_const(&self, operation: &'static str) -> Result<*const f64, CudaError> {
+        Ok(self.typed_ptr(DType::F64, operation)?.cast_const().cast())
     }
 
     pub(crate) fn u16_ptr(&self, operation: &'static str) -> Result<*mut u16, CudaError> {

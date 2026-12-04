@@ -573,7 +573,7 @@ unsafe extern "C" {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaApplyRoPEInplaceF32(
         x: *mut f32,
-        inv_freq: *const f32,
+        inv_freq: *const f64,
         pos: i32,
         attn_scale: f32,
         head_dim: i32,
@@ -585,7 +585,7 @@ unsafe extern "C" {
     pub(crate) fn mantleCudaApplyRoPEPairF32(
         x_q: *mut f32,
         x_k: *mut f32,
-        inv_freq: *const f32,
+        inv_freq: *const f64,
         pos: i32,
         attn_scale: f32,
         head_dim: i32,
@@ -638,7 +638,7 @@ unsafe extern "C" {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaApplyRoPERowsF32(
         x: *mut f32,
-        inv_freq: *const f32,
+        inv_freq: *const f64,
         start_pos: i32,
         attn_scale: f32,
         head_dim: i32,

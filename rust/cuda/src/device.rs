@@ -3792,13 +3792,15 @@ fn upload_layer(
     };
 
     let (inv_freq, rope_scale) = layer.rope(instance);
+    // The table stays `f64` on the device: RoPE multiplies the position by the
+    // inverse frequency, and an `f32` table loses the angle's precision long
+    // before the trig does.
     let rope = if inv_freq.is_empty() {
         // A 1-element placeholder keeps the buffer non-empty; `apply_rope`
         // stays false when the table is empty.
-        Rc::new(cuda.alloc_from(&[0.0f32])?)
+        Rc::new(cuda.alloc_from_f64(&[0.0])?)
     } else {
-        let host: Vec<f32> = inv_freq.iter().map(|value| *value as f32).collect();
-        Rc::new(cuda.alloc_from(&host)?)
+        Rc::new(cuda.alloc_from_f64(inv_freq)?)
     };
     let apply_rope = !layer.no_rope
         && !inv_freq.is_empty()

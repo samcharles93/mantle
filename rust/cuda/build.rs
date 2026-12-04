@@ -44,6 +44,7 @@ fn main() {
         println!("cargo:rerun-if-changed=kernels/{kernel}.cu");
     }
     println!("cargo:rerun-if-changed=kernels/softmax.h");
+    println!("cargo:rerun-if-changed=kernels/rope.h");
     println!("cargo:rerun-if-env-changed=MANTLE_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=MANTLE_CUDA_HOST_COMPILER");
     println!("cargo:rerun-if-env-changed=NVCC");

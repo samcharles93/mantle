@@ -85,6 +85,11 @@ fn check_rope_dims(
 }
 
 /// Applies RoPE in place to one `[n_heads, head_dim]` tensor.
+///
+/// `inv_freq` is an `f64` table, the same one the CPU path uses. The kernel
+/// keeps the position-times-frequency angle and its range reduction in `f64`,
+/// so the rotation matches the CPU at any position. Passing an `f32` table is
+/// refused rather than silently narrowed.
 pub fn apply_rope_inplace(
     cuda: &Cuda,
     x: &mut DeviceBuffer,
@@ -103,7 +108,7 @@ pub fn apply_rope_inplace(
     require(OP, x, n_heads * head_dim, "x")?;
     require(OP, inv_freq, half, "inv_freq")?;
     let x_ptr = x.f32_ptr(OP)?;
-    let inv_ptr = inv_freq.f32_const(OP)?;
+    let inv_ptr = inv_freq.f64_const(OP)?;
     // SAFETY: x covers n_heads*head_dim f32 elements, inv_freq covers half,
     // and the stream is live.
     check(
@@ -124,6 +129,8 @@ pub fn apply_rope_inplace(
 }
 
 /// Applies RoPE in place to both a Q tensor and a K tensor in one launch.
+///
+/// See [`apply_rope_inplace`] for the `f64` table and the angle precision.
 pub fn apply_rope_pair(
     cuda: &Cuda,
     x_q: &mut DeviceBuffer,
@@ -155,7 +162,7 @@ pub fn apply_rope_pair(
     require(OP, inv_freq, half, "inv_freq")?;
     let q_ptr = x_q.f32_ptr(OP)?;
     let k_ptr = x_k.f32_ptr(OP)?;
-    let inv_ptr = inv_freq.f32_const(OP)?;
+    let inv_ptr = inv_freq.f64_const(OP)?;
     // SAFETY: Q and K cover their head-major f32 lengths, inv_freq covers
     // half, and the stream is live.
     check(
@@ -178,6 +185,8 @@ pub fn apply_rope_pair(
 }
 
 /// Applies RoPE to `n_rows` consecutive `[n_heads, head_dim]` rows.
+///
+/// See [`apply_rope_inplace`] for the `f64` table and the angle precision.
 pub fn apply_rope_rows(
     cuda: &Cuda,
     x: &mut DeviceBuffer,
@@ -202,7 +211,7 @@ pub fn apply_rope_rows(
     require(OP, x, total, "x")?;
     require(OP, inv_freq, half, "inv_freq")?;
     let x_ptr = x.f32_ptr(OP)?;
-    let inv_ptr = inv_freq.f32_const(OP)?;
+    let inv_ptr = inv_freq.f64_const(OP)?;
     // SAFETY: x covers n_rows*n_heads*head_dim f32 elements, inv_freq covers
     // half, and the stream is live.
     check(

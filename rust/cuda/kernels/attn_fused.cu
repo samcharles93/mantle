@@ -3,9 +3,11 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "rope.h"
+
 // Kernels used to keep the fused attention pipeline fully on the device:
 //   1. apply_rope_f32_inplace: rotary positional embedding, in-place on
-//      [nHead, headDim] F32 tensor, using a pre-uploaded F32 inv_freq table.
+//      [nHead, headDim] F32 tensor, using a pre-uploaded F64 inv_freq table.
 //   2. store_kv_f16_row: F32 -> F16 conversion of one KV vector, written
 //      at cachePos * kvStride in the device KV cache.
 //   3. store_kv_q8_row_broadcast: absmax Q8 quantization of one KV vector
@@ -22,7 +24,7 @@ extern "C" {
 // One block per head. Each thread handles multiple (i) pairs.
 __global__ void apply_rope_f32_inplace_kernel(
     float* __restrict__ x,
-    const float* __restrict__ inv_freq,
+    const double* __restrict__ inv_freq,
     int pos,
     float attn_scale,
     int head_dim,
@@ -33,11 +35,9 @@ __global__ void apply_rope_f32_inplace_kernel(
   if (head >= n_heads) return;
   const int tid = threadIdx.x;
   float* xh = x + (size_t)head * head_dim;
-  const float fpos = static_cast<float>(pos);
   for (size_t i = tid; i < (size_t)half; i += blockDim.x) {
-    float angle = fpos * inv_freq[i];
     float c, s;
-    __sincosf(angle, &s, &c);
+    rope_sincosf((double)pos, inv_freq[i], &s, &c);
     c *= attn_scale;
     s *= attn_scale;
     const size_t i0 = i;
@@ -51,7 +51,7 @@ __global__ void apply_rope_f32_inplace_kernel(
 
 __host__ int mantleCudaApplyRoPEInplaceF32(
     float* x,
-    const float* inv_freq,
+    const double* inv_freq,
     int pos,
     float attn_scale,
     int head_dim,
@@ -206,7 +206,7 @@ __host__ int mantleCudaStoreKVQ8RowBroadcast(
 __global__ void apply_rope_f32_pair_kernel(
     float* __restrict__ xQ,
     float* __restrict__ xK,
-    const float* __restrict__ inv_freq,
+    const double* __restrict__ inv_freq,
     int pos,
     float attn_scale,
     int head_dim,
@@ -226,11 +226,9 @@ __global__ void apply_rope_f32_pair_kernel(
   }
   const int tid = threadIdx.x;
   float* xh = x + (size_t)h * head_dim;
-  const float fpos = static_cast<float>(pos);
   for (size_t i = tid; i < (size_t)half; i += blockDim.x) {
-    float angle = fpos * inv_freq[i];
     float c, s;
-    __sincosf(angle, &s, &c);
+    rope_sincosf((double)pos, inv_freq[i], &s, &c);
     c *= attn_scale;
     s *= attn_scale;
     const size_t i0 = i;
@@ -245,7 +243,7 @@ __global__ void apply_rope_f32_pair_kernel(
 __host__ int mantleCudaApplyRoPEPairF32(
     float* xQ,
     float* xK,
-    const float* inv_freq,
+    const double* inv_freq,
     int pos,
     float attn_scale,
     int head_dim,
