@@ -450,3 +450,55 @@ and the per-chunk position floor both follow the warp shape; a chunk now holds
 contexts where the wider warp would otherwise halve it. The strided path stays
 for every head layout without a compile-time window, and it is what a padded KV
 stride falls back to. Parity against the CPU reference is unchanged at 8.9e-8.
+
+## ADR-019: q8 KV scales are per 32-element block, not per position
+
+Status: accepted (2026-12-04).
+
+Context: `AttnCache::store` quantised a whole KV row against one absmax, so a
+single large block pinned the scale for every KV head at that position and the
+siblings kept a handful of int8 levels between them. The CUDA q8 store already
+carries a `blocks_per_row` scale strip (`store_kv_q8_row_broadcast`), so the two
+backends disagreed about the shape of a q8 row as well as its noise.
+
+Decision: a q8 cache row owns `q8_row_scales(kv_stride) = ceil(kv_stride / 32)`
+scale slots at `pos * blocks`, one per `KV_Q8_BLOCK`-element block, and each
+block is quantised against its own absmax. Blocks are 32 elements of the row, so
+a block lies inside one KV head whenever `head_dim` is a multiple of 32, which
+every architecture in the tree is; `q8_head_blocks` clips for the layouts where
+it does not. Both backends already index scales as `pos * blocks_per_row + block`,
+so the CUDA side only has to fill the strip instead of broadcasting one value
+across it.
+
+Consequences: q8 KV logits move: the block sum is multiplied by its own scale
+before the blocks are added, so a q8 row is no longer the same number of bits as
+its f32 counterpart would have been. Scale storage per position grows from 4
+bytes to `blocks_per_row * 4` (128 bytes instead of 8 at `kv_stride` 1024), which
+is under 2% of the q8 row it describes. The decode and tiled-prefill readers pay
+one kernel call per block, because a scale that applies before the sum cannot be
+folded into the caller; that call overhead wants the fused decode attention the
+next performance pass brings, not a new kernel now.
+
+## ADR-020: The numeric edges are defined, not left to NaN
+
+Status: accepted (2026-12-04).
+
+Context: three edge cases had no defined result. An f16 KV store truncated past
+the f16 maximum, so an out-of-range activation became an infinity that a softmax
+turned into NaN. A softmax whose exponentials summed to zero returned the
+unnormalised exponentials, which callers multiplied into values as if they were
+probabilities, and an all-`-inf` row (a fully masked window) came back all-NaN.
+`trig_reduce` shifted a `mPi4` digit by 64 whenever a digit window was word
+aligned: a panic in debug, and a silently wrong sine in release (`sin(2^55)` was
+-0.9977 instead of -0.7921).
+
+Decision: the f16 store saturates to `+-65504`. Softmax returns the uniform
+distribution `1/n` when a row has no positive mass, and a lane that is NaN,
+`+inf`, or masked against a finite maximum contributes zero rather than poisoning
+its neighbours. Both `trig_reduce` shifts follow Go's `uint64` rule, where a
+count of 64 or more yields zero.
+
+Consequences: rows with probability mass are bit-identical to before, so the
+greedy baselines do not move; only inputs that previously produced NaN, an
+infinity or a wrong reduction change, and they now produce a defined value. A
+fully masked window now attends the window uniformly rather than returning NaN.

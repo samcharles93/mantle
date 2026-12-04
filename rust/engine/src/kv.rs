@@ -13,6 +13,12 @@
 //! - q8 rounding is `int32(v * inv + 0.5)` for non-negative and
 //!   `int32(v * inv - 0.5)` for negative, with `int32` truncating toward zero,
 //!   which is round-half-away-from-zero.
+//!
+//! q8 scales are **per block**, not per position: row `pos` owns
+//! [`q8_row_scales`]`(kv_stride)` scale slots at `pos * blocks`, one for each
+//! [`KV_Q8_BLOCK`]-element block of the row. See [`mantle_ops::attn`] for the
+//! reader side of the same layout.
+use mantle_ops::attn::{KV_Q8_BLOCK, q8_row_scales};
 
 /// Positions are materialised in pages of this many entries, matching
 /// `kvCachePageSize`.
@@ -132,10 +138,11 @@ impl AttnCache {
                 k_scales,
                 v_scales,
             } => {
+                let blocks = q8_row_scales(stride);
                 k.resize(k.len() + grow * stride, 0);
                 v.resize(v.len() + grow * stride, 0);
-                k_scales.resize(k_scales.len() + grow, 0.0);
-                v_scales.resize(v_scales.len() + grow, 0.0);
+                k_scales.resize(k_scales.len() + grow * blocks, 0.0);
+                v_scales.resize(v_scales.len() + grow * blocks, 0.0);
             }
         }
         self.cap = new_cap;
@@ -174,8 +181,18 @@ impl AttnCache {
                 k_scales,
                 v_scales,
             } => {
-                store_q8(&k[..stride], &mut dk[off..off + stride], k_scales, pos);
-                store_q8(&v[..stride], &mut dv[off..off + stride], v_scales, pos);
+                let blocks = q8_row_scales(stride);
+                let slot = pos * blocks;
+                store_q8(
+                    &k[..stride],
+                    &mut dk[off..off + stride],
+                    &mut k_scales[slot..][..blocks],
+                );
+                store_q8(
+                    &v[..stride],
+                    &mut dv[off..off + stride],
+                    &mut v_scales[slot..][..blocks],
+                );
             }
         }
     }
@@ -208,6 +225,8 @@ impl AttnCache {
         }
     }
 
+    /// The q8 key cache: `i8` values and the per-block scale row, laid out as
+    /// `scales[pos * q8_row_scales(kv_stride) + block]`.
     pub fn k_q8(&self) -> Option<(&[i8], &[f32])> {
         match &self.storage {
             KvStorage::Q8 { k, k_scales, .. } => Some((k, k_scales)),
@@ -215,6 +234,7 @@ impl AttnCache {
         }
     }
 
+    /// The q8 value cache, same layout as [`Self::k_q8`].
     pub fn v_q8(&self) -> Option<(&[i8], &[f32])> {
         match &self.storage {
             KvStorage::Q8 { v, v_scales, .. } => Some((v, v_scales)),
@@ -270,30 +290,38 @@ pub fn f32_to_f16_trunc(f: f32) -> u16 {
     (sign << 15) | (out_exp << 10) | out_mant
 }
 
-/// Per-position q8 quantization, matching `storeQ8`.
-fn store_q8(src: &[f32], dst: &mut [i8], scales: &mut [f32], pos: usize) {
-    let mut max_abs = 0.0f32;
-    for &v in src {
-        let a = if v < 0.0 { -v } else { v };
-        if a > max_abs {
-            max_abs = a;
+/// Per-block q8 quantization of one row: one absmax scale per
+/// [`KV_Q8_BLOCK`]-element block, so an outlier block cannot flatten the
+/// resolution of the rest of the row.
+fn store_q8(src: &[f32], dst: &mut [i8], scales: &mut [f32]) {
+    for ((src_block, dst_block), scale) in src
+        .chunks(KV_Q8_BLOCK)
+        .zip(dst.chunks_mut(KV_Q8_BLOCK))
+        .zip(scales.iter_mut())
+    {
+        let mut max_abs = 0.0f32;
+        for &v in src_block {
+            let a = if v < 0.0 { -v } else { v };
+            if a > max_abs {
+                max_abs = a;
+            }
         }
-    }
-    if max_abs == 0.0 {
-        scales[pos] = 0.0;
-        dst.fill(0);
-        return;
-    }
-    scales[pos] = max_abs / 127.0;
-    let inv = 127.0 / max_abs;
-    for (d, &v) in dst.iter_mut().zip(src) {
-        let q = if v < 0.0 {
-            (v * inv - 0.5) as i32
-        } else {
-            (v * inv + 0.5) as i32
+        if max_abs == 0.0 {
+            *scale = 0.0;
+            dst_block.fill(0);
+            continue;
         }
-        .clamp(-127, 127);
-        *d = q as i8;
+        *scale = max_abs / 127.0;
+        let inv = 127.0 / max_abs;
+        for (d, &v) in dst_block.iter_mut().zip(src_block) {
+            let q = if v < 0.0 {
+                (v * inv - 0.5) as i32
+            } else {
+                (v * inv + 0.5) as i32
+            }
+            .clamp(-127, 127);
+            *d = q as i8;
+        }
     }
 }
 
@@ -367,6 +395,38 @@ mod tests {
         let (k, scales) = c.k_q8().unwrap();
         assert_eq!(scales[0], 1.0 / 127.0);
         assert_eq!(&k[..4], &[127, -127, 64, -64]);
+    }
+
+    #[test]
+    fn q8_scales_are_per_block() {
+        // Two blocks of 32: an outlier in the first must not cost the second
+        // its resolution, which is the whole point of the layout.
+        let mut c = AttnCache::new(KvDtype::Q8, 64, 4);
+        c.ensure_pos(0);
+        let mut k = vec![0.0f32; 64];
+        k[0] = 100.0;
+        k[1] = -50.0;
+        k[32] = 0.1;
+        k[33] = -0.05;
+        c.store(0, &k, &vec![0.0f32; 64]);
+        let (q, scales) = c.k_q8().unwrap();
+        assert_eq!(scales[..2], [100.0 / 127.0, 0.1 / 127.0]);
+        assert_eq!(&q[..2], &[127, -64]);
+        // The second block still spans the full int8 range.
+        assert_eq!(&q[32..34], &[127, -64]);
+    }
+
+    #[test]
+    fn q8_scale_slots_follow_the_pages() {
+        let mut c = AttnCache::new(KvDtype::Q8, 64, 600);
+        c.ensure_pos(0);
+        let (_, scales) = c.k_q8().unwrap();
+        assert_eq!(scales.len(), 256 * 2);
+        c.ensure_pos(300);
+        assert_eq!(c.k_q8().unwrap().1.len(), 512 * 2);
+        // A page of positions past the last block leaves the tail slot alone.
+        c.ensure_pos(599);
+        assert_eq!(c.k_q8().unwrap().1.len(), 600 * 2);
     }
 
     #[test]

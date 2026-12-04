@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use mantle_ops::attn::prefill::{MAX_TILE_ROWS, run_attn_prefill, tile_out_len, tile_scores_len};
-use mantle_ops::attn::{AttnContext, run_attn_heads};
+use mantle_ops::attn::{AttnContext, q8_row_scales, run_attn_heads};
 use mantle_testkit::{read_f32, read_i8, read_u16};
 use serde::Deserialize;
 
@@ -241,7 +241,8 @@ fn prefill_tiling() {
     let v16: Vec<u16> = vf.iter().map(|&x| f16_bits(x)).collect();
     let k8: Vec<i8> = kf.iter().map(|&x| (x * 100.0) as i8).collect();
     let v8: Vec<i8> = vf.iter().map(|&x| (x * 100.0) as i8).collect();
-    let q8s: Vec<f32> = (0..CACHE_LEN)
+    // One scale per q8 block of the row, as the caches store them.
+    let q8s: Vec<f32> = (0..CACHE_LEN * q8_row_scales(KV_STRIDE))
         .map(|i| 0.01 + 0.0001 * (i % 13) as f32)
         .collect();
 
