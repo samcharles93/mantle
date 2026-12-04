@@ -52,8 +52,15 @@ use crate::forward::{
 use crate::kv::AttnCache;
 use crate::runtime::{HiddenTaps, Instance, Layer, LoadedVec, Weight};
 
-/// Go's `defaultMaxBatch`: prompt positions one chunk processes.
-const DEFAULT_MAX_BATCH: usize = 64;
+/// Prompt positions one chunk processes.
+///
+/// A larger chunk streams each weight fewer times, which is what the wide
+/// projections in a prefill are bound by. Measured on LFM3-1.7B at a 264-token
+/// prompt: 256 rows gives 69.83 BF16 and 86.70 Q8 prefill tokens/s against
+/// 55.61 and 78.18 at 64 rows. Memory is the trade: the row-major `Scratch`
+/// costs `4 * rows * (3 * ffn + 11 * hidden)` bytes, about 55 MiB at 256 rows
+/// on a 10240-wide FFN.
+const DEFAULT_MAX_BATCH: usize = 256;
 const MAX_BATCH_LIMIT: usize = 4096;
 const MAX_BATCH_ENV: &str = "MANTLE_CPU_MAX_BATCH";
 const ENABLED_ENV: &str = "MANTLE_CPU_BATCHED_PREFILL";
@@ -78,16 +85,23 @@ pub struct PrefillStats {
     pub fallback_reason: Option<String>,
 }
 
-/// `cpuMaxBatch`: `MANTLE_CPU_MAX_BATCH` clamped to `[1, 4096]`, else 64.
-pub(crate) fn env_max_batch() -> usize {
-    match std::env::var(MAX_BATCH_ENV) {
-        Ok(value) => value
+/// `MANTLE_CPU_MAX_BATCH` clamped to `[1, 4096]`, else [`DEFAULT_MAX_BATCH`].
+/// Split from the environment so the parse, the clamp and the fallback can be
+/// checked without a process-wide variable.
+fn max_batch_from(raw: Option<&str>) -> usize {
+    match raw {
+        Some(value) => value
             .trim()
             .parse::<i64>()
             .map(|n| n.clamp(1, MAX_BATCH_LIMIT as i64) as usize)
             .unwrap_or(DEFAULT_MAX_BATCH),
-        Err(_) => DEFAULT_MAX_BATCH,
+        None => DEFAULT_MAX_BATCH,
     }
+}
+
+/// `cpuMaxBatch`: the chunk size the run was asked for.
+pub(crate) fn env_max_batch() -> usize {
+    max_batch_from(std::env::var(MAX_BATCH_ENV).ok().as_deref())
 }
 
 /// `cpuBatchedPrefillEnabled`: enabled by default; `0`/`false`/`off`/`no`
@@ -923,9 +937,13 @@ fn run_chunks(
     })
 }
 
-/// Go's `batchHeadRows`: a small BF16 batch or a batched quantized projection.
+/// Whether the LM head can run inside the chunk (`batchHeadRows`): a small
+/// BF16 batch or a batched quantized projection.
 fn batch_head_rows(weight: &Weight, n: usize) -> bool {
-    use_small_batch_bf16(weight, n) || (n >= 2 && can_batch_quant(&quant_mat_for_batch(weight)))
+    matches!(
+        projection_for(weight, n),
+        Projection::SmallBatchBf16 | Projection::QuantGemm
+    )
 }
 
 /// Apply the LM-head multiplier and final softcap (Go's `finishLogits`).
@@ -1145,6 +1163,38 @@ fn use_small_batch_bf16(weight: &Weight, n: usize) -> bool {
 /// matvec per row.
 const PREFILL_GEMM_MIN_WORK: usize = 1 << 18;
 
+/// The kernel [`project_rows`] runs for a projection of `n` rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Projection {
+    /// The 16-row-capped BF16 batch.
+    SmallBatchBf16,
+    /// The batched quantized GEMM, over the int8 cache or a packed 4-bit
+    /// payload read in place.
+    QuantGemm,
+    /// The tiled dense GEMM.
+    TiledGemm,
+    /// One matvec per activation row.
+    PerRow,
+}
+
+/// The dispatch decision, in the order the kernels are tried.
+///
+/// A quantized weight reaches [`Projection::QuantGemm`] only when
+/// [`can_batch_quant`] accepts its layout, which is what decides the block
+/// count and therefore whether a wide projection is batched at all.
+fn projection_for(weight: &Weight, n: usize) -> Projection {
+    if use_small_batch_bf16(weight, n) {
+        return Projection::SmallBatchBf16;
+    }
+    if n >= 2 && can_batch_quant(&quant_mat_for_batch(weight)) {
+        return Projection::QuantGemm;
+    }
+    if n > 1 && supported_gemm_weight(weight) {
+        return Projection::TiledGemm;
+    }
+    Projection::PerRow
+}
+
 /// Projects `n` rows through `weight`, choosing batched GEMM or per-row matvec
 /// based on total work.
 pub(crate) fn project_batch(
@@ -1204,41 +1254,42 @@ pub(crate) fn project_rows(
     let dst = &mut dst[..n * rows];
     let src = &src[..n * cols];
 
-    if use_small_batch_bf16(weight, n) {
-        let mat = weight.mat();
-        let w = Bf16Mat {
-            rows: mat.rows,
-            cols: mat.cols,
-            stride: mat.stride,
-            raw: mat.raw(),
-        };
-        matmat_bf16(dst, &w, src, n);
-        return Ok(());
-    }
-    if n >= 2 {
-        let quant = quant_mat_for_batch(weight);
-        if can_batch_quant(&quant) {
+    match projection_for(weight, n) {
+        Projection::SmallBatchBf16 => {
+            let mat = weight.mat();
+            let w = Bf16Mat {
+                rows: mat.rows,
+                cols: mat.cols,
+                stride: mat.stride,
+                raw: mat.raw(),
+            };
+            matmat_bf16(dst, &w, src, n);
+            return Ok(());
+        }
+        Projection::QuantGemm => {
+            let quant = quant_mat_for_batch(weight);
             matmat_quant(dst, &quant, src, n);
             return Ok(());
         }
-    }
-    if n > 1 && supported_gemm_weight(weight) {
-        let config = select_gemm_config(n, cols, rows);
-        let weight_ref = weight_ref(weight)?;
-        let mut c = MatMut {
-            rows: n,
-            cols: rows,
-            stride: rows,
-            data: dst,
-        };
-        let a = MatRef {
-            rows: n,
-            cols,
-            stride: cols,
-            data: src,
-        };
-        gemm_par_wt(config, &mut c, &a, &weight_ref, 1.0, 0.0, 0);
-        return Ok(());
+        Projection::TiledGemm => {
+            let config = select_gemm_config(n, cols, rows);
+            let weight_ref = weight_ref(weight)?;
+            let mut c = MatMut {
+                rows: n,
+                cols: rows,
+                stride: rows,
+                data: dst,
+            };
+            let a = MatRef {
+                rows: n,
+                cols,
+                stride: cols,
+                data: src,
+            };
+            gemm_par_wt(config, &mut c, &a, &weight_ref, 1.0, 0.0, 0);
+            return Ok(());
+        }
+        Projection::PerRow => {}
     }
     for r in 0..n {
         matvec(
@@ -1917,6 +1968,88 @@ mod tests {
     use crate::forward::Model;
     #[cfg(feature = "full-parity")]
     use crate::kv::AttnCache;
+
+    use super::{DEFAULT_MAX_BATCH, MAX_BATCH_LIMIT, Projection, max_batch_from, projection_for};
+
+    /// The chunk default and `MANTLE_CPU_MAX_BATCH`: unset gives the default,
+    /// a value is clamped, an unparsable value falls back rather than refusing
+    /// to run. Pure over the string so no test touches the environment.
+    #[test]
+    fn max_batch_defaults_to_the_measured_chunk() {
+        assert_eq!(max_batch_from(None), DEFAULT_MAX_BATCH);
+        assert_eq!(DEFAULT_MAX_BATCH, 256, "the measured chunk");
+        assert_eq!(max_batch_from(Some(" 512 ")), 512);
+        assert_eq!(max_batch_from(Some("0")), 1);
+        assert_eq!(max_batch_from(Some("-7")), 1);
+        assert_eq!(max_batch_from(Some("99999")), MAX_BATCH_LIMIT);
+        assert_eq!(max_batch_from(Some("lots")), DEFAULT_MAX_BATCH);
+        assert_eq!(max_batch_from(Some("")), DEFAULT_MAX_BATCH);
+    }
+
+    /// A projection wider than the old 8192-column cap must run the batched
+    /// quantized GEMM, not one matvec per row. `gemma-4-E4B-it.k4` is the
+    /// narrowest model on the corpus whose `ffn_down` crosses the cap: 10240
+    /// columns, 320 blocks.
+    #[test]
+    fn a_wide_projection_takes_the_batched_gemm() {
+        use std::path::Path;
+
+        use mantle_kernels::cpu;
+        use mantle_kernels::gemm::layout::MAX_BLOCKS_PER_ROW;
+        use mantle_kernels::gemm::quant::can_batch_quant;
+
+        use crate::forward::quant_mat_for_batch;
+        use crate::loader::{LoadOptions, load_model};
+
+        if !cpu::features().avx2 {
+            mantle_testkit::skip!("skip: the packed 4-bit kernels need AVX2");
+            return;
+        }
+        let dir = std::env::var("MANTLE_MCF_DIR").unwrap_or_else(|_| "/work/models/mcf".into());
+        let path = Path::new(&dir).join("gemma-4-E4B-it.k4.mcf");
+        if !path.exists() {
+            mantle_testkit::skip!("skip: {} not present", path.display());
+            return;
+        }
+        // The packed 4-bit payload is read in place, so neither the int8 cache
+        // nor the 8-row repack has to be built for the gate to be decided.
+        let opts = LoadOptions {
+            build_quant_cache: false,
+            ..LoadOptions::default()
+        };
+        let instance = load_model(&path, 0, &opts).expect("load model");
+        let wide = instance
+            .layers
+            .iter()
+            .find_map(|layer| layer.ffn_down.as_ref())
+            .expect("a layer with ffn_down");
+
+        let blocks = wide.cols() / 32;
+        assert!(
+            blocks > 256,
+            "{}: {blocks} blocks per row is not past the old 8192-column cap",
+            wide.name()
+        );
+        assert!(
+            can_batch_quant(&quant_mat_for_batch(wide)),
+            "{}: the kernels refuse a {}-block row",
+            wide.name(),
+            blocks
+        );
+        assert!(
+            blocks <= MAX_BLOCKS_PER_ROW,
+            "{}: {blocks} blocks is past the cap the kernels accept",
+            wide.name()
+        );
+        assert_eq!(
+            projection_for(wide, 64),
+            Projection::QuantGemm,
+            "{}: a batch of 64 must run the batched GEMM",
+            wide.name()
+        );
+        // The negative control: the same weight, one row, is a matvec.
+        assert_eq!(projection_for(wide, 1), Projection::PerRow);
+    }
 
     /// Force the ring cache shorter than the prompt so the store/attend
     /// interleave branch runs. Quantized weights keep the batched kernels
