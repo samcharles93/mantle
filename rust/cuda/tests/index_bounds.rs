@@ -142,7 +142,10 @@ fn store_kv_rows_keeps_the_ring_slot_inside_the_cache() {
             assert!(
                 cache[ring.end..].iter().all(|&bits| bits == SENTINEL),
                 "{label}: cache {which} wrote {} slots past the ring",
-                cache[ring.end..].iter().filter(|&&bits| bits != SENTINEL).count()
+                cache[ring.end..]
+                    .iter()
+                    .filter(|&&bits| bits != SENTINEL)
+                    .count()
             );
             assert!(
                 cache[ring.clone()].iter().all(|&bits| bits != SENTINEL),

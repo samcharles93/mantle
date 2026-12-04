@@ -437,14 +437,22 @@ fn ring_flag_reads_a_full_cache_unwrapped() {
     )
     .expect("unwrapped batch decode");
 
+    // The two kernels merge their softmax recurrences in a different order (the
+    // split path folds per-chunk partials, the batch path runs one serial scan),
+    // so the same scan agrees to a rounding, not bit for bit. `decode_split`
+    // holds the same pair to the same bound.
     let single_values = download_f32(&cuda, &single, q_dim);
     let batched_values = download_f32(&cuda, &batched, q_dim);
     let delta = max_abs_diff(&single_values, &batched_values);
-    println!("ring off, full cache: max |single-batch| fallback {delta:e}");
-    assert_eq!(
-        single_values, batched_values,
-        "an unwrapped scan must not depend on which kernel ran it"
-    );
+    println!("ring off, full cache: max |single-batch| {delta:e}");
+    for (index, (got, want)) in single_values.iter().zip(&batched_values).enumerate() {
+        let allowed = 1e-5 + 1e-5 * want.abs();
+        assert!(
+            (got - want).abs() <= allowed,
+            "an unwrapped scan must not depend on which kernel ran it: \
+             [{index}] split {got:?} batch {want:?}"
+        );
+    }
 }
 
 #[test]
