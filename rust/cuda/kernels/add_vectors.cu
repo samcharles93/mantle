@@ -23,7 +23,7 @@ __host__ int mantleCudaAddVectorsF32(
 ) {
     if (!dst || !src || n <= 0) return cudaErrorInvalidValue;
     const int blockSize = 256;
-    unsigned gridSize = (unsigned)(((size_t)n + blockSize - 1) / blockSize);
+    size_t gridSize = ((size_t)n + blockSize - 1) / blockSize;
     add_vectors_f32_kernel<<<gridSize, blockSize, 0, stream>>>(dst, src, n);
     return cudaGetLastError();
 }
@@ -51,7 +51,7 @@ __host__ int mantleCudaScaleAddF32(
 ) {
     if (!dst || !src || n <= 0) return cudaErrorInvalidValue;
     const int blockSize = 256;
-    unsigned gridSize = (unsigned)(((size_t)n + blockSize - 1) / blockSize);
+    size_t gridSize = ((size_t)n + blockSize - 1) / blockSize;
     scale_add_f32_kernel<<<gridSize, blockSize, 0, stream>>>(dst, src, scale, n);
     return cudaGetLastError();
 }
@@ -95,7 +95,7 @@ __host__ int mantleCudaAttnGateScaleF32(
     if (!attn || !gate || nRows <= 0 || qDim <= 0) return cudaErrorInvalidValue;
     size_t total = (size_t)nRows * qDim;
     const int blockSize = 256;
-    int gridSize = (int)((total + blockSize - 1) / blockSize);
+    size_t gridSize = (total + blockSize - 1) / blockSize;
     attn_gate_scale_f32_kernel<<<gridSize, blockSize, 0, stream>>>(
         attn, gate, nRows, qDim, nHead, headDim, perHead);
     return cudaGetLastError();
@@ -131,7 +131,7 @@ __host__ int mantleCudaTranspose3DF32(
     if (!dst || !src || d0 <= 0 || d1 <= 0 || d2 <= 0) return cudaErrorInvalidValue;
     size_t total = (size_t)d0 * d1 * d2;
     const int blockSize = 256;
-    int gridSize = (int)((total + blockSize - 1) / blockSize);
+    size_t gridSize = (total + blockSize - 1) / blockSize;
     transpose_3d_f32_kernel<<<gridSize, blockSize, 0, stream>>>(dst, src, d0, d1, d2);
     return cudaGetLastError();
 }

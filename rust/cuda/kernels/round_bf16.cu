@@ -23,7 +23,7 @@ __host__ int mantleCudaRoundBF16InPlaceF32(
 ) {
     if (!data || n <= 0) return cudaErrorInvalidValue;
     const int blockSize = 256;
-    unsigned gridSize = (unsigned)(((size_t)n + blockSize - 1) / blockSize);
+    size_t gridSize = ((size_t)n + blockSize - 1) / blockSize;
     round_bf16_inplace_f32_kernel<<<gridSize, blockSize, 0, stream>>>(data, n);
     return cudaGetLastError();
 }
