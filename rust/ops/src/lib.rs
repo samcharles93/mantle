@@ -40,7 +40,8 @@ pub use activations::{
 pub use attention::{
     AttentionMask, CachedAttentionBatch, CachedAttentionGeometry, CachedAttentionInputs,
     EncoderAttentionGeometry, EncoderAttentionInputs, block_attention_residual,
-    block_attention_residual_multi, cached_attention, cached_attention_multi, encoder_attention,
+    block_attention_residual_multi, cached_attention, cached_attention_heads,
+    cached_attention_multi, encoder_attention,
 };
 pub use clip::{l2_clip_headwise, scaled_l2_clip_headwise};
 pub use conv::{

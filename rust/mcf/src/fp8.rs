@@ -5,11 +5,26 @@
 //! mantissa bits, so the largest finite value is 448 and `0x7F`/`0xFF` are NaN.
 //! Decoding is exact in f32.
 
+/// The 256 `e4m3` byte values, decoded once at compile time.
+///
+/// A native `MXFP8` expert payload is one `e4m3` byte per weight, so a decode
+/// keeps this table in cache instead of a division and a `pow2` per element.
+/// The table is built from [`e4m3_to_f32_ref`], which is the arithmetic the
+/// scalar path started with, and `e4m3_table_matches_the_reference` pins every
+/// entry of it.
+pub const E4M3_VALUES: [f32; 256] = e4m3_table();
+
 /// Decodes one float8 E4M3FN byte.
+#[inline]
 pub fn e4m3_to_f32(bits: u8) -> f32 {
+    E4M3_VALUES[bits as usize]
+}
+
+/// The arithmetic [`E4M3_VALUES`] is built from, usable in a `const` context.
+const fn e4m3_to_f32_ref(bits: u8) -> f32 {
     let sign = if bits & 0x80 != 0 { -1.0f32 } else { 1.0f32 };
-    let exp = i32::from((bits >> 3) & 0x0F);
-    let man = u32::from(bits & 0x7);
+    let exp = ((bits >> 3) & 0x0F) as i32;
+    let man = (bits & 0x7) as u32;
     if exp == 0 {
         // Subnormal: man/8 * 2^-6.
         return sign * (man as f32) * (1.0 / 512.0);
@@ -18,6 +33,16 @@ pub fn e4m3_to_f32(bits: u8) -> f32 {
         return f32::NAN;
     }
     sign * (1.0 + man as f32 / 8.0) * pow2(exp - 7)
+}
+
+const fn e4m3_table() -> [f32; 256] {
+    let mut table = [0.0f32; 256];
+    let mut bits = 0usize;
+    while bits < 256 {
+        table[bits] = e4m3_to_f32_ref(bits as u8);
+        bits += 1;
+    }
+    table
 }
 
 /// The sixteen NVFP4 code values, indexed by the 4-bit code (bit 3 is the
@@ -33,7 +58,7 @@ pub fn e8m0_to_f32(bits: u8) -> f32 {
 }
 
 /// `2^exponent` exactly, including the f32 subnormal range.
-fn pow2(exponent: i32) -> f32 {
+const fn pow2(exponent: i32) -> f32 {
     if exponent >= -126 {
         f32::from_bits(((exponent + 127) as u32) << 23)
     } else if exponent >= -149 {
@@ -46,6 +71,31 @@ fn pow2(exponent: i32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn e4m3_table_matches_an_exhaustive_reference() {
+        // Every byte, against the decode done in f64: powers of two and three
+        // mantissa bits are exact in both widths, so the comparison is on bits.
+        for bits in 0..=u8::MAX {
+            let sign = if bits & 0x80 != 0 { -1.0f64 } else { 1.0 };
+            let exp = i32::from((bits >> 3) & 0x0F);
+            let man = u32::from(bits & 0x7);
+            let want = if exp == 0 {
+                // Subnormal: man/8 * 2^-6.
+                sign * f64::from(man) / 512.0
+            } else if exp == 0x0F && man == 0x7 {
+                f64::NAN
+            } else {
+                sign * (1.0 + f64::from(man) / 8.0) * 2f64.powi(exp - 7)
+            };
+            let got = e4m3_to_f32(bits);
+            if want.is_nan() {
+                assert!(got.is_nan(), "{bits:#04x}: {got} is not NaN");
+            } else {
+                assert_eq!(got.to_bits(), (want as f32).to_bits(), "{bits:#04x}");
+            }
+        }
+    }
 
     #[test]
     fn e4m3_decodes_the_bias_and_specials() {

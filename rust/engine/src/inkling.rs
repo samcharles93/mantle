@@ -12,20 +12,24 @@ use mantle_ops::{
     AttentionMask, CachedAttentionBatch, CachedAttentionGeometry, CachedAttentionInputs,
     DynamicConvStepGeometry,
     activations::softcap_vec,
-    block_attention_residual_multi, cached_attention, cached_attention_multi,
+    block_attention_residual_multi, cached_attention, cached_attention_heads,
+    cached_attention_multi,
     elementwise::{add_into, mul_exact_sigmoid, tanh_gated_blend},
     l2_clip_headwise, log_scale_positions, rms_norm, rms0, scaled_l2_clip_headwise,
     short_conv_dynamic_step, short_conv_static_step,
 };
 
 use crate::forward::{
-    MoeScratch, embed_row, matvec, moe_block, moe_block_seq, moe_scratch_widths, quant_blocks_of,
+    MoeScratch, attention_min_window, embed_row, matvec, moe_block, moe_block_seq,
+    moe_scratch_widths, quant_blocks_of,
 };
 use crate::generate;
 use crate::kv::{AttnCache, KvDtype};
 use crate::prefill::project_batch;
 use crate::profile::{self, Phase};
 use crate::runtime::{DepthwiseConv, Instance, Weight};
+use mantle_kernels::parallel;
+use rayon::prelude::*;
 
 /// The block-attention residual's unweighted RMS epsilon, the class default
 /// rather than the config's `rms_norm_eps`.
@@ -272,7 +276,10 @@ impl ExecutionPlan {
             attn_out: vec![0.0; max_q],
             attn_hidden: vec![0.0; hidden],
             gate: vec![0.0; max_q],
-            scores: vec![0.0; instance.max_context.max(1)],
+            // One score row per head, so the attention split can hand every
+            // worker its own; a buffer sized for one row would make the split
+            // impossible above a short window.
+            scores: vec![0.0; max_heads * instance.max_context.max(1)],
             conv_out: vec![0.0; max_conv.max(hidden)],
             dynamic_row: vec![0.0; max_conv],
             block_rows: vec![vec![0.0; hidden]; boundary_rows],
@@ -424,6 +431,7 @@ impl InklingModel {
         token: usize,
         mut capture: Option<&mut Vec<LayerCapture>>,
     ) -> Result<Vec<f32>, String> {
+        let _token = profile::scope(Phase::Token);
         let hidden = self.instance.config.embedding_length;
         {
             let scratch = &mut self.plan.scratch;
@@ -951,7 +959,8 @@ impl InklingModel {
             .ok_or_else(|| format!("layer {index}: attention cache is not f32"))?;
         let stride = state.cache.kv_stride();
         let key_count = position + 1;
-        cached_attention(
+        let attn_timer = profile::scope(Phase::AttnHeads);
+        cached_attention_pooled(
             &mut ss.attn_out[..q_dim],
             CachedAttentionInputs {
                 query: &ss.q[..q_dim],
@@ -960,7 +969,7 @@ impl InklingModel {
                 sinks: Some(&ss.sinks[..heads]),
                 bias: Some((&ss.rel[..heads * d_rel], bias.proj.values.as_slice(), d_rel)),
             },
-            &mut ss.scores[..key_count],
+            &mut ss.scores,
             CachedAttentionGeometry {
                 heads,
                 kv_heads,
@@ -976,8 +985,10 @@ impl InklingModel {
                 },
                 scaling: layer.attn_scale,
             },
+            key_count,
         )
         .map_err(|err| err.to_string())?;
+        drop(attn_timer);
 
         // 8. Output gate and projection.
         let gate_weight = layer
@@ -1219,6 +1230,43 @@ fn message_gate_into(
         &scratch.gain[..width],
     );
     Ok(())
+}
+
+/// One decode attention step, split across the pool when the score row is long
+/// enough to pay for the dispatch.
+///
+/// Every worker gets a whole number of key/value groups and its own score row,
+/// the split [`crate::forward::run_attention`] uses for the dense decoders.
+/// `scores` holds one `key_count`-long row per head; a sliding layer only fills
+/// the window's worth of it, so the rows are an upper bound rather than the
+/// work.
+fn cached_attention_pooled(
+    out: &mut [f32],
+    inputs: CachedAttentionInputs<'_>,
+    scores: &mut [f32],
+    geometry: CachedAttentionGeometry,
+    key_count: usize,
+) -> Result<(), String> {
+    let heads = geometry.heads;
+    let per_group = heads.checked_div(geometry.kv_heads).unwrap_or(0);
+    let width = heads * geometry.head_dim;
+    if per_group > 0 && key_count >= attention_min_window() && out.len() >= width {
+        let workers = rayon::current_num_threads().max(1);
+        let chunk = per_group * geometry.kv_heads.div_ceil(workers);
+        if chunk < heads && scores.len() >= heads * key_count {
+            parallel::init();
+            return out[..width]
+                .par_chunks_mut(chunk * geometry.head_dim)
+                .zip(scores[..heads * key_count].par_chunks_mut(chunk * key_count))
+                .enumerate()
+                .try_for_each(|(index, (out, scores))| {
+                    let first = index * chunk;
+                    let count = out.len() / geometry.head_dim;
+                    cached_attention_heads(out, inputs, scores, geometry, first..first + count)
+                });
+        }
+    }
+    cached_attention(out, inputs, scores, geometry)
 }
 
 /// Fills the block-state rows plus `partial` into the flat stack.
@@ -2454,6 +2502,72 @@ mod tests {
             broken_diff > 1e-5,
             "zeroing a message gate moved the logits by only {broken_diff:.3e}"
         );
+    }
+
+    /// The pooled decode attention must land on the same bits as the serial
+    /// op, whichever head split the pool lands on, with and without a window.
+    ///
+    /// A misaligned chunk would write one head's rows into another's, which the
+    /// comparison catches; with a single worker the helper falls back to the
+    /// serial op and the equality still holds.
+    #[test]
+    fn pooled_cached_attention_matches_the_serial_op() {
+        const POSITION: usize = 128;
+        const WINDOW: usize = 33;
+        let heads = 6usize;
+        let kv_heads = 3usize;
+        let head_dim = 4usize;
+        let d_rel = 3usize;
+        let stride = kv_heads * head_dim;
+        let keys: Vec<f32> = (0..(POSITION + 1) * stride)
+            .map(|index| ((index % 17) as f32 * 0.13 - 1.1).sin())
+            .collect();
+        let values: Vec<f32> = (0..(POSITION + 1) * stride)
+            .map(|index| ((index % 23) as f32 * 0.07 - 0.6).cos())
+            .collect();
+        let query: Vec<f32> = (0..heads * head_dim)
+            .map(|index| ((index % 11) as f32 * 0.31 - 1.5).sin())
+            .collect();
+        let sinks: Vec<f32> = (0..heads).map(|head| head as f32 * 0.2 - 0.5).collect();
+        let states: Vec<f32> = (0..heads * d_rel)
+            .map(|index| ((index % 7) as f32 * 0.4 - 1.2).cos())
+            .collect();
+        let table: Vec<f32> = (0..d_rel * WINDOW)
+            .map(|index| index as f32 * 0.01 - 0.3)
+            .collect();
+
+        for mask in [AttentionMask::Causal, AttentionMask::CausalWindow(WINDOW)] {
+            let geometry = CachedAttentionGeometry {
+                heads,
+                kv_heads,
+                head_dim,
+                position: POSITION,
+                count: 1,
+                mask,
+                scaling: 0.7,
+            };
+            let inputs = CachedAttentionInputs {
+                query: &query,
+                keys: &keys,
+                values: &values,
+                sinks: Some(&sinks),
+                bias: Some((&states, &table, d_rel)),
+            };
+            let mut want = vec![0.0f32; heads * head_dim];
+            let mut want_scores = vec![0.0f32; POSITION + 1];
+            cached_attention(&mut want, inputs, &mut want_scores, geometry).expect("serial");
+
+            let mut got = vec![0.0f32; heads * head_dim];
+            let mut got_scores = vec![0.0f32; heads * (POSITION + 1)];
+            cached_attention_pooled(&mut got, inputs, &mut got_scores, geometry, POSITION + 1)
+                .expect("pooled");
+
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{mask:?}"
+            );
+        }
     }
 
     #[test]

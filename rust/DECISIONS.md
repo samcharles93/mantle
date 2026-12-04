@@ -489,6 +489,7 @@ Consequences: attention entry points take a `ring` argument, so a caller that kn
 its cache is full must say so; `DeviceKv` carries the flag rather than recomputing it
 per layer; and the batched prefill launches pass `false` explicitly, because that
 path is only chosen when the whole chunk fits without wrapping.
+
 ## ADR-020: The numeric edges are defined, not left to NaN
 
 Status: accepted (2026-12-04).
@@ -582,3 +583,45 @@ alternating `no_rope`, so no checkpoint with either feature is needed to keep
 that block honest. A corpus census at this commit shows every remaining refusal
 is structural: five gemma-4 containers, three Qwen3.5, Falcon-H1-Tiny and
 granite-4.0-350M.
+
+## ADR-023: The native expert decode stays f32, and a window bounds a cached step
+
+Status: accepted (2026-12-04).
+
+Context: the CPU Inkling-2-Mini decode spends most of its token in the native
+`NVFP4`/`MXFP8` expert matvec, and `PERFORMANCE-HANDOFF.md` names int8 with
+AVX-VNNI as the next lever for it: four MACs per instruction against one f32
+FMA, at the cost of quantising each activation per 16-value block. Separately,
+the shared cached attention walked `0..=position` for every layer and masked the
+surplus with `-inf`, so a `sliding_window = 1024` layer cost the same as a full
+one and kept growing.
+
+Decision, routed experts: the decode stays exact f32 against the native weights.
+The work in this change is limited to what does not move a single bit: the FP8
+decode became a 256-entry table built at compile time (`mcf::E4M3_VALUES`, pinned
+entry by entry by `e4m3_table_matches_an_exhaustive_reference`), the `NVFP4`
+activation deinterleave moved from once per weight row to once per call, and the
+block's activation runs across the pool above 4096 units. int8 activations are
+not taken here: they need the quantisation bound ADR-010 asks for, stated per
+format and measured against the exact kernel, and that is its own change.
+
+Decision, attention: `AttentionMask::CausalWindow(w)` walks `position - w + 1 ..
+= position` and nothing else. A masked key previously arrived at the softmax as
+`-inf` and left with weight exactly zero, so the change is bit-identical and the
+tiny HF oracle reproduces its recorded deltas: pass-1 logits 1.490e-7, three-pass
+logits 1.788e-7, unchanged to the printed digit. The score row a caller must
+supply is now the window's length, not `position + 1`.
+
+Also decided: the head loop of a cached step is threaded by the caller through
+`cached_attention_heads`, which takes a head range and range-local output rows,
+the split `forward::run_attention` already used for the dense decoders (`ops`
+keeps no thread pool of its own). The per-head dot uses `ops::dot`, whose AVX2
+lane order is what every other attention kernel in the tree reduces with; on the
+tiny fixture that moves the three-pass logits from 1.788e-7 to 1.341e-7 against
+the HF capture, inside the 1e-5 gate.
+
+Consequences: two numeric contracts stay as they were, and neither is relaxed.
+A future int8 expert path is a new ADR with its own bound, and it keeps the f32
+path selectable. Inkling's plan scratch holds one score row per head, so the
+attention split is available at any context; a buffer sized for one row would
+have made the split silently impossible above a short window.

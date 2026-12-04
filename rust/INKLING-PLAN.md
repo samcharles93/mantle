@@ -531,7 +531,13 @@ Forward progress as of 2026-12-01, so a fresh session can pick up:
 - The cached attention step is `ops::cached_attention`: one query against a
   key/value cache, a mask mode (causal or causal windowed), an optional
   per-head sink logit and an optional per-distance bias table. The audio and
-  vision towers will add their mask modes when they move onto it.
+  vision towers will add their mask modes when they move onto it. A windowed
+  mask now walks the window and only the window, so the score row it needs is
+  `window` long rather than `position + 1`, and `ops::cached_attention_heads`
+  runs one head range so the driver can give each worker its own rows. The dot
+  reduces through `ops::dot`, the AVX2 lane order every other attention kernel
+  uses; the tiny fixture's three-pass logits moved from 1.788e-7 to 1.341e-7
+  against the capture, and the pass-1 figure is unchanged at 1.490e-7.
 - The driver's execution plan holds state only. Every per-token buffer (q/k/v
   and their norms, scores, the attention output, the block stack and its
   outputs, the MoE scratch and the quantisation scratch) is sized at
@@ -643,7 +649,8 @@ get no runtime fields until the code that reads them exists.
 
 - The loop driver matches the oracle at 2 and 3 passes: every executed step's
   input and output is within 7.2e-7 (layer 0 input; later steps are 3e-8 to
-  6e-8) and the logits within 1.8e-7 at a 1e-5 tolerance. Zeroing one message
+  6e-8) and the logits within 1.8e-7 at a 1e-5 tolerance, or 1.341e-7 for three
+  passes with the vectorised attention dot (ADR-019). Zeroing one message
   gate's forget projection moves the two-pass logits by 2.2e-4, so the gate
   discriminates.
 - The checkpoint's two message-query tensors split the reference's four
