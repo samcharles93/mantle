@@ -1531,10 +1531,12 @@ fn argmax_matches_go_bits() {
 // ---------------------------------------------------------------------------
 // RoPE and KV stores
 //
-// The Go oracle's RoPE ran the angle in f32, so its recorded outputs are not a
-// baseline a correct kernel can reproduce. RoPE is now held to
-// `tests/long_context_numerics.rs`, which compares every entry point against
-// the CPU path at position 10,000 and 16,000.
+// The Go oracle's RoPE ran the angle in f32 and its Q8 store broadcast one
+// scale over the whole row, so its recorded outputs are not a baseline a
+// correct kernel can reproduce. Both paths are now held to tests that state
+// the property instead: `tests/long_context_numerics.rs` compares every RoPE
+// entry point against the CPU path at position 10,000 and 16,000 and checks the
+// Q8 store writes one scale per 32-element block.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1559,46 +1561,6 @@ fn kv_store_f16_matches_go_bits() {
         checked += 1;
     }
     println!("kv_store_f16: {checked} cases bit-exact");
-}
-
-#[test]
-fn kv_store_q8_matches_go_bits() {
-    let Some(cuda) = device_or_skip() else { return };
-    let Some(cases) = cases_or_skip("kv_store_q8") else {
-        return;
-    };
-    let mut checked = 0;
-    for case in cases {
-        let kv = case.usize("kv_stride");
-        let len = case.usize("cache_len");
-        let bpr = case.usize("bpr");
-        let src = alloc_and_upload(&cuda, &read_f32(&case.path("src.bin")));
-        let mut q = upload_i8(&cuda, &read_i8(&case.path("q0.bin")));
-        let mut scales = alloc_and_upload(&cuda, &read_f32(&case.path("scales0.bin")));
-        mantle_cuda::store_kv_q8_row_broadcast(
-            &cuda,
-            &mut q,
-            &mut scales,
-            &src,
-            case.usize("cache_pos"),
-            kv,
-            bpr,
-        )
-        .expect("kv q8");
-        compare_f32(
-            &format!("{} scales", case.name),
-            &download_f32(&cuda, &scales, len * bpr),
-            &read_f32(&case.path("scales.bin")),
-        );
-        assert_eq!(
-            download_i8(&cuda, &q, len * kv),
-            read_i8(&case.path("q.bin")),
-            "case {} q",
-            case.name
-        );
-        checked += 1;
-    }
-    println!("kv_store_q8: {checked} cases bit-exact");
 }
 
 #[test]

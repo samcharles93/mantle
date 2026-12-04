@@ -334,7 +334,12 @@ pub fn store_kv_f16_rows(
     )
 }
 
-/// Absmax-quantizes one `f32` row to int8 and broadcasts its scale.
+/// Absmax-quantizes one `f32` row to int8, one scale per 32-element block.
+///
+/// A block scale per 32 elements rather than one per row, so a single loud
+/// head cannot flatten the dynamic range of the heads stored beside it. The
+/// scale strip keeps its shape (`blocks_per_row` per row), so the cache layout
+/// is unchanged and only the values in it differ.
 pub fn store_kv_q8_row_broadcast(
     cuda: &Cuda,
     q_cache: &mut DeviceBuffer,
@@ -438,7 +443,9 @@ pub fn store_kv_pairs_f16(
     )
 }
 
-/// Absmax-quantizes a K/V pair to int8 and broadcasts both scales.
+/// Absmax-quantizes a K/V pair to int8, one scale per 32-element block.
+///
+/// See [`store_kv_q8_row_broadcast`] for the block scale.
 pub fn store_kv_pairs_q8_row_broadcast(
     cuda: &Cuda,
     k_q8: &mut DeviceBuffer,

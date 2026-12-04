@@ -1148,8 +1148,10 @@ namespace
 
     const int kv_head = (h * a.kv_heads) / a.n_head;
     const size_t head_off = static_cast<size_t>(kv_head) * a.head_dim;
-    const int scale_blocks = a.head_dim >> 5;
     const int scale_stride = a.kv_stride >> 5;
+    // The store writes one scale per 32-element block of the whole row, so the
+    // block index is taken from the row-wide element index. Indexing per head
+    // would only agree when the head dimension is a multiple of 32.
     const bool use_ring = a.cache_len > 0 && a.cache_len < (a.pos + 1);
     const bool kq8 = a.use_q8_k != 0;
     const bool vq8 = a.use_q8_v != 0;
@@ -1199,15 +1201,13 @@ namespace
       const int cache_pos = use_ring ? (t % a.cache_len) : t;
       const size_t kv_base =
           static_cast<size_t>(cache_pos) * a.kv_stride + head_off;
-      const size_t scale_base =
-          static_cast<size_t>(cache_pos) * scale_stride +
-          static_cast<size_t>(kv_head) * scale_blocks;
+      const size_t scale_base = static_cast<size_t>(cache_pos) * scale_stride;
 
       float dot = 0.0f;
       if constexpr (ELEMS > 0)
       {
         // One 32-element scale block covers a lane's whole window.
-        const size_t scale_index = scale_base + (d0 >> 5);
+        const size_t scale_index = scale_base + ((head_off + d0) >> 5);
         float kvals[ELEMS];
         if (kq8)
         {
@@ -1230,7 +1230,7 @@ namespace
         {
           dot = fmaf(q_s[d],
                      static_cast<float>(a.cache_k_q8[kv_base + d]) *
-                         a.cache_k_scales[scale_base + (d >> 5)],
+                         a.cache_k_scales[scale_base + ((head_off + d) >> 5)],
                      dot);
         }
       }
@@ -1256,7 +1256,7 @@ namespace
 
       if constexpr (ELEMS > 0)
       {
-        const size_t scale_index = scale_base + (d0 >> 5);
+        const size_t scale_index = scale_base + ((head_off + d0) >> 5);
         float vvals[ELEMS];
         if (vq8)
         {
@@ -1278,7 +1278,7 @@ namespace
         for (int d = sub; d < a.head_dim; d += LANES)
         {
           const float vd = static_cast<float>(a.cache_v_q8[kv_base + d]) *
-                           a.cache_v_scales[scale_base + (d >> 5)];
+                           a.cache_v_scales[scale_base + ((head_off + d) >> 5)];
           acc_s[d] = fmaf(acc_s[d], alpha, beta * vd);
         }
       }
@@ -1554,9 +1554,10 @@ extern "C"
     }
     __syncthreads();
 
-    // Reusable constants for block-wise indexing
-    const int blocks_per_head = head_dim / 32;
+    // Reusable constants for block-wise indexing. One scale per 32-element
+    // block of the whole row, indexed from the row-wide element index.
     const int scale_stride = kv_stride / 32;
+    const size_t head_block = static_cast<size_t>(kv_head) * head_dim;
 
     const bool use_ring = cache_len > 0 && cache_len < (pos + 1);
 
@@ -1565,9 +1566,7 @@ extern "C"
       const int cache_pos = use_ring ? (t % cache_len) : t;
       const size_t kv_base =
           static_cast<size_t>(cache_pos) * kv_stride + static_cast<size_t>(kv_head) * head_dim;
-      const size_t head_scale_base =
-          static_cast<size_t>(cache_pos) * scale_stride +
-          static_cast<size_t>(kv_head) * blocks_per_head;
+      const size_t head_scale_base = static_cast<size_t>(cache_pos) * scale_stride;
 
       // --- 1. Dot Product (Q @ K) ---
       float dot_part = 0.0f;
@@ -1576,7 +1575,7 @@ extern "C"
         const int8_t *k_q8 = cache_k_q8 + kv_base;
         for (int d = tid; d < head_dim; d += blockDim.x)
         {
-          float k_scale = cache_k_scales[head_scale_base + (d / 32)];
+          float k_scale = cache_k_scales[head_scale_base + ((head_block + d) >> 5)];
           dot_part += qh[d] * (static_cast<float>(k_q8[d]) * k_scale);
         }
       }
@@ -1627,7 +1626,7 @@ extern "C"
           float v_val;
           if (use_q8_v_cache)
           {
-            float v_scale = cache_v_scales[head_scale_base + (tid / 32)];
+            float v_scale = cache_v_scales[head_scale_base + ((head_block + tid) >> 5)];
             v_val = static_cast<float>(cache_v_q8[kv_base + tid]) * v_scale;
           }
           else
@@ -1644,7 +1643,7 @@ extern "C"
           float v_val;
           if (use_q8_v_cache)
           {
-            float v_scale = cache_v_scales[head_scale_base + (d / 32)];
+            float v_scale = cache_v_scales[head_scale_base + ((head_block + d) >> 5)];
             v_val = static_cast<float>(cache_v_q8[kv_base + d]) * v_scale;
           }
           else

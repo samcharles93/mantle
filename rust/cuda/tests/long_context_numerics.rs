@@ -18,7 +18,10 @@
 //! address; the device tests pin the fixes; the model test quotes the result
 //! per layer at the two positions the brief names.
 
-use mantle_cuda::{Cuda, DeviceBuffer, apply_rope_inplace, apply_rope_pair, apply_rope_rows};
+use mantle_cuda::{
+    Cuda, DType, DeviceBuffer, apply_rope_inplace, apply_rope_pair, apply_rope_rows,
+    store_kv_q8_row_broadcast,
+};
 use mantle_testkit::{max_abs_diff, skip};
 
 /// The positions the brief calls out. The `f32` angle has to be visibly wrong
@@ -49,6 +52,10 @@ fn device_or_skip() -> Option<Cuda> {
     }
 }
 
+fn alloc(cuda: &Cuda, dtype: DType, len: usize) -> DeviceBuffer {
+    cuda.alloc_typed(dtype, len)
+        .unwrap_or_else(|error| panic!("alloc {len} {dtype:?}: {error}"))
+}
 
 fn upload_f32(cuda: &Cuda, values: &[f32]) -> DeviceBuffer {
     match cuda.alloc_from(values) {
@@ -139,6 +146,27 @@ fn the_f32_angle_loses_a_milliradian_by_ten_thousand() {
 /// is 30/127, so the quiet head's 0.01 reconstructs as zero; its own block scale
 /// keeps it. Pure host arithmetic: the device test below checks the kernel
 /// writes exactly these block scales.
+#[test]
+fn a_row_scale_destroys_a_quiet_block() {
+    let quiet = 0.01f32;
+    let loud = 30.0f32;
+    let row_scale = loud / 127.0;
+    let block_scale = quiet / 127.0;
+    let row_quantized = (quiet / row_scale + 0.5).trunc() * row_scale;
+    let block_quantized = (quiet / block_scale + 0.5).trunc() * block_scale;
+    let row_error = (row_quantized - quiet).abs();
+    let block_error = (block_quantized - quiet).abs();
+    println!("quiet block: row scale error {row_error:e}, block scale error {block_error:e}");
+    assert!(
+        row_error > 0.9 * quiet,
+        "a row scale should erase a quiet block beside a 30.0 outlier"
+    );
+    assert!(
+        block_error <= 0.5 * block_scale,
+        "a block scale should keep half a step of {block_scale:e}, got {block_error:e}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // A. Device RoPE against the CPU path
 // ---------------------------------------------------------------------------
@@ -247,6 +275,89 @@ fn rope_rows_matches_the_cpu_path_at_long_positions() {
 // ---------------------------------------------------------------------------
 // B. The device store writes one scale per 32-element block
 // ---------------------------------------------------------------------------
+
+#[test]
+fn q8_kv_store_writes_one_scale_per_block() {
+    let Some(cuda) = device_or_skip() else { return };
+    // Qwen3 0.6B's KV geometry: eight KV heads of 128, so 1024 per row and 32
+    // blocks. Head 0 is an outlier, the rest are quiet, which is the case the
+    // row broadcast handled worst.
+    let (kv_heads, head_dim) = (8usize, 128usize);
+    let kv_stride = kv_heads * head_dim;
+    let blocks = kv_stride / 32;
+    let mut src = vec![0.01f32; kv_stride];
+    src[0] = 30.0;
+    src[1] = -12.0;
+    src[kv_stride - 1] = 0.02;
+
+    let mut q8 = alloc(&cuda, DType::I8, kv_stride);
+    let mut scales = alloc(&cuda, DType::F32, blocks);
+    let src_device = upload_f32(&cuda, &src);
+    store_kv_q8_row_broadcast(
+        &cuda,
+        &mut q8,
+        &mut scales,
+        &src_device,
+        0,
+        kv_stride,
+        blocks,
+    )
+    .expect("store q8 row");
+
+    let got_scales = download_f32(&cuda, &scales, blocks);
+    let mut worst_scale_delta = 0.0f32;
+    for (block, got) in got_scales.iter().enumerate() {
+        let base = block * 32;
+        let absmax = src[base..base + 32]
+            .iter()
+            .fold(0.0f32, |acc, value| acc.max(value.abs()));
+        let want = absmax / 127.0;
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "block {block}: scale {got} is not absmax/127 ({want})"
+        );
+        worst_scale_delta = worst_scale_delta.max((got - want).abs());
+    }
+    // A per-block store cannot write the same value everywhere on this row: the
+    // outlier block's scale is three orders of magnitude above a quiet one.
+    let distinct = got_scales
+        .iter()
+        .filter(|value| **value != got_scales[0])
+        .count();
+    assert!(
+        distinct > 0,
+        "every block carries the same scale, so the row broadcast is still in place"
+    );
+    println!(
+        "q8 store: {blocks} blocks, max |scale - absmax/127| {worst_scale_delta:e}, \
+         {distinct} blocks differ from block 0"
+    );
+
+    // The quantised bytes reconstruct their own block to within half a step,
+    // which a row scale cannot do for the quiet blocks (see the host test).
+    cuda.synchronize().expect("sync");
+    let mut got_q = vec![0i8; kv_stride];
+    q8.download_i8(&cuda, &mut got_q).expect("download i8");
+    let mut worst_reconstruction = 0.0f32;
+    for (block, scale) in got_scales.iter().enumerate() {
+        let scale = *scale;
+        for offset in 0..32 {
+            let index = block * 32 + offset;
+            let rebuilt = f32::from(got_q[index]) * scale;
+            let error = (rebuilt - src[index]).abs();
+            assert!(
+                error <= 0.5 * scale * 1.0001,
+                "block {block} element {index}: {rebuilt} against {} is {error:e} out, over half \
+                 the block step {:e}",
+                src[index],
+                0.5 * scale
+            );
+            worst_reconstruction = worst_reconstruction.max(error);
+        }
+    }
+    println!("q8 store: max reconstruction error {worst_reconstruction:e}");
+}
 
 // ---------------------------------------------------------------------------
 // C. The ring flag
