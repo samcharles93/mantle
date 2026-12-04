@@ -475,6 +475,19 @@ fn add64(a: u64, b: u64, carry: u64) -> (u64, u64) {
     (sum as u64, (sum >> 64) as u64)
 }
 
+/// `a << n` with Go's semantics for a count of 64 or more: zero, not a panic
+/// and not a masked wrap. `trig_reduce` shifts by exactly 64 whenever a
+/// `mPi4` digit window lands on a word boundary, and by 65 when the product
+/// has no set bit.
+fn shl64(a: u64, n: u32) -> u64 {
+    if n >= 64 { 0 } else { a << n }
+}
+
+/// `a >> n`, same Go semantics as [`shl64`].
+fn shr64(a: u64, n: u32) -> u64 {
+    if n >= 64 { 0 } else { a >> n }
+}
+
 fn trig_reduce(x: f64) -> (u64, f64) {
     let pi4 = PI / 4.0;
     if x < pi4 {
@@ -487,9 +500,10 @@ fn trig_reduce(x: f64) -> (u64, f64) {
 
     let digit = ((exp + 61) / 64) as usize;
     let bitshift = ((exp + 61) % 64) as u32;
-    let z0 = (MPI4[digit] << bitshift) | (MPI4[digit + 1] >> (64 - bitshift));
-    let z1 = (MPI4[digit + 1] << bitshift) | (MPI4[digit + 2] >> (64 - bitshift));
-    let z2 = (MPI4[digit + 2] << bitshift) | (MPI4[digit + 3] >> (64 - bitshift));
+    let anti = 64 - bitshift;
+    let z0 = shl64(MPI4[digit], bitshift) | shr64(MPI4[digit + 1], anti);
+    let z1 = shl64(MPI4[digit + 1], bitshift) | shr64(MPI4[digit + 2], anti);
+    let z2 = shl64(MPI4[digit + 2], bitshift) | shr64(MPI4[digit + 3], anti);
 
     let (z2hi, _) = mul64(z2, ix);
     let (z1hi, z1lo) = mul64(z1, ix);
@@ -499,16 +513,13 @@ fn trig_reduce(x: f64) -> (u64, f64) {
 
     let mut j = hi >> 61;
     hi = (hi << 3) | (lo >> 61);
-    let lz = hi.leading_zeros() as u64;
-    let e = (BIAS as u64).wrapping_sub(lz + 1);
+    let lz = hi.leading_zeros();
     let shift = lz + 1;
-    let shifted_hi = if shift >= 64 { 0 } else { hi << shift };
-    let shifted_lo = if 64 - shift >= 64 {
-        0
-    } else {
-        lo >> (64 - shift)
-    };
-    hi = (shifted_hi | shifted_lo) >> (64 - EXPONENT_SHIFT as u64);
+    let e = (BIAS as u64).wrapping_sub(u64::from(shift));
+    hi = shr64(
+        shl64(hi, shift) | shr64(lo, 64u32.wrapping_sub(shift)),
+        64 - EXPONENT_SHIFT,
+    );
     hi |= e << EXPONENT_SHIFT;
     let mut z = f64::from_bits(hi);
     if j & 1 == 1 {
@@ -953,6 +964,50 @@ mod tests {
             let (s, c) = sincos(x);
             assert_eq!(s.to_bits(), sin(x).to_bits(), "sin {x}");
             assert_eq!(c.to_bits(), cos(x).to_bits(), "cos {x}");
+        }
+    }
+
+    #[test]
+    fn sin_cos_reduce_past_the_word_boundary() {
+        // `exp + 61` is a multiple of 64 for inputs in [2^55, 2^56): the mPi4
+        // digit window starts on a word boundary and the reduction shifts by
+        // zero and by exactly 64. Expectations are the correctly rounded
+        // doubles, from `mpmath` at 50 digits.
+        let x = 2f64.powi(55);
+        for (x, want_sin, want_cos) in [
+            (x, -0.792078440790828f64, -0.6104193178745008f64),
+            (x * 1.5, -0.1981661826621556, 0.980168436570526),
+            (x * 1.25, 0.9368235985056117, -0.34980215162716843),
+            // A control one exponent below the boundary, where the window is
+            // not word aligned.
+            (1e17, -0.4645301048353727, -0.8855573282976307),
+        ] {
+            let got_sin = sin(x);
+            let got_cos = cos(x);
+            assert!(
+                (got_sin - want_sin).abs() <= 1e-15,
+                "sin({x:e}) = {got_sin}, want {want_sin}"
+            );
+            assert!(
+                (got_cos - want_cos).abs() <= 1e-15,
+                "cos({x:e}) = {got_cos}, want {want_cos}"
+            );
+            let (s, c) = sincos(x);
+            assert_eq!(s.to_bits(), got_sin.to_bits(), "sincos sin {x:e}");
+            assert_eq!(c.to_bits(), got_cos.to_bits(), "sincos cos {x:e}");
+        }
+    }
+
+    #[test]
+    fn sin_cos_are_total_over_the_reduced_range() {
+        // Every finite input the kernel reduction accepts yields a value in
+        // [-1, 1], including the exponents whose digit window is word aligned.
+        for e in 29..=1023u64 {
+            let x = f64::from_bits(((e + 1023) << EXPONENT_SHIFT) | 0x1234_5678_9abc_u64);
+            let s = sin(x);
+            let c = cos(x);
+            assert!(s.is_finite() && s.abs() <= 1.0, "sin({x:e}) = {s}");
+            assert!(c.is_finite() && c.abs() <= 1.0, "cos({x:e}) = {c}");
         }
     }
 
