@@ -350,6 +350,9 @@ pub struct Model {
     pub(crate) max_batch: usize,
     pub(crate) prefill_stats: PrefillStats,
     pub(crate) prefill_fallbacks: u64,
+    /// Output-head runs, which is how a caller counts vocabulary projections
+    /// rather than timing them.
+    pub(crate) lm_head_runs: u64,
     /// Opt-in hidden-tap capture for the current forward (Go's `HiddenTaps`).
     pub(crate) hidden_taps: HiddenTaps,
 }
@@ -385,6 +388,7 @@ impl Model {
             max_batch,
             prefill_stats: PrefillStats::default(),
             prefill_fallbacks: 0,
+            lm_head_runs: 0,
             hidden_taps: HiddenTaps::default(),
         })
     }
@@ -482,6 +486,22 @@ impl Model {
         self.run_token::<dyn TraceSink>(tok, None, Some(input))
     }
 
+    /// One autoregressive step without the output head: the residual stream,
+    /// the caches and the position all advance exactly as [`Self::forward_token`]
+    /// leaves them, and the vocabulary projection is not run.
+    ///
+    /// [`Self::prefill`] uses it for every prompt position whose logits are
+    /// thrown away. `input` replaces the position's row when it is `Some`, the
+    /// same contract as [`Self::forward_token_with_embed`].
+    pub(crate) fn forward_token_no_logits(
+        &mut self,
+        tok: i32,
+        input: Option<&[f32]>,
+    ) -> Result<(), ForwardError> {
+        self.run_token_inner::<dyn TraceSink>(tok, None, input, false)?;
+        Ok(())
+    }
+
     /// Advance the model through a prompt and return the logits of the final
     /// position.
     ///
@@ -555,6 +575,13 @@ impl Model {
         self.prefill_fallbacks
     }
 
+    /// Number of vocabulary projections this model has run. A prompt reports
+    /// one per prefill, whatever its length, because only the final position's
+    /// logits are kept.
+    pub fn lm_head_runs(&self) -> u64 {
+        self.lm_head_runs
+    }
+
     pub fn max_batch(&self) -> usize {
         self.max_batch
     }
@@ -588,14 +615,26 @@ impl Model {
         self.run_token(tok, Some(trace), None)
     }
 
-    /// The token loop. `trace` is the only capture switch: `None` costs one
-    /// test per capture site and no other work. `input` replaces the position's
-    /// input row when it is `Some`.
+    /// The token loop with the output head. `trace` is `None` for the plain
+    /// path and `input` replaces the position's input row when it is `Some`.
     fn run_token<T: TraceSink + ?Sized>(
+        &mut self,
+        tok: i32,
+        trace: Option<&mut T>,
+        input: Option<&[f32]>,
+    ) -> Result<Vec<f32>, ForwardError> {
+        self.run_token_inner(tok, trace, input, true)
+    }
+
+    /// The token loop. `trace` is the only capture switch: `None` costs one
+    /// test per capture site and no other work. `want_logits` false skips the
+    /// output norm and the vocabulary projection and returns an empty vector.
+    fn run_token_inner<T: TraceSink + ?Sized>(
         &mut self,
         tok: i32,
         mut trace: Option<&mut T>,
         input: Option<&[f32]>,
+        want_logits: bool,
     ) -> Result<Vec<f32>, ForwardError> {
         if tok < 0 || tok as usize >= self.dims.vocab {
             return Err(ForwardError::TokenOutOfRange {
@@ -634,6 +673,10 @@ impl Model {
             }
         }
 
+        if !want_logits {
+            self.pos += 1;
+            return Ok(Vec::new());
+        }
         self.output_head()?;
         self.pos += 1;
         let logits = {
@@ -759,6 +802,7 @@ impl Model {
     }
 
     fn output_head(&mut self) -> Result<(), ForwardError> {
+        self.lm_head_runs += 1;
         let eps = self.instance.rms_epsilon;
         let hidden = self.dims.hidden;
         let vocab = self.dims.vocab;

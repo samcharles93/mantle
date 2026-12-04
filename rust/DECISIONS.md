@@ -554,3 +554,31 @@ pool like its siblings (its own test pins the count against the physical cores
 in a fresh process per batch size). Wide `ffn_down` projections run the batched
 GEMM, pinned by a test against `gemma-4-E4B-it.k4`'s 10240-column row, which is
 the narrowest corpus model to cross the old cap.
+
+## ADR-022: Prefill refuses only what it cannot batch, and the fallback skips the head
+
+Status: accepted (2026-12-04).
+
+Context: the batched prefill gate refused several families outright, so they ran
+one token per prompt position, and each of those positions computed and then
+threw away a full-vocabulary output head. `gemma-4-E2B-it.k4` (262144 rows over
+1536 hidden) and `Qwen3.5-0.8B` (248320 over 1024) both took that path.
+
+Decision: the per-token fallback runs the output head only for the final
+position, because the caller keeps only that position's logits. Two gate
+refusals go away with it: a layer whose Q/K/V projections carry a bias, and a
+layer with no rotation. The batched attention block adds the bias to the
+projection before q/k norm and the rotation, which is where the per-token path
+adds it, and it already skipped the rotation when `layer.no_rope` is set. Every
+other refusal stays: Gemma 4's block, Gated DeltaNet, Mamba, hybrid layer types,
+MoE and heterogeneous layer widths all need a batched block that does not exist,
+and opening the gate for them would hand a wrong kernel the prompt.
+
+Consequences: `Model::lm_head_runs` counts vocabulary projections so a prompt's
+head count is asserted rather than timed; a refused prompt of `n` positions adds
+one, and `forward_token` adds one each. `tests` hold the widened batch to the
+per-token path bit for bit by patching a loaded instance with a bias and with
+alternating `no_rope`, so no checkpoint with either feature is needed to keep
+that block honest. A corpus census at this commit shows every remaining refusal
+is structural: five gemma-4 containers, three Qwen3.5, Falcon-H1-Tiny and
+granite-4.0-350M.
