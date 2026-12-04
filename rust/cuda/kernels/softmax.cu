@@ -101,7 +101,7 @@ __global__ void quant_matvec_k4_f32_rows_kernel(
       // scales here would serialise the nibble load behind them.
       const uint8_t u6 = __ldg(sub_scales + blk) & 0x3F;
       const float super_scale = f16_to_f32(
-          __ldg(super_scales_f16 + row * super_blocks_per_row + (b >> 3)));
+          __ldg(super_scales_f16 + static_cast<size_t>(row) * super_blocks_per_row + (b >> 3)));
       const uint4 qv = __ldg(reinterpret_cast<const uint4 *>(q_data) + blk);
       const uint32_t words[4] = {qv.x, qv.y, qv.z, qv.w};
       float dot = 0.0f;

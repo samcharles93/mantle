@@ -19,16 +19,16 @@ use mantle_cuda::{
     deltanet_l2norm, deltanet_recurrent, dequantize_k4_to_f16, dequantize_q4_to_f16,
     fused_rmsnorm_matvec_bf16, fused_rmsnorm_matvec_f32, gelu_exact_bias, gelu_mul,
     layer_norm_rows, logit_softcap, mamba_depthwise_conv, mamba_dt_softplus_clamp, mamba_ssm_scan,
-    moe_accumulate, moe_router, quant_batch_mma_supported, quant_matvec_cached_batch,
-    quant_matvec_cached_batch_dp4a, quant_matvec_cached_batch_mma,
-    quant_matvec_cached_batch_mma_hilo, quant_matvec_int8_blocks, quant_matvec_k4,
-    quant_matvec_k4_batch, quant_matvec_k4_batch_dp4a, quant_matvec_q4, quant_matvec_q4_batch,
-    quant_matvec_q4_batch_dp4a, rmsnorm, rmsnorm_batched, rmsnorm_batched_pair, rmsnorm_gated,
-    rmsnorm_residual, round_bf16, scale_add, scale_f32_in_place, scale_round_bf16,
-    shortconv_depthwise, shortconv_depthwise_batch, shortconv_state_rotate, silu_f32_in_place,
-    silu_mul, softmax_rows, store_kv_f16_row, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
-    store_kv_q8_row_broadcast, transpose_3d, vision_attn_segments, vision_conv2d_gated,
-    vision_rope,
+    moe_accumulate, moe_router, quant_batch_mma_supported, quant_decode_dp4a,
+    quant_decode_quantize_x, quant_matvec_cached_batch, quant_matvec_cached_batch_dp4a,
+    quant_matvec_cached_batch_mma, quant_matvec_cached_batch_mma_hilo, quant_matvec_int8_blocks,
+    quant_matvec_k4, quant_matvec_k4_batch, quant_matvec_k4_batch_dp4a, quant_matvec_q4,
+    quant_matvec_q4_batch, quant_matvec_q4_batch_dp4a, rmsnorm, rmsnorm_batched,
+    rmsnorm_batched_pair, rmsnorm_gated, rmsnorm_residual, round_bf16, scale_add,
+    scale_f32_in_place, scale_round_bf16, shortconv_depthwise, shortconv_depthwise_batch,
+    shortconv_state_rotate, silu_f32_in_place, silu_mul, softmax_rows, store_kv_f16_row,
+    store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast, store_kv_q8_row_broadcast, transpose_3d,
+    vision_attn_segments, vision_conv2d_gated, vision_rope,
 };
 
 const ROUNDS: usize = 7;
@@ -224,6 +224,12 @@ fn main() {
         let mut y = b.alloc(DType::F32, rows);
         b.add("quant_matvec_q8", "2048x2048", 100, || {
             quant_matvec_int8_blocks(&cuda, &q8d, &q8sd, &xd, &mut y, rows, bpr, cols)
+        });
+        let mut xq = b.alloc(DType::I8, bpr * 32);
+        let mut xs = b.alloc(DType::F32, bpr);
+        quant_decode_quantize_x(&cuda, &mut xq, &mut xs, &xd, cols, bpr).expect("quantize x");
+        b.add("quant_decode_dp4a", "2048x2048", 100, || {
+            quant_decode_dp4a(&cuda, &q8d, &q8sd, &xq, &xs, &mut y, rows, bpr, cols)
         });
         let q4 = read_bytes(&inputs.join("quant_matvec_q4_q.bin"));
         let q4s = read_u16(&inputs.join("quant_matvec_q4_scales.bin"));

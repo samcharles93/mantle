@@ -276,21 +276,24 @@ __global__ void quantize_x_blocks_kernel(
     int cols,
     int blocksPerRow
 ) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total = n * blocksPerRow;
-    if (idx >= total) return;
-    const int row = idx / blocksPerRow;
-    const int b = idx % blocksPerRow;
-    const int base = row * cols + b * 32;
-    const int len = min(32, cols - b * 32);
-    float maxAbs = 0.0f;
-    for (int i = 0; i < len; i++) maxAbs = fmaxf(maxAbs, fabsf(x[base + i]));
-    const float scale = maxAbs / 127.0f;
-    xsc[idx] = scale;
-    for (int i = 0; i < len; i++) {
-        float v = (scale > 0.0f) ? x[base + i] / scale : 0.0f;
-        v = fminf(fmaxf(v, -127.0f), 127.0f);
-        xq[base + i] = (int8_t)__float2int_rn(v);
+    const int row = blockIdx.x;
+    if (row >= n) return;
+    const size_t bStride = static_cast<size_t>(gridDim.y) * blockDim.x;
+    for (size_t b = static_cast<size_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+         b < static_cast<size_t>(blocksPerRow); b += bStride) {
+        const size_t idx = static_cast<size_t>(row) * blocksPerRow + b;
+        const size_t base = static_cast<size_t>(row) * cols + b * 32;
+        const int len = static_cast<int>(
+            min(static_cast<size_t>(32), static_cast<size_t>(cols) - b * 32));
+        float maxAbs = 0.0f;
+        for (int i = 0; i < len; i++) maxAbs = fmaxf(maxAbs, fabsf(x[base + i]));
+        const float scale = maxAbs / 127.0f;
+        xsc[idx] = scale;
+        for (int i = 0; i < len; i++) {
+            float v = (scale > 0.0f) ? x[base + i] / scale : 0.0f;
+            v = fminf(fmaxf(v, -127.0f), 127.0f);
+            xq[base + i] = (int8_t)__float2int_rn(v);
+        }
     }
 }
 
@@ -307,44 +310,47 @@ __global__ void quantize_x_blocks_hi_lo_kernel(
     int cols,
     int blocksPerRow
 ) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total = n * blocksPerRow;
-    if (idx >= total) return;
-    const int row = idx / blocksPerRow;
-    const int b = idx % blocksPerRow;
-    const int base = row * cols + b * 32;
-    const int len = min(32, cols - b * 32);
-    float maxAbs = 0.0f;
-    for (int i = 0; i < len; i++) maxAbs = fmaxf(maxAbs, fabsf(x[base + i]));
-    const float scale1 = maxAbs / 127.0f;
-    float maxRes = 0.0f;
-    for (int i = 0; i < len; i++) {
-        const float v = x[base + i];
-        int q = 0;
-        if (scale1 > 0.0f) {
-            const float s = fminf(fmaxf(v / scale1, -127.0f), 127.0f);
-            q = __float2int_rn(s);
+    const int row = blockIdx.x;
+    if (row >= n) return;
+    const size_t bStride = static_cast<size_t>(gridDim.y) * blockDim.x;
+    for (size_t b = static_cast<size_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+         b < static_cast<size_t>(blocksPerRow); b += bStride) {
+        const size_t idx = static_cast<size_t>(row) * blocksPerRow + b;
+        const size_t base = static_cast<size_t>(row) * cols + b * 32;
+        const int len = static_cast<int>(
+            min(static_cast<size_t>(32), static_cast<size_t>(cols) - b * 32));
+        float maxAbs = 0.0f;
+        for (int i = 0; i < len; i++) maxAbs = fmaxf(maxAbs, fabsf(x[base + i]));
+        const float scale1 = maxAbs / 127.0f;
+        float maxRes = 0.0f;
+        for (int i = 0; i < len; i++) {
+            const float v = x[base + i];
+            int q = 0;
+            if (scale1 > 0.0f) {
+                const float s = fminf(fmaxf(v / scale1, -127.0f), 127.0f);
+                q = __float2int_rn(s);
+            }
+            xq[base + i] = (int8_t)q;
+            maxRes = fmaxf(maxRes, fabsf(v - scale1 * (float)q));
         }
-        xq[base + i] = (int8_t)q;
-        maxRes = fmaxf(maxRes, fabsf(v - scale1 * (float)q));
-    }
-    const float scale2 = maxRes / 127.0f;
-    xsc[idx] = scale1;
-    xsc2[idx] = scale2;
-    for (int i = 0; i < len; i++) {
-        const float v = x[base + i];
-        int q1 = 0;
-        if (scale1 > 0.0f) {
-            const float s = fminf(fmaxf(v / scale1, -127.0f), 127.0f);
-            q1 = __float2int_rn(s);
+        const float scale2 = maxRes / 127.0f;
+        xsc[idx] = scale1;
+        xsc2[idx] = scale2;
+        for (int i = 0; i < len; i++) {
+            const float v = x[base + i];
+            int q1 = 0;
+            if (scale1 > 0.0f) {
+                const float s = fminf(fmaxf(v / scale1, -127.0f), 127.0f);
+                q1 = __float2int_rn(s);
+            }
+            int q2 = 0;
+            if (scale2 > 0.0f) {
+                const float r = v - scale1 * (float)q1;
+                const float s = fminf(fmaxf(r / scale2, -127.0f), 127.0f);
+                q2 = __float2int_rn(s);
+            }
+            xq2[base + i] = (int8_t)q2;
         }
-        int q2 = 0;
-        if (scale2 > 0.0f) {
-            const float r = v - scale1 * (float)q1;
-            const float s = fminf(fmaxf(r / scale2, -127.0f), 127.0f);
-            q2 = __float2int_rn(s);
-        }
-        xq2[base + i] = (int8_t)q2;
     }
 }
 
@@ -835,26 +841,37 @@ __global__ void __launch_bounds__(MMA_HL_THREADS) quant_matmul_mma_hilo_kernel(
 #endif
 }
 
+static dim3 makeQuantizeGrid(int n, int blocksPerRow, int& qThreads) {
+    qThreads = 256;
+    if (blocksPerRow <= 64) qThreads = 64;
+    else if (blocksPerRow <= 128) qThreads = 128;
+    const size_t bTiles = (static_cast<size_t>(blocksPerRow) + qThreads - 1) / qThreads;
+    const unsigned gridY = static_cast<unsigned>(bTiles > 65535 ? 65535 : bTiles);
+    return dim3(static_cast<unsigned>(n), gridY);
+}
+
 template <typename WType>
 static int launchBatchF32(WType W, const float* x, float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
     const int blockSize = TILE_R * TILE_N;
     dim3 block(blockSize);
-    dim3 grid((rows + TILE_R - 1) / TILE_R, (n + TILE_N - 1) / TILE_N);
+    dim3 grid(static_cast<unsigned>((static_cast<size_t>(rows) + TILE_R - 1) / TILE_R),
+              static_cast<unsigned>((static_cast<size_t>(n) + TILE_N - 1) / TILE_N));
     quant_matvec_batch_f32_kernel<<<grid, block, 0, stream>>>(W, x, y, rows, n, cols, blocksPerRow);
     return cudaGetLastError();
 }
 
 template <typename WType>
 static int launchBatchDp4a(WType W, const float* x, int8_t* xq, float* xsc, float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
-    const int total = n * blocksPerRow;
-    const int qThreads = 256;
-    quantize_x_blocks_kernel<<<(total + qThreads - 1) / qThreads, qThreads, 0, stream>>>(x, xq, xsc, n, cols, blocksPerRow);
+    int qThreads = 0;
+    const dim3 qGrid = makeQuantizeGrid(n, blocksPerRow, qThreads);
+    quantize_x_blocks_kernel<<<qGrid, qThreads, 0, stream>>>(x, xq, xsc, n, cols, blocksPerRow);
     cudaError_t qe = cudaGetLastError();
     if (qe != cudaSuccess) return qe;
 
     const int blockSize = TILE_R * TILE_N;
     dim3 block(blockSize);
-    dim3 grid((rows + TILE_R - 1) / TILE_R, (n + TILE_N - 1) / TILE_N);
+    dim3 grid(static_cast<unsigned>((static_cast<size_t>(rows) + TILE_R - 1) / TILE_R),
+              static_cast<unsigned>((static_cast<size_t>(n) + TILE_N - 1) / TILE_N));
     quant_matvec_batch_dp4a_kernel<<<grid, block, 0, stream>>>(W, xq, xsc, y, rows, n, cols, blocksPerRow);
     return cudaGetLastError();
 }
@@ -875,36 +892,39 @@ __host__ int mantleCudaQuantBatchMMASupported(void) {
 
 template <typename WType>
 static int launchBatchMMA(WType W, const void* wPtr, const float* x, int8_t* xq, float* xsc, float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
-    if (cols != blocksPerRow * 32 || ((reinterpret_cast<uintptr_t>(wPtr) | reinterpret_cast<uintptr_t>(xq)) & 15) != 0 ||
+    if (static_cast<size_t>(cols) != static_cast<size_t>(blocksPerRow) * 32 ||
+        ((reinterpret_cast<uintptr_t>(wPtr) | reinterpret_cast<uintptr_t>(xq)) & 15) != 0 ||
         !mantleCudaQuantBatchMMASupported()) {
         return cudaErrorNotSupported;
     }
-    const int total = n * blocksPerRow;
-    const int qThreads = 256;
-    quantize_x_blocks_kernel<<<(total + qThreads - 1) / qThreads, qThreads, 0, stream>>>(x, xq, xsc, n, cols, blocksPerRow);
+    int qThreads = 0;
+    const dim3 qGrid = makeQuantizeGrid(n, blocksPerRow, qThreads);
+    quantize_x_blocks_kernel<<<qGrid, qThreads, 0, stream>>>(x, xq, xsc, n, cols, blocksPerRow);
     cudaError_t qe = cudaGetLastError();
     if (qe != cudaSuccess) return qe;
 
-    dim3 grid((rows + MMA_BM - 1) / MMA_BM, (n + MMA_BN - 1) / MMA_BN);
+    dim3 grid(static_cast<unsigned>((static_cast<size_t>(rows) + MMA_BM - 1) / MMA_BM),
+              static_cast<unsigned>((static_cast<size_t>(n) + MMA_BN - 1) / MMA_BN));
     quant_matmul_mma_kernel<<<grid, MMA_THREADS, 0, stream>>>(W, xq, xsc, y, rows, n, cols, blocksPerRow);
     return cudaGetLastError();
 }
 
 template <typename WType>
 static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t* xq, float* xsc, int8_t* xq2, float* xsc2, float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
-    if (cols != blocksPerRow * 32 ||
+    if (static_cast<size_t>(cols) != static_cast<size_t>(blocksPerRow) * 32 ||
         ((reinterpret_cast<uintptr_t>(wPtr) | reinterpret_cast<uintptr_t>(xq) | reinterpret_cast<uintptr_t>(xq2)) & 15) != 0 ||
         !mantleCudaQuantBatchMMASupported()) {
         return cudaErrorNotSupported;
     }
-    const int total = n * blocksPerRow;
-    const int qThreads = 256;
-    quantize_x_blocks_hi_lo_kernel<<<(total + qThreads - 1) / qThreads, qThreads, 0, stream>>>(
+    int qThreads = 0;
+    const dim3 qGrid = makeQuantizeGrid(n, blocksPerRow, qThreads);
+    quantize_x_blocks_hi_lo_kernel<<<qGrid, qThreads, 0, stream>>>(
         x, xq, xsc, xq2, xsc2, n, cols, blocksPerRow);
     cudaError_t qe = cudaGetLastError();
     if (qe != cudaSuccess) return qe;
 
-    dim3 grid((rows + MMA_HL_BM - 1) / MMA_HL_BM, (n + MMA_HL_BN - 1) / MMA_HL_BN);
+    dim3 grid(static_cast<unsigned>((static_cast<size_t>(rows) + MMA_HL_BM - 1) / MMA_HL_BM),
+              static_cast<unsigned>((static_cast<size_t>(n) + MMA_HL_BN - 1) / MMA_HL_BN));
     quant_matmul_mma_hilo_kernel<<<grid, MMA_HL_THREADS, 0, stream>>>(
         W, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow);
     return cudaGetLastError();

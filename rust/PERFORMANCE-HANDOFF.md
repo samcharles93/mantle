@@ -185,14 +185,19 @@ Each of these cost real time. They are facts about this tree, not opinions.
   that bar is a decision, not a detail.
 - Int index arithmetic in `kernels/*.cu` is guarded per argument, never per
   product: `dim()` (`src/lib.rs:804`) rejects an argument too big for an int, but
-  `rows * cols`, `nRows * qDim` and `cache_pos * kv_stride` can still wrap while
-  every argument is legal, and a `(size_t)` cast applied *after* the multiply
-  (`q + (size_t)(row * bpr) * 32`) hides it. Those three are `size_t` now, matching
-  `transpose_3d_f32_kernel` and the KV writers in `attn_fused.cu` and
-  `attn_prefill.cu`, which always were. `quant_batch.cu:280`,
-  `quant_decode.cu:114`, `shortconv.cu:173` and `rmsnorm.cu`'s `head * head_dim`
-  are still int: the largest value this corpus reaches is 3.2x to 8x under the
-  wrap, so they were left alone rather than reflowed.
+  `rows * cols`, `nRows * qDim`, `cache_pos * kv_stride`, strided loop bounds,
+  and host `(n + block - 1) / block` grid rounding can still wrap while every
+  argument is legal, and a `(size_t)` cast applied *after* the multiply
+  (`q + (size_t)(row * bpr) * 32`) hides it. Every remaining `int` index
+  product, strided loop, flat elementwise kernel, and host grid-rounding
+  calculation across `rust/cuda/kernels/*.cu` is now `size_t`, including
+  `quant_batch.cu` (2D grid over rows and blocks to avoid 64-bit div/mod),
+  `quant_decode.cu`, `softmax.cu`, `shortconv.cu`, `fused_rmsnorm_matvec.cu`,
+  and `rmsnorm.cu`. Interleaved A/B (min of five) for the quant changes stayed
+  noise-flat: `quant_decode_dp4a` 30297 to 30152 ns (-0.48%), `quant_matvec_k4`
+  29395 to 29489 ns (+0.32%), `quant_batch_cached/{f32,dp4a,mma,mma_hilo}`
+  -3.31% / +0.85% / +0.90% / +1.19%, `quant_batch_q4/{f32,dp4a}` +0.59% /
+  +0.23%, `quant_batch_k4/{f32,dp4a}` -0.03% / +0.90%.
 - The q4 decode matvec bench moved 11% on a pure type change to `row_block_base`
   (43813 to 38758 ns, interleaved A/B, min of five). Its codegen is sensitive to
   index width, so A/B it within one session rather than against

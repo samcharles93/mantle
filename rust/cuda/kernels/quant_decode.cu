@@ -1,3 +1,4 @@
+#include <climits>
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -54,15 +55,16 @@ __device__ __forceinline__ float qd_row_dot(const int8_t *__restrict__ q,
                                             const float *__restrict__ scales,
                                             const int8_t *__restrict__ xq,
                                             const float *__restrict__ xs,
-                                            int row_block_base, int full_blocks,
+                                            size_t row_block_base, int full_blocks,
                                             int blocks_per_row, int cols,
                                             int lane) {
   float sum = 0.0f;
-  const int8_t *wrow = q + (size_t)row_block_base * QD_BLOCK;
+  const int8_t *wrow = q + row_block_base * QD_BLOCK;
   int b = 0;
   for (; b + QD_BLOCKS_PER_STEP <= full_blocks; b += QD_BLOCKS_PER_STEP) {
-    const uint4 w = *reinterpret_cast<const uint4 *>(wrow + b * QD_BLOCK + lane * 16);
-    const uint4 x = *reinterpret_cast<const uint4 *>(xq + b * QD_BLOCK + lane * 16);
+    const size_t step_off = static_cast<size_t>(b) * QD_BLOCK + lane * 16;
+    const uint4 w = *reinterpret_cast<const uint4 *>(wrow + step_off);
+    const uint4 x = *reinterpret_cast<const uint4 *>(xq + step_off);
     const int blk = b + (lane >> 1);
     const float s = __ldg(scales + row_block_base + blk) * __ldg(xs + blk);
     sum = fmaf(s, static_cast<float>(qd_dot16(w, x)), sum);
@@ -75,8 +77,9 @@ __device__ __forceinline__ float qd_row_dot(const int8_t *__restrict__ q,
     const int blk_in_step = lane >> 1;
     if (blk_in_step < remaining) {
       const int blk = b + blk_in_step;
-      const uint4 w = *reinterpret_cast<const uint4 *>(wrow + blk * QD_BLOCK + half * 16);
-      const uint4 x = *reinterpret_cast<const uint4 *>(xq + blk * QD_BLOCK + half * 16);
+      const size_t blk_off = static_cast<size_t>(blk) * QD_BLOCK + half * 16;
+      const uint4 w = *reinterpret_cast<const uint4 *>(wrow + blk_off);
+      const uint4 x = *reinterpret_cast<const uint4 *>(xq + blk_off);
       const float s = __ldg(scales + row_block_base + blk) * __ldg(xs + blk);
       sum = fmaf(s, static_cast<float>(qd_dot16(w, x)), sum);
     }
@@ -111,7 +114,8 @@ __global__ void quant_decode_dp4a_kernel(const int8_t *__restrict__ q,
   if (row >= rows)
     return;
   const int full_blocks = min(blocks_per_row, cols >> 5);
-  const float sum = qd_row_dot(q, scales, xq, xs, row * blocks_per_row,
+  const float sum = qd_row_dot(q, scales, xq, xs,
+                               static_cast<size_t>(row) * blocks_per_row,
                                full_blocks, blocks_per_row, cols, lane);
   const float total = qd_warp_reduce_sum(sum);
   if (lane == 0)
@@ -158,8 +162,9 @@ __global__ void quant_decode_dp4a_multi_kernel(QuantDecodeSegArray sa,
 
   const int full_blocks = min(blocksPerRow, cols >> 5);
   const float sum =
-      qd_row_dot(segs[seg].q, segs[seg].scales, xq, xs, lrow * blocksPerRow,
-                 full_blocks, blocksPerRow, cols, lane);
+      qd_row_dot(segs[seg].q, segs[seg].scales, xq, xs,
+                 static_cast<size_t>(lrow) * blocksPerRow, full_blocks,
+                 blocksPerRow, cols, lane);
   const float total = qd_warp_reduce_sum(sum);
   if (lane == 0)
     segs[seg].y[lrow] = total;
@@ -175,8 +180,9 @@ __global__ void quant_decode_quantize_x_kernel(const float *__restrict__ x,
   const int blk = blockIdx.x;
   if (blk >= blocks_per_row)
     return;
-  const int base = blk * QD_BLOCK;
-  const int n = min(QD_BLOCK, cols - base);
+  const size_t base = static_cast<size_t>(blk) * QD_BLOCK;
+  const int n = static_cast<int>(
+      min(static_cast<size_t>(QD_BLOCK), static_cast<size_t>(cols) - base));
   const int lane = threadIdx.x;
 
   float value = 0.0f;
@@ -207,7 +213,7 @@ int mantleCudaQuantDecodeQuantizeX(const float *x, int8_t *xq, float *xs,
                                    cudaStream_t stream) {
   if (!x || !xq || !xs || cols <= 0 || blocksPerRow <= 0)
     return cudaErrorInvalidValue;
-  if (blocksPerRow * QD_BLOCK < cols)
+  if (static_cast<size_t>(blocksPerRow) * QD_BLOCK < static_cast<size_t>(cols))
     return cudaErrorInvalidValue;
   quant_decode_quantize_x_kernel<<<blocksPerRow, QD_WARP, 0, stream>>>(
       x, xq, xs, cols, blocksPerRow);
@@ -221,10 +227,11 @@ int mantleCudaQuantDecodeDp4a(const int8_t *q, const float *scales,
   if (!q || !scales || !xq || !xs || !y || rows <= 0 || blocksPerRow <= 0 ||
       cols <= 0)
     return cudaErrorInvalidValue;
-  if (blocksPerRow * QD_BLOCK < cols)
+  if (static_cast<size_t>(blocksPerRow) * QD_BLOCK < static_cast<size_t>(cols))
     return cudaErrorInvalidValue;
   const int threads = QD_ROWS_PER_BLOCK * QD_WARP;
-  const int grid = (rows + QD_ROWS_PER_BLOCK - 1) / QD_ROWS_PER_BLOCK;
+  const unsigned grid = static_cast<unsigned>(
+      (static_cast<size_t>(rows) + QD_ROWS_PER_BLOCK - 1) / QD_ROWS_PER_BLOCK);
   quant_decode_dp4a_kernel<<<grid, threads, 0, stream>>>(
       q, scales, xq, xs, y, rows, blocksPerRow, cols);
   return (int)cudaGetLastError();
@@ -240,14 +247,14 @@ int mantleCudaQuantDecodeDp4aMulti(
   if (nSegs < 1 || nSegs > QD_MAX_SEGS || !xq || !xs || cols <= 0 ||
       blocksPerRow <= 0)
     return cudaErrorInvalidValue;
-  if (blocksPerRow * QD_BLOCK < cols)
+  if (static_cast<size_t>(blocksPerRow) * QD_BLOCK < static_cast<size_t>(cols))
     return cudaErrorInvalidValue;
   QuantDecodeSegArray sa;
   const int8_t *qp[QD_MAX_SEGS] = {q0, q1, q2, q3};
   const float *sp[QD_MAX_SEGS] = {s0, s1, s2, s3};
   float *yp[QD_MAX_SEGS] = {y0, y1, y2, y3};
   const int rp[QD_MAX_SEGS] = {rows0, rows1, rows2, rows3};
-  int total = 0;
+  size_t total = 0;
   for (int i = 0; i < QD_MAX_SEGS; i++) {
     sa.seg[i] = QuantDecodeSeg{nullptr, nullptr, nullptr, 0};
   }
@@ -255,12 +262,15 @@ int mantleCudaQuantDecodeDp4aMulti(
     if (!qp[i] || !sp[i] || !yp[i] || rp[i] <= 0)
       return cudaErrorInvalidValue;
     sa.seg[i] = QuantDecodeSeg{qp[i], sp[i], yp[i], rp[i]};
-    total += rp[i];
+    total += static_cast<size_t>(rp[i]);
   }
+  if (total > static_cast<size_t>(INT_MAX))
+    return cudaErrorInvalidValue;
   sa.nSegs = nSegs;
-  sa.totalRows = total;
+  sa.totalRows = static_cast<int>(total);
   const int threads = QD_ROWS_PER_BLOCK * QD_WARP;
-  const int grid = (total + QD_ROWS_PER_BLOCK - 1) / QD_ROWS_PER_BLOCK;
+  const unsigned grid = static_cast<unsigned>(
+      (total + QD_ROWS_PER_BLOCK - 1) / QD_ROWS_PER_BLOCK);
   quant_decode_dp4a_multi_kernel<<<grid, threads, 0, stream>>>(sa, xq, xs,
                                                               cols,
                                                               blocksPerRow);
