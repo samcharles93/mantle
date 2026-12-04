@@ -891,6 +891,11 @@ pub struct DeviceModel {
     /// instead of the tiled kernel, as the reference does when the tiled
     /// kernel is unavailable.
     untiled_prefill_attention: bool,
+    /// Test hook: rows one batched prefill pass allocates for, capped; 0 uses
+    /// the whole prompt.
+    prefill_batch_rows_cap: usize,
+    /// Test hook: make the batch scratch allocation fail for real.
+    inject_batch_alloc_failure: bool,
     /// The engine architecture string (`HFConfig` detection), for callers that
     /// pick a chat template without loading a CPU instance.
     arch: String,
@@ -1058,6 +1063,8 @@ impl DeviceModel {
             pos: 0,
             prefill_stats: PrefillStats::default(),
             untiled_prefill_attention: false,
+            prefill_batch_rows_cap: 0,
+            inject_batch_alloc_failure: false,
             arch: config.arch.clone(),
             reset_error: None,
             residency: ResidencyReport {

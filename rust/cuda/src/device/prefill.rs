@@ -5,16 +5,25 @@
 //! supports: dense attention/SiLU layers (bf16, f32, q8, q4, k4 weights) and
 //! the LFM2/LFM3 short-conv block.
 //!
-//! # One batch, no chunks
+//! # Chunks
 //!
-//! The reference runs the whole prompt as one `[n, hidden]` batch: there is no
-//! chunk loop on CUDA (the chunking and the chunk-dependent BF16 threshold
-//! belong to the CPU path). A projection's kernel choice depends on `n`
-//! (`n >= 16` selects the tensor-core quant GEMM, and cuBLAS picks its
-//! algorithm from the shape), so splitting the prompt would change bits.
-//! `prefill` therefore does the same: one batch per call. A prompt that
-//! continues an earlier one (`position > 0`) is a second batch starting at that
-//! position, which is what the reference does for a second `PrefillTokens`.
+//! A prompt whose scratch allocates runs as one `[n, hidden]` batch. A
+//! projection's kernel choice depends on `n` (`n >= 16` selects the tensor-core
+//! quant GEMM, and cuBLAS picks its algorithm from the shape), so one batch is
+//! the only chunk-independent result.
+//!
+//! A prompt whose scratch does not allocate is split into chunks of the largest
+//! row count that does, found by halving because the scratch is linear in rows.
+//! Each chunk is one batch starting at the position the previous one ended at,
+//! so the KV cache, the short-conv state and RoPE all carry across; the logits
+//! are the last chunk's. [`PrefillStats`] reports both the chunk count and the
+//! row count. A prompt that continues an earlier one (`position > 0`) is
+//! likewise a batch starting at that position, which is what the reference does
+//! for a second `PrefillTokens`.
+//!
+//! Splitting changes bits, but only within the reassociation the projections
+//! already make on shape: the chunked result matches the single-shot one to the
+//! tolerance the tiled and per-row attention paths are held to.
 //!
 //! # Gate and fallback
 //!
@@ -68,6 +77,8 @@ pub struct PrefillStats {
     pub prompt_tokens: usize,
     /// Batches the prompt ran as: 1 when batched, 0 when it fell back.
     pub chunks: usize,
+    /// Rows each chunk was allocated for; 0 when it fell back.
+    pub chunk_rows: usize,
     /// Why the batched path was refused; `None` when it ran.
     pub fallback_reason: Option<String>,
 }
@@ -106,19 +117,42 @@ impl DeviceModel {
         if let Some(reason) = self.prefill_gate(n) {
             return self.prefill_token_by_token(tokens, reason);
         }
-        let mut batch = match Batch::new(&self.cuda, self, n) {
-            Ok(batch) => batch,
-            Err(error) => {
-                // No KV has been written yet; the per-token path is safe.
-                let reason = format!("batch scratch for {n} rows did not allocate: {error}");
-                return self.prefill_token_by_token(tokens, reason);
+        // One batch for the whole prompt when its scratch allocates, else the
+        // largest chunk that does. The scratch is linear in rows, so halving
+        // finds it in a few steps; at the tensor-core GEMM's 16-row minimum a
+        // batch has nothing left to win over the token-by-token path.
+        let mut rows = match self.prefill_batch_rows_cap {
+            0 => n,
+            cap => n.min(cap),
+        };
+        let mut batch = loop {
+            match Batch::new(&self.cuda, self, rows) {
+                Ok(batch) => break batch,
+                Err(_) if rows > QUANT_MMA_MIN_ROWS => rows = (rows / 2).max(QUANT_MMA_MIN_ROWS),
+                Err(error) => {
+                    // Not even the smallest chunk worth running allocates. No KV
+                    // has been written yet, and the failed allocation has already
+                    // cleared the CUDA error it raised, so the per-token path
+                    // reports its own failures; `error` is the smallest attempt's.
+                    let reason = format!("batch scratch for {n} rows did not allocate: {error}");
+                    return self.prefill_token_by_token(tokens, reason);
+                }
             }
         };
-        let logits = self.prefill_batched(tokens, &mut batch)?;
+        let rows = batch.n;
+        let mut chunks = 0;
+        let mut logits = Vec::new();
+        for chunk in tokens.chunks(rows) {
+            // The scratch is allocated for `rows`; `n` is what this pass runs.
+            batch.n = chunk.len();
+            logits = self.prefill_batched(chunk, &mut batch)?;
+            chunks += 1;
+        }
         self.prefill_stats = PrefillStats {
             batched: true,
             prompt_tokens: n,
-            chunks: 1,
+            chunks,
+            chunk_rows: rows,
             fallback_reason: None,
         };
         Ok(logits)
@@ -134,6 +168,20 @@ impl DeviceModel {
     #[doc(hidden)]
     pub fn force_untiled_prefill_attention(&mut self, on: bool) {
         self.untiled_prefill_attention = on;
+    }
+
+    /// Test hook: cap the rows one batched pass allocates for, so the chunk loop
+    /// runs without a real allocation failure. 0 removes the cap.
+    #[doc(hidden)]
+    pub fn cap_prefill_batch_rows(&mut self, rows: usize) {
+        self.prefill_batch_rows_cap = rows;
+    }
+
+    /// Test hook: make the batch scratch allocation fail for real, so the
+    /// token-by-token fallback runs after a genuine CUDA error.
+    #[doc(hidden)]
+    pub fn inject_batch_alloc_failure(&mut self, on: bool) {
+        self.inject_batch_alloc_failure = on;
     }
 
     /// The reference's `batchedPrefillEligible`, restricted to the conditions
@@ -216,6 +264,7 @@ impl DeviceModel {
             batched: false,
             prompt_tokens: tokens.len(),
             chunks: 0,
+            chunk_rows: 0,
             fallback_reason: Some(reason),
         };
         Ok(logits)
@@ -429,6 +478,12 @@ struct Batch {
 
 impl Batch {
     fn new(cuda: &Cuda, model: &DeviceModel, n: usize) -> Result<Self, CudaError> {
+        if model.inject_batch_alloc_failure {
+            // A request no device can satisfy. It fails the way an oversized
+            // batch scratch does, including the runtime error it leaves behind
+            // for the next launch to inherit.
+            cuda.alloc_u8(usize::MAX / 2)?;
+        }
         let dims = &model.dims;
         let hidden = dims.hidden;
         let widest = hidden.max(dims.max_ffn).max(dims.max_q_dim);

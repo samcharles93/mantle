@@ -220,10 +220,17 @@ impl Cuda {
             .ok_or_else(|| CudaError::invalid("cudaMalloc", "allocation size overflows usize"))?;
         let mut pointer: *mut c_void = std::ptr::null_mut();
         // SAFETY: `pointer` is a valid out-parameter and `bytes` was checked.
-        check(
-            unsafe { ffi::cudaMalloc(&mut pointer, bytes) },
-            "cudaMalloc",
-        )?;
+        let code = unsafe { ffi::cudaMalloc(&mut pointer, bytes) };
+        if code != ffi::CUDA_SUCCESS {
+            // The failure is reported by the returned error. Clear the runtime's
+            // last-error slot too: every kernel wrapper in `kernels/` returns
+            // `cudaGetLastError()`, so a stale entry here would make the next
+            // launch report this allocation's failure as its own.
+            // SAFETY: cudaGetLastError takes no arguments and only reads and
+            // resets the per-thread error slot.
+            let _ = unsafe { ffi::cudaGetLastError() };
+        }
+        check(code, "cudaMalloc")?;
         Ok(DeviceBuffer {
             pointer,
             len,

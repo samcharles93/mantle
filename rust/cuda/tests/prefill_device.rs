@@ -372,37 +372,45 @@ fn untiled_attention_fallbacks_agree_with_tiled() {
     );
 }
 
-/// The attention tile is 32 query vectors, so a KV group of 5 (granite-4.2-3b:
-/// 40 query heads over 8 KV heads) does not divide it. That layout used to be
-/// refused and took the row-at-a-time attention; it now takes the tile, and the
-/// logits agree with the fallback within [`MAX_FALLBACK_REL_DELTA`]. The
-/// divisible group (qwen3: 16 over 8, group 2) is the control.
-fn tiled_versus_untiled(model_file: &str, prompt: &[u32]) {
+/// Loads `model_file` for a test that needs no fixtures, with `max_context`.
+/// `None` when the model or the device is absent, or when it does not fit.
+fn load_direct(model_file: &str, max_context: usize) -> Option<DeviceModel> {
     let path = model_path(model_file);
     if !path.exists() {
         mantle_testkit::skip!("skipping {model_file}: {} does not exist", path.display());
-        return;
+        return None;
     }
-    let Some(cuda) = device_or_skip() else { return };
+    let cuda = device_or_skip()?;
     let options = DeviceOptions {
-        max_context: 256,
+        max_context,
         vram_budget: None,
         int8_decode: Int8Decode::Exact,
         // Ambient `MANTLE_CUDA_GRAPHS` must not decide what this compares.
         graph_replay: false,
         ..DeviceOptions::default()
     };
-    let mut model = match DeviceModel::load(cuda, &path, &options) {
-        Ok(model) => model,
+    match DeviceModel::load(cuda, &path, &options) {
+        Ok(model) => Some(model),
         Err(DeviceError::InsufficientVram { needed, free }) => {
             eprintln!(
                 "{model_file}: DEFERRED, needs {} MiB and {} MiB are free",
                 needed / 1048576,
                 free / 1048576,
             );
-            return;
+            None
         }
         Err(other) => panic!("load {model_file}: {other}"),
+    }
+}
+
+/// The attention tile is 32 query vectors, so a KV group of 5 (granite-4.2-3b:
+/// 40 query heads over 8 KV heads) does not divide it. That layout used to be
+/// refused and took the row-at-a-time attention; it now takes the tile, and the
+/// logits agree with the fallback within [`MAX_FALLBACK_REL_DELTA`]. The
+/// divisible group (qwen3: 16 over 8, group 2) is the control.
+fn tiled_versus_untiled(model_file: &str, prompt: &[u32]) {
+    let Some(mut model) = load_direct(model_file, 256) else {
+        return;
     };
     let tiled = model.prefill(prompt).expect("tiled prefill");
     let stats = model.last_prefill().clone();
@@ -464,4 +472,141 @@ fn prefill_rejects_what_it_cannot_run_without_touching_state() {
         other => panic!("expected TokenOutOfRange, got {:?}", other.map(|v| v.len())),
     }
     assert_eq!(model.position(), 0, "a rejected prefill must not advance");
+}
+
+/// A prompt whose batch scratch does not fit is prefilled in chunks of the rows
+/// that do. Every chunk is one batch starting where the previous one ended, so
+/// the KV cache and RoPE carry across; only the kernel shapes change with the
+/// row count, which is why the logits are held to [`MAX_FALLBACK_REL_DELTA`]
+/// rather than to bit equality.
+#[test]
+fn chunked_prefill_matches_single_shot() {
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let model_file = "Qwen3-0.6B.k4.mcf";
+    let Some(mut model) = load_direct(model_file, 256) else {
+        return;
+    };
+    // 112 rows in chunks of 32: three full chunks and a 16-row tail, which is
+    // still enough rows for the tensor-core quant GEMM.
+    let rows = 32;
+    let prompt: Vec<u32> = (100..212).collect();
+
+    let single = model.prefill(&prompt).expect("single-shot prefill");
+    let stats = model.last_prefill().clone();
+    assert!(
+        stats.batched && stats.chunks == 1 && stats.chunk_rows == prompt.len(),
+        "{model_file}: the whole prompt must run as one batch, got {stats:?}"
+    );
+    let single_next = model
+        .forward_token(argmax(&single) as u32)
+        .expect("forward after single-shot prefill");
+
+    model.reset().expect("reset");
+    model.cap_prefill_batch_rows(rows);
+    let chunked = model.prefill(&prompt).expect("chunked prefill");
+    let stats = model.last_prefill().clone();
+    model.cap_prefill_batch_rows(0);
+    assert!(
+        stats.batched,
+        "{model_file}: the chunk loop must keep the batched path, reason {:?}",
+        stats.fallback_reason
+    );
+    assert_eq!(stats.chunk_rows, rows, "{model_file}: chunk row count");
+    assert_eq!(
+        stats.chunks,
+        prompt.len().div_ceil(rows),
+        "{model_file}: chunk count"
+    );
+    assert_eq!(model.position(), prompt.len(), "a chunked prefill advances");
+
+    let (count, _) = bit_mismatches(&single, &chunked);
+    let diff = max_abs_diff(&single, &chunked);
+    let scale = single.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let rel = diff / scale;
+    eprintln!(
+        "{model_file}: {} rows in {} chunk(s) of {rows} vs single shot: {count} bit mismatches, \
+         max |diff| {diff:.3e} ({rel:.3e} of max |logit|), argmax {} vs {}",
+        prompt.len(),
+        stats.chunks,
+        argmax(&single),
+        argmax(&chunked)
+    );
+    assert_eq!(argmax(&single), argmax(&chunked), "{model_file}: argmax");
+    assert!(
+        rel <= MAX_FALLBACK_REL_DELTA,
+        "{model_file}: chunked prefill drifted by {rel:.3e} of max |logit|, bound \
+         {MAX_FALLBACK_REL_DELTA}"
+    );
+    assert_eq!(
+        argmax(&single_next),
+        argmax(
+            &model
+                .forward_token(argmax(&chunked) as u32)
+                .expect("forward after chunked prefill")
+        ),
+        "{model_file}: the chunked cache continues into the next forward"
+    );
+}
+
+/// An allocation failure for the batch scratch hands the prompt to the
+/// token-by-token path. The `cudaMalloc` that failed leaves its error in the
+/// runtime's last-error slot, and every kernel wrapper returns
+/// `cudaGetLastError()`, so without a clear the fallback's first launch
+/// reported the allocation's failure and prefill returned that error instead of
+/// the prompt's logits. The hook injects a request no device can satisfy, which
+/// is the same failure an oversized scratch raises.
+#[test]
+fn allocation_failure_falls_back_without_a_stale_cuda_error() {
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let model_file = "Qwen3-0.6B.k4.mcf";
+    let Some(mut model) = load_direct(model_file, 256) else {
+        return;
+    };
+    let prompt: Vec<u32> = (100..132).collect();
+    let batched = model.prefill(&prompt).expect("batched prefill");
+    assert_eq!(model.last_prefill().chunks, 1);
+
+    model.reset().expect("reset");
+    model.inject_batch_alloc_failure(true);
+    let fallback = model
+        .prefill(&prompt)
+        .expect("the fallback must run, not report the allocation's error");
+    model.inject_batch_alloc_failure(false);
+    let stats = model.last_prefill().clone();
+    assert!(
+        !stats.batched,
+        "{model_file}: the injected failure must take the fallback"
+    );
+    assert_eq!(stats.chunks, 0, "{model_file}: a fallback runs no batch");
+    assert_eq!(
+        stats.chunk_rows, 0,
+        "{model_file}: a fallback sizes no batch"
+    );
+    let reason = stats
+        .fallback_reason
+        .clone()
+        .expect("a fallback must say why");
+    assert!(
+        reason.contains("cudaMalloc failed"),
+        "{model_file}: the reason must be the allocation's own, got {reason:?}"
+    );
+    assert_eq!(model.position(), prompt.len(), "the fallback advances");
+
+    let diff = max_abs_diff(&batched, &fallback);
+    let scale = batched.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let rel = diff / scale;
+    eprintln!(
+        "{model_file}: injected allocation failure, logits vs batched: max |diff| {diff:.3e} \
+         ({rel:.3e} of max |logit|), argmax {} vs {}",
+        argmax(&batched),
+        argmax(&fallback)
+    );
+    assert_eq!(argmax(&batched), argmax(&fallback), "{model_file}: argmax");
+    assert!(
+        rel <= MAX_FALLBACK_REL_DELTA,
+        "{model_file}: the token-by-token path drifted by {rel:.3e} of max |logit|, bound \
+         {MAX_FALLBACK_REL_DELTA}"
+    );
 }
