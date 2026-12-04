@@ -409,7 +409,7 @@ is not a numerics change for them. `tests/prefill_tiled_group.rs` holds the
 tiled kernel to the store-then-row-batch pair the fallback uses for group 1, 2,
 3, 4, 5, 8 and 32 at head_dim 64 and 128, with and without a window, and asserts
 the gate still refuses group 33.
-||||||| parent of 3f11da0 (perf(cuda): split decode attention into sub-warp head groups)
+
 ## ADR-018: A decode-attention warp serves one head per reduction group
 
 Status: accepted (2026-12-04).
@@ -511,4 +511,46 @@ count of 64 or more yields zero.
 Consequences: rows with probability mass are bit-identical to before, so the
 greedy baselines do not move; only inputs that previously produced NaN, an
 infinity or a wrong reduction change, and they now produce a defined value. A
-A fully masked window now attends the window uniformly rather than returning NaN.
+fully masked window now attends the window uniformly rather than returning NaN.
+
+## ADR-021: The prefill chunk default and the quantized block cap are measured, not inherited
+
+Status: accepted (2026-12-04).
+
+Context: two values in the batched prefill path were carried over from the Go
+tree and each cost throughput. The chunk default was 64 positions, so a prompt
+re-streamed every weight four times more often than a wider chunk needed. The
+quantized kernels refused any weight row wider than 256 blocks (8192 columns),
+which is narrower than the `ffn_down` of every 4B-and-up model, so those
+projections fell out of the batched GEMM and ran one matvec per row.
+
+Decision: the chunk default is 256 and the block cap is 1024 blocks (32768
+columns). Neither number is a parity figure; the Go tree is superseded and does
+not arbitrate either.
+
+The chunk is a throughput and memory trade. A chunk of `n` rows streams each
+weight once per chunk, so a longer prompt at 64 rows pays four times the weight
+traffic of 256. The `Scratch` it costs is `4 * rows * (3 * ffn + 11 * hidden)`
+bytes, about 55 MiB at 256 rows on a 10240-wide FFN, and it is allocated once
+per process. `MANTLE_CPU_MAX_BATCH` still overrides, clamped to `[1, 4096]`.
+
+The cap is scratch, not arithmetic: no kernel holds a per-block array, so the
+block count only sizes the activation tables a call materialises, at most 80
+bytes per (row, block) on the repacked 8-row kernels (`q32` 32, `quad_act` 32,
+`quad_meta` 8, `bias` 4, `scales` 4). That is 20 MiB at the default 256-row
+chunk and 320 MiB at the 4096-row ceiling, freed when the projection returns.
+The same figure lets the loader build the 8-row repack for a wide packed 4-bit
+weight, which costs one extra 0.5 bytes per element for the life of the model.
+
+Evidence: the wave-2 prefill investigation measured LFM3-1.7B at a 264-token
+prompt, 55.61 to 69.83 BF16 prefill tokens/s and 78.18 to 86.70 Q8 going from
+64 rows to 256. Those numbers predate this commit and were not re-measured on
+it: the box was under six concurrent compilation lanes when it landed, and the
+gate for a throughput number is a quiet machine.
+
+Consequences: a 2-to-16-row first prompt no longer leaves a BF16 model with a
+pool the rest of the process is stuck with, because `matmat_bf16` now builds the
+pool like its siblings (its own test pins the count against the physical cores
+in a fresh process per batch size). Wide `ffn_down` projections run the batched
+GEMM, pinned by a test against `gemma-4-E4B-it.k4`'s 10240-column row, which is
+the narrowest corpus model to cross the old cap.
