@@ -2423,7 +2423,7 @@ fn build_attn_ctx<'a>(
 /// ratios, which are what the threshold depends on, are conservative. 32 is the
 /// lowest window where the split wins for all three dtypes.
 /// `MANTLE_ATTN_MIN_WINDOW` overrides it.
-fn attention_min_window() -> usize {
+pub(crate) fn attention_min_window() -> usize {
     static MIN: OnceLock<usize> = OnceLock::new();
     *MIN.get_or_init(|| {
         std::env::var("MANTLE_ATTN_MIN_WINDOW")
@@ -4290,6 +4290,10 @@ struct MoeBatchScratch {
 thread_local! {
     static MOE_BATCH_SCRATCH: std::cell::RefCell<MoeBatchScratch> =
         std::cell::RefCell::new(MoeBatchScratch::default());
+    /// `x` split into the even and odd column halves, per thread, so a native
+    /// `NVFP4` matvec deinterleaves the activations once per call rather than
+    /// once per weight row.
+    static NVFP4_X_SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4349,13 +4353,12 @@ fn moe_interleaved_native_batch(
             "moe gate/up",
         )?;
 
-        for slot in 0..k {
-            let gu = &gu_buf[slot * gu_rows..(slot + 1) * gu_rows];
-            let act = &mut act_buf[slot * width..(slot + 1) * width];
-            for unit in 0..width {
-                act[unit] = activated(gu[2 * unit], gu[2 * unit + 1], activation);
-            }
-        }
+        activate_slots(
+            &mut act_buf[..k * width],
+            &gu_buf[..k * gu_rows],
+            width,
+            activation,
+        );
 
         native_expert_matvec_batch(
             &mut out_buf[..k * hidden],
@@ -4373,6 +4376,40 @@ fn moe_interleaved_native_batch(
         }
         Ok(())
     })
+}
+
+/// Units of interleaved gate/up rows one worker takes in [`activate_slots`].
+const ACTIVATION_CHUNK: usize = 128;
+
+/// Units below which the activation stays on the calling thread. One unit is
+/// two `tanh` calls and a sigmoid, so the dispatch has to be amortised over
+/// several thousand of them to pay for itself.
+const ACTIVATION_MIN_PARALLEL: usize = 4096;
+
+/// Applies the routed block's activation across every active slot at once.
+///
+/// `gate_up` holds `slots` interleaved `[gate, up]` pairs of `width` units, so
+/// unit `u` of slot `s` reads `gate_up[s * 2 * width + 2 * u]` and the flat
+/// array is interleaved unit by unit across the whole block: a chunk of `act`
+/// and twice as long a chunk of `gate_up` describe the same units.
+fn activate_slots(act: &mut [f32], gate_up: &[f32], width: usize, activation: MoEActivation) {
+    if act.len() >= ACTIVATION_MIN_PARALLEL {
+        parallel::init();
+        act.par_chunks_mut(ACTIVATION_CHUNK)
+            .zip(gate_up.par_chunks(2 * ACTIVATION_CHUNK))
+            .for_each(|(act, gate_up)| {
+                for (unit, value) in act.iter_mut().enumerate() {
+                    *value = activated(gate_up[2 * unit], gate_up[2 * unit + 1], activation);
+                }
+            });
+        return;
+    }
+    for (slot, act) in act.chunks_mut(width).enumerate() {
+        let gu = &gate_up[slot * 2 * width..(slot + 1) * 2 * width];
+        for (unit, value) in act.iter_mut().enumerate() {
+            *value = activated(gu[2 * unit], gu[2 * unit + 1], activation);
+        }
+    }
 }
 
 fn native_expert_matvec_batch<'a>(
@@ -4642,46 +4679,92 @@ unsafe fn nvfp4_matvec_rows_avx2(
     let mask_lo = _mm256_set1_epi32(0x0F);
     let mask_low3 = _mm256_set1_epi32(0x07);
     let mask_sign = _mm256_set1_epi32(0x08);
+    let half = cols / 2;
 
-    for (r, out) in dst.iter_mut().enumerate() {
-        let prow = &codes[r * packed_cols..(r + 1) * packed_cols];
-        let srow = &scales[r * scale_cols..(r + 1) * scale_cols];
-        let mut row_acc = _mm256_setzero_ps();
-        for (b, &scale_byte) in srow.iter().enumerate() {
-            let scale = _mm256_set1_ps(e4m3_to_f32(scale_byte) * factor);
-            // SAFETY: `b * 8 + 8 <= packed_cols` and `b * 16 + 16 <= cols`.
-            unsafe {
-                let p_ptr = prow.as_ptr().add(b * 8).cast::<__m128i>();
-                let x_ptr = x.as_ptr().add(b * 16);
-                let bytes = _mm256_cvtepu8_epi32(_mm_loadl_epi64(p_ptr));
-                let lo_codes = _mm256_and_si256(bytes, mask_lo);
-                let hi_codes = _mm256_srli_epi32(bytes, 4);
-
-                let lo_mag = _mm256_permutevar8x32_ps(mag, _mm256_and_si256(lo_codes, mask_low3));
-                let lo_sgn = _mm256_slli_epi32(_mm256_and_si256(lo_codes, mask_sign), 28);
-                let w_lo = _mm256_xor_ps(lo_mag, _mm256_castsi256_ps(lo_sgn));
-
-                let hi_mag = _mm256_permutevar8x32_ps(mag, _mm256_and_si256(hi_codes, mask_low3));
-                let hi_sgn = _mm256_slli_epi32(_mm256_and_si256(hi_codes, mask_sign), 28);
-                let w_hi = _mm256_xor_ps(hi_mag, _mm256_castsi256_ps(hi_sgn));
-
-                let x0 = _mm256_loadu_ps(x_ptr);
-                let x1 = _mm256_loadu_ps(x_ptr.add(8));
-                let x_even = _mm256_castpd_ps(_mm256_permute4x64_pd(
-                    _mm256_castps_pd(_mm256_shuffle_ps(x0, x1, 0x88)),
-                    0xD8,
-                ));
-                let x_odd = _mm256_castpd_ps(_mm256_permute4x64_pd(
-                    _mm256_castps_pd(_mm256_shuffle_ps(x0, x1, 0xDD)),
-                    0xD8,
-                ));
-
-                let dot = _mm256_fmadd_ps(w_lo, x_even, _mm256_mul_ps(w_hi, x_odd));
-                row_acc = _mm256_fmadd_ps(scale, dot, row_acc);
-            }
+    // `x` is read once per weight row, and NVFP4 interleaves the even and odd
+    // columns into one accumulator pair, so the deinterleave is hoisted out of
+    // the row loop: four shuffles per row become four per call.
+    NVFP4_X_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < cols {
+            buf.resize(cols, 0.0);
         }
-        // SAFETY: `hsum_avx2` requires AVX2+FMA, active on this function.
-        *out = unsafe { hsum_avx2(row_acc) };
+        let (x_even, x_odd) = buf.split_at_mut(half);
+        // SAFETY: AVX2 and FMA are active on this function, and
+        // `deinterleave_x` reads `cols` and writes `half` values into each half.
+        unsafe { deinterleave_x(&x[..cols], x_even, x_odd) };
+
+        for (r, out) in dst.iter_mut().enumerate() {
+            let prow = &codes[r * packed_cols..(r + 1) * packed_cols];
+            let srow = &scales[r * scale_cols..(r + 1) * scale_cols];
+            let mut row_acc = _mm256_setzero_ps();
+            for (b, &scale_byte) in srow.iter().enumerate() {
+                let scale = _mm256_set1_ps(e4m3_to_f32(scale_byte) * factor);
+                // SAFETY: `b * 8 + 8 <= packed_cols` and `b * 8 + 8 <= half`.
+                unsafe {
+                    let p_ptr = prow.as_ptr().add(b * 8).cast::<__m128i>();
+                    let bytes = _mm256_cvtepu8_epi32(_mm_loadl_epi64(p_ptr));
+                    let lo_codes = _mm256_and_si256(bytes, mask_lo);
+                    let hi_codes = _mm256_srli_epi32(bytes, 4);
+
+                    let lo_mag =
+                        _mm256_permutevar8x32_ps(mag, _mm256_and_si256(lo_codes, mask_low3));
+                    let lo_sgn = _mm256_slli_epi32(_mm256_and_si256(lo_codes, mask_sign), 28);
+                    let w_lo = _mm256_xor_ps(lo_mag, _mm256_castsi256_ps(lo_sgn));
+
+                    let hi_mag =
+                        _mm256_permutevar8x32_ps(mag, _mm256_and_si256(hi_codes, mask_low3));
+                    let hi_sgn = _mm256_slli_epi32(_mm256_and_si256(hi_codes, mask_sign), 28);
+                    let w_hi = _mm256_xor_ps(hi_mag, _mm256_castsi256_ps(hi_sgn));
+
+                    let ev = _mm256_loadu_ps(x_even.as_ptr().add(b * 8));
+                    let od = _mm256_loadu_ps(x_odd.as_ptr().add(b * 8));
+
+                    let dot = _mm256_fmadd_ps(w_lo, ev, _mm256_mul_ps(w_hi, od));
+                    row_acc = _mm256_fmadd_ps(scale, dot, row_acc);
+                }
+            }
+            // SAFETY: `hsum_avx2` requires AVX2+FMA, active on this function.
+            *out = unsafe { hsum_avx2(row_acc) };
+        }
+    });
+}
+
+/// Splits `cols` activations into the even and odd column halves the NVFP4
+/// accumulator pair consumes, eight at a time.
+///
+/// # Safety
+///
+/// Requires AVX2. `even` and `odd` must each hold `cols / 2` values and `x` must
+/// hold `cols`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn deinterleave_x(x: &[f32], even: &mut [f32], odd: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let half = even.len();
+    let mut i = 0usize;
+    while i + 8 <= half {
+        // SAFETY: `2 * i + 16 <= 2 * half` and `i + 8 <= half`.
+        unsafe {
+            let x0 = _mm256_loadu_ps(x.as_ptr().add(2 * i));
+            let x1 = _mm256_loadu_ps(x.as_ptr().add(2 * i + 8));
+            let ev = _mm256_castpd_ps(_mm256_permute4x64_pd(
+                _mm256_castps_pd(_mm256_shuffle_ps(x0, x1, 0x88)),
+                0xD8,
+            ));
+            let od = _mm256_castpd_ps(_mm256_permute4x64_pd(
+                _mm256_castps_pd(_mm256_shuffle_ps(x0, x1, 0xDD)),
+                0xD8,
+            ));
+            _mm256_storeu_ps(even.as_mut_ptr().add(i), ev);
+            _mm256_storeu_ps(odd.as_mut_ptr().add(i), od);
+        }
+        i += 8;
+    }
+    while i < half {
+        even[i] = x[2 * i];
+        odd[i] = x[2 * i + 1];
+        i += 1;
     }
 }
 
@@ -5012,6 +5095,40 @@ pub(crate) fn embed_row(weight: &Weight, tok: usize, out: &mut [f32]) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The routed block's activation is a pure per-unit map, so the threaded
+    /// pass over the slots must land on the same bits the serial one does.
+    /// `ACTIVATION_MIN_PARALLEL` splits the two paths, so the sizes straddle it.
+    #[test]
+    fn activate_slots_matches_the_per_unit_formula() {
+        let activation = MoEActivation::SoftcappedSwiglu {
+            gate_cap: 4.0,
+            up_cap: 25.0,
+        };
+        for units in [
+            1usize,
+            7,
+            ACTIVATION_MIN_PARALLEL - 1,
+            ACTIVATION_MIN_PARALLEL,
+            ACTIVATION_MIN_PARALLEL + 61,
+        ] {
+            for width in [1usize, units] {
+                let gate_up: Vec<f32> = (0..2 * units)
+                    .map(|index| ((index % 37) as f32 * 0.21 - 3.1).sin() * 6.0)
+                    .collect();
+                let want: Vec<f32> = (0..units)
+                    .map(|unit| activated(gate_up[2 * unit], gate_up[2 * unit + 1], activation))
+                    .collect();
+                let mut act = vec![0.0f32; units];
+                activate_slots(&mut act, &gate_up, width, activation);
+                assert_eq!(
+                    act.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{units} units in slots of {width}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn fused_q_gate_split_interleaves_per_head() {

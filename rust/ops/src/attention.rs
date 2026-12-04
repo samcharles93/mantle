@@ -102,15 +102,14 @@ pub fn block_attention_residual(
 
 /// The dot of one query head against one key head, at the caller's scaling.
 fn scaled_dot(query: &[f32], key: &[f32], scaling: f32) -> f32 {
-    let dot: f32 = query.iter().zip(key).map(|(a, b)| a * b).sum();
-    dot * scaling
+    crate::dot(query, key) * scaling
 }
 
 /// Softmax over one head's scores, in place.
 ///
 /// `extra` is a logit that joins the denominator and carries no value: the
-/// attention sink. Scores that were masked out arrive as `f32::NEG_INFINITY`
-/// and leave with weight zero.
+/// attention sink. The scores hold exactly the keys the mask admits, so a
+/// masked key is absent rather than infinite.
 fn attention_softmax(scores: &mut [f32], extra: Option<f32>) -> Result<(), String> {
     let mut max = extra.unwrap_or(f32::NEG_INFINITY);
     for &score in scores.iter() {
@@ -163,7 +162,9 @@ pub struct CachedAttentionGeometry {
 /// softmax denominator and contributes no value. `bias` supplies the per-head
 /// relative state, the `[d_rel, extent]` projection table, and `d_rel`; the
 /// table is read only for `distance < extent`. `scores` is caller scratch of
-/// at least `position + 1` floats.
+/// at least the number of keys the mask lets through: `position + 1` under
+/// [`AttentionMask::Causal`], the window under [`AttentionMask::CausalWindow`].
+#[derive(Clone, Copy)]
 pub struct CachedAttentionInputs<'a> {
     pub query: &'a [f32],
     pub keys: &'a [f32],
@@ -179,6 +180,25 @@ pub fn cached_attention(
     scores: &mut [f32],
     geometry: CachedAttentionGeometry,
 ) -> Result<(), String> {
+    cached_attention_heads(out, inputs, scores, geometry, 0..geometry.heads)
+}
+
+/// The same step over `heads` only.
+///
+/// `out` holds that range's rows, `heads.len() * head_dim` floats, while
+/// `inputs` and `geometry` stay whole-model: a caller that splits the heads
+/// across threads hands each worker its own output rows, its own score row and
+/// its own range, and every worker reads the same keys, values, sinks and bias.
+/// A [`CausalWindow`](AttentionMask::CausalWindow) layer only walks the keys
+/// the window admits, so a sliding layer costs `window` per position rather
+/// than `position + 1`.
+pub fn cached_attention_heads(
+    out: &mut [f32],
+    inputs: CachedAttentionInputs<'_>,
+    scores: &mut [f32],
+    geometry: CachedAttentionGeometry,
+    heads: core::ops::Range<usize>,
+) -> Result<(), String> {
     let CachedAttentionInputs {
         query,
         keys,
@@ -187,7 +207,7 @@ pub fn cached_attention(
         bias,
     } = inputs;
     let CachedAttentionGeometry {
-        heads,
+        heads: total_heads,
         kv_heads,
         head_dim,
         position,
@@ -195,29 +215,44 @@ pub fn cached_attention(
         mask,
         scaling,
     } = geometry;
+    let first_head = heads.start;
+    let range_heads = heads.end.saturating_sub(first_head);
     let key_count = position + 1;
     let stride = kv_heads
         .checked_mul(head_dim)
         .ok_or_else(|| "ops: attention kv width overflows".to_string())?;
-    let q_width = heads
+    let q_width = total_heads
         .checked_mul(head_dim)
         .ok_or_else(|| "ops: attention query width overflows".to_string())?;
-    if heads == 0
+    // The keys this step may read. A windowed mask drops everything at or
+    // beyond `window` backward positions, so those keys are never scored: the
+    // loop below starts at the first key the window admits.
+    let first_key = match mask {
+        AttentionMask::Causal => 0,
+        AttentionMask::CausalWindow(window) => key_count.saturating_sub(window),
+    };
+    let window = key_count - first_key;
+    if total_heads == 0
         || kv_heads == 0
         || head_dim == 0
-        || !heads.is_multiple_of(kv_heads)
+        || range_heads == 0
+        || heads.end > total_heads
+        || !total_heads.is_multiple_of(kv_heads)
         || query.len() < q_width
-        || out.len() < q_width
+        || out.len() < range_heads * head_dim
         || keys.len() < key_count * stride
         || values.len() < key_count * stride
-        || scores.len() < key_count
-        || sinks.is_some_and(|sinks| sinks.len() < heads)
+        || scores.len() < window
+        || sinks.is_some_and(|sinks| sinks.len() < total_heads)
         || matches!(mask, AttentionMask::CausalWindow(0))
     {
         return Err(format!(
-            "ops: cached attention shape mismatch: heads {heads}, kv_heads \
-             {kv_heads}, head_dim {head_dim}, position {position}, query {}, \
-             keys {}, values {}, scores {}",
+            "ops: cached attention shape mismatch: heads {total_heads}, heads \
+             {}..{}, kv_heads {kv_heads}, head_dim {head_dim}, position \
+             {position}, query {}, keys {}, values {}, scores {} for {window} \
+             keys",
+            heads.start,
+            heads.end,
             query.len(),
             keys.len(),
             values.len(),
@@ -227,7 +262,7 @@ pub fn cached_attention(
     let extent = match bias {
         Some((states, proj, d_rel)) => {
             if d_rel == 0
-                || states.len() < heads * d_rel
+                || states.len() < total_heads * d_rel
                 || proj.is_empty()
                 || !proj.len().is_multiple_of(d_rel)
             {
@@ -242,19 +277,15 @@ pub fn cached_attention(
         }
         None => None,
     };
-    let groups = heads / kv_heads;
-    let scores = &mut scores[..key_count];
-    for head in 0..heads {
+    let groups = total_heads / kv_heads;
+    let scores = &mut scores[..window];
+    for head in first_head..heads.end {
+        let slot = head - first_head;
         let kv_head = head / groups;
         let q_head = &query[head * head_dim..(head + 1) * head_dim];
-        for (key, score) in scores.iter_mut().enumerate() {
+        for (offset, score) in scores.iter_mut().enumerate() {
+            let key = first_key + offset;
             let distance = position - key;
-            if let AttentionMask::CausalWindow(window) = mask
-                && distance >= window
-            {
-                *score = f32::NEG_INFINITY;
-                continue;
-            }
             let key_head =
                 &keys[key * stride + kv_head * head_dim..key * stride + (kv_head + 1) * head_dim];
             let mut value = scaled_dot(q_head, key_head, scaling);
@@ -272,17 +303,18 @@ pub fn cached_attention(
             *score = value;
         }
         attention_softmax(scores, sinks.map(|sinks| sinks[head]))?;
-        let out_head = &mut out[head * head_dim..(head + 1) * head_dim];
+        let out_head = &mut out[slot * head_dim..(slot + 1) * head_dim];
         out_head.fill(0.0);
-        for (key, &weight) in scores.iter().enumerate() {
+        for (offset, &weight) in scores.iter().enumerate() {
             if weight == 0.0 {
                 continue;
             }
+            let key = first_key + offset;
             let value_head =
                 &values[key * stride + kv_head * head_dim..key * stride + (kv_head + 1) * head_dim];
-            for (slot, value) in out_head.iter_mut().zip(value_head) {
-                *slot += weight * value;
-            }
+            // The mixture is an elementwise `out += weight * v` with no
+            // reduction, so packing the lanes keeps every element's rounding.
+            crate::add_scaled(out_head, value_head, weight);
         }
     }
     Ok(())
@@ -637,6 +669,72 @@ mod tests {
         )
         .expect("attention");
         assert!((out[0] - 550.0).abs() < 1e-4, "{out:?}");
+    }
+
+    /// A windowed step at `position >> window` reads `window` keys and no
+    /// more: it succeeds with a score row exactly `window` long, and keys
+    /// outside the window cannot reach the output.
+    ///
+    /// The count is the load-bearing assertion. The old loop walked
+    /// `0..=position` and masked the surplus with `NEG_INFINITY`, so it needed
+    /// a `position + 1` row and read every key.
+    #[test]
+    fn cached_attention_walks_only_the_window_at_long_context() {
+        const POSITION: usize = 4096;
+        const WINDOW: usize = 64;
+        // Every key outside the window carries a value the window cannot
+        // produce; the ones inside carry one it can.
+        let out_of_window = f32::NAN;
+        let values: Vec<f32> = (0..=POSITION)
+            .map(|key| {
+                if key + WINDOW > POSITION {
+                    (key - (POSITION + 1 - WINDOW)) as f32
+                } else {
+                    out_of_window
+                }
+            })
+            .collect();
+        let mean_of_window = (0..WINDOW).sum::<usize>() as f32 / WINDOW as f32;
+        let keys = vec![0.0f32; POSITION + 1];
+        // Exactly the window's worth of score row, so a wider walk would have
+        // nowhere to write.
+        let mut scores = [0.0f32; WINDOW];
+        let mut out = [0.0f32; 1];
+        cached_attention(
+            &mut out,
+            CachedAttentionInputs {
+                query: &[0.0],
+                keys: &keys,
+                values: &values,
+                sinks: None,
+                bias: None,
+            },
+            &mut scores,
+            one_head(POSITION, AttentionMask::CausalWindow(WINDOW)),
+        )
+        .expect("windowed attention");
+        assert!(
+            (out[0] - mean_of_window).abs() < 1e-3,
+            "{} want {mean_of_window}",
+            out[0]
+        );
+
+        // The same cache under `Causal` reaches the NaN keys, so the test above
+        // passes because they were skipped, not because they are unreachable.
+        cached_attention(
+            &mut out,
+            CachedAttentionInputs {
+                query: &[0.0],
+                keys: &keys,
+                values: &values,
+                sinks: None,
+                bias: None,
+            },
+            &mut vec![0.0f32; POSITION + 1],
+            one_head(POSITION, AttentionMask::Causal),
+        )
+        .expect("causal attention");
+        assert!(out[0].is_nan(), "causal walk missed the NaN keys: {out:?}");
     }
 
     #[test]

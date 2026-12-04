@@ -51,6 +51,25 @@ pub fn add_scaled(dst: &mut [f32], src: &[f32], scale: f32) {
         return;
     }
     assert!(dst.len() >= src.len(), "dst shorter than src");
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f = cpu::features();
+        if f.avx512f {
+            // SAFETY: avx512f was detected; `dst` is at least `src.len()` long.
+            unsafe { avx512::add_scaled(dst, src, scale) };
+            return;
+        }
+        if f.avx2 {
+            // SAFETY: avx2 was detected; `dst` is at least `src.len()` long.
+            unsafe { avx2::add_scaled(dst, src, scale) };
+            return;
+        }
+    }
+    add_scaled_scalar(dst, src, scale);
+}
+
+/// Scalar reference for [`add_scaled`].
+pub fn add_scaled_scalar(dst: &mut [f32], src: &[f32], scale: f32) {
     for i in 0..src.len() {
         dst[i] += src[i] * scale;
     }
@@ -116,6 +135,32 @@ mod avx2 {
             }
         }
     }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn add_scaled(dst: &mut [f32], src: &[f32], scale: f32) {
+        let n = src.len();
+        let vs = _mm256_set1_ps(scale);
+        let mut i = 0usize;
+        // SAFETY: `dst.len() >= src.len()` was checked by the entry point; every
+        // access below is at `i` or `i + 8` with `i + 8 <= n`. The multiply
+        // stays separate from the add, so each element rounds exactly as the
+        // scalar loop does.
+        unsafe {
+            while i + 8 <= n {
+                let vd = _mm256_loadu_ps(dst.as_ptr().add(i));
+                let vv = _mm256_loadu_ps(src.as_ptr().add(i));
+                _mm256_storeu_ps(
+                    dst.as_mut_ptr().add(i),
+                    _mm256_add_ps(vd, _mm256_mul_ps(vv, vs)),
+                );
+                i += 8;
+            }
+            while i < n {
+                *dst.get_unchecked_mut(i) += *src.get_unchecked(i) * scale;
+                i += 1;
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -137,6 +182,30 @@ mod avx512 {
             }
             while i < n {
                 *dst.get_unchecked_mut(i) += *src.get_unchecked(i);
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    pub(crate) unsafe fn add_scaled(dst: &mut [f32], src: &[f32], scale: f32) {
+        let n = src.len();
+        let vs = _mm512_set1_ps(scale);
+        let mut i = 0usize;
+        // SAFETY: `dst.len() >= src.len()` was checked by the entry point; every
+        // access below is at `i` or `i + 16` with `i + 16 <= n`.
+        unsafe {
+            while i + 16 <= n {
+                let vd = _mm512_loadu_ps(dst.as_ptr().add(i));
+                let vv = _mm512_loadu_ps(src.as_ptr().add(i));
+                _mm512_storeu_ps(
+                    dst.as_mut_ptr().add(i),
+                    _mm512_add_ps(vd, _mm512_mul_ps(vv, vs)),
+                );
+                i += 16;
+            }
+            while i < n {
+                *dst.get_unchecked_mut(i) += *src.get_unchecked(i) * scale;
                 i += 1;
             }
         }
@@ -186,6 +255,21 @@ mod tests {
             for i in 0..src.len() {
                 let want = base[i] + src[i] * scale;
                 assert_eq!(got[i].to_bits(), want.to_bits(), "i={i}");
+            }
+        }
+        // The vectorised path has to agree with the scalar one element by
+        // element, including past the end of the last whole vector.
+        for n in [1usize, 7, 8, 9, 16, 17, 40, 1000] {
+            let src = values(n);
+            let base = values(n);
+            for scale in [0.5f32, -1.5] {
+                let mut got = base.clone();
+                add_scaled(&mut got, &src, scale);
+                let mut want = base.clone();
+                add_scaled_scalar(&mut want, &src, scale);
+                for i in 0..n {
+                    assert_eq!(got[i].to_bits(), want[i].to_bits(), "n={n} i={i}");
+                }
             }
         }
     }
