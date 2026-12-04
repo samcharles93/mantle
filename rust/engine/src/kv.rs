@@ -6,8 +6,10 @@
 //! Two Go behaviours are easy to get wrong and are preserved deliberately:
 //!
 //! - f32 to f16 **truncates** (`mant >> 13`), it does not round to nearest.
-//!   f32 subnormals become signed zero and f16 overflow becomes infinity.
-//!   `half`'s `f16::from_f32` rounds and would differ on most values.
+//!   f32 subnormals become signed zero. `half`'s `f16::from_f32` rounds and
+//!   would differ on most values. The store saturates to the f16 range before
+//!   truncating, so a value past 65504 becomes 65504 rather than an infinity
+//!   that a softmax would turn into NaN.
 //! - q8 rounding is `int32(v * inv + 0.5)` for non-negative and
 //!   `int32(v * inv - 0.5)` for negative, with `int32` truncating toward zero,
 //!   which is round-half-away-from-zero.
@@ -162,8 +164,8 @@ impl AttnCache {
             }
             KvStorage::F16 { k: dk, v: dv } => {
                 for i in 0..stride {
-                    dk[off + i] = f32_to_f16_trunc(k[i]);
-                    dv[off + i] = f32_to_f16_trunc(v[i]);
+                    dk[off + i] = f32_to_f16_trunc(clamp_f16(k[i]));
+                    dv[off + i] = f32_to_f16_trunc(clamp_f16(v[i]));
                 }
             }
             KvStorage::Q8 {
@@ -220,6 +222,19 @@ impl AttnCache {
         }
     }
 }
+
+/// Saturate to the f16 range before truncating.
+///
+/// [`f32_to_f16_trunc`] turns anything above 65504 into infinity, and an
+/// infinite key or value is NaN once it reaches a softmax or an `inf * 0` in
+/// the value accumulation. Saturation keeps an out-of-range activation finite
+/// at the cost of one clamp.
+fn clamp_f16(f: f32) -> f32 {
+    f.clamp(-F16_MAX, F16_MAX)
+}
+
+/// The largest finite f16, `0x7BFF`.
+const F16_MAX: f32 = 65504.0;
 
 /// f32 to f16 with Go's truncating conversion.
 ///
@@ -323,6 +338,25 @@ mod tests {
         assert_eq!(c.cap(), 600);
         c.ensure_pos(599);
         assert_eq!(c.cap(), 600);
+    }
+
+    #[test]
+    fn f16_store_saturates_instead_of_overflowing() {
+        let mut c = AttnCache::new(KvDtype::F16, 2, 4);
+        c.ensure_pos(0);
+        c.store(0, &[70_000.0, -1.0e9], &[f32::INFINITY, 65_519.0]);
+        let k = c.k_f16().unwrap();
+        let v = c.v_f16().unwrap();
+        // Anything above the f16 maximum stores as the maximum, not as an
+        // infinity that turns a softmax into NaN.
+        assert_eq!(&k[..2], &[0x7BFF, 0xFBFF]);
+        assert_eq!(&v[..2], &[0x7BFF, 0x7BFF]);
+        for &h in k.iter().chain(v.iter()).take(4) {
+            assert_ne!(h & 0x7C00, 0x7C00, "stored an infinity: {h:#06x}");
+        }
+        // NaN is still NaN: the clamp does not invent a value for it.
+        c.store(0, &[f32::NAN, 0.0], &[0.0, 0.0]);
+        assert_eq!(c.k_f16().unwrap()[0], 0x7E00);
     }
 
     #[test]
