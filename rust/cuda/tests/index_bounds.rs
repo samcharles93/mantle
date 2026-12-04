@@ -12,9 +12,9 @@
 //!   `gridDim.y`, which stops at 65535, so a chunk past that length failed to
 //!   launch at all. Both put the rows on `gridDim.x` now.
 //!
-//! The first is bounded with guard bands and a matching residue: a huge
-//! `start_pos` and a small one that share `modulo_len` must write the same
-//! slots, so nothing lands outside the ring. The other two assert the whole
+//! The first is bounded with a matching residue and a guard band past the end:
+//! a huge `start_pos` and a small one that share `modulo_len` must write the same
+//! slots, and neither may write past the ring. The other two assert the whole
 //! output past the old 65535-row ceiling against a host reference.
 //!
 //! Without a CUDA device the tests print why they skipped.
@@ -78,8 +78,12 @@ fn fill(len: usize, seed: u64) -> Vec<f32> {
 
 const KV_STRIDE: usize = 8;
 const MODULO: usize = 64;
-/// One ring's worth of f16 on each side of the cache, far enough to hold any
-/// negative slot a narrowed residue can produce.
+/// One ring's worth of f16 past the end of the cache, so a slot computed outside
+/// `0..modulo_len` shows up. There is deliberately no band *before* the ring:
+/// [`store_kv_f16_rows`] writes from the buffer base with no offset argument, so
+/// slot 0 lands on the first element and a prefix band could never stay
+/// untouched. A negative residue is caught by the host guard and by the two
+/// runs below having to agree.
 const GUARD: usize = MODULO * KV_STRIDE;
 const SENTINEL: u16 = 0xdead;
 
@@ -92,7 +96,7 @@ fn guarded_store(
     start_pos: usize,
     rows: usize,
 ) -> (Vec<u16>, Vec<u16>) {
-    let total = GUARD + MODULO * KV_STRIDE + GUARD;
+    let total = MODULO * KV_STRIDE + GUARD;
     let seed = vec![SENTINEL; total];
     let mut cache_k = alloc_f16(cuda, total);
     let mut cache_v = alloc_f16(cuda, total);
@@ -132,18 +136,13 @@ fn store_kv_rows_keeps_the_ring_slot_inside_the_cache() {
     let small = guarded_store(&cuda, &k, &v, 63, MODULO);
     let big = guarded_store(&cuda, &k, &v, i32::MAX as usize, MODULO);
 
-    let ring = GUARD..GUARD + MODULO * KV_STRIDE;
+    let ring = 0..MODULO * KV_STRIDE;
     for (label, (cache_k, cache_v)) in [("small", &small), ("INT_MAX", &big)] {
         for (which, cache) in [("k", cache_k), ("v", cache_v)] {
             assert!(
-                cache[..GUARD].iter().all(|&bits| bits == SENTINEL),
-                "{label}: cache {which} written before the ring: {:?}",
-                &cache[..GUARD]
-            );
-            assert!(
                 cache[ring.end..].iter().all(|&bits| bits == SENTINEL),
-                "{label}: cache {which} written after the ring: {:?}",
-                &cache[ring.end..]
+                "{label}: cache {which} wrote {} slots past the ring",
+                cache[ring.end..].iter().filter(|&&bits| bits != SENTINEL).count()
             );
             assert!(
                 cache[ring.clone()].iter().all(|&bits| bits != SENTINEL),
@@ -164,10 +163,16 @@ fn rope_rows_launch_past_the_grid_y_cap() {
     const HEAD_DIM: usize = 32;
     const HALF: usize = HEAD_DIM / 2;
 
-    let inv_host: Vec<f32> = (1..=HALF).map(|i| 0.001 * i as f32).collect();
+    // `apply_rope_rows` takes the table in f64 since `d409041`: the angle is
+    // reduced in f64 on the device, so an f32 table would reintroduce the drift
+    // that change removed.
+    let inv_host: Vec<f64> = (1..=HALF).map(|i| 0.001 * i as f64).collect();
     let values = fill(ROWS * HEAD_DIM, 7);
     let mut x = upload_f32(&cuda, &values);
-    let inv_freq = upload_f32(&cuda, &inv_host);
+    let inv_freq = match cuda.alloc_from_f64(&inv_host) {
+        Ok(buffer) => buffer,
+        Err(error) => panic!("upload inv_freq: {error}"),
+    };
 
     apply_rope_rows(&cuda, &mut x, &inv_freq, 0, 1.0, HEAD_DIM, HALF, 1, ROWS)
         .expect("rope over more rows than gridDim.y allows");
@@ -179,11 +184,10 @@ fn rope_rows_launch_past_the_grid_y_cap() {
         .zip(values.chunks(HEAD_DIM))
         .enumerate()
     {
-        let pos = row as f32;
+        let pos = row as f64;
         for (i, &freq) in inv_host.iter().enumerate() {
-            // Round the angle through f32 first: that is the value the kernel
-            // hands to `__sincosf`.
-            let angle = f64::from(pos * freq);
+            // The device reduces the angle in f64 now, so the reference does too.
+            let angle = pos * freq;
             let (sin, cos) = angle.sin_cos();
             let x0 = f64::from(src_row[i]);
             let x1 = f64::from(src_row[i + HALF]);
