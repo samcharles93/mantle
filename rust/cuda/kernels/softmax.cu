@@ -2031,7 +2031,8 @@ extern "C"
     {
       return last < cacheLen;
     }
-    long long first = startPos;
+    // The kernel's own `start`: a row without a window reads from position 0.
+    long long first = 0;
     if (window > 0)
     {
       first = static_cast<long long>(startPos) - (window - 1);

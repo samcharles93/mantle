@@ -568,6 +568,38 @@ fn ring_flag_refuses_a_scan_the_cache_cannot_hold() {
     println!("ring on, 32 positions over {cache_len} slots: {error}");
     // The largest scan the ring can hold is accepted.
     run(&cuda, cache_len - 1, 0, true, &mut out).expect("a scan the ring holds must run");
+
+    // A batched launch has no `start`: with no window its row reads from
+    // position 0, which over a ring that has wrapped means slots it has already
+    // overwritten. Refusing on the position alone hid that, so the scan is
+    // measured from where the row actually starts.
+    let run_batch =
+        |cuda: &Cuda, start_pos: usize, window: usize, ring: bool, out: &mut DeviceBuffer| {
+            attention_inner_f16_cache_batch(
+                cuda,
+                &q,
+                cache_k,
+                cache_v,
+                out,
+                1,
+                start_pos,
+                kv_stride,
+                head_dim,
+                n_head,
+                kv_heads,
+                cache_len,
+                scale_of(head_dim),
+                0.0,
+                window,
+                ring,
+            )
+        };
+
+    let error = run_batch(&cuda, cache_len, 0, true, &mut out)
+        .expect_err("a windowless batched launch scans from 0, past the wrapped ring");
+    println!("ring on, no window at pos {cache_len}: {error}");
+    run_batch(&cuda, cache_len, cache_len, true, &mut out)
+        .expect("the same row with a window the ring holds must run");
 }
 
 fn scale_of(head_dim: usize) -> f32 {
