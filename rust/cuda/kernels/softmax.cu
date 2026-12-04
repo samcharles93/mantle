@@ -1894,8 +1894,13 @@ extern "C"
       return cudaErrorInvalidValue;
     const size_t total = static_cast<size_t>(rows) * cols;
     const int threads = 256;
-    const int blocks = static_cast<int>((total + threads - 1) / threads);
-    dequantize_q4_to_f16_kernel<<<blocks, threads, 0, stream>>>(
+    // One element per thread over the whole plane, so the block count stays a
+    // size_t until it is known to fit the grid.
+    const size_t blocks = (total + threads - 1) / threads;
+    if (blocks > static_cast<size_t>(INT_MAX))
+      return cudaErrorInvalidValue;
+    dequantize_q4_to_f16_kernel<<<static_cast<unsigned>(blocks), threads, 0,
+                                 stream>>>(
         qData, scalesF16, outF16, rows, blocksPerRow, cols);
     return (int)cudaGetLastError();
   }
@@ -1911,8 +1916,13 @@ extern "C"
       return cudaErrorInvalidValue;
     const size_t total = static_cast<size_t>(rows) * cols;
     const int threads = 256;
-    const int blocks = static_cast<int>((total + threads - 1) / threads);
-    dequantize_k4_to_f16_kernel<<<blocks, threads, 0, stream>>>(
+    // One element per thread over the whole plane, so the block count stays a
+    // size_t until it is known to fit the grid.
+    const size_t blocks = (total + threads - 1) / threads;
+    if (blocks > static_cast<size_t>(INT_MAX))
+      return cudaErrorInvalidValue;
+    dequantize_k4_to_f16_kernel<<<static_cast<unsigned>(blocks), threads, 0,
+                                 stream>>>(
         qData, superScalesF16, subScales, outF16, rows, blocksPerRow, cols);
     return (int)cudaGetLastError();
   }
