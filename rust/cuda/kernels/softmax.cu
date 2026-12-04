@@ -474,9 +474,10 @@ extern "C"
     const bool vectorized = (static_cast<size_t>(row) * cols & 3) == 0;
 
     float local_max = -INFINITY;
-    for (int i = tid * 4; i < cols; i += blockDim.x * 4)
+    for (size_t i = static_cast<size_t>(tid) * 4; i < static_cast<size_t>(cols);
+         i += static_cast<size_t>(blockDim.x) * 4)
     {
-      if (vectorized && i + 3 < cols)
+      if (vectorized && i + 3 < static_cast<size_t>(cols))
       {
         float4 vals = reinterpret_cast<float4 *>(&row_ptr[i])[0];
         local_max =
@@ -485,7 +486,7 @@ extern "C"
       else
       {
 #pragma unroll
-        for (int j = 0; j < 4 && (i + j) < cols; j++)
+        for (int j = 0; j < 4 && (i + j) < static_cast<size_t>(cols); j++)
         {
           local_max = fmaxf(local_max, row_ptr[i + j]);
         }
@@ -509,9 +510,10 @@ extern "C"
     const float row_max = shared_max[0];
 
     float local_sum = 0.0f;
-    for (int i = tid * 4; i < cols; i += blockDim.x * 4)
+    for (size_t i = static_cast<size_t>(tid) * 4; i < static_cast<size_t>(cols);
+         i += static_cast<size_t>(blockDim.x) * 4)
     {
-      if (vectorized && i + 3 < cols)
+      if (vectorized && i + 3 < static_cast<size_t>(cols))
       {
         float4 vals = reinterpret_cast<float4 *>(&row_ptr[i])[0];
         vals.x = __expf(vals.x - row_max);
@@ -524,7 +526,7 @@ extern "C"
       else
       {
 #pragma unroll
-        for (int j = 0; j < 4 && (i + j) < cols; j++)
+        for (int j = 0; j < 4 && (i + j) < static_cast<size_t>(cols); j++)
         {
           float e = __expf(row_ptr[i + j] - row_max);
           row_ptr[i + j] = e;
@@ -549,9 +551,10 @@ extern "C"
 
     float inv_sum = 1.0f / (shared_sum[0] + FLT_EPSILON);
 
-    for (int i = tid * 4; i < cols; i += blockDim.x * 4)
+    for (size_t i = static_cast<size_t>(tid) * 4; i < static_cast<size_t>(cols);
+         i += static_cast<size_t>(blockDim.x) * 4)
     {
-      if (vectorized && i + 3 < cols)
+      if (vectorized && i + 3 < static_cast<size_t>(cols))
       {
         float4 vals = reinterpret_cast<float4 *>(&row_ptr[i])[0];
         vals.x *= inv_sum;
@@ -563,7 +566,7 @@ extern "C"
       else
       {
 #pragma unroll
-        for (int j = 0; j < 4 && (i + j) < cols; j++)
+        for (int j = 0; j < 4 && (i + j) < static_cast<size_t>(cols); j++)
         {
           row_ptr[i + j] *= inv_sum;
         }
@@ -898,8 +901,8 @@ extern "C"
                                       const float *__restrict__ up,
                                       float *__restrict__ out, int n)
   {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n)
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<size_t>(n))
       return;
     const float g = gate[idx];
     const float u = up[idx];
@@ -911,8 +914,8 @@ extern "C"
                                       const float *__restrict__ up,
                                       float *__restrict__ out, int n)
   {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n)
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<size_t>(n))
       return;
     const float g = gate[idx];
     const float u = up[idx];
@@ -924,8 +927,8 @@ extern "C"
   __global__ void convert_f32_to_f16_kernel(const float *__restrict__ in,
                                             uint16_t *__restrict__ out, int n)
   {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n)
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<size_t>(n))
       return;
     out[idx] = __half_as_ushort(__float2half(in[idx]));
   }
@@ -940,8 +943,8 @@ extern "C"
   __global__ void convert_f32_to_bf16_kernel(const float *__restrict__ in,
                                              uint16_t *__restrict__ out, int n)
   {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n)
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<size_t>(n))
       return;
     out[idx] = f32_to_bf16(in[idx]);
   }
@@ -956,13 +959,13 @@ extern "C"
     const int tid = threadIdx.x;
     float best_val = -FLT_MAX;
     int best_idx = 0;
-    for (int i = tid; i < n; i += blockDim.x)
+    for (size_t i = tid; i < static_cast<size_t>(n); i += blockDim.x)
     {
       const float v = x[i];
       if (v > best_val)
       {
         best_val = v;
-        best_idx = i;
+        best_idx = static_cast<int>(i);
       }
     }
     s_val[tid] = best_val;
@@ -1204,7 +1207,7 @@ namespace
       if constexpr (ELEMS > 0)
       {
         // One 32-element scale block covers a lane's whole window.
-        const int scale_index = scale_base + (d0 >> 5);
+        const size_t scale_index = scale_base + (d0 >> 5);
         float kvals[ELEMS];
         if (kq8)
         {
@@ -1253,7 +1256,7 @@ namespace
 
       if constexpr (ELEMS > 0)
       {
-        const int scale_index = scale_base + (d0 >> 5);
+        const size_t scale_index = scale_base + (d0 >> 5);
         float vvals[ELEMS];
         if (vq8)
         {
@@ -1673,8 +1676,8 @@ extern "C"
   __global__ void logit_softcap_f32_kernel(float *__restrict__ data,
                                            float softcap, int n)
   {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n)
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<size_t>(n))
       return;
     data[idx] = tanhf(data[idx] / softcap) * softcap;
   }
@@ -1703,7 +1706,9 @@ extern "C"
   {
     const int threads = QMV_ROWS_PER_BLOCK_DEF * WARP_SIZE;
     dim3 block(threads);
-    dim3 grid((sa.totalRows + QMV_ROWS_PER_BLOCK_DEF - 1) / QMV_ROWS_PER_BLOCK_DEF);
+    dim3 grid(static_cast<unsigned>(
+        (static_cast<size_t>(sa.totalRows) + QMV_ROWS_PER_BLOCK_DEF - 1) /
+        QMV_ROWS_PER_BLOCK_DEF));
     quant_matvec_int8_blocks_f32_multi_act_kernel<<<grid, block, 0, stream>>>(
         sa, xUp, xGate, act, cols, blocksPerRow);
   }
@@ -1720,7 +1725,8 @@ extern "C"
     const int threads = 256;
     const int warps_per_block = threads / WARP_SIZE;
     dim3 block(threads);
-    dim3 grid((rows + warps_per_block - 1) / warps_per_block);
+    dim3 grid(static_cast<unsigned>(
+        (static_cast<size_t>(rows) + warps_per_block - 1) / warps_per_block));
     const size_t shared_x_bytes = static_cast<size_t>(cols) * sizeof(float);
     const bool use_xshared =
         shared_x_bytes > 0 && shared_x_bytes <= QUANT_MATVEC_X_SHARED_LIMIT;
@@ -1779,14 +1785,17 @@ extern "C"
     const int rws[QMV_MAX_SEGS] = {rows0, rows1, rows2, rows3};
     QuantMatVecSegArray sa;
     sa.nSegs = nSegs;
-    sa.totalRows = 0;
+    size_t totalRows = 0;
     for (int i = 0; i < nSegs; i++)
     {
       if (!qs[i] || !ss[i] || !ys[i] || rws[i] <= 0)
         return cudaErrorInvalidValue;
       sa.seg[i] = {qs[i], ss[i], ys[i], rws[i]};
-      sa.totalRows += rws[i];
+      totalRows += static_cast<size_t>(rws[i]);
     }
+    if (totalRows > static_cast<size_t>(INT_MAX))
+      return cudaErrorInvalidValue;
+    sa.totalRows = static_cast<int>(totalRows);
     qmv_launch_multi(sa, xUp, xGate, act, cols, blocksPerRow, stream);
     return (int)cudaGetLastError();
   }
@@ -1802,7 +1811,8 @@ extern "C"
     const int threads = 256;
     const int warps_per_block = threads / WARP_SIZE;
     dim3 block(threads);
-    dim3 grid((rows + warps_per_block - 1) / warps_per_block);
+    dim3 grid(static_cast<unsigned>(
+        (static_cast<size_t>(rows) + warps_per_block - 1) / warps_per_block));
     const size_t shared_x_bytes = static_cast<size_t>(cols) * sizeof(float);
     const bool use_xshared =
         shared_x_bytes > 0 && shared_x_bytes <= QUANT_MATVEC_X_SHARED_LIMIT;
@@ -1837,25 +1847,28 @@ extern "C"
     // ones, which would launch few warps at four rows each, use one.
     const bool aligned = (reinterpret_cast<uintptr_t>(qData) & 15) == 0 &&
                          (reinterpret_cast<uintptr_t>(x) & 15) == 0;
-    if (aligned && cols == blocksPerRow * 32)
+    if (aligned && static_cast<size_t>(cols) == static_cast<size_t>(blocksPerRow) * 32)
     {
       constexpr int kRowsPerWarp = 4;
       if (rows >= 1024)
       {
         const int rows_per_block = warps_per_block * kRowsPerWarp;
-        dim3 grid((rows + rows_per_block - 1) / rows_per_block);
+        dim3 grid(static_cast<unsigned>(
+            (static_cast<size_t>(rows) + rows_per_block - 1) / rows_per_block));
         quant_matvec_k4_f32_rows_kernel<kRowsPerWarp><<<grid, block, 0, stream>>>(
             qData, superScalesF16, subScales, x, y, rows, blocksPerRow);
       }
       else
       {
-        dim3 grid((rows + warps_per_block - 1) / warps_per_block);
+        dim3 grid(static_cast<unsigned>(
+            (static_cast<size_t>(rows) + warps_per_block - 1) / warps_per_block));
         quant_matvec_k4_f32_rows_kernel<1><<<grid, block, 0, stream>>>(
             qData, superScalesF16, subScales, x, y, rows, blocksPerRow);
       }
       return (int)cudaGetLastError();
     }
-    dim3 grid((rows + warps_per_block - 1) / warps_per_block);
+    dim3 grid(static_cast<unsigned>(
+        (static_cast<size_t>(rows) + warps_per_block - 1) / warps_per_block));
     const size_t shared_x_bytes = static_cast<size_t>(cols) * sizeof(float);
     const bool use_xshared =
         shared_x_bytes > 0 && shared_x_bytes <= QUANT_MATVEC_X_SHARED_LIMIT;
@@ -1910,7 +1923,8 @@ extern "C"
     if (!gate || !up || !out || n <= 0)
       return cudaErrorInvalidValue;
     const int threads = 256;
-    const int blocks = (n + threads - 1) / threads;
+    const unsigned blocks =
+        static_cast<unsigned>((static_cast<size_t>(n) + threads - 1) / threads);
     silu_mul_f32_kernel<<<blocks, threads, 0, stream>>>(gate, up, out, n);
     return (int)cudaGetLastError();
   }
@@ -1921,7 +1935,8 @@ extern "C"
     if (!gate || !up || !out || n <= 0)
       return cudaErrorInvalidValue;
     const int threads = 256;
-    const int blocks = (n + threads - 1) / threads;
+    const unsigned blocks =
+        static_cast<unsigned>((static_cast<size_t>(n) + threads - 1) / threads);
     gelu_mul_f32_kernel<<<blocks, threads, 0, stream>>>(gate, up, out, n);
     return (int)cudaGetLastError();
   }
@@ -1932,7 +1947,8 @@ extern "C"
     if (!in || !out || n <= 0)
       return cudaErrorInvalidValue;
     const int threads = 256;
-    const int blocks = (n + threads - 1) / threads;
+    const unsigned blocks =
+        static_cast<unsigned>((static_cast<size_t>(n) + threads - 1) / threads);
     convert_f32_to_f16_kernel<<<blocks, threads, 0, stream>>>(in, out, n);
     return (int)cudaGetLastError();
   }
@@ -1943,7 +1959,8 @@ extern "C"
     if (!in || !out || n <= 0)
       return cudaErrorInvalidValue;
     const int threads = 256;
-    const int blocks = (n + threads - 1) / threads;
+    const unsigned blocks =
+        static_cast<unsigned>((static_cast<size_t>(n) + threads - 1) / threads);
     convert_f32_to_bf16_kernel<<<blocks, threads, 0, stream>>>(in, out, n);
     return (int)cudaGetLastError();
   }
@@ -1965,7 +1982,8 @@ extern "C"
     if (!data || n <= 0 || softcap <= 0.0f)
       return cudaErrorInvalidValue;
     const int threads = 256;
-    const int blocks = (n + threads - 1) / threads;
+    const unsigned blocks =
+        static_cast<unsigned>((static_cast<size_t>(n) + threads - 1) / threads);
     logit_softcap_f32_kernel<<<blocks, threads, 0, stream>>>(data, softcap, n);
     return (int)cudaGetLastError();
   }
@@ -2007,7 +2025,8 @@ extern "C"
     const int lanes = elems > 0 ? a.head_dim / elems : decode_lanes(a.head_dim);
     const int heads = ATTN_DECODE_WARPS * (WARP_SIZE / lanes);
     const dim3 grid(static_cast<unsigned>(a.n_chunks),
-                    static_cast<unsigned>((a.n_head + heads - 1) / heads));
+                    static_cast<unsigned>(
+                        (static_cast<size_t>(a.n_head) + heads - 1) / heads));
     // The register path keeps both rows off the shared memory, so it asks for
     // none.
     const size_t shmem = elems > 0
@@ -2024,7 +2043,8 @@ extern "C"
       attention_decode_partial_kernel<32, 0><<<grid, block, shmem, stream>>>(a);
     if (a.n_chunks > 1)
     {
-      const int threads = ((a.head_dim + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
+      const int threads = static_cast<int>(
+          ((static_cast<size_t>(a.head_dim) + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE);
       attention_decode_reduce_kernel<<<a.n_head, threads, 0, stream>>>(
           a.part_acc, a.part_m, a.part_l, a.out, a.head_dim, a.n_chunks);
     }

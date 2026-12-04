@@ -15,7 +15,7 @@ __global__ void fusedRMSNormMatVecBF16(
     int rows,
     int cols
 ) {
-    int row = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t row = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
 
     // Step 1: Compute RMS of input (shared across all threads)
     // Use shared memory for reduction. Every thread in the block takes part,
@@ -27,7 +27,7 @@ __global__ void fusedRMSNormMatVecBF16(
     float sum_sq = 0.0f;
 
     // Each thread computes partial sum
-    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+    for (size_t i = threadIdx.x; i < (size_t)cols; i += blockDim.x) {
         float val = x[i];
         sum_sq += val * val;
     }
@@ -54,7 +54,7 @@ __global__ void fusedRMSNormMatVecBF16(
 
     // Only now is it safe to drop the threads past `rows`: every barrier has
     // been reached and the scale is identical for the whole block.
-    if (row >= rows) return;
+    if (row >= (size_t)rows) return;
 
     // Step 2: Compute dot product with normalized input (on-the-fly)
     // out[row] = sum(W[row, i] * (x[i] * rms_scale * normWeight[i]))
@@ -80,14 +80,14 @@ __global__ void fusedRMSNormMatVecF32(
     int rows,
     int cols
 ) {
-    int row = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t row = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
 
     // See the BF16 kernel: the whole block must reach the reduction, or a
     // partial final block folds stale shared memory into the scale.
     __shared__ float shmem[256];
     float sum_sq = 0.0f;
 
-    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+    for (size_t i = threadIdx.x; i < (size_t)cols; i += blockDim.x) {
         float val = x[i];
         sum_sq += val * val;
     }
@@ -111,7 +111,7 @@ __global__ void fusedRMSNormMatVecF32(
     __syncthreads();
     rms_scale = shmem[0];
 
-    if (row >= rows) return;
+    if (row >= (size_t)rows) return;
 
     float acc = 0.0f;
     const float* W_row = W + row * cols;
@@ -136,7 +136,7 @@ int launchFusedRMSNormMatVecBF16(
     cudaStream_t stream
 ) {
     int blockSize = 256;
-    int gridSize = (rows + blockSize - 1) / blockSize;
+    unsigned gridSize = (unsigned)(((size_t)rows + blockSize - 1) / blockSize);
     fusedRMSNormMatVecBF16<<<gridSize, blockSize, 0, stream>>>(out, W, x, normWeight, eps, rows, cols);
     return cudaGetLastError();
 }
@@ -152,7 +152,7 @@ int launchFusedRMSNormMatVecF32(
     cudaStream_t stream
 ) {
     int blockSize = 256;
-    int gridSize = (rows + blockSize - 1) / blockSize;
+    unsigned gridSize = (unsigned)(((size_t)rows + blockSize - 1) / blockSize);
     fusedRMSNormMatVecF32<<<gridSize, blockSize, 0, stream>>>(out, W, x, normWeight, eps, rows, cols);
     return cudaGetLastError();
 }

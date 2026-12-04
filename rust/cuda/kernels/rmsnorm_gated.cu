@@ -18,7 +18,7 @@ __global__ void rmsnorm_gated_f32_kernel(
 
     if (NormBeforeGate) {
         float sum_sq = 0.0f;
-        for (int i = tid; i < n; i += blockDim.x) {
+        for (size_t i = tid; i < (size_t)n; i += blockDim.x) {
             float v = y[i];
             sum_sq += v * v;
         }
@@ -32,13 +32,13 @@ __global__ void rmsnorm_gated_f32_kernel(
             scale = rsqrtf(shmem[0] / float(n) + eps);
         }
         __syncthreads();
-        for (int i = tid; i < n; i += blockDim.x) {
+        for (size_t i = tid; i < (size_t)n; i += blockDim.x) {
             float yn = y[i] * scale * weight[i];
             out[i] = yn * silu_fast(z[i]);
         }
     } else {
         float sum_sq = 0.0f;
-        for (int i = tid; i < n; i += blockDim.x) {
+        for (size_t i = tid; i < (size_t)n; i += blockDim.x) {
             float t = y[i] * silu_fast(z[i]);
             out[i] = t;
             sum_sq += t * t;
@@ -53,7 +53,7 @@ __global__ void rmsnorm_gated_f32_kernel(
             scale = rsqrtf(shmem[0] / float(n) + eps);
         }
         __syncthreads();
-        for (int i = tid; i < n; i += blockDim.x) {
+        for (size_t i = tid; i < (size_t)n; i += blockDim.x) {
             out[i] = out[i] * scale * weight[i];
         }
     }

@@ -215,7 +215,7 @@ int mantleCudaVisionAttnSegmentsF32(
         headDim > VISION_MAX_HEAD_DIM) {
         return cudaErrorInvalidValue;
     }
-    dim3 grid((unsigned)((n + VISION_ATTN_WARPS - 1) / VISION_ATTN_WARPS), (unsigned)heads, (unsigned)nSeg);
+    dim3 grid((unsigned)(((size_t)n + VISION_ATTN_WARPS - 1) / VISION_ATTN_WARPS), (unsigned)heads, (unsigned)nSeg);
     const size_t shmem = (size_t)(2 * VISION_ATTN_BK) * headDim * sizeof(float);
     vision_attn_segments_f32_kernel<<<grid, VISION_ATTN_WARPS * 32, shmem, stream>>>(
         q, k, v, out, segStart, segLen, n, heads, kvHeads, headDim, scale);
@@ -272,7 +272,7 @@ __global__ void vision_conv2d_gated_f32_kernel(
                 const int pn = start + ((iy / merge) * Wm + (ix / merge)) * mm +
                                (iy % merge) * merge + (ix % merge);
                 const long long base = (long long)pn * 3 * C + c;
-                acc += kc[ky * kSize + kx] * (in[base] * in[base + 2 * C]);
+                acc += kc[ky * kSize + kx] * (in[base] * in[base + (long long)2 * C]);
             }
         }
         out[(long long)start * C + idx] = acc * in[(long long)p * 3 * C + C + c];
@@ -331,7 +331,7 @@ __global__ void layer_norm_rows_f32_kernel(
     const int tid = threadIdx.x;
 
     float sum = 0.0f;
-    for (int i = tid; i < cols; i += blockDim.x) sum += xr[i];
+    for (size_t i = tid; i < (size_t)cols; i += blockDim.x) sum += xr[i];
     shmem[tid] = sum;
     __syncthreads();
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
@@ -342,7 +342,7 @@ __global__ void layer_norm_rows_f32_kernel(
     __syncthreads();
 
     float varAcc = 0.0f;
-    for (int i = tid; i < cols; i += blockDim.x) {
+    for (size_t i = tid; i < (size_t)cols; i += blockDim.x) {
         const float d = xr[i] - mean;
         varAcc += d * d;
     }
@@ -357,7 +357,7 @@ __global__ void layer_norm_rows_f32_kernel(
     }
     __syncthreads();
 
-    for (int i = tid; i < cols; i += blockDim.x) {
+    for (size_t i = tid; i < (size_t)cols; i += blockDim.x) {
         const float b = bias ? bias[i] : 0.0f;
         orow[i] = (xr[i] - mean) * scaleS * weight[i] + b;
     }

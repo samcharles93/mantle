@@ -141,7 +141,8 @@ extern "C" int mantleCudaNvfp4MatVecF32(
   if (cols % 16 != 0) {
     return static_cast<int>(cudaErrorInvalidValue);
   }
-  int grid = (rows + NE_WARPS_PER_BLOCK - 1) / NE_WARPS_PER_BLOCK;
+  unsigned grid = static_cast<unsigned>(
+      (static_cast<size_t>(rows) + NE_WARPS_PER_BLOCK - 1) / NE_WARPS_PER_BLOCK);
   int block = NE_WARP * NE_WARPS_PER_BLOCK;
   nvfp4_matvec_f32_kernel<<<grid, block, 0, stream>>>(codes, scales, factor, x, y, rows, cols);
   return static_cast<int>(cudaGetLastError());
@@ -161,7 +162,8 @@ extern "C" int mantleCudaMxfp8MatVecF32(
   if (cols % 32 != 0) {
     return static_cast<int>(cudaErrorInvalidValue);
   }
-  int grid = (rows + NE_WARPS_PER_BLOCK - 1) / NE_WARPS_PER_BLOCK;
+  unsigned grid = static_cast<unsigned>(
+      (static_cast<size_t>(rows) + NE_WARPS_PER_BLOCK - 1) / NE_WARPS_PER_BLOCK);
   int block = NE_WARP * NE_WARPS_PER_BLOCK;
   mxfp8_matvec_f32_kernel<<<grid, block, 0, stream>>>(codes, scales, x, y, rows, cols);
   return static_cast<int>(cudaGetLastError());
@@ -194,8 +196,8 @@ __global__ void moe_swiglu_interleaved_f32_kernel(
     int mode,
     float gate_cap,
     float up_cap) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) {
+  size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= static_cast<size_t>(n)) {
     return;
   }
   float g = gate_up[2 * i];
@@ -226,7 +228,7 @@ extern "C" int mantleCudaMoeSwigluInterleavedF32(
     return static_cast<int>(cudaErrorInvalidValue);
   }
   int block = 256;
-  int grid = (n + block - 1) / block;
+  unsigned grid = static_cast<unsigned>((static_cast<size_t>(n) + block - 1) / block);
   moe_swiglu_interleaved_f32_kernel<<<grid, block, 0, stream>>>(
       gate_up, out, n, mode, gate_cap, up_cap);
   return static_cast<int>(cudaGetLastError());

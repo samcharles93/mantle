@@ -1,3 +1,4 @@
+#include <climits>
 #include <cstdint>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -31,16 +32,16 @@ __global__ void apply_rope_f32_inplace_kernel(
   const int head = blockIdx.x;
   if (head >= n_heads) return;
   const int tid = threadIdx.x;
-  float* xh = x + head * head_dim;
+  float* xh = x + (size_t)head * head_dim;
   const float fpos = static_cast<float>(pos);
-  for (int i = tid; i < half; i += blockDim.x) {
+  for (size_t i = tid; i < (size_t)half; i += blockDim.x) {
     float angle = fpos * inv_freq[i];
     float c, s;
     __sincosf(angle, &s, &c);
     c *= attn_scale;
     s *= attn_scale;
-    const int i0 = i;
-    const int i1 = i + half;
+    const size_t i0 = i;
+    const size_t i1 = i + half;
     float x0 = xh[i0];
     float x1 = xh[i1];
     xh[i0] = x0 * c - x1 * s;
@@ -82,7 +83,7 @@ __global__ void store_kv_f16_row_kernel(
 {
   const int tid = threadIdx.x;
   uint16_t* dst = cache + (size_t)cache_pos * (size_t)kv_stride;
-  for (int i = tid; i < kv_stride; i += blockDim.x) {
+  for (size_t i = tid; i < (size_t)kv_stride; i += blockDim.x) {
     __half h = __float2half(src[i]);
     dst[i] = __half_as_ushort(h);
   }
@@ -124,7 +125,7 @@ __global__ void store_kv_q8_row_broadcast_kernel(
 
   // Phase 1: parallel absmax reduction.
   float local = 0.0f;
-  for (int i = tid; i < kv_stride; i += bs) {
+  for (size_t i = tid; i < (size_t)kv_stride; i += bs) {
     float v = fabsf(src[i]);
     if (v > local) local = v;
   }
@@ -153,9 +154,9 @@ __global__ void store_kv_q8_row_broadcast_kernel(
   int8_t* qdst = q_cache + (size_t)cache_pos * (size_t)kv_stride;
   const float inv_scale = inv_scale_s;
   if (inv_scale == 0.0f) {
-    for (int i = tid; i < kv_stride; i += bs) qdst[i] = 0;
+    for (size_t i = tid; i < (size_t)kv_stride; i += bs) qdst[i] = 0;
   } else {
-    for (int i = tid; i < kv_stride; i += bs) {
+    for (size_t i = tid; i < (size_t)kv_stride; i += bs) {
       float v = src[i];
       float scaled = v * inv_scale;
       // Round toward zero-symmetric half-up, matching host storeQ8.
@@ -170,7 +171,7 @@ __global__ void store_kv_q8_row_broadcast_kernel(
   // Phase 3: broadcast the scale across this row's block scale strip.
   float* sdst = scales + (size_t)cache_pos * (size_t)blocks_per_row;
   const float scale = scale_s;
-  for (int i = tid; i < blocks_per_row; i += bs) {
+  for (size_t i = tid; i < (size_t)blocks_per_row; i += bs) {
     sdst[i] = scale;
   }
 }
@@ -224,16 +225,16 @@ __global__ void apply_rope_f32_pair_kernel(
     h = head - n_heads_q;
   }
   const int tid = threadIdx.x;
-  float* xh = x + h * head_dim;
+  float* xh = x + (size_t)h * head_dim;
   const float fpos = static_cast<float>(pos);
-  for (int i = tid; i < half; i += blockDim.x) {
+  for (size_t i = tid; i < (size_t)half; i += blockDim.x) {
     float angle = fpos * inv_freq[i];
     float c, s;
     __sincosf(angle, &s, &c);
     c *= attn_scale;
     s *= attn_scale;
-    const int i0 = i;
-    const int i1 = i + half;
+    const size_t i0 = i;
+    const size_t i1 = i + half;
     float x0 = xh[i0];
     float x1 = xh[i1];
     xh[i0] = x0 * c - x1 * s;
@@ -260,10 +261,14 @@ __host__ int mantleCudaApplyRoPEPairF32(
     return cudaErrorInvalidValue;
   }
   if (attn_scale == 0.0f) attn_scale = 1.0f;
+  size_t total_heads = (size_t)n_heads_q + n_heads_k;
+  if (total_heads > (size_t)INT_MAX) {
+    return cudaErrorInvalidValue;
+  }
   int block = 128;
   if (half < 128) block = 64;
   if (half < 64) block = 32;
-  apply_rope_f32_pair_kernel<<<n_heads_q + n_heads_k, block, 0, stream>>>(
+  apply_rope_f32_pair_kernel<<<(unsigned)total_heads, block, 0, stream>>>(
       xQ, xK, inv_freq, pos, attn_scale, head_dim, half, n_heads_q, n_heads_k);
   return cudaGetLastError();
 }
@@ -282,7 +287,7 @@ __global__ void store_kv_pair_f16_kernel(
   const float* src = (blockIdx.x == 0) ? k_src : v_src;
   const int tid = threadIdx.x;
   uint16_t* dst = cache + (size_t)cache_pos * (size_t)kv_stride;
-  for (int i = tid; i < kv_stride; i += blockDim.x) {
+  for (size_t i = tid; i < (size_t)kv_stride; i += blockDim.x) {
     __half h = __float2half(src[i]);
     dst[i] = __half_as_ushort(h);
   }
@@ -333,7 +338,7 @@ __global__ void store_kv_pair_q8_row_broadcast_kernel(
   const int bs = blockDim.x;
 
   float local = 0.0f;
-  for (int i = tid; i < kv_stride; i += bs) {
+  for (size_t i = tid; i < (size_t)kv_stride; i += bs) {
     float v = fabsf(src[i]);
     if (v > local) local = v;
   }
@@ -361,9 +366,9 @@ __global__ void store_kv_pair_q8_row_broadcast_kernel(
   int8_t* qdst = q_cache + (size_t)cache_pos * (size_t)kv_stride;
   const float inv_scale = inv_scale_s;
   if (inv_scale == 0.0f) {
-    for (int i = tid; i < kv_stride; i += bs) qdst[i] = 0;
+    for (size_t i = tid; i < (size_t)kv_stride; i += bs) qdst[i] = 0;
   } else {
-    for (int i = tid; i < kv_stride; i += bs) {
+    for (size_t i = tid; i < (size_t)kv_stride; i += bs) {
       float v = src[i];
       float scaled = v * inv_scale;
       float rounded = (v >= 0.0f) ? (scaled + 0.5f) : (scaled - 0.5f);
@@ -376,7 +381,7 @@ __global__ void store_kv_pair_q8_row_broadcast_kernel(
 
   float* sdst = scales + (size_t)cache_pos * (size_t)blocks_per_row;
   const float scale = scale_s;
-  for (int i = tid; i < blocks_per_row; i += bs) {
+  for (size_t i = tid; i < (size_t)blocks_per_row; i += bs) {
     sdst[i] = scale;
   }
 }

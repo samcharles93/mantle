@@ -42,11 +42,11 @@ __global__ void mamba_ssm_scan_kernel(
     float dtH  = dt[h];
     float a    = -__expf(a_log[h]);
     float dA   = __expf(a * dtH);
-    float xhp  = x[h * head_dim + p];
+    float xhp  = x[(size_t)h * head_dim + p];
 
-    int idx = (h * head_dim + p) * d_state + n;
-    float bn = b[group * d_state + n];
-    float cn = c[group * d_state + n];
+    size_t idx = ((size_t)h * head_dim + p) * d_state + n;
+    float bn = b[(size_t)group * d_state + n];
+    float cn = c[(size_t)group * d_state + n];
 
     float s = state[idx] * dA + dtH * bn * xhp;
     state[idx] = s;
@@ -85,7 +85,7 @@ __global__ void mamba_ssm_scan_kernel(
                 sum += smem[k];
             }
         }
-        out[h * head_dim + p] = sum + d_vec[h] * xhp;
+        out[(size_t)h * head_dim + p] = sum + d_vec[h] * xhp;
     }
 }
 

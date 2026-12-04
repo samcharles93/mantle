@@ -16,8 +16,8 @@ __global__ void mamba_dt_softplus_clamp_f32_kernel(
     float t_min,
     float t_max,
     float t_floor) {
-    const int stride = blockDim.x * gridDim.x;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+    const size_t stride = (size_t)blockDim.x * gridDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < (size_t)n; i += stride) {
         float v = dt[i] + bias[i];
         float sp;
         if (v > 20.0f) {
@@ -46,18 +46,18 @@ int mantleCudaMambaDtSoftplusClampF32(
         return cudaSuccess;
     }
     constexpr int kBlock = 256;
-    int blocks = (n + kBlock - 1) / kBlock;
+    size_t blocks = ((size_t)n + kBlock - 1) / kBlock;
     if (blocks > 4096) {
         blocks = 4096;
     }
-    mamba_dt_softplus_clamp_f32_kernel<<<blocks, kBlock, 0, stream>>>(
+    mamba_dt_softplus_clamp_f32_kernel<<<(unsigned)blocks, kBlock, 0, stream>>>(
         dt, bias, n, t_min, t_max, t_floor);
     return cudaGetLastError();
 }
 
 __global__ void scale_f32_inplace_kernel(float *__restrict__ x, int n, float scale) {
-    const int stride = blockDim.x * gridDim.x;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+    const size_t stride = (size_t)blockDim.x * gridDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < (size_t)n; i += stride) {
         x[i] = x[i] * scale;
     }
 }
@@ -67,11 +67,11 @@ int mantleCudaScaleF32InPlace(float *x, int n, float scale, cudaStream_t stream)
         return cudaSuccess;
     }
     constexpr int kBlock = 256;
-    int blocks = (n + kBlock - 1) / kBlock;
+    size_t blocks = ((size_t)n + kBlock - 1) / kBlock;
     if (blocks > 4096) {
         blocks = 4096;
     }
-    scale_f32_inplace_kernel<<<blocks, kBlock, 0, stream>>>(x, n, scale);
+    scale_f32_inplace_kernel<<<(unsigned)blocks, kBlock, 0, stream>>>(x, n, scale);
     return cudaGetLastError();
 }
 

@@ -18,28 +18,28 @@ __global__ void shortconv_depthwise_kernel(
     int embd,
     int klen
 ) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= embd) return;
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)embd) return;
 
     float b  = proj[i];
-    float c  = proj[embd + i];
-    float xg = proj[2 * embd + i];
+    float c  = proj[(size_t)embd + i];
+    float xg = proj[(size_t)2 * embd + i];
     float bx = b * xg;
 
     // Depthwise 1D convolution
     const float* kw = conv_w + i * klen;
     float sum = 0.0f;
     for (int k = 0; k < klen - 1; k++) {
-        sum += kw[k] * state[k * embd + i];
+        sum += kw[k] * state[(size_t)k * embd + i];
     }
     sum += kw[klen - 1] * bx;
 
     // State update: shift left, append bx
     for (int k = 0; k < klen - 2; k++) {
-        state[k * embd + i] = state[(k + 1) * embd + i];
+        state[(size_t)k * embd + i] = state[(size_t)(k + 1) * embd + i];
     }
     if (klen > 1) {
-        state[(klen - 2) * embd + i] = bx;
+        state[(size_t)(klen - 2) * embd + i] = bx;
     }
 
     // Output: c * convOut
@@ -57,7 +57,7 @@ __host__ int mantleCudaShortConvDepthwise(
 ) {
     if (!proj || !conv_w || !state || !out || embd <= 0 || klen <= 0) return cudaErrorInvalidValue;
     const int blockSize = 256;
-    int gridSize = (embd + blockSize - 1) / blockSize;
+    unsigned gridSize = (unsigned)(((size_t)embd + blockSize - 1) / blockSize);
     shortconv_depthwise_kernel<<<gridSize, blockSize, 0, stream>>>(
         proj, conv_w, state, out, embd, klen);
     return cudaGetLastError();
@@ -79,26 +79,26 @@ __global__ void shortconv_depthwise_exact_kernel(
     int embd,
     int klen
 ) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= embd) return;
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)embd) return;
 
-    float bx = __fmul_rn(proj[i], proj[2 * embd + i]);
+    float bx = __fmul_rn(proj[i], proj[(size_t)2 * embd + i]);
 
     const float* kw = conv_w + i * klen;
     float sum = 0.0f;
     for (int k = 0; k < klen - 1; k++) {
-        sum = __fadd_rn(sum, __fmul_rn(kw[k], state[k * embd + i]));
+        sum = __fadd_rn(sum, __fmul_rn(kw[k], state[(size_t)k * embd + i]));
     }
     sum = __fadd_rn(sum, __fmul_rn(kw[klen - 1], bx));
 
     for (int k = 0; k < klen - 2; k++) {
-        state[k * embd + i] = state[(k + 1) * embd + i];
+        state[(size_t)k * embd + i] = state[(size_t)(k + 1) * embd + i];
     }
     if (klen > 1) {
-        state[(klen - 2) * embd + i] = bx;
+        state[(size_t)(klen - 2) * embd + i] = bx;
     }
 
-    out[i] = __fmul_rn(proj[embd + i], sum);
+    out[i] = __fmul_rn(proj[(size_t)embd + i], sum);
 }
 
 __host__ int mantleCudaShortConvDepthwiseExact(
@@ -112,7 +112,7 @@ __host__ int mantleCudaShortConvDepthwiseExact(
 ) {
     if (!proj || !conv_w || !state || !out || embd <= 0 || klen <= 0) return cudaErrorInvalidValue;
     const int blockSize = 256;
-    int gridSize = (embd + blockSize - 1) / blockSize;
+    unsigned gridSize = (unsigned)(((size_t)embd + blockSize - 1) / blockSize);
     shortconv_depthwise_exact_kernel<<<gridSize, blockSize, 0, stream>>>(
         proj, conv_w, state, out, embd, klen);
     return cudaGetLastError();
@@ -135,25 +135,25 @@ __global__ void shortconv_depthwise_batch_kernel(
     int embd,
     int klen
 ) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x; // channel
-    int r = blockIdx.y;                            // chunk row
-    if (i >= embd || r >= N) return;
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; // channel
+    int r = blockIdx.y;                                     // chunk row
+    if (i >= (size_t)embd || r >= N) return;
 
     const float* prow = proj + (size_t)r * 3 * embd;
-    float bx = prow[i] * prow[2 * embd + i];
+    float bx = prow[i] * prow[(size_t)2 * embd + i];
     const float* kw = conv_w + i * klen;
     float sum = 0.0f;
     for (int k = 0; k < klen - 1; k++) {
         int j = r - klen + 1 + k;
         if (j >= 0) {
             const float* pj = proj + (size_t)j * 3 * embd;
-            sum += kw[k] * (pj[i] * pj[2 * embd + i]);
+            sum += kw[k] * (pj[i] * pj[(size_t)2 * embd + i]);
         } else {
-            sum += kw[k] * state[(r + k) * embd + i];
+            sum += kw[k] * state[(size_t)(r + k) * embd + i];
         }
     }
     sum += kw[klen - 1] * bx;
-    out[(size_t)r * embd + i] = prow[embd + i] * sum; // c * convOut
+    out[(size_t)r * embd + i] = prow[(size_t)embd + i] * sum; // c * convOut
     if (bxAll) bxAll[(size_t)r * embd + i] = bx;
 }
 
@@ -169,14 +169,14 @@ __global__ void shortconv_state_rotate_kernel(
     int embd,
     int klen
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = (klen - 1) * embd;
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)(klen - 1) * embd;
     if (idx >= total) return;
-    int k = idx / embd;
-    int i = idx % embd;
+    int k = (int)(idx / embd);
+    int i = (int)(idx % embd);
     int row = N - klen + 1 + k;
     newState[idx] = (row >= 0) ? bxAll[(size_t)row * embd + i]
-                               : state[(N + k) * embd + i];
+                               : state[(size_t)(N + k) * embd + i];
 }
 
 __host__ int mantleCudaShortConvDepthwiseBatch(
@@ -193,7 +193,7 @@ __host__ int mantleCudaShortConvDepthwiseBatch(
     if (!proj || !conv_w || !state || !out || N <= 0 || embd <= 0 || klen <= 0) return cudaErrorInvalidValue;
     const int blockSize = 256;
     dim3 block(blockSize);
-    dim3 grid((embd + blockSize - 1) / blockSize, N);
+    dim3 grid((unsigned)(((size_t)embd + blockSize - 1) / blockSize), (unsigned)N);
     shortconv_depthwise_batch_kernel<<<grid, block, 0, stream>>>(
         proj, conv_w, state, out, bxAll, N, embd, klen);
     return cudaGetLastError();
@@ -209,9 +209,9 @@ __host__ int mantleCudaShortConvStateRotate(
     cudaStream_t stream
 ) {
     if (!state || !bxAll || !newState || N <= 0 || embd <= 0 || klen <= 1) return cudaErrorInvalidValue;
-    int total = (klen - 1) * embd;
+    size_t total = (size_t)(klen - 1) * embd;
     const int blockSize = 256;
-    int gridSize = (total + blockSize - 1) / blockSize;
+    unsigned gridSize = (unsigned)((total + blockSize - 1) / blockSize);
     shortconv_state_rotate_kernel<<<gridSize, blockSize, 0, stream>>>(
         state, bxAll, newState, N, embd, klen);
     return cudaGetLastError();

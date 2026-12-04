@@ -1,3 +1,4 @@
+#include <climits>
 #include <cuda_runtime.h>
 
 #define WARP_SIZE 32
@@ -18,7 +19,7 @@ __global__ void rmsnorm_f32_kernel(
 
     // Parallel sum-of-squares reduction
     float sum_sq = 0.0f;
-    for (int i = tid; i < n; i += blockDim.x) {
+    for (size_t i = tid; i < (size_t)n; i += blockDim.x) {
         float val = x[i];
         sum_sq += val * val;
     }
@@ -38,7 +39,7 @@ __global__ void rmsnorm_f32_kernel(
     __syncthreads();
 
     // Apply normalization + weight
-    for (int i = tid; i < n; i += blockDim.x) {
+    for (size_t i = tid; i < (size_t)n; i += blockDim.x) {
         out[i] = x[i] * scale * weight[i];
     }
 }
@@ -56,15 +57,15 @@ __global__ void rmsnorm_batched_f32_kernel(
     int head = blockIdx.x;
     if (head >= n_heads) return;
 
-    const float* x_h = x + head * head_dim;
-    float* out_h = out + head * head_dim;
+    const float* x_h = x + (size_t)head * head_dim;
+    float* out_h = out + (size_t)head * head_dim;
     int tid = threadIdx.x;
 
     __shared__ float shmem[256];
 
     // Sum-of-squares for this head
     float sum_sq = 0.0f;
-    for (int i = tid; i < head_dim; i += blockDim.x) {
+    for (size_t i = tid; i < (size_t)head_dim; i += blockDim.x) {
         float val = x_h[i];
         sum_sq += val * val;
     }
@@ -82,7 +83,7 @@ __global__ void rmsnorm_batched_f32_kernel(
     }
     __syncthreads();
 
-    for (int i = tid; i < head_dim; i += blockDim.x) {
+    for (size_t i = tid; i < (size_t)head_dim; i += blockDim.x) {
         out_h[i] = x_h[i] * scale * weight[i];
     }
 }
@@ -148,14 +149,14 @@ __global__ void rmsnorm_batched_pair_f32_kernel(
     } else {
         out = out_k; x = x_k; w = w_k; h = head - n_heads_q;
     }
-    const float* x_h = x + h * head_dim;
-    float* out_h = out + h * head_dim;
+    const float* x_h = x + (size_t)h * head_dim;
+    float* out_h = out + (size_t)h * head_dim;
     int tid = threadIdx.x;
 
     __shared__ float shmem[256];
 
     float sum_sq = 0.0f;
-    for (int i = tid; i < head_dim; i += blockDim.x) {
+    for (size_t i = tid; i < (size_t)head_dim; i += blockDim.x) {
         float val = x_h[i];
         sum_sq += val * val;
     }
@@ -173,7 +174,7 @@ __global__ void rmsnorm_batched_pair_f32_kernel(
     }
     __syncthreads();
 
-    for (int i = tid; i < head_dim; i += blockDim.x) {
+    for (size_t i = tid; i < (size_t)head_dim; i += blockDim.x) {
         out_h[i] = x_h[i] * scale * w[i];
     }
 }
@@ -195,10 +196,14 @@ int mantleCudaRMSNormBatchedPairF32(
         n_heads_q <= 0 || n_heads_k <= 0) {
         return cudaErrorInvalidValue;
     }
+    size_t total_heads = (size_t)n_heads_q + n_heads_k;
+    if (total_heads > (size_t)INT_MAX) {
+        return cudaErrorInvalidValue;
+    }
     int blockSize = 256;
     if (head_dim < 256) blockSize = 128;
     if (head_dim < 128) blockSize = 64;
-    rmsnorm_batched_pair_f32_kernel<<<n_heads_q + n_heads_k, blockSize, 0, stream>>>(
+    rmsnorm_batched_pair_f32_kernel<<<(unsigned)total_heads, blockSize, 0, stream>>>(
         out_q, x_q, w_q, out_k, x_k, w_k, eps, head_dim, n_heads_q, n_heads_k);
     return cudaGetLastError();
 }
@@ -221,7 +226,7 @@ __global__ void rmsnorm_residual_f32_kernel(
     int tid = threadIdx.x;
 
     float sum_sq = 0.0f;
-    for (int i = tid; i < n; i += blockDim.x) {
+    for (size_t i = tid; i < (size_t)n; i += blockDim.x) {
         float val = x[i];
         sum_sq += val * val;
     }
@@ -239,7 +244,7 @@ __global__ void rmsnorm_residual_f32_kernel(
     }
     __syncthreads();
 
-    for (int i = tid; i < n; i += blockDim.x) {
+    for (size_t i = tid; i < (size_t)n; i += blockDim.x) {
         // Explicit roundings: the two-kernel sequence computes
         // tmp = RN(RN(x*scale)*w) then out = RN(out+tmp); prevent the compiler
         // from contracting the expression into a single FMA.

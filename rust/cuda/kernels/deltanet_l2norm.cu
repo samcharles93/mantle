@@ -14,13 +14,13 @@ __global__ void deltanet_l2norm_f32_kernel(
     int head = blockIdx.x;
     if (head >= n_heads) return;
 
-    float* x_h = x + head * head_dim;
+    float* x_h = x + (size_t)head * head_dim;
     int tid = threadIdx.x;
 
     __shared__ float shmem[256];
 
     float sum_sq = 0.0f;
-    for (int i = tid; i < head_dim; i += blockDim.x) {
+    for (size_t i = tid; i < (size_t)head_dim; i += blockDim.x) {
         float val = x_h[i];
         sum_sq += val * val;
     }
@@ -38,7 +38,7 @@ __global__ void deltanet_l2norm_f32_kernel(
     }
     __syncthreads();
 
-    for (int i = tid; i < head_dim; i += blockDim.x) {
+    for (size_t i = tid; i < (size_t)head_dim; i += blockDim.x) {
         x_h[i] = x_h[i] * scale;
     }
 }

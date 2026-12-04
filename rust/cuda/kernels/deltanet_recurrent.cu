@@ -23,12 +23,12 @@ __global__ void deltanet_recurrent_f32_kernel(
     if (hv >= n_value_heads) return;
     int hk = (group_size > 1) ? (hv / group_size) : hv;
 
-    int kvSize = head_key_dim * head_value_dim;
-    float* state_h = state + hv * kvSize;
-    const float* q_h = q + hk * head_key_dim;
-    const float* k_h = k_buf + hk * head_key_dim;
-    const float* v_h = v + hv * head_value_dim;
-    float* out_h = out + hv * head_value_dim;
+    size_t kvSize = (size_t)head_key_dim * head_value_dim;
+    float* state_h = state + (size_t)hv * kvSize;
+    const float* q_h = q + (size_t)hk * head_key_dim;
+    const float* k_h = k_buf + (size_t)hk * head_key_dim;
+    const float* v_h = v + (size_t)hv * head_value_dim;
+    float* out_h = out + (size_t)hv * head_value_dim;
 
     extern __shared__ float shmem[];
     float* delta = shmem;
@@ -59,7 +59,7 @@ __global__ void deltanet_recurrent_f32_kernel(
     float dec = s_scalars[0];
     float bet = s_scalars[1];
 
-    for (int idx = tid; idx < kvSize; idx += blockDim.x) {
+    for (size_t idx = tid; idx < kvSize; idx += blockDim.x) {
         state_h[idx] *= dec;
     }
     __syncthreads();
@@ -67,15 +67,15 @@ __global__ void deltanet_recurrent_f32_kernel(
     for (int v_idx = tid; v_idx < head_value_dim; v_idx += blockDim.x) {
         float kvMem = 0.0f;
         for (int kk = 0; kk < head_key_dim; kk++) {
-            kvMem += state_h[kk * head_value_dim + v_idx] * k_h[kk];
+            kvMem += state_h[(size_t)kk * head_value_dim + v_idx] * k_h[kk];
         }
         delta[v_idx] = (v_h[v_idx] - kvMem) * bet;
     }
     __syncthreads();
 
-    for (int idx = tid; idx < kvSize; idx += blockDim.x) {
-        int kk = idx / head_value_dim;
-        int v_idx = idx - kk * head_value_dim;
+    for (size_t idx = tid; idx < kvSize; idx += blockDim.x) {
+        size_t kk = idx / head_value_dim;
+        size_t v_idx = idx - kk * head_value_dim;
         state_h[idx] += k_h[kk] * delta[v_idx];
     }
     __syncthreads();
@@ -83,7 +83,7 @@ __global__ void deltanet_recurrent_f32_kernel(
     for (int v_idx = tid; v_idx < head_value_dim; v_idx += blockDim.x) {
         float sum = 0.0f;
         for (int kk = 0; kk < head_key_dim; kk++) {
-            sum += state_h[kk * head_value_dim + v_idx] * q_h[kk];
+            sum += state_h[(size_t)kk * head_value_dim + v_idx] * q_h[kk];
         }
         out_h[v_idx] = sum * scale;
     }

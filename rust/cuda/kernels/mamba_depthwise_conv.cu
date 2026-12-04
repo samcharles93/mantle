@@ -29,8 +29,8 @@ __global__ void mamba_depthwise_conv_kernel(
     int klen,
     int has_bias
 ) {
-    int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= channels) return;
+    size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= (size_t)channels) return;
 
     const float* kw = conv_w + c * klen;
     float xc = in[c];
@@ -41,17 +41,17 @@ __global__ void mamba_depthwise_conv_kernel(
     // Read all state slots into registers/sum before writing to avoid
     // races with the in-place state shift below.
     for (int k = 0; k < klen - 1; ++k) {
-        sum += kw[k] * state[k * channels + c];
+        sum += kw[k] * state[(size_t)k * channels + c];
     }
     sum += kw[klen - 1] * xc;
 
     // State update: shift left by one time step and append xc.
     // Because all reads above are complete, we can now overwrite state[k*channels+c].
     for (int k = 0; k < klen - 2; ++k) {
-        state[k * channels + c] = state[(k + 1) * channels + c];
+        state[(size_t)k * channels + c] = state[(size_t)(k + 1) * channels + c];
     }
     if (klen > 1) {
-        state[(klen - 2) * channels + c] = xc;
+        state[(size_t)(klen - 2) * channels + c] = xc;
     }
 
     out[c] = sum;
@@ -75,7 +75,7 @@ __host__ int mantleCudaMambaDepthwiseConv(
         return cudaErrorInvalidValue;
     }
     const int blockSize = 256;
-    int gridSize = (channels + blockSize - 1) / blockSize;
+    unsigned gridSize = (unsigned)(((size_t)channels + blockSize - 1) / blockSize);
     mamba_depthwise_conv_kernel<<<gridSize, blockSize, 0, stream>>>(
         in, conv_w, bias, state, out, channels, klen, has_bias);
     return cudaGetLastError();

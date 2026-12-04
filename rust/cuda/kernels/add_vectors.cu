@@ -8,8 +8,8 @@ __global__ void add_vectors_f32_kernel(
     const float* __restrict__ src,
     int n
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < (size_t)n) {
         dst[idx] += src[idx];
     }
 }
@@ -23,7 +23,7 @@ __host__ int mantleCudaAddVectorsF32(
 ) {
     if (!dst || !src || n <= 0) return cudaErrorInvalidValue;
     const int blockSize = 256;
-    int gridSize = (n + blockSize - 1) / blockSize;
+    unsigned gridSize = (unsigned)(((size_t)n + blockSize - 1) / blockSize);
     add_vectors_f32_kernel<<<gridSize, blockSize, 0, stream>>>(dst, src, n);
     return cudaGetLastError();
 }
@@ -36,8 +36,8 @@ __global__ void scale_add_f32_kernel(
     float scale,
     int n
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < (size_t)n) {
         dst[idx] += src[idx] * scale;
     }
 }
@@ -51,7 +51,7 @@ __host__ int mantleCudaScaleAddF32(
 ) {
     if (!dst || !src || n <= 0) return cudaErrorInvalidValue;
     const int blockSize = 256;
-    int gridSize = (n + blockSize - 1) / blockSize;
+    unsigned gridSize = (unsigned)(((size_t)n + blockSize - 1) / blockSize);
     scale_add_f32_kernel<<<gridSize, blockSize, 0, stream>>>(dst, src, scale, n);
     return cudaGetLastError();
 }

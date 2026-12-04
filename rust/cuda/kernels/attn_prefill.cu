@@ -85,7 +85,7 @@ __global__ void store_kv_f16_rows_kernel(
     uint16_t* cache = isV ? cache_v : cache_k;
     const float* src = (isV ? v : k) + (size_t)row * kv_stride;
     uint16_t* dst = cache + (size_t)((start_pos + row) % modulo_len) * kv_stride;
-    for (int i = threadIdx.x; i < kv_stride; i += blockDim.x) {
+    for (size_t i = threadIdx.x; i < (size_t)kv_stride; i += blockDim.x) {
         dst[i] = __half_as_ushort(__float2half(src[i]));
     }
 }
@@ -163,7 +163,7 @@ __global__ void __launch_bounds__(PREFILL_WARPS * 32) attention_prefill_f16_kern
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int kvHead = blockIdx.y;
-    const int qStride = n_head * HD;
+    const size_t qStride = (size_t)n_head * HD;
     // The tile is QV consecutive (row, head-in-group) pairs, flat = r * group +
     // headInGroup, so row r0..rLast and no divisibility assumption on group.
     const int64_t flat0 = (int64_t)blockIdx.x * QV;
