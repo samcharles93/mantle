@@ -694,13 +694,17 @@ pub fn attention_prefill_f16(
     )
 }
 
-/// First position a batched row reads: the window start, or the chunk start
-/// when the layer has no sliding window.
+/// First position a batched row reads.
+///
+/// This is the kernel's own `start` expression, not a restatement of it: a row
+/// with a window reads back `window - 1` positions, and a row without one reads
+/// from position 0. Measuring a ring scan from `start_pos` instead would call a
+/// wrap-onto-overwritten-slots launch legal.
 fn window_start(start_pos: usize, window: usize) -> usize {
     if window > 0 {
         start_pos.saturating_sub(window - 1)
     } else {
-        start_pos
+        0
     }
 }
 

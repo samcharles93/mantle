@@ -437,14 +437,22 @@ fn ring_flag_reads_a_full_cache_unwrapped() {
     )
     .expect("unwrapped batch decode");
 
+    // The two kernels merge their softmax recurrences in a different order (the
+    // split path folds per-chunk partials, the batch path runs one serial scan),
+    // so the same scan agrees to a rounding, not bit for bit. `decode_split`
+    // holds the same pair to the same bound.
     let single_values = download_f32(&cuda, &single, q_dim);
     let batched_values = download_f32(&cuda, &batched, q_dim);
     let delta = max_abs_diff(&single_values, &batched_values);
-    println!("ring off, full cache: max |single-batch| fallback {delta:e}");
-    assert_eq!(
-        single_values, batched_values,
-        "an unwrapped scan must not depend on which kernel ran it"
-    );
+    println!("ring off, full cache: max |single-batch| {delta:e}");
+    for (index, (got, want)) in single_values.iter().zip(&batched_values).enumerate() {
+        let allowed = 1e-5 + 1e-5 * want.abs();
+        assert!(
+            (got - want).abs() <= allowed,
+            "an unwrapped scan must not depend on which kernel ran it: \
+             [{index}] split {got:?} batch {want:?}"
+        );
+    }
 }
 
 #[test]
@@ -560,6 +568,38 @@ fn ring_flag_refuses_a_scan_the_cache_cannot_hold() {
     println!("ring on, 32 positions over {cache_len} slots: {error}");
     // The largest scan the ring can hold is accepted.
     run(&cuda, cache_len - 1, 0, true, &mut out).expect("a scan the ring holds must run");
+
+    // A batched launch has no `start`: with no window its row reads from
+    // position 0, which over a ring that has wrapped means slots it has already
+    // overwritten. Refusing on the position alone hid that, so the scan is
+    // measured from where the row actually starts.
+    let run_batch =
+        |cuda: &Cuda, start_pos: usize, window: usize, ring: bool, out: &mut DeviceBuffer| {
+            attention_inner_f16_cache_batch(
+                cuda,
+                &q,
+                cache_k,
+                cache_v,
+                out,
+                1,
+                start_pos,
+                kv_stride,
+                head_dim,
+                n_head,
+                kv_heads,
+                cache_len,
+                scale_of(head_dim),
+                0.0,
+                window,
+                ring,
+            )
+        };
+
+    let error = run_batch(&cuda, cache_len, 0, true, &mut out)
+        .expect_err("a windowless batched launch scans from 0, past the wrapped ring");
+    println!("ring on, no window at pos {cache_len}: {error}");
+    run_batch(&cuda, cache_len, cache_len, true, &mut out)
+        .expect("the same row with a window the ring holds must run");
 }
 
 fn scale_of(head_dim: usize) -> f32 {

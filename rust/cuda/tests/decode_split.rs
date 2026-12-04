@@ -194,7 +194,11 @@ fn split_decode_matches_unsplit_f16() {
                 convert_f32_to_f16(&cuda, &mut v, &v_f32).expect("v to f16");
 
                 let pos = context - 1;
-                let start = 0;
+                // A wrapping ring may only scan the slots it still holds. The
+                // kernel used to reduce the position modulo `cache_len` and read
+                // overwritten slots; since `e66342f` that is an error, so the
+                // window starts where the ring does.
+                let start = (pos + 1).saturating_sub(cache_len);
                 let n_chunks = decode_chunks(pos - start + 1, n_head, head_dim);
                 assert!(
                     n_chunks > 1,
@@ -239,7 +243,9 @@ fn split_decode_matches_unsplit_f16() {
                     cache_len,
                     scale,
                     softcap,
-                    0,
+                    // The batched launch has no `start`, so the scan the split
+                    // call takes from `start` is a window of its length here.
+                    pos + 1 - start,
                     cache_len <= pos,
                 )
                 .expect("unsplit decode");
@@ -287,7 +293,8 @@ fn split_decode_matches_unsplit_q8() {
                 let v_scales_dev = upload_f32(&cuda, &v_scales);
 
                 let pos = context - 1;
-                let start = 0;
+                // Same window correction as the f16 case above.
+                let start = (pos + 1).saturating_sub(rows);
                 let n_chunks = decode_chunks(pos - start + 1, n_head, head_dim);
                 assert!(
                     n_chunks > 1,
@@ -346,7 +353,8 @@ fn split_decode_matches_unsplit_q8() {
                     blocks_per_row,
                     scale,
                     0.0,
-                    0,
+                    // Same window reconstruction as the f16 case.
+                    pos + 1 - start,
                     rows <= pos,
                 )
                 .expect("unsplit q8 decode");

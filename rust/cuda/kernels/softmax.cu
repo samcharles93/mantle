@@ -2017,6 +2017,31 @@ extern "C"
     return 32;
   }
 
+  // Whether the cache can hold every slot a batched launch will read. With the
+  // ring the kernel reads slot `t % cacheLen`, so a position past the end is
+  // fine and what matters is that the widest scan (the last row's window) does
+  // not lap the cache; without it every position is its own slot, so the last
+  // row's position has to be resident. The Rust layer checks the same rule with
+  // the caller's error message; this keeps a direct caller honest.
+  static bool attention_batch_slots_fit(int nTokens, int startPos, int cacheLen,
+                                        int window, int ring)
+  {
+    const long long last = static_cast<long long>(startPos) + nTokens - 1;
+    if (ring == 0)
+    {
+      return last < cacheLen;
+    }
+    // The kernel's own `start`: a row without a window reads from position 0.
+    long long first = 0;
+    if (window > 0)
+    {
+      first = static_cast<long long>(startPos) - (window - 1);
+      if (first < 0)
+        first = 0;
+    }
+    return last - first + 1 <= cacheLen;
+  }
+
   // Head dims one lane owns, for a head layout that fits a compile-time shape:
   // the lane's window is then contiguous and each array is read with one 8-byte
   // vector load per lane. Zero keeps the runtime strided loop, which serves every
@@ -2197,10 +2222,8 @@ extern "C"
     {
       return cudaErrorInvalidValue;
     }
-    if (static_cast<long long>(startPos) + nTokens > cacheLen)
+    if (!attention_batch_slots_fit(nTokens, startPos, cacheLen, window, ring))
     {
-      // Every row's own position must land inside the cache, with or without
-      // the ring, or the scan reads a slot that does not exist.
       return cudaErrorInvalidValue;
     }
     const int threads = 256;
@@ -2226,7 +2249,7 @@ extern "C"
     {
       return cudaErrorInvalidValue;
     }
-    if (static_cast<long long>(startPos) + nTokens > cacheLen)
+    if (!attention_batch_slots_fit(nTokens, startPos, cacheLen, window, ring))
     {
       return cudaErrorInvalidValue;
     }
