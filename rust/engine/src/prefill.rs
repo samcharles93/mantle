@@ -39,6 +39,7 @@ use mantle_kernels::gemm::gemm::{MatMut, MatRef, WeightRef, gemm_par_wt, select_
 use mantle_kernels::gemm::quant::{can_batch_quant, matmat_quant};
 use mantle_ops::attn::prefill::run_attn_prefill;
 use mantle_ops::attn::{AttnContext, run_attn_heads};
+use mantle_ops::elementwise::add;
 use mantle_ops::fastmath::{gelu_vec, silu_vec};
 use mantle_ops::norm::rms_norm;
 use mcf::DType;
@@ -228,6 +229,10 @@ fn batch_projectable(weight: &Weight) -> bool {
 }
 
 /// `batchLayerIneligible`. `ffn_width` is layer 0's FFN width, as in Go.
+///
+/// A layer with no rotation, and a layer whose Q/K/V projections carry a bias,
+/// are batched rather than refused: [`attention_block`] skips the rotation and
+/// adds the bias where the per-token path does.
 fn batch_layer_ineligible(instance: &Instance, index: usize, ffn_width: usize) -> Option<String> {
     let layer = &instance.layers[index];
     let hidden = instance.config.embedding_length;
@@ -246,9 +251,6 @@ fn batch_layer_ineligible(instance: &Instance, index: usize, ffn_width: usize) -
     if layer.fused_q_gate {
         return Some(why("fused q gate"));
     }
-    if layer.no_rope {
-        return Some(why("rope disabled"));
-    }
     for norm in [&layer.attn_q_norm, &layer.attn_k_norm]
         .into_iter()
         .flatten()
@@ -256,9 +258,6 @@ fn batch_layer_ineligible(instance: &Instance, index: usize, ffn_width: usize) -
         if norm.len() != head_dim {
             return Some(why("per-head q/k norm is not [headDim]"));
         }
-    }
-    if layer.wq_bias.is_some() || layer.wk_bias.is_some() || layer.wv_bias.is_some() {
-        return Some(why("qkv bias"));
     }
     if layer.attn_norm.len() != hidden {
         return Some(why("attention norm is not [hidden]"));
@@ -516,6 +515,9 @@ struct ChunkResult {
 /// `prefillTokens`: batched chunks when eligible, otherwise the exact
 /// per-token loop. `embeds` is parallel to `tokens` and overrides the input row
 /// at the positions it holds.
+///
+/// The per-token loop runs the output head only for the final position, because
+/// the caller keeps only that position's logits.
 pub(crate) fn prefill(
     model: &mut Model,
     tokens: &[i32],
@@ -555,7 +557,15 @@ pub(crate) fn prefill(
         };
         let mut last = Vec::new();
         for (index, &tok) in tokens.iter().enumerate() {
-            last = match embeds.and_then(|embeds| embeds[index].as_deref()) {
+            let row = embeds.and_then(|embeds| embeds[index].as_deref());
+            if index + 1 < tokens.len() {
+                // The caller keeps only the final position's logits, so every
+                // earlier position skips the output norm and the vocabulary
+                // projection instead of computing and discarding them.
+                model.forward_token_no_logits(tok, row)?;
+                continue;
+            }
+            last = match row {
                 Some(row) => model.forward_token_with_embed(tok, row)?,
                 None => model.forward_token(tok)?,
             };
@@ -1351,6 +1361,19 @@ fn attention_block(
         project(scratch, &mut q[..n * q_dim], wq, norm_s, n)?;
         project(scratch, &mut k[..n * kv_stride], wk, norm_s, n)?;
         project(scratch, &mut v[..n * kv_stride], wv, norm_s, n)?;
+        // Bias is added to the projection, before q/k norm and the rotation,
+        // which is where the per-token path adds it. Lengths are validated when
+        // the model is built.
+        for (bias, rows, width) in [
+            (layer.wq_bias.as_ref(), &mut q[..n * q_dim], q_dim),
+            (layer.wk_bias.as_ref(), &mut k[..n * kv_stride], kv_stride),
+            (layer.wv_bias.as_ref(), &mut v[..n * kv_stride], kv_stride),
+        ] {
+            let Some(bias) = bias else { continue };
+            for r in 0..n {
+                add(&mut rows[r * width..(r + 1) * width], &bias.values);
+            }
+        }
 
         for r in 0..n {
             if let Some(weight) = &layer.attn_q_norm {
@@ -2092,6 +2115,173 @@ mod tests {
             "unexpected refusal: {short}"
         );
         assert!(narrow.contains("wide"), "unexpected refusal: {narrow}");
+    }
+
+    /// The per-token fallback keeps only the final position's logits, so only
+    /// that position may run the output head. This counts projections rather
+    /// than timing them: `Model::lm_head_runs` goes up once per vocabulary
+    /// projection, and a prompt of `n` refused positions must add one.
+    ///
+    /// Falcon-H1-Tiny is a hybrid whose Mamba block the gate refuses, so the
+    /// fallback is the path under test whatever the environment says about
+    /// batching. The logits must still match the token-by-token reference, on
+    /// the plain prompt and on the same prompt spliced row by row.
+    #[test]
+    fn the_prefill_fallback_runs_the_output_head_once() {
+        use std::path::Path;
+
+        use crate::forward::{Model as ForwardModel, embed_row};
+        use crate::loader::{LoadOptions, load_model};
+
+        let dir = std::env::var("MANTLE_MCF_DIR").unwrap_or_else(|_| "/work/models/mcf".into());
+        let path = Path::new(&dir).join("Falcon-H1-Tiny-90M-Instruct.mcf");
+        if !path.exists() {
+            mantle_testkit::skip!("skip: {} not present", path.display());
+            return;
+        }
+        let load = || {
+            let instance = load_model(&path, 0, &LoadOptions::default()).expect("load model");
+            ForwardModel::new(instance).expect("build the forward runtime")
+        };
+        let mut fallback = load();
+        let mut reference = load();
+        let vocab = fallback.vocab_size();
+        let prompt: Vec<i32> = (0..5).map(|i| ((i * 7 + 3) % vocab) as i32).collect();
+
+        let logits = fallback.prefill(&prompt).expect("prefill the prompt");
+        let stats = fallback.prefill_stats().clone();
+        assert!(!stats.batched, "this model must be refused: {stats:?}");
+        assert_eq!(fallback.position(), prompt.len());
+        assert_eq!(fallback.prefill_fallback_count(), 1);
+        assert_eq!(
+            fallback.lm_head_runs(),
+            1,
+            "the {} non-final positions must not run the vocabulary projection",
+            prompt.len() - 1
+        );
+
+        // The token-by-token reference runs the head at every position.
+        let mut wanted = Vec::new();
+        for &tok in &prompt {
+            wanted = reference.forward_token(tok).expect("forward");
+        }
+        assert_eq!(reference.lm_head_runs(), prompt.len() as u64);
+        assert_eq!(fallback.position(), reference.position());
+        assert_eq!(logits.len(), wanted.len());
+        for (i, (a, b)) in logits.iter().zip(&wanted).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "logits[{i}]: {a} != {b}");
+        }
+
+        // A spliced prompt takes the same path with an explicit input row.
+        fallback.reset();
+        let hidden = fallback.instance().config.embedding_length;
+        let mut rows = Vec::with_capacity(prompt.len());
+        for &tok in &prompt {
+            let mut row = vec![0.0f32; hidden];
+            embed_row(&fallback.instance().embeddings, tok as usize, &mut row)
+                .expect("read the embedding row");
+            rows.push(Some(row));
+        }
+        let spliced = fallback
+            .prefill_embeds(&prompt, &rows)
+            .expect("spliced prefill");
+        assert_eq!(fallback.lm_head_runs(), 2, "one head per prompt");
+        for (i, (a, b)) in spliced.iter().zip(&wanted).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "spliced logits[{i}]: {a} != {b}");
+        }
+    }
+
+    /// A layer whose Q/K/V projections carry a bias is batched, and the block
+    /// adds that bias before q/k norm and the rotation, so the prompt must give
+    /// the token-by-token path's logits bit for bit.
+    #[test]
+    fn qkv_bias_batches_exactly() {
+        assert_batched_matches_token_by_token(
+            |instance| {
+                for layer in &mut instance.layers {
+                    let q_dim = layer.head_count * layer.head_dim;
+                    let kv_stride = layer.kv_stride();
+                    layer.wq_bias = Some(bias("wq_bias", q_dim, 1.0));
+                    layer.wk_bias = Some(bias("wk_bias", kv_stride, 2.0));
+                    layer.wv_bias = Some(bias("wv_bias", kv_stride, 3.0));
+                }
+            },
+            "qkv bias",
+        );
+    }
+
+    /// A layer with no rotation is batched, and the block must skip the
+    /// rotation for it exactly as the per-token path does.
+    #[test]
+    fn no_rope_layers_batch_exactly() {
+        assert_batched_matches_token_by_token(
+            |instance| {
+                for (index, layer) in instance.layers.iter_mut().enumerate() {
+                    // Half rotate and half do not, so a block that ignored the
+                    // flag on either side cannot agree by accident.
+                    layer.no_rope = index % 2 == 1;
+                }
+            },
+            "no rope",
+        );
+    }
+
+    /// Hold a batched prompt to the token-by-token path, bit for bit, with
+    /// `patch` applied to the loaded instance. Patching is how a
+    /// Qwen2/Qwen2.5-style bias or a SmolLM3-style `no_rope_layer_interval`
+    /// reaches the batched block without a checkpoint that has one, and k4
+    /// weights keep the two projection kernels bit-identical, so a difference
+    /// is the patched field.
+    fn assert_batched_matches_token_by_token(
+        patch: impl Fn(&mut crate::runtime::Instance),
+        what: &str,
+    ) {
+        use std::path::Path;
+
+        use crate::forward::Model as ForwardModel;
+        use crate::loader::{LoadOptions, load_model};
+
+        let dir = std::env::var("MANTLE_MCF_DIR").unwrap_or_else(|_| "/work/models/mcf".into());
+        let path = Path::new(&dir).join("Qwen3-0.6B.k4.mcf");
+        if !path.exists() {
+            mantle_testkit::skip!("skip: {} not present", path.display());
+            return;
+        }
+        let load = || {
+            let mut instance = load_model(&path, 0, &LoadOptions::default()).expect("load model");
+            patch(&mut instance);
+            ForwardModel::new(instance).expect("build the forward runtime")
+        };
+        let mut batched = load();
+        let mut reference = load();
+        let vocab = batched.vocab_size();
+        let prompt: Vec<i32> = (0..6).map(|i| ((i * 11 + 5) % vocab) as i32).collect();
+
+        let got = batched.prefill(&prompt).expect("prefill the prompt");
+        assert!(
+            batched.prefill_stats().batched,
+            "{what}: the gate must accept it: {:?}",
+            batched.prefill_stats()
+        );
+        let mut wanted = Vec::new();
+        for &tok in &prompt {
+            wanted = reference.forward_token(tok).expect("forward");
+        }
+        assert_eq!(got.len(), wanted.len());
+        for (i, (a, b)) in got.iter().zip(&wanted).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "{what}: logits[{i}]: {a} != {b}");
+        }
+    }
+
+    /// A deterministic bias vector of the shape the loader validates.
+    fn bias(name: &str, len: usize, scale: f32) -> crate::runtime::LoadedVec {
+        crate::runtime::LoadedVec {
+            name: name.to_string(),
+            dtype: mcf::DType::F32,
+            values: (0..len)
+                .map(|i| scale * ((i % 7) as f32 - 3.0) * 0.01)
+                .collect(),
+        }
     }
 
     fn max_diff(a: &[f32], b: &[f32]) -> f32 {
