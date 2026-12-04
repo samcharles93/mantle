@@ -450,3 +450,49 @@ and the per-chunk position floor both follow the warp shape; a chunk now holds
 contexts where the wider warp would otherwise halve it. The strided path stays
 for every head layout without a compile-time window, and it is what a padded KV
 stride falls back to. Parity against the CPU reference is unchanged at 8.9e-8.
+
+## ADR-019: Long-context numerics are decided by the CPU path, and wrap is state
+
+Status: accepted (2026-12-27)
+
+Context: three device paths used to agree with the CPU only while the context was
+short. RoPE narrowed the angle to `f32` before its range reduction, the Q8 KV store
+reduced one absmax over every KV head in a row, and every attention kernel inferred
+whether the cache wraps from `cache_len < pos + 1`. The first two are numeric drift;
+the third turns a mis-sized cache into a silently self-overwriting ring.
+
+Decision, RoPE: the angle stays `f64` end to end. `inv_freq` is uploaded as `f64`
+(a `DType::F64` buffer, so the narrowing is gone rather than moved), the position
+times frequency product is `f64`, its range reduction is two-part Cody-Waite
+(`fma` on each half of 2*pi), and the F32 `sincosf` only ever sees |r| <= pi, where
+it is accurate. Rejected: a host-built `f64` cos/sin table indexed by position, which
+costs `max_context * half` bytes per rotary geometry (8 MiB at 16k context and 64
+half) and has to be rebuilt whenever the context grows, for no accuracy this path
+does not already reach.
+
+Decision, Q8 KV: one absmax per 32-element block, per KV head, so an outlier head
+cannot flatten its siblings. The scale strip keeps its shape (`blocks_per_row` f32
+per row): this changes values, not layout, and nothing on disk moves. The read side
+indexes the strip from the row-wide element index, `(kv_head*head_dim + d) >> 5`,
+because the per-head formula it used before only agrees when the head dimension is a
+multiple of 32 (per-row scales hid that).
+
+Consequence, and the reason this is an ADR: the CPU store (`engine/src/kv.rs`
+`store_q8`) still reduces one absmax per row, so device and CPU Q8 KV are now two
+different quantisations and a device-vs-CPU Q8 logit comparison measures the gap
+between them, not the device's error. Brief 09A is the CPU twin of this change; land
+them together or land the device side first and re-baseline the Q8 oracle once, not
+twice. Until then, `device Q8 vs CPU F16` is the comparison that improves and the one
+the Q8 device gate reports.
+
+Decision, ring wrap: `ring` is an explicit argument. The host derives it once at
+allocation, from the only fact that decides it: a layer whose cache length is shorter
+than the context limit wraps, because the loader shrank it to its sliding window. A
+kernel never infers it. Validation replaces the old silence: without `ring` a
+position outside `cache_len` is an error, and with `ring` a scan longer than
+`cache_len` is an error, because it would read slots it had already overwritten.
+
+Consequences: attention entry points take a `ring` argument, so a caller that knows
+its cache is full must say so; `DeviceKv` carries the flag rather than recomputing it
+per layer; and the batched prefill launches pass `false` explicitly, because that
+path is only chosen when the whole chunk fits without wrapping.

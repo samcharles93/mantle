@@ -116,6 +116,7 @@ dependencies = [
  "mantle-decoding",
  "mantle-engine",
  "mantle-kernels",
+ "mantle-ops",
  "mantle-testkit",
  "mcf",
 ]

@@ -2,11 +2,15 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "rope.h"
+
 // Kernels for the batched (prompt) attention block, replacing the per-row
 // RoPE / KV-store launches and the one-key-at-a-time batched attention:
 //
 //   apply_rope_f32_rows: apply_rope_f32_inplace (attn_fused.cu) for n rows at
 //     positions start_pos.., one launch; per-element math is identical.
+//     `rope_sincosf` is defined in attn_fused.cu and shared, so both files
+//     perform the angle reduction in F64.
 //   store_kv_f16_rows: store_kv_f16_row for rows row0..n-1 of K and V, one
 //     launch; per-element conversion is identical.
 //   attention_prefill_f16: causal (optionally sliding-window) attention for
@@ -19,7 +23,7 @@
 
 __global__ void apply_rope_f32_rows_kernel(
     float* __restrict__ x,
-    const float* __restrict__ inv_freq,
+    const double* __restrict__ inv_freq,
     int start_pos,
     float attn_scale,
     int head_dim,
@@ -29,11 +33,9 @@ __global__ void apply_rope_f32_rows_kernel(
     const int head = blockIdx.y;
     const int row = blockIdx.x;
     float* xh = x + ((size_t)row * n_heads + head) * head_dim;
-    const float fpos = static_cast<float>((int64_t)start_pos + row);
     for (int i = threadIdx.x; i < half; i += blockDim.x) {
-        float angle = fpos * inv_freq[i];
         float c, s;
-        __sincosf(angle, &s, &c);
+        rope_sincosf((double)((int64_t)start_pos + row), inv_freq[i], &s, &c);
         c *= attn_scale;
         s *= attn_scale;
         float x0 = xh[i];
@@ -45,7 +47,7 @@ __global__ void apply_rope_f32_rows_kernel(
 
 extern "C" __host__ int mantleCudaApplyRoPERowsF32(
     float* x,
-    const float* inv_freq,
+    const double* inv_freq,
     int start_pos,
     float attn_scale,
     int head_dim,

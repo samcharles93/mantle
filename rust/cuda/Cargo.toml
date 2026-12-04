@@ -24,6 +24,9 @@ mcf = { path = "../mcf" }
 [dev-dependencies]
 mantle-testkit = { path = "../testkit" }
 mantle-decoding = { path = "../decoding" }
+# The CPU kernels are the reference the device numerics are held to, so the
+# device tests call them directly rather than re-implementing them.
+mantle-ops = { path = "../ops" }
 
 # Standalone crate on purpose: `rust/Cargo.toml` lists `exclude = ["cuda"]`, so the
 # workspace gates (`cargo test`, clippy with `--features full-parity`) never build

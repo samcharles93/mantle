@@ -50,6 +50,17 @@ impl<'a> Builder<'a> {
         read_f32(&self.inputs.join(name))
     }
 
+    fn freq(&self, name: &str) -> DeviceBuffer {
+        let wide: Vec<f64> = read_f32(&self.inputs.join(name))
+            .iter()
+            .map(|value| *value as f64)
+            .collect();
+        match self.cuda.alloc_from_f64(&wide) {
+            Ok(buffer) => buffer,
+            Err(error) => panic!("upload {error}"),
+        }
+    }
+
     fn up(&self, values: &[f32]) -> DeviceBuffer {
         match self.cuda.alloc_from(values) {
             Ok(buffer) => buffer,
@@ -497,9 +508,8 @@ fn main() {
     {
         let (head, heads) = (64, 8);
         let x = b.f32("rope_inplace_x.bin");
-        let freq = b.f32("rope_inplace_freq.bin");
+        let fd = b.freq("rope_inplace_freq.bin");
         let mut xd = b.up(&x);
-        let fd = b.up(&freq);
         b.add("rope_inplace", "h8_d64", 500, || {
             apply_rope_inplace(&cuda, &mut xd, &fd, 12, 1.0, head, head / 2, heads)
         });
@@ -508,10 +518,9 @@ fn main() {
         let (head, nq, nk) = (64, 8, 8);
         let q = b.f32("rope_pair_q.bin");
         let k = b.f32("rope_pair_k.bin");
-        let freq = b.f32("rope_pair_freq.bin");
+        let fd = b.freq("rope_pair_freq.bin");
         let mut qd = b.up(&q);
         let mut kd = b.up(&k);
-        let fd = b.up(&freq);
         b.add("rope_pair", "q8_k8_d64", 500, || {
             apply_rope_pair(
                 &cuda,
@@ -530,9 +539,8 @@ fn main() {
     {
         let (head, heads, n_rows) = (64, 8, 8);
         let x = b.f32("rope_rows_x.bin");
-        let freq = b.f32("rope_rows_freq.bin");
+        let fd = b.freq("rope_rows_freq.bin");
         let mut xd = b.up(&x);
-        let fd = b.up(&freq);
         b.add("rope_rows", "h8_d64_r8", 200, || {
             apply_rope_rows(&cuda, &mut xd, &fd, 7, 1.0, head, head / 2, heads, n_rows)
         });
@@ -625,6 +633,8 @@ fn main() {
                 n_head,
                 kv_heads,
                 cache_len,
+                // `pos < cache_len`, so the scan never wraps.
+                false,
                 scale,
                 0.0,
             )
@@ -674,6 +684,7 @@ fn main() {
                 kv_heads,
                 cache_len,
                 bpr,
+                false,
                 scale,
                 0.0,
             )
@@ -694,7 +705,7 @@ fn main() {
         b.add("attention_inner_f16_batch", "hd64_t8", 100, || {
             attention_inner_f16_cache_batch(
                 &cuda, &qd, &ckd, &cvd, &mut od, tokens, start_pos, kv, head_dim, n_head, kv_heads,
-                cache_len, scale, 0.0, 0,
+                cache_len, scale, 0.0, 0, false,
             )
         });
     }

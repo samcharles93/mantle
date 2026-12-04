@@ -85,6 +85,11 @@ fn check_rope_dims(
 }
 
 /// Applies RoPE in place to one `[n_heads, head_dim]` tensor.
+///
+/// `inv_freq` is an `f64` table, the same one the CPU path uses. The kernel
+/// keeps the position-times-frequency angle and its range reduction in `f64`,
+/// so the rotation matches the CPU at any position. Passing an `f32` table is
+/// refused rather than silently narrowed.
 pub fn apply_rope_inplace(
     cuda: &Cuda,
     x: &mut DeviceBuffer,
@@ -103,7 +108,7 @@ pub fn apply_rope_inplace(
     require(OP, x, n_heads * head_dim, "x")?;
     require(OP, inv_freq, half, "inv_freq")?;
     let x_ptr = x.f32_ptr(OP)?;
-    let inv_ptr = inv_freq.f32_const(OP)?;
+    let inv_ptr = inv_freq.f64_const(OP)?;
     // SAFETY: x covers n_heads*head_dim f32 elements, inv_freq covers half,
     // and the stream is live.
     check(
@@ -124,6 +129,8 @@ pub fn apply_rope_inplace(
 }
 
 /// Applies RoPE in place to both a Q tensor and a K tensor in one launch.
+///
+/// See [`apply_rope_inplace`] for the `f64` table and the angle precision.
 pub fn apply_rope_pair(
     cuda: &Cuda,
     x_q: &mut DeviceBuffer,
@@ -155,7 +162,7 @@ pub fn apply_rope_pair(
     require(OP, inv_freq, half, "inv_freq")?;
     let q_ptr = x_q.f32_ptr(OP)?;
     let k_ptr = x_k.f32_ptr(OP)?;
-    let inv_ptr = inv_freq.f32_const(OP)?;
+    let inv_ptr = inv_freq.f64_const(OP)?;
     // SAFETY: Q and K cover their head-major f32 lengths, inv_freq covers
     // half, and the stream is live.
     check(
@@ -178,6 +185,8 @@ pub fn apply_rope_pair(
 }
 
 /// Applies RoPE to `n_rows` consecutive `[n_heads, head_dim]` rows.
+///
+/// See [`apply_rope_inplace`] for the `f64` table and the angle precision.
 pub fn apply_rope_rows(
     cuda: &Cuda,
     x: &mut DeviceBuffer,
@@ -202,7 +211,7 @@ pub fn apply_rope_rows(
     require(OP, x, total, "x")?;
     require(OP, inv_freq, half, "inv_freq")?;
     let x_ptr = x.f32_ptr(OP)?;
-    let inv_ptr = inv_freq.f32_const(OP)?;
+    let inv_ptr = inv_freq.f64_const(OP)?;
     // SAFETY: x covers n_rows*n_heads*head_dim f32 elements, inv_freq covers
     // half, and the stream is live.
     check(
@@ -325,7 +334,12 @@ pub fn store_kv_f16_rows(
     )
 }
 
-/// Absmax-quantizes one `f32` row to int8 and broadcasts its scale.
+/// Absmax-quantizes one `f32` row to int8, one scale per 32-element block.
+///
+/// A block scale per 32 elements rather than one per row, so a single loud
+/// head cannot flatten the dynamic range of the heads stored beside it. The
+/// scale strip keeps its shape (`blocks_per_row` per row), so the cache layout
+/// is unchanged and only the values in it differ.
 pub fn store_kv_q8_row_broadcast(
     cuda: &Cuda,
     q_cache: &mut DeviceBuffer,
@@ -429,7 +443,9 @@ pub fn store_kv_pairs_f16(
     )
 }
 
-/// Absmax-quantizes a K/V pair to int8 and broadcasts both scales.
+/// Absmax-quantizes a K/V pair to int8, one scale per 32-element block.
+///
+/// See [`store_kv_q8_row_broadcast`] for the block scale.
 pub fn store_kv_pairs_q8_row_broadcast(
     cuda: &Cuda,
     k_q8: &mut DeviceBuffer,
@@ -678,6 +694,63 @@ pub fn attention_prefill_f16(
     )
 }
 
+/// First position a batched row reads: the window start, or the chunk start
+/// when the layer has no sliding window.
+fn window_start(start_pos: usize, window: usize) -> usize {
+    if window > 0 {
+        start_pos.saturating_sub(window - 1)
+    } else {
+        start_pos
+    }
+}
+
+/// Position of the last row a batch launch attends.
+fn last_position(
+    operation: &'static str,
+    start_pos: usize,
+    n_tokens: usize,
+) -> Result<usize, CudaError> {
+    let rows = n_tokens
+        .checked_sub(1)
+        .ok_or_else(|| CudaError::invalid(operation, "n_tokens must be at least one"))?;
+    start_pos
+        .checked_add(rows)
+        .ok_or_else(|| CudaError::invalid(operation, "start_pos + n_tokens overflows"))
+}
+
+/// Refuses a launch whose scan cannot be served by the cache as declared.
+///
+/// `ring` is the host's statement that the cache wraps; it is never inferred
+/// from `cache_len` here or in the kernel. Without it every position a row
+/// attends must sit in its own slot, so a caller that mis-sizes `cache_len`
+/// gets an error instead of a scan that silently overwrites itself.
+fn check_ring(
+    operation: &'static str,
+    ring: bool,
+    first_pos: usize,
+    last_pos: usize,
+    cache_len: usize,
+) -> Result<(), CudaError> {
+    if !ring && last_pos >= cache_len {
+        return Err(CudaError::invalid(
+            operation,
+            format!(
+                "position {last_pos} is outside cache_len {cache_len} and the cache is not a ring"
+            ),
+        ));
+    }
+    if ring && last_pos - first_pos + 1 > cache_len {
+        return Err(CudaError::invalid(
+            operation,
+            format!(
+                "a wrapping scan of {} positions exceeds cache_len {cache_len}",
+                last_pos - first_pos + 1
+            ),
+        ));
+    }
+    Ok(())
+}
+
 struct CacheSides<'a> {
     cache_k_f16: Option<&'a DeviceBuffer>,
     cache_v_f16: Option<&'a DeviceBuffer>,
@@ -872,6 +945,11 @@ pub fn decode_chunks(positions: usize, n_head: usize, head_dim: usize) -> usize 
 }
 
 /// Decode attention for one query row over an f16 cache.
+///
+/// `ring` states whether the cache wraps, and the kernel reads position `t` at
+/// slot `t % cache_len` only when it is set. Nothing is inferred from
+/// `cache_len`: a caller whose cache is not a ring gets an error when a
+/// position falls outside it instead of a scan that overwrites its own slots.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_inner_f16_cache(
     cuda: &Cuda,
@@ -887,6 +965,7 @@ pub fn attention_inner_f16_cache(
     n_head: usize,
     kv_heads: usize,
     cache_len: usize,
+    ring: bool,
     scale: f32,
     softcap: f32,
 ) -> Result<(), CudaError> {
@@ -897,6 +976,7 @@ pub fn attention_inner_f16_cache(
     if start > pos {
         return Err(CudaError::invalid(OP, "start must not exceed pos"));
     }
+    check_ring(OP, ring, start, pos, cache_len)?;
     let n_chunks = decode_chunks(pos - start + 1, n_head, head_dim);
     splits.require_room(OP, n_head, head_dim, n_chunks)?;
     let (part_acc, part_m, part_l) = splits.pointers(OP)?;
@@ -935,6 +1015,7 @@ pub fn attention_inner_f16_cache(
                 n_chunks_cuda,
                 scale,
                 softcap,
+                i32::from(ring),
                 cuda.stream,
             )
         },
@@ -943,6 +1024,8 @@ pub fn attention_inner_f16_cache(
 }
 
 /// Decode attention for one query row over mixed f16/Q8 caches.
+///
+/// See [`attention_inner_f16_cache`] for `ring`.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_inner_mixed_cache(
     cuda: &Cuda,
@@ -965,6 +1048,7 @@ pub fn attention_inner_mixed_cache(
     kv_heads: usize,
     cache_len: usize,
     blocks_per_row: usize,
+    ring: bool,
     scale: f32,
     softcap: f32,
 ) -> Result<(), CudaError> {
@@ -981,6 +1065,7 @@ pub fn attention_inner_mixed_cache(
     if start > pos {
         return Err(CudaError::invalid(OP, "start must not exceed pos"));
     }
+    check_ring(OP, ring, start, pos, cache_len)?;
     let sides = CacheSides {
         cache_k_f16,
         cache_v_f16,
@@ -1035,6 +1120,7 @@ pub fn attention_inner_mixed_cache(
                 n_chunks_cuda,
                 scale,
                 softcap,
+                i32::from(ring),
                 cuda.stream,
             )
         },
@@ -1043,6 +1129,8 @@ pub fn attention_inner_mixed_cache(
 }
 
 /// Batched decode attention over an f16 cache, one block per (row, head).
+///
+/// See [`attention_inner_f16_cache`] for `ring`.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_inner_f16_cache_batch(
     cuda: &Cuda,
@@ -1060,10 +1148,18 @@ pub fn attention_inner_f16_cache_batch(
     scale: f32,
     softcap: f32,
     window: usize,
+    ring: bool,
 ) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaAttentionInnerF16CacheF32Batch";
     check_attention_shape(
         OP, q, out, cache_k, cache_v, n_tokens, kv_stride, head_dim, n_head, kv_heads, cache_len,
+    )?;
+    check_ring(
+        OP,
+        ring,
+        window_start(start_pos, window),
+        last_position(OP, start_pos, n_tokens)?,
+        cache_len,
     )?;
     let n_tokens_cuda = dim(OP, "n_tokens", n_tokens)?;
     let start_cuda = crate::count(OP, "start_pos", start_pos)?;
@@ -1096,6 +1192,7 @@ pub fn attention_inner_f16_cache_batch(
                 scale,
                 softcap,
                 window_cuda,
+                i32::from(ring),
                 cuda.stream,
             )
         },
@@ -1104,6 +1201,8 @@ pub fn attention_inner_f16_cache_batch(
 }
 
 /// Batched decode attention over mixed f16/Q8 caches.
+///
+/// See [`attention_inner_f16_cache`] for `ring`.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_inner_mixed_cache_batch(
     cuda: &Cuda,
@@ -1128,6 +1227,7 @@ pub fn attention_inner_mixed_cache_batch(
     scale: f32,
     softcap: f32,
     window: usize,
+    ring: bool,
 ) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaAttentionInnerMixedCacheF32Batch";
     let q_elems = n_tokens
@@ -1153,6 +1253,13 @@ pub fn attention_inner_mixed_cache_batch(
         use_q8_v,
     };
     check_mixed_sides(OP, &sides, cache_len, kv_stride, blocks_per_row)?;
+    check_ring(
+        OP,
+        ring,
+        window_start(start_pos, window),
+        last_position(OP, start_pos, n_tokens)?,
+        cache_len,
+    )?;
     let (kf16, vf16, kq8, vq8, ksc, vsc) = mixed_ptrs(OP, &sides)?;
     let n_tokens_cuda = dim(OP, "n_tokens", n_tokens)?;
     let start_cuda = crate::count(OP, "start_pos", start_pos)?;
@@ -1189,6 +1296,7 @@ pub fn attention_inner_mixed_cache_batch(
                 scale,
                 softcap,
                 window_cuda,
+                i32::from(ring),
                 cuda.stream,
             )
         },

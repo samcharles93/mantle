@@ -748,6 +748,10 @@ struct DeviceKv {
     storage: DeviceKvStorage,
     kv_stride: usize,
     cache_len: usize,
+    /// True when the layer's cache wraps: its length is the sliding window,
+    /// which is shorter than the context this run can reach. Attention takes
+    /// this from here and never re-derives it from a position count.
+    ring: bool,
 }
 
 impl DeviceKv {
@@ -2286,6 +2290,7 @@ fn run_attention(
                 n_head,
                 kv_heads,
                 cache.cache_len,
+                cache.ring,
                 attention.scale,
                 softcap,
             )?;
@@ -2332,6 +2337,7 @@ fn run_attention(
                 kv_heads,
                 cache.cache_len,
                 *blocks_per_row,
+                cache.ring,
                 attention.scale,
                 softcap,
             )?;
@@ -3704,6 +3710,10 @@ fn allocate_kv(
         storage,
         kv_stride: stride,
         cache_len,
+        // The loader shortens a sliding-window layer's cache to its window, so
+        // a cache shorter than the run's context limit is a ring by
+        // construction. A full-context cache never wraps.
+        ring: cache_len < max_context,
     }))
 }
 
@@ -3799,13 +3809,15 @@ fn upload_layer(
     };
 
     let (inv_freq, rope_scale) = layer.rope(instance);
+    // The table stays `f64` on the device: RoPE multiplies the position by the
+    // inverse frequency, and an `f32` table loses the angle's precision long
+    // before the trig does.
     let rope = if inv_freq.is_empty() {
         // A 1-element placeholder keeps the buffer non-empty; `apply_rope`
         // stays false when the table is empty.
-        Rc::new(cuda.alloc_from(&[0.0f32])?)
+        Rc::new(cuda.alloc_from_f64(&[0.0])?)
     } else {
-        let host: Vec<f32> = inv_freq.iter().map(|value| *value as f32).collect();
-        Rc::new(cuda.alloc_from(&host)?)
+        Rc::new(cuda.alloc_from_f64(inv_freq)?)
     };
     let apply_rope = !layer.no_rope
         && !inv_freq.is_empty()

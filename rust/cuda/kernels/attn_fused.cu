@@ -3,26 +3,22 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "rope.h"
+
 // Kernels used to keep the fused attention pipeline fully on the device:
 //   1. apply_rope_f32_inplace: rotary positional embedding, in-place on
-//      [nHead, headDim] F32 tensor, using a pre-uploaded F32 inv_freq table.
+//      [nHead, headDim] F32 tensor, using a pre-uploaded F64 inv_freq table.
 //   2. store_kv_f16_row: F32 -> F16 conversion of one KV vector, written
 //      at cachePos * kvStride in the device KV cache.
-//   3. store_kv_q8_row_broadcast: absmax Q8 quantization of one KV vector
-//      with the row's scale broadcast to every block entry (matches the
-//      existing host `broadcastQ8Scale` semantics so the mixed attention
-//      kernel reads a uniform scale per row).
-//
-// Matches the host semantics in internal/backend/simd/ops.go
-// (applyRoPEScalar) and internal/backend/cuda/ops.go (storeQ8 /
-// broadcastQ8Scale).
+//   3. store_kv_q8_row_broadcast: absmax Q8 quantization of one KV vector,
+//      with one scale per 32-element block of the row.
 
 extern "C" {
 
 // One block per head. Each thread handles multiple (i) pairs.
 __global__ void apply_rope_f32_inplace_kernel(
     float* __restrict__ x,
-    const float* __restrict__ inv_freq,
+    const double* __restrict__ inv_freq,
     int pos,
     float attn_scale,
     int head_dim,
@@ -33,11 +29,9 @@ __global__ void apply_rope_f32_inplace_kernel(
   if (head >= n_heads) return;
   const int tid = threadIdx.x;
   float* xh = x + (size_t)head * head_dim;
-  const float fpos = static_cast<float>(pos);
   for (size_t i = tid; i < (size_t)half; i += blockDim.x) {
-    float angle = fpos * inv_freq[i];
     float c, s;
-    __sincosf(angle, &s, &c);
+    rope_sincosf((double)pos, inv_freq[i], &s, &c);
     c *= attn_scale;
     s *= attn_scale;
     const size_t i0 = i;
@@ -51,7 +45,7 @@ __global__ void apply_rope_f32_inplace_kernel(
 
 __host__ int mantleCudaApplyRoPEInplaceF32(
     float* x,
-    const float* inv_freq,
+    const double* inv_freq,
     int pos,
     float attn_scale,
     int head_dim,
@@ -107,10 +101,42 @@ __host__ int mantleCudaStoreKVF16Row(
   return cudaGetLastError();
 }
 
-// Single-block Q8 row quantizer. Computes absmax across `kv_stride`
-// elements, derives `scale = absmax / 127` (0 if absmax == 0), quantizes
-// each element to int8, and broadcasts the single scale value to every
-// block entry of this row in the scales buffer.
+// Q8 row quantizer. One warp owns one 32-element block of the row: lane `l`
+// reads element `block * 32 + l`, the absmax reduce is a shuffle, and only that
+// block's scale is written, so an outlier head cannot flatten the range of the
+// heads beside it. `scale = absmax / 127` (0 when the block is all zeros) and
+// each element is rounded toward zero-symmetric half-up, as the host does.
+__device__ __forceinline__ void quantize_block_q8(
+    int8_t* __restrict__ qdst,
+    float* __restrict__ sdst,
+    const float* __restrict__ src,
+    int block,
+    int kv_stride,
+    int lane)
+{
+  const int index = block * 32 + lane;
+  const bool live = index < kv_stride;
+  const float v = live ? src[index] : 0.0f;
+  float absmax = fabsf(v);
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    absmax = fmaxf(absmax, __shfl_xor_sync(0xFFFFFFFFu, absmax, offset));
+  }
+  const float scale = (absmax == 0.0f) ? 0.0f : (absmax / 127.0f);
+  const float inv_scale = (scale == 0.0f) ? 0.0f : (127.0f / absmax);
+  if (lane == 0) sdst[block] = scale;
+  if (!live) return;
+  if (inv_scale == 0.0f) {
+    qdst[index] = 0;
+    return;
+  }
+  const float scaled = v * inv_scale;
+  const float rounded = (v >= 0.0f) ? (scaled + 0.5f) : (scaled - 0.5f);
+  int q = static_cast<int>(rounded);
+  if (q > 127) q = 127;
+  else if (q < -127) q = -127;
+  qdst[index] = static_cast<int8_t>(q);
+}
+
 __global__ void store_kv_q8_row_broadcast_kernel(
     int8_t* __restrict__ q_cache,
     float* __restrict__ scales,
@@ -119,60 +145,12 @@ __global__ void store_kv_q8_row_broadcast_kernel(
     int kv_stride,
     int blocks_per_row)
 {
-  extern __shared__ float shmem[];
-  const int tid = threadIdx.x;
-  const int bs = blockDim.x;
-
-  // Phase 1: parallel absmax reduction.
-  float local = 0.0f;
-  for (size_t i = tid; i < (size_t)kv_stride; i += bs) {
-    float v = fabsf(src[i]);
-    if (v > local) local = v;
-  }
-  shmem[tid] = local;
-  __syncthreads();
-  for (int s = bs / 2; s > 0; s >>= 1) {
-    if (tid < s) {
-      float a = shmem[tid];
-      float b = shmem[tid + s];
-      shmem[tid] = (a > b) ? a : b;
-    }
-    __syncthreads();
-  }
-
-  __shared__ float scale_s;
-  __shared__ float inv_scale_s;
-  if (tid == 0) {
-    float absmax = shmem[0];
-    float scale = (absmax == 0.0f) ? 0.0f : (absmax / 127.0f);
-    scale_s = scale;
-    inv_scale_s = (scale == 0.0f) ? 0.0f : (127.0f / absmax);
-  }
-  __syncthreads();
-
-  // Phase 2: quantize.
+  const int lane = threadIdx.x & 31;
+  const int warps = blockDim.x >> 5;
   int8_t* qdst = q_cache + (size_t)cache_pos * (size_t)kv_stride;
-  const float inv_scale = inv_scale_s;
-  if (inv_scale == 0.0f) {
-    for (size_t i = tid; i < (size_t)kv_stride; i += bs) qdst[i] = 0;
-  } else {
-    for (size_t i = tid; i < (size_t)kv_stride; i += bs) {
-      float v = src[i];
-      float scaled = v * inv_scale;
-      // Round toward zero-symmetric half-up, matching host storeQ8.
-      float rounded = (v >= 0.0f) ? (scaled + 0.5f) : (scaled - 0.5f);
-      int q = static_cast<int>(rounded);
-      if (q > 127) q = 127;
-      else if (q < -127) q = -127;
-      qdst[i] = static_cast<int8_t>(q);
-    }
-  }
-
-  // Phase 3: broadcast the scale across this row's block scale strip.
   float* sdst = scales + (size_t)cache_pos * (size_t)blocks_per_row;
-  const float scale = scale_s;
-  for (size_t i = tid; i < (size_t)blocks_per_row; i += bs) {
-    sdst[i] = scale;
+  for (int block = threadIdx.x >> 5; block < blocks_per_row; block += warps) {
+    quantize_block_q8(qdst, sdst, src, block, kv_stride, lane);
   }
 }
 
@@ -189,15 +167,10 @@ __host__ int mantleCudaStoreKVQ8RowBroadcast(
       blocks_per_row <= 0) {
     return cudaErrorInvalidValue;
   }
-  int block = 256;
-  if (kv_stride < 256) block = 128;
-  if (kv_stride < 128) block = 64;
-  size_t shmem_bytes = block * sizeof(float);
-  store_kv_q8_row_broadcast_kernel<<<1, block, shmem_bytes, stream>>>(
+  store_kv_q8_row_broadcast_kernel<<<1, 256, 0, stream>>>(
       q_cache, scales, src, cache_pos, kv_stride, blocks_per_row);
   return cudaGetLastError();
 }
-
 
 // One launch applies RoPE in place to both the Q tensor [nHeadsQ, headDim]
 // and the K tensor [nHeadsK, headDim] (grid = nHeadsQ + nHeadsK). Per-element
@@ -206,7 +179,7 @@ __host__ int mantleCudaStoreKVQ8RowBroadcast(
 __global__ void apply_rope_f32_pair_kernel(
     float* __restrict__ xQ,
     float* __restrict__ xK,
-    const float* __restrict__ inv_freq,
+    const double* __restrict__ inv_freq,
     int pos,
     float attn_scale,
     int head_dim,
@@ -226,11 +199,9 @@ __global__ void apply_rope_f32_pair_kernel(
   }
   const int tid = threadIdx.x;
   float* xh = x + (size_t)h * head_dim;
-  const float fpos = static_cast<float>(pos);
   for (size_t i = tid; i < (size_t)half; i += blockDim.x) {
-    float angle = fpos * inv_freq[i];
     float c, s;
-    __sincosf(angle, &s, &c);
+    rope_sincosf((double)pos, inv_freq[i], &s, &c);
     c *= attn_scale;
     s *= attn_scale;
     const size_t i0 = i;
@@ -245,7 +216,7 @@ __global__ void apply_rope_f32_pair_kernel(
 __host__ int mantleCudaApplyRoPEPairF32(
     float* xQ,
     float* xK,
-    const float* inv_freq,
+    const double* inv_freq,
     int pos,
     float attn_scale,
     int head_dim,
@@ -314,10 +285,9 @@ __host__ int mantleCudaStoreKVPairsF16(
 }
 
 // One launch quantizes and stores both the K and V q8 rows (grid = 2:
-// block 0 -> K, block 1 -> V). The absmax reduction uses the same
-// max-of-abs values (max is exact and order-independent), so the derived
-// scale, the quantized bytes, and the broadcast scale strip are
-// bit-identical to two separate store_kv_q8_row_broadcast_kernel launches.
+// block 0 -> K, block 1 -> V). Each warp owns one 32-element block, so the
+// derived scale, the quantized bytes and the block scale strip are identical to
+// two separate store_kv_q8_row_broadcast_kernel launches.
 __global__ void store_kv_pair_q8_row_broadcast_kernel(
     int8_t* __restrict__ k_q_cache,
     float* __restrict__ k_scales,
@@ -329,60 +299,16 @@ __global__ void store_kv_pair_q8_row_broadcast_kernel(
     int kv_stride,
     int blocks_per_row)
 {
-  extern __shared__ float shmem[];
   int8_t* q_cache = (blockIdx.x == 0) ? k_q_cache : v_q_cache;
   float* scales = (blockIdx.x == 0) ? k_scales : v_scales;
   const float* src = (blockIdx.x == 0) ? k_src : v_src;
 
-  const int tid = threadIdx.x;
-  const int bs = blockDim.x;
-
-  float local = 0.0f;
-  for (size_t i = tid; i < (size_t)kv_stride; i += bs) {
-    float v = fabsf(src[i]);
-    if (v > local) local = v;
-  }
-  shmem[tid] = local;
-  __syncthreads();
-  for (int s = bs / 2; s > 0; s >>= 1) {
-    if (tid < s) {
-      float a = shmem[tid];
-      float b = shmem[tid + s];
-      shmem[tid] = (a > b) ? a : b;
-    }
-    __syncthreads();
-  }
-
-  __shared__ float scale_s;
-  __shared__ float inv_scale_s;
-  if (tid == 0) {
-    float absmax = shmem[0];
-    float scale = (absmax == 0.0f) ? 0.0f : (absmax / 127.0f);
-    scale_s = scale;
-    inv_scale_s = (scale == 0.0f) ? 0.0f : (127.0f / absmax);
-  }
-  __syncthreads();
-
+  const int lane = threadIdx.x & 31;
+  const int warps = blockDim.x >> 5;
   int8_t* qdst = q_cache + (size_t)cache_pos * (size_t)kv_stride;
-  const float inv_scale = inv_scale_s;
-  if (inv_scale == 0.0f) {
-    for (size_t i = tid; i < (size_t)kv_stride; i += bs) qdst[i] = 0;
-  } else {
-    for (size_t i = tid; i < (size_t)kv_stride; i += bs) {
-      float v = src[i];
-      float scaled = v * inv_scale;
-      float rounded = (v >= 0.0f) ? (scaled + 0.5f) : (scaled - 0.5f);
-      int q = static_cast<int>(rounded);
-      if (q > 127) q = 127;
-      else if (q < -127) q = -127;
-      qdst[i] = static_cast<int8_t>(q);
-    }
-  }
-
   float* sdst = scales + (size_t)cache_pos * (size_t)blocks_per_row;
-  const float scale = scale_s;
-  for (size_t i = tid; i < (size_t)blocks_per_row; i += bs) {
-    sdst[i] = scale;
+  for (int block = threadIdx.x >> 5; block < blocks_per_row; block += warps) {
+    quantize_block_q8(qdst, sdst, src, block, kv_stride, lane);
   }
 }
 
@@ -402,11 +328,7 @@ __host__ int mantleCudaStoreKVPairsQ8RowBroadcast(
       cache_pos < 0 || kv_stride <= 0 || blocks_per_row <= 0) {
     return cudaErrorInvalidValue;
   }
-  int block = 256;
-  if (kv_stride < 256) block = 128;
-  if (kv_stride < 128) block = 64;
-  size_t shmem_bytes = block * sizeof(float);
-  store_kv_pair_q8_row_broadcast_kernel<<<2, block, shmem_bytes, stream>>>(
+  store_kv_pair_q8_row_broadcast_kernel<<<2, 256, 0, stream>>>(
       k_q_cache, k_scales, v_q_cache, v_scales, k_src, v_src, cache_pos, kv_stride, blocks_per_row);
   return cudaGetLastError();
 }

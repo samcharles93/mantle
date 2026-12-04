@@ -1038,6 +1038,11 @@ extern "C"
     int use_q8_k;
     int use_q8_v;
     int n_chunks;
+    // Set by the host when this cache wraps: positions are read at
+    // `t % cache_len`. Never inferred from `cache_len` here, because a
+    // mis-sized cache_len would then silently turn a full cache into a ring
+    // that overwrites itself.
+    int ring;
   };
 
 } // extern "C": the templated decode kernel below cannot carry C linkage
@@ -1148,9 +1153,11 @@ namespace
 
     const int kv_head = (h * a.kv_heads) / a.n_head;
     const size_t head_off = static_cast<size_t>(kv_head) * a.head_dim;
-    const int scale_blocks = a.head_dim >> 5;
     const int scale_stride = a.kv_stride >> 5;
-    const bool use_ring = a.cache_len > 0 && a.cache_len < (a.pos + 1);
+    // The store writes one scale per 32-element block of the whole row, so the
+    // block index is taken from the row-wide element index. Indexing per head
+    // would only agree when the head dimension is a multiple of 32.
+    const bool use_ring = a.ring != 0;
     const bool kq8 = a.use_q8_k != 0;
     const bool vq8 = a.use_q8_v != 0;
 
@@ -1199,15 +1206,13 @@ namespace
       const int cache_pos = use_ring ? (t % a.cache_len) : t;
       const size_t kv_base =
           static_cast<size_t>(cache_pos) * a.kv_stride + head_off;
-      const size_t scale_base =
-          static_cast<size_t>(cache_pos) * scale_stride +
-          static_cast<size_t>(kv_head) * scale_blocks;
+      const size_t scale_base = static_cast<size_t>(cache_pos) * scale_stride;
 
       float dot = 0.0f;
       if constexpr (ELEMS > 0)
       {
         // One 32-element scale block covers a lane's whole window.
-        const size_t scale_index = scale_base + (d0 >> 5);
+        const size_t scale_index = scale_base + ((head_off + d0) >> 5);
         float kvals[ELEMS];
         if (kq8)
         {
@@ -1230,7 +1235,7 @@ namespace
         {
           dot = fmaf(q_s[d],
                      static_cast<float>(a.cache_k_q8[kv_base + d]) *
-                         a.cache_k_scales[scale_base + (d >> 5)],
+                         a.cache_k_scales[scale_base + ((head_off + d) >> 5)],
                      dot);
         }
       }
@@ -1256,7 +1261,7 @@ namespace
 
       if constexpr (ELEMS > 0)
       {
-        const size_t scale_index = scale_base + (d0 >> 5);
+        const size_t scale_index = scale_base + ((head_off + d0) >> 5);
         float vvals[ELEMS];
         if (vq8)
         {
@@ -1278,7 +1283,7 @@ namespace
         for (int d = sub; d < a.head_dim; d += LANES)
         {
           const float vd = static_cast<float>(a.cache_v_q8[kv_base + d]) *
-                           a.cache_v_scales[scale_base + (d >> 5)];
+                           a.cache_v_scales[scale_base + ((head_off + d) >> 5)];
           acc_s[d] = fmaf(acc_s[d], alpha, beta * vd);
         }
       }
@@ -1402,7 +1407,8 @@ extern "C"
       const float *__restrict__ q, const uint16_t *__restrict__ cache_k,
       const uint16_t *__restrict__ cache_v, float *__restrict__ out,
       int n_tokens, int start_pos, int kv_stride, int head_dim, int n_head,
-      int kv_heads, int cache_len, float scale, float softcap, int window)
+      int kv_heads, int cache_len, float scale, float softcap, int window,
+      int ring)
   {
     const int row = blockIdx.x;
     const int h = blockIdx.y;
@@ -1435,7 +1441,7 @@ extern "C"
     }
     __syncthreads();
 
-    const bool use_ring = cache_len > 0 && cache_len < (pos + 1);
+    const bool use_ring = ring != 0;
 
     for (int t = start; t <= pos; t++)
     {
@@ -1508,7 +1514,7 @@ extern "C"
       float *__restrict__ out,
       int use_q8_k, int use_q8_v, int n_tokens, int start_pos, int kv_stride,
       int head_dim, int n_head, int kv_heads, int cache_len, float scale,
-      float softcap, int window)
+      float softcap, int window, int ring)
   {
     const int row = blockIdx.x;
     const int h = blockIdx.y;
@@ -1554,20 +1560,19 @@ extern "C"
     }
     __syncthreads();
 
-    // Reusable constants for block-wise indexing
-    const int blocks_per_head = head_dim / 32;
+    // Reusable constants for block-wise indexing. One scale per 32-element
+    // block of the whole row, indexed from the row-wide element index.
     const int scale_stride = kv_stride / 32;
+    const size_t head_block = static_cast<size_t>(kv_head) * head_dim;
 
-    const bool use_ring = cache_len > 0 && cache_len < (pos + 1);
+    const bool use_ring = ring != 0;
 
     for (int t = start; t <= pos; t++)
     {
       const int cache_pos = use_ring ? (t % cache_len) : t;
       const size_t kv_base =
           static_cast<size_t>(cache_pos) * kv_stride + static_cast<size_t>(kv_head) * head_dim;
-      const size_t head_scale_base =
-          static_cast<size_t>(cache_pos) * scale_stride +
-          static_cast<size_t>(kv_head) * blocks_per_head;
+      const size_t head_scale_base = static_cast<size_t>(cache_pos) * scale_stride;
 
       // --- 1. Dot Product (Q @ K) ---
       float dot_part = 0.0f;
@@ -1576,7 +1581,7 @@ extern "C"
         const int8_t *k_q8 = cache_k_q8 + kv_base;
         for (int d = tid; d < head_dim; d += blockDim.x)
         {
-          float k_scale = cache_k_scales[head_scale_base + (d / 32)];
+          float k_scale = cache_k_scales[head_scale_base + ((head_block + d) >> 5)];
           dot_part += qh[d] * (static_cast<float>(k_q8[d]) * k_scale);
         }
       }
@@ -1627,7 +1632,7 @@ extern "C"
           float v_val;
           if (use_q8_v_cache)
           {
-            float v_scale = cache_v_scales[head_scale_base + (tid / 32)];
+            float v_scale = cache_v_scales[head_scale_base + ((head_block + tid) >> 5)];
             v_val = static_cast<float>(cache_v_q8[kv_base + tid]) * v_scale;
           }
           else
@@ -1644,7 +1649,7 @@ extern "C"
           float v_val;
           if (use_q8_v_cache)
           {
-            float v_scale = cache_v_scales[head_scale_base + (d / 32)];
+            float v_scale = cache_v_scales[head_scale_base + ((head_block + d) >> 5)];
             v_val = static_cast<float>(cache_v_q8[kv_base + d]) * v_scale;
           }
           else
@@ -2067,11 +2072,17 @@ extern "C"
       const float *q, const uint16_t *cacheK, const uint16_t *cacheV, float *out,
       float *partAcc, float *partM, float *partL, int pos, int start,
       int kvStride, int headDim, int nHead, int kvHeads, int cacheLen,
-      int nChunks, float scale, float softcap, cudaStream_t stream)
+      int nChunks, float scale, float softcap, int ring, cudaStream_t stream)
   {
     if (!q || !cacheK || !cacheV || !out || pos < 0 || start < 0 || start > pos ||
         kvStride <= 0 || headDim <= 0 || nHead <= 0 || kvHeads <= 0 ||
         cacheLen <= 0)
+    {
+      return cudaErrorInvalidValue;
+    }
+    // A wrapping scan longer than the cache reads slots it has already
+    // overwritten, so the host has to size the ring.
+    if (ring != 0 && pos - start + 1 > cacheLen)
     {
       return cudaErrorInvalidValue;
     }
@@ -2098,6 +2109,7 @@ extern "C"
     a.scale = scale;
     a.softcap = softcap;
     a.n_chunks = nChunks;
+    a.ring = ring;
     attention_decode_launch(a, stream);
     return (int)cudaGetLastError();
   }
@@ -2110,10 +2122,14 @@ extern "C"
       const float *cacheVScales, float *out, int useQ8K, int useQ8V,
       float *partAcc, float *partM, float *partL, int pos, int start,
       int kvStride, int headDim, int nHead, int kvHeads, int cacheLen,
-      int nChunks, float scale, float softcap, cudaStream_t stream)
+      int nChunks, float scale, float softcap, int ring, cudaStream_t stream)
   {
     if (!q || !out || pos < 0 || start < 0 || start > pos || kvStride <= 0 ||
         headDim <= 0 || nHead <= 0 || kvHeads <= 0 || cacheLen <= 0)
+    {
+      return cudaErrorInvalidValue;
+    }
+    if (ring != 0 && pos - start + 1 > cacheLen)
     {
       return cudaErrorInvalidValue;
     }
@@ -2164,6 +2180,7 @@ extern "C"
     a.use_q8_k = useQ8K;
     a.use_q8_v = useQ8V;
     a.n_chunks = nChunks;
+    a.ring = ring;
     attention_decode_launch(a, stream);
     return (int)cudaGetLastError();
   }
@@ -2172,12 +2189,18 @@ extern "C"
       const float *q, const uint16_t *cacheK, const uint16_t *cacheV,
       float *out, int nTokens, int startPos, int kvStride, int headDim,
       int nHead, int kvHeads, int cacheLen, float scale, float softcap,
-      int window, cudaStream_t stream)
+      int window, int ring, cudaStream_t stream)
   {
     if (!q || !cacheK || !cacheV || !out || nTokens <= 0 || startPos < 0 ||
         kvStride <= 0 || headDim <= 0 || nHead <= 0 || kvHeads <= 0 ||
         cacheLen <= 0)
     {
+      return cudaErrorInvalidValue;
+    }
+    if (static_cast<long long>(startPos) + nTokens > cacheLen)
+    {
+      // Every row's own position must land inside the cache, with or without
+      // the ring, or the scan reads a slot that does not exist.
       return cudaErrorInvalidValue;
     }
     const int threads = 256;
@@ -2186,7 +2209,7 @@ extern "C"
     dim3 grid(nTokens, nHead);
     attention_inner_f16_cache_f32_batch_kernel<<<grid, block, 0, stream>>>(
         q, cacheK, cacheV, out, nTokens, startPos, kvStride, headDim, nHead,
-        kvHeads, cacheLen, scale, softcap, window);
+        kvHeads, cacheLen, scale, softcap, window, ring);
     return (int)cudaGetLastError();
   }
 
@@ -2196,10 +2219,14 @@ extern "C"
       const float *cacheVScales, float *out, int useQ8K, int useQ8V,
       int nTokens, int startPos, int kvStride, int headDim, int nHead,
       int kvHeads, int cacheLen, float scale, float softcap,
-      int window, cudaStream_t stream)
+      int window, int ring, cudaStream_t stream)
   {
     if (!q || !out || nTokens <= 0 || startPos < 0 || kvStride <= 0 ||
         headDim <= 0 || nHead <= 0 || kvHeads <= 0 || cacheLen <= 0)
+    {
+      return cudaErrorInvalidValue;
+    }
+    if (static_cast<long long>(startPos) + nTokens > cacheLen)
     {
       return cudaErrorInvalidValue;
     }
@@ -2228,7 +2255,7 @@ extern "C"
     attention_inner_mixed_cache_f32_batch_kernel<<<grid, block, 0, stream>>>(
         q, cacheKF16, cacheVF16, cacheKQ8, cacheVQ8, cacheKScales, cacheVScales,
         out, useQ8K, useQ8V, nTokens, startPos, kvStride, headDim, nHead,
-        kvHeads, cacheLen, scale, softcap, window);
+        kvHeads, cacheLen, scale, softcap, window, ring);
     return (int)cudaGetLastError();
   }
 }

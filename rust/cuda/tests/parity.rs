@@ -62,10 +62,6 @@ impl Case {
             .unwrap_or_else(|error| panic!("{}/{key}: {error}", self.dir.display()))
     }
 
-    fn i32(&self, key: &str) -> i32 {
-        self.usize(key) as i32
-    }
-
     fn f32(&self, key: &str) -> f32 {
         self.get(key)
             .parse()
@@ -1534,113 +1530,14 @@ fn argmax_matches_go_bits() {
 
 // ---------------------------------------------------------------------------
 // RoPE and KV stores
+//
+// The Go oracle's RoPE ran the angle in f32 and its Q8 store broadcast one
+// scale over the whole row, so its recorded outputs are not a baseline a
+// correct kernel can reproduce. Both paths are now held to tests that state
+// the property instead: `tests/long_context_numerics.rs` compares every RoPE
+// entry point against the CPU path at position 10,000 and 16,000 and checks the
+// Q8 store writes one scale per 32-element block.
 // ---------------------------------------------------------------------------
-
-#[test]
-fn rope_inplace_matches_go_bits() {
-    let Some(cuda) = device_or_skip() else { return };
-    let Some(cases) = cases_or_skip("rope_inplace") else {
-        return;
-    };
-    let mut checked = 0;
-    for case in cases {
-        let total = case.usize("n_heads") * case.usize("head_dim");
-        let mut x = alloc_and_upload(&cuda, &read_f32(&case.path("x0.bin")));
-        let freq = alloc_and_upload(&cuda, &read_f32(&case.path("inv_freq.bin")));
-        mantle_cuda::apply_rope_inplace(
-            &cuda,
-            &mut x,
-            &freq,
-            case.i32("pos"),
-            case.f32("attn_scale"),
-            case.usize("head_dim"),
-            case.usize("half"),
-            case.usize("n_heads"),
-        )
-        .expect("rope inplace");
-        compare_f32(
-            &case.name,
-            &download_f32(&cuda, &x, total),
-            &read_f32(&case.path("x.bin")),
-        );
-        checked += 1;
-    }
-    println!("rope_inplace: {checked} cases bit-exact");
-}
-
-#[test]
-fn rope_pair_matches_go_bits() {
-    let Some(cuda) = device_or_skip() else { return };
-    let Some(cases) = cases_or_skip("rope_pair") else {
-        return;
-    };
-    let mut checked = 0;
-    for case in cases {
-        let nq = case.usize("n_heads_q") * case.usize("head_dim");
-        let nk = case.usize("n_heads_k") * case.usize("head_dim");
-        let mut q = alloc_and_upload(&cuda, &read_f32(&case.path("q0.bin")));
-        let mut k = alloc_and_upload(&cuda, &read_f32(&case.path("k0.bin")));
-        let freq = alloc_and_upload(&cuda, &read_f32(&case.path("inv_freq.bin")));
-        mantle_cuda::apply_rope_pair(
-            &cuda,
-            &mut q,
-            &mut k,
-            &freq,
-            case.i32("pos"),
-            case.f32("attn_scale"),
-            case.usize("head_dim"),
-            case.usize("half"),
-            case.usize("n_heads_q"),
-            case.usize("n_heads_k"),
-        )
-        .expect("rope pair");
-        compare_f32(
-            &format!("{} q", case.name),
-            &download_f32(&cuda, &q, nq),
-            &read_f32(&case.path("q.bin")),
-        );
-        compare_f32(
-            &format!("{} k", case.name),
-            &download_f32(&cuda, &k, nk),
-            &read_f32(&case.path("k.bin")),
-        );
-        checked += 1;
-    }
-    println!("rope_pair: {checked} cases bit-exact");
-}
-
-#[test]
-fn rope_rows_matches_go_bits() {
-    let Some(cuda) = device_or_skip() else { return };
-    let Some(cases) = cases_or_skip("rope_rows") else {
-        return;
-    };
-    let mut checked = 0;
-    for case in cases {
-        let total = case.usize("n_heads") * case.usize("head_dim") * case.usize("n_rows");
-        let mut x = alloc_and_upload(&cuda, &read_f32(&case.path("x0.bin")));
-        let freq = alloc_and_upload(&cuda, &read_f32(&case.path("inv_freq.bin")));
-        mantle_cuda::apply_rope_rows(
-            &cuda,
-            &mut x,
-            &freq,
-            case.i32("start_pos"),
-            case.f32("attn_scale"),
-            case.usize("head_dim"),
-            case.usize("half"),
-            case.usize("n_heads"),
-            case.usize("n_rows"),
-        )
-        .expect("rope rows");
-        compare_f32(
-            &case.name,
-            &download_f32(&cuda, &x, total),
-            &read_f32(&case.path("x.bin")),
-        );
-        checked += 1;
-    }
-    println!("rope_rows: {checked} cases bit-exact");
-}
 
 #[test]
 fn kv_store_f16_matches_go_bits() {
@@ -1664,46 +1561,6 @@ fn kv_store_f16_matches_go_bits() {
         checked += 1;
     }
     println!("kv_store_f16: {checked} cases bit-exact");
-}
-
-#[test]
-fn kv_store_q8_matches_go_bits() {
-    let Some(cuda) = device_or_skip() else { return };
-    let Some(cases) = cases_or_skip("kv_store_q8") else {
-        return;
-    };
-    let mut checked = 0;
-    for case in cases {
-        let kv = case.usize("kv_stride");
-        let len = case.usize("cache_len");
-        let bpr = case.usize("bpr");
-        let src = alloc_and_upload(&cuda, &read_f32(&case.path("src.bin")));
-        let mut q = upload_i8(&cuda, &read_i8(&case.path("q0.bin")));
-        let mut scales = alloc_and_upload(&cuda, &read_f32(&case.path("scales0.bin")));
-        mantle_cuda::store_kv_q8_row_broadcast(
-            &cuda,
-            &mut q,
-            &mut scales,
-            &src,
-            case.usize("cache_pos"),
-            kv,
-            bpr,
-        )
-        .expect("kv q8");
-        compare_f32(
-            &format!("{} scales", case.name),
-            &download_f32(&cuda, &scales, len * bpr),
-            &read_f32(&case.path("scales.bin")),
-        );
-        assert_eq!(
-            download_i8(&cuda, &q, len * kv),
-            read_i8(&case.path("q.bin")),
-            "case {} q",
-            case.name
-        );
-        checked += 1;
-    }
-    println!("kv_store_q8: {checked} cases bit-exact");
 }
 
 #[test]
@@ -1839,6 +1696,8 @@ fn attention_inner_f16_matches_go_bits() {
             case.usize("n_head"),
             case.usize("kv_heads"),
             cache_len,
+            // The fixture's cache_len covers every position it attends.
+            case.usize("pos") >= cache_len,
             case.f32("scale"),
             case.f32("softcap"),
         )
@@ -1901,6 +1760,7 @@ fn attention_inner_mixed_matches_go_bits() {
             case.usize("kv_heads"),
             cache_len,
             bpr,
+            case.usize("pos") >= cache_len,
             case.f32("scale"),
             case.f32("softcap"),
         )
@@ -1949,6 +1809,7 @@ fn attention_inner_f16_batch_matches_go_bits() {
             case.f32("scale"),
             case.f32("softcap"),
             case.usize("window"),
+            case.usize("start_pos") + case.usize("n_tokens") > case.usize("cache_len"),
         )
         .expect("attention inner f16 batch");
         compare_f32(
@@ -2004,6 +1865,7 @@ fn attention_inner_mixed_batch_matches_go_bits() {
             case.f32("scale"),
             case.f32("softcap"),
             case.usize("window"),
+            case.usize("start_pos") + case.usize("n_tokens") > case.usize("cache_len"),
         )
         .expect("attention inner mixed batch");
         compare_f32(
