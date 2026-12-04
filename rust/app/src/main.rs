@@ -372,11 +372,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
     let model = paths::resolve_model_path(Some(&model_flag), cli.models_path.as_deref())?;
     let media = load_media(&cli)?;
 
-    let cache_type = match cli.cache_type.as_str() {
-        "f16" => KvDtype::F16,
-        "q8" => KvDtype::Q8,
-        _ => KvDtype::F32,
-    };
+    let cache_type = kv_dtype(&cli.cache_type);
     let load_opts = LoadOptions {
         build_quant_cache: true,
         cache_q8: false,
@@ -738,6 +734,15 @@ fn load_engine(
     }
     let instance = load_model(req.model, req.max_context, load_opts)?;
     Ok(Engine::Cpu(Box::new(instance)))
+}
+
+/// The `--cache-type` spellings, shared by `run` and `trace`.
+fn kv_dtype(name: &str) -> KvDtype {
+    match name {
+        "f16" => KvDtype::F16,
+        "q8" => KvDtype::Q8,
+        _ => KvDtype::F32,
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -1417,6 +1422,13 @@ mod tests {
         .expect("and warns");
         assert!(notice.contains("no CUDA"), "{notice}");
         assert!(notice.contains("just build-cuda"), "{notice}");
+    }
+
+    #[test]
+    fn kv_dtype_maps_cache_type_spellings() {
+        assert!(matches!(kv_dtype("f32"), KvDtype::F32));
+        assert!(matches!(kv_dtype("f16"), KvDtype::F16));
+        assert!(matches!(kv_dtype("q8"), KvDtype::Q8));
     }
 
     #[cfg(feature = "cuda")]
