@@ -17,6 +17,7 @@
 //! That is what makes the output bit-identical to Go.
 
 use crate::cpu;
+use crate::parallel;
 use rayon::prelude::*;
 
 /// Largest activation batch `MatMatBF16` accepts, matching
@@ -104,6 +105,7 @@ fn matmat_bf16_impl(dst: &mut [f32], w: &Bf16Mat<'_>, x: &[f32], n: usize, seria
         range(dst, w.rows, 0, w, x, &xp, n, 0, w.rows);
         return;
     }
+    parallel::init();
     let workers = rayon::current_num_threads().max(1).min(w.rows.div_ceil(2));
     if workers <= 1 {
         range(dst, w.rows, 0, w, x, &xp, n, 0, w.rows);
@@ -567,6 +569,76 @@ mod tests {
 
     fn activation(len: usize) -> Vec<f32> {
         (0..len).map(|i| (i as f32) * 0.013 - 0.7).collect()
+    }
+
+    /// The pool is process-global and fixed by the first rayon call, so a
+    /// prompt whose first batched BF16 projection is 2 to 16 rows would pin it
+    /// at the SMT count for the rest of the run. Each arm therefore runs in a
+    /// fresh process: a check that read `rayon::current_num_threads()` here
+    /// would observe whichever test reached rayon first.
+    ///
+    /// `MANTLE_TEST_POOL_ARM` selects the child arm. Nothing outside this test
+    /// reads it, and the parent sets it on the child only.
+    #[test]
+    fn the_pool_size_does_not_depend_on_the_first_batch() {
+        const CHILD: &str = "MANTLE_TEST_POOL_ARM";
+        // Bf16Mat ops need AVX2+FMA to take the pool at all; the fallback path
+        // never reaches a worker.
+        if !(cpu::features().avx2 && cpu::features().fma) {
+            mantle_testkit::skip!("skip: no AVX2/FMA");
+            return;
+        }
+        if let Ok(arm) = std::env::var(CHILD) {
+            let n: usize = arm.parse().expect("arm is a row count");
+            let (rows, cols) = (64usize, 256usize);
+            let raw = pattern_raw(rows, cols, cols);
+            let x = activation(n * cols);
+            let mut dst = vec![0.0f32; n * rows];
+            let w = Bf16Mat {
+                rows,
+                cols,
+                stride: cols,
+                raw: &raw,
+            };
+            matmat_bf16(&mut dst, &w, &x, n);
+            println!("threads {}", rayon::current_num_threads());
+            return;
+        }
+
+        let logical = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let want = cpu::physical_cores().unwrap_or(logical).clamp(1, logical);
+        let exe = std::env::current_exe().expect("test executable");
+        let mut seen = Vec::new();
+        for arm in [2usize, SMALL_BATCH_MAX_ROWS] {
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "gemm::bf16::tests::the_pool_size_does_not_depend_on_the_first_batch",
+                    "--nocapture",
+                ])
+                .env(CHILD, arm.to_string())
+                .output()
+                .expect("spawn the child arm");
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(out.status.success(), "arm {arm} failed: {stdout}");
+            let threads: usize = stdout
+                .split_whitespace()
+                .skip_while(|tok| *tok != "threads")
+                .nth(1)
+                .unwrap_or_else(|| panic!("arm {arm} printed no thread count: {stdout}"))
+                .parse()
+                .expect("thread count");
+            seen.push((arm, threads));
+        }
+        for &(arm, threads) in &seen {
+            assert_eq!(
+                threads, want,
+                "first batch of {arm} rows pinned the pool at {threads}, want {want} \
+                 (logical {logical}); arms: {seen:?}"
+            );
+        }
     }
 
     #[test]
