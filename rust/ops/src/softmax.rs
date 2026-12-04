@@ -4,6 +4,17 @@
 //! The Go CPU tree has no online-softmax kernel: the only "online softmax" in
 //! the tree is inside the CUDA vision attention kernel, which is out of scope
 //! for this unit. This module therefore contains exactly one softmax.
+//!
+//! # A row with no probability mass
+//!
+//! A fully masked window scores every position `-inf`, and one `-inf` in an
+//! otherwise finite row contributes nothing. Neither case has exponentials that
+//! add up to a positive number, so the result is defined here as the uniform
+//! distribution `1/n`: every position in the window is equally (im)plausible,
+//! and a caller that multiplies values by these probabilities gets their mean
+//! rather than a NaN. Rows that do have mass are unaffected: the maximum entry
+//! always exponentiates to exactly 1, so `sum >= 1` and the uniform path is not
+//! taken.
 
 use crate::fastmath::fast_exp;
 
@@ -14,8 +25,8 @@ pub fn softmax(x: &mut [f32]) {
         return;
     }
 
-    let mut maxv = x[0];
-    for &v in &x[1..] {
+    let mut maxv = f32::NEG_INFINITY;
+    for &v in x.iter() {
         if v > maxv {
             maxv = v;
         }
@@ -23,11 +34,17 @@ pub fn softmax(x: &mut [f32]) {
 
     let mut sum = 0.0f32;
     for v in x.iter_mut() {
-        let e = fast_exp(*v - maxv);
+        // The difference is `-inf` for a masked position and NaN for a position
+        // that is itself NaN or has no finite maximum to subtract; both take
+        // zero mass instead of poisoning the row.
+        let d = *v - maxv;
+        let e = if d <= 0.0 { fast_exp(d) } else { 0.0 };
         *v = e;
         sum += e;
     }
-    if sum == 0.0 {
+    if sum.is_nan() || sum <= 0.0 {
+        let uniform = 1.0 / n as f32;
+        x.fill(uniform);
         return;
     }
 
@@ -84,5 +101,32 @@ mod tests {
         let mut x: Vec<f32> = Vec::new();
         softmax(&mut x);
         assert!(x.is_empty());
+    }
+
+    #[test]
+    fn fully_masked_row_is_uniform() {
+        let mut x = [f32::NEG_INFINITY; 4];
+        softmax(&mut x);
+        assert_eq!(x, [0.25; 4]);
+    }
+
+    #[test]
+    fn row_without_mass_is_uniform() {
+        // No finite maximum of its own: each lane takes zero mass, and the row
+        // is a defined distribution rather than the unnormalised zeros.
+        let mut x = [f32::NAN, f32::NEG_INFINITY, f32::NAN];
+        softmax(&mut x);
+        assert_eq!(x, [1.0 / 3.0; 3]);
+        // A +inf score cannot be normalised against the others either.
+        let mut z = [f32::INFINITY, 0.0];
+        softmax(&mut z);
+        assert_eq!(z, [0.5, 0.5]);
+    }
+
+    #[test]
+    fn nan_lane_takes_zero_mass() {
+        let mut y = [f32::NAN, 0.0];
+        softmax(&mut y);
+        assert_eq!(y, [0.0, 1.0]);
     }
 }

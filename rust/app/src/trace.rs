@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 
 use clap::{ArgMatches, Args};
 use mantle_engine::forward::Model as DenseModel;
-use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::LoadOptions;
 use mantle_engine::runner::Runner;
 use mantle_engine::runtime::TraceSink;
@@ -55,6 +54,10 @@ pub struct TraceArgs {
     /// Execution backend; a trace runs on the CPU SIMD runtime
     #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda"])]
     backend: String,
+
+    /// KV cache element type; f32 keeps the trace byte-identical to Go's
+    #[arg(long = "cache-type", default_value = "f32", value_parser = ["f32", "f16", "q8"])]
+    cache_type: String,
 
     /// Override the tokenizer.json path
     #[arg(long = "tokenizer-json")]
@@ -135,7 +138,7 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
     let load_opts = LoadOptions {
         build_quant_cache: true,
         cache_q8: false,
-        cache_type: KvDtype::F32,
+        cache_type: crate::kv_dtype(&args.cache_type),
     };
     let tokenizer_paths = TokenizerPaths {
         tokenizer_json: args.tokenizer_json.clone(),

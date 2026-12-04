@@ -42,7 +42,7 @@
 
 use crate::softmax::softmax as default_softmax;
 
-use super::{AttnContext, fast_tanh, simd};
+use super::{AttnContext, fast_tanh, q8_head_blocks, q8_row_scales, simd};
 
 /// Rows one tile may cover. A tile's score buffer is `rows * group * window`
 /// floats, so this is the memory knob as well as the reuse knob.
@@ -344,41 +344,60 @@ fn run_block(
         Cache::Q8 => {
             // Eight positions per call, one per lane, exactly as the decode
             // kernel does it: a block of eight positions has one participating
-            // row set per position, so rows stay separate here.
+            // row set per position, so rows stay separate here. Each scale block
+            // of the row is its own dot, because the scale applies before the
+            // sum.
             let k = ctxs[0].cache_kq8.unwrap_or(&[]);
             let k_scales = ctxs[0].cache_kq8s.unwrap_or(&[]);
+            let scale_slots = q8_row_scales(kv_stride);
             for r in 0..tile.rows {
                 let qv0 = r * heads;
                 let sub = &qs[qv0..qv0 + heads];
                 let mut t = tile.start[r];
                 while t + 8 <= tile.pos[r] + 1 {
-                    let rows8: [&[i8]; 8] = std::array::from_fn(|j| {
-                        let off = tile.slot(t + j) * kv_stride + head_off;
-                        &k[off..off + head_dim]
-                    });
                     dispatch_qv!(heads, |NQ| {
                         let sub: &[&[f32]; NQ] = sub[..NQ].try_into().unwrap();
-                        let sums = simd::dot_q8_x8_group::<NQ>(sub, &rows8);
-                        for (i, lanes) in sums.into_iter().enumerate() {
+                        let mut acc = [[0.0f32; 8]; NQ];
+                        for blk in q8_head_blocks(kv_head, head_dim) {
+                            let rows8: [&[i8]; 8] = std::array::from_fn(|j| {
+                                let off = tile.slot(t + j) * kv_stride + head_off + blk.lo;
+                                &k[off..off + (blk.hi - blk.lo)]
+                            });
+                            let qsub: [&[f32]; NQ] =
+                                std::array::from_fn(|i| &sub[i][blk.lo..blk.hi]);
+                            let sums = simd::dot_q8_x8_group::<NQ>(&qsub, &rows8);
+                            let mut scale_row = [0.0f32; 8];
+                            for (j, slot) in scale_row.iter_mut().enumerate() {
+                                *slot = k_scales[tile.slot(t + j) * scale_slots + blk.block];
+                            }
+                            for (head_acc, lanes) in acc.iter_mut().zip(sums) {
+                                for j in 0..8 {
+                                    head_acc[j] += lanes[j] * scale_row[j];
+                                }
+                            }
+                        }
+                        for (i, lanes) in acc.into_iter().enumerate() {
                             let qv = qv0 + i;
                             for (j, sum) in lanes.into_iter().enumerate() {
-                                let scale_pos = k_scales[tile.slot(t + j)];
-                                scores[qv * win_max + (t + j - tile.start[r])] =
-                                    sum * scale_pos * tile.scale;
+                                scores[qv * win_max + (t + j - tile.start[r])] = sum * tile.scale;
                             }
                         }
                     });
                     t += 8;
                 }
                 while t <= tile.pos[r] {
-                    let off = tile.slot(t) * kv_stride + head_off;
-                    let krow = &k[off..off + head_dim];
-                    let k_scale = k_scales[tile.slot(t)];
+                    let base = tile.slot(t) * kv_stride + head_off;
+                    let cache_pos = tile.slot(t);
                     dispatch_qv!(heads, |NQ| {
                         let sub: &[&[f32]; NQ] = sub[..NQ].try_into().unwrap();
                         for (i, q) in sub.iter().enumerate() {
-                            let sum = simd::dot_q8(q, krow, k_scale);
-                            scores[(qv0 + i) * win_max + (t - tile.start[r])] = sum * tile.scale;
+                            let mut acc = 0.0f32;
+                            for blk in q8_head_blocks(kv_head, head_dim) {
+                                let row = &k[base + blk.lo..base + blk.hi];
+                                let block_scale = k_scales[cache_pos * scale_slots + blk.block];
+                                acc += simd::dot_q8(&q[blk.lo..blk.hi], row, block_scale);
+                            }
+                            scores[(qv0 + i) * win_max + (t - tile.start[r])] = acc * tile.scale;
                         }
                     });
                     t += 1;
@@ -437,15 +456,23 @@ fn run_block(
                     Cache::Q8 => {
                         let v = ctxs[0].cache_vq8.unwrap_or(&[]);
                         let v_scales = ctxs[0].cache_vq8s.unwrap_or(&[]);
-                        let vrow = &v[off..off + head_dim];
+                        let scale_base = tile.slot(t) * q8_row_scales(kv_stride);
                         let s: &[f32; NQ] = rows.try_into().unwrap();
-                        simd::accumulate_scaled_q8_group::<NQ>(
-                            out,
-                            head_dim,
-                            s,
-                            v_scales[tile.slot(t)],
-                            vrow,
-                        );
+                        // One call per block per query vector: the block scale
+                        // applies before the sum, and each output lane belongs
+                        // to exactly one block, so its position order holds.
+                        for blk in q8_head_blocks(kv_head, head_dim) {
+                            let block_scale = v_scales[scale_base + blk.block];
+                            let vrow = &v[off + blk.lo..off + blk.hi];
+                            for (i, head_out) in out.chunks_exact_mut(head_dim).enumerate() {
+                                simd::accumulate_scaled_q8(
+                                    &mut head_out[blk.lo..blk.hi],
+                                    s[i],
+                                    block_scale,
+                                    vrow,
+                                );
+                            }
+                        }
                     }
                 }
             });
@@ -554,9 +581,15 @@ mod tests {
         let v16: Vec<u16> = vf.iter().map(|&x| f32_to_f16_bits(x)).collect();
         let k8: Vec<i8> = kf.iter().map(|&x| (x * 100.0) as i8).collect();
         let v8: Vec<i8> = vf.iter().map(|&x| (x * 100.0) as i8).collect();
-        let scale_of = |t: usize| 0.01 + 0.001 * (t % 7) as f32;
-        let k8s: Vec<f32> = (0..total).map(scale_of).collect();
-        let v8s: Vec<f32> = (0..total).map(scale_of).collect();
+        // One scale per block of the row, as the q8 caches store them.
+        let blocks = q8_row_scales(kv_stride);
+        let scale_of = |t: usize, b: usize| 0.01 + 0.001 * ((t + b) % 7) as f32;
+        let k8s: Vec<f32> = (0..total * blocks)
+            .map(|i| scale_of(i / blocks, i % blocks))
+            .collect();
+        let v8s: Vec<f32> = (0..total * blocks)
+            .map(|i| scale_of(i / blocks, i % blocks))
+            .collect();
         let scale = 1.0 / (case.head_dim as f32).sqrt();
 
         // Per-row reference through the decode kernel.
@@ -682,10 +715,12 @@ mod tests {
 
     #[test]
     fn tiled_matches_per_row_q8() {
+        // head_dim 64 over two KV heads spans four scale blocks, so the tiled
+        // and per-row readers have to agree about block boundaries too.
         let case = Case {
             n_head: 8,
             kv_heads: 2,
-            head_dim: 8,
+            head_dim: 64,
             window: 0,
             softcap: 0.0,
             rows: 3,

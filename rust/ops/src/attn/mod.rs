@@ -36,6 +36,41 @@ pub mod simd;
 use crate::fastmath::fast_exp;
 use crate::softmax::softmax as default_softmax;
 
+/// Elements per q8 scale block in a KV cache row.
+///
+/// A block is 32 consecutive elements of the row, which puts a block inside one
+/// KV head whenever `head_dim` is a multiple of 32 (every architecture in the
+/// tree). One scale per block instead of one per position stops an outlier head
+/// from flattening the resolution of its siblings.
+pub const KV_Q8_BLOCK: usize = 32;
+
+/// How many scale slots one q8 cache row occupies.
+pub fn q8_row_scales(kv_stride: usize) -> usize {
+    kv_stride.div_ceil(KV_Q8_BLOCK)
+}
+
+/// One q8 scale block of a KV head: its index in the cache row, and the
+/// half-open element range that index covers inside this head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q8Block {
+    pub block: usize,
+    pub lo: usize,
+    pub hi: usize,
+}
+
+/// The blocks covering the `head_dim` elements of `kv_head`, whose first element
+/// sits at `kv_head * head_dim` of the cache row.
+pub fn q8_head_blocks(kv_head: usize, head_dim: usize) -> impl Iterator<Item = Q8Block> {
+    let base = kv_head * head_dim;
+    let first = base / KV_Q8_BLOCK;
+    let last = (base + head_dim).div_ceil(KV_Q8_BLOCK).saturating_sub(1);
+    (first..=last).map(move |block| Q8Block {
+        block,
+        lo: (block * KV_Q8_BLOCK).max(base) - base,
+        hi: ((block + 1) * KV_Q8_BLOCK).min(base + head_dim) - base,
+    })
+}
+
 /// Softmax hook for [`AttnContext::ops`]. Go calls `ctx.Ops.Softmax(scores)`
 /// when `ctx.Ops` is non-nil and the package-level `Softmax` otherwise; this
 /// trait is the same seam.
@@ -239,29 +274,56 @@ fn run_group<const G: usize>(
     // Key dots for every head of the pass, one KV row at a time.
     if let Some(kq8) = ctx.cache_kq8 {
         let k_scales = ctx.cache_kq8s.unwrap_or(&[]);
+        let scale_slots = q8_row_scales(kv_stride);
         // Eight positions per call, one per lane, so every dot keeps DotQ8's
-        // left-to-right order. `(sum * k_scale) * scale` is the same pair of
-        // roundings as `DotQ8(..) * ctx.Scale`.
+        // left-to-right order. Each block of the row is a separate dot because
+        // its scale applies before the sum, so a head accumulates one rounded
+        // `block sum * block scale` per block and multiplies by `ctx.scale`
+        // once at the end.
+        //
+        // shortcut: one kernel call per block per eight positions, re-paying the
+        // call overhead `head_dim / 32` times; fold the block scales into the
+        // dot kernel when decode attention is next rewritten.
         let mut idx = 0usize;
         while idx + 8 <= win_len {
-            let rows: [&[i8]; 8] = std::array::from_fn(|j| {
-                let off = row_of(cache_pos_of(idx + j));
-                &kq8[off..off + head_dim]
-            });
-            let sums = simd::dot_q8_x8_group(&qs, &rows);
-            for (row, head_sums) in scores.chunks_exact_mut(win_len).zip(sums) {
-                for (j, sum) in head_sums.into_iter().enumerate() {
-                    row[idx + j] = sum * k_scales[cache_pos_of(idx + j)] * scale;
+            let mut acc = [[0.0f32; 8]; G];
+            for blk in q8_head_blocks(kv_head, head_dim) {
+                let rows: [&[i8]; 8] = std::array::from_fn(|j| {
+                    let off = row_of(cache_pos_of(idx + j)) + blk.lo;
+                    &kq8[off..off + (blk.hi - blk.lo)]
+                });
+                let qsub: [&[f32]; G] = std::array::from_fn(|i| &qs[i][blk.lo..blk.hi]);
+                let sums = simd::dot_q8_x8_group(&qsub, &rows);
+                let mut scale_row = [0.0f32; 8];
+                for (j, slot) in scale_row.iter_mut().enumerate() {
+                    *slot = k_scales[cache_pos_of(idx + j) * scale_slots + blk.block];
+                }
+                for (head_acc, lanes) in acc.iter_mut().zip(sums) {
+                    for j in 0..8 {
+                        head_acc[j] += lanes[j] * scale_row[j];
+                    }
+                }
+            }
+            for (row, head_acc) in scores.chunks_exact_mut(win_len).zip(acc) {
+                for (slot, sum) in row[idx..idx + 8].iter_mut().zip(head_acc) {
+                    *slot = sum * scale;
                 }
             }
             idx += 8;
         }
         for idx in idx..win_len {
             let cache_pos = cache_pos_of(idx);
-            let off = row_of(cache_pos);
-            let k_scale = k_scales[cache_pos];
-            for (row, qh) in scores.chunks_exact_mut(win_len).zip(qs) {
-                row[idx] = simd::dot_q8(qh, &kq8[off..off + head_dim], k_scale) * scale;
+            let base = row_of(cache_pos);
+            let mut acc = [0.0f32; G];
+            for blk in q8_head_blocks(kv_head, head_dim) {
+                let row = &kq8[base + blk.lo..base + blk.hi];
+                let block_scale = k_scales[cache_pos * scale_slots + blk.block];
+                for (slot, qh) in acc.iter_mut().zip(qs) {
+                    *slot += simd::dot_q8(&qh[blk.lo..blk.hi], row, block_scale);
+                }
+            }
+            for (row, sum) in scores.chunks_exact_mut(win_len).zip(acc) {
+                row[idx] = sum * scale;
             }
         }
     } else if let Some(k16) = ctx.cache_k16 {
@@ -308,16 +370,28 @@ fn run_group<const G: usize>(
     let probs = |idx: usize| -> [f32; G] { std::array::from_fn(|i| scores[i * win_len + idx]) };
     if let Some(vq8) = ctx.cache_vq8 {
         let v_scales = ctx.cache_vq8s.unwrap_or(&[]);
+        let scale_slots = q8_row_scales(kv_stride);
+        // shortcut: one accumulate call per block per head per position, so the
+        // call overhead is paid `head_dim / 32` times more than before; fold the
+        // block scales into the value accumulation when decode attention is next
+        // rewritten. Each output lane belongs to exactly one block, so its
+        // position order is unchanged.
         for idx in 0..win_len {
             let cache_pos = cache_pos_of(idx);
-            let off = row_of(cache_pos);
-            simd::accumulate_scaled_q8_group(
-                out,
-                head_dim,
-                &probs(idx),
-                v_scales[cache_pos],
-                &vq8[off..off + head_dim],
-            );
+            let base = row_of(cache_pos);
+            let p = probs(idx);
+            for blk in q8_head_blocks(kv_head, head_dim) {
+                let block_scale = v_scales[cache_pos * scale_slots + blk.block];
+                let vrow = &vq8[base + blk.lo..base + blk.hi];
+                for (i, head_out) in out.chunks_exact_mut(head_dim).enumerate() {
+                    simd::accumulate_scaled_q8(
+                        &mut head_out[blk.lo..blk.hi],
+                        p[i],
+                        block_scale,
+                        vrow,
+                    );
+                }
+            }
         }
     } else if let Some(v16) = ctx.cache_v16 {
         for idx in 0..win_len {
@@ -393,6 +467,110 @@ mod tests {
         let mut scores = [0.0f32; 4];
         run_attn_heads(&mut ctx, &mut scores, 3, 3);
         assert_eq!(out, vec![1.0f32; 8]);
+    }
+
+    #[test]
+    fn q8_block_scales_are_applied_per_block() {
+        const HEAD_DIM: usize = 64;
+        const POS: usize = 4;
+        const BLOCKS: usize = 2;
+        assert_eq!(q8_row_scales(HEAD_DIM), BLOCKS);
+
+        // Two blocks three decades apart. A row-wide scale would flatten the
+        // small block to a few levels, so a reader that picks the wrong block
+        // scale cannot match the dequantised reference below.
+        let mut k8 = [0i8; POS * HEAD_DIM];
+        let mut v8 = [0i8; POS * HEAD_DIM];
+        let mut k_scales = [0.0f32; POS * BLOCKS];
+        let mut v_scales = [0.0f32; POS * BLOCKS];
+        for pos in 0..POS {
+            for b in 0..BLOCKS {
+                let scale = if b == 0 { 1.0 / 127.0 } else { 1.0e-3 / 127.0 };
+                k_scales[pos * BLOCKS + b] = scale;
+                v_scales[pos * BLOCKS + b] = scale;
+            }
+            for d in 0..HEAD_DIM {
+                let q = (((pos * 31 + d * 17) % 251) as i32 - 125) as i8;
+                k8[pos * HEAD_DIM + d] = q;
+                v8[pos * HEAD_DIM + d] = q / 2;
+            }
+        }
+        let dequant = |q8: &[i8], scales: &[f32]| -> Vec<f32> {
+            (0..POS * HEAD_DIM)
+                .map(|i| {
+                    let block = (i % HEAD_DIM) / KV_Q8_BLOCK;
+                    f32::from(q8[i]) * scales[(i / HEAD_DIM) * BLOCKS + block]
+                })
+                .collect()
+        };
+        let k32 = dequant(&k8, &k_scales);
+        let v32 = dequant(&v8, &v_scales);
+
+        let q: Vec<f32> = (0..HEAD_DIM)
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.1)
+            .collect();
+        let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+        let base = || AttnContext {
+            q: &q,
+            cache_k: None,
+            cache_v: None,
+            cache_k16: None,
+            cache_v16: None,
+            cache_kq8: None,
+            cache_vq8: None,
+            cache_kq8s: None,
+            cache_vq8s: None,
+            attn_out: &mut [],
+            ops: None,
+            pos: POS - 1,
+            start: 0,
+            kv_stride: HEAD_DIM,
+            head_dim: HEAD_DIM,
+            n_head: 1,
+            kv_heads: 1,
+            scale,
+            softcap: 0.0,
+            cache_len: 0,
+        };
+
+        let mut out8 = [0.0f32; HEAD_DIM];
+        let mut ctx8 = AttnContext {
+            cache_kq8: Some(&k8),
+            cache_vq8: Some(&v8),
+            cache_kq8s: Some(&k_scales),
+            cache_vq8s: Some(&v_scales),
+            attn_out: &mut out8,
+            ..base()
+        };
+        let mut scores8 = [0.0f32; POS];
+        run_attn_heads(&mut ctx8, &mut scores8, 0, 1);
+
+        let mut out32 = [0.0f32; HEAD_DIM];
+        let mut ctx32 = AttnContext {
+            cache_k: Some(&k32),
+            cache_v: Some(&v32),
+            attn_out: &mut out32,
+            ..base()
+        };
+        let mut scores32 = [0.0f32; POS];
+        run_attn_heads(&mut ctx32, &mut scores32, 0, 1);
+
+        for i in 0..HEAD_DIM {
+            assert!(
+                (out8[i] - out32[i]).abs() <= 1e-6,
+                "out[{i}]: q8 {} dequantised {}",
+                out8[i],
+                out32[i]
+            );
+        }
+        for pos in 0..POS {
+            assert!(
+                (scores8[pos] - scores32[pos]).abs() <= 1e-5,
+                "score[{pos}]: q8 {} dequantised {}",
+                scores8[pos],
+                scores32[pos]
+            );
+        }
     }
 
     #[test]

@@ -470,20 +470,13 @@ costs `max_context * half` bytes per rotary geometry (8 MiB at 16k context and 6
 half) and has to be rebuilt whenever the context grows, for no accuracy this path
 does not already reach.
 
-Decision, Q8 KV: one absmax per 32-element block, per KV head, so an outlier head
-cannot flatten its siblings. The scale strip keeps its shape (`blocks_per_row` f32
-per row): this changes values, not layout, and nothing on disk moves. The read side
-indexes the strip from the row-wide element index, `(kv_head*head_dim + d) >> 5`,
-because the per-head formula it used before only agrees when the head dimension is a
-multiple of 32 (per-row scales hid that).
-
-Consequence, and the reason this is an ADR: the CPU store (`engine/src/kv.rs`
-`store_q8`) still reduces one absmax per row, so device and CPU Q8 KV are now two
-different quantisations and a device-vs-CPU Q8 logit comparison measures the gap
-between them, not the device's error. Brief 09A is the CPU twin of this change; land
-them together or land the device side first and re-baseline the Q8 oracle once, not
-twice. Until then, `device Q8 vs CPU F16` is the comparison that improves and the one
-the Q8 device gate reports.
+Decision, Q8 KV: one absmax per 32-element block, so an outlier cannot flatten
+its neighbours. The CPU store and CUDA store both use this scale shape:
+`ceil(kv_stride / 32)` f32 scales per position, with each block quantised against
+its own absmax. The CUDA read side indexes the strip from the row-wide element
+index, `(kv_head*head_dim + d) >> 5`, because the per-head formula it used before
+only agrees when the head dimension is a multiple of 32 (per-row scales hid that).
+The scale strip changes values, not the on-disk layout.
 
 Decision, ring wrap: `ring` is an explicit argument. The host derives it once at
 allocation, from the only fact that decides it: a layer whose cache length is shorter
@@ -496,3 +489,26 @@ Consequences: attention entry points take a `ring` argument, so a caller that kn
 its cache is full must say so; `DeviceKv` carries the flag rather than recomputing it
 per layer; and the batched prefill launches pass `false` explicitly, because that
 path is only chosen when the whole chunk fits without wrapping.
+## ADR-020: The numeric edges are defined, not left to NaN
+
+Status: accepted (2026-12-04).
+
+Context: three edge cases had no defined result. An f16 KV store truncated past
+the f16 maximum, so an out-of-range activation became an infinity that a softmax
+turned into NaN. A softmax whose exponentials summed to zero returned the
+unnormalised exponentials, which callers multiplied into values as if they were
+probabilities, and an all-`-inf` row (a fully masked window) came back all-NaN.
+`trig_reduce` shifted a `mPi4` digit by 64 whenever a digit window was word
+aligned: a panic in debug, and a silently wrong sine in release (`sin(2^55)` was
+-0.9977 instead of -0.7921).
+
+Decision: the f16 store saturates to `+-65504`. Softmax returns the uniform
+distribution `1/n` when a row has no positive mass, and a lane that is NaN,
+`+inf`, or masked against a finite maximum contributes zero rather than poisoning
+its neighbours. Both `trig_reduce` shifts follow Go's `uint64` rule, where a
+count of 64 or more yields zero.
+
+Consequences: rows with probability mass are bit-identical to before, so the
+greedy baselines do not move; only inputs that previously produced NaN, an
+infinity or a wrong reduction change, and they now produce a defined value. A
+A fully masked window now attends the window uniformly rather than returning NaN.
