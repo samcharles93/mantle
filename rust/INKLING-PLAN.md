@@ -37,11 +37,12 @@ The model is 26.39 B parameters in 24 layers, with layers 6..17 executed three
 times (`num_passes` 3). Experts are 14.59 GiB of the 19.5 GB HF checkpoint:
 NVFP4 (4.25 bpw) in layers 0..19 and MXFP8 (8.5 bpw) in layers 20..23.
 
-## Why the expert format decides the hardware
+## Why the expert format decides full-residency fit
 
-A 3060 has 12 GiB, so full-residency CUDA needs the whole container near 11 GiB.
+A 3060 has 12 GiB, so keeping the entire container resident in VRAM needs it
+near 11 GiB.
 
-| Format | Bits/weight | 26.39 B in that format | Fits the 3060 |
+| Format | Bits/weight | 26.39 B in that format | Fits 12 GiB VRAM in full |
 | --- | --- | --- | --- |
 | BF16 | 16 | about 49 GiB | no |
 | Native NVFP4/MXFP8 mix | about 4.4 | about 19.5 GB | no |
@@ -49,12 +50,14 @@ A 3060 has 12 GiB, so full-residency CUDA needs the whole container near 11 GiB.
 | Mantle gq3-32 | 3.31 | 10.9 GiB | only with embeddings re-quantised and little headroom |
 | llama.cpp IQ3_S | 3.06 | 10.6 GiB | yes, with q4_0 KV |
 
-So the route that reproduces Sam's 49 tok/s is a 3-bit container. The faithful
-NVFP4/MXFP8 container fits carina's 47 GiB of RAM on the CPU but not the GPU,
-and CPU decode of 5.5 GB of expert bytes per token is roughly 4 to 6 tok/s
-(research 4A, section 8). Partial expert offload exists in llama.cpp
-(`--n-cpu-moe`) and is the reason it fits at all; Go's PCIe/CPU-layer offload
-was too slow to be worth porting, so Mantle's CUDA path is full-VRAM only.
+So the route that reproduces Sam's 49 tok/s all-resident run is a 3-bit
+container. The faithful NVFP4/MXFP8 container exceeds 12 GiB VRAM on its own,
+and pure CPU decode of 5.5 GB of expert bytes per token is roughly 4 to 6 tok/s
+(research 4A, section 8). Go's naive PCIe/CPU-layer offload wasn't worth porting,
+so the current CUDA path starts as full-VRAM only, not as a permanent ceiling:
+hybrid placement (trunk and hot KV in VRAM, cold experts and overflow KV in
+host RAM) lets larger models and long contexts run well on smaller GPUs without
+forcing everything into VRAM.
 
 ## Workstreams
 
@@ -110,25 +113,27 @@ Rules that follow from the map, binding on every container route:
    decode (`mcf::native_experts::decode_to_bf16`), not against a re-quantised
    copy.
 
-What that means for the 3060: the text decoder is 17.59 GiB at trained
-precision, of which the experts are 14.59 GiB. The experts alone exceed the
-12 GiB card, so no container that respects rules 1-4 fits it. A 12 GiB
-container has to take experts below their trained precision, which is the B4
-search with rules 2-5 as hard constraints. The faithful container runs on the
-CPU (carina's 47 GiB) or a card with at least about 20 GiB.
+What that means for full-residency GPU runs: the text decoder is 17.59 GiB at
+trained precision, of which the experts are 14.59 GiB. Keeping every weight in
+VRAM at once requires either ~20 GiB of VRAM or a B4 search that takes experts
+below trained precision under rules 2-5. Hybrid execution (dense trunk and hot
+KV in VRAM, experts and overflow KV in host RAM) avoids that full-residency
+requirement so the faithful container doesn't have to fit VRAM in full to run on
+smaller cards.
 
-| Route | What it needs | Fidelity | GPU fit |
+| Route | What it needs | Fidelity | Full-VRAM fit |
 | --- | --- | --- | --- |
 | ~~B1 Pack-time requant to k4/gq4~~ | retired 2026-12-02: `pack --dequant-experts` then uniform `quantize --method k4` ignores the trained precision map, re-grids the NVFP4 experts at no size gain and demotes the MXFP8 layers to 4 bits. `--dequant-experts` stays only to produce a bf16 reference for `compare` | | |
-| B2 Native NVFP4 and MXFP8 dtypes (0x80, 0x81; research 4A.7 route 2) | Done 2026-12-02 (B2b): zero-copy `NativeExpertMat` over the mapped container and in-place per-block `f32` matvec (`native_expert_matvec` in `engine/src/forward.rs`, row-parallel via `rayon`) for both `NVFP4` and `MXFP8`, eliminating the BF16 decode copy (45.56 GiB: 24 layers at 1.0192 G expert values each, 2 bytes per value, so 37.97 GiB over the 20 NVFP4 layers and 7.59 GiB over the 4 MXFP8 ones) and evaluating native weights without BF16 rounding; later CUDA | exact `f32` evaluation of the native checkpoint | no (17.59 GiB text decoder) |
+| B2 Native NVFP4 and MXFP8 dtypes (0x80, 0x81; research 4A.7 route 2) | Done 2026-12-02 (B2b): zero-copy `NativeExpertMat` over the mapped container and in-place per-block `f32` matvec (`native_expert_matvec` in `engine/src/forward.rs`, row-parallel via `rayon`) for both `NVFP4` and `MXFP8`, eliminating the BF16 decode copy (45.56 GiB: 24 layers at 1.0192 G expert values each, 2 bytes per value, so 37.97 GiB over the 20 NVFP4 layers and 7.59 GiB over the 4 MXFP8 ones) and evaluating native weights without BF16 rounding; later CUDA | exact `f32` evaluation of the native checkpoint | needs hybrid placement under ~20 GiB VRAM (17.59 GiB text decoder) |
 | ~~B3 IQ3_S import as a versioned MCF dtype~~ | rejected 2026-12-01: quantising a quantisation is not a path worth having. The GGUF IQ3_S file is a yardstick for speed and quality, never a source. | | |
-| B4 Mantle-native GSQ-RCO search (finish the Go start in Rust) | assignment search, codebook search, per-tensor budget; quantize already consumes their JSON. The reference pipeline is documented in [QUANT-PLAN.md](QUANT-PLAN.md) section 3b from the upstream sources and the four released allocations: GPTQ then Gumbel-Softmax per-tensor grids, two candidate ladders (dense vs `gate_up` vs `down`), then a KL search over per-layer bitwidths with an exact budget manifold | depends on the search quality | yes if under about 3.3 bpw |
+| B4 Mantle-native GSQ-RCO search (finish the Go start in Rust) | assignment search, codebook search, per-tensor budget; quantize already consumes their JSON. The reference pipeline is documented in [QUANT-PLAN.md](QUANT-PLAN.md) section 3b from the upstream sources and the four released allocations: GPTQ then Gumbel-Softmax per-tensor grids, two candidate ladders (dense vs `gate_up` vs `down`), then a KL search over per-layer bitwidths with an exact budget manifold | depends on the search quality | yes on 12 GiB if under about 3.3 bpw |
 
 B2 is the faithful format and the first end-to-end run: the native container
 already exists, so the missing piece is the CPU expert kernel, not a bf16
-detour. B4 is the only route to the 3060, because it is the only one that can
-lower expert precision deliberately; it runs under the rules above and is the
-largest piece of new research.
+detour. B4 is the route to full-VRAM residency on a 12 GiB card, because it's
+the only one that can lower expert precision deliberately under the rules above
+(though it's the largest piece of new research); hybrid GPU+host placement is the
+other path when a model or context doesn't fit VRAM.
 
 Recommendation: A0..A2 and the B2 runtime first (CPU, exact, architecture
 proven against the HF oracle on the published weights). The GPU container is

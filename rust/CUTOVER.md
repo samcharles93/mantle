@@ -86,11 +86,12 @@ Rust reimplemented the forward, so it has to earn each architecture. Matching Go
 on MoE, DeltaNet and Mamba would mean writing device paths Go does not really
 have, to reach a speed Go does not reach. U3 is the honest substitute.
 
-Dropped deliberately: `--gpu-layers` managed/prefetch offload (already a
-non-goal), `--use-graph`, the quant-prefill A/B switches, `--cuda-weight-mode
-dequant`, `--tile-*`, the unified-memory fallback. U4 is an internal static FFN
-replay with no CLI surface; it does not reinstate the dropped `--use-graph`
-software DAG path.
+Dropped from the Go port (not permanent limits on what CUDA can do): Go's old
+`--gpu-layers` managed/prefetch offload (that specific mechanism was too slow to
+carry over; split GPU/host placement remains open for future work), `--use-graph`,
+the quant-prefill A/B switches, `--cuda-weight-mode dequant`, `--tile-*`, and the
+unified-memory fallback. U4 is an internal static FFN replay with no CLI surface;
+it does not reinstate the dropped `--use-graph` software DAG path.
 
 ## Verification gates for the cutover itself
 
@@ -174,13 +175,14 @@ is in the constant's doc comment, and greedy agreement is printed for informatio
 - `mantle pack --quant-embed` accepts only `none`: Go's int8/int4 embedding
   output drops the scale, so nothing can read it. A relative
   `--model-safetensors` is joined to `--input` once (Go joins it twice).
-- The CUDA backend supports `f16` KV cache (used for `--cache-type f16` and the
-  default `f32`) and native `q8` KV cache (`--cache-type q8`), runs full-VRAM
-  only (the whole model must fit on the device), and falls back cleanly to CPU
-  with a one-line stderr explanation for unsupported architectures under both
-  `auto` and `cuda` (ADR-015); hard build, device, VRAM, or container failures
-  still error under `cuda` and fall back under `auto`. DSpark drafting is
-  CPU-only.
+- The current CUDA backend supports `f16` KV cache (used for `--cache-type f16`
+  and the default `f32`) and native `q8` KV cache (`--cache-type q8`). Today it
+  requires full-VRAM residency (the loaded model and KV cache must fit on the
+  device; hybrid host/VRAM placement isn't implemented yet), and falls back
+  cleanly to CPU with a one-line stderr explanation for unsupported
+  architectures under both `auto` and `cuda` (ADR-015); hard build, device,
+  VRAM, or container failures still error under `cuda` and fall back under
+  `auto`. DSpark drafting is CPU-only.
 - The tokeniser follows HF where the Go reference approximated it. Go's
   `regexp` lacks lookahead, so patterns with `(?!\S)` were replaced by a
   llama.cpp-compatible pattern; leading and repeated whitespace, punctuation

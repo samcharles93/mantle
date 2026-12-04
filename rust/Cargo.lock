@@ -307,15 +307,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mantle-graph"
-version = "0.1.0"
-dependencies = [
- "mcf",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "mantle-kernels"
 version = "0.1.0"
 dependencies = [
