@@ -1696,6 +1696,8 @@ fn attention_inner_f16_matches_go_bits() {
             case.usize("n_head"),
             case.usize("kv_heads"),
             cache_len,
+            // The fixture's cache_len covers every position it attends.
+            case.usize("pos") >= cache_len,
             case.f32("scale"),
             case.f32("softcap"),
         )
@@ -1758,6 +1760,7 @@ fn attention_inner_mixed_matches_go_bits() {
             case.usize("kv_heads"),
             cache_len,
             bpr,
+            case.usize("pos") >= cache_len,
             case.f32("scale"),
             case.f32("softcap"),
         )
@@ -1806,6 +1809,7 @@ fn attention_inner_f16_batch_matches_go_bits() {
             case.f32("scale"),
             case.f32("softcap"),
             case.usize("window"),
+            case.usize("start_pos") + case.usize("n_tokens") > case.usize("cache_len"),
         )
         .expect("attention inner f16 batch");
         compare_f32(
@@ -1861,6 +1865,7 @@ fn attention_inner_mixed_batch_matches_go_bits() {
             case.f32("scale"),
             case.f32("softcap"),
             case.usize("window"),
+            case.usize("start_pos") + case.usize("n_tokens") > case.usize("cache_len"),
         )
         .expect("attention inner mixed batch");
         compare_f32(

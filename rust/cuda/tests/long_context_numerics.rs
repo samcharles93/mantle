@@ -19,7 +19,8 @@
 //! per layer at the two positions the brief names.
 
 use mantle_cuda::{
-    Cuda, DType, DeviceBuffer, apply_rope_inplace, apply_rope_pair, apply_rope_rows,
+    AttentionSplits, Cuda, DType, DeviceBuffer, apply_rope_inplace, apply_rope_pair,
+    apply_rope_rows, attention_inner_f16_cache, attention_inner_f16_cache_batch,
     store_kv_q8_row_broadcast,
 };
 use mantle_testkit::{max_abs_diff, skip};
@@ -363,7 +364,207 @@ fn q8_kv_store_writes_one_scale_per_block() {
 // C. The ring flag
 // ---------------------------------------------------------------------------
 
+/// A cache whose every slot is distinguishable, so a wrapped read lands on
+/// visibly different data from an unwrapped one.
+fn attention_cache(cuda: &Cuda, slots: usize, kv_stride: usize, seed: u64) -> Vec<DeviceBuffer> {
+    let k = upload_f32(cuda, &fill(slots * kv_stride, seed));
+    let v = upload_f32(cuda, &fill(slots * kv_stride, seed + 1));
+    let mut k_f16 = alloc(cuda, DType::F16, slots * kv_stride);
+    let mut v_f16 = alloc(cuda, DType::F16, slots * kv_stride);
+    mantle_cuda::convert_f32_to_f16(cuda, &mut k_f16, &k).expect("k to f16");
+    mantle_cuda::convert_f32_to_f16(cuda, &mut v_f16, &v).expect("v to f16");
+    vec![k_f16, v_f16]
+}
 
+#[test]
+fn ring_flag_reads_a_full_cache_unwrapped() {
+    let Some(cuda) = device_or_skip() else { return };
+    let (head_dim, n_head, kv_heads) = (64usize, 8usize, 8usize);
+    let kv_stride = kv_heads * head_dim;
+    let q_dim = n_head * head_dim;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let q = upload_f32(&cuda, &fill(q_dim, 31));
+
+    // A cache exactly full: 32 slots, queried at position 31. Every position it
+    // attends lives in its own slot, so the flag must be off and no modulo may
+    // run.
+    let (cache_len, pos) = (32usize, 31usize);
+    let caches = attention_cache(&cuda, cache_len, kv_stride, 41);
+    let (cache_k, cache_v) = (&caches[0], &caches[1]);
+
+    let mut single = alloc(&cuda, DType::F32, q_dim);
+    let mut splits = AttentionSplits::new(&cuda, q_dim, n_head).expect("splits");
+    attention_inner_f16_cache(
+        &cuda,
+        &q,
+        cache_k,
+        cache_v,
+        &mut single,
+        &mut splits,
+        pos,
+        0,
+        kv_stride,
+        head_dim,
+        n_head,
+        kv_heads,
+        cache_len,
+        false,
+        scale,
+        0.0,
+    )
+    .expect("unwrapped decode");
+
+    // The batched kernel over the same single row is an independent path to the
+    // same unwrapped scan.
+    let mut batched = alloc(&cuda, DType::F32, q_dim);
+    attention_inner_f16_cache_batch(
+        &cuda,
+        &q,
+        cache_k,
+        cache_v,
+        &mut batched,
+        1,
+        pos,
+        kv_stride,
+        head_dim,
+        n_head,
+        kv_heads,
+        cache_len,
+        scale,
+        0.0,
+        0,
+        false,
+    )
+    .expect("unwrapped batch decode");
+
+    let single_values = download_f32(&cuda, &single, q_dim);
+    let batched_values = download_f32(&cuda, &batched, q_dim);
+    let delta = max_abs_diff(&single_values, &batched_values);
+    println!("ring off, full cache: max |single-batch| fallback {delta:e}");
+    assert_eq!(
+        single_values, batched_values,
+        "an unwrapped scan must not depend on which kernel ran it"
+    );
+}
+
+#[test]
+fn ring_flag_wraps_exactly_when_the_host_says_so() {
+    let Some(cuda) = device_or_skip() else { return };
+    let (head_dim, n_head, kv_heads) = (64usize, 8usize, 8usize);
+    let kv_stride = kv_heads * head_dim;
+    let q_dim = n_head * head_dim;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let q = upload_f32(&cuda, &fill(q_dim, 37));
+
+    // 16 slots holding positions 16..32, read as a ring at position 31: the
+    // scan covers slots 0..15 in order.
+    let (ring_len, pos) = (16usize, 31usize);
+    let caches = attention_cache(&cuda, ring_len, kv_stride, 43);
+    let (cache_k, cache_v) = (&caches[0], &caches[1]);
+    let mut wrapped = alloc(&cuda, DType::F32, q_dim);
+    let mut splits = AttentionSplits::new(&cuda, q_dim, n_head).expect("splits");
+    attention_inner_f16_cache(
+        &cuda,
+        &q,
+        cache_k,
+        cache_v,
+        &mut wrapped,
+        &mut splits,
+        pos,
+        pos + 1 - ring_len,
+        kv_stride,
+        head_dim,
+        n_head,
+        kv_heads,
+        ring_len,
+        true,
+        scale,
+        0.0,
+    )
+    .expect("wrapped decode");
+
+    // The same slots, read without the ring at position 15. Identical slot
+    // sequence and identical query, so the outputs must agree bit for bit.
+    let mut unwrapped = alloc(&cuda, DType::F32, q_dim);
+    attention_inner_f16_cache(
+        &cuda,
+        &q,
+        cache_k,
+        cache_v,
+        &mut unwrapped,
+        &mut splits,
+        ring_len - 1,
+        0,
+        kv_stride,
+        head_dim,
+        n_head,
+        kv_heads,
+        ring_len,
+        false,
+        scale,
+        0.0,
+    )
+    .expect("unwrapped decode over the same slots");
+
+    let wrapped_values = download_f32(&cuda, &wrapped, q_dim);
+    let unwrapped_values = download_f32(&cuda, &unwrapped, q_dim);
+    let delta = max_abs_diff(&wrapped_values, &unwrapped_values);
+    println!("ring on, wrapped scan: max |wrapped-unwrapped| {delta:e}");
+    assert_eq!(
+        wrapped_values, unwrapped_values,
+        "a wrapped scan reads slots 0..cache_len in position order"
+    );
+}
+
+#[test]
+fn ring_flag_refuses_a_scan_the_cache_cannot_hold() {
+    let Some(cuda) = device_or_skip() else { return };
+    let (head_dim, n_head, kv_heads) = (64usize, 8usize, 8usize);
+    let kv_stride = kv_heads * head_dim;
+    let q_dim = n_head * head_dim;
+    let cache_len = 16usize;
+    let q = upload_f32(&cuda, &fill(q_dim, 53));
+    let caches = attention_cache(&cuda, cache_len, kv_stride, 59);
+    let (cache_k, cache_v) = (&caches[0], &caches[1]);
+    let mut out = alloc(&cuda, DType::F32, q_dim);
+    let mut splits = AttentionSplits::new(&cuda, q_dim, n_head).expect("splits");
+
+    let mut run = |cuda: &Cuda, pos: usize, start: usize, ring: bool, out: &mut DeviceBuffer| {
+        attention_inner_f16_cache(
+            cuda,
+            &q,
+            cache_k,
+            cache_v,
+            out,
+            &mut splits,
+            pos,
+            start,
+            kv_stride,
+            head_dim,
+            n_head,
+            kv_heads,
+            cache_len,
+            ring,
+            scale_of(head_dim),
+            0.0,
+        )
+    };
+
+    // A position outside a cache that is not a ring used to be wrapped silently.
+    let error = run(&cuda, cache_len, 0, false, &mut out)
+        .expect_err("a full cache read past its length must be refused");
+    println!("ring off, pos {cache_len} of {cache_len}: {error}");
+    // And a ring that cannot hold the scan would read slots it overwrote.
+    let error = run(&cuda, cache_len * 2 - 1, 0, true, &mut out)
+        .expect_err("a scan longer than the ring must be refused");
+    println!("ring on, 32 positions over {cache_len} slots: {error}");
+    // The largest scan the ring can hold is accepted.
+    run(&cuda, cache_len - 1, 0, true, &mut out).expect("a scan the ring holds must run");
+}
+
+fn scale_of(head_dim: usize) -> f32 {
+    1.0 / (head_dim as f32).sqrt()
+}
 
 // ---------------------------------------------------------------------------
 // A. The model's own tables, per layer, at 10,000 and 16,000

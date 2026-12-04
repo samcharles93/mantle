@@ -217,6 +217,7 @@ fn split_decode_matches_unsplit_f16() {
                     n_head,
                     kv_heads,
                     cache_len,
+                    cache_len <= pos,
                     scale,
                     softcap,
                 )
@@ -239,6 +240,7 @@ fn split_decode_matches_unsplit_f16() {
                     scale,
                     softcap,
                     0,
+                    cache_len <= pos,
                 )
                 .expect("unsplit decode");
 
@@ -315,6 +317,7 @@ fn split_decode_matches_unsplit_q8() {
                     kv_heads,
                     rows,
                     blocks_per_row,
+                    rows <= pos,
                     scale,
                     0.0,
                 )
@@ -344,6 +347,7 @@ fn split_decode_matches_unsplit_q8() {
                     scale,
                     0.0,
                     0,
+                    rows <= pos,
                 )
                 .expect("unsplit q8 decode");
 

@@ -1015,6 +1015,9 @@ fn run_attention_batch(
                     attention.scale,
                     softcap,
                     attention.window,
+                    // `BatchRows` is only chosen when the whole chunk fits the
+                    // cache without wrapping, so this launch never rings.
+                    false,
                 )?;
             }
             DeviceKvStorage::Q8 {
@@ -1074,6 +1077,9 @@ fn run_attention_batch(
                     attention.scale,
                     softcap,
                     attention.window,
+                    // `BatchRows` is only chosen when the whole chunk fits the
+                    // cache without wrapping, so this launch never rings.
+                    false,
                 )?;
             }
         },
@@ -1168,6 +1174,7 @@ fn per_row_attention(
                     n_head,
                     attention.kv_heads,
                     cache.cache_len,
+                    cache.ring,
                     attention.scale,
                     softcap,
                 )?;
@@ -1212,6 +1219,7 @@ fn per_row_attention(
                     attention.kv_heads,
                     cache.cache_len,
                     *blocks_per_row,
+                    cache.ring,
                     attention.scale,
                     softcap,
                 )?;

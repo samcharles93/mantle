@@ -191,6 +191,8 @@ fn compare(cuda: &Cuda, head_dim: usize, group: usize, window: usize) -> f32 {
         scale,
         softcap,
         window,
+        // The chunk fits the cache, so nothing wraps.
+        false,
     )
     .expect("row batch attention");
 

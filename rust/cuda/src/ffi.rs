@@ -708,6 +708,7 @@ unsafe extern "C" {
         n_chunks: i32,
         scale: f32,
         softcap: f32,
+        ring: i32,
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -735,6 +736,7 @@ unsafe extern "C" {
         n_chunks: i32,
         scale: f32,
         softcap: f32,
+        ring: i32,
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -753,6 +755,7 @@ unsafe extern "C" {
         scale: f32,
         softcap: f32,
         window: i32,
+        ring: i32,
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -777,6 +780,7 @@ unsafe extern "C" {
         scale: f32,
         softcap: f32,
         window: i32,
+        ring: i32,
         stream: CudaStream,
     ) -> i32;
 

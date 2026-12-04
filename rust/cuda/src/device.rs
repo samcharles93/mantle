@@ -748,6 +748,10 @@ struct DeviceKv {
     storage: DeviceKvStorage,
     kv_stride: usize,
     cache_len: usize,
+    /// True when the layer's cache wraps: its length is the sliding window,
+    /// which is shorter than the context this run can reach. Attention takes
+    /// this from here and never re-derives it from a position count.
+    ring: bool,
 }
 
 impl DeviceKv {
@@ -2279,6 +2283,7 @@ fn run_attention(
                 n_head,
                 kv_heads,
                 cache.cache_len,
+                cache.ring,
                 attention.scale,
                 softcap,
             )?;
@@ -2325,6 +2330,7 @@ fn run_attention(
                 kv_heads,
                 cache.cache_len,
                 *blocks_per_row,
+                cache.ring,
                 attention.scale,
                 softcap,
             )?;
@@ -3697,6 +3703,10 @@ fn allocate_kv(
         storage,
         kv_stride: stride,
         cache_len,
+        // The loader shortens a sliding-window layer's cache to its window, so
+        // a cache shorter than the run's context limit is a ring by
+        // construction. A full-context cache never wraps.
+        ring: cache_len < max_context,
     }))
 }
 

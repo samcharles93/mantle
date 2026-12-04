@@ -97,6 +97,8 @@ fn main() {
                         kv_heads,
                         cache_len,
                         blocks_per_row,
+                        // `context <= cache_len`, so the scan never wraps.
+                        false,
                         1.0 / (head_dim as f32).sqrt(),
                         0.0,
                     ),
@@ -114,6 +116,8 @@ fn main() {
                         n_head,
                         kv_heads,
                         cache_len,
+                        // `context <= cache_len`, so the scan never wraps.
+                        false,
                         1.0 / (head_dim as f32).sqrt(),
                         0.0,
                     ),

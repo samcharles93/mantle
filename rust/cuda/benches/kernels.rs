@@ -633,6 +633,8 @@ fn main() {
                 n_head,
                 kv_heads,
                 cache_len,
+                // `pos < cache_len`, so the scan never wraps.
+                false,
                 scale,
                 0.0,
             )
@@ -682,6 +684,7 @@ fn main() {
                 kv_heads,
                 cache_len,
                 bpr,
+                false,
                 scale,
                 0.0,
             )
@@ -702,7 +705,7 @@ fn main() {
         b.add("attention_inner_f16_batch", "hd64_t8", 100, || {
             attention_inner_f16_cache_batch(
                 &cuda, &qd, &ckd, &cvd, &mut od, tokens, start_pos, kv, head_dim, n_head, kv_heads,
-                cache_len, scale, 0.0, 0,
+                cache_len, scale, 0.0, 0, false,
             )
         });
     }
