@@ -2745,6 +2745,68 @@ mod tests {
         }
     }
 
+    /// A row wider than the 8192 columns the kernels used to refuse must still
+    /// take the batched kernels, and the parallel split, which is by weight row
+    /// and never by block, must reproduce the serial result bit for bit at that
+    /// width. `q8` reads its int8 payload in place; `k4` goes through the packed
+    /// 4-bit arm.
+    #[test]
+    fn a_wide_row_is_batched() {
+        let cols = 10240usize;
+        let rows = 16usize;
+        assert!(
+            cols / BLOCK > 256,
+            "the case must be past the old 8192-column cap"
+        );
+        if !cpu::features().avx2 {
+            return;
+        }
+
+        let src: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as f32 / 8e6 - 1.0)
+            .collect();
+        let q8 = mcf::encode_q_tensor(&src, rows, cols, 8).expect("encode q8");
+
+        let size = mcf::quant_payload_size(&[rows as u64, cols as u64], DType::K4).expect("k4 size")
+            as usize;
+        let mut k4 = vec![0u8; size];
+        let layout = quant_layout(rows, cols, DType::K4, size).expect("k4 layout");
+        for c in 0..layout.scale_count {
+            let off = layout.scale_off + c * 2;
+            k4[off..off + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+        }
+        for (i, byte) in k4[layout.data_off..].iter_mut().enumerate() {
+            *byte = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes()[3];
+        }
+
+        let x: Vec<f32> = (0..4 * cols)
+            .map(|i| ((i * 7919) % 2003) as f32 / 1001.0 - 1.0)
+            .collect();
+        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        for (dtype, raw) in [(DType::Q8, &q8), (DType::K4, &k4)] {
+            let w = QuantMat {
+                rows,
+                cols,
+                dtype,
+                raw,
+                cache: None,
+                packed4x8: None,
+            };
+            assert!(
+                can_batch_quant(&w),
+                "{dtype:?}: a {}-block row must be batchable",
+                cols / BLOCK
+            );
+            for n in [2usize, 4] {
+                let mut want = vec![0.0f32; n * rows];
+                let mut got = vec![0.0f32; n * rows];
+                matmat_quant_serial(&mut want, &w, &x[..n * cols], n);
+                matmat_quant(&mut got, &w, &x[..n * cols], n);
+                assert_eq!(bits(&got), bits(&want), "{dtype:?} n={n}");
+            }
+        }
+    }
+
     /// Two matrices over one activation, above `MIN_WORK`, with row counts that
     /// do not divide the chunk size evenly: the grouped dispatch must reproduce
     /// the separate calls bit for bit.

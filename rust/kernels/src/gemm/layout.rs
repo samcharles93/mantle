@@ -11,9 +11,24 @@ use mcf::{DType, bf16_to_f32, fp16_to_f32, gq_payload_layout_for, quant_payload_
 /// Elements per quantization block.
 pub const BLOCK: usize = 32;
 
-/// Upper bound on blocks per row that the fused kernels accept, matching
-/// `quantMaxBlocksPerRow` in the Go code.
-pub const MAX_BLOCKS_PER_ROW: usize = 256;
+/// Upper bound on blocks per row, which is 32768 columns, that the fused
+/// quantized kernels accept.
+///
+/// This is a scratch figure, not an arithmetic one: no kernel holds a
+/// per-block array, so what grows with the block count is the activation
+/// table a batched call materialises. Worst case (the repacked 8-row kernels)
+/// that is 80 bytes per (row, block): `q32` 32, `quad_act` 32, `quad_meta` 8,
+/// `bias` 4 and `scales` 4. At this cap and the default chunk of 256 rows that
+/// is 20 MiB, freed when the projection returns; at the 4096-row ceiling it is
+/// 320 MiB.
+///
+/// 32768 columns covers every dense FFN width in circulation, the widest being
+/// 28672 on the 70B class. Past the cap a projection runs one matvec per row,
+/// so the cap is the difference between a batched GEMM and that.
+///
+/// The same figure bounds the load-time 8-row repack of a packed 4-bit weight,
+/// which costs one extra 0.5 bytes per element while it exists.
+pub const MAX_BLOCKS_PER_ROW: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
