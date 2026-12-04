@@ -26,10 +26,10 @@ __global__ void apply_rope_f32_rows_kernel(
     int half,
     int n_heads)
 {
-    const int head = blockIdx.x;
-    const int row = blockIdx.y;
+    const int head = blockIdx.y;
+    const int row = blockIdx.x;
     float* xh = x + ((size_t)row * n_heads + head) * head_dim;
-    const float fpos = static_cast<float>(start_pos + row);
+    const float fpos = static_cast<float>((int64_t)start_pos + row);
     for (int i = threadIdx.x; i < half; i += blockDim.x) {
         float angle = fpos * inv_freq[i];
         float c, s;
@@ -60,11 +60,16 @@ extern "C" __host__ int mantleCudaApplyRoPERowsF32(
     if (half * 2 > head_dim) {
         return cudaErrorInvalidValue;
     }
+    // gridDim.y caps at 65535, so the prompt rows take gridDim.x and the heads
+    // take gridDim.y, which no head layout reaches.
+    if (n_heads > 65535) {
+        return cudaErrorInvalidValue;
+    }
     if (attn_scale == 0.0f) attn_scale = 1.0f;
     int block = 128;
     if (half < 128) block = 64;
     if (half < 64) block = 32;
-    dim3 grid(n_heads, n_rows);
+    dim3 grid(n_rows, n_heads);
     apply_rope_f32_rows_kernel<<<grid, block, 0, stream>>>(x, inv_freq, start_pos, attn_scale, head_dim, half, n_heads);
     return cudaGetLastError();
 }
@@ -84,7 +89,10 @@ __global__ void store_kv_f16_rows_kernel(
     const bool isV = blockIdx.y == 1;
     uint16_t* cache = isV ? cache_v : cache_k;
     const float* src = (isV ? v : k) + (size_t)row * kv_stride;
-    uint16_t* dst = cache + (size_t)((start_pos + row) % modulo_len) * kv_stride;
+    // start_pos runs to INT_MAX while row is small, so the ring slot is summed
+    // wide: narrowed, the sum wrapped negative and the store landed before the
+    // cache.
+    uint16_t* dst = cache + (((size_t)start_pos + row) % (size_t)modulo_len) * kv_stride;
     for (size_t i = threadIdx.x; i < (size_t)kv_stride; i += blockDim.x) {
         dst[i] = __half_as_ushort(__float2half(src[i]));
     }
@@ -356,6 +364,10 @@ extern "C" __host__ int mantleCudaAttentionPrefillF16(
     if (!q || !cacheK || !cacheV || !out || ((kNew == nullptr) != (vNew == nullptr)) ||
         n <= 0 || startPos < 0 || kvStride <= 0 || cacheLen <= 0 ||
         !mantleCudaAttentionPrefillF16Supported(headDim, nHead, kvHeads)) {
+        return cudaErrorInvalidValue;
+    }
+    // Positions stay in an int inside the kernel, so the last one must not wrap.
+    if (startPos > INT32_MAX - n) {
         return cudaErrorInvalidValue;
     }
     const int group = nHead / kvHeads;

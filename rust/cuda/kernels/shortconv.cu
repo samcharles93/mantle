@@ -135,8 +135,8 @@ __global__ void shortconv_depthwise_batch_kernel(
     int embd,
     int klen
 ) {
-    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; // channel
-    int r = blockIdx.y;                                     // chunk row
+    size_t i = (size_t)blockIdx.y * blockDim.x + threadIdx.x; // channel
+    int r = blockIdx.x;                                     // chunk row
     if (i >= (size_t)embd || r >= N) return;
 
     const float* prow = proj + (size_t)r * 3 * embd;
@@ -149,7 +149,7 @@ __global__ void shortconv_depthwise_batch_kernel(
             const float* pj = proj + (size_t)j * 3 * embd;
             sum += kw[k] * (pj[i] * pj[(size_t)2 * embd + i]);
         } else {
-            sum += kw[k] * state[(size_t)(r + k) * embd + i];
+            sum += kw[k] * state[((size_t)r + k) * embd + i];
         }
     }
     sum += kw[klen - 1] * bx;
@@ -176,7 +176,7 @@ __global__ void shortconv_state_rotate_kernel(
     int i = (int)(idx % embd);
     int row = N - klen + 1 + k;
     newState[idx] = (row >= 0) ? bxAll[(size_t)row * embd + i]
-                               : state[(size_t)(N + k) * embd + i];
+                               : state[((size_t)N + k) * embd + i];
 }
 
 __host__ int mantleCudaShortConvDepthwiseBatch(
@@ -192,8 +192,12 @@ __host__ int mantleCudaShortConvDepthwiseBatch(
 ) {
     if (!proj || !conv_w || !state || !out || N <= 0 || embd <= 0 || klen <= 0) return cudaErrorInvalidValue;
     const int blockSize = 256;
+    const unsigned channelBlocks = (unsigned)(((size_t)embd + blockSize - 1) / blockSize);
+    // gridDim.y caps at 65535, which a channel count reaches only past 16M
+    // channels, while the chunk rows that sit on gridDim.x have no such cap.
+    if (channelBlocks > 65535) return cudaErrorInvalidValue;
     dim3 block(blockSize);
-    dim3 grid((unsigned)(((size_t)embd + blockSize - 1) / blockSize), (unsigned)N);
+    dim3 grid((unsigned)N, channelBlocks);
     shortconv_depthwise_batch_kernel<<<grid, block, 0, stream>>>(
         proj, conv_w, state, out, bxAll, N, embd, klen);
     return cudaGetLastError();
@@ -209,10 +213,13 @@ __host__ int mantleCudaShortConvStateRotate(
     cudaStream_t stream
 ) {
     if (!state || !bxAll || !newState || N <= 0 || embd <= 0 || klen <= 1) return cudaErrorInvalidValue;
-    size_t total = (size_t)(klen - 1) * embd;
+    const size_t total = (size_t)(klen - 1) * embd;
     const int blockSize = 256;
-    unsigned gridSize = (unsigned)((total + blockSize - 1) / blockSize);
-    shortconv_state_rotate_kernel<<<gridSize, blockSize, 0, stream>>>(
+    // (klen - 1) * embd passes 2^32 for a wide model, so the block count stays
+    // 64-bit up to the launch, which caps gridDim.x at 2^31 - 1.
+    const size_t gridSize = (total + blockSize - 1) / blockSize;
+    if (gridSize > 0x7fffffffu) return cudaErrorInvalidValue;
+    shortconv_state_rotate_kernel<<<(unsigned)gridSize, blockSize, 0, stream>>>(
         state, bxAll, newState, N, embd, klen);
     return cudaGetLastError();
 }
