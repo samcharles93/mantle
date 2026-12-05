@@ -640,9 +640,11 @@ pub fn gemm_par_wt(
         .map(|&(cs, ce)| {
             let width = ce - cs;
             let mut buf = vec![0.0f32; rows * width];
-            for i in 0..rows {
-                for (jj, slot) in buf[i * width..(i + 1) * width].iter_mut().enumerate() {
-                    *slot = c.data[i * stride + cs + jj];
+            if beta != 0.0 {
+                for i in 0..rows {
+                    for (jj, slot) in buf[i * width..(i + 1) * width].iter_mut().enumerate() {
+                        *slot = c.data[i * stride + cs + jj];
+                    }
                 }
             }
             let mut local_c = MatMut {
@@ -731,6 +733,27 @@ fn pack_b_tile_wt(
         width <= MAX_TILE_N && k_inner <= MAX_TILE_K,
         "packBTileWT exceeds max tile size"
     );
+    #[cfg(target_arch = "x86_64")]
+    if cpu::features().avx2 && cfg!(target_endian = "little") {
+        match w {
+            WeightRef::F32(m) => {
+                // SAFETY: avx2 detected; bounds checked inside `pack_b_wt_f32`.
+                unsafe { avx2::pack_b_wt_f32(dst, m, k0, k_inner, j0, width) };
+                return;
+            }
+            WeightRef::Raw {
+                stride,
+                dtype: DType::BF16,
+                raw,
+                ..
+            } => {
+                // SAFETY: avx2 + little-endian checked; bounds checked inside `pack_b_wt_bf16`.
+                unsafe { avx2::pack_b_wt_bf16(dst, raw, *stride, k0, k_inner, j0, width) };
+                return;
+            }
+            _ => {}
+        }
+    }
     for jj in 0..width {
         for kk in 0..k_inner {
             dst[kk * width + jj] = w.mat_elem(j0 + jj, k0 + kk);
@@ -807,6 +830,131 @@ mod avx2 {
     unsafe fn store(p: *mut f32, v: __m256) {
         // SAFETY: the caller guarantees eight writable f32 at `p`.
         unsafe { _mm256_storeu_ps(p, v) };
+    }
+
+    /// Transposes eight 8-element f32 vectors (`r[0..8]`) into eight
+    /// consecutive rows separated by `stride` elements at `dst`.
+    #[inline(always)]
+    unsafe fn transpose8x8_store(dst: *mut f32, stride: usize, r: [__m256; 8]) {
+        // SAFETY: caller guarantees `8` rows of `8` floats at `dst` with row step `stride`.
+        unsafe {
+            let t0 = _mm256_unpacklo_ps(r[0], r[1]);
+            let t1 = _mm256_unpackhi_ps(r[0], r[1]);
+            let t2 = _mm256_unpacklo_ps(r[2], r[3]);
+            let t3 = _mm256_unpackhi_ps(r[2], r[3]);
+            let t4 = _mm256_unpacklo_ps(r[4], r[5]);
+            let t5 = _mm256_unpackhi_ps(r[4], r[5]);
+            let t6 = _mm256_unpacklo_ps(r[6], r[7]);
+            let t7 = _mm256_unpackhi_ps(r[6], r[7]);
+
+            let u0 = _mm256_shuffle_ps::<0x44>(t0, t2);
+            let u1 = _mm256_shuffle_ps::<0xEE>(t0, t2);
+            let u2 = _mm256_shuffle_ps::<0x44>(t1, t3);
+            let u3 = _mm256_shuffle_ps::<0xEE>(t1, t3);
+            let u4 = _mm256_shuffle_ps::<0x44>(t4, t6);
+            let u5 = _mm256_shuffle_ps::<0xEE>(t4, t6);
+            let u6 = _mm256_shuffle_ps::<0x44>(t5, t7);
+            let u7 = _mm256_shuffle_ps::<0xEE>(t5, t7);
+
+            let out = [
+                _mm256_permute2f128_ps::<0x20>(u0, u4),
+                _mm256_permute2f128_ps::<0x20>(u1, u5),
+                _mm256_permute2f128_ps::<0x20>(u2, u6),
+                _mm256_permute2f128_ps::<0x20>(u3, u7),
+                _mm256_permute2f128_ps::<0x31>(u0, u4),
+                _mm256_permute2f128_ps::<0x31>(u1, u5),
+                _mm256_permute2f128_ps::<0x31>(u2, u6),
+                _mm256_permute2f128_ps::<0x31>(u3, u7),
+            ];
+            for (kk, &v) in out.iter().enumerate() {
+                store(dst.add(kk * stride), v);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn pack_b_wt_f32(
+        dst: &mut [f32],
+        w: &super::MatRef<'_>,
+        k0: usize,
+        k_inner: usize,
+        j0: usize,
+        width: usize,
+    ) {
+        let need_w = (j0 + width - 1) * w.stride + k0 + k_inner;
+        assert!(w.data.len() >= need_w && dst.len() >= k_inner * width);
+        let j8 = width & !7;
+        let k8 = k_inner & !7;
+        // SAFETY: `need_w` and `dst` lengths checked above.
+        unsafe {
+            let wp = w.data.as_ptr();
+            let dp = dst.as_mut_ptr();
+            for jj in (0..j8).step_by(8) {
+                for kk in (0..k8).step_by(8) {
+                    let mut rows = [_mm256_setzero_ps(); 8];
+                    for (r, slot) in rows.iter_mut().enumerate() {
+                        *slot = load(wp.add((j0 + jj + r) * w.stride + k0 + kk));
+                    }
+                    transpose8x8_store(dp.add(kk * width + jj), width, rows);
+                }
+                for kk in k8..k_inner {
+                    for r in 0..8 {
+                        *dp.add(kk * width + jj + r) = *wp.add((j0 + jj + r) * w.stride + k0 + kk);
+                    }
+                }
+            }
+            for jj in j8..width {
+                for kk in 0..k_inner {
+                    *dp.add(kk * width + jj) = *wp.add((j0 + jj) * w.stride + k0 + kk);
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn pack_b_wt_bf16(
+        dst: &mut [f32],
+        raw: &[u8],
+        stride: usize,
+        k0: usize,
+        k_inner: usize,
+        j0: usize,
+        width: usize,
+    ) {
+        let need_bytes = ((j0 + width - 1) * stride + k0 + k_inner) * 2;
+        assert!(raw.len() >= need_bytes && dst.len() >= k_inner * width);
+        let j8 = width & !7;
+        let k8 = k_inner & !7;
+        // SAFETY: `need_bytes` and `dst` lengths checked above; host is little-endian.
+        unsafe {
+            let rp = raw.as_ptr();
+            let dp = dst.as_mut_ptr();
+            for jj in (0..j8).step_by(8) {
+                for kk in (0..k8).step_by(8) {
+                    let mut rows = [_mm256_setzero_ps(); 8];
+                    for (r, slot) in rows.iter_mut().enumerate() {
+                        let p = rp.add(((j0 + jj + r) * stride + k0 + kk) * 2) as *const __m128i;
+                        let u = _mm256_cvtepu16_epi32(_mm_loadu_si128(p));
+                        *slot = _mm256_castsi256_ps(_mm256_slli_epi32(u, 16));
+                    }
+                    transpose8x8_store(dp.add(kk * width + jj), width, rows);
+                }
+                for kk in k8..k_inner {
+                    for r in 0..8 {
+                        let off = ((j0 + jj + r) * stride + k0 + kk) * 2;
+                        let bits = u32::from(u16::from_le_bytes([*rp.add(off), *rp.add(off + 1)]));
+                        *dp.add(kk * width + jj + r) = f32::from_bits(bits << 16);
+                    }
+                }
+            }
+            for jj in j8..width {
+                for kk in 0..k_inner {
+                    let off = ((j0 + jj) * stride + k0 + kk) * 2;
+                    let bits = u32::from(u16::from_le_bytes([*rp.add(off), *rp.add(off + 1)]));
+                    *dp.add(kk * width + jj) = f32::from_bits(bits << 16);
+                }
+            }
+        }
     }
 
     /// Register-blocked `MR x (8*NV)` update: `MR` C rows by `NV` eight-lane
