@@ -149,9 +149,9 @@ inspect file: build
     {{ bin }} inspect -m "{{ file }}"
 
 # Run an evaluation suite and write RESULTS.md (build-cuda first so `bin` stays CPU-only)
-eval suite="scripts/eval-suites/lfm3-1.7b.json" out="spike/issue-14-rust" *args: build-cuda build
+eval suite="scripts/eval-suites/lfm3-1.7b.json" out="out/eval-run" *args: build-cuda build
     python3 scripts/eval_report.py run --suite "{{ suite }}" --out "{{ out }}" {{ args }}
 
 # Re-render RESULTS.md from an existing eval run directory
-eval-render run_dir="spike/issue-14-rust" *args:
+eval-render run_dir="out/eval-run" *args:
     python3 scripts/eval_report.py render "{{ run_dir }}" {{ args }}
