@@ -1,9 +1,4 @@
-//! Typed render errors.
-//!
-//! Go returns `fmt.Errorf` values whose text names the renderer and the failed
-//! step. Each Go message has a variant here, so callers can match on the
-//! failure instead of parsing a string. [`std::fmt::Display`] reproduces the Go
-//! text, including `%q` quoting for the value-carrying variants.
+//! Typed render errors, so callers can match on the failure.
 
 use std::fmt;
 

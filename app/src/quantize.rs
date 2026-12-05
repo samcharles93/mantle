@@ -1,15 +1,9 @@
-//! `mantle quantize`: re-encode an existing MCF container with quantized
-//! tensor payloads.
+//! `mantle quantize`: rewrite an MCF container with quantized tensors.
 //!
-//! This is a port of `cmd/mantle/quantize.go` and `quantize_recipe.go` from the
-//! Go reference. Section copying, tensor selection, the mixed recipe, the
-//! per-tensor scaling rules and the QuantInfo records follow the Go command
-//! exactly, so a run over the same input with the same flags produces a
-//! byte-identical container.
+//! The same input and flags always produce a byte-identical container.
 //!
-//! The `--codebooks` path is supported: it feeds `uq*` super-block codebooks
-//! into the uq encoder. Tensors without an entry fall back to the encoder's
-//! deterministic k-means.
+//! `--codebooks` supplies `uq*` super-block codebooks; tensors without one use
+//! the encoder's deterministic k-means.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -25,27 +19,25 @@ use mcf::{
     gq_dtype, gq_name, uq_dtype_for_bits, validate_tensor_range, validate_tensor_store,
 };
 
-/// On-disk version of the rebuilt TensorData section, matching Go's
-/// `quantTensorDataVersion`.
+/// On-disk version of the rebuilt TensorData section.
 const QUANT_TENSOR_DATA_VERSION: u32 = 1;
 
-/// One extra debug line every this many tensors, matching Go's `Progress`.
+/// Log a debug line every this many tensors.
 const PROGRESS: usize = 50;
 
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
 
-/// Errors produced by `mantle quantize`.
+/// Errors from `mantle quantize`.
 ///
-/// Variants mirror the Go command's error wrapping: [`Self::Tensor`] adds the
-/// `quantize: tensor <name>:` context, [`Self::Invalid`] carries a complete
-/// message, and the MCF/IO/JSON variants keep their source error intact.
+/// [`Self::Tensor`] adds `quantize: tensor <name>:` context; [`Self::Invalid`]
+/// is a complete message.
 #[derive(Debug)]
 pub enum QuantizeError {
     /// A complete, already-formatted message.
     Invalid(String),
-    /// A tensor-scoped failure; `message` is the inner Go error text.
+    /// A failure in one tensor; `message` is the inner error text.
     Tensor { name: String, message: String },
     /// An MCF reader or writer failure.
     Mcf(mcf::McfError),
@@ -53,7 +45,7 @@ pub enum QuantizeError {
     TensorMcf { name: String, source: mcf::McfError },
     /// An I/O failure.
     Io(std::io::Error),
-    /// A JSON parse failure, with the Go-style context prefix.
+    /// A JSON parse failure, with a context prefix.
     Json {
         what: String,
         source: serde_json::Error,
@@ -79,8 +71,8 @@ impl QuantizeError {
         }
     }
 
-    /// Prefixes the human-readable message, mirroring Go's `fmt.Errorf("%s: %w")`.
-    /// Tensor-scoped errors already carry their context and are left alone.
+    /// Prefixes the message. Tensor errors already have their context and are
+    /// left alone.
     fn prefixed(self, prefix: &str) -> Self {
         match self {
             Self::Invalid(message) => Self::Invalid(format!("{prefix}{message}")),
@@ -137,14 +129,16 @@ impl From<std::io::Error> for QuantizeError {
 // CLI
 // ---------------------------------------------------------------------------
 
-/// Arguments for `mantle quantize`, mirroring the Go flag set.
+/// Arguments for `mantle quantize`.
 #[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("input-arg").args(["input_pos", "input"]).required(true)))]
+#[command(group(clap::ArgGroup::new("output-arg").args(["output_pos", "output"])))]
 pub struct QuantizeArgs {
     /// Input .mcf path
     #[arg(index = 1, value_name = "INPUT")]
     pub input_pos: Option<PathBuf>,
 
-    /// Input .mcf path (same argument as the positional)
+    /// Input .mcf path
     #[arg(long = "input", alias = "in")]
     pub input: Option<PathBuf>,
 
@@ -152,32 +146,33 @@ pub struct QuantizeArgs {
     #[arg(index = 2, value_name = "OUTPUT")]
     pub output_pos: Option<PathBuf>,
 
-    /// Output .mcf path (same argument as the positional)
+    /// Output .mcf path
     #[arg(long = "output", alias = "out")]
     pub output: Option<PathBuf>,
 
-    /// Quantization method: keep|k6|k4|k3|k2|q8|uqN|gqN (gqN-32|gqN-64|gqN-128;
-    /// gqN means gqN-128). `keep` copies a tensor through in its source dtype
+    /// Quantization method: keep, k6, k4, k3, k2, q8, uqN, gqN or
+    /// gqN-{32,64,128} (gqN is gqN-128)
     #[arg(long, default_value = "k4")]
     pub method: String,
 
-    /// Optional override for MinClip (applies to all tensors)
+    /// Override the minimum clip value for all tensors
     #[arg(long = "min-clip", allow_hyphen_values = true)]
     pub min_clip: Option<f64>,
 
-    /// Optional override for MaxClip (applies to all tensors)
+    /// Override the maximum clip value for all tensors
     #[arg(long = "max-clip", allow_hyphen_values = true)]
     pub max_clip: Option<f64>,
 
-    /// Per-tensor method choice: uniform or mixed
+    /// `uniform`, or `mixed` to raise sensitive tensors to higher precision
+    /// (like llama.cpp's `_M`)
     #[arg(long, default_value = "uniform")]
     pub recipe: String,
 
-    /// Path to a per-tensor quantization assignment JSON (RCO/SLQ search output)
+    /// Per-tensor methods from `mantle allocate`
     #[arg(long)]
     pub assignments: Option<PathBuf>,
 
-    /// Exact total budget in bytes for quantized tensor payloads
+    /// Size budget in bytes for the quantized tensors
     #[arg(long = "budget-bytes")]
     pub budget_bytes: Option<u64>,
 
@@ -186,25 +181,10 @@ pub struct QuantizeArgs {
     pub codebooks: Option<PathBuf>,
 }
 
-/// Entry point used by the binary.
+/// Runs `mantle quantize`.
 pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
-    let input = crate::either(
-        "quantize",
-        args.input_pos.take(),
-        args.input.take(),
-        "input",
-    )
-    .map_err(QuantizeError::invalid)?
-    .ok_or_else(|| {
-        QuantizeError::invalid("quantize: missing the input path (positionally, or with --input)")
-    })?;
-    let output = crate::either(
-        "quantize",
-        args.output_pos.take(),
-        args.output.take(),
-        "output",
-    )
-    .map_err(QuantizeError::invalid)?;
+    let input = crate::required(args.input_pos.take(), args.input.take());
+    let output = crate::either(args.output_pos.take(), args.output.take());
     let (out_path, defaulted) = resolve_quant_out(&input, output.as_deref())
         .map_err(|err| err.prefixed("quantize: resolve output: "))?;
     if defaulted {
@@ -268,8 +248,7 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct QuantMethod {
     pub(crate) name: String,
-    /// Keep the tensor in its source dtype and copy its payload unchanged.
-    /// `dtype` is meaningless for a keep method.
+    /// Copy the tensor unchanged. `dtype` is unused.
     pub(crate) keep: bool,
     pub(crate) dtype: DType,
     pub(crate) bits: u32,
@@ -278,16 +257,15 @@ pub(crate) struct QuantMethod {
     pub(crate) family: char,
 }
 
-/// Parses a `--method` value. Error text is the inner Go message, without the
-/// `quantize:` prefix the caller adds.
+/// Parses a `--method` value. The caller adds the `quantize:` prefix to
+/// errors.
 pub(crate) fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeError> {
     let block_size = QUANT_BLOCK_SIZE as u32;
     let super_size = QUANT_SUPER_SIZE as u32;
     let lower_trimmed = value.to_lowercase();
     let trimmed = lower_trimmed.trim();
     if trimmed == "keep" {
-        // No dtype of its own: a kept tensor keeps whatever the source stored,
-        // so this placeholder must never reach an encoder.
+        // Placeholder dtype; a kept tensor never reaches an encoder.
         return Ok(QuantMethod {
             name: "keep".to_string(),
             keep: true,
@@ -337,7 +315,7 @@ pub(crate) fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeErr
 
     let lower = value.to_lowercase();
     if lower.starts_with("uq") {
-        // Go slices the original string here, not the trimmed or lowercased one.
+        // Slice the original string, not the trimmed or lowercased one.
         let bits: i32 = value
             .get(2..)
             .and_then(|rest| rest.parse::<i32>().ok())
@@ -730,7 +708,7 @@ fn os_from_bytes(bytes: Vec<u8>) -> OsString {
     OsString::from(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// `filepath.Base`.
+/// The last component of a path.
 fn go_base(path: &[u8]) -> Vec<u8> {
     if path.is_empty() {
         return b".".to_vec();
@@ -749,7 +727,7 @@ fn go_base(path: &[u8]) -> Vec<u8> {
     path[start..end].to_vec()
 }
 
-/// `filepath.Ext` over an already-extracted base name.
+/// The extension of a base name.
 fn go_ext(base: &[u8]) -> Vec<u8> {
     match base.iter().rposition(|byte| *byte == b'.') {
         Some(index) => base[index..].to_vec(),
@@ -757,7 +735,7 @@ fn go_ext(base: &[u8]) -> Vec<u8> {
     }
 }
 
-/// `filepath.Dir`.
+/// The directory part of a path.
 fn go_dir(path: &[u8]) -> Vec<u8> {
     if path.is_empty() {
         return b".".to_vec();
@@ -769,7 +747,7 @@ fn go_dir(path: &[u8]) -> Vec<u8> {
     go_clean(&path[..index])
 }
 
-/// `filepath.Join` for the two-element use the command needs.
+/// Joins two path parts.
 fn go_join(elements: &[&[u8]]) -> Vec<u8> {
     let Some(start) = elements.iter().position(|element| !element.is_empty()) else {
         return Vec::new();
@@ -784,8 +762,7 @@ fn go_join(elements: &[&[u8]]) -> Vec<u8> {
     go_clean(&joined)
 }
 
-/// `filepath.Clean` for slash-separated paths, translated from Go's lazybuf
-/// implementation.
+/// Lexically cleans a slash-separated path.
 fn go_clean(path: &[u8]) -> Vec<u8> {
     if path.is_empty() {
         return b".".to_vec();
@@ -848,7 +825,7 @@ fn go_clean(path: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Resolves the output path exactly as Go's `resolveQuantOut`.
+/// Resolves the output path.
 fn resolve_quant_out(
     input: &Path,
     output: Option<&Path>,
@@ -876,7 +853,7 @@ fn resolve_quant_out(
     Ok((PathBuf::from(os_from_bytes(joined)), true))
 }
 
-/// `filepath.Abs` followed by string comparison, with the Go fallback.
+/// The absolute, cleaned path as bytes, for comparing paths.
 fn absolute_bytes(path: &Path) -> Option<Vec<u8>> {
     let bytes = os_bytes(path.as_os_str());
     if bytes.first() == Some(&b'/') {
@@ -1222,8 +1199,8 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
 
     let output = std::fs::File::create(&opts.output)?;
     let mut writer = Writer::new(output)?;
-    // A per-tensor plan can pick a 64-byte-aligned dtype while the global method
-    // does not, so the flag follows everything the plan can apply.
+    // A per-tensor plan can pick a 64-byte-aligned dtype that the global
+    // method does not, so check every method the plan can use.
     let plan_quantizes = opts.method.dtype.requires_aligned64()
         || recipe_plan
             .values()
@@ -1284,8 +1261,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
             if let Some(upgraded) = recipe_plan.get(name) {
                 method = upgraded.clone();
             }
-            // `keep` copies the payload through untouched, which is what a
-            // leave-one-out experiment needs: quantise one tensor, keep the rest.
+            // `keep` copies the payload unchanged, for leave-one-out tests.
             let should_quantize = is_quantizable_shape(&info.shape)
                 && is_quantizable_dtype(info.dtype)
                 && !method.keep;
@@ -1407,9 +1383,8 @@ mod tests {
         assert_eq!(method.family, 'u');
     }
 
-    /// `keep` copies a tensor through untouched, which is what a leave-one-out
-    /// experiment needs: one tensor quantised, every other tensor identical to
-    /// the source.
+    /// `keep` copies a tensor unchanged, so one tensor can be quantised and the
+    /// rest left identical.
     #[test]
     fn keep_is_a_method_of_its_own() {
         let method = parse_quant_method("KEEP").expect("keep");
@@ -1425,8 +1400,8 @@ mod tests {
         assert!(!parse_quant_method("k4").expect("k4").keep);
     }
 
-    /// An assignment file that names `keep` for a tensor must leave it alone
-    /// while still quantising the tensors that name a real method.
+    /// An assignment of `keep` leaves that tensor alone while the others are
+    /// quantised.
     #[test]
     fn assignments_can_keep_one_tensor() {
         let dir = std::env::temp_dir().join(format!("mantle-quantize-keep-{}", std::process::id()));

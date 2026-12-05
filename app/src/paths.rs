@@ -1,9 +1,7 @@
-//! Model path resolution and discovery, ported from Go's `internal/cli/paths`
-//! and the `internal/cli/ux` size formatter.
+//! Model path resolution and discovery.
 //!
-//! The interactive model chooser is not ported: with several models in the
-//! directory and no `--model`, both binaries stop with the same message, which
-//! is Go's behaviour whenever stdin is not a terminal.
+//! With several models in the directory and no `--model`, resolution fails
+//! instead of prompting.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -24,8 +22,7 @@ pub fn models_dir(flag: Option<&str>) -> Option<PathBuf> {
         })
 }
 
-/// Go's `filepath.Clean` for the paths this CLI sees (no `..` collapsing
-/// beyond the lexical components, which is what `Clean` does too).
+/// Removes `.` components from a path; an empty result becomes `.`.
 fn clean(path: &str) -> PathBuf {
     let mut out = PathBuf::new();
     for component in Path::new(path).components() {
@@ -41,7 +38,7 @@ fn clean(path: &str) -> PathBuf {
     }
 }
 
-/// Go's `clipaths.ResolveRunModelPath` without the TTY chooser.
+/// Resolves the model path from `--model` and the models directory.
 pub fn resolve_model_path(
     model_flag: Option<&str>,
     models_path: Option<&str>,
@@ -89,7 +86,7 @@ pub fn resolve_model_path(
     }
 }
 
-/// Sorted `.mcf` files directly in `dir`, as Go's `DiscoverMCFModels`.
+/// Sorted `.mcf` files directly in `dir`.
 pub fn discover_mcf_models(dir: &Path) -> Result<Vec<PathBuf>, String> {
     if dir.as_os_str().is_empty() {
         return Err("models directory is empty".into());
@@ -113,13 +110,12 @@ pub fn discover_mcf_models(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(models)
 }
 
-/// A model size, in the same binary units every other command prints.
+/// A model size in binary units.
 pub fn format_model_size(bytes: u64) -> String {
     crate::human::bytes(bytes)
 }
 
-/// A left-aligned table with two spaces between columns and a dashed rule,
-/// as Go's `cliux.Table`.
+/// A left-aligned table with two spaces between columns and a dashed rule.
 pub struct Table {
     header: Vec<String>,
     rows: Vec<Vec<String>>,
@@ -202,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn table_matches_go_layout() {
+    fn table_layout() {
         let mut table = Table::new(&["NAME", "SIZE"]);
         table.add_row(vec!["a.mcf".into(), "1.5GiB".into()]);
         table.add_row(vec!["longer-name.mcf".into(), "2 B".into()]);

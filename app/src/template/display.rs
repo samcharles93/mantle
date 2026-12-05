@@ -1,13 +1,5 @@
-//! How a model frames a message, read from its own template.
-//!
-//! A family that wraps content in its own tokens (`<|message_model|>`,
-//! `<|content_thinking|>`, `<|end_message|>`) needs two things a plain `<think>`
-//! splitter cannot give: which token opens its reasoning block, and which tokens
-//! are structure rather than text. Both are written in the template, next to the
-//! field they wrap, so they are read from there rather than listed per model.
-//!
-//! Nothing here decides behaviour: it decides what is displayed. Execution never
-//! consults it.
+//! Reads a model's framing tokens (`<|message_model|>`, `<|end_message|>`) and
+//! reasoning tags from its chat template. Display only.
 
 /// How one template frames its messages.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -22,22 +14,17 @@ pub struct DisplayTags {
 
 /// Reads the framing tokens and the reasoning block from a template source.
 ///
-/// A framing token is any quoted `<...>` literal of plausible token length: these
-/// formats spell every control token that way, and prose never puts a quoted
-/// angle-bracket run in a template.
+/// A framing token is any short quoted `<...>` literal.
 pub fn display_tags(template: &str) -> DisplayTags {
     let literals = quoted_angle_tokens(template);
     if literals.is_empty() {
         return DisplayTags::default();
     }
-    // The block is the pair of literals that wrap the reasoning field on the
-    // same line. Anchoring on the field's first mention is not enough: a template
-    // tests `is defined` on it before it wraps it, and the literal before that
-    // guard belongs to an earlier message.
+    // The reasoning tags are the literals around the reasoning field on the
+    // line that wraps it, not its first mention (an `is defined` check).
     let (thinking_open, thinking_close) = reasoning_block(template, &literals);
-    // Only the markers that wrap a message: a template also mentions tokens for
-    // features it may never use (tools, images), and stripping those from an
-    // answer would eat text that legitimately talks about them.
+    // Only message-wrapping markers. Stripping tool or image tokens would cut
+    // answers that mention them.
     let wrapping = wrapping_lines(template);
     let mut framing: Vec<String> = Vec::new();
     for (position, token, _) in literals {
@@ -80,7 +67,7 @@ fn wrapping_lines(template: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
-/// The literals that wrap a message's reasoning, when the template wraps it.
+/// Returns the literals around the reasoning field, if any.
 fn reasoning_block(
     template: &str,
     literals: &[(usize, String, ())],

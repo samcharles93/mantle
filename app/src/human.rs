@@ -1,9 +1,7 @@
-//! One place that formats numbers for a human.
+//! Number formatting for humans.
 //!
-//! Byte counts, durations, rates and large counts all come from `human-repr` with
-//! the `iec` feature, so a size reads `906.4MiB` whether it appears in `inspect`,
-//! `list-models`, a pack progress line or a memory report, and a duration reads
-//! `1.5s` or `5:57.2` in every command.
+//! Sizes, durations and rates come from `human-repr` with the `iec` feature,
+//! so every command prints them the same way (`906.4MiB`, `1.5s`, `5:57.2`).
 
 use std::time::Duration;
 
@@ -16,9 +14,7 @@ pub fn bytes(count: u64) -> String {
 
 /// A token count: exact below ten thousand, abbreviated above it.
 ///
-/// `human_count_bare` is not used here because the crate is built with `iec` for
-/// byte units, which makes it render `1664` as `1.6Ki` — a binary prefix on a
-/// count of tokens reads as a mistake.
+/// Not `human_count_bare`: with `iec` it prints `1664` as `1.6Ki`.
 pub fn count(count: usize) -> String {
     match count {
         n if n < 10_000 => n.to_string(),
@@ -33,10 +29,8 @@ pub fn duration(seconds: f64) -> String {
         .to_string()
 }
 
-/// A rate in the canonical form used by every command: `61.7 tok/s`.
-///
-/// `human-repr` renders zero as `0tok/d`, which is not a rate anything here
-/// produces, so zero is spelled out.
+/// A rate: `61.7 tok/s`. Zero is spelled out; `human-repr` would print
+/// `0tok/d`.
 pub fn rate(per_second: f64) -> String {
     match per_second > 0.0 {
         true => format!("{} tok/s", trim(per_second)),
@@ -52,7 +46,7 @@ pub fn rate_bare(per_second: f64) -> String {
     }
 }
 
-/// `61.7` from `61.70`; two significant decimals until the value is large.
+/// Two decimals below 10, one below 1000, none above.
 fn trim(value: f64) -> String {
     match value {
         v if v < 10.0 => format!("{v:.2}"),

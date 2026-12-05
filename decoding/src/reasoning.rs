@@ -85,7 +85,7 @@ impl Splitter {
         Self::default()
     }
 
-    /// A splitter for a family whose block is spelled in its own vocabulary.
+    /// A splitter for a family whose block uses its own vocabulary.
     pub fn with_tags(tags: ThinkTags) -> Self {
         Self {
             tags,
@@ -120,7 +120,7 @@ impl Splitter {
     }
 
     /// Emit text held back in case it was the start of a tag split across
-    /// chunks. Must be called at end of stream.
+    /// chunks. Call this at the end of the stream.
     pub fn flush(&mut self) -> Vec<Delta> {
         self.process(true)
     }
@@ -169,13 +169,11 @@ impl Splitter {
 
             let open = find_tag(&self.raw[i..], &self.tags.open);
             let close = find_tag(&self.raw[i..], &self.tags.close);
-            // In content mode a close tag with no open tag is framing rather
-            // than text: either the prompt opened the block, or the model closes
-            // a block it never opened. Whichever comes first wins, so a stray
-            // close tag is consumed rather than printed, but a real open tag
-            // still starts a block. Text before a stray close is already emitted
-            // as content and cannot be reclassified here; a caller that knows the
-            // prompt uses [`Splitter::starting_inside_thinking`] instead.
+            // In content mode, the splitter silently drops stray closing tags instead of printing them.
+            // Either the prompt opened the block, or the model hallucinated the tag. 
+            // Real opening tags still start a block as usual. 
+            // Because the splitter already emits any text before a stray close as content, 
+            // use `Splitter::starting_inside_thinking` if the prompt started inside a thinking block.
             let stray_close = match (open, close) {
                 (Some((open_start, _)), Some((close_start, _))) if close_start < open_start => {
                     close
@@ -197,8 +195,8 @@ impl Splitter {
                     let mut emit_end = self.raw.len();
                     if !flush {
                         // Hold back a tag still arriving across a chunk boundary,
-                        // either kind: a partial `</think>` must not be printed as
-                        // text any more than a partial `<think>` may be.
+                        // either kind: a partial `</think>` must not print as
+                        // text any more than a partial `<think>`.
                         let held =
                             partial_suffix_len(&self.raw[i..], self.tags.open.as_bytes()).max(
                                 partial_suffix_len(&self.raw[i..], self.tags.close.as_bytes()),

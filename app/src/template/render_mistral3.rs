@@ -1,4 +1,4 @@
-//! Mistral 3 renderer (`render_mistral3.go`).
+//! Mistral 3 renderer.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -123,8 +123,8 @@ fn write_mistral_user(b: &mut String, content: Option<&Value>) -> Result<(), Mis
             b.push_str("[INST]");
             let mut blocks: Vec<&Value> = items.iter().collect();
             if blocks.len() == 2 {
-                // Go sorts the two blocks by `type` in place before writing
-                // them; an image block therefore precedes a text block.
+                // Sort the two blocks by `type`, so an image block comes
+                // before a text block.
                 blocks.sort_by(|a, b| block_type(a).cmp(block_type(b)));
             }
             for item in blocks {
@@ -209,11 +209,8 @@ fn write_mistral_assistant(
     Ok(())
 }
 
-/// Current date in UTC as `YYYY-MM-DD`.
-///
-/// Go uses the process's local time here. Reading the local timezone without a
-/// dependency is not portable, so the fallback is UTC; callers that need Go's
-/// exact value pass [`RenderOptions::today`].
+/// Current date in UTC as `YYYY-MM-DD`. Pass [`RenderOptions::today`] for a
+/// different date.
 fn current_utc_date() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)

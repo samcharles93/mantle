@@ -1,9 +1,7 @@
-//! `mantle show` and `mantle list-models` (aliases `ls`, `models`), ported
-//! from Go's `cmd/mantle/show.go` and `cmd/mantle/list_models.go`.
+//! `mantle show` and `mantle list-models`.
 //!
-//! `show` prints one model's high-level metadata; `list-models` walks a
-//! directory and prints one row per container. Both read only the container's
-//! resource sections, never the weights.
+//! `show` prints one model's metadata; `list-models` prints one row per model
+//! in a directory. Neither reads the weights.
 
 use clap::Args;
 use mcf::{File, QuantInfo, SectionType};
@@ -13,28 +11,30 @@ use crate::paths::{Table, discover_mcf_models, format_model_size, models_dir, re
 
 /// Arguments for `mantle show`.
 #[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("model-arg").args(["model_pos", "model"])))]
 pub struct ShowArgs {
     /// Path to .mcf file
     #[arg(index = 1, value_name = "MODEL")]
     pub model_pos: Option<String>,
 
-    /// Path to .mcf file (same argument as the positional)
+    /// Path to .mcf file
     #[arg(short = 'm', long = "model")]
     pub model: Option<String>,
 
-    /// Path to directory containing .mcf models
+    /// Directory containing .mcf models
     #[arg(long = "models-path", alias = "path")]
     pub models_path: Option<String>,
 }
 
 /// Arguments for `mantle list-models`.
 #[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("models-path-arg").args(["models_path_pos", "models_path"])))]
 pub struct ListModelsArgs {
-    /// Path to directory containing .mcf models
+    /// Directory containing .mcf models
     #[arg(index = 1, value_name = "DIR")]
     pub models_path_pos: Option<String>,
 
-    /// Path to directory containing .mcf models (same argument as the positional)
+    /// Directory containing .mcf models
     #[arg(long = "models-path", alias = "path")]
     pub models_path: Option<String>,
 }
@@ -63,8 +63,7 @@ fn quant_method(file: &File) -> Option<String> {
 
 /// `mantle show`.
 pub fn run_show(mut args: ShowArgs) -> Result<(), Box<dyn std::error::Error>> {
-    args.model =
-        crate::either("show", args.model_pos.take(), args.model.take(), "model").map_err(Exit)?;
+    args.model = crate::either(args.model_pos.take(), args.model.take());
     let path = resolve_model_path(args.model.as_deref(), args.models_path.as_deref())
         .map_err(|e| Exit(format!("error: resolve model: {e}")))?;
     let stat = std::fs::metadata(&path)
@@ -107,13 +106,7 @@ pub fn run_show(mut args: ShowArgs) -> Result<(), Box<dyn std::error::Error>> {
 
 /// `mantle list-models`.
 pub fn run_list_models(mut args: ListModelsArgs) -> Result<(), Box<dyn std::error::Error>> {
-    args.models_path = crate::either(
-        "list-models",
-        args.models_path_pos.take(),
-        args.models_path.take(),
-        "models-path",
-    )
-    .map_err(Exit)?;
+    args.models_path = crate::either(args.models_path_pos.take(), args.models_path.take());
     let Some(dir) = models_dir(args.models_path.as_deref()) else {
         return Err(Exit(
             "error: --models-path is required unless MANTLE_MODELS_DIR is set".into(),
@@ -148,8 +141,7 @@ pub fn run_list_models(mut args: ListModelsArgs) -> Result<(), Box<dyn std::erro
         };
         table.add_row(vec![name, size, arch, quant]);
     }
-    // Go prints the table (already newline-terminated) with Println, which
-    // leaves one blank line before the count.
+    // The table ends in a newline, so this leaves a blank line before the count.
     println!("{}", table.render());
     println!("{} model(s) found", models.len());
     Ok(())
@@ -166,7 +158,7 @@ pub fn run_version() {
     }
 }
 
-/// Shared by tests: a model's architecture string as `list-models` prints it.
+/// A model's architecture string as `list-models` prints it.
 #[cfg(test)]
 fn arch_of(path: &std::path::Path) -> String {
     File::map(path)

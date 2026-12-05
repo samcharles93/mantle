@@ -1,16 +1,13 @@
-//! `mantle trace`, ported from Go's `cmd/mantle/trace.go`: one traced prompt
-//! prefill written as Go's trace JSON, plus a per-tensor summary beside it.
+//! `mantle trace`: trace one prompt's prefill to JSON, with a per-tensor
+//! summary file beside it.
 //!
-//! The JSON is written by hand rather than derived from `serde`, because the
-//! gate is byte equality with Go's `encoding/json` and three of Go's choices
-//! differ from serde's: field order is the Go struct's, `<`, `>` and `&` are
-//! escaped as `\u003c`, `\u003e` and `\u0026`, and a float keeps Go's
-//! shortest-round-trip spelling (`strconv.AppendFloat` with `-1` precision,
-//! `f` unless the magnitude is below 1e-6 or at least 1e21).
+//! The JSON is written by hand because its exact bytes are fixed: fields in a
+//! set order, `<`, `>` and `&` escaped as `<`, `>` and `&`, and
+//! floats in shortest round-trip form (`f` notation unless the magnitude is
+//! below 1e-6 or at least 1e21).
 //!
-//! The per-layer input vectors of a Gemma 4 trace are the one part of Go's
-//! output this port cannot produce: the forward pass does not capture them, so
-//! they are omitted and the reason is printed instead of an empty array.
+//! Gemma 4 per-layer input vectors are not captured, so the trace omits them
+//! and prints why.
 
 use std::fmt::{Display, LowerExp};
 use std::path::{Path, PathBuf};
@@ -26,18 +23,20 @@ use crate::config;
 use crate::inspect::{Exit, go_io_message, go_quote};
 use crate::{BackendRequest, Engine, paths, prepare_model, render_prompt};
 
-/// Arguments for `mantle trace`, mirroring the Go flag set.
+/// Arguments for `mantle trace`.
 #[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("model-arg").args(["model_pos", "model"]).required(true)))]
+#[command(group(clap::ArgGroup::new("prompt-arg").args(["prompt_pos", "prompt"]).required(true)))]
 pub struct TraceArgs {
     /// Path to the .mcf model
     #[arg(index = 1, value_name = "MODEL")]
     model_pos: Option<PathBuf>,
 
-    /// Path to the .mcf model (same argument as the positional)
+    /// Path to the .mcf model
     #[arg(short = 'm', long = "model")]
     model: Option<PathBuf>,
 
-    /// Path to directory containing .mcf models
+    /// Directory containing .mcf models
     #[arg(long = "models-path", alias = "path", env = "MANTLE_MODELS_DIR")]
     models_path: Option<String>,
 
@@ -51,11 +50,11 @@ pub struct TraceArgs {
     )]
     max_context: usize,
 
-    /// Execution backend; a trace runs on the CPU SIMD runtime
+    /// Execution backend; tracing always runs on the CPU
     #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda"])]
     backend: String,
 
-    /// KV cache element type; f32 keeps the trace byte-identical to Go's
+    /// KV cache precision
     #[arg(long = "cache-type", default_value = "f32", value_parser = ["f32", "f16", "q8"])]
     cache_type: String,
 
@@ -75,7 +74,7 @@ pub struct TraceArgs {
     #[arg(index = 2, value_name = "PROMPT")]
     prompt_pos: Option<String>,
 
-    /// Prompt text to trace (same argument as the positional)
+    /// Prompt text to trace
     #[arg(long = "prompt")]
     prompt: Option<String>,
 
@@ -91,28 +90,20 @@ pub struct TraceArgs {
     #[arg(long = "out", default_value = "traces/mantle-trace.json")]
     out: PathBuf,
 
-    /// Optional summary JSON path; default is the trace path with
-    /// `.summary.json` for its extension
+    /// Summary JSON path; defaults to the trace path with a `.summary.json`
+    /// extension
     #[arg(long = "summary-out")]
     summary_out: Option<PathBuf>,
 }
 
-/// Entry point used by the binary.
+/// Runs `mantle trace`.
 pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>> {
-    let prompt = crate::either(
-        "trace",
-        args.prompt_pos.take(),
-        args.prompt.take(),
-        "prompt",
-    )?
-    .ok_or("trace: missing the prompt (positionally, or with --prompt)")?;
-    let model = crate::either("trace", args.model_pos.take(), args.model.take(), "model")?
-        .ok_or("trace: missing the model path (positionally, or with --model)")?;
+    let prompt = crate::required(args.prompt_pos.take(), args.prompt.take());
+    let model = crate::required(args.model_pos.take(), args.model.take());
     if prompt.trim().is_empty() {
         return Err(Exit("error: --prompt is required".into()).into());
     }
-    // Go forces the CPU whenever `--backend` was not set on the command line or
-    // in the environment: the trace reads a SIMD runtime's activations.
+    // Tracing reads CPU activations, so use the CPU unless `--backend` was set.
     let backend = if config::was_set(matches, "backend") {
         args.backend.clone()
     } else {
@@ -242,10 +233,9 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
     Ok(())
 }
 
-/// Go's `simd.PromptTrace`: the fields a trace JSON holds, in Go's order.
+/// The fields of a trace JSON, in output order.
 ///
-/// `inputs_embeds` is not stored: it is the embedding capture, which the sink
-/// hands over as `hidden_states[0]`, so both come from the one vector.
+/// `inputs_embeds` is not stored; it is `hidden_states[0]`.
 #[derive(Default)]
 struct PromptTrace {
     prompt: String,
@@ -262,7 +252,7 @@ struct PromptTrace {
     next_token: String,
 }
 
-/// One token's captures, laid out as Go's `tokenTrace`.
+/// One token's captures.
 struct TokenCapture {
     /// Index `layer + 1`: `0` is the embedding output.
     hidden: Vec<Vec<f32>>,
@@ -300,8 +290,7 @@ impl TraceSink for TokenCapture {
     }
 }
 
-/// Go's `Instance.TraceTokens`: reset, then one token at a time with the trace
-/// sink attached, so every capture is of the per-token path.
+/// Resets, then runs one token at a time with the trace sink attached.
 fn collect(model: &mut DenseModel, tokens: &[i32]) -> Result<PromptTrace, String> {
     if tokens.is_empty() {
         return Err("no tokens to trace".into());
@@ -344,7 +333,7 @@ fn collect(model: &mut DenseModel, tokens: &[i32]) -> Result<PromptTrace, String
     Ok(trace)
 }
 
-/// Go's `argmaxHost`: the first index holding the largest value.
+/// The first index of the largest value.
 fn argmax(values: &[f32]) -> usize {
     let mut best = 0;
     for index in 1..values.len() {
@@ -355,7 +344,7 @@ fn argmax(values: &[f32]) -> usize {
     best
 }
 
-/// One tensor's summary statistics, as Go's `tensorStats`.
+/// One tensor's summary statistics.
 struct TensorStats {
     shape: Vec<i64>,
     mean: f64,
@@ -365,21 +354,19 @@ struct TensorStats {
     l2: f64,
 }
 
-/// Go's `stats2D`: the rows flattened in order, summarised with a `[rows,
-/// columns]` shape.
+/// Statistics over all rows, with a `[rows, columns]` shape.
 fn matrix_stats(rows: &[Vec<f32>]) -> TensorStats {
     let columns = rows.first().map_or(0, Vec::len);
     let values: Vec<f32> = rows.iter().flatten().copied().collect();
     flat_stats(&values, vec![rows.len() as i64, columns as i64])
 }
 
-/// Go's `stats1D`.
+/// Statistics over a vector.
 fn vector_stats(values: &[f32]) -> TensorStats {
     flat_stats(values, vec![values.len() as i64])
 }
 
-/// Go's `statsFlat`: three `float64` passes in Go's order, so the sums round
-/// the same way.
+/// Three `f64` passes in a fixed order, so the sums always round the same way.
 fn flat_stats(values: &[f32], shape: Vec<i64>) -> TensorStats {
     let mut stats = TensorStats {
         shape,
@@ -421,7 +408,7 @@ fn flat_stats(values: &[f32], shape: Vec<i64>) -> TensorStats {
     stats
 }
 
-/// Go's `writeJSON`: a two-space indented document and one trailing newline.
+/// Writes the document with a two-space indent and a trailing newline.
 fn write_json(path: &Path, write: impl FnOnce(&mut Vec<u8>)) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err("empty output path".into());
@@ -435,12 +422,11 @@ fn write_json(path: &Path, write: impl FnOnce(&mut Vec<u8>)) -> Result<(), Strin
     std::fs::write(path, out).map_err(|err| err.to_string())
 }
 
-/// Go's `deriveSummaryPath`: the trace's extension replaced by
-/// `.summary.json`, or appended when the name has none.
+/// The trace path with its extension replaced by `.summary.json`, or with it
+/// appended if there is no extension.
 fn derive_summary_path(trace_path: &Path) -> PathBuf {
     let text = trace_path.to_string_lossy();
-    // Go's `filepath.Ext` stops at the last separator, so a dot in a directory
-    // name is not an extension.
+    // A dot in a directory name does not start an extension.
     let ext = text
         .char_indices()
         .rev()
@@ -453,7 +439,7 @@ fn derive_summary_path(trace_path: &Path) -> PathBuf {
     }
 }
 
-/// The trace document, field for field Go's `json.MarshalIndent` output.
+/// The trace document as JSON.
 fn write_trace(out: &mut Vec<u8>, trace: &PromptTrace) {
     let mut object = Object::new(out, 0);
     if !trace.prompt.is_empty() {
@@ -517,7 +503,7 @@ fn hidden_row(trace: &PromptTrace, state: usize) -> &[Vec<f32>] {
     trace.hidden_states.get(state).map_or(&[], Vec::as_slice)
 }
 
-/// The summary document, field for field Go's `json.MarshalIndent` output.
+/// The summary document as JSON.
 fn write_summary(out: &mut Vec<u8>, model_path: &str, trace: &PromptTrace) {
     let mut object = Object::new(out, 0);
     write_string(object.field("model_path"), model_path);
@@ -561,7 +547,7 @@ fn write_summary(out: &mut Vec<u8>, model_path: &str, trace: &PromptTrace) {
     object.finish();
 }
 
-/// A list of per-layer statistics, Go's `[]tensorStats`.
+/// A list of per-layer statistics.
 fn write_stats_of(out: &mut Vec<u8>, layers: &[Vec<Vec<f32>>], depth: usize) {
     write_array(out, layers, depth, |o, rows, d| {
         write_stats(o, &matrix_stats(rows), d)
@@ -580,8 +566,8 @@ fn write_stats(out: &mut Vec<u8>, stats: &TensorStats, depth: usize) {
     object.finish();
 }
 
-/// A JSON object as Go's `MarshalIndent` lays it out: one field per line, two
-/// spaces per level, `{}` when it has no fields.
+/// A JSON object with one field per line and two spaces per level; `{}` when
+/// empty.
 struct Object<'a> {
     out: &'a mut Vec<u8>,
     depth: usize,
@@ -598,7 +584,7 @@ impl<'a> Object<'a> {
         }
     }
 
-    /// Start a field and hand back the buffer for its value.
+    /// Starts a field and returns the buffer for its value.
     fn field(&mut self, name: &str) -> &mut Vec<u8> {
         if self.fields > 0 {
             self.out.push(b',');
@@ -681,28 +667,27 @@ fn write_f64(out: &mut Vec<u8>, value: f64) {
     out.extend_from_slice(go_float64(value).as_bytes());
 }
 
-/// Go's `encoding/json` spelling of a `float32` field.
+/// The JSON spelling of an `f32` field.
 fn go_float32(value: f32) -> String {
     let abs = value.abs();
-    // Go compares the cutoffs as `float32`, so the nearest `float32` to 1e-6
-    // and 1e21 is where the spelling changes.
+    // The cutoffs are compared as `f32`, so the form changes at the nearest
+    // `f32` to 1e-6 and 1e21.
     go_float(value, abs != 0.0 && (abs < 1e-6 || abs >= 1e21))
 }
 
-/// Go's `encoding/json` spelling of a `float64` field.
+/// The JSON spelling of an `f64` field.
 fn go_float64(value: f64) -> String {
     let abs = value.abs();
     go_float(value, abs != 0.0 && (abs < 1e-6 || abs >= 1e21))
 }
 
-/// Go's `strconv.AppendFloat` spelling: shortest round-trip digits, then `f`
-/// or `e` form; `e` carries two exponent digits unless the exponent is
-/// negative, where Go drops the leading zero (`1e-07` prints as `1e-7`).
+/// Shortest round-trip digits in `f` or `e` form. Positive exponents have at
+/// least two digits; negative ones drop the leading zero (`1e-7`).
 ///
-/// Rust's own shortest spelling rounds an exact decimal tie upwards and Go's
-/// Ryu rounds it to even, so the digit count comes from Rust's shortest form
-/// and the digits from one correctly-rounded format at that length: an `f32`
-/// of 1.39453125 is `1.3945312` here and `1.3945313` from `Display`.
+/// Rust's shortest form rounds exact decimal ties up; this rounds them to
+/// even. The digit count comes from Rust's shortest form and the digits from a
+/// correctly rounded format at that length: `f32` 1.39453125 gives `1.3945312`
+/// here and `1.3945313` from `Display`.
 fn go_float<T: Display + LowerExp>(value: T, exponent_form: bool) -> String {
     let shortest = format!("{value:e}");
     let places = shortest
@@ -764,7 +749,7 @@ fn go_float<T: Display + LowerExp>(value: T, exponent_form: bool) -> String {
     out
 }
 
-/// A JSON string as Go's encoder writes it, HTML escaping included.
+/// A JSON string with `<`, `>` and `&` escaped.
 fn write_string(out: &mut Vec<u8>, text: &str) {
     out.push(b'"');
     for c in text.chars() {
@@ -816,8 +801,7 @@ mod tests {
         }
     }
 
-    /// The byte contract with Go: struct order, two-space indent, HTML
-    /// escaping and Go's float spelling, so the gate survives the Go binary.
+    /// Field order, two-space indent, HTML escaping and float spelling.
     #[test]
     fn trace_json_matches_go_field_order_and_escaping() {
         let mut out = Vec::new();
@@ -911,8 +895,8 @@ mod tests {
         assert_eq!(String::from_utf8(out).expect("utf-8"), want);
     }
 
-    /// The summary keeps Go's order, its `omitempty` set, and the statistics
-    /// of the same tensor repeated.
+    /// The summary keeps its field order, omits empty fields, and repeats
+    /// statistics for a repeated tensor.
     #[test]
     fn summary_json_matches_go_shape_order_and_omitempty() {
         let mut trace = small_trace();
@@ -984,10 +968,9 @@ mod tests {
         assert_eq!(String::from_utf8(out).expect("utf-8"), want);
     }
 
-    /// Go's cutoffs are compared as `float32` for an `f32` field, so the
-    /// nearest `f32` to 1e-6 stays positional while anything smaller does not.
-    /// The tie cases are only ties when the literal is the exact binary value,
-    /// which is why the lint that would shorten them is off here.
+    /// `f32` cutoffs are compared as `f32`: the nearest `f32` to 1e-6 stays in
+    /// `f` form, anything smaller does not. The tie literals must be exact
+    /// binary values, so the lint that would shorten them is off.
     #[test]
     #[allow(clippy::excessive_precision)]
     fn floats_spell_the_way_go_spells_them() {
@@ -1003,9 +986,8 @@ mod tests {
             "0.000021245537532700433"
         );
         assert_eq!(go_float64(-212.56137084960938), "-212.56137084960938");
-        // An exact decimal tie: Rust's `Display` says 1.3945313 and
-        // 202.97402954101563, Go says the even neighbour, which is where the
-        // bytes have to agree.
+        // Exact decimal ties: `Display` gives 1.3945313 and 202.97402954101563;
+        // the even neighbour is expected.
         assert_eq!(go_float32(1.39453125), "1.3945312");
         assert_eq!(go_float64(202.974029541015625), "202.97402954101562");
         assert_eq!(go_float64(1e-7), "1e-7");
@@ -1013,8 +995,7 @@ mod tests {
         assert_eq!(go_float64(1e22), "1e+22");
     }
 
-    /// Go's `filepath.Ext` stops at the last separator, so only a dot in the
-    /// file name is an extension.
+    /// A dot in a directory name does not start an extension.
     #[test]
     fn the_summary_path_is_the_trace_path_with_its_extension_replaced() {
         assert_eq!(

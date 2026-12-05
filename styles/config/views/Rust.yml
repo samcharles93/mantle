@@ -1,0 +1,42 @@
+# User-facing text in Rust: error and panic messages, terminal output and CLI
+# help. Vale reads only comments in source by default; these queries add the
+# string literals that reach a user.
+engine: tree-sitter
+scopes:
+  - name: message
+    expr: |
+      ((macro_invocation
+        macro: (identifier) @_m
+        (token_tree . (string_literal (string_content) @prose)))
+       (#match? @_m "^(format|write|writeln|print|println|eprint|eprintln|panic|unreachable|unimplemented)$"))
+    type: md
+
+  - name: message
+    expr: |
+      ((call_expression
+        function: (field_expression field: (field_identifier) @_f)
+        arguments: (arguments . (string_literal (string_content) @prose)))
+       (#match? @_f "^(expect|expect_err|context)$"))
+    type: md
+
+  - name: message
+    expr: |
+      ((call_expression
+        function: (identifier) @_f
+        arguments: (arguments . (string_literal (string_content) @prose)))
+       (#eq? @_f "Err"))
+    type: md
+
+  - name: help
+    expr: |
+      ((token_tree (identifier) @_k . "=" . (string_literal (string_content) @prose))
+       (#match? @_k "^(help|long_help|about|long_about|after_help|before_help)$"))
+    type: md
+
+  - name: comment
+    expr: (line_comment) @comment
+    type: md
+
+  - name: comment
+    expr: (block_comment) @comment
+    type: md

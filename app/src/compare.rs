@@ -1,10 +1,9 @@
-//! `mantle compare`, ported from Go's `cmd/mantle/compare.go`.
+//! `mantle compare`: how far a model's next-token predictions are from a
+//! reference model's over the same text.
 //!
-//! Measures how far a candidate model's next-token distributions are from a
-//! reference model's over the same text: KL divergence at every position,
-//! top-1 agreement, and both perplexities. Both models run the reference
-//! tokenizer's tokens one at a time, as in Go, so the two sides score the same
-//! prefix sequence.
+//! Reports KL divergence at every position, top-1 agreement and both
+//! perplexities. Both models read the reference tokenizer's tokens one at a
+//! time.
 
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -22,31 +21,33 @@ use mcf::{File as McfFile, SectionType, TensorIndex};
 use crate::text::encode;
 use crate::{BackendRequest, Engine, prepare_model};
 
-/// Arguments for `mantle compare`, mirroring the Go flag set plus
-/// reference caching and batch candidate evaluation.
+/// Arguments for `mantle compare`.
 #[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("reference-arg").args(["reference_pos", "reference"]).required(true)))]
+#[command(group(clap::ArgGroup::new("text-file-arg").args(["text_file_pos", "text_file"]).required(true)))]
+#[command(group(clap::ArgGroup::new("candidates-arg").args(["model_pos", "model"]).required(true)))]
 pub struct CompareArgs {
-    /// Reference .mcf (for example the bf16 or native source)
+    /// Reference .mcf file
     #[arg(index = 1, value_name = "REF")]
     pub reference_pos: Option<PathBuf>,
 
-    /// Reference .mcf (same argument as the positional)
+    /// Reference .mcf file
     #[arg(long = "ref")]
     pub reference: Option<PathBuf>,
 
-    /// .mcf candidate(s) to evaluate
+    /// Models to compare with the reference
     #[arg(index = 3, value_name = "MODEL", num_args = 0..)]
     pub model_pos: Vec<PathBuf>,
 
-    /// .mcf candidate(s) to evaluate (same argument as the positional)
+    /// Models to compare with the reference
     #[arg(short = 'm', long = "model", num_args = 1..)]
     pub model: Vec<PathBuf>,
 
-    /// Plain text to evaluate over (no chat template)
+    /// Text file to evaluate on
     #[arg(index = 2, value_name = "TEXT_FILE")]
     pub text_file_pos: Option<PathBuf>,
 
-    /// Plain text to evaluate over (same argument as the positional)
+    /// Text file to evaluate on
     #[arg(long = "text-file")]
     pub text_file: Option<PathBuf>,
 
@@ -54,15 +55,15 @@ pub struct CompareArgs {
     #[arg(long = "max-tokens", default_value_t = 512)]
     pub max_tokens: i64,
 
-    /// Backend for both models: cpu|cuda
+    /// Backend for both models
     #[arg(long = "backend", default_value = "cpu", value_parser = ["cpu", "cuda"])]
     pub backend: String,
 
-    /// Cache reference log-probabilities in this directory keyed by (model, text, max-tokens)
+    /// Cache the reference results in this directory
     #[arg(long = "ref-cache")]
     pub ref_cache: Option<PathBuf>,
 
-    /// Emit one JSON row per candidate to stdout (automatic when multiple models are passed)
+    /// Print one JSON line per model (default with more than one model)
     #[arg(long = "jsonl")]
     pub jsonl: bool,
 
@@ -90,33 +91,13 @@ struct PositionLogProbs {
     argmax: usize,
 }
 
-/// Entry point used by the binary.
+/// Runs `mantle compare`.
 pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
-    if args.model_pos.is_empty() {
-        args.model_pos = std::mem::take(&mut args.model);
-    } else if !args.model.is_empty() {
-        return Err("compare: give the candidates once, positionally or with --model".into());
+    if args.model.is_empty() {
+        args.model = std::mem::take(&mut args.model_pos);
     }
-    if args.model_pos.is_empty() {
-        return Err(
-            "compare: missing the candidate model(s) (positionally, or with --model)".into(),
-        );
-    }
-    args.model = std::mem::take(&mut args.model_pos);
-    let reference = crate::either(
-        "compare",
-        args.reference_pos.take(),
-        args.reference.take(),
-        "ref",
-    )?
-    .ok_or("compare: missing the reference model (positionally, or with --ref)")?;
-    let text_file = crate::either(
-        "compare",
-        args.text_file_pos.take(),
-        args.text_file.take(),
-        "text-file",
-    )?
-    .ok_or("compare: missing the text file (positionally, or with --text-file)")?;
+    let reference = crate::required(args.reference_pos.take(), args.reference.take());
+    let text_file = crate::required(args.text_file_pos.take(), args.text_file.take());
     let text = std::fs::read_to_string(&text_file)
         .map_err(|e| format!("compare: {}: {e}", text_file.display()))?;
     if args.max_tokens < 2 {
@@ -149,7 +130,7 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
         drop(reference_tokenizer);
         if let Some(path) = &cache_path {
             write_ref_cache(path, &tokens, &reference)?;
-            eprintln!("compare: cached reference to {}", path.display());
+            eprintln!("compare: saved reference cache to {}", path.display());
         }
         (tokens, reference)
     };
@@ -224,7 +205,7 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Loads one side and its tokenizer, with the KV sized for the run.
+/// Loads a model and its tokenizer, with the KV cache sized for the text.
 fn load(
     path: &Path,
     backend: &str,
@@ -255,7 +236,7 @@ fn load(
     Ok((model, prepared.tokenizer))
 }
 
-/// Runs the reference over every token but the last, keeping each position's
+/// Runs the reference over the text, keeping each position's
 /// log-probabilities and argmax.
 fn score_reference(
     model: &mut dyn GenModel,
@@ -272,8 +253,7 @@ fn score_reference(
     Ok(out)
 }
 
-/// Scores the candidate's distribution at every position against the
-/// reference's, accumulating KL and both negative log-likelihoods.
+/// Scores the candidate against the reference at every position.
 fn score_candidate(
     model: &mut dyn GenModel,
     tokens: &[i32],
@@ -307,7 +287,7 @@ fn score_candidate(
 }
 
 /// Writes log(softmax(logits)) into `dst` and returns the argmax (the first
-/// maximum, as Go's `>` comparison leaves it).
+/// maximum on ties).
 fn log_softmax_into(dst: &mut [f32], logits: &[f32]) -> usize {
     let mut argmax = 0usize;
     for (i, &v) in logits.iter().enumerate() {
@@ -349,7 +329,7 @@ fn summarize_compare(kls: &[f64], agree: usize, ref_nll: f64, model_nll: f64) ->
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let sum: f64 = kls.iter().sum();
     let pct = |p: f64| {
-        // Go: sorted[min(n-1, int(math.Ceil(p*n))-1)]
+        // Nearest-rank percentile: sorted[min(n-1, ceil(p*n)-1)].
         let index = ((p * n as f64).ceil() as usize).clamp(1, n) - 1;
         sorted[index.min(n - 1)]
     };
@@ -365,8 +345,7 @@ fn summarize_compare(kls: &[f64], agree: usize, ref_nll: f64, model_nll: f64) ->
     }
 }
 
-/// Go's `json.MarshalIndent` of the stats struct: two-space indent, field
-/// order, Go float formatting, trailing newline.
+/// The stats as indented JSON, in field order, with a trailing newline.
 fn stats_json(stats: &CompareStats) -> String {
     use mantle_app::template::go_json_number;
     let number = |v: f64| go_json_number(v).unwrap_or_else(|_| "null".into());
@@ -410,8 +389,8 @@ fn container_size_and_bpw(path: &Path) -> Result<(u64, f64), Box<dyn std::error:
     let Some(section) = file.section(SectionType::TENSOR_INDEX) else {
         return Ok((bytes, 0.0));
     };
-    // `section_data` only works for in-memory and mapped backings; a container
-    // opened by path is handle-backed, so copy the section out.
+    // Copy the section out: `section_data` only works for in-memory or mapped
+    // files.
     let index_bytes = file.read_section(section)?;
     let index = TensorIndex::parse(&index_bytes)?;
     let mut elements = 0u64;
@@ -578,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn summary_matches_go_percentiles() {
+    fn summary_percentiles() {
         let kls = [0.0, 0.1, 0.2, 0.3, 1.0];
         let stats = summarize_compare(&kls, 4, 0.0, 0.0);
         assert_eq!(stats.positions, 5);
@@ -595,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn json_is_go_shaped() {
+    fn json_layout() {
         let stats = CompareStats {
             positions: 3,
             mean_kl: 0.125,

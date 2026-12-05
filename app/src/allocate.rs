@@ -1,22 +1,13 @@
-//! `mantle allocate`: turn a probe table into a per-tensor method assignment.
+//! `mantle allocate`: choose a quantisation method per tensor from a probe
+//! table.
 //!
-//! Given the cost table from [`crate::probe`], choose one candidate method per
-//! tensor so that the total payload fits a byte budget while the summed
-//! layer-output error is as small as possible. That is a multiple-choice
-//! knapsack, solved exactly by dynamic programming over a scaled budget, and it
-//! writes the same assignment JSON `mantle quantize --assignments` already
-//! reads.
+//! Picks one method per tensor so the total size fits a byte budget with the
+//! least summed error. This is a multiple-choice knapsack, solved by dynamic
+//! programming over a scaled budget. The output is the assignment JSON that
+//! `mantle quantize --assignments` reads.
 //!
-//! Why this shape: the released GSQ-RCO builds spend bits very unevenly across
-//! tensors (QUANT-PLAN.md section 3b measures loop layers at 6.42 bpw against
-//! 5.42 for the rest at the 3.50 bpw build), so a uniform method leaves quality
-//! on the table. Scoring each tensor with the error it injects into its own
-//! output and then solving the knapsack recovers most of that structure without
-//! a gradient search.
-//!
-//! The objective is additive per tensor, which is the same first-order
-//! assumption the reference pipeline's per-tensor candidate database makes. It
-//! ranks and allocates; `mantle compare` is the acceptance gate.
+//! Summing per-tensor error is an approximation; check the result with
+//! `mantle compare`.
 
 use std::path::PathBuf;
 
@@ -24,33 +15,34 @@ use clap::Args;
 
 /// Arguments for `mantle allocate`.
 #[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("probe-arg").args(["probe_pos", "probe"]).required(true)))]
+#[command(group(clap::ArgGroup::new("out-arg").args(["out_pos", "out"]).required(true)))]
 pub struct AllocateArgs {
     /// Cost table from `mantle probe`
     #[arg(index = 1, value_name = "PROBE")]
     pub probe_pos: Option<PathBuf>,
 
-    /// Cost table from `mantle probe` (same argument as the positional)
+    /// Cost table from `mantle probe`
     #[arg(long = "probe")]
     pub probe: Option<PathBuf>,
 
-    /// Payload budget in bytes for the tensors in the table
+    /// Size budget in bytes
     #[arg(long = "budget-bytes")]
     pub budget_bytes: u64,
 
-    /// Method for tensors the table does not cover
+    /// Method for tensors that are not in the table
     #[arg(long = "default", default_value = "q8")]
     pub default: String,
 
-    /// Restrict the choice set to these methods (comma separated). A floor, not
-    /// a filter: every tensor must still have at least one candidate.
+    /// Only use these methods (comma separated)
     #[arg(long = "allow")]
     pub allow: Option<String>,
 
-    /// Write the assignment JSON here
+    /// Output file
     #[arg(index = 2, value_name = "OUT")]
     pub out_pos: Option<PathBuf>,
 
-    /// Write the assignment JSON here (same argument as the positional)
+    /// Output file
     #[arg(long = "out")]
     pub out: Option<PathBuf>,
 }
@@ -65,15 +57,8 @@ struct Entry {
 }
 
 pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let probe = crate::either(
-        "allocate",
-        args.probe_pos.take(),
-        args.probe.take(),
-        "probe",
-    )?
-    .ok_or("allocate: missing the probe table (positionally, or with --probe)")?;
-    let out = crate::either("allocate", args.out_pos.take(), args.out.take(), "out")?
-        .ok_or("allocate: missing the output path (positionally, or with --out)")?;
+    let probe = crate::required(args.probe_pos.take(), args.probe.take());
+    let out = crate::required(args.out_pos.take(), args.out.take());
     if args.budget_bytes == 0 {
         return Err("allocate: --budget-bytes must be greater than zero".into());
     }
@@ -159,9 +144,8 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
     for (i, entry) in entries.iter().enumerate() {
         next.fill(f64::INFINITY);
         for (option_index, (_, bytes, abs_mse)) in entry.options.iter().enumerate() {
-            // Floor, not ceil: an understated cost keeps the cheapest
-            // assignment representable, and the exact repair pass below is what
-            // enforces the real budget.
+            // Round down so the cheapest assignment always fits; the repair
+            // pass enforces the real budget.
             let cost = (bytes / unit) as usize;
             if cost > units {
                 continue;
@@ -181,8 +165,7 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
         std::mem::swap(&mut dp, &mut next);
     }
 
-    // The best cell at or below the budget: `dp` grows monotonically in error as
-    // the budget grows, so the largest feasible index is the answer.
+    // Take the largest reachable budget, which has the least error.
     let best = dp
         .iter()
         .rposition(|value| value.is_finite())

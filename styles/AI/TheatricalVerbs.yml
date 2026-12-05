@@ -1,0 +1,10 @@
+extends: existence
+message: "'%s' uses a verb that hides what happens. Say exactly what it does: contains, specifies, refers to, reads, stores, sends, checks."
+level: warning
+ignorecase: false
+nonword: true
+tokens:
+  - '\b[Hh]ears?\b'
+  - '\b[Rr]ecalls?\b'
+  - '\b[Oo]rchestrat(?:e|es|ed|ing)\b'
+  - '\b[Ee]nsur(?:e|es|ed|ing)\b'

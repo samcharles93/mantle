@@ -1,16 +1,16 @@
-//! Message, tool-call and option types, mirroring `internal/tplparser/types.go`.
+//! Message, tool-call and render option types.
 
 use serde::Deserialize;
 
 use crate::template::value::Value;
 
-/// One chat message. `content` is untyped because templates accept strings,
-/// content-block arrays, objects and numbers, exactly as Go's `any` does.
+/// One chat message. `content` is untyped: templates accept strings,
+/// content-block arrays, objects and numbers.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Message {
     #[serde(default)]
     pub role: String,
-    /// Missing and JSON `null` both decode to `None`, matching a nil `any`.
+    /// Missing and JSON `null` both decode to `None`.
     #[serde(default)]
     pub content: Option<Value>,
     #[serde(default)]
@@ -22,7 +22,7 @@ pub struct Message {
 }
 
 impl Message {
-    /// Returns the content if it is a string, as `tokenizer.MessageText` does.
+    /// The content, if it is a string.
     pub fn text(&self) -> Option<&str> {
         self.content.as_ref().and_then(Value::as_str)
     }
@@ -49,26 +49,19 @@ pub struct ToolCallFunction {
 
 /// Which engine renders a prompt.
 ///
-/// `Auto` prefers the Jinja engine whenever the model carries a template, and
-/// falls back to the hand-written renderers when it does not, or when the engine
-/// cannot render that source. The two explicit values exist so a test can pin one
-/// and so a caller can reproduce the reference behaviour exactly.
+/// `Auto` uses the Jinja engine when the model has a template, and the
+/// hand-written renderers otherwise or when the engine fails.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Engine {
     #[default]
     Auto,
-    /// Only the hand-written renderers: byte-identical to the Go reference.
+    /// Only the hand-written renderers.
     Ported,
     /// Only the template engine.
     Jinja,
 }
 
 /// Inputs to [`crate::template::render`].
-///
-/// The Go renderer reads `time.Now()` for Mistral's default system prompt.
-/// That is a hidden input, so it is explicit here: `today` is the
-/// `YYYY-MM-DD` used for that prompt. When it is `None` the crate falls back
-/// to the current UTC date.
 #[derive(Clone, Debug, Default)]
 pub struct RenderOptions<'a> {
     pub template: &'a str,
@@ -77,28 +70,22 @@ pub struct RenderOptions<'a> {
     pub eos_token: &'a str,
     pub add_bos: bool,
     pub add_generation_prompt: bool,
-    /// Ask templates that declare an `enable_thinking` switch to render it as
-    /// false. Templates without the switch are unaffected.
+    /// Render `enable_thinking` as false. No effect on templates without it.
     pub disable_thinking: bool,
     pub messages: &'a [Message],
     pub tools: &'a [Value],
     /// `YYYY-MM-DD` for Mistral's default system prompt; `None` means the
     /// current UTC date.
     pub today: Option<&'a str>,
-    /// The model's own effort request, as the caller typed it: a level name
-    /// (`low`) or a number (`0.45`). What a template does with it, and whether it
-    /// reads it at all, is the template's business; [`crate::template::effort_note`]
-    /// reports a mismatch.
+    /// The effort as the user typed it: a level name (`low`) or a number
+    /// (`0.45`). [`crate::template::effort_note`] reports a mismatch.
     pub reasoning_effort: Option<String>,
     /// Which engine to use. See [`Engine`].
     pub engine: Engine,
 }
 
-/// The result of a render attempt.
-///
-/// `matched` is false when no architecture or template signature matched. The
-/// Go function returns `(output, ok, error)`; `output` is empty whenever
-/// `matched` is false or an error is returned.
+/// The result of a render attempt. When `matched` is false, no renderer
+/// matched and `output` is empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rendered {
     pub output: String,

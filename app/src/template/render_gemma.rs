@@ -1,5 +1,5 @@
-//! Gemma 3 and Gemma 4 renderers plus the shared Gemma function-call
-//! formatter (`render_function_gemma.go`, `render_gemma4.go`).
+//! Gemma 3 and Gemma 4 renderers, and the shared Gemma function-call
+//! formatter.
 
 use std::collections::BTreeMap;
 
@@ -591,8 +591,8 @@ fn format_parameters(properties: &BTreeMap<String, Value>) -> Result<String, Gem
     Ok(b)
 }
 
-/// Formats an argument the way Gemma's function-call syntax does. `None` is
-/// Go's nil `any`, which renders as `null`.
+/// Formats an argument in Gemma's function-call syntax. `None` renders as
+/// `null`.
 fn format_argument(arg: Option<&Value>, escape_keys: bool) -> Result<String, GemmaError> {
     match arg {
         None | Some(Value::Null) => Ok("null".to_string()),
@@ -612,8 +612,7 @@ fn format_argument(arg: Option<&Value>, escape_keys: bool) -> Result<String, Gem
             b.push(']');
             Ok(b)
         }
-        // Go falls through to `fmt.Sprint`; after JSON decoding this is a
-        // number.
+        // After JSON decoding this is a number; print it as plain text.
         Some(Value::Number(n)) => Ok(go_sprint(&Value::Number(*n))),
     }
 }

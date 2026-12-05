@@ -1,0 +1,7 @@
+extends: sequence
+message: "Four or more nouns in a row are hard to parse. Unpack them with of, for or a verb: 'the slot index in the KV cache', not 'the KV cache slot index'."
+level: suggestion
+tokens:
+  - tag: NN
+    pattern: '[A-Za-z]+'
+    min: 4

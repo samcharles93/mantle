@@ -1,0 +1,9 @@
+extends: sequence
+ignorecase: true
+message: "Two determiners in a row: '%[1]s %[2]s'."
+level: error
+tokens:
+  - pattern: 'the|a|an'
+  - pattern: 'the|a|an|this|that|its|their'
+    tag: DT|PRP\$
+    target: true

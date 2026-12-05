@@ -1,4 +1,4 @@
-//! JSON file loaders for messages and tools (`internal/tokenizer/json.go`).
+//! JSON file loaders for messages and tools.
 
 use std::fmt;
 use std::fs;
@@ -20,8 +20,8 @@ pub enum JsonFileError {
     MissingField { field: &'static str },
     /// The payload was neither an array nor an object.
     MustBeArrayOrObject { what: &'static str },
-    /// A message could not be encoded back to JSON. Unreachable for values
-    /// decoded from JSON, because they contain only finite numbers.
+    /// A message could not be encoded back to JSON. Unreachable for decoded
+    /// JSON.
     Encode {
         index: usize,
         source: serde_json::Error,
@@ -106,8 +106,7 @@ fn read_payload(path: impl AsRef<Path>) -> Result<serde_json::Value, JsonFileErr
 fn decode_messages(items: Vec<serde_json::Value>) -> Result<Vec<Message>, JsonFileError> {
     let mut msgs = Vec::with_capacity(items.len());
     for (index, item) in items.into_iter().enumerate() {
-        // Go round-trips each item through json.Marshal/json.Unmarshal; a
-        // direct deserialize has the same effect for the `any`-typed fields.
+        // Deserialising directly is equivalent to a JSON round trip here.
         let msg: Message = serde_json::from_value(item)
             .map_err(|source| JsonFileError::Decode { index, source })?;
         msgs.push(msg);

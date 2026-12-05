@@ -1,15 +1,11 @@
-//! `mantle benchmark`, ported from Go's `cmd/mantle/benchmark.go`.
+//! `mantle benchmark`: generation speed over a fixed prompt.
 //!
 //! Loads the model once, runs `--warmup` discarded generations, then `--runs`
-//! measured ones over the same prompt. The chat template is applied and the
-//! messages are a single user turn, as in Go; sampling follows the model's
-//! `generation_config.json` with Go's seed (42), and the generated text is
-//! never printed. Timings are the generator's own, so terminal output is not
-//! part of them.
+//! measured ones. The prompt is one user turn through the chat template.
+//! Sampling uses the model's `generation_config.json` and seed 42. The output
+//! is not printed, and timings exclude terminal output.
 //!
-//! Deviations from Go, both cosmetic: the memory line reports process RSS from
-//! `/proc/self/status` (Go prints its runtime's alloc/sys and there is no
-//! equivalent), and the `GOMAXPROCS` line is replaced by the CPU count alone.
+//! The memory line is process RSS from `/proc/self/status`.
 
 use std::time::{Duration, Instant};
 
@@ -25,17 +21,18 @@ use mantle_tokenizer::from_mcf::TokenizerPaths;
 
 use crate::{BackendRequest, Engine, TokenizerDecoder, prepare_model, render_prompt};
 
-/// Go's fixed benchmark seed.
+/// Fixed seed, so runs compare.
 const SEED: i64 = 42;
 
-/// Arguments for `mantle benchmark`, mirroring the Go flag set.
+/// Arguments for `mantle benchmark`.
 #[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("model-arg").args(["model_pos", "model"]).required(true)))]
 pub struct BenchmarkArgs {
     /// Path to the .mcf model
     #[arg(index = 1, value_name = "MODEL")]
     pub model_pos: Option<std::path::PathBuf>,
 
-    /// Path to the .mcf model (same argument as the positional)
+    /// Path to the .mcf model
     #[arg(short = 'm', long = "model")]
     pub model: Option<std::path::PathBuf>,
 
@@ -49,16 +46,15 @@ pub struct BenchmarkArgs {
     )]
     pub max_context: usize,
 
-    /// Loop passes for a looped model; defaults to the checkpoint's count
+    /// Loop count for a looped model; defaults to the model's value
     #[arg(long = "loops")]
     pub loops: Option<usize>,
 
-    /// Execution backend; `auto` takes CUDA when built in and the model fits;
-    /// `cuda` falls back to CPU for unsupported architectures
+    /// Execution backend. `auto` uses CUDA when possible, otherwise the CPU
     #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda"])]
     pub backend: String,
 
-    /// KV cache type (`f32`, `f16`, or `q8` on CPU; `f16` for `f32`/`f16` or `q8` on CUDA)
+    /// KV cache precision; CUDA treats f32 as f16
     #[arg(long = "cache-type", default_value = "f32", value_parser = ["f32", "f16", "q8"])]
     pub cache_type: String,
 
@@ -66,7 +62,7 @@ pub struct BenchmarkArgs {
     #[arg(index = 2, value_name = "PROMPT")]
     pub prompt_pos: Option<String>,
 
-    /// Prompt text for benchmarking (same argument as the positional)
+    /// Prompt text for benchmarking
     #[arg(
         short = 'p',
         long,
@@ -98,7 +94,7 @@ pub struct RunResult {
     pub prompt_tps: f64,
     pub gen_tps: f64,
     pub total_tps: f64,
-    /// Prompt plus generation time; the wall clock without printing.
+    /// Prompt plus generation time.
     pub duration: Duration,
     pub tokens: usize,
 }
@@ -131,7 +127,7 @@ impl RunResult {
     }
 }
 
-/// The results table and its average row, formatted like Go's.
+/// The results table with an average row.
 fn results_table(rows: &[RunResult]) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -184,19 +180,13 @@ fn resident_mib() -> Option<f64> {
     Some(kib / 1024.0)
 }
 
-/// Entry point used by the binary.
+/// Runs `mantle benchmark`.
 pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     args.prompt = args
         .prompt_pos
         .take()
         .unwrap_or_else(|| std::mem::take(&mut args.prompt));
-    let model = crate::either(
-        "benchmark",
-        args.model_pos.take(),
-        args.model.take(),
-        "model",
-    )?
-    .ok_or("benchmark: missing the model path (positionally, or with --model)")?;
+    let model = crate::required(args.model_pos.take(), args.model.take());
     let stat = std::fs::metadata(&model)
         .map_err(|e| format!("benchmark: stat model path {:?}: {e}", model.display()))?;
     let is_mcf = model
@@ -238,8 +228,8 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
         hf_cfg,
         arch,
     } = prepared;
-    // The benchmark holds its prompt and sampling fixed so runs compare; effort
-    // is the model's default here.
+    // Fixed prompt and sampling, and the model's default effort, so runs
+    // compare.
     let prompt_text = render_prompt(
         None,
         &args.prompt,
@@ -290,7 +280,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     println!();
 
     let decoder = TokenizerDecoder(&tokenizer);
-    // A single arm without the `cuda` feature; the match is the cfg seam.
+    // Without the `cuda` feature this match has a single arm.
     #[allow(clippy::infallible_destructuring_match)]
     let results = match engine {
         Engine::Cpu(instance) => {
@@ -321,8 +311,8 @@ fn print_report(results: &[RunResult]) {
     }
 }
 
-/// Warmup, then the measured runs. Each run re-prefills the same prompt: the
-/// generator resets when the input does not continue its previous context.
+/// Runs the warmups, then the measured runs. Each run prefills the prompt
+/// again.
 fn bench_runs<M: GenModel, D: GenDecoder>(
     mut generator: Generator<M, D>,
     tokens: &[i32],
@@ -378,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn table_matches_the_go_layout() {
+    fn table_layout() {
         let rows = [
             sample(12.345, 67.891, 40.0, 1234, 128),
             sample(10.0, 60.0, 35.5, 2000, 64),
@@ -413,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn args_default_like_go() {
+    fn args_defaults() {
         let args = parse(&[]);
         assert_eq!(args.warmup, 1);
         assert_eq!(args.runs, 3);

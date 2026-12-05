@@ -1,11 +1,11 @@
-//! Qwen3 renderer (`render_qwen3.go`).
+//! Qwen3 renderer.
 
 use crate::template::error::{Qwen3Error, RenderError};
 use crate::template::render::{RenderResult, write_disabled_thinking};
 use crate::template::types::{Message, RenderOptions};
 use crate::template::value::{Value, go_json_string};
 
-/// Go's `m[key] != nil`: the key exists and its value is not JSON null.
+/// The key exists and its value is not null.
 fn non_null<'a>(
     map: &'a std::collections::BTreeMap<String, Value>,
     key: &str,
@@ -43,8 +43,7 @@ pub(crate) fn render_qwen3(opts: &RenderOptions<'_>) -> RenderResult {
         msgs = &msgs[1..];
     }
 
-    // The Go renderer counts image and video blocks but never reads the
-    // counters. They are kept as no-ops to keep the port line-for-line.
+    // Counted but never read.
     let mut image_count = 0usize;
     let mut video_count = 0usize;
 

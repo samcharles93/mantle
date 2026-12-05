@@ -1,26 +1,15 @@
-//! `mantle probe`: measure what a candidate quantisation costs each tensor.
+//! `mantle probe`: measure each tensor's error under each quantisation method.
 //!
-//! The pipeline needs a scored cost table before it can allocate bits. This
-//! command produces one: for every 2-D tensor it quantises the weights with
-//! each candidate method, decodes them back, and reports the error that method
-//! injects into the tensor's *output* over activations captured from a real
-//! forward pass, together with the exact payload size.
-//!
-//! That is GSQ's criterion (`models/base.py: calculate_mse` compares the
-//! quantised layer output against the full-precision one), measured without any
-//! gradient search: capture the input rows once, then score every candidate
-//! analytically. The reference pipeline in [QUANT-PLAN.md](../../QUANT-PLAN.md)
-//! section 3b uses the same layer-wise output error as its candidate score.
+//! Quantises each 2-D tensor with each method, decodes it, and measures the
+//! error in the tensor's output over activations captured from sample text.
+//! Also records the exact quantised size.
 //!
 //! Relative error is `sum_r ||Wq x_r - W x_r||^2 / sum_r ||W x_r||^2` over the
-//! captured rows `x_r`, so it is scale-free and comparable across tensors of
-//! different widths. It is not additive across layers, so it ranks tensors
-//! rather than predicting end-task loss; `mantle compare` is the acceptance
-//! gate for a finished container.
+//! captured rows `x_r`, so tensors of different widths compare. It ranks
+//! tensors; it does not predict end-task loss.
 //!
-//! The forward runs one token at a time on the CPU backend, because the capture
-//! hooks the scalar matvec path. A capture keeps at most `--rows` activations
-//! per tensor.
+//! The model runs one token at a time on the CPU, because the capture hooks
+//! the scalar matvec path.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -43,21 +32,23 @@ use crate::{BackendRequest, Engine, prepare_model};
 
 /// Arguments for `mantle probe`.
 #[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("model-arg").args(["model_pos", "model"]).required(true)))]
+#[command(group(clap::ArgGroup::new("text-file-arg").args(["text_file_pos", "text_file"]).required(true)))]
+#[command(group(clap::ArgGroup::new("out-arg").args(["out_pos", "out"]).required(true)))]
 pub struct ProbeArgs {
-    /// .mcf to probe (the full-precision or bf16 reference container)
+    /// Unquantised .mcf model
     #[arg(index = 1, value_name = "MODEL")]
     pub model_pos: Option<PathBuf>,
 
-    /// .mcf to probe (same argument as the positional)
+    /// Unquantised .mcf model
     #[arg(short = 'm', long = "model")]
     pub model: Option<PathBuf>,
 
-    /// Plain text whose tokens drive the captured activations
+    /// Sample text file
     #[arg(index = 2, value_name = "TEXT_FILE")]
     pub text_file_pos: Option<PathBuf>,
 
-    /// Plain text whose tokens drive the captured activations (same argument as
-    /// the positional)
+    /// Sample text file
     #[arg(long = "text-file")]
     pub text_file: Option<PathBuf>,
 
@@ -65,19 +56,19 @@ pub struct ProbeArgs {
     #[arg(long = "methods", default_value = "k2,k3,k4,k6,q8")]
     pub methods: String,
 
-    /// Tokens to run through the forward
+    /// Tokens of the text to use
     #[arg(long = "tokens", default_value_t = 128)]
     pub tokens: usize,
 
-    /// Activation rows to keep per tensor
+    /// Activation samples to keep per weight matrix
     #[arg(long = "rows", default_value_t = 64)]
     pub rows: usize,
 
-    /// Write the cost table here
+    /// Output file
     #[arg(index = 3, value_name = "OUT")]
     pub out_pos: Option<PathBuf>,
 
-    /// Write the cost table here (same argument as the positional)
+    /// Output file
     #[arg(long = "out")]
     pub out: Option<PathBuf>,
 }
@@ -85,8 +76,8 @@ pub struct ProbeArgs {
 /// One candidate's measurement for one tensor.
 struct Candidate {
     bytes: u64,
-    /// `sum ||Wq x - W x||^2 / n`, the per-output-element error in the model's
-    /// own units. This is the additive quantity an allocation minimises.
+    /// `sum ||Wq x - W x||^2 / n`: error per output element. `allocate` sums
+    /// this.
     abs_mse: f64,
     /// The same error divided by `sum ||W x||^2`, for reading at a glance.
     rel_mse: f64,
@@ -101,17 +92,9 @@ struct Row {
 }
 
 pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let model_path = crate::either("probe", args.model_pos.take(), args.model.take(), "model")?
-        .ok_or("probe: missing the model path (positionally, or with --model)")?;
-    let text_file = crate::either(
-        "probe",
-        args.text_file_pos.take(),
-        args.text_file.take(),
-        "text-file",
-    )?
-    .ok_or("probe: missing the text file (positionally, or with --text-file)")?;
-    let out = crate::either("probe", args.out_pos.take(), args.out.take(), "out")?
-        .ok_or("probe: missing the output path (positionally, or with --out)")?;
+    let model_path = crate::required(args.model_pos.take(), args.model.take());
+    let text_file = crate::required(args.text_file_pos.take(), args.text_file.take());
+    let out = crate::required(args.out_pos.take(), args.out.take());
     if args.rows == 0 || args.tokens == 0 {
         return Err("probe: --rows and --tokens must be greater than zero".into());
     }
@@ -128,8 +111,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     let method_names: Vec<String> = methods.iter().map(|m| m.name.clone()).collect();
 
-    // The tokenizer and the forward come from the normal loader path, so the
-    // captured activations are the ones a run would see.
+    // Use the normal loader, so the captured activations match a real run.
     let load_opts = LoadOptions {
         build_quant_cache: true,
         cache_q8: false,
@@ -154,8 +136,8 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     let window = &tokens[..tokens.len().min(args.tokens + 1)];
 
-    // Candidate methods apply to the file's 2-D quantizable tensors. Shape and
-    // dtype come from the index, so no second model load is needed.
+    // Shape and dtype come from the tensor index, so the model is not loaded
+    // twice.
     let file = File::open(&model_path)?;
     let index_section = file
         .section(SectionType::TENSOR_INDEX)
@@ -189,7 +171,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut model: Box<dyn mantle_engine::generate::Model> = match prepared.engine {
         Engine::Cpu(instance) => Box::new(Runner::load(*instance)?),
         #[cfg(feature = "cuda")]
-        Engine::Cuda(_) => return Err("probe: the CPU backend is required".into()),
+        Engine::Cuda(_) => return Err("probe: requires the CPU backend".into()),
     };
     model.reset();
     let session = taps::begin(&wanted, args.rows);
@@ -277,7 +259,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if rows_out.is_empty() {
-        return Err("probe: nothing captured matches a probeable tensor".into());
+        return Err("probe: no captured activations match a 2-D float tensor".into());
     }
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;

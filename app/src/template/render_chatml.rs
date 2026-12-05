@@ -1,4 +1,4 @@
-//! ChatML renderer (`render_chatml.go`).
+//! ChatML renderer.
 
 use crate::template::error::{ChatMlError, RenderError};
 use crate::template::render::RenderResult;
@@ -69,9 +69,8 @@ pub(crate) fn render_chatml(opts: &RenderOptions<'_>) -> RenderResult {
         match m.content.as_ref() {
             Some(Value::String(s)) => text.push_str(s),
             Some(Value::Array(items)) => {
-                // Multimodal content blocks: image/video placeholders become
-                // the LFM3-VL markers; text blocks inline; anything else is
-                // tojson'd.
+                // Image and video blocks become LFM3-VL markers, text blocks
+                // are inlined, and anything else is JSON-encoded.
                 for item in items {
                     let Some(block) = item.as_object() else {
                         text.push_str(&json_string(Some(item)).map_err(|e| {
@@ -82,9 +81,8 @@ pub(crate) fn render_chatml(opts: &RenderOptions<'_>) -> RenderResult {
                     match block.get("type").and_then(Value::as_str) {
                         Some("image") => text.push_str("<|vision_start|><|image|><|vision_end|>"),
                         Some("video") => text.push_str("<|vision_start|><|video|><|vision_end|>"),
-                        // LFM3-Omni chat_template.jinja renders audio content
-                        // as this marker; the engine expands the placeholder
-                        // into one <|audio|> per audio token.
+                        // LFM3-Omni's audio marker; the engine expands it into
+                        // one <|audio|> per audio token.
                         Some("audio") | Some("audio_url") | Some("input_audio") => {
                             text.push_str("<|vision_start|><|audio|><|vision_end|>");
                         }
@@ -136,7 +134,7 @@ pub(crate) fn render_chatml(opts: &RenderOptions<'_>) -> RenderResult {
     Ok((b, true))
 }
 
-/// `jsonString` on an optional value: Go marshals a nil `any` as `null`.
+/// JSON for an optional value; `None` is `null`.
 fn json_string(value: Option<&Value>) -> Result<String, crate::template::value::JsonError> {
     match value {
         Some(value) => go_json_string(value),

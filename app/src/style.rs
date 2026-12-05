@@ -1,56 +1,40 @@
-//! Where a run's output goes, and what it looks like there.
+//! Output routing and styling for `run`.
 //!
-//! Two terminals matter, not one. The answer goes to stdout and its bytes are
-//! never touched; everything else goes to stderr, and only its *presentation*
-//! depends on whether stderr is a terminal:
+//! The answer goes to stdout unchanged. Everything else goes to stderr, styled
+//! only when stderr is a terminal:
 //!
 //! | | stream | interactive | piped or redirected |
 //! | --- | --- | --- | --- |
 //! | the answer | stdout | the model's bytes | the model's bytes |
 //! | thinking, diagnostics, stats | stderr | dim, live | plain |
 //!
-//! So `mantle run ... > essay.md` and `mantle run ... | wl-copy` carry exactly
-//! what the model produced, while a terminal still shows the reasoning.
+//! Reasoning ends with a status line showing its token count and time.
 //!
-//! Thinking is shown rather than hidden: it streams dim as the model produces it,
-//! because that is the evidence for what the model is doing. What it must not do
-//! is run into the answer, so the block closes with a state line between the two,
-//! blank lines on either side, carrying the count and the clock once at the end
-//! rather than as a running commentary competing with the text.
-//!
-//! What this deliberately does not do: render Markdown, wrap text the model
-//! wrote, or take the alternate screen. A single-shot `run` is a stream to the
-//! terminal's own scrollback, and a renderer that reflows it makes the terminal
-//! and a redirect disagree about the same bytes.
+//! No Markdown rendering, wrapping or alternate screen: the terminal shows the
+//! same bytes as a redirect.
 
 use std::io::{IsTerminal, Write};
 use std::time::Instant;
 
 use crate::human;
 
-/// Dim, not a colour: it composites against whatever foreground the user's theme
-/// already chose, so it reads correctly on light and dark backgrounds alike.
+/// Dim rather than a colour, to suit light and dark themes.
 const DIM: &str = "\x1b[2m";
 const RESET: &str = "\x1b[0m";
 
-/// Everything printed for a run, and where each kind of it belongs.
-///
-/// Content never passes through here: it is written to stdout by the caller, so
-/// no formatting decision can touch it.
+/// Formats and routes everything `run` prints.
 pub struct Output {
     colour: bool,
-    /// Message-framing tokens to swallow, e.g. Inkling's `<|message_model|>`.
+    /// Framing tokens to strip, for example: `<|message_model|>`.
     framing: Vec<String>,
-    /// Set when the thinking block opens, so its cost is reported once.
+    /// When the thinking block opened.
     thinking: Option<Instant>,
     thinking_tokens: usize,
 }
 
 impl Output {
     pub fn detect() -> Self {
-        // The trace's presentation follows *stderr*, because that is where it
-        // goes. Judging it by stdout would silence the trace during a redirect
-        // that leaves the terminal attached.
+        // Styled output goes to stderr, so check stderr.
         let stderr_tty = std::io::stderr().is_terminal();
         Self {
             colour: colour_allowed(stderr_tty, no_color(), term_dumb()),
@@ -60,10 +44,7 @@ impl Output {
         }
     }
 
-    /// Tokens the model emits as structure rather than text.
-    ///
-    /// A family whose template wraps each content block in its own markers would
-    /// otherwise spill `<|message_model|><|content_text|>` into the answer.
+    /// Sets the framing tokens to strip from the answer.
     pub fn with_framing(mut self, framing: Vec<String>) -> Self {
         self.framing = framing;
         self
@@ -88,11 +69,8 @@ impl Output {
         std::borrow::Cow::Owned(cleaned)
     }
 
-    /// The answer. Always stdout, always the model's own bytes.
-    ///
-    /// The first content delta also closes the thinking block: that transition is
-    /// where the reasoning ends, and waiting for the end of generation left the
-    /// state line at the bottom of the answer.
+    /// Writes answer text to stdout, minus framing tokens. The first call
+    /// closes the thinking block.
     pub fn content(&mut self, text: &str) {
         self.end_thinking();
         let text = self.unframed(text);
@@ -100,7 +78,7 @@ impl Output {
         let _ = std::io::stdout().flush();
     }
 
-    /// One generated token's worth of reasoning, streamed as it arrives.
+    /// Writes reasoning text to stderr.
     pub fn reasoning(&mut self, text: &str) {
         self.thinking.get_or_insert_with(Instant::now);
         self.thinking_tokens += 1;
@@ -113,8 +91,7 @@ impl Output {
         let _ = err.flush();
     }
 
-    /// Closes the block: one state line, separated from the thoughts above and
-    /// the answer below.
+    /// Closes the thinking block with a status line.
     pub fn end_thinking(&mut self) {
         let Some(started) = self.thinking.take() else {
             return;
@@ -126,11 +103,9 @@ impl Output {
         }
     }
 
-    /// The run's figures: a dim table on a terminal, the plain line otherwise.
-    /// Both go to stderr, so a redirect keeps them out of the answer.
+    /// Prints the run statistics to stderr.
     pub fn summary(&self, summary: &RunSummary) {
-        // A blank line and a rule: without them the first row continues the
-        // answer's last line, and the figures read as part of the essay.
+        // Separate the statistics from the answer.
         let text = match self.colour {
             true => {
                 let block = format!("{}\n{}", rule(), render_summary(summary, true));
@@ -142,15 +117,14 @@ impl Output {
         let _ = std::io::stderr().flush();
     }
 
-    /// The thinking token count. Zero once the block has closed.
+    /// Thinking tokens so far; zero once the block has closed.
     pub fn thought_tokens(&self) -> usize {
         self.thinking_tokens
     }
 }
 
-/// The state line that closes a thinking block, or `None` if the model did not
-/// think at all. The blank lines on both sides are what keep it from reading as
-/// the last line of the reasoning or the first line of the answer.
+/// Returns the status line that closes a thinking block, or `None` if the
+/// model did not think.
 fn thought_block(tokens: usize, secs: f64) -> Option<String> {
     match tokens {
         0 => None,
@@ -162,15 +136,12 @@ fn thought_block(tokens: usize, secs: f64) -> Option<String> {
     }
 }
 
-/// A line that is not part of the answer. Always stderr, so `> essay.md` stays
-/// clean whether or not a terminal is attached.
+/// Prints a non-answer line to stderr.
 pub fn diagnostic(text: &str) {
     eprintln!("{text}");
 }
 
-/// A warning: the run continues, but the caller asked for something the model
-/// cannot do exactly as asked. Amber and dim, because it is information rather
-/// than a failure, and stderr so it never lands in a redirected answer.
+/// Prints a warning to stderr in dim amber.
 pub fn warning(text: &str) {
     let mut stderr = std::io::stderr();
     if colour_allowed(stderr.is_terminal(), no_color(), term_dumb()) {
@@ -185,7 +156,7 @@ fn rule() -> String {
     "─".repeat(58)
 }
 
-/// Everything a run reports about itself.
+/// Statistics for one run.
 pub struct RunSummary {
     pub gen_tps: f64,
     pub gen_tokens: usize,
@@ -195,14 +166,12 @@ pub struct RunSummary {
     pub prompt_secs: f64,
     pub total_secs: f64,
     pub context: usize,
-    /// Tokens the thinking block used. They are already inside `gen_tokens`.
+    /// Tokens used by the thinking block. Already counted inside `gen_tokens`.
     pub thought_tokens: usize,
 }
 
-/// The run's figures, one line when plain and a small table when styled.
-///
-/// The plain form is kept byte for byte: `scripts/extract_model_output.sh`
-/// filters it by prefix, and a log should not depend on who read it.
+/// Formats the run statistics: one line when plain, a table when styled.
+/// `scripts/extract_model_output.sh` parses the plain form.
 pub fn render_summary(summary: &RunSummary, colour: bool) -> String {
     let RunSummary {
         gen_tps,
@@ -222,14 +191,8 @@ pub fn render_summary(summary: &RunSummary, colour: bool) -> String {
              total {total_secs:.2}s, context {context}\n"
         );
     }
-    // Right-aligned columns read down the rate column, which is the figure a run
-    // is compared on. Styling is the caller's job, so this stays plain text.
-    //
-    // Each label says what it counts. `prefill` and `generate` are the two loops;
-    // `generate` covers every decoded token, so when the model thought it is
-    // larger than the answer and the note says why, rather than leaving two
-    // counters that cannot be reconciled. `wall` is the whole call. `context` is
-    // what the cache holds: the prompt plus the generated tokens.
+    // `generate` includes thinking tokens. `context` is prompt plus generated
+    // tokens.
     let generate = if thought_tokens > 0 {
         (
             "generate",
@@ -284,8 +247,7 @@ pub fn render_summary(summary: &RunSummary, colour: bool) -> String {
     out
 }
 
-/// Whether a terminal gets styling: it must be one, and the user must not have
-/// asked for plain output.
+/// Styling needs a terminal, with neither `NO_COLOR` nor `TERM=dumb` set.
 fn colour_allowed(is_terminal: bool, no_color: bool, term_dumb: bool) -> bool {
     is_terminal && !no_color && !term_dumb
 }

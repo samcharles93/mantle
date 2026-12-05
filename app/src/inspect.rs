@@ -1,10 +1,9 @@
 //! `mantle inspect`: read-only view of an MCF container.
 //!
-//! Port of `cmd/mantle/inspect.go`. Output is byte-identical to the Go binary,
-//! including its quirks: the strict `tokenizer.json` summary parse that drops
-//! every field on a single type mismatch, the section-relative tensor dump
-//! offset, and the `%g`/`%q` formatting rules. Everything goes to stdout in one
-//! write; diagnostics use Go's `error: ...` text on stderr with exit status 1.
+//! The output format is stable, including two quirks: the `tokenizer.json`
+//! summary is dropped entirely on any type mismatch, and the tensor dump offset
+//! is relative to the tensor data section. Output goes to stdout in one write;
+//! errors go to stderr as `error: ...` with exit status 1.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,12 +16,13 @@ use mcf::{DType, File, QuantInfo, QuantRecord, SectionType, TensorIndex, gq_name
 use serde_json::{Map, Value};
 
 #[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("model-arg").args(["model_pos", "model"]).required(true)))]
 pub struct InspectArgs {
     /// Path to the .mcf model
     #[arg(index = 1, value_name = "MODEL")]
     pub model_pos: Option<PathBuf>,
 
-    /// Path to the .mcf model (same argument as the positional)
+    /// Path to the .mcf model
     #[arg(short = 'm', long = "model")]
     pub model: Option<PathBuf>,
 
@@ -192,11 +192,7 @@ pub fn run(mut args: InspectArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let model = crate::either("inspect", args.model_pos.take(), args.model.take(), "model")
-        .map_err(Exit)?
-        .ok_or_else(|| {
-            Exit("error: inspect: missing the model path (positionally, or with --model)".into())
-        })?;
+    let model = crate::required(args.model_pos.take(), args.model.take());
     let model = model.as_path();
     let shown = model.to_string_lossy();
     let meta = std::fs::metadata(model).map_err(|err| {
@@ -221,7 +217,7 @@ pub fn run(mut args: InspectArgs) -> Result<(), Box<dyn std::error::Error>> {
     out.line(&format!("File: {base} ({})", format_bytes(meta.len())));
     print_header(&mut out, &file);
 
-    // A missing or unreadable section reads as empty, like Go's nil slice.
+    // A missing or unreadable section reads as empty.
     let data = |ty: SectionType| -> &[u8] {
         file.section(ty)
             .and_then(|s| file.section_data(s).ok())
@@ -399,7 +395,7 @@ fn any_string(v: Option<&Value>) -> String {
     v.and_then(Value::as_str).unwrap_or_default().to_owned()
 }
 
-/// JSON numbers are float64 in Go; `int(float64)` truncates toward zero.
+/// Truncates a JSON number toward zero.
 fn any_int(v: Option<&Value>) -> i64 {
     v.and_then(Value::as_f64).map_or(0, |f| f as i64)
 }
@@ -567,7 +563,7 @@ struct TokenizerSummary {
     chat_template: String,
 }
 
-/// Fields Go reads from `tokenizer.json` into its typed struct.
+/// The `tokenizer.json` fields the summary reads.
 struct TokJsonCounts {
     tokenizer_type: String,
     vocab: BTreeMap<String, i64>,
@@ -576,8 +572,7 @@ struct TokJsonCounts {
     special: usize,
 }
 
-/// Go decodes into a typed struct and the caller discards everything on any
-/// error, so one type mismatch anywhere yields `None`.
+/// Returns `None` if any field has the wrong type.
 fn parse_tokenizer_json_strict(raw: &[u8]) -> Option<TokJsonCounts> {
     let root = serde_json::from_slice::<Value>(raw).ok()?;
     let mut out = TokJsonCounts {
@@ -658,7 +653,7 @@ fn parse_tokenizer_json_strict(raw: &[u8]) -> Option<TokJsonCounts> {
     Some(out)
 }
 
-/// Go's typed decode keeps every field that matches and skips the rest.
+/// Keeps every field that matches and skips the rest.
 fn lenient_string(m: &Map<String, Value>, key: &str) -> String {
     m.get(key)
         .and_then(Value::as_str)
@@ -924,7 +919,7 @@ fn print_tensor_dump(out: &mut Out, name: &str, index_bytes: &[u8], data: &[u8])
     out.line(&format!("Offset: {}", entry.data_off));
     out.line(&format!("Size: {}", entry.data_size));
 
-    // The Go dump indexes the tensor data section with the entry offset as is.
+    // The entry offset is used as is, relative to the tensor data section.
     let wanted_end = entry.data_off.wrapping_add(entry.data_size);
     if (data.len() as u64) < wanted_end {
         out.line(&format!(
@@ -978,7 +973,7 @@ fn print_vocab(out: &mut Out, tok_json: &[u8], vocab_json: &[u8], limit: i64) {
     out.section("Vocab");
     let mut entries: BTreeMap<String, i64> = BTreeMap::new();
     if !vocab_json.is_empty() {
-        // Go skips values that are not integers and keeps the rest.
+        // Skip values that are not integers.
         if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(vocab_json) {
             for (tok, id) in map {
                 if let Some(id) = id.as_i64() {
@@ -997,8 +992,7 @@ fn print_vocab(out: &mut Out, tok_json: &[u8], vocab_json: &[u8], limit: i64) {
     }
     let mut by_id: Vec<(i64, &str)> = entries.iter().map(|(t, &id)| (id, t.as_str())).collect();
     by_id.sort_by_key(|&(id, _)| id);
-    // Duplicate ids repeat one token: Go's inverse map keeps whichever
-    // insertion ran last, which is random there and the last key here.
+    // For duplicate ids, the last key wins.
     let mut inverse: BTreeMap<i64, &str> = BTreeMap::new();
     for &(id, tok) in &by_id {
         inverse.insert(id, tok);
@@ -1019,7 +1013,7 @@ fn print_vocab(out: &mut Out, tok_json: &[u8], vocab_json: &[u8], limit: i64) {
 }
 
 // ---------------------------------------------------------------------------
-// Formatting helpers that mirror Go's fmt verbs
+// Formatting helpers
 
 fn print_header(out: &mut Out, file: &File) {
     let h = file.header();
@@ -1066,7 +1060,7 @@ fn section_type_name(t: SectionType) -> String {
         SectionType::TOKENIZER_CONFIG_JSON => "TokenizerConfigJSON",
         SectionType::VOCAB_JSON => "VocabJSON",
         SectionType::MERGES_TXT => "MergesTXT",
-        // Go's table stops here; later section types print as raw hex.
+        // Later section types print as raw hex.
         _ => return format!("Section0x{:04x}", t.0),
     };
     name.to_owned()
@@ -1103,7 +1097,7 @@ pub(crate) fn dtype_name(dt: u16) -> String {
     name.to_owned()
 }
 
-/// Go's `%g` with shortest precision, from Rust's shortest `{:e}` rendering.
+/// `%g` with the shortest precision, built from Rust's shortest `{:e}`.
 fn go_g(exp_form: &str, nan: bool, inf: bool, neg: bool) -> String {
     if nan {
         return "NaN".to_owned();
@@ -1163,9 +1157,9 @@ fn fmt_g32(v: f32) -> String {
     )
 }
 
-/// When the exact value sits on the midpoint between the shortest digits and
-/// the same digits with the last one lowered, Go keeps the even neighbour and
-/// Rust rounds up. `v` is exact in f64 for both float widths.
+/// When the value is exactly halfway between the shortest digits and the same
+/// digits with the last one lowered, pick the even one (Rust rounds up). `v` is
+/// exact in f64 for both float widths.
 fn shortest_even(exp_form: String, v: f64) -> String {
     if !v.is_finite() || v == 0.0 {
         return exp_form;
@@ -1201,9 +1195,9 @@ fn shortest_even(exp_form: String, v: f64) -> String {
     format!("{sign}{}{point}{}e{exp}", &lowered[..1], &lowered[1..])
 }
 
-/// Approximation of Go's `unicode.IsPrint` for non-ASCII runes: letters,
-/// marks, numbers, punctuation and symbols print; control, format, separator,
-/// private-use and non-character code points do not.
+/// Whether a non-ASCII character is printable: letters, marks, numbers,
+/// punctuation and symbols are; control, format, separator, private-use and
+/// non-characters are not.
 fn go_is_print(c: char) -> bool {
     if c.is_ascii() {
         return (' '..='~').contains(&c);
@@ -1218,7 +1212,7 @@ fn go_is_print(c: char) -> bool {
     !hidden
 }
 
-/// Go's `%q` (`strconv.Quote`).
+/// Double-quotes `s`, escaping non-printable characters.
 pub(crate) fn go_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -1245,7 +1239,7 @@ pub(crate) fn go_quote(s: &str) -> String {
     out
 }
 
-/// Go's `os.PathError` text for the errors a missing or unreadable path hits.
+/// Short lowercase text for common file errors.
 pub(crate) fn go_io_message(err: &std::io::Error) -> String {
     match err.raw_os_error() {
         Some(2) => "no such file or directory".to_owned(),
@@ -1257,7 +1251,7 @@ pub(crate) fn go_io_message(err: &std::io::Error) -> String {
     }
 }
 
-/// Go's mcf sentinel errors carry no detail; Rust's add a reason.
+/// MCF error text without the detail.
 fn go_mcf_message(err: &mcf::McfError) -> String {
     match err {
         mcf::McfError::Corrupt(_) => "corrupt MCF file".to_owned(),

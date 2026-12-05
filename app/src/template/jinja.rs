@@ -1,29 +1,20 @@
-//! The template engine.
+//! The Jinja template engine, using `minijinja`.
 //!
-//! Models ship a Jinja chat template, and honouring it is the only way to support
-//! the variables a checkpoint declares (`enable_thinking`, `reasoning_effort`, its
-//! own tool format) without a renderer per model. This module evaluates the source
-//! with `minijinja`.
+//! ## Additions for HuggingFace templates
 //!
-//! ## What a HuggingFace template needs beyond stock Jinja
-//!
-//! - `{% generation %}…{% endgeneration %}`: a block tag from the training path
-//!   that marks the assistant span for token masking. It is not a Jinja tag, so
-//!   the source is rewritten before evaluation; for prompt rendering the block is
-//!   pure passthrough and its inner content is what the reference emits.
-//! - `raise_exception(msg)`: templates validate their own inputs with it. Here it
-//!   becomes a render error, which is what lets a wrong effort value be caught and
-//!   reported rather than silently ignored.
-//! - `strftime_now(fmt)`: a date, with the same fixed-date discipline as
-//!   [`crate::template::RenderOptions::today`].
-//! - `tojson`: `json` with `ensure_ascii=False` separation rules closest to HF's.
+//! - `{% generation %}…{% endgeneration %}`: a training-only tag. It is removed
+//!   before evaluation and its body kept.
+//! - `raise_exception(msg)`: becomes a render error, so an invalid effort value
+//!   is reported.
+//! - `strftime_now(fmt)`: the date, fixed by
+//!   [`crate::template::RenderOptions::today`] when set.
+//! - `tojson`: JSON with HuggingFace's separators and `ensure_ascii=False`.
 //!
 //! ## Effort
 //!
-//! `reasoning_effort` is passed through as the caller typed it. Templates disagree
-//! about its type — some compare it to a name, others require a float and raise
-//! otherwise — so [`effort_note`] classifies the template by reading its source and
-//! says what was used instead when the caller's value cannot be.
+//! `reasoning_effort` is passed through as typed. Some templates compare it to
+//! names and others require a number, so [`effort_note`] reads the template
+//! and converts the value when needed.
 
 use std::collections::BTreeMap;
 
@@ -36,9 +27,8 @@ use crate::template::error::RenderError;
 use crate::template::types::{Message, RenderOptions};
 use crate::template::value::Value;
 
-/// Levels accepted on the command line, with the float each means to a template
-/// that wants a number. The mid-points are deliberate: they land in the middle of
-/// each band the inverse mapping uses, so a round trip is stable.
+/// Command-line levels and the number each maps to. Each number is the middle
+/// of its band in [`float_level`], so converting back gives the same level.
 const LEVELS: [(&str, f64); 6] = [
     ("minimal", 0.1),
     ("low", 0.3),
@@ -56,8 +46,7 @@ fn level_float(level: &str) -> Option<f64> {
         .map(|(_, value)| *value)
 }
 
-/// The level a float means: the band it falls in, so `0.45` is `low` and `0.55`
-/// is `medium`.
+/// The level whose band contains `value`: `0.45` is `low`, `0.55` is `medium`.
 fn float_level(value: f64) -> &'static str {
     match value {
         v if v < 0.2 => "minimal",
@@ -70,9 +59,8 @@ fn float_level(value: f64) -> &'static str {
 }
 
 /// A template context: a map the engine can look up by key.
-///
-/// `minijinja::Value::from_iter` builds a *sequence*, so a map built that way
-/// answers every lookup with undefined.
+/// (`minijinja::Value::from_iter` builds a sequence, whose lookups all return
+/// undefined.)
 #[derive(Debug)]
 struct ContextMap(BTreeMap<String, MjValue>);
 
@@ -89,8 +77,8 @@ impl Object for ContextMap {
         self.0.get(key).cloned()
     }
 
-    /// Python dict access: every template in the corpus reads a message with
-    /// `message.get("content")`, which Jinja2 supports natively.
+    /// Python dict `.get()`: templates read messages with
+    /// `message.get("content")`.
     fn call_method(
         self: &Arc<Self>,
         _state: &mut minijinja::State<'_, '_>,
@@ -141,10 +129,9 @@ fn map_value(map: BTreeMap<String, MjValue>) -> MjValue {
 /// How a template wants `reasoning_effort`.
 #[derive(Clone, Debug, PartialEq)]
 enum EffortKind {
-    /// The template never mentions it, so nothing it is given can matter.
+    /// The template does not use it.
     Unused,
-    /// Named levels: the template compares it against quoted literals, and these
-    /// are the literals it names.
+    /// Named levels: the quoted literals the template compares it with.
     Named(Vec<String>),
     /// A number, optionally with the range the template documents.
     Number(Option<(f64, f64)>),
@@ -155,8 +142,7 @@ fn effort_kind(template: &str) -> EffortKind {
     if !template.contains("reasoning_effort") && !template.contains("reasoning_strength") {
         return EffortKind::Unused;
     }
-    // Named levels appear as comparisons against quoted literals, optionally
-    // negated (`!=`). Every such literal is a value the template distinguishes.
+    // Named levels are quoted literals compared with `==` or `!=`.
     let mut names: Vec<String> = Vec::new();
     for pattern in ["reasoning_effort == \"", "reasoning_effort == '"] {
         let mut rest = template;
@@ -174,7 +160,7 @@ fn effort_kind(template: &str) -> EffortKind {
     if !names.is_empty() {
         return EffortKind::Named(names);
     }
-    // A documented range, as Inkling states in its own error text.
+    // A documented range, as in Inkling's error text.
     let range = template
         .find('[')
         .and_then(|at| {
@@ -191,12 +177,8 @@ fn effort_kind(template: &str) -> EffortKind {
     EffortKind::Number(range)
 }
 
-/// What to pass to the template, and what to tell the caller when it is not what
-/// they asked for.
-///
-/// Returns `(value, note)`. `value` is the string handed to the engine; `note` is
-/// one line in the house style — what the template wants, what was used, and the
-/// request it replaces.
+/// Returns the value to pass to the template, and a warning if it differs
+/// from the request.
 pub fn effort_note(template: &str, requested: &str) -> (String, Option<String>) {
     let requested = requested.trim();
     let kind = effort_kind(template);
@@ -236,10 +218,9 @@ pub fn effort_note(template: &str, requested: &str) -> (String, Option<String>) 
             if names.iter().any(|n| n.eq_ignore_ascii_case(requested)) {
                 return (requested.to_string(), None);
             }
-            // A name the template does not compare against is *not* the same as a
-            // name it rejects: every template in the corpus treats "not this
-            // literal" as the other branch, so coercing to the nearest name would
-            // invert the request. Pass it through and say what it will mean.
+            // Pass through a name the template does not compare against.
+            // Templates treat "not this literal" as the other branch, so the
+            // nearest name could invert the request.
             (
                 requested.to_string(),
                 Some(format!(
@@ -303,20 +284,19 @@ fn level_list() -> String {
         .join(", ")
 }
 
-/// `0.30` prints as `0.3`, so a coerced value reads like one a user would type.
+/// Formats a number without trailing zeros: `0.30` prints as `0.3`.
 fn trim_float(value: f64) -> String {
     let text = format!("{value:.2}");
     let trimmed = text.trim_end_matches('0').trim_end_matches('.');
     match trimmed.contains('.') {
         true => trimmed.to_string(),
-        // `0.0` must not print as `0`, so a range still reads as a range.
+        // Keep `0.0`, not `0`.
         false => format!("{trimmed}.0"),
     }
 }
 
-/// HuggingFace's `{% generation %}` block is a training-path marker that Jinja
-/// does not know. For prompt rendering its content is what the reference emits, so
-/// the tags are removed and the body stays.
+/// Removes `{% generation %}` tags and keeps their body. The tag marks training
+/// spans, and Jinja does not know it.
 fn strip_generation_tags(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
@@ -348,8 +328,7 @@ fn strip_generation_tags(source: &str) -> String {
 pub(crate) fn render(opts: &RenderOptions<'_>) -> Result<String, RenderError> {
     let source = strip_generation_tags(opts.template);
     let mut env = Environment::new();
-    // HuggingFace templates assume Jinja's `trim_blocks`/`lstrip_blocks`, which is
-    // how the reference renders them.
+    // HuggingFace templates assume `trim_blocks` and `lstrip_blocks`.
     env.set_syntax(
         minijinja::syntax::SyntaxConfig::builder()
             .trim_blocks(true)
@@ -393,8 +372,7 @@ pub(crate) fn render(opts: &RenderOptions<'_>) -> Result<String, RenderError> {
         "add_generation_prompt".to_string(),
         MjValue::from(opts.add_generation_prompt),
     );
-    // `enable_thinking` is the name every template in the corpus uses; the
-    // negated alias is accepted because some spell it that way.
+    // Also set the negated form, which some templates use instead.
     context.insert(
         "enable_thinking".to_string(),
         MjValue::from(!opts.disable_thinking),
@@ -415,8 +393,8 @@ pub(crate) fn render(opts: &RenderOptions<'_>) -> Result<String, RenderError> {
     Ok(rendered)
 }
 
-/// A number when the text parses as one, otherwise a string: a template that wants
-/// a float must not receive `0.45` as text.
+/// A number if the text parses as one, otherwise a string, so a template that
+/// wants a float gets one.
 fn effort_value(text: &str) -> MjValue {
     match text.parse::<f64>() {
         Ok(number) => MjValue::from(number),
@@ -471,8 +449,8 @@ fn messages(messages: &[Message]) -> MjValue {
 }
 
 fn tools(tools: &[Value]) -> MjValue {
-    // An empty sequence, not `none`: templates guard with `is defined` and then
-    // take `| length`, and `none` is defined but has no length.
+    // An empty sequence, not `none`: templates check `is defined` and then
+    // take `| length`.
     MjValue::from_iter(tools.iter().map(from_value))
 }
 
@@ -492,9 +470,7 @@ fn from_value(value: &Value) -> MjValue {
     }
 }
 
-/// `tojson`. The crate's own JSON writer already reproduces Go's encoding, which
-/// is what the templates were written against, so the engine value is converted
-/// back to it and encoded once.
+/// `tojson`, encoded with the crate's JSON writer.
 fn to_json(value: &MjValue) -> Option<String> {
     if value.is_none() || value.is_undefined() {
         return Some("null".to_string());
@@ -599,8 +575,7 @@ mod tests {
 
     #[test]
     fn a_level_reaches_a_number_template_as_its_float() {
-        // The template mentions effort without naming any level, so it wants a
-        // number: `low` cannot reach it as text.
+        // Effort is mentioned but no level is named, so it wants a number.
         let mut options = opts("{{ reasoning_effort }}");
         options.reasoning_effort = Some("low".to_string());
         assert_eq!(render(&options).expect("render"), "0.3");
@@ -657,9 +632,8 @@ mod tests {
 
     #[test]
     fn a_name_a_named_template_does_not_distinguish_is_passed_through() {
-        // Granite compares to "low" and appends its effort hint only for that
-        // literal, so anything else already means "more effort". Coercing "max"
-        // to "low" would invert the request.
+        // Granite only checks for "low"; anything else already means more
+        // effort. Converting "max" to "low" would invert the request.
         let template = "{% set low_effort = reasoning_effort == \"low\" %}";
         let (value, note) = effort_note(template, "max");
         assert_eq!(value, "max");

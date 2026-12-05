@@ -31,3 +31,11 @@ traces/
 __pycache__/
 *.pyc
 .crew/
+
+# Vale: synced packages are build output; vocabularies and the AI style are source.
+styles/*
+!styles/config/
+styles/config/grammars/
+styles/config/models/
+!styles/AI/
+!styles/Mantle/

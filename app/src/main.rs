@@ -55,23 +55,14 @@ struct Cli {
     command: Commands,
 }
 
-/// Coalesce an argument that a command accepts both positionally and by flag.
-///
-/// Both forms reach the same struct field's value; giving both is an error so
-/// neither silently wins. `None` means nobody supplied it, which is only an
-/// error where the command needs the value.
-pub(crate) fn either<T>(
-    command: &str,
-    positional: Option<T>,
-    flag: Option<T>,
-    flag_name: &str,
-) -> Result<Option<T>, String> {
-    match (positional, flag) {
-        (Some(_), Some(_)) => Err(format!(
-            "{command}: give the value once, positionally or with --{flag_name}"
-        )),
-        (positional, flag) => Ok(positional.or(flag)),
-    }
+/// Returns the positional value or the flag value. Clap rejects giving both.
+pub(crate) fn either<T>(positional: Option<T>, flag: Option<T>) -> Option<T> {
+    positional.or(flag)
+}
+
+/// [`either`] for an argument that clap requires.
+pub(crate) fn required<T>(positional: Option<T>, flag: Option<T>) -> T {
+    either(positional, flag).expect("clap requires one of the positional and the flag")
 }
 
 #[derive(Subcommand, Debug)]
@@ -83,21 +74,28 @@ enum Commands {
     /// Quantise an existing .mcf
     #[command(alias = "quant")]
     Quantize(quantize::QuantizeArgs),
-    /// Measure what each candidate quantisation costs every tensor, for
-    /// allocation
+    /// Test how much each quantisation method would degrade each weight matrix
+    ///
+    /// Step 1 of mixed quantisation. Records each weight matrix's size and
+    /// error under each method. Pass the output to `mantle allocate`.
     Probe(probe::ProbeArgs),
-    /// Choose one quantisation method per tensor under a byte budget
+    /// Choose a quantisation method for each weight matrix to fit a size budget
+    ///
+    /// Step 2 of mixed quantisation. Picks the methods with the least error
+    /// that fit the budget. Pass the output to `mantle quantize --assignments`.
     #[command(alias = "alloc")]
     Allocate(allocate::AllocateArgs),
-    /// Pack a Safetensors model directory into a single .mcf file
-    /// (compressed-tensors pack-quantized checkpoints import as gq* without
-    /// re-quantizing)
+    /// Pack a safetensors model directory into a .mcf file
+    ///
+    /// Imports compressed-tensors `pack-quantized` checkpoints as gq* without
+    /// re-quantizing.
     Pack(pack::PackArgs),
     /// Run standardized performance benchmarks
     #[command(alias = "bench")]
     Benchmark(benchmark::BenchmarkArgs),
-    /// Compare a model's next-token distributions with a reference model over
-    /// a text (KL, top-1 agreement, perplexity)
+    /// Compare a model's next-token predictions with a reference model
+    ///
+    /// Reports KL divergence, top-1 agreement and perplexity over a text file.
     #[command(alias = "cmp")]
     Compare(compare::CompareArgs),
     /// Show high-level metadata for an .mcf model
@@ -115,16 +113,17 @@ enum Commands {
 
 /// Arguments for `mantle run`.
 #[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("model-arg").args(["model_pos", "model"]).required(true)))]
 struct RunArgs {
     /// Path to the .mcf model
     #[arg(index = 1, value_name = "MODEL")]
     model_pos: Option<PathBuf>,
 
-    /// Path to the .mcf model (same argument as the positional)
+    /// Path to the .mcf model
     #[arg(short = 'm', long = "model")]
     model: Option<PathBuf>,
 
-    /// Path to directory containing .mcf models
+    /// Directory containing .mcf models
     #[arg(long = "models-path", alias = "path", env = "MANTLE_MODELS_DIR")]
     models_path: Option<String>,
 
@@ -132,7 +131,7 @@ struct RunArgs {
     #[arg(index = 2, value_name = "PROMPT")]
     prompt_pos: Option<String>,
 
-    /// User prompt (same argument as the positional)
+    /// User prompt
     #[arg(long, default_value = "")]
     prompt: String,
 
@@ -144,7 +143,7 @@ struct RunArgs {
     #[arg(short = 'n', long = "steps", default_value_t = 128)]
     steps: i64,
 
-    /// Loop passes for a looped model; defaults to the checkpoint's count
+    /// Loop count for a looped model; defaults to the model's value
     #[arg(long = "loops")]
     loops: Option<usize>,
 
@@ -178,14 +177,11 @@ struct RunArgs {
     )]
     max_context: usize,
 
-    /// Execution backend. `auto` takes CUDA when the binary was built with it,
-    /// a device is present and the model fits the device path, else CPU; `cuda`
-    /// requires a device but falls back to CPU for architectures with no device
-    /// path.
+    /// Execution backend. `auto` uses CUDA when possible, otherwise the CPU
     #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda"])]
     backend: String,
 
-    /// KV cache type (`f32`, `f16`, or `q8` on CPU; `f16` for `f32`/`f16` or `q8` on CUDA)
+    /// KV cache precision; CUDA treats f32 as f16
     #[arg(long = "cache-type", default_value = "f32", value_parser = ["f32", "f16", "q8"])]
     cache_type: String,
 
@@ -205,14 +201,12 @@ struct RunArgs {
     #[arg(long = "reasoning-budget", default_value_t = -1)]
     reasoning_budget: i32,
 
-    /// Reasoning effort for the model's template: a level (`minimal`, `low`,
-    /// `medium`, `high`, `xhigh`, `max`) or a number. A template that wants the
-    /// other kind is coerced, and says so.
+    /// Reasoning effort: `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or a
+    /// number
     #[arg(long = "reasoning-effort", alias = "effort", value_name = "LEVEL")]
     reasoning_effort: Option<String>,
 
-    /// Render the template as if thinking were disabled, for models whose
-    /// template declares `enable_thinking`.
+    /// Disable thinking, if the model supports it
     #[arg(long = "no-thinking", alias = "no-reasoning")]
     no_thinking: bool,
 
@@ -240,7 +234,8 @@ struct RunArgs {
     #[arg(long = "draft-tokens", default_value_t = 0)]
     draft_tokens: usize,
 
-    /// Confidence threshold for accepting a drafted token the target rejects; 0 is exact rejection sampling
+    /// Also accept rejected draft tokens with at least this confidence (0 to
+    /// 1); 0 disables
     #[arg(long = "draft-confidence", default_value_t = 0.0)]
     draft_confidence: f64,
 
@@ -248,7 +243,7 @@ struct RunArgs {
     #[arg(long = "image")]
     image: Vec<PathBuf>,
 
-    /// Path to a video: a directory of frame images (sorted by name) or one image file, attached as a video; repeatable
+    /// Video to attach: a directory of frame images or one image; repeatable
     #[arg(long = "video")]
     video: Vec<PathBuf>,
 
@@ -315,17 +310,17 @@ fn main() {
     }
 }
 
-/// Where to load the model: the flags `run` and `benchmark` share.
+/// Model loading options shared by `run` and `benchmark`.
 pub(crate) struct BackendRequest<'a> {
     pub(crate) model: &'a Path,
     pub(crate) tokenizer_paths: &'a TokenizerPaths,
     pub(crate) backend: &'a str,
     pub(crate) max_context: usize,
-    /// The reason this request has no device path, if it has none.
+    /// Reason the model must run on the CPU, if any.
     pub(crate) cpu_only: Option<&'static str>,
 }
 
-/// What both commands need once the container is open.
+/// The loaded model, tokenizer and config sections.
 pub(crate) struct Prepared {
     pub(crate) engine: Engine,
     pub(crate) tokenizer: Tokenizer,
@@ -367,20 +362,19 @@ pub(crate) fn prepare_model(
     })
 }
 
-/// Resolve `run`'s model and prompt from either form, leaving the prompt set.
-fn coalesce_run(cli: &mut RunArgs) -> Result<PathBuf, Box<dyn std::error::Error>> {
+/// Returns the model path and sets `cli.prompt`, from either form of each.
+fn coalesce_run(cli: &mut RunArgs) -> PathBuf {
     cli.prompt = cli
         .prompt_pos
         .take()
         .unwrap_or_else(|| std::mem::take(&mut cli.prompt));
-    either("run", cli.model_pos.take(), cli.model.take(), "model")?
-        .ok_or_else(|| "run: missing the model path (positionally, or with --model)".into())
+    required(cli.model_pos.take(), cli.model.take())
 }
 
 fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config::load_config();
     config::apply_run_config(&mut cli, &cfg, |id| config::was_set(matches, id));
-    let model = coalesce_run(&mut cli)?;
+    let model = coalesce_run(&mut cli);
     let model_flag = model.to_string_lossy();
     let model = paths::resolve_model_path(Some(&model_flag), cli.models_path.as_deref())?;
     let media = load_media(&cli)?;
@@ -420,11 +414,11 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
         None => Vec::new(),
     };
 
-    // A template the engine cannot evaluate still renders through a ported
-    // renderer, and the prompt then differs from the model's own: say so.
+    // Warn when the template falls back to a built-in renderer, whose prompt
+    // may differ.
     mantle_app::template::set_fallback_reporter(|err| {
         style::warning(&format!(
-            "model template could not be evaluated ({err}); rendered with the ported renderer instead."
+            "could not evaluate the model's chat template ({err}); using the built-in renderer instead"
         ))
     });
     let (prompt_text, display) = if cli.no_template {
@@ -455,17 +449,15 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
         (rendered.text, rendered.display)
     };
 
-    // A template with a thinking switch ends the generation prompt with the open
-    // tag (`template/render_chatml.rs`), so the splitter starts inside the
-    // block. Without a template there is no such tag even though a model may
-    // still close one; the splitter then treats the close tag as framing.
+    // A template with a thinking switch ends the prompt with the open tag, so
+    // generation starts inside the thinking block.
     let prompt_opened_thinking = prompt_text
         .trim_end()
         .to_ascii_lowercase()
         .ends_with("<think>");
     let token_ids: Vec<u32> = tokenizer.encode(&prompt_text)?;
     if cli.show_tokens {
-        // A diagnostic: it must not land in a redirected answer.
+        // Stderr, to keep it out of redirected output.
         style::diagnostic(&format!(
             "Input tokens ({}): {token_ids:?}",
             token_ids.len()
@@ -481,7 +473,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
     );
 
     let decoder = TokenizerDecoder(&tokenizer);
-    // A single arm without the `cuda` feature; the match is the cfg seam.
+    // Without the `cuda` feature this match has a single arm.
     #[allow(clippy::infallible_destructuring_match)]
     let instance = match engine {
         Engine::Cpu(instance) => instance,
@@ -499,8 +491,8 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
         }
     };
 
-    // The towers encode on the CPU, so the media path is resolved here, before
-    // the instance moves into a driver.
+    // Expand media before `instance` moves into the runner. The encoders are
+    // CPU-only.
     let expanded = if media.is_empty() {
         None
     } else {
@@ -568,10 +560,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
     }
 }
 
-/// Why a run has no device backend, when it has none.
-///
-/// Media prompts are refused on the device rather than run as text: the towers
-/// and the embedding splice are CPU paths.
+/// Returns why this run cannot use CUDA. The media encoders are CPU-only.
 fn cpu_only(cli: &RunArgs) -> Option<&'static str> {
     if cli.draft_model.is_some() {
         return Some("--draft-model runs on the CPU backend only");
@@ -582,7 +571,7 @@ fn cpu_only(cli: &RunArgs) -> Option<&'static str> {
     None
 }
 
-/// Reads the media the flags name, in flag order.
+/// Reads the --image, --video and --audio files.
 fn load_media(cli: &RunArgs) -> Result<MediaInput, Box<dyn std::error::Error>> {
     let mut media = MediaInput::default();
     for path in &cli.image {
@@ -637,12 +626,8 @@ fn video_frames(path: &Path) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>>
         .collect()
 }
 
-/// The sampler a run starts with: the flag, else the model's
-/// `generation_config`, else Go's default.
-///
-/// `min_p` is the one sampling key `run` takes from the config file. Go applies
-/// it inline under an `IsSet("min-p")` guard, after the `ResolveRequest` that
-/// discards the config's temperature, top-k, top-p and repeat penalty.
+/// Builds the sampler settings from the flags, then the model's
+/// `generation_config`, then defaults. Only `min_p` comes from the config file.
 fn sampler_config(
     cli: &RunArgs,
     cfg: &config::Config,
@@ -671,7 +656,7 @@ fn sampler_config(
     }
 }
 
-/// The model a run executes on, chosen once before the prompt is built.
+/// The loaded model and the backend it runs on.
 enum Engine {
     Cpu(Box<mantle_engine::runtime::Instance>),
     #[cfg(feature = "cuda")]
@@ -696,12 +681,10 @@ enum CudaLoadError {
     Failed(Box<dyn std::error::Error>),
 }
 
-/// Decide whether a CUDA load error falls back to the CPU or aborts loading.
+/// Decides whether a CUDA load failure falls back to the CPU or is an error.
 ///
-/// Per ADR-015, a model outside the device subset (`Unsupported`) explains why
-/// on stderr and runs on the CPU even under `--backend cuda`. Hard build,
-/// device, memory and container errors (`Failed`) remain errors under
-/// `--backend cuda` and fall back to the CPU under `--backend auto`.
+/// `Unsupported` always falls back (ADR-015). `Failed` falls back under `auto`
+/// and is an error under `cuda`.
 fn resolve_cuda_fallback(
     backend: &str,
     cuda_built: bool,
@@ -715,8 +698,7 @@ fn resolve_cuda_fallback(
         CudaLoadError::Failed(error) if backend == "cuda" => Err(error),
         CudaLoadError::Failed(error) => Ok(Some(match cuda_built {
             true => format!("backend {label}: using CPU ({error})"),
-            // A CPU-only build cannot honour either backend, and staying silent
-            // about it costs whole measurement runs that look like CPU results.
+            // Warn, or CPU results get mistaken for GPU results.
             false => format!(
                 "backend {label}: this build has no CUDA (just build-cuda); \
                  running on the CPU"
@@ -725,13 +707,8 @@ fn resolve_cuda_fallback(
     }
 }
 
-/// Resolve `--backend` and load the model on it.
-///
-/// Under `cuda`, models whose architecture or layer features have no device
-/// path explain why on stderr and fall back to the CPU (ADR-015); build,
-/// device, memory and load failures remain errors. `auto` falls back to the CPU
-/// on any device error (printing the reason when CUDA is built in). DSpark
-/// drafting is CPU-only.
+/// Loads the model on the `--backend` backend. See [`resolve_cuda_fallback`]
+/// for when CUDA falls back to the CPU.
 fn load_engine(
     req: &BackendRequest<'_>,
     load_opts: &LoadOptions,
@@ -776,8 +753,7 @@ fn kv_dtype(name: &str) -> KvDtype {
 fn device_kv_type(cache_type: KvDtype) -> mantle_cuda::DeviceKvType {
     match cache_type {
         KvDtype::Q8 => mantle_cuda::DeviceKvType::Q8,
-        // Device caches do not have an f32 layout; the default f32 flag maps to
-        // f16 on device so `--backend cuda` works without requiring `--cache-type f16`.
+        // CUDA has no f32 KV cache.
         KvDtype::F16 | KvDtype::F32 => mantle_cuda::DeviceKvType::F16,
     }
 }
@@ -811,7 +787,7 @@ fn load_cuda(_req: &BackendRequest<'_>, _load_opts: &LoadOptions) -> Result<Engi
     ))
 }
 
-/// Why the last prompt pass ran one token at a time, if it did.
+/// Returns why the last prefill ran one token at a time.
 fn prefill_fallback<M: GenModel>(model: &M) -> Option<String> {
     model
         .prefill_fallback()
@@ -831,7 +807,7 @@ fn generate<M: GenModel, D: GenDecoder>(
     let started = Instant::now();
     let mut stdout = std::io::stdout();
     let reasoning_enabled = !cli.reasoning_format.eq_ignore_ascii_case("none");
-    // What the template says about its own framing, else the ChatML default.
+    // Thinking tags from the template, else the architecture's defaults.
     let tags = match (&display.thinking_open, &display.thinking_close) {
         (Some(open), Some(close)) => {
             mantle_decoding::reasoning::ThinkTags::new(open.clone(), close.clone())
@@ -839,8 +815,7 @@ fn generate<M: GenModel, D: GenDecoder>(
         _ => mantle_decoding::reasoning::ThinkTags::for_arch(&display_arch),
     };
     let mut splitter = if prompt_opened_thinking {
-        // The chat template ended the generation prompt with the open tag, so the
-        // stream carries the reasoning and the close tag but never the open one.
+        // The prompt ends with the open tag.
         let mut splitter = Splitter::with_tags(tags);
         splitter.start_inside_thinking();
         splitter
@@ -915,8 +890,7 @@ fn generate<M: GenModel, D: GenDecoder>(
         thought_tokens: output.thought_tokens(),
     };
     output.summary(&summary);
-    // The profile is opt-in through MANTLE_PROFILE; without this the counters were
-    // collected and never read outside `examples/token_profile`.
+    // Print profile counters (env: MANTLE_PROFILE)
     if mantle_engine::profile::enabled() {
         mantle_engine::profile::dump(generated as u64);
     }
@@ -924,8 +898,6 @@ fn generate<M: GenModel, D: GenDecoder>(
     Ok(())
 }
 
-// The message-content seam has one parameter per input the template reads, as
-// Go's `RenderPromptTemplate` call does; grouping them would only move the list.
 fn build_messages(
     cli: &RunArgs,
     media: &MediaInput,
@@ -1036,8 +1008,7 @@ fn render_messages_prompt(
     effort: Option<&str>,
     no_thinking: bool,
 ) -> Result<RenderedPrompt, Box<dyn std::error::Error>> {
-    // The HF tokenizer config carries the template as a plain string on every
-    // model in the corpus; a missing or non-string value means no template.
+    // A missing or non-string `chat_template` means no template.
     let cfg_value: serde_json::Value = serde_json::from_slice(tok_cfg).unwrap_or_default();
     let tokenizer_template = cfg_value
         .get("chat_template")
@@ -1059,8 +1030,7 @@ fn render_messages_prompt(
         .map(|id| tokenizer.token_string(id).to_string())
         .unwrap_or_default();
 
-    // What the template wants to be told, and what to say when it is not what
-    // the caller asked for.
+    // Convert the effort to the form the template expects.
     let (effort_value, effort_warning) = match effort {
         Some(requested) => {
             let (value, note) = effort_note(&resolved.template, requested);
@@ -1089,25 +1059,21 @@ fn render_messages_prompt(
     Ok(RenderedPrompt {
         text,
         warning: effort_warning,
-        // Read from the same template the prompt came from, so a family's
-        // markers are never guessed at from its name.
+        // From the template, not the architecture name.
         display: mantle_app::template::display_tags(&resolved.template),
     })
 }
 
-/// A rendered prompt, plus what its template says about how to display the reply.
+/// A rendered prompt and the tags used to display the reply.
 struct RenderedPrompt {
     text: String,
     warning: Option<String>,
     display: mantle_app::template::DisplayTags,
 }
 
-/// The user message's content: the prompt alone, or one block per attached
-/// item followed by the text block.
-///
-/// The markers themselves are the template's: a chatml template renders an
-/// image, video or audio block as `<|vision_start|><|image|><|vision_end|>` and
-/// its siblings, which is the placeholder the engine expands.
+/// Builds the user message: the prompt alone, or one block per media item
+/// followed by the text. The template turns each media block into a
+/// placeholder, which the engine replaces with embeddings.
 fn media_content(prompt: &str, media: &MediaInput) -> Value {
     if media.is_empty() {
         return Value::String(prompt.to_string());
@@ -1149,24 +1115,80 @@ mod tests {
         let mut positional = parse_run(&["m.mcf", "hello"]);
         let mut flagged = parse_run(&["--model", "m.mcf", "--prompt", "hello"]);
         for cli in [&mut positional, &mut flagged] {
-            let model = coalesce_run(cli).expect("model");
-            assert_eq!(model, PathBuf::from("m.mcf"));
+            assert_eq!(coalesce_run(cli), PathBuf::from("m.mcf"));
             assert_eq!(cli.prompt, "hello");
         }
-
-        let mut both = parse_run(&["--model", "m.mcf", "other.mcf"]);
-        let error = coalesce_run(&mut both).expect_err("both forms must be refused");
-        assert!(error.to_string().contains("give the value once"), "{error}");
-
-        let mut neither = parse_run(&[]);
-        let error = coalesce_run(&mut neither).expect_err("a missing model is an error");
-        assert!(
-            error.to_string().contains("missing the model path"),
-            "{error}"
-        );
     }
 
-    /// `run`'s argv exactly as typed, before the positional/flag coalescing.
+    /// Clap rejects arguments that use both forms or omit a required argument.
+    #[test]
+    fn positional_and_flag_pairs_are_checked_by_clap() {
+        use clap::error::ErrorKind::{ArgumentConflict, MissingRequiredArgument};
+        let cases: &[(&[&str], clap::error::ErrorKind)] = &[
+            (&["run", "--model", "m.mcf", "other.mcf"], ArgumentConflict),
+            (&["run"], MissingRequiredArgument),
+            (
+                &["benchmark", "--model", "m.mcf", "m.mcf"],
+                ArgumentConflict,
+            ),
+            (&["benchmark"], MissingRequiredArgument),
+            (&["inspect", "--model", "m.mcf", "m.mcf"], ArgumentConflict),
+            (&["inspect"], MissingRequiredArgument),
+            (&["trace", "m.mcf"], MissingRequiredArgument),
+            (
+                &["trace", "m.mcf", "hi", "--prompt", "hi"],
+                ArgumentConflict,
+            ),
+            (&["quantize"], MissingRequiredArgument),
+            (
+                &["quantize", "a.mcf", "b.mcf", "--output", "c.mcf"],
+                ArgumentConflict,
+            ),
+            (&["pack"], MissingRequiredArgument),
+            (&["pack", "dir", "--input", "dir"], ArgumentConflict),
+            (&["probe", "m.mcf", "t.txt"], MissingRequiredArgument),
+            (
+                &["probe", "m.mcf", "t.txt", "o.json", "--out", "o.json"],
+                ArgumentConflict,
+            ),
+            (
+                &["allocate", "--budget-bytes", "1", "p.json"],
+                MissingRequiredArgument,
+            ),
+            (&["compare", "r.mcf", "t.txt"], MissingRequiredArgument),
+            (
+                &["compare", "r.mcf", "t.txt", "a.mcf", "-m", "b.mcf"],
+                ArgumentConflict,
+            ),
+            (
+                &["compare", "r.mcf", "t.txt", "a.mcf", "--ref", "r.mcf"],
+                ArgumentConflict,
+            ),
+            (&["show", "m.mcf", "--model", "m.mcf"], ArgumentConflict),
+            (
+                &["list-models", "d", "--models-path", "d"],
+                ArgumentConflict,
+            ),
+        ];
+        for (argv, kind) in cases {
+            let full = std::iter::once("mantle").chain(argv.iter().copied());
+            let error = Cli::try_parse_from(full).expect_err(&format!("{argv:?} must fail"));
+            assert_eq!(error.kind(), *kind, "{argv:?}: {error}");
+        }
+        for argv in [
+            &["show"][..],
+            &["list-models"],
+            &["quantize", "a.mcf"],
+            &["pack", "dir"],
+        ] {
+            let full = std::iter::once("mantle").chain(argv.iter().copied());
+            if let Err(error) = Cli::try_parse_from(full) {
+                panic!("{argv:?} is optional and must parse: {error}");
+            }
+        }
+    }
+
+    /// Parses `mantle run` with these arguments.
     fn parse_run(argv: &[&str]) -> RunArgs {
         let mut full = vec!["mantle", "run"];
         full.extend_from_slice(argv);
@@ -1179,9 +1201,8 @@ mod tests {
         }
     }
 
-    /// `run`'s args after the config file has filled in what the flags left
-    /// unset, parsed the way `main` parses them so the set/unset test is the
-    /// real one.
+    /// Parses `mantle run --model m.mcf --prompt p` plus `extra`, then applies
+    /// `cfg`.
     fn applied(extra: &[&str], cfg: &config::Config) -> RunArgs {
         let mut argv = vec!["mantle", "run", "--model", "m.mcf", "--prompt", "p"];
         argv.extend_from_slice(extra);
@@ -1213,7 +1234,6 @@ mod tests {
 
     #[test]
     fn a_build_without_cuda_says_so_under_auto() {
-        // Silence here is how a CPU-only build's numbers get read as GPU numbers.
         let message =
             resolve_cuda_fallback("auto", false, CudaLoadError::Failed("no driver".into()))
                 .expect("auto never fails")
@@ -1244,9 +1264,8 @@ mod tests {
     #[test]
     fn config_values_apply_where_the_flag_was_not_set() {
         let args = applied(&[], &config_file());
-        // `--models-path` carries `env = "MANTLE_MODELS_DIR"`, and an environment
-        // value outranks the config file (as in Go), so this expectation depends
-        // on the caller's environment. `just` loads `.env`, which sets it.
+        // `MANTLE_MODELS_DIR` overrides the config file, and `just` sets it from
+        // `.env`.
         match std::env::var("MANTLE_MODELS_DIR") {
             Ok(from_env) => assert_eq!(args.models_path.as_deref(), Some(from_env.as_str())),
             Err(_) => assert_eq!(args.models_path.as_deref(), Some("/cfg/models")),
@@ -1257,11 +1276,8 @@ mod tests {
         assert_eq!(args.backend, "cpu");
     }
 
-    /// Go's `run` writes the config's temperature, top-k, top-p and repeat
-    /// penalty and then `inference.ResolveRequest` overwrites them from the
-    /// model's `generation_config`, so they never reach the sampler. `min_p` is
-    /// applied inline and does. Asserting only the first half would pass on a
-    /// port that dropped `min_p` too.
+    /// The config file supplies only `min_p`; it ignores temperature, top-k,
+    /// top-p, and repeat penalty.
     #[test]
     fn config_sampling_keys_are_inert_except_min_p() {
         let cfg = config_file();
@@ -1273,7 +1289,7 @@ mod tests {
 
         let defaults = GenDefaults::default();
         let sampler = sampler_config(&args, &cfg, &defaults);
-        assert_eq!(sampler.temperature, 0.8, "Go's default, not the config's");
+        assert_eq!(sampler.temperature, 0.8, "the default, not the config's");
         assert_eq!(sampler.top_k, 40);
         assert_eq!(sampler.top_p, 0.95);
         assert_eq!(sampler.repeat_penalty, 1.1);
@@ -1281,12 +1297,11 @@ mod tests {
         assert_eq!(
             sampler_config(&args, &config::Config::default(), &defaults).min_p,
             0.0,
-            "and the port's own default stands when the file has none"
+            "the default when the file has none"
         );
     }
 
-    /// `steps`, `seed`, `max_context` and `backend` all carry defaults, so the
-    /// test has to be the argument's source and not `Option::is_some`.
+    /// A flag overrides the config file even when it has a default.
     #[test]
     fn an_explicit_flag_beats_the_config_file() {
         let cfg = config_file();
@@ -1302,8 +1317,7 @@ mod tests {
         );
     }
 
-    /// The aliases a flag answers to all count as set, which is what Go's
-    /// `IsSet("temp")`, `IsSet("temperature")`, ... check.
+    /// Every alias of a sampling flag sets its value.
     #[test]
     fn sampling_flags_and_their_aliases_reach_the_sampler() {
         let cfg = config_file();
@@ -1335,7 +1349,7 @@ mod tests {
     }
 
     #[test]
-    fn max_context_defaults_to_go_and_takes_its_aliases() {
+    fn max_context_defaults_to_4096_and_takes_its_aliases() {
         assert_eq!(run_args(&[]).max_context, 4096);
         for flag in ["-c", "--max-context", "--max-ctx", "--ctx"] {
             assert_eq!(run_args(&[flag, "512"]).max_context, 512, "{flag}");
@@ -1408,9 +1422,7 @@ mod tests {
         );
     }
 
-    /// The media flags are read and the user message becomes one block per item
-    /// followed by the text block, which is what the chat template turns into
-    /// the vision and audio markers.
+    /// The media flags make the user message one block per item, then the text.
     #[test]
     fn media_flags_build_one_block_per_item_before_the_text() {
         let args = run_args(&["--image", "i.png", "--video", "clips", "--audio", "a.wav"]);
@@ -1469,7 +1481,7 @@ mod tests {
 
     #[test]
     fn cuda_fallback_policy_matches_backend_and_error_kind() {
-        // Unsupported architecture falls back with an explanation under both `cuda` and `auto`.
+        // Unsupported models fall back under both `cuda` and `auto`.
         let notice = resolve_cuda_fallback(
             "cuda",
             true,
@@ -1492,7 +1504,7 @@ mod tests {
             Some("backend auto: using CPU (layer 0: mixture-of-experts FFN)")
         );
 
-        // Hard failures remain errors under explicit `cuda`, regardless of feature build.
+        // Other failures are errors under `cuda`.
         let err = resolve_cuda_fallback(
             "cuda",
             true,
@@ -1509,7 +1521,7 @@ mod tests {
         .expect_err("cuda without feature must error");
         assert!(err.to_string().contains("without CUDA"), "{err}");
 
-        // Under `auto`, hard failures fall back; the stderr notice prints only when CUDA is built in.
+        // Under `auto`, other failures fall back.
         let notice = resolve_cuda_fallback(
             "auto",
             true,
@@ -1521,9 +1533,7 @@ mod tests {
             Some("backend auto: using CPU (no CUDA device is visible)")
         );
 
-        // A build without CUDA used to fall back in silence, which is how a CPU
-        // run gets mistaken for a device one. It says so, and says how to build
-        // it, but still runs.
+        // A build without CUDA warns and says how to build with CUDA.
         let notice = resolve_cuda_fallback(
             "auto",
             false,

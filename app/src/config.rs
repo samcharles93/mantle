@@ -1,11 +1,8 @@
-//! `mantle config` and the config-file defaults `run` reads, ported from Go's
-//! `cmd/mantle/config.go` and `config_cmd.go`.
+//! `mantle config` and the config file `run` reads.
 //!
-//! The file is `$XDG_CONFIG_HOME/mantle/config.yaml`, falling back to
-//! `$HOME/.config/mantle/config.yaml`. Every key is written on save, in the
-//! order Go's struct declares them, and every optional value is an `Option`,
-//! so an absent key prints as `null`. A missing, unreadable or malformed file
-//! loads as the zero config rather than an error, as in Go.
+//! The file is `$XDG_CONFIG_HOME/mantle/config.yaml`, else
+//! `$HOME/.config/mantle/config.yaml`. Saving writes every key, with unset
+//! values as `null`. A missing or invalid file loads as the empty config.
 
 use std::path::{Path, PathBuf};
 
@@ -16,8 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::RunArgs;
 use crate::inspect::Exit;
 
-/// The keys of `config.yaml`. Field order is the print order and the spelling
-/// is Go's YAML tag.
+/// The keys of `config.yaml`, in print order.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -40,8 +36,7 @@ pub struct Config {
 }
 
 impl Config {
-    /// What `config init` writes: Go's defaults, with `seed` left unset so it
-    /// prints as `null`.
+    /// What `config init` writes. `seed` is unset, so it prints as `null`.
     fn init_defaults() -> Self {
         Self {
             models_dir: "~/models/mcf".to_string(),
@@ -68,9 +63,7 @@ fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
-/// `os.UserConfigDir` for the two unix variables Go reads: `XDG_CONFIG_HOME`
-/// if it is absolute, else `$HOME/.config`. `None` is Go's error, which callers
-/// print as an empty path.
+/// `$XDG_CONFIG_HOME` if it is absolute, else `$HOME/.config`.
 fn user_config_dir(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     if let Some(dir) = xdg {
         return Path::new(dir).is_absolute().then(|| PathBuf::from(dir));
@@ -86,8 +79,7 @@ pub fn config_path() -> Option<PathBuf> {
         .map(|dir| dir.join("mantle").join("config.yaml"))
 }
 
-/// Go's `LoadConfig`: the file's values, or the zero config when it is absent
-/// or does not parse.
+/// Loads the config file, or the empty config if it is missing or invalid.
 pub fn load_config() -> Config {
     let Some(path) = config_path() else {
         return Config::default();
@@ -100,16 +92,12 @@ pub fn load_config() -> Config {
 
 const FLOAT_KEYS: [&str; 4] = ["temperature", "top_p", "min_p", "repeat_penalty"];
 
-/// The document as Go's `yaml.Marshal` writes it.
+/// Serialises the config with double-quoted strings, and integral floats
+/// without a fraction (`1`, not `1.0`).
 ///
-/// serde_yaml_ng's scalar style differs in two ways this document can reach:
-/// it single-quotes where yaml.v3 double-quotes, and it keeps the fraction on
-/// an integral float (yaml.v3 prints `1`, not `1.0`).
-///
-/// shortcut: a float large or small enough for exponent notation keeps serde's
-/// spelling rather than yaml.v3's `1e+21`; config floats are all small
-/// probabilities and penalties. Upgrade if a config key takes an unbounded
-/// float.
+/// shortcut: floats that need exponent notation keep serde's spelling. Config
+/// floats are small probabilities and penalties; revisit if a key takes an
+/// unbounded float.
 fn go_yaml(cfg: &Config) -> Result<String, String> {
     let yaml = serde_yaml_ng::to_string(cfg).map_err(|err| err.to_string())?;
     let mut out = String::with_capacity(yaml.len());
@@ -148,8 +136,8 @@ fn go_yaml(cfg: &Config) -> Result<String, String> {
     Ok(out)
 }
 
-/// Go's `SaveConfig`, whose error text for a config directory that cannot be
-/// resolved is `file does not exist` (`os.ErrNotExist`).
+/// Saves the config. Fails with `file does not exist` if no config directory
+/// resolves.
 fn save_config(cfg: &Config) -> Result<(), String> {
     let path = config_path().ok_or("file does not exist")?;
     if let Some(dir) = path.parent() {
@@ -173,9 +161,9 @@ pub struct ConfigArgs {
 
 #[derive(Subcommand, Debug)]
 enum ConfigCommands {
-    /// Initialize a default config file in ~/.config/mantle/config.yaml
+    /// Write a default config file to ~/.config/mantle/config.yaml
     Init,
-    /// Show the currently active configuration
+    /// Show the current configuration
     Show,
     /// Print the path to the config file
     Path,
@@ -208,8 +196,8 @@ pub fn run(args: ConfigArgs) -> Result<(), Box<dyn std::error::Error>> {
             }
             let data = go_yaml(&load_config())
                 .map_err(|err| Exit(format!("config: failed to marshal: {err}")))?;
-            // Go prints a blank line before the header and one more after the
-            // document, because `data` already ends in a newline.
+            // A blank line before the header and after the document; `data`
+            // already ends in a newline.
             println!("\n--- Current Config ---");
             println!("{data}");
         }
@@ -218,8 +206,8 @@ pub fn run(args: ConfigArgs) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Go's `cli.Command.IsSet`: true when the argument was given on the command
-/// line or by its environment variable, false when it holds only its default.
+/// True when the argument came from the command line or its environment
+/// variable, not its default.
 pub fn was_set(matches: &ArgMatches, id: &str) -> bool {
     matches!(
         matches.value_source(id),
@@ -227,14 +215,11 @@ pub fn was_set(matches: &ArgMatches, id: &str) -> bool {
     )
 }
 
-/// Go's `applyRunConfig`: config values fill in where the flag was not set.
+/// Fills in config values for flags that were not set.
 ///
-/// `temperature`, `top_k`, `top_p` and `repeat_penalty` are deliberately left
-/// out: Go assigns them here and then `inference.ResolveRequest` overwrites
-/// them from the model's `generation_config`, so the file's values never reach
-/// the sampler (see `NOTES.md`). `stream_mode` has no counterpart here because
-/// `run` streams unconditionally; the remaining keys are inert until `serve`
-/// is ported.
+/// `temperature`, `top_k`, `top_p` and `repeat_penalty` are ignored; `run` uses
+/// the model's `generation_config` instead. `stream_mode` and the server keys
+/// are unused.
 pub fn apply_run_config(cli: &mut RunArgs, cfg: &Config, is_set: impl Fn(&str) -> bool) {
     if !cfg.models_dir.is_empty() && !is_set("models_path") {
         cli.models_path = Some(cfg.models_dir.clone());
@@ -242,8 +227,7 @@ pub fn apply_run_config(cli: &mut RunArgs, cfg: &Config, is_set: impl Fn(&str) -
     if !cfg.backend.is_empty() && !is_set("backend") {
         cli.backend = cfg.backend.clone();
     }
-    // Go carries the context length as an int64; a negative value has no usize
-    // equivalent and is ignored here.
+    // A negative context length is ignored.
     if let Some(value) = cfg
         .max_context
         .and_then(|value| usize::try_from(value).ok())
@@ -267,10 +251,9 @@ pub fn apply_run_config(cli: &mut RunArgs, cfg: &Config, is_set: impl Fn(&str) -
 mod tests {
     use super::*;
 
-    /// Byte-identical to Go's `yaml.Marshal` of the same struct, which is what
-    /// `mantle config init` writes.
+    /// The exact document `mantle config init` writes.
     #[test]
-    fn init_defaults_serialize_like_go() {
+    fn init_defaults_serialize() {
         let want = "models_dir: ~/models/mcf\n\
                     temperature: 0.8\n\
                     top_k: 40\n\
@@ -291,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_config_serializes_like_go() {
+    fn zero_config_serializes() {
         let want = "models_dir: \"\"\n\
                     temperature: null\n\
                     top_k: null\n\
@@ -311,10 +294,10 @@ mod tests {
         assert_eq!(go_yaml(&Config::default()).unwrap(), want);
     }
 
-    /// An integral float and a scalar that needs quoting, as a hand-written
-    /// file can carry both.
+    /// A hand-written file with an integral float and a scalar that needs
+    /// quoting.
     #[test]
-    fn hand_written_values_serialize_like_go() {
+    fn hand_written_values_serialize() {
         let cfg = Config {
             models_dir: "/a b/c".to_string(),
             temperature: Some(1.0),

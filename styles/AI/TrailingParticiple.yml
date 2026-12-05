@@ -1,0 +1,7 @@
+extends: existence
+message: "Trailing participle clause. End the sentence, or name the mechanism that does it."
+level: warning
+ignorecase: true
+tokens:
+  - ',\s+(?:highlighting|illustrating|showcasing|underscoring|demonstrating|reflecting|thereby)\b'
+  - ',\s+(?:ensuring|enabling|allowing)\s+(?:that\s+)?(?:the|a|all|every|each|this|these)\b'

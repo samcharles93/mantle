@@ -1,13 +1,7 @@
-//! `mantle pack`: a safetensors checkpoint directory into one `.mcf` file.
+//! `mantle pack`: pack a safetensors checkpoint directory into one `.mcf` file.
 //!
-//! Byte-identical to Go's `mcf.Pack` (`pkg/mcf/pack.go`) for the same input and
-//! flags. The section order, tensor order (byte order of names), alignment,
-//! casts, deduplication decisions and the re-encoded `tokenizer_config.json`
-//! all follow the reference. Two deliberate differences, both recorded in
-//! `CUTOVER.md`: `--quant-embed` accepts only `none` (Go's int8/int4 embedding
-//! output drops its scale, so nothing can read it), and a relative
-//! `--model-safetensors` is joined to `--input` once (Go joins it twice, which
-//! breaks relative input directories).
+//! The same input and flags always produce a byte-identical file. Tensors are
+//! stored in byte order of their names.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -35,15 +29,16 @@ const CHUNK: usize = 1 << 20;
 /// `MANTLE_PACK_OUT_DIR`: where a defaulted output path goes.
 const PACK_OUT_DIR_ENV: &str = "MANTLE_PACK_OUT_DIR";
 
-/// Arguments for `mantle pack`, mirroring the Go flag set.
+/// Arguments for `mantle pack`.
 #[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("input-arg").args(["input_pos", "input"]).required(true)))]
+#[command(group(clap::ArgGroup::new("output-arg").args(["output_pos", "output"])))]
 pub struct PackArgs {
-    /// Model directory containing config/tokenizer/vocab/etc
+    /// Model directory
     #[arg(index = 1, value_name = "INPUT")]
     pub input_pos: Option<PathBuf>,
 
-    /// Model directory containing config/tokenizer/vocab/etc (same argument as
-    /// the positional)
+    /// Model directory
     #[arg(long = "input", alias = "in")]
     pub input: Option<PathBuf>,
 
@@ -51,12 +46,11 @@ pub struct PackArgs {
     #[arg(index = 2, value_name = "OUTPUT")]
     pub output_pos: Option<PathBuf>,
 
-    /// Output .mcf path (same argument as the positional)
+    /// Output .mcf path
     #[arg(long = "output", alias = "out")]
     pub output: Option<PathBuf>,
 
-    /// Deduplicate byte-identical tensors by aliasing TensorIndex entries
-    /// (safe, behaviour-preserving)
+    /// Store identical tensors once
     #[arg(
         long,
         default_value_t = true,
@@ -66,64 +60,62 @@ pub struct PackArgs {
     )]
     pub dedup: bool,
 
-    /// Optional safetensors file override (relative to --input unless absolute)
+    /// Override the safetensors file (relative to --input unless absolute)
     #[arg(long = "model-safetensors")]
     pub model_safetensors: Option<PathBuf>,
 
-    /// Alignment (bytes) between tensor payloads in TensorData; 1 disables
-    /// padding and 0 means the default 64, as in Go
+    /// Tensor data alignment in bytes; 1 disables padding, 0 means 64
     #[arg(long = "tensor-align", default_value_t = 64)]
     pub tensor_align: u64,
 
-    /// Float casting: keep|f16|bf16
+    /// Cast float tensors: keep, f16 or bf16
     #[arg(long, default_value = "keep")]
     pub cast: String,
 
-    /// Embedding quantization: none (int8/int4 are not supported; see `mantle quantize`)
+    /// Embedding quantization; only `none` is supported
     #[arg(long = "quant-embed", default_value = "none")]
     pub quant_embed: String,
 
-    /// Do not embed config/tokenizer/vocab/merges sections
+    /// Do not embed the config, tokenizer, vocab and merges files
     #[arg(long = "no-resources")]
     pub no_resources: bool,
 
-    /// Additional safetensors file whose tensors join the container under a
-    /// name prefix, e.g. `--extra-weights mtp=mtp.safetensors` (repeatable).
+    /// Add tensors from another safetensors file under a name prefix, e.g.
+    /// `mtp=mtp.safetensors`; repeatable
     #[arg(long = "extra-weights", value_parser = parse_named_path)]
     pub extra_weights: Vec<(String, PathBuf)>,
 
-    /// Dequantise NVFP4/MXFP8 expert tensors (Inkling-2-Mini) to bf16 on
-    /// import. Inflates the model to about 53 GB; use it only for a bring-up
-    /// artefact, never as the container you intend to run or ship.
+    /// Convert NVFP4/MXFP8 expert tensors (Inkling-2-Mini) to bf16. For
+    /// debugging only; the output is about 53 GB
     #[arg(long = "dequant-experts")]
     pub dequant_experts: bool,
 
-    /// Log packing progress every N tensors (0 uses default)
+    /// Log progress every N tensors; 0 means 50
     #[arg(long = "progress-every", default_value_t = 50)]
     pub progress_every: usize,
 
-    /// Override config.json path
+    /// Override the config.json path
     #[arg(long = "config-json")]
     pub config_json: Option<PathBuf>,
-    /// Override generation_config.json path
+    /// Override the generation_config.json path
     #[arg(long = "generation-config-json")]
     pub generation_config_json: Option<PathBuf>,
-    /// Override tokenizer.json path
+    /// Override the tokenizer.json path
     #[arg(long = "tokenizer-json")]
     pub tokenizer_json: Option<PathBuf>,
-    /// Override tokenizer_config.json path
+    /// Override the tokenizer_config.json path
     #[arg(long = "tokenizer-config-json")]
     pub tokenizer_config_json: Option<PathBuf>,
-    /// Override processor_config.json path (multimodal models)
+    /// Override the processor_config.json path (multimodal models)
     #[arg(long = "processor-config-json")]
     pub processor_config_json: Option<PathBuf>,
-    /// Override audio_tokenizer/ codec directory path (audio models; packs section 0x0107)
+    /// Override the audio_tokenizer/ directory (audio models)
     #[arg(long = "audio-tokenizer-dir")]
     pub audio_tokenizer_dir: Option<PathBuf>,
-    /// Override vocab.json path
+    /// Override the vocab.json path
     #[arg(long = "vocab-json")]
     pub vocab_json: Option<PathBuf>,
-    /// Override merges.txt path
+    /// Override the merges.txt path
     #[arg(long = "merges-txt")]
     pub merges_txt: Option<PathBuf>,
 }
@@ -159,15 +151,10 @@ fn fail<T>(message: impl Into<String>) -> Result<T, PackError> {
     Err(PackError(message.into()))
 }
 
-/// Entry point used by the binary.
+/// Runs `mantle pack`.
 pub fn run(mut args: PackArgs) -> Result<(), PackError> {
-    let input = crate::either("pack", args.input_pos.take(), args.input.take(), "input")
-        .map_err(PackError)?
-        .ok_or_else(|| {
-            PackError("pack: missing the input directory (positionally, or with --input)".into())
-        })?;
-    let output = crate::either("pack", args.output_pos.take(), args.output.take(), "output")
-        .map_err(PackError)?;
+    let input = crate::required(args.input_pos.take(), args.input.take());
+    let output = crate::either(args.output_pos.take(), args.output.take());
     let (out_path, defaulted) = resolve_pack_out(&input, output.as_deref())
         .map_err(|e| PackError(format!("pack: resolve output: {e}")))?;
     if defaulted {
@@ -279,8 +266,8 @@ impl PackOptions {
     }
 }
 
-/// Go's `filepath.Base` on a path as given: trailing separators dropped, the
-/// last element returned, `.` for empty input.
+/// The last component of a path. Trailing separators are dropped; empty input
+/// gives `.`.
 fn go_base(path: &Path) -> String {
     let text = path.to_string_lossy();
     let trimmed = text.trim_end_matches('/');
@@ -294,8 +281,9 @@ fn go_base(path: &Path) -> String {
     trimmed.rsplit('/').next().unwrap_or(trimmed).to_string()
 }
 
-/// Go's `clipaths.ResolvePackOut`: the given path (parent created), or
-/// `$MANTLE_PACK_OUT_DIR/<input base>.mcf`, defaulting the directory to `./out`.
+/// The output path: the given one (parent directory created), or
+/// `$MANTLE_PACK_OUT_DIR/<input name>.mcf`, with `./out` as the default
+/// directory.
 fn resolve_pack_out(input: &Path, output: Option<&Path>) -> io::Result<(PathBuf, bool)> {
     if let Some(out) = output.filter(|p| !p.as_os_str().is_empty()) {
         if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -321,7 +309,7 @@ fn resolve_pack_out(input: &Path, output: Option<&Path>) -> io::Result<(PathBuf,
     Ok((dir.join(format!("{base}.mcf")), true))
 }
 
-/// Packs a checkpoint. See the module documentation for the contract.
+/// Packs a checkpoint.
 pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
     let st = SafetensorsModel::open(&opts.model_path)?;
     let out = fs::File::create(&opts.output)?;
@@ -403,8 +391,8 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
         w.add_flags(FLAG_TENSOR_DATA_ALIGNED64)?;
     }
 
-    // Byte comparisons for dedup read back what was just written; the writer
-    // does not buffer, so a second handle sees every byte.
+    // Dedup reads back what was just written. The writer does not buffer, so a
+    // second handle sees it.
     let readback = if opts.dedup {
         Some(fs::File::open(&opts.output)?)
     } else {
@@ -414,8 +402,7 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
     let (mut records, quant) =
         write_tensors(&mut td, &st, opts, scheme.as_ref(), readback.as_ref())?;
     for (prefix, path) in &opts.extra_weights {
-        // The CLI example is `mtp=mtp.safetensors`, so a relative path is
-        // resolved against the checkpoint directory, not the caller's cwd.
+        // Relative paths resolve against the checkpoint directory.
         let resolved = if path.is_absolute() {
             path.clone()
         } else {
@@ -528,10 +515,9 @@ fn write_tensors(
             continue;
         }
 
-        // Inkling-2-Mini: NVFP4 and MXFP8 expert tensors arrive as one stacked
-        // tensor plus companion scale, amax and denominator tensors. They are
-        // stored in their published formats (ADR-012), never as a quantised
-        // quant; --dequant-experts exists only for a bring-up artefact.
+        // Inkling-2-Mini NVFP4 and MXFP8 experts are one stacked tensor plus
+        // scale, amax and denominator tensors. They keep their published
+        // formats (ADR-012) unless --dequant-experts is set.
         if is_expert_companion(st, name) {
             continue;
         }
@@ -801,10 +787,9 @@ fn write_audio_tokenizer(
     Ok(())
 }
 
-/// Go's `loadTokenizerConfigWithTemplate`: the config, with `chat_template.jinja`
-/// embedded when the config has no non-blank template, re-encoded as Go's
-/// `json.Marshal` of a `map[string]any` (sorted keys, HTML escapes, float64
-/// numbers). An empty decoded map passes the original bytes through.
+/// Reads the tokenizer config, adding `chat_template.jinja` if the config has
+/// no template. Re-encoded as JSON with sorted keys, HTML escapes and f64
+/// numbers. An empty map keeps the original bytes.
 fn tokenizer_config_with_template(
     cfg_path: &Path,
     template_path: &Path,
@@ -846,9 +831,8 @@ fn tokenizer_config_with_template(
         .map_err(|e| PackError(e.to_string()))
 }
 
-/// Go's `loadModelInfoFromHFConfig`: reads `<input>/config.json` (never the
-/// `--config-json` override, as in Go). `None` when it is missing or not a
-/// JSON object.
+/// Reads `<input>/config.json`, ignoring `--config-json`. `None` if it is
+/// missing or not a JSON object.
 fn model_info_from_hf_config(dir: &Path) -> Option<ModelInfo> {
     let bytes = fs::read(dir.join("config.json")).ok()?;
     let serde_json::Value::Object(m) = serde_json::from_slice(&bytes).ok()? else {
@@ -936,8 +920,8 @@ fn shape_to_u64(shape: &[i64]) -> Result<(Vec<u64>, u64), String> {
     Ok((out, n))
 }
 
-/// The element converter for a cast, `None` when the input already has the
-/// target type (a plain copy). Returns the bytes written into `out`.
+/// The element converter for a cast, or `None` if the input already has the
+/// target type. Returns the bytes written into `out`.
 fn cast_fn(input: &str, target: &str) -> Result<Option<Convert>, String> {
     let f: Convert = match (input.to_ascii_uppercase().as_str(), target) {
         ("BF16", "bf16") | ("F16", "f16") => return Ok(None),
@@ -966,9 +950,8 @@ fn map_u16(src: &[u8], dst: &mut [u8], f: impl Fn(u16) -> u16) -> usize {
     src.len()
 }
 
-/// A streaming 64-bit hash of the bytes written for one tensor. It is only a
-/// lookup key: a match is confirmed by comparing the bytes, so any function
-/// gives Go's SHA-256 dedup decisions (equal bytes always share a key).
+/// A streaming 64-bit hash of a tensor's bytes, used only as a lookup key.
+/// Matches are confirmed by comparing bytes.
 #[derive(Default)]
 struct WordHash {
     state: u64,
@@ -1035,8 +1018,7 @@ fn parse_named_path(raw: &str) -> Result<(String, PathBuf), String> {
     Ok((name.to_string(), PathBuf::from(path)))
 }
 
-/// Copies an extra weights file's tensors under `prefix.` (ADR-013: auxiliary
-/// components are namespaced tensors, never a section).
+/// Copies an extra weights file's tensors under `prefix.` (ADR-013).
 fn write_extra_tensors(
     td: &mut SectionWriter<'_, fs::File>,
     prefix: &str,
@@ -1251,8 +1233,8 @@ struct DedupKey {
     rank: usize,
 }
 
-/// Go's `tensorDeduper`: candidates share a key and shape, and the first one
-/// whose bytes in the output equal the new payload wins, in insertion order.
+/// Finds an earlier tensor with the same key, shape and bytes; the first match
+/// wins.
 struct Deduper<'a> {
     file: &'a fs::File,
     seen: HashMap<DedupKey, Vec<(u64, Vec<u64>, String)>>,
@@ -1392,9 +1374,8 @@ mod tests {
         assert!(cast_fn("I64", "f16").is_err());
     }
 
-    /// Inkling-2-Mini experts: a stacked NVFP4 tensor plus its companions packs
-    /// as one bf16 tensor of the dequantised shape, and the companions do not
-    /// reach the container.
+    /// With --dequant-experts, a stacked NVFP4 tensor and its companions pack
+    /// as one bf16 tensor.
     #[test]
     fn expert_tensors_dequantise_and_drop_companions() {
         let dir = std::env::temp_dir().join(format!("mantle-pack-experts-{}", std::process::id()));
@@ -1518,8 +1499,7 @@ mod tests {
         std::fs::write(path, file).unwrap();
     }
 
-    /// An extra weights file joins the container under its prefix, so MTP or a
-    /// vision tower need no section (ADR-013).
+    /// Extra weights files add tensors under a prefix, not a section (ADR-013).
     #[test]
     fn extra_weights_join_under_a_prefix() {
         let dir = std::env::temp_dir().join(format!("mantle-pack-extra-{}", std::process::id()));
@@ -1543,7 +1523,7 @@ mod tests {
             cast: Cast::Keep,
             include_resources: true,
             dequant_experts: false,
-            // Relative to `input_dir`, as the CLI example shows.
+            // Relative to `input_dir`.
             extra_weights: vec![("mtp".into(), PathBuf::from("extra.safetensors"))],
             progress_every: 50,
             resources: Resources::default(),
@@ -1563,8 +1543,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Experts pack in their published formats by default: NVFP4 here, with
-    /// the header marked v1.3 and the companions folded away.
+    /// By default experts keep their published format (NVFP4 here), the header
+    /// is v1.3, and the companions are folded in.
     #[test]
     fn expert_tensors_pack_natively_by_default() {
         let dir =
@@ -1661,7 +1641,7 @@ mod tests {
     }
 
     #[test]
-    fn tokenizer_config_is_reencoded_like_go() {
+    fn tokenizer_config_is_reencoded() {
         let dir = std::env::temp_dir().join(format!("mantle-pack-tok-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let cfg = dir.join("tokenizer_config.json");

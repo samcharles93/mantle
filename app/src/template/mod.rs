@@ -2,15 +2,10 @@
 //!
 //! ## Two engines
 //!
-//! [`jinja`] evaluates the model's own template source with `minijinja`, which is
-//! what almost every model needs: only a template engine can honour the template
-//! variables a checkpoint declares (`enable_thinking`, `reasoning_effort`, tool
-//! controls) without code per model.
+//! [`jinja`] evaluates the model's template with `minijinja`.
 //!
-//! The hand-written renderers here are the second engine, kept for the case the
-//! first cannot serve: a model whose prompt arrives without a template, where the
-//! architecture name alone decides the format. They were ported from the Go
-//! reference and are byte-identical to it, which the committed fixtures pin.
+//! The hand-written renderers are the fallback, selected by architecture
+//! name.
 //!
 //! | Renderer | Selected by |
 //! | --- | --- |
@@ -20,30 +15,13 @@
 //! | Qwen3 | `qwen3`, `qwen3_5`; or `<tools>` / `<tool_call>` |
 //! | Mistral 3 | `mistral3`; or `[SYSTEM_PROMPT]` and `[INST]` |
 //!
-//! ## Parity
+//! ## Fixtures
 //!
-//! The hand-written renderers match Go byte for byte on every case in
-//! `fixtures/render_cases.json`. Because parts of that output are produced by
-//! `json.Marshal` and `fmt.Sprint`, those encodings are reimplemented in
-//! [`value`] rather than delegated to `serde_json`. The Jinja engine has its own
-//! fixtures, generated from `transformers`, because the Go reference never
-//! evaluated a template.
+//! `fixtures/render_cases.json` pins the hand-written renderers' output byte
+//! for byte, which is why [`value`] has its own JSON and text encoding. The
+//! Jinja engine's fixtures are generated with `transformers`.
 //!
-//! ## Deviations from the Go reference
-//!
-//! - [`RenderOptions::today`] makes Mistral's "Current date" input explicit.
-//!   Go reads `time.Now()` (local time) inside the renderer; Rust falls back
-//!   to the current UTC date when the field is `None`.
-//! - The Mistral renderer does not reorder the caller's message content when it
-//!   sorts a two-block user message: Go's `sort.Slice` mutates the caller's
-//!   backing array. The rendered output is identical.
-//! - Architecture matching lowercases with Rust's full Unicode lowercase rather
-//!   than Go's simple per-rune lowering. Real architecture names are ASCII.
-//! - The `system` role check uses ASCII case-insensitive comparison
-//!   (`EqualFold` in Go folds Unicode). Real roles are ASCII.
-//! - Error text uses the same wording as Go; `%q` quoting is reproduced for
-//!   printable input, with Rust escaping for exotic control characters.
-//! - The Jinja engine is new: Go has nothing to compare it to.
+//! Without [`RenderOptions::today`], Mistral's "Current date" is today in UTC.
 
 mod display;
 mod error;
@@ -64,11 +42,8 @@ pub use jinja::effort_note;
 pub use json::{JsonFileError, load_messages_json, load_tools_json};
 pub use render::render;
 
-/// Where a fallback from the engine to a ported renderer is reported.
-///
-/// The templating module cannot print: it does not know whether the caller has a
-/// terminal, and a renderer that writes to stdout would corrupt a redirect. The
-/// app installs a reporter that sends the line to stderr in its own style.
+/// Reports a fallback from the Jinja engine to a hand-written renderer. The app
+/// sets it; this module never prints.
 static FALLBACK_REPORT: std::sync::OnceLock<fn(&RenderError)> = std::sync::OnceLock::new();
 
 /// Installs the reporter for engine fallbacks. Call once, before rendering.

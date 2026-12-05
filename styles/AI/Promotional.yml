@@ -1,0 +1,15 @@
+extends: existence
+message: "'%s' is a promotional adjective. Name the mechanism or the metric instead."
+level: warning
+ignorecase: true
+tokens:
+  - best-in-class
+  - comprehensive
+  - cutting-edge
+  - effortless
+  - seamlessly
+  - seamless
+  - robust
+  - world-class
+  - powerful
+  - vital

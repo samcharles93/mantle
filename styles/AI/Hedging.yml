@@ -1,0 +1,13 @@
+extends: existence
+message: "Vague attribution: cite the source, or cut the claim."
+level: warning
+ignorecase: true
+tokens:
+  - studies show
+  - experts say
+  - research shows
+  - it is worth noting
+  - it should be noted
+  - it is important to note
+  - plays a key role
+  - plays a crucial role

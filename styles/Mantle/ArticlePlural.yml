@@ -1,0 +1,11 @@
+extends: sequence
+message: "'%[1]s' with a plural noun: '%[1]s %[2]s'."
+level: warning
+tokens:
+  - pattern: 'a|an|every|another'
+  - tag: NNS$
+    pattern: '[a-z]+'
+    target: true
+  # A plural used as a modifier ("a tokens array") is fine.
+  - tag: NN|JJ|VBG|CD|POS|HYPH
+    negate: true

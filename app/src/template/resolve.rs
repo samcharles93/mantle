@@ -1,12 +1,8 @@
 //! Chat-template selection.
 //!
-//! Port of `inference.ResolveChatTemplate` (`internal/inference/render.go:11`)
-//! and `model.InferChatTemplate` (`internal/model/chat_template.go`).
-//!
-//! The precedence and the exact source labels matter to the CLI: a path
-//! override wins, then the tokenizer config's template, then an architecture
-//! default, then nothing. A short string that names an existing file is read as
-//! a file and the source gains a `:file` suffix.
+//! Precedence: `--chat-template`, then tokenizer_config.json, then an
+//! architecture default. A short override that is an existing file path is read
+//! from the file, and its source label gets a `:file` suffix.
 
 use std::path::Path;
 
@@ -30,9 +26,9 @@ pub struct ResolvedTemplate {
 
 /// Resolve the template to render prompts with.
 ///
-/// `override_template` is the CLI flag value, `tokenizer_template` the one in
-/// the tokenizer config, and `arch` the detected architecture. `hf_config` is
-/// accepted for parity with Go, which does not read it today.
+/// `override_template` is the `--chat-template` value, `tokenizer_template`
+/// the one in tokenizer_config.json, and `arch` the detected architecture.
+/// `hf_config` is unused.
 pub fn resolve_chat_template(
     override_template: &str,
     tokenizer_template: &str,
@@ -46,7 +42,7 @@ pub fn resolve_chat_template(
         template = trimmed_override.to_string();
         source.push_str("flag");
     } else if !tokenizer_template.trim().is_empty() {
-        // Go assigns the raw value here, not the trimmed one.
+        // Keep the raw value, not the trimmed one.
         template = tokenizer_template.to_string();
         source.push_str("tokenizer_config");
     } else if let Some(inferred) = infer_chat_template(arch) {
@@ -59,7 +55,7 @@ pub fn resolve_chat_template(
         };
     }
 
-    // Go's len() is bytes, and only short strings are treated as paths.
+    // Only short strings (counted in bytes) are treated as paths.
     if template.len() < 256
         && Path::new(&template).exists()
         && let Ok(raw) = std::fs::read(&template)

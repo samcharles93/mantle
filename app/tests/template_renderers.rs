@@ -1,6 +1,5 @@
-//! The Go table tests from `internal/tplparser/render_test.go`, ported with
-//! exact expected outputs, plus unit tests for the loaders and the Go-compatible
-//! JSON encoding.
+//! Table tests for the hand-written renderers, plus unit tests for the loaders
+//! and the JSON encoding.
 
 use std::collections::BTreeMap;
 
@@ -9,9 +8,8 @@ use mantle_app::template::{
     load_messages_json, load_tools_json, render,
 };
 
-/// These cases pin the hand-written renderers, which are what the Go fixtures
-/// were generated from. The engine renders a template differently by design, so
-/// every case here asks for the ported path explicitly.
+/// These cases pin the hand-written renderers, so each selects that engine
+/// explicitly.
 fn ported<'a>() -> RenderOptions<'a> {
     RenderOptions {
         engine: Engine::Ported,
@@ -62,7 +60,6 @@ fn render_ok(opts: &RenderOptions<'_>) -> String {
     rendered.output
 }
 
-// TestRenderArchDefaultChatML
 #[test]
 fn render_arch_default_chatml() {
     let messages = [user("hello")];
@@ -83,7 +80,6 @@ fn render_arch_default_chatml() {
     assert!(out.ends_with("<|im_start|>assistant\n"));
 }
 
-// TestRenderTemplateSignatureFallback
 #[test]
 fn render_template_signature_fallback() {
     let messages = [assistant("ok")];
@@ -97,7 +93,6 @@ fn render_template_signature_fallback() {
     assert_eq!(out, "<|im_start|>assistant\nok<|im_end|>\n");
 }
 
-// TestRenderArchGemma4
 #[test]
 fn render_arch_gemma4() {
     let messages = [
@@ -142,7 +137,6 @@ fn render_arch_gemma4() {
     assert!(out.ends_with("<|turn>model\n"));
 }
 
-// TestRenderUnsupported
 #[test]
 fn render_unsupported() {
     let messages = [user("x")];
@@ -157,7 +151,6 @@ fn render_unsupported() {
     assert_eq!(rendered.output, "");
 }
 
-// TestRenderHonoursLeadingBOSToken
 #[test]
 fn render_honours_leading_bos_token() {
     const BOS: &str = "<s>";
@@ -204,7 +197,6 @@ fn render_honours_leading_bos_token() {
     assert_eq!(no_bos, "<|im_start|>user\nhi<|im_end|>\n");
 }
 
-// TestRenderDisableThinking
 #[test]
 fn render_disable_thinking() {
     const WITH_SWITCH: &str = "{{- bos_token }}{%- if tools %}<tools></tools>{%- endif %}\
@@ -245,7 +237,6 @@ fn render_disable_thinking() {
     }
 }
 
-// TestRenderChatMLLFM3OmniAudioBlock
 #[test]
 fn render_chatml_lfm3_omni_audio_block() {
     let messages = [Message {
@@ -303,8 +294,7 @@ fn render_chatml_lfm3_omni_input_audio_alias() {
     );
 }
 
-// The Git reference does not cover Mistral's default system prompt in a table
-// test; this pins the explicit-date behaviour that replaces time.Now().
+// Mistral's default system prompt with an explicit date.
 #[test]
 fn render_mistral_default_system_uses_today() {
     let messages = [user("hello"), assistant("hi")];
@@ -376,7 +366,7 @@ fn gemma_rejects_video_blocks() {
 }
 
 #[test]
-fn go_json_matches_go_escaping() {
+fn json_escaping() {
     let value = obj(&[
         (
             "b",
@@ -489,8 +479,7 @@ fn a_template_with_a_leading_bos_gets_one_bos() {
         bos_token: "<s>",
         add_generation_prompt: true,
         messages: &messages,
-        // The ported renderer is the one the Go fixtures pin; the engine never
-        // existed in the reference.
+        // The fixtures pin the hand-written renderers.
         engine: mantle_app::template::Engine::Ported,
         ..ported()
     });

@@ -1,0 +1,17 @@
+extends: sequence
+message: "'names' is used as a verb here. Say exactly what it does: contains, specifies, refers to."
+level: warning
+# "names" as a verb ("the trigger names its workflow"), not the noun
+# ("field names"). Vale's tagger labels "names" a plural noun even as a
+# verb, so the rule reads its neighbours instead: a subject tagged as a
+# noun or pronoun before it, and a determiner after it. "that" is left
+# out of the determiners because it starts a relative clause after the
+# noun ("the names that matter"). Two cases still raise a false alarm: a
+# capitalised adjective at the start of a sentence ("Valid names the
+# parser accepts") and a noun pair followed by a clause ("Queue names the
+# workers poll"). A token pattern can't use ^ or $: Vale matches nothing.
+tokens:
+  - tag: NN|NNS|NNP|NNPS|PRP|WDT|CD
+  - pattern: '(?i)names'
+    target: true
+  - pattern: '(?i)^(?:the|a|an|its|their|this|these|those|every|each|one|who|which|what|whoever|no|nothing)$'

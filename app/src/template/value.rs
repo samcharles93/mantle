@@ -1,37 +1,33 @@
-//! JSON-shaped values with Go's `encoding/json` and `fmt` semantics.
+//! JSON-shaped values and the two text encodings the renderers use.
 //!
-//! The Go renderer stores message content and tool arguments as `any` and
-//! encodes parts of them with `json.Marshal` (for tool schemas, system content
-//! and non-string blocks) or interpolates them with `fmt.Sprint` (numeric tool
-//! arguments, Mistral tool results). Both encodings are output-relevant, so
-//! they are reproduced here rather than delegated to `serde_json`:
+//! Message content and tool arguments are untyped. Renderers either encode
+//! them as JSON (tool schemas, system content, non-string blocks) or print
+//! them as plain text (numeric tool arguments, Mistral tool results). Both
+//! affect the prompt, so they are implemented here instead of with
+//! `serde_json`:
 //!
-//! - `json.Marshal` HTML-escapes `<`, `>` and `&`, escapes U+2028 and U+2029,
-//!   sorts object keys, and formats floats with Go's fixed/scientific rule.
-//! - `fmt.Sprint` formats floats with `%g` and maps as `map[k:v ...]` in key
+//! - JSON escapes `<`, `>`, `&`, U+2028 and U+2029, sorts object keys, and
+//!   picks fixed or scientific float notation by magnitude.
+//! - Plain text prints floats in `%g` style and maps as `map[k:v ...]` in key
 //!   order.
 //!
-//! `Value` mirrors the subset of Go's `any` that JSON decoding can produce.
-//! Numbers are always `f64`, as they are after Go's `json.Unmarshal` into
-//! `any`, so a JSON `5.0` and a JSON `5` render identically.
+//! Numbers are always `f64`, so JSON `5.0` and `5` render the same.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
-/// A JSON value decoded the way Go decodes into `any`.
+/// A JSON value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Null,
     Bool(bool),
-    /// Every JSON number, including integers, is stored as `f64`. This is what
-    /// Go's `encoding/json` produces for an `any` target.
+    /// Every JSON number, including integers, is stored as `f64`.
     Number(f64),
     String(String),
     Array(Vec<Value>),
-    /// A JSON object. Keys are kept sorted; Go sorts map keys when it encodes
-    /// them, and every renderer that walks an object sorts the keys first.
+    /// A JSON object, with sorted keys.
     Object(BTreeMap<String, Value>),
 }
 
@@ -62,7 +58,7 @@ impl Value {
         self.as_object().and_then(|map| map.get(key))
     }
 
-    /// Go's `m[key] != nil`: the key exists and its value is not JSON null.
+    /// The key exists and its value is not null.
     pub fn get_non_null(&self, key: &str) -> Option<&Value> {
         self.get(key).filter(|v| !matches!(v, Self::Null))
     }
@@ -72,8 +68,7 @@ impl Value {
     }
 }
 
-/// Error returned when a value cannot be encoded as JSON, matching Go's
-/// `json.UnsupportedValueError`. Only non-finite floats can trigger it.
+/// A value that cannot be encoded as JSON. Only non-finite floats cause this.
 #[derive(Clone, Debug, PartialEq)]
 pub struct JsonError {
     repr: String,
@@ -95,7 +90,7 @@ impl fmt::Display for JsonError {
 
 impl std::error::Error for JsonError {}
 
-/// Encodes a value exactly as Go's `json.Marshal` would for `any` input.
+/// Encodes a value as JSON.
 pub fn go_json_string(value: &Value) -> Result<String, JsonError> {
     let mut out = String::new();
     write_json(value, &mut out)?;
@@ -135,10 +130,8 @@ fn write_json(value: &Value, out: &mut String) -> Result<(), JsonError> {
     Ok(())
 }
 
-/// Go's `json.Marshal` string escaping: quote, backslash, C escapes for
-/// `\b`/`\f`/`\n`/`\r`/`\t` (Go 1.22 added the first two), `\u00XX` for other
-/// control bytes, and the HTML-safe escapes that Go's default encoder applies
-/// to `<`, `>` and `&`.
+/// JSON string escaping: quote, backslash, `\b` `\f` `\n` `\r` `\t`, `\u00XX`
+/// for other control bytes, and `<`, `>`, `&` as `<`, `>`, `&`.
 fn write_json_string(s: &str, out: &mut String) {
     out.push('"');
     for ch in s.chars() {
@@ -173,7 +166,7 @@ fn hex_digit(n: u32) -> char {
     }
 }
 
-/// Go's `fmt.Sprint` for a value decoded from JSON.
+/// A value as plain text: `<nil>`, `[a b]`, `map[k:v]`.
 pub fn go_sprint(value: &Value) -> String {
     match value {
         Value::Null => "<nil>".to_string(),
@@ -208,7 +201,7 @@ pub fn go_sprint(value: &Value) -> String {
     }
 }
 
-/// Go's `fmt.Sprint` for an `any` that may be nil.
+/// [`go_sprint`] for an optional value; `None` prints as `<nil>`.
 pub fn go_sprint_opt(value: Option<&Value>) -> String {
     match value {
         Some(value) => go_sprint(value),
@@ -216,7 +209,7 @@ pub fn go_sprint_opt(value: Option<&Value>) -> String {
     }
 }
 
-/// Go's `strconv.FormatFloat(n, 'g', -1, 64)`, which is what `%v` uses.
+/// A float in shortest `%g` form.
 pub fn go_sprint_number(n: f64) -> String {
     if n.is_nan() {
         return "NaN".to_string();
@@ -225,7 +218,7 @@ pub fn go_sprint_number(n: f64) -> String {
         return if n.is_sign_negative() { "-Inf" } else { "+Inf" }.to_string();
     }
     let (neg, digits, exp10) = shortest_digits(n);
-    // Go's 'g' uses scientific notation outside [-4, 6).
+    // Scientific notation for exponents outside [-4, 6).
     let exp = exp10 - 1;
     if !(-4..6).contains(&exp) {
         format_scientific(neg, &digits, exp, false)
@@ -234,7 +227,7 @@ pub fn go_sprint_number(n: f64) -> String {
     }
 }
 
-/// Go's `json.Marshal` for a `float64`.
+/// A float as JSON.
 pub fn go_json_number(n: f64) -> Result<String, JsonError> {
     if !n.is_finite() {
         return Err(JsonError::non_finite(n));
@@ -306,8 +299,8 @@ fn format_fixed(neg: bool, digits: &[u8], exp10: i32) -> String {
     out
 }
 
-/// Renders `d[.ddd]e±XX`. `json` selects Go's `json.Marshal` exponent cleanup
-/// (`e-09` becomes `e-9`); `fmt.Sprint` keeps the two-digit exponent.
+/// Renders `d[.ddd]e±XX`. With `json`, a single-digit negative exponent drops
+/// its leading zero (`e-9`); otherwise the exponent keeps two digits.
 fn format_scientific(neg: bool, digits: &[u8], exp: i32, json: bool) -> String {
     let mut out = String::new();
     if neg {
@@ -332,7 +325,7 @@ fn format_scientific(neg: bool, digits: &[u8], exp: i32, json: bool) -> String {
     }
     exponent.push_str(&text);
     if json && exp < 0 && exponent.len() == 2 && exponent.starts_with('0') {
-        // Go's cleanup drops the leading zero for e-0X only.
+        // Drop the leading zero for e-0X only.
         exponent.remove(0);
     }
     out.push_str(&exponent);
@@ -344,7 +337,7 @@ fn digit_str(digits: &[u8]) -> &str {
     std::str::from_utf8(digits).unwrap_or("")
 }
 
-/// Quotes a string the way Go's `%q` verb does for printable input.
+/// Double-quotes a string with `%q`-style escapes, for printable input.
 pub(crate) fn go_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -448,9 +441,9 @@ impl<'de> Visitor<'de> for ValueVisitor {
 mod escape_tests {
     use super::*;
 
-    /// Go 1.22+ `json.Marshal` and `strconv.Quote` short escapes.
+    /// Short escapes for control characters.
     #[test]
-    fn control_escapes_match_go() {
+    fn control_escapes() {
         let v = Value::String("\u{7}\u{8}\u{c}\u{b}\u{1}".into());
         assert_eq!(go_json_string(&v).unwrap(), r#""\u0007\b\f\u000b\u0001""#);
         assert_eq!(go_quote("\u{7}\u{8}\u{c}\u{b}\u{1}"), r#""\a\b\f\v\x01""#);

@@ -1,0 +1,15 @@
+extends: existence
+message: "'%s' is theatrical. Use a concrete engineering verb: uses, reads, stores, sends, verifies."
+level: warning
+ignorecase: true
+tokens:
+  - leverage
+  - leverages
+  - leveraging
+  - utilize
+  - utilizes
+  - utilizing
+  - empower
+  - empowers
+  - unleash
+  - unleashes

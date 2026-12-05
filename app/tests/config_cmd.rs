@@ -1,14 +1,12 @@
 //! `mantle config` end to end, and `run`'s models-directory precedence.
 //!
-//! The expected bytes are what Go's binary writes, captured from
-//! `cmd/mantle/config_cmd.go`; the Go binary is not needed to run this. No
-//! model is loaded: `run` reaches the models-directory decision and fails on
-//! the container it resolved, which is what the last test observes.
+//! No model is loaded: `run` resolves the models directory and fails on the
+//! container it finds.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Go's `yaml.Marshal` of an unset config: every key, `null` where no value.
+/// An unset config: every key, `null` where unset.
 const EMPTY: &str = "models_dir: \"\"\n\
                      temperature: null\n\
                      top_k: null\n\
@@ -26,7 +24,7 @@ const EMPTY: &str = "models_dir: \"\"\n\
                      tooldefs_dir: \"\"\n\
                      system_prompt_template: \"\"\n";
 
-/// And of the defaults `config init` writes, with `seed` left out.
+/// The defaults `config init` writes, with `seed` left out.
 const INITIAL: &str = "models_dir: ~/models/mcf\n\
                        temperature: 0.8\n\
                        top_k: 40\n\
@@ -58,10 +56,8 @@ fn scratch(name: &str) -> PathBuf {
 
 fn run(xdg: &Path, args: &[&str], env: &[(&str, &str)]) -> (String, String, Option<i32>) {
     let mut command = Command::new(bin());
-    // The CLI takes `MANTLE_*` defaults from the environment, so scrub the
-    // ambient ones: otherwise the result depends on the caller's shell, and
-    // `just` loads a `.env` that sets several. Each case then supplies exactly
-    // the environment it means to test.
+    // Scrub `MANTLE_*` variables (`just` loads `.env`), so each case sets
+    // exactly the environment it tests.
     for (key, _) in std::env::vars() {
         if key.starts_with("MANTLE_") {
             command.env_remove(key);
@@ -149,11 +145,10 @@ fn init_writes_the_defaults_and_refuses_to_overwrite() {
     std::fs::remove_dir_all(&root).ok();
 }
 
-/// Go resolves a bare `--model` name against the models directory, holding the
-/// flag above `MANTLE_MODELS_DIR` above the config file's `models_dir`. The
-/// container is deliberately corrupt, so the error says whether the file was
-/// found at all: "corrupt MCF file" when the config's directory supplied it,
-/// "No such file" when an empty directory won.
+/// A bare `--model` name resolves against the models directory: the flag beats
+/// `MANTLE_MODELS_DIR`, which beats the config file. The container is corrupt,
+/// so "corrupt MCF file" means it was found and "No such file" means an empty
+/// directory won.
 #[test]
 fn models_dir_prefers_the_flag_then_the_environment_then_the_config() {
     let root = scratch("models-dir");

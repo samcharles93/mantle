@@ -1,0 +1,8 @@
+extends: sequence
+ignorecase: true
+message: "'%[1]s' takes a bare verb: '%[2]s' is inflected."
+level: error
+tokens:
+  - pattern: 'can|could|may|might|must|shall|should|will|would'
+  - tag: VBZ|VBD$
+    target: true

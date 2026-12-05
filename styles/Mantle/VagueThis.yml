@@ -1,0 +1,8 @@
+extends: sequence
+message: "'%[1]s %[2]s' with no noun: name what '%[1]s' refers to."
+level: suggestion
+tokens:
+  - pattern: 'This|That|These|Those|Which'
+    tag: DT|WDT
+  - tag: VBZ|VBP|VBD|MD
+    target: true
