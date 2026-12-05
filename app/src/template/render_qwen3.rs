@@ -43,21 +43,11 @@ pub(crate) fn render_qwen3(opts: &RenderOptions<'_>) -> RenderResult {
         msgs = &msgs[1..];
     }
 
-    // Counted but never read.
-    let mut image_count = 0usize;
-    let mut video_count = 0usize;
-
     for (i, msg) in msgs.iter().enumerate() {
         match msg.role.as_str() {
             "user" => {
                 b.push_str("<|im_start|>user\n");
-                write_qwen_user_content(
-                    &mut b,
-                    msg.content.as_ref(),
-                    &mut image_count,
-                    &mut video_count,
-                )
-                .map_err(RenderError::Qwen3)?;
+                write_qwen_user_content(&mut b, msg.content.as_ref()).map_err(RenderError::Qwen3)?;
                 b.push_str("<|im_end|>\n");
             }
             "assistant" => {
@@ -95,13 +85,7 @@ pub(crate) fn render_qwen3(opts: &RenderOptions<'_>) -> RenderResult {
                     b.push_str("<|im_start|>user");
                 }
                 b.push_str("\n<tool_response>\n");
-                write_qwen_tool_content(
-                    &mut b,
-                    msg.content.as_ref(),
-                    &mut image_count,
-                    &mut video_count,
-                )
-                .map_err(RenderError::Qwen3)?;
+                write_qwen_tool_content(&mut b, msg.content.as_ref()).map_err(RenderError::Qwen3)?;
                 b.push_str("\n</tool_response>");
                 let next_role = msgs.get(i + 1).map(|m| m.role.as_str()).unwrap_or("");
                 if i == msgs.len() - 1 || next_role != "tool" {
@@ -143,20 +127,16 @@ fn write_qwen_system_content(b: &mut String, content: Option<&Value>) -> Result<
 fn write_qwen_user_content(
     b: &mut String,
     content: Option<&Value>,
-    image_count: &mut usize,
-    video_count: &mut usize,
 ) -> Result<(), Qwen3Error> {
-    write_qwen_media_content(b, content, image_count, video_count)
+    write_qwen_media_content(b, content)
         .map_err(|InvalidContent| Qwen3Error::InvalidUserContent)
 }
 
 fn write_qwen_tool_content(
     b: &mut String,
     content: Option<&Value>,
-    image_count: &mut usize,
-    video_count: &mut usize,
 ) -> Result<(), Qwen3Error> {
-    write_qwen_media_content(b, content, image_count, video_count)
+    write_qwen_media_content(b, content)
         .map_err(|InvalidContent| Qwen3Error::InvalidToolContent)
 }
 
@@ -168,8 +148,6 @@ struct InvalidContent;
 fn write_qwen_media_content(
     b: &mut String,
     content: Option<&Value>,
-    image_count: &mut usize,
-    video_count: &mut usize,
 ) -> Result<(), InvalidContent> {
     match content {
         Some(Value::String(s)) => {
@@ -186,12 +164,10 @@ fn write_qwen_media_content(
                     || non_null(map, "image").is_some()
                     || non_null(map, "image_url").is_some()
                 {
-                    *image_count += 1;
                     b.push_str("<|vision_start|><|image_pad|><|vision_end|>\n");
                     continue;
                 }
                 if block_type == "video" || non_null(map, "video").is_some() {
-                    *video_count += 1;
                     b.push_str("<|vision_start|><|video_pad|><|vision_end|>\n");
                     continue;
                 }

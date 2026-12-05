@@ -7,40 +7,20 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// An unset config: every key, `null` where unset.
-const EMPTY: &str = "models_dir: \"\"\n\
-                     temperature: null\n\
-                     top_k: null\n\
-                     top_p: null\n\
+const EMPTY: &str = "models_dir: ''\n\
                      min_p: null\n\
-                     repeat_penalty: null\n\
                      max_context: null\n\
                      steps: null\n\
                      seed: null\n\
-                     backend: \"\"\n\
-                     stream_mode: \"\"\n\
-                     log_level: \"\"\n\
-                     log_format: \"\"\n\
-                     server_address: \"\"\n\
-                     tooldefs_dir: \"\"\n\
-                     system_prompt_template: \"\"\n";
+                     backend: ''\n";
 
 /// The defaults `config init` writes, with `seed` left out.
 const INITIAL: &str = "models_dir: ~/models/mcf\n\
-                       temperature: 0.8\n\
-                       top_k: 40\n\
-                       top_p: 0.95\n\
                        min_p: 0.05\n\
-                       repeat_penalty: 1.1\n\
                        max_context: 4096\n\
                        steps: -1\n\
                        seed: null\n\
-                       backend: auto\n\
-                       stream_mode: smooth\n\
-                       log_level: info\n\
-                       log_format: pretty\n\
-                       server_address: 127.0.0.1:8080\n\
-                       tooldefs_dir: \"\"\n\
-                       system_prompt_template: \"\"\n";
+                       backend: auto\n";
 
 fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_mantle"))

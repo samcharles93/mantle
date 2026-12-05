@@ -9,7 +9,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use clap::{ArgAction, Args};
-use mantle_app::template::{Value, go_json_string};
 use mcf::{
     AUDIO_TOKENIZER_VERSION, Arch, CT_GIDX_SUFFIX, CT_PACKED_SUFFIX, CT_SCALE_SUFFIX,
     CT_SHAPE_SUFFIX, CT_ZERO_SUFFIX, CompressedTensorsScheme, CompressedTensorsTensor, DType,
@@ -68,15 +67,11 @@ pub struct PackArgs {
     #[arg(long = "tensor-align", default_value_t = 64)]
     pub tensor_align: u64,
 
-    /// Cast float tensors: keep, f16 or bf16
+    /// Cast float tensors: keep, f16, or bf16
     #[arg(long, default_value = "keep")]
     pub cast: String,
 
-    /// Embedding quantization; only `none` is supported
-    #[arg(long = "quant-embed", default_value = "none")]
-    pub quant_embed: String,
-
-    /// Do not embed the config, tokenizer, vocab and merges files
+    /// Don't embed the config, tokenizer, vocab, and merges files
     #[arg(long = "no-resources")]
     pub no_resources: bool,
 
@@ -85,8 +80,8 @@ pub struct PackArgs {
     #[arg(long = "extra-weights", value_parser = parse_named_path)]
     pub extra_weights: Vec<(String, PathBuf)>,
 
-    /// Convert NVFP4/MXFP8 expert tensors (Inkling-2-Mini) to bf16. For
-    /// debugging only; the output is about 53 GB
+    /// Convert NVFP4/MXFP8 expert tensors to bf16. For
+    /// debugging only.
     #[arg(long = "dequant-experts")]
     pub dequant_experts: bool,
 
@@ -213,21 +208,6 @@ impl PackOptions {
                 ));
             }
         };
-        match args.quant_embed.as_str() {
-            "" | "none" => {}
-            "int8" | "int4" => {
-                return fail(format!(
-                    "pack: --quant-embed {} is not supported: the reference writes the codes \
-                     without their scale; pack with none and run `mantle quantize`",
-                    args.quant_embed
-                ));
-            }
-            other => {
-                return fail(format!(
-                    "pack: mcf: unsupported --quant-embed {other:?} (use none)"
-                ));
-            }
-        }
         let model_path = match &args.model_safetensors {
             Some(path) if path.is_absolute() => path.clone(),
             Some(path) => input.join(path),
@@ -266,19 +246,10 @@ impl PackOptions {
     }
 }
 
-/// The last component of a path. Trailing separators are dropped; empty input
-/// gives `.`.
-fn go_base(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    let trimmed = text.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return if text.is_empty() {
-            ".".into()
-        } else {
-            "/".into()
-        };
-    }
-    trimmed.rsplit('/').next().unwrap_or(trimmed).to_string()
+/// The directory's own name; `.` resolves to the current directory's name.
+fn dir_name(path: &Path) -> Option<String> {
+    let path = std::path::absolute(path).ok()?;
+    Some(path.file_name()?.to_string_lossy().into_owned())
 }
 
 /// The output path: the given one (parent directory created), or
@@ -291,14 +262,12 @@ fn resolve_pack_out(input: &Path, output: Option<&Path>) -> io::Result<(PathBuf,
         }
         return Ok((out.to_path_buf(), false));
     }
-    let cleaned: PathBuf = input.components().collect();
-    let base = go_base(&cleaned);
-    if base.is_empty() || base == "." || base == "/" {
-        return Err(io::Error::new(
+    let base = dir_name(input).ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("invalid input directory: {:?}", input.display().to_string()),
-        ));
-    }
+        )
+    })?;
     let dir = std::env::var(PACK_OUT_DIR_ENV)
         .ok()
         .map(|d| d.trim().to_string())
@@ -365,7 +334,7 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
     }
 
     let info = model_info_from_hf_config(input).unwrap_or_else(|| ModelInfo {
-        model_name: go_base(input),
+        model_name: dir_name(input).unwrap_or_default(),
         ..ModelInfo::default()
     });
     w.write_section(
@@ -788,47 +757,38 @@ fn write_audio_tokenizer(
 }
 
 /// Reads the tokenizer config, adding `chat_template.jinja` if the config has
-/// no template. Re-encoded as JSON with sorted keys, HTML escapes and f64
-/// numbers. An empty map keeps the original bytes.
+/// no template. The original bytes are kept unless a template is added.
 fn tokenizer_config_with_template(
     cfg_path: &Path,
     template_path: &Path,
 ) -> Result<Vec<u8>, PackError> {
-    let cfg_bytes = read_if_exists(cfg_path)?;
-    let template = read_if_exists(template_path)?;
-    if cfg_bytes.is_none() && template.is_none() {
-        return Ok(Vec::new());
-    }
-    let raw = cfg_bytes.unwrap_or_default();
-    let mut map = BTreeMap::new();
-    if !raw.is_empty() {
-        let value: Value = serde_json::from_slice(&raw)
-            .map_err(|e| PackError(format!("mcf: tokenizer_config.json: {e}")))?;
-        match value {
-            Value::Object(object) => map = object,
+    let raw = read_if_exists(cfg_path)?.unwrap_or_default();
+    let mut map = if raw.is_empty() {
+        serde_json::Map::new()
+    } else {
+        match serde_json::from_slice(&raw)
+            .map_err(|e| PackError(format!("mcf: tokenizer_config.json: {e}")))?
+        {
+            serde_json::Value::Object(map) => map,
             _ => return fail("mcf: tokenizer_config.json: not a JSON object"),
         }
-    }
-    if let Some(bytes) = template {
-        let tpl = String::from_utf8_lossy(&bytes).trim().to_string();
-        let existing_blank = match map.get("chat_template") {
-            Some(Value::String(s)) => s.trim().is_empty(),
-            _ => true,
-        };
-        if !tpl.is_empty() && existing_blank {
-            map.insert("chat_template".into(), Value::String(tpl));
-            eprintln!(
-                "pack: embedded chat template from {}",
-                template_path.display()
-            );
-        }
-    }
-    if map.is_empty() {
+    };
+    let template = read_if_exists(template_path)?
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+        .filter(|template| !template.is_empty());
+    let has_template = map
+        .get("chat_template")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|existing| !existing.trim().is_empty());
+    let Some(template) = template.filter(|_| !has_template) else {
         return Ok(raw);
-    }
-    go_json_string(&Value::Object(map))
-        .map(String::into_bytes)
-        .map_err(|e| PackError(e.to_string()))
+    };
+    map.insert("chat_template".into(), template.into());
+    eprintln!(
+        "pack: embedded chat template from {}",
+        template_path.display()
+    );
+    serde_json::to_vec(&map).map_err(|e| PackError(format!("mcf: tokenizer_config.json: {e}")))
 }
 
 /// Reads `<input>/config.json`, ignoring `--config-json`. `None` if it is
@@ -839,7 +799,7 @@ fn model_info_from_hf_config(dir: &Path) -> Option<ModelInfo> {
         return None;
     };
     let mut info = ModelInfo {
-        model_name: go_base(dir),
+        model_name: dir_name(dir).unwrap_or_default(),
         ..ModelInfo::default()
     };
     if let Some(serde_json::Value::String(mt)) = m.get("model_type") {
@@ -1333,17 +1293,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn go_base_matches_filepath_base() {
-        for (input, want) in [
-            ("a/b", "b"),
-            ("a/b/", "b"),
-            ("b", "b"),
-            ("", "."),
-            ("/", "/"),
-            ("///", "/"),
-        ] {
-            assert_eq!(go_base(Path::new(input)), want, "{input:?}");
-        }
+    fn dir_name_cases() {
+        assert_eq!(dir_name(Path::new("a/b")).as_deref(), Some("b"));
+        assert_eq!(dir_name(Path::new("a/b/")).as_deref(), Some("b"));
+        assert_eq!(dir_name(Path::new("/")), None);
+        let cwd = std::env::current_dir().expect("cwd");
+        let cwd_name = cwd
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        assert_eq!(dir_name(Path::new(".")), cwd_name);
     }
 
     #[test]
@@ -1645,17 +1603,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mantle-pack-tok-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let cfg = dir.join("tokenizer_config.json");
-        fs::write(&cfg, r#"{"z": 1.0, "a": "<s>", "model_max_length": 1e30}"#).unwrap();
+        fs::write(&cfg, r#"{"z": 1.0, "a": "<s>"}"#).unwrap();
         let tpl = dir.join("chat_template.jinja");
         fs::write(&tpl, "  {{ x }}\n").unwrap();
         let out = tokenizer_config_with_template(&cfg, &tpl).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(
-            String::from_utf8(out).unwrap(),
-            r#"{"a":"\u003cs\u003e","chat_template":"{{ x }}","model_max_length":1e+30,"z":1}"#
+            parsed,
+            serde_json::json!({"z": 1.0, "a": "<s>", "chat_template": "{{ x }}"})
         );
-        fs::write(&cfg, "{}").unwrap();
+        // Without a template to add, the file is passed through unchanged.
+        let original = br#"{ "a": 1 }"#;
+        fs::write(&cfg, original).unwrap();
         fs::remove_file(&tpl).unwrap();
-        assert_eq!(tokenizer_config_with_template(&cfg, &tpl).unwrap(), b"{}");
+        assert_eq!(
+            tokenizer_config_with_template(&cfg, &tpl).unwrap(),
+            original
+        );
         fs::remove_dir_all(&dir).ok();
     }
 }

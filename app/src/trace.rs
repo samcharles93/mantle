@@ -9,7 +9,6 @@
 //! Gemma 4 per-layer input vectors are not captured, so the trace omits them
 //! and prints why.
 
-use std::fmt::{Display, LowerExp};
 use std::path::{Path, PathBuf};
 
 use clap::{ArgMatches, Args};
@@ -20,7 +19,7 @@ use mantle_engine::runtime::TraceSink;
 use mantle_tokenizer::from_mcf::TokenizerPaths;
 
 use crate::config;
-use crate::inspect::{Exit, go_io_message, go_quote};
+use crate::inspect::Exit;
 use crate::{BackendRequest, Engine, paths, prepare_model, render_prompt};
 
 /// Arguments for `mantle trace`.
@@ -114,13 +113,7 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
     let model = paths::resolve_model_path(Some(&model_flag), args.models_path.as_deref())
         .map_err(|err| Exit(format!("error: resolve model: {err}")))?;
     let shown = model.to_string_lossy().into_owned();
-    let meta = std::fs::metadata(&model).map_err(|err| {
-        Exit(format!(
-            "error: stat model path {}: stat {shown}: {}",
-            go_quote(&shown),
-            go_io_message(&err)
-        ))
-    })?;
+    let meta = std::fs::metadata(&model).map_err(|err| Exit(format!("error: {shown}: {err}")))?;
     if meta.is_dir() || !shown.to_lowercase().ends_with(".mcf") {
         return Err(Exit("error: mantle trace only supports .mcf files".into()).into());
     }
@@ -213,13 +206,13 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
         trace.next_token = next;
     }
 
-    write_json(&args.out, |out| write_trace(out, &trace))
+    write_json(&args.out, &TraceJson::new(&trace))
         .map_err(|err| Exit(format!("error: write trace: {err}")))?;
     let summary_path = args
         .summary_out
         .clone()
-        .unwrap_or_else(|| derive_summary_path(&args.out));
-    write_json(&summary_path, |out| write_summary(out, &shown, &trace))
+        .unwrap_or_else(|| args.out.with_extension("summary.json"));
+    write_json(&summary_path, &SummaryJson::new(&shown, &trace))
         .map_err(|err| Exit(format!("error: write summary: {err}")))?;
 
     eprintln!(
@@ -345,6 +338,7 @@ fn argmax(values: &[f32]) -> usize {
 }
 
 /// One tensor's summary statistics.
+#[derive(Debug, serde::Serialize)]
 struct TensorStats {
     shape: Vec<i64>,
     mean: f64,
@@ -408,380 +402,111 @@ fn flat_stats(values: &[f32], shape: Vec<i64>) -> TensorStats {
     stats
 }
 
-/// Writes the document with a two-space indent and a trailing newline.
-fn write_json(path: &Path, write: impl FnOnce(&mut Vec<u8>)) -> Result<(), String> {
+/// Writes `value` as indented JSON with a trailing newline.
+fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err("empty output path".into());
     }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
-    let mut out = Vec::new();
-    write(&mut out);
+    let mut out = serde_json::to_vec_pretty(value).map_err(|err| err.to_string())?;
     out.push(b'\n');
     std::fs::write(path, out).map_err(|err| err.to_string())
 }
 
-/// The trace path with its extension replaced by `.summary.json`, or with it
-/// appended if there is no extension.
-fn derive_summary_path(trace_path: &Path) -> PathBuf {
-    let text = trace_path.to_string_lossy();
-    // A dot in a directory name does not start an extension.
-    let ext = text
-        .char_indices()
-        .rev()
-        .take_while(|(_, c)| *c != std::path::MAIN_SEPARATOR)
-        .find(|(_, c)| *c == '.')
-        .map(|(index, _)| index);
-    match ext {
-        Some(index) => PathBuf::from(format!("{}.summary.json", &text[..index])),
-        None => PathBuf::from(format!("{text}.summary.json")),
-    }
+/// The trace file. `inputs_embeds` is `hidden_states[0]`.
+#[derive(serde::Serialize)]
+struct TraceJson<'a> {
+    #[serde(skip_serializing_if = "str::is_empty")]
+    prompt: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    rendered_prompt: &'a str,
+    token_ids: &'a [i32],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    tokens: &'a [String],
+    inputs_embeds: &'a [Vec<f32>],
+    hidden_states: &'a [Vec<Vec<f32>>],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    attention_outputs: &'a [Vec<Vec<f32>>],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    ffn_outputs: &'a [Vec<Vec<f32>>],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    post_ffn_hidden_states: &'a [Vec<Vec<f32>>],
+    last_token_logits: &'a [f32],
+    next_token_id: i32,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    next_token: &'a str,
 }
 
-/// The trace document as JSON.
-fn write_trace(out: &mut Vec<u8>, trace: &PromptTrace) {
-    let mut object = Object::new(out, 0);
-    if !trace.prompt.is_empty() {
-        write_string(object.field("prompt"), &trace.prompt);
-    }
-    if !trace.rendered_prompt.is_empty() {
-        write_string(object.field("rendered_prompt"), &trace.rendered_prompt);
-    }
-    write_int_array(object.field("token_ids"), &trace.token_ids, 1);
-    if !trace.tokens.is_empty() {
-        write_strings(object.field("tokens"), &trace.tokens, 1);
-    }
-    write_f32_matrix(object.field("inputs_embeds"), hidden_row(trace, 0), 1);
-    write_array(
-        object.field("hidden_states"),
-        &trace.hidden_states,
-        1,
-        |o, rows, d| write_f32_matrix(o, rows, d),
-    );
-    if !trace.attention_outputs.is_empty() {
-        write_array(
-            object.field("attention_outputs"),
-            &trace.attention_outputs,
-            1,
-            |o, rows, d| write_f32_matrix(o, rows, d),
-        );
-    }
-    if !trace.ffn_outputs.is_empty() {
-        write_array(
-            object.field("ffn_outputs"),
-            &trace.ffn_outputs,
-            1,
-            |o, rows, d| write_f32_matrix(o, rows, d),
-        );
-    }
-    if !trace.post_ffn_hidden_states.is_empty() {
-        write_array(
-            object.field("post_ffn_hidden_states"),
-            &trace.post_ffn_hidden_states,
-            1,
-            |o, rows, d| write_f32_matrix(o, rows, d),
-        );
-    }
-    write_f32_vector(
-        object.field("last_token_logits"),
-        &trace.last_token_logits,
-        1,
-    );
-    write_int(
-        object.field("next_token_id"),
-        i64::from(trace.next_token_id),
-    );
-    if !trace.next_token.is_empty() {
-        write_string(object.field("next_token"), &trace.next_token);
-    }
-    object.finish();
-}
-
-/// A trace's `inputs_embeds`: the first hidden state, which is the embedding.
-fn hidden_row(trace: &PromptTrace, state: usize) -> &[Vec<f32>] {
-    trace.hidden_states.get(state).map_or(&[], Vec::as_slice)
-}
-
-/// The summary document as JSON.
-fn write_summary(out: &mut Vec<u8>, model_path: &str, trace: &PromptTrace) {
-    let mut object = Object::new(out, 0);
-    write_string(object.field("model_path"), model_path);
-    write_string(object.field("prompt"), &trace.prompt);
-    write_string(object.field("rendered_prompt"), &trace.rendered_prompt);
-    write_int_array(object.field("token_ids"), &trace.token_ids, 1);
-    write_strings(object.field("tokens"), &trace.tokens, 1);
-    write_int(
-        object.field("next_token_id"),
-        i64::from(trace.next_token_id),
-    );
-    write_string(object.field("next_token"), &trace.next_token);
-    write_stats(
-        object.field("inputs_embeds"),
-        &matrix_stats(hidden_row(trace, 0)),
-        1,
-    );
-    write_stats_of(object.field("hidden_states"), &trace.hidden_states, 1);
-    if !trace.attention_outputs.is_empty() {
-        write_stats_of(
-            object.field("attention_outputs"),
-            &trace.attention_outputs,
-            1,
-        );
-    }
-    if !trace.ffn_outputs.is_empty() {
-        write_stats_of(object.field("ffn_outputs"), &trace.ffn_outputs, 1);
-    }
-    if !trace.post_ffn_hidden_states.is_empty() {
-        write_stats_of(
-            object.field("post_ffn_hidden_states"),
-            &trace.post_ffn_hidden_states,
-            1,
-        );
-    }
-    write_stats(
-        object.field("last_token_logits"),
-        &vector_stats(&trace.last_token_logits),
-        1,
-    );
-    object.finish();
-}
-
-/// A list of per-layer statistics.
-fn write_stats_of(out: &mut Vec<u8>, layers: &[Vec<Vec<f32>>], depth: usize) {
-    write_array(out, layers, depth, |o, rows, d| {
-        write_stats(o, &matrix_stats(rows), d)
-    });
-}
-
-/// One `tensorStats` object.
-fn write_stats(out: &mut Vec<u8>, stats: &TensorStats, depth: usize) {
-    let mut object = Object::new(out, depth);
-    write_int_array(object.field("shape"), &stats.shape, depth + 1);
-    write_f64(object.field("mean"), stats.mean);
-    write_f64(object.field("std"), stats.std);
-    write_f64(object.field("min"), stats.min);
-    write_f64(object.field("max"), stats.max);
-    write_f64(object.field("l2"), stats.l2);
-    object.finish();
-}
-
-/// A JSON object with one field per line and two spaces per level; `{}` when
-/// empty.
-struct Object<'a> {
-    out: &'a mut Vec<u8>,
-    depth: usize,
-    fields: usize,
-}
-
-impl<'a> Object<'a> {
-    fn new(out: &'a mut Vec<u8>, depth: usize) -> Self {
-        out.push(b'{');
+impl<'a> TraceJson<'a> {
+    fn new(trace: &'a PromptTrace) -> Self {
         Self {
-            out,
-            depth,
-            fields: 0,
+            prompt: &trace.prompt,
+            rendered_prompt: &trace.rendered_prompt,
+            token_ids: &trace.token_ids,
+            tokens: &trace.tokens,
+            inputs_embeds: trace.hidden_states.first().map_or(&[], Vec::as_slice),
+            hidden_states: &trace.hidden_states,
+            attention_outputs: &trace.attention_outputs,
+            ffn_outputs: &trace.ffn_outputs,
+            post_ffn_hidden_states: &trace.post_ffn_hidden_states,
+            last_token_logits: &trace.last_token_logits,
+            next_token_id: trace.next_token_id,
+            next_token: &trace.next_token,
         }
     }
-
-    /// Starts a field and returns the buffer for its value.
-    fn field(&mut self, name: &str) -> &mut Vec<u8> {
-        if self.fields > 0 {
-            self.out.push(b',');
-        }
-        self.out.push(b'\n');
-        indent(self.out, self.depth + 1);
-        write_string(self.out, name);
-        self.out.extend_from_slice(b": ");
-        self.fields += 1;
-        self.out
-    }
-
-    fn finish(self) {
-        if self.fields > 0 {
-            self.out.push(b'\n');
-            indent(self.out, self.depth);
-        }
-        self.out.push(b'}');
-    }
 }
 
-fn indent(out: &mut Vec<u8>, depth: usize) {
-    for _ in 0..depth {
-        out.extend_from_slice(b"  ");
-    }
+/// The summary file: statistics in place of the captured values.
+#[derive(serde::Serialize)]
+struct SummaryJson<'a> {
+    model_path: &'a str,
+    prompt: &'a str,
+    rendered_prompt: &'a str,
+    token_ids: &'a [i32],
+    tokens: &'a [String],
+    next_token_id: i32,
+    next_token: &'a str,
+    inputs_embeds: TensorStats,
+    hidden_states: Vec<TensorStats>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attention_outputs: Vec<TensorStats>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ffn_outputs: Vec<TensorStats>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    post_ffn_hidden_states: Vec<TensorStats>,
+    last_token_logits: TensorStats,
 }
 
-/// A JSON array with one element per line: `[]` when empty, otherwise
-/// `[\n  element,\n  element\n]` with the closing bracket at `depth`.
-fn write_array<T>(
-    out: &mut Vec<u8>,
-    values: &[T],
-    depth: usize,
-    mut element: impl FnMut(&mut Vec<u8>, &T, usize),
-) {
-    if values.is_empty() {
-        out.extend_from_slice(b"[]");
-        return;
-    }
-    out.extend_from_slice(b"[\n");
-    for (index, value) in values.iter().enumerate() {
-        if index > 0 {
-            out.extend_from_slice(b",\n");
-        }
-        indent(out, depth + 1);
-        element(out, value, depth + 1);
-    }
-    out.push(b'\n');
-    indent(out, depth);
-    out.push(b']');
-}
-
-fn write_f32_vector(out: &mut Vec<u8>, values: &[f32], depth: usize) {
-    write_array(out, values, depth, |o, value, _| write_f32(o, *value));
-}
-
-fn write_f32_matrix(out: &mut Vec<u8>, rows: &[Vec<f32>], depth: usize) {
-    write_array(out, rows, depth, |o, row, d| write_f32_vector(o, row, d));
-}
-
-fn write_strings(out: &mut Vec<u8>, values: &[String], depth: usize) {
-    write_array(out, values, depth, |o, value, _| write_string(o, value));
-}
-
-fn write_int_array<T: Copy + Into<i64>>(out: &mut Vec<u8>, values: &[T], depth: usize) {
-    write_array(out, values, depth, |o, value, _| {
-        write_int(o, (*value).into())
-    });
-}
-
-fn write_int(out: &mut Vec<u8>, value: i64) {
-    out.extend_from_slice(value.to_string().as_bytes());
-}
-
-fn write_f32(out: &mut Vec<u8>, value: f32) {
-    out.extend_from_slice(go_float32(value).as_bytes());
-}
-
-fn write_f64(out: &mut Vec<u8>, value: f64) {
-    out.extend_from_slice(go_float64(value).as_bytes());
-}
-
-/// The JSON spelling of an `f32` field.
-fn go_float32(value: f32) -> String {
-    let abs = value.abs();
-    // The cutoffs are compared as `f32`, so the form changes at the nearest
-    // `f32` to 1e-6 and 1e21.
-    go_float(value, abs != 0.0 && (abs < 1e-6 || abs >= 1e21))
-}
-
-/// The JSON spelling of an `f64` field.
-fn go_float64(value: f64) -> String {
-    let abs = value.abs();
-    go_float(value, abs != 0.0 && (abs < 1e-6 || abs >= 1e21))
-}
-
-/// Shortest round-trip digits in `f` or `e` form. Positive exponents have at
-/// least two digits; negative ones drop the leading zero (`1e-7`).
-///
-/// Rust's shortest form rounds exact decimal ties up; this rounds them to
-/// even. The digit count comes from Rust's shortest form and the digits from a
-/// correctly rounded format at that length: `f32` 1.39453125 gives `1.3945312`
-/// here and `1.3945313` from `Display`.
-fn go_float<T: Display + LowerExp>(value: T, exponent_form: bool) -> String {
-    let shortest = format!("{value:e}");
-    let places = shortest
-        .split_once('e')
-        .expect("LowerExp writes an exponent")
-        .0
-        .chars()
-        .filter(char::is_ascii_digit)
-        .count()
-        - 1;
-    let rounded = format!("{:.*e}", places, value);
-    let (mantissa, exponent) = rounded
-        .split_once('e')
-        .expect("LowerExp writes an exponent");
-    let exponent: i32 = exponent
-        .parse()
-        .expect("LowerExp writes an integer exponent");
-    let (negative, mantissa) = match mantissa.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, mantissa),
-    };
-    let digits: Vec<char> = mantissa.chars().filter(char::is_ascii_digit).collect();
-
-    let mut out = String::new();
-    if negative {
-        out.push('-');
-    }
-    if exponent_form {
-        out.push(digits[0]);
-        if digits.len() > 1 {
-            out.push('.');
-            out.extend(&digits[1..]);
-        }
-        if exponent < 0 {
-            out.push_str(&format!("e{exponent}"));
-        } else {
-            out.push_str(&format!("e+{exponent:02}"));
-        }
-        return out;
-    }
-    // `f` form: `exponent + 1` digits sit before the decimal point.
-    let point = exponent + 1;
-    if point <= 0 {
-        out.push_str("0.");
-        for _ in 0..-point {
-            out.push('0');
-        }
-        out.extend(&digits);
-    } else if point as usize >= digits.len() {
-        out.extend(&digits);
-        for _ in 0..point as usize - digits.len() {
-            out.push('0');
-        }
-    } else {
-        out.extend(&digits[..point as usize]);
-        out.push('.');
-        out.extend(&digits[point as usize..]);
-    }
-    out
-}
-
-/// A JSON string with `<`, `>` and `&` escaped.
-fn write_string(out: &mut Vec<u8>, text: &str) {
-    out.push(b'"');
-    for c in text.chars() {
-        match c {
-            '"' => out.extend_from_slice(b"\\\""),
-            '\\' => out.extend_from_slice(b"\\\\"),
-            '\n' => out.extend_from_slice(b"\\n"),
-            '\r' => out.extend_from_slice(b"\\r"),
-            '\t' => out.extend_from_slice(b"\\t"),
-            '<' => out.extend_from_slice(b"\\u003c"),
-            '>' => out.extend_from_slice(b"\\u003e"),
-            '&' => out.extend_from_slice(b"\\u0026"),
-            '\u{2028}' => out.extend_from_slice(b"\\u2028"),
-            '\u{2029}' => out.extend_from_slice(b"\\u2029"),
-            c if (c as u32) < 0x20 => {
-                out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes());
-            }
-            c => {
-                let mut buf = [0u8; 4];
-                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-            }
+impl<'a> SummaryJson<'a> {
+    fn new(model_path: &'a str, trace: &'a PromptTrace) -> Self {
+        let per_layer = |layers: &[Vec<Vec<f32>>]| -> Vec<TensorStats> {
+            layers.iter().map(|rows| matrix_stats(rows)).collect()
+        };
+        Self {
+            model_path,
+            prompt: &trace.prompt,
+            rendered_prompt: &trace.rendered_prompt,
+            token_ids: &trace.token_ids,
+            tokens: &trace.tokens,
+            next_token_id: trace.next_token_id,
+            next_token: &trace.next_token,
+            inputs_embeds: matrix_stats(trace.hidden_states.first().map_or(&[], Vec::as_slice)),
+            hidden_states: per_layer(&trace.hidden_states),
+            attention_outputs: per_layer(&trace.attention_outputs),
+            ffn_outputs: per_layer(&trace.ffn_outputs),
+            post_ffn_hidden_states: per_layer(&trace.post_ffn_hidden_states),
+            last_token_logits: vector_stats(&trace.last_token_logits),
         }
     }
-    out.push(b'"');
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// One layer, two tokens, two lanes, with a value in each of the three
-    /// float spellings the writer has to get right.
+    /// One layer, two tokens, two lanes.
     fn small_trace() -> PromptTrace {
         PromptTrace {
             prompt: "<hi & bye>".to_string(),
@@ -801,218 +526,52 @@ mod tests {
         }
     }
 
-    /// Field order, two-space indent, HTML escaping and float spelling.
+    /// The trace has every field, with `inputs_embeds` equal to
+    /// `hidden_states[0]`, and round-trips through JSON.
     #[test]
-    fn trace_json_matches_go_field_order_and_escaping() {
-        let mut out = Vec::new();
-        write_trace(&mut out, &small_trace());
-        let want = r#"{
-  "prompt": "\u003chi \u0026 bye\u003e",
-  "rendered_prompt": "a\u2028b\tc",
-  "token_ids": [
-    1,
-    2
-  ],
-  "tokens": [
-    "\u003ct\u003e",
-    "Ċ"
-  ],
-  "inputs_embeds": [
-    [
-      0.5,
-      1e-7
-    ],
-    [
-      0,
-      2
-    ]
-  ],
-  "hidden_states": [
-    [
-      [
-        0.5,
-        1e-7
-      ],
-      [
-        0,
-        2
-      ]
-    ],
-    [
-      [
-        3.5,
-        -0.25
-      ],
-      [
-        4,
-        5
-      ]
-    ]
-  ],
-  "attention_outputs": [
-    [
-      [
-        1.5,
-        2.5
-      ],
-      [
-        3.5,
-        4.5
-      ]
-    ]
-  ],
-  "ffn_outputs": [
-    [
-      [
-        5.5,
-        6.5
-      ],
-      [
-        7.5,
-        8.5
-      ]
-    ]
-  ],
-  "post_ffn_hidden_states": [
-    [
-      [
-        9.5,
-        10.5
-      ],
-      [
-        11.5,
-        12.5
-      ]
-    ]
-  ],
-  "last_token_logits": [
-    0.25,
-    -1e+21
-  ],
-  "next_token_id": 2,
-  "next_token": "\u003c|end|\u003e"
-}"#;
-        assert_eq!(String::from_utf8(out).expect("utf-8"), want);
+    fn trace_json_fields() {
+        let trace = small_trace();
+        let json = serde_json::to_value(TraceJson::new(&trace)).expect("serialise");
+        assert_eq!(json["prompt"], "<hi & bye>");
+        assert_eq!(json["inputs_embeds"], json["hidden_states"][0]);
+        assert_eq!(json["hidden_states"][1][0], serde_json::json!([3.5, -0.25]));
+        assert_eq!(json["last_token_logits"][1], f64::from(-1e21f32));
+        assert_eq!(json["next_token_id"], 2);
+        assert_eq!(json["next_token"], "<|end|>");
     }
 
-    /// The summary keeps its field order, omits empty fields, and repeats
-    /// statistics for a repeated tensor.
+    /// Empty per-layer captures are omitted from the summary, and statistics
+    /// are computed per layer.
     #[test]
-    fn summary_json_matches_go_shape_order_and_omitempty() {
+    fn summary_json_fields() {
         let mut trace = small_trace();
         trace.attention_outputs.clear();
         trace.ffn_outputs.clear();
         trace.post_ffn_hidden_states.clear();
-        let mut out = Vec::new();
-        write_summary(&mut out, "m.mcf", &trace);
-        let want = r#"{
-  "model_path": "m.mcf",
-  "prompt": "\u003chi \u0026 bye\u003e",
-  "rendered_prompt": "a\u2028b\tc",
-  "token_ids": [
-    1,
-    2
-  ],
-  "tokens": [
-    "\u003ct\u003e",
-    "Ċ"
-  ],
-  "next_token_id": 2,
-  "next_token": "\u003c|end|\u003e",
-  "inputs_embeds": {
-    "shape": [
-      2,
-      2
-    ],
-    "mean": 0.6250000250000003,
-    "std": 0.8196797964754295,
-    "min": 0,
-    "max": 2,
-    "l2": 2.0615528128088325
-  },
-  "hidden_states": [
-    {
-      "shape": [
-        2,
-        2
-      ],
-      "mean": 0.6250000250000003,
-      "std": 0.8196797964754295,
-      "min": 0,
-      "max": 2,
-      "l2": 2.0615528128088325
-    },
-    {
-      "shape": [
-        2,
-        2
-      ],
-      "mean": 3.0625,
-      "std": 1.9872641369480808,
-      "min": -0.25,
-      "max": 5,
-      "l2": 7.301540933255117
-    }
-  ],
-  "last_token_logits": {
-    "shape": [
-      2
-    ],
-    "mean": -500000010020438700000,
-    "std": 500000010020438700000,
-    "min": -1.0000000200408773e+21,
-    "max": 0.25,
-    "l2": 1.0000000200408773e+21
-  }
-}"#;
-        assert_eq!(String::from_utf8(out).expect("utf-8"), want);
+        let json = serde_json::to_value(SummaryJson::new("m.mcf", &trace)).expect("serialise");
+        for absent in ["attention_outputs", "ffn_outputs", "post_ffn_hidden_states"] {
+            assert!(json.get(absent).is_none(), "{absent}");
+        }
+        assert_eq!(json["inputs_embeds"], json["hidden_states"][0]);
+        let layer = &json["hidden_states"][1];
+        assert_eq!(layer["shape"], serde_json::json!([2, 2]));
+        assert_eq!(layer["mean"], 3.0625);
+        assert_eq!(layer["min"], -0.25);
+        assert_eq!(layer["max"], 5.0);
+        assert_eq!(json["last_token_logits"]["shape"], serde_json::json!([2]));
     }
 
-    /// `f32` cutoffs are compared as `f32`: the nearest `f32` to 1e-6 stays in
-    /// `f` form, anything smaller does not. The tie literals must be exact
-    /// binary values, so the lint that would shorten them is off.
     #[test]
-    #[allow(clippy::excessive_precision)]
-    fn floats_spell_the_way_go_spells_them() {
-        assert_eq!(go_float32(0.0), "0");
-        assert_eq!(go_float32(-0.0), "-0");
-        assert_eq!(go_float32(0.1), "0.1");
-        assert_eq!(go_float32(-0.11172485), "-0.11172485");
-        assert_eq!(go_float32(1.5e20), "150000000000000000000");
-        assert_eq!(go_float32(3.3155084e-7), "3.3155084e-7");
-        assert_eq!(go_float32(1e21), "1e+21");
+    fn the_summary_path_replaces_the_extension() {
+        let summary = |path: &str| Path::new(path).with_extension("summary.json");
         assert_eq!(
-            go_float64(0.000021245537532700433),
-            "0.000021245537532700433"
-        );
-        assert_eq!(go_float64(-212.56137084960938), "-212.56137084960938");
-        // Exact decimal ties: `Display` gives 1.3945313 and 202.97402954101563;
-        // the even neighbour is expected.
-        assert_eq!(go_float32(1.39453125), "1.3945312");
-        assert_eq!(go_float64(202.974029541015625), "202.97402954101562");
-        assert_eq!(go_float64(1e-7), "1e-7");
-        assert_eq!(go_float64(2.5e-10), "2.5e-10");
-        assert_eq!(go_float64(1e22), "1e+22");
-    }
-
-    /// A dot in a directory name does not start an extension.
-    #[test]
-    fn the_summary_path_is_the_trace_path_with_its_extension_replaced() {
-        assert_eq!(
-            derive_summary_path(Path::new("traces/mantle-trace.json")),
+            summary("traces/mantle-trace.json"),
             PathBuf::from("traces/mantle-trace.summary.json")
         );
+        assert_eq!(summary("trace"), PathBuf::from("trace.summary.json"));
         assert_eq!(
-            derive_summary_path(Path::new("trace")),
-            PathBuf::from("trace.summary.json")
-        );
-        assert_eq!(
-            derive_summary_path(Path::new("/a.d/trace")),
+            summary("/a.d/trace"),
             PathBuf::from("/a.d/trace.summary.json")
-        );
-        assert_eq!(
-            derive_summary_path(Path::new("/a/.json")),
-            PathBuf::from("/a/.summary.json")
         );
     }
 }

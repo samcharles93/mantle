@@ -73,7 +73,7 @@ pub struct CompareArgs {
 }
 
 /// Summary of the per-position divergence from the reference.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
 pub struct CompareStats {
     pub positions: usize,
     pub mean_kl: f64,
@@ -345,42 +345,31 @@ fn summarize_compare(kls: &[f64], agree: usize, ref_nll: f64, model_nll: f64) ->
     }
 }
 
-/// The stats as indented JSON, in field order, with a trailing newline.
+/// The stats as indented JSON with a trailing newline. Non-finite values
+/// are `null`.
 fn stats_json(stats: &CompareStats) -> String {
-    use mantle_app::template::go_json_number;
-    let number = |v: f64| go_json_number(v).unwrap_or_else(|_| "null".into());
-    let body = format!(
-        "{{\n  \"positions\": {},\n  \"mean_kl\": {},\n  \"median_kl\": {},\n  \"p99_kl\": {},\n  \"max_kl\": {},\n  \"top1_agree\": {},\n  \"ref_ppl\": {},\n  \"model_ppl\": {}\n}}\n",
-        stats.positions,
-        number(stats.mean_kl),
-        number(stats.median_kl),
-        number(stats.p99_kl),
-        number(stats.max_kl),
-        number(stats.top1_agree),
-        number(stats.ref_ppl),
-        number(stats.model_ppl)
-    );
+    let mut body = serde_json::to_string_pretty(stats).expect("stats serialise");
+    body.push('\n');
     body
 }
 
+/// One line of `--jsonl` output.
 fn batch_row_json(model: &Path, bytes: u64, bpw: f64, stats: &CompareStats) -> String {
-    use mantle_app::template::go_json_number;
-    let number = |v: f64| go_json_number(v).unwrap_or_else(|_| "null".into());
-    let model_json = serde_json::to_string(&model.display().to_string()).unwrap_or_default();
-    format!(
-        "{{\"model\":{},\"bytes\":{},\"bpw\":{},\"positions\":{},\"mean_kl\":{},\"median_kl\":{},\"p99_kl\":{},\"max_kl\":{},\"top1_agree\":{},\"ref_ppl\":{},\"model_ppl\":{}}}",
-        model_json,
+    #[derive(serde::Serialize)]
+    struct Row<'a> {
+        model: String,
+        bytes: u64,
+        bpw: f64,
+        #[serde(flatten)]
+        stats: &'a CompareStats,
+    }
+    let row = Row {
+        model: model.display().to_string(),
         bytes,
-        number(bpw),
-        stats.positions,
-        number(stats.mean_kl),
-        number(stats.median_kl),
-        number(stats.p99_kl),
-        number(stats.max_kl),
-        number(stats.top1_agree),
-        number(stats.ref_ppl),
-        number(stats.model_ppl),
-    )
+        bpw,
+        stats,
+    };
+    serde_json::to_string(&row).expect("row serialises")
 }
 
 fn container_size_and_bpw(path: &Path) -> Result<(u64, f64), Box<dyn std::error::Error>> {
@@ -585,7 +574,7 @@ mod tests {
             ref_ppl: 2.5,
             model_ppl: 2.75,
         };
-        let want = "{\n  \"positions\": 3,\n  \"mean_kl\": 0.125,\n  \"median_kl\": 0.1,\n  \"p99_kl\": 0.5,\n  \"max_kl\": 1,\n  \"top1_agree\": 1,\n  \"ref_ppl\": 2.5,\n  \"model_ppl\": 2.75\n}\n";
+        let want = "{\n  \"positions\": 3,\n  \"mean_kl\": 0.125,\n  \"median_kl\": 0.1,\n  \"p99_kl\": 0.5,\n  \"max_kl\": 1.0,\n  \"top1_agree\": 1.0,\n  \"ref_ppl\": 2.5,\n  \"model_ppl\": 2.75\n}\n";
         assert_eq!(stats_json(&stats), want);
     }
 

@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::template::value::{JsonError, go_quote};
+use crate::template::value::JsonError;
 
 /// A failed render. Rendering only fails on malformed message or tool data;
 /// the template source is never parsed, so no template can cause a failure.
@@ -91,7 +91,7 @@ impl fmt::Display for GemmaError {
             Self::InvalidSystemContentType => f.write_str("invalid system content type"),
             Self::InvalidContentItem => f.write_str("invalid content item"),
             Self::UnsupportedContentType(t) => {
-                write!(f, "unsupported content type {}", go_quote(t))
+                write!(f, "unsupported content type {t:?}")
             }
             Self::InvalidContentType => f.write_str("invalid content type"),
             Self::ToolResponseMappingMissingName => {
@@ -161,7 +161,7 @@ impl fmt::Display for Mistral3Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ToolsToJson(e) => write!(f, "tools tojson: {e}"),
-            Self::UnsupportedRole(t) => write!(f, "unsupported role {}", go_quote(t)),
+            Self::UnsupportedRole(t) => write!(f, "unsupported role {t:?}"),
             Self::InvalidSystemBlock => f.write_str("invalid system block"),
             Self::OnlyTextBlocksSupportedInSystem => {
                 f.write_str("only text blocks supported in system message")
@@ -170,7 +170,7 @@ impl fmt::Display for Mistral3Error {
             Self::MustAlternate => f.write_str("messages must alternate user/assistant roles"),
             Self::InvalidUserBlock => f.write_str("invalid user block"),
             Self::UnsupportedUserBlockType(t) => {
-                write!(f, "unsupported user block type {}", go_quote(t))
+                write!(f, "unsupported user block type {t:?}")
             }
             Self::InvalidUserContent => f.write_str("invalid user content"),
             Self::AssistantMustHaveContentOrToolCalls => {

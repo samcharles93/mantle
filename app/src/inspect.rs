@@ -162,7 +162,7 @@ impl Out {
 
     fn row_float(&mut self, label: &str, v: f64) {
         if v != 0.0 {
-            self.row(label, &fmt_g64(v));
+            self.row(label, &v.to_string());
         }
     }
 }
@@ -195,18 +195,11 @@ pub fn run(mut args: InspectArgs) -> Result<(), Box<dyn std::error::Error>> {
     let model = crate::required(args.model_pos.take(), args.model.take());
     let model = model.as_path();
     let shown = model.to_string_lossy();
-    let meta = std::fs::metadata(model).map_err(|err| {
-        Exit(format!(
-            "error: stat model path {}: stat {shown}: {}",
-            go_quote(&shown),
-            go_io_message(&err)
-        ))
-    })?;
+    let meta = std::fs::metadata(model).map_err(|err| Exit(format!("error: {shown}: {err}")))?;
     if meta.is_dir() || !shown.to_lowercase().ends_with(".mcf") {
         return Err(Exit("error: mantle inspect only supports .mcf files".into()).into());
     }
-    let file = File::map(model)
-        .map_err(|err| Exit(format!("error: open mcf: {}", go_mcf_message(&err))))?;
+    let file = File::map(model).map_err(|err| Exit(format!("error: open mcf: {}", err)))?;
 
     let mut out = Out::default();
     out.line(&format!("MCF Inspect: {shown}"));
@@ -531,11 +524,11 @@ fn print_parameters(out: &mut Out, cfg: &HfConfigSummary) {
             &format!(
                 "type={} factor={} orig_ctx={} low={} high={} attn={}",
                 cfg.rope_type,
-                fmt_g64(cfg.rope_factor),
+                cfg.rope_factor,
                 cfg.rope_orig_ctx,
-                fmt_g64(or_one(cfg.rope_low)),
-                fmt_g64(or_one(cfg.rope_high)),
-                fmt_g64(or_one(cfg.rope_attn)),
+                or_one(cfg.rope_low),
+                or_one(cfg.rope_high),
+                or_one(cfg.rope_attn),
             ),
         );
     }
@@ -738,8 +731,8 @@ fn format_token_info(tok: &str, id: i64) -> String {
     match (tok.is_empty(), id < 0) {
         (true, true) => "-".to_owned(),
         (true, false) => format!("id={id}"),
-        (false, true) => go_quote(tok),
-        (false, false) => format!("{} (id={id})", go_quote(tok)),
+        (false, true) => format!("{tok:?}"),
+        (false, false) => format!("{tok:?} (id={id})"),
     }
 }
 
@@ -780,10 +773,7 @@ fn print_tensor_summary(out: &mut Out, index_bytes: &[u8], quant_bytes: &[u8]) {
     let index = match TensorIndex::parse(index_bytes) {
         Ok(index) => index,
         Err(err) => {
-            out.line(&format!(
-                "(tensor index parse error: {})",
-                go_mcf_message(&err)
-            ));
+            out.line(&format!("(tensor index parse error: {})", err));
             return;
         }
     };
@@ -829,10 +819,7 @@ fn print_tensor_index(
     let index = match TensorIndex::parse(index_bytes) {
         Ok(index) => index,
         Err(err) => {
-            out.line(&format!(
-                "(tensor index parse error: {})",
-                go_mcf_message(&err)
-            ));
+            out.line(&format!("(tensor index parse error: {})", err));
             return;
         }
     };
@@ -869,8 +856,8 @@ fn print_tensor_index(
                 dtype_name(u16::from(r.method)),
                 r.block_size,
                 r.super_size,
-                fmt_g32(r.min_clip),
-                fmt_g32(r.max_clip)
+                r.min_clip,
+                r.max_clip
             ));
         }
         out.line(&line);
@@ -893,22 +880,19 @@ fn print_tensor_dump(out: &mut Out, name: &str, index_bytes: &[u8], data: &[u8])
     let index = match TensorIndex::parse(index_bytes) {
         Ok(index) => index,
         Err(err) => {
-            out.line(&format!(
-                "(tensor index parse error: {})",
-                go_mcf_message(&err)
-            ));
+            out.line(&format!("(tensor index parse error: {})", err));
             return;
         }
     };
     let found = (0..index.count()).find(|&i| index.name(i).is_ok_and(|n| n == name));
     let Some(found) = found else {
-        out.line(&format!("tensor {} not found", go_quote(name)));
+        out.line(&format!("tensor {name:?} not found"));
         return;
     };
     let entry = match index.entry(found) {
         Ok(entry) => entry,
         Err(err) => {
-            out.line(&format!("error reading entry: {}", go_mcf_message(&err)));
+            out.line(&format!("error reading entry: {}", err));
             return;
         }
     };
@@ -1095,167 +1079,4 @@ pub(crate) fn dtype_name(dt: u16) -> String {
         }
     };
     name.to_owned()
-}
-
-/// `%g` with the shortest precision, built from Rust's shortest `{:e}`.
-fn go_g(exp_form: &str, nan: bool, inf: bool, neg: bool) -> String {
-    if nan {
-        return "NaN".to_owned();
-    }
-    if inf {
-        return if neg { "-Inf" } else { "+Inf" }.to_owned();
-    }
-    let (sign, body) = match exp_form.strip_prefix('-') {
-        Some(rest) => ("-", rest),
-        None => ("", exp_form),
-    };
-    let Some((mantissa, exp)) = body.split_once('e') else {
-        return exp_form.to_owned();
-    };
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    if digits.bytes().all(|b| b == b'0') {
-        return format!("{sign}0");
-    }
-    let exp: i32 = exp.parse().unwrap_or(0);
-    if !(-4..6).contains(&exp) {
-        let frac = digits.get(1..).unwrap_or_default();
-        let point = if frac.is_empty() { "" } else { "." };
-        let esign = if exp < 0 { '-' } else { '+' };
-        return format!(
-            "{sign}{}{point}{frac}e{esign}{:02}",
-            &digits[..1],
-            exp.unsigned_abs()
-        );
-    }
-    let dp = exp + 1;
-    let nd = digits.len() as i32;
-    let body = if dp <= 0 {
-        format!("0.{}{digits}", "0".repeat((-dp) as usize))
-    } else if dp >= nd {
-        format!("{digits}{}", "0".repeat((dp - nd) as usize))
-    } else {
-        format!("{}.{}", &digits[..dp as usize], &digits[dp as usize..])
-    };
-    format!("{sign}{body}")
-}
-
-fn fmt_g64(v: f64) -> String {
-    go_g(
-        &shortest_even(format!("{v:e}"), v),
-        v.is_nan(),
-        v.is_infinite(),
-        v < 0.0,
-    )
-}
-
-fn fmt_g32(v: f32) -> String {
-    go_g(
-        &shortest_even(format!("{v:e}"), f64::from(v)),
-        v.is_nan(),
-        v.is_infinite(),
-        v < 0.0,
-    )
-}
-
-/// When the value is exactly halfway between the shortest digits and the same
-/// digits with the last one lowered, pick the even one (Rust rounds up). `v` is
-/// exact in f64 for both float widths.
-fn shortest_even(exp_form: String, v: f64) -> String {
-    if !v.is_finite() || v == 0.0 {
-        return exp_form;
-    }
-    let (sign, body) = match exp_form.strip_prefix('-') {
-        Some(rest) => ("-", rest),
-        None => ("", exp_form.as_str()),
-    };
-    let Some((mantissa, exp)) = body.split_once('e') else {
-        return exp_form;
-    };
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    let Some(last) = digits.bytes().last().map(|b| b - b'0') else {
-        return exp_form;
-    };
-    if last % 2 == 0 {
-        return exp_form;
-    }
-    let lowered = format!("{}{}", &digits[..digits.len() - 1], last - 1);
-    let exact = format!("{:.60e}", v.abs());
-    let exact_digits: String = exact
-        .split_once('e')
-        .map(|(m, _)| m.chars().filter(|c| *c != '.').collect())
-        .unwrap_or_default();
-    let tie = exact_digits.strip_prefix(&lowered).is_some_and(|rest| {
-        rest.strip_prefix('5')
-            .is_some_and(|tail| tail.bytes().all(|b| b == b'0'))
-    });
-    if !tie {
-        return exp_form;
-    }
-    let point = if lowered.len() > 1 { "." } else { "" };
-    format!("{sign}{}{point}{}e{exp}", &lowered[..1], &lowered[1..])
-}
-
-/// Whether a non-ASCII character is printable: letters, marks, numbers,
-/// punctuation and symbols are; control, format, separator, private-use and
-/// non-characters are not.
-fn go_is_print(c: char) -> bool {
-    if c.is_ascii() {
-        return (' '..='~').contains(&c);
-    }
-    let u = c as u32;
-    let hidden = c.is_control()
-        || c.is_whitespace()
-        || matches!(u,
-            0x00AD | 0x061C | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E
-            | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB
-            | 0xE000..=0xF8FF | 0xFFFE | 0xFFFF | 0xF0000..=0x10FFFF);
-    !hidden
-}
-
-/// Double-quotes `s`, escaping non-printable characters.
-pub(crate) fn go_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{07}' => out.push_str("\\a"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{0b}' => out.push_str("\\v"),
-            c if go_is_print(c) => out.push(c),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push_str(&format!("\\U{:08x}", c as u32)),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// Short lowercase text for common file errors.
-pub(crate) fn go_io_message(err: &std::io::Error) -> String {
-    match err.raw_os_error() {
-        Some(2) => "no such file or directory".to_owned(),
-        Some(13) => "permission denied".to_owned(),
-        Some(20) => "not a directory".to_owned(),
-        Some(36) => "file name too long".to_owned(),
-        Some(40) => "too many levels of symbolic links".to_owned(),
-        _ => err.to_string().to_lowercase(),
-    }
-}
-
-/// MCF error text without the detail.
-fn go_mcf_message(err: &mcf::McfError) -> String {
-    match err {
-        mcf::McfError::Corrupt(_) => "corrupt MCF file".to_owned(),
-        mcf::McfError::UnsupportedMajor(_) => "unsupported MCF major version".to_owned(),
-        other => other.to_string(),
-    }
 }

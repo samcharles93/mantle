@@ -6,7 +6,6 @@
 //! the encoder's deterministic k-means.
 
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -686,188 +685,31 @@ fn load_uq_codebooks(path: &Path) -> Result<HashMap<String, Vec<Vec<f32>>>, Quan
 // Paths
 // ---------------------------------------------------------------------------
 
-#[cfg(unix)]
-fn os_bytes(value: &OsStr) -> Vec<u8> {
-    use std::os::unix::ffi::OsStrExt;
-    value.as_bytes().to_vec()
-}
-
-#[cfg(not(unix))]
-fn os_bytes(value: &OsStr) -> Vec<u8> {
-    value.to_string_lossy().into_owned().into_bytes()
-}
-
-#[cfg(unix)]
-fn os_from_bytes(bytes: Vec<u8>) -> OsString {
-    use std::os::unix::ffi::OsStringExt;
-    OsString::from_vec(bytes)
-}
-
-#[cfg(not(unix))]
-fn os_from_bytes(bytes: Vec<u8>) -> OsString {
-    OsString::from(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-/// The last component of a path.
-fn go_base(path: &[u8]) -> Vec<u8> {
-    if path.is_empty() {
-        return b".".to_vec();
-    }
-    let mut end = path.len();
-    while end > 0 && path[end - 1] == b'/' {
-        end -= 1;
-    }
-    if end == 0 {
-        return b"/".to_vec();
-    }
-    let mut start = end;
-    while start > 0 && path[start - 1] != b'/' {
-        start -= 1;
-    }
-    path[start..end].to_vec()
-}
-
-/// The extension of a base name.
-fn go_ext(base: &[u8]) -> Vec<u8> {
-    match base.iter().rposition(|byte| *byte == b'.') {
-        Some(index) => base[index..].to_vec(),
-        None => Vec::new(),
-    }
-}
-
-/// The directory part of a path.
-fn go_dir(path: &[u8]) -> Vec<u8> {
-    if path.is_empty() {
-        return b".".to_vec();
-    }
-    let mut index = path.len();
-    while index > 0 && path[index - 1] != b'/' {
-        index -= 1;
-    }
-    go_clean(&path[..index])
-}
-
-/// Joins two path parts.
-fn go_join(elements: &[&[u8]]) -> Vec<u8> {
-    let Some(start) = elements.iter().position(|element| !element.is_empty()) else {
-        return Vec::new();
-    };
-    let mut joined = Vec::new();
-    for (offset, element) in elements[start..].iter().enumerate() {
-        if offset > 0 {
-            joined.push(b'/');
-        }
-        joined.extend_from_slice(element);
-    }
-    go_clean(&joined)
-}
-
-/// Lexically cleans a slash-separated path.
-fn go_clean(path: &[u8]) -> Vec<u8> {
-    if path.is_empty() {
-        return b".".to_vec();
-    }
-    let rooted = path[0] == b'/';
-    let mut buffer: Vec<u8> = Vec::with_capacity(path.len());
-    let mut write = 0usize;
-    let mut read = 0usize;
-    let mut dotdot = 0usize;
-    if rooted {
-        buffer.push(b'/');
-        write = 1;
-        read = 1;
-        dotdot = 1;
-    }
-    let length = path.len();
-    while read < length {
-        let byte = path[read];
-        if byte == b'/' || (byte == b'.' && (read + 1 == length || path[read + 1] == b'/')) {
-            read += 1;
-        } else if byte == b'.'
-            && read + 1 < length
-            && path[read + 1] == b'.'
-            && (read + 2 == length || path[read + 2] == b'/')
-        {
-            read += 2;
-            if write > dotdot {
-                write -= 1;
-                while write > dotdot && buffer[write] != b'/' {
-                    write -= 1;
-                }
-                buffer.truncate(write);
-            } else if !rooted {
-                if write > 0 {
-                    buffer.push(b'/');
-                    write += 1;
-                }
-                buffer.push(b'.');
-                buffer.push(b'.');
-                write += 2;
-                dotdot = write;
-            }
-        } else {
-            if write > 0 && buffer[write - 1] != b'/' {
-                buffer.push(b'/');
-                write += 1;
-            }
-            while read < length && path[read] != b'/' {
-                buffer.push(path[read]);
-                write += 1;
-                read += 1;
-            }
-        }
-    }
-    if write == 0 {
-        b".".to_vec()
-    } else {
-        buffer.truncate(write);
-        buffer
-    }
-}
-
-/// Resolves the output path.
+/// Resolves the output path: `--output`, else `<input stem>.quant.mcf` next to
+/// the input.
 fn resolve_quant_out(
     input: &Path,
     output: Option<&Path>,
 ) -> Result<(PathBuf, bool), QuantizeError> {
-    let input_bytes = os_bytes(input.as_os_str());
-    if input_bytes.is_empty() {
+    if input.as_os_str().is_empty() {
         return Err(QuantizeError::invalid("input path required"));
     }
-    if let Some(output) = output {
-        let output_bytes = os_bytes(output.as_os_str());
-        if !output_bytes.is_empty() {
-            return Ok((output.to_path_buf(), false));
-        }
+    if let Some(output) = output.filter(|output| !output.as_os_str().is_empty()) {
+        return Ok((output.to_path_buf(), false));
     }
-
-    let mut base = go_base(&input_bytes);
-    if base.to_ascii_lowercase().ends_with(b".mcf") {
-        let extension = go_ext(&base);
-        base.truncate(base.len() - extension.len());
-    }
-    let mut name = base;
-    name.extend_from_slice(b".quant.mcf");
-    let directory = go_dir(&input_bytes);
-    let joined = go_join(&[&directory, &name]);
-    Ok((PathBuf::from(os_from_bytes(joined)), true))
-}
-
-/// The absolute, cleaned path as bytes, for comparing paths.
-fn absolute_bytes(path: &Path) -> Option<Vec<u8>> {
-    let bytes = os_bytes(path.as_os_str());
-    if bytes.first() == Some(&b'/') {
-        return Some(go_clean(&bytes));
-    }
-    let current = std::env::current_dir().ok()?;
-    let current = os_bytes(current.as_os_str());
-    Some(go_join(&[&current, &bytes]))
+    let stem = match input.extension() {
+        Some(ext) if ext.eq_ignore_ascii_case("mcf") => input.file_stem(),
+        _ => input.file_name(),
+    };
+    let mut name = stem.unwrap_or_default().to_os_string();
+    name.push(".quant.mcf");
+    Ok((input.with_file_name(name), true))
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
-    match (absolute_bytes(a), absolute_bytes(b)) {
-        (Some(left), Some(right)) => left == right,
-        _ => a.as_os_str() == b.as_os_str(),
+    match (std::path::absolute(a), std::path::absolute(b)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => a == b,
     }
 }
 
@@ -1530,26 +1372,19 @@ mod tests {
     }
 
     #[test]
-    fn clean_matches_go_cases() {
-        assert_eq!(go_clean(b""), b".");
-        assert_eq!(go_clean(b"a/b/../c"), b"a/c");
-        assert_eq!(go_clean(b"a/../../b"), b"../b");
-        assert_eq!(go_clean(b"/../a"), b"/a");
-        assert_eq!(go_clean(b"//a///b/"), b"/a/b");
-        assert_eq!(go_clean(b"./a"), b"a");
-        assert_eq!(go_clean(b"a/.."), b".");
-    }
-
-    #[test]
-    fn base_dir_and_join() {
-        assert_eq!(go_base(b"a/b/c.mcf"), b"c.mcf");
-        assert_eq!(go_base(b"a/b/"), b"b");
-        assert_eq!(go_base(b"/"), b"/");
-        assert_eq!(go_base(b""), b".");
-        assert_eq!(go_dir(b"a/b.mcf"), b"a");
-        assert_eq!(go_dir(b"a"), b".");
-        assert_eq!(go_dir(b"a/b/"), b"a/b");
-        assert_eq!(go_join(&[b".", b"x.quant.mcf"]), b"x.quant.mcf");
+    fn relative_inputs_and_other_extensions() {
+        let resolve = |input: &str| {
+            resolve_quant_out(Path::new(input), None)
+                .expect("resolve")
+                .0
+        };
+        assert_eq!(resolve("foo.mcf"), PathBuf::from("foo.quant.mcf"));
+        assert_eq!(
+            resolve("dir/model.bin"),
+            PathBuf::from("dir/model.bin.quant.mcf")
+        );
+        assert!(same_path(Path::new("a/./b.mcf"), Path::new("a/b.mcf")));
+        assert!(!same_path(Path::new("a/b.mcf"), Path::new("a/c.mcf")));
     }
 
     #[test]

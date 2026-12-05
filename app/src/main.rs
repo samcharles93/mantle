@@ -1219,11 +1219,7 @@ mod tests {
     fn config_file() -> config::Config {
         config::Config {
             models_dir: "/cfg/models".to_string(),
-            temperature: Some(0.3),
-            top_k: Some(5),
-            top_p: Some(0.5),
             min_p: Some(0.02),
-            repeat_penalty: Some(1.3),
             max_context: Some(2048),
             steps: Some(64),
             seed: Some(7),
@@ -1276,28 +1272,16 @@ mod tests {
         assert_eq!(args.backend, "cpu");
     }
 
-    /// The config file supplies only `min_p`; it ignores temperature, top-k,
-    /// top-p, and repeat penalty.
+    /// `min_p` comes from the config file when it has one.
     #[test]
-    fn config_sampling_keys_are_inert_except_min_p() {
+    fn config_min_p_reaches_the_sampler() {
         let cfg = config_file();
         let args = applied(&[], &cfg);
-        assert_eq!(args.temperature, None);
-        assert_eq!(args.top_k, None);
-        assert_eq!(args.top_p, None);
-        assert_eq!(args.repeat_penalty, None);
-
         let defaults = GenDefaults::default();
-        let sampler = sampler_config(&args, &cfg, &defaults);
-        assert_eq!(sampler.temperature, 0.8, "the default, not the config's");
-        assert_eq!(sampler.top_k, 40);
-        assert_eq!(sampler.top_p, 0.95);
-        assert_eq!(sampler.repeat_penalty, 1.1);
-        assert_eq!(sampler.min_p, 0.02, "config min_p is applied");
+        assert_eq!(sampler_config(&args, &cfg, &defaults).min_p, 0.02);
         assert_eq!(
             sampler_config(&args, &config::Config::default(), &defaults).min_p,
-            0.0,
-            "the default when the file has none"
+            0.0
         );
     }
 
