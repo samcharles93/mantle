@@ -110,8 +110,7 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
     };
 
     let model_flag = model.to_string_lossy();
-    let model = paths::resolve_model_path(Some(&model_flag), args.models_path.as_deref())
-        .map_err(|err| Exit(format!("error: resolve model: {err}")))?;
+    let model = paths::resolve_model_arg(Some(&model_flag), args.models_path.as_deref())?;
     let shown = model.to_string_lossy().into_owned();
     let meta = std::fs::metadata(&model).map_err(|err| Exit(format!("error: {shown}: {err}")))?;
     if meta.is_dir() || !shown.to_lowercase().ends_with(".mcf") {

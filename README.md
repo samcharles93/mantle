@@ -14,8 +14,8 @@ just build-cuda     # + CUDA      -> target/release/mantle (and target/release/m
 just install        # install CPU binary to ~/.local/bin/mantle
 just install-cuda   # install CUDA binary to ~/.local/bin/mantle
 
-export MANTLE_MODELS_DIR=/work/models/mcf
-mantle list-models
+mantle config init   # then set models_dir in the file it prints
+mantle ls            # the models, grouped by family
 ```
 
 CPU-only and CUDA builds are selected at compile time (`--features cuda`). Passing `--backend cuda` on a CPU-only build returns an error; `--backend auto` selects CUDA when built in and the model fits, otherwise falls back to CPU with a notice on stderr.
@@ -23,29 +23,35 @@ CPU-only and CUDA builds are selected at compile time (`--features cuda`). Passi
 ## Run a model
 
 ```sh
-# CPU
-mantle run -m "$MANTLE_MODELS_DIR/LFM3-1.7B.k4.mcf" \
-    -n 64 \
-    --show-tokens \
-    --prompt "Name three primary colours."
+mantle                                  # pick a model from a menu, then talk to it
+mantle run granite                      # pick one of granite's variants, then talk
+mantle run granite-4.2-3b.k4            # talk to that model
+mantle run granite-4.2-3b.k4 "Hello"    # one answer, then exit (also -p "Hello")
+echo "Hello" | mantle run granite-4.2-3b.k4
+mantle run granite-4.2-3b.k4 --continue "And then?"   # carry on the last conversation
+mantle run -m LFM3-1.7B -m LFM3-1.7B.k4 "Explain KV caches"   # same prompt, both models, a table
+```
 
-# CUDA
-mantle run -m "$MANTLE_MODELS_DIR/LFM3-1.7B.k4.mcf" \
-    --backend cuda \
-    -n 64 \
-    --show-tokens \
-    --prompt "Name three primary colours."
+A model is named by its file name without `.mcf`, the start of one, or a path.
+When a name matches several files, a terminal shows a menu with each file's
+size, quantisation and whether it fits in memory; a script gets exit status 2
+and the list. `default_model` in the config file is used when no model is given
+and nobody is at a terminal.
 
+In a conversation, `/?` lists the commands (`/model`, `/retry`, `/system`,
+`/clear`, `/save`, `/bye`). Ctrl-C stops a reply. Conversations save
+themselves under `~/.local/state/mantle/chats/` in the `--messages-json` format.
+
+For scripts: the answer is the only thing on stdout. `-q` drops thinking, stats
+and notices; `--stats json` prints one JSON line on stderr; `--seed` repeats a
+run (the stats show the seed used). `-v` adds engine warnings.
+
+```sh
 # Looped models take an explicit pass count
-mantle run -m "$MANTLE_MODELS_DIR/LFM3-1.7B-Looped.mcf" --loops 3 -n 32
+mantle run LFM3-1.7B-Looped --loops 3 "Name three primary colours."
 
-# Inkling-2-Mini (CPU), greedy sampling
-mantle run -m "$MANTLE_MODELS_DIR/Inkling-2-Mini.mcf" \
-    -n 32 \
-    --temp 0 \
-    --show-tokens \
-    --system "You are a helpful assistant." \
-    --prompt "Name three primary colours."
+# Greedy sampling with a system message
+mantle run Inkling-2-Mini --temp 0 --system "You are a helpful assistant." "Name three primary colours."
 ```
 
 ## Pack & quantise containers

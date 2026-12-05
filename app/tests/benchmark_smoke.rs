@@ -59,5 +59,9 @@ fn benchmark_rejects_a_directory() {
         .expect("run benchmark");
     assert!(!output.status.success(), "a directory must not benchmark");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("only supports .mcf"), "{stderr}");
+    assert!(
+        stderr.contains("is a directory, not an .mcf file"),
+        "{stderr}"
+    );
+    assert_eq!(output.status.code(), Some(2), "a usage error");
 }

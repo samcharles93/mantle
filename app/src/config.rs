@@ -18,6 +18,9 @@ use crate::inspect::Exit;
 #[serde(default)]
 pub struct Config {
     pub models_dir: String,
+    /// The model `run` uses when none is named and nobody is at a terminal,
+    /// and the one Enter picks in the menu.
+    pub default_model: Option<String>,
     pub temperature: Option<f64>,
     pub top_k: Option<i64>,
     pub top_p: Option<f64>,
@@ -180,11 +183,7 @@ pub fn apply_run_config(cli: &mut RunArgs, cfg: &Config, is_set: impl Fn(&str) -
     {
         cli.steps = value;
     }
-    if let Some(value) = cfg.seed
-        && !is_set("seed")
-    {
-        cli.seed = value;
-    }
+    cli.seed = cli.seed.or(cfg.seed);
     // The sampling flags have no default, so an unset flag is `None`.
     cli.temperature = cli.temperature.or(cfg.temperature.map(|v| v as f32));
     cli.top_k = cli.top_k.or(cfg.top_k.and_then(|v| i32::try_from(v).ok()));
@@ -210,6 +209,7 @@ mod tests {
             keys,
             [
                 "models_dir",
+                "default_model",
                 "temperature",
                 "top_k",
                 "top_p",

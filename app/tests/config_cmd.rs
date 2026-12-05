@@ -8,6 +8,7 @@ use std::process::Command;
 
 /// An unset config: every key, `null` where unset.
 const EMPTY: &str = "models_dir: ''\n\
+                     default_model: null\n\
                      temperature: null\n\
                      top_k: null\n\
                      top_p: null\n\
@@ -21,6 +22,7 @@ const EMPTY: &str = "models_dir: ''\n\
 /// The defaults `config init` writes. The model supplies the unset sampling
 /// keys.
 const INITIAL: &str = "models_dir: ~/models/mcf\n\
+                       default_model: null\n\
                        temperature: null\n\
                        top_k: null\n\
                        top_p: null\n\
@@ -136,7 +138,7 @@ fn init_writes_the_defaults_and_refuses_to_overwrite() {
 
 /// A bare `--model` name resolves against the models directory: the flag beats
 /// `MANTLE_MODELS_DIR`, which beats the config file. The container is corrupt,
-/// so "corrupt MCF file" means it was found and "No such file" means an empty
+/// so "corrupt MCF file" means it was found and "no model matches" means an empty
 /// directory won.
 #[test]
 fn models_dir_prefers_the_flag_then_the_environment_then_the_config() {
@@ -163,14 +165,17 @@ fn models_dir_prefers_the_flag_then_the_environment_then_the_config() {
 
     let (_, err, _) = run(&xdg, &argv, &[("MANTLE_MODELS_DIR", empty)]);
     assert!(
-        err.contains("No such file"),
+        err.contains("no model matches fake.mcf"),
         "environment over config: {err}"
     );
 
     let mut with_flag = argv.to_vec();
     with_flag.extend_from_slice(&["--models-path", empty]);
     let (_, err, _) = run(&xdg, &with_flag, &[("MANTLE_MODELS_DIR", with_model)]);
-    assert!(err.contains("No such file"), "flag over environment: {err}");
+    assert!(
+        err.contains("no model matches fake.mcf"),
+        "flag over environment: {err}"
+    );
 
     std::fs::remove_dir_all(&root).ok();
 }

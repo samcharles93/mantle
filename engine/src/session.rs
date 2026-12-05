@@ -117,6 +117,20 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
         self.run_encoded(prompt, &ids, None, steps, cancel, stream)
     }
 
+    /// Run one text turn from tokens the caller already encoded with
+    /// [`Self::encode_prompt`], so it can check them against the context
+    /// limit before any work starts.
+    pub fn generate_tokens(
+        &mut self,
+        prompt: &str,
+        tokens: &[i32],
+        steps: i64,
+        cancel: Option<&AtomicBool>,
+        stream: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<TurnResult, String> {
+        self.run_encoded(prompt, tokens, None, steps, cancel, stream)
+    }
+
     /// Run one turn with pre-expanded tokens and optional per-position media
     /// embedding overrides.
     pub fn generate_with_embeds(

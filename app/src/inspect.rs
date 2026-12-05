@@ -18,13 +18,17 @@ use serde_json::{Map, Value};
 #[derive(Args, Debug)]
 #[command(group(clap::ArgGroup::new("model-arg").args(["model_pos", "model"]).required(true)))]
 pub struct InspectArgs {
-    /// Path to the .mcf model
+    /// A model name from `mantle ls`, the start of one, or an .mcf path
     #[arg(index = 1, value_name = "MODEL")]
     pub model_pos: Option<PathBuf>,
 
-    /// Path to the .mcf model
+    /// A model name from `mantle ls`, the start of one, or an .mcf path
     #[arg(short = 'm', long = "model")]
     pub model: Option<PathBuf>,
+
+    /// Directory of .mcf models
+    #[arg(long = "models-path", alias = "path", env = "MANTLE_MODELS_DIR")]
+    pub models_path: Option<String>,
 
     /// Show all sections and raw resources
     #[arg(long)]
@@ -193,6 +197,10 @@ pub fn run(mut args: InspectArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let model = crate::required(args.model_pos.take(), args.model.take());
+    let model = crate::paths::resolve_model_arg(
+        Some(&model.to_string_lossy()),
+        args.models_path.as_deref(),
+    )?;
     let model = model.as_path();
     let shown = model.to_string_lossy();
     let meta = std::fs::metadata(model).map_err(|err| Exit(format!("error: {shown}: {err}")))?;

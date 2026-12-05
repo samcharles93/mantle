@@ -1,0 +1,545 @@
+//! One loaded model and the code that runs a turn on it.
+//!
+//! A one-shot answer, a conversation and a side-by-side run all go through
+//! [`load`] and [`stream_turn`], so each backend is wired up once. The session
+//! underneath reuses the KV cache when the next prompt extends the last one.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+use mantle_decoding::gen_config::{GenDefaults, build_stop_tokens};
+use mantle_decoding::reasoning::{DeltaKind, Splitter, ThinkTags};
+use mantle_decoding::sampler::Sampler;
+use mantle_engine::dspark::{DSparkModel, load_dspark_for_target};
+use mantle_engine::generate::{Model as GenModel, Stats};
+use mantle_engine::loader::LoadOptions;
+use mantle_engine::multimodal::{MediaInput, expand_prompt};
+use mantle_engine::runner::Runner;
+use mantle_engine::runtime::Instance;
+use mantle_engine::session::{Session, TurnResult};
+use mantle_tokenizer::Tokenizer;
+use mantle_tokenizer::from_mcf::TokenizerPaths;
+
+use crate::style::{Output, RunSummary};
+use crate::{
+    BackendRequest, Engine, Prepared, RenderedPrompt, RunArgs, TokenizerDecoder, config, cpu_only,
+    kv_dtype, prepare_model, sampler_config,
+};
+
+/// What a model driver needs beyond [`GenModel`] to run a turn.
+pub(crate) trait Backend: GenModel {
+    /// The context length the caches were sized for.
+    fn context_limit(&self) -> usize;
+    /// The CPU instance whose encoders expand media, if this driver has one.
+    fn media_instance(&self) -> Option<&Instance> {
+        None
+    }
+}
+
+impl Backend for Runner {
+    fn context_limit(&self) -> usize {
+        self.instance().max_context
+    }
+
+    fn media_instance(&self) -> Option<&Instance> {
+        Some(self.instance())
+    }
+}
+
+impl Backend for DSparkModel {
+    fn context_limit(&self) -> usize {
+        self.target().max_context()
+    }
+
+    fn media_instance(&self) -> Option<&Instance> {
+        Some(self.target().instance())
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Backend for mantle_cuda::DeviceModel {
+    fn context_limit(&self) -> usize {
+        mantle_cuda::DeviceModel::max_context(self)
+    }
+}
+
+/// Why a reply ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// The model emitted a stop token.
+    Eos,
+    /// `--steps` ran out.
+    Length,
+    /// The context limit was reached.
+    Context,
+    /// Ctrl-C.
+    Cancelled,
+}
+
+impl Stop {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Stop::Eos => "eos",
+            Stop::Length => "length",
+            Stop::Context => "context",
+            Stop::Cancelled => "cancelled",
+        }
+    }
+
+    fn of(stats: &Stats, steps: i64, capped: bool) -> Self {
+        let used_all = steps >= 0 && stats.tokens_generated as i64 >= steps;
+        match () {
+            _ if stats.cancelled => Stop::Cancelled,
+            _ if used_all && capped => Stop::Context,
+            _ if used_all => Stop::Length,
+            _ => Stop::Eos,
+        }
+    }
+}
+
+/// The steps that fit after a prompt of `prompt_len` tokens, and whether the
+/// context limit, not `--steps`, set them.
+fn cap_steps(steps: i64, prompt_len: usize, limit: usize) -> Result<(i64, bool), String> {
+    if limit == 0 {
+        return Ok((steps, false));
+    }
+    if prompt_len >= limit {
+        return Err(format!(
+            "context full: the conversation is {prompt_len} tokens and the limit is {limit}"
+        ));
+    }
+    let room = (limit - prompt_len) as i64;
+    match steps {
+        s if s < 0 || s > room => Ok((room, true)),
+        s => Ok((s, false)),
+    }
+}
+
+/// A turn: what was generated, the steps it was allowed and whether the
+/// context limit set them.
+pub(crate) struct Ran {
+    pub result: TurnResult,
+    pub steps: i64,
+    pub capped: bool,
+}
+
+/// The backend-independent surface of a loaded session.
+pub(crate) trait Turns {
+    fn turn(
+        &mut self,
+        prompt: &str,
+        media: &MediaInput,
+        steps: i64,
+        cancel: &AtomicBool,
+        stream: &mut dyn FnMut(&str),
+    ) -> Result<Ran, String>;
+    /// Drops the KV cache, after an error or when the conversation changes.
+    fn reset(&mut self);
+    fn context_limit(&self) -> usize;
+    fn prefill_fallback(&self) -> Option<String>;
+}
+
+type Codec = TokenizerDecoder<Arc<Tokenizer>>;
+
+/// A session plus the tokenizer, which the media path needs to encode the
+/// whole prompt.
+struct Live<M> {
+    session: Session<M, Codec>,
+    tokenizer: Arc<Tokenizer>,
+}
+
+impl<M: Backend> Turns for Live<M> {
+    fn turn(
+        &mut self,
+        prompt: &str,
+        media: &MediaInput,
+        steps: i64,
+        cancel: &AtomicBool,
+        stream: &mut dyn FnMut(&str),
+    ) -> Result<Ran, String> {
+        let limit = self.session.model().context_limit();
+        if media.is_empty() {
+            let ids = self.session.encode_prompt(prompt)?;
+            let (steps, capped) = cap_steps(steps, ids.len(), limit)?;
+            let result =
+                self.session
+                    .generate_tokens(prompt, &ids, steps, Some(cancel), Some(stream))?;
+            return Ok(Ran {
+                result,
+                steps,
+                capped,
+            });
+        }
+        // Media rows replace placeholder tokens, so the whole prompt is
+        // expanded and prefilled again each turn.
+        let instance = self
+            .session
+            .model()
+            .media_instance()
+            .ok_or("this backend cannot take images, video or audio")?;
+        let encode = |text: &str| {
+            self.tokenizer
+                .encode(text)
+                .map(|ids| ids.into_iter().map(|id| id as i32).collect::<Vec<i32>>())
+                .map_err(|err| err.to_string())
+        };
+        let ids = encode(prompt)?;
+        let mut encode_text = encode;
+        let expanded =
+            expand_prompt(instance, media, &ids, &mut encode_text).map_err(|e| e.to_string())?;
+        let (steps, capped) = cap_steps(steps, expanded.tokens.len(), limit)?;
+        self.session.reset();
+        let result = self.session.generate_with_embeds(
+            prompt,
+            &expanded.tokens,
+            &expanded.embeds,
+            steps,
+            Some(cancel),
+            Some(stream),
+        )?;
+        Ok(Ran {
+            result,
+            steps,
+            capped,
+        })
+    }
+
+    fn reset(&mut self) {
+        self.session.reset();
+    }
+
+    fn context_limit(&self) -> usize {
+        self.session.model().context_limit()
+    }
+
+    fn prefill_fallback(&self) -> Option<String> {
+        self.session
+            .model()
+            .prefill_fallback()
+            .map(|reason| reason.trim().to_string())
+            .filter(|reason| !reason.is_empty())
+    }
+}
+
+/// A model ready to take turns, with what rendering a prompt needs.
+pub(crate) struct Loaded {
+    pub turns: Box<dyn Turns>,
+    pub tokenizer: Arc<Tokenizer>,
+    pub tok_cfg: Vec<u8>,
+    pub hf_cfg: Vec<u8>,
+    pub arch: String,
+    pub path: PathBuf,
+    pub name: String,
+    pub backend: &'static str,
+}
+
+/// Loads `path` with the run flags, ready to take turns.
+pub(crate) fn load(
+    path: &Path,
+    cli: &RunArgs,
+    cfg: &config::Config,
+    seed: i64,
+) -> Result<Loaded, Box<dyn std::error::Error>> {
+    let load_opts = LoadOptions {
+        build_quant_cache: true,
+        cache_q8: false,
+        cache_type: kv_dtype(&cli.cache_type),
+        disable_swa: cli.no_swa,
+    };
+    let tokenizer_paths = TokenizerPaths {
+        tokenizer_json: cli.tokenizer_json.clone(),
+        tokenizer_config: cli.tokenizer_config.clone(),
+    };
+    let Prepared {
+        engine,
+        tokenizer,
+        gen_defaults,
+        tok_cfg,
+        hf_cfg,
+        arch,
+    } = prepare_model(
+        BackendRequest {
+            model: path,
+            tokenizer_paths: &tokenizer_paths,
+            backend: &cli.backend,
+            max_context: cli.max_context,
+            cpu_only: cpu_only(cli),
+        },
+        &load_opts,
+    )?;
+    let tokenizer = Arc::new(tokenizer);
+    let sampler = Sampler::new(sampler_config(cli, cfg, &gen_defaults, seed));
+    let stop = stop_tokens(&tokenizer, &gen_defaults);
+    let codec = TokenizerDecoder(Arc::clone(&tokenizer));
+    let live = |turns: Box<dyn Turns>, backend| Loaded {
+        turns,
+        tokenizer: Arc::clone(&tokenizer),
+        tok_cfg,
+        hf_cfg,
+        arch,
+        path: path.to_path_buf(),
+        name: crate::catalog::model_name(path),
+        backend,
+    };
+    let turns: Box<dyn Turns> = match engine {
+        #[cfg(feature = "cuda")]
+        Engine::Cuda(device) => {
+            let session = Session::new(*device, sampler, codec, stop);
+            return Ok(live(boxed(session, &tokenizer), "cuda"));
+        }
+        Engine::Cpu(instance) => match &cli.draft_model {
+            Some(draft) => {
+                let model = load_dspark_for_target(
+                    *instance,
+                    draft,
+                    &load_opts,
+                    cli.draft_tokens,
+                    cli.draft_confidence,
+                )?;
+                boxed(Session::new(model, sampler, codec, stop), &tokenizer)
+            }
+            None => {
+                let passes = cli
+                    .loops
+                    .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
+                let model = Runner::load_with_passes(*instance, passes)?;
+                boxed(Session::new(model, sampler, codec, stop), &tokenizer)
+            }
+        },
+    };
+    Ok(live(turns, "cpu"))
+}
+
+fn boxed<M: Backend + 'static>(
+    session: Session<M, Codec>,
+    tokenizer: &Arc<Tokenizer>,
+) -> Box<dyn Turns> {
+    Box::new(Live {
+        session,
+        tokenizer: Arc::clone(tokenizer),
+    })
+}
+
+fn stop_tokens(tokenizer: &Tokenizer, gen_defaults: &GenDefaults) -> Vec<i32> {
+    build_stop_tokens(
+        tokenizer.eos_id().map(|id| id as i32).unwrap_or(-1),
+        &gen_defaults.eos_token_ids,
+    )
+}
+
+/// One finished turn.
+pub(crate) struct Outcome {
+    /// The reply without its thinking, as it goes back into the conversation.
+    pub answer: String,
+    pub summary: RunSummary,
+}
+
+/// Runs one turn and streams it through `output`: thinking dim on stderr,
+/// the answer on stdout.
+pub(crate) fn stream_turn(
+    loaded: &mut Loaded,
+    rendered: &RenderedPrompt,
+    media: &MediaInput,
+    cli: &RunArgs,
+    output: &mut Output,
+    cancel: &AtomicBool,
+) -> Result<Outcome, String> {
+    let started = Instant::now();
+    if cli.show_tokens {
+        let ids = loaded
+            .tokenizer
+            .encode(&rendered.text)
+            .map_err(|err| err.to_string())?;
+        crate::style::diagnostic(&format!("Input tokens ({}): {ids:?}", ids.len()));
+    }
+    let reasoning = !cli.reasoning_format.eq_ignore_ascii_case("none");
+    let tags = match (
+        &rendered.display.thinking_open,
+        &rendered.display.thinking_close,
+    ) {
+        (Some(open), Some(close)) => ThinkTags::new(open.clone(), close.clone()),
+        _ => ThinkTags::for_arch(&loaded.arch),
+    };
+    let mut splitter = Splitter::with_tags(tags);
+    // A template with a thinking switch ends the prompt with the open tag, so
+    // generation starts inside the thinking block.
+    if rendered
+        .text
+        .trim_end()
+        .to_ascii_lowercase()
+        .ends_with("<think>")
+    {
+        splitter.start_inside_thinking();
+    }
+    if reasoning && cli.reasoning_budget >= 0 {
+        splitter.set_reasoning_budget(cli.reasoning_budget);
+    }
+    let mut answer = String::new();
+    let ran = {
+        let mut route = |kind: DeltaKind, text: &str, answer: &mut String| match kind {
+            DeltaKind::Reasoning => output.reasoning(text),
+            DeltaKind::Content => {
+                answer.push_str(text);
+                output.content(text);
+            }
+        };
+        let mut stream = |text: &str| {
+            if reasoning {
+                for delta in splitter.push(text) {
+                    route(delta.kind, &delta.text, &mut answer);
+                }
+            } else {
+                route(DeltaKind::Content, text, &mut answer);
+            }
+        };
+        let ran = loaded
+            .turns
+            .turn(&rendered.text, media, cli.steps, cancel, &mut stream);
+        if reasoning {
+            for delta in splitter.flush() {
+                route(delta.kind, &delta.text, &mut answer);
+            }
+        }
+        ran?
+    };
+    output.end_thinking();
+    let stats = ran.result.stats;
+    let rate = |tokens: usize, secs: f64| {
+        if secs > 0.0 {
+            tokens as f64 / secs
+        } else {
+            0.0
+        }
+    };
+    let gen_secs = stats.generation_duration.as_secs_f64();
+    let prompt_secs = stats.prompt_duration.as_secs_f64();
+    Ok(Outcome {
+        answer: output.unframed(&answer).into_owned(),
+        summary: RunSummary {
+            gen_tps: rate(stats.tokens_generated, gen_secs),
+            gen_tokens: stats.tokens_generated,
+            gen_secs,
+            prompt_tps: rate(stats.prompt_tokens, prompt_secs),
+            prompt_tokens: stats.prompt_tokens,
+            prompt_secs,
+            total_secs: started.elapsed().as_secs_f64(),
+            context: ran.result.tokens.len(),
+            thought_tokens: output.thought_tokens(),
+            context_limit: loaded.turns.context_limit(),
+            stop: Stop::of(&stats, ran.steps, ran.capped).label(),
+        },
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_are_capped_to_the_room_left_in_the_context() {
+        assert_eq!(cap_steps(-1, 10, 100), Ok((90, true)));
+        assert_eq!(cap_steps(500, 10, 100), Ok((90, true)));
+        assert_eq!(cap_steps(20, 10, 100), Ok((20, false)));
+        assert_eq!(cap_steps(-1, 10, 0), Ok((-1, false)), "no known limit");
+        let full = cap_steps(5, 100, 100).expect_err("no room at all");
+        assert!(full.starts_with("context full"), "{full}");
+    }
+
+    fn stats(generated: usize, cancelled: bool) -> Stats {
+        Stats {
+            tokens_generated: generated,
+            cancelled,
+            ..Stats::default()
+        }
+    }
+
+    #[test]
+    fn the_stop_reason_says_what_ended_the_reply() {
+        assert_eq!(Stop::of(&stats(3, false), 10, false), Stop::Eos);
+        assert_eq!(Stop::of(&stats(10, false), 10, false), Stop::Length);
+        assert_eq!(Stop::of(&stats(10, false), 10, true), Stop::Context);
+        assert_eq!(Stop::of(&stats(4, true), 10, true), Stop::Cancelled);
+        assert_eq!(Stop::of(&stats(4, false), -1, false), Stop::Eos);
+    }
+
+    /// Parses `mantle run` with these arguments.
+    pub(crate) fn run_args(argv: &[&str]) -> RunArgs {
+        use clap::{CommandFactory, FromArgMatches};
+        let mut full = vec!["mantle", "run"];
+        full.extend_from_slice(argv);
+        let matches = crate::Cli::command()
+            .try_get_matches_from(full)
+            .expect("parse");
+        match crate::Cli::from_arg_matches(&matches)
+            .expect("args")
+            .command
+        {
+            Some(crate::Commands::Run(args)) => *args,
+            other => panic!("expected run, got {other:?}"),
+        }
+    }
+
+    /// The small model the conversation tests run on, or `None` to skip.
+    pub(crate) fn small_model() -> Option<PathBuf> {
+        let path = mantle_testkit::model_dir().join("gemma-3-270m-it.k4.mcf");
+        if path.exists() {
+            return Some(path);
+        }
+        mantle_testkit::skip!("skip: {} not present", path.display());
+        None
+    }
+
+    /// A second turn prefills only what is new: the session keeps the first
+    /// turn in the KV cache. The first turn's prefill is the yardstick, so a
+    /// full re-prefill on turn two would fail the check.
+    #[test]
+    fn a_second_turn_reuses_the_first_from_the_kv_cache() {
+        let Some(model) = small_model() else {
+            return;
+        };
+        let cli = run_args(&[
+            "--backend",
+            "cpu",
+            "-c",
+            "512",
+            "-n",
+            "8",
+            "--seed",
+            "1",
+            "-q",
+        ]);
+        let mut loaded = load(&model, &cli, &config::Config::default(), 1).expect("load");
+        let media = MediaInput::default();
+        let cancel = AtomicBool::new(false);
+        let mut messages = vec![crate::user_message("Say hello.", &media)];
+        let mut output = Output::detect().with_stats(crate::style::Stats::Off);
+        let rendered = crate::render_conversation(&loaded, &messages, &cli).expect("render");
+        let first = stream_turn(&mut loaded, &rendered, &media, &cli, &mut output, &cancel)
+            .expect("turn one");
+        messages.push(crate::assistant_message(&first.answer));
+        messages.push(crate::user_message("And goodbye.", &media));
+        let rendered = crate::render_conversation(&loaded, &messages, &cli).expect("render");
+        let full = loaded
+            .tokenizer
+            .encode(&rendered.text)
+            .expect("encode")
+            .len();
+        let second = stream_turn(&mut loaded, &rendered, &media, &cli, &mut output, &cancel)
+            .expect("turn two");
+        assert!(
+            second.summary.prompt_tokens < full - first.summary.prompt_tokens + 2,
+            "turn two prefilled {} of {full} prompt tokens; turn one alone was {}",
+            second.summary.prompt_tokens,
+            first.summary.prompt_tokens
+        );
+        assert_eq!(second.summary.context_limit, 512);
+
+        // After a reset nothing is reused: the whole prompt is prefilled.
+        loaded.turns.reset();
+        let again = stream_turn(&mut loaded, &rendered, &media, &cli, &mut output, &cancel)
+            .expect("after reset");
+        assert_eq!(again.summary.prompt_tokens, full);
+    }
+}

@@ -9,11 +9,14 @@
 //! | thinking, diagnostics, stats | stderr | dim, live | plain |
 //!
 //! Reasoning ends with a status line showing its token count and time.
+//! `--quiet` keeps stderr for errors only; a conversation prints one short
+//! stats line per reply; `--stats json` prints one JSON object instead.
 //!
 //! No Markdown rendering, wrapping or alternate screen: the terminal shows the
 //! same bytes as a redirect.
 
 use std::io::{IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::human;
@@ -22,14 +25,44 @@ use crate::human;
 const DIM: &str = "\x1b[2m";
 const RESET: &str = "\x1b[0m";
 
+/// Set by `--quiet`: warnings and notices are dropped, errors still print.
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// Silences warnings and notices for the rest of the process.
+pub fn set_quiet(quiet: bool) {
+    QUIET.store(quiet, Ordering::Relaxed);
+}
+
+fn quiet() -> bool {
+    QUIET.load(Ordering::Relaxed)
+}
+
+/// How the statistics after a reply are shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stats {
+    /// The table on a terminal, the `Stats:` line otherwise.
+    Full,
+    /// One short line, for a conversation.
+    Line,
+    /// One JSON object on stderr.
+    Json,
+    /// Nothing.
+    Off,
+}
+
 /// Formats and routes everything `run` prints.
 pub struct Output {
     colour: bool,
+    stats: Stats,
+    /// Thinking goes unprinted; only the answer shows.
+    hide_thinking: bool,
     /// Framing tokens to strip, for example: `<|message_model|>`.
     framing: Vec<String>,
     /// When the thinking block opened.
     thinking: Option<Instant>,
     thinking_tokens: usize,
+    /// Whether any answer text has been printed yet.
+    answered: bool,
 }
 
 impl Output {
@@ -38,9 +71,12 @@ impl Output {
         let stderr_tty = std::io::stderr().is_terminal();
         Self {
             colour: colour_allowed(stderr_tty, no_color(), term_dumb()),
+            stats: Stats::Full,
+            hide_thinking: quiet(),
             framing: Vec::new(),
             thinking: None,
             thinking_tokens: 0,
+            answered: false,
         }
     }
 
@@ -50,8 +86,14 @@ impl Output {
         self
     }
 
+    /// Sets how statistics are shown. `--quiet` overrides it.
+    pub fn with_stats(mut self, stats: Stats) -> Self {
+        self.stats = if quiet() { Stats::Off } else { stats };
+        self
+    }
+
     /// `text` with every framing token removed.
-    fn unframed<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+    pub fn unframed<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
         if self.framing.is_empty()
             || !self
                 .framing
@@ -74,6 +116,15 @@ impl Output {
     pub fn content(&mut self, text: &str) {
         self.end_thinking();
         let text = self.unframed(text);
+        // Blank lines a model leaves after its thinking block are not answer.
+        let text = match self.answered {
+            true => &*text,
+            false => text.trim_start_matches(['\n', '\r']),
+        };
+        if text.is_empty() {
+            return;
+        }
+        self.answered = true;
         print!("{text}");
         let _ = std::io::stdout().flush();
     }
@@ -82,6 +133,9 @@ impl Output {
     pub fn reasoning(&mut self, text: &str) {
         self.thinking.get_or_insert_with(Instant::now);
         self.thinking_tokens += 1;
+        if self.hide_thinking {
+            return;
+        }
         let text = self.unframed(text);
         let mut err = std::io::stderr();
         let _ = match self.colour {
@@ -97,21 +151,28 @@ impl Output {
             return;
         };
         let tokens = std::mem::take(&mut self.thinking_tokens);
+        if self.hide_thinking {
+            return;
+        }
         if let Some(block) = thought_block(tokens, started.elapsed().as_secs_f64()) {
             let _ = write!(std::io::stderr(), "{block}");
             let _ = std::io::stderr().flush();
         }
     }
 
-    /// Prints the run statistics to stderr.
-    pub fn summary(&self, summary: &RunSummary) {
-        // Separate the statistics from the answer.
-        let text = match self.colour {
-            true => {
+    /// Prints the run statistics to stderr, in the chosen form. `model` and
+    /// `seed` go into the JSON form.
+    pub fn summary(&self, summary: &RunSummary, model: &str, seed: i64) {
+        let text = match (self.stats, self.colour) {
+            (Stats::Off, _) => return,
+            (Stats::Json, _) => format!("{}\n", summary_json(summary, model, seed)),
+            (Stats::Line, true) => format!("{DIM}  {}{RESET}\n", summary_line(summary)),
+            (Stats::Line, false) => format!("  {}\n", summary_line(summary)),
+            (Stats::Full, true) => {
                 let block = format!("{}\n{}", rule(), render_summary(summary, true));
                 format!("\n{}{}{RESET}\n", DIM, block.trim_end())
             }
-            false => render_summary(summary, false),
+            (Stats::Full, false) => render_summary(summary, false),
         };
         let _ = write!(std::io::stderr(), "{text}");
         let _ = std::io::stderr().flush();
@@ -141,14 +202,30 @@ pub fn diagnostic(text: &str) {
     eprintln!("{text}");
 }
 
-/// Prints a warning to stderr in dim amber.
-pub fn warning(text: &str) {
-    let mut stderr = std::io::stderr();
-    if colour_allowed(stderr.is_terminal(), no_color(), term_dumb()) {
-        let _ = writeln!(stderr, "\x1b[2;33m  ! {text}\x1b[0m");
-    } else {
-        let _ = writeln!(stderr, "warning: {text}");
+/// Prints `styled` on a terminal, `plain` otherwise, unless `--quiet`.
+fn emit(styled: &str, plain: &str) {
+    if quiet() {
+        return;
     }
+    let mut stderr = std::io::stderr();
+    let line = match colour_allowed(stderr.is_terminal(), no_color(), term_dumb()) {
+        true => styled,
+        false => plain,
+    };
+    let _ = writeln!(stderr, "{line}");
+}
+
+/// Prints a dim note to stderr, unless `--quiet`.
+pub fn notice(text: &str) {
+    emit(&format!("{DIM}{text}{RESET}"), text);
+}
+
+/// Prints a warning to stderr in dim amber, unless `--quiet`.
+pub fn warning(text: &str) {
+    emit(
+        &format!("\x1b[2;33m  ! {text}\x1b[0m"),
+        &format!("warning: {text}"),
+    );
 }
 
 /// A horizontal rule above the footer.
@@ -168,6 +245,48 @@ pub struct RunSummary {
     pub context: usize,
     /// Tokens used by the thinking block. Already counted inside `gen_tokens`.
     pub thought_tokens: usize,
+    /// The context limit, 0 when unknown.
+    pub context_limit: usize,
+    /// Why the reply ended: `eos`, `length`, `context` or `cancelled`.
+    pub stop: &'static str,
+}
+
+/// One line for a conversation: speed, size, time and how full the context
+/// is. The stop reason shows only when it was not the model's own choice.
+pub fn summary_line(summary: &RunSummary) -> String {
+    let mut parts = vec![
+        human::rate(summary.gen_tps),
+        format!("{} tok", human::count(summary.gen_tokens)),
+        human::duration(summary.total_secs),
+    ];
+    parts.push(match summary.context_limit {
+        0 => format!("ctx {}", summary.context),
+        limit => format!("ctx {}/{limit}", summary.context),
+    });
+    if summary.stop != "eos" {
+        parts.push(format!("stopped: {}", summary.stop));
+    }
+    parts.join(" · ")
+}
+
+/// The statistics as one JSON object, for tools.
+pub fn summary_json(summary: &RunSummary, model: &str, seed: i64) -> String {
+    serde_json::json!({
+        "model": model,
+        "seed": seed,
+        "stop": summary.stop,
+        "prompt_tokens": summary.prompt_tokens,
+        "prompt_seconds": summary.prompt_secs,
+        "prompt_tps": summary.prompt_tps,
+        "generated_tokens": summary.gen_tokens,
+        "thought_tokens": summary.thought_tokens,
+        "generate_seconds": summary.gen_secs,
+        "generate_tps": summary.gen_tps,
+        "total_seconds": summary.total_secs,
+        "context": summary.context,
+        "context_limit": summary.context_limit,
+    })
+    .to_string()
 }
 
 /// Formats the run statistics: one line when plain, a table when styled.
@@ -183,6 +302,8 @@ pub fn render_summary(summary: &RunSummary, colour: bool) -> String {
         total_secs,
         context,
         thought_tokens,
+        context_limit,
+        stop,
     } = *summary;
     if !colour {
         return format!(
@@ -229,8 +350,14 @@ pub fn render_summary(summary: &RunSummary, colour: bool) -> String {
         (
             "context",
             String::new(),
-            format!("{} tok", human::count(context)),
-            String::new(),
+            match context_limit {
+                0 => format!("{} tok", human::count(context)),
+                limit => format!("{} / {limit} tok", human::count(context)),
+            },
+            match stop {
+                "eos" => String::new(),
+                other => format!("stopped: {other}"),
+            },
         ),
     ];
     let label = rows.iter().map(|row| row.0.len()).max().unwrap_or(0);
@@ -275,6 +402,8 @@ mod tests {
             total_secs: 26.8,
             context: 1664,
             thought_tokens: 358,
+            context_limit: 0,
+            stop: "eos",
         }
     }
 
@@ -348,6 +477,28 @@ mod tests {
         let block = render_summary(&summary, true);
         assert!(!block.contains("think"), "{block:?}");
         assert!(block.contains("generate"), "{block:?}");
+    }
+
+    #[test]
+    fn the_conversation_line_shows_the_stop_only_when_it_was_not_eos() {
+        let mut summary = sample();
+        summary.context_limit = 4096;
+        assert_eq!(
+            summary_line(&summary),
+            "61.8 tok/s · 1649 tok · 26.8s · ctx 1664/4096"
+        );
+        summary.stop = "length";
+        assert!(summary_line(&summary).ends_with(" · stopped: length"));
+    }
+
+    #[test]
+    fn the_json_summary_names_the_model_seed_and_stop() {
+        let json: serde_json::Value =
+            serde_json::from_str(&summary_json(&sample(), "m.k4", 42)).expect("valid JSON");
+        assert_eq!(json["model"], "m.k4");
+        assert_eq!(json["seed"], 42);
+        assert_eq!(json["stop"], "eos");
+        assert_eq!(json["generated_tokens"], 1649);
     }
 
     #[test]

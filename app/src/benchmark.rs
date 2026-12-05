@@ -14,7 +14,6 @@ use mantle_decoding::gen_config::build_stop_tokens;
 use mantle_decoding::sampler::{Sampler, SamplerConfig};
 use mantle_engine::generate::Stats;
 use mantle_engine::generate::{Decoder as GenDecoder, Generator, Model as GenModel};
-use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::LoadOptions;
 use mantle_engine::runner::Runner;
 use mantle_tokenizer::from_mcf::TokenizerPaths;
@@ -28,13 +27,17 @@ const SEED: i64 = 42;
 #[derive(Args, Debug)]
 #[command(group(clap::ArgGroup::new("model-arg").args(["model_pos", "model"]).required(true)))]
 pub struct BenchmarkArgs {
-    /// Path to the .mcf model
+    /// A model name from `mantle ls`, the start of one, or an .mcf path
     #[arg(index = 1, value_name = "MODEL")]
     pub model_pos: Option<std::path::PathBuf>,
 
-    /// Path to the .mcf model
+    /// A model name from `mantle ls`, the start of one, or an .mcf path
     #[arg(short = 'm', long = "model")]
     pub model: Option<std::path::PathBuf>,
+
+    /// Directory of .mcf models
+    #[arg(long = "models-path", alias = "path", env = "MANTLE_MODELS_DIR")]
+    pub models_path: Option<String>,
 
     /// Maximum context; 0 uses the model maximum
     #[arg(
@@ -187,6 +190,10 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
         .take()
         .unwrap_or_else(|| std::mem::take(&mut args.prompt));
     let model = crate::required(args.model_pos.take(), args.model.take());
+    let model = crate::paths::resolve_model_arg(
+        Some(&model.to_string_lossy()),
+        args.models_path.as_deref(),
+    )?;
     let stat = std::fs::metadata(&model)
         .map_err(|e| format!("benchmark: stat model path {:?}: {e}", model.display()))?;
     let is_mcf = model
@@ -195,11 +202,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     if stat.is_dir() || !is_mcf {
         return Err("benchmark only supports .mcf files".into());
     }
-    let cache_type = match args.cache_type.as_str() {
-        "f16" => KvDtype::F16,
-        "q8" => KvDtype::Q8,
-        _ => KvDtype::F32,
-    };
+    let cache_type = crate::kv_dtype(&args.cache_type);
     let load_opts = LoadOptions {
         build_quant_cache: true,
         cache_q8: false,
@@ -397,7 +400,7 @@ mod tests {
         let mut argv = vec!["mantle", "benchmark", "--model", "m.mcf"];
         argv.extend_from_slice(extra);
         match crate::Cli::try_parse_from(argv).expect("parse").command {
-            crate::Commands::Benchmark(args) => args,
+            Some(crate::Commands::Benchmark(args)) => args,
             other => panic!("expected benchmark, got {other:?}"),
         }
     }

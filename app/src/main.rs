@@ -1,31 +1,31 @@
 //! The `mantle` binary.
 //!
-//! `run` loads an MCF container, resolves and renders the chat template,
-//! tokenizes, generates and streams the text out; `benchmark` runs the same
-//! pipeline without rendering. The other commands (inspect, pack, quantize,
-//! config, trace) are separate units.
+//! `run` answers a prompt, holds a conversation, or puts one prompt to
+//! several models; see [`run`] for which. The other commands (ls, show,
+//! benchmark, pack, quantize, config and the engine tools) are separate
+//! units.
 
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
-use mantle_decoding::gen_config::{GenDefaults, build_stop_tokens, parse_hf_generation_defaults};
-use mantle_decoding::reasoning::Splitter;
-use mantle_decoding::sampler::{Sampler, SamplerConfig};
-use mantle_engine::dspark::load_dspark_for_target;
-use mantle_engine::generate::{Decoder as GenDecoder, Generator, Model as GenModel};
+use mantle_decoding::gen_config::{GenDefaults, parse_hf_generation_defaults};
+use mantle_decoding::sampler::SamplerConfig;
+use mantle_engine::generate::Decoder as GenDecoder;
 use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::{LoadOptions, load_model};
 use mantle_engine::multimodal::MediaInput;
-use mantle_engine::runner::Runner;
+use mantle_engine::session::Encoder as GenEncoder;
 use mantle_tokenizer::Tokenizer;
 use mantle_tokenizer::from_mcf::{TokenizerPaths, load_tokenizer_bytes};
 use mcf::{File, SectionType};
 
 mod allocate;
 mod benchmark;
+mod catalog;
+mod chat;
 mod compare;
 mod config;
 mod human;
@@ -38,21 +38,31 @@ mod show;
 mod style;
 mod text;
 mod trace;
+mod turn;
 use mantle_app::template::resolve::resolve_chat_template;
 use mantle_app::template::{
     Engine as TemplateEngine, Message, RenderOptions as TemplateOptions, Value, effort_note,
     load_messages_json, load_tools_json,
 };
 
+const ENGINE_TOOLS: &str = "\
+Engine tools (run `mantle <tool> --help`):
+  inspect   Dump the sections, tensors and tokenizer of an .mcf
+  trace     Record per-layer activations for one prompt
+  compare   Measure a model's predictions against a reference model
+  probe     Measure each weight matrix's error under each quantisation
+  allocate  Choose a quantisation per matrix to fit a size budget";
+
 #[derive(Parser, Debug)]
 #[command(
     name = "mantle",
     version,
-    about = "Model execution from MCF containers"
+    about = "Run language models from MCF files",
+    after_help = ENGINE_TOOLS
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 /// Returns the positional value or the flag value. Clap rejects giving both.
@@ -67,107 +77,95 @@ pub(crate) fn required<T>(positional: Option<T>, flag: Option<T>) -> T {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Run a model from an MCF container
+    /// Ask a model something, or talk to it
+    ///
+    /// With a prompt, prints one answer. With none, a terminal opens a
+    /// conversation and a pipe is read as the prompt.
     Run(Box<RunArgs>),
-    /// Inspect the contents of an .mcf container
-    Inspect(inspect::InspectArgs),
-    /// Quantise an existing .mcf
+    /// List the models, grouped by family
+    #[command(name = "list-models", visible_alias = "ls", alias = "models")]
+    ListModels(show::ListModelsArgs),
+    /// Show one model's details
+    Show(show::ShowArgs),
+    /// Measure a model's speed
+    #[command(alias = "bench")]
+    Benchmark(benchmark::BenchmarkArgs),
+    /// Convert a safetensors model directory to an .mcf file
+    ///
+    /// Imports compressed-tensors `pack-quantized` checkpoints as gq* without
+    /// re-quantizing.
+    Pack(pack::PackArgs),
+    /// Make a smaller, quantised copy of an .mcf
     #[command(alias = "quant")]
     Quantize(quantize::QuantizeArgs),
+    /// Set where models live and the default settings
+    Config(config::ConfigArgs),
+    /// Print version information
+    Version,
+    /// Inspect the contents of an .mcf container
+    #[command(hide = true)]
+    Inspect(inspect::InspectArgs),
     /// Test how much each quantisation method would degrade each weight matrix
     ///
     /// Step 1 of mixed quantisation. Records each weight matrix's size and
     /// error under each method. Pass the output to `mantle allocate`.
+    #[command(hide = true)]
     Probe(probe::ProbeArgs),
     /// Choose a quantisation method for each weight matrix to fit a size budget
     ///
     /// Step 2 of mixed quantisation. Picks the methods with the least error
     /// that fit the budget. Pass the output to `mantle quantize --assignments`.
-    #[command(alias = "alloc")]
+    #[command(alias = "alloc", hide = true)]
     Allocate(allocate::AllocateArgs),
-    /// Pack a safetensors model directory into a .mcf file
-    ///
-    /// Imports compressed-tensors `pack-quantized` checkpoints as gq* without
-    /// re-quantizing.
-    Pack(pack::PackArgs),
-    /// Run standardized performance benchmarks
-    #[command(alias = "bench")]
-    Benchmark(benchmark::BenchmarkArgs),
     /// Compare a model's next-token predictions with a reference model
     ///
     /// Reports KL divergence, top-1 agreement and perplexity over a text file.
-    #[command(alias = "cmp")]
+    #[command(alias = "cmp", hide = true)]
     Compare(compare::CompareArgs),
-    /// Show high-level metadata for an .mcf model
-    Show(show::ShowArgs),
-    /// List available MCF models
-    #[command(name = "list-models", alias = "ls", alias = "models")]
-    ListModels(show::ListModelsArgs),
-    /// Manage global mantle configuration
-    Config(config::ConfigArgs),
     /// Trace prompt activations for runtime debugging
+    #[command(hide = true)]
     Trace(Box<trace::TraceArgs>),
-    /// Print version information
-    Version,
 }
+
+const SAMPLING: &str = "Sampling";
+const REASONING: &str = "Reasoning";
+const MEDIA: &str = "Media";
+const OUTPUT: &str = "Output";
+const ADVANCED: &str = "Advanced";
 
 /// Arguments for `mantle run`.
 #[derive(Args, Debug)]
-#[command(group(clap::ArgGroup::new("model-arg").args(["model_pos", "model"]).required(true)))]
 struct RunArgs {
-    /// Path to the .mcf model
+    /// A model name from `mantle ls`, the start of one, or an .mcf path
     #[arg(index = 1, value_name = "MODEL")]
-    model_pos: Option<PathBuf>,
+    model_pos: Option<String>,
 
-    /// Path to the .mcf model
-    #[arg(short = 'm', long = "model")]
-    model: Option<PathBuf>,
-
-    /// Directory containing .mcf models
-    #[arg(long = "models-path", alias = "path", env = "MANTLE_MODELS_DIR")]
-    models_path: Option<String>,
-
-    /// User prompt
+    /// What to ask
     #[arg(index = 2, value_name = "PROMPT")]
     prompt_pos: Option<String>,
 
-    /// User prompt
-    #[arg(long, default_value = "")]
+    /// Model to run; repeat it to put the same prompt to several models
+    #[arg(short = 'm', long = "model", value_name = "MODEL")]
+    model: Vec<String>,
+
+    /// What to ask
+    #[arg(short = 'p', long, default_value = "", hide_default_value = true)]
     prompt: String,
 
-    /// Optional system message
-    #[arg(long)]
+    /// System message
+    #[arg(short = 's', long)]
     system: Option<String>,
 
-    /// Maximum tokens to generate; -1 means until a stop token
-    #[arg(short = 'n', long = "steps", default_value_t = 128)]
+    /// Continue the last saved conversation with this model
+    #[arg(long = "continue", short = 'C')]
+    continue_chat: bool,
+
+    /// Maximum tokens to generate; -1 means until the model stops or the
+    /// context is full
+    #[arg(short = 'n', long = "steps", default_value_t = -1, allow_negative_numbers = true)]
     steps: i64,
 
-    /// Loop count for a looped model; defaults to the model's value
-    #[arg(long = "loops")]
-    loops: Option<usize>,
-
-    /// Sampling temperature; 0 is greedy
-    #[arg(long = "temp", alias = "temperature")]
-    temperature: Option<f32>,
-
-    /// Top-k cut-off
-    #[arg(long = "top-k", alias = "top_k")]
-    top_k: Option<i32>,
-
-    /// Top-p cut-off
-    #[arg(long = "top-p", alias = "top_p")]
-    top_p: Option<f32>,
-
-    /// Repetition penalty
-    #[arg(long = "repeat-penalty", alias = "repeat_penalty")]
-    repeat_penalty: Option<f32>,
-
-    /// Sampling seed
-    #[arg(long, default_value_t = 0)]
-    seed: i64,
-
-    /// Maximum context; 0 uses the model maximum
+    /// Context length in tokens; 0 uses the model maximum
     #[arg(
         short = 'c',
         long = "max-context",
@@ -177,137 +175,251 @@ struct RunArgs {
     )]
     max_context: usize,
 
-    /// Execution backend. `auto` uses CUDA when possible, otherwise the CPU
-    #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda"])]
+    /// Sampling temperature; 0 always picks the most likely token
+    #[arg(long = "temp", alias = "temperature", help_heading = SAMPLING)]
+    temperature: Option<f32>,
+
+    /// Top-k cut-off
+    #[arg(long = "top-k", alias = "top_k", help_heading = SAMPLING)]
+    top_k: Option<i32>,
+
+    /// Top-p cut-off
+    #[arg(long = "top-p", alias = "top_p", help_heading = SAMPLING)]
+    top_p: Option<f32>,
+
+    /// Repetition penalty
+    #[arg(long = "repeat-penalty", alias = "repeat_penalty", help_heading = SAMPLING)]
+    repeat_penalty: Option<f32>,
+
+    /// Sampling seed; random when unset, and shown in the stats so a run can be
+    /// repeated
+    #[arg(long, help_heading = SAMPLING)]
+    seed: Option<i64>,
+
+    /// Turn thinking off, if the model can
+    #[arg(long = "no-thinking", alias = "no-reasoning", help_heading = REASONING)]
+    no_thinking: bool,
+
+    /// How hard to think: `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or
+    /// a number
+    #[arg(long = "reasoning-effort", alias = "effort", value_name = "LEVEL", help_heading = REASONING)]
+    reasoning_effort: Option<String>,
+
+    /// Thinking token limit: -1 unlimited, 0 none
+    #[arg(long = "reasoning-budget", default_value_t = -1, allow_negative_numbers = true, help_heading = REASONING)]
+    reasoning_budget: i32,
+
+    /// `auto` shows thinking apart from the answer; `none` prints raw text
+    #[arg(long = "reasoning-format", default_value = "auto", help_heading = REASONING)]
+    reasoning_format: String,
+
+    /// Image (PNG/JPEG) to attach; repeatable
+    #[arg(long = "image", help_heading = MEDIA)]
+    image: Vec<PathBuf>,
+
+    /// Video to attach: a directory of frame images or one image; repeatable
+    #[arg(long = "video", help_heading = MEDIA)]
+    video: Vec<PathBuf>,
+
+    /// WAV clip (16 kHz, 16-bit PCM or 32-bit float) to attach; repeatable
+    #[arg(long = "audio", help_heading = MEDIA)]
+    audio: Vec<PathBuf>,
+
+    /// Print only the answer: no thinking, stats or notices
+    #[arg(short = 'q', long, help_heading = OUTPUT)]
+    quiet: bool,
+
+    /// Also print engine warnings, such as a chat template fallback
+    #[arg(short = 'v', long, help_heading = OUTPUT)]
+    verbose: bool,
+
+    /// Stats after each answer: `text` or one `json` line on stderr
+    #[arg(long = "stats", default_value = "text", value_parser = ["text", "json"], help_heading = OUTPUT)]
+    stats: String,
+
+    /// Print the prompt token ids
+    #[arg(long = "show-tokens", help_heading = OUTPUT)]
+    show_tokens: bool,
+
+    /// Directory of .mcf models
+    #[arg(long = "models-path", alias = "path", env = "MANTLE_MODELS_DIR", help_heading = ADVANCED)]
+    models_path: Option<String>,
+
+    /// Where to run: `auto` uses CUDA when it can, else the CPU
+    #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda"], help_heading = ADVANCED)]
     backend: String,
 
     /// KV cache precision; CUDA treats f32 as f16
-    #[arg(long = "cache-type", default_value = "f32", value_parser = ["f32", "f16", "q8"])]
+    #[arg(long = "cache-type", default_value = "f32", value_parser = ["f32", "f16", "q8"], help_heading = ADVANCED)]
     cache_type: String,
 
-    /// Disable sliding-window attention clamping and use full-context KV caches
-    #[arg(long = "no-swa")]
+    /// Loop count for a looped model; defaults to the model's value
+    #[arg(long = "loops", help_heading = ADVANCED)]
+    loops: Option<usize>,
+
+    /// Use full-context KV caches instead of sliding windows
+    #[arg(long = "no-swa", help_heading = ADVANCED)]
     no_swa: bool,
 
-    /// Send the prompt to the model without a chat template
-    #[arg(long = "no-template")]
+    /// Send the prompt as is, without the chat template
+    #[arg(long = "no-template", help_heading = ADVANCED)]
     no_template: bool,
 
-    /// Print the prompt token ids
-    #[arg(long = "show-tokens")]
-    show_tokens: bool,
+    /// Chat template override: template text or a path to a .jinja file
+    #[arg(long = "chat-template", help_heading = ADVANCED)]
+    chat_template: Option<String>,
 
-    /// Reasoning budget: -1 unrestricted, 0 suppresses reasoning, N caps it
-    #[arg(long = "reasoning-budget", default_value_t = -1)]
-    reasoning_budget: i32,
+    /// Chat messages to start from: a JSON array or {"messages": [...]}
+    #[arg(long = "messages-json", help_heading = ADVANCED)]
+    messages_json: Option<PathBuf>,
 
-    /// Reasoning effort: `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or a
-    /// number
-    #[arg(long = "reasoning-effort", alias = "effort", value_name = "LEVEL")]
-    reasoning_effort: Option<String>,
-
-    /// Disable thinking, if the model supports it
-    #[arg(long = "no-thinking", alias = "no-reasoning")]
-    no_thinking: bool,
-
-    /// Reasoning format: "auto" splits <think> blocks, "none" prints raw text
-    #[arg(long = "reasoning-format", default_value = "auto")]
-    reasoning_format: String,
+    /// Tool definitions: a JSON array or {"tools": [...]}
+    #[arg(long = "tools-json", help_heading = ADVANCED)]
+    tools_json: Option<PathBuf>,
 
     /// Override the tokenizer.json path
-    #[arg(long = "tokenizer-json")]
+    #[arg(long = "tokenizer-json", help_heading = ADVANCED)]
     tokenizer_json: Option<PathBuf>,
 
     /// Override the tokenizer_config.json path
-    #[arg(long = "tokenizer-config")]
+    #[arg(long = "tokenizer-config", help_heading = ADVANCED)]
     tokenizer_config: Option<PathBuf>,
 
-    /// Chat template override: template text or a path to a .jinja file
-    #[arg(long = "chat-template")]
-    chat_template: Option<String>,
-
     /// DSpark draft MCF; enables speculative decoding against it
-    #[arg(long = "draft-model", env = "MANTLE_DRAFT_MODEL")]
+    #[arg(long = "draft-model", env = "MANTLE_DRAFT_MODEL", help_heading = ADVANCED)]
     draft_model: Option<PathBuf>,
 
     /// Draft block length; 0 uses the draft config's block_size
-    #[arg(long = "draft-tokens", default_value_t = 0)]
+    #[arg(long = "draft-tokens", default_value_t = 0, help_heading = ADVANCED)]
     draft_tokens: usize,
 
     /// Also accept rejected draft tokens with at least this confidence (0 to
     /// 1); 0 disables
-    #[arg(long = "draft-confidence", default_value_t = 0.0)]
+    #[arg(long = "draft-confidence", default_value_t = 0.0, help_heading = ADVANCED)]
     draft_confidence: f64,
-
-    /// Path to an image (PNG/JPEG) to attach to the prompt; repeatable
-    #[arg(long = "image")]
-    image: Vec<PathBuf>,
-
-    /// Video to attach: a directory of frame images or one image; repeatable
-    #[arg(long = "video")]
-    video: Vec<PathBuf>,
-
-    /// Path to a WAV clip (16 kHz mono/stereo, 16-bit PCM or 32-bit float) to attach to the prompt; repeatable
-    #[arg(long = "audio")]
-    audio: Vec<PathBuf>,
-
-    /// Path to a JSON file of chat messages (array or {"messages": [...]})
-    #[arg(long = "messages-json")]
-    messages_json: Option<PathBuf>,
-
-    /// Path to a JSON file of tool definitions (array or {"tools": [...]})
-    #[arg(long = "tools-json")]
-    tools_json: Option<PathBuf>,
 }
 
-struct TokenizerDecoder<'a>(&'a Tokenizer);
+/// The tokenizer as the engine's decoder and encoder. Borrowed by the
+/// commands that run one generation, shared by a session.
+pub(crate) struct TokenizerDecoder<T>(pub(crate) T);
 
-impl GenDecoder for TokenizerDecoder<'_> {
+impl<T: Borrow<Tokenizer>> GenDecoder for TokenizerDecoder<T> {
     fn decode(&self, ids: &[i32]) -> Result<String, String> {
         let ids: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
-        self.0.decode(&ids).map_err(|err| err.to_string())
+        self.0.borrow().decode(&ids).map_err(|err| err.to_string())
     }
 
     fn vocab_size(&self) -> Option<usize> {
-        Some(self.0.decoder_len())
+        Some(self.0.borrow().decoder_len())
+    }
+}
+
+impl<T: Borrow<Tokenizer>> GenEncoder for TokenizerDecoder<T> {
+    fn encode(&self, text: &str) -> Result<Vec<i32>, String> {
+        self.0
+            .borrow()
+            .encode(text)
+            .map(|ids| ids.into_iter().map(|id| id as i32).collect())
+            .map_err(|err| err.to_string())
     }
 }
 
 fn main() {
-    let matches = Cli::command().get_matches();
+    let matches = match Cli::command().try_get_matches() {
+        Ok(matches) => matches,
+        Err(err) => unknown_command_hint(err),
+    };
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
     let result: Result<(), Box<dyn std::error::Error>> = match cli.command {
-        Commands::Run(args) => {
+        None => start(),
+        Some(Commands::Run(args)) => {
             let run_matches = matches.subcommand_matches("run").expect("run matches");
             run(*args, run_matches)
         }
-        Commands::Inspect(args) => inspect::run(args),
-        Commands::Quantize(args) => quantize::run(args).map_err(Into::into),
-        Commands::Probe(args) => probe::run(args),
-        Commands::Allocate(args) => allocate::run(args),
-        Commands::Pack(args) => pack::run(args).map_err(Into::into),
-        Commands::Benchmark(args) => benchmark::run(args),
-        Commands::Compare(args) => compare::run(args),
-        Commands::Show(args) => show::run_show(args),
-        Commands::ListModels(args) => show::run_list_models(args),
-        Commands::Config(args) => config::run(args),
-        Commands::Trace(args) => {
+        Some(Commands::Inspect(args)) => inspect::run(args),
+        Some(Commands::Quantize(args)) => quantize::run(args).map_err(Into::into),
+        Some(Commands::Probe(args)) => probe::run(args),
+        Some(Commands::Allocate(args)) => allocate::run(args),
+        Some(Commands::Pack(args)) => pack::run(args).map_err(Into::into),
+        Some(Commands::Benchmark(args)) => benchmark::run(args),
+        Some(Commands::Compare(args)) => compare::run(args),
+        Some(Commands::Show(args)) => show::run_show(args),
+        Some(Commands::ListModels(args)) => show::run_list_models(args),
+        Some(Commands::Config(args)) => config::run(args),
+        Some(Commands::Trace(args)) => {
             let trace_matches = matches.subcommand_matches("trace").expect("trace matches");
             trace::run(*args, trace_matches)
         }
-        Commands::Version => {
+        Some(Commands::Version) => {
             show::run_version();
             Ok(())
         }
     };
     if let Err(err) = result {
-        if err.is::<inspect::Exit>() {
-            eprintln!("{err}");
-        } else {
-            eprintln!("mantle: {err}");
-        }
-        std::process::exit(1);
+        let code = if err.is::<paths::Usage>() { 2 } else { 1 };
+        eprintln!("{}", error_line(err.as_ref()));
+        std::process::exit(code);
     }
+}
+
+/// One error line with the `mantle:` prefix. A message already in its final
+/// form (`config: …`) prints as it is.
+fn error_line(err: &(dyn std::error::Error + 'static)) -> String {
+    let text = err.to_string();
+    match err.is::<inspect::Exit>() {
+        true => match text.strip_prefix("error: ") {
+            Some(rest) => format!("mantle: {rest}"),
+            None => text,
+        },
+        false => format!("mantle: {text}"),
+    }
+}
+
+/// Exits with clap's error, except that an unknown command naming a model
+/// suggests running it. Clap's own suggestion would be the nearest command
+/// name, which for a model name is meaningless.
+fn unknown_command_hint(err: clap::Error) -> ! {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if err.kind() == ErrorKind::InvalidSubcommand
+        && let Some(ContextValue::String(word)) = err.get(ContextKind::InvalidSubcommand)
+    {
+        let cfg = config::load_config();
+        let dir = paths::models_dir(None, &cfg.models_dir);
+        let lookup = paths::Lookup {
+            name: Some(word),
+            dir,
+            default_model: None,
+            allow_all: false,
+            context: 0,
+        };
+        let names_a_model = match paths::resolve_models(&lookup, None) {
+            Ok(_) => true,
+            Err(err) => err.to_string().contains(" matches "),
+        };
+        if names_a_model {
+            eprintln!(
+                "mantle: `{word}` is a model, not a command; run it with:\n\n  mantle run {word}\n"
+            );
+            std::process::exit(2);
+        }
+    }
+    err.exit()
+}
+
+/// `mantle` with no command: the model menu and a conversation on a
+/// terminal, the help otherwise.
+fn start() -> Result<(), Box<dyn std::error::Error>> {
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        let help = Cli::command().render_help();
+        eprintln!("{help}");
+        std::process::exit(2);
+    }
+    let matches = Cli::command().try_get_matches_from(["mantle", "run"])?;
+    let run_matches = matches.subcommand_matches("run").expect("run matches");
+    let Some(Commands::Run(args)) = Cli::from_arg_matches(&matches)?.command else {
+        unreachable!("parsed as run");
+    };
+    run(*args, run_matches)
 }
 
 /// Model loading options shared by `run` and `benchmark`.
@@ -362,202 +474,258 @@ pub(crate) fn prepare_model(
     })
 }
 
-/// Returns the model path and sets `cli.prompt`, from either form of each.
-fn coalesce_run(cli: &mut RunArgs) -> PathBuf {
-    cli.prompt = cli
-        .prompt_pos
-        .take()
-        .unwrap_or_else(|| std::mem::take(&mut cli.prompt));
-    required(cli.model_pos.take(), cli.model.take())
+/// Splits the arguments into model names and the prompt.
+///
+/// With `-m` given, a lone positional is the prompt (`run -m x "hi"`). With
+/// no model named, a positional with spaces that is not a file is the prompt
+/// too (`run "why is the sky blue"`), for the default or chosen model.
+fn coalesce_run(cli: &mut RunArgs) -> Vec<String> {
+    let mut names = std::mem::take(&mut cli.model);
+    let positional = cli.model_pos.take();
+    if let Some(prompt) = cli.prompt_pos.take() {
+        cli.prompt = prompt;
+    }
+    if let Some(word) = positional {
+        let reads_as_prompt = cli.prompt.is_empty()
+            && (!names.is_empty()
+                || (word.contains(char::is_whitespace) && !Path::new(&word).exists()));
+        if reads_as_prompt {
+            cli.prompt = word;
+        } else {
+            names.insert(0, word);
+        }
+    }
+    names
 }
 
+/// Where the prompt comes from.
+#[derive(Debug, PartialEq)]
+enum Mode {
+    /// One answer to this prompt (empty with `--messages-json` alone).
+    Once(String),
+    /// A conversation at the terminal.
+    Chat,
+}
+
+/// Decides the mode: a prompt in the arguments, then `--messages-json`, then
+/// piped stdin, then a conversation when stdin and stdout are terminals.
+fn prompt_mode(
+    cli: &RunArgs,
+    stdin_tty: bool,
+    stdout_tty: bool,
+    stdin: &mut dyn Read,
+) -> Result<Mode, paths::Usage> {
+    if !cli.prompt.trim().is_empty() {
+        return Ok(Mode::Once(cli.prompt.clone()));
+    }
+    if cli.messages_json.is_some() && !(stdin_tty && stdout_tty && cli.continue_chat) {
+        return Ok(Mode::Once(String::new()));
+    }
+    if !stdin_tty {
+        let mut text = String::new();
+        stdin
+            .read_to_string(&mut text)
+            .map_err(|err| paths::Usage(format!("read the prompt from stdin: {err}")))?;
+        if text.trim().is_empty() {
+            return Err(paths::Usage(
+                "no prompt: stdin was empty; pass one as an argument or with -p".to_string(),
+            ));
+        }
+        return Ok(Mode::Once(text));
+    }
+    if stdout_tty {
+        return Ok(Mode::Chat);
+    }
+    Err(paths::Usage(
+        "no prompt: a conversation needs a terminal for output; pass a prompt as an argument or with -p"
+            .to_string(),
+    ))
+}
+
+/// A seed for runs that did not set one.
+fn random_seed() -> i64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default(),
+    );
+    // Positive and short enough to retype.
+    (hasher.finish() % 1_000_000_000) as i64
+}
+
+/// `mantle run`: one answer, a conversation, or one prompt to several models.
 fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config::load_config();
     config::apply_run_config(&mut cli, &cfg, |id| config::was_set(matches, id));
-    let model = coalesce_run(&mut cli);
-    let model_flag = model.to_string_lossy();
-    let model = paths::resolve_model_path(Some(&model_flag), cli.models_path.as_deref())?;
+    style::set_quiet(cli.quiet);
+    if cli.verbose {
+        mantle_app::template::set_fallback_reporter(|err| {
+            style::warning(&format!(
+                "could not evaluate the model's chat template ({err}); using the built-in renderer instead"
+            ))
+        });
+    }
+    let names = coalesce_run(&mut cli);
+    let stdin_tty = std::io::stdin().is_terminal();
+    let stdout_tty = std::io::stdout().is_terminal();
+    let mode = prompt_mode(&cli, stdin_tty, stdout_tty, &mut std::io::stdin())?;
+    let seed = cli.seed.unwrap_or_else(random_seed);
+
+    let models = resolve_run_models(&cli, &cfg, &names, matches!(mode, Mode::Once(_)))?;
     let media = load_media(&cli)?;
+    match mode {
+        Mode::Chat => {
+            let [model] = models.as_slice() else {
+                return Err(paths::Usage(
+                    "a conversation takes one model; give a prompt to put it to several"
+                        .to_string(),
+                )
+                .into());
+            };
+            let start = match (cli.continue_chat, &cli.messages_json) {
+                (true, _) => chat::latest(model)?
+                    .map(|(path, messages)| (Some(path), messages))
+                    .unwrap_or_default(),
+                (false, Some(path)) => (None, load_messages_json(path)?),
+                (false, None) => (None, Vec::new()),
+            };
+            chat::run(model, &cli, &cfg, seed, start, media)
+        }
+        Mode::Once(prompt) if models.len() > 1 => {
+            chat::side_by_side(&models, &cli, &cfg, seed, &prompt)
+        }
+        Mode::Once(prompt) => once(&models[0], &cli, &cfg, seed, &prompt, &media),
+    }
+}
 
-    let cache_type = kv_dtype(&cli.cache_type);
-    let load_opts = LoadOptions {
-        build_quant_cache: true,
-        cache_q8: false,
-        cache_type,
-        disable_swa: cli.no_swa,
+/// Resolves every model named, or asks for one when none was.
+fn resolve_run_models(
+    cli: &RunArgs,
+    cfg: &config::Config,
+    names: &[String],
+    allow_all: bool,
+) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    let dir = paths::models_dir(cli.models_path.as_deref(), &cfg.models_dir);
+    let mut terminal = paths::Terminal;
+    let interactive = paths::interactive();
+    let mut lookup = paths::Lookup {
+        name: None,
+        dir,
+        default_model: cfg.default_model.as_deref(),
+        allow_all,
+        context: cli.max_context,
     };
-    let tokenizer_paths = TokenizerPaths {
-        tokenizer_json: cli.tokenizer_json.clone(),
-        tokenizer_config: cli.tokenizer_config.clone(),
+    if names.is_empty() {
+        let chooser: Option<&mut dyn paths::Chooser> = interactive.then_some(&mut terminal as _);
+        return paths::resolve_models(&lookup, chooser);
+    }
+    let mut models = Vec::new();
+    for name in names {
+        lookup.name = Some(name);
+        let chooser: Option<&mut dyn paths::Chooser> = interactive.then_some(&mut terminal as _);
+        models.extend(paths::resolve_models(&lookup, chooser)?);
+    }
+    Ok(models)
+}
+
+/// One answer: load, render, stream, report. With `--continue` the exchange
+/// is appended to the saved conversation.
+fn once(
+    model: &Path,
+    cli: &RunArgs,
+    cfg: &config::Config,
+    seed: i64,
+    prompt: &str,
+    media: &MediaInput,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let saved = match cli.continue_chat {
+        true => chat::latest(model)?,
+        false => None,
     };
-    let Prepared {
-        engine,
-        tokenizer,
-        gen_defaults,
-        tok_cfg,
-        hf_cfg,
-        arch,
-    } = prepare_model(
-        BackendRequest {
-            model: &model,
-            tokenizer_paths: &tokenizer_paths,
-            backend: &cli.backend,
-            max_context: cli.max_context,
-            cpu_only: cpu_only(&cli),
+    let mut loaded = turn::load(model, cli, cfg, seed)?;
+    let mut messages = match &saved {
+        Some((_, messages)) => messages.clone(),
+        None => match &cli.messages_json {
+            Some(path) => load_messages_json(path)?,
+            None => Vec::new(),
         },
-        &load_opts,
-    )?;
+    };
+    add_system(&mut messages, cli.system.as_deref());
+    if !prompt.trim().is_empty() || !media.is_empty() {
+        messages.push(user_message(prompt, media));
+    }
+    if !messages.iter().any(|m| m.role.eq_ignore_ascii_case("user")) {
+        return Err(paths::Usage("no prompt: the messages have no user turn".to_string()).into());
+    }
+    let rendered = render_conversation(&loaded, &messages, cli)?;
+    let mut output = style::Output::detect()
+        .with_framing(rendered.display.framing.clone())
+        .with_stats(stats_form(cli, style::Stats::Full));
+    let outcome = chat::interruptible(|cancel| {
+        turn::stream_turn(&mut loaded, &rendered, media, cli, &mut output, cancel)
+    })?;
+    println!();
+    if cli.verbose
+        && let Some(reason) = loaded.turns.prefill_fallback()
+    {
+        style::warning(&format!("prompt ran one token at a time: {reason}"));
+    }
+    output.summary(&outcome.summary, &loaded.name, seed);
+    if mantle_engine::profile::enabled() {
+        mantle_engine::profile::dump(outcome.summary.gen_tokens as u64);
+    }
+    if let Some((path, _)) = saved {
+        messages.push(assistant_message(&outcome.answer));
+        chat::save(&path, &loaded.name, &messages)?;
+    }
+    Ok(())
+}
 
-    let messages = build_messages(&cli, &media)?;
+/// The stats form: JSON when asked for, else `default`.
+fn stats_form(cli: &RunArgs, default: style::Stats) -> style::Stats {
+    match cli.stats.as_str() {
+        "json" => style::Stats::Json,
+        _ => default,
+    }
+}
+
+/// Renders the conversation for the model, or takes the last user text as is
+/// with `--no-template`.
+fn render_conversation(
+    loaded: &turn::Loaded,
+    messages: &[Message],
+    cli: &RunArgs,
+) -> Result<RenderedPrompt, Box<dyn std::error::Error>> {
+    if cli.no_template {
+        return Ok(RenderedPrompt {
+            text: last_user_text(messages)?,
+            warning: None,
+            display: Default::default(),
+        });
+    }
     let tools = match &cli.tools_json {
         Some(path) => load_tools_json(path)?,
         None => Vec::new(),
     };
-
-    // Warn when the template falls back to a built-in renderer, whose prompt
-    // may differ.
-    mantle_app::template::set_fallback_reporter(|err| {
-        style::warning(&format!(
-            "could not evaluate the model's chat template ({err}); using the built-in renderer instead"
-        ))
-    });
-    let (prompt_text, display) = if cli.no_template {
-        let raw = if !cli.prompt.is_empty() {
-            cli.prompt.clone()
-        } else if cli.messages_json.is_some() {
-            last_user_text(&messages)?
-        } else {
-            cli.prompt.clone()
-        };
-        (raw, Default::default())
-    } else {
-        let rendered = render_messages_prompt(
-            &messages,
-            &tools,
-            &cli.prompt,
-            &tokenizer,
-            &tok_cfg,
-            &hf_cfg,
-            &arch,
-            cli.chat_template.as_deref(),
-            cli.reasoning_effort.as_deref(),
-            cli.no_thinking,
-        )?;
-        if let Some(warning) = rendered.warning {
-            style::warning(&warning);
-        }
-        (rendered.text, rendered.display)
-    };
-
-    // A template with a thinking switch ends the prompt with the open tag, so
-    // generation starts inside the thinking block.
-    let prompt_opened_thinking = prompt_text
-        .trim_end()
-        .to_ascii_lowercase()
-        .ends_with("<think>");
-    let token_ids: Vec<u32> = tokenizer.encode(&prompt_text)?;
-    if cli.show_tokens {
-        // Stderr, to keep it out of redirected output.
-        style::diagnostic(&format!(
-            "Input tokens ({}): {token_ids:?}",
-            token_ids.len()
-        ));
+    let rendered = render_messages_prompt(
+        messages,
+        &tools,
+        &last_user_text(messages).unwrap_or_default(),
+        &loaded.tokenizer,
+        &loaded.tok_cfg,
+        &loaded.hf_cfg,
+        &loaded.arch,
+        cli.chat_template.as_deref(),
+        cli.reasoning_effort.as_deref(),
+        cli.no_thinking,
+    )?;
+    if let Some(warning) = &rendered.warning {
+        style::warning(warning);
     }
-    let tokens: Vec<i32> = token_ids.iter().map(|&id| id as i32).collect();
-
-    let sampler = Sampler::new(sampler_config(&cli, &cfg, &gen_defaults));
-
-    let stop = build_stop_tokens(
-        tokenizer.eos_id().map(|id| id as i32).unwrap_or(-1),
-        &gen_defaults.eos_token_ids,
-    );
-
-    let decoder = TokenizerDecoder(&tokenizer);
-    // Without the `cuda` feature this match has a single arm.
-    #[allow(clippy::infallible_destructuring_match)]
-    let instance = match engine {
-        Engine::Cpu(instance) => instance,
-        #[cfg(feature = "cuda")]
-        Engine::Cuda(device) => {
-            return generate(
-                &cli,
-                Generator::new(*device, sampler, decoder, stop),
-                &tokens,
-                prompt_opened_thinking,
-                arch.clone(),
-                display.clone(),
-                None,
-            );
-        }
-    };
-
-    // Expand media before `instance` moves into the runner. The encoders are
-    // CPU-only.
-    let expanded = if media.is_empty() {
-        None
-    } else {
-        let mut encode_text = |text: &str| {
-            tokenizer
-                .encode(text)
-                .map(|ids| ids.into_iter().map(|id| id as i32).collect::<Vec<i32>>())
-                .map_err(|err| err.to_string())
-        };
-        Some(mantle_engine::multimodal::expand_prompt(
-            &instance,
-            &media,
-            &tokens,
-            &mut encode_text,
-        )?)
-    };
-    let (prompt_tokens, embeds) = match &expanded {
-        Some(expanded) => {
-            if cli.show_tokens {
-                println!(
-                    "Expanded tokens ({}): {:?}",
-                    expanded.tokens.len(),
-                    expanded.tokens
-                );
-            }
-            (expanded.tokens.as_slice(), Some(expanded.embeds.as_slice()))
-        }
-        None => (tokens.as_slice(), None),
-    };
-
-    match &cli.draft_model {
-        Some(draft) => {
-            let model = load_dspark_for_target(
-                *instance,
-                draft,
-                &load_opts,
-                cli.draft_tokens,
-                cli.draft_confidence,
-            )?;
-            generate(
-                &cli,
-                Generator::new(model, sampler, decoder, stop),
-                prompt_tokens,
-                prompt_opened_thinking,
-                arch.clone(),
-                display.clone(),
-                embeds,
-            )
-        }
-        None => {
-            let passes = cli
-                .loops
-                .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
-            let model = Runner::load_with_passes(*instance, passes)?;
-            generate(
-                &cli,
-                Generator::new(model, sampler, decoder, stop),
-                prompt_tokens,
-                prompt_opened_thinking,
-                arch.clone(),
-                display.clone(),
-                embeds,
-            )
-        }
-    }
+    Ok(rendered)
 }
 
 /// Returns why this run cannot use CUDA. The media encoders are CPU-only.
@@ -632,9 +800,10 @@ fn sampler_config(
     cli: &RunArgs,
     cfg: &config::Config,
     gen_defaults: &GenDefaults,
+    seed: i64,
 ) -> SamplerConfig {
     SamplerConfig {
-        seed: cli.seed,
+        seed,
         temperature: cli
             .temperature
             .or(gen_defaults.temperature.map(|v| v as f32))
@@ -657,7 +826,7 @@ fn sampler_config(
 }
 
 /// The loaded model and the backend it runs on.
-enum Engine {
+pub(crate) enum Engine {
     Cpu(Box<mantle_engine::runtime::Instance>),
     #[cfg(feature = "cuda")]
     Cuda(Box<mantle_cuda::DeviceModel>),
@@ -731,7 +900,7 @@ fn load_engine(
                 if let Some(notice) =
                     resolve_cuda_fallback(&backend, cfg!(feature = "cuda"), error)?
                 {
-                    eprintln!("{notice}");
+                    style::notice(&notice);
                 }
             }
         }
@@ -787,161 +956,38 @@ fn load_cuda(_req: &BackendRequest<'_>, _load_opts: &LoadOptions) -> Result<Engi
     ))
 }
 
-/// Returns why the last prefill ran one token at a time.
-fn prefill_fallback<M: GenModel>(model: &M) -> Option<String> {
-    model
-        .prefill_fallback()
-        .map(|reason| reason.trim().to_string())
-        .filter(|reason| !reason.is_empty())
-}
-
-fn generate<M: GenModel, D: GenDecoder>(
-    cli: &RunArgs,
-    mut generator: Generator<M, D>,
-    tokens: &[i32],
-    prompt_opened_thinking: bool,
-    display_arch: String,
-    display: mantle_app::template::DisplayTags,
-    embeds: Option<&[Option<Vec<f32>>]>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let started = Instant::now();
-    let mut stdout = std::io::stdout();
-    let reasoning_enabled = !cli.reasoning_format.eq_ignore_ascii_case("none");
-    // Thinking tags from the template, else the architecture's defaults.
-    let tags = match (&display.thinking_open, &display.thinking_close) {
-        (Some(open), Some(close)) => {
-            mantle_decoding::reasoning::ThinkTags::new(open.clone(), close.clone())
-        }
-        _ => mantle_decoding::reasoning::ThinkTags::for_arch(&display_arch),
+/// Adds or replaces the system message at the start.
+fn add_system(messages: &mut Vec<Message>, system: Option<&str>) {
+    let Some(system) = system else {
+        return;
     };
-    let mut splitter = if prompt_opened_thinking {
-        // The prompt ends with the open tag.
-        let mut splitter = Splitter::with_tags(tags);
-        splitter.start_inside_thinking();
-        splitter
-    } else {
-        Splitter::with_tags(tags)
-    };
-    if reasoning_enabled && cli.reasoning_budget >= 0 {
-        splitter.set_reasoning_budget(cli.reasoning_budget);
-    }
-    let mut output = style::Output::detect().with_framing(display.framing.clone());
-    let (all_tokens, stats) = {
-        let mut stream = |text: &str| {
-            if reasoning_enabled {
-                for delta in splitter.push(text) {
-                    match delta.kind {
-                        mantle_decoding::reasoning::DeltaKind::Reasoning => {
-                            output.reasoning(&delta.text)
-                        }
-                        mantle_decoding::reasoning::DeltaKind::Content => {
-                            output.content(&delta.text)
-                        }
-                    }
-                }
-            } else {
-                output.content(text);
-            }
-            let _ = stdout.flush();
-        };
-        let result = match embeds {
-            Some(embeds) => generator.run_embeds(tokens, embeds, cli.steps, Some(&mut stream)),
-            None => generator.run(tokens, cli.steps, Some(&mut stream)),
-        };
-        result?
-    };
-    if reasoning_enabled {
-        for delta in splitter.flush() {
-            match delta.kind {
-                mantle_decoding::reasoning::DeltaKind::Reasoning => output.reasoning(&delta.text),
-                mantle_decoding::reasoning::DeltaKind::Content => output.content(&delta.text),
-            }
-        }
-    }
-    output.end_thinking();
-    println!();
-
-    if let Some(reason) = prefill_fallback(generator.model()) {
-        style::warning(&format!("prompt ran one token at a time: {reason}"));
-    }
-    let total = started.elapsed().as_secs_f64();
-    let gen_secs = stats.generation_duration.as_secs_f64();
-    let prompt_secs = stats.prompt_duration.as_secs_f64();
-    let generated = stats.tokens_generated;
-    let tps = if gen_secs > 0.0 {
-        generated as f64 / gen_secs
-    } else {
-        0.0
-    };
-    let prompt_tps = if prompt_secs > 0.0 {
-        stats.prompt_tokens as f64 / prompt_secs
-    } else {
-        0.0
-    };
-    let summary = style::RunSummary {
-        gen_tps: tps,
-        gen_tokens: generated,
-        gen_secs,
-        prompt_tps,
-        prompt_tokens: stats.prompt_tokens,
-        prompt_secs,
-        total_secs: total,
-        context: all_tokens.len(),
-        thought_tokens: output.thought_tokens(),
-    };
-    output.summary(&summary);
-    // Print profile counters (env: MANTLE_PROFILE)
-    if mantle_engine::profile::enabled() {
-        mantle_engine::profile::dump(generated as u64);
-    }
-
-    Ok(())
-}
-
-fn build_messages(
-    cli: &RunArgs,
-    media: &MediaInput,
-) -> Result<Vec<Message>, Box<dyn std::error::Error>> {
-    if let Some(path) = &cli.messages_json {
-        let mut messages = load_messages_json(path)?;
-        if let Some(system) = cli.system.as_deref()
-            && !messages
-                .first()
-                .is_some_and(|m| m.role.eq_ignore_ascii_case("system"))
-        {
-            messages.insert(
-                0,
-                Message {
-                    role: "system".to_string(),
-                    content: Some(Value::String(system.to_string())),
-                    ..Default::default()
-                },
-            );
-        }
-        if !cli.prompt.is_empty() || !media.is_empty() {
-            messages.push(Message {
-                role: "user".to_string(),
-                content: Some(media_content(&cli.prompt, media)),
-                ..Default::default()
-            });
-        }
-        return Ok(messages);
-    }
-
-    let mut messages = Vec::new();
-    if let Some(system) = cli.system.as_deref() {
-        messages.push(Message {
-            role: "system".to_string(),
-            content: Some(Value::String(system.to_string())),
-            ..Default::default()
-        });
-    }
-    messages.push(Message {
-        role: "user".to_string(),
-        content: Some(media_content(&cli.prompt, media)),
+    let message = Message {
+        role: "system".to_string(),
+        content: Some(Value::String(system.to_string())),
         ..Default::default()
-    });
-    Ok(messages)
+    };
+    match messages.first_mut() {
+        Some(first) if first.role.eq_ignore_ascii_case("system") => *first = message,
+        _ => messages.insert(0, message),
+    }
+}
+
+/// A user turn: the prompt, with one block per media item before it.
+fn user_message(prompt: &str, media: &MediaInput) -> Message {
+    Message {
+        role: "user".to_string(),
+        content: Some(media_content(prompt, media)),
+        ..Default::default()
+    }
+}
+
+/// An assistant turn.
+fn assistant_message(text: &str) -> Message {
+    Message {
+        role: "assistant".to_string(),
+        content: Some(Value::String(text.to_string())),
+        ..Default::default()
+    }
 }
 
 fn last_user_text(messages: &[Message]) -> Result<String, String> {
@@ -1114,10 +1160,101 @@ mod tests {
     fn run_takes_the_model_and_prompt_positionally_or_by_flag() {
         let mut positional = parse_run(&["m.mcf", "hello"]);
         let mut flagged = parse_run(&["--model", "m.mcf", "--prompt", "hello"]);
-        for cli in [&mut positional, &mut flagged] {
-            assert_eq!(coalesce_run(cli), PathBuf::from("m.mcf"));
+        let mut short = parse_run(&["-m", "m.mcf", "-p", "hello"]);
+        for cli in [&mut positional, &mut flagged, &mut short] {
+            assert_eq!(coalesce_run(cli), ["m.mcf"]);
             assert_eq!(cli.prompt, "hello");
         }
+    }
+
+    /// With `-m` given, a lone positional is the prompt; with no model named,
+    /// a positional with spaces is the prompt for the chosen model.
+    #[test]
+    fn a_lone_positional_is_the_prompt_when_it_cannot_be_the_model() {
+        let mut cli = parse_run(&["-m", "a", "-m", "b", "hello"]);
+        assert_eq!(coalesce_run(&mut cli), ["a", "b"]);
+        assert_eq!(cli.prompt, "hello");
+
+        let mut cli = parse_run(&["why is the sky blue"]);
+        assert!(coalesce_run(&mut cli).is_empty());
+        assert_eq!(cli.prompt, "why is the sky blue");
+
+        let mut cli = parse_run(&["granite"]);
+        assert_eq!(coalesce_run(&mut cli), ["granite"]);
+        assert_eq!(cli.prompt, "");
+
+        let mut cli = parse_run(&[]);
+        assert!(
+            coalesce_run(&mut cli).is_empty(),
+            "no model: the menu decides"
+        );
+    }
+
+    /// Where the prompt comes from, given what is a terminal.
+    #[test]
+    fn the_prompt_comes_from_the_arguments_then_stdin_then_a_conversation() {
+        let mode = |argv: &[&str], stdin_tty: bool, stdout_tty: bool, piped: &str| {
+            let mut cli = parse_run(argv);
+            coalesce_run(&mut cli);
+            prompt_mode(&cli, stdin_tty, stdout_tty, &mut piped.as_bytes())
+        };
+        assert_eq!(
+            mode(&["m", "hi"], false, false, "ignored").unwrap(),
+            Mode::Once("hi".into())
+        );
+        assert_eq!(
+            mode(&["m"], false, false, "from a pipe\n").unwrap(),
+            Mode::Once("from a pipe\n".into())
+        );
+        assert_eq!(mode(&["m"], true, true, "").unwrap(), Mode::Chat);
+        let empty = mode(&["m"], false, true, "  \n").expect_err("empty stdin");
+        assert!(empty.0.contains("stdin was empty"), "{empty}");
+        let piped_out = mode(&["m"], true, false, "").expect_err("nowhere to talk");
+        assert!(piped_out.0.contains("needs a terminal"), "{piped_out}");
+        assert_eq!(
+            mode(&["m", "--messages-json", "x.json"], true, true, "").unwrap(),
+            Mode::Once(String::new()),
+            "messages without --continue answer once"
+        );
+        assert_eq!(
+            mode(
+                &["m", "--messages-json", "x.json", "--continue"],
+                true,
+                true,
+                ""
+            )
+            .unwrap(),
+            Mode::Chat
+        );
+    }
+
+    #[test]
+    fn steps_run_until_the_model_stops_unless_capped() {
+        assert_eq!(parse_run(&["m", "p"]).steps, -1);
+        assert_eq!(parse_run(&["m", "p", "-n", "5"]).steps, 5);
+    }
+
+    #[test]
+    fn a_system_message_goes_first_and_replaces_an_old_one() {
+        let mut messages = vec![user_message("hi", &MediaInput::default())];
+        add_system(&mut messages, Some("one"));
+        add_system(&mut messages, Some("two"));
+        let roles: Vec<(&str, Option<&str>)> = messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.text()))
+            .collect();
+        assert_eq!(roles, [("system", Some("two")), ("user", Some("hi"))]);
+    }
+
+    #[test]
+    fn errors_carry_one_prefix_and_usage_errors_are_marked() {
+        let usage: Box<dyn std::error::Error> = Box::new(paths::Usage("bad".into()));
+        assert_eq!(error_line(usage.as_ref()), "mantle: bad");
+        assert!(usage.is::<paths::Usage>());
+        let exit: Box<dyn std::error::Error> = Box::new(inspect::Exit("error: gone".into()));
+        assert_eq!(error_line(exit.as_ref()), "mantle: gone");
+        let exit: Box<dyn std::error::Error> = Box::new(inspect::Exit("config: exists".into()));
+        assert_eq!(error_line(exit.as_ref()), "config: exists");
     }
 
     /// Clap rejects arguments that use both forms or omit a required argument.
@@ -1125,8 +1262,6 @@ mod tests {
     fn positional_and_flag_pairs_are_checked_by_clap() {
         use clap::error::ErrorKind::{ArgumentConflict, MissingRequiredArgument};
         let cases: &[(&[&str], clap::error::ErrorKind)] = &[
-            (&["run", "--model", "m.mcf", "other.mcf"], ArgumentConflict),
-            (&["run"], MissingRequiredArgument),
             (
                 &["benchmark", "--model", "m.mcf", "m.mcf"],
                 ArgumentConflict,
@@ -1176,7 +1311,9 @@ mod tests {
             assert_eq!(error.kind(), *kind, "{argv:?}: {error}");
         }
         for argv in [
-            &["show"][..],
+            &["run"][..],
+            &["run", "-m", "m.mcf", "hello"],
+            &["show"],
             &["list-models"],
             &["quantize", "a.mcf"],
             &["pack", "dir"],
@@ -1268,7 +1405,7 @@ mod tests {
         }
         assert_eq!(args.max_context, 2048);
         assert_eq!(args.steps, 64);
-        assert_eq!(args.seed, 7);
+        assert_eq!(args.seed, Some(7));
         assert_eq!(args.backend, "cpu");
     }
 
@@ -1278,9 +1415,9 @@ mod tests {
         let cfg = config_file();
         let args = applied(&[], &cfg);
         let defaults = GenDefaults::default();
-        assert_eq!(sampler_config(&args, &cfg, &defaults).min_p, 0.02);
+        assert_eq!(sampler_config(&args, &cfg, &defaults, 0).min_p, 0.02);
         assert_eq!(
-            sampler_config(&args, &config::Config::default(), &defaults).min_p,
+            sampler_config(&args, &config::Config::default(), &defaults, 0).min_p,
             0.0
         );
     }
@@ -1303,7 +1440,7 @@ mod tests {
             repetition_penalty: Some(1.05),
             ..GenDefaults::default()
         };
-        let from_cfg = sampler_config(&applied(&[], &cfg), &cfg, &model);
+        let from_cfg = sampler_config(&applied(&[], &cfg), &cfg, &model, 0);
         assert_eq!(
             (
                 from_cfg.temperature,
@@ -1326,7 +1463,7 @@ mod tests {
             ],
             &cfg,
         );
-        let from_flags = sampler_config(&args, &cfg, &model);
+        let from_flags = sampler_config(&args, &cfg, &model, 0);
         assert_eq!(
             (
                 from_flags.temperature,
@@ -1337,7 +1474,7 @@ mod tests {
             (0.1, 2, 0.3, 1.0)
         );
         let empty = config::Config::default();
-        let from_model = sampler_config(&applied(&[], &empty), &empty, &model);
+        let from_model = sampler_config(&applied(&[], &empty), &empty, &model, 0);
         assert_eq!(
             (
                 from_model.temperature,
@@ -1355,7 +1492,7 @@ mod tests {
         let cfg = config_file();
         assert_eq!(applied(&["-c", "512"], &cfg).max_context, 512);
         assert_eq!(applied(&["-n", "5"], &cfg).steps, 5);
-        assert_eq!(applied(&["--seed", "3"], &cfg).seed, 3);
+        assert_eq!(applied(&["--seed", "3"], &cfg).seed, Some(3));
         assert_eq!(applied(&["--backend", "auto"], &cfg).backend, "auto");
         assert_eq!(
             applied(&["--models-path", "/flag/models"], &cfg)
@@ -1373,23 +1510,27 @@ mod tests {
         for flag in ["--temp", "--temperature"] {
             let args = applied(&[flag, "0.9"], &cfg);
             assert_eq!(
-                sampler_config(&args, &cfg, &defaults).temperature,
+                sampler_config(&args, &cfg, &defaults, 0).temperature,
                 0.9,
                 "{flag}"
             );
         }
         for flag in ["--top-k", "--top_k"] {
             let args = applied(&[flag, "9"], &cfg);
-            assert_eq!(sampler_config(&args, &cfg, &defaults).top_k, 9, "{flag}");
+            assert_eq!(sampler_config(&args, &cfg, &defaults, 0).top_k, 9, "{flag}");
         }
         for flag in ["--top-p", "--top_p"] {
             let args = applied(&[flag, "0.8"], &cfg);
-            assert_eq!(sampler_config(&args, &cfg, &defaults).top_p, 0.8, "{flag}");
+            assert_eq!(
+                sampler_config(&args, &cfg, &defaults, 0).top_p,
+                0.8,
+                "{flag}"
+            );
         }
         for flag in ["--repeat-penalty", "--repeat_penalty"] {
             let args = applied(&[flag, "1.9"], &cfg);
             assert_eq!(
-                sampler_config(&args, &cfg, &defaults).repeat_penalty,
+                sampler_config(&args, &cfg, &defaults, 0).repeat_penalty,
                 1.9,
                 "{flag}"
             );
@@ -1434,7 +1575,7 @@ mod tests {
 
     fn bench_request<'a>(args: &'a RunArgs, paths: &'a TokenizerPaths) -> BackendRequest<'a> {
         BackendRequest {
-            model: args.model.as_ref().expect("the test argv sets --model"),
+            model: Path::new(args.model.first().expect("the test argv sets --model")),
             tokenizer_paths: paths,
             backend: &args.backend,
             max_context: args.max_context,
@@ -1629,9 +1770,7 @@ mod tests {
         assert_eq!(args.messages_json.as_deref(), Some(msgs_path.as_path()));
         assert_eq!(args.tools_json.as_deref(), Some(tools_path.as_path()));
 
-        let mut args_no_prompt = args;
-        args_no_prompt.prompt.clear();
-        let messages = build_messages(&args_no_prompt, &MediaInput::default()).expect("messages");
+        let messages = load_messages_json(&msgs_path).expect("messages");
         assert_eq!(messages.len(), 3);
         assert_eq!(last_user_text(&messages).expect("last user"), "second");
 
