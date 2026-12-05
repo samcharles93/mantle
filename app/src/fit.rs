@@ -107,9 +107,17 @@ pub(crate) fn cuda_plan(report: &mantle_cuda::ResidencyReport) -> String {
         .map_or_else(String::new, |requested| {
             format!(", fitted from {}", crate::human::count(requested))
         });
+    let host = if report.host_weight_bytes > 0 {
+        format!(
+            " · experts {} in host memory",
+            bytes(report.host_weight_bytes)
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "plan: cuda · weights {} ({} tensors) · KV cache {} for {} tokens{fitted} · scratch {} \
-         · device {} free of {}",
+        "plan: cuda · weights {} ({} tensors){host} · KV cache {} for {} tokens{fitted} · \
+         scratch {} · device {} free of {}",
         bytes(report.weight_bytes),
         report.weight_tensors,
         bytes(report.kv_bytes),

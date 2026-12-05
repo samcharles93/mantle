@@ -990,6 +990,9 @@ fn load_cuda(
             .max_context
             .is_none()
             .then_some(crate::fit::MIN_FITTED_CONTEXT),
+        // Routed experts are most of an MoE model and a token reads only a
+        // few, so they stay in host memory and the trunk takes the device.
+        host_routed_experts: true,
         ..DeviceOptions::default()
     };
     let label = req.model.display().to_string();

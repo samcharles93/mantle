@@ -313,6 +313,13 @@ impl StackedMat {
             Self::Native(native) => native.layout.cols,
         }
     }
+
+    pub fn raw(&self) -> &[u8] {
+        match self {
+            Self::Dense(mat) => mat.raw(),
+            Self::Native(native) => native.raw(),
+        }
+    }
 }
 
 /// Stacked expert tensors: `gate_up` is `[experts, 2*intermediate, hidden]`
@@ -346,6 +353,30 @@ impl MoEExperts {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+impl MoELayer {
+    /// Bytes of the block's matrices as stored: the router, every expert and
+    /// the shared expert.
+    pub fn weight_bytes(&self) -> usize {
+        let triple = |up: &Weight, gate: &Weight, down: &Weight| {
+            up.raw().len() + gate.raw().len() + down.raw().len()
+        };
+        let experts = match &self.experts {
+            MoEExperts::Separate(experts) => experts
+                .iter()
+                .map(|expert| triple(&expert.up, &expert.gate, &expert.down))
+                .sum(),
+            MoEExperts::Interleaved(stacked) => {
+                stacked.gate_up.raw().len() + stacked.down.raw().len()
+            }
+        };
+        let shared = self
+            .shared
+            .as_ref()
+            .map_or(0, |shared| triple(&shared.up, &shared.gate, &shared.down));
+        self.router.raw().len() + experts + shared
     }
 }
 

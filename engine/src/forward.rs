@@ -3207,7 +3207,7 @@ pub struct MoeScratch<'a> {
 
 /// The widest expert (and shared-expert) activation a block needs, and the
 /// gate/up width the stacked layout writes.
-pub(crate) fn moe_scratch_widths(block: &MoELayer) -> (usize, usize) {
+pub fn moe_scratch_widths(block: &MoELayer) -> (usize, usize) {
     let shared = block
         .shared
         .as_ref()
