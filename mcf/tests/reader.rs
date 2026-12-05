@@ -162,9 +162,7 @@ fn unknown_sections_are_tolerated() {
 }
 
 #[test]
-fn overlapping_sections_are_accepted() {
-    // The Go reader validates each section against the header and directory,
-    // but not against other sections. Preserve that behaviour.
+fn overlapping_sections_are_rejected() {
     let mut data = vec![0u8; 96];
     data[0..4].copy_from_slice(b"MCF\0");
     put_u16(&mut data, 4, 1);
@@ -180,8 +178,7 @@ fn overlapping_sections_are_accepted() {
         put_u64(&mut data, base + 8, 40);
         put_u64(&mut data, base + 16, 4);
     }
-    let file = File::from_bytes(data).expect("overlapping sections tolerated");
-    assert_eq!(file.sections().len(), 2);
+    assert_corrupt(data);
 }
 
 #[test]

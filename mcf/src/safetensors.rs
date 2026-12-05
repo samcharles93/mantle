@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -19,6 +19,7 @@ use crate::error::{McfError, Result};
 pub const SAFETENSORS_INDEX_FILE: &str = "model.safetensors.index.json";
 
 const MAX_HEADER_SIZE: u64 = 256 << 20;
+const MAX_INDEX_JSON_SIZE: u64 = 64 << 20;
 
 fn err(message: impl Into<String>) -> McfError {
     McfError::Import(message.into())
@@ -141,29 +142,8 @@ impl SafetensorsFile {
 
     /// Reads `buf.len()` bytes at absolute offset `offset`.
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        read_exact_at(&self.file, offset, buf)
+        crate::reader::read_exact_at_file(&self.file, offset, buf)
     }
-}
-
-#[cfg(unix)]
-fn read_exact_at(file: &fs::File, offset: u64, buf: &mut [u8]) -> Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.read_exact_at(buf, offset)?;
-    Ok(())
-}
-
-#[cfg(windows)]
-fn read_exact_at(file: &fs::File, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file.seek_read(buf, offset)?;
-        if n == 0 {
-            return Err(McfError::Io(std::io::ErrorKind::UnexpectedEof.into()));
-        }
-        buf = &mut buf[n..];
-        offset += n as u64;
-    }
-    Ok(())
 }
 
 /// A tensor and the shard that holds it.
@@ -176,7 +156,9 @@ pub struct SafetensorsTensorRef {
 impl SafetensorsTensorRef {
     /// Reads the whole payload.
     pub fn read_all(&self) -> Result<Vec<u8>> {
-        let mut out = vec![0u8; self.info.size() as usize];
+        let len = usize::try_from(self.info.size())
+            .map_err(|_| err("safetensors: tensor payload too large for this platform"))?;
+        let mut out = vec![0u8; len];
         self.file.read_at(self.info.start, &mut out)?;
         Ok(out)
     }
@@ -232,6 +214,14 @@ impl SafetensorsModel {
     }
 
     fn open_index(dir: &Path, index: &Path) -> Result<Self> {
+        let meta = fs::metadata(index)?;
+        if meta.len() > MAX_INDEX_JSON_SIZE {
+            return Err(err(format!(
+                "safetensors: index too large ({} bytes): {}",
+                meta.len(),
+                index.display()
+            )));
+        }
         let bytes = fs::read(index)?;
         let idx: SafetensorsIndex = serde_json::from_slice(&bytes)
             .map_err(|e| err(format!("safetensors: parse index: {e}")))?;
@@ -241,13 +231,12 @@ impl SafetensorsModel {
                 index.display()
             )));
         }
+        let canonical_dir = fs::canonicalize(dir)?;
         let mut files: BTreeMap<&str, Arc<SafetensorsFile>> = BTreeMap::new();
         for shard in idx.weight_map.values() {
-            if shard.is_empty() {
-                return Err(err("safetensors: invalid shard name in weight_map"));
-            }
+            let shard_path = resolve_shard_path(dir, &canonical_dir, shard)?;
             if !files.contains_key(shard.as_str()) {
-                files.insert(shard, Arc::new(SafetensorsFile::open(dir.join(shard))?));
+                files.insert(shard, Arc::new(SafetensorsFile::open(&shard_path)?));
             }
         }
         let mut tensors = BTreeMap::new();
@@ -277,6 +266,42 @@ impl SafetensorsModel {
     pub fn sorted_names(&self) -> Vec<String> {
         self.tensors.keys().cloned().collect()
     }
+}
+
+fn resolve_shard_path(dir: &Path, canonical_dir: &Path, shard: &str) -> Result<PathBuf> {
+    if shard.is_empty() || shard.contains('\0') {
+        return Err(err("safetensors: invalid shard name in weight_map"));
+    }
+    let rel = Path::new(shard);
+    if rel.is_absolute() {
+        return Err(err(format!(
+            "safetensors: shard path must be relative: {shard:?}"
+        )));
+    }
+    let mut has_normal = false;
+    for component in rel.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            _ => {
+                return Err(err(format!(
+                    "safetensors: shard path escapes checkpoint directory: {shard:?}"
+                )));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(err(format!(
+            "safetensors: invalid shard name in weight_map: {shard:?}"
+        )));
+    }
+    let joined = dir.join(rel);
+    let canonical = fs::canonicalize(&joined)?;
+    if !canonical.starts_with(canonical_dir) {
+        return Err(err(format!(
+            "safetensors: shard path escapes checkpoint directory via symlink: {shard:?}"
+        )));
+    }
+    Ok(canonical)
 }
 
 fn find_single(dir: &Path) -> Result<PathBuf> {

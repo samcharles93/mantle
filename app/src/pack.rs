@@ -10,15 +10,16 @@ use std::path::{Path, PathBuf};
 
 use clap::{ArgAction, Args};
 use mcf::{
-    AUDIO_TOKENIZER_VERSION, Arch, CT_GIDX_SUFFIX, CT_PACKED_SUFFIX, CT_SCALE_SUFFIX,
-    CT_SHAPE_SUFFIX, CT_ZERO_SUFFIX, CompressedTensorsScheme, CompressedTensorsTensor, DType,
-    ExpertFormat, ExpertTensor, ExtrasValue, FLAG_TENSOR_DATA_ALIGNED64, ModelInfo,
-    QUANT_INFO_VERSION, QuantDomain, QuantRecord, SafetensorsModel, SectionType, SectionWriter,
-    TENSOR_INDEX_VERSION, TensorIndexRecord, Writer, bf16_from_f32, bf16_to_f32,
+    AUDIO_TOKENIZER_VERSION, AUX_DATA_VERSION, Arch, CT_GIDX_SUFFIX, CT_PACKED_SUFFIX,
+    CT_SCALE_SUFFIX, CT_SHAPE_SUFFIX, CT_ZERO_SUFFIX, CompressedTensorsScheme,
+    CompressedTensorsTensor, DType, ExpertFormat, ExpertTensor, ExtrasValue,
+    FLAG_TENSOR_DATA_ALIGNED64, ModelInfo, Provenance, QUANT_INFO_VERSION, QuantDomain,
+    QuantRecord, SafetensorsModel, SectionType, SectionWriter, TENSOR_INDEX_VERSION,
+    TensorIndexRecord, Writer, bf16_from_f32, bf16_to_f32, build_integrity_from_file,
     compressed_tensors_module, dequantize_experts_to_bf16, encode_audio_tokenizer_section,
-    encode_model_info, encode_native_experts, encode_quant_info_section,
-    encode_tensor_index_section, float32_to_fp16, fp16_to_f32, gq_params,
-    parse_compressed_tensors_scheme, transcode_compressed_tensors,
+    encode_integrity_aux_section, encode_model_info, encode_native_experts,
+    encode_quant_info_section, encode_tensor_index_section, float32_to_fp16, fp16_to_f32,
+    gq_params, parse_compressed_tensors_scheme, sha256_hex, transcode_compressed_tensors,
 };
 
 const RESOURCE_SECTION_VERSION: u32 = 1;
@@ -113,6 +114,18 @@ pub struct PackArgs {
     /// Override the merges.txt path
     #[arg(long = "merges-txt")]
     pub merges_txt: Option<PathBuf>,
+
+    /// Omit the 0x0108 AuxData integrity manifest
+    #[arg(long = "no-integrity")]
+    pub no_integrity: bool,
+
+    /// Upstream Hugging Face repo id to record in provenance.v1
+    #[arg(long = "source-repo")]
+    pub source_repo: Option<String>,
+
+    /// Pinned upstream commit SHA to record in provenance.v1
+    #[arg(long = "source-rev")]
+    pub source_rev: Option<String>,
 }
 
 /// Converts whole input elements into `out`, returning the bytes written.
@@ -175,6 +188,9 @@ pub struct PackOptions {
     pub progress_every: usize,
     pub resources: Resources,
     pub audio_tokenizer_dir: Option<PathBuf>,
+    pub include_integrity: bool,
+    pub source_repo: Option<String>,
+    pub source_rev: Option<String>,
 }
 
 /// Explicit resource paths; unset ones default to `<input>/<file name>`.
@@ -242,6 +258,9 @@ impl PackOptions {
                 merges_txt: args.merges_txt.clone(),
             },
             audio_tokenizer_dir: args.audio_tokenizer_dir.clone(),
+            include_integrity: !args.no_integrity,
+            source_repo: args.source_repo.clone(),
+            source_rev: args.source_rev.clone(),
         })
     }
 }
@@ -285,35 +304,58 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
     let mut w = Writer::new(out)?;
     let input = &opts.input_dir;
     let res = &opts.resources;
-    let or_default =
-        |path: &Option<PathBuf>, name: &str| path.clone().unwrap_or_else(|| input.join(name));
+    let canonical_input = fs::canonicalize(input).ok();
+    let resolve_resource = |explicit: &Option<PathBuf>, name: &str| -> Result<PathBuf, PackError> {
+        if let Some(path) = explicit {
+            return Ok(path.clone());
+        }
+        let candidate = input.join(name);
+        if candidate.exists()
+            && let Some(root) = &canonical_input
+        {
+            let resolved = fs::canonicalize(&candidate)?;
+            if !resolved.starts_with(root) {
+                return fail(format!(
+                    "mcf: pack: {name} resolves outside input directory via symlink"
+                ));
+            }
+        }
+        Ok(candidate)
+    };
 
+    let mut chat_template_sha256: Option<String> = None;
     if opts.include_resources {
         write_optional_file(
             &mut w,
             SectionType::HF_CONFIG_JSON,
-            &or_default(&res.config_json, "config.json"),
+            &resolve_resource(&res.config_json, "config.json")?,
         )?;
         write_optional_file(
             &mut w,
             SectionType::HF_GENERATION_CONFIG_JSON,
-            &or_default(&res.generation_config_json, "generation_config.json"),
+            &resolve_resource(&res.generation_config_json, "generation_config.json")?,
         )?;
         write_optional_file(
             &mut w,
             SectionType::TOKENIZER_JSON,
-            &or_default(&res.tokenizer_json, "tokenizer.json"),
+            &resolve_resource(&res.tokenizer_json, "tokenizer.json")?,
         )?;
         write_optional_file(
             &mut w,
             SectionType::VOCAB_JSON,
-            &or_default(&res.vocab_json, "vocab.json"),
+            &resolve_resource(&res.vocab_json, "vocab.json")?,
         )?;
         let tok_cfg = tokenizer_config_with_template(
-            &or_default(&res.tokenizer_config_json, "tokenizer_config.json"),
-            &input.join("chat_template.jinja"),
+            &resolve_resource(&res.tokenizer_config_json, "tokenizer_config.json")?,
+            &resolve_resource(&None, "chat_template.jinja")?,
         )?;
         if !tok_cfg.is_empty() {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&tok_cfg)
+                && let Some(tpl) = val.get("chat_template").and_then(|v| v.as_str())
+                && !tpl.is_empty()
+            {
+                chat_template_sha256 = Some(sha256_hex(tpl.as_bytes()));
+            }
             w.write_section(
                 SectionType::TOKENIZER_CONFIG_JSON,
                 RESOURCE_SECTION_VERSION,
@@ -323,12 +365,12 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
         write_optional_file(
             &mut w,
             SectionType::MERGES_TXT,
-            &or_default(&res.merges_txt, "merges.txt"),
+            &resolve_resource(&res.merges_txt, "merges.txt")?,
         )?;
         write_optional_file(
             &mut w,
             SectionType::PROCESSOR_CONFIG_JSON,
-            &or_default(&res.processor_config_json, "processor_config.json"),
+            &resolve_resource(&res.processor_config_json, "processor_config.json")?,
         )?;
         write_audio_tokenizer(&mut w, input, opts.audio_tokenizer_dir.as_deref())?;
     }
@@ -343,7 +385,7 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
         &encode_model_info(&info)?,
     )?;
 
-    let scheme = match read_if_exists(&or_default(&res.config_json, "config.json"))? {
+    let scheme = match read_if_exists(&resolve_resource(&res.config_json, "config.json")?)? {
         Some(bytes) => parse_compressed_tensors_scheme(&bytes)?,
         None => None,
     };
@@ -416,6 +458,21 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
         eprintln!("pack: imported {} pack-quantized tensors", qrecs.len());
     }
     eprintln!("pack: wrote tensor index with {} records", records.len());
+    if opts.include_integrity {
+        let verify_handle = fs::File::open(&opts.output)?;
+        let manifest =
+            build_integrity_from_file(&verify_handle, w.minor(), w.flags(), w.sections())?;
+        let provenance = Provenance {
+            source_repo: opts.source_repo.clone(),
+            source_revision: opts.source_rev.clone(),
+            tool: Some(format!("mantle {}", env!("CARGO_PKG_VERSION"))),
+            operation: Some("pack".to_string()),
+            quant_method: None,
+            chat_template_sha256,
+        };
+        let aux = encode_integrity_aux_section(&manifest, Some(&provenance), &[])?;
+        w.write_section(SectionType::AUX_DATA, AUX_DATA_VERSION, &aux)?;
+    }
     w.finalise()?;
     Ok(())
 }
@@ -730,6 +787,7 @@ fn write_audio_tokenizer(
     input: &Path,
     dir: Option<&Path>,
 ) -> Result<(), PackError> {
+    let explicit = dir.is_some();
     let dir = dir.map_or_else(|| input.join("audio_tokenizer"), Path::to_path_buf);
     let meta = match fs::metadata(&dir) {
         Ok(meta) => meta,
@@ -742,8 +800,23 @@ fn write_audio_tokenizer(
             dir.display()
         ));
     }
+    let root = if explicit {
+        fs::canonicalize(&dir).ok()
+    } else {
+        fs::canonicalize(input).ok()
+    };
     let read = |name: &str| {
-        fs::read(dir.join(name)).map_err(|e| PackError(format!("mcf: pack: audio_tokenizer: {e}")))
+        let candidate = dir.join(name);
+        if let Some(root) = &root {
+            let resolved = fs::canonicalize(&candidate)
+                .map_err(|e| PackError(format!("mcf: pack: audio_tokenizer: {e}")))?;
+            if !resolved.starts_with(root) {
+                return fail(format!(
+                    "mcf: pack: audio_tokenizer/{name} resolves outside directory via symlink"
+                ));
+            }
+        }
+        fs::read(&candidate).map_err(|e| PackError(format!("mcf: pack: audio_tokenizer: {e}")))
     };
     let (config, safetensors) = (read("config.json")?, read("model.safetensors")?);
     let blob = encode_audio_tokenizer_section(&config, &safetensors);
@@ -1402,6 +1475,9 @@ mod tests {
             progress_every: 50,
             resources: Resources::default(),
             audio_tokenizer_dir: None,
+            include_integrity: true,
+            source_repo: None,
+            source_rev: None,
         };
         pack(&options).expect("pack");
 
@@ -1486,6 +1562,9 @@ mod tests {
             progress_every: 50,
             resources: Resources::default(),
             audio_tokenizer_dir: None,
+            include_integrity: true,
+            source_repo: None,
+            source_rev: None,
         };
         pack(&options).expect("pack");
         let mapped = mcf::File::map(&output).expect("map");
@@ -1564,6 +1643,9 @@ mod tests {
             progress_every: 50,
             resources: Resources::default(),
             audio_tokenizer_dir: None,
+            include_integrity: true,
+            source_repo: None,
+            source_rev: None,
         };
         pack(&options).expect("pack");
 

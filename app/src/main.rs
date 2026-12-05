@@ -15,7 +15,7 @@ use mantle_decoding::gen_config::{GenDefaults, parse_hf_generation_defaults};
 use mantle_decoding::sampler::SamplerConfig;
 use mantle_engine::generate::Decoder as GenDecoder;
 use mantle_engine::kv::KvDtype;
-use mantle_engine::loader::{LoadOptions, load_model};
+use mantle_engine::loader::{LoadOptions, load_model_from_file};
 use mantle_engine::multimodal::MediaInput;
 use mantle_engine::session::Encoder as GenEncoder;
 use mantle_tokenizer::Tokenizer;
@@ -39,6 +39,7 @@ mod style;
 mod text;
 mod trace;
 mod turn;
+mod verify;
 use mantle_app::template::resolve::resolve_chat_template;
 use mantle_app::template::{
     Engine as TemplateEngine, Message, RenderOptions as TemplateOptions, Value, effort_note,
@@ -98,6 +99,12 @@ enum Commands {
     /// Make a smaller, quantised copy of an .mcf
     #[command(alias = "quant")]
     Quantize(quantize::QuantizeArgs),
+    /// Verify container integrity, structure, and optional signature
+    Verify(verify::VerifyArgs),
+    /// Sign an .mcf container with an Ed25519 key
+    Sign(verify::SignArgs),
+    /// Generate an Ed25519 keypair for signing .mcf containers
+    Keygen(verify::KeygenArgs),
     /// Set where models live and the default settings
     Config(config::ConfigArgs),
     /// Print version information
@@ -297,6 +304,20 @@ struct RunArgs {
     /// 1); 0 disables
     #[arg(long = "draft-confidence", default_value_t = 0.0, help_heading = ADVANCED)]
     draft_confidence: f64,
+
+    /// Integrity check on load: `auto` (fast metadata check), `fast`, `full` (all weights), or `off`
+    #[arg(
+        long = "verify",
+        env = "MANTLE_VERIFY",
+        default_value = "auto",
+        value_parser = ["auto", "fast", "full", "off"],
+        help_heading = ADVANCED
+    )]
+    verify: String,
+
+    /// Trusted Ed25519 public key (path or hex) required to verify the container signature
+    #[arg(long = "verify-key", env = "MANTLE_VERIFY_KEY", help_heading = ADVANCED)]
+    verify_key: Option<String>,
 }
 
 /// The tokenizer as the engine's decoder and encoder. Borrowed by the
@@ -341,6 +362,9 @@ fn main() {
         Some(Commands::Probe(args)) => probe::run(args),
         Some(Commands::Allocate(args)) => allocate::run(args),
         Some(Commands::Pack(args)) => pack::run(args).map_err(Into::into),
+        Some(Commands::Verify(args)) => verify::run_verify(args),
+        Some(Commands::Sign(args)) => verify::run_sign(args),
+        Some(Commands::Keygen(args)) => verify::run_keygen(args),
         Some(Commands::Benchmark(args)) => benchmark::run(args),
         Some(Commands::Compare(args)) => compare::run(args),
         Some(Commands::Show(args)) => show::run_show(args),
@@ -443,26 +467,35 @@ pub(crate) struct Prepared {
 }
 
 /// Loads the model on the requested backend and copies out the tokenizer
-/// bytes, the generation defaults and the two config sections.
+/// bytes, the generation defaults and the two config sections from a single
+/// opened container mapping (eliminating TOCTOU between load and metadata reads).
 pub(crate) fn prepare_model(
     req: BackendRequest<'_>,
     load_opts: &LoadOptions,
 ) -> Result<Prepared, Box<dyn std::error::Error>> {
-    let engine = load_engine(&req, load_opts)?;
-    let arch = engine.arch().to_string();
+    prepare_model_verified(req, load_opts, verify::VerifyPolicy::Auto, None)
+}
+
+/// Like [`prepare_model`], with explicit integrity and signature verification
+/// policy enforced before loading weights or metadata.
+pub(crate) fn prepare_model_verified(
+    req: BackendRequest<'_>,
+    load_opts: &LoadOptions,
+    policy: verify::VerifyPolicy,
+    verify_key: Option<&str>,
+) -> Result<Prepared, Box<dyn std::error::Error>> {
     let container = File::map(req.model)?;
+    verify::verify_for_run(&container, req.model, policy, verify_key)?;
+    let engine = load_engine(&req, &container, load_opts)?;
+    let arch = engine.arch().to_string();
     let (tok_json, tok_cfg) = load_tokenizer_bytes(&container, req.tokenizer_paths)?;
     let tokenizer = Tokenizer::from_slices(&tok_json, &tok_cfg)?;
     let gen_bytes = container
-        .section(SectionType::HF_GENERATION_CONFIG_JSON)
-        .map(|s| container.read_section(s))
-        .transpose()?
+        .read_metadata_section(SectionType::HF_GENERATION_CONFIG_JSON)?
         .unwrap_or_default();
     let gen_defaults = parse_hf_generation_defaults(&gen_bytes);
     let hf_cfg = container
-        .section(SectionType::HF_CONFIG_JSON)
-        .map(|s| container.read_section(s))
-        .transpose()?
+        .read_metadata_section(SectionType::HF_CONFIG_JSON)?
         .unwrap_or_default();
     Ok(Prepared {
         engine,
@@ -880,6 +913,7 @@ fn resolve_cuda_fallback(
 /// for when CUDA falls back to the CPU.
 fn load_engine(
     req: &BackendRequest<'_>,
+    container: &File,
     load_opts: &LoadOptions,
 ) -> Result<Engine, Box<dyn std::error::Error>> {
     let backend = req.backend.trim().to_ascii_lowercase();
@@ -894,7 +928,7 @@ fn load_engine(
         _ => req.cpu_only.is_none(),
     };
     if try_cuda {
-        match load_cuda(req, load_opts) {
+        match load_cuda(req, container, load_opts) {
             Ok(engine) => return Ok(engine),
             Err(error) => {
                 if let Some(notice) =
@@ -905,7 +939,8 @@ fn load_engine(
             }
         }
     }
-    let instance = load_model(req.model, req.max_context, load_opts)?;
+    let label = req.model.display().to_string();
+    let instance = load_model_from_file(container, &label, req.max_context, load_opts)?;
     Ok(Engine::Cpu(Box::new(instance)))
 }
 
@@ -928,7 +963,11 @@ fn device_kv_type(cache_type: KvDtype) -> mantle_cuda::DeviceKvType {
 }
 
 #[cfg(feature = "cuda")]
-fn load_cuda(req: &BackendRequest<'_>, load_opts: &LoadOptions) -> Result<Engine, CudaLoadError> {
+fn load_cuda(
+    req: &BackendRequest<'_>,
+    container: &File,
+    load_opts: &LoadOptions,
+) -> Result<Engine, CudaLoadError> {
     use mantle_cuda::{Cuda, DeviceError, DeviceModel, DeviceOptions};
     let cuda = Cuda::new().map_err(|err| CudaLoadError::Failed(Box::new(err)))?;
     let options = DeviceOptions {
@@ -942,7 +981,8 @@ fn load_cuda(req: &BackendRequest<'_>, load_opts: &LoadOptions) -> Result<Engine
         disable_swa: load_opts.disable_swa,
         ..DeviceOptions::default()
     };
-    match DeviceModel::load(cuda, req.model, &options) {
+    let label = req.model.display().to_string();
+    match DeviceModel::load_from_file(cuda, container, &label, &options) {
         Ok(device) => Ok(Engine::Cuda(Box::new(device))),
         Err(DeviceError::Unsupported(reason)) => Err(CudaLoadError::Unsupported(reason)),
         Err(err) => Err(CudaLoadError::Failed(Box::new(err))),
@@ -950,7 +990,11 @@ fn load_cuda(req: &BackendRequest<'_>, load_opts: &LoadOptions) -> Result<Engine
 }
 
 #[cfg(not(feature = "cuda"))]
-fn load_cuda(_req: &BackendRequest<'_>, _load_opts: &LoadOptions) -> Result<Engine, CudaLoadError> {
+fn load_cuda(
+    _req: &BackendRequest<'_>,
+    _container: &File,
+    _load_opts: &LoadOptions,
+) -> Result<Engine, CudaLoadError> {
     Err(CudaLoadError::Failed(
         "this binary was built without CUDA (cargo build --features cuda)".into(),
     ))
@@ -1562,12 +1606,21 @@ mod tests {
         assert!(Cli::try_parse_from(argv).is_err());
     }
 
+    fn dummy_container() -> File {
+        let mut w = mcf::Writer::new(std::io::Cursor::new(Vec::new())).expect("writer");
+        w.write_section(SectionType::HF_CONFIG_JSON, 1, b"{}")
+            .expect("cfg");
+        w.finalise().expect("finalise");
+        File::from_bytes(w.into_inner().into_inner()).expect("parse")
+    }
+
     #[test]
     fn draft_model_refuses_an_explicit_cuda_backend() {
         let args = run_args(&["--backend", "cuda", "--draft-model", "d.mcf"]);
         let load_opts = LoadOptions::default();
         let paths = TokenizerPaths::default();
-        let error = load_engine(&bench_request(&args, &paths), &load_opts)
+        let container = dummy_container();
+        let error = load_engine(&bench_request(&args, &paths), &container, &load_opts)
             .err()
             .expect("must refuse");
         assert!(error.to_string().contains("CPU backend only"), "{error}");
@@ -1588,17 +1641,24 @@ mod tests {
     fn explicit_cuda_without_the_feature_says_how_to_build_it() {
         let args = run_args(&["--backend", "cuda"]);
         let paths = TokenizerPaths::default();
-        let error = load_engine(&bench_request(&args, &paths), &LoadOptions::default())
-            .err()
-            .expect("must refuse");
+        let container = dummy_container();
+        let error = load_engine(
+            &bench_request(&args, &paths),
+            &container,
+            &LoadOptions::default(),
+        )
+        .err()
+        .expect("must refuse");
         assert!(error.to_string().contains("--features cuda"), "{error}");
     }
 
     #[test]
     fn media_refuses_an_explicit_cuda_backend() {
         let args = run_args(&["--backend", "cuda", "--image", "a.png"]);
+        let container = dummy_container();
         let error = load_engine(
             &bench_request(&args, &TokenizerPaths::default()),
+            &container,
             &LoadOptions::default(),
         )
         .err()
@@ -1820,7 +1880,8 @@ mod tests {
             max_context: 64,
             cpu_only: None,
         };
-        let engine = load_engine(&req, &LoadOptions::default())
+        let container = File::map(&model).expect("map");
+        let engine = load_engine(&req, &container, &LoadOptions::default())
             .expect("unsupported architecture must fall back to CPU under --backend cuda");
         assert!(
             matches!(engine, Engine::Cpu(_)),

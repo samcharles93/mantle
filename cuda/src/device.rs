@@ -998,6 +998,18 @@ impl DeviceModel {
         path: impl AsRef<Path>,
         options: &DeviceOptions,
     ) -> Result<Self, DeviceError> {
+        let path = path.as_ref();
+        let file = mcf::File::map(path).map_err(LoadError::from)?;
+        Self::load_from_file(cuda, &file, &path.display().to_string(), options)
+    }
+
+    /// Load from an already-mapped [`mcf::File`] without reopening the path.
+    pub fn load_from_file(
+        cuda: Cuda,
+        file: &mcf::File,
+        label: &str,
+        options: &DeviceOptions,
+    ) -> Result<Self, DeviceError> {
         if options.max_context == 0 {
             return Err(unsupported("max_context must be greater than zero"));
         }
@@ -1012,7 +1024,8 @@ impl DeviceModel {
             },
             disable_swa: options.disable_swa,
         };
-        let instance = loader::load_model(path, options.max_context, &load_options)?;
+        let instance =
+            loader::load_model_from_file(file, label, options.max_context, &load_options)?;
         Self::from_instance(cuda, instance, options)
     }
 

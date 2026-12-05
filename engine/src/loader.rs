@@ -181,6 +181,13 @@ impl Default for LoadOptions {
     }
 }
 
+/// Sanity caps for untrusted `HFConfig` structural counts so a hostile JSON
+/// cannot trigger multi-gigabyte allocations before tensor lookup.
+const MAX_CONFIG_LAYERS: usize = 4_096;
+const MAX_CONFIG_HEADS: usize = 4_096;
+const MAX_CONFIG_HEAD_DIM: usize = 4_096;
+const MAX_CONFIG_VOCAB: usize = 4_000_000;
+
 /// Open an MCF container and load its dense decoder.
 ///
 /// `max_context == 0`, or a value above the container's
@@ -191,6 +198,25 @@ pub fn load_model(
     opts: &LoadOptions,
 ) -> Result<Instance, LoadError> {
     let opened = open_container(path)?;
+    load_opened_model(
+        &opened.model,
+        opened.config,
+        opened.spec,
+        None,
+        max_context,
+        opts,
+    )
+}
+
+/// Load a model from an already-mapped [`mcf::File`] without reopening the
+/// path on disk.
+pub fn load_model_from_file(
+    file: &mcf::File,
+    label: &str,
+    max_context: usize,
+    opts: &LoadOptions,
+) -> Result<Instance, LoadError> {
+    let opened = open_mapped_container(file, label)?;
     load_opened_model(
         &opened.model,
         opened.config,
@@ -234,7 +260,17 @@ pub struct OpenedContainer {
 /// Map a container, parse its config, detect the architecture, resolve the
 /// per-layer geometry and validate the tensor inventory.
 pub fn open_container(path: impl AsRef<Path>) -> Result<OpenedContainer, LoadError> {
-    let (model, config, spec) = map_and_detect(path.as_ref())?;
+    let path = path.as_ref();
+    let container = mcf::File::map(path)?;
+    open_mapped_container(&container, &path.display().to_string())
+}
+
+/// Build an [`OpenedContainer`] from an already-mapped [`mcf::File`].
+pub fn open_mapped_container(
+    container: &mcf::File,
+    label: &str,
+) -> Result<OpenedContainer, LoadError> {
+    let (model, config, spec) = detect_from_mapped(container, label)?;
     validate_spec_inventory(&model, &config, &spec)?;
     let layer_configs = if spec.inventory.is_some() {
         resolve_layer_configs(&config, &spec)?
@@ -249,15 +285,16 @@ pub fn open_container(path: impl AsRef<Path>) -> Result<OpenedContainer, LoadErr
     })
 }
 
-fn map_and_detect(path: &Path) -> Result<(ModelFile, HFConfig, ArchSpec), LoadError> {
-    let container = mcf::File::map(path)?;
+fn detect_from_mapped(
+    container: &mcf::File,
+    label: &str,
+) -> Result<(ModelFile, HFConfig, ArchSpec), LoadError> {
     let section = container
         .section(SectionType::HF_CONFIG_JSON)
-        .ok_or_else(|| {
-            LoadError::Unsupported(format!("{}: missing HF config section", path.display()))
-        })?;
-    let config_json = container.section_data(section)?;
-    let model = ModelFile::map(path)?;
+        .ok_or_else(|| LoadError::Unsupported(format!("{label}: missing HF config section")))?;
+    let max_cfg = mcf::section_size_limit(SectionType::HF_CONFIG_JSON).unwrap_or(16 << 20);
+    let config_json = container.section_data_bounded(section, max_cfg)?;
+    let model = ModelFile::from_mcf(container)?;
     let mut cfg = load_hf_config_bytes(config_json)?;
     let spec = detect_arch(&mut cfg)?;
     Ok((model, cfg, spec))
@@ -544,6 +581,24 @@ fn load_model_with_spec(
     let hidden_size = to_usize(cfg.hidden_size, "hidden_size")?;
     let vocab_size = to_usize(cfg.vocab_size, "vocab_size")?;
     let max_position = to_usize(cfg.max_position_embeddings, "max_position_embeddings")?;
+    if head_count > MAX_CONFIG_HEADS {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: format!("num_attention_heads {head_count} exceeds limit {MAX_CONFIG_HEADS}"),
+        });
+    }
+    if head_dim > MAX_CONFIG_HEAD_DIM {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: format!("head_dim {head_dim} exceeds limit {MAX_CONFIG_HEAD_DIM}"),
+        });
+    }
+    if vocab_size > MAX_CONFIG_VOCAB {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: format!("vocab_size {vocab_size} exceeds limit {MAX_CONFIG_VOCAB}"),
+        });
+    }
 
     let (mut layer_cfgs, layer_types) =
         build_layer_load_configs(&cfg, spec, block_count, head_dim)?;
@@ -561,7 +616,14 @@ fn load_model_with_spec(
         head_count_kv.push(lc.head_kv);
         max_head_dim = max_head_dim.max(lc.head_dim);
         max_head_kv = max_head_kv.max(lc.head_kv);
-        max_kv_stride = max_kv_stride.max(lc.head_kv * lc.head_dim);
+        let kv_stride = lc
+            .head_kv
+            .checked_mul(lc.head_dim)
+            .ok_or_else(|| LoadError::Shape {
+                name: "config".to_string(),
+                message: "layer kv_stride overflow".to_string(),
+            })?;
+        max_kv_stride = max_kv_stride.max(kv_stride);
         max_rotary_dim = max_rotary_dim.max(lc.rope_inv_freq.as_ref().map_or(0, |v| v.len() * 2));
     }
 
@@ -578,7 +640,13 @@ fn load_model_with_spec(
         } else {
             cfg.num_shared_experts
         };
-        let shared_intermediate = cfg.moe_intermediate_size * num_shared;
+        let shared_intermediate = cfg
+            .moe_intermediate_size
+            .checked_mul(num_shared)
+            .ok_or_else(|| LoadError::Shape {
+                name: "config".to_string(),
+                message: "shared MoE intermediate size overflow".to_string(),
+            })?;
         ffn_length = ffn_length
             .max(shared_intermediate)
             .max(cfg.moe_intermediate_size);
@@ -598,10 +666,10 @@ fn load_model_with_spec(
     } else {
         cfg.norm_eps
     };
-    if rms_epsilon == 0.0 {
+    if !rms_epsilon.is_finite() || rms_epsilon <= 0.0 {
         return Err(LoadError::Shape {
             name: "config".to_string(),
-            message: "norm epsilon missing in config".to_string(),
+            message: format!("invalid norm epsilon {rms_epsilon} in config"),
         });
     }
 
@@ -1019,22 +1087,27 @@ fn validate_layer_types(cfg: &HFConfig, spec: &ArchSpec) -> Result<(), LoadError
 }
 
 fn block_count_for_config(cfg: &HFConfig, spec: &ArchSpec) -> Result<usize, LoadError> {
-    if spec.use_layer_types && !cfg.layer_types.is_empty() {
-        return Ok(cfg.layer_types.len());
+    let count = if spec.use_layer_types && !cfg.layer_types.is_empty() {
+        cfg.layer_types.len()
+    } else if cfg.num_hidden_layers > 0 {
+        to_usize(cfg.num_hidden_layers, "num_hidden_layers")?
+    } else if !cfg.feed_forward_length.is_empty() {
+        cfg.feed_forward_length.len()
+    } else if !cfg.layer_types.is_empty() {
+        cfg.layer_types.len()
+    } else {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: "could not determine layer count from config".to_string(),
+        });
+    };
+    if count > MAX_CONFIG_LAYERS {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: format!("layer count {count} exceeds limit {MAX_CONFIG_LAYERS}"),
+        });
     }
-    if cfg.num_hidden_layers > 0 {
-        return to_usize(cfg.num_hidden_layers, "num_hidden_layers");
-    }
-    if !cfg.feed_forward_length.is_empty() {
-        return Ok(cfg.feed_forward_length.len());
-    }
-    if !cfg.layer_types.is_empty() {
-        return Ok(cfg.layer_types.len());
-    }
-    Err(LoadError::Shape {
-        name: "config".to_string(),
-        message: "could not determine layer count from config".to_string(),
-    })
+    Ok(count)
 }
 
 fn infer_ffn_length(model: &ModelFile, names: &ArchNames, layer: i64) -> i64 {

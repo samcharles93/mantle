@@ -155,7 +155,8 @@ impl Out {
         if value.is_empty() {
             return;
         }
-        self.line(&format!("{:<24} {value}", format!("{label}:")));
+        let safe = crate::text::sanitize_terminal(value, false);
+        self.line(&format!("{:<24} {safe}", format!("{label}:")));
     }
 
     fn row_int(&mut self, label: &str, v: i64) {
@@ -207,37 +208,61 @@ pub fn run(mut args: InspectArgs) -> Result<(), Box<dyn std::error::Error>> {
     if meta.is_dir() || !shown.to_lowercase().ends_with(".mcf") {
         return Err(Exit("error: mantle inspect only supports .mcf files".into()).into());
     }
-    let file = File::map(model).map_err(|err| Exit(format!("error: open mcf: {}", err)))?;
+    let file = File::open(model).map_err(|err| Exit(format!("error: open mcf: {}", err)))?;
 
     let mut out = Out::default();
-    out.line(&format!("MCF Inspect: {shown}"));
+    out.line(&format!(
+        "MCF Inspect: {}",
+        crate::text::sanitize_terminal(&shown, false)
+    ));
     let base = model
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| shown.to_string());
-    out.line(&format!("File: {base} ({})", format_bytes(meta.len())));
+    out.line(&format!(
+        "File: {} ({})",
+        crate::text::sanitize_terminal(&base, false),
+        format_bytes(meta.len())
+    ));
     print_header(&mut out, &file);
 
-    // A missing or unreadable section reads as empty.
-    let data = |ty: SectionType| -> &[u8] {
-        file.section(ty)
-            .and_then(|s| file.section_data(s).ok())
-            .unwrap_or(&[])
+    // A missing, oversized, or unreadable metadata section reads as empty.
+    let read_meta = |ty: SectionType| -> Vec<u8> {
+        file.read_metadata_section(ty)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
     };
-    let cfg_bytes = data(SectionType::HF_CONFIG_JSON);
-    let gen_bytes = data(SectionType::HF_GENERATION_CONFIG_JSON);
-    let tok_json = data(SectionType::TOKENIZER_JSON);
-    let tok_cfg = data(SectionType::TOKENIZER_CONFIG_JSON);
-    let vocab_json = data(SectionType::VOCAB_JSON);
-    let merges_txt = data(SectionType::MERGES_TXT);
-    let model_info = data(SectionType::MODEL_INFO);
-    let index_bytes = data(SectionType::TENSOR_INDEX);
-    let quant_bytes = data(SectionType::QUANT_INFO);
+    let cfg_bytes = read_meta(SectionType::HF_CONFIG_JSON);
+    let gen_bytes = if opts.generation_config {
+        read_meta(SectionType::HF_GENERATION_CONFIG_JSON)
+    } else {
+        Vec::new()
+    };
+    let tok_json = read_meta(SectionType::TOKENIZER_JSON);
+    let tok_cfg = read_meta(SectionType::TOKENIZER_CONFIG_JSON);
+    let vocab_json = if opts.vocab || opts.vocab_json {
+        read_meta(SectionType::VOCAB_JSON)
+    } else {
+        Vec::new()
+    };
+    let merges_txt = if opts.merges {
+        read_meta(SectionType::MERGES_TXT)
+    } else {
+        Vec::new()
+    };
+    let model_info = if opts.modelinfo {
+        read_meta(SectionType::MODEL_INFO)
+    } else {
+        Vec::new()
+    };
+    let index_bytes = read_meta(SectionType::TENSOR_INDEX);
+    let quant_bytes = read_meta(SectionType::QUANT_INFO);
 
-    print_parameters(&mut out, &parse_hf_config(cfg_bytes));
-    let tok = parse_tokenizer_summary(tok_json, tok_cfg);
+    print_parameters(&mut out, &parse_hf_config(&cfg_bytes));
+    let tok = parse_tokenizer_summary(&tok_json, &tok_cfg);
     print_tokenizer_block(&mut out, "Tokenizer Summary", &tok, true);
-    print_tensor_summary(&mut out, index_bytes, quant_bytes);
+    print_tensor_summary(&mut out, &index_bytes, &quant_bytes);
 
     if opts.sections {
         out.section("Sections");
@@ -254,8 +279,8 @@ pub fn run(mut args: InspectArgs) -> Result<(), Box<dyn std::error::Error>> {
     if opts.tensors {
         print_tensor_index(
             &mut out,
-            index_bytes,
-            quant_bytes,
+            &index_bytes,
+            &quant_bytes,
             &args.tensor_filter,
             opts.tensor_limit,
             opts.quant,
@@ -269,33 +294,33 @@ pub fn run(mut args: InspectArgs) -> Result<(), Box<dyn std::error::Error>> {
         if tok.chat_template.trim().is_empty() {
             out.line("(none)");
         } else {
-            out.line(&tok.chat_template);
+            out.line(&crate::text::sanitize_terminal(&tok.chat_template, true));
         }
     }
     if opts.vocab {
-        print_vocab(&mut out, tok_json, vocab_json, opts.vocab_limit);
+        print_vocab(&mut out, &tok_json, &vocab_json, opts.vocab_limit);
     }
 
     let raws: [(bool, &str, &[u8]); 7] = [
-        (opts.hf_config, "HF Config (config.json)", cfg_bytes),
+        (opts.hf_config, "HF Config (config.json)", &cfg_bytes),
         (
             opts.generation_config,
             "Generation Config (generation_config.json)",
-            gen_bytes,
+            &gen_bytes,
         ),
         (
             opts.tokenizer_json,
             "Tokenizer JSON (tokenizer.json)",
-            tok_json,
+            &tok_json,
         ),
         (
             opts.tokenizer_config,
             "Tokenizer Config (tokenizer_config.json)",
-            tok_cfg,
+            &tok_cfg,
         ),
-        (opts.vocab_json, "Vocab JSON (vocab.json)", vocab_json),
-        (opts.merges, "Merges (merges.txt)", merges_txt),
-        (opts.modelinfo, "Model Info", model_info),
+        (opts.vocab_json, "Vocab JSON (vocab.json)", &vocab_json),
+        (opts.merges, "Merges (merges.txt)", &merges_txt),
+        (opts.modelinfo, "Model Info", &model_info),
     ];
     for (wanted, title, bytes) in raws {
         if wanted {
@@ -314,7 +339,7 @@ pub fn run(mut args: InspectArgs) -> Result<(), Box<dyn std::error::Error>> {
         out.line(&format!("off={} size={}", s.offset, format_bytes(s.size)));
     }
     if let Some(name) = &args.dump_tensor {
-        print_tensor_dump(&mut out, name, index_bytes, data(SectionType::TENSOR_DATA));
+        print_tensor_dump(&mut out, name, &index_bytes, &file);
     }
 
     let mut stdout = std::io::stdout().lock();
@@ -852,8 +877,9 @@ fn print_tensor_index(
         }
         let Ok(entry) = index.entry(i) else { continue };
         let shape = index.shape(i).unwrap_or_default();
+        let safe_name = crate::text::sanitize_terminal(name, false);
         let mut line = format!(
-            "{name}  dtype={} shape={} size={}",
+            "{safe_name}  dtype={} shape={} size={}",
             dtype_name(entry.dtype.0),
             format_shape(&shape),
             format_bytes(entry.data_size)
@@ -879,8 +905,11 @@ fn print_tensor_index(
     }
 }
 
-fn print_tensor_dump(out: &mut Out, name: &str, index_bytes: &[u8], data: &[u8]) {
-    out.section(&format!("Tensor Dump: {name}"));
+fn print_tensor_dump(out: &mut Out, name: &str, index_bytes: &[u8], file: &File) {
+    out.section(&format!(
+        "Tensor Dump: {}",
+        crate::text::sanitize_terminal(name, false)
+    ));
     if index_bytes.is_empty() {
         out.line("(no tensor index section)");
         return;
@@ -912,23 +941,32 @@ fn print_tensor_dump(out: &mut Out, name: &str, index_bytes: &[u8], data: &[u8])
     out.line(&format!("Size: {}", entry.data_size));
 
     // The entry offset is used as is, relative to the tensor data section.
+    let (data_off, data_len) = file
+        .section(SectionType::TENSOR_DATA)
+        .map(|s| (s.offset, s.size))
+        .unwrap_or((0, 0));
     let wanted_end = entry.data_off.wrapping_add(entry.data_size);
-    if (data.len() as u64) < wanted_end {
+    if data_len < wanted_end {
         out.line(&format!(
-            "error: data section too small (len={}) for offset+size={wanted_end}",
-            data.len()
+            "error: data section too small (len={data_len}) for offset+size={wanted_end}",
         ));
     }
-    let avail = entry.data_size.min(64) as usize;
-    let Some(start) = usize::try_from(entry.data_off)
-        .ok()
-        .filter(|&s| s < data.len())
-    else {
+    if entry.data_off >= data_len {
+        out.line("(data offset out of bounds)");
+        return;
+    }
+    let avail = entry.data_size.min(64).min(data_len - entry.data_off);
+    let Some(abs_start) = data_off.checked_add(entry.data_off) else {
         out.line("(data offset out of bounds)");
         return;
     };
-    let end = start.saturating_add(avail).min(data.len());
-    let raw = &data[start..end];
+    let raw = match file.read_range(abs_start, avail) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            out.line("(data offset out of bounds)");
+            return;
+        }
+    };
 
     out.line(&format!("Raw Bytes (first {}):", raw.len()));
     for (i, b) in raw.iter().enumerate() {
@@ -993,7 +1031,8 @@ fn print_vocab(out: &mut Out, tok_json: &[u8], vocab_json: &[u8], limit: i64) {
     let mut shown = 0i64;
     for &(id, _) in &by_id {
         let tok = inverse.get(&id).copied().unwrap_or_default();
-        out.line(&format!("{id:6}  {tok}"));
+        let safe = crate::text::sanitize_terminal(tok, false);
+        out.line(&format!("{id:6}  {safe}"));
         shown += 1;
         if limit > 0 && shown >= limit {
             break;
@@ -1052,6 +1091,7 @@ fn section_type_name(t: SectionType) -> String {
         SectionType::TOKENIZER_CONFIG_JSON => "TokenizerConfigJSON",
         SectionType::VOCAB_JSON => "VocabJSON",
         SectionType::MERGES_TXT => "MergesTXT",
+        SectionType::AUX_DATA => "AuxData",
         // Later section types print as raw hex.
         _ => return format!("Section0x{:04x}", t.0),
     };

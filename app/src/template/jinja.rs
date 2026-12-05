@@ -17,7 +17,7 @@
 //! and converts the value when needed.
 
 use std::collections::BTreeMap;
-
+use std::io::{self, Write};
 use std::sync::Arc;
 
 use minijinja::value::{Enumerator, Object, ObjectExt, ObjectRepr};
@@ -26,6 +26,57 @@ use minijinja::{Environment, Error as MjError, ErrorKind, Value as MjValue};
 use crate::template::error::RenderError;
 use crate::template::types::{Message, RenderOptions};
 use crate::template::value::Value;
+
+/// Maximum chat template source length accepted by the Jinja engine.
+pub(crate) const MAX_TEMPLATE_BYTES: usize = 256 * 1024;
+/// Maximum Jinja execution fuel per render (stops infinite loops).
+const MAX_TEMPLATE_FUEL: u64 = 500_000;
+/// Maximum template macro/expression recursion depth.
+const MAX_TEMPLATE_RECURSION: usize = 64;
+/// Maximum rendered prompt length (stops exponential string-doubling bombs).
+const MAX_RENDERED_BYTES: usize = 16 * 1024 * 1024;
+
+/// A bounded UTF-8 byte buffer that rejects writes past `limit`.
+struct CappedWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl CappedWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+        }
+    }
+
+    fn into_string(self) -> Result<String, RenderError> {
+        String::from_utf8(self.buf)
+            .map_err(|err| RenderError::Template(format!("invalid UTF-8 output: {err}")))
+    }
+}
+
+impl Write for CappedWriter {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        let next = self
+            .buf
+            .len()
+            .checked_add(chunk.len())
+            .ok_or_else(|| io::Error::other("rendered prompt exceeded output limit"))?;
+        if next > self.limit {
+            return Err(io::Error::other(format!(
+                "rendered prompt exceeds {} byte limit",
+                self.limit
+            )));
+        }
+        self.buf.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Command-line levels and the number each maps to. Each number is the middle
 /// of its band in [`float_level`], so converting back gives the same level.
@@ -139,7 +190,9 @@ enum EffortKind {
 
 /// Reads the template to see how it uses `reasoning_effort`.
 fn effort_kind(template: &str) -> EffortKind {
-    if !template.contains("reasoning_effort") && !template.contains("reasoning_strength") {
+    if template.len() > MAX_TEMPLATE_BYTES
+        || (!template.contains("reasoning_effort") && !template.contains("reasoning_strength"))
+    {
         return EffortKind::Unused;
     }
     // Named levels are quoted literals compared with `==` or `!=`.
@@ -326,8 +379,17 @@ fn strip_generation_tags(source: &str) -> String {
 
 /// Renders `opts.template` with the engine, or returns why it could not.
 pub(crate) fn render(opts: &RenderOptions<'_>) -> Result<String, RenderError> {
+    if opts.template.len() > MAX_TEMPLATE_BYTES {
+        return Err(RenderError::Template(format!(
+            "chat template is {} bytes, exceeding {} byte limit",
+            opts.template.len(),
+            MAX_TEMPLATE_BYTES
+        )));
+    }
     let source = strip_generation_tags(opts.template);
     let mut env = Environment::new();
+    env.set_fuel(Some(MAX_TEMPLATE_FUEL));
+    env.set_recursion_limit(MAX_TEMPLATE_RECURSION);
     // HuggingFace templates assume `trim_blocks` and `lstrip_blocks`.
     env.set_syntax(
         minijinja::syntax::SyntaxConfig::builder()
@@ -387,10 +449,11 @@ pub(crate) fn render(opts: &RenderOptions<'_>) -> Result<String, RenderError> {
         context.insert("reasoning_strength".to_string(), effort_value(&value));
     }
 
-    let rendered = template
-        .render(map_value(context))
+    let mut writer = CappedWriter::new(MAX_RENDERED_BYTES);
+    template
+        .render_captured_to(map_value(context), &mut writer)
         .map_err(|err| RenderError::Template(err.to_string()))?;
-    Ok(rendered)
+    writer.into_string()
 }
 
 /// A number if the text parses as one, otherwise a string, so a template that

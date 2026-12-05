@@ -58,10 +58,7 @@ fn read_file(path: &Path) -> Result<Vec<u8>, TokenizerSourceError> {
 }
 
 fn read_section(file: &File, ty: SectionType) -> Result<Vec<u8>, TokenizerSourceError> {
-    match file.section(ty) {
-        Some(section) => Ok(file.read_section(section)?),
-        None => Ok(Vec::new()),
-    }
+    Ok(file.read_metadata_section(ty)?.unwrap_or_default())
 }
 
 /// Return `(tokenizer.json, tokenizer_config.json)` payloads. The config may be

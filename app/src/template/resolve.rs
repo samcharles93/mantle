@@ -36,11 +36,22 @@ pub fn resolve_chat_template(
     _hf_config: &[u8],
 ) -> ResolvedTemplate {
     let trimmed_override = override_template.trim();
-    let mut template: String;
+    let template: String;
     let mut source = String::new();
     if !trimmed_override.is_empty() {
-        template = trimmed_override.to_string();
-        source.push_str("flag");
+        // Only an explicit CLI override may resolve a local path; a template
+        // embedded in an untrusted container must never read host files.
+        if trimmed_override.len() < 256
+            && Path::new(trimmed_override).is_file()
+            && let Ok(raw) = std::fs::read(trimmed_override)
+            && !raw.is_empty()
+        {
+            template = String::from_utf8_lossy(&raw).into_owned();
+            source.push_str("flag:file");
+        } else {
+            template = trimmed_override.to_string();
+            source.push_str("flag");
+        }
     } else if !tokenizer_template.trim().is_empty() {
         // Keep the raw value, not the trimmed one.
         template = tokenizer_template.to_string();
@@ -53,16 +64,6 @@ pub fn resolve_chat_template(
             template: String::new(),
             source: "none".to_string(),
         };
-    }
-
-    // Only short strings (counted in bytes) are treated as paths.
-    if template.len() < 256
-        && Path::new(&template).exists()
-        && let Ok(raw) = std::fs::read(&template)
-        && !raw.is_empty()
-    {
-        template = String::from_utf8_lossy(&raw).into_owned();
-        source.push_str(":file");
     }
 
     ResolvedTemplate { template, source }

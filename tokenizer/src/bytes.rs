@@ -167,25 +167,46 @@ impl RuneText {
     }
 }
 
-/// `strings.ReplaceAll` over bytes. `from` is never empty in the tokenizer; an
-/// empty `from` returns the input unchanged rather than inventing Go's
-/// rune-boundary insertion behaviour (which no caller depends on).
-pub fn replace_all_bytes(haystack: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+/// `strings.ReplaceAll` over bytes, stopping if output would exceed `max_bytes`.
+pub fn replace_all_bytes_bounded(
+    haystack: &[u8],
+    from: &[u8],
+    to: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, crate::error::Error> {
     if from.is_empty() || haystack.is_empty() {
-        return haystack.to_vec();
+        return Ok(haystack.to_vec());
     }
-    let mut out = Vec::with_capacity(haystack.len());
+    let mut out = Vec::with_capacity(haystack.len().min(max_bytes));
     let mut i = 0;
     while i < haystack.len() {
         if haystack[i..].starts_with(from) {
+            if out.len().saturating_add(to.len()) > max_bytes {
+                return Err(crate::error::Error::LimitExceeded(
+                    "replacement output exceeded safety cap",
+                ));
+            }
             out.extend_from_slice(to);
             i += from.len();
         } else {
+            if out.len() >= max_bytes {
+                return Err(crate::error::Error::LimitExceeded(
+                    "replacement output exceeded safety cap",
+                ));
+            }
             out.push(haystack[i]);
             i += 1;
         }
     }
-    out
+    Ok(out)
+}
+
+/// `strings.ReplaceAll` over bytes. `from` is never empty in the tokenizer; an
+/// empty `from` returns the input unchanged rather than inventing Go's
+/// rune-boundary insertion behaviour (which no caller depends on).
+#[cfg(test)]
+pub fn replace_all_bytes(haystack: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    replace_all_bytes_bounded(haystack, from, to, usize::MAX).unwrap_or_default()
 }
 
 /// `strings.Split` over bytes with a non-empty separator.

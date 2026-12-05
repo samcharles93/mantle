@@ -152,7 +152,10 @@ pub fn layout_for(
         }
         ExpertFormat::MxFp8 => (None, 0, 0),
     };
-    let codes_off = align64(scales_off + scales_len).ok_or(err("mcf: expert tensor too large"))?;
+    let codes_off = scales_off
+        .checked_add(scales_len)
+        .and_then(align64)
+        .ok_or(err("mcf: expert tensor too large"))?;
     let total_bytes = codes_off
         .checked_add(codes_len)
         .ok_or(err("mcf: expert tensor too large"))?;
@@ -226,14 +229,17 @@ pub(crate) fn expected_len(format: ExpertFormat, shape: &[u64]) -> Result<usize>
             "mcf: native expert tensors are rank 3 [experts, rows, cols]",
         ));
     }
+    if shape[0] == 0 || shape[1] == 0 || shape[2] == 0 {
+        return Err(err("mcf: native expert tensor has an empty dimension"));
+    }
+    let block = format.block() as u64;
+    if block == 0 || !shape[2].is_multiple_of(block) {
+        return Err(err("mcf: native expert columns are not whole scale blocks"));
+    }
     let elems = shape[0]
         .checked_mul(shape[1])
         .and_then(|n| n.checked_mul(shape[2]))
         .ok_or(err("mcf: expert tensor too large"))?;
-    let block = format.block() as u64;
-    if block == 0 || elems % block != 0 {
-        return Err(err("mcf: native expert columns are not whole scale blocks"));
-    }
     let scales = elems / block;
     let codes = match format {
         ExpertFormat::NvFp4 => elems / 2,
@@ -248,8 +254,14 @@ pub(crate) fn expected_len(format: ExpertFormat, shape: &[u64]) -> Result<usize>
         .ok_or(err("mcf: expert tensor too large"))?,
         ExpertFormat::MxFp8 => 0,
     };
-    let codes_off = align64(factors + scales).ok_or(err("mcf: expert tensor too large"))?;
-    usize::try_from(codes_off + codes).map_err(|_| err("mcf: expert tensor too large"))
+    let codes_off = factors
+        .checked_add(scales)
+        .and_then(align64)
+        .ok_or(err("mcf: expert tensor too large"))?;
+    let total = codes_off
+        .checked_add(codes)
+        .ok_or(err("mcf: expert tensor too large"))?;
+    usize::try_from(total).map_err(|_| err("mcf: expert tensor too large"))
 }
 
 /// Dequantises a native payload to little-endian bf16 bytes, exact in f32.

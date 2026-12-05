@@ -196,6 +196,18 @@ pub fn audio_config_from_hf_config(
         _ => 1e6,
     };
     let num_layers = to_usize(tower.num_hidden_layers, "audio num_hidden_layers")?;
+    if num_layers > 4_096 {
+        return Err(invalid(
+            "audio_encoder_config",
+            &format!("num_hidden_layers {num_layers} exceeds limit 4096"),
+        ));
+    }
+    if !tower.norm_eps.is_finite() || tower.norm_eps < 0.0 {
+        return Err(invalid(
+            "audio_encoder_config",
+            &format!("invalid norm_eps {}", tower.norm_eps),
+        ));
+    }
     let layer_types = if tower.layer_types.is_empty() {
         vec!["full_attention".to_string(); num_layers]
     } else {

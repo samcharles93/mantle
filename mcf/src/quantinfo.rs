@@ -1,5 +1,7 @@
 //! QuantInfo section (0x0002), version 1.
 
+use std::collections::HashSet;
+
 use crate::dtype::DType;
 use crate::error::{McfError, Result};
 use crate::le;
@@ -75,16 +77,26 @@ impl<'a> QuantInfo<'a> {
         if need > section.len() as u64 {
             return Err(McfError::Corrupt("quantinfo record table out of bounds"));
         }
+        if need != section.len() as u64 {
+            return Err(McfError::Corrupt("quantinfo has trailing bytes"));
+        }
 
         let info = Self {
             raw: section,
             count,
         };
+        let mut seen = HashSet::with_capacity(count as usize);
         for index in 0..count {
             let record = info.read_record(index)?;
             validate_reserved(section, index)?;
+            if !seen.insert(record.tensor_index) {
+                return Err(McfError::Corrupt("duplicate quantinfo record for tensor"));
+            }
             if QuantDomain::from_u8(record.domain).is_none() {
                 return Err(McfError::Corrupt("quantinfo record domain invalid"));
+            }
+            if !record.min_clip.is_finite() || !record.max_clip.is_finite() {
+                return Err(McfError::Corrupt("quantinfo clip bound is not finite"));
             }
             validate_quant_record(&record)?;
         }
@@ -206,6 +218,16 @@ pub fn validate_quant_record(record: &QuantRecord) -> Result<()> {
         DType::INT8 | DType::INT4 => {
             if record.block_size != 0 || record.super_size != 0 {
                 return Err(McfError::Corrupt("invalid int* quant record"));
+            }
+        }
+        DType::NVFP4 => {
+            if record.domain != weights || record.block_size != 16 || record.super_size != 0 {
+                return Err(McfError::Corrupt("invalid nvfp4 quant record"));
+            }
+        }
+        DType::MXFP8 => {
+            if record.domain != weights || record.block_size != 32 || record.super_size != 0 {
+                return Err(McfError::Corrupt("invalid mxfp8 quant record"));
             }
         }
         _ => {

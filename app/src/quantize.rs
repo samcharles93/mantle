@@ -11,11 +11,13 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use mcf::{
-    DType, FLAG_TENSOR_DATA_ALIGNED64, File, QUANT_BLOCK_SIZE, QUANT_INFO_VERSION,
-    QUANT_SUPER_SIZE, QuantDomain, QuantRecord, Section, SectionType, TENSOR_INDEX_VERSION,
-    TensorIndex, TensorIndexRecord, Writer, encode_gq_tensor, encode_k_tensor, encode_q_tensor,
+    AUX_DATA_VERSION, DType, FLAG_TENSOR_DATA_ALIGNED64, File, Provenance, QUANT_BLOCK_SIZE,
+    QUANT_INFO_VERSION, QUANT_SUPER_SIZE, QuantDomain, QuantRecord, Section, SectionType,
+    TENSOR_INDEX_VERSION, TensorIndex, TensorIndexRecord, Writer, build_integrity_from_file,
+    encode_gq_tensor, encode_integrity_aux_section, encode_k_tensor, encode_q_tensor,
     encode_quant_info_section, encode_tensor_index_section, encode_uq_tensor, expected_tensor_size,
-    gq_dtype, gq_name, uq_dtype_for_bits, validate_tensor_range, validate_tensor_store,
+    extract_chat_template_sha256, gq_dtype, gq_name, read_integrity_metadata, uq_dtype_for_bits,
+    validate_tensor_range, validate_tensor_store,
 };
 
 /// On-disk version of the rebuilt TensorData section.
@@ -178,6 +180,10 @@ pub struct QuantizeArgs {
     /// Path to a JSON file with per-tensor uq* codebooks (SLQ search output)
     #[arg(long)]
     pub codebooks: Option<PathBuf>,
+
+    /// Omit the 0x0108 AuxData integrity manifest
+    #[arg(long = "no-integrity")]
+    pub no_integrity: bool,
 }
 
 /// Runs `mantle quantize`.
@@ -235,6 +241,7 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
         max_clip,
         codebooks,
         progress: PROGRESS,
+        include_integrity: !args.no_integrity,
     };
     run_quantize(&opts)
 }
@@ -1000,6 +1007,7 @@ struct QuantizeOptions {
     max_clip: Option<f32>,
     codebooks: Option<HashMap<String, Vec<Vec<f32>>>>,
     progress: usize,
+    include_integrity: bool,
 }
 
 impl QuantizeOptions {
@@ -1058,9 +1066,15 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
         writer.add_flags(FLAG_TENSOR_DATA_ALIGNED64)?;
     }
 
+    let prior_provenance = read_integrity_metadata(&file).ok().and_then(|(_, p)| p);
+    let chat_template_sha256 = extract_chat_template_sha256(&file);
+
     for section in file.sections() {
         match section.ty {
-            SectionType::TENSOR_INDEX | SectionType::TENSOR_DATA | SectionType::QUANT_INFO => {
+            SectionType::TENSOR_INDEX
+            | SectionType::TENSOR_DATA
+            | SectionType::QUANT_INFO
+            | SectionType::AUX_DATA => {
                 continue;
             }
             _ => {
@@ -1198,6 +1212,30 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
 
     let quant_payload = encode_quant_info_section(&quant_records)?;
     writer.write_section(SectionType::QUANT_INFO, QUANT_INFO_VERSION, &quant_payload)?;
+
+    if opts.include_integrity {
+        let verify_handle = std::fs::File::open(&opts.output)?;
+        let manifest = build_integrity_from_file(
+            &verify_handle,
+            writer.minor(),
+            writer.flags(),
+            writer.sections(),
+        )?;
+        let provenance = Provenance {
+            source_repo: prior_provenance
+                .as_ref()
+                .and_then(|p| p.source_repo.clone()),
+            source_revision: prior_provenance
+                .as_ref()
+                .and_then(|p| p.source_revision.clone()),
+            tool: Some(format!("mantle {}", env!("CARGO_PKG_VERSION"))),
+            operation: Some("quantize".to_string()),
+            quant_method: Some(opts.method.name.clone()),
+            chat_template_sha256,
+        };
+        let aux = encode_integrity_aux_section(&manifest, Some(&provenance), &[])?;
+        writer.write_section(SectionType::AUX_DATA, AUX_DATA_VERSION, &aux)?;
+    }
 
     writer.finalise()?;
     Ok(())
@@ -1555,6 +1593,7 @@ mod tests {
             assignments: None,
             codebooks: None,
             budget_bytes: None,
+            no_integrity: false,
         })
         .expect("quantize rank3 native experts");
 
@@ -1651,6 +1690,7 @@ mod tests {
             assignments: None,
             codebooks: None,
             budget_bytes: None,
+            no_integrity: false,
         })
         .expect("quantize preserves conv kernel");
 

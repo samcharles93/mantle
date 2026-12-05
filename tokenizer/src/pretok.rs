@@ -212,8 +212,31 @@ fn split_regex(regex: &Regex, text: &[u8], behavior: SplitBehavior, invert: bool
     }
 }
 
+const MAX_PRETOK_DEPTH: usize = 32;
+const MAX_PRETOK_NODES: usize = 128;
+
 /// Builds a pre-tokenizer, returning `None` for unsupported types as Go does.
 pub fn build(spec: &PreTokenizerSpec) -> Result<Option<PreTokenizer>, Error> {
+    let mut nodes = 0usize;
+    build_bounded(spec, 0, &mut nodes)
+}
+
+fn build_bounded(
+    spec: &PreTokenizerSpec,
+    depth: usize,
+    nodes: &mut usize,
+) -> Result<Option<PreTokenizer>, Error> {
+    if depth > MAX_PRETOK_DEPTH {
+        return Err(Error::LimitExceeded(
+            "pre-tokenizer nesting exceeds maximum",
+        ));
+    }
+    *nodes += 1;
+    if *nodes > MAX_PRETOK_NODES {
+        return Err(Error::LimitExceeded(
+            "pre-tokenizer node count exceeds maximum",
+        ));
+    }
     match spec.kind.as_str() {
         "Split" => {
             if !spec.pattern.string.is_empty() {
@@ -259,9 +282,9 @@ pub fn build(spec: &PreTokenizerSpec) -> Result<Option<PreTokenizer>, Error> {
             if spec.pretokenizers.is_empty() {
                 return Ok(None);
             }
-            let mut chain = Vec::with_capacity(spec.pretokenizers.len());
+            let mut chain = Vec::with_capacity(spec.pretokenizers.len().min(MAX_PRETOK_NODES));
             for sub in &spec.pretokenizers {
-                if let Some(pretok) = build(sub)? {
+                if let Some(pretok) = build_bounded(sub, depth + 1, nodes)? {
                     chain.push(pretok);
                 }
             }

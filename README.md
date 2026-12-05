@@ -71,6 +71,28 @@ mantle allocate --probe /tmp/probe.json --budget-bytes 900000000 --out /tmp/allo
 mantle quantize --input "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" --output /tmp/LFM3.mixed.mcf --assignments /tmp/alloc.json --recipe mixed
 ```
 
+## Verify & sign containers
+
+`mantle pack` and `mantle quantize` write a BLAKE3 integrity manifest (`integrity.v1`) into section `0x0108 AuxData` by default. `mantle run` verifies the header and metadata sections on load (`--verify auto`, under 2 ms, zero inference overhead); `--verify full` also hashes every 16 MiB weight chunk in parallel before running, and `--verify-key` requires a matching Ed25519 signature.
+
+```sh
+# Pack with upstream Hugging Face provenance pinned to a commit SHA
+mantle pack /path/to/model ./out/MyModel.mcf \
+    --source-repo org/MyModel --source-rev <40-char-commit-sha>
+
+# Generate an Ed25519 keypair and write a detached signature (.mcf.sig.json)
+mantle keygen ~/.config/mantle/publisher
+mantle sign ./out/MyModel.mcf --key ~/.config/mantle/publisher.key
+
+# Verify container structure, weights, SHA-256 (HF LFS/Xet), template, and signature
+mantle verify ./out/MyModel.mcf --sha256 --audit-template --key ~/.config/mantle/publisher.pub
+
+# Run with full weight verification and mandatory signature check
+mantle run ./out/MyModel.mcf --verify full --verify-key ~/.config/mantle/publisher.pub "Hello"
+```
+
+See [docs/security-hosting.md](docs/security-hosting.md) for Hugging Face and external registry publishing guidelines.
+
 ## Eval, trace, benchmark, inspect
 
 ```sh

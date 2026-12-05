@@ -91,6 +91,12 @@ pub fn decode_audio_tokenizer_section(data: &[u8]) -> Result<DecodedAudioTokeniz
             "audio_tokenizer: payload truncated: header + {config_size} + {safetensors_size} bytes exceeds {payload_len}"
         )));
     }
+    if total != payload_len {
+        return Err(McfError::AudioTokenizer(format!(
+            "audio_tokenizer: payload has {} trailing bytes",
+            payload_len - total
+        )));
+    }
 
     let body = data
         .get(AUDIO_TOKENIZER_HEADER_SIZE..)

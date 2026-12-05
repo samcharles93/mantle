@@ -67,7 +67,7 @@ impl Tokenizer {
             None => None,
         };
         let (decoder_replacements, decoder_byte_fallback) = match tj.decoder.as_ref() {
-            Some(spec) => parse_decoder(spec),
+            Some(spec) => parse_decoder(spec)?,
             None => (Vec::new(), false),
         };
 
@@ -141,7 +141,7 @@ impl Tokenizer {
             }
 
             let normalized = match &self.normalizer {
-                Some(normalizer) => normalizer.apply(part.text),
+                Some(normalizer) => normalizer.apply(part.text)?,
                 None => part.text.to_vec(),
             };
 
@@ -257,9 +257,10 @@ impl Tokenizer {
                 }
             }
         }
+        let max_bytes = normalizer::expansion_cap(out.len());
         for (from, to) in &self.decoder_replacements {
             if !from.is_empty() {
-                out = crate::bytes::replace_all_bytes(&out, from, to);
+                out = crate::bytes::replace_all_bytes_bounded(&out, from, to, max_bytes)?;
             }
         }
         Ok(out)
@@ -376,6 +377,12 @@ fn resolve_config(
     }
 }
 
+/// Maximum token id permitted in the dense decoder lookup table.
+/// Prevents a tiny JSON containing a sparse huge id from allocating gigabytes.
+const MAX_VOCAB_ID: u32 = 2_000_000;
+const MAX_DECODER_DEPTH: usize = 32;
+const MAX_DECODER_NODES: usize = 128;
+
 fn build_encoder(tj: &TokenizerJson) -> Result<(HashMap<String, u32>, Vec<String>), Error> {
     let mut encoder: HashMap<String, u32> =
         HashMap::with_capacity(tj.model.vocab.len().saturating_add(tj.added_tokens.len()));
@@ -387,6 +394,13 @@ fn build_encoder(tj: &TokenizerJson) -> Result<(HashMap<String, u32>, Vec<String
     }
 
     let max_id = encoder.values().copied().max();
+    if let Some(max_id) = max_id
+        && max_id > MAX_VOCAB_ID
+    {
+        return Err(Error::LimitExceeded(
+            "token id exceeds maximum allowed vocabulary bound",
+        ));
+    }
     let len = match max_id {
         Some(max_id) => usize::try_from(u64::from(max_id) + 1)
             .map_err(|_| Error::TokenIdOverflow(i64::from(max_id)))?,
@@ -443,22 +457,32 @@ fn build_pattern(spec: Option<&PreTokenizerSpec>) -> Result<Option<Regex>, Error
 /// `(from, to)` byte replacements applied after decoding.
 type DecoderReplacements = Vec<(Vec<u8>, Vec<u8>)>;
 
-fn parse_decoder(spec: &DecoderSpec) -> (DecoderReplacements, bool) {
+fn parse_decoder(spec: &DecoderSpec) -> Result<(DecoderReplacements, bool), Error> {
     let mut replacements = DecoderReplacements::new();
     let mut byte_fallback = false;
-    walk_decoder(spec, &mut replacements, &mut byte_fallback);
-    (replacements, byte_fallback)
+    let mut nodes = 0usize;
+    walk_decoder(spec, 0, &mut nodes, &mut replacements, &mut byte_fallback)?;
+    Ok((replacements, byte_fallback))
 }
 
 fn walk_decoder(
     spec: &DecoderSpec,
+    depth: usize,
+    nodes: &mut usize,
     replacements: &mut DecoderReplacements,
     byte_fallback: &mut bool,
-) {
+) -> Result<(), Error> {
+    if depth > MAX_DECODER_DEPTH {
+        return Err(Error::LimitExceeded("decoder nesting exceeds maximum"));
+    }
+    *nodes += 1;
+    if *nodes > MAX_DECODER_NODES {
+        return Err(Error::LimitExceeded("decoder node count exceeds maximum"));
+    }
     match spec.kind.as_str() {
         "Sequence" => {
             for sub in &spec.decoders {
-                walk_decoder(sub, replacements, byte_fallback);
+                walk_decoder(sub, depth + 1, nodes, replacements, byte_fallback)?;
             }
         }
         "Replace" => {
@@ -472,6 +496,7 @@ fn walk_decoder(
         "ByteFallback" => *byte_fallback = true,
         _ => {}
     }
+    Ok(())
 }
 
 fn decode_byte_fallback(token: &str) -> Option<u8> {

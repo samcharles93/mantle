@@ -53,6 +53,47 @@ Readers must reject unsupported major versions and may ignore unknown minor vers
 - 0x0107: audio tokenizer codec directory (optional; audio models only, e.g.
   LFM3-Omni's `audio_tokenizer/`). Absent for models without a speech codec;
   readers MUST tolerate its absence and MUST reject unknown payload versions.
+- 0x0108: AuxData (optional; deterministic named auxiliary blobs such as
+  `integrity.v1`, `provenance.v1`, and `signature.v1`). Readers MUST tolerate
+  its absence and MUST ignore unknown entry names.
+
+### Structural Security Invariants (v1)
+
+Readers MUST enforce the following invariants before trusting any section payload:
+
+- Header size for major version 1 MUST be 40 bytes (`HEADER_SIZE`).
+- Section types MUST be unique (no duplicate `SectionType` entries in the directory).
+- Non-empty sections MUST NOT overlap the header, the section directory, or one another.
+- `TensorIndex` sub-tables (`entries`, `dims`, `strings`) MUST start at or after offset 48 and MUST NOT overlap one another; tensor names MUST be non-empty and unique; `TENSOR_INDEX_FLAG_SORTED_BY_NAME` MUST be verified in strict ascending byte order; reserved bytes (`20..24`) MUST be zero.
+- Tensor payloads MUST lie strictly within `TensorData` and MUST NOT partially overlap (exact identical `(offset, size)` pairs are permitted for deduplicated tensors).
+- `QuantInfo` and `AudioTokenizer` sections MUST have no trailing bytes past their declared payload length.
+
+### 0x0108 AuxData payload (version 1)
+
+All numeric fields are little-endian; parsing must be bounds-checked and overflow-safe:
+
+```
+AuxDataHeader (8 bytes)
+- u32 Version    = 1
+- u32 EntryCount
+
+AuxEntry (repeated EntryCount times, strictly ascending by Name UTF-8 bytes)
+- u32 NameLen    (1..=256)
+- u8  Kind       (1 = JSON, 2 = raw bytes)
+- u8[3] Reserved (must be zero)
+- u64 PayloadLen
+- u8[NameLen]    Name (UTF-8)
+- u8[PayloadLen] Payload
+- u8[pad]        Zero padding to next 8-byte boundary (verified zero on read)
+```
+
+Standard entry names:
+
+- `integrity.v1` (Kind = JSON): BLAKE3 integrity manifest containing `header_binding` (binding major, minor, header size, flags, and sorted non-AuxData section directory), per-section digests for all non-`TensorData` sections, a 16 MiB chunked BLAKE3 digest list + root for `TensorData`, and a canonical `root_digest`.
+- `provenance.v1` (Kind = JSON): optional build/upstream provenance (`source_repo`, pinned `source_revision`, `tool`, `operation`, `quant_method`, `chat_template_sha256`).
+- `signature.v1` (Kind = JSON): optional embedded Ed25519 signature bundle over `root_digest` (detached `.mcf.sig.json` bundles are preferred on registries so signing does not alter the file's LFS/Xet SHA-256).
+
+Verification policy (fast metadata check, full weight check, or required signature) is ALWAYS chosen by the runtime/caller and never inferred from the presence or absence of `0x0108`.
 
 ### 0x0107 Audio Tokenizer payload (version 1)
 

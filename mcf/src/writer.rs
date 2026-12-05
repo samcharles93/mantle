@@ -184,6 +184,21 @@ impl<W: WriteTarget> Writer<W> {
         Ok(())
     }
 
+    /// Sections recorded so far (in write order).
+    pub fn sections(&self) -> &[Section] {
+        &self.sections
+    }
+
+    /// Header flags accumulated so far.
+    pub fn flags(&self) -> u64 {
+        self.flags
+    }
+
+    /// Header minor version that [`Self::finalise`] will write.
+    pub fn minor(&self) -> u16 {
+        self.minor
+    }
+
     /// Unwraps the target. Only meaningful for in-memory targets.
     pub fn into_inner(self) -> W {
         self.target

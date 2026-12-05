@@ -123,14 +123,25 @@ impl AttnCache {
         }
         let grow = new_cap - self.cap;
         let stride = self.kv_stride;
+        let elems = grow
+            .checked_mul(stride)
+            .expect("kv cache element count overflow");
         match &mut self.storage {
             KvStorage::F32 { k, v } => {
-                k.resize(k.len() + grow * stride, 0.0);
-                v.resize(v.len() + grow * stride, 0.0);
+                let next = k
+                    .len()
+                    .checked_add(elems)
+                    .expect("kv cache length overflow");
+                k.resize(next, 0.0);
+                v.resize(next, 0.0);
             }
             KvStorage::F16 { k, v } => {
-                k.resize(k.len() + grow * stride, 0);
-                v.resize(v.len() + grow * stride, 0);
+                let next = k
+                    .len()
+                    .checked_add(elems)
+                    .expect("kv cache length overflow");
+                k.resize(next, 0);
+                v.resize(next, 0);
             }
             KvStorage::Q8 {
                 k,
@@ -139,10 +150,21 @@ impl AttnCache {
                 v_scales,
             } => {
                 let blocks = q8_row_scales(stride);
-                k.resize(k.len() + grow * stride, 0);
-                v.resize(v.len() + grow * stride, 0);
-                k_scales.resize(k_scales.len() + grow * blocks, 0.0);
-                v_scales.resize(v_scales.len() + grow * blocks, 0.0);
+                let scale_elems = grow
+                    .checked_mul(blocks)
+                    .expect("kv scale element count overflow");
+                let next = k
+                    .len()
+                    .checked_add(elems)
+                    .expect("kv cache length overflow");
+                let next_scales = k_scales
+                    .len()
+                    .checked_add(scale_elems)
+                    .expect("kv scale length overflow");
+                k.resize(next, 0);
+                v.resize(next, 0);
+                k_scales.resize(next_scales, 0.0);
+                v_scales.resize(next_scales, 0.0);
             }
         }
         self.cap = new_cap;

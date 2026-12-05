@@ -28,6 +28,10 @@ pub enum McfError {
     /// Safetensors import and pack failure; the message matches the Go
     /// packer's `safetensors: ...` and `mcf: ...` diagnostics.
     Import(String),
+    /// Cryptographic integrity mismatch (tampering or corruption).
+    Integrity(String),
+    /// Cryptographic signature verification or key format failure.
+    Signature(String),
     /// Underlying I/O failure.
     Io(io::Error),
 }
@@ -46,6 +50,8 @@ impl fmt::Display for McfError {
             Self::InvalidInput(what) => write!(f, "invalid MCF input: {what}"),
             Self::InvalidUtf8(err) => write!(f, "invalid UTF-8: {err}"),
             Self::AudioTokenizer(msg) | Self::Import(msg) => f.write_str(msg),
+            Self::Integrity(msg) => write!(f, "integrity check failed: {msg}"),
+            Self::Signature(msg) => write!(f, "signature verification failed: {msg}"),
             Self::Io(err) => write!(f, "{err}"),
         }
     }

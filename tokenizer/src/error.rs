@@ -29,6 +29,8 @@ pub enum Error {
     TokenIdOutOfRange(u32),
     /// `decode` produced bytes that are not valid UTF-8 (use `decode_bytes`).
     InvalidUtf8(std::string::FromUtf8Error),
+    /// A tokenizer structure or expansion exceeded safety limits.
+    LimitExceeded(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -53,6 +55,7 @@ impl fmt::Display for Error {
             }
             Self::TokenIdOutOfRange(id) => write!(f, "token id out of range: {id}"),
             Self::InvalidUtf8(err) => write!(f, "decoded bytes are not UTF-8: {err}"),
+            Self::LimitExceeded(what) => write!(f, "tokenizer limit exceeded: {what}"),
         }
     }
 }

@@ -80,8 +80,9 @@ pub fn family_of(name: &str) -> &str {
 }
 
 fn read_section(file: &File, ty: SectionType) -> Vec<u8> {
-    file.section(ty)
-        .and_then(|s| file.read_section(s).ok())
+    file.read_metadata_section(ty)
+        .ok()
+        .flatten()
         .unwrap_or_default()
 }
 
@@ -117,13 +118,13 @@ pub fn describe(path: &Path) -> ModelInfo {
         ..ModelInfo::default()
     };
     info.quant = quant_suffix(&info.name).unwrap_or("full").to_string();
-    let Ok(file) = File::map(path) else {
+    let Ok(file) = File::open(path) else {
         return info;
     };
     let hf_bytes = read_section(&file, SectionType::HF_CONFIG_JSON);
     let hf = parse_hf_config(&hf_bytes);
     let raw: serde_json::Value = serde_json::from_slice(&hf_bytes).unwrap_or_default();
-    info.arch = hf.model_type.clone();
+    info.arch = crate::text::sanitize_terminal(&hf.model_type, false).into_owned();
     info.vision = raw.get("vision_config").is_some_and(|v| !v.is_null());
     info.audio = raw.get("audio_config").is_some_and(|v| !v.is_null())
         || file.section(SectionType::AUDIO_TOKENIZER).is_some();
@@ -132,8 +133,12 @@ pub fn describe(path: &Path) -> ModelInfo {
         0 if hf.head_count > 0 => hf.hidden_size / hf.head_count,
         dim => dim,
     };
-    info.kv_bytes_per_token =
-        u64::try_from(2 * hf.num_layers * hf.kv_heads * head_dim * 4).unwrap_or(0);
+    info.kv_bytes_per_token = u64::try_from(hf.num_layers)
+        .ok()
+        .and_then(|l| l.checked_mul(u64::try_from(hf.kv_heads).ok()?))
+        .and_then(|v| v.checked_mul(u64::try_from(head_dim).ok()?))
+        .and_then(|v| v.checked_mul(8))
+        .unwrap_or(0);
     if quant_suffix(&info.name).is_none()
         && let Some(method) = quant_method(&file)
     {

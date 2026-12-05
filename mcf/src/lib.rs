@@ -35,6 +35,7 @@
 //!   out-of-range section.
 
 mod audio_tokenizer;
+mod aux_data;
 mod compressed_tensors;
 mod dtype;
 mod error;
@@ -43,6 +44,7 @@ mod fp;
 mod fp8;
 mod gq;
 mod header;
+mod integrity;
 mod le;
 mod modelinfo;
 mod native_experts;
@@ -53,6 +55,7 @@ mod quantinfo;
 mod reader;
 mod safetensors;
 mod section;
+mod sign;
 mod tensor_index;
 mod uq;
 mod validate;
@@ -62,6 +65,10 @@ pub use audio_tokenizer::{
     AUDIO_TOKENIZER_HEADER_SIZE, AUDIO_TOKENIZER_MAGIC, AUDIO_TOKENIZER_VERSION,
     AudioTokenizerPayload, DecodedAudioTokenizer, decode_audio_tokenizer_section,
     encode_audio_tokenizer_section,
+};
+pub use aux_data::{
+    AUX_DATA_HEADER_SIZE, AUX_DATA_VERSION, AUX_ENTRY_HEADER_SIZE, AuxData, AuxEntry,
+    AuxEntryRecord, AuxKind, MAX_AUX_ENTRIES, MAX_AUX_NAME_LEN, encode_aux_data,
 };
 pub use compressed_tensors::{
     CT_GIDX_SUFFIX, CT_PACKED_SUFFIX, CT_SCALE_SUFFIX, CT_SHAPE_SUFFIX, CT_ZERO_SUFFIX,
@@ -82,6 +89,13 @@ pub use gq::{
 pub use header::{
     CURRENT_MAJOR, CURRENT_MINOR, FLAG_TENSOR_DATA_ALIGNED64, HEADER_SIZE, Header, MAGIC,
 };
+pub use integrity::{
+    ChunkedDigest, INTEGRITY_ENTRY_NAME, INTEGRITY_MANIFEST_VERSION, IntegrityManifest,
+    IntegrityStatus, PROVENANCE_ENTRY_NAME, Provenance, SIGNATURE_ENTRY_NAME, SectionDigest,
+    TENSOR_CHUNK_SIZE, VerifyMode, VerifyReport, build_integrity_from_file,
+    build_integrity_from_slice, encode_integrity_aux_section, extract_chat_template_sha256,
+    file_sha256, read_integrity_metadata, sha256_hex, verify_container,
+};
 pub use modelinfo::{
     Arch, ExtrasValue, KV_FLOAT32, KV_STRING, KV_UINT32, MODEL_INFO_VERSION_V1, ModelInfo,
     RopeType, encode_model_info,
@@ -101,16 +115,22 @@ pub use quantinfo::{
     QUANT_INFO_HEADER_SIZE, QUANT_INFO_VERSION, QUANT_RECORD_SIZE, QuantDomain, QuantInfo,
     QuantRecord, encode_quant_info_section, validate_quant_record,
 };
-pub use reader::{File, SECTION_ALIGN};
+pub use reader::{File, MAX_SECTION_COUNT, SECTION_ALIGN, section_size_limit};
 pub use safetensors::{
     SAFETENSORS_INDEX_FILE, SafetensorsFile, SafetensorsModel, SafetensorsTensorInfo,
     SafetensorsTensorRef,
 };
 pub use section::{SECTION_SIZE, Section, SectionType};
+pub use sign::{
+    GeneratedKeypair, KeyFile, SIGNATURE_BUNDLE_VERSION, SignatureBundle, SignatureSubject,
+    generate_keypair, parse_public_key, parse_secret_key, read_embedded_signature,
+    sign_container_file, sign_subject, verify_signature_bundle, write_public_key_file,
+    write_secret_key_file,
+};
 pub use tensor_index::{
-    TENSOR_INDEX_ENTRY_SIZE, TENSOR_INDEX_FLAG_NAMES_UTF8, TENSOR_INDEX_FLAG_SORTED_BY_NAME,
-    TENSOR_INDEX_HEADER_SIZE, TENSOR_INDEX_VERSION, TensorIndex, TensorIndexEntry,
-    TensorIndexHeader, TensorIndexRecord, encode_tensor_index_section,
+    MAX_TENSOR_RANK, TENSOR_INDEX_ENTRY_SIZE, TENSOR_INDEX_FLAG_NAMES_UTF8,
+    TENSOR_INDEX_FLAG_SORTED_BY_NAME, TENSOR_INDEX_HEADER_SIZE, TENSOR_INDEX_VERSION, TensorIndex,
+    TensorIndexEntry, TensorIndexHeader, TensorIndexRecord, encode_tensor_index_section,
 };
 pub use uq::{
     UQPayloadLayout, decode_uq_row, encode_uq_payload, encode_uq_tensor, is_uq_dtype, uq_bits,

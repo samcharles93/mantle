@@ -81,17 +81,52 @@ pub fn validate_tensor_store(file: &File, index: &TensorIndex<'_>) -> Result<Sec
         .section(SectionType::TENSOR_DATA)
         .ok_or(McfError::Corrupt("missing tensor data section"))?;
 
+    let mut spans: Vec<(u64, u64)> = Vec::with_capacity(index.count());
+    for position in 0..index.count() {
+        let entry = index.entry(position)?;
+        validate_tensor_range(entry.data_off, entry.data_size, &data_section)?;
+        if entry.dtype.requires_aligned64() || entry.dtype.element_size().is_some() {
+            let shape = index.shape(position)?;
+            let wanted = expected_tensor_size(&shape, entry.dtype)
+                .map_err(|_| McfError::Corrupt("invalid tensor shape or size"))?;
+            if entry.data_size != wanted {
+                return Err(McfError::Corrupt("tensor payload size mismatch"));
+            }
+        }
+        if entry.data_size > 0 {
+            let end = entry
+                .data_off
+                .checked_add(entry.data_size)
+                .ok_or(McfError::Corrupt("tensor data offset overflow"))?;
+            spans.push((entry.data_off, end));
+        }
+    }
+    // Identical ranges are permitted (deduplicated tensors); partial overlaps are not.
+    spans.sort_unstable();
+    for pair in spans.windows(2) {
+        let (a0, a1) = pair[0];
+        let (b0, b1) = pair[1];
+        if (a0, a1) == (b0, b1) {
+            continue;
+        }
+        if a1 > b0 {
+            return Err(McfError::Corrupt("tensor payloads partially overlap"));
+        }
+    }
+
     match file.section(SectionType::QUANT_INFO) {
         Some(quant_section) => {
+            let max_quant =
+                crate::reader::section_size_limit(SectionType::QUANT_INFO).unwrap_or(64 << 20);
             if file.data().is_some() {
-                let bytes = file.section_data(quant_section)?;
+                let bytes = file.section_data_bounded(quant_section, max_quant)?;
                 if bytes.is_empty() {
                     return Err(McfError::Corrupt("empty quantinfo section"));
                 }
                 let quant = QuantInfo::parse(bytes)?;
                 validate_quant_index(file.header().flags, index, Some(&quant))?;
             } else {
-                let bytes = file.read_section(quant_section)?;
+                let bytes = file.read_section_bounded(quant_section, max_quant)?;
                 if bytes.is_empty() {
                     return Err(McfError::Corrupt("empty quantinfo section"));
                 }
@@ -285,14 +320,29 @@ mod tests {
 
     #[test]
     fn validate_tensor_store_rejects_empty_quantinfo() {
+        let mut writer = Writer::new(std::io::Cursor::new(Vec::new())).expect("writer");
+        let mut td = writer
+            .begin_section(SectionType::TENSOR_DATA, 1)
+            .expect("begin data");
+        let off = td.current_abs_offset().expect("off");
+        td.write_all(&[0u8; 8]).expect("write data");
+        td.end().expect("end data");
         let records = vec![TensorIndexRecord {
             name: "w".to_string(),
             dtype: DType::F32,
             shape: vec![2],
-            data_off: 0,
+            data_off: off,
             data_size: 8,
         }];
-        let file = build_container(0, true, records, Some(Vec::new()), &[0u8; 8]);
+        let idx_bytes = encode_tensor_index_section(&records).expect("encode index");
+        writer
+            .write_section(SectionType::TENSOR_INDEX, TENSOR_INDEX_VERSION, &idx_bytes)
+            .expect("write index");
+        writer
+            .write_section(SectionType::QUANT_INFO, QUANT_INFO_VERSION, &[])
+            .expect("write quant");
+        writer.finalise().expect("finalise");
+        let file = File::from_bytes(writer.into_inner().into_inner()).expect("parse container");
         let index_bytes = file
             .section_data(file.section(SectionType::TENSOR_INDEX).unwrap())
             .unwrap();

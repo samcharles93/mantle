@@ -25,7 +25,7 @@ use mantle_tokenizer::from_mcf::TokenizerPaths;
 use crate::style::{Output, RunSummary};
 use crate::{
     BackendRequest, Engine, Prepared, RenderedPrompt, RunArgs, TokenizerDecoder, config, cpu_only,
-    kv_dtype, prepare_model, sampler_config,
+    kv_dtype, prepare_model_verified, sampler_config, verify,
 };
 
 /// What a model driver needs beyond [`GenModel`] to run a turn.
@@ -252,6 +252,7 @@ pub(crate) fn load(
         tokenizer_json: cli.tokenizer_json.clone(),
         tokenizer_config: cli.tokenizer_config.clone(),
     };
+    let verify_policy = verify::VerifyPolicy::parse(&cli.verify)?;
     let Prepared {
         engine,
         tokenizer,
@@ -259,7 +260,7 @@ pub(crate) fn load(
         tok_cfg,
         hf_cfg,
         arch,
-    } = prepare_model(
+    } = prepare_model_verified(
         BackendRequest {
             model: path,
             tokenizer_paths: &tokenizer_paths,
@@ -268,6 +269,8 @@ pub(crate) fn load(
             cpu_only: cpu_only(cli),
         },
         &load_opts,
+        verify_policy,
+        cli.verify_key.as_deref(),
     )?;
     let tokenizer = Arc::new(tokenizer);
     let sampler = Sampler::new(sampler_config(cli, cfg, &gen_defaults, seed));

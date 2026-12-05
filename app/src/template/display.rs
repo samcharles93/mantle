@@ -16,6 +16,9 @@ pub struct DisplayTags {
 ///
 /// A framing token is any short quoted `<...>` literal.
 pub fn display_tags(template: &str) -> DisplayTags {
+    if template.len() > crate::template::jinja::MAX_TEMPLATE_BYTES {
+        return DisplayTags::default();
+    }
     let literals = quoted_angle_tokens(template);
     if literals.is_empty() {
         return DisplayTags::default();

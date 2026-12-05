@@ -206,26 +206,54 @@ pub fn find_spans(regex: &Regex, text: &[u8]) -> Vec<(usize, usize)> {
     spans
 }
 
+/// `Regexp.ReplaceAllString` with a literal replacement and output byte cap.
+pub fn replace_spans_bounded(
+    regex: &Regex,
+    text: &[u8],
+    replacement: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, Error> {
+    let spans = find_spans(regex, text);
+    let mut out = Vec::with_capacity(text.len().min(max_bytes));
+    let mut last = 0;
+    for (start, end) in spans {
+        if start < last {
+            continue;
+        }
+        let seg_len = start - last;
+        if out
+            .len()
+            .saturating_add(seg_len)
+            .saturating_add(replacement.len())
+            > max_bytes
+        {
+            return Err(Error::LimitExceeded(
+                "regex replacement output exceeded safety cap",
+            ));
+        }
+        out.extend_from_slice(&text[last..start]);
+        out.extend_from_slice(replacement);
+        last = end;
+    }
+    let tail = &text[last.min(text.len())..];
+    if out.len().saturating_add(tail.len()) > max_bytes {
+        return Err(Error::LimitExceeded(
+            "regex replacement output exceeded safety cap",
+        ));
+    }
+    out.extend_from_slice(tail);
+    Ok(out)
+}
+
 /// `Regexp.ReplaceAllString` with a literal replacement.
 ///
 /// Go expands `$1`/`$name` in the replacement template; the tokenizer's
 /// normalizer content is plain text in every shipped model, and the Rust port
 /// treats it literally. This is the only intentional semantic deviation on the
 /// regex path, and it is unreachable for the models under test.
+#[cfg(test)]
 pub fn replace_spans(regex: &Regex, text: &[u8], replacement: &[u8]) -> Vec<u8> {
-    let spans = find_spans(regex, text);
-    let mut out = Vec::with_capacity(text.len());
-    let mut last = 0;
-    for (start, end) in spans {
-        if start < last {
-            continue;
-        }
-        out.extend_from_slice(&text[last..start]);
-        out.extend_from_slice(replacement);
-        last = end;
-    }
-    out.extend_from_slice(&text[last.min(text.len())..]);
-    out
+    replace_spans_bounded(regex, text, replacement, usize::MAX).unwrap_or_default()
 }
 
 #[cfg(test)]

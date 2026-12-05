@@ -1,6 +1,7 @@
 //! Tensor index section (0x0003), version 1.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 use crate::dtype::DType;
 use crate::error::{McfError, Result};
@@ -13,6 +14,8 @@ pub const TENSOR_INDEX_VERSION: u32 = 1;
 pub const TENSOR_INDEX_HEADER_SIZE: usize = 48;
 /// Fixed entry size.
 pub const TENSOR_INDEX_ENTRY_SIZE: usize = 40;
+/// Maximum tensor rank accepted on read or write.
+pub const MAX_TENSOR_RANK: u32 = 16;
 
 /// Entries are sorted by raw name bytes ascending.
 pub const TENSOR_INDEX_FLAG_SORTED_BY_NAME: u32 = 1 << 0;
@@ -95,25 +98,47 @@ impl<'a> TensorIndex<'a> {
             .checked_mul(8)
             .ok_or(McfError::Corrupt("tensor index dims overflow"))?;
 
-        check_table(header.entries_off, entries_bytes, section_len)?;
-        check_table(header.dims_off, dims_bytes, section_len)?;
-        check_table(header.strings_off, header.strings_size, section_len)?;
-        // strings_off + strings_size is validated above, so the end is safe to
-        // compute for name lookups.
-        let strings_end = header
-            .strings_off
-            .checked_add(header.strings_size)
-            .ok_or(McfError::Corrupt("tensor index string table overflow"))?;
-        if strings_end > section_len {
-            return Err(McfError::Corrupt("tensor index string table out of bounds"));
+        let entries_end = check_table(header.entries_off, entries_bytes, section_len)?;
+        let dims_end = check_table(header.dims_off, dims_bytes, section_len)?;
+        let strings_end = check_table(header.strings_off, header.strings_size, section_len)?;
+
+        // Sub-tables must not overlap one another (empty tables are harmless).
+        let mut table_spans: Vec<(u64, u64)> = Vec::with_capacity(3);
+        if entries_bytes > 0 {
+            table_spans.push((header.entries_off, entries_end));
+        }
+        if dims_bytes > 0 {
+            table_spans.push((header.dims_off, dims_end));
+        }
+        if header.strings_size > 0 {
+            table_spans.push((header.strings_off, strings_end));
+        }
+        table_spans.sort_unstable();
+        for pair in table_spans.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(McfError::Corrupt("tensor index tables overlap"));
+            }
         }
 
         let index = Self {
             raw: section,
             header,
         };
+        let sorted_flag = index.is_sorted_by_name();
+        let mut prev_name: Option<&'a [u8]> = None;
+        let mut seen_names: HashSet<&'a [u8]> = if sorted_flag {
+            HashSet::new()
+        } else {
+            HashSet::with_capacity(header.tensor_count as usize)
+        };
         for i in 0..header.tensor_count {
             let entry = index.read_entry(i)?;
+            if entry.name_len == 0 {
+                return Err(McfError::Corrupt("tensor name is empty"));
+            }
+            if entry.rank > MAX_TENSOR_RANK {
+                return Err(McfError::Corrupt("tensor rank exceeds maximum"));
+            }
             let name_end = u64::from(entry.name_off)
                 .checked_add(u64::from(entry.name_len))
                 .ok_or(McfError::Corrupt("tensor name range overflow"))?;
@@ -127,6 +152,25 @@ impl<'a> TensorIndex<'a> {
                 if dim_end > u64::from(header.dims_count) {
                     return Err(McfError::Corrupt("tensor shape out of bounds"));
                 }
+            }
+            let name = index.name_bytes(i as usize)?;
+            if sorted_flag {
+                if let Some(prev) = prev_name {
+                    match prev.cmp(name) {
+                        Ordering::Less => {}
+                        Ordering::Equal => {
+                            return Err(McfError::Corrupt("duplicate tensor name in index"));
+                        }
+                        Ordering::Greater => {
+                            return Err(McfError::Corrupt(
+                                "tensor index claims sorted flag but entries are out of order",
+                            ));
+                        }
+                    }
+                }
+                prev_name = Some(name);
+            } else if !seen_names.insert(name) {
+                return Err(McfError::Corrupt("duplicate tensor name in index"));
             }
         }
         Ok(index)
@@ -318,6 +362,12 @@ impl<'a> TensorIndex<'a> {
         let dtype_raw = le::u32_at(raw, 8).ok_or(McfError::Corrupt("tensor entry truncated"))?;
         let dtype = u16::try_from(dtype_raw)
             .map_err(|_| McfError::Corrupt("tensor dtype does not fit u16"))?;
+        let reserved = le::u32_at(raw, 20).ok_or(McfError::Corrupt("tensor entry truncated"))?;
+        if reserved != 0 {
+            return Err(McfError::Corrupt(
+                "tensor entry reserved bytes are not zero",
+            ));
+        }
         Ok(TensorIndexEntry {
             name_off: le::u32_at(raw, 0).ok_or(McfError::Corrupt("tensor entry truncated"))?,
             name_len: le::u32_at(raw, 4).ok_or(McfError::Corrupt("tensor entry truncated"))?,
@@ -330,8 +380,8 @@ impl<'a> TensorIndex<'a> {
     }
 }
 
-fn check_table(offset: u64, size: u64, section_len: u64) -> Result<()> {
-    if offset > section_len {
+fn check_table(offset: u64, size: u64, section_len: u64) -> Result<u64> {
+    if offset < TENSOR_INDEX_HEADER_SIZE as u64 || offset > section_len {
         return Err(McfError::Corrupt("tensor index table offset out of bounds"));
     }
     let end = offset
@@ -340,7 +390,7 @@ fn check_table(offset: u64, size: u64, section_len: u64) -> Result<()> {
     if end > section_len {
         return Err(McfError::Corrupt("tensor index table out of bounds"));
     }
-    Ok(())
+    Ok(end)
 }
 
 /// Builds a tensor index payload (v1). Records are sorted by name and the
@@ -359,12 +409,21 @@ pub fn encode_tensor_index_section(records: &[TensorIndexRecord]) -> Result<Vec<
     let mut strings: Vec<u8> = Vec::new();
     let mut entries: Vec<TensorIndexEntry> = Vec::with_capacity(sorted.len());
 
+    for pair in sorted.windows(2) {
+        if pair[0].name == pair[1].name {
+            return Err(McfError::InvalidInput("mcf: duplicate tensor name"));
+        }
+    }
+
     for record in &sorted {
         if record.name.is_empty() {
             return Err(McfError::InvalidInput("mcf: tensor name must be non-empty"));
         }
         let rank = u32::try_from(record.shape.len())
             .map_err(|_| McfError::InvalidInput("mcf: tensor rank too large"))?;
+        if rank > MAX_TENSOR_RANK {
+            return Err(McfError::InvalidInput("mcf: tensor rank exceeds maximum"));
+        }
         let name_off = u32::try_from(strings.len())
             .map_err(|_| McfError::InvalidInput("mcf: tensor index string table too large"))?;
         let name_len = u32::try_from(record.name.len())

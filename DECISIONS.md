@@ -625,3 +625,55 @@ A future int8 expert path is a new ADR with its own bound, and it keeps the f32
 path selectable. Inkling's plan scratch holds one score row per head, so the
 attention split is available at any context; a buffer sized for one row would
 have made the split silently impossible above a short window.
+
+## ADR-024: Container security hardening, `0x0108 AuxData` integrity, and Ed25519 signing
+
+Status: accepted (2026-12-05), owner-approved.
+
+Context: Hosting `.mcf` containers on Hugging Face Hub or external registries
+turns every container into untrusted input. A security audit identified an
+arbitrary local file read when `resolve_chat_template` applied path lookup to
+untrusted container `chat_template` strings, path traversal in sharded
+safetensors `weight_map`, unbounded Jinja execution and tokenizer/config
+allocations, parser differentials (overlapping/duplicate sections and tensors),
+triple-mmap TOCTOU on load, raw terminal escape printing, and the absence of
+cryptographic tamper detection or publisher signatures.
+
+Decision:
+
+1. **Tightened structural validation and sandboxing**: reject duplicate or
+   overlapping sections, overlapping `TensorIndex` tables, duplicate tensor
+   names, spoofed `SORTED_BY_NAME` flags, non-zero reserved bytes, partial
+   tensor payload overlaps (while preserving exact `--dedup` sharing), trailing
+   bytes in `QuantInfo`/`AudioTokenizer`, and path/symlink escapes in
+   `safetensors.rs`/`pack.rs`. Restrict chat-template file resolution strictly
+   to CLI overrides, enable `minijinja`'s `fuel` feature with output and
+   recursion caps, bound tokenizer vocab/replace expansion and engine config
+   counts, switch metadata commands (`ls`, `show`, `inspect`) off `unsafe mmap`
+   to positioned `File::open`, sanitize terminal output, and open each model
+   once per run.
+2. **Hybrid integrity and signing (honouring ADR-013)**: implement reserved
+   section `0x0108 AuxData` (v1) carrying deterministic, unsigned
+   `integrity.v1` (BLAKE3 header binding, per-section digests, and 16 MiB
+   parallel chunked `TensorData` digests) plus optional `provenance.v1`.
+   Detached `.mcf.sig.json` Ed25519 bundles sign both the `integrity.v1` root
+   digest and the whole-file SHA-256 without mutating the `.mcf` file (keeping
+   Hugging Face Git-LFS / Xet OIDs intact). Optional embedded `signature.v1` is
+   also supported for offline single-file distribution.
+3. **Zero-inference-overhead verification**: verification runs strictly before
+   inference, never inside forward/decode/prefill kernels. `mantle run` checks
+   `integrity.v1` header/metadata sections in < 2 ms by default (`--verify
+   auto`), supports full parallel BLAKE3 weight verification (`--verify full`),
+   and requires explicit `--verify-key` for signature enforcement so runtime
+   policy is never inferred from container contents.
+4. **Approved dependencies (extending ADR-005)**: `blake3` (with `rayon`, SIMD
+   parallel hashing at memory/SSD speed), `sha2` (HF LFS/Xet and OCI/OMS
+   SHA-256 interoperability), `ed25519-dalek` (native offline signing),
+   `getrandom` (OS CSPRNG for `mantle keygen`), and `minijinja/fuel`.
+
+Consequences: `mantle pack` and `mantle quantize` emit `0x0108 AuxData`
+`integrity.v1` by default (opt-out via `--no-integrity`); older v1.x readers
+ignore the unknown section. Legacy containers without `0x0108` still load under
+default policy and report `ABSENT` under `mantle verify`. `mcf/tests/reader.rs`
+flips `overlapping_sections_are_accepted` to `overlapping_sections_are_rejected`
+(per ADR-009, defects are remediated rather than preserved).

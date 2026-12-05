@@ -16,7 +16,7 @@ cuda = ["dep:mantle-cuda"]
 
 [dependencies]
 human-repr = { version = "1", features = ["iec"] }
-minijinja = "3"
+minijinja = { version = "3", features = ["fuel"] }
 clap = { version = "4", features = ["derive", "env"] }
 serde_json = "1"
 mcf = { path = "../mcf" }

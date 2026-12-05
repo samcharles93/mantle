@@ -44,11 +44,17 @@ pub struct ListModelsArgs {
 pub fn run_show(mut args: ShowArgs) -> Result<(), Box<dyn std::error::Error>> {
     args.model = crate::either(args.model_pos.take(), args.model.take());
     let path = resolve_model_arg(args.model.as_deref(), args.models_path.as_deref())?;
-    let file = File::map(&path).map_err(|e| Exit(format!("error: open mcf: {e}")))?;
+    let file = File::open(&path).map_err(|e| Exit(format!("error: open mcf: {e}")))?;
     let info = catalog::describe(&path);
 
-    println!("Model: {}", info.name);
-    println!("Path:  {}", path.display());
+    println!(
+        "Model: {}",
+        crate::text::sanitize_terminal(&info.name, false)
+    );
+    println!(
+        "Path:  {}",
+        crate::text::sanitize_terminal(&path.display().to_string(), false)
+    );
     println!("Size:  {}", format_model_size(info.size));
     let caps = catalog::capabilities(&info);
     if !caps.is_empty() {
@@ -56,16 +62,22 @@ pub fn run_show(mut args: ShowArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let cfg_bytes = file
-        .section(SectionType::HF_CONFIG_JSON)
-        .map(|s| file.read_section(s))
-        .transpose()?
+        .read_metadata_section(SectionType::HF_CONFIG_JSON)?
         .unwrap_or_default();
     if !cfg_bytes.is_empty() {
         let cfg = parse_hf_config(&cfg_bytes);
         println!("\nArchitecture");
-        println!("  Type:         {}", cfg.model_type);
+        println!(
+            "  Type:         {}",
+            crate::text::sanitize_terminal(&cfg.model_type, false)
+        );
         if !cfg.architectures.is_empty() {
-            println!("  Classes:      {}", cfg.architectures.join(", "));
+            let classes: Vec<_> = cfg
+                .architectures
+                .iter()
+                .map(|a| crate::text::sanitize_terminal(a, false))
+                .collect();
+            println!("  Classes:      {}", classes.join(", "));
         }
         println!("\nParameters");
         println!("  Layers:       {}", cfg.num_layers);
@@ -225,7 +237,7 @@ mod tests {
             mantle_testkit::skip!("skip: {} not present", path.display());
             return;
         }
-        let file = File::map(&path).expect("map");
+        let file = File::open(&path).expect("open");
         assert_eq!(catalog::quant_method(&file).as_deref(), Some("k4"));
         assert_eq!(catalog::describe(&path).arch, "qwen3");
     }

@@ -301,12 +301,18 @@ impl Mat {
             entry.dtype,
             "shaped matrix needs a fixed element size",
         ))?;
-        let count: usize = entry.shape.iter().product();
-        if count != rows * cols {
+        let count = entry
+            .shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| ModelError::Shape(format!("{name}: shape product overflow")))?;
+        let target_count = rows
+            .checked_mul(cols)
+            .ok_or_else(|| ModelError::Shape(format!("{name}: target shape overflow")))?;
+        if count != target_count {
             return Err(ModelError::Shape(format!(
-                "{name}: {:?} holds {count} values, shape [{rows},{cols}] needs {}",
+                "{name}: {:?} holds {count} values, shape [{rows},{cols}] needs {target_count}",
                 entry.shape,
-                rows * cols
             )));
         }
         let want = count
@@ -470,18 +476,25 @@ impl ModelFile {
     /// Map a container and build its tensor table.
     pub fn map(path: impl AsRef<Path>) -> Result<Self, ModelError> {
         let file = File::map(path)?;
+        Self::from_mcf(&file)
+    }
+
+    /// Build a tensor table from an already-mapped [`mcf::File`] without
+    /// reopening the path on disk.
+    pub fn from_mcf(file: &File) -> Result<Self, ModelError> {
         let mapping = file
             .mapped()
             .ok_or(ModelError::Missing("mapped container bytes"))?;
         let section = file
             .section(SectionType::TENSOR_INDEX)
             .ok_or(ModelError::Missing("tensor index section"))?;
-        let index_bytes = file.section_data(section)?;
+        let max_index = mcf::section_size_limit(SectionType::TENSOR_INDEX).unwrap_or(256 << 20);
+        let index_bytes = file.section_data_bounded(section, max_index)?;
         if index_bytes.is_empty() {
             return Err(mcf::McfError::Corrupt("empty tensor index section").into());
         }
         let index = TensorIndex::parse(index_bytes)?;
-        let data_section = mcf::validate_tensor_store(&file, &index)?;
+        let data_section = mcf::validate_tensor_store(file, &index)?;
         let mut tensors = Vec::with_capacity(index.count());
         for i in 0..index.count() {
             let entry = index.entry(i)?;
@@ -544,9 +557,14 @@ impl ModelFile {
     }
 
     /// Borrowed payload of the first section of `ty`, or `None` when the
-    /// container does not carry it.
+    /// container does not carry it or it exceeds its metadata safety cap.
     pub fn section_bytes(&self, ty: SectionType) -> Option<&[u8]> {
         let section = self.sections.iter().find(|section| section.ty == ty)?;
+        if let Some(limit) = mcf::section_size_limit(ty)
+            && section.size > limit
+        {
+            return None;
+        }
         let start = usize::try_from(section.offset).ok()?;
         let len = usize::try_from(section.size).ok()?;
         self.mapping.get(start..start.checked_add(len)?)
@@ -886,8 +904,7 @@ mod tests {
                 data_size: 16,
             }]
         });
-        let model = ModelFile::map(&path).expect("map");
-        let err = model.bytes("hdr").expect_err("offset in header");
+        let err = ModelFile::map(&path).err().expect("offset in header");
         assert!(err.to_string().contains("out of bounds"), "{err}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -903,10 +920,8 @@ mod tests {
                 data_size: 20,
             }]
         });
-        let model = ModelFile::map(&path).expect("map");
-        assert!(Mat::from_model(&model, "w").is_err());
-        assert!(model.mat("w").is_err());
-        assert!(model.read_f32("w").is_err());
+        let err = ModelFile::map(&path).err().expect("mismatched dense size");
+        assert!(err.to_string().contains("size mismatch"), "{err}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

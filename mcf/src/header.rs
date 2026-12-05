@@ -96,6 +96,11 @@ impl Header {
         if (self.header_size as usize) < HEADER_SIZE {
             return Err(McfError::Corrupt("header size smaller than fixed header"));
         }
+        if (self.header_size as usize) != HEADER_SIZE {
+            return Err(McfError::Corrupt(
+                "unexpected header size for MCF v1 container",
+            ));
+        }
         if u64::from(self.header_size) > file_len {
             return Err(McfError::Corrupt("header extends past end of file"));
         }
