@@ -198,8 +198,7 @@ impl RoutedActivation {
     }
 }
 
-/// The device router's fast sigmoid: the reference runtime's kernel, and what the
-/// Go Cuda parity fixtures were generated with.
+/// The device router's fast sigmoid, matching the reference kernel.
 pub const MOE_ROUTER_FAST_SIGMOID: i32 = 0;
 
 /// The device router's exact sigmoid, matching [`RouterScore::ExactSigmoid`].

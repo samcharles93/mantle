@@ -1,12 +1,10 @@
-//! Pre-tokenizers (`buildHFPreTokenizer` in Go).
+//! Pre-tokenizers.
 //!
-//! Only `Split` and `Sequence` are implemented, matching the reference.
-//! `ByteLevel`, `Punctuation`, `Metaspace` and friends are ignored by the Go
-//! builder and are ignored here too; the byte-level transform instead happens
-//! in `Encode` via `byteEncode` when `byte_fallback` is false.
+//! Only `Split` and `Sequence` are implemented. `ByteLevel`, `Punctuation`,
+//! `Metaspace` and friends are ignored; the byte-level transform instead
+//! happens in `Encode` via `byteEncode` when `byte_fallback` is false.
 //!
-//! Pieces are returned owned. Go's `splitPretok` allocates fresh strings for
-//! three of its four behaviours, and every downstream step either rewrites the
+//! Pieces are returned owned, and every downstream step either rewrites the
 //! bytes (`byteEncode`) or feeds them to BPE, so borrowing would only add
 //! lifetime plumbing.
 
@@ -215,7 +213,7 @@ fn split_regex(regex: &Regex, text: &[u8], behavior: SplitBehavior, invert: bool
 const MAX_PRETOK_DEPTH: usize = 32;
 const MAX_PRETOK_NODES: usize = 128;
 
-/// Builds a pre-tokenizer, returning `None` for unsupported types as Go does.
+/// Builds a pre-tokenizer, returning `None` for unsupported types.
 pub fn build(spec: &PreTokenizerSpec) -> Result<Option<PreTokenizer>, Error> {
     let mut nodes = 0usize;
     build_bounded(spec, 0, &mut nodes)
@@ -308,11 +306,11 @@ fn split_behavior_of(spec: &PreTokenizerSpec) -> SplitBehavior {
     }
 }
 
-/// `strings.ToLower(strings.TrimSpace(behavior))`, restricted to ASCII.
+/// Trims whitespace and ASCII-lowercases `raw` before matching against
+/// `SplitBehavior` literals.
 ///
-/// The comparison in Go is against ASCII literals, so ASCII lowercasing is
-/// equivalent. (`strings.ToLower` differs from Rust's Unicode `to_lowercase`
-/// on final sigma and dotted I; no behaviour string contains those.)
+/// The comparison is against ASCII literals, so ASCII lowercasing is
+/// equivalent.
 pub fn parse_behavior(raw: &str) -> SplitBehavior {
     match raw.trim().to_ascii_lowercase().as_str() {
         "mergedwithprevious" => SplitBehavior::MergedWithPrevious,
@@ -360,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn split_behaviors_match_go() {
+    fn split_behaviors_match_spec() {
         assert_eq!(
             split(" ", "MergedWithPrevious", false, "a b c"),
             vec!["a ", "b ", "c"]

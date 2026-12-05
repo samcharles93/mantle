@@ -1,14 +1,8 @@
 //! Per-token forward pass for the dense, LFM2/LFM3 hybrid and routed decoders.
 //!
-//! Port of `forwardTokenState` (`internal/backend/simd/runtime.go:68`), the
-//! decoder loop it calls (`runtime_decode.go:99`), the dense bodies of
-//! `Attention` (`attn.go:98`) and `FFN` (`ffn.go:18`), the recurrent
-//! `ShortConv` block (`shortconv.go:9`) and the routed `MoE` block
-//! (`moe.go:30`). Multi-modal branches are outside this unit.
-//!
 //! # Order of operations
 //!
-//! Per layer, in the order Go uses and with the same rounding:
+//! Per layer, with deterministic evaluation order and rounding:
 //!
 //! 1. RMSNorm of the residual stream. A recurrent (`conv`) layer then runs the
 //!    short-conv block instead of steps 2-7; every layer continues at step 8.
@@ -17,17 +11,15 @@
 //! 3. Per-head RMSNorm of Q and K (qwen3-style) and the optional V norm.
 //! 4. RoPE for Q and K with the layer's inverse frequencies and scale.
 //! 5. KV store through `engine::kv` at `pos % cache_len`.
-//! 6. Decode attention over `[start, pos]` with the ported `run_attn_heads`.
+//! 6. Decode attention over `[start, pos]` with `run_attn_heads`.
 //! 7. Optional attention output gate, then the Wo projection.
 //! 8. Residual add, optional post-attention norm.
 //! 9. FFN norm, gate/up, SiLU (or GELU) times up, down, optional post-FFN
 //!    norm, residual add.
 //! 10. Output norm and LM head, then any head multiplier and logit softcap.
 //!
-//! Sums are never reassociated and `mul_add` is used only where Go emits an
-//! FMA. On the BF16 dense and LFM2/LFM3 models the result is bit-identical to
-//! the Go binary; `tests/forward_parity.rs` and `tests/lfm_parity.rs` prove it
-//! per layer.
+//! Sums are never reassociated and `mul_add` is used only where FMA is
+//! explicitly intended.
 //!
 //! # Weight variants
 //!
@@ -35,13 +27,11 @@
 //! Other uncached quantized projections return [`ForwardError::Unsupported`].
 //! Embedding lookup reads the original payload, not a matvec cache.
 //!
-//! # Deliberate surface differences
+//! # RoPE and batched prefill
 //!
-//! Go's `UpdateRoPE` only rebuilds the precomputed cos/sin tables. This path
-//! never reads those tables: `ApplyRoPE` computes each angle per call, and the
-//! port does the same, so there is no table to update. Batched prefill
-//! (`ForwardTokens`) is a separate unit; the generation loop here requests one
-//! token at a time through `forward_token`.
+//! The per-token path computes each RoPE angle per call without reading
+//! precomputed cos/sin tables. Batched prefill lives in `prefill`; the
+//! per-token path here runs one token at a time through `forward_token`.
 
 use std::sync::OnceLock;
 
@@ -72,32 +62,30 @@ use crate::runtime::{
     StackedMat, TraceSink, Weight,
 };
 
-/// Logit and residual multipliers that live on the Go graph config, not on the
-/// dense loader's `ModelConfig`.
+/// Logit and residual multipliers passed from the runtime config rather than
+/// derived from the container.
 ///
 /// The dense llama/qwen3 fixtures set none of them, so [`Default`] is neutral:
 /// no scaling, no softcaps. A caller loading a family that does set them passes
 /// the values explicitly rather than having them guessed here.
 #[derive(Clone, Copy, Debug)]
 pub struct ForwardConfig {
-    /// `lm_head_multiplier`; 0 and 1 both mean "unscaled", as in Go.
+    /// `lm_head_multiplier`; 0 and 1 both mean "unscaled".
     pub lm_head_multiplier: f32,
     /// `final_logit_softcapping`; 0 disables it.
     pub final_logit_softcap: f32,
     /// `attn_logit_softcapping`; 0 disables it.
     pub attn_logit_softcap: f32,
-    /// `embedding_multiplier`; 0 and 1 both mean "unscaled", as in Go.
+    /// `embedding_multiplier`; 0 and 1 both mean "unscaled".
     pub embedding_multiplier: f32,
-    /// `residual_multiplier`; 0 is normalised to 1, as `ResidualScale` does.
+    /// `residual_multiplier`; 0 is normalised to 1.
     pub residual_scale: f32,
-    /// Whether the batched prefill path may run. Go's
-    /// `MANTLE_CPU_BATCHED_PREFILL=0` forces the same fallback; this field
-    /// also lets tests exercise the per-token path without touching the
-    /// process environment.
+    /// Whether the batched prefill path may run. `MANTLE_CPU_BATCHED_PREFILL=0`
+    /// forces the same fallback; this field also lets tests exercise the
+    /// per-token path without touching the process environment.
     pub prefill_enabled: bool,
     /// Chunk size for batched prefill. 0 reads `MANTLE_CPU_MAX_BATCH` and then
-    /// falls back to 64, exactly as Go's `cpuMaxBatch` does; any positive
-    /// value is clamped to `[1, 4096]`.
+    /// falls back to 64; any positive value is clamped to `[1, 4096]`.
     pub prefill_max_batch: usize,
 }
 
@@ -353,7 +341,7 @@ pub struct Model {
     /// Output-head runs, which is how a caller counts vocabulary projections
     /// rather than timing them.
     pub(crate) lm_head_runs: u64,
-    /// Opt-in hidden-tap capture for the current forward (Go's `HiddenTaps`).
+    /// Opt-in hidden-tap capture for the current forward.
     pub(crate) hidden_taps: HiddenTaps,
 }
 
@@ -393,9 +381,8 @@ impl Model {
         })
     }
 
-    /// Enable capture of decoder-layer residual outputs (Go's
-    /// `SetHiddenTapLayers`). An empty list disables capture and releases the
-    /// buffer.
+    /// Enable capture of decoder-layer residual outputs. An empty list disables
+    /// capture and releases the buffer.
     pub fn set_hidden_tap_layers(
         &mut self,
         layers: &[i32],
@@ -417,8 +404,8 @@ impl Model {
         self.hidden_taps = HiddenTaps::default();
     }
 
-    /// Move the position counter without touching the caches. Go assigns
-    /// `Instance.Pos` directly when a verification block is rolled back.
+    /// Move the position counter without touching the caches (used when a
+    /// verification block is rolled back).
     pub fn set_position(&mut self, pos: usize) {
         self.pos = pos;
     }
@@ -449,12 +436,11 @@ impl Model {
         self.dims.vocab
     }
 
-    /// Clear the position. The KV caches are not zeroed, exactly as Go's
-    /// `Reset`: attention only reads `[start, pos]` and every one of those
-    /// positions is written by the store before it is read. The short-conv,
-    /// DeltaNet and Mamba states *are* zeroed, also as Go's `Reset` does,
-    /// because a recurrent block reads them before any store on the first token
-    /// of a new sequence.
+    /// Clear the position. The KV caches are not zeroed: attention only reads
+    /// `[start, pos]` and every one of those positions is written by the store
+    /// before it is read. The short-conv, DeltaNet and Mamba states *are*
+    /// zeroed, because a recurrent block reads them before any store on the
+    /// first token of a new sequence.
     pub fn reset(&mut self) {
         self.pos = 0;
         for layer in &mut self.instance.layers {
@@ -512,16 +498,15 @@ impl Model {
     /// position.
     ///
     /// Eligible dense and LFM2/LFM3-hybrid models run the prompt as chunks of
-    /// at most [`Self::max_batch`] positions through the batched GEMM path, in
-    /// the Go reference's image. Everything the gate refuses, and any single
-    /// token, falls through to the exact per-token path.
+    /// at most [`Self::max_batch`] positions through the batched GEMM path.
+    /// Everything the gate refuses, and any single token, falls through to the
+    /// exact per-token path.
     ///
     /// The KV cache, the short-conv state and the position end where a
-    /// token-by-token pass would leave them. The numeric result matches Go's
-    /// batched path bit for bit; on BF16 weights longer than the 16-row
-    /// small-batch threshold that path is not itself bit-identical to Go's
-    /// token-by-token path (the two projection kernels differ in the last
-    /// bits), and this port keeps Go's batched result.
+    /// token-by-token pass would leave them. On BF16 weights longer than the
+    /// 16-row small-batch threshold the batched path is not bit-identical to
+    /// the token-by-token path because the two projection kernels differ in
+    /// summation order.
     pub fn prefill(&mut self, tokens: &[i32]) -> Result<Vec<f32>, ForwardError> {
         crate::prefill::prefill(self, tokens, None)
     }
@@ -557,14 +542,13 @@ impl Model {
         crate::prefill::prefill(self, tokens, Some(embeds))
     }
 
-    /// Whether a causal batch of `n` tokens would run the batched path. Go's
-    /// `CanBatchForward`.
+    /// Whether a causal batch of `n` tokens would run the batched path.
     pub fn can_batch(&self, n: usize) -> bool {
         crate::prefill::can_batch(self, n)
     }
 
-    /// Every position's logits, in order (Go's `ForwardTokens`). Batched when
-    /// eligible, otherwise the exact per-token loop.
+    /// Every position's logits, in order. Batched when eligible, otherwise the
+    /// exact per-token loop.
     pub fn forward_tokens(&mut self, tokens: &[i32]) -> Result<Vec<Vec<f32>>, ForwardError> {
         crate::prefill::forward_tokens(self, tokens)
     }
@@ -596,8 +580,7 @@ impl Model {
     /// and after every decoder layer.
     ///
     /// The tap reads the residual the layer already produced, so enabling it
-    /// cannot change a numeric result. This is the same read-only contract as
-    /// Go's `HiddenTaps`.
+    /// cannot change a numeric result.
     pub fn forward_token_with_taps(
         &mut self,
         tok: i32,
@@ -607,8 +590,8 @@ impl Model {
         self.run_token(tok, Some(&mut sink), None)
     }
 
-    /// `forward_token` plus the per-token captures of Go's `tokenTrace`:
-    /// hidden states, attention outputs, FFN outputs and post-FFN residuals.
+    /// `forward_token` plus per-token trace captures: hidden states, attention
+    /// outputs, FFN outputs and post-FFN residuals.
     ///
     /// Same read-only contract as [`Self::forward_token_with_taps`]. A sink
     /// that records nothing leaves the arithmetic and the timing of the token
@@ -743,8 +726,8 @@ impl Model {
         Ok(())
     }
 
-    /// Go's `computeGemma4PerLayerInputs`: project the scaled embedding into
-    /// the per-layer input space, add the per-layer token embedding, and scale.
+    /// Project the scaled embedding into the per-layer input space, add the
+    /// per-layer token embedding, and scale.
     fn prepare_per_layer_inputs(&mut self, tok: usize) -> Result<(), ForwardError> {
         let Model {
             instance, scratch, ..
@@ -894,11 +877,11 @@ impl Model {
         let has_mamba = self.instance.layers[index].mamba.is_some();
         let attn_timer = profile::scope(Phase::Attention);
         if has_mamba {
-            // Go's `computeAttentionBranch` for a Falcon-H1 layer: the Mamba
-            // block reads the unscaled normed state, while the attention block
-            // reads it through `attention_in_multiplier`. The two outputs are
-            // scaled by `attention_out_multiplier`, added, and the sum becomes
-            // the residual branch.
+            // For a Falcon-H1 layer, the Mamba block reads the unscaled normed
+            // state, while the attention block reads it through
+            // `attention_in_multiplier`. The two outputs are scaled by
+            // `attention_out_multiplier`, added, and the sum becomes the
+            // residual branch.
             mamba(&mut self.instance, &mut self.scratch, index)?;
         }
         if scale_in {
@@ -1032,9 +1015,8 @@ impl Model {
         Ok(())
     }
 
-    /// Go's `runGemma4FFNBlock` for the dense (non-MoE) branch: the rounded
-    /// dense FFN, the optional post-FFN norm, the per-layer input residual
-    /// (PLE), and the layer scale. Every step rounds to BF16 where Go does.
+    /// Dense (non-MoE) Gemma 4 FFN block: the rounded dense FFN, the optional
+    /// post-FFN norm, the per-layer input residual (PLE), and the layer scale.
     fn gemma4_ffn_block<T: TraceSink + ?Sized>(
         &mut self,
         index: usize,
@@ -1261,13 +1243,13 @@ pub(crate) fn residual_scale(config: &ForwardConfig) -> f32 {
     }
 }
 
-/// Go's `usesGemma4BF16Rounding`: the block rounds activations to BF16 when it
-/// has a per-layer input, an MoE block, or a non-unit layer scale.
+/// The block rounds activations to BF16 when it has a per-layer input, an MoE
+/// block, or a non-unit layer scale.
 fn uses_gemma4_bf16_rounding(layer: &Layer) -> bool {
     layer.gemma4_ple.is_some() || layer.gemma4_moe.is_some() || layer.layer_scale != 1.0
 }
 
-/// Go's `model.RoundFloat32ToBF16`: round-to-nearest-even on the high 16 bits.
+/// Round `f32` to BF16 using round-to-nearest-even on the high 16 bits.
 pub(crate) fn round_bf16(value: f32) -> f32 {
     let bits = value.to_bits();
     let lsb = (bits >> 16) & 1;
@@ -1281,23 +1263,20 @@ pub(crate) fn round_bf16_in_place(values: &mut [f32]) {
     }
 }
 
-/// Go's `gemma4SiluExact`: `x / (1 + exp(-x))` in f64, as Go's `math.Exp`.
+/// `x / (1 + exp(-x))` in f64.
 fn gemma4_silu_exact(x: f32) -> f32 {
     x / (1.0 + (-(x as f64)).exp()) as f32
 }
 
-/// Go's `gemma4GeluTanhExact`, including the f32 inner term and f64 `tanh`.
+/// GELU tanh approximation with f32 inner term and f64 `tanh`.
 fn gemma4_gelu_tanh_exact(x: f32) -> f32 {
-    // The literal is Go's untyped `sqrt2OverPi`; truncating it here would
-    // obscure that the two sides use the same constant.
     #[allow(clippy::excessive_precision)]
     const SQRT_2_OVER_PI: f32 = 0.797_884_560_802_865_4;
     let inner = SQRT_2_OVER_PI * (x + 0.044_715_f32 * x * x * x);
     0.5 * x * (1.0 + (inner as f64).tanh() as f32)
 }
 
-/// `addResidualScaled`: scale the branch output first when requested, then add.
-/// The branch buffers are scratch, so Go's in-place scaling is not observable.
+/// Scale the branch output first when requested, then add to `dst`.
 pub(crate) fn add_residual(dst: &mut [f32], src: &[f32], hidden: usize, scale: f32) {
     if scale == 1.0 {
         add(&mut dst[..hidden], &src[..hidden]);
@@ -2487,9 +2466,8 @@ pub(crate) fn attention_min_window() -> usize {
 /// environment overrides it.
 const PARALLEL_MIN_WINDOW: usize = 32;
 
-/// Per-head RMSNorm, Go's `applyHeadRMSNorm`. The norm writes through a
-/// temporary so the head slice can be read immutably; the arithmetic is the
-/// same as the in-place Go call.
+/// Per-head RMSNorm. The norm writes through a temporary so the head slice can
+/// be read immutably.
 pub(crate) fn head_norm(
     x: &mut [f32],
     weight: &LoadedVec,
@@ -2635,9 +2613,8 @@ fn rms_norm_no_weight(dst: &mut [f32], eps: f32) {
 // Short-conv block (LFM2/LFM3 recurrent layers)
 // ---------------------------------------------------------------------------
 
-/// Go's `ShortConv` (`shortconv.go:9`): one token of the layer's recurrent
-/// block, with the weights and the recurrent state passed through to
-/// [`short_conv_token`].
+/// One token of a layer's recurrent short-conv block, with the weights and
+/// recurrent state passed through to [`short_conv_token`].
 fn short_conv(
     instance: &mut Instance,
     scratch: &mut Scratch,
@@ -2682,12 +2659,10 @@ fn short_conv(
 // FFN block
 // ---------------------------------------------------------------------------
 
-/// Go's `DeltaNet` (`deltanet.go:16`): the Qwen3.5 gated linear-attention
-/// block for one token step.
+/// Qwen3.5 gated linear-attention (DeltaNet) block for one token step.
 ///
-/// Everything is kept in the order Go uses. The recurrent state and the conv
-/// state live on the layer, so `reset` must zero them for a new sequence; the
-/// loader allocates both with Go's exact lengths.
+/// The recurrent state and the conv state live on the layer, so `reset` must
+/// zero them for a new sequence.
 fn delta_net(
     instance: &mut Instance,
     scratch: &mut Scratch,
@@ -2861,8 +2836,8 @@ fn delta_net(
             delta_out[out_start + v] = sum;
         }
 
-        // `RMSNormGated(..., normBeforeGate=true)`: norm through a copy so the
-        // source and destination can be the same slice as in Go.
+        // `norm_before_gate = true`: norm through a copy so source and
+        // destination can alias cleanly.
         delta_head[..head_value_dim]
             .copy_from_slice(&delta_out[out_start..out_start + head_value_dim]);
         rms_norm(
@@ -2887,8 +2862,7 @@ fn delta_net(
     Ok(())
 }
 
-/// `clampTimeStep` (`mamba.go:177`). Go keeps the bounds as float64 and casts
-/// each comparison, so the port does the same.
+/// Clamp the Mamba time step using f64 bounds cast to f32 per comparison.
 fn clamp_time_step(value: f32, min: f64, max: f64, floor: f64) -> f32 {
     let mut value = value;
     if floor > 0.0 && value < floor as f32 {
@@ -2903,11 +2877,8 @@ fn clamp_time_step(value: f32, min: f64, max: f64, floor: f64) -> f32 {
     value
 }
 
-/// Go's `RMSNormGated` (`ops.go:161`) for the `mamba_rms_norm` variant.
-///
-/// Go calls it with `dst` and `src` the same slice; the port reads `dst`
-/// through `tmp`, which is the same elementwise result because the norm's
-/// reduction runs before the scale is applied.
+/// Gated RMSNorm for the `mamba_rms_norm` variant. Reads `dst` through `tmp`
+/// because the norm's reduction runs before the scale is applied.
 fn rms_norm_gated(
     dst: &mut [f32],
     gate: &[f32],
@@ -2931,14 +2902,12 @@ fn rms_norm_gated(
     }
 }
 
-/// Go's `Mamba` (`mamba.go:13`): the Falcon-H1 Mamba block for one token step.
+/// Falcon-H1 Mamba block for one token step.
 ///
-/// The block runs beside attention, not instead of it. Go's CPU path does not
-/// implement the `mambaFastPath` hook (only CUDA does), so this is a port of
-/// the scalar body: input projection, depthwise conv with state, SiLU, the SSM
-/// scan, the gate multiply (or gated RMS norm), and the output projection. The
-/// scan's per-head, per-channel order and its state layout are load-bearing for
-/// bit parity.
+/// The block runs beside attention, not instead of it: input projection,
+/// depthwise conv with state, SiLU, the SSM scan, the gate multiply (or gated
+/// RMS norm), and the output projection. The scan's per-head, per-channel order
+/// and its state layout are load-bearing for bit parity.
 fn mamba(instance: &mut Instance, scratch: &mut Scratch, index: usize) -> Result<(), ForwardError> {
     let hidden = instance.config.embedding_length;
     let eps = instance.rms_epsilon;
@@ -3076,8 +3045,8 @@ fn mamba(instance: &mut Instance, scratch: &mut Scratch, index: usize) -> Result
         conv_bias,
         conv_state,
     );
-    // Go's `Silu` over the conv output, vectorised in whole eight-lane chunks
-    // with a scalar tail, which `silu_vec` reproduces.
+    // SiLU over the conv output, vectorised in whole eight-lane chunks with a
+    // scalar tail.
     silu_vec(&mut mamba_x[..conv_channels], &mamba_conv[..conv_channels]);
 
     // `[x | B | C]` from the activated conv output.
@@ -3105,7 +3074,7 @@ fn mamba(instance: &mut Instance, scratch: &mut Scratch, index: usize) -> Result
             let mut sum = 0.0f32;
             for n in 0..d_state {
                 let idx = state_base + n;
-                // Go evaluates `state*dA + dt*B[n]*x` without fusing the FMA.
+                // Evaluate `state * dA + dt * B[n] * x` without fusing the FMA.
                 ssm_state[idx] = ssm_state[idx] * d_a + dt_h * b_group[n] * xhp;
                 sum += c_group[n] * ssm_state[idx];
             }
@@ -3123,7 +3092,7 @@ fn mamba(instance: &mut Instance, scratch: &mut Scratch, index: usize) -> Result
             &mut mamba_x[..inner],
         );
     } else {
-        // `y[i] *= Silu(z[i])`, vectorised exactly as Go does.
+        // `y[i] *= silu(z[i])`, vectorised in 8-lane chunks.
         silu_vec(&mut mamba_x[..inner], &mamba_z[..inner]);
         for i in 0..inner {
             mamba_y[i] *= mamba_x[i];
@@ -3145,7 +3114,7 @@ fn mamba(instance: &mut Instance, scratch: &mut Scratch, index: usize) -> Result
     Ok(())
 }
 
-/// `mambaDepthwiseConv` (`mamba.go:127`), shared by Mamba and DeltaNet.
+/// Shared depthwise convolution for Mamba and DeltaNet.
 fn depthwise_conv(
     out: &mut [f32],
     input: &[f32],
@@ -3180,7 +3149,7 @@ fn depthwise_conv(
     }
 }
 
-/// `deltaNetL2NormInPlace` (`deltanet.go:129`).
+/// In-place L2 normalisation for DeltaNet.
 fn l2_norm_in_place(x: &mut [f32]) {
     let mut sum = 0.0f32;
     for value in x.iter() {
@@ -3430,9 +3399,9 @@ pub fn moe_block(
 
 /// `row · x` for the grouped prefill path.
 ///
-/// This is [`mantle_ops::dot`], the reference dot product the Go kernels use, so a
-/// grouped row and a per-token row reduce in the same order: the two paths differ
-/// only in how many times the weight row is decoded.
+/// This is [`mantle_ops::dot`], so a grouped row and a per-token row reduce in
+/// the same order: the two paths differ only in how many times the weight row
+/// is decoded.
 fn dot_f32(row: &[f32], x: &[f32]) -> f32 {
     mantle_ops::dot(row, x)
 }
@@ -3741,8 +3710,7 @@ pub(crate) fn moe_block_seq(
     Ok(())
 }
 
-/// Go's `MoE` (`moe.go:30`): the shared expert, when present, plus the top-k
-/// routed experts.
+/// MoE block: the shared expert, when present, plus the top-k routed experts.
 fn moe(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), ForwardError> {
     let layer = &instance.layers[index];
     let block = layer
@@ -3806,8 +3774,7 @@ fn activated(gate: f32, up: f32, activation: MoEActivation) -> f32 {
     }
 }
 
-/// Go's `FFNProject`: up and gate projections, the block's activation, then
-/// down.
+/// Up and gate projections, the block's activation, then down.
 #[allow(clippy::too_many_arguments)]
 fn ffn_project(
     out: &mut [f32],
@@ -4977,9 +4944,9 @@ unsafe fn mxfp8_matvec_rows_avx2(
     }
 }
 
-/// Borrow a little-endian u16 payload, mirroring Go's `RawUint16LE`: even length
-/// and a two-byte-aligned pointer. MCF aligns tensor payloads, so the byte-wise
-/// fallback below is defensive rather than used.
+/// Borrow a little-endian u16 payload: even length and a two-byte-aligned
+/// pointer. MCF aligns tensor payloads, so the byte-wise fallback below is
+/// defensive rather than used.
 fn bytes_as_u16(raw: &[u8]) -> Option<&[u16]> {
     if cfg!(target_endian = "big") || raw.is_empty() || !raw.len().is_multiple_of(2) {
         return None;
@@ -5081,9 +5048,9 @@ fn f16_matvec(
     Ok(())
 }
 
-/// F32 matvec, reproducing `matVecRangeF32SIMD`: one eight-lane FMA
-/// accumulator fed in element order, lanes summed left to right, then a scalar
-/// tail. Without AVX2 Go uses a plain left-to-right sum, and so does this.
+/// F32 matvec: one eight-lane FMA accumulator fed in element order, lanes
+/// summed left to right, then a scalar tail (or a plain left-to-right sum
+/// without AVX2).
 fn f32_matvec(
     dst: &mut [f32],
     words: &[[u8; 4]],
@@ -5652,9 +5619,9 @@ mod tests {
             let layout_error =
                 mantle_testkit::max_abs_diff_checked(&halves_conv, &expected, "halves layout");
 
-            // The fast Go sigmoid against the exact one the block uses: the
-            // oracle is torch, whose sigmoid is exact. This measures what the
-            // choice costs on the fixture's logits.
+            // Fast sigmoid against the exact sigmoid: the oracle is torch, whose
+            // sigmoid is exact. This measures what the choice costs on the
+            // fixture's logits.
             let mut fast_block = block.clone();
             fast_block.router_score = mantle_ops::routing::RouterScore::FastSigmoid;
             let (_, _, fast_indices, fast_weights) =

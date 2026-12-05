@@ -1,4 +1,4 @@
-//! Safetensors reader for `mantle pack`, ported from Go's `pkg/mcf/safetensors.go`.
+//! Safetensors reader for `mantle pack`.
 //!
 //! A model is either one `.safetensors` file, a directory holding exactly one,
 //! or a directory with `model.safetensors.index.json` mapping tensors to shards.
@@ -262,7 +262,7 @@ impl SafetensorsModel {
         self.tensors.get(name)
     }
 
-    /// Tensor names in byte order, as Go's `sort.Strings` orders them.
+    /// Tensor names in byte order.
     pub fn sorted_names(&self) -> Vec<String> {
         self.tensors.keys().cloned().collect()
     }

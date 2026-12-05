@@ -1,28 +1,26 @@
-//! Tiled/packed GEMM, ported from `gemm.go`, `gemm_kernel.go`,
-//! `gemm_batch.go` and `gemm_config.go`.
+//! Tiled/packed GEMM.
 //!
 //! [`gemm_par`] is the `GemmPar` entry point; [`gemm_par_wt`] is `GemmParWT`,
 //! which computes `C = alpha * A * Wᵀ + beta * C` for the weight layout every
 //! projection uses.
 //!
-//! The per-output floating-point order is preserved exactly. For one output
+//! The per-output floating-point order is preserved. For one output
 //! element, every SIMD kernel accumulates `c = fma(b, a, c)` over k in
 //! ascending order; the trailing columns of a tile (fewer than eight) use
-//! separate multiply and add. The scalar tails are not fused, and the port
-//! keeps that. Go updates one C row at a time with four accumulators; this
-//! port runs a register-blocked 6x16 micro-kernel over the same outputs,
-//! which changes which independent outputs share a pass and nothing else.
+//! separate multiply and add. The scalar tails are not fused. The
+//! register-blocked 6x16 micro-kernel runs over the same outputs as a
+//! single-row four-accumulator pass, which changes only which independent
+//! outputs share a pass.
 //!
-//! # A Go bug preserved on purpose
+//! # Preserved unpacked 32-column offset defect
 //!
-//! `blockUpdateGenericSIMD` and the unpacked `blockUpdateAlpha1SIMD` read the
-//! B tile's 32-column chunk at `kk*Stride + j` instead of `kk*Stride + j0 + j`.
-//! For the second and later column tiles (`j0 > 0`) that reads columns
-//! `[0, 32)` instead of `[j0, j0+32)`. The packed kernel does not have the
-//! bug. The consequence is in the Go reference too: serial `GemmPar`
-//! (`workers <= 1`) passes a nil pack buffer and takes the unpacked kernel, so
-//! its result can differ from the parallel call, which packs and takes the
-//! correct path. This port reproduces both results.
+//! The unpacked 32-column block updates read the B tile's 32-column chunk at
+//! `kk*Stride + j` instead of `kk*Stride + j0 + j`. For the second and later
+//! column tiles (`j0 > 0`) that reads columns `[0, 32)` instead of
+//! `[j0, j0+32)`. The packed kernel does not have this defect. Serial
+//! `gemm_par` (`workers <= 1`) takes the unpacked kernel with an empty pack
+//! buffer, so its result can differ from the parallel call, which packs and
+//! takes the packed path. Both paths are preserved for compatibility.
 //!
 //! `GemmPar` never sets `GemmConfig::b_transposed`; `GemmParWT` is the
 //! transposed entry. `gemm_par` ignores that flag (no runtime caller sets it).
@@ -31,7 +29,7 @@ use crate::{cpu, parallel};
 use mcf::{DType, bf16_to_f32, fp16_to_f32};
 use rayon::prelude::*;
 
-/// Default tile sizes, matching `gemm_config.go` (tuned for 256³).
+/// Default tile sizes (tuned for 256³).
 pub const DEFAULT_TILE_M: usize = 32;
 pub const DEFAULT_TILE_N: usize = 32;
 pub const DEFAULT_TILE_K: usize = 16;
@@ -79,8 +77,7 @@ impl TilingConfig {
 }
 
 /// Tiling plus execution flags (`GemmConfig`). `use_simd` and `use_packed_b`
-/// are carried for parity with the Go struct; the kernels dispatch on the
-/// host ISA instead, as the Go code does.
+/// are carried in the config struct; the kernels dispatch on the host ISA.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GemmConfig {
     pub tile_m: usize,
@@ -163,12 +160,12 @@ fn check_tiles(cfg: &GemmConfig) {
 /// `GemmPar`: `C = alpha*A*B + beta*C`, blocked and parallel over output rows.
 ///
 /// `workers <= 0` uses the current rayon thread count. Serial calls
-/// (`workers <= 1`) take the same unpacked kernel as Go, including the
-/// 32-column bug described in the module docs.
+/// (`workers <= 1`) take the unpacked kernel, including the
+/// 32-column defect described in the module docs.
 ///
 /// # Panics
 ///
-/// Go's contract: panics with `"gemm: dimension mismatch"` on bad shapes.
+/// Panics with `"gemm: dimension mismatch"` on bad shapes.
 /// Additionally panics on tile sizes outside `1..=64` and on short buffers.
 pub fn gemm_par(
     cfg: GemmConfig,
@@ -198,8 +195,7 @@ pub fn gemm_par(
     };
     workers = workers.min(c.rows);
     if workers <= 1 {
-        // Go passes a nil pack buffer on the serial path, selecting the
-        // unpacked kernel.
+        // Serial path uses an empty pack buffer, selecting the unpacked kernel.
         let mut empty: [f32; 0] = [];
         gemm_range_rows(&cfg, c, a, b, alpha, beta, 0, &mut empty);
         return;
@@ -364,7 +360,7 @@ fn gemm_alpha1_beta0(
         return;
     }
 
-    // Unpacked path (serial call: Go passes a nil pack buffer).
+    // Unpacked path (serial call uses an empty pack buffer).
     for i in 0..c.rows {
         c.data[i * c.stride..i * c.stride + c.cols].fill(0.0);
     }
@@ -577,12 +573,11 @@ fn supported_weight(w: &WeightRef<'_>) -> bool {
 /// Parallelism is over output columns: each worker packs a weight tile once
 /// and applies it to every row block. `alpha == 1` uses the packed AVX2 path
 /// (even with one worker); any other alpha, or a host without AVX2, uses the
-/// serial per-element fallback. That is exactly Go's choice.
+/// serial per-element fallback.
 ///
 /// # Panics
 ///
-/// Panics with Go's messages on a dimension mismatch or an unsupported weight
-/// dtype.
+/// Panics on a dimension mismatch or an unsupported weight dtype.
 pub fn gemm_par_wt(
     cfg: GemmConfig,
     c: &mut MatMut<'_>,
@@ -960,11 +955,11 @@ mod avx2 {
     /// Register-blocked `MR x (8*NV)` update: `MR` C rows by `NV` eight-lane
     /// column vectors held in registers across the whole k range, so
     /// `MR * NV` independent FMA chains are in flight (twelve at 6x16, enough
-    /// to cover FMA latency on both ports; Go's kernels run four).
+    /// to cover FMA latency on both ports).
     ///
-    /// Per output this is exactly Go's sequence: load C, then for each k in
-    /// ascending order `c = fma(b[k], a[k] (* alpha), c)` with B as the first
-    /// operand, then store. Only the grouping of independent outputs differs.
+    /// Per output this is: load C, then for each k in ascending order
+    /// `c = fma(b[k], a[k] (* alpha), c)` with B as the first operand, then
+    /// store.
     ///
     /// # Safety
     ///
@@ -1041,13 +1036,13 @@ mod avx2 {
         }
     }
 
-    /// The shared body of Go's three SIMD block updates over a `rows x
-    /// width` C block and `kc` values of k:
+    /// Shared body of the three SIMD block updates over a `rows x width` C
+    /// block and `kc` values of k:
     ///
     /// - columns below `width / 8 * 8` are fused, one FMA per k;
     /// - when `bug` is set, the first `width / 32 * 32` of those read B from
-    ///   `b_bug` (B column 0 instead of `j0`), the Go defect described in the
-    ///   module docs; the rest read from `b`;
+    ///   `b_bug` (B column 0 instead of `j0`), the preserved defect described
+    ///   in the module docs; the rest read from `b`;
     /// - the last `width % 8` columns use a separate multiply and add per k.
     ///
     /// `c`, `a` and `b`/`b_bug` point at the block's first C element, the
@@ -1294,11 +1289,10 @@ mod tests {
             .collect()
     }
 
-    /// Go's per-output semantics for the three SIMD block updates, written
-    /// out scalar: fused `b.mul_add(a, c)` per k for columns below
-    /// `width/8*8`, separate multiply and add for the rest, and (unpacked
-    /// kernels with `k_inner > 4`) B read from column `j` instead of `j0 + j`
-    /// for the first `width/32*32` columns.
+    /// Scalar per-output semantics for the three SIMD block updates: fused
+    /// `b.mul_add(a, c)` per k for columns below `width/8*8`, separate multiply
+    /// and add for the rest, and (unpacked kernels with `k_inner > 4`) B read
+    /// from column `j` instead of `j0 + j` for the first `width/32*32` columns.
     #[allow(clippy::too_many_arguments)]
     fn reference_block(
         c: &mut [f32],
@@ -1339,7 +1333,7 @@ mod tests {
     }
 
     #[test]
-    fn block_updates_match_go_semantics() {
+    fn block_updates_match_reference_semantics() {
         if !(cpu::features().avx2 && cpu::features().fma) {
             return;
         }
@@ -1447,7 +1441,7 @@ mod tests {
     }
 
     #[test]
-    fn select_config_matches_go() {
+    fn select_config_picks_tile_sizes() {
         let cfg = select_gemm_config(256, 256, 256);
         assert_eq!((cfg.tile_m, cfg.tile_n, cfg.tile_k), (32, 32, 32));
         let cfg = select_gemm_config(10, 100, 10);
@@ -1485,9 +1479,9 @@ mod tests {
 
     #[test]
     fn parallel_rows_match_serial_rows() {
-        // alpha=1, beta=0 makes serial and parallel take different kernels in
-        // Go, so restrict this check to shapes where the unpacked 32-column
-        // bug cannot fire (n <= tile_n).
+        // alpha=1, beta=0 makes serial and parallel take different kernels,
+        // so restrict this check to shapes where the unpacked 32-column
+        // defect cannot fire (n <= tile_n).
         for &(m, k, n) in &[(7usize, 9usize, 8usize), (17, 33, 32)] {
             let serial = run_par(1.0, 0.0, m, k, n, 1);
             let parallel = run_par(1.0, 0.0, m, k, n, 4);

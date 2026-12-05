@@ -1,18 +1,18 @@
 //! RoPE inverse frequencies, scaling modes and the load-time cos/sin tables.
 //!
-//! Mirrors `internal/model/rope.go` plus the table loop from
-//! `internal/backend/simd/Instance.PrecomputeRoPETables`. The arithmetic is
-//! `f64` performed in the Go order; transcendental functions come from
-//! `crate::gomath` so the results are bit-identical.
+//! Frequencies and tables are built in `f64` with `std` transcendentals and
+//! narrowed to `f32` per entry. The operation order is fixed: the tables are
+//! pinned bit for bit by the self-baseline, so reordering moves its hashes.
+
+use std::f64::consts::PI;
 
 use crate::arch::{HFConfig, RopeParams};
 use crate::error::ModelError;
-use crate::gomath;
 
-/// A resolved rotary scaling profile (Go's exported `RopeScaling`).
+/// A resolved rotary scaling profile.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RopeScaling {
-    /// `"linear"`, `"llama3"` or `"yarn"` (Go's `Type`).
+    /// `"linear"`, `"llama3"` or `"yarn"`.
     pub type_field: String,
     pub factor: f64,
     pub orig_max_ctx: i64,
@@ -27,7 +27,7 @@ pub struct RopeScaling {
     pub has_truncate: bool,
 }
 
-/// Bits needed to rotate `head_dim` (Go's `RotaryDimForConfig`).
+/// Dimensions to rotate out of `head_dim`.
 pub fn rotary_dim_for_config(cfg: &HFConfig) -> i64 {
     let mut head_dim = cfg.head_dim;
     if head_dim <= 0 && cfg.hidden_size > 0 && cfg.num_attention_heads > 0 {
@@ -194,7 +194,7 @@ fn rope_scaling_from_values(
 }
 
 /// Applies a scaling profile to `inv_freq` in place and returns the attention
-/// scale factor (Go's `ApplyRopeScaling`).
+/// scale factor.
 pub fn apply_rope_scaling(
     inv_freq: &mut [f64],
     base: f64,
@@ -269,7 +269,7 @@ pub fn apply_rope_scaling(
     attention_factor
 }
 
-/// Inverse frequencies for one layer type (Go's `LayerRoPEForConfig`).
+/// Inverse frequencies for one layer type.
 pub fn layer_rope_for_config(
     cfg: &HFConfig,
     layer_type: &str,
@@ -425,7 +425,7 @@ fn make_default_inv_freq(base: f64, rotary_dim: i64) -> Vec<f64> {
     let mut inv_freq = vec![0.0; (rotary_dim / 2) as usize];
     for (i, value) in inv_freq.iter_mut().enumerate() {
         let power = (2 * i) as f64 / rotary_dim as f64;
-        *value = 1.0 / gomath::pow(base, power);
+        *value = 1.0 / base.powf(power);
     }
     inv_freq
 }
@@ -440,7 +440,7 @@ fn make_proportional_inv_freq(base: f64, head_dim: i64, factor: f64) -> Vec<f64>
     let mut inv_freq = vec![0.0; (head_dim / 2) as usize];
     for (i, value) in inv_freq.iter_mut().enumerate().take(rope_angles as usize) {
         let power = (2 * i) as f64 / head_dim as f64;
-        *value = 1.0 / gomath::pow(base, power);
+        *value = 1.0 / base.powf(power);
     }
     inv_freq
 }
@@ -481,7 +481,7 @@ fn apply_llama3_scaling(
         if f == 0.0 {
             continue;
         }
-        let wave_len = (2.0 * gomath::PI) / f;
+        let wave_len = (2.0 * PI) / f;
 
         if wave_len > low_freq_wavelen {
             *value = f / factor;
@@ -509,7 +509,7 @@ fn yarn_attention_factor(factor: f64, mscale: f64, mscale_all_dim: f64) -> f64 {
             return 1.0;
         }
         let mul = if mul <= 0.0 { 1.0 } else { mul };
-        0.1 * mul * gomath::log(scale) + 1.0
+        0.1 * mul * scale.ln() + 1.0
     }
 
     if mscale > 0.0 && mscale_all_dim > 0.0 {
@@ -550,15 +550,15 @@ fn apply_yarn_scaling(
     let dim = (dim_half * 2) as f64;
 
     let find_correction_dim = |num_rotations: f64| -> f64 {
-        let numer = orig_ctx / (num_rotations * 2.0 * gomath::PI);
+        let numer = orig_ctx / (num_rotations * 2.0 * PI);
         if numer <= 0.0 {
             return 0.0;
         }
-        let denom = 2.0 * gomath::log(base);
+        let denom = 2.0 * base.ln();
         if denom == 0.0 {
             return 0.0;
         }
-        (dim * gomath::log(numer)) / denom
+        (dim * numer.ln()) / denom
     };
     let find_correction_range = |low_rot: f64, high_rot: f64| -> (f64, f64) {
         let mut low = find_correction_dim(low_rot);
@@ -598,8 +598,7 @@ fn apply_yarn_scaling(
     }
 }
 
-/// Precomputed cos/sin tables over positions `0..max_context` (Go's
-/// `PrecomputeRoPETables` state).
+/// Precomputed cos/sin tables over positions `0..max_context`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RopeTables {
     pub cos: Vec<f32>,
@@ -609,7 +608,7 @@ pub struct RopeTables {
 }
 
 impl RopeTables {
-    /// Builds the full table. Both multipliers are `f32`, matching Go.
+    /// Builds the full table with `f32` multipliers.
     pub fn precompute(inv_freq: &[f64], max_context: usize, attn_scale: f32) -> Self {
         let half = inv_freq.len();
         if half == 0 {
@@ -626,8 +625,9 @@ impl RopeTables {
             for (i, inv) in inv_freq.iter().enumerate() {
                 let angle = position as f64 * *inv;
                 let index = position * half + i;
-                cos[index] = (gomath::cos(angle) as f32) * attn_scale;
-                sin[index] = (gomath::sin(angle) as f32) * attn_scale;
+                let (s, c) = angle.sin_cos();
+                cos[index] = (c as f32) * attn_scale;
+                sin[index] = (s as f32) * attn_scale;
             }
         }
         Self {
@@ -638,8 +638,7 @@ impl RopeTables {
         }
     }
 
-    /// Recomputes the tables in place for the stored context length, the
-    /// semantics of Go's `UpdateRoPE` (`PrecomputeRoPETables` again).
+    /// Recomputes the tables in place for the stored context length.
     pub fn update(&mut self, inv_freq: &[f64], attn_scale: f32) {
         *self = Self::precompute(inv_freq, self.max_context, attn_scale);
     }
@@ -663,8 +662,9 @@ pub fn rope_table_row(inv_freq: &[f64], position: usize, attn_scale: f32) -> (Ve
     let mut sin = Vec::with_capacity(inv_freq.len());
     for inv in inv_freq {
         let angle = position as f64 * *inv;
-        cos.push((gomath::cos(angle) as f32) * attn_scale);
-        sin.push((gomath::sin(angle) as f32) * attn_scale);
+        let (s, c) = angle.sin_cos();
+        cos.push((c as f32) * attn_scale);
+        sin.push((s as f32) * attn_scale);
     }
     (cos, sin)
 }

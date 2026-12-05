@@ -4,7 +4,7 @@ use crate::template::error::{ChatMlError, RenderError};
 use crate::template::render::RenderResult;
 use crate::template::render::write_disabled_thinking;
 use crate::template::types::{Message, RenderOptions};
-use crate::template::value::{Value, go_json_string};
+use crate::template::value::{Value, json_string};
 
 const THINK_CLOSE: &str = "</think>";
 
@@ -22,7 +22,7 @@ pub(crate) fn render_chatml(opts: &RenderOptions<'_>) -> RenderResult {
     {
         system_prompt = match first.content.as_ref() {
             Some(Value::String(s)) => s.clone(),
-            other => json_string(other)
+            other => json_or_null(other)
                 .map_err(|e| RenderError::ChatMl(ChatMlError::SystemContentToJson(e)))?,
         };
         msgs = &msgs[1..];
@@ -34,7 +34,7 @@ pub(crate) fn render_chatml(opts: &RenderOptions<'_>) -> RenderResult {
             match tool {
                 Value::String(s) => tool_parts.push(s.clone()),
                 other => tool_parts.push(
-                    go_json_string(other)
+                    json_string(other)
                         .map_err(|e| RenderError::ChatMl(ChatMlError::ToolToJson(e)))?,
                 ),
             }
@@ -73,7 +73,7 @@ pub(crate) fn render_chatml(opts: &RenderOptions<'_>) -> RenderResult {
                 // are inlined, and anything else is JSON-encoded.
                 for item in items {
                     let Some(block) = item.as_object() else {
-                        text.push_str(&json_string(Some(item)).map_err(|e| {
+                        text.push_str(&json_or_null(Some(item)).map_err(|e| {
                             RenderError::ChatMl(ChatMlError::ContentBlockToJson(e))
                         })?);
                         continue;
@@ -92,7 +92,7 @@ pub(crate) fn render_chatml(opts: &RenderOptions<'_>) -> RenderResult {
                             }
                         }
                         _ => {
-                            text.push_str(&go_json_string(item).map_err(|e| {
+                            text.push_str(&json_string(item).map_err(|e| {
                                 RenderError::ChatMl(ChatMlError::ContentBlockToJson(e))
                             })?);
                         }
@@ -101,7 +101,7 @@ pub(crate) fn render_chatml(opts: &RenderOptions<'_>) -> RenderResult {
             }
             other => {
                 text.push_str(
-                    &json_string(other)
+                    &json_or_null(other)
                         .map_err(|e| RenderError::ChatMl(ChatMlError::ContentToJson(e)))?,
                 );
             }
@@ -135,9 +135,9 @@ pub(crate) fn render_chatml(opts: &RenderOptions<'_>) -> RenderResult {
 }
 
 /// JSON for an optional value; `None` is `null`.
-fn json_string(value: Option<&Value>) -> Result<String, crate::template::value::JsonError> {
+fn json_or_null(value: Option<&Value>) -> Result<String, crate::template::value::JsonError> {
     match value {
-        Some(value) => go_json_string(value),
+        Some(value) => json_string(value),
         None => Ok("null".to_string()),
     }
 }

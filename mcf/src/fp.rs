@@ -1,7 +1,4 @@
-//! bfloat16 and IEEE binary16 conversion helpers.
-//!
-//! These are bit-exact ports of the Go helpers used by the gq*/uq* codecs:
-//! `bf16FromF32Bits`, `bf16ToF32`, `float32ToFP16Bits`, `fp16ToFloat32`.
+//! bfloat16 and IEEE binary16 conversion helpers used by the gq*/uq* codecs.
 
 /// Rounds an `f32` to bfloat16 bits (round-to-nearest-even on the truncated
 /// 16 bits).

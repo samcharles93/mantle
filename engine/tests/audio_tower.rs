@@ -1,8 +1,7 @@
 //! Gates the audio tower and projector against the HF reference fixtures.
 //!
-//! `testdata/audio/` carries four files copied from the Go tree, all produced by
-//! HF transformers (LiquidAI/LFM3-Omni-2B, float32 CPU) rather than by either
-//! implementation:
+//! `testdata/audio/` carries four files produced by HF transformers
+//! (LiquidAI/LFM3-Omni-2B, float32 CPU):
 //!
 //! - `lfm3omni_test.wav`: a 3.0 s 16 kHz clip;
 //! - `lfm3omni_mel.f32`: its log-mel, `[128][299]` bin-major f32;
@@ -34,13 +33,13 @@ use mantle_engine::runtime::{Instance, Tower};
 use mantle_testkit::{argmax_i32, max_abs_diff_checked, model_dir, read_f32, skip};
 use serde::Deserialize;
 
-/// Log-domain mel tolerance. Go's figure: it computes the STFT in f64 and torch
-/// in f32, and `log10` amplifies that difference at near-floor bins.
+/// Log-domain mel tolerance: the STFT runs in f64 vs torch in f32, and
+/// `log10` amplifies that difference at near-floor bins.
 const MEL_TOLERANCE: f32 = 5e-2;
-/// Projected-feature tolerance, from the Go reference test. f32 accumulation
-/// over the 17-layer tower plus the conv stages, with a different summation
-/// order than torch and mel inputs that differ by up to 2.5e-2, lands at about
-/// 3.7e-4; structural bugs during bring-up produced 0.07 to 0.9.
+/// Projected-feature tolerance. f32 accumulation over the 17-layer tower plus
+/// the conv stages, with a different summation order than torch and mel inputs
+/// that differ by up to 2.5e-2, lands at about 3.7e-4; structural bugs during
+/// bring-up produced 0.07 to 0.9.
 const FEATURE_TOLERANCE: f32 = 5e-3;
 /// Last-position logit tolerance for a text prompt (bf16 weights in f32 on both
 /// sides).
@@ -200,8 +199,7 @@ fn the_tower_reproduces_the_reference_projections() {
 
     // The production path end to end: the front end's own log-mel, not the
     // reference payload. The difference is larger here because the two mels
-    // differ by up to 2.5e-2 in the log domain, which is the number the Go
-    // reference test reports.
+    // differ by up to 2.5e-2 in the log domain.
     let wav = std::fs::read(fixture(&fx.wav_file)).expect("read the fixture wav");
     let (samples, _) = decode_wav(&wav).expect("decode the fixture wav");
     let our_mel = FeatureExtractor::new(tower.config().feature_extractor).log_mel(&samples);

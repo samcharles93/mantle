@@ -1,5 +1,4 @@
-//! Slaney mel scale, mel filterbank and the LFM3-Omni log-mel front end, ported
-//! from `internal/audio/mel.go`.
+//! Slaney mel scale, mel filterbank and the LFM3-Omni log-mel front end.
 //!
 //! The filterbank matches `transformers.audio_utils.mel_filter_bank(..., norm=
 //! "slaney", mel_scale="slaney")`, which is what `Lfm3OmniFeatureExtractor`
@@ -44,7 +43,7 @@ pub fn mel_to_hz(m: f64) -> f64 {
 pub fn mel_frequencies(n: usize, fmin: f64, fmax: f64) -> Vec<f64> {
     let lo = hz_to_mel(fmin);
     let hi = hz_to_mel(fmax);
-    let span = n as f64 - 1.0; // n = 1 divides by zero, as in Go
+    let span = n as f64 - 1.0; // n = 1 divides by zero, yielding NaN/inf
     (0..n)
         .map(|i| mel_to_hz(lo + (hi - lo) * i as f64 / span))
         .collect()

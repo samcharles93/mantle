@@ -5,9 +5,9 @@ Replicates and generalises the issue-14 performance/size/quality analysis for
 Mantle (Rust) against llama.cpp and historical baselines.
 
 Usage:
-  scripts/eval_report.py run --suite scripts/eval-suites/lfm3-1.7b.json --out spike/issue-14-rust
-  scripts/eval_report.py render spike/issue-14-rust --baseline scripts/eval-suites/baselines/go-issue-14.json
-  scripts/eval_report.py diff scripts/eval-suites/baselines/go-issue-14.json spike/issue-14-rust
+  scripts/eval_report.py run --suite scripts/eval-suites/lfm3-1.7b.json --out out/eval-run
+  scripts/eval_report.py render out/eval-run --baseline scripts/eval-suites/baselines/lfm3-1.7b.json
+  scripts/eval_report.py diff scripts/eval-suites/baselines/lfm3-1.7b.json out/eval-run
 """
 
 from __future__ import annotations
@@ -1414,7 +1414,7 @@ def render_report(
             if rust_quant_error:
                 lines.append(f"Evaluation failed to load freshly quantized container: `{rust_quant_error}`\n")
             if rrows:
-                lines.append("| method | bytes | same bytes as Go parity | same sha256 | mean KL | top-1 | model PPL |")
+                lines.append("| method | bytes | same bytes as baseline | same sha256 | mean KL | top-1 | model PPL |")
                 lines.append("| --- | ---: | --- | --- | ---: | ---: | ---: |")
                 for r in rrows:
                     lbl = Path(r["model"]).name.split(".")[-2]
@@ -1425,7 +1425,7 @@ def render_report(
                     )
                 lines.append("")
             elif diffs:
-                lines.append("| method | rust bytes | Go parity bytes | delta bytes | same bytes |")
+                lines.append("| method | rust bytes | baseline bytes | delta bytes | same bytes |")
                 lines.append("| --- | ---: | ---: | ---: | --- |")
                 for lbl, d in diffs.items():
                     delta = d["rust_bytes"] - d["parity_bytes"]

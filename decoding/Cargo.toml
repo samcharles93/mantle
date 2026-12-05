@@ -1,6 +1,6 @@
 [package]
 name = "mantle-decoding"
-description = "Token sampler and reasoning splitter ported from Mantle's Go packages"
+description = "Token sampler and reasoning splitter"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"

@@ -1,7 +1,7 @@
 //! Compiles the preserved CUDA C kernels with `nvcc` into a static archive and
 //! links the CUDA runtime.
 //!
-//! The flags mirror `/work/apps/mantle-go/scripts/build_cuda.sh`: `-O3 -lineinfo`,
+//! Uses `-O3 -lineinfo`,
 //! a single `sm_<cap>` gencode for the installed GPU (plus PTX when the toolkit
 //! cannot emit native SASS for it), and the same host-GCC fallback because nvcc
 //! rejects a `g++` newer than the maximum in `crt/host_config.h`.
@@ -11,8 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The kernel set from `build_cuda.sh`. All sources are copied into `kernels/`,
-/// so the Rust tree owns and builds them without reading the Go tree.
+/// The kernel set compiled from `kernels/`. All sources live in `kernels/`
+/// and are built directly into the crate.
 const KERNELS: &[&str] = &[
     "softmax",
     "fused_rmsnorm_matvec",
@@ -89,9 +89,8 @@ fn main() {
     println!("cargo:rustc-link-lib=static=mantle_cuda_kernels");
     println!("cargo:rustc-link-search=native={}", cuda_lib.display());
     println!("cargo:rustc-link-lib=dylib=cudart");
-    // The dense decode path uses `cublasGemmEx` for every projection, matching
-    // the Go reference host layer (the `.cu` kernels deliberately contain no
-    // dense matvec).
+    // The dense decode path uses `cublasGemmEx` for every projection (the `.cu`
+    // kernels deliberately contain no dense matvec).
     println!("cargo:rustc-link-lib=dylib=cublas");
     // The nvcc host objects carry C++ runtime references.
     println!("cargo:rustc-link-lib=dylib=stdc++");

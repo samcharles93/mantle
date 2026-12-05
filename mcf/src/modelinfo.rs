@@ -1,9 +1,7 @@
 //! ModelInfo section (0x0001) encoder.
 //!
-//! The Go package only encodes this section (inspection prints the raw bytes),
-//! so there is no decoder to port. The layout matches `EncodeModelInfo`
-//! byte-for-byte, including the zero padding fields that `encoding/binary`
-//! writes for blank struct fields.
+//! Encodes the fixed header, fixed record (including reserved zero-padding
+//! fields), string/blob table, and sorted extras.
 
 use std::collections::BTreeMap;
 
@@ -48,12 +46,11 @@ pub enum ExtrasValue {
     /// a string).
     Str(String),
     Bytes(Vec<u8>),
-    /// Covers the Go encoder's `uint32`, `uint64`, `int` and `int32` cases,
-    /// which are all range-checked and stored as u32.
+    /// Unsigned 32-bit integer value.
     U32(u32),
     /// Covers `float32` and `float64` (range-checked), stored as f32.
     F32(f32),
-    /// Skipped silently, matching the Go encoder's `nil` case.
+    /// Skipped silently when encoding.
     Nil,
 }
 
@@ -78,8 +75,8 @@ pub struct ModelInfo {
 
 /// Encodes a ModelInfo payload (v1).
 pub fn encode_model_info(info: &ModelInfo) -> Result<Vec<u8>> {
-    // Fixed header (8) + fixed record (80). Blank struct fields occupy their
-    // size in Go's encoding/binary output and are written as zeros.
+    // Fixed header (8) + fixed record (80). Reserved struct padding fields
+    // are written as zeros.
     const HEADER_SIZE: usize = 8;
     const FIXED_SIZE: usize = 80;
     let mut builder = BlobBuilder::default();

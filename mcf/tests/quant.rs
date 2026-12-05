@@ -1,4 +1,4 @@
-//! Quantization payload, codec and metadata tests ported from the Go tables.
+//! Quantization payload, codec and metadata tests.
 
 use mcf::{
     DType, GQPayloadLayout, McfError, QUANT_BLOCK_SIZE, QUANT_SUPER_SIZE, QuantDomain, QuantRecord,
@@ -690,7 +690,7 @@ fn model_info_rejects_invalid_extras() {
     let with_skip = mcf::encode_model_info(&info).expect("encode");
     info.extras.clear();
     let without = mcf::encode_model_info(&info).expect("encode");
-    // Go writes the key blob before its `nil` case skips the entry, so the
+    // The key blob is written before the `nil` case skips the entry, so the
     // payload grows by the blob and no KV row is emitted.
     assert_eq!(with_skip.len(), without.len() + 8);
 }

@@ -2,9 +2,8 @@
 #include <math.h>
 #include <stdint.h>
 
-// Vision-tower kernels for the device-side LFM3-VL encoder
-// (internal/backend/cuda/vision_lfm3vl.go). All kernels are F32 and mirror the
-// host reference in internal/backend/simd/vision_lfm3vl.go.
+// Vision-tower kernels for the device-side LFM3-VL encoder.
+// All kernels are F32 and mirror the CPU host reference.
 
 #define VISION_ATTN_WARPS 8  // warps per block; each warp owns one query row
 #define VISION_ATTN_BK 32    // key/value tile

@@ -3,7 +3,6 @@
 extern "C" {
 
 // Mamba selective SSM scan kernel.
-// Mirrors mambaScan in internal/backend/simd/mamba.go.
 //
 // For each head h in [0, head_count), position p in [0, head_dim):
 //   group  = h / group_size

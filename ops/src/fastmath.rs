@@ -1,21 +1,19 @@
-//! The fast exponential, scalar and AVX2, plus the vector activations that Go
-//! builds on it.
+//! The fast exponential, scalar and AVX2, plus the vector activations built on
+//! it.
 //!
-//! Scalar `fast_exp` is a port of `core.FastExp` (`cpu_fallback.go:143`): the
-//! integer exponent uses round-half-away-from-zero via `k = int32(x*ln2Inv ±
-//! 0.5)`, and the input is rejected outside ±88.
+//! Scalar `fast_exp` uses round-half-away-from-zero for the integer exponent
+//! via `k = int32(x*ln2Inv ± 0.5)`, and rejects inputs outside ±88.
 //!
-//! `fast_exp_vec8` is a port of `fastExpVec` (`ops_avx2.go:108`) and is a
-//! different function: the input is clamped to ±88, the exponent uses
-//! round-half-to-even (`VROUNDPS`), and the polynomial is the same five-term
-//! expansion. Both are reproduced because either can reach an output.
+//! `fast_exp_vec8` is a different function: the input is clamped to ±88, the
+//! exponent uses round-half-to-even (`VROUNDPS`), and the polynomial is the
+//! same five-term expansion. Both are kept because either can reach an output.
 
 use crate::cpu;
 
-/// Conversion matching amd64 `CVTTSS2SI`, which is what Go compiles
-/// `int32(float32)` to: out-of-range and NaN inputs yield `INT32_MIN`.
+/// Conversion matching amd64 `CVTTSS2SI`: out-of-range and NaN inputs yield
+/// `INT32_MIN`.
 #[inline]
-fn go_i32(a: f32) -> i32 {
+fn cvttss2si_i32(a: f32) -> i32 {
     if a.is_nan() || a >= 2_147_483_648.0 || a < -2_147_483_648.0 {
         i32::MIN
     } else {
@@ -23,7 +21,7 @@ fn go_i32(a: f32) -> i32 {
     }
 }
 
-/// Port of `core.FastExp`.
+/// Scalar fast exponential.
 pub fn fast_exp(x: f32) -> f32 {
     if x > 88.0 {
         return 3.4028235e38;
@@ -35,9 +33,9 @@ pub fn fast_exp(x: f32) -> f32 {
     const LN2: f32 = f32::from_bits(0x3f317218);
     const LN2_INV: f32 = f32::from_bits(0x3fb8aa3b);
 
-    let mut k = go_i32(x * LN2_INV + 0.5);
+    let mut k = cvttss2si_i32(x * LN2_INV + 0.5);
     if x < 0.0 {
-        k = go_i32(x * LN2_INV - 0.5);
+        k = cvttss2si_i32(x * LN2_INV - 0.5);
     }
 
     let r = x - (k as f32) * LN2;
@@ -65,7 +63,7 @@ pub fn fast_exp_lane(x: f32) -> f32 {
     let x = if x > -88.0 { x } else { -88.0 };
     let x = if x < 88.0 { x } else { 88.0 };
 
-    let k = go_i32((x * LN2_INV).round_ties_even());
+    let k = cvttss2si_i32((x * LN2_INV).round_ties_even());
     let kf = k as f32;
     let r = x - kf * LN2;
     let r2 = r * r;
@@ -78,8 +76,8 @@ pub fn fast_exp_lane(x: f32) -> f32 {
     poly * f32::from_bits(exp)
 }
 
-/// One vector fast exponential. Dispatch mirrors Go: the vector kernel is used
-/// when AVX2 is present, otherwise the lane-equivalent scalar.
+/// One vector fast exponential. Uses the AVX2 vector kernel when present,
+/// otherwise the lane-equivalent scalar.
 pub fn fast_exp_vec8(x: [f32; 8]) -> [f32; 8] {
     #[cfg(target_arch = "x86_64")]
     {
@@ -112,9 +110,7 @@ pub fn fast_exp_vec(dst: &mut [f32], src: &[f32]) {
     }
 }
 
-/// `dst[i] = sigmoid(src[i])` over whole 8-lane chunks, scalar tail. This is the
-/// split the attention gate applies (`attn.go:464`): `fastSigmoidVec` for
-/// chunks, `Sigmoid` for the rest.
+/// `dst[i] = sigmoid(src[i])` over whole 8-lane chunks, scalar tail.
 pub fn sigmoid_vec(dst: &mut [f32], src: &[f32]) {
     assert_eq!(dst.len(), src.len(), "sigmoid_vec length mismatch");
     let n = src.len();
@@ -132,9 +128,7 @@ pub fn sigmoid_vec(dst: &mut [f32], src: &[f32]) {
     }
 }
 
-/// `dst[i] = silu(src[i])` over whole 8-lane chunks, scalar tail. This is exactly
-/// the split `FFN` uses (`ffn.go:80`): `fastSiluVec` for chunks, `Silu` for the
-/// rest.
+/// `dst[i] = silu(src[i])` over whole 8-lane chunks, scalar tail.
 pub fn silu_vec(dst: &mut [f32], src: &[f32]) {
     assert_eq!(dst.len(), src.len(), "silu_vec length mismatch");
     let n = src.len();
@@ -152,8 +146,7 @@ pub fn silu_vec(dst: &mut [f32], src: &[f32]) {
     }
 }
 
-/// `dst[i] = gelu(src[i])` over whole 8-lane chunks, scalar tail. This is the
-/// split `FFN` uses (`ffn.go:68`).
+/// `dst[i] = gelu(src[i])` over whole 8-lane chunks, scalar tail.
 pub fn gelu_vec(dst: &mut [f32], src: &[f32]) {
     assert_eq!(dst.len(), src.len(), "gelu_vec length mismatch");
     let n = src.len();
@@ -175,8 +168,8 @@ pub fn gelu_vec(dst: &mut [f32], src: &[f32]) {
 mod avx2 {
     use core::arch::x86_64::*;
 
-    /// Port of `fastExpVec` (`ops_avx2.go:108`). No FMA is used: Go's version is
-    /// a chain of `Mul`/`Add` operations.
+    /// AVX2 fast exponential. No FMA is used: the polynomial is a chain of
+    /// multiply and add operations.
     #[inline(always)]
     unsafe fn fast_exp8(x: __m256) -> __m256 {
         // SAFETY: pure register work; the caller holds an AVX2 context.
@@ -350,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn vector_fast_exp_clamps_like_go() {
+    fn vector_fast_exp_clamps_to_lane_bounds() {
         let x = [-100.0, -89.0, -88.0, -87.0, 87.0, 88.0, 89.0, 100.0];
         let got = fast_exp_vec8(x);
         for (g, v) in got.iter().zip(x) {

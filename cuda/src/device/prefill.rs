@@ -1,8 +1,6 @@
 //! Batched prompt prefill on the device.
 //!
-//! Port of the reference host's `GraphRuntime.PrefillTokens`
-//! (`internal/backend/cuda/prefill_batch.go`), for the models the device path
-//! supports: dense attention/SiLU layers (bf16, f32, q8, q4, k4 weights) and
+//! Supports dense attention/SiLU layers (bf16, f32, q8, q4, k4 weights) and
 //! the LFM2/LFM3 short-conv block.
 //!
 //! # Chunks

@@ -1,4 +1,4 @@
-//! Mixed-radix Cooley-Tukey FFT, ported from `internal/audio/fft.go`.
+//! Mixed-radix Cooley-Tukey FFT.
 //!
 //! The transform is unnormalised forward (`numpy`/`torch.fft.fft` convention)
 //! and the inverse carries the `1/n` scale. Sizes the Omni stack needs are not
@@ -6,8 +6,8 @@
 //! off their smallest factor recursively and prime sizes fall back to a direct
 //! DFT.
 //!
-//! Complex values are `(re, im)` pairs, matching the Go API's parallel `re` and
-//! `im` slices.
+//! Complex values are `(re, im)` pairs, passed as parallel `re` and `im`
+//! slices.
 
 use std::f64::consts::PI;
 

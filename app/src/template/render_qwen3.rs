@@ -3,7 +3,7 @@
 use crate::template::error::{Qwen3Error, RenderError};
 use crate::template::render::{RenderResult, write_disabled_thinking};
 use crate::template::types::{Message, RenderOptions};
-use crate::template::value::{Value, go_json_string};
+use crate::template::value::{Value, json_string};
 
 /// The key exists and its value is not null.
 fn non_null<'a>(
@@ -32,7 +32,7 @@ pub(crate) fn render_qwen3(opts: &RenderOptions<'_>) -> RenderResult {
         for tool in opts.tools {
             b.push('\n');
             b.push_str(
-                &go_json_string(tool).map_err(|e| RenderError::Qwen3(Qwen3Error::ToolToJson(e)))?,
+                &json_string(tool).map_err(|e| RenderError::Qwen3(Qwen3Error::ToolToJson(e)))?,
             );
         }
         b.push_str(QWEN3_TOOLS_EPILOGUE);
@@ -67,11 +67,11 @@ pub(crate) fn render_qwen3(opts: &RenderOptions<'_>) -> RenderResult {
                         match fn_.arguments.as_ref() {
                             Some(Value::String(s)) => b.push_str(s),
                             Some(arguments) => {
-                                b.push_str(&go_json_string(arguments).map_err(|e| {
+                                b.push_str(&json_string(arguments).map_err(|e| {
                                     RenderError::Qwen3(Qwen3Error::ToolArgumentsToJson(e))
                                 })?)
                             }
-                            None => b.push_str(&go_json_string(&Value::Null).map_err(|e| {
+                            None => b.push_str(&json_string(&Value::Null).map_err(|e| {
                                 RenderError::Qwen3(Qwen3Error::ToolArgumentsToJson(e))
                             })?),
                         }

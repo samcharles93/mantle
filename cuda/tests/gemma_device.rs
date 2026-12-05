@@ -1,10 +1,7 @@
-//! Device gate for the Gemma 3 and Gemma 4 text decoders (closeout unit U2).
+//! Device gate for the Gemma 3 and Gemma 4 text decoders.
 //!
-//! The gate is the plan's: device logits equal the CPU path per layer. There is
-//! no Go CUDA fixture to compare against, because Go's CUDA backend runs the
-//! per-op host fallback for these architectures; the reference here is
-//! `mantle_engine::forward::Model` on the same container, which is itself
-//! bit-identical to Go (see `engine/tests/gemma_parity.rs`).
+//! Device logits are checked against `mantle_engine::forward::Model` on the
+//! same container (per layer).
 //!
 //! Coverage:
 //!
@@ -21,9 +18,9 @@
 //! The device cannot reproduce the CPU bit for bit, and neither can the existing
 //! device gates: a BF16 matvec accumulates in a different order on the GPU
 //! (cuBLAS) than on the host. Measured on the same harness and prompt,
-//! Qwen3-0.6B bf16 (`dense`, one gate that already passes against Go CUDA) sits
-//! at `1.0e-2` relative logits and `1.4e-2` per layer against this CPU
-//! reference, so that is the noise floor of the comparison, not zero.
+//! Qwen3-0.6B bf16 (`dense`) sits at `1.0e-2` relative logits and `1.4e-2` per
+//! layer against this CPU reference, so that is the noise floor of the
+//! comparison, not zero.
 //!
 //! Gemma adds two things on top: a `sqrt(hidden)` embedding scale that makes
 //! every residual an order of magnitude larger, so the same relative noise is a

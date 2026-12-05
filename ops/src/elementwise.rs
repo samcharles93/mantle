@@ -1,8 +1,7 @@
 //! Elementwise add and scaled add.
 //!
-//! `add` is the port of the exported `Add` (`ops.go:10`). `add_scaled` is the
-//! unexported helper from `attn_batch.go:220`; at scale 1 it calls `Add`, and
-//! otherwise the multiplication happens before the add, as in Go.
+//! `add_scaled` delegates to `add` at scale 1; otherwise the multiplication
+//! happens before the add.
 
 use crate::cpu;
 
@@ -10,8 +9,7 @@ use crate::cpu;
 ///
 /// # Panics
 ///
-/// Panics when `src` is shorter than `dst`, matching the Go loop, which indexes
-/// `src[i]` for every `i` in `dst`.
+/// Panics when `src` is shorter than `dst`.
 pub fn add(dst: &mut [f32], src: &[f32]) {
     assert!(src.len() >= dst.len(), "src shorter than dst");
     #[cfg(target_arch = "x86_64")]
@@ -38,13 +36,11 @@ pub fn add_scalar(dst: &mut [f32], src: &[f32]) {
     }
 }
 
-/// `dst[i] += src[i] * scale`, mirroring `addScaled`. At `scale == 1` this is
-/// exactly `add`.
+/// `dst[i] += src[i] * scale`. At `scale == 1` this is exactly `add`.
 ///
 /// # Panics
 ///
-/// Panics when `scale != 1` and `dst` is shorter than `src`, matching the Go
-/// loop over `src`.
+/// Panics when `scale != 1` and `dst` is shorter than `src`.
 pub fn add_scaled(dst: &mut [f32], src: &[f32], scale: f32) {
     if scale == 1.0 {
         add(dst, src);

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Regenerates the tokenizer parity fixture ids from Hugging Face.
 
-The gate is HF, not the Go reference: Go's `regexp` has no lookahead, so for
-patterns containing `(?!\\S)` it substitutes a llama.cpp-compatible pattern that
-mis-splits leading and repeated whitespace, punctuation and single-digit runs.
-That substitution is visible in the old fixtures (for example a `decimal` case
-whose decoded text is missing its period).
+The gate is HF: RE2-style regex engines without lookahead substitute a
+llama.cpp-compatible pattern for `(?!\\S)`, which mis-splits leading and
+repeated whitespace, punctuation and single-digit runs. That substitution is
+visible in older fixtures (for example a `decimal` case whose decoded text was
+missing its period).
 
 For every case in the existing fixture file this script:
 

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use mantle_app::template::{
-    Engine, Message, RenderOptions, ToolCall, ToolCallFunction, Value, go_json_string,
+    Engine, Message, RenderOptions, ToolCall, ToolCallFunction, Value, json_string,
     load_messages_json, load_tools_json, render,
 };
 
@@ -377,7 +377,7 @@ fn json_escaping() {
         ("zero", Value::Number(-0.0)),
     ]);
     assert_eq!(
-        go_json_string(&value).expect("encode"),
+        json_string(&value).expect("encode"),
         "{\"b\":[true,null,5],\"html\":\"\\u003c\\u0026\\u003e\",\"line\":\"a\\nb\\tc\\u2028\",\"zero\":-0}"
     );
 }

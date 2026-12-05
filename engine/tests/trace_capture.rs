@@ -8,10 +8,10 @@
 //! (residual_before + attention_output) + ffn_output == post_ffn_hidden
 //! ```
 //!
-//! That is Go's two identities — `attention_output + residual_before ==
-//! residual_after_attention` and `ffn_output + residual_after_attention ==
-//! residual_after_ffn` — composed, because the middle residual is not a vector
-//! Go's trace emits and this port does not add one for the test's sake. Both
+//! That composes the two per-branch residual identities — `attention_output +
+//! residual_before == residual_after_attention` and `ffn_output +
+//! residual_after_attention == residual_after_ffn` — because the middle
+//! residual is not a vector the trace emits and the test does not add one. Both
 //! wrong-capture variants below show that the composed check still constrains
 //! each capture site separately.
 //!
@@ -36,7 +36,7 @@ const MODEL: &str = "Qwen3-0.6B.k4.mcf";
 /// Literal ids, so no tokenizer is involved.
 const PROMPT: [i32; 4] = [1000, 2000, 3000, 4000];
 
-/// Go's `tokenTrace`, for one token.
+/// Per-token trace capture, for one token.
 #[derive(Clone, Default)]
 struct Recorder {
     /// Index `layer + 1`: `0` is the embedding output.

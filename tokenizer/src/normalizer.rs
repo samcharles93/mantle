@@ -1,9 +1,8 @@
-//! Normalizers (`buildHFNormalizer` in Go).
+//! Normalizers.
 //!
-//! Only `Replace` (literal or regex pattern) and `Sequence` are implemented,
-//! matching the reference. Anything else, notably `NFC`, is ignored: the
-//! reference returns `nil` for it, so Qwen's `NFC` normalizer has no effect in
-//! either implementation.
+//! Only `Replace` (literal or regex pattern) and `Sequence` are implemented.
+//! Anything else, notably `NFC`, is ignored (`None`), so Qwen's `NFC`
+//! normalizer has no effect.
 
 use regex::Regex;
 
@@ -72,7 +71,7 @@ pub struct PatternSpec {
     pub regex: String,
 }
 
-/// Builds a normalizer, returning `None` for unsupported types as Go does.
+/// Builds a normalizer, returning `None` for unsupported types.
 pub fn build(spec: &NormalizerSpec) -> Result<Option<Normalizer>, Error> {
     let mut nodes = 0usize;
     build_bounded(spec, 0, &mut nodes)

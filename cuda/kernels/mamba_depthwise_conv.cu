@@ -3,7 +3,6 @@
 extern "C" {
 
 // Mamba depthwise 1D convolution kernel.
-// Mirrors mambaDepthwiseConv in internal/backend/simd/mamba.go.
 //
 // For each channel c in [0, channels):
 //   sum = bias[c] (if has_bias != 0, else 0)

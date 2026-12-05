@@ -1,10 +1,10 @@
-//! Rust self-baseline: the greedy tokens and logits hashes of the small model.
+//! Self-baseline: the greedy tokens and logits hashes of the small model.
 //!
-//! This pins the forward pass against the last committed Rust run rather than
-//! against Go. Same prompt, same greedy continuation, same `f32` bits on every
-//! logits row. A change to floating-point order, a weight layout change or a
-//! widened decode path moves a hash; a change that keeps the arithmetic moves
-//! nothing. Comparison with Go lives behind `--features full-parity`.
+//! This pins the forward pass against the last committed run. Same prompt,
+//! same greedy continuation, same `f32` bits on every logits row. A change to
+//! floating-point order, a weight layout change or a widened decode path moves
+//! a hash; a change that keeps the arithmetic moves nothing. Full-corpus
+//! parity tests live behind `--features full-parity`.
 //!
 //! The baseline is [`BASELINE`], and regenerating it is a deliberate step:
 //!

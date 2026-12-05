@@ -1,30 +1,20 @@
 //! Batched prompt prefill for the dense and LFM2/LFM3-hybrid decoders.
 //!
-//! Port of the Go reference's batched prefill path:
-//!
-//! - `runtime_prefill.go` `prefillTokens` (the entry point and its fallback);
-//! - `runtime_batch.go` `batchIneligibleReason`, `sizeBatchScratch`,
-//!   `batchPrefillChunk.forEachRow`, `projectRowsWithQuant`,
-//!   `addBlockResidual`, `finishLogits`, and the chunk loop;
-//! - `attn_batch.go` `attentionBlock`, `activateFFNRow`, `batchLayerRoPE`;
-//! - `shortconv.go` `shortConvBlock`.
-//!
-//! Two invariants are preserved exactly:
+//! Two invariants are preserved:
 //!
 //! - The support gate is evaluated against the whole prompt before the first
 //!   KV store, so a refusal is always reversible and the caller can fall back
 //!   to the per-token path. Everything the gate refuses takes that path; the
 //!   decision is recorded in [`crate::forward::Model::prefill_stats`] and
 //!   counted by [`crate::forward::Model::prefill_fallback_count`].
-//! - Each chunk runs the same projection dispatcher Go uses: small-batch BF16,
+//! - Each chunk runs the same projection dispatcher: small-batch BF16,
 //!   cached/packed 4-bit quantized GEMM, the tiled `gemm_par_wt`, or one
-//!   matvec per row. The thresholds are Go's, so the result matches the
-//!   reference at every batch size. They are also why Go's BF16 output changes
-//!   in the last bits above the 16-row small-batch threshold: the two kernels
-//!   order one output's sum differently. That quirk is preserved, not fixed.
+//!   matvec per row. The BF16 output changes in the last bits above the
+//!   16-row small-batch threshold because the two kernels order one output's
+//!   sum differently; that threshold behaviour is preserved.
 //!
 //! `Scratch` is sized once from the chunk capacity when the model is built;
-//! one chunk reuses it for every position, like Go's `sizeBatchScratch`.
+//! one chunk reuses it for every position.
 //!
 //! Attention inside a chunk runs tiled ([`attend_rows`]): rows of consecutive
 //! positions share one K-row conversion and one V-row read, and tiles run in
@@ -105,8 +95,8 @@ pub(crate) fn env_max_batch() -> usize {
     max_batch_from(std::env::var(MAX_BATCH_ENV).ok().as_deref())
 }
 
-/// `cpuBatchedPrefillEnabled`: enabled by default; `0`/`false`/`off`/`no`
-/// disables it. The string list is Go's, including `n`.
+/// Enabled by default; `"0"`, `"f"`, `"false"`, `"off"`, `"no"`, or `"n"`
+/// disables it.
 pub(crate) fn env_enabled() -> bool {
     match std::env::var(ENABLED_ENV) {
         Ok(value) => !matches!(
@@ -157,8 +147,8 @@ pub(crate) struct BatchScratch {
 }
 
 impl BatchScratch {
-    /// `sizeBatchScratch`. Returns `None` when the hidden width is missing, as
-    /// Go leaves `MaxBatch` at zero in that case.
+    /// Allocate scratch buffers. Returns `None` when the hidden width is
+    /// missing (in which case `max_batch` is left at zero).
     pub(crate) fn new(instance: &Instance, max_batch: usize) -> Option<Self> {
         let hidden = instance.config.embedding_length;
         if hidden == 0 {
@@ -242,7 +232,7 @@ fn batch_projectable(weight: &Weight) -> bool {
         || (!weight.raw().is_empty() && weight.mat().dtype.requires_aligned64())
 }
 
-/// `batchLayerIneligible`. `ffn_width` is layer 0's FFN width, as in Go.
+/// Layer eligibility check. `ffn_width` is layer 0's FFN width.
 ///
 /// A layer with no rotation, and a layer whose Q/K/V projections carry a bias,
 /// are batched rather than refused: [`attention_block`] skips the rotation and
@@ -256,7 +246,7 @@ fn batch_layer_ineligible(instance: &Instance, index: usize, ffn_width: usize) -
     let why = |message: &str| format!("layer {index}: {message}");
 
     if layer.mamba.is_some() {
-        // Go's batched path has no Mamba block and its gate refuses the layer.
+        // The batched path has no Mamba block, so the gate refuses the layer.
         return Some(why("mamba block"));
     }
     if layer.layer_scale != 1.0 {
@@ -310,8 +300,8 @@ fn batch_layer_ineligible(instance: &Instance, index: usize, ffn_width: usize) -
     }
 
     if layer.delta_net.is_some() {
-        // The batched path has no Gated DeltaNet block; Go's gate also refuses
-        // it (it is recurrent without a short-conv block).
+        // The batched path has no Gated DeltaNet block, so the gate refuses it
+        // (it is recurrent without a short-conv block).
         return Some(why(
             "gated deltanet layer runs the exact token-by-token path",
         ));
@@ -492,9 +482,8 @@ pub(crate) fn ineligible_reason(
     let chunk = n.min(max_batch);
     let q_dim = instance.head_count * instance.head_dim;
     let kv_stride = instance.max_kv_stride;
-    // The buffers are allocated at exactly this capacity, so the check below
-    // mirrors Go's and documents the invariant rather than guarding a runtime
-    // allocation.
+    // The buffers are allocated at this capacity, so the check below
+    // documents the invariant rather than guarding a runtime allocation.
     let need = chunk
         .checked_mul(hidden)
         .zip(chunk.checked_mul(q_dim))
@@ -510,7 +499,7 @@ pub(crate) fn ineligible_reason(
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// Which rows of a chunk produce logits (Go's `logitEmit`).
+/// Which rows of a chunk produce logits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Emit {
     None,
@@ -587,9 +576,9 @@ pub(crate) fn prefill(
         return Ok(last);
     }
 
-    // Pre-flight every KV slot the prompt will touch, exactly as Go does. This
-    // only allocates backing storage; no cache contents change, so a later
-    // error could still be surfaced without pretending the prompt ran.
+    // Pre-flight every KV slot the prompt will touch. This only allocates
+    // backing storage; no cache contents change, so a later error could still
+    // be surfaced without pretending the prompt ran.
     let start_pos = model.pos;
     preflight_caches(&mut model.instance, start_pos, tokens.len());
 
@@ -632,8 +621,8 @@ pub(crate) fn prefill(
     }
 }
 
-/// Whether a causal batch of `n` tokens would run the batched path right now.
-/// Go's `CanBatchForward`; `n == 0` is refused.
+/// Whether a causal batch of `n` tokens would run the batched path right now;
+/// `n == 0` is refused.
 pub fn can_batch(model: &Model, n: usize) -> bool {
     if n == 0 || model.batch.is_none() {
         return false;
@@ -650,8 +639,8 @@ pub fn can_batch(model: &Model, n: usize) -> bool {
     .is_none()
 }
 
-/// Go's `ForwardTokens`: every position's logits, in order, through the batched
-/// path when eligible and the exact per-token path otherwise.
+/// Every position's logits, in order, through the batched path when eligible
+/// and the exact per-token path otherwise.
 pub(crate) fn forward_tokens(
     model: &mut Model,
     tokens: &[i32],
@@ -701,10 +690,10 @@ pub(crate) fn forward_tokens(
     Ok(rows)
 }
 
-/// Go's `ForwardBlockNonCausal`: one block at `Pos..Pos+n-1` where every row
-/// attends to the cached context and to all block rows. The block's K/V rows are
-/// written to the cache but `Pos` is left unchanged, so the next store at those
-/// positions replaces them. Returns every row's logits and final residual.
+/// Non-causal block at `Pos..Pos+n-1` where every row attends to the cached
+/// context and to all block rows. The block's K/V rows are written to the cache
+/// but `Pos` is left unchanged, so the next store at those positions replaces
+/// them. Returns every row's logits and final residual.
 #[allow(clippy::type_complexity)]
 pub(crate) fn block_non_causal(
     model: &mut Model,
@@ -758,8 +747,8 @@ pub(crate) fn block_non_causal(
     }
     let start_pos = model.pos;
     preflight_caches(&mut model.instance, start_pos, n);
-    // The draft path runs even when batched prefill is disabled, exactly as
-    // Go's ForwardBlockNonCausal does; allocate a local chunk buffer then.
+    // The draft path runs even when batched prefill is disabled; allocate a
+    // local chunk buffer then.
     let mut local;
     let result = {
         let Model {
@@ -808,8 +797,7 @@ pub(crate) fn block_non_causal(
     Ok(rows)
 }
 
-/// Why a non-causal block of `n` tokens cannot run (Go's
-/// `batchIneligibleReasonMode(tokens, true)`). Used at draft load time.
+/// Why a non-causal block of `n` tokens cannot run. Used at draft load time.
 pub(crate) fn block_non_causal_ineligible(model: &Model, n: usize) -> Option<String> {
     if n < 2 || n > model.max_batch {
         return Some(format!(
@@ -831,8 +819,7 @@ pub(crate) fn block_non_causal_ineligible(model: &Model, n: usize) -> Option<Str
     non_causal_ineligible(&model.instance)
 }
 
-/// Layer features a non-causal block does not reproduce (Go's
-/// `nonCausalIneligible`).
+/// Layer features a non-causal block does not support.
 fn non_causal_ineligible(instance: &Instance) -> Option<String> {
     for (index, layer) in instance.layers.iter().enumerate() {
         let why = |what: &str| format!("layer {index}: {what}");
@@ -879,7 +866,7 @@ fn preflight_caches(instance: &mut Instance, start_pos: usize, n: usize) {
 }
 
 /// Record one layer's residual rows into the tap buffer. Disabled capture is a
-/// length check, as in Go.
+/// slot lookup check.
 fn capture_tap_batch(taps: &mut HiddenTaps, layer: i32, rows: usize, x: &[f32], hidden: usize) {
     let slot = taps.slot_for(layer);
     if slot < 0 {
@@ -956,7 +943,7 @@ fn batch_head_rows(weight: &Weight, n: usize) -> bool {
     )
 }
 
-/// Apply the LM-head multiplier and final softcap (Go's `finishLogits`).
+/// Apply the LM-head multiplier and final softcap.
 fn finish_logits(config: &ForwardConfig, logits: &mut [f32]) {
     if config.lm_head_multiplier != 0.0 && config.lm_head_multiplier != 1.0 {
         let scale = config.lm_head_multiplier;
@@ -1236,8 +1223,8 @@ pub(crate) fn project_batch(
     }
 }
 
-/// `projectRowsWithQuant`: small-batch BF16, batched quantized, tiled GEMM, or
-/// one matvec per row, in Go's order.
+/// Project rows: small-batch BF16, batched quantized, tiled GEMM, or one
+/// matvec per row, in dispatch priority order.
 pub(crate) fn project_rows(
     dst: &mut [f32],
     weight: &Weight,
@@ -1486,8 +1473,8 @@ fn attention_block(
 
     // Position t lives in cache slot t%cacheLen. Storing every row before
     // attending is only equivalent while the chunk does not wrap the ring;
-    // once it wraps, interleave store and attend per row, as Go does. A
-    // non-causal block refuses a wrapping chunk before it reaches here.
+    // once it wraps, interleave store and attend per row. A non-causal block
+    // refuses a wrapping chunk before it reaches here.
     if non_causal {
         for r in 0..n {
             store_row(instance, index, start_pos, r, kv_stride, &k[..], &v[..]);

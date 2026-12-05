@@ -11,7 +11,7 @@ use crate::activations::{exact_sigmoid, sigmoid};
 /// Which sigmoid the router applies to its logits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouterScore {
-    /// The fast approximation the Go-derived architectures use.
+    /// The fast approximation used by the decoder architectures.
     FastSigmoid,
     /// The exact exponential the reference comparisons use.
     ExactSigmoid,
@@ -35,8 +35,8 @@ impl RouterScore {
 /// behaviour; callers pre-fill zero weights and skip them.
 ///
 /// `norm_eps` is added to the denominator before the weights are normalised.
-/// The HF references divide by `sum + 1e-6`; the Go-derived ones divide by the
-/// sum alone, which is `norm_eps` 0.
+/// Some architectures' HF references divide by `sum + 1e-6`; the rest divide by
+/// the sum alone, which is `norm_eps` 0.
 #[allow(clippy::too_many_arguments)]
 pub fn select_routed_experts(
     logits: &[f32],

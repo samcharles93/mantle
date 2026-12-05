@@ -66,8 +66,8 @@ __host__ int mantleCudaShortConvDepthwise(
 
 // Depthwise short-conv with the host's separate multiply and add.
 //
-// The kernel above lets nvcc contract `sum += kw * v` into FFMA. Go's dense
-// short-conv fallback (a recurrent layer with a BF16/F32 projection) runs the
+// The kernel above lets nvcc contract `sum += kw * v` into FFMA. The dense
+// short-conv host fallback (a recurrent layer with a BF16/F32 projection) runs the
 // same arithmetic on the host, where the product and the add are two roundings.
 // This variant pins `__fmul_rn` / `__fadd_rn` so a dense layer can stay on the
 // device and still match the reference bit for bit.

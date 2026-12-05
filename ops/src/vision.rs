@@ -1,5 +1,4 @@
-//! Image and video preprocessing for patch-based vision towers, ported from
-//! `internal/backend/simd/vision_image.go`.
+//! Image and video preprocessing for patch-based vision towers.
 //!
 //! Decoding produces channel-first RGB8; `patchify` cuts a grid of square
 //! patches, normalises them and stacks them merge-block-major. Every parameter
@@ -23,8 +22,8 @@
 //!   255, not 0. The committed fixtures are all opaque, so this branch is
 //!   covered with a crafted RGBA PNG instead.
 //! - **`smart_resize` clamps instead of raising when the aspect ratio exceeds
-//!   200.** HF raises; the Go reference returns the input size and the runtime
-//!   keeps going. This is a deliberate deviation from HF.
+//!   200.** HF raises; this returns the input size and the runtime keeps
+//!   going. This is a deliberate deviation from HF.
 //! - **Merge-block-major patch order is load-bearing in three places**: the row
 //!   order in [`patchify`], the block and in-block offsets the row writer
 //!   derives from them, and the video header of segment, then block, then
@@ -36,19 +35,19 @@
 //! - **Every video frame must resize to one shape**, else the call is an error.
 //!   The patch grid is shared by all segments, so a differing frame has
 //!   nowhere to go.
-//! - **JPEG decode is not bit-comparable to the Go reference.** PNG goes
+//! - **JPEG decode is not bit-comparable to the reference fixtures.** PNG goes
 //!   through integer arithmetic on both sides and is bit-exact; JPEG does not,
-//!   because `jpeg-decoder`'s integer IDCT rounds differently from Go's (a
-//!   grayscale probe differs by at most 1 per channel) and its 4:2:0 chroma
-//!   upsampling differs from Go's fancy upsampling. The tests below measure the
-//!   gap on a committed probe and bound it. The decoder covers the formats the
+//!   because `jpeg-decoder`'s integer IDCT rounds differently (a grayscale
+//!   probe differs by at most 1 per channel) and its 4:2:0 chroma upsampling
+//!   differs from fancy upsampling. The tests below measure the gap on a
+//!   committed probe and bound it. The decoder covers the formats the
 //!   reference emits, 8-bit RGB and grayscale; CMYK and 16-bit grayscale are
 //!   refused rather than decoded through a different colour convention.
 
 use std::io::Cursor;
 
 /// Preprocessing parameters: the subset of the vision config this module
-/// reads (`core.VisionConfig` in the Go reference).
+/// reads.
 #[derive(Clone, Debug)]
 pub struct PreprocessConfig {
     pub in_channels: usize,
@@ -110,7 +109,7 @@ fn decode_png(raw: &[u8]) -> Result<RgbImage, String> {
     Ok(compose_rgb8(&samples, channels, height, width))
 }
 
-/// Widens PNG samples to 16 bits, which is the range Go's `RGBA()` returns.
+/// Widens PNG samples to 16 bits.
 fn expand_png_samples(
     data: &[u8],
     color_type: png::ColorType,
@@ -167,9 +166,9 @@ fn decode_jpeg(raw: &[u8]) -> Result<RgbImage, String> {
 
 /// Composites one non-premultiplied 16-bit channel over white.
 ///
-/// Go premultiplies in integer arithmetic (`c*a/0xffff`, truncating) and only
-/// then builds the float, so the composite has to truncate at the same place
-/// or a rounding case lands one LSB off.
+/// Premultiplies in integer arithmetic (`c*a/0xffff`, truncating) before
+/// building the float, so the composite truncates at the right place rather
+/// than landing one LSB off.
 fn composite_over_white(channel: u16, alpha: u16) -> u8 {
     let premultiplied = u64::from(channel) * u64::from(alpha) / 0xffff;
     let alpha = f64::from(alpha) / 65535.0;
@@ -208,7 +207,7 @@ fn compose_rgb8(samples: &[u16], channels: usize, height: usize, width: usize) -
 /// scale to fit `[min_pixels, max_pixels]` preserving the aspect ratio.
 ///
 /// Above a 200:1 aspect ratio HF raises and this clamps to the input size,
-/// which is a deliberate deviation from HF that the Go reference made first.
+/// which is a deliberate deviation from HF.
 fn smart_resize(
     height: usize,
     width: usize,
@@ -609,12 +608,11 @@ pub fn process_video_frames(
 
 #[cfg(test)]
 mod tests {
-    // Vision preprocessing against the Go reference's dumped fixtures, copied into
-    // `rust/testdata/vision/` from `internal/backend/simd/testdata/` because the
-    // cutover deletes the Go tree. The image path is integer arithmetic until the
-    // final normalise, so the gates are bit equality, not a tolerance. Each prints
-    // the measured difference beside the error of a deliberately wrong variant, so
-    // the comparison is shown to discriminate rather than merely pass.
+    // Vision preprocessing against dumped reference fixtures. The image path is
+    // integer arithmetic until the final normalise, so the gates are bit
+    // equality, not a tolerance. Each prints the measured difference beside the
+    // error of a deliberately wrong variant, so the comparison is shown to
+    // discriminate rather than merely pass.
     //
     // What the fixtures cannot see: `lfm3vl_test_256.png` and all four video frames
     // are already inside `[min_pixels, max_pixels]`, so they never enter the
@@ -751,7 +749,7 @@ mod tests {
         },
     ];
 
-    /// Go's `resizeBicubicUInt8` replaced by a bilinear kernel, to show the gate
+    /// Bicubic resize replaced by a bilinear kernel, to show the gate
     /// separates the two.
     fn resize_bilinear_u8(
         pixels: &[u8],
@@ -787,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn resized_pixels_match_go_byte_for_byte() {
+    fn resized_pixels_match_reference_byte_for_byte() {
         let config = lfm3vl_config();
         let factor = config.patch_size * config.merge_size;
         for case in IMAGE_CASES {
@@ -861,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn image_patch_vectors_match_go_bit_for_bit() {
+    fn image_patch_vectors_match_reference_bit_for_bit() {
         let config = lfm3vl_config();
         for case in IMAGE_CASES {
             let got = process_images(&[read_fixture(case.png)], &config).expect("preprocess");
@@ -886,7 +884,7 @@ mod tests {
     }
 
     #[test]
-    fn video_frames_match_go_bit_for_bit() {
+    fn video_frames_match_reference_bit_for_bit() {
         let config = lfm3vl_config();
         let frames: Vec<Vec<u8>> = (0..4)
             .map(|index| read_fixture(&format!("lfm3vl_video_frame{index}.png")))
@@ -1029,7 +1027,7 @@ mod tests {
             (992, 992),
             "downscale to the longest edge"
         );
-        // HF raises above 200:1; the Go reference returns the input untouched.
+        // HF raises above 200:1; this returns the input untouched.
         assert_eq!(resize(10, 4000), (10, 4000), "aspect clamp, not an error");
         assert_eq!(resize(4000, 19), (4000, 19), "200:1 in the other direction");
     }
@@ -1051,8 +1049,7 @@ mod tests {
     #[test]
     fn alpha_composites_over_white() {
         // HF's convert_to_rgb pastes onto white; a transparent pixel is 255, not 0.
-        // The four expectations below are what the Go reference's decodeImageRGB
-        // returns for the same pixels, captured from a run of its compositor.
+        // Expected RGB values for the four test pixels after compositing.
         let pixels = [
             [0, 0, 0, 0],
             [255, 0, 0, 255],
@@ -1085,17 +1082,17 @@ mod tests {
 
     /// The most a JPEG decode may differ from the reference, per channel.
     ///
-    /// Measured on `probe_16x16.jpg` against Go's `decodeImageRGB`: max|diff| 3,
-    /// with 429 of 768 channels differing at all. Two causes, neither of them
+    /// Measured on `probe_16x16.jpg` against the reference fixture: max|diff|
+    /// 3, with 429 of 768 channels differing at all. Two causes, neither of them
     /// avoidable through the approved `jpeg-decoder` crate: its integer IDCT
-    /// rounds differently from Go's (a grayscale probe differs by at most 1), and
-    /// its 4:2:0 chroma upsampling differs from Go's fancy upsampling. On a
-    /// deliberately high-frequency 7x5 probe the same two effects reach 29.
-    /// Every other gate in this file runs on PNG, which is bit-exact.
+    /// rounds differently (a grayscale probe differs by at most 1), and its
+    /// 4:2:0 chroma upsampling differs from fancy upsampling. On a deliberately
+    /// high-frequency 7x5 probe the same two effects reach 29. Every other gate
+    /// in this file runs on PNG, which is bit-exact.
     const JPEG_PIXEL_BOUND: u8 = 3;
 
     #[test]
-    fn jpeg_decode_tracks_go_within_the_decoder_gap() {
+    fn jpeg_decode_tracks_reference_within_the_decoder_gap() {
         let image = decode_image_rgb(&read_fixture("probe_16x16.jpg")).expect("decode jpeg");
         let meta = read_meta("probe_16x16_rgb.json");
         let (height, width) = (

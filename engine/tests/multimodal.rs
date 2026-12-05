@@ -1,8 +1,8 @@
 //! Gates the media prompt path end to end: tower encode, placeholder
 //! expansion, and the embedding splice into a real prefill.
 //!
-//! Two HF reference fixtures, both produced by transformers rather than by
-//! either implementation, carry the prompt a media request becomes:
+//! Two HF reference fixtures, both produced by transformers, carry the prompt
+//! a media request becomes:
 //!
 //! - `testdata/vision/lfm3vl_reference.json` on `LFM3-VL-2B.mcf`: the
 //!   `image_256` and `video_4frames` cases, whose tokens hold the expanded
@@ -14,7 +14,7 @@
 //! tokens with the media block between the outermost vision markers collapsed to
 //! its single placeholder. Expansion has to reproduce the fixture's tokens
 //! exactly, then the spliced prefill has to reproduce its last-position logits
-//! and its greedy continuation at the Go reference test's 2e-3.
+//! and its greedy continuation within 2e-3.
 //!
 //! The gate prints its own separation: the same splice with the media rows in
 //! reverse order, and the count mismatches that must be errors rather than
@@ -41,11 +41,11 @@ use mantle_tokenizer::Tokenizer;
 use mantle_tokenizer::from_mcf::{TokenizerPaths, load_tokenizer_bytes};
 use serde::Deserialize;
 
-/// Last-position logit tolerance, from the Go reference test, which splits it:
-/// bf16 weights computed in f32 on both sides give ~2e-5 on a text-only prompt,
-/// while an audio prompt adds the tower's f32 drift through the spliced rows and
-/// reaches ~1.2e-2 with 38 of them, so Go allows 2e-2 there. Both are still more
-/// than a thousand times below the error a structural bug produces.
+/// Last-position logit tolerance, split by prompt kind: bf16 weights computed
+/// in f32 on both sides give ~2e-5 on a text-only prompt, while an audio prompt
+/// adds the tower's f32 drift through the spliced rows and reaches ~1.2e-2 with
+/// 38 of them, so 2e-2 is allowed there. Both are still more than a thousand
+/// times below the error a structural bug produces.
 const TEXT_LOGIT_TOLERANCE: f32 = 2e-3;
 const AUDIO_LOGIT_TOLERANCE: f32 = 2e-2;
 
@@ -243,8 +243,8 @@ fn check_case(
         .prefill_embeds(&expanded.tokens, &expanded.embeds)
         .unwrap_or_else(|error| panic!("{}: prefill: {error}", case.name));
     let diff = top_logit_diff(&logits, case);
-    // Go raises the bound for a prompt that spliced tower rows, because the
-    // tower's own f32 drift rides into the decoder. Same split here.
+    // The bound is raised for a prompt that spliced audio tower rows, because the
+    // tower's own f32 drift rides into the decoder.
     let tolerance = if case.name.starts_with("audio") {
         AUDIO_LOGIT_TOLERANCE
     } else {

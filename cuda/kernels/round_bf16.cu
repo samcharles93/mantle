@@ -4,7 +4,6 @@ extern "C" {
 
 // In-place BF16 rounding: truncates each float32 element to BF16 precision
 // using round-to-nearest-even (banker's rounding).
-// This matches the Go implementation in internal/model/float.go:RoundFloat32ToBF16.
 __global__ void round_bf16_inplace_f32_kernel(float* __restrict__ data, int n) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < (size_t)n) {

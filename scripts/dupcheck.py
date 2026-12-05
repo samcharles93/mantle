@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Find duplicated function bodies in the Rust and CUDA sources.
 
-This is mantle's analogue of golangci-lint's `dupl`, which the archie repos run.
 It exists because `cargo clippy` has no clone detection at all and works one
 crate at a time, so the copies that matter here (a helper reimplemented in
 `engine` that already lives in `ops`, or in a `.cu` next to its Rust original)

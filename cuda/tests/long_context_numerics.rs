@@ -183,7 +183,7 @@ fn rope_matches_the_cpu_path_at_long_positions() {
     };
     let x0 = fill(n_heads * head_dim, 3);
 
-    // Position 7 keeps the short-context case the Go fixtures used to cover.
+    // Position 7 covers the short-context baseline alongside the long-context cases.
     for pos in [7, LONG_POSITIONS[0], LONG_POSITIONS[1]] {
         // apply_rope_inplace
         let mut device = upload_f32(&cuda, &x0);

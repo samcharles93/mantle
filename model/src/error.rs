@@ -4,12 +4,12 @@ use std::fmt;
 
 /// Failure modes of the model config layer.
 ///
-/// The variants keep the Go reference's distinctions so callers can classify a
-/// failure (the fixture generator and the graph layer both do this) without
-/// matching on message text.
+/// The variants keep distinct failure modes so callers can classify a failure
+/// (the fixture generator and the graph layer both do this) without matching on
+/// message text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelError {
-    /// JSON that the Go decoder would also reject, or a shape mismatch.
+    /// Invalid JSON or a shape mismatch.
     Json(String),
     /// `intermediate_size` was neither a JSON integer nor an integer array.
     FlexInt(String),
@@ -73,7 +73,7 @@ impl fmt::Display for ModelError {
 
 impl std::error::Error for ModelError {}
 
-/// Formats a slice of strings the way Go's `%v` prints a `[]string`.
+/// Formats a slice of strings as `[a b c]`.
 fn format_string_slice(items: &[String]) -> String {
     let mut out = String::from("[");
     for (index, item) in items.iter().enumerate() {

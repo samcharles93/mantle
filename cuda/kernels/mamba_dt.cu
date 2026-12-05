@@ -4,8 +4,8 @@ extern "C" {
 
 // dt[i] = clamp(softplus(dt[i] + bias[i]), t_min, t_max), then if
 // (t_floor > 0 && dt[i] < t_floor) dt[i] = t_floor.
-// Mirrors the dt preprocessing in internal/backend/simd/mamba.go before
-// the selective-SSM scan. Grid-stride loop tolerates small launch configs.
+// Preprocesses dt before the selective-SSM scan. Grid-stride loop tolerates
+// small launch configs.
 //
 // softplus(x) = log1p(exp(x)) computed stably: for x > 20, softplus(x) ~= x.
 

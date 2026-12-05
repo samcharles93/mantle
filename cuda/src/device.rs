@@ -1,14 +1,12 @@
 //! Device-resident model weights and the dense/hybrid decode path.
 //!
 //! Milestones A and B of the CUDA host layer. The model runs entirely on
-//! device, following the per-layer order of `engine::forward` and the kernel
-//! selection of the Go reference's CUDA fast paths (`internal/backend/cuda`):
+//! device, following the per-layer order of `engine::forward` and the CUDA
+//! fast-path kernel selection:
 //!
-//! - dense BF16/F32 projections use `cublasGemmEx`, exactly as Go's
-//!   `projectInto` / `FFNBlock`;
+//! - dense BF16/F32 projections use `cublasGemmEx`;
 //! - cached int8 weights use `mantleCudaQuantMatVecInt8BlocksF32`, with the
-//!   fused multi-segment launch for attention Q|gate|K|V and FFN up|gate
-//!   (Go's `tryFusedAttnProjections` / `runQuantFFNDirect`);
+//!   fused multi-segment launch for attention Q|gate|K|V and FFN up|gate;
 //! - raw `q4` / `k4` weights use `mantleCudaQuantMatVecQ4F32` /
 //!   `mantleCudaQuantMatVecK4F32` on the on-disk payload, no int8 expansion;
 //! - the LFM2/LFM3 short-conv block uses `mantleCudaShortConvDepthwise`.
@@ -31,9 +29,8 @@
 //! per routed layer; the experts never cross the bus.
 //!
 //! The token embedding is deliberately not resident: one row is produced on the
-//! host per token (exactly Go's `Embeddings.RowTo`) and queued to the device.
-//! That matches the reference bit for bit, keeps quantized embedding tables off
-//! the device, and costs one asynchronous 8 KiB copy per token.
+//! host per token and queued to the device. That keeps quantized embedding
+//! tables off the device and costs one asynchronous 8 KiB copy per token.
 //!
 //! # Synchronisation
 //!
@@ -197,14 +194,14 @@ fn quant_error(tensor: &str, message: impl Into<String>) -> DeviceError {
 /// Which cached-int8 decode kernel a device model runs.
 ///
 /// The two are separate numeric contracts (ADR-010). [`Self::Exact`] is the
-/// reference kernel: one warp per row with a per-element float fold, bit
-/// identical to Go CUDA. [`Self::Fast`] quantizes each activation to int8 per
-/// 32-element block and dots it against the int8 weights with `__dp4a`; the
-/// integer dots are exact, but the activation quantization and the per-lane
-/// float fold are not, so logits differ in the low bits.
+/// reference kernel: one warp per row with a per-element float fold.
+/// [`Self::Fast`] quantizes each activation to int8 per 32-element block and
+/// dots it against the int8 weights with `__dp4a`; the integer dots are exact,
+/// but the activation quantization and the per-lane float fold are not, so
+/// logits differ in the low bits.
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub enum Int8Decode {
-    /// Bit-identical to Go CUDA.
+    /// Reference per-element float-fold kernel.
     Exact,
     /// int8 `__dp4a` decode with per-block activation quantization.
     #[default]
@@ -746,11 +743,11 @@ struct DeviceAttention {
 
 /// The LFM2/LFM3 short-conv block of one recurrent layer.
 ///
-/// Go's `ShortConvBlock` fast path is quantized-only: a dense BF16/F32 in- or
-/// out-projection makes `ensureQuantMat` fail and the reference runs the
-/// depthwise stage on the host with separate multiply and add. The ordinary
-/// CUDA kernel contracts those into FMA, a different rounding, so `exact`
-/// selects the non-contracting kernel for the dense case. Both stay on device.
+/// The short-conv fast path is quantized-only: a dense BF16/F32 in- or
+/// out-projection runs the depthwise stage with separate multiply and add
+/// (matching the host fallback). The ordinary CUDA kernel contracts those into
+/// FMA, a different rounding, so `exact` selects the non-contracting kernel for
+/// the dense case. Both stay on device.
 struct DeviceShortConv {
     /// Row-major `[embd, klen]` f32, uploaded once.
     kernel: DeviceBuffer,
@@ -1502,7 +1499,7 @@ impl DeviceModel {
 
     /// Copies rows `[0, rows)` of `layer`'s f16 K/V cache to the host.
     ///
-    /// Diagnostic only; used by the parity tests to compare against Go.
+    /// Diagnostic only; used by tests to inspect the device KV cache.
     /// Returns [`DeviceError::Unsupported`] when the cache uses Q8 storage.
     pub fn kv_snapshot(
         &self,
@@ -1539,8 +1536,7 @@ impl DeviceModel {
         Ok((k, v))
     }
 
-    /// Produce one embedding row on the host, exactly as Go's `RowTo` does,
-    /// and queue it into `scratch.x`.
+    /// Produce one embedding row on the host and queue it into `scratch.x`.
     fn load_embedding_row(&mut self, token: u32) -> Result<(), DeviceError> {
         let mut row = std::mem::take(&mut self.host_token_row);
         // Queued on the stream; the next synchronisation is the sampling
@@ -1555,8 +1551,8 @@ impl DeviceModel {
         result
     }
 
-    /// Go's `computeGemma4PerLayerInputs`: project the scaled embedding into
-    /// the per-layer input space, add the per-layer token embedding, and scale.
+    /// Compute Gemma 4 per-layer inputs: project the scaled embedding into the
+    /// per-layer input space, add the per-layer token embedding, and scale.
     ///
     /// The per-layer embedding table stays on the host and is decoded one row
     /// per token, so its `[vocab, layers * hidden]` bytes never become device
@@ -1834,7 +1830,7 @@ impl DeviceModel {
 }
 
 /// Fills `row` with the embedding of `token`, widening BF16 and dequantizing
-/// quantized tables exactly as Go's `Mat.RowTo` does.
+/// quantized tables.
 fn host_embedding_row(
     embedding: &Weight,
     token: u32,
@@ -2152,8 +2148,8 @@ fn run_ffn(
     Ok(())
 }
 
-/// Go's `runGemma4FFNBlock` for the dense (non-MoE) branch: the rounded dense
-/// FFN, its residual, the per-layer input residual and the layer scale.
+/// Gemma 4 dense (non-MoE) FFN block: the rounded dense FFN, its residual,
+/// the per-layer input residual, and the layer scale.
 ///
 /// Every step rounds to BF16 where the reference does, and the residual uses
 /// the reference's unit scale rather than `residual_scale`.
@@ -2495,8 +2491,8 @@ fn run_delta_net(
 }
 
 /// Whether the depthwise stage must use the host's non-contracting arithmetic.
-/// Go's device fast path needs both projections quantized; one dense projection
-/// makes `ensureQuantMat` fail and the reference runs the host convolution.
+/// The fast path requires both projections to be quantized; a dense projection
+/// falls back to non-contracting host-equivalent arithmetic.
 fn shortconv_is_exact(conv: &mantle_engine::runtime::ShortConvLayer) -> bool {
     let quantized = |weight: &Weight| {
         matches!(
@@ -2544,7 +2540,7 @@ impl Drop for PhaseScope<'_> {
     }
 }
 
-/// The attention half of one layer, in the Go device fast path's order:
+/// The attention half of one layer, in fast-path order:
 /// Q|gate|K|V projections, biases, per-head Q/K/V norms, RoPE, KV store,
 /// attention, output gate, output projection.
 ///
@@ -2570,7 +2566,7 @@ fn run_attention(
     let owns_kv = attention.owns_kv;
     let _p = PhaseScope::new(cuda, Phase::QkvProj);
 
-    // Go fuses Wq|gate|Wk|Wv when every projection is cached int8 with a
+    // Fuse Wq|gate|Wk|Wv when every projection is cached int8 with a
     // common width. The fused kernel is bit-identical to four launches.
     let gate_cached = attention.gate.as_ref().and_then(Resident::cached_int8);
     let compatible = |blocks_per_row: usize| {
@@ -3157,8 +3153,8 @@ fn dense_ffn_weights(
 
 /// The layer whose KV cache this layer reads.
 ///
-/// Go stores the sharing source as `-1` for "none"; the engine keeps it as an
-/// `Option`, so a missing source means the layer owns its cache.
+/// The engine stores the sharing source as an `Option`, so a missing source
+/// means the layer owns its cache.
 fn kv_owner(instance: &Instance, index: usize) -> usize {
     instance.layers[index].shared_kv_source.unwrap_or(index)
 }
@@ -4414,7 +4410,7 @@ fn raw_quant_residency(weight: &Weight, mat: &Mat) -> Result<(ResidentLayout, us
 }
 
 /// Splits a raw q4/k4 payload into its scale, sub-scale and data regions with
-/// the same alignment Go's `parseQ4PayloadView` / `parseK4PayloadView` uses.
+/// the expected payload alignment.
 fn raw_quant_regions<'a>(
     weight: &Weight,
     mat: &'a Mat,
@@ -4669,7 +4665,7 @@ fn upload_layer(
         }),
         None => None,
     };
-    // Go's `usesGemma4BF16Rounding`: the block rounds activations to BF16 when
+    // Gemma 4 BF16 rounding: the block rounds activations to BF16 when
     // it has a per-layer input, an MoE block, or a non-unit layer scale.
     let gemma4_round = ple.is_some() || layer.gemma4_moe.is_some() || layer.layer_scale != 1.0;
     let attn_norm = upload_values(cuda, &layer.attn_norm)?;
@@ -4793,11 +4789,11 @@ fn upload_layer(
         && !(instance.rope_local_only && layer.attn_type == "full_attention");
     // The reference's batched gate: `layer.NoRoPE`, or a RoPE-applying layer
     // whose table is empty or longer than half the head dimension.
-    let go_applies_rope =
+    let host_applies_rope =
         !layer.no_rope && !(instance.rope_local_only && layer.attn_type == "full_attention");
     let prefill_blocker = if layer.no_rope {
         Some(format!("layer {index}: NoRoPE layer"))
-    } else if go_applies_rope && (inv_freq.is_empty() || inv_freq.len() * 2 > layer.head_dim) {
+    } else if host_applies_rope && (inv_freq.is_empty() || inv_freq.len() * 2 > layer.head_dim) {
         Some(format!(
             "layer {index}: RoPE table of {} entries does not fit head dimension {}",
             inv_freq.len(),
@@ -4897,8 +4893,7 @@ fn upload_layer(
 // Host-side helpers
 // ---------------------------------------------------------------------------
 
-/// Copies one dense embedding row into `out`, widening BF16 exactly as Go's
-/// `Mat.RowTo` does.
+/// Copies one dense embedding row into `out`, widening BF16 to f32.
 fn copy_dense_row(mat: &Mat, row: usize, out: &mut [f32]) -> Result<(), DeviceError> {
     if row >= mat.rows || out.len() < mat.cols {
         return Err(shape(
@@ -4992,7 +4987,7 @@ mod tests {
     };
 
     #[test]
-    fn cuda_graph_env_switch_matches_go() {
+    fn cuda_graph_env_switch_parses_disable_values() {
         assert!(graphs_env_enabled(None));
         assert!(!graphs_env_enabled(Some("0")));
         assert!(!graphs_env_enabled(Some("false")));

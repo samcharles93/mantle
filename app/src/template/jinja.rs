@@ -545,10 +545,10 @@ fn to_json(value: &MjValue) -> Option<String> {
         return Some(value.is_true().to_string());
     }
     if let Some(number) = value.as_i64() {
-        return crate::template::value::go_json_number(number as f64).ok();
+        return crate::template::value::json_number(number as f64).ok();
     }
     if let Ok(number) = f64::try_from(value.clone()) {
-        return crate::template::value::go_json_number(number).ok();
+        return crate::template::value::json_number(number).ok();
     }
     if let Ok(items) = value.try_iter() {
         let rendered: Vec<String> = items.filter_map(|item| to_json(&item)).collect();

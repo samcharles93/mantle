@@ -1,7 +1,5 @@
 //! Tokenizer metadata (`TokenizerConfig` and `tokenizer_config.json`).
 //!
-//! The Go struct also carries unused `Model`, `Pre`, `Merges` and `TokenTypes`
-//! fields that `ParseHFTokenizerConfigBytes` never populates; they are omitted.
 //! Chat template rendering is out of scope, but the raw template string is kept
 //! so the prompt builder can use it later.
 
@@ -10,7 +8,7 @@
 pub struct TokenizerConfig {
     pub add_bos: bool,
     pub add_eos: bool,
-    /// `-1` in Go's `int` fields is represented as `None`.
+    /// `None` when unset or `-1`.
     pub bos_token_id: Option<u32>,
     pub eos_token_id: Option<u32>,
     pub pad_token_id: Option<u32>,
@@ -20,10 +18,10 @@ pub struct TokenizerConfig {
     pub chat_template: String,
 }
 
-/// `tokenizer_config.json`, with Go's zero values expressed as `Option`.
+/// `tokenizer_config.json` raw deserialisation fields.
 ///
 /// Field names match the JSON keys exactly; `null` and a missing key both
-/// collapse to `None`, which is what Go's non-pointer fields do for `null`.
+/// collapse to `None`.
 #[derive(Debug, Default, serde::Deserialize)]
 pub(crate) struct RawConfig {
     #[serde(default)]

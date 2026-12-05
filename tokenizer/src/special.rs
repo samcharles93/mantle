@@ -1,12 +1,11 @@
 //! Special-token splitting.
 //!
-//! `splitSpecials` runs before BPE. The Go implementation scans bytes left to
-//! right and, at each position, tests specials sorted by descending byte
-//! length, so a match is leftmost-longest. This module keeps that ordering with
-//! a byte trie instead of a linear scan over (in Gemma's case) 6,500 tokens.
+//! `splitSpecials` runs before BPE, scanning bytes left to right and matching
+//! specials longest-first at each position via a byte trie (handling large
+//! vocabularies such as Gemma's 6,500 tokens).
 //!
-//! The earlier Go bug that short-circuited on `<|` is not reproduced: Gemma's
-//! `<end_of_turn>` style tokens are split the same way as ChatML's `<|im_end|>`.
+//! Both Gemma's `<end_of_turn>` style tokens and ChatML's `<|im_end|>` are
+//! split without requiring a `<|` prefix.
 
 use std::collections::HashMap;
 
@@ -148,7 +147,7 @@ mod tests {
 
     #[test]
     fn gemma_style_tokens_split_without_pipe_prefix() {
-        // Regression guard for the Go `<|` short-circuit bug.
+        // Regression guard: tokens without `<|` prefix must still split.
         let specials = trie(&["<start_of_turn>", "<end_of_turn>"]);
         let parts = split_specials(b"<start_of_turn>user\nHi<end_of_turn>", &specials);
         let got = render(&parts);
@@ -215,7 +214,7 @@ mod tests {
 
     #[test]
     fn specials_are_matched_at_byte_positions_inside_utf8() {
-        // Go scans byte offsets, so a special token can begin mid-sequence in
+        // Scanning byte offsets means a special token can begin mid-sequence in
         // an invalid string. This is preserved even though it looks odd.
         let specials = trie(&["<x>"]);
         let text = b"a\xFF<x>b";

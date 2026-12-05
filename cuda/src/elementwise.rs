@@ -671,7 +671,7 @@ pub fn softmax_rows(
 
 /// In-place logit softcap: `data[i] = tanh(data[i] / softcap) * softcap`.
 ///
-/// A non-positive `softcap` is a no-op, matching the Go layer.
+/// A non-positive `softcap` is a no-op.
 pub fn logit_softcap(cuda: &Cuda, data: &mut DeviceBuffer, softcap: f32) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaLogitSoftcapF32";
     if softcap <= 0.0 {

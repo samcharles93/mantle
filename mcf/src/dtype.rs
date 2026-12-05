@@ -2,11 +2,11 @@
 
 use std::fmt;
 
-/// Tensor element encoding (`TensorDType` in the Go reference).
+/// Tensor element encoding.
 ///
-/// The primitive values are the Go `iota` sequence starting at
-/// `DTypeUnknown = 0`. Quantization dtypes keep their registry values and fit
-/// in a `u8`, matching `QuantRecord.Method`.
+/// Primitive values start at `UNKNOWN = 0` and increment sequentially.
+/// Quantization dtypes keep their registry values and fit in a `u8`, matching
+/// `QuantRecord.method`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DType(pub u16);
 

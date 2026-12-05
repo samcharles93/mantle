@@ -1,5 +1,4 @@
-//! LFM3-VL vision tower and multimodal projector, ported from
-//! `internal/backend/simd/vision_lfm3vl.go`.
+//! LFM3-VL vision tower and multimodal projector.
 //!
 //! A patch payload becomes the text-embedding rows the decoder splices into the
 //! prompt: a linear patchifier, a stack of gated depthwise-convolution and

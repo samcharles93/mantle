@@ -1,10 +1,8 @@
 //! Byte-pair encoding (`HFTokenizer.bpe`).
 //!
-//! The reference computes the pair set as a Go map and repeatedly merges the
-//! pair with the lowest rank. Ranks are assigned in merge-file order and are
-//! unique per pair, so scanning adjacent pairs in word order and keeping the
-//! strictly lowest rank selects the same pair. No map iteration order reaches
-//! the output.
+//! Repeatedly merges the adjacent pair with the lowest rank. Ranks are assigned
+//! in merge-file order and are unique per pair, so scanning adjacent pairs in
+//! word order and keeping the strictly lowest rank is deterministic.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

@@ -3,10 +3,9 @@
 //! The ids in `fixtures/tokenizer_cases.json` are produced by
 //! `tools/gen_hf_fixtures.py`, which reads each model's `tokenizer.json`
 //! straight from its MCF and encodes with the `tokenizers` library. The gate is
-//! HF, not the Go reference: Go's `regexp` has no lookahead, so for patterns
-//! containing `(?!\S)` it substituted a llama.cpp-compatible pattern that
-//! mis-split leading and repeated whitespace, punctuation runs and single
-//! digits (a Go `decimal` fixture even lost its period). Regenerate with:
+//! HF (RE2-style regex engines without lookahead substitute a
+//! llama.cpp-compatible pattern for `(?!\S)`, which mis-splits leading and
+//! repeated whitespace, punctuation runs and single digits). Regenerate with:
 //!
 //! ```sh
 //! cd tokenizer
@@ -68,9 +67,8 @@ struct CaseEntry {
 
 /// Cases where Mantle's tokeniser still differs from HF.
 ///
-/// The fixture ids are produced by `tools/gen_hf_fixtures.py` (HF, not the Go
-/// reference; Go's `regexp` has no lookahead and substituted a llama.cpp
-/// pattern). These cases remain after the first alignment pass: they turn on
+/// The fixture ids are produced by `tools/gen_hf_fixtures.py` against HF.
+/// These cases remain after the first alignment pass: they turn on
 /// emoji sequences (ZWJ, skin-tone, variation selectors), combining marks,
 /// backslash and symbol-run splitting, and Gemma's newline/tab handling in its
 /// Split pattern. Each entry is a working list, not an accepted behaviour; the
@@ -115,7 +113,7 @@ const HF_GAPS: &[(&str, &str)] = &[
 ];
 
 #[test]
-fn id_and_byte_parity_with_go_fixtures() {
+fn id_and_byte_parity_with_fixtures() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fixture_path = manifest.join("fixtures/tokenizer_cases.json");
     let Ok(raw) = std::fs::read(&fixture_path) else {

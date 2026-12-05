@@ -1,4 +1,4 @@
-//! Mantle model config layer, ported from `internal/model`.
+//! Mantle model config layer.
 //!
 //! Scope: HF `config.json` parsing with its `text_config` merge and rope
 //! profile synthesis, `processor_config.json` parsing for multimodal
@@ -8,7 +8,6 @@
 
 pub mod arch;
 pub mod error;
-pub mod gomath;
 pub mod inkling;
 pub mod inventory;
 pub mod modelspec;

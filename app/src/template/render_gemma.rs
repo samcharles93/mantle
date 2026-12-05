@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use crate::template::error::{GemmaError, RenderError};
 use crate::template::render::RenderResult;
 use crate::template::types::{Message, RenderOptions};
-use crate::template::value::{Value, go_sprint};
+use crate::template::value::{Value, plain_text};
 
 pub(crate) fn render_gemma3(opts: &RenderOptions<'_>) -> RenderResult {
     let mut b = String::new();
@@ -613,7 +613,7 @@ fn format_argument(arg: Option<&Value>, escape_keys: bool) -> Result<String, Gem
             Ok(b)
         }
         // After JSON decoding this is a number; print it as plain text.
-        Some(Value::Number(n)) => Ok(go_sprint(&Value::Number(*n))),
+        Some(Value::Number(n)) => Ok(plain_text(&Value::Number(*n))),
     }
 }
 

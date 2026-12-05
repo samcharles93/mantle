@@ -230,7 +230,7 @@ impl<'a> TensorIndex<'a> {
     }
 
     /// Name as UTF-8. Use [`TensorIndex::name_bytes`] when names may be
-    /// arbitrary bytes; Go's reader exposes them as strings without validating.
+    /// arbitrary bytes.
     pub fn name(&self, index: usize) -> Result<&'a str> {
         Ok(std::str::from_utf8(self.name_bytes(index)?)?)
     }
@@ -277,7 +277,7 @@ impl<'a> TensorIndex<'a> {
     }
 
     /// Finds a tensor by raw name bytes. Binary search when the sorted flag is
-    /// set, linear scan otherwise, matching the Go reader.
+    /// set, linear scan otherwise.
     pub fn find_bytes(&self, key: &[u8]) -> Option<usize> {
         if self.is_sorted_by_name() {
             let mut lo = 0usize;
@@ -394,7 +394,7 @@ fn check_table(offset: u64, size: u64, section_len: u64) -> Result<u64> {
 }
 
 /// Builds a tensor index payload (v1). Records are sorted by name and the
-/// sorted/UTF-8 flags are set, matching the Go encoder.
+/// sorted/UTF-8 flags are set.
 pub fn encode_tensor_index_section(records: &[TensorIndexRecord]) -> Result<Vec<u8>> {
     if records.is_empty() {
         return Err(McfError::InvalidInput(

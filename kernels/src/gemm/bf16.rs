@@ -1,27 +1,23 @@
-//! Batched BF16 GEMM, ported from `MatMatBF16` (`matmat_bf16.go`).
+//! Batched BF16 GEMM.
 //!
 //! Each weight row is widened to f32 once per batch and reused for every
-//! activation row. The arithmetic order is preserved exactly:
+//! activation row. The arithmetic order is preserved:
 //!
-//! - weight rows that Go processes in pairs keep one eight-lane FMA
-//!   accumulator per output, fed in column order. Go's `matMat2x4BF16` holds
-//!   two weight rows by four activation rows; this port tiles the same rows
-//!   three at a time (3x4, twelve accumulators), with a 2x4 or 1x4 tile for
-//!   what is left of the paired region. The tile width only changes which
-//!   independent outputs share a pass, never an output's operations;
+//! - paired weight rows keep one eight-lane FMA accumulator per output, fed in
+//!   column order; the rows are tiled three at a time (3x4, twelve
+//!   accumulators), with a 2x4 or 1x4 tile for what is left of the paired
+//!   region (tile width only changes which independent outputs share a pass,
+//!   never an output's operations);
 //! - each accumulator's lanes are summed left to right;
 //! - columns past the last full eight-wide chunk are added scalar, in order;
-//! - a trailing odd weight row uses `dotBF16Row`'s two accumulators, which are
-//!   added lane-wise and then summed left to right.
-//!
-//! That is what makes the output bit-identical to Go.
+//! - a trailing odd weight row uses two accumulators, which are added
+//!   lane-wise and then summed left to right.
 
 use crate::cpu;
 use crate::parallel;
 use rayon::prelude::*;
 
-/// Largest activation batch `MatMatBF16` accepts, matching
-/// `smallBatchMaxRows` in the Go code.
+/// Largest activation batch `matmat_bf16` accepts.
 pub const SMALL_BATCH_MAX_ROWS: usize = 16;
 
 /// A BF16 weight matrix. `raw` holds little-endian BF16 bit patterns with
@@ -47,11 +43,11 @@ fn hsum8(v: &[f32; 8]) -> f32 {
 }
 
 /// `dst[r * w.rows + i] = dot(w row i, x[r * w.cols ..])` for every activation
-/// row `r` in `[0, n)`. Parallel over weight rows, like Go's pool.
+/// row `r` in `[0, n)`. Parallel over weight rows.
 ///
 /// # Panics
 ///
-/// Matches Go's contract: panics with `"matmat: batch size out of range"` when
+/// Panics with `"matmat: batch size out of range"` when
 /// `n > 16`, `"matmat shape mismatch"` when `dst` or `x` is too short, and a
 /// weight-buffer panic when `raw` cannot hold every row. Also panics when
 /// `stride < cols`.
@@ -95,9 +91,9 @@ fn matmat_bf16_impl(dst: &mut [f32], w: &Bf16Mat<'_>, x: &[f32], n: usize, seria
     let avx2 = cpu::features().avx2 && cpu::features().fma;
 
     if !avx2 {
-        // Go's fallback when the raw bytes cannot be viewed as uint16 or AVX2
-        // is unavailable: one matvec per activation row.
-        matmat_bf16_go_fallback(dst, w, x, n);
+        // Scalar fallback when AVX2+FMA is unavailable: one matvec per
+        // activation row.
+        matmat_bf16_scalar_rows(dst, w, x, n);
         return;
     }
 
@@ -111,7 +107,7 @@ fn matmat_bf16_impl(dst: &mut [f32], w: &Bf16Mat<'_>, x: &[f32], n: usize, seria
         range(dst, w.rows, 0, w, x, &xp, n, 0, w.rows);
         return;
     }
-    // Go keeps chunk boundaries even so every worker runs the two-row kernel.
+    // Keep chunk boundaries even so every worker runs the paired-row kernel.
     let mut chunk = w.rows.div_ceil(workers);
     chunk += chunk & 1;
     let ranges: Vec<(usize, usize)> = (0..w.rows)
@@ -176,9 +172,9 @@ fn range(
 ) {
     let c = w.cols;
     let c8 = c / 8;
-    // Go runs every row of `[rs, paired)` through its two-row kernel and the
-    // odd row after it (if any) through `dotBF16Row`; the two give different
-    // bits, so that split is kept and only the paired region is retiled.
+    // Run every row of `[rs, paired)` through the paired-row kernel and the
+    // odd row after it (if any) through the single-row kernel; the two give
+    // different rounding, so that split is kept.
     let paired = rs + (re - rs) / 2 * 2;
     let tile = |dst: &mut [f32], i: usize, width: usize| {
         let mut r = 0;
@@ -379,10 +375,10 @@ pub fn dot_bf16_row(raw: &[u8], w: usize, x: &[f32]) -> f32 {
     sum
 }
 
-/// Go's non-AVX2 fallback, `matMatRangeBF16Fallback`, which runs
-/// `matVecRangeBF16` per activation row. The scalar definition sums groups of
-/// eight products first, then adds the group to the running sum.
-fn matmat_bf16_go_fallback(dst: &mut [f32], w: &Bf16Mat<'_>, x: &[f32], n: usize) {
+/// Non-AVX2 scalar fallback, running one matvec per activation row. The scalar
+/// definition sums groups of eight products first, then adds the group to the
+/// running sum.
+fn matmat_bf16_scalar_rows(dst: &mut [f32], w: &Bf16Mat<'_>, x: &[f32], n: usize) {
     for r in 0..n {
         let xr = &x[r * w.cols..(r + 1) * w.cols];
         for i in 0..w.rows {
@@ -472,10 +468,9 @@ mod avx2 {
         pub valid: usize,
     }
 
-    /// `matMat2x4BF16` generalised to `W` weight rows: `W * 4` eight-lane FMA
-    /// accumulators, each fed in column order, then summed left to right and
-    /// finished with the scalar column tail, so every output is computed
-    /// exactly as Go computes it. `W = 3` fills the sixteen registers (twelve
+    /// Generalised `Wx4` micro-kernel: `W * 4` eight-lane FMA accumulators,
+    /// each fed in column order, then summed left to right and finished with
+    /// the scalar column tail. `W = 3` fills the sixteen registers (twelve
     /// accumulators, three weight vectors, one activation vector) and reads
     /// each activation chunk once per three weight rows instead of two.
     #[target_feature(enable = "avx2,fma")]

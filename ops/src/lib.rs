@@ -1,21 +1,15 @@
 //! Elementwise, reduction, attention and sequence ops for model forwards.
 //!
-//! The ops ported from Mantle's Go backend (`internal/backend/simd/ops.go`,
-//! `ops_avx2.go`, `ops_avx512.go`, plus the fast exponential in
-//! `internal/backend/core/cpu_fallback.go`) are validated bit-for-bit against
-//! golden fixtures dumped by the Go reference (see `tests/parity.rs`). The
-//! arithmetic order of each Go kernel is preserved: the SIMD paths keep FMA
-//! where Go used `MulAdd`, and the scalar paths never contract a multiply and
-//! an add.
+//! The SIMD ops preserve the exact arithmetic order of the scalar/SIMD kernels:
+//! the SIMD paths keep FMA where fused multiply-add is specified, and the
+//! scalar paths never contract a multiply and an add.
 //!
 //! The attention and sequence ops (`clip`, `conv`, `position`, `attention`)
 //! reproduce the Hugging Face Inkling-2 reference in `modeling_inkling2.py` and
 //! carry their own unit tests; they are architecture-agnostic building blocks
 //! shared by model forwards, not Inkling-specific code.
 //!
-//! `vision` is the image and video preprocessing ported from
-//! `internal/backend/simd/vision_image.go`, gated on fixtures the Go reference
-//! dumped rather than on a checkpoint.
+//! `vision` provides image and video preprocessing.
 
 pub mod activations;
 pub mod attention;
@@ -31,6 +25,7 @@ pub mod reduce;
 pub mod rope;
 pub mod routing;
 pub mod softmax;
+mod special;
 pub mod vision;
 
 pub use activations::{

@@ -1,6 +1,5 @@
-//! CPU feature detection. The Go backend detects these once at package init;
-//! the Rust kernels dispatch per call through a cached snapshot instead, so the
-//! detection cost is a relaxed load after the first call.
+//! CPU feature detection. Kernels dispatch per call through a cached snapshot,
+//! so the detection cost is a relaxed load after the first call.
 
 use std::sync::OnceLock;
 
@@ -8,8 +7,7 @@ use std::sync::OnceLock;
 pub struct Features {
     pub avx2: bool,
     pub fma: bool,
-    /// AVX-VNNI (`vpdpwssd`/`vpdpbusd`). Present on Alder Lake and later, and the
-    /// instruction family Go's `simd/archsimd` does not expose.
+    /// AVX-VNNI (`vpdpwssd`/`vpdpbusd`), present on Alder Lake and later.
     pub avxvnni: bool,
     pub avx512f: bool,
     pub avx512bw: bool,

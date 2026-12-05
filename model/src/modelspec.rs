@@ -1,8 +1,7 @@
 //! Architecture specs: tensor naming tables and per-architecture flags.
 //!
-//! Mirrors `internal/model/modelspec.go` table for table. The name functions
-//! are called by the loader to locate tensors; a wrong template is a load
-//! failure, so nothing here is inferred.
+//! The name functions are called by the loader to locate tensors; a wrong
+//! template is a load failure, so nothing here is inferred.
 
 use std::sync::Arc;
 
@@ -20,7 +19,7 @@ pub type ExpertFn = Arc<dyn Fn(i64, i64) -> String + Send + Sync>;
 /// A per-layer, per-gate tensor name.
 pub type GateNameFn = Arc<dyn Fn(i64, &str) -> String + Send + Sync>;
 
-/// Every tensor name template of an architecture (Go's `ArchNames`).
+/// Every tensor name template of an architecture.
 #[derive(Clone, Default)]
 pub struct ArchNames {
     pub embedding: String,
@@ -174,14 +173,14 @@ pub enum MoEActivationKind {
 /// Which sigmoid the router applies to its logits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RouterScoreKind {
-    /// The fast approximation the Go-derived architectures use.
+    /// Fast rational approximation of sigmoid.
     #[default]
     FastSigmoid,
     /// The exact exponential the reference comparisons use.
     ExactSigmoid,
 }
 
-/// One architecture (Go's `ArchSpec`).
+/// One architecture specification.
 #[derive(Clone, Default)]
 pub struct ArchSpec {
     pub name: String,
@@ -201,8 +200,8 @@ pub struct ArchSpec {
     pub moe_activation: MoEActivationKind,
     /// The router's sigmoid.
     pub moe_router_score: RouterScoreKind,
-    /// The epsilon the router adds to its weight denominator. HF references
-    /// divide by `sum + 1e-6`, the Go-derived ones by the sum alone.
+    /// The epsilon the router adds to its weight denominator. The HF references
+    /// for some architectures divide by `sum + 1e-6`, the rest by the sum alone.
     pub moe_router_norm_eps: f32,
     /// The complete tensor set, when the architecture declares one. The loader
     /// refuses a container that misses a name, mis-shapes one, or carries an
@@ -210,7 +209,7 @@ pub struct ArchSpec {
     pub inventory: Option<Arc<dyn TensorInventory>>,
 }
 
-/// Formats a Go-style template with `%d` placeholders consumed in order.
+/// Formats a template with `%d` placeholders consumed in order.
 fn fmt_d(template: &str, args: &[i64]) -> String {
     let mut out = String::with_capacity(template.len() + 8);
     let mut rest = template;
@@ -263,8 +262,7 @@ fn n2(template: impl Into<String>) -> Option<ExpertFn> {
     }))
 }
 
-/// Go's `QNormCandidates: func(layer int) []string { return nil }`: the
-/// function exists but returns no candidates.
+/// Returns a candidate function that exists but returns no candidates.
 fn empty_list() -> Option<NameListFn> {
     Some(Arc::new(|_layer: i64| Vec::new()))
 }
@@ -650,9 +648,8 @@ fn prefixed_output(output: &Option<OutputFn>, prefix: &str) -> Option<OutputFn> 
     })
 }
 
-/// Rewrites every tensor name to live under `prefix` instead of `model.`, the
-/// way Go's `prefixArchNames` does. Only the fields the reference touches are
-/// rewritten; the rest keep their templates.
+/// Rewrites every tensor name to live under `prefix` instead of `model.`.
+/// Only the standard base fields are rewritten; the rest keep their templates.
 pub fn prefix_arch_names(names: &mut ArchNames, prefix: &str) {
     names.embedding = rewrite_name(&names.embedding, prefix);
     names.output_norm = rewrite_name(&names.output_norm, prefix);

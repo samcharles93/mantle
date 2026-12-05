@@ -1,9 +1,6 @@
 //! KV cache storage and writes.
 //!
-//! Port of `core.AttnCache` (`internal/backend/core/types.go:143`) and
-//! `DefaultOps.StoreKV` (`internal/backend/simd/ops_runtime.go:104`).
-//!
-//! Two Go behaviours are easy to get wrong and are preserved deliberately:
+//! Two behaviours are easy to get wrong and are preserved deliberately:
 //!
 //! - f32 to f16 **truncates** (`mant >> 13`), it does not round to nearest.
 //!   f32 subnormals become signed zero. `half`'s `f16::from_f32` rounds and
@@ -192,8 +189,7 @@ impl AttnCache {
     /// # Panics
     ///
     /// Panics when the inputs are shorter than `kv_stride`, when `pos` is not
-    /// materialised, or when a q8 scale slot is missing. Go panics on the same
-    /// conditions through slice bounds.
+    /// materialised, or when a q8 scale slot is missing.
     pub fn store(&mut self, pos: usize, k: &[f32], v: &[f32]) {
         assert!(
             k.len() >= self.kv_stride && v.len() >= self.kv_stride,
@@ -294,11 +290,11 @@ fn clamp_f16(f: f32) -> f32 {
 /// The largest finite f16, `0x7BFF`.
 const F16_MAX: f32 = 65504.0;
 
-/// f32 to f16 with Go's truncating conversion.
+/// Convert `f32` to `f16` by truncating the mantissa.
 ///
-/// Reproduces `core.Float32ToFloat16`: the mantissa is shifted right by 13
-/// with no rounding, f32 subnormals become signed zero, and f16 overflow
-/// becomes infinity. NaN stays NaN with the quiet bit set.
+/// The mantissa is shifted right by 13 with no rounding, f32 subnormals become
+/// signed zero, and f16 overflow becomes infinity. NaN stays NaN with the quiet
+/// bit set.
 pub fn f32_to_f16_trunc(f: f32) -> u16 {
     let bits = f.to_bits();
     let sign = ((bits >> 31) & 1) as u16;
@@ -369,7 +365,7 @@ mod tests {
 
     #[test]
     fn half_truncates_not_rounds() {
-        // 1/3 in f32 has mantissa 0x2AAAAB; Go keeps the top 10 bits, 0x155.
+        // 1/3 in f32 has mantissa 0x2AAAAB; truncating keeps the top 10 bits, 0x155.
         assert_eq!(f32_to_f16_trunc(1.0 / 3.0), 0x3555);
         // Nearest-even would round up to 0x3556.
         assert_ne!(f32_to_f16_trunc(1.0 / 3.0), 0x3556);

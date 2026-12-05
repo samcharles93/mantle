@@ -5,34 +5,28 @@
 //! offsets, sections start on 8-byte boundaries, and quantized payload
 //! sub-regions are 64-byte aligned.
 //!
-//! This is a port of `pkg/mcf` from the Go implementation. Parsing is
-//! bounds-checked and overflow-safe, unknown sections are tolerated, and no
-//! parsing path panics on malformed input.
+//! Parsing is bounds-checked and overflow-safe, unknown sections are
+//! tolerated, and no parsing path panics on malformed input.
 //!
-//! ## Deviations from the Go reference
+//! ## Design notes
 //!
 //! - [`File::open`] is file-backed and reads sections on demand instead of
 //!   memory-mapping the whole container. [`File::from_bytes`] keeps the
 //!   container resident and can return borrowed section slices. Because a
 //!   file-backed section is not resident, [`File::audio_tokenizer_payload`]
 //!   returns an owned payload.
-//! - [`TensorIndex::name`] returns `Result<&str>`: Rust strings must be valid
-//!   UTF-8, while Go exposed invalid names as unchecked strings. Raw bytes are
-//!   available through [`TensorIndex::name_bytes`].
-//! - Arithmetic that Go performed on wrapping `uint64` (table offsets, name
-//!   ranges, payload geometry) is checked here. Malformed files that Go could
-//!   accidentally accept through wraparound are rejected.
-//! - `QuantInfo` records are decoded explicitly rather than by casting the
-//!   payload to a struct, so Go's pointer-alignment check has no Rust
-//!   equivalent and is not performed.
+//! - [`TensorIndex::name`] returns `Result<&str>` because Rust strings must be
+//!   valid UTF-8. Raw bytes are available through [`TensorIndex::name_bytes`].
+//! - Arithmetic on table offsets, name ranges, and payload geometry is checked
+//!   against overflow.
+//! - `QuantInfo` records are decoded explicitly from little-endian bytes.
 //! - The q*/k*/gq*/uq* encoders split independent rows into contiguous chunks
-//!   across rayon's global pool, mirroring Go's `parallelRows`. Rows write
-//!   disjoint regions, so the payload is byte-identical at any worker count.
+//!   across rayon's global pool. Rows write disjoint regions, so the payload is
+//!   byte-identical at any worker count.
 //! - [`gq_name`] returns `Option`, and [`ModelInfo`] extras use the typed
-//!   [`ExtrasValue`] enum instead of Go's `any`; callers range-check values
-//!   before converting to `U32`/`F32`.
-//! - [`File::section_data`] returns `Result` rather than Go's `nil` on an
-//!   out-of-range section.
+//!   [`ExtrasValue`] enum; callers range-check values before converting to
+//!   `U32`/`F32`.
+//! - [`File::section_data`] returns `Result` on an out-of-range section.
 
 mod audio_tokenizer;
 mod aux_data;
