@@ -60,7 +60,11 @@ pub struct Output {
     framing: Vec<String>,
     /// When the thinking block opened.
     thinking: Option<Instant>,
+    /// Tokens in the open thinking block, for its status line.
     thinking_tokens: usize,
+    /// Thinking tokens across the turn. Closing a block leaves this alone,
+    /// because the turn closes any open block before the summary reads it.
+    thought_total: usize,
     /// Whether any answer text has been printed yet.
     answered: bool,
 }
@@ -76,6 +80,7 @@ impl Output {
             framing: Vec::new(),
             thinking: None,
             thinking_tokens: 0,
+            thought_total: 0,
             answered: false,
         }
     }
@@ -133,6 +138,7 @@ impl Output {
     pub fn reasoning(&mut self, text: &str) {
         self.thinking.get_or_insert_with(Instant::now);
         self.thinking_tokens += 1;
+        self.thought_total += 1;
         if self.hide_thinking {
             return;
         }
@@ -178,9 +184,10 @@ impl Output {
         let _ = std::io::stderr().flush();
     }
 
-    /// Thinking tokens so far; zero once the block has closed.
+    /// Thinking tokens this turn, whether or not the block has closed. An
+    /// `Output` lives for one turn.
     pub fn thought_tokens(&self) -> usize {
-        self.thinking_tokens
+        self.thought_total
     }
 }
 
@@ -468,6 +475,25 @@ mod tests {
             lines[3]
         );
         assert!(!block.contains('\x1b'), "styling is the caller's job");
+    }
+
+    #[test]
+    fn the_thought_count_survives_the_block_closing() {
+        let mut output = Output::detect();
+        output.hide_thinking = true;
+        assert_eq!(output.thought_tokens(), 0);
+        for _ in 0..3 {
+            output.reasoning("step");
+        }
+        output.end_thinking();
+        assert_eq!(
+            output.thought_tokens(),
+            3,
+            "the turn closes the block first"
+        );
+        output.reasoning("again");
+        output.end_thinking();
+        assert_eq!(output.thought_tokens(), 4, "every block in the turn counts");
     }
 
     #[test]
