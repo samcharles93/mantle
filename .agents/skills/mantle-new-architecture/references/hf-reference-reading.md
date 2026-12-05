@@ -56,8 +56,8 @@ Answer these, in writing, before coding:
 | shared experts | `SparseMoeBlock` | none |
 | head | `<Arch>ForCausalLM` | tied embeddings, no multiplier |
 
-Three of those routinely differ from the Go-derived architectures Mantle was built
-from, and each is worth its own test:
+Three of those routinely differ from the decoder architectures Mantle was built for,
+and each is worth its own test:
 
 - **The sigmoid.** `RouterScoreKind::ExactSigmoid` for anything whose reference is
   `torch.sigmoid`. `FastSigmoid` is the Go polynomial with a clamp at `|x| > 10`.

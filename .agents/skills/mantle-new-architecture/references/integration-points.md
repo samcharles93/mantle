@@ -174,6 +174,8 @@ discover it.
 
 ## `cuda/`
 
-`cuda/src/device.rs` refuses any layer with `moe`. `cuda/src/moe.rs` has a device
-routed block for native expert formats; adding CPU-visible `Separate` support there
-is a separate unit of work, and the CPU path has to stay the reference.
+`cuda/src/device.rs` admits a routed layer only when `DeviceOptions::host_routed_experts`
+is set; the router and experts then stay in host memory and the engine's `moe_block` runs
+on the CPU between the device FFN norm and residual, with prefill falling back to the
+token path for those layers. `cuda/src/moe.rs` separately has a device routed block for
+native expert formats. Either way the CPU forward stays the reference.

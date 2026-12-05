@@ -128,9 +128,11 @@ gate is a selection and will quantise it like any other matrix.
 
 ## What was deliberately left out
 
-- CUDA for the bf16 container: `cuda/src/device.rs` refuses any layer with `moe`, so the
-  integration itself is CPU-only. The mixed container above ran on a tree that added the
-  device path.
+- CUDA at integration time: the tree this landed in had no device path for a routed
+  layer, so the gate ran on the CPU. The device path followed (`host_routed_experts`:
+  1.33 GiB trunk on a 4 GiB card, 14.4 GiB of bf16 experts in host memory, 13.8 tok/s
+  decode against 9.8 on the CPU, greedy matching the CPU token for token), and the mixed
+  container above runs on it.
 - The batched prefill path: refusing MoE there is correct and slower, not a bug.
 - Whether the expert tensors quantise *well*: the numbers above say they quantise
   acceptably at this budget, not that a smaller budget would hold.

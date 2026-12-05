@@ -16,19 +16,23 @@ mantle probe -m $M --text-file corpus.txt --tokens 512 --rows 64 \
 ```
 
 One pass over the corpus, recording each matrix's error under each candidate method.
-Output on the 8B-A1B: `2078/2201 tensors, at most 64 rows each, 512 tokens, 0 skipped`.
+The 8B-A1B run printed `2078/2201 tensors, at most 64 rows each, 512 tokens, 0 skipped`.
 The 123 tensors it does not score are the ones it never quantises (norms, embeddings,
-the router gates, expert biases).
+the router gates, expert biases). The summary line now also counts the tensors scored on
+off-route rows and any the forward pass never reached (see `--rows` below).
 
 `--tokens` above the file length is harmless: probe stops at the end of the text.
 
 `--rows` is the sampling that matters, and it is a trap of its own: probe keeps the
-**first** `--rows` activations for each matrix, so on a chat-templated corpus the
-dense tensors only ever see the system prompt. A longer corpus gives rarely selected
-experts real rows; it does nothing for a dense matrix. Raising `--rows` costs about
-80 MB per row across 4000+ experts (roughly 5 GB at 64 rows, 10 GB at 128 on a 15B
-model, on top of the loaded model). If the numbers look suspiciously uniform across
-methods, fix the row sampling before trusting the allocation.
+**first** `--rows` activations for each matrix, so on a chat-templated corpus the dense
+tensors only ever see the system prompt, and a longer corpus does nothing for them.
+Routed experts are the other case and are covered: an expert the router never picks on
+the sample is scored on *off-route* rows (the inputs it would have seen had it been
+picked) and listed under `off_route`, rather than falling out of the table and taking
+`allocate --default` unmeasured. Raising `--rows` costs about 80 MB per row across
+4000+ experts (roughly 5 GB at 64 rows, 10 GB at 128 on a 15B model, on top of the
+loaded model). If the numbers look suspiciously uniform across methods, look at the row
+coverage before trusting the allocation.
 
 ## 2. Size the options
 
@@ -134,7 +138,8 @@ plan: cuda - weights 369.9MiB (152 tensors) - experts 4.46GiB in host memory
 ```
 
 A quantised routed model is not a small model: the device holds 370 MB while 4.46 GB of
-experts stay resident in host memory. That is also why the first prompt after a load is
+experts stay resident in host memory, which is `DeviceOptions::host_routed_experts` doing
+its job rather than a bug in the plan. That is also why the first prompt after a load is
 slower than the second, and why a benchmark taken immediately after `quantize` is not
 the model's speed.
 
@@ -144,9 +149,11 @@ the model's speed.
    of KL measurement will tell you why the model got worse.
 2. **`probe --rows` and the system prompt.** The first N activations are one region of
    one document. Dense tensors never see the rest, whatever `--tokens` says.
-3. **`mantle compare` and a bare positional model.** `compare --ref R --text-file T
-   M.mcf` reads `M.mcf` as the reference slot and fails with `--ref cannot be used with
-   [REF]`. With `--ref` given, pass every model with `--model`.
+3. **A positional in the wrong slot.** A flag and its positional used to collide by
+   index (`compare --ref R --text-file T M.mcf` once read `M.mcf` as the reference).
+   Since the `Positionals` helper landed, a positional goes to the first slot no flag
+   filled and anything left over is refused by name, so the mixed form works and a
+   mistake names the slot it landed in.
 4. **Comparing PPL across allocations.** PPL is not monotone in quantisation error. Use
    top-1 agreement and KL, and never quote a PPL improvement as quality.
 5. **Trusting the size in `ls`.** With host-offloaded experts the file size and the

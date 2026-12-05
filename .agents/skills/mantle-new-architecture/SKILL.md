@@ -96,8 +96,12 @@ Two things to state out loud when you finish:
   `engine/src/prefill.rs` refuses anything it cannot express (MoE on the batched
   path, gated attention, sliding windows in non-causal blocks). A refusal means
   per-token prefill: measure it and report it, do not let it be a surprise.
-- Whether the CUDA backend supports it. `cuda/src/device.rs` refuses any layer with
-  `moe`, so a routed model is CPU-only until that path exists.
+- Where the weights live on a GPU. A routed layer is admitted by `cuda/src/device.rs`
+  when `DeviceOptions::host_routed_experts` is set: the trunk runs on the device and the
+  router plus experts stay mapped in host memory, with the engine's `moe_block` between
+  them, and prefill falls back to the token path for those layers. LFM2.5-8B-A1B runs
+  that way in 1.33 GiB of device memory with 14.4 GiB of experts in host RAM, 13.8 tok/s
+  decode against 9.8 on the CPU. Read `--show-plan` rather than the file size.
 
 ### 5. Gates, in three tiers
 
@@ -203,12 +207,17 @@ Each is a symptom you will actually see, and the check that settles it.
     push a router or block signature past seven. Prefer a parameter struct; a bare
     `#[allow]` is acceptable for a block whose arguments are all scalars it already
     owns, and the CUDA crate has precedent.
-16. **A quantised router.** `allocate` will happily pick k4 for `feed_forward.gate.weight`
+16. **Assuming a routed model is CPU-only.** It is not: the device path keeps the
+    experts in host memory and runs the routed block on the CPU beside a device trunk.
+    Check with `mantle run --show-plan`, which names what is on the device.
+17. **A quantised router.** `allocate` will happily pick k4 for `feed_forward.gate.weight`
     and the model then routes tokens to different experts. Patch the assignments JSON
     to `"keep"` every router gate before `quantize`.
-17. **`probe --rows` samples the system prompt only.** Probe keeps the first N
-    activations per matrix, so a dense matrix never sees the rest of the corpus.
-18. **A broken HF environment.** `/work/models/ref-venv` has transformers 5.22.2 and
+18. **`probe --rows` samples the start of the corpus only.** Probe keeps the first N
+    activations per matrix, so on a chat-templated corpus a dense matrix never sees past
+    the system prompt however long the text is. Experts the router never picks are
+    covered (off-route rows, listed under `off_route`), the dense matrices are not.
+19. **A broken HF environment.** `/work/models/ref-venv` has transformers 5.22.2 and
     torch 2.15 (CPU). Some uv-managed environments here have a `bin/python` symlink
     pointing at a different interpreter than their site-packages; if `import torch`
     fails in one, read the sources out of its `site-packages` and run the code in
