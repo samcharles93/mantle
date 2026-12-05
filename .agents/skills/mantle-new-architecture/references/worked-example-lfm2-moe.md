@@ -109,12 +109,31 @@ mantle inspect <mcf> --tensors --tensors-limit 0 --tensor-filter expert_bias
 The 22 f32 tensors surviving among 2280 bf16 ones is the check that control buffers
 are not silently quantised or dropped by packing.
 
+## Afterwards: the mixed container
+
+Quantisation came after the integration, on the `placement` worktree's binary with the
+CUDA backend (`/work/worktrees/placement/target/release/mantle`), which is a different
+tree from the one this commit landed in. The flow and its traps are in
+`quantising-an-integrated-model.md`; the result:
+
+- 4.70 GB of a 4.70 GB budget: experts k4, attention and the dense layers k6, 1.5 MB at
+  q8, and every `feed_forward.gate.weight` pinned to `keep`.
+- 511 positions against the bf16 container: mean KL 0.598, median 0.335, p99 3.36, max
+  6.12, top-1 agreement 73.19%, PPL 44.04 reference against 39.42 mixed.
+- 24 tok/s decode and 24 tok/s prompt on a 3.7 GB device, with 370 MB of weights on the
+  device and 4.46 GB of experts resident in host memory.
+
+The router pins are the part this integration makes necessary: `allocate` has no idea a
+gate is a selection and will quantise it like any other matrix.
+
 ## What was deliberately left out
 
-- CUDA: `cuda/src/device.rs` refuses any layer with `moe`, so this model is CPU-only.
+- CUDA for the bf16 container: `cuda/src/device.rs` refuses any layer with `moe`, so the
+  integration itself is CPU-only. The mixed container above ran on a tree that added the
+  device path.
 - The batched prefill path: refusing MoE there is correct and slower, not a bug.
-- Quantisation: `mantle quantize` was not exercised on this model, so nothing here
-  claims the expert tensors quantise well.
+- Whether the expert tensors quantise *well*: the numbers above say they quantise
+  acceptably at this budget, not that a smaller budget would hold.
 
 ## Commands, in the order they were useful
 

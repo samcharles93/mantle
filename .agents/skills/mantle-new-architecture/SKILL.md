@@ -131,6 +131,19 @@ real prompt. Loading and matching logits is not the same as being right: read th
 generation. A model that answers "The user asks: ... Straight" and then loops is a
 model with a broken chat template or a mis-scaled head, not a model that passes.
 
+### 7. Quantise it (the usual next step)
+
+`references/quantising-an-integrated-model.md` has the flow with the numbers from the
+first model it was run on: `probe`, size the options from the probe table, `allocate`
+under a budget, **pin the router gates to `keep`**, `quantize`, `verify`, `compare`
+against the bf16 container, then `run --show-plan` and read where the weights landed.
+
+A routed model has one trap here that the tooling cannot see: `allocate` treats the
+router like any other matrix, and a quantised router selects different experts. Patch
+the assignments JSON so every `feed_forward.gate.weight` stays at full precision, and
+judge the result by top-1 agreement and KL, never by perplexity (quantisation noise can
+lower PPL while raising KL).
+
 ## Traps that have bitten
 
 Each is a symptom you will actually see, and the check that settles it.
@@ -190,7 +203,12 @@ Each is a symptom you will actually see, and the check that settles it.
     push a router or block signature past seven. Prefer a parameter struct; a bare
     `#[allow]` is acceptable for a block whose arguments are all scalars it already
     owns, and the CUDA crate has precedent.
-16. **A broken HF environment.** `/work/models/ref-venv` has transformers 5.22.2 and
+16. **A quantised router.** `allocate` will happily pick k4 for `feed_forward.gate.weight`
+    and the model then routes tokens to different experts. Patch the assignments JSON
+    to `"keep"` every router gate before `quantize`.
+17. **`probe --rows` samples the system prompt only.** Probe keeps the first N
+    activations per matrix, so a dense matrix never sees the rest of the corpus.
+18. **A broken HF environment.** `/work/models/ref-venv` has transformers 5.22.2 and
     torch 2.15 (CPU). Some uv-managed environments here have a `bin/python` symlink
     pointing at a different interpreter than their site-packages; if `import torch`
     fails in one, read the sources out of its `site-packages` and run the code in
@@ -225,6 +243,8 @@ model does not touch any of that.
   procedure, greedy gates.
 - `references/worked-example-lfm2-moe.md`: the LFM2-MoE integration with real
   numbers, including the bug and how it was found.
+- `references/quantising-an-integrated-model.md`: the step after this one, probe
+  through allocate, router pinning, compare and the capacity plan.
 - `scripts/arch_switch_sites.sh`: every mention of an architecture name, to audit
   that no switch site was missed.
 - `scripts/integration_map.sh`: the live locations of the switch sites themselves.
