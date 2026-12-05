@@ -68,8 +68,10 @@ mantle quantize --input "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" \
 # Mixed-precision allocation pipeline
 mantle probe -m "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" --text-file prose.txt --tokens 128 --out /tmp/probe.json
 mantle allocate --probe /tmp/probe.json --budget-bytes 900000000 --out /tmp/alloc.json
-mantle quantize --input "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" --output /tmp/LFM3.mixed.mcf --assignments /tmp/alloc.json --recipe mixed
+mantle quantize --input "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" --output /tmp/LFM3.mixed.mcf --assignments /tmp/alloc.json
 ```
+
+`probe` runs the sample text through the model on the CPU and scores every 2-D weight under each method on the inputs it actually received. In a mixture-of-experts model, an expert the router never picks on the sample is scored on *off-route* inputs instead, meaning the inputs it would have received had it been picked, and the table lists those tensors under `off_route`. A tensor the forward pass never reaches at all is left out of the table, and `allocate` gives it `--default`.
 
 ## Verify & sign containers
 

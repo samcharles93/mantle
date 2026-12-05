@@ -3325,6 +3325,34 @@ pub fn moe_block(
                     *value += weight * expert_value;
                 }
             }
+            // A probe scores every expert, but the router can pass one over for
+            // the whole sample text. Every expert in the layer reads this same
+            // input, so an expert still missing rows runs here with its output
+            // discarded and its matvec inputs kept as off-route rows. Outside a
+            // capture `wants_off_route` is false and nothing runs.
+            for expert in expert_list {
+                if !(crate::taps::wants_off_route(expert.up.name())
+                    || crate::taps::wants_off_route(expert.gate.name())
+                    || crate::taps::wants_off_route(expert.down.name()))
+                {
+                    continue;
+                }
+                let _tier = crate::taps::OffRoute::begin();
+                let width = expert.up.rows();
+                ffn_project(
+                    &mut scratch.expert_out[..hidden],
+                    &expert.up,
+                    &expert.gate,
+                    &expert.down,
+                    x,
+                    &mut scratch.up[..width],
+                    &mut scratch.gate[..width],
+                    &mut scratch.act[..width],
+                    block.activation,
+                    quant_q16,
+                    quant_scales,
+                )?;
+            }
         }
         MoEExperts::Interleaved(stacked) => {
             let width = stacked.intermediate;
