@@ -12,7 +12,7 @@ pub const LFM2_CHAT_TEMPLATE: &str = "{{ bos_token }}{% for message in messages 
 /// Architecture default, when one exists. The runtime decides whether to use it.
 pub fn infer_chat_template(arch: &str) -> Option<&'static str> {
     match arch.trim().to_lowercase().as_str() {
-        "lfm2" => Some(LFM2_CHAT_TEMPLATE),
+        "lfm2" | "lfm2_moe" => Some(LFM2_CHAT_TEMPLATE),
         _ => None,
     }
 }
