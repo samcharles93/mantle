@@ -1,6 +1,6 @@
 [package]
 name = "mantle-model"
-description = "Mantle HF config parsing, architecture specs and load-time RoPE tables, ported from internal/model"
+description = "Mantle HF config parsing, architecture specs and load-time RoPE tables"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"

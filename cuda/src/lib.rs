@@ -869,8 +869,8 @@ pub(crate) fn count(
 
 /// `out[i] = x[i] * rsqrt(mean(x^2) + eps) * weight[i]`.
 ///
-/// Matches `native.RMSNormF32` in the Go layer: one block, 256 shared-memory
-/// reduction slots, `rsqrtf` for the scale. The launch is asynchronous.
+/// Uses one block, 256 shared-memory reduction slots, and `rsqrtf` for the
+/// scale. The launch is asynchronous.
 pub fn rmsnorm(
     cuda: &Cuda,
     out: &mut DeviceBuffer,

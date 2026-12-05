@@ -1,5 +1,4 @@
-//! compressed-tensors "pack-quantized" import, ported from Go's
-//! `pkg/mcf/compressed_tensors.go`.
+//! compressed-tensors "pack-quantized" import.
 //!
 //! Symmetric integer checkpoints (GSQ, RCO, llm-compressor) store each
 //! quantized linear layer as three tensors:
@@ -76,7 +75,7 @@ struct Config {
     quantization_config: Option<QuantConfig>,
 }
 
-/// Go's `isTruthyJSON`: present and not `null` or `false`.
+/// Returns `true` when the JSON value is present and not `null` or `false`.
 fn truthy(value: &Option<serde_json::Value>) -> bool {
     !matches!(
         value,

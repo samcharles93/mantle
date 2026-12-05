@@ -1,6 +1,6 @@
 [package]
 name = "mantle-audio"
-description = "LFM3-Omni audio front end ported from Mantle's Go internal/audio: WAV, FFT, STFT and Slaney mel"
+description = "LFM3-Omni audio front end: WAV, FFT, STFT and Slaney mel"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"

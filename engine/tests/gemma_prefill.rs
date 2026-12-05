@@ -1,6 +1,6 @@
 //! Gemma 3 batched prefill against the per-token forward.
 //!
-//! Go batches Gemma 3 too, but there are no Go prefill fixtures for it, so the
+//! There are no external prefill fixtures for Gemma 3, so the
 //! oracle is Mantle's own per-token path (ADR-010): the batched logits must stay
 //! within a measured bound of it, agree on the first greedy token, and the
 //! batched path must actually run. Lengths cross the 512-position sliding

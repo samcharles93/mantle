@@ -1,4 +1,4 @@
-//! RIFF/WAVE reader, ported from `internal/audio/wav.go`.
+//! RIFF/WAVE reader.
 //!
 //! Supported codecs: 16-bit PCM (format tag 1) and 32-bit IEEE float (tag 3),
 //! including their `WAVE_FORMAT_EXTENSIBLE` (0xFFFE) wrappers, whose real tag is
@@ -374,8 +374,7 @@ mod tests {
     #[test]
     fn decode_wav_extensible_subformat() {
         // WAVE_FORMAT_EXTENSIBLE (0xFFFE): the real tag lives in the first u16
-        // of the sub-format GUID at payload offset 24. Go accepts the wrapper
-        // but never tests it, so this is the only coverage of that branch.
+        // of the sub-format GUID at payload offset 24.
         fn extensible(sub: u16, channels: u16, rate: u32, bits: u16, payload: &[u8]) -> Vec<u8> {
             let mut fmt = Vec::new();
             fmt.extend_from_slice(&FORMAT_EXTENSIBLE.to_le_bytes());

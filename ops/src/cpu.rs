@@ -1,6 +1,5 @@
-//! CPU feature detection, cached after the first call. The Go backend detects
-//! these once at package init; the Rust kernels dispatch per call through a
-//! cached snapshot instead.
+//! CPU feature detection, cached after the first call. The Rust kernels
+//! dispatch per call through this cached snapshot.
 
 use std::sync::OnceLock;
 

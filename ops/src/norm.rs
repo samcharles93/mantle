@@ -1,20 +1,16 @@
 //! RMSNorm (f32), gated RMSNorm and LayerNorm.
 //!
-//! RMSNorm is a port of `RMSNorm` / `rmsNormSIMD` / `rmsNormAVX512`
-//! (`ops.go:62`, `ops_avx2.go:64`, `ops_avx512.go:92`). The SIMD paths use FMA
-//! for the sum of squares, exactly as Go's `MulAdd` does, and reduce the lanes
+//! The RMSNorm SIMD paths use FMA for the sum of squares and reduce the lanes
 //! in index order.
 //!
-//! LayerNorm is the unexported `layerNorm` in `vision_lfm3vl.go:631`; it has no
-//! SIMD variant in the Go tree.
+//! LayerNorm has a scalar implementation only.
 //!
-//! The BF16-to-f32 helper reproduces the Go lookup table semantics: the table is
-//! built as `math.Float32frombits(uint32(i) << 16)`, which is the same as the
-//! shift below (`core/dtype.go:17`).
+//! The BF16-to-f32 helper shifts the 16-bit pattern into the top 16 bits of an
+//! f32.
 
 use crate::cpu;
 
-/// BF16 to f32: the top 16 bits of the f32 pattern, matching the Go table.
+/// BF16 to f32: the top 16 bits of the f32 pattern.
 #[inline]
 pub const fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
@@ -30,9 +26,8 @@ fn scale_from_sum(sum: f32, n: usize, eps: f32) -> f32 {
 ///
 /// # Panics
 ///
-/// Panics unless `dst`, `src` and `weight` are all the same length. Go's kernels
-/// are only safe on equal lengths (the SIMD paths write `dst[i]` for every
-/// `i` in `src`).
+/// Panics unless `dst`, `src` and `weight` are all the same length. The SIMD
+/// paths write `dst[i]` for every `i` in `src`.
 pub fn rms_norm(dst: &mut [f32], src: &[f32], weight: &[f32], eps: f32) {
     assert_eq!(dst.len(), src.len(), "dst and src length mismatch");
     assert_eq!(dst.len(), weight.len(), "dst and weight length mismatch");
@@ -128,13 +123,13 @@ fn rms_norm_in_place(dst: &mut [f32], weight: &[f32], eps: f32) {
     }
 }
 
-/// `RMSNormGated` (`ops.go:161`): apply the SiLU gate, then RMS-normalise (or
-/// normalise first when `norm_before_gate` is true).
+/// Gated RMSNorm: apply the SiLU gate, then RMS-normalise (or normalise first
+/// when `norm_before_gate` is true).
 ///
 /// # Panics
 ///
 /// Panics when `src`, `gate` and `weight` lengths differ, or when `dst` is
-/// shorter than `src`, matching the Go checks.
+/// shorter than `src`.
 pub fn rms_norm_gated(
     dst: &mut [f32],
     src: &[f32],
@@ -163,11 +158,11 @@ pub fn rms_norm_gated(
     rms_norm_in_place(&mut dst[..src.len()], weight, eps);
 }
 
-/// LayerNorm, port of `layerNorm` (`vision_lfm3vl.go:631`).
+/// LayerNorm.
 ///
 /// # Panics
 ///
-/// Panics when `weight` or `dst` is shorter than `src`, matching the Go indexing.
+/// Panics when `weight` or `dst` is shorter than `src`.
 pub fn layer_norm(src: &[f32], dst: &mut [f32], weight: &[f32], bias: &[f32], eps: f32) {
     let n = src.len();
     assert!(dst.len() >= n, "dst shorter than src");

@@ -1,5 +1,4 @@
-//! Activation block quantization, ported from `quantizeActivationBlocks`
-//! (`internal/backend/simd/quant_act.go`).
+//! Activation block quantization.
 //!
 //! Each 32-element block becomes 32 int8 values plus one f32 scale
 //! `maxAbs / 127`; every value is `round(x * inv)` (half away from zero),
@@ -8,9 +7,8 @@
 //! conversion, so an all-denormal block saturates rather than depending on an
 //! out-of-range float conversion.
 //!
-//! The Go AVX2 path and its scalar reference produce identical bytes for
-//! finite inputs, and this port keeps both. The AVX2 path is selected exactly
-//! where Go selects it: `HasAVX2`.
+//! The AVX2 path and its scalar reference produce identical bytes for finite
+//! inputs; AVX2 is selected whenever `cpu::features().avx2` is true.
 
 use crate::cpu;
 
@@ -20,10 +18,8 @@ pub const QUANT_ACT_MAX_ABS: i32 = 127;
 /// Elements per quantization block.
 pub const BLOCK: usize = 32;
 
-/// Optional output regions, matching the optional arguments of the Go
-/// function. A region that is `Some` must hold at least the documented number
-/// of elements; this mirrors Go slicing the argument to length (a short slice
-/// panics there too).
+/// Optional output regions. A region that is `Some` must hold at least the
+/// documented number of elements (a short slice panics).
 #[derive(Default)]
 pub struct QuantOutputs<'a> {
     /// Element-order int8 values, `blocks * 32`.
@@ -89,8 +85,8 @@ fn write_block(w: &mut Writers<'_>, b: usize, q: &[i8; BLOCK]) {
 ///
 /// # Panics
 ///
-/// Panics when `scales` or any supplied output is shorter than the length Go
-/// slices it to.
+/// Panics when `scales` or any supplied output is shorter than its required
+/// length.
 pub fn quantize_activation_blocks(
     x: &[f32],
     blocks: usize,
@@ -241,8 +237,7 @@ mod avx2 {
             let quant = |v: __m256| -> [i32; 8] {
                 let y = _mm256_mul_ps(v, inv);
                 let t = _mm256_round_ps(y, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
-                // copysign(1, y), built from the sign bit and 1.0's bits,
-                // exactly as the Go AVX2 kernel does.
+                // copysign(1, y), built from the sign bit and 1.0's bits.
                 let sign_bit = _mm256_set1_ps(-0.0);
                 let sgn = _mm256_or_ps(_mm256_and_ps(y, sign_bit), one);
                 let frac = _mm256_andnot_ps(sign_bit, _mm256_sub_ps(y, t));

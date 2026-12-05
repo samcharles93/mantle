@@ -1,19 +1,16 @@
-//! Decode-path attention kernel, ported from Mantle's Go backend.
+//! Decode-path attention kernel.
 //!
-//! The target is `RunAttnHeads` in `internal/backend/simd/attnpool.go`: the
-//! per-head loop that turns a query row and a key/value cache into `AttnOut`
-//! for one token. The model-level `Attention(m *Instance, ...)` wrapper and
-//! `attn_batch.go` are engine-tier code and are deliberately not ported here.
+//! Per-head loop that turns a query row and a key/value cache into `AttnOut`
+//! for one token.
 //!
 //! # What is covered
 //!
 //! * Full attention and sliding windows (`start > 0`).
 //! * A ring cache (`cache_len` smaller than `pos + 1`, so `cache_pos = t %
 //!   cache_len`).
-//! * Logit softcapping (`softcap > 0`), through the same `fastTanh` as Go.
+//! * Logit softcapping (`softcap > 0`), through [`fast_tanh`].
 //! * f32, f16 (`u16` bit patterns) and q8 (`i8` plus a per-position scale)
-//!   K/V caches, with the row stride and GQA head mapping of
-//!   `core.AttnCache` (`K16`/`V16`, `KQ8`/`VQ8`/`KQ8S`/`VQ8S`, `KvStride`).
+//!   K/V caches, with row stride `kv_stride` and GQA head mapping.
 //! * `head_dim` divisible or not divisible by 8.
 //! * `KvHeads < NHead` (grouped-query attention).
 //! * Softmax supplied by the caller through [`SoftmaxOp`], or the default
@@ -23,11 +20,10 @@
 //! rows shares one K-row conversion and one V-row read, and every output lane is
 //! bit-identical to [`run_attn_heads`] on the same row.
 //!
-//! # Parity
+//! # SIMD dispatch
 //!
-//! Outputs are bit-identical to the Go kernel on the reference machine
-//! (AVX2 + FMA, no AVX-512). The f32 `Dot` is delegated to `mantle-ops`, whose
-//! AVX-512/AVX2/scalar dispatch mirrors Go's; the f16, q8 and value-vector
+//! The f32 `dot` is delegated to [`crate::reduce::dot`], whose
+//! AVX-512/AVX2/scalar dispatch handles f32; the f16, q8 and value-vector
 //! kernels live in [`simd`].
 
 pub mod prefill;
@@ -71,9 +67,8 @@ pub fn q8_head_blocks(kv_head: usize, head_dim: usize) -> impl Iterator<Item = Q
     })
 }
 
-/// Softmax hook for [`AttnContext::ops`]. Go calls `ctx.Ops.Softmax(scores)`
-/// when `ctx.Ops` is non-nil and the package-level `Softmax` otherwise; this
-/// trait is the same seam.
+/// Softmax hook for [`AttnContext::ops`]. Calls `op.softmax(scores)` when
+/// `Some`, or the default softmax otherwise.
 pub trait SoftmaxOp {
     fn softmax(&mut self, x: &mut [f32]);
 }
@@ -88,11 +83,10 @@ impl SoftmaxOp for DefaultSoftmaxOp {
     }
 }
 
-/// Inputs and outputs of one `RunAttnHeads` call.
+/// Inputs and outputs of one `run_attn_heads` call.
 ///
-/// The fields mirror `simd.AttnContext` (`attnpool.go:5`) one for one. Go
-/// distinguishes KV dtypes with `nil` slice fields; here each dtype is an
-/// `Option`, and the same priority applies: q8 first, then f16, then f32.
+/// Each KV dtype is an `Option`, checked in priority order: q8 first, then
+/// f16, then f32.
 pub struct AttnContext<'a, 'o> {
     /// Query rows, `n_head * head_dim` long.
     pub q: &'a [f32],
@@ -114,7 +108,7 @@ pub struct AttnContext<'a, 'o> {
     pub cache_vq8s: Option<&'a [f32]>,
     /// Output rows, `n_head * head_dim` long.
     pub attn_out: &'a mut [f32],
-    /// Optional softmax override, matching `ctx.Ops` in Go.
+    /// Optional softmax override.
     pub ops: Option<&'o mut dyn SoftmaxOp>,
 
     /// Absolute position of the query token.
@@ -137,7 +131,7 @@ pub struct AttnContext<'a, 'o> {
     pub cache_len: usize,
 }
 
-/// `fastTanh` from `ops.go:108`, built on the same scalar `FastExp`.
+/// Fast tanh, built on [`fast_exp`].
 pub fn fast_tanh(x: f32) -> f32 {
     if x > 10.0 {
         1.0
@@ -151,14 +145,12 @@ pub fn fast_tanh(x: f32) -> f32 {
 
 /// Compute `attn_out[h * head_dim..]` for every head `h` in `rs..re`.
 ///
-/// This is `RunAttnHeads(ctx, scoresBuf, rs, re)` (`attnpool.go:21`). The
-/// kernel is single-threaded and deterministic, and every head's output is
-/// bit-identical to Go's.
+/// The kernel is single-threaded and deterministic.
 ///
 /// # Scores buffer and GQA grouping
 ///
-/// `scores_buf` must hold at least `pos - start + 1` values, as in Go. When it
-/// holds a multiple of that, consecutive heads that share a KV head (up to
+/// `scores_buf` must hold at least `pos - start + 1` values. When it holds a
+/// multiple of that, consecutive heads that share a KV head (up to
 /// [`simd::MAX_GROUP`] of them, and never more than fit) run as one pass: each
 /// K and V row is read and converted once for the whole pass instead of once
 /// per head. A caller that wants this for every group sizes the buffer at
@@ -166,20 +158,18 @@ pub fn fast_tanh(x: f32) -> f32 {
 /// order in which independent values are computed: each score is the same
 /// dot, softmax runs once per head in head order, and every output lane sums
 /// its terms in ascending position order, so the bits do not depend on the
-/// buffer size. Go never reads the buffer back, and neither contract defines
-/// its contents on return.
+/// buffer size. The contents of `scores_buf` on return are unspecified.
 ///
 /// # Panics
 ///
-/// Go panics on two caller mistakes, and so does this port:
+/// Panics on two caller mistakes:
 ///
 /// * `start > pos`: `"invalid attention window start"`.
 /// * `pos - start + 1 > scores_buf.len()`: `"attention scores buffer too
 ///   small"`.
 ///
-/// As in Go, the check is skipped when `rs >= re`, and reading past a short
-/// `q`, KV cache, scale array or `attn_out` panics through slice bounds (Go
-/// panics through slice bounds too).
+/// The check is skipped when `rs >= re`, and reading past a short `q`, KV
+/// cache, scale array or `attn_out` panics through slice bounds.
 pub fn run_attn_heads(ctx: &mut AttnContext<'_, '_>, scores_buf: &mut [f32], rs: usize, re: usize) {
     run_attn_heads_with_base(ctx, scores_buf, rs, re, 0);
 }
@@ -359,12 +349,10 @@ fn run_group<const G: usize>(
         }
     }
 
-    // Values. Go walks positions outermost with one lane per d for f32 and
-    // f16 V on AVX2 hosts when head_dim % 8 == 0, and d-outermost otherwise
-    // (always for q8). Either way each out[d] starts at +0.0 and adds its own
-    // terms in ascending position order with the same roundings, so the
-    // position-outer form here gives the same bits for every head_dim and
-    // dtype while reading each V row once per pass.
+    // Values. Each out[d] starts at +0.0 and adds its own terms in ascending
+    // position order with the same roundings, so the position-outer form here
+    // gives identical bits for every head_dim and dtype while reading each V
+    // row once per pass.
     let out = &mut ctx.attn_out[h0 * head_dim..(h0 + G) * head_dim];
     out.fill(0.0);
     let probs = |idx: usize| -> [f32; G] { std::array::from_fn(|i| scores[i * win_len + idx]) };

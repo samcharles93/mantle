@@ -1,9 +1,5 @@
 //! DSpark speculative decoding.
 //!
-//! Port of `internal/model/dspark.go`, `internal/backend/simd/dspark_draft.go`,
-//! `internal/backend/simd/dspark_spec.go` and the speculative half of
-//! `internal/inference/speculative.go`.
-//!
 //! The draft decoder is an ordinary Qwen3 stack loaded from the draft MCF with
 //! the paired target's embedding and LM head. Only three things are DSpark's
 //! own: projecting the target's hidden taps into the draft KV cache, the
@@ -150,7 +146,7 @@ pub struct DSparkConfig {
     pub sample_from_anchor: Option<bool>,
 }
 
-/// Go's `ParseDSparkConfig`: decode and validate the one supported variant.
+/// Decode and validate the one supported DSpark config variant.
 pub fn parse_dspark_config(raw: &[u8]) -> Result<DSparkConfig, DSparkError> {
     let mut c: DSparkConfig =
         serde_json::from_slice(raw).map_err(|err| config_error(format!("decode: {err}")))?;
@@ -518,8 +514,8 @@ impl DSparkDraft {
         Ok(())
     }
 
-    /// Go's `DraftBlock`: greedy draft of `n` tokens after `anchor`, plus the
-    /// confidence head's acceptance probabilities when the checkpoint has one.
+    /// Greedy draft of `n` tokens after `anchor`, plus the confidence head's
+    /// acceptance probabilities when the checkpoint has one.
     pub fn draft_block(
         &mut self,
         anchor: i32,
@@ -607,8 +603,8 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
-/// Index of the maximum, keeping the earlier index on ties (Go's
-/// `argmaxHost`). The caller guarantees a non-empty slice.
+/// Index of the maximum, keeping the earlier index on ties.
+/// The caller guarantees a non-empty slice.
 fn argmax(x: &[f32]) -> usize {
     let mut best_i = 0usize;
     let mut best_v = x[0];
@@ -719,8 +715,8 @@ impl GenerateModel for DSparkModel {
     }
 
     fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
-        // Go evaluates the batch gate against the whole prompt before the
-        // first chunk, and falls back to token-by-token for all of it.
+        // Evaluate the batch gate against the whole prompt before the first
+        // chunk, and fall back to token-by-token for all of it.
         if ids.len() <= 1 || !self.target.can_batch(ids.len()) {
             let mut logits = Vec::new();
             for &tok in ids {
@@ -869,12 +865,12 @@ impl SpeculativeDraft for DSparkModel {
 impl DSparkModel {
     /// Target logits for every row of `batch`, and the taps injected into the
     /// draft. Batched when the target supports it, token-by-token otherwise,
-    /// matching Go's `ForwardTokens` plus its per-forward drain.
+    /// draining taps per forward chunk.
     fn verify_rows(&mut self, batch: &[i32]) -> Result<Vec<Vec<f32>>, String> {
         if batch.len() > 1 && self.target.can_batch(batch.len()) {
             // A verification block is at most DSPARK_MAX_BLOCK_SIZE+1 tokens,
             // so this is normally one chunk. Chunk by the target's own batch
-            // width anyway: Go's ForwardTokens drains its taps per chunk.
+            // width anyway so taps drain per chunk.
             let mut rows = Vec::with_capacity(batch.len());
             let max_batch = self.target.max_batch();
             let mut start = 0usize;
@@ -1029,7 +1025,7 @@ fn expect_len(vector: &LoadedVec, want: usize) -> Result<(), DSparkError> {
     Ok(())
 }
 
-/// Go's `checkDSparkTarget`.
+/// Validate that the target model's dimensions and layer count match the draft.
 fn check_target(config: &DSparkConfig, target: &Instance) -> Result<(), DSparkError> {
     let hidden = config.hidden_size as usize;
     let vocab = config.vocab_size as usize;

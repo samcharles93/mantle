@@ -2,15 +2,10 @@ use std::fmt;
 use std::io;
 
 /// Errors produced by the MCF container code.
-///
-/// The variants mirror the sentinel errors in the Go reference
-/// (`ErrInvalidMagic`, `ErrUnsupportedMajor`, `ErrUnsupportedMinor`,
-/// `ErrCorruptFile`) and add the argument/IO cases those functions returned as
-/// ad-hoc errors.
 #[derive(Debug)]
 pub enum McfError {
     /// Magic bytes are not `MCF\0`, or the fixed header failed its structural
-    /// validity checks (Go reports both as `ErrInvalidMagic`).
+    /// validity checks.
     InvalidMagic,
     /// The file's major version is not the version this reader implements.
     UnsupportedMajor(u16),
@@ -22,11 +17,9 @@ pub enum McfError {
     InvalidInput(&'static str),
     /// A tensor name is not valid UTF-8 (names are stored as raw bytes).
     InvalidUtf8(std::str::Utf8Error),
-    /// Audio tokenizer section payload failure; the message matches the Go
-    /// decoder's `audio_tokenizer: ...` diagnostics.
+    /// Audio tokenizer section payload failure.
     AudioTokenizer(String),
-    /// Safetensors import and pack failure; the message matches the Go
-    /// packer's `safetensors: ...` and `mcf: ...` diagnostics.
+    /// Safetensors import and pack failure.
     Import(String),
     /// Cryptographic integrity mismatch (tampering or corruption).
     Integrity(String),

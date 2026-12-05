@@ -1,10 +1,10 @@
 //! cuBLAS handle and the dense BF16 matrix-vector product.
 //!
-//! The preserved `.cu` kernels deliberately contain no dense matvec; the Go
-//! reference host layer calls `cublasGemmEx` for every dense projection, with
+//! The preserved `.cu` kernels deliberately contain no dense matvec; the
+//! dense projection path calls `cublasGemmEx` for every dense projection, with
 //! BF16 weights and a BF16 conversion of the f32 activation. This module wraps
-//! exactly that call so the device decode path sees the same GEMM the
-//! reference does, instead of introducing a second summation order.
+//! exactly that call so the device decode path sees a single GEMM summation
+//! order.
 
 use std::ffi::c_void;
 
@@ -71,9 +71,8 @@ impl Blas {
     /// `out = W * x` with BF16 weights and a BF16 activation.
     ///
     /// `w` holds `rows * stride` BF16 elements; `x` holds `cols` BF16 elements;
-    /// `out` holds at least `rows` f32 elements. The GEMM is the transpose
-    /// form the Go reference uses: `C[rows,1] = A[cols,rows]^T * B[cols,1]`,
-    /// accumulated in f32.
+    /// `out` holds at least `rows` f32 elements. The GEMM uses the transpose
+    /// form `C[rows,1] = A[cols,rows]^T * B[cols,1]`, accumulated in f32.
     pub fn matvec_bf16(
         &self,
         out: &mut DeviceBuffer,

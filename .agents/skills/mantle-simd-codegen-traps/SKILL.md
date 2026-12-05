@@ -87,7 +87,7 @@ objdump -d <binary> | grep -c "call.*fmaf"   # want 0
 objdump -d <binary> | grep -c vfmadd          # want > 0
 ```
 
-Measured here: 0 and 24. The repo uses `mul_add` only where Go emits an FMA, so keep
+Measured here: 0 and 24. The repo uses `mul_add` only where FMA is required for bit parity, so keep
 that pairing: swapping `a * b + c` for `mul_add` changes the last bits.
 
 ## Do not

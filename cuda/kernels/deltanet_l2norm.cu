@@ -4,7 +4,7 @@ extern "C" {
 
 // Per-head L2 normalization in-place: x[i] *= rsqrt(sum(x^2) + eps).
 // One block per head; head_dim elements per head; n_heads heads.
-// Matches simd/deltanet.go l2norm semantics (sum-of-squares, not mean).
+// L2 norm semantics: sum-of-squares, not mean.
 __global__ void deltanet_l2norm_f32_kernel(
     float* __restrict__ x,
     float eps,

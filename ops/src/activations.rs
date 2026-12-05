@@ -1,12 +1,10 @@
-//! Scalar activations from `ops.go`. The fast approximations are the ones the
-//! decoders use; the exact `math.Exp` variants are not reachable from these
-//! entry points.
+//! Scalar activations. The fast approximations are the ones the decoders use;
+//! the exact `exp` variants are separate entry points.
 
 use crate::fastmath::fast_exp;
 use crate::special::erf;
 
-/// `fastSigmoid` (`ops.go:96`). Saturates outside ±10 before calling the fast
-/// exponential.
+/// Fast sigmoid. Saturates outside ±10 before calling the fast exponential.
 #[inline]
 pub fn fast_sigmoid(x: f32) -> f32 {
     if x > 10.0 {
@@ -18,7 +16,7 @@ pub fn fast_sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + fast_exp(-x))
 }
 
-/// `fastTanh` (`ops.go:108`).
+/// Fast tanh. Saturates outside ±10 before calling the fast exponential.
 #[inline]
 pub fn fast_tanh(x: f32) -> f32 {
     if x > 10.0 {
@@ -31,19 +29,19 @@ pub fn fast_tanh(x: f32) -> f32 {
     (e2x - 1.0) / (e2x + 1.0)
 }
 
-/// `fastSilu` (`ops.go:121`).
+/// Fast SiLU: `x * fast_sigmoid(x)`.
 #[inline]
 pub fn fast_silu(x: f32) -> f32 {
     x * fast_sigmoid(x)
 }
 
-/// `Sigmoid` (`ops.go:126`).
+/// Sigmoid (delegates to [`fast_sigmoid`]).
 #[inline]
 pub fn sigmoid(x: f32) -> f32 {
     fast_sigmoid(x)
 }
 
-/// `Silu` (`ops.go:133`).
+/// SiLU (delegates to [`fast_silu`]).
 #[inline]
 pub fn silu(x: f32) -> f32 {
     fast_silu(x)
@@ -52,8 +50,8 @@ pub fn silu(x: f32) -> f32 {
 /// Exact f32 sigmoid: `1 / (1 + exp(-x))`.
 ///
 /// The oracle gates compare against torch, which computes sigmoid from the
-/// exact exponential; [`sigmoid`] above is the Go fast approximation and is
-/// not accurate enough for that comparison.
+/// exact exponential; [`sigmoid`] above is the fast approximation and is not
+/// accurate enough for that comparison.
 #[inline]
 pub fn exact_sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
@@ -77,8 +75,8 @@ pub fn softcap_vec(dst: &mut [f32], cap: f32) {
 
 /// Softcap with the fast tanh: `cap * fast_tanh(x / cap)`.
 ///
-/// This is the arithmetic the Go-derived decoders use. Reference comparisons
-/// use [`softcap`], whose std `tanh` is exact.
+/// This is the arithmetic the decoders use. Reference comparisons use
+/// [`softcap`], whose std `tanh` is exact.
 #[inline]
 pub fn fast_softcap(x: f32, cap: f32) -> f32 {
     cap * fast_tanh(x / cap)
@@ -96,7 +94,7 @@ pub fn softcapped_swiglu(gate: f32, up: f32, gate_cap: f32, up_cap: f32) -> f32 
     softcap(gate, gate_cap) * exact_sigmoid(gate) * softcap(up, up_cap)
 }
 
-/// `Gelu` (`ops.go:142`), the `gelu_pytorch_tanh` approximation:
+/// The `gelu_pytorch_tanh` approximation:
 /// `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`.
 #[inline]
 pub fn gelu(x: f32) -> f32 {
@@ -105,8 +103,8 @@ pub fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + fast_tanh(inner))
 }
 
-/// Exact GELU (`geluExact`, `vision_lfm3vl.go:654`):
-/// `0.5 * x * (1 + erf(x / sqrt(2)))`, with `erf` in f64 narrowed to f32.
+/// Exact GELU: `0.5 * x * (1 + erf(x / sqrt(2)))`, with `erf` in f64 narrowed
+/// to f32.
 ///
 /// This is a different function from [`gelu`], the `gelu_pytorch_tanh`
 /// approximation the decoders' FFNs use: HF's `gelu` (the multimodal
@@ -121,7 +119,7 @@ pub fn gelu_exact(x: f32) -> f32 {
 /// Exact SiLU: `x / (1 + exp(-x))`, with `exp` in f64 narrowed to f32 and then a
 /// division, as the multimodal towers compute it.
 ///
-/// Not [`silu`], which is Go's fast approximation. The division form and the f32
+/// Not [`silu`], which is the fast approximation. The division form and the f32
 /// narrowing after the f64 exponential are both load-bearing: `x * (1/(1+e))`
 /// rounds differently.
 #[inline]

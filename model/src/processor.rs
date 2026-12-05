@@ -1,11 +1,9 @@
-//! `processor_config.json` parsing, ported from `internal/model/processor.go`.
+//! `processor_config.json` parsing.
 //!
-//! Only the fields the runtime reads are carried: the vision config build in
-//! `internal/backend/simd/vision_lfm3vl.go:74-131` takes `patch_size`,
-//! `merge_size`, `temporal_patch_size`, `image_mean`, `image_std`,
+//! Only the fields the runtime reads are carried: the vision config build takes
+//! `patch_size`, `merge_size`, `temporal_patch_size`, `image_mean`, `image_std`,
 //! `rescale_factor` and `size` from `image_processor`, and `fps` and `size`
-//! from `video_processor`; the audio config build in
-//! `internal/backend/simd/audio_lfm3omni.go:71-160` takes the whole
+//! from `video_processor`; the audio config build takes the whole
 //! `feature_extractor` block. Everything else in the file (`do_*` switches,
 //! `resample`, `max_frames`, `auto_map`, ...) is never read, so it is not
 //! parsed here.
@@ -20,9 +18,9 @@ use crate::error::ModelError;
 /// This is an extension of the config surface, not a second copy of it:
 /// `HFConfig::vision_config` and the `image_processor` block both carry a patch
 /// size, a merge size and a temporal patch size, and HF repeats them on
-/// purpose. The runtime resolves the overlap the way the Go reference does,
-/// taking the processor's value when it is non-zero and the `vision_config`
-/// one otherwise, so neither side may drop its copy.
+/// purpose. The runtime resolves the overlap by taking the processor's value
+/// when it is non-zero and the `vision_config` one otherwise, so neither side
+/// may drop its copy.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct ProcessorConfig {
     #[serde(default)]
@@ -37,10 +35,10 @@ pub struct ProcessorConfig {
 ///
 /// This is the JSON surface of `mantle_audio::FeatureExtractorConfig`, which
 /// carries no serde dependency because `mantle-audio` depends on nothing. The
-/// fields are the defaults-as-zero form Go decodes into that struct: a block
-/// replaces the whole configuration rather than merging with the canonical
-/// values, so a missing `log_floor` decodes to 0 and is rejected by the audio
-/// config build rather than silently defaulting to -12.
+/// fields default to zero when absent: a block replaces the whole configuration
+/// rather than merging with the canonical values, so a missing `log_floor`
+/// decodes to 0 and is rejected by the audio config build rather than silently
+/// defaulting to -12.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 pub struct ProcessorFeatureExtractor {
     #[serde(default, deserialize_with = "null_or")]
@@ -110,9 +108,8 @@ pub struct VideoProcessorConfig {
 
 /// Parses a `processor_config.json`.
 ///
-/// Empty input yields `None`, like the Go reference's `(nil, nil)`: a
-/// text-only model, or a container packed without the section, has no
-/// processor config.
+/// Empty input yields `None`: a text-only model, or a container packed
+/// without the section, has no processor config.
 pub fn load_processor_config_bytes(raw: &[u8]) -> Result<Option<ProcessorConfig>, ModelError> {
     if raw.is_empty() {
         return Ok(None);

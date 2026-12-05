@@ -1,7 +1,6 @@
 //! F32 matrix-vector product.
 //!
-//! Same arithmetic order as the engine's original scalar loop, which mirrored
-//! Go's `matVecRangeF32`: per row, eight lane accumulators each fed by FMA over
+//! Same arithmetic order as the scalar loop: per row, eight lane accumulators each fed by FMA over
 //! consecutive groups of eight, the lanes summed left to right, then a scalar
 //! multiply-add tail. On AVX2+FMA hosts the lane FMAs run as one `vfmadd` per
 //! group; without FMA the plain products are summed in order.

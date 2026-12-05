@@ -309,7 +309,7 @@ fn tag_char_matches(c: char, t: char) -> bool {
 }
 
 /// Longest suffix of `text` that is a proper prefix of `tag`, byte-based and
-/// case-insensitive, matching Go's `partialSuffixLen` on a lowercased buffer.
+/// case-insensitive.
 fn partial_suffix_len(text: &str, tag: &[u8]) -> usize {
     let bytes = text.as_bytes();
     let max_n = tag.len().saturating_sub(1).min(bytes.len());

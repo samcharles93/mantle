@@ -1,6 +1,6 @@
-//! Helpers shared by the crate's unit tests: the O(n^2) DFT reference, the
-//! deterministic PRNG the Go tests use, and the difference the numerical
-//! assertions are stated in terms of.
+//! Helpers shared by the crate's unit tests: the O(n^2) DFT reference, a
+//! deterministic PRNG, and the difference the numerical assertions are stated
+//! in terms of.
 
 use std::f64::consts::PI;
 
@@ -24,7 +24,7 @@ pub fn naive_dft(re: &[f64], im: &[f64]) -> (Vec<f64>, Vec<f64>) {
     (ore, oim)
 }
 
-/// Deterministic PRNG, the same recurrence the Go DSP tests use.
+/// Deterministic LCG PRNG for DSP tests.
 pub struct Lcg {
     state: u32,
 }

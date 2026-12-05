@@ -1,29 +1,22 @@
-//! Batched quantized GEMM, ported from `MatMatQuant`
-//! (`internal/backend/simd/matmat_quant.go`), the packed 4-bit weight
-//! decoding (`matvec_packed4.go`) and the repacked 8-row micro-kernels
-//! (`repack_packed4.go`).
+//! Batched quantized GEMM, packed 4-bit weight decoding, and repacked 8-row
+//! micro-kernels.
 //!
-//! The Go implementation has several fused micro-kernels: cached int8 2x2 and
-//! 2x4, unsigned packed 4-bit 2x2 and 2x4, and 8-row repacked 8x4/8x2/8x1.
-//! They all compute the same value per output: an exact int32 dot for each
-//! 32-element block, then, in block order,
+//! The fused micro-kernels (cached int8 2x2 and 2x4, unsigned packed 4-bit 2x2
+//! and 2x4, and 8-row repacked 8x4/8x2/8x1) all compute the same value per
+//! output: an exact int32 dot for each 32-element block, then, in block order,
 //!
 //! ```text
 //! sum += f32(dot) * (w_scale * x_scale)
 //! ```
 //!
-//! with one independent lane per output. Integer dots are exact, so this port
-//! computes them with a shared AVX2/scalar block-dot and folds the scales in
-//! that same order. The observable outputs are bit-identical to every Go
-//! micro-kernel, and the parity fixtures cover Go's cached, packed and
-//! repacked paths.
+//! with one independent lane per output. Integer dots are exact, so the shared
+//! AVX2/scalar block-dot folds the scales in that exact order.
 //!
-//! The activation rows are quantized with [`crate::gemm::quant_act`], matching the
-//! Go `quantRows` contents that the kernels read. Go additionally keeps
-//! interleaved copies of the activations (pair order for the packed kernels,
-//! quad order plus scale/bias metadata for the repacked kernels); this port
-//! builds the same tables so the micro-kernels can consume the interleaved
-//! weight layouts directly instead of decoding nibbles per row.
+//! The activation rows are quantized with [`crate::gemm::quant_act`].
+//! Interleaved copies of the activations (pair order for the packed kernels,
+//! quad order plus scale/bias metadata for the repacked kernels) are built so
+//! the micro-kernels can consume the interleaved weight layouts directly
+//! instead of decoding nibbles per row.
 
 use crate::gemm::layout::{
     BLOCK, Family, MAX_BLOCKS_PER_ROW, QuantLayout, decode_packed4_row, is_packed4_dtype,
@@ -563,7 +556,7 @@ impl Needs {
     }
 }
 
-/// The activation tables `matMatRangeQuant` reads, mirroring Go's `quantRows`.
+/// Quantized activation tables read by the batched quantized kernels.
 struct ActivationTables {
     rows: QuantRows,
     q8_pair: Vec<i8>,
@@ -658,10 +651,8 @@ impl ActivationTables {
         };
 
         if parallel {
-            // One row is one `quantizeActivationBlocks` call whichever task
-            // takes it, so the bytes do not depend on the split. This mirrors
-            // Go's `quantizeRows`, which spreads 4-row groups over the pool
-            // while the parallel matmul is being prepared.
+            // One row is one `quantize_activation_blocks` call whichever task
+            // takes it, so the bytes do not depend on the split.
             let xrows = &x[..n * cols];
             if needs.normal {
                 xrows
@@ -911,11 +902,10 @@ impl ActivationTables {
 ///
 /// # Panics
 ///
-/// Matches Go's panic contract: panics with `"matmat shape mismatch"` when
-/// `dst` or `x` is too short, with the `canBatchQuant` message when the weight
-/// is not a cached-int8 or packed 4-bit quant weight on an AVX2 host, and with
-/// the layout error when a packed weight's raw payload does not match its
-/// shape (Go's `matMatRangeQuant` panics on that error too).
+/// Panics with `"matmat shape mismatch"` when `dst` or `x` is too short, when
+/// the weight is not a cached-int8 or packed 4-bit quant weight on an AVX2
+/// host, and with the layout error when a packed weight's raw payload does not
+/// match its shape.
 pub fn matmat_quant(dst: &mut [f32], w: &QuantMat<'_>, x: &[f32], n: usize) {
     matmat_quant_impl(dst, w, x, n, false)
 }
@@ -1105,7 +1095,7 @@ fn matvec_packed4_scalar(dst: &mut [f32], w: &QuantMat<'_>, x: &[f32], layout: &
     }
 }
 
-/// Dequantizes one embedding row from its Q, K or GQ payload, as Go's `RowTo` does.
+/// Dequantizes one embedding row from its Q, K or GQ payload.
 pub fn dequantize_row(dst: &mut [f32], w: &QuantMat<'_>, row: usize) -> Result<(), String> {
     if row >= w.rows || dst.len() < w.cols {
         return Err("quantized row out of range or destination too short".into());
@@ -1164,8 +1154,8 @@ fn matmat_quant_impl(dst: &mut [f32], w: &QuantMat<'_>, x: &[f32], n: usize, ser
         matmat_quant_range(dst, w.rows, w, &tables, n, 0, w.rows);
         return;
     }
-    // Quantise the activation rows over the same pool Go's `quantizeRows`
-    // uses; a serial build would dominate the all-core path.
+    // Quantise the activation rows in parallel; a serial build would dominate
+    // the all-core path.
     let tables = ActivationTables::build(x, n, blocks, needs, true);
     // The repacked kernels consume whole 8-row groups, so a parallel split
     // must not straddle one. Every chunk start is therefore a multiple of 8;
@@ -1237,12 +1227,12 @@ fn matmat_quant_range(
 /// Cached int8 path over the element-order int8 cache.
 ///
 /// Every output is `sum += f32(dot_b) * (w_scale_b * x_scale_b)` folded in
-/// block order with a separate multiply and add, as in Go; only the integer
-/// block dots (exact) and the grouping of independent outputs differ between
-/// the shapes below:
+/// block order with a separate multiply and add; only the integer block dots
+/// (exact) and the grouping of independent outputs differ between the shapes
+/// below:
 ///
-/// - activation rows in groups of four: two weight rows at a time in Go's
-///   `quantDot2x4` lane layout;
+/// - activation rows in groups of four: two weight rows at a time in a 2x4
+///   lane layout;
 /// - the remaining `n % 4` activation rows: eight weight rows per pass, one
 ///   weight row per lane, so a block's eight dots share one reduction tree;
 /// - weight rows left over from either: the single-row fold.
@@ -1437,9 +1427,8 @@ fn single_row_fold(
         let x_scales = &rows.scales[r * blocks..(r + 1) * blocks];
         let mut sum = 0.0f32;
         for b in 0..blocks {
-            // The Go kernels fuse these as `sum.Add(dots.Mul(ws.Mul(xs)))`,
-            // i.e. separate multiply and add per lane. Keeping the two
-            // operations separate matters.
+            // Keep the multiply and add separate (`sum += dots * (ws * xs)`),
+            // rather than contracting into FMA.
             let block = (dots[b] as f32) * (ws[b] * x_scales[b]);
             sum += block;
         }
@@ -1448,15 +1437,13 @@ fn single_row_fold(
 }
 
 /// Fills `out[b*8 + j]` with row `r + j`'s block-`b` weight scale for the eight
-/// consecutive packed rows starting at `r`, mirroring
-/// `packed4GroupWeightScales`.
+/// consecutive packed rows starting at `r`.
 ///
-/// For k-family rows whose width is a multiple of eight, Go computes one
-/// superblock (eight blocks) of all eight rows with a vectorised 8x8
-/// transpose; that path is used here too because it dominates the small-batch
-/// repacked kernel. The scalar arm is bit-identical except for the sign of a
-/// zero (which a fresh float sum cannot observe), exactly as Go's comment
-/// notes.
+/// For k-family rows whose width is a multiple of eight, one superblock (eight
+/// blocks) of all eight rows is computed with a vectorised 8x8 transpose
+/// because it dominates the small-batch repacked kernel. The scalar arm is
+/// bit-identical except for the sign of a zero (which a fresh float sum cannot
+/// observe).
 fn packed4_group_weight_scales(
     layout: &QuantLayout,
     raw: &[u8],
@@ -1857,14 +1844,13 @@ mod avx2 {
     use core::arch::x86_64::*;
 
     /// Fills `out[b*8 + j] = weight_scale[r + j][b]` for a k-family group
-    /// whose blocks per row is a multiple of eight, mirroring Go's
-    /// `packed4GroupWeightScalesK`: one superblock (eight blocks) of all
-    /// eight rows is computed as eight 8-wide rows and transposed into
-    /// block-major order.
+    /// whose blocks per row is a multiple of eight: one superblock (eight
+    /// blocks) of all eight rows is computed as eight 8-wide rows and
+    /// transposed into block-major order.
     ///
     /// The mul-then-mask order (`super * (u6 / 32)`, masked by `u6 != 0`)
-    /// matches Go; a zero superblock scale therefore yields a signed zero,
-    /// which a fresh float sum cannot observe.
+    /// can yield a signed zero when the superblock scale is zero, which a fresh
+    /// float sum cannot observe.
     #[target_feature(enable = "avx2")]
     pub unsafe fn group_weight_scales_k(
         out: &mut [f32],
@@ -2025,8 +2011,8 @@ mod avx2 {
         unsafe { dpbusd(_mm256_setzero_si256(), abs_w, signed_x) }
     }
 
-    /// Two weight rows against groups of four activation rows, in Go's
-    /// `quantDot2x4` shape: per block, the eight exact `|w| * sign(x, w)`
+    /// Two weight rows against groups of four activation rows in a 2x4 shape:
+    /// per block, the eight exact `|w| * sign(x, w)`
     /// dots go through one combined horizontal tree into a single Float32x8
     /// lane per output, folded with `sum += dots * (w_scale * x_scale)` in
     /// block order. Each group runs over every block with its accumulator in

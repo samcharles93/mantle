@@ -58,7 +58,7 @@ pub struct QuantInfo<'a> {
 
 impl<'a> QuantInfo<'a> {
     /// Validates the header and every record (reserved bytes, domain, method
-    /// geometry), matching the Go parser.
+    /// geometry).
     pub fn parse(section: &'a [u8]) -> Result<Self> {
         if section.len() < QUANT_INFO_HEADER_SIZE {
             return Err(McfError::Corrupt("quantinfo header truncated"));

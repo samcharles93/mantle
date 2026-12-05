@@ -1,4 +1,4 @@
-//! Byte-parity tests against a container written by the Go reference.
+//! Byte-parity tests against the golden container fixture.
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -190,7 +190,7 @@ fn golden_tensor_index_and_payloads() {
         assert!(entry.data_off + entry.data_size <= data_section.offset + data_section.size);
     }
 
-    // Re-encoding the same records reproduces the Go encoder byte for byte.
+    // Re-encoding the same records reproduces the fixture bytes identically.
     let records: Vec<TensorIndexRecord> = man
         .tensors
         .iter()
@@ -276,7 +276,7 @@ fn golden_audio_tokenizer() {
 }
 
 #[test]
-fn golden_model_info_encoder_matches_go() {
+fn golden_model_info_encoder_matches_fixture() {
     let (file, man) = load();
     let mut extras = BTreeMap::new();
     extras.insert("alpha".to_string(), ExtrasValue::U32(7));
@@ -309,7 +309,7 @@ fn golden_model_info_encoder_matches_go() {
     );
 }
 
-/// Deterministic weight matrix used by the Go fixture generator.
+/// Deterministic weight matrix used by the golden fixture.
 fn det_weights(rows: usize, cols: usize) -> Vec<f32> {
     let mut out = vec![0f32; rows * cols];
     for row in 0..rows {
@@ -325,7 +325,7 @@ fn det_weights(rows: usize, cols: usize) -> Vec<f32> {
 }
 
 #[test]
-fn golden_payload_encoders_match_go() {
+fn golden_payload_encoders_match_fixture() {
     let man = manifest();
     for tensor in &man.tensors {
         let rows = tensor.shape[0] as usize;

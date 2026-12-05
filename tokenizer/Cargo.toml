@@ -1,6 +1,6 @@
 [package]
 name = "mantle-tokenizer"
-description = "BPE tokenizer ported from Mantle's Go tokenizer package"
+description = "BPE tokenizer for Mantle"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"

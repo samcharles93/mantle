@@ -1,9 +1,6 @@
-//! Numerically stable softmax, port of `core.Softmax` (`cpu_fallback.go:118`),
-//! which is what `simd.Softmax` calls.
+//! Numerically stable softmax.
 //!
-//! The Go CPU tree has no online-softmax kernel: the only "online softmax" in
-//! the tree is inside the CUDA vision attention kernel, which is out of scope
-//! for this unit. This module therefore contains exactly one softmax.
+//! This module contains a single standard softmax (no online-softmax kernel).
 //!
 //! # A row with no probability mass
 //!

@@ -1,9 +1,8 @@
 //! Tolerance and precedence tests for the config parser and detector.
 //!
-//! Go's `encoding/json` ignores unknown keys, accepts `null` for any field and
-//! leaves the zero value, and the reference tolerates a `null` top-level
-//! config. These tests pin that behaviour plus the merge/default precedence
-//! rules that the corpus does not reach.
+//! Unknown keys are ignored, `null` fields become defaults, and a `null`
+//! top-level config yields the default config. These tests pin that behaviour
+//! plus the merge/default precedence rules that the corpus does not reach.
 
 use mantle_model::{ModelError, RopeParams, detect_arch, has_moe, load_hf_config_bytes};
 
@@ -277,8 +276,8 @@ fn rope_parameters_keys_are_normalized_and_nulls_skipped() {
     assert_eq!(by_type.len(), 2);
     assert_eq!(by_type["full_attention"].rope_theta, 1_000_000.0);
     assert_eq!(by_type["sliding_attention"].rope_theta, 10_000.0);
-    // Go unmarshals the keyed object into the flat `*ropeParams` pointer too:
-    // every key is unknown, so it allocates a zero profile and keeps it.
+    // A keyed rope_parameters object also populates the flat `rope_parameters`
+    // field with a default profile since all keys are unknown to `RopeParams`.
     assert_eq!(cfg.rope_parameters, Some(RopeParams::default()));
 }
 

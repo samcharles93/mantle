@@ -2,7 +2,7 @@
 //!
 //! `cargo run --release --manifest-path cuda/Cargo.toml --example attn_contexts`
 //!
-//! The fixture bench compares kernels against Go on one shape; this one answers
+//! The fixture bench compares kernels on one shape; this one answers
 //! the question a decode step asks: how much does one attention launch cost as
 //! the cache fills. Reports the per-launch time, the KV bytes a single-launch
 //! roofline would read, and the bytes this kernel issues when the query heads of

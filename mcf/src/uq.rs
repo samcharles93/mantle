@@ -398,7 +398,7 @@ pub fn encode_uq_tensor(
                     _ => derive_uq_codebook(&vals, levels),
                 };
                 let mut sorted = levels_arr;
-                sorted.sort_by(|a, b| go_f32_cmp(*a, *b));
+                sorted.sort_by(|a, b| nan_first_cmp(*a, *b));
                 cb_slice[local * levels..(local + 1) * levels].copy_from_slice(&sorted);
             }
         });
@@ -478,7 +478,7 @@ fn derive_uq_codebook(vals: &[f32], levels: usize) -> Vec<f32> {
         return vec![0f32; levels];
     }
     let mut sorted = vals.to_vec();
-    sorted.sort_by(|a, b| go_f32_cmp(*a, *b));
+    sorted.sort_by(|a, b| nan_first_cmp(*a, *b));
     let mut centers = vec![0f32; levels];
     for (i, center) in centers.iter_mut().enumerate() {
         let mut pos = (2 * i + 1) * sorted.len() / (2 * levels);
@@ -492,7 +492,7 @@ fn derive_uq_codebook(vals: &[f32], levels: usize) -> Vec<f32> {
     for _ in 0..12 {
         sums.fill(0.0);
         counts.fill(0);
-        centers.sort_by(|a, b| go_f32_cmp(*a, *b));
+        centers.sort_by(|a, b| nan_first_cmp(*a, *b));
         for &value in vals {
             let best = nearest_level(&centers, value);
             sums[best] += f64::from(value);
@@ -504,7 +504,7 @@ fn derive_uq_codebook(vals: &[f32], levels: usize) -> Vec<f32> {
             }
         }
     }
-    centers.sort_by(|a, b| go_f32_cmp(*a, *b));
+    centers.sort_by(|a, b| nan_first_cmp(*a, *b));
     centers
 }
 
@@ -512,8 +512,9 @@ fn abs_f32(value: f32) -> f32 {
     if value < 0.0 { -value } else { value }
 }
 
-/// Go's float comparison used by `slices.Sort`: NaN sorts before every number.
-fn go_f32_cmp(a: f32, b: f32) -> std::cmp::Ordering {
+/// Total float comparison where NaN sorts before every number (and `-0.0`/`+0.0` compare equal),
+/// kept for deterministic codebook ordering.
+fn nan_first_cmp(a: f32, b: f32) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     if a < b {
         Ordering::Less

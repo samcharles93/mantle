@@ -7,7 +7,7 @@
 //
 // The exact path in softmax.cu keeps one warp per row and one 32-element block
 // per lane-step, so each lane loads a single weight byte per block and folds
-// fmaf(scale * q, x, sum) in float. That is bit-identical to Go CUDA and it is
+// fmaf(scale * q, x, sum) in float. That is the exact reference path and it is
 // latency-bound: on LFM3-1.7B q8 it reaches about 115 GB/s of a 192 GB/s peak.
 //
 // This kernel trades bit-identity for weight bandwidth, the way llama.cpp's

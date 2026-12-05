@@ -57,4 +57,4 @@ pub(crate) fn report_fallback(err: &RenderError) {
     }
 }
 pub use types::{Engine, Message, RenderOptions, Rendered, ToolCall, ToolCallFunction};
-pub use value::{JsonError, Value, go_json_number, go_json_string, go_sprint, go_sprint_number};
+pub use value::{JsonError, Value, json_number, json_string, plain_number, plain_text};

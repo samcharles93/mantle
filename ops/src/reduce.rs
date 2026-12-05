@@ -1,8 +1,7 @@
-//! Dot product, ported from the exported `Dot` and its AVX2/AVX-512 kernels.
+//! Dot product and AVX2/AVX-512 kernels.
 //!
-//! The SIMD kernels use FMA exactly where Go's `MulAdd` does, and the lane
-//! reduction is written out in the same left-to-right order as the Go `tmp[0] +
-//! tmp[1] + ...` expressions.
+//! The SIMD kernels use FMA, and the lane reduction is written out in
+//! left-to-right `tmp[0] + tmp[1] + ...` order.
 
 use crate::cpu;
 
@@ -10,7 +9,7 @@ use crate::cpu;
 ///
 /// # Panics
 ///
-/// Panics when `b` is shorter than `a`, matching the Go loop.
+/// Panics when `b` is shorter than `a`.
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     assert!(b.len() >= a.len(), "b shorter than a");
     let n = a.len();
@@ -65,7 +64,7 @@ mod avx2 {
     use core::arch::x86_64::*;
 
     #[inline]
-    /// Horizontal sum in Go's `tmp[0] + tmp[1] + ...` order.
+    /// Horizontal sum in `tmp[0] + tmp[1] + ...` order.
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn hsum_avx2(v: __m256) -> f32 {
         let mut t = [0.0f32; 8];

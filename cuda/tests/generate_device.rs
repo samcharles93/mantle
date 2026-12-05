@@ -3,8 +3,8 @@
 //! device loop (prefill, then argmax per token) bit for bit, and a second,
 //! different prompt, which makes the generator reset the model, must produce
 //! what a freshly loaded model produces: a reset that left device state behind
-//! shows up as a mismatch. Device numerics against Go CUDA are gated by the
-//! other device tests; this one gates the wiring.
+//! shows up as a mismatch. Device numerics are gated by the other device
+//! tests; this one gates the wiring.
 
 // Model-loading parity: run with `--features full-parity`.
 #![cfg(feature = "full-parity")]

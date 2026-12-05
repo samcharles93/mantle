@@ -1,20 +1,20 @@
-//! Byte/rune helpers that mirror Go string behaviour.
+//! Byte/rune helpers for arbitrary byte slices.
 //!
-//! Go strings are byte slices. `for range` and `regexp` decode them as UTF-8
-//! and turn every invalid byte into `utf8.RuneError` (U+FFFD) with width 1. The
-//! tokenizer relies on that in `splitRunes`, in byte fallback, and because the
-//! pre-tokenizer runs Go regexes over possibly invalid text.
+//! Input text is treated as arbitrary byte slices: UTF-8 decoding turns every
+//! invalid byte into `RUNE_ERROR` (U+FFFD) with width 1. The tokenizer relies
+//! on that in `splitRunes`, in byte fallback, and when running pre-tokenizer
+//! regexes over possibly invalid text.
 
 use std::collections::HashMap;
 
-/// Replacement character Go uses for an invalid byte (`utf8.RuneError`).
+/// Replacement character used for an invalid byte (`U+FFFD`).
 pub const RUNE_ERROR: char = '\u{FFFD}';
 
-/// Decodes one Go rune from `bytes` at `offset`.
+/// Decodes one UTF-8 scalar value from `bytes` at `offset`.
 ///
-/// Returns the rune and its width in bytes. Invalid sequences return
-/// [`RUNE_ERROR`] with width 1, matching `utf8.DecodeRune` and `for range`.
-pub fn next_go_char(bytes: &[u8], offset: usize) -> (char, usize) {
+/// Returns the character and its width in bytes. Each invalid byte returns
+/// [`RUNE_ERROR`] with width 1.
+pub fn next_char_lossy(bytes: &[u8], offset: usize) -> (char, usize) {
     let Some(&first) = bytes.get(offset) else {
         return (RUNE_ERROR, 0);
     };
@@ -22,8 +22,8 @@ pub fn next_go_char(bytes: &[u8], offset: usize) -> (char, usize) {
         return (first as char, 1);
     }
     // Try the UTF-8 lengths that start with this leading byte and accept only a
-    // slice that decodes to exactly one character. `str::from_utf8` applies the
-    // same overlong/surrogate/range checks as Go's decoder.
+    // slice that decodes to exactly one character (`str::from_utf8` enforces
+    // overlong, surrogate, and range checks).
     let max = 4.min(bytes.len().saturating_sub(offset));
     for width in 2..=max {
         let window = &bytes[offset..offset + width];
@@ -37,13 +37,13 @@ pub fn next_go_char(bytes: &[u8], offset: usize) -> (char, usize) {
     (RUNE_ERROR, 1)
 }
 
-/// Converts arbitrary bytes to a `String` using Go's `for range` semantics:
-/// each invalid byte becomes U+FFFD, valid sequences are preserved.
-pub fn go_lossy_string(bytes: &[u8]) -> String {
+/// Converts arbitrary bytes to a `String`: each invalid byte becomes U+FFFD
+/// (width 1) and valid UTF-8 sequences are preserved.
+pub fn lossy_string(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        let (ch, width) = next_go_char(bytes, i);
+        let (ch, width) = next_char_lossy(bytes, i);
         out.push(ch);
         i += width.max(1);
     }
@@ -52,9 +52,9 @@ pub fn go_lossy_string(bytes: &[u8]) -> String {
 
 /// Maps the GPT-2 byte alphabet to Unicode code points and back.
 ///
-/// This is `bytesToUnicode` from the Go reference, which is the standard
-/// GPT-2 table: printable Latin-1 bytes keep their code point, the rest are
-/// shifted into U+0100..U+01FF so every byte is a single printable character.
+/// This is the standard GPT-2 `bytesToUnicode` table: printable Latin-1 bytes
+/// keep their code point, and the rest are shifted into U+0100..U+01FF so
+/// every byte is a single printable character.
 pub struct ByteMaps {
     encode: [char; 256],
     decode: HashMap<char, u8>,
@@ -89,12 +89,12 @@ impl ByteMaps {
         Self { encode, decode }
     }
 
-    /// The mapped character for a byte (`byteEncoder` in Go).
+    /// The mapped character for a byte.
     pub fn encode_byte(&self, byte: u8) -> char {
         self.encode[byte as usize]
     }
 
-    /// The inverse of [`Self::encode_byte`] (`byteDecoder` in Go).
+    /// The inverse of [`Self::encode_byte`].
     pub fn decode_char(&self, ch: char) -> Option<u8> {
         self.decode.get(&ch).copied()
     }
@@ -117,9 +117,9 @@ impl Default for ByteMaps {
 
 /// A UTF-8 view of arbitrary bytes plus maps back to the original offsets.
 ///
-/// Rust's `regex` crate needs a `&str`; Go's `regexp` accepts arbitrary bytes and
-/// decodes invalid ones to U+FFFD. Building this view reproduces Go's rune
-/// stream, and the offset maps translate match spans back to the original bytes.
+/// Rust's `regex` crate needs a `&str`; building this view decodes each invalid
+/// byte to U+FFFD (width 1), and the offset maps translate match spans back to
+/// the original bytes.
 pub struct RuneText {
     text: String,
     /// `orig_offsets[i]` is the input byte offset of the i-th rune.
@@ -139,7 +139,7 @@ impl RuneText {
 
         let mut i = 0;
         while i < bytes.len() {
-            let (ch, width) = next_go_char(bytes, i);
+            let (ch, width) = next_char_lossy(bytes, i);
             let width = width.max(1);
             text.push(ch);
             i += width;
@@ -201,9 +201,8 @@ pub fn replace_all_bytes_bounded(
     Ok(out)
 }
 
-/// `strings.ReplaceAll` over bytes. `from` is never empty in the tokenizer; an
-/// empty `from` returns the input unchanged rather than inventing Go's
-/// rune-boundary insertion behaviour (which no caller depends on).
+/// Replaces all occurrences of `from` with `to` in `haystack`. `from` is never
+/// empty in the tokenizer; an empty `from` returns the input unchanged.
 #[cfg(test)]
 pub fn replace_all_bytes(haystack: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     replace_all_bytes_bounded(haystack, from, to, usize::MAX).unwrap_or_default()
@@ -252,23 +251,23 @@ mod tests {
     }
 
     #[test]
-    fn go_char_decoding_matches_go_range() {
+    fn lossy_char_decoding_replaces_each_invalid_byte() {
         // Valid sequences keep their width.
-        assert_eq!(next_go_char("é".as_bytes(), 0), ('é', 2));
-        assert_eq!(next_go_char("€".as_bytes(), 0), ('€', 3));
-        assert_eq!(next_go_char("😀".as_bytes(), 0), ('😀', 4));
+        assert_eq!(next_char_lossy("é".as_bytes(), 0), ('é', 2));
+        assert_eq!(next_char_lossy("€".as_bytes(), 0), ('€', 3));
+        assert_eq!(next_char_lossy("😀".as_bytes(), 0), ('😀', 4));
         // Invalid bytes become one U+FFFD each, width 1.
-        assert_eq!(next_go_char(&[0xFF], 0), (RUNE_ERROR, 1));
-        assert_eq!(next_go_char(&[0xC3], 0), (RUNE_ERROR, 1));
-        assert_eq!(next_go_char(&[0x80], 0), (RUNE_ERROR, 1));
+        assert_eq!(next_char_lossy(&[0xFF], 0), (RUNE_ERROR, 1));
+        assert_eq!(next_char_lossy(&[0xC3], 0), (RUNE_ERROR, 1));
+        assert_eq!(next_char_lossy(&[0x80], 0), (RUNE_ERROR, 1));
         // Overlong and surrogate encodings are rejected.
-        assert_eq!(next_go_char(&[0xC0, 0xAF], 0), (RUNE_ERROR, 1));
-        assert_eq!(next_go_char(&[0xED, 0xA0, 0x80], 0), (RUNE_ERROR, 1));
+        assert_eq!(next_char_lossy(&[0xC0, 0xAF], 0), (RUNE_ERROR, 1));
+        assert_eq!(next_char_lossy(&[0xED, 0xA0, 0x80], 0), (RUNE_ERROR, 1));
     }
 
     #[test]
-    fn go_lossy_string_replaces_each_invalid_byte() {
-        let text = go_lossy_string(b"a\xFFb\xC3");
+    fn lossy_string_replaces_each_invalid_byte() {
+        let text = lossy_string(b"a\xFFb\xC3");
         assert_eq!(text, "a\u{FFFD}b\u{FFFD}");
     }
 

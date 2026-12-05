@@ -1,10 +1,8 @@
-//! Quantized payload layout, ported from `core.QuantLayoutForMat`
-//! (`internal/backend/core/quant_cache.go`) and the packed 4-bit decoders in
-//! `matvec_packed4.go` / `repack_packed4.go`.
+//! Quantized payload layout and packed 4-bit decoders.
 //!
 //! The `mcf` crate exposes payload sizes and the gq* region offsets; the q*
 //! and k* offsets are reproduced here because that crate does not publish
-//! them. This is deliberate duplication, noted in the port report.
+//! them.
 
 use mcf::{DType, bf16_to_f32, fp16_to_f32, gq_payload_layout_for, quant_payload_size};
 
@@ -268,7 +266,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn packed4_layout_matches_go_for_q8() {
+    fn packed4_layout_for_q8() {
         // q8 4x64: 8 blocks, 16 scale bytes, data at align64(16) = 64.
         let layout = quant_layout(4, 64, DType::Q8, 64 + 8 * 32).expect("layout");
         assert_eq!(layout.family, Family::Q);
@@ -279,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn packed4_layout_matches_go_for_k4() {
+    fn packed4_layout_for_k4() {
         // k4 4x64: 8 blocks, 1 super block per row, 4 supers = 8 bytes,
         // sub-scales at align64(8) = 64, data at align64(64 + 8) = 128.
         let layout = quant_layout(4, 64, DType::K4, 128 + 8 * 16).expect("layout");

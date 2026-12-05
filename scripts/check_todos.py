@@ -37,7 +37,7 @@ SKIP_DIRS = {
     "bin",
     "dist",
 }
-SUFFIXES = {".go", ".rs", ".py", ".sh", ".cu", ".toml", ".yaml", ".yml", ".sql"}
+SUFFIXES = {".rs", ".py", ".sh", ".cu", ".toml", ".yaml", ".yml", ".sql"}
 ALLOW = ROOT / "scripts" / "todo-allow.txt"
 
 

@@ -1,14 +1,12 @@
 //! BF16 matrix-vector product.
 //!
-//! Port of `matVecRangeBF16SIMD` (`internal/backend/simd/matvec.go:614`). The
-//! arithmetic order is preserved exactly: one accumulator per row, eight-lane
-//! FMA into it, lanes summed in order at the end, then a scalar tail. That is
-//! what makes the output bit-identical to the Go kernel.
+//! Preserves the exact arithmetic order: one accumulator per row, eight-lane
+//! FMA into it, lanes summed in order at the end, then a scalar tail.
 
 use crate::cpu;
 
 /// BF16 to f32 is the top 16 bits of the f32 bit pattern. No rounding, no
-/// exceptions, matching `bf16ToF32` in the Go core package.
+/// exceptions.
 #[inline(always)]
 pub const fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
@@ -54,7 +52,7 @@ pub fn matvec(dst: &mut [f32], raw: &[u16], stride: usize, cols: usize, x: &[f32
 
 /// Reference implementation. The summation order differs from the SIMD path
 /// (one running sum instead of eight lanes), so this is used only where the
-/// SIMD path is unavailable, matching the Go scalar fallback.
+/// SIMD path is unavailable.
 pub fn scalar_matvec(dst: &mut [f32], raw: &[u16], stride: usize, cols: usize, x: &[f32]) {
     for (r, out) in dst.iter_mut().enumerate() {
         let row = &raw[r * stride..r * stride + cols];
@@ -80,8 +78,7 @@ mod avx2 {
         }
     }
 
-    /// Sum the eight lanes in index order, exactly as the Go kernel's
-    /// `tmp[0] + tmp[1] + ...` expression does.
+    /// Sum the eight lanes in index order (`t[0] + t[1] + ...`).
     #[inline(always)]
     unsafe fn lane_sum(v: __m256) -> f32 {
         let mut t = [0.0f32; 8];

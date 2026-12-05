@@ -1,6 +1,5 @@
-//! Mantle CPU kernels, ported from the Go implementation in
-//! `internal/backend/simd`. Every kernel here is validated bit-for-bit against
-//! golden fixtures dumped by the Go reference (see `tests/parity.rs`).
+//! Mantle CPU kernels. Every kernel here is validated against golden
+//! fixtures (see `tests/parity.rs`).
 
 pub mod bf16;
 pub mod cpu;

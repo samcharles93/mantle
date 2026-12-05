@@ -1,18 +1,14 @@
 //! Token generation loop.
 //!
-//! Port of `Generator.generatePlain` and `commitGenerated`
-//! (`internal/inference/speculative.go:129`) plus the stop-token set
-//! (`engine.go:398`).
-//!
 //! Two details are deliberately preserved:
 //!
-//! - After the last committed token the Go loop still runs one forward pass and
+//! - After the last committed token the loop still runs one forward pass and
 //!   one sample before the loop condition fails. That advances the model state
 //!   and consumes one RNG draw, so a following `run` continues from the same
-//!   place. This loop keeps doing both.
-//! - Streaming is emitted per token here. Go batches tokens by count, decoded
-//!   length and a 40 ms latency window; concatenated output is identical, only
-//!   chunk boundaries differ, and the boundaries are wall-clock dependent.
+//!   place.
+//! - Streaming is emitted per token here rather than batched by count, decoded
+//!   length, and latency; concatenated output is identical, only chunk
+//!   boundaries differ.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,11 +21,11 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
 
 /// The model surface the loop needs.
 ///
-/// `prefill` is Go's `prefillForwarder` hook: a model that can advance through
-/// several prompt tokens at once overrides it, and the default falls back to
-/// one `forward_token` per position. Either way the returned logits belong to
-/// the last input position and the model state must end where the per-token
-/// path would leave it.
+/// `prefill` allows a model that can advance through several prompt tokens at
+/// once to override the per-token loop; the default falls back to one
+/// `forward_token` per position. Either way the returned logits belong to the
+/// last input position and the model state must end where the per-token path
+/// would leave it.
 pub trait Model {
     fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String>;
     fn reset(&mut self);
@@ -80,7 +76,7 @@ pub trait Model {
     }
 }
 
-/// Speculation settings (Go's `Speculator`). `tokens` is the draft block
+/// Speculation settings. `tokens` is the draft block
 /// length; `confidence` is the sampling-time acceptance threshold (0 disables
 /// the override, giving exact rejection sampling).
 #[derive(Clone, Copy, Debug, Default)]
@@ -89,7 +85,7 @@ pub struct Speculator {
     pub confidence: f64,
 }
 
-/// The draft half of a speculative pair (Go's `SpeculativeDraft`).
+/// The draft half of a speculative pair.
 pub trait SpeculativeDraft {
     fn speculator(&self) -> Speculator;
     /// How many drafted tokens a verification batch can still hold.
@@ -113,8 +109,8 @@ pub trait SpeculativeDraft {
 /// Token decoding for stream output.
 pub trait Decoder {
     fn decode(&self, ids: &[i32]) -> Result<String, String>;
-    /// Vocabulary size when the tokenizer exposes one. Go uses it to size the
-    /// stop-token bitmap; without it the stop set is a map of ids.
+    /// Vocabulary size when the tokenizer exposes one; used to size the
+    /// stop-token bitmap when available.
     fn vocab_size(&self) -> Option<usize> {
         None
     }
@@ -215,7 +211,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
 
     /// Generate up to `steps` tokens after `all_tokens`.
     ///
-    /// `steps < 0` means unbounded (Go uses a million-token cap); `steps == 0`
+    /// `steps < 0` means unbounded (capped at one million tokens); `steps == 0`
     /// processes the prompt and returns without generating.
     pub fn run(
         &mut self,

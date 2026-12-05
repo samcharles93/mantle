@@ -6,7 +6,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::bpe::{BpeModel, BpeRanks};
-use crate::bytes::{ByteMaps, go_lossy_string};
+use crate::bytes::{ByteMaps, lossy_string};
 use crate::config::{RawConfig, TokenizerConfig};
 use crate::error::Error;
 use crate::normalizer::{self, Normalizer, NormalizerSpec};
@@ -17,8 +17,7 @@ use crate::special::{self, SpecialTrie};
 /// A loaded Hugging Face BPE tokenizer.
 pub struct Tokenizer {
     encoder: HashMap<String, u32>,
-    /// `id -> token`; gaps and unknown ids are the empty string, as in Go's
-    /// `decoder []string` table.
+    /// `id -> token`; gaps and unknown ids are the empty string.
     decoder: Vec<String>,
     bpe: BpeModel,
     byte_maps: ByteMaps,
@@ -121,7 +120,7 @@ impl Tokenizer {
         self.encode_bytes(text.as_bytes())
     }
 
-    /// `Encode` over arbitrary bytes (Go strings are byte slices).
+    /// `Encode` over arbitrary bytes.
     pub fn encode_bytes(&self, text: &[u8]) -> Result<Vec<u32>, Error> {
         let mut ids = Vec::new();
         if self.add_bos
@@ -168,7 +167,7 @@ impl Tokenizer {
                 let bpe_input = if self.byte_fallback {
                     // `splitRunes` ranges over the raw string: invalid bytes
                     // become U+FFFD before vocabulary lookup.
-                    go_lossy_string(&piece)
+                    lossy_string(&piece)
                 } else {
                     self.byte_maps.byte_encode(&piece)
                 };
@@ -208,15 +207,14 @@ impl Tokenizer {
         Ok(ids)
     }
 
-    /// `Decode`, but requiring valid UTF-8. Use [`Self::decode_bytes`] for the
-    /// exact Go behaviour on arbitrary bytes.
+    /// `Decode`, requiring valid UTF-8. Use [`Self::decode_bytes`] to handle
+    /// arbitrary bytes.
     pub fn decode(&self, ids: &[u32]) -> Result<String, Error> {
         let bytes = self.decode_bytes(ids)?;
         String::from_utf8(bytes).map_err(Error::InvalidUtf8)
     }
 
-    /// `Decode` over arbitrary ids, returning the raw byte string Go would
-    /// return.
+    /// `Decode` over arbitrary ids, returning raw bytes.
     pub fn decode_bytes(&self, ids: &[u32]) -> Result<Vec<u8>, Error> {
         let mut out: Vec<u8> = Vec::new();
         for &id in ids {
@@ -229,8 +227,7 @@ impl Tokenizer {
 
             // A `<0xNN>` token is a byte, not text: HF's ByteFallback decoder
             // emits the raw byte, so it is checked before the special-shaped
-            // literal path. (The Go reference emitted it literally, which
-            // turned a lone CR into the text "<0x0D>".)
+            // literal path.
             if self.decoder_byte_fallback {
                 if let Some(byte) = decode_byte_fallback(token) {
                     out.push(byte);
@@ -412,9 +409,9 @@ fn build_encoder(tj: &TokenizerJson) -> Result<(HashMap<String, u32>, Vec<String
         .map_err(|_| Error::AllocationFailed)?;
     decoder.resize(len, String::new());
 
-    // Deterministic fill. Go iterates a map here; with duplicate ids its winner
-    // is unspecified. No shipped tokenizer has duplicate ids. Sorting by id and
-    // token makes the choice reproducible (largest token wins a duplicate id).
+    // Deterministic fill. No shipped tokenizer has duplicate ids; sorting by
+    // id and token makes the choice reproducible (largest token wins a
+    // duplicate id).
     let mut entries: Vec<(u32, &String)> = encoder.iter().map(|(token, &id)| (id, token)).collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
     for (id, token) in entries {
@@ -829,8 +826,7 @@ mod tests {
 
     #[test]
     fn byte_fallback_decodes_to_its_byte() {
-        // HF's ByteFallback decoder turns `<0x41>` back into the byte A. The Go
-        // reference emitted the literal text, which broke CRLF round trips.
+        // HF's ByteFallback decoder turns `<0x41>` back into the byte A.
         let json = r#"{
             "model":{"type":"BPE","vocab":{"a":0,"<0x41>":1},"merges":[],"byte_fallback":true},
             "decoder":{"type":"Sequence","decoders":[{"type":"ByteFallback"}]}

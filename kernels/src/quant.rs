@@ -1,22 +1,19 @@
 //! Quantized matrix-vector product over the load-time quant cache.
 //!
-//! Port of `matVecRangeQuantCached` (`internal/backend/simd/matvec_quant.go:174`).
-//! The Go kernel's shape is kept: one pass computes the int32 dot of every
-//! 32-element block, then the per-block scales are applied in block order. The
-//! scale combination is deliberately scalar and sequential, because that is
-//! what makes the result bit-identical.
+//! One pass computes the int32 dot of every 32-element block, then the
+//! per-block scales are applied in block order. The scale combination is
+//! deliberately scalar and sequential to keep a deterministic summation order.
 //!
-//! The block dot is where Rust gains over Go: `vpdpwssd` (AVX-VNNI) replaces the
-//! sign-extend plus `vpmaddwd` plus add sequence. It is still exact integer
-//! arithmetic, so the port stays bit-identical.
+//! Where AVX-VNNI is available, `vpdpwssd` replaces the sign-extend plus
+//! `vpmaddwd` plus add sequence; it is still exact integer arithmetic.
 
 use crate::cpu;
 
 /// Elements sharing one scale in the quantized layouts.
 pub const BLOCK: usize = 32;
 
-/// Upper bound on blocks per row handled by the fused path, matching the Go
-/// kernel's fixed 256-entry dot buffer.
+/// Upper bound on blocks per row handled by the fused path (matches the fixed
+/// 256-entry dot buffer).
 pub const MAX_BLOCKS_PER_ROW: usize = 256;
 
 /// The activation row, quantized once per matvec.

@@ -1,8 +1,7 @@
 //! HF `config.json` parsing, config merging, and architecture detection.
 //!
-//! Mirrors `internal/model/arch.go` field for field. Go's `encoding/json`
-//! tolerates JSON `null` for any field and ignores unknown keys; `null_or`
-//! below reproduces the first, serde's default behaviour the second.
+//! `null_or` turns JSON `null` into `T::default()`, and unknown keys are
+//! ignored by serde's default behaviour.
 //!
 //! The nested `rope_parameters` schema is parsed separately because it can be
 //! either a flat object or an object keyed by attention layer type.
@@ -21,7 +20,7 @@ use crate::modelspec::{
     qwen35_spec, smol_lm3_spec,
 };
 
-/// Deserializes `T`, turning JSON `null` into `T::default()` like Go does.
+/// Deserializes `T`, turning JSON `null` into `T::default()`.
 pub(crate) fn null_or<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -31,8 +30,7 @@ where
 }
 
 /// Integer that accepts a JSON number or an array of numbers. An array stores
-/// its maximum value (Go's `FlexInt`). Negative entries cannot raise the
-/// maximum above zero, matching the reference.
+/// its maximum value. Negative entries cannot raise the maximum above zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FlexInt(pub i64);
 
@@ -103,7 +101,7 @@ impl<'de> Deserialize<'de> for SlidingWindowPatternConfig {
             Value::Array(items) => {
                 let mut pattern = Vec::with_capacity(items.len());
                 for item in items {
-                    // Go leaves a bool false when the JSON element is null.
+                    // JSON null elements default to false.
                     pattern.push(match item {
                         Value::Null => false,
                         Value::Bool(flag) => flag,
@@ -126,7 +124,7 @@ impl<'de> Deserialize<'de> for SlidingWindowPatternConfig {
     }
 }
 
-/// The legacy `rope_scaling` object (Go's unexported `ropeScaling`).
+/// The legacy `rope_scaling` object.
 #[derive(Clone, Debug, Default, PartialEq, DeriveDeserialize, Serialize)]
 pub struct RopeScalingConfig {
     #[serde(default, deserialize_with = "null_or", rename = "type")]
@@ -157,7 +155,7 @@ pub struct RopeScalingConfig {
     pub truncate: Option<bool>,
 }
 
-/// One `rope_parameters` profile (Go's unexported `ropeParams`).
+/// One `rope_parameters` profile.
 #[derive(Clone, Debug, Default, PartialEq, DeriveDeserialize, Serialize)]
 pub struct RopeParams {
     #[serde(default, deserialize_with = "null_or", rename = "type")]
@@ -275,7 +273,7 @@ pub struct AudioTowerHFConfig {
     pub rope_parameters: Option<RopeParams>,
 }
 
-/// The complete HF config, every exported field of Go's `HFConfig`.
+/// The complete HF config.
 #[derive(Clone, Debug, Default, PartialEq, DeriveDeserialize)]
 pub struct HFConfig {
     #[serde(default, deserialize_with = "null_or")]
@@ -303,8 +301,7 @@ pub struct HFConfig {
     pub rope_scaling: Option<RopeScalingConfig>,
     #[serde(default)]
     pub rope_parameters: Option<RopeParams>,
-    /// Never read from JSON (Go tags it `json:"-"`); filled by
-    /// `parse_rope_parameters`.
+    /// Never read from JSON; filled by `parse_rope_parameters`.
     #[serde(skip)]
     pub rope_parameters_by_type: Option<BTreeMap<String, RopeParams>>,
     #[serde(default, deserialize_with = "null_or")]
@@ -564,8 +561,8 @@ fn default_scoring_func() -> String {
     "sigmoid".to_string()
 }
 
-/// Parses a `config.json` blob, applying the same merge, synthesis and
-/// defaulting steps as Go's `LoadHFConfigBytes`.
+/// Parses a `config.json` blob, applying config merging, RoPE profile
+/// synthesis, and field defaulting.
 pub fn load_hf_config_bytes(raw: &[u8]) -> Result<HFConfig, ModelError> {
     let mut root: Value = serde_json::from_slice(raw)?;
     normalize_inkling_config(&mut root);
@@ -994,7 +991,7 @@ fn synthesize_gemma3n_rope_parameters(cfg: &mut HFConfig) {
     if cfg.rope_parameters.is_none() {
         cfg.rope_parameters = Some(RopeParams {
             rope_type: "default".to_string(),
-            rope_theta: go_max_float(cfg.rope_theta, 1_000_000.0),
+            rope_theta: max_nan_propagating(cfg.rope_theta, 1_000_000.0),
             ..RopeParams::default()
         });
     }
@@ -1004,20 +1001,20 @@ fn synthesize_gemma3n_rope_parameters(cfg: &mut HFConfig) {
         .entry("full_attention".to_string())
         .or_insert_with(|| RopeParams {
             rope_type: "default".to_string(),
-            rope_theta: go_max_float(fallback_theta, 1_000_000.0),
+            rope_theta: max_nan_propagating(fallback_theta, 1_000_000.0),
             ..RopeParams::default()
         });
     by_type
         .entry("sliding_attention".to_string())
         .or_insert_with(|| RopeParams {
             rope_type: "default".to_string(),
-            rope_theta: go_max_float(fallback_local, 10_000.0),
+            rope_theta: max_nan_propagating(fallback_local, 10_000.0),
             ..RopeParams::default()
         });
 }
 
-/// Go's builtin `max` for two float64 values (NaN propagates).
-fn go_max_float(a: f64, b: f64) -> f64 {
+/// Maximum of two `f64` values, propagating NaN.
+fn max_nan_propagating(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         f64::NAN
     } else if a > b {
@@ -1037,9 +1034,8 @@ fn is_gemma3n_config(cfg: &HFConfig) -> bool {
         .any(|arch| arch.trim().to_lowercase().contains("gemma3n"))
 }
 
-/// Detects the architecture spec, applying the Gemma embedding-multiplier and
-/// LFM3-Omni token-id defaults the way Go's `DetectArch` does. Mutating `cfg`
-/// is deliberate: the reference mutates the config it is handed.
+/// Detects the architecture spec, applying Gemma embedding-multiplier and
+/// LFM3-Omni token-id defaults to `cfg` in place.
 pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
     let model_type = cfg.model_type.trim().to_lowercase();
     let archs: Vec<String> = cfg

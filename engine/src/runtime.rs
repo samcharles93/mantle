@@ -1,9 +1,9 @@
 //! Loaded runtime state for the dense decoder architectures.
 //!
-//! Port of the structures the Go dense loader builds: `core.Instance`,
-//! `core.Layer`, `core.Mat` with its optional int8 cache and packed-4 repack,
-//! and the per-layer attention cache. Weights are `engine::model::Mat` views
-//! over the mapped container, so nothing here copies payload bytes.
+//! Holds the loaded instance, layer weights (with optional int8 cache and
+//! packed-4 repack), and the per-layer attention cache. Weights are
+//! `engine::model::Mat` views over the mapped container, so nothing here copies
+//! payload bytes.
 //!
 //! The model config and RoPE resolution live in crate [`mantle_model`]; the
 //! quant cache and packed-4 layouts live in [`mantle_kernels::gemm`]. This module only
@@ -21,9 +21,8 @@ use mcf::DType;
 
 /// One matrix the loader attached, with the tensor name it resolved to.
 ///
-/// Go keeps the resolved name only in the loader's argument, not on `Mat`, so
-/// the Rust structure carries it: the loader fixture compares names, and a
-/// missing or renamed tensor must be an error naming the tensor.
+/// Carries the resolved tensor name so loader fixtures can compare names and a
+/// missing or renamed tensor produces an error naming the tensor.
 #[derive(Clone, Debug)]
 pub enum Weight {
     /// f32, bf16 or f16 payload read directly from the mapping.
@@ -97,11 +96,11 @@ impl Weight {
 
 /// A depthwise convolution kernel: one contiguous tap row per channel.
 ///
-/// Go's `loadConvKernel` reads the rank-3 `[channels, 1, kernel_len]` short-conv
-/// tensor and decodes it to f32 regardless of the on-disk dtype, so this copies
-/// the values out of the mapping rather than keeping a view. A 2-D spatial
-/// kernel is `[channels, 1, k, k]`, which makes `cols` the flattened `k * k`.
-/// `rows` is the channel count (the model hidden size); `data` is row-major.
+/// Reads the rank-3 `[channels, 1, kernel_len]` short-conv tensor and decodes
+/// it to f32 regardless of the on-disk dtype, copying the values out of the
+/// mapping rather than keeping a view. A 2-D spatial kernel is `[channels, 1, k, k]`,
+/// which makes `cols` the flattened `k * k`. `rows` is the channel count (the
+/// model hidden size); `data` is row-major.
 #[derive(Clone, Debug)]
 pub struct ConvKernel {
     pub name: String,
@@ -201,8 +200,8 @@ impl DepthwiseConv {
 
 /// The recurrent short-conv block of one LFM2/LFM3 layer.
 ///
-/// `state` is Go's `ShortConvState.Buf`: `(kernel_len - 1) * hidden` floats, the
-/// gated convolution input for the preceding positions, oldest first.
+/// `state` holds `(kernel_len - 1) * hidden` floats: the gated convolution
+/// input for the preceding positions, oldest first.
 pub struct ShortConvLayer {
     pub kernel: ConvKernel,
     pub in_proj: Weight,
@@ -212,9 +211,8 @@ pub struct ShortConvLayer {
 
 /// The Gated DeltaNet (`linear_attention`) block of one Qwen3.5 layer.
 ///
-/// Mirrors `core.DeltaNetLayer`: five projections, a depthwise conv kernel, the
-/// gated norm weights and the per-value-head gates, plus the two recurrent
-/// buffers with the exact lengths Go allocates at load time.
+/// Five projections, a depthwise conv kernel, the gated norm weights and the
+/// per-value-head gates, plus the two recurrent buffers allocated at load time.
 pub struct DeltaNetLayer {
     pub qkv_proj: Weight,
     pub a_proj: Weight,
@@ -241,8 +239,8 @@ pub struct DeltaNetLayer {
 ///
 /// The block runs beside the attention block, not instead of it: Falcon-H1 adds
 /// the two branch outputs before the residual. `conv_state` and `ssm_state` are
-/// the exact lengths Go allocates at load time (`(kernel - 1) * conv_channels`
-/// and `heads * head_dim * d_state`).
+/// allocated at load time (`(kernel - 1) * conv_channels` and
+/// `heads * head_dim * d_state`).
 pub struct MambaLayer {
     pub in_proj: Weight,
     pub out_proj: Weight,
@@ -399,7 +397,7 @@ impl LoadedVec {
     }
 }
 
-/// Hidden-state capture for a loaded model (Go's `core.HiddenTaps`).
+/// Hidden-state capture for a loaded model.
 ///
 /// The buffer holds only the rows of the most recent forward, not a
 /// whole-context cache. Capture is opt-in and costs one length check per tap
@@ -432,7 +430,7 @@ impl Default for HiddenTaps {
 }
 
 impl HiddenTaps {
-    /// Go's `SetHiddenTapLayers` validation and allocation.
+    /// Validate tap layer indices and allocate the capture buffer.
     pub fn configure(
         &mut self,
         layers: &[i32],
@@ -548,7 +546,7 @@ impl HiddenTaps {
         }
     }
 
-    /// Go's `StoreRow`: an untapped slot or out-of-range row is ignored.
+    /// Store a row into `slot`; an untapped slot or out-of-range row is ignored.
     pub fn store_row(&mut self, slot: i32, row: usize, x: &[f32]) {
         if slot < 0 || row >= self.capacity || x.len() < self.hidden {
             return;
@@ -572,7 +570,7 @@ impl HiddenTaps {
     }
 }
 
-/// Per-token activation capture for the trace surface (Go's `tokenTrace`).
+/// Per-token activation capture for the trace surface.
 ///
 /// Every method is read-only and fires at most once per token per layer, in
 /// layer order. Each method defaults to nothing, so a sink records only the
@@ -585,24 +583,23 @@ impl HiddenTaps {
 /// they are outside the unit that added it, so a trace of a Gemma 4 model is
 /// missing them rather than reporting them as empty.
 pub trait TraceSink {
-    /// Go's `hidden_states`: the residual stream after the embedding
-    /// (`layer == -1`) and after each decoder layer.
+    /// Residual stream after the embedding (`layer == -1`) and after each
+    /// decoder layer.
     fn hidden_state(&mut self, _layer: i32, _values: &[f32]) {}
 
-    /// Go's `attention_outputs`: the attention branch output after any
-    /// post-attention norm, before its residual add.
+    /// Attention branch output after any post-attention norm, before its
+    /// residual add.
     fn attention_output(&mut self, _layer: usize, _values: &[f32]) {}
 
-    /// Go's `ffn_outputs`: the FFN block output after any post-FFN norm,
-    /// before its residual add.
+    /// FFN block output after any post-FFN norm, before its residual add.
     fn ffn_output(&mut self, _layer: usize, _values: &[f32]) {}
 
-    /// Go's `post_ffn_hidden_states`: the residual after the FFN add, taken
-    /// before the Gemma 4 per-layer input residual and layer scale.
+    /// Residual after the FFN add, taken before the Gemma 4 per-layer input
+    /// residual and layer scale.
     fn post_ffn_hidden(&mut self, _layer: usize, _values: &[f32]) {}
 }
 
-/// The subset of the Go `core.ModelConfig` the dense runtime needs.
+/// Model configuration needed by the dense runtime.
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
     pub arch: String,
@@ -638,9 +635,9 @@ pub struct ModelConfig {
     pub attention_bias: bool,
     pub hidden_act: String,
     pub cache_type: KvDtype,
-    /// `embedding_multiplier`; 0 and 1 both mean unscaled, as in Go.
+    /// `embedding_multiplier`; 0 and 1 both mean unscaled.
     pub embedding_multiplier: f32,
-    /// `lm_head_multiplier`; Go derives it from `logits_scaling` when unset.
+    /// `lm_head_multiplier`; derived from `logits_scaling` when unset.
     pub lm_head_multiplier: f32,
     /// `final_logit_softcapping`; 0 disables it.
     pub final_logit_softcap: f32,
@@ -648,9 +645,9 @@ pub struct ModelConfig {
     pub attn_logit_softcap: f32,
     /// `residual_multiplier`, normalised to 1 when unset.
     pub residual_scale: f32,
-    /// `attention_in_multiplier`; 0 and 1 both mean unscaled, as in Go.
+    /// `attention_in_multiplier`; 0 and 1 both mean unscaled.
     pub attention_in_multiplier: f32,
-    /// `attention_out_multiplier`; 0 and 1 both mean unscaled, as in Go.
+    /// `attention_out_multiplier`; 0 and 1 both mean unscaled.
     pub attention_out_multiplier: f32,
     /// `ssm_in_multiplier`; applied to the Mamba block input when not 0 or 1.
     pub ssm_in_multiplier: f32,
@@ -660,7 +657,7 @@ pub struct ModelConfig {
     pub mamba_rms_norm: bool,
     /// `mamba_norm_before_gate`: norm before gating, or after.
     pub mamba_norm_before_gate: bool,
-    /// `time_step_min`, `time_step_max`, `time_step_floor` (Go keeps f64).
+    /// `time_step_min`, `time_step_max`, `time_step_floor` (kept in f64).
     pub time_step_min: f64,
     pub time_step_max: f64,
     pub time_step_floor: f64,
@@ -729,7 +726,7 @@ pub struct Gemma4MoELayer {
 ///
 /// The per-layer rope vectors are `None` unless the architecture computes them
 /// per layer (zero-tail partial RoPE); otherwise the instance-level vectors in
-/// [`Instance`] apply, which is what Go's attention path does.
+/// [`Instance`] apply.
 pub struct Layer {
     pub index: usize,
     pub is_recurrent: bool,
@@ -745,7 +742,7 @@ pub struct Layer {
     pub fused_q_gate: bool,
     pub value_from_key: bool,
     pub apply_v_norm: bool,
-    /// Go stores the sharing source as `-1` for "none".
+    /// Source layer index when KV sharing is enabled; `None` means unshared.
     pub shared_kv_source: Option<usize>,
     pub store_full_kv: bool,
     pub rope_inv_freq: Option<Vec<f64>>,
@@ -755,7 +752,7 @@ pub struct Layer {
     /// architecture stores one; kept for the loader manifest.
     pub layer_scalar: Option<LoadedVec>,
     pub ffn_activation: String,
-    /// Go's `RoundActivationsBF16`, set for every `gemma4` layer.
+    /// Round intermediate activations to BF16 (set for every `gemma4` layer).
     pub round_activations_bf16: bool,
     /// Gemma 4 per-layer input gate/projection, when the config declares one.
     pub gemma4_ple: Option<Gemma4PleLayer>,
@@ -829,9 +826,9 @@ pub struct Layer {
 impl Layer {
     /// The inverse frequencies and attention scale this layer rotates with.
     ///
-    /// Mirrors the fallback chain in Go's `RunAttnHeads`: a per-layer vector
-    /// wins, then the instance vector, with the local (sliding-window) variant
-    /// selected for sliding-attention layers.
+    /// Uses the fallback chain: a per-layer vector wins, then the instance
+    /// vector, with the local (sliding-window) variant selected for
+    /// sliding-attention layers.
     pub fn rope<'a>(&'a self, instance: &'a Instance) -> (&'a [f64], f32) {
         if let Some(freq) = &self.rope_inv_freq {
             return (freq, self.rope_attn_scale);
@@ -948,9 +945,8 @@ impl Instance {
         Ok(())
     }
 
-    /// Build the cos/sin tables for the full context, exactly as Go's
-    /// `PrecomputeRoPETables` does. The loader leaves them uninitialised, so
-    /// the caller decides when the memory is worth it.
+    /// Build the cos/sin tables for the full context. The loader leaves them
+    /// uninitialised, so the caller decides when the memory is worth it.
     pub fn precompute_rope_tables(&self) -> RopeTables {
         mantle_model::precompute_rope_tables(
             &self.rope_inv_freq,

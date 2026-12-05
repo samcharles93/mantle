@@ -117,8 +117,7 @@ impl File {
     /// Section and tensor payloads are then borrowed directly from the mapping,
     /// so multi-gigabyte weights can be read without copying. The mapping is
     /// treated as immutable: modifying the container while it is mapped is
-    /// undefined behaviour, which is the same contract as `mmap` in the Go
-    /// loader.
+    /// undefined behaviour.
     pub fn map(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let file = StdFile::open(path).map_err(|err| {
@@ -172,7 +171,7 @@ impl File {
         self.len == 0
     }
 
-    /// Returns the first section with the given type, matching the Go reader.
+    /// Returns the first section with the given type.
     pub fn section(&self, ty: SectionType) -> Option<&Section> {
         self.sections.iter().find(|section| section.ty == ty)
     }
@@ -328,9 +327,9 @@ impl File {
 
     /// Decodes the optional audio tokenizer section (0x0107).
     ///
-    /// Returns `None` when the section is absent, mirroring the Go method. A
-    /// present but malformed payload is an error. The returned payload is
-    /// owned because file-backed sections are read on demand.
+    /// Returns `None` when the section is absent. A present but malformed
+    /// payload is an error. The returned payload is owned because file-backed
+    /// sections are read on demand.
     pub fn audio_tokenizer_payload(&self) -> Result<Option<AudioTokenizerPayload>> {
         let Some(data) = self.read_metadata_section(SectionType::AUDIO_TOKENIZER)? else {
             return Ok(None);

@@ -1,10 +1,8 @@
 //! Model loader: dense llama/qwen plus the LFM2/LFM3 hybrid text path.
 //!
-//! Port of the slice of `internal/backend/simd/loader.go` that builds
-//! `core.Instance`/`core.Layer`. Every weight is an
-//! [`engine::model::Mat`](crate::model::Mat) view over the mapped container;
-//! quantized weights additionally carry the int8 cache or 8-row 4-bit repack
-//! built by `mantle_kernels::gemm`, using the same conditions as the Go loader.
+//! Every weight is an [`engine::model::Mat`](crate::model::Mat) view over the
+//! mapped container; quantized weights additionally carry the int8 cache or
+//! 8-row 4-bit repack built by `mantle_kernels::gemm`.
 //!
 //! LFM2/LFM3 layers are recurrent (`conv` layer type, short-conv block) or
 //! attention (`full_attention` / `sliding_attention`, with per-head q/k norms,
@@ -140,13 +138,9 @@ fn format_names(names: &[String]) -> String {
 
 /// Load-time options for the dense slice.
 ///
-/// `build_quant_cache` is Go's `quantCacheBuildEnabledForLoad`: it gates both
-/// the int8 cache and the packed-4 repack, exactly as the Go loader does.
-///
-/// Go carries independent `cache-type-k` and `cache-type-v` strings, and
-/// `core.AttnCache` can hold a different encoding on each side. The Rust
-/// [`AttnCache`] has one dtype, so this slice takes one value for both; a
-/// caller asking for mixed cache types is outside this unit.
+/// `build_quant_cache` gates both the int8 cache and the packed-4 repack.
+/// [`AttnCache`] uses one dtype for both K and V; mixed cache types are outside
+/// this unit.
 #[derive(Clone, Copy, Debug)]
 pub struct LoadOptions {
     pub build_quant_cache: bool,
@@ -191,7 +185,7 @@ const MAX_CONFIG_VOCAB: usize = 4_000_000;
 /// Open an MCF container and load its dense decoder.
 ///
 /// `max_context == 0`, or a value above the container's
-/// `max_position_embeddings`, selects the model maximum, as the Go loader does.
+/// `max_position_embeddings`, selects the model maximum.
 pub fn load_model(
     path: impl AsRef<Path>,
     max_context: usize,
@@ -229,8 +223,8 @@ pub fn load_model_from_file(
 
 /// Load from an already mapped [`ModelFile`] and the HF config bytes.
 ///
-/// This is the Go `LoadModelMCF` entry point: the caller supplies the config
-/// section separately, which lets a caller parse or override it first.
+/// The caller supplies the config section separately, which lets a caller
+/// parse or override it first.
 pub fn load_model_with_config(
     model: &ModelFile,
     config_json: &[u8],
@@ -496,7 +490,7 @@ fn load_model_with_spec(
         max_context
     };
 
-    // Shape inference the Go loader performs because some configs omit these.
+    // Infer missing head dimensions when configs omit them.
     let mut head_count = cfg.num_attention_heads;
     if head_count <= 0 {
         let mut head_dim_hint = cfg.head_dim;
@@ -841,8 +835,8 @@ fn load_model_with_spec(
         )?);
     }
 
-    // Go records the Mamba geometry on the model config from the first layer and
-    // rejects any later layer that disagrees.
+    // Record the Mamba geometry on the model config from the first layer and
+    // reject any later layer that disagrees.
     let mamba = mamba_geometry(&layers)?;
     config.mamba_inner = mamba.inner;
     config.mamba_head_count = mamba.head_count;
@@ -893,8 +887,7 @@ fn load_model_with_spec(
 }
 
 /// Load the decoder half of a DSpark draft, sharing the paired target's
-/// embedding and LM head. Go's `loadModelFromSource(hf, DSparkDraftSpec(), ...)`
-/// with `SharedEmbeddings`/`SharedOutput` set.
+/// embedding and LM head.
 pub(crate) fn load_dspark_draft_instance(
     model: &ModelFile,
     config_json: &[u8],
@@ -911,7 +904,7 @@ pub(crate) fn load_dspark_draft_instance(
     load_model_with_spec(model, cfg, &spec, Some(shared), max_context, opts)
 }
 
-/// Go's `loadGemma4PerLayerInputModel`.
+/// Load the Gemma 4 per-layer input projection and norm tensors.
 fn load_gemma4_per_layer_inputs(
     model: &ModelFile,
     cfg: &HFConfig,
@@ -987,8 +980,8 @@ fn load_gemma4_per_layer_inputs(
     }))
 }
 
-/// Go's `adjustGemmaNorms`: Gemma 2 and Gemma 3 norm weights are stored
-/// one-centred, so `1.0` is added after load. `gemma4` and `gemma3n` opt out.
+/// Gemma 2 and Gemma 3 norm weights are stored one-centred, so `1.0` is added
+/// after load. `gemma4` and `gemma3n` opt out.
 fn adjust_gemma_norms(instance: &mut Instance, cfg: &HFConfig) {
     if !needs_one_centered_rms_norm(cfg) {
         return;
@@ -1017,7 +1010,7 @@ fn adjust_gemma_norms(instance: &mut Instance, cfg: &HFConfig) {
     }
 }
 
-/// Go's `needsOneCenteredRMSNorm`.
+/// Whether the checkpoint stores one-centred RMSNorm weights.
 fn needs_one_centered_rms_norm(cfg: &HFConfig) -> bool {
     let mut tags = Vec::with_capacity(1 + cfg.architectures.len());
     tags.push(cfg.model_type.clone());
@@ -1039,8 +1032,7 @@ fn needs_one_centered_rms_norm(cfg: &HFConfig) -> bool {
     one_centered
 }
 
-/// Go's `lmHeadMultiplier`: `logits_scaling` is a divisor, so the runtime
-/// multiplier is its reciprocal.
+/// `logits_scaling` is a divisor, so the runtime multiplier is its reciprocal.
 fn lm_head_multiplier(cfg: &HFConfig) -> f64 {
     if cfg.lm_head_multiplier != 0.0 {
         return cfg.lm_head_multiplier;
@@ -1134,7 +1126,7 @@ pub(crate) fn to_usize(value: i64, what: &str) -> Result<usize, LoadError> {
     })
 }
 
-/// One layer's resolved attention configuration (Go's `layerLoadConfig`).
+/// One layer's resolved attention configuration.
 ///
 /// The loader derives every field once from the config; the forward builds
 /// its `Layer` from this and a gate reads the same values.
@@ -1317,12 +1309,13 @@ pub fn resolve_layer_configs(
     Ok(configs)
 }
 
-/// Go's `usesGemmaAttentionFeatures`: gemma4 and gemma3n_text only.
+/// `gemma4` and `gemma3n_text` only.
 fn uses_gemma_attention_features(arch: &str) -> bool {
     matches!(arch, "gemma4" | "gemma3n_text")
 }
 
-/// Go's `applyGemmaAttentionConfig`.
+/// Apply Gemma attention overrides (V-norm, unit attn scale, global head dim,
+/// K=V sharing, per-layer RoPE).
 fn apply_gemma_attention_config(
     lc: &mut LayerLoadConfig,
     cfg: &HFConfig,
@@ -1353,7 +1346,7 @@ fn apply_gemma_attention_config(
     Ok(())
 }
 
-/// Go's `applyGemmaSharedKVConfig`. The last layer of each attention type in
+/// Configure Gemma shared KV layers. The last layer of each attention type in
 /// the prefix becomes a full-KV source; every trailing layer reads the most
 /// recent source of its own type.
 fn apply_gemma_shared_kv_config(
@@ -2417,9 +2410,9 @@ fn load_layer(
     })
 }
 
-/// Go's `loadConvKernel`: read a rank-3 `[channels, 1, kernel_len]` tensor and
-/// decode it to f32, whatever the on-disk dtype. The in-channel dimension must
-/// be 1 (a depthwise convolution).
+/// Read a rank-3 `[channels, 1, kernel_len]` tensor and decode it to f32,
+/// whatever the on-disk dtype. The in-channel dimension must be 1 (a depthwise
+/// convolution).
 pub(crate) fn load_conv_kernel(model: &ModelFile, name: &str) -> Result<ConvKernel, LoadError> {
     let entry = model.tensor(name).ok_or_else(|| LoadError::MissingTensor {
         name: name.to_string(),
@@ -2511,8 +2504,8 @@ fn load_optional_vec(
     layer: i64,
 ) -> Option<LoadedVec> {
     let name = name_fn.map(|f| f(layer))?;
-    // Go discards the error here: a bias tensor that does not exist, or does
-    // not decode, simply leaves the bias empty.
+    // Discard errors here: a bias tensor that does not exist, or does not
+    // decode, simply leaves the bias empty.
     load_vec(model, &name).ok()
 }
 
@@ -2547,9 +2540,9 @@ fn load_attention_q_and_gate(
     head_dim: usize,
     opts: &LoadOptions,
 ) -> Result<(Weight, Option<Weight>), LoadError> {
-    // Go's `loadInterleavedHeadBlocksFromPayload` only splits dense payloads;
-    // quantized payloads cannot be row-split, so they fall through to the full
-    // fused matrix, which the runtime splits after projection.
+    // Only dense payloads can be row-split here; quantized payloads cannot be
+    // row-split, so they fall through to the full fused matrix, which the
+    // runtime splits after projection.
     if cfg.attn_output_gate
         && let Some(entry) = model.tensor(q_name)
         && entry.shape.len() == 2
@@ -2646,7 +2639,7 @@ fn split_fused_gate_up(fused: Weight) -> Result<(Weight, Weight), LoadError> {
     }
 }
 
-/// Go's `loadDeltaNetLayer`: the Qwen3.5 gated linear-attention block.
+/// Load the Qwen3.5 gated linear-attention (DeltaNet) block.
 fn load_delta_net_layer(
     model: &ModelFile,
     cfg: &HFConfig,
@@ -2789,7 +2782,7 @@ fn load_delta_net_layer(
     })
 }
 
-/// Mamba geometry Go records on the model config from the first Mamba layer.
+/// Mamba geometry recorded on the model config from the first Mamba layer.
 #[derive(Clone, Copy, Debug, Default)]
 struct MambaGeometry {
     inner: usize,
@@ -2801,7 +2794,7 @@ struct MambaGeometry {
     conv_kernel: usize,
 }
 
-/// Go's cross-layer check: every Mamba layer must agree on the geometry.
+/// Cross-layer check: every Mamba layer must agree on the geometry.
 fn mamba_geometry(layers: &[Layer]) -> Result<MambaGeometry, LoadError> {
     let mut found: Option<MambaGeometry> = None;
     for (index, layer) in layers.iter().enumerate() {
@@ -2839,10 +2832,9 @@ fn mamba_geometry(layers: &[Layer]) -> Result<MambaGeometry, LoadError> {
     Ok(found.unwrap_or_default())
 }
 
-/// Go's `loadMambaLayer`: the Falcon-H1 Mamba block.
+/// Load the Falcon-H1 Mamba block.
 ///
-/// The dimension inference and every shape check mirror the Go function, which
-/// derives the head count from `A_log`, the inner width from `out_proj`, and
+/// Derives the head count from `A_log`, the inner width from `out_proj`, and
 /// `d_state` from the conv channels when the config leaves it unset.
 fn load_mamba_layer(
     model: &ModelFile,
@@ -3115,7 +3107,7 @@ fn load_mamba_layer(
     }))
 }
 
-/// Go's `loadMoELayer`, generalised over the routed-block layouts: an optional
+/// Load an MoE layer, generalised over the routed-block layouts: an optional
 /// shared expert, per-expert or stacked gate/up storage, the activation the
 /// architecture declares and the router's sigmoid.
 pub(crate) fn load_moe_layer(
@@ -3562,8 +3554,8 @@ fn quant_cache_wanted(dtype: DType, opts: &LoadOptions) -> bool {
         && (dtype != DType::Q8 || opts.cache_q8)
 }
 
-/// Go's `packed4x8WantedForLoad`, including its AVX2 host check and the
-/// fused-row block limit.
+/// Whether packed 4x8 repack is wanted for this weight, including the AVX2
+/// host check and the fused-row block limit.
 fn packed4x8_wanted(dtype: DType, rows: usize, cols: usize, opts: &LoadOptions) -> bool {
     cpu::features().avx2
         && opts.build_quant_cache

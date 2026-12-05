@@ -1,4 +1,4 @@
-//! Fixed file header (`MCFHeader` in the Go reference).
+//! Fixed file header.
 
 use crate::error::{McfError, Result};
 use crate::le;
@@ -79,10 +79,9 @@ impl Header {
 
     /// Validates a decoded header against the actual file length.
     ///
-    /// The order of checks replicates the Go reader: an invalid fixed header is
-    /// reported as `InvalidMagic` (even when only `HeaderSize` is wrong), the
-    /// exact file length must match `FileSize`, and the header must fit in the
-    /// file.
+    /// An invalid fixed header is reported as `InvalidMagic` (even when only
+    /// `header_size` is wrong), the exact file length must match `file_size`,
+    /// and the header must fit in the file.
     pub(crate) fn validate(&self, file_len: u64) -> Result<()> {
         if !self.is_valid() {
             return Err(McfError::InvalidMagic);

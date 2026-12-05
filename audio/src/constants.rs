@@ -1,5 +1,5 @@
 //! Canonical LFM3-Omni-2B processor constants and the feature extractor
-//! configuration, ported from `internal/audio/constants.go`.
+//! configuration.
 //!
 //! Input speech front end (`processor_config.json` `feature_extractor`):
 //! sampling rate 16000, n_fft 400, win_length 400, hop_length 160, 128 mel
@@ -7,8 +7,8 @@
 //! `ceil(frames/8)` audio tokens per clip, nominally 16000/160/8 = 12.5 tokens
 //! per second of audio.
 //!
-//! The codec and FSQ constants of the same Go file are not ported: speech
-//! output is out of scope for the cutover.
+//! Codec and FSQ constants are omitted here: speech output is not implemented
+//! in this crate.
 
 /// Input speech sampling rate (Hz).
 pub const SAMPLE_RATE: usize = 16000;
@@ -46,8 +46,7 @@ pub struct FeatureExtractorConfig {
 }
 
 impl Default for FeatureExtractorConfig {
-    /// The LFM3-Omni-2B feature extractor configuration
-    /// (`DefaultFeatureExtractorConfig` in Go).
+    /// Default LFM3-Omni-2B feature extractor configuration.
     fn default() -> Self {
         Self {
             feature_size: NUM_MEL_BINS,

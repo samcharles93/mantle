@@ -1,15 +1,11 @@
 use std::fmt;
 
 /// Errors returned while loading, encoding or decoding.
-///
-/// The Go reference returns `error` for unknown tokens and panics on a few
-/// impossible states (negative ids, regex compilation). The port returns
-/// `Result` in every case instead of panicking.
 #[derive(Debug)]
 pub enum Error {
     /// `tokenizer.json` or `tokenizer_config.json` could not be parsed.
     Json(serde_json::Error),
-    /// `model.type` was not `BPE` (compared case-insensitively, as in Go).
+    /// `model.type` was not `BPE` (compared case-insensitively).
     UnsupportedModel(String),
     /// A token id in `vocab` or `added_tokens` was negative.
     NegativeTokenId(i64),

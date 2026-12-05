@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::template::error::{Mistral3Error, RenderError};
 use crate::template::render::RenderResult;
 use crate::template::types::{Message, RenderOptions};
-use crate::template::value::{Value, go_json_string, go_sprint_opt};
+use crate::template::value::{Value, json_string, plain_text_opt};
 
 pub(crate) fn render_mistral3(opts: &RenderOptions<'_>) -> RenderResult {
     let mut b = String::new();
@@ -37,7 +37,7 @@ pub(crate) fn render_mistral3(opts: &RenderOptions<'_>) -> RenderResult {
         let tools = Value::Array(opts.tools.to_vec());
         b.push_str("[AVAILABLE_TOOLS]");
         b.push_str(
-            &go_json_string(&tools)
+            &json_string(&tools)
                 .map_err(|e| RenderError::Mistral3(Mistral3Error::ToolsToJson(e)))?,
         );
         b.push_str("[/AVAILABLE_TOOLS]");
@@ -56,7 +56,7 @@ pub(crate) fn render_mistral3(opts: &RenderOptions<'_>) -> RenderResult {
             }
             "tool" => {
                 b.push_str("[TOOL_RESULTS]");
-                b.push_str(&go_sprint_opt(msg.content.as_ref()));
+                b.push_str(&plain_text_opt(msg.content.as_ref()));
                 b.push_str("[/TOOL_RESULTS]");
             }
             other => {
@@ -194,7 +194,7 @@ fn write_mistral_assistant(
         let arg_str = match call.function.arguments.as_ref() {
             Some(Value::String(s)) if s.is_empty() => "{}".to_string(),
             Some(Value::String(s)) => s.clone(),
-            Some(other) => go_json_string(other).map_err(Mistral3Error::ToolArgsToJson)?,
+            Some(other) => json_string(other).map_err(Mistral3Error::ToolArgsToJson)?,
             None => "null".to_string(),
         };
         b.push_str("[TOOL_CALLS]");

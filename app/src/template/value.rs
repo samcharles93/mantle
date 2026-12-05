@@ -77,7 +77,7 @@ pub struct JsonError {
 impl JsonError {
     fn non_finite(value: f64) -> Self {
         Self {
-            repr: go_sprint_number(value),
+            repr: plain_number(value),
         }
     }
 }
@@ -91,7 +91,7 @@ impl fmt::Display for JsonError {
 impl std::error::Error for JsonError {}
 
 /// Encodes a value as JSON.
-pub fn go_json_string(value: &Value) -> Result<String, JsonError> {
+pub fn json_string(value: &Value) -> Result<String, JsonError> {
     let mut out = String::new();
     write_json(value, &mut out)?;
     Ok(out)
@@ -102,7 +102,7 @@ fn write_json(value: &Value, out: &mut String) -> Result<(), JsonError> {
         Value::Null => out.push_str("null"),
         Value::Bool(true) => out.push_str("true"),
         Value::Bool(false) => out.push_str("false"),
-        Value::Number(n) => out.push_str(&go_json_number(*n)?),
+        Value::Number(n) => out.push_str(&json_number(*n)?),
         Value::String(s) => write_json_string(s, out),
         Value::Array(items) => {
             out.push('[');
@@ -167,12 +167,12 @@ fn hex_digit(n: u32) -> char {
 }
 
 /// A value as plain text: `<nil>`, `[a b]`, `map[k:v]`.
-pub fn go_sprint(value: &Value) -> String {
+pub fn plain_text(value: &Value) -> String {
     match value {
         Value::Null => "<nil>".to_string(),
         Value::Bool(true) => "true".to_string(),
         Value::Bool(false) => "false".to_string(),
-        Value::Number(n) => go_sprint_number(*n),
+        Value::Number(n) => plain_number(*n),
         Value::String(s) => s.clone(),
         Value::Array(items) => {
             let mut out = String::from("[");
@@ -180,7 +180,7 @@ pub fn go_sprint(value: &Value) -> String {
                 if i > 0 {
                     out.push(' ');
                 }
-                out.push_str(&go_sprint(item));
+                out.push_str(&plain_text(item));
             }
             out.push(']');
             out
@@ -193,7 +193,7 @@ pub fn go_sprint(value: &Value) -> String {
                 }
                 out.push_str(key);
                 out.push(':');
-                out.push_str(&go_sprint(item));
+                out.push_str(&plain_text(item));
             }
             out.push(']');
             out
@@ -201,16 +201,16 @@ pub fn go_sprint(value: &Value) -> String {
     }
 }
 
-/// [`go_sprint`] for an optional value; `None` prints as `<nil>`.
-pub fn go_sprint_opt(value: Option<&Value>) -> String {
+/// [`plain_text`] for an optional value; `None` prints as `<nil>`.
+pub fn plain_text_opt(value: Option<&Value>) -> String {
     match value {
-        Some(value) => go_sprint(value),
+        Some(value) => plain_text(value),
         None => "<nil>".to_string(),
     }
 }
 
 /// A float in shortest `%g` form.
-pub fn go_sprint_number(n: f64) -> String {
+pub fn plain_number(n: f64) -> String {
     if n.is_nan() {
         return "NaN".to_string();
     }
@@ -228,7 +228,7 @@ pub fn go_sprint_number(n: f64) -> String {
 }
 
 /// A float as JSON.
-pub fn go_json_number(n: f64) -> Result<String, JsonError> {
+pub fn json_number(n: f64) -> Result<String, JsonError> {
     if !n.is_finite() {
         return Err(JsonError::non_finite(n));
     }
@@ -413,6 +413,6 @@ mod escape_tests {
     #[test]
     fn control_escapes() {
         let v = Value::String("\u{7}\u{8}\u{c}\u{b}\u{1}".into());
-        assert_eq!(go_json_string(&v).unwrap(), r#""\u0007\b\f\u000b\u0001""#);
+        assert_eq!(json_string(&v).unwrap(), r#""\u0007\b\f\u000b\u0001""#);
     }
 }

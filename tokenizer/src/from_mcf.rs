@@ -1,6 +1,5 @@
 //! Tokenizer payloads from an MCF container.
 //!
-//! Port of `Loader.loadTokenizerBytes` (`internal/inference/loader.go:328`).
 //! An explicit `tokenizer.json` path replaces the container section; a
 //! `tokenizer_config.json` path replaces only the config, even when the
 //! tokenizer itself comes from the container.

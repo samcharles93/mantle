@@ -78,8 +78,8 @@ fn header_validation() {
         Err(McfError::UnsupportedMajor(2))
     ));
 
-    // Go validates the whole fixed header before checking major, so a bad
-    // HeaderSize is reported as InvalidMagic rather than UnsupportedMajor.
+    // The whole fixed header is validated before checking major, so a bad
+    // header_size is reported as InvalidMagic rather than UnsupportedMajor.
     let mut zero_header_size = minimal_container();
     put_u32(&mut zero_header_size, 8, 0);
     assert!(matches!(
@@ -235,7 +235,7 @@ fn unfinished_section_blocks_finalise() {
             .begin_section(SectionType::TENSOR_DATA, 1)
             .expect("begin");
         section.write_all(b"m").expect("write");
-        // Dropped without end, matching the Go writer's "open" state.
+        // Dropped without end, leaving the writer in an unfinished state.
     }
     assert!(writer.finalise().is_err());
     assert!(

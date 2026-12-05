@@ -1,18 +1,13 @@
 //! Generation defaults and stop-token construction.
 //!
-//! Port of `parseHFGenerationDefaults` and `BuildStopTokens`
-//! (`internal/inference/loader.go:365`, `internal/inference/stop_tokens.go:13`).
-//!
-//! The JSON rules are Go's: any field with the wrong type fails the whole
-//! unmarshal and every default is dropped, unknown fields are ignored, and
-//! `eos_token_id` may be one integer or an array of integers (attempted in that
-//! order, with a failed array leaving the list empty).
+//! Any field with the wrong JSON type fails the whole parse and every default is
+//! dropped, unknown fields are ignored, and `eos_token_id` may be one integer
+//! or an array of integers (a malformed array leaves the list empty).
 
 use serde::Deserialize;
 use serde_json::Value;
 
-/// Values read from `generation_config.json`. `None` means absent, matching
-/// Go's pointer fields.
+/// Values read from `generation_config.json`. `None` means absent.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GenDefaults {
     pub temperature: Option<f64>,
@@ -34,7 +29,7 @@ struct Raw {
 }
 
 /// Parse a `generation_config.json` payload. Empty or malformed input yields
-/// defaults, as Go does.
+/// defaults.
 pub fn parse_hf_generation_defaults(bytes: &[u8]) -> GenDefaults {
     if bytes.is_empty() {
         return GenDefaults::default();
@@ -55,8 +50,7 @@ pub fn parse_hf_generation_defaults(bytes: &[u8]) -> GenDefaults {
                     }
                 }
             }
-            // Go tries the array first; when that fails it tries a single int,
-            // which cannot succeed for an array, so the list stays empty.
+            // A non-integer element invalidates the array, leaving the list empty.
             if all_int { ids } else { Vec::new() }
         }
         Some(Value::Number(n)) => match n.as_i64() {
@@ -76,7 +70,7 @@ pub fn parse_hf_generation_defaults(bytes: &[u8]) -> GenDefaults {
 }
 
 /// Token ids that halt generation: the tokenizer EOS first, then any extra ids,
-/// deduplicated in order. A negative EOS means none, as in Go.
+/// deduplicated in order. A negative EOS means none.
 pub fn build_stop_tokens(eos_token_id: i32, extra_ids: &[i32]) -> Vec<i32> {
     let mut out: Vec<i32> = Vec::new();
     let mut add = |id: i32| {

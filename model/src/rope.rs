@@ -9,10 +9,10 @@ use std::f64::consts::PI;
 use crate::arch::{HFConfig, RopeParams};
 use crate::error::ModelError;
 
-/// A resolved rotary scaling profile (Go's exported `RopeScaling`).
+/// A resolved rotary scaling profile.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RopeScaling {
-    /// `"linear"`, `"llama3"` or `"yarn"` (Go's `Type`).
+    /// `"linear"`, `"llama3"` or `"yarn"`.
     pub type_field: String,
     pub factor: f64,
     pub orig_max_ctx: i64,
@@ -27,7 +27,7 @@ pub struct RopeScaling {
     pub has_truncate: bool,
 }
 
-/// Bits needed to rotate `head_dim` (Go's `RotaryDimForConfig`).
+/// Dimensions to rotate out of `head_dim`.
 pub fn rotary_dim_for_config(cfg: &HFConfig) -> i64 {
     let mut head_dim = cfg.head_dim;
     if head_dim <= 0 && cfg.hidden_size > 0 && cfg.num_attention_heads > 0 {
@@ -194,7 +194,7 @@ fn rope_scaling_from_values(
 }
 
 /// Applies a scaling profile to `inv_freq` in place and returns the attention
-/// scale factor (Go's `ApplyRopeScaling`).
+/// scale factor.
 pub fn apply_rope_scaling(
     inv_freq: &mut [f64],
     base: f64,
@@ -269,7 +269,7 @@ pub fn apply_rope_scaling(
     attention_factor
 }
 
-/// Inverse frequencies for one layer type (Go's `LayerRoPEForConfig`).
+/// Inverse frequencies for one layer type.
 pub fn layer_rope_for_config(
     cfg: &HFConfig,
     layer_type: &str,
@@ -598,8 +598,7 @@ fn apply_yarn_scaling(
     }
 }
 
-/// Precomputed cos/sin tables over positions `0..max_context` (Go's
-/// `PrecomputeRoPETables` state).
+/// Precomputed cos/sin tables over positions `0..max_context`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RopeTables {
     pub cos: Vec<f32>,
@@ -609,7 +608,7 @@ pub struct RopeTables {
 }
 
 impl RopeTables {
-    /// Builds the full table. Both multipliers are `f32`, matching Go.
+    /// Builds the full table with `f32` multipliers.
     pub fn precompute(inv_freq: &[f64], max_context: usize, attn_scale: f32) -> Self {
         let half = inv_freq.len();
         if half == 0 {
@@ -639,8 +638,7 @@ impl RopeTables {
         }
     }
 
-    /// Recomputes the tables in place for the stored context length, the
-    /// semantics of Go's `UpdateRoPE` (`PrecomputeRoPETables` again).
+    /// Recomputes the tables in place for the stored context length.
     pub fn update(&mut self, inv_freq: &[f64], attn_scale: f32) {
         *self = Self::precompute(inv_freq, self.max_context, attn_scale);
     }

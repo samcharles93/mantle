@@ -1,5 +1,4 @@
-//! LFM3-Omni audio tower and projector, ported from
-//! `internal/backend/simd/audio_lfm3omni.go`.
+//! LFM3-Omni audio tower and projector.
 //!
 //! One clip of log-mel frames becomes the text-embedding rows the decoder
 //! splices into the prompt: a stride-8 convolution downsampler over the

@@ -18,7 +18,7 @@ extern "C" {
 //   idx[k]                 — selected expert indices (deterministic, lower-index wins ties)
 //   weights[k]             — normalized weights: (raw[idx[j]] / sum_raw_selected) * routeScale
 //
-// Semantics matches simd/moe.go:
+// Semantics:
 //   raw[i]   = sigmoid(raw[i])
 //   sel[i]   = raw[i] + (i < biasLen ? bias[i] : 0)
 //   top-k argmax over sel[] with lower-index tiebreak

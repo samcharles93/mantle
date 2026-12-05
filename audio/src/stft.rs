@@ -1,5 +1,4 @@
-//! Hann window and short-time Fourier transform, ported from
-//! `internal/audio/stft.go`.
+//! Hann window and short-time Fourier transform.
 //!
 //! The transform follows `torch.stft` with `center=False`: frame `t` covers
 //! samples `x[t*hop .. t*hop+n_fft]`, with no padding or reflection. A window

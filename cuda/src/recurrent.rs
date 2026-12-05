@@ -90,7 +90,7 @@ pub fn shortconv_depthwise(
 /// ShortConv depthwise with the host's separate multiply and add.
 ///
 /// The plain [`shortconv_depthwise`] kernel contracts the accumulation into
-/// FMA. Go's dense short-conv fallback rounds the product and the add
+/// FMA. The dense short-conv host fallback rounds the product and the add
 /// separately, so a dense layer uses this variant to stay bit-identical while
 /// remaining on device.
 pub fn shortconv_depthwise_exact(

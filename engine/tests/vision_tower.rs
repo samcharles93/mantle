@@ -1,8 +1,7 @@
 //! Gates the vision tower and projector against the HF reference fixtures.
 //!
-//! `testdata/vision/` carries three files copied from the Go tree, all produced
-//! by HF transformers (LiquidAI/LFM3-VL-2B, float32 CPU) rather than by either
-//! implementation:
+//! `testdata/vision/` carries three files produced by HF transformers
+//! (LiquidAI/LFM3-VL-2B, float32 CPU):
 //!
 //! - `lfm3vl_image_256_feats.f32`: the projected image rows for the 256x256
 //!   test image, `[64][2048]`;
@@ -35,10 +34,10 @@ use mantle_ops::vision::{PreprocessConfig, process_images, process_video_frames}
 use mantle_testkit::{argmax_i32, max_abs_diff_checked, model_dir, read_f32};
 use serde::Deserialize;
 
-/// Projected-feature tolerance, from the Go reference test. The reference is
-/// f32 on both sides, but the tower accumulates over 14 layers in a different
-/// summation order than torch, and bf16 weights are widened on both. Go
-/// observed about 2e-6; bring-up bugs measured 0.07 and up.
+/// Projected-feature tolerance. The reference is f32 on both sides, but the
+/// tower accumulates over 14 layers in a different summation order than torch,
+/// and bf16 weights are widened on both (normal drift is ~2e-6; bring-up bugs
+/// measured 0.07 and up).
 const FEATURE_TOLERANCE: f32 = 1e-4;
 /// Last-position logit tolerance for a text prompt (bf16 weights in f32 on both
 /// sides).

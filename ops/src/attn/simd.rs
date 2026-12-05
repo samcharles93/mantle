@@ -1,21 +1,17 @@
 //! Shared-memory kernels for the decode-path attention unit.
 //!
-//! These are the KV dot products and value accumulations that `RunAttnHeads`
-//! calls. `mantle-ops` already ports `Dot` (with its AVX-512/AVX2/scalar
-//! dispatch) and `fastTanh`'s `FastExp`; the two KV-only variants `DotF16` and
-//! `DotQ8` are not ported there, so they live here:
+//! These are the KV dot products and value accumulations that
+//! [`super::run_attn_heads`] calls:
 //!
-//! * [`dot_f32`] forwards to the `mantle-ops` port of `Dot` (`ops.go:28`).
-//! * [`dot_f16`] ports `dotF16SIMD`/`dotScalarF16` (`f16_vec.go:48`,
-//!   `ops.go:44`), including the exact mixed vector-and-tail reduction.
-//! * [`dot_q8`] has no SIMD form in Go: `DotQ8` (`ops.go:183`) is a single
-//!   scalar left-to-right sum, and reassociating it would change the bits.
-//!   [`dot_q8_x8`] vectorises across cache positions instead: each lane holds
-//!   one position's dot, still summed left to right.
-//! * [`accumulate_scaled_f32`] and [`accumulate_scaled_f16`] port the two
-//!   `accumulateScaled*` helpers (`f16_vec.go:70`) used by the vector-V path.
-//!   [`accumulate_scaled_q8`] is the same shape for Go's scalar q8 value loop
-//!   (`attnpool.go:94`).
+//! * [`dot_f32`] forwards to [`crate::dot`].
+//! * [`dot_f16`] computes the f32-f16 dot product, including the mixed
+//!   vector-and-tail reduction.
+//! * [`dot_q8`] is a single scalar left-to-right sum, and reassociating it
+//!   would change the bits. [`dot_q8_x8`] vectorises across cache positions
+//!   instead: each lane holds one position's dot, still summed left to right.
+//! * [`accumulate_scaled_f32`], [`accumulate_scaled_f16`], and
+//!   [`accumulate_scaled_q8`] accumulate scaled value rows into the output
+//!   buffer.
 //!
 //! Every kernel also has a `_group` form for `G` query heads that share one
 //! KV head (grouped-query attention). It reads and converts each KV row once
@@ -26,16 +22,15 @@
 //!
 //! # f16 conversion
 //!
-//! Go has no F16C (`archsimd` cannot emit it), so `f16x8ToF32` rebuilds the
-//! float from bit fields in about a dozen integer ops. Where the host has F16C
-//! the f16 kernels use one `vcvtph2ps` instead. The two conversions agree on
-//! every half value except the 1022 signalling NaNs: Go's `fp16ToF32` keeps
-//! the quiet bit clear, `vcvtph2ps` sets it (payload and sign unchanged). The
-//! kernels never expose a converted value: each one goes straight into a
-//! multiply or FMA, and x86 arithmetic quiets a signalling NaN operand the same
-//! way, so kernel outputs stay bit-identical to Go. The `snan_f16_hd16` fixture
-//! pins that down, and the emulated conversion remains for AVX2 hosts without
-//! F16C. Scalar tails keep the Go-exact table.
+//! Without F16C, `f16x8_to_f32` rebuilds the float from bit fields in integer
+//! ops. Where the host has F16C the f16 kernels use one `vcvtph2ps` instead.
+//! The two conversions agree on every half value except the 1022 signalling
+//! NaNs: [`f16_to_f32_scalar`] keeps the quiet bit clear, `vcvtph2ps` sets it
+//! (payload and sign unchanged). The kernels never expose a converted value:
+//! each one goes straight into a multiply or FMA, and x86 arithmetic quiets a
+//! signalling NaN operand the same way, so kernel outputs stay bit-identical.
+//! The emulated conversion remains for AVX2 hosts without F16C, and scalar
+//! tails use the lookup table.
 //!
 //! Every unsafe block and every intrinsic lives in this file. `lib.rs` contains
 //! no `unsafe`. Dispatch is by `is_x86_feature_detected!`, cached in a
@@ -43,16 +38,13 @@
 
 use std::sync::OnceLock;
 
-/// Instruction-set features this unit dispatches on. Go gates on
-/// `cpu.HasAVX2` and `cpu.HasFMA`; the AVX-512 tier is not part of this unit
-/// (the Go `Dot` AVX-512 path exists but is unreachable on the reference
-/// machine, an i5-12500H with no AVX-512).
+/// Instruction-set features this unit dispatches on (AVX2, FMA, and F16C).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Features {
     pub avx2: bool,
     pub fma: bool,
-    /// Hardware half-to-float conversion (`vcvtph2ps`). Go never uses it; see
-    /// the module docs for why the results still match.
+    /// Hardware half-to-float conversion (`vcvtph2ps`). See the module docs for
+    /// why results match the emulated conversion.
     pub f16c: bool,
 }
 
@@ -84,9 +76,8 @@ pub const MAX_GROUP: usize = 4;
 /// 2^-24, one subnormal f16 ulp, as an f32 bit pattern (`0x33800000`).
 const F16_SUB_SCALE: u32 = 0x3380_0000;
 
-/// Convert IEEE half bits to f32, bit-for-bit as `core.fp16ToF32`
-/// (`internal/backend/core/dtype.go:80`): normals rebias, Inf and NaN keep
-/// their mantissa bits, and subnormals become `mantissa * 2^-24`.
+/// Convert IEEE half bits to f32: normals rebias, Inf and NaN keep their
+/// mantissa bits, and subnormals become `mantissa * 2^-24`.
 pub fn f16_to_f32_scalar(h: u16) -> f32 {
     let sign = u32::from(h >> 15) & 1;
     let exp = u32::from(h >> 10) & 0x1f;
@@ -114,7 +105,7 @@ pub fn f16_to_f32_scalar(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
-/// Table-backed half conversion, mirroring Go's `fp16Table`.
+/// Table-backed half conversion.
 pub fn f16_to_f32(h: u16) -> f32 {
     static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
     let table = TABLE.get_or_init(|| (0..=u16::MAX).map(f16_to_f32_scalar).collect());
@@ -141,14 +132,11 @@ fn check_out_group<const G: usize>(out: &[f32], head_dim: usize, v_len: usize, w
     assert!(v_len >= head_dim, "{what}: v too short");
 }
 
-/// Dot product of two f32 rows, the `mantle-ops` port of `Dot` (`ops.go:28`).
-///
-/// `mantle-ops` owns this dispatch (AVX-512, then AVX2+FMA, then scalar); the
-/// port is already checked bit-for-bit against the Go kernel there.
+/// Dot product of two f32 rows.
 ///
 /// # Panics
 ///
-/// Panics when `b` is shorter than `a`, matching the Go slice bounds.
+/// Panics when `b` is shorter than `a`.
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     crate::dot(a, b)
 }
@@ -181,12 +169,11 @@ pub fn dot_f32_group<const G: usize>(qs: &[&[f32]; G], k: &[f32]) -> [f32; G] {
     qs.map(|q| dot_f32(q, k))
 }
 
-/// Dot product of an f32 query row and an f16 KV row, port of `DotF16`
-/// (`ops.go:37`) and `dotF16SIMD` (`f16_vec.go:48`).
+/// Dot product of an f32 query row and an f16 KV row.
 ///
 /// # Panics
 ///
-/// Panics when `b` is shorter than `a`, matching the Go slice bounds.
+/// Panics when `b` is shorter than `a`.
 pub fn dot_f16(a: &[f32], b: &[u16]) -> f32 {
     assert!(b.len() >= a.len(), "dotF16: length mismatch");
     dot_f16_group(&[a], b)[0]
@@ -224,12 +211,11 @@ pub fn dot_f16_group<const G: usize>(qs: &[&[f32]; G], k: &[u16]) -> [f32; G] {
     qs.map(|q| dot_f16_scalar(q, k))
 }
 
-/// Dot product of an f32 query row and a q8 KV row, port of `DotQ8`
-/// (`ops.go:183`). The Go function is scalar and this one keeps that order.
+/// Dot product of an f32 query row and a q8 KV row (scalar left-to-right sum).
 ///
 /// # Panics
 ///
-/// Panics when `b` is shorter than `a`, matching the Go slice bounds.
+/// Panics when `b` is shorter than `a`.
 pub fn dot_q8(a: &[f32], b: &[i8], scale: f32) -> f32 {
     assert!(b.len() >= a.len(), "dotQ8: length mismatch");
     dot_q8_sum(a, b) * scale
@@ -287,7 +273,7 @@ pub fn dot_q8_x8_group<const G: usize>(qs: &[&[f32]; G], rows: &[&[i8]; 8]) -> [
     qs.map(|q| dot_q8_x8_scalar(q, rows))
 }
 
-/// `out[d] += s * v[d]`, port of `accumulateScaledF32` (`f16_vec.go:83`).
+/// `out[d] += s * v[d]`.
 ///
 /// The result is per-lane identical to the scalar d-outer loop: each `out[d]`
 /// still accumulates positions in ascending order with one multiply and one
@@ -336,8 +322,7 @@ pub fn accumulate_scaled_f32_group<const G: usize>(
     }
 }
 
-/// `out[d] += s * v[d]` with an f16 row, port of `accumulateScaledF16`
-/// (`f16_vec.go:74`).
+/// `out[d] += s * v[d]` with an f16 row.
 ///
 /// # Panics
 ///
@@ -389,11 +374,11 @@ pub fn accumulate_scaled_f16_group<const G: usize>(
 
 /// `out[d] += s * f32(v[d]) * scale` for a q8 value row.
 ///
-/// Go's q8 value loop (`attnpool.go:94`) is scalar and d-outer:
-/// `sum += scores[t] * float32(v) * vScale[t]`, two products rounded left to
-/// right and then an add, with positions in ascending order. Calling this once
-/// per position in ascending order gives every `out[d]` exactly that sequence,
-/// as long as `out` starts at `+0.0` like Go's `sum`.
+/// A d-outer scalar value loop computes `sum += scores[t] * float32(v) *
+/// vScale[t]`, two products rounded left to right and then an add, with
+/// positions in ascending order. Calling this once per position in ascending
+/// order gives every `out[d]` that exact sequence as long as `out` starts at
+/// `+0.0`.
 ///
 /// # Panics
 ///
@@ -452,8 +437,7 @@ mod avx2 {
 
     use super::{F16_SUB_SCALE, f16_to_f32};
 
-    /// `t[0] + t[1] + ... + t[7]`, left to right, matching Go's `hsum8` and
-    /// the inline reduction in `dotSIMD`/`dotF16SIMD`.
+    /// `t[0] + t[1] + ... + t[7]`, left to right.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn hsum8(v: __m256) -> f32 {
@@ -463,8 +447,7 @@ mod avx2 {
         t[0] + t[1] + t[2] + t[3] + t[4] + t[5] + t[6] + t[7]
     }
 
-    /// Widen eight f16 bit patterns to f32 lanes, bit-for-bit with
-    /// `f16x8ToF32` (`f16_vec.go:31`).
+    /// Widen eight f16 bit patterns to f32 lanes.
     #[inline]
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn f16x8_to_f32(p: *const u16) -> __m256 {
@@ -815,9 +798,8 @@ mod avx2 {
         }
     }
 
-    /// `(s * v) * scale` per lane, then the add, as Go's q8 value loop
-    /// rounds it. Caller: avx2 detected, `out` is `G * head_dim`, `v` covers
-    /// a row.
+    /// `(s * v) * scale` per lane, then the add. Caller: avx2 detected, `out`
+    /// is `G * head_dim`, `v` covers a row.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn accumulate_scaled_q8_group<const G: usize>(
         out: &mut [f32],
@@ -887,8 +869,7 @@ mod tests {
     #[test]
     fn dot_matches_scalar_within_rounding() {
         // The SIMD paths reduce eight lanes separately, so they can differ
-        // from one running sum by an ulp. Bit-exact agreement with Go's SIMD
-        // path is checked by the fixture parity test instead.
+        // from one running sum by an ulp.
         let a: Vec<f32> = (0..37).map(|i| (i as f32 - 18.0) * 0.031).collect();
         let b: Vec<f32> = (0..37).map(|i| (i as f32 - 10.0) * 0.017).collect();
         let got = dot_f32(&a, &b);
@@ -970,9 +951,9 @@ mod tests {
     }
 
     #[test]
-    fn accumulate_scaled_q8_matches_go_value_loop() {
+    fn accumulate_scaled_q8_matches_d_outer_value_loop() {
         // Ten positions accumulated position-outer must equal the d-outer
-        // loop of attnpool.go:94 for every lane, including the scalar tail.
+        // value loop for every lane, including the scalar tail.
         for hd in [1usize, 8, 12, 64, 67] {
             let positions = 10;
             let scores = wide_f32(positions, 3);
@@ -1132,7 +1113,7 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn f16c_differs_from_go_only_by_quieting_signalling_nans() {
+    fn f16c_differs_from_scalar_only_by_quieting_signalling_nans() {
         let f = features();
         if !(f.avx2 && f.f16c) {
             return;
@@ -1143,12 +1124,12 @@ mod tests {
             let mut v = [0.0f32; 8];
             // SAFETY: avx2 and f16c are detected; eight u16 in, eight f32 out.
             unsafe { _mm256_storeu_ps(v.as_mut_ptr(), avx2::f16x8_to_f32_f16c(hv.as_ptr())) };
-            let go = f16_to_f32_scalar(h).to_bits();
+            let scalar = f16_to_f32_scalar(h).to_bits();
             if is_signalling_nan(h) {
-                assert_eq!(v[0].to_bits(), go | 0x0040_0000, "{h:#06x}");
+                assert_eq!(v[0].to_bits(), scalar | 0x0040_0000, "{h:#06x}");
                 quieted += 1;
             } else {
-                assert_eq!(v[0].to_bits(), go, "{h:#06x}");
+                assert_eq!(v[0].to_bits(), scalar, "{h:#06x}");
             }
         }
         assert_eq!(quieted, 1022);

@@ -1,5 +1,4 @@
-//! Rotary position embeddings, port of `ApplyRoPE` and its AVX2/AVX-512
-//! kernels (`ops.go:193`, `ops_avx2.go:168`, `ops_avx512.go:132`).
+//! Rotary position embeddings and AVX2/AVX-512 kernels.
 //!
 //! The layout is per head: the first `half = len(inv_freq)` elements of a head
 //! are rotated against the following `half`. When `2*half < head_dim` the tail
@@ -17,8 +16,7 @@ use crate::cpu;
 /// # Panics
 ///
 /// Panics when `head_dim` is odd, when the rotary half exceeds `head_dim`, or
-/// when `x` is shorter than `n_head * head_dim`; the Go entry point panics on the
-/// first two and slices past the end on the third.
+/// when `x` is shorter than `n_head * head_dim`.
 pub fn apply_rope(
     x: &mut [f32],
     n_head: usize,

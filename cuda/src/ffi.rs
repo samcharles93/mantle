@@ -44,9 +44,8 @@ unsafe extern "C" {
     ) -> i32;
     pub(crate) fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
 
-    // cuBLAS. The Go reference host layer calls `cublasGemmEx` for every dense
-    // projection; the safe wrapper in `blas` preserves that call shape so the
-    // device path sees the same GEMM the reference does.
+    // cuBLAS. Dense projections use `cublasGemmEx`; the safe wrapper in
+    // `blas` preserves that call shape for consistent GEMM accumulation.
     pub(crate) fn cublasCreate_v2(handle: *mut *mut c_void) -> i32;
     pub(crate) fn cublasDestroy_v2(handle: *mut c_void) -> i32;
     pub(crate) fn cublasSetStream_v2(handle: *mut c_void, stream: CudaStream) -> i32;

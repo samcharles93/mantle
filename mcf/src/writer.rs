@@ -3,7 +3,7 @@
 //! The writer reserves the fixed header up front, writes sections at 8-byte
 //! aligned offsets, then writes the section directory and patches the header
 //! during [`Writer::finalise`]. Section types may be written in any order and
-//! are sorted by type in the directory, matching the Go writer.
+//! are sorted by type in the directory.
 
 use std::collections::HashSet;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};

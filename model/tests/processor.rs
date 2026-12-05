@@ -2,8 +2,7 @@
 //!
 //! The fixture is the section 0x0106 payload of
 //! `/work/models/mcf/LFM3-VL-2B.mcf`, copied verbatim (1535 bytes) out of the
-//! container's section directory. It is committed here because the Go tree is
-//! deleted at cutover.
+//! container's section directory.
 
 use std::path::{Path, PathBuf};
 

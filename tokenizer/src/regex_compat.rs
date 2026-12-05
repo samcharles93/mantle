@@ -1,14 +1,13 @@
-//! Go-`regexp` compatibility for the patterns shipped in `tokenizer.json`.
+//! RE2-style regex compatibility for the patterns shipped in `tokenizer.json`.
 //!
-//! The `regex` crate and Go's `regexp` are both RE2-derived, but they disagree
-//! on the Perl classes: Go's `\s`, `\d` and `\w` are ASCII, while the `regex`
-//! crate's are Unicode by default. The tokenizer's pre-tokenizer patterns use
-//! `\s` heavily, and the difference is observable on NBSP, vertical tab and
-//! other Unicode spaces, so every pattern is rewritten before compilation.
+//! `\s`, `\d` and `\w` are kept ASCII-only (matching the RE2/tokenizer.json
+//! convention) rather than the `regex` crate's Unicode default. The
+//! pre-tokenizer patterns use `\s` heavily, and the difference is observable on
+//! NBSP, vertical tab and other Unicode spaces, so every pattern is rewritten
+//! before compilation.
 //!
-//! Go's `\p{L}`/`\p{N}` are Unicode categories in both engines. Case folding
-//! inside `(?i:...)` is Unicode in both; no shipped model reaches that path
-//! because the reference replaces such patterns first (see below).
+//! `\p{L}`/`\p{N}` remain Unicode categories, and case folding inside
+//! `(?i:...)` is Unicode.
 
 use regex::Regex;
 
@@ -18,8 +17,8 @@ use crate::error::Error;
 /// Default GPT-2-style pre-tokenizer pattern (`buildHFPattern` fallback).
 pub const GPT2_PATTERN: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+";
 
-/// llama.cpp-compatible pattern the Go reference substitutes for PCRE-style
-/// patterns it cannot compile with Go `regexp`.
+/// llama.cpp-compatible pattern substituted for PCRE-style patterns that lack
+/// RE2 support.
 pub const LLAMA_COMPAT_PATTERN: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+";
 
 /// Lookahead before a non-space, the trailing-whitespace idiom in the
@@ -35,14 +34,15 @@ const TRAILING_WS_LOOKAHEAD: &str = r"\s+(?!\S)";
 /// capture identifies that alternative so [`find_spans`] can adjust the span.
 pub const WS_LOOKAHEAD_GROUP: &str = "__mcf_ws_lookahead";
 
-/// Substrings still forcing [`LLAMA_COMPAT_PATTERN`]. Go's `regexp` lacks them
-/// all; the `regex` crate supports `(?i:...)`, so it is not listed here.
+/// Substrings still forcing [`LLAMA_COMPAT_PATTERN`] because RE2 lacks
+/// lookaround/backtracking; the `regex` crate supports `(?i:...)`, so it is not
+/// listed here.
 const UNSUPPORTED_TOKENS: [&str; 6] = ["(?=", "(?<", "(?>", r"\G", r"\A", r"(?!"];
 
-/// Compiles a Go-style pattern for the `regex` crate.
+/// Compiles a pattern for the `regex` crate.
 ///
-/// `pattern` is transformed exactly like `compileHFRegexPattern` (PCRE-feature
-/// substitution first), then Go's ASCII Perl classes are expanded explicitly.
+/// PCRE-feature substitution runs first, then ASCII Perl classes are expanded
+/// explicitly.
 pub fn compile(pattern: &str) -> Result<Option<Regex>, Error> {
     if pattern.is_empty() {
         return Ok(None);
@@ -68,13 +68,12 @@ pub fn compile(pattern: &str) -> Result<Option<Regex>, Error> {
         })
 }
 
-/// Rewrites Go's ASCII Perl classes into explicit classes.
+/// Rewrites ASCII Perl classes into explicit classes.
 ///
 /// Outside a character class `\s` becomes `[\t\n\x0C\r ]`; inside one it
 /// becomes `\t\n\x0C\r `. `\S` always becomes the negated class (the `regex`
 /// crate accepts nested classes). `\d`, `\D`, `\w` and `\W` are handled the
-/// same way. `\b`/`\B` are made ASCII-only with `(?-u:...)`, which is Go's
-/// definition of a word boundary.
+/// same way. `\b`/`\B` are made ASCII-only with `(?-u:...)`.
 pub fn translate_perl_classes(pattern: &str) -> String {
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = String::with_capacity(pattern.len() + 32);
@@ -127,8 +126,8 @@ pub fn translate_perl_classes(pattern: &str) -> String {
                     out.push('\\');
                     out.push(next);
                     i += 2;
-                    // Go also accepts the single-letter form `\pL`. Normalise
-                    // it to the braced form the regex crate requires.
+                    // Single-letter `\pL` is accepted in RE2; normalise it to
+                    // the braced form the regex crate requires.
                     if i < chars.len() && chars[i] != '{' {
                         out.push('{');
                         out.push(chars[i]);
@@ -155,10 +154,9 @@ pub fn translate_perl_classes(pattern: &str) -> String {
     out
 }
 
-/// Runs a compiled regex over Go-decoded runes and returns spans in `text`.
+/// Runs a compiled regex over lossy-decoded runes and returns spans in `text`.
 ///
-/// Invalid UTF-8 bytes are presented to the engine as U+FFFD, one per byte,
-/// which is what Go's `regexp` does.
+/// Invalid UTF-8 bytes are presented to the engine as U+FFFD, one per byte.
 pub fn find_spans(regex: &Regex, text: &[u8]) -> Vec<(usize, usize)> {
     let runes = RuneText::new(text);
     let haystack = runes.as_str();
@@ -245,12 +243,10 @@ pub fn replace_spans_bounded(
     Ok(out)
 }
 
-/// `Regexp.ReplaceAllString` with a literal replacement.
+/// Replaces all regex matches with a literal byte slice.
 ///
-/// Go expands `$1`/`$name` in the replacement template; the tokenizer's
-/// normalizer content is plain text in every shipped model, and the Rust port
-/// treats it literally. This is the only intentional semantic deviation on the
-/// regex path, and it is unreachable for the models under test.
+/// Normalizer replacement content is plain text in every shipped model, so it
+/// is treated literally rather than expanding `$1`/`$name` captures.
 #[cfg(test)]
 pub fn replace_spans(regex: &Regex, text: &[u8], replacement: &[u8]) -> Vec<u8> {
     replace_spans_bounded(regex, text, replacement, usize::MAX).unwrap_or_default()
@@ -267,9 +263,9 @@ mod tests {
     }
 
     #[test]
-    fn go_whitespace_is_ascii_only() {
+    fn ascii_whitespace_only() {
         let re = translated(r"[^\s\p{L}\p{N}]+|\s+");
-        // Vertical tab and NBSP are not `\s` in Go, so they fall to the
+        // Vertical tab and NBSP are not ASCII `\s`, so they fall to the
         // punctuation alternative on their own.
         let vt = "a\x0Bb".as_bytes();
         let spans = find_spans(&re, vt);
@@ -322,9 +318,9 @@ mod tests {
     }
 
     #[test]
-    fn invalid_utf8_matches_go_rune_error() {
-        // U+FFFD is category So, so `[^\r\n\p{L}\p{N}]?\p{L}+` can absorb it
-        // before a following letter, exactly as Go's regexp does.
+    fn invalid_utf8_maps_each_byte_to_rune_error() {
+        // U+FFFD is category So, so `[^\r\n\p{L}\p{N}]?\p{L}+` absorbs it
+        // before a following letter.
         let re = translated(LLAMA_COMPAT_PATTERN);
         let text = b"a\xFFb";
         let spans = find_spans(&re, text);
@@ -362,7 +358,7 @@ mod tests {
         // Nested classes are how `\s`/`\S` survive inside `[...]`.
         let re = translated(r"[\s\S]+");
         assert_eq!(find_spans(&re, b"a b"), vec![(0, 3)]);
-        // Go's `\b` is ASCII-only, expressed with `(?-u:...)`. Greek letters
+        // `\b` is ASCII-only, expressed with `(?-u:...)`. Greek letters
         // therefore count as non-word characters on both sides.
         let re = translated(r"\bfoo\b");
         assert_eq!(find_spans(&re, b"a foo b"), vec![(2, 5)]);

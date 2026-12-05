@@ -11,7 +11,7 @@ use crate::activations::{exact_sigmoid, sigmoid};
 /// Which sigmoid the router applies to its logits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouterScore {
-    /// The fast approximation the Go-derived architectures use.
+    /// The fast approximation used by the decoder architectures.
     FastSigmoid,
     /// The exact exponential the reference comparisons use.
     ExactSigmoid,
