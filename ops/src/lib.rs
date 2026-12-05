@@ -31,6 +31,7 @@ pub mod reduce;
 pub mod rope;
 pub mod routing;
 pub mod softmax;
+mod special;
 pub mod vision;
 
 pub use activations::{

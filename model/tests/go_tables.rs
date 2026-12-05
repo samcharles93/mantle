@@ -1,9 +1,10 @@
 //! The Go reference's `arch_test.go` and `rope_test.go`, ported one to one.
 
 use std::collections::BTreeMap;
+use std::f64::consts::PI;
 
 use mantle_model::{
-    HFConfig, RopeParams, RopeScaling, RopeScalingConfig, apply_rope_scaling, detect_arch, gomath,
+    HFConfig, RopeParams, RopeScaling, RopeScalingConfig, apply_rope_scaling, detect_arch,
     layer_rope_for_config, layer_zero_tail_rope_for_config, load_hf_config_bytes,
     rope_scaling_for_config, rotary_dim_for_config, round_float32_to_bf16,
 };
@@ -243,11 +244,11 @@ fn layer_zero_tail_rope() {
     assert_eq!(sliding.len(), 64);
     for i in 0..64 {
         let want_full = if i < 32 {
-            1.0 / gomath::pow(1e6, (2.0 * i as f64) / 128.0)
+            1.0 / 1e6_f64.powf((2.0 * i as f64) / 128.0)
         } else {
             0.0
         };
-        let want_sliding = 1.0 / gomath::pow(1e4, (2.0 * i as f64) / 128.0);
+        let want_sliding = 1.0 / 1e4_f64.powf((2.0 * i as f64) / 128.0);
         assert!(
             (full[i] - want_full).abs() <= 1e-12,
             "full[{i}]={} want {want_full}",
@@ -356,8 +357,8 @@ fn rope_scaling_llama3_band() {
         high_factor: 4.0,
         ..RopeScaling::default()
     };
-    let long = 2.0 * gomath::PI / 9000.0;
-    let short = 2.0 * gomath::PI / 1024.0;
+    let long = 2.0 * PI / 9000.0;
+    let short = 2.0 * PI / 1024.0;
     let mut inv = vec![long, short];
     apply_rope_scaling(&mut inv, 10_000.0, 131_072, Some(&scaling));
     assert!(inv[0] < long, "long wavelength not scaled down");
@@ -377,7 +378,7 @@ fn rope_scaling_yarn_attention_factor() {
     let original = [1.0, 0.5, 0.25, 0.125];
     let mut inv = original.to_vec();
     let attention = apply_rope_scaling(&mut inv, 10_000.0, 131_072, Some(&scaling));
-    let want = 1.0 + 0.1 * gomath::log(scaling.factor);
+    let want = 1.0 + 0.1 * scaling.factor.ln();
     assert!(
         (attention - want).abs() <= 1e-9,
         "attention_factor={attention} want {want}"
@@ -426,14 +427,14 @@ fn layer_rope_proportional_uses_full_head_dim_exponent() {
     assert_eq!(inv_freq.len(), 256);
     assert_eq!(inv_freq[0], 1.0);
 
-    let want_first_tail = 1.0 / gomath::pow(1_000_000.0, 2.0 / 512.0);
+    let want_first_tail = 1.0 / 1_000_000_f64.powf(2.0 / 512.0);
     assert!(
         (inv_freq[1] - want_first_tail).abs() <= 1e-12,
         "inv_freq[1]={}",
         inv_freq[1]
     );
     assert!(
-        (inv_freq[63] - 1.0 / gomath::pow(1_000_000.0, 126.0 / 512.0)).abs() <= 1e-12,
+        (inv_freq[63] - 1.0 / 1_000_000_f64.powf(126.0 / 512.0)).abs() <= 1e-12,
         "inv_freq[63]={}",
         inv_freq[63]
     );

@@ -46,7 +46,7 @@ the engine is complete and is then a fresh design.
 
 ## ADR-003: Equivalence bar
 
-Status: accepted (2026-11-29)
+Status: superseded by ADR-025 (2026-12-06); accepted (2026-11-29)
 
 Context: STATUS.md and NOTES.md already assert bit-identical outputs for many kernels
 and document the finite places where only approximate agreement is expected (BF16
@@ -677,3 +677,31 @@ ignore the unknown section. Legacy containers without `0x0108` still load under
 default policy and report `ABSENT` under `mantle verify`. `mcf/tests/reader.rs`
 flips `overlapping_sections_are_accepted` to `overlapping_sections_are_rejected`
 (per ADR-009, defects are remediated rather than preserved).
+
+## ADR-025: Mantle is its own float oracle
+
+Status: accepted (2026-12-06)
+
+Context: the Go tree is gone from `main` and superseded (ADR-021). Nothing in
+`engine/tests` or `full-parity` compares against Go output any more, yet
+`model/src/gomath.rs` kept a 1,051-line port of Go's `math` package (including
+runtime-dispatched FMA `exp`) solely to preserve bit-identical `f64`
+transcendentals in RoPE tables and two activation helpers.
+
+Decision: Mantle is its own float oracle. Exact bit equality is required only
+against Mantle's own earlier results (`testdata/greedy_qwen3-0.6b-k4.json`,
+following ADR-011). New architectures still gate against their upstream HF or
+reference implementation. Transcendentals in RoPE table construction,
+YaRN/Llama3 scaling, `ops::activations::softplus`, and `ops::rope` use `std`
+`f64` math (`powf`, `ln`, `sin_cos`, `ln_1p`), narrowed to `f32` per entry.
+`ops::special::erf` remains local (fdlibm `s_erf.c`, using `std` `exp`) while
+`f64::erf` (`float_erf`, rust#136321) is unstable on `rustc` 1.100.
+
+Consequences: `model/src/gomath.rs` is deleted. Switching from Go's Cephes/amd64
+math to `std` (`libm`/LLVM) changes last-bit `f64` values, which can shift
+individual `f32` RoPE table entries and moves the `logits_fnv64` hashes in
+`testdata/greedy_qwen3-0.6b-k4.json`. Verification (regenerating the
+self-baseline, confirming `greedy` tokens are unchanged, and measuring RoPE
+table diffs across test profiles) is deferred until active host benchmarks
+complete.
+

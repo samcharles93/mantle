@@ -5,11 +5,12 @@
 //! are rotated against the following `half`. When `2*half < head_dim` the tail
 //! is left untouched, which is the zero-tail RoPE used by the decoders.
 //!
-//! `cos`/`sin` come from the ported Go `math` functions, not the platform libm.
-//! The AVX2 path fuses `x0*s + x1*c`; the scalar path does not, matching Go.
+//! `cos`/`sin` are `std` f64, narrowed to `f32` the same way as the load-time
+//! tables in `mantle_model::rope`, so a precomputed row and a row built here
+//! carry the same bits. The AVX2 path fuses `x0*s + x1*c`; the scalar path
+//! does not.
 
 use crate::cpu;
-use mantle_model::gomath::{cos as go_cos, sin as go_sin, sincos as go_sincos};
 
 /// Apply RoPE in place.
 ///
@@ -77,8 +78,9 @@ pub fn apply_rope_scalar(
         let base = h * head_dim;
         for (i, &freq) in inv_freq.iter().enumerate() {
             let angle = pos64 * freq;
-            let c = (go_cos(angle) as f32) * attention_factor;
-            let s = (go_sin(angle) as f32) * attention_factor;
+            let (s, c) = angle.sin_cos();
+            let c = (c as f32) * attention_factor;
+            let s = (s as f32) * attention_factor;
             let i0 = base + i;
             let i1 = base + i + half;
             let x0 = x[i0];
@@ -96,13 +98,13 @@ fn precompute(inv_freq: &[f64], pos: usize, attention_factor: f32) -> (Vec<f32>,
     let mut sinv = vec![0.0f32; inv_freq.len()];
     if attention_factor == 1.0 {
         for i in 0..inv_freq.len() {
-            let (sn, cs) = go_sincos(pos64 * inv_freq[i]);
+            let (sn, cs) = (pos64 * inv_freq[i]).sin_cos();
             cosv[i] = cs as f32;
             sinv[i] = sn as f32;
         }
     } else {
         for i in 0..inv_freq.len() {
-            let (sn, cs) = go_sincos(pos64 * inv_freq[i]);
+            let (sn, cs) = (pos64 * inv_freq[i]).sin_cos();
             cosv[i] = (cs as f32) * attention_factor;
             sinv[i] = (sn as f32) * attention_factor;
         }

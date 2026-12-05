@@ -27,7 +27,7 @@ use mantle_kernels::gemm::layout::{MAX_BLOCKS_PER_ROW, is_packed4_dtype};
 use mantle_kernels::gemm::quant::{QuantMat, build_packed4x8, build_quant_cache};
 use mantle_model::{
     ArchNames, ArchSpec, HFConfig, LayerGeometry, MoEActivationKind, MoEExpertLayout,
-    RouterScoreKind, TensorWidth, detect_arch, gomath, is_expert_companion, layer_rope_for_config,
+    RouterScoreKind, TensorWidth, detect_arch, is_expert_companion, layer_rope_for_config,
     layer_zero_tail_rope_for_config, load_hf_config_bytes, rope_scaling_for_config,
     rotary_dim_for_config, round_float32_to_bf16,
 };
@@ -3676,7 +3676,7 @@ fn instance_rope(cfg: &ModelConfig) -> (Vec<f64>, f32, Option<Vec<f64>>, f32) {
         let mut inv_freq = vec![0.0; rotary_dim / 2];
         for (i, slot) in inv_freq.iter_mut().enumerate() {
             let power = (2 * i) as f64 / rotary_dim as f64;
-            *slot = 1.0 / gomath::pow(base, power);
+            *slot = 1.0 / base.powf(power);
         }
         let mut attn_scale = 1.0f64;
         if let Some(scaling) = &cfg.rope_scaling {
@@ -3961,7 +3961,7 @@ mod tests {
         assert_eq!(local_scale.to_bits(), 1.0f32.to_bits());
         // Qwen3-0.6B's loader fixture pins these bits.
         assert_eq!(bits64(inv[0]), "0x3ff0000000000000");
-        let expected_last = 1.0 / gomath::pow(1_000_000.0, 126.0 / 128.0);
+        let expected_last = 1.0 / 1_000_000f64.powf(126.0 / 128.0);
         assert_eq!(inv[63].to_bits(), expected_last.to_bits());
     }
 

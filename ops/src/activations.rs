@@ -3,7 +3,7 @@
 //! entry points.
 
 use crate::fastmath::fast_exp;
-use mantle_model::gomath::{erf as go_erf, log1p as go_log1p};
+use crate::special::erf;
 
 /// `fastSigmoid` (`ops.go:96`). Saturates outside ±10 before calling the fast
 /// exponential.
@@ -115,7 +115,7 @@ pub fn gelu(x: f32) -> f32 {
 /// noise.
 #[inline]
 pub fn gelu_exact(x: f32) -> f32 {
-    0.5 * x * (1.0 + go_erf(x as f64 / core::f64::consts::SQRT_2) as f32)
+    0.5 * x * (1.0 + erf(x as f64 / core::f64::consts::SQRT_2) as f32)
 }
 
 /// Exact SiLU: `x / (1 + exp(-x))`, with `exp` in f64 narrowed to f32 and then a
@@ -129,8 +129,7 @@ pub fn exact_silu(x: f32) -> f32 {
     x / (1.0 + (-(x as f64)).exp() as f32)
 }
 
-/// `Softplus` (`ops.go:149`). The `log1p` uses the ported Go `math.Log1p`, not
-/// the platform libm, to keep the last bits identical.
+/// `Softplus`. Uses `std`'s `f64::ln_1p` on `fast_exp(x)` narrowed back to `f32`.
 #[inline]
 pub fn softplus(x: f32) -> f32 {
     if x > 20.0 {
@@ -139,7 +138,7 @@ pub fn softplus(x: f32) -> f32 {
     if x < -20.0 {
         return fast_exp(x);
     }
-    go_log1p(fast_exp(x) as f64) as f32
+    (fast_exp(x) as f64).ln_1p() as f32
 }
 
 #[cfg(test)]

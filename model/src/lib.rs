@@ -8,7 +8,6 @@
 
 pub mod arch;
 pub mod error;
-pub mod gomath;
 pub mod inkling;
 pub mod inventory;
 pub mod modelspec;
