@@ -23,6 +23,14 @@
 //! [`OffRoute`]). A tensor with any routed row reports only routed rows; one
 //! with none falls back to its off-route rows and says so in
 //! [`CapturedTensor::off_route`].
+//!
+//! Routed rows are a uniform sample over the whole forward, not its first rows.
+//! Keeping the first rows scored a dense tensor on the opening tokens alone,
+//! which in a chat-formatted sample is the system prompt, so a longer sample
+//! changed nothing for it. The sample is seeded by the tensor's name, so a run
+//! is reproducible. Off-route rows stay first-come: each one costs a matvec of
+//! an expert the router skipped, and a tier that never fills would run every
+//! passed-over expert on every token.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -32,12 +40,75 @@ thread_local! {
     static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
 }
 
-/// Rows recorded per tensor before further rows are dropped.
+/// A fixed-size uniform sample of one tensor's routed rows (Vitter's
+/// Algorithm R).
+struct Reservoir {
+    /// `[rows * cols]` activations, in replacement order.
+    values: Vec<f32>,
+    /// The capture index of each kept row, for restoring capture order.
+    index: Vec<u64>,
+    /// Rows offered so far.
+    seen: u64,
+    /// splitmix64 state.
+    state: u64,
+}
+
+impl Reservoir {
+    fn new(name: &str) -> Self {
+        // FNV-1a: the seed depends on the name alone, not on slot order.
+        let state = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        Self {
+            values: Vec::new(),
+            index: Vec::new(),
+            seen: 0,
+            state,
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn offer(&mut self, x: &[f32], capacity: usize) {
+        let position = self.seen;
+        self.seen += 1;
+        if self.index.len() < capacity {
+            self.values.extend_from_slice(x);
+            self.index.push(position);
+            return;
+        }
+        // Uniform in `0..=position` without modulo bias worth measuring.
+        let pick = ((u128::from(self.next_u64()) * u128::from(self.seen)) >> 64) as usize;
+        if pick < capacity {
+            self.values[pick * x.len()..(pick + 1) * x.len()].copy_from_slice(x);
+            self.index[pick] = position;
+        }
+    }
+
+    /// The kept rows in capture order.
+    fn in_capture_order(&self, cols: usize) -> Vec<f32> {
+        let mut order: Vec<usize> = (0..self.index.len()).collect();
+        order.sort_unstable_by_key(|&row| self.index[row]);
+        let mut values = Vec::with_capacity(self.values.len());
+        for row in order {
+            values.extend_from_slice(&self.values[row * cols..(row + 1) * cols]);
+        }
+        values
+    }
+}
+
+/// Per-tensor capture state for an open session.
 struct Recorder {
     slot: HashMap<String, usize>,
     cols: Vec<usize>,
-    /// `[rows * cols]` activations, in capture order, per tensor.
-    rows: Vec<Vec<f32>>,
+    /// The routed rows, per tensor.
+    rows: Vec<Reservoir>,
     /// The same, recorded while an [`OffRoute`] guard is alive.
     off_route: Vec<Vec<f32>>,
     /// True while an [`OffRoute`] guard is alive.
@@ -55,7 +126,7 @@ impl Recorder {
         Self {
             slot,
             cols: vec![0; names.len()],
-            rows: vec![Vec::new(); names.len()],
+            rows: names.iter().map(|name| Reservoir::new(name)).collect(),
             off_route: vec![Vec::new(); names.len()],
             in_off_route: false,
             capacity,
@@ -68,7 +139,7 @@ impl Recorder {
             return false;
         };
         let cols = self.cols[index];
-        self.rows[index].is_empty()
+        self.rows[index].index.is_empty()
             && (cols == 0 || self.off_route[index].len() < self.capacity * cols)
     }
 
@@ -81,16 +152,15 @@ impl Recorder {
             // One tensor reached with two widths is a loader bug, not noise.
             return;
         }
-        let rows = if self.in_off_route {
-            &mut self.off_route[index]
-        } else {
-            &mut self.rows[index]
-        };
-        if rows.len() >= self.capacity * x.len() {
+        self.cols[index] = x.len();
+        if !self.in_off_route {
+            self.rows[index].offer(x, self.capacity);
             return;
         }
-        self.cols[index] = x.len();
-        rows.extend_from_slice(x);
+        let rows = &mut self.off_route[index];
+        if rows.len() < self.capacity * x.len() {
+            rows.extend_from_slice(x);
+        }
     }
 }
 
@@ -112,11 +182,11 @@ impl Session {
             .iter()
             .map(|(name, &index)| {
                 let cols = recorder.cols[index];
-                let off_route = recorder.rows[index].is_empty();
+                let off_route = recorder.rows[index].index.is_empty();
                 let values = if off_route {
-                    &recorder.off_route[index]
+                    recorder.off_route[index].clone()
                 } else {
-                    &recorder.rows[index]
+                    recorder.rows[index].in_capture_order(cols)
                 };
                 let rows = values.len().checked_div(cols).unwrap_or(0);
                 (
@@ -124,7 +194,7 @@ impl Session {
                     CapturedTensor {
                         cols,
                         rows,
-                        values: values.clone(),
+                        values,
                         off_route,
                     },
                 )
@@ -143,7 +213,8 @@ impl Drop for Session {
     }
 }
 
-/// Starts recording `names`, keeping at most `rows` activations per tensor.
+/// Starts recording `names`, keeping at most `rows` activations per tensor:
+/// a uniform sample of the routed rows, or the first off-route ones.
 ///
 /// # Panics
 /// A capture is per-thread state, so opening one while another is still live on
@@ -280,21 +351,65 @@ mod tests {
     }
 
     #[test]
-    fn capture_stops_at_the_row_limit() {
+    fn under_the_limit_every_row_is_kept_in_order() {
         let names = vec!["w".to_string(), "other".to_string()];
-        let session = begin(&names, 2);
+        let session = begin(&names, 8);
         for value in 0..5 {
             record("w", &[value as f32, value as f32 + 0.5]);
         }
         record("absent", &[9.0]);
         let captured = session.finish();
         let tensor = captured.get("w").expect("w recorded");
-        assert_eq!(tensor.cols, 2);
-        assert_eq!(tensor.rows, 2, "the limit is two rows");
-        assert_eq!(tensor.values, vec![0.0, 0.5, 1.0, 1.5]);
+        assert_eq!((tensor.cols, tensor.rows), (2, 5));
+        let want: Vec<f32> = (0..5).flat_map(|v| [v as f32, v as f32 + 0.5]).collect();
+        assert_eq!(tensor.values, want);
         assert!(captured.get("other").is_none());
         assert!(captured.get("absent").is_none());
         assert_eq!(captured.names(), vec!["w"]);
+    }
+
+    /// Captures rows `0..offered` (each row is its own index) with `limit`.
+    fn sample(name: &str, offered: usize, limit: usize) -> Vec<f32> {
+        let names = vec![name.to_string()];
+        let session = begin(&names, limit);
+        for value in 0..offered {
+            record(name, &[value as f32, -(value as f32)]);
+        }
+        let tensor = session.finish().get(name).expect("recorded").clone();
+        assert_eq!((tensor.cols, tensor.rows), (2, limit));
+        tensor.values.chunks(2).map(|row| row[0]).collect()
+    }
+
+    #[test]
+    fn over_the_limit_rows_are_sampled_across_the_whole_forward() {
+        let picks = sample("w", 2048, 64);
+        // Keeping the first rows would give exactly 0..64.
+        assert_ne!(picks, (0..64).map(|v| v as f32).collect::<Vec<_>>());
+        assert!(
+            picks.windows(2).all(|pair| pair[0] < pair[1]),
+            "capture order"
+        );
+        for quarter in 0..4 {
+            let (low, high) = (quarter as f32 * 512.0, (quarter + 1) as f32 * 512.0);
+            let count = picks.iter().filter(|&&v| low <= v && v < high).count();
+            assert!(
+                (8..=24).contains(&count),
+                "quarter {quarter} kept {count} of 64 rows"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sample_is_whole_rows_and_reproducible() {
+        let names = vec!["w".to_string()];
+        let session = begin(&names, 16);
+        for value in 0..500 {
+            record("w", &[value as f32, -(value as f32)]);
+        }
+        let tensor = session.finish().get("w").expect("w").clone();
+        assert!(tensor.values.chunks(2).all(|row| row[1] == -row[0]));
+        assert_eq!(sample("w", 500, 16), sample("w", 500, 16));
+        assert_ne!(sample("w", 500, 16), sample("v", 500, 16), "seeded by name");
     }
 
     #[test]

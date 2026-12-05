@@ -6,7 +6,8 @@
 //!
 //! Relative error is `sum_r ||Wq x_r - W x_r||^2 / sum_r ||W x_r||^2` over the
 //! captured rows `x_r`, so tensors of different widths compare. It ranks
-//! tensors; it does not predict end-task loss.
+//! tensors; it does not predict end-task loss. The rows are a seeded uniform
+//! sample over all `--tokens`, so the whole text counts, not its opening.
 //!
 //! The model runs one token at a time on the CPU, because the capture hooks
 //! the scalar matvec path.
@@ -68,7 +69,7 @@ pub struct ProbeArgs {
     #[arg(long = "tokens", default_value_t = 128)]
     pub tokens: usize,
 
-    /// Activation samples to keep per weight matrix
+    /// Activation rows to keep per weight matrix, sampled across the whole text
     #[arg(long = "rows", default_value_t = 64)]
     pub rows: usize,
 
