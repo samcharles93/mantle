@@ -33,11 +33,17 @@ impl RouterScore {
 /// `score + bias`, the earlier expert first on a tie. A `top_k` above eight
 /// leaves the outputs untouched, preserving the reference runtime's
 /// behaviour; callers pre-fill zero weights and skip them.
+///
+/// `norm_eps` is added to the denominator before the weights are normalised.
+/// The HF references divide by `sum + 1e-6`; the Go-derived ones divide by the
+/// sum alone, which is `norm_eps` 0.
+#[allow(clippy::too_many_arguments)]
 pub fn select_routed_experts(
     logits: &[f32],
     bias: &[f32],
     top_k: usize,
     route_scale: f32,
+    norm_eps: f32,
     score: RouterScore,
     indices: &mut [usize],
     weights: &mut [f32],
@@ -89,8 +95,10 @@ pub fn select_routed_experts(
             denom += score.apply(logits[id]);
         }
     }
-    if denom == 0.0 {
+    if denom + norm_eps == 0.0 {
         denom = 1.0;
+    } else {
+        denom += norm_eps;
     }
     for slot in 0..top_k {
         let id = indices[slot];
@@ -121,6 +129,7 @@ mod tests {
             &[10.0, 0.0, 0.0],
             1,
             8.0,
+            0.0,
             RouterScore::ExactSigmoid,
             &mut indices,
             &mut weights,
@@ -142,6 +151,7 @@ mod tests {
             &[0.0, 0.0, 0.0],
             3,
             1.0,
+            0.0,
             RouterScore::ExactSigmoid,
             &mut indices,
             &mut weights,
@@ -154,6 +164,51 @@ mod tests {
     }
 
     #[test]
+    fn the_two_sigmoids_separate_only_where_the_fast_one_clamps() {
+        // Above |10| the fast approximation returns exactly 1 while the exact
+        // exponential returns 0.99999386, so the normalised weight differs by
+        // 5e-6. Fixtures with in-range logits cannot see this choice: there the
+        // two agree to f32.
+        let mut indices = [usize::MAX; 2];
+        let mut weights = [0.0f32; 2];
+        let want = exact_sigmoid(12.0) / (exact_sigmoid(12.0) + 0.5);
+        select_routed_experts(
+            &[12.0, 0.0],
+            &[0.0, 0.0],
+            2,
+            1.0,
+            0.0,
+            RouterScore::ExactSigmoid,
+            &mut indices,
+            &mut weights,
+        )
+        .expect("router");
+        assert_eq!(indices, [0, 1]);
+        assert!(
+            (weights[0] - want).abs() < 1e-7,
+            "exact weight {} want {want}",
+            weights[0]
+        );
+
+        select_routed_experts(
+            &[12.0, 0.0],
+            &[0.0, 0.0],
+            2,
+            1.0,
+            0.0,
+            RouterScore::FastSigmoid,
+            &mut indices,
+            &mut weights,
+        )
+        .expect("router");
+        assert!(
+            (weights[0] - want).abs() > 1e-6,
+            "the fast path has to be distinguishable here, got {}",
+            weights[0]
+        );
+    }
+
+    #[test]
     fn top_k_above_eight_leaves_the_outputs_untouched() {
         let mut indices = [7usize; 9];
         let mut weights = [0.5f32; 9];
@@ -162,6 +217,7 @@ mod tests {
             &[0.0; 10],
             9,
             8.0,
+            0.0,
             RouterScore::FastSigmoid,
             &mut indices,
             &mut weights,
@@ -169,6 +225,29 @@ mod tests {
         .expect("router");
         assert_eq!(indices, [7usize; 9]);
         assert_eq!(weights, [0.5f32; 9]);
+    }
+
+    #[test]
+    fn norm_eps_enters_the_denominator_like_the_reference() {
+        // HF divides by `sum + 1e-6`; the fixture's scores are large enough
+        // that the shift is well above f32 noise.
+        let logits = [0.5f32, 1.5];
+        let mut indices = [usize::MAX; 2];
+        let mut weights = [0.0f32; 2];
+        select_routed_experts(
+            &logits,
+            &[0.0, 0.0],
+            2,
+            1.0,
+            1e-6,
+            RouterScore::ExactSigmoid,
+            &mut indices,
+            &mut weights,
+        )
+        .expect("router");
+        let sum = score(0.5) + score(1.5);
+        assert!((weights[0] - score(1.5) / (sum + 1e-6)).abs() < 1e-9);
+        assert!((weights[1] - score(0.5) / (sum + 1e-6)).abs() < 1e-9);
     }
 
     #[test]
@@ -180,6 +259,7 @@ mod tests {
             &[0.0],
             1,
             1.0,
+            0.0,
             RouterScore::FastSigmoid,
             &mut indices,
             &mut weights,

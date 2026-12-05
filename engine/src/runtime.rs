@@ -379,6 +379,8 @@ pub struct MoELayer {
     pub router_score: mantle_ops::RouterScore,
     pub top_k: usize,
     pub route_scale: f32,
+    /// Added to the routed-weight denominator before normalising.
+    pub norm_eps: f32,
 }
 
 /// A 1-D tensor decoded to f32 (norms, biases), with its source name and dtype.
