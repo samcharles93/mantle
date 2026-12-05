@@ -25,6 +25,8 @@ mantle-engine = { path = "../engine" }
 mantle-kernels = { path = "../kernels" }
 mantle-cuda = { path = "../cuda", optional = true }
 mantle-tokenizer = { path = "../tokenizer" }
+# `probe` scores tensors in parallel; engine and kernels already use it.
+rayon = "1"
 serde_yaml_ng = "0.10.0"
 serde = { version = "1", features = ["derive"] }
 # Line editing and history for conversations.

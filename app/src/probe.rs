@@ -34,6 +34,7 @@ use mantle_engine::taps;
 use mantle_kernels::gemm::quant::{QuantMat, dequantize_row};
 use mantle_tokenizer::from_mcf::TokenizerPaths;
 use mcf::{File, SectionType, TensorIndex};
+use rayon::prelude::*;
 
 use crate::quantize::{
     QuantMethod, TensorInfo, is_quantizable_dtype, parse_quant_method, quantize_tensor,
@@ -207,81 +208,46 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    // Tensors score independently, so they run in parallel. `collect` keeps
+    // target order, and the fold below is sequential, so the table and the
+    // first error reported are the same as a serial run's.
+    let scored: Vec<Result<Scored, ProbeError>> = targets
+        .par_iter()
+        .map(|(name, info)| {
+            score(
+                name,
+                info,
+                &captured,
+                &methods,
+                &file,
+                &index,
+                &data_section,
+            )
+        })
+        .collect();
+
     let mut rows_out: Vec<Row> = Vec::new();
     let mut probed = 0usize;
     let mut skipped: Vec<String> = Vec::new();
     let mut off_route: Vec<String> = Vec::new();
     let mut unseen = 0usize;
-    for (name, info) in &targets {
-        let Some(tensor) = captured.get(name) else {
-            unseen += 1;
-            continue;
-        };
-        let tensor_rows = info.shape[0];
-        let cols = info.shape[1];
-        if tensor.cols != cols {
-            skipped.push(format!(
-                "{name}: captured width {} does not match {cols} columns",
-                tensor.cols
-            ));
-            continue;
-        }
-        let source = read_tensor_f32(&file, &index, info, name, &data_section)?;
-        if source.len() != tensor_rows * cols {
-            skipped.push(format!("{name}: source has the wrong element count"));
-            continue;
-        }
-        // The full-precision output of this tensor over the captured rows.
-        let reference = matvec_rows(&source, tensor_rows, cols, &tensor.values, tensor.rows);
-        let denominator: f64 = reference
-            .iter()
-            .map(|v| f64::from(*v) * f64::from(*v))
-            .sum();
-        if denominator == 0.0 {
-            skipped.push(format!("{name}: the reference output is all zeros"));
-            continue;
-        }
-
-        let mut candidates = Vec::with_capacity(methods.len());
-        for method in &methods {
-            let mut candidate_source = source.clone();
-            let (payload, _min_clip, _max_clip) = quantize_tensor(
-                name,
-                &mut candidate_source,
-                tensor_rows,
-                cols,
-                method,
-                None,
-                None,
-                None,
-            )?;
-            let decoded = decode_payload(&payload, method, tensor_rows, cols)?;
-            let output = matvec_rows(&decoded, tensor_rows, cols, &tensor.values, tensor.rows);
-            let mut error = 0.0f64;
-            for (got, want) in output.iter().zip(reference.iter()) {
-                let delta = f64::from(*got) - f64::from(*want);
-                error += delta * delta;
+    for result in scored {
+        // Widened here because `run` returns the non-`Send` error type.
+        let scored = result.map_err(|err| -> Box<dyn std::error::Error> { err })?;
+        match scored {
+            Scored::Unseen => unseen += 1,
+            Scored::Skipped(note) => skipped.push(note),
+            Scored::Probed {
+                row,
+                off_route: tier,
+            } => {
+                if tier {
+                    off_route.push(row.name.clone());
+                }
+                rows_out.push(row);
+                probed += 1;
             }
-            let elements = (output.len().max(1)) as f64;
-            candidates.push((
-                method.name.clone(),
-                Candidate {
-                    bytes: payload.len() as u64,
-                    abs_mse: error / elements,
-                    rel_mse: error / denominator,
-                },
-            ));
         }
-        if tensor.off_route {
-            off_route.push(name.clone());
-        }
-        rows_out.push(Row {
-            name: name.clone(),
-            rows: tensor_rows,
-            cols,
-            candidates,
-        });
-        probed += 1;
     }
 
     if rows_out.is_empty() {
@@ -317,20 +283,122 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+type ProbeError = Box<dyn std::error::Error + Send + Sync>;
+
+/// One tensor's outcome.
+enum Scored {
+    /// The forward never consumed it.
+    Unseen,
+    /// It can't be scored, and why.
+    Skipped(String),
+    Probed {
+        row: Row,
+        off_route: bool,
+    },
+}
+
+/// Quantises one tensor with each method and measures the output error over
+/// its captured rows.
+fn score(
+    name: &str,
+    info: &TensorInfo,
+    captured: &taps::Captured,
+    methods: &[QuantMethod],
+    file: &File,
+    index: &TensorIndex<'_>,
+    data_section: &mcf::Section,
+) -> Result<Scored, ProbeError> {
+    let Some(tensor) = captured.get(name) else {
+        return Ok(Scored::Unseen);
+    };
+    let tensor_rows = info.shape[0];
+    let cols = info.shape[1];
+    if tensor.cols != cols {
+        return Ok(Scored::Skipped(format!(
+            "{name}: captured width {} does not match {cols} columns",
+            tensor.cols
+        )));
+    }
+    let source = read_tensor_f32(file, index, info, name, data_section)?;
+    if source.len() != tensor_rows * cols {
+        return Ok(Scored::Skipped(format!(
+            "{name}: source has the wrong element count"
+        )));
+    }
+    // The full-precision output of this tensor over the captured rows.
+    let reference = matvec_rows(&source, tensor_rows, cols, &tensor.values, tensor.rows);
+    let denominator: f64 = reference
+        .iter()
+        .map(|v| f64::from(*v) * f64::from(*v))
+        .sum();
+    if denominator == 0.0 {
+        return Ok(Scored::Skipped(format!(
+            "{name}: the reference output is all zeros"
+        )));
+    }
+
+    let mut candidates = Vec::with_capacity(methods.len());
+    for method in methods {
+        let mut candidate_source = source.clone();
+        let (payload, _min_clip, _max_clip) = quantize_tensor(
+            name,
+            &mut candidate_source,
+            tensor_rows,
+            cols,
+            method,
+            None,
+            None,
+            None,
+        )?;
+        let decoded = decode_payload(&payload, method, tensor_rows, cols)?;
+        let output = matvec_rows(&decoded, tensor_rows, cols, &tensor.values, tensor.rows);
+        let mut error = 0.0f64;
+        for (got, want) in output.iter().zip(reference.iter()) {
+            let delta = f64::from(*got) - f64::from(*want);
+            error += delta * delta;
+        }
+        let elements = (output.len().max(1)) as f64;
+        candidates.push((
+            method.name.clone(),
+            Candidate {
+                bytes: payload.len() as u64,
+                abs_mse: error / elements,
+                rel_mse: error / denominator,
+            },
+        ));
+    }
+    Ok(Scored::Probed {
+        row: Row {
+            name: name.to_string(),
+            rows: tensor_rows,
+            cols,
+            candidates,
+        },
+        off_route: tensor.off_route,
+    })
+}
+
 /// `W * X` for the captured rows, row-major `[rows, cols]` activations.
+///
+/// Captured rows run in parallel, which matters for one large tensor such as an
+/// embedding. Each element keeps its serial summation order, so the result is
+/// identical to a serial run.
 fn matvec_rows(w: &[f32], rows: usize, cols: usize, x: &[f32], n: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; n * rows];
-    for r in 0..n {
-        let row = &x[r * cols..(r + 1) * cols];
-        for (i, slot) in out[r * rows..(r + 1) * rows].iter_mut().enumerate() {
-            let weights = &w[i * cols..(i + 1) * cols];
-            let mut acc = 0.0f32;
-            for (a, b) in weights.iter().zip(row.iter()) {
-                acc += a * b;
+    out.par_chunks_mut(rows.max(1))
+        .take(n)
+        .enumerate()
+        .for_each(|(r, chunk)| {
+            let row = &x[r * cols..(r + 1) * cols];
+            for (i, slot) in chunk.iter_mut().enumerate() {
+                let weights = &w[i * cols..(i + 1) * cols];
+                let mut acc = 0.0f32;
+                for (a, b) in weights.iter().zip(row.iter()) {
+                    acc += a * b;
+                }
+                *slot = acc;
             }
-            *slot = acc;
-        }
-    }
+        });
     out
 }
 
@@ -340,7 +408,7 @@ fn decode_payload(
     method: &QuantMethod,
     rows: usize,
     cols: usize,
-) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+) -> Result<Vec<f32>, ProbeError> {
     if matches!(method.family, 'u') {
         return Err(format!(
             "probe: method {} needs a codebook to decode; pass it through quantize instead",

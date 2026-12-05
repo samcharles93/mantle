@@ -542,6 +542,7 @@ dependencies = [
  "mantle-tokenizer",
  "mcf",
  "minijinja",
+ "rayon",
  "rustyline",
  "serde",
  "serde_json",
