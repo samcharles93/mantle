@@ -61,15 +61,17 @@ use mantle_engine::model::Mat;
 use mantle_engine::profile::Phase;
 use mantle_engine::runtime::{ConvKernel, DeltaNetLayer, Instance, Layer, LoadedVec, Weight};
 use mantle_kernels::gemm::quant::{QuantMat, dequantize_row};
+use mantle_kernels::quant::{K6_BLOCK_BYTES, K6Weights, decode_k6_row};
 use mcf::DType as ModelDType;
 
 use crate::graph::{CudaGraphExec, capture_graph};
 use crate::{
     AttentionSplits, Blas, Cuda, CudaError, DECODE_MAX_CHUNKS, DType, DeviceBuffer,
-    QuantActivation, QuantSegment, add_vectors, add_vectors_n, apply_rope_inplace, apply_rope_pair,
-    argmax_into, attention_inner_f16_cache, attention_inner_mixed_cache, attn_gate_scale,
-    convert_f32_to_bf16_n, deltanet_l2norm, deltanet_recurrent, gelu_mul_n, logit_softcap,
-    mamba_depthwise_conv, quant_decode_dp4a, quant_decode_dp4a_multi, quant_decode_quantize_x,
+    QuantActivation, QuantK4Segment, QuantSegment, add_vectors, add_vectors_n, apply_rope_inplace,
+    apply_rope_pair, argmax_into, attention_inner_f16_cache, attention_inner_mixed_cache,
+    attn_gate_scale, convert_f32_to_bf16_n, deltanet_l2norm, deltanet_recurrent, gelu_mul_n,
+    logit_softcap, mamba_depthwise_conv, quant_decode_dp4a, quant_decode_dp4a_multi,
+    quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi, quant_decode_quantize_x,
     quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4,
     rmsnorm, rmsnorm_gated_heads, rmsnorm_rows, rmsnorm_rows_pair, round_bf16_n,
     scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise, shortconv_depthwise_exact,
@@ -474,6 +476,22 @@ impl Resident {
             ResidentLayout::CachedInt8 { blocks_per_row } => {
                 let scales = self.buffers.scales.as_deref()?;
                 Some((&self.buffers.primary, scales, blocks_per_row))
+            }
+            _ => None,
+        }
+    }
+
+    fn raw_k4(&self) -> Option<(&DeviceBuffer, &DeviceBuffer, &DeviceBuffer, usize)> {
+        match self.layout {
+            ResidentLayout::RawK4 { blocks_per_row } => {
+                let super_scales = self.buffers.scales.as_deref()?;
+                let sub_scales = self.buffers.sub_scales.as_deref()?;
+                Some((
+                    &self.buffers.primary,
+                    super_scales,
+                    sub_scales,
+                    blocks_per_row,
+                ))
             }
             _ => None,
         }
@@ -1698,24 +1716,79 @@ fn matvec_selected(
     x_scale: &mut DeviceBuffer,
 ) -> Result<(), DeviceError> {
     mantle_engine::profile::mark(Phase::Matvec);
-    if mode == Int8Decode::Fast
-        && let Some((q, scales, blocks_per_row)) = weight.cached_int8()
-    {
-        quant_decode_quantize_x(cuda, x_quant, x_scale, x, weight.cols, blocks_per_row)?;
-        quant_decode_dp4a(
-            cuda,
-            q,
-            scales,
-            x_quant,
-            x_scale,
-            out,
-            weight.rows,
-            blocks_per_row,
-            weight.cols,
-        )?;
-        return Ok(());
+    if mode == Int8Decode::Fast {
+        if let Some((q, scales, blocks_per_row)) = weight.cached_int8() {
+            quant_decode_quantize_x(cuda, x_quant, x_scale, x, weight.cols, blocks_per_row)?;
+            quant_decode_dp4a(
+                cuda,
+                q,
+                scales,
+                x_quant,
+                x_scale,
+                out,
+                weight.rows,
+                blocks_per_row,
+                weight.cols,
+            )?;
+            return Ok(());
+        }
+        if let Some((q, super_scales, sub_scales, blocks_per_row)) = weight.raw_k4() {
+            quant_decode_quantize_x(cuda, x_quant, x_scale, x, weight.cols, blocks_per_row)?;
+            quant_decode_k4_dp4a(
+                cuda,
+                q,
+                super_scales,
+                sub_scales,
+                x_quant,
+                x_scale,
+                out,
+                weight.rows,
+                blocks_per_row,
+                weight.cols,
+            )?;
+            return Ok(());
+        }
     }
     weight.matvec(cuda, blas, out, x, bf16)
+}
+
+/// Fuses 2..=4 raw-K4 matrices sharing one activation into a single DP4A launch.
+fn try_k4_dp4a_group(
+    cuda: &Cuda,
+    mode: Int8Decode,
+    pairs: &mut [(&Resident, &mut DeviceBuffer)],
+    x: &DeviceBuffer,
+    x_quant: &mut DeviceBuffer,
+    x_scale: &mut DeviceBuffer,
+) -> Result<bool, DeviceError> {
+    if mode != Int8Decode::Fast || pairs.len() < 2 || pairs.len() > 4 {
+        return Ok(false);
+    }
+    let cols = pairs[0].0.cols;
+    let Some((_, _, _, bpr)) = pairs[0].0.raw_k4() else {
+        return Ok(false);
+    };
+    if !pairs
+        .iter()
+        .all(|(w, _)| w.cols == cols && w.raw_k4().is_some_and(|(_, _, _, b)| b == bpr))
+    {
+        return Ok(false);
+    }
+    quant_decode_quantize_x(cuda, x_quant, x_scale, x, cols, bpr)?;
+    mantle_engine::profile::mark(Phase::MatvecGroup);
+    let mut segments = Vec::with_capacity(pairs.len());
+    for (w, y) in pairs.iter_mut() {
+        let (q, super_scales, sub_scales, _) = w.raw_k4().expect("checked above");
+        segments.push(QuantK4Segment {
+            q,
+            super_scales,
+            sub_scales,
+            y,
+            rows: w.rows,
+        });
+    }
+    quant_decode_k4_dp4a_multi(cuda, &mut segments, x_quant, x_scale, cols, bpr)?;
+    Ok(true)
 }
 
 /// The feed-forward half of one layer: up, gate, gated activation, down.
@@ -1794,20 +1867,37 @@ fn run_ffn(
                 bpr,
             )?;
         }
+    } else if try_k4_dp4a_group(
+        cuda,
+        mode,
+        &mut [(up, &mut scratch.ffn_up), (gate, &mut scratch.ffn_gate)],
+        &scratch.norm,
+        &mut scratch.x_quant,
+        &mut scratch.x_scale,
+    )? {
+        // Fused raw-K4 up|gate launch already wrote both outputs.
     } else {
-        up.matvec(
+        matvec_selected(
             cuda,
             blas,
+            mode,
+            up,
             &mut scratch.ffn_up,
             &scratch.norm,
             &mut scratch.bf16_act,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
         )?;
-        gate.matvec(
+        matvec_selected(
             cuda,
             blas,
+            mode,
+            gate,
             &mut scratch.ffn_gate,
             &scratch.norm,
             &mut scratch.bf16_act,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
         )?;
     }
 
@@ -2023,50 +2113,96 @@ fn run_delta_net(
         .as_mut()
         .ok_or_else(|| unsupported("missing DeltaNet scratch buffers"))?;
 
-    matvec_selected(
+    if !try_k4_dp4a_group(
         cuda,
-        blas,
         mode,
-        &dn.qkv_proj,
-        &mut delta.qkv,
+        &mut [
+            (&dn.qkv_proj, &mut delta.qkv),
+            (&dn.a_proj, &mut delta.a),
+            (&dn.b_proj, &mut delta.b),
+            (&dn.z_proj, &mut delta.z),
+        ],
         norm,
-        bf16_act,
         x_quant,
         x_scale,
-    )?;
-    matvec_selected(
-        cuda,
-        blas,
-        mode,
-        &dn.a_proj,
-        &mut delta.a,
-        norm,
-        bf16_act,
-        x_quant,
-        x_scale,
-    )?;
-    matvec_selected(
-        cuda,
-        blas,
-        mode,
-        &dn.b_proj,
-        &mut delta.b,
-        norm,
-        bf16_act,
-        x_quant,
-        x_scale,
-    )?;
-    matvec_selected(
-        cuda,
-        blas,
-        mode,
-        &dn.z_proj,
-        &mut delta.z,
-        norm,
-        bf16_act,
-        x_quant,
-        x_scale,
-    )?;
+    )? {
+        if try_k4_dp4a_group(
+            cuda,
+            mode,
+            &mut [(&dn.qkv_proj, &mut delta.qkv), (&dn.z_proj, &mut delta.z)],
+            norm,
+            x_quant,
+            x_scale,
+        )? {
+            matvec_selected(
+                cuda,
+                blas,
+                mode,
+                &dn.a_proj,
+                &mut delta.a,
+                norm,
+                bf16_act,
+                x_quant,
+                x_scale,
+            )?;
+            matvec_selected(
+                cuda,
+                blas,
+                mode,
+                &dn.b_proj,
+                &mut delta.b,
+                norm,
+                bf16_act,
+                x_quant,
+                x_scale,
+            )?;
+        } else {
+            matvec_selected(
+                cuda,
+                blas,
+                mode,
+                &dn.qkv_proj,
+                &mut delta.qkv,
+                norm,
+                bf16_act,
+                x_quant,
+                x_scale,
+            )?;
+            matvec_selected(
+                cuda,
+                blas,
+                mode,
+                &dn.a_proj,
+                &mut delta.a,
+                norm,
+                bf16_act,
+                x_quant,
+                x_scale,
+            )?;
+            matvec_selected(
+                cuda,
+                blas,
+                mode,
+                &dn.b_proj,
+                &mut delta.b,
+                norm,
+                bf16_act,
+                x_quant,
+                x_scale,
+            )?;
+            matvec_selected(
+                cuda,
+                blas,
+                mode,
+                &dn.z_proj,
+                &mut delta.z,
+                norm,
+                bf16_act,
+                x_quant,
+                x_scale,
+            )?;
+        }
+    }
 
     mamba_depthwise_conv(
         cuda,
@@ -2349,27 +2485,23 @@ fn run_attention(
         } else {
             q
         };
-        matvec_selected(
-            cuda,
-            blas,
-            mode,
-            &attention.wq,
-            q_target,
-            norm,
-            bf16_act,
-            x_quant,
-            x_scale,
-        )?;
+        let mut k4_pairs: Vec<(&Resident, &mut DeviceBuffer)> = Vec::with_capacity(4);
+        k4_pairs.push((&attention.wq, q_target));
         if let Some(attn_gate) = &attention.gate {
-            matvec_selected(
-                cuda, blas, mode, attn_gate, gate, norm, bf16_act, x_quant, x_scale,
-            )?;
+            k4_pairs.push((attn_gate, gate));
         }
         if let Some(wk) = &attention.wk {
-            matvec_selected(cuda, blas, mode, wk, k, norm, bf16_act, x_quant, x_scale)?;
+            k4_pairs.push((wk, k));
         }
         if let Some(wv) = &attention.wv {
-            matvec_selected(cuda, blas, mode, wv, v, norm, bf16_act, x_quant, x_scale)?;
+            k4_pairs.push((wv, v));
+        }
+        if !try_k4_dp4a_group(cuda, mode, &mut k4_pairs, norm, x_quant, x_scale)? {
+            for (weight, out) in k4_pairs {
+                matvec_selected(
+                    cuda, blas, mode, weight, out, norm, bf16_act, x_quant, x_scale,
+                )?;
+            }
         }
     }
 
@@ -3459,9 +3591,9 @@ fn require_device_weight(weight: &Weight, name: &str) -> Result<(), DeviceError>
             name: tensor, mat, ..
         }
         | Weight::QuantRaw { name: tensor, mat } => match mat.dtype {
-            ModelDType::Q4 | ModelDType::K4 | ModelDType::Q8 => Ok(()),
+            ModelDType::Q4 | ModelDType::K4 | ModelDType::K6 | ModelDType::Q8 => Ok(()),
             other => Err(unsupported(format!(
-                "{tensor}: raw quantized dtype {other} is not q4, k4, or q8"
+                "{tensor}: raw quantized dtype {other} is not q4, k4, k6, or q8"
             ))),
         },
     }
@@ -3889,18 +4021,57 @@ fn upload_weight(
             let key = (mat.raw().as_ptr() as usize, mat.raw().len(), layout.tag());
             let buffers = if let Some(buffers) = cache.get(&key) {
                 buffers.clone()
-            } else if matches!(layout, ResidentLayout::CachedInt8 { .. }) {
-                let primary = cuda.alloc_i8(regions.data.len())?;
-                primary.upload_bytes(cuda, regions.data)?;
-                let scales_f32: Vec<f32> = regions
-                    .scales
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|chunk| mcf::fp16_to_f32(u16::from_le_bytes(*chunk)))
-                    .collect();
-                let scales = cuda.alloc_f32(scales_f32.len())?;
-                scales.upload(cuda, &scales_f32)?;
+            } else if let ResidentLayout::CachedInt8 { blocks_per_row } = layout {
+                let (primary, scales) = if mat.dtype == ModelDType::K6 {
+                    let sub_scales = regions.sub.ok_or_else(|| {
+                        quant_error(weight.name(), "k6 layout missing sub-scales")
+                    })?;
+                    let super_scales: Vec<u16> = regions
+                        .scales
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|chunk| u16::from_le_bytes(*chunk))
+                        .collect();
+                    let k6 = K6Weights {
+                        data: regions.data,
+                        super_scales: &super_scales,
+                        sub_scales,
+                        super_blocks_per_row: blocks_per_row.div_ceil(8),
+                    };
+                    let total_blocks = mat.rows * blocks_per_row;
+                    let mut q_host = vec![0i8; total_blocks * 32];
+                    let mut scales_f32 = vec![0.0f32; total_blocks];
+                    for row in 0..mat.rows {
+                        let q_off = row * blocks_per_row * 32;
+                        let s_off = row * blocks_per_row;
+                        decode_k6_row(
+                            &mut q_host[q_off..q_off + blocks_per_row * 32],
+                            &mut scales_f32[s_off..s_off + blocks_per_row],
+                            &k6,
+                            row,
+                            blocks_per_row,
+                        );
+                    }
+                    let primary = cuda.alloc_i8(q_host.len())?;
+                    primary.upload_i8(cuda, &q_host)?;
+                    let scales = cuda.alloc_f32(scales_f32.len())?;
+                    scales.upload(cuda, &scales_f32)?;
+                    (primary, scales)
+                } else {
+                    let primary = cuda.alloc_i8(regions.data.len())?;
+                    primary.upload_bytes(cuda, regions.data)?;
+                    let scales_f32: Vec<f32> = regions
+                        .scales
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|chunk| mcf::fp16_to_f32(u16::from_le_bytes(*chunk)))
+                        .collect();
+                    let scales = cuda.alloc_f32(scales_f32.len())?;
+                    scales.upload(cuda, &scales_f32)?;
+                    (primary, scales)
+                };
                 let buffers = ResidentBuffers {
                     primary: Rc::new(primary),
                     scales: Some(Rc::new(scales)),
@@ -3992,22 +4163,22 @@ fn raw_quant_residency(weight: &Weight, mat: &Mat) -> Result<(ResidentLayout, us
                 .ok_or_else(|| quant_error(weight.name(), "k4 size overflows"))?;
             Ok((ResidentLayout::RawK4 { blocks_per_row }, total))
         }
-        ModelDType::Q8 => {
+        ModelDType::Q8 | ModelDType::K6 => {
             let data_bytes = total_blocks
                 .checked_mul(32)
-                .ok_or_else(|| quant_error(weight.name(), "q8 data size overflows"))?;
+                .ok_or_else(|| quant_error(weight.name(), "int8 data size overflows"))?;
             let scale_bytes = total_blocks
                 .checked_mul(4)
-                .ok_or_else(|| quant_error(weight.name(), "q8 scale size overflows"))?;
+                .ok_or_else(|| quant_error(weight.name(), "int8 scale size overflows"))?;
             Ok((
                 ResidentLayout::CachedInt8 { blocks_per_row },
                 data_bytes
                     .checked_add(scale_bytes)
-                    .ok_or_else(|| quant_error(weight.name(), "q8 size overflows"))?,
+                    .ok_or_else(|| quant_error(weight.name(), "int8 size overflows"))?,
             ))
         }
         other => Err(unsupported(format!(
-            "{}: raw quantized dtype {other} is not q4, k4, or q8",
+            "{}: raw quantized dtype {other} is not q4, k4, k6, or q8",
             weight.name()
         ))),
     }
@@ -4079,6 +4250,43 @@ fn raw_quant_regions<'a>(
                 return Err(quant_error(
                     weight.name(),
                     format!("k4 payload {} bytes, layout needs {end}", raw.len()),
+                ));
+            }
+            Ok((
+                layout,
+                RawRegions {
+                    data: &raw[data_off..end],
+                    scales: &raw[..super_bytes],
+                    sub: Some(&raw[sub_off..sub_end]),
+                },
+            ))
+        }
+        ResidentLayout::CachedInt8 { .. } if mat.dtype == ModelDType::K6 => {
+            let super_blocks_per_row = blocks_per_row.div_ceil(8);
+            let super_count = mat
+                .rows
+                .checked_mul(super_blocks_per_row)
+                .ok_or_else(|| quant_error(weight.name(), "k6 super count overflows"))?;
+            let super_bytes = super_count
+                .checked_mul(2)
+                .ok_or_else(|| quant_error(weight.name(), "k6 super size overflows"))?;
+            let sub_off = align64(super_bytes)
+                .ok_or_else(|| quant_error(weight.name(), "k6 layout overflows"))?;
+            let sub_end = sub_off
+                .checked_add(total_blocks)
+                .ok_or_else(|| quant_error(weight.name(), "k6 layout overflows"))?;
+            let data_off = align64(sub_end)
+                .ok_or_else(|| quant_error(weight.name(), "k6 layout overflows"))?;
+            let k6_data_bytes = total_blocks
+                .checked_mul(K6_BLOCK_BYTES)
+                .ok_or_else(|| quant_error(weight.name(), "k6 data size overflows"))?;
+            let end = data_off
+                .checked_add(k6_data_bytes)
+                .ok_or_else(|| quant_error(weight.name(), "k6 layout overflows"))?;
+            if end > raw.len() || sub_end > raw.len() {
+                return Err(quant_error(
+                    weight.name(),
+                    format!("k6 payload {} bytes, layout needs {end}", raw.len()),
                 ));
             }
             Ok((
@@ -4512,7 +4720,10 @@ fn copy_dense_row(mat: &Mat, row: usize, out: &mut [f32]) -> Result<(), DeviceEr
 /// A raw-view `QuantMat` for `dequantize_row` (no cache, no repack).
 fn quant_view(weight: &Weight) -> Result<QuantMat<'_>, DeviceError> {
     let mat = weight.mat();
-    if !matches!(mat.dtype, ModelDType::Q4 | ModelDType::K4 | ModelDType::Q8) {
+    if !matches!(
+        mat.dtype,
+        ModelDType::Q4 | ModelDType::K4 | ModelDType::K6 | ModelDType::Q8
+    ) {
         return Err(unsupported(format!(
             "{}: row dequant for dtype {} is outside the device subset",
             weight.name(),
@@ -5050,15 +5261,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn raw_q8_matches_cached_q8_residency_and_uploads() {
-        let rows = 16;
-        let cols = 16;
-        let src: Vec<f32> = (0..rows * cols).map(|i| (i as f32) * 0.05 - 3.0).collect();
-        let payload = mcf::encode_q_tensor(&src, rows, cols, 8).expect("encode q8");
-
-        let temp_path =
-            std::env::temp_dir().join(format!("mantle-cuda-raw-q8-{}.mcf", std::process::id()));
+    fn assert_raw_int8_upload_matches_cached(
+        dtype: ModelDType,
+        tag: &str,
+        rows: usize,
+        cols: usize,
+        payload: Vec<u8>,
+    ) {
+        let tensor_name = format!("w.{tag}");
+        let temp_path = std::env::temp_dir().join(format!(
+            "mantle-cuda-raw-{tag}-{rows}x{cols}-{}.mcf",
+            std::process::id()
+        ));
         {
             let file = std::fs::OpenOptions::new()
                 .create(true)
@@ -5076,11 +5290,11 @@ mod tests {
                 .expect("begin tensor data");
             sw.align(64).expect("align tensor data");
             let data_off = sw.current_abs_offset().expect("offset");
-            sw.write_all(&payload).expect("write q8");
+            sw.write_all(&payload).expect("write payload");
             sw.end().expect("end tensor data");
             let records = [mcf::TensorIndexRecord {
-                name: "w.q8".to_string(),
-                dtype: ModelDType::Q8,
+                name: tensor_name.clone(),
+                dtype,
                 shape: vec![rows as u64, cols as u64],
                 data_off,
                 data_size: payload.len() as u64,
@@ -5092,13 +5306,13 @@ mod tests {
             writer.finalise().expect("finalise mcf");
         }
         let model_file = mantle_engine::model::ModelFile::map(&temp_path).expect("map mcf");
-        let raw_mat = Mat::from_model_raw(&model_file, "w.q8").expect("from_model_raw");
+        let raw_mat = Mat::from_model_raw(&model_file, &tensor_name).expect("from_model_raw");
         let _ = std::fs::remove_file(&temp_path);
 
         let quant = super::QuantMat {
             rows,
             cols,
-            dtype: ModelDType::Q8,
+            dtype,
             raw: &payload,
             cache: None,
             packed4x8: None,
@@ -5106,24 +5320,37 @@ mod tests {
         let built = mantle_kernels::gemm::quant::build_quant_cache(&quant).expect("build cache");
 
         let raw_weight = Weight::QuantRaw {
-            name: "w.q8".to_string(),
+            name: tensor_name.clone(),
             mat: raw_mat.clone(),
         };
         let cached_weight = Weight::Quant {
-            name: "w.q8".to_string(),
+            name: tensor_name,
             mat: raw_mat,
             cache: built.clone(),
         };
 
-        let mut raw_instance = minimal_supported_instance();
-        raw_instance.layers[0].wq = Some(raw_weight.clone());
-        let mut cached_instance = minimal_supported_instance();
-        cached_instance.layers[0].wq = Some(cached_weight.clone());
+        if rows == 16 && cols == 16 {
+            let mut raw_instance = minimal_supported_instance();
+            raw_instance.layers[0].wq = Some(raw_weight.clone());
+            let mut cached_instance = minimal_supported_instance();
+            cached_instance.layers[0].wq = Some(cached_weight.clone());
 
-        validate_supported(&raw_instance, DeviceKvType::F16).expect("raw q8 supported");
-        let raw_bytes = planned_weight_bytes(&raw_instance).expect("raw q8 bytes");
-        let cached_bytes = planned_weight_bytes(&cached_instance).expect("cached q8 bytes");
-        assert_eq!(raw_bytes, cached_bytes);
+            validate_supported(&raw_instance, DeviceKvType::F16).expect("raw supported");
+            let raw_bytes = planned_weight_bytes(&raw_instance).expect("raw bytes");
+            let cached_bytes = planned_weight_bytes(&cached_instance).expect("cached bytes");
+            assert_eq!(raw_bytes, cached_bytes);
+        } else {
+            super::require_device_weight(&raw_weight, "test").expect("raw supported");
+            let (layout, bytes) =
+                super::raw_quant_residency(&raw_weight, raw_weight.mat()).expect("raw residency");
+            assert_eq!(
+                layout,
+                super::ResidentLayout::CachedInt8 {
+                    blocks_per_row: built.blocks_per_row
+                }
+            );
+            assert_eq!(bytes, built.q.len() + built.scales.len() * 4);
+        }
 
         if let Ok(cuda) = Cuda::new() {
             let mut raw_cache = super::WeightCache::new();
@@ -5165,6 +5392,26 @@ mod tests {
                 got_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 want_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
             );
+        }
+    }
+
+    #[test]
+    fn raw_q8_matches_cached_q8_residency_and_uploads() {
+        let rows = 16;
+        let cols = 16;
+        let src: Vec<f32> = (0..rows * cols).map(|i| (i as f32) * 0.05 - 3.0).collect();
+        let payload = mcf::encode_q_tensor(&src, rows, cols, 8).expect("encode q8");
+        assert_raw_int8_upload_matches_cached(ModelDType::Q8, "q8", rows, cols, payload);
+    }
+
+    #[test]
+    fn raw_k6_matches_cached_k6_residency_and_uploads() {
+        for (rows, cols) in [(16, 16), (16, 288)] {
+            let src: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i % 97) as f32 - 48.0) * 0.07)
+                .collect();
+            let payload = mcf::encode_k_tensor(&src, rows, cols, 6).expect("encode k6");
+            assert_raw_int8_upload_matches_cached(ModelDType::K6, "k6", rows, cols, payload);
         }
     }
 

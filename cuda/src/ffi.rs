@@ -329,6 +329,48 @@ unsafe extern "C" {
         blocks_per_row: i32,
         stream: CudaStream,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantDecodeK4Dp4a(
+        q_data: *const u8,
+        super_scales_f16: *const u16,
+        sub_scales: *const u8,
+        xq: *const i8,
+        xs: *const f32,
+        y: *mut f32,
+        rows: i32,
+        blocks_per_row: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantDecodeK4Dp4aMulti(
+        q0: *const u8,
+        sup0: *const u16,
+        sub0: *const u8,
+        y0: *mut f32,
+        rows0: i32,
+        q1: *const u8,
+        sup1: *const u16,
+        sub1: *const u8,
+        y1: *mut f32,
+        rows1: i32,
+        q2: *const u8,
+        sup2: *const u16,
+        sub2: *const u8,
+        y2: *mut f32,
+        rows2: i32,
+        q3: *const u8,
+        sup3: *const u16,
+        sub3: *const u8,
+        y3: *mut f32,
+        rows3: i32,
+        n_segs: i32,
+        xq: *const i8,
+        xs: *const f32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaQuantMatVecQ4F32(
         q_data: *const u8,
         scales_f16: *const u16,

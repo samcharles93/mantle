@@ -38,6 +38,20 @@ pub struct QuantSegment<'a> {
     pub rows: usize,
 }
 
+/// One raw-K4 weight matrix and output buffer of a fused multi-segment matvec.
+pub struct QuantK4Segment<'a> {
+    /// Packed 4-bit nibbles, `rows * blocks_per_row * 16` bytes.
+    pub q: &'a DeviceBuffer,
+    /// One `f16` super-scale per 8 blocks per row.
+    pub super_scales: &'a DeviceBuffer,
+    /// One 6-bit sub-scale byte per 32-element block.
+    pub sub_scales: &'a DeviceBuffer,
+    /// Output, `rows` elements; overwritten.
+    pub y: &'a mut DeviceBuffer,
+    /// Rows in this segment.
+    pub rows: usize,
+}
+
 fn require(
     operation: &'static str,
     buffer: &DeviceBuffer,
@@ -484,6 +498,139 @@ pub fn quant_decode_dp4a_multi(
                 row_counts[2],
                 q_ptrs[3],
                 s_ptrs[3],
+                y_ptrs[3],
+                row_counts[3],
+                count(OP, "n_segs", segments.len())?,
+                xq.i8_const(OP)?,
+                xs.f32_const(OP)?,
+                dim(OP, "cols", cols)?,
+                dim(OP, "blocks_per_row", blocks_per_row)?,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// `y = W * x` on raw-K4 weights with a pre-quantized int8 activation (`__dp4a`).
+///
+/// Shares the ADR-010 numeric contract with [`quant_decode_dp4a`]: activations
+/// are quantized per 32-element block and integer dots are exact, while the
+/// float scale fold differs in summation order from [`quant_matvec_k4`].
+pub fn quant_decode_k4_dp4a(
+    cuda: &Cuda,
+    q_data: &DeviceBuffer,
+    super_scales_f16: &DeviceBuffer,
+    sub_scales: &DeviceBuffer,
+    xq: &DeviceBuffer,
+    xs: &DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    blocks_per_row: usize,
+    cols: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaQuantDecodeK4Dp4a";
+    check_k4_layout(
+        OP,
+        q_data,
+        super_scales_f16,
+        sub_scales,
+        rows,
+        cols,
+        blocks_per_row,
+    )?;
+    require_dtype(OP, xq, DType::I8, "xq")?;
+    require_dtype(OP, xs, DType::F32, "xs")?;
+    require(OP, xq, blocks_per_row * 32, "xq")?;
+    require(OP, xs, blocks_per_row, "xs")?;
+    require(OP, y, rows, "y")?;
+    // SAFETY: K4 weight layout and quantized activation lengths are validated
+    // above and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaQuantDecodeK4Dp4a(
+                q_data.u8_const(OP)?,
+                super_scales_f16.u16_const(OP)?,
+                sub_scales.u8_const(OP)?,
+                xq.i8_const(OP)?,
+                xs.f32_const(OP)?,
+                y.f32_ptr(OP)?,
+                dim(OP, "rows", rows)?,
+                dim(OP, "blocks_per_row", blocks_per_row)?,
+                dim(OP, "cols", cols)?,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Multi-segment variant of [`quant_decode_k4_dp4a`]: up to four raw-K4
+/// matrices share one pre-quantized activation in a single kernel launch.
+pub fn quant_decode_k4_dp4a_multi(
+    cuda: &Cuda,
+    segments: &mut [QuantK4Segment<'_>],
+    xq: &DeviceBuffer,
+    xs: &DeviceBuffer,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaQuantDecodeK4Dp4aMulti";
+    if segments.is_empty() || segments.len() > 4 {
+        return Err(CudaError::invalid(OP, "segments must hold 1..=4 entries"));
+    }
+    for segment in segments.iter() {
+        check_k4_layout(
+            OP,
+            segment.q,
+            segment.super_scales,
+            segment.sub_scales,
+            segment.rows,
+            cols,
+            blocks_per_row,
+        )?;
+        require(OP, segment.y, segment.rows, "segment.y")?;
+    }
+    require_dtype(OP, xq, DType::I8, "xq")?;
+    require_dtype(OP, xs, DType::F32, "xs")?;
+    require(OP, xq, blocks_per_row * 32, "xq")?;
+    require(OP, xs, blocks_per_row, "xs")?;
+
+    let mut q_ptrs = [std::ptr::null(); 4];
+    let mut sup_ptrs = [std::ptr::null(); 4];
+    let mut sub_ptrs = [std::ptr::null(); 4];
+    let mut y_ptrs = [std::ptr::null_mut(); 4];
+    let mut row_counts = [0i32; 4];
+    for (index, segment) in segments.iter().enumerate() {
+        q_ptrs[index] = segment.q.u8_const(OP)?;
+        sup_ptrs[index] = segment.super_scales.u16_const(OP)?;
+        sub_ptrs[index] = segment.sub_scales.u8_const(OP)?;
+        y_ptrs[index] = segment.y.f32_ptr(OP)?;
+        row_counts[index] = dim(OP, "segment.rows", segment.rows)?;
+    }
+    // SAFETY: every populated segment covers its declared K4 shape, unused
+    // slots are null and excluded by `n_segs`, and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaQuantDecodeK4Dp4aMulti(
+                q_ptrs[0],
+                sup_ptrs[0],
+                sub_ptrs[0],
+                y_ptrs[0],
+                row_counts[0],
+                q_ptrs[1],
+                sup_ptrs[1],
+                sub_ptrs[1],
+                y_ptrs[1],
+                row_counts[1],
+                q_ptrs[2],
+                sup_ptrs[2],
+                sub_ptrs[2],
+                y_ptrs[2],
+                row_counts[2],
+                q_ptrs[3],
+                sup_ptrs[3],
+                sub_ptrs[3],
                 y_ptrs[3],
                 row_counts[3],
                 count(OP, "n_segs", segments.len())?,
@@ -1893,6 +2040,147 @@ mod tests {
                 (got[r] - want).abs() <= 1e-4,
                 "MXFP8 row {r}: got {}, want {want}",
                 got[r]
+            );
+        }
+    }
+
+    #[test]
+    fn k4_dp4a_matches_exact_and_multi_is_bit_identical() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let upload_k4 = |rows: usize, cols: usize, seed: usize| {
+            let bpr = cols.div_ceil(32);
+            let sbpr = bpr.div_ceil(8);
+            let blocks = rows * bpr;
+            let q: Vec<u8> = (0..blocks * 16)
+                .map(|i| ((i.wrapping_mul(13) + seed) & 0xFF) as u8)
+                .collect();
+            let sub: Vec<u8> = (0..blocks)
+                .map(|i| {
+                    if (i + seed).is_multiple_of(19) {
+                        0
+                    } else {
+                        ((i * 7 + seed) % 63 + 1) as u8
+                    }
+                })
+                .collect();
+            // f16 0.25 = 0x3400, 0.5 = 0x3800, 0.0 = 0x0000
+            let sup: Vec<u16> = (0..rows * sbpr)
+                .map(|i| match (i + seed) % 11 {
+                    0 => 0x0000,
+                    n if n.is_multiple_of(2) => 0x3400,
+                    _ => 0x3800,
+                })
+                .collect();
+            let d_q = cuda.alloc_u8(q.len()).expect("alloc q");
+            d_q.upload_u8(&cuda, &q).expect("up q");
+            let d_sup = cuda.alloc_f16(sup.len()).expect("alloc sup");
+            let sup_bytes: Vec<u8> = sup.iter().flat_map(|v| v.to_le_bytes()).collect();
+            d_sup.upload_bytes(&cuda, &sup_bytes).expect("up sup");
+            let d_sub = cuda.alloc_u8(sub.len()).expect("alloc sub");
+            d_sub.upload_u8(&cuda, &sub).expect("up sub");
+            (d_q, d_sup, d_sub, bpr)
+        };
+
+        // Cover ROWS=1, ROWS=2, ROWS=4, whole blocks, remainder blocks (<16), and partial tail.
+        for (rows, cols) in [(37, 77), (530, 160), (1050, 640)] {
+            let (d_q, d_sup, d_sub, bpr) = upload_k4(rows, cols, rows + cols);
+            let x: Vec<f32> = (0..cols)
+                .map(|i| ((i % 29) as f32 - 14.0) * 0.0625)
+                .collect();
+            let d_x = cuda.alloc_from(&x).expect("x");
+            let mut d_xq = cuda.alloc_i8(bpr * 32).expect("xq");
+            let mut d_xs = cuda.alloc_f32(bpr).expect("xs");
+            quant_decode_quantize_x(&cuda, &mut d_xq, &mut d_xs, &d_x, cols, bpr)
+                .expect("quantize x");
+
+            let mut d_ref = cuda.alloc_f32(rows).expect("ref");
+            quant_matvec_k4(
+                &cuda, &d_q, &d_sup, &d_sub, &d_x, &mut d_ref, rows, bpr, cols,
+            )
+            .expect("exact k4");
+            let mut d_got = cuda.alloc_f32(rows).expect("got");
+            quant_decode_k4_dp4a(
+                &cuda, &d_q, &d_sup, &d_sub, &d_xq, &d_xs, &mut d_got, rows, bpr, cols,
+            )
+            .expect("dp4a k4");
+
+            let mut want = vec![0.0f32; rows];
+            let mut got = vec![0.0f32; rows];
+            d_ref.download(&cuda, &mut want).expect("dl ref");
+            d_got.download(&cuda, &mut got).expect("dl got");
+            let max_abs = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1.0);
+            let max_err = want
+                .iter()
+                .zip(&got)
+                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(
+                max_err / max_abs <= 0.02,
+                "k4 dp4a ({rows}x{cols}): max_err={max_err:.4e} max_abs={max_abs:.4e}"
+            );
+        }
+
+        // Multi-segment bit-identity vs single launches, with row counts crossing 4-row boundaries.
+        let cols = 576;
+        let seg_rows = [515usize, 259, 603];
+        let bpr = cols / 32;
+        let x: Vec<f32> = (0..cols).map(|i| ((i % 31) as f32 - 15.0) * 0.05).collect();
+        let d_x = cuda.alloc_from(&x).expect("x");
+        let mut d_xq = cuda.alloc_i8(bpr * 32).expect("xq");
+        let mut d_xs = cuda.alloc_f32(bpr).expect("xs");
+        quant_decode_quantize_x(&cuda, &mut d_xq, &mut d_xs, &d_x, cols, bpr).expect("qx");
+
+        let mats: Vec<_> = seg_rows
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| upload_k4(r, cols, 100 + i * 17))
+            .collect();
+        let mut singles: Vec<Vec<f32>> = Vec::new();
+        for (i, &r) in seg_rows.iter().enumerate() {
+            let mut d_y = cuda.alloc_f32(r).expect("y");
+            quant_decode_k4_dp4a(
+                &cuda, &mats[i].0, &mats[i].1, &mats[i].2, &d_xq, &d_xs, &mut d_y, r, bpr, cols,
+            )
+            .expect("single");
+            let mut out = vec![0.0f32; r];
+            d_y.download(&cuda, &mut out).expect("dl single");
+            singles.push(out);
+        }
+        let mut y0 = cuda.alloc_f32(seg_rows[0]).expect("y0");
+        let mut y1 = cuda.alloc_f32(seg_rows[1]).expect("y1");
+        let mut y2 = cuda.alloc_f32(seg_rows[2]).expect("y2");
+        let mut segs = [
+            QuantK4Segment {
+                q: &mats[0].0,
+                super_scales: &mats[0].1,
+                sub_scales: &mats[0].2,
+                y: &mut y0,
+                rows: seg_rows[0],
+            },
+            QuantK4Segment {
+                q: &mats[1].0,
+                super_scales: &mats[1].1,
+                sub_scales: &mats[1].2,
+                y: &mut y1,
+                rows: seg_rows[1],
+            },
+            QuantK4Segment {
+                q: &mats[2].0,
+                super_scales: &mats[2].1,
+                sub_scales: &mats[2].2,
+                y: &mut y2,
+                rows: seg_rows[2],
+            },
+        ];
+        quant_decode_k4_dp4a_multi(&cuda, &mut segs, &d_xq, &d_xs, cols, bpr).expect("multi");
+        for (i, (y, want)) in [y0, y1, y2].into_iter().zip(&singles).enumerate() {
+            let mut got = vec![0.0f32; want.len()];
+            y.download(&cuda, &mut got).expect("dl multi");
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "segment {i} multi vs single mismatch"
             );
         }
     }
