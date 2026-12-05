@@ -1,8 +1,9 @@
 //! Model path resolution and discovery.
 //!
-//! With several models in the directory and no `--model`, resolution fails
-//! instead of prompting.
+//! Without a model argument, a lone model in the models directory is used,
+//! and several are offered as a numbered list on a terminal.
 
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 
 /// `MANTLE_MODELS_DIR`: the default model directory.
@@ -10,16 +11,25 @@ pub const MODELS_DIR_ENV: &str = "MANTLE_MODELS_DIR";
 
 /// The models directory from a flag, else the environment.
 pub fn models_dir(flag: Option<&str>) -> Option<PathBuf> {
-    flag.map(str::trim)
+    let dir = flag
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+        .map(str::to_string)
         .or_else(|| {
             std::env::var(MODELS_DIR_ENV)
                 .ok()
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
+        })?;
+    Some(expand_home(&dir, std::env::var("HOME").ok().as_deref()))
+}
+
+/// Expands a leading `~/`, which the shell does not do for config values.
+fn expand_home(path: &str, home: Option<&str>) -> PathBuf {
+    match (path.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => Path::new(home).join(rest),
+        _ => PathBuf::from(path),
+    }
 }
 
 /// Removes `.` components from a path; an empty result becomes `.`.
@@ -68,21 +78,60 @@ pub fn resolve_model_path(
         return Ok(direct);
     }
     let Some(dir) = models else {
-        return Err(format!(
-            "--model or --models-path is required unless {MODELS_DIR_ENV} is set"
-        ));
+        return Err(
+            "no model given. Pass a .mcf path, or set models_dir in the config file (`mantle config init`) to choose by name"
+                .to_string(),
+        );
     };
     let models = discover_mcf_models(&dir)?;
     match models.len() {
-        0 => Err(format!("no .mcf models found in {}", dir.display())),
-        1 => {
-            eprintln!("run: using model {}", models[0].display());
-            Ok(models[0].clone())
+        0 => Err(format!("no .mcf models in {}", dir.display())),
+        1 => Ok(models[0].clone()),
+        _ if std::io::stdin().is_terminal() => {
+            let stdin = std::io::stdin();
+            choose_model(&models, &mut stdin.lock(), &mut std::io::stderr())
         }
-        _ => Err(format!(
-            "multiple models found in {} but stdin is not interactive; set --model",
-            dir.display()
+        n => Err(format!(
+            "{n} models in {}; name one, e.g. `mantle run {}`",
+            dir.display(),
+            model_name(&models[0])
         )),
+    }
+}
+
+/// A model's file name without `.mcf`, which `run` accepts in its place.
+fn model_name(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Lists `models` with numbers and reads a choice, by number or name.
+fn choose_model(
+    models: &[PathBuf],
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+) -> Result<PathBuf, String> {
+    let io = |err: std::io::Error| err.to_string();
+    for (i, model) in models.iter().enumerate() {
+        writeln!(out, "  {:>2}  {}", i + 1, model_name(model)).map_err(io)?;
+    }
+    loop {
+        write!(out, "Model [1-{}]: ", models.len()).map_err(io)?;
+        out.flush().map_err(io)?;
+        let mut line = String::new();
+        if input.read_line(&mut line).map_err(io)? == 0 {
+            return Err("no model chosen".to_string());
+        }
+        let choice = line.trim();
+        let picked = match choice.parse::<usize>() {
+            Ok(n) => n.checked_sub(1).and_then(|i| models.get(i)),
+            Err(_) => models.iter().find(|m| model_name(m) == choice),
+        };
+        if let Some(model) = picked {
+            return Ok(model.clone());
+        }
     }
 }
 
@@ -179,6 +228,32 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_choice_is_read_by_number_or_name_and_bad_input_asks_again() {
+        let models = [PathBuf::from("/m/a.mcf"), PathBuf::from("/m/b.mcf")];
+        let mut out = Vec::new();
+        let picked = choose_model(&models, &mut "9\nzzz\n2\n".as_bytes(), &mut out);
+        assert_eq!(picked, Ok(PathBuf::from("/m/b.mcf")));
+        let shown = String::from_utf8(out).unwrap();
+        assert!(shown.starts_with("   1  a\n   2  b\n"), "{shown}");
+        assert_eq!(shown.matches("Model [1-2]: ").count(), 3, "{shown}");
+
+        let picked = choose_model(&models, &mut "a\n".as_bytes(), &mut Vec::new());
+        assert_eq!(picked, Ok(PathBuf::from("/m/a.mcf")));
+        let picked = choose_model(&models, &mut "".as_bytes(), &mut Vec::new());
+        assert_eq!(picked, Err("no model chosen".to_string()));
+    }
+
+    #[test]
+    fn a_leading_tilde_expands_to_home() {
+        assert_eq!(
+            expand_home("~/models", Some("/home/u")),
+            PathBuf::from("/home/u/models")
+        );
+        assert_eq!(expand_home("~/models", None), PathBuf::from("~/models"));
+        assert_eq!(expand_home("/abs", Some("/home/u")), PathBuf::from("/abs"));
+    }
 
     #[test]
     fn sizes_read_like_every_other_command() {

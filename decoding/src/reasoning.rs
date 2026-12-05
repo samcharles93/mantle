@@ -170,9 +170,9 @@ impl Splitter {
             let open = find_tag(&self.raw[i..], &self.tags.open);
             let close = find_tag(&self.raw[i..], &self.tags.close);
             // In content mode, the splitter silently drops stray closing tags instead of printing them.
-            // Either the prompt opened the block, or the model hallucinated the tag. 
-            // Real opening tags still start a block as usual. 
-            // Because the splitter already emits any text before a stray close as content, 
+            // Either the prompt opened the block, or the model hallucinated the tag.
+            // Real opening tags still start a block as usual.
+            // Because the splitter already emits any text before a stray close as content,
             // use `Splitter::starting_inside_thinking` if the prompt started inside a thinking block.
             let stray_close = match (open, close) {
                 (Some((open_start, _)), Some((close_start, _))) if close_start < open_start => {

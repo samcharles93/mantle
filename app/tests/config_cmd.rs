@@ -8,15 +8,24 @@ use std::process::Command;
 
 /// An unset config: every key, `null` where unset.
 const EMPTY: &str = "models_dir: ''\n\
+                     temperature: null\n\
+                     top_k: null\n\
+                     top_p: null\n\
                      min_p: null\n\
+                     repeat_penalty: null\n\
                      max_context: null\n\
                      steps: null\n\
                      seed: null\n\
                      backend: ''\n";
 
-/// The defaults `config init` writes, with `seed` left out.
+/// The defaults `config init` writes. The model supplies the unset sampling
+/// keys.
 const INITIAL: &str = "models_dir: ~/models/mcf\n\
+                       temperature: null\n\
+                       top_k: null\n\
+                       top_p: null\n\
                        min_p: 0.05\n\
+                       repeat_penalty: null\n\
                        max_context: 4096\n\
                        steps: -1\n\
                        seed: null\n\

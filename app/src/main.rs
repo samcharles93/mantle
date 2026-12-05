@@ -626,8 +626,8 @@ fn video_frames(path: &Path) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>>
         .collect()
 }
 
-/// Builds the sampler settings from the flags, then the model's
-/// `generation_config`, then defaults. Only `min_p` comes from the config file.
+/// Builds the sampler settings from the flags (already merged with the config
+/// file), then the model's `generation_config`, then defaults.
 fn sampler_config(
     cli: &RunArgs,
     cfg: &config::Config,
@@ -1282,6 +1282,70 @@ mod tests {
         assert_eq!(
             sampler_config(&args, &config::Config::default(), &defaults).min_p,
             0.0
+        );
+    }
+
+    /// Config sampling keys beat the model's `generation_config`, and a flag
+    /// beats both.
+    #[test]
+    fn config_sampling_keys_sit_between_flags_and_the_model() {
+        let cfg = config::Config {
+            temperature: Some(0.5),
+            top_k: Some(20),
+            top_p: Some(0.7),
+            repeat_penalty: Some(1.3),
+            ..config::Config::default()
+        };
+        let model = GenDefaults {
+            temperature: Some(0.6),
+            top_k: Some(30),
+            top_p: Some(0.9),
+            repetition_penalty: Some(1.05),
+            ..GenDefaults::default()
+        };
+        let from_cfg = sampler_config(&applied(&[], &cfg), &cfg, &model);
+        assert_eq!(
+            (
+                from_cfg.temperature,
+                from_cfg.top_k,
+                from_cfg.top_p,
+                from_cfg.repeat_penalty
+            ),
+            (0.5, 20, 0.7, 1.3)
+        );
+        let args = applied(
+            &[
+                "--temp",
+                "0.1",
+                "--top-k",
+                "2",
+                "--top-p",
+                "0.3",
+                "--repeat-penalty",
+                "1.0",
+            ],
+            &cfg,
+        );
+        let from_flags = sampler_config(&args, &cfg, &model);
+        assert_eq!(
+            (
+                from_flags.temperature,
+                from_flags.top_k,
+                from_flags.top_p,
+                from_flags.repeat_penalty
+            ),
+            (0.1, 2, 0.3, 1.0)
+        );
+        let empty = config::Config::default();
+        let from_model = sampler_config(&applied(&[], &empty), &empty, &model);
+        assert_eq!(
+            (
+                from_model.temperature,
+                from_model.top_k,
+                from_model.top_p,
+                from_model.repeat_penalty
+            ),
+            (0.6, 30, 0.9, 1.05)
         );
     }
 

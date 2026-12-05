@@ -18,7 +18,11 @@ use crate::inspect::Exit;
 #[serde(default)]
 pub struct Config {
     pub models_dir: String,
+    pub temperature: Option<f64>,
+    pub top_k: Option<i64>,
+    pub top_p: Option<f64>,
     pub min_p: Option<f64>,
+    pub repeat_penalty: Option<f64>,
     pub max_context: Option<i64>,
     pub steps: Option<i64>,
     pub seed: Option<i64>,
@@ -26,15 +30,17 @@ pub struct Config {
 }
 
 impl Config {
-    /// What `config init` writes. `seed` is unset, so it prints as `null`.
+    /// What `config init` writes. Unset keys print as `null`. The sampling
+    /// keys other than `min_p` stay unset so each model's
+    /// `generation_config` still applies.
     fn init_defaults() -> Self {
         Self {
             models_dir: "~/models/mcf".to_string(),
             min_p: Some(0.05),
             max_context: Some(4096),
             steps: Some(-1),
-            seed: None,
             backend: "auto".to_string(),
+            ..Self::default()
         }
     }
 }
@@ -179,6 +185,11 @@ pub fn apply_run_config(cli: &mut RunArgs, cfg: &Config, is_set: impl Fn(&str) -
     {
         cli.seed = value;
     }
+    // The sampling flags have no default, so an unset flag is `None`.
+    cli.temperature = cli.temperature.or(cfg.temperature.map(|v| v as f32));
+    cli.top_k = cli.top_k.or(cfg.top_k.and_then(|v| i32::try_from(v).ok()));
+    cli.top_p = cli.top_p.or(cfg.top_p.map(|v| v as f32));
+    cli.repeat_penalty = cli.repeat_penalty.or(cfg.repeat_penalty.map(|v| v as f32));
 }
 
 #[cfg(test)]
@@ -199,7 +210,11 @@ mod tests {
             keys,
             [
                 "models_dir",
+                "temperature",
+                "top_k",
+                "top_p",
                 "min_p",
+                "repeat_penalty",
                 "max_context",
                 "steps",
                 "seed",
@@ -207,6 +222,7 @@ mod tests {
             ]
         );
         assert!(yaml.contains("seed: null\n"), "{yaml}");
+        assert!(yaml.contains("temperature: null\n"), "{yaml}");
     }
 
     /// Saved values load back unchanged, including strings that look like
@@ -230,8 +246,10 @@ mod tests {
     #[test]
     fn config_values_parse_and_round_trip() {
         let parsed: Config =
-            serde_yaml_ng::from_slice(b"min_p: 0.3\nseed: 7\ntemperature: 0.8\n").expect("parse");
+            serde_yaml_ng::from_slice(b"min_p: 0.3\nseed: 7\ntemperature: 0.8\nstream_mode: x\n")
+                .expect("parse");
         assert_eq!(parsed.min_p, Some(0.3));
+        assert_eq!(parsed.temperature, Some(0.8));
         assert_eq!(parsed.seed, Some(7));
         assert_eq!(parsed.models_dir, "");
         assert!(serde_yaml_ng::from_slice::<Config>(b"min_p: [").is_err());

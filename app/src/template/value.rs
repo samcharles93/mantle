@@ -337,38 +337,6 @@ fn digit_str(digits: &[u8]) -> &str {
     std::str::from_utf8(digits).unwrap_or("")
 }
 
-/// Double-quotes a string with `%q`-style escapes, for printable input.
-pub(crate) fn go_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{7}' => out.push_str("\\a"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{b}' => out.push_str("\\v"),
-            c if c.is_control() => {
-                let code = c as u32;
-                if code < 0x80 {
-                    out.push_str("\\x");
-                    out.push(hex_digit(code >> 4));
-                    out.push(hex_digit(code & 0xF));
-                } else {
-                    out.push_str(&format!("\\u{code:04x}"));
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 impl<'de> Deserialize<'de> for Value {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(ValueVisitor)
@@ -446,6 +414,5 @@ mod escape_tests {
     fn control_escapes() {
         let v = Value::String("\u{7}\u{8}\u{c}\u{b}\u{1}".into());
         assert_eq!(go_json_string(&v).unwrap(), r#""\u0007\b\f\u000b\u0001""#);
-        assert_eq!(go_quote("\u{7}\u{8}\u{c}\u{b}\u{1}"), r#""\a\b\f\v\x01""#);
     }
 }

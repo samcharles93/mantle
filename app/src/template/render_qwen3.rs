@@ -47,7 +47,8 @@ pub(crate) fn render_qwen3(opts: &RenderOptions<'_>) -> RenderResult {
         match msg.role.as_str() {
             "user" => {
                 b.push_str("<|im_start|>user\n");
-                write_qwen_user_content(&mut b, msg.content.as_ref()).map_err(RenderError::Qwen3)?;
+                write_qwen_user_content(&mut b, msg.content.as_ref())
+                    .map_err(RenderError::Qwen3)?;
                 b.push_str("<|im_end|>\n");
             }
             "assistant" => {
@@ -85,7 +86,8 @@ pub(crate) fn render_qwen3(opts: &RenderOptions<'_>) -> RenderResult {
                     b.push_str("<|im_start|>user");
                 }
                 b.push_str("\n<tool_response>\n");
-                write_qwen_tool_content(&mut b, msg.content.as_ref()).map_err(RenderError::Qwen3)?;
+                write_qwen_tool_content(&mut b, msg.content.as_ref())
+                    .map_err(RenderError::Qwen3)?;
                 b.push_str("\n</tool_response>");
                 let next_role = msgs.get(i + 1).map(|m| m.role.as_str()).unwrap_or("");
                 if i == msgs.len() - 1 || next_role != "tool" {
@@ -124,20 +126,12 @@ fn write_qwen_system_content(b: &mut String, content: Option<&Value>) -> Result<
     }
 }
 
-fn write_qwen_user_content(
-    b: &mut String,
-    content: Option<&Value>,
-) -> Result<(), Qwen3Error> {
-    write_qwen_media_content(b, content)
-        .map_err(|InvalidContent| Qwen3Error::InvalidUserContent)
+fn write_qwen_user_content(b: &mut String, content: Option<&Value>) -> Result<(), Qwen3Error> {
+    write_qwen_media_content(b, content).map_err(|InvalidContent| Qwen3Error::InvalidUserContent)
 }
 
-fn write_qwen_tool_content(
-    b: &mut String,
-    content: Option<&Value>,
-) -> Result<(), Qwen3Error> {
-    write_qwen_media_content(b, content)
-        .map_err(|InvalidContent| Qwen3Error::InvalidToolContent)
+fn write_qwen_tool_content(b: &mut String, content: Option<&Value>) -> Result<(), Qwen3Error> {
+    write_qwen_media_content(b, content).map_err(|InvalidContent| Qwen3Error::InvalidToolContent)
 }
 
 /// The content shape was neither a string nor a block array.
@@ -145,10 +139,7 @@ struct InvalidContent;
 
 /// Shared body of the user and tool content writers; they differ only in the
 /// error they return.
-fn write_qwen_media_content(
-    b: &mut String,
-    content: Option<&Value>,
-) -> Result<(), InvalidContent> {
+fn write_qwen_media_content(b: &mut String, content: Option<&Value>) -> Result<(), InvalidContent> {
     match content {
         Some(Value::String(s)) => {
             b.push_str(s);
