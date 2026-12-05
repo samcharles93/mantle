@@ -123,21 +123,16 @@ pub fn quant_matvec(
         w_scales.len() >= dst.len() * blocks_per_row,
         "weight scales too short"
     );
-    quant_matvec_rows(
-        dst,
-        blocks_per_row,
-        cols,
-        |out, r0| {
-            quant::matvec_cached(
-                out,
-                &q[r0 * blocks_per_row * BLOCK..],
-                w_scales.offset(r0 * blocks_per_row),
-                blocks_per_row,
-                x,
-                cols,
-            );
-        },
-    );
+    quant_matvec_rows(dst, blocks_per_row, cols, |out, r0| {
+        quant::matvec_cached(
+            out,
+            &q[r0 * blocks_per_row * BLOCK..],
+            w_scales.offset(r0 * blocks_per_row),
+            blocks_per_row,
+            x,
+            cols,
+        );
+    });
 }
 
 /// On-disk `k6` matvec split across the row range.
@@ -268,6 +263,12 @@ fn quant_matvec_group_with<const N: usize, J: Send, M, F>(
     M: Fn(usize, usize) -> J,
     F: Fn(J, &mut [f32]) + Sync,
 {
+    assert!(blocks_per_row > 0, "blocks_per_row must be positive");
+    assert_eq!(
+        cols,
+        blocks_per_row * BLOCK,
+        "fused quant path needs whole 32-element blocks"
+    );
     let total: usize = dst.iter().map(|d| d.len()).sum();
     if N < 2 || total.saturating_mul(cols) < MIN_WORK {
         for (idx, out) in dst.into_iter().enumerate() {

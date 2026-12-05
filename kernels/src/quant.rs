@@ -171,32 +171,31 @@ pub fn decode_k6_row(
     let data_base = row * bpr * K6_BLOCK_BYTES;
     let sub_base = row * bpr;
     let sup_base = row * w.super_blocks_per_row;
+    let row_data = &w.data[data_base..data_base + bpr * K6_BLOCK_BYTES];
+    let row_sub = &w.sub_scales[sub_base..sub_base + bpr];
+    let row_sup = &w.super_scales[sup_base..sup_base + bpr.div_ceil(8)];
+    #[cfg(target_arch = "x86_64")]
+    if cpu::features().avx2 {
+        // SAFETY: avx2 was detected and all row slices cover `bpr` blocks.
+        unsafe { avx2::decode_k6_row(dst_q, dst_s, row_data, row_sup, row_sub, bpr) };
+        return;
+    }
+    let mut sup = 0.0f32;
     for b in 0..bpr {
-        let super_scale = fp16_to_f32(w.super_scales[sup_base + (b >> 3)]);
-        let u6 = w.sub_scales[sub_base + b] & 0x3F;
+        if (b & 7) == 0 {
+            sup = fp16_to_f32(row_sup[b >> 3]);
+        }
+        let u6 = row_sub[b] & 0x3F;
         let dst = &mut dst_q[b * BLOCK..(b + 1) * BLOCK];
-        if super_scale == 0.0 || u6 == 0 {
+        if sup == 0.0 || u6 == 0 {
             dst_s[b] = 0.0;
             dst.fill(0);
             continue;
         }
-        dst_s[b] = super_scale * (f32::from(u6) / 32.0);
-        let src = &w.data[data_base + b * K6_BLOCK_BYTES..data_base + (b + 1) * K6_BLOCK_BYTES];
-        decode_k6_block(dst, src);
+        dst_s[b] = sup * (f32::from(u6) / 32.0);
+        let src = &row_data[b * K6_BLOCK_BYTES..(b + 1) * K6_BLOCK_BYTES];
+        decode_k6_block_scalar(dst, src);
     }
-}
-
-#[inline]
-fn decode_k6_block(dst: &mut [i8], src: &[u8]) {
-    debug_assert_eq!(dst.len(), BLOCK);
-    debug_assert_eq!(src.len(), K6_BLOCK_BYTES);
-    #[cfg(target_arch = "x86_64")]
-    if cpu::features().avx2 {
-        // SAFETY: avx2 was detected and `dst`/`src` cover a full 32-element k6 block.
-        unsafe { avx2::decode_k6_block(dst.as_mut_ptr(), src.as_ptr()) };
-        return;
-    }
-    decode_k6_block_scalar(dst, src);
 }
 
 #[inline]
@@ -225,7 +224,7 @@ fn matvec_fold_rows<D, S>(
     w_scale: S,
 ) where
     D: FnMut(usize, usize, usize, &[i16], &mut [i32]),
-    S: Fn(usize, usize) -> f32,
+    S: FnMut(usize, usize, usize) -> f32,
 {
     assert!(blocks_per_row > 0, "blocks_per_row must be positive");
     assert_eq!(
@@ -239,6 +238,7 @@ fn matvec_fold_rows<D, S>(
     );
 
     let mut dots = [0i32; MAX_BLOCKS_PER_ROW];
+    let mut w_scale = w_scale;
     for (r, out) in dst.iter_mut().enumerate() {
         let mut sum = 0.0f32;
         let mut start = 0usize;
@@ -247,7 +247,7 @@ fn matvec_fold_rows<D, S>(
             let x_chunk = &x.q16[start * BLOCK..(start + n) * BLOCK];
             dot_chunk(r, start, n, x_chunk, &mut dots[..n]);
             for b in 0..n {
-                let ws = w_scale(r, start + b);
+                let ws = w_scale(r, start, b);
                 let term = if ws == 0.0 {
                     0.0
                 } else {
@@ -286,7 +286,7 @@ fn matvec_with<F: Fn(usize) -> f32>(
             let q_chunk = &q[base * BLOCK..(base + n) * BLOCK];
             dot_blocks(q_chunk, x_chunk, out_dots);
         },
-        |r, b| w_scale(r * blocks_per_row + b),
+        |r, start, b| w_scale(r * blocks_per_row + start + b),
     );
 }
 
@@ -316,6 +316,7 @@ pub fn matvec_k6(
         w.super_scales.len() >= rows * w.super_blocks_per_row,
         "k6 super_scales payload too short"
     );
+    let mut cached_sup = 0.0f32;
     matvec_fold_rows(
         dst,
         blocks_per_row,
@@ -323,20 +324,52 @@ pub fn matvec_k6(
         cols,
         |r, start, n, x_chunk, out_dots| {
             let base = r * blocks_per_row + start;
-            let data_chunk =
-                &w.data[base * K6_BLOCK_BYTES..(base + n) * K6_BLOCK_BYTES];
-            dot_k6_blocks(data_chunk, x_chunk, out_dots);
+            let data_chunk = &w.data[base * K6_BLOCK_BYTES..(base + n) * K6_BLOCK_BYTES];
+            dot_k6_blocks_x4(data_chunk, x_chunk, out_dots);
         },
-        |r, b| {
-            let sup = fp16_to_f32(w.super_scales[r * w.super_blocks_per_row + (b >> 3)]);
-            let u6 = w.sub_scales[r * blocks_per_row + b] & 0x3F;
-            if sup == 0.0 || u6 == 0 {
+        |r, start, b| {
+            let block = start + b;
+            if b == 0 || (block & 7) == 0 {
+                cached_sup = fp16_to_f32(w.super_scales[r * w.super_blocks_per_row + (block >> 3)]);
+            }
+            let u6 = w.sub_scales[r * blocks_per_row + block] & 0x3F;
+            if cached_sup == 0.0 || u6 == 0 {
                 0.0
             } else {
-                sup * (f32::from(u6) / 32.0)
+                // `dot_k6_blocks_x4` leaves values scaled by 4 (`<< 2`), which
+                // cancels identically against dividing the power-of-two sub-scale
+                // denominator (`32 * 4 = 128`).
+                cached_sup * (f32::from(u6) / 128.0)
             }
         },
     );
+}
+
+/// `out[b] = 4 * dot(decode_k6(data[b*24..]), x[b*32..])` so the SIMD unpacker
+/// skips arithmetic right-shifting per element.
+fn dot_k6_blocks_x4(data: &[u8], x: &[i16], out: &mut [i32]) {
+    let blocks = out.len();
+    if blocks == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f = cpu::features();
+        if f.avxvnni {
+            // SAFETY: avxvnni implies avx2; lengths checked in matvec_k6.
+            unsafe { vnni::dot_k6_blocks_x4(data, x, out) };
+            return;
+        }
+        if f.avx2 {
+            // SAFETY: avx2 detected; lengths checked in matvec_k6.
+            unsafe { avx2::dot_k6_blocks_x4(data, x, out) };
+            return;
+        }
+    }
+    dot_k6_blocks(data, x, out);
+    for o in out.iter_mut() {
+        *o *= 4;
+    }
 }
 
 /// `out[b] = dot(decode_k6(data[b*24..]), x[b*32..])`.
@@ -441,10 +474,9 @@ mod avx2 {
         unsafe { _mm256_loadu_si256(p as *const __m256i) }
     }
 
-    /// Unpacks one 24-byte `k6` block into 32 signed 16-bit values `[-32, 31]`
-    /// split into lower 16 and upper 16 elements.
+    /// Unpacks one 24-byte `k6` block into 32 signed bytes scaled by 4 (`[-128, 124]`).
     #[inline(always)]
-    pub(super) unsafe fn unpack_k6_i16x32(src: *const u8) -> (__m256i, __m256i) {
+    unsafe fn unpack_k6_shl2(src: *const u8) -> __m256i {
         // SAFETY: caller guarantees 24 readable bytes at `src`.
         unsafe {
             let lo_in = _mm_loadu_si128(src as *const __m128i);
@@ -459,22 +491,69 @@ mod avx2 {
             let t1 = _mm256_and_si256(_mm256_slli_epi32(w, 4), _mm256_set1_epi32(0x0000_FC00));
             let t2 = _mm256_and_si256(_mm256_srli_epi32(w, 2), _mm256_set1_epi32(0x00FC_0000));
             let t3 = _mm256_and_si256(w, _mm256_set1_epi32(0xFC00_0000u32 as i32));
-            let q_shl2 = _mm256_or_si256(_mm256_or_si256(t0, t1), _mm256_or_si256(t2, t3));
-            let q_lo = _mm256_srai_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(q_shl2)), 2);
-            let q_hi =
-                _mm256_srai_epi16(_mm256_cvtepi8_epi16(_mm256_extracti128_si256::<1>(q_shl2)), 2);
+            _mm256_or_si256(_mm256_or_si256(t0, t1), _mm256_or_si256(t2, t3))
+        }
+    }
+
+    /// Unpacks one 24-byte `k6` block into 32 signed 16-bit values `[-128, 124]` (`v * 4`).
+    #[inline(always)]
+    pub(super) unsafe fn unpack_k6_i16x32_x4(src: *const u8) -> (__m256i, __m256i) {
+        // SAFETY: caller guarantees 24 readable bytes at `src`.
+        unsafe {
+            let q_shl2 = unpack_k6_shl2(src);
+            let q_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(q_shl2));
+            let q_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256::<1>(q_shl2));
             (q_lo, q_hi)
         }
     }
 
     #[target_feature(enable = "avx2")]
-    pub unsafe fn decode_k6_block(dst: *mut i8, src: *const u8) {
-        // SAFETY: caller guarantees `avx2`, 24 readable bytes at `src`, and 32 writable bytes at `dst`.
+    pub unsafe fn decode_k6_row(
+        dst_q: &mut [i8],
+        dst_s: &mut [f32],
+        row_data: &[u8],
+        row_sup: &[u16],
+        row_sub: &[u8],
+        bpr: usize,
+    ) {
+        // SAFETY: caller guarantees `avx2` and all slices cover `bpr` blocks.
         unsafe {
-            let (q_lo, q_hi) = unpack_k6_i16x32(src);
-            let packed = _mm256_packs_epi16(q_lo, q_hi);
-            let ordered = _mm256_permute4x64_epi64::<0xD8>(packed);
-            _mm256_storeu_si256(dst as *mut __m256i, ordered);
+            let zero = _mm256_setzero_si256();
+            let shuf = _mm256_setr_epi8(
+                0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11, //
+                4, 5, 5, 6, 7, 8, 8, 9, 10, 11, 11, 12, 13, 14, 14, 15,
+            );
+            let m0 = _mm256_set1_epi32(0x0000_003F);
+            let m1 = _mm256_set1_epi32(0x0000_3F00);
+            let m2 = _mm256_set1_epi32(0x003F_0000);
+            let m3 = _mm256_set1_epi32(0x3F00_0000);
+            let sign_bit = _mm256_set1_epi8(0x20);
+            let mut sup = 0.0f32;
+            for b in 0..bpr {
+                if (b & 7) == 0 {
+                    sup = super::fp16_to_f32(*row_sup.get_unchecked(b >> 3));
+                }
+                let u6 = *row_sub.get_unchecked(b) & 0x3F;
+                let dst = dst_q.as_mut_ptr().add(b * super::BLOCK) as *mut __m256i;
+                if sup == 0.0 || u6 == 0 {
+                    *dst_s.get_unchecked_mut(b) = 0.0;
+                    _mm256_storeu_si256(dst, zero);
+                    continue;
+                }
+                *dst_s.get_unchecked_mut(b) = sup * (f32::from(u6) / 32.0);
+                let src = row_data.as_ptr().add(b * super::K6_BLOCK_BYTES);
+                let lo_in = _mm_loadu_si128(src as *const __m128i);
+                let hi_in = _mm_loadu_si128(src.add(8) as *const __m128i);
+                let raw = _mm256_set_m128i(hi_in, lo_in);
+                let w = _mm256_shuffle_epi8(raw, shuf);
+                let t0 = _mm256_and_si256(w, m0);
+                let t1 = _mm256_and_si256(_mm256_slli_epi32(w, 2), m1);
+                let t2 = _mm256_and_si256(_mm256_srli_epi32(w, 4), m2);
+                let t3 = _mm256_and_si256(_mm256_srli_epi32(w, 2), m3);
+                let u6_bytes = _mm256_or_si256(_mm256_or_si256(t0, t1), _mm256_or_si256(t2, t3));
+                let signed = _mm256_sub_epi8(_mm256_xor_si256(u6_bytes, sign_bit), sign_bit);
+                _mm256_storeu_si256(dst, signed);
+            }
         }
     }
 
@@ -501,7 +580,23 @@ mod avx2 {
         // SAFETY: caller checked `data` holds `out.len() * 24` bytes and `x` holds `out.len() * 32`.
         unsafe {
             for (b, o) in out.iter_mut().enumerate() {
-                let (q0, q1) = unpack_k6_i16x32(data.as_ptr().add(b * super::K6_BLOCK_BYTES));
+                let (q0, q1) = unpack_k6_i16x32_x4(data.as_ptr().add(b * super::K6_BLOCK_BYTES));
+                let base = b * super::BLOCK;
+                let x0 = load_i16x16(x.as_ptr().add(base));
+                let x1 = load_i16x16(x.as_ptr().add(base + 16));
+                let pair0 = _mm256_madd_epi16(_mm256_srai_epi16(q0, 2), x0);
+                let pair1 = _mm256_madd_epi16(_mm256_srai_epi16(q1, 2), x1);
+                *o = super::reduce_i32x8(_mm256_add_epi32(pair0, pair1));
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn dot_k6_blocks_x4(data: &[u8], x: &[i16], out: &mut [i32]) {
+        // SAFETY: caller checked `data` holds `out.len() * 24` bytes and `x` holds `out.len() * 32`.
+        unsafe {
+            for (b, o) in out.iter_mut().enumerate() {
+                let (q0, q1) = unpack_k6_i16x32_x4(data.as_ptr().add(b * super::K6_BLOCK_BYTES));
                 let base = b * super::BLOCK;
                 let x0 = load_i16x16(x.as_ptr().add(base));
                 let x1 = load_i16x16(x.as_ptr().add(base + 16));
@@ -625,7 +720,31 @@ mod vnni {
         unsafe {
             for (b, o) in out.iter_mut().enumerate() {
                 let (q0, q1) =
-                    super::avx2::unpack_k6_i16x32(data.as_ptr().add(b * super::K6_BLOCK_BYTES));
+                    super::avx2::unpack_k6_i16x32_x4(data.as_ptr().add(b * super::K6_BLOCK_BYTES));
+                let base = b * super::BLOCK;
+                let mut acc = _mm256_setzero_si256();
+                acc = dpwssd(
+                    acc,
+                    _mm256_srai_epi16(q0, 2),
+                    load_i16x16(x.as_ptr().add(base)),
+                );
+                acc = dpwssd(
+                    acc,
+                    _mm256_srai_epi16(q1, 2),
+                    load_i16x16(x.as_ptr().add(base + 16)),
+                );
+                *o = super::reduce_i32x8(acc);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,avxvnni")]
+    pub unsafe fn dot_k6_blocks_x4(data: &[u8], x: &[i16], out: &mut [i32]) {
+        // SAFETY: caller checked `data` holds `out.len() * 24` bytes and `x` holds `out.len() * 32`.
+        unsafe {
+            for (b, o) in out.iter_mut().enumerate() {
+                let (q0, q1) =
+                    super::avx2::unpack_k6_i16x32_x4(data.as_ptr().add(b * super::K6_BLOCK_BYTES));
                 let base = b * super::BLOCK;
                 let mut acc = _mm256_setzero_si256();
                 acc = dpwssd(acc, q0, load_i16x16(x.as_ptr().add(base)));
@@ -839,8 +958,9 @@ mod tests {
                 sub_scales[r * bpr + b] = u6;
                 let sup = super::fp16_to_f32(super_scales[r * sbpr + (b >> 3)]);
                 let blk_dst = &mut want_q[(r * bpr + b) * BLOCK..(r * bpr + b + 1) * BLOCK];
-                let src = &mut data[(r * bpr + b) * K6_BLOCK_BYTES..(r * bpr + b + 1) * K6_BLOCK_BYTES];
-                for i in 0..BLOCK {
+                let src =
+                    &mut data[(r * bpr + b) * K6_BLOCK_BYTES..(r * bpr + b + 1) * K6_BLOCK_BYTES];
+                for (i, dst) in blk_dst.iter_mut().enumerate().take(BLOCK) {
                     let val = (((b * 5 + i * 11 + r * 3) % 64) as i32) - 32;
                     let raw6 = (val as u8) & 0x3F;
                     let bit = i * 6;
@@ -849,7 +969,7 @@ mod tests {
                         src[(bit >> 3) + 1] |= raw6 >> (8 - (bit & 7));
                     }
                     if sup != 0.0 && u6 != 0 {
-                        blk_dst[i] = val as i8;
+                        *dst = val as i8;
                     }
                 }
                 want_s[r * bpr + b] = if sup == 0.0 || u6 == 0 {

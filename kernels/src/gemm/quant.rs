@@ -177,6 +177,28 @@ enum SignedWeights<'a> {
     K6(K6Weights<'a>),
 }
 
+impl<'a> SignedWeights<'a> {
+    fn row_slices<'b>(
+        &'b self,
+        i: usize,
+        blocks: usize,
+        qbuf: &'b mut [i8],
+        sbuf: &'b mut [f32],
+    ) -> (&'b [i8], &'b [f32]) {
+        let row_len = blocks * BLOCK;
+        match self {
+            SignedWeights::Int8(w) => (
+                &w.q[i * row_len..(i + 1) * row_len],
+                w.scale_row(i, blocks, sbuf),
+            ),
+            SignedWeights::K6(w) => {
+                decode_k6_row(&mut qbuf[..row_len], &mut sbuf[..blocks], w, i, blocks);
+                (&qbuf[..row_len], &sbuf[..blocks])
+            }
+        }
+    }
+}
+
 /// Raw `k6` payload viewed in place: `rows * blocks * 24` packed bytes,
 /// `f16` super-scales (`1` per `8` blocks), and `u6` sub-scales (`1` per block).
 fn raw_k6<'a>(w: &QuantMat<'a>) -> Option<K6Weights<'a>> {
@@ -196,9 +218,9 @@ fn raw_k6<'a>(w: &QuantMat<'a>) -> Option<K6Weights<'a>> {
                 .scale_off
                 .checked_add(layout.scale_count.checked_mul(2)?)?,
     )?;
-    let sub_scales = w.raw.get(
-        layout.sub_scale_off..layout.sub_scale_off.checked_add(layout.sub_scale_count)?,
-    )?;
+    let sub_scales = w
+        .raw
+        .get(layout.sub_scale_off..layout.sub_scale_off.checked_add(layout.sub_scale_count)?)?;
     let sbpr = layout.blocks_per_row.div_ceil(8);
     if data.len() < w.rows * layout.blocks_per_row * K6_BLOCK_BYTES
         || scale_bytes.len() < w.rows * sbpr * 2
@@ -1242,8 +1264,15 @@ fn cached_range(
     let (mut k6_qbuf, mut k6_sbuf) = match weights {
         SignedWeights::Int8(_) => (Vec::new(), Vec::new()),
         SignedWeights::K6(_) => {
-            let max_rows = if n % 4 != 0 && cpu::features().avx2 { 8 } else { 2 };
-            (vec![0i8; max_rows * row_len], vec![0.0f32; max_rows * blocks])
+            let max_rows = if !n.is_multiple_of(4) && cpu::features().avx2 {
+                8
+            } else {
+                2
+            };
+            (
+                vec![0i8; max_rows * row_len],
+                vec![0.0f32; max_rows * blocks],
+            )
         }
     };
     let grouped = n / 4 * 4;
@@ -1297,16 +1326,7 @@ fn cached_range(
             i += 2;
         }
         if i < i1 {
-            let (wi, si): (&[i8], &[f32]) = match weights {
-                SignedWeights::Int8(w) => (
-                    &w.q[i * row_len..(i + 1) * row_len],
-                    w.scale_row(i, blocks, &mut sbuf0),
-                ),
-                SignedWeights::K6(w) => {
-                    decode_k6_row(&mut k6_qbuf[..row_len], &mut sbuf0, &w, i, blocks);
-                    (&k6_qbuf[..row_len], &sbuf0)
-                }
-            };
+            let (wi, si) = weights.row_slices(i, blocks, &mut k6_qbuf, &mut sbuf0);
             single_row_fold(dst, ld, rows, wi, si, 0..grouped, blocks, i - i0);
         }
     }
@@ -1390,16 +1410,7 @@ fn cached_range(
             }
         }
         while i < i1 {
-            let (wi, si): (&[i8], &[f32]) = match weights {
-                SignedWeights::Int8(w) => (
-                    &w.q[i * row_len..(i + 1) * row_len],
-                    w.scale_row(i, blocks, &mut sbuf0),
-                ),
-                SignedWeights::K6(w) => {
-                    decode_k6_row(&mut k6_qbuf[..row_len], &mut sbuf0, &w, i, blocks);
-                    (&k6_qbuf[..row_len], &sbuf0)
-                }
-            };
+            let (wi, si) = weights.row_slices(i, blocks, &mut k6_qbuf, &mut sbuf0);
             single_row_fold(dst, ld, rows, wi, si, grouped..n, blocks, i - i0);
             i += 1;
         }
@@ -2849,7 +2860,11 @@ mod tests {
             let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
             assert_eq!(bits(&got), bits(&want), "serial {dtype} rows={rows} n={n}");
             matmat_quant(&mut got, &raw_w, &x, n);
-            assert_eq!(bits(&got), bits(&want), "parallel {dtype} rows={rows} n={n}");
+            assert_eq!(
+                bits(&got),
+                bits(&want),
+                "parallel {dtype} rows={rows} n={n}"
+            );
         }
     }
 
@@ -3156,7 +3171,16 @@ mod tests {
                 for (i0, i1) in [(0, wrows), (wrows / 3, wrows)] {
                     let ld = i1 - i0;
                     let mut got = vec![f32::NAN; n * ld];
-                    cached_range(&mut got, ld, &rows, cache, n, blocks, i0, i1);
+                    cached_range(
+                        &mut got,
+                        ld,
+                        &rows,
+                        SignedWeights::Int8(cache),
+                        n,
+                        blocks,
+                        i0,
+                        i1,
+                    );
                     for r in 0..n {
                         for i in i0..i1 {
                             let mut want = 0.0f32;

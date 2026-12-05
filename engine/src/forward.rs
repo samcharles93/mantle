@@ -51,7 +51,7 @@ use mantle_kernels::gemm::quant::{
 };
 use mantle_kernels::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
 use mantle_kernels::quant::BLOCK;
-use mantle_kernels::quant::{QuantVec, WScales};
+use mantle_kernels::quant::{K6Weights, QuantVec, WScales};
 use mantle_kernels::{bf16, cpu, parallel};
 use mantle_ops::activations::{fast_softcap, sigmoid, silu, softcapped_swiglu, softplus};
 use mantle_ops::attn::{AttnContext, run_attn_heads, run_attn_heads_slice};
@@ -3962,22 +3962,10 @@ pub(crate) fn matvec(
             Ok(())
         }
         Weight::QuantRaw { mat, .. } if !is_packed4_dtype(mat.dtype) => {
-            // The on-disk block layout is already `blocks * 32` int8 per row
-            // followed by `blocks` f16 scales, which is the arrangement the
-            // cached kernel folds, so it can be read in place: same int8
-            // blocks, same scale values after an exact widening, same fold
-            // order, no private copy.
-            if !cpu::features().avx2 {
-                return Err(unsupported(name, "quantized matvec needs AVX2"));
-            }
+            // Raw in-place decode supports `q8` and `k6` directly from the
+            // mapping with no resident int8 copy.
             let layout = quant_layout(mat.rows, mat.cols, mat.dtype, mat.raw().len())
                 .map_err(|message| shape_error(name, message))?;
-            if layout.family != Family::Q || layout.bits != 8 {
-                return Err(unsupported(
-                    name,
-                    format!("on-disk decode for {} is not ported", mat.dtype),
-                ));
-            }
             let bpr = layout.blocks_per_row;
             if bpr == 0 || bpr * 32 != cols {
                 return Err(shape_error(
@@ -3985,15 +3973,6 @@ pub(crate) fn matvec(
                     format!("{bpr} blocks per row do not cover {cols} columns"),
                 ));
             }
-            let raw = mat.raw();
-            let data = raw
-                .get(layout.data_off..layout.data_off + layout.data_bytes)
-                .and_then(bytes_as_i8)
-                .ok_or_else(|| shape_error(name, "int8 block data out of range"))?;
-            let scales = raw
-                .get(layout.scale_off..layout.scale_off + layout.scale_count * 2)
-                .and_then(bytes_as_u16)
-                .ok_or_else(|| shape_error(name, "block scales out of range"))?;
             let n16 = bpr * 32;
             if quant_q16.len() < n16 || quant_scales.len() < bpr {
                 return Err(shape_error(name, "activation quant scratch too small"));
@@ -4013,8 +3992,31 @@ pub(crate) fn matvec(
                 q16,
                 scales: activation_scales,
             };
-            parallel::quant_matvec(dst, data, WScales::F16(scales), bpr, &qx, cols);
-            Ok(())
+            if layout.family == Family::Q && layout.bits == 8 {
+                if !cpu::features().avx2 {
+                    return Err(unsupported(name, "quantized matvec needs AVX2"));
+                }
+                let raw = mat.raw();
+                let data = raw
+                    .get(layout.data_off..layout.data_off + layout.data_bytes)
+                    .and_then(bytes_as_i8)
+                    .ok_or_else(|| shape_error(name, "int8 block data out of range"))?;
+                let scales = raw
+                    .get(layout.scale_off..layout.scale_off + layout.scale_count * 2)
+                    .and_then(bytes_as_u16)
+                    .ok_or_else(|| shape_error(name, "block scales out of range"))?;
+                parallel::quant_matvec(dst, data, WScales::F16(scales), bpr, &qx, cols);
+                Ok(())
+            } else if layout.family == Family::K && layout.bits == 6 {
+                let k6 = raw_k6_weights(name, mat)?;
+                parallel::quant_matvec_k6(dst, &k6, bpr, &qx, cols);
+                Ok(())
+            } else {
+                Err(unsupported(
+                    name,
+                    format!("on-disk decode for {} is not ported", mat.dtype),
+                ))
+            }
         }
         Weight::QuantRaw { mat, .. } if !is_packed4_dtype(mat.dtype) => {
             // Decoded straight from the mapping, so the payload only has to
@@ -4033,6 +4035,34 @@ pub(crate) fn matvec(
             "uncached quantized matvec is not ported for this dtype",
         )),
     }
+}
+
+fn raw_k6_weights<'a>(
+    name: &str,
+    mat: &'a crate::model::Mat,
+) -> Result<K6Weights<'a>, ForwardError> {
+    let layout = quant_layout(mat.rows, mat.cols, mat.dtype, mat.raw().len())
+        .map_err(|message| shape_error(name, message))?;
+    if layout.family != Family::K || layout.bits != 6 {
+        return Err(unsupported(name, format!("expected k6, got {}", mat.dtype)));
+    }
+    let raw = mat.raw();
+    let data = raw
+        .get(layout.data_off..layout.data_off + layout.data_bytes)
+        .ok_or_else(|| shape_error(name, "k6 packed data out of range"))?;
+    let super_scales = raw
+        .get(layout.scale_off..layout.scale_off + layout.scale_count * 2)
+        .and_then(bytes_as_u16)
+        .ok_or_else(|| shape_error(name, "k6 super scales out of range"))?;
+    let sub_scales = raw
+        .get(layout.sub_scale_off..layout.sub_scale_off + layout.sub_scale_count)
+        .ok_or_else(|| shape_error(name, "k6 sub scales out of range"))?;
+    Ok(K6Weights {
+        data,
+        super_scales,
+        sub_scales,
+        super_blocks_per_row: layout.blocks_per_row.div_ceil(8),
+    })
 }
 
 /// One matvec through the shared kernel, with the scratch the towers size once
@@ -4199,6 +4229,49 @@ fn matvec_group<const N: usize>(
         let slices = take_dst!();
         return matvec_packed4_group(slices, refs, x)
             .map_err(|message| shape_error(weight[0].name(), message));
+    }
+
+    // Raw `k6` path: quantise activation once and read packed k6 from mapping.
+    if N >= 2
+        && weight
+            .iter()
+            .all(|w| matches!(w, Weight::QuantRaw { mat, .. } if mat.dtype == DType::K6))
+    {
+        let cols = weight[0].cols();
+        let bpr = cols / BLOCK;
+        if bpr > 0 && bpr * BLOCK == cols && weight.iter().all(|w| w.cols() == cols) {
+            let n16 = bpr * BLOCK;
+            if quant_q16.len() < n16 || quant_scales.len() < bpr {
+                return Err(shape_error(
+                    weight[0].name(),
+                    "activation quant scratch too small",
+                ));
+            }
+            let mut k6s = Vec::with_capacity(N);
+            for w in &weight {
+                k6s.push(raw_k6_weights(w.name(), w.mat())?);
+            }
+            let k6_arr: [K6Weights<'_>; N] = k6s.try_into().expect("N elements");
+            let q16 = &mut quant_q16[..n16];
+            let activation_scales = &mut quant_scales[..bpr];
+            quantize_activation_blocks(
+                x,
+                bpr,
+                activation_scales,
+                QuantOutputs {
+                    q16: Some(q16),
+                    ..Default::default()
+                },
+            );
+            let qx = QuantVec {
+                q16,
+                scales: activation_scales,
+            };
+            crate::taps::record_group(&weight, x);
+            let slices = take_dst!();
+            parallel::quant_matvec_k6_group(slices, k6_arr, bpr, &qx, cols);
+            return Ok(());
+        }
     }
 
     // Load-time int8 cache path: quantise the activation once, then one split.
