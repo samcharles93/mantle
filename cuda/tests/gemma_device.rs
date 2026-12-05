@@ -143,7 +143,7 @@ fn gemma_device_matches_cpu_per_layer() {
         };
         let mut device = match DeviceModel::load(Cuda::new().expect("device"), &path, &options) {
             Ok(model) => model,
-            Err(DeviceError::InsufficientVram { needed, free }) => {
+            Err(DeviceError::InsufficientVram { needed, free, .. }) => {
                 mantle_testkit::skip!(
                     "skipping {}: resident plan needs {needed} bytes, {free} free",
                     case.name

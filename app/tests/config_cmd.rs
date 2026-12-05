@@ -28,7 +28,7 @@ const INITIAL: &str = "models_dir: ~/models/mcf\n\
                        top_p: null\n\
                        min_p: 0.05\n\
                        repeat_penalty: null\n\
-                       max_context: 4096\n\
+                       max_context: null\n\
                        steps: -1\n\
                        seed: null\n\
                        backend: auto\n";

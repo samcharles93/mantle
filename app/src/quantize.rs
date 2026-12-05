@@ -132,8 +132,6 @@ impl From<std::io::Error> for QuantizeError {
 
 /// Arguments for `mantle quantize`.
 #[derive(Args, Debug)]
-#[command(group(clap::ArgGroup::new("input-arg").args(["input_pos", "input"]).required(true)))]
-#[command(group(clap::ArgGroup::new("output-arg").args(["output_pos", "output"])))]
 pub struct QuantizeArgs {
     /// Input .mcf path
     #[arg(index = 1, value_name = "INPUT")]
@@ -188,8 +186,17 @@ pub struct QuantizeArgs {
 
 /// Runs `mantle quantize`.
 pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
-    let input = crate::required(args.input_pos.take(), args.input.take());
-    let output = crate::either(args.output_pos.take(), args.output.take());
+    let mut free = crate::Positionals::new(
+        "quantize",
+        [args.input_pos.take(), args.output_pos.take()]
+            .into_iter()
+            .flatten(),
+    );
+    let input = free
+        .require(args.input.take(), "INPUT", "--input")
+        .map_err(QuantizeError::invalid)?;
+    let output = free.fill(args.output.take());
+    free.finish().map_err(QuantizeError::invalid)?;
     let (out_path, defaulted) = resolve_quant_out(&input, output.as_deref())
         .map_err(|err| err.prefixed("quantize: resolve output: "))?;
     if defaulted {

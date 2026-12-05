@@ -217,7 +217,12 @@ impl DeviceModel {
             }
             // A recurrent layer has no attention block, but the batched FFN
             // still runs whole-buffer kernels on `n * max_ffn` scratch.
-            if layer.ffn_width != dims.max_ffn {
+            let Some(ffn) = layer.ffn.dense() else {
+                return Some(format!(
+                    "layer {index}: host-routed experts run token by token"
+                ));
+            };
+            if ffn.width != dims.max_ffn {
                 return Some(format!(
                     "layer {index}: FFN width differs from the model maximum"
                 ));
@@ -842,6 +847,10 @@ fn scales_of(weight: &Resident) -> Result<&DeviceBuffer, DeviceError> {
 /// The FFN half of a layer over the whole batch: up, gate, SiLU multiply, down.
 fn run_ffn_batch(gemm: &Gemm, batch: &mut Batch, layer: &DeviceLayer) -> Result<(), DeviceError> {
     let n = batch.n;
+    let ffn = layer
+        .ffn
+        .dense()
+        .ok_or_else(|| shape("ffn", "a host-routed layer has no device FFN"))?;
     let Batch {
         normed,
         down,
@@ -851,10 +860,10 @@ fn run_ffn_batch(gemm: &Gemm, batch: &mut Batch, layer: &DeviceLayer) -> Result<
         gemm: scratch,
         ..
     } = batch;
-    gemm.project(scratch, &layer.ffn_up, normed, up, n)?;
-    gemm.project(scratch, &layer.ffn_gate, normed, ffn_gate, n)?;
+    gemm.project(scratch, &ffn.up, normed, up, n)?;
+    gemm.project(scratch, &ffn.gate, normed, ffn_gate, n)?;
     silu_mul(gemm.cuda, act, ffn_gate, up)?;
-    gemm.project(scratch, &layer.ffn_down, act, down, n)
+    gemm.project(scratch, &ffn.down, act, down, n)
 }
 
 /// The short-conv block over the whole batch: in-projection, causal conv over

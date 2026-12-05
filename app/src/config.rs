@@ -40,7 +40,6 @@ impl Config {
         Self {
             models_dir: "~/models/mcf".to_string(),
             min_p: Some(0.05),
-            max_context: Some(4096),
             steps: Some(-1),
             backend: "auto".to_string(),
             ..Self::default()
@@ -176,7 +175,7 @@ pub fn apply_run_config(cli: &mut RunArgs, cfg: &Config, is_set: impl Fn(&str) -
         .and_then(|value| usize::try_from(value).ok())
         && !is_set("max_context")
     {
-        cli.max_context = value;
+        cli.max_context = Some(value);
     }
     if let Some(value) = cfg.steps
         && !is_set("steps")

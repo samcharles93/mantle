@@ -55,6 +55,23 @@ impl Runner {
         }
     }
 
+    /// Bytes of KV cache the model holds once `context` positions are stored,
+    /// from whichever caches this architecture's driver owns.
+    pub fn kv_cache_bytes(&self, context: usize) -> Option<usize> {
+        match self {
+            Self::Dense(model) => model.instance().kv_cache_bytes(context),
+            Self::Inkling(model) => model.kv_cache_bytes(context),
+        }
+    }
+
+    /// Lowers the context limit before generation; never raises it.
+    pub fn limit_context(&mut self, context: usize) {
+        match self {
+            Self::Dense(model) => model.limit_context(context),
+            Self::Inkling(model) => model.limit_context(context),
+        }
+    }
+
     /// The dense decoder, for the per-token trace that only it implements.
     pub fn dense_mut(&mut self) -> Option<&mut DenseModel> {
         match self {

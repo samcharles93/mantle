@@ -226,6 +226,68 @@ fn detect_lfm3_names_and_keeps_lfm2() {
 }
 
 #[test]
+fn detect_lfm2_moe_names() {
+    // The MoE gate rejects most routed configs; lfm2_moe is one of the ones
+    // that gets through, and it must not fall through to plain lfm2.
+    for (model_type, architectures) in [
+        ("lfm2_moe", vec![]),
+        ("lfm2", vec!["Lfm2MoeForCausalLM"]),
+        ("lfm2moe", vec![]),
+    ] {
+        let mut config = cfg(model_type, &architectures);
+        config.num_experts = 32;
+        config.num_experts_per_tok = 4;
+        let spec = detect_arch(&mut config).expect("detect lfm2_moe");
+        assert_eq!(spec.name, "lfm2_moe", "{model_type} {architectures:?}");
+        assert_eq!(
+            spec.moe_router_score,
+            mantle_model::RouterScoreKind::ExactSigmoid
+        );
+        assert_eq!(spec.moe_activation, mantle_model::MoEActivationKind::Silu);
+        assert_eq!(
+            spec.moe_expert_layout,
+            mantle_model::MoEExpertLayout::Separate
+        );
+        assert_eq!(spec.moe_router_norm_eps, 1e-6);
+        assert!(spec.names.moe_shared_up.is_none(), "no shared experts");
+    }
+
+    let mut config = cfg("lfm2_moe", &[]);
+    let spec = detect_arch(&mut config).expect("detect");
+    let names = &spec.names;
+    let expert = |function: &Option<mantle_model::ExpertFn>| {
+        function.as_ref().expect("expert function")(2, 5)
+    };
+    let got = [
+        name(&names.moe_router, 2),
+        name(&names.moe_expert_bias, 2),
+        expert(&names.moe_expert_gate),
+        expert(&names.moe_expert_up),
+        expert(&names.moe_expert_down),
+        name(&names.ffn_gate, 2),
+        name(&names.ffn_up, 2),
+        name(&names.ffn_down, 2),
+        name(&names.short_conv_kernel, 2),
+        listing(&names.q_norm_candidates, 2)[0].clone(),
+        names.output_norm.clone(),
+    ];
+    let want = [
+        "model.layers.2.feed_forward.gate.weight",
+        "model.layers.2.feed_forward.expert_bias",
+        "model.layers.2.feed_forward.experts.5.w1.weight",
+        "model.layers.2.feed_forward.experts.5.w3.weight",
+        "model.layers.2.feed_forward.experts.5.w2.weight",
+        "model.layers.2.feed_forward.w1.weight",
+        "model.layers.2.feed_forward.w3.weight",
+        "model.layers.2.feed_forward.w2.weight",
+        "model.layers.2.conv.conv.weight",
+        "model.layers.2.self_attn.q_layernorm.weight",
+        "model.embedding_norm.weight",
+    ];
+    assert_eq!(got, want);
+}
+
+#[test]
 fn layer_zero_tail_rope() {
     let raw = br#"{
         "model_type": "lfm3", "hidden_size": 2048, "num_attention_heads": 16, "head_dim": 128,

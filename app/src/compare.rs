@@ -23,9 +23,6 @@ use crate::{BackendRequest, Engine, prepare_model};
 
 /// Arguments for `mantle compare`.
 #[derive(Args, Debug)]
-#[command(group(clap::ArgGroup::new("reference-arg").args(["reference_pos", "reference"]).required(true)))]
-#[command(group(clap::ArgGroup::new("text-file-arg").args(["text_file_pos", "text_file"]).required(true)))]
-#[command(group(clap::ArgGroup::new("candidates-arg").args(["model_pos", "model"]).required(true)))]
 pub struct CompareArgs {
     /// Reference .mcf file
     #[arg(index = 1, value_name = "REF")]
@@ -98,11 +95,20 @@ struct PositionLogProbs {
 
 /// Runs `mantle compare`.
 pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let mut free = crate::Positionals::new(
+        "compare",
+        args.reference_pos
+            .take()
+            .into_iter()
+            .chain(args.text_file_pos.take())
+            .chain(std::mem::take(&mut args.model_pos)),
+    );
+    let reference = free.require(args.reference.take(), "REF", "--ref")?;
+    let text_file = free.require(args.text_file.take(), "TEXT_FILE", "--text-file")?;
+    args.model.extend(free.rest());
     if args.model.is_empty() {
-        args.model = std::mem::take(&mut args.model_pos);
+        return Err("compare: missing MODEL (or --model)".into());
     }
-    let reference = crate::required(args.reference_pos.take(), args.reference.take());
-    let text_file = crate::required(args.text_file_pos.take(), args.text_file.take());
     let text = std::fs::read_to_string(&text_file)
         .map_err(|e| format!("compare: {}: {e}", text_file.display()))?;
     if args.max_tokens < 2 {
@@ -240,7 +246,7 @@ fn load(
             model: path,
             tokenizer_paths: &paths,
             backend,
-            max_context,
+            max_context: Some(max_context),
             cpu_only: None,
         },
         &load_opts,

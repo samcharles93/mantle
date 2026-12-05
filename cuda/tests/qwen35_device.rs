@@ -61,7 +61,7 @@ fn load_pair(path: &Path, max_context: usize) -> Option<(DeviceModel, CpuModel)>
     };
     let device = match DeviceModel::load(cuda, path, &dev_opts) {
         Ok(m) => m,
-        Err(DeviceError::InsufficientVram { needed, free }) => {
+        Err(DeviceError::InsufficientVram { needed, free, .. }) => {
             mantle_testkit::skip!(
                 "skipping {}: needs {needed} bytes, {free} free",
                 path.display()

@@ -1,10 +1,10 @@
-//! Per-token forward pass for the dense and LFM2/LFM3 hybrid decoders.
+//! Per-token forward pass for the dense, LFM2/LFM3 hybrid and routed decoders.
 //!
 //! Port of `forwardTokenState` (`internal/backend/simd/runtime.go:68`), the
 //! decoder loop it calls (`runtime_decode.go:99`), the dense bodies of
-//! `Attention` (`attn.go:98`) and `FFN` (`ffn.go:18`), and the recurrent
-//! `ShortConv` block (`shortconv.go:9`). MoE and multi-modal branches are
-//! outside this unit and the loader rejects such models before they reach here.
+//! `Attention` (`attn.go:98`) and `FFN` (`ffn.go:18`), the recurrent
+//! `ShortConv` block (`shortconv.go:9`) and the routed `MoE` block
+//! (`moe.go:30`). Multi-modal branches are outside this unit.
 //!
 //! # Order of operations
 //!
@@ -437,6 +437,12 @@ impl Model {
 
     pub fn max_context(&self) -> usize {
         self.instance.max_context
+    }
+
+    /// Lowers the context limit; never raises it. The caches grow in pages as
+    /// positions arrive, so a lower limit bounds them without reallocating.
+    pub(crate) fn limit_context(&mut self, context: usize) {
+        self.instance.max_context = self.instance.max_context.min(context.max(1));
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -3201,7 +3207,7 @@ pub struct MoeScratch<'a> {
 
 /// The widest expert (and shared-expert) activation a block needs, and the
 /// gate/up width the stacked layout writes.
-pub(crate) fn moe_scratch_widths(block: &MoELayer) -> (usize, usize) {
+pub fn moe_scratch_widths(block: &MoELayer) -> (usize, usize) {
     let shared = block
         .shared
         .as_ref()
@@ -3285,6 +3291,7 @@ pub fn moe_block(
         &block.expert_bias.values,
         top_k,
         block.route_scale,
+        block.norm_eps,
         block.router_score,
         &mut scratch.indices[..top_k],
         &mut scratch.weights[..top_k],
@@ -3317,6 +3324,34 @@ pub fn moe_block(
                 for (value, expert_value) in out.iter_mut().zip(&scratch.expert_out[..hidden]) {
                     *value += weight * expert_value;
                 }
+            }
+            // A probe scores every expert, but the router can pass one over for
+            // the whole sample text. Every expert in the layer reads this same
+            // input, so an expert still missing rows runs here with its output
+            // discarded and its matvec inputs kept as off-route rows. Outside a
+            // capture `wants_off_route` is false and nothing runs.
+            for expert in expert_list {
+                if !(crate::taps::wants_off_route(expert.up.name())
+                    || crate::taps::wants_off_route(expert.gate.name())
+                    || crate::taps::wants_off_route(expert.down.name()))
+                {
+                    continue;
+                }
+                let _tier = crate::taps::OffRoute::begin();
+                let width = expert.up.rows();
+                ffn_project(
+                    &mut scratch.expert_out[..hidden],
+                    &expert.up,
+                    &expert.gate,
+                    &expert.down,
+                    x,
+                    &mut scratch.up[..width],
+                    &mut scratch.gate[..width],
+                    &mut scratch.act[..width],
+                    block.activation,
+                    quant_q16,
+                    quant_scales,
+                )?;
             }
         }
         MoEExperts::Interleaved(stacked) => {
@@ -3598,6 +3633,7 @@ pub(crate) fn moe_block_seq(
             &block.expert_bias.values,
             top_k,
             block.route_scale,
+            block.norm_eps,
             block.router_score,
             &mut indices[..limit],
             &mut weights[..limit],
@@ -5600,6 +5636,7 @@ mod tests {
                 router_score: block.router_score,
                 top_k: block.top_k,
                 route_scale: block.route_scale,
+                norm_eps: block.norm_eps,
             };
             let (halves_out, ..) = run_moe_seq(&halves_block, &normed, seq, experts, top_k, hidden);
             let mut halves_conv = vec![0.0f32; seq * hidden];
@@ -5655,6 +5692,196 @@ mod tests {
                 "layer {layer} halves-layout error {layout_error:.3e} is not above the tolerance"
             );
         }
+    }
+
+    fn lfm2_moe_oracle_path(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../oracle/lfm2_moe")
+            .join(name)
+    }
+
+    /// Collects the residual stream after every decoder layer for one token.
+    #[derive(Default)]
+    struct ResidualSink {
+        rows: Vec<Vec<f32>>,
+    }
+
+    impl TraceSink for ResidualSink {
+        fn hidden_state(&mut self, layer: i32, values: &[f32]) {
+            if layer >= 0 {
+                self.rows.push(values.to_vec());
+            }
+        }
+    }
+
+    /// LFM2-MoE against the tiny reference: the per-expert gate/up/down layout,
+    /// the exact-sigmoid router with its selection bias and scale, the dense
+    /// FFN below `num_dense_layers` and the routed block above it, end to end
+    /// through the production loader and token loop.
+    #[test]
+    fn lfm2_moe_matches_the_tiny_oracle() {
+        let container = lfm2_moe_oracle_path("tiny-model/tiny.mcf");
+        assert!(
+            container.exists(),
+            "fixture missing: {}",
+            container.display()
+        );
+        let reference = lfm2_moe_oracle_path("tiny.json");
+        let raw = std::fs::read(&reference)
+            .unwrap_or_else(|error| panic!("{}: {error}", reference.display()));
+        let doc: serde_json::Value = serde_json::from_slice(&raw).expect("tiny.json");
+        let cfg = &doc["config"];
+        let hidden = cfg["hidden_size"].as_u64().expect("hidden") as usize;
+        let experts = cfg["num_experts"].as_u64().expect("experts") as usize;
+        let top_k = cfg["num_experts_per_tok"].as_u64().expect("top_k") as usize;
+        let layers = cfg["num_hidden_layers"].as_u64().expect("layers") as usize;
+        let dense_layers = cfg["num_dense_layers"].as_u64().expect("dense") as usize;
+        let route_scale = cfg["routed_scaling_factor"].as_f64().expect("scale") as f32;
+        let input_ids: Vec<i32> = doc["input_ids"][0]
+            .as_array()
+            .expect("input_ids")
+            .iter()
+            .map(|id| id.as_i64().expect("token") as i32)
+            .collect();
+        let seq = input_ids.len();
+        const TOL: f32 = 1e-5;
+
+        let opened = crate::loader::open_container(&container).expect("open container");
+        let spec = &opened.spec;
+        let model = &opened.model;
+        assert_eq!(spec.name, "lfm2_moe", "arch dispatch");
+        assert_eq!(
+            spec.moe_router_score,
+            mantle_model::RouterScoreKind::ExactSigmoid,
+            "the reference router sigmoid is exact"
+        );
+        assert_eq!(
+            spec.moe_expert_layout,
+            mantle_model::MoEExpertLayout::Separate,
+            "one gate/up/down tensor per expert"
+        );
+        assert_eq!(opened.config.num_dense_layers as usize, dense_layers);
+        assert_eq!(opened.config.num_experts_per_tok as usize, top_k);
+        assert!(
+            (opened.config.route_scale as f32 - route_scale).abs() < 1e-6,
+            "routed_scaling_factor must reach route_scale, got {}",
+            opened.config.route_scale
+        );
+
+        // The routed layers carry no dense FFN and the dense ones carry no
+        // routed block: the two are chosen by index, not by what is present.
+        let opts = crate::loader::LoadOptions::default();
+        let instance = crate::loader::load_model(&container, 0, &opts).expect("load model");
+        for (layer, loaded) in instance.layers.iter().enumerate().take(layers) {
+            assert_eq!(
+                loaded.moe.is_some(),
+                layer >= dense_layers,
+                "layer {layer}: routed block presence"
+            );
+            assert_eq!(
+                loaded.ffn_up.is_some(),
+                layer < dense_layers,
+                "layer {layer}: dense FFN presence"
+            );
+        }
+
+        // The routed block on its own, fed the reference's normed block input.
+        for (slot, layer) in (dense_layers..layers).enumerate() {
+            let block = crate::loader::load_moe_layer(model, &opened.config, spec, layer, &opts)
+                .expect("moe block");
+            let normed = oracle_values(&doc["ffn"][layer]["input"]);
+            let want_out = oracle_values(&doc["ffn"][layer]["output"]);
+            let (out, logits, indices, weights) =
+                run_moe_seq(&block, &normed, seq, experts, top_k, hidden);
+            let block_diff = mantle_testkit::max_abs_diff_checked(&out, &want_out, "block output");
+
+            let router = &doc["routers"][slot];
+            let logits_diff = mantle_testkit::max_abs_diff_checked(
+                &logits,
+                &oracle_values(&router["logits"]),
+                "router logits",
+            );
+            let want_selection = captured_selection(router, seq, top_k);
+            let got_selection = sorted_selection(&indices, &weights, top_k);
+            let mut weight_diff = 0.0f32;
+            for (want, got) in want_selection.iter().zip(&got_selection) {
+                let want_ids: Vec<u32> = want.iter().map(|pair| pair.0).collect();
+                let got_ids: Vec<u32> = got.iter().map(|pair| pair.0).collect();
+                assert_eq!(want_ids, got_ids, "layer {layer} selected experts");
+                for ((_, want_weight), (_, got_weight)) in want.iter().zip(got) {
+                    weight_diff = weight_diff.max((want_weight - got_weight).abs());
+                }
+            }
+            println!(
+                "lfm2_moe layer {layer}: logits {logits_diff:.3e}, weights {weight_diff:.3e}, \
+                 block {block_diff:.3e}"
+            );
+            assert!(
+                logits_diff < TOL,
+                "layer {layer} router logits {logits_diff:.3e}"
+            );
+            assert!(
+                weight_diff < TOL,
+                "layer {layer} routing weights {weight_diff:.3e}"
+            );
+            assert!(
+                block_diff < TOL,
+                "layer {layer} block output {block_diff:.3e}"
+            );
+
+            // The fixture has to be able to see the choices it gates. Drop the
+            // selection bias: the routed experts move by orders of magnitude
+            // more than the tolerance if the bias is ignored. The exact sigmoid
+            // is not in that class: the fast approximation is within ~2e-6
+            // relative, which normalisation shrinks below f32 noise on a 6-expert
+            // router, so it is printed rather than asserted here.
+            let mut dropped = block.clone();
+            dropped.expert_bias.values = vec![0.0; experts];
+            let (no_bias, ..) = run_moe_seq(&dropped, &normed, seq, experts, top_k, hidden);
+            let bias_error =
+                mantle_testkit::max_abs_diff_checked(&no_bias, &want_out, "no selection bias");
+            dropped = block.clone();
+            dropped.router_score = mantle_ops::routing::RouterScore::FastSigmoid;
+            let (fast, ..) = run_moe_seq(&dropped, &normed, seq, experts, top_k, hidden);
+            let fast_error = mantle_testkit::max_abs_diff_checked(&fast, &want_out, "fast sigmoid");
+            println!(
+                "lfm2_moe layer {layer}: no bias {bias_error:.3e}, fast sigmoid {fast_error:.3e}"
+            );
+            assert!(
+                TOL < bias_error,
+                "layer {layer}: zeroing the bias moved the block by {bias_error:.3e}, so the \
+                 fixture cannot gate the bias"
+            );
+        }
+
+        // The whole decode loop: every layer's residual at every position.
+        let mut model = Model::new(instance).expect("model");
+        let mut worst = 0.0f32;
+        let mut logits = Vec::new();
+        for (position, &token) in input_ids.iter().enumerate() {
+            let mut sink = ResidualSink::default();
+            logits = model
+                .forward_token_with_trace(token, &mut sink)
+                .expect("forward token");
+            assert_eq!(sink.rows.len(), layers, "position {position}: taps");
+            for (layer, row) in sink.rows.iter().enumerate() {
+                let want = oracle_values(&doc["layers"][layer]["output"][0][position]);
+                let diff = mantle_testkit::max_abs_diff_checked(
+                    row,
+                    &want,
+                    &format!("layer {layer} position {position}"),
+                );
+                worst = worst.max(diff);
+                assert!(
+                    diff < TOL,
+                    "layer {layer} position {position}: residual {diff:.3e}"
+                );
+            }
+        }
+        let want_logits = oracle_values(&doc["logits"][0][seq - 1]);
+        let logits_diff = mantle_testkit::max_abs_diff_checked(&logits, &want_logits, "logits");
+        println!("lfm2_moe residual {worst:.3e}, final logits {logits_diff:.3e}");
+        assert!(logits_diff < TOL, "final logits {logits_diff:.3e}");
     }
 
     fn synthetic_f32(rows: usize, cols: usize) -> Vec<u8> {
@@ -5718,6 +5945,7 @@ mod tests {
             router_score: mantle_ops::routing::RouterScore::FastSigmoid,
             top_k,
             route_scale: 8.0,
+            norm_eps: 0.0,
         };
         let x = vec![0.01f32; hidden];
         let mut quant_q16: Vec<i16> = Vec::new();
@@ -5982,6 +6210,7 @@ mod tests {
             router_score: mantle_ops::routing::RouterScore::FastSigmoid,
             top_k,
             route_scale: 1.0,
+            norm_eps: 0.0,
         };
 
         let native_block = make_block(StackedMat::Native(gu_native), StackedMat::Native(dn_native));
@@ -6095,6 +6324,7 @@ mod tests {
             router_score: mantle_ops::routing::RouterScore::FastSigmoid,
             top_k,
             route_scale: 1.0,
+            norm_eps: 0.0,
         };
 
         let mut x_seq = vec![0.0f32; seq * hidden];
@@ -6268,6 +6498,7 @@ mod tests {
                 router_score: mantle_ops::routing::RouterScore::FastSigmoid,
                 top_k,
                 route_scale: 1.0,
+                norm_eps: 0.0,
             };
 
             let (want, ..) = run_moe_seq(&block, &x_seq, seq, experts, top_k, hidden);

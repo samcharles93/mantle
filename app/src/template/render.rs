@@ -65,7 +65,7 @@ fn render_ported(opts: &RenderOptions<'_>) -> RenderResult {
 fn render_by_arch_default(opts: &RenderOptions<'_>) -> RenderResult {
     let arch = opts.arch.trim().to_lowercase();
     match arch.as_str() {
-        "lfm2" | "lfm3" | "lfm3_vl" | "lfm3_omni" => render_chatml(opts),
+        "lfm2" | "lfm2_moe" | "lfm3" | "lfm3_vl" | "lfm3_omni" => render_chatml(opts),
         "gemma" => render_gemma3(opts),
         "gemma3_text" | "gemma3" | "gemma3n_text" | "gemma3n" => render_gemma3(opts),
         "gemma4" => render_gemma4(opts),

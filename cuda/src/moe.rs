@@ -307,11 +307,12 @@ fn activate(
 /// sigmoid in the kernel rather than the fast one, so the device selects what the
 /// CPU selector selects.
 ///
-/// Two divergences from [`mantle_ops::select_routed_experts`] remain, neither
+/// Three divergences from [`mantle_ops::select_routed_experts`] remain, none
 /// reachable on a shipped model: a `top_k` above eight selects here where the CPU
-/// selector leaves its outputs untouched, and the slot order is the kernel's
+/// selector leaves its outputs untouched, the slot order is the kernel's
 /// descending argmax rather than the CPU's insertion sort, which agree whenever
-/// two experts do not score exactly equal.
+/// two experts do not score exactly equal, and the weights are normalised by the
+/// plain sum where the CPU selector adds the architecture's `norm_eps`.
 ///
 /// shortcut: the top-k indices round-trip to the host so each selected expert's
 /// matvec can be launched by index. Fuse the loop into one kernel when this path
@@ -516,6 +517,7 @@ mod tests {
             router_score: RouterScore::ExactSigmoid,
             top_k,
             route_scale: 1.0,
+            norm_eps: 0.0,
         };
 
         let x: Vec<f32> = (0..hidden)

@@ -157,6 +157,32 @@ fn unsupported_architecture_reports_the_names() {
 }
 
 #[test]
+fn lfm2_moe_aliases_and_router_flags() {
+    let raw = br#"{
+        "model_type": "lfm2_moe",
+        "num_experts": 32,
+        "num_experts_per_tok": 4,
+        "num_dense_layers": 2,
+        "moe_intermediate_size": 1792,
+        "routed_scaling_factor": 2.5,
+        "use_expert_bias": true
+    }"#;
+    let cfg = load_hf_config_bytes(raw).expect("load");
+    assert_eq!(cfg.route_scale, 2.5, "routed_scaling_factor is route_scale");
+    assert!(cfg.norm_topk_prob, "an absent norm_topk_prob normalises");
+    assert!(cfg.use_expert_bias);
+
+    let raw = br#"{"model_type": "lfm2_moe", "norm_topk_prob": false}"#;
+    let cfg = load_hf_config_bytes(raw).expect("load");
+    assert!(!cfg.norm_topk_prob, "the flag is read, not defaulted");
+
+    // The alias leaves an explicit route_scale alone.
+    let raw = br#"{"route_scale": 8.0, "routed_scaling_factor": 2.5}"#;
+    let cfg = load_hf_config_bytes(raw).expect("load");
+    assert_eq!(cfg.route_scale, 8.0);
+}
+
+#[test]
 fn detection_order_falcon_then_lfm_then_qwen_then_gemma() {
     for (model_type, want) in [
         ("falcon_h1", "falcon_h1"),
@@ -180,7 +206,7 @@ fn detection_order_falcon_then_lfm_then_qwen_then_gemma() {
 }
 
 #[test]
-fn moe_rejection_precedes_every_arch_except_afmoe_and_gemma4() {
+fn moe_rejection_precedes_every_arch_except_the_supported_ones() {
     let mut llama = mantle_model::HFConfig {
         model_type: "llama".to_string(),
         num_experts: 8,
@@ -220,6 +246,29 @@ fn moe_rejection_precedes_every_arch_except_afmoe_and_gemma4() {
         detect_arch(&mut dspark_moe),
         Err(ModelError::MoeUnsupported)
     ));
+
+    // LFM2-MoE is routed, so it is only reachable through the allowlist.
+    for model_type in ["lfm2_moe", "lfm2moe"] {
+        let mut lfm2_moe = mantle_model::HFConfig {
+            model_type: model_type.to_string(),
+            num_experts: 32,
+            ..mantle_model::HFConfig::default()
+        };
+        assert_eq!(
+            detect_arch(&mut lfm2_moe).expect("lfm2_moe").name,
+            "lfm2_moe"
+        );
+    }
+    let mut lfm2_moe_arch = mantle_model::HFConfig {
+        model_type: "lfm2".to_string(),
+        architectures: vec!["Lfm2MoeForCausalLM".to_string()],
+        num_experts: 32,
+        ..mantle_model::HFConfig::default()
+    };
+    assert_eq!(
+        detect_arch(&mut lfm2_moe_arch).expect("lfm2_moe").name,
+        "lfm2_moe"
+    );
 }
 
 #[test]

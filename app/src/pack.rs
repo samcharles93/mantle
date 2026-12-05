@@ -31,8 +31,6 @@ const PACK_OUT_DIR_ENV: &str = "MANTLE_PACK_OUT_DIR";
 
 /// Arguments for `mantle pack`.
 #[derive(Args, Debug)]
-#[command(group(clap::ArgGroup::new("input-arg").args(["input_pos", "input"]).required(true)))]
-#[command(group(clap::ArgGroup::new("output-arg").args(["output_pos", "output"])))]
 pub struct PackArgs {
     /// Model directory
     #[arg(index = 1, value_name = "INPUT")]
@@ -161,8 +159,17 @@ fn fail<T>(message: impl Into<String>) -> Result<T, PackError> {
 
 /// Runs `mantle pack`.
 pub fn run(mut args: PackArgs) -> Result<(), PackError> {
-    let input = crate::required(args.input_pos.take(), args.input.take());
-    let output = crate::either(args.output_pos.take(), args.output.take());
+    let mut free = crate::Positionals::new(
+        "pack",
+        [args.input_pos.take(), args.output_pos.take()]
+            .into_iter()
+            .flatten(),
+    );
+    let input = free
+        .require(args.input.take(), "INPUT", "--input")
+        .map_err(PackError)?;
+    let output = free.fill(args.output.take());
+    free.finish().map_err(PackError)?;
     let (out_path, defaulted) = resolve_pack_out(&input, output.as_deref())
         .map_err(|e| PackError(format!("pack: resolve output: {e}")))?;
     if defaulted {

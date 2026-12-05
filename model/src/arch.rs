@@ -16,9 +16,9 @@ use serde_json::Value;
 use crate::error::ModelError;
 use crate::modelspec::{
     ArchSpec, afmoe_spec, falcon_h1_spec, gemma_spec, gemma3_conditional_spec, gemma3_spec,
-    gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, inkling2_spec, lfm2_spec,
-    lfm3_omni_spec, lfm3_spec, lfm3_vl_spec, llama_spec, mistral_spec, mistral3_spec, qwen3_spec,
-    qwen35_spec, smol_lm3_spec,
+    gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, inkling2_spec, lfm2_moe_spec,
+    lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec, llama_spec, mistral_spec, mistral3_spec,
+    qwen3_spec, qwen35_spec, smol_lm3_spec,
 };
 
 /// Deserializes `T`, turning JSON `null` into `T::default()` like Go does.
@@ -316,8 +316,20 @@ pub struct HFConfig {
     pub num_dense_layers: i64,
     #[serde(default, deserialize_with = "null_or")]
     pub num_shared_experts: i64,
+    /// The routed weights' scale after normalisation. The HF alias is
+    /// `routed_scaling_factor`, folded in by `normalize_config_aliases`.
     #[serde(default, deserialize_with = "null_or")]
     pub route_scale: f64,
+    /// Whether the router renormalises its top-k weights to sum one. Every
+    /// reference normalises; the flag exists so a checkpoint that asks for
+    /// unnormalised weights is refused rather than silently normalised.
+    #[serde(default = "default_true", deserialize_with = "null_or")]
+    pub norm_topk_prob: bool,
+    /// Whether the router carries a selection-only bias tensor. When a config
+    /// turns this on, the bias tensor is required: a missing one would change
+    /// which experts are selected.
+    #[serde(default, deserialize_with = "null_or")]
+    pub use_expert_bias: bool,
     #[serde(default, deserialize_with = "null_or")]
     pub sliding_window: i64,
     #[serde(default)]
@@ -564,11 +576,15 @@ fn default_scoring_func() -> String {
     "sigmoid".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Parses a `config.json` blob, applying the same merge, synthesis and
 /// defaulting steps as Go's `LoadHFConfigBytes`.
 pub fn load_hf_config_bytes(raw: &[u8]) -> Result<HFConfig, ModelError> {
     let mut root: Value = serde_json::from_slice(raw)?;
-    normalize_inkling_config(&mut root);
+    normalize_config_aliases(&mut root);
     let mut cfg: HFConfig = if root.is_null() {
         HFConfig::default()
     } else {
@@ -684,19 +700,24 @@ fn fold_loop_config(object: &mut serde_json::Map<String, Value>) {
     }
 }
 
-/// Applies the Inkling HF aliases and the nested `loop_config` to the raw JSON.
+/// Applies the config aliases to the raw JSON, on the top level and inside
+/// `text_config`.
 ///
-/// Scoped to configs that name the architecture, so no other model's
-/// `intermediate_size` or `model_max_length` is reinterpreted.
-fn normalize_inkling_config(root: &mut Value) {
-    if !json_mentions_inkling2_loop(root) {
-        return;
-    }
+/// `routed_scaling_factor` is `route_scale` under another name, so it applies to
+/// every architecture. The rest are Inkling's, scoped to configs that name that
+/// architecture, so no other model's `intermediate_size` or `model_max_length`
+/// is reinterpreted.
+fn normalize_config_aliases(root: &mut Value) {
+    let inkling = json_mentions_inkling2_loop(root);
     let Some(top) = root.as_object_mut() else {
         return;
     };
     let mut text = top.get("text_config").and_then(Value::as_object).cloned();
     for object in std::iter::once(&mut *top).chain(text.as_mut()) {
+        json_alias(object, "routed_scaling_factor", "route_scale");
+        if !inkling {
+            continue;
+        }
         json_alias(object, "model_max_length", "max_position_embeddings");
         json_alias(object, "sconv_kernel_size", "conv_kernel_size");
         json_alias(object, "intermediate_size", "moe_intermediate_size");
@@ -1052,8 +1073,15 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
         model_type.contains(needle) || archs.iter().any(|arch| arch.contains(needle))
     };
 
-    // Most MoE models are rejected. AFMoE, Gemma4 and Inkling are explicit.
-    if has_moe(cfg) && !has_arch("afmoe") && !has_arch("gemma4") && !has_arch("inkling2_loop") {
+    // Most MoE models are rejected. AFMoE, Gemma4, Inkling and LFM2-MoE are
+    // explicit.
+    if has_moe(cfg)
+        && !has_arch("afmoe")
+        && !has_arch("gemma4")
+        && !has_arch("inkling2_loop")
+        && !has_arch("lfm2_moe")
+        && !has_arch("lfm2moe")
+    {
         return Err(ModelError::MoeUnsupported);
     }
 
@@ -1077,6 +1105,10 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
     }
     if has_arch("lfm3") {
         return Ok(lfm3_spec());
+    }
+    if has_arch("lfm2_moe") || has_arch("lfm2moe") {
+        // Must precede plain lfm: "lfm2_moe" contains "lfm".
+        return Ok(lfm2_moe_spec());
     }
     if has_arch("lfm") {
         return Ok(lfm2_spec());

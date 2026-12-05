@@ -18,8 +18,17 @@
 //! Every weight is uploaded once at load and never moves again. The loader
 //! plans the resident bytes, asks the runtime for free device memory, and
 //! either accepts a full-device residency or returns
-//! [`DeviceError::InsufficientVram`]. There is no silent per-layer streaming;
-//! that is the next milestone.
+//! [`DeviceError::InsufficientVram`] with the weight, KV and scratch split.
+//! With [`DeviceOptions::fit_context`] set, a KV cache that does not fit is
+//! first shrunk to the largest context that does, down to the given floor,
+//! leaving [`FIT_HEADROOM`] free; [`ResidencyReport`] records both contexts.
+//! There is no silent per-layer streaming.
+//!
+//! With [`DeviceOptions::host_routed_experts`] set, a routed (MoE) layer's
+//! router and experts are the exception: they stay mapped in host memory and
+//! the block runs on the CPU between the device FFN norm and residual (see
+//! `HostRoutedFfn`). Each token moves one input row down and one output row up
+//! per routed layer; the experts never cross the bus.
 //!
 //! The token embedding is deliberately not resident: one row is produced on the
 //! host per token (exactly Go's `Embeddings.RowTo`) and queued to the device.
@@ -41,7 +50,8 @@
 //! layers, per-layer input (PLE) gated residuals, BF16 activation rounding,
 //! per-layer residual scalars, attention output gates, sandwich post-attention
 //! and post-FFN norms, optional projection biases, partial (zero-tail) RoPE
-//! and sliding windows. MoE (including Gemma 4 MoE), Mamba, and looped or
+//! and sliding windows, and routed MoE layers on the host as above. Gemma 4
+//! MoE, MoE without host routing, Mamba, and looped or
 //! block-attention architectures (including `inkling2_loop`) are rejected with
 //! a typed error at load. Multimodal containers whose text decoder lies inside
 //! this subset still load for text-only decoding.
@@ -55,11 +65,14 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::rc::Rc;
 
+use mantle_engine::forward::{MoeScratch, moe_block, moe_scratch_widths};
 use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::{self, LoadError, LoadOptions};
 use mantle_engine::model::Mat;
 use mantle_engine::profile::Phase;
-use mantle_engine::runtime::{ConvKernel, DeltaNetLayer, Instance, Layer, LoadedVec, Weight};
+use mantle_engine::runtime::{
+    ConvKernel, DeltaNetLayer, Instance, Layer, LoadedVec, MoELayer, Weight, largest_context_within,
+};
 use mantle_kernels::gemm::quant::{QuantMat, dequantize_row};
 use mantle_kernels::quant::{K6_BLOCK_BYTES, K6Weights, decode_k6_row};
 use mcf::DType as ModelDType;
@@ -91,7 +104,16 @@ pub enum DeviceError {
     /// A tensor does not have the shape the device path validated at load.
     Shape { tensor: String, message: String },
     /// The planned resident set does not fit in the available device memory.
-    InsufficientVram { needed: usize, free: usize },
+    /// `weights`, `kv` and `scratch` add up to `needed`; `kv` is for `context`
+    /// positions.
+    InsufficientVram {
+        needed: usize,
+        free: usize,
+        weights: usize,
+        kv: usize,
+        scratch: usize,
+        context: usize,
+    },
     /// The position is past the cache allocated at load.
     ContextExceeded { pos: usize, max: usize },
     /// The token id is outside the embedding table.
@@ -109,14 +131,26 @@ impl std::fmt::Display for DeviceError {
             Self::Load(error) => write!(formatter, "{error}"),
             Self::Unsupported(message) => write!(formatter, "unsupported on device: {message}"),
             Self::Shape { tensor, message } => write!(formatter, "{tensor}: {message}"),
-            Self::InsufficientVram { needed, free } => write!(
-                formatter,
-                "model needs {} of device memory, {} free",
-                u64::try_from(*needed)
-                    .unwrap_or(u64::MAX)
-                    .human_count_bytes(),
-                u64::try_from(*free).unwrap_or(u64::MAX).human_count_bytes()
-            ),
+            Self::InsufficientVram {
+                needed,
+                free,
+                weights,
+                kv,
+                scratch,
+                context,
+            } => {
+                let bytes = |n: &usize| u64::try_from(*n).unwrap_or(u64::MAX).human_count_bytes();
+                write!(
+                    formatter,
+                    "model needs {} of device memory (weights {}, KV cache {} for {context} tokens, \
+                     scratch {}), {} free",
+                    bytes(needed),
+                    bytes(weights),
+                    bytes(kv),
+                    bytes(scratch),
+                    bytes(free)
+                )
+            }
             Self::ContextExceeded { pos, max } => {
                 write!(formatter, "context length exceeded: {pos} >= {max}")
             }
@@ -187,6 +221,17 @@ pub enum DeviceKvType {
     Q8,
 }
 
+/// Device memory a fitted context leaves free beyond the plan.
+///
+/// The plan does not count the cuBLAS workspace, CUDA graphs or allocator
+/// granularity. Measured on an RTX 3050 Laptop GPU (2026-12-05, 4096-token
+/// context, after load, a 2048-token prefill and 64 decode steps), that was
+/// 12 to 98 MiB over five models (Qwen3-0.6B, Qwen3-1.7B.k4, gemma-3-270m,
+/// LFM3-1.7B.q8, Qwen3.5-0.8B). Prefill batch buffers come and go per call and
+/// shrink their chunk when short, so the rest leaves them room for a few
+/// hundred rows rather than forcing token-by-token prefill.
+pub const FIT_HEADROOM: usize = 256 << 20;
+
 /// Load-time options for the device model.
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceOptions {
@@ -206,6 +251,13 @@ pub struct DeviceOptions {
     /// Disable sliding-window attention clamping across all layers, allocating
     /// full-context KV caches while keeping each layer's weight geometry.
     pub disable_swa: bool,
+    /// When the requested context does not fit, shrink it to the largest that
+    /// does, but no lower than this many positions. `None` refuses instead.
+    pub fit_context: Option<usize>,
+    /// Run routed (mixture-of-experts) FFN layers on the CPU from host memory
+    /// while the rest of the model stays on the device. Off, such a model is
+    /// refused as unsupported.
+    pub host_routed_experts: bool,
 }
 
 impl Default for DeviceOptions {
@@ -217,6 +269,8 @@ impl Default for DeviceOptions {
             kv_type: DeviceKvType::F16,
             graph_replay: true,
             disable_swa: false,
+            fit_context: None,
+            host_routed_experts: false,
         }
     }
 }
@@ -373,10 +427,11 @@ fn ffn_graph_key(
     hidden: usize,
     mode: Int8Decode,
 ) -> Option<FfnGraphKey> {
+    let ffn = layer.ffn.dense()?;
     Some(FfnGraphKey {
-        up: QuantGraphMatrix::new(&layer.ffn_up)?,
-        gate: QuantGraphMatrix::new(&layer.ffn_gate)?,
-        down: QuantGraphMatrix::new(&layer.ffn_down)?,
+        up: QuantGraphMatrix::new(&ffn.up)?,
+        gate: QuantGraphMatrix::new(&ffn.gate)?,
+        down: QuantGraphMatrix::new(&ffn.down)?,
         norm: scratch.norm.address(),
         x_quant: scratch.x_quant.address(),
         x_scale: scratch.x_scale.address(),
@@ -384,7 +439,7 @@ fn ffn_graph_key(
         ffn_gate: scratch.ffn_gate.address(),
         ffn_act: scratch.ffn_act.address(),
         proj: scratch.proj.address(),
-        width: layer.ffn_width,
+        width: ffn.width,
         hidden,
         mode,
         activation: layer.ffn_activation,
@@ -768,14 +823,125 @@ struct DeviceLayer {
     attention: Option<DeviceAttention>,
     short_conv: Option<DeviceShortConv>,
     delta_net: Option<DeviceDeltaNet>,
-    ffn_up: Resident,
-    ffn_gate: Resident,
-    ffn_down: Resident,
-    ffn_width: usize,
+    ffn: DeviceFfn,
     ffn_activation: FfnActivation,
     gemma4_round: bool,
     layer_scale: f32,
     ple: Option<DevicePleLayer>,
+}
+
+/// A layer's feed-forward block.
+enum DeviceFfn {
+    /// A gated FFN resident on the device.
+    Dense(Box<DenseFfn>),
+    /// Routed experts left in host memory and run on the CPU. See
+    /// [`HostRoutedFfn`].
+    HostRouted(Box<HostRoutedFfn>),
+}
+
+/// A dense gated FFN resident on the device.
+struct DenseFfn {
+    up: Resident,
+    gate: Resident,
+    down: Resident,
+    width: usize,
+}
+
+impl DeviceFfn {
+    fn dense(&self) -> Option<&DenseFfn> {
+        match self {
+            Self::Dense(ffn) => Some(ffn),
+            Self::HostRouted(_) => None,
+        }
+    }
+}
+
+/// A routed (mixture-of-experts) FFN whose router and experts stay in host
+/// memory, mapped from the container, and run through the engine's
+/// [`moe_block`] on the CPU.
+///
+/// Each token the layer's normed input row comes down from the device, the
+/// block runs, and its output row goes back up into the FFN output buffer, so
+/// the residual and everything after it stay on the device. Only the experts a
+/// token selects are read, and they never cross the bus.
+struct HostRoutedFfn {
+    block: MoELayer,
+    hidden: usize,
+    input: Vec<f32>,
+    logits: Vec<f32>,
+    indices: Vec<usize>,
+    weights: Vec<f32>,
+    out: Vec<f32>,
+    gate_up: Vec<f32>,
+    act: Vec<f32>,
+    expert_out: Vec<f32>,
+    up: Vec<f32>,
+    gate: Vec<f32>,
+    quant_q16: Vec<i16>,
+    quant_scales: Vec<f32>,
+}
+
+impl HostRoutedFfn {
+    fn new(block: MoELayer, hidden: usize) -> Self {
+        let (intermediate, gate_up_len) = moe_scratch_widths(&block);
+        // Every matrix the block reads has `hidden` or `intermediate` columns,
+        // so this many 32-element activation blocks covers the widest.
+        let quant_blocks = hidden.max(intermediate).div_ceil(32).max(1);
+        let experts = block.experts.len();
+        let top_k = block.top_k;
+        Self {
+            hidden,
+            input: vec![0.0; hidden],
+            logits: vec![0.0; experts],
+            indices: vec![0; top_k],
+            weights: vec![0.0; top_k],
+            out: vec![0.0; hidden],
+            gate_up: vec![0.0; gate_up_len],
+            act: vec![0.0; intermediate],
+            expert_out: vec![0.0; hidden],
+            up: vec![0.0; intermediate],
+            gate: vec![0.0; intermediate],
+            quant_q16: vec![0; quant_blocks * 32],
+            quant_scales: vec![0.0; quant_blocks],
+            block,
+        }
+    }
+
+    /// Runs the block on `norm` (the layer's normed input, on the device) and
+    /// writes its output into `proj`.
+    fn run(
+        &mut self,
+        cuda: &Cuda,
+        norm: &DeviceBuffer,
+        proj: &mut DeviceBuffer,
+    ) -> Result<(), DeviceError> {
+        norm.download(cuda, &mut self.input)?;
+        let mut scratch = MoeScratch {
+            logits: &mut self.logits,
+            indices: &mut self.indices,
+            weights: &mut self.weights,
+            out: &mut self.out,
+            gate_up: &mut self.gate_up,
+            act: &mut self.act,
+            expert_out: &mut self.expert_out,
+            up: &mut self.up,
+            gate: &mut self.gate,
+        };
+        moe_block(
+            &self.block,
+            self.hidden,
+            &self.input,
+            &mut self.quant_q16,
+            &mut self.quant_scales,
+            &mut scratch,
+        )
+        .map_err(|error| DeviceError::Shape {
+            tensor: "host routed FFN".to_string(),
+            message: error.to_string(),
+        })?;
+        proj.upload_f32_at(cuda, 0, &self.out)?;
+        Ok(())
+    }
 }
 
 /// Backing storage for one attention layer's device KV cache.
@@ -912,8 +1078,15 @@ struct Scratch {
 pub struct ResidencyReport {
     pub weight_tensors: usize,
     pub weight_bytes: usize,
+    /// Positions the KV cache was allocated for.
+    pub context: usize,
+    /// The context asked for, when fitting lowered it to [`Self::context`].
+    pub requested_context: Option<usize>,
     pub kv_bytes: usize,
     pub scratch_bytes: usize,
+    /// Routed expert weights left in host memory (see
+    /// [`DeviceOptions::host_routed_experts`]); not part of `total_needed`.
+    pub host_weight_bytes: usize,
     pub total_needed: usize,
     pub free_before: usize,
     pub total_vram: usize,
@@ -1049,7 +1222,7 @@ impl DeviceModel {
 
     fn from_instance(
         cuda: Cuda,
-        instance: Instance,
+        mut instance: Instance,
         options: &DeviceOptions,
     ) -> Result<Self, DeviceError> {
         if options.max_context == 0 {
@@ -1057,8 +1230,7 @@ impl DeviceModel {
         }
         let graphs_enabled =
             graphs_env_enabled(std::env::var("MANTLE_CUDA_GRAPHS").ok().as_deref());
-        validate_supported(&instance, options.kv_type)?;
-        let dims = dims_of(&instance)?;
+        validate_supported(&instance, options.kv_type, options.host_routed_experts)?;
 
         let (free_before, total_vram) = cuda.mem_info()?;
         let planned_matrices = planned_weight_bytes(&instance)?;
@@ -1066,19 +1238,43 @@ impl DeviceModel {
         let planned_weights = planned_matrices
             .checked_add(aux_bytes)
             .ok_or_else(|| shape("residency", "resident size overflows usize"))?;
-        let kv_bytes = planned_kv_bytes(&instance, options.kv_type)?;
-        let scratch_bytes = scratch_bytes(&dims);
-        let total_needed = planned_weights
-            .checked_add(kv_bytes)
-            .and_then(|value| value.checked_add(scratch_bytes))
+        // Scratch does not depend on the context, so only the KV cache moves
+        // when the context is fitted.
+        let scratch_bytes = scratch_bytes(&dims_of(&instance)?);
+        let fixed = planned_weights
+            .checked_add(scratch_bytes)
             .ok_or_else(|| shape("residency", "allocation size overflows usize"))?;
         let budget = options.vram_budget.unwrap_or(free_before);
+        let requested = instance.max_context;
+        let mut kv_bytes = planned_kv_bytes(&instance, options.kv_type, requested)?;
+        let mut requested_context = None;
+        if fixed.saturating_add(kv_bytes) > budget
+            && let Some(floor) = options.fit_context
+        {
+            let room = budget.saturating_sub(fixed).saturating_sub(FIT_HEADROOM);
+            let fitted = largest_context_within(requested, room, |context| {
+                planned_kv_bytes(&instance, options.kv_type, context).ok()
+            });
+            if let Some(context) = fitted.filter(|&context| context >= floor.min(requested)) {
+                instance.max_context = context;
+                kv_bytes = planned_kv_bytes(&instance, options.kv_type, context)?;
+                requested_context = Some(requested);
+            }
+        }
+        let total_needed = fixed
+            .checked_add(kv_bytes)
+            .ok_or_else(|| shape("residency", "allocation size overflows usize"))?;
         if total_needed > budget {
             return Err(DeviceError::InsufficientVram {
                 needed: total_needed,
                 free: budget,
+                weights: planned_weights,
+                kv: kv_bytes,
+                scratch: scratch_bytes,
+                context: requested,
             });
         }
+        let dims = dims_of(&instance)?;
 
         let blas = Blas::new(&cuda)?;
         let mut cache: WeightCache = HashMap::new();
@@ -1188,8 +1384,16 @@ impl DeviceModel {
             residency: ResidencyReport {
                 weight_tensors,
                 weight_bytes,
+                context: dims.max_context,
+                requested_context,
                 kv_bytes,
                 scratch_bytes,
+                host_weight_bytes: instance
+                    .layers
+                    .iter()
+                    .filter_map(|layer| layer.moe.as_ref())
+                    .map(MoELayer::weight_bytes)
+                    .sum(),
                 total_needed,
                 free_before,
                 total_vram,
@@ -1561,15 +1765,19 @@ impl DeviceModel {
                 drop(_p);
             } else {
                 let _p = PhaseScope::new(cuda, Phase::Ffn);
-                run_ffn(
-                    cuda,
-                    blas,
-                    scratch,
-                    layer,
-                    dims.hidden,
-                    *int8_decode,
-                    Some(&mut *graphs),
-                )?;
+                if let DeviceFfn::HostRouted(routed) = &mut layer.ffn {
+                    routed.run(cuda, &scratch.norm, &mut scratch.proj)?;
+                } else {
+                    run_ffn(
+                        cuda,
+                        blas,
+                        scratch,
+                        layer,
+                        dims.hidden,
+                        *int8_decode,
+                        Some(&mut *graphs),
+                    )?;
+                }
                 drop(_p);
 
                 let _p = PhaseScope::new(cuda, Phase::PostFfnResidual);
@@ -1814,9 +2022,13 @@ fn run_ffn(
         });
     }
 
-    let up = &layer.ffn_up;
-    let gate = &layer.ffn_gate;
-    let width = layer.ffn_width;
+    let ffn = layer
+        .ffn
+        .dense()
+        .ok_or_else(|| shape("ffn", "a host-routed layer has no device FFN"))?;
+    let up = &ffn.up;
+    let gate = &ffn.gate;
+    let width = ffn.width;
     let _p = PhaseScope::new(cuda, Phase::GateUp);
     let fused = up
         .cached_int8()
@@ -1926,7 +2138,7 @@ fn run_ffn(
         cuda,
         blas,
         mode,
-        &layer.ffn_down,
+        &ffn.down,
         &mut scratch.proj,
         &scratch.ffn_act,
         &mut scratch.bf16_act,
@@ -2975,8 +3187,10 @@ fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
     let mut have_attention = false;
     let mut has_v_norm = false;
     for (index, layer) in instance.layers.iter().enumerate() {
-        let (ffn_up, _, _) = dense_ffn_weights(layer, index)?;
-        max_ffn = max_ffn.max(ffn_up.rows());
+        if layer.moe.is_none() {
+            let (ffn_up, _, _) = dense_ffn_weights(layer, index)?;
+            max_ffn = max_ffn.max(ffn_up.rows());
+        }
         if let Some((head_dim, _)) = attention_shape(layer) {
             have_attention = true;
             let q_dim = n_head * head_dim;
@@ -3024,7 +3238,11 @@ fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
 }
 
 /// Reject anything the device path does not execute, before any allocation.
-fn validate_supported(instance: &Instance, kv_type: DeviceKvType) -> Result<(), DeviceError> {
+fn validate_supported(
+    instance: &Instance,
+    kv_type: DeviceKvType,
+    host_routed_experts: bool,
+) -> Result<(), DeviceError> {
     let config = &instance.config;
     if config.arch == "inkling2_loop" {
         return Err(unsupported("inkling2_loop looped decoder architecture"));
@@ -3104,7 +3322,7 @@ fn validate_supported(instance: &Instance, kv_type: DeviceKvType) -> Result<(), 
     let mut have_attention = false;
     for (index, layer) in instance.layers.iter().enumerate() {
         let what = |detail: &str| unsupported(format!("layer {index}: {detail}"));
-        if layer.moe.is_some() {
+        if layer.moe.is_some() && !host_routed_experts {
             return Err(what("mixture-of-experts FFN"));
         }
         if layer.mamba.is_some() {
@@ -3155,17 +3373,19 @@ fn validate_supported(instance: &Instance, kv_type: DeviceKvType) -> Result<(), 
                 return Err(what("sandwich norm width differs from hidden size"));
             }
         }
-        let (ffn_up, ffn_gate, ffn_down) = dense_ffn_weights(layer, index)?;
-        let width = ffn_up.rows();
-        if width == 0 {
-            return Err(what("dense FFN width is zero"));
+        if layer.moe.is_none() {
+            let (ffn_up, ffn_gate, ffn_down) = dense_ffn_weights(layer, index)?;
+            let width = ffn_up.rows();
+            if width == 0 {
+                return Err(what("dense FFN width is zero"));
+            }
+            check_weight_shape(ffn_up, hidden, width, "ffn_up")?;
+            check_weight_shape(ffn_gate, hidden, width, "ffn_gate")?;
+            check_weight_shape(ffn_down, width, hidden, "ffn_down")?;
+            require_device_weight(ffn_up, &format!("layer {index} ffn_up"))?;
+            require_device_weight(ffn_gate, &format!("layer {index} ffn_gate"))?;
+            require_device_weight(ffn_down, &format!("layer {index} ffn_down"))?;
         }
-        check_weight_shape(ffn_up, hidden, width, "ffn_up")?;
-        check_weight_shape(ffn_gate, hidden, width, "ffn_gate")?;
-        check_weight_shape(ffn_down, width, hidden, "ffn_down")?;
-        require_device_weight(ffn_up, &format!("layer {index} ffn_up"))?;
-        require_device_weight(ffn_gate, &format!("layer {index} ffn_gate"))?;
-        require_device_weight(ffn_down, &format!("layer {index} ffn_down"))?;
 
         if layer.is_recurrent {
             if layer.short_conv.is_some() && layer.delta_net.is_some() {
@@ -3653,10 +3873,13 @@ fn planned_weight_bytes(instance: &Instance) -> Result<usize, DeviceError> {
                 account_weight(weight, &mut seen, &mut total)?;
             }
         }
-        let (ffn_up, ffn_gate, ffn_down) = dense_ffn_weights(layer, index)?;
-        account_weight(ffn_up, &mut seen, &mut total)?;
-        account_weight(ffn_gate, &mut seen, &mut total)?;
-        account_weight(ffn_down, &mut seen, &mut total)?;
+        // Routed experts stay in host memory.
+        if layer.moe.is_none() {
+            let (ffn_up, ffn_gate, ffn_down) = dense_ffn_weights(layer, index)?;
+            account_weight(ffn_up, &mut seen, &mut total)?;
+            account_weight(ffn_gate, &mut seen, &mut total)?;
+            account_weight(ffn_down, &mut seen, &mut total)?;
+        }
         if let Some(ple) = &layer.gemma4_ple {
             account_weight(&ple.input_gate, &mut seen, &mut total)?;
             account_weight(&ple.projection, &mut seen, &mut total)?;
@@ -3831,7 +4054,13 @@ fn planned_aux_bytes(instance: &Instance) -> Result<(usize, usize), DeviceError>
     Ok((bytes, count))
 }
 
-fn planned_kv_bytes(instance: &Instance, kv_type: DeviceKvType) -> Result<usize, DeviceError> {
+/// Device KV bytes with every cache holding `context` positions (each capped at
+/// its own length, so a sliding window stops at the window).
+fn planned_kv_bytes(
+    instance: &Instance,
+    kv_type: DeviceKvType,
+    context: usize,
+) -> Result<usize, DeviceError> {
     let mut total = 0usize;
     for layer in &instance.layers {
         // A sharing consumer reads its source's cache and allocates nothing.
@@ -3842,7 +4071,7 @@ fn planned_kv_bytes(instance: &Instance, kv_type: DeviceKvType) -> Result<usize,
         if stride == 0 {
             continue;
         }
-        let cache_len = layer.attn_cache.cache_len().min(instance.max_context);
+        let cache_len = layer.attn_cache.cache_len().min(context);
         let bytes = match kv_type {
             DeviceKvType::F16 => cache_len
                 .checked_mul(stride)
@@ -4414,11 +4643,24 @@ fn upload_layer(
     cache: &mut WeightCache,
     v_ones_cache: &mut HashMap<usize, Rc<DeviceBuffer>>,
 ) -> Result<DeviceLayer, DeviceError> {
-    let (ffn_up, ffn_gate, ffn_down) = dense_ffn_weights(layer, index)?;
-    let ffn_width = ffn_up.rows();
-    let ffn_up = upload_weight(cuda, ffn_up, cache)?;
-    let ffn_gate = upload_weight(cuda, ffn_gate, cache)?;
-    let ffn_down = upload_weight(cuda, ffn_down, cache)?;
+    // A routed layer runs only its experts, as the engine does; validation has
+    // already refused it unless the caller asked for host-routed experts.
+    let ffn = match &layer.moe {
+        Some(block) => DeviceFfn::HostRouted(Box::new(HostRoutedFfn::new(
+            block.clone(),
+            instance.config.embedding_length,
+        ))),
+        None => {
+            let (up, gate, down) = dense_ffn_weights(layer, index)?;
+            DeviceFfn::Dense(Box::new(DenseFfn {
+                width: up.rows(),
+                up: upload_weight(cuda, up, cache)?,
+                gate: upload_weight(cuda, gate, cache)?,
+                down: upload_weight(cuda, down, cache)?,
+            }))
+        }
+    };
+    let ffn_activation = parse_ffn_activation(&layer.ffn_activation)?;
     let ple = match &layer.gemma4_ple {
         Some(ple) => Some(DevicePleLayer {
             input_gate: upload_weight(cuda, &ple.input_gate, cache)?,
@@ -4460,11 +4702,8 @@ fn upload_layer(
                     exact,
                 }),
                 delta_net: None,
-                ffn_up,
-                ffn_gate,
-                ffn_down,
-                ffn_width,
-                ffn_activation: parse_ffn_activation(&layer.ffn_activation)?,
+                ffn,
+                ffn_activation,
                 gemma4_round,
                 layer_scale: layer.layer_scale,
                 ple,
@@ -4506,11 +4745,8 @@ fn upload_layer(
                 conv_dim: 2 * dn.key_dim + dn.value_dim,
                 conv_klen: dn.conv.cols,
             }),
-            ffn_up,
-            ffn_gate,
-            ffn_down,
-            ffn_width,
-            ffn_activation: parse_ffn_activation(&layer.ffn_activation)?,
+            ffn,
+            ffn_activation,
             gemma4_round,
             layer_scale: layer.layer_scale,
             ple,
@@ -4649,11 +4885,8 @@ fn upload_layer(
         }),
         short_conv: None,
         delta_net: None,
-        ffn_up,
-        ffn_gate,
-        ffn_down,
-        ffn_width,
-        ffn_activation: parse_ffn_activation(&layer.ffn_activation)?,
+        ffn,
+        ffn_activation,
         gemma4_round,
         layer_scale: layer.layer_scale,
         ple,
@@ -4988,7 +5221,7 @@ mod tests {
             ..LoadOptions::default()
         };
         let instance = loader::load_model(&path, 64, &opts).expect("load inkling checkpoint");
-        match validate_supported(&instance, DeviceKvType::F16) {
+        match validate_supported(&instance, DeviceKvType::F16, false) {
             Err(DeviceError::Unsupported(message)) => {
                 assert!(message.contains("inkling2_loop"), "{message}");
             }
@@ -5018,7 +5251,7 @@ mod tests {
     #[test]
     fn baseline_instance_and_multimodal_towers_are_accepted() {
         let mut instance = minimal_supported_instance();
-        validate_supported(&instance, DeviceKvType::F16)
+        validate_supported(&instance, DeviceKvType::F16, false)
             .expect("baseline dense instance should pass");
         dims_of(&instance).expect("dims_of baseline");
         planned_weight_bytes(&instance).expect("planned_weight_bytes baseline");
@@ -5028,7 +5261,7 @@ mod tests {
         // A matching unpadded_vocab_size and zero per-layer head_count are neutral.
         instance.config.unpadded_vocab_size = instance.config.vocab_size;
         instance.layers[0].head_count = 0;
-        validate_supported(&instance, DeviceKvType::F16)
+        validate_supported(&instance, DeviceKvType::F16, false)
             .expect("text decoder with declared towers should pass");
     }
 
@@ -5036,27 +5269,27 @@ mod tests {
     fn q8_kv_requires_32_aligned_head_dim_and_kv_stride() {
         // head_dim = 4, kv_stride = 8: valid for F16, rejected for Q8.
         let non_aligned = supported_instance_with_heads(4, 2, 4);
-        validate_supported(&non_aligned, DeviceKvType::F16)
+        validate_supported(&non_aligned, DeviceKvType::F16, false)
             .expect("F16 accepts head_dim not divisible by 32");
         assert_unsupported(
-            validate_supported(&non_aligned, DeviceKvType::Q8),
+            validate_supported(&non_aligned, DeviceKvType::Q8, false),
             "Q8 rejects head_dim=4, kv_stride=8",
         );
 
         // head_dim = 16, head_kv = 2 -> kv_stride = 32 is divisible by 32,
         // but head_dim is not (mixed-cache kernel indexes blocks_per_head = head_dim / 32).
         let unaligned_head = supported_instance_with_heads(4, 2, 16);
-        validate_supported(&unaligned_head, DeviceKvType::F16)
+        validate_supported(&unaligned_head, DeviceKvType::F16, false)
             .expect("F16 accepts head_dim=16, kv_stride=32");
         assert_unsupported(
-            validate_supported(&unaligned_head, DeviceKvType::Q8),
+            validate_supported(&unaligned_head, DeviceKvType::Q8, false),
             "Q8 rejects head_dim=16 even when kv_stride=32",
         );
 
         // head_dim = 32, head_kv = 2 -> kv_stride = 64: valid for both F16 and Q8.
         let aligned = supported_instance_with_heads(4, 2, 32);
-        validate_supported(&aligned, DeviceKvType::F16).expect("F16 accepts head_dim=32");
-        validate_supported(&aligned, DeviceKvType::Q8).expect("Q8 accepts head_dim=32");
+        validate_supported(&aligned, DeviceKvType::F16, false).expect("F16 accepts head_dim=32");
+        validate_supported(&aligned, DeviceKvType::Q8, false).expect("Q8 accepts head_dim=32");
     }
 
     #[test]
@@ -5067,8 +5300,10 @@ mod tests {
             .cache_len()
             .min(instance.max_context);
         let kv_stride = instance.layers[0].kv_stride();
-        let f16_bytes = planned_kv_bytes(&instance, DeviceKvType::F16).expect("planned f16 bytes");
-        let q8_bytes = planned_kv_bytes(&instance, DeviceKvType::Q8).expect("planned q8 bytes");
+        let f16_bytes = planned_kv_bytes(&instance, DeviceKvType::F16, instance.max_context)
+            .expect("planned f16 bytes");
+        let q8_bytes = planned_kv_bytes(&instance, DeviceKvType::Q8, instance.max_context)
+            .expect("planned q8 bytes");
         let expected_f16 = cache_len * kv_stride * 2 * 2;
         let expected_q8 = cache_len * kv_stride * 2 + cache_len * (kv_stride / 32) * 4 * 2;
         assert_eq!(f16_bytes, expected_f16);
@@ -5080,7 +5315,7 @@ mod tests {
 
         let unaligned = supported_instance_with_heads(4, 2, 4);
         assert_unsupported(
-            planned_kv_bytes(&unaligned, DeviceKvType::Q8).map(|_| ()),
+            planned_kv_bytes(&unaligned, DeviceKvType::Q8, unaligned.max_context).map(|_| ()),
             "planned_kv_bytes Q8 rejects unaligned kv_stride",
         );
     }
@@ -5096,7 +5331,10 @@ mod tests {
         for (label, mutate) in cases {
             let mut instance = minimal_supported_instance();
             mutate(&mut instance.layers[0]);
-            assert_unsupported(validate_supported(&instance, DeviceKvType::F16), label);
+            assert_unsupported(
+                validate_supported(&instance, DeviceKvType::F16, false),
+                label,
+            );
             assert_unsupported(dims_of(&instance).map(|_| ()), label);
             assert_unsupported(planned_weight_bytes(&instance).map(|_| ()), label);
         }
@@ -5159,7 +5397,10 @@ mod tests {
         for (label, mutate) in cases {
             let mut instance = minimal_supported_instance();
             mutate(&mut instance);
-            assert_unsupported(validate_supported(&instance, DeviceKvType::F16), label);
+            assert_unsupported(
+                validate_supported(&instance, DeviceKvType::F16, false),
+                label,
+            );
         }
     }
 
@@ -5179,7 +5420,8 @@ mod tests {
         layer.attn_q_norm = Some(ones_vec("q_norm", layer.head_dim));
         layer.attn_k_norm = Some(ones_vec("k_norm", layer.head_dim));
         instance.config.hidden_act = "gelu_pytorch_tanh".to_string();
-        validate_supported(&instance, DeviceKvType::F16).expect("gemma-style layer is supported");
+        validate_supported(&instance, DeviceKvType::F16, false)
+            .expect("gemma-style layer is supported");
     }
 
     #[test]
@@ -5257,7 +5499,10 @@ mod tests {
         for (label, mutate) in cases {
             let mut instance = minimal_supported_instance();
             mutate(&mut instance.layers[0]);
-            assert_unsupported(validate_supported(&instance, DeviceKvType::F16), label);
+            assert_unsupported(
+                validate_supported(&instance, DeviceKvType::F16, false),
+                label,
+            );
         }
     }
 
@@ -5335,7 +5580,7 @@ mod tests {
             let mut cached_instance = minimal_supported_instance();
             cached_instance.layers[0].wq = Some(cached_weight.clone());
 
-            validate_supported(&raw_instance, DeviceKvType::F16).expect("raw supported");
+            validate_supported(&raw_instance, DeviceKvType::F16, false).expect("raw supported");
             let raw_bytes = planned_weight_bytes(&raw_instance).expect("raw bytes");
             let cached_bytes = planned_weight_bytes(&cached_instance).expect("cached bytes");
             assert_eq!(raw_bytes, cached_bytes);
@@ -5537,7 +5782,7 @@ mod tests {
         let mut bad_colliding = build_inst();
         bad_colliding.layers[1].attn_gate = Some(zero_weight("bad.gate", q_dim, hidden));
         assert_unsupported(
-            validate_supported(&bad_colliding, DeviceKvType::F16),
+            validate_supported(&bad_colliding, DeviceKvType::F16, false),
             "fused_q_gate + attn_gate",
         );
 
@@ -5545,11 +5790,11 @@ mod tests {
         let mut bad_dn = build_inst();
         bad_dn.layers[0].delta_net.as_mut().unwrap().conv.rows += 1;
         assert_unsupported(
-            validate_supported(&bad_dn, DeviceKvType::F16),
+            validate_supported(&bad_dn, DeviceKvType::F16, false),
             "bad deltanet conv",
         );
 
-        validate_supported(&inst, DeviceKvType::F16)
+        validate_supported(&inst, DeviceKvType::F16, false)
             .expect("hybrid deltanet+fused_q_gate supported");
 
         let Ok(cuda) = Cuda::new() else {

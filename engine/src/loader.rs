@@ -1055,9 +1055,9 @@ fn lm_head_multiplier(cfg: &HFConfig) -> f64 {
 /// other family is rejected rather than loaded with guessed names.
 fn ensure_supported_arch(spec: &ArchSpec) -> Result<(), LoadError> {
     match spec.name.as_str() {
-        "llama" | "qwen3" | "mistral" | "smollm3" | "lfm2" | "lfm3" | "lfm3_vl" | "lfm3_omni"
-        | "gemma3_text" | "gemma4" | "qwen3_5" | "granite" | "granitemoehybrid" | "falcon_h1"
-        | "inkling2_loop" => Ok(()),
+        "llama" | "qwen3" | "mistral" | "smollm3" | "lfm2" | "lfm2_moe" | "lfm3" | "lfm3_vl"
+        | "lfm3_omni" | "gemma3_text" | "gemma4" | "qwen3_5" | "granite" | "granitemoehybrid"
+        | "falcon_h1" | "inkling2_loop" => Ok(()),
         other => Err(LoadError::Unsupported(format!(
             "architecture {other} is outside the implemented text slice"
         ))),
@@ -1119,6 +1119,17 @@ fn infer_ffn_length(model: &ModelFile, names: &ArchNames, layer: i64) -> i64 {
         .and_then(|entry| entry.shape.first().copied())
         .map(|dim| dim as i64)
         .unwrap_or(0)
+}
+
+/// Whether a layer carries a dense FFN. Only asked of a routed layer, where the
+/// reference replaces the FFN and the checkpoint therefore omits it.
+fn has_dense_ffn(model: &ModelFile, names: &ArchNames, layer: i64) -> bool {
+    let name = names
+        .ffn_gate_up
+        .as_ref()
+        .or(names.ffn_gate.as_ref())
+        .map(|name_fn| name_fn(layer));
+    name.is_some_and(|name| model.tensor(&name).is_some())
 }
 
 pub(crate) fn to_usize(value: i64, what: &str) -> Result<usize, LoadError> {
@@ -1805,8 +1816,9 @@ fn load_layer(
 ) -> Result<Layer, LoadError> {
     let names = &spec.names;
     let i = index as i64;
-    let is_moe_layer = spec.name == "afmoe" && cfg.num_experts > 0 && index >= num_dense_layers;
-    if is_moe_layer {
+    let is_moe_layer =
+        names.moe_router.is_some() && cfg.num_experts > 0 && index >= num_dense_layers;
+    if spec.name == "afmoe" && is_moe_layer {
         return Err(LoadError::Unsupported(format!(
             "layer {index}: mixture-of-experts is outside the dense slice"
         )));
@@ -1857,7 +1869,10 @@ fn load_layer(
         None => None,
     };
 
-    let dense_ffn = if names.ffn_gate_up.is_some() || names.ffn_gate.is_some() {
+    let dense_ffn = if is_moe_layer && !has_dense_ffn(model, names, i) {
+        // A routed layer replaces the dense FFN, so the checkpoint omits it.
+        (None, None, None)
+    } else if names.ffn_gate_up.is_some() || names.ffn_gate.is_some() {
         let (gate, up, down) = if let Some(name_fn) = &names.ffn_gate_up {
             let fused = load_mat(model, &name_fn(i), true, opts)?;
             let (rows, cols) = fused.mat().rows_cols();
@@ -1901,6 +1916,15 @@ fn load_layer(
         (None, None, None)
     };
     let (ffn_gate, ffn_up, ffn_down) = dense_ffn;
+
+    // Mixture-of-experts layers replace the dense FFN from `num_dense_layers`
+    // onward, on either kind of mixing layer. The loader and runtime implement
+    // the block so a checkpoint that routes is not silently run as dense.
+    let moe = if is_moe_layer {
+        Some(load_moe_layer(model, cfg, spec, index, opts)?)
+    } else {
+        None
+    };
 
     let head_dim = lc.head_dim;
     let hidden = to_usize(cfg.hidden_size, "hidden_size")?;
@@ -1963,7 +1987,7 @@ fn load_layer(
                 short_conv: None,
                 delta_net: Some(delta),
                 mamba: None,
-                moe: None,
+                moe,
                 ffn_up,
                 ffn_gate,
                 ffn_down,
@@ -2091,7 +2115,7 @@ fn load_layer(
             }),
             delta_net: None,
             mamba: None,
-            moe: None,
+            moe,
             ffn_up,
             ffn_gate,
             ffn_down,
@@ -2321,16 +2345,6 @@ fn load_layer(
             )));
         }
     }
-
-    // AFMoE-style mixture-of-experts layers replace the dense FFN from
-    // `num_dense_layers` onward. No model in this unit's corpus sets experts,
-    // but the loader and runtime implement the block so a checkpoint that does
-    // is not silently run as dense.
-    let moe = if names.moe_router.is_some() && cfg.num_experts > 0 && index >= num_dense_layers {
-        Some(load_moe_layer(model, cfg, spec, index, opts)?)
-    } else {
-        None
-    };
 
     let block_attention = names
         .inkling
@@ -3160,6 +3174,11 @@ pub(crate) fn load_moe_layer(
             ),
         });
     }
+    if !cfg.norm_topk_prob {
+        return Err(LoadError::Unsupported(format!(
+            "layer {layer}: norm_topk_prob false (unnormalised routed weights) is not implemented"
+        )));
+    }
 
     let router_name = router_fn(i);
     let router = load_mat(model, &router_name, true, opts)?;
@@ -3196,6 +3215,10 @@ pub(crate) fn load_moe_layer(
                 });
             }
             expert_bias = bias;
+        } else if cfg.use_expert_bias {
+            // The config turns the selection bias on, so a checkpoint without
+            // one would route to the wrong experts.
+            return Err(LoadError::MissingTensor { name });
         }
     }
 
@@ -3371,6 +3394,7 @@ pub(crate) fn load_moe_layer(
         router_score,
         top_k,
         route_scale,
+        norm_eps: spec.moe_router_norm_eps,
     })
 }
 
@@ -3710,6 +3734,62 @@ mod tests {
 
     fn bits64(value: f64) -> String {
         format!("0x{:016x}", value.to_bits())
+    }
+
+    /// The committed LFM2-MoE fixture, whose routed layers all carry a bias.
+    fn tiny_lfm2_moe() -> OpenedContainer {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../oracle/lfm2_moe/tiny-model/tiny.mcf");
+        open_container(&path).expect("open the tiny LFM2-MoE container")
+    }
+
+    /// A config that turns the selection bias on makes the bias tensor
+    /// mandatory: routing without it selects different experts.
+    #[test]
+    fn lfm2_moe_requires_the_expert_bias_when_the_config_asks_for_it() {
+        let opened = tiny_lfm2_moe();
+        let mut spec = opened.spec.clone();
+        spec.names.moe_expert_bias = Some(std::sync::Arc::new(|layer: i64| {
+            format!("model.layers.{layer}.feed_forward.absent_bias")
+        }));
+        let opts = LoadOptions::default();
+
+        let mut cfg = opened.config.clone();
+        cfg.use_expert_bias = true;
+        let error = match load_moe_layer(&opened.model, &cfg, &spec, 1, &opts) {
+            Ok(_) => panic!("a missing bias must be refused"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, LoadError::MissingTensor { .. }),
+            "unexpected error: {error}"
+        );
+
+        // Without the flag the block keeps the zero-bias fallback.
+        cfg.use_expert_bias = false;
+        let block = load_moe_layer(&opened.model, &cfg, &spec, 1, &opts).expect("block");
+        assert_eq!(block.expert_bias.values, vec![0.0; block.expert_bias.len()]);
+    }
+
+    #[test]
+    fn lfm2_moe_refuses_unnormalised_router_weights() {
+        let opened = tiny_lfm2_moe();
+        let mut cfg = opened.config.clone();
+        cfg.norm_topk_prob = false;
+        let error = match load_moe_layer(
+            &opened.model,
+            &cfg,
+            &opened.spec,
+            1,
+            &LoadOptions::default(),
+        ) {
+            Ok(_) => panic!("norm_topk_prob false must be refused"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, LoadError::Unsupported(_)),
+            "unexpected error: {error}"
+        );
     }
 
     fn load(file: &str) -> Option<Instance> {

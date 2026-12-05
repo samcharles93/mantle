@@ -28,6 +28,7 @@ mod catalog;
 mod chat;
 mod compare;
 mod config;
+mod fit;
 mod human;
 mod inspect;
 mod pack;
@@ -74,6 +75,54 @@ pub(crate) fn either<T>(positional: Option<T>, flag: Option<T>) -> Option<T> {
 /// [`either`] for an argument that clap requires.
 pub(crate) fn required<T>(positional: Option<T>, flag: Option<T>) -> T {
     either(positional, flag).expect("clap requires one of the positional and the flag")
+}
+
+/// Positional arguments for the slots whose flags were not given, handed out
+/// in order.
+///
+/// Clap binds positionals by index, so with one positional per slot
+/// `compare --ref A --text-file B C` would read `C` as the reference and then
+/// refuse `--ref` beside it. Commands with more than one slot collect their
+/// positionals here, in index order, and fill each slot from its flag or from
+/// the next positional.
+pub(crate) struct Positionals<T> {
+    command: &'static str,
+    free: std::collections::VecDeque<T>,
+}
+
+impl<T: std::fmt::Debug> Positionals<T> {
+    pub(crate) fn new(command: &'static str, free: impl IntoIterator<Item = T>) -> Self {
+        Self {
+            command,
+            free: free.into_iter().collect(),
+        }
+    }
+
+    /// The flag's value, or the next positional when the flag was not given.
+    pub(crate) fn fill(&mut self, flag: Option<T>) -> Option<T> {
+        flag.or_else(|| self.free.pop_front())
+    }
+
+    /// [`Self::fill`] for a slot that must be given. `name` and `long` are how
+    /// the help shows the positional and the flag.
+    pub(crate) fn require(&mut self, flag: Option<T>, name: &str, long: &str) -> Result<T, String> {
+        self.fill(flag)
+            .ok_or_else(|| format!("{}: missing {name} (or {long})", self.command))
+    }
+
+    /// The positionals not handed out yet.
+    pub(crate) fn rest(self) -> Vec<T> {
+        self.free.into()
+    }
+
+    /// Fails on a positional left over because every slot it could fill was
+    /// given by flag.
+    pub(crate) fn finish(self) -> Result<(), String> {
+        match self.free.front() {
+            Some(extra) => Err(format!("{}: unexpected argument {extra:?}", self.command)),
+            None => Ok(()),
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -172,15 +221,15 @@ struct RunArgs {
     #[arg(short = 'n', long = "steps", default_value_t = -1, allow_negative_numbers = true)]
     steps: i64,
 
-    /// Context length in tokens; 0 uses the model maximum
+    /// Context length in tokens; 0 uses the model maximum. Unset, the model
+    /// maximum is lowered to what fits in memory
     #[arg(
         short = 'c',
         long = "max-context",
         visible_aliases = ["max-ctx", "ctx"],
-        env = "MANTLE_MAX_CONTEXT",
-        default_value_t = 4096
+        env = "MANTLE_MAX_CONTEXT"
     )]
-    max_context: usize,
+    max_context: Option<usize>,
 
     /// Sampling temperature; 0 always picks the most likely token
     #[arg(long = "temp", alias = "temperature", help_heading = SAMPLING)]
@@ -259,6 +308,10 @@ struct RunArgs {
     /// KV cache precision; CUDA treats f32 as f16
     #[arg(long = "cache-type", default_value = "f32", value_parser = ["f32", "f16", "q8"], help_heading = ADVANCED)]
     cache_type: String,
+
+    /// Print where the weights and KV cache go, and how much memory each takes
+    #[arg(long = "show-plan", help_heading = ADVANCED)]
+    show_plan: bool,
 
     /// Loop count for a looped model; defaults to the model's value
     #[arg(long = "loops", help_heading = ADVANCED)]
@@ -451,7 +504,9 @@ pub(crate) struct BackendRequest<'a> {
     pub(crate) model: &'a Path,
     pub(crate) tokenizer_paths: &'a TokenizerPaths,
     pub(crate) backend: &'a str,
-    pub(crate) max_context: usize,
+    /// Context length; `Some(0)` is the model maximum and `None` the model
+    /// maximum lowered to what fits on the device.
+    pub(crate) max_context: Option<usize>,
     /// Reason the model must run on the CPU, if any.
     pub(crate) cpu_only: Option<&'static str>,
 }
@@ -649,7 +704,7 @@ fn resolve_run_models(
         dir,
         default_model: cfg.default_model.as_deref(),
         allow_all,
-        context: cli.max_context,
+        context: crate::fit::picker_context(cli.max_context),
     };
     if names.is_empty() {
         let chooser: Option<&mut dyn paths::Chooser> = interactive.then_some(&mut terminal as _);
@@ -940,7 +995,8 @@ fn load_engine(
         }
     }
     let label = req.model.display().to_string();
-    let instance = load_model_from_file(container, &label, req.max_context, load_opts)?;
+    let instance =
+        load_model_from_file(container, &label, req.max_context.unwrap_or(0), load_opts)?;
     Ok(Engine::Cpu(Box::new(instance)))
 }
 
@@ -972,13 +1028,19 @@ fn load_cuda(
     let cuda = Cuda::new().map_err(|err| CudaLoadError::Failed(Box::new(err)))?;
     let options = DeviceOptions {
         // 0 means the model maximum, as on the CPU; the loader clamps to it.
-        max_context: if req.max_context == 0 {
-            usize::MAX
-        } else {
-            req.max_context
+        max_context: match req.max_context {
+            None | Some(0) => usize::MAX,
+            Some(context) => context,
         },
         kv_type: device_kv_type(load_opts.cache_type),
         disable_swa: load_opts.disable_swa,
+        fit_context: req
+            .max_context
+            .is_none()
+            .then_some(crate::fit::MIN_FITTED_CONTEXT),
+        // Routed experts are most of an MoE model and a token reads only a
+        // few, so they stay in host memory and the trunk takes the device.
+        host_routed_experts: true,
         ..DeviceOptions::default()
     };
     let label = req.model.display().to_string();
@@ -1302,6 +1364,8 @@ mod tests {
     }
 
     /// Clap rejects arguments that use both forms or omit a required argument.
+    /// Commands with more than one slot resolve theirs with `Positionals`
+    /// instead; `app/tests/positionals.rs` covers them.
     #[test]
     fn positional_and_flag_pairs_are_checked_by_clap() {
         use clap::error::ErrorKind::{ArgumentConflict, MissingRequiredArgument};
@@ -1316,31 +1380,6 @@ mod tests {
             (&["trace", "m.mcf"], MissingRequiredArgument),
             (
                 &["trace", "m.mcf", "hi", "--prompt", "hi"],
-                ArgumentConflict,
-            ),
-            (&["quantize"], MissingRequiredArgument),
-            (
-                &["quantize", "a.mcf", "b.mcf", "--output", "c.mcf"],
-                ArgumentConflict,
-            ),
-            (&["pack"], MissingRequiredArgument),
-            (&["pack", "dir", "--input", "dir"], ArgumentConflict),
-            (&["probe", "m.mcf", "t.txt"], MissingRequiredArgument),
-            (
-                &["probe", "m.mcf", "t.txt", "o.json", "--out", "o.json"],
-                ArgumentConflict,
-            ),
-            (
-                &["allocate", "--budget-bytes", "1", "p.json"],
-                MissingRequiredArgument,
-            ),
-            (&["compare", "r.mcf", "t.txt"], MissingRequiredArgument),
-            (
-                &["compare", "r.mcf", "t.txt", "a.mcf", "-m", "b.mcf"],
-                ArgumentConflict,
-            ),
-            (
-                &["compare", "r.mcf", "t.txt", "a.mcf", "--ref", "r.mcf"],
                 ArgumentConflict,
             ),
             (&["show", "m.mcf", "--model", "m.mcf"], ArgumentConflict),
@@ -1447,7 +1486,7 @@ mod tests {
             Ok(from_env) => assert_eq!(args.models_path.as_deref(), Some(from_env.as_str())),
             Err(_) => assert_eq!(args.models_path.as_deref(), Some("/cfg/models")),
         }
-        assert_eq!(args.max_context, 2048);
+        assert_eq!(args.max_context, Some(2048));
         assert_eq!(args.steps, 64);
         assert_eq!(args.seed, Some(7));
         assert_eq!(args.backend, "cpu");
@@ -1534,7 +1573,7 @@ mod tests {
     #[test]
     fn an_explicit_flag_beats_the_config_file() {
         let cfg = config_file();
-        assert_eq!(applied(&["-c", "512"], &cfg).max_context, 512);
+        assert_eq!(applied(&["-c", "512"], &cfg).max_context, Some(512));
         assert_eq!(applied(&["-n", "5"], &cfg).steps, 5);
         assert_eq!(applied(&["--seed", "3"], &cfg).seed, Some(3));
         assert_eq!(applied(&["--backend", "auto"], &cfg).backend, "auto");
@@ -1582,10 +1621,12 @@ mod tests {
     }
 
     #[test]
-    fn max_context_defaults_to_4096_and_takes_its_aliases() {
-        assert_eq!(run_args(&[]).max_context, 4096);
+    fn max_context_is_unset_by_default_and_takes_its_aliases() {
+        // Unset asks for the model maximum fitted to memory.
+        assert_eq!(run_args(&[]).max_context, None);
+        assert_eq!(run_args(&["-c", "0"]).max_context, Some(0));
         for flag in ["-c", "--max-context", "--max-ctx", "--ctx"] {
-            assert_eq!(run_args(&[flag, "512"]).max_context, 512, "{flag}");
+            assert_eq!(run_args(&[flag, "512"]).max_context, Some(512), "{flag}");
         }
     }
 
@@ -1877,7 +1918,7 @@ mod tests {
             model: &model,
             tokenizer_paths: &paths,
             backend: "cuda",
-            max_context: 64,
+            max_context: Some(64),
             cpu_only: None,
         };
         let container = File::map(&model).expect("map");

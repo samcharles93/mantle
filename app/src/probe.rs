@@ -10,6 +10,17 @@
 //!
 //! The model runs one token at a time on the CPU, because the capture hooks
 //! the scalar matvec path.
+//!
+//! A mixture-of-experts router can pass an expert over for the whole sample:
+//! 512 tokens of a README left 41 of LFM2.5-8B-A1B's 704 routed experts
+//! unpicked. Such an expert would otherwise drop out of the table and take
+//! `allocate --default` unmeasured. Instead it is scored on *off-route* rows:
+//! every expert in a layer reads the same input, so the MoE block runs the
+//! passed-over expert on that input with its output discarded and keeps what
+//! its matvecs consumed (see `mantle_engine::taps`). Those rows are the inputs
+//! it would have seen had the router picked it on those tokens, not the tokens
+//! the router prefers for it. The table lists such tensors under `off_route`.
+//! A tensor with any routed row is scored on routed rows only.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -32,9 +43,6 @@ use crate::{BackendRequest, Engine, prepare_model};
 
 /// Arguments for `mantle probe`.
 #[derive(Args, Debug)]
-#[command(group(clap::ArgGroup::new("model-arg").args(["model_pos", "model"]).required(true)))]
-#[command(group(clap::ArgGroup::new("text-file-arg").args(["text_file_pos", "text_file"]).required(true)))]
-#[command(group(clap::ArgGroup::new("out-arg").args(["out_pos", "out"]).required(true)))]
 pub struct ProbeArgs {
     /// Unquantised .mcf model
     #[arg(index = 1, value_name = "MODEL")]
@@ -92,9 +100,20 @@ struct Row {
 }
 
 pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let model_path = crate::required(args.model_pos.take(), args.model.take());
-    let text_file = crate::required(args.text_file_pos.take(), args.text_file.take());
-    let out = crate::required(args.out_pos.take(), args.out.take());
+    let mut free = crate::Positionals::new(
+        "probe",
+        [
+            args.model_pos.take(),
+            args.text_file_pos.take(),
+            args.out_pos.take(),
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    let model_path = free.require(args.model.take(), "MODEL", "--model")?;
+    let text_file = free.require(args.text_file.take(), "TEXT_FILE", "--text-file")?;
+    let out = free.require(args.out.take(), "OUT", "--out")?;
+    free.finish()?;
     if args.rows == 0 || args.tokens == 0 {
         return Err("probe: --rows and --tokens must be greater than zero".into());
     }
@@ -124,7 +143,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
             model: &model_path,
             tokenizer_paths: &paths,
             backend: "cpu",
-            max_context: args.tokens + 8,
+            max_context: Some(args.tokens + 8),
             cpu_only: None,
         },
         &load_opts,
@@ -190,8 +209,11 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut rows_out: Vec<Row> = Vec::new();
     let mut probed = 0usize;
     let mut skipped: Vec<String> = Vec::new();
+    let mut off_route: Vec<String> = Vec::new();
+    let mut unseen = 0usize;
     for (name, info) in &targets {
         let Some(tensor) = captured.get(name) else {
+            unseen += 1;
             continue;
         };
         let tensor_rows = info.shape[0];
@@ -249,6 +271,9 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
                 },
             ));
         }
+        if tensor.off_route {
+            off_route.push(name.clone());
+        }
         rows_out.push(Row {
             name: name.clone(),
             rows: tensor_rows,
@@ -266,13 +291,22 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     std::fs::write(
         &out,
-        table_json(&model_path, &args, &method_names, &rows_out, &skipped, ran),
+        table_json(
+            &model_path,
+            &args,
+            &method_names,
+            &rows_out,
+            &skipped,
+            &off_route,
+            ran,
+        ),
     )?;
 
     eprintln!(
-        "probe: {probed}/{} tensors, at most {} rows each, {ran} tokens, {} skipped",
+        "probe: {probed}/{} tensors, at most {} rows each, {ran} tokens, {} on off-route rows, {} skipped, {unseen} never reached",
         targets.len(),
         args.rows,
+        off_route.len(),
         skipped.len()
     );
     for note in &skipped {
@@ -352,6 +386,7 @@ fn table_json(
     methods: &[String],
     rows: &[Row],
     skipped: &[String],
+    off_route: &[String],
     tokens: usize,
 ) -> String {
     let mut out = String::new();
@@ -402,11 +437,15 @@ fn table_json(
         out.push('\n');
     }
     out.push_str("  ],\n");
-    let notes: Vec<String> = skipped
-        .iter()
-        .map(|note| format!("\"{}\"", json_escape(note)))
-        .collect();
-    out.push_str(&format!("  \"skipped\": [{}]\n", notes.join(", ")));
+    let quote_all = |items: &[String]| {
+        items
+            .iter()
+            .map(|item| format!("\"{}\"", json_escape(item)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    out.push_str(&format!("  \"off_route\": [{}],\n", quote_all(off_route)));
+    out.push_str(&format!("  \"skipped\": [{}]\n", quote_all(skipped)));
     out.push_str("}\n");
     out
 }

@@ -201,6 +201,9 @@ pub struct ArchSpec {
     pub moe_activation: MoEActivationKind,
     /// The router's sigmoid.
     pub moe_router_score: RouterScoreKind,
+    /// The epsilon the router adds to its weight denominator. HF references
+    /// divide by `sum + 1e-6`, the Go-derived ones by the sum alone.
+    pub moe_router_norm_eps: f32,
     /// The complete tensor set, when the architecture declares one. The loader
     /// refuses a container that misses a name, mis-shapes one, or carries an
     /// unlisted tensor in the architecture's own namespace.
@@ -546,6 +549,24 @@ pub fn lfm2_spec() -> ArchSpec {
     }
 }
 
+/// LFM2-MoE: LFM2 naming, with a sparse MoE block replacing the dense FFN from
+/// `num_dense_layers` onward. The router is an exact sigmoid (the reference
+/// computes `torch.sigmoid`), and the per-expert gate/up/down weights are stored
+/// one tensor per expert.
+pub fn lfm2_moe_spec() -> ArchSpec {
+    let mut spec = lfm2_spec();
+    spec.name = "lfm2_moe".to_string();
+    spec.moe_router_score = RouterScoreKind::ExactSigmoid;
+    // The reference divides the routed weights by `sum + 1e-6`.
+    spec.moe_router_norm_eps = 1e-6;
+    spec.names.moe_router = n("model.layers.%d.feed_forward.gate.weight");
+    spec.names.moe_expert_bias = n("model.layers.%d.feed_forward.expert_bias");
+    spec.names.moe_expert_gate = n2("model.layers.%d.feed_forward.experts.%d.w1.weight");
+    spec.names.moe_expert_up = n2("model.layers.%d.feed_forward.experts.%d.w3.weight");
+    spec.names.moe_expert_down = n2("model.layers.%d.feed_forward.experts.%d.w2.weight");
+    spec
+}
+
 /// LFM3 naming: LFM2 plus q/k norms, sandwich norms, output gate and zero-tail
 /// partial RoPE.
 pub fn lfm3_spec() -> ArchSpec {
@@ -729,6 +750,7 @@ pub fn inkling2_spec() -> ArchSpec {
         moe_expert_layout: MoEExpertLayout::Interleaved,
         moe_activation: MoEActivationKind::SoftcappedSwiglu,
         moe_router_score: RouterScoreKind::ExactSigmoid,
+        moe_router_norm_eps: 0.0,
         names: ArchNames {
             embedding: "model.llm.embed.weight".to_string(),
             embedding_norm: "model.llm.embed_norm.weight".to_string(),

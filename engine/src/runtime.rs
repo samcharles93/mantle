@@ -313,6 +313,13 @@ impl StackedMat {
             Self::Native(native) => native.layout.cols,
         }
     }
+
+    pub fn raw(&self) -> &[u8] {
+        match self {
+            Self::Dense(mat) => mat.raw(),
+            Self::Native(native) => native.raw(),
+        }
+    }
 }
 
 /// Stacked expert tensors: `gate_up` is `[experts, 2*intermediate, hidden]`
@@ -349,6 +356,30 @@ impl MoEExperts {
     }
 }
 
+impl MoELayer {
+    /// Bytes of the block's matrices as stored: the router, every expert and
+    /// the shared expert.
+    pub fn weight_bytes(&self) -> usize {
+        let triple = |up: &Weight, gate: &Weight, down: &Weight| {
+            up.raw().len() + gate.raw().len() + down.raw().len()
+        };
+        let experts = match &self.experts {
+            MoEExperts::Separate(experts) => experts
+                .iter()
+                .map(|expert| triple(&expert.up, &expert.gate, &expert.down))
+                .sum(),
+            MoEExperts::Interleaved(stacked) => {
+                stacked.gate_up.raw().len() + stacked.down.raw().len()
+            }
+        };
+        let shared = self
+            .shared
+            .as_ref()
+            .map_or(0, |shared| triple(&shared.up, &shared.gate, &shared.down));
+        self.router.raw().len() + experts + shared
+    }
+}
+
 /// The routed-expert activation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MoEActivation {
@@ -379,6 +410,8 @@ pub struct MoELayer {
     pub router_score: mantle_ops::RouterScore,
     pub top_k: usize,
     pub route_scale: f32,
+    /// Added to the routed-weight denominator before normalising.
+    pub norm_eps: f32,
 }
 
 /// A 1-D tensor decoded to f32 (norms, biases), with its source name and dtype.
@@ -958,6 +991,50 @@ impl Instance {
             self.rope_attn_scale,
         )
     }
+
+    /// Bytes of KV cache the layers hold once `context` positions are stored.
+    ///
+    /// Recurrent layers hold none and a shared-KV consumer reads its source's
+    /// cache. A block-attention architecture keeps its caches in its execution
+    /// plan, not on the layers, so it counts zero here and its driver sizes
+    /// them. `None` on overflow.
+    pub fn kv_cache_bytes(&self, context: usize) -> Option<usize> {
+        self.layers
+            .iter()
+            .filter(|layer| !layer.is_recurrent && layer.shared_kv_source.is_none())
+            .try_fold(0usize, |total, layer| {
+                total.checked_add(layer.attn_cache.bytes_at(context)?)
+            })
+    }
+}
+
+/// The largest context in `1..=max` whose KV cache, as `bytes` reports it,
+/// fits in `budget`. `None` when not even one position fits.
+///
+/// `bytes` must never fall as the context grows, which holds for every cache
+/// that only ever stores more positions.
+pub fn largest_context_within(
+    max: usize,
+    budget: usize,
+    bytes: impl Fn(usize) -> Option<usize>,
+) -> Option<usize> {
+    let fits = |context: usize| bytes(context).is_some_and(|used| used <= budget);
+    if max == 0 || !fits(1) {
+        return None;
+    }
+    if fits(max) {
+        return Some(max);
+    }
+    let (mut lo, mut hi) = (1, max);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(lo)
 }
 
 #[cfg(test)]

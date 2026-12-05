@@ -382,7 +382,7 @@ pub fn converse(
                         dir,
                         default_model: cfg.default_model.as_deref(),
                         allow_all: false,
-                        context: cli.max_context,
+                        context: crate::fit::picker_context(cli.max_context),
                     };
                     let chosen = paths::resolve_models(&lookup, Some(&mut paths::Terminal));
                     match chosen {
