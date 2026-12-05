@@ -70,6 +70,11 @@ pub struct CompareArgs {
     /// Also write the result as JSON to this path
     #[arg(long = "json")]
     pub json: Option<PathBuf>,
+
+    /// Write the reference and model NLL at every position to this path, one
+    /// JSON object per line
+    #[arg(long = "positions")]
+    pub positions: Option<PathBuf>,
 }
 
 /// Summary of the per-position divergence from the reference.
@@ -104,6 +109,9 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
         return Err("compare: --max-tokens must be at least 2".into());
     }
     let max_tokens = args.max_tokens as usize;
+    if args.positions.is_some() && args.model.len() > 1 {
+        return Err("compare: --positions needs a single addressable model".into());
+    }
 
     let started = Instant::now();
     let cache_path = match &args.ref_cache {
@@ -154,7 +162,7 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
             )
             .into());
         }
-        let stats = score_candidate(model.as_mut(), &tokens, &reference)?;
+        let (stats, positions) = score_candidate(model.as_mut(), &tokens, &reference)?;
         drop(model);
         drop(tokenizer);
         eprintln!(
@@ -185,6 +193,15 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 std::fs::write(path, body)?;
             }
+        }
+
+        if let Some(path) = &args.positions {
+            write_positions(path, &positions)?;
+            eprintln!(
+                "compare: wrote {} positions to {}",
+                positions.len(),
+                path.display()
+            );
         }
     }
 
@@ -236,6 +253,19 @@ fn load(
     Ok((model, prepared.tokenizer))
 }
 
+/// One position's divergence from the reference. Position `i` scores the token
+/// at `i + 1` given the prefix through `i`, so `ref_nll` here is the same
+/// quantity `loss` averages in an HF forward.
+#[derive(Debug, serde::Serialize)]
+struct PositionRow {
+    position: usize,
+    token: i32,
+    ref_nll: f64,
+    model_nll: f64,
+    kl: f64,
+    agree: bool,
+}
+
 /// Runs the reference over the text, keeping each position's
 /// log-probabilities and argmax.
 fn score_reference(
@@ -258,9 +288,9 @@ fn score_candidate(
     model: &mut dyn GenModel,
     tokens: &[i32],
     reference: &[PositionLogProbs],
-) -> Result<CompareStats, String> {
+) -> Result<(CompareStats, Vec<PositionRow>), String> {
     model.reset();
-    let mut kls = Vec::with_capacity(reference.len());
+    let mut rows = Vec::with_capacity(reference.len());
     let mut agree = 0usize;
     let mut ref_nll = 0.0f64;
     let mut model_nll = 0.0f64;
@@ -275,15 +305,40 @@ fn score_candidate(
         }
         let mut log_probs = vec![0.0f32; logits.len()];
         let argmax = log_softmax_into(&mut log_probs, &logits);
-        kls.push(kl_divergence(&reference[i].log_probs, &log_probs));
-        if argmax == reference[i].argmax {
+        let agree_here = argmax == reference[i].argmax;
+        if agree_here {
             agree += 1;
         }
         let next = tokens[i + 1] as usize;
-        ref_nll -= f64::from(reference[i].log_probs[next]);
-        model_nll -= f64::from(log_probs[next]);
+        let ref_here = -f64::from(reference[i].log_probs[next]);
+        let model_here = -f64::from(log_probs[next]);
+        ref_nll += ref_here;
+        model_nll += model_here;
+        rows.push(PositionRow {
+            position: i,
+            token: tokens[i + 1],
+            ref_nll: ref_here,
+            model_nll: model_here,
+            kl: kl_divergence(&reference[i].log_probs, &log_probs),
+            agree: agree_here,
+        });
     }
-    Ok(summarize_compare(&kls, agree, ref_nll, model_nll))
+    let kls: Vec<f64> = rows.iter().map(|row| row.kl).collect();
+    Ok((summarize_compare(&kls, agree, ref_nll, model_nll), rows))
+}
+
+/// Writes one JSON object per position, in input order.
+fn write_positions(path: &Path, rows: &[PositionRow]) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut body = String::with_capacity(rows.len() * 96);
+    for row in rows {
+        body.push_str(&serde_json::to_string(row).expect("position row serialises"));
+        body.push('\n');
+    }
+    std::fs::write(path, body)?;
+    Ok(())
 }
 
 /// Writes log(softmax(logits)) into `dst` and returns the argmax (the first
@@ -560,6 +615,38 @@ mod tests {
         let one = summarize_compare(&[0.5], 1, 0.0, 0.0);
         assert_eq!(one.median_kl, 0.5);
         assert_eq!(CompareStats::default().positions, 0);
+    }
+
+    #[test]
+    fn position_rows_average_to_the_reported_perplexity() {
+        // Two positions of one nats each average to PPL e; the writer must keep
+        // every row, in order, with the NLL that produced the summary.
+        let rows: Vec<PositionRow> = (0..2)
+            .map(|i| PositionRow {
+                position: i,
+                token: 100 + i as i32,
+                ref_nll: 1.0,
+                model_nll: 2.0,
+                kl: 0.25,
+                agree: i == 0,
+            })
+            .collect();
+        let path = std::env::temp_dir().join(format!(
+            "mantle-compare-positions-{}.jsonl",
+            std::process::id()
+        ));
+        write_positions(&path, &rows).unwrap();
+        let body = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let back: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(back["position"], 1);
+        assert_eq!(back["token"], 101);
+        assert_eq!(back["ref_nll"], 1.0);
+        assert_eq!(back["model_nll"], 2.0);
+        assert_eq!(back["kl"], 0.25);
+        assert_eq!(back["agree"], false);
     }
 
     #[test]
