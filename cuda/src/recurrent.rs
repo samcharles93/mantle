@@ -539,6 +539,150 @@ pub fn deltanet_recurrent(
     )
 }
 
+/// Batched causal 1D depthwise convolution followed by SiLU over `[n, channels]`.
+pub fn deltanet_conv_silu_batch(
+    cuda: &Cuda,
+    input: &DeviceBuffer,
+    conv_w: &DeviceBuffer,
+    state: &mut DeviceBuffer,
+    out: &mut DeviceBuffer,
+    n: usize,
+    channels: usize,
+    klen: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaDeltaNetConvSiLUBatchF32";
+    let io_elems = n
+        .checked_mul(channels)
+        .ok_or_else(|| CudaError::invalid(OP, "n * channels overflows"))?;
+    let weight_elems = channels
+        .checked_mul(klen)
+        .ok_or_else(|| CudaError::invalid(OP, "channels * klen overflows"))?;
+    let state_elems = channels
+        .checked_mul(klen.saturating_sub(1))
+        .ok_or_else(|| CudaError::invalid(OP, "channels * (klen - 1) overflows"))?;
+    require(OP, input, io_elems, "input")?;
+    require(OP, conv_w, weight_elems, "conv_w")?;
+    require(OP, state, state_elems.max(1), "state")?;
+    require(OP, out, io_elems, "out")?;
+    let n_cuda = dim(OP, "n", n)?;
+    let channels_cuda = dim(OP, "channels", channels)?;
+    let klen_cuda = dim(OP, "klen", klen)?;
+    let input_ptr = input.f32_const(OP)?;
+    let weight_ptr = conv_w.f32_const(OP)?;
+    let state_ptr = state.f32_ptr(OP)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    // SAFETY: input/out cover n*channels, conv_w covers channels*klen, state
+    // covers at least max(1, channels*(klen-1)) elements on a live stream.
+    check(
+        unsafe {
+            ffi::mantleCudaDeltaNetConvSiLUBatchF32(
+                input_ptr,
+                weight_ptr,
+                state_ptr,
+                out_ptr,
+                n_cuda,
+                channels_cuda,
+                klen_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Batched DeltaNet recurrent scan over `[n, conv_dim]` convolved+SiLU'd `[Q | K | V]`.
+#[allow(clippy::too_many_arguments)]
+pub fn deltanet_prefill_batch(
+    cuda: &Cuda,
+    state: &mut DeviceBuffer,
+    conv_out: &DeviceBuffer,
+    a_log: &DeviceBuffer,
+    delta_a: &DeviceBuffer,
+    delta_b: &DeviceBuffer,
+    dt_bias: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    scale: f32,
+    n: usize,
+    head_key_dim: usize,
+    head_value_dim: usize,
+    n_value_heads: usize,
+    n_key_heads: usize,
+    group_size: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaDeltaNetPrefillF32";
+    if group_size == 0 {
+        return Err(CudaError::invalid(
+            OP,
+            "group_size must be greater than zero",
+        ));
+    }
+    let key_dim = n_key_heads
+        .checked_mul(head_key_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "key_dim overflows"))?;
+    let value_dim = n_value_heads
+        .checked_mul(head_value_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "value_dim overflows"))?;
+    let conv_dim = key_dim
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(value_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "conv_dim overflows"))?;
+    let state_elems = value_dim
+        .checked_mul(head_key_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "state shape overflows"))?;
+    let conv_elems = n
+        .checked_mul(conv_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "n * conv_dim overflows"))?;
+    let v_elems = n
+        .checked_mul(value_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "n * value_dim overflows"))?;
+    let gate_elems = n
+        .checked_mul(n_value_heads)
+        .ok_or_else(|| CudaError::invalid(OP, "n * n_value_heads overflows"))?;
+    require(OP, state, state_elems, "state")?;
+    require(OP, conv_out, conv_elems, "conv_out")?;
+    require(OP, a_log, n_value_heads, "a_log")?;
+    require(OP, dt_bias, n_value_heads, "dt_bias")?;
+    require(OP, delta_a, gate_elems, "delta_a")?;
+    require(OP, delta_b, gate_elems, "delta_b")?;
+    require(OP, out, v_elems, "out")?;
+    let n_cuda = dim(OP, "n", n)?;
+    let key_dim_cuda = dim(OP, "head_key_dim", head_key_dim)?;
+    let value_dim_cuda = dim(OP, "head_value_dim", head_value_dim)?;
+    let n_value_cuda = dim(OP, "n_value_heads", n_value_heads)?;
+    let n_key_cuda = dim(OP, "n_key_heads", n_key_heads)?;
+    let group_cuda = dim(OP, "group_size", group_size)?;
+    let state_ptr = state.f32_ptr(OP)?;
+    let conv_ptr = conv_out.f32_const(OP)?;
+    let a_ptr = a_log.f32_const(OP)?;
+    let da_ptr = delta_a.f32_const(OP)?;
+    let db_ptr = delta_b.f32_const(OP)?;
+    let dt_ptr = dt_bias.f32_const(OP)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    // SAFETY: all buffers cover their documented batched shapes and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaDeltaNetPrefillF32(
+                state_ptr,
+                conv_ptr,
+                a_ptr,
+                da_ptr,
+                db_ptr,
+                dt_ptr,
+                out_ptr,
+                scale,
+                n_cuda,
+                key_dim_cuda,
+                value_dim_cuda,
+                n_value_cuda,
+                n_key_cuda,
+                group_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Fused MoE router: sigmoid, bias, deterministic top-k and normalised weights.
 ///
 /// `raw` holds `num_experts` f32 and is overwritten with `sigmoid(raw)`.

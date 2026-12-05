@@ -111,13 +111,15 @@ unsafe extern "C" {
         n_heads_k: i32,
         stream: CudaStream,
     ) -> i32;
-    pub(crate) fn mantleCudaRMSNormGatedF32(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaRMSNormGatedHeadsF32(
         out: *mut f32,
         y: *const f32,
         z: *const f32,
         weight: *const f32,
         eps: f32,
-        n: i32,
+        head_dim: i32,
+        n_heads: i32,
         norm_before_gate: i32,
         stream: CudaStream,
     ) -> i32;
@@ -635,6 +637,14 @@ unsafe extern "C" {
         blocks_per_row: i32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn mantleCudaSplitFusedQGateF32(
+        q: *mut f32,
+        gate: *mut f32,
+        fused: *const f32,
+        n_head: i32,
+        head_dim: i32,
+        stream: CudaStream,
+    ) -> i32;
 
     // Prefill attention.
     #[allow(clippy::too_many_arguments)]
@@ -885,6 +895,34 @@ unsafe extern "C" {
         dt_bias: *const f32,
         out: *mut f32,
         scale: f32,
+        head_key_dim: i32,
+        head_value_dim: i32,
+        n_value_heads: i32,
+        n_key_heads: i32,
+        group_size: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaDeltaNetConvSiLUBatchF32(
+        input: *const f32,
+        conv_w: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        n: i32,
+        channels: i32,
+        klen: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaDeltaNetPrefillF32(
+        state: *mut f32,
+        conv_out: *const f32,
+        a_log: *const f32,
+        delta_a: *const f32,
+        delta_b: *const f32,
+        dt_bias: *const f32,
+        out: *mut f32,
+        scale: f32,
+        n: i32,
         head_key_dim: i32,
         head_value_dim: i32,
         n_value_heads: i32,

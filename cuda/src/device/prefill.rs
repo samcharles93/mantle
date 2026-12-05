@@ -55,16 +55,18 @@ use crate::{
     Blas, Cuda, CudaError, DeviceBuffer, GemmShape, add_bias_rows, add_vectors, apply_rope_rows,
     attention_inner_f16_cache, attention_inner_f16_cache_batch, attention_inner_mixed_cache,
     attention_inner_mixed_cache_batch, attention_prefill_f16, attention_prefill_f16_supported,
-    attn_gate_scale, convert_f32_to_bf16, logit_softcap, quant_batch_mma_supported,
-    quant_matvec_cached_batch, quant_matvec_cached_batch_mma_hilo, quant_matvec_k4_batch,
-    quant_matvec_k4_batch_mma_hilo, quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo, rmsnorm,
+    attn_gate_scale, convert_f32_to_bf16, deltanet_conv_silu_batch, deltanet_prefill_batch,
+    logit_softcap, quant_batch_mma_supported, quant_matvec_cached_batch,
+    quant_matvec_cached_batch_mma_hilo, quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo,
+    quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo, rmsnorm, rmsnorm_gated_heads,
     rmsnorm_rows, scale_add, scale_f32_in_place, shortconv_depthwise_batch, shortconv_state_rotate,
-    silu_mul, store_kv_f16_row, store_kv_f16_rows, store_kv_pairs_q8_row_broadcast,
+    silu_mul, split_fused_q_gate, store_kv_f16_row, store_kv_f16_rows,
+    store_kv_pairs_q8_row_broadcast,
 };
 
 use super::{
-    DeviceAttention, DeviceError, DeviceKv, DeviceKvStorage, DeviceLayer, DeviceModel,
-    DeviceShortConv, FfnActivation, Resident, ResidentLayout, Scratch, branch_scale,
+    DeviceAttention, DeviceDeltaNet, DeviceError, DeviceKv, DeviceKvStorage, DeviceLayer,
+    DeviceModel, DeviceShortConv, FfnActivation, Resident, ResidentLayout, Scratch, branch_scale,
     host_embedding_row, matvec_selected, shape,
 };
 
@@ -220,6 +222,15 @@ impl DeviceModel {
                     "layer {index}: FFN width differs from the model maximum"
                 ));
             }
+            if let Some(dn) = &layer.delta_net
+                && (dn.value_dim != dims.max_delta_value_dim
+                    || dn.conv_dim != dims.max_delta_conv_dim
+                    || dn.num_value_heads != dims.max_delta_value_heads)
+            {
+                return Some(format!(
+                    "layer {index}: DeltaNet widths differ from the model maximum"
+                ));
+            }
             let Some(attention) = &layer.attention else {
                 continue;
             };
@@ -338,6 +349,8 @@ impl DeviceModel {
             )?;
             if let Some(conv) = &mut layer.short_conv {
                 run_shortconv_batch(&gemm, batch, conv)?;
+            } else if let Some(dn) = &mut layer.delta_net {
+                run_delta_net_batch(&gemm, batch, dn, eps)?;
             } else {
                 let attention = layer.attention.as_ref().ok_or_else(|| {
                     shape("prefill", format!("layer {index}: no attention block"))
@@ -453,6 +466,17 @@ struct ConvScratch {
     state: DeviceBuffer,
 }
 
+/// DeltaNet batched staging, present when the model has a DeltaNet layer.
+struct DeltaBatchScratch {
+    qkv: DeviceBuffer,
+    conv: DeviceBuffer,
+    v: DeviceBuffer,
+    a: DeviceBuffer,
+    b: DeviceBuffer,
+    z: DeviceBuffer,
+    out: DeviceBuffer,
+}
+
 /// Every `[n, ...]` device buffer one batched prefill uses.
 struct Batch {
     n: usize,
@@ -466,6 +490,7 @@ struct Batch {
     /// Output of a sandwich norm.
     branch: DeviceBuffer,
     q: DeviceBuffer,
+    q_fused: Option<DeviceBuffer>,
     q_normed: DeviceBuffer,
     attn: DeviceBuffer,
     gate: DeviceBuffer,
@@ -478,6 +503,7 @@ struct Batch {
     /// The last residual row, for the output head.
     last: DeviceBuffer,
     conv: Option<ConvScratch>,
+    delta: Option<DeltaBatchScratch>,
     gemm: GemmScratch,
 }
 
@@ -491,9 +517,15 @@ impl Batch {
         }
         let dims = &model.dims;
         let hidden = dims.hidden;
-        let widest = hidden.max(dims.max_ffn).max(dims.max_q_dim);
+        let widest = hidden
+            .max(dims.max_ffn)
+            .max(dims.max_q_dim)
+            .max(dims.max_delta_value_dim);
         let blocks = widest.div_ceil(32);
         let mut bf16_lens = vec![n * hidden, n * dims.max_q_dim, n * dims.max_ffn, hidden];
+        if dims.max_delta_value_dim > 0 {
+            bf16_lens.push(n * dims.max_delta_value_dim);
+        }
         bf16_lens.sort_unstable();
         bf16_lens.dedup();
         let bf16 = bf16_lens
@@ -515,6 +547,24 @@ impl Batch {
             }),
             None => None,
         };
+        let q_fused = if dims.max_fused_q_dim > 0 {
+            Some(cuda.alloc_f32(n * dims.max_fused_q_dim)?)
+        } else {
+            None
+        };
+        let delta = if dims.max_delta_conv_dim > 0 {
+            Some(DeltaBatchScratch {
+                qkv: cuda.alloc_f32(n * dims.max_delta_conv_dim)?,
+                conv: cuda.alloc_f32(n * dims.max_delta_conv_dim)?,
+                v: cuda.alloc_f32(n * dims.max_delta_value_dim)?,
+                a: cuda.alloc_f32(n * dims.max_delta_value_heads)?,
+                b: cuda.alloc_f32(n * dims.max_delta_value_heads)?,
+                z: cuda.alloc_f32(n * dims.max_delta_value_dim)?,
+                out: cuda.alloc_f32(n * dims.max_delta_value_dim)?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             n,
             x: cuda.alloc_f32(n * hidden)?,
@@ -523,6 +573,7 @@ impl Batch {
             down: cuda.alloc_f32(n * hidden)?,
             branch: cuda.alloc_f32(n * hidden)?,
             q: cuda.alloc_f32(n * dims.max_q_dim)?,
+            q_fused,
             q_normed: cuda.alloc_f32(n * dims.max_q_dim)?,
             attn: cuda.alloc_f32(n * dims.max_q_dim)?,
             gate: cuda.alloc_f32(n * dims.max_q_dim)?,
@@ -534,6 +585,7 @@ impl Batch {
             act: cuda.alloc_f32(n * dims.max_ffn)?,
             last: cuda.alloc_f32(hidden)?,
             conv,
+            delta,
             gemm: GemmScratch {
                 bf16,
                 xq: cuda.alloc_i8(n * blocks * 32)?,
@@ -859,6 +911,84 @@ fn run_shortconv_batch(
     gemm.project(scratch, &conv.out_proj, &staging.out, proj, n)
 }
 
+/// Gated DeltaNet block over a prompt batch: batched input projections,
+/// causal conv + SiLU over `n` rows updating `conv_state`, fused L2-norm +
+/// recurrent scan updating `recurrent_state`, per-head gated RMSNorm, and
+/// batched `out_proj` into `proj`.
+fn run_delta_net_batch(
+    gemm: &Gemm,
+    batch: &mut Batch,
+    dn: &mut DeviceDeltaNet,
+    eps: f32,
+) -> Result<(), DeviceError> {
+    let cuda = gemm.cuda;
+    let n = batch.n;
+    let Batch {
+        normed,
+        proj,
+        delta,
+        gemm: scratch,
+        ..
+    } = batch;
+    let delta = delta
+        .as_mut()
+        .ok_or_else(|| shape("prefill", "DeltaNet layer without DeltaNet scratch"))?;
+
+    gemm.project(scratch, &dn.qkv_proj, normed, &mut delta.qkv, n)?;
+    gemm.project(scratch, &dn.a_proj, normed, &mut delta.a, n)?;
+    gemm.project(scratch, &dn.b_proj, normed, &mut delta.b, n)?;
+    gemm.project(scratch, &dn.z_proj, normed, &mut delta.z, n)?;
+
+    deltanet_conv_silu_batch(
+        cuda,
+        &delta.qkv,
+        &dn.conv_kernel,
+        &mut dn.conv_state,
+        &mut delta.conv,
+        n,
+        dn.conv_dim,
+        dn.conv_klen,
+    )?;
+
+    let scale = (1.0f64 / (dn.head_key_dim as f64).sqrt()) as f32;
+    let group_size = if dn.num_key_heads > 0 && dn.num_value_heads > dn.num_key_heads {
+        dn.num_value_heads / dn.num_key_heads
+    } else {
+        1
+    };
+    deltanet_prefill_batch(
+        cuda,
+        &mut dn.recurrent_state,
+        &delta.conv,
+        &dn.a_log,
+        &delta.a,
+        &delta.b,
+        &dn.dt_bias,
+        &mut delta.out,
+        scale,
+        n,
+        dn.head_key_dim,
+        dn.head_value_dim,
+        dn.num_value_heads,
+        dn.num_key_heads,
+        group_size,
+    )?;
+
+    rmsnorm_gated_heads(
+        cuda,
+        &mut delta.v,
+        &delta.out,
+        &delta.z,
+        &dn.norm,
+        eps,
+        dn.head_value_dim,
+        n * dn.num_value_heads,
+        true,
+    )?;
+
+    gemm.project(scratch, &dn.out_proj, &delta.v, proj, n)
+}
+
 struct AttentionArgs {
     start_pos: usize,
     eps: f32,
@@ -932,6 +1062,7 @@ fn run_attention_batch(
         normed,
         proj,
         q,
+        q_fused,
         q_normed,
         attn,
         gate,
@@ -950,7 +1081,15 @@ fn run_attention_batch(
             "a shared-KV layer cannot batch its projections",
         ));
     };
-    gemm.project(scratch, &attention.wq, normed, q, n)?;
+    if attention.fused_q_gate {
+        let q_fused = q_fused
+            .as_mut()
+            .ok_or_else(|| shape("prefill attention", "missing q_fused scratch"))?;
+        gemm.project(scratch, &attention.wq, normed, q_fused, n)?;
+        split_fused_q_gate(cuda, q, gate, q_fused, n * n_head, attention.head_dim)?;
+    } else {
+        gemm.project(scratch, &attention.wq, normed, q, n)?;
+    }
     gemm.project(scratch, wk, normed, k, n)?;
     gemm.project(scratch, wv, normed, v, n)?;
     if let Some(bias) = &attention.q_bias {
@@ -1172,6 +1311,8 @@ fn run_attention_batch(
 
     if let Some(gate_weight) = &attention.gate {
         gemm.project(scratch, gate_weight, normed, gate, n)?;
+    }
+    if attention.gate.is_some() || attention.fused_q_gate {
         attn_gate_scale(
             cuda,
             attn,

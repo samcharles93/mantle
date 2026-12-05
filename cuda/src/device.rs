@@ -36,15 +36,15 @@
 //!
 //! Dense or quantized attention and gated SiLU/GELU FFN layers (including
 //! heterogeneous per-layer head dimensions, KV head counts, and FFN widths),
-//! the LFM2/LFM3 short-conv block, per-head Q/K/V norms, `value_from_key`,
-//! shared-KV consumer layers, per-layer input (PLE) gated residuals, BF16
-//! activation rounding, per-layer residual scalars, attention output gates,
-//! sandwich post-attention and post-FFN norms, optional projection biases,
-//! partial (zero-tail) RoPE and sliding windows. MoE (including Gemma 4 MoE),
-//! DeltaNet, Mamba, and looped or block-attention architectures (including
-//! `inkling2_loop`) are rejected with a typed error at load. Multimodal
-//! containers whose text decoder lies inside this subset still load for
-//! text-only decoding.
+//! the LFM2/LFM3 short-conv block, Qwen3.5 Gated DeltaNet and fused Q+gate
+//! attention, per-head Q/K/V norms, `value_from_key`, shared-KV consumer
+//! layers, per-layer input (PLE) gated residuals, BF16 activation rounding,
+//! per-layer residual scalars, attention output gates, sandwich post-attention
+//! and post-FFN norms, optional projection biases, partial (zero-tail) RoPE
+//! and sliding windows. MoE (including Gemma 4 MoE), Mamba, and looped or
+//! block-attention architectures (including `inkling2_loop`) are rejected with
+//! a typed error at load. Multimodal containers whose text decoder lies inside
+//! this subset still load for text-only decoding.
 
 mod generate;
 mod prefill;
@@ -59,7 +59,7 @@ use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::{self, LoadError, LoadOptions};
 use mantle_engine::model::Mat;
 use mantle_engine::profile::Phase;
-use mantle_engine::runtime::{ConvKernel, Instance, Layer, LoadedVec, Weight};
+use mantle_engine::runtime::{ConvKernel, DeltaNetLayer, Instance, Layer, LoadedVec, Weight};
 use mantle_kernels::gemm::quant::{QuantMat, dequantize_row};
 use mcf::DType as ModelDType;
 
@@ -68,11 +68,13 @@ use crate::{
     AttentionSplits, Blas, Cuda, CudaError, DECODE_MAX_CHUNKS, DType, DeviceBuffer,
     QuantActivation, QuantSegment, add_vectors, add_vectors_n, apply_rope_inplace, apply_rope_pair,
     argmax_into, attention_inner_f16_cache, attention_inner_mixed_cache, attn_gate_scale,
-    convert_f32_to_bf16_n, gelu_mul_n, logit_softcap, quant_decode_dp4a, quant_decode_dp4a_multi,
-    quant_decode_quantize_x, quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi,
-    quant_matvec_k4, quant_matvec_q4, rmsnorm, rmsnorm_rows, rmsnorm_rows_pair, round_bf16_n,
+    convert_f32_to_bf16_n, deltanet_l2norm, deltanet_recurrent, gelu_mul_n, logit_softcap,
+    mamba_depthwise_conv, quant_decode_dp4a, quant_decode_dp4a_multi, quant_decode_quantize_x,
+    quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4,
+    rmsnorm, rmsnorm_gated_heads, rmsnorm_rows, rmsnorm_rows_pair, round_bf16_n,
     scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise, shortconv_depthwise_exact,
-    silu_mul_n, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
+    silu_f32_in_place_n, silu_mul_n, split_fused_q_gate, store_kv_pairs_f16,
+    store_kv_pairs_q8_row_broadcast,
 };
 
 /// Errors from device loading and decoding.
@@ -633,9 +635,11 @@ struct DeviceAttention {
     /// omit a separate value projection.
     wv: Option<Resident>,
     wo: Resident,
-    /// Standalone LFM3 output gate (`gate_proj`), applied before `wo`.
+    /// Standalone output gate (`gate_proj`), applied before `wo`.
     gate: Option<Resident>,
     gate_per_head: bool,
+    /// Query projection packs `[q_0 | gate_0 | q_1 | gate_1 ...]`.
+    fused_q_gate: bool,
     /// Per-head Q/K norm weights (`head_dim` elements, shared across heads via
     /// `rmsnorm_rows` / `rmsnorm_rows_pair`).
     q_norm: Option<DeviceBuffer>,
@@ -714,6 +718,29 @@ struct DevicePleLayer {
     post_norm: DeviceBuffer,
 }
 
+/// One layer's Gated DeltaNet linear-attention block (Qwen3.5).
+struct DeviceDeltaNet {
+    qkv_proj: Resident,
+    a_proj: Resident,
+    b_proj: Resident,
+    z_proj: Resident,
+    out_proj: Resident,
+    conv_kernel: DeviceBuffer,
+    conv_state: DeviceBuffer,
+    norm: DeviceBuffer,
+    a_log: DeviceBuffer,
+    dt_bias: DeviceBuffer,
+    recurrent_state: DeviceBuffer,
+    num_key_heads: usize,
+    num_value_heads: usize,
+    head_key_dim: usize,
+    head_value_dim: usize,
+    key_dim: usize,
+    value_dim: usize,
+    conv_dim: usize,
+    conv_klen: usize,
+}
+
 /// Per-layer resident parameters.
 struct DeviceLayer {
     attn_norm: DeviceBuffer,
@@ -722,6 +749,7 @@ struct DeviceLayer {
     post_ffn_norm: Option<DeviceBuffer>,
     attention: Option<DeviceAttention>,
     short_conv: Option<DeviceShortConv>,
+    delta_net: Option<DeviceDeltaNet>,
     ffn_up: Resident,
     ffn_gate: Resident,
     ffn_down: Resident,
@@ -773,6 +801,48 @@ impl DeviceKv {
     }
 }
 
+/// Per-token DeltaNet scratch buffers, allocated only when the model has at
+/// least one DeltaNet layer.
+struct DeltaScratch {
+    qkv: DeviceBuffer,
+    conv: DeviceBuffer,
+    q: DeviceBuffer,
+    k: DeviceBuffer,
+    v: DeviceBuffer,
+    a: DeviceBuffer,
+    b: DeviceBuffer,
+    z: DeviceBuffer,
+    out: DeviceBuffer,
+}
+
+impl DeltaScratch {
+    fn new(cuda: &Cuda, dims: &Dims) -> Result<Self, CudaError> {
+        Ok(Self {
+            qkv: cuda.alloc_f32(dims.max_delta_conv_dim)?,
+            conv: cuda.alloc_f32(dims.max_delta_conv_dim)?,
+            q: cuda.alloc_f32(dims.max_delta_key_dim)?,
+            k: cuda.alloc_f32(dims.max_delta_key_dim)?,
+            v: cuda.alloc_f32(dims.max_delta_value_dim)?,
+            a: cuda.alloc_f32(dims.max_delta_value_heads)?,
+            b: cuda.alloc_f32(dims.max_delta_value_heads)?,
+            z: cuda.alloc_f32(dims.max_delta_value_dim)?,
+            out: cuda.alloc_f32(dims.max_delta_value_dim)?,
+        })
+    }
+
+    fn byte_len(&self) -> usize {
+        self.qkv.byte_len()
+            + self.conv.byte_len()
+            + self.q.byte_len()
+            + self.k.byte_len()
+            + self.v.byte_len()
+            + self.a.byte_len()
+            + self.b.byte_len()
+            + self.z.byte_len()
+            + self.out.byte_len()
+    }
+}
+
 /// Reusable per-token device buffers. Sized once from the model's maximum
 /// layer width; every layer must fit inside them.
 struct Scratch {
@@ -780,6 +850,7 @@ struct Scratch {
     norm: DeviceBuffer,
     norm2: DeviceBuffer,
     q: DeviceBuffer,
+    q_fused: Option<DeviceBuffer>,
     k: DeviceBuffer,
     v: DeviceBuffer,
     /// Post-head-norm Q, K, and optional V. Kept separate from the projection
@@ -797,6 +868,7 @@ struct Scratch {
     ffn_act: DeviceBuffer,
     sc_proj: DeviceBuffer,
     sc_conv: DeviceBuffer,
+    delta: Option<DeltaScratch>,
     /// Gemma 4 per-layer inputs, `[layer_count * ple_hidden]` each.
     /// `ple_input` holds the per-layer inputs across the layer loop,
     /// `ple_proj` the projection output, `ple_tok` the token row, and
@@ -837,7 +909,12 @@ struct Dims {
     max_ffn: usize,
     head_count: usize,
     max_q_dim: usize,
+    max_fused_q_dim: usize,
     max_kv_stride: usize,
+    max_delta_key_dim: usize,
+    max_delta_value_dim: usize,
+    max_delta_conv_dim: usize,
+    max_delta_value_heads: usize,
     ple_hidden: usize,
     ple_layer_count: usize,
     has_v_norm: bool,
@@ -856,6 +933,7 @@ impl Dims {
         self.hidden
             .max(self.max_ffn)
             .max(self.max_q_dim)
+            .max(self.max_delta_value_dim)
             .max(self.ple_total())
     }
 }
@@ -1128,14 +1206,18 @@ impl DeviceModel {
         &self.graphs.stats
     }
 
-    /// Clear the position and the short-conv state. KV rows are not zeroed:
-    /// attention only reads positions that were written at or before the
-    /// current one.
+    /// Clear the position and the recurrent states (short-conv and DeltaNet).
+    /// KV rows are not zeroed: attention only reads positions that were written
+    /// at or before the current one.
     pub fn reset(&mut self) -> Result<(), DeviceError> {
         self.pos = 0;
         for layer in &mut self.layers {
             if let Some(conv) = &mut layer.short_conv {
                 scale_f32_in_place(&self.cuda, &mut conv.state, 0.0)?;
+            }
+            if let Some(dn) = &mut layer.delta_net {
+                scale_f32_in_place(&self.cuda, &mut dn.conv_state, 0.0)?;
+                scale_f32_in_place(&self.cuda, &mut dn.recurrent_state, 0.0)?;
             }
         }
         Ok(())
@@ -1378,6 +1460,8 @@ impl DeviceModel {
             let _p = PhaseScope::new(cuda, Phase::Attention);
             if let Some(conv) = &mut layer.short_conv {
                 run_shortconv(cuda, blas, scratch, conv, *int8_decode)?;
+            } else if let Some(dn) = &mut layer.delta_net {
+                run_delta_net(cuda, blas, scratch, dn, *rms_epsilon, *int8_decode)?;
             } else {
                 let attention = layer
                     .attention
@@ -1903,6 +1987,152 @@ fn run_shortconv(
     Ok(())
 }
 
+/// Gated DeltaNet linear-attention block for one token step, mirroring
+/// `engine::forward::delta_net`.
+fn run_delta_net(
+    cuda: &Cuda,
+    blas: &Blas,
+    scratch: &mut Scratch,
+    dn: &mut DeviceDeltaNet,
+    eps: f32,
+    mode: Int8Decode,
+) -> Result<(), DeviceError> {
+    let Scratch {
+        norm,
+        proj,
+        bf16_act,
+        x_quant,
+        x_scale,
+        delta,
+        ..
+    } = scratch;
+    let delta = delta
+        .as_mut()
+        .ok_or_else(|| unsupported("missing DeltaNet scratch buffers"))?;
+
+    matvec_selected(
+        cuda,
+        blas,
+        mode,
+        &dn.qkv_proj,
+        &mut delta.qkv,
+        norm,
+        bf16_act,
+        x_quant,
+        x_scale,
+    )?;
+    matvec_selected(
+        cuda,
+        blas,
+        mode,
+        &dn.a_proj,
+        &mut delta.a,
+        norm,
+        bf16_act,
+        x_quant,
+        x_scale,
+    )?;
+    matvec_selected(
+        cuda,
+        blas,
+        mode,
+        &dn.b_proj,
+        &mut delta.b,
+        norm,
+        bf16_act,
+        x_quant,
+        x_scale,
+    )?;
+    matvec_selected(
+        cuda,
+        blas,
+        mode,
+        &dn.z_proj,
+        &mut delta.z,
+        norm,
+        bf16_act,
+        x_quant,
+        x_scale,
+    )?;
+
+    mamba_depthwise_conv(
+        cuda,
+        &delta.qkv,
+        &dn.conv_kernel,
+        None,
+        &mut dn.conv_state,
+        &mut delta.conv,
+        dn.conv_dim,
+        dn.conv_klen,
+    )?;
+    silu_f32_in_place_n(cuda, &mut delta.conv, dn.conv_dim)?;
+
+    delta
+        .q
+        .copy_device_range(cuda, &delta.q, 0, &delta.conv, 0, dn.key_dim)?;
+    delta
+        .k
+        .copy_device_range(cuda, &delta.k, 0, &delta.conv, dn.key_dim, dn.key_dim)?;
+    delta
+        .v
+        .copy_device_range(cuda, &delta.v, 0, &delta.conv, 2 * dn.key_dim, dn.value_dim)?;
+
+    deltanet_l2norm(cuda, &mut delta.q, 1e-6, dn.head_key_dim, dn.num_key_heads)?;
+    deltanet_l2norm(cuda, &mut delta.k, 1e-6, dn.head_key_dim, dn.num_key_heads)?;
+
+    let scale = (1.0f64 / (dn.head_key_dim as f64).sqrt()) as f32;
+    let group_size = if dn.num_key_heads > 0 && dn.num_value_heads > dn.num_key_heads {
+        dn.num_value_heads / dn.num_key_heads
+    } else {
+        1
+    };
+    deltanet_recurrent(
+        cuda,
+        &mut dn.recurrent_state,
+        &delta.q,
+        &delta.k,
+        &delta.v,
+        &dn.a_log,
+        &delta.a,
+        &delta.b,
+        &dn.dt_bias,
+        &mut delta.out,
+        scale,
+        dn.head_key_dim,
+        dn.head_value_dim,
+        dn.num_value_heads,
+        dn.num_key_heads,
+        group_size,
+    )?;
+
+    // Write the normed, gated output into `delta.v` (dead after
+    // `deltanet_recurrent`) so `out` and `y` remain distinct for `__restrict__`.
+    rmsnorm_gated_heads(
+        cuda,
+        &mut delta.v,
+        &delta.out,
+        &delta.z,
+        &dn.norm,
+        eps,
+        dn.head_value_dim,
+        dn.num_value_heads,
+        true,
+    )?;
+
+    matvec_selected(
+        cuda,
+        blas,
+        mode,
+        &dn.out_proj,
+        proj,
+        &delta.v,
+        bf16_act,
+        x_quant,
+        x_scale,
+    )?;
+    Ok(())
+}
+
 /// Whether the depthwise stage must use the host's non-contracting arithmetic.
 /// Go's device fast path needs both projections quantized; one dense projection
 /// makes `ensureQuantMat` fail and the reference runs the host convolution.
@@ -2019,48 +2249,59 @@ fn run_attention(
         _ => None,
     };
 
-    if let Some(((q, q_scales, bpr), (k, k_scales, _), (v, v_scales, _))) = fused {
+    if let Some(((q_w, q_scales, bpr), (k_w, k_scales, _), (v_w, v_scales, _))) = fused {
+        let Scratch {
+            q,
+            q_fused,
+            gate,
+            k,
+            v,
+            norm,
+            x_quant,
+            x_scale,
+            ..
+        } = scratch;
+        let q_target = if attention.fused_q_gate {
+            q_fused
+                .as_mut()
+                .ok_or_else(|| unsupported("missing q_fused scratch"))?
+        } else {
+            q
+        };
         let mut segments = Vec::with_capacity(4);
         segments.push(QuantSegment {
-            q,
+            q: q_w,
             scales: q_scales,
-            y: &mut scratch.q,
+            y: q_target,
             rows: attention.wq.rows,
         });
-        if let (Some(gate), Some((g, g_scales, _))) = (&attention.gate, gate_cached) {
+        if let (Some(attn_gate), Some((g, g_scales, _))) = (&attention.gate, gate_cached) {
             segments.push(QuantSegment {
                 q: g,
                 scales: g_scales,
-                y: &mut scratch.gate,
-                rows: gate.rows,
+                y: gate,
+                rows: attn_gate.rows,
             });
         }
         segments.push(QuantSegment {
-            q: k,
+            q: k_w,
             scales: k_scales,
-            y: &mut scratch.k,
+            y: k,
             rows: attention.wk.as_ref().map_or(0, |wk| wk.rows),
         });
         segments.push(QuantSegment {
-            q: v,
+            q: v_w,
             scales: v_scales,
-            y: &mut scratch.v,
+            y: v,
             rows: attention.wv.as_ref().map_or(0, |wv| wv.rows),
         });
         if mode == Int8Decode::Fast {
-            quant_decode_quantize_x(
-                cuda,
-                &mut scratch.x_quant,
-                &mut scratch.x_scale,
-                &scratch.norm,
-                attention.wq.cols,
-                bpr,
-            )?;
+            quant_decode_quantize_x(cuda, x_quant, x_scale, norm, attention.wq.cols, bpr)?;
             quant_decode_dp4a_multi(
                 cuda,
                 &mut segments,
-                &scratch.x_quant,
-                &scratch.x_scale,
+                x_quant,
+                x_scale,
                 attention.wq.cols,
                 bpr,
             )?;
@@ -2068,7 +2309,7 @@ fn run_attention(
             quant_matvec_int8_blocks_multi(
                 cuda,
                 &mut segments,
-                &scratch.norm,
+                norm,
                 None,
                 QuantActivation::None,
                 attention.wq.cols,
@@ -2076,56 +2317,57 @@ fn run_attention(
             )?;
         }
     } else {
+        let Scratch {
+            q,
+            q_fused,
+            gate,
+            k,
+            v,
+            norm,
+            bf16_act,
+            x_quant,
+            x_scale,
+            ..
+        } = scratch;
+        let q_target = if attention.fused_q_gate {
+            q_fused
+                .as_mut()
+                .ok_or_else(|| unsupported("missing q_fused scratch"))?
+        } else {
+            q
+        };
         matvec_selected(
             cuda,
             blas,
             mode,
             &attention.wq,
-            &mut scratch.q,
-            &scratch.norm,
-            &mut scratch.bf16_act,
-            &mut scratch.x_quant,
-            &mut scratch.x_scale,
+            q_target,
+            norm,
+            bf16_act,
+            x_quant,
+            x_scale,
         )?;
-        if let Some(gate) = &attention.gate {
+        if let Some(attn_gate) = &attention.gate {
             matvec_selected(
-                cuda,
-                blas,
-                mode,
-                gate,
-                &mut scratch.gate,
-                &scratch.norm,
-                &mut scratch.bf16_act,
-                &mut scratch.x_quant,
-                &mut scratch.x_scale,
+                cuda, blas, mode, attn_gate, gate, norm, bf16_act, x_quant, x_scale,
             )?;
         }
         if let Some(wk) = &attention.wk {
-            matvec_selected(
-                cuda,
-                blas,
-                mode,
-                wk,
-                &mut scratch.k,
-                &scratch.norm,
-                &mut scratch.bf16_act,
-                &mut scratch.x_quant,
-                &mut scratch.x_scale,
-            )?;
+            matvec_selected(cuda, blas, mode, wk, k, norm, bf16_act, x_quant, x_scale)?;
         }
         if let Some(wv) = &attention.wv {
-            matvec_selected(
-                cuda,
-                blas,
-                mode,
-                wv,
-                &mut scratch.v,
-                &scratch.norm,
-                &mut scratch.bf16_act,
-                &mut scratch.x_quant,
-                &mut scratch.x_scale,
-            )?;
+            matvec_selected(cuda, blas, mode, wv, v, norm, bf16_act, x_quant, x_scale)?;
         }
+    }
+
+    if attention.fused_q_gate {
+        let Scratch {
+            q, q_fused, gate, ..
+        } = scratch;
+        let q_fused = q_fused
+            .as_ref()
+            .ok_or_else(|| unsupported("missing q_fused scratch"))?;
+        split_fused_q_gate(cuda, q, gate, q_fused, n_head, attention.head_dim)?;
     }
 
     // `value_from_key`: the value stream starts as the key projection, before
@@ -2349,7 +2591,7 @@ fn run_attention(
         }
     }
 
-    if attention.gate.is_some() {
+    if attention.gate.is_some() || attention.fused_q_gate {
         attn_gate_scale(
             cuda,
             &mut scratch.attn_out,
@@ -2393,11 +2635,22 @@ impl Scratch {
                 Some(cuda.alloc_f32(dims.ple_hidden)?),
             )
         };
+        let delta = if dims.max_delta_conv_dim > 0 {
+            Some(DeltaScratch::new(cuda, dims)?)
+        } else {
+            None
+        };
+        let q_fused = if dims.max_fused_q_dim > 0 {
+            Some(cuda.alloc_f32(dims.max_fused_q_dim)?)
+        } else {
+            None
+        };
         Ok(Self {
             x: cuda.alloc_f32(dims.hidden)?,
             norm: cuda.alloc_f32(dims.hidden)?,
             norm2: cuda.alloc_f32(dims.hidden)?,
             q: cuda.alloc_f32(dims.max_q_dim)?,
+            q_fused,
             k: cuda.alloc_f32(dims.max_kv_stride)?,
             v: cuda.alloc_f32(dims.max_kv_stride)?,
             q_normed: cuda.alloc_f32(dims.max_q_dim)?,
@@ -2415,6 +2668,7 @@ impl Scratch {
             ffn_act: cuda.alloc_f32(dims.max_ffn)?,
             sc_proj: cuda.alloc_f32(3 * dims.hidden)?,
             sc_conv: cuda.alloc_f32(dims.hidden)?,
+            delta,
             ple_input,
             ple_proj,
             ple_tok,
@@ -2442,6 +2696,7 @@ impl Scratch {
             Some(&self.norm),
             Some(&self.norm2),
             Some(&self.q),
+            self.q_fused.as_ref(),
             Some(&self.k),
             Some(&self.v),
             Some(&self.q_normed),
@@ -2470,6 +2725,7 @@ impl Scratch {
         {
             total += buffer.byte_len();
         }
+        total += self.delta.as_ref().map_or(0, DeltaScratch::byte_len);
         total + self.attn_splits.byte_len()
     }
 }
@@ -2488,7 +2744,14 @@ fn scratch_bytes(dims: &Dims) -> usize {
         + 3 * dims.hidden
         + dims.vocab
         + Scratch::quant_blocks(dims)
-        + (dims.max_q_dim + 2 * dims.head_count) * DECODE_MAX_CHUNKS;
+        + (dims.max_q_dim + 2 * dims.head_count) * DECODE_MAX_CHUNKS
+        + dims.max_fused_q_dim;
+    if dims.max_delta_conv_dim > 0 {
+        f32_elems += 2 * dims.max_delta_conv_dim
+            + 2 * dims.max_delta_key_dim
+            + 3 * dims.max_delta_value_dim
+            + 2 * dims.max_delta_value_heads;
+    }
     if dims.has_v_norm {
         f32_elems += dims.max_kv_stride;
     }
@@ -2559,6 +2822,11 @@ fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
     let mut max_ffn = 0usize;
     let mut max_kv_stride = 0usize;
     let mut max_q_dim = 0usize;
+    let mut max_fused_q_dim = 0usize;
+    let mut max_delta_key_dim = 0usize;
+    let mut max_delta_value_dim = 0usize;
+    let mut max_delta_conv_dim = 0usize;
+    let mut max_delta_value_heads = 0usize;
     let mut have_attention = false;
     let mut has_v_norm = false;
     for (index, layer) in instance.layers.iter().enumerate() {
@@ -2566,9 +2834,19 @@ fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
         max_ffn = max_ffn.max(ffn_up.rows());
         if let Some((head_dim, _)) = attention_shape(layer) {
             have_attention = true;
-            max_q_dim = max_q_dim.max(n_head * head_dim);
+            let q_dim = n_head * head_dim;
+            max_q_dim = max_q_dim.max(q_dim);
+            if layer.fused_q_gate {
+                max_fused_q_dim = max_fused_q_dim.max(2 * q_dim);
+            }
             max_kv_stride = max_kv_stride.max(layer_kv_heads(instance, index) * head_dim);
             has_v_norm |= layer.apply_v_norm;
+        }
+        if let Some(dn) = &layer.delta_net {
+            max_delta_key_dim = max_delta_key_dim.max(dn.key_dim);
+            max_delta_value_dim = max_delta_value_dim.max(dn.value_dim);
+            max_delta_conv_dim = max_delta_conv_dim.max(2 * dn.key_dim + dn.value_dim);
+            max_delta_value_heads = max_delta_value_heads.max(dn.num_value_heads);
         }
     }
     if !have_attention {
@@ -2587,7 +2865,12 @@ fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
         max_ffn,
         head_count: n_head,
         max_q_dim,
+        max_fused_q_dim,
         max_kv_stride,
+        max_delta_key_dim,
+        max_delta_value_dim,
+        max_delta_conv_dim,
+        max_delta_value_heads,
         ple_hidden,
         ple_layer_count,
         has_v_norm,
@@ -2682,9 +2965,6 @@ fn validate_supported(instance: &Instance, kv_type: DeviceKvType) -> Result<(), 
         if layer.mamba.is_some() {
             return Err(what("Mamba block"));
         }
-        if layer.delta_net.is_some() {
-            return Err(what("DeltaNet block"));
-        }
         if layer.gemma4_moe.is_some() {
             return Err(what("Gemma 4 MoE block"));
         }
@@ -2712,9 +2992,6 @@ fn validate_supported(instance: &Instance, kv_type: DeviceKvType) -> Result<(), 
         }
         if layer.controllers.is_some() {
             return Err(what("loop message gate controllers"));
-        }
-        if layer.fused_q_gate {
-            return Err(what("fused Q+gate projection"));
         }
         if !layer.layer_scale.is_finite() {
             return Err(what("non-finite per-layer residual scalar"));
@@ -2746,26 +3023,42 @@ fn validate_supported(instance: &Instance, kv_type: DeviceKvType) -> Result<(), 
         require_device_weight(ffn_down, &format!("layer {index} ffn_down"))?;
 
         if layer.is_recurrent {
-            let Some(conv) = &layer.short_conv else {
-                return Err(what("recurrent layer has no short-conv weights"));
-            };
-            validate_shortconv(conv, hidden, &what)?;
-            require_device_weight(&conv.in_proj, &format!("layer {index} shortconv in_proj"))?;
-            require_device_weight(&conv.out_proj, &format!("layer {index} shortconv out_proj"))?;
+            if layer.short_conv.is_some() && layer.delta_net.is_some() {
+                return Err(what(
+                    "recurrent layer carries both short-conv and DeltaNet weights",
+                ));
+            }
             if layer.wq.is_some()
                 || layer.wk.is_some()
                 || layer.wv.is_some()
                 || layer.wo.is_some()
                 || layer.attn_gate.is_some()
+                || layer.fused_q_gate
             {
                 return Err(what("recurrent layer also carries attention weights"));
+            }
+            if let Some(conv) = &layer.short_conv {
+                validate_shortconv(conv, hidden, &what)?;
+                require_device_weight(&conv.in_proj, &format!("layer {index} shortconv in_proj"))?;
+                require_device_weight(
+                    &conv.out_proj,
+                    &format!("layer {index} shortconv out_proj"),
+                )?;
+            } else if let Some(dn) = &layer.delta_net {
+                validate_delta_net(dn, hidden, index, &what)?;
+            } else {
+                return Err(what(
+                    "recurrent layer has no short-conv or DeltaNet weights",
+                ));
             }
             continue;
         }
 
         // Attention layer.
-        if layer.short_conv.is_some() {
-            return Err(what("attention layer also carries short-conv weights"));
+        if layer.short_conv.is_some() || layer.delta_net.is_some() {
+            return Err(what(
+                "attention layer also carries short-conv or DeltaNet weights",
+            ));
         }
         let attn_type = layer.attn_type.trim().to_ascii_lowercase();
         if !attn_type.is_empty()
@@ -2838,7 +3131,17 @@ fn validate_supported(instance: &Instance, kv_type: DeviceKvType) -> Result<(), 
         } else if !layer.value_from_key {
             return Err(what("missing v_proj"));
         }
-        check_weight_shape(wq, hidden, n_head * head_dim, "q_proj")?;
+        let want_q_rows = if layer.fused_q_gate {
+            2 * n_head * head_dim
+        } else {
+            n_head * head_dim
+        };
+        if layer.fused_q_gate && layer.attn_gate.is_some() {
+            return Err(what(
+                "fused Q+gate and standalone attention gate are both present",
+            ));
+        }
+        check_weight_shape(wq, hidden, want_q_rows, "q_proj")?;
         check_weight_shape(wk, hidden, kv_stride, "k_proj")?;
         check_weight_shape(wo, n_head * head_dim, hidden, "o_proj")?;
         for (weight, name) in [(wq, "q_proj"), (wk, "k_proj"), (wo, "o_proj")] {
@@ -3029,6 +3332,65 @@ fn validate_shortconv(
     Ok(())
 }
 
+fn validate_delta_net(
+    dn: &DeltaNetLayer,
+    hidden: usize,
+    index: usize,
+    what: &impl Fn(&str) -> DeviceError,
+) -> Result<(), DeviceError> {
+    if dn.num_key_heads == 0
+        || dn.num_value_heads == 0
+        || dn.head_key_dim == 0
+        || dn.head_value_dim == 0
+        || !dn.num_value_heads.is_multiple_of(dn.num_key_heads)
+    {
+        return Err(what("DeltaNet head configuration is invalid"));
+    }
+    if dn.key_dim != dn.num_key_heads * dn.head_key_dim
+        || dn.value_dim != dn.num_value_heads * dn.head_value_dim
+    {
+        return Err(what("DeltaNet key/value dimension product mismatch"));
+    }
+    let conv_dim = 2 * dn.key_dim + dn.value_dim;
+    if dn.conv.cols == 0
+        || dn.conv.rows != conv_dim
+        || dn.conv.data.len() != conv_dim * dn.conv.cols
+    {
+        return Err(what("DeltaNet convolution kernel shape is invalid"));
+    }
+    let conv_state_want = (dn.conv.cols - 1)
+        .checked_mul(conv_dim)
+        .ok_or_else(|| what("DeltaNet conv state size overflows"))?;
+    if dn.conv_state.len() != conv_state_want {
+        return Err(what("DeltaNet conv state has the wrong length"));
+    }
+    let rec_state_want = dn
+        .num_value_heads
+        .checked_mul(dn.head_key_dim)
+        .and_then(|v| v.checked_mul(dn.head_value_dim))
+        .ok_or_else(|| what("DeltaNet recurrent state size overflows"))?;
+    if dn.recurrent_state.len() != rec_state_want {
+        return Err(what("DeltaNet recurrent state has the wrong length"));
+    }
+    if dn.norm.len() != dn.head_value_dim
+        || dn.a_log.len() != dn.num_value_heads
+        || dn.dt_bias.len() != dn.num_value_heads
+    {
+        return Err(what("DeltaNet norm or gate vector length mismatch"));
+    }
+    for (weight, cols, rows, name) in [
+        (&dn.qkv_proj, hidden, conv_dim, "delta_qkv_proj"),
+        (&dn.z_proj, hidden, dn.value_dim, "delta_z_proj"),
+        (&dn.a_proj, hidden, dn.num_value_heads, "delta_a_proj"),
+        (&dn.b_proj, hidden, dn.num_value_heads, "delta_b_proj"),
+        (&dn.out_proj, dn.value_dim, hidden, "delta_out_proj"),
+    ] {
+        check_weight_shape(weight, cols, rows, name)?;
+        require_device_weight(weight, &format!("layer {index} {name}"))?;
+    }
+    Ok(())
+}
+
 fn check_weight_shape(
     weight: &Weight,
     cols: usize,
@@ -3134,6 +3496,17 @@ fn planned_weight_bytes(instance: &Instance) -> Result<usize, DeviceError> {
         if let Some(conv) = &layer.short_conv {
             account_weight(&conv.in_proj, &mut seen, &mut total)?;
             account_weight(&conv.out_proj, &mut seen, &mut total)?;
+        }
+        if let Some(dn) = &layer.delta_net {
+            for weight in [
+                &dn.qkv_proj,
+                &dn.a_proj,
+                &dn.b_proj,
+                &dn.z_proj,
+                &dn.out_proj,
+            ] {
+                account_weight(weight, &mut seen, &mut total)?;
+            }
         }
         let (ffn_up, ffn_gate, ffn_down) = dense_ffn_weights(layer, index)?;
         account_weight(ffn_up, &mut seen, &mut total)?;
@@ -3271,6 +3644,19 @@ fn planned_aux_bytes(instance: &Instance) -> Result<(usize, usize), DeviceError>
                 4,
             )?;
         }
+        if let Some(dn) = &layer.delta_net {
+            let total = dn
+                .conv
+                .data
+                .len()
+                .checked_add(dn.conv_state.len().max(1))
+                .and_then(|v| v.checked_add(dn.norm.len()))
+                .and_then(|v| v.checked_add(dn.a_log.len()))
+                .and_then(|v| v.checked_add(dn.dt_bias.len()))
+                .and_then(|v| v.checked_add(dn.recurrent_state.len()))
+                .ok_or_else(|| shape("residency", "DeltaNet aux size overflows usize"))?;
+            add_typed(&mut bytes, &mut count, total, 4)?;
+        }
         if let Some(norm) = &layer.attn_q_norm {
             add_typed(&mut bytes, &mut count, norm.len(), 4)?;
         }
@@ -3371,6 +3757,14 @@ fn actual_aux_bytes(
             + layer.ple.as_ref().map_or(0, |ple| ple.post_norm.byte_len());
         if let Some(conv) = &layer.short_conv {
             total += conv.kernel.byte_len() + conv.state.byte_len();
+        }
+        if let Some(dn) = &layer.delta_net {
+            total += dn.conv_kernel.byte_len()
+                + dn.conv_state.byte_len()
+                + dn.norm.byte_len()
+                + dn.a_log.byte_len()
+                + dn.dt_bias.byte_len()
+                + dn.recurrent_state.byte_len();
         }
         if let Some(attention) = &layer.attention {
             total += attention.q_norm.as_ref().map_or(0, DeviceBuffer::byte_len)
@@ -3827,25 +4221,69 @@ fn upload_layer(
     };
 
     if layer.is_recurrent {
-        let conv = layer
-            .short_conv
-            .as_ref()
-            .ok_or_else(|| unsupported(format!("layer {index}: missing short-conv weights")))?;
-        let exact = shortconv_is_exact(conv);
+        if let Some(conv) = &layer.short_conv {
+            let exact = shortconv_is_exact(conv);
+            return Ok(DeviceLayer {
+                attn_norm,
+                post_attn_norm,
+                ffn_norm,
+                post_ffn_norm,
+                attention: None,
+                short_conv: Some(DeviceShortConv {
+                    kernel: upload_conv_kernel(cuda, &conv.kernel)?,
+                    state: cuda.alloc_from(&conv.state)?,
+                    in_proj: upload_weight(cuda, &conv.in_proj, cache)?,
+                    out_proj: upload_weight(cuda, &conv.out_proj, cache)?,
+                    embd: conv.kernel.rows,
+                    klen: conv.kernel.cols,
+                    exact,
+                }),
+                delta_net: None,
+                ffn_up,
+                ffn_gate,
+                ffn_down,
+                ffn_width,
+                ffn_activation: parse_ffn_activation(&layer.ffn_activation)?,
+                gemma4_round,
+                layer_scale: layer.layer_scale,
+                ple,
+            });
+        }
+        let dn = layer.delta_net.as_ref().ok_or_else(|| {
+            unsupported(format!("layer {index}: missing recurrent layer weights"))
+        })?;
+        let conv_state = if dn.conv_state.is_empty() {
+            cuda.alloc_from(&[0.0])?
+        } else {
+            cuda.alloc_from(&dn.conv_state)?
+        };
         return Ok(DeviceLayer {
             attn_norm,
             post_attn_norm,
             ffn_norm,
             post_ffn_norm,
             attention: None,
-            short_conv: Some(DeviceShortConv {
-                kernel: upload_conv_kernel(cuda, &conv.kernel)?,
-                state: cuda.alloc_from(&conv.state)?,
-                in_proj: upload_weight(cuda, &conv.in_proj, cache)?,
-                out_proj: upload_weight(cuda, &conv.out_proj, cache)?,
-                embd: conv.kernel.rows,
-                klen: conv.kernel.cols,
-                exact,
+            short_conv: None,
+            delta_net: Some(DeviceDeltaNet {
+                qkv_proj: upload_weight(cuda, &dn.qkv_proj, cache)?,
+                a_proj: upload_weight(cuda, &dn.a_proj, cache)?,
+                b_proj: upload_weight(cuda, &dn.b_proj, cache)?,
+                z_proj: upload_weight(cuda, &dn.z_proj, cache)?,
+                out_proj: upload_weight(cuda, &dn.out_proj, cache)?,
+                conv_kernel: upload_conv_kernel(cuda, &dn.conv)?,
+                conv_state,
+                norm: upload_values(cuda, &dn.norm)?,
+                a_log: upload_values(cuda, &dn.a_log)?,
+                dt_bias: upload_values(cuda, &dn.dt_bias)?,
+                recurrent_state: cuda.alloc_from(&dn.recurrent_state)?,
+                num_key_heads: dn.num_key_heads,
+                num_value_heads: dn.num_value_heads,
+                head_key_dim: dn.head_key_dim,
+                head_value_dim: dn.head_value_dim,
+                key_dim: dn.key_dim,
+                value_dim: dn.value_dim,
+                conv_dim: 2 * dn.key_dim + dn.value_dim,
+                conv_klen: dn.conv.cols,
             }),
             ffn_up,
             ffn_gate,
@@ -3911,9 +4349,11 @@ fn upload_layer(
     } else {
         None
     };
-    let gate_per_head = layer.attn_gate.as_ref().is_some_and(|gate| {
-        gate.rows() == instance.head_count && instance.head_count * layer.head_dim != gate.rows()
-    });
+    let gate_per_head = !layer.fused_q_gate
+        && layer.attn_gate.as_ref().is_some_and(|gate| {
+            gate.rows() == instance.head_count
+                && instance.head_count * layer.head_dim != gate.rows()
+        });
     // The zero-tail V norm has no weight vector of its own, so the batched
     // weightless RMSNorm runs with an all-ones weight, shared per head
     // dimension.
@@ -3945,6 +4385,7 @@ fn upload_layer(
                 None => None,
             },
             gate_per_head,
+            fused_q_gate: layer.fused_q_gate,
             q_norm: match &layer.attn_q_norm {
                 Some(norm) => Some(upload_values(cuda, norm)?),
                 None => None,
@@ -3986,6 +4427,7 @@ fn upload_layer(
             prefill_blocker,
         }),
         short_conv: None,
+        delta_net: None,
         ffn_up,
         ffn_gate,
         ffn_down,
@@ -4711,5 +5153,198 @@ mod tests {
                 want_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
             );
         }
+    }
+
+    fn det_values(len: usize, seed: u32) -> Vec<f32> {
+        let mut x = seed | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                ((x % 2001) as f32 - 1000.0) * 1e-3
+            })
+            .collect()
+    }
+
+    fn det_weight(name: &str, rows: usize, cols: usize, seed: u32) -> Weight {
+        let values = det_values(rows * cols, seed);
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mat = Mat::from_owned(rows, cols, ModelDType::F32, bytes).expect("owned f32 mat");
+        Weight::Dense {
+            name: name.to_string(),
+            mat,
+        }
+    }
+
+    #[test]
+    fn deltanet_and_fused_q_gate_device_matches_cpu_decode_prefill_and_reset() {
+        let build_inst = || {
+            let mut inst = supported_instance_with_heads(4, 2, 16);
+            let hidden = inst.config.embedding_length;
+            let vocab = inst.config.vocab_size;
+            let head_dim = inst.layers[0].head_dim;
+            let q_dim = inst.head_count * head_dim;
+            let kv_stride = inst.layers[0].head_kv * head_dim;
+            let ffn = inst.layers[0].ffn_up.as_ref().expect("ffn_up").rows();
+
+            // Layer 1 (Attention with fused_q_gate), reuses the minimal layer shell.
+            let mut attn_layer = inst.layers.pop().expect("layer 0");
+            attn_layer.index = 1;
+            attn_layer.fused_q_gate = true;
+            attn_layer.wq = Some(det_weight("l1.wq", 2 * q_dim, hidden, 11));
+            attn_layer.wk = Some(det_weight("l1.wk", kv_stride, hidden, 12));
+            attn_layer.wv = Some(det_weight("l1.wv", kv_stride, hidden, 13));
+            attn_layer.wo = Some(det_weight("l1.wo", hidden, q_dim, 14));
+            attn_layer.ffn_up = Some(det_weight("l1.up", ffn, hidden, 15));
+            attn_layer.ffn_gate = Some(det_weight("l1.gate", ffn, hidden, 16));
+            attn_layer.ffn_down = Some(det_weight("l1.down", hidden, ffn, 17));
+
+            // Layer 0 (DeltaNet recurrent with group_size = 2).
+            let key_heads = 2;
+            let value_heads = 4;
+            let head_key_dim = 4;
+            let head_value_dim = 4;
+            let key_dim = key_heads * head_key_dim;
+            let value_dim = value_heads * head_value_dim;
+            let conv_dim = 2 * key_dim + value_dim;
+            let klen = 3;
+            let mut dn_layer = supported_instance_with_heads(4, 2, 16)
+                .layers
+                .pop()
+                .expect("layer 0");
+            dn_layer.is_recurrent = true;
+            dn_layer.head_kv = 0;
+            dn_layer.wq = None;
+            dn_layer.wk = None;
+            dn_layer.wv = None;
+            dn_layer.wo = None;
+            dn_layer.ffn_up = Some(det_weight("l0.up", ffn, hidden, 21));
+            dn_layer.ffn_gate = Some(det_weight("l0.gate", ffn, hidden, 22));
+            dn_layer.ffn_down = Some(det_weight("l0.down", hidden, ffn, 23));
+            dn_layer.delta_net = Some(super::DeltaNetLayer {
+                qkv_proj: det_weight("l0.qkv", conv_dim, hidden, 31),
+                a_proj: det_weight("l0.a", value_heads, hidden, 32),
+                b_proj: det_weight("l0.b", value_heads, hidden, 33),
+                z_proj: det_weight("l0.z", value_dim, hidden, 34),
+                out_proj: det_weight("l0.out", hidden, value_dim, 35),
+                conv: ConvKernel {
+                    name: "l0.conv".to_string(),
+                    dtype: ModelDType::F32,
+                    rows: conv_dim,
+                    cols: klen,
+                    data: det_values(conv_dim * klen, 36),
+                },
+                norm: LoadedVec {
+                    name: "l0.norm".to_string(),
+                    dtype: ModelDType::F32,
+                    values: vec![1.0; head_value_dim],
+                },
+                a_log: LoadedVec {
+                    name: "l0.a_log".to_string(),
+                    dtype: ModelDType::F32,
+                    values: det_values(value_heads, 37),
+                },
+                dt_bias: LoadedVec {
+                    name: "l0.dt_bias".to_string(),
+                    dtype: ModelDType::F32,
+                    values: det_values(value_heads, 38),
+                },
+                num_key_heads: key_heads,
+                num_value_heads: value_heads,
+                head_key_dim,
+                head_value_dim,
+                key_dim,
+                value_dim,
+                conv_state: vec![0.0; (klen - 1) * conv_dim],
+                recurrent_state: vec![0.0; value_heads * head_key_dim * head_value_dim],
+            });
+
+            inst.embeddings = det_weight("embed", vocab, hidden, 41);
+            inst.output = det_weight("lm_head", vocab, hidden, 42);
+            inst.layers = vec![dn_layer, attn_layer];
+            inst
+        };
+
+        let inst = build_inst();
+        let hidden = inst.config.embedding_length;
+        let q_dim = inst.head_count * inst.layers[1].head_dim;
+
+        // Negative validation check: colliding fused_q_gate + standalone attn_gate.
+        let mut bad_colliding = build_inst();
+        bad_colliding.layers[1].attn_gate = Some(zero_weight("bad.gate", q_dim, hidden));
+        assert_unsupported(
+            validate_supported(&bad_colliding, DeviceKvType::F16),
+            "fused_q_gate + attn_gate",
+        );
+
+        // Negative validation check: bad DeltaNet conv channels.
+        let mut bad_dn = build_inst();
+        bad_dn.layers[0].delta_net.as_mut().unwrap().conv.rows += 1;
+        assert_unsupported(
+            validate_supported(&bad_dn, DeviceKvType::F16),
+            "bad deltanet conv",
+        );
+
+        validate_supported(&inst, DeviceKvType::F16)
+            .expect("hybrid deltanet+fused_q_gate supported");
+
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let opts = DeviceOptions {
+            max_context: inst.max_context,
+            ..DeviceOptions::default()
+        };
+        let mut device = DeviceModel::from_instance(cuda, inst, &opts).expect("device model");
+        let mut cpu = mantle_engine::forward::Model::new(build_inst()).expect("cpu model");
+
+        let prompt = [1u32, 5, 9, 13];
+        let mut dev_last = Vec::new();
+        for &tok in &prompt {
+            let cpu_last = cpu.forward_token(tok as i32).expect("cpu token");
+            dev_last = device.forward_token(tok).expect("dev token");
+            let max_abs = cpu_last
+                .iter()
+                .zip(dev_last.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let scale = cpu_last
+                .iter()
+                .fold(0.0f32, |m, v| m.max(v.abs()))
+                .max(1e-30);
+            let rel = max_abs / scale;
+            assert!(
+                rel < 1e-2,
+                "decode rel diff {rel} (abs {max_abs}) exceeds 1e-2"
+            );
+        }
+
+        // Batched prefill (chunked to 2 rows) after reset must agree with decode
+        // and re-running after a second reset must be bit-exact.
+        device.reset().expect("reset");
+        device.cap_prefill_batch_rows(2);
+        let prefill1 = device.prefill(&prompt).expect("prefill1");
+        assert!(device.last_prefill().batched);
+        assert_eq!(device.last_prefill().chunks, 2);
+        let prefill_diff = dev_last
+            .iter()
+            .zip(prefill1.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            prefill_diff < 1e-5,
+            "prefill diff {prefill_diff} exceeds 1e-5"
+        );
+
+        device.reset().expect("reset 2");
+        let prefill2 = device.prefill(&prompt).expect("prefill2");
+        assert_eq!(
+            prefill1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            prefill2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        );
     }
 }

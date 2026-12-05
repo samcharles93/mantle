@@ -333,4 +333,42 @@ __host__ int mantleCudaStoreKVPairsQ8RowBroadcast(
   return cudaGetLastError();
 }
 
+// Deinterleave fused [q_0 | gate_0 | q_1 | gate_1 | ...] into contiguous q and
+// gate tensors of [n_head, head_dim].
+__global__ void split_fused_q_gate_f32_kernel(
+    float* __restrict__ q,
+    float* __restrict__ gate,
+    const float* __restrict__ fused,
+    int n_head,
+    int head_dim)
+{
+  const size_t total = (size_t)n_head * (size_t)head_dim;
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const size_t head = idx / (size_t)head_dim;
+  const size_t d = idx % (size_t)head_dim;
+  const size_t base = head * (size_t)(2 * head_dim);
+  q[idx] = fused[base + d];
+  gate[idx] = fused[base + (size_t)head_dim + d];
+}
+
+__host__ int mantleCudaSplitFusedQGateF32(
+    float* q,
+    float* gate,
+    const float* fused,
+    int n_head,
+    int head_dim,
+    cudaStream_t stream)
+{
+  if (!q || !gate || !fused || n_head <= 0 || head_dim <= 0) {
+    return cudaErrorInvalidValue;
+  }
+  const size_t total = (size_t)n_head * (size_t)head_dim;
+  const int block = 256;
+  const size_t grid = (total + block - 1) / block;
+  split_fused_q_gate_f32_kernel<<<grid, block, 0, stream>>>(
+      q, gate, fused, n_head, head_dim);
+  return cudaGetLastError();
+}
+
 } // extern "C"

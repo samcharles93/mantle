@@ -223,6 +223,44 @@ pub fn rmsnorm_batched_pair(
     )
 }
 
+fn launch_rmsnorm_gated(
+    op: &'static str,
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    y: &DeviceBuffer,
+    z: &DeviceBuffer,
+    weight: &DeviceBuffer,
+    eps: f32,
+    head_dim: usize,
+    n_heads: usize,
+    norm_before_gate: bool,
+) -> Result<(), CudaError> {
+    let head_cuda = dim(op, "head_dim", head_dim)?;
+    let heads_cuda = dim(op, "n_heads", n_heads)?;
+    let out_ptr = out.f32_ptr(op)?;
+    let y_ptr = y.f32_const(op)?;
+    let z_ptr = z.f32_const(op)?;
+    let weight_ptr = weight.f32_const(op)?;
+    // SAFETY: callers verified out/y/z cover n_heads*head_dim and weight
+    // covers head_dim f32 elements on a live stream.
+    check(
+        unsafe {
+            ffi::mantleCudaRMSNormGatedHeadsF32(
+                out_ptr,
+                y_ptr,
+                z_ptr,
+                weight_ptr,
+                eps,
+                head_cuda,
+                heads_cuda,
+                i32::from(norm_before_gate),
+                cuda.stream,
+            )
+        },
+        op,
+    )
+}
+
 /// Fused RMSNorm with a SiLU gate.
 ///
 /// `norm_before_gate` selects `rmsnorm(y) * silu(z)` when true, or
@@ -239,26 +277,43 @@ pub fn rmsnorm_gated(
     const OP: &str = "mantleCudaRMSNormGatedF32";
     let n = y.len;
     same_len(OP, &[(out, "out"), (z, "z"), (weight, "weight")], n)?;
-    let n_cuda = dim(OP, "n", n)?;
-    let out_ptr = out.f32_ptr(OP)?;
-    let y_ptr = y.f32_const(OP)?;
-    let z_ptr = z.f32_const(OP)?;
-    let weight_ptr = weight.f32_const(OP)?;
-    // SAFETY: all four buffers hold `n` f32 elements and the stream is live.
-    check(
-        unsafe {
-            ffi::mantleCudaRMSNormGatedF32(
-                out_ptr,
-                y_ptr,
-                z_ptr,
-                weight_ptr,
-                eps,
-                n_cuda,
-                i32::from(norm_before_gate),
-                cuda.stream,
-            )
-        },
+    launch_rmsnorm_gated(OP, cuda, out, y, z, weight, eps, n, 1, norm_before_gate)
+}
+
+/// Per-head fused RMSNorm with a SiLU gate over `n_heads` heads of `head_dim`.
+///
+/// `out`, `y`, and `z` hold at least `n_heads * head_dim` f32 elements, and
+/// `weight` holds at least `head_dim` f32 elements shared across heads.
+pub fn rmsnorm_gated_heads(
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    y: &DeviceBuffer,
+    z: &DeviceBuffer,
+    weight: &DeviceBuffer,
+    eps: f32,
+    head_dim: usize,
+    n_heads: usize,
+    norm_before_gate: bool,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaRMSNormGatedHeadsF32";
+    let total = head_dim
+        .checked_mul(n_heads)
+        .ok_or_else(|| CudaError::invalid(OP, "head_dim * n_heads overflows"))?;
+    out.require_len(total, OP)?;
+    y.require_len(total, OP)?;
+    z.require_len(total, OP)?;
+    weight.require_len(head_dim, OP)?;
+    launch_rmsnorm_gated(
         OP,
+        cuda,
+        out,
+        y,
+        z,
+        weight,
+        eps,
+        head_dim,
+        n_heads,
+        norm_before_gate,
     )
 }
 
@@ -286,17 +341,23 @@ pub fn scale_round_bf16(cuda: &Cuda, data: &mut DeviceBuffer, scale: f32) -> Res
     scale_round_bf16_n(cuda, data, scale, data.len)
 }
 
-/// `x[i] = x[i] / (1 + exp(-x[i]))` in place.
-pub fn silu_f32_in_place(cuda: &Cuda, x: &mut DeviceBuffer) -> Result<(), CudaError> {
+/// `x[i] = x[i] / (1 + exp(-x[i]))` in place for the first `n` elements.
+pub fn silu_f32_in_place_n(cuda: &Cuda, x: &mut DeviceBuffer, n: usize) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaSiluF32InPlace";
-    let n_cuda = dim(OP, "n", x.len)?;
+    x.require_len(n, OP)?;
+    let n_cuda = dim(OP, "n", n)?;
     let x_ptr = x.f32_ptr(OP)?;
-    // SAFETY: `x` holds `n` f32 elements and is mutated in place on a live
-    // stream; `&mut` gives exclusive access.
+    // SAFETY: `x` holds at least `n` f32 elements and is mutated in place on
+    // a live stream; `&mut` gives exclusive access.
     check(
         unsafe { ffi::mantleCudaSiluF32InPlace(x_ptr, n_cuda, cuda.stream) },
         OP,
     )
+}
+
+/// `x[i] = x[i] / (1 + exp(-x[i]))` in place.
+pub fn silu_f32_in_place(cuda: &Cuda, x: &mut DeviceBuffer) -> Result<(), CudaError> {
+    silu_f32_in_place_n(cuda, x, x.len)
 }
 
 /// `out[i] = silu(gate[i]) * up[i]` for the first `n` elements.

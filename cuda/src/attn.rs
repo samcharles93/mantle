@@ -1307,3 +1307,45 @@ pub fn attention_inner_mixed_cache_batch(
         OP,
     )
 }
+
+/// Deinterleave fused `[q_0 | gate_0 | q_1 | gate_1 ...]` into contiguous `q`
+/// and `gate` buffers of `n_head * head_dim` `f32` elements.
+pub fn split_fused_q_gate(
+    cuda: &Cuda,
+    q: &mut DeviceBuffer,
+    gate: &mut DeviceBuffer,
+    fused: &DeviceBuffer,
+    n_head: usize,
+    head_dim: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaSplitFusedQGateF32";
+    let total = n_head
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "n_head * head_dim overflows"))?;
+    let fused_len = total
+        .checked_mul(2)
+        .ok_or_else(|| CudaError::invalid(OP, "2 * n_head * head_dim overflows"))?;
+    require(OP, q, total, "q")?;
+    require(OP, gate, total, "gate")?;
+    require(OP, fused, fused_len, "fused")?;
+    let n_head_cuda = dim(OP, "n_head", n_head)?;
+    let head_dim_cuda = dim(OP, "head_dim", head_dim)?;
+    let q_ptr = q.f32_ptr(OP)?;
+    let gate_ptr = gate.f32_ptr(OP)?;
+    let fused_ptr = fused.f32_const(OP)?;
+    // SAFETY: q and gate cover n_head*head_dim, fused covers 2*n_head*head_dim,
+    // and all three are non-overlapping on a live stream.
+    check(
+        unsafe {
+            ffi::mantleCudaSplitFusedQGateF32(
+                q_ptr,
+                gate_ptr,
+                fused_ptr,
+                n_head_cuda,
+                head_dim_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
