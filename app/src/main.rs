@@ -77,6 +77,54 @@ pub(crate) fn required<T>(positional: Option<T>, flag: Option<T>) -> T {
     either(positional, flag).expect("clap requires one of the positional and the flag")
 }
 
+/// Positional arguments for the slots whose flags were not given, handed out
+/// in order.
+///
+/// Clap binds positionals by index, so with one positional per slot
+/// `compare --ref A --text-file B C` would read `C` as the reference and then
+/// refuse `--ref` beside it. Commands with more than one slot collect their
+/// positionals here, in index order, and fill each slot from its flag or from
+/// the next positional.
+pub(crate) struct Positionals<T> {
+    command: &'static str,
+    free: std::collections::VecDeque<T>,
+}
+
+impl<T: std::fmt::Debug> Positionals<T> {
+    pub(crate) fn new(command: &'static str, free: impl IntoIterator<Item = T>) -> Self {
+        Self {
+            command,
+            free: free.into_iter().collect(),
+        }
+    }
+
+    /// The flag's value, or the next positional when the flag was not given.
+    pub(crate) fn fill(&mut self, flag: Option<T>) -> Option<T> {
+        flag.or_else(|| self.free.pop_front())
+    }
+
+    /// [`Self::fill`] for a slot that must be given. `name` and `long` are how
+    /// the help shows the positional and the flag.
+    pub(crate) fn require(&mut self, flag: Option<T>, name: &str, long: &str) -> Result<T, String> {
+        self.fill(flag)
+            .ok_or_else(|| format!("{}: missing {name} (or {long})", self.command))
+    }
+
+    /// The positionals not handed out yet.
+    pub(crate) fn rest(self) -> Vec<T> {
+        self.free.into()
+    }
+
+    /// Fails on a positional left over because every slot it could fill was
+    /// given by flag.
+    pub(crate) fn finish(self) -> Result<(), String> {
+        match self.free.front() {
+            Some(extra) => Err(format!("{}: unexpected argument {extra:?}", self.command)),
+            None => Ok(()),
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Ask a model something, or talk to it
@@ -1316,6 +1364,8 @@ mod tests {
     }
 
     /// Clap rejects arguments that use both forms or omit a required argument.
+    /// Commands with more than one slot resolve theirs with `Positionals`
+    /// instead; `app/tests/positionals.rs` covers them.
     #[test]
     fn positional_and_flag_pairs_are_checked_by_clap() {
         use clap::error::ErrorKind::{ArgumentConflict, MissingRequiredArgument};
@@ -1330,31 +1380,6 @@ mod tests {
             (&["trace", "m.mcf"], MissingRequiredArgument),
             (
                 &["trace", "m.mcf", "hi", "--prompt", "hi"],
-                ArgumentConflict,
-            ),
-            (&["quantize"], MissingRequiredArgument),
-            (
-                &["quantize", "a.mcf", "b.mcf", "--output", "c.mcf"],
-                ArgumentConflict,
-            ),
-            (&["pack"], MissingRequiredArgument),
-            (&["pack", "dir", "--input", "dir"], ArgumentConflict),
-            (&["probe", "m.mcf", "t.txt"], MissingRequiredArgument),
-            (
-                &["probe", "m.mcf", "t.txt", "o.json", "--out", "o.json"],
-                ArgumentConflict,
-            ),
-            (
-                &["allocate", "--budget-bytes", "1", "p.json"],
-                MissingRequiredArgument,
-            ),
-            (&["compare", "r.mcf", "t.txt"], MissingRequiredArgument),
-            (
-                &["compare", "r.mcf", "t.txt", "a.mcf", "-m", "b.mcf"],
-                ArgumentConflict,
-            ),
-            (
-                &["compare", "r.mcf", "t.txt", "a.mcf", "--ref", "r.mcf"],
                 ArgumentConflict,
             ),
             (&["show", "m.mcf", "--model", "m.mcf"], ArgumentConflict),

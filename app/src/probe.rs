@@ -43,9 +43,6 @@ use crate::{BackendRequest, Engine, prepare_model};
 
 /// Arguments for `mantle probe`.
 #[derive(Args, Debug)]
-#[command(group(clap::ArgGroup::new("model-arg").args(["model_pos", "model"]).required(true)))]
-#[command(group(clap::ArgGroup::new("text-file-arg").args(["text_file_pos", "text_file"]).required(true)))]
-#[command(group(clap::ArgGroup::new("out-arg").args(["out_pos", "out"]).required(true)))]
 pub struct ProbeArgs {
     /// Unquantised .mcf model
     #[arg(index = 1, value_name = "MODEL")]
@@ -103,9 +100,20 @@ struct Row {
 }
 
 pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let model_path = crate::required(args.model_pos.take(), args.model.take());
-    let text_file = crate::required(args.text_file_pos.take(), args.text_file.take());
-    let out = crate::required(args.out_pos.take(), args.out.take());
+    let mut free = crate::Positionals::new(
+        "probe",
+        [
+            args.model_pos.take(),
+            args.text_file_pos.take(),
+            args.out_pos.take(),
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    let model_path = free.require(args.model.take(), "MODEL", "--model")?;
+    let text_file = free.require(args.text_file.take(), "TEXT_FILE", "--text-file")?;
+    let out = free.require(args.out.take(), "OUT", "--out")?;
+    free.finish()?;
     if args.rows == 0 || args.tokens == 0 {
         return Err("probe: --rows and --tokens must be greater than zero".into());
     }

@@ -15,8 +15,6 @@ use clap::Args;
 
 /// Arguments for `mantle allocate`.
 #[derive(Args, Debug)]
-#[command(group(clap::ArgGroup::new("probe-arg").args(["probe_pos", "probe"]).required(true)))]
-#[command(group(clap::ArgGroup::new("out-arg").args(["out_pos", "out"]).required(true)))]
 pub struct AllocateArgs {
     /// Cost table from `mantle probe`
     #[arg(index = 1, value_name = "PROBE")]
@@ -57,8 +55,15 @@ struct Entry {
 }
 
 pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let probe = crate::required(args.probe_pos.take(), args.probe.take());
-    let out = crate::required(args.out_pos.take(), args.out.take());
+    let mut free = crate::Positionals::new(
+        "allocate",
+        [args.probe_pos.take(), args.out_pos.take()]
+            .into_iter()
+            .flatten(),
+    );
+    let probe = free.require(args.probe.take(), "PROBE", "--probe")?;
+    let out = free.require(args.out.take(), "OUT", "--out")?;
+    free.finish()?;
     if args.budget_bytes == 0 {
         return Err("allocate: --budget-bytes must be greater than zero".into());
     }
