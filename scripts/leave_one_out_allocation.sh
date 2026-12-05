@@ -33,7 +33,7 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-BIN=${MANTLE_BIN:-$here/rust/target/release/mantle}
+BIN=${MANTLE_BIN:-$here/target/release/mantle}
 MODEL=${MANTLE_LOO_MODEL:-/work/models/mcf/Qwen3-0.6B.mcf}
 TEXT=${MANTLE_LOO_TEXT:-/work/loo/heldout.txt}
 # Scratch stays inside the checkout, under the gitignored scratchpad/, so a run

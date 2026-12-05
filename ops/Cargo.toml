@@ -1,0 +1,19 @@
+[package]
+name = "mantle-ops"
+description = "Elementwise and reduction ops"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+jpeg-decoder = { version = "0.3", default-features = false }
+mantle-model = { path = "../model" }
+png = "0.17"
+
+[dev-dependencies]
+mantle-testkit = { path = "../testkit" }
+serde_json = "1"
+
+[[bench]]
+name = "routing"
+harness = false

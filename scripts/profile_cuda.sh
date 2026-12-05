@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MANTLE_BIN="${SCRIPT_DIR}/../bin/mantle"
+MANTLE_BIN="${SCRIPT_DIR}/../target/release/mantle-cuda"
 MODEL="${1:-/work/models/mcf/LFM2.5-1.2B-Instruct.k4.mcf}"
 STEPS="${2:-128}"
 KV_TYPE="${3:-q8_0}"

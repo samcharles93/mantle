@@ -1,6 +1,5 @@
 set dotenv-load
 set shell := ["bash", "-euo", "pipefail", "-c"]
-set working-directory := "rust"
 
 mcf_dir := env("MCF_DIR", "/work/models/mcf")
 bin := "target/release/mantle"
@@ -16,7 +15,7 @@ bin_cuda := "target/release/mantle-cuda"
 default:
     @just --list
 
-# Build the mantle binary (rust/target/release/mantle)
+# Build the mantle binary (target/release/mantle)
 build:
     cargo build --release -p mantle-app
 
@@ -43,22 +42,21 @@ build-cuda:
 test *args:
     cargo test -j 4 {{ args }}
 
-# Every model parity gate (slow, needs the model corpus)
+# Slow model-loading tests (needs the model corpus)
 test-full *args:
-    cargo test -j 4 --release --features full-parity {{ args }}
+    cargo test -j 4 --release -p mantle-engine --features full-parity {{ args }}
 
 # CUDA kernel tests (needs a GPU)
 test-cuda *args:
     cargo test -j 4 --manifest-path cuda/Cargo.toml {{ args }}
 
-# CUDA device parity (needs a GPU and the model corpus)
+# CUDA device tests (needs a GPU and the model corpus)
 test-cuda-full *args:
     cargo test -j 4 --release --manifest-path cuda/Cargo.toml --features full-parity {{ args }}
 
-# Kernel and ops benchmarks
+# Ops benchmarks
 bench:
-    cargo bench --bench kernels
-    cargo bench --manifest-path ops/Cargo.toml --bench ops
+    cargo bench --manifest-path ops/Cargo.toml --bench routing
 
 # Format the workspace and the CUDA crate
 fmt:
@@ -72,9 +70,9 @@ lint:
     cargo clippy --release --all-targets -- -D warnings
     cargo clippy --release --all-targets --manifest-path cuda/Cargo.toml -- -D warnings
 
-# Crate dependency direction, from `cargo metadata` (rust/MAP.md as a gate)
+# Crate dependency direction, from `cargo metadata`
 check-layering:
-    python3 ../scripts/check_layering.py
+    python3 scripts/check_layering.py
 
 # Duplicated function bodies across the Rust and CUDA sources (the `dupl` gate).
 # The self-test runs first: it plants a copy and a short function and checks the
@@ -83,15 +81,15 @@ check-layering:
 #
 # Duplicate scan, with its self-test first
 check-dupes:
-    python3 ../scripts/dupcheck.py --self-test
-    python3 ../scripts/dupcheck.py
+    python3 scripts/dupcheck.py --self-test
+    python3 scripts/dupcheck.py
 
 # TODO/FIXME/HACK markers in source, allowlist in scripts/todo-allow.txt
 check-todos:
-    python3 ../scripts/check_todos.py
+    python3 scripts/check_todos.py
 
 # The default gate: format, lint, architecture, duplication, placeholders, tests.
-# Run this before every commit; it is what CI would run if CI ran anything.
+# Run this before every commit; it is what CI runs.
 check: lint check-layering check-dupes check-todos test
 
 # The device tier, which needs a GPU and is never covered by `check`
@@ -110,7 +108,7 @@ wt-check *args:
         dirs="{{ args }}"
     else
         dirs="$( { git diff --name-only "$base"; git ls-files --others --exclude-standard; } \
-            | grep -E '^rust/[^/]+/' | cut -d/ -f2 | sort -u)"
+            | cut -d/ -f1 | sort -u)"
     fi
     if [ -z "$dirs" ]; then
         echo "wt-check: nothing changed since $base"
@@ -123,7 +121,7 @@ wt-check *args:
         fi
         if [ "$dir" = cuda ]; then
             # Outside the workspace, and its tests need a GPU: not this loop.
-            echo "wt-check: skipping rust/cuda, use \`just check-cuda\`"
+            echo "wt-check: skipping cuda/, use \`just check-cuda\`"
             continue
         fi
         echo "wt-check: $dir"
@@ -150,10 +148,10 @@ quantize model method="k4": build
 inspect file: build
     {{ bin }} inspect -m "{{ file }}"
 
-# Run an evaluation suite and write RESULTS.md (note: cwd is rust/; build-cuda first so `bin` stays CPU-only)
+# Run an evaluation suite and write RESULTS.md (build-cuda first so `bin` stays CPU-only)
 eval suite="scripts/eval-suites/lfm3-1.7b.json" out="spike/issue-14-rust" *args: build-cuda build
-    python3 ../scripts/eval_report.py run --suite "{{ suite }}" --out "{{ out }}" {{ args }}
+    python3 scripts/eval_report.py run --suite "{{ suite }}" --out "{{ out }}" {{ args }}
 
 # Re-render RESULTS.md from an existing eval run directory
 eval-render run_dir="spike/issue-14-rust" *args:
-    python3 ../scripts/eval_report.py render "{{ run_dir }}" {{ args }}
+    python3 scripts/eval_report.py render "{{ run_dir }}" {{ args }}

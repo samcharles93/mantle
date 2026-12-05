@@ -2,23 +2,25 @@
 .env.local
 .env.*
 
+/target
+**/target
+/fixtures
+**/fixtures
+*_probe.rs
+
 bin/*
 work/*
-
-internal/backend/cuda/native/build/
 
 .claude/
 .gemini/
 .task/
 
 profiles/*
-!profiles/cuda_optimisation_log.csv
 !profiles/simd_optimisation_log.csv
 
 *.prof
 *.out
-*.pprof
-*.test
+
 .vscode/
 
 gha-creds-*.json
@@ -26,7 +28,6 @@ scratchpad/
 traces/
 .sisyphus/
 
-# Python bytecode from the oracle fixture generators.
 __pycache__/
 *.pyc
 .crew/

@@ -46,10 +46,11 @@ TEST_MOD = "#[cfg(test)]"
 
 def rust_sources() -> list[Path]:
     out: list[Path] = []
-    for pattern in ("rust/**/*.rs", "rust/cuda/kernels/*.cu"):
+    for pattern in ("**/*.rs", "cuda/kernels/*.cu"):
         for path in ROOT.glob(pattern):
             rel = path.relative_to(ROOT).as_posix()
-            if "/target/" in rel or rel.endswith("_gen.rs"):
+            parts = path.relative_to(ROOT).parts
+            if "target" in parts or "scratchpad" in parts or "spike" in parts or rel.endswith("_gen.rs"):
                 continue
             out.append(path)
     return sorted(out)
@@ -169,17 +170,17 @@ def self_test() -> int:
         source = f"pub fn copy(values: &[f32], scale: f32, offset: f32) -> f32 {{\n{body}\n    values[0]\n}}\n"
         source_a = source
         source_b = source
-        (root / "rust" / "a").mkdir(parents=True)
-        (root / "rust" / "b").mkdir(parents=True)
-        (root / "rust" / "a" / "planted.rs").write_text(source_a)
-        (root / "rust" / "b" / "planted.rs").write_text(source_b)
+        (root / "a").mkdir(parents=True)
+        (root / "b").mkdir(parents=True)
+        (root / "a" / "planted.rs").write_text(source_a)
+        (root / "b" / "planted.rs").write_text(source_b)
 
         global ROOT
         saved = ROOT
         ROOT = root
         try:
             found = []
-            for path in sorted((root / "rust").glob("**/*.rs")):
+            for path in sorted(root.glob("*/planted.rs")):
                 found.extend(blocks(path, include_tests=False))
         finally:
             ROOT = saved

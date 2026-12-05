@@ -115,8 +115,8 @@ One command, and it is what "done" means on merge:
 | command                  | covers                                                                                                                                                   | needs          |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
 | `just check`             | rustfmt (workspace + cuda crate), clippy `-D warnings` on both, the crate-layering check, the duplicate check, the TODO check, and the default test tier | nothing        |
-| `just check-cuda`        | the device tier: `rust/cuda` tests and clippy                                                                                                            | a GPU          |
-| `just test-full`         | the model-corpus tier (parity harness against the Go implementation during migration; the corpus alone after)                                            | `/work/models` |
+| `just check-cuda`        | the device tier: `cuda/` tests and clippy                                                                                                                | a GPU          |
+| `just test-full`         | the model-corpus tier (`mantle-engine` `--features full-parity`)                                                                                         | `/work/models` |
 | `just wt-check [crate…]` | fmt, clippy and tests for only the crates changed since `main`                                                                                           | nothing        |
 
 `just check` is the gate; the rest are tiers it deliberately does not cover.
@@ -128,9 +128,13 @@ tests do not cover the crates that call it.
 Three checks in it are structural, not stylistic:
 
 - **`scripts/check_layering.py`** reads `cargo metadata` and holds the crate
-  dependency direction to the table in `rust/MAP.md`. A new edge, a crate that
-  leaves the workspace, or `mantle-gemm`/`mantle-attn` reappearing fails it.
-  This is the `depguard` idea: architecture as a check, not as prose.
+  dependency direction to its `ALLOWED` table:
+  `mcf` / `mantle-audio` / `mantle-model` / `mantle-testkit` (leaves),
+  `mantle-kernels` -> `mcf`, `mantle-tokenizer` -> `mcf`, `mantle-ops` -> `mantle-model`,
+  `mantle-decoding` -> `mantle-ops`, `mantle-engine` -> all seven library crates,
+  `mantle-app` -> `engine`, `kernels`, `decoding`, `mcf`, `tokenizer` (+ `cuda` behind `--features cuda`),
+  and `mantle-cuda` (excluded from workspace) -> `engine`, `kernels`, `mcf`.
+  A new edge, a crate leaving the workspace, or `mantle-gemm`/`mantle-attn` reappearing fails it.
 - **`scripts/dupcheck.py`** finds duplicated function bodies across the Rust and
   CUDA sources, token-normalised, so a renamed copy still matches.
   `cargo clippy` cannot do this and works one crate at a time. Deliberate copies
@@ -142,14 +146,44 @@ Three checks in it are structural, not stylistic:
 
 Tests must not depend on the ambient environment: `just` loads `.env`, so a test
 that reads `MANTLE_*` variables passes or fails depending on the caller's shell.
-Scrub them in the test (see `rust/app/tests/config_cmd.rs`).
+Scrub them in the test (see `app/tests/config_cmd.rs`).
 
 If you change anything about MCF structure, section semantics, alignment, or
 compatibility rules, update `model-container-file.md` (and any relevant docs) in
 the same change.
 
 If you change kernel or trace-affecting code, regenerate the relevant
-`bin/mantle trace` outputs before declaring done.
+`mantle trace` outputs before declaring done.
+
+## Engineering rules
+
+- **Gates before claims.** Run the suites, then report the numbers. Never report
+  "clippy clean" or "tests pass" before the command has finished.
+- **Measure at the commit, in a worktree.** `git worktree add
+  /work/worktrees/<name> <commit>`.
+- **A gate must show its own discrimination.** Print wrong-input or wrong-form
+  error beside the residual when gating numerical outputs.
+- **State what a fixture cannot see.** Cover active branches that a checkpoint
+  leaves flat (identity scales, unclipped activations) with crafted unit tests.
+- **Derive, do not restate.** Shapes, layer types, head counts, extents and
+  epsilons come from the loaded config or container.
+- **Generic crates get only generic code.** Parameterise explicitly or keep
+  model-specific logic in that model's module.
+- **A gate exercises the production path.** Don't add test-only `pub` entry points
+  or reference copies beside production code.
+- **Extend the shared spec, config, loader and `Layer`; do not fork them.**
+- **CUDA compile check on shared changes.** Whenever `nvcc` is available on the
+  host, commits touching shared code (`loader.rs`, `runtime.rs`, `model/`, `app/`)
+  also run `cargo clippy --all-targets --features full-parity --manifest-path cuda/Cargo.toml -- -D warnings`
+  and `cargo clippy --all-targets --features cuda -p mantle-app -- -D warnings`
+  (with `PATH=/usr/local/cuda-13.2/bin:$PATH` and `LIBRARY_PATH=/usr/local/cuda-13.2/lib64`).
+- **Code says why, never where the work stands.** Comments, errors, logs and test
+  names explain why the code is the way it is. They never cite plan documents
+  (`*-PLAN.md`), migration history or what comes next; cite an ADR in
+  `DECISIONS.md` only where it constrains the code.
+
+Architecture work in progress has its own ground truth in `INKLING-PLAN.md`,
+`oracle/inkling/README.md`, and `DECISIONS.md`.
 
 ## CLI naming
 

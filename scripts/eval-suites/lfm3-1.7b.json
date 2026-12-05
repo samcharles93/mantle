@@ -9,10 +9,10 @@
     "parity_manifest": "/work/models/mcf/parity/lfm3-1.7b/MANIFEST.md"
   },
   "binaries": {
-    "mantle_cpu": "rust/target/release/mantle",
-    "mantle_cuda": "rust/target/release/mantle-cuda",
-    "mem_report": "rust/target/release/examples/mem_report",
-    "token_profile": "rust/target/release/examples/token_profile",
+    "mantle_cpu": "target/release/mantle",
+    "mantle_cuda": "target/release/mantle-cuda",
+    "mem_report": "target/release/examples/mem_report",
+    "token_profile": "target/release/examples/token_profile",
     "llama_cpu": "/work/tmp/llama-cpu/bin/llama-bench",
     "llama_cuda": "/work/ai/llama.cpp/build/bin/llama-bench"
   },

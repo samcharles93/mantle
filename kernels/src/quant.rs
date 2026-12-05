@@ -1,0 +1,891 @@
+//! Quantized matrix-vector product over the load-time quant cache.
+//!
+//! Port of `matVecRangeQuantCached` (`internal/backend/simd/matvec_quant.go:174`).
+//! The Go kernel's shape is kept: one pass computes the int32 dot of every
+//! 32-element block, then the per-block scales are applied in block order. The
+//! scale combination is deliberately scalar and sequential, because that is
+//! what makes the result bit-identical.
+//!
+//! The block dot is where Rust gains over Go: `vpdpwssd` (AVX-VNNI) replaces the
+//! sign-extend plus `vpmaddwd` plus add sequence. It is still exact integer
+//! arithmetic, so the port stays bit-identical.
+
+use crate::cpu;
+
+/// Elements sharing one scale in the quantized layouts.
+pub const BLOCK: usize = 32;
+
+/// Upper bound on blocks per row handled by the fused path, matching the Go
+/// kernel's fixed 256-entry dot buffer.
+pub const MAX_BLOCKS_PER_ROW: usize = 256;
+
+/// The activation row, quantized once per matvec.
+#[derive(Clone, Copy, Debug)]
+pub struct QuantVec<'a> {
+    pub q16: &'a [i16],
+    pub scales: &'a [f32],
+}
+
+/// `dst[r] = sum_b dot(q_block, x_block) * (w_scale * x_scale)`.
+///
+/// `q` holds the cached weights, `blocks_per_row * BLOCK` per row, one row
+/// after another. `w_scales` holds `blocks_per_row` scales per row.
+///
+/// # Panics
+///
+/// Panics when the shapes do not describe whole blocks, when a scratch buffer is
+/// exceeded, or when an input slice is too short.
+/// IEEE binary16 bits to `f32`, exact for every pattern.
+///
+/// The canonical implementation is `mcf::fp16_to_f32`; this copy keeps the
+/// format crate out of the kernel crate's runtime dependencies, and the test
+/// below proves the two agree on all 65536 patterns.
+pub fn fp16_to_f32(bits: u16) -> f32 {
+    let bits32 = bits as u32;
+    let sign = (bits32 >> 15) & 1;
+    let exp = (bits32 >> 10) & 0x1F;
+    let frac = bits32 & 0x3FF;
+
+    let out = match exp {
+        0 => {
+            if frac == 0 {
+                sign << 31
+            } else {
+                let mut frac = frac;
+                let mut e = 127 - 15 + 1;
+                while frac & 0x400 == 0 {
+                    frac <<= 1;
+                    e -= 1;
+                }
+                let frac = frac & 0x3FF;
+                (sign << 31) | (e << 23) | (frac << 13)
+            }
+        }
+        0x1F => (sign << 31) | 0x7F80_0000 | (frac << 13),
+        _ => {
+            let e = exp + (127 - 15);
+            (sign << 31) | (e << 23) | (frac << 13)
+        }
+    };
+    f32::from_bits(out)
+}
+
+/// Where the per-block weight scales come from.
+///
+/// A cached layout holds them widened to f32 at load; an on-disk Q payload
+/// holds them as f16 next to the int8 blocks, which is the same value after
+/// `fp16_to_f32` and so the same product in the fold.
+#[derive(Clone, Copy, Debug)]
+pub enum WScales<'a> {
+    F32(&'a [f32]),
+    F16(&'a [u16]),
+}
+
+impl<'a> WScales<'a> {
+    /// The same source starting `n` scales later, for a row-chunked caller.
+    #[inline]
+    pub fn offset(&self, n: usize) -> WScales<'a> {
+        match *self {
+            WScales::F32(s) => WScales::F32(&s[n.min(s.len())..]),
+            WScales::F16(s) => WScales::F16(&s[n.min(s.len())..]),
+        }
+    }
+
+    /// How many per-block scales the source holds.
+    pub fn len(&self) -> usize {
+        match *self {
+            WScales::F32(s) => s.len(),
+            WScales::F16(s) => s.len(),
+        }
+    }
+
+    /// True when the source holds no scales.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Panics when the shapes do not describe whole blocks, when a scratch buffer is
+/// exceeded, or when an input slice is too short.
+pub fn matvec_cached(
+    dst: &mut [f32],
+    q: &[i8],
+    w_scales: WScales<'_>,
+    blocks_per_row: usize,
+    x: &QuantVec<'_>,
+    cols: usize,
+) {
+    let need = dst.len() * blocks_per_row;
+    match w_scales {
+        WScales::F32(s) => {
+            assert!(s.len() >= need, "scale cache too short");
+            matvec_with(dst, q, blocks_per_row, x, cols, |i| s[i]);
+        }
+        WScales::F16(s) => {
+            assert!(s.len() >= need, "scale payload too short");
+            matvec_with(dst, q, blocks_per_row, x, cols, |i| fp16_to_f32(s[i]));
+        }
+    }
+}
+
+/// Packed bytes per 32-element `k6` block (`32 * 6 / 8`).
+pub const K6_BLOCK_BYTES: usize = 24;
+
+/// On-disk `k6` weight view: `rows * blocks_per_row * 24` packed 6-bit bytes,
+/// `f16` super-scales (`1` per `8` blocks per row), and `u6` sub-scales
+/// (`1` byte per block, low 6 bits).
+#[derive(Clone, Copy, Debug)]
+pub struct K6Weights<'a> {
+    pub data: &'a [u8],
+    pub super_scales: &'a [u16],
+    pub sub_scales: &'a [u8],
+    pub super_blocks_per_row: usize,
+}
+
+impl<'a> K6Weights<'a> {
+    /// Slices `row` starting at row offset `row0` (`row` rows total).
+    #[inline]
+    pub fn slice_rows(&self, row0: usize, bpr: usize) -> Self {
+        let data_off = row0 * bpr * K6_BLOCK_BYTES;
+        let sub_off = row0 * bpr;
+        let sup_off = row0 * self.super_blocks_per_row;
+        Self {
+            data: &self.data[data_off..],
+            super_scales: &self.super_scales[sup_off..],
+            sub_scales: &self.sub_scales[sub_off..],
+            super_blocks_per_row: self.super_blocks_per_row,
+        }
+    }
+}
+
+/// Decodes one row of `k6` weights (`bpr` blocks) into element-order signed
+/// `i8` (`bpr * 32`) and `f32` scales (`bpr`), matching `build_quant_cache`.
+pub fn decode_k6_row(
+    dst_q: &mut [i8],
+    dst_s: &mut [f32],
+    w: &K6Weights<'_>,
+    row: usize,
+    bpr: usize,
+) {
+    assert!(dst_q.len() >= bpr * BLOCK && dst_s.len() >= bpr);
+    let data_base = row * bpr * K6_BLOCK_BYTES;
+    let sub_base = row * bpr;
+    let sup_base = row * w.super_blocks_per_row;
+    for b in 0..bpr {
+        let super_scale = fp16_to_f32(w.super_scales[sup_base + (b >> 3)]);
+        let u6 = w.sub_scales[sub_base + b] & 0x3F;
+        let dst = &mut dst_q[b * BLOCK..(b + 1) * BLOCK];
+        if super_scale == 0.0 || u6 == 0 {
+            dst_s[b] = 0.0;
+            dst.fill(0);
+            continue;
+        }
+        dst_s[b] = super_scale * (f32::from(u6) / 32.0);
+        let src = &w.data[data_base + b * K6_BLOCK_BYTES..data_base + (b + 1) * K6_BLOCK_BYTES];
+        decode_k6_block(dst, src);
+    }
+}
+
+#[inline]
+fn decode_k6_block(dst: &mut [i8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), BLOCK);
+    debug_assert_eq!(src.len(), K6_BLOCK_BYTES);
+    #[cfg(target_arch = "x86_64")]
+    if cpu::features().avx2 {
+        // SAFETY: avx2 was detected and `dst`/`src` cover a full 32-element k6 block.
+        unsafe { avx2::decode_k6_block(dst.as_mut_ptr(), src.as_ptr()) };
+        return;
+    }
+    decode_k6_block_scalar(dst, src);
+}
+
+#[inline]
+fn decode_k6_block_scalar(dst: &mut [i8], src: &[u8]) {
+    for t in 0..8 {
+        let b0 = u32::from(src[3 * t]);
+        let b1 = u32::from(src[3 * t + 1]);
+        let b2 = u32::from(src[3 * t + 2]);
+        let word = b0 | (b1 << 8) | (b2 << 16);
+        for k in 0..4 {
+            let v = ((word >> (k * 6)) & 0x3F) as u8;
+            dst[4 * t + k] = ((v << 2) as i8) >> 2;
+        }
+    }
+}
+
+/// Shared float scale-fold over `MAX_BLOCKS_PER_ROW` chunks so cached, raw
+/// `q8`, and raw `k6` accumulate in bit-identical order.
+#[inline(always)]
+fn matvec_fold_rows<D, S>(
+    dst: &mut [f32],
+    blocks_per_row: usize,
+    x: &QuantVec<'_>,
+    cols: usize,
+    mut dot_chunk: D,
+    w_scale: S,
+) where
+    D: FnMut(usize, usize, usize, &[i16], &mut [i32]),
+    S: Fn(usize, usize) -> f32,
+{
+    assert!(blocks_per_row > 0, "blocks_per_row must be positive");
+    assert_eq!(
+        cols,
+        blocks_per_row * BLOCK,
+        "fused quant path needs whole 32-element blocks"
+    );
+    assert!(
+        x.q16.len() >= blocks_per_row * BLOCK && x.scales.len() >= blocks_per_row,
+        "quantized activation too short"
+    );
+
+    let mut dots = [0i32; MAX_BLOCKS_PER_ROW];
+    for (r, out) in dst.iter_mut().enumerate() {
+        let mut sum = 0.0f32;
+        let mut start = 0usize;
+        while start < blocks_per_row {
+            let n = (blocks_per_row - start).min(MAX_BLOCKS_PER_ROW);
+            let x_chunk = &x.q16[start * BLOCK..(start + n) * BLOCK];
+            dot_chunk(r, start, n, x_chunk, &mut dots[..n]);
+            for b in 0..n {
+                let ws = w_scale(r, start + b);
+                let term = if ws == 0.0 {
+                    0.0
+                } else {
+                    dots[b] as f32 * (ws * x.scales[start + b])
+                };
+                sum += term;
+            }
+            start += n;
+        }
+        *out = sum;
+    }
+}
+
+/// The one kernel body behind every scale source, so the layouts cannot drift.
+#[inline(always)]
+fn matvec_with<F: Fn(usize) -> f32>(
+    dst: &mut [f32],
+    q: &[i8],
+    blocks_per_row: usize,
+    x: &QuantVec<'_>,
+    cols: usize,
+    w_scale: F,
+) {
+    let rows = dst.len();
+    assert!(
+        q.len() >= rows * blocks_per_row * BLOCK,
+        "quant cache too short"
+    );
+    matvec_fold_rows(
+        dst,
+        blocks_per_row,
+        x,
+        cols,
+        |r, start, n, x_chunk, out_dots| {
+            let base = r * blocks_per_row + start;
+            let q_chunk = &q[base * BLOCK..(base + n) * BLOCK];
+            dot_blocks(q_chunk, x_chunk, out_dots);
+        },
+        |r, b| w_scale(r * blocks_per_row + b),
+    );
+}
+
+/// Matrix-vector product reading `k6` directly from its packed on-disk bytes.
+pub fn matvec_k6(
+    dst: &mut [f32],
+    w: &K6Weights<'_>,
+    blocks_per_row: usize,
+    x: &QuantVec<'_>,
+    cols: usize,
+) {
+    let rows = dst.len();
+    let super_blocks_per_row = blocks_per_row.div_ceil(8);
+    assert!(
+        w.super_blocks_per_row >= super_blocks_per_row,
+        "k6 super_blocks_per_row too small"
+    );
+    assert!(
+        w.data.len() >= rows * blocks_per_row * K6_BLOCK_BYTES,
+        "k6 data payload too short"
+    );
+    assert!(
+        w.sub_scales.len() >= rows * blocks_per_row,
+        "k6 sub_scales payload too short"
+    );
+    assert!(
+        w.super_scales.len() >= rows * w.super_blocks_per_row,
+        "k6 super_scales payload too short"
+    );
+    matvec_fold_rows(
+        dst,
+        blocks_per_row,
+        x,
+        cols,
+        |r, start, n, x_chunk, out_dots| {
+            let base = r * blocks_per_row + start;
+            let data_chunk =
+                &w.data[base * K6_BLOCK_BYTES..(base + n) * K6_BLOCK_BYTES];
+            dot_k6_blocks(data_chunk, x_chunk, out_dots);
+        },
+        |r, b| {
+            let sup = fp16_to_f32(w.super_scales[r * w.super_blocks_per_row + (b >> 3)]);
+            let u6 = w.sub_scales[r * blocks_per_row + b] & 0x3F;
+            if sup == 0.0 || u6 == 0 {
+                0.0
+            } else {
+                sup * (f32::from(u6) / 32.0)
+            }
+        },
+    );
+}
+
+/// `out[b] = dot(decode_k6(data[b*24..]), x[b*32..])`.
+pub fn dot_k6_blocks(data: &[u8], x: &[i16], out: &mut [i32]) {
+    let blocks = out.len();
+    if blocks == 0 {
+        return;
+    }
+    assert!(
+        data.len() >= blocks * K6_BLOCK_BYTES,
+        "k6 data too short for {blocks} blocks"
+    );
+    assert!(x.len() >= blocks * BLOCK, "x too short for {blocks} blocks");
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f = cpu::features();
+        if f.avxvnni {
+            // SAFETY: avxvnni implies avx2; lengths checked above.
+            unsafe { vnni::dot_k6_blocks(data, x, out) };
+            return;
+        }
+        if f.avx2 {
+            // SAFETY: avx2 detected; lengths checked above.
+            unsafe { avx2::dot_k6_blocks(data, x, out) };
+            return;
+        }
+    }
+    let mut tmp = [0i8; BLOCK];
+    for (b, o) in out.iter_mut().enumerate() {
+        let src = &data[b * K6_BLOCK_BYTES..(b + 1) * K6_BLOCK_BYTES];
+        decode_k6_block_scalar(&mut tmp, src);
+        let mut sum = 0i32;
+        for i in 0..BLOCK {
+            sum += i32::from(tmp[i]) * i32::from(x[b * BLOCK + i]);
+        }
+        *o = sum;
+    }
+}
+/// `out[b] = dot(q[b*32..], x[b*32..])`, one tight pass over every block.
+pub fn dot_blocks(q: &[i8], x: &[i16], out: &mut [i32]) {
+    let blocks = out.len();
+    if blocks == 0 {
+        return;
+    }
+    assert!(q.len() >= blocks * BLOCK, "q too short for {blocks} blocks");
+    assert!(x.len() >= blocks * BLOCK, "x too short for {blocks} blocks");
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f = cpu::features();
+        if f.avx512f && f.avx512bw && f.avx512vnni {
+            // SAFETY: the three features were detected at runtime; lengths
+            // checked above.
+            unsafe { avx512::dot_blocks(q, x, out) };
+            return;
+        }
+        if f.avxvnni {
+            // SAFETY: avxvnni implies avx2; lengths checked above.
+            unsafe { vnni::dot_blocks(q, x, out) };
+            return;
+        }
+        if f.avx2 {
+            // SAFETY: avx2 detected; lengths checked above.
+            unsafe { avx2::dot_blocks(q, x, out) };
+            return;
+        }
+    }
+    for (b, o) in out.iter_mut().enumerate() {
+        let base = b * BLOCK;
+        let mut sum = 0i32;
+        for i in 0..BLOCK {
+            sum += i32::from(q[base + i]) * i32::from(x[base + i]);
+        }
+        *o = sum;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn reduce_i32x8(v: std::arch::x86_64::__m256i) -> i32 {
+    let mut t = [0i32; 8];
+    // SAFETY: t is eight i32 wide.
+    unsafe { std::arch::x86_64::_mm256_storeu_si256(t.as_mut_ptr().cast(), v) };
+    // Integer addition is exact and associative, so this order is safe to keep.
+    t[0] + t[1] + t[2] + t[3] + t[4] + t[5] + t[6] + t[7]
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use core::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn load_i8x16_as_i16(p: *const i8) -> __m256i {
+        // SAFETY: the caller guarantees 16 readable bytes at `p`.
+        unsafe { _mm256_cvtepi8_epi16(_mm_loadu_si128(p as *const __m128i)) }
+    }
+
+    #[inline(always)]
+    unsafe fn load_i16x16(p: *const i16) -> __m256i {
+        // SAFETY: the caller guarantees 16 readable i16 at `p`.
+        unsafe { _mm256_loadu_si256(p as *const __m256i) }
+    }
+
+    /// Unpacks one 24-byte `k6` block into 32 signed 16-bit values `[-32, 31]`
+    /// split into lower 16 and upper 16 elements.
+    #[inline(always)]
+    pub(super) unsafe fn unpack_k6_i16x32(src: *const u8) -> (__m256i, __m256i) {
+        // SAFETY: caller guarantees 24 readable bytes at `src`.
+        unsafe {
+            let lo_in = _mm_loadu_si128(src as *const __m128i);
+            let hi_in = _mm_loadu_si128(src.add(8) as *const __m128i);
+            let raw = _mm256_set_m128i(hi_in, lo_in);
+            let shuf = _mm256_setr_epi8(
+                0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11, //
+                4, 5, 5, 6, 7, 8, 8, 9, 10, 11, 11, 12, 13, 14, 14, 15,
+            );
+            let w = _mm256_shuffle_epi8(raw, shuf);
+            let t0 = _mm256_and_si256(_mm256_slli_epi32(w, 2), _mm256_set1_epi32(0x0000_00FC));
+            let t1 = _mm256_and_si256(_mm256_slli_epi32(w, 4), _mm256_set1_epi32(0x0000_FC00));
+            let t2 = _mm256_and_si256(_mm256_srli_epi32(w, 2), _mm256_set1_epi32(0x00FC_0000));
+            let t3 = _mm256_and_si256(w, _mm256_set1_epi32(0xFC00_0000u32 as i32));
+            let q_shl2 = _mm256_or_si256(_mm256_or_si256(t0, t1), _mm256_or_si256(t2, t3));
+            let q_lo = _mm256_srai_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(q_shl2)), 2);
+            let q_hi =
+                _mm256_srai_epi16(_mm256_cvtepi8_epi16(_mm256_extracti128_si256::<1>(q_shl2)), 2);
+            (q_lo, q_hi)
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn decode_k6_block(dst: *mut i8, src: *const u8) {
+        // SAFETY: caller guarantees `avx2`, 24 readable bytes at `src`, and 32 writable bytes at `dst`.
+        unsafe {
+            let (q_lo, q_hi) = unpack_k6_i16x32(src);
+            let packed = _mm256_packs_epi16(q_lo, q_hi);
+            let ordered = _mm256_permute4x64_epi64::<0xD8>(packed);
+            _mm256_storeu_si256(dst as *mut __m256i, ordered);
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn dot_blocks(q: &[i8], x: &[i16], out: &mut [i32]) {
+        // SAFETY: the caller checked both inputs hold `out.len() * 32`
+        // elements; each block reads exactly 32 of each.
+        unsafe {
+            for (b, o) in out.iter_mut().enumerate() {
+                let base = b * super::BLOCK;
+                let q0 = load_i8x16_as_i16(q.as_ptr().add(base));
+                let q1 = load_i8x16_as_i16(q.as_ptr().add(base + 16));
+                let x0 = load_i16x16(x.as_ptr().add(base));
+                let x1 = load_i16x16(x.as_ptr().add(base + 16));
+                let pair0 = _mm256_madd_epi16(q0, x0);
+                let pair1 = _mm256_madd_epi16(q1, x1);
+                *o = super::reduce_i32x8(_mm256_add_epi32(pair0, pair1));
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn dot_k6_blocks(data: &[u8], x: &[i16], out: &mut [i32]) {
+        // SAFETY: caller checked `data` holds `out.len() * 24` bytes and `x` holds `out.len() * 32`.
+        unsafe {
+            for (b, o) in out.iter_mut().enumerate() {
+                let (q0, q1) = unpack_k6_i16x32(data.as_ptr().add(b * super::K6_BLOCK_BYTES));
+                let base = b * super::BLOCK;
+                let x0 = load_i16x16(x.as_ptr().add(base));
+                let x1 = load_i16x16(x.as_ptr().add(base + 16));
+                let pair0 = _mm256_madd_epi16(q0, x0);
+                let pair1 = _mm256_madd_epi16(q1, x1);
+                *o = super::reduce_i32x8(_mm256_add_epi32(pair0, pair1));
+            }
+        }
+    }
+}
+
+/// AVX-512 VNNI: 32 int16 per zmm, one `vpdpwssd` per block.
+///
+/// Compile-verified only on the port's development machine, which has no
+/// AVX-512. The per-lane integer sums are the same as the AVX2 path, so the
+/// block dot stays bit-identical; it still needs a run on Zen 4/5 or a
+/// Sapphire Rapids part before it is trusted.
+#[cfg(target_arch = "x86_64")]
+mod avx512 {
+    use core::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn reduce16(v: __m512i) -> i32 {
+        let mut t = [0i32; 16];
+        // SAFETY: t is sixteen i32 wide.
+        unsafe { _mm512_storeu_si512(t.as_mut_ptr().cast::<__m512i>(), v) };
+        let mut sum = 0i32;
+        for lane in t {
+            sum += lane;
+        }
+        sum
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+    pub unsafe fn dot_blocks(q: &[i8], x: &[i16], out: &mut [i32]) {
+        // SAFETY: the caller checked both inputs hold `out.len() * 32`
+        // elements; each block reads exactly 32 of each.
+        unsafe {
+            for (b, o) in out.iter_mut().enumerate() {
+                let base = b * super::BLOCK;
+                let qv = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
+                    q.as_ptr().add(base) as *const __m256i
+                ));
+                let xv = _mm512_loadu_si512(x.as_ptr().add(base).cast());
+                let acc = _mm512_dpwssd_epi32(_mm512_setzero_si512(), qv, xv);
+                *o = reduce16(acc);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod vnni {
+    use core::arch::asm;
+    use core::arch::x86_64::*;
+
+    /// `vpdpwssd` with the VEX encoding.
+    ///
+    /// Rust's `_mm256_dpwssd_epi32` lowers to the EVEX form (`62 ...`), which
+    /// faults on CPUs that have AVX-VNNI but no AVX-512, such as Alder Lake.
+    /// The `{vex}` pseudo-prefix forces the 3-byte VEX encoding (`c4 ...`).
+    /// Verified with `objdump`: this compiles to `vpdpwssd %ymm, %ymm, %ymm`.
+    #[target_feature(enable = "avx2,avxvnni")]
+    unsafe fn dpwssd(acc: __m256i, a: __m256i, b: __m256i) -> __m256i {
+        let mut out = acc;
+        // SAFETY: caller has avx2 and avxvnni; the asm is pure register work
+        // with no memory access and no clobbers beyond its operands.
+        unsafe {
+            asm!(
+                "{{vex}} vpdpwssd {acc}, {a}, {b}",
+                acc = inout(ymm_reg) out,
+                a = in(ymm_reg) a,
+                b = in(ymm_reg) b,
+                options(pure, nomem, nostack),
+            );
+        }
+        out
+    }
+
+    #[inline(always)]
+    unsafe fn load_i8x16_as_i16(p: *const i8) -> __m256i {
+        // SAFETY: the caller guarantees 16 readable bytes at `p`.
+        unsafe { _mm256_cvtepi8_epi16(_mm_loadu_si128(p as *const __m128i)) }
+    }
+
+    #[inline(always)]
+    unsafe fn load_i16x16(p: *const i16) -> __m256i {
+        // SAFETY: the caller guarantees 16 readable i16 at `p`.
+        unsafe { _mm256_loadu_si256(p as *const __m256i) }
+    }
+
+    /// Same per-lane integer result as the AVX2 path: `vpdpwssd` accumulates the
+    /// two pairwise products into one i32 lane, exactly what adding the two
+    /// `vpmaddwd` results does.
+    #[target_feature(enable = "avx2,avxvnni")]
+    pub unsafe fn dot_blocks(q: &[i8], x: &[i16], out: &mut [i32]) {
+        // SAFETY: the caller checked both inputs hold `out.len() * 32`
+        // elements; each block reads exactly 32 of each.
+        unsafe {
+            for (b, o) in out.iter_mut().enumerate() {
+                let base = b * super::BLOCK;
+                let mut acc = _mm256_setzero_si256();
+                acc = dpwssd(
+                    acc,
+                    load_i8x16_as_i16(q.as_ptr().add(base)),
+                    load_i16x16(x.as_ptr().add(base)),
+                );
+                acc = dpwssd(
+                    acc,
+                    load_i8x16_as_i16(q.as_ptr().add(base + 16)),
+                    load_i16x16(x.as_ptr().add(base + 16)),
+                );
+                *o = super::reduce_i32x8(acc);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,avxvnni")]
+    pub unsafe fn dot_k6_blocks(data: &[u8], x: &[i16], out: &mut [i32]) {
+        // SAFETY: caller checked `data` holds `out.len() * 24` bytes and `x` holds `out.len() * 32`.
+        unsafe {
+            for (b, o) in out.iter_mut().enumerate() {
+                let (q0, q1) =
+                    super::avx2::unpack_k6_i16x32(data.as_ptr().add(b * super::K6_BLOCK_BYTES));
+                let base = b * super::BLOCK;
+                let mut acc = _mm256_setzero_si256();
+                acc = dpwssd(acc, q0, load_i16x16(x.as_ptr().add(base)));
+                acc = dpwssd(acc, q1, load_i16x16(x.as_ptr().add(base + 16)));
+                *o = super::reduce_i32x8(acc);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pattern_q(len: usize) -> Vec<i8> {
+        (0..len).map(|i| ((i as i32 % 255) - 127) as i8).collect()
+    }
+
+    fn pattern_x(len: usize) -> Vec<i16> {
+        (0..len)
+            .map(|i| ((i as i32 * 37 % 65535) - 32767) as i16)
+            .collect()
+    }
+
+    /// The local decoder must agree with the format crate on every pattern, or
+    /// the on-disk scale path and the cached path could disagree on a rounding.
+    #[test]
+    fn fp16_matches_the_format_crate() {
+        for bits in 0..=u16::MAX {
+            assert_eq!(
+                super::fp16_to_f32(bits).to_bits(),
+                mcf::fp16_to_f32(bits).to_bits(),
+                "pattern {bits:#06x}"
+            );
+        }
+    }
+
+    /// Same int8 blocks, scales read as f16 on disk against scales widened to
+    /// f32: the fold must land on the same bits.
+    #[test]
+    fn ondisk_f16_scales_match_the_f32_cache() {
+        let rows = 5;
+        let bpr = 3;
+        let cols = bpr * BLOCK;
+        let q: Vec<i8> = (0..rows * cols)
+            .map(|i| ((i % 255) as i32 - 127) as i8)
+            .collect();
+        // Exactly representable halves, the only values a disk scale can be.
+        let half: Vec<f32> = (0..rows * bpr)
+            .map(|i| [0.5f32, 0.25, 1.0, -0.75, 0.125][i % 5])
+            .collect();
+        let f16_scales: Vec<u16> = half.iter().map(|&v| mcf::float32_to_fp16(v)).collect();
+        let widened: Vec<f32> = f16_scales.iter().map(|&b| mcf::fp16_to_f32(b)).collect();
+
+        let x16: Vec<i16> = (0..cols)
+            .map(|i| ((i * 37 % 65535) as i32 - 32767) as i16)
+            .collect();
+        let xs: Vec<f32> = (0..bpr).map(|i| 0.002 + i as f32 * 1e-5).collect();
+        let qx = QuantVec {
+            q16: &x16,
+            scales: &xs,
+        };
+
+        let mut cached = vec![0.0f32; rows];
+        let mut ondisk = vec![0.0f32; rows];
+        matvec_cached(&mut cached, &q, WScales::F32(&widened), bpr, &qx, cols);
+        matvec_cached(&mut ondisk, &q, WScales::F16(&f16_scales), bpr, &qx, cols);
+        for r in 0..rows {
+            assert_eq!(cached[r].to_bits(), ondisk[r].to_bits(), "row {r}");
+        }
+    }
+
+    #[test]
+    fn block_dots_match_scalar_reference() {
+        let blocks = 7;
+        let q = pattern_q(blocks * BLOCK);
+        let x = pattern_x(blocks * BLOCK);
+        let mut got = vec![0i32; blocks];
+        dot_blocks(&q, &x, &mut got);
+        for b in 0..blocks {
+            let mut want = 0i32;
+            for i in 0..BLOCK {
+                want += i32::from(q[b * BLOCK + i]) * i32::from(x[b * BLOCK + i]);
+            }
+            assert_eq!(got[b], want, "block {b}");
+        }
+    }
+
+    /// Runs only on hardware with AVX-512 VNNI; the development machine has
+    /// none, so this is the check that will verify the top tier on Zen 4/5 or
+    /// Sapphire Rapids. Integer blocks are exact, so it must match the scalar
+    /// reference bit for bit.
+    #[test]
+    fn avx512_path_matches_scalar_when_present() {
+        let f = super::cpu::features();
+        if !(f.avx512f && f.avx512bw && f.avx512vnni) {
+            return;
+        }
+        let blocks = 9;
+        let q = pattern_q(blocks * BLOCK);
+        let x = pattern_x(blocks * BLOCK);
+        let mut got = vec![0i32; blocks];
+        unsafe { super::avx512::dot_blocks(&q, &x, &mut got) };
+        for b in 0..blocks {
+            let mut want = 0i32;
+            for i in 0..BLOCK {
+                want += i32::from(q[b * BLOCK + i]) * i32::from(x[b * BLOCK + i]);
+            }
+            assert_eq!(got[b], want, "block {b}");
+        }
+    }
+
+    #[test]
+    fn matvec_matches_unfused_definition() {
+        let rows = 5;
+        let bpr = 3;
+        let cols = bpr * BLOCK;
+        let q = pattern_q(rows * cols);
+        let w_scales: Vec<f32> = (0..rows * bpr).map(|i| 0.001 + i as f32 * 0.0001).collect();
+        let x_q16 = pattern_x(cols);
+        let x_scales: Vec<f32> = (0..bpr).map(|i| 0.002 + i as f32 * 0.0002).collect();
+        let x = QuantVec {
+            q16: &x_q16,
+            scales: &x_scales,
+        };
+        let mut dst = vec![0.0f32; rows];
+        matvec_cached(&mut dst, &q, WScales::F32(&w_scales), bpr, &x, cols);
+
+        for r in 0..rows {
+            let mut want = 0.0f32;
+            for b in 0..bpr {
+                let mut dot = 0i32;
+                for i in 0..BLOCK {
+                    dot +=
+                        i32::from(q[(r * bpr + b) * BLOCK + i]) * i32::from(x_q16[b * BLOCK + i]);
+                }
+                want += dot as f32 * (w_scales[r * bpr + b] * x_scales[b]);
+            }
+            assert_eq!(dst[r].to_bits(), want.to_bits(), "row {r}");
+        }
+    }
+
+    #[test]
+    fn rows_wider_than_fused_limit_chunk_in_order() {
+        let rows = 1;
+        let bpr = MAX_BLOCKS_PER_ROW + 7;
+        let cols = bpr * BLOCK;
+        let q = pattern_q(cols);
+        let w_scales: Vec<f32> = (0..bpr).map(|i| 0.0005 + i as f32 * 0.00001).collect();
+        let x_q16 = pattern_x(cols);
+        let x_scales: Vec<f32> = (0..bpr).map(|i| 0.001 + i as f32 * 0.00002).collect();
+        let x = QuantVec {
+            q16: &x_q16,
+            scales: &x_scales,
+        };
+        let mut dst = vec![0.0f32; rows];
+        matvec_cached(&mut dst, &q, WScales::F32(&w_scales), bpr, &x, cols);
+
+        let mut want = 0.0f32;
+        for b in 0..bpr {
+            let mut dot = 0i32;
+            for i in 0..BLOCK {
+                dot += i32::from(q[b * BLOCK + i]) * i32::from(x_q16[b * BLOCK + i]);
+            }
+            want += dot as f32 * (w_scales[b] * x_scales[b]);
+        }
+        assert_eq!(dst[0].to_bits(), want.to_bits());
+    }
+
+    #[test]
+    #[should_panic(expected = "whole 32-element blocks")]
+    fn rejects_partial_blocks() {
+        let q = vec![0i8; BLOCK];
+        let s = vec![1.0f32; 1];
+        let x16 = vec![0i16; BLOCK];
+        let xs = vec![1.0f32; 1];
+        let x = QuantVec {
+            q16: &x16,
+            scales: &xs,
+        };
+        let mut dst = vec![0.0f32; 1];
+        matvec_cached(&mut dst, &q, WScales::F32(&s), 1, &x, 31);
+    }
+
+    #[test]
+    fn matvec_k6_matches_cached_and_decodes_exact_bits() {
+        let rows = 3;
+        let bpr = MAX_BLOCKS_PER_ROW + 5;
+        let cols = bpr * BLOCK;
+        let sbpr = bpr.div_ceil(8);
+        let mut data = vec![0u8; rows * bpr * K6_BLOCK_BYTES];
+        let mut sub_scales = vec![0u8; rows * bpr];
+        let mut super_scales = vec![0u16; rows * sbpr];
+        let mut want_q = vec![0i8; rows * cols];
+        let mut want_s = vec![0.0f32; rows * bpr];
+
+        for r in 0..rows {
+            for sb in 0..sbpr {
+                super_scales[r * sbpr + sb] = if (r + sb) % 7 == 0 {
+                    0
+                } else {
+                    mcf::float32_to_fp16(0.25 + ((r * 3 + sb) % 5) as f32 * 0.125)
+                };
+            }
+            for b in 0..bpr {
+                let u6 = if (r + b) % 11 == 0 {
+                    0
+                } else {
+                    ((b * 13 + r * 7) % 63 + 1) as u8
+                };
+                sub_scales[r * bpr + b] = u6;
+                let sup = super::fp16_to_f32(super_scales[r * sbpr + (b >> 3)]);
+                let blk_dst = &mut want_q[(r * bpr + b) * BLOCK..(r * bpr + b + 1) * BLOCK];
+                let src = &mut data[(r * bpr + b) * K6_BLOCK_BYTES..(r * bpr + b + 1) * K6_BLOCK_BYTES];
+                for i in 0..BLOCK {
+                    let val = (((b * 5 + i * 11 + r * 3) % 64) as i32) - 32;
+                    let raw6 = (val as u8) & 0x3F;
+                    let bit = i * 6;
+                    src[bit >> 3] |= raw6 << (bit & 7);
+                    if (bit & 7) > 2 {
+                        src[(bit >> 3) + 1] |= raw6 >> (8 - (bit & 7));
+                    }
+                    if sup != 0.0 && u6 != 0 {
+                        blk_dst[i] = val as i8;
+                    }
+                }
+                want_s[r * bpr + b] = if sup == 0.0 || u6 == 0 {
+                    0.0
+                } else {
+                    sup * (f32::from(u6) / 32.0)
+                };
+            }
+        }
+
+        let w = K6Weights {
+            data: &data,
+            super_scales: &super_scales,
+            sub_scales: &sub_scales,
+            super_blocks_per_row: sbpr,
+        };
+        let mut dec_q = vec![0i8; cols];
+        let mut dec_s = vec![0.0f32; bpr];
+        for r in 0..rows {
+            decode_k6_row(&mut dec_q, &mut dec_s, &w, r, bpr);
+            assert_eq!(dec_q, &want_q[r * cols..(r + 1) * cols], "decode q row {r}");
+            assert_eq!(dec_s, &want_s[r * bpr..(r + 1) * bpr], "decode s row {r}");
+        }
+
+        let x_q16 = pattern_x(cols);
+        let x_scales: Vec<f32> = (0..bpr).map(|i| 0.001 + i as f32 * 1e-5).collect();
+        let x = QuantVec {
+            q16: &x_q16,
+            scales: &x_scales,
+        };
+        let mut cached = vec![0.0f32; rows];
+        let mut raw = vec![0.0f32; rows];
+        matvec_cached(&mut cached, &want_q, WScales::F32(&want_s), bpr, &x, cols);
+        matvec_k6(&mut raw, &w, bpr, &x, cols);
+        for r in 0..rows {
+            assert_eq!(raw[r].to_bits(), cached[r].to_bits(), "row {r}");
+        }
+    }
+}

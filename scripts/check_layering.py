@@ -2,9 +2,8 @@
 """Check the Rust crate dependency direction against the table below.
 
 mantle's analogue of the archie repos' `depguard` rules: architecture held by a
-check rather than by prose. `rust/MAP.md` documents the direction, and this
-script is what makes it a gate, so a new edge fails the build instead of being
-noticed in review.
+check rather than by prose. This script is what makes it a gate, so a new edge
+fails the build instead of being noticed in review.
 
 The table is `crate -> (normal dependencies it may have)`. Dev-dependencies are
 not policed beyond the workspace members, since a test needing `mantle-testkit`
@@ -24,16 +23,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-RUST = ROOT / "rust"
 
-# Members of the `rust/` workspace. A crate appearing or disappearing is a
+# Members of the workspace. A crate appearing or disappearing is a
 # decision, so the check refuses to pass on a set it does not know.
 MEMBERS = {
     "mantle-app",
     "mantle-audio",
     "mantle-decoding",
     "mantle-engine",
-    "mantle-graph",
     "mantle-kernels",
     "mantle-model",
     "mantle-ops",
@@ -42,7 +39,7 @@ MEMBERS = {
     "mcf",
 }
 
-# Normal dependencies each member may declare. Keep in step with `rust/MAP.md`.
+# Normal dependencies each member may declare.
 ALLOWED = {
     "mcf": set(),
     "mantle-audio": set(),
@@ -50,7 +47,6 @@ ALLOWED = {
     "mantle-testkit": set(),
     "mantle-kernels": {"mcf"},
     "mantle-tokenizer": {"mcf"},
-    "mantle-graph": {"mcf"},
     "mantle-ops": {"mantle-model"},
     "mantle-decoding": {"mantle-ops"},
     "mantle-engine": {
@@ -110,7 +106,7 @@ def main() -> int:
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
 
-    meta = cargo_metadata(RUST / "Cargo.toml")
+    meta = cargo_metadata(ROOT / "Cargo.toml")
     known = workspace_names(meta)
     violations: list[str] = []
 
@@ -123,7 +119,7 @@ def main() -> int:
             violations.append(
                 "workspace member(s) not in the layering table: "
                 + ", ".join(unexpected)
-                + " (add the crate to MEMBERS and ALLOWED, and to rust/MAP.md)"
+                + " (add the crate to MEMBERS and ALLOWED in scripts/check_layering.py)"
             )
 
     folded = sorted(known & FOLDED)
@@ -148,14 +144,14 @@ def main() -> int:
 
     # The workspace manifest must keep the device crate out, and that crate must
     # still be the only thing `mantle-app` reaches it through.
-    workspace_manifest = (RUST / "Cargo.toml").read_text(encoding="utf-8")
+    workspace_manifest = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
     if 'exclude = ["cuda"]' not in workspace_manifest:
-        violations.append('rust/Cargo.toml must keep `exclude = ["cuda"]`')
+        violations.append('Cargo.toml must keep `exclude = ["cuda"]`')
 
-    cuda = cargo_metadata(RUST / "cuda" / "Cargo.toml")
+    cuda = cargo_metadata(ROOT / "cuda" / "Cargo.toml")
     cuda_names = workspace_names(cuda)
     if "mantle-cuda" not in cuda_names:
-        violations.append("rust/cuda must still be a `mantle-cuda` package")
+        violations.append("cuda/ must still be a `mantle-cuda` package")
     for package in cuda["packages"]:
         if package["name"] != "mantle-cuda":
             continue

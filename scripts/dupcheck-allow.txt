@@ -2,29 +2,18 @@
 # only when every member is listed here, so a half-listed pair still reports.
 # Keep the reason above each entry: a suppression without one is a bug parked.
 
-# Per-architecture wiring tables. The graph shape repeats because the models are
-# the same shape; the field values are what differ, and they are the content.
-rust/graph/src/archs/llama.rs:build_graph
-rust/graph/src/archs/mistral.rs:build_graph
+# Per-architecture config specs.
+model/src/modelspec.rs:mistral_spec
+model/src/modelspec.rs:smol_lm3_spec
 
-# Per-architecture config specs, same reason as the graphs above.
-rust/model/src/modelspec.rs:mistral_spec
-rust/model/src/modelspec.rs:smol_lm3_spec
-
-# The four below are cross-crate copies with no shared home: `graph` depends on
-# mcf only and `model` on nothing, so neither can host the other's version, and
-# inventing an edge to share twenty lines is worse than the copy. Collapse them
-# only if the layering changes.
-rust/graph/src/detect.rs:has_moe
-rust/model/src/arch.rs:has_moe
-rust/graph/src/rope.rs:rotary_dim_for_head_dim
-rust/model/src/rope.rs:rotary_dim_for_head_dim
-rust/graph/src/hf_config.rs:null_or
-rust/model/src/arch.rs:null_or
-rust/kernels/src/bf16.rs:lane_sum
-rust/ops/src/attn/simd.rs:hsum8
+# Cross-crate copies kept small instead of adding layering edges.
+model/src/arch.rs:has_moe
+model/src/rope.rs:rotary_dim_for_head_dim
+model/src/arch.rs:null_or
+kernels/src/bf16.rs:lane_sum
+ops/src/attn/simd.rs:hsum8
 
 # Two distinct error enums that happen to have one variant each. Sharing this
 # means sharing the error type, which is a design change, not a move.
-rust/engine/src/audio.rs:fmt
-rust/engine/src/vision.rs:fmt
+engine/src/audio.rs:fmt
+engine/src/vision.rs:fmt

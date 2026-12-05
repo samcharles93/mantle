@@ -1,0 +1,900 @@
+//! Loader, encoder and decoder (`LoadHFTokenizerBytes`, `Encode`, `Decode`).
+
+use std::collections::{BTreeSet, HashMap};
+
+use regex::Regex;
+use serde::Deserialize;
+
+use crate::bpe::{BpeModel, BpeRanks};
+use crate::bytes::{ByteMaps, go_lossy_string};
+use crate::config::{RawConfig, TokenizerConfig};
+use crate::error::Error;
+use crate::normalizer::{self, Normalizer, NormalizerSpec};
+use crate::pretok::{self, PreTokenizer, PreTokenizerSpec};
+use crate::regex_compat::{self, GPT2_PATTERN};
+use crate::special::{self, SpecialTrie};
+
+/// A loaded Hugging Face BPE tokenizer.
+pub struct Tokenizer {
+    encoder: HashMap<String, u32>,
+    /// `id -> token`; gaps and unknown ids are the empty string, as in Go's
+    /// `decoder []string` table.
+    decoder: Vec<String>,
+    bpe: BpeModel,
+    byte_maps: ByteMaps,
+    pattern: Option<Regex>,
+    pre_tokenizer: Option<PreTokenizer>,
+    normalizer: Option<Normalizer>,
+    decoder_replacements: Vec<(Vec<u8>, Vec<u8>)>,
+    byte_fallback: bool,
+    decoder_byte_fallback: bool,
+    add_bos: bool,
+    add_eos: bool,
+    bos_id: Option<u32>,
+    eos_id: Option<u32>,
+    unk_id: Option<u32>,
+    ignore_merges: bool,
+    special_trie: SpecialTrie,
+}
+
+impl Tokenizer {
+    /// Port of `LoadHFTokenizerBytes`.
+    ///
+    /// `tokenizer_config` may be empty. A malformed config is ignored, matching
+    /// the reference's `_ = json.Unmarshal`.
+    pub fn from_slices(tokenizer_json: &[u8], tokenizer_config: &[u8]) -> Result<Self, Error> {
+        let tj: TokenizerJson = serde_json::from_slice(tokenizer_json)?;
+        if !tj.model.kind.eq_ignore_ascii_case("bpe") {
+            return Err(Error::UnsupportedModel(tj.model.kind.clone()));
+        }
+
+        let (encoder, decoder) = build_encoder(&tj)?;
+        let mut bpe_ranks = BpeRanks::new();
+        let mut rank = 0u32;
+        for (first, second) in &tj.model.merges {
+            if bpe_ranks.insert(first, second, rank) {
+                rank += 1;
+            }
+        }
+
+        let pattern = build_pattern(tj.pre_tokenizer.as_ref())?;
+        let pre_tokenizer = match tj.pre_tokenizer.as_ref() {
+            Some(spec) => pretok::build(spec)?,
+            None => None,
+        };
+        let normalizer = match tj.normalizer.as_ref() {
+            Some(spec) => normalizer::build(spec)?,
+            None => None,
+        };
+        let (decoder_replacements, decoder_byte_fallback) = match tj.decoder.as_ref() {
+            Some(spec) => parse_decoder(spec),
+            None => (Vec::new(), false),
+        };
+
+        let cfg = RawConfig::parse(tokenizer_config);
+        let mut add_bos = cfg.add_bos_token.unwrap_or(false);
+        let add_eos = cfg.add_eos_token.unwrap_or(false);
+        // Load order differs from `ParseHFTokenizerConfigBytes`: in the loader
+        // an explicit `*_token_id` overrides a resolvable token string.
+        let mut bos_id = resolve_loader(&encoder, cfg.bos_token.as_deref(), cfg.bos_token_id);
+        let eos_id = resolve_loader(&encoder, cfg.eos_token.as_deref(), cfg.eos_token_id);
+        // A TemplateProcessing post-processor pins BOS deterministically.
+        if let Some(id) = bos_id_from_template_processing(tj.post_processor.as_ref()) {
+            bos_id = Some(id);
+            add_bos = true;
+        }
+        // The loader resolves `unk` from `model.unk_token` only; the config's
+        // `unk_token` feeds the special-token list via `build_specials`.
+        let unk_id = tj
+            .model
+            .unk_token
+            .as_deref()
+            .filter(|token| !token.is_empty())
+            .and_then(|token| encoder.get(token).copied());
+
+        let specials = build_specials(&decoder, &tj.added_tokens, &cfg);
+        let special_trie = SpecialTrie::new(&specials);
+
+        Ok(Self {
+            encoder,
+            decoder,
+            bpe: BpeModel::new(bpe_ranks),
+            byte_maps: ByteMaps::new(),
+            pattern,
+            pre_tokenizer,
+            normalizer,
+            decoder_replacements,
+            byte_fallback: tj.model.byte_fallback,
+            decoder_byte_fallback,
+            add_bos,
+            add_eos,
+            bos_id,
+            eos_id,
+            unk_id,
+            ignore_merges: tj.model.ignore_merges,
+            special_trie,
+        })
+    }
+
+    /// `Encode` for a `&str`.
+    pub fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
+        self.encode_bytes(text.as_bytes())
+    }
+
+    /// `Encode` over arbitrary bytes (Go strings are byte slices).
+    pub fn encode_bytes(&self, text: &[u8]) -> Result<Vec<u32>, Error> {
+        let mut ids = Vec::new();
+        if self.add_bos
+            && let Some(bos) = self.bos_id
+        {
+            ids.push(bos);
+        }
+
+        for part in special::split_specials(text, &self.special_trie) {
+            if part.is_special {
+                let token = std::str::from_utf8(part.text).unwrap_or("\u{FFFD}");
+                let Some(&id) = self.encoder.get(token) else {
+                    return Err(Error::UnknownSpecialToken(token.to_string()));
+                };
+                ids.push(id);
+                continue;
+            }
+
+            let normalized = match &self.normalizer {
+                Some(normalizer) => normalizer.apply(part.text),
+                None => part.text.to_vec(),
+            };
+
+            let pieces = match &self.pre_tokenizer {
+                Some(pretok) => pretok.split(&normalized),
+                None => match &self.pattern {
+                    Some(pattern) => {
+                        let mut pieces = Vec::new();
+                        for (start, end) in regex_compat::find_spans(pattern, &normalized) {
+                            if let Some(piece) = normalized.get(start..end) {
+                                pieces.push(piece.to_vec());
+                            }
+                        }
+                        pieces
+                    }
+                    None => vec![normalized.clone()],
+                },
+            };
+
+            for piece in pieces {
+                if piece.is_empty() {
+                    continue;
+                }
+                let bpe_input = if self.byte_fallback {
+                    // `splitRunes` ranges over the raw string: invalid bytes
+                    // become U+FFFD before vocabulary lookup.
+                    go_lossy_string(&piece)
+                } else {
+                    self.byte_maps.byte_encode(&piece)
+                };
+                let known = self.ignore_merges && self.encoder.contains_key(&bpe_input);
+                let word = self.bpe.encode(&bpe_input, known);
+                for bpe_token in word.iter() {
+                    match self.encoder.get(bpe_token.as_str()) {
+                        Some(&id) => ids.push(id),
+                        None if self.byte_fallback => {
+                            for &byte in bpe_token.as_bytes() {
+                                let fallback = format!("<0x{byte:02X}>");
+                                match self.encoder.get(&fallback) {
+                                    Some(&id) => ids.push(id),
+                                    None => match self.unk_id {
+                                        Some(unk) => ids.push(unk),
+                                        None => {
+                                            return Err(Error::UnknownByteFallbackToken(fallback));
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                        None => match self.unk_id {
+                            Some(unk) => ids.push(unk),
+                            None => return Err(Error::UnknownToken(bpe_token.clone())),
+                        },
+                    }
+                }
+            }
+        }
+
+        if self.add_eos
+            && let Some(eos) = self.eos_id
+        {
+            ids.push(eos);
+        }
+        Ok(ids)
+    }
+
+    /// `Decode`, but requiring valid UTF-8. Use [`Self::decode_bytes`] for the
+    /// exact Go behaviour on arbitrary bytes.
+    pub fn decode(&self, ids: &[u32]) -> Result<String, Error> {
+        let bytes = self.decode_bytes(ids)?;
+        String::from_utf8(bytes).map_err(Error::InvalidUtf8)
+    }
+
+    /// `Decode` over arbitrary ids, returning the raw byte string Go would
+    /// return.
+    pub fn decode_bytes(&self, ids: &[u32]) -> Result<Vec<u8>, Error> {
+        let mut out: Vec<u8> = Vec::new();
+        for &id in ids {
+            let index = usize::try_from(id).map_err(|_| Error::TokenIdOutOfRange(id))?;
+            let token = self
+                .decoder
+                .get(index)
+                .ok_or(Error::TokenIdOutOfRange(id))?;
+            let token_bytes = token.as_bytes();
+
+            // A `<0xNN>` token is a byte, not text: HF's ByteFallback decoder
+            // emits the raw byte, so it is checked before the special-shaped
+            // literal path. (The Go reference emitted it literally, which
+            // turned a lone CR into the text "<0x0D>".)
+            if self.decoder_byte_fallback {
+                if let Some(byte) = decode_byte_fallback(token) {
+                    out.push(byte);
+                    continue;
+                }
+                if special::is_special_shape(token_bytes) {
+                    out.extend_from_slice(token_bytes);
+                    continue;
+                }
+                out.extend_from_slice(token_bytes);
+                continue;
+            }
+            if special::is_special_shape(token_bytes) {
+                out.extend_from_slice(token_bytes);
+                continue;
+            }
+            for ch in token.chars() {
+                match self.byte_maps.decode_char(ch) {
+                    Some(byte) => out.push(byte),
+                    None => {
+                        let mut buffer = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+                    }
+                }
+            }
+        }
+        for (from, to) in &self.decoder_replacements {
+            if !from.is_empty() {
+                out = crate::bytes::replace_all_bytes(&out, from, to);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The token string for an id, or `""` when out of range (`TokenString`).
+    pub fn token_string(&self, id: u32) -> &str {
+        self.decoder
+            .get(id as usize)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn add_bos(&self) -> bool {
+        self.add_bos
+    }
+
+    pub fn add_eos(&self) -> bool {
+        self.add_eos
+    }
+
+    pub fn bos_id(&self) -> Option<u32> {
+        self.bos_id
+    }
+
+    pub fn eos_id(&self) -> Option<u32> {
+        self.eos_id
+    }
+
+    pub fn unk_id(&self) -> Option<u32> {
+        self.unk_id
+    }
+
+    /// Number of entries in the id-to-token table, including gaps.
+    pub fn decoder_len(&self) -> usize {
+        self.decoder.len()
+    }
+}
+
+impl TokenizerConfig {
+    /// Port of `ParseHFTokenizerConfigBytes`.
+    pub fn from_slices(tokenizer_json: &[u8], tokenizer_config: &[u8]) -> Result<Self, Error> {
+        let tj: TokenizerJson = serde_json::from_slice(tokenizer_json)?;
+        if !tj.model.kind.eq_ignore_ascii_case("bpe") {
+            return Err(Error::UnsupportedModel(tj.model.kind.clone()));
+        }
+        let (encoder, decoder) = build_encoder(&tj)?;
+        let cfg = RawConfig::parse(tokenizer_config);
+
+        // In config parsing the token string is resolved before the explicit
+        // id, the opposite of the loader's precedence.
+        let bos_token_id = resolve_config(&encoder, cfg.bos_token.as_deref(), cfg.bos_token_id);
+        let eos_token_id = resolve_config(&encoder, cfg.eos_token.as_deref(), cfg.eos_token_id);
+        let pad_token_id = resolve_config(&encoder, cfg.pad_token.as_deref(), cfg.pad_token_id);
+        let unk_token_id = resolve_config(&encoder, cfg.unk_token.as_deref(), cfg.unk_token_id);
+
+        let mut out = Self {
+            add_bos: cfg.add_bos_token.unwrap_or(false),
+            add_eos: cfg.add_eos_token.unwrap_or(false),
+            bos_token_id,
+            eos_token_id,
+            pad_token_id,
+            unk_token_id,
+            tokens: decoder,
+            chat_template: cfg.chat_template.unwrap_or_default(),
+        };
+        if let Some(id) = bos_id_from_template_processing(tj.post_processor.as_ref()) {
+            out.bos_token_id = Some(id);
+            out.add_bos = true;
+        }
+        Ok(out)
+    }
+
+    /// The token string for an id, or `""` when out of range.
+    pub fn token_string(&self, id: u32) -> &str {
+        self.tokens
+            .get(id as usize)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+}
+
+fn resolve_loader(
+    encoder: &HashMap<String, u32>,
+    token: Option<&str>,
+    id: Option<i64>,
+) -> Option<u32> {
+    let mut resolved = match token {
+        Some(token) if !token.is_empty() => encoder.get(token).copied(),
+        _ => None,
+    };
+    if let Some(id) = id
+        && id >= 0
+    {
+        resolved = u32::try_from(id).ok();
+    }
+    resolved
+}
+
+fn resolve_config(
+    encoder: &HashMap<String, u32>,
+    token: Option<&str>,
+    id: Option<i64>,
+) -> Option<u32> {
+    if let Some(token) = token
+        && !token.is_empty()
+        && let Some(&found) = encoder.get(token)
+    {
+        return Some(found);
+    }
+    match id {
+        Some(id) if id >= 0 => u32::try_from(id).ok(),
+        _ => None,
+    }
+}
+
+fn build_encoder(tj: &TokenizerJson) -> Result<(HashMap<String, u32>, Vec<String>), Error> {
+    let mut encoder: HashMap<String, u32> =
+        HashMap::with_capacity(tj.model.vocab.len().saturating_add(tj.added_tokens.len()));
+    for (token, &id) in &tj.model.vocab {
+        encoder.insert(token.clone(), checked_id(id)?);
+    }
+    for added in &tj.added_tokens {
+        encoder.insert(added.content.clone(), checked_id(added.id)?);
+    }
+
+    let max_id = encoder.values().copied().max();
+    let len = match max_id {
+        Some(max_id) => usize::try_from(u64::from(max_id) + 1)
+            .map_err(|_| Error::TokenIdOverflow(i64::from(max_id)))?,
+        None => 0,
+    };
+    let mut decoder: Vec<String> = Vec::new();
+    decoder
+        .try_reserve_exact(len)
+        .map_err(|_| Error::AllocationFailed)?;
+    decoder.resize(len, String::new());
+
+    // Deterministic fill. Go iterates a map here; with duplicate ids its winner
+    // is unspecified. No shipped tokenizer has duplicate ids. Sorting by id and
+    // token makes the choice reproducible (largest token wins a duplicate id).
+    let mut entries: Vec<(u32, &String)> = encoder.iter().map(|(token, &id)| (id, token)).collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    for (id, token) in entries {
+        if let Some(slot) = decoder.get_mut(id as usize) {
+            *slot = token.clone();
+        }
+    }
+    Ok((encoder, decoder))
+}
+
+fn checked_id(id: i64) -> Result<u32, Error> {
+    if id < 0 {
+        return Err(Error::NegativeTokenId(id));
+    }
+    u32::try_from(id).map_err(|_| Error::TokenIdOverflow(id))
+}
+
+fn build_pattern(spec: Option<&PreTokenizerSpec>) -> Result<Option<Regex>, Error> {
+    let mut pattern = GPT2_PATTERN;
+    if let Some(pre) = spec {
+        match pre.kind.as_str() {
+            "Sequence" => {
+                for sub in &pre.pretokenizers {
+                    if sub.kind == "Split" && !sub.pattern.regex.is_empty() {
+                        pattern = sub.pattern.regex.as_str();
+                        break;
+                    }
+                }
+            }
+            "Split" if !pre.pattern.regex.is_empty() => {
+                pattern = pre.pattern.regex.as_str();
+            }
+            "Split" => {}
+            _ => {}
+        }
+    }
+    regex_compat::compile(pattern)
+}
+
+/// `(from, to)` byte replacements applied after decoding.
+type DecoderReplacements = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn parse_decoder(spec: &DecoderSpec) -> (DecoderReplacements, bool) {
+    let mut replacements = DecoderReplacements::new();
+    let mut byte_fallback = false;
+    walk_decoder(spec, &mut replacements, &mut byte_fallback);
+    (replacements, byte_fallback)
+}
+
+fn walk_decoder(
+    spec: &DecoderSpec,
+    replacements: &mut DecoderReplacements,
+    byte_fallback: &mut bool,
+) {
+    match spec.kind.as_str() {
+        "Sequence" => {
+            for sub in &spec.decoders {
+                walk_decoder(sub, replacements, byte_fallback);
+            }
+        }
+        "Replace" => {
+            if !spec.pattern.string.is_empty() {
+                replacements.push((
+                    spec.pattern.string.as_bytes().to_vec(),
+                    spec.content.as_bytes().to_vec(),
+                ));
+            }
+        }
+        "ByteFallback" => *byte_fallback = true,
+        _ => {}
+    }
+}
+
+fn decode_byte_fallback(token: &str) -> Option<u8> {
+    let bytes = token.as_bytes();
+    if bytes.len() != 6 || !bytes.starts_with(b"<0x") || bytes[5] != b'>' {
+        return None;
+    }
+    let hex = std::str::from_utf8(&bytes[3..5]).ok()?;
+    u8::from_str_radix(hex, 16).ok()
+}
+
+fn bos_id_from_template_processing(processor: Option<&PostProcessorSpec>) -> Option<u32> {
+    let processor = processor?;
+    let mut best: Option<u32> = None;
+    for entry in &processor.processors {
+        if entry.kind != "TemplateProcessing" {
+            continue;
+        }
+        // BTreeMap iteration is deterministic. The result is a minimum, so the
+        // order cannot change it anyway.
+        for spec in entry.special_tokens.values() {
+            let Some(&first) = spec.ids.first() else {
+                continue;
+            };
+            if first < 0 {
+                continue;
+            }
+            let Ok(id) = u32::try_from(first) else {
+                continue;
+            };
+            best = Some(match best {
+                Some(current) => current.min(id),
+                None => id,
+            });
+        }
+    }
+    best
+}
+
+fn build_specials(decoder: &[String], added: &[AddedToken], cfg: &RawConfig) -> Vec<Vec<u8>> {
+    let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut add = |token: &str| {
+        if !token.is_empty() {
+            seen.insert(token.as_bytes().to_vec());
+        }
+    };
+
+    for token in decoder {
+        if special::is_special_shape(token.as_bytes()) {
+            add(token);
+        }
+    }
+    for token in added {
+        if token.special {
+            add(&token.content);
+        }
+    }
+    add(cfg.bos_token.as_deref().unwrap_or(""));
+    add(cfg.eos_token.as_deref().unwrap_or(""));
+    add(cfg.pad_token.as_deref().unwrap_or(""));
+    add(cfg.unk_token.as_deref().unwrap_or(""));
+    for token in cfg.additional_special_tokens.iter().flatten() {
+        add(token);
+    }
+
+    let mut specials: Vec<Vec<u8>> = seen.into_iter().collect();
+    // Longest match first, exactly like the reference's insertion sort. Ties
+    // are broken by bytes for determinism; equal-length distinct specials can
+    // never both match at one position, so tie order cannot change output.
+    specials.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    specials
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TokenizerJson {
+    #[serde(default)]
+    model: ModelJson,
+    #[serde(default)]
+    normalizer: Option<NormalizerSpec>,
+    #[serde(default)]
+    pre_tokenizer: Option<PreTokenizerSpec>,
+    #[serde(default)]
+    decoder: Option<DecoderSpec>,
+    #[serde(default)]
+    post_processor: Option<PostProcessorSpec>,
+    #[serde(default)]
+    added_tokens: Vec<AddedToken>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ModelJson {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    vocab: HashMap<String, i64>,
+    #[serde(default, deserialize_with = "deserialize_merges")]
+    merges: Vec<(String, String)>,
+    #[serde(default)]
+    ignore_merges: bool,
+    #[serde(default)]
+    unk_token: Option<String>,
+    #[serde(default)]
+    byte_fallback: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AddedToken {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    special: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DecoderSpec {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    pattern: normalizer::PatternSpec,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    decoders: Vec<DecoderSpec>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PostProcessorSpec {
+    #[serde(default)]
+    processors: Vec<ProcessorSpec>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProcessorSpec {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    special_tokens: std::collections::BTreeMap<String, SpecialTokensSpec>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SpecialTokensSpec {
+    #[serde(default)]
+    ids: Vec<i64>,
+}
+
+/// Deserialises `model.merges`, accepting both shapes in the wild:
+/// `"a b"` strings (Qwen3.5) and `["a", "b"]` arrays (everything else).
+///
+/// Mirrors the reference's normalisation: stringify, `TrimSpace`, skip empty
+/// and `#`-prefixed lines, then `strings.Split(line, " ")` must yield exactly
+/// two parts.
+fn deserialize_merges<'de, D>(deserializer: D) -> Result<Vec<(String, String)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct MergesVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for MergesVisitor {
+        type Value = Vec<(String, String)>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a list of merge strings or [string, string] pairs")
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut merges = Vec::new();
+            while let Some(raw) = seq.next_element::<serde_json::Value>()? {
+                if let Some(pair) = parse_merge_value(&raw) {
+                    merges.push(pair);
+                }
+            }
+            Ok(merges)
+        }
+    }
+
+    deserializer.deserialize_seq(MergesVisitor)
+}
+
+fn parse_merge_value(raw: &serde_json::Value) -> Option<(String, String)> {
+    let line = match raw {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(items) if items.len() == 2 => {
+            let first = items[0].as_str()?;
+            let second = items[1].as_str()?;
+            format!("{first} {second}")
+        }
+        _ => return None,
+    };
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let parts: Vec<&str> = line.split(' ').collect();
+    if parts.len() != 2 {
+        return None;
+    }
+    Some((parts[0].to_string(), parts[1].to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tokenizer(json: &str) -> Tokenizer {
+        Tokenizer::from_slices(json.as_bytes(), b"").expect("load tokenizer")
+    }
+
+    // Port of TestParseHFTokenizerConfigBytes.
+    #[test]
+    fn parse_config_bos_override() {
+        let tok_json = br#"{
+            "model":{
+                "type":"BPE",
+                "vocab":{"<s>":1,"</s>":2,"<unk>":3},
+                "merges":[],
+                "unk_token":"<unk>"
+            },
+            "post_processor":{
+                "processors":[
+                    {"type":"TemplateProcessing","special_tokens":{"bos":{"ids":[7]}}}
+                ]
+            }
+        }"#;
+        let tok_config = br#"{
+            "add_bos_token":false,
+            "add_eos_token":true,
+            "bos_token":"<s>",
+            "eos_token":"</s>",
+            "unk_token":"<unk>",
+            "chat_template":"{{ messages }}"
+        }"#;
+
+        let cfg = TokenizerConfig::from_slices(tok_json, tok_config).expect("parse config");
+        assert!(cfg.add_bos, "TemplateProcessing must force AddBOS");
+        assert!(cfg.add_eos);
+        assert_eq!(cfg.bos_token_id, Some(7));
+        assert_eq!(cfg.eos_token_id, Some(2));
+        assert_eq!(cfg.unk_token_id, Some(3));
+        assert_eq!(cfg.chat_template, "{{ messages }}");
+    }
+
+    // Port of TestParseHFTokenizerConfigBytesRejectsUnsupportedModel.
+    #[test]
+    fn parse_config_rejects_unsupported_model() {
+        let tok_json = br#"{"model":{"type":"WordPiece","vocab":{},"merges":[]}}"#;
+        let err = TokenizerConfig::from_slices(tok_json, b"").expect_err("must reject");
+        assert!(matches!(err, Error::UnsupportedModel(ref kind) if kind == "WordPiece"));
+    }
+
+    // Port of TestParseHFTokenizerConfigBytesPopulatesTokenTable. MiniCPM5's
+    // ChatML template opens with "{{- bos_token }}"; the id table is what makes
+    // that resolve.
+    #[test]
+    fn parse_config_populates_token_table() {
+        let tok_json = br#"{
+            "model":{"type":"BPE","vocab":{"a":2,"b":3},"merges":[]},
+            "added_tokens":[
+                {"id":0,"content":"<s>","special":true},
+                {"id":1,"content":"</s>","special":true}
+            ]
+        }"#;
+        let tok_config = br#"{"bos_token":"<s>","eos_token":"</s>"}"#;
+
+        let cfg = TokenizerConfig::from_slices(tok_json, tok_config).expect("parse config");
+        assert_eq!(cfg.bos_token_id, Some(0));
+        assert_eq!(cfg.token_string(cfg.bos_token_id.expect("bos")), "<s>");
+        assert_eq!(cfg.token_string(cfg.eos_token_id.expect("eos")), "</s>");
+    }
+
+    #[test]
+    fn loader_id_overrides_token_but_config_token_overrides_id() {
+        let tok_json = br#"{"model":{"type":"BPE","vocab":{"<s>":1,"</s>":2},"merges":[]}}"#;
+        let tok_config = br#"{
+            "add_bos_token":true,
+            "bos_token":"<s>",
+            "bos_token_id":9,
+            "eos_token":"</s>"
+        }"#;
+        let tok = Tokenizer::from_slices(tok_json, tok_config).expect("load");
+        assert_eq!(tok.bos_id(), Some(9));
+        assert_eq!(tok.eos_id(), Some(2));
+
+        let cfg = TokenizerConfig::from_slices(tok_json, tok_config).expect("config");
+        assert_eq!(cfg.bos_token_id, Some(1));
+        assert_eq!(cfg.eos_token_id, Some(2));
+    }
+
+    #[test]
+    fn template_processing_picks_the_lowest_id() {
+        let tok_json = br#"{
+            "model":{"type":"BPE","vocab":{"<s>":4},"merges":[]},
+            "post_processor":{"processors":[
+                {"type":"TemplateProcessing","special_tokens":{
+                    "eos":{"ids":[9]},
+                    "bos":{"ids":[4]}
+                }},
+                {"type":"TemplateProcessing","special_tokens":{
+                    "other":{"ids":[2]}
+                }}
+            ]}
+        }"#;
+        let tok = tokenizer(std::str::from_utf8(tok_json).expect("utf8"));
+        assert_eq!(tok.bos_id(), Some(2));
+        assert!(tok.add_bos());
+    }
+
+    #[test]
+    fn special_tokens_split_before_bpe_without_pipe_prefix() {
+        // The Gemma `<end_of_turn>` regression: no `<|` prefix involved.
+        let json = r#"{
+            "model":{"type":"BPE","vocab":{"a":0,"b":1,"<end_of_turn>":2},"merges":[]},
+            "added_tokens":[{"id":2,"content":"<end_of_turn>","special":true}]
+        }"#;
+        let tok = tokenizer(json);
+        assert_eq!(tok.encode("<end_of_turn>").expect("encode"), vec![2]);
+        assert_eq!(
+            tok.encode("a<end_of_turn>b").expect("encode"),
+            vec![0, 2, 1]
+        );
+    }
+
+    #[test]
+    fn byte_fallback_decodes_to_its_byte() {
+        // HF's ByteFallback decoder turns `<0x41>` back into the byte A. The Go
+        // reference emitted the literal text, which broke CRLF round trips.
+        let json = r#"{
+            "model":{"type":"BPE","vocab":{"a":0,"<0x41>":1},"merges":[],"byte_fallback":true},
+            "decoder":{"type":"Sequence","decoders":[{"type":"ByteFallback"}]}
+        }"#;
+        let tok = tokenizer(json);
+        assert_eq!(tok.encode("A").expect("encode"), vec![1]);
+        assert_eq!(tok.decode(&[1]).expect("decode"), "A");
+        assert_eq!(tok.decode_bytes(&[1]).expect("decode"), b"A");
+    }
+
+    #[test]
+    fn unknown_token_without_unk_is_an_error() {
+        let tok = tokenizer(r#"{"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#);
+        let err = tok.encode("z").expect_err("must fail");
+        assert!(matches!(err, Error::UnknownToken(ref token) if token == "z"));
+    }
+
+    #[test]
+    fn ignore_merges_keeps_known_tokens_whole() {
+        let json = r#"{
+            "model":{"type":"BPE","vocab":{"ab":0},"merges":[],"ignore_merges":true}
+        }"#;
+        let tok = tokenizer(json);
+        assert_eq!(tok.encode("ab").expect("encode"), vec![0]);
+    }
+
+    #[test]
+    fn merges_accept_string_and_pair_forms() {
+        let pairs = r#"{"model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2},
+            "merges":[["a","b"]]}}"#;
+        let strings = r#"{"model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2},
+            "merges":["a b"]}}"#;
+        assert_eq!(
+            tokenizer(pairs).encode("ab").expect("encode"),
+            tokenizer(strings).encode("ab").expect("encode")
+        );
+        assert_eq!(tokenizer(strings).encode("ab").expect("encode"), vec![2]);
+    }
+
+    #[test]
+    fn decoder_replacements_apply_after_decode() {
+        let json = r#"{
+            "model":{"type":"BPE","vocab":{"▁a":0},"merges":[]},
+            "decoder":{"type":"Sequence","decoders":[
+                {"type":"Replace","pattern":{"String":"▁"},"content":" "},
+                {"type":"Fuse"}
+            ]}
+        }"#;
+        let tok = tokenizer(json);
+        assert_eq!(tok.decode(&[0]).expect("decode"), " a");
+    }
+
+    #[test]
+    fn decode_rejects_out_of_range_ids_and_invalid_utf8() {
+        let tok = tokenizer(r#"{"model":{"type":"BPE","vocab":{"ÿ":0},"merges":[]}}"#);
+        assert!(matches!(
+            tok.decode_bytes(&[9]),
+            Err(Error::TokenIdOutOfRange(9))
+        ));
+        assert_eq!(tok.decode_bytes(&[0]).expect("bytes"), vec![0xFF]);
+        assert!(matches!(tok.decode(&[0]), Err(Error::InvalidUtf8(_))));
+        assert_eq!(tok.token_string(9), "");
+    }
+
+    #[test]
+    fn negative_and_overflowing_ids_are_rejected() {
+        let negative = r#"{"model":{"type":"BPE","vocab":{"a":-1},"merges":[]}}"#;
+        assert!(matches!(
+            Tokenizer::from_slices(negative.as_bytes(), b""),
+            Err(Error::NegativeTokenId(-1))
+        ));
+
+        let overflow = r#"{"model":{"type":"BPE","vocab":{"a":4294967296},"merges":[]}}"#;
+        assert!(matches!(
+            Tokenizer::from_slices(overflow.as_bytes(), b""),
+            Err(Error::TokenIdOverflow(4294967296))
+        ));
+    }
+
+    #[test]
+    fn normalizer_runs_before_pretokenization_and_not_on_specials() {
+        let json = r#"{
+            "model":{"type":"BPE","vocab":{"a":0,"_":1,"b":2,"<x>":3},"merges":[]},
+            "normalizer":{"type":"Replace","pattern":{"String":"-"},"content":"_"},
+            "pre_tokenizer":{"type":"Split","pattern":{"String":"_"},"behavior":"Isolated"},
+            "added_tokens":[{"id":3,"content":"<x>","special":true}]
+        }"#;
+        let tok = tokenizer(json);
+        assert_eq!(tok.encode("a-b").expect("encode"), vec![0, 1, 2]);
+        assert_eq!(tok.encode("<x>").expect("encode"), vec![3]);
+    }
+}

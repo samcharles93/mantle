@@ -1117,8 +1117,8 @@ def render_report(
     )
     dirty_tag = " (dirty)" if meta.get("git_dirty") else ""
     lines.append(
-        f"Mantle (Rust): `{meta.get('git_branch', 'main')}@{meta.get('git_sha', 'unknown')}`{dirty_tag}, "
-        f"CPU binary `rust/target/release/mantle`, CUDA binary `rust/target/release/mantle-cuda`."
+        f"Mantle: `{meta.get('git_branch', 'main')}@{meta.get('git_sha', 'unknown')}`{dirty_tag}, "
+        f"CPU binary `target/release/mantle`, CUDA binary `target/release/mantle-cuda`."
     )
     lines.append(
         f"Model: `{suite['model']['name']}` ({params:,} parameters). "
