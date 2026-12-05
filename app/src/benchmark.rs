@@ -216,7 +216,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             model: &model,
             tokenizer_paths: &tokenizer_paths,
             backend: &args.backend,
-            max_context: args.max_context,
+            max_context: Some(args.max_context),
             cpu_only: None,
         },
         &load_opts,

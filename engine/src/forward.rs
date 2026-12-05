@@ -439,6 +439,12 @@ impl Model {
         self.instance.max_context
     }
 
+    /// Lowers the context limit; never raises it. The caches grow in pages as
+    /// positions arrive, so a lower limit bounds them without reallocating.
+    pub(crate) fn limit_context(&mut self, context: usize) {
+        self.instance.max_context = self.instance.max_context.min(context.max(1));
+    }
+
     pub fn vocab_size(&self) -> usize {
         self.dims.vocab
     }

@@ -109,6 +109,22 @@ impl AttnCache {
         self.cap
     }
 
+    /// Bytes the cache holds once `positions` positions are stored, keys and
+    /// values together, with q8 scales. Capped at [`Self::cache_len`], so a
+    /// sliding window's cache stops growing at the window. `None` on overflow.
+    pub fn bytes_at(&self, positions: usize) -> Option<usize> {
+        let stride = self.kv_stride;
+        let row = match self.storage {
+            KvStorage::F32 { .. } => stride.checked_mul(4)?,
+            KvStorage::F16 { .. } => stride.checked_mul(2)?,
+            KvStorage::Q8 { .. } => stride.checked_add(q8_row_scales(stride).checked_mul(4)?)?,
+        };
+        positions
+            .min(self.cache_len)
+            .checked_mul(row)?
+            .checked_mul(2)
+    }
+
     /// Materialise positions up to and including `pos`, in pages, capped at
     /// `cache_len`. A no-op when already materialised.
     pub fn ensure_pos(&mut self, pos: usize) {

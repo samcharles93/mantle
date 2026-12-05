@@ -958,6 +958,50 @@ impl Instance {
             self.rope_attn_scale,
         )
     }
+
+    /// Bytes of KV cache the layers hold once `context` positions are stored.
+    ///
+    /// Recurrent layers hold none and a shared-KV consumer reads its source's
+    /// cache. A block-attention architecture keeps its caches in its execution
+    /// plan, not on the layers, so it counts zero here and its driver sizes
+    /// them. `None` on overflow.
+    pub fn kv_cache_bytes(&self, context: usize) -> Option<usize> {
+        self.layers
+            .iter()
+            .filter(|layer| !layer.is_recurrent && layer.shared_kv_source.is_none())
+            .try_fold(0usize, |total, layer| {
+                total.checked_add(layer.attn_cache.bytes_at(context)?)
+            })
+    }
+}
+
+/// The largest context in `1..=max` whose KV cache, as `bytes` reports it,
+/// fits in `budget`. `None` when not even one position fits.
+///
+/// `bytes` must never fall as the context grows, which holds for every cache
+/// that only ever stores more positions.
+pub fn largest_context_within(
+    max: usize,
+    budget: usize,
+    bytes: impl Fn(usize) -> Option<usize>,
+) -> Option<usize> {
+    let fits = |context: usize| bytes(context).is_some_and(|used| used <= budget);
+    if max == 0 || !fits(1) {
+        return None;
+    }
+    if fits(max) {
+        return Some(max);
+    }
+    let (mut lo, mut hi) = (1, max);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(lo)
 }
 
 #[cfg(test)]

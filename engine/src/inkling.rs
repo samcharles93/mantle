@@ -424,6 +424,25 @@ impl InklingModel {
         &self.instance
     }
 
+    /// Bytes of KV cache the execution plan holds once `context` positions are
+    /// stored: one cache per layer per visit, so a looped layer counts once
+    /// per pass.
+    pub fn kv_cache_bytes(&self, context: usize) -> Option<usize> {
+        self.plan
+            .states
+            .iter()
+            .flatten()
+            .try_fold(0usize, |total, state| {
+                total.checked_add(state.cache.bytes_at(context)?)
+            })
+    }
+
+    /// Lowers the context limit; never raises it. See
+    /// [`crate::forward::Model::limit_context`].
+    pub(crate) fn limit_context(&mut self, context: usize) {
+        self.instance.max_context = self.instance.max_context.min(context.max(1));
+    }
+
     /// Runs one token through the whole stack, optionally recording each
     /// layer's input and output for a layer-by-layer comparison.
     pub(crate) fn forward_captured(

@@ -107,7 +107,7 @@ fn load_direct(model_file: &str, max_context: usize) -> Option<DeviceModel> {
     };
     match DeviceModel::load(cuda, &path, &options) {
         Ok(model) => Some(model),
-        Err(DeviceError::InsufficientVram { needed, free }) => {
+        Err(DeviceError::InsufficientVram { needed, free, .. }) => {
             eprintln!(
                 "{model_file}: DEFERRED, needs {} MiB and {} MiB are free",
                 needed / 1048576,

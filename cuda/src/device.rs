@@ -18,8 +18,11 @@
 //! Every weight is uploaded once at load and never moves again. The loader
 //! plans the resident bytes, asks the runtime for free device memory, and
 //! either accepts a full-device residency or returns
-//! [`DeviceError::InsufficientVram`]. There is no silent per-layer streaming;
-//! that is the next milestone.
+//! [`DeviceError::InsufficientVram`] with the weight, KV and scratch split.
+//! With [`DeviceOptions::fit_context`] set, a KV cache that does not fit is
+//! first shrunk to the largest context that does, down to the given floor,
+//! leaving [`FIT_HEADROOM`] free; [`ResidencyReport`] records both contexts.
+//! There is no silent per-layer streaming.
 //!
 //! The token embedding is deliberately not resident: one row is produced on the
 //! host per token (exactly Go's `Embeddings.RowTo`) and queued to the device.
@@ -59,7 +62,9 @@ use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::{self, LoadError, LoadOptions};
 use mantle_engine::model::Mat;
 use mantle_engine::profile::Phase;
-use mantle_engine::runtime::{ConvKernel, DeltaNetLayer, Instance, Layer, LoadedVec, Weight};
+use mantle_engine::runtime::{
+    ConvKernel, DeltaNetLayer, Instance, Layer, LoadedVec, Weight, largest_context_within,
+};
 use mantle_kernels::gemm::quant::{QuantMat, dequantize_row};
 use mantle_kernels::quant::{K6_BLOCK_BYTES, K6Weights, decode_k6_row};
 use mcf::DType as ModelDType;
@@ -91,7 +96,16 @@ pub enum DeviceError {
     /// A tensor does not have the shape the device path validated at load.
     Shape { tensor: String, message: String },
     /// The planned resident set does not fit in the available device memory.
-    InsufficientVram { needed: usize, free: usize },
+    /// `weights`, `kv` and `scratch` add up to `needed`; `kv` is for `context`
+    /// positions.
+    InsufficientVram {
+        needed: usize,
+        free: usize,
+        weights: usize,
+        kv: usize,
+        scratch: usize,
+        context: usize,
+    },
     /// The position is past the cache allocated at load.
     ContextExceeded { pos: usize, max: usize },
     /// The token id is outside the embedding table.
@@ -109,14 +123,26 @@ impl std::fmt::Display for DeviceError {
             Self::Load(error) => write!(formatter, "{error}"),
             Self::Unsupported(message) => write!(formatter, "unsupported on device: {message}"),
             Self::Shape { tensor, message } => write!(formatter, "{tensor}: {message}"),
-            Self::InsufficientVram { needed, free } => write!(
-                formatter,
-                "model needs {} of device memory, {} free",
-                u64::try_from(*needed)
-                    .unwrap_or(u64::MAX)
-                    .human_count_bytes(),
-                u64::try_from(*free).unwrap_or(u64::MAX).human_count_bytes()
-            ),
+            Self::InsufficientVram {
+                needed,
+                free,
+                weights,
+                kv,
+                scratch,
+                context,
+            } => {
+                let bytes = |n: &usize| u64::try_from(*n).unwrap_or(u64::MAX).human_count_bytes();
+                write!(
+                    formatter,
+                    "model needs {} of device memory (weights {}, KV cache {} for {context} tokens, \
+                     scratch {}), {} free",
+                    bytes(needed),
+                    bytes(weights),
+                    bytes(kv),
+                    bytes(scratch),
+                    bytes(free)
+                )
+            }
             Self::ContextExceeded { pos, max } => {
                 write!(formatter, "context length exceeded: {pos} >= {max}")
             }
@@ -187,6 +213,17 @@ pub enum DeviceKvType {
     Q8,
 }
 
+/// Device memory a fitted context leaves free beyond the plan.
+///
+/// The plan does not count the cuBLAS workspace, CUDA graphs or allocator
+/// granularity. Measured on an RTX 3050 Laptop GPU (2026-12-05, 4096-token
+/// context, after load, a 2048-token prefill and 64 decode steps), that was
+/// 12 to 98 MiB over five models (Qwen3-0.6B, Qwen3-1.7B.k4, gemma-3-270m,
+/// LFM3-1.7B.q8, Qwen3.5-0.8B). Prefill batch buffers come and go per call and
+/// shrink their chunk when short, so the rest leaves them room for a few
+/// hundred rows rather than forcing token-by-token prefill.
+pub const FIT_HEADROOM: usize = 256 << 20;
+
 /// Load-time options for the device model.
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceOptions {
@@ -206,6 +243,9 @@ pub struct DeviceOptions {
     /// Disable sliding-window attention clamping across all layers, allocating
     /// full-context KV caches while keeping each layer's weight geometry.
     pub disable_swa: bool,
+    /// When the requested context does not fit, shrink it to the largest that
+    /// does, but no lower than this many positions. `None` refuses instead.
+    pub fit_context: Option<usize>,
 }
 
 impl Default for DeviceOptions {
@@ -217,6 +257,7 @@ impl Default for DeviceOptions {
             kv_type: DeviceKvType::F16,
             graph_replay: true,
             disable_swa: false,
+            fit_context: None,
         }
     }
 }
@@ -912,6 +953,10 @@ struct Scratch {
 pub struct ResidencyReport {
     pub weight_tensors: usize,
     pub weight_bytes: usize,
+    /// Positions the KV cache was allocated for.
+    pub context: usize,
+    /// The context asked for, when fitting lowered it to [`Self::context`].
+    pub requested_context: Option<usize>,
     pub kv_bytes: usize,
     pub scratch_bytes: usize,
     pub total_needed: usize,
@@ -1049,7 +1094,7 @@ impl DeviceModel {
 
     fn from_instance(
         cuda: Cuda,
-        instance: Instance,
+        mut instance: Instance,
         options: &DeviceOptions,
     ) -> Result<Self, DeviceError> {
         if options.max_context == 0 {
@@ -1058,7 +1103,6 @@ impl DeviceModel {
         let graphs_enabled =
             graphs_env_enabled(std::env::var("MANTLE_CUDA_GRAPHS").ok().as_deref());
         validate_supported(&instance, options.kv_type)?;
-        let dims = dims_of(&instance)?;
 
         let (free_before, total_vram) = cuda.mem_info()?;
         let planned_matrices = planned_weight_bytes(&instance)?;
@@ -1066,19 +1110,43 @@ impl DeviceModel {
         let planned_weights = planned_matrices
             .checked_add(aux_bytes)
             .ok_or_else(|| shape("residency", "resident size overflows usize"))?;
-        let kv_bytes = planned_kv_bytes(&instance, options.kv_type)?;
-        let scratch_bytes = scratch_bytes(&dims);
-        let total_needed = planned_weights
-            .checked_add(kv_bytes)
-            .and_then(|value| value.checked_add(scratch_bytes))
+        // Scratch does not depend on the context, so only the KV cache moves
+        // when the context is fitted.
+        let scratch_bytes = scratch_bytes(&dims_of(&instance)?);
+        let fixed = planned_weights
+            .checked_add(scratch_bytes)
             .ok_or_else(|| shape("residency", "allocation size overflows usize"))?;
         let budget = options.vram_budget.unwrap_or(free_before);
+        let requested = instance.max_context;
+        let mut kv_bytes = planned_kv_bytes(&instance, options.kv_type, requested)?;
+        let mut requested_context = None;
+        if fixed.saturating_add(kv_bytes) > budget
+            && let Some(floor) = options.fit_context
+        {
+            let room = budget.saturating_sub(fixed).saturating_sub(FIT_HEADROOM);
+            let fitted = largest_context_within(requested, room, |context| {
+                planned_kv_bytes(&instance, options.kv_type, context).ok()
+            });
+            if let Some(context) = fitted.filter(|&context| context >= floor.min(requested)) {
+                instance.max_context = context;
+                kv_bytes = planned_kv_bytes(&instance, options.kv_type, context)?;
+                requested_context = Some(requested);
+            }
+        }
+        let total_needed = fixed
+            .checked_add(kv_bytes)
+            .ok_or_else(|| shape("residency", "allocation size overflows usize"))?;
         if total_needed > budget {
             return Err(DeviceError::InsufficientVram {
                 needed: total_needed,
                 free: budget,
+                weights: planned_weights,
+                kv: kv_bytes,
+                scratch: scratch_bytes,
+                context: requested,
             });
         }
+        let dims = dims_of(&instance)?;
 
         let blas = Blas::new(&cuda)?;
         let mut cache: WeightCache = HashMap::new();
@@ -1188,6 +1256,8 @@ impl DeviceModel {
             residency: ResidencyReport {
                 weight_tensors,
                 weight_bytes,
+                context: dims.max_context,
+                requested_context,
                 kv_bytes,
                 scratch_bytes,
                 total_needed,
@@ -3831,7 +3901,13 @@ fn planned_aux_bytes(instance: &Instance) -> Result<(usize, usize), DeviceError>
     Ok((bytes, count))
 }
 
-fn planned_kv_bytes(instance: &Instance, kv_type: DeviceKvType) -> Result<usize, DeviceError> {
+/// Device KV bytes with every cache holding `context` positions (each capped at
+/// its own length, so a sliding window stops at the window).
+fn planned_kv_bytes(
+    instance: &Instance,
+    kv_type: DeviceKvType,
+    context: usize,
+) -> Result<usize, DeviceError> {
     let mut total = 0usize;
     for layer in &instance.layers {
         // A sharing consumer reads its source's cache and allocates nothing.
@@ -3842,7 +3918,7 @@ fn planned_kv_bytes(instance: &Instance, kv_type: DeviceKvType) -> Result<usize,
         if stride == 0 {
             continue;
         }
-        let cache_len = layer.attn_cache.cache_len().min(instance.max_context);
+        let cache_len = layer.attn_cache.cache_len().min(context);
         let bytes = match kv_type {
             DeviceKvType::F16 => cache_len
                 .checked_mul(stride)
@@ -5067,8 +5143,10 @@ mod tests {
             .cache_len()
             .min(instance.max_context);
         let kv_stride = instance.layers[0].kv_stride();
-        let f16_bytes = planned_kv_bytes(&instance, DeviceKvType::F16).expect("planned f16 bytes");
-        let q8_bytes = planned_kv_bytes(&instance, DeviceKvType::Q8).expect("planned q8 bytes");
+        let f16_bytes = planned_kv_bytes(&instance, DeviceKvType::F16, instance.max_context)
+            .expect("planned f16 bytes");
+        let q8_bytes = planned_kv_bytes(&instance, DeviceKvType::Q8, instance.max_context)
+            .expect("planned q8 bytes");
         let expected_f16 = cache_len * kv_stride * 2 * 2;
         let expected_q8 = cache_len * kv_stride * 2 + cache_len * (kv_stride / 32) * 4 * 2;
         assert_eq!(f16_bytes, expected_f16);
@@ -5080,7 +5158,7 @@ mod tests {
 
         let unaligned = supported_instance_with_heads(4, 2, 4);
         assert_unsupported(
-            planned_kv_bytes(&unaligned, DeviceKvType::Q8).map(|_| ()),
+            planned_kv_bytes(&unaligned, DeviceKvType::Q8, unaligned.max_context).map(|_| ()),
             "planned_kv_bytes Q8 rejects unaligned kv_stride",
         );
     }

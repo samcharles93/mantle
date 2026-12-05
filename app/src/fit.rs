@@ -1,0 +1,173 @@
+//! Choosing a run's context length from the memory it has.
+//!
+//! With no `-c`, a run asks for the model's maximum context and gets the
+//! largest that fits: CUDA fits the KV cache into free device memory at load,
+//! and the CPU fits it into the host memory left after the weights. `-c 0`
+//! asks for the model maximum as it is and `-c N` for exactly `N`.
+
+use mantle_engine::runner::Runner;
+use mantle_engine::runtime::{Instance, largest_context_within};
+
+/// The smallest context fitting settles for: the fixed default it replaced.
+///
+/// Below it a CUDA load refuses, so `--backend auto` runs on the CPU with a
+/// longer context instead of on the GPU with a short one.
+pub(crate) const MIN_FITTED_CONTEXT: usize = 4096;
+
+/// Host memory a fitted CPU context leaves for the rest of the machine.
+const HOST_RESERVE: u64 = 1 << 30;
+
+/// The context the model picker checks fit at: the one asked for, or with
+/// none, the least fitting would accept.
+pub(crate) fn picker_context(requested: Option<usize>) -> usize {
+    requested.unwrap_or(MIN_FITTED_CONTEXT)
+}
+
+/// KV bytes the host can give a model whose file is `model_bytes`: memory
+/// available now, less the weights (mapped from the file, so they take page
+/// cache as they are read) and [`HOST_RESERVE`].
+pub(crate) fn host_kv_budget(available: u64, model_bytes: u64) -> usize {
+    let budget = available
+        .saturating_sub(model_bytes)
+        .saturating_sub(HOST_RESERVE);
+    usize::try_from(budget).unwrap_or(usize::MAX)
+}
+
+/// The context to lower `max` to so its KV cache fits `budget`, or `None` to
+/// keep `max`. With no room at all it keeps [`MIN_FITTED_CONTEXT`] rather than
+/// refuse: the CPU has nothing to fall back to, and the caches only grow as a
+/// conversation does.
+fn fitted(max: usize, budget: usize, bytes: impl Fn(usize) -> Option<usize>) -> Option<usize> {
+    let context = largest_context_within(max, budget, bytes).unwrap_or(MIN_FITTED_CONTEXT.min(max));
+    (context < max).then_some(context)
+}
+
+/// Lowers a CPU runner's context to fit `budget`. Returns the context it
+/// replaced, when it lowered it.
+pub(crate) fn fit_runner(runner: &mut Runner, budget: usize) -> Option<usize> {
+    let max = runner.instance().max_context;
+    let context = fitted(max, budget, |context| runner.kv_cache_bytes(context))?;
+    runner.limit_context(context);
+    Some(max)
+}
+
+/// Lowers an instance's context to fit `budget`, before a driver is built on
+/// it. Returns the context it replaced, when it lowered it.
+pub(crate) fn fit_instance(instance: &mut Instance, budget: usize) -> Option<usize> {
+    let max = instance.max_context;
+    let context = fitted(max, budget, |context| instance.kv_cache_bytes(context))?;
+    instance.max_context = context;
+    Some(max)
+}
+
+/// The notice for a context that fitting lowered from `requested` to
+/// `context` on `memory` (`VRAM` or `RAM`).
+pub(crate) fn lowered_notice(context: usize, requested: usize, memory: &str) -> String {
+    format!(
+        "context {} of {} tokens fits in free {memory}; -c sets it",
+        crate::human::count(context),
+        crate::human::count(requested)
+    )
+}
+
+/// The notice for `-c N` past the model's own limit, or `None` when the
+/// request was met.
+pub(crate) fn clamped_notice(requested: Option<usize>, context: usize) -> Option<String> {
+    let requested = requested.filter(|&n| n > context)?;
+    Some(format!(
+        "context {} is past this model's limit; using {}",
+        crate::human::count(requested),
+        crate::human::count(context)
+    ))
+}
+
+/// A CPU run's placement, for `--show-plan`.
+pub(crate) fn cpu_plan(
+    model_bytes: u64,
+    kv_bytes: usize,
+    context: usize,
+    available: Option<u64>,
+) -> String {
+    let available = available.map_or_else(|| "unknown".to_string(), crate::human::bytes);
+    format!(
+        "plan: cpu · weights {} mapped from the file · KV cache up to {} for {} tokens, \
+         allocated as used · host {available} available",
+        crate::human::bytes(model_bytes),
+        crate::human::bytes(kv_bytes as u64),
+        crate::human::count(context),
+    )
+}
+
+/// A CUDA run's placement, for `--show-plan`.
+#[cfg(feature = "cuda")]
+pub(crate) fn cuda_plan(report: &mantle_cuda::ResidencyReport) -> String {
+    let bytes = |n: usize| crate::human::bytes(n as u64);
+    let fitted = report
+        .requested_context
+        .map_or_else(String::new, |requested| {
+            format!(", fitted from {}", crate::human::count(requested))
+        });
+    format!(
+        "plan: cuda · weights {} ({} tensors) · KV cache {} for {} tokens{fitted} · scratch {} \
+         · device {} free of {}",
+        bytes(report.weight_bytes),
+        report.weight_tensors,
+        bytes(report.kv_bytes),
+        crate::human::count(report.context),
+        bytes(report.scratch_bytes),
+        bytes(report.free_before),
+        bytes(report.total_vram),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 100 bytes per position up to a 1000-position maximum.
+    fn linear(context: usize) -> Option<usize> {
+        context.checked_mul(100)
+    }
+
+    #[test]
+    fn host_budget_leaves_the_weights_and_the_reserve() {
+        let gib = 1u64 << 30;
+        assert_eq!(host_kv_budget(10 * gib, 4 * gib), (5 * gib) as usize);
+        assert_eq!(host_kv_budget(4 * gib, 4 * gib), 0, "never negative");
+    }
+
+    #[test]
+    fn fitting_lowers_only_when_the_maximum_does_not_fit() {
+        assert_eq!(fitted(1000, 100_000, linear), None, "the maximum fits");
+        assert_eq!(fitted(1000, 50_050, linear), Some(500));
+        // No room at all keeps the floor, or the maximum when that is lower.
+        assert_eq!(fitted(100_000, 0, linear), Some(MIN_FITTED_CONTEXT));
+        assert_eq!(fitted(1000, 0, linear), None);
+    }
+
+    #[test]
+    fn the_picker_checks_the_request_or_the_floor() {
+        assert_eq!(picker_context(None), MIN_FITTED_CONTEXT);
+        assert_eq!(picker_context(Some(0)), 0);
+        assert_eq!(picker_context(Some(512)), 512);
+    }
+
+    #[test]
+    fn notices_name_both_contexts() {
+        assert_eq!(
+            lowered_notice(23_552, 40_960, "VRAM"),
+            "context 23.6k of 41.0k tokens fits in free VRAM; -c sets it"
+        );
+        assert_eq!(
+            clamped_notice(Some(200_000), 131_072).as_deref(),
+            Some("context 200.0k is past this model's limit; using 131.1k")
+        );
+        assert_eq!(clamped_notice(Some(4096), 4096), None);
+        assert_eq!(
+            clamped_notice(Some(0), 131_072),
+            None,
+            "0 asks for the maximum"
+        );
+        assert_eq!(clamped_notice(None, 131_072), None);
+    }
+}

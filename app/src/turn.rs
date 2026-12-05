@@ -22,10 +22,10 @@ use mantle_engine::session::{Session, TurnResult};
 use mantle_tokenizer::Tokenizer;
 use mantle_tokenizer::from_mcf::TokenizerPaths;
 
-use crate::style::{Output, RunSummary};
+use crate::style::{self, Output, RunSummary};
 use crate::{
     BackendRequest, Engine, Prepared, RenderedPrompt, RunArgs, TokenizerDecoder, config, cpu_only,
-    kv_dtype, prepare_model_verified, sampler_config, verify,
+    fit, kv_dtype, prepare_model_verified, sampler_config, verify,
 };
 
 /// What a model driver needs beyond [`GenModel`] to run a turn.
@@ -289,28 +289,69 @@ pub(crate) fn load(
     let turns: Box<dyn Turns> = match engine {
         #[cfg(feature = "cuda")]
         Engine::Cuda(device) => {
+            let report = device.residency();
+            if let Some(requested) = report.requested_context {
+                style::notice(&fit::lowered_notice(report.context, requested, "VRAM"));
+            }
+            if let Some(notice) = fit::clamped_notice(cli.max_context, report.context) {
+                style::notice(&notice);
+            }
+            if cli.show_plan {
+                style::notice(&fit::cuda_plan(report));
+            }
             let session = Session::new(*device, sampler, codec, stop);
             return Ok(live(boxed(session, &tokenizer), "cuda"));
         }
-        Engine::Cpu(instance) => match &cli.draft_model {
-            Some(draft) => {
-                let model = load_dspark_for_target(
-                    *instance,
-                    draft,
-                    &load_opts,
-                    cli.draft_tokens,
-                    cli.draft_confidence,
-                )?;
-                boxed(Session::new(model, sampler, codec, stop), &tokenizer)
+        Engine::Cpu(mut instance) => {
+            let model_bytes = std::fs::metadata(path).map_or(0, |meta| meta.len());
+            let available = crate::catalog::available_memory();
+            // Unknown memory gives no budget, which keeps the fitting floor.
+            let budget = cli
+                .max_context
+                .is_none()
+                .then(|| fit::host_kv_budget(available.unwrap_or(0), model_bytes));
+            let cpu_notices = |context: usize, lowered: Option<usize>, kv_bytes: usize| {
+                if let Some(requested) = lowered {
+                    style::notice(&fit::lowered_notice(context, requested, "RAM"));
+                }
+                if let Some(notice) = fit::clamped_notice(cli.max_context, context) {
+                    style::notice(&notice);
+                }
+                if cli.show_plan {
+                    style::notice(&fit::cpu_plan(model_bytes, kv_bytes, context, available));
+                }
+            };
+            match &cli.draft_model {
+                Some(draft) => {
+                    // shortcut: the draft model's own KV cache is not in the
+                    // budget; it is small beside the target's, and counting
+                    // it needs the draft loaded first.
+                    let lowered = budget.and_then(|b| fit::fit_instance(&mut instance, b));
+                    let context = instance.max_context;
+                    let kv_bytes = instance.kv_cache_bytes(context).unwrap_or(0);
+                    cpu_notices(context, lowered, kv_bytes);
+                    let model = load_dspark_for_target(
+                        *instance,
+                        draft,
+                        &load_opts,
+                        cli.draft_tokens,
+                        cli.draft_confidence,
+                    )?;
+                    boxed(Session::new(model, sampler, codec, stop), &tokenizer)
+                }
+                None => {
+                    let passes = cli
+                        .loops
+                        .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
+                    let mut model = Runner::load_with_passes(*instance, passes)?;
+                    let lowered = budget.and_then(|b| fit::fit_runner(&mut model, b));
+                    let context = model.instance().max_context;
+                    let kv_bytes = model.kv_cache_bytes(context).unwrap_or(0);
+                    cpu_notices(context, lowered, kv_bytes);
+                    boxed(Session::new(model, sampler, codec, stop), &tokenizer)
+                }
             }
-            None => {
-                let passes = cli
-                    .loops
-                    .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
-                let model = Runner::load_with_passes(*instance, passes)?;
-                boxed(Session::new(model, sampler, codec, stop), &tokenizer)
-            }
-        },
+        }
     };
     Ok(live(turns, "cpu"))
 }

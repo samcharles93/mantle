@@ -223,7 +223,7 @@ fn load(
             model: path,
             tokenizer_paths: &paths,
             backend,
-            max_context,
+            max_context: Some(max_context),
             cpu_only: None,
         },
         &load_opts,
