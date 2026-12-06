@@ -266,6 +266,7 @@ pub(crate) fn load(
             tokenizer_paths: &tokenizer_paths,
             backend: &cli.backend,
             max_context: cli.max_context,
+            loops: cli.loops,
             cpu_only: cpu_only(cli),
         },
         &load_opts,

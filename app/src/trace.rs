@@ -141,6 +141,7 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
             tokenizer_paths: &tokenizer_paths,
             backend: &backend,
             max_context: Some(args.max_context),
+            loops: None,
             cpu_only: None,
         },
         &load_opts,

@@ -206,6 +206,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
             tokenizer_paths: &paths,
             backend: "cpu",
             max_context: Some(args.tokens + 8),
+            loops: None,
             cpu_only: None,
         },
         &load_opts,

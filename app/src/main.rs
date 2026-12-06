@@ -509,6 +509,9 @@ pub(crate) struct BackendRequest<'a> {
     /// Context length; `Some(0)` is the model maximum and `None` the model
     /// maximum lowered to what fits on the device.
     pub(crate) max_context: Option<usize>,
+    /// Optional loop pass override for looped decoders (`None` uses the model maximum).
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) loops: Option<usize>,
     /// Reason the model must run on the CPU, if any.
     pub(crate) cpu_only: Option<&'static str>,
 }
@@ -1043,6 +1046,7 @@ fn load_cuda(
         // Routed experts are most of an MoE model and a token reads only a
         // few, so they stay in host memory and the trunk takes the device.
         host_routed_experts: true,
+        loop_passes: req.loops,
         ..DeviceOptions::default()
     };
     let label = req.model.display().to_string();
@@ -1675,6 +1679,7 @@ mod tests {
             tokenizer_paths: paths,
             backend: &args.backend,
             max_context: args.max_context,
+            loops: args.loops,
             cpu_only: cpu_only(args),
         }
     }
@@ -1901,7 +1906,7 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     #[test]
-    fn explicit_cuda_falls_back_to_cpu_for_unsupported_architecture() {
+    fn explicit_cuda_loads_looped_block_residual_checkpoint_and_forwards_loops() {
         if let Err(error) = mantle_cuda::Cuda::new() {
             if error.is_unavailable() {
                 return;
@@ -1921,15 +1926,15 @@ mod tests {
             tokenizer_paths: &paths,
             backend: "cuda",
             max_context: Some(64),
+            loops: Some(1),
             cpu_only: None,
         };
         let container = File::map(&model).expect("map");
         let engine = load_engine(&req, &container, &LoadOptions::default())
-            .expect("unsupported architecture must fall back to CPU under --backend cuda");
+            .expect("looped block-residual checkpoint must load on CUDA");
         assert!(
-            matches!(engine, Engine::Cpu(_)),
-            "expected CPU fallback for inkling2_loop, got CUDA engine ({})",
-            engine.arch()
+            matches!(engine, Engine::Cuda(_)),
+            "expected CUDA engine for looped checkpoint"
         );
         assert_eq!(engine.arch(), "inkling2_loop");
     }
