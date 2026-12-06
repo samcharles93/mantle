@@ -749,6 +749,31 @@ pub fn matvec_tq(
         w.scales.len() >= rows * w.groups_per_row * 2,
         "tq scale payload too short"
     );
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f = cpu::features();
+        assert!(
+            x.q16.len() >= blocks_per_row * BLOCK && x.scales.len() >= blocks_per_row,
+            "quantized activation too short"
+        );
+        assert_eq!(
+            cols,
+            blocks_per_row * BLOCK,
+            "tq needs whole 32-element blocks"
+        );
+        if f.fma && f.avx2 && matches!(w.blocks_per_group, 2 | 4 | 8) {
+            // SAFETY: the features were detected; the asserts above cover the
+            // data, scale and activation extents the kernel reads.
+            unsafe {
+                if f.avxvnni {
+                    vnni::matvec_tq_rows(dst, w, blocks_per_row, x);
+                } else {
+                    avx2::matvec_tq_rows(dst, w, blocks_per_row, x);
+                }
+            }
+            return;
+        }
+    }
     matvec_fold_rows(
         dst,
         blocks_per_row,
@@ -1177,15 +1202,19 @@ mod avx2 {
         }
     }
 
-    /// `pshufb` masks that copy, for a half starting at digit position `r`,
-    /// each of the four source bytes to the elements it holds.
-    static TQ_SHUFFLE: [[u8; 16]; 5] = {
-        let mut t = [[0; 16]; 5];
+    /// `pshufb` masks that place, for a half starting at digit position `r`,
+    /// the source byte of each element in its own 16-bit lane (the high byte
+    /// is zeroed by the `0x80` index). The low 128-bit lane takes elements
+    /// 0..8 and the high lane 8..16, so the result is already in element
+    /// order and needs no widening step.
+    static TQ_SHUFFLE: [[u8; 32]; 5] = {
+        let mut t = [[0x80; 32]; 5];
         let mut r = 0;
         while r < 5 {
             let mut i = 0;
             while i < 16 {
-                t[r][i] = ((r + i) / 5) as u8;
+                let lane = i / 8;
+                t[r][lane * 16 + (i % 8) * 2] = ((r + i) / 5) as u8;
                 i += 1;
             }
             r += 1;
@@ -1216,19 +1245,21 @@ mod avx2 {
     /// signed 16-bit values. Sixteen elements span exactly four source bytes,
     /// and the last half's four end on the super-block's last byte. `K` is a
     /// constant so the byte offset, the digit phase `16 * K % 5 = K % 5` and
-    /// the table rows all fold away.
+    /// the table rows all fold away. The four bytes are broadcast from memory
+    /// (a load-port operation) and one 256-bit shuffle both spreads and widens
+    /// them.
     #[inline(always)]
     unsafe fn unpack_tq_half<const K: usize>(sup: *const u8) -> __m256i {
         // SAFETY: the caller guarantees the 52 bytes at `sup` are readable and
         // `K < 16`, so the four bytes read stay inside them.
         unsafe {
-            let four = (sup.add(16 * K / 5) as *const i32).read_unaligned();
-            let spread = _mm_shuffle_epi8(
-                _mm_cvtsi32_si128(four),
-                _mm_loadu_si128(TQ_SHUFFLE[K % 5].as_ptr() as *const __m128i),
+            let four = _mm_cvtsi32_si128((sup.add(16 * K / 5) as *const i32).read_unaligned());
+            let spread = _mm256_shuffle_epi8(
+                _mm256_broadcastd_epi32(four),
+                _mm256_loadu_si256(TQ_SHUFFLE[K % 5].as_ptr() as *const __m256i),
             );
             let fraction = _mm256_mullo_epi16(
-                _mm256_cvtepu8_epi16(spread),
+                spread,
                 _mm256_loadu_si256(TQ_RECIP[K % 5].as_ptr() as *const __m256i),
             );
             _mm256_sub_epi16(
@@ -1287,6 +1318,144 @@ mod avx2 {
                 let packed = _mm256_permute4x64_epi64(_mm256_packs_epi16(q0, q1), 0xD8);
                 _mm256_storeu_si256(dst.add(b * super::BLOCK) as *mut __m256i, packed);
             });
+        }
+    }
+
+    /// One row of a `tq` matvec, returned as eight f32 partial sums: each
+    /// block's integer dot is converted and scaled by its activation scale
+    /// straight into a vector accumulator, and each group's sum by the group's
+    /// weight scale, so the row needs one horizontal reduction in total
+    /// instead of one per block. `BPG` is the blocks per scale group, which
+    /// divides eight, so a group never straddles a super-block. `dot(q0, q1,
+    /// x)` is the integer dot of one block's weights against its activations.
+    #[inline(always)]
+    pub(super) unsafe fn tq_row<const BPG: usize, D>(
+        data: *const u8,
+        scales: *const u8,
+        x: *const i16,
+        xs: *const f32,
+        blocks: usize,
+        dot: D,
+    ) -> __m256
+    where
+        D: Fn(__m256i, __m256i, *const i16) -> __m256i,
+    {
+        const { assert!(8 % BPG == 0) };
+        // SAFETY: the caller guarantees `data` holds the super-blocks of
+        // `blocks` blocks, `x` and `xs` their activations and scales, and
+        // `scales` one bf16 per group of `BPG` blocks.
+        unsafe {
+            let group_scale = |g: usize| {
+                let bits = (scales.add(2 * g) as *const u16).read_unaligned();
+                _mm256_set1_ps(f32::from_bits(u32::from(u16::from_le(bits)) << 16))
+            };
+            let mut row = _mm256_setzero_ps();
+            let mut group = _mm256_setzero_ps();
+            for s in 0..blocks.div_ceil(8) {
+                let sup = data.add(s * mcf::TQ_SUPER_BYTES);
+                let first = s * 8;
+                macro_rules! block {
+                    ($j:literal) => {
+                        if first + $j < blocks {
+                            let b = first + $j;
+                            let dots = _mm256_cvtepi32_ps(dot(
+                                unpack_tq_half::<{ 2 * $j }>(sup),
+                                unpack_tq_half::<{ 2 * $j + 1 }>(sup),
+                                x.add(b * super::BLOCK),
+                            ));
+                            let xscale = _mm256_broadcast_ss(&*xs.add(b));
+                            group = if $j % BPG == 0 {
+                                _mm256_mul_ps(dots, xscale)
+                            } else {
+                                _mm256_fmadd_ps(dots, xscale, group)
+                            };
+                            if $j % BPG == BPG - 1 {
+                                row = _mm256_fmadd_ps(group, group_scale(b / BPG), row);
+                            }
+                        }
+                    };
+                }
+                block!(0);
+                block!(1);
+                block!(2);
+                block!(3);
+                block!(4);
+                block!(5);
+                block!(6);
+                block!(7);
+            }
+            if !blocks.is_multiple_of(BPG) {
+                row = _mm256_fmadd_ps(group, group_scale(blocks / BPG), row);
+            }
+            row
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn hsum_ps(v: __m256) -> f32 {
+        let mut t = [0.0f32; 8];
+        // SAFETY: t is eight f32 wide.
+        unsafe { _mm256_storeu_ps(t.as_mut_ptr(), v) };
+        ((t[0] + t[4]) + (t[1] + t[5])) + ((t[2] + t[6]) + (t[3] + t[7]))
+    }
+
+    /// `dst = W x` for a `tq` weight: the rows of [`tq_row`] with the
+    /// block-group size fixed at compile time.
+    #[inline(always)]
+    pub(super) unsafe fn matvec_tq_with<D>(
+        dst: &mut [f32],
+        w: &super::TqWeights<'_>,
+        blocks: usize,
+        x: &super::QuantVec<'_>,
+        dot: D,
+    ) where
+        D: Fn(__m256i, __m256i, *const i16) -> __m256i + Copy,
+    {
+        macro_rules! rows {
+            ($bpg:literal) => {
+                for (r, out) in dst.iter_mut().enumerate() {
+                    // SAFETY: the caller checked every region covers `dst.len()`
+                    // rows of `blocks` blocks.
+                    *out = unsafe {
+                        hsum_ps(tq_row::<$bpg, _>(
+                            w.data
+                                .as_ptr()
+                                .add(r * w.supers_per_row * mcf::TQ_SUPER_BYTES),
+                            w.scales.as_ptr().add(r * w.groups_per_row * 2),
+                            x.q16.as_ptr(),
+                            x.scales.as_ptr(),
+                            blocks,
+                            dot,
+                        ))
+                    };
+                }
+            };
+        }
+        match w.blocks_per_group {
+            2 => rows!(2),
+            4 => rows!(4),
+            _ => rows!(8),
+        }
+    }
+
+    /// # Safety
+    /// AVX2 and FMA must be present, `w.blocks_per_group` must be 2, 4 or 8,
+    /// and `w` and `x` must cover `dst.len()` rows of `blocks` blocks.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn matvec_tq_rows(
+        dst: &mut [f32],
+        w: &super::TqWeights<'_>,
+        blocks: usize,
+        x: &super::QuantVec<'_>,
+    ) {
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            matvec_tq_with(dst, w, blocks, x, |q0, q1, x| {
+                _mm256_add_epi32(
+                    _mm256_madd_epi16(q0, load_i16x16(x)),
+                    _mm256_madd_epi16(q1, load_i16x16(x.add(16))),
+                )
+            })
         }
     }
 
@@ -1561,6 +1730,27 @@ mod vnni {
         unsafe {
             dot_unpacked(data, super::NQ4_BLOCK_BYTES, x, out, |p| {
                 super::avx2::unpack_nq4_i16x32(p)
+            })
+        }
+    }
+
+    /// # Safety
+    /// As [`avx2::matvec_tq_rows`], plus AVX-VNNI.
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    pub unsafe fn matvec_tq_rows(
+        dst: &mut [f32],
+        w: &super::TqWeights<'_>,
+        blocks: usize,
+        x: &super::QuantVec<'_>,
+    ) {
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            super::avx2::matvec_tq_with(dst, w, blocks, x, |q0, q1, x| {
+                dpwssd(
+                    dpwssd(_mm256_setzero_si256(), q0, load_i16x16(x)),
+                    q1,
+                    load_i16x16(x.add(16)),
+                )
             })
         }
     }
@@ -2099,13 +2289,40 @@ mod tests {
                     cols,
                 );
                 matvec_tq(&mut got, &w, bpr, &x, cols);
+                // The vector kernel sums in a different order from the cached
+                // fold, so the contract is a bound on the error against the
+                // exact value: the sum of f32 terms drifts by at most a few
+                // epsilons of the sum of their magnitudes.
+                let mut worst = 0.0f64;
                 for r in 0..rows {
-                    assert_eq!(
-                        got[r].to_bits(),
-                        cached[r].to_bits(),
-                        "{rows}x{cols} group {group} row {r}"
+                    let (mut exact, mut mass) = (0.0f64, 0.0f64);
+                    for b in 0..bpr {
+                        let dot: i64 = (0..BLOCK)
+                            .map(|i| {
+                                i64::from(built.q[r * cols + b * BLOCK + i])
+                                    * i64::from(x_q16[b * BLOCK + i])
+                            })
+                            .sum();
+                        let term = dot as f64
+                            * f64::from(built.scales[r * bpr + b])
+                            * f64::from(x_scales[b]);
+                        exact += term;
+                        mass += term.abs();
+                    }
+                    let eps = mass * f64::from(f32::EPSILON);
+                    let ratio = (f64::from(got[r]) - exact).abs() / eps;
+                    worst = worst.max(ratio);
+                    assert!(
+                        ratio < 4.0,
+                        "{rows}x{cols} group {group} row {r}: {} vs {exact}, {ratio} eps of the term mass",
+                        got[r]
                     );
+                    // The cached fold has the same bound, so the two agree to
+                    // twice it.
+                    let apart = (f64::from(got[r]) - f64::from(cached[r])).abs();
+                    assert!(apart <= 16.0 * eps, "row {r} against the cached fold");
                 }
+                eprintln!("{rows}x{cols} group {group}: worst error {worst:.2} eps of term mass");
             }
         }
     }
