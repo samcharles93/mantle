@@ -144,6 +144,7 @@ fn run_inner(
                         // KL scoring captures no activations, so the
                         // activation-aware encoders run unweighted here.
                         None,
+                        None,
                     )
                     .map(|(payload, _, _)| payload)
                 })

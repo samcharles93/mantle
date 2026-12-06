@@ -14,6 +14,7 @@
 use crate::dtype::DType;
 use crate::error::{McfError, Result};
 use crate::fp::{bf16_from_f32, bf16_to_f32};
+use crate::gptq::HessianFactor;
 use crate::le;
 use crate::parallel;
 use crate::quant_encode::check_encode_shape;
@@ -184,22 +185,27 @@ pub fn decode_tq_row(
 /// `t` with the nearest of -s, 0 and s. A missing importance weighs every
 /// element as one.
 fn assign(x: &[f32], importance: Option<&[f32]>, t: &mut [i8], s: f32) -> f64 {
-    let half = 0.5 * s;
     let mut error = 0f64;
     for (i, (slot, &value)) in t.iter_mut().zip(x).enumerate() {
         let w = importance
             .and_then(|m| m.get(i))
             .map_or(1.0, |&m| f64::from(m));
-        let code = if value.abs() > half {
-            if value > 0.0 { 1 } else { -1 }
-        } else {
-            0
-        };
+        let (code, coded) = round(value, s);
         *slot = code;
-        let diff = f64::from(value) - f64::from(s) * f64::from(code);
+        let diff = f64::from(value) - f64::from(coded);
         error += w * diff * diff;
     }
     error
+}
+
+/// The ternary code nearest `value` under scale `s`, and its coded value.
+fn round(value: f32, s: f32) -> (i8, f32) {
+    let code: i8 = if value.abs() > 0.5 * s {
+        if value > 0.0 { 1 } else { -1 }
+    } else {
+        0
+    };
+    (code, s * f32::from(code))
 }
 
 /// Fits one group. For any scale each value's best code is its nearest, so
@@ -287,12 +293,41 @@ pub fn encode_tq_tensor_weighted(
     group: u32,
     importance: Option<&[f32]>,
 ) -> Result<(DType, Vec<u8>)> {
+    encode(src, rows, cols, group, importance, None)
+}
+
+/// [`encode_tq_tensor_weighted`] with error feedback: each row is swept with
+/// `factor`, built from the same matrix's calibration inputs, so rounding
+/// error moves onto the columns the inputs let absorb it (see
+/// [`HessianFactor`]).
+pub fn encode_tq_tensor_calibrated(
+    src: &[f32],
+    rows: usize,
+    cols: usize,
+    group: u32,
+    importance: Option<&[f32]>,
+    factor: &HessianFactor,
+) -> Result<(DType, Vec<u8>)> {
+    encode(src, rows, cols, group, importance, Some(factor))
+}
+
+fn encode(
+    src: &[f32],
+    rows: usize,
+    cols: usize,
+    group: u32,
+    importance: Option<&[f32]>,
+    factor: Option<&HessianFactor>,
+) -> Result<(DType, Vec<u8>)> {
     let dtype = tq_dtype(group)?;
     check_encode_shape(src, rows, cols)?;
     if importance.is_some_and(|m| m.len() != cols) {
         return Err(McfError::InvalidInput(
             "mcf: tq importance length is not cols",
         ));
+    }
+    if factor.is_some_and(|f| f.cols() != cols) {
+        return Err(McfError::InvalidInput("mcf: tq factor width is not cols"));
     }
     let layout = tq_payload_layout_for(&[rows as u64, cols as u64], dtype)?;
     let mut payload = vec![0u8; to_usize(layout.total_bytes)?];
@@ -312,21 +347,48 @@ pub fn encode_tq_tensor_weighted(
         .try_for_each(|(chunk_index, (scale_slice, data_slice))| -> Result<()> {
             let mut t = vec![0i8; supers * TQ_SUPER_SIZE];
             let mut order = Vec::with_capacity(group);
+            let mut work = vec![0f32; cols];
+            let mut fit_codes = vec![0i8; group];
             for local_row in 0..scale_slice.len() / (groups * 2) {
                 let row = chunk_index * chunk + local_row;
                 let row_src = &src[row * cols..(row + 1) * cols];
                 t.fill(0);
-                for g in 0..groups {
-                    let c0 = g * group;
-                    let c1 = (c0 + group).min(cols);
-                    let h = fit_group(
-                        &row_src[c0..c1],
-                        importance.map(|m| &m[c0..c1]),
-                        &mut t[c0..c1],
-                        &mut order,
+                if let Some(factor) = factor {
+                    work.copy_from_slice(row_src);
+                    let mut status = Ok(());
+                    factor.sweep_row(
+                        &mut work,
+                        group,
+                        |g, x| {
+                            let c0 = g * group;
+                            let h = fit_group(
+                                x,
+                                importance.map(|m| &m[c0..c0 + x.len()]),
+                                &mut fit_codes[..x.len()],
+                                &mut order,
+                            );
+                            if le::set_u16(scale_slice, (local_row * groups + g) * 2, h).is_none() {
+                                status = Err(McfError::InvalidInput("mcf: tq payload too large"));
+                            }
+                            bf16_to_f32(h)
+                        },
+                        round,
+                        &mut t[..cols],
                     );
-                    le::set_u16(scale_slice, (local_row * groups + g) * 2, h)
-                        .ok_or(McfError::InvalidInput("mcf: tq payload too large"))?;
+                    status?;
+                } else {
+                    for g in 0..groups {
+                        let c0 = g * group;
+                        let c1 = (c0 + group).min(cols);
+                        let h = fit_group(
+                            &row_src[c0..c1],
+                            importance.map(|m| &m[c0..c1]),
+                            &mut t[c0..c1],
+                            &mut order,
+                        );
+                        le::set_u16(scale_slice, (local_row * groups + g) * 2, h)
+                            .ok_or(McfError::InvalidInput("mcf: tq payload too large"))?;
+                    }
                 }
                 for (s, codes) in t.as_chunks::<TQ_SUPER_SIZE>().0.iter().enumerate() {
                     let offset = (local_row * supers + s) * TQ_SUPER_BYTES;

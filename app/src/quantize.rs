@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use mcf::{
-    AUX_DATA_VERSION, DType, FLAG_TENSOR_DATA_ALIGNED64, File, Provenance, QUANT_BLOCK_SIZE,
-    QUANT_INFO_VERSION, QUANT_SUPER_SIZE, QuantDomain, QuantRecord, Section, SectionType,
-    TENSOR_INDEX_VERSION, TensorIndex, TensorIndexRecord, Writer, build_integrity_from_file,
-    encode_gq_tensor, encode_integrity_aux_section, encode_k_tensor, encode_nq_tensor_weighted,
-    encode_q_tensor, encode_quant_info_section, encode_tensor_index_section,
+    AUX_DATA_VERSION, DType, FLAG_TENSOR_DATA_ALIGNED64, File, HessianFactor, Provenance,
+    QUANT_BLOCK_SIZE, QUANT_INFO_VERSION, QUANT_SUPER_SIZE, QuantDomain, QuantRecord, Section,
+    SectionType, TENSOR_INDEX_VERSION, TensorIndex, TensorIndexRecord, Writer,
+    build_integrity_from_file, encode_gq_tensor, encode_integrity_aux_section, encode_k_tensor,
+    encode_nq_tensor_calibrated, encode_nq_tensor_weighted, encode_q_tensor,
+    encode_quant_info_section, encode_tensor_index_section, encode_tq_tensor_calibrated,
     encode_tq_tensor_weighted, encode_uq_tensor, expected_tensor_size,
     extract_chat_template_sha256, gq_dtype, gq_name, nq_dtype, nq_name, read_integrity_metadata,
     tq_dtype, tq_name, uq_dtype_for_bits, validate_tensor_range, validate_tensor_store,
@@ -187,6 +188,13 @@ pub struct QuantizeArgs {
     #[arg(long)]
     pub importance: Option<PathBuf>,
 
+    /// Activation rows from `mantle probe --calibration-out`. The nq4 and tq
+    /// encoders then carry each weight's rounding error onto the weights
+    /// still to be coded (GPTQ), which lowers the error in the layer's output
+    /// rather than in the weights. Rank-3 expert stacks are coded without it
+    #[arg(long)]
+    pub calibration: Option<PathBuf>,
+
     /// Omit the 0x0108 AuxData integrity manifest
     #[arg(long = "no-integrity")]
     pub no_integrity: bool,
@@ -253,6 +261,14 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
         None => None,
     };
 
+    let calibration = match args.calibration.as_deref() {
+        Some(path) => Some(std::cell::RefCell::new(
+            crate::importance::Calibration::open(path)
+                .map_err(|err| QuantizeError::invalid(format!("quantize: {err}")))?,
+        )),
+        None => None,
+    };
+
     let opts = QuantizeOptions {
         input,
         output: out_path,
@@ -264,6 +280,7 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
         max_clip,
         codebooks,
         importance,
+        calibration,
         progress: PROGRESS,
         include_integrity: !args.no_integrity,
     };
@@ -979,6 +996,7 @@ pub(crate) fn quantize_tensor(
     max_override: Option<f32>,
     codebooks: Option<&[Vec<f32>]>,
     importance: Option<&[f32]>,
+    factor: Option<&HessianFactor>,
 ) -> Result<(Vec<u8>, f32, f32), QuantizeError> {
     if rows == 0 || cols == 0 {
         return Err(QuantizeError::invalid("invalid tensor shape"));
@@ -1039,9 +1057,16 @@ pub(crate) fn quantize_tensor(
             Ok((payload, min_clip, max_clip))
         }
         'n' | 't' => {
-            let encoded = match method.family {
-                'n' => encode_nq_tensor_weighted(source, rows, cols, method.block_size, importance),
-                _ => encode_tq_tensor_weighted(source, rows, cols, method.block_size, importance),
+            let group = method.block_size;
+            let encoded = match (method.family, factor) {
+                ('n', None) => encode_nq_tensor_weighted(source, rows, cols, group, importance),
+                ('n', Some(f)) => {
+                    encode_nq_tensor_calibrated(source, rows, cols, group, importance, f)
+                }
+                (_, None) => encode_tq_tensor_weighted(source, rows, cols, group, importance),
+                (_, Some(f)) => {
+                    encode_tq_tensor_calibrated(source, rows, cols, group, importance, f)
+                }
             };
             let (dtype, payload) =
                 encoded.map_err(|source| QuantizeError::tensor_mcf(name, source))?;
@@ -1083,6 +1108,7 @@ struct QuantizeOptions {
     max_clip: Option<f32>,
     codebooks: Option<HashMap<String, Vec<Vec<f32>>>>,
     importance: Option<HashMap<String, Vec<f32>>>,
+    calibration: Option<std::cell::RefCell<crate::importance::Calibration>>,
     progress: usize,
     include_integrity: bool,
 }
@@ -1228,6 +1254,23 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
                         format!("importance has {} columns, the tensor {cols}", vector.len()),
                     ));
                 }
+                let factor = match &opts.calibration {
+                    Some(calibration)
+                        if info.shape.len() == 2 && matches!(method.family, 'n' | 't') =>
+                    {
+                        calibration
+                            .borrow_mut()
+                            .factor(name, cols)
+                            .map_err(|err| QuantizeError::tensor(name, err.to_string()))?
+                    }
+                    _ => None,
+                };
+                // Without an importance file, the diagonal the factor was
+                // built from is the same statistic.
+                let derived = match (importance, &factor) {
+                    (None, Some(factor)) => crate::importance::normalised(factor.diag()),
+                    _ => None,
+                };
                 let (payload, min_clip, max_clip) = quantize_tensor(
                     name,
                     &mut values,
@@ -1237,7 +1280,8 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
                     opts.min_clip,
                     opts.max_clip,
                     codebooks,
-                    importance,
+                    importance.or(derived.as_deref()),
+                    factor.as_deref(),
                 )
                 .map_err(|err| match err {
                     QuantizeError::Invalid(message) => QuantizeError::tensor(name, message),
@@ -1573,9 +1617,19 @@ mod tests {
         let mut values = sample_values(2, 70);
         values[3] = -3.5;
         values[17] = 2.25;
-        let (payload, min_clip, max_clip) =
-            quantize_tensor("t", &mut values, 2, 70, &method, None, None, None, None)
-                .expect("quantize");
+        let (payload, min_clip, max_clip) = quantize_tensor(
+            "t",
+            &mut values,
+            2,
+            70,
+            &method,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("quantize");
         assert_eq!(min_clip, -3.5);
         assert_eq!(max_clip, 3.5);
         let expected = mcf::quant_payload_size(&[2, 70], method.dtype).expect("size");
@@ -1598,6 +1652,7 @@ mod tests {
             Some(2.0),
             None,
             None,
+            None,
         )
         .expect("quantize");
         assert_eq!(min_clip, -2.0);
@@ -1611,10 +1666,14 @@ mod tests {
         let method = parse_quant_method("k4").expect("k4");
         let mut nan = vec![0.0f32; 4];
         nan[2] = f32::NAN;
-        assert!(quantize_tensor("t", &mut nan, 2, 2, &method, None, None, None, None).is_err());
+        assert!(
+            quantize_tensor("t", &mut nan, 2, 2, &method, None, None, None, None, None).is_err()
+        );
 
         let mut short = vec![0.0f32; 3];
-        assert!(quantize_tensor("t", &mut short, 2, 2, &method, None, None, None, None).is_err());
+        assert!(
+            quantize_tensor("t", &mut short, 2, 2, &method, None, None, None, None, None).is_err()
+        );
 
         let mut values = sample_values(1, 70);
         let error = quantize_tensor(
@@ -1625,6 +1684,7 @@ mod tests {
             &method,
             Some(2.0),
             Some(-2.0),
+            None,
             None,
             None,
         )
@@ -1719,6 +1779,7 @@ mod tests {
             assignments: None,
             codebooks: None,
             importance: None,
+            calibration: None,
             budget_bytes: None,
             no_integrity: false,
         })
@@ -1817,6 +1878,7 @@ mod tests {
             assignments: None,
             codebooks: None,
             importance: None,
+            calibration: None,
             budget_bytes: None,
             no_integrity: false,
         })
@@ -1856,11 +1918,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `--importance` must reach the activation-aware encoders: the same
-    /// method with and without it gives different payloads, a scalar method
-    /// ignores it, and a vector of the wrong width is refused, not stretched.
+    /// `--importance` and `--calibration` must reach the activation-aware
+    /// encoders: the same method with and without either gives different
+    /// payloads, a scalar method ignores both, and statistics of the wrong
+    /// width are refused, not stretched.
     #[test]
-    fn importance_reaches_the_encoders_and_its_width_is_checked() {
+    fn activation_files_reach_the_encoders_and_their_width_is_checked() {
         let dir = std::env::temp_dir().join(format!("mantle-q-imp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
@@ -1907,8 +1970,30 @@ mod tests {
         short.insert(name.to_string(), vec![1.0f32; cols - 1]);
         crate::importance::write(&narrow, &short).expect("write narrow");
 
-        let payload = |method: &str, importance: Option<&std::path::Path>| {
-            let dst = dir.join(format!("{method}-{}.mcf", importance.is_some()));
+        // Calibration rows with correlated columns, and a set one column short.
+        let samples = 64usize;
+        let rows_of = |width: usize| -> Vec<f32> {
+            (0..samples * width)
+                .map(|k| ((k / width * 7 + k % width % 9 * 3) % 23) as f32 / 11.0 - 1.0)
+                .collect()
+        };
+        let calib = dir.join("calib.safetensors");
+        let mut set = std::collections::BTreeMap::new();
+        set.insert(name.to_string(), (samples, cols, rows_of(cols)));
+        crate::importance::write_calibration(&calib, &set).expect("write calibration");
+        let narrow_calib = dir.join("narrow-calib.safetensors");
+        let mut set = std::collections::BTreeMap::new();
+        set.insert(name.to_string(), (samples, cols - 1, rows_of(cols - 1)));
+        crate::importance::write_calibration(&narrow_calib, &set).expect("write narrow rows");
+
+        let with = |method: &str,
+                    importance: Option<&std::path::Path>,
+                    calibration: Option<&std::path::Path>| {
+            let dst = dir.join(format!(
+                "{method}-{}-{}.mcf",
+                importance.is_some(),
+                calibration.is_some()
+            ));
             run(QuantizeArgs {
                 input_pos: None,
                 input: Some(src.clone()),
@@ -1921,6 +2006,7 @@ mod tests {
                 assignments: None,
                 codebooks: None,
                 importance: importance.map(std::path::Path::to_path_buf),
+                calibration: calibration.map(std::path::Path::to_path_buf),
                 budget_bytes: None,
                 no_integrity: true,
             })
@@ -1937,6 +2023,8 @@ mod tests {
                     .to_vec()
             })
         };
+        let payload =
+            |method: &str, importance: Option<&std::path::Path>| with(method, importance, None);
         for method in ["nq4-32", "tq-64"] {
             let plain = payload(method, None).expect("plain");
             let weighted = payload(method, Some(&imp)).expect("weighted");
@@ -1945,7 +2033,18 @@ mod tests {
                 payload(method, Some(&narrow)).is_err(),
                 "{method} took a narrow vector"
             );
+            let calibrated = with(method, None, Some(&calib)).expect("calibrated");
+            assert_ne!(plain, calibrated, "{method} ignored --calibration");
+            assert!(
+                with(method, None, Some(&narrow_calib)).is_err(),
+                "{method} took narrow calibration rows"
+            );
         }
+        assert_eq!(
+            payload("k4", None).expect("k4"),
+            with("k4", None, Some(&calib)).expect("k4 calibrated"),
+            "a scalar method must ignore calibration"
+        );
         assert_eq!(
             payload("k4", None).expect("k4"),
             payload("k4", Some(&imp)).expect("k4 weighted"),
@@ -2007,6 +2106,7 @@ mod tests {
                 assignments: None,
                 codebooks: None,
                 importance: None,
+                calibration: None,
                 budget_bytes: None,
                 no_integrity: false,
             })

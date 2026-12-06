@@ -105,6 +105,12 @@ pub struct ProbeArgs {
     /// candidates are scored with the same weighting
     #[arg(long = "importance-out")]
     pub importance_out: Option<PathBuf>,
+
+    /// Also write each matrix's captured activation rows, for `quantize
+    /// --calibration`. Raise `--rows` for this: the rows estimate a matrix
+    /// as wide as the tensor's input
+    #[arg(long = "calibration-out")]
+    pub calibration_out: Option<PathBuf>,
 }
 
 /// One candidate's measurement for one tensor.
@@ -289,6 +295,22 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|err| -> Box<dyn std::error::Error> { err })?;
         println!("{}", path.display());
     }
+    if let Some(path) = &args.calibration_out {
+        let rows: BTreeMap<String, (usize, usize, Vec<f32>)> = importance_out
+            .keys()
+            .filter_map(|name| {
+                let tensor = captured.get(name)?;
+                let len = tensor.rows * tensor.cols;
+                Some((
+                    name.clone(),
+                    (tensor.rows, tensor.cols, tensor.values.get(..len)?.to_vec()),
+                ))
+            })
+            .collect();
+        crate::importance::write_calibration(path, &rows)
+            .map_err(|err| -> Box<dyn std::error::Error> { err })?;
+        println!("{}", path.display());
+    }
 
     eprintln!(
         "probe: {probed}/{} tensors, at most {} rows each, {ran} tokens, {} on off-route rows, {} skipped, {unseen} never reached",
@@ -375,6 +397,7 @@ fn score(
             None,
             None,
             weighting.as_deref(),
+            None,
         )?;
         let decoded = decode_payload(&payload, method, tensor_rows, cols)?;
         let output = matvec_rows(&decoded, tensor_rows, cols, &tensor.values, tensor.rows);

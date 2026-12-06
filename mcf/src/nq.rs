@@ -10,6 +10,7 @@
 use crate::dtype::DType;
 use crate::error::{McfError, Result};
 use crate::fp::{bf16_from_f32, bf16_to_f32};
+use crate::gptq::HessianFactor;
 use crate::gq::{GQPayloadLayout, group_layout};
 use crate::le;
 use crate::parallel;
@@ -139,6 +140,15 @@ fn nearest_level(v: f32) -> u8 {
     MID.partition_point(|&m| m < v) as u8
 }
 
+/// The level index nearest `value` under scale `s`, and its coded value.
+fn round(value: f32, s: f32) -> (u8, f32) {
+    if s == 0.0 {
+        return (nearest_level(0.0), 0.0);
+    }
+    let i = nearest_level(value / s);
+    (i, s * f32::from(NQ4_LEVELS[usize::from(i)]))
+}
+
 /// Per-element error weights: `x^2`, the objective every scalar encoder here
 /// uses, times the column importance when one is given.
 fn weights(x: &[f32], importance: Option<&[f32]>, w: &mut Vec<f64>) {
@@ -252,12 +262,41 @@ pub fn encode_nq_tensor_weighted(
     group: u32,
     importance: Option<&[f32]>,
 ) -> Result<(DType, Vec<u8>)> {
+    encode(src, rows, cols, group, importance, None)
+}
+
+/// [`encode_nq_tensor_weighted`] with error feedback: each row is swept with
+/// `factor`, built from the same matrix's calibration inputs, so rounding
+/// error moves onto the columns the inputs let absorb it (see
+/// [`HessianFactor`]).
+pub fn encode_nq_tensor_calibrated(
+    src: &[f32],
+    rows: usize,
+    cols: usize,
+    group: u32,
+    importance: Option<&[f32]>,
+    factor: &HessianFactor,
+) -> Result<(DType, Vec<u8>)> {
+    encode(src, rows, cols, group, importance, Some(factor))
+}
+
+fn encode(
+    src: &[f32],
+    rows: usize,
+    cols: usize,
+    group: u32,
+    importance: Option<&[f32]>,
+    factor: Option<&HessianFactor>,
+) -> Result<(DType, Vec<u8>)> {
     let dtype = nq_dtype(group)?;
     check_encode_shape(src, rows, cols)?;
     if importance.is_some_and(|m| m.len() != cols) {
         return Err(McfError::InvalidInput(
             "mcf: nq4 importance length is not cols",
         ));
+    }
+    if factor.is_some_and(|f| f.cols() != cols) {
+        return Err(McfError::InvalidInput("mcf: nq4 factor width is not cols"));
     }
     let layout = nq_payload_layout_for(&[rows as u64, cols as u64], dtype)?;
     let mut payload = vec![0u8; to_usize(layout.total_bytes)?];
@@ -277,21 +316,47 @@ pub fn encode_nq_tensor_weighted(
         .try_for_each(|(chunk_index, (scale_slice, data_slice))| -> Result<()> {
             let mut idx = vec![0u8; blocks * 32];
             let mut q = [0i8; 32];
+            let mut work = vec![0f32; cols];
+            let mut fit_idx = vec![0u8; group];
             for local_row in 0..scale_slice.len() / (groups * 2) {
                 let row = chunk_index * chunk + local_row;
                 let row_src = &src[row * cols..(row + 1) * cols];
                 // Padding past `cols` selects the level nearest zero.
                 idx.fill(nearest_level(0.0));
-                for g in 0..groups {
-                    let c0 = g * group;
-                    let c1 = (c0 + group).min(cols);
-                    let h = fit_group(
-                        &row_src[c0..c1],
-                        importance.map(|m| &m[c0..c1]),
-                        &mut idx[c0..c1],
+                if let Some(factor) = factor {
+                    work.copy_from_slice(row_src);
+                    let mut status = Ok(());
+                    factor.sweep_row(
+                        &mut work,
+                        group,
+                        |g, x| {
+                            let c0 = g * group;
+                            let h = fit_group(
+                                x,
+                                importance.map(|m| &m[c0..c0 + x.len()]),
+                                &mut fit_idx[..x.len()],
+                            );
+                            if le::set_u16(scale_slice, (local_row * groups + g) * 2, h).is_none() {
+                                status = Err(McfError::InvalidInput("mcf: nq4 payload too large"));
+                            }
+                            bf16_to_f32(h)
+                        },
+                        round,
+                        &mut idx[..cols],
                     );
-                    le::set_u16(scale_slice, (local_row * groups + g) * 2, h)
-                        .ok_or(McfError::InvalidInput("mcf: nq4 payload too large"))?;
+                    status?;
+                } else {
+                    for g in 0..groups {
+                        let c0 = g * group;
+                        let c1 = (c0 + group).min(cols);
+                        let h = fit_group(
+                            &row_src[c0..c1],
+                            importance.map(|m| &m[c0..c1]),
+                            &mut idx[c0..c1],
+                        );
+                        le::set_u16(scale_slice, (local_row * groups + g) * 2, h)
+                            .ok_or(McfError::InvalidInput("mcf: nq4 payload too large"))?;
+                    }
                 }
                 for block in 0..blocks {
                     for (slot, &i) in q.iter_mut().zip(&idx[block * 32..(block + 1) * 32]) {
