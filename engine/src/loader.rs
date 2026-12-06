@@ -3518,10 +3518,7 @@ pub(crate) fn load_mat(
                 });
             }
             let mat = Mat::from_model(model, name)?;
-            Ok(Weight::Dense {
-                name: name.to_string(),
-                mat,
-            })
+            weight_from_mat(name, mat, allow_repack, opts)
         }
         other if other.requires_aligned64() => {
             let shape = entry
@@ -3540,6 +3537,33 @@ pub(crate) fn load_mat(
                 });
             }
             let mat = Mat::from_model_raw(model, name)?;
+            weight_from_mat(name, mat, allow_repack, opts)
+        }
+        other => Err(LoadError::Unsupported(format!(
+            "{name}: dtype {other} is outside the dense slice"
+        ))),
+    }
+}
+
+/// Wraps a matrix in the [`Weight`] variant the forward reads, building the
+/// int8 cache or the packed 4-bit repack exactly as a load would.
+///
+/// The loader calls this for every matrix it reads; a caller that swaps an
+/// in-memory candidate into a loaded model calls it too, so the candidate runs
+/// on the same kernels a container with that dtype would.
+pub fn weight_from_mat(
+    name: &str,
+    mat: Mat,
+    allow_repack: bool,
+    opts: &LoadOptions,
+) -> Result<Weight, LoadError> {
+    let (rows, cols) = (mat.rows, mat.cols);
+    match mat.dtype {
+        DType::F32 | DType::BF16 | DType::F16 => Ok(Weight::Dense {
+            name: name.to_string(),
+            mat,
+        }),
+        other if other.requires_aligned64() => {
             let quant = QuantMat {
                 rows,
                 cols,

@@ -74,6 +74,23 @@ pub struct ProbeArgs {
     #[arg(long = "rows", default_value_t = 64)]
     pub rows: usize,
 
+    /// What each candidate is scored on: `output`, the error in the matrix's
+    /// own output (one forward), or `kl`, the model's KL divergence from the
+    /// unquantised model with only that matrix quantised (one forward per
+    /// candidate, and it sees downstream amplification)
+    #[arg(long = "score", default_value = "output", value_parser = ["output", "kl"])]
+    pub score: String,
+
+    /// With `--score kl`, score each expert on its own instead of all experts
+    /// of a layer and role together
+    #[arg(long = "per-expert")]
+    pub per_expert: bool,
+
+    /// Only score these tensors: comma-separated names, or prefixes ending in
+    /// `*`
+    #[arg(long = "tensors")]
+    pub tensors: Option<String>,
+
     /// Output file
     #[arg(index = 3, value_name = "OUT")]
     pub out_pos: Option<PathBuf>,
@@ -131,6 +148,9 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         return Err("probe: no methods given".into());
     }
     let method_names: Vec<String> = methods.iter().map(|m| m.name.clone()).collect();
+    if args.score == "kl" {
+        return crate::probe_kl::run(&model_path, &text_file, &methods, &args, &out);
+    }
 
     // Use the normal loader, so the captured activations match a real run.
     let load_opts = LoadOptions {
@@ -170,22 +190,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let index = TensorIndex::parse(&index_bytes)?;
     let data_section = mcf::validate_tensor_store(&file, &index)?;
 
-    let mut names: Vec<String> = Vec::with_capacity(index.count());
-    for position in 0..index.count() {
-        names.push(index.name(position)?.to_string());
-    }
-    names.sort();
-
-    let mut targets: Vec<(String, TensorInfo)> = Vec::new();
-    for name in &names {
-        let info = tensor_info(&index, name)?;
-        if info.shape.len() == 2 && is_quantizable_dtype(info.dtype) {
-            targets.push((name.clone(), info));
-        }
-    }
-    if targets.is_empty() {
-        return Err("probe: no 2-D float tensors to probe".into());
-    }
+    let targets = quantizable_targets(&index, args.tensors.as_deref())?;
     let wanted: Vec<String> = targets.iter().map(|(name, _)| name.clone()).collect();
 
     // One forward, with the matvec activations captured.
@@ -376,6 +381,45 @@ fn score(
         },
         off_route: tensor.off_route,
     })
+}
+
+/// The 2-D float tensors `quantize` can act on, sorted by name, narrowed to
+/// `filter` (comma-separated names, or prefixes ending in `*`) when given.
+pub(crate) fn quantizable_targets(
+    index: &TensorIndex<'_>,
+    filter: Option<&str>,
+) -> Result<Vec<(String, TensorInfo)>, Box<dyn std::error::Error>> {
+    let wanted: Option<Vec<&str>> = filter.map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .collect()
+    });
+    let keep = |name: &str| {
+        wanted.as_ref().is_none_or(|items| {
+            items.iter().any(|item| match item.strip_suffix('*') {
+                Some(prefix) => name.starts_with(prefix),
+                None => name == *item,
+            })
+        })
+    };
+    let mut names: Vec<String> = Vec::with_capacity(index.count());
+    for position in 0..index.count() {
+        names.push(index.name(position)?.to_string());
+    }
+    names.sort();
+
+    let mut targets: Vec<(String, TensorInfo)> = Vec::new();
+    for name in &names {
+        let info = tensor_info(index, name)?;
+        if info.shape.len() == 2 && is_quantizable_dtype(info.dtype) && keep(name) {
+            targets.push((name.clone(), info));
+        }
+    }
+    if targets.is_empty() {
+        return Err("probe: no 2-D float tensors to probe".into());
+    }
+    Ok(targets)
 }
 
 /// `W * X` for the captured rows, row-major `[rows, cols]` activations.

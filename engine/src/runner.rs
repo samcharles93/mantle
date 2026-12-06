@@ -55,6 +55,16 @@ impl Runner {
         }
     }
 
+    /// Gives the instance back. To run with changed weights, swap them on the
+    /// instance (see [`Instance::weight_slots`]) and load a new runner over it,
+    /// so scratch sized from the weights is rebuilt the way a load builds it.
+    pub fn into_instance(self) -> Instance {
+        match self {
+            Self::Dense(model) => model.into_instance(),
+            Self::Inkling(model) => model.into_instance(),
+        }
+    }
+
     /// Bytes of KV cache the model holds once `context` positions are stored,
     /// from whichever caches this architecture's driver owns.
     pub fn kv_cache_bytes(&self, context: usize) -> Option<usize> {

@@ -6,7 +6,11 @@
 //! programming over a scaled budget. The output is the assignment JSON that
 //! `mantle quantize --assignments` reads.
 //!
-//! Summing per-tensor error is an approximation; check the result with
+//! The cost is the table's `kl` column when probe ran with `--score kl`, and
+//! `abs_mse` otherwise. A row that names `members` scores a group of tensors
+//! together, so they get one method and each member is written out by name.
+//!
+//! Summing per-tensor cost is an approximation; check the result with
 //! `mantle compare`.
 
 use std::path::PathBuf;
@@ -50,7 +54,9 @@ const MAX_BUDGET_UNITS: u64 = 250_000;
 
 struct Entry {
     name: String,
-    /// `(method, bytes, abs_mse)` per candidate, cheapest first.
+    /// The tensors this row assigns: its own name, or the group's members.
+    members: Vec<String>,
+    /// `(method, bytes, cost)` per candidate, cheapest first.
     options: Vec<(String, u64, f64)>,
 }
 
@@ -73,6 +79,12 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
         .get("tensors")
         .and_then(serde_json::Value::as_array)
         .ok_or("allocate: the probe table has no \"tensors\" array")?;
+
+    // The KL column sees downstream amplification, so it wins when present.
+    let cost_key = match table.get("score").and_then(serde_json::Value::as_str) {
+        Some("kl") => "kl",
+        _ => "abs_mse",
+    };
 
     let allowed: Option<Vec<String>> = args.allow.as_ref().map(|raw| {
         raw.split(',')
@@ -103,11 +115,11 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
                 .get("bytes")
                 .and_then(serde_json::Value::as_u64)
                 .ok_or_else(|| format!("allocate: {name}: {method} has no bytes"))?;
-            let abs_mse = data
-                .get("abs_mse")
+            let cost = data
+                .get(cost_key)
                 .and_then(serde_json::Value::as_f64)
-                .ok_or_else(|| format!("allocate: {name}: {method} has no abs_mse"))?;
-            options.push((method.clone(), bytes, abs_mse));
+                .ok_or_else(|| format!("allocate: {name}: {method} has no {cost_key}"))?;
+            options.push((method.clone(), bytes, cost));
         }
         if options.len() < 2 {
             return Err(format!(
@@ -118,7 +130,23 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
         // Cheapest first, so the DP's unit costs are monotone in method order.
         options.sort_by_key(|(_, bytes, _)| *bytes);
-        entries.push(Entry { name, options });
+        let members = match tensor.get("members").and_then(serde_json::Value::as_array) {
+            Some(list) => list
+                .iter()
+                .map(|member| {
+                    member
+                        .as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| format!("allocate: {name}: a member is not a name"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            None => vec![name.clone()],
+        };
+        entries.push(Entry {
+            name,
+            members,
+            options,
+        });
     }
     if entries.is_empty() {
         return Err("allocate: the cost table is empty".into());
@@ -228,9 +256,19 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut chosen: Vec<(String, String, u64, f64)> = Vec::with_capacity(entries.len());
     for (entry, &pick) in entries.iter().zip(&picks) {
-        let (method, bytes, abs_mse) = &entry.options[pick as usize];
-        chosen.push((entry.name.clone(), method.clone(), *bytes, *abs_mse));
+        let (method, bytes, cost) = &entry.options[pick as usize];
+        chosen.push((entry.name.clone(), method.clone(), *bytes, *cost));
     }
+    let assigned: Vec<(&str, &str)> = entries
+        .iter()
+        .zip(&chosen)
+        .flat_map(|(entry, (_, method, _, _))| {
+            entry
+                .members
+                .iter()
+                .map(move |member| (member.as_str(), method.as_str()))
+        })
+        .collect();
     let summed_error: f64 = chosen.iter().map(|(_, _, _, error)| error).sum();
     let method_bytes: std::collections::BTreeMap<&str, u64> =
         chosen
@@ -243,11 +281,15 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&out, assignment_json(&args, &chosen, total, summed_error))?;
+    std::fs::write(
+        &out,
+        assignment_json(&args, &assigned, total, cost_key, summed_error),
+    )?;
 
     eprintln!(
-        "allocate: {} tensors, {total} bytes of {}, summed abs_mse {summed_error:.4e}, {} DP cells",
+        "allocate: {} rows ({} tensors), {total} bytes of {}, summed {cost_key} {summed_error:.4e}, {} DP cells",
         chosen.len(),
+        assigned.len(),
         args.budget_bytes,
         (units + 1) * entries.len()
     );
@@ -260,8 +302,9 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
 
 fn assignment_json(
     args: &AllocateArgs,
-    chosen: &[(String, String, u64, f64)],
+    assigned: &[(&str, &str)],
     total: u64,
+    cost_key: &str,
     summed_error: f64,
 ) -> String {
     let mut out = String::new();
@@ -272,16 +315,16 @@ fn assignment_json(
     ));
     out.push_str(&format!("  \"budget_bytes\": {total},\n"));
     out.push_str(&format!(
-        "  \"allocate\": {{\"target_bytes\": {}, \"summed_abs_mse\": {:.9e}}},\n",
+        "  \"allocate\": {{\"target_bytes\": {}, \"summed_{cost_key}\": {:.9e}}},\n",
         args.budget_bytes, summed_error
     ));
     out.push_str("  \"tensors\": {\n");
-    for (index, (name, method, _, _)) in chosen.iter().enumerate() {
+    for (index, (name, method)) in assigned.iter().enumerate() {
         out.push_str(&format!(
             "    \"{}\": \"{}\"{}",
             json_escape(name),
             json_escape(method),
-            if index + 1 == chosen.len() {
+            if index + 1 == assigned.len() {
                 "\n"
             } else {
                 ",\n"

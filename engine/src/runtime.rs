@@ -949,7 +949,131 @@ pub struct Instance {
     pub declared_towers: Vec<Tower>,
 }
 
+/// One weight in a loaded model, for swapping it in place.
+pub struct WeightSlot<'a> {
+    pub weight: &'a mut Weight,
+    /// What the loader passed as `allow_repack` for this matrix; a replacement
+    /// should be built with the same so it runs on the same kernel.
+    pub allow_repack: bool,
+}
+
 impl Instance {
+    /// Every text-decoder weight the forward reads, with whether the loader
+    /// allowed the packed 4-bit repack for it.
+    ///
+    /// Covers the embeddings, head, per-layer projections, gates, convolution
+    /// projections, controllers and separately stored experts. Interleaved
+    /// expert stacks are not [`Weight`]s and are absent, as are the audio and
+    /// vision towers.
+    pub fn weight_slots(&mut self) -> Vec<WeightSlot<'_>> {
+        // The loader reads these without the repack; every layer matrix with it.
+        let mut fixed: Vec<&mut Weight> = vec![&mut self.embeddings, &mut self.output];
+        if let Some(ple) = self.gemma4_per_layer.as_mut() {
+            fixed.extend([&mut ple.embeddings, &mut ple.projection]);
+        }
+        let mut out: Vec<&mut Weight> = Vec::new();
+        for layer in &mut self.layers {
+            out.extend(
+                [
+                    layer.wq.as_mut(),
+                    layer.wk.as_mut(),
+                    layer.wv.as_mut(),
+                    layer.wo.as_mut(),
+                    layer.attn_gate.as_mut(),
+                    layer.attn_sink.as_mut(),
+                    layer.ffn_up.as_mut(),
+                    layer.ffn_gate.as_mut(),
+                    layer.ffn_down.as_mut(),
+                ]
+                .into_iter()
+                .flatten(),
+            );
+            if let Some(bias) = layer.relative_bias.as_mut() {
+                out.push(&mut bias.w);
+            }
+            for conv in [
+                layer.key_conv.as_mut(),
+                layer.value_conv.as_mut(),
+                layer.post_attn_conv.as_mut(),
+                layer.post_ffn_conv.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let DepthwiseConv::Dynamic(dynamic) = conv {
+                    out.push(&mut dynamic.weight_proj);
+                }
+            }
+            if let Some(controllers) = layer.controllers.as_mut() {
+                for gate in [
+                    &mut controllers.attn,
+                    &mut controllers.key,
+                    &mut controllers.value,
+                    &mut controllers.mlp,
+                ] {
+                    out.extend([&mut gate.down, &mut gate.forget, &mut gate.gain]);
+                }
+            }
+            if let Some(conv) = layer.short_conv.as_mut() {
+                out.extend([&mut conv.in_proj, &mut conv.out_proj]);
+            }
+            if let Some(delta) = layer.delta_net.as_mut() {
+                out.extend([
+                    &mut delta.qkv_proj,
+                    &mut delta.a_proj,
+                    &mut delta.b_proj,
+                    &mut delta.z_proj,
+                    &mut delta.out_proj,
+                ]);
+            }
+            if let Some(mamba) = layer.mamba.as_mut() {
+                out.extend([&mut mamba.in_proj, &mut mamba.out_proj]);
+            }
+            if let Some(moe) = layer.moe.as_mut() {
+                out.push(&mut moe.router);
+                if let Some(shared) = moe.shared.as_mut() {
+                    out.extend([&mut shared.up, &mut shared.gate, &mut shared.down]);
+                }
+                if let MoEExperts::Separate(experts) = &mut moe.experts {
+                    for expert in experts {
+                        out.extend([&mut expert.up, &mut expert.gate, &mut expert.down]);
+                    }
+                }
+            }
+            if let Some(ple) = layer.gemma4_ple.as_mut() {
+                fixed.extend([&mut ple.input_gate, &mut ple.projection]);
+            }
+            if let Some(moe) = layer.gemma4_moe.as_mut() {
+                out.push(&mut moe.router_proj);
+                for expert in &mut moe.experts {
+                    out.extend([&mut expert.gate_up, &mut expert.down]);
+                }
+            }
+        }
+        let slot = |allow_repack| {
+            move |weight| WeightSlot {
+                weight,
+                allow_repack,
+            }
+        };
+        fixed
+            .into_iter()
+            .map(slot(false))
+            .chain(out.into_iter().map(slot(true)))
+            .collect()
+    }
+
+    /// Every slot holding the weight called `name`. A head tied to the
+    /// embedding is a second slot with the embedding's name, so swapping a
+    /// tensor means swapping all of them, as a container with that tensor
+    /// quantised would.
+    pub fn weight_slots_named(&mut self, name: &str) -> Vec<WeightSlot<'_>> {
+        self.weight_slots()
+            .into_iter()
+            .filter(|slot| slot.weight.name() == name)
+            .collect()
+    }
+
     /// Checks a request that needs `tower`, naming the model and the tower when
     /// this load cannot serve it.
     ///

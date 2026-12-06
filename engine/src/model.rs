@@ -200,6 +200,39 @@ impl Mat {
         })
     }
 
+    /// Build a matrix over an owned payload of any rank-2 dtype, including
+    /// block-encoded ones, validated against the dtype's layout like
+    /// [`Mat::from_model_raw`].
+    ///
+    /// For a weight built in memory rather than read from a container, such as
+    /// a candidate quantisation swapped into a loaded model.
+    pub fn from_owned_raw(
+        rows: usize,
+        cols: usize,
+        dtype: DType,
+        data: Vec<u8>,
+    ) -> Result<Self, ModelError> {
+        if rows == 0 || cols == 0 {
+            return Err(ModelError::Shape("owned matrix has an empty shape".into()));
+        }
+        let wanted = mcf::expected_tensor_size(&[rows as u64, cols as u64], dtype)?;
+        if data.len() as u64 != wanted {
+            return Err(ModelError::Shape(format!(
+                "owned matrix is {} bytes, [{rows},{cols}] {dtype} needs {wanted}",
+                data.len()
+            )));
+        }
+        let len = data.len();
+        Ok(Self {
+            rows,
+            cols,
+            stride: cols,
+            dtype,
+            backing: MatBacking::Owned(Arc::new(data)),
+            range: 0..len,
+        })
+    }
+
     /// Build a dense view over a rank-3 tensor, flattening the leading
     /// dimensions into rows. The last dimension is the column count.
     ///

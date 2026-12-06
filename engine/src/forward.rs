@@ -414,6 +414,12 @@ impl Model {
         &self.instance
     }
 
+    /// Gives the instance back, for changing weights and building a new model
+    /// over it: scratch and other derived state are sized from the weights.
+    pub fn into_instance(self) -> Instance {
+        self.instance
+    }
+
     pub fn config(&self) -> &ForwardConfig {
         &self.config
     }

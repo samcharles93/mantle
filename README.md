@@ -73,6 +73,8 @@ mantle quantize --input "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" --output /tmp/LFM3.mi
 
 `probe` runs the sample text through the model on the CPU and scores every 2-D weight under each method on the inputs it actually received. `--rows` sets how many inputs each weight keeps, sampled evenly across the whole text, so a longer sample helps every weight and not just the rarely picked experts. In a mixture-of-experts model, an expert the router never picks on the sample is scored on *off-route* inputs instead, meaning the inputs it would have received had it been picked, and the table lists those tensors under `off_route`. A tensor the forward pass never reaches at all is left out of the table, and `allocate` gives it `--default`.
 
+That score only sees a matrix's own output, not what the error does further down the model, so it can rank a sensitive tensor such as the output head as cheap. `--score kl` measures the whole model instead: for each matrix and method, it quantises just that matrix and records the KL divergence from the unquantised model, exactly as `compare` would on that container. It costs one forward pass per candidate, so narrow it with `--tensors` on a big model. All experts of one layer and role count as one entry unless you pass `--per-expert`. `allocate` uses the KL column when the table has one.
+
 ## Verify & sign containers
 
 `mantle pack` and `mantle quantize` write a BLAKE3 integrity manifest (`integrity.v1`) into section `0x0108 AuxData` by default. `mantle run` verifies the header and metadata sections on load (`--verify auto`, under 2 ms, zero inference overhead); `--verify full` also hashes every 16 MiB weight chunk in parallel before running, and `--verify-key` requires a matching Ed25519 signature.

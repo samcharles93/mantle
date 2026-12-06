@@ -34,6 +34,7 @@ mod inspect;
 mod pack;
 mod paths;
 mod probe;
+mod probe_kl;
 mod quantize;
 mod show;
 mod style;

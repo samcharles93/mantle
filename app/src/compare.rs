@@ -88,7 +88,7 @@ pub struct CompareStats {
 }
 
 /// A reference model's log-probabilities after one prefix, with its argmax.
-struct PositionLogProbs {
+pub(crate) struct PositionLogProbs {
     log_probs: Vec<f32>,
     argmax: usize,
 }
@@ -228,18 +228,48 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// How `compare` loads every model. A weight built in memory for scoring must
+/// use the same options to run on the kernels a container would.
+pub(crate) fn load_options() -> LoadOptions {
+    LoadOptions {
+        build_quant_cache: true,
+        cache_q8: false,
+        cache_type: KvDtype::F32,
+        ..LoadOptions::default()
+    }
+}
+
+/// Loads a model and its tokenizer on the CPU as a [`Runner`], whose weights
+/// can be swapped in place.
+pub(crate) fn load_runner(
+    path: &Path,
+    max_context: usize,
+) -> Result<(Runner, Tokenizer), Box<dyn std::error::Error>> {
+    let paths = TokenizerPaths::default();
+    let prepared = prepare_model(
+        BackendRequest {
+            model: path,
+            tokenizer_paths: &paths,
+            backend: "cpu",
+            max_context: Some(max_context),
+            cpu_only: None,
+        },
+        &load_options(),
+    )?;
+    match prepared.engine {
+        Engine::Cpu(instance) => Ok((Runner::load(*instance)?, prepared.tokenizer)),
+        #[cfg(feature = "cuda")]
+        Engine::Cuda(_) => Err("compare: a CPU load returned a device model".into()),
+    }
+}
+
 /// Loads a model and its tokenizer, with the KV cache sized for the text.
 fn load(
     path: &Path,
     backend: &str,
     max_context: usize,
 ) -> Result<(Box<dyn GenModel>, Tokenizer), Box<dyn std::error::Error>> {
-    let load_opts = LoadOptions {
-        build_quant_cache: true,
-        cache_q8: false,
-        cache_type: KvDtype::F32,
-        ..LoadOptions::default()
-    };
+    let load_opts = load_options();
     let paths = TokenizerPaths::default();
     let prepared = prepare_model(
         BackendRequest {
@@ -263,7 +293,7 @@ fn load(
 /// at `i + 1` given the prefix through `i`, so `ref_nll` here is the same
 /// quantity `loss` averages in an HF forward.
 #[derive(Debug, serde::Serialize)]
-struct PositionRow {
+pub(crate) struct PositionRow {
     position: usize,
     token: i32,
     ref_nll: f64,
@@ -274,7 +304,7 @@ struct PositionRow {
 
 /// Runs the reference over the text, keeping each position's
 /// log-probabilities and argmax.
-fn score_reference(
+pub(crate) fn score_reference(
     model: &mut dyn GenModel,
     tokens: &[i32],
 ) -> Result<Vec<PositionLogProbs>, String> {
@@ -290,7 +320,7 @@ fn score_reference(
 }
 
 /// Scores the candidate against the reference at every position.
-fn score_candidate(
+pub(crate) fn score_candidate(
     model: &mut dyn GenModel,
     tokens: &[i32],
     reference: &[PositionLogProbs],

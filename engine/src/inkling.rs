@@ -424,6 +424,12 @@ impl InklingModel {
         &self.instance
     }
 
+    /// Gives the instance back, for changing weights and building a new model
+    /// over it: scratch and other derived state are sized from the weights.
+    pub fn into_instance(self) -> Instance {
+        self.instance
+    }
+
     /// Bytes of KV cache the execution plan holds once `context` positions are
     /// stored: one cache per layer per visit, so a looped layer counts once
     /// per pass.
