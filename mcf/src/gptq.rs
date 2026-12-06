@@ -17,10 +17,14 @@
 use crate::error::{McfError, Result};
 use rayon::prelude::*;
 
-/// The default share of the mean diagonal added to `H` before factoring, the
-/// published GPTQ value. Calibration often captures fewer rows than `H` has
-/// columns, which leaves `H` singular without some damping.
-pub const DEFAULT_DAMP: f64 = 0.01;
+/// The default share of the mean diagonal added to `H` before factoring.
+/// Calibration often captures fewer rows than `H` has columns, which leaves
+/// `H` singular without some damping, and the sweep then fits that sample
+/// instead of the model's inputs. On Qwen3-0.6B and Qwen3.5-0.8B MLPs,
+/// scored by KL on held-out text, the published 0.01 was the worst setting
+/// tried for nq4-32 and tq-64; 0.3 was best for tq-64 and within noise of
+/// the best for nq4-32.
+pub const DEFAULT_DAMP: f64 = 0.3;
 
 /// `U`, the upper Cholesky factor of `(H + damp I)^-1`, for one input width,
 /// with the diagonal of `H` (each input column's mean square).
