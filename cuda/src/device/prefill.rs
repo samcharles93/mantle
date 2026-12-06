@@ -80,6 +80,7 @@ use super::{
     DeviceModel, DevicePerLayerInputs, DeviceShortConv, Resident, ResidentLayout, Scratch,
     apply_activation_mul, branch_scale, host_embedding_row, matvec_selected, shape,
 };
+use crate::nvtx::nvtx_range;
 
 /// What the last [`DeviceModel::prefill`] call did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -383,7 +384,9 @@ impl DeviceModel {
             mma: quant_batch_mma_supported(cuda) && mma_env_enabled(),
         };
 
+        let _chunk = nvtx_range!("prefill chunk [{n} tokens at {start_pos}]");
         // Embeddings: gathered and scaled on the host, one upload.
+        let embed_range = nvtx_range!("embed [{n}x{hidden}]");
         let mut host = vec![0.0f32; n * hidden];
         let mut row = Vec::new();
         for (index, &token) in tokens.iter().enumerate() {
@@ -401,11 +404,15 @@ impl DeviceModel {
             host[index * hidden..(index + 1) * hidden].copy_from_slice(&row);
         }
         batch.x.upload_f32_at(cuda, 0, &host)?;
+        drop(embed_range);
         if let Some(per_layer) = per_layer.as_ref() {
+            let _range = nvtx_range!("per_layer_inputs [{n} rows]");
             load_per_layer_inputs_batch(&gemm, batch, per_layer, tokens, eps)?;
         }
 
         for (index, layer) in layers.iter_mut().enumerate().take(owned_end) {
+            let _layer = nvtx_range!("L{index} layer [{n} rows]");
+            let range = nvtx_range!("L{index} attn_norm [{n}x{hidden}]");
             rmsnorm_rows(
                 cuda,
                 &mut batch.normed,
@@ -415,9 +422,12 @@ impl DeviceModel {
                 hidden,
                 n,
             )?;
+            drop(range);
             if let Some(conv) = &mut layer.short_conv {
+                let _range = nvtx_range!("L{index} shortconv [{n} rows]");
                 run_shortconv_batch(&gemm, batch, conv)?;
             } else if let Some(dn) = &mut layer.delta_net {
+                let _range = nvtx_range!("L{index} delta_net [{n} rows]");
                 run_delta_net_batch(&gemm, batch, dn, eps)?;
             } else {
                 let attention = layer.attention.as_ref().ok_or_else(|| {
@@ -433,6 +443,7 @@ impl DeviceModel {
                     attention,
                     cache,
                     AttentionArgs {
+                        layer: index,
                         start_pos,
                         eps,
                         softcap: *attn_logit_softcap,
@@ -442,6 +453,7 @@ impl DeviceModel {
                 )?;
             }
 
+            let range = nvtx_range!("L{index} attn_residual [{n}x{hidden}]");
             if let Some(post) = &layer.post_attn_norm {
                 rmsnorm_rows(cuda, &mut batch.branch, &batch.proj, post, eps, hidden, n)?;
                 residual_add(cuda, &mut batch.x, &batch.branch, *residual_scale)?;
@@ -451,7 +463,9 @@ impl DeviceModel {
             if layer.gemma4_round {
                 round_bf16_n(cuda, &mut batch.x, n * hidden)?;
             }
+            drop(range);
 
+            let range = nvtx_range!("L{index} ffn_norm [{n}x{hidden}]");
             rmsnorm_rows(
                 cuda,
                 &mut batch.normed,
@@ -464,7 +478,9 @@ impl DeviceModel {
             if layer.gemma4_round {
                 round_bf16_n(cuda, &mut batch.normed, n * hidden)?;
             }
-            run_ffn_batch(&gemm, batch, layer)?;
+            drop(range);
+            run_ffn_batch(&gemm, batch, layer, index)?;
+            let _range = nvtx_range!("L{index} ffn_residual [{n}x{hidden}]");
             if layer.gemma4_round {
                 finish_gemma4_layer(&gemm, batch, layer, per_layer.as_ref(), index, eps)?;
             } else if let Some(post) = &layer.post_ffn_norm {
@@ -497,10 +513,13 @@ impl DeviceModel {
         let hidden = dims.hidden;
         let eps = *rms_epsilon;
         // Norm, then the n = 1 decode matvec.
+        let range = nvtx_range!("output_norm [1x{hidden}]");
         batch
             .last
             .copy_device_range(cuda, &batch.last, 0, &batch.x, (n - 1) * hidden, hidden)?;
         rmsnorm(cuda, &mut scratch.norm, &batch.last, output_norm, eps)?;
+        drop(range);
+        let _range = nvtx_range!("lm_head [1x{hidden}->{}]", output.rows);
         matvec_selected(
             cuda,
             blas,
@@ -522,6 +541,18 @@ impl DeviceModel {
         scratch.logits.download(cuda, &mut scratch.host_logits)?;
         *pos += n;
         Ok(scratch.host_logits.clone())
+    }
+}
+
+/// `model.layers.17.mlp.up_proj.weight` as `L17 mlp.up_proj`, for range labels.
+fn range_name(weight: &str) -> String {
+    let short = weight.strip_suffix(".weight").unwrap_or(weight);
+    match short
+        .strip_prefix("model.layers.")
+        .and_then(|rest| rest.split_once('.'))
+    {
+        Some((layer, op)) => format!("L{layer} {op}"),
+        None => short.to_string(),
     }
 }
 
@@ -771,6 +802,7 @@ impl Gemm<'_> {
             xsc2,
         } = scratch;
         let (rows, cols) = (weight.rows, weight.cols);
+        let _range = nvtx_range!("{} [{n}x{cols}->{rows}]", range_name(&weight.name));
         if x.len() < n * cols {
             return Err(shape(
                 &weight.name,
@@ -1018,7 +1050,12 @@ fn scales_of(weight: &Resident) -> Result<&DeviceBuffer, DeviceError> {
 /// The FFN half of a layer over the whole batch: up, gate, gated activation,
 /// down. A Gemma 4 layer rounds to BF16 after each stage, as the per-token path
 /// does.
-fn run_ffn_batch(gemm: &Gemm, batch: &mut Batch, layer: &DeviceLayer) -> Result<(), DeviceError> {
+fn run_ffn_batch(
+    gemm: &Gemm,
+    batch: &mut Batch,
+    layer: &DeviceLayer,
+    index: usize,
+) -> Result<(), DeviceError> {
     let n = batch.n;
     let ffn = layer
         .ffn
@@ -1035,8 +1072,10 @@ fn run_ffn_batch(gemm: &Gemm, batch: &mut Batch, layer: &DeviceLayer) -> Result<
     } = batch;
     let cuda = gemm.cuda;
     let wide = n * ffn.width;
+    let _ffn = nvtx_range!("L{index} ffn [{n} rows]");
     gemm.project(scratch, &ffn.up, normed, up, n)?;
     gemm.project(scratch, &ffn.gate, normed, ffn_gate, n)?;
+    let range = nvtx_range!("L{index} ffn_activation [{n}x{}]", ffn.width);
     if layer.gemma4_round {
         round_bf16_n(cuda, up, wide)?;
         round_bf16_n(cuda, ffn_gate, wide)?;
@@ -1045,6 +1084,7 @@ fn run_ffn_batch(gemm: &Gemm, batch: &mut Batch, layer: &DeviceLayer) -> Result<
     if layer.gemma4_round {
         round_bf16_n(cuda, act, wide)?;
     }
+    drop(range);
     gemm.project(scratch, &ffn.down, act, down, n)?;
     if layer.gemma4_round {
         round_bf16_n(cuda, down, n * ffn.down.rows)?;
@@ -1315,6 +1355,7 @@ fn run_delta_net_batch(
 }
 
 struct AttentionArgs {
+    layer: usize,
     start_pos: usize,
     eps: f32,
     softcap: f32,
@@ -1375,6 +1416,7 @@ fn run_attention_batch(
     let cuda = gemm.cuda;
     let n = batch.n;
     let AttentionArgs {
+        layer,
         start_pos,
         eps,
         softcap,
@@ -1429,6 +1471,7 @@ fn run_attention_batch(
             ));
         }
     }
+    let bias_range = nvtx_range!("L{layer} qkv_bias [{n} rows]");
     if let Some(bias) = &attention.q_bias {
         add_bias_rows(cuda, q, bias, n, q_dim)?;
     }
@@ -1438,9 +1481,11 @@ fn run_attention_batch(
     if let Some(bias) = &attention.v_bias {
         add_bias_rows(cuda, v, bias, n, kv_stride)?;
     }
+    drop(bias_range);
 
     // Per-head norms into the *_normed buffers; a layer without one copies its
     // projection through so RoPE and the store have a single source.
+    let norm_range = nvtx_range!("L{layer} qk_norm [{n}x{}]", n_head + attention.kv_heads);
     match &attention.q_norm {
         Some(norm) => rmsnorm_rows(cuda, q_normed, q, norm, eps, attention.head_dim, n * n_head)?,
         None => q.copy_device_range(cuda, q_normed, 0, q, 0, n * q_dim)?,
@@ -1457,6 +1502,8 @@ fn run_attention_batch(
         )?,
         None => k.copy_device_range(cuda, k_normed, 0, k, 0, n * kv_stride)?,
     }
+    drop(norm_range);
+    let rope_range = nvtx_range!("L{layer} rope [{n}x{}]", n_head + attention.kv_heads);
     if attention.apply_rope && attention.rope_half > 0 {
         apply_rope_rows(
             cuda,
@@ -1481,10 +1528,12 @@ fn run_attention_batch(
             n,
         )?;
     }
+    drop(rope_range);
 
     // The weightless V head norm runs through the per-head kernel with a vector
     // of ones; the cache stores its output.
     if let (Some(ones), Some(v_normed)) = (&attention.v_ones, v_normed.as_mut()) {
+        let _range = nvtx_range!("L{layer} v_norm [{n}x{}]", attention.kv_heads);
         rmsnorm_rows(
             cuda,
             v_normed,
@@ -1501,6 +1550,15 @@ fn run_attention_batch(
     };
 
     let path = choose_attention_path(cuda, attention, cache, start_pos, n, n_head, untiled)?;
+    let path_name = match path {
+        AttentionPath::Tiled => "tiled",
+        AttentionPath::BatchRows => "batch_rows",
+        AttentionPath::PerRow => "per_row",
+    };
+    let attn_range = nvtx_range!(
+        "L{layer} attn {path_name} [{n}x{n_head}h d{}]",
+        attention.head_dim
+    );
     match path {
         AttentionPath::Tiled => {
             let DeviceKvStorage::F16 {
@@ -1663,7 +1721,9 @@ fn run_attention_batch(
             )?;
         }
     }
+    drop(attn_range);
 
+    let gate_range = nvtx_range!("L{layer} attn_gate [{n}x{q_dim}]");
     if let Some(gate_weight) = &attention.gate {
         gemm.project(scratch, gate_weight, normed, gate, n)?;
     }
@@ -1679,6 +1739,7 @@ fn run_attention_batch(
             attention.gate_per_head,
         )?;
     }
+    drop(gate_range);
     gemm.project(scratch, &attention.wo, attn, proj, n)
 }
 

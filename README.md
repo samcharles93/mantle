@@ -121,6 +121,10 @@ mantle inspect -m "$MANTLE_MODELS_DIR/Inkling-2-Mini.mcf" | head -20
 mantle show -m "$MANTLE_MODELS_DIR/Inkling-2-Mini.mcf"
 ```
 
+## Profiling
+
+See [docs/profiling.md](docs/profiling.md) for `nsys` and `ncu` on the CUDA path and for comparing against llama.cpp.
+
 ## Checks & tests
 
 ```sh

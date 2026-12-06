@@ -86,6 +86,8 @@ use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::{self, LoadError, LoadOptions};
 use mantle_engine::model::Mat;
 use mantle_engine::profile::Phase;
+
+use crate::nvtx::{self, nvtx_range};
 use mantle_engine::runtime::{
     ConvKernel, DeltaNetLayer, Instance, Layer, LoadedVec, MoELayer, Weight, largest_context_within,
 };
@@ -1930,9 +1932,13 @@ impl DeviceModel {
         }
 
         let _token = PhaseScope::new(cuda, Phase::Token);
+        let _decode = nvtx_range!("decode token");
 
         for (index, layer) in layers.iter_mut().enumerate().skip(first) {
+            nvtx::set_layer(index);
+            let _layer = nvtx_range!("L{index} layer [1 row]");
             let _p = PhaseScope::new(cuda, Phase::AttnNorm);
+            let _n = nvtx_range!("L{index} attn_norm [1x{}]", dims.hidden);
             rmsnorm(
                 cuda,
                 &mut scratch.norm,
@@ -1940,9 +1946,11 @@ impl DeviceModel {
                 &layer.attn_norm,
                 *rms_epsilon,
             )?;
+            drop(_n);
             drop(_p);
 
             let _p = PhaseScope::new(cuda, Phase::Attention);
+            let _n = nvtx_range!("L{index} attn_block [1x{}]", dims.hidden);
             if let Some(conv) = &mut layer.short_conv {
                 run_shortconv(cuda, blas, scratch, conv, *int8_decode)?;
             } else if let Some(dn) = &mut layer.delta_net {
@@ -1970,9 +1978,11 @@ impl DeviceModel {
             }
             // The short-conv block has no phase of its own: it stands in for the
             // attention block and is timed as one.
+            drop(_n);
             drop(_p);
 
             let _p = PhaseScope::new(cuda, Phase::PostAttnResidual);
+            let _n = nvtx_range!("L{index} attn_residual [1x{}]", dims.hidden);
             // Sandwich post-attention norm, then the residual.
             if let Some(post) = &layer.post_attn_norm {
                 rmsnorm(cuda, &mut scratch.norm2, &scratch.proj, post, *rms_epsilon)?;
@@ -1983,9 +1993,11 @@ impl DeviceModel {
             if layer.gemma4_round {
                 round_bf16_n(cuda, &mut scratch.x, dims.hidden)?;
             }
+            drop(_n);
             drop(_p);
 
             let _p = PhaseScope::new(cuda, Phase::FfnNorm);
+            let _n = nvtx_range!("L{index} ffn_norm [1x{}]", dims.hidden);
             rmsnorm(
                 cuda,
                 &mut scratch.norm,
@@ -1996,10 +2008,12 @@ impl DeviceModel {
             if layer.gemma4_round {
                 round_bf16_n(cuda, &mut scratch.norm, dims.hidden)?;
             }
+            drop(_n);
             drop(_p);
 
             if layer.gemma4_round {
                 let _p = PhaseScope::new(cuda, Phase::Ffn);
+                let _n = nvtx_range!("L{index} ffn_block [1x{}]", dims.hidden);
                 run_gemma4_ffn_block(
                     cuda,
                     blas,
@@ -2012,9 +2026,11 @@ impl DeviceModel {
                     *int8_decode,
                     Some(&mut *graphs),
                 )?;
+                drop(_n);
                 drop(_p);
             } else {
                 let _p = PhaseScope::new(cuda, Phase::Ffn);
+                let _n = nvtx_range!("L{index} ffn_block [1x{}]", dims.hidden);
                 let mut ran_routed = false;
                 match &mut layer.ffn {
                     DeviceFfn::HostRouted(routed) => {
@@ -2038,15 +2054,18 @@ impl DeviceModel {
                         Some(&mut *graphs),
                     )?;
                 }
+                drop(_n);
                 drop(_p);
 
                 let _p = PhaseScope::new(cuda, Phase::PostFfnResidual);
+                let _n = nvtx_range!("L{index} ffn_residual [1x{}]", dims.hidden);
                 if let Some(post) = &layer.post_ffn_norm {
                     rmsnorm(cuda, &mut scratch.norm, &scratch.proj, post, *rms_epsilon)?;
                     residual(cuda, &mut scratch.x, &mut scratch.norm, *residual_scale)?;
                 } else {
                     residual(cuda, &mut scratch.x, &mut scratch.proj, *residual_scale)?;
                 }
+                drop(_n);
                 drop(_p);
             }
 
@@ -2058,6 +2077,7 @@ impl DeviceModel {
         }
 
         let _p = PhaseScope::new(cuda, Phase::OutputNorm);
+        let _n = nvtx_range!("output_norm [1x{}]", dims.hidden);
         rmsnorm(
             cuda,
             &mut scratch.norm,
@@ -2065,9 +2085,11 @@ impl DeviceModel {
             output_norm,
             *rms_epsilon,
         )?;
+        drop(_n);
         drop(_p);
 
         let _p = PhaseScope::new(cuda, Phase::LmHead);
+        let _n = nvtx_range!("lm_head [1x{}->{}]", dims.hidden, dims.vocab);
         matvec_selected(
             cuda,
             blas,
@@ -2086,6 +2108,7 @@ impl DeviceModel {
         if *final_logit_softcap > 0.0 {
             logit_softcap(cuda, &mut scratch.logits, *final_logit_softcap)?;
         }
+        drop(_n);
         drop(_p);
 
         *model_pos += 1;
@@ -2327,6 +2350,7 @@ fn run_ffn(
     let gate = &ffn.gate;
     let width = ffn.width;
     let _p = PhaseScope::new(cuda, Phase::GateUp);
+    let _n = nvtx_range!("L{} gate_up [1x{hidden}->{width}]", nvtx::layer());
     let fused = up
         .cached_int8()
         .zip(gate.cached_int8())
@@ -2414,9 +2438,11 @@ fn run_ffn(
         round_bf16_n(cuda, &mut scratch.ffn_up, width)?;
         round_bf16_n(cuda, &mut scratch.ffn_gate, width)?;
     }
+    drop(_n);
     drop(_p);
 
     let _p = PhaseScope::new(cuda, Phase::FfnAct);
+    let _n = nvtx_range!("L{} ffn_act [{width}]", nvtx::layer());
     apply_activation_mul(
         cuda,
         layer.ffn_activation,
@@ -2428,9 +2454,11 @@ fn run_ffn(
     if layer.gemma4_round {
         round_bf16_n(cuda, &mut scratch.ffn_act, width)?;
     }
+    drop(_n);
     drop(_p);
 
     let _p = PhaseScope::new(cuda, Phase::Down);
+    let _n = nvtx_range!("L{} down [1x{width}->{hidden}]", nvtx::layer());
     matvec_selected(
         cuda,
         blas,
@@ -2445,6 +2473,7 @@ fn run_ffn(
     if layer.gemma4_round {
         round_bf16_n(cuda, &mut scratch.proj, hidden)?;
     }
+    drop(_n);
     drop(_p);
     Ok(())
 }
@@ -2866,6 +2895,11 @@ fn run_attention(
     let kv_heads = attention.kv_heads;
     let owns_kv = attention.owns_kv;
     let _p = PhaseScope::new(cuda, Phase::QkvProj);
+    let _n = nvtx_range!(
+        "L{} qkv_proj [1x{}->{q_dim}+{kv_stride}+{kv_stride}]",
+        nvtx::layer(),
+        attention.wq.cols
+    );
 
     // Fuse Wq|gate|Wk|Wv when every projection is cached int8 with a
     // common width. The fused kernel is bit-identical to four launches.
@@ -3046,9 +3080,15 @@ fn run_attention(
             add_vectors_n(cuda, &mut scratch.v, bias, kv_stride)?;
         }
     }
+    drop(_n);
     drop(_p);
 
     let _p = PhaseScope::new(cuda, Phase::QkNormRope);
+    let _n = nvtx_range!(
+        "L{} qk_norm_rope [{}+{kv_heads} heads]",
+        nvtx::layer(),
+        n_head
+    );
     // Per-head Q/K/V norms. The batched kernels keep their output in a
     // separate buffer; a layer without a norm copies its projection through
     // unchanged so the following ops have one source.
@@ -3152,8 +3192,14 @@ fn run_attention(
     // The KV store and the head pass are timed as one phase: the store writes
     // two rows, and splitting it would cost two more syncs per layer than the
     // number it reports is worth.
+    drop(_n);
     drop(_p);
     let _p = PhaseScope::new(cuda, Phase::AttnHeads);
+    let _n = nvtx_range!(
+        "L{} attn [{n_head}h d{}]",
+        nvtx::layer(),
+        attention.head_dim
+    );
     let cache_pos = pos % cache.cache_len;
     let start = if attention.window > 0 {
         pos.saturating_sub(attention.window - 1)
@@ -3257,9 +3303,16 @@ fn run_attention(
             attention.gate_per_head,
         )?;
     }
+    drop(_n);
     drop(_p);
 
     let _p = PhaseScope::new(cuda, Phase::OProj);
+    let _n = nvtx_range!(
+        "L{} o_proj [1x{}->{}]",
+        nvtx::layer(),
+        attention.wo.cols,
+        attention.wo.rows
+    );
     matvec_selected(
         cuda,
         blas,

@@ -20,6 +20,7 @@ mod ffi;
 mod graph;
 mod matvec;
 mod moe;
+mod nvtx;
 mod recurrent;
 mod vision;
 

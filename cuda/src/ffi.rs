@@ -16,6 +16,8 @@ pub(crate) const CUDA_MEMCPY_DEVICE_TO_HOST: i32 = 2;
 pub(crate) const CUDA_MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
 
 unsafe extern "C" {
+    pub(crate) fn mantleCudaNvtxPush(label: *const c_char) -> i32;
+    pub(crate) fn mantleCudaNvtxPop() -> i32;
     pub(crate) fn cudaGetDeviceCount(count: *mut i32) -> i32;
     pub(crate) fn cudaGetErrorString(code: i32) -> *const c_char;
     /// Returns and clears the runtime's last-error slot.
