@@ -2989,6 +2989,9 @@ mod tests {
     /// A single Q8 activation term against the f32-activation batch, with the
     /// two-term split beside it so the cost of the dropped residual is visible,
     /// and a different matrix to show the bound separates right from wrong.
+    ///
+    /// The row counts straddle the width at which the kernel switches to its
+    /// wider activation tile.
     #[test]
     fn single_term_activations_stay_within_the_q8_bound() {
         let cuda = Cuda::new().expect("cuda device");
@@ -2996,18 +2999,24 @@ mod tests {
             println!("single-term check skipped: no tensor-core support");
             return;
         }
-        let (rows, cols, n) = (192usize, 1024usize, 70usize);
-        let case = table_case(&cuda, nq4(32), rows, cols, 11);
-        let other = table_case(&cuda, nq4(32), rows, cols, 12);
+        for (format, n) in [(nq4(32), 70usize), (nq4(32), 300), (tq(64), 300)] {
+            single_term_case(&cuda, format, n);
+        }
+    }
+
+    fn single_term_case(cuda: &Cuda, format: TableFormat, n: usize) {
+        let (rows, cols) = (192usize, 1024usize);
+        let case = table_case(cuda, format, rows, cols, 11);
+        let other = table_case(cuda, format, rows, cols, 12);
         let x: Vec<f32> = (0..n * cols)
             .map(|i| (((i * 7919) % 2003) as f32 / 1001.5 - 1.0) * (1.0 + (i % 97) as f32 * 0.05))
             .collect();
         let d_x = cuda.alloc_from(&x).expect("x");
         let batch = |q: &DeviceBuffer, scales: &DeviceBuffer| {
             let mut y = cuda.alloc_f32(n * rows).expect("y");
-            quant_matvec_cached_batch(&cuda, q, scales, &d_x, &mut y, rows, n, cols, case.bpr)
+            quant_matvec_cached_batch(cuda, q, scales, &d_x, &mut y, rows, n, cols, case.bpr)
                 .expect("exact batch");
-            download(&cuda, &y, n * rows)
+            download(cuda, &y, n * rows)
         };
         let exact = batch(&case.cached_q, &case.cached_scales);
         let wrong = batch(&other.cached_q, &other.cached_scales);
@@ -3023,10 +3032,10 @@ mod tests {
                 (None, None)
             };
             quant_matvec_table_batch_mma_hilo(
-                &cuda,
+                cuda,
                 &case.q,
                 &case.scales,
-                nq4(32),
+                format,
                 &d_x,
                 &mut xq,
                 &mut xsc,
@@ -3039,7 +3048,7 @@ mod tests {
                 case.bpr,
             )
             .expect("mma batch");
-            download(&cuda, &y, n * rows)
+            download(cuda, &y, n * rows)
         };
         let two = run(true);
         let one = run(false);
@@ -3048,7 +3057,7 @@ mod tests {
         let one_err = max_abs_diff(&one, &exact) / scale;
         let wrong_err = max_abs_diff(&one, &wrong) / scale;
         println!(
-            "relative to the largest output: two-term {two_err:.3e}, single-term {one_err:.3e}, wrong matrix {wrong_err:.3e}"
+            "{format:?} n{n} relative to the largest output: two-term {two_err:.3e}, single-term {one_err:.3e}, wrong matrix {wrong_err:.3e}"
         );
         assert!(
             one_err < 1e-2,

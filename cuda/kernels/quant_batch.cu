@@ -38,6 +38,8 @@
 
 #define MMA_HL_BM 64
 #define MMA_HL_BN 64
+#define MMA_Q8_BN 128 // the single-term kernel carries no residual tile, so it fits a wider one
+#define MMA_Q8_WIDE_MIN_ROWS 192
 #define MMA_HL_BK 64
 #define MMA_HL_KB (MMA_HL_BK / 32)
 #define MMA_HL_LDS MMA_HL_BK
@@ -97,6 +99,13 @@ __device__ __forceinline__ int qb_swizzle_64(int r, int col) {
     return col ^ ((r & 6) << 3);
 }
 
+__device__ __forceinline__ void qb_unpack_block4_levels(const uint4& qv, uint4& lo, uint4& hi) {
+    qb_unpack_s4x8_to_s8x8(qv.x, lo.x, lo.y);
+    qb_unpack_s4x8_to_s8x8(qv.y, lo.z, lo.w);
+    qb_unpack_s4x8_to_s8x8(qv.z, hi.x, hi.y);
+    qb_unpack_s4x8_to_s8x8(qv.w, hi.z, hi.w);
+}
+
 __device__ __forceinline__ void qb_unpack_block4_pair(const uint8_t* __restrict__ src16, uint4& lo, uint4& hi) {
     uint4 qv;
     if ((((uintptr_t)src16) & 15) == 0) {
@@ -110,18 +119,18 @@ __device__ __forceinline__ void qb_unpack_block4_pair(const uint8_t* __restrict_
         };
         qv = make_uint4(loadU32(0), loadU32(4), loadU32(8), loadU32(12));
     }
-    qb_unpack_s4x8_to_s8x8(qv.x, lo.x, lo.y);
-    qb_unpack_s4x8_to_s8x8(qv.y, lo.z, lo.w);
-    qb_unpack_s4x8_to_s8x8(qv.z, hi.x, hi.y);
-    qb_unpack_s4x8_to_s8x8(qv.w, hi.z, hi.w);
+    qb_unpack_block4_levels(qv, lo, hi);
 }
 
-__device__ __forceinline__ void qb_unpack_nq4_pair(const uint8_t* __restrict__ src16, uint4& lo, uint4& hi) {
-    const uint4 qv = *reinterpret_cast<const uint4*>(src16);
+__device__ __forceinline__ void qb_unpack_nq4_levels(const uint4& qv, uint4& lo, uint4& hi) {
     nq4_levels8(qv.x, lo.x, lo.y);
     nq4_levels8(qv.y, lo.z, lo.w);
     nq4_levels8(qv.z, hi.x, hi.y);
     nq4_levels8(qv.w, hi.z, hi.w);
+}
+
+__device__ __forceinline__ void qb_unpack_nq4_pair(const uint8_t* __restrict__ src16, uint4& lo, uint4& hi) {
+    qb_unpack_nq4_levels(*reinterpret_cast<const uint4*>(src16), lo, hi);
 }
 
 template <typename TableW>
@@ -208,6 +217,83 @@ __device__ __forceinline__ bool qb_fetch_block(const TqRawWeights& W, int row, i
     const uint8_t* super = W.q + ((size_t)row * W.supersPerRow + (gb >> 3)) * TQ_SUPER_BYTES;
     lo = tq_weights16(super, (gb & 7) << 1);
     hi = tq_weights16(super, ((gb & 7) << 1) | 1);
+    return true;
+}
+
+// `qb_fetch_block` in two halves, so a tile loader can issue the global loads
+// for the next k-tile before the current one is multiplied and unpack them
+// afterwards: `qb_raw_load` only reads memory, `qb_raw_finish` does the
+// arithmetic on what it read.
+struct QbRawBlock {
+    uint4 a;
+    uint4 b;
+    uint32_t meta;
+};
+
+__device__ __forceinline__ QbRawBlock qb_raw_load(const K4RawWeights& W, int row, int gb, int blocksPerRow) {
+    const size_t blk = (size_t)row * blocksPerRow + gb;
+    QbRawBlock r;
+    r.a = __ldg(reinterpret_cast<const uint4*>(W.q + blk * 16));
+    r.b = make_uint4(0, 0, 0, 0);
+    r.meta = (uint32_t)(__ldg(W.subScales + blk) & 0x3Fu) |
+             ((uint32_t)__ldg(W.superScales + (size_t)row * W.superBlocksPerRow + (gb >> 3)) << 8);
+    return r;
+}
+
+__device__ __forceinline__ bool qb_raw_finish(const K4RawWeights&, const QbRawBlock& r, float& scale, uint4& lo, uint4& hi) {
+    const uint32_t u6 = r.meta & 0xFFu;
+    const float super = qb_f16_to_f32((uint16_t)(r.meta >> 8));
+    if (super == 0.0f || u6 == 0) return false;
+    scale = super * (static_cast<float>(u6) * (1.0f / 32.0f));
+    qb_unpack_block4_levels(r.a, lo, hi);
+    return true;
+}
+
+__device__ __forceinline__ QbRawBlock qb_raw_load(const Q4RawWeights& W, int row, int gb, int blocksPerRow) {
+    const size_t blk = (size_t)row * blocksPerRow + gb;
+    QbRawBlock r;
+    r.a = __ldg(reinterpret_cast<const uint4*>(W.q + blk * 16));
+    r.b = make_uint4(0, 0, 0, 0);
+    r.meta = __ldg(W.scalesF16 + blk);
+    return r;
+}
+
+__device__ __forceinline__ bool qb_raw_finish(const Q4RawWeights&, const QbRawBlock& r, float& scale, uint4& lo, uint4& hi) {
+    const float sc = qb_f16_to_f32((uint16_t)r.meta);
+    if (sc == 0.0f) return false;
+    scale = sc;
+    qb_unpack_block4_levels(r.a, lo, hi);
+    return true;
+}
+
+__device__ __forceinline__ QbRawBlock qb_raw_load(const Nq4RawWeights& W, int row, int gb, int blocksPerRow) {
+    QbRawBlock r;
+    r.a = __ldg(reinterpret_cast<const uint4*>(W.q + ((size_t)row * blocksPerRow + gb) * 16));
+    r.b = make_uint4(0, 0, 0, 0);
+    r.meta = __ldg(W.scalesBf16 + (size_t)row * W.groupsPerRow + (gb >> W.groupShift));
+    return r;
+}
+
+__device__ __forceinline__ bool qb_raw_finish(const Nq4RawWeights&, const QbRawBlock& r, float& scale, uint4& lo, uint4& hi) {
+    scale = table_bf16_to_f32((uint16_t)r.meta);
+    qb_unpack_nq4_levels(r.a, lo, hi);
+    return true;
+}
+
+// The tq decode reads several fields per block, so it is done at load time.
+__device__ __forceinline__ QbRawBlock qb_raw_load(const TqRawWeights& W, int row, int gb, int) {
+    QbRawBlock r;
+    const uint8_t* super = W.q + ((size_t)row * W.supersPerRow + (gb >> 3)) * TQ_SUPER_BYTES;
+    r.a = tq_weights16(super, (gb & 7) << 1);
+    r.b = tq_weights16(super, ((gb & 7) << 1) | 1);
+    r.meta = __float_as_uint(qb_group_scale(W, row, gb));
+    return r;
+}
+
+__device__ __forceinline__ bool qb_raw_finish(const TqRawWeights&, const QbRawBlock& r, float& scale, uint4& lo, uint4& hi) {
+    scale = __uint_as_float(r.meta);
+    lo = r.a;
+    hi = r.b;
     return true;
 }
 
@@ -778,9 +864,53 @@ __global__ void __launch_bounds__(MMA_HL_THREADS) quant_matmul_mma_hilo_kernel(
                 mma_cp_async4(&xss2[stage][r][j], xv ? xsc2 + (size_t)gn * blocksPerRow + kb0 + j : xsc2, xv);
             }
         }
-        load_mma_w_stage<MMA_HL_BM, MMA_HL_BK, MMA_HL_KB, MMA_HL_LDS, MMA_HL_THREADS, true>(
-            W, ws[stage], wsc[stage], tid, mBase, kb0, rows, cols, blocksPerRow);
+        if constexpr (!kRawPacked<WType>) {
+            load_mma_w_stage<MMA_HL_BM, MMA_HL_BK, MMA_HL_KB, MMA_HL_LDS, MMA_HL_THREADS, true>(
+                W, ws[stage], wsc[stage], tid, mBase, kb0, rows, cols, blocksPerRow);
+        }
         asm volatile("cp.async.commit_group;\n" ::);
+    };
+
+    // Packed weights are decoded by the threads rather than copied, so their
+    // global loads are issued a k-tile ahead into registers and unpacked into
+    // shared memory once the current tile has been multiplied. Otherwise every
+    // tile would stall on memory before its first mma.
+    constexpr int W_ITEMS = (MMA_HL_BM * MMA_HL_KB + MMA_HL_THREADS - 1) / MMA_HL_THREADS;
+    QbRawBlock wpf[kRawPacked<WType> ? W_ITEMS : 1];
+    auto fetchW = [&](int kt) {
+        if constexpr (kRawPacked<WType>) {
+#pragma unroll
+            for (int i = 0; i < W_ITEMS; i++) {
+                const int c = tid + i * MMA_HL_THREADS;
+                const int gr = mBase + c / MMA_HL_KB;
+                const int gb = kt * MMA_HL_KB + c % MMA_HL_KB;
+                if (c < MMA_HL_BM * MMA_HL_KB && gr < rows && gb < blocksPerRow) {
+                    wpf[i] = qb_raw_load(W, gr, gb, blocksPerRow);
+                } else {
+                    wpf[i].a = make_uint4(0, 0, 0, 0);
+                    wpf[i].b = make_uint4(0, 0, 0, 0);
+                    wpf[i].meta = 0;
+                }
+            }
+        }
+    };
+    auto storeW = [&](int stage) {
+        if constexpr (kRawPacked<WType>) {
+#pragma unroll
+            for (int i = 0; i < W_ITEMS; i++) {
+                const int c = tid + i * MMA_HL_THREADS;
+                if (c >= MMA_HL_BM * MMA_HL_KB) continue;
+                const int r = c / MMA_HL_KB;
+                const int j = c % MMA_HL_KB;
+                float scale = 0.0f;
+                uint4 lo = make_uint4(0, 0, 0, 0);
+                uint4 hi = make_uint4(0, 0, 0, 0);
+                if (!qb_raw_finish(W, wpf[i], scale, lo, hi)) scale = 0.0f;
+                wsc[stage][r][j] = scale;
+                *reinterpret_cast<uint4*>(&ws[stage][r][qb_swizzle_64(r, j * 32)]) = lo;
+                *reinterpret_cast<uint4*>(&ws[stage][r][qb_swizzle_64(r, j * 32 + 16)]) = hi;
+            }
+        }
     };
 
     float acc[2][NI][4];
@@ -792,10 +922,13 @@ __global__ void __launch_bounds__(MMA_HL_THREADS) quant_matmul_mma_hilo_kernel(
             for (int e = 0; e < 4; e++) acc[mi][ni][e] = 0.0f;
 
     loadStage(0, 0);
+    fetchW(0);
+    storeW(0);
     for (int kt = 0; kt < nTiles; kt++) {
         const int s = kt & 1;
         if (kt + 1 < nTiles) {
             loadStage(s ^ 1, kt + 1);
+            fetchW(kt + 1);
             asm volatile("cp.async.wait_group 1;\n" ::);
         } else {
             asm volatile("cp.async.wait_group 0;\n" ::);
@@ -890,6 +1023,7 @@ __global__ void __launch_bounds__(MMA_HL_THREADS) quant_matmul_mma_hilo_kernel(
                 }
             }
         }
+        if (kt + 1 < nTiles) storeW(s ^ 1);
         __syncthreads();
     }
 
@@ -1000,10 +1134,19 @@ static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t*
     if (qe != cudaSuccess) return qe;
 
     if (!lo) {
-        dim3 grid(static_cast<unsigned>((static_cast<size_t>(rows) + MMA_HL_BM - 1) / MMA_HL_BM),
-                  static_cast<unsigned>((static_cast<size_t>(n) + MMA_HL_BN - 1) / MMA_HL_BN));
-        quant_matmul_mma_hilo_kernel<WType, MMA_HL_BN, false><<<grid, MMA_HL_THREADS, 0, stream>>>(
-            W, xq, xsc, nullptr, nullptr, y, rows, n, cols, blocksPerRow);
+        // A wide tile amortises the weight unpack over more activation rows, but
+        // wastes the padding when a chunk is only a few hundred rows.
+        if (n > MMA_Q8_WIDE_MIN_ROWS) {
+            dim3 grid(static_cast<unsigned>((static_cast<size_t>(rows) + MMA_HL_BM - 1) / MMA_HL_BM),
+                      static_cast<unsigned>((static_cast<size_t>(n) + MMA_Q8_BN - 1) / MMA_Q8_BN));
+            quant_matmul_mma_hilo_kernel<WType, MMA_Q8_BN, false><<<grid, MMA_HL_THREADS, 0, stream>>>(
+                W, xq, xsc, nullptr, nullptr, y, rows, n, cols, blocksPerRow);
+        } else {
+            dim3 grid(static_cast<unsigned>((static_cast<size_t>(rows) + MMA_HL_BM - 1) / MMA_HL_BM),
+                      static_cast<unsigned>((static_cast<size_t>(n) + MMA_HL_BN - 1) / MMA_HL_BN));
+            quant_matmul_mma_hilo_kernel<WType, MMA_HL_BN, false><<<grid, MMA_HL_THREADS, 0, stream>>>(
+                W, xq, xsc, nullptr, nullptr, y, rows, n, cols, blocksPerRow);
+        }
     } else if (n <= 32) {
         dim3 grid(static_cast<unsigned>((static_cast<size_t>(rows) + MMA_HL_BM - 1) / MMA_HL_BM),
                   static_cast<unsigned>((static_cast<size_t>(n) + 31) / 32));
