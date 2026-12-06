@@ -307,12 +307,13 @@ fn safetensors_index_blocks_path_traversal_and_symlink_escape() {
     let _ = fs::remove_dir_all(&root);
 }
 
-#[test]
-fn integrity_manifest_detects_metadata_header_and_weight_tampering() {
-    let dir = temp_dir("integrity-tamper");
-    let path = dir.join("model.mcf");
-
-    let mut writer = Writer::new(fs::File::create(&path).expect("create")).expect("writer");
+/// Writes a small container with an `integrity.v1` manifest (plus `extra` aux
+/// entries) to `path`; returns the manifest and the weights' file offset.
+fn write_integrity_container(
+    path: &std::path::Path,
+    extra: &[mcf::AuxEntryRecord],
+) -> (mcf::IntegrityManifest, u64) {
+    let mut writer = Writer::new(fs::File::create(path).expect("create")).expect("writer");
     writer
         .write_section(SectionType::HF_CONFIG_JSON, 1, br#"{"model_type":"qwen3"}"#)
         .expect("cfg");
@@ -342,7 +343,7 @@ fn integrity_manifest_detects_metadata_header_and_weight_tampering() {
         .write_section(SectionType::TENSOR_INDEX, TENSOR_INDEX_VERSION, &idx)
         .expect("write idx");
 
-    let readback = fs::File::open(&path).expect("readback");
+    let readback = fs::File::open(path).expect("readback");
     let manifest = mcf::build_integrity_from_file(
         &readback,
         writer.minor(),
@@ -350,11 +351,21 @@ fn integrity_manifest_detects_metadata_header_and_weight_tampering() {
         writer.sections(),
     )
     .expect("build integrity");
-    let aux = mcf::encode_integrity_aux_section(&manifest, None, &[]).expect("aux");
+    let aux = mcf::encode_integrity_aux_section(&manifest, None, extra).expect("aux");
     writer
         .write_section(SectionType::AUX_DATA, mcf::AUX_DATA_VERSION, &aux)
         .expect("write aux");
     writer.finalise().expect("finalise");
+
+    (manifest, off)
+}
+
+#[test]
+fn integrity_manifest_detects_metadata_header_and_weight_tampering() {
+    let dir = temp_dir("integrity-tamper");
+    let path = dir.join("model.mcf");
+
+    let (manifest, off) = write_integrity_container(&path, &[]);
 
     // 1) Clean container passes both Fast and Full verification (file-backed and mapped).
     let file_open = File::open(&path).expect("open");
@@ -419,5 +430,36 @@ fn integrity_manifest_detects_metadata_header_and_weight_tampering() {
         "wrong public key must fail"
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn integrity_verifies_with_an_aux_entry_of_unknown_kind() {
+    let dir = temp_dir("integrity-unknown-kind");
+    let path = dir.join("model.mcf");
+    let extra = [mcf::AuxEntryRecord {
+        name: "zz.future".to_string(),
+        kind: mcf::AuxKind::Bytes,
+        payload: vec![1, 2, 3],
+    }];
+    let (manifest, _) = write_integrity_container(&path, &extra);
+
+    // Rewrite the entry's kind byte to one this reader does not define, as a
+    // newer writer would. The kind byte sits 12 bytes before the name.
+    let mut bytes = fs::read(&path).expect("read");
+    let name_at = bytes
+        .windows(9)
+        .position(|w| w == b"zz.future")
+        .expect("entry name");
+    assert_eq!(bytes[name_at - 12], mcf::AuxKind::Bytes.to_u8());
+    bytes[name_at - 12] = 0x77;
+
+    let f = File::from_bytes(bytes).expect("open");
+    let report = mcf::verify_container(&f, mcf::VerifyMode::Full).expect("verify");
+    assert_eq!(report.status, mcf::IntegrityStatus::VerifiedFull);
+    assert_eq!(
+        report.root_digest.as_deref(),
+        Some(manifest.root_digest.as_str())
+    );
     let _ = fs::remove_dir_all(&dir);
 }

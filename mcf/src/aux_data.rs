@@ -22,19 +22,31 @@ pub const MAX_AUX_NAME_LEN: usize = 256;
 pub const MAX_AUX_ENTRIES: u32 = 1_024;
 
 /// Payload kind tag for one [`AuxData`] entry.
+///
+/// A kind this reader does not define parses as [`AuxKind::Unknown`] rather
+/// than failing the section, so a newer writer's entries do not stop older
+/// readers from finding the entries they do understand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
 pub enum AuxKind {
-    Json = 1,
-    Bytes = 2,
+    Json,
+    Bytes,
+    Unknown(u8),
 }
 
 impl AuxKind {
-    pub fn from_u8(value: u8) -> Option<Self> {
+    pub fn from_u8(value: u8) -> Self {
         match value {
-            1 => Some(Self::Json),
-            2 => Some(Self::Bytes),
-            _ => None,
+            1 => Self::Json,
+            2 => Self::Bytes,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Json => 1,
+            Self::Bytes => 2,
+            Self::Unknown(other) => other,
         }
     }
 }
@@ -64,8 +76,9 @@ pub struct AuxData<'a> {
 impl<'a> AuxData<'a> {
     /// Parses and validates an `AuxData` v1 payload.
     ///
-    /// Rejects unsupported versions, unsorted or duplicate entry names, unknown
-    /// kinds, non-zero reserved/padding bytes, and trailing bytes.
+    /// Rejects unsupported versions, unsorted or duplicate entry names, non-zero
+    /// reserved/padding bytes, and trailing bytes. Unknown kinds are kept as
+    /// [`AuxKind::Unknown`].
     pub fn parse(section: &'a [u8]) -> Result<Self> {
         if section.len() < AUX_DATA_HEADER_SIZE {
             return Err(McfError::Corrupt("auxdata header truncated"));
@@ -103,8 +116,7 @@ impl<'a> AuxData<'a> {
             if name_len == 0 || (name_len as usize) > MAX_AUX_NAME_LEN {
                 return Err(McfError::Corrupt("auxdata entry name length invalid"));
             }
-            let kind = AuxKind::from_u8(kind_raw)
-                .ok_or(McfError::Corrupt("auxdata entry kind invalid"))?;
+            let kind = AuxKind::from_u8(kind_raw);
             if reserved.iter().any(|&b| b != 0) {
                 return Err(McfError::Corrupt("auxdata entry reserved bytes non-zero"));
             }
@@ -200,6 +212,11 @@ pub fn encode_aux_data(entries: &[AuxEntryRecord]) -> Result<Vec<u8>> {
     out.extend_from_slice(&count.to_le_bytes());
 
     for entry in sorted {
+        if let AuxKind::Unknown(_) = entry.kind {
+            return Err(McfError::InvalidInput(
+                "mcf: auxdata entry kind is not defined by this writer",
+            ));
+        }
         if entry.name.is_empty() || entry.name.len() > MAX_AUX_NAME_LEN {
             return Err(McfError::InvalidInput(
                 "mcf: auxdata entry name length invalid",
@@ -209,7 +226,7 @@ pub fn encode_aux_data(entries: &[AuxEntryRecord]) -> Result<Vec<u8>> {
             .map_err(|_| McfError::InvalidInput("mcf: auxdata name too long"))?;
         let payload_len = entry.payload.len() as u64;
         out.extend_from_slice(&name_len.to_le_bytes());
-        out.push(entry.kind as u8);
+        out.push(entry.kind.to_u8());
         out.extend_from_slice(&[0u8; 3]);
         out.extend_from_slice(&payload_len.to_le_bytes());
         out.extend_from_slice(entry.name.as_bytes());
@@ -276,5 +293,48 @@ mod tests {
         let mut trailing = raw.clone();
         trailing.extend_from_slice(&[0; 8]);
         assert!(AuxData::parse(&trailing).is_err());
+    }
+
+    #[test]
+    fn unknown_kind_is_kept_and_known_entries_still_resolve() {
+        let raw = encode_aux_data(&[
+            AuxEntryRecord {
+                name: "a.json".into(),
+                kind: AuxKind::Json,
+                payload: b"{}".to_vec(),
+            },
+            AuxEntryRecord {
+                name: "b.future".into(),
+                kind: AuxKind::Bytes,
+                payload: vec![9; 5],
+            },
+        ])
+        .expect("encode");
+        // The kind byte of the second entry: header, first entry (16 + 6 name
+        // + 2 payload, padded to 24), then name_len.
+        let kind_at = AUX_DATA_HEADER_SIZE + 24 + 4;
+        assert_eq!(raw[kind_at], 2);
+        let mut future = raw.clone();
+        future[kind_at] = 0x77;
+        let parsed = AuxData::parse(&future).expect("unknown kind must not fail the section");
+        assert_eq!(parsed.get("a.json").unwrap().kind, AuxKind::Json);
+        let unknown = parsed.get("b.future").unwrap();
+        assert_eq!(unknown.kind, AuxKind::Unknown(0x77));
+        assert_eq!(unknown.payload, &[9; 5]);
+
+        // Structure is still checked around unknown entries.
+        let mut bad = future.clone();
+        bad[kind_at + 1] = 1;
+        assert!(AuxData::parse(&bad).is_err());
+
+        // This crate never writes a kind it does not define.
+        assert!(
+            encode_aux_data(&[AuxEntryRecord {
+                name: "x".into(),
+                kind: AuxKind::Unknown(0x77),
+                payload: vec![],
+            }])
+            .is_err()
+        );
     }
 }

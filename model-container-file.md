@@ -79,13 +79,17 @@ AuxDataHeader (8 bytes)
 
 AuxEntry (repeated EntryCount times, strictly ascending by Name UTF-8 bytes)
 - u32 NameLen    (1..=256)
-- u8  Kind       (1 = JSON, 2 = raw bytes)
+- u8  Kind       (1 = JSON, 2 = raw bytes; other values are reserved)
 - u8[3] Reserved (must be zero)
 - u64 PayloadLen
 - u8[NameLen]    Name (UTF-8)
 - u8[PayloadLen] Payload
 - u8[pad]        Zero padding to next 8-byte boundary (verified zero on read)
 ```
+
+Readers MUST NOT reject the section for an unrecognised `Kind`: they still apply every structural check above to
+that entry and skip it. Writers MUST only emit the kinds defined here. A standard entry whose `Kind` differs from
+the one listed below is an error for that entry.
 
 Standard entry names:
 
