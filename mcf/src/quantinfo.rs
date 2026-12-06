@@ -230,6 +230,24 @@ pub fn validate_quant_record(record: &QuantRecord) -> Result<()> {
                 return Err(McfError::Corrupt("invalid mxfp8 quant record"));
             }
         }
+        _ if method.is_nq() => {
+            let group = crate::nq::nq_group(method).unwrap_or(0);
+            if record.domain != weights
+                || u32::from(record.block_size) != group
+                || record.super_size != 0
+            {
+                return Err(McfError::Corrupt("invalid nq4 quant record"));
+            }
+        }
+        _ if method.is_tq() => {
+            let group = crate::tq::tq_group(method).unwrap_or(0);
+            if record.domain != weights
+                || u32::from(record.block_size) != group
+                || usize::from(record.super_size) != crate::tq::TQ_SUPER_SIZE
+            {
+                return Err(McfError::Corrupt("invalid tq quant record"));
+            }
+        }
         _ => {
             let Some((_, group)) = crate::gq::gq_params(method) else {
                 return Err(McfError::Corrupt("unknown quant method"));

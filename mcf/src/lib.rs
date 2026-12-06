@@ -42,6 +42,7 @@ mod integrity;
 mod le;
 mod modelinfo;
 mod native_experts;
+mod nq;
 mod parallel;
 mod quant_encode;
 mod quant_payload;
@@ -51,6 +52,7 @@ mod safetensors;
 mod section;
 mod sign;
 mod tensor_index;
+mod tq;
 mod uq;
 mod validate;
 mod writer;
@@ -99,6 +101,10 @@ pub use native_experts::{
     decode_to_f32 as decode_native_experts_to_f32, encode as encode_native_experts,
     layout_for as native_experts_layout,
 };
+pub use nq::{
+    NQ4_LEVELS, decode_nq_block, decode_nq_row, encode_nq_tensor, is_nq_dtype, nq_dtype, nq_group,
+    nq_name, nq_payload_layout_for,
+};
 pub use quant_encode::{
     encode_k_tensor, encode_q_tensor, k_dtype_for_bits, q_dtype_for_bits, quant_code_range,
 };
@@ -125,6 +131,11 @@ pub use tensor_index::{
     MAX_TENSOR_RANK, TENSOR_INDEX_ENTRY_SIZE, TENSOR_INDEX_FLAG_NAMES_UTF8,
     TENSOR_INDEX_FLAG_SORTED_BY_NAME, TENSOR_INDEX_HEADER_SIZE, TENSOR_INDEX_VERSION, TensorIndex,
     TensorIndexEntry, TensorIndexHeader, TensorIndexRecord, encode_tensor_index_section,
+};
+pub use tq::{
+    TQ_SUPER_BYTES, TQ_SUPER_SIZE, TQPayloadLayout, decode_tq_row, decode_tq_row_codes,
+    decode_tq_super, encode_tq_tensor, is_tq_dtype, tq_dtype, tq_group, tq_name,
+    tq_payload_layout_for,
 };
 pub use uq::{
     UQPayloadLayout, decode_uq_row, encode_uq_payload, encode_uq_tensor, is_uq_dtype, uq_bits,

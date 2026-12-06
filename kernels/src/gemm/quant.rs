@@ -323,6 +323,23 @@ pub fn build_quant_cache(w: &QuantMat<'_>) -> Result<BuiltQuantCache, String> {
                 }
             }
         }
+        crate::gemm::layout::Family::N | crate::gemm::layout::Family::T => {
+            let bpr = layout.blocks_per_row;
+            for r in 0..w.rows {
+                crate::gemm::layout::packed4_row_scales(
+                    &layout,
+                    w.raw,
+                    r,
+                    &mut scales[r * bpr..(r + 1) * bpr],
+                );
+                crate::gemm::layout::decode_row_codes(
+                    &layout,
+                    w.raw,
+                    r,
+                    &mut q[r * bpr * BLOCK..(r + 1) * bpr * BLOCK],
+                )?;
+            }
+        }
         crate::gemm::layout::Family::G => {
             for r in 0..w.rows {
                 for b in 0..layout.blocks_per_row {
@@ -1104,6 +1121,14 @@ pub fn dequantize_row(dst: &mut [f32], w: &QuantMat<'_>, row: usize) -> Result<(
     let blocks = layout.blocks_per_row;
     let mut scales = vec![0.0; blocks];
     packed4_row_scales(&layout, w.raw, row, &mut scales);
+    if matches!(layout.family, Family::N | Family::T) {
+        let mut codes = vec![0i8; blocks * BLOCK];
+        crate::gemm::layout::decode_row_codes(&layout, w.raw, row, &mut codes)?;
+        for (col, slot) in dst[..w.cols].iter_mut().enumerate() {
+            *slot = f32::from(codes[col]) * scales[col / BLOCK];
+        }
+        return Ok(());
+    }
     let width = layout.block_data_bytes;
     let start = layout.data_off + row * blocks * width;
     let data = &w.raw[start..start + blocks * width];
@@ -3374,5 +3399,132 @@ mod tests {
                 assert_eq!(v1[i].to_bits(), want1[i].to_bits(), "8x1 vnni lane {i}");
             }
         }
+    }
+
+    /// The table families (nq4, tq) reach the kernels only through the int8
+    /// cache, so the cache, `dequantize_row` and `mcf`'s own row decoder must
+    /// agree bit for bit, and the batched GEMM over the cache must match an
+    /// f32 product of the decoded weights within the activation quantisation
+    /// bound. 320 columns leave a ragged nq4-128 group and half a tq
+    /// super-block of padding.
+    #[test]
+    fn table_families_decode_and_multiply_through_the_int8_cache() {
+        let (rows, cols) = (37usize, 320usize);
+        let src: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as f32 / 8e6 - 1.0)
+            .collect();
+        let shape = [rows as u64, cols as u64];
+        let mut cases: Vec<(DType, Vec<u8>, Vec<f32>)> = Vec::new();
+        for group in [32, 64, 128] {
+            let (dtype, raw) = mcf::encode_nq_tensor(&src, rows, cols, group).expect("nq4");
+            let layout = mcf::nq_payload_layout_for(&shape, dtype).expect("layout");
+            let mut want = vec![0f32; rows * cols];
+            for r in 0..rows {
+                mcf::decode_nq_row(&raw, &layout, r, cols, &mut want[r * cols..(r + 1) * cols])
+                    .expect("decode");
+            }
+            cases.push((dtype, raw, want));
+        }
+        for group in [64, 128, 256] {
+            let (dtype, raw) = mcf::encode_tq_tensor(&src, rows, cols, group).expect("tq");
+            let layout = mcf::tq_payload_layout_for(&shape, dtype).expect("layout");
+            let mut want = vec![0f32; rows * cols];
+            for r in 0..rows {
+                mcf::decode_tq_row(&raw, &layout, r, cols, &mut want[r * cols..(r + 1) * cols])
+                    .expect("decode");
+            }
+            cases.push((dtype, raw, want));
+        }
+        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        for (dtype, raw, want) in &cases {
+            let w = QuantMat {
+                rows,
+                cols,
+                dtype: *dtype,
+                raw,
+                cache: None,
+                packed4x8: None,
+            };
+            let mut row = vec![0f32; cols];
+            let built = build_quant_cache(&w).expect("build cache");
+            let bpr = built.blocks_per_row;
+            for r in 0..rows {
+                dequantize_row(&mut row, &w, r).expect("dequantize");
+                assert_eq!(
+                    bits(&row),
+                    bits(&want[r * cols..(r + 1) * cols]),
+                    "{dtype} row {r}"
+                );
+                let from_cache: Vec<f32> = (0..cols)
+                    .map(|c| f32::from(built.q[r * bpr * 32 + c]) * built.scales[r * bpr + c / 32])
+                    .collect();
+                assert_eq!(bits(&from_cache), bits(&row), "{dtype} cache row {r}");
+            }
+            if !cpu::features().avx2 {
+                continue;
+            }
+            let cached = QuantMat {
+                cache: Some(QuantCacheRef {
+                    q: &built.q,
+                    scales: &built.scales,
+                    blocks_per_row: bpr,
+                }),
+                ..w
+            };
+            assert!(
+                can_batch_quant(&cached),
+                "{dtype} must batch over its cache"
+            );
+            let n = 3;
+            let x: Vec<f32> = (0..n * cols)
+                .map(|i| ((i * 7919) % 2003) as f32 / 1001.0 - 1.0)
+                .collect();
+            let mut got = vec![0f32; n * rows];
+            matmat_quant(&mut got, &cached, &x, n);
+            let mut worst = 0f64;
+            for t in 0..n {
+                for r in 0..rows {
+                    let (mut exact, mut mass) = (0f64, 0f64);
+                    for c in 0..cols {
+                        let p = f64::from(want[r * cols + c]) * f64::from(x[t * cols + c]);
+                        exact += p;
+                        mass += p.abs();
+                    }
+                    let err = (f64::from(got[t * rows + r]) - exact).abs() / mass.max(1e-30);
+                    worst = worst.max(err);
+                }
+            }
+            // q8 activations carry at most half a step in 127 per block.
+            assert!(
+                worst < 4e-3,
+                "{dtype}: GEMM error {worst:e} of the product mass"
+            );
+        }
+
+        // Discrimination: the nq4 payload read as uniform gq4 codes, the
+        // mistake a family mix-up would make, is far from the true decode.
+        let (_, raw, want) = &cases[0];
+        let gq4 = mcf::gq_dtype(4, 32).expect("gq4");
+        let mut misread = vec![0f32; cols];
+        dequantize_row(
+            &mut misread,
+            &QuantMat {
+                rows,
+                cols,
+                dtype: gq4,
+                raw,
+                cache: None,
+                packed4x8: None,
+            },
+            0,
+        )
+        .expect("misread");
+        let off: f32 = misread
+            .iter()
+            .zip(want)
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / want[..cols].iter().map(|v| v.abs()).sum::<f32>();
+        assert!(off > 0.5, "misreading nq4 as gq4 only moves the row {off}");
     }
 }

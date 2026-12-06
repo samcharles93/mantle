@@ -14,9 +14,10 @@ use mcf::{
     AUX_DATA_VERSION, DType, FLAG_TENSOR_DATA_ALIGNED64, File, Provenance, QUANT_BLOCK_SIZE,
     QUANT_INFO_VERSION, QUANT_SUPER_SIZE, QuantDomain, QuantRecord, Section, SectionType,
     TENSOR_INDEX_VERSION, TensorIndex, TensorIndexRecord, Writer, build_integrity_from_file,
-    encode_gq_tensor, encode_integrity_aux_section, encode_k_tensor, encode_q_tensor,
-    encode_quant_info_section, encode_tensor_index_section, encode_uq_tensor, expected_tensor_size,
-    extract_chat_template_sha256, gq_dtype, gq_name, read_integrity_metadata, uq_dtype_for_bits,
+    encode_gq_tensor, encode_integrity_aux_section, encode_k_tensor, encode_nq_tensor,
+    encode_q_tensor, encode_quant_info_section, encode_tensor_index_section, encode_tq_tensor,
+    encode_uq_tensor, expected_tensor_size, extract_chat_template_sha256, gq_dtype, gq_name,
+    nq_dtype, nq_name, read_integrity_metadata, tq_dtype, tq_name, uq_dtype_for_bits,
     validate_tensor_range, validate_tensor_store,
 };
 
@@ -150,7 +151,8 @@ pub struct QuantizeArgs {
     pub output: Option<PathBuf>,
 
     /// Quantization method: keep, k6, k4, k3, k2, q8, uqN, gqN or
-    /// gqN-{32,64,128} (gqN is gqN-128)
+    /// gqN-{32,64,128} (gqN is gqN-128), nq4-{32,64,128} (4-bit, non-uniform
+    /// levels) or tq-{64,128,256} (ternary, under 2 bits per weight)
     #[arg(long, default_value = "k4")]
     pub method: String,
 
@@ -325,6 +327,9 @@ pub(crate) fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeErr
     if trimmed.starts_with("gq") {
         return parse_gq_method(trimmed);
     }
+    if trimmed.starts_with("nq") || trimmed.starts_with("tq") {
+        return parse_table_method(trimmed);
+    }
 
     let lower = value.to_lowercase();
     if lower.starts_with("uq") {
@@ -398,6 +403,39 @@ fn parse_gq_method(name: &str) -> Result<QuantMethod, QuantizeError> {
     })
 }
 
+/// Parses the fixed-table families: `nq4-G` (G 32, 64 or 128) and `tq-G`
+/// (G 64, 128 or 256). The group is required: it sets the bits per weight,
+/// and there is no size-neutral default to pick for the caller.
+fn parse_table_method(name: &str) -> Result<QuantMethod, QuantizeError> {
+    let unsupported = || {
+        QuantizeError::invalid(format!(
+            "unsupported method {name:?} (use nq4-32, nq4-64, nq4-128, tq-64, tq-128 or tq-256)"
+        ))
+    };
+    let (family_part, group_part) = name.split_once('-').ok_or_else(unsupported)?;
+    let group: u32 = group_part.parse().map_err(|_| unsupported())?;
+    let (dtype, method_name, bits, family) = match family_part {
+        "nq4" => {
+            let dtype = nq_dtype(group).map_err(|_| unsupported())?;
+            (dtype, nq_name(dtype), 4, 'n')
+        }
+        "tq" => {
+            let dtype = tq_dtype(group).map_err(|_| unsupported())?;
+            (dtype, tq_name(dtype), 2, 't')
+        }
+        _ => return Err(unsupported()),
+    };
+    Ok(QuantMethod {
+        keep: false,
+        name: method_name.ok_or_else(unsupported)?,
+        dtype,
+        bits,
+        block_size: group,
+        super_size: if family == 't' { 256 } else { 0 },
+        family,
+    })
+}
+
 pub(crate) fn is_quantizable_dtype(dtype: DType) -> bool {
     matches!(
         dtype,
@@ -441,7 +479,7 @@ fn parse_recipe(value: &str) -> Result<Recipe, QuantizeError> {
 fn upgraded_method(base: &QuantMethod) -> Option<QuantMethod> {
     let name = match base.family {
         'x' => return None,
-        'k' if base.bits < 6 => "k6".to_string(),
+        'k' | 'n' | 't' if base.bits < 6 => "k6".to_string(),
         'g' if base.bits < 6 => format!("gq6-{}", base.block_size),
         _ => return None,
     };
@@ -947,7 +985,7 @@ pub(crate) fn quantize_tensor(
         return Err(QuantizeError::invalid("min-clip greater than max-clip"));
     }
 
-    if !matches!(method.family, 'q' | 'k' | 'u' | 'g') {
+    if !matches!(method.family, 'q' | 'k' | 'u' | 'g' | 'n' | 't') {
         return Err(QuantizeError::invalid("unsupported quantization family"));
     }
 
@@ -979,6 +1017,22 @@ pub(crate) fn quantize_tensor(
             if dtype != method.dtype {
                 return Err(QuantizeError::invalid(format!(
                     "gq dtype mismatch: method {}, encoded {}",
+                    method.name, dtype.0
+                )));
+            }
+            Ok((payload, min_clip, max_clip))
+        }
+        'n' | 't' => {
+            let encoded = if method.family == 'n' {
+                encode_nq_tensor(source, rows, cols, method.block_size)
+            } else {
+                encode_tq_tensor(source, rows, cols, method.block_size)
+            };
+            let (dtype, payload) =
+                encoded.map_err(|source| QuantizeError::tensor_mcf(name, source))?;
+            if dtype != method.dtype {
+                return Err(QuantizeError::invalid(format!(
+                    "{} dtype mismatch: encoded {}",
                     method.name, dtype.0
                 )));
             }
@@ -1097,6 +1151,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
     let mut quant_records: Vec<QuantRecord> = Vec::with_capacity(names.len());
     let mut quantized_bytes: u64 = 0;
 
+    let mut required_minor = 0u16;
     {
         let mut tensor_data =
             writer.begin_section(SectionType::TENSOR_DATA, QUANT_TENSOR_DATA_VERSION)?;
@@ -1176,6 +1231,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
             let offset = tensor_data.current_abs_offset()?;
             tensor_data.write_all(&payload)?;
 
+            required_minor = required_minor.max(out_dtype.min_minor());
             let tensor_index = records.len() as u32;
             records.push(TensorIndexRecord {
                 name: name.clone(),
@@ -1200,6 +1256,9 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
 
         tensor_data.end()?;
     }
+    // Raised from the dtypes actually written, kept ones included, so an
+    // older reader refuses only files whose tensors it cannot decode.
+    writer.require_minor(required_minor)?;
 
     if let Some(budget) = opts.effective_budget() {
         if quantized_bytes > budget {
@@ -1268,6 +1327,33 @@ mod tests {
         let method = parse_quant_method("UQ3").expect("uq3");
         assert_eq!(method.name, "uq3");
         assert_eq!(method.family, 'u');
+
+        let method = parse_quant_method("NQ4-64").expect("nq4-64");
+        assert_eq!(method.name, "nq4-64");
+        assert_eq!((method.family, method.block_size), ('n', 64));
+        assert_eq!(method.dtype, mcf::nq_dtype(64).unwrap());
+
+        let method = parse_quant_method("tq-256").expect("tq-256");
+        assert_eq!(method.name, "tq-256");
+        assert_eq!(
+            (method.family, method.block_size, method.super_size),
+            ('t', 256, 256)
+        );
+
+        // The group sets the size, so it is never implied.
+        for bad in ["nq4", "tq", "nq4-16", "tq-32", "nq3-32", "tq-x"] {
+            assert!(parse_quant_method(bad).is_err(), "{bad} must be refused");
+        }
+    }
+
+    /// The mixed recipe's upgrade must reach the table families too, or
+    /// `--recipe mixed` would quietly do nothing for them.
+    #[test]
+    fn mixed_recipe_upgrades_the_table_families() {
+        for base in ["nq4-32", "tq-128"] {
+            let method = parse_quant_method(base).expect("method");
+            assert_eq!(upgraded_method(&method).expect("upgrade").name, "k6");
+        }
     }
 
     /// `keep` copies a tensor unchanged, so one tensor can be quantised and the
@@ -1732,6 +1818,79 @@ mod tests {
             DType::Q8
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A container is raised to the header minor of the newest dtype it
+    /// writes, and only then: a k4 output stays v1.2 and readable by older
+    /// readers, an nq4 or tq output is v1.4, and every written quant record
+    /// passes the reader's validation.
+    #[test]
+    fn header_minor_follows_the_dtypes_written() {
+        let dir = std::env::temp_dir().join(format!("mantle-q-minor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("src.mcf");
+        let shape = [8u64, 256u64];
+        let bytes: Vec<u8> = (0..8 * 256)
+            .flat_map(|i| mcf::bf16_from_f32(((i * 37) % 101) as f32 / 50.0 - 1.0).to_le_bytes())
+            .collect();
+        let mut writer =
+            mcf::Writer::new(std::fs::File::create(&src).expect("create src")).expect("writer");
+        let mut data = writer
+            .begin_section(mcf::SectionType::TENSOR_DATA, 1)
+            .expect("begin");
+        let off = data.current_abs_offset().expect("off");
+        data.write_all(&bytes).expect("write");
+        data.end().expect("end data");
+        let records = vec![mcf::TensorIndexRecord {
+            name: "model.layers.0.mlp.up_proj.weight".to_string(),
+            dtype: DType::BF16,
+            shape: shape.to_vec(),
+            data_off: off,
+            data_size: bytes.len() as u64,
+        }];
+        let idx_bytes = encode_tensor_index_section(&records).expect("encode idx");
+        writer
+            .write_section(
+                mcf::SectionType::TENSOR_INDEX,
+                mcf::TENSOR_INDEX_VERSION,
+                &idx_bytes,
+            )
+            .expect("write idx");
+        writer.finalise().expect("finish src");
+
+        for (method, minor) in [("k4", 2u16), ("nq4-32", 4), ("tq-128", 4)] {
+            let dst = dir.join(format!("{method}.mcf"));
+            run(QuantizeArgs {
+                input_pos: None,
+                input: Some(src.clone()),
+                output_pos: None,
+                output: Some(dst.clone()),
+                method: method.to_string(),
+                recipe: "uniform".to_string(),
+                min_clip: None,
+                max_clip: None,
+                assignments: None,
+                codebooks: None,
+                budget_bytes: None,
+                no_integrity: false,
+            })
+            .unwrap_or_else(|err| panic!("quantize {method}: {err}"));
+            let out = mcf::File::map(&dst).expect("open dst");
+            assert_eq!(out.header().minor, minor, "{method}");
+            let quant = out
+                .section(mcf::SectionType::QUANT_INFO)
+                .expect("quant info");
+            let info = mcf::QuantInfo::parse(out.section_data(quant).expect("quant data"))
+                .expect("parse quant info");
+            let record = info.record(0).expect("record");
+            mcf::validate_quant_record(&record).unwrap_or_else(|err| panic!("{method}: {err}"));
+            assert_eq!(
+                DType(u16::from(record.method)),
+                parse_quant_method(method).unwrap().dtype
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

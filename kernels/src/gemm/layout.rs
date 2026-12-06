@@ -4,7 +4,10 @@
 //! and k* offsets are reproduced here because that crate does not publish
 //! them.
 
-use mcf::{DType, bf16_to_f32, fp16_to_f32, gq_payload_layout_for, quant_payload_size};
+use mcf::{
+    DType, NQ4_LEVELS, TQ_SUPER_BYTES, TQ_SUPER_SIZE, bf16_to_f32, decode_tq_super, fp16_to_f32,
+    gq_payload_layout_for, nq_payload_layout_for, quant_payload_size, tq_payload_layout_for,
+};
 
 /// Elements per quantization block.
 pub const BLOCK: usize = 32;
@@ -36,6 +39,12 @@ pub enum Family {
     K,
     /// Per-group bf16 scale (`gq*`).
     G,
+    /// Per-group bf16 scale and 4-bit indices into [`NQ4_LEVELS`] (`nq4-*`).
+    N,
+    /// Per-group bf16 scale and ternary codes in 52-byte super-blocks of 256
+    /// (`tq-*`). Blocks are not byte-aligned, so `block_data_bytes` is 0 and
+    /// codes come from [`decode_row_codes`].
+    T,
 }
 
 /// Small, plain data: `Copy` so a group of matrices can hold one layout each in
@@ -50,9 +59,9 @@ pub struct QuantLayout {
     pub scale_count: usize,
     pub sub_scale_off: usize,
     pub sub_scale_count: usize,
-    /// gq* only: columns per group.
+    /// gq*, nq4 and tq: columns per group.
     pub group: usize,
-    /// gq* only: groups per row.
+    /// gq*, nq4 and tq: groups per row.
     pub groups_per_row: usize,
     pub data_off: usize,
     pub data_bytes: usize,
@@ -78,16 +87,41 @@ pub fn quant_layout(
     if dtype.is_uq() {
         return Err("unsupported quant dtype".into());
     }
-    if dtype.is_gq() {
+    let to_usize = |v: u64| usize::try_from(v).map_err(|_| "quant payload too large".to_string());
+    if dtype.is_tq() {
         let shape = [rows as u64, cols as u64];
-        let layout = gq_payload_layout_for(&shape, dtype).map_err(|e| e.to_string())?;
+        let layout = tq_payload_layout_for(&shape, dtype).map_err(|e| e.to_string())?;
         if layout.total_bytes != raw_len as u64 {
             return Err("quant payload size mismatch".into());
         }
-        let to_usize =
-            |v: u64| usize::try_from(v).map_err(|_| "quant payload too large".to_string());
         return Ok(QuantLayout {
-            family: Family::G,
+            family: Family::T,
+            bits: 2,
+            blocks_per_row: to_usize(layout.blocks_per_row)?,
+            block_data_bytes: 0,
+            scale_off: to_usize(layout.scale_off)?,
+            scale_count: to_usize(layout.scale_bytes / 2)?,
+            sub_scale_off: 0,
+            sub_scale_count: 0,
+            group: layout.group as usize,
+            groups_per_row: to_usize(layout.groups_per_row)?,
+            data_off: to_usize(layout.data_off)?,
+            data_bytes: to_usize(layout.data_bytes)?,
+        });
+    }
+    if dtype.is_gq() || dtype.is_nq() {
+        let shape = [rows as u64, cols as u64];
+        let (layout, family) = if dtype.is_nq() {
+            (nq_payload_layout_for(&shape, dtype), Family::N)
+        } else {
+            (gq_payload_layout_for(&shape, dtype), Family::G)
+        };
+        let layout = layout.map_err(|e| e.to_string())?;
+        if layout.total_bytes != raw_len as u64 {
+            return Err("quant payload size mismatch".into());
+        }
+        return Ok(QuantLayout {
+            family,
             bits: layout.bits as usize,
             blocks_per_row: to_usize(layout.blocks_per_row)?,
             block_data_bytes: to_usize(layout.block_data_bytes)?,
@@ -222,7 +256,7 @@ pub fn packed4_row_scales(layout: &QuantLayout, raw: &[u8], row: usize, out: &mu
                 sb += 1;
             }
         }
-        Family::G => {
+        Family::G | Family::N | Family::T => {
             let gpr = layout.groups_per_row;
             let blocks_per_group = layout.group / 32;
             if blocks_per_group == 0 {
@@ -239,6 +273,58 @@ pub fn packed4_row_scales(layout: &QuantLayout, raw: &[u8], row: usize, out: &mu
                 g += 1;
             }
         }
+    }
+}
+
+/// Writes row `row`'s int8 codes for the table families (`nq4`, `tq`),
+/// `blocks_per_row * 32` of them, so a row times its block scales is the
+/// decoded weight. Other families decode with their own block readers.
+pub fn decode_row_codes(
+    layout: &QuantLayout,
+    raw: &[u8],
+    row: usize,
+    out: &mut [i8],
+) -> Result<(), String> {
+    let width = layout.blocks_per_row * 32;
+    let out = out
+        .get_mut(..width)
+        .ok_or_else(|| "row code buffer too short".to_string())?;
+    match layout.family {
+        Family::N => {
+            let start = layout.data_off + row * layout.blocks_per_row * 16;
+            let data = raw
+                .get(start..start + layout.blocks_per_row * 16)
+                .ok_or_else(|| "nq4 data out of range".to_string())?;
+            for (dst, src) in out
+                .as_chunks_mut::<32>()
+                .0
+                .iter_mut()
+                .zip(data.as_chunks::<16>().0)
+            {
+                for (pair, &byte) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+                    pair[0] = NQ4_LEVELS[usize::from(byte & 0x0F)];
+                    pair[1] = NQ4_LEVELS[usize::from(byte >> 4)];
+                }
+            }
+            Ok(())
+        }
+        Family::T => {
+            let supers = layout.blocks_per_row.div_ceil(8);
+            let start = layout.data_off + row * supers * TQ_SUPER_BYTES;
+            let data = raw
+                .get(start..start + supers * TQ_SUPER_BYTES)
+                .ok_or_else(|| "tq data out of range".to_string())?;
+            let mut codes = [0i8; TQ_SUPER_SIZE];
+            for (dst, src) in out
+                .chunks_mut(TQ_SUPER_SIZE)
+                .zip(data.as_chunks::<TQ_SUPER_BYTES>().0)
+            {
+                decode_tq_super(&mut codes, src);
+                dst.copy_from_slice(&codes[..dst.len()]);
+            }
+            Ok(())
+        }
+        _ => Err("row codes are only defined for the nq4 and tq families".into()),
     }
 }
 

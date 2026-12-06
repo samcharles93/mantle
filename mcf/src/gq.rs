@@ -80,6 +80,12 @@ pub struct GQPayloadLayout {
 pub fn gq_payload_layout_for(shape: &[u64], dtype: DType) -> Result<GQPayloadLayout> {
     let (bits, group) =
         gq_params(dtype).ok_or(McfError::InvalidInput("mcf: dtype is not a gq* dtype"))?;
+    group_layout(shape, bits, group)
+}
+
+/// Region layout shared by every family that stores one bf16 scale per group
+/// followed by `bits`-wide codes in 32-element blocks: gq* and nq4.
+pub(crate) fn group_layout(shape: &[u64], bits: u32, group: u32) -> Result<GQPayloadLayout> {
     let (rows, cols) = crate::quant_payload::quant_rows_cols(shape)?;
     if rows == 0 || cols == 0 {
         return Err(McfError::InvalidInput("mcf: invalid quant tensor shape"));

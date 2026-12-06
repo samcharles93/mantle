@@ -57,6 +57,32 @@ impl DType {
         crate::gq::is_gq_dtype(self)
     }
 
+    pub fn is_nq(self) -> bool {
+        crate::nq::is_nq_dtype(self)
+    }
+
+    pub fn is_tq(self) -> bool {
+        crate::tq::is_tq_dtype(self)
+    }
+
+    /// The lowest header minor version that defines this dtype. A writer
+    /// raises the header to the largest value over the dtypes it writes, so a
+    /// file that uses none of a version's dtypes stays readable by older
+    /// readers.
+    pub fn min_minor(self) -> u16 {
+        if self.is_nq() || self.is_tq() {
+            4
+        } else if matches!(self, Self::NVFP4 | Self::MXFP8) {
+            3
+        } else if self.is_gq() {
+            2
+        } else if self.is_uq() {
+            1
+        } else {
+            0
+        }
+    }
+
     /// Fixed element width in bytes for unquantized dtypes, or `None` for
     /// block-encoded / quantized payloads.
     pub fn element_size(self) -> Option<usize> {
@@ -90,6 +116,8 @@ impl DType {
                 | Self::NVFP4
                 | Self::MXFP8
         ) || self.is_gq()
+            || self.is_nq()
+            || self.is_tq()
     }
 }
 
@@ -97,6 +125,12 @@ impl fmt::Display for DType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some((bits, group)) = crate::gq::gq_params(*self) {
             return write!(f, "gq{bits}-{group}");
+        }
+        if let Some(group) = crate::nq::nq_group(*self) {
+            return write!(f, "nq4-{group}");
+        }
+        if let Some(group) = crate::tq::tq_group(*self) {
+            return write!(f, "tq-{group}");
         }
         match *self {
             Self::UNKNOWN => f.write_str("unknown"),

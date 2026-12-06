@@ -54,6 +54,12 @@ pub fn quant_payload_size(shape: &[u64], dtype: DType) -> Result<u64> {
     if dtype.is_gq() {
         return Ok(crate::gq::gq_payload_layout_for(shape, dtype)?.total_bytes);
     }
+    if dtype.is_nq() {
+        return Ok(crate::nq::nq_payload_layout_for(shape, dtype)?.total_bytes);
+    }
+    if dtype.is_tq() {
+        return Ok(crate::tq::tq_payload_layout_for(shape, dtype)?.total_bytes);
+    }
     if matches!(dtype, DType::NVFP4 | DType::MXFP8) {
         let format = match dtype {
             DType::MXFP8 => crate::ExpertFormat::MxFp8,

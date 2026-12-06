@@ -120,7 +120,7 @@ while continuing to read the rest of the container.
 ## Header Flags
 
 - FlagTensorDataAligned64 (bit 0): indicates quantized tensor payloads follow the 64-byte internal sub-region alignment
-  rules defined in this spec. Files that contain DTypeQ*, DTypeK*, DTypeUQ* or DTypeGQ* tensors MUST set this flag.
+  rules defined in this spec. Files that contain DTypeQ*, DTypeK*, DTypeUQ*, DTypeGQ*, DTypeNQ4 or DTypeTQ tensors MUST set this flag.
 
 ## Quantization (v1.0)
 
@@ -154,6 +154,8 @@ These unique identifiers bind `TensorDType` (for fast dispatch) to the QuantInfo
 | 0x81 | DTypeMXFP8 | Native block (v1.3) | E4M3 values, E8M0 scale per 32, rank 3 | Published MXFP8 expert weights. |
 | 0x60-0x66 | DTypeGQ (b=2..8, G=64) | Group (v1.2) | b-bit codes, bf16 scale per 64 columns | Symmetric group weights. |
 | 0x70-0x76 | DTypeGQ (b=2..8, G=128) | Group (v1.2) | b-bit codes, bf16 scale per 128 columns | Symmetric group weights. |
+| 0x90-0x92 | DTypeNQ4 (G=32, 64, 128) | Table (v1.4) | 4-bit indices into a fixed 16-level int8 table, bf16 scale per G columns | Non-uniform 4-bit weights without a stored codebook. |
+| 0xA0-0xA2 | DTypeTQ (G=64, 128, 256) | Ternary (v1.4) | codes in {-1, 0, 1}, five per byte, bf16 scale per G columns | Sub-2-bit weights (1.6875 to 1.875 bits per weight). |
 
 Within each gq* range the ID is `base + (b - 2)`, so 0x52 is 4-bit codes with group 32 and 0x72 is 4-bit codes with
 group 128. Method names are `gq<b>-<G>`.
@@ -174,6 +176,12 @@ The `nvfp4` and `mxfp8` dtypes (0x80, 0x81) are introduced in **v1.3** (header m
 `TensorDType` values when they must materialize those tensors; no earlier file changes meaning. A writer sets
 header minor 3 only for files that use them, so a container without these dtypes stays byte-identical to a v1.2
 writer.
+
+The `nq4` (0x90-0x92) and `tq` (0xA0-0xA2) families are introduced in **v1.4** (header minor version 4). The ID is
+the family base plus the group's position in its list, so 0x90 is `nq4-32`, 0x92 is `nq4-128` and 0xA1 is `tq-128`.
+Readers that predate them reject these `TensorDType` values when they must materialize those tensors; no earlier file
+changes meaning. A writer sets header minor 4 only for files that use them; in general a writer sets the header minor
+to the highest version that introduced a dtype it writes, kept tensors included.
 
 #### NVFP4 (0x80) and MXFP8 (0x81) payload layout
 
@@ -203,7 +211,7 @@ QuantInfo records carry a domain flag that selects reconstruction logic:
 
 Constraints:
 
-- q*, k*, uq* and gq* are restricted to DomainWeights.
+- q*, k*, uq*, gq*, nq4 and tq are restricted to DomainWeights.
 - int* supports DomainWeights and DomainActivations.
 
 ### 3) QuantInfo Section Payload (v1)
@@ -336,6 +344,52 @@ Reconstruction: `w = GroupScale[row, col / G] * code`.
 The QuantRecord for a gq* tensor has BlockSize = G and SuperSize = 0. Files containing `DTypeGQ*` MUST set
 `FlagTensorDataAligned64`.
 
+#### Family nq4 (Table, v1.4)
+
+Non-uniform 4-bit quantization: each weight is an unsigned 4-bit index into the fixed table `NQ4Levels`, times one
+bf16 scale per group of G columns (G = 32, 64 or 128). The table is part of the format and never stored:
+
+```
+NQ4Levels = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+```
+
+These are the levels of llama.cpp's IQ4_NL type. The region layout is gq4's:
+
+```
+[ Region 1: GroupScales ] (bfloat16 array, Count = rows * groupsPerRow)
+-> align64
+[ Region 2: Indices ] (per row, blocksPerRow blocks of 32 indices, 16 bytes each)
+```
+
+Index `2i` of a block is the low nibble of byte `i`, index `2i + 1` the high nibble. Indices past cols select the
+level nearest zero (index 8). Group scales may be negative, which mirrors the asymmetric table.
+
+Reconstruction: `w = GroupScale[row, col / G] * NQ4Levels[index]`.
+
+The QuantRecord for an nq4 tensor has BlockSize = G and SuperSize = 0.
+
+#### Family tq (Ternary, v1.4)
+
+Ternary quantization: each weight is -1, 0 or +1 times one bf16 scale per group of G columns (G = 64, 128 or 256).
+Codes are packed five to a byte in base 3 inside super-blocks of 256 columns.
+
+Let groupsPerRow = ceil(cols / G) and superBlocksPerRow = ceil(cols / 256).
+
+```
+[ Region 1: GroupScales ] (bfloat16 array, Count = rows * groupsPerRow)
+-> align64
+[ Region 2: SuperBlocks ] (per row, superBlocksPerRow super-blocks of 52 bytes each)
+```
+
+Element `e` (0..255) of a super-block is base-3 digit `e % 5` of byte `e / 5`, stored as `code + 1`, so its code is
+`((byte / 3^(e % 5)) % 3) - 1`. Bytes 0..50 hold five codes each and byte 51 holds element 255 alone. Writers emit
+bytes no greater than 242 and write code 0 for elements past cols; readers apply the digit formula to any byte, so
+decoding is total and deterministic.
+
+Reconstruction: `w = GroupScale[row, col / G] * code`.
+
+The QuantRecord for a tq tensor has BlockSize = G and SuperSize = 256.
+
 ### 5) Bit Packing
 
 General rules:
@@ -352,6 +406,8 @@ Packing by bit width:
   - item0 = low nibble (bits 0-3), item1 = high nibble (bits 4-7)
 - k6 (6-bit): tight stream, 4 items in 3 bytes (24 bits total).
 - uq* (b-bit): tight stream, unsigned, LSB first (e.g. uq4: 2 indices per byte, item0 = low nibble).
+- nq4 (4-bit): 2 unsigned indices per byte, item0 = low nibble.
+- tq (ternary): five base-3 digits per byte inside 52-byte super-blocks, as defined in the tq family above.
 
 For symmetric weights (q* and k*), quantized values are two's-complement signed integers within the bit width, and Z is
 always 0. Readers MUST decode the full range, including the most-negative code (for example, 4-bit codes span [-8, 7]).
@@ -379,6 +435,10 @@ the element's super-block and `idx` is the unsigned b-bit index.
 
 For gq* (v1.2): `w = S_group * q_val`, where `S_group` is the bf16 scale of the element's group of G columns.
 
+For nq4 (v1.4): `w = S_group * NQ4Levels[idx]`, with `idx` the unsigned 4-bit index.
+
+For tq (v1.4): `w = S_group * code`, with `code` in {-1, 0, 1}.
+
 Asymmetric activations (int*):
 
 ```
@@ -387,7 +447,8 @@ x = S_global * (q_val - Z_global)
 
 ### 7) Invariants
 
-1. For each row, if cols is not a multiple of 32, QuantData is padded with zeros to the next block boundary within that row.
+1. For each row, if cols is not a multiple of 32, QuantData is padded with zeros to the next block boundary within that row,
+   except where a family defines its own padding value (nq4 pads with index 8, tq with code 0).
 2. Offsets are derived at runtime using 64-byte alignment:
    OffsetN = (OffsetN-1 + SizeN-1 + 63) & ^63
 3. If DomainWeights and method is int*, the Zero field is omitted from the payload (Z is assumed 0).
