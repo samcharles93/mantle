@@ -182,6 +182,70 @@ fn lfm2_moe_aliases_and_router_flags() {
 }
 
 #[test]
+fn minicpm5_moe_aliases_and_routed_shape() {
+    // The published config.json spells four fields the loader reads under other
+    // names, sets `norm_topk_prob` by default, and nests its expert count under
+    // `n_routed_experts`, which is what makes the model look MoE at all.
+    let raw = br#"{
+        "model_type": "minicpm5_moe",
+        "architectures": ["MiniCPM5MoEForCausalLM"],
+        "n_routed_experts": 160,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 16,
+        "first_k_dense_replace": 1,
+        "moe_intermediate_size": 512,
+        "intermediate_size": 8192,
+        "routed_scaling_factor": 3.66,
+        "use_gated_attention": true
+    }"#;
+    let cfg = load_hf_config_bytes(raw).expect("load");
+    assert_eq!(cfg.num_experts, 160, "n_routed_experts is num_experts");
+    assert_eq!(cfg.num_shared_experts, 1);
+    assert_eq!(cfg.num_dense_layers, 1, "first_k_dense_replace");
+    assert_eq!(cfg.moe_intermediate_size, 512);
+    assert_eq!(
+        cfg.intermediate_size.0, 8192,
+        "the dense layer keeps its own"
+    );
+    assert_eq!(cfg.route_scale, 3.66);
+    assert!(cfg.attn_output_gate, "use_gated_attention");
+    assert!(cfg.norm_topk_prob, "an absent norm_topk_prob normalises");
+    assert!(has_moe(&cfg), "the routed shape has to be visible");
+
+    // An explicit value under the canonical name wins over the alias.
+    let raw = br#"{
+        "n_routed_experts": 160,
+        "num_experts": 8,
+        "first_k_dense_replace": 1,
+        "num_dense_layers": 3,
+        "use_gated_attention": false,
+        "attn_output_gate": true
+    }"#;
+    let cfg = load_hf_config_bytes(raw).expect("load");
+    assert_eq!(cfg.num_experts, 8);
+    assert_eq!(cfg.num_dense_layers, 3);
+    assert!(cfg.attn_output_gate);
+
+    // A re-saved checkpoint carries the derived per-layer list and drops the
+    // scalar: the leading dense run is the same information.
+    let raw = br#"{
+        "model_type": "minicpm5_moe",
+        "mlp_layer_types": ["dense", "sparse", "sparse", "sparse"]
+    }"#;
+    let cfg = load_hf_config_bytes(raw).expect("load");
+    assert_eq!(cfg.num_dense_layers, 1);
+
+    // A dense layer after a sparse one is not a leading run and the loader
+    // chooses the block by index, so it is refused rather than mis-routed.
+    let raw = br#"{"mlp_layer_types": ["dense", "sparse", "dense"]}"#;
+    let error = load_hf_config_bytes(raw).expect_err("a dense layer after a sparse one");
+    assert!(
+        format!("{error}").contains("mlp_layer_types[2]"),
+        "the refusal has to name the key it read and the layer: {error}"
+    );
+}
+
+#[test]
 fn detection_order_falcon_then_lfm_then_qwen_then_gemma() {
     for (model_type, want) in [
         ("falcon_h1", "falcon_h1"),
@@ -350,4 +414,64 @@ fn gemma3n_synthesis_preserves_existing_profiles() {
     let flat = cfg.rope_parameters.as_ref().expect("flat profile");
     assert!(flat.rope_type.is_empty());
     assert_eq!(flat.rope_theta, 0.0);
+}
+
+#[test]
+fn minicpm5_detection_covers_every_spelling() {
+    // `has_arch` is a substring test, so both the model_type spellings, both
+    // class names and the plain `minicpm5` family have to land on the spec.
+    for model_type in ["minicpm5_moe", "minicpm5", "MiniCPM5Moe"] {
+        let mut cfg = mantle_model::HFConfig {
+            model_type: model_type.to_string(),
+            num_experts: 160,
+            ..mantle_model::HFConfig::default()
+        };
+        assert_eq!(
+            detect_arch(&mut cfg).expect("minicpm5_moe").name,
+            "minicpm5_moe",
+            "{model_type}"
+        );
+    }
+    for arch in ["MiniCPM5MoeForCausalLM", "MiniCPM5MoEForCausalLM"] {
+        let mut cfg = mantle_model::HFConfig {
+            model_type: "minicpm5_moe".to_string(),
+            architectures: vec![arch.to_string()],
+            num_experts: 160,
+            ..mantle_model::HFConfig::default()
+        };
+        assert_eq!(
+            detect_arch(&mut cfg).expect("minicpm5_moe").name,
+            "minicpm5_moe",
+            "{arch}"
+        );
+    }
+
+    // The MoE allowlist has to admit it: without the exception the router field
+    // makes it an unsupported mixture-of-experts model.
+    let mut routed = mantle_model::HFConfig {
+        model_type: "minicpm5_moe".to_string(),
+        num_experts: 160,
+        ..mantle_model::HFConfig::default()
+    };
+    assert_eq!(
+        detect_arch(&mut routed).expect("allowed").name,
+        "minicpm5_moe"
+    );
+
+    // And the spec's own claims about the reference, which no fixture can see.
+    let spec = detect_arch(&mut routed).expect("spec");
+    assert_eq!(
+        spec.moe_router_score,
+        mantle_model::RouterScoreKind::ExactSigmoid,
+        "the reference computes torch.sigmoid on float32 logits"
+    );
+    assert_eq!(
+        spec.moe_router_norm_eps, 0.0,
+        "the reference divides by sum + 1e-20, which is the bare sum in f32"
+    );
+    assert_eq!(
+        spec.moe_expert_layout,
+        mantle_model::MoEExpertLayout::Separate
+    );
+    assert!(!spec.has_qk_norm, "no q/k norm in the checkpoint");
 }

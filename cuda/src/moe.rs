@@ -307,8 +307,8 @@ fn activate(
 /// CPU selector selects.
 ///
 /// Three divergences from [`mantle_ops::select_routed_experts`] remain, none
-/// reachable on a shipped model: a `top_k` above eight selects here where the CPU
-/// selector leaves its outputs untouched, the slot order is the kernel's
+/// reachable on a shipped model: a `top_k` above [`mantle_ops::MAX_TOP_K`]
+/// selects here where the CPU selector refuses, the slot order is the kernel's
 /// descending argmax rather than the CPU's insertion sort, which agree whenever
 /// two experts do not score exactly equal, and the weights are normalised by the
 /// plain sum where the CPU selector adds the architecture's `norm_eps`.

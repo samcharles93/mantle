@@ -27,12 +27,16 @@ impl RouterScore {
     }
 }
 
+/// The most experts one token can select. The loader refuses a config above
+/// it, so a wider router fails at load rather than routing to nothing.
+pub const MAX_TOP_K: usize = 16;
+
 /// Selects up to `top_k` experts for one token.
 ///
 /// The slot order is the reference runtime's insertion sort: descending by
-/// `score + bias`, the earlier expert first on a tie. A `top_k` above eight
-/// leaves the outputs untouched, preserving the reference runtime's
-/// behaviour; callers pre-fill zero weights and skip them.
+/// `score + bias`, the earlier expert first on a tie. A `top_k` above
+/// [`MAX_TOP_K`] is an error: leaving the outputs untouched would route the
+/// token through its shared expert alone, which is silent nonsense.
 ///
 /// `norm_eps` is added to the denominator before the weights are normalised.
 /// Some architectures' HF references divide by `sum + 1e-6`; the rest divide by
@@ -64,11 +68,13 @@ pub fn select_routed_experts(
             weights.len()
         ));
     }
-    if top_k > 8 {
-        return Ok(());
+    if top_k > MAX_TOP_K {
+        return Err(format!(
+            "ops: router selects {top_k} experts, above the {MAX_TOP_K} this selector holds"
+        ));
     }
-    let mut best_idx = [usize::MAX; 8];
-    let mut best_score = [-f32::MAX; 8];
+    let mut best_idx = [usize::MAX; MAX_TOP_K];
+    let mut best_score = [-f32::MAX; MAX_TOP_K];
     for (i, &logit) in logits.iter().enumerate() {
         let candidate = score.apply(logit) + bias[i];
         let mut pos = top_k;
@@ -209,22 +215,57 @@ mod tests {
     }
 
     #[test]
-    fn top_k_above_eight_leaves_the_outputs_untouched() {
-        let mut indices = [7usize; 9];
-        let mut weights = [0.5f32; 9];
-        select_routed_experts(
-            &[0.0; 10],
-            &[0.0; 10],
-            9,
+    fn top_k_above_the_cap_is_refused() {
+        let mut indices = [7usize; 17];
+        let mut weights = [0.5f32; 17];
+        let error = select_routed_experts(
+            &[0.0; 18],
+            &[0.0; 18],
+            17,
             8.0,
             0.0,
             RouterScore::FastSigmoid,
             &mut indices,
             &mut weights,
         )
+        .expect_err("a 17-way selection has nowhere to go");
+        assert!(error.contains("17"), "{error}");
+        // The outputs must not have been half-written on the way out.
+        assert_eq!(indices, [7usize; 17]);
+        assert_eq!(weights, [0.5f32; 17]);
+    }
+
+    #[test]
+    fn sixteen_way_selection_fills_every_slot() {
+        // MiniCPM5 selects 16 of 160. A cap of eight would leave all sixteen
+        // slots at their pre-filled sentinel and the block would contribute
+        // nothing.
+        let logits: Vec<f32> = (0..160).map(|i| i as f32 * 0.01).collect();
+        let mut indices = [usize::MAX; 16];
+        let mut weights = [0.0f32; 16];
+        select_routed_experts(
+            &logits,
+            &[0.0; 160],
+            16,
+            3.66,
+            0.0,
+            RouterScore::ExactSigmoid,
+            &mut indices,
+            &mut weights,
+        )
         .expect("router");
-        assert_eq!(indices, [7usize; 9]);
-        assert_eq!(weights, [0.5f32; 9]);
+        assert_eq!(
+            indices,
+            [
+                159, 158, 157, 156, 155, 154, 153, 152, 151, 150, 149, 148, 147, 146, 145, 144
+            ],
+            "the sixteen highest logits, descending"
+        );
+        let total: f32 = weights.iter().sum();
+        assert!(
+            (total - 3.66).abs() < 1e-4,
+            "the renormalised weights scale by the route factor, got {total}"
+        );
     }
 
     #[test]

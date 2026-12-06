@@ -16,8 +16,8 @@ use crate::error::ModelError;
 use crate::modelspec::{
     ArchSpec, afmoe_spec, falcon_h1_spec, gemma_spec, gemma3_conditional_spec, gemma3_spec,
     gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, inkling2_spec, lfm2_moe_spec,
-    lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec, llama_spec, mistral_spec, mistral3_spec,
-    qwen3_spec, qwen35_spec, smol_lm3_spec,
+    lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec, llama_spec, minicpm5_moe_spec,
+    mistral_spec, mistral3_spec, qwen3_spec, qwen35_spec, smol_lm3_spec,
 };
 
 /// Deserializes `T`, turning JSON `null` into `T::default()`.
@@ -327,6 +327,14 @@ pub struct HFConfig {
     /// which experts are selected.
     #[serde(default, deserialize_with = "null_or")]
     pub use_expert_bias: bool,
+    /// Group-limited routing: experts are split into `n_group` groups and only
+    /// the best `topk_group` groups are eligible. The shared router has no
+    /// groups, so the loader refuses a config that asks for more than one
+    /// rather than selecting from every expert.
+    #[serde(default, deserialize_with = "null_or")]
+    pub n_group: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub topk_group: i64,
     #[serde(default, deserialize_with = "null_or")]
     pub sliding_window: i64,
     #[serde(default)]
@@ -605,7 +613,49 @@ pub fn load_hf_config_bytes(raw: &[u8]) -> Result<HFConfig, ModelError> {
         cfg.hidden_size = cfg.block_dim;
     }
     finish_inkling_config(&mut cfg)?;
+    fold_mlp_layer_types(&mut cfg, &root)?;
     Ok(cfg)
+}
+
+/// Fills `num_dense_layers` from a per-layer `mlp_layer_types` list.
+///
+/// MiniCPM5's HF config class declares the feed-forward layout as a list and
+/// derives it from `first_k_dense_replace`; a re-saved checkpoint carries the
+/// list and drops the scalar. The loader chooses the routed block by index, so
+/// only a leading run of dense layers is expressible: a dense layer after a
+/// sparse one is refused rather than silently routed.
+fn fold_mlp_layer_types(cfg: &mut HFConfig, root: &Value) -> Result<(), ModelError> {
+    if cfg.num_dense_layers != 0 {
+        return Ok(());
+    }
+    let entries = |object: &Value| {
+        object
+            .get("mlp_layer_types")
+            .and_then(Value::as_array)
+            .cloned()
+    };
+    let Some(list) = entries(root).or_else(|| root.get("text_config").and_then(entries)) else {
+        return Ok(());
+    };
+    let mut dense = 0usize;
+    let mut sparse_seen = false;
+    for (layer, entry) in list.iter().enumerate() {
+        match entry.as_str() {
+            Some("dense") => {
+                if sparse_seen {
+                    return Err(ModelError::Json(format!(
+                        "mlp_layer_types[{layer}] is dense after a sparse layer; the loader \
+                         chooses the routed block by layer index and cannot express that layout"
+                    )));
+                }
+                dense += 1;
+            }
+            Some("sparse") => sparse_seen = true,
+            _ => {}
+        }
+    }
+    cfg.num_dense_layers = dense as i64;
+    Ok(())
 }
 
 /// True when the config names the Inkling-2 looped architecture.
@@ -700,10 +750,10 @@ fn fold_loop_config(object: &mut serde_json::Map<String, Value>) {
 /// Applies the config aliases to the raw JSON, on the top level and inside
 /// `text_config`.
 ///
-/// `routed_scaling_factor` is `route_scale` under another name, so it applies to
-/// every architecture. The rest are Inkling's, scoped to configs that name that
-/// architecture, so no other model's `intermediate_size` or `model_max_length`
-/// is reinterpreted.
+/// The first group renames a field that every architecture using that spelling
+/// means the same thing by. The rest are Inkling's, scoped to configs that name
+/// that architecture, so no other model's `intermediate_size` or
+/// `model_max_length` is reinterpreted.
 fn normalize_config_aliases(root: &mut Value) {
     let inkling = json_mentions_inkling2_loop(root);
     let Some(top) = root.as_object_mut() else {
@@ -712,6 +762,10 @@ fn normalize_config_aliases(root: &mut Value) {
     let mut text = top.get("text_config").and_then(Value::as_object).cloned();
     for object in std::iter::once(&mut *top).chain(text.as_mut()) {
         json_alias(object, "routed_scaling_factor", "route_scale");
+        json_alias(object, "n_routed_experts", "num_experts");
+        json_alias(object, "n_shared_experts", "num_shared_experts");
+        json_alias(object, "first_k_dense_replace", "num_dense_layers");
+        json_alias(object, "use_gated_attention", "attn_output_gate");
         if !inkling {
             continue;
         }
@@ -719,7 +773,6 @@ fn normalize_config_aliases(root: &mut Value) {
         json_alias(object, "sconv_kernel_size", "conv_kernel_size");
         json_alias(object, "intermediate_size", "moe_intermediate_size");
         json_alias(object, "sliding_window_size", "sliding_window");
-        json_alias(object, "n_routed_experts", "num_experts");
         json_alias(object, "hidden_act", "hidden_activation");
         fold_loop_config(object);
     }
@@ -892,6 +945,8 @@ fn merge_text_config_missing(cfg: &mut HFConfig, root: &Value) -> Result<(), Mod
 
     fill_int!(num_local_experts);
     fill_int!(num_experts);
+    fill_int!(n_group);
+    fill_int!(topk_group);
     fill_int!(n_expert);
     fill_int!(num_experts_per_tok);
     fill_int!(moe_num_experts);
@@ -1069,14 +1124,15 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
         model_type.contains(needle) || archs.iter().any(|arch| arch.contains(needle))
     };
 
-    // Most MoE models are rejected. AFMoE, Gemma4, Inkling and LFM2-MoE are
-    // explicit.
+    // Most MoE models are rejected. AFMoE, Gemma4, Inkling, LFM2-MoE and
+    // MiniCPM5-MoE are explicit.
     if has_moe(cfg)
         && !has_arch("afmoe")
         && !has_arch("gemma4")
         && !has_arch("inkling2_loop")
         && !has_arch("lfm2_moe")
         && !has_arch("lfm2moe")
+        && !has_arch("minicpm5")
     {
         return Err(ModelError::MoeUnsupported);
     }
@@ -1108,6 +1164,10 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
     }
     if has_arch("lfm") {
         return Ok(lfm2_spec());
+    }
+    if has_arch("minicpm5") {
+        // Covers `minicpm5_moe` and both spellings of the HF class name.
+        return Ok(minicpm5_moe_spec());
     }
     if has_arch("qwen3_5") {
         return Ok(qwen35_spec());

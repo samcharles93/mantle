@@ -509,6 +509,32 @@ pub fn llama_spec() -> ArchSpec {
     }
 }
 
+// ---- MiniCPM5 ----
+
+/// MiniCPM5-MoE naming: a Llama attention stack, a dense first layer and a
+/// DeepSeek-style routed block with one shared expert after it.
+///
+/// The query projection is the fused gated-attention width: `[2 * heads *
+/// head_dim, hidden]`, rows interleaved per head as `q_h | gate_h`. The loader
+/// splits it into two contiguous matrices when the payload is dense.
+pub fn minicpm5_moe_spec() -> ArchSpec {
+    let mut spec = llama_spec();
+    spec.name = "minicpm5_moe".to_string();
+    // The reference computes `torch.sigmoid` on float32 router logits.
+    spec.moe_router_score = RouterScoreKind::ExactSigmoid;
+    // The reference divides by `sum + 1e-20`, which is the bare sum in f32.
+    spec.moe_router_norm_eps = 0.0;
+    spec.names.moe_router = n("model.layers.%d.mlp.gate.weight");
+    spec.names.moe_expert_bias = n("model.layers.%d.mlp.gate.e_score_correction_bias");
+    spec.names.moe_shared_up = n("model.layers.%d.mlp.shared_experts.up_proj.weight");
+    spec.names.moe_shared_gate = n("model.layers.%d.mlp.shared_experts.gate_proj.weight");
+    spec.names.moe_shared_down = n("model.layers.%d.mlp.shared_experts.down_proj.weight");
+    spec.names.moe_expert_up = n2("model.layers.%d.mlp.experts.%d.up_proj.weight");
+    spec.names.moe_expert_gate = n2("model.layers.%d.mlp.experts.%d.gate_proj.weight");
+    spec.names.moe_expert_down = n2("model.layers.%d.mlp.experts.%d.down_proj.weight");
+    spec
+}
+
 // ---- LFM2 / LFM3 ----
 
 /// LFM2 naming: short-conv and attention hybrid.

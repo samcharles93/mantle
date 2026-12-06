@@ -1049,7 +1049,7 @@ fn ensure_supported_arch(spec: &ArchSpec) -> Result<(), LoadError> {
     match spec.name.as_str() {
         "llama" | "qwen3" | "mistral" | "smollm3" | "lfm2" | "lfm2_moe" | "lfm3" | "lfm3_vl"
         | "lfm3_omni" | "gemma3_text" | "gemma4" | "qwen3_5" | "granite" | "granitemoehybrid"
-        | "falcon_h1" | "inkling2_loop" => Ok(()),
+        | "falcon_h1" | "inkling2_loop" | "minicpm5_moe" => Ok(()),
         other => Err(LoadError::Unsupported(format!(
             "architecture {other} is outside the implemented text slice"
         ))),
@@ -3158,6 +3158,14 @@ pub(crate) fn load_moe_layer(
     } else {
         to_usize(cfg.num_experts_per_tok, "num_experts_per_tok")?
     };
+    if top_k > mantle_ops::MAX_TOP_K {
+        // Checked before the expert count, so a config that is wide on both
+        // reports the limit this build owns rather than the one it does not.
+        return Err(LoadError::Unsupported(format!(
+            "layer {layer}: num_experts_per_tok {top_k} is above the {} the shared router holds",
+            mantle_ops::MAX_TOP_K
+        )));
+    }
     if top_k > num_experts {
         return Err(LoadError::Shape {
             name: "config".to_string(),
@@ -3165,6 +3173,16 @@ pub(crate) fn load_moe_layer(
                 "layer {layer}: num_experts_per_tok {top_k} exceeds num_experts {num_experts}"
             ),
         });
+    }
+    if cfg.n_group > 1 || cfg.topk_group > 1 {
+        // Selecting inside a group of groups is a different router, not a flag
+        // on this one: the reference masks every group outside the best
+        // `topk_group` before its top-k. Ignoring it would pick different
+        // experts without failing.
+        return Err(LoadError::Unsupported(format!(
+            "layer {layer}: group-limited routing (n_group {}, topk_group {}) is not implemented",
+            cfg.n_group, cfg.topk_group
+        )));
     }
     if !cfg.norm_topk_prob {
         return Err(LoadError::Unsupported(format!(

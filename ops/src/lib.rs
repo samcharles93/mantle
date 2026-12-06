@@ -51,6 +51,6 @@ pub use position::{RelativeBiasGeometry, log_scale_positions, relative_position_
 pub use reduce::hsum_avx2;
 pub use reduce::{dot, dot_scalar};
 pub use rope::{apply_rope, apply_rope_scalar};
-pub use routing::{RouterScore, select_routed_experts};
+pub use routing::{MAX_TOP_K, RouterScore, select_routed_experts};
 pub use softmax::softmax;
 pub use vision::{PreprocessConfig, process_images, process_video_frames};

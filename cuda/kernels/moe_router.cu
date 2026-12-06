@@ -8,7 +8,7 @@ extern "C" {
 //   raw[numExperts]        — router logits (post-matvec, in-place)
 //   bias[numExperts]       — additive selection bias (may be nullptr if biasLen==0)
 //   biasLen                — number of valid bias entries (rest treated as 0)
-//   k                      — number of experts to select (k <= 8)
+//   k                      — number of experts to select (k <= 16, mantle_ops::MAX_TOP_K)
 //   routeScale             — final weight scaling factor
 //   scoreMode              — 0 = fast sigmoid (RouterScore::FastSigmoid),
 //                            1 = exact sigmoid (RouterScore::ExactSigmoid)
