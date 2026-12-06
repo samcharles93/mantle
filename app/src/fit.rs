@@ -209,6 +209,7 @@ mod tests {
         };
         assert!(!cuda_plan(&report).contains("uploaded"));
         report.actual_resident_bytes = 1124 * mib;
-        assert!(cuda_plan(&report).contains("uploaded 1.10GiB for 1.00GiB planned"));
+        let plan = cuda_plan(&report);
+        assert!(plan.contains("uploaded 1.1GiB for 1GiB planned"), "{plan}");
     }
 }
