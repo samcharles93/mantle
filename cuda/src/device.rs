@@ -87,11 +87,10 @@ use crate::{
     deltanet_recurrent, gelu_mul_n, logit_softcap, mamba_depthwise_conv, quant_decode_dp4a,
     quant_decode_dp4a_multi, quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi,
     quant_decode_nq4_dp4a_multi, quant_decode_quantize_x, quant_matvec_int8_blocks,
-    quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_nq4_batch, quant_matvec_q4,
-    rmsnorm, rmsnorm_gated_heads, rmsnorm_rows, rmsnorm_rows_pair, round_bf16_n,
-    scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise, shortconv_depthwise_exact,
-    silu_f32_in_place_n, silu_mul_n, split_fused_q_gate, store_kv_pairs_f16,
-    store_kv_pairs_q8_row_broadcast,
+    quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_nq4, quant_matvec_q4, rmsnorm,
+    rmsnorm_gated_heads, rmsnorm_rows, rmsnorm_rows_pair, round_bf16_n, scale_f32_in_place,
+    scale_f32_in_place_n, shortconv_depthwise, shortconv_depthwise_exact, silu_f32_in_place_n,
+    silu_mul_n, split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
 };
 
 /// Errors from device loading and decoding.
@@ -696,11 +695,7 @@ impl Resident {
                     .scales
                     .as_ref()
                     .ok_or_else(|| shape(&self.name, "nq4 matrix has no scales"))?;
-                // shortcut: the f32-activation path runs the one-column batch
-                // kernel, whose fold order differs from the exact cached-int8
-                // kernel's. The default Fast decode and the prefill GEMM do not
-                // come here; exit when Exact decode needs bit parity for nq4.
-                quant_matvec_nq4_batch(
+                quant_matvec_nq4(
                     cuda,
                     &self.buffers.primary,
                     scales,
@@ -708,9 +703,8 @@ impl Resident {
                     x,
                     out,
                     self.rows,
-                    1,
-                    self.cols,
                     blocks_per_row,
+                    self.cols,
                 )?;
             }
         }
@@ -2152,7 +2146,7 @@ fn try_nq4_dp4a_group(
 
 /// Fuses 2..=4 raw-K4 or raw-nq4 matrices sharing one activation into a single
 /// DP4A launch.
-fn try_k4_dp4a_group(
+fn try_dp4a_group(
     cuda: &Cuda,
     mode: Int8Decode,
     pairs: &mut [(&Resident, &mut DeviceBuffer)],
@@ -2273,7 +2267,7 @@ fn run_ffn(
                 bpr,
             )?;
         }
-    } else if try_k4_dp4a_group(
+    } else if try_dp4a_group(
         cuda,
         mode,
         &mut [(up, &mut scratch.ffn_up), (gate, &mut scratch.ffn_gate)],
@@ -2519,7 +2513,7 @@ fn run_delta_net(
         .as_mut()
         .ok_or_else(|| unsupported("missing DeltaNet scratch buffers"))?;
 
-    if !try_k4_dp4a_group(
+    if !try_dp4a_group(
         cuda,
         mode,
         &mut [
@@ -2532,7 +2526,7 @@ fn run_delta_net(
         x_quant,
         x_scale,
     )? {
-        if try_k4_dp4a_group(
+        if try_dp4a_group(
             cuda,
             mode,
             &mut [(&dn.qkv_proj, &mut delta.qkv), (&dn.z_proj, &mut delta.z)],
@@ -2902,7 +2896,7 @@ fn run_attention(
         if let Some(wv) = &attention.wv {
             k4_pairs.push((wv, v));
         }
-        if !try_k4_dp4a_group(cuda, mode, &mut k4_pairs, norm, x_quant, x_scale)? {
+        if !try_dp4a_group(cuda, mode, &mut k4_pairs, norm, x_quant, x_scale)? {
             for (weight, out) in k4_pairs {
                 matvec_selected(
                     cuda, blas, mode, weight, out, norm, bf16_act, x_quant, x_scale,
@@ -6123,9 +6117,9 @@ mod tests {
                     want.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
                 );
 
-                // Exact decode runs the one-column batch kernel: a measured
-                // bound against the cached exact kernel, with the error a
-                // wrong weight would show beside it.
+                // Exact decode, which a one-token prefill also takes, is the
+                // cached exact kernel's fold over packed weights: bit-equal.
+                // A deliberately wrong output shows what the gate can see.
                 let exact = |weight: &super::Resident| {
                     let mut out = cuda.alloc_f32(rows).expect("out");
                     let mut bf16 = cuda.alloc_typed(crate::DType::BF16, cols).expect("bf16");
@@ -6144,20 +6138,19 @@ mod tests {
                 };
                 let exact_got = exact(&r_raw);
                 let exact_want = exact(&r_cached);
-                let scale = exact_want.iter().fold(1.0f32, |m, v| m.max(v.abs()));
                 let residual = exact_got
                     .iter()
                     .zip(&exact_want)
-                    .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()))
-                    / scale;
-                let wrong = exact_got.iter().zip(&exact_want).fold(0.0f32, |m, (a, b)| {
-                    m.max((a - (b * 0.9 + 0.1 * scale)).abs())
-                }) / scale;
+                    .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                let wrong = exact_got
+                    .iter()
+                    .zip(&exact_want)
+                    .fold(0.0f32, |m, (a, b)| m.max((a - (b * 0.9 + 0.1)).abs()));
                 println!(
                     "nq4-{group} exact: residual {residual:.3e}, wrong-input error {wrong:.3e}"
                 );
-                assert!(residual < 1e-5, "exact residual {residual}");
-                assert!(wrong > 100.0 * residual.max(1e-7));
+                assert_eq!(residual, 0.0);
+                assert!(wrong > 1e-3);
             }
         }
     }

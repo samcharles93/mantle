@@ -2082,6 +2082,43 @@ pub fn quant_decode_nq4_dp4a(
     quant_decode_nq4_dp4a_multi(cuda, &mut [segment], xq, xs, cols, blocks_per_row)
 }
 
+/// `y = W * x` for the raw nq4 layout with `f32` activations. Bit-identical to
+/// [`quant_matvec_int8_blocks`] on the int8 expansion of the same weights.
+pub fn quant_matvec_nq4(
+    cuda: &Cuda,
+    q_data: &DeviceBuffer,
+    scales_bf16: &DeviceBuffer,
+    group: usize,
+    x: &DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    blocks_per_row: usize,
+    cols: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaQuantMatVecNq4F32";
+    check_nq4_layout(OP, q_data, scales_bf16, group, rows, cols, blocks_per_row)?;
+    require(OP, x, cols, "x")?;
+    require(OP, y, rows, "y")?;
+    // SAFETY: the nq4 layout and activation lengths are checked above and the
+    // stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaQuantMatVecNq4F32(
+                q_data.u8_const(OP)?,
+                scales_bf16.u16_const(OP)?,
+                dim(OP, "group", group)?,
+                x.f32_const(OP)?,
+                y.f32_ptr(OP)?,
+                dim(OP, "rows", rows)?,
+                dim(OP, "blocks_per_row", blocks_per_row)?,
+                dim(OP, "cols", cols)?,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Raw nq4 batch with `f32` activations.
 pub fn quant_matvec_nq4_batch(
     cuda: &Cuda,
@@ -2632,6 +2669,7 @@ mod tests {
             (70, 576, 64, 40),
             (33, 256, 128, 17),
             (21, 70, 32, 3),
+            (45, 96, 32, 1),
         ] {
             let case = nq4_case(&cuda, rows, cols, group, 5);
             let other = nq4_case(&cuda, rows, cols, group, 6);
@@ -2691,7 +2729,11 @@ mod tests {
             assert_eq!(residual, 0.0, "f32 batch must equal the cached batch");
             assert!(wrong_err > 1e-2, "the gate must see a different matrix");
 
+            assert_eq!(case.nibbles_seen, 0xFFFF, "fixture must use all 16 levels");
             if !quant_batch_mma_supported(&cuda) || cols != case.bpr * 32 {
+                println!(
+                    "nq4 batch hilo {rows}x{cols} g{group} n{n}: skipped (no tensor-core support or ragged last block)"
+                );
                 continue;
             }
             let scratch = |len: usize| cuda.alloc_i8(len).expect("i8 scratch");
@@ -2745,6 +2787,105 @@ mod tests {
                 max_abs_diff(&got_hilo, &wrong)
             );
             assert_eq!(hilo_residual, 0.0, "hilo must equal the cached hilo");
+            assert!(
+                max_abs_diff(&got_hilo, &wrong) > 1e-2,
+                "the hilo gate must see a different matrix"
+            );
+        }
+    }
+
+    #[test]
+    fn nq4_exact_matvec_matches_cached_exact_matvec_bit_for_bit() {
+        let cuda = Cuda::new().expect("cuda device");
+        // 70 columns leave a partial last block; the others cover each group.
+        for (rows, cols, group) in [
+            (37usize, 64usize, 32u32),
+            (37, 576, 64),
+            (21, 70, 32),
+            (29, 1056, 128),
+        ] {
+            let case = nq4_case(&cuda, rows, cols, group, 7);
+            let other = nq4_case(&cuda, rows, cols, group, 8);
+            assert_eq!(case.nibbles_seen, 0xFFFF, "fixture must use all 16 levels");
+            let x: Vec<f32> = (0..cols)
+                .map(|i| ((i * 11 % 37) as f32 - 18.0) * 0.07)
+                .collect();
+            let d_x = cuda.alloc_from(&x).expect("x");
+            let mut want = cuda.alloc_f32(rows).expect("want");
+            quant_matvec_int8_blocks(
+                &cuda,
+                &case.cached_q,
+                &case.cached_scales,
+                &d_x,
+                &mut want,
+                rows,
+                case.bpr,
+                cols,
+            )
+            .expect("cached exact");
+            let mut wrong = cuda.alloc_f32(rows).expect("wrong");
+            quant_matvec_int8_blocks(
+                &cuda,
+                &other.cached_q,
+                &other.cached_scales,
+                &d_x,
+                &mut wrong,
+                rows,
+                case.bpr,
+                cols,
+            )
+            .expect("wrong-input exact");
+            let mut got = cuda.alloc_f32(rows).expect("got");
+            quant_matvec_nq4(
+                &cuda,
+                &case.q,
+                &case.scales,
+                case.group,
+                &d_x,
+                &mut got,
+                rows,
+                case.bpr,
+                cols,
+            )
+            .expect("nq4 exact");
+            let want = download(&cuda, &want, rows);
+            let got = download(&cuda, &got, rows);
+            let wrong = download(&cuda, &wrong, rows);
+            let residual = max_abs_diff(&got, &want);
+            let wrong_err = max_abs_diff(&got, &wrong);
+            println!(
+                "nq4 exact {rows}x{cols} g{group}: residual {residual:.3e}, wrong-input error {wrong_err:.3e}"
+            );
+            assert_eq!(
+                residual, 0.0,
+                "nq4 exact must equal the cached exact kernel"
+            );
+            assert!(wrong_err > 1e-2, "the gate must see a different matrix");
+        }
+    }
+
+    /// Every nibble value through the device level table, in both nibble
+    /// positions, against `mcf::NQ4_LEVELS`.
+    #[test]
+    fn nq4_level_table_decodes_every_nibble_like_the_host_table() {
+        let cuda = Cuda::new().expect("cuda device");
+        let rows = 16usize;
+        // Row r: low nibble r, high nibble 15 - r, so one dot with a vector of
+        // ones is 16 * (level[r] + level[15 - r]) at unit scale.
+        let data: Vec<u8> = (0..rows)
+            .flat_map(|r| std::iter::repeat_n((r | ((15 - r) << 4)) as u8, 16))
+            .collect();
+        let scales_bytes: Vec<u8> = (0..rows).flat_map(|_| 0x3F80u16.to_le_bytes()).collect();
+        let q = upload_u8(&cuda, &data);
+        let scales = cuda.alloc_f16(rows).expect("scales");
+        scales.upload_bytes(&cuda, &scales_bytes).expect("upload");
+        let d_x = cuda.alloc_from(&[1.0f32; 32]).expect("x");
+        let mut y = cuda.alloc_f32(rows).expect("y");
+        quant_matvec_nq4(&cuda, &q, &scales, 32, &d_x, &mut y, rows, 1, 32).expect("matvec");
+        let got = download(&cuda, &y, rows);
+        for (r, value) in got.iter().enumerate() {
+            let want = 16 * (i32::from(mcf::NQ4_LEVELS[r]) + i32::from(mcf::NQ4_LEVELS[15 - r]));
+            assert_eq!(*value, want as f32, "nibble pair ({r}, {})", 15 - r);
         }
     }
 }

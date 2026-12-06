@@ -383,6 +383,17 @@ unsafe extern "C" {
         blocks_per_row: i32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn mantleCudaQuantMatVecNq4F32(
+        q_data: *const u8,
+        scales_bf16: *const u16,
+        group: i32,
+        x: *const f32,
+        y: *mut f32,
+        rows: i32,
+        blocks_per_row: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaQuantMatVecNq4Batch(
         q_data: *const u8,
         scales_bf16: *const u16,
