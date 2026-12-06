@@ -10,16 +10,17 @@
 //! The file is safetensors: one F32 tensor of shape `[cols]` per weight
 //! name, so any tool that reads safetensors can inspect it.
 //!
-//! `probe --calibration-out` keeps the captured rows themselves, `[rows,
-//! cols]` per weight, for `quantize --calibration`: the nq4 and tq encoders
-//! then use error feedback against the rows' full second moment rather than
-//! only its diagonal (see [`mcf::HessianFactor`]).
+//! `probe --calibration-out` keeps each input's full second moment
+//! `mean(x x^T)` over every token, for `quantize --calibration`: the nq4 and
+//! tq encoders then use error feedback against it rather than weighting by
+//! its diagonal alone (see [`mcf::HessianFactor`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
 use mcf::{HessianFactor, SafetensorsFile};
+use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -57,7 +58,19 @@ fn write_tensors<'a>(
     path: &Path,
     entries: impl Iterator<Item = (&'a str, Vec<usize>, &'a [f32])>,
 ) -> Result<(), Error> {
+    write_tensors_with(path, entries, Map::new())
+}
+
+/// [`write_tensors`] with a `__metadata__` string map, left out when empty.
+fn write_tensors_with<'a>(
+    path: &Path,
+    entries: impl Iterator<Item = (&'a str, Vec<usize>, &'a [f32])>,
+    metadata: Map<String, Value>,
+) -> Result<(), Error> {
     let mut header = Map::new();
+    if !metadata.is_empty() {
+        header.insert("__metadata__".to_string(), Value::Object(metadata));
+    }
     let mut data: Vec<u8> = Vec::new();
     for (name, shape, values) in entries {
         let start = data.len();
@@ -136,40 +149,61 @@ pub(crate) fn read(path: &Path) -> Result<HashMap<String, Vec<f32>>, Error> {
     Ok(out)
 }
 
-/// Writes each matrix's captured activation rows, `[rows, cols]` per weight
-/// name, for `quantize --calibration`.
+/// Metadata key prefix naming the tensor whose `H` another tensor shares.
+const ALIAS: &str = "alias:";
+
+/// Writes each matrix's input second moment `mean(x x^T)` for `quantize
+/// --calibration`. Tensors that read one input share its `H`: it is stored
+/// once, under the first of their names, and the others point at it from the
+/// header's metadata, so a reader that knows nothing of Mantle still sees
+/// plain F32 tensors.
 pub(crate) fn write_calibration(
     path: &Path,
-    rows: &BTreeMap<String, (usize, usize, Vec<f32>)>,
+    moments: &BTreeMap<String, Arc<mantle_engine::taps::CapturedMoments>>,
 ) -> Result<(), Error> {
-    write_tensors(
+    let mut stored: Vec<(&str, &Arc<mantle_engine::taps::CapturedMoments>)> = Vec::new();
+    let mut metadata = Map::new();
+    for (name, m) in moments {
+        match stored.iter().find(|(_, s)| Arc::ptr_eq(s, m)) {
+            Some((source, _)) => {
+                metadata.insert(
+                    format!("{ALIAS}{name}"),
+                    Value::String((*source).to_string()),
+                );
+            }
+            None => {
+                metadata.insert(format!("rows:{name}"), Value::String(m.rows.to_string()));
+                stored.push((name.as_str(), m));
+            }
+        }
+    }
+    write_tensors_with(
         path,
-        rows.iter()
-            .map(|(name, (r, c, values))| (name.as_str(), vec![*r, *c], values.as_slice())),
+        stored
+            .iter()
+            .map(|(name, m)| (*name, vec![m.cols, m.cols], m.h.as_slice())),
+        metadata,
     )
 }
 
-/// Factors already built, newest last. Matrices that read the same input
-/// (attention q/k/v, MLP gate/up) carry identical rows and share a factor;
-/// they sit close together in tensor order, so a short window catches them
-/// without keeping every layer's factors alive.
-const FACTOR_CACHE: usize = 4;
-
-/// A calibration file from `probe --calibration-out`, read one matrix at a
-/// time as the encoders need it.
+/// A calibration file from `probe --calibration-out`, with the damping and
+/// column order its factors are built with.
 pub(crate) struct Calibration {
     file: SafetensorsFile,
     path: std::path::PathBuf,
-    cache: Vec<(u64, Arc<HessianFactor>)>,
+    damp: f64,
+    act_order: bool,
+    /// Built factors, by stored tensor name.
+    cache: std::sync::Mutex<HashMap<String, Arc<HessianFactor>>>,
 }
 
 impl Calibration {
-    pub(crate) fn open(path: &Path) -> Result<Self, Error> {
+    pub(crate) fn open(path: &Path, damp: f64, act_order: bool) -> Result<Self, Error> {
         let file = SafetensorsFile::open(path)?;
         for (name, info) in &file.tensors {
-            if info.dtype != "F32" || info.shape.len() != 2 {
+            if info.dtype != "F32" || info.shape.len() != 2 || info.shape[0] != info.shape[1] {
                 return Err(format!(
-                    "calibration {}: {name} is {} {:?}, want 2-D F32 rows",
+                    "calibration {}: {name} is {} {:?}, want a square F32 matrix",
                     path.display(),
                     info.dtype,
                     info.shape
@@ -177,62 +211,99 @@ impl Calibration {
                 .into());
             }
         }
+        for (key, source) in &file.metadata {
+            if key.starts_with(ALIAS) && !file.tensors.contains_key(source) {
+                return Err(format!(
+                    "calibration {}: {key} points at {source}, which is not stored",
+                    path.display()
+                )
+                .into());
+            }
+        }
         Ok(Self {
             file,
             path: path.to_path_buf(),
-            cache: Vec::new(),
+            damp,
+            act_order,
+            cache: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
-    /// The factor for `name`, or `None` when the file has no rows for it.
-    pub(crate) fn factor(
-        &mut self,
-        name: &str,
-        cols: usize,
-    ) -> Result<Option<Arc<HessianFactor>>, Error> {
-        let Some(info) = self.file.tensors.get(name) else {
-            return Ok(None);
-        };
-        let (rows, width) = (
-            usize::try_from(info.shape[0])?,
-            usize::try_from(info.shape[1])?,
-        );
-        if width != cols {
-            return Err(format!(
-                "calibration {}: {name} rows are {width} wide, the tensor {cols}",
-                self.path.display()
-            )
-            .into());
+    /// The stored tensor holding `name`'s `H`.
+    fn source<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        if self.file.tensors.contains_key(name) {
+            return Some(name);
         }
+        self.file
+            .metadata
+            .get(&format!("{ALIAS}{name}"))
+            .map(String::as_str)
+    }
+
+    /// Builds every stored factor at once, one per thread, so the encoders
+    /// that follow find them ready.
+    pub(crate) fn prepare(&self) -> Result<(), Error> {
+        let names: Vec<&String> = self.file.tensors.keys().collect();
+        let built: Vec<Result<(String, Arc<HessianFactor>), Error>> = names
+            .par_iter()
+            .map(|name| Ok(((*name).clone(), Arc::new(self.build(name)?))))
+            .collect();
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| "calibration cache poisoned")?;
+        for entry in built {
+            let (name, factor) = entry?;
+            cache.insert(name, factor);
+        }
+        Ok(())
+    }
+
+    fn build(&self, source: &str) -> Result<HessianFactor, Error> {
+        let info = &self.file.tensors[source];
+        let cols = usize::try_from(info.shape[0])?;
         let mut bytes = vec![0u8; usize::try_from(info.size())?];
         self.file.read_at(info.start, &mut bytes)?;
-        let mut hasher = std::hash::DefaultHasher::new();
-        std::hash::Hash::hash(&bytes, &mut hasher);
-        let key = std::hash::Hasher::finish(&hasher);
-        if let Some((_, factor)) = self.cache.iter().find(|(k, _)| *k == key) {
-            return Ok(Some(Arc::clone(factor)));
-        }
-        let values: Vec<f32> = bytes
+        let h: Vec<f32> = bytes
             .as_chunks::<4>()
             .0
             .iter()
             .map(|b| f32::from_le_bytes(*b))
             .collect();
-        if values.iter().any(|v| !v.is_finite()) {
+        HessianFactor::from_hessian(&h, cols, self.damp, self.act_order)
+            .map_err(|err| format!("calibration {}: {source}: {err}", self.path.display()).into())
+    }
+
+    /// The factor for `name`, or `None` when the file has nothing for it.
+    pub(crate) fn factor(
+        &self,
+        name: &str,
+        cols: usize,
+    ) -> Result<Option<Arc<HessianFactor>>, Error> {
+        let Some(source) = self.source(name) else {
+            return Ok(None);
+        };
+        let width = self.file.tensors[source].shape[0];
+        if usize::try_from(width)? != cols {
             return Err(format!(
-                "calibration {}: {name} has a non-finite entry",
+                "calibration {}: {name} has a {width}-wide H, the tensor {cols} columns",
                 self.path.display()
             )
             .into());
         }
-        let factor = Arc::new(
-            HessianFactor::from_activations(&values, rows, cols)
-                .map_err(|err| format!("calibration {}: {name}: {err}", self.path.display()))?,
-        );
-        if self.cache.len() == FACTOR_CACHE {
-            self.cache.remove(0);
+        if let Some(factor) = self
+            .cache
+            .lock()
+            .map_err(|_| "calibration cache poisoned")?
+            .get(source)
+        {
+            return Ok(Some(Arc::clone(factor)));
         }
-        self.cache.push((key, Arc::clone(&factor)));
+        let factor = Arc::new(self.build(source)?);
+        self.cache
+            .lock()
+            .map_err(|_| "calibration cache poisoned")?
+            .insert(source.to_string(), Arc::clone(&factor));
         Ok(Some(factor))
     }
 }

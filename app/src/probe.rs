@@ -25,6 +25,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::Args;
 use mantle_engine::kv::KvDtype;
@@ -71,6 +72,13 @@ pub struct ProbeArgs {
     #[arg(long = "tokens", default_value_t = 128)]
     pub tokens: usize,
 
+    /// Run the text as independent sequences of this many tokens, clearing
+    /// the context between them (0: one sequence). Calibration over a long
+    /// text is then linear in its length, as attention never sees more than
+    /// one chunk
+    #[arg(long = "chunk", default_value_t = 0)]
+    pub chunk: usize,
+
     /// Activation rows to keep per weight matrix, sampled across the whole text
     #[arg(long = "rows", default_value_t = 64)]
     pub rows: usize,
@@ -106,11 +114,30 @@ pub struct ProbeArgs {
     #[arg(long = "importance-out")]
     pub importance_out: Option<PathBuf>,
 
-    /// Also write each matrix's captured activation rows, for `quantize
-    /// --calibration`. Raise `--rows` for this: the rows estimate a matrix
-    /// as wide as the tensor's input
+    /// Also write each matrix's input statistics over every token of the
+    /// text, for `quantize --calibration`. They estimate a matrix as wide as
+    /// the tensor's input, so give it several times that many `--tokens`
     #[arg(long = "calibration-out")]
     pub calibration_out: Option<PathBuf>,
+
+    /// Score the nq4 and tq candidates as `quantize --importance FILE` would
+    /// code them, instead of weighting by this text's own activations
+    #[arg(long)]
+    pub importance: Option<PathBuf>,
+
+    /// Score the nq4 and tq candidates as `quantize --calibration FILE` would
+    /// code them. With rows from another text this measures how the error
+    /// feedback carries over to inputs it was not fitted on
+    #[arg(long)]
+    pub calibration: Option<PathBuf>,
+
+    /// With `--calibration`, as `quantize --damp`
+    #[arg(long, default_value_t = mcf::DEFAULT_DAMP)]
+    pub damp: f64,
+
+    /// With `--calibration`, as `quantize --act-order`
+    #[arg(long = "act-order")]
+    pub act_order: bool,
 }
 
 /// One candidate's measurement for one tensor.
@@ -213,9 +240,16 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         Engine::Cuda(_) => return Err("probe: requires the CPU backend".into()),
     };
     model.reset();
-    let session = taps::begin(&wanted, args.rows);
+    let session = if args.calibration_out.is_some() {
+        taps::begin_with_moments(&wanted, args.rows)
+    } else {
+        taps::begin(&wanted, args.rows)
+    };
     let mut ran = 0usize;
     for &token in &window[..window.len() - 1] {
+        if args.chunk > 0 && ran > 0 && ran.is_multiple_of(args.chunk) {
+            model.reset();
+        }
         model.forward_token(token)?;
         ran += 1;
     }
@@ -225,6 +259,25 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
             "probe: no activations were captured; the model path is not instrumented".into(),
         );
     }
+
+    let statistics = Statistics {
+        importance: match args.importance.as_deref() {
+            Some(path) => Some(
+                crate::importance::read(path)
+                    .map_err(|err| -> Box<dyn std::error::Error> { err })?,
+            ),
+            None => None,
+        },
+        calibration: match args.calibration.as_deref() {
+            // Factors are built as each scored tensor asks, so a probe of a
+            // few tensors does not pay for the whole file.
+            Some(path) => Some(
+                crate::importance::Calibration::open(path, args.damp, args.act_order)
+                    .map_err(|err| -> Box<dyn std::error::Error> { err })?,
+            ),
+            None => None,
+        },
+    };
 
     // Tensors score independently, so they run in parallel. `collect` keeps
     // target order, and the fold below is sequential, so the table and the
@@ -237,9 +290,12 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
                 info,
                 &captured,
                 &methods,
-                &file,
-                &index,
-                &data_section,
+                &statistics,
+                &Store {
+                    file: &file,
+                    index: &index,
+                    data_section: &data_section,
+                },
             )
         })
         .collect();
@@ -296,18 +352,17 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", path.display());
     }
     if let Some(path) = &args.calibration_out {
-        let rows: BTreeMap<String, (usize, usize, Vec<f32>)> = importance_out
+        let moments: BTreeMap<String, _> = importance_out
             .keys()
-            .filter_map(|name| {
-                let tensor = captured.get(name)?;
-                let len = tensor.rows * tensor.cols;
-                Some((
-                    name.clone(),
-                    (tensor.rows, tensor.cols, tensor.values.get(..len)?.to_vec()),
-                ))
-            })
+            .filter_map(|name| Some((name.clone(), Arc::clone(captured.moments(name)?))))
             .collect();
-        crate::importance::write_calibration(path, &rows)
+        let missing = importance_out.len() - moments.len();
+        if missing > 0 {
+            eprintln!(
+                "probe: {missing} tensors have no calibration statistics (their input did not match the tensor they were fused with)"
+            );
+        }
+        crate::importance::write_calibration(path, &moments)
             .map_err(|err| -> Box<dyn std::error::Error> { err })?;
         println!("{}", path.display());
     }
@@ -327,6 +382,21 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 type ProbeError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Activation statistics from other runs that the candidates are coded with,
+/// as `quantize` would use them.
+struct Statistics {
+    importance: Option<HashMap<String, Vec<f32>>>,
+    calibration: Option<crate::importance::Calibration>,
+}
+
+/// Where the source tensors are read from.
+#[derive(Clone, Copy)]
+struct Store<'a> {
+    file: &'a File,
+    index: &'a TensorIndex<'a>,
+    data_section: &'a mcf::Section,
+}
 
 /// One tensor's outcome.
 enum Scored {
@@ -348,10 +418,14 @@ fn score(
     info: &TensorInfo,
     captured: &taps::Captured,
     methods: &[QuantMethod],
-    file: &File,
-    index: &TensorIndex<'_>,
-    data_section: &mcf::Section,
+    statistics: &Statistics,
+    store: &Store<'_>,
 ) -> Result<Scored, ProbeError> {
+    let Store {
+        file,
+        index,
+        data_section,
+    } = *store;
     let Some(tensor) = captured.get(name) else {
         return Ok(Scored::Unseen);
     };
@@ -371,7 +445,25 @@ fn score(
     }
     // What `quantize --importance` would hand the encoders for this tensor.
     let importance = column_mean_squares(&tensor.values, tensor.rows, cols);
-    let weighting = normalised(&importance);
+    let factor = match &statistics.calibration {
+        Some(calibration) => calibration.factor(name, cols)?,
+        None => None,
+    };
+    let weighting = match (&statistics.importance, &factor) {
+        (Some(vectors), _) => match vectors.get(name) {
+            Some(vector) if vector.len() == cols => Some(vector.clone()),
+            Some(vector) => {
+                return Err(format!(
+                    "{name}: importance has {} columns, the tensor {cols}",
+                    vector.len()
+                )
+                .into());
+            }
+            None => None,
+        },
+        (None, Some(factor)) => normalised(factor.diag()),
+        (None, None) => normalised(&importance),
+    };
     // The full-precision output of this tensor over the captured rows.
     let reference = matvec_rows(&source, tensor_rows, cols, &tensor.values, tensor.rows);
     let denominator: f64 = reference
@@ -397,7 +489,7 @@ fn score(
             None,
             None,
             weighting.as_deref(),
-            None,
+            factor.as_deref(),
         )?;
         let decoded = decode_payload(&payload, method, tensor_rows, cols)?;
         let output = matvec_rows(&decoded, tensor_rows, cols, &tensor.values, tensor.rows);

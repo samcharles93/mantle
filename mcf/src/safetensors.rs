@@ -53,6 +53,9 @@ pub struct SafetensorsFile {
     pub path: PathBuf,
     file: fs::File,
     pub tensors: BTreeMap<String, SafetensorsTensorInfo>,
+    /// The header's `__metadata__` string map; empty when absent. Values that
+    /// are not strings are left out, as the format defines only strings.
+    pub metadata: BTreeMap<String, String>,
 }
 
 impl SafetensorsFile {
@@ -90,8 +93,16 @@ impl SafetensorsFile {
         let data_start = 8 + header_len;
 
         let mut tensors = BTreeMap::new();
+        let mut metadata = BTreeMap::new();
         for (name, value) in raw {
             if name == "__metadata__" {
+                if let serde_json::Value::Object(map) = value {
+                    for (key, value) in map {
+                        if let serde_json::Value::String(text) = value {
+                            metadata.insert(key, text);
+                        }
+                    }
+                }
                 continue;
             }
             let th: TensorHeader = serde_json::from_value(value)
@@ -137,6 +148,7 @@ impl SafetensorsFile {
             path: path.to_path_buf(),
             file,
             tensors,
+            metadata,
         })
     }
 

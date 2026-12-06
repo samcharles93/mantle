@@ -195,6 +195,17 @@ pub struct QuantizeArgs {
     #[arg(long)]
     pub calibration: Option<PathBuf>,
 
+    /// With `--calibration`: the share of the inputs' mean energy added to
+    /// every column before the error feedback is solved. More is steadier
+    /// on inputs unlike the calibration text, less fits it closer
+    #[arg(long, default_value_t = mcf::DEFAULT_DAMP)]
+    pub damp: f64,
+
+    /// With `--calibration`: code the columns with the most input energy
+    /// first, so the quieter ones absorb their error
+    #[arg(long = "act-order")]
+    pub act_order: bool,
+
     /// Omit the 0x0108 AuxData integrity manifest
     #[arg(long = "no-integrity")]
     pub no_integrity: bool,
@@ -262,10 +273,14 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
     };
 
     let calibration = match args.calibration.as_deref() {
-        Some(path) => Some(std::cell::RefCell::new(
-            crate::importance::Calibration::open(path)
-                .map_err(|err| QuantizeError::invalid(format!("quantize: {err}")))?,
-        )),
+        Some(path) => {
+            let calibration = crate::importance::Calibration::open(path, args.damp, args.act_order)
+                .map_err(|err| QuantizeError::invalid(format!("quantize: {err}")))?;
+            calibration
+                .prepare()
+                .map_err(|err| QuantizeError::invalid(format!("quantize: {err}")))?;
+            Some(calibration)
+        }
         None => None,
     };
 
@@ -1108,7 +1123,7 @@ struct QuantizeOptions {
     max_clip: Option<f32>,
     codebooks: Option<HashMap<String, Vec<Vec<f32>>>>,
     importance: Option<HashMap<String, Vec<f32>>>,
-    calibration: Option<std::cell::RefCell<crate::importance::Calibration>>,
+    calibration: Option<crate::importance::Calibration>,
     progress: usize,
     include_integrity: bool,
 }
@@ -1259,7 +1274,6 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
                         if info.shape.len() == 2 && matches!(method.family, 'n' | 't') =>
                     {
                         calibration
-                            .borrow_mut()
                             .factor(name, cols)
                             .map_err(|err| QuantizeError::tensor(name, err.to_string()))?
                     }
@@ -1780,6 +1794,8 @@ mod tests {
             codebooks: None,
             importance: None,
             calibration: None,
+            damp: mcf::DEFAULT_DAMP,
+            act_order: false,
             budget_bytes: None,
             no_integrity: false,
         })
@@ -1879,6 +1895,8 @@ mod tests {
             codebooks: None,
             importance: None,
             calibration: None,
+            damp: mcf::DEFAULT_DAMP,
+            act_order: false,
             budget_bytes: None,
             no_integrity: false,
         })
@@ -1970,22 +1988,46 @@ mod tests {
         short.insert(name.to_string(), vec![1.0f32; cols - 1]);
         crate::importance::write(&narrow, &short).expect("write narrow");
 
-        // Calibration rows with correlated columns, and a set one column short.
+        // Input statistics from correlated rows, shared by a second tensor
+        // that reads the same input, and a set one column short.
         let samples = 64usize;
-        let rows_of = |width: usize| -> Vec<f32> {
-            (0..samples * width)
+        let moments_of = |width: usize| {
+            let x: Vec<f32> = (0..samples * width)
                 .map(|k| ((k / width * 7 + k % width % 9 * 3) % 23) as f32 / 11.0 - 1.0)
-                .collect()
+                .collect();
+            let mut h = vec![0f32; width * width];
+            for row in x.chunks_exact(width) {
+                for i in 0..width {
+                    for j in 0..width {
+                        h[i * width + j] += row[i] * row[j] / samples as f32;
+                    }
+                }
+            }
+            std::sync::Arc::new(mantle_engine::taps::CapturedMoments {
+                cols: width,
+                rows: samples as u64,
+                h,
+            })
         };
         let calib = dir.join("calib.safetensors");
+        let shared = moments_of(cols);
         let mut set = std::collections::BTreeMap::new();
-        set.insert(name.to_string(), (samples, cols, rows_of(cols)));
+        set.insert(name.to_string(), std::sync::Arc::clone(&shared));
+        set.insert("model.layers.0.mlp.gate_proj.weight".to_string(), shared);
         crate::importance::write_calibration(&calib, &set).expect("write calibration");
+        let raw = mcf::SafetensorsFile::open(&calib).expect("open calibration");
+        assert_eq!(raw.tensors.len(), 1, "a shared input is stored once");
+        let read = crate::importance::Calibration::open(&calib, mcf::DEFAULT_DAMP, false)
+            .expect("read calibration");
+        assert!(
+            read.factor("model.layers.0.mlp.gate_proj.weight", cols)
+                .expect("alias")
+                .is_some()
+        );
         let narrow_calib = dir.join("narrow-calib.safetensors");
         let mut set = std::collections::BTreeMap::new();
-        set.insert(name.to_string(), (samples, cols - 1, rows_of(cols - 1)));
+        set.insert(name.to_string(), moments_of(cols - 1));
         crate::importance::write_calibration(&narrow_calib, &set).expect("write narrow rows");
-
         let with = |method: &str,
                     importance: Option<&std::path::Path>,
                     calibration: Option<&std::path::Path>| {
@@ -2007,6 +2049,8 @@ mod tests {
                 codebooks: None,
                 importance: importance.map(std::path::Path::to_path_buf),
                 calibration: calibration.map(std::path::Path::to_path_buf),
+                damp: mcf::DEFAULT_DAMP,
+                act_order: false,
                 budget_bytes: None,
                 no_integrity: true,
             })
@@ -2107,6 +2151,8 @@ mod tests {
                 codebooks: None,
                 importance: None,
                 calibration: None,
+                damp: mcf::DEFAULT_DAMP,
+                act_order: false,
                 budget_bytes: None,
                 no_integrity: false,
             })

@@ -32,8 +32,20 @@
 //! an expert the router skipped, and a tier that never fills would run every
 //! passed-over expert on every token.
 
+//!
+//! A session opened with [`begin_with_moments`] also keeps, per input, the
+//! mean of `x x^T` over *every* routed row, for `quantize --calibration`.
+//! That needs no stored rows, so it can use a whole calibration text where
+//! the reservoir keeps a sample. Tensors that read the same input (a fused
+//! q/k/v or gate/up group) share one accumulator: a tensor whose first row
+//! equals the row the previous call just recorded becomes an alias of it, and
+//! every later row is checked against it rather than assumed.
+
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
+
+use mcf::SecondMoment;
 
 thread_local! {
     /// The recorder for this thread. `None` outside a session.
@@ -103,6 +115,16 @@ impl Reservoir {
     }
 }
 
+/// One tensor's moment state.
+enum MomentSlot {
+    Unseen,
+    Own(SecondMoment),
+    /// Reads the same input as this tensor.
+    Alias(usize),
+    /// Was an alias until a row differed; it has no moment.
+    Broken,
+}
+
 /// Per-tensor capture state for an open session.
 struct Recorder {
     slot: HashMap<String, usize>,
@@ -114,10 +136,14 @@ struct Recorder {
     /// True while an [`OffRoute`] guard is alive.
     in_off_route: bool,
     capacity: usize,
+    /// Per-tensor moments, when the session keeps them.
+    moments: Option<Vec<MomentSlot>>,
+    /// The tensor the previous routed row was recorded for.
+    last: Option<usize>,
 }
 
 impl Recorder {
-    fn new(names: &[String], capacity: usize) -> Self {
+    fn new(names: &[String], capacity: usize, moments: bool) -> Self {
         let slot = names
             .iter()
             .enumerate()
@@ -130,6 +156,46 @@ impl Recorder {
             off_route: vec![Vec::new(); names.len()],
             in_off_route: false,
             capacity,
+            moments: moments.then(|| names.iter().map(|_| MomentSlot::Unseen).collect()),
+            last: None,
+        }
+    }
+
+    /// Folds a routed row into tensor `index`'s moment, or checks it against
+    /// the moment it shares.
+    fn record_moment(&mut self, index: usize, x: &[f32]) {
+        let last = self.last.replace(index);
+        let Some(slots) = self.moments.as_mut() else {
+            return;
+        };
+        let root = |slots: &[MomentSlot], i: usize| match slots[i] {
+            MomentSlot::Alias(r) => Some(r),
+            MomentSlot::Own(_) => Some(i),
+            _ => None,
+        };
+        match &mut slots[index] {
+            MomentSlot::Own(moment) => moment.push(x),
+            MomentSlot::Broken => {}
+            MomentSlot::Alias(r) => {
+                let r = *r;
+                if !matches!(&slots[r], MomentSlot::Own(m) if m.last_row() == x) {
+                    slots[index] = MomentSlot::Broken;
+                }
+            }
+            MomentSlot::Unseen => {
+                let shared = last
+                    .filter(|&prev| prev != index)
+                    .and_then(|prev| root(slots, prev))
+                    .filter(|&r| matches!(&slots[r], MomentSlot::Own(m) if m.last_row() == x));
+                slots[index] = match shared {
+                    Some(r) => MomentSlot::Alias(r),
+                    None => {
+                        let mut moment = SecondMoment::new(x.len());
+                        moment.push(x);
+                        MomentSlot::Own(moment)
+                    }
+                };
+            }
         }
     }
 
@@ -155,6 +221,7 @@ impl Recorder {
         self.cols[index] = x.len();
         if !self.in_off_route {
             self.rows[index].offer(x, self.capacity);
+            self.record_moment(index, x);
             return;
         }
         let rows = &mut self.off_route[index];
@@ -174,9 +241,39 @@ impl Session {
     pub fn finish(mut self) -> Captured {
         self.active = false;
         let recorder = RECORDER.with(|cell| cell.borrow_mut().take());
-        let Some(recorder) = recorder else {
+        let Some(mut recorder) = recorder else {
             return Captured::default();
         };
+        let mut moments = HashMap::new();
+        if let Some(slots) = recorder.moments.take() {
+            let mut names: Vec<(&String, usize)> =
+                recorder.slot.iter().map(|(n, &i)| (n, i)).collect();
+            names.sort_unstable_by_key(|&(_, i)| i);
+            let mut built: Vec<Option<Arc<CapturedMoments>>> = vec![None; slots.len()];
+            let mut slots: Vec<Option<MomentSlot>> = slots.into_iter().map(Some).collect();
+            for i in 0..slots.len() {
+                if let Some(MomentSlot::Own(_)) = &slots[i]
+                    && let Some(MomentSlot::Own(moment)) = slots[i].take()
+                {
+                    let (cols, rows) = (moment.cols(), moment.rows());
+                    built[i] = Some(Arc::new(CapturedMoments {
+                        cols,
+                        rows,
+                        h: moment.mean(),
+                    }));
+                }
+            }
+            for (name, i) in names {
+                let shared = match &slots[i] {
+                    Some(MomentSlot::Alias(r)) => built[*r].clone(),
+                    None => built[i].clone(),
+                    _ => None,
+                };
+                if let Some(m) = shared {
+                    moments.insert(name.clone(), m);
+                }
+            }
+        }
         let tensors = recorder
             .slot
             .iter()
@@ -201,7 +298,7 @@ impl Session {
             })
             .filter(|(_, tensor)| tensor.rows > 0)
             .collect();
-        Captured { tensors }
+        Captured { tensors, moments }
     }
 }
 
@@ -221,12 +318,25 @@ impl Drop for Session {
 /// the same thread would silently redirect the rows. That is a programming
 /// error, not a recoverable condition, and it panics with the reason.
 pub fn begin(names: &[String], rows: usize) -> Session {
+    start(names, rows, false)
+}
+
+/// [`begin`], also keeping each input's second moment over every routed row
+/// (see [`Captured::moments`]).
+///
+/// # Panics
+/// As [`begin`].
+pub fn begin_with_moments(names: &[String], rows: usize) -> Session {
+    start(names, rows, true)
+}
+
+fn start(names: &[String], rows: usize, moments: bool) -> Session {
     RECORDER.with(|cell| {
         assert!(
             cell.borrow().is_none(),
             "an activation capture is already open on this thread"
         );
-        *cell.borrow_mut() = Some(Recorder::new(names, rows.max(1)));
+        *cell.borrow_mut() = Some(Recorder::new(names, rows.max(1), moments));
     });
     Session { active: true }
 }
@@ -302,16 +412,35 @@ pub struct CapturedTensor {
     pub off_route: bool,
 }
 
+/// One input's second moment over every routed row of a session.
+#[derive(Clone, Debug)]
+pub struct CapturedMoments {
+    /// Input width.
+    pub cols: usize,
+    /// Rows averaged.
+    pub rows: u64,
+    /// `mean(x x^T)`, row-major `cols x cols`, symmetric.
+    pub h: Vec<f32>,
+}
+
 /// Everything a finished session recorded.
 #[derive(Clone, Debug, Default)]
 pub struct Captured {
     tensors: HashMap<String, CapturedTensor>,
+    /// Per tensor; tensors that read the same input share one value.
+    moments: HashMap<String, Arc<CapturedMoments>>,
 }
 
 impl Captured {
     /// The activations captured for `name`, if any.
     pub fn get(&self, name: &str) -> Option<&CapturedTensor> {
         self.tensors.get(name)
+    }
+
+    /// The second moment of `name`'s input, when the session kept moments.
+    /// Tensors that read the same input return the same `Arc`.
+    pub fn moments(&self, name: &str) -> Option<&Arc<CapturedMoments>> {
+        self.moments.get(name)
     }
 
     /// Tensors with at least one recorded row, sorted by name.
@@ -335,6 +464,76 @@ impl Captured {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The moment averages every routed row, not the reservoir's sample, and
+    /// matches a direct `mean(x x^T)`; off-route rows stay out of it.
+    #[test]
+    fn moments_average_every_routed_row() {
+        let names = vec!["w".to_string()];
+        let session = begin_with_moments(&names, 4);
+        let row = |t: usize| [t as f32 * 0.25 - 3.0, (t % 7) as f32, 1.0];
+        // More rows than one batch, so a flush and a tail both run.
+        let total = mcf::SECOND_MOMENT_BATCH + 37;
+        for t in 0..total {
+            record("w", &row(t));
+        }
+        {
+            let _guard = OffRoute::begin();
+            record("w", &[1e6, 1e6, 1e6]);
+        }
+        let captured = session.finish();
+        assert_eq!(
+            captured.get("w").expect("w").rows,
+            4,
+            "the reservoir still samples"
+        );
+        let m = captured.moments("w").expect("moments");
+        assert_eq!((m.cols, m.rows), (3, total as u64));
+        for i in 0..3 {
+            for j in 0..3 {
+                let want = (0..total)
+                    .map(|t| f64::from(row(t)[i]) * f64::from(row(t)[j]))
+                    .sum::<f64>()
+                    / total as f64;
+                let got = f64::from(m.h[i * 3 + j]);
+                assert!(
+                    (got - want).abs() <= 1e-6 * want.abs().max(1.0),
+                    "[{i}][{j}] {got} vs {want}"
+                );
+            }
+        }
+    }
+
+    /// Tensors fed the same rows share one moment; a tensor that later sees a
+    /// different row loses it rather than reporting another input's.
+    #[test]
+    fn shared_inputs_share_a_moment_and_a_divergent_one_is_dropped() {
+        let names: Vec<String> = ["q", "k", "o", "drift"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let session = begin_with_moments(&names, 8);
+        for t in 0..10 {
+            let x = [t as f32, 1.0];
+            record("q", &x);
+            record("k", &x);
+            record("drift", &if t < 5 { x } else { [9.0, 9.0] });
+            record("o", &[2.0 * t as f32, -1.0]);
+        }
+        let captured = session.finish();
+        let (q, k, o) = (
+            captured.moments("q").expect("q"),
+            captured.moments("k").expect("k"),
+            captured.moments("o").expect("o"),
+        );
+        assert!(Arc::ptr_eq(q, k), "q and k read one input");
+        assert!(!Arc::ptr_eq(q, o), "o reads another");
+        assert!(
+            captured.moments("drift").is_none(),
+            "a diverged alias has no moment"
+        );
+        assert_eq!(q.rows, 10);
+    }
 
     #[test]
     fn a_closed_session_records_nothing() {
