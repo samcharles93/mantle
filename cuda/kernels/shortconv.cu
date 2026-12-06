@@ -235,10 +235,11 @@ namespace {
 // Dynamic mode: weight is [kernel, channels] in backward-lag order, dynamic is
 //   [n_tokens, heads, kernel],
 //   output = (sum_lag (weight[lag, c] + dynamic[t, head, lag]) * x[t - lag] + x[t]) / sqrt(2*kernel + 1).
+// Safe in-place when dst == src.
 template <bool DYNAMIC, int MAX_K>
 __global__ void causal_shortconv_f32_kernel(
-    float* __restrict__ dst,
-    const float* __restrict__ src,
+    float* dst,
+    const float* src,
     const float* __restrict__ weight,
     const float* __restrict__ dynamic,
     float* __restrict__ state,

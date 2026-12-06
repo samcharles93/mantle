@@ -3496,7 +3496,7 @@ fn moe_quant_scratch(block: &MoELayer) -> Result<(usize, usize), ForwardError> {
 /// Numerics: a row's dot is a different summation order from
 /// [`native_expert_matvec`], so a chunk's result is equivalent rather than
 /// bit-identical to the per-token path.
-pub(crate) fn moe_block_seq(
+pub fn moe_block_seq(
     block: &MoELayer,
     hidden: usize,
     xs: &[f32],

@@ -64,7 +64,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::rc::Rc;
 
-use mantle_engine::forward::{MoeScratch, moe_block, moe_scratch_widths};
+use mantle_engine::forward::{MoeScratch, moe_block, moe_block_seq, moe_scratch_widths};
 use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::{self, LoadError, LoadOptions};
 use mantle_engine::model::Mat;
@@ -886,6 +886,8 @@ struct HostRoutedFfn {
     gate: Vec<f32>,
     quant_q16: Vec<i16>,
     quant_scales: Vec<f32>,
+    batch_xs: Vec<f32>,
+    batch_ys: Vec<f32>,
 }
 
 impl HostRoutedFfn {
@@ -910,6 +912,8 @@ impl HostRoutedFfn {
             gate: vec![0.0; intermediate],
             quant_q16: vec![0; quant_blocks * 32],
             quant_scales: vec![0.0; quant_blocks],
+            batch_xs: Vec::new(),
+            batch_ys: Vec::new(),
             block,
         }
     }
@@ -947,6 +951,31 @@ impl HostRoutedFfn {
             message: error.to_string(),
         })?;
         proj.upload_f32_at(cuda, 0, &self.out)?;
+        Ok(())
+    }
+
+    /// Runs the routed block across `n` contiguous hidden rows on the CPU using
+    /// expert-grouped [`moe_block_seq`] and uploads the result back to `proj`.
+    pub(super) fn run_batch(
+        &mut self,
+        cuda: &Cuda,
+        norm: &DeviceBuffer,
+        proj: &mut DeviceBuffer,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        let elems = n * self.hidden;
+        if self.batch_xs.len() < elems {
+            self.batch_xs.resize(elems, 0.0);
+            self.batch_ys.resize(elems, 0.0);
+        }
+        let xs = &mut self.batch_xs[..elems];
+        let ys = &mut self.batch_ys[..elems];
+        norm.download_f32_prefix(cuda, xs)?;
+        moe_block_seq(&self.block, self.hidden, xs, ys).map_err(|error| DeviceError::Shape {
+            tensor: "host routed FFN".to_string(),
+            message: error.to_string(),
+        })?;
+        proj.upload_f32_at(cuda, 0, ys)?;
         Ok(())
     }
 }

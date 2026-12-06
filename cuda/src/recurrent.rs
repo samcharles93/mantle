@@ -785,6 +785,48 @@ pub fn moe_accumulate(
     )
 }
 
+fn launch_causal_short_conv_static(
+    cuda: &Cuda,
+    dst_ptr: *mut f32,
+    src_ptr: *const f32,
+    weight: &DeviceBuffer,
+    state: &mut DeviceBuffer,
+    n_tokens: usize,
+    channels: usize,
+    kernel: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaCausalShortConvStaticF32";
+    weight.require_len(channels * kernel, OP)?;
+    if kernel > 1 {
+        state.require_len((kernel - 1) * channels, OP)?;
+    }
+    let n_tokens_c = dim(OP, "n_tokens", n_tokens)?;
+    let channels_c = dim(OP, "channels", channels)?;
+    let kernel_c = dim(OP, "kernel", kernel)?;
+    let weight_ptr = weight.f32_const(OP)?;
+    let state_ptr = if kernel > 1 {
+        state.f32_ptr(OP)?
+    } else {
+        std::ptr::null_mut()
+    };
+    // SAFETY: caller validated dst/src; weight and state validated above.
+    check(
+        unsafe {
+            ffi::mantleCudaCausalShortConvStaticF32(
+                dst_ptr,
+                src_ptr,
+                weight_ptr,
+                state_ptr,
+                n_tokens_c,
+                channels_c,
+                kernel_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Static causal depthwise short convolution with residual over `n_tokens`,
 /// updating `state` (`(kernel - 1) * channels`, oldest first) in-place.
 pub fn causal_short_conv_static(
@@ -803,31 +845,90 @@ pub fn causal_short_conv_static(
         .ok_or_else(|| CudaError::invalid(OP, "n_tokens * channels overflows"))?;
     src.require_len(total, OP)?;
     dst.require_len(total, OP)?;
-    weight.require_len(channels * kernel, OP)?;
+    launch_causal_short_conv_static(
+        cuda,
+        dst.f32_ptr(OP)?,
+        src.f32_const(OP)?,
+        weight,
+        state,
+        n_tokens,
+        channels,
+        kernel,
+    )
+}
+
+/// In-place static causal depthwise short convolution over `n_tokens`.
+pub fn causal_short_conv_static_in_place(
+    cuda: &Cuda,
+    data: &mut DeviceBuffer,
+    weight: &DeviceBuffer,
+    state: &mut DeviceBuffer,
+    n_tokens: usize,
+    channels: usize,
+    kernel: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaCausalShortConvStaticF32";
+    let total = n_tokens
+        .checked_mul(channels)
+        .ok_or_else(|| CudaError::invalid(OP, "n_tokens * channels overflows"))?;
+    data.require_len(total, OP)?;
+    let ptr = data.f32_ptr(OP)?;
+    launch_causal_short_conv_static(
+        cuda,
+        ptr,
+        ptr as *const f32,
+        weight,
+        state,
+        n_tokens,
+        channels,
+        kernel,
+    )
+}
+
+fn launch_causal_short_conv_dynamic(
+    cuda: &Cuda,
+    dst_ptr: *mut f32,
+    src_ptr: *const f32,
+    static_weight: &DeviceBuffer,
+    dynamic: &DeviceBuffer,
+    state: &mut DeviceBuffer,
+    n_tokens: usize,
+    heads: usize,
+    head_dim: usize,
+    kernel: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaCausalShortConvDynamicF32";
+    let channels = heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "heads * head_dim overflows"))?;
+    static_weight.require_len(kernel * channels, OP)?;
+    dynamic.require_len(n_tokens * heads * kernel, OP)?;
     if kernel > 1 {
         state.require_len((kernel - 1) * channels, OP)?;
     }
     let n_tokens_c = dim(OP, "n_tokens", n_tokens)?;
-    let channels_c = dim(OP, "channels", channels)?;
+    let heads_c = dim(OP, "heads", heads)?;
+    let head_dim_c = dim(OP, "head_dim", head_dim)?;
     let kernel_c = dim(OP, "kernel", kernel)?;
-    let dst_ptr = dst.f32_ptr(OP)?;
-    let src_ptr = src.f32_const(OP)?;
-    let weight_ptr = weight.f32_const(OP)?;
+    let static_ptr = static_weight.f32_const(OP)?;
+    let dynamic_ptr = dynamic.f32_const(OP)?;
     let state_ptr = if kernel > 1 {
         state.f32_ptr(OP)?
     } else {
         std::ptr::null_mut()
     };
-    // SAFETY: buffer sizes are validated above.
+    // SAFETY: caller validated dst/src; weights, dynamic taps, and state validated above.
     check(
         unsafe {
-            ffi::mantleCudaCausalShortConvStaticF32(
+            ffi::mantleCudaCausalShortConvDynamicF32(
                 dst_ptr,
                 src_ptr,
-                weight_ptr,
+                static_ptr,
+                dynamic_ptr,
                 state_ptr,
                 n_tokens_c,
-                channels_c,
+                heads_c,
+                head_dim_c,
                 kernel_c,
                 cuda.stream,
             )
@@ -859,40 +960,51 @@ pub fn causal_short_conv_dynamic(
         .ok_or_else(|| CudaError::invalid(OP, "n_tokens * channels overflows"))?;
     src.require_len(total, OP)?;
     dst.require_len(total, OP)?;
-    static_weight.require_len(kernel * channels, OP)?;
-    dynamic.require_len(n_tokens * heads * kernel, OP)?;
-    if kernel > 1 {
-        state.require_len((kernel - 1) * channels, OP)?;
-    }
-    let n_tokens_c = dim(OP, "n_tokens", n_tokens)?;
-    let heads_c = dim(OP, "heads", heads)?;
-    let head_dim_c = dim(OP, "head_dim", head_dim)?;
-    let kernel_c = dim(OP, "kernel", kernel)?;
-    let dst_ptr = dst.f32_ptr(OP)?;
-    let src_ptr = src.f32_const(OP)?;
-    let static_ptr = static_weight.f32_const(OP)?;
-    let dynamic_ptr = dynamic.f32_const(OP)?;
-    let state_ptr = if kernel > 1 {
-        state.f32_ptr(OP)?
-    } else {
-        std::ptr::null_mut()
-    };
-    // SAFETY: buffer sizes are validated above.
-    check(
-        unsafe {
-            ffi::mantleCudaCausalShortConvDynamicF32(
-                dst_ptr,
-                src_ptr,
-                static_ptr,
-                dynamic_ptr,
-                state_ptr,
-                n_tokens_c,
-                heads_c,
-                head_dim_c,
-                kernel_c,
-                cuda.stream,
-            )
-        },
-        OP,
+    launch_causal_short_conv_dynamic(
+        cuda,
+        dst.f32_ptr(OP)?,
+        src.f32_const(OP)?,
+        static_weight,
+        dynamic,
+        state,
+        n_tokens,
+        heads,
+        head_dim,
+        kernel,
+    )
+}
+
+/// In-place dynamic causal depthwise short convolution over `n_tokens`.
+pub fn causal_short_conv_dynamic_in_place(
+    cuda: &Cuda,
+    data: &mut DeviceBuffer,
+    static_weight: &DeviceBuffer,
+    dynamic: &DeviceBuffer,
+    state: &mut DeviceBuffer,
+    n_tokens: usize,
+    heads: usize,
+    head_dim: usize,
+    kernel: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaCausalShortConvDynamicF32";
+    let channels = heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "heads * head_dim overflows"))?;
+    let total = n_tokens
+        .checked_mul(channels)
+        .ok_or_else(|| CudaError::invalid(OP, "n_tokens * channels overflows"))?;
+    data.require_len(total, OP)?;
+    let ptr = data.f32_ptr(OP)?;
+    launch_causal_short_conv_dynamic(
+        cuda,
+        ptr,
+        ptr as *const f32,
+        static_weight,
+        dynamic,
+        state,
+        n_tokens,
+        heads,
+        head_dim,
+        kernel,
     )
 }

@@ -10,7 +10,8 @@ use mantle_cuda::{
     AttentionBiasInputs, AttentionSplits, Cuda, DeviceModel, DeviceOptions,
     attention_batch_mixed_biased, attention_decode_mixed_biased, block_residual_multi,
     causal_short_conv_dynamic, causal_short_conv_static, l2_clip_headwise, log_scale_positions,
-    mul_sigmoid, rms0_headwise, store_kv_pairs_f16, tanh_gated_blend,
+    mul_sigmoid, rms0_concat_pair, rms0_headwise, store_kv_pairs_f16, tanh_gated_blend,
+    tanh_gated_blend_in_place,
 };
 use mantle_engine::generate::Model as _;
 use mantle_engine::inkling::InklingModel;
@@ -182,6 +183,43 @@ fn block_residual_and_prep_kernels_match_cpu_ops() {
     tanh_gated_blend(&cuda, &mut d_b, &d_h, &d_m, &d_f, &d_g, hidden).expect("gpu blend");
     let mut got_b = vec![0.0f32; hidden];
     d_b.download(&cuda, &mut got_b).expect("download");
+    assert!(relative(&got_b, &cpu_blend) < 1e-5);
+
+    // rms0_concat_pair & tanh_gated_blend_in_place with non-zero message offset.
+    let mut cpu_concat = vec![0.0f32; 2 * hidden];
+    rms0(&mut cpu_concat[..hidden], &flat[..hidden], 1e-5);
+    rms0(&mut cpu_concat[hidden..], &msg, 1e-5);
+    let mut msg_padded = vec![0.0f32; 2 * hidden];
+    msg_padded[hidden..].copy_from_slice(&msg);
+    let d_msg_padded = cuda.alloc_from(&msg_padded).expect("d_msg_padded");
+    let mut d_concat = cuda.alloc_f32(2 * hidden).expect("d_concat");
+    rms0_concat_pair(
+        &cuda,
+        &mut d_concat,
+        &d_h,
+        &d_msg_padded,
+        hidden,
+        1e-5,
+        hidden,
+        1,
+    )
+    .expect("gpu rms0_concat_pair");
+    let mut got_concat = vec![0.0f32; 2 * hidden];
+    d_concat.download(&cuda, &mut got_concat).expect("download");
+    assert!(relative(&got_concat, &cpu_concat) < 1e-5);
+
+    let mut d_h_ip = cuda.alloc_from(&flat[..hidden]).expect("d_h_ip");
+    tanh_gated_blend_in_place(
+        &cuda,
+        &mut d_h_ip,
+        &d_msg_padded,
+        hidden,
+        &d_f,
+        &d_g,
+        hidden,
+    )
+    .expect("gpu blend in-place");
+    d_h_ip.download(&cuda, &mut got_b).expect("download");
     assert!(relative(&got_b, &cpu_blend) < 1e-5);
 
     let mut cpu_sig = flat[..hidden].to_vec();
@@ -477,12 +515,44 @@ fn looped_block_residual_device_matches_cpu_across_passes() {
             "passes={passes}: insufficient discrimination ({worst:.2e} vs {wrong_pos:.2e})"
         );
 
-        // Reset + prefill must land on the exact same final logits.
+        // Reset + batched prefill must run batched and match the final logits,
+        // and the following decode step must match the CPU continuation.
         device.reset().expect("reset");
         let last = device.prefill(&PROMPT).expect("prefill");
+        let stats = device.last_prefill();
+        assert!(
+            stats.batched,
+            "passes={passes}: expected batched prefill, got {stats:?}"
+        );
         assert!(
             relative(&last, want.last().expect("last")) < 5e-3,
-            "passes={passes}: prefill residual"
+            "passes={passes}: batched prefill residual"
+        );
+        let cpu_next = cpu.forward_token(9).expect("cpu follow-up");
+        let gpu_next = device.forward_token(9).expect("gpu follow-up");
+        assert!(
+            relative(&gpu_next, &cpu_next) < 5e-3,
+            "passes={passes}: decode after batched prefill diverged"
+        );
+
+        // Multi-chunk batched prefill (3 + 3 + 2 tokens) must carry KV and conv
+        // state across chunks cleanly.
+        device.reset().expect("reset chunked");
+        device.cap_prefill_batch_rows(3);
+        let chunked = device.prefill(&PROMPT).expect("chunked prefill");
+        let stats = device.last_prefill();
+        assert!(
+            stats.batched && stats.chunks == 3,
+            "passes={passes}: {stats:?}"
+        );
+        assert!(
+            relative(&chunked, want.last().expect("last")) < 5e-3,
+            "passes={passes}: chunked prefill residual"
+        );
+        let gpu_chunked_next = device.forward_token(9).expect("gpu chunked follow-up");
+        assert!(
+            relative(&gpu_chunked_next, &cpu_next) < 5e-3,
+            "passes={passes}: decode after chunked prefill diverged"
         );
     }
 }

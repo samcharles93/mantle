@@ -1140,10 +1140,22 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaRMS0ConcatPairF32(
+        dst: *mut f32,
+        a: *const f32,
+        b: *const f32,
+        b_offset: i64,
+        eps: f32,
+        hidden: i32,
+        n_tokens: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaTanhGatedBlendF32(
         dst: *mut f32,
         hidden: *const f32,
         message: *const f32,
+        message_offset: i64,
         forget: *const f32,
         gain: *const f32,
         n: i32,

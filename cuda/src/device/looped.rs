@@ -14,19 +14,23 @@ use mantle_engine::runtime::{
     DepthwiseConv, Instance, Layer, MessageGate, MoEActivation, MoEExperts, MoELayer, StackedMat,
 };
 
+use super::prefill::{Gemm, GemmScratch, PrefillStats, mma_env_enabled};
 use super::{
     DeviceAttention, DeviceError, DeviceFfn, DeviceKv, DeviceKvStorage, DeviceKvType, DeviceLayer,
-    DeviceModel, Int8Decode, PhaseScope, Resident, Scratch, WeightCache, account_weight,
-    allocate_kv, branch_scale, check_weight_shape, host_embedding_row, layer_head_count,
-    layer_kv_heads, matvec_selected, require_device_weight, run_ffn, shape, unsupported,
+    DeviceModel, Int8Decode, PhaseScope, Resident, ResidentLayout, Scratch, WeightCache,
+    account_weight, allocate_kv, branch_scale, check_weight_shape, host_embedding_row,
+    layer_head_count, matvec_selected, require_device_weight, run_ffn, shape, unsupported,
     upload_values, upload_weight,
 };
 use crate::moe::{NativeExpertWeights, RoutedActivation, RoutedScratch, routed_ffn};
 use crate::{
-    AttentionBiasInputs, Blas, Cuda, DeviceBuffer, add_vectors_n, attention_decode_mixed_biased,
-    block_residual_multi, causal_short_conv_dynamic, causal_short_conv_static, l2_clip_headwise,
-    log_scale_positions, logit_softcap, mul_sigmoid, rms0_headwise, rmsnorm, scale_f32_in_place,
-    store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast, tanh_gated_blend,
+    AttentionBiasInputs, Blas, Cuda, CudaError, DeviceBuffer, GemmShape, add_vectors_n,
+    attention_batch_mixed_biased, attention_decode_mixed_biased, block_residual_multi,
+    causal_short_conv_dynamic_in_place, causal_short_conv_static_in_place, convert_f32_to_bf16_n,
+    l2_clip_headwise_in_place, log_scale_positions_in_place, logit_softcap, mul_sigmoid,
+    quant_batch_mma_supported, rms0_concat_pair, rms0_headwise_in_place, rmsnorm, rmsnorm_rows,
+    scale_f32_in_place, store_kv_f16_rows, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
+    tanh_gated_blend_in_place,
 };
 
 /// Unweighted RMS epsilon for block-attention residuals.
@@ -262,6 +266,26 @@ impl NativeRoutedFfn {
         )?;
         Ok(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_batch(
+        &mut self,
+        cuda: &Cuda,
+        blas: &Blas,
+        input: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        row_in: &mut DeviceBuffer,
+        row_out: &mut DeviceBuffer,
+        hidden: usize,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        for row in 0..n {
+            copy_d2d(cuda, row_in, 0, input, row * hidden, hidden)?;
+            self.run(cuda, blas, row_in, row_out)?;
+            copy_d2d(cuda, out, row * hidden, row_out, 0, hidden)?;
+        }
+        Ok(())
+    }
 }
 
 /// Whether `moe` can execute natively on the GPU without `host_routed_experts`.
@@ -392,11 +416,8 @@ pub(super) struct LoopedScratch {
     q_normed: DeviceBuffer,
     k_normed: DeviceBuffer,
     v_normed: DeviceBuffer,
-    q_clipped: DeviceBuffer,
     rel: DeviceBuffer,
-    rel_clipped: DeviceBuffer,
     sinks: DeviceBuffer,
-    conv_out: DeviceBuffer,
     dynamic_row: DeviceBuffer,
     block_rows: DeviceBuffer,
     block_outs: DeviceBuffer,
@@ -408,7 +429,6 @@ pub(super) struct LoopedScratch {
     gate_rank: DeviceBuffer,
     gate_forget: DeviceBuffer,
     gate_gain: DeviceBuffer,
-    gate_out: DeviceBuffer,
     mlp_input: DeviceBuffer,
     mlp_normed: DeviceBuffer,
     max_rows: usize,
@@ -424,24 +444,8 @@ impl LoopedScratch {
             .max()
             .unwrap_or(instance.head_count)
             .max(1);
-        let max_q_dim = instance
-            .layers
-            .iter()
-            .map(|l| layer_head_count(instance, l) * l.head_dim)
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let max_kv_stride = instance
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(i, l)| layer_kv_heads(instance, i) * l.head_dim)
-            .max()
-            .unwrap_or(1)
-            .max(1);
         let d_rel = instance.config.d_rel.max(1);
         let max_rel = max_heads * d_rel;
-        let max_conv_width = hidden.max(max_kv_stride);
         let max_dynamic = instance
             .layers
             .iter()
@@ -473,9 +477,7 @@ impl LoopedScratch {
         LoopedScratchSizes {
             hidden,
             max_heads,
-            max_q_dim,
             max_rel,
-            max_conv_width,
             max_dynamic,
             max_rank,
             max_rows,
@@ -492,11 +494,8 @@ impl LoopedScratch {
             + s.hidden // q_normed
             + s.hidden // k_normed
             + s.hidden // v_normed
-            + s.max_q_dim // q_clipped
             + s.max_rel // rel
-            + s.max_rel // rel_clipped
             + s.max_heads // sinks
-            + s.max_conv_width // conv_out
             + s.max_dynamic // dynamic_row
             + s.max_rows * s.hidden // block_rows
             + 4 * s.hidden // block_outs
@@ -508,7 +507,6 @@ impl LoopedScratch {
             + s.max_rank // gate_rank
             + s.hidden // gate_forget
             + s.hidden // gate_gain
-            + s.hidden // gate_out
             + s.hidden // mlp_input
             + s.hidden; // mlp_normed
         exact_elems * 4
@@ -525,11 +523,8 @@ impl LoopedScratch {
             q_normed: cuda.alloc_f32(s.hidden)?,
             k_normed: cuda.alloc_f32(s.hidden)?,
             v_normed: cuda.alloc_f32(s.hidden)?,
-            q_clipped: cuda.alloc_f32(s.max_q_dim)?,
             rel: cuda.alloc_f32(s.max_rel)?,
-            rel_clipped: cuda.alloc_f32(s.max_rel)?,
             sinks: cuda.alloc_f32(s.max_heads)?,
-            conv_out: cuda.alloc_f32(s.max_conv_width)?,
             dynamic_row: cuda.alloc_f32(s.max_dynamic)?,
             block_rows: cuda.alloc_f32(s.max_rows * s.hidden)?,
             block_outs: cuda.alloc_f32(4 * s.hidden)?,
@@ -541,7 +536,6 @@ impl LoopedScratch {
             gate_rank: cuda.alloc_f32(s.max_rank)?,
             gate_forget: cuda.alloc_f32(s.hidden)?,
             gate_gain: cuda.alloc_f32(s.hidden)?,
-            gate_out: cuda.alloc_f32(s.hidden)?,
             mlp_input: cuda.alloc_f32(s.hidden)?,
             mlp_normed: cuda.alloc_f32(s.hidden)?,
             max_rows: s.max_rows,
@@ -557,11 +551,8 @@ impl LoopedScratch {
             + self.q_normed.byte_len()
             + self.k_normed.byte_len()
             + self.v_normed.byte_len()
-            + self.q_clipped.byte_len()
             + self.rel.byte_len()
-            + self.rel_clipped.byte_len()
             + self.sinks.byte_len()
-            + self.conv_out.byte_len()
             + self.dynamic_row.byte_len()
             + self.block_rows.byte_len()
             + self.block_outs.byte_len()
@@ -573,7 +564,6 @@ impl LoopedScratch {
             + self.gate_rank.byte_len()
             + self.gate_forget.byte_len()
             + self.gate_gain.byte_len()
-            + self.gate_out.byte_len()
             + self.mlp_input.byte_len()
             + self.mlp_normed.byte_len()
     }
@@ -582,9 +572,7 @@ impl LoopedScratch {
 struct LoopedScratchSizes {
     hidden: usize,
     max_heads: usize,
-    max_q_dim: usize,
     max_rel: usize,
-    max_conv_width: usize,
     max_dynamic: usize,
     max_rank: usize,
     max_rows: usize,
@@ -1121,15 +1109,231 @@ fn project(
     matvec_selected(cuda, blas, mode, weight, out, x, bf16, x_quant, x_scale)
 }
 
+/// Projects several weights sharing the same input `x`, converting `x` to BF16
+/// once when one or more weights are `DenseBf16`.
 #[allow(clippy::too_many_arguments)]
-fn run_depthwise_conv(
+fn project_group_decode(
+    cuda: &Cuda,
+    blas: &Blas,
+    mode: Int8Decode,
+    x: &DeviceBuffer,
+    targets: &mut [(&Resident, &mut DeviceBuffer)],
+    bf16: &mut DeviceBuffer,
+    x_quant: &mut DeviceBuffer,
+    x_scale: &mut DeviceBuffer,
+) -> Result<(), DeviceError> {
+    let mut bf16_ready_cols = 0usize;
+    for (weight, out) in targets.iter_mut() {
+        if matches!(weight.layout, ResidentLayout::DenseBf16) {
+            if bf16_ready_cols != weight.cols {
+                convert_f32_to_bf16_n(cuda, bf16, x, weight.cols)?;
+                bf16_ready_cols = weight.cols;
+            }
+            blas.matvec_bf16(
+                out,
+                &weight.buffers.primary,
+                bf16,
+                weight.rows,
+                weight.cols,
+                weight.stride,
+            )?;
+        } else {
+            matvec_selected(cuda, blas, mode, weight, out, x, bf16, x_quant, x_scale)?;
+        }
+    }
+    Ok(())
+}
+
+/// Batched equivalent of [`project_group_decode`]: converts `x` (`[n, cols]`)
+/// to BF16 once per shared input width across all `DenseBf16` targets.
+fn project_group_batch(
+    gemm: &Gemm<'_>,
+    gemm_scratch: &mut GemmScratch,
+    x: &DeviceBuffer,
+    targets: &mut [(&Resident, &mut DeviceBuffer)],
+    n: usize,
+) -> Result<(), DeviceError> {
+    let mut bf16_ready_cols = 0usize;
+    for (weight, out) in targets.iter_mut() {
+        if n > 1 && matches!(weight.layout, ResidentLayout::DenseBf16) {
+            let need = n * weight.cols;
+            let staged = gemm_scratch
+                .bf16
+                .iter_mut()
+                .find(|buffer| buffer.len() >= need)
+                .ok_or_else(|| {
+                    shape(
+                        &weight.name,
+                        format!("no BF16 staging buffer of at least {need} elements"),
+                    )
+                })?;
+            if bf16_ready_cols != weight.cols {
+                convert_f32_to_bf16_n(gemm.cuda, staged, x, need)?;
+                bf16_ready_cols = weight.cols;
+            }
+            let gemm_shape = GemmShape {
+                rows: weight.rows,
+                n,
+                cols: weight.cols,
+                stride: weight.stride,
+            };
+            gemm.blas
+                .gemm_bf16(out, &weight.buffers.primary, staged, gemm_shape)?;
+        } else {
+            gemm.project(gemm_scratch, weight, x, out, n)?;
+        }
+    }
+    Ok(())
+}
+
+/// Stores one K/V row at `cache_pos` and runs biased cached decode attention.
+#[allow(clippy::too_many_arguments)]
+fn store_and_attend_row(
+    cuda: &Cuda,
+    cache: &mut DeviceKv,
+    q: &DeviceBuffer,
+    k_row: &DeviceBuffer,
+    v_row: &DeviceBuffer,
+    attn_out: &mut DeviceBuffer,
+    splits: &mut crate::AttentionSplits,
+    position: usize,
+    start: usize,
+    kv_dim: usize,
+    head_dim: usize,
+    heads: usize,
+    kv_heads: usize,
+    scale: f32,
+    softcap: f32,
+    extras: AttentionBiasInputs<'_>,
+) -> Result<(), DeviceError> {
+    let cache_pos = position % cache.cache_len;
+    match &mut cache.storage {
+        DeviceKvStorage::F16 { k, v } => {
+            store_kv_pairs_f16(cuda, k, v, k_row, v_row, cache_pos, kv_dim)?;
+            attention_decode_mixed_biased(
+                cuda,
+                q,
+                attn_out,
+                splits,
+                Some(k),
+                Some(v),
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                position,
+                start,
+                kv_dim,
+                head_dim,
+                heads,
+                kv_heads,
+                cache.cache_len,
+                0,
+                cache.ring,
+                scale,
+                softcap,
+                extras,
+            )?;
+        }
+        DeviceKvStorage::Q8 {
+            k,
+            k_scales,
+            v,
+            v_scales,
+            blocks_per_row,
+        } => {
+            store_kv_pairs_q8_row_broadcast(
+                cuda,
+                k,
+                k_scales,
+                v,
+                v_scales,
+                k_row,
+                v_row,
+                cache_pos,
+                kv_dim,
+                *blocks_per_row,
+            )?;
+            attention_decode_mixed_biased(
+                cuda,
+                q,
+                attn_out,
+                splits,
+                None,
+                None,
+                Some(k),
+                Some(v),
+                Some(k_scales),
+                Some(v_scales),
+                true,
+                true,
+                position,
+                start,
+                kv_dim,
+                head_dim,
+                heads,
+                kv_heads,
+                cache.cache_len,
+                *blocks_per_row,
+                cache.ring,
+                scale,
+                softcap,
+                extras,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Saves the rows appended by the pass just run (skipping the first appended
+/// row) plus its last hidden state for the next pass's message queries.
+#[allow(clippy::too_many_arguments)]
+fn save_previous_rows(
+    cuda: &Cuda,
+    dst_rows: &DeviceBuffer,
+    dst_hidden: &DeviceBuffer,
+    src_rows: &DeviceBuffer,
+    src_hidden: &DeviceBuffer,
+    pre_count: usize,
+    block_count: usize,
+    max_rows: usize,
+    elems: usize,
+    row_stride: usize,
+    previous_count: &mut usize,
+) -> Result<(), DeviceError> {
+    let start = pre_count + 1;
+    let count = block_count.saturating_sub(start);
+    if count > max_rows {
+        return Err(shape(
+            "block_rows",
+            format!("previous-pass block rows {count} exceed {max_rows}"),
+        ));
+    }
+    for row in 0..count {
+        copy_d2d(
+            cuda,
+            dst_rows,
+            row * row_stride,
+            src_rows,
+            (start + row) * row_stride,
+            elems,
+        )?;
+    }
+    *previous_count = count;
+    copy_d2d(cuda, dst_hidden, 0, src_hidden, 0, elems)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_depthwise_conv_in_place(
     cuda: &Cuda,
     blas: &Blas,
     mode: Int8Decode,
     conv: &DeviceDepthwiseConv,
-    dynamic_input: &DeviceBuffer,
-    src: &DeviceBuffer,
-    dst: &mut DeviceBuffer,
+    dynamic_input: Option<&DeviceBuffer>,
+    data: &mut DeviceBuffer,
     state: &mut Option<DeviceBuffer>,
     dynamic_row: &mut DeviceBuffer,
     bf16: &mut DeviceBuffer,
@@ -1146,7 +1350,7 @@ fn run_depthwise_conv(
                 let st = state
                     .as_mut()
                     .ok_or_else(|| unsupported("missing static short-conv state"))?;
-                causal_short_conv_static(cuda, dst, src, weight, st, 1, *channels, *kernel)?;
+                causal_short_conv_static_in_place(cuda, data, weight, st, 1, *channels, *kernel)?;
             } else {
                 return Err(unsupported("causal short-conv kernel == 1 not supported"));
             }
@@ -1158,13 +1362,14 @@ fn run_depthwise_conv(
             head_dim,
             kernel,
         } => {
+            let dyn_in = dynamic_input.unwrap_or(data);
             project(
                 cuda,
                 blas,
                 mode,
                 weight_proj,
                 dynamic_row,
-                dynamic_input,
+                dyn_in,
                 bf16,
                 x_quant,
                 x_scale,
@@ -1172,10 +1377,9 @@ fn run_depthwise_conv(
             let st = state
                 .as_mut()
                 .ok_or_else(|| unsupported("missing dynamic short-conv state"))?;
-            causal_short_conv_dynamic(
+            causal_short_conv_dynamic_in_place(
                 cuda,
-                dst,
-                src,
+                data,
                 static_w,
                 dynamic_row,
                 st,
@@ -1204,29 +1408,22 @@ fn run_message_gate(
     ls_gate_rank: &mut DeviceBuffer,
     ls_gate_forget: &mut DeviceBuffer,
     ls_gate_gain: &mut DeviceBuffer,
-    ls_gate_out: &mut DeviceBuffer,
-    ls_mlp_normed: &mut DeviceBuffer,
     bf16: &mut DeviceBuffer,
     x_quant: &mut DeviceBuffer,
     x_scale: &mut DeviceBuffer,
 ) -> Result<(), DeviceError> {
-    // 1. rms0(input) -> gate_concat[0..hidden]
-    rms0_headwise(cuda, ls_gate_out, input, eps, hidden, 1)?;
-    copy_d2d(cuda, ls_gate_concat, 0, ls_gate_out, 0, hidden)?;
-
-    // 2. rms0(message[slot]) -> gate_concat[hidden..2*hidden]
-    copy_d2d(
+    let msg_offset = message_slot * hidden;
+    rms0_concat_pair(
         cuda,
-        ls_mlp_normed,
-        0,
+        ls_gate_concat,
+        input,
         message_all,
-        message_slot * hidden,
+        msg_offset,
+        eps,
         hidden,
+        1,
     )?;
-    rms0_headwise(cuda, ls_gate_out, ls_mlp_normed, eps, hidden, 1)?;
-    copy_d2d(cuda, ls_gate_concat, hidden, ls_gate_out, 0, hidden)?;
 
-    // 3. rank = down * concat; forget = w_forget * rank; gain = w_gain * rank
     let _ = gate.rank;
     project(
         cuda,
@@ -1239,40 +1436,26 @@ fn run_message_gate(
         x_quant,
         x_scale,
     )?;
-    project(
+    project_group_decode(
         cuda,
         blas,
         mode,
-        &gate.forget,
-        ls_gate_forget,
         ls_gate_rank,
-        bf16,
-        x_quant,
-        x_scale,
-    )?;
-    project(
-        cuda,
-        blas,
-        mode,
-        &gate.gain,
-        ls_gate_gain,
-        ls_gate_rank,
+        &mut [(&gate.forget, ls_gate_forget), (&gate.gain, ls_gate_gain)],
         bf16,
         x_quant,
         x_scale,
     )?;
 
-    // 4. out = (1 - tanh(forget)) * input + tanh(gain) * message[slot]
-    tanh_gated_blend(
+    tanh_gated_blend_in_place(
         cuda,
-        ls_gate_out,
         input,
-        ls_mlp_normed,
+        message_all,
+        msg_offset,
         ls_gate_forget,
         ls_gate_gain,
         hidden,
     )?;
-    copy_d2d(cuda, input, 0, ls_gate_out, 0, hidden)?;
     Ok(())
 }
 
@@ -1394,12 +1577,16 @@ impl DeviceModel {
                     taps.push(row);
                 }
             }
-            save_previous_pass(
+            save_previous_rows(
                 cuda,
-                &mut looped.scratch,
+                &looped.scratch.previous_rows,
+                &looped.scratch.previous_hidden,
+                &looped.scratch.block_rows,
                 &scratch.x,
                 pre_count,
                 block_count,
+                looped.scratch.max_rows,
+                hidden,
                 hidden,
                 &mut previous_count,
             )?;
@@ -1461,12 +1648,16 @@ impl DeviceModel {
                         taps.push(row);
                     }
                 }
-                save_previous_pass(
+                save_previous_rows(
                     cuda,
-                    &mut looped.scratch,
+                    &looped.scratch.previous_rows,
+                    &looped.scratch.previous_hidden,
+                    &looped.scratch.block_rows,
                     &scratch.x,
                     pre_count,
                     block_count,
+                    looped.scratch.max_rows,
+                    hidden,
                     hidden,
                     &mut previous_count,
                 )?;
@@ -1566,38 +1757,6 @@ impl DeviceModel {
         *model_pos += 1;
         Ok(())
     }
-}
-
-fn save_previous_pass(
-    cuda: &Cuda,
-    ls: &mut LoopedScratch,
-    x: &DeviceBuffer,
-    pre_count: usize,
-    block_count: usize,
-    hidden: usize,
-    previous_count: &mut usize,
-) -> Result<(), DeviceError> {
-    let start = pre_count + 1;
-    let count = block_count.saturating_sub(start);
-    if count > ls.max_rows {
-        return Err(shape(
-            "block_rows",
-            format!("previous-pass block rows {count} exceed {}", ls.max_rows),
-        ));
-    }
-    for row in 0..count {
-        copy_d2d(
-            cuda,
-            &ls.previous_rows,
-            row * hidden,
-            &ls.block_rows,
-            (start + row) * hidden,
-            hidden,
-        )?;
-    }
-    *previous_count = count;
-    copy_d2d(cuda, &ls.previous_hidden, 0, x, 0, hidden)?;
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1707,8 +1866,6 @@ fn run_looped_layer(
                 &mut ls.gate_rank,
                 &mut ls.gate_forget,
                 &mut ls.gate_gain,
-                &mut ls.gate_out,
-                &mut ls.mlp_normed,
                 &mut scratch.bf16_act,
                 &mut scratch.x_quant,
                 &mut scratch.x_scale,
@@ -1740,7 +1897,8 @@ fn run_looped_layer(
     }
     drop(_p);
 
-    // 3. Q, K, V projections.
+    // 3. Projections from q_normed (grouped so BF16 conversion runs once),
+    // plus separate K/V projections when K/V have their own normed inputs.
     let _p = PhaseScope::new(cuda, Phase::QkvProj);
     let wk = attn
         .wk
@@ -1750,99 +1908,110 @@ fn run_looped_layer(
         .wv
         .as_ref()
         .ok_or_else(|| unsupported(format!("layer {index}: missing wv")))?;
-    project(
-        cuda,
-        blas,
-        mode,
-        &attn.wq,
-        &mut scratch.q,
-        &ls.q_normed,
-        &mut scratch.bf16_act,
-        &mut scratch.x_quant,
-        &mut scratch.x_scale,
-    )?;
-    project(
-        cuda,
-        blas,
-        mode,
-        wk,
-        &mut scratch.k,
-        &ls.k_normed,
-        &mut scratch.bf16_act,
-        &mut scratch.x_quant,
-        &mut scratch.x_scale,
-    )?;
-    project(
-        cuda,
-        blas,
-        mode,
-        wv,
-        &mut scratch.v,
-        &ls.v_normed,
-        &mut scratch.bf16_act,
-        &mut scratch.x_quant,
-        &mut scratch.x_scale,
-    )?;
+    let shared_qkv_input = !blk.full && !has_messages;
+    {
+        let mut q_targets: Vec<(&Resident, &mut DeviceBuffer)> = Vec::with_capacity(6);
+        q_targets.push((&attn.wq, &mut scratch.q));
+        if shared_qkv_input {
+            q_targets.push((wk, &mut scratch.k));
+            q_targets.push((wv, &mut scratch.v));
+        }
+        if let Some(rb) = &blk.relative_bias {
+            q_targets.push((&rb.w, &mut ls.rel));
+        }
+        if let Some(sink_w) = &blk.attn_sink {
+            q_targets.push((sink_w, &mut ls.sinks));
+        }
+        if let Some(gate_w) = &attn.gate {
+            q_targets.push((gate_w, &mut scratch.gate));
+        }
+        project_group_decode(
+            cuda,
+            blas,
+            mode,
+            &ls.q_normed,
+            &mut q_targets,
+            &mut scratch.bf16_act,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+        )?;
+    }
+    if !shared_qkv_input {
+        project(
+            cuda,
+            blas,
+            mode,
+            wk,
+            &mut scratch.k,
+            &ls.k_normed,
+            &mut scratch.bf16_act,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+        )?;
+        project(
+            cuda,
+            blas,
+            mode,
+            wv,
+            &mut scratch.v,
+            &ls.v_normed,
+            &mut scratch.bf16_act,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+        )?;
+    }
 
     // 4. Key & value causal depthwise convs, K L2 clip, V unweighted RMSNorm.
     if let Some(conv) = &blk.key_conv {
-        run_depthwise_conv(
+        run_depthwise_conv_in_place(
             cuda,
             blas,
             mode,
             conv,
-            &ls.k_normed,
-            &scratch.k,
-            &mut ls.conv_out,
+            Some(&ls.k_normed),
+            &mut scratch.k,
             &mut visit.conv[0],
             &mut ls.dynamic_row,
             &mut scratch.bf16_act,
             &mut scratch.x_quant,
             &mut scratch.x_scale,
         )?;
-        copy_d2d(cuda, &scratch.k, 0, &ls.conv_out, 0, kv_dim)?;
     }
     if qk_l2_clip_threshold > 0.0 {
-        l2_clip_headwise(
+        l2_clip_headwise_in_place(
             cuda,
-            &mut ls.conv_out,
-            &scratch.k,
+            &mut scratch.k,
             None,
             head_dim,
             kv_heads,
             kv_heads,
             qk_l2_clip_threshold,
         )?;
-        copy_d2d(cuda, &scratch.k, 0, &ls.conv_out, 0, kv_dim)?;
     }
     if let Some(conv) = &blk.value_conv {
-        run_depthwise_conv(
+        run_depthwise_conv_in_place(
             cuda,
             blas,
             mode,
             conv,
-            &ls.v_normed,
-            &scratch.v,
-            &mut ls.conv_out,
+            Some(&ls.v_normed),
+            &mut scratch.v,
             &mut visit.conv[1],
             &mut ls.dynamic_row,
             &mut scratch.bf16_act,
             &mut scratch.x_quant,
             &mut scratch.x_scale,
         )?;
-        copy_d2d(cuda, &scratch.v, 0, &ls.conv_out, 0, kv_dim)?;
     }
-    rms0_headwise(cuda, &mut ls.conv_out, &scratch.v, eps, head_dim, kv_heads)?;
-    copy_d2d(cuda, &scratch.v, 0, &ls.conv_out, 0, kv_dim)?;
+    rms0_headwise_in_place(cuda, &mut scratch.v, eps, head_dim, kv_heads)?;
 
     // 5. Query scaled L2 clip and full-layer position log scale.
     if let Some(q_clip) = &blk.q_l2_clip
         && qk_l2_clip_threshold > 0.0
     {
-        l2_clip_headwise(
+        l2_clip_headwise_in_place(
             cuda,
-            &mut ls.q_clipped,
-            &scratch.q,
+            &mut scratch.q,
             Some(q_clip),
             head_dim,
             heads,
@@ -1850,39 +2019,24 @@ fn run_looped_layer(
             qk_l2_clip_threshold,
         )?;
         if blk.full && log_scaling_alpha != 0.0 && log_scaling_n_floor > 0 {
-            log_scale_positions(
+            log_scale_positions_in_place(
                 cuda,
                 &mut scratch.q,
-                &ls.q_clipped,
                 q_dim,
                 1,
                 position,
                 log_scaling_alpha,
                 log_scaling_n_floor,
             )?;
-        } else {
-            copy_d2d(cuda, &scratch.q, 0, &ls.q_clipped, 0, q_dim)?;
         }
     }
 
-    // 6. Relative-position bias states.
+    // 6. Relative-position bias clip and full-layer position log scale.
     if let Some(rb) = &blk.relative_bias {
         let rel_width = heads * d_rel;
-        project(
+        l2_clip_headwise_in_place(
             cuda,
-            blas,
-            mode,
-            &rb.w,
             &mut ls.rel,
-            &ls.q_normed,
-            &mut scratch.bf16_act,
-            &mut scratch.x_quant,
-            &mut scratch.x_scale,
-        )?;
-        l2_clip_headwise(
-            cuda,
-            &mut ls.rel_clipped,
-            &ls.rel,
             Some(&rb.clip_scale),
             d_rel,
             heads,
@@ -1890,40 +2044,21 @@ fn run_looped_layer(
             rel_l2_clip_threshold,
         )?;
         if blk.full && log_scaling_alpha != 0.0 && log_scaling_n_floor > 0 {
-            log_scale_positions(
+            log_scale_positions_in_place(
                 cuda,
                 &mut ls.rel,
-                &ls.rel_clipped,
                 rel_width,
                 1,
                 position,
                 log_scaling_alpha,
                 log_scaling_n_floor,
             )?;
-        } else {
-            copy_d2d(cuda, &ls.rel, 0, &ls.rel_clipped, 0, rel_width)?;
         }
-    }
-
-    // 7. Attention sink logits, KV store, and biased cached attention.
-    if let Some(sink_w) = &blk.attn_sink {
-        project(
-            cuda,
-            blas,
-            mode,
-            sink_w,
-            &mut ls.sinks,
-            &ls.q_normed,
-            &mut scratch.bf16_act,
-            &mut scratch.x_quant,
-            &mut scratch.x_scale,
-        )?;
     }
     drop(_p);
 
+    // 7. KV store and biased cached attention.
     let _p = PhaseScope::new(cuda, Phase::AttnHeads);
-    let cache = &mut visit.kv;
-    let cache_pos = position % cache.cache_len;
     let start = if attn.window > 0 {
         position.saturating_sub(attn.window - 1)
     } else {
@@ -1936,99 +2071,29 @@ fn run_looped_layer(
             .as_ref()
             .map(|rb| (&ls.rel, &rb.proj, d_rel, rb.extent)),
     };
-    match &mut cache.storage {
-        DeviceKvStorage::F16 { k, v } => {
-            store_kv_pairs_f16(cuda, k, v, &scratch.k, &scratch.v, cache_pos, kv_dim)?;
-            attention_decode_mixed_biased(
-                cuda,
-                &scratch.q,
-                &mut scratch.attn_out,
-                &mut scratch.attn_splits,
-                Some(k),
-                Some(v),
-                None,
-                None,
-                None,
-                None,
-                false,
-                false,
-                position,
-                start,
-                kv_dim,
-                head_dim,
-                heads,
-                kv_heads,
-                cache.cache_len,
-                0,
-                cache.ring,
-                attn.scale,
-                attn_logit_softcap,
-                extras,
-            )?;
-        }
-        DeviceKvStorage::Q8 {
-            k,
-            k_scales,
-            v,
-            v_scales,
-            blocks_per_row,
-        } => {
-            store_kv_pairs_q8_row_broadcast(
-                cuda,
-                k,
-                k_scales,
-                v,
-                v_scales,
-                &scratch.k,
-                &scratch.v,
-                cache_pos,
-                kv_dim,
-                *blocks_per_row,
-            )?;
-            attention_decode_mixed_biased(
-                cuda,
-                &scratch.q,
-                &mut scratch.attn_out,
-                &mut scratch.attn_splits,
-                None,
-                None,
-                Some(k),
-                Some(v),
-                Some(k_scales),
-                Some(v_scales),
-                true,
-                true,
-                position,
-                start,
-                kv_dim,
-                head_dim,
-                heads,
-                kv_heads,
-                cache.cache_len,
-                *blocks_per_row,
-                cache.ring,
-                attn.scale,
-                attn_logit_softcap,
-                extras,
-            )?;
-        }
-    }
+    store_and_attend_row(
+        cuda,
+        &mut visit.kv,
+        &scratch.q,
+        &scratch.k,
+        &scratch.v,
+        &mut scratch.attn_out,
+        &mut scratch.attn_splits,
+        position,
+        start,
+        kv_dim,
+        head_dim,
+        heads,
+        kv_heads,
+        attn.scale,
+        attn_logit_softcap,
+        extras,
+    )?;
     drop(_p);
 
     // 8. Output sigmoid gate and O projection.
     let _p = PhaseScope::new(cuda, Phase::OProj);
-    if let Some(gate_w) = &attn.gate {
-        project(
-            cuda,
-            blas,
-            mode,
-            gate_w,
-            &mut scratch.gate,
-            &ls.q_normed,
-            &mut scratch.bf16_act,
-            &mut scratch.x_quant,
-            &mut scratch.x_scale,
-        )?;
+    if attn.gate.is_some() {
         mul_sigmoid(cuda, &mut scratch.attn_out, &scratch.gate, q_dim)?;
     }
     project(
@@ -2046,21 +2111,19 @@ fn run_looped_layer(
 
     // 9. Post-attention conv and block-boundary residual update.
     if let Some(conv) = &blk.post_attn_conv {
-        run_depthwise_conv(
+        run_depthwise_conv_in_place(
             cuda,
             blas,
             mode,
             conv,
-            &scratch.proj,
-            &scratch.proj,
-            &mut ls.conv_out,
+            None,
+            &mut scratch.proj,
             &mut visit.conv[2],
             &mut ls.dynamic_row,
             &mut scratch.bf16_act,
             &mut scratch.x_quant,
             &mut scratch.x_scale,
         )?;
-        copy_d2d(cuda, &scratch.proj, 0, &ls.conv_out, 0, hidden)?;
     }
     let boundary = index.is_multiple_of(block_residual_layers.max(1));
     if boundary {
@@ -2125,8 +2188,6 @@ fn run_looped_layer(
             &mut ls.gate_rank,
             &mut ls.gate_forget,
             &mut ls.gate_gain,
-            &mut ls.gate_out,
-            &mut ls.mlp_normed,
             &mut scratch.bf16_act,
             &mut scratch.x_quant,
             &mut scratch.x_scale,
@@ -2163,24 +2224,1216 @@ fn run_looped_layer(
     drop(_p);
 
     if let Some(conv) = &blk.post_ffn_conv {
-        run_depthwise_conv(
+        run_depthwise_conv_in_place(
             cuda,
             blas,
             mode,
             conv,
-            &scratch.proj,
-            &scratch.proj,
-            &mut ls.conv_out,
+            None,
+            &mut scratch.proj,
             &mut visit.conv[3],
             &mut ls.dynamic_row,
             &mut scratch.bf16_act,
             &mut scratch.x_quant,
             &mut scratch.x_scale,
         )?;
-        copy_d2d(cuda, &scratch.proj, 0, &ls.conv_out, 0, hidden)?;
     }
 
     copy_d2d(cuda, &scratch.x, 0, &ls.residual, 0, hidden)?;
     add_vectors_n(cuda, &mut scratch.x, &scratch.proj, hidden)?;
+    Ok(())
+}
+
+/// Default prompt chunk size for looped block-residual batched prefill.
+const LOOPED_PREFILL_CHUNK: usize = 64;
+
+/// Reusable device scratch for batched prefill of up to `cap` tokens.
+struct LoopedBatch {
+    cap: usize,
+    x: DeviceBuffer,
+    layer_input: DeviceBuffer,
+    residual: DeviceBuffer,
+    q_input: DeviceBuffer,
+    k_input: DeviceBuffer,
+    v_input: DeviceBuffer,
+    q_normed: DeviceBuffer,
+    k_normed: DeviceBuffer,
+    v_normed: DeviceBuffer,
+    q: DeviceBuffer,
+    k: DeviceBuffer,
+    v: DeviceBuffer,
+    attn_out: DeviceBuffer,
+    gate: DeviceBuffer,
+    proj: DeviceBuffer,
+    rel: DeviceBuffer,
+    sinks: DeviceBuffer,
+    dynamic_rows: DeviceBuffer,
+    block_rows: DeviceBuffer,
+    block_outs: DeviceBuffer,
+    pre_hidden: DeviceBuffer,
+    previous_rows: DeviceBuffer,
+    previous_hidden: DeviceBuffer,
+    message_out: DeviceBuffer,
+    gate_concat: DeviceBuffer,
+    gate_rank: DeviceBuffer,
+    gate_forget: DeviceBuffer,
+    gate_gain: DeviceBuffer,
+    mlp_input: DeviceBuffer,
+    mlp_normed: DeviceBuffer,
+    row_in: DeviceBuffer,
+    row_out: DeviceBuffer,
+    gemm: GemmScratch,
+    max_rows: usize,
+}
+
+impl LoopedBatch {
+    fn new(cuda: &Cuda, model: &DeviceModel, cap: usize) -> Result<Self, CudaError> {
+        if model.inject_batch_alloc_failure {
+            cuda.alloc_u8(usize::MAX / 2)?;
+        }
+        let dims = &model.dims;
+        let looped = model
+            .looped
+            .as_deref()
+            .expect("LoopedBatch requires looped state");
+        let hidden = dims.hidden;
+        let max_q_dim = dims.max_q_dim;
+        let max_kv_stride = dims.max_kv_stride;
+        let max_heads = dims.head_count.max(1);
+        let max_rel = looped.scratch.rel.len().max(1);
+        let max_dynamic = looped.scratch.dynamic_row.len().max(1);
+        let max_rank = looped.scratch.gate_rank.len().max(1);
+        let max_rows = looped.scratch.max_rows;
+
+        let widest = dims.max_activation().max(2 * hidden);
+        let blocks = widest.div_ceil(32);
+        let bf16 = vec![cuda.alloc_bf16(cap * widest)?];
+        let gemm = GemmScratch {
+            bf16,
+            xq: cuda.alloc_i8(cap * blocks * 32)?,
+            xsc: cuda.alloc_f32(cap * blocks)?,
+            xq2: cuda.alloc_i8(cap * blocks * 32)?,
+            xsc2: cuda.alloc_f32(cap * blocks)?,
+        };
+
+        Ok(Self {
+            cap,
+            x: cuda.alloc_f32(cap * hidden)?,
+            layer_input: cuda.alloc_f32(cap * hidden)?,
+            residual: cuda.alloc_f32(cap * hidden)?,
+            q_input: cuda.alloc_f32(cap * hidden)?,
+            k_input: cuda.alloc_f32(cap * hidden)?,
+            v_input: cuda.alloc_f32(cap * hidden)?,
+            q_normed: cuda.alloc_f32(cap * hidden)?,
+            k_normed: cuda.alloc_f32(cap * hidden)?,
+            v_normed: cuda.alloc_f32(cap * hidden)?,
+            q: cuda.alloc_f32(cap * max_q_dim)?,
+            k: cuda.alloc_f32(cap * max_kv_stride)?,
+            v: cuda.alloc_f32(cap * max_kv_stride)?,
+            attn_out: cuda.alloc_f32(cap * max_q_dim)?,
+            gate: cuda.alloc_f32(cap * max_q_dim)?,
+            proj: cuda.alloc_f32(cap * hidden)?,
+            rel: cuda.alloc_f32(cap * max_rel)?,
+            sinks: cuda.alloc_f32(cap * max_heads)?,
+            dynamic_rows: cuda.alloc_f32(cap * max_dynamic)?,
+            block_rows: cuda.alloc_f32(max_rows * cap * hidden)?,
+            block_outs: cuda.alloc_f32(4 * cap * hidden)?,
+            pre_hidden: cuda.alloc_f32(cap * hidden)?,
+            previous_rows: cuda.alloc_f32(max_rows * cap * hidden)?,
+            previous_hidden: cuda.alloc_f32(cap * hidden)?,
+            message_out: cuda.alloc_f32(4 * cap * hidden)?,
+            gate_concat: cuda.alloc_f32(cap * 2 * hidden)?,
+            gate_rank: cuda.alloc_f32(cap * max_rank)?,
+            gate_forget: cuda.alloc_f32(cap * hidden)?,
+            gate_gain: cuda.alloc_f32(cap * hidden)?,
+            mlp_input: cuda.alloc_f32(cap * hidden)?,
+            mlp_normed: cuda.alloc_f32(cap * hidden)?,
+            row_in: cuda.alloc_f32(hidden)?,
+            row_out: cuda.alloc_f32(hidden)?,
+            gemm,
+            max_rows,
+        })
+    }
+}
+
+impl DeviceModel {
+    /// Batched chunked prefill for block-residual / looped decoders.
+    ///
+    /// Runs every dense projection through batched GEMM, causal short convs
+    /// across the chunk, batched attention when the KV ring does not wrap, and
+    /// expert-grouped MoE (`moe_block_seq`) for host-routed layers. The output
+    /// head runs only on the final token of the final chunk.
+    pub(super) fn prefill_looped(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DeviceError> {
+        let n = tokens.len();
+        if n < 2 {
+            return self.prefill_token_by_token(
+                tokens,
+                "fewer than two tokens: batched prefill needs at least two rows".into(),
+            );
+        }
+        let mut cap = match self.prefill_batch_rows_cap {
+            0 => n.min(LOOPED_PREFILL_CHUNK),
+            limit => n.min(limit),
+        };
+        let mut batch = loop {
+            match LoopedBatch::new(&self.cuda, self, cap) {
+                Ok(b) => break b,
+                Err(_) if cap > 2 => cap = (cap / 2).max(2),
+                Err(error) => {
+                    let reason =
+                        format!("looped batch scratch for {n} rows did not allocate: {error}");
+                    return self.prefill_token_by_token(tokens, reason);
+                }
+            }
+        };
+        let chunk_rows = batch.cap;
+        let total_chunks = n.div_ceil(chunk_rows);
+        let mut logits = Vec::new();
+        for (chunk_idx, chunk) in tokens.chunks(chunk_rows).enumerate() {
+            let is_last = chunk_idx + 1 == total_chunks;
+            logits = self.prefill_looped_chunk(chunk, &mut batch, is_last)?;
+        }
+        self.prefill_stats = PrefillStats {
+            batched: true,
+            prompt_tokens: n,
+            chunks: total_chunks,
+            chunk_rows,
+            fallback_reason: None,
+        };
+        Ok(logits)
+    }
+
+    fn prefill_looped_chunk(
+        &mut self,
+        tokens: &[u32],
+        batch: &mut LoopedBatch,
+        compute_logits: bool,
+    ) -> Result<Vec<f32>, DeviceError> {
+        let n = tokens.len();
+        let hidden = self.dims.hidden;
+        let start_pos = self.pos;
+        let eps = self.rms_epsilon;
+        let mode = self.int8_decode;
+        let keep_vocab = self.output_vocab_len();
+
+        // Gather embeddings on host and upload once.
+        let mut host = vec![0.0f32; n * hidden];
+        let mut row_buf = Vec::with_capacity(hidden);
+        for (i, &token) in tokens.iter().enumerate() {
+            host_embedding_row(&self.embedding, token, &mut row_buf)?;
+            if self.embedding_multiplier != 0.0 && self.embedding_multiplier != 1.0 {
+                for v in &mut row_buf {
+                    *v *= self.embedding_multiplier;
+                }
+            }
+            if self.mu_p_scale != 1.0 {
+                for v in &mut row_buf {
+                    *v *= self.mu_p_scale;
+                }
+            }
+            host[i * hidden..(i + 1) * hidden].copy_from_slice(&row_buf);
+        }
+        batch.x.upload_f32_at(&self.cuda, 0, &host)?;
+
+        let DeviceModel {
+            blas,
+            cuda,
+            layers,
+            scratch,
+            output,
+            output_norm,
+            looped,
+            lm_head_multiplier,
+            final_logit_softcap,
+            attn_logit_softcap,
+            pos: model_pos,
+            ..
+        } = self;
+
+        let looped = looped
+            .as_mut()
+            .ok_or_else(|| unsupported("missing looped decoder state"))?;
+        let gemm = Gemm {
+            cuda,
+            blas,
+            mma: quant_batch_mma_supported(cuda) && mma_env_enabled(),
+        };
+        let row_stride = batch.cap * hidden;
+        let tok_elems = n * hidden;
+
+        if let Some(norm) = &looped.embedding_norm {
+            rmsnorm_rows(cuda, &mut batch.proj, &batch.x, norm, eps, hidden, n)?;
+            copy_d2d(cuda, &batch.x, 0, &batch.proj, 0, tok_elems)?;
+        }
+
+        let mut block_count = 0usize;
+        let layer_count = layers.len();
+        let loop_start = looped.loop_start.min(layer_count);
+        let loop_end = looped.loop_end.min(layer_count);
+        let passes = looped.passes;
+
+        // Pre-loop layers.
+        for index in 0..loop_start {
+            prefill_looped_layer(
+                &gemm,
+                &mut layers[index],
+                &mut looped.visits[index][0],
+                &mut looped.scratch,
+                scratch,
+                batch,
+                index,
+                n,
+                start_pos,
+                eps,
+                *attn_logit_softcap,
+                mode,
+                hidden,
+                looped.block_residual_layers,
+                looped.d_rel,
+                looped.qk_l2_clip_threshold,
+                looped.rel_l2_clip_threshold,
+                looped.log_scaling_alpha,
+                looped.log_scaling_n_floor,
+                false,
+                &mut block_count,
+            )?;
+        }
+
+        if loop_start < loop_end {
+            copy_d2d(cuda, &batch.pre_hidden, 0, &batch.x, 0, tok_elems)?;
+            let pre_count = block_count;
+            let mut previous_count = 0usize;
+
+            for index in loop_start..loop_end {
+                prefill_looped_layer(
+                    &gemm,
+                    &mut layers[index],
+                    &mut looped.visits[index][0],
+                    &mut looped.scratch,
+                    scratch,
+                    batch,
+                    index,
+                    n,
+                    start_pos,
+                    eps,
+                    *attn_logit_softcap,
+                    mode,
+                    hidden,
+                    looped.block_residual_layers,
+                    looped.d_rel,
+                    looped.qk_l2_clip_threshold,
+                    looped.rel_l2_clip_threshold,
+                    looped.log_scaling_alpha,
+                    looped.log_scaling_n_floor,
+                    false,
+                    &mut block_count,
+                )?;
+            }
+            save_previous_rows(
+                cuda,
+                &batch.previous_rows,
+                &batch.previous_hidden,
+                &batch.block_rows,
+                &batch.x,
+                pre_count,
+                block_count,
+                batch.max_rows,
+                tok_elems,
+                row_stride,
+                &mut previous_count,
+            )?;
+
+            for pass in 1..passes {
+                copy_d2d(cuda, &batch.x, 0, &batch.pre_hidden, 0, tok_elems)?;
+                block_count = pre_count;
+                for index in loop_start..loop_end {
+                    let loop_idx = index - loop_start;
+                    let mq = looped.message_queries.get(loop_idx).ok_or_else(|| {
+                        unsupported(format!("loop layer {loop_idx} has no message queries"))
+                    })?;
+                    let rows = previous_count + 1;
+                    block_residual_multi(
+                        cuda,
+                        if previous_count > 0 {
+                            Some(&batch.previous_rows)
+                        } else {
+                            None
+                        },
+                        &batch.previous_hidden,
+                        mq,
+                        &mut batch.message_out,
+                        BLOCK_RESIDUAL_EPS,
+                        rows,
+                        4,
+                        n,
+                        hidden,
+                        row_stride,
+                        row_stride,
+                    )?;
+                    prefill_looped_layer(
+                        &gemm,
+                        &mut layers[index],
+                        &mut looped.visits[index][pass],
+                        &mut looped.scratch,
+                        scratch,
+                        batch,
+                        index,
+                        n,
+                        start_pos,
+                        eps,
+                        *attn_logit_softcap,
+                        mode,
+                        hidden,
+                        looped.block_residual_layers,
+                        looped.d_rel,
+                        looped.qk_l2_clip_threshold,
+                        looped.rel_l2_clip_threshold,
+                        looped.log_scaling_alpha,
+                        looped.log_scaling_n_floor,
+                        true,
+                        &mut block_count,
+                    )?;
+                }
+                save_previous_rows(
+                    cuda,
+                    &batch.previous_rows,
+                    &batch.previous_hidden,
+                    &batch.block_rows,
+                    &batch.x,
+                    pre_count,
+                    block_count,
+                    batch.max_rows,
+                    tok_elems,
+                    row_stride,
+                    &mut previous_count,
+                )?;
+            }
+        }
+
+        // Post-loop layers.
+        for index in loop_end..layer_count {
+            prefill_looped_layer(
+                &gemm,
+                &mut layers[index],
+                &mut looped.visits[index][0],
+                &mut looped.scratch,
+                scratch,
+                batch,
+                index,
+                n,
+                start_pos,
+                eps,
+                *attn_logit_softcap,
+                mode,
+                hidden,
+                looped.block_residual_layers,
+                looped.d_rel,
+                looped.qk_l2_clip_threshold,
+                looped.rel_l2_clip_threshold,
+                looped.log_scaling_alpha,
+                looped.log_scaling_n_floor,
+                false,
+                &mut block_count,
+            )?;
+        }
+
+        *model_pos += n;
+        if !compute_logits {
+            return Ok(Vec::new());
+        }
+
+        // Output head for the last position (n - 1) only.
+        let last_off = (n - 1) * hidden;
+        for row in 0..block_count {
+            copy_d2d(
+                cuda,
+                &looped.scratch.block_rows,
+                row * hidden,
+                &batch.block_rows,
+                row * row_stride + last_off,
+                hidden,
+            )?;
+        }
+        copy_d2d(cuda, &scratch.x, 0, &batch.x, last_off, hidden)?;
+
+        let final_rows = block_count + 1;
+        block_residual_multi(
+            cuda,
+            if block_count > 0 {
+                Some(&looped.scratch.block_rows)
+            } else {
+                None
+            },
+            &scratch.x,
+            &looped.output_residual_query,
+            &mut looped.scratch.block_outs,
+            BLOCK_RESIDUAL_EPS,
+            final_rows,
+            1,
+            1,
+            hidden,
+            hidden,
+            hidden,
+        )?;
+        copy_d2d(
+            cuda,
+            &looped.scratch.mlp_input,
+            0,
+            &looped.scratch.block_outs,
+            0,
+            hidden,
+        )?;
+        rmsnorm(
+            cuda,
+            &mut scratch.norm,
+            &looped.scratch.mlp_input,
+            output_norm,
+            eps,
+        )?;
+        matvec_selected(
+            cuda,
+            blas,
+            mode,
+            output,
+            &mut scratch.logits,
+            &scratch.norm,
+            &mut scratch.bf16_act,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+        )?;
+        let lm_scale = branch_scale(*lm_head_multiplier);
+        if lm_scale != 1.0 {
+            scale_f32_in_place(cuda, &mut scratch.logits, lm_scale)?;
+        }
+        if *final_logit_softcap > 0.0 {
+            logit_softcap(cuda, &mut scratch.logits, *final_logit_softcap)?;
+        }
+        scratch.logits.download(cuda, &mut scratch.host_logits)?;
+        Ok(scratch.host_logits[..keep_vocab].to_vec())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_depthwise_conv_batch_in_place(
+    gemm: &Gemm<'_>,
+    gemm_scratch: &mut GemmScratch,
+    conv: &DeviceDepthwiseConv,
+    dynamic_input: Option<&DeviceBuffer>,
+    data: &mut DeviceBuffer,
+    state: &mut Option<DeviceBuffer>,
+    dynamic_rows: &mut DeviceBuffer,
+    n: usize,
+) -> Result<(), DeviceError> {
+    match conv {
+        DeviceDepthwiseConv::Static {
+            weight,
+            channels,
+            kernel,
+        } => {
+            if *kernel > 1 {
+                let st = state
+                    .as_mut()
+                    .ok_or_else(|| unsupported("missing static short-conv state"))?;
+                causal_short_conv_static_in_place(
+                    gemm.cuda, data, weight, st, n, *channels, *kernel,
+                )?;
+            } else {
+                return Err(unsupported("causal short-conv kernel == 1 not supported"));
+            }
+        }
+        DeviceDepthwiseConv::Dynamic {
+            static_w,
+            weight_proj,
+            heads,
+            head_dim,
+            kernel,
+        } => {
+            let dyn_in = dynamic_input.unwrap_or(data);
+            gemm.project(gemm_scratch, weight_proj, dyn_in, dynamic_rows, n)?;
+            let st = state
+                .as_mut()
+                .ok_or_else(|| unsupported("missing dynamic short-conv state"))?;
+            causal_short_conv_dynamic_in_place(
+                gemm.cuda,
+                data,
+                static_w,
+                dynamic_rows,
+                st,
+                n,
+                *heads,
+                *head_dim,
+                *kernel,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_message_gate_batch(
+    gemm: &Gemm<'_>,
+    gemm_scratch: &mut GemmScratch,
+    gate: &DeviceMessageGate,
+    input: &mut DeviceBuffer,
+    message_all: &DeviceBuffer,
+    message_slot: usize,
+    row_stride: usize,
+    hidden: usize,
+    n: usize,
+    eps: f32,
+    gate_concat: &mut DeviceBuffer,
+    gate_rank: &mut DeviceBuffer,
+    gate_forget: &mut DeviceBuffer,
+    gate_gain: &mut DeviceBuffer,
+) -> Result<(), DeviceError> {
+    let msg_offset = message_slot * row_stride;
+    rms0_concat_pair(
+        gemm.cuda,
+        gate_concat,
+        input,
+        message_all,
+        msg_offset,
+        eps,
+        hidden,
+        n,
+    )?;
+    gemm.project(gemm_scratch, &gate.down, gate_concat, gate_rank, n)?;
+    project_group_batch(
+        gemm,
+        gemm_scratch,
+        gate_rank,
+        &mut [(&gate.forget, gate_forget), (&gate.gain, gate_gain)],
+        n,
+    )?;
+    tanh_gated_blend_in_place(
+        gemm.cuda,
+        input,
+        message_all,
+        msg_offset,
+        gate_forget,
+        gate_gain,
+        n * hidden,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_looped_layer(
+    gemm: &Gemm<'_>,
+    layer: &mut DeviceLayer,
+    visit: &mut DeviceVisitState,
+    ls: &mut LoopedScratch,
+    scratch: &mut Scratch,
+    batch: &mut LoopedBatch,
+    index: usize,
+    n: usize,
+    start_pos: usize,
+    eps: f32,
+    attn_logit_softcap: f32,
+    mode: Int8Decode,
+    hidden: usize,
+    block_residual_layers: usize,
+    d_rel: usize,
+    qk_l2_clip_threshold: f32,
+    rel_l2_clip_threshold: f32,
+    log_scaling_alpha: f32,
+    log_scaling_n_floor: usize,
+    has_messages: bool,
+    block_count: &mut usize,
+) -> Result<(), DeviceError> {
+    let cuda = gemm.cuda;
+    let blas = gemm.blas;
+    let blk = layer
+        .block
+        .as_ref()
+        .ok_or_else(|| unsupported(format!("layer {index}: missing block-residual state")))?;
+    let attn: &DeviceAttention = layer
+        .attention
+        .as_ref()
+        .ok_or_else(|| unsupported(format!("layer {index}: missing attention block")))?;
+    let heads = attn.head_count;
+    let kv_heads = attn.kv_heads;
+    let head_dim = attn.head_dim;
+    let q_dim = attn.q_dim;
+    let kv_dim = attn.kv_stride;
+    let tok_elems = n * hidden;
+    let row_stride = batch.cap * hidden;
+
+    copy_d2d(cuda, &batch.layer_input, 0, &batch.x, 0, tok_elems)?;
+
+    // 1. Attention input block residual.
+    let queries = blk
+        .block_residual
+        .as_ref()
+        .ok_or_else(|| unsupported(format!("layer {index}: missing block residual queries")))?;
+    match &queries.attn {
+        None => {
+            copy_d2d(cuda, &batch.q_input, 0, &batch.layer_input, 0, tok_elems)?;
+            copy_d2d(cuda, &batch.k_input, 0, &batch.layer_input, 0, tok_elems)?;
+            copy_d2d(cuda, &batch.v_input, 0, &batch.layer_input, 0, tok_elems)?;
+        }
+        Some(attn_q) => {
+            let rows = *block_count + 1;
+            block_residual_multi(
+                cuda,
+                if *block_count > 0 {
+                    Some(&batch.block_rows)
+                } else {
+                    None
+                },
+                &batch.layer_input,
+                attn_q,
+                &mut batch.block_outs,
+                BLOCK_RESIDUAL_EPS,
+                rows,
+                queries.attn_rows,
+                n,
+                hidden,
+                row_stride,
+                row_stride,
+            )?;
+            if queries.attn_rows == 1 {
+                copy_d2d(cuda, &batch.q_input, 0, &batch.block_outs, 0, tok_elems)?;
+                copy_d2d(cuda, &batch.k_input, 0, &batch.block_outs, 0, tok_elems)?;
+                copy_d2d(cuda, &batch.v_input, 0, &batch.block_outs, 0, tok_elems)?;
+            } else {
+                copy_d2d(cuda, &batch.q_input, 0, &batch.block_outs, 0, tok_elems)?;
+                copy_d2d(
+                    cuda,
+                    &batch.k_input,
+                    0,
+                    &batch.block_outs,
+                    row_stride,
+                    tok_elems,
+                )?;
+                copy_d2d(
+                    cuda,
+                    &batch.v_input,
+                    0,
+                    &batch.block_outs,
+                    2 * row_stride,
+                    tok_elems,
+                )?;
+            }
+        }
+    }
+
+    // 1b. Cross-pass message gates on Q, K, V inputs.
+    if has_messages {
+        let ctrl = blk
+            .controllers
+            .as_ref()
+            .ok_or_else(|| unsupported(format!("layer {index}: missing message controllers")))?;
+        for (slot, gate, target) in [
+            (0usize, &ctrl.attn, &mut batch.q_input),
+            (1, &ctrl.key, &mut batch.k_input),
+            (2, &ctrl.value, &mut batch.v_input),
+        ] {
+            run_message_gate_batch(
+                gemm,
+                &mut batch.gemm,
+                gate,
+                target,
+                &batch.message_out,
+                slot,
+                row_stride,
+                hidden,
+                n,
+                eps,
+                &mut batch.gate_concat,
+                &mut batch.gate_rank,
+                &mut batch.gate_forget,
+                &mut batch.gate_gain,
+            )?;
+        }
+    }
+
+    // 2. Input norms.
+    rmsnorm_rows(
+        cuda,
+        &mut batch.q_normed,
+        &batch.q_input,
+        &layer.attn_norm,
+        eps,
+        hidden,
+        n,
+    )?;
+    if blk.full || has_messages {
+        let (k_norm_w, v_norm_w) = if blk.full {
+            (
+                blk.key_input_norm
+                    .as_ref()
+                    .ok_or_else(|| unsupported(format!("layer {index}: missing key input norm")))?,
+                blk.value_input_norm.as_ref().ok_or_else(|| {
+                    unsupported(format!("layer {index}: missing value input norm"))
+                })?,
+            )
+        } else {
+            (&layer.attn_norm, &layer.attn_norm)
+        };
+        rmsnorm_rows(
+            cuda,
+            &mut batch.k_normed,
+            &batch.k_input,
+            k_norm_w,
+            eps,
+            hidden,
+            n,
+        )?;
+        rmsnorm_rows(
+            cuda,
+            &mut batch.v_normed,
+            &batch.v_input,
+            v_norm_w,
+            eps,
+            hidden,
+            n,
+        )?;
+    } else {
+        copy_d2d(cuda, &batch.k_normed, 0, &batch.q_normed, 0, tok_elems)?;
+        copy_d2d(cuda, &batch.v_normed, 0, &batch.q_normed, 0, tok_elems)?;
+    }
+
+    // 3. Projections from q_normed (grouped so BF16 conversion runs once),
+    // plus separate K/V projections when K/V have their own normed inputs.
+    let wk = attn
+        .wk
+        .as_ref()
+        .ok_or_else(|| unsupported(format!("layer {index}: missing wk")))?;
+    let wv = attn
+        .wv
+        .as_ref()
+        .ok_or_else(|| unsupported(format!("layer {index}: missing wv")))?;
+    let shared_qkv_input = !blk.full && !has_messages;
+    {
+        let mut q_targets: Vec<(&Resident, &mut DeviceBuffer)> = Vec::with_capacity(6);
+        q_targets.push((&attn.wq, &mut batch.q));
+        if shared_qkv_input {
+            q_targets.push((wk, &mut batch.k));
+            q_targets.push((wv, &mut batch.v));
+        }
+        if let Some(rb) = &blk.relative_bias {
+            q_targets.push((&rb.w, &mut batch.rel));
+        }
+        if let Some(sink_w) = &blk.attn_sink {
+            q_targets.push((sink_w, &mut batch.sinks));
+        }
+        if let Some(gate_w) = &attn.gate {
+            q_targets.push((gate_w, &mut batch.gate));
+        }
+        project_group_batch(gemm, &mut batch.gemm, &batch.q_normed, &mut q_targets, n)?;
+    }
+    if !shared_qkv_input {
+        gemm.project(&mut batch.gemm, wk, &batch.k_normed, &mut batch.k, n)?;
+        gemm.project(&mut batch.gemm, wv, &batch.v_normed, &mut batch.v, n)?;
+    }
+
+    // 4. Key & value causal depthwise convs, K L2 clip, V unweighted RMSNorm.
+    if let Some(conv) = &blk.key_conv {
+        run_depthwise_conv_batch_in_place(
+            gemm,
+            &mut batch.gemm,
+            conv,
+            Some(&batch.k_normed),
+            &mut batch.k,
+            &mut visit.conv[0],
+            &mut batch.dynamic_rows,
+            n,
+        )?;
+    }
+    if qk_l2_clip_threshold > 0.0 {
+        l2_clip_headwise_in_place(
+            cuda,
+            &mut batch.k,
+            None,
+            head_dim,
+            kv_heads,
+            n * kv_heads,
+            qk_l2_clip_threshold,
+        )?;
+    }
+    if let Some(conv) = &blk.value_conv {
+        run_depthwise_conv_batch_in_place(
+            gemm,
+            &mut batch.gemm,
+            conv,
+            Some(&batch.v_normed),
+            &mut batch.v,
+            &mut visit.conv[1],
+            &mut batch.dynamic_rows,
+            n,
+        )?;
+    }
+    rms0_headwise_in_place(cuda, &mut batch.v, eps, head_dim, n * kv_heads)?;
+
+    // 5. Query scaled L2 clip and full-layer position log scale.
+    if let Some(q_clip) = &blk.q_l2_clip
+        && qk_l2_clip_threshold > 0.0
+    {
+        l2_clip_headwise_in_place(
+            cuda,
+            &mut batch.q,
+            Some(q_clip),
+            head_dim,
+            heads,
+            n * heads,
+            qk_l2_clip_threshold,
+        )?;
+        if blk.full && log_scaling_alpha != 0.0 && log_scaling_n_floor > 0 {
+            log_scale_positions_in_place(
+                cuda,
+                &mut batch.q,
+                q_dim,
+                n,
+                start_pos,
+                log_scaling_alpha,
+                log_scaling_n_floor,
+            )?;
+        }
+    }
+
+    // 6. Relative-position bias clip and full-layer position log scale.
+    let rel_width = heads * d_rel;
+    if let Some(rb) = &blk.relative_bias {
+        l2_clip_headwise_in_place(
+            cuda,
+            &mut batch.rel,
+            Some(&rb.clip_scale),
+            d_rel,
+            heads,
+            n * heads,
+            rel_l2_clip_threshold,
+        )?;
+        if blk.full && log_scaling_alpha != 0.0 && log_scaling_n_floor > 0 {
+            log_scale_positions_in_place(
+                cuda,
+                &mut batch.rel,
+                rel_width,
+                n,
+                start_pos,
+                log_scaling_alpha,
+                log_scaling_n_floor,
+            )?;
+        }
+    }
+
+    // 7. KV store and biased cached attention.
+    let cache = &mut visit.kv;
+    let window_start = if attn.window > 0 {
+        start_pos.saturating_sub(attn.window - 1)
+    } else {
+        0
+    };
+    let last_pos = start_pos + n - 1;
+    let fits_batch = !cache.ring || (last_pos - window_start < cache.cache_len);
+
+    if fits_batch {
+        let extras = AttentionBiasInputs {
+            sinks: blk.attn_sink.as_ref().map(|_| &batch.sinks),
+            rel_bias: blk
+                .relative_bias
+                .as_ref()
+                .map(|rb| (&batch.rel, &rb.proj, d_rel, rb.extent)),
+        };
+        match &mut cache.storage {
+            DeviceKvStorage::F16 { k, v } => {
+                store_kv_f16_rows(
+                    cuda,
+                    k,
+                    v,
+                    &batch.k,
+                    &batch.v,
+                    start_pos,
+                    0,
+                    n,
+                    kv_dim,
+                    cache.cache_len,
+                )?;
+                attention_batch_mixed_biased(
+                    cuda,
+                    &batch.q,
+                    &mut batch.attn_out,
+                    Some(k),
+                    Some(v),
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    n,
+                    start_pos,
+                    kv_dim,
+                    head_dim,
+                    heads,
+                    kv_heads,
+                    cache.cache_len,
+                    0,
+                    attn.scale,
+                    attn_logit_softcap,
+                    attn.window,
+                    cache.ring,
+                    extras,
+                )?;
+            }
+            DeviceKvStorage::Q8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+                blocks_per_row,
+            } => {
+                for row in 0..n {
+                    let cache_pos = (start_pos + row) % cache.cache_len;
+                    copy_d2d(cuda, &scratch.k, 0, &batch.k, row * kv_dim, kv_dim)?;
+                    copy_d2d(cuda, &scratch.v, 0, &batch.v, row * kv_dim, kv_dim)?;
+                    store_kv_pairs_q8_row_broadcast(
+                        cuda,
+                        k,
+                        k_scales,
+                        v,
+                        v_scales,
+                        &scratch.k,
+                        &scratch.v,
+                        cache_pos,
+                        kv_dim,
+                        *blocks_per_row,
+                    )?;
+                }
+                attention_batch_mixed_biased(
+                    cuda,
+                    &batch.q,
+                    &mut batch.attn_out,
+                    None,
+                    None,
+                    Some(k),
+                    Some(v),
+                    Some(k_scales),
+                    Some(v_scales),
+                    true,
+                    true,
+                    n,
+                    start_pos,
+                    kv_dim,
+                    head_dim,
+                    heads,
+                    kv_heads,
+                    cache.cache_len,
+                    *blocks_per_row,
+                    attn.scale,
+                    attn_logit_softcap,
+                    attn.window,
+                    cache.ring,
+                    extras,
+                )?;
+            }
+        }
+    } else {
+        // Sliding ring wraps within this chunk: store and attend one row at a time.
+        let extras = AttentionBiasInputs {
+            sinks: blk.attn_sink.as_ref().map(|_| &ls.sinks),
+            rel_bias: blk
+                .relative_bias
+                .as_ref()
+                .map(|rb| (&ls.rel, &rb.proj, d_rel, rb.extent)),
+        };
+        for row in 0..n {
+            let pos = start_pos + row;
+            let start = if attn.window > 0 {
+                pos.saturating_sub(attn.window - 1)
+            } else {
+                0
+            };
+            copy_d2d(cuda, &scratch.q, 0, &batch.q, row * q_dim, q_dim)?;
+            copy_d2d(cuda, &scratch.k, 0, &batch.k, row * kv_dim, kv_dim)?;
+            copy_d2d(cuda, &scratch.v, 0, &batch.v, row * kv_dim, kv_dim)?;
+            if blk.attn_sink.is_some() {
+                copy_d2d(cuda, &ls.sinks, 0, &batch.sinks, row * heads, heads)?;
+            }
+            if blk.relative_bias.is_some() {
+                copy_d2d(cuda, &ls.rel, 0, &batch.rel, row * rel_width, rel_width)?;
+            }
+            store_and_attend_row(
+                cuda,
+                cache,
+                &scratch.q,
+                &scratch.k,
+                &scratch.v,
+                &mut scratch.attn_out,
+                &mut scratch.attn_splits,
+                pos,
+                start,
+                kv_dim,
+                head_dim,
+                heads,
+                kv_heads,
+                attn.scale,
+                attn_logit_softcap,
+                extras,
+            )?;
+            copy_d2d(
+                cuda,
+                &batch.attn_out,
+                row * q_dim,
+                &scratch.attn_out,
+                0,
+                q_dim,
+            )?;
+        }
+    }
+
+    // 8. Output sigmoid gate and O projection.
+    if attn.gate.is_some() {
+        mul_sigmoid(cuda, &mut batch.attn_out, &batch.gate, n * q_dim)?;
+    }
+    gemm.project(
+        &mut batch.gemm,
+        &attn.wo,
+        &batch.attn_out,
+        &mut batch.proj,
+        n,
+    )?;
+
+    // 9. Post-attention conv and block-boundary residual update.
+    if let Some(conv) = &blk.post_attn_conv {
+        run_depthwise_conv_batch_in_place(
+            gemm,
+            &mut batch.gemm,
+            conv,
+            None,
+            &mut batch.proj,
+            &mut visit.conv[2],
+            &mut batch.dynamic_rows,
+            n,
+        )?;
+    }
+    let boundary = index.is_multiple_of(block_residual_layers.max(1));
+    if boundary {
+        if *block_count >= batch.max_rows {
+            return Err(shape(
+                "block_rows",
+                format!("layer {index}: block-state stack overflow"),
+            ));
+        }
+        copy_d2d(
+            cuda,
+            &batch.block_rows,
+            *block_count * row_stride,
+            &batch.layer_input,
+            0,
+            tok_elems,
+        )?;
+        *block_count += 1;
+        copy_d2d(cuda, &batch.residual, 0, &batch.proj, 0, tok_elems)?;
+    } else {
+        copy_d2d(cuda, &batch.residual, 0, &batch.layer_input, 0, tok_elems)?;
+        add_vectors_n(cuda, &mut batch.residual, &batch.proj, tok_elems)?;
+    }
+
+    // 10. MLP input block residual, optional message gate, FFN norm, FFN, post-FFN conv.
+    let mlp_rows = *block_count + 1;
+    block_residual_multi(
+        cuda,
+        if *block_count > 0 {
+            Some(&batch.block_rows)
+        } else {
+            None
+        },
+        &batch.residual,
+        &queries.ffn,
+        &mut batch.block_outs,
+        BLOCK_RESIDUAL_EPS,
+        mlp_rows,
+        1,
+        n,
+        hidden,
+        row_stride,
+        row_stride,
+    )?;
+    copy_d2d(cuda, &batch.mlp_input, 0, &batch.block_outs, 0, tok_elems)?;
+    if has_messages {
+        let ctrl = blk
+            .controllers
+            .as_ref()
+            .ok_or_else(|| unsupported(format!("layer {index}: missing message controllers")))?;
+        run_message_gate_batch(
+            gemm,
+            &mut batch.gemm,
+            &ctrl.mlp,
+            &mut batch.mlp_input,
+            &batch.message_out,
+            3,
+            row_stride,
+            hidden,
+            n,
+            eps,
+            &mut batch.gate_concat,
+            &mut batch.gate_rank,
+            &mut batch.gate_forget,
+            &mut batch.gate_gain,
+        )?;
+    }
+
+    rmsnorm_rows(
+        cuda,
+        &mut batch.mlp_normed,
+        &batch.mlp_input,
+        &layer.ffn_norm,
+        eps,
+        hidden,
+        n,
+    )?;
+
+    let mut ran_routed = false;
+    match &mut layer.ffn {
+        DeviceFfn::HostRouted(host) => {
+            host.run_batch(cuda, &batch.mlp_normed, &mut batch.proj, n)?;
+            ran_routed = true;
+        }
+        DeviceFfn::NativeRouted(native) => {
+            native.run_batch(
+                cuda,
+                blas,
+                &batch.mlp_normed,
+                &mut batch.proj,
+                &mut batch.row_in,
+                &mut batch.row_out,
+                hidden,
+                n,
+            )?;
+            ran_routed = true;
+        }
+        DeviceFfn::Dense(_) => {}
+    }
+    if !ran_routed {
+        for row in 0..n {
+            copy_d2d(
+                cuda,
+                &scratch.norm,
+                0,
+                &batch.mlp_normed,
+                row * hidden,
+                hidden,
+            )?;
+            run_ffn(cuda, blas, scratch, layer, hidden, mode, None)?;
+            copy_d2d(cuda, &batch.proj, row * hidden, &scratch.proj, 0, hidden)?;
+        }
+    }
+
+    if let Some(conv) = &blk.post_ffn_conv {
+        run_depthwise_conv_batch_in_place(
+            gemm,
+            &mut batch.gemm,
+            conv,
+            None,
+            &mut batch.proj,
+            &mut visit.conv[3],
+            &mut batch.dynamic_rows,
+            n,
+        )?;
+    }
+
+    copy_d2d(cuda, &batch.x, 0, &batch.residual, 0, tok_elems)?;
+    add_vectors_n(cuda, &mut batch.x, &batch.proj, tok_elems)?;
     Ok(())
 }

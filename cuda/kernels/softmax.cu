@@ -1258,13 +1258,16 @@ namespace
         const int dist = a.pos - t;
         if (dist >= 0 && dist < a.rel_extent)
         {
-          const float *rs = a.rel_states + static_cast<size_t>(h) * a.d_rel;
           float bias = 0.0f;
-          for (int r = 0; r < a.d_rel; r++)
+          if (sub == 0)
           {
-            bias = fmaf(rs[r], a.rel_proj[static_cast<size_t>(r) * a.rel_extent + dist], bias);
+            const float *rs = a.rel_states + static_cast<size_t>(h) * a.d_rel;
+            for (int r = 0; r < a.d_rel; r++)
+            {
+              bias = fmaf(rs[r], a.rel_proj[static_cast<size_t>(r) * a.rel_extent + dist], bias);
+            }
           }
-          s += bias;
+          s += __shfl_sync(mask, bias, base_lane);
         }
       }
       if (a.softcap > 0.0f)

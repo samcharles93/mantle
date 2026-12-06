@@ -818,6 +818,45 @@ pub fn block_residual_multi(
     )
 }
 
+fn launch_l2_clip(
+    cuda: &Cuda,
+    dst_ptr: *mut f32,
+    src_ptr: *const f32,
+    scale: Option<&DeviceBuffer>,
+    head_dim: usize,
+    heads_per_token: usize,
+    total_heads: usize,
+    threshold: f32,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaL2ClipHeadwiseF32";
+    let scale_ptr = match scale {
+        Some(s) => {
+            s.require_len(heads_per_token * head_dim, OP)?;
+            s.f32_const(OP)?
+        }
+        None => std::ptr::null(),
+    };
+    let head_dim_c = dim(OP, "head_dim", head_dim)?;
+    let heads_pt_c = dim(OP, "heads_per_token", heads_per_token)?;
+    let total_heads_c = dim(OP, "total_heads", total_heads)?;
+    // SAFETY: caller validated dst/src lengths; scale validated above.
+    check(
+        unsafe {
+            ffi::mantleCudaL2ClipHeadwiseF32(
+                dst_ptr,
+                src_ptr,
+                scale_ptr,
+                head_dim_c,
+                heads_pt_c,
+                total_heads_c,
+                threshold,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Per-head L2 clip: `dst = clip(src * scale?, threshold)` over `total_heads`
 /// contiguous chunks of `head_dim`.
 pub fn l2_clip_headwise(
@@ -836,29 +875,72 @@ pub fn l2_clip_headwise(
         .ok_or_else(|| CudaError::invalid(OP, "total_heads * head_dim overflows"))?;
     src.require_len(total, OP)?;
     dst.require_len(total, OP)?;
-    let scale_ptr = match scale {
-        Some(s) => {
-            s.require_len(heads_per_token * head_dim, OP)?;
-            s.f32_const(OP)?
-        }
-        None => std::ptr::null(),
-    };
-    let head_dim_c = dim(OP, "head_dim", head_dim)?;
-    let heads_pt_c = dim(OP, "heads_per_token", heads_per_token)?;
-    let total_heads_c = dim(OP, "total_heads", total_heads)?;
-    let dst_ptr = dst.f32_ptr(OP)?;
-    let src_ptr = src.f32_const(OP)?;
-    // SAFETY: buffer sizes are validated above.
+    launch_l2_clip(
+        cuda,
+        dst.f32_ptr(OP)?,
+        src.f32_const(OP)?,
+        scale,
+        head_dim,
+        heads_per_token,
+        total_heads,
+        threshold,
+    )
+}
+
+/// In-place per-head L2 clip: `data = clip(data * scale?, threshold)`.
+pub fn l2_clip_headwise_in_place(
+    cuda: &Cuda,
+    data: &mut DeviceBuffer,
+    scale: Option<&DeviceBuffer>,
+    head_dim: usize,
+    heads_per_token: usize,
+    total_heads: usize,
+    threshold: f32,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaL2ClipHeadwiseF32";
+    let total = total_heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "total_heads * head_dim overflows"))?;
+    data.require_len(total, OP)?;
+    let ptr = data.f32_ptr(OP)?;
+    launch_l2_clip(
+        cuda,
+        ptr,
+        ptr as *const f32,
+        scale,
+        head_dim,
+        heads_per_token,
+        total_heads,
+        threshold,
+    )
+}
+
+fn launch_log_scale(
+    cuda: &Cuda,
+    dst_ptr: *mut f32,
+    src_ptr: *const f32,
+    width: usize,
+    n_tokens: usize,
+    start_pos: usize,
+    alpha: f32,
+    floor: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaLogScalePositionsF32";
+    let width_c = dim(OP, "width", width)?;
+    let n_tokens_c = dim(OP, "n_tokens", n_tokens)?;
+    let start_pos_c = crate::count(OP, "start_pos", start_pos)?;
+    let floor_c = dim(OP, "floor", floor)?;
+    // SAFETY: caller validated dst/src lengths.
     check(
         unsafe {
-            ffi::mantleCudaL2ClipHeadwiseF32(
+            ffi::mantleCudaLogScalePositionsF32(
                 dst_ptr,
                 src_ptr,
-                scale_ptr,
-                head_dim_c,
-                heads_pt_c,
-                total_heads_c,
-                threshold,
+                width_c,
+                n_tokens_c,
+                start_pos_c,
+                alpha,
+                floor_c,
                 cuda.stream,
             )
         },
@@ -883,27 +965,43 @@ pub fn log_scale_positions(
         .ok_or_else(|| CudaError::invalid(OP, "width * n_tokens overflows"))?;
     src.require_len(total, OP)?;
     dst.require_len(total, OP)?;
-    let width_c = dim(OP, "width", width)?;
-    let n_tokens_c = dim(OP, "n_tokens", n_tokens)?;
-    let start_pos_c = crate::count(OP, "start_pos", start_pos)?;
-    let floor_c = dim(OP, "floor", floor)?;
-    let dst_ptr = dst.f32_ptr(OP)?;
-    let src_ptr = src.f32_const(OP)?;
-    // SAFETY: buffer sizes are validated above.
-    check(
-        unsafe {
-            ffi::mantleCudaLogScalePositionsF32(
-                dst_ptr,
-                src_ptr,
-                width_c,
-                n_tokens_c,
-                start_pos_c,
-                alpha,
-                floor_c,
-                cuda.stream,
-            )
-        },
-        OP,
+    launch_log_scale(
+        cuda,
+        dst.f32_ptr(OP)?,
+        src.f32_const(OP)?,
+        width,
+        n_tokens,
+        start_pos,
+        alpha,
+        floor,
+    )
+}
+
+/// In-place per-position log scaling.
+pub fn log_scale_positions_in_place(
+    cuda: &Cuda,
+    data: &mut DeviceBuffer,
+    width: usize,
+    n_tokens: usize,
+    start_pos: usize,
+    alpha: f32,
+    floor: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaLogScalePositionsF32";
+    let total = width
+        .checked_mul(n_tokens)
+        .ok_or_else(|| CudaError::invalid(OP, "width * n_tokens overflows"))?;
+    data.require_len(total, OP)?;
+    let ptr = data.f32_ptr(OP)?;
+    launch_log_scale(
+        cuda,
+        ptr,
+        ptr as *const f32,
+        width,
+        n_tokens,
+        start_pos,
+        alpha,
+        floor,
     )
 }
 
@@ -942,6 +1040,86 @@ pub fn rms0_headwise(
     )
 }
 
+/// In-place unweighted per-head RMSNorm.
+pub fn rms0_headwise_in_place(
+    cuda: &Cuda,
+    data: &mut DeviceBuffer,
+    eps: f32,
+    head_dim: usize,
+    n_heads: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaRMS0HeadwiseF32";
+    let total = head_dim
+        .checked_mul(n_heads)
+        .ok_or_else(|| CudaError::invalid(OP, "head_dim * n_heads overflows"))?;
+    data.require_len(total, OP)?;
+    let head_dim_c = dim(OP, "head_dim", head_dim)?;
+    let n_heads_c = dim(OP, "n_heads", n_heads)?;
+    let ptr = data.f32_ptr(OP)?;
+    // SAFETY: kernel is safe in-place and `data` covers `total` f32 elements.
+    check(
+        unsafe {
+            ffi::mantleCudaRMS0HeadwiseF32(
+                ptr,
+                ptr as *const f32,
+                eps,
+                head_dim_c,
+                n_heads_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Computes `dst[t, 0..hidden] = rms0(a[t])` and
+/// `dst[t, hidden..2*hidden] = rms0(b[b_offset + t*hidden])` in one launch.
+pub fn rms0_concat_pair(
+    cuda: &Cuda,
+    dst: &mut DeviceBuffer,
+    a: &DeviceBuffer,
+    b: &DeviceBuffer,
+    b_offset: usize,
+    eps: f32,
+    hidden: usize,
+    n_tokens: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaRMS0ConcatPairF32";
+    let tok_elems = n_tokens
+        .checked_mul(hidden)
+        .ok_or_else(|| CudaError::invalid(OP, "n_tokens * hidden overflows"))?;
+    let dst_elems = tok_elems
+        .checked_mul(2)
+        .ok_or_else(|| CudaError::invalid(OP, "2 * n_tokens * hidden overflows"))?;
+    let b_end = b_offset
+        .checked_add(tok_elems)
+        .ok_or_else(|| CudaError::invalid(OP, "b_offset + n_tokens * hidden overflows"))?;
+    dst.require_len(dst_elems, OP)?;
+    a.require_len(tok_elems, OP)?;
+    b.require_len(b_end, OP)?;
+    let hidden_c = dim(OP, "hidden", hidden)?;
+    let n_tokens_c = dim(OP, "n_tokens", n_tokens)?;
+    let dst_ptr = dst.f32_ptr(OP)?;
+    let a_ptr = a.f32_const(OP)?;
+    let b_ptr = b.f32_const(OP)?;
+    // SAFETY: all buffer ranges are validated above.
+    check(
+        unsafe {
+            ffi::mantleCudaRMS0ConcatPairF32(
+                dst_ptr,
+                a_ptr,
+                b_ptr,
+                b_offset as i64,
+                eps,
+                hidden_c,
+                n_tokens_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// `dst[i] = (1 - tanh(forget[i])) * hidden[i] + tanh(gain[i]) * message[i]`.
 pub fn tanh_gated_blend(
     cuda: &Cuda,
@@ -971,6 +1149,48 @@ pub fn tanh_gated_blend(
                 dst_ptr,
                 hidden_ptr,
                 message_ptr,
+                0,
+                forget_ptr,
+                gain_ptr,
+                n_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// In-place `hidden[i] = (1 - tanh(forget[i])) * hidden[i] + tanh(gain[i]) * message[message_offset + i]`.
+pub fn tanh_gated_blend_in_place(
+    cuda: &Cuda,
+    hidden: &mut DeviceBuffer,
+    message: &DeviceBuffer,
+    message_offset: usize,
+    forget: &DeviceBuffer,
+    gain: &DeviceBuffer,
+    n: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaTanhGatedBlendF32";
+    let msg_end = message_offset
+        .checked_add(n)
+        .ok_or_else(|| CudaError::invalid(OP, "message_offset + n overflows"))?;
+    hidden.require_len(n, OP)?;
+    message.require_len(msg_end, OP)?;
+    forget.require_len(n, OP)?;
+    gain.require_len(n, OP)?;
+    let n_c = dim(OP, "n", n)?;
+    let ptr = hidden.f32_ptr(OP)?;
+    let message_ptr = message.f32_const(OP)?;
+    let forget_ptr = forget.f32_const(OP)?;
+    let gain_ptr = gain.f32_const(OP)?;
+    // SAFETY: kernel is safe in-place and all ranges are validated above.
+    check(
+        unsafe {
+            ffi::mantleCudaTanhGatedBlendF32(
+                ptr,
+                ptr as *const f32,
+                message_ptr,
+                message_offset as i64,
                 forget_ptr,
                 gain_ptr,
                 n_c,

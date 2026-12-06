@@ -53,7 +53,7 @@ use crate::{
     Blas, Cuda, CudaError, DeviceBuffer, GemmShape, add_bias_rows, add_vectors, apply_rope_rows,
     attention_inner_f16_cache, attention_inner_f16_cache_batch, attention_inner_mixed_cache,
     attention_inner_mixed_cache_batch, attention_prefill_f16, attention_prefill_f16_supported,
-    attn_gate_scale, convert_f32_to_bf16, deltanet_conv_silu_batch, deltanet_prefill_batch,
+    attn_gate_scale, convert_f32_to_bf16_n, deltanet_conv_silu_batch, deltanet_prefill_batch,
     logit_softcap, quant_batch_mma_supported, quant_matvec_cached_batch,
     quant_matvec_cached_batch_mma_hilo, quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo,
     quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo, rmsnorm, rmsnorm_gated_heads,
@@ -113,6 +113,9 @@ impl DeviceModel {
         let vocab = self.embedding.rows();
         if let Some(&token) = tokens.iter().find(|&&token| token as usize >= vocab) {
             return Err(DeviceError::TokenOutOfRange { token, vocab });
+        }
+        if self.looped.is_some() {
+            return self.prefill_looped(tokens);
         }
         if let Some(reason) = self.prefill_gate(n) {
             return self.prefill_token_by_token(tokens, reason);
@@ -260,7 +263,7 @@ impl DeviceModel {
         None
     }
 
-    fn prefill_token_by_token(
+    pub(super) fn prefill_token_by_token(
         &mut self,
         tokens: &[u32],
         reason: String,
@@ -451,14 +454,13 @@ fn residual_add(
 // ---------------------------------------------------------------------------
 
 /// Quantized-activation and BF16 staging for the batched projections.
-struct GemmScratch {
-    /// BF16 copies of an f32 activation, one buffer per input length the
-    /// batch uses (the conversion needs an exact-length output).
-    bf16: Vec<DeviceBuffer>,
-    xq: DeviceBuffer,
-    xsc: DeviceBuffer,
-    xq2: DeviceBuffer,
-    xsc2: DeviceBuffer,
+pub(super) struct GemmScratch {
+    /// BF16 copies of an f32 activation, sized for the widest input the batch uses.
+    pub(super) bf16: Vec<DeviceBuffer>,
+    pub(super) xq: DeviceBuffer,
+    pub(super) xsc: DeviceBuffer,
+    pub(super) xq2: DeviceBuffer,
+    pub(super) xsc2: DeviceBuffer,
 }
 
 /// Short-conv staging, present when the model has a recurrent layer.
@@ -606,16 +608,16 @@ impl Batch {
 
 /// `MANTLE_CUDA_MMA=0` takes the exact per-row quantised batch instead of the
 /// tensor-core hi/lo split, so the two can be measured against each other.
-fn mma_env_enabled() -> bool {
+pub(super) fn mma_env_enabled() -> bool {
     !matches!(std::env::var("MANTLE_CUDA_MMA").as_deref(), Ok("0"))
 }
 
 /// The pieces a batched projection needs besides its buffers.
-struct Gemm<'a> {
-    cuda: &'a Cuda,
-    blas: &'a Blas,
+pub(super) struct Gemm<'a> {
+    pub(super) cuda: &'a Cuda,
+    pub(super) blas: &'a Blas,
     /// Whether the device runs the sm_80+ tensor-core quant GEMM.
-    mma: bool,
+    pub(super) mma: bool,
 }
 
 impl Gemm<'_> {
@@ -625,7 +627,7 @@ impl Gemm<'_> {
     /// activations in f32 below 16 rows (or when the shape or alignment does not
     /// suit the tensor cores) and use the hi/lo tensor-core kernel otherwise,
     /// which is the reference's `quantGemm` default.
-    fn project(
+    pub(super) fn project(
         &self,
         scratch: &mut GemmScratch,
         weight: &Resident,
@@ -675,16 +677,17 @@ impl Gemm<'_> {
                 self.blas.gemm_f32(out, primary, x, gemm_shape)?;
             }
             ResidentLayout::DenseBf16 => {
+                let need = n * cols;
                 let staged = bf16
                     .iter_mut()
-                    .find(|buffer| buffer.len() == x.len())
+                    .find(|buffer| buffer.len() >= need)
                     .ok_or_else(|| {
                         shape(
                             &weight.name,
-                            format!("no BF16 staging buffer of {} elements", x.len()),
+                            format!("no BF16 staging buffer of at least {need} elements"),
                         )
                     })?;
-                convert_f32_to_bf16(self.cuda, staged, x)?;
+                convert_f32_to_bf16_n(self.cuda, staged, x, need)?;
                 self.blas.gemm_bf16(out, primary, staged, gemm_shape)?;
             }
             ResidentLayout::CachedInt8 { blocks_per_row } => {
