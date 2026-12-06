@@ -355,6 +355,10 @@ pub struct HFConfig {
     pub attention_bias: bool,
     #[serde(default, deserialize_with = "null_or")]
     pub attn_output_gate: bool,
+    /// Whether the output projection is the embedding matrix. `None` when
+    /// the config does not say.
+    #[serde(default)]
+    pub tie_word_embeddings: Option<bool>,
     #[serde(default, deserialize_with = "null_or")]
     pub attention_k_eq_v: bool,
     #[serde(default, deserialize_with = "null_or")]
@@ -901,6 +905,9 @@ fn merge_text_config_missing(cfg: &mut HFConfig, root: &Value) -> Result<(), Mod
     fill_int!(linear_conv_kernel_dim);
     fill_int!(linear_key_head_dim);
     fill_int!(linear_value_head_dim);
+    if cfg.tie_word_embeddings.is_none() {
+        cfg.tie_word_embeddings = text.tie_word_embeddings;
+    }
     fill_int!(linear_num_key_heads);
     fill_int!(linear_num_value_heads);
     fill_positive_float!(rms_norm_eps);

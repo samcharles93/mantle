@@ -420,7 +420,10 @@ pub fn qwen35_spec() -> ArchSpec {
         names: ArchNames {
             embedding: format!("{P}embed_tokens.weight"),
             output_norm: format!("{P}norm.weight"),
+            // The untied checkpoints (9B and up) keep the head at the top
+            // level, outside the language-model prefix.
             output_candidates: outputs(&[
+                "lm_head.weight",
                 "model.language_model.lm_head.weight",
                 "model.language_model.embed_tokens.weight",
             ]),

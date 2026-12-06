@@ -817,6 +817,12 @@ fn load_model_with_spec(
                         what: "output projection".to_string(),
                         candidates: output_candidates.clone(),
                     })?;
+                check_untied_output(
+                    cfg.tie_word_embeddings,
+                    embeddings.name(),
+                    output.name(),
+                    &output_candidates,
+                )?;
                 (embeddings, output)
             }
         };
@@ -1033,6 +1039,26 @@ fn needs_one_centered_rms_norm(cfg: &HFConfig) -> bool {
 }
 
 /// `logits_scaling` is a divisor, so the runtime multiplier is its reciprocal.
+/// Refuses an output projection that fell back to the embedding matrix when
+/// the config says the two are separate. That happens when a checkpoint
+/// stores its head under a name the spec does not list, and the model then
+/// decodes with the wrong matrix and prints noise instead of failing.
+fn check_untied_output(
+    tie_word_embeddings: Option<bool>,
+    embedding: &str,
+    output: &str,
+    candidates: &[String],
+) -> Result<(), LoadError> {
+    if tie_word_embeddings == Some(false) && output == embedding {
+        return Err(LoadError::MissingCandidates {
+            what: "output projection (tie_word_embeddings is false, so the embedding matrix is not it)"
+                .to_string(),
+            candidates: candidates.iter().filter(|c| *c != embedding).cloned().collect(),
+        });
+    }
+    Ok(())
+}
+
 fn lm_head_multiplier(cfg: &HFConfig) -> f64 {
     if cfg.lm_head_multiplier != 0.0 {
         return cfg.lm_head_multiplier;
@@ -3897,6 +3923,25 @@ mod tests {
             resident_cached, raw,
             "the opt-in must cache every q8 weight"
         );
+    }
+
+    #[test]
+    fn an_untied_config_refuses_the_embedding_as_output() {
+        let candidates = vec!["lm_head.weight".to_string(), "embed.weight".to_string()];
+        let refused = check_untied_output(Some(false), "embed.weight", "embed.weight", &candidates)
+            .expect_err("untied config resolved to the embeddings");
+        assert!(refused.to_string().contains("lm_head.weight"), "{refused}");
+        assert!(
+            !refused
+                .to_string()
+                .contains("[\"lm_head.weight\", \"embed.weight\"]")
+        );
+        for tie in [Some(true), None] {
+            check_untied_output(tie, "embed.weight", "embed.weight", &candidates)
+                .expect("tied or unstated configs may share the matrix");
+        }
+        check_untied_output(Some(false), "embed.weight", "lm_head.weight", &candidates)
+            .expect("a separate head is what an untied config wants");
     }
 
     #[test]
