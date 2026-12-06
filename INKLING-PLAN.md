@@ -356,8 +356,8 @@ Recorded from the first review pass so the next stage does not relitigate them:
   tensor, and the activation is `Silu` or the softcapped SwiGLU with its caps.
   The loader sets all four from the spec and config; the runtime never infers
   them from the container. Selection is `ops::routing::select_routed_experts`
-  and the router matvec stays in the engine; `k > 8` still leaves the outputs
-  untouched, preserving the reference runtime's behaviour.
+  and the router matvec stays in the engine; a `k` above
+  `ops::routing::MAX_TOP_K` is refused at load.
 - The block states the model appends are the **inputs** of the boundary layers
   (0, 3, 6 and 9 at a block size of 3), not their outputs: the loop appends
   `hidden_states` before reassigning it to the layer's output. The final input

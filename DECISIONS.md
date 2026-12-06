@@ -705,3 +705,33 @@ self-baseline, confirming `greedy` tokens are unchanged, and measuring RoPE
 table diffs across test profiles) is deferred until active host benchmarks
 complete.
 
+
+## ADR-026: A bfloat16 reference is an integration gate, not a numeric one
+
+Status: accepted (2026-12-06)
+
+Context: MiniCPM5-15B-A2.5B is 15B parameters, so its float32 weights are 60 GB
+and the host does not have them. Its `full-parity` fixture therefore has to be
+recorded in the checkpoint's own bfloat16, which ADR-025's neighbours in
+`references/parity-in-practice.md` warn against: bfloat16 output rounding moves
+the residual stream ~0.4% per layer, the model amplifies that, and by mid-depth
+two correct implementations differ in the tenths of a logit. Gating such a
+fixture the way the float32 ones are gated would either fail on a correct
+implementation or force tolerances so wide that nothing is tested.
+
+Decision: the `full-parity` tier for this architecture asserts two things and
+records everything else. Per layer, the last position's residual relative to that
+layer's own L2 norm, against a bound an order of magnitude below what a dropped
+mechanism produces (measured 5.5e-3 to 8.1e-2, bound 2e-1). Per greedy step, the
+token, but only at steps where the reference's own top-1 margin is wider than the
+logit drift the run actually measured, with the count of such steps asserted so a
+prompt that compares nothing fails. The fixture records each step's margin for
+that decision.
+
+Consequences: twelve of sixteen greedy steps are gated for this checkpoint and all
+twelve agree; the four thin ones are printed and skipped. The tier cannot see a
+routing decision that changes no ranking, a route scale wrong by a few percent, or
+a RoPE error at short positions, and says so in `oracle/minicpm5_moe/README.md`.
+Those mechanisms belong to the float32 tiny fixture and the `ops` tests, which is
+where the next architecture should put them too. A future checkpoint small enough
+for a float32 reference must be gated in float32 regardless of this ADR.
