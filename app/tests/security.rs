@@ -282,6 +282,24 @@ fn cli_pack_keygen_sign_verify_and_tamper_detection_end_to_end() {
         parsed["report"]["provenance"]["source_repo"],
         "example/tiny-qwen3"
     );
+    // Provenance is outside the integrity root and the signature, so even a
+    // fully verified, signed file must not present it as verified.
+    assert_eq!(parsed["provenance_verified"], false);
+    let verify_text = Command::new(bin)
+        .args([
+            "verify",
+            mcf_path.to_str().unwrap(),
+            "--key",
+            root.join("pub.pub").to_str().unwrap(),
+        ])
+        .output()
+        .expect("verify text");
+    let text = String::from_utf8_lossy(&verify_text.stdout);
+    assert!(text.contains("Signature:  OK"), "{text}");
+    assert!(
+        text.contains("Source:     example/tiny-qwen3 (unverified)"),
+        "{text}"
+    );
 
     // 4) Flip 1 byte in TensorData -> verify MUST fail!
     let opened = mcf::File::open(&mcf_path).expect("open");

@@ -119,6 +119,9 @@ pub struct VerifyReport {
     pub sections_checked: usize,
     pub tensor_chunks_checked: usize,
     pub tensor_chunks_total: usize,
+    /// Read from `provenance.v1`, which lives in `AuxData` and is therefore
+    /// outside `root_digest` and any signature: anyone can rewrite it without
+    /// failing verification.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provenance: Option<Provenance>,
     #[serde(skip_serializing_if = "Option::is_none")]

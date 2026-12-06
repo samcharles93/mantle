@@ -135,6 +135,10 @@ pub struct SignArgs {
 struct VerifyJsonOutput {
     path: String,
     report: VerifyReport,
+    /// Always `false` when `report.provenance` is present: provenance sits
+    /// outside the integrity root and the signature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provenance_verified: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     file_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -264,6 +268,7 @@ pub fn run_verify(mut args: VerifyArgs) -> Result<(), Box<dyn std::error::Error>
     if args.json {
         let out = VerifyJsonOutput {
             path: path.display().to_string(),
+            provenance_verified: report.provenance.as_ref().map(|_| false),
             report,
             file_sha256: computed_sha256,
             signature_verified: sig_verified,
@@ -307,12 +312,15 @@ pub fn run_verify(mut args: VerifyArgs) -> Result<(), Box<dyn std::error::Error>
     if let Some(prov) = &report.provenance {
         if let Some(repo) = &prov.source_repo {
             println!(
-                "Source:     {}",
+                "Source:     {} (unverified)",
                 crate::text::sanitize_terminal(repo, false)
             );
         }
         if let Some(rev) = &prov.source_rev() {
-            println!("Revision:   {}", crate::text::sanitize_terminal(rev, false));
+            println!(
+                "Revision:   {} (unverified)",
+                crate::text::sanitize_terminal(rev, false)
+            );
         }
     }
     if sig_verified == Some(true) {
