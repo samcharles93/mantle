@@ -5,8 +5,9 @@
 //! them.
 
 use mcf::{
-    DType, NQ4_LEVELS, TQ_SUPER_BYTES, TQ_SUPER_SIZE, bf16_to_f32, decode_tq_super, fp16_to_f32,
-    gq_payload_layout_for, nq_payload_layout_for, quant_payload_size, tq_payload_layout_for,
+    DType, LQ_BLOCK_BYTES, NQ4_LEVELS, TQ_SUPER_BYTES, TQ_SUPER_SIZE, bf16_to_f32, decode_lq_block,
+    decode_tq_super, fp16_to_f32, gq_payload_layout_for, lq_payload_layout_for, lq_sub_scale,
+    nq_payload_layout_for, quant_payload_size, tq_payload_layout_for,
 };
 
 /// Elements per quantization block.
@@ -45,6 +46,10 @@ pub enum Family {
     /// (`tq-*`). Blocks are not byte-aligned, so `block_data_bytes` is 0 and
     /// codes come from [`decode_row_codes`].
     T,
+    /// E8-lattice codes (`lq2`): a bf16 scale per 256 columns, and per
+    /// 32-element block an 8-byte word holding a 4-bit sub-scale and four
+    /// 8-element vector codes. Codes come from [`decode_row_codes`].
+    L,
 }
 
 /// Small, plain data: `Copy` so a group of matrices can hold one layout each in
@@ -88,6 +93,27 @@ pub fn quant_layout(
         return Err("unsupported quant dtype".into());
     }
     let to_usize = |v: u64| usize::try_from(v).map_err(|_| "quant payload too large".to_string());
+    if dtype.is_lq() {
+        let shape = [rows as u64, cols as u64];
+        let layout = lq_payload_layout_for(&shape, dtype).map_err(|e| e.to_string())?;
+        if layout.total_bytes != raw_len as u64 {
+            return Err("quant payload size mismatch".into());
+        }
+        return Ok(QuantLayout {
+            family: Family::L,
+            bits: 2,
+            blocks_per_row: to_usize(layout.blocks_per_row)?,
+            block_data_bytes: LQ_BLOCK_BYTES,
+            scale_off: to_usize(layout.scale_off)?,
+            scale_count: to_usize(layout.scale_bytes / 2)?,
+            sub_scale_off: 0,
+            sub_scale_count: 0,
+            group: 256,
+            groups_per_row: to_usize(layout.supers_per_row)?,
+            data_off: to_usize(layout.data_off)?,
+            data_bytes: to_usize(layout.data_bytes)?,
+        });
+    }
     if dtype.is_tq() {
         let shape = [rows as u64, cols as u64];
         let layout = tq_payload_layout_for(&shape, dtype).map_err(|e| e.to_string())?;
@@ -256,6 +282,15 @@ pub fn packed4_row_scales(layout: &QuantLayout, raw: &[u8], row: usize, out: &mu
                 sb += 1;
             }
         }
+        Family::L => {
+            let spr = layout.groups_per_row;
+            for (b, slot) in out.iter_mut().take(bpr).enumerate() {
+                let super_scale = bf16_to_f32(u16_at((row * spr + b / 8) * 2));
+                let word = layout.data_off + (row * bpr + b) * LQ_BLOCK_BYTES;
+                let u = raw.get(word).copied().unwrap_or(0) & 0x0F;
+                *slot = super_scale * lq_sub_scale(u);
+            }
+        }
         Family::G | Family::N | Family::T => {
             let gpr = layout.groups_per_row;
             let blocks_per_group = layout.group / 32;
@@ -276,7 +311,7 @@ pub fn packed4_row_scales(layout: &QuantLayout, raw: &[u8], row: usize, out: &mu
     }
 }
 
-/// Writes row `row`'s int8 codes for the table families (`nq4`, `tq`),
+/// Writes row `row`'s int8 codes for the table families (`nq4`, `tq`, `lq2`),
 /// `blocks_per_row * 32` of them, so a row times its block scales is the
 /// decoded weight. Other families decode with their own block readers.
 pub fn decode_row_codes(
@@ -324,7 +359,22 @@ pub fn decode_row_codes(
             }
             Ok(())
         }
-        _ => Err("row codes are only defined for the nq4 and tq families".into()),
+        Family::L => {
+            let start = layout.data_off + row * layout.blocks_per_row * LQ_BLOCK_BYTES;
+            let data = raw
+                .get(start..start + layout.blocks_per_row * LQ_BLOCK_BYTES)
+                .ok_or_else(|| "lq2 data out of range".to_string())?;
+            for (dst, src) in out
+                .as_chunks_mut::<32>()
+                .0
+                .iter_mut()
+                .zip(data.as_chunks::<LQ_BLOCK_BYTES>().0)
+            {
+                decode_lq_block(dst, src);
+            }
+            Ok(())
+        }
+        _ => Err("row codes are only defined for the nq4, tq and lq2 families".into()),
     }
 }
 

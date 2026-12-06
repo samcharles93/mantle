@@ -40,6 +40,7 @@ mod gq;
 mod header;
 mod integrity;
 mod le;
+mod lq;
 mod modelinfo;
 mod native_experts;
 mod nq;
@@ -92,6 +93,10 @@ pub use integrity::{
     build_integrity_from_slice, encode_integrity_aux_section, extract_chat_template_sha256,
     file_sha256, read_integrity_metadata, sha256_hex, verify_container,
 };
+pub use lq::{
+    E8_GRID, E8_GRID_LEN, LQ_BLOCK_BYTES, LQ2, LQPayloadLayout, decode_lq_block, decode_lq_row,
+    encode_lq_tensor, encode_lq_tensor_weighted, is_lq_dtype, lq_payload_layout_for, lq_sub_scale,
+};
 pub use modelinfo::{
     Arch, ExtrasValue, KV_FLOAT32, KV_STRING, KV_UINT32, MODEL_INFO_VERSION_V1, ModelInfo,
     RopeType, encode_model_info,
@@ -102,8 +107,8 @@ pub use native_experts::{
     layout_for as native_experts_layout,
 };
 pub use nq::{
-    NQ4_LEVELS, decode_nq_block, decode_nq_row, encode_nq_tensor, is_nq_dtype, nq_dtype, nq_group,
-    nq_name, nq_payload_layout_for,
+    NQ4_LEVELS, decode_nq_block, decode_nq_row, encode_nq_tensor, encode_nq_tensor_weighted,
+    is_nq_dtype, nq_dtype, nq_group, nq_name, nq_payload_layout_for,
 };
 pub use quant_encode::{
     encode_k_tensor, encode_q_tensor, k_dtype_for_bits, q_dtype_for_bits, quant_code_range,
@@ -134,8 +139,8 @@ pub use tensor_index::{
 };
 pub use tq::{
     TQ_SUPER_BYTES, TQ_SUPER_SIZE, TQPayloadLayout, decode_tq_row, decode_tq_row_codes,
-    decode_tq_super, encode_tq_tensor, is_tq_dtype, tq_dtype, tq_group, tq_name,
-    tq_payload_layout_for,
+    decode_tq_super, encode_tq_tensor, encode_tq_tensor_weighted, is_tq_dtype, tq_dtype, tq_group,
+    tq_name, tq_payload_layout_for,
 };
 pub use uq::{
     UQPayloadLayout, decode_uq_row, encode_uq_payload, encode_uq_tensor, is_uq_dtype, uq_bits,

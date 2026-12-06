@@ -239,6 +239,14 @@ pub fn validate_quant_record(record: &QuantRecord) -> Result<()> {
                 return Err(McfError::Corrupt("invalid nq4 quant record"));
             }
         }
+        _ if method.is_lq() => {
+            if record.domain != weights
+                || record.block_size != QUANT_BLOCK_SIZE as u16
+                || record.super_size != QUANT_SUPER_SIZE as u16
+            {
+                return Err(McfError::Corrupt("invalid lq2 quant record"));
+            }
+        }
         _ if method.is_tq() => {
             let group = crate::tq::tq_group(method).unwrap_or(0);
             if record.domain != weights

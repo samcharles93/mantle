@@ -60,7 +60,7 @@ mantle run Inkling-2-Mini --temp 0 --system "You are a helpful assistant." "Name
 # Pack a Hugging Face Safetensors directory into .mcf
 mantle pack --input /path/to/model --output /work/models/mcf/MyModel.mcf
 
-# Quantise an existing .mcf container (k4, k6, k3, k2, q8, gqN-G, nq4-G, tq-G, uq2..uq4, or mixed via --assignments)
+# Quantise an existing .mcf container (k4, k6, k3, k2, q8, gqN-G, nq4-G, tq-G, lq2, uq2..uq4, or mixed via --assignments)
 mantle quantize --input "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" \
     --output /tmp/LFM3-1.7B.k4.mcf \
     --method k4

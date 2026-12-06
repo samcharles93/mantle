@@ -323,7 +323,9 @@ pub fn build_quant_cache(w: &QuantMat<'_>) -> Result<BuiltQuantCache, String> {
                 }
             }
         }
-        crate::gemm::layout::Family::N | crate::gemm::layout::Family::T => {
+        crate::gemm::layout::Family::N
+        | crate::gemm::layout::Family::T
+        | crate::gemm::layout::Family::L => {
             let bpr = layout.blocks_per_row;
             for r in 0..w.rows {
                 crate::gemm::layout::packed4_row_scales(
@@ -1121,7 +1123,7 @@ pub fn dequantize_row(dst: &mut [f32], w: &QuantMat<'_>, row: usize) -> Result<(
     let blocks = layout.blocks_per_row;
     let mut scales = vec![0.0; blocks];
     packed4_row_scales(&layout, w.raw, row, &mut scales);
-    if matches!(layout.family, Family::N | Family::T) {
+    if matches!(layout.family, Family::N | Family::T | Family::L) {
         let mut codes = vec![0i8; blocks * BLOCK];
         crate::gemm::layout::decode_row_codes(&layout, w.raw, row, &mut codes)?;
         for (col, slot) in dst[..w.cols].iter_mut().enumerate() {
@@ -3401,11 +3403,11 @@ mod tests {
         }
     }
 
-    /// The table families (nq4, tq) reach the kernels only through the int8
+    /// The table families (nq4, tq, lq2) reach the kernels only through the int8
     /// cache, so the cache, `dequantize_row` and `mcf`'s own row decoder must
     /// agree bit for bit, and the batched GEMM over the cache must match an
     /// f32 product of the decoded weights within the activation quantisation
-    /// bound. 320 columns leave a ragged nq4-128 group and half a tq
+    /// bound. 320 columns leave a ragged nq4-128 group, and half a tq or lq2
     /// super-block of padding.
     #[test]
     fn table_families_decode_and_multiply_through_the_int8_cache() {
@@ -3421,6 +3423,16 @@ mod tests {
             let mut want = vec![0f32; rows * cols];
             for r in 0..rows {
                 mcf::decode_nq_row(&raw, &layout, r, cols, &mut want[r * cols..(r + 1) * cols])
+                    .expect("decode");
+            }
+            cases.push((dtype, raw, want));
+        }
+        {
+            let (dtype, raw) = mcf::encode_lq_tensor(&src, rows, cols).expect("lq2");
+            let layout = mcf::lq_payload_layout_for(&shape, dtype).expect("layout");
+            let mut want = vec![0f32; rows * cols];
+            for r in 0..rows {
+                mcf::decode_lq_row(&raw, &layout, r, cols, &mut want[r * cols..(r + 1) * cols])
                     .expect("decode");
             }
             cases.push((dtype, raw, want));

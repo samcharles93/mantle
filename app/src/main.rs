@@ -30,6 +30,7 @@ mod compare;
 mod config;
 mod fit;
 mod human;
+mod importance;
 mod inspect;
 mod pack;
 mod paths;

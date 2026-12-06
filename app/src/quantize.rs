@@ -14,11 +14,11 @@ use mcf::{
     AUX_DATA_VERSION, DType, FLAG_TENSOR_DATA_ALIGNED64, File, Provenance, QUANT_BLOCK_SIZE,
     QUANT_INFO_VERSION, QUANT_SUPER_SIZE, QuantDomain, QuantRecord, Section, SectionType,
     TENSOR_INDEX_VERSION, TensorIndex, TensorIndexRecord, Writer, build_integrity_from_file,
-    encode_gq_tensor, encode_integrity_aux_section, encode_k_tensor, encode_nq_tensor,
-    encode_q_tensor, encode_quant_info_section, encode_tensor_index_section, encode_tq_tensor,
-    encode_uq_tensor, expected_tensor_size, extract_chat_template_sha256, gq_dtype, gq_name,
-    nq_dtype, nq_name, read_integrity_metadata, tq_dtype, tq_name, uq_dtype_for_bits,
-    validate_tensor_range, validate_tensor_store,
+    encode_gq_tensor, encode_integrity_aux_section, encode_k_tensor, encode_lq_tensor_weighted,
+    encode_nq_tensor_weighted, encode_q_tensor, encode_quant_info_section,
+    encode_tensor_index_section, encode_tq_tensor_weighted, encode_uq_tensor, expected_tensor_size,
+    extract_chat_template_sha256, gq_dtype, gq_name, nq_dtype, nq_name, read_integrity_metadata,
+    tq_dtype, tq_name, uq_dtype_for_bits, validate_tensor_range, validate_tensor_store,
 };
 
 /// On-disk version of the rebuilt TensorData section.
@@ -152,7 +152,8 @@ pub struct QuantizeArgs {
 
     /// Quantization method: keep, k6, k4, k3, k2, q8, uqN, gqN or
     /// gqN-{32,64,128} (gqN is gqN-128), nq4-{32,64,128} (4-bit, non-uniform
-    /// levels) or tq-{64,128,256} (ternary, under 2 bits per weight)
+    /// levels), tq-{64,128,256} (ternary, under 2 bits per weight) or lq2
+    /// (E8 lattice, 2.06 bits per weight)
     #[arg(long, default_value = "k4")]
     pub method: String,
 
@@ -180,6 +181,12 @@ pub struct QuantizeArgs {
     /// Path to a JSON file with per-tensor uq* codebooks (SLQ search output)
     #[arg(long)]
     pub codebooks: Option<PathBuf>,
+
+    /// Per-column importance from `mantle probe --importance-out`. The nq4,
+    /// tq and lq2 encoders weigh each weight's error by the activation energy
+    /// of its input column; lq2 needs it to beat k2. Other methods ignore it
+    #[arg(long)]
+    pub importance: Option<PathBuf>,
 
     /// Omit the 0x0108 AuxData integrity manifest
     #[arg(long = "no-integrity")]
@@ -239,6 +246,14 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
         None => None,
     };
 
+    let importance = match args.importance.as_deref() {
+        Some(path) => Some(
+            crate::importance::read(path)
+                .map_err(|err| QuantizeError::invalid(format!("quantize: {err}")))?,
+        ),
+        None => None,
+    };
+
     let opts = QuantizeOptions {
         input,
         output: out_path,
@@ -249,6 +264,7 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
         min_clip,
         max_clip,
         codebooks,
+        importance,
         progress: PROGRESS,
         include_integrity: !args.no_integrity,
     };
@@ -298,6 +314,7 @@ pub(crate) fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeErr
         "k3" => Some(("k3", DType::K3, 3, 'k')),
         "k2" => Some(("k2", DType::K2, 2, 'k')),
         "q8" => Some(("q8", DType::Q8, 8, 'q')),
+        "lq2" => Some(("lq2", mcf::LQ2, 2, 'l')),
         _ => None,
     };
     if trimmed == "q4" {
@@ -479,7 +496,7 @@ fn parse_recipe(value: &str) -> Result<Recipe, QuantizeError> {
 fn upgraded_method(base: &QuantMethod) -> Option<QuantMethod> {
     let name = match base.family {
         'x' => return None,
-        'k' | 'n' | 't' if base.bits < 6 => "k6".to_string(),
+        'k' | 'n' | 't' | 'l' if base.bits < 6 => "k6".to_string(),
         'g' if base.bits < 6 => format!("gq6-{}", base.block_size),
         _ => return None,
     };
@@ -963,6 +980,7 @@ pub(crate) fn quantize_tensor(
     min_override: Option<f32>,
     max_override: Option<f32>,
     codebooks: Option<&[Vec<f32>]>,
+    importance: Option<&[f32]>,
 ) -> Result<(Vec<u8>, f32, f32), QuantizeError> {
     if rows == 0 || cols == 0 {
         return Err(QuantizeError::invalid("invalid tensor shape"));
@@ -985,7 +1003,7 @@ pub(crate) fn quantize_tensor(
         return Err(QuantizeError::invalid("min-clip greater than max-clip"));
     }
 
-    if !matches!(method.family, 'q' | 'k' | 'u' | 'g' | 'n' | 't') {
+    if !matches!(method.family, 'q' | 'k' | 'u' | 'g' | 'n' | 't' | 'l') {
         return Err(QuantizeError::invalid("unsupported quantization family"));
     }
 
@@ -1022,11 +1040,11 @@ pub(crate) fn quantize_tensor(
             }
             Ok((payload, min_clip, max_clip))
         }
-        'n' | 't' => {
-            let encoded = if method.family == 'n' {
-                encode_nq_tensor(source, rows, cols, method.block_size)
-            } else {
-                encode_tq_tensor(source, rows, cols, method.block_size)
+        'n' | 't' | 'l' => {
+            let encoded = match method.family {
+                'n' => encode_nq_tensor_weighted(source, rows, cols, method.block_size, importance),
+                't' => encode_tq_tensor_weighted(source, rows, cols, method.block_size, importance),
+                _ => encode_lq_tensor_weighted(source, rows, cols, importance),
             };
             let (dtype, payload) =
                 encoded.map_err(|source| QuantizeError::tensor_mcf(name, source))?;
@@ -1067,6 +1085,7 @@ struct QuantizeOptions {
     min_clip: Option<f32>,
     max_clip: Option<f32>,
     codebooks: Option<HashMap<String, Vec<Vec<f32>>>>,
+    importance: Option<HashMap<String, Vec<f32>>>,
     progress: usize,
     include_integrity: bool,
 }
@@ -1199,6 +1218,19 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
                     .as_ref()
                     .and_then(|books| books.get(name))
                     .map(Vec::as_slice);
+                let importance = opts
+                    .importance
+                    .as_ref()
+                    .and_then(|vectors| vectors.get(name))
+                    .map(Vec::as_slice);
+                if let Some(vector) = importance
+                    && vector.len() != cols
+                {
+                    return Err(QuantizeError::tensor(
+                        name,
+                        format!("importance has {} columns, the tensor {cols}", vector.len()),
+                    ));
+                }
                 let (payload, min_clip, max_clip) = quantize_tensor(
                     name,
                     &mut values,
@@ -1208,6 +1240,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
                     opts.min_clip,
                     opts.max_clip,
                     codebooks,
+                    importance,
                 )
                 .map_err(|err| match err {
                     QuantizeError::Invalid(message) => QuantizeError::tensor(name, message),
@@ -1333,6 +1366,13 @@ mod tests {
         assert_eq!((method.family, method.block_size), ('n', 64));
         assert_eq!(method.dtype, mcf::nq_dtype(64).unwrap());
 
+        let method = parse_quant_method("LQ2").expect("lq2");
+        assert_eq!(method.name, "lq2");
+        assert_eq!(
+            (method.family, method.block_size, method.super_size),
+            ('l', 32, 256)
+        );
+
         let method = parse_quant_method("tq-256").expect("tq-256");
         assert_eq!(method.name, "tq-256");
         assert_eq!(
@@ -1350,7 +1390,7 @@ mod tests {
     /// `--recipe mixed` would quietly do nothing for them.
     #[test]
     fn mixed_recipe_upgrades_the_table_families() {
-        for base in ["nq4-32", "tq-128"] {
+        for base in ["nq4-32", "tq-128", "lq2"] {
             let method = parse_quant_method(base).expect("method");
             assert_eq!(upgraded_method(&method).expect("upgrade").name, "k6");
         }
@@ -1544,7 +1584,8 @@ mod tests {
         values[3] = -3.5;
         values[17] = 2.25;
         let (payload, min_clip, max_clip) =
-            quantize_tensor("t", &mut values, 2, 70, &method, None, None, None).expect("quantize");
+            quantize_tensor("t", &mut values, 2, 70, &method, None, None, None, None)
+                .expect("quantize");
         assert_eq!(min_clip, -3.5);
         assert_eq!(max_clip, 3.5);
         let expected = mcf::quant_payload_size(&[2, 70], method.dtype).expect("size");
@@ -1566,6 +1607,7 @@ mod tests {
             Some(-2.0),
             Some(2.0),
             None,
+            None,
         )
         .expect("quantize");
         assert_eq!(min_clip, -2.0);
@@ -1579,10 +1621,10 @@ mod tests {
         let method = parse_quant_method("k4").expect("k4");
         let mut nan = vec![0.0f32; 4];
         nan[2] = f32::NAN;
-        assert!(quantize_tensor("t", &mut nan, 2, 2, &method, None, None, None).is_err());
+        assert!(quantize_tensor("t", &mut nan, 2, 2, &method, None, None, None, None).is_err());
 
         let mut short = vec![0.0f32; 3];
-        assert!(quantize_tensor("t", &mut short, 2, 2, &method, None, None, None).is_err());
+        assert!(quantize_tensor("t", &mut short, 2, 2, &method, None, None, None, None).is_err());
 
         let mut values = sample_values(1, 70);
         let error = quantize_tensor(
@@ -1593,6 +1635,7 @@ mod tests {
             &method,
             Some(2.0),
             Some(-2.0),
+            None,
             None,
         )
         .expect_err("min above max");
@@ -1685,6 +1728,7 @@ mod tests {
             max_clip: None,
             assignments: None,
             codebooks: None,
+            importance: None,
             budget_bytes: None,
             no_integrity: false,
         })
@@ -1782,6 +1826,7 @@ mod tests {
             max_clip: None,
             assignments: None,
             codebooks: None,
+            importance: None,
             budget_bytes: None,
             no_integrity: false,
         })
@@ -1818,6 +1863,104 @@ mod tests {
             DType::Q8
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--importance` must reach the activation-aware encoders: the same
+    /// method with and without it gives different payloads, a scalar method
+    /// ignores it, and a vector of the wrong width is refused, not stretched.
+    #[test]
+    fn importance_reaches_the_encoders_and_its_width_is_checked() {
+        let dir = std::env::temp_dir().join(format!("mantle-q-imp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("src.mcf");
+        let name = "model.layers.0.mlp.up_proj.weight";
+        let (rows, cols) = (8usize, 256usize);
+        let bytes: Vec<u8> = (0..rows * cols)
+            .flat_map(|i| mcf::bf16_from_f32(((i * 37) % 101) as f32 / 50.0 - 1.0).to_le_bytes())
+            .collect();
+        let mut writer =
+            mcf::Writer::new(std::fs::File::create(&src).expect("create src")).expect("writer");
+        let mut data = writer
+            .begin_section(mcf::SectionType::TENSOR_DATA, 1)
+            .expect("begin");
+        let off = data.current_abs_offset().expect("off");
+        data.write_all(&bytes).expect("write");
+        data.end().expect("end data");
+        let records = vec![mcf::TensorIndexRecord {
+            name: name.to_string(),
+            dtype: DType::BF16,
+            shape: vec![rows as u64, cols as u64],
+            data_off: off,
+            data_size: bytes.len() as u64,
+        }];
+        let idx_bytes = encode_tensor_index_section(&records).expect("encode idx");
+        writer
+            .write_section(
+                mcf::SectionType::TENSOR_INDEX,
+                mcf::TENSOR_INDEX_VERSION,
+                &idx_bytes,
+            )
+            .expect("write idx");
+        writer.finalise().expect("finish src");
+
+        // One loud column, as a massive-activation channel gives.
+        let mut loud = vec![1.0f32; cols];
+        loud[5] = 1000.0;
+        let imp = dir.join("imp.safetensors");
+        let mut vectors = std::collections::BTreeMap::new();
+        vectors.insert(name.to_string(), loud);
+        crate::importance::write(&imp, &vectors).expect("write importance");
+        let narrow = dir.join("narrow.safetensors");
+        let mut short = std::collections::BTreeMap::new();
+        short.insert(name.to_string(), vec![1.0f32; cols - 1]);
+        crate::importance::write(&narrow, &short).expect("write narrow");
+
+        let payload = |method: &str, importance: Option<&std::path::Path>| {
+            let dst = dir.join(format!("{method}-{}.mcf", importance.is_some()));
+            run(QuantizeArgs {
+                input_pos: None,
+                input: Some(src.clone()),
+                output_pos: None,
+                output: Some(dst.clone()),
+                method: method.to_string(),
+                recipe: "uniform".to_string(),
+                min_clip: None,
+                max_clip: None,
+                assignments: None,
+                codebooks: None,
+                importance: importance.map(std::path::Path::to_path_buf),
+                budget_bytes: None,
+                no_integrity: true,
+            })
+            .map(|()| {
+                let file = mcf::File::map(&dst).expect("open dst");
+                let idx = mcf::TensorIndex::parse(
+                    file.section_data(file.section(mcf::SectionType::TENSOR_INDEX).unwrap())
+                        .unwrap(),
+                )
+                .unwrap();
+                let entry = idx.entry(0).unwrap();
+                file.data().unwrap()
+                    [entry.data_off as usize..(entry.data_off + entry.data_size) as usize]
+                    .to_vec()
+            })
+        };
+        for method in ["nq4-32", "tq-64"] {
+            let plain = payload(method, None).expect("plain");
+            let weighted = payload(method, Some(&imp)).expect("weighted");
+            assert_ne!(plain, weighted, "{method} ignored --importance");
+            assert!(
+                payload(method, Some(&narrow)).is_err(),
+                "{method} took a narrow vector"
+            );
+        }
+        assert_eq!(
+            payload("k4", None).expect("k4"),
+            payload("k4", Some(&imp)).expect("k4 weighted"),
+            "a scalar method must ignore importance"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1860,7 +2003,7 @@ mod tests {
             .expect("write idx");
         writer.finalise().expect("finish src");
 
-        for (method, minor) in [("k4", 2u16), ("nq4-32", 4), ("tq-128", 4)] {
+        for (method, minor) in [("k4", 2u16), ("nq4-32", 4), ("tq-128", 4), ("lq2", 4)] {
             let dst = dir.join(format!("{method}.mcf"));
             run(QuantizeArgs {
                 input_pos: None,
@@ -1873,6 +2016,7 @@ mod tests {
                 max_clip: None,
                 assignments: None,
                 codebooks: None,
+                importance: None,
                 budget_bytes: None,
                 no_integrity: false,
             })

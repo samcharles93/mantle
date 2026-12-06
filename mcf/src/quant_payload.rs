@@ -57,6 +57,9 @@ pub fn quant_payload_size(shape: &[u64], dtype: DType) -> Result<u64> {
     if dtype.is_nq() {
         return Ok(crate::nq::nq_payload_layout_for(shape, dtype)?.total_bytes);
     }
+    if dtype.is_lq() {
+        return Ok(crate::lq::lq_payload_layout_for(shape, dtype)?.total_bytes);
+    }
     if dtype.is_tq() {
         return Ok(crate::tq::tq_payload_layout_for(shape, dtype)?.total_bytes);
     }

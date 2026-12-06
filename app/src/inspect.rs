@@ -1124,6 +1124,7 @@ pub(crate) fn dtype_name(dt: u16) -> String {
         DType::K4 => "k4",
         DType::K3 => "k3",
         DType::K2 => "k2",
+        mcf::LQ2 => "lq2",
         other => {
             return gq_name(other)
                 .or_else(|| nq_name(other))

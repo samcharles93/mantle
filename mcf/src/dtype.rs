@@ -65,12 +65,16 @@ impl DType {
         crate::tq::is_tq_dtype(self)
     }
 
+    pub fn is_lq(self) -> bool {
+        crate::lq::is_lq_dtype(self)
+    }
+
     /// The lowest header minor version that defines this dtype. A writer
     /// raises the header to the largest value over the dtypes it writes, so a
     /// file that uses none of a version's dtypes stays readable by older
     /// readers.
     pub fn min_minor(self) -> u16 {
-        if self.is_nq() || self.is_tq() {
+        if self.is_nq() || self.is_tq() || self.is_lq() {
             4
         } else if matches!(self, Self::NVFP4 | Self::MXFP8) {
             3
@@ -118,6 +122,7 @@ impl DType {
         ) || self.is_gq()
             || self.is_nq()
             || self.is_tq()
+            || self.is_lq()
     }
 }
 
@@ -163,6 +168,7 @@ impl fmt::Display for DType {
             Self::UQ8 => f.write_str("uq8"),
             Self::NVFP4 => f.write_str("nvfp4"),
             Self::MXFP8 => f.write_str("mxfp8"),
+            crate::lq::LQ2 => f.write_str("lq2"),
             other => write!(f, "dtype(0x{:04X})", other.0),
         }
     }
