@@ -463,3 +463,28 @@ fn integrity_verifies_with_an_aux_entry_of_unknown_kind() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn audio_tokenizer_directory_version_must_match_payload() {
+    let golden = include_bytes!("../fixtures/golden.mcf").to_vec();
+    let file = File::from_bytes(golden.clone()).expect("golden opens");
+    let position = file
+        .sections()
+        .iter()
+        .position(|s| s.ty == SectionType::AUDIO_TOKENIZER)
+        .expect("golden has an audio tokenizer");
+    assert!(file.audio_tokenizer_payload().expect("decodes").is_some());
+
+    let mut bytes = golden;
+    let version_at = file.header().section_dir_offset as usize + position * SECTION_SIZE + 4;
+    put_u32(&mut bytes, version_at, 2);
+    let file = File::from_bytes(bytes).expect("the rest of the container still opens");
+    let err = file
+        .audio_tokenizer_payload()
+        .expect_err("directory version 2 with a version 1 payload");
+    assert!(
+        matches!(err, McfError::AudioTokenizer(ref m) if m.contains("directory version")),
+        "{err}"
+    );
+    assert!(file.section(SectionType::TENSOR_INDEX).is_some());
+}

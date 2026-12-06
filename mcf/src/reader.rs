@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 use memmap2::Mmap;
 
-use crate::audio_tokenizer::{AudioTokenizerPayload, decode_audio_tokenizer_section};
+use crate::audio_tokenizer::{
+    AUDIO_TOKENIZER_VERSION, AudioTokenizerPayload, decode_audio_tokenizer_section,
+};
 use crate::error::{McfError, Result};
 use crate::header::{HEADER_SIZE, Header};
 use crate::section::{SECTION_SIZE, Section, SectionType};
@@ -334,7 +336,18 @@ impl File {
         let Some(data) = self.read_metadata_section(SectionType::AUDIO_TOKENIZER)? else {
             return Ok(None);
         };
-        decode_audio_tokenizer_section(&data).map(|decoded| Some(decoded.to_owned_payload()))
+        let decoded = decode_audio_tokenizer_section(&data)?;
+        // The spec requires the directory version to equal the payload version;
+        // a disagreement means one of them was rewritten.
+        let directory_version = self
+            .section(SectionType::AUDIO_TOKENIZER)
+            .map(|section| section.version);
+        if directory_version != Some(AUDIO_TOKENIZER_VERSION) {
+            return Err(McfError::AudioTokenizer(format!(
+                "audio_tokenizer: directory version {directory_version:?} does not match payload version {AUDIO_TOKENIZER_VERSION}"
+            )));
+        }
+        Ok(Some(decoded.to_owned_payload()))
     }
 
     fn section_range(&self, section: &Section) -> Result<(usize, usize)> {
