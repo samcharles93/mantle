@@ -276,6 +276,42 @@ pub fn packed4_row_scales(layout: &QuantLayout, raw: &[u8], row: usize, out: &mu
     }
 }
 
+/// The regions of a group-scaled payload (`nq4`, `tq`), viewed in place.
+#[derive(Clone, Copy, Debug)]
+pub struct GroupedRegions<'a> {
+    /// `rows * data_bytes_per_row` packed code bytes.
+    pub data: &'a [u8],
+    /// `rows * groups_per_row` little-endian bf16 scales.
+    pub scales: &'a [u8],
+    pub groups_per_row: usize,
+    /// Blocks sharing one scale; a power of two, so a block's group is a shift.
+    pub blocks_per_group: usize,
+}
+
+/// Slices the code and scale regions of `raw` for `rows` rows of a group-scaled
+/// layout, `None` unless they lie inside `raw` and the groups cover a row.
+pub fn grouped_regions<'a>(
+    raw: &'a [u8],
+    layout: &QuantLayout,
+    rows: usize,
+    data_bytes_per_row: usize,
+) -> Option<GroupedRegions<'a>> {
+    let blocks_per_group = layout.group / 32;
+    if !blocks_per_group.is_power_of_two()
+        || layout.groups_per_row.checked_mul(blocks_per_group)? < layout.blocks_per_row
+    {
+        return None;
+    }
+    let data_len = rows.checked_mul(data_bytes_per_row)?;
+    let scale_len = rows.checked_mul(layout.groups_per_row)?.checked_mul(2)?;
+    Some(GroupedRegions {
+        data: raw.get(layout.data_off..layout.data_off.checked_add(data_len)?)?,
+        scales: raw.get(layout.scale_off..layout.scale_off.checked_add(scale_len)?)?,
+        groups_per_row: layout.groups_per_row,
+        blocks_per_group,
+    })
+}
+
 /// Writes row `row`'s int8 codes for the table families (`nq4`, `tq`),
 /// `blocks_per_row * 32` of them, so a row times its block scales is the
 /// decoded weight. Other families decode with their own block readers.

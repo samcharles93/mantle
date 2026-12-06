@@ -35,7 +35,7 @@
 
 use std::sync::OnceLock;
 
-use mantle_kernels::gemm::layout::{Family, is_packed4_dtype, quant_layout};
+use mantle_kernels::gemm::layout::{Family, grouped_regions, is_packed4_dtype, quant_layout};
 use mantle_kernels::gemm::quant::{
     Packed4x8Ref, QuantCacheRef, QuantMat, dequantize_row, matvec_packed4, matvec_packed4_group,
 };
@@ -4032,47 +4032,37 @@ fn raw_decoded_weights<'a>(
     let layout = quant_layout(mat.rows, mat.cols, mat.dtype, mat.raw().len())
         .map_err(|message| shape_error(name, message))?;
     let raw = mat.raw();
-    if layout.family == Family::N {
-        let blocks_per_group = layout.group / BLOCK;
-        if blocks_per_group == 0 || layout.groups_per_row * blocks_per_group < layout.blocks_per_row
-        {
-            return Err(shape_error(name, "nq4 groups do not cover the row"));
-        }
-        let data_len = mat.rows * layout.blocks_per_row * 16;
-        let data = raw
-            .get(layout.data_off..layout.data_off + data_len)
-            .ok_or_else(|| shape_error(name, "nq4 packed data out of range"))?;
-        let scales = raw
-            .get(layout.scale_off..layout.scale_off + mat.rows * layout.groups_per_row * 2)
-            .ok_or_else(|| shape_error(name, "nq4 group scales out of range"))?;
-        return Ok(DecodedWeights::Nq4(Nq4Weights {
-            data,
-            scales,
-            groups_per_row: layout.groups_per_row,
-            blocks_per_group,
-        }));
-    }
-    if layout.family == Family::T {
-        let blocks_per_group = layout.group / BLOCK;
+    if matches!(layout.family, Family::N | Family::T) {
         let supers_per_row = layout.blocks_per_row.div_ceil(8);
-        if blocks_per_group == 0 || layout.groups_per_row * blocks_per_group < layout.blocks_per_row
-        {
-            return Err(shape_error(name, "tq groups do not cover the row"));
-        }
-        let data_len = mat.rows * supers_per_row * mcf::TQ_SUPER_BYTES;
-        let data = raw
-            .get(layout.data_off..layout.data_off + data_len)
-            .ok_or_else(|| shape_error(name, "tq packed data out of range"))?;
-        let scales = raw
-            .get(layout.scale_off..layout.scale_off + mat.rows * layout.groups_per_row * 2)
-            .ok_or_else(|| shape_error(name, "tq group scales out of range"))?;
-        return Ok(DecodedWeights::Tq(TqWeights {
-            data,
-            scales,
-            groups_per_row: layout.groups_per_row,
-            blocks_per_group,
-            supers_per_row,
-        }));
+        let data_bytes_per_row = if layout.family == Family::N {
+            layout.blocks_per_row * 16
+        } else {
+            supers_per_row * mcf::TQ_SUPER_BYTES
+        };
+        let regions = grouped_regions(raw, &layout, mat.rows, data_bytes_per_row)
+            .ok_or_else(|| shape_error(name, format!("{} regions out of range", mat.dtype)))?;
+        let (data, scales, groups_per_row, blocks_per_group) = (
+            regions.data,
+            regions.scales,
+            regions.groups_per_row,
+            regions.blocks_per_group,
+        );
+        return Ok(if layout.family == Family::N {
+            DecodedWeights::Nq4(Nq4Weights {
+                data,
+                scales,
+                groups_per_row,
+                blocks_per_group,
+            })
+        } else {
+            DecodedWeights::Tq(TqWeights {
+                data,
+                scales,
+                groups_per_row,
+                blocks_per_group,
+                supers_per_row,
+            })
+        });
     }
     if layout.family != Family::K || layout.bits != 6 {
         return Err(unsupported(

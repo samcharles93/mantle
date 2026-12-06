@@ -13,5 +13,5 @@ rayon = "1"
 mantle-testkit = { path = "../testkit" }
 
 [[bench]]
-name = "nq4_matvec"
+name = "decoded_matvec"
 harness = false

@@ -8,7 +8,7 @@
 //! arithmetic, which is the in-kernel decode's cost.
 //!
 //! ```sh
-//! cargo bench -p mantle-kernels --bench nq4_matvec
+//! cargo bench -p mantle-kernels --bench decoded_matvec
 //! ```
 
 use std::hint::black_box;

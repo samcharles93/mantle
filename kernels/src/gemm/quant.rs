@@ -19,8 +19,8 @@
 //! instead of decoding nibbles per row.
 
 use crate::gemm::layout::{
-    BLOCK, Family, MAX_BLOCKS_PER_ROW, QuantLayout, decode_packed4_row, is_packed4_dtype,
-    packed4_row_scales, quant_layout,
+    BLOCK, Family, MAX_BLOCKS_PER_ROW, QuantLayout, decode_packed4_row, grouped_regions,
+    is_packed4_dtype, packed4_row_scales, quant_layout,
 };
 use crate::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
 use crate::quant::{
@@ -267,32 +267,16 @@ fn raw_tq<'a>(w: &QuantMat<'a>) -> Option<TqWeights<'a>> {
         return None;
     }
     let layout = quant_layout(w.rows, w.cols, w.dtype, w.raw.len()).ok()?;
-    let bpr = layout.blocks_per_row;
-    let blocks_per_group = layout.group / BLOCK;
-    let supers_per_row = bpr.div_ceil(8);
-    if layout.family != Family::T
-        || bpr * BLOCK != w.cols
-        || blocks_per_group == 0
-        || layout.groups_per_row * blocks_per_group < bpr
-    {
+    let supers_per_row = layout.blocks_per_row.div_ceil(8);
+    if layout.family != Family::T || layout.blocks_per_row * BLOCK != w.cols {
         return None;
     }
-    let data_len = w
-        .rows
-        .checked_mul(supers_per_row)?
-        .checked_mul(TQ_SUPER_BYTES)?;
-    let scale_len = w.rows.checked_mul(layout.groups_per_row)?.checked_mul(2)?;
-    let data = w
-        .raw
-        .get(layout.data_off..layout.data_off.checked_add(data_len)?)?;
-    let scales = w
-        .raw
-        .get(layout.scale_off..layout.scale_off.checked_add(scale_len)?)?;
+    let regions = grouped_regions(w.raw, &layout, w.rows, supers_per_row * TQ_SUPER_BYTES)?;
     Some(TqWeights {
-        data,
-        scales,
-        groups_per_row: layout.groups_per_row,
-        blocks_per_group,
+        data: regions.data,
+        scales: regions.scales,
+        groups_per_row: regions.groups_per_row,
+        blocks_per_group: regions.blocks_per_group,
         supers_per_row,
     })
 }
@@ -305,28 +289,20 @@ fn raw_nq4<'a>(w: &QuantMat<'a>) -> Option<Nq4Weights<'a>> {
         return None;
     }
     let layout = quant_layout(w.rows, w.cols, w.dtype, w.raw.len()).ok()?;
-    let bpr = layout.blocks_per_row;
-    let blocks_per_group = layout.group / BLOCK;
-    if layout.family != Family::N
-        || bpr * BLOCK != w.cols
-        || blocks_per_group == 0
-        || layout.groups_per_row * blocks_per_group < bpr
-    {
+    if layout.family != Family::N || layout.blocks_per_row * BLOCK != w.cols {
         return None;
     }
-    let data_len = w.rows.checked_mul(bpr)?.checked_mul(NQ4_BLOCK_BYTES)?;
-    let scale_len = w.rows.checked_mul(layout.groups_per_row)?.checked_mul(2)?;
-    let data = w
-        .raw
-        .get(layout.data_off..layout.data_off.checked_add(data_len)?)?;
-    let scales = w
-        .raw
-        .get(layout.scale_off..layout.scale_off.checked_add(scale_len)?)?;
+    let regions = grouped_regions(
+        w.raw,
+        &layout,
+        w.rows,
+        layout.blocks_per_row * NQ4_BLOCK_BYTES,
+    )?;
     Some(Nq4Weights {
-        data,
-        scales,
-        groups_per_row: layout.groups_per_row,
-        blocks_per_group,
+        data: regions.data,
+        scales: regions.scales,
+        groups_per_row: regions.groups_per_row,
+        blocks_per_group: regions.blocks_per_group,
     })
 }
 

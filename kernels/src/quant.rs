@@ -409,7 +409,8 @@ pub fn dot_k6_blocks(data: &[u8], x: &[i16], out: &mut [i32]) {
 pub const NQ4_BLOCK_BYTES: usize = 16;
 
 /// Row `r`'s bf16 group scale for block `b`, widened (exact, and the value
-/// the int8 cache stores), from little-endian scale bytes.
+/// the int8 cache stores), from little-endian scale bytes. Group sizes are
+/// powers of two, so the group is a shift of the block index.
 #[inline]
 fn group_scale(
     scales: &[u8],
@@ -418,7 +419,8 @@ fn group_scale(
     r: usize,
     b: usize,
 ) -> f32 {
-    let at = (r * groups_per_row + b / blocks_per_group) * 2;
+    debug_assert!(blocks_per_group.is_power_of_two());
+    let at = (r * groups_per_row + (b >> blocks_per_group.trailing_zeros())) * 2;
     mcf::bf16_to_f32(u16::from_le_bytes([scales[at], scales[at + 1]]))
 }
 
@@ -472,7 +474,8 @@ pub fn matvec_nq4(
 ) {
     let rows = dst.len();
     assert!(
-        w.blocks_per_group > 0 && w.groups_per_row * w.blocks_per_group >= blocks_per_row,
+        w.blocks_per_group.is_power_of_two()
+            && w.groups_per_row * w.blocks_per_group >= blocks_per_row,
         "nq4 groups do not cover the row"
     );
     assert!(
@@ -617,6 +620,7 @@ impl<'a> TqWeights<'a> {
     /// is a multiple of eight.
     #[inline]
     fn row_supers(&self, r: usize, start: usize, blocks: usize) -> &'a [u8] {
+        debug_assert!(start.is_multiple_of(8));
         let first = r * self.supers_per_row + start / 8;
         &self.data[first * mcf::TQ_SUPER_BYTES..(first + blocks.div_ceil(8)) * mcf::TQ_SUPER_BYTES]
     }
@@ -635,7 +639,8 @@ pub fn matvec_tq(
 ) {
     let rows = dst.len();
     assert!(
-        w.blocks_per_group > 0 && w.groups_per_row * w.blocks_per_group >= blocks_per_row,
+        w.blocks_per_group.is_power_of_two()
+            && w.groups_per_row * w.blocks_per_group >= blocks_per_row,
         "tq groups do not cover the row"
     );
     assert!(
@@ -653,13 +658,16 @@ pub fn matvec_tq(
         x,
         cols,
         |r, start, n, x_chunk, out_dots| {
-            // Chunks start on a multiple of `MAX_BLOCKS_PER_ROW`, a multiple
-            // of eight, so they begin at a super-block.
+            // Chunks start on a multiple of `MAX_BLOCKS_PER_ROW`, which is a
+            // multiple of eight (asserted below), so they begin at a
+            // super-block.
             dot_tq_blocks(w.row_supers(r, start, n), x_chunk, out_dots);
         },
         |r, start, b| w.block_scale(r, start + b),
     );
 }
+
+const _: () = assert!(MAX_BLOCKS_PER_ROW.is_multiple_of(8));
 
 /// `out[b] = dot(codes(block b), x[b*32..])`, the codes being the ternary
 /// values of consecutive super-blocks in `data`, which starts at one.
@@ -961,20 +969,18 @@ mod avx2 {
         }
     }
 
-    /// `out[b] = dot(unpack(data, b), x[b*32..])` for a block unpacker
-    /// yielding 32 sign-extended weights in element order. It takes the block
-    /// index because a packed block's offset is not always `b` times a fixed
-    /// stride.
+    /// `out[b] = dot(unpack(data + b * bytes), x[b*32..])` for a block
+    /// unpacker yielding 32 sign-extended weights in element order.
     #[target_feature(enable = "avx2")]
-    unsafe fn dot_unpacked<F>(data: &[u8], x: &[i16], out: &mut [i32], unpack: F)
+    unsafe fn dot_unpacked<F>(data: &[u8], bytes: usize, x: &[i16], out: &mut [i32], unpack: F)
     where
-        F: Fn(*const u8, usize) -> (__m256i, __m256i),
+        F: Fn(*const u8) -> (__m256i, __m256i),
     {
-        // SAFETY: the caller checked `data` holds every byte `unpack` reads
-        // for blocks `0..out.len()`, and `x` holds `out.len() * 32` values.
+        // SAFETY: the caller checked `data` holds `out.len() * bytes` bytes,
+        // all `unpack` reads, and `x` holds `out.len() * 32` values.
         unsafe {
             for (b, o) in out.iter_mut().enumerate() {
-                let (q0, q1) = unpack(data.as_ptr(), b);
+                let (q0, q1) = unpack(data.as_ptr().add(b * bytes));
                 let base = b * super::BLOCK;
                 let x0 = load_i16x16(x.as_ptr().add(base));
                 let x1 = load_i16x16(x.as_ptr().add(base + 16));
@@ -989,8 +995,8 @@ mod avx2 {
     pub unsafe fn dot_k6_blocks_x4(data: &[u8], x: &[i16], out: &mut [i32]) {
         // SAFETY: caller checked `data` holds `out.len() * 24` bytes and `x` holds `out.len() * 32`.
         unsafe {
-            dot_unpacked(data, x, out, |p, b| {
-                unpack_k6_i16x32_x4(p.add(b * super::K6_BLOCK_BYTES))
+            dot_unpacked(data, super::K6_BLOCK_BYTES, x, out, |p| {
+                unpack_k6_i16x32_x4(p)
             })
         }
     }
@@ -1046,23 +1052,11 @@ mod avx2 {
     pub unsafe fn dot_nq4_blocks(data: &[u8], x: &[i16], out: &mut [i32]) {
         // SAFETY: caller checked `data` holds `out.len() * 16` bytes and `x` holds `out.len() * 32`.
         unsafe {
-            dot_unpacked(data, x, out, |p, b| {
-                unpack_nq4_i16x32(p.add(b * super::NQ4_BLOCK_BYTES))
+            dot_unpacked(data, super::NQ4_BLOCK_BYTES, x, out, |p| {
+                unpack_nq4_i16x32(p)
             })
         }
     }
-
-    /// Per 16-element half of a super-block (`k = 2 * block + half`): the
-    /// byte its first element lives in and that element's digit position.
-    const TQ_HALF_BYTE: [usize; 16] = {
-        let mut t = [0; 16];
-        let mut k = 0;
-        while k < 16 {
-            t[k] = 16 * k / 5;
-            k += 1;
-        }
-        t
-    };
 
     /// `pshufb` masks that copy, for a half starting at digit position `r`,
     /// each of the four source bytes to the elements it holds.
@@ -1099,24 +1093,24 @@ mod avx2 {
         t
     };
 
-    /// 16 ternary digits starting at element `16 * k` of a super-block, as
+    /// The 16 ternary digits starting at element `16 * K` of a super-block, as
     /// signed 16-bit values. Sixteen elements span exactly four source bytes,
-    /// and the last half's four end on the super-block's last byte.
+    /// and the last half's four end on the super-block's last byte. `K` is a
+    /// constant so the byte offset, the digit phase `16 * K % 5 = K % 5` and
+    /// the table rows all fold away.
     #[inline(always)]
-    unsafe fn unpack_tq_i16x16(sup: *const u8, k: usize) -> __m256i {
+    unsafe fn unpack_tq_half<const K: usize>(sup: *const u8) -> __m256i {
         // SAFETY: the caller guarantees the 52 bytes at `sup` are readable and
-        // `k < 16`, so the four bytes read stay inside them.
+        // `K < 16`, so the four bytes read stay inside them.
         unsafe {
-            let start = TQ_HALF_BYTE[k];
-            let phase = (16 * k) % 5;
-            let four = (sup.add(start) as *const i32).read_unaligned();
+            let four = (sup.add(16 * K / 5) as *const i32).read_unaligned();
             let spread = _mm_shuffle_epi8(
                 _mm_cvtsi32_si128(four),
-                _mm_loadu_si128(TQ_SHUFFLE[phase].as_ptr() as *const __m128i),
+                _mm_loadu_si128(TQ_SHUFFLE[K % 5].as_ptr() as *const __m128i),
             );
             let fraction = _mm256_mullo_epi16(
                 _mm256_cvtepu8_epi16(spread),
-                _mm256_loadu_si256(TQ_RECIP[phase].as_ptr() as *const __m256i),
+                _mm256_loadu_si256(TQ_RECIP[K % 5].as_ptr() as *const __m256i),
             );
             _mm256_sub_epi16(
                 _mm256_mulhi_epu16(fraction, _mm256_set1_epi16(3)),
@@ -1125,15 +1119,41 @@ mod avx2 {
         }
     }
 
-    /// Unpacks block `b` of a row's super-blocks (52 bytes per eight blocks)
-    /// into its 32 ternary weights as signed 16-bit values in element order.
+    /// Calls `f(b, q0, q1)` for each of `blocks` blocks of the super-blocks at
+    /// `data`, `q0` and `q1` being the block's 32 ternary weights as signed
+    /// 16-bit values in element order. The eight blocks of a super-block are
+    /// unrolled so every offset is a constant.
     #[inline(always)]
-    pub(super) unsafe fn unpack_tq_i16x32(data: *const u8, b: usize) -> (__m256i, __m256i) {
-        // SAFETY: the caller guarantees super-block `b / 8` is readable.
+    pub(super) unsafe fn for_each_tq_block<F>(data: *const u8, blocks: usize, mut f: F)
+    where
+        F: FnMut(usize, __m256i, __m256i),
+    {
+        // SAFETY: the caller guarantees `data` holds the super-blocks of
+        // `blocks` blocks, `blocks.div_ceil(8) * 52` bytes.
         unsafe {
-            let sup = data.add(b / 8 * mcf::TQ_SUPER_BYTES);
-            let k = (b % 8) * 2;
-            (unpack_tq_i16x16(sup, k), unpack_tq_i16x16(sup, k + 1))
+            for s in 0..blocks.div_ceil(8) {
+                let sup = data.add(s * mcf::TQ_SUPER_BYTES);
+                let first = s * 8;
+                macro_rules! block {
+                    ($j:literal) => {
+                        if first + $j < blocks {
+                            f(
+                                first + $j,
+                                unpack_tq_half::<{ 2 * $j }>(sup),
+                                unpack_tq_half::<{ 2 * $j + 1 }>(sup),
+                            );
+                        }
+                    };
+                }
+                block!(0);
+                block!(1);
+                block!(2);
+                block!(3);
+                block!(4);
+                block!(5);
+                block!(6);
+                block!(7);
+            }
         }
     }
 
@@ -1142,15 +1162,12 @@ mod avx2 {
         // SAFETY: the caller checked `data` holds the super-blocks of
         // `blocks` blocks and `dst` `blocks * 32` bytes.
         unsafe {
-            for b in 0..blocks {
-                let (q0, q1) = unpack_tq_i16x32(data.as_ptr(), b);
+            let dst = dst.as_mut_ptr();
+            for_each_tq_block(data.as_ptr(), blocks, |b, q0, q1| {
                 // Packing interleaves the 128-bit lanes; the permute undoes it.
                 let packed = _mm256_permute4x64_epi64(_mm256_packs_epi16(q0, q1), 0xD8);
-                _mm256_storeu_si256(
-                    dst.as_mut_ptr().add(b * super::BLOCK) as *mut __m256i,
-                    packed,
-                );
-            }
+                _mm256_storeu_si256(dst.add(b * super::BLOCK) as *mut __m256i, packed);
+            });
         }
     }
 
@@ -1158,7 +1175,15 @@ mod avx2 {
     pub unsafe fn dot_tq_blocks(data: &[u8], x: &[i16], out: &mut [i32]) {
         // SAFETY: caller checked `data` holds the super-blocks of `out.len()`
         // blocks and `x` holds `out.len() * 32`.
-        unsafe { dot_unpacked(data, x, out, |p, b| unpack_tq_i16x32(p, b)) }
+        unsafe {
+            let (x, out_ptr) = (x.as_ptr(), out.as_mut_ptr());
+            for_each_tq_block(data.as_ptr(), out.len(), |b, q0, q1| {
+                let base = b * super::BLOCK;
+                let pair0 = _mm256_madd_epi16(q0, load_i16x16(x.add(base)));
+                let pair1 = _mm256_madd_epi16(q1, load_i16x16(x.add(base + 16)));
+                *out_ptr.add(b) = super::reduce_i32x8(_mm256_add_epi32(pair0, pair1));
+            });
+        }
     }
 }
 
@@ -1292,17 +1317,17 @@ mod vnni {
         }
     }
 
-    /// `out[b] = dot(unpack(data, b), x[b*32..])` with `vpdpwssd`.
+    /// `out[b] = dot(unpack(data + b * bytes), x[b*32..])` with `vpdpwssd`.
     #[target_feature(enable = "avx2,avxvnni")]
-    unsafe fn dot_unpacked<F>(data: &[u8], x: &[i16], out: &mut [i32], unpack: F)
+    unsafe fn dot_unpacked<F>(data: &[u8], bytes: usize, x: &[i16], out: &mut [i32], unpack: F)
     where
-        F: Fn(*const u8, usize) -> (__m256i, __m256i),
+        F: Fn(*const u8) -> (__m256i, __m256i),
     {
-        // SAFETY: the caller checked `data` holds every byte `unpack` reads
-        // for blocks `0..out.len()`, and `x` holds `out.len() * 32` values.
+        // SAFETY: the caller checked `data` holds `out.len() * bytes` bytes,
+        // all `unpack` reads, and `x` holds `out.len() * 32` values.
         unsafe {
             for (b, o) in out.iter_mut().enumerate() {
-                let (q0, q1) = unpack(data.as_ptr(), b);
+                let (q0, q1) = unpack(data.as_ptr().add(b * bytes));
                 let base = b * super::BLOCK;
                 let mut acc = _mm256_setzero_si256();
                 acc = dpwssd(acc, q0, load_i16x16(x.as_ptr().add(base)));
@@ -1316,8 +1341,8 @@ mod vnni {
     pub unsafe fn dot_k6_blocks_x4(data: &[u8], x: &[i16], out: &mut [i32]) {
         // SAFETY: caller checked `data` holds `out.len() * 24` bytes and `x` holds `out.len() * 32`.
         unsafe {
-            dot_unpacked(data, x, out, |p, b| {
-                super::avx2::unpack_k6_i16x32_x4(p.add(b * super::K6_BLOCK_BYTES))
+            dot_unpacked(data, super::K6_BLOCK_BYTES, x, out, |p| {
+                super::avx2::unpack_k6_i16x32_x4(p)
             })
         }
     }
@@ -1326,8 +1351,8 @@ mod vnni {
     pub unsafe fn dot_nq4_blocks(data: &[u8], x: &[i16], out: &mut [i32]) {
         // SAFETY: caller checked `data` holds `out.len() * 16` bytes and `x` holds `out.len() * 32`.
         unsafe {
-            dot_unpacked(data, x, out, |p, b| {
-                super::avx2::unpack_nq4_i16x32(p.add(b * super::NQ4_BLOCK_BYTES))
+            dot_unpacked(data, super::NQ4_BLOCK_BYTES, x, out, |p| {
+                super::avx2::unpack_nq4_i16x32(p)
             })
         }
     }
@@ -1336,7 +1361,16 @@ mod vnni {
     pub unsafe fn dot_tq_blocks(data: &[u8], x: &[i16], out: &mut [i32]) {
         // SAFETY: caller checked `data` holds the super-blocks of `out.len()`
         // blocks and `x` holds `out.len() * 32`.
-        unsafe { dot_unpacked(data, x, out, |p, b| super::avx2::unpack_tq_i16x32(p, b)) }
+        unsafe {
+            let (x, out_ptr) = (x.as_ptr(), out.as_mut_ptr());
+            super::avx2::for_each_tq_block(data.as_ptr(), out.len(), |b, q0, q1| {
+                let base = b * super::BLOCK;
+                let mut acc = _mm256_setzero_si256();
+                acc = dpwssd(acc, q0, load_i16x16(x.add(base)));
+                acc = dpwssd(acc, q1, load_i16x16(x.add(base + 16)));
+                *out_ptr.add(b) = super::reduce_i32x8(acc);
+            });
+        }
     }
 }
 
@@ -1713,85 +1747,92 @@ mod tests {
         }
     }
 
-    /// `tq` read from its packed bytes must reproduce the int8 cache it
-    /// replaces: every code and scale against an independent reading of the
-    /// payload (the cache decodes through `mcf`, the matvec through its own
-    /// unpacker, so each is checked against the byte layout itself), then the
-    /// matvec bit for bit. 576 columns end in a partial super-block, and
-    /// groups of 128 and 256 make one scale span several blocks.
+    /// `tq` read from its packed bytes must reproduce the int8 cache: every
+    /// code and scale against an independent reading of the payload (the
+    /// cache decodes through `mcf`, the matvec through its own unpacker, so
+    /// each is checked against the byte layout itself), then the matvec bit
+    /// for bit. 576 columns end in a partial super-block; the wide shape
+    /// takes a full chunk of blocks and then an odd remainder. Groups of 128
+    /// and 256 make one scale span several blocks.
     #[test]
-    fn matvec_tq_matches_the_cache_it_replaces() {
+    fn matvec_tq_matches_cached_matvec() {
         use crate::gemm::layout::quant_layout;
         use crate::gemm::quant::{QuantMat, build_quant_cache};
-        let (rows, cols) = (37usize, 576usize);
-        let bpr = cols / BLOCK;
-        let supers = cols.div_ceil(mcf::TQ_SUPER_SIZE);
-        for group in [64u32, 128, 256] {
-            let src: Vec<f32> = (0..rows * cols)
-                .map(|i| ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as f32 / 8e6 - 1.0)
-                .collect();
-            let (dtype, raw) = mcf::encode_tq_tensor(&src, rows, cols, group).expect("encode tq");
-            let layout = quant_layout(rows, cols, dtype, raw.len()).expect("layout");
-            let w = TqWeights {
-                data: &raw[layout.data_off..layout.data_off + rows * supers * mcf::TQ_SUPER_BYTES],
-                scales: &raw[layout.scale_off..layout.scale_off + rows * layout.groups_per_row * 2],
-                groups_per_row: layout.groups_per_row,
-                blocks_per_group: layout.group / BLOCK,
-                supers_per_row: supers,
-            };
-            let built = build_quant_cache(&QuantMat {
-                rows,
-                cols,
-                dtype,
-                raw: &raw,
-                cache: None,
-                packed4x8: None,
-            })
-            .expect("build cache");
+        for (rows, cols) in [(37usize, 576usize), (5, (MAX_BLOCKS_PER_ROW + 5) * BLOCK)] {
+            let bpr = cols / BLOCK;
+            let supers = cols.div_ceil(mcf::TQ_SUPER_SIZE);
+            for group in [64u32, 128, 256] {
+                let src: Vec<f32> = (0..rows * cols)
+                    .map(|i| {
+                        ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as f32 / 8e6 - 1.0
+                    })
+                    .collect();
+                let (dtype, raw) =
+                    mcf::encode_tq_tensor(&src, rows, cols, group).expect("encode tq");
+                let layout = quant_layout(rows, cols, dtype, raw.len()).expect("layout");
+                let w = TqWeights {
+                    data: &raw
+                        [layout.data_off..layout.data_off + rows * supers * mcf::TQ_SUPER_BYTES],
+                    scales: &raw
+                        [layout.scale_off..layout.scale_off + rows * layout.groups_per_row * 2],
+                    groups_per_row: layout.groups_per_row,
+                    blocks_per_group: layout.group / BLOCK,
+                    supers_per_row: supers,
+                };
+                let built = build_quant_cache(&QuantMat {
+                    rows,
+                    cols,
+                    dtype,
+                    raw: &raw,
+                    cache: None,
+                    packed4x8: None,
+                })
+                .expect("build cache");
 
-            let mut q = vec![0i8; cols];
-            let mut s = vec![0.0f32; bpr];
-            for r in 0..rows {
-                decode_tq_row(&mut q, &mut s, &w, r, bpr);
-                for (c, &level) in q.iter().enumerate() {
-                    let (sup, e) = (c / 256, c % 256);
-                    let byte = w.data[(r * supers + sup) * mcf::TQ_SUPER_BYTES + e / 5];
-                    let digit = (u32::from(byte) / 3u32.pow((e % 5) as u32)) % 3;
-                    assert_eq!(i32::from(level), digit as i32 - 1, "code r={r} c={c}");
+                let mut q = vec![0i8; cols];
+                let mut s = vec![0.0f32; bpr];
+                for r in 0..rows {
+                    decode_tq_row(&mut q, &mut s, &w, r, bpr);
+                    for (c, &level) in q.iter().enumerate() {
+                        let (sup, e) = (c / 256, c % 256);
+                        let byte = w.data[(r * supers + sup) * mcf::TQ_SUPER_BYTES + e / 5];
+                        let digit = (u32::from(byte) / 3u32.pow((e % 5) as u32)) % 3;
+                        assert_eq!(i32::from(level), digit as i32 - 1, "code r={r} c={c}");
+                    }
+                    for (b, &got) in s.iter().enumerate() {
+                        let at = (r * layout.groups_per_row + b * BLOCK / layout.group) * 2;
+                        let want =
+                            mcf::bf16_to_f32(u16::from_le_bytes([w.scales[at], w.scales[at + 1]]));
+                        assert_eq!(got.to_bits(), want.to_bits(), "scale r={r} b={b}");
+                    }
+                    assert_eq!(q, &built.q[r * cols..(r + 1) * cols], "cache q row {r}");
+                    assert_eq!(s, &built.scales[r * bpr..(r + 1) * bpr], "cache s row {r}");
                 }
-                for (b, &got) in s.iter().enumerate() {
-                    let at = (r * layout.groups_per_row + b * BLOCK / layout.group) * 2;
-                    let want =
-                        mcf::bf16_to_f32(u16::from_le_bytes([w.scales[at], w.scales[at + 1]]));
-                    assert_eq!(got.to_bits(), want.to_bits(), "scale r={r} b={b}");
-                }
-                assert_eq!(q, &built.q[r * cols..(r + 1) * cols], "cache q row {r}");
-                assert_eq!(s, &built.scales[r * bpr..(r + 1) * bpr], "cache s row {r}");
-            }
 
-            let x_q16 = pattern_x(cols);
-            let x_scales: Vec<f32> = (0..bpr).map(|i| 0.001 + i as f32 * 1e-5).collect();
-            let x = QuantVec {
-                q16: &x_q16,
-                scales: &x_scales,
-            };
-            let mut cached = vec![0.0f32; rows];
-            let mut got = vec![0.0f32; rows];
-            matvec_cached(
-                &mut cached,
-                &built.q,
-                WScales::F32(&built.scales),
-                bpr,
-                &x,
-                cols,
-            );
-            matvec_tq(&mut got, &w, bpr, &x, cols);
-            for r in 0..rows {
-                assert_eq!(
-                    got[r].to_bits(),
-                    cached[r].to_bits(),
-                    "group {group} row {r}"
+                let x_q16 = pattern_x(cols);
+                let x_scales: Vec<f32> = (0..bpr).map(|i| 0.001 + i as f32 * 1e-5).collect();
+                let x = QuantVec {
+                    q16: &x_q16,
+                    scales: &x_scales,
+                };
+                let mut cached = vec![0.0f32; rows];
+                let mut got = vec![0.0f32; rows];
+                matvec_cached(
+                    &mut cached,
+                    &built.q,
+                    WScales::F32(&built.scales),
+                    bpr,
+                    &x,
+                    cols,
                 );
+                matvec_tq(&mut got, &w, bpr, &x, cols);
+                for r in 0..rows {
+                    assert_eq!(
+                        got[r].to_bits(),
+                        cached[r].to_bits(),
+                        "{rows}x{cols} group {group} row {r}"
+                    );
+                }
             }
         }
     }
