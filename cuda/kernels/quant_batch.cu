@@ -447,6 +447,38 @@ __global__ void quantize_x_blocks_kernel(
     }
 }
 
+// quantize_x_blocks_kernel over a flat run of whole 32-value blocks (cols a
+// multiple of 32, so rows are contiguous): eight lanes own one block through
+// 16-byte loads and a 4-byte store each, four blocks per warp. The arithmetic
+// per value is the same, so the codes and scales are bit-identical.
+__global__ void quantize_x_flat_kernel(
+    const float* __restrict__ x,
+    int8_t* __restrict__ xq,
+    float* __restrict__ xsc,
+    size_t nBlocks
+) {
+    const size_t warp = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const size_t blk = warp * 4 + (lane >> 3);
+    const int sub = lane & 7;
+    const bool valid = blk < nBlocks;
+    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (valid) v = __ldg(reinterpret_cast<const float4*>(x) + blk * 8 + sub);
+    float maxAbs = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int o = 1; o < 8; o <<= 1) maxAbs = fmaxf(maxAbs, __shfl_xor_sync(0xffffffffu, maxAbs, o));
+    if (!valid) return;
+    const float scale = maxAbs / 127.0f;
+    auto code = [&](float f) -> uint32_t {
+        float qf = (scale > 0.0f) ? (f / scale) : 0.0f;
+        qf = fminf(fmaxf(qf, -127.0f), 127.0f);
+        return static_cast<uint32_t>(__float2int_rn(qf)) & 0xFFu;
+    };
+    reinterpret_cast<uint32_t*>(xq)[blk * 8 + sub] =
+        code(v.x) | (code(v.y) << 8) | (code(v.z) << 16) | (code(v.w) << 24);
+    if (sub == 0) xsc[blk] = scale;
+}
+
 // Two-term variant of quantize_x_blocks_kernel: each activation value is split
 // into x = s1*q1 + s2*q2 with q1 and q2 int8 and both scales f32 per
 // 32-element block.
@@ -1127,8 +1159,15 @@ static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t*
     if (lo) {
         quantize_x_blocks_hi_lo_kernel<<<qGrid, qThreads, 0, stream>>>(
             x, xq, xsc, xq2, xsc2, n, cols, blocksPerRow);
-    } else {
+    } else if ((reinterpret_cast<uintptr_t>(x) & 15) != 0) {
         quantize_x_blocks_kernel<<<qGrid, qThreads, 0, stream>>>(x, xq, xsc, n, cols, blocksPerRow);
+    } else {
+        // cols is a whole number of blocks here, so the rows form one flat run.
+        const size_t nBlocks = static_cast<size_t>(n) * blocksPerRow;
+        const size_t warps = (nBlocks + 3) / 4;
+        constexpr int kThreads = 256;
+        const size_t ctas = (warps * 32 + kThreads - 1) / kThreads;
+        quantize_x_flat_kernel<<<static_cast<unsigned>(ctas), kThreads, 0, stream>>>(x, xq, xsc, nBlocks);
     }
     cudaError_t qe = cudaGetLastError();
     if (qe != cudaSuccess) return qe;
