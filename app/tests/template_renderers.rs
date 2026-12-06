@@ -195,6 +195,21 @@ fn render_honours_leading_bos_token() {
     });
     assert!(!no_bos.contains(BOS), "output: {no_bos:?}");
     assert_eq!(no_bos, "<|im_start|>user\nhi<|im_end|>\n");
+
+    // When the tokenizer adds the BOS (MiniCPM5's TemplateProcessing), the
+    // template's own `bos_token` is dropped so the encoded prompt has one.
+    let tokenizer_adds = render_ok(&RenderOptions {
+        template: tpl,
+        bos_token: BOS,
+        add_bos: true,
+        add_generation_prompt: true,
+        messages: &messages,
+        ..ported()
+    });
+    assert_eq!(
+        tokenizer_adds,
+        "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+    );
 }
 
 #[test]

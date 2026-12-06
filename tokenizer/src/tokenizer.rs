@@ -123,12 +123,6 @@ impl Tokenizer {
     /// `Encode` over arbitrary bytes.
     pub fn encode_bytes(&self, text: &[u8]) -> Result<Vec<u32>, Error> {
         let mut ids = Vec::new();
-        if self.add_bos
-            && let Some(bos) = self.bos_id
-        {
-            ids.push(bos);
-        }
-
         for part in special::split_specials(text, &self.special_trie) {
             if part.is_special {
                 let token = std::str::from_utf8(part.text).unwrap_or("\u{FFFD}");
@@ -199,6 +193,11 @@ impl Tokenizer {
             }
         }
 
+        if self.add_bos
+            && let Some(bos) = self.bos_id
+        {
+            ids.insert(0, bos);
+        }
         if self.add_eos
             && let Some(eos) = self.eos_id
         {
@@ -507,30 +506,20 @@ fn decode_byte_fallback(token: &str) -> Option<u8> {
 
 fn bos_id_from_template_processing(processor: Option<&PostProcessorSpec>) -> Option<u32> {
     let processor = processor?;
-    let mut best: Option<u32> = None;
-    for entry in &processor.processors {
-        if entry.kind != "TemplateProcessing" {
-            continue;
-        }
-        // BTreeMap iteration is deterministic. The result is a minimum, so the
-        // order cannot change it anyway.
-        for spec in entry.special_tokens.values() {
-            let Some(&first) = spec.ids.first() else {
-                continue;
-            };
-            if first < 0 {
-                continue;
-            }
-            let Ok(id) = u32::try_from(first) else {
-                continue;
-            };
-            best = Some(match best {
-                Some(current) => current.min(id),
-                None => id,
-            });
-        }
-    }
-    best
+    // HF stores either one processor or a `Sequence` of them.
+    let entries = if processor.kind == "Sequence" {
+        processor.processors.as_slice()
+    } else {
+        std::slice::from_ref(processor)
+    };
+    // The single-sequence template is what an encode applies. Only a special
+    // token ahead of the sequence is a BOS: one after it (an EOS) is not.
+    let entry = entries.iter().find(|e| e.kind == "TemplateProcessing")?;
+    let TemplatePiece::SpecialToken { id } = entry.single.first()? else {
+        return None;
+    };
+    let &first = entry.special_tokens.get(id)?.ids.first()?;
+    u32::try_from(first).ok()
 }
 
 fn build_specials(decoder: &[String], added: &[AddedToken], cfg: &RawConfig) -> Vec<Vec<u8>> {
@@ -621,18 +610,24 @@ struct DecoderSpec {
     decoders: Vec<DecoderSpec>,
 }
 
+/// A `post_processor`: either a bare processor or a `Sequence` holding a list.
 #[derive(Debug, Default, Deserialize)]
 struct PostProcessorSpec {
-    #[serde(default)]
-    processors: Vec<ProcessorSpec>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct ProcessorSpec {
     #[serde(rename = "type", default)]
     kind: String,
     #[serde(default)]
+    processors: Vec<PostProcessorSpec>,
+    #[serde(default)]
+    single: Vec<TemplatePiece>,
+    #[serde(default)]
     special_tokens: std::collections::BTreeMap<String, SpecialTokensSpec>,
+}
+
+/// One element of a `TemplateProcessing` template.
+#[derive(Debug, Deserialize)]
+enum TemplatePiece {
+    SpecialToken { id: String },
+    Sequence {},
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -721,8 +716,12 @@ mod tests {
                 "unk_token":"<unk>"
             },
             "post_processor":{
+                "type":"Sequence",
                 "processors":[
-                    {"type":"TemplateProcessing","special_tokens":{"bos":{"ids":[7]}}}
+                    {"type":"ByteLevel"},
+                    {"type":"TemplateProcessing",
+                     "single":[{"SpecialToken":{"id":"bos","type_id":0}},{"Sequence":{"id":"A","type_id":0}}],
+                     "special_tokens":{"bos":{"ids":[7]}}}
                 ]
             }
         }"#;
@@ -790,23 +789,52 @@ mod tests {
         assert_eq!(cfg.eos_token_id, Some(2));
     }
 
+    /// MiniCPM5's shape: a bare `TemplateProcessing` (no `Sequence`) whose
+    /// single template is `<s> $A`, with `add_bos_token` false in the config.
+    const BARE_TEMPLATE: &str = r#"{
+        "model":{"type":"BPE","vocab":{"<s>":0,"</s>":1,"h":2,"i":3},"merges":[]},
+        "added_tokens":[
+            {"id":0,"content":"<s>","special":true},
+            {"id":1,"content":"</s>","special":true}
+        ],
+        "post_processor":{
+            "type":"TemplateProcessing",
+            "single":[{"SpecialToken":{"id":"<s>","type_id":0}},{"Sequence":{"id":"A","type_id":0}}],
+            "special_tokens":{"<s>":{"id":"<s>","ids":[0],"tokens":["<s>"]}}
+        }
+    }"#;
+
     #[test]
-    fn template_processing_picks_the_lowest_id() {
-        let tok_json = br#"{
-            "model":{"type":"BPE","vocab":{"<s>":4},"merges":[]},
-            "post_processor":{"processors":[
-                {"type":"TemplateProcessing","special_tokens":{
-                    "eos":{"ids":[9]},
-                    "bos":{"ids":[4]}
-                }},
-                {"type":"TemplateProcessing","special_tokens":{
-                    "other":{"ids":[2]}
-                }}
-            ]}
-        }"#;
-        let tok = tokenizer(std::str::from_utf8(tok_json).expect("utf8"));
-        assert_eq!(tok.bos_id(), Some(2));
+    fn bare_template_processing_adds_its_leading_token() {
+        let tok = Tokenizer::from_slices(BARE_TEMPLATE.as_bytes(), br#"{"add_bos_token":false}"#)
+            .expect("load");
+        assert_eq!(tok.bos_id(), Some(0));
         assert!(tok.add_bos());
+        assert_eq!(tok.encode("hi").expect("encode"), [0, 2, 3]);
+    }
+
+    #[test]
+    fn a_literal_leading_bos_is_kept_as_hf_does() {
+        // HF prepends its own BOS even when the text already opens with one;
+        // a chat template that writes `bos_token` is deduplicated by the
+        // renderer, not here.
+        assert_eq!(
+            tokenizer(BARE_TEMPLATE).encode("<s>hi").expect("encode"),
+            [0, 0, 2, 3]
+        );
+    }
+
+    #[test]
+    fn a_trailing_template_token_is_not_a_bos() {
+        let tok_json = br#"{
+            "model":{"type":"BPE","vocab":{"</s>":1,"h":2},"merges":[]},
+            "post_processor":{"type":"TemplateProcessing",
+                "single":[{"Sequence":{"id":"A","type_id":0}},{"SpecialToken":{"id":"</s>","type_id":0}}],
+                "special_tokens":{"</s>":{"id":"</s>","ids":[1],"tokens":["</s>"]}}}
+        }"#;
+        let tok = Tokenizer::from_slices(tok_json, b"").expect("load");
+        assert!(!tok.add_bos());
+        assert_eq!(tok.encode("h").expect("encode"), [2]);
     }
 
     #[test]
