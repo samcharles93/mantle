@@ -2,6 +2,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include "nq4_lut.h"
 
 // Fast cached-int8 decode matvec (ADR-010).
 //
@@ -421,6 +422,99 @@ __global__ void quant_decode_k4_dp4a_multi_kernel(
   }
 }
 
+// Raw nq4 decode matvec. The weights stay packed: each lane loads 8 bytes (16
+// nibbles) of one block, expands them through the level table into int8 and
+// feeds the same `__dp4a` and per-lane fold as the cached-int8 kernel, with
+// the same lane-to-block mapping, so the output is bit-identical to it. The
+// scale is one bf16 per group of `1 << gshift` blocks.
+__device__ __forceinline__ int qd_nq4_dot16(const uint2 w, const uint4 x) {
+  uint32_t a, b;
+  nq4_levels8(w.x, a, b);
+  int d = __dp4a(static_cast<int>(a), static_cast<int>(x.x), 0);
+  d = __dp4a(static_cast<int>(b), static_cast<int>(x.y), d);
+  nq4_levels8(w.y, a, b);
+  d = __dp4a(static_cast<int>(a), static_cast<int>(x.z), d);
+  return __dp4a(static_cast<int>(b), static_cast<int>(x.w), d);
+}
+
+__device__ __forceinline__ float qd_nq4_row_dot(
+    const uint8_t *__restrict__ wrow, const uint16_t *__restrict__ srow,
+    int gshift, const int8_t *__restrict__ xq, const float *__restrict__ xs,
+    int full_blocks, int blocks_per_row, int cols, int lane) {
+  float sum = 0.0f;
+  const int half = lane & 1;
+  int b = 0;
+  for (; b + QD_BLOCKS_PER_STEP <= full_blocks; b += QD_BLOCKS_PER_STEP) {
+    const int blk = b + (lane >> 1);
+    const uint2 w = *reinterpret_cast<const uint2 *>(wrow + blk * 16 + half * 8);
+    const uint4 x = *reinterpret_cast<const uint4 *>(
+        xq + static_cast<size_t>(b) * QD_BLOCK + lane * 16);
+    const float s = nq4_bf16_to_f32(__ldg(srow + (blk >> gshift))) * __ldg(xs + blk);
+    sum = fmaf(s, static_cast<float>(qd_nq4_dot16(w, x)), sum);
+  }
+  if (b < full_blocks) {
+    const int blk = b + (lane >> 1);
+    if (blk < full_blocks) {
+      const uint2 w = *reinterpret_cast<const uint2 *>(wrow + blk * 16 + half * 8);
+      const uint4 x = *reinterpret_cast<const uint4 *>(
+          xq + static_cast<size_t>(blk) * QD_BLOCK + half * 16);
+      const float s = nq4_bf16_to_f32(__ldg(srow + (blk >> gshift))) * __ldg(xs + blk);
+      sum = fmaf(s, static_cast<float>(qd_nq4_dot16(w, x)), sum);
+    }
+  }
+  if (full_blocks < blocks_per_row) {
+    const int rem = cols - (full_blocks << 5);
+    if (rem > 0 && lane < rem) {
+      const int blk = full_blocks;
+      const float s = nq4_bf16_to_f32(__ldg(srow + (blk >> gshift))) * __ldg(xs + blk);
+      const uint32_t byte = __ldg(wrow + blk * 16 + (lane >> 1));
+      const int qv = static_cast<int8_t>(nq4_levels4(half ? byte >> 4 : byte) & 0xFFu);
+      const int xv = __ldg(xq + static_cast<size_t>(blk) * QD_BLOCK + lane);
+      sum = fmaf(s * static_cast<float>(qv), static_cast<float>(xv), sum);
+    }
+  }
+  return sum;
+}
+
+struct QuantDecodeNq4Seg {
+  const uint8_t *q;
+  const uint16_t *scales;
+  float *y;
+  int rows;
+  int groupsPerRow;
+  int gshift;
+};
+
+struct QuantDecodeNq4SegArray {
+  QuantDecodeNq4Seg seg[QD_MAX_SEGS];
+  int nSegs;
+  int totalRows;
+};
+
+__global__ void quant_decode_nq4_dp4a_kernel(QuantDecodeNq4SegArray sa,
+                                             const int8_t *__restrict__ xq,
+                                             const float *__restrict__ xs,
+                                             int cols, int blocksPerRow) {
+  const int lane = threadIdx.x & (QD_WARP - 1);
+  const int grow = blockIdx.x * (blockDim.x / QD_WARP) + threadIdx.x / QD_WARP;
+  int seg = 0;
+  int lrow = grow;
+  while (seg < sa.nSegs - 1 && lrow >= sa.seg[seg].rows) {
+    lrow -= sa.seg[seg].rows;
+    seg++;
+  }
+  if (grow >= sa.totalRows || lrow >= sa.seg[seg].rows)
+    return;
+  const QuantDecodeNq4Seg &s = sa.seg[seg];
+  const float sum = qd_nq4_row_dot(
+      s.q + static_cast<size_t>(lrow) * blocksPerRow * 16,
+      s.scales + static_cast<size_t>(lrow) * s.groupsPerRow, s.gshift, xq, xs,
+      min(blocksPerRow, cols >> 5), blocksPerRow, cols, lane);
+  const float total = qd_warp_reduce_sum(sum);
+  if (lane == 0)
+    s.y[lrow] = total;
+}
+
 extern "C" {
 
 // Quantizes `x` [cols] into int8 blocks with one f32 scale per 32 elements.
@@ -581,6 +675,43 @@ int mantleCudaQuantDecodeK4Dp4aMulti(
     quant_decode_k4_dp4a_multi_kernel<1><<<grid, threads, 0, stream>>>(
         sa, xq, xs, cols, blocksPerRow);
   }
+  return (int)cudaGetLastError();
+}
+
+// `group` is the nq4 scale group in columns (32, 64 or 128).
+int mantleCudaQuantDecodeNq4Dp4a(const uint8_t *const *qs,
+                                 const uint16_t *const *scales,
+                                 float *const *ys, const int *rows,
+                                 const int *groups, int nSegs,
+                                 const int8_t *xq, const float *xs, int cols,
+                                 int blocksPerRow, cudaStream_t stream) {
+  if (nSegs < 1 || nSegs > QD_MAX_SEGS || !qs || !scales || !ys || !rows ||
+      !groups || !xq || !xs || cols <= 0 || blocksPerRow <= 0)
+    return cudaErrorInvalidValue;
+  if (static_cast<size_t>(blocksPerRow) * QD_BLOCK < static_cast<size_t>(cols))
+    return cudaErrorInvalidValue;
+  QuantDecodeNq4SegArray sa;
+  for (int i = 0; i < QD_MAX_SEGS; i++)
+    sa.seg[i] = QuantDecodeNq4Seg{nullptr, nullptr, nullptr, 0, 0, 0};
+  size_t total = 0;
+  for (int i = 0; i < nSegs; i++) {
+    const int g = groups[i];
+    if (!qs[i] || !scales[i] || !ys[i] || rows[i] <= 0 ||
+        (g != 32 && g != 64 && g != 128))
+      return cudaErrorInvalidValue;
+    sa.seg[i] = QuantDecodeNq4Seg{qs[i], scales[i], ys[i], rows[i],
+                                  (cols + g - 1) / g, __builtin_ctz(g >> 5)};
+    total += static_cast<size_t>(rows[i]);
+  }
+  if (total > static_cast<size_t>(INT_MAX))
+    return cudaErrorInvalidValue;
+  sa.nSegs = nSegs;
+  sa.totalRows = static_cast<int>(total);
+  const int threads = QD_ROWS_PER_BLOCK * QD_WARP;
+  const unsigned grid = static_cast<unsigned>(
+      (total + QD_ROWS_PER_BLOCK - 1) / QD_ROWS_PER_BLOCK);
+  quant_decode_nq4_dp4a_kernel<<<grid, threads, 0, stream>>>(sa, xq, xs, cols,
+                                                            blocksPerRow);
   return (int)cudaGetLastError();
 }
 

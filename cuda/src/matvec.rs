@@ -1948,6 +1948,226 @@ pub fn mxfp8_matvec_f32(
     check(status, op)
 }
 
+/// One raw-nq4 weight matrix and output buffer of a fused multi-segment decode.
+pub struct QuantNq4Segment<'a> {
+    /// Packed 4-bit level indices, `rows * blocks_per_row * 16` bytes.
+    pub q: &'a DeviceBuffer,
+    /// One bf16 scale per `group` columns per row, stored as `f16`-typed bytes.
+    pub scales: &'a DeviceBuffer,
+    /// Scale group in columns: 32, 64 or 128.
+    pub group: usize,
+    /// Output, `rows` elements; overwritten.
+    pub y: &'a mut DeviceBuffer,
+    /// Rows in this segment.
+    pub rows: usize,
+}
+
+fn check_nq4_layout(
+    operation: &'static str,
+    q_data: &DeviceBuffer,
+    scales_bf16: &DeviceBuffer,
+    group: usize,
+    rows: usize,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    if !matches!(group, 32 | 64 | 128) {
+        return Err(CudaError::invalid(
+            operation,
+            format!("nq4 group {group} is not 32, 64 or 128"),
+        ));
+    }
+    let blocks = rows
+        .checked_mul(blocks_per_row)
+        .ok_or_else(|| CudaError::invalid(operation, "rows * blocks_per_row overflows"))?;
+    if blocks_per_row * 32 < cols {
+        return Err(CudaError::invalid(
+            operation,
+            format!(
+                "blocks_per_row * 32 ({}) is smaller than cols ({cols})",
+                blocks_per_row * 32
+            ),
+        ));
+    }
+    require_dtype(operation, q_data, DType::U8, "q_data")?;
+    require_dtype(operation, scales_bf16, DType::F16, "scales_bf16")?;
+    require(operation, q_data, blocks * 16, "q_data")?;
+    require(
+        operation,
+        scales_bf16,
+        rows * cols.div_ceil(group),
+        "scales_bf16",
+    )
+}
+
+/// Multi-segment raw-nq4 decode matvec: up to four matrices that share one
+/// pre-quantized activation (see [`quant_decode_quantize_x`]) in one launch.
+///
+/// The weights stay packed and are expanded through the nq4 level table in
+/// registers. The integer dots are exact and the float fold follows the
+/// cached-int8 [`quant_decode_dp4a`] lane for lane, so the output matches it
+/// bit for bit.
+pub fn quant_decode_nq4_dp4a_multi(
+    cuda: &Cuda,
+    segments: &mut [QuantNq4Segment<'_>],
+    xq: &DeviceBuffer,
+    xs: &DeviceBuffer,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaQuantDecodeNq4Dp4a";
+    if segments.is_empty() || segments.len() > 4 {
+        return Err(CudaError::invalid(OP, "segments must hold 1..=4 entries"));
+    }
+    for segment in segments.iter() {
+        check_nq4_layout(
+            OP,
+            segment.q,
+            segment.scales,
+            segment.group,
+            segment.rows,
+            cols,
+            blocks_per_row,
+        )?;
+        require(OP, segment.y, segment.rows, "segment.y")?;
+    }
+    require_dtype(OP, xq, DType::I8, "xq")?;
+    require_dtype(OP, xs, DType::F32, "xs")?;
+    require(OP, xq, blocks_per_row * 32, "xq")?;
+    require(OP, xs, blocks_per_row, "xs")?;
+
+    let mut q_ptrs = [std::ptr::null(); 4];
+    let mut s_ptrs = [std::ptr::null(); 4];
+    let mut y_ptrs = [std::ptr::null_mut(); 4];
+    let mut row_counts = [0i32; 4];
+    let mut groups = [0i32; 4];
+    for (index, segment) in segments.iter().enumerate() {
+        q_ptrs[index] = segment.q.u8_const(OP)?;
+        s_ptrs[index] = segment.scales.u16_const(OP)?;
+        y_ptrs[index] = segment.y.f32_ptr(OP)?;
+        row_counts[index] = dim(OP, "segment.rows", segment.rows)?;
+        groups[index] = dim(OP, "segment.group", segment.group)?;
+    }
+    // SAFETY: every populated segment covers its checked nq4 shape, the
+    // pointer arrays outlive the call, and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaQuantDecodeNq4Dp4a(
+                q_ptrs.as_ptr(),
+                s_ptrs.as_ptr(),
+                y_ptrs.as_ptr(),
+                row_counts.as_ptr(),
+                groups.as_ptr(),
+                count(OP, "n_segs", segments.len())?,
+                xq.i8_const(OP)?,
+                xs.f32_const(OP)?,
+                dim(OP, "cols", cols)?,
+                dim(OP, "blocks_per_row", blocks_per_row)?,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Single-matrix form of [`quant_decode_nq4_dp4a_multi`].
+pub fn quant_decode_nq4_dp4a(
+    cuda: &Cuda,
+    segment: QuantNq4Segment<'_>,
+    xq: &DeviceBuffer,
+    xs: &DeviceBuffer,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    quant_decode_nq4_dp4a_multi(cuda, &mut [segment], xq, xs, cols, blocks_per_row)
+}
+
+/// Raw nq4 batch with `f32` activations.
+pub fn quant_matvec_nq4_batch(
+    cuda: &Cuda,
+    q_data: &DeviceBuffer,
+    scales_bf16: &DeviceBuffer,
+    group: usize,
+    x: &DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    n: usize,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    let op = "mantleCudaQuantMatVecNq4Batch";
+    let shape = check_batch_shape(op, rows, n, cols, blocks_per_row)?;
+    check_nq4_layout(op, q_data, scales_bf16, group, rows, cols, blocks_per_row)?;
+    shape.validate(op, x, y, BatchEngine::F32)?;
+    // SAFETY: the nq4 layout and activation lengths are checked above and the
+    // stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaQuantMatVecNq4Batch(
+                q_data.u8_const(op)?,
+                scales_bf16.u16_const(op)?,
+                dim(op, "group", group)?,
+                x.f32_const(op)?,
+                y.f32_ptr(op)?,
+                dim(op, "rows", rows)?,
+                dim(op, "n", n)?,
+                dim(op, "cols", cols)?,
+                dim(op, "blocks_per_row", blocks_per_row)?,
+                cuda.stream,
+            )
+        },
+        op,
+    )
+}
+
+/// Raw nq4 two-term (14-bit) tensor-core batch, bit-identical to the
+/// cached-int8 [`quant_matvec_cached_batch_mma_hilo`].
+pub fn quant_matvec_nq4_batch_mma_hilo(
+    cuda: &Cuda,
+    q_data: &DeviceBuffer,
+    scales_bf16: &DeviceBuffer,
+    group: usize,
+    x: &DeviceBuffer,
+    xq: &mut DeviceBuffer,
+    xsc: &mut DeviceBuffer,
+    xq2: &mut DeviceBuffer,
+    xsc2: &mut DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    n: usize,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    let op = "mantleCudaQuantMatVecNq4BatchMMAHilo";
+    let shape = check_batch_shape(op, rows, n, cols, blocks_per_row)?;
+    check_nq4_layout(op, q_data, scales_bf16, group, rows, cols, blocks_per_row)?;
+    shape.validate(op, x, y, BatchEngine::MmaHilo)?;
+    check_scratch(op, &shape, xq, xsc, Some(xq2), Some(xsc2))?;
+    // SAFETY: the nq4 layout, activation and scratch lengths are checked above
+    // and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaQuantMatVecNq4BatchMMAHilo(
+                q_data.u8_const(op)?,
+                scales_bf16.u16_const(op)?,
+                dim(op, "group", group)?,
+                x.f32_const(op)?,
+                xq.i8_ptr(op)?,
+                xsc.f32_ptr(op)?,
+                xq2.i8_ptr(op)?,
+                xsc2.f32_ptr(op)?,
+                y.f32_ptr(op)?,
+                dim(op, "rows", rows)?,
+                dim(op, "n", n)?,
+                dim(op, "cols", cols)?,
+                dim(op, "blocks_per_row", blocks_per_row)?,
+                cuda.stream,
+            )
+        },
+        op,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2182,6 +2402,349 @@ mod tests {
                 want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 "segment {i} multi vs single mismatch"
             );
+        }
+    }
+
+    /// An nq4 matrix on the device beside the cached-int8 expansion the CPU
+    /// would have built from the same payload.
+    struct Nq4Case {
+        rows: usize,
+        group: usize,
+        bpr: usize,
+        q: DeviceBuffer,
+        scales: DeviceBuffer,
+        cached_q: DeviceBuffer,
+        cached_scales: DeviceBuffer,
+        nibbles_seen: u16,
+    }
+
+    fn nq4_case(cuda: &Cuda, rows: usize, cols: usize, group: u32, seed: usize) -> Nq4Case {
+        let src: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 7 + seed * 13) % 97) as f32 - 48.0) * 0.045)
+            .collect();
+        let (dtype, payload) = mcf::encode_nq_tensor(&src, rows, cols, group).expect("encode nq4");
+        let layout =
+            mcf::nq_payload_layout_for(&[rows as u64, cols as u64], dtype).expect("nq4 layout");
+        let scale_bytes = layout.scale_bytes as usize;
+        let data = &payload[layout.data_off as usize..];
+        let bpr = cols.div_ceil(32);
+        let built = mantle_kernels::gemm::quant::build_quant_cache(
+            &mantle_kernels::gemm::quant::QuantMat {
+                rows,
+                cols,
+                dtype,
+                raw: &payload,
+                cache: None,
+                packed4x8: None,
+            },
+        )
+        .expect("cached expansion");
+        let q = upload_u8(cuda, data);
+        let scales = cuda.alloc_f16(scale_bytes / 2).expect("alloc scales");
+        scales
+            .upload_bytes(cuda, &payload[..scale_bytes])
+            .expect("upload scales");
+        let cached_q = cuda.alloc_i8(built.q.len()).expect("alloc cached q");
+        cached_q.upload_i8(cuda, &built.q).expect("upload cached q");
+        let cached_scales = cuda
+            .alloc_from(&built.scales)
+            .expect("upload cached scales");
+        let mut nibbles_seen = 0u16;
+        for &byte in &data[..rows * bpr * 16] {
+            nibbles_seen |= 1 << (byte & 0x0F);
+            nibbles_seen |= 1 << (byte >> 4);
+        }
+        Nq4Case {
+            rows,
+            group: group as usize,
+            bpr,
+            q,
+            scales,
+            cached_q,
+            cached_scales,
+            nibbles_seen,
+        }
+    }
+
+    fn quantized_activation(cuda: &Cuda, cols: usize, bpr: usize) -> (DeviceBuffer, DeviceBuffer) {
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i * 11 % 37) as f32 - 18.0) * 0.07)
+            .collect();
+        let d_x = cuda.alloc_from(&x).expect("x");
+        let mut xq = cuda.alloc_i8(bpr * 32).expect("xq");
+        let mut xs = cuda.alloc_f32(bpr).expect("xs");
+        quant_decode_quantize_x(cuda, &mut xq, &mut xs, &d_x, cols, bpr).expect("quantize x");
+        (xq, xs)
+    }
+
+    fn download(cuda: &Cuda, buffer: &DeviceBuffer, len: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; len];
+        buffer.download(cuda, &mut out).expect("download");
+        out
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b)
+            .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()))
+    }
+
+    #[test]
+    fn nq4_decode_matches_cached_int8_decode_bit_for_bit() {
+        let cuda = Cuda::new().expect("cuda device");
+        // 70 and 1056 columns cover a partial last block and a 16-block step
+        // plus remainder; each group size appears with a ragged group count.
+        for (rows, cols, group) in [
+            (37usize, 64usize, 32u32),
+            (37, 576, 64),
+            (21, 70, 32),
+            (29, 1056, 128),
+            (16, 96, 64),
+        ] {
+            let case = nq4_case(&cuda, rows, cols, group, 1);
+            assert_eq!(case.nibbles_seen, 0xFFFF, "fixture must use all 16 levels");
+            let other = nq4_case(&cuda, rows, cols, group, 2);
+            let (xq, xs) = quantized_activation(&cuda, cols, case.bpr);
+
+            let mut want = cuda.alloc_f32(rows).expect("want");
+            quant_decode_dp4a(
+                &cuda,
+                &case.cached_q,
+                &case.cached_scales,
+                &xq,
+                &xs,
+                &mut want,
+                rows,
+                case.bpr,
+                cols,
+            )
+            .expect("cached decode");
+            let mut got = cuda.alloc_f32(rows).expect("got");
+            quant_decode_nq4_dp4a(
+                &cuda,
+                QuantNq4Segment {
+                    q: &case.q,
+                    scales: &case.scales,
+                    group: case.group,
+                    y: &mut got,
+                    rows,
+                },
+                &xq,
+                &xs,
+                cols,
+                case.bpr,
+            )
+            .expect("nq4 decode");
+            let mut wrong = cuda.alloc_f32(rows).expect("wrong");
+            quant_decode_dp4a(
+                &cuda,
+                &other.cached_q,
+                &other.cached_scales,
+                &xq,
+                &xs,
+                &mut wrong,
+                rows,
+                case.bpr,
+                cols,
+            )
+            .expect("wrong-input decode");
+
+            let want = download(&cuda, &want, rows);
+            let got = download(&cuda, &got, rows);
+            let wrong = download(&cuda, &wrong, rows);
+            let residual = max_abs_diff(&got, &want);
+            let wrong_err = max_abs_diff(&got, &wrong);
+            println!(
+                "nq4 decode {rows}x{cols} g{group}: residual {residual:.3e}, wrong-input error {wrong_err:.3e}"
+            );
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "nq4 decode must equal the cached-int8 decode"
+            );
+            assert!(wrong_err > 1e-2, "the gate must see a different matrix");
+        }
+    }
+
+    #[test]
+    fn nq4_decode_multi_matches_single_launches() {
+        let cuda = Cuda::new().expect("cuda device");
+        let cols = 576;
+        let cases: Vec<Nq4Case> = [(515usize, 32u32), (259, 64), (603, 128)]
+            .iter()
+            .enumerate()
+            .map(|(i, &(rows, group))| nq4_case(&cuda, rows, cols, group, 3 + i))
+            .collect();
+        let bpr = cols / 32;
+        let (xq, xs) = quantized_activation(&cuda, cols, bpr);
+        let mut singles = Vec::new();
+        for case in &cases {
+            let mut y = cuda.alloc_f32(case.rows).expect("y");
+            quant_decode_nq4_dp4a(
+                &cuda,
+                QuantNq4Segment {
+                    q: &case.q,
+                    scales: &case.scales,
+                    group: case.group,
+                    y: &mut y,
+                    rows: case.rows,
+                },
+                &xq,
+                &xs,
+                cols,
+                bpr,
+            )
+            .expect("single");
+            singles.push(download(&cuda, &y, case.rows));
+        }
+        let mut outs: Vec<DeviceBuffer> = cases
+            .iter()
+            .map(|case| cuda.alloc_f32(case.rows).expect("out"))
+            .collect();
+        let mut segments: Vec<QuantNq4Segment<'_>> = cases
+            .iter()
+            .zip(outs.iter_mut())
+            .map(|(case, y)| QuantNq4Segment {
+                q: &case.q,
+                scales: &case.scales,
+                group: case.group,
+                y,
+                rows: case.rows,
+            })
+            .collect();
+        quant_decode_nq4_dp4a_multi(&cuda, &mut segments, &xq, &xs, cols, bpr).expect("multi");
+        drop(segments);
+        for ((case, out), want) in cases.iter().zip(&outs).zip(&singles) {
+            let got = download(&cuda, out, case.rows);
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "multi launch must equal single launches"
+            );
+        }
+    }
+
+    #[test]
+    fn nq4_batch_matches_cached_int8_batch() {
+        let cuda = Cuda::new().expect("cuda device");
+        for (rows, cols, group, n) in [
+            (45usize, 96usize, 32u32, 5usize),
+            (70, 576, 64, 40),
+            (33, 256, 128, 17),
+            (21, 70, 32, 3),
+        ] {
+            let case = nq4_case(&cuda, rows, cols, group, 5);
+            let other = nq4_case(&cuda, rows, cols, group, 6);
+            let x: Vec<f32> = (0..n * cols)
+                .map(|i| ((i * 5 % 41) as f32 - 20.0) * 0.03)
+                .collect();
+            let d_x = cuda.alloc_from(&x).expect("x");
+
+            let mut want = cuda.alloc_f32(n * rows).expect("want");
+            quant_matvec_cached_batch(
+                &cuda,
+                &case.cached_q,
+                &case.cached_scales,
+                &d_x,
+                &mut want,
+                rows,
+                n,
+                cols,
+                case.bpr,
+            )
+            .expect("cached batch");
+            let mut got = cuda.alloc_f32(n * rows).expect("got");
+            quant_matvec_nq4_batch(
+                &cuda,
+                &case.q,
+                &case.scales,
+                case.group,
+                &d_x,
+                &mut got,
+                rows,
+                n,
+                cols,
+                case.bpr,
+            )
+            .expect("nq4 batch");
+            let mut wrong = cuda.alloc_f32(n * rows).expect("wrong");
+            quant_matvec_cached_batch(
+                &cuda,
+                &other.cached_q,
+                &other.cached_scales,
+                &d_x,
+                &mut wrong,
+                rows,
+                n,
+                cols,
+                case.bpr,
+            )
+            .expect("wrong-input batch");
+            let want = download(&cuda, &want, n * rows);
+            let got = download(&cuda, &got, n * rows);
+            let wrong = download(&cuda, &wrong, n * rows);
+            let residual = max_abs_diff(&got, &want);
+            let wrong_err = max_abs_diff(&got, &wrong);
+            println!(
+                "nq4 batch f32 {rows}x{cols} g{group} n{n}: residual {residual:.3e}, wrong-input error {wrong_err:.3e}"
+            );
+            assert_eq!(residual, 0.0, "f32 batch must equal the cached batch");
+            assert!(wrong_err > 1e-2, "the gate must see a different matrix");
+
+            if !quant_batch_mma_supported(&cuda) || cols != case.bpr * 32 {
+                continue;
+            }
+            let scratch = |len: usize| cuda.alloc_i8(len).expect("i8 scratch");
+            let fscratch = |len: usize| cuda.alloc_f32(len).expect("f32 scratch");
+            let (mut xq, mut xsc, mut xq2, mut xsc2) = (
+                scratch(n * cols),
+                fscratch(n * case.bpr),
+                scratch(n * cols),
+                fscratch(n * case.bpr),
+            );
+            let mut want_hilo = cuda.alloc_f32(n * rows).expect("want hilo");
+            quant_matvec_cached_batch_mma_hilo(
+                &cuda,
+                &case.cached_q,
+                &case.cached_scales,
+                &d_x,
+                &mut xq,
+                &mut xsc,
+                &mut xq2,
+                &mut xsc2,
+                &mut want_hilo,
+                rows,
+                n,
+                cols,
+                case.bpr,
+            )
+            .expect("cached hilo");
+            let mut got_hilo = cuda.alloc_f32(n * rows).expect("got hilo");
+            quant_matvec_nq4_batch_mma_hilo(
+                &cuda,
+                &case.q,
+                &case.scales,
+                case.group,
+                &d_x,
+                &mut xq,
+                &mut xsc,
+                &mut xq2,
+                &mut xsc2,
+                &mut got_hilo,
+                rows,
+                n,
+                cols,
+                case.bpr,
+            )
+            .expect("nq4 hilo");
+            let want_hilo = download(&cuda, &want_hilo, n * rows);
+            let got_hilo = download(&cuda, &got_hilo, n * rows);
+            let hilo_residual = max_abs_diff(&got_hilo, &want_hilo);
+            println!(
+                "nq4 batch hilo {rows}x{cols} g{group} n{n}: residual {hilo_residual:.3e}, wrong-input error {:.3e}",
+                max_abs_diff(&got_hilo, &wrong)
+            );
+            assert_eq!(hilo_residual, 0.0, "hilo must equal the cached hilo");
         }
     }
 }

@@ -370,6 +370,48 @@ unsafe extern "C" {
         blocks_per_row: i32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn mantleCudaQuantDecodeNq4Dp4a(
+        qs: *const *const u8,
+        scales_bf16: *const *const u16,
+        ys: *const *mut f32,
+        rows: *const i32,
+        groups: *const i32,
+        n_segs: i32,
+        xq: *const i8,
+        xs: *const f32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaQuantMatVecNq4Batch(
+        q_data: *const u8,
+        scales_bf16: *const u16,
+        group: i32,
+        x: *const f32,
+        y: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecNq4BatchMMAHilo(
+        q_data: *const u8,
+        scales_bf16: *const u16,
+        group: i32,
+        x: *const f32,
+        xq: *mut i8,
+        xsc: *mut f32,
+        xq2: *mut i8,
+        xsc2: *mut f32,
+        y: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaQuantMatVecQ4F32(
         q_data: *const u8,
         scales_f16: *const u16,
