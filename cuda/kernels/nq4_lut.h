@@ -22,10 +22,6 @@ __device__ __forceinline__ uint32_t nq4_levels4(uint32_t w) {
     return __byte_perm(low, high, pick);
 }
 
-__device__ __forceinline__ float nq4_bf16_to_f32(uint16_t raw) {
-    return __uint_as_float(static_cast<uint32_t>(raw) << 16);
-}
-
 // Four packed bytes (eight nibbles, even element in the low nibble) to eight
 // int8 levels in element order.
 __device__ __forceinline__ void nq4_levels8(uint32_t w, uint32_t& first4, uint32_t& last4) {

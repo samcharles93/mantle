@@ -56,8 +56,8 @@ use crate::{
     attn_gate_scale, convert_f32_to_bf16_n, deltanet_conv_silu_batch, deltanet_prefill_batch,
     logit_softcap, quant_batch_mma_supported, quant_matvec_cached_batch,
     quant_matvec_cached_batch_mma_hilo, quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo,
-    quant_matvec_nq4_batch, quant_matvec_nq4_batch_mma_hilo, quant_matvec_q4_batch,
-    quant_matvec_q4_batch_mma_hilo, rmsnorm, rmsnorm_gated_heads, rmsnorm_rows, scale_add,
+    quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo, quant_matvec_table_batch,
+    quant_matvec_table_batch_mma_hilo, rmsnorm, rmsnorm_gated_heads, rmsnorm_rows, scale_add,
     scale_f32_in_place, shortconv_depthwise_batch, shortconv_state_rotate, silu_mul,
     split_fused_q_gate, store_kv_f16_row, store_kv_f16_rows, store_kv_pairs_q8_row_broadcast,
 };
@@ -764,9 +764,9 @@ impl Gemm<'_> {
                     )?;
                 }
             }
-            ResidentLayout::RawNq4 {
+            ResidentLayout::RawTable {
                 blocks_per_row,
-                group,
+                format,
             } => {
                 let scales = scales_of(weight)?;
                 if self.hilo(
@@ -775,11 +775,11 @@ impl Gemm<'_> {
                     n,
                     [primary.address(), xq.address(), xq2.address()],
                 ) {
-                    quant_matvec_nq4_batch_mma_hilo(
+                    quant_matvec_table_batch_mma_hilo(
                         self.cuda,
                         primary,
                         scales,
-                        group,
+                        format,
                         x,
                         xq,
                         xsc,
@@ -792,11 +792,11 @@ impl Gemm<'_> {
                         blocks_per_row,
                     )?;
                 } else {
-                    quant_matvec_nq4_batch(
+                    quant_matvec_table_batch(
                         self.cuda,
                         primary,
                         scales,
-                        group,
+                        format,
                         x,
                         out,
                         rows,

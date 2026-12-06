@@ -2,7 +2,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
-#include "nq4_lut.h"
+#include "table_format.h"
 
 // Fast cached-int8 decode matvec (ADR-010).
 //
@@ -143,7 +143,7 @@ struct QuantDecodeSegArray {
 };
 
 // Moves (seg, lrow) forward until `lrow` falls inside segment `seg`'s rows (the
-// last segment absorbs any overshoot). Shared by the cached-int8, K4 and nq4
+// last segment absorbs any overshoot). Shared by the cached-int8, K4 and level-table
 // multi-segment kernels.
 template <typename SegArray>
 __device__ __forceinline__ void qd_seg_advance(const SegArray &sa, int &seg,
@@ -425,73 +425,102 @@ __global__ void quant_decode_k4_dp4a_multi_kernel(
   }
 }
 
-// Raw nq4 decode matvec. The weights stay packed: each lane loads 8 bytes (16
-// nibbles) of one block, expands them through the level table into int8 and
-// feeds the same `__dp4a` and per-lane fold as the cached-int8 kernel, with
-// the same lane-to-block mapping, so the output is bit-identical to it. The
-// scale is one bf16 per group of `1 << gshift` blocks.
-__device__ __forceinline__ int qd_nq4_dot16(const uint2 w, const uint4 x) {
-  uint32_t a, b;
-  nq4_levels8(w.x, a, b);
-  int d = __dp4a(static_cast<int>(a), static_cast<int>(x.x), 0);
-  d = __dp4a(static_cast<int>(b), static_cast<int>(x.y), d);
-  nq4_levels8(w.y, a, b);
-  d = __dp4a(static_cast<int>(a), static_cast<int>(x.z), d);
-  return __dp4a(static_cast<int>(b), static_cast<int>(x.w), d);
-}
+// Raw level-table decode matvec (nq4, tq). The weights stay packed: each lane
+// expands the 16 elements of its half block into int8 in registers and feeds
+// the same `__dp4a` and per-lane fold as the cached-int8 kernel, with the same
+// lane-to-block mapping, so the output is bit-identical to it. The scale is
+// one bf16 per group of `1 << gshift` blocks.
+//
+// A format supplies the row stride, the 16 weights of half `half` of block
+// `blk`, and the weight of element `e` of block `blk` for the ragged tail.
+struct Nq4Format {
+  static __device__ __forceinline__ size_t row_bytes(int blocks_per_row) {
+    return static_cast<size_t>(blocks_per_row) * 16;
+  }
+  static __device__ __forceinline__ uint4 half16(const uint8_t *__restrict__ wrow,
+                                                 int blk, int half) {
+    const uint2 w =
+        *reinterpret_cast<const uint2 *>(wrow + blk * 16 + half * 8);
+    uint4 out;
+    nq4_levels8(w.x, out.x, out.y);
+    nq4_levels8(w.y, out.z, out.w);
+    return out;
+  }
+  static __device__ __forceinline__ int weight1(const uint8_t *__restrict__ wrow,
+                                                int blk, int e) {
+    const uint32_t byte = __ldg(wrow + blk * 16 + (e >> 1));
+    return nq4_level1((e & 1) ? byte >> 4 : byte);
+  }
+};
 
-struct QuantDecodeNq4Seg {
+struct TqFormat {
+  static __device__ __forceinline__ size_t row_bytes(int blocks_per_row) {
+    return static_cast<size_t>((blocks_per_row + 7) >> 3) * TQ_SUPER_BYTES;
+  }
+  static __device__ __forceinline__ uint4 half16(const uint8_t *__restrict__ wrow,
+                                                 int blk, int half) {
+    return tq_weights16(wrow + (blk >> 3) * TQ_SUPER_BYTES,
+                        ((blk & 7) << 1) | half);
+  }
+  static __device__ __forceinline__ int weight1(const uint8_t *__restrict__ wrow,
+                                                int blk, int e) {
+    return tq_weight1(wrow + (blk >> 3) * TQ_SUPER_BYTES, ((blk & 7) << 5) + e);
+  }
+};
+
+struct QuantDecodeTableSeg {
   const uint8_t *q;
   const uint16_t *scales;
   float *y;
   int rows;
   int groupsPerRow;
   int gshift;
+  int format;
 };
 
-struct QuantDecodeNq4SegArray {
-  QuantDecodeNq4Seg seg[QD_MAX_SEGS];
+struct QuantDecodeTableSegArray {
+  QuantDecodeTableSeg seg[QD_MAX_SEGS];
   int nSegs;
   int totalRows;
 };
 
 // One row per warp, the same ascending-block fold as the cached-int8 kernel.
 // Two or four rows per warp sharing each activation load (as K4 does) and a
-// two-step unroll both measured slower on an RTX 3060.
-__device__ __forceinline__ float qd_nq4_row_dot(
-    const QuantDecodeNq4Seg &s, int row, const int8_t *__restrict__ xq,
+// two-step unroll both measured slower for nq4 on an RTX 3060.
+template <typename Format>
+__device__ __forceinline__ float qd_table_row_dot(
+    const QuantDecodeTableSeg &s, int row, const int8_t *__restrict__ xq,
     const float *__restrict__ xs, int blocks_per_row, int cols, int lane) {
   const int full_blocks = min(blocks_per_row, cols >> 5);
   const int half = lane & 1;
-  const uint8_t *wrow = s.q + static_cast<size_t>(row) * blocks_per_row * 16;
+  const uint8_t *wrow = s.q + static_cast<size_t>(row) * Format::row_bytes(blocks_per_row);
   const uint16_t *srow = s.scales + static_cast<size_t>(row) * s.groupsPerRow;
   float sum = 0.0f;
   int b = 0;
   for (; b + QD_BLOCKS_PER_STEP <= full_blocks; b += QD_BLOCKS_PER_STEP) {
     const int blk = b + (lane >> 1);
-    const uint2 w = *reinterpret_cast<const uint2 *>(wrow + blk * 16 + half * 8);
+    const uint4 w = Format::half16(wrow, blk, half);
     const uint4 x = *reinterpret_cast<const uint4 *>(
         xq + static_cast<size_t>(b) * QD_BLOCK + lane * 16);
-    const float sc = nq4_bf16_to_f32(__ldg(srow + (blk >> s.gshift))) * __ldg(xs + blk);
-    sum = fmaf(sc, static_cast<float>(qd_nq4_dot16(w, x)), sum);
+    const float sc = table_bf16_to_f32(__ldg(srow + (blk >> s.gshift))) * __ldg(xs + blk);
+    sum = fmaf(sc, static_cast<float>(qd_dot16(w, x)), sum);
   }
   if (b < full_blocks) {
     const int blk = b + (lane >> 1);
     if (blk < full_blocks) {
-      const uint2 w = *reinterpret_cast<const uint2 *>(wrow + blk * 16 + half * 8);
+      const uint4 w = Format::half16(wrow, blk, half);
       const uint4 x = *reinterpret_cast<const uint4 *>(
           xq + static_cast<size_t>(blk) * QD_BLOCK + half * 16);
-      const float sc = nq4_bf16_to_f32(__ldg(srow + (blk >> s.gshift))) * __ldg(xs + blk);
-      sum = fmaf(sc, static_cast<float>(qd_nq4_dot16(w, x)), sum);
+      const float sc = table_bf16_to_f32(__ldg(srow + (blk >> s.gshift))) * __ldg(xs + blk);
+      sum = fmaf(sc, static_cast<float>(qd_dot16(w, x)), sum);
     }
   }
   if (full_blocks < blocks_per_row) {
     const int rem = cols - (full_blocks << 5);
     if (rem > 0 && lane < rem) {
       const int blk = full_blocks;
-      const float sc = nq4_bf16_to_f32(__ldg(srow + (blk >> s.gshift))) * __ldg(xs + blk);
-      const uint32_t byte = __ldg(wrow + blk * 16 + (lane >> 1));
-      const int qv = nq4_level1((lane & 1) ? byte >> 4 : byte);
+      const float sc = table_bf16_to_f32(__ldg(srow + (blk >> s.gshift))) * __ldg(xs + blk);
+      const int qv = Format::weight1(wrow, blk, lane);
       const int xv = __ldg(xq + static_cast<size_t>(blk) * QD_BLOCK + lane);
       sum = fmaf(sc * static_cast<float>(qv), static_cast<float>(xv), sum);
     }
@@ -499,10 +528,11 @@ __device__ __forceinline__ float qd_nq4_row_dot(
   return sum;
 }
 
-__global__ void quant_decode_nq4_dp4a_kernel(QuantDecodeNq4SegArray sa,
-                                             const int8_t *__restrict__ xq,
-                                             const float *__restrict__ xs,
-                                             int cols, int blocksPerRow) {
+// Each warp owns one row of one segment, so the format branch is warp-uniform.
+__global__ void quant_decode_table_dp4a_kernel(QuantDecodeTableSegArray sa,
+                                               const int8_t *__restrict__ xq,
+                                               const float *__restrict__ xs,
+                                               int cols, int blocksPerRow) {
   const int lane = threadIdx.x & (QD_WARP - 1);
   const int grow = blockIdx.x * (blockDim.x / QD_WARP) + threadIdx.x / QD_WARP;
   int seg = 0;
@@ -510,17 +540,22 @@ __global__ void quant_decode_nq4_dp4a_kernel(QuantDecodeNq4SegArray sa,
   qd_seg_advance(sa, seg, lrow);
   if (grow >= sa.totalRows || lrow >= sa.seg[seg].rows)
     return;
-  const float sum = qd_nq4_row_dot(sa.seg[seg], lrow, xq, xs, blocksPerRow, cols, lane);
+  const QuantDecodeTableSeg &s = sa.seg[seg];
+  const float sum =
+      s.format == TABLE_TQ
+          ? qd_table_row_dot<TqFormat>(s, lrow, xq, xs, blocksPerRow, cols, lane)
+          : qd_table_row_dot<Nq4Format>(s, lrow, xq, xs, blocksPerRow, cols, lane);
   const float total = qd_warp_reduce_sum(sum);
   if (lane == 0)
-    sa.seg[seg].y[lrow] = total;
+    s.y[lrow] = total;
 }
 
-// Exact nq4 matvec on f32 activations: the fold of the cached-int8 exact
-// kernel. Lane l owns element l of every block and accumulates
+// Exact level-table matvec on f32 activations: the fold of the cached-int8
+// exact kernel. Lane l owns element l of every block and accumulates
 // fmaf(scale * level, x, sum) over ascending blocks, skipping zero-scale
 // blocks, then the warp reduces, so the output is bit-identical to it.
-__global__ void quant_matvec_nq4_exact_kernel(
+template <typename Format>
+__global__ void quant_matvec_table_exact_kernel(
     const uint8_t *__restrict__ q, const uint16_t *__restrict__ scales,
     const float *__restrict__ x, float *__restrict__ y, int rows,
     int blocks_per_row, int cols, int groups_per_row, int gshift) {
@@ -528,18 +563,17 @@ __global__ void quant_matvec_nq4_exact_kernel(
   const int row = blockIdx.x * (blockDim.x / QD_WARP) + threadIdx.x / QD_WARP;
   if (row >= rows)
     return;
-  const uint8_t *qrow = q + static_cast<size_t>(row) * blocks_per_row * 16;
+  const uint8_t *qrow = q + static_cast<size_t>(row) * Format::row_bytes(blocks_per_row);
   const uint16_t *srow = scales + static_cast<size_t>(row) * groups_per_row;
   float sum = 0.0f;
   for (int b = 0; b < blocks_per_row; b++) {
     const int c = b * 32 + lane;
     if (c >= cols)
       break;
-    const float s = nq4_bf16_to_f32(__ldg(srow + (b >> gshift)));
+    const float s = table_bf16_to_f32(__ldg(srow + (b >> gshift)));
     if (s == 0.0f)
       continue;
-    const uint32_t byte = __ldg(qrow + b * 16 + (lane >> 1));
-    const int qv = nq4_level1((lane & 1) ? byte >> 4 : byte);
+    const int qv = Format::weight1(qrow, b, lane);
     sum = fmaf(s * static_cast<float>(qv), __ldg(x + c), sum);
   }
   const float total = qd_warp_reduce_sum(sum);
@@ -710,29 +744,32 @@ int mantleCudaQuantDecodeK4Dp4aMulti(
   return (int)cudaGetLastError();
 }
 
-// `group` is the nq4 scale group in columns (32, 64 or 128).
-int mantleCudaQuantDecodeNq4Dp4a(const uint8_t *const *qs,
-                                 const uint16_t *const *scales,
-                                 float *const *ys, const int *rows,
-                                 const int *groups, int nSegs,
-                                 const int8_t *xq, const float *xs, int cols,
-                                 int blocksPerRow, cudaStream_t stream) {
+// `formats[i]` is TABLE_NQ4 or TABLE_TQ and `groups[i]` its scale group in
+// columns (32, 64 or 128 for nq4; 64, 128 or 256 for tq).
+int mantleCudaQuantDecodeTableDp4a(const uint8_t *const *qs,
+                                   const uint16_t *const *scales,
+                                   float *const *ys, const int *rows,
+                                   const int *formats, const int *groups,
+                                   int nSegs, const int8_t *xq,
+                                   const float *xs, int cols, int blocksPerRow,
+                                   cudaStream_t stream) {
   if (nSegs < 1 || nSegs > QD_MAX_SEGS || !qs || !scales || !ys || !rows ||
-      !groups || !xq || !xs || cols <= 0 || blocksPerRow <= 0)
+      !formats || !groups || !xq || !xs || cols <= 0 || blocksPerRow <= 0)
     return cudaErrorInvalidValue;
   if (static_cast<size_t>(blocksPerRow) * QD_BLOCK < static_cast<size_t>(cols))
     return cudaErrorInvalidValue;
-  QuantDecodeNq4SegArray sa;
+  QuantDecodeTableSegArray sa;
   for (int i = 0; i < QD_MAX_SEGS; i++)
-    sa.seg[i] = QuantDecodeNq4Seg{nullptr, nullptr, nullptr, 0, 0, 0};
+    sa.seg[i] = QuantDecodeTableSeg{nullptr, nullptr, nullptr, 0, 0, 0, 0};
   size_t total = 0;
   for (int i = 0; i < nSegs; i++) {
     const int g = groups[i];
     if (!qs[i] || !scales[i] || !ys[i] || rows[i] <= 0 ||
-        (g != 32 && g != 64 && g != 128))
+        !table_group_valid(formats[i], g))
       return cudaErrorInvalidValue;
-    sa.seg[i] = QuantDecodeNq4Seg{qs[i], scales[i], ys[i], rows[i],
-                                  (cols + g - 1) / g, __builtin_ctz(g >> 5)};
+    sa.seg[i] = QuantDecodeTableSeg{qs[i], scales[i], ys[i], rows[i],
+                                    (cols + g - 1) / g, __builtin_ctz(g >> 5),
+                                    formats[i]};
     total += static_cast<size_t>(rows[i]);
   }
   if (total > static_cast<size_t>(INT_MAX))
@@ -742,26 +779,31 @@ int mantleCudaQuantDecodeNq4Dp4a(const uint8_t *const *qs,
   const int threads = QD_ROWS_PER_BLOCK * QD_WARP;
   const unsigned grid = static_cast<unsigned>(
       (total + QD_ROWS_PER_BLOCK - 1) / QD_ROWS_PER_BLOCK);
-  quant_decode_nq4_dp4a_kernel<<<grid, threads, 0, stream>>>(sa, xq, xs, cols,
-                                                            blocksPerRow);
+  quant_decode_table_dp4a_kernel<<<grid, threads, 0, stream>>>(sa, xq, xs, cols,
+                                                              blocksPerRow);
   return (int)cudaGetLastError();
 }
 
-int mantleCudaQuantMatVecNq4F32(const uint8_t *q, const uint16_t *scales,
-                                int group, const float *x, float *y, int rows,
-                                int blocksPerRow, int cols,
-                                cudaStream_t stream) {
+int mantleCudaQuantMatVecTableF32(const uint8_t *q, const uint16_t *scales,
+                                  int format, int group, const float *x,
+                                  float *y, int rows, int blocksPerRow,
+                                  int cols, cudaStream_t stream) {
   if (!q || !scales || !x || !y || rows <= 0 || blocksPerRow <= 0 ||
-      cols <= 0 || (group != 32 && group != 64 && group != 128))
+      cols <= 0 || !table_group_valid(format, group))
     return cudaErrorInvalidValue;
   if (static_cast<size_t>(blocksPerRow) * QD_BLOCK < static_cast<size_t>(cols))
     return cudaErrorInvalidValue;
   const int threads = QD_ROWS_PER_BLOCK * QD_WARP;
   const unsigned grid = static_cast<unsigned>(
       (static_cast<size_t>(rows) + QD_ROWS_PER_BLOCK - 1) / QD_ROWS_PER_BLOCK);
-  quant_matvec_nq4_exact_kernel<<<grid, threads, 0, stream>>>(
-      q, scales, x, y, rows, blocksPerRow, cols, (cols + group - 1) / group,
-      __builtin_ctz(group >> 5));
+  const int groupsPerRow = (cols + group - 1) / group;
+  const int gshift = __builtin_ctz(group >> 5);
+  if (format == TABLE_TQ)
+    quant_matvec_table_exact_kernel<TqFormat><<<grid, threads, 0, stream>>>(
+        q, scales, x, y, rows, blocksPerRow, cols, groupsPerRow, gshift);
+  else
+    quant_matvec_table_exact_kernel<Nq4Format><<<grid, threads, 0, stream>>>(
+        q, scales, x, y, rows, blocksPerRow, cols, groupsPerRow, gshift);
   return (int)cudaGetLastError();
 }
 

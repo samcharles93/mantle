@@ -2,7 +2,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <type_traits>
-#include "nq4_lut.h"
+#include "table_format.h"
 
 // Batched quantized matvec (GEMM) kernels supporting three on-device weight
 // layouts:
@@ -15,8 +15,10 @@
 //     (16 bytes per 32-element block) + f16 block scales.
 //   - Nq4RawWeights (nq4): 16-byte blocks of 4-bit indices into the nq4 level
 //     table + one bf16 scale per group of 32, 64 or 128 columns.
+//   - TqRawWeights (tq): 52-byte super-blocks of 256 base-3 digits + one bf16
+//     scale per group of 64, 128 or 256 columns.
 //
-// All four layouts unpack into identical int8 weight tiles and f32 per-block
+// All five layouts unpack into identical int8 weight tiles and f32 per-block
 // scales in shared memory, so every kernel (f32 activations, single-term dp4a,
 // single-term sm_80+ MMA, and two-term 14-bit hi/lo sm_80+ MMA) produces
 // bit-identical results across raw K4/Q4 and cached-int8 without allocating a
@@ -63,6 +65,14 @@ struct Nq4RawWeights {
     const uint16_t* scalesBf16;
     int groupsPerRow;
     int groupShift; // log2(group / 32): blocks per scale group
+};
+
+struct TqRawWeights {
+    const uint8_t* q;
+    const uint16_t* scalesBf16;
+    int groupsPerRow;
+    int groupShift; // log2(group / 32): blocks per scale group
+    int supersPerRow;
 };
 
 __device__ __forceinline__ float qb_f16_to_f32(uint16_t raw) {
@@ -114,8 +124,9 @@ __device__ __forceinline__ void qb_unpack_nq4_pair(const uint8_t* __restrict__ s
     nq4_levels8(qv.w, hi.z, hi.w);
 }
 
-__device__ __forceinline__ float qb_nq4_scale(const Nq4RawWeights& W, size_t row, int gb) {
-    return nq4_bf16_to_f32(__ldg(W.scalesBf16 + row * W.groupsPerRow + (gb >> W.groupShift)));
+template <typename TableW>
+__device__ __forceinline__ float qb_group_scale(const TableW& W, size_t row, int gb) {
+    return table_bf16_to_f32(__ldg(W.scalesBf16 + row * W.groupsPerRow + (gb >> W.groupShift)));
 }
 
 __device__ __forceinline__ void qb_ldmatrix_x4(unsigned dst[4], const void* smemPtr) {
@@ -152,18 +163,20 @@ __device__ __forceinline__ void load_w_tile(
     }
 }
 
-// The raw 4-bit formats. `qb_fetch_block` reads block `gb` of row `row`: it
+// The raw packed formats. `qb_fetch_block` reads block `gb` of row `row`: it
 // returns false for a block that contributes nothing (zero scale), and
 // otherwise its f32 scale and its 32 int8 levels in `lo` (elements 0..15) and
-// `hi` (16..31). The tile loaders below are shared by all three.
+// `hi` (16..31). The tile loaders below are shared by all of them.
 template <typename W>
-constexpr bool kRaw4 = false;
+constexpr bool kRawPacked = false;
 template <>
-constexpr bool kRaw4<K4RawWeights> = true;
+constexpr bool kRawPacked<K4RawWeights> = true;
 template <>
-constexpr bool kRaw4<Q4RawWeights> = true;
+constexpr bool kRawPacked<Q4RawWeights> = true;
 template <>
-constexpr bool kRaw4<Nq4RawWeights> = true;
+constexpr bool kRawPacked<Nq4RawWeights> = true;
+template <>
+constexpr bool kRawPacked<TqRawWeights> = true;
 
 __device__ __forceinline__ bool qb_fetch_block(const K4RawWeights& W, int row, int gb, int blocksPerRow, float& scale, uint4& lo, uint4& hi) {
     const size_t blk = (size_t)row * blocksPerRow + gb;
@@ -185,12 +198,20 @@ __device__ __forceinline__ bool qb_fetch_block(const Q4RawWeights& W, int row, i
 }
 
 __device__ __forceinline__ bool qb_fetch_block(const Nq4RawWeights& W, int row, int gb, int blocksPerRow, float& scale, uint4& lo, uint4& hi) {
-    scale = qb_nq4_scale(W, row, gb);
+    scale = qb_group_scale(W, row, gb);
     qb_unpack_nq4_pair(W.q + ((size_t)row * blocksPerRow + gb) * 16, lo, hi);
     return true;
 }
 
-template <typename RawW, typename = std::enable_if_t<kRaw4<RawW>>>
+__device__ __forceinline__ bool qb_fetch_block(const TqRawWeights& W, int row, int gb, int, float& scale, uint4& lo, uint4& hi) {
+    scale = qb_group_scale(W, row, gb);
+    const uint8_t* super = W.q + ((size_t)row * W.supersPerRow + (gb >> 3)) * TQ_SUPER_BYTES;
+    lo = tq_weights16(super, (gb & 7) << 1);
+    hi = tq_weights16(super, ((gb & 7) << 1) | 1);
+    return true;
+}
+
+template <typename RawW, typename = std::enable_if_t<kRawPacked<RawW>>>
 __device__ __forceinline__ void load_w_tile(
     const RawW& W,
     int8_t wsh[TILE_R][CHUNK + 16],
@@ -528,7 +549,7 @@ __device__ __forceinline__ void load_mma_w_stage(
 }
 
 template <int BM, int BK, int KB, int LDS, int THREADS, bool Swiz64 = false, typename RawW,
-          typename = std::enable_if_t<kRaw4<RawW>>>
+          typename = std::enable_if_t<kRawPacked<RawW>>>
 __device__ __forceinline__ void load_mma_w_stage(
     const RawW& W,
     int8_t ws[BM][LDS],
@@ -1232,19 +1253,37 @@ __host__ int mantleCudaQuantMatVecQ4BatchMMAHilo(
     return launchBatchMMAHilo(Q4RawWeights{qData, scalesF16}, qData, x, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow, stream);
 }
 
-// --- Raw nq4 batched launchers ---
-//
-// `group` is the scale group in columns (32, 64 or 128). The block data must be
-// 16-byte aligned: the kernels load one block per uint4.
+} // extern "C"
 
-static bool nq4BatchArgsValid(const uint8_t* qData, const uint16_t* scales, int group, int rows, int n, int cols, int blocksPerRow) {
-    return qData && scales && (group == 32 || group == 64 || group == 128) && rows > 0 && n > 0 && cols > 0 &&
-           blocksPerRow > 0 && (reinterpret_cast<uintptr_t>(qData) & 15) == 0;
+// --- Raw level-table batched launchers ---
+//
+// `format` is TABLE_NQ4 or TABLE_TQ and `group` its scale group in columns.
+// nq4 block data must be 16-byte aligned (one block per uint4); tq super-blocks
+// 4-byte aligned (one word at a time).
+
+static bool tableBatchArgsValid(const uint8_t* qData, const uint16_t* scales, int format, int group, int rows, int n, int cols, int blocksPerRow) {
+    const uintptr_t align = format == TABLE_TQ ? 3 : 15;
+    return qData && scales && table_group_valid(format, group) && rows > 0 && n > 0 && cols > 0 &&
+           blocksPerRow > 0 && (reinterpret_cast<uintptr_t>(qData) & align) == 0;
 }
 
-__host__ int mantleCudaQuantMatVecNq4Batch(
+// Calls `launch` with the weight view for `format`.
+template <typename Launch>
+static int withTableWeights(const uint8_t* qData, const uint16_t* scalesBf16, int format, int group, int cols, int blocksPerRow, Launch launch) {
+    const int groupsPerRow = (cols + group - 1) / group;
+    const int groupShift = __builtin_ctz(group >> 5);
+    if (format == TABLE_TQ) {
+        return launch(TqRawWeights{qData, scalesBf16, groupsPerRow, groupShift, (blocksPerRow + 7) >> 3});
+    }
+    return launch(Nq4RawWeights{qData, scalesBf16, groupsPerRow, groupShift});
+}
+
+extern "C" {
+
+__host__ int mantleCudaQuantMatVecTableBatch(
     const uint8_t* qData,
     const uint16_t* scalesBf16,
+    int format,
     int group,
     const float* x,
     float* y,
@@ -1254,16 +1293,18 @@ __host__ int mantleCudaQuantMatVecNq4Batch(
     int blocksPerRow,
     cudaStream_t stream
 ) {
-    if (!x || !y || !nq4BatchArgsValid(qData, scalesBf16, group, rows, n, cols, blocksPerRow)) {
+    if (!x || !y || !tableBatchArgsValid(qData, scalesBf16, format, group, rows, n, cols, blocksPerRow)) {
         return cudaErrorInvalidValue;
     }
-    const Nq4RawWeights W{qData, scalesBf16, (cols + group - 1) / group, __builtin_ctz(group >> 5)};
-    return launchBatchF32(W, x, y, rows, n, cols, blocksPerRow, stream);
+    return withTableWeights(qData, scalesBf16, format, group, cols, blocksPerRow, [&](auto W) {
+        return launchBatchF32(W, x, y, rows, n, cols, blocksPerRow, stream);
+    });
 }
 
-__host__ int mantleCudaQuantMatVecNq4BatchMMAHilo(
+__host__ int mantleCudaQuantMatVecTableBatchMMAHilo(
     const uint8_t* qData,
     const uint16_t* scalesBf16,
+    int format,
     int group,
     const float* x,
     int8_t* xq,
@@ -1278,11 +1319,12 @@ __host__ int mantleCudaQuantMatVecNq4BatchMMAHilo(
     cudaStream_t stream
 ) {
     if (!x || !xq || !xsc || !xq2 || !xsc2 || !y ||
-        !nq4BatchArgsValid(qData, scalesBf16, group, rows, n, cols, blocksPerRow)) {
+        !tableBatchArgsValid(qData, scalesBf16, format, group, rows, n, cols, blocksPerRow)) {
         return cudaErrorInvalidValue;
     }
-    const Nq4RawWeights W{qData, scalesBf16, (cols + group - 1) / group, __builtin_ctz(group >> 5)};
-    return launchBatchMMAHilo(W, qData, x, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow, stream);
+    return withTableWeights(qData, scalesBf16, format, group, cols, blocksPerRow, [&](auto W) {
+        return launchBatchMMAHilo(W, qData, x, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow, stream);
+    });
 }
 
 } // extern "C"
