@@ -29,11 +29,12 @@ const HEAD_DIMS: [usize; 2] = [64, 128];
 /// the 32-vector tile, the non-divisors, and a group equal to the whole tile.
 const GROUPS: [usize; 7] = [1, 2, 3, 4, 5, 8, 32];
 const KV_HEADS: usize = 8;
-/// Query rows: not a multiple of any tile, so the last block is partial too.
-const N: usize = 37;
+/// Query rows: not a multiple of any tile, and several 64-key tiles long, so
+/// the last block is partial and the online softmax carries across tiles.
+const N: usize = 150;
 /// Positions already in the cache, so the chunk reads older keys as well.
-const START: usize = 11;
-const CACHE_LEN: usize = 128;
+const START: usize = 70;
+const CACHE_LEN: usize = 256;
 
 fn device_or_skip() -> Option<Cuda> {
     match Cuda::new() {
@@ -76,7 +77,14 @@ fn fill(len: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
-fn check(name: &str, got: &[f32], want: &[f32]) -> f32 {
+/// The tensor-core kernel rounds Q and the probabilities to f16 where the
+/// row-at-a-time reference keeps them f32, so the two agree to f16 precision
+/// (2^-11 relative per rounded operand) rather than to f32 reassociation.
+const ABS_TOL: f32 = 1e-3;
+const REL_TOL: f32 = 1e-3;
+
+/// The worst `|got - want|`; with `enforce` it also fails past the tolerance.
+fn check(name: &str, got: &[f32], want: &[f32], enforce: bool) -> f32 {
     assert_eq!(got.len(), want.len(), "{name}: length");
     let mut worst = 0.0f32;
     for (index, (got, want)) in got.iter().zip(want).enumerate() {
@@ -85,9 +93,9 @@ fn check(name: &str, got: &[f32], want: &[f32]) -> f32 {
             "{name}: [{index}] got {got:?} want {want:?}"
         );
         let diff = (got - want).abs();
-        let allowed = 1e-5 + 1e-5 * want.abs();
+        let allowed = ABS_TOL + REL_TOL * want.abs();
         assert!(
-            diff <= allowed,
+            !enforce || diff <= allowed,
             "{name}: [{index}] got {got:?} want {want:?} (|diff| = {diff:e}, allowed {allowed:e})"
         );
         worst = worst.max(diff);
@@ -97,6 +105,19 @@ fn check(name: &str, got: &[f32], want: &[f32]) -> f32 {
 
 /// Runs both paths over the same cache and returns `max |tiled - row batch|`.
 fn compare(cuda: &Cuda, head_dim: usize, group: usize, window: usize) -> f32 {
+    compare_windows(cuda, head_dim, group, window, window, true)
+}
+
+/// As [`compare`], with the reference run under its own window and the
+/// tolerance optionally not enforced, so a wrong-input residual can be read.
+fn compare_windows(
+    cuda: &Cuda,
+    head_dim: usize,
+    group: usize,
+    window: usize,
+    ref_window: usize,
+    enforce: bool,
+) -> f32 {
     let name = format!("head_dim {head_dim}, group {group}, window {window}");
     let n_head = KV_HEADS * group;
     let kv_stride = KV_HEADS * head_dim;
@@ -190,7 +211,7 @@ fn compare(cuda: &Cuda, head_dim: usize, group: usize, window: usize) -> f32 {
         CACHE_LEN,
         scale,
         softcap,
-        window,
+        ref_window,
         // The chunk fits the cache, so nothing wraps.
         false,
     )
@@ -200,6 +221,7 @@ fn compare(cuda: &Cuda, head_dim: usize, group: usize, window: usize) -> f32 {
         &name,
         &download(cuda, &tiled, N * q_dim),
         &download(cuda, &row_batch, N * q_dim),
+        enforce,
     );
     println!("{name}: max |delta| {worst:e}");
     worst
@@ -225,6 +247,22 @@ fn sliding_window_over_an_indivisible_group() {
     compare(&cuda, 64, 5, 7);
     compare(&cuda, 64, 3, 1);
     compare(&cuda, 128, 8, 45);
+}
+
+/// The bound above only means something if a wrong result clears it: a
+/// reference under a different window must miss by far more than the tolerance
+/// the matching comparison passes with.
+#[test]
+fn a_wrong_window_is_far_outside_the_tolerance() {
+    let Some(cuda) = device_or_skip() else { return };
+    let _guard = mantle_testkit::gpu_lock();
+    let right = compare_windows(&cuda, 64, 5, 7, 7, true);
+    let wrong = compare_windows(&cuda, 64, 5, 7, 0, false);
+    println!("matching window {right:e}, wrong window {wrong:e}");
+    assert!(
+        wrong > 100.0 * (ABS_TOL + REL_TOL),
+        "a window mismatch left a residual of only {wrong:e}"
+    );
 }
 
 /// A group wider than the tile stays on the per-row paths, so a layout the
