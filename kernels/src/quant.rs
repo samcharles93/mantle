@@ -444,12 +444,31 @@ impl<'a> Nq4Weights<'a> {
 /// block expands to the same int8 levels the cache would hold, so the integer
 /// dots and the fold match [`matvec_cached`] exactly while reading 16 bytes a
 /// block instead of 32.
+///
+/// On AVX-VNNI hosts the dots run as `vpdpbusd` over byte planes of the
+/// activation, which this call builds; callers that issue many matvecs against
+/// one activation build them once with [`nq4_planes`] and use
+/// [`matvec_nq4_prepared`].
 pub fn matvec_nq4(
     dst: &mut [f32],
     w: &Nq4Weights<'_>,
     blocks_per_row: usize,
     x: &QuantVec<'_>,
     cols: usize,
+) {
+    let planes = nq4_planes(x, blocks_per_row);
+    matvec_nq4_prepared(dst, w, blocks_per_row, x, cols, planes.as_ref());
+}
+
+/// [`matvec_nq4`] with the activation planes from [`nq4_planes`] for the same
+/// `x`; `None` takes the path that reads `x.q16` directly.
+pub fn matvec_nq4_prepared(
+    dst: &mut [f32],
+    w: &Nq4Weights<'_>,
+    blocks_per_row: usize,
+    x: &QuantVec<'_>,
+    cols: usize,
+    planes: Option<&Nq4Planes>,
 ) {
     let rows = dst.len();
     assert!(
@@ -464,6 +483,34 @@ pub fn matvec_nq4(
         w.scales.len() >= rows * w.groups_per_row * 2,
         "nq4 scale payload too short"
     );
+    #[cfg(target_arch = "x86_64")]
+    if let Some(planes) = planes {
+        assert!(
+            planes.0.len() >= blocks_per_row.div_ceil(2) * NQ4_PLANE_PAIR_BYTES,
+            "nq4 activation planes too short"
+        );
+        matvec_fold_rows(
+            dst,
+            blocks_per_row,
+            x,
+            cols,
+            |r, start, n, _x_chunk, out_dots| {
+                let base = r * blocks_per_row + start;
+                let data_chunk = &w.data[base * NQ4_BLOCK_BYTES..(base + n) * NQ4_BLOCK_BYTES];
+                // `start` is a multiple of MAX_BLOCKS_PER_ROW, so it is even
+                // and a chunk begins on a plane pair.
+                let pairs = &planes.0[(start / 2) * NQ4_PLANE_PAIR_BYTES..];
+                assert!(pairs.len() >= n.div_ceil(2) * NQ4_PLANE_PAIR_BYTES);
+                // SAFETY: planes exist only when avxvnni was detected (implies
+                // avx2); `data_chunk` holds `n` blocks and `pairs` holds a
+                // plane pair per two blocks.
+                unsafe { vnni::dot_nq4_planes(data_chunk, pairs, out_dots) };
+            },
+            |r, start, b| w.block_scale(r, start + b),
+        );
+        return;
+    }
+    let _ = planes;
     matvec_fold_rows(
         dst,
         blocks_per_row,
@@ -476,6 +523,56 @@ pub fn matvec_nq4(
         },
         |r, start, b| w.block_scale(r, start + b),
     );
+}
+
+/// An activation split into the byte planes the `vpdpbusd` `nq4` kernel reads.
+#[derive(Debug)]
+pub struct Nq4Planes(Vec<u8>);
+
+/// The planes for `x`, or `None` where the host has no AVX-VNNI and
+/// [`matvec_nq4_prepared`] reads `x.q16` instead.
+pub fn nq4_planes(x: &QuantVec<'_>, blocks_per_row: usize) -> Option<Nq4Planes> {
+    #[cfg(target_arch = "x86_64")]
+    if cpu::features().avxvnni {
+        return Some(Nq4Planes(nq4_activation_planes(
+            &x.q16[..blocks_per_row * BLOCK],
+        )));
+    }
+    let _ = (x, blocks_per_row);
+    None
+}
+
+/// Bytes of activation planes per pair of blocks.
+#[cfg(target_arch = "x86_64")]
+const NQ4_PLANE_PAIR_BYTES: usize = 128;
+
+const _: () = assert!(MAX_BLOCKS_PER_ROW.is_multiple_of(2));
+
+/// Splits the activation into the byte planes the `vpdpbusd` kernel reads.
+///
+/// `vpdpbusd` multiplies unsigned bytes by signed bytes, so each i16 `x` is
+/// biased to `x + 32768` and split into its low and high byte. The planes
+/// hold, per pair of blocks, four 32-byte vectors (low byte of even elements,
+/// low byte of odd, high byte of even, high byte of odd), each `[block A: 16 |
+/// block B: 16]`. Even and odd elements are separate because the weight
+/// nibbles decode to that order for free: the low nibble of a byte is the
+/// even element. An odd block count leaves the last pair's second half zero.
+#[cfg(target_arch = "x86_64")]
+fn nq4_activation_planes(x: &[i16]) -> Vec<u8> {
+    let blocks = x.len() / BLOCK;
+    let mut planes = vec![0u8; blocks.div_ceil(2) * NQ4_PLANE_PAIR_BYTES];
+    for blk in 0..blocks {
+        let base = (blk / 2) * NQ4_PLANE_PAIR_BYTES + (blk % 2) * 16;
+        let xs = &x[blk * BLOCK..(blk + 1) * BLOCK];
+        for (j, pair) in xs.as_chunks::<2>().0.iter().enumerate() {
+            for (parity, &v) in pair.iter().enumerate() {
+                let biased = (v as u16) ^ 0x8000;
+                planes[base + parity * 32 + j] = biased as u8;
+                planes[base + 64 + parity * 32 + j] = (biased >> 8) as u8;
+            }
+        }
+    }
+    planes
 }
 
 /// `out[b] = dot(levels(data[b*16..]), x[b*32..])`, the levels being
@@ -582,6 +679,27 @@ impl<'a> DecodedWeights<'a> {
             Self::K6(w) => matvec_k6(dst, w, blocks_per_row, x, cols),
             Self::Nq4(w) => matvec_nq4(dst, w, blocks_per_row, x, cols),
         }
+    }
+
+    /// [`Self::matvec`] reusing activation planes built once for `x`; only
+    /// `nq4` reads them.
+    pub fn matvec_prepared(
+        &self,
+        dst: &mut [f32],
+        blocks_per_row: usize,
+        x: &QuantVec<'_>,
+        cols: usize,
+        planes: Option<&Nq4Planes>,
+    ) {
+        match self {
+            Self::K6(w) => matvec_k6(dst, w, blocks_per_row, x, cols),
+            Self::Nq4(w) => matvec_nq4_prepared(dst, w, blocks_per_row, x, cols, planes),
+        }
+    }
+
+    /// Whether [`Self::matvec_prepared`] can use planes for this weight.
+    pub fn wants_planes(&self) -> bool {
+        matches!(self, Self::Nq4(_))
     }
 }
 
@@ -903,28 +1021,40 @@ mod vnni {
     use core::arch::asm;
     use core::arch::x86_64::*;
 
-    /// `vpdpwssd` with the VEX encoding.
+    /// Defines a wrapper around one VNNI instruction in its VEX encoding.
     ///
-    /// Rust's `_mm256_dpwssd_epi32` lowers to the EVEX form (`62 ...`), which
-    /// faults on CPUs that have AVX-VNNI but no AVX-512, such as Alder Lake.
-    /// The `{vex}` pseudo-prefix forces the 3-byte VEX encoding (`c4 ...`).
-    /// Verified with `objdump`: this compiles to `vpdpwssd %ymm, %ymm, %ymm`.
-    #[target_feature(enable = "avx2,avxvnni")]
-    unsafe fn dpwssd(acc: __m256i, a: __m256i, b: __m256i) -> __m256i {
-        let mut out = acc;
-        // SAFETY: caller has avx2 and avxvnni; the asm is pure register work
-        // with no memory access and no clobbers beyond its operands.
-        unsafe {
-            asm!(
-                "{{vex}} vpdpwssd {acc}, {a}, {b}",
-                acc = inout(ymm_reg) out,
-                a = in(ymm_reg) a,
-                b = in(ymm_reg) b,
-                options(pure, nomem, nostack),
-            );
-        }
-        out
+    /// Rust's `_mm256_dpwssd_epi32` and `_mm256_dpbusd_epi32` lower to the EVEX
+    /// form (`62 ...`), which faults on CPUs that have AVX-VNNI but no
+    /// AVX-512, such as Alder Lake. The `{vex}` pseudo-prefix forces the VEX
+    /// encoding (`c4 ...`); objdump shows it as `{vex} vpdpwssd %ymm, %ymm,
+    /// %ymm`. The prefix is spelled in this one place so no instruction can
+    /// lose it.
+    macro_rules! vex_vnni {
+        ($name:ident, $op:literal) => {
+            #[target_feature(enable = "avx2,avxvnni")]
+            unsafe fn $name(acc: __m256i, a: __m256i, b: __m256i) -> __m256i {
+                let mut out = acc;
+                // SAFETY: caller has avx2 and avxvnni; the asm is pure
+                // register work with no memory access and no clobbers beyond
+                // its operands.
+                unsafe {
+                    asm!(
+                        concat!("{{vex}} ", $op, " {acc}, {a}, {b}"),
+                        acc = inout(ymm_reg) out,
+                        a = in(ymm_reg) a,
+                        b = in(ymm_reg) b,
+                        options(pure, nomem, nostack),
+                    );
+                }
+                out
+            }
+        };
     }
+
+    // Accumulates signed 16-bit pair products.
+    vex_vnni!(dpwssd, "vpdpwssd");
+    // Accumulates unsigned-byte by signed-byte products.
+    vex_vnni!(dpbusd, "vpdpbusd");
 
     #[inline(always)]
     unsafe fn load_i8x16_as_i16(p: *const i8) -> __m256i {
@@ -1015,6 +1145,83 @@ mod vnni {
             dot_unpacked(data, super::K6_BLOCK_BYTES, x, out, |p| {
                 super::avx2::unpack_k6_i16x32_x4(p)
             })
+        }
+    }
+
+    /// The dot of two `nq4` blocks (32 data bytes) with their activation
+    /// planes, as per-lane partial sums: lane 0 holds block A's four dwords,
+    /// lane 1 block B's.
+    ///
+    /// With `x = 256 * hi + lo` and `hi' = hi + 128`, the exact dot is
+    /// `D(lo) + 256 * (D(hi') - 128 * sum(q))`, and `128 * sum(q)` comes from
+    /// a dot against a constant. No step saturates, so the result equals the
+    /// i16 `vpmaddwd` path bit for bit.
+    #[inline]
+    #[target_feature(enable = "avx2,avxvnni")]
+    unsafe fn nq4_pair_partials(v: __m256i, planes: *const u8) -> __m256i {
+        // SAFETY: the caller guarantees 128 readable bytes at `planes`; the
+        // level table is exactly 16 bytes.
+        unsafe {
+            let mask = _mm256_set1_epi8(0x0F);
+            let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                mcf::NQ4_LEVELS.as_ptr() as *const __m128i
+            ));
+            let even = _mm256_shuffle_epi8(table, _mm256_and_si256(v, mask));
+            let odd = _mm256_shuffle_epi8(table, _mm256_and_si256(_mm256_srli_epi16(v, 4), mask));
+            let load = |i: usize| _mm256_loadu_si256(planes.add(i * 32) as *const __m256i);
+            let zero = _mm256_setzero_si256();
+            let lo = dpbusd(dpbusd(zero, load(0), even), load(1), odd);
+            let hi = dpbusd(dpbusd(zero, load(2), even), load(3), odd);
+            let bias = _mm256_set1_epi8(-128);
+            let sum_q = dpbusd(dpbusd(zero, bias, even), bias, odd);
+            _mm256_add_epi32(lo, _mm256_slli_epi32(_mm256_sub_epi32(hi, sum_q), 8))
+        }
+    }
+
+    /// `out[b] = dot(levels(data[b*16..]), x_b)` from the planes of
+    /// `super::nq4_activation_planes`, which start at the pair holding block 0
+    /// of `data`. Eight blocks at a time share one horizontal-add tree.
+    #[target_feature(enable = "avx2,avxvnni")]
+    pub unsafe fn dot_nq4_planes(data: &[u8], planes: &[u8], out: &mut [i32]) {
+        const PAIR: usize = super::NQ4_PLANE_PAIR_BYTES;
+        let n = out.len();
+        // SAFETY: the caller checked `data` holds `n * 16` bytes and `planes`
+        // holds `n.div_ceil(2)` pairs; every read below stays inside them.
+        unsafe {
+            let dp = data.as_ptr();
+            let pp = planes.as_ptr();
+            let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+            let mut b = 0;
+            while b + 8 <= n {
+                let t = |i: usize| {
+                    nq4_pair_partials(
+                        _mm256_loadu_si256(dp.add((b + 2 * i) * 16) as *const __m256i),
+                        pp.add((b / 2 + i) * PAIR),
+                    )
+                };
+                let h1 = _mm256_hadd_epi32(t(0), t(1));
+                let h2 = _mm256_hadd_epi32(t(2), t(3));
+                // Lane 0 now holds blocks 0, 2, 4, 6 and lane 1 blocks 1, 3, 5, 7.
+                let r = _mm256_permutevar8x32_epi32(_mm256_hadd_epi32(h1, h2), order);
+                _mm256_storeu_si256(out.as_mut_ptr().add(b) as *mut __m256i, r);
+                b += 8;
+            }
+            while b < n {
+                let v = if b + 2 <= n {
+                    _mm256_loadu_si256(dp.add(b * 16) as *const __m256i)
+                } else {
+                    let mut tail = [0u8; 32];
+                    core::ptr::copy_nonoverlapping(dp.add(b * 16), tail.as_mut_ptr(), 16);
+                    _mm256_loadu_si256(tail.as_ptr() as *const __m256i)
+                };
+                let t = nq4_pair_partials(v, pp.add((b / 2) * PAIR));
+                let r = _mm256_hadd_epi32(_mm256_hadd_epi32(t, t), t);
+                out[b] = _mm256_extract_epi32::<0>(r);
+                if b + 1 < n {
+                    out[b + 1] = _mm256_extract_epi32::<4>(r);
+                }
+                b += 2;
+            }
         }
     }
 
@@ -1280,6 +1487,71 @@ mod tests {
         matvec_k6(&mut raw, &w, bpr, &x, cols);
         for r in 0..rows {
             assert_eq!(raw[r].to_bits(), cached[r].to_bits(), "row {r}");
+        }
+    }
+
+    /// Block counts that leave a lone block, a lone pair, a full eight-block
+    /// group or a second `MAX_BLOCKS_PER_ROW` chunk, with activations at the
+    /// i16 extremes where a bias or split error would show.
+    #[test]
+    fn matvec_nq4_matches_the_cache_for_ragged_block_counts() {
+        use crate::gemm::layout::quant_layout;
+        use crate::gemm::quant::{QuantMat, build_quant_cache};
+        let rows = 5usize;
+        for bpr in [1usize, 2, 3, 7, 8, 9, 13, 17, MAX_BLOCKS_PER_ROW + 3] {
+            let cols = bpr * BLOCK;
+            let src: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as f32 / 8e6 - 1.0)
+                .collect();
+            let (dtype, raw) = mcf::encode_nq_tensor(&src, rows, cols, 32).expect("encode nq4");
+            let layout = quant_layout(rows, cols, dtype, raw.len()).expect("layout");
+            let w = Nq4Weights {
+                data: &raw[layout.data_off..layout.data_off + rows * bpr * NQ4_BLOCK_BYTES],
+                scales: &raw[layout.scale_off..layout.scale_off + rows * layout.groups_per_row * 2],
+                groups_per_row: layout.groups_per_row,
+                blocks_per_group: layout.group / BLOCK,
+            };
+            let built = build_quant_cache(&QuantMat {
+                rows,
+                cols,
+                dtype,
+                raw: &raw,
+                cache: None,
+                packed4x8: None,
+            })
+            .expect("build cache");
+            let x_scales: Vec<f32> = (0..bpr).map(|i| 0.001 + i as f32 * 1e-5).collect();
+            for extreme in [false, true] {
+                let x_q16: Vec<i16> = if extreme {
+                    (0..cols)
+                        .map(|i| if i % 3 == 0 { i16::MIN } else { i16::MAX })
+                        .collect()
+                } else {
+                    pattern_x(cols)
+                };
+                let x = QuantVec {
+                    q16: &x_q16,
+                    scales: &x_scales,
+                };
+                let mut cached = vec![0.0f32; rows];
+                let mut got = vec![0.0f32; rows];
+                matvec_cached(
+                    &mut cached,
+                    &built.q,
+                    WScales::F32(&built.scales),
+                    bpr,
+                    &x,
+                    cols,
+                );
+                matvec_nq4(&mut got, &w, bpr, &x, cols);
+                for r in 0..rows {
+                    assert_eq!(
+                        got[r].to_bits(),
+                        cached[r].to_bits(),
+                        "bpr {bpr} extreme {extreme} row {r}"
+                    );
+                }
+            }
         }
     }
 
