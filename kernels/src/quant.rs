@@ -405,6 +405,186 @@ pub fn dot_k6_blocks(data: &[u8], x: &[i16], out: &mut [i32]) {
         *o = sum;
     }
 }
+/// Packed bytes per 32-element `nq4` block: two 4-bit level indices a byte.
+pub const NQ4_BLOCK_BYTES: usize = 16;
+
+/// On-disk `nq4-*` weight view: `rows * blocks_per_row * 16` index bytes
+/// (the even element in the low nibble) and one bf16 scale per group of
+/// `blocks_per_group` blocks, `groups_per_row` to a row, as little-endian
+/// bytes so the view needs no alignment.
+#[derive(Clone, Copy, Debug)]
+pub struct Nq4Weights<'a> {
+    pub data: &'a [u8],
+    pub scales: &'a [u8],
+    pub groups_per_row: usize,
+    pub blocks_per_group: usize,
+}
+
+impl<'a> Nq4Weights<'a> {
+    /// The rows from `row0` on.
+    #[inline]
+    pub fn slice_rows(&self, row0: usize, bpr: usize) -> Self {
+        Self {
+            data: &self.data[row0 * bpr * NQ4_BLOCK_BYTES..],
+            scales: &self.scales[row0 * self.groups_per_row * 2..],
+            ..*self
+        }
+    }
+
+    /// Row `r`'s scale for block `b`: its group's bf16 scale widened, which
+    /// is exact and the value the int8 cache stores.
+    #[inline]
+    fn block_scale(&self, r: usize, b: usize) -> f32 {
+        let at = (r * self.groups_per_row + b / self.blocks_per_group) * 2;
+        mcf::bf16_to_f32(u16::from_le_bytes([self.scales[at], self.scales[at + 1]]))
+    }
+}
+
+/// Matrix-vector product reading `nq4` from its packed on-disk bytes. Each
+/// block expands to the same int8 levels the cache would hold, so the integer
+/// dots and the fold match [`matvec_cached`] exactly while reading 16 bytes a
+/// block instead of 32.
+pub fn matvec_nq4(
+    dst: &mut [f32],
+    w: &Nq4Weights<'_>,
+    blocks_per_row: usize,
+    x: &QuantVec<'_>,
+    cols: usize,
+) {
+    let rows = dst.len();
+    assert!(
+        w.blocks_per_group > 0 && w.groups_per_row * w.blocks_per_group >= blocks_per_row,
+        "nq4 groups do not cover the row"
+    );
+    assert!(
+        w.data.len() >= rows * blocks_per_row * NQ4_BLOCK_BYTES,
+        "nq4 data payload too short"
+    );
+    assert!(
+        w.scales.len() >= rows * w.groups_per_row * 2,
+        "nq4 scale payload too short"
+    );
+    matvec_fold_rows(
+        dst,
+        blocks_per_row,
+        x,
+        cols,
+        |r, start, n, x_chunk, out_dots| {
+            let base = r * blocks_per_row + start;
+            let data_chunk = &w.data[base * NQ4_BLOCK_BYTES..(base + n) * NQ4_BLOCK_BYTES];
+            dot_nq4_blocks(data_chunk, x_chunk, out_dots);
+        },
+        |r, start, b| w.block_scale(r, start + b),
+    );
+}
+
+/// `out[b] = dot(levels(data[b*16..]), x[b*32..])`, the levels being
+/// [`mcf::NQ4_LEVELS`] indexed by each nibble.
+pub fn dot_nq4_blocks(data: &[u8], x: &[i16], out: &mut [i32]) {
+    let blocks = out.len();
+    if blocks == 0 {
+        return;
+    }
+    assert!(
+        data.len() >= blocks * NQ4_BLOCK_BYTES,
+        "nq4 data too short for {blocks} blocks"
+    );
+    assert!(x.len() >= blocks * BLOCK, "x too short for {blocks} blocks");
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f = cpu::features();
+        if f.avxvnni {
+            // SAFETY: avxvnni implies avx2; lengths checked above.
+            unsafe { vnni::dot_nq4_blocks(data, x, out) };
+            return;
+        }
+        if f.avx2 {
+            // SAFETY: avx2 detected; lengths checked above.
+            unsafe { avx2::dot_nq4_blocks(data, x, out) };
+            return;
+        }
+    }
+    for (b, o) in out.iter_mut().enumerate() {
+        let src = &data[b * NQ4_BLOCK_BYTES..(b + 1) * NQ4_BLOCK_BYTES];
+        let xs = &x[b * BLOCK..(b + 1) * BLOCK];
+        let mut sum = 0i32;
+        for (pair, &byte) in xs.as_chunks::<2>().0.iter().zip(src) {
+            sum += i32::from(mcf::NQ4_LEVELS[usize::from(byte & 0x0F)]) * i32::from(pair[0]);
+            sum += i32::from(mcf::NQ4_LEVELS[usize::from(byte >> 4)]) * i32::from(pair[1]);
+        }
+        *o = sum;
+    }
+}
+
+/// Expands whole `nq4` blocks (`data.len() / 16` of them) into their int8
+/// levels in element order.
+pub fn decode_nq4_codes(dst: &mut [i8], data: &[u8]) {
+    let blocks = data.len() / NQ4_BLOCK_BYTES;
+    assert!(dst.len() >= blocks * BLOCK, "nq4 code buffer too short");
+    #[cfg(target_arch = "x86_64")]
+    if cpu::features().avx2 {
+        // SAFETY: avx2 detected; `data` holds `blocks * 16` bytes and `dst`
+        // `blocks * 32`.
+        unsafe { avx2::decode_nq4_codes(dst, data, blocks) };
+        return;
+    }
+    for (out, src) in dst
+        .as_chunks_mut::<BLOCK>()
+        .0
+        .iter_mut()
+        .zip(data.as_chunks::<NQ4_BLOCK_BYTES>().0)
+    {
+        for (pair, &byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+            pair[0] = mcf::NQ4_LEVELS[usize::from(byte & 0x0F)];
+            pair[1] = mcf::NQ4_LEVELS[usize::from(byte >> 4)];
+        }
+    }
+}
+
+/// Decodes one row into element-order int8 levels (`bpr * 32`) and per-block
+/// f32 scales (`bpr`), the values `build_quant_cache` stores.
+pub fn decode_nq4_row(
+    dst_q: &mut [i8],
+    dst_s: &mut [f32],
+    w: &Nq4Weights<'_>,
+    row: usize,
+    bpr: usize,
+) {
+    assert!(dst_q.len() >= bpr * BLOCK && dst_s.len() >= bpr);
+    for (b, slot) in dst_s[..bpr].iter_mut().enumerate() {
+        *slot = w.block_scale(row, b);
+    }
+    let start = row * bpr * NQ4_BLOCK_BYTES;
+    decode_nq4_codes(dst_q, &w.data[start..start + bpr * NQ4_BLOCK_BYTES]);
+}
+
+/// A weight decoded from its packed on-disk form inside the matvec, with no
+/// resident int8 copy.
+#[derive(Clone, Copy, Debug)]
+pub enum DecodedWeights<'a> {
+    K6(K6Weights<'a>),
+    Nq4(Nq4Weights<'a>),
+}
+
+impl<'a> DecodedWeights<'a> {
+    /// The rows from `row0` on.
+    #[inline]
+    pub fn slice_rows(&self, row0: usize, bpr: usize) -> Self {
+        match self {
+            Self::K6(w) => Self::K6(w.slice_rows(row0, bpr)),
+            Self::Nq4(w) => Self::Nq4(w.slice_rows(row0, bpr)),
+        }
+    }
+
+    /// `dst = W x` over `dst.len()` rows.
+    pub fn matvec(&self, dst: &mut [f32], blocks_per_row: usize, x: &QuantVec<'_>, cols: usize) {
+        match self {
+            Self::K6(w) => matvec_k6(dst, w, blocks_per_row, x, cols),
+            Self::Nq4(w) => matvec_nq4(dst, w, blocks_per_row, x, cols),
+        }
+    }
+}
+
 /// `out[b] = dot(q[b*32..], x[b*32..])`, one tight pass over every block.
 pub fn dot_blocks(q: &[i8], x: &[i16], out: &mut [i32]) {
     let blocks = out.len();
@@ -588,12 +768,18 @@ mod avx2 {
         }
     }
 
+    /// `out[b] = dot(unpack(data + b * bytes), x[b*32..])` for a block
+    /// unpacker yielding 32 sign-extended weights in element order.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn dot_k6_blocks_x4(data: &[u8], x: &[i16], out: &mut [i32]) {
-        // SAFETY: caller checked `data` holds `out.len() * 24` bytes and `x` holds `out.len() * 32`.
+    unsafe fn dot_unpacked<F>(data: &[u8], bytes: usize, x: &[i16], out: &mut [i32], unpack: F)
+    where
+        F: Fn(*const u8) -> (__m256i, __m256i),
+    {
+        // SAFETY: the caller checked `data` holds `out.len() * bytes` bytes,
+        // all `unpack` reads, and `x` holds `out.len() * 32` values.
         unsafe {
             for (b, o) in out.iter_mut().enumerate() {
-                let (q0, q1) = unpack_k6_i16x32_x4(data.as_ptr().add(b * super::K6_BLOCK_BYTES));
+                let (q0, q1) = unpack(data.as_ptr().add(b * bytes));
                 let base = b * super::BLOCK;
                 let x0 = load_i16x16(x.as_ptr().add(base));
                 let x1 = load_i16x16(x.as_ptr().add(base + 16));
@@ -601,6 +787,73 @@ mod avx2 {
                 let pair1 = _mm256_madd_epi16(q1, x1);
                 *o = super::reduce_i32x8(_mm256_add_epi32(pair0, pair1));
             }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn dot_k6_blocks_x4(data: &[u8], x: &[i16], out: &mut [i32]) {
+        // SAFETY: caller checked `data` holds `out.len() * 24` bytes and `x` holds `out.len() * 32`.
+        unsafe {
+            dot_unpacked(data, super::K6_BLOCK_BYTES, x, out, |p| {
+                unpack_k6_i16x32_x4(p)
+            })
+        }
+    }
+
+    /// Unpacks one 16-byte `nq4` block into its 32 levels as signed 16-bit
+    /// values in element order: split the nibbles, interleave low and high so
+    /// element `2i` precedes `2i+1`, and look each index up in the level
+    /// table with one byte shuffle.
+    #[inline(always)]
+    pub(super) unsafe fn unpack_nq4_i16x32(src: *const u8) -> (__m256i, __m256i) {
+        // SAFETY: the caller guarantees 16 readable bytes at `src`.
+        unsafe {
+            let (first, second) = nq4_levels_i8x32(src);
+            (_mm256_cvtepi8_epi16(first), _mm256_cvtepi8_epi16(second))
+        }
+    }
+
+    /// One 16-byte `nq4` block as its 32 int8 levels, elements 0..16 then
+    /// 16..32.
+    #[inline(always)]
+    unsafe fn nq4_levels_i8x32(src: *const u8) -> (__m128i, __m128i) {
+        // SAFETY: the caller guarantees 16 readable bytes at `src`; the table
+        // is exactly 16 bytes.
+        unsafe {
+            let v = _mm_loadu_si128(src as *const __m128i);
+            let mask = _mm_set1_epi8(0x0F);
+            let lo = _mm_and_si128(v, mask);
+            let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask);
+            let table = _mm_loadu_si128(mcf::NQ4_LEVELS.as_ptr() as *const __m128i);
+            (
+                _mm_shuffle_epi8(table, _mm_unpacklo_epi8(lo, hi)),
+                _mm_shuffle_epi8(table, _mm_unpackhi_epi8(lo, hi)),
+            )
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn decode_nq4_codes(dst: &mut [i8], data: &[u8], blocks: usize) {
+        // SAFETY: the caller checked `data` holds `blocks * 16` bytes and
+        // `dst` `blocks * 32`.
+        unsafe {
+            for b in 0..blocks {
+                let (first, second) =
+                    nq4_levels_i8x32(data.as_ptr().add(b * super::NQ4_BLOCK_BYTES));
+                let out = dst.as_mut_ptr().add(b * super::BLOCK) as *mut __m128i;
+                _mm_storeu_si128(out, first);
+                _mm_storeu_si128(out.add(1), second);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn dot_nq4_blocks(data: &[u8], x: &[i16], out: &mut [i32]) {
+        // SAFETY: caller checked `data` holds `out.len() * 16` bytes and `x` holds `out.len() * 32`.
+        unsafe {
+            dot_unpacked(data, super::NQ4_BLOCK_BYTES, x, out, |p| {
+                unpack_nq4_i16x32(p)
+            })
         }
     }
 }
@@ -735,19 +988,43 @@ mod vnni {
         }
     }
 
+    /// `out[b] = dot(unpack(data + b * bytes), x[b*32..])` with `vpdpwssd`.
     #[target_feature(enable = "avx2,avxvnni")]
-    pub unsafe fn dot_k6_blocks_x4(data: &[u8], x: &[i16], out: &mut [i32]) {
-        // SAFETY: caller checked `data` holds `out.len() * 24` bytes and `x` holds `out.len() * 32`.
+    unsafe fn dot_unpacked<F>(data: &[u8], bytes: usize, x: &[i16], out: &mut [i32], unpack: F)
+    where
+        F: Fn(*const u8) -> (__m256i, __m256i),
+    {
+        // SAFETY: the caller checked `data` holds `out.len() * bytes` bytes,
+        // all `unpack` reads, and `x` holds `out.len() * 32` values.
         unsafe {
             for (b, o) in out.iter_mut().enumerate() {
-                let (q0, q1) =
-                    super::avx2::unpack_k6_i16x32_x4(data.as_ptr().add(b * super::K6_BLOCK_BYTES));
+                let (q0, q1) = unpack(data.as_ptr().add(b * bytes));
                 let base = b * super::BLOCK;
                 let mut acc = _mm256_setzero_si256();
                 acc = dpwssd(acc, q0, load_i16x16(x.as_ptr().add(base)));
                 acc = dpwssd(acc, q1, load_i16x16(x.as_ptr().add(base + 16)));
                 *o = super::reduce_i32x8(acc);
             }
+        }
+    }
+
+    #[target_feature(enable = "avx2,avxvnni")]
+    pub unsafe fn dot_k6_blocks_x4(data: &[u8], x: &[i16], out: &mut [i32]) {
+        // SAFETY: caller checked `data` holds `out.len() * 24` bytes and `x` holds `out.len() * 32`.
+        unsafe {
+            dot_unpacked(data, super::K6_BLOCK_BYTES, x, out, |p| {
+                super::avx2::unpack_k6_i16x32_x4(p)
+            })
+        }
+    }
+
+    #[target_feature(enable = "avx2,avxvnni")]
+    pub unsafe fn dot_nq4_blocks(data: &[u8], x: &[i16], out: &mut [i32]) {
+        // SAFETY: caller checked `data` holds `out.len() * 16` bytes and `x` holds `out.len() * 32`.
+        unsafe {
+            dot_unpacked(data, super::NQ4_BLOCK_BYTES, x, out, |p| {
+                super::avx2::unpack_nq4_i16x32(p)
+            })
         }
     }
 }
@@ -1003,6 +1280,89 @@ mod tests {
         matvec_k6(&mut raw, &w, bpr, &x, cols);
         for r in 0..rows {
             assert_eq!(raw[r].to_bits(), cached[r].to_bits(), "row {r}");
+        }
+    }
+
+    /// `nq4` read from its packed bytes must reproduce the int8 cache it
+    /// replaces: every level and scale against an independent reading of the
+    /// payload (the cache shares [`decode_nq4_codes`], so comparing the two
+    /// alone would miss a decoder bug), then the matvec bit for bit. Groups of
+    /// 64 and 128 make one scale span several blocks.
+    #[test]
+    fn matvec_nq4_matches_the_cache_it_replaces() {
+        use crate::gemm::layout::quant_layout;
+        use crate::gemm::quant::{QuantMat, build_quant_cache};
+        let (rows, cols) = (37usize, 512usize);
+        let bpr = cols / BLOCK;
+        for group in [32u32, 64, 128] {
+            let src: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as f32 / 8e6 - 1.0)
+                .collect();
+            let (dtype, raw) = mcf::encode_nq_tensor(&src, rows, cols, group).expect("encode nq4");
+            let layout = quant_layout(rows, cols, dtype, raw.len()).expect("layout");
+            let w = Nq4Weights {
+                data: &raw[layout.data_off..layout.data_off + rows * bpr * NQ4_BLOCK_BYTES],
+                scales: &raw[layout.scale_off..layout.scale_off + rows * layout.groups_per_row * 2],
+                groups_per_row: layout.groups_per_row,
+                blocks_per_group: layout.group / BLOCK,
+            };
+            let built = build_quant_cache(&QuantMat {
+                rows,
+                cols,
+                dtype,
+                raw: &raw,
+                cache: None,
+                packed4x8: None,
+            })
+            .expect("build cache");
+
+            let mut q = vec![0i8; cols];
+            let mut s = vec![0.0f32; bpr];
+            for r in 0..rows {
+                decode_nq4_row(&mut q, &mut s, &w, r, bpr);
+                for c in 0..cols {
+                    let byte = w.data[(r * cols + c) / 2];
+                    let index = if c % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                    assert_eq!(
+                        q[c],
+                        mcf::NQ4_LEVELS[usize::from(index)],
+                        "level r={r} c={c}"
+                    );
+                }
+                for (b, &got) in s.iter().enumerate() {
+                    let at = (r * layout.groups_per_row + b * BLOCK / layout.group) * 2;
+                    let want =
+                        mcf::bf16_to_f32(u16::from_le_bytes([w.scales[at], w.scales[at + 1]]));
+                    assert_eq!(got.to_bits(), want.to_bits(), "scale r={r} b={b}");
+                }
+                assert_eq!(q, &built.q[r * cols..(r + 1) * cols], "cache q row {r}");
+                assert_eq!(s, &built.scales[r * bpr..(r + 1) * bpr], "cache s row {r}");
+            }
+
+            let x_q16 = pattern_x(cols);
+            let x_scales: Vec<f32> = (0..bpr).map(|i| 0.001 + i as f32 * 1e-5).collect();
+            let x = QuantVec {
+                q16: &x_q16,
+                scales: &x_scales,
+            };
+            let mut cached = vec![0.0f32; rows];
+            let mut got = vec![0.0f32; rows];
+            matvec_cached(
+                &mut cached,
+                &built.q,
+                WScales::F32(&built.scales),
+                bpr,
+                &x,
+                cols,
+            );
+            matvec_nq4(&mut got, &w, bpr, &x, cols);
+            for r in 0..rows {
+                assert_eq!(
+                    got[r].to_bits(),
+                    cached[r].to_bits(),
+                    "group {group} row {r}"
+                );
+            }
         }
     }
 }

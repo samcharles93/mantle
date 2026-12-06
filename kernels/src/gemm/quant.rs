@@ -23,7 +23,9 @@ use crate::gemm::layout::{
     packed4_row_scales, quant_layout,
 };
 use crate::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
-use crate::quant::{K6_BLOCK_BYTES, K6Weights, decode_k6_row};
+use crate::quant::{
+    K6_BLOCK_BYTES, K6Weights, NQ4_BLOCK_BYTES, Nq4Weights, decode_k6_row, decode_nq4_row,
+};
 use crate::{cpu, parallel};
 use mcf::{DType, bf16_to_f32, fp16_to_f32};
 use rayon::prelude::*;
@@ -163,11 +165,12 @@ fn raw_q8<'a>(w: &QuantMat<'a>) -> Option<Int8Weights<'a>> {
 }
 
 /// Signed weight source for the cached-style micro-kernels: resident int8
-/// cache, raw `q8` in place, or raw `k6` decoded on the fly per row.
+/// cache, raw `q8` in place, or raw `k6` or `nq4` decoded on the fly per row.
 #[derive(Clone, Copy, Debug)]
 enum SignedWeights<'a> {
     Int8(Int8Weights<'a>),
     K6(K6Weights<'a>),
+    Nq4(Nq4Weights<'a>),
 }
 
 impl<'a> SignedWeights<'a> {
@@ -184,10 +187,20 @@ impl<'a> SignedWeights<'a> {
                 &w.q[i * row_len..(i + 1) * row_len],
                 w.scale_row(i, blocks, sbuf),
             ),
-            SignedWeights::K6(w) => {
-                decode_k6_row(&mut qbuf[..row_len], &mut sbuf[..blocks], w, i, blocks);
+            decoded => {
+                decoded.decode_row(i, blocks, &mut qbuf[..row_len], &mut sbuf[..blocks]);
                 (&qbuf[..row_len], &sbuf[..blocks])
             }
+        }
+    }
+
+    /// Decodes row `i` of a packed source into `q` and `s`. The int8 sources
+    /// are read in place and never come here.
+    fn decode_row(&self, i: usize, blocks: usize, q: &mut [i8], s: &mut [f32]) {
+        match self {
+            SignedWeights::Int8(_) => unreachable!("int8 weights are read in place"),
+            SignedWeights::K6(w) => decode_k6_row(q, s, w, i, blocks),
+            SignedWeights::Nq4(w) => decode_nq4_row(q, s, w, i, blocks),
         }
     }
 }
@@ -239,6 +252,40 @@ fn signed_weights<'a>(w: &QuantMat<'a>) -> Option<SignedWeights<'a>> {
     int8_weights(w)
         .map(SignedWeights::Int8)
         .or_else(|| raw_k6(w).map(SignedWeights::K6))
+        .or_else(|| raw_nq4(w).map(SignedWeights::Nq4))
+}
+
+/// Raw `nq4-*` payload viewed in place: the gq4 layout, bf16 group scales
+/// then 16 index bytes per block. `None` unless the layout validates and the
+/// regions cover every row.
+fn raw_nq4<'a>(w: &QuantMat<'a>) -> Option<Nq4Weights<'a>> {
+    if !w.dtype.is_nq() || !w.cols.is_multiple_of(32) {
+        return None;
+    }
+    let layout = quant_layout(w.rows, w.cols, w.dtype, w.raw.len()).ok()?;
+    let bpr = layout.blocks_per_row;
+    let blocks_per_group = layout.group / BLOCK;
+    if layout.family != Family::N
+        || bpr * BLOCK != w.cols
+        || blocks_per_group == 0
+        || layout.groups_per_row * blocks_per_group < bpr
+    {
+        return None;
+    }
+    let data_len = w.rows.checked_mul(bpr)?.checked_mul(NQ4_BLOCK_BYTES)?;
+    let scale_len = w.rows.checked_mul(layout.groups_per_row)?.checked_mul(2)?;
+    let data = w
+        .raw
+        .get(layout.data_off..layout.data_off.checked_add(data_len)?)?;
+    let scales = w
+        .raw
+        .get(layout.scale_off..layout.scale_off.checked_add(scale_len)?)?;
+    Some(Nq4Weights {
+        data,
+        scales,
+        groups_per_row: layout.groups_per_row,
+        blocks_per_group,
+    })
 }
 
 /// The element-order int8 source of `w`: the resident cache when it is
@@ -1273,12 +1320,12 @@ fn cached_range(
     i1: usize,
 ) {
     let row_len = blocks * BLOCK;
-    // Scratch for widened f16 scales or decoded k6 rows; unused for cached int8.
+    // Scratch for widened f16 scales or decoded rows; unused for cached int8.
     let mut sbuf0 = vec![0.0f32; blocks];
     let mut sbuf1 = vec![0.0f32; blocks];
-    let (mut k6_qbuf, mut k6_sbuf) = match weights {
+    let (mut dec_qbuf, mut dec_sbuf) = match weights {
         SignedWeights::Int8(_) => (Vec::new(), Vec::new()),
-        SignedWeights::K6(_) => {
+        SignedWeights::K6(_) | SignedWeights::Nq4(_) => {
             let max_rows = if !n.is_multiple_of(4) && cpu::features().avx2 {
                 8
             } else {
@@ -1312,19 +1359,18 @@ fn cached_range(
                         &mut sums,
                     );
                 }
-                SignedWeights::K6(w) => {
-                    decode_k6_row(&mut k6_qbuf[..row_len], &mut sbuf0, &w, i, blocks);
-                    decode_k6_row(
-                        &mut k6_qbuf[row_len..2 * row_len],
-                        &mut sbuf1,
-                        &w,
+                decoded => {
+                    decoded.decode_row(i, blocks, &mut dec_qbuf[..row_len], &mut sbuf0);
+                    decoded.decode_row(
                         i + 1,
                         blocks,
+                        &mut dec_qbuf[row_len..2 * row_len],
+                        &mut sbuf1,
                     );
                     pair_accumulate(
-                        &k6_qbuf[..row_len],
+                        &dec_qbuf[..row_len],
                         &sbuf0,
-                        &k6_qbuf[row_len..2 * row_len],
+                        &dec_qbuf[row_len..2 * row_len],
                         &sbuf1,
                         &rows.q8,
                         &rows.scales,
@@ -1341,7 +1387,7 @@ fn cached_range(
             i += 2;
         }
         if i < i1 {
-            let (wi, si) = weights.row_slices(i, blocks, &mut k6_qbuf, &mut sbuf0);
+            let (wi, si) = weights.row_slices(i, blocks, &mut dec_qbuf, &mut sbuf0);
             single_row_fold(dst, ld, rows, wi, si, 0..grouped, blocks, i - i0);
         }
     }
@@ -1366,19 +1412,19 @@ fn cached_range(
                             }
                             std::array::from_fn(|j| &w.q[(i + j) * row_len..(i + j + 1) * row_len])
                         }
-                        SignedWeights::K6(w) => {
+                        decoded => {
                             for j in 0..8 {
                                 let (qs, ss) = (
-                                    &mut k6_qbuf[j * row_len..(j + 1) * row_len],
-                                    &mut k6_sbuf[j * blocks..(j + 1) * blocks],
+                                    &mut dec_qbuf[j * row_len..(j + 1) * row_len],
+                                    &mut dec_sbuf[j * blocks..(j + 1) * blocks],
                                 );
-                                decode_k6_row(qs, ss, &w, i + j, blocks);
+                                decoded.decode_row(i + j, blocks, qs, ss);
                                 for (b, &v) in ss.iter().enumerate() {
                                     ws8[b * 8 + j] = v;
                                 }
                             }
-                            let ptr = k6_qbuf.as_ptr();
-                            // SAFETY: `k6_qbuf` has `8 * row_len` immutable elements for this call.
+                            let ptr = dec_qbuf.as_ptr();
+                            // SAFETY: `dec_qbuf` has `8 * row_len` immutable elements for this call.
                             unsafe {
                                 std::array::from_fn(|j| {
                                     std::slice::from_raw_parts(ptr.add(j * row_len), row_len)
@@ -1425,7 +1471,7 @@ fn cached_range(
             }
         }
         while i < i1 {
-            let (wi, si) = weights.row_slices(i, blocks, &mut k6_qbuf, &mut sbuf0);
+            let (wi, si) = weights.row_slices(i, blocks, &mut dec_qbuf, &mut sbuf0);
             single_row_fold(dst, ld, rows, wi, si, grouped..n, blocks, i - i0);
             i += 1;
         }
@@ -2900,6 +2946,23 @@ mod tests {
                 .collect();
             let raw = mcf::encode_k_tensor(&src, rows, cols, 6).expect("encode k6");
             assert_raw_matches_cached(DType::K6, &raw, rows, cols);
+        }
+    }
+
+    #[test]
+    fn raw_nq4_matches_cached_nq4() {
+        let cols = 512usize;
+        for group in [32u32, 64, 128] {
+            for rows in [37usize, 300] {
+                let src: Vec<f32> = (0..rows * cols)
+                    .map(|i| {
+                        ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as f32 / 8e6 - 1.0
+                    })
+                    .collect();
+                let (dtype, raw) =
+                    mcf::encode_nq_tensor(&src, rows, cols, group).expect("encode nq4");
+                assert_raw_matches_cached(dtype, &raw, rows, cols);
+            }
         }
     }
 

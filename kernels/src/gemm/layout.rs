@@ -5,7 +5,7 @@
 //! them.
 
 use mcf::{
-    DType, NQ4_LEVELS, TQ_SUPER_BYTES, TQ_SUPER_SIZE, bf16_to_f32, decode_tq_super, fp16_to_f32,
+    DType, TQ_SUPER_BYTES, TQ_SUPER_SIZE, bf16_to_f32, decode_tq_super, fp16_to_f32,
     gq_payload_layout_for, nq_payload_layout_for, quant_payload_size, tq_payload_layout_for,
 };
 
@@ -39,7 +39,7 @@ pub enum Family {
     K,
     /// Per-group bf16 scale (`gq*`).
     G,
-    /// Per-group bf16 scale and 4-bit indices into [`NQ4_LEVELS`] (`nq4-*`).
+    /// Per-group bf16 scale and 4-bit indices into [`mcf::NQ4_LEVELS`] (`nq4-*`).
     N,
     /// Per-group bf16 scale and ternary codes in 52-byte super-blocks of 256
     /// (`tq-*`). Blocks are not byte-aligned, so `block_data_bytes` is 0 and
@@ -295,17 +295,7 @@ pub fn decode_row_codes(
             let data = raw
                 .get(start..start + layout.blocks_per_row * 16)
                 .ok_or_else(|| "nq4 data out of range".to_string())?;
-            for (dst, src) in out
-                .as_chunks_mut::<32>()
-                .0
-                .iter_mut()
-                .zip(data.as_chunks::<16>().0)
-            {
-                for (pair, &byte) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
-                    pair[0] = NQ4_LEVELS[usize::from(byte & 0x0F)];
-                    pair[1] = NQ4_LEVELS[usize::from(byte >> 4)];
-                }
-            }
+            crate::quant::decode_nq4_codes(out, data);
             Ok(())
         }
         Family::T => {

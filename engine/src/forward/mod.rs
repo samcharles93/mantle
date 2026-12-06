@@ -41,7 +41,7 @@ use mantle_kernels::gemm::quant::{
 };
 use mantle_kernels::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
 use mantle_kernels::quant::BLOCK;
-use mantle_kernels::quant::{K6Weights, QuantVec, WScales};
+use mantle_kernels::quant::{DecodedWeights, K6Weights, Nq4Weights, QuantVec, WScales};
 use mantle_kernels::{bf16, cpu, parallel};
 use mantle_ops::activations::{fast_softcap, sigmoid, silu, softcapped_swiglu, softplus};
 use mantle_ops::attn::{AttnContext, run_attn_heads, run_attn_heads_slice};
@@ -3943,8 +3943,8 @@ pub(crate) fn matvec(
             Ok(())
         }
         Weight::QuantRaw { mat, .. } if !is_packed4_dtype(mat.dtype) => {
-            // Raw in-place decode supports `q8` and `k6` directly from the
-            // mapping with no resident int8 copy.
+            // Raw in-place decode supports `q8`, `k6` and `nq4` directly from
+            // the mapping with no resident int8 copy.
             let layout = quant_layout(mat.rows, mat.cols, mat.dtype, mat.raw().len())
                 .map_err(|message| shape_error(name, message))?;
             let bpr = layout.blocks_per_row;
@@ -3964,9 +3964,9 @@ pub(crate) fn matvec(
                     .ok_or_else(|| shape_error(name, "block scales out of range"))?;
                 parallel::quant_matvec(dst, data, WScales::F16(scales), bpr, &qx, cols);
                 Ok(())
-            } else if layout.family == Family::K && layout.bits == 6 {
-                let k6 = raw_k6_weights(name, mat)?;
-                parallel::quant_matvec_k6(dst, &k6, bpr, &qx, cols);
+            } else if decodes_in_matvec(mat.dtype) {
+                let decoded = raw_decoded_weights(name, mat)?;
+                parallel::quant_matvec_decoded(dst, &decoded, bpr, &qx, cols);
                 Ok(())
             } else {
                 Err(unsupported(
@@ -4019,16 +4019,45 @@ fn prepare_quant_vec<'a>(
     Ok(QuantVec { q16, scales })
 }
 
-fn raw_k6_weights<'a>(
+/// Dtypes whose matvec decodes the packed payload on the fly.
+fn decodes_in_matvec(dtype: DType) -> bool {
+    dtype == DType::K6 || dtype.is_nq()
+}
+
+/// The packed `k6` or `nq4` payload of `mat`, viewed in place.
+fn raw_decoded_weights<'a>(
     name: &str,
     mat: &'a crate::model::Mat,
-) -> Result<K6Weights<'a>, ForwardError> {
+) -> Result<DecodedWeights<'a>, ForwardError> {
     let layout = quant_layout(mat.rows, mat.cols, mat.dtype, mat.raw().len())
         .map_err(|message| shape_error(name, message))?;
-    if layout.family != Family::K || layout.bits != 6 {
-        return Err(unsupported(name, format!("expected k6, got {}", mat.dtype)));
-    }
     let raw = mat.raw();
+    if layout.family == Family::N {
+        let blocks_per_group = layout.group / BLOCK;
+        if blocks_per_group == 0 || layout.groups_per_row * blocks_per_group < layout.blocks_per_row
+        {
+            return Err(shape_error(name, "nq4 groups do not cover the row"));
+        }
+        let data_len = mat.rows * layout.blocks_per_row * 16;
+        let data = raw
+            .get(layout.data_off..layout.data_off + data_len)
+            .ok_or_else(|| shape_error(name, "nq4 packed data out of range"))?;
+        let scales = raw
+            .get(layout.scale_off..layout.scale_off + mat.rows * layout.groups_per_row * 2)
+            .ok_or_else(|| shape_error(name, "nq4 group scales out of range"))?;
+        return Ok(DecodedWeights::Nq4(Nq4Weights {
+            data,
+            scales,
+            groups_per_row: layout.groups_per_row,
+            blocks_per_group,
+        }));
+    }
+    if layout.family != Family::K || layout.bits != 6 {
+        return Err(unsupported(
+            name,
+            format!("expected k6 or nq4, got {}", mat.dtype),
+        ));
+    }
     let data = raw
         .get(layout.data_off..layout.data_off + layout.data_bytes)
         .ok_or_else(|| shape_error(name, "k6 packed data out of range"))?;
@@ -4039,12 +4068,12 @@ fn raw_k6_weights<'a>(
     let sub_scales = raw
         .get(layout.sub_scale_off..layout.sub_scale_off + layout.sub_scale_count)
         .ok_or_else(|| shape_error(name, "k6 sub scales out of range"))?;
-    Ok(K6Weights {
+    Ok(DecodedWeights::K6(K6Weights {
         data,
         super_scales,
         sub_scales,
         super_blocks_per_row: layout.blocks_per_row.div_ceil(8),
-    })
+    }))
 }
 
 /// One matvec through the shared kernel, with the scratch the towers size once
@@ -4196,24 +4225,25 @@ fn matvec_group<const N: usize>(
             .map_err(|message| shape_error(weight[0].name(), message));
     }
 
-    // Raw `k6` path: quantise activation once and read packed k6 from mapping.
+    // Raw `k6`/`nq4` path: quantise the activation once and decode the packed
+    // payloads from the mapping.
     if N >= 2
         && weight
             .iter()
-            .all(|w| matches!(w, Weight::QuantRaw { mat, .. } if mat.dtype == DType::K6))
+            .all(|w| matches!(w, Weight::QuantRaw { mat, .. } if decodes_in_matvec(mat.dtype)))
     {
         let cols = weight[0].cols();
         let bpr = cols / BLOCK;
         if bpr > 0 && bpr * BLOCK == cols && weight.iter().all(|w| w.cols() == cols) {
-            let mut k6s = Vec::with_capacity(N);
+            let mut decoded = Vec::with_capacity(N);
             for w in &weight {
-                k6s.push(raw_k6_weights(w.name(), w.mat())?);
+                decoded.push(raw_decoded_weights(w.name(), w.mat())?);
             }
-            let k6_arr: [K6Weights<'_>; N] = k6s.try_into().expect("N elements");
+            let decoded: [DecodedWeights<'_>; N] = decoded.try_into().expect("N elements");
             let qx = prepare_quant_vec(weight[0].name(), cols, bpr, x, quant_q16, quant_scales)?;
             crate::taps::record_group(&weight, x);
             let slices = take_dst!();
-            parallel::quant_matvec_k6_group(slices, k6_arr, bpr, &qx, cols);
+            parallel::quant_matvec_decoded_group(slices, decoded, bpr, &qx, cols);
             return Ok(());
         }
     }

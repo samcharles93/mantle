@@ -8,7 +8,7 @@
 //! `rayon` is used for its persistent pool: decode issues thousands of matvecs
 //! per second, so spawning scoped threads per call would dominate the runtime.
 
-use crate::quant::{BLOCK, K6Weights, QuantVec, WScales};
+use crate::quant::{BLOCK, DecodedWeights, QuantVec, WScales};
 use crate::{bf16, cpu, quant};
 use rayon::prelude::*;
 use std::sync::Once;
@@ -135,17 +135,17 @@ pub fn quant_matvec(
     });
 }
 
-/// On-disk `k6` matvec split across the row range.
-pub fn quant_matvec_k6(
+/// On-disk `k6` or `nq4` matvec split across the row range.
+pub fn quant_matvec_decoded(
     dst: &mut [f32],
-    w: &K6Weights<'_>,
+    w: &DecodedWeights<'_>,
     blocks_per_row: usize,
     x: &QuantVec<'_>,
     cols: usize,
 ) {
     quant_matvec_rows(dst, blocks_per_row, cols, |out, r0| {
-        let sub = w.slice_rows(r0, blocks_per_row);
-        quant::matvec_k6(out, &sub, blocks_per_row, x, cols);
+        w.slice_rows(r0, blocks_per_row)
+            .matvec(out, blocks_per_row, x, cols);
     });
 }
 
@@ -234,10 +234,11 @@ pub fn quant_matvec_group<const N: usize>(
     );
 }
 
-/// [`quant_matvec_k6`] over `N` matrices that share one quantized activation.
-pub fn quant_matvec_k6_group<const N: usize>(
+/// [`quant_matvec_decoded`] over `N` matrices that share one quantized
+/// activation.
+pub fn quant_matvec_decoded_group<const N: usize>(
     dst: [&mut [f32]; N],
-    w: [K6Weights<'_>; N],
+    w: [DecodedWeights<'_>; N],
     blocks_per_row: usize,
     x: &QuantVec<'_>,
     cols: usize,
@@ -247,9 +248,7 @@ pub fn quant_matvec_k6_group<const N: usize>(
         blocks_per_row,
         cols,
         |idx, r0| w[idx].slice_rows(r0, blocks_per_row),
-        |sub, out| {
-            quant::matvec_k6(out, &sub, blocks_per_row, x, cols);
-        },
+        |sub, out| sub.matvec(out, blocks_per_row, x, cols),
     );
 }
 

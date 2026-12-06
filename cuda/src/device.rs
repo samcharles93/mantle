@@ -58,6 +58,7 @@ mod prefill;
 
 pub use prefill::PrefillStats;
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::rc::Rc;
@@ -70,7 +71,7 @@ use mantle_engine::profile::Phase;
 use mantle_engine::runtime::{
     ConvKernel, DeltaNetLayer, Instance, Layer, LoadedVec, MoELayer, Weight, largest_context_within,
 };
-use mantle_kernels::gemm::quant::{QuantMat, dequantize_row};
+use mantle_kernels::gemm::quant::{QuantMat, build_quant_cache, dequantize_row};
 use mantle_kernels::quant::{K6_BLOCK_BYTES, K6Weights, decode_k6_row};
 use mcf::DType as ModelDType;
 
@@ -3808,8 +3809,9 @@ fn require_device_weight(weight: &Weight, name: &str) -> Result<(), DeviceError>
         }
         | Weight::QuantRaw { name: tensor, mat } => match mat.dtype {
             ModelDType::Q4 | ModelDType::K4 | ModelDType::K6 | ModelDType::Q8 => Ok(()),
+            other if other.is_nq() => Ok(()),
             other => Err(unsupported(format!(
-                "{tensor}: raw quantized dtype {other} is not q4, k4, k6, or q8"
+                "{tensor}: raw quantized dtype {other} is not q4, k4, k6, q8 or nq4"
             ))),
         },
     }
@@ -4155,6 +4157,44 @@ fn actual_aux_bytes(
 
 type WeightCache = HashMap<(usize, usize, u8), ResidentBuffers>;
 
+/// Uploads an element-order int8 matrix and its f32 block scales, built by
+/// `host` only when the weight is not already resident.
+fn upload_int8<'a>(
+    cuda: &Cuda,
+    weight: &Weight,
+    mat: &Mat,
+    cache: &mut WeightCache,
+    blocks_per_row: usize,
+    host: impl FnOnce() -> Result<(Cow<'a, [i8]>, Cow<'a, [f32]>), DeviceError>,
+) -> Result<Resident, DeviceError> {
+    let layout = ResidentLayout::CachedInt8 { blocks_per_row };
+    let key = (mat.raw().as_ptr() as usize, mat.raw().len(), layout.tag());
+    let buffers = if let Some(buffers) = cache.get(&key) {
+        buffers.clone()
+    } else {
+        let (q_host, scales_host) = host()?;
+        let q = cuda.alloc_i8(q_host.len())?;
+        q.upload_i8(cuda, &q_host)?;
+        let scales = cuda.alloc_f32(scales_host.len())?;
+        scales.upload(cuda, &scales_host)?;
+        let buffers = ResidentBuffers {
+            primary: Rc::new(q),
+            scales: Some(Rc::new(scales)),
+            sub_scales: None,
+        };
+        cache.insert(key, buffers.clone());
+        buffers
+    };
+    Ok(Resident::new(
+        weight.name(),
+        layout,
+        mat.rows,
+        mat.cols,
+        mat.cols,
+        buffers,
+    ))
+}
+
 fn upload_weight(
     cuda: &Cuda,
     weight: &Weight,
@@ -4213,33 +4253,26 @@ fn upload_weight(
             ))
         }
         Weight::Quant { mat, cache: qc, .. } => {
-            let layout = ResidentLayout::CachedInt8 {
-                blocks_per_row: qc.blocks_per_row,
-            };
-            let key = (mat.raw().as_ptr() as usize, mat.raw().len(), layout.tag());
-            let buffers = if let Some(buffers) = cache.get(&key) {
-                buffers.clone()
-            } else {
-                let q = cuda.alloc_i8(qc.q.len())?;
-                q.upload_i8(cuda, &qc.q)?;
-                let scales = cuda.alloc_f32(qc.scales.len())?;
-                scales.upload(cuda, &qc.scales)?;
-                let buffers = ResidentBuffers {
-                    primary: Rc::new(q),
-                    scales: Some(Rc::new(scales)),
-                    sub_scales: None,
-                };
-                cache.insert(key, buffers.clone());
-                buffers
-            };
-            Ok(Resident::new(
-                weight.name(),
-                layout,
-                mat.rows,
-                mat.cols,
-                mat.cols,
-                buffers,
-            ))
+            upload_int8(cuda, weight, mat, cache, qc.blocks_per_row, || {
+                Ok((Cow::Borrowed(&qc.q[..]), Cow::Borrowed(&qc.scales[..])))
+            })
+        }
+        // The host reads `nq4` from the mapping; the device keeps the int8
+        // levels it decodes to, the layout a host cache would have uploaded.
+        Weight::QuantRaw { mat, .. } if mat.dtype.is_nq() => {
+            let blocks_per_row = mat.cols.div_ceil(32);
+            upload_int8(cuda, weight, mat, cache, blocks_per_row, || {
+                let built = build_quant_cache(&QuantMat {
+                    rows: mat.rows,
+                    cols: mat.cols,
+                    dtype: mat.dtype,
+                    raw: mat.raw(),
+                    cache: None,
+                    packed4x8: None,
+                })
+                .map_err(|message| quant_error(weight.name(), message))?;
+                Ok((Cow::Owned(built.q), Cow::Owned(built.scales)))
+            })
         }
         Weight::Packed4 { mat, .. } | Weight::QuantRaw { mat, .. } => {
             let (layout, regions) = raw_quant_regions(weight, mat)?;
@@ -4388,7 +4421,8 @@ fn raw_quant_residency(weight: &Weight, mat: &Mat) -> Result<(ResidentLayout, us
                 .ok_or_else(|| quant_error(weight.name(), "k4 size overflows"))?;
             Ok((ResidentLayout::RawK4 { blocks_per_row }, total))
         }
-        ModelDType::Q8 | ModelDType::K6 => {
+        // `nq4` is decoded to the same int8 layout at upload.
+        dtype if matches!(dtype, ModelDType::Q8 | ModelDType::K6) || dtype.is_nq() => {
             let data_bytes = total_blocks
                 .checked_mul(32)
                 .ok_or_else(|| quant_error(weight.name(), "int8 data size overflows"))?;
@@ -4951,7 +4985,8 @@ fn quant_view(weight: &Weight) -> Result<QuantMat<'_>, DeviceError> {
     if !matches!(
         mat.dtype,
         ModelDType::Q4 | ModelDType::K4 | ModelDType::K6 | ModelDType::Q8
-    ) {
+    ) && !mat.dtype.is_nq()
+    {
         return Err(unsupported(format!(
             "{}: row dequant for dtype {} is outside the device subset",
             weight.name(),
@@ -5652,6 +5687,25 @@ mod tests {
                 .collect();
             let payload = mcf::encode_k_tensor(&src, rows, cols, 6).expect("encode k6");
             assert_raw_int8_upload_matches_cached(ModelDType::K6, "k6", rows, cols, payload);
+        }
+    }
+
+    #[test]
+    fn raw_nq4_matches_cached_nq4_residency_and_uploads() {
+        for (group, cols) in [(32u32, 64usize), (64, 128), (128, 256)] {
+            let rows = 16;
+            let src: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i % 89) as f32 - 44.0) * 0.05)
+                .collect();
+            let (dtype, payload) =
+                mcf::encode_nq_tensor(&src, rows, cols, group).expect("encode nq4");
+            assert_raw_int8_upload_matches_cached(
+                dtype,
+                &format!("nq4-{group}"),
+                rows,
+                cols,
+                payload,
+            );
         }
     }
 

@@ -11,3 +11,7 @@ rayon = "1"
 
 [dev-dependencies]
 mantle-testkit = { path = "../testkit" }
+
+[[bench]]
+name = "nq4_matvec"
+harness = false
