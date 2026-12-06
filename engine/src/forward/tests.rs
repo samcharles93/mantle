@@ -1,0 +1,1530 @@
+use super::*;
+
+/// The routed block's activation is a pure per-unit map, so the threaded
+/// pass over the slots must land on the same bits the serial one does.
+/// `ACTIVATION_MIN_PARALLEL` splits the two paths, so the sizes straddle it.
+#[test]
+fn activate_slots_matches_the_per_unit_formula() {
+    let activation = MoEActivation::SoftcappedSwiglu {
+        gate_cap: 4.0,
+        up_cap: 25.0,
+    };
+    for units in [
+        1usize,
+        7,
+        ACTIVATION_MIN_PARALLEL - 1,
+        ACTIVATION_MIN_PARALLEL,
+        ACTIVATION_MIN_PARALLEL + 61,
+    ] {
+        for width in [1usize, units] {
+            let gate_up: Vec<f32> = (0..2 * units)
+                .map(|index| ((index % 37) as f32 * 0.21 - 3.1).sin() * 6.0)
+                .collect();
+            let want: Vec<f32> = (0..units)
+                .map(|unit| activated(gate_up[2 * unit], gate_up[2 * unit + 1], activation))
+                .collect();
+            let mut act = vec![0.0f32; units];
+            activate_slots(&mut act, &gate_up, width, activation);
+            assert_eq!(
+                act.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{units} units in slots of {width}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fused_q_gate_split_interleaves_per_head() {
+    // Two heads of width 2: q0, g0, q1, g1.
+    let mut fused = vec![1.0, 2.0, 10.0, 20.0, 3.0, 4.0, 30.0, 40.0];
+    let mut q = vec![0.0; 4];
+    split_fused_q_gate(&mut fused, 8, &mut q, 2).unwrap();
+    assert_eq!(q, vec![1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(fused[4..], [10.0, 20.0, 30.0, 40.0]);
+}
+
+#[test]
+fn fused_q_gate_split_rejects_partial_heads() {
+    let mut fused = vec![0.0; 7];
+    let mut q = vec![0.0; 4];
+    assert!(split_fused_q_gate(&mut fused, 7, &mut q, 2).is_err());
+}
+
+#[test]
+fn round_bf16_rounds_to_nearest_even() {
+    assert_eq!(round_bf16(1.0).to_bits(), 0x3f80_0000);
+    assert_eq!(round_bf16(-1.0).to_bits(), 0xbf80_0000);
+    // 0.1 (0x3dcc_cccd) rounds up to 0x3dcd_0000.
+    assert_eq!(round_bf16(0.1).to_bits(), 0x3dcd_0000);
+    // Midpoint with an even low mantissa bit rounds down, odd rounds up.
+    assert_eq!(
+        round_bf16(f32::from_bits(0x3f80_8000)).to_bits(),
+        0x3f80_0000
+    );
+    assert_eq!(
+        round_bf16(f32::from_bits(0x3f81_8000)).to_bits(),
+        0x3f82_0000
+    );
+    assert_eq!(
+        round_bf16(f32::from_bits(0xbf80_8000)).to_bits(),
+        0xbf80_0000
+    );
+    assert_eq!(round_bf16(f32::INFINITY).to_bits(), 0x7f80_0000);
+    assert_eq!(round_bf16(0.0).to_bits(), 0.0f32.to_bits());
+}
+
+#[test]
+fn gemma4_exact_activations_match_the_f64_formula() {
+    for x in [-3.0f32, -0.5, 0.0, 0.5, 1.0, 7.5] {
+        let silu = x / (1.0 + (-(x as f64)).exp()) as f32;
+        assert_eq!(exact_silu_f64(x).to_bits(), silu.to_bits());
+        let inner = 0.797_884_6f32 * (x + 0.044_715f32 * x * x * x);
+        let gelu = 0.5 * x * (1.0 + (inner as f64).tanh() as f32);
+        assert_eq!(exact_gelu_tanh_f64(x).to_bits(), gelu.to_bits());
+    }
+}
+
+#[test]
+fn f16_matvec_matches_grouped_scalar_order() {
+    // Three columns exercise both the 8-wide group and the tail.
+    let words: Vec<[u8; 2]> = [
+        mcf::float32_to_fp16(1.0),
+        mcf::float32_to_fp16(-2.0),
+        mcf::float32_to_fp16(0.5),
+    ]
+    .into_iter()
+    .map(u16::to_le_bytes)
+    .collect();
+    let x = [2.0f32, 3.0, -4.0];
+    let mut dst = [0.0f32; 1];
+    f16_matvec(&mut dst, &words, 3, 3, &x, "test").unwrap();
+    assert_eq!(dst[0].to_bits(), (2.0f32 + -6.0 + -2.0).to_bits());
+}
+
+#[test]
+fn f32_matvec_matches_scalar_order_for_small_rows() {
+    let words: Vec<[u8; 4]> = [0.25f32, -0.5, 1.5]
+        .into_iter()
+        .map(f32::to_le_bytes)
+        .collect();
+    let x = [2.0f32, 4.0, -1.0];
+    let mut dst = [0.0f32; 1];
+    f32_matvec(&mut dst, &words, 3, 3, &x, "test").unwrap();
+    let want = 0.25f32 * 2.0 + -0.5 * 4.0 - 1.5;
+    assert_eq!(dst[0].to_bits(), want.to_bits());
+}
+
+#[test]
+fn bytes_as_u16_requires_even_length() {
+    let odd = [0u8; 3];
+    assert!(bytes_as_u16(&odd).is_none());
+    let even = [0u8; 4];
+    assert_eq!(bytes_as_u16(&even).map(|s| s.len()), Some(2));
+}
+
+fn oracle_path(arch: &str, name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../oracle")
+        .join(arch)
+        .join(name)
+}
+
+fn oracle_values(value: &serde_json::Value) -> Vec<f32> {
+    fn walk(value: &serde_json::Value, out: &mut Vec<f32>) {
+        match value {
+            serde_json::Value::Array(items) => {
+                items.iter().for_each(|item| walk(item, out));
+            }
+            serde_json::Value::Number(number) => {
+                out.push(number.as_f64().unwrap_or_else(|| panic!("{number}")) as f32);
+            }
+            other => panic!("unexpected JSON leaf {other}"),
+        }
+    }
+    let mut out = Vec::new();
+    walk(value, &mut out);
+    out
+}
+
+fn mechanism_output(pass: &serde_json::Value, name: &str) -> Vec<f32> {
+    let entry = pass["mechanisms"]
+        .as_array()
+        .expect("mechanisms")
+        .iter()
+        .find(|entry| entry["name"] == name)
+        .unwrap_or_else(|| panic!("missing mechanism {name}"));
+    oracle_values(&entry["output"])
+}
+
+fn sorted_selection(indices: &[usize], weights: &[f32], top_k: usize) -> Vec<Vec<(u32, f32)>> {
+    indices
+        .chunks_exact(top_k)
+        .zip(weights.chunks_exact(top_k))
+        .map(|(row, row_weights)| {
+            let mut pairs: Vec<(u32, f32)> = row
+                .iter()
+                .zip(row_weights)
+                .map(|(&index, &weight)| (index as u32, weight))
+                .collect();
+            pairs.sort_by_key(|pair| pair.0);
+            pairs
+        })
+        .collect()
+}
+
+fn captured_selection(
+    capture: &serde_json::Value,
+    seq: usize,
+    top_k: usize,
+) -> Vec<Vec<(u32, f32)>> {
+    let indices = capture["indices"].as_array().expect("indices");
+    let weights = capture["weights"].as_array().expect("weights");
+    assert_eq!(indices.len(), seq);
+    assert_eq!(weights.len(), seq);
+    (0..seq)
+        .map(|token| {
+            let row = indices[token].as_array().expect("index row");
+            let row_weights = weights[token].as_array().expect("weight row");
+            assert_eq!(row.len(), top_k);
+            assert_eq!(row_weights.len(), top_k);
+            let mut pairs: Vec<(u32, f32)> = row
+                .iter()
+                .zip(row_weights)
+                .map(|(index, weight)| {
+                    (
+                        index.as_u64().expect("expert index") as u32,
+                        weight.as_f64().expect("weight") as f32,
+                    )
+                })
+                .collect();
+            pairs.sort_by_key(|pair| pair.0);
+            pairs
+        })
+        .collect()
+}
+
+/// Runs the production block over a whole sequence, returning the block
+/// outputs, the router logits and the selection.
+fn run_moe_seq(
+    block: &MoELayer,
+    input: &[f32],
+    seq: usize,
+    experts: usize,
+    top_k: usize,
+    hidden: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<usize>, Vec<f32>) {
+    let mut quant_q16: Vec<i16> = Vec::new();
+    let mut quant_scales: Vec<f32> = Vec::new();
+    let (intermediate, gate_up_len) = moe_scratch_widths(block);
+    let mut logits = vec![0.0f32; experts];
+    let mut indices = vec![0usize; top_k];
+    let mut weights = vec![0.0f32; top_k];
+    let mut out = vec![0.0f32; hidden];
+    let mut gate_up = vec![0.0f32; gate_up_len.max(1)];
+    let mut act = vec![0.0f32; intermediate.max(1)];
+    let mut expert_out = vec![0.0f32; hidden];
+    let mut up = vec![0.0f32; intermediate.max(1)];
+    let mut gate = vec![0.0f32; intermediate.max(1)];
+    let mut scratch = MoeScratch {
+        logits: &mut logits,
+        indices: &mut indices,
+        weights: &mut weights,
+        out: &mut out,
+        gate_up: &mut gate_up,
+        act: &mut act,
+        expert_out: &mut expert_out,
+        up: &mut up,
+        gate: &mut gate,
+    };
+    let mut seq_logits = vec![0.0f32; seq * experts];
+    let mut seq_weights = vec![0.0f32; seq * top_k];
+    let mut seq_indices = vec![0usize; seq * top_k];
+    let mut seq_out = vec![0.0f32; seq * hidden];
+    for position in 0..seq {
+        let x = &input[position * hidden..(position + 1) * hidden];
+        moe_block(
+            block,
+            hidden,
+            x,
+            &mut quant_q16,
+            &mut quant_scales,
+            &mut scratch,
+        )
+        .expect("moe block");
+        seq_logits[position * experts..(position + 1) * experts].copy_from_slice(scratch.logits);
+        seq_weights[position * top_k..(position + 1) * top_k].copy_from_slice(scratch.weights);
+        seq_indices[position * top_k..(position + 1) * top_k].copy_from_slice(scratch.indices);
+        seq_out[position * hidden..(position + 1) * hidden].copy_from_slice(scratch.out);
+    }
+    (seq_out, seq_logits, seq_indices, seq_weights)
+}
+
+/// The routed block against the tiny oracle through the production loader
+/// and forward: router matvec, shared selection, interleaved experts, then
+/// the post-MLP convolution.
+#[test]
+fn moe_block_matches_the_tiny_oracle() {
+    let container = oracle_path("inkling", "tiny-model/tiny.mcf");
+    assert!(
+        container.exists(),
+        "fixture missing: {}",
+        container.display()
+    );
+    let reference = oracle_path("inkling", "tiny.json");
+    let raw = std::fs::read(&reference)
+        .unwrap_or_else(|error| panic!("{}: {error}", reference.display()));
+    let doc: serde_json::Value = serde_json::from_slice(&raw).expect("tiny.json");
+    let pass = &doc["passes"][0];
+    let opened = crate::loader::open_container(&container).expect("open container");
+    let cfg = &opened.config;
+    let model = &opened.model;
+    let hidden = cfg.hidden_size as usize;
+    let seq = doc["input_ids"][0].as_array().expect("input_ids").len();
+    let experts = cfg.num_experts as usize;
+    let top_k = cfg.num_experts_per_tok as usize;
+    let moe = cfg.moe_intermediate_size as usize;
+    let kernel = cfg.conv_kernel_size as usize;
+    let opts = crate::loader::LoadOptions::default();
+    const TOL: f32 = 1e-5;
+
+    for layer in [0usize, 3, 5, 11] {
+        let block = crate::loader::load_moe_layer(model, cfg, &opened.spec, layer, &opts)
+            .expect("moe block");
+        let raw_input = mechanism_output(pass, &format!("model.layers.{layer}.mlp_input"));
+        let norm_weight = model
+            .read_f32(&format!("model.llm.layers.{layer}.mlp_norm.weight"))
+            .expect("mlp norm");
+        let mut normed = vec![0.0f32; raw_input.len()];
+        for position in 0..seq {
+            let range = position * hidden..(position + 1) * hidden;
+            rms_norm(
+                &mut normed[range.clone()],
+                &raw_input[range],
+                &norm_weight,
+                cfg.rms_norm_eps as f32,
+            );
+        }
+
+        let (out, logits, indices, weights) =
+            run_moe_seq(&block, &normed, seq, experts, top_k, hidden);
+        let capture = &pass["routers"][layer];
+        let want_logits = oracle_values(&capture["logits"]);
+        let logits_diff =
+            mantle_testkit::max_abs_diff_checked(&logits, &want_logits, "router logits");
+        let want_selection = captured_selection(capture, seq, top_k);
+        let got_selection = sorted_selection(&indices, &weights, top_k);
+        let mut selection_diff = 0.0f32;
+        for (want, got) in want_selection.iter().zip(&got_selection) {
+            let want_ids: Vec<u32> = want.iter().map(|pair| pair.0).collect();
+            let got_ids: Vec<u32> = got.iter().map(|pair| pair.0).collect();
+            assert_eq!(want_ids, got_ids, "layer {layer} selected experts");
+            for ((_, want_weight), (_, got_weight)) in want.iter().zip(got) {
+                selection_diff = selection_diff.max((want_weight - got_weight).abs());
+            }
+        }
+
+        let conv_weight = model
+            .read_f32(&format!("model.llm.layers.{layer}.mlp_sconv.weight"))
+            .expect("post-MLP convolution");
+        let mut conv = vec![0.0f32; seq * hidden];
+        mantle_ops::conv::short_conv_static(&mut conv, &out, &conv_weight, seq, hidden, kernel)
+            .expect("post-MLP convolution");
+        let expected =
+            mechanism_output(pass, &format!("model.layers.{layer}.post_mlp_convolution"));
+        let conv_diff =
+            mantle_testkit::max_abs_diff_checked(&conv, &expected, "post-MLP convolution");
+
+        let (raw_out, ..) = run_moe_seq(&block, &raw_input, seq, experts, top_k, hidden);
+        let mut raw_conv = vec![0.0f32; seq * hidden];
+        mantle_ops::conv::short_conv_static(
+            &mut raw_conv,
+            &raw_out,
+            &conv_weight,
+            seq,
+            hidden,
+            kernel,
+        )
+        .expect("post-MLP convolution");
+        let raw_error = mantle_testkit::max_abs_diff_checked(&raw_conv, &expected, "raw MLP input");
+
+        let w13 = model
+            .read_f32(&format!("model.llm.layers.{layer}.mlp.experts.w13_weight"))
+            .expect("expert gate/up");
+        let mut halves = vec![0.0f32; w13.len()];
+        for expert in 0..experts {
+            for unit in 0..moe {
+                let gate_src = (expert * 2 * moe + 2 * unit) * hidden;
+                let up_src = gate_src + hidden;
+                let gate_dst = (expert * 2 * moe + unit) * hidden;
+                let up_dst = gate_dst + moe * hidden;
+                halves[gate_dst..gate_dst + hidden]
+                    .copy_from_slice(&w13[gate_src..gate_src + hidden]);
+                halves[up_dst..up_dst + hidden].copy_from_slice(&w13[up_src..up_src + hidden]);
+            }
+        }
+        let bytes: Vec<u8> = halves
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let mat = crate::model::Mat::from_owned(experts * 2 * moe, hidden, DType::F32, bytes)
+            .expect("halves matrix");
+        let MoEExperts::Interleaved(stacked) = &block.experts else {
+            panic!("the tiny experts are interleaved");
+        };
+        let halves_block = MoELayer {
+            router: block.router.clone(),
+            expert_bias: block.expert_bias.clone(),
+            shared: None,
+            experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
+                gate_up: StackedMat::Dense(mat),
+                down: stacked.down.clone(),
+                experts,
+                intermediate: moe,
+            })),
+            activation: block.activation,
+            router_score: block.router_score,
+            top_k: block.top_k,
+            route_scale: block.route_scale,
+            norm_eps: block.norm_eps,
+        };
+        let (halves_out, ..) = run_moe_seq(&halves_block, &normed, seq, experts, top_k, hidden);
+        let mut halves_conv = vec![0.0f32; seq * hidden];
+        mantle_ops::conv::short_conv_static(
+            &mut halves_conv,
+            &halves_out,
+            &conv_weight,
+            seq,
+            hidden,
+            kernel,
+        )
+        .expect("post-MLP convolution");
+        let layout_error =
+            mantle_testkit::max_abs_diff_checked(&halves_conv, &expected, "halves layout");
+
+        // Fast sigmoid against the exact sigmoid: the oracle is torch, whose
+        // sigmoid is exact. This measures what the choice costs on the
+        // fixture's logits.
+        let mut fast_block = block.clone();
+        fast_block.router_score = mantle_ops::routing::RouterScore::FastSigmoid;
+        let (_, _, fast_indices, fast_weights) =
+            run_moe_seq(&fast_block, &normed, seq, experts, top_k, hidden);
+        let fast_selection = sorted_selection(&fast_indices, &fast_weights, top_k);
+        let mut fast_diff = 0.0f32;
+        for (exact, fast) in got_selection.iter().zip(&fast_selection) {
+            for ((exact_id, exact_weight), (fast_id, fast_weight)) in exact.iter().zip(fast) {
+                if exact_id == fast_id {
+                    fast_diff = fast_diff.max((exact_weight - fast_weight).abs());
+                }
+            }
+        }
+
+        println!(
+            "moe block layer {layer}: router logits {logits_diff:.3e}, selection \
+                 {selection_diff:.3e}, post-MLP conv {conv_diff:.3e}, raw input \
+                 {raw_error:.3e}, halves layout {layout_error:.3e}, fast sigmoid {fast_diff:.3e}"
+        );
+        assert!(
+            logits_diff < TOL,
+            "layer {layer} router logits {logits_diff:.3e}"
+        );
+        assert!(
+            selection_diff < TOL,
+            "layer {layer} routing weights {selection_diff:.3e}"
+        );
+        assert!(conv_diff < TOL, "layer {layer} MoE {conv_diff:.3e}");
+        assert!(
+            TOL < raw_error,
+            "layer {layer} raw-input error {raw_error:.3e} is not above the tolerance"
+        );
+        assert!(
+            TOL < layout_error,
+            "layer {layer} halves-layout error {layout_error:.3e} is not above the tolerance"
+        );
+    }
+}
+
+/// Collects the residual stream after every decoder layer for one token.
+#[derive(Default)]
+struct ResidualSink {
+    rows: Vec<Vec<f32>>,
+}
+
+impl TraceSink for ResidualSink {
+    fn hidden_state(&mut self, layer: i32, values: &[f32]) {
+        if layer >= 0 {
+            self.rows.push(values.to_vec());
+        }
+    }
+}
+
+/// LFM2-MoE against the tiny reference: the per-expert gate/up/down layout,
+/// the exact-sigmoid router with its selection bias and scale, the dense
+/// FFN below `num_dense_layers` and the routed block above it, end to end
+/// through the production loader and token loop.
+#[test]
+fn lfm2_moe_matches_the_tiny_oracle() {
+    let container = oracle_path("lfm2_moe", "tiny-model/tiny.mcf");
+    assert!(
+        container.exists(),
+        "fixture missing: {}",
+        container.display()
+    );
+    let reference = oracle_path("lfm2_moe", "tiny.json");
+    let raw = std::fs::read(&reference)
+        .unwrap_or_else(|error| panic!("{}: {error}", reference.display()));
+    let doc: serde_json::Value = serde_json::from_slice(&raw).expect("tiny.json");
+    let cfg = &doc["config"];
+    let hidden = cfg["hidden_size"].as_u64().expect("hidden") as usize;
+    let experts = cfg["num_experts"].as_u64().expect("experts") as usize;
+    let top_k = cfg["num_experts_per_tok"].as_u64().expect("top_k") as usize;
+    let layers = cfg["num_hidden_layers"].as_u64().expect("layers") as usize;
+    let dense_layers = cfg["num_dense_layers"].as_u64().expect("dense") as usize;
+    let route_scale = cfg["routed_scaling_factor"].as_f64().expect("scale") as f32;
+    let input_ids: Vec<i32> = doc["input_ids"][0]
+        .as_array()
+        .expect("input_ids")
+        .iter()
+        .map(|id| id.as_i64().expect("token") as i32)
+        .collect();
+    let seq = input_ids.len();
+    const TOL: f32 = 1e-5;
+
+    let opened = crate::loader::open_container(&container).expect("open container");
+    let spec = &opened.spec;
+    let model = &opened.model;
+    assert_eq!(spec.name, "lfm2_moe", "arch dispatch");
+    assert_eq!(
+        spec.moe_router_score,
+        mantle_model::RouterScoreKind::ExactSigmoid,
+        "the reference router sigmoid is exact"
+    );
+    assert_eq!(
+        spec.moe_expert_layout,
+        mantle_model::MoEExpertLayout::Separate,
+        "one gate/up/down tensor per expert"
+    );
+    assert_eq!(opened.config.num_dense_layers as usize, dense_layers);
+    assert_eq!(opened.config.num_experts_per_tok as usize, top_k);
+    assert!(
+        (opened.config.route_scale as f32 - route_scale).abs() < 1e-6,
+        "routed_scaling_factor must reach route_scale, got {}",
+        opened.config.route_scale
+    );
+
+    // The routed layers carry no dense FFN and the dense ones carry no
+    // routed block: the two are chosen by index, not by what is present.
+    let opts = crate::loader::LoadOptions::default();
+    let instance = crate::loader::load_model(&container, 0, &opts).expect("load model");
+    for (layer, loaded) in instance.layers.iter().enumerate().take(layers) {
+        assert_eq!(
+            loaded.moe.is_some(),
+            layer >= dense_layers,
+            "layer {layer}: routed block presence"
+        );
+        assert_eq!(
+            loaded.ffn_up.is_some(),
+            layer < dense_layers,
+            "layer {layer}: dense FFN presence"
+        );
+    }
+
+    // The routed block on its own, fed the reference's normed block input.
+    for (slot, layer) in (dense_layers..layers).enumerate() {
+        let block = crate::loader::load_moe_layer(model, &opened.config, spec, layer, &opts)
+            .expect("moe block");
+        let normed = oracle_values(&doc["ffn"][layer]["input"]);
+        let want_out = oracle_values(&doc["ffn"][layer]["output"]);
+        let (out, logits, indices, weights) =
+            run_moe_seq(&block, &normed, seq, experts, top_k, hidden);
+        let block_diff = mantle_testkit::max_abs_diff_checked(&out, &want_out, "block output");
+
+        let router = &doc["routers"][slot];
+        let logits_diff = mantle_testkit::max_abs_diff_checked(
+            &logits,
+            &oracle_values(&router["logits"]),
+            "router logits",
+        );
+        let want_selection = captured_selection(router, seq, top_k);
+        let got_selection = sorted_selection(&indices, &weights, top_k);
+        let mut weight_diff = 0.0f32;
+        for (want, got) in want_selection.iter().zip(&got_selection) {
+            let want_ids: Vec<u32> = want.iter().map(|pair| pair.0).collect();
+            let got_ids: Vec<u32> = got.iter().map(|pair| pair.0).collect();
+            assert_eq!(want_ids, got_ids, "layer {layer} selected experts");
+            for ((_, want_weight), (_, got_weight)) in want.iter().zip(got) {
+                weight_diff = weight_diff.max((want_weight - got_weight).abs());
+            }
+        }
+        println!(
+            "lfm2_moe layer {layer}: logits {logits_diff:.3e}, weights {weight_diff:.3e}, \
+                 block {block_diff:.3e}"
+        );
+        assert!(
+            logits_diff < TOL,
+            "layer {layer} router logits {logits_diff:.3e}"
+        );
+        assert!(
+            weight_diff < TOL,
+            "layer {layer} routing weights {weight_diff:.3e}"
+        );
+        assert!(
+            block_diff < TOL,
+            "layer {layer} block output {block_diff:.3e}"
+        );
+
+        // The fixture has to be able to see the choices it gates. Drop the
+        // selection bias: the routed experts move by orders of magnitude
+        // more than the tolerance if the bias is ignored. The exact sigmoid
+        // is not in that class: the fast approximation is within ~2e-6
+        // relative, which normalisation shrinks below f32 noise on a 6-expert
+        // router, so it is printed rather than asserted here.
+        let mut dropped = block.clone();
+        dropped.expert_bias.values = vec![0.0; experts];
+        let (no_bias, ..) = run_moe_seq(&dropped, &normed, seq, experts, top_k, hidden);
+        let bias_error =
+            mantle_testkit::max_abs_diff_checked(&no_bias, &want_out, "no selection bias");
+        dropped = block.clone();
+        dropped.router_score = mantle_ops::routing::RouterScore::FastSigmoid;
+        let (fast, ..) = run_moe_seq(&dropped, &normed, seq, experts, top_k, hidden);
+        let fast_error = mantle_testkit::max_abs_diff_checked(&fast, &want_out, "fast sigmoid");
+        println!("lfm2_moe layer {layer}: no bias {bias_error:.3e}, fast sigmoid {fast_error:.3e}");
+        assert!(
+            TOL < bias_error,
+            "layer {layer}: zeroing the bias moved the block by {bias_error:.3e}, so the \
+                 fixture cannot gate the bias"
+        );
+    }
+
+    // The whole decode loop: every layer's residual at every position.
+    let mut model = Model::new(instance).expect("model");
+    let mut worst = 0.0f32;
+    let mut logits = Vec::new();
+    for (position, &token) in input_ids.iter().enumerate() {
+        let mut sink = ResidualSink::default();
+        logits = model
+            .forward_token_with_trace(token, &mut sink)
+            .expect("forward token");
+        assert_eq!(sink.rows.len(), layers, "position {position}: taps");
+        for (layer, row) in sink.rows.iter().enumerate() {
+            let want = oracle_values(&doc["layers"][layer]["output"][0][position]);
+            let diff = mantle_testkit::max_abs_diff_checked(
+                row,
+                &want,
+                &format!("layer {layer} position {position}"),
+            );
+            worst = worst.max(diff);
+            assert!(
+                diff < TOL,
+                "layer {layer} position {position}: residual {diff:.3e}"
+            );
+        }
+    }
+    let want_logits = oracle_values(&doc["logits"][0][seq - 1]);
+    let logits_diff = mantle_testkit::max_abs_diff_checked(&logits, &want_logits, "logits");
+    println!("lfm2_moe residual {worst:.3e}, final logits {logits_diff:.3e}");
+    assert!(logits_diff < TOL, "final logits {logits_diff:.3e}");
+}
+
+/// MiniCPM5-MoE against the tiny reference: the gated grouped-query
+/// attention, the dense first layer, the DeepSeek-style router with its
+/// selection bias and scale, the shared expert beside the routed experts,
+/// end to end through the production loader and token loop.
+#[test]
+fn minicpm5_moe_matches_the_tiny_oracle() {
+    let container = oracle_path("minicpm5_moe", "tiny-model/tiny.mcf");
+    assert!(
+        container.exists(),
+        "fixture missing: {}",
+        container.display()
+    );
+    let reference = oracle_path("minicpm5_moe", "tiny.json");
+    let raw = std::fs::read(&reference)
+        .unwrap_or_else(|error| panic!("{}: {error}", reference.display()));
+    let doc: serde_json::Value = serde_json::from_slice(&raw).expect("tiny.json");
+    let cfg = &doc["config"];
+    let hidden = cfg["hidden_size"].as_u64().expect("hidden") as usize;
+    let experts = cfg["num_experts"].as_u64().expect("experts") as usize;
+    let top_k = cfg["num_experts_per_tok"].as_u64().expect("top_k") as usize;
+    let layers = cfg["num_hidden_layers"].as_u64().expect("layers") as usize;
+    let dense_layers = cfg["num_dense_layers"].as_u64().expect("dense") as usize;
+    let route_scale = cfg["routed_scaling_factor"].as_f64().expect("scale") as f32;
+    let input_ids: Vec<i32> = doc["input_ids"][0]
+        .as_array()
+        .expect("input_ids")
+        .iter()
+        .map(|id| id.as_i64().expect("token") as i32)
+        .collect();
+    let seq = input_ids.len();
+    const TOL: f32 = 1e-5;
+
+    let opened = crate::loader::open_container(&container).expect("open container");
+    let spec = &opened.spec;
+    let model = &opened.model;
+    assert_eq!(spec.name, "minicpm5_moe", "arch dispatch");
+    assert_eq!(
+        spec.moe_router_score,
+        mantle_model::RouterScoreKind::ExactSigmoid,
+        "the reference router sigmoid is exact"
+    );
+    assert_eq!(
+        spec.moe_expert_layout,
+        mantle_model::MoEExpertLayout::Separate,
+        "one gate/up/down tensor per expert"
+    );
+    assert_eq!(opened.config.num_dense_layers as usize, dense_layers);
+    assert_eq!(opened.config.num_experts as usize, experts);
+    assert_eq!(opened.config.num_experts_per_tok as usize, top_k);
+    assert!(
+        (opened.config.route_scale as f32 - route_scale).abs() < 1e-6,
+        "routed_scaling_factor must reach route_scale, got {}",
+        opened.config.route_scale
+    );
+    assert!(
+        opened.config.attn_output_gate,
+        "use_gated_attention must reach attn_output_gate"
+    );
+
+    // A router wider than the shared selector holds has to be refused at
+    // load: the block would otherwise run with its shared expert alone.
+    let mut too_wide = opened.config.clone();
+    too_wide.num_experts_per_tok = mantle_ops::MAX_TOP_K as i64 + 1;
+    match crate::loader::load_moe_layer(
+        model,
+        &too_wide,
+        spec,
+        dense_layers,
+        &crate::loader::LoadOptions::default(),
+    ) {
+        Err(error) => assert!(
+            format!("{error}").contains("num_experts_per_tok"),
+            "the refusal has to name the field: {error}"
+        ),
+        Ok(_) => panic!("a 17-way router has nowhere to go and must not load"),
+    }
+
+    let opts = crate::loader::LoadOptions::default();
+    let instance = crate::loader::load_model(&container, 0, &opts).expect("load model");
+    let q_dim = instance.head_count * instance.head_dim;
+    for (layer, loaded) in instance.layers.iter().enumerate().take(layers) {
+        assert_eq!(
+            loaded.moe.is_some(),
+            layer >= dense_layers,
+            "layer {layer}: routed block presence"
+        );
+        assert_eq!(
+            loaded.ffn_up.is_some(),
+            layer < dense_layers,
+            "layer {layer}: dense FFN presence"
+        );
+        // The fused `q_proj` splits into a query and a per-head gate, so a
+        // loader that kept the fused width or dropped the gate fails here
+        // before any number is compared.
+        let gate = loaded.attn_gate.as_ref().expect("per-head output gate");
+        assert_eq!(gate.rows(), q_dim, "layer {layer}: gate rows");
+        assert!(
+            loaded.wq.as_ref().is_some_and(|wq| wq.rows() == q_dim),
+            "layer {layer}: query rows"
+        );
+        assert!(!loaded.fused_q_gate, "layer {layer}: dense payload splits");
+    }
+    // The shared width is `moe_intermediate_size * n_shared_experts`, and
+    // the fixture sets that count to two so the multiply is not an identity.
+    let shared_width = (cfg["moe_intermediate_size"].as_u64().expect("moe width")
+        * cfg["num_shared_experts"].as_u64().expect("shared count"))
+        as usize;
+    assert_eq!(
+        instance.layers[1]
+            .moe
+            .as_ref()
+            .and_then(|block| block.shared.as_ref())
+            .map(|shared| shared.intermediate),
+        Some(shared_width),
+        "layer 1: shared expert width"
+    );
+
+    // The routed block on its own, fed the reference's normed block input.
+    for (slot, layer) in (dense_layers..layers).enumerate() {
+        let block = crate::loader::load_moe_layer(model, &opened.config, spec, layer, &opts)
+            .expect("moe block");
+        let normed = oracle_values(&doc["ffn"][layer]["input"]);
+        let want_out = oracle_values(&doc["ffn"][layer]["output"]);
+        let (out, logits, indices, weights) =
+            run_moe_seq(&block, &normed, seq, experts, top_k, hidden);
+        let block_diff = mantle_testkit::max_abs_diff_checked(&out, &want_out, "block output");
+
+        let router = &doc["routers"][slot];
+        let logits_diff = mantle_testkit::max_abs_diff_checked(
+            &logits,
+            &oracle_values(&router["logits"]),
+            "router logits",
+        );
+        let want_selection = captured_selection(router, seq, top_k);
+        let got_selection = sorted_selection(&indices, &weights, top_k);
+        let mut weight_diff = 0.0f32;
+        for (want, got) in want_selection.iter().zip(&got_selection) {
+            let want_ids: Vec<u32> = want.iter().map(|pair| pair.0).collect();
+            let got_ids: Vec<u32> = got.iter().map(|pair| pair.0).collect();
+            assert_eq!(want_ids, got_ids, "layer {layer} selected experts");
+            for ((_, want_weight), (_, got_weight)) in want.iter().zip(got) {
+                weight_diff = weight_diff.max((want_weight - got_weight).abs());
+            }
+        }
+        println!(
+            "minicpm5_moe layer {layer}: logits {logits_diff:.3e}, weights {weight_diff:.3e}, \
+                 block {block_diff:.3e}"
+        );
+        assert!(
+            logits_diff < TOL,
+            "layer {layer} router logits {logits_diff:.3e}"
+        );
+        assert!(
+            weight_diff < TOL,
+            "layer {layer} routing weights {weight_diff:.3e}"
+        );
+        assert!(
+            block_diff < TOL,
+            "layer {layer} block output {block_diff:.3e}"
+        );
+
+        // The fixture has to see the mechanisms it gates. Dropping the
+        // shared expert removes a whole additive term; dropping the bias
+        // changes which experts the router selects.
+        let mut dropped = block.clone();
+        dropped.shared = None;
+        let (no_shared, ..) = run_moe_seq(&dropped, &normed, seq, experts, top_k, hidden);
+        let shared_error =
+            mantle_testkit::max_abs_diff_checked(&no_shared, &want_out, "no shared expert");
+        dropped = block.clone();
+        dropped.expert_bias.values = vec![0.0; experts];
+        let (no_bias, ..) = run_moe_seq(&dropped, &normed, seq, experts, top_k, hidden);
+        let bias_error =
+            mantle_testkit::max_abs_diff_checked(&no_bias, &want_out, "no selection bias");
+        println!(
+            "minicpm5_moe layer {layer}: no shared {shared_error:.3e}, \
+                 no bias {bias_error:.3e}"
+        );
+        assert!(
+            TOL < shared_error,
+            "layer {layer}: dropping the shared expert moved the block by {shared_error:.3e}, \
+                 so the fixture cannot gate it"
+        );
+        assert!(
+            TOL < bias_error,
+            "layer {layer}: zeroing the bias moved the block by {bias_error:.3e}, so the \
+                 fixture cannot gate the bias"
+        );
+    }
+
+    // The whole decode loop: every layer's residual at every position.
+    let mut model = Model::new(instance).expect("model");
+    let mut worst = 0.0f32;
+    let mut logits = Vec::new();
+    for (position, &token) in input_ids.iter().enumerate() {
+        let mut sink = ResidualSink::default();
+        logits = model
+            .forward_token_with_trace(token, &mut sink)
+            .expect("forward token");
+        assert_eq!(sink.rows.len(), layers, "position {position}: taps");
+        for (layer, row) in sink.rows.iter().enumerate() {
+            let want = oracle_values(&doc["layers"][layer]["output"][0][position]);
+            let diff = mantle_testkit::max_abs_diff_checked(
+                row,
+                &want,
+                &format!("layer {layer} position {position}"),
+            );
+            worst = worst.max(diff);
+            assert!(
+                diff < TOL,
+                "layer {layer} position {position}: residual {diff:.3e}"
+            );
+        }
+    }
+    let want_logits = oracle_values(&doc["logits"][0][seq - 1]);
+    let logits_diff = mantle_testkit::max_abs_diff_checked(&logits, &want_logits, "logits");
+    println!("minicpm5_moe residual {worst:.3e}, final logits {logits_diff:.3e}");
+    assert!(logits_diff < TOL, "final logits {logits_diff:.3e}");
+}
+
+fn synthetic_f32(rows: usize, cols: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rows * cols * 4);
+    for index in 0..rows * cols {
+        let value = ((index as f32) * 0.001).sin() * 0.05;
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out
+}
+
+/// Times the routed block at a published-model scale: 32 experts, top 8,
+/// hidden 512, expert width 256. Run with
+/// `cargo test -p mantle-engine --lib bench_moe_block -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing benchmark"]
+fn bench_moe_block() {
+    let hidden = 512usize;
+    let moe = 256usize;
+    let experts = 32usize;
+    let top_k = 8usize;
+    let router = Weight::Dense {
+        name: "router".to_string(),
+        mat: crate::model::Mat::from_owned(
+            experts,
+            hidden,
+            DType::F32,
+            synthetic_f32(experts, hidden),
+        )
+        .expect("router"),
+    };
+    let gate_up = crate::model::Mat::from_owned(
+        experts * 2 * moe,
+        hidden,
+        DType::F32,
+        synthetic_f32(experts * 2 * moe, hidden),
+    )
+    .expect("gate_up");
+    let down = crate::model::Mat::from_owned(
+        experts * hidden,
+        moe,
+        DType::F32,
+        synthetic_f32(experts * hidden, moe),
+    )
+    .expect("down");
+    let block = MoELayer {
+        router,
+        expert_bias: LoadedVec {
+            name: "bias".to_string(),
+            dtype: DType::F32,
+            values: vec![0.0f32; experts],
+        },
+        shared: None,
+        experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
+            gate_up: StackedMat::Dense(gate_up),
+            down: StackedMat::Dense(down),
+            experts,
+            intermediate: moe,
+        })),
+        activation: MoEActivation::Silu,
+        router_score: mantle_ops::routing::RouterScore::FastSigmoid,
+        top_k,
+        route_scale: 8.0,
+        norm_eps: 0.0,
+    };
+    let x = vec![0.01f32; hidden];
+    let mut quant_q16: Vec<i16> = Vec::new();
+    let mut quant_scales: Vec<f32> = Vec::new();
+    let mut logits = vec![0.0f32; experts];
+    let mut indices = vec![0usize; top_k];
+    let mut weights = vec![0.0f32; top_k];
+    let mut out = vec![0.0f32; hidden];
+    let mut gate_up_scratch = vec![0.0f32; 2 * moe];
+    let mut act = vec![0.0f32; moe];
+    let mut expert_out = vec![0.0f32; hidden];
+    let mut up = vec![0.0f32; moe];
+    let mut gate = vec![0.0f32; moe];
+    let mut scratch = MoeScratch {
+        logits: &mut logits,
+        indices: &mut indices,
+        weights: &mut weights,
+        out: &mut out,
+        gate_up: &mut gate_up_scratch,
+        act: &mut act,
+        expert_out: &mut expert_out,
+        up: &mut up,
+        gate: &mut gate,
+    };
+    for _ in 0..20 {
+        moe_block(
+            &block,
+            hidden,
+            &x,
+            &mut quant_q16,
+            &mut quant_scales,
+            &mut scratch,
+        )
+        .expect("moe block");
+    }
+    let iters = 200usize;
+    let start = std::time::Instant::now();
+    for _ in 0..iters {
+        moe_block(
+            &block,
+            hidden,
+            std::hint::black_box(&x),
+            &mut quant_q16,
+            &mut quant_scales,
+            &mut scratch,
+        )
+        .expect("moe block");
+        std::hint::black_box(&scratch.out);
+    }
+    let elapsed = start.elapsed();
+    println!(
+        "moe block: {:.1} us/token ({experts} experts, top {top_k}, hidden {hidden}, \
+             width {moe})",
+        elapsed.as_secs_f64() * 1e6 / iters as f64
+    );
+}
+
+/// One expert of a stacked payload as f32, through the crate's own decoder.
+fn dequant_native_expert_f32(
+    format: ExpertFormat,
+    codes: &[u8],
+    scales: &[u8],
+    factor: f32,
+    shape: [usize; 2],
+    expert: usize,
+) -> Vec<f32> {
+    let [rows, cols] = shape;
+    let packed_cols = match format {
+        ExpertFormat::NvFp4 => cols / 2,
+        ExpertFormat::MxFp8 => cols,
+    };
+    let codes_per_expert = rows * packed_cols;
+    let scales_per_expert = rows * (cols / format.block());
+    let factor = [factor];
+    let tensor = mcf::ExpertTensor {
+        format,
+        packed: &codes[expert * codes_per_expert..(expert + 1) * codes_per_expert],
+        scale: &scales[expert * scales_per_expert..(expert + 1) * scales_per_expert],
+        amax: match format {
+            ExpertFormat::NvFp4 => Some(&factor[..]),
+            ExpertFormat::MxFp8 => None,
+        },
+        denominator: 1.0,
+        experts: 1,
+        rows,
+        packed_cols,
+    };
+    let mut out = vec![0.0f32; rows * cols];
+    mcf::dequantize_experts_to_f32(&tensor, &mut out).expect("dequantise one expert");
+    out
+}
+
+#[test]
+fn native_expert_matvec_matches_f32_dequant_for_nvfp4_and_mxfp8() {
+    for &(rows, cols) in &[(3usize, 32usize), (512usize, 64usize)] {
+        let experts = 2usize;
+        let shape = [experts as u64, rows as u64, cols as u64];
+        let x: Vec<f32> = (0..cols).map(|i| ((i % 13) as f32 - 6.0) * 0.125).collect();
+
+        for (format, dtype) in [
+            (ExpertFormat::NvFp4, DType::NVFP4),
+            (ExpertFormat::MxFp8, DType::MXFP8),
+        ] {
+            let (codes, scales, factors) = match format {
+                ExpertFormat::NvFp4 => (
+                    (0..experts * rows * cols / 2)
+                        .map(|i| (((i * 7 + 3) & 0x0F) << 4) as u8 | ((i * 5 + 1) & 0x0F) as u8)
+                        .collect::<Vec<u8>>(),
+                    (0..experts * rows * cols / 16)
+                        .map(|i| if i % 3 == 0 { 0x38 } else { 0x30 })
+                        .collect::<Vec<u8>>(),
+                    Some(vec![1.25f32, 0.375f32]),
+                ),
+                ExpertFormat::MxFp8 => (
+                    (0..experts * rows * cols)
+                        .map(|i| match i % 4 {
+                            0 => 0x38,
+                            1 => 0x40,
+                            2 => 0xb8,
+                            _ => 0x30,
+                        })
+                        .collect::<Vec<u8>>(),
+                    (0..experts * rows * cols / 32)
+                        .map(|i| 125 + (i % 5) as u8)
+                        .collect::<Vec<u8>>(),
+                    None,
+                ),
+            };
+
+            let payload =
+                mcf::encode_native_experts(format, &shape, &codes, &scales, factors.as_deref())
+                    .expect("encode native experts");
+            let native = NativeExpertMat::from_owned(dtype, [experts, rows, cols], payload)
+                .expect("native mat");
+
+            for expert in 0..experts {
+                let mut got = vec![0.0f32; rows];
+                native_expert_matvec(&mut got, &native, expert, &x, "test")
+                    .expect("native_expert_matvec");
+
+                let factor = factors.as_ref().map_or(1.0, |f| f[expert]);
+                let weights = dequant_native_expert_f32(
+                    format,
+                    &codes,
+                    &scales,
+                    factor,
+                    [rows, cols],
+                    expert,
+                );
+                for r in 0..rows {
+                    let want: f32 = weights[r * cols..(r + 1) * cols]
+                        .iter()
+                        .zip(x.iter())
+                        .map(|(&w, &xv)| w * xv)
+                        .sum();
+                    assert!(
+                        (got[r] - want).abs() <= 1e-5,
+                        "{format:?} ({rows}x{cols}) expert {expert} row {r}: got {}, want {want}",
+                        got[r]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn native_expert_moe_block_matches_f32_dense() {
+    let experts = 2usize;
+    let top_k = 2usize;
+    let hidden = 32usize;
+    let moe = 32usize;
+
+    let gu_codes: Vec<u8> = (0..experts * 2 * moe * hidden / 2)
+        .map(|i| (((i * 3 + 1) & 0x0F) << 4) as u8 | ((i * 5 + 2) & 0x0F) as u8)
+        .collect();
+    let gu_scales = vec![0x38u8; experts * 2 * moe * hidden / 16];
+    let gu_factors = [1.0f32, 0.5f32];
+    let gu_payload = mcf::encode_native_experts(
+        ExpertFormat::NvFp4,
+        &[experts as u64, (2 * moe) as u64, hidden as u64],
+        &gu_codes,
+        &gu_scales,
+        Some(&gu_factors),
+    )
+    .expect("encode gate_up");
+    let gu_native =
+        NativeExpertMat::from_owned(DType::NVFP4, [experts, 2 * moe, hidden], gu_payload)
+            .expect("native gate_up");
+
+    let dn_codes: Vec<u8> = (0..experts * hidden * moe)
+        .map(|i| if i % 2 == 0 { 0x38 } else { 0xb0 })
+        .collect();
+    let dn_scales = vec![127u8; experts * hidden * moe / 32];
+    let dn_payload = mcf::encode_native_experts(
+        ExpertFormat::MxFp8,
+        &[experts as u64, hidden as u64, moe as u64],
+        &dn_codes,
+        &dn_scales,
+        None,
+    )
+    .expect("encode down");
+    let dn_native = NativeExpertMat::from_owned(DType::MXFP8, [experts, hidden, moe], dn_payload)
+        .expect("native down");
+
+    let mut gu_f32 = Vec::new();
+    let mut dn_f32 = Vec::new();
+    for (e, &factor) in gu_factors.iter().enumerate() {
+        gu_f32.extend(dequant_native_expert_f32(
+            ExpertFormat::NvFp4,
+            &gu_codes,
+            &gu_scales,
+            factor,
+            [2 * moe, hidden],
+            e,
+        ));
+        dn_f32.extend(dequant_native_expert_f32(
+            ExpertFormat::MxFp8,
+            &dn_codes,
+            &dn_scales,
+            1.0,
+            [hidden, moe],
+            e,
+        ));
+    }
+    let gu_dense = Mat::from_owned(
+        experts * 2 * moe,
+        hidden,
+        DType::F32,
+        gu_f32.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    )
+    .expect("dense gate_up");
+    let dn_dense = Mat::from_owned(
+        experts * hidden,
+        moe,
+        DType::F32,
+        dn_f32.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    )
+    .expect("dense down");
+
+    let router = Weight::Dense {
+        name: "router".to_string(),
+        mat: Mat::from_owned(experts, hidden, DType::F32, synthetic_f32(experts, hidden))
+            .expect("router"),
+    };
+    let make_block = |gate_up: StackedMat, down: StackedMat| MoELayer {
+        router: router.clone(),
+        expert_bias: LoadedVec {
+            name: "bias".to_string(),
+            dtype: DType::F32,
+            values: vec![0.0f32; experts],
+        },
+        shared: None,
+        experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
+            gate_up,
+            down,
+            experts,
+            intermediate: moe,
+        })),
+        activation: MoEActivation::Silu,
+        router_score: mantle_ops::routing::RouterScore::FastSigmoid,
+        top_k,
+        route_scale: 1.0,
+        norm_eps: 0.0,
+    };
+
+    let native_block = make_block(StackedMat::Native(gu_native), StackedMat::Native(dn_native));
+    let dense_block = make_block(StackedMat::Dense(gu_dense), StackedMat::Dense(dn_dense));
+
+    let x: Vec<f32> = (0..hidden).map(|i| (i as f32 + 1.0) * 0.05).collect();
+    let run = |block: &MoELayer| {
+        let mut quant_q16 = Vec::new();
+        let mut quant_scales = Vec::new();
+        let mut logits = vec![0.0f32; experts];
+        let mut indices = vec![0usize; top_k];
+        let mut weights = vec![0.0f32; top_k];
+        let mut out = vec![0.0f32; hidden];
+        let mut gate_up = vec![0.0f32; 2 * moe];
+        let mut act = vec![0.0f32; moe];
+        let mut expert_out = vec![0.0f32; hidden];
+        let mut up = vec![0.0f32; moe];
+        let mut gate = vec![0.0f32; moe];
+        let mut scratch = MoeScratch {
+            logits: &mut logits,
+            indices: &mut indices,
+            weights: &mut weights,
+            out: &mut out,
+            gate_up: &mut gate_up,
+            act: &mut act,
+            expert_out: &mut expert_out,
+            up: &mut up,
+            gate: &mut gate,
+        };
+        moe_block(
+            block,
+            hidden,
+            &x,
+            &mut quant_q16,
+            &mut quant_scales,
+            &mut scratch,
+        )
+        .expect("moe_block");
+        out
+    };
+
+    let got = run(&native_block);
+    let want = run(&dense_block);
+    for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() <= 1e-5, "dim {i}: got {g}, want {w}");
+    }
+}
+
+/// Times a routed block over a prefill chunk both ways: one token at a
+/// time, and grouped by expert. Run with
+/// `cargo test --release -p mantle-engine --lib bench_moe_block_seq -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing benchmark"]
+fn bench_moe_block_seq() {
+    let experts = 32usize;
+    let top_k = 8usize;
+    let hidden = 512usize;
+    let moe = 512usize;
+    let seq = 64usize;
+
+    let gu_codes = vec![0x31u8; experts * 2 * moe * hidden / 2];
+    let gu_scales = vec![0x38u8; experts * 2 * moe * hidden / 16];
+    let gu_factors = vec![0.5f32; experts];
+    let gu_payload = mcf::encode_native_experts(
+        ExpertFormat::NvFp4,
+        &[experts as u64, (2 * moe) as u64, hidden as u64],
+        &gu_codes,
+        &gu_scales,
+        Some(&gu_factors),
+    )
+    .expect("encode gate_up");
+    let dn_codes = vec![0x38u8; experts * hidden * moe];
+    let dn_scales = vec![127u8; experts * hidden * moe / 32];
+    let dn_payload = mcf::encode_native_experts(
+        ExpertFormat::MxFp8,
+        &[experts as u64, hidden as u64, moe as u64],
+        &dn_codes,
+        &dn_scales,
+        None,
+    )
+    .expect("encode down");
+    let block = MoELayer {
+        router: Weight::Dense {
+            name: "router".to_string(),
+            mat: Mat::from_owned(experts, hidden, DType::F32, synthetic_f32(experts, hidden))
+                .expect("router"),
+        },
+        expert_bias: LoadedVec {
+            name: "bias".to_string(),
+            dtype: DType::F32,
+            values: vec![0.0f32; experts],
+        },
+        shared: None,
+        experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
+            gate_up: StackedMat::Native(
+                NativeExpertMat::from_owned(DType::NVFP4, [experts, 2 * moe, hidden], gu_payload)
+                    .expect("native gate_up"),
+            ),
+            down: StackedMat::Native(
+                NativeExpertMat::from_owned(DType::MXFP8, [experts, hidden, moe], dn_payload)
+                    .expect("native down"),
+            ),
+            experts,
+            intermediate: moe,
+        })),
+        activation: MoEActivation::Silu,
+        router_score: mantle_ops::routing::RouterScore::FastSigmoid,
+        top_k,
+        route_scale: 1.0,
+        norm_eps: 0.0,
+    };
+
+    let mut x_seq = vec![0.0f32; seq * hidden];
+    for (index, value) in x_seq.iter_mut().enumerate() {
+        *value = ((index % 29) as f32 * 0.05 - 0.7).sin();
+    }
+    let mut grouped = vec![0.0f32; seq * hidden];
+
+    let mut best_token = f64::MAX;
+    let mut best_grouped = f64::MAX;
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        run_moe_seq(&block, &x_seq, seq, experts, top_k, hidden);
+        best_token = best_token.min(start.elapsed().as_secs_f64() * 1e3);
+
+        let start = std::time::Instant::now();
+        moe_block_seq(&block, hidden, &x_seq, &mut grouped).expect("grouped block");
+        best_grouped = best_grouped.min(start.elapsed().as_secs_f64() * 1e3);
+    }
+    println!(
+        "{seq} tokens, {top_k}/{experts} experts, hidden {hidden}, moe {moe}: \
+             per token {best_token:.2} ms, grouped {best_grouped:.2} ms, \
+             {:.2}x",
+        best_token / best_grouped
+    );
+}
+
+/// Grouped prefill against the per-token block on native experts: the same
+/// selection, and each row's dot only reassociated.
+#[test]
+fn moe_block_seq_matches_the_token_path_for_native_experts() {
+    let experts = 4usize;
+    let top_k = 2usize;
+    let hidden = 32usize;
+    let moe = 32usize;
+    let seq = 6usize;
+
+    let gu_codes: Vec<u8> = (0..experts * 2 * moe * hidden / 2)
+        .map(|i| (((i * 3 + 1) & 0x0F) << 4) as u8 | ((i * 5 + 2) & 0x0F) as u8)
+        .collect();
+    let gu_scales = vec![0x38u8; experts * 2 * moe * hidden / 16];
+    let gu_factors: Vec<f32> = (0..experts).map(|e| 1.0 - 0.1 * e as f32).collect();
+    let gu_payload = mcf::encode_native_experts(
+        ExpertFormat::NvFp4,
+        &[experts as u64, (2 * moe) as u64, hidden as u64],
+        &gu_codes,
+        &gu_scales,
+        Some(&gu_factors),
+    )
+    .expect("encode gate_up");
+
+    // Positions 3 and 5 repeat earlier rows, so at least one expert is
+    // visited for a group of three or more tokens.
+    let mut x_seq = vec![0.0f32; seq * hidden];
+    for position in 0..seq {
+        let seed = position % 3;
+        for col in 0..hidden {
+            x_seq[position * hidden + col] =
+                (((seed * 7 + col * 5) % 23) as f32 * 0.037 - 0.4).sin();
+        }
+    }
+
+    // The published container mixes formats across layers, so the down
+    // projection is gated in both, and the shared expert (an always-on dense
+    // expert the routed output accumulates onto) is gated as well.
+    for (down_format, with_shared) in [
+        (ExpertFormat::NvFp4, false),
+        (ExpertFormat::MxFp8, false),
+        (ExpertFormat::NvFp4, true),
+    ] {
+        let (dn_payload, dn_dtype) = match down_format {
+            ExpertFormat::NvFp4 => (
+                {
+                    let codes: Vec<u8> = (0..experts * hidden * moe / 2)
+                        .map(|i| (((i * 7 + 3) & 0x0F) << 4) as u8 | ((i * 11 + 1) & 0x0F) as u8)
+                        .collect();
+                    let scales = vec![0x30u8; experts * hidden * moe / 16];
+                    let factors: Vec<f32> = (0..experts).map(|e| 0.75 + 0.05 * e as f32).collect();
+                    mcf::encode_native_experts(
+                        ExpertFormat::NvFp4,
+                        &[experts as u64, hidden as u64, moe as u64],
+                        &codes,
+                        &scales,
+                        Some(&factors),
+                    )
+                    .expect("encode down")
+                },
+                DType::NVFP4,
+            ),
+            ExpertFormat::MxFp8 => (
+                {
+                    let codes: Vec<u8> = (0..experts * hidden * moe)
+                        .map(|i| match i % 4 {
+                            0 => 0x38,
+                            1 => 0x40,
+                            2 => 0xb8,
+                            _ => 0x30,
+                        })
+                        .collect();
+                    let scales: Vec<u8> = (0..experts * hidden * moe / 32)
+                        .map(|i| 125 + (i % 5) as u8)
+                        .collect();
+                    mcf::encode_native_experts(
+                        ExpertFormat::MxFp8,
+                        &[experts as u64, hidden as u64, moe as u64],
+                        &codes,
+                        &scales,
+                        None,
+                    )
+                    .expect("encode down")
+                },
+                DType::MXFP8,
+            ),
+        };
+
+        let shared = with_shared.then(|| {
+            let dense = |name: &str, rows: usize, cols: usize| Weight::Dense {
+                name: name.to_string(),
+                mat: Mat::from_owned(rows, cols, DType::F32, synthetic_f32(rows, cols))
+                    .expect("shared expert weight"),
+            };
+            crate::runtime::MoEShared {
+                up: dense("shared_up", moe, hidden),
+                gate: dense("shared_gate", moe, hidden),
+                down: dense("shared_down", hidden, moe),
+                intermediate: moe,
+            }
+        });
+
+        let block = MoELayer {
+            router: Weight::Dense {
+                name: "router".to_string(),
+                mat: Mat::from_owned(experts, hidden, DType::F32, synthetic_f32(experts, hidden))
+                    .expect("router"),
+            },
+            expert_bias: LoadedVec {
+                name: "bias".to_string(),
+                dtype: DType::F32,
+                values: vec![0.0f32; experts],
+            },
+            shared,
+            experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
+                gate_up: StackedMat::Native(
+                    NativeExpertMat::from_owned(
+                        DType::NVFP4,
+                        [experts, 2 * moe, hidden],
+                        gu_payload.clone(),
+                    )
+                    .expect("native gate_up"),
+                ),
+                down: StackedMat::Native(
+                    NativeExpertMat::from_owned(
+                        dn_dtype,
+                        [experts, hidden, moe],
+                        dn_payload.clone(),
+                    )
+                    .expect("native down"),
+                ),
+                experts,
+                intermediate: moe,
+            })),
+            activation: MoEActivation::Silu,
+            router_score: mantle_ops::routing::RouterScore::FastSigmoid,
+            top_k,
+            route_scale: 1.0,
+            norm_eps: 0.0,
+        };
+
+        let (want, ..) = run_moe_seq(&block, &x_seq, seq, experts, top_k, hidden);
+        let mut got = vec![0.0f32; seq * hidden];
+        moe_block_seq(&block, hidden, &x_seq, &mut got).expect("grouped block");
+
+        // Relative to the block's own magnitude: MXFP8 carries values up to
+        // 448 * 2^scale, where f32 reassociation is larger in absolute terms
+        // than it is for the NVFP4 fixture.
+        let magnitude = want.iter().fold(1.0f32, |acc, value| acc.max(value.abs()));
+        let mut worst = 0.0f32;
+        for (a, b) in got.iter().zip(&want) {
+            worst = worst.max((a - b).abs());
+        }
+        println!(
+            "grouped vs token path ({down_format:?}, shared {with_shared}): \
+                 {worst:e} over magnitude {magnitude:e}"
+        );
+        assert!(
+            worst <= 1e-6 * magnitude,
+            "grouped block diverges by {worst:e} over magnitude {magnitude:e} \
+                 with {down_format:?} down, shared {with_shared}"
+        );
+    }
+}
+
+/// `cargo test --release -p mantle-engine --lib bench_native_expert_matvec -- --ignored --nocapture`
+#[test]
+#[ignore = "timing benchmark"]
+fn bench_native_expert_matvec() {
+    let experts = 1usize;
+    let rows = 2304usize;
+    let cols = 1152usize;
+    let x: Vec<f32> = (0..cols).map(|i| (i % 17) as f32 * 0.05).collect();
+
+    for (format, dtype) in [
+        (ExpertFormat::NvFp4, DType::NVFP4),
+        (ExpertFormat::MxFp8, DType::MXFP8),
+    ] {
+        let (codes, scales, factors) = match format {
+            ExpertFormat::NvFp4 => (
+                vec![0x31u8; experts * rows * cols / 2],
+                vec![0x38u8; experts * rows * cols / 16],
+                Some(vec![1.0f32]),
+            ),
+            ExpertFormat::MxFp8 => (
+                vec![0x38u8; experts * rows * cols],
+                vec![127u8; experts * rows * cols / 32],
+                None,
+            ),
+        };
+        let payload = mcf::encode_native_experts(
+            format,
+            &[experts as u64, rows as u64, cols as u64],
+            &codes,
+            &scales,
+            factors.as_deref(),
+        )
+        .expect("encode");
+        let mat = NativeExpertMat::from_owned(dtype, [experts, rows, cols], payload).expect("mat");
+        let mut dst = vec![0.0f32; rows];
+        for _ in 0..10 {
+            native_expert_matvec(&mut dst, &mat, 0, &x, "bench").expect("warmup");
+        }
+        let iters = 100usize;
+        let start = std::time::Instant::now();
+        for _ in 0..iters {
+            native_expert_matvec(
+                std::hint::black_box(&mut dst),
+                &mat,
+                0,
+                std::hint::black_box(&x),
+                "bench",
+            )
+            .expect("bench");
+        }
+        let us = start.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        println!("{format:?} ({rows}x{cols}): {us:.1} us/call");
+    }
+}

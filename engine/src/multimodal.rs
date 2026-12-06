@@ -10,10 +10,13 @@
 use std::fmt;
 
 use mantle_audio::{FeatureExtractor, decode_wav};
+use mantle_ops::activations::{exact_silu, gelu_exact};
+use mantle_ops::norm::rms_norm;
 use mantle_ops::vision::{process_images, process_video_frames};
 
+use crate::forward::{ForwardError, MatvecScratch, linear};
 use crate::loader::LoadError;
-use crate::runtime::{Instance, Tower};
+use crate::runtime::{Instance, Tower, Weight};
 use crate::vision::VisionConfig;
 
 /// The media a request carries, in the order the caller read it.
@@ -315,4 +318,73 @@ fn push_video(
         push(expanded, config.vision_end_token_id, None);
     }
     Ok(())
+}
+
+/// Pre-norm SwiGLU feed-forward shared by multimodal encoder towers:
+/// `w2(silu(w1(x)) * w3(x))` with residual add into `h`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tower_feed_forward(
+    w1: &Weight,
+    w2: &Weight,
+    w3: &Weight,
+    ffn_norm: &[f32],
+    norm_eps: f32,
+    hidden: usize,
+    ffn: usize,
+    h: &mut [f32],
+    scratch: &mut MatvecScratch,
+) -> Result<(), ForwardError> {
+    let tokens = h.len() / hidden;
+    let mut normed = vec![0.0f32; hidden];
+    let mut up = vec![0.0f32; ffn];
+    let mut gate = vec![0.0f32; ffn];
+    let mut down = vec![0.0f32; hidden];
+    for t in 0..tokens {
+        rms_norm(
+            &mut normed,
+            &h[t * hidden..(t + 1) * hidden],
+            ffn_norm,
+            norm_eps,
+        );
+        linear(&mut up, w1, &normed, scratch)?;
+        linear(&mut gate, w3, &normed, scratch)?;
+        for i in 0..ffn {
+            up[i] = gate[i] * exact_silu(up[i]);
+        }
+        linear(&mut down, w2, &up, scratch)?;
+        for d in 0..hidden {
+            h[t * hidden + d] += down[d];
+        }
+    }
+    Ok(())
+}
+
+/// Two-layer GELU MLP projector shared by multimodal encoder towers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tower_mlp_project(
+    linear1: &Weight,
+    linear1_bias: Option<&[f32]>,
+    linear2: &Weight,
+    linear2_bias: Option<&[f32]>,
+    hidden_dim: usize,
+    out_dim: usize,
+    input: &[f32],
+    scratch: &mut MatvecScratch,
+) -> Result<Vec<f32>, ForwardError> {
+    let mut projected = vec![0.0f32; hidden_dim];
+    linear(&mut projected, linear1, input, scratch)?;
+    for (index, value) in projected.iter_mut().enumerate() {
+        if let Some(bias) = linear1_bias {
+            *value += bias[index];
+        }
+        *value = gelu_exact(*value);
+    }
+    let mut out = vec![0.0f32; out_dim];
+    linear(&mut out, linear2, &projected, scratch)?;
+    if let Some(bias) = linear2_bias {
+        for (value, bias) in out.iter_mut().zip(bias) {
+            *value += *bias;
+        }
+    }
+    Ok(out)
 }

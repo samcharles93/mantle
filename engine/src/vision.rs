@@ -20,7 +20,6 @@
 use std::fmt;
 
 use mantle_model::{HFConfig, ProcessorConfig};
-use mantle_ops::activations::{exact_silu, gelu_exact};
 use mantle_ops::attention::{EncoderAttentionGeometry, EncoderAttentionInputs, encoder_attention};
 use mantle_ops::conv::{Conv2dGeometry, conv2d_3x3};
 use mantle_ops::norm::{layer_norm, rms_norm};
@@ -1069,34 +1068,17 @@ impl VisionTower {
         h: &mut [f32],
         scratch: &mut MatvecScratch,
     ) -> Result<(), VisionError> {
-        let cfg = &self.cfg;
-        let hidden = cfg.hidden_size;
-        let ffn = cfg.intermediate_size;
-        let patches = h.len() / hidden;
-        let mut ffn_in = vec![0.0f32; patches * hidden];
-        for patch in 0..patches {
-            rms_norm(
-                &mut ffn_in[patch * hidden..(patch + 1) * hidden],
-                &h[patch * hidden..(patch + 1) * hidden],
-                &layer.ffn_norm.values,
-                cfg.norm_eps,
-            );
-        }
-        let mut up = vec![0.0f32; ffn];
-        let mut gate = vec![0.0f32; ffn];
-        let mut down = vec![0.0f32; hidden];
-        for patch in 0..patches {
-            let x = &ffn_in[patch * hidden..(patch + 1) * hidden];
-            linear(&mut up, &layer.w1, x, scratch)?;
-            linear(&mut gate, &layer.w3, x, scratch)?;
-            for i in 0..ffn {
-                up[i] = gate[i] * exact_silu(up[i]);
-            }
-            linear(&mut down, &layer.w2, &up, scratch)?;
-            for d in 0..hidden {
-                h[patch * hidden + d] += down[d];
-            }
-        }
+        crate::multimodal::tower_feed_forward(
+            &layer.w1,
+            &layer.w2,
+            &layer.w3,
+            &layer.ffn_norm.values,
+            self.cfg.norm_eps,
+            self.cfg.hidden_size,
+            self.cfg.intermediate_size,
+            h,
+            scratch,
+        )?;
         Ok(())
     }
 
@@ -1106,22 +1088,22 @@ impl VisionTower {
     /// The activation is exact GELU whatever `projector_hidden_act` says, which
     /// is what the reference implementation does.
     fn project(&self, block: &[f32], scratch: &mut MatvecScratch) -> Result<Vec<f32>, VisionError> {
-        let cfg = &self.cfg;
-        let mut projected = vec![0.0f32; cfg.projector_hidden_size];
-        linear(&mut projected, &self.projector.linear1, block, scratch)?;
-        for (index, value) in projected.iter_mut().enumerate() {
-            if let Some(bias) = &self.projector.linear1_bias {
-                *value += bias.values[index];
-            }
-            *value = gelu_exact(*value);
-        }
-        let mut out = vec![0.0f32; cfg.text_hidden_size];
-        linear(&mut out, &self.projector.linear2, &projected, scratch)?;
-        if let Some(bias) = &self.projector.linear2_bias {
-            for (value, bias) in out.iter_mut().zip(&bias.values) {
-                *value += *bias;
-            }
-        }
+        let out = crate::multimodal::tower_mlp_project(
+            &self.projector.linear1,
+            self.projector
+                .linear1_bias
+                .as_ref()
+                .map(|b| b.values.as_slice()),
+            &self.projector.linear2,
+            self.projector
+                .linear2_bias
+                .as_ref()
+                .map(|b| b.values.as_slice()),
+            self.cfg.projector_hidden_size,
+            self.cfg.text_hidden_size,
+            block,
+            scratch,
+        )?;
         Ok(out)
     }
 }

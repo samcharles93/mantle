@@ -21,7 +21,7 @@ use std::fmt;
 
 use mantle_audio::FeatureExtractorConfig;
 use mantle_model::{HFConfig, ProcessorConfig};
-use mantle_ops::activations::{exact_silu, gelu_exact};
+use mantle_ops::activations::exact_silu;
 use mantle_ops::attention::{
     AttentionMask, CachedAttentionGeometry, CachedAttentionInputs, cached_attention,
 };
@@ -871,7 +871,17 @@ impl AudioTower {
                     scratch,
                 )?;
             }
-            self.feed_forward(layer, &mut h, tokens, &mut normed, scratch)?;
+            crate::multimodal::tower_feed_forward(
+                &layer.w1,
+                &layer.w2,
+                &layer.w3,
+                &layer.ffn_norm.values,
+                self.cfg.norm_eps,
+                self.cfg.hidden_size,
+                self.cfg.ffn_dim,
+                &mut h,
+                scratch,
+            )?;
         }
         let mut out = vec![0.0f32; tokens * hidden];
         for t in 0..tokens {
@@ -1073,41 +1083,6 @@ impl AudioTower {
         Ok(())
     }
 
-    /// The pre-norm SwiGLU feed-forward: `w2(silu(w1(x)) * w3(x))`.
-    fn feed_forward(
-        &self,
-        layer: &TowerLayer,
-        h: &mut [f32],
-        tokens: usize,
-        normed: &mut [f32],
-        scratch: &mut MatvecScratch,
-    ) -> Result<(), AudioError> {
-        let cfg = &self.cfg;
-        let hidden = cfg.hidden_size;
-        let ffn = cfg.ffn_dim;
-        let mut up = vec![0.0f32; ffn];
-        let mut gate = vec![0.0f32; ffn];
-        let mut down = vec![0.0f32; hidden];
-        for t in 0..tokens {
-            rms_norm(
-                normed,
-                &h[t * hidden..(t + 1) * hidden],
-                &layer.ffn_norm.values,
-                cfg.norm_eps,
-            );
-            linear(&mut up, &layer.w1, normed, scratch)?;
-            linear(&mut gate, &layer.w3, normed, scratch)?;
-            for i in 0..ffn {
-                up[i] = gate[i] * exact_silu(up[i]);
-            }
-            linear(&mut down, &layer.w2, &up, scratch)?;
-            for d in 0..hidden {
-                h[t * hidden + d] += down[d];
-            }
-        }
-        Ok(())
-    }
-
     /// The projector: LayerNorm, `linear_1`, exact GELU, `linear_2`.
     fn project(&self, x: &[f32], scratch: &mut MatvecScratch) -> Result<Vec<f32>, AudioError> {
         let cfg = &self.cfg;
@@ -1121,16 +1096,16 @@ impl AudioTower {
             &self.projector.norm_b.values,
             PROJECTOR_LAYER_NORM_EPS,
         );
-        let mut projected = vec![0.0f32; out_dim];
-        linear(&mut projected, &self.projector.linear1, &normed, scratch)?;
-        for (i, value) in projected.iter_mut().enumerate() {
-            *value = gelu_exact(*value + self.projector.linear1_bias.values[i]);
-        }
-        let mut out = vec![0.0f32; out_dim];
-        linear(&mut out, &self.projector.linear2, &projected, scratch)?;
-        for (i, value) in out.iter_mut().enumerate() {
-            *value += self.projector.linear2_bias.values[i];
-        }
+        let out = crate::multimodal::tower_mlp_project(
+            &self.projector.linear1,
+            Some(&self.projector.linear1_bias.values),
+            &self.projector.linear2,
+            Some(&self.projector.linear2_bias.values),
+            out_dim,
+            out_dim,
+            &normed,
+            scratch,
+        )?;
         Ok(out)
     }
 }
