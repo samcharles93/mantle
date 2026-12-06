@@ -895,6 +895,7 @@ impl<'a> DecodedWeights<'a> {
         match self {
             Self::K6(w) => matvec_k6(dst, w, blocks_per_row, x, cols),
             Self::Nq4(w) => matvec_nq4_prepared(dst, w, blocks_per_row, x, cols, planes),
+            Self::Tq(w) => matvec_tq(dst, w, blocks_per_row, x, cols),
         }
     }
 
@@ -1906,7 +1907,7 @@ mod tests {
     /// alone would miss a decoder bug), then the matvec bit for bit. Groups of
     /// 64 and 128 make one scale span several blocks.
     #[test]
-    fn matvec_nq4_matches_the_cache_it_replaces() {
+    fn matvec_nq4_matches_cached_matvec() {
         use crate::gemm::layout::quant_layout;
         use crate::gemm::quant::{QuantMat, build_quant_cache};
         let (rows, cols) = (37usize, 512usize);
