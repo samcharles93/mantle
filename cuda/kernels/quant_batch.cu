@@ -1,6 +1,8 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <type_traits>
+#include "nq4_lut.h"
 
 // Batched quantized matvec (GEMM) kernels supporting three on-device weight
 // layouts:
@@ -11,8 +13,10 @@
 //     6-bit sub-scales (u6 / 32.0f).
 //   - Q4RawWeights (quantMatFormatQ4Raw): packed 4-bit two's-complement nibbles
 //     (16 bytes per 32-element block) + f16 block scales.
+//   - Nq4RawWeights (nq4): 16-byte blocks of 4-bit indices into the nq4 level
+//     table + one bf16 scale per group of 32, 64 or 128 columns.
 //
-// All three layouts unpack into identical int8 weight tiles and f32 per-block
+// All four layouts unpack into identical int8 weight tiles and f32 per-block
 // scales in shared memory, so every kernel (f32 activations, single-term dp4a,
 // single-term sm_80+ MMA, and two-term 14-bit hi/lo sm_80+ MMA) produces
 // bit-identical results across raw K4/Q4 and cached-int8 without allocating a
@@ -54,6 +58,13 @@ struct Q4RawWeights {
     const uint16_t* scalesF16;
 };
 
+struct Nq4RawWeights {
+    const uint8_t* q;
+    const uint16_t* scalesBf16;
+    int groupsPerRow;
+    int groupShift; // log2(group / 32): blocks per scale group
+};
+
 __device__ __forceinline__ float qb_f16_to_f32(uint16_t raw) {
     return __half2float(__ushort_as_half(raw));
 }
@@ -70,34 +81,6 @@ __device__ __forceinline__ void qb_unpack_s4x8_to_s8x8(uint32_t w, uint32_t& out
     const uint32_t p1 = __byte_perm(e, o, 0x7362);
     out0 = (p0 + 0x78787878u) ^ 0x80808080u;
     out1 = (p1 + 0x78787878u) ^ 0x80808080u;
-}
-
-__device__ __forceinline__ void qb_zero_block32(int8_t* dst32) {
-    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-    *reinterpret_cast<uint4*>(dst32) = z;
-    *reinterpret_cast<uint4*>(dst32 + 16) = z;
-}
-
-__device__ __forceinline__ void qb_unpack_block4(const uint8_t* __restrict__ src16, int8_t* dst32) {
-    uint4 qv;
-    if ((reinterpret_cast<uintptr_t>(src16) & 15) == 0) {
-        qv = __ldg(reinterpret_cast<const uint4*>(src16));
-    } else {
-        auto loadU32 = [&](int off) -> uint32_t {
-            return (uint32_t)__ldg(src16 + off) |
-                   ((uint32_t)__ldg(src16 + off + 1) << 8) |
-                   ((uint32_t)__ldg(src16 + off + 2) << 16) |
-                   ((uint32_t)__ldg(src16 + off + 3) << 24);
-        };
-        qv = make_uint4(loadU32(0), loadU32(4), loadU32(8), loadU32(12));
-    }
-    uint4 lo, hi;
-    qb_unpack_s4x8_to_s8x8(qv.x, lo.x, lo.y);
-    qb_unpack_s4x8_to_s8x8(qv.y, lo.z, lo.w);
-    qb_unpack_s4x8_to_s8x8(qv.z, hi.x, hi.y);
-    qb_unpack_s4x8_to_s8x8(qv.w, hi.z, hi.w);
-    *reinterpret_cast<uint4*>(dst32) = lo;
-    *reinterpret_cast<uint4*>(dst32 + 16) = hi;
 }
 
 __device__ __forceinline__ int qb_swizzle_64(int r, int col) {
@@ -121,6 +104,18 @@ __device__ __forceinline__ void qb_unpack_block4_pair(const uint8_t* __restrict_
     qb_unpack_s4x8_to_s8x8(qv.y, lo.z, lo.w);
     qb_unpack_s4x8_to_s8x8(qv.z, hi.x, hi.y);
     qb_unpack_s4x8_to_s8x8(qv.w, hi.z, hi.w);
+}
+
+__device__ __forceinline__ void qb_unpack_nq4_pair(const uint8_t* __restrict__ src16, uint4& lo, uint4& hi) {
+    const uint4 qv = *reinterpret_cast<const uint4*>(src16);
+    nq4_levels8(qv.x, lo.x, lo.y);
+    nq4_levels8(qv.y, lo.z, lo.w);
+    nq4_levels8(qv.z, hi.x, hi.y);
+    nq4_levels8(qv.w, hi.z, hi.w);
+}
+
+__device__ __forceinline__ float qb_nq4_scale(const Nq4RawWeights& W, size_t row, int gb) {
+    return nq4_bf16_to_f32(__ldg(W.scalesBf16 + row * W.groupsPerRow + (gb >> W.groupShift)));
 }
 
 __device__ __forceinline__ void qb_ldmatrix_x4(unsigned dst[4], const void* smemPtr) {
@@ -157,41 +152,47 @@ __device__ __forceinline__ void load_w_tile(
     }
 }
 
-__device__ __forceinline__ void load_w_tile(
-    const K4RawWeights& W,
-    int8_t wsh[TILE_R][CHUNK + 16],
-    float wsc[TILE_R][CHUNKS_PER_BLOCK + 1],
-    int tid,
-    int mBase,
-    int cBase,
-    int cLen,
-    int rows,
-    int blocksPerRow
-) {
-    const int kb0 = cBase >> 5;
-    for (int idx = tid; idx < TILE_R * CHUNKS_PER_BLOCK; idx += blockDim.x) {
-        const int lrl = idx / CHUNKS_PER_BLOCK;
-        const int b = idx % CHUNKS_PER_BLOCK;
-        const int rr = mBase + lrl;
-        const int gb = kb0 + b;
-        int8_t* dst32 = &wsh[lrl][b * 32];
-        if (rr < rows && gb < blocksPerRow && b * 32 < cLen) {
-            const size_t blk = (size_t)rr * blocksPerRow + gb;
-            const uint8_t u6 = __ldg(W.subScales + blk) & 0x3Fu;
-            const float super = qb_f16_to_f32(__ldg(W.superScales + (size_t)rr * W.superBlocksPerRow + (gb >> 3)));
-            if (super != 0.0f && u6 != 0) {
-                wsc[lrl][b] = super * (static_cast<float>(u6) * (1.0f / 32.0f));
-                qb_unpack_block4(W.q + blk * 16, dst32);
-                continue;
-            }
-        }
-        wsc[lrl][b] = 0.0f;
-        qb_zero_block32(dst32);
-    }
+// The raw 4-bit formats. `qb_fetch_block` reads block `gb` of row `row`: it
+// returns false for a block that contributes nothing (zero scale), and
+// otherwise its f32 scale and its 32 int8 levels in `lo` (elements 0..15) and
+// `hi` (16..31). The tile loaders below are shared by all three.
+template <typename W>
+constexpr bool kRaw4 = false;
+template <>
+constexpr bool kRaw4<K4RawWeights> = true;
+template <>
+constexpr bool kRaw4<Q4RawWeights> = true;
+template <>
+constexpr bool kRaw4<Nq4RawWeights> = true;
+
+__device__ __forceinline__ bool qb_fetch_block(const K4RawWeights& W, int row, int gb, int blocksPerRow, float& scale, uint4& lo, uint4& hi) {
+    const size_t blk = (size_t)row * blocksPerRow + gb;
+    const uint8_t u6 = __ldg(W.subScales + blk) & 0x3Fu;
+    const float super = qb_f16_to_f32(__ldg(W.superScales + (size_t)row * W.superBlocksPerRow + (gb >> 3)));
+    if (super == 0.0f || u6 == 0) return false;
+    scale = super * (static_cast<float>(u6) * (1.0f / 32.0f));
+    qb_unpack_block4_pair(W.q + blk * 16, lo, hi);
+    return true;
 }
 
+__device__ __forceinline__ bool qb_fetch_block(const Q4RawWeights& W, int row, int gb, int blocksPerRow, float& scale, uint4& lo, uint4& hi) {
+    const size_t blk = (size_t)row * blocksPerRow + gb;
+    const float sc = qb_f16_to_f32(__ldg(W.scalesF16 + blk));
+    if (sc == 0.0f) return false;
+    scale = sc;
+    qb_unpack_block4_pair(W.q + blk * 16, lo, hi);
+    return true;
+}
+
+__device__ __forceinline__ bool qb_fetch_block(const Nq4RawWeights& W, int row, int gb, int blocksPerRow, float& scale, uint4& lo, uint4& hi) {
+    scale = qb_nq4_scale(W, row, gb);
+    qb_unpack_nq4_pair(W.q + ((size_t)row * blocksPerRow + gb) * 16, lo, hi);
+    return true;
+}
+
+template <typename RawW, typename = std::enable_if_t<kRaw4<RawW>>>
 __device__ __forceinline__ void load_w_tile(
-    const Q4RawWeights& W,
+    const RawW& W,
     int8_t wsh[TILE_R][CHUNK + 16],
     float wsc[TILE_R][CHUNKS_PER_BLOCK + 1],
     int tid,
@@ -207,18 +208,15 @@ __device__ __forceinline__ void load_w_tile(
         const int b = idx % CHUNKS_PER_BLOCK;
         const int rr = mBase + lrl;
         const int gb = kb0 + b;
-        int8_t* dst32 = &wsh[lrl][b * 32];
+        uint4 lo = make_uint4(0, 0, 0, 0);
+        uint4 hi = make_uint4(0, 0, 0, 0);
+        float scale = 0.0f;
         if (rr < rows && gb < blocksPerRow && b * 32 < cLen) {
-            const size_t blk = (size_t)rr * blocksPerRow + gb;
-            const float sc = qb_f16_to_f32(__ldg(W.scalesF16 + blk));
-            if (sc != 0.0f) {
-                wsc[lrl][b] = sc;
-                qb_unpack_block4(W.q + blk * 16, dst32);
-                continue;
-            }
+            if (!qb_fetch_block(W, rr, gb, blocksPerRow, scale, lo, hi)) scale = 0.0f;
         }
-        wsc[lrl][b] = 0.0f;
-        qb_zero_block32(dst32);
+        wsc[lrl][b] = scale;
+        *reinterpret_cast<uint4*>(&wsh[lrl][b * 32]) = lo;
+        *reinterpret_cast<uint4*>(&wsh[lrl][b * 32 + 16]) = hi;
     }
 }
 
@@ -529,9 +527,10 @@ __device__ __forceinline__ void load_mma_w_stage(
     }
 }
 
-template <int BM, int BK, int KB, int LDS, int THREADS, bool Swiz64 = false>
+template <int BM, int BK, int KB, int LDS, int THREADS, bool Swiz64 = false, typename RawW,
+          typename = std::enable_if_t<kRaw4<RawW>>>
 __device__ __forceinline__ void load_mma_w_stage(
-    const K4RawWeights& W,
+    const RawW& W,
     int8_t ws[BM][LDS],
     float wsc[BM][KB],
     int tid,
@@ -553,50 +552,7 @@ __device__ __forceinline__ void load_mma_w_stage(
         uint4 hi = make_uint4(0, 0, 0, 0);
         float scale = 0.0f;
         if (gr < rows && gb < blocksPerRow) {
-            const size_t blk = (size_t)gr * blocksPerRow + gb;
-            const uint8_t u6 = __ldg(W.subScales + blk) & 0x3Fu;
-            const float super = qb_f16_to_f32(__ldg(W.superScales + (size_t)gr * W.superBlocksPerRow + (gb >> 3)));
-            if (super != 0.0f && u6 != 0) {
-                scale = super * (static_cast<float>(u6) * (1.0f / 32.0f));
-                qb_unpack_block4_pair(W.q + blk * 16, lo, hi);
-            }
-        }
-        wsc[r][j] = scale;
-        *reinterpret_cast<uint4*>(&ws[r][off0]) = lo;
-        *reinterpret_cast<uint4*>(&ws[r][off1]) = hi;
-    }
-}
-
-template <int BM, int BK, int KB, int LDS, int THREADS, bool Swiz64 = false>
-__device__ __forceinline__ void load_mma_w_stage(
-    const Q4RawWeights& W,
-    int8_t ws[BM][LDS],
-    float wsc[BM][KB],
-    int tid,
-    int mBase,
-    int kb0,
-    int rows,
-    int cols,
-    int blocksPerRow
-) {
-    (void)cols;
-    for (int c = tid; c < BM * KB; c += THREADS) {
-        const int r = c / KB;
-        const int j = c % KB;
-        const int gr = mBase + r;
-        const int gb = kb0 + j;
-        const int off0 = Swiz64 ? qb_swizzle_64(r, j * 32) : (j * 32);
-        const int off1 = Swiz64 ? qb_swizzle_64(r, j * 32 + 16) : (j * 32 + 16);
-        uint4 lo = make_uint4(0, 0, 0, 0);
-        uint4 hi = make_uint4(0, 0, 0, 0);
-        float scale = 0.0f;
-        if (gr < rows && gb < blocksPerRow) {
-            const size_t blk = (size_t)gr * blocksPerRow + gb;
-            const float sc = qb_f16_to_f32(__ldg(W.scalesF16 + blk));
-            if (sc != 0.0f) {
-                scale = sc;
-                qb_unpack_block4_pair(W.q + blk * 16, lo, hi);
-            }
+            if (!qb_fetch_block(W, gr, gb, blocksPerRow, scale, lo, hi)) scale = 0.0f;
         }
         wsc[r][j] = scale;
         *reinterpret_cast<uint4*>(&ws[r][off0]) = lo;
@@ -1274,6 +1230,59 @@ __host__ int mantleCudaQuantMatVecQ4BatchMMAHilo(
         return cudaErrorInvalidValue;
     }
     return launchBatchMMAHilo(Q4RawWeights{qData, scalesF16}, qData, x, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow, stream);
+}
+
+// --- Raw nq4 batched launchers ---
+//
+// `group` is the scale group in columns (32, 64 or 128). The block data must be
+// 16-byte aligned: the kernels load one block per uint4.
+
+static bool nq4BatchArgsValid(const uint8_t* qData, const uint16_t* scales, int group, int rows, int n, int cols, int blocksPerRow) {
+    return qData && scales && (group == 32 || group == 64 || group == 128) && rows > 0 && n > 0 && cols > 0 &&
+           blocksPerRow > 0 && (reinterpret_cast<uintptr_t>(qData) & 15) == 0;
+}
+
+__host__ int mantleCudaQuantMatVecNq4Batch(
+    const uint8_t* qData,
+    const uint16_t* scalesBf16,
+    int group,
+    const float* x,
+    float* y,
+    int rows,
+    int n,
+    int cols,
+    int blocksPerRow,
+    cudaStream_t stream
+) {
+    if (!x || !y || !nq4BatchArgsValid(qData, scalesBf16, group, rows, n, cols, blocksPerRow)) {
+        return cudaErrorInvalidValue;
+    }
+    const Nq4RawWeights W{qData, scalesBf16, (cols + group - 1) / group, __builtin_ctz(group >> 5)};
+    return launchBatchF32(W, x, y, rows, n, cols, blocksPerRow, stream);
+}
+
+__host__ int mantleCudaQuantMatVecNq4BatchMMAHilo(
+    const uint8_t* qData,
+    const uint16_t* scalesBf16,
+    int group,
+    const float* x,
+    int8_t* xq,
+    float* xsc,
+    int8_t* xq2,
+    float* xsc2,
+    float* y,
+    int rows,
+    int n,
+    int cols,
+    int blocksPerRow,
+    cudaStream_t stream
+) {
+    if (!x || !xq || !xsc || !xq2 || !xsc2 || !y ||
+        !nq4BatchArgsValid(qData, scalesBf16, group, rows, n, cols, blocksPerRow)) {
+        return cudaErrorInvalidValue;
+    }
+    const Nq4RawWeights W{qData, scalesBf16, (cols + group - 1) / group, __builtin_ctz(group >> 5)};
+    return launchBatchMMAHilo(W, qData, x, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow, stream);
 }
 
 } // extern "C"

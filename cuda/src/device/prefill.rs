@@ -56,10 +56,10 @@ use crate::{
     attn_gate_scale, convert_f32_to_bf16_n, deltanet_conv_silu_batch, deltanet_prefill_batch,
     logit_softcap, quant_batch_mma_supported, quant_matvec_cached_batch,
     quant_matvec_cached_batch_mma_hilo, quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo,
-    quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo, rmsnorm, rmsnorm_gated_heads,
-    rmsnorm_rows, scale_add, scale_f32_in_place, shortconv_depthwise_batch, shortconv_state_rotate,
-    silu_mul, split_fused_q_gate, store_kv_f16_row, store_kv_f16_rows,
-    store_kv_pairs_q8_row_broadcast,
+    quant_matvec_nq4_batch, quant_matvec_nq4_batch_mma_hilo, quant_matvec_q4_batch,
+    quant_matvec_q4_batch_mma_hilo, rmsnorm, rmsnorm_gated_heads, rmsnorm_rows, scale_add,
+    scale_f32_in_place, shortconv_depthwise_batch, shortconv_state_rotate, silu_mul,
+    split_fused_q_gate, store_kv_f16_row, store_kv_f16_rows, store_kv_pairs_q8_row_broadcast,
 };
 
 use super::{
@@ -755,6 +755,48 @@ impl Gemm<'_> {
                         self.cuda,
                         primary,
                         scales,
+                        x,
+                        out,
+                        rows,
+                        n,
+                        cols,
+                        blocks_per_row,
+                    )?;
+                }
+            }
+            ResidentLayout::RawNq4 {
+                blocks_per_row,
+                group,
+            } => {
+                let scales = scales_of(weight)?;
+                if self.hilo(
+                    weight,
+                    blocks_per_row,
+                    n,
+                    [primary.address(), xq.address(), xq2.address()],
+                ) {
+                    quant_matvec_nq4_batch_mma_hilo(
+                        self.cuda,
+                        primary,
+                        scales,
+                        group,
+                        x,
+                        xq,
+                        xsc,
+                        xq2,
+                        xsc2,
+                        out,
+                        rows,
+                        n,
+                        cols,
+                        blocks_per_row,
+                    )?;
+                } else {
+                    quant_matvec_nq4_batch(
+                        self.cuda,
+                        primary,
+                        scales,
+                        group,
                         x,
                         out,
                         rows,
