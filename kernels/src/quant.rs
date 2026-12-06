@@ -444,12 +444,31 @@ impl<'a> Nq4Weights<'a> {
 /// block expands to the same int8 levels the cache would hold, so the integer
 /// dots and the fold match [`matvec_cached`] exactly while reading 16 bytes a
 /// block instead of 32.
+///
+/// On AVX-VNNI hosts the dots run as `vpdpbusd` over byte planes of the
+/// activation, which this call builds; callers that issue many matvecs against
+/// one activation build them once with [`nq4_planes`] and use
+/// [`matvec_nq4_prepared`].
 pub fn matvec_nq4(
     dst: &mut [f32],
     w: &Nq4Weights<'_>,
     blocks_per_row: usize,
     x: &QuantVec<'_>,
     cols: usize,
+) {
+    let planes = nq4_planes(x, blocks_per_row);
+    matvec_nq4_prepared(dst, w, blocks_per_row, x, cols, planes.as_ref());
+}
+
+/// [`matvec_nq4`] with the activation planes from [`nq4_planes`] for the same
+/// `x`; `None` takes the path that reads `x.q16` directly.
+pub fn matvec_nq4_prepared(
+    dst: &mut [f32],
+    w: &Nq4Weights<'_>,
+    blocks_per_row: usize,
+    x: &QuantVec<'_>,
+    cols: usize,
+    planes: Option<&Nq4Planes>,
 ) {
     let rows = dst.len();
     assert!(
@@ -465,9 +484,11 @@ pub fn matvec_nq4(
         "nq4 scale payload too short"
     );
     #[cfg(target_arch = "x86_64")]
-    if cpu::features().avxvnni {
-        // The byte planes are built once and reused by every row.
-        let planes = nq4_activation_planes(&x.q16[..blocks_per_row * BLOCK]);
+    if let Some(planes) = planes {
+        assert!(
+            planes.0.len() >= blocks_per_row.div_ceil(2) * NQ4_PLANE_PAIR_BYTES,
+            "nq4 activation planes too short"
+        );
         matvec_fold_rows(
             dst,
             blocks_per_row,
@@ -478,16 +499,18 @@ pub fn matvec_nq4(
                 let data_chunk = &w.data[base * NQ4_BLOCK_BYTES..(base + n) * NQ4_BLOCK_BYTES];
                 // `start` is a multiple of MAX_BLOCKS_PER_ROW, so it is even
                 // and a chunk begins on a plane pair.
-                let pairs = &planes[(start / 2) * NQ4_PLANE_PAIR_BYTES..];
+                let pairs = &planes.0[(start / 2) * NQ4_PLANE_PAIR_BYTES..];
                 assert!(pairs.len() >= n.div_ceil(2) * NQ4_PLANE_PAIR_BYTES);
-                // SAFETY: avxvnni detected (implies avx2); `data_chunk` holds
-                // `n` blocks and `pairs` holds a plane pair per two blocks.
+                // SAFETY: planes exist only when avxvnni was detected (implies
+                // avx2); `data_chunk` holds `n` blocks and `pairs` holds a
+                // plane pair per two blocks.
                 unsafe { vnni::dot_nq4_planes(data_chunk, pairs, out_dots) };
             },
             |r, start, b| w.block_scale(r, start + b),
         );
         return;
     }
+    let _ = planes;
     matvec_fold_rows(
         dst,
         blocks_per_row,
@@ -500,6 +523,23 @@ pub fn matvec_nq4(
         },
         |r, start, b| w.block_scale(r, start + b),
     );
+}
+
+/// An activation split into the byte planes the `vpdpbusd` `nq4` kernel reads.
+#[derive(Debug)]
+pub struct Nq4Planes(Vec<u8>);
+
+/// The planes for `x`, or `None` where the host has no AVX-VNNI and
+/// [`matvec_nq4_prepared`] reads `x.q16` instead.
+pub fn nq4_planes(x: &QuantVec<'_>, blocks_per_row: usize) -> Option<Nq4Planes> {
+    #[cfg(target_arch = "x86_64")]
+    if cpu::features().avxvnni {
+        return Some(Nq4Planes(nq4_activation_planes(
+            &x.q16[..blocks_per_row * BLOCK],
+        )));
+    }
+    let _ = (x, blocks_per_row);
+    None
 }
 
 /// Bytes of activation planes per pair of blocks.
@@ -639,6 +679,27 @@ impl<'a> DecodedWeights<'a> {
             Self::K6(w) => matvec_k6(dst, w, blocks_per_row, x, cols),
             Self::Nq4(w) => matvec_nq4(dst, w, blocks_per_row, x, cols),
         }
+    }
+
+    /// [`Self::matvec`] reusing activation planes built once for `x`; only
+    /// `nq4` reads them.
+    pub fn matvec_prepared(
+        &self,
+        dst: &mut [f32],
+        blocks_per_row: usize,
+        x: &QuantVec<'_>,
+        cols: usize,
+        planes: Option<&Nq4Planes>,
+    ) {
+        match self {
+            Self::K6(w) => matvec_k6(dst, w, blocks_per_row, x, cols),
+            Self::Nq4(w) => matvec_nq4_prepared(dst, w, blocks_per_row, x, cols, planes),
+        }
+    }
+
+    /// Whether [`Self::matvec_prepared`] can use planes for this weight.
+    pub fn wants_planes(&self) -> bool {
+        matches!(self, Self::Nq4(_))
     }
 }
 
@@ -960,28 +1021,40 @@ mod vnni {
     use core::arch::asm;
     use core::arch::x86_64::*;
 
-    /// `vpdpwssd` with the VEX encoding.
+    /// Defines a wrapper around one VNNI instruction in its VEX encoding.
     ///
-    /// Rust's `_mm256_dpwssd_epi32` lowers to the EVEX form (`62 ...`), which
-    /// faults on CPUs that have AVX-VNNI but no AVX-512, such as Alder Lake.
-    /// The `{vex}` pseudo-prefix forces the 3-byte VEX encoding (`c4 ...`).
-    /// Verified with `objdump`: this compiles to `vpdpwssd %ymm, %ymm, %ymm`.
-    #[target_feature(enable = "avx2,avxvnni")]
-    unsafe fn dpwssd(acc: __m256i, a: __m256i, b: __m256i) -> __m256i {
-        let mut out = acc;
-        // SAFETY: caller has avx2 and avxvnni; the asm is pure register work
-        // with no memory access and no clobbers beyond its operands.
-        unsafe {
-            asm!(
-                "{{vex}} vpdpwssd {acc}, {a}, {b}",
-                acc = inout(ymm_reg) out,
-                a = in(ymm_reg) a,
-                b = in(ymm_reg) b,
-                options(pure, nomem, nostack),
-            );
-        }
-        out
+    /// Rust's `_mm256_dpwssd_epi32` and `_mm256_dpbusd_epi32` lower to the EVEX
+    /// form (`62 ...`), which faults on CPUs that have AVX-VNNI but no
+    /// AVX-512, such as Alder Lake. The `{vex}` pseudo-prefix forces the VEX
+    /// encoding (`c4 ...`); objdump shows it as `{vex} vpdpwssd %ymm, %ymm,
+    /// %ymm`. The prefix is spelled in this one place so no instruction can
+    /// lose it.
+    macro_rules! vex_vnni {
+        ($name:ident, $op:literal) => {
+            #[target_feature(enable = "avx2,avxvnni")]
+            unsafe fn $name(acc: __m256i, a: __m256i, b: __m256i) -> __m256i {
+                let mut out = acc;
+                // SAFETY: caller has avx2 and avxvnni; the asm is pure
+                // register work with no memory access and no clobbers beyond
+                // its operands.
+                unsafe {
+                    asm!(
+                        concat!("{{vex}} ", $op, " {acc}, {a}, {b}"),
+                        acc = inout(ymm_reg) out,
+                        a = in(ymm_reg) a,
+                        b = in(ymm_reg) b,
+                        options(pure, nomem, nostack),
+                    );
+                }
+                out
+            }
+        };
     }
+
+    // Accumulates signed 16-bit pair products.
+    vex_vnni!(dpwssd, "vpdpwssd");
+    // Accumulates unsigned-byte by signed-byte products.
+    vex_vnni!(dpbusd, "vpdpbusd");
 
     #[inline(always)]
     unsafe fn load_i8x16_as_i16(p: *const i8) -> __m256i {
@@ -1073,25 +1146,6 @@ mod vnni {
                 super::avx2::unpack_k6_i16x32_x4(p)
             })
         }
-    }
-
-    /// `vpdpbusd` with the VEX encoding (`a` unsigned bytes, `b` signed bytes),
-    /// forced for the same reason as [`dpwssd`].
-    #[target_feature(enable = "avx2,avxvnni")]
-    unsafe fn dpbusd(acc: __m256i, a: __m256i, b: __m256i) -> __m256i {
-        let mut out = acc;
-        // SAFETY: caller has avx2 and avxvnni; the asm is pure register work
-        // with no memory access and no clobbers beyond its operands.
-        unsafe {
-            asm!(
-                "{{vex}} vpdpbusd {acc}, {a}, {b}",
-                acc = inout(ymm_reg) out,
-                a = in(ymm_reg) a,
-                b = in(ymm_reg) b,
-                options(pure, nomem, nostack),
-            );
-        }
-        out
     }
 
     /// The dot of two `nq4` blocks (32 data bytes) with their activation

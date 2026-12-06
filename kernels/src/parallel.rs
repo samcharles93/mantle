@@ -143,9 +143,20 @@ pub fn quant_matvec_decoded(
     x: &QuantVec<'_>,
     cols: usize,
 ) {
+    // Every row chunk reads the same activation, so split it once here.
+    let planes = if w.wants_planes() {
+        quant::nq4_planes(x, blocks_per_row)
+    } else {
+        None
+    };
     quant_matvec_rows(dst, blocks_per_row, cols, |out, r0| {
-        w.slice_rows(r0, blocks_per_row)
-            .matvec(out, blocks_per_row, x, cols);
+        w.slice_rows(r0, blocks_per_row).matvec_prepared(
+            out,
+            blocks_per_row,
+            x,
+            cols,
+            planes.as_ref(),
+        );
     });
 }
 
@@ -243,12 +254,17 @@ pub fn quant_matvec_decoded_group<const N: usize>(
     x: &QuantVec<'_>,
     cols: usize,
 ) {
+    let planes = if w.iter().any(DecodedWeights::wants_planes) {
+        quant::nq4_planes(x, blocks_per_row)
+    } else {
+        None
+    };
     quant_matvec_group_with(
         dst,
         blocks_per_row,
         cols,
         |idx, r0| w[idx].slice_rows(r0, blocks_per_row),
-        |sub, out| sub.matvec(out, blocks_per_row, x, cols),
+        |sub, out| sub.matvec_prepared(out, blocks_per_row, x, cols, planes.as_ref()),
     );
 }
 
