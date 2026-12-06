@@ -515,10 +515,10 @@ __global__ void quant_decode_nq4_dp4a_kernel(QuantDecodeNq4SegArray sa,
     s.y[lrow] = total;
 }
 
-// Exact nq4 matvec on f32 activations: the per-element fold of the cached-int8
-// exact kernel (eight lanes per block, four weights each, the block scale
-// folded once, whole blocks with a zero scale skipped, a scalar tail), reading
-// packed nibbles, so its output is bit-identical to that kernel.
+// Exact nq4 matvec on f32 activations: the fold of the cached-int8 exact
+// kernel. Lane l owns element l of every block and accumulates
+// fmaf(scale * level, x, sum) over ascending blocks, skipping zero-scale
+// blocks, then the warp reduces, so the output is bit-identical to it.
 __global__ void quant_matvec_nq4_exact_kernel(
     const uint8_t *__restrict__ q, const uint16_t *__restrict__ scales,
     const float *__restrict__ x, float *__restrict__ y, int rows,
@@ -529,36 +529,17 @@ __global__ void quant_matvec_nq4_exact_kernel(
     return;
   const uint8_t *qrow = q + static_cast<size_t>(row) * blocks_per_row * 16;
   const uint16_t *srow = scales + static_cast<size_t>(row) * groups_per_row;
-  const int full_blocks = min(blocks_per_row, cols >> 5);
   float sum = 0.0f;
-  for (int b = 0; b < full_blocks; b++) {
-    const float s = nq4_bf16_to_f32(__ldg(srow + (b >> gshift)));
-    if (s == 0.0f)
-      continue;
-    if (lane < 8) {
-      const uint32_t packed = *reinterpret_cast<const uint16_t *>(qrow + b * 16 + lane * 2);
-      const uint32_t levels = nq4_levels4(packed);
-      const float4 xv = reinterpret_cast<const float4 *>(x + b * 32)[lane];
-      float dot = static_cast<float>(static_cast<int8_t>(levels)) * xv.x;
-      dot = fmaf(static_cast<float>(static_cast<int8_t>(levels >> 8)), xv.y, dot);
-      dot = fmaf(static_cast<float>(static_cast<int8_t>(levels >> 16)), xv.z, dot);
-      dot = fmaf(static_cast<float>(static_cast<int8_t>(levels >> 24)), xv.w, dot);
-      sum = fmaf(s, dot, sum);
-    }
-  }
-  for (int b = full_blocks; b < blocks_per_row; b++) {
-    const int col_base = b * 32;
-    const int n = min(32, cols - col_base);
-    if (n <= 0)
+  for (int b = 0; b < blocks_per_row; b++) {
+    const int c = b * 32 + lane;
+    if (c >= cols)
       break;
     const float s = nq4_bf16_to_f32(__ldg(srow + (b >> gshift)));
     if (s == 0.0f)
       continue;
-    for (int i = lane; i < n; i += QD_WARP) {
-      const uint32_t byte = __ldg(qrow + b * 16 + (i >> 1));
-      const int8_t qv = static_cast<int8_t>(nq4_levels4((i & 1) ? byte >> 4 : byte));
-      sum = fmaf(s * static_cast<float>(qv), __ldg(x + col_base + i), sum);
-    }
+    const uint32_t byte = __ldg(qrow + b * 16 + (lane >> 1));
+    const int8_t qv = static_cast<int8_t>(nq4_levels4((lane & 1) ? byte >> 4 : byte));
+    sum = fmaf(s * static_cast<float>(qv), __ldg(x + c), sum);
   }
   const float total = qd_warp_reduce_sum(sum);
   if (lane == 0)
@@ -772,8 +753,7 @@ int mantleCudaQuantMatVecNq4F32(const uint8_t *q, const uint16_t *scales,
   if (!q || !scales || !x || !y || rows <= 0 || blocksPerRow <= 0 ||
       cols <= 0 || (group != 32 && group != 64 && group != 128))
     return cudaErrorInvalidValue;
-  if (static_cast<size_t>(blocksPerRow) * QD_BLOCK < static_cast<size_t>(cols) ||
-      (reinterpret_cast<uintptr_t>(x) & 15) != 0)
+  if (static_cast<size_t>(blocksPerRow) * QD_BLOCK < static_cast<size_t>(cols))
     return cudaErrorInvalidValue;
   const int threads = QD_ROWS_PER_BLOCK * QD_WARP;
   const unsigned grid = static_cast<unsigned>(
