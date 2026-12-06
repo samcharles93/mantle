@@ -126,6 +126,11 @@ while continuing to read the rest of the container.
 - FlagTensorDataAligned64 (bit 0): indicates quantized tensor payloads follow the 64-byte internal sub-region alignment
   rules defined in this spec. Files that contain DTypeQ*, DTypeK*, DTypeUQ*, DTypeGQ*, DTypeNQ4 or DTypeTQ tensors MUST set this flag.
 
+All other bits are undefined, and v1 readers ignore them. A reader therefore cannot tell an advisory flag from one
+that changes how bytes are laid out. A future flag that changes layout or meaning MUST come with a major version
+bump, or with a reader-side rule (defined in the same change) that rejects files carrying flags it does not
+understand. It MUST NOT rely on older readers noticing it.
+
 ## Quantization (v1.0)
 
 MCF v1.0 quantization is a performance-focused format that cleanly separates hot-path data (payload) from cold-path
