@@ -3946,9 +3946,9 @@ fn require_device_weight(weight: &Weight, name: &str) -> Result<(), DeviceError>
         }
         | Weight::QuantRaw { name: tensor, mat } => match mat.dtype {
             ModelDType::Q4 | ModelDType::K4 | ModelDType::K6 | ModelDType::Q8 => Ok(()),
-            other if other.is_nq() => Ok(()),
+            other if other.is_nq() || other.is_tq() => Ok(()),
             other => Err(unsupported(format!(
-                "{tensor}: raw quantized dtype {other} is not q4, k4, k6, q8 or nq4"
+                "{tensor}: raw quantized dtype {other} is not q4, k4, k6, q8, nq4 or tq"
             ))),
         },
     }
@@ -4446,9 +4446,10 @@ fn upload_weight(
                 Ok((Cow::Borrowed(&qc.q[..]), Cow::Borrowed(&qc.scales[..])))
             })
         }
-        // The host reads `nq4` from the mapping; the device keeps the int8
-        // levels it decodes to, the layout a host cache would have uploaded.
-        Weight::QuantRaw { mat, .. } if mat.dtype.is_nq() => {
+        // The host reads `nq4` and `tq` from the mapping; the device keeps the
+        // int8 levels they decode to, the layout a host cache would have
+        // uploaded.
+        Weight::QuantRaw { mat, .. } if mat.dtype.is_nq() || mat.dtype.is_tq() => {
             let blocks_per_row = mat.cols.div_ceil(32);
             upload_int8(cuda, weight, mat, cache, blocks_per_row, || {
                 let built = build_quant_cache(&QuantMat {
@@ -4610,8 +4611,12 @@ fn raw_quant_residency(weight: &Weight, mat: &Mat) -> Result<(ResidentLayout, us
                 .ok_or_else(|| quant_error(weight.name(), "k4 size overflows"))?;
             Ok((ResidentLayout::RawK4 { blocks_per_row }, total))
         }
-        // `nq4` is decoded to the same int8 layout at upload.
-        dtype if matches!(dtype, ModelDType::Q8 | ModelDType::K6) || dtype.is_nq() => {
+        // `nq4` and `tq` are decoded to the same int8 layout at upload.
+        dtype
+            if matches!(dtype, ModelDType::Q8 | ModelDType::K6)
+                || dtype.is_nq()
+                || dtype.is_tq() =>
+        {
             let data_bytes = total_blocks
                 .checked_mul(32)
                 .ok_or_else(|| quant_error(weight.name(), "int8 data size overflows"))?;
@@ -5185,6 +5190,7 @@ fn quant_view(weight: &Weight) -> Result<QuantMat<'_>, DeviceError> {
         mat.dtype,
         ModelDType::Q4 | ModelDType::K4 | ModelDType::K6 | ModelDType::Q8
     ) && !mat.dtype.is_nq()
+        && !mat.dtype.is_tq()
     {
         return Err(unsupported(format!(
             "{}: row dequant for dtype {} is outside the device subset",
@@ -5906,6 +5912,27 @@ mod tests {
             assert_raw_int8_upload_matches_cached(
                 dtype,
                 &format!("nq4-{group}"),
+                rows,
+                cols,
+                payload,
+            );
+        }
+    }
+
+    #[test]
+    fn raw_tq_matches_cached_tq_residency_and_uploads() {
+        // 320 columns end in a partial super-block; 256-column groups make
+        // the last scale cover a partial group.
+        for (group, cols) in [(64u32, 64usize), (128, 256), (256, 320)] {
+            let rows = 16;
+            let src: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i % 89) as f32 - 44.0) * 0.05)
+                .collect();
+            let (dtype, payload) =
+                mcf::encode_tq_tensor(&src, rows, cols, group).expect("encode tq");
+            assert_raw_int8_upload_matches_cached(
+                dtype,
+                &format!("tq-{group}"),
                 rows,
                 cols,
                 payload,

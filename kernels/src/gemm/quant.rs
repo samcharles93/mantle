@@ -24,10 +24,11 @@ use crate::gemm::layout::{
 };
 use crate::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
 use crate::quant::{
-    K6_BLOCK_BYTES, K6Weights, NQ4_BLOCK_BYTES, Nq4Weights, decode_k6_row, decode_nq4_row,
+    K6_BLOCK_BYTES, K6Weights, NQ4_BLOCK_BYTES, Nq4Weights, TqWeights, decode_k6_row,
+    decode_nq4_row, decode_tq_row,
 };
 use crate::{cpu, parallel};
-use mcf::{DType, bf16_to_f32, fp16_to_f32};
+use mcf::{DType, TQ_SUPER_BYTES, bf16_to_f32, fp16_to_f32};
 use rayon::prelude::*;
 
 /// Load-time int8 cache, mirroring `core.QuantCache` (`Q`, `Scales`,
@@ -165,12 +166,13 @@ fn raw_q8<'a>(w: &QuantMat<'a>) -> Option<Int8Weights<'a>> {
 }
 
 /// Signed weight source for the cached-style micro-kernels: resident int8
-/// cache, raw `q8` in place, or raw `k6` or `nq4` decoded on the fly per row.
+/// cache, raw `q8` in place, or raw `k6`, `nq4` or `tq` decoded on the fly per row.
 #[derive(Clone, Copy, Debug)]
 enum SignedWeights<'a> {
     Int8(Int8Weights<'a>),
     K6(K6Weights<'a>),
     Nq4(Nq4Weights<'a>),
+    Tq(TqWeights<'a>),
 }
 
 impl<'a> SignedWeights<'a> {
@@ -201,6 +203,7 @@ impl<'a> SignedWeights<'a> {
             SignedWeights::Int8(_) => unreachable!("int8 weights are read in place"),
             SignedWeights::K6(w) => decode_k6_row(q, s, w, i, blocks),
             SignedWeights::Nq4(w) => decode_nq4_row(q, s, w, i, blocks),
+            SignedWeights::Tq(w) => decode_tq_row(q, s, w, i, blocks),
         }
     }
 }
@@ -253,6 +256,45 @@ fn signed_weights<'a>(w: &QuantMat<'a>) -> Option<SignedWeights<'a>> {
         .map(SignedWeights::Int8)
         .or_else(|| raw_k6(w).map(SignedWeights::K6))
         .or_else(|| raw_nq4(w).map(SignedWeights::Nq4))
+        .or_else(|| raw_tq(w).map(SignedWeights::Tq))
+}
+
+/// Raw `tq-*` payload viewed in place: bf16 group scales, then 52-byte
+/// super-blocks of 256 ternary digits. `None` unless the layout validates and
+/// the regions cover every row.
+fn raw_tq<'a>(w: &QuantMat<'a>) -> Option<TqWeights<'a>> {
+    if !w.dtype.is_tq() || !w.cols.is_multiple_of(32) {
+        return None;
+    }
+    let layout = quant_layout(w.rows, w.cols, w.dtype, w.raw.len()).ok()?;
+    let bpr = layout.blocks_per_row;
+    let blocks_per_group = layout.group / BLOCK;
+    let supers_per_row = bpr.div_ceil(8);
+    if layout.family != Family::T
+        || bpr * BLOCK != w.cols
+        || blocks_per_group == 0
+        || layout.groups_per_row * blocks_per_group < bpr
+    {
+        return None;
+    }
+    let data_len = w
+        .rows
+        .checked_mul(supers_per_row)?
+        .checked_mul(TQ_SUPER_BYTES)?;
+    let scale_len = w.rows.checked_mul(layout.groups_per_row)?.checked_mul(2)?;
+    let data = w
+        .raw
+        .get(layout.data_off..layout.data_off.checked_add(data_len)?)?;
+    let scales = w
+        .raw
+        .get(layout.scale_off..layout.scale_off.checked_add(scale_len)?)?;
+    Some(TqWeights {
+        data,
+        scales,
+        groups_per_row: layout.groups_per_row,
+        blocks_per_group,
+        supers_per_row,
+    })
 }
 
 /// Raw `nq4-*` payload viewed in place: the gq4 layout, bf16 group scales
@@ -1325,7 +1367,7 @@ fn cached_range(
     let mut sbuf1 = vec![0.0f32; blocks];
     let (mut dec_qbuf, mut dec_sbuf) = match weights {
         SignedWeights::Int8(_) => (Vec::new(), Vec::new()),
-        SignedWeights::K6(_) | SignedWeights::Nq4(_) => {
+        SignedWeights::K6(_) | SignedWeights::Nq4(_) | SignedWeights::Tq(_) => {
             let max_rows = if !n.is_multiple_of(4) && cpu::features().avx2 {
                 8
             } else {
@@ -2961,6 +3003,24 @@ mod tests {
                     .collect();
                 let (dtype, raw) =
                     mcf::encode_nq_tensor(&src, rows, cols, group).expect("encode nq4");
+                assert_raw_matches_cached(dtype, &raw, rows, cols);
+            }
+        }
+    }
+
+    #[test]
+    fn raw_tq_matches_cached_tq() {
+        // 576 columns end in a partial super-block.
+        let cols = 576usize;
+        for group in [64u32, 128, 256] {
+            for rows in [37usize, 300] {
+                let src: Vec<f32> = (0..rows * cols)
+                    .map(|i| {
+                        ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as f32 / 8e6 - 1.0
+                    })
+                    .collect();
+                let (dtype, raw) =
+                    mcf::encode_tq_tensor(&src, rows, cols, group).expect("encode tq");
                 assert_raw_matches_cached(dtype, &raw, rows, cols);
             }
         }
