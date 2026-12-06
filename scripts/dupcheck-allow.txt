@@ -17,3 +17,8 @@ ops/src/attn/simd.rs:hsum8
 # means sharing the error type, which is a design change, not a move.
 engine/src/audio.rs:fmt
 engine/src/vision.rs:fmt
+
+# The same inline-asm wrapper for two different VNNI instructions (the opcode
+# is the only difference); a macro would hide the one line that must stay VEX.
+kernels/src/quant.rs:dpwssd
+kernels/src/quant.rs:dpbusd
