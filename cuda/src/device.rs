@@ -17,12 +17,26 @@
 //! # Residency
 //!
 //! Every weight is uploaded once at load and never moves again. The loader
-//! plans the resident bytes, asks the runtime for free device memory, and
-//! either accepts a full-device residency or returns
-//! [`DeviceError::InsufficientVram`] with the weight, KV and scratch split.
-//! With [`DeviceOptions::fit_context`] set, a KV cache that does not fit is
-//! first shrunk to the largest context that does, down to the given floor,
-//! leaving [`FIT_HEADROOM`] free; [`ResidencyReport`] records both contexts.
+//! plans the resident bytes and uses the plan only as an early, cheap refusal:
+//! if weights, scratch and the KV cache at the smallest acceptable context
+//! (the fitting floor, or the explicit context) cannot fit in free device
+//! memory, it returns [`DeviceError::InsufficientVram`] before uploading
+//! anything.
+//!
+//! Allocation then runs in this order: weights and aux tensors, per-layer
+//! inputs, the cuBLAS handle, scratch, and the context-independent state of a
+//! looped decoder. Free memory is read again, and only then is the context
+//! chosen and the KV cache allocated. With [`DeviceOptions::fit_context`] set,
+//! that is the largest context whose KV cache fits the measured free memory
+//! less [`FIT_HEADROOM`], down to the given floor. Without it, an explicit
+//! context that does not fit the measured memory is refused with the real
+//! numbers rather than failing inside `cudaMalloc`.
+//! The plan is a lower bound: it omits the cuBLAS handle and the allocator
+//! rounding of every buffer of 2 MiB or more, so a refusal from it is certain
+//! and a pass is confirmed by the measurement. [`DeviceOptions::vram_budget`]
+//! still caps the plan on top of the device.
+//! [`ResidencyReport`] records both contexts and the measured resident bytes
+//! beside the planned ones.
 //! There is no silent per-layer streaming.
 //!
 //! With [`DeviceOptions::host_routed_experts`] set, a routed (MoE) layer's
@@ -105,9 +119,10 @@ pub enum DeviceError {
     Unsupported(String),
     /// A tensor does not have the shape the device path validated at load.
     Shape { tensor: String, message: String },
-    /// The planned resident set does not fit in the available device memory.
-    /// `weights`, `kv` and `scratch` add up to `needed`; `kv` is for `context`
-    /// positions.
+    /// The resident set does not fit in the available device memory. `weights`,
+    /// `kv` and `scratch` add up to `needed`; `kv` is for `context` positions.
+    /// Once weights are uploaded, `weights` is the larger of the plan and the
+    /// measured upload.
     InsufficientVram {
         needed: usize,
         free: usize,
@@ -225,14 +240,18 @@ pub enum DeviceKvType {
 
 /// Device memory a fitted context leaves free beyond the plan.
 ///
-/// The plan does not count the cuBLAS workspace, CUDA graphs or allocator
-/// granularity. Measured on an RTX 3050 Laptop GPU (2026-12-05, 4096-token
+/// The fitted context is chosen from measured free memory, so this only covers
+/// what is allocated after the KV cache: the cuBLAS workspace, CUDA graphs and
+/// allocator granularity. Measured on an RTX 3050 Laptop GPU (2026-12-05, 4096-token
 /// context, after load, a 2048-token prefill and 64 decode steps), that was
 /// 12 to 98 MiB over five models (Qwen3-0.6B, Qwen3-1.7B.k4, gemma-3-270m,
 /// LFM3-1.7B.q8, Qwen3.5-0.8B). Prefill batch buffers come and go per call and
 /// shrink their chunk when short, so the rest leaves them room for a few
 /// hundred rows rather than forcing token-by-token prefill.
 pub const FIT_HEADROOM: usize = 256 << 20;
+
+/// `cudaMalloc` rounds an allocation of this size or more up to a multiple of it.
+const ALLOC_GRANULE: usize = 2 << 20;
 
 /// Load-time options for the device model.
 #[derive(Clone, Copy, Debug)]
@@ -1170,7 +1189,13 @@ pub struct ResidencyReport {
     /// [`DeviceOptions::host_routed_experts`]); not part of `total_needed`.
     pub host_weight_bytes: usize,
     pub total_needed: usize,
+    /// Device memory the upload took, from the free-memory difference across
+    /// weights, scratch and the cuBLAS handle. Compare with
+    /// `weight_bytes + scratch_bytes`, which is what the plan counted.
+    pub actual_resident_bytes: usize,
     pub free_before: usize,
+    /// Free device memory once the KV cache is allocated.
+    pub free_after: usize,
     pub total_vram: usize,
 }
 
@@ -1346,36 +1371,30 @@ impl DeviceModel {
             .ok_or_else(|| shape("residency", "allocation size overflows usize"))?;
         let budget = options.vram_budget.unwrap_or(free_before);
         let requested = instance.max_context;
-        let mut kv_bytes = planned_kv_bytes(&instance, options.kv_type, requested, loop_passes)?;
-        let mut requested_context = None;
-        if fixed.saturating_add(kv_bytes) > budget
-            && let Some(floor) = options.fit_context
-        {
-            let room = budget.saturating_sub(fixed).saturating_sub(FIT_HEADROOM);
-            let fitted = largest_context_within(requested, room, |context| {
-                planned_kv_bytes(&instance, options.kv_type, context, loop_passes).ok()
-            });
-            if let Some(context) = fitted.filter(|&context| context >= floor.min(requested)) {
-                instance.max_context = context;
-                kv_bytes = planned_kv_bytes(&instance, options.kv_type, context, loop_passes)?;
-                requested_context = Some(requested);
-            }
+        let requested_kv = planned_kv_bytes(&instance, options.kv_type, requested, loop_passes)?;
+        let requested_footprint =
+            planned_kv_footprint(&instance, options.kv_type, requested, loop_passes)?;
+        let refuse = |free: usize, weights: usize| DeviceError::InsufficientVram {
+            needed: weights
+                .saturating_add(requested_kv)
+                .saturating_add(scratch_bytes),
+            free,
+            weights,
+            kv: requested_kv,
+            scratch: scratch_bytes,
+            context: requested,
+        };
+        // The plan only refuses early and cheaply, before anything is
+        // uploaded: the smallest context the caller accepts must fit.
+        let floor_context = options.fit_context.map_or(requested, |f| f.min(requested));
+        let floor_kv = planned_kv_bytes(&instance, options.kv_type, floor_context, loop_passes)?;
+        if fixed.saturating_add(floor_kv) > budget {
+            return Err(refuse(budget, planned_weights));
         }
-        let total_needed = fixed
-            .checked_add(kv_bytes)
-            .ok_or_else(|| shape("residency", "allocation size overflows usize"))?;
-        if total_needed > budget {
-            return Err(DeviceError::InsufficientVram {
-                needed: total_needed,
-                free: budget,
-                weights: planned_weights,
-                kv: kv_bytes,
-                scratch: scratch_bytes,
-                context: requested,
-            });
-        }
-        let dims = dims_of(&instance)?;
+        let mut dims = dims_of(&instance)?;
 
+        // Everything that does not depend on the context goes first, so the
+        // KV cache is sized from the memory that is really left.
         let blas = Blas::new(&cuda)?;
         let mut cache: WeightCache = HashMap::new();
         let mut v_ones_cache: HashMap<usize, Rc<DeviceBuffer>> = HashMap::new();
@@ -1409,41 +1428,27 @@ impl DeviceModel {
             )?);
         }
 
-        let (kv, looped_state) = if is_looped {
-            let state = looped::DeviceLooped::build(
+        let scratch = Scratch::new(&cuda, &dims)?;
+        let looped_static = if is_looped {
+            Some(looped::DeviceLooped::build_static(
                 &cuda,
                 &instance,
-                dims.max_context,
-                options.kv_type,
                 loop_passes,
-            )?;
-            (
-                (0..instance.layers.len()).map(|_| None).collect(),
-                Some(Box::new(state)),
-            )
+            )?)
         } else {
-            let mut kv = Vec::with_capacity(instance.layers.len());
-            for layer in &instance.layers {
-                kv.push(allocate_kv(
-                    &cuda,
-                    layer,
-                    dims.max_context,
-                    options.kv_type,
-                    false,
-                )?);
-            }
-            (kv, None)
+            None
         };
 
         let actual_aux_bytes = actual_aux_bytes(
             &output_norm,
             per_layer.as_ref(),
-            looped_state.as_deref(),
+            looped_static
+                .as_ref()
+                .map_or(0, looped::LoopedStatic::aux_byte_len),
             &layers,
             &v_ones_cache,
         );
         debug_assert_eq!(aux_bytes, actual_aux_bytes);
-
         let weight_tensors = cache.len() + aux_tensors;
         let weight_bytes = cache
             .values()
@@ -1454,19 +1459,91 @@ impl DeviceModel {
             })
             .sum::<usize>()
             + actual_aux_bytes;
+        let actual_scratch_bytes = scratch.byte_len()
+            + looped_static
+                .as_ref()
+                .map_or(0, looped::LoopedStatic::scratch_byte_len);
+        debug_assert_eq!(scratch_bytes, actual_scratch_bytes);
 
-        let scratch = Scratch::new(&cuda, &dims)?;
+        // The measured difference carries what the plan cannot see: the
+        // cuBLAS handle and allocator granularity.
+        let (free_now, _) = cuda.mem_info()?;
+        let actual_resident_bytes = free_before.saturating_sub(free_now);
+        // The budget caps the plan. The device is held to what it reports now.
+        let planned_room = budget.saturating_sub(fixed);
+        let planned_cost = |context: usize| {
+            planned_kv_bytes(&instance, options.kv_type, context, loop_passes).ok()
+        };
+        let measured_cost = |context: usize| {
+            planned_kv_footprint(&instance, options.kv_type, context, loop_passes).ok()
+        };
+        let mut requested_context = None;
+        let context = if let Some(floor) = options.fit_context {
+            // The budget caps the plan; the device is held to the allocator's
+            // footprint of what it reports free now.
+            let by_budget = largest_context_within(
+                requested,
+                planned_room.saturating_sub(FIT_HEADROOM),
+                planned_cost,
+            );
+            let by_device = largest_context_within(
+                requested,
+                free_now.saturating_sub(FIT_HEADROOM),
+                measured_cost,
+            );
+            let fitted = by_budget
+                .zip(by_device)
+                .map(|(budgeted, measured)| budgeted.min(measured))
+                .filter(|&context| context >= floor.min(requested));
+            let Some(context) = fitted else {
+                return Err(refuse(
+                    budget.min(actual_resident_bytes.saturating_add(free_now)),
+                    planned_weights.max(actual_resident_bytes.saturating_sub(scratch_bytes)),
+                ));
+            };
+            if context < requested {
+                requested_context = Some(requested);
+            }
+            context
+        } else {
+            if requested_kv > planned_room || requested_footprint > free_now {
+                return Err(refuse(
+                    budget.min(actual_resident_bytes.saturating_add(free_now)),
+                    planned_weights.max(actual_resident_bytes.saturating_sub(scratch_bytes)),
+                ));
+            }
+            requested
+        };
+        instance.max_context = context;
+        dims.max_context = context;
+        let kv_bytes = planned_kv_bytes(&instance, options.kv_type, context, loop_passes)?;
+        let total_needed = fixed
+            .checked_add(kv_bytes)
+            .ok_or_else(|| shape("residency", "allocation size overflows usize"))?;
+
+        let (kv, looped_state) = match looped_static {
+            Some(state) => {
+                let state = state.with_kv(&cuda, &instance, context, options.kv_type)?;
+                (
+                    (0..instance.layers.len()).map(|_| None).collect(),
+                    Some(Box::new(state)),
+                )
+            }
+            None => {
+                let mut kv = Vec::with_capacity(instance.layers.len());
+                for layer in &instance.layers {
+                    kv.push(allocate_kv(&cuda, layer, context, options.kv_type, false)?);
+                }
+                (kv, None)
+            }
+        };
         let actual_kv_bytes: usize = match &looped_state {
             Some(state) => state.kv_byte_len(),
             None => kv.iter().flatten().map(DeviceKv::byte_len).sum(),
         };
-        let actual_scratch_bytes = scratch.byte_len()
-            + looped_state
-                .as_deref()
-                .map_or(0, looped::DeviceLooped::scratch_byte_len);
         debug_assert_eq!(kv_bytes, actual_kv_bytes);
-        debug_assert_eq!(scratch_bytes, actual_scratch_bytes);
         debug_assert_eq!(total_needed, weight_bytes + kv_bytes + scratch_bytes);
+        let (free_after, _) = cuda.mem_info()?;
 
         let config = &instance.config;
         let embedding = instance.embeddings.clone();
@@ -1532,7 +1609,9 @@ impl DeviceModel {
                 scratch_bytes,
                 host_weight_bytes,
                 total_needed,
+                actual_resident_bytes,
                 free_before,
+                free_after,
                 total_vram,
             },
         })
@@ -4361,6 +4440,29 @@ fn planned_kv_bytes(
     context: usize,
     loop_passes: usize,
 ) -> Result<usize, DeviceError> {
+    planned_kv_rounded(instance, kv_type, context, loop_passes, 1)
+}
+
+/// [`planned_kv_bytes`] as the device allocator holds it: every buffer rounded
+/// up to [`ALLOC_GRANULE`]. A KV cache is two to four buffers per layer, so the
+/// rounding is tens of MiB on a deep model.
+fn planned_kv_footprint(
+    instance: &Instance,
+    kv_type: DeviceKvType,
+    context: usize,
+    loop_passes: usize,
+) -> Result<usize, DeviceError> {
+    planned_kv_rounded(instance, kv_type, context, loop_passes, ALLOC_GRANULE)
+}
+
+fn planned_kv_rounded(
+    instance: &Instance,
+    kv_type: DeviceKvType,
+    context: usize,
+    loop_passes: usize,
+    granule: usize,
+) -> Result<usize, DeviceError> {
+    let overflow = || shape("kv cache", "allocation size overflows usize");
     let is_block = looped::is_block_residual_model(instance);
     let mut total = 0usize;
     for (index, layer) in instance.layers.iter().enumerate() {
@@ -4373,39 +4475,36 @@ fn planned_kv_bytes(
             continue;
         }
         let cache_len = layer_kv_cache_len(layer, context, is_block);
-        let bytes = match kv_type {
-            DeviceKvType::F16 => cache_len
-                .checked_mul(stride)
-                .and_then(|v| v.checked_mul(2)) // k and v
-                .and_then(|v| v.checked_mul(2)) // f16
-                .ok_or_else(|| shape("kv cache", "allocation size overflows usize"))?,
+        let elems = cache_len.checked_mul(stride).ok_or_else(overflow)?;
+        // k and v are separate buffers, each with its own scales under Q8.
+        let buffers: [usize; 4] = match kv_type {
+            DeviceKvType::F16 => [elems.checked_mul(2).ok_or_else(overflow)?, 0, 0, 0],
             DeviceKvType::Q8 => {
                 if !stride.is_multiple_of(32) {
                     return Err(unsupported(format!(
                         "Q8 KV cache requires kv_stride ({stride}) to be a multiple of 32"
                     )));
                 }
-                let q_bytes = cache_len
-                    .checked_mul(stride)
-                    .and_then(|v| v.checked_mul(2)) // k and v i8
-                    .ok_or_else(|| shape("kv cache", "allocation size overflows usize"))?;
-                let scale_bytes = cache_len
+                let scales = cache_len
                     .checked_mul(stride / 32)
-                    .and_then(|v| v.checked_mul(4)) // f32 scales
-                    .and_then(|v| v.checked_mul(2)) // k and v
-                    .ok_or_else(|| shape("kv cache", "allocation size overflows usize"))?;
-                q_bytes
-                    .checked_add(scale_bytes)
-                    .ok_or_else(|| shape("kv cache", "allocation size overflows usize"))?
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(overflow)?;
+                [elems, scales, 0, 0]
             }
         };
+        let per_side = buffers
+            .iter()
+            .filter(|&&bytes| bytes > 0)
+            .try_fold(0usize, |sum, &bytes| {
+                sum.checked_add(bytes.div_ceil(granule).checked_mul(granule)?)
+            })
+            .ok_or_else(overflow)?;
+        let bytes = per_side.checked_mul(2).ok_or_else(overflow)?;
         let visits = looped::layer_visit_count(instance, index, loop_passes);
-        let visit_bytes = bytes
+        total = bytes
             .checked_mul(visits)
-            .ok_or_else(|| shape("kv cache", "allocation size overflows usize"))?;
-        total = total
-            .checked_add(visit_bytes)
-            .ok_or_else(|| shape("kv cache", "allocation size overflows usize"))?;
+            .and_then(|v| total.checked_add(v))
+            .ok_or_else(overflow)?;
     }
     Ok(total)
 }
@@ -4415,7 +4514,7 @@ fn planned_kv_bytes(
 fn actual_aux_bytes(
     output_norm: &DeviceBuffer,
     per_layer: Option<&DevicePerLayerInputs>,
-    looped: Option<&looped::DeviceLooped>,
+    looped_aux: usize,
     layers: &[DeviceLayer],
     v_ones: &HashMap<usize, Rc<DeviceBuffer>>,
 ) -> usize {
@@ -4423,9 +4522,7 @@ fn actual_aux_bytes(
     if let Some(per_layer) = per_layer {
         total += per_layer.projection_norm.byte_len();
     }
-    if let Some(looped) = looped {
-        total += looped.aux_byte_len();
-    }
+    total += looped_aux;
     for layer in layers {
         total += layer.attn_norm.byte_len()
             + layer.ffn_norm.byte_len()

@@ -115,9 +115,19 @@ pub(crate) fn cuda_plan(report: &mantle_cuda::ResidencyReport) -> String {
     } else {
         String::new()
     };
+    let planned = report.weight_bytes + report.scratch_bytes;
+    let drift = if report.actual_resident_bytes.abs_diff(planned) > (16 << 20) {
+        format!(
+            " · uploaded {} for {} planned",
+            bytes(report.actual_resident_bytes),
+            bytes(planned)
+        )
+    } else {
+        String::new()
+    };
     format!(
         "plan: cuda · weights {} ({} tensors){host} · KV cache {} for {} tokens{fitted} · \
-         scratch {} · device {} free of {}",
+         scratch {}{drift} · device {} free of {}",
         bytes(report.weight_bytes),
         report.weight_tensors,
         bytes(report.kv_bytes),
@@ -177,5 +187,28 @@ mod tests {
             "0 asks for the maximum"
         );
         assert_eq!(clamped_notice(None, 131_072), None);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_plan_names_the_measured_upload_only_when_it_drifts() {
+        let mib = 1usize << 20;
+        let mut report = mantle_cuda::ResidencyReport {
+            weight_tensors: 10,
+            weight_bytes: 1000 * mib,
+            context: 4096,
+            requested_context: None,
+            kv_bytes: 100 * mib,
+            scratch_bytes: 24 * mib,
+            host_weight_bytes: 0,
+            total_needed: 1124 * mib,
+            actual_resident_bytes: 1030 * mib,
+            free_before: 3000 * mib,
+            free_after: 1800 * mib,
+            total_vram: 4096 * mib,
+        };
+        assert!(!cuda_plan(&report).contains("uploaded"));
+        report.actual_resident_bytes = 1124 * mib;
+        assert!(cuda_plan(&report).contains("uploaded 1.10GiB for 1.00GiB planned"));
     }
 }

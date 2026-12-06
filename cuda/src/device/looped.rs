@@ -400,10 +400,6 @@ impl DeviceVisitState {
     pub(super) fn kv_byte_len(&self) -> usize {
         self.kv.byte_len()
     }
-
-    pub(super) fn conv_byte_len(&self) -> usize {
-        self.conv.iter().flatten().map(DeviceBuffer::byte_len).sum()
-    }
 }
 
 /// Per-token device scratch buffers for the block-residual / looped path.
@@ -597,14 +593,98 @@ pub(super) struct DeviceLooped {
     scratch: LoopedScratch,
 }
 
-impl DeviceLooped {
-    pub(super) fn build(
+/// A looped decoder with its context-independent state resident and no KV
+/// caches yet.
+pub(super) struct LoopedStatic {
+    passes: usize,
+    loop_start: usize,
+    loop_end: usize,
+    block_residual_layers: usize,
+    d_rel: usize,
+    qk_l2_clip_threshold: f32,
+    rel_l2_clip_threshold: f32,
+    log_scaling_alpha: f32,
+    log_scaling_n_floor: usize,
+    embedding_norm: Option<DeviceBuffer>,
+    output_residual_query: DeviceBuffer,
+    message_queries: Vec<DeviceBuffer>,
+    /// Per layer and visit, the four short-conv states.
+    conv: Vec<Vec<[Option<DeviceBuffer>; 4]>>,
+    scratch: LoopedScratch,
+}
+
+impl LoopedStatic {
+    /// Bytes of the aux tensors and conv states.
+    pub(super) fn aux_byte_len(&self) -> usize {
+        self.embedding_norm
+            .as_ref()
+            .map_or(0, DeviceBuffer::byte_len)
+            + self.output_residual_query.byte_len()
+            + self
+                .message_queries
+                .iter()
+                .map(DeviceBuffer::byte_len)
+                .sum::<usize>()
+            + self
+                .conv
+                .iter()
+                .flatten()
+                .flatten()
+                .flatten()
+                .map(DeviceBuffer::byte_len)
+                .sum::<usize>()
+    }
+
+    pub(super) fn scratch_byte_len(&self) -> usize {
+        self.scratch.byte_len()
+    }
+
+    /// Allocates one KV cache per layer visit for `max_context` positions.
+    pub(super) fn with_kv(
+        self,
         cuda: &Cuda,
         instance: &Instance,
         max_context: usize,
         kv_type: DeviceKvType,
+    ) -> Result<DeviceLooped, DeviceError> {
+        let mut visits = Vec::with_capacity(self.conv.len());
+        for (index, (layer, layer_conv)) in instance.layers.iter().zip(self.conv).enumerate() {
+            let mut layer_visits = Vec::with_capacity(layer_conv.len());
+            for conv in layer_conv {
+                let kv = allocate_kv(cuda, layer, max_context, kv_type, true)?
+                    .ok_or_else(|| unsupported(format!("layer {index}: missing KV cache")))?;
+                layer_visits.push(DeviceVisitState { kv, conv });
+            }
+            visits.push(layer_visits);
+        }
+        Ok(DeviceLooped {
+            passes: self.passes,
+            loop_start: self.loop_start,
+            loop_end: self.loop_end,
+            block_residual_layers: self.block_residual_layers,
+            d_rel: self.d_rel,
+            qk_l2_clip_threshold: self.qk_l2_clip_threshold,
+            rel_l2_clip_threshold: self.rel_l2_clip_threshold,
+            log_scaling_alpha: self.log_scaling_alpha,
+            log_scaling_n_floor: self.log_scaling_n_floor,
+            embedding_norm: self.embedding_norm,
+            output_residual_query: self.output_residual_query,
+            message_queries: self.message_queries,
+            visits,
+            scratch: self.scratch,
+        })
+    }
+}
+
+impl DeviceLooped {
+    /// Uploads everything that does not depend on the context. The KV caches
+    /// follow in [`LoopedStatic::with_kv`], once the context is chosen from the
+    /// memory that is actually left.
+    pub(super) fn build_static(
+        cuda: &Cuda,
+        instance: &Instance,
         passes: usize,
-    ) -> Result<Self, DeviceError> {
+    ) -> Result<LoopedStatic, DeviceError> {
         let config = &instance.config;
         let hidden = config.embedding_length;
         let layers = instance.layers.len();
@@ -638,38 +718,34 @@ impl DeviceLooped {
             }
         }
 
-        let mut visits = Vec::with_capacity(layers);
+        let alloc_conv =
+            |conv: &Option<DepthwiseConv>| -> Result<Option<DeviceBuffer>, DeviceError> {
+                let Some(conv) = conv else {
+                    return Ok(None);
+                };
+                let state_len = conv.state_len();
+                if state_len == 0 {
+                    return Ok(None);
+                }
+                Ok(Some(cuda.alloc_from(&vec![0.0f32; state_len])?))
+            };
+        let mut conv = Vec::with_capacity(layers);
         for (index, layer) in instance.layers.iter().enumerate() {
             let count = layer_visit_count(instance, index, passes);
-            let mut layer_visits = Vec::with_capacity(count);
+            let mut layer_conv = Vec::with_capacity(count);
             for _ in 0..count {
-                let kv = allocate_kv(cuda, layer, max_context, kv_type, true)?
-                    .ok_or_else(|| unsupported(format!("layer {index}: missing KV cache")))?;
-                let alloc_conv =
-                    |conv: &Option<DepthwiseConv>| -> Result<Option<DeviceBuffer>, DeviceError> {
-                        let Some(conv) = conv else {
-                            return Ok(None);
-                        };
-                        let state_len = conv.state_len();
-                        if state_len == 0 {
-                            return Ok(None);
-                        }
-                        let buf = cuda.alloc_from(&vec![0.0f32; state_len])?;
-                        Ok(Some(buf))
-                    };
-                let conv = [
+                layer_conv.push([
                     alloc_conv(&layer.key_conv)?,
                     alloc_conv(&layer.value_conv)?,
                     alloc_conv(&layer.post_attn_conv)?,
                     alloc_conv(&layer.post_ffn_conv)?,
-                ];
-                layer_visits.push(DeviceVisitState { kv, conv });
+                ]);
             }
-            visits.push(layer_visits);
+            conv.push(layer_conv);
         }
 
         let scratch = LoopedScratch::new(cuda, instance)?;
-        Ok(Self {
+        Ok(LoopedStatic {
             passes,
             loop_start,
             loop_end,
@@ -682,26 +758,9 @@ impl DeviceLooped {
             embedding_norm,
             output_residual_query,
             message_queries,
-            visits,
+            conv,
             scratch,
         })
-    }
-
-    pub(super) fn aux_byte_len(&self) -> usize {
-        let mut total = self
-            .embedding_norm
-            .as_ref()
-            .map_or(0, DeviceBuffer::byte_len)
-            + self.output_residual_query.byte_len();
-        for mq in &self.message_queries {
-            total += mq.byte_len();
-        }
-        for layer_visits in &self.visits {
-            for visit in layer_visits {
-                total += visit.conv_byte_len();
-            }
-        }
-        total
     }
 
     pub(super) fn kv_byte_len(&self) -> usize {
@@ -710,10 +769,6 @@ impl DeviceLooped {
             .flat_map(|v| v.iter())
             .map(DeviceVisitState::kv_byte_len)
             .sum()
-    }
-
-    pub(super) fn scratch_byte_len(&self) -> usize {
-        self.scratch.byte_len()
     }
 
     pub(super) fn reset(&mut self, cuda: &Cuda) -> Result<(), DeviceError> {
