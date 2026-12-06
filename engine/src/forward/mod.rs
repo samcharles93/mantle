@@ -35,13 +35,13 @@
 
 use std::sync::OnceLock;
 
-use mantle_kernels::gemm::layout::{Family, is_packed4_dtype, quant_layout};
+use mantle_kernels::gemm::layout::{Family, grouped_regions, is_packed4_dtype, quant_layout};
 use mantle_kernels::gemm::quant::{
     Packed4x8Ref, QuantCacheRef, QuantMat, dequantize_row, matvec_packed4, matvec_packed4_group,
 };
 use mantle_kernels::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
 use mantle_kernels::quant::BLOCK;
-use mantle_kernels::quant::{DecodedWeights, K6Weights, Nq4Weights, QuantVec, WScales};
+use mantle_kernels::quant::{DecodedWeights, K6Weights, Nq4Weights, QuantVec, TqWeights, WScales};
 use mantle_kernels::{bf16, cpu, parallel};
 use mantle_ops::activations::{fast_softcap, sigmoid, silu, softcapped_swiglu, softplus};
 use mantle_ops::attn::{AttnContext, run_attn_heads, run_attn_heads_slice};
@@ -3943,7 +3943,7 @@ pub(crate) fn matvec(
             Ok(())
         }
         Weight::QuantRaw { mat, .. } if !is_packed4_dtype(mat.dtype) => {
-            // Raw in-place decode supports `q8`, `k6` and `nq4` directly from
+            // Raw in-place decode supports `q8`, `k6`, `nq4` and `tq` directly from
             // the mapping with no resident int8 copy.
             let layout = quant_layout(mat.rows, mat.cols, mat.dtype, mat.raw().len())
                 .map_err(|message| shape_error(name, message))?;
@@ -4021,10 +4021,10 @@ fn prepare_quant_vec<'a>(
 
 /// Dtypes whose matvec decodes the packed payload on the fly.
 fn decodes_in_matvec(dtype: DType) -> bool {
-    dtype == DType::K6 || dtype.is_nq()
+    dtype == DType::K6 || dtype.is_nq() || dtype.is_tq()
 }
 
-/// The packed `k6` or `nq4` payload of `mat`, viewed in place.
+/// The packed `k6`, `nq4` or `tq` payload of `mat`, viewed in place.
 fn raw_decoded_weights<'a>(
     name: &str,
     mat: &'a crate::model::Mat,
@@ -4032,30 +4032,42 @@ fn raw_decoded_weights<'a>(
     let layout = quant_layout(mat.rows, mat.cols, mat.dtype, mat.raw().len())
         .map_err(|message| shape_error(name, message))?;
     let raw = mat.raw();
-    if layout.family == Family::N {
-        let blocks_per_group = layout.group / BLOCK;
-        if blocks_per_group == 0 || layout.groups_per_row * blocks_per_group < layout.blocks_per_row
-        {
-            return Err(shape_error(name, "nq4 groups do not cover the row"));
-        }
-        let data_len = mat.rows * layout.blocks_per_row * 16;
-        let data = raw
-            .get(layout.data_off..layout.data_off + data_len)
-            .ok_or_else(|| shape_error(name, "nq4 packed data out of range"))?;
-        let scales = raw
-            .get(layout.scale_off..layout.scale_off + mat.rows * layout.groups_per_row * 2)
-            .ok_or_else(|| shape_error(name, "nq4 group scales out of range"))?;
-        return Ok(DecodedWeights::Nq4(Nq4Weights {
-            data,
-            scales,
-            groups_per_row: layout.groups_per_row,
-            blocks_per_group,
-        }));
+    if matches!(layout.family, Family::N | Family::T) {
+        let supers_per_row = layout.blocks_per_row.div_ceil(8);
+        let data_bytes_per_row = if layout.family == Family::N {
+            layout.blocks_per_row * 16
+        } else {
+            supers_per_row * mcf::TQ_SUPER_BYTES
+        };
+        let regions = grouped_regions(raw, &layout, mat.rows, data_bytes_per_row)
+            .ok_or_else(|| shape_error(name, format!("{} regions out of range", mat.dtype)))?;
+        let (data, scales, groups_per_row, blocks_per_group) = (
+            regions.data,
+            regions.scales,
+            regions.groups_per_row,
+            regions.blocks_per_group,
+        );
+        return Ok(if layout.family == Family::N {
+            DecodedWeights::Nq4(Nq4Weights {
+                data,
+                scales,
+                groups_per_row,
+                blocks_per_group,
+            })
+        } else {
+            DecodedWeights::Tq(TqWeights {
+                data,
+                scales,
+                groups_per_row,
+                blocks_per_group,
+                supers_per_row,
+            })
+        });
     }
     if layout.family != Family::K || layout.bits != 6 {
         return Err(unsupported(
             name,
-            format!("expected k6 or nq4, got {}", mat.dtype),
+            format!("expected k6, nq4 or tq, got {}", mat.dtype),
         ));
     }
     let data = raw
@@ -4225,7 +4237,7 @@ fn matvec_group<const N: usize>(
             .map_err(|message| shape_error(weight[0].name(), message));
     }
 
-    // Raw `k6`/`nq4` path: quantise the activation once and decode the packed
+    // Raw `k6`/`nq4`/`tq` path: quantise the activation once and decode the packed
     // payloads from the mapping.
     if N >= 2
         && weight

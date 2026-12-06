@@ -3578,12 +3578,13 @@ pub fn weight_from_mat(
 
 /// Every quantized dtype without a direct raw kernel builds the resident int8
 /// cache (`q8` skips it unless [`LoadOptions::cache_q8`] is set; packed 4-bit,
-/// `k6` and `nq4` read directly from the mapping).
+/// `k6`, `nq4` and `tq` read directly from the mapping).
 fn quant_cache_wanted(dtype: DType, opts: &LoadOptions) -> bool {
     opts.build_quant_cache
         && !is_packed4_dtype(dtype)
         && dtype != DType::K6
         && !dtype.is_nq()
+        && !dtype.is_tq()
         && (dtype != DType::Q8 || opts.cache_q8)
 }
 
