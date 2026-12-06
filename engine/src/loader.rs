@@ -954,25 +954,8 @@ fn load_gemma4_per_layer_inputs(
             ),
         });
     }
-    if projection.rows() != total || projection.cols() != hidden {
-        return Err(LoadError::Shape {
-            name: projection.name().to_string(),
-            message: format!(
-                "per-layer projection shape [{},{}] incompatible with total={total} hidden={hidden}",
-                projection.rows(),
-                projection.cols()
-            ),
-        });
-    }
-    if projection_norm.len() != hidden_per_layer {
-        return Err(LoadError::Shape {
-            name: projection_norm.name.clone(),
-            message: format!(
-                "per-layer projection norm len {} incompatible with hidden={hidden_per_layer}",
-                projection_norm.len()
-            ),
-        });
-    }
+    expect_shaped(&projection, total, hidden, projection.name())?;
+    expect_len(&projection_norm, hidden_per_layer, &projection_norm.name)?;
 
     Ok(Some(Gemma4PerLayerInputs {
         embeddings,
@@ -1953,65 +1936,27 @@ fn load_layer(
             // Qwen3.5 `linear_attention` layer: a Gated DeltaNet block instead of
             // a short-conv or attention block.
             let delta = load_delta_net_layer(model, cfg, names, index, opts)?;
-            return Ok(Layer {
+            let mut layer = blank_layer(
                 index,
-                is_recurrent: true,
-                head_count: lc.head_count,
-                head_kv: 0,
+                cfg,
+                lc,
                 head_dim,
-                kv_head_dim: head_dim,
-                attn_type: lc.attn_type.clone(),
-                attn_window: lc.attn_window,
-                attn_scale: 0.0,
-                no_rope: cfg.no_rope_layer_interval > 0
-                    && (i + 1) % cfg.no_rope_layer_interval == 0,
-                fused_q_gate: false,
-                value_from_key: false,
-                apply_v_norm: false,
-                shared_kv_source: None,
-                store_full_kv: false,
-                rope_inv_freq: None,
-                rope_attn_scale: 0.0,
-                layer_scale: 1.0,
-                layer_scalar: None,
-                ffn_activation: cfg.hidden_activation.clone(),
-                round_activations_bf16: false,
-                gemma4_ple: None,
-                gemma4_moe: None,
                 attn_norm,
                 post_attn_norm,
                 ffn_norm,
                 post_ffn_norm,
-                attn_q_norm: None,
-                attn_k_norm: None,
-                wq: None,
-                wk: None,
-                wv: None,
-                wo: None,
-                wq_bias: None,
-                wk_bias: None,
-                wv_bias: None,
-                attn_gate: None,
-                block_residual: None,
-                relative_bias: None,
-                attn_sink: None,
-                q_l2_clip: None,
-                key_input_norm: None,
-                value_input_norm: None,
-                key_conv: None,
-                value_conv: None,
-                post_attn_conv: None,
-                post_ffn_conv: None,
-                controllers: None,
-                short_conv: None,
-                delta_net: Some(delta),
-                mamba: None,
-                moe,
-                ffn_up,
-                ffn_gate,
-                ffn_down,
-                attn_cache: AttnCache::new(opts.cache_type, 0, 0),
-            });
+                AttnCache::new(opts.cache_type, 0, 0),
+            );
+            layer.is_recurrent = true;
+            layer.head_kv = 0;
+            layer.no_rope =
+                cfg.no_rope_layer_interval > 0 && (i + 1) % cfg.no_rope_layer_interval == 0;
+            layer.delta_net = Some(delta);
+            layer.moe = moe;
+            layer.ffn_up = ffn_up;
+            layer.ffn_gate = ffn_gate;
+            layer.ffn_down = ffn_down;
+            return Ok(layer);
         }
         // Recurrent short-conv layer (LFM2/LFM3 `conv` layer type).
         let (kernel_name, in_name, out_name) = match (
@@ -2077,69 +2022,31 @@ fn load_layer(
                 name: kernel_name,
                 message: "shortconv state size overflow".to_string(),
             })?;
-        return Ok(Layer {
+        let mut layer = blank_layer(
             index,
-            is_recurrent: true,
-            head_count: lc.head_count,
-            head_kv: 0,
+            cfg,
+            lc,
             head_dim,
-            kv_head_dim: head_dim,
-            attn_type: lc.attn_type.clone(),
-            attn_window: lc.attn_window,
-            attn_scale: 0.0,
-            no_rope: cfg.no_rope_layer_interval > 0 && (i + 1) % cfg.no_rope_layer_interval == 0,
-            fused_q_gate: false,
-            value_from_key: false,
-            apply_v_norm: false,
-            shared_kv_source: None,
-            store_full_kv: false,
-            rope_inv_freq: None,
-            rope_attn_scale: 0.0,
-            layer_scale: 1.0,
-            layer_scalar: None,
-            ffn_activation: cfg.hidden_activation.clone(),
-            round_activations_bf16: false,
-            gemma4_ple: None,
-            gemma4_moe: None,
             attn_norm,
             post_attn_norm,
             ffn_norm,
             post_ffn_norm,
-            attn_q_norm: None,
-            attn_k_norm: None,
-            wq: None,
-            wk: None,
-            wv: None,
-            wo: None,
-            wq_bias: None,
-            wk_bias: None,
-            wv_bias: None,
-            attn_gate: None,
-            block_residual: None,
-            relative_bias: None,
-            attn_sink: None,
-            q_l2_clip: None,
-            key_input_norm: None,
-            value_input_norm: None,
-            key_conv: None,
-            value_conv: None,
-            post_attn_conv: None,
-            post_ffn_conv: None,
-            controllers: None,
-            short_conv: Some(ShortConvLayer {
-                kernel,
-                in_proj,
-                out_proj,
-                state: vec![0.0; state_len],
-            }),
-            delta_net: None,
-            mamba: None,
-            moe,
-            ffn_up,
-            ffn_gate,
-            ffn_down,
-            attn_cache: AttnCache::new(opts.cache_type, 0, 0),
+            AttnCache::new(opts.cache_type, 0, 0),
+        );
+        layer.is_recurrent = true;
+        layer.head_kv = 0;
+        layer.no_rope = cfg.no_rope_layer_interval > 0 && (i + 1) % cfg.no_rope_layer_interval == 0;
+        layer.short_conv = Some(ShortConvLayer {
+            kernel,
+            in_proj,
+            out_proj,
+            state: vec![0.0; state_len],
         });
+        layer.moe = moe;
+        layer.ffn_up = ffn_up;
+        layer.ffn_gate = ffn_gate;
+        layer.ffn_down = ffn_down;
+        return Ok(layer);
     }
 
     let q_dim = to_usize(cfg.num_attention_heads, "num_attention_heads")? * head_dim;
@@ -2294,15 +2201,7 @@ fn load_layer(
         round_activations_bf16 = true;
         if let Some(name_fn) = &names.layer_scalar {
             let scalar = load_vec(model, &name_fn(i))?;
-            if scalar.len() != 1 {
-                return Err(LoadError::Shape {
-                    name: scalar.name.clone(),
-                    message: format!(
-                        "layer {index}: gemma4 layer scalar len {} incompatible with 1",
-                        scalar.len()
-                    ),
-                });
-            }
+            expect_len(&scalar, 1, &scalar.name)?;
             layer_scale = scalar.values[0];
             layer_scalar = Some(scalar);
         }
@@ -2323,35 +2222,9 @@ fn load_layer(
                 cfg.hidden_size_per_layer_input,
                 "hidden_size_per_layer_input",
             )?;
-            if input_gate.rows() != hidden_per_layer || input_gate.cols() != hidden {
-                return Err(LoadError::Shape {
-                    name: input_gate.name().to_string(),
-                    message: format!(
-                        "per-layer input gate shape [{},{}] incompatible with [{hidden_per_layer},{hidden}]",
-                        input_gate.rows(),
-                        input_gate.cols()
-                    ),
-                });
-            }
-            if projection.rows() != hidden || projection.cols() != hidden_per_layer {
-                return Err(LoadError::Shape {
-                    name: projection.name().to_string(),
-                    message: format!(
-                        "per-layer projection shape [{},{}] incompatible with [{hidden},{hidden_per_layer}]",
-                        projection.rows(),
-                        projection.cols()
-                    ),
-                });
-            }
-            if post_norm.len() != hidden {
-                return Err(LoadError::Shape {
-                    name: post_norm.name.clone(),
-                    message: format!(
-                        "post per-layer input norm len {} incompatible with hidden={hidden}",
-                        post_norm.len()
-                    ),
-                });
-            }
+            expect_shaped(&input_gate, hidden_per_layer, hidden, input_gate.name())?;
+            expect_shaped(&projection, hidden, hidden_per_layer, projection.name())?;
+            expect_len(&post_norm, hidden, &post_norm.name)?;
             gemma4_ple = Some(Gemma4PleLayer {
                 input_gate,
                 projection,
@@ -2389,65 +2262,132 @@ fn load_layer(
         AttnCache::new(opts.cache_type, kv_stride, cache_len)
     };
 
-    Ok(Layer {
+    let mut layer = blank_layer(
         index,
-        is_recurrent: false,
-        head_count: lc.head_count,
-        head_kv: lc.head_kv,
+        cfg,
+        lc,
         head_dim,
-        kv_head_dim: head_dim,
-        attn_type: lc.attn_type.clone(),
-        attn_window: lc.attn_window,
-        attn_scale: lc.attn_scale,
-        no_rope: spec.no_rope
-            || (cfg.no_rope_layer_interval > 0 && (i + 1) % cfg.no_rope_layer_interval == 0),
-        fused_q_gate,
-        value_from_key: lc.value_from_key,
-        apply_v_norm: lc.apply_v_norm,
-        shared_kv_source: lc.shared_kv_source,
-        store_full_kv: lc.store_full_kv,
-        rope_inv_freq: lc.rope_inv_freq.clone(),
-        rope_attn_scale: lc.rope_attn_scale,
-        layer_scale,
-        layer_scalar,
-        ffn_activation: cfg.hidden_activation.clone(),
-        round_activations_bf16,
-        gemma4_ple,
-        gemma4_moe,
         attn_norm,
         post_attn_norm,
         ffn_norm,
         post_ffn_norm,
-        attn_q_norm,
-        attn_k_norm,
-        wq: Some(wq),
-        wk: Some(wk),
-        wv,
-        wo: Some(wo),
-        wq_bias,
-        wk_bias,
-        wv_bias,
-        attn_gate,
-        block_residual: block_fields.block_residual,
-        relative_bias: block_fields.relative_bias,
-        attn_sink: block_fields.attn_sink,
-        q_l2_clip: block_fields.q_l2_clip,
-        key_input_norm: block_fields.key_input_norm,
-        value_input_norm: block_fields.value_input_norm,
-        key_conv: block_fields.key_conv,
-        value_conv: block_fields.value_conv,
-        post_attn_conv: block_fields.post_attn_conv,
-        post_ffn_conv: block_fields.post_ffn_conv,
-        controllers: block_fields.controllers,
+        attn_cache,
+    );
+    layer.head_kv = lc.head_kv;
+    layer.attn_scale = lc.attn_scale;
+    layer.no_rope = spec.no_rope
+        || (cfg.no_rope_layer_interval > 0 && (i + 1) % cfg.no_rope_layer_interval == 0);
+    layer.fused_q_gate = fused_q_gate;
+    layer.value_from_key = lc.value_from_key;
+    layer.apply_v_norm = lc.apply_v_norm;
+    layer.shared_kv_source = lc.shared_kv_source;
+    layer.store_full_kv = lc.store_full_kv;
+    layer.rope_inv_freq = lc.rope_inv_freq.clone();
+    layer.rope_attn_scale = lc.rope_attn_scale;
+    layer.layer_scale = layer_scale;
+    layer.layer_scalar = layer_scalar;
+    layer.round_activations_bf16 = round_activations_bf16;
+    layer.gemma4_ple = gemma4_ple;
+    layer.gemma4_moe = gemma4_moe;
+    layer.attn_q_norm = attn_q_norm;
+    layer.attn_k_norm = attn_k_norm;
+    layer.wq = Some(wq);
+    layer.wk = Some(wk);
+    layer.wv = wv;
+    layer.wo = Some(wo);
+    layer.wq_bias = wq_bias;
+    layer.wk_bias = wk_bias;
+    layer.wv_bias = wv_bias;
+    layer.attn_gate = attn_gate;
+    layer.block_residual = block_fields.block_residual;
+    layer.relative_bias = block_fields.relative_bias;
+    layer.attn_sink = block_fields.attn_sink;
+    layer.q_l2_clip = block_fields.q_l2_clip;
+    layer.key_input_norm = block_fields.key_input_norm;
+    layer.value_input_norm = block_fields.value_input_norm;
+    layer.key_conv = block_fields.key_conv;
+    layer.value_conv = block_fields.value_conv;
+    layer.post_attn_conv = block_fields.post_attn_conv;
+    layer.post_ffn_conv = block_fields.post_ffn_conv;
+    layer.controllers = block_fields.controllers;
+    layer.mamba = mamba;
+    layer.moe = moe;
+    layer.ffn_up = ffn_up;
+    layer.ffn_gate = ffn_gate;
+    layer.ffn_down = ffn_down;
+    Ok(layer)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blank_layer(
+    index: usize,
+    cfg: &HFConfig,
+    lc: &LayerLoadConfig,
+    head_dim: usize,
+    attn_norm: LoadedVec,
+    post_attn_norm: Option<LoadedVec>,
+    ffn_norm: LoadedVec,
+    post_ffn_norm: Option<LoadedVec>,
+    attn_cache: AttnCache,
+) -> Layer {
+    Layer {
+        index,
+        is_recurrent: false,
+        head_count: lc.head_count,
+        head_kv: 0,
+        head_dim,
+        kv_head_dim: head_dim,
+        attn_type: lc.attn_type.clone(),
+        attn_window: lc.attn_window,
+        attn_scale: 0.0,
+        no_rope: false,
+        fused_q_gate: false,
+        value_from_key: false,
+        apply_v_norm: false,
+        shared_kv_source: None,
+        store_full_kv: false,
+        rope_inv_freq: None,
+        rope_attn_scale: 0.0,
+        layer_scale: 1.0,
+        layer_scalar: None,
+        ffn_activation: cfg.hidden_activation.clone(),
+        round_activations_bf16: false,
+        gemma4_ple: None,
+        gemma4_moe: None,
+        attn_norm,
+        post_attn_norm,
+        ffn_norm,
+        post_ffn_norm,
+        attn_q_norm: None,
+        attn_k_norm: None,
+        wq: None,
+        wk: None,
+        wv: None,
+        wo: None,
+        wq_bias: None,
+        wk_bias: None,
+        wv_bias: None,
+        attn_gate: None,
+        block_residual: None,
+        relative_bias: None,
+        attn_sink: None,
+        q_l2_clip: None,
+        key_input_norm: None,
+        value_input_norm: None,
+        key_conv: None,
+        value_conv: None,
+        post_attn_conv: None,
+        post_ffn_conv: None,
+        controllers: None,
         short_conv: None,
         delta_net: None,
-        mamba,
-        moe,
-        ffn_up,
-        ffn_gate,
-        ffn_down,
+        mamba: None,
+        moe: None,
+        ffn_up: None,
+        ffn_gate: None,
+        ffn_down: None,
         attn_cache,
-    })
+    }
 }
 
 /// Read a rank-3 `[channels, 1, kernel_len]` tensor and decode it to f32,

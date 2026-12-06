@@ -37,8 +37,8 @@ use rayon::prelude::*;
 
 use crate::forward::{
     ForwardConfig, ForwardError, Model, Scratch, add_residual, apply_attn_output_gate,
-    apply_rope_checked, bytes_as_f32, embed_row, head_norm, matvec, quant_mat_for_batch,
-    residual_scale, shape_error,
+    apply_rope_checked, build_attn_ctx, bytes_as_f32, embed_row, finish_logits, head_norm, matvec,
+    quant_mat_for_batch, residual_scale, scale_embeddings, shape_error,
 };
 use crate::kv::AttnCache;
 use crate::runtime::{HiddenTaps, Instance, Layer, LoadedVec, Weight};
@@ -249,6 +249,14 @@ fn batch_layer_ineligible(instance: &Instance, index: usize, ffn_width: usize) -
         // The batched path has no Mamba block, so the gate refuses the layer.
         return Some(why("mamba block"));
     }
+    if layer.round_activations_bf16 {
+        return Some(why(
+            "bf16 activation rounding runs the exact token-by-token path",
+        ));
+    }
+    if layer.gemma4_ple.is_some() || layer.gemma4_moe.is_some() {
+        return Some(why("per-layer or gemma4 MoE block"));
+    }
     if layer.layer_scale != 1.0 {
         return Some(why("non-unit layer scale"));
     }
@@ -422,14 +430,6 @@ pub(crate) fn ineligible_reason(
     let cfg = &instance.config;
     let hidden = cfg.embedding_length;
     let n = tokens.len();
-    if cfg.arch == "gemma4" {
-        // Gemma 4's block (per-layer inputs, shared KV, BF16 activation
-        // rounding) runs only in the per-token forward. Gemma 3 batches.
-        return Some(format!(
-            "architecture {} runs the exact token-by-token path",
-            cfg.arch
-        ));
-    }
     if instance.gemma4_per_layer.is_some() {
         return Some("per-layer input model runs the exact token-by-token path".into());
     }
@@ -943,20 +943,31 @@ fn batch_head_rows(weight: &Weight, n: usize) -> bool {
     )
 }
 
-/// Apply the LM-head multiplier and final softcap.
-fn finish_logits(config: &ForwardConfig, logits: &mut [f32]) {
-    if config.lm_head_multiplier != 0.0 && config.lm_head_multiplier != 1.0 {
-        let scale = config.lm_head_multiplier;
-        for value in logits.iter_mut() {
-            *value *= scale;
-        }
-    }
-    if config.final_logit_softcap > 0.0 {
-        let softcap = config.final_logit_softcap;
-        for value in logits.iter_mut() {
-            *value = mantle_ops::activations::fast_softcap(*value, softcap);
-        }
-    }
+/// Project one hidden row through `output_norm` + `output` and finish logits.
+fn emit_logits_row(
+    instance: &Instance,
+    scratch: &mut Scratch,
+    config: &ForwardConfig,
+    row_hidden: &[f32],
+) -> Result<Vec<f32>, ForwardError> {
+    let hidden = row_hidden.len();
+    let vocab = instance.config.vocab_size;
+    let eps = instance.rms_epsilon;
+    rms_norm(
+        &mut scratch.norm[..hidden],
+        row_hidden,
+        &instance.output_norm.values,
+        eps,
+    );
+    matvec(
+        &mut scratch.logits[..vocab],
+        &instance.output,
+        &scratch.norm[..hidden],
+        &mut scratch.quant_q16,
+        &mut scratch.quant_scales,
+    )?;
+    finish_logits(config, &mut scratch.logits[..vocab]);
+    Ok(scratch.logits[..vocab].to_vec())
 }
 
 /// `batchPrefillChunk.forEachRow`.
@@ -998,18 +1009,7 @@ fn chunk_forward(
             None => embed_row(&instance.embeddings, tok as usize, row)?,
         }
     }
-    if config.embedding_multiplier != 0.0 && config.embedding_multiplier != 1.0 {
-        let scale = config.embedding_multiplier;
-        for value in &mut batch.x[..n * hidden] {
-            *value *= scale;
-        }
-    }
-    if instance.mu_p_scale != 1.0 {
-        let scale = instance.mu_p_scale;
-        for value in &mut batch.x[..n * hidden] {
-            *value *= scale;
-        }
-    }
+    scale_embeddings(&mut batch.x[..n * hidden], config, instance.mu_p_scale);
 
     // Hidden taps: the embedding output (layer -1) then each layer's post-FFN
     // residual. Read-only.
@@ -1069,25 +1069,9 @@ fn chunk_forward(
     match emit {
         Emit::None => Ok(Vec::new()),
         Emit::Last => {
-            // `FusedRMSNormMatVec` on the last row. CPU ops have no fused
-            // kernel, so this is the same RMSNorm + matvec the per-token output
-            // head runs.
             let row = (n - 1) * hidden;
-            rms_norm(
-                &mut scratch.norm[..hidden],
-                &batch.x[row..row + hidden],
-                &instance.output_norm.values,
-                eps,
-            );
-            matvec(
-                &mut scratch.logits[..vocab],
-                &instance.output,
-                &scratch.norm[..hidden],
-                &mut scratch.quant_q16,
-                &mut scratch.quant_scales,
-            )?;
-            finish_logits(config, &mut scratch.logits[..vocab]);
-            Ok(vec![scratch.logits[..vocab].to_vec()])
+            let logits = emit_logits_row(instance, scratch, config, &batch.x[row..row + hidden])?;
+            Ok(vec![logits])
         }
         Emit::All if batch_head_rows(&instance.output, n) => {
             for r in 0..n {
@@ -1120,21 +1104,12 @@ fn chunk_forward(
             let mut rows = Vec::with_capacity(n);
             for r in 0..n {
                 let row = r * hidden;
-                rms_norm(
-                    &mut scratch.norm[..hidden],
+                rows.push(emit_logits_row(
+                    instance,
+                    scratch,
+                    config,
                     &batch.x[row..row + hidden],
-                    &instance.output_norm.values,
-                    eps,
-                );
-                matvec(
-                    &mut scratch.logits[..vocab],
-                    &instance.output,
-                    &scratch.norm[..hidden],
-                    &mut scratch.quant_q16,
-                    &mut scratch.quant_scales,
-                )?;
-                finish_logits(config, &mut scratch.logits[..vocab]);
-                rows.push(scratch.logits[..vocab].to_vec());
+                )?);
             }
             Ok(rows)
         }
@@ -1506,11 +1481,9 @@ fn attention_block(
                 r,
                 n_head,
                 head_dim,
-                kv_stride,
                 window,
                 scale,
                 softcap,
-                cache_len,
             );
         }
     } else {
@@ -1543,27 +1516,14 @@ fn attention_block(
             norm_s,
             n,
         )?;
-        if gate_rows == n_head && n_head != q_dim {
-            for r in 0..n {
-                let row = &mut attn[r * q_dim..(r + 1) * q_dim];
-                let gate = &attn_gate[r * gate_rows..(r + 1) * gate_rows];
-                for h in 0..n_head {
-                    let s = mantle_ops::activations::sigmoid(gate[h]);
-                    for value in &mut row[h * head_dim..(h + 1) * head_dim] {
-                        *value *= s;
-                    }
-                }
-            }
-        } else {
-            for r in 0..n {
-                apply_attn_output_gate(
-                    &attn_gate[r * gate_rows..(r + 1) * gate_rows],
-                    &mut scratch.gate_sig,
-                    &mut attn[r * q_dim..(r + 1) * q_dim],
-                    n_head,
-                    head_dim,
-                );
-            }
+        for r in 0..n {
+            apply_attn_output_gate(
+                &attn_gate[r * gate_rows..(r + 1) * gate_rows],
+                &mut scratch.gate_sig,
+                &mut attn[r * q_dim..(r + 1) * q_dim],
+                n_head,
+                head_dim,
+            );
         }
     }
 
@@ -1622,7 +1582,6 @@ fn attend_rows(
     let n_head = instance.head_count;
     let head_dim = instance.head_dim;
     let kv_heads = layer.head_kv;
-    let kv_stride = instance.max_kv_stride;
     let window = layer.attn_window;
     let mut scale = layer.attn_scale;
     if scale == 0.0 {
@@ -1667,36 +1626,18 @@ fn attend_rows(
                         };
                         (pos, start)
                     };
-                    let (k8, k8s) = match cache.k_q8() {
-                        Some((k, s)) => (Some(k), Some(s)),
-                        None => (None, None),
-                    };
-                    let (v8, v8s) = match cache.v_q8() {
-                        Some((v, s)) => (Some(v), Some(s)),
-                        None => (None, None),
-                    };
-                    ctxs.push(AttnContext {
-                        q: &q[r * q_dim..(r + 1) * q_dim],
-                        cache_k: cache.k_f32(),
-                        cache_v: cache.v_f32(),
-                        cache_k16: cache.k_f16(),
-                        cache_v16: cache.v_f16(),
-                        cache_kq8: k8,
-                        cache_vq8: v8,
-                        cache_kq8s: k8s,
-                        cache_vq8s: v8s,
-                        attn_out: out_row,
-                        ops: None,
+                    ctxs.push(build_attn_ctx(
+                        cache,
+                        &q[r * q_dim..(r + 1) * q_dim],
+                        out_row,
                         pos,
                         start,
-                        kv_stride,
                         head_dim,
                         n_head,
                         kv_heads,
                         scale,
                         softcap,
-                        cache_len,
-                    });
+                    ));
                 }
                 run_attn_prefill(&mut ctxs, scores, tile_out);
             },
@@ -1714,11 +1655,9 @@ fn attend_row(
     r: usize,
     n_head: usize,
     head_dim: usize,
-    kv_stride: usize,
     window: usize,
     scale: f32,
     softcap: f32,
-    cache_len: usize,
 ) {
     let pos = start_pos + r;
     let start = if window > 0 {
@@ -1727,36 +1666,18 @@ fn attend_row(
         0
     };
     let cache: &AttnCache = &instance.layers[index].attn_cache;
-    let (k8, k8s) = match cache.k_q8() {
-        Some((k, s)) => (Some(k), Some(s)),
-        None => (None, None),
-    };
-    let (v8, v8s) = match cache.v_q8() {
-        Some((v, s)) => (Some(v), Some(s)),
-        None => (None, None),
-    };
-    let mut ctx = AttnContext {
-        q: &q[r * n_head * head_dim..],
-        cache_k: cache.k_f32(),
-        cache_v: cache.v_f32(),
-        cache_k16: cache.k_f16(),
-        cache_v16: cache.v_f16(),
-        cache_kq8: k8,
-        cache_vq8: v8,
-        cache_kq8s: k8s,
-        cache_vq8s: v8s,
-        attn_out: &mut attn[r * n_head * head_dim..],
-        ops: None,
+    let mut ctx = build_attn_ctx(
+        cache,
+        &q[r * n_head * head_dim..],
+        &mut attn[r * n_head * head_dim..],
         pos,
         start,
-        kv_stride,
         head_dim,
         n_head,
-        kv_heads: instance.layers[index].head_kv,
+        instance.layers[index].head_kv,
         scale,
         softcap,
-        cache_len,
-    };
+    );
     run_attn_heads(&mut ctx, &mut scratch.scores, 0, n_head);
 }
 
