@@ -20,10 +20,10 @@ use rayon::prelude::*;
 /// The default share of the mean diagonal added to `H` before factoring.
 /// Calibration often captures fewer rows than `H` has columns, which leaves
 /// `H` singular without some damping, and the sweep then fits that sample
-/// instead of the model's inputs. On Qwen3-0.6B and Qwen3.5-0.8B MLPs,
-/// scored by KL on held-out text, the published 0.01 was the worst setting
-/// tried for nq4-32 and tq-64; 0.3 was best for tq-64 and within noise of
-/// the best for nq4-32.
+/// instead of the model's inputs. On Qwen3.5-0.8B MLPs with 4k calibration
+/// tokens, scored by KL on held-out text, 0.3 beat 1 and 3 for tq-64 and
+/// was within noise of them for nq4-32. Qwen3-0.6B preferred 0.03 for
+/// both, and the published 0.01 trailed it there by up to 13%.
 pub const DEFAULT_DAMP: f64 = 0.3;
 
 /// `U`, the upper Cholesky factor of `(H + damp I)^-1`, for one input width,
