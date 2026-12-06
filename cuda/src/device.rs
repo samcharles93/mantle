@@ -1770,7 +1770,7 @@ impl DeviceModel {
     fn run_core(
         &mut self,
         token: u32,
-        mut taps: Option<&mut Vec<Vec<f32>>>,
+        taps: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<(), DeviceError> {
         if token as usize >= self.dims.vocab {
             return Err(DeviceError::TokenOutOfRange {
@@ -1786,8 +1786,17 @@ impl DeviceModel {
             });
         }
 
-        self.load_embedding_row(token)?;
+        self.embed_token(token)?;
+        if self.looped.is_some() {
+            return self.run_looped_core(taps);
+        }
+        self.load_per_layer_inputs(token)?;
+        self.run_decoder_layers(0, taps)
+    }
 
+    /// Loads `token`'s scaled embedding into the residual stream.
+    fn embed_token(&mut self, token: u32) -> Result<(), DeviceError> {
+        self.load_embedding_row(token)?;
         let embedding_multiplier = self.embedding_multiplier;
         if embedding_multiplier != 0.0 && embedding_multiplier != 1.0 {
             scale_f32_in_place(&self.cuda, &mut self.scratch.x, embedding_multiplier)?;
@@ -1795,10 +1804,18 @@ impl DeviceModel {
         if self.mu_p_scale != 1.0 {
             scale_f32_in_place(&self.cuda, &mut self.scratch.x, self.mu_p_scale)?;
         }
-        if self.looped.is_some() {
-            return self.run_looped_core(taps);
-        }
-        self.load_per_layer_inputs(token)?;
+        Ok(())
+    }
+
+    /// Layers `first..` over the residual in `scratch.x` at the current
+    /// position, then the output head, then the position advance. `first > 0`
+    /// resumes a token whose earlier layers ran elsewhere.
+    fn run_decoder_layers(
+        &mut self,
+        first: usize,
+        mut taps: Option<&mut Vec<Vec<f32>>>,
+    ) -> Result<(), DeviceError> {
+        let pos = self.pos;
 
         let DeviceModel {
             graphs,
@@ -1831,7 +1848,7 @@ impl DeviceModel {
 
         let _token = PhaseScope::new(cuda, Phase::Token);
 
-        for (index, layer) in layers.iter_mut().enumerate() {
+        for (index, layer) in layers.iter_mut().enumerate().skip(first) {
             let _p = PhaseScope::new(cuda, Phase::AttnNorm);
             rmsnorm(
                 cuda,

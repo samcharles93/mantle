@@ -142,6 +142,15 @@ unsafe extern "C" {
         n: i32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn mantleCudaCopyStridedRowsF32(
+        dst: *mut f32,
+        src: *const f32,
+        rows: i32,
+        width: i32,
+        src_stride: i64,
+        src_offset: i64,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaSiluF32InPlace(x: *mut f32, n: i32, stream: CudaStream) -> i32;
     pub(crate) fn mantleCudaSiluMulF32(
         gate: *const f32,

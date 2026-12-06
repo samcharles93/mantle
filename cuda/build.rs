@@ -21,6 +21,7 @@ const KERNELS: &[&str] = &[
     "shortconv",
     "round_bf16",
     "scale_round_bf16",
+    "strided_rows",
     "attn_fused",
     "mamba_depthwise_conv",
     "mamba_activation",

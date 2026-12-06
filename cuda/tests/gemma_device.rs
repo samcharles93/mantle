@@ -239,11 +239,10 @@ fn gemma_device_matches_cpu_per_layer() {
     }
 }
 
-/// A prompt must take the exact per-token path (the batch kernels run one SiLU
-/// FFN, one shared head geometry and its own KV per layer), and its last logits
-/// must still match the CPU prompt.
+/// The prompt's last logits must match the CPU prompt, whichever path the
+/// device took, and a refused batch must say why.
 #[test]
-fn gemma_device_prefill_falls_back_to_the_token_path() {
+fn gemma_device_prefill_matches_cpu() {
     let _gpu_guard = mantle_testkit::gpu_lock();
     let _guard = GPU_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     if !cuda_available() {
@@ -267,9 +266,8 @@ fn gemma_device_prefill_falls_back_to_the_token_path() {
         let mut cpu = cpu_model(&path, max_context);
         let device_logits = device.prefill(&PROMPT).expect("device prefill");
         let stats = device.last_prefill().clone();
-        assert!(!stats.batched, "{}: prefill must not batch", case.name);
         assert!(
-            stats.fallback_reason.is_some(),
+            stats.batched || stats.fallback_reason.is_some(),
             "{}: prefill must record why it fell back",
             case.name
         );
@@ -284,6 +282,7 @@ fn gemma_device_prefill_falls_back_to_the_token_path() {
             case.logit_bound,
             stats.fallback_reason.unwrap_or_default()
         );
+        println!("{}: prefill batched {}", case.name, stats.batched);
     }
 }
 

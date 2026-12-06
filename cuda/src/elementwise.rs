@@ -341,6 +341,61 @@ pub fn scale_round_bf16(cuda: &Cuda, data: &mut DeviceBuffer, scale: f32) -> Res
     scale_round_bf16_n(cuda, data, scale, data.len)
 }
 
+/// `dst[r * width + w] = src[r * src_stride + src_offset + w]` for `rows` rows:
+/// one column band of a row-major matrix, packed.
+pub fn copy_strided_rows(
+    cuda: &Cuda,
+    dst: &mut DeviceBuffer,
+    src: &DeviceBuffer,
+    rows: usize,
+    width: usize,
+    src_stride: usize,
+    src_offset: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaCopyStridedRowsF32";
+    let packed = rows
+        .checked_mul(width)
+        .ok_or_else(|| CudaError::invalid(OP, "rows * width overflows usize"))?;
+    let last_end = rows
+        .checked_sub(1)
+        .and_then(|last| last.checked_mul(src_stride))
+        .and_then(|start| start.checked_add(src_offset))
+        .and_then(|start| start.checked_add(width))
+        .ok_or_else(|| CudaError::invalid(OP, "source extent overflows usize"))?;
+    if src_offset + width > src_stride {
+        return Err(CudaError::invalid(
+            OP,
+            "band does not fit inside a source row",
+        ));
+    }
+    dst.require_len(packed, OP)?;
+    src.require_len(last_end, OP)?;
+    let rows_cuda = dim(OP, "rows", rows)?;
+    let width_cuda = dim(OP, "width", width)?;
+    let stride_cuda =
+        i64::try_from(src_stride).map_err(|_| CudaError::invalid(OP, "src_stride exceeds i64"))?;
+    let offset_cuda =
+        i64::try_from(src_offset).map_err(|_| CudaError::invalid(OP, "src_offset exceeds i64"))?;
+    let dst_ptr = dst.f32_ptr(OP)?;
+    let src_ptr = src.f32_const(OP)?;
+    // SAFETY: dst holds rows*width elements, src covers the last row's band
+    // (checked above), and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaCopyStridedRowsF32(
+                dst_ptr,
+                src_ptr,
+                rows_cuda,
+                width_cuda,
+                stride_cuda,
+                offset_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// `x[i] = x[i] / (1 + exp(-x[i]))` in place for the first `n` elements.
 pub fn silu_f32_in_place_n(cuda: &Cuda, x: &mut DeviceBuffer, n: usize) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaSiluF32InPlace";

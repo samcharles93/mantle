@@ -1,7 +1,18 @@
 //! Batched prompt prefill on the device.
 //!
-//! Supports dense attention/SiLU layers (bf16, f32, q8, q4, k4 weights) and
-//! the LFM2/LFM3 short-conv block.
+//! Supports dense attention layers with a SiLU or GELU feed-forward (bf16, f32,
+//! q8, q4, k4 weights), the LFM2/LFM3 short-conv block and Gemma 4: per-layer
+//! inputs, BF16 activation rounding at the per-token path's points, a value
+//! stream taken from the key, the weightless V head norm, per-layer widths and
+//! shared-KV layers.
+//!
+//! # Shared-KV layers
+//!
+//! A shared-KV layer writes no cache and reads an owning layer's, and only the
+//! last prompt row's output is observable past the last owning layer. The
+//! owning layers therefore run batched over every row, and the shared layers
+//! run once, token by token, on the last row, against the caches the batch has
+//! just filled.
 //!
 //! # Chunks
 //!
@@ -31,6 +42,7 @@
 //! silently:
 //!
 //! - fewer than two tokens;
+//! - shared-KV layers that are not a suffix reading owning layers;
 //! - a layer whose KV row is not a multiple of the 32-element quant block;
 //! - a layer the batched RoPE path cannot take (`NoRoPE`, or a table longer
 //!   than half the head dimension);
@@ -50,22 +62,23 @@
 //! synchronisation is the logits download.
 
 use crate::{
-    Blas, Cuda, CudaError, DeviceBuffer, GemmShape, add_bias_rows, add_vectors, apply_rope_rows,
-    attention_inner_f16_cache, attention_inner_f16_cache_batch, attention_inner_mixed_cache,
-    attention_inner_mixed_cache_batch, attention_prefill_f16, attention_prefill_f16_supported,
-    attn_gate_scale, convert_f32_to_bf16_n, deltanet_conv_silu_batch, deltanet_prefill_batch,
-    logit_softcap, quant_batch_mma_supported, quant_matvec_cached_batch,
-    quant_matvec_cached_batch_mma_hilo, quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo,
-    quant_matvec_nq4_batch, quant_matvec_nq4_batch_mma_hilo, quant_matvec_q4_batch,
-    quant_matvec_q4_batch_mma_hilo, rmsnorm, rmsnorm_gated_heads, rmsnorm_rows, scale_add,
-    scale_f32_in_place, shortconv_depthwise_batch, shortconv_state_rotate, silu_mul,
-    split_fused_q_gate, store_kv_f16_row, store_kv_f16_rows, store_kv_pairs_q8_row_broadcast,
+    Blas, Cuda, CudaError, DeviceBuffer, GemmShape, add_bias_rows, add_vectors, add_vectors_n,
+    apply_rope_rows, attention_inner_f16_cache, attention_inner_f16_cache_batch,
+    attention_inner_mixed_cache, attention_inner_mixed_cache_batch, attention_prefill_f16,
+    attention_prefill_f16_supported, attn_gate_scale, convert_f32_to_bf16_n, copy_strided_rows,
+    deltanet_conv_silu_batch, deltanet_prefill_batch, logit_softcap, quant_batch_mma_supported,
+    quant_matvec_cached_batch, quant_matvec_cached_batch_mma_hilo, quant_matvec_k4_batch,
+    quant_matvec_k4_batch_mma_hilo, quant_matvec_nq4_batch, quant_matvec_nq4_batch_mma_hilo,
+    quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo, rmsnorm, rmsnorm_gated_heads,
+    rmsnorm_rows, round_bf16_n, scale_add, scale_f32_in_place, scale_f32_in_place_n,
+    shortconv_depthwise_batch, shortconv_state_rotate, split_fused_q_gate, store_kv_f16_row,
+    store_kv_f16_rows, store_kv_pairs_q8_row_broadcast,
 };
 
 use super::{
     DeviceAttention, DeviceDeltaNet, DeviceError, DeviceKv, DeviceKvStorage, DeviceLayer,
-    DeviceModel, DeviceShortConv, FfnActivation, Resident, ResidentLayout, Scratch, branch_scale,
-    host_embedding_row, matvec_selected, shape,
+    DeviceModel, DevicePerLayerInputs, DeviceShortConv, Resident, ResidentLayout, Scratch,
+    apply_activation_mul, branch_scale, host_embedding_row, matvec_selected, shape,
 };
 
 /// What the last [`DeviceModel::prefill`] call did.
@@ -145,10 +158,11 @@ impl DeviceModel {
         let rows = batch.n;
         let mut chunks = 0;
         let mut logits = Vec::new();
-        for chunk in tokens.chunks(rows) {
+        let chunk_count = n.div_ceil(rows);
+        for (index, chunk) in tokens.chunks(rows).enumerate() {
             // The scratch is allocated for `rows`; `n` is what this pass runs.
             batch.n = chunk.len();
-            logits = self.prefill_batched(chunk, &mut batch)?;
+            logits = self.prefill_batched(chunk, &mut batch, index + 1 == chunk_count)?;
             chunks += 1;
         }
         self.prefill_stats = PrefillStats {
@@ -193,39 +207,42 @@ impl DeviceModel {
         if n < 2 {
             return Some("fewer than two tokens: the reference needs at least two rows".into());
         }
-        // The batch kernels run one SiLU FFN, one shared head geometry and its
-        // own KV per layer. Gemma 4 (`gemma4`) and every model with per-layer
-        // inputs, shared KV, a value stream from the key, the V head norm, a
-        // rounded block or a GELU FFN runs the exact per-token path instead,
-        // as the reference does for `gemma4`.
-        if self.looped.is_some() || self.per_layer.is_some() || self.arch == "gemma4" {
+        if self.looped.is_some() {
             return Some(format!(
                 "architecture {} runs the exact token-by-token path",
                 self.arch
             ));
         }
-        let dims = &self.dims;
-        for (index, layer) in self.layers.iter().enumerate() {
-            if layer.ffn_activation != FfnActivation::Silu {
+        // Shared-KV consumer layers write nothing and only the last row's
+        // output matters past them, so they run per token on that row after the
+        // owning layers. That needs them to be a suffix whose sources are
+        // owning layers.
+        let owned_end = self.owned_layer_end();
+        for (index, layer) in self.layers.iter().enumerate().skip(owned_end) {
+            let Some(attention) = &layer.attention else {
                 return Some(format!(
-                    "layer {index}: batched prefill runs a SiLU feed-forward only"
-                ));
-            }
-            if layer.gemma4_round {
-                return Some(format!(
-                    "layer {index}: BF16 activation rounding runs the exact token-by-token path"
-                ));
-            }
-            // A recurrent layer has no attention block, but the batched FFN
-            // still runs whole-buffer kernels on `n * max_ffn` scratch.
-            let Some(ffn) = layer.ffn.dense() else {
-                return Some(format!(
-                    "layer {index}: host-routed experts run token by token"
+                    "layer {index}: a layer without attention follows shared-KV layers"
                 ));
             };
-            if ffn.width != dims.max_ffn {
+            if attention.owns_kv {
                 return Some(format!(
-                    "layer {index}: FFN width differs from the model maximum"
+                    "layer {index}: an owning layer follows shared-KV layers"
+                ));
+            }
+            if attention.kv_source >= owned_end || self.kv[attention.kv_source].is_none() {
+                return Some(format!(
+                    "layer {index}: its KV source {} is not an owning layer",
+                    attention.kv_source
+                ));
+            }
+        }
+        let dims = &self.dims;
+        for (index, layer) in self.layers.iter().enumerate().take(owned_end) {
+            // A recurrent layer has no attention block, but it still has the
+            // batched FFN.
+            if layer.ffn.dense().is_none() {
+                return Some(format!(
+                    "layer {index}: host-routed experts run token by token"
                 ));
             }
             if let Some(dn) = &layer.delta_net
@@ -243,14 +260,9 @@ impl DeviceModel {
             if let Some(reason) = &attention.prefill_blocker {
                 return Some(reason.clone());
             }
-            if !attention.owns_kv || attention.value_from_key || attention.v_ones.is_some() {
+            if !attention.owns_kv {
                 return Some(format!(
-                    "layer {index}: shared or derived K/V runs the exact token-by-token path"
-                ));
-            }
-            if attention.q_dim != dims.max_q_dim || attention.kv_stride != dims.max_kv_stride {
-                return Some(format!(
-                    "layer {index}: per-layer widths differ from the model maximum"
+                    "layer {index}: an owning-layer prefix holds a shared-KV layer"
                 ));
             }
             if !attention.kv_stride.is_multiple_of(32) {
@@ -287,11 +299,62 @@ impl DeviceModel {
         Ok(logits)
     }
 
+    /// First layer of the shared-KV suffix, or the layer count when every layer
+    /// owns its KV.
+    fn owned_layer_end(&self) -> usize {
+        self.layers
+            .iter()
+            .position(|layer| layer.attention.as_ref().is_some_and(|a| !a.owns_kv))
+            .unwrap_or(self.layers.len())
+    }
+
+    /// One chunk. Only the last chunk of a prompt produces logits; the earlier
+    /// ones exist to fill the caches and carried state.
     fn prefill_batched(
         &mut self,
         tokens: &[u32],
         batch: &mut Batch,
+        last: bool,
     ) -> Result<Vec<f32>, DeviceError> {
+        let n = tokens.len();
+        let owned_end = self.owned_layer_end();
+        self.prefill_owned_layers(tokens, batch, owned_end)?;
+        if !last {
+            self.pos += n;
+            return Ok(Vec::new());
+        }
+        if owned_end == self.layers.len() {
+            return self.prefill_head(batch);
+        }
+        // The shared layers see only the last row, at its own position, with
+        // that token's per-layer inputs.
+        let hidden = self.dims.hidden;
+        let last_token = tokens[n - 1];
+        self.embed_token(last_token)?;
+        self.load_per_layer_inputs(last_token)?;
+        self.scratch.x.copy_device_range(
+            &self.cuda,
+            &self.scratch.x,
+            0,
+            &batch.x,
+            (n - 1) * hidden,
+            hidden,
+        )?;
+        self.pos += n - 1;
+        self.run_decoder_layers(owned_end, None)?;
+        self.scratch
+            .logits
+            .download(&self.cuda, &mut self.scratch.host_logits)?;
+        Ok(self.scratch.host_logits[..self.output_vocab_len()].to_vec())
+    }
+
+    /// Embeddings, per-layer inputs and layers `..owned_end` over the batch.
+    fn prefill_owned_layers(
+        &mut self,
+        tokens: &[u32],
+        batch: &mut Batch,
+        owned_end: usize,
+    ) -> Result<(), DeviceError> {
         let n = tokens.len();
         let DeviceModel {
             blas,
@@ -300,17 +363,13 @@ impl DeviceModel {
             kv,
             scratch,
             embedding,
-            output,
-            output_norm,
+            per_layer,
             dims,
             rms_epsilon,
             embedding_multiplier,
             mu_p_scale,
             residual_scale,
-            lm_head_multiplier,
-            final_logit_softcap,
             attn_logit_softcap,
-            int8_decode,
             pos,
             untiled_prefill_attention,
             ..
@@ -342,8 +401,11 @@ impl DeviceModel {
             host[index * hidden..(index + 1) * hidden].copy_from_slice(&row);
         }
         batch.x.upload_f32_at(cuda, 0, &host)?;
+        if let Some(per_layer) = per_layer.as_ref() {
+            load_per_layer_inputs_batch(&gemm, batch, per_layer, tokens, eps)?;
+        }
 
-        for (index, layer) in layers.iter_mut().enumerate() {
+        for (index, layer) in layers.iter_mut().enumerate().take(owned_end) {
             rmsnorm_rows(
                 cuda,
                 &mut batch.normed,
@@ -374,7 +436,7 @@ impl DeviceModel {
                         start_pos,
                         eps,
                         softcap: *attn_logit_softcap,
-                        n_head: dims.head_count,
+                        n_head: attention.head_count,
                         untiled: *untiled_prefill_attention,
                     },
                 )?;
@@ -386,6 +448,9 @@ impl DeviceModel {
             } else {
                 residual_add(cuda, &mut batch.x, &batch.proj, *residual_scale)?;
             }
+            if layer.gemma4_round {
+                round_bf16_n(cuda, &mut batch.x, n * hidden)?;
+            }
 
             rmsnorm_rows(
                 cuda,
@@ -396,16 +461,42 @@ impl DeviceModel {
                 hidden,
                 n,
             )?;
+            if layer.gemma4_round {
+                round_bf16_n(cuda, &mut batch.normed, n * hidden)?;
+            }
             run_ffn_batch(&gemm, batch, layer)?;
-            if let Some(post) = &layer.post_ffn_norm {
+            if layer.gemma4_round {
+                finish_gemma4_layer(&gemm, batch, layer, per_layer.as_ref(), index, eps)?;
+            } else if let Some(post) = &layer.post_ffn_norm {
                 rmsnorm_rows(cuda, &mut batch.branch, &batch.down, post, eps, hidden, n)?;
                 residual_add(cuda, &mut batch.x, &batch.branch, *residual_scale)?;
             } else {
                 residual_add(cuda, &mut batch.x, &batch.down, *residual_scale)?;
             }
         }
+        Ok(())
+    }
 
-        // Output head for the last row only: norm, then the n = 1 decode matvec.
+    /// Output head over the last row of the batch, then the position advance.
+    fn prefill_head(&mut self, batch: &mut Batch) -> Result<Vec<f32>, DeviceError> {
+        let n = batch.n;
+        let DeviceModel {
+            blas,
+            cuda,
+            scratch,
+            output,
+            output_norm,
+            dims,
+            rms_epsilon,
+            lm_head_multiplier,
+            final_logit_softcap,
+            int8_decode,
+            pos,
+            ..
+        } = self;
+        let hidden = dims.hidden;
+        let eps = *rms_epsilon;
+        // Norm, then the n = 1 decode matvec.
         batch
             .last
             .copy_device_range(cuda, &batch.last, 0, &batch.x, (n - 1) * hidden, hidden)?;
@@ -482,6 +573,18 @@ struct DeltaBatchScratch {
     out: DeviceBuffer,
 }
 
+/// Gemma 4 per-layer input staging, present when the model has them.
+struct PleBatchScratch {
+    /// `[n, layers * width]`: the per-layer inputs, token-major.
+    input: DeviceBuffer,
+    /// The projection of the embeddings, then reused for nothing else.
+    proj: DeviceBuffer,
+    /// The per-layer token embeddings.
+    tok: DeviceBuffer,
+    /// One layer's `[n, width]` band of `input`.
+    slice: DeviceBuffer,
+}
+
 /// Every `[n, ...]` device buffer one batched prefill uses.
 struct Batch {
     n: usize,
@@ -502,6 +605,8 @@ struct Batch {
     k: DeviceBuffer,
     k_normed: DeviceBuffer,
     v: DeviceBuffer,
+    /// The V head norm's output, present when a layer norms its values.
+    v_normed: Option<DeviceBuffer>,
     up: DeviceBuffer,
     ffn_gate: DeviceBuffer,
     act: DeviceBuffer,
@@ -509,6 +614,7 @@ struct Batch {
     last: DeviceBuffer,
     conv: Option<ConvScratch>,
     delta: Option<DeltaBatchScratch>,
+    ple: Option<PleBatchScratch>,
     gemm: GemmScratch,
 }
 
@@ -570,6 +676,26 @@ impl Batch {
         } else {
             None
         };
+        let ple = if model.per_layer.is_some() && dims.ple_total() > 0 {
+            let total = dims.ple_total();
+            Some(PleBatchScratch {
+                input: cuda.alloc_f32(n * total)?,
+                proj: cuda.alloc_f32(n * total)?,
+                tok: cuda.alloc_f32(n * total)?,
+                slice: cuda.alloc_f32(n * dims.ple_hidden)?,
+            })
+        } else {
+            None
+        };
+        let v_normed = if model
+            .layers
+            .iter()
+            .any(|layer| layer.attention.as_ref().is_some_and(|a| a.v_ones.is_some()))
+        {
+            Some(cuda.alloc_f32(n * dims.max_kv_stride)?)
+        } else {
+            None
+        };
         Ok(Self {
             n,
             x: cuda.alloc_f32(n * hidden)?,
@@ -585,12 +711,14 @@ impl Batch {
             k: cuda.alloc_f32(n * dims.max_kv_stride)?,
             k_normed: cuda.alloc_f32(n * dims.max_kv_stride)?,
             v: cuda.alloc_f32(n * dims.max_kv_stride)?,
+            v_normed,
             up: cuda.alloc_f32(n * dims.max_ffn)?,
             ffn_gate: cuda.alloc_f32(n * dims.max_ffn)?,
             act: cuda.alloc_f32(n * dims.max_ffn)?,
             last: cuda.alloc_f32(hidden)?,
             conv,
             delta,
+            ple,
             gemm: GemmScratch {
                 bf16,
                 xq: cuda.alloc_i8(n * blocks * 32)?,
@@ -887,7 +1015,9 @@ fn scales_of(weight: &Resident) -> Result<&DeviceBuffer, DeviceError> {
 // Blocks
 // ---------------------------------------------------------------------------
 
-/// The FFN half of a layer over the whole batch: up, gate, SiLU multiply, down.
+/// The FFN half of a layer over the whole batch: up, gate, gated activation,
+/// down. A Gemma 4 layer rounds to BF16 after each stage, as the per-token path
+/// does.
 fn run_ffn_batch(gemm: &Gemm, batch: &mut Batch, layer: &DeviceLayer) -> Result<(), DeviceError> {
     let n = batch.n;
     let ffn = layer
@@ -903,10 +1033,153 @@ fn run_ffn_batch(gemm: &Gemm, batch: &mut Batch, layer: &DeviceLayer) -> Result<
         gemm: scratch,
         ..
     } = batch;
+    let cuda = gemm.cuda;
+    let wide = n * ffn.width;
     gemm.project(scratch, &ffn.up, normed, up, n)?;
     gemm.project(scratch, &ffn.gate, normed, ffn_gate, n)?;
-    silu_mul(gemm.cuda, act, ffn_gate, up)?;
-    gemm.project(scratch, &ffn.down, act, down, n)
+    if layer.gemma4_round {
+        round_bf16_n(cuda, up, wide)?;
+        round_bf16_n(cuda, ffn_gate, wide)?;
+    }
+    apply_activation_mul(cuda, layer.ffn_activation, act, ffn_gate, up, wide)?;
+    if layer.gemma4_round {
+        round_bf16_n(cuda, act, wide)?;
+    }
+    gemm.project(scratch, &ffn.down, act, down, n)?;
+    if layer.gemma4_round {
+        round_bf16_n(cuda, down, n * ffn.down.rows)?;
+    }
+    Ok(())
+}
+
+/// Gemma 4 per-layer inputs for every row of the chunk: the projection of the
+/// scaled embeddings, normed per layer slice, plus the per-layer token
+/// embeddings, scaled. The same arithmetic as the per-token
+/// `load_per_layer_inputs`, over `[n, layers * width]`.
+///
+/// `batch.x` must still hold the embeddings.
+fn load_per_layer_inputs_batch(
+    gemm: &Gemm,
+    batch: &mut Batch,
+    per_layer: &DevicePerLayerInputs,
+    tokens: &[u32],
+    eps: f32,
+) -> Result<(), DeviceError> {
+    let cuda = gemm.cuda;
+    let n = batch.n;
+    let total = per_layer.total_size();
+    let width = per_layer.hidden_size;
+    let Batch {
+        x,
+        ple,
+        gemm: scratch,
+        ..
+    } = batch;
+    let ple = ple
+        .as_mut()
+        .ok_or_else(|| shape("prefill", "per-layer inputs without their scratch"))?;
+    gemm.project(scratch, &per_layer.projection, x, &mut ple.proj, n)?;
+
+    let mut host = vec![0.0f32; n * total];
+    let mut row = Vec::new();
+    for (index, &token) in tokens.iter().enumerate() {
+        host_embedding_row(&per_layer.embeddings, token, &mut row)?;
+        if per_layer.embedding_scale != 1.0 {
+            for value in &mut row {
+                *value *= per_layer.embedding_scale;
+            }
+        }
+        host[index * total..(index + 1) * total].copy_from_slice(&row);
+    }
+    ple.tok.upload_f32_at(cuda, 0, &host)?;
+
+    if per_layer.projection_scale != 1.0 {
+        scale_f32_in_place_n(cuda, &mut ple.proj, per_layer.projection_scale, n * total)?;
+    }
+    rmsnorm_rows(
+        cuda,
+        &mut ple.input,
+        &ple.proj,
+        &per_layer.projection_norm,
+        eps,
+        width,
+        n * per_layer.layer_count,
+    )?;
+    add_vectors_n(cuda, &mut ple.input, &ple.tok, n * total)?;
+    if per_layer.input_scale != 1.0 {
+        scale_f32_in_place_n(cuda, &mut ple.input, per_layer.input_scale, n * total)?;
+    }
+    Ok(())
+}
+
+/// Everything after the FFN of a Gemma 4 layer: the post-FFN norm and residual,
+/// the per-layer input residual and the layer scale, each rounded to BF16 where
+/// `run_gemma4_ffn_block` rounds. The residual uses a unit scale, not the
+/// model's residual multiplier.
+fn finish_gemma4_layer(
+    gemm: &Gemm,
+    batch: &mut Batch,
+    layer: &DeviceLayer,
+    per_layer: Option<&DevicePerLayerInputs>,
+    index: usize,
+    eps: f32,
+) -> Result<(), DeviceError> {
+    let cuda = gemm.cuda;
+    let n = batch.n;
+    let Batch {
+        x,
+        proj,
+        down,
+        branch,
+        ffn_gate,
+        act,
+        ple,
+        gemm: scratch,
+        ..
+    } = batch;
+    let hidden = layer.ffn_norm.len();
+    let wide = n * hidden;
+
+    if let Some(post) = &layer.post_ffn_norm {
+        rmsnorm_rows(cuda, branch, down, post, eps, hidden, n)?;
+        round_bf16_n(cuda, branch, wide)?;
+        add_vectors_n(cuda, x, branch, wide)?;
+    } else {
+        add_vectors_n(cuda, x, down, wide)?;
+    }
+    round_bf16_n(cuda, x, wide)?;
+
+    if let (Some(weights), Some(per_layer), Some(ple)) = (&layer.ple, per_layer, ple.as_mut()) {
+        let width = per_layer.hidden_size;
+        let gated = n * width;
+        branch.copy_device_range(cuda, branch, 0, x, 0, wide)?;
+        round_bf16_n(cuda, branch, wide)?;
+        gemm.project(scratch, &weights.input_gate, branch, ffn_gate, n)?;
+        round_bf16_n(cuda, ffn_gate, gated)?;
+        copy_strided_rows(
+            cuda,
+            &mut ple.slice,
+            &ple.input,
+            n,
+            width,
+            per_layer.total_size(),
+            index * width,
+        )?;
+        apply_activation_mul(cuda, layer.ffn_activation, act, ffn_gate, &ple.slice, gated)?;
+        round_bf16_n(cuda, act, gated)?;
+        gemm.project(scratch, &weights.projection, act, proj, n)?;
+        round_bf16_n(cuda, proj, wide)?;
+        rmsnorm_rows(cuda, branch, proj, &weights.post_norm, eps, hidden, n)?;
+        round_bf16_n(cuda, branch, wide)?;
+        add_vectors_n(cuda, x, branch, wide)?;
+        round_bf16_n(cuda, x, wide)?;
+    }
+
+    if layer.layer_scale != 0.0 && layer.layer_scale != 1.0 {
+        scale_f32_in_place_n(cuda, x, layer.layer_scale, wide)?;
+        round_bf16_n(cuda, x, wide)?;
+    }
+    Ok(())
 }
 
 /// The short-conv block over the whole batch: in-projection, causal conv over
@@ -1121,13 +1394,14 @@ fn run_attention_batch(
         k,
         k_normed,
         v,
+        v_normed,
         gemm: scratch,
         ..
     } = batch;
 
-    // The batched path is gated to models whose layers own their KV, so both
-    // projections are resident here.
-    let (Some(wk), Some(wv)) = (attention.wk.as_ref(), attention.wv.as_ref()) else {
+    // Only owning layers run batched, so the key projection is resident; the
+    // value projection is absent on a layer whose values are its keys.
+    let Some(wk) = attention.wk.as_ref() else {
         return Err(shape(
             "prefill attention",
             "a shared-KV layer cannot batch its projections",
@@ -1143,7 +1417,18 @@ fn run_attention_batch(
         gemm.project(scratch, &attention.wq, normed, q, n)?;
     }
     gemm.project(scratch, wk, normed, k, n)?;
-    gemm.project(scratch, wv, normed, v, n)?;
+    match &attention.wv {
+        Some(wv) => gemm.project(scratch, wv, normed, v, n)?,
+        None if attention.value_from_key => {
+            v.copy_device_range(cuda, v, 0, k, 0, n * kv_stride)?;
+        }
+        None => {
+            return Err(shape(
+                "prefill attention",
+                "a layer without a value projection must take values from keys",
+            ));
+        }
+    }
     if let Some(bias) = &attention.q_bias {
         add_bias_rows(cuda, q, bias, n, q_dim)?;
     }
@@ -1196,6 +1481,24 @@ fn run_attention_batch(
             n,
         )?;
     }
+
+    // The weightless V head norm runs through the per-head kernel with a vector
+    // of ones; the cache stores its output.
+    if let (Some(ones), Some(v_normed)) = (&attention.v_ones, v_normed.as_mut()) {
+        rmsnorm_rows(
+            cuda,
+            v_normed,
+            v,
+            ones,
+            eps,
+            attention.head_dim,
+            n * attention.kv_heads,
+        )?;
+    }
+    let v: &DeviceBuffer = match (&attention.v_ones, v_normed.as_ref()) {
+        (Some(_), Some(normed)) => normed,
+        _ => v,
+    };
 
     let path = choose_attention_path(cuda, attention, cache, start_pos, n, n_head, untiled)?;
     match path {
