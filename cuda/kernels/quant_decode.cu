@@ -142,6 +142,18 @@ struct QuantDecodeSegArray {
   int totalRows;
 };
 
+// Moves (seg, lrow) forward until `lrow` falls inside segment `seg`'s rows (the
+// last segment absorbs any overshoot). Shared by the cached-int8, K4 and nq4
+// multi-segment kernels.
+template <typename SegArray>
+__device__ __forceinline__ void qd_seg_advance(const SegArray &sa, int &seg,
+                                               int &lrow) {
+  while (seg < sa.nSegs - 1 && lrow >= sa.seg[seg].rows) {
+    lrow -= sa.seg[seg].rows;
+    seg++;
+  }
+}
+
 __global__ void quant_decode_dp4a_multi_kernel(QuantDecodeSegArray sa,
                                               const int8_t *__restrict__ xq,
                                               const float *__restrict__ xs,
@@ -155,10 +167,7 @@ __global__ void quant_decode_dp4a_multi_kernel(QuantDecodeSegArray sa,
 
   int seg = 0;
   int lrow = grow;
-  while (seg < nSegs - 1 && lrow >= segs[seg].rows) {
-    lrow -= segs[seg].rows;
-    seg++;
-  }
+  qd_seg_advance(sa, seg, lrow);
   if (grow >= sa.totalRows || lrow >= segs[seg].rows)
     return;
 
@@ -381,10 +390,7 @@ __global__ void quant_decode_k4_dp4a_multi_kernel(
   const int full_blocks = min(blocks_per_row, cols >> 5);
   int seg = 0;
   int lrow = grow0;
-  while (seg < sa.nSegs - 1 && lrow >= sa.seg[seg].rows) {
-    lrow -= sa.seg[seg].rows;
-    seg++;
-  }
+  qd_seg_advance(sa, seg, lrow);
 
   // Fast path: all ROWS owned by this warp stay inside one segment.
   if (lrow + ROWS <= sa.seg[seg].rows) {
@@ -407,10 +413,7 @@ __global__ void quant_decode_k4_dp4a_multi_kernel(
     const int grow = grow0 + r;
     if (grow >= sa.totalRows)
       break;
-    while (seg < sa.nSegs - 1 && lrow >= sa.seg[seg].rows) {
-      lrow -= sa.seg[seg].rows;
-      seg++;
-    }
+    qd_seg_advance(sa, seg, lrow);
     const QuantDecodeK4Seg &s = sa.seg[seg];
     float sum1[1];
     qd_k4_rows_dot<1>(s.q, s.super_scales, s.sub_scales, xq, xs, lrow, s.rows,
@@ -437,45 +440,6 @@ __device__ __forceinline__ int qd_nq4_dot16(const uint2 w, const uint4 x) {
   return __dp4a(static_cast<int>(b), static_cast<int>(x.w), d);
 }
 
-__device__ __forceinline__ float qd_nq4_row_dot(
-    const uint8_t *__restrict__ wrow, const uint16_t *__restrict__ srow,
-    int gshift, const int8_t *__restrict__ xq, const float *__restrict__ xs,
-    int full_blocks, int blocks_per_row, int cols, int lane) {
-  float sum = 0.0f;
-  const int half = lane & 1;
-  int b = 0;
-  for (; b + QD_BLOCKS_PER_STEP <= full_blocks; b += QD_BLOCKS_PER_STEP) {
-    const int blk = b + (lane >> 1);
-    const uint2 w = *reinterpret_cast<const uint2 *>(wrow + blk * 16 + half * 8);
-    const uint4 x = *reinterpret_cast<const uint4 *>(
-        xq + static_cast<size_t>(b) * QD_BLOCK + lane * 16);
-    const float s = nq4_bf16_to_f32(__ldg(srow + (blk >> gshift))) * __ldg(xs + blk);
-    sum = fmaf(s, static_cast<float>(qd_nq4_dot16(w, x)), sum);
-  }
-  if (b < full_blocks) {
-    const int blk = b + (lane >> 1);
-    if (blk < full_blocks) {
-      const uint2 w = *reinterpret_cast<const uint2 *>(wrow + blk * 16 + half * 8);
-      const uint4 x = *reinterpret_cast<const uint4 *>(
-          xq + static_cast<size_t>(blk) * QD_BLOCK + half * 16);
-      const float s = nq4_bf16_to_f32(__ldg(srow + (blk >> gshift))) * __ldg(xs + blk);
-      sum = fmaf(s, static_cast<float>(qd_nq4_dot16(w, x)), sum);
-    }
-  }
-  if (full_blocks < blocks_per_row) {
-    const int rem = cols - (full_blocks << 5);
-    if (rem > 0 && lane < rem) {
-      const int blk = full_blocks;
-      const float s = nq4_bf16_to_f32(__ldg(srow + (blk >> gshift))) * __ldg(xs + blk);
-      const uint32_t byte = __ldg(wrow + blk * 16 + (lane >> 1));
-      const int qv = static_cast<int8_t>(nq4_levels4(half ? byte >> 4 : byte) & 0xFFu);
-      const int xv = __ldg(xq + static_cast<size_t>(blk) * QD_BLOCK + lane);
-      sum = fmaf(s * static_cast<float>(qv), static_cast<float>(xv), sum);
-    }
-  }
-  return sum;
-}
-
 struct QuantDecodeNq4Seg {
   const uint8_t *q;
   const uint16_t *scales;
@@ -491,6 +455,50 @@ struct QuantDecodeNq4SegArray {
   int totalRows;
 };
 
+// One row per warp, the same ascending-block fold as the cached-int8 kernel.
+// Two or four rows per warp sharing each activation load (as K4 does) and a
+// two-step unroll both measured slower on an RTX 3060.
+__device__ __forceinline__ float qd_nq4_row_dot(
+    const QuantDecodeNq4Seg &s, int row, const int8_t *__restrict__ xq,
+    const float *__restrict__ xs, int blocks_per_row, int cols, int lane) {
+  const int full_blocks = min(blocks_per_row, cols >> 5);
+  const int half = lane & 1;
+  const uint8_t *wrow = s.q + static_cast<size_t>(row) * blocks_per_row * 16;
+  const uint16_t *srow = s.scales + static_cast<size_t>(row) * s.groupsPerRow;
+  float sum = 0.0f;
+  int b = 0;
+  for (; b + QD_BLOCKS_PER_STEP <= full_blocks; b += QD_BLOCKS_PER_STEP) {
+    const int blk = b + (lane >> 1);
+    const uint2 w = *reinterpret_cast<const uint2 *>(wrow + blk * 16 + half * 8);
+    const uint4 x = *reinterpret_cast<const uint4 *>(
+        xq + static_cast<size_t>(b) * QD_BLOCK + lane * 16);
+    const float sc = nq4_bf16_to_f32(__ldg(srow + (blk >> s.gshift))) * __ldg(xs + blk);
+    sum = fmaf(sc, static_cast<float>(qd_nq4_dot16(w, x)), sum);
+  }
+  if (b < full_blocks) {
+    const int blk = b + (lane >> 1);
+    if (blk < full_blocks) {
+      const uint2 w = *reinterpret_cast<const uint2 *>(wrow + blk * 16 + half * 8);
+      const uint4 x = *reinterpret_cast<const uint4 *>(
+          xq + static_cast<size_t>(blk) * QD_BLOCK + half * 16);
+      const float sc = nq4_bf16_to_f32(__ldg(srow + (blk >> s.gshift))) * __ldg(xs + blk);
+      sum = fmaf(sc, static_cast<float>(qd_nq4_dot16(w, x)), sum);
+    }
+  }
+  if (full_blocks < blocks_per_row) {
+    const int rem = cols - (full_blocks << 5);
+    if (rem > 0 && lane < rem) {
+      const int blk = full_blocks;
+      const float sc = nq4_bf16_to_f32(__ldg(srow + (blk >> s.gshift))) * __ldg(xs + blk);
+      const uint32_t byte = __ldg(wrow + blk * 16 + (lane >> 1));
+      const int qv = nq4_level1((lane & 1) ? byte >> 4 : byte);
+      const int xv = __ldg(xq + static_cast<size_t>(blk) * QD_BLOCK + lane);
+      sum = fmaf(sc * static_cast<float>(qv), static_cast<float>(xv), sum);
+    }
+  }
+  return sum;
+}
+
 __global__ void quant_decode_nq4_dp4a_kernel(QuantDecodeNq4SegArray sa,
                                              const int8_t *__restrict__ xq,
                                              const float *__restrict__ xs,
@@ -499,20 +507,13 @@ __global__ void quant_decode_nq4_dp4a_kernel(QuantDecodeNq4SegArray sa,
   const int grow = blockIdx.x * (blockDim.x / QD_WARP) + threadIdx.x / QD_WARP;
   int seg = 0;
   int lrow = grow;
-  while (seg < sa.nSegs - 1 && lrow >= sa.seg[seg].rows) {
-    lrow -= sa.seg[seg].rows;
-    seg++;
-  }
+  qd_seg_advance(sa, seg, lrow);
   if (grow >= sa.totalRows || lrow >= sa.seg[seg].rows)
     return;
-  const QuantDecodeNq4Seg &s = sa.seg[seg];
-  const float sum = qd_nq4_row_dot(
-      s.q + static_cast<size_t>(lrow) * blocksPerRow * 16,
-      s.scales + static_cast<size_t>(lrow) * s.groupsPerRow, s.gshift, xq, xs,
-      min(blocksPerRow, cols >> 5), blocksPerRow, cols, lane);
+  const float sum = qd_nq4_row_dot(sa.seg[seg], lrow, xq, xs, blocksPerRow, cols, lane);
   const float total = qd_warp_reduce_sum(sum);
   if (lane == 0)
-    s.y[lrow] = total;
+    sa.seg[seg].y[lrow] = total;
 }
 
 // Exact nq4 matvec on f32 activations: the fold of the cached-int8 exact
@@ -538,7 +539,7 @@ __global__ void quant_matvec_nq4_exact_kernel(
     if (s == 0.0f)
       continue;
     const uint32_t byte = __ldg(qrow + b * 16 + (lane >> 1));
-    const int8_t qv = static_cast<int8_t>(nq4_levels4((lane & 1) ? byte >> 4 : byte));
+    const int qv = nq4_level1((lane & 1) ? byte >> 4 : byte);
     sum = fmaf(s * static_cast<float>(qv), __ldg(x + c), sum);
   }
   const float total = qd_warp_reduce_sum(sum);

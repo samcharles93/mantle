@@ -3,7 +3,7 @@
 #include <cuda_runtime.h>
 
 // nq4 level table (mcf::NQ4_LEVELS) packed as four little-endian words of four
-// int8 levels each. The device tests decode every nibble value against the
+// int8 levels each. A device test runs every (code, position) pair against the
 // host table, so a drift between the two fails there.
 #define NQ4_LUT_W0 0xBFAD9881u
 #define NQ4_LUT_W1 0xF6EADDCFu
@@ -31,4 +31,12 @@ __device__ __forceinline__ float nq4_bf16_to_f32(uint16_t raw) {
 __device__ __forceinline__ void nq4_levels8(uint32_t w, uint32_t& first4, uint32_t& last4) {
     first4 = nq4_levels4(w);
     last4 = nq4_levels4(w >> 16);
+}
+
+// The int8 level of one nibble (0..15).
+__device__ __forceinline__ int nq4_level1(uint32_t nibble) {
+    const uint32_t n = nibble & 0xFu;
+    const uint32_t word = (n & 8u) ? ((n & 4u) ? NQ4_LUT_W3 : NQ4_LUT_W2)
+                                   : ((n & 4u) ? NQ4_LUT_W1 : NQ4_LUT_W0);
+    return static_cast<int8_t>(__byte_perm(word, 0u, n & 3u));
 }

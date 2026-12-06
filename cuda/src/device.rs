@@ -2109,43 +2109,8 @@ fn matvec_selected(
     weight.matvec(cuda, blas, out, x, bf16)
 }
 
-/// Fuses 2..=4 raw-nq4 matrices sharing one activation into a single DP4A launch.
-fn try_nq4_dp4a_group(
-    cuda: &Cuda,
-    pairs: &mut [(&Resident, &mut DeviceBuffer)],
-    x: &DeviceBuffer,
-    x_quant: &mut DeviceBuffer,
-    x_scale: &mut DeviceBuffer,
-) -> Result<bool, DeviceError> {
-    let cols = pairs[0].0.cols;
-    let Some((_, _, bpr, _)) = pairs[0].0.raw_nq4() else {
-        return Ok(false);
-    };
-    if !pairs
-        .iter()
-        .all(|(w, _)| w.cols == cols && w.raw_nq4().is_some_and(|(_, _, b, _)| b == bpr))
-    {
-        return Ok(false);
-    }
-    quant_decode_quantize_x(cuda, x_quant, x_scale, x, cols, bpr)?;
-    mantle_engine::profile::mark(Phase::MatvecGroup);
-    let mut segments = Vec::with_capacity(pairs.len());
-    for (w, y) in pairs.iter_mut() {
-        let (q, scales, _, group) = w.raw_nq4().expect("checked above");
-        segments.push(QuantNq4Segment {
-            q,
-            scales,
-            group,
-            y,
-            rows: w.rows,
-        });
-    }
-    quant_decode_nq4_dp4a_multi(cuda, &mut segments, x_quant, x_scale, cols, bpr)?;
-    Ok(true)
-}
-
 /// Fuses 2..=4 raw-K4 or raw-nq4 matrices sharing one activation into a single
-/// DP4A launch.
+/// DP4A launch. All must be the same format and width.
 fn try_dp4a_group(
     cuda: &Cuda,
     mode: Int8Decode,
@@ -2157,33 +2122,48 @@ fn try_dp4a_group(
     if mode != Int8Decode::Fast || pairs.len() < 2 || pairs.len() > 4 {
         return Ok(false);
     }
-    if pairs[0].0.raw_nq4().is_some() {
-        return try_nq4_dp4a_group(cuda, pairs, x, x_quant, x_scale);
-    }
     let cols = pairs[0].0.cols;
-    let Some((_, _, _, bpr)) = pairs[0].0.raw_k4() else {
+    let tag = pairs[0].0.layout.tag();
+    let Some(bpr) = pairs[0].0.layout.blocks_per_row() else {
         return Ok(false);
     };
-    if !pairs
-        .iter()
-        .all(|(w, _)| w.cols == cols && w.raw_k4().is_some_and(|(_, _, _, b)| b == bpr))
+    let k4 = pairs[0].0.raw_k4().is_some();
+    if !(k4 || pairs[0].0.raw_nq4().is_some())
+        || !pairs.iter().all(|(w, _)| {
+            w.cols == cols && w.layout.tag() == tag && w.layout.blocks_per_row() == Some(bpr)
+        })
     {
         return Ok(false);
     }
     quant_decode_quantize_x(cuda, x_quant, x_scale, x, cols, bpr)?;
     mantle_engine::profile::mark(Phase::MatvecGroup);
-    let mut segments = Vec::with_capacity(pairs.len());
-    for (w, y) in pairs.iter_mut() {
-        let (q, super_scales, sub_scales, _) = w.raw_k4().expect("checked above");
-        segments.push(QuantK4Segment {
-            q,
-            super_scales,
-            sub_scales,
-            y,
-            rows: w.rows,
-        });
+    if k4 {
+        let mut segments = Vec::with_capacity(pairs.len());
+        for (w, y) in pairs.iter_mut() {
+            let (q, super_scales, sub_scales, _) = w.raw_k4().expect("checked above");
+            segments.push(QuantK4Segment {
+                q,
+                super_scales,
+                sub_scales,
+                y,
+                rows: w.rows,
+            });
+        }
+        quant_decode_k4_dp4a_multi(cuda, &mut segments, x_quant, x_scale, cols, bpr)?;
+    } else {
+        let mut segments = Vec::with_capacity(pairs.len());
+        for (w, y) in pairs.iter_mut() {
+            let (q, scales, _, group) = w.raw_nq4().expect("checked above");
+            segments.push(QuantNq4Segment {
+                q,
+                scales,
+                group,
+                y,
+                rows: w.rows,
+            });
+        }
+        quant_decode_nq4_dp4a_multi(cuda, &mut segments, x_quant, x_scale, cols, bpr)?;
     }
-    quant_decode_k4_dp4a_multi(cuda, &mut segments, x_quant, x_scale, cols, bpr)?;
     Ok(true)
 }
 
