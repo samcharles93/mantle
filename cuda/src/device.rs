@@ -47,13 +47,14 @@
 //! layers, per-layer input (PLE) gated residuals, BF16 activation rounding,
 //! per-layer residual scalars, attention output gates, sandwich post-attention
 //! and post-FFN norms, optional projection biases, partial (zero-tail) RoPE
-//! and sliding windows, and routed MoE layers on the host as above. Gemma 4
-//! MoE, MoE without host routing, Mamba, and looped or
-//! block-attention architectures (including `inkling2_loop`) are rejected with
-//! a typed error at load. Multimodal containers whose text decoder lies inside
-//! this subset still load for text-only decoding.
+//! and sliding windows, looped and block-attention-residual stacks, native
+//! `NVFP4`/`MXFP8` routed MoE layers on device, and arbitrary routed MoE layers
+//! on the host as above. Gemma 4 MoE, non-native MoE without host routing, and
+//! Mamba are rejected with a typed error at load. Multimodal containers whose
+//! text decoder lies inside this subset still load for text-only decoding.
 
 mod generate;
+mod looped;
 mod prefill;
 
 pub use prefill::PrefillStats;
@@ -79,7 +80,7 @@ use crate::graph::{CudaGraphExec, capture_graph};
 use crate::{
     AttentionSplits, Blas, Cuda, CudaError, DECODE_MAX_CHUNKS, DType, DeviceBuffer,
     QuantActivation, QuantK4Segment, QuantSegment, add_vectors, add_vectors_n, apply_rope_inplace,
-    apply_rope_pair, argmax_into, attention_inner_f16_cache, attention_inner_mixed_cache,
+    apply_rope_pair, argmax_into_n, attention_inner_f16_cache, attention_inner_mixed_cache,
     attn_gate_scale, convert_f32_to_bf16_n, deltanet_l2norm, deltanet_recurrent, gelu_mul_n,
     logit_softcap, mamba_depthwise_conv, quant_decode_dp4a, quant_decode_dp4a_multi,
     quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi, quant_decode_quantize_x,
@@ -253,9 +254,12 @@ pub struct DeviceOptions {
     /// does, but no lower than this many positions. `None` refuses instead.
     pub fit_context: Option<usize>,
     /// Run routed (mixture-of-experts) FFN layers on the CPU from host memory
-    /// while the rest of the model stays on the device. Off, such a model is
-    /// refused as unsupported.
+    /// while the rest of the model stays on the device. Off, non-native routed
+    /// models are refused as unsupported.
     pub host_routed_experts: bool,
+    /// Number of loop passes for a looped decoder (`None` uses the container's
+    /// `loop_passes_max`).
+    pub loop_passes: Option<usize>,
 }
 
 impl Default for DeviceOptions {
@@ -269,6 +273,7 @@ impl Default for DeviceOptions {
             disable_swa: false,
             fit_context: None,
             host_routed_experts: false,
+            loop_passes: None,
         }
     }
 }
@@ -725,6 +730,7 @@ struct DeviceAttention {
     rope_half: usize,
     rope_scale: f32,
     apply_rope: bool,
+    head_count: usize,
     head_dim: usize,
     q_dim: usize,
     kv_heads: usize,
@@ -826,6 +832,7 @@ struct DeviceLayer {
     gemma4_round: bool,
     layer_scale: f32,
     ple: Option<DevicePleLayer>,
+    block: Option<Box<looped::DeviceBlockLayer>>,
 }
 
 /// A layer's feed-forward block.
@@ -835,6 +842,8 @@ enum DeviceFfn {
     /// Routed experts left in host memory and run on the CPU. See
     /// [`HostRoutedFfn`].
     HostRouted(Box<HostRoutedFfn>),
+    /// Native (`NVFP4` / `MXFP8`) routed experts resident on the device.
+    NativeRouted(Box<looped::NativeRoutedFfn>),
 }
 
 /// A dense gated FFN resident on the device.
@@ -849,7 +858,7 @@ impl DeviceFfn {
     fn dense(&self) -> Option<&DenseFfn> {
         match self {
             Self::Dense(ffn) => Some(ffn),
-            Self::HostRouted(_) => None,
+            Self::HostRouted(_) | Self::NativeRouted(_) => None,
         }
     }
 }
@@ -1106,6 +1115,7 @@ struct Dims {
     max_delta_value_heads: usize,
     ple_hidden: usize,
     ple_layer_count: usize,
+    max_gate_concat: usize,
     has_v_norm: bool,
     max_context: usize,
 }
@@ -1124,6 +1134,7 @@ impl Dims {
             .max(self.max_q_dim)
             .max(self.max_delta_value_dim)
             .max(self.ple_total())
+            .max(self.max_gate_concat)
     }
 }
 
@@ -1140,6 +1151,7 @@ pub struct DeviceModel {
     /// The embedding weight, kept for the per-token host row lookup.
     embedding: Weight,
     per_layer: Option<DevicePerLayerInputs>,
+    looped: Option<Box<looped::DeviceLooped>>,
     output: Resident,
     output_norm: DeviceBuffer,
     /// Holds the latest host embedding row until its queued copy completes.
@@ -1147,6 +1159,7 @@ pub struct DeviceModel {
     /// Holds the latest host per-layer embedding row when `per_layer` is set.
     host_ple_row: Vec<f32>,
     dims: Dims,
+    unpadded_vocab_size: usize,
     rms_epsilon: f32,
     embedding_multiplier: f32,
     mu_p_scale: f32,
@@ -1228,34 +1241,48 @@ impl DeviceModel {
         }
         let graphs_enabled =
             graphs_env_enabled(std::env::var("MANTLE_CUDA_GRAPHS").ok().as_deref());
-        validate_supported(&instance, options.kv_type, options.host_routed_experts)?;
+        let loop_passes = looped::resolve_loop_passes(&instance, options.loop_passes)?;
+        validate_supported(
+            &instance,
+            options.kv_type,
+            options.host_routed_experts,
+            loop_passes,
+        )?;
+        let is_looped = looped::is_block_residual_model(&instance);
 
         let (free_before, total_vram) = cuda.mem_info()?;
         let planned_matrices = planned_weight_bytes(&instance)?;
-        let (aux_bytes, aux_tensors) = planned_aux_bytes(&instance)?;
+        let (aux_bytes, aux_tensors) =
+            planned_aux_bytes(&instance, options.host_routed_experts, loop_passes)?;
         let planned_weights = planned_matrices
             .checked_add(aux_bytes)
             .ok_or_else(|| shape("residency", "resident size overflows usize"))?;
         // Scratch does not depend on the context, so only the KV cache moves
         // when the context is fitted.
-        let scratch_bytes = scratch_bytes(&dims_of(&instance)?);
+        let scratch_bytes = scratch_bytes(&dims_of(&instance)?)
+            .checked_add(if is_looped {
+                looped::LoopedScratch::planned_bytes(&instance)
+            } else {
+                0
+            })
+            .ok_or_else(|| shape("residency", "scratch size overflows usize"))?;
         let fixed = planned_weights
             .checked_add(scratch_bytes)
             .ok_or_else(|| shape("residency", "allocation size overflows usize"))?;
         let budget = options.vram_budget.unwrap_or(free_before);
         let requested = instance.max_context;
-        let mut kv_bytes = planned_kv_bytes(&instance, options.kv_type, requested)?;
+        let mut kv_bytes = planned_kv_bytes(&instance, options.kv_type, requested, loop_passes)?;
         let mut requested_context = None;
         if fixed.saturating_add(kv_bytes) > budget
             && let Some(floor) = options.fit_context
         {
             let room = budget.saturating_sub(fixed).saturating_sub(FIT_HEADROOM);
             let fitted = largest_context_within(requested, room, |context| {
-                planned_kv_bytes(&instance, options.kv_type, context).ok()
+                planned_kv_bytes(&instance, options.kv_type, context, loop_passes).ok()
             });
             if let Some(context) = fitted.filter(|&context| context >= floor.min(requested)) {
                 instance.max_context = context;
-                kv_bytes = planned_kv_bytes(&instance, options.kv_type, context)?;
+                kv_bytes = planned_kv_bytes(&instance, options.kv_type, context, loop_passes)?;
                 requested_context = Some(requested);
             }
         }
@@ -1301,12 +1328,45 @@ impl DeviceModel {
                 &instance,
                 index,
                 layer,
+                options.host_routed_experts,
                 &mut cache,
                 &mut v_ones_cache,
             )?);
         }
-        let actual_aux_bytes =
-            actual_aux_bytes(&output_norm, per_layer.as_ref(), &layers, &v_ones_cache);
+
+        let (kv, looped_state) = if is_looped {
+            let state = looped::DeviceLooped::build(
+                &cuda,
+                &instance,
+                dims.max_context,
+                options.kv_type,
+                loop_passes,
+            )?;
+            (
+                (0..instance.layers.len()).map(|_| None).collect(),
+                Some(Box::new(state)),
+            )
+        } else {
+            let mut kv = Vec::with_capacity(instance.layers.len());
+            for layer in &instance.layers {
+                kv.push(allocate_kv(
+                    &cuda,
+                    layer,
+                    dims.max_context,
+                    options.kv_type,
+                    false,
+                )?);
+            }
+            (kv, None)
+        };
+
+        let actual_aux_bytes = actual_aux_bytes(
+            &output_norm,
+            per_layer.as_ref(),
+            looped_state.as_deref(),
+            &layers,
+            &v_ones_cache,
+        );
         debug_assert_eq!(aux_bytes, actual_aux_bytes);
 
         let weight_tensors = cache.len() + aux_tensors;
@@ -1320,20 +1380,17 @@ impl DeviceModel {
             .sum::<usize>()
             + actual_aux_bytes;
 
-        let mut kv = Vec::with_capacity(instance.layers.len());
-        for layer in &instance.layers {
-            kv.push(allocate_kv(
-                &cuda,
-                layer,
-                dims.max_context,
-                options.kv_type,
-            )?);
-        }
-
         let scratch = Scratch::new(&cuda, &dims)?;
-        let actual_kv_bytes: usize = kv.iter().flatten().map(DeviceKv::byte_len).sum();
+        let actual_kv_bytes: usize = match &looped_state {
+            Some(state) => state.kv_byte_len(),
+            None => kv.iter().flatten().map(DeviceKv::byte_len).sum(),
+        };
+        let actual_scratch_bytes = scratch.byte_len()
+            + looped_state
+                .as_deref()
+                .map_or(0, looped::DeviceLooped::scratch_byte_len);
         debug_assert_eq!(kv_bytes, actual_kv_bytes);
-        debug_assert_eq!(scratch_bytes, scratch.byte_len());
+        debug_assert_eq!(scratch_bytes, actual_scratch_bytes);
         debug_assert_eq!(total_needed, weight_bytes + kv_bytes + scratch_bytes);
 
         let config = &instance.config;
@@ -1341,6 +1398,16 @@ impl DeviceModel {
         let host_ple_row = per_layer
             .as_ref()
             .map_or_else(Vec::new, |pl| vec![0.0; pl.total_size()]);
+        let host_weight_bytes = if options.host_routed_experts {
+            instance
+                .layers
+                .iter()
+                .filter_map(|layer| layer.moe.as_ref())
+                .map(MoELayer::weight_bytes)
+                .sum()
+        } else {
+            0
+        };
         Ok(Self {
             // A profile run replays no graphs: a captured FFN is one launch, so
             // its inner phases would be invisible in the table.
@@ -1354,10 +1421,12 @@ impl DeviceModel {
             scratch,
             embedding,
             per_layer,
+            looped: looped_state,
             output,
             output_norm,
             host_token_row: vec![0.0; dims.hidden],
             host_ple_row,
+            unpadded_vocab_size: config.unpadded_vocab_size,
             dims,
             rms_epsilon: instance.rms_epsilon,
             embedding_multiplier: config.embedding_multiplier,
@@ -1386,12 +1455,7 @@ impl DeviceModel {
                 requested_context,
                 kv_bytes,
                 scratch_bytes,
-                host_weight_bytes: instance
-                    .layers
-                    .iter()
-                    .filter_map(|layer| layer.moe.as_ref())
-                    .map(MoELayer::weight_bytes)
-                    .sum(),
+                host_weight_bytes,
                 total_needed,
                 free_before,
                 total_vram,
@@ -1399,9 +1463,17 @@ impl DeviceModel {
         })
     }
 
-    /// Vocabulary size of the resident model.
+    fn output_vocab_len(&self) -> usize {
+        if self.unpadded_vocab_size > 0 && self.unpadded_vocab_size < self.dims.vocab {
+            self.unpadded_vocab_size
+        } else {
+            self.dims.vocab
+        }
+    }
+
+    /// Vocabulary size of the resident model (trimmed when `unpadded_vocab_size` is set).
     pub fn vocab_size(&self) -> usize {
-        self.dims.vocab
+        self.output_vocab_len()
     }
 
     /// Hidden width of the resident model.
@@ -1453,6 +1525,9 @@ impl DeviceModel {
                 scale_f32_in_place(&self.cuda, &mut dn.recurrent_state, 0.0)?;
             }
         }
+        if let Some(looped) = &mut self.looped {
+            looped.reset(&self.cuda)?;
+        }
         Ok(())
     }
 
@@ -1462,16 +1537,17 @@ impl DeviceModel {
         self.scratch
             .logits
             .download(&self.cuda, &mut self.scratch.host_logits)?;
-        Ok(self.scratch.host_logits.clone())
+        Ok(self.scratch.host_logits[..self.output_vocab_len()].to_vec())
     }
 
     /// Run one token and return only the greedy token id, using the device
     /// argmax so the logits vector never crosses the bus.
     pub fn forward_token_argmax(&mut self, token: u32) -> Result<u32, DeviceError> {
         self.run_core(token, None)?;
-        argmax_into(
+        argmax_into_n(
             &self.cuda,
             &self.scratch.logits,
+            self.output_vocab_len(),
             &mut self.scratch.argmax_idx,
         )?;
         let mut index = [0i32; 1];
@@ -1495,7 +1571,10 @@ impl DeviceModel {
         self.scratch
             .logits
             .download(&self.cuda, &mut self.scratch.host_logits)?;
-        Ok((self.scratch.host_logits.clone(), taps))
+        Ok((
+            self.scratch.host_logits[..self.output_vocab_len()].to_vec(),
+            taps,
+        ))
     }
 
     /// Copies rows `[0, rows)` of `layer`'s f16 K/V cache to the host.
@@ -1645,6 +1724,9 @@ impl DeviceModel {
         if self.mu_p_scale != 1.0 {
             scale_f32_in_place(&self.cuda, &mut self.scratch.x, self.mu_p_scale)?;
         }
+        if self.looped.is_some() {
+            return self.run_looped_core(taps);
+        }
         self.load_per_layer_inputs(token)?;
 
         let DeviceModel {
@@ -1711,7 +1793,7 @@ impl DeviceModel {
                     pos,
                     *rms_epsilon,
                     *attn_logit_softcap,
-                    dims.head_count,
+                    attention.head_count,
                     *int8_decode,
                 )?;
             }
@@ -1762,9 +1844,19 @@ impl DeviceModel {
                 drop(_p);
             } else {
                 let _p = PhaseScope::new(cuda, Phase::Ffn);
-                if let DeviceFfn::HostRouted(routed) = &mut layer.ffn {
-                    routed.run(cuda, &scratch.norm, &mut scratch.proj)?;
-                } else {
+                let mut ran_routed = false;
+                match &mut layer.ffn {
+                    DeviceFfn::HostRouted(routed) => {
+                        routed.run(cuda, &scratch.norm, &mut scratch.proj)?;
+                        ran_routed = true;
+                    }
+                    DeviceFfn::NativeRouted(routed) => {
+                        routed.run(cuda, blas, &scratch.norm, &mut scratch.proj)?;
+                        ran_routed = true;
+                    }
+                    DeviceFfn::Dense(_) => {}
+                }
+                if !ran_routed {
                     run_ffn(
                         cuda,
                         blas,
@@ -3169,10 +3261,18 @@ fn layer_kv_heads(instance: &Instance, index: usize) -> usize {
         .map_or(layer.head_kv, |owner| owner.head_kv)
 }
 
+fn layer_head_count(instance: &Instance, layer: &Layer) -> usize {
+    if layer.head_count > 0 {
+        layer.head_count
+    } else {
+        instance.head_count
+    }
+}
+
 fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
     let hidden = instance.config.embedding_length;
     let vocab = instance.config.vocab_size;
-    let n_head = instance.head_count;
+    let mut n_head = instance.head_count;
     let mut max_ffn = 0usize;
     let mut max_kv_stride = 0usize;
     let mut max_q_dim = 0usize;
@@ -3181,6 +3281,7 @@ fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
     let mut max_delta_value_dim = 0usize;
     let mut max_delta_conv_dim = 0usize;
     let mut max_delta_value_heads = 0usize;
+    let mut max_gate_concat = 0usize;
     let mut have_attention = false;
     let mut has_v_norm = false;
     for (index, layer) in instance.layers.iter().enumerate() {
@@ -3190,13 +3291,18 @@ fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
         }
         if let Some((head_dim, _)) = attention_shape(layer) {
             have_attention = true;
-            let q_dim = n_head * head_dim;
+            let heads = layer_head_count(instance, layer);
+            n_head = n_head.max(heads);
+            let q_dim = heads * head_dim;
             max_q_dim = max_q_dim.max(q_dim);
             if layer.fused_q_gate {
                 max_fused_q_dim = max_fused_q_dim.max(2 * q_dim);
             }
             max_kv_stride = max_kv_stride.max(layer_kv_heads(instance, index) * head_dim);
             has_v_norm |= layer.apply_v_norm;
+        }
+        if layer.controllers.is_some() {
+            max_gate_concat = max_gate_concat.max(2 * hidden);
         }
         if let Some(dn) = &layer.delta_net {
             max_delta_key_dim = max_delta_key_dim.max(dn.key_dim);
@@ -3208,8 +3314,12 @@ fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
     if !have_attention {
         return Err(unsupported("model has no attention layers"));
     }
-    if max_ffn == 0 {
+    if instance.layers.is_empty() {
         return Err(unsupported("model has no decoder layers"));
+    }
+    if max_ffn == 0 {
+        // Every layer is routed (MoE); keep dense FFN scratch non-empty.
+        max_ffn = 1;
     }
     let (ple_hidden, ple_layer_count) = match &instance.gemma4_per_layer {
         Some(per_layer) => (per_layer.hidden_size, per_layer.layer_count),
@@ -3229,6 +3339,7 @@ fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
         max_delta_value_heads,
         ple_hidden,
         ple_layer_count,
+        max_gate_concat,
         has_v_norm,
         max_context: instance.max_context,
     })
@@ -3239,40 +3350,56 @@ fn validate_supported(
     instance: &Instance,
     kv_type: DeviceKvType,
     host_routed_experts: bool,
+    loop_passes: usize,
 ) -> Result<(), DeviceError> {
     let config = &instance.config;
-    if config.arch == "inkling2_loop" {
-        return Err(unsupported("inkling2_loop looped decoder architecture"));
+    let is_block = looped::is_block_residual_model(instance);
+    if is_block {
+        if instance.attention_residual_output_query.is_none() {
+            return Err(unsupported(
+                "block-residual model has no final output residual query",
+            ));
+        }
+        let layers = instance.layers.len();
+        if config.loop_layer_start > config.loop_layer_end || config.loop_layer_end > layers {
+            return Err(unsupported("invalid loop layer range"));
+        }
+        if loop_passes > 1 && instance.message_queries.is_none() {
+            return Err(unsupported(
+                "looped passes require cross-pass message queries",
+            ));
+        }
+    } else {
+        if instance.embedding_norm.is_some() {
+            return Err(unsupported("embedding norm"));
+        }
+        if instance.attention_residual_output_query.is_some() {
+            return Err(unsupported("block-attention output residual query"));
+        }
+        if instance.message_queries.is_some() {
+            return Err(unsupported("cross-pass loop message queries"));
+        }
+        if config.block_residual_layers > 0 {
+            return Err(unsupported("block-attention residuals"));
+        }
+        if config.loop_passes_max > 1 || config.loop_layer_start != config.loop_layer_end {
+            return Err(unsupported("looped decoder passes"));
+        }
+        if config.qk_l2_clip_threshold != 0.0 {
+            return Err(unsupported("query/key L2 clipping"));
+        }
+        if config.rel_l2_clip_threshold != 0.0 {
+            return Err(unsupported("relative-bias L2 clipping"));
+        }
+        if config.log_scaling_alpha != 0.0 {
+            return Err(unsupported("position log scaling"));
+        }
+        if config.d_rel > 0 {
+            return Err(unsupported("relative-position attention bias"));
+        }
     }
-    if instance.embedding_norm.is_some() {
-        return Err(unsupported("embedding norm"));
-    }
-    if instance.attention_residual_output_query.is_some() {
-        return Err(unsupported("block-attention output residual query"));
-    }
-    if instance.message_queries.is_some() {
-        return Err(unsupported("cross-pass loop message queries"));
-    }
-    if config.block_residual_layers > 0 {
-        return Err(unsupported("block-attention residuals"));
-    }
-    if config.loop_passes_max > 1 || config.loop_layer_start != config.loop_layer_end {
-        return Err(unsupported("looped decoder passes"));
-    }
-    if config.qk_l2_clip_threshold != 0.0 {
-        return Err(unsupported("query/key L2 clipping"));
-    }
-    if config.rel_l2_clip_threshold != 0.0 {
-        return Err(unsupported("relative-bias L2 clipping"));
-    }
-    if config.log_scaling_alpha != 0.0 {
-        return Err(unsupported("position log scaling"));
-    }
-    if config.d_rel > 0 {
-        return Err(unsupported("relative-position attention bias"));
-    }
-    if config.unpadded_vocab_size != 0 && config.unpadded_vocab_size != config.vocab_size {
-        return Err(unsupported("trimmed unpadded vocabulary"));
+    if config.unpadded_vocab_size > config.vocab_size {
+        return Err(unsupported("unpadded vocabulary exceeds vocab size"));
     }
     if config.attention_in_multiplier != 0.0 && config.attention_in_multiplier != 1.0 {
         return Err(unsupported("attention input multiplier"));
@@ -3319,7 +3446,10 @@ fn validate_supported(
     let mut have_attention = false;
     for (index, layer) in instance.layers.iter().enumerate() {
         let what = |detail: &str| unsupported(format!("layer {index}: {detail}"));
-        if layer.moe.is_some() && !host_routed_experts {
+        if let Some(moe) = &layer.moe
+            && !host_routed_experts
+            && !looped::supports_native_device_moe(moe)
+        {
             return Err(what("mixture-of-experts FFN"));
         }
         if layer.mamba.is_some() {
@@ -3328,30 +3458,32 @@ fn validate_supported(
         if layer.gemma4_moe.is_some() {
             return Err(what("Gemma 4 MoE block"));
         }
-        if layer.block_residual.is_some() {
-            return Err(what("block-attention residual"));
-        }
-        if layer.relative_bias.is_some() {
-            return Err(what("relative-position attention bias"));
-        }
-        if layer.attn_sink.is_some() {
-            return Err(what("attention sink"));
-        }
-        if layer.q_l2_clip.is_some() {
-            return Err(what("query L2 clipping"));
-        }
-        if layer.key_input_norm.is_some() || layer.value_input_norm.is_some() {
-            return Err(what("separate key/value input norms"));
-        }
-        if layer.key_conv.is_some()
-            || layer.value_conv.is_some()
-            || layer.post_attn_conv.is_some()
-            || layer.post_ffn_conv.is_some()
-        {
-            return Err(what("depthwise attention/FFN convolution"));
-        }
-        if layer.controllers.is_some() {
-            return Err(what("loop message gate controllers"));
+        if !is_block {
+            if layer.block_residual.is_some() {
+                return Err(what("block-attention residual"));
+            }
+            if layer.relative_bias.is_some() {
+                return Err(what("relative-position attention bias"));
+            }
+            if layer.attn_sink.is_some() {
+                return Err(what("attention sink"));
+            }
+            if layer.q_l2_clip.is_some() {
+                return Err(what("query L2 clipping"));
+            }
+            if layer.key_input_norm.is_some() || layer.value_input_norm.is_some() {
+                return Err(what("separate key/value input norms"));
+            }
+            if layer.key_conv.is_some()
+                || layer.value_conv.is_some()
+                || layer.post_attn_conv.is_some()
+                || layer.post_ffn_conv.is_some()
+            {
+                return Err(what("depthwise attention/FFN convolution"));
+            }
+            if layer.controllers.is_some() {
+                return Err(what("loop message gate controllers"));
+            }
         }
         if !layer.layer_scale.is_finite() {
             return Err(what("non-finite per-layer residual scalar"));
@@ -3449,10 +3581,14 @@ fn validate_supported(
                 return Err(what("shared KV source head dimension differs"));
             }
         }
+        let layer_heads = layer_head_count(instance, layer);
         let kv_heads = layer_kv_heads(instance, index);
         let kv_stride = kv_heads * head_dim;
-        if head_dim == 0 || kv_heads == 0 || !n_head.is_multiple_of(kv_heads) {
+        if head_dim == 0 || kv_heads == 0 || !layer_heads.is_multiple_of(kv_heads) {
             return Err(what("head count is not a multiple of the KV head count"));
+        }
+        if is_block {
+            looped::validate_block_layer(instance, index, layer, layer_heads, kv_stride)?;
         }
         if layer.kv_head_dim != 0 && layer.kv_head_dim != head_dim {
             return Err(what("KV head dimension differs from the head dimension"));
@@ -3467,10 +3603,11 @@ fn validate_supported(
         if inv_freq.len() * 2 > head_dim {
             return Err(what("RoPE table does not fit the head dimension"));
         }
-        if instance.layers[kv_owner(instance, index)]
-            .attn_cache
-            .cache_len()
-            == 0
+        if !is_block
+            && instance.layers[kv_owner(instance, index)]
+                .attn_cache
+                .cache_len()
+                == 0
         {
             return Err(what("attention layer has no KV cache capacity"));
         }
@@ -3494,9 +3631,9 @@ fn validate_supported(
             return Err(what("missing v_proj"));
         }
         let want_q_rows = if layer.fused_q_gate {
-            2 * n_head * head_dim
+            2 * layer_heads * head_dim
         } else {
-            n_head * head_dim
+            layer_heads * head_dim
         };
         if layer.fused_q_gate && layer.attn_gate.is_some() {
             return Err(what(
@@ -3505,7 +3642,7 @@ fn validate_supported(
         }
         check_weight_shape(wq, hidden, want_q_rows, "q_proj")?;
         check_weight_shape(wk, hidden, kv_stride, "k_proj")?;
-        check_weight_shape(wo, n_head * head_dim, hidden, "o_proj")?;
+        check_weight_shape(wo, layer_heads * head_dim, hidden, "o_proj")?;
         for (weight, name) in [(wq, "q_proj"), (wk, "k_proj"), (wo, "o_proj")] {
             require_device_weight(weight, &format!("layer {index} {name}"))?;
         }
@@ -3520,7 +3657,7 @@ fn validate_supported(
             return Err(what("K norm width differs from head dimension"));
         }
         for (bias, width, name) in [
-            (layer.wq_bias.as_ref(), n_head * head_dim, "q bias"),
+            (layer.wq_bias.as_ref(), layer_heads * head_dim, "q bias"),
             (layer.wk_bias.as_ref(), kv_stride, "k bias"),
             (layer.wv_bias.as_ref(), kv_stride, "v bias"),
         ] {
@@ -3531,7 +3668,7 @@ fn validate_supported(
             }
         }
         if let Some(gate) = &layer.attn_gate {
-            if gate.rows() != n_head && gate.rows() != n_head * head_dim {
+            if gate.rows() != layer_heads && gate.rows() != layer_heads * head_dim {
                 return Err(what(
                     "attention gate has neither one row per head nor one per element",
                 ));
@@ -3882,6 +4019,7 @@ fn planned_weight_bytes(instance: &Instance) -> Result<usize, DeviceError> {
             account_weight(&ple.input_gate, &mut seen, &mut total)?;
             account_weight(&ple.projection, &mut seen, &mut total)?;
         }
+        looped::account_block_layer_weights(layer, &mut seen, &mut total)?;
     }
     if let Some(per_layer) = &instance.gemma4_per_layer {
         account_weight(&per_layer.projection, &mut seen, &mut total)?;
@@ -3962,7 +4100,11 @@ fn account_weight(
 /// Norms, biases, replicated head norms, RoPE tables, conv kernels and conv
 /// state: the resident f32 vectors that are not matrix-shaped. Returns
 /// `(bytes, tensor count)` in the same shape the upload path allocates.
-fn planned_aux_bytes(instance: &Instance) -> Result<(usize, usize), DeviceError> {
+fn planned_aux_bytes(
+    instance: &Instance,
+    host_routed_experts: bool,
+    loop_passes: usize,
+) -> Result<(usize, usize), DeviceError> {
     let mut bytes = 0usize;
     let mut count = 0usize;
     fn add_typed(
@@ -3986,7 +4128,22 @@ fn planned_aux_bytes(instance: &Instance) -> Result<(usize, usize), DeviceError>
     if let Some(per_layer) = &instance.gemma4_per_layer {
         add_typed(&mut bytes, &mut count, per_layer.projection_norm.len(), 4)?;
     }
+    let (loop_aux, loop_count) = looped::planned_looped_aux_bytes(instance, loop_passes)?;
+    bytes = bytes
+        .checked_add(loop_aux)
+        .ok_or_else(|| shape("residency", "auxiliary size overflows usize"))?;
+    count += loop_count;
+    let hidden = instance.config.embedding_length;
     for layer in &instance.layers {
+        if let Some(moe) = &layer.moe
+            && !host_routed_experts
+        {
+            let (moe_bytes, moe_tensors) = looped::planned_native_moe_bytes(moe, hidden)?;
+            bytes = bytes
+                .checked_add(moe_bytes)
+                .ok_or_else(|| shape("residency", "native MoE size overflows usize"))?;
+            count += moe_tensors;
+        }
         add_typed(&mut bytes, &mut count, layer.attn_norm.len(), 4)?;
         add_typed(&mut bytes, &mut count, layer.ffn_norm.len(), 4)?;
         if let Some(norm) = &layer.post_attn_norm {
@@ -4052,15 +4209,32 @@ fn planned_aux_bytes(instance: &Instance) -> Result<(usize, usize), DeviceError>
     Ok((bytes, count))
 }
 
+fn layer_kv_cache_len(layer: &Layer, max_context: usize, is_block: bool) -> usize {
+    let base = layer.attn_cache.cache_len();
+    if base > 0 {
+        base.min(max_context)
+    } else if is_block {
+        if layer.attn_type == "sliding_attention" && layer.attn_window > 0 {
+            layer.attn_window.min(max_context)
+        } else {
+            max_context
+        }
+    } else {
+        0
+    }
+}
+
 /// Device KV bytes with every cache holding `context` positions (each capped at
 /// its own length, so a sliding window stops at the window).
 fn planned_kv_bytes(
     instance: &Instance,
     kv_type: DeviceKvType,
     context: usize,
+    loop_passes: usize,
 ) -> Result<usize, DeviceError> {
+    let is_block = looped::is_block_residual_model(instance);
     let mut total = 0usize;
-    for layer in &instance.layers {
+    for (index, layer) in instance.layers.iter().enumerate() {
         // A sharing consumer reads its source's cache and allocates nothing.
         if layer.is_recurrent || layer.shared_kv_source.is_some() {
             continue;
@@ -4069,7 +4243,7 @@ fn planned_kv_bytes(
         if stride == 0 {
             continue;
         }
-        let cache_len = layer.attn_cache.cache_len().min(context);
+        let cache_len = layer_kv_cache_len(layer, context, is_block);
         let bytes = match kv_type {
             DeviceKvType::F16 => cache_len
                 .checked_mul(stride)
@@ -4096,8 +4270,12 @@ fn planned_kv_bytes(
                     .ok_or_else(|| shape("kv cache", "allocation size overflows usize"))?
             }
         };
+        let visits = looped::layer_visit_count(instance, index, loop_passes);
+        let visit_bytes = bytes
+            .checked_mul(visits)
+            .ok_or_else(|| shape("kv cache", "allocation size overflows usize"))?;
         total = total
-            .checked_add(bytes)
+            .checked_add(visit_bytes)
             .ok_or_else(|| shape("kv cache", "allocation size overflows usize"))?;
     }
     Ok(total)
@@ -4108,12 +4286,16 @@ fn planned_kv_bytes(
 fn actual_aux_bytes(
     output_norm: &DeviceBuffer,
     per_layer: Option<&DevicePerLayerInputs>,
+    looped: Option<&looped::DeviceLooped>,
     layers: &[DeviceLayer],
     v_ones: &HashMap<usize, Rc<DeviceBuffer>>,
 ) -> usize {
     let mut total = output_norm.byte_len();
     if let Some(per_layer) = per_layer {
         total += per_layer.projection_norm.byte_len();
+    }
+    if let Some(looped) = looped {
+        total += looped.aux_byte_len();
     }
     for layer in layers {
         total += layer.attn_norm.byte_len()
@@ -4126,7 +4308,14 @@ fn actual_aux_bytes(
                 .post_ffn_norm
                 .as_ref()
                 .map_or(0, DeviceBuffer::byte_len)
-            + layer.ple.as_ref().map_or(0, |ple| ple.post_norm.byte_len());
+            + layer.ple.as_ref().map_or(0, |ple| ple.post_norm.byte_len())
+            + layer
+                .block
+                .as_deref()
+                .map_or(0, looped::DeviceBlockLayer::aux_byte_len);
+        if let DeviceFfn::NativeRouted(native) = &layer.ffn {
+            total += native.byte_len();
+        }
         if let Some(conv) = &layer.short_conv {
             total += conv.kernel.byte_len() + conv.state.byte_len();
         }
@@ -4620,13 +4809,14 @@ fn allocate_kv(
     layer: &Layer,
     max_context: usize,
     kv_type: DeviceKvType,
+    is_block: bool,
 ) -> Result<Option<DeviceKv>, DeviceError> {
     let stride = layer.kv_stride();
     // A sharing consumer reads its source's cache and allocates nothing.
     if stride == 0 || layer.is_recurrent || layer.shared_kv_source.is_some() {
         return Ok(None);
     }
-    let cache_len = layer.attn_cache.cache_len().min(max_context);
+    let cache_len = layer_kv_cache_len(layer, max_context, is_block);
     let elems = cache_len
         .checked_mul(stride)
         .ok_or_else(|| shape("kv cache", "layer allocation overflows usize"))?;
@@ -4670,16 +4860,20 @@ fn upload_layer(
     instance: &Instance,
     index: usize,
     layer: &Layer,
+    host_routed_experts: bool,
     cache: &mut WeightCache,
     v_ones_cache: &mut HashMap<usize, Rc<DeviceBuffer>>,
 ) -> Result<DeviceLayer, DeviceError> {
-    // A routed layer runs only its experts, as the engine does; validation has
-    // already refused it unless the caller asked for host-routed experts.
     let ffn = match &layer.moe {
-        Some(block) => DeviceFfn::HostRouted(Box::new(HostRoutedFfn::new(
+        Some(block) if host_routed_experts => DeviceFfn::HostRouted(Box::new(HostRoutedFfn::new(
             block.clone(),
             instance.config.embedding_length,
         ))),
+        Some(block) => DeviceFfn::NativeRouted(Box::new(looped::NativeRoutedFfn::from_moe(
+            cuda,
+            block,
+            instance.config.embedding_length,
+        )?)),
         None => {
             let (up, gate, down) = dense_ffn_weights(layer, index)?;
             DeviceFfn::Dense(Box::new(DenseFfn {
@@ -4690,6 +4884,7 @@ fn upload_layer(
             }))
         }
     };
+    let block = looped::upload_block_layer(cuda, layer, cache)?;
     let ffn_activation = parse_ffn_activation(&layer.ffn_activation)?;
     let ple = match &layer.gemma4_ple {
         Some(ple) => Some(DevicePleLayer {
@@ -4737,6 +4932,7 @@ fn upload_layer(
                 gemma4_round,
                 layer_scale: layer.layer_scale,
                 ple,
+                block: None,
             });
         }
         let dn = layer.delta_net.as_ref().ok_or_else(|| {
@@ -4780,6 +4976,7 @@ fn upload_layer(
             gemma4_round,
             layer_scale: layer.layer_scale,
             ple,
+            block: None,
         });
     }
 
@@ -4836,10 +5033,10 @@ fn upload_layer(
     } else {
         None
     };
+    let layer_heads = layer_head_count(instance, layer);
     let gate_per_head = !layer.fused_q_gate
         && layer.attn_gate.as_ref().is_some_and(|gate| {
-            gate.rows() == instance.head_count
-                && instance.head_count * layer.head_dim != gate.rows()
+            gate.rows() == layer_heads && layer_heads * layer.head_dim != gate.rows()
         });
     // The zero-tail V norm has no weight vector of its own, so the batched
     // weightless RMSNorm runs with an all-ones weight, shared per head
@@ -4898,8 +5095,9 @@ fn upload_layer(
             rope_half: inv_freq.len(),
             rope_scale,
             apply_rope,
+            head_count: layer_heads,
             head_dim: layer.head_dim,
-            q_dim: instance.head_count * layer.head_dim,
+            q_dim: layer_heads * layer.head_dim,
             kv_heads: layer_kv_heads(instance, index),
             kv_stride: layer_kv_heads(instance, index) * layer.head_dim,
             window: layer.attn_window,
@@ -4920,6 +5118,7 @@ fn upload_layer(
         gemma4_round,
         layer_scale: layer.layer_scale,
         ple,
+        block,
     })
 }
 
@@ -5241,57 +5440,62 @@ mod tests {
     }
 
     #[test]
-    fn validate_supported_rejects_inkling_checkpoint() {
+    fn validate_supported_accepts_looped_block_residual_checkpoint() {
         let path = tiny_inkling_path();
         assert!(path.exists(), "missing test checkpoint {}", path.display());
         let opts = LoadOptions {
-            build_quant_cache: true,
-            cache_q8: true,
+            build_quant_cache: false,
+            cache_q8: false,
             cache_type: KvDtype::F16,
             ..LoadOptions::default()
         };
-        let instance = loader::load_model(&path, 64, &opts).expect("load inkling checkpoint");
-        match validate_supported(&instance, DeviceKvType::F16, false) {
+        let instance = loader::load_model(&path, 64, &opts).expect("load looped checkpoint");
+        // Dense routed experts require host_routed_experts when not native NVFP4/MXFP8.
+        match validate_supported(&instance, DeviceKvType::F16, false, 3) {
             Err(DeviceError::Unsupported(message)) => {
-                assert!(message.contains("inkling2_loop"), "{message}");
+                assert!(message.contains("mixture-of-experts"), "{message}");
             }
             Err(other) => panic!("expected DeviceError::Unsupported, got {other:?}"),
-            Ok(()) => panic!("inkling2_loop checkpoint must be rejected on device"),
+            Ok(()) => panic!("non-native MoE checkpoint must require host_routed_experts"),
         }
+        validate_supported(&instance, DeviceKvType::F16, true, 3)
+            .expect("looped block-residual checkpoint with host_routed_experts must validate");
     }
 
     #[test]
-    fn device_load_rejects_inkling_checkpoint() {
+    fn device_load_runs_looped_block_residual_checkpoint() {
         let cuda = match Cuda::new() {
             Ok(cuda) => cuda,
             Err(error) if error.is_unavailable() => return,
             Err(error) => panic!("CUDA initialization failed: {error}"),
         };
         let path = tiny_inkling_path();
-        let result = DeviceModel::load(cuda, &path, &DeviceOptions::default());
-        match result {
-            Err(DeviceError::Unsupported(message)) => {
-                assert!(message.contains("inkling2_loop"), "{message}");
-            }
-            Err(other) => panic!("expected DeviceError::Unsupported, got {other:?}"),
-            Ok(_) => panic!("DeviceModel::load must refuse inkling2_loop checkpoints"),
-        }
+        let opts = DeviceOptions {
+            max_context: 64,
+            host_routed_experts: true,
+            ..DeviceOptions::default()
+        };
+        let mut device = DeviceModel::load(cuda, &path, &opts)
+            .expect("DeviceModel::load must accept looped block-residual checkpoint");
+        let logits = device.forward_token(1).expect("device forward token");
+        assert_eq!(logits.len(), device.vocab_size());
+        assert!(logits.iter().all(|v| v.is_finite()), "non-finite logits");
     }
 
     #[test]
     fn baseline_instance_and_multimodal_towers_are_accepted() {
         let mut instance = minimal_supported_instance();
-        validate_supported(&instance, DeviceKvType::F16, false)
+        validate_supported(&instance, DeviceKvType::F16, false, 1)
             .expect("baseline dense instance should pass");
         dims_of(&instance).expect("dims_of baseline");
         planned_weight_bytes(&instance).expect("planned_weight_bytes baseline");
 
         // Declared multimodal towers do not prevent text-only decoder execution.
         instance.declared_towers = vec![Tower::Vision, Tower::Audio];
-        // A matching unpadded_vocab_size and zero per-layer head_count are neutral.
+        // A matching or trimmed unpadded_vocab_size and zero per-layer head_count are accepted.
         instance.config.unpadded_vocab_size = instance.config.vocab_size;
         instance.layers[0].head_count = 0;
-        validate_supported(&instance, DeviceKvType::F16, false)
+        validate_supported(&instance, DeviceKvType::F16, false, 1)
             .expect("text decoder with declared towers should pass");
     }
 
@@ -5299,27 +5503,27 @@ mod tests {
     fn q8_kv_requires_32_aligned_head_dim_and_kv_stride() {
         // head_dim = 4, kv_stride = 8: valid for F16, rejected for Q8.
         let non_aligned = supported_instance_with_heads(4, 2, 4);
-        validate_supported(&non_aligned, DeviceKvType::F16, false)
+        validate_supported(&non_aligned, DeviceKvType::F16, false, 1)
             .expect("F16 accepts head_dim not divisible by 32");
         assert_unsupported(
-            validate_supported(&non_aligned, DeviceKvType::Q8, false),
+            validate_supported(&non_aligned, DeviceKvType::Q8, false, 1),
             "Q8 rejects head_dim=4, kv_stride=8",
         );
 
         // head_dim = 16, head_kv = 2 -> kv_stride = 32 is divisible by 32,
         // but head_dim is not (mixed-cache kernel indexes blocks_per_head = head_dim / 32).
         let unaligned_head = supported_instance_with_heads(4, 2, 16);
-        validate_supported(&unaligned_head, DeviceKvType::F16, false)
+        validate_supported(&unaligned_head, DeviceKvType::F16, false, 1)
             .expect("F16 accepts head_dim=16, kv_stride=32");
         assert_unsupported(
-            validate_supported(&unaligned_head, DeviceKvType::Q8, false),
+            validate_supported(&unaligned_head, DeviceKvType::Q8, false, 1),
             "Q8 rejects head_dim=16 even when kv_stride=32",
         );
 
         // head_dim = 32, head_kv = 2 -> kv_stride = 64: valid for both F16 and Q8.
         let aligned = supported_instance_with_heads(4, 2, 32);
-        validate_supported(&aligned, DeviceKvType::F16, false).expect("F16 accepts head_dim=32");
-        validate_supported(&aligned, DeviceKvType::Q8, false).expect("Q8 accepts head_dim=32");
+        validate_supported(&aligned, DeviceKvType::F16, false, 1).expect("F16 accepts head_dim=32");
+        validate_supported(&aligned, DeviceKvType::Q8, false, 1).expect("Q8 accepts head_dim=32");
     }
 
     #[test]
@@ -5330,9 +5534,9 @@ mod tests {
             .cache_len()
             .min(instance.max_context);
         let kv_stride = instance.layers[0].kv_stride();
-        let f16_bytes = planned_kv_bytes(&instance, DeviceKvType::F16, instance.max_context)
+        let f16_bytes = planned_kv_bytes(&instance, DeviceKvType::F16, instance.max_context, 1)
             .expect("planned f16 bytes");
-        let q8_bytes = planned_kv_bytes(&instance, DeviceKvType::Q8, instance.max_context)
+        let q8_bytes = planned_kv_bytes(&instance, DeviceKvType::Q8, instance.max_context, 1)
             .expect("planned q8 bytes");
         let expected_f16 = cache_len * kv_stride * 2 * 2;
         let expected_q8 = cache_len * kv_stride * 2 + cache_len * (kv_stride / 32) * 4 * 2;
@@ -5345,7 +5549,7 @@ mod tests {
 
         let unaligned = supported_instance_with_heads(4, 2, 4);
         assert_unsupported(
-            planned_kv_bytes(&unaligned, DeviceKvType::Q8, unaligned.max_context).map(|_| ()),
+            planned_kv_bytes(&unaligned, DeviceKvType::Q8, unaligned.max_context, 1).map(|_| ()),
             "planned_kv_bytes Q8 rejects unaligned kv_stride",
         );
     }
@@ -5362,7 +5566,7 @@ mod tests {
             let mut instance = minimal_supported_instance();
             mutate(&mut instance.layers[0]);
             assert_unsupported(
-                validate_supported(&instance, DeviceKvType::F16, false),
+                validate_supported(&instance, DeviceKvType::F16, false, 1),
                 label,
             );
             assert_unsupported(dims_of(&instance).map(|_| ()), label);
@@ -5374,26 +5578,26 @@ mod tests {
     fn unsupported_instance_and_config_fields_are_rejected() {
         type Case = (&'static str, fn(&mut Instance));
         let cases: &[Case] = &[
-            ("inkling2_loop arch", |i| {
-                i.config.arch = "inkling2_loop".to_string()
-            }),
             ("embedding_norm", |i| {
                 i.embedding_norm = Some(ones_vec("embedding_norm", 16))
             }),
-            ("attention_residual_output_query", |i| {
-                i.attention_residual_output_query = Some(ones_vec("attn_res_out", 16))
-            }),
+            (
+                "attention_residual_output_query without layer block_residual",
+                |i| i.attention_residual_output_query = Some(ones_vec("attn_res_out", 16)),
+            ),
             ("message_queries", |i| {
                 i.message_queries = Some(MessageQueries {
                     values: vec![0.0; 64],
                     rows: 1,
                 })
             }),
-            ("block_residual_layers", |i| {
+            ("block_residual_layers without output query", |i| {
                 i.config.block_residual_layers = 3
             }),
-            ("loop_passes_max", |i| i.config.loop_passes_max = 2),
-            ("loop_layer range", |i| {
+            ("loop_passes_max without output query", |i| {
+                i.config.loop_passes_max = 2
+            }),
+            ("loop_layer range invalid", |i| {
                 i.config.loop_layer_start = 1;
                 i.config.loop_layer_end = 2;
             }),
@@ -5405,8 +5609,8 @@ mod tests {
             }),
             ("log_scaling_alpha", |i| i.config.log_scaling_alpha = 0.1),
             ("d_rel", |i| i.config.d_rel = 4),
-            ("unpadded_vocab_size trimmed", |i| {
-                i.config.unpadded_vocab_size = 12
+            ("unpadded_vocab_size exceeds vocab", |i| {
+                i.config.unpadded_vocab_size = i.config.vocab_size + 1
             }),
             ("attention_in_multiplier", |i| {
                 i.config.attention_in_multiplier = 2.0
@@ -5428,7 +5632,7 @@ mod tests {
             let mut instance = minimal_supported_instance();
             mutate(&mut instance);
             assert_unsupported(
-                validate_supported(&instance, DeviceKvType::F16, false),
+                validate_supported(&instance, DeviceKvType::F16, false, 1),
                 label,
             );
         }
@@ -5450,7 +5654,7 @@ mod tests {
         layer.attn_q_norm = Some(ones_vec("q_norm", layer.head_dim));
         layer.attn_k_norm = Some(ones_vec("k_norm", layer.head_dim));
         instance.config.hidden_act = "gelu_pytorch_tanh".to_string();
-        validate_supported(&instance, DeviceKvType::F16, false)
+        validate_supported(&instance, DeviceKvType::F16, false, 1)
             .expect("gemma-style layer is supported");
     }
 
@@ -5530,7 +5734,7 @@ mod tests {
             let mut instance = minimal_supported_instance();
             mutate(&mut instance.layers[0]);
             assert_unsupported(
-                validate_supported(&instance, DeviceKvType::F16, false),
+                validate_supported(&instance, DeviceKvType::F16, false, 1),
                 label,
             );
         }
@@ -5610,7 +5814,7 @@ mod tests {
             let mut cached_instance = minimal_supported_instance();
             cached_instance.layers[0].wq = Some(cached_weight.clone());
 
-            validate_supported(&raw_instance, DeviceKvType::F16, false).expect("raw supported");
+            validate_supported(&raw_instance, DeviceKvType::F16, false, 1).expect("raw supported");
             let raw_bytes = planned_weight_bytes(&raw_instance).expect("raw bytes");
             let cached_bytes = planned_weight_bytes(&cached_instance).expect("cached bytes");
             assert_eq!(raw_bytes, cached_bytes);
@@ -5831,7 +6035,7 @@ mod tests {
         let mut bad_colliding = build_inst();
         bad_colliding.layers[1].attn_gate = Some(zero_weight("bad.gate", q_dim, hidden));
         assert_unsupported(
-            validate_supported(&bad_colliding, DeviceKvType::F16, false),
+            validate_supported(&bad_colliding, DeviceKvType::F16, false, 1),
             "fused_q_gate + attn_gate",
         );
 
@@ -5839,11 +6043,11 @@ mod tests {
         let mut bad_dn = build_inst();
         bad_dn.layers[0].delta_net.as_mut().unwrap().conv.rows += 1;
         assert_unsupported(
-            validate_supported(&bad_dn, DeviceKvType::F16, false),
+            validate_supported(&bad_dn, DeviceKvType::F16, false, 1),
             "bad deltanet conv",
         );
 
-        validate_supported(&inst, DeviceKvType::F16, false)
+        validate_supported(&inst, DeviceKvType::F16, false, 1)
             .expect("hybrid deltanet+fused_q_gate supported");
 
         let Ok(cuda) = Cuda::new() else {

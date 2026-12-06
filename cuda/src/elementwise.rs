@@ -687,12 +687,13 @@ pub fn logit_softcap(cuda: &Cuda, data: &mut DeviceBuffer, softcap: f32) -> Resu
     )
 }
 
-/// Writes the index of the largest element of `x` into `out_idx[0]`.
+/// Writes the index of the largest element of `x[..n]` into `out_idx[0]`.
 ///
 /// Ties keep the lower index, matching the kernel's strict `>` comparison.
-pub fn argmax_into(
+pub fn argmax_into_n(
     cuda: &Cuda,
     x: &DeviceBuffer,
+    n: usize,
     out_idx: &mut DeviceBuffer,
 ) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaArgMaxF32";
@@ -702,13 +703,300 @@ pub fn argmax_into(
             "out_idx must hold at least one i32 element",
         ));
     }
-    let n_cuda = dim(OP, "n", x.len)?;
+    x.require_len(n, OP)?;
+    let n_cuda = dim(OP, "n", n)?;
     let x_ptr = x.f32_const(OP)?;
     let out_ptr = out_idx.i32_ptr(OP)?;
-    // SAFETY: `x` holds `n` f32 elements, `out_idx` holds at least one i32, and
-    // the stream is live.
+    // SAFETY: `x` holds at least `n` f32 elements, `out_idx` holds at least one
+    // i32, and the stream is live.
     check(
         unsafe { ffi::mantleCudaArgMaxF32(x_ptr, n_cuda, out_ptr, cuda.stream) },
+        OP,
+    )
+}
+
+/// Writes the index of the largest element of `x` into `out_idx[0]`.
+///
+/// Ties keep the lower index, matching the kernel's strict `>` comparison.
+pub fn argmax_into(
+    cuda: &Cuda,
+    x: &DeviceBuffer,
+    out_idx: &mut DeviceBuffer,
+) -> Result<(), CudaError> {
+    argmax_into_n(cuda, x, x.len, out_idx)
+}
+
+/// Block-attention residual over `[stack; cur]` for `n_tokens` positions.
+///
+/// `stack` holds `rows - 1` boundary states of `[n_tokens, hidden]` with stride
+/// `stack_row_stride` elements between rows (unused when `rows == 1`).
+/// `cur` holds `[n_tokens, hidden]`, `queries` holds `[n_queries, hidden]`,
+/// and `outs` receives `[n_queries, n_tokens, hidden]` with `out_query_stride`
+/// elements between query outputs.
+pub fn block_residual_multi(
+    cuda: &Cuda,
+    stack: Option<&DeviceBuffer>,
+    cur: &DeviceBuffer,
+    queries: &DeviceBuffer,
+    outs: &mut DeviceBuffer,
+    eps: f32,
+    rows: usize,
+    n_queries: usize,
+    n_tokens: usize,
+    hidden: usize,
+    stack_row_stride: usize,
+    out_query_stride: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaBlockResidualMultiF32";
+    if rows == 0 || rows > 16 {
+        return Err(CudaError::invalid(
+            OP,
+            format!("rows {rows} must be in 1..=16"),
+        ));
+    }
+    if n_queries == 0 || n_queries > 4 {
+        return Err(CudaError::invalid(
+            OP,
+            format!("n_queries {n_queries} must be in 1..=4"),
+        ));
+    }
+    let tok_elems = n_tokens
+        .checked_mul(hidden)
+        .ok_or_else(|| CudaError::invalid(OP, "n_tokens * hidden overflows"))?;
+    cur.require_len(tok_elems, OP)?;
+    queries.require_len(n_queries * hidden, OP)?;
+    let min_out = (n_queries - 1) * out_query_stride + tok_elems;
+    outs.require_len(min_out, OP)?;
+    if out_query_stride < tok_elems {
+        return Err(CudaError::invalid(
+            OP,
+            "out_query_stride < n_tokens * hidden",
+        ));
+    }
+
+    let stack_ptr = if rows > 1 {
+        let s = stack.ok_or_else(|| CudaError::invalid(OP, "missing stack buffer"))?;
+        if stack_row_stride < tok_elems {
+            return Err(CudaError::invalid(
+                OP,
+                "stack_row_stride < n_tokens * hidden",
+            ));
+        }
+        s.require_len((rows - 2) * stack_row_stride + tok_elems, OP)?;
+        s.f32_const(OP)?
+    } else {
+        std::ptr::null()
+    };
+
+    let rows_c = dim(OP, "rows", rows)?;
+    let n_queries_c = dim(OP, "n_queries", n_queries)?;
+    let n_tokens_c = dim(OP, "n_tokens", n_tokens)?;
+    let hidden_c = dim(OP, "hidden", hidden)?;
+    let cur_ptr = cur.f32_const(OP)?;
+    let q_ptr = queries.f32_const(OP)?;
+    let out_ptr = outs.f32_ptr(OP)?;
+
+    // SAFETY: all buffer lengths and strides are validated above.
+    check(
+        unsafe {
+            ffi::mantleCudaBlockResidualMultiF32(
+                stack_ptr,
+                cur_ptr,
+                q_ptr,
+                out_ptr,
+                eps,
+                rows_c,
+                n_queries_c,
+                n_tokens_c,
+                hidden_c,
+                stack_row_stride as i64,
+                out_query_stride as i64,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Per-head L2 clip: `dst = clip(src * scale?, threshold)` over `total_heads`
+/// contiguous chunks of `head_dim`.
+pub fn l2_clip_headwise(
+    cuda: &Cuda,
+    dst: &mut DeviceBuffer,
+    src: &DeviceBuffer,
+    scale: Option<&DeviceBuffer>,
+    head_dim: usize,
+    heads_per_token: usize,
+    total_heads: usize,
+    threshold: f32,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaL2ClipHeadwiseF32";
+    let total = total_heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "total_heads * head_dim overflows"))?;
+    src.require_len(total, OP)?;
+    dst.require_len(total, OP)?;
+    let scale_ptr = match scale {
+        Some(s) => {
+            s.require_len(heads_per_token * head_dim, OP)?;
+            s.f32_const(OP)?
+        }
+        None => std::ptr::null(),
+    };
+    let head_dim_c = dim(OP, "head_dim", head_dim)?;
+    let heads_pt_c = dim(OP, "heads_per_token", heads_per_token)?;
+    let total_heads_c = dim(OP, "total_heads", total_heads)?;
+    let dst_ptr = dst.f32_ptr(OP)?;
+    let src_ptr = src.f32_const(OP)?;
+    // SAFETY: buffer sizes are validated above.
+    check(
+        unsafe {
+            ffi::mantleCudaL2ClipHeadwiseF32(
+                dst_ptr,
+                src_ptr,
+                scale_ptr,
+                head_dim_c,
+                heads_pt_c,
+                total_heads_c,
+                threshold,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Per-position log scaling: `dst[t] = src[t] * (1 + alpha * ln(max((pos + 1) / floor, 1)))`.
+pub fn log_scale_positions(
+    cuda: &Cuda,
+    dst: &mut DeviceBuffer,
+    src: &DeviceBuffer,
+    width: usize,
+    n_tokens: usize,
+    start_pos: usize,
+    alpha: f32,
+    floor: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaLogScalePositionsF32";
+    let total = width
+        .checked_mul(n_tokens)
+        .ok_or_else(|| CudaError::invalid(OP, "width * n_tokens overflows"))?;
+    src.require_len(total, OP)?;
+    dst.require_len(total, OP)?;
+    let width_c = dim(OP, "width", width)?;
+    let n_tokens_c = dim(OP, "n_tokens", n_tokens)?;
+    let start_pos_c = crate::count(OP, "start_pos", start_pos)?;
+    let floor_c = dim(OP, "floor", floor)?;
+    let dst_ptr = dst.f32_ptr(OP)?;
+    let src_ptr = src.f32_const(OP)?;
+    // SAFETY: buffer sizes are validated above.
+    check(
+        unsafe {
+            ffi::mantleCudaLogScalePositionsF32(
+                dst_ptr,
+                src_ptr,
+                width_c,
+                n_tokens_c,
+                start_pos_c,
+                alpha,
+                floor_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Unweighted per-head RMSNorm: `dst[h] = src[h] * rsqrt(mean(src[h]^2) + eps)`.
+pub fn rms0_headwise(
+    cuda: &Cuda,
+    dst: &mut DeviceBuffer,
+    src: &DeviceBuffer,
+    eps: f32,
+    head_dim: usize,
+    n_heads: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaRMS0HeadwiseF32";
+    let total = head_dim
+        .checked_mul(n_heads)
+        .ok_or_else(|| CudaError::invalid(OP, "head_dim * n_heads overflows"))?;
+    src.require_len(total, OP)?;
+    dst.require_len(total, OP)?;
+    let head_dim_c = dim(OP, "head_dim", head_dim)?;
+    let n_heads_c = dim(OP, "n_heads", n_heads)?;
+    let dst_ptr = dst.f32_ptr(OP)?;
+    let src_ptr = src.f32_const(OP)?;
+    // SAFETY: buffer sizes are validated above.
+    check(
+        unsafe {
+            ffi::mantleCudaRMS0HeadwiseF32(
+                dst_ptr,
+                src_ptr,
+                eps,
+                head_dim_c,
+                n_heads_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// `dst[i] = (1 - tanh(forget[i])) * hidden[i] + tanh(gain[i]) * message[i]`.
+pub fn tanh_gated_blend(
+    cuda: &Cuda,
+    dst: &mut DeviceBuffer,
+    hidden: &DeviceBuffer,
+    message: &DeviceBuffer,
+    forget: &DeviceBuffer,
+    gain: &DeviceBuffer,
+    n: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaTanhGatedBlendF32";
+    dst.require_len(n, OP)?;
+    hidden.require_len(n, OP)?;
+    message.require_len(n, OP)?;
+    forget.require_len(n, OP)?;
+    gain.require_len(n, OP)?;
+    let n_c = dim(OP, "n", n)?;
+    let dst_ptr = dst.f32_ptr(OP)?;
+    let hidden_ptr = hidden.f32_const(OP)?;
+    let message_ptr = message.f32_const(OP)?;
+    let forget_ptr = forget.f32_const(OP)?;
+    let gain_ptr = gain.f32_const(OP)?;
+    // SAFETY: buffer sizes are validated above.
+    check(
+        unsafe {
+            ffi::mantleCudaTanhGatedBlendF32(
+                dst_ptr,
+                hidden_ptr,
+                message_ptr,
+                forget_ptr,
+                gain_ptr,
+                n_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// `dst[i] *= sigmoid(gate[i])`.
+pub fn mul_sigmoid(
+    cuda: &Cuda,
+    dst: &mut DeviceBuffer,
+    gate: &DeviceBuffer,
+    n: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaMulSigmoidF32";
+    dst.require_len(n, OP)?;
+    gate.require_len(n, OP)?;
+    let n_c = dim(OP, "n", n)?;
+    let dst_ptr = dst.f32_ptr(OP)?;
+    let gate_ptr = gate.f32_const(OP)?;
+    // SAFETY: buffer sizes are validated above.
+    check(
+        unsafe { ffi::mantleCudaMulSigmoidF32(dst_ptr, gate_ptr, n_c, cuda.stream) },
         OP,
     )
 }

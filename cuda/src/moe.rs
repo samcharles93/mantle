@@ -87,6 +87,11 @@ impl NativeExpertWeights {
         self.layout.cols
     }
 
+    /// Resident device bytes held by the codes and scales buffers.
+    pub fn byte_len(&self) -> usize {
+        self.codes.byte_len() + self.scales.byte_len()
+    }
+
     /// Bytes of codes in one expert; the layout owns this stride so the two
     /// cannot drift.
     fn codes_per_expert(&self) -> usize {
@@ -262,6 +267,16 @@ impl RoutedScratch {
     /// is what a caller (or a parity test) needs to see the routing decision.
     pub fn selection(&self) -> (&[i32], &[f32]) {
         (&self.host_indices, &self.host_weights)
+    }
+
+    /// Resident device bytes held by the routed-block scratch buffers.
+    pub fn byte_len(&self) -> usize {
+        self.logits.byte_len()
+            + self.indices.byte_len()
+            + self.weights.byte_len()
+            + self.gate_up.byte_len()
+            + self.act.byte_len()
+            + self.expert_out.byte_len()
     }
 }
 

@@ -195,7 +195,7 @@ impl DeviceModel {
         // inputs, shared KV, a value stream from the key, the V head norm, a
         // rounded block or a GELU FFN runs the exact per-token path instead,
         // as the reference does for `gemma4`.
-        if self.per_layer.is_some() || self.arch == "gemma4" {
+        if self.looped.is_some() || self.per_layer.is_some() || self.arch == "gemma4" {
             return Some(format!(
                 "architecture {} runs the exact token-by-token path",
                 self.arch

@@ -765,7 +765,7 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn mantleCudaAttentionInnerMixedCacheF32(
+    pub(crate) fn mantleCudaAttentionDecodeMixedBiasedF32(
         q: *const f32,
         cache_k_f16: *const u16,
         cache_v_f16: *const u16,
@@ -773,6 +773,9 @@ unsafe extern "C" {
         cache_v_q8: *const i8,
         cache_k_scales: *const f32,
         cache_v_scales: *const f32,
+        sinks: *const f32,
+        rel_states: *const f32,
+        rel_proj: *const f32,
         out: *mut f32,
         use_q8_k: i32,
         use_q8_v: i32,
@@ -790,6 +793,38 @@ unsafe extern "C" {
         scale: f32,
         softcap: f32,
         ring: i32,
+        d_rel: i32,
+        rel_extent: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAttentionBatchMixedBiasedF32(
+        q: *const f32,
+        cache_k_f16: *const u16,
+        cache_v_f16: *const u16,
+        cache_k_q8: *const i8,
+        cache_v_q8: *const i8,
+        cache_k_scales: *const f32,
+        cache_v_scales: *const f32,
+        sinks: *const f32,
+        rel_states: *const f32,
+        rel_proj: *const f32,
+        out: *mut f32,
+        use_q8_k: i32,
+        use_q8_v: i32,
+        n_tokens: i32,
+        start_pos: i32,
+        kv_stride: i32,
+        head_dim: i32,
+        n_head: i32,
+        kv_heads: i32,
+        cache_len: i32,
+        scale: f32,
+        softcap: f32,
+        window: i32,
+        ring: i32,
+        d_rel: i32,
+        rel_extent: i32,
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -811,32 +846,6 @@ unsafe extern "C" {
         ring: i32,
         stream: CudaStream,
     ) -> i32;
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn mantleCudaAttentionInnerMixedCacheF32Batch(
-        q: *const f32,
-        cache_k_f16: *const u16,
-        cache_v_f16: *const u16,
-        cache_k_q8: *const i8,
-        cache_v_q8: *const i8,
-        cache_k_scales: *const f32,
-        cache_v_scales: *const f32,
-        out: *mut f32,
-        use_q8_k: i32,
-        use_q8_v: i32,
-        n_tokens: i32,
-        start_pos: i32,
-        kv_stride: i32,
-        head_dim: i32,
-        n_head: i32,
-        kv_heads: i32,
-        cache_len: i32,
-        scale: f32,
-        softcap: f32,
-        window: i32,
-        ring: i32,
-        stream: CudaStream,
-    ) -> i32;
-
     // Recurrent and MoE kernels.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaShortConvDepthwise(
@@ -1057,6 +1066,93 @@ unsafe extern "C" {
         bias: *const f32,
         rows: i32,
         cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+
+    // Block-residual, clip, log-scale, rms0, gated blend, and causal short conv kernels.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaBlockResidualMultiF32(
+        stack: *const f32,
+        cur: *const f32,
+        queries: *const f32,
+        outs: *mut f32,
+        eps: f32,
+        rows: i32,
+        n_queries: i32,
+        n_tokens: i32,
+        hidden: i32,
+        stack_row_stride: i64,
+        out_query_stride: i64,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaL2ClipHeadwiseF32(
+        dst: *mut f32,
+        src: *const f32,
+        scale: *const f32,
+        head_dim: i32,
+        heads_per_token: i32,
+        total_heads: i32,
+        threshold: f32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaLogScalePositionsF32(
+        dst: *mut f32,
+        src: *const f32,
+        width: i32,
+        n_tokens: i32,
+        start_pos: i32,
+        alpha: f32,
+        floor_pos: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaRMS0HeadwiseF32(
+        dst: *mut f32,
+        src: *const f32,
+        eps: f32,
+        head_dim: i32,
+        n_heads: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaCausalShortConvStaticF32(
+        dst: *mut f32,
+        src: *const f32,
+        weight: *const f32,
+        state: *mut f32,
+        n_tokens: i32,
+        channels: i32,
+        kernel: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaCausalShortConvDynamicF32(
+        dst: *mut f32,
+        src: *const f32,
+        static_weight: *const f32,
+        dynamic: *const f32,
+        state: *mut f32,
+        n_tokens: i32,
+        heads: i32,
+        head_dim: i32,
+        kernel: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaTanhGatedBlendF32(
+        dst: *mut f32,
+        hidden: *const f32,
+        message: *const f32,
+        forget: *const f32,
+        gain: *const f32,
+        n: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaMulSigmoidF32(
+        dst: *mut f32,
+        gate: *const f32,
+        n: i32,
         stream: CudaStream,
     ) -> i32;
 }

@@ -1043,6 +1043,11 @@ extern "C"
     // mis-sized cache_len would then silently turn a full cache into a ring
     // that overwrites itself.
     int ring;
+    const float *sinks;
+    const float *rel_states;
+    const float *rel_proj;
+    int d_rel;
+    int rel_extent;
   };
 
 } // extern "C": the templated decode kernel below cannot carry C linkage
@@ -1194,8 +1199,8 @@ namespace
       }
     }
 
-    float m = -INFINITY;
-    float l = 0.0f;
+    float m = (a.n_chunks == 1 && a.sinks != nullptr) ? a.sinks[h] : -INFINITY;
+    float l = (a.n_chunks == 1 && a.sinks != nullptr) ? 1.0f : 0.0f;
 
     // Two positions in flight: the loop is bound by the latency of the K load
     // feeding the dot product, so an unrolled pair issues both positions' loads
@@ -1248,6 +1253,20 @@ namespace
       }
 
       float s = group_reduce_sum<LANES>(dot, mask, base_lane) * a.scale;
+      if (a.rel_states != nullptr)
+      {
+        const int dist = a.pos - t;
+        if (dist >= 0 && dist < a.rel_extent)
+        {
+          const float *rs = a.rel_states + static_cast<size_t>(h) * a.d_rel;
+          float bias = 0.0f;
+          for (int r = 0; r < a.d_rel; r++)
+          {
+            bias = fmaf(rs[r], a.rel_proj[static_cast<size_t>(r) * a.rel_extent + dist], bias);
+          }
+          s += bias;
+        }
+      }
       if (a.softcap > 0.0f)
       {
         s = tanhf(s / a.softcap) * a.softcap;
@@ -1354,8 +1373,8 @@ extern "C"
   // dim; the chunk scalars are broadcast to every thread.
   __global__ void attention_decode_reduce_kernel(
       const float *__restrict__ part_acc, const float *__restrict__ part_m,
-      const float *__restrict__ part_l, float *__restrict__ out, int head_dim,
-      int n_chunks)
+      const float *__restrict__ part_l, const float *__restrict__ sinks,
+      float *__restrict__ out, int head_dim, int n_chunks)
   {
     const int h = blockIdx.x;
     const int d = threadIdx.x;
@@ -1367,8 +1386,8 @@ extern "C"
     const float *acc_row =
         part_acc + static_cast<size_t>(h) * n_chunks * head_dim + d;
 
-    float m = -INFINITY;
-    float l = 0.0f;
+    float m = sinks ? sinks[h] : -INFINITY;
+    float l = sinks ? 1.0f : 0.0f;
     float acc = 0.0f;
     for (int c = 0; c < n_chunks; c++)
     {
@@ -1511,10 +1530,13 @@ extern "C"
       const int8_t *__restrict__ cache_v_q8,
       const float *__restrict__ cache_k_scales,
       const float *__restrict__ cache_v_scales,
+      const float *__restrict__ sinks,
+      const float *__restrict__ rel_states,
+      const float *__restrict__ rel_proj,
       float *__restrict__ out,
       int use_q8_k, int use_q8_v, int n_tokens, int start_pos, int kv_stride,
       int head_dim, int n_head, int kv_heads, int cache_len, float scale,
-      float softcap, int window, int ring)
+      float softcap, int window, int ring, int d_rel, int rel_extent)
   {
     const int row = blockIdx.x;
     const int h = blockIdx.y;
@@ -1555,8 +1577,8 @@ extern "C"
 
     if (tid == 0)
     {
-      s_m = -INFINITY;
-      s_l = 0.0f;
+      s_m = sinks ? sinks[static_cast<size_t>(row) * n_head + h] : -INFINITY;
+      s_l = sinks ? 1.0f : 0.0f;
     }
     __syncthreads();
 
@@ -1613,6 +1635,21 @@ extern "C"
       if (tid == 0)
       {
         float s = partial[0] * scale;
+        if (rel_states != nullptr)
+        {
+          const int dist = pos - t;
+          if (dist >= 0 && dist < rel_extent)
+          {
+            const float *rs =
+                rel_states + (static_cast<size_t>(row) * n_head + h) * d_rel;
+            float bias = 0.0f;
+            for (int r = 0; r < d_rel; r++)
+            {
+              bias = fmaf(rs[r], rel_proj[static_cast<size_t>(r) * rel_extent + dist], bias);
+            }
+            s += bias;
+          }
+        }
         if (softcap > 0.0f)
           s = tanhf(s / softcap) * softcap;
 
@@ -2086,7 +2123,7 @@ extern "C"
       const int threads = static_cast<int>(
           ((static_cast<size_t>(a.head_dim) + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE);
       attention_decode_reduce_kernel<<<a.n_head, threads, 0, stream>>>(
-          a.part_acc, a.part_m, a.part_l, a.out, a.head_dim, a.n_chunks);
+          a.part_acc, a.part_m, a.part_l, a.sinks, a.out, a.head_dim, a.n_chunks);
     }
   }
 
@@ -2139,18 +2176,24 @@ extern "C"
     return (int)cudaGetLastError();
   }
 
-  // Decode attention, mixed f16/Q8 cache. The Q8 sides are dequantized in the
-  // position loop from the per-block scales the store writes.
-  int mantleCudaAttentionInnerMixedCacheF32(
+  // Decode attention, mixed f16/Q8 cache, with optional sinks and relative-position bias.
+  int mantleCudaAttentionDecodeMixedBiasedF32(
       const float *q, const uint16_t *cacheKF16, const uint16_t *cacheVF16,
       const int8_t *cacheKQ8, const int8_t *cacheVQ8, const float *cacheKScales,
-      const float *cacheVScales, float *out, int useQ8K, int useQ8V,
+      const float *cacheVScales, const float *sinks, const float *relStates,
+      const float *relProj, float *out, int useQ8K, int useQ8V,
       float *partAcc, float *partM, float *partL, int pos, int start,
       int kvStride, int headDim, int nHead, int kvHeads, int cacheLen,
-      int nChunks, float scale, float softcap, int ring, cudaStream_t stream)
+      int nChunks, float scale, float softcap, int ring, int dRel,
+      int relExtent, cudaStream_t stream)
   {
     if (!q || !out || pos < 0 || start < 0 || start > pos || kvStride <= 0 ||
         headDim <= 0 || nHead <= 0 || kvHeads <= 0 || cacheLen <= 0)
+    {
+      return cudaErrorInvalidValue;
+    }
+    if ((relStates != nullptr) != (relProj != nullptr) ||
+        (relStates != nullptr && (dRel <= 0 || relExtent <= 0)))
     {
       return cudaErrorInvalidValue;
     }
@@ -2206,8 +2249,30 @@ extern "C"
     a.use_q8_v = useQ8V;
     a.n_chunks = nChunks;
     a.ring = ring;
+    a.sinks = sinks;
+    a.rel_states = relStates;
+    a.rel_proj = relProj;
+    a.d_rel = dRel;
+    a.rel_extent = relExtent;
     attention_decode_launch(a, stream);
     return (int)cudaGetLastError();
+  }
+
+  // Decode attention, mixed f16/Q8 cache. The Q8 sides are dequantized in the
+  // position loop from the per-block scales the store writes.
+  int mantleCudaAttentionInnerMixedCacheF32(
+      const float *q, const uint16_t *cacheKF16, const uint16_t *cacheVF16,
+      const int8_t *cacheKQ8, const int8_t *cacheVQ8, const float *cacheKScales,
+      const float *cacheVScales, float *out, int useQ8K, int useQ8V,
+      float *partAcc, float *partM, float *partL, int pos, int start,
+      int kvStride, int headDim, int nHead, int kvHeads, int cacheLen,
+      int nChunks, float scale, float softcap, int ring, cudaStream_t stream)
+  {
+    return mantleCudaAttentionDecodeMixedBiasedF32(
+        q, cacheKF16, cacheVF16, cacheKQ8, cacheVQ8, cacheKScales, cacheVScales,
+        nullptr, nullptr, nullptr, out, useQ8K, useQ8V, partAcc, partM, partL,
+        pos, start, kvStride, headDim, nHead, kvHeads, cacheLen, nChunks,
+        scale, softcap, ring, 0, 0, stream);
   }
 
   int mantleCudaAttentionInnerF16CacheF32Batch(
@@ -2236,16 +2301,22 @@ extern "C"
     return (int)cudaGetLastError();
   }
 
-  int mantleCudaAttentionInnerMixedCacheF32Batch(
+  int mantleCudaAttentionBatchMixedBiasedF32(
       const float *q, const uint16_t *cacheKF16, const uint16_t *cacheVF16,
       const int8_t *cacheKQ8, const int8_t *cacheVQ8, const float *cacheKScales,
-      const float *cacheVScales, float *out, int useQ8K, int useQ8V,
+      const float *cacheVScales, const float *sinks, const float *relStates,
+      const float *relProj, float *out, int useQ8K, int useQ8V,
       int nTokens, int startPos, int kvStride, int headDim, int nHead,
       int kvHeads, int cacheLen, float scale, float softcap,
-      int window, int ring, cudaStream_t stream)
+      int window, int ring, int dRel, int relExtent, cudaStream_t stream)
   {
     if (!q || !out || nTokens <= 0 || startPos < 0 || kvStride <= 0 ||
         headDim <= 0 || nHead <= 0 || kvHeads <= 0 || cacheLen <= 0)
+    {
+      return cudaErrorInvalidValue;
+    }
+    if ((relStates != nullptr) != (relProj != nullptr) ||
+        (relStates != nullptr && (dRel <= 0 || relExtent <= 0)))
     {
       return cudaErrorInvalidValue;
     }
@@ -2277,8 +2348,24 @@ extern "C"
     dim3 grid(nTokens, nHead);
     attention_inner_mixed_cache_f32_batch_kernel<<<grid, block, 0, stream>>>(
         q, cacheKF16, cacheVF16, cacheKQ8, cacheVQ8, cacheKScales, cacheVScales,
-        out, useQ8K, useQ8V, nTokens, startPos, kvStride, headDim, nHead,
-        kvHeads, cacheLen, scale, softcap, window, ring);
+        sinks, relStates, relProj, out, useQ8K, useQ8V, nTokens, startPos,
+        kvStride, headDim, nHead, kvHeads, cacheLen, scale, softcap, window,
+        ring, dRel, relExtent);
     return (int)cudaGetLastError();
+  }
+
+  int mantleCudaAttentionInnerMixedCacheF32Batch(
+      const float *q, const uint16_t *cacheKF16, const uint16_t *cacheVF16,
+      const int8_t *cacheKQ8, const int8_t *cacheVQ8, const float *cacheKScales,
+      const float *cacheVScales, float *out, int useQ8K, int useQ8V,
+      int nTokens, int startPos, int kvStride, int headDim, int nHead,
+      int kvHeads, int cacheLen, float scale, float softcap,
+      int window, int ring, cudaStream_t stream)
+  {
+    return mantleCudaAttentionBatchMixedBiasedF32(
+        q, cacheKF16, cacheVF16, cacheKQ8, cacheVQ8, cacheKScales, cacheVScales,
+        nullptr, nullptr, nullptr, out, useQ8K, useQ8V, nTokens, startPos,
+        kvStride, headDim, nHead, kvHeads, cacheLen, scale, softcap, window,
+        ring, 0, 0, stream);
   }
 }

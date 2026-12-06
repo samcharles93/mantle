@@ -226,3 +226,126 @@ __host__ int mantleCudaShortConvStateRotate(
 
 } // extern "C"
 
+namespace {
+
+// Causal depthwise short convolution with residual and sqrt-kernel normalisation,
+// updating `state` ([(kernel - 1) * channels], oldest first) in-place.
+// Static mode: weight is [channels, kernel] in convolution orientation,
+//   output = (sum_lag weight[c, kernel - 1 - lag] * x[t - lag] + x[t]) / sqrt(kernel + 1).
+// Dynamic mode: weight is [kernel, channels] in backward-lag order, dynamic is
+//   [n_tokens, heads, kernel],
+//   output = (sum_lag (weight[lag, c] + dynamic[t, head, lag]) * x[t - lag] + x[t]) / sqrt(2*kernel + 1).
+template <bool DYNAMIC, int MAX_K>
+__global__ void causal_shortconv_f32_kernel(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    const float* __restrict__ weight,
+    const float* __restrict__ dynamic,
+    float* __restrict__ state,
+    int n_tokens,
+    int channels,
+    int kernel,
+    int heads,
+    int head_dim,
+    float scale
+) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+
+    float ring[MAX_K];
+    for (int lag = 1; lag < kernel; ++lag) {
+        ring[lag] = state[(size_t)(kernel - 1 - lag) * channels + c];
+    }
+
+    int head = DYNAMIC ? (c / head_dim) : 0;
+    float static_taps[MAX_K];
+    if constexpr (!DYNAMIC) {
+        const float* w_c = weight + (size_t)c * kernel;
+        for (int lag = 0; lag < kernel; ++lag) {
+            static_taps[lag] = w_c[kernel - 1 - lag];
+        }
+    } else {
+        for (int lag = 0; lag < kernel; ++lag) {
+            static_taps[lag] = weight[(size_t)lag * channels + c];
+        }
+    }
+
+    for (int t = 0; t < n_tokens; ++t) {
+        float x_cur = src[(size_t)t * channels + c];
+        ring[0] = x_cur;
+        float sum = 0.0f;
+        if constexpr (DYNAMIC) {
+            const float* dyn = dynamic + ((size_t)t * heads + head) * kernel;
+            for (int lag = 0; lag < kernel; ++lag) {
+                sum += (static_taps[lag] + dyn[lag]) * ring[lag];
+            }
+        } else {
+            for (int lag = 0; lag < kernel; ++lag) {
+                sum += static_taps[lag] * ring[lag];
+            }
+        }
+        dst[(size_t)t * channels + c] = (sum + x_cur) / scale;
+
+        for (int lag = kernel - 1; lag >= 1; --lag) {
+            ring[lag] = ring[lag - 1];
+        }
+    }
+
+    for (int lag = 1; lag < kernel; ++lag) {
+        state[(size_t)(kernel - 1 - lag) * channels + c] = ring[lag];
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+__host__ int mantleCudaCausalShortConvStaticF32(
+    float* dst,
+    const float* src,
+    const float* weight,
+    float* state,
+    int n_tokens,
+    int channels,
+    int kernel,
+    cudaStream_t stream
+) {
+    if (!dst || !src || !weight || (!state && kernel > 1) || n_tokens <= 0 || channels <= 0 ||
+        kernel <= 0 || kernel > 16) {
+        return cudaErrorInvalidValue;
+    }
+    const float scale = sqrtf((float)(kernel + 1));
+    const int block_size = 256;
+    const unsigned grid_size = (unsigned)(((size_t)channels + block_size - 1) / block_size);
+    causal_shortconv_f32_kernel<false, 16><<<grid_size, block_size, 0, stream>>>(
+        dst, src, weight, nullptr, state, n_tokens, channels, kernel, 1, channels, scale);
+    return cudaGetLastError();
+}
+
+__host__ int mantleCudaCausalShortConvDynamicF32(
+    float* dst,
+    const float* src,
+    const float* static_weight,
+    const float* dynamic,
+    float* state,
+    int n_tokens,
+    int heads,
+    int head_dim,
+    int kernel,
+    cudaStream_t stream
+) {
+    const int channels = heads * head_dim;
+    if (!dst || !src || !static_weight || !dynamic || (!state && kernel > 1) || n_tokens <= 0 ||
+        heads <= 0 || head_dim <= 0 || kernel <= 0 || kernel > 16) {
+        return cudaErrorInvalidValue;
+    }
+    const float scale = sqrtf((float)(2 * kernel + 1));
+    const int block_size = 256;
+    const unsigned grid_size = (unsigned)(((size_t)channels + block_size - 1) / block_size);
+    causal_shortconv_f32_kernel<true, 16><<<grid_size, block_size, 0, stream>>>(
+        dst, src, static_weight, dynamic, state, n_tokens, channels, kernel, heads, head_dim, scale);
+    return cudaGetLastError();
+}
+
+} // extern "C"
+

@@ -1027,6 +1027,169 @@ pub fn attention_inner_f16_cache(
     )
 }
 
+/// Optional per-head sink logits and relative-position bias inputs for cached
+/// attention kernels.
+#[derive(Clone, Copy, Default)]
+pub struct AttentionBiasInputs<'a> {
+    /// Per-head sink logit (`[n_tokens, n_head]` f32) joining the softmax
+    /// denominator with zero value.
+    pub sinks: Option<&'a DeviceBuffer>,
+    /// `(states, proj, d_rel, extent)`: `states` is `[n_tokens, n_head, d_rel]`
+    /// and `proj` is `[d_rel, extent]` f32.
+    pub rel_bias: Option<(&'a DeviceBuffer, &'a DeviceBuffer, usize, usize)>,
+}
+
+fn check_bias_inputs(
+    op: &'static str,
+    extras: AttentionBiasInputs<'_>,
+    n_tokens: usize,
+    n_head: usize,
+) -> Result<(*const f32, *const f32, *const f32, i32, i32), CudaError> {
+    let sinks_ptr = match extras.sinks {
+        Some(sinks) => {
+            let need = n_tokens
+                .checked_mul(n_head)
+                .ok_or_else(|| CudaError::invalid(op, "sinks shape overflows"))?;
+            require_f32(op, sinks, need, "sinks")?;
+            sinks.f32_const(op)?
+        }
+        None => std::ptr::null(),
+    };
+    let (rel_states_ptr, rel_proj_ptr, d_rel_c, extent_c) = match extras.rel_bias {
+        Some((states, proj, d_rel, extent)) => {
+            let states_need = n_tokens
+                .checked_mul(n_head)
+                .and_then(|v| v.checked_mul(d_rel))
+                .ok_or_else(|| CudaError::invalid(op, "rel_states shape overflows"))?;
+            let proj_need = d_rel
+                .checked_mul(extent)
+                .ok_or_else(|| CudaError::invalid(op, "rel_proj shape overflows"))?;
+            require_f32(op, states, states_need, "rel_states")?;
+            require_f32(op, proj, proj_need, "rel_proj")?;
+            (
+                states.f32_const(op)?,
+                proj.f32_const(op)?,
+                dim(op, "d_rel", d_rel)?,
+                dim(op, "rel_extent", extent)?,
+            )
+        }
+        None => (std::ptr::null(), std::ptr::null(), 0, 0),
+    };
+    Ok((sinks_ptr, rel_states_ptr, rel_proj_ptr, d_rel_c, extent_c))
+}
+
+/// Decode attention for one query row over mixed f16/Q8 caches with optional
+/// per-head sinks and relative-position bias.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_decode_mixed_biased(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    splits: &mut AttentionSplits,
+    cache_k_f16: Option<&DeviceBuffer>,
+    cache_v_f16: Option<&DeviceBuffer>,
+    cache_k_q8: Option<&DeviceBuffer>,
+    cache_v_q8: Option<&DeviceBuffer>,
+    cache_k_scales: Option<&DeviceBuffer>,
+    cache_v_scales: Option<&DeviceBuffer>,
+    use_q8_k: bool,
+    use_q8_v: bool,
+    pos: usize,
+    start: usize,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+    blocks_per_row: usize,
+    ring: bool,
+    scale: f32,
+    softcap: f32,
+    extras: AttentionBiasInputs<'_>,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaAttentionDecodeMixedBiasedF32";
+    let q_elems = n_head * head_dim;
+    require_f32(OP, q, q_elems, "q")?;
+    require_f32(OP, out, q_elems, "out")?;
+    if kv_stride < kv_heads * head_dim {
+        return Err(CudaError::invalid(
+            OP,
+            "kv_stride must cover kv_heads * head_dim",
+        ));
+    }
+    if start > pos {
+        return Err(CudaError::invalid(OP, "start must not exceed pos"));
+    }
+    check_ring(OP, ring, start, pos, cache_len)?;
+    let (sinks_ptr, rel_states_ptr, rel_proj_ptr, d_rel_c, extent_c) =
+        check_bias_inputs(OP, extras, 1, n_head)?;
+    let sides = CacheSides {
+        cache_k_f16,
+        cache_v_f16,
+        cache_k_q8,
+        cache_v_q8,
+        cache_k_scales,
+        cache_v_scales,
+        use_q8_k,
+        use_q8_v,
+    };
+    check_mixed_sides(OP, &sides, cache_len, kv_stride, blocks_per_row)?;
+    let n_chunks = decode_chunks(pos - start + 1, n_head, head_dim);
+    splits.require_room(OP, n_head, head_dim, n_chunks)?;
+    let (part_acc, part_m, part_l) = splits.pointers(OP)?;
+    let (kf16, vf16, kq8, vq8, ksc, vsc) = mixed_ptrs(OP, &sides)?;
+    let pos_cuda = crate::count(OP, "pos", pos)?;
+    let start_cuda = crate::count(OP, "start", start)?;
+    let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
+    let head_dim_cuda = dim(OP, "head_dim", head_dim)?;
+    let n_head_cuda = dim(OP, "n_head", n_head)?;
+    let kv_heads_cuda = dim(OP, "kv_heads", kv_heads)?;
+    let cache_len_cuda = dim(OP, "cache_len", cache_len)?;
+    let n_chunks_cuda = dim(OP, "n_chunks", n_chunks)?;
+    let q_ptr = q.f32_const(OP)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    // SAFETY: q/out/sinks/rel_bias cover their f32 shapes, each cache side is
+    // present and sized for its selected layout, the partials cover every chunk
+    // row, and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaAttentionDecodeMixedBiasedF32(
+                q_ptr,
+                kf16,
+                vf16,
+                kq8,
+                vq8,
+                ksc,
+                vsc,
+                sinks_ptr,
+                rel_states_ptr,
+                rel_proj_ptr,
+                out_ptr,
+                i32::from(use_q8_k),
+                i32::from(use_q8_v),
+                part_acc,
+                part_m,
+                part_l,
+                pos_cuda,
+                start_cuda,
+                kv_stride_cuda,
+                head_dim_cuda,
+                n_head_cuda,
+                kv_heads_cuda,
+                cache_len_cuda,
+                n_chunks_cuda,
+                scale,
+                softcap,
+                i32::from(ring),
+                d_rel_c,
+                extent_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Decode attention for one query row over mixed f16/Q8 caches.
 ///
 /// See [`attention_inner_f16_cache`] for `ring`.
@@ -1056,21 +1219,11 @@ pub fn attention_inner_mixed_cache(
     scale: f32,
     softcap: f32,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaAttentionInnerMixedCacheF32";
-    let q_elems = n_head * head_dim;
-    require_f32(OP, q, q_elems, "q")?;
-    require_f32(OP, out, q_elems, "out")?;
-    if kv_stride < kv_heads * head_dim {
-        return Err(CudaError::invalid(
-            OP,
-            "kv_stride must cover kv_heads * head_dim",
-        ));
-    }
-    if start > pos {
-        return Err(CudaError::invalid(OP, "start must not exceed pos"));
-    }
-    check_ring(OP, ring, start, pos, cache_len)?;
-    let sides = CacheSides {
+    attention_decode_mixed_biased(
+        cuda,
+        q,
+        out,
+        splits,
         cache_k_f16,
         cache_v_f16,
         cache_k_q8,
@@ -1079,56 +1232,18 @@ pub fn attention_inner_mixed_cache(
         cache_v_scales,
         use_q8_k,
         use_q8_v,
-    };
-    check_mixed_sides(OP, &sides, cache_len, kv_stride, blocks_per_row)?;
-    let n_chunks = decode_chunks(pos - start + 1, n_head, head_dim);
-    splits.require_room(OP, n_head, head_dim, n_chunks)?;
-    let (part_acc, part_m, part_l) = splits.pointers(OP)?;
-    let (kf16, vf16, kq8, vq8, ksc, vsc) = mixed_ptrs(OP, &sides)?;
-    let pos_cuda = crate::count(OP, "pos", pos)?;
-    let start_cuda = crate::count(OP, "start", start)?;
-    let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
-    let head_dim_cuda = dim(OP, "head_dim", head_dim)?;
-    let n_head_cuda = dim(OP, "n_head", n_head)?;
-    let kv_heads_cuda = dim(OP, "kv_heads", kv_heads)?;
-    let cache_len_cuda = dim(OP, "cache_len", cache_len)?;
-    let n_chunks_cuda = dim(OP, "n_chunks", n_chunks)?;
-    let q_ptr = q.f32_const(OP)?;
-    let out_ptr = out.f32_ptr(OP)?;
-    // SAFETY: q/out cover their f32 shapes, each cache side is present and
-    // sized for its selected layout, the partials cover every chunk row, and
-    // the stream is live.
-    check(
-        unsafe {
-            ffi::mantleCudaAttentionInnerMixedCacheF32(
-                q_ptr,
-                kf16,
-                vf16,
-                kq8,
-                vq8,
-                ksc,
-                vsc,
-                out_ptr,
-                i32::from(use_q8_k),
-                i32::from(use_q8_v),
-                part_acc,
-                part_m,
-                part_l,
-                pos_cuda,
-                start_cuda,
-                kv_stride_cuda,
-                head_dim_cuda,
-                n_head_cuda,
-                kv_heads_cuda,
-                cache_len_cuda,
-                n_chunks_cuda,
-                scale,
-                softcap,
-                i32::from(ring),
-                cuda.stream,
-            )
-        },
-        OP,
+        pos,
+        start,
+        kv_stride,
+        head_dim,
+        n_head,
+        kv_heads,
+        cache_len,
+        blocks_per_row,
+        ring,
+        scale,
+        softcap,
+        AttentionBiasInputs::default(),
     )
 }
 
@@ -1204,11 +1319,10 @@ pub fn attention_inner_f16_cache_batch(
     )
 }
 
-/// Batched decode attention over mixed f16/Q8 caches.
-///
-/// See [`attention_inner_f16_cache`] for `ring`.
+/// Batched decode attention over mixed f16/Q8 caches with optional per-head
+/// sinks and relative-position bias.
 #[allow(clippy::too_many_arguments)]
-pub fn attention_inner_mixed_cache_batch(
+pub fn attention_batch_mixed_biased(
     cuda: &Cuda,
     q: &DeviceBuffer,
     out: &mut DeviceBuffer,
@@ -1232,8 +1346,9 @@ pub fn attention_inner_mixed_cache_batch(
     softcap: f32,
     window: usize,
     ring: bool,
+    extras: AttentionBiasInputs<'_>,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaAttentionInnerMixedCacheF32Batch";
+    const OP: &str = "mantleCudaAttentionBatchMixedBiasedF32";
     let q_elems = n_tokens
         .checked_mul(n_head)
         .and_then(|value| value.checked_mul(head_dim))
@@ -1246,6 +1361,8 @@ pub fn attention_inner_mixed_cache_batch(
             "kv_stride must cover kv_heads * head_dim",
         ));
     }
+    let (sinks_ptr, rel_states_ptr, rel_proj_ptr, d_rel_c, extent_c) =
+        check_bias_inputs(OP, extras, n_tokens, n_head)?;
     let sides = CacheSides {
         cache_k_f16,
         cache_v_f16,
@@ -1275,11 +1392,11 @@ pub fn attention_inner_mixed_cache_batch(
     let window_cuda = crate::count(OP, "window", window)?;
     let q_ptr = q.f32_const(OP)?;
     let out_ptr = out.f32_ptr(OP)?;
-    // SAFETY: q/out cover their f32 shapes, each cache side is present and
-    // sized for its selected layout, and the stream is live.
+    // SAFETY: q/out/sinks/rel_bias cover their f32 shapes, each cache side is
+    // present and sized for its selected layout, and the stream is live.
     check(
         unsafe {
-            ffi::mantleCudaAttentionInnerMixedCacheF32Batch(
+            ffi::mantleCudaAttentionBatchMixedBiasedF32(
                 q_ptr,
                 kf16,
                 vf16,
@@ -1287,6 +1404,9 @@ pub fn attention_inner_mixed_cache_batch(
                 vq8,
                 ksc,
                 vsc,
+                sinks_ptr,
+                rel_states_ptr,
+                rel_proj_ptr,
                 out_ptr,
                 i32::from(use_q8_k),
                 i32::from(use_q8_v),
@@ -1301,10 +1421,69 @@ pub fn attention_inner_mixed_cache_batch(
                 softcap,
                 window_cuda,
                 i32::from(ring),
+                d_rel_c,
+                extent_c,
                 cuda.stream,
             )
         },
         OP,
+    )
+}
+
+/// Batched decode attention over mixed f16/Q8 caches.
+///
+/// See [`attention_inner_f16_cache`] for `ring`.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_inner_mixed_cache_batch(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    cache_k_f16: Option<&DeviceBuffer>,
+    cache_v_f16: Option<&DeviceBuffer>,
+    cache_k_q8: Option<&DeviceBuffer>,
+    cache_v_q8: Option<&DeviceBuffer>,
+    cache_k_scales: Option<&DeviceBuffer>,
+    cache_v_scales: Option<&DeviceBuffer>,
+    use_q8_k: bool,
+    use_q8_v: bool,
+    n_tokens: usize,
+    start_pos: usize,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+    blocks_per_row: usize,
+    scale: f32,
+    softcap: f32,
+    window: usize,
+    ring: bool,
+) -> Result<(), CudaError> {
+    attention_batch_mixed_biased(
+        cuda,
+        q,
+        out,
+        cache_k_f16,
+        cache_v_f16,
+        cache_k_q8,
+        cache_v_q8,
+        cache_k_scales,
+        cache_v_scales,
+        use_q8_k,
+        use_q8_v,
+        n_tokens,
+        start_pos,
+        kv_stride,
+        head_dim,
+        n_head,
+        kv_heads,
+        cache_len,
+        blocks_per_row,
+        scale,
+        softcap,
+        window,
+        ring,
+        AttentionBiasInputs::default(),
     )
 }
 

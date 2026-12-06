@@ -36,6 +36,7 @@ const KERNELS: &[&str] = &[
     "native_experts",
     "attn_prefill",
     "vision",
+    "block_residual",
 ];
 
 fn main() {
