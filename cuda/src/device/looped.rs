@@ -14,7 +14,7 @@ use mantle_engine::runtime::{
     DepthwiseConv, Instance, Layer, MessageGate, MoEActivation, MoEExperts, MoELayer, StackedMat,
 };
 
-use super::prefill::{Gemm, GemmScratch, PrefillStats, mma_env_enabled};
+use super::prefill::{Gemm, GemmScratch, PrefillStats};
 use super::{
     DeviceAttention, DeviceError, DeviceFfn, DeviceKv, DeviceKvStorage, DeviceKvType, DeviceLayer,
     DeviceModel, Int8Decode, PhaseScope, Resident, ResidentLayout, Scratch, WeightCache,
@@ -28,8 +28,8 @@ use crate::{
     attention_batch_mixed_biased, attention_decode_mixed_biased, block_residual_multi,
     causal_short_conv_dynamic_in_place, causal_short_conv_static_in_place, convert_f32_to_bf16_n,
     l2_clip_headwise_in_place, log_scale_positions_in_place, logit_softcap, mul_sigmoid,
-    quant_batch_mma_supported, rms0_concat_pair, rms0_headwise_in_place, rmsnorm, rmsnorm_rows,
-    scale_f32_in_place, store_kv_f16_rows, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
+    rms0_concat_pair, rms0_headwise_in_place, rmsnorm, rmsnorm_rows, scale_f32_in_place,
+    store_kv_f16_rows, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
     tanh_gated_blend_in_place,
 };
 
@@ -2508,11 +2508,7 @@ impl DeviceModel {
         let looped = looped
             .as_mut()
             .ok_or_else(|| unsupported("missing looped decoder state"))?;
-        let gemm = Gemm {
-            cuda,
-            blas,
-            mma: quant_batch_mma_supported(cuda) && mma_env_enabled(),
-        };
+        let gemm = Gemm::new(cuda, blas);
         let row_stride = batch.cap * hidden;
         let tok_elems = n * hidden;
 

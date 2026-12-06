@@ -378,11 +378,7 @@ impl DeviceModel {
         let hidden = dims.hidden;
         let start_pos = *pos;
         let eps = *rms_epsilon;
-        let gemm = Gemm {
-            cuda,
-            blas,
-            mma: quant_batch_mma_supported(cuda) && mma_env_enabled(),
-        };
+        let gemm = Gemm::new(cuda, blas);
 
         let _chunk = nvtx_range!("prefill chunk [{n} tokens at {start_pos}]");
         // Embeddings: gathered and scaled on the host, one upload.
@@ -767,8 +763,15 @@ impl Batch {
 
 /// `MANTLE_CUDA_MMA=0` takes the exact per-row quantised batch instead of the
 /// tensor-core hi/lo split, so the two can be measured against each other.
-pub(super) fn mma_env_enabled() -> bool {
+fn mma_env_enabled() -> bool {
     !matches!(std::env::var("MANTLE_CUDA_MMA").as_deref(), Ok("0"))
+}
+
+/// `MANTLE_CUDA_MMA_TERMS=2` keeps the activations as a two-term (hi/lo) int8
+/// split, which doubles the tensor-core work for roughly 14 bits of activation
+/// precision instead of the 8 a single Q8 block carries.
+fn two_term_env_enabled() -> bool {
+    matches!(std::env::var("MANTLE_CUDA_MMA_TERMS").as_deref(), Ok("2"))
 }
 
 /// The pieces a batched projection needs besides its buffers.
@@ -776,10 +779,26 @@ pub(super) struct Gemm<'a> {
     pub(super) cuda: &'a Cuda,
     pub(super) blas: &'a Blas,
     /// Whether the device runs the sm_80+ tensor-core quant GEMM.
-    pub(super) mma: bool,
+    mma: bool,
+    /// Whether the tensor-core path carries a residual activation term.
+    two_term: bool,
 }
 
-impl Gemm<'_> {
+impl<'a> Gemm<'a> {
+    pub(super) fn new(cuda: &'a Cuda, blas: &'a Blas) -> Self {
+        Self {
+            cuda,
+            blas,
+            mma: quant_batch_mma_supported(cuda) && mma_env_enabled(),
+            two_term: two_term_env_enabled(),
+        }
+    }
+
+    /// The residual activation buffer, absent when a single Q8 term is used.
+    fn residual<'b>(&self, buffer: &'b mut DeviceBuffer) -> Option<&'b mut DeviceBuffer> {
+        self.two_term.then_some(buffer)
+    }
+
     /// `out[n, rows] = x[n, cols] * W^T`, with the reference's kernel choice.
     ///
     /// Dense weights go to `cublasGemmEx`. Quantized weights keep the
@@ -865,8 +884,8 @@ impl Gemm<'_> {
                         x,
                         xq,
                         xsc,
-                        xq2,
-                        xsc2,
+                        self.residual(xq2),
+                        self.residual(xsc2),
                         out,
                         rows,
                         n,
@@ -902,8 +921,8 @@ impl Gemm<'_> {
                         x,
                         xq,
                         xsc,
-                        xq2,
-                        xsc2,
+                        self.residual(xq2),
+                        self.residual(xsc2),
                         out,
                         rows,
                         n,
@@ -943,8 +962,8 @@ impl Gemm<'_> {
                         x,
                         xq,
                         xsc,
-                        xq2,
-                        xsc2,
+                        self.residual(xq2),
+                        self.residual(xsc2),
                         out,
                         rows,
                         n,
@@ -987,8 +1006,8 @@ impl Gemm<'_> {
                         x,
                         xq,
                         xsc,
-                        xq2,
-                        xsc2,
+                        self.residual(xq2),
+                        self.residual(xsc2),
                         out,
                         rows,
                         n,

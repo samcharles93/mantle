@@ -1094,6 +1094,23 @@ fn check_batch_shape(
     })
 }
 
+/// The residual activation buffers of a hi/lo launch, both null when the
+/// caller wants the single Q8 term.
+fn residual_ptrs(
+    op: &'static str,
+    xq2: Option<&mut DeviceBuffer>,
+    xsc2: Option<&mut DeviceBuffer>,
+) -> Result<(*mut i8, *mut f32), CudaError> {
+    match (xq2, xsc2) {
+        (Some(xq2), Some(xsc2)) => Ok((xq2.i8_ptr(op)?, xsc2.f32_ptr(op)?)),
+        (None, None) => Ok((std::ptr::null_mut(), std::ptr::null_mut())),
+        _ => Err(CudaError::invalid(
+            op,
+            "xq2 and xsc2 must both be present or both absent",
+        )),
+    }
+}
+
 fn check_scratch(
     op: &'static str,
     shape: &BatchShape,
@@ -1179,11 +1196,7 @@ fn launch_cached(
     let xq_ptr = xq.i8_ptr(op)?;
     let xsc_ptr = xsc.f32_ptr(op)?;
     if engine.needs_second_scratch() {
-        let (Some(xq2), Some(xsc2)) = (xq2, xsc2) else {
-            return Err(CudaError::invalid(op, "xq2 and xsc2 are required"));
-        };
-        let xq2_ptr = xq2.i8_ptr(op)?;
-        let xsc2_ptr = xsc2.f32_ptr(op)?;
+        let (xq2_ptr, xsc2_ptr) = residual_ptrs(op, xq2, xsc2)?;
         // SAFETY: all buffers meet the layout and scratch lengths checked
         // above and the stream is live.
         return check(
@@ -1339,7 +1352,7 @@ pub fn quant_matvec_cached_batch_mma(
     )
 }
 
-/// Cached-int8 two-term (14-bit) tensor-core batch, bit-identical to dp4a.
+/// Cached-int8 two-term (14-bit; no residual buffers selects the single Q8 term) tensor-core batch, bit-identical to dp4a.
 pub fn quant_matvec_cached_batch_mma_hilo(
     cuda: &Cuda,
     q: &DeviceBuffer,
@@ -1347,8 +1360,8 @@ pub fn quant_matvec_cached_batch_mma_hilo(
     x: &DeviceBuffer,
     xq: &mut DeviceBuffer,
     xsc: &mut DeviceBuffer,
-    xq2: &mut DeviceBuffer,
-    xsc2: &mut DeviceBuffer,
+    xq2: Option<&mut DeviceBuffer>,
+    xsc2: Option<&mut DeviceBuffer>,
     y: &mut DeviceBuffer,
     rows: usize,
     n: usize,
@@ -1362,8 +1375,8 @@ pub fn quant_matvec_cached_batch_mma_hilo(
         x,
         Some(xq),
         Some(xsc),
-        Some(xq2),
-        Some(xsc2),
+        xq2,
+        xsc2,
         y,
         rows,
         n,
@@ -1482,11 +1495,7 @@ fn launch_raw(
     let xq_ptr = xq.i8_ptr(op)?;
     let xsc_ptr = xsc.f32_ptr(op)?;
     let code = if engine.needs_second_scratch() {
-        let (Some(xq2), Some(xsc2)) = (xq2, xsc2) else {
-            return Err(CudaError::invalid(op, "xq2 and xsc2 are required"));
-        };
-        let xq2_ptr = xq2.i8_ptr(op)?;
-        let xsc2_ptr = xsc2.f32_ptr(op)?;
+        let (xq2_ptr, xsc2_ptr) = residual_ptrs(op, xq2, xsc2)?;
         if layout == "k4" {
             // SAFETY: all buffers meet the checked layout and scratch lengths.
             unsafe {
@@ -1709,7 +1718,7 @@ pub fn quant_matvec_k4_batch_mma(
     )
 }
 
-/// K4 raw batch with two-term (14-bit) tensor cores.
+/// K4 raw batch with two-term (14-bit; no residual buffers selects the single Q8 term) tensor cores.
 pub fn quant_matvec_k4_batch_mma_hilo(
     cuda: &Cuda,
     q_data: &DeviceBuffer,
@@ -1718,8 +1727,8 @@ pub fn quant_matvec_k4_batch_mma_hilo(
     x: &DeviceBuffer,
     xq: &mut DeviceBuffer,
     xsc: &mut DeviceBuffer,
-    xq2: &mut DeviceBuffer,
-    xsc2: &mut DeviceBuffer,
+    xq2: Option<&mut DeviceBuffer>,
+    xsc2: Option<&mut DeviceBuffer>,
     y: &mut DeviceBuffer,
     rows: usize,
     n: usize,
@@ -1736,8 +1745,8 @@ pub fn quant_matvec_k4_batch_mma_hilo(
         x,
         Some(xq),
         Some(xsc),
-        Some(xq2),
-        Some(xsc2),
+        xq2,
+        xsc2,
         y,
         rows,
         n,
@@ -1850,7 +1859,7 @@ pub fn quant_matvec_q4_batch_mma(
     )
 }
 
-/// Q4 raw batch with two-term (14-bit) tensor cores.
+/// Q4 raw batch with two-term (14-bit; no residual buffers selects the single Q8 term) tensor cores.
 pub fn quant_matvec_q4_batch_mma_hilo(
     cuda: &Cuda,
     q_data: &DeviceBuffer,
@@ -1858,8 +1867,8 @@ pub fn quant_matvec_q4_batch_mma_hilo(
     x: &DeviceBuffer,
     xq: &mut DeviceBuffer,
     xsc: &mut DeviceBuffer,
-    xq2: &mut DeviceBuffer,
-    xsc2: &mut DeviceBuffer,
+    xq2: Option<&mut DeviceBuffer>,
+    xsc2: Option<&mut DeviceBuffer>,
     y: &mut DeviceBuffer,
     rows: usize,
     n: usize,
@@ -1876,8 +1885,8 @@ pub fn quant_matvec_q4_batch_mma_hilo(
         x,
         Some(xq),
         Some(xsc),
-        Some(xq2),
-        Some(xsc2),
+        xq2,
+        xsc2,
         y,
         rows,
         n,
@@ -2262,7 +2271,7 @@ pub fn quant_matvec_table_batch(
     )
 }
 
-/// Raw level-table two-term (14-bit) tensor-core batch, bit-identical to the
+/// Raw level-table two-term (14-bit; no residual buffers selects the single Q8 term) tensor-core batch, bit-identical to the
 /// cached-int8 [`quant_matvec_cached_batch_mma_hilo`].
 pub fn quant_matvec_table_batch_mma_hilo(
     cuda: &Cuda,
@@ -2272,8 +2281,8 @@ pub fn quant_matvec_table_batch_mma_hilo(
     x: &DeviceBuffer,
     xq: &mut DeviceBuffer,
     xsc: &mut DeviceBuffer,
-    xq2: &mut DeviceBuffer,
-    xsc2: &mut DeviceBuffer,
+    xq2: Option<&mut DeviceBuffer>,
+    xsc2: Option<&mut DeviceBuffer>,
     y: &mut DeviceBuffer,
     rows: usize,
     n: usize,
@@ -2284,7 +2293,8 @@ pub fn quant_matvec_table_batch_mma_hilo(
     let shape = check_batch_shape(op, rows, n, cols, blocks_per_row)?;
     check_table_layout(op, q_data, scales_bf16, format, rows, cols, blocks_per_row)?;
     shape.validate(op, x, y, BatchEngine::MmaHilo)?;
-    check_scratch(op, &shape, xq, xsc, Some(xq2), Some(xsc2))?;
+    check_scratch(op, &shape, xq, xsc, xq2.as_deref(), xsc2.as_deref())?;
+    let (xq2_ptr, xsc2_ptr) = residual_ptrs(op, xq2, xsc2)?;
     // SAFETY: the layout, activation and scratch lengths are checked above
     // and the stream is live.
     check(
@@ -2297,8 +2307,8 @@ pub fn quant_matvec_table_batch_mma_hilo(
                 x.f32_const(op)?,
                 xq.i8_ptr(op)?,
                 xsc.f32_ptr(op)?,
-                xq2.i8_ptr(op)?,
-                xsc2.f32_ptr(op)?,
+                xq2_ptr,
+                xsc2_ptr,
                 y.f32_ptr(op)?,
                 dim(op, "rows", rows)?,
                 dim(op, "n", n)?,
@@ -2934,8 +2944,8 @@ mod tests {
                 &d_x,
                 &mut xq,
                 &mut xsc,
-                &mut xq2,
-                &mut xsc2,
+                Some(&mut xq2),
+                Some(&mut xsc2),
                 &mut want_hilo,
                 rows,
                 n,
@@ -2952,8 +2962,8 @@ mod tests {
                 &d_x,
                 &mut xq,
                 &mut xsc,
-                &mut xq2,
-                &mut xsc2,
+                Some(&mut xq2),
+                Some(&mut xsc2),
                 &mut got_hilo,
                 rows,
                 n,
@@ -2974,6 +2984,84 @@ mod tests {
                 "the hilo gate must see a different matrix"
             );
         }
+    }
+
+    /// A single Q8 activation term against the f32-activation batch, with the
+    /// two-term split beside it so the cost of the dropped residual is visible,
+    /// and a different matrix to show the bound separates right from wrong.
+    #[test]
+    fn single_term_activations_stay_within_the_q8_bound() {
+        let cuda = Cuda::new().expect("cuda device");
+        if !quant_batch_mma_supported(&cuda) {
+            println!("single-term check skipped: no tensor-core support");
+            return;
+        }
+        let (rows, cols, n) = (192usize, 1024usize, 70usize);
+        let case = table_case(&cuda, nq4(32), rows, cols, 11);
+        let other = table_case(&cuda, nq4(32), rows, cols, 12);
+        let x: Vec<f32> = (0..n * cols)
+            .map(|i| (((i * 7919) % 2003) as f32 / 1001.5 - 1.0) * (1.0 + (i % 97) as f32 * 0.05))
+            .collect();
+        let d_x = cuda.alloc_from(&x).expect("x");
+        let batch = |q: &DeviceBuffer, scales: &DeviceBuffer| {
+            let mut y = cuda.alloc_f32(n * rows).expect("y");
+            quant_matvec_cached_batch(&cuda, q, scales, &d_x, &mut y, rows, n, cols, case.bpr)
+                .expect("exact batch");
+            download(&cuda, &y, n * rows)
+        };
+        let exact = batch(&case.cached_q, &case.cached_scales);
+        let wrong = batch(&other.cached_q, &other.cached_scales);
+        let scratch = |len: usize| cuda.alloc_i8(len).expect("i8 scratch");
+        let fscratch = |len: usize| cuda.alloc_f32(len).expect("f32 scratch");
+        let (mut xq, mut xsc) = (scratch(n * cols), fscratch(n * case.bpr));
+        let (mut xq2, mut xsc2) = (scratch(n * cols), fscratch(n * case.bpr));
+        let mut run = |two_term: bool| {
+            let mut y = cuda.alloc_f32(n * rows).expect("y");
+            let (r2, s2) = if two_term {
+                (Some(&mut xq2), Some(&mut xsc2))
+            } else {
+                (None, None)
+            };
+            quant_matvec_table_batch_mma_hilo(
+                &cuda,
+                &case.q,
+                &case.scales,
+                nq4(32),
+                &d_x,
+                &mut xq,
+                &mut xsc,
+                r2,
+                s2,
+                &mut y,
+                rows,
+                n,
+                cols,
+                case.bpr,
+            )
+            .expect("mma batch");
+            download(&cuda, &y, n * rows)
+        };
+        let two = run(true);
+        let one = run(false);
+        let scale = exact.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let two_err = max_abs_diff(&two, &exact) / scale;
+        let one_err = max_abs_diff(&one, &exact) / scale;
+        let wrong_err = max_abs_diff(&one, &wrong) / scale;
+        println!(
+            "relative to the largest output: two-term {two_err:.3e}, single-term {one_err:.3e}, wrong matrix {wrong_err:.3e}"
+        );
+        assert!(
+            one_err < 1e-2,
+            "single-term error {one_err:e} is past the Q8 bound"
+        );
+        assert!(
+            two_err < one_err / 4.0,
+            "the residual term must tighten the result"
+        );
+        assert!(
+            wrong_err > 10.0 * one_err,
+            "the bound must separate a wrong matrix"
+        );
     }
 
     #[test]
