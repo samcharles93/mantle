@@ -49,7 +49,10 @@ def rust_sources() -> list[Path]:
         for path in ROOT.glob(pattern):
             rel = path.relative_to(ROOT).as_posix()
             parts = path.relative_to(ROOT).parts
-            if "target" in parts or "scratchpad" in parts or "spike" in parts or rel.endswith("_gen.rs"):
+            # Dot-directories hold tool state such as agents' worktrees under
+            # .claude/, whole copies of the tree that would match everything.
+            hidden = any(part.startswith(".") for part in parts[:-1])
+            if hidden or "target" in parts or "scratchpad" in parts or "spike" in parts or rel.endswith("_gen.rs"):
                 continue
             out.append(path)
     return sorted(out)
