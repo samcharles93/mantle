@@ -124,6 +124,10 @@ pub struct PackArgs {
     /// Pinned upstream commit SHA to record in provenance.v1
     #[arg(long = "source-rev")]
     pub source_rev: Option<String>,
+
+    /// Model name to store (default: the input directory's name)
+    #[arg(long = "name")]
+    pub name: Option<String>,
 }
 
 /// Converts whole input elements into `out`, returning the bytes written.
@@ -198,6 +202,9 @@ pub struct PackOptions {
     pub include_integrity: bool,
     pub source_repo: Option<String>,
     pub source_rev: Option<String>,
+    /// Stored model name. `None` uses the input directory's name, which makes
+    /// the output depend on where the checkpoint was downloaded.
+    pub model_name: Option<String>,
 }
 
 /// Explicit resource paths; unset ones default to `<input>/<file name>`.
@@ -268,6 +275,7 @@ impl PackOptions {
             include_integrity: !args.no_integrity,
             source_repo: args.source_repo.clone(),
             source_rev: args.source_rev.clone(),
+            model_name: args.name.clone(),
         })
     }
 }
@@ -382,10 +390,13 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
         write_audio_tokenizer(&mut w, input, opts.audio_tokenizer_dir.as_deref())?;
     }
 
-    let info = model_info_from_hf_config(input).unwrap_or_else(|| ModelInfo {
+    let mut info = model_info_from_hf_config(input).unwrap_or_else(|| ModelInfo {
         model_name: dir_name(input).unwrap_or_default(),
         ..ModelInfo::default()
     });
+    if let Some(name) = &opts.model_name {
+        info.model_name = name.clone();
+    }
     w.write_section(
         SectionType::MODEL_INFO,
         MODEL_INFO_VERSION,
@@ -1485,6 +1496,7 @@ mod tests {
             include_integrity: true,
             source_repo: None,
             source_rev: None,
+            model_name: None,
         };
         pack(&options).expect("pack");
 
@@ -1540,6 +1552,50 @@ mod tests {
         std::fs::write(path, file).unwrap();
     }
 
+    /// The same checkpoint in two differently named directories packs to
+    /// identical bytes once `--name` is given, and differs without it.
+    #[test]
+    fn explicit_name_makes_output_independent_of_directory() {
+        let root = std::env::temp_dir().join(format!("mantle-pack-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pack_from = |dir_name: &str, name: Option<&str>| {
+            let dir = root.join(dir_name);
+            std::fs::create_dir_all(&dir).unwrap();
+            write_st(
+                &dir.join("model.safetensors"),
+                &[("w", "BF16", vec![2], vec![0, 63, 0, 64])],
+            );
+            std::fs::write(dir.join("config.json"), br#"{"model_type":"qwen3"}"#).unwrap();
+            let output = root.join(format!("{dir_name}-{}.mcf", name.is_some()));
+            let options = PackOptions {
+                input_dir: dir.clone(),
+                model_path: dir.join("model.safetensors"),
+                output: output.clone(),
+                dedup: false,
+                align: 64,
+                cast: Cast::Keep,
+                include_resources: true,
+                dequant_experts: false,
+                extra_weights: Vec::new(),
+                progress_every: 50,
+                resources: Resources::default(),
+                audio_tokenizer_dir: None,
+                include_integrity: true,
+                source_repo: None,
+                source_rev: None,
+                model_name: name.map(str::to_owned),
+            };
+            pack(&options).expect("pack");
+            std::fs::read(&output).unwrap()
+        };
+        assert_ne!(pack_from("hf", None), pack_from("q35-08", None));
+        assert_eq!(
+            pack_from("hf", Some("Qwen3.5-0.8B")),
+            pack_from("q35-08", Some("Qwen3.5-0.8B"))
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     /// Extra weights files add tensors under a prefix, not a section (ADR-013).
     #[test]
     fn extra_weights_join_under_a_prefix() {
@@ -1572,6 +1628,7 @@ mod tests {
             include_integrity: true,
             source_repo: None,
             source_rev: None,
+            model_name: None,
         };
         pack(&options).expect("pack");
         let mapped = mcf::File::map(&output).expect("map");
@@ -1653,6 +1710,7 @@ mod tests {
             include_integrity: true,
             source_repo: None,
             source_rev: None,
+            model_name: None,
         };
         pack(&options).expect("pack");
 
