@@ -251,9 +251,34 @@ fn check_packed4_layout(
     cols: usize,
     blocks_per_row: usize,
 ) -> Result<(), CudaError> {
-    let blocks = rows
+    let data_bytes = rows
         .checked_mul(blocks_per_row)
+        .and_then(|blocks| blocks.checked_mul(16))
         .ok_or_else(|| CudaError::invalid(operation, "rows * blocks_per_row overflows"))?;
+    check_packed_layout(
+        operation,
+        q_data,
+        data_bytes,
+        scales,
+        scales_name,
+        scale_count,
+        cols,
+        blocks_per_row,
+    )
+}
+
+/// Packed weight bytes plus 16-bit scales covering `cols` in
+/// `blocks_per_row` 32-column blocks.
+fn check_packed_layout(
+    operation: &'static str,
+    q_data: &DeviceBuffer,
+    data_bytes: usize,
+    scales: &DeviceBuffer,
+    scales_name: &'static str,
+    scale_count: usize,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
     if blocks_per_row * 32 < cols {
         return Err(CudaError::invalid(
             operation,
@@ -265,7 +290,7 @@ fn check_packed4_layout(
     }
     require_dtype(operation, q_data, DType::U8, "q_data")?;
     require_dtype(operation, scales, DType::F16, scales_name)?;
-    require(operation, q_data, blocks * 16, "q_data")?;
+    require(operation, q_data, data_bytes, "q_data")?;
     require(operation, scales, scale_count, scales_name)
 }
 
@@ -1972,72 +1997,145 @@ pub fn mxfp8_matvec_f32(
     check(status, op)
 }
 
-/// One raw-nq4 weight matrix and output buffer of a fused multi-segment decode.
-pub struct QuantNq4Segment<'a> {
-    /// Packed 4-bit level indices, `rows * blocks_per_row * 16` bytes.
+/// A level-table weight format kept packed on the device: bf16 scales per
+/// `group` columns plus indices the kernels expand to int8 in registers.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum TableFormat {
+    /// 16-byte blocks of 4-bit nq4 level indices; group 32, 64 or 128.
+    Nq4 { group: usize },
+    /// 52-byte super-blocks of 256 base-3 digits; group 64, 128 or 256.
+    Tq { group: usize },
+}
+
+impl TableFormat {
+    /// The device format for an `nq4-*` or `tq-*` dtype.
+    pub fn for_dtype(dtype: mcf::DType) -> Option<Self> {
+        if let Some(group) = mcf::nq_group(dtype) {
+            Some(Self::Nq4 {
+                group: group as usize,
+            })
+        } else {
+            mcf::tq_group(dtype).map(|group| Self::Tq {
+                group: group as usize,
+            })
+        }
+    }
+
+    /// Scale group in columns.
+    pub fn group(self) -> usize {
+        match self {
+            Self::Nq4 { group } | Self::Tq { group } => group,
+        }
+    }
+
+    /// Packed index bytes for `rows` rows of `blocks_per_row` 32-column blocks.
+    pub fn data_bytes(self, rows: usize, blocks_per_row: usize) -> Option<usize> {
+        let row_bytes = match self {
+            Self::Nq4 { .. } => blocks_per_row.checked_mul(16)?,
+            Self::Tq { .. } => blocks_per_row
+                .div_ceil(8)
+                .checked_mul(mcf::TQ_SUPER_BYTES)?,
+        };
+        rows.checked_mul(row_bytes)
+    }
+
+    /// The kernels' `TABLE_NQ4` / `TABLE_TQ` code (`table_format.h`).
+    fn code(self) -> i32 {
+        match self {
+            Self::Nq4 { .. } => 0,
+            Self::Tq { .. } => 1,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Nq4 { .. } => "nq4",
+            Self::Tq { .. } => "tq",
+        }
+    }
+
+    fn group_valid(self) -> bool {
+        match self {
+            Self::Nq4 { group } => matches!(group, 32 | 64 | 128),
+            Self::Tq { group } => matches!(group, 64 | 128 | 256),
+        }
+    }
+}
+
+/// One raw level-table weight matrix and output buffer of a fused
+/// multi-segment decode.
+pub struct QuantTableSegment<'a> {
+    /// Packed indices, [`TableFormat::data_bytes`] long.
     pub q: &'a DeviceBuffer,
-    /// One bf16 scale per `group` columns per row, stored as `f16`-typed bytes.
+    /// One bf16 scale per `format.group()` columns per row, stored as
+    /// `f16`-typed bytes.
     pub scales: &'a DeviceBuffer,
-    /// Scale group in columns: 32, 64 or 128.
-    pub group: usize,
+    pub format: TableFormat,
     /// Output, `rows` elements; overwritten.
     pub y: &'a mut DeviceBuffer,
     /// Rows in this segment.
     pub rows: usize,
 }
 
-fn check_nq4_layout(
+fn check_table_layout(
     operation: &'static str,
     q_data: &DeviceBuffer,
     scales_bf16: &DeviceBuffer,
-    group: usize,
+    format: TableFormat,
     rows: usize,
     cols: usize,
     blocks_per_row: usize,
 ) -> Result<(), CudaError> {
-    if !matches!(group, 32 | 64 | 128) {
+    if !format.group_valid() {
         return Err(CudaError::invalid(
             operation,
-            format!("nq4 group {group} is not 32, 64 or 128"),
+            format!(
+                "{} group {} is not supported",
+                format.name(),
+                format.group()
+            ),
         ));
     }
-    check_packed4_layout(
+    let data_bytes = format
+        .data_bytes(rows, blocks_per_row)
+        .ok_or_else(|| CudaError::invalid(operation, "packed data size overflows"))?;
+    check_packed_layout(
         operation,
         q_data,
+        data_bytes,
         scales_bf16,
         "scales_bf16",
-        rows * cols.div_ceil(group),
-        rows,
+        rows * cols.div_ceil(format.group()),
         cols,
         blocks_per_row,
     )
 }
 
-/// Multi-segment raw-nq4 decode matvec: up to four matrices that share one
-/// pre-quantized activation (see [`quant_decode_quantize_x`]) in one launch.
+/// Multi-segment raw level-table decode matvec: up to four matrices that share
+/// one pre-quantized activation (see [`quant_decode_quantize_x`]) in one
+/// launch. Segments may mix nq4 and tq.
 ///
-/// The weights stay packed and are expanded through the nq4 level table in
-/// registers. The integer dots are exact and the float fold follows the
-/// cached-int8 [`quant_decode_dp4a`] lane for lane, so the output matches it
-/// bit for bit.
-pub fn quant_decode_nq4_dp4a_multi(
+/// The weights stay packed and are expanded to int8 in registers. The integer
+/// dots are exact and the float fold follows the cached-int8
+/// [`quant_decode_dp4a`] lane for lane, so the output matches it bit for bit.
+pub fn quant_decode_table_dp4a_multi(
     cuda: &Cuda,
-    segments: &mut [QuantNq4Segment<'_>],
+    segments: &mut [QuantTableSegment<'_>],
     xq: &DeviceBuffer,
     xs: &DeviceBuffer,
     cols: usize,
     blocks_per_row: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaQuantDecodeNq4Dp4a";
+    const OP: &str = "mantleCudaQuantDecodeTableDp4a";
     if segments.is_empty() || segments.len() > 4 {
         return Err(CudaError::invalid(OP, "segments must hold 1..=4 entries"));
     }
     for segment in segments.iter() {
-        check_nq4_layout(
+        check_table_layout(
             OP,
             segment.q,
             segment.scales,
-            segment.group,
+            segment.format,
             segment.rows,
             cols,
             blocks_per_row,
@@ -2053,23 +2151,26 @@ pub fn quant_decode_nq4_dp4a_multi(
     let mut s_ptrs = [std::ptr::null(); 4];
     let mut y_ptrs = [std::ptr::null_mut(); 4];
     let mut row_counts = [0i32; 4];
+    let mut formats = [0i32; 4];
     let mut groups = [0i32; 4];
     for (index, segment) in segments.iter().enumerate() {
         q_ptrs[index] = segment.q.u8_const(OP)?;
         s_ptrs[index] = segment.scales.u16_const(OP)?;
         y_ptrs[index] = segment.y.f32_ptr(OP)?;
         row_counts[index] = dim(OP, "segment.rows", segment.rows)?;
-        groups[index] = dim(OP, "segment.group", segment.group)?;
+        formats[index] = segment.format.code();
+        groups[index] = dim(OP, "segment.group", segment.format.group())?;
     }
-    // SAFETY: every populated segment covers its checked nq4 shape, the
-    // pointer arrays outlive the call, and the stream is live.
+    // SAFETY: every populated segment covers its checked layout, the pointer
+    // arrays outlive the call, and the stream is live.
     check(
         unsafe {
-            ffi::mantleCudaQuantDecodeNq4Dp4a(
+            ffi::mantleCudaQuantDecodeTableDp4a(
                 q_ptrs.as_ptr(),
                 s_ptrs.as_ptr(),
                 y_ptrs.as_ptr(),
                 row_counts.as_ptr(),
+                formats.as_ptr(),
                 groups.as_ptr(),
                 count(OP, "n_segs", segments.len())?,
                 xq.i8_const(OP)?,
@@ -2083,31 +2184,33 @@ pub fn quant_decode_nq4_dp4a_multi(
     )
 }
 
-/// `y = W * x` for the raw nq4 layout with `f32` activations. Bit-identical to
-/// [`quant_matvec_int8_blocks`] on the int8 expansion of the same weights.
-pub fn quant_matvec_nq4(
+/// `y = W * x` for a raw level-table layout with `f32` activations.
+/// Bit-identical to [`quant_matvec_int8_blocks`] on the int8 expansion of the
+/// same weights.
+pub fn quant_matvec_table(
     cuda: &Cuda,
     q_data: &DeviceBuffer,
     scales_bf16: &DeviceBuffer,
-    group: usize,
+    format: TableFormat,
     x: &DeviceBuffer,
     y: &mut DeviceBuffer,
     rows: usize,
     blocks_per_row: usize,
     cols: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaQuantMatVecNq4F32";
-    check_nq4_layout(OP, q_data, scales_bf16, group, rows, cols, blocks_per_row)?;
+    const OP: &str = "mantleCudaQuantMatVecTableF32";
+    check_table_layout(OP, q_data, scales_bf16, format, rows, cols, blocks_per_row)?;
     require(OP, x, cols, "x")?;
     require(OP, y, rows, "y")?;
-    // SAFETY: the nq4 layout and activation lengths are checked above and the
+    // SAFETY: the layout and activation lengths are checked above and the
     // stream is live.
     check(
         unsafe {
-            ffi::mantleCudaQuantMatVecNq4F32(
+            ffi::mantleCudaQuantMatVecTableF32(
                 q_data.u8_const(OP)?,
                 scales_bf16.u16_const(OP)?,
-                dim(OP, "group", group)?,
+                format.code(),
+                dim(OP, "group", format.group())?,
                 x.f32_const(OP)?,
                 y.f32_ptr(OP)?,
                 dim(OP, "rows", rows)?,
@@ -2120,12 +2223,12 @@ pub fn quant_matvec_nq4(
     )
 }
 
-/// Raw nq4 batch with `f32` activations.
-pub fn quant_matvec_nq4_batch(
+/// Raw level-table batch with `f32` activations.
+pub fn quant_matvec_table_batch(
     cuda: &Cuda,
     q_data: &DeviceBuffer,
     scales_bf16: &DeviceBuffer,
-    group: usize,
+    format: TableFormat,
     x: &DeviceBuffer,
     y: &mut DeviceBuffer,
     rows: usize,
@@ -2133,18 +2236,19 @@ pub fn quant_matvec_nq4_batch(
     cols: usize,
     blocks_per_row: usize,
 ) -> Result<(), CudaError> {
-    let op = "mantleCudaQuantMatVecNq4Batch";
+    let op = "mantleCudaQuantMatVecTableBatch";
     let shape = check_batch_shape(op, rows, n, cols, blocks_per_row)?;
-    check_nq4_layout(op, q_data, scales_bf16, group, rows, cols, blocks_per_row)?;
+    check_table_layout(op, q_data, scales_bf16, format, rows, cols, blocks_per_row)?;
     shape.validate(op, x, y, BatchEngine::F32)?;
-    // SAFETY: the nq4 layout and activation lengths are checked above and the
+    // SAFETY: the layout and activation lengths are checked above and the
     // stream is live.
     check(
         unsafe {
-            ffi::mantleCudaQuantMatVecNq4Batch(
+            ffi::mantleCudaQuantMatVecTableBatch(
                 q_data.u8_const(op)?,
                 scales_bf16.u16_const(op)?,
-                dim(op, "group", group)?,
+                format.code(),
+                dim(op, "group", format.group())?,
                 x.f32_const(op)?,
                 y.f32_ptr(op)?,
                 dim(op, "rows", rows)?,
@@ -2158,13 +2262,13 @@ pub fn quant_matvec_nq4_batch(
     )
 }
 
-/// Raw nq4 two-term (14-bit) tensor-core batch, bit-identical to the
+/// Raw level-table two-term (14-bit) tensor-core batch, bit-identical to the
 /// cached-int8 [`quant_matvec_cached_batch_mma_hilo`].
-pub fn quant_matvec_nq4_batch_mma_hilo(
+pub fn quant_matvec_table_batch_mma_hilo(
     cuda: &Cuda,
     q_data: &DeviceBuffer,
     scales_bf16: &DeviceBuffer,
-    group: usize,
+    format: TableFormat,
     x: &DeviceBuffer,
     xq: &mut DeviceBuffer,
     xsc: &mut DeviceBuffer,
@@ -2176,19 +2280,20 @@ pub fn quant_matvec_nq4_batch_mma_hilo(
     cols: usize,
     blocks_per_row: usize,
 ) -> Result<(), CudaError> {
-    let op = "mantleCudaQuantMatVecNq4BatchMMAHilo";
+    let op = "mantleCudaQuantMatVecTableBatchMMAHilo";
     let shape = check_batch_shape(op, rows, n, cols, blocks_per_row)?;
-    check_nq4_layout(op, q_data, scales_bf16, group, rows, cols, blocks_per_row)?;
+    check_table_layout(op, q_data, scales_bf16, format, rows, cols, blocks_per_row)?;
     shape.validate(op, x, y, BatchEngine::MmaHilo)?;
     check_scratch(op, &shape, xq, xsc, Some(xq2), Some(xsc2))?;
-    // SAFETY: the nq4 layout, activation and scratch lengths are checked above
+    // SAFETY: the layout, activation and scratch lengths are checked above
     // and the stream is live.
     check(
         unsafe {
-            ffi::mantleCudaQuantMatVecNq4BatchMMAHilo(
+            ffi::mantleCudaQuantMatVecTableBatchMMAHilo(
                 q_data.u8_const(op)?,
                 scales_bf16.u16_const(op)?,
-                dim(op, "group", group)?,
+                format.code(),
+                dim(op, "group", format.group())?,
                 x.f32_const(op)?,
                 xq.i8_ptr(op)?,
                 xsc.f32_ptr(op)?,
@@ -2443,29 +2548,86 @@ mod tests {
         }
     }
 
-    /// An nq4 matrix on the device beside the cached-int8 expansion the CPU
-    /// would have built from the same payload.
-    struct Nq4Case {
+    /// A level-table matrix on the device beside the cached-int8 expansion the
+    /// CPU would have built from the same payload.
+    struct TableCase {
         rows: usize,
-        group: usize,
+        format: TableFormat,
         bpr: usize,
         q: DeviceBuffer,
         scales: DeviceBuffer,
         cached_q: DeviceBuffer,
         cached_scales: DeviceBuffer,
-        nibbles_seen: u16,
+        /// Every code the format can hold appears in the packed data: all 16
+        /// nq4 nibbles, or all 256 tq byte values (the out-of-range ones
+        /// above 242 included).
+        covers_all_codes: bool,
     }
 
-    fn nq4_case(cuda: &Cuda, rows: usize, cols: usize, group: u32, seed: usize) -> Nq4Case {
+    fn nq4(group: usize) -> TableFormat {
+        TableFormat::Nq4 { group }
+    }
+
+    fn tq(group: usize) -> TableFormat {
+        TableFormat::Tq { group }
+    }
+
+    fn table_case(
+        cuda: &Cuda,
+        format: TableFormat,
+        rows: usize,
+        cols: usize,
+        seed: usize,
+    ) -> TableCase {
         let src: Vec<f32> = (0..rows * cols)
             .map(|i| (((i * 7 + seed * 13) % 97) as f32 - 48.0) * 0.045)
             .collect();
-        let (dtype, payload) = mcf::encode_nq_tensor(&src, rows, cols, group).expect("encode nq4");
-        let layout =
-            mcf::nq_payload_layout_for(&[rows as u64, cols as u64], dtype).expect("nq4 layout");
-        let scale_bytes = layout.scale_bytes as usize;
-        let data = &payload[layout.data_off as usize..];
+        let group = format.group() as u32;
+        let shape = [rows as u64, cols as u64];
+        let (dtype, mut payload, data_off) = match format {
+            TableFormat::Nq4 { .. } => {
+                let (dtype, payload) =
+                    mcf::encode_nq_tensor(&src, rows, cols, group).expect("encode nq4");
+                let layout = mcf::nq_payload_layout_for(&shape, dtype).expect("nq4 layout");
+                (dtype, payload, layout.data_off as usize)
+            }
+            TableFormat::Tq { .. } => {
+                let (dtype, payload) =
+                    mcf::encode_tq_tensor(&src, rows, cols, group).expect("encode tq");
+                let layout = mcf::tq_payload_layout_for(&shape, dtype).expect("tq layout");
+                (dtype, payload, layout.data_off as usize)
+            }
+        };
         let bpr = cols.div_ceil(32);
+        let data_bytes = format.data_bytes(rows, bpr).expect("data bytes");
+        if let TableFormat::Tq { .. } = format {
+            // The encoder writes only in-range bytes; a stream over every byte
+            // value exercises each digit position and the 243..=255 bytes.
+            for (i, byte) in payload[data_off..data_off + data_bytes]
+                .iter_mut()
+                .enumerate()
+            {
+                *byte = ((i * 167 + seed * 61) % 256) as u8;
+            }
+        }
+        let data = &payload[data_off..data_off + data_bytes];
+        let covers_all_codes = match format {
+            TableFormat::Nq4 { .. } => {
+                let mut seen = 0u16;
+                for &byte in data {
+                    seen |= 1 << (byte & 0x0F);
+                    seen |= 1 << (byte >> 4);
+                }
+                seen == 0xFFFF
+            }
+            TableFormat::Tq { .. } => {
+                let mut seen = [false; 256];
+                for &byte in data {
+                    seen[usize::from(byte)] = true;
+                }
+                seen.iter().all(|&s| s)
+            }
+        };
         let built = mantle_kernels::gemm::quant::build_quant_cache(
             &mantle_kernels::gemm::quant::QuantMat {
                 rows,
@@ -2478,29 +2640,25 @@ mod tests {
         )
         .expect("cached expansion");
         let q = upload_u8(cuda, data);
-        let scales = cuda.alloc_f16(scale_bytes / 2).expect("alloc scales");
+        let scale_count = rows * cols.div_ceil(format.group());
+        let scales = cuda.alloc_f16(scale_count).expect("alloc scales");
         scales
-            .upload_bytes(cuda, &payload[..scale_bytes])
+            .upload_bytes(cuda, &payload[..scale_count * 2])
             .expect("upload scales");
         let cached_q = cuda.alloc_i8(built.q.len()).expect("alloc cached q");
         cached_q.upload_i8(cuda, &built.q).expect("upload cached q");
         let cached_scales = cuda
             .alloc_from(&built.scales)
             .expect("upload cached scales");
-        let mut nibbles_seen = 0u16;
-        for &byte in &data[..rows * bpr * 16] {
-            nibbles_seen |= 1 << (byte & 0x0F);
-            nibbles_seen |= 1 << (byte >> 4);
-        }
-        Nq4Case {
+        TableCase {
             rows,
-            group: group as usize,
+            format,
             bpr,
             q,
             scales,
             cached_q,
             cached_scales,
-            nibbles_seen,
+            covers_all_codes,
         }
     }
 
@@ -2528,20 +2686,29 @@ mod tests {
     }
 
     #[test]
-    fn nq4_decode_matches_cached_int8_decode_bit_for_bit() {
+    fn table_decode_matches_cached_int8_decode_bit_for_bit() {
         let cuda = Cuda::new().expect("cuda device");
         // 70 and 1056 columns cover a partial last block and a 16-block step
-        // plus remainder; each group size appears with a ragged group count.
-        for (rows, cols, group) in [
-            (37usize, 64usize, 32u32),
-            (37, 576, 64),
-            (21, 70, 32),
-            (29, 1056, 128),
-            (16, 96, 64),
+        // plus remainder; each group size appears with a ragged group count,
+        // and tq rows end in partial super-blocks.
+        for (format, rows, cols) in [
+            (nq4(32), 37usize, 64usize),
+            (nq4(64), 37, 576),
+            (nq4(32), 21, 70),
+            (nq4(128), 29, 1056),
+            (nq4(64), 16, 96),
+            (tq(64), 37, 576),
+            (tq(128), 21, 70),
+            (tq(256), 29, 1056),
+            (tq(64), 16, 96),
+            (tq(256), 7, 256),
         ] {
-            let case = nq4_case(&cuda, rows, cols, group, 1);
-            assert_eq!(case.nibbles_seen, 0xFFFF, "fixture must use all 16 levels");
-            let other = nq4_case(&cuda, rows, cols, group, 2);
+            let case = table_case(&cuda, format, rows, cols, 1);
+            assert!(
+                case.covers_all_codes,
+                "{format:?} fixture must use every code"
+            );
+            let other = table_case(&cuda, format, rows, cols, 2);
             let (xq, xs) = quantized_activation(&cuda, cols, case.bpr);
 
             let mut want = cuda.alloc_f32(rows).expect("want");
@@ -2558,12 +2725,12 @@ mod tests {
             )
             .expect("cached decode");
             let mut got = cuda.alloc_f32(rows).expect("got");
-            quant_decode_nq4_dp4a_multi(
+            quant_decode_table_dp4a_multi(
                 &cuda,
-                &mut [QuantNq4Segment {
+                &mut [QuantTableSegment {
                     q: &case.q,
                     scales: &case.scales,
-                    group: case.group,
+                    format,
                     y: &mut got,
                     rows,
                 }],
@@ -2572,7 +2739,7 @@ mod tests {
                 cols,
                 case.bpr,
             )
-            .expect("nq4 decode");
+            .expect("table decode");
             let mut wrong = cuda.alloc_f32(rows).expect("wrong");
             quant_decode_dp4a(
                 &cuda,
@@ -2593,37 +2760,43 @@ mod tests {
             let residual = max_abs_diff(&got, &want);
             let wrong_err = max_abs_diff(&got, &wrong);
             println!(
-                "nq4 decode {rows}x{cols} g{group}: residual {residual:.3e}, wrong-input error {wrong_err:.3e}"
+                "{format:?} decode {rows}x{cols}: residual {residual:.3e}, wrong-input error {wrong_err:.3e}"
             );
             assert_eq!(
                 got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                "nq4 decode must equal the cached-int8 decode"
+                "{format:?} decode must equal the cached-int8 decode"
             );
             assert!(wrong_err > 1e-2, "the gate must see a different matrix");
         }
     }
 
     #[test]
-    fn nq4_decode_multi_matches_single_launches() {
+    fn table_decode_multi_matches_single_launches() {
         let cuda = Cuda::new().expect("cuda device");
         let cols = 576;
-        let cases: Vec<Nq4Case> = [(515usize, 32u32), (259, 64), (603, 128)]
-            .iter()
-            .enumerate()
-            .map(|(i, &(rows, group))| nq4_case(&cuda, rows, cols, group, 3 + i))
-            .collect();
+        // One launch may mix formats: each warp branches on its own segment.
+        let cases: Vec<TableCase> = [
+            (515usize, nq4(32)),
+            (259, tq(64)),
+            (603, nq4(128)),
+            (130, tq(256)),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, &(rows, format))| table_case(&cuda, format, rows, cols, 3 + i))
+        .collect();
         let bpr = cols / 32;
         let (xq, xs) = quantized_activation(&cuda, cols, bpr);
         let mut singles = Vec::new();
         for case in &cases {
             let mut y = cuda.alloc_f32(case.rows).expect("y");
-            quant_decode_nq4_dp4a_multi(
+            quant_decode_table_dp4a_multi(
                 &cuda,
-                &mut [QuantNq4Segment {
+                &mut [QuantTableSegment {
                     q: &case.q,
                     scales: &case.scales,
-                    group: case.group,
+                    format: case.format,
                     y: &mut y,
                     rows: case.rows,
                 }],
@@ -2639,18 +2812,18 @@ mod tests {
             .iter()
             .map(|case| cuda.alloc_f32(case.rows).expect("out"))
             .collect();
-        let mut segments: Vec<QuantNq4Segment<'_>> = cases
+        let mut segments: Vec<QuantTableSegment<'_>> = cases
             .iter()
             .zip(outs.iter_mut())
-            .map(|(case, y)| QuantNq4Segment {
+            .map(|(case, y)| QuantTableSegment {
                 q: &case.q,
                 scales: &case.scales,
-                group: case.group,
+                format: case.format,
                 y,
                 rows: case.rows,
             })
             .collect();
-        quant_decode_nq4_dp4a_multi(&cuda, &mut segments, &xq, &xs, cols, bpr).expect("multi");
+        quant_decode_table_dp4a_multi(&cuda, &mut segments, &xq, &xs, cols, bpr).expect("multi");
         drop(segments);
         for ((case, out), want) in cases.iter().zip(&outs).zip(&singles) {
             let got = download(&cuda, out, case.rows);
@@ -2663,17 +2836,22 @@ mod tests {
     }
 
     #[test]
-    fn nq4_batch_matches_cached_int8_batch() {
+    fn table_batch_matches_cached_int8_batch() {
         let cuda = Cuda::new().expect("cuda device");
-        for (rows, cols, group, n) in [
-            (45usize, 96usize, 32u32, 5usize),
-            (70, 576, 64, 40),
-            (33, 256, 128, 17),
-            (21, 70, 32, 3),
-            (45, 96, 32, 1),
+        for (format, rows, cols, n) in [
+            (nq4(32), 45usize, 96usize, 5usize),
+            (nq4(64), 70, 576, 40),
+            (nq4(128), 33, 256, 17),
+            (nq4(32), 21, 70, 3),
+            (nq4(32), 45, 96, 1),
+            (tq(64), 45, 96, 5),
+            (tq(128), 70, 576, 40),
+            (tq(256), 33, 256, 17),
+            (tq(64), 21, 70, 3),
+            (tq(256), 70, 1056, 1),
         ] {
-            let case = nq4_case(&cuda, rows, cols, group, 5);
-            let other = nq4_case(&cuda, rows, cols, group, 6);
+            let case = table_case(&cuda, format, rows, cols, 5);
+            let other = table_case(&cuda, format, rows, cols, 6);
             let x: Vec<f32> = (0..n * cols)
                 .map(|i| ((i * 5 % 41) as f32 - 20.0) * 0.03)
                 .collect();
@@ -2693,11 +2871,11 @@ mod tests {
             )
             .expect("cached batch");
             let mut got = cuda.alloc_f32(n * rows).expect("got");
-            quant_matvec_nq4_batch(
+            quant_matvec_table_batch(
                 &cuda,
                 &case.q,
                 &case.scales,
-                case.group,
+                format,
                 &d_x,
                 &mut got,
                 rows,
@@ -2705,7 +2883,7 @@ mod tests {
                 cols,
                 case.bpr,
             )
-            .expect("nq4 batch");
+            .expect("table batch");
             let mut wrong = cuda.alloc_f32(n * rows).expect("wrong");
             quant_matvec_cached_batch(
                 &cuda,
@@ -2725,15 +2903,18 @@ mod tests {
             let residual = max_abs_diff(&got, &want);
             let wrong_err = max_abs_diff(&got, &wrong);
             println!(
-                "nq4 batch f32 {rows}x{cols} g{group} n{n}: residual {residual:.3e}, wrong-input error {wrong_err:.3e}"
+                "{format:?} batch f32 {rows}x{cols} n{n}: residual {residual:.3e}, wrong-input error {wrong_err:.3e}"
             );
             assert_eq!(residual, 0.0, "f32 batch must equal the cached batch");
             assert!(wrong_err > 1e-2, "the gate must see a different matrix");
 
-            assert_eq!(case.nibbles_seen, 0xFFFF, "fixture must use all 16 levels");
+            assert!(
+                case.covers_all_codes,
+                "{format:?} fixture must use every code"
+            );
             if !quant_batch_mma_supported(&cuda) || cols != case.bpr * 32 {
                 println!(
-                    "nq4 batch hilo {rows}x{cols} g{group} n{n}: skipped (no tensor-core support or ragged last block)"
+                    "{format:?} batch hilo {rows}x{cols} n{n}: skipped (no tensor-core support or ragged last block)"
                 );
                 continue;
             }
@@ -2763,11 +2944,11 @@ mod tests {
             )
             .expect("cached hilo");
             let mut got_hilo = cuda.alloc_f32(n * rows).expect("got hilo");
-            quant_matvec_nq4_batch_mma_hilo(
+            quant_matvec_table_batch_mma_hilo(
                 &cuda,
                 &case.q,
                 &case.scales,
-                case.group,
+                format,
                 &d_x,
                 &mut xq,
                 &mut xsc,
@@ -2779,12 +2960,12 @@ mod tests {
                 cols,
                 case.bpr,
             )
-            .expect("nq4 hilo");
+            .expect("table hilo");
             let want_hilo = download(&cuda, &want_hilo, n * rows);
             let got_hilo = download(&cuda, &got_hilo, n * rows);
             let hilo_residual = max_abs_diff(&got_hilo, &want_hilo);
             println!(
-                "nq4 batch hilo {rows}x{cols} g{group} n{n}: residual {hilo_residual:.3e}, wrong-input error {:.3e}",
+                "{format:?} batch hilo {rows}x{cols} n{n}: residual {hilo_residual:.3e}, wrong-input error {:.3e}",
                 max_abs_diff(&got_hilo, &wrong)
             );
             assert_eq!(hilo_residual, 0.0, "hilo must equal the cached hilo");
@@ -2796,18 +2977,24 @@ mod tests {
     }
 
     #[test]
-    fn nq4_exact_matvec_matches_cached_exact_matvec_bit_for_bit() {
+    fn table_exact_matvec_matches_cached_exact_matvec_bit_for_bit() {
         let cuda = Cuda::new().expect("cuda device");
         // 70 columns leave a partial last block; the others cover each group.
-        for (rows, cols, group) in [
-            (37usize, 64usize, 32u32),
-            (37, 576, 64),
-            (21, 70, 32),
-            (29, 1056, 128),
+        for (format, rows, cols) in [
+            (nq4(32), 37usize, 64usize),
+            (nq4(64), 37, 576),
+            (nq4(32), 21, 70),
+            (nq4(128), 29, 1056),
+            (tq(64), 37, 576),
+            (tq(128), 21, 70),
+            (tq(256), 29, 1056),
         ] {
-            let case = nq4_case(&cuda, rows, cols, group, 7);
-            let other = nq4_case(&cuda, rows, cols, group, 8);
-            assert_eq!(case.nibbles_seen, 0xFFFF, "fixture must use all 16 levels");
+            let case = table_case(&cuda, format, rows, cols, 7);
+            let other = table_case(&cuda, format, rows, cols, 8);
+            assert!(
+                case.covers_all_codes,
+                "{format:?} fixture must use every code"
+            );
             let x: Vec<f32> = (0..cols)
                 .map(|i| ((i * 11 % 37) as f32 - 18.0) * 0.07)
                 .collect();
@@ -2837,29 +3024,29 @@ mod tests {
             )
             .expect("wrong-input exact");
             let mut got = cuda.alloc_f32(rows).expect("got");
-            quant_matvec_nq4(
+            quant_matvec_table(
                 &cuda,
                 &case.q,
                 &case.scales,
-                case.group,
+                format,
                 &d_x,
                 &mut got,
                 rows,
                 case.bpr,
                 cols,
             )
-            .expect("nq4 exact");
+            .expect("table exact");
             let want = download(&cuda, &want, rows);
             let got = download(&cuda, &got, rows);
             let wrong = download(&cuda, &wrong, rows);
             let residual = max_abs_diff(&got, &want);
             let wrong_err = max_abs_diff(&got, &wrong);
             println!(
-                "nq4 exact {rows}x{cols} g{group}: residual {residual:.3e}, wrong-input error {wrong_err:.3e}"
+                "{format:?} exact {rows}x{cols}: residual {residual:.3e}, wrong-input error {wrong_err:.3e}"
             );
             assert_eq!(
                 residual, 0.0,
-                "nq4 exact must equal the cached exact kernel"
+                "{format:?} exact must equal the cached exact kernel"
             );
             assert!(wrong_err > 1e-2, "the gate must see a different matrix");
         }
@@ -2890,14 +3077,114 @@ mod tests {
         let x: Vec<f32> = (0..cols).map(|e| (e + 1) as f32).collect();
         let d_x = cuda.alloc_from(&x).expect("x");
         let mut y = cuda.alloc_f32(rows).expect("y");
-        quant_matvec_nq4(&cuda, &q, &scales, 32, &d_x, &mut y, rows, cols / 32, cols)
-            .expect("matvec");
+        quant_matvec_table(
+            &cuda,
+            &q,
+            &scales,
+            nq4(32),
+            &d_x,
+            &mut y,
+            rows,
+            cols / 32,
+            cols,
+        )
+        .expect("matvec");
         let got = download(&cuda, &y, rows);
         for (r, value) in got.iter().enumerate() {
             let want: i32 = (0..cols)
                 .map(|e| i32::from(mcf::NQ4_LEVELS[code(r, e)]) * (e as i32 + 1))
                 .sum();
             assert_eq!(*value, want as f32, "row {r}");
+        }
+    }
+
+    /// The tq digit decode against `mcf::decode_tq_super` for every byte value
+    /// at every byte position of a super-block. Row r holds byte
+    /// (r * 53 + j * 7) % 256 at position j and the activations are distinct
+    /// integers, so a wrong digit, phase or run offset changes some row's dot.
+    /// Both the per-element (exact) and the 16-element run (batch) decode are
+    /// checked; with unit scales and integer activations both are exact.
+    #[test]
+    fn tq_digits_decode_every_byte_and_position_like_the_host_decoder() {
+        let cuda = Cuda::new().expect("cuda device");
+        let rows = 16usize;
+        let cols = mcf::TQ_SUPER_SIZE;
+        let byte = |r: usize, j: usize| ((r * 53 + j * 7) % 256) as u8;
+        let data: Vec<u8> = (0..rows)
+            .flat_map(|r| (0..mcf::TQ_SUPER_BYTES).map(move |j| byte(r, j)))
+            .collect();
+        let mut seen = [false; 256];
+        for &b in &data {
+            seen[usize::from(b)] = true;
+        }
+        assert!(
+            seen.iter().all(|&s| s),
+            "fixture must hold every byte value"
+        );
+        let format = tq(64);
+        let groups = cols / format.group();
+        let scales_bytes: Vec<u8> = (0..rows * groups)
+            .flat_map(|_| 0x3F80u16.to_le_bytes())
+            .collect();
+        let q = upload_u8(&cuda, &data);
+        let scales = cuda.alloc_f16(rows * groups).expect("scales");
+        scales.upload_bytes(&cuda, &scales_bytes).expect("upload");
+        let x: Vec<f32> = (0..cols).map(|e| (e + 1) as f32).collect();
+        let want: Vec<f32> = data
+            .as_chunks::<{ mcf::TQ_SUPER_BYTES }>()
+            .0
+            .iter()
+            .map(|super_block| {
+                let mut digits = [0i8; mcf::TQ_SUPER_SIZE];
+                mcf::decode_tq_super(&mut digits, super_block);
+                digits
+                    .iter()
+                    .enumerate()
+                    .map(|(e, &t)| i32::from(t) * (e as i32 + 1))
+                    .sum::<i32>() as f32
+            })
+            .collect();
+
+        let d_x = cuda.alloc_from(&x).expect("x");
+        let mut y = cuda.alloc_f32(rows).expect("y");
+        quant_matvec_table(
+            &cuda,
+            &q,
+            &scales,
+            format,
+            &d_x,
+            &mut y,
+            rows,
+            cols / 32,
+            cols,
+        )
+        .expect("exact matvec");
+        assert_eq!(download(&cuda, &y, rows), want, "per-element decode");
+
+        let n = 2;
+        let xn: Vec<f32> = x.iter().chain(&x).copied().collect();
+        let d_xn = cuda.alloc_from(&xn).expect("xn");
+        let mut yn = cuda.alloc_f32(n * rows).expect("yn");
+        quant_matvec_table_batch(
+            &cuda,
+            &q,
+            &scales,
+            format,
+            &d_xn,
+            &mut yn,
+            rows,
+            n,
+            cols,
+            cols / 32,
+        )
+        .expect("batch");
+        let got = download(&cuda, &yn, n * rows);
+        for (token, chunk) in got.chunks(rows).enumerate() {
+            assert_eq!(
+                chunk,
+                want.as_slice(),
+                "16-element run decode, token {token}"
+            );
         }
     }
 }

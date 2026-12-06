@@ -9,8 +9,9 @@
 //!   fused multi-segment launch for attention Q|gate|K|V and FFN up|gate;
 //! - raw `q4` / `k4` weights use `mantleCudaQuantMatVecQ4F32` /
 //!   `mantleCudaQuantMatVecK4F32` on the on-disk payload, no int8 expansion;
-//! - raw `nq4` weights stay packed too: decode uses `mantleCudaQuantDecodeNq4Dp4a`
-//!   and prefill the `mantleCudaQuantMatVecNq4Batch*` kernels;
+//! - raw `nq4` and `tq` weights stay packed too: decode uses
+//!   `mantleCudaQuantDecodeTableDp4a` and prefill the
+//!   `mantleCudaQuantMatVecTableBatch*` kernels;
 //! - the LFM2/LFM3 short-conv block uses `mantleCudaShortConvDepthwise`.
 //!
 //! # Residency
@@ -74,20 +75,20 @@ use mantle_engine::profile::Phase;
 use mantle_engine::runtime::{
     ConvKernel, DeltaNetLayer, Instance, Layer, LoadedVec, MoELayer, Weight, largest_context_within,
 };
-use mantle_kernels::gemm::quant::{QuantMat, build_quant_cache, dequantize_row};
+use mantle_kernels::gemm::quant::{QuantMat, dequantize_row};
 use mantle_kernels::quant::{K6_BLOCK_BYTES, K6Weights, decode_k6_row};
 use mcf::DType as ModelDType;
 
 use crate::graph::{CudaGraphExec, capture_graph};
 use crate::{
     AttentionSplits, Blas, Cuda, CudaError, DECODE_MAX_CHUNKS, DType, DeviceBuffer,
-    QuantActivation, QuantK4Segment, QuantNq4Segment, QuantSegment, add_vectors, add_vectors_n,
-    apply_rope_inplace, apply_rope_pair, argmax_into_n, attention_inner_f16_cache,
+    QuantActivation, QuantK4Segment, QuantSegment, QuantTableSegment, TableFormat, add_vectors,
+    add_vectors_n, apply_rope_inplace, apply_rope_pair, argmax_into_n, attention_inner_f16_cache,
     attention_inner_mixed_cache, attn_gate_scale, convert_f32_to_bf16_n, deltanet_l2norm,
     deltanet_recurrent, gelu_mul_n, logit_softcap, mamba_depthwise_conv, quant_decode_dp4a,
     quant_decode_dp4a_multi, quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi,
-    quant_decode_nq4_dp4a_multi, quant_decode_quantize_x, quant_matvec_int8_blocks,
-    quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_nq4, quant_matvec_q4, rmsnorm,
+    quant_decode_quantize_x, quant_decode_table_dp4a_multi, quant_matvec_int8_blocks,
+    quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4, quant_matvec_table, rmsnorm,
     rmsnorm_gated_heads, rmsnorm_rows, rmsnorm_rows_pair, round_bf16_n, scale_f32_in_place,
     scale_f32_in_place_n, shortconv_depthwise, shortconv_depthwise_exact, silu_f32_in_place_n,
     silu_mul_n, split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
@@ -316,7 +317,7 @@ impl QuantGraphMatrix {
             ResidentLayout::CachedInt8 { .. }
             | ResidentLayout::RawQ4 { .. }
             | ResidentLayout::RawK4 { .. }
-            | ResidentLayout::RawNq4 { .. } => {}
+            | ResidentLayout::RawTable { .. } => {}
             ResidentLayout::DenseBf16 | ResidentLayout::DenseF32 => return None,
         }
         let scales = weight.buffers.scales.as_deref()?;
@@ -468,9 +469,12 @@ enum ResidentLayout {
     /// The raw `k4` payload: f16 super scales, u8 sub scales and 16-byte packed
     /// blocks.
     RawK4 { blocks_per_row: usize },
-    /// The raw `nq4` payload: bf16 scales per `group` columns and 16-byte
-    /// blocks of level-table indices.
-    RawNq4 { blocks_per_row: usize, group: usize },
+    /// A raw level-table payload (`nq4`, `tq`): bf16 scales per group of
+    /// columns and the packed indices.
+    RawTable {
+        blocks_per_row: usize,
+        format: TableFormat,
+    },
 }
 
 impl ResidentLayout {
@@ -481,7 +485,7 @@ impl ResidentLayout {
             Self::CachedInt8 { .. } => 3,
             Self::RawQ4 { .. } => 4,
             Self::RawK4 { .. } => 5,
-            Self::RawNq4 { .. } => 6,
+            Self::RawTable { .. } => 6,
         }
     }
 
@@ -490,7 +494,7 @@ impl ResidentLayout {
             Self::CachedInt8 { blocks_per_row }
             | Self::RawQ4 { blocks_per_row }
             | Self::RawK4 { blocks_per_row }
-            | Self::RawNq4 { blocks_per_row, .. } => Some(blocks_per_row),
+            | Self::RawTable { blocks_per_row, .. } => Some(blocks_per_row),
             _ => None,
         }
     }
@@ -501,7 +505,7 @@ impl ResidentLayout {
 struct ResidentBuffers {
     primary: Rc<DeviceBuffer>,
     /// f32 per-block scales (int8 cache), f16 block scales (q4), f16 super
-    /// scales (k4) or bf16 group scales (nq4).
+    /// scales (k4) or bf16 group scales (nq4, tq).
     scales: Option<Rc<DeviceBuffer>>,
     /// k4 per-block u8 sub scales.
     sub_scales: Option<Rc<DeviceBuffer>>,
@@ -563,14 +567,14 @@ impl Resident {
         }
     }
 
-    fn raw_nq4(&self) -> Option<(&DeviceBuffer, &DeviceBuffer, usize, usize)> {
+    fn raw_table(&self) -> Option<(&DeviceBuffer, &DeviceBuffer, usize, TableFormat)> {
         match self.layout {
-            ResidentLayout::RawNq4 {
+            ResidentLayout::RawTable {
                 blocks_per_row,
-                group,
+                format,
             } => {
                 let scales = self.buffers.scales.as_deref()?;
-                Some((&self.buffers.primary, scales, blocks_per_row, group))
+                Some((&self.buffers.primary, scales, blocks_per_row, format))
             }
             _ => None,
         }
@@ -686,20 +690,20 @@ impl Resident {
                     self.cols,
                 )?;
             }
-            ResidentLayout::RawNq4 {
+            ResidentLayout::RawTable {
                 blocks_per_row,
-                group,
+                format,
             } => {
                 let scales = self
                     .buffers
                     .scales
                     .as_ref()
-                    .ok_or_else(|| shape(&self.name, "nq4 matrix has no scales"))?;
-                quant_matvec_nq4(
+                    .ok_or_else(|| shape(&self.name, "table matrix has no scales"))?;
+                quant_matvec_table(
                     cuda,
                     &self.buffers.primary,
                     scales,
-                    group,
+                    format,
                     x,
                     out,
                     self.rows,
@@ -2133,14 +2137,14 @@ fn matvec_selected(
             )?;
             return Ok(());
         }
-        if let Some((q, scales, blocks_per_row, group)) = weight.raw_nq4() {
+        if let Some((q, scales, blocks_per_row, format)) = weight.raw_table() {
             quant_decode_quantize_x(cuda, x_quant, x_scale, x, weight.cols, blocks_per_row)?;
-            quant_decode_nq4_dp4a_multi(
+            quant_decode_table_dp4a_multi(
                 cuda,
-                &mut [QuantNq4Segment {
+                &mut [QuantTableSegment {
                     q,
                     scales,
-                    group,
+                    format,
                     y: out,
                     rows: weight.rows,
                 }],
@@ -2155,8 +2159,8 @@ fn matvec_selected(
     weight.matvec(cuda, blas, out, x, bf16)
 }
 
-/// Fuses 2..=4 raw-K4 or raw-nq4 matrices sharing one activation into a single
-/// DP4A launch. All must be the same format and width.
+/// Fuses 2..=4 raw-K4 or raw level-table matrices sharing one activation into
+/// a single DP4A launch. All must be the same layout family and width.
 fn try_dp4a_group(
     cuda: &Cuda,
     mode: Int8Decode,
@@ -2174,7 +2178,7 @@ fn try_dp4a_group(
         return Ok(false);
     };
     let k4 = pairs[0].0.raw_k4().is_some();
-    if !(k4 || pairs[0].0.raw_nq4().is_some())
+    if !(k4 || pairs[0].0.raw_table().is_some())
         || !pairs.iter().all(|(w, _)| {
             w.cols == cols && w.layout.tag() == tag && w.layout.blocks_per_row() == Some(bpr)
         })
@@ -2199,16 +2203,16 @@ fn try_dp4a_group(
     } else {
         let mut segments = Vec::with_capacity(pairs.len());
         for (w, y) in pairs.iter_mut() {
-            let (q, scales, _, group) = w.raw_nq4().expect("checked above");
-            segments.push(QuantNq4Segment {
+            let (q, scales, _, format) = w.raw_table().expect("checked above");
+            segments.push(QuantTableSegment {
                 q,
                 scales,
-                group,
+                format,
                 y,
                 rows: w.rows,
             });
         }
-        quant_decode_nq4_dp4a_multi(cuda, &mut segments, x_quant, x_scale, cols, bpr)?;
+        quant_decode_table_dp4a_multi(cuda, &mut segments, x_quant, x_scale, cols, bpr)?;
     }
     Ok(true)
 }
@@ -4571,23 +4575,6 @@ fn upload_weight(
                 Ok((Cow::Borrowed(&qc.q[..]), Cow::Borrowed(&qc.scales[..])))
             })
         }
-        // The host reads `tq` from the mapping; the device keeps the int8
-        // levels it decodes to, the layout a host cache would have uploaded.
-        Weight::QuantRaw { mat, .. } if mat.dtype.is_tq() => {
-            let blocks_per_row = mat.cols.div_ceil(32);
-            upload_int8(cuda, weight, mat, cache, blocks_per_row, || {
-                let built = build_quant_cache(&QuantMat {
-                    rows: mat.rows,
-                    cols: mat.cols,
-                    dtype: mat.dtype,
-                    raw: mat.raw(),
-                    cache: None,
-                    packed4x8: None,
-                })
-                .map_err(|message| quant_error(weight.name(), message))?;
-                Ok((Cow::Owned(built.q), Cow::Owned(built.scales)))
-            })
-        }
         Weight::Packed4 { mat, .. } | Weight::QuantRaw { mat, .. } => {
             let (layout, regions) = raw_quant_regions(weight, mat)?;
             let key = (mat.raw().as_ptr() as usize, mat.raw().len(), layout.tag());
@@ -4735,28 +4722,22 @@ fn raw_quant_residency(weight: &Weight, mat: &Mat) -> Result<(ResidentLayout, us
                 .ok_or_else(|| quant_error(weight.name(), "k4 size overflows"))?;
             Ok((ResidentLayout::RawK4 { blocks_per_row }, total))
         }
-        dtype if dtype.is_nq() => {
-            let group = nq4_group(weight.name(), dtype)?;
-            let scale_bytes = mat
-                .rows
-                .checked_mul(mat.cols.div_ceil(group))
-                .and_then(|groups| groups.checked_mul(2))
-                .ok_or_else(|| quant_error(weight.name(), "nq4 scale size overflows"))?;
-            let data_bytes = total_blocks
-                .checked_mul(16)
-                .ok_or_else(|| quant_error(weight.name(), "nq4 data size overflows"))?;
+        dtype if dtype.is_nq() || dtype.is_tq() => {
+            let format = TableFormat::for_dtype(dtype)
+                .ok_or_else(|| quant_error(weight.name(), "dtype has no table format"))?;
+            let (scale_bytes, data_bytes) =
+                table_region_bytes(weight, mat, format, blocks_per_row)?;
             Ok((
-                ResidentLayout::RawNq4 {
+                ResidentLayout::RawTable {
                     blocks_per_row,
-                    group,
+                    format,
                 },
                 data_bytes
                     .checked_add(scale_bytes)
-                    .ok_or_else(|| quant_error(weight.name(), "nq4 size overflows"))?,
+                    .ok_or_else(|| quant_error(weight.name(), "table size overflows"))?,
             ))
         }
-        // `tq` is decoded to the same int8 layout at upload.
-        dtype if matches!(dtype, ModelDType::Q8 | ModelDType::K6) || dtype.is_tq() => {
+        ModelDType::Q8 | ModelDType::K6 => {
             let data_bytes = total_blocks
                 .checked_mul(32)
                 .ok_or_else(|| quant_error(weight.name(), "int8 data size overflows"))?;
@@ -4771,17 +4752,28 @@ fn raw_quant_residency(weight: &Weight, mat: &Mat) -> Result<(ResidentLayout, us
             ))
         }
         other => Err(unsupported(format!(
-            "{}: raw quantized dtype {other} is not q4, k4, k6, q8 or nq4",
+            "{}: raw quantized dtype {other} is not q4, k4, k6, q8, nq4 or tq",
             weight.name()
         ))),
     }
 }
 
-/// Scale group, in columns, of an nq4 dtype.
-fn nq4_group(name: &str, dtype: ModelDType) -> Result<usize, DeviceError> {
-    mcf::nq_group(dtype)
-        .map(|group| group as usize)
-        .ok_or_else(|| quant_error(name, "dtype is not nq4"))
+/// Scale and packed-data bytes of a raw level-table payload.
+fn table_region_bytes(
+    weight: &Weight,
+    mat: &Mat,
+    format: TableFormat,
+    blocks_per_row: usize,
+) -> Result<(usize, usize), DeviceError> {
+    let scale_bytes = mat
+        .rows
+        .checked_mul(mat.cols.div_ceil(format.group()))
+        .and_then(|groups| groups.checked_mul(2))
+        .ok_or_else(|| quant_error(weight.name(), "table scale size overflows"))?;
+    let data_bytes = format
+        .data_bytes(mat.rows, blocks_per_row)
+        .ok_or_else(|| quant_error(weight.name(), "table data size overflows"))?;
+    Ok((scale_bytes, data_bytes))
 }
 
 /// Splits a raw q4/k4 payload into its scale, sub-scale and data regions with
@@ -4861,21 +4853,18 @@ fn raw_quant_regions<'a>(
                 },
             ))
         }
-        ResidentLayout::RawNq4 { group, .. } => {
-            let scale_bytes = mat
-                .rows
-                .checked_mul(mat.cols.div_ceil(group))
-                .and_then(|groups| groups.checked_mul(2))
-                .ok_or_else(|| quant_error(weight.name(), "nq4 scale size overflows"))?;
+        ResidentLayout::RawTable { format, .. } => {
+            let (scale_bytes, data_bytes) =
+                table_region_bytes(weight, mat, format, blocks_per_row)?;
             let data_off = align64(scale_bytes)
-                .ok_or_else(|| quant_error(weight.name(), "nq4 layout overflows"))?;
+                .ok_or_else(|| quant_error(weight.name(), "table layout overflows"))?;
             let end = data_off
                 .checked_add(data_bytes)
-                .ok_or_else(|| quant_error(weight.name(), "nq4 layout overflows"))?;
+                .ok_or_else(|| quant_error(weight.name(), "table layout overflows"))?;
             if end > raw.len() {
                 return Err(quant_error(
                     weight.name(),
-                    format!("nq4 payload {} bytes, layout needs {end}", raw.len()),
+                    format!("table payload {} bytes, layout needs {end}", raw.len()),
                 ));
             }
             Ok((
@@ -5395,8 +5384,8 @@ mod tests {
     use mcf::DType as ModelDType;
 
     use super::{
-        Cuda, DeviceError, DeviceKvType, DeviceModel, DeviceOptions, dims_of, graphs_env_enabled,
-        planned_kv_bytes, planned_weight_bytes, validate_supported,
+        Cuda, DeviceError, DeviceKvType, DeviceModel, DeviceOptions, TableFormat, dims_of,
+        graphs_env_enabled, planned_kv_bytes, planned_weight_bytes, validate_supported,
     };
 
     #[test]
@@ -6087,35 +6076,56 @@ mod tests {
     }
 
     #[test]
-    fn raw_nq4_matches_cached_nq4_residency_and_uploads() {
-        for (group, cols) in [(32u32, 64usize), (64, 128), (128, 256)] {
+    fn raw_table_matches_cached_residency_and_uploads() {
+        // tq at 320 columns ends in a partial super-block, and its 256-column
+        // groups leave the last scale covering a partial group.
+        for (format, cols) in [
+            (TableFormat::Nq4 { group: 32 }, 64usize),
+            (TableFormat::Nq4 { group: 64 }, 128),
+            (TableFormat::Nq4 { group: 128 }, 256),
+            (TableFormat::Tq { group: 64 }, 64),
+            (TableFormat::Tq { group: 128 }, 256),
+            (TableFormat::Tq { group: 256 }, 320),
+        ] {
             let rows = 16;
             let src: Vec<f32> = (0..rows * cols)
                 .map(|i| ((i % 89) as f32 - 44.0) * 0.05)
                 .collect();
-            let (dtype, payload) =
-                mcf::encode_nq_tensor(&src, rows, cols, group).expect("encode nq4");
+            let group = format.group() as u32;
+            let (dtype, payload) = match format {
+                TableFormat::Nq4 { .. } => {
+                    mcf::encode_nq_tensor(&src, rows, cols, group).expect("encode nq4")
+                }
+                TableFormat::Tq { .. } => {
+                    mcf::encode_tq_tensor(&src, rows, cols, group).expect("encode tq")
+                }
+            };
             let (raw_weight, cached_weight, built) =
-                raw_and_cached_weights(dtype, &format!("nq4-{group}"), rows, cols, &payload);
+                raw_and_cached_weights(dtype, &format!("{format:?}"), rows, cols, &payload);
 
-            // Packed on the device: half a byte per weight plus the group
-            // scales, not the 1.125 bytes of the int8 expansion.
+            // Packed on the device: half a byte (nq4) or 52/256 of a byte
+            // (tq, padded to whole 256-column super-blocks) per weight plus
+            // the group scales, under the 1.125 bytes of the int8 expansion.
             super::require_device_weight(&raw_weight, "test").expect("raw supported");
             let (layout, bytes) =
                 super::raw_quant_residency(&raw_weight, raw_weight.mat()).expect("raw residency");
             let blocks_per_row = cols.div_ceil(32);
             assert_eq!(
                 layout,
-                super::ResidentLayout::RawNq4 {
+                super::ResidentLayout::RawTable {
                     blocks_per_row,
-                    group: group as usize
+                    format
                 }
             );
+            let row_bytes = match format {
+                TableFormat::Nq4 { .. } => blocks_per_row * 16,
+                TableFormat::Tq { .. } => cols.div_ceil(256) * 52,
+            };
             assert_eq!(
                 bytes,
-                rows * blocks_per_row * 16 + rows * cols.div_ceil(group as usize) * 2
+                rows * row_bytes + rows * cols.div_ceil(format.group()) * 2
             );
-            assert!(bytes * 2 <= built.q.len() + built.scales.len() * 4);
+            assert!(bytes < built.q.len() + built.scales.len() * 4);
 
             if let Ok(cuda) = Cuda::new() {
                 let mut cache = super::WeightCache::new();
@@ -6192,32 +6202,11 @@ mod tests {
                     .zip(&exact_want)
                     .fold(0.0f32, |m, (a, b)| m.max((a - (b * 0.9 + 0.1)).abs()));
                 println!(
-                    "nq4-{group} exact: residual {residual:.3e}, wrong-input error {wrong:.3e}"
+                    "{format:?} exact: residual {residual:.3e}, wrong-input error {wrong:.3e}"
                 );
                 assert_eq!(residual, 0.0);
                 assert!(wrong > 1e-3);
             }
-        }
-    }
-
-    #[test]
-    fn raw_tq_matches_cached_tq_residency_and_uploads() {
-        // 320 columns end in a partial super-block; 256-column groups make
-        // the last scale cover a partial group.
-        for (group, cols) in [(64u32, 64usize), (128, 256), (256, 320)] {
-            let rows = 16;
-            let src: Vec<f32> = (0..rows * cols)
-                .map(|i| ((i % 89) as f32 - 44.0) * 0.05)
-                .collect();
-            let (dtype, payload) =
-                mcf::encode_tq_tensor(&src, rows, cols, group).expect("encode tq");
-            assert_raw_int8_upload_matches_cached(
-                dtype,
-                &format!("tq-{group}"),
-                rows,
-                cols,
-                payload,
-            );
         }
     }
 

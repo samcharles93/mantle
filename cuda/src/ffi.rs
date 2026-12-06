@@ -379,11 +379,12 @@ unsafe extern "C" {
         blocks_per_row: i32,
         stream: CudaStream,
     ) -> i32;
-    pub(crate) fn mantleCudaQuantDecodeNq4Dp4a(
+    pub(crate) fn mantleCudaQuantDecodeTableDp4a(
         qs: *const *const u8,
         scales_bf16: *const *const u16,
         ys: *const *mut f32,
         rows: *const i32,
+        formats: *const i32,
         groups: *const i32,
         n_segs: i32,
         xq: *const i8,
@@ -392,9 +393,10 @@ unsafe extern "C" {
         blocks_per_row: i32,
         stream: CudaStream,
     ) -> i32;
-    pub(crate) fn mantleCudaQuantMatVecNq4F32(
+    pub(crate) fn mantleCudaQuantMatVecTableF32(
         q_data: *const u8,
         scales_bf16: *const u16,
+        format: i32,
         group: i32,
         x: *const f32,
         y: *mut f32,
@@ -403,9 +405,10 @@ unsafe extern "C" {
         cols: i32,
         stream: CudaStream,
     ) -> i32;
-    pub(crate) fn mantleCudaQuantMatVecNq4Batch(
+    pub(crate) fn mantleCudaQuantMatVecTableBatch(
         q_data: *const u8,
         scales_bf16: *const u16,
+        format: i32,
         group: i32,
         x: *const f32,
         y: *mut f32,
@@ -416,9 +419,10 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn mantleCudaQuantMatVecNq4BatchMMAHilo(
+    pub(crate) fn mantleCudaQuantMatVecTableBatchMMAHilo(
         q_data: *const u8,
         scales_bf16: *const u16,
+        format: i32,
         group: i32,
         x: *const f32,
         xq: *mut i8,
