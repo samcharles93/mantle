@@ -102,8 +102,8 @@ pub use native_experts::{
     layout_for as native_experts_layout,
 };
 pub use nq::{
-    NQ4_LEVELS, decode_nq_block, decode_nq_row, encode_nq_tensor, is_nq_dtype, nq_dtype, nq_group,
-    nq_name, nq_payload_layout_for,
+    NQ4_LEVELS, decode_nq_block, decode_nq_row, encode_nq_tensor, encode_nq_tensor_weighted,
+    is_nq_dtype, nq_dtype, nq_group, nq_name, nq_payload_layout_for,
 };
 pub use quant_encode::{
     encode_k_tensor, encode_q_tensor, k_dtype_for_bits, q_dtype_for_bits, quant_code_range,
@@ -134,8 +134,8 @@ pub use tensor_index::{
 };
 pub use tq::{
     TQ_SUPER_BYTES, TQ_SUPER_SIZE, TQPayloadLayout, decode_tq_row, decode_tq_row_codes,
-    decode_tq_super, encode_tq_tensor, is_tq_dtype, tq_dtype, tq_group, tq_name,
-    tq_payload_layout_for,
+    decode_tq_super, encode_tq_tensor, encode_tq_tensor_weighted, is_tq_dtype, tq_dtype, tq_group,
+    tq_name, tq_payload_layout_for,
 };
 pub use uq::{
     UQPayloadLayout, decode_uq_row, encode_uq_payload, encode_uq_tensor, is_uq_dtype, uq_bits,

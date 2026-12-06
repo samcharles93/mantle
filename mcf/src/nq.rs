@@ -139,25 +139,36 @@ fn nearest_level(v: f32) -> u8 {
     MID.partition_point(|&m| m < v) as u8
 }
 
+/// Per-element error weights: `x^2`, the objective every scalar encoder here
+/// uses, times the column importance when one is given.
+fn weights(x: &[f32], importance: Option<&[f32]>, w: &mut Vec<f64>) {
+    w.clear();
+    w.extend(x.iter().enumerate().map(|(i, &v)| {
+        let imp = importance
+            .and_then(|m| m.get(i))
+            .map_or(1.0, |&m| f64::from(m));
+        imp * f64::from(v) * f64::from(v)
+    }));
+}
+
 /// Assigns every value its nearest level under scale `s` and returns the
-/// x^2-weighted squared error, the objective every scalar encoder here uses.
-fn assign(x: &[f32], idx: &mut [u8], s: f32) -> f64 {
+/// weighted squared error.
+fn assign(x: &[f32], w: &[f64], idx: &mut [u8], s: f32) -> f64 {
     let inv = 1.0 / s;
     let mut error = 0f64;
-    for (slot, &value) in idx.iter_mut().zip(x) {
+    for ((slot, &value), &wi) in idx.iter_mut().zip(x).zip(w) {
         let i = nearest_level(value * inv);
         *slot = i;
         let diff = f64::from(value) - f64::from(s) * f64::from(NQ4_LEVELS[usize::from(i)]);
-        error += f64::from(value) * f64::from(value) * diff * diff;
+        error += wi * diff * diff;
     }
     error
 }
 
 /// The weighted least-squares scale for fixed indices.
-fn refit(x: &[f32], idx: &[u8]) -> f32 {
+fn refit(x: &[f32], w: &[f64], idx: &[u8]) -> f32 {
     let (mut num, mut den) = (0f64, 0f64);
-    for (&value, &i) in x.iter().zip(idx) {
-        let w = f64::from(value) * f64::from(value);
+    for ((&value, &i), &w) in x.iter().zip(idx).zip(w) {
         let level = f64::from(NQ4_LEVELS[usize::from(i)]);
         num += w * f64::from(value) * level;
         den += w * level * level;
@@ -169,7 +180,7 @@ fn refit(x: &[f32], idx: &[u8]) -> f32 {
 /// asymmetric, so the largest |x| may sit better on -127 or on 113), refits
 /// it by least squares, then picks the best of the three nearest bf16 scales.
 /// Returns the bf16 scale bits; `idx` holds the indices for that scale.
-fn fit_group(x: &[f32], idx: &mut [u8]) -> u16 {
+fn fit_group(x: &[f32], importance: Option<&[f32]>, idx: &mut [u8]) -> u16 {
     let mut xm = 0f32;
     for &value in x {
         if value.abs() > xm.abs() {
@@ -180,6 +191,8 @@ fn fit_group(x: &[f32], idx: &mut [u8]) -> u16 {
         idx.fill(nearest_level(0.0));
         return 0;
     }
+    let mut w = Vec::with_capacity(x.len());
+    weights(x, importance, &mut w);
     let mut tmp = vec![0u8; x.len()];
     let mut best_s = 0f32;
     let mut best_error = f64::INFINITY;
@@ -187,13 +200,13 @@ fn fit_group(x: &[f32], idx: &mut [u8]) -> u16 {
         let base = xm / f32::from(anchor);
         for step in 0..=25 {
             let s = base * (0.8 + 0.02 * step as f32);
-            assign(x, &mut tmp, s);
-            let fitted = refit(x, &tmp);
+            assign(x, &w, &mut tmp, s);
+            let fitted = refit(x, &w, &tmp);
             for candidate in [s, fitted] {
                 if candidate == 0.0 || !candidate.is_finite() {
                     continue;
                 }
-                let error = assign(x, &mut tmp, candidate);
+                let error = assign(x, &w, &mut tmp, candidate);
                 if error < best_error {
                     best_error = error;
                     best_s = candidate;
@@ -209,7 +222,7 @@ fn fit_group(x: &[f32], idx: &mut [u8]) -> u16 {
         if candidate & 0x7F80 == 0x7F80 || (candidate ^ h) & 0x8000 != 0 || s == 0.0 {
             continue;
         }
-        let error = assign(x, &mut tmp, s);
+        let error = assign(x, &w, &mut tmp, s);
         if error < best_error {
             best_error = error;
             best = candidate;
@@ -226,8 +239,26 @@ pub fn encode_nq_tensor(
     cols: usize,
     group: u32,
 ) -> Result<(DType, Vec<u8>)> {
+    encode_nq_tensor_weighted(src, rows, cols, group, None)
+}
+
+/// [`encode_nq_tensor`] with a per-column importance, typically each input
+/// channel's mean square over calibration activations, multiplying every
+/// weight's share of the error.
+pub fn encode_nq_tensor_weighted(
+    src: &[f32],
+    rows: usize,
+    cols: usize,
+    group: u32,
+    importance: Option<&[f32]>,
+) -> Result<(DType, Vec<u8>)> {
     let dtype = nq_dtype(group)?;
     check_encode_shape(src, rows, cols)?;
+    if importance.is_some_and(|m| m.len() != cols) {
+        return Err(McfError::InvalidInput(
+            "mcf: nq4 importance length is not cols",
+        ));
+    }
     let layout = nq_payload_layout_for(&[rows as u64, cols as u64], dtype)?;
     let mut payload = vec![0u8; to_usize(layout.total_bytes)?];
     let scale_len = to_usize(layout.scale_bytes)?;
@@ -254,7 +285,11 @@ pub fn encode_nq_tensor(
                 for g in 0..groups {
                     let c0 = g * group;
                     let c1 = (c0 + group).min(cols);
-                    let h = fit_group(&row_src[c0..c1], &mut idx[c0..c1]);
+                    let h = fit_group(
+                        &row_src[c0..c1],
+                        importance.map(|m| &m[c0..c1]),
+                        &mut idx[c0..c1],
+                    );
                     le::set_u16(scale_slice, (local_row * groups + g) * 2, h)
                         .ok_or(McfError::InvalidInput("mcf: nq4 payload too large"))?;
                 }

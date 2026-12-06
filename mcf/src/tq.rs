@@ -180,12 +180,16 @@ pub fn decode_tq_row(
     Ok(())
 }
 
-/// Squared error of `x` coded as ternary under scale `s`, filling `t` with the
-/// nearest of -s, 0 and s.
-fn assign(x: &[f32], t: &mut [i8], s: f32) -> f64 {
+/// Weighted squared error of `x` coded as ternary under scale `s`, filling
+/// `t` with the nearest of -s, 0 and s. A missing importance weighs every
+/// element as one.
+fn assign(x: &[f32], importance: Option<&[f32]>, t: &mut [i8], s: f32) -> f64 {
     let half = 0.5 * s;
     let mut error = 0f64;
-    for (slot, &value) in t.iter_mut().zip(x) {
+    for (i, (slot, &value)) in t.iter_mut().zip(x).enumerate() {
+        let w = importance
+            .and_then(|m| m.get(i))
+            .map_or(1.0, |&m| f64::from(m));
         let code = if value.abs() > half {
             if value > 0.0 { 1 } else { -1 }
         } else {
@@ -193,27 +197,43 @@ fn assign(x: &[f32], t: &mut [i8], s: f32) -> f64 {
         };
         *slot = code;
         let diff = f64::from(value) - f64::from(s) * f64::from(code);
-        error += diff * diff;
+        error += w * diff * diff;
     }
     error
 }
 
-/// Fits one group. With `k` nonzero codes on the `k` largest magnitudes, the
-/// squared error is `sum(x^2) - S_k^2 / k`, where `S_k` is their sum, so the
-/// exact minimum over every threshold is the `k` maximising `S_k^2 / k`, at
-/// scale `S_k / k`. The scale is then rounded to the best of its three nearest
-/// bf16 values. Returns the bf16 bits; `t` holds the codes for that scale.
-fn fit_group(x: &[f32], t: &mut [i8], mags: &mut Vec<f32>) -> u16 {
-    mags.clear();
-    mags.extend(x.iter().map(|v| v.abs()));
-    mags.sort_unstable_by(|a, b| b.total_cmp(a));
-    let (mut sum, mut best_gain, mut best_s) = (0f64, 0f64, 0f64);
-    for (k, &m) in mags.iter().enumerate() {
-        sum += f64::from(m);
-        let gain = sum * sum / (k + 1) as f64;
+/// Fits one group. For any scale each value's best code is its nearest, so
+/// whatever the weights `w`, the nonzero codes sit on the `k` largest
+/// magnitudes for some `k`. With them, the weighted squared error is
+/// `sum(w x^2) - S_k^2 / W_k`, where `S_k = sum(w |x|)` and `W_k = sum(w)`
+/// over those `k`, so the exact minimum is the `k` maximising `S_k^2 / W_k`,
+/// at scale `S_k / W_k`. The scale is then rounded to the best of its three
+/// nearest bf16 values. Returns the bf16 bits; `t` holds the codes for it.
+fn fit_group(
+    x: &[f32],
+    importance: Option<&[f32]>,
+    t: &mut [i8],
+    order: &mut Vec<(f32, f64)>,
+) -> u16 {
+    order.clear();
+    order.extend(x.iter().enumerate().map(|(i, v)| {
+        let w = importance
+            .and_then(|m| m.get(i))
+            .map_or(1.0, |&m| f64::from(m));
+        (v.abs(), w)
+    }));
+    order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    let (mut sum, mut weight, mut best_gain, mut best_s) = (0f64, 0f64, 0f64, 0f64);
+    for &(m, w) in order.iter() {
+        sum += w * f64::from(m);
+        weight += w;
+        if weight <= 0.0 {
+            continue;
+        }
+        let gain = sum * sum / weight;
         if gain > best_gain {
             best_gain = gain;
-            best_s = sum / (k + 1) as f64;
+            best_s = sum / weight;
         }
     }
     if best_s == 0.0 {
@@ -229,7 +249,7 @@ fn fit_group(x: &[f32], t: &mut [i8], mags: &mut Vec<f32>) -> u16 {
         if candidate & 0x7F80 == 0x7F80 || candidate & 0x8000 != 0 || s == 0.0 {
             continue;
         }
-        let error = assign(x, &mut tmp, s);
+        let error = assign(x, importance, &mut tmp, s);
         if error < best_error {
             best_error = error;
             best = candidate;
@@ -254,8 +274,26 @@ pub fn encode_tq_tensor(
     cols: usize,
     group: u32,
 ) -> Result<(DType, Vec<u8>)> {
+    encode_tq_tensor_weighted(src, rows, cols, group, None)
+}
+
+/// [`encode_tq_tensor`] with a per-column importance, typically each input
+/// channel's mean square over calibration activations, weighting every
+/// weight's squared error.
+pub fn encode_tq_tensor_weighted(
+    src: &[f32],
+    rows: usize,
+    cols: usize,
+    group: u32,
+    importance: Option<&[f32]>,
+) -> Result<(DType, Vec<u8>)> {
     let dtype = tq_dtype(group)?;
     check_encode_shape(src, rows, cols)?;
+    if importance.is_some_and(|m| m.len() != cols) {
+        return Err(McfError::InvalidInput(
+            "mcf: tq importance length is not cols",
+        ));
+    }
     let layout = tq_payload_layout_for(&[rows as u64, cols as u64], dtype)?;
     let mut payload = vec![0u8; to_usize(layout.total_bytes)?];
     let scale_len = to_usize(layout.scale_bytes)?;
@@ -273,7 +311,7 @@ pub fn encode_tq_tensor(
         .enumerate()
         .try_for_each(|(chunk_index, (scale_slice, data_slice))| -> Result<()> {
             let mut t = vec![0i8; supers * TQ_SUPER_SIZE];
-            let mut mags = Vec::with_capacity(group);
+            let mut order = Vec::with_capacity(group);
             for local_row in 0..scale_slice.len() / (groups * 2) {
                 let row = chunk_index * chunk + local_row;
                 let row_src = &src[row * cols..(row + 1) * cols];
@@ -281,7 +319,12 @@ pub fn encode_tq_tensor(
                 for g in 0..groups {
                     let c0 = g * group;
                     let c1 = (c0 + group).min(cols);
-                    let h = fit_group(&row_src[c0..c1], &mut t[c0..c1], &mut mags);
+                    let h = fit_group(
+                        &row_src[c0..c1],
+                        importance.map(|m| &m[c0..c1]),
+                        &mut t[c0..c1],
+                        &mut order,
+                    );
                     le::set_u16(scale_slice, (local_row * groups + g) * 2, h)
                         .ok_or(McfError::InvalidInput("mcf: tq payload too large"))?;
                 }
@@ -369,18 +412,25 @@ mod tests {
         // Brute force over every threshold must not beat the closed form.
         let x = sample(1, 64);
         let mut t = vec![0i8; 64];
-        let mut mags = Vec::new();
-        let h = fit_group(&x, &mut t, &mut mags);
-        let fitted = assign(&x, &mut t, bf16_to_f32(h));
-        let mut best = f64::INFINITY;
-        for step in 1..4000 {
-            let s = step as f32 * 0.00025;
-            best = best.min(assign(&x, &mut [0i8; 64], bf16_to_f32(bf16_from_f32(s))));
+        // Uneven importance, as calibration activations give, moves the
+        // optimum; the closed form must still match brute force.
+        let uneven: Vec<f32> = (0..64)
+            .map(|i| 1.0 + ((i * 37) % 11) as f32 * 7.0)
+            .collect();
+        for importance in [None, Some(uneven.as_slice())] {
+            let mut order = Vec::new();
+            let h = fit_group(&x, importance, &mut t, &mut order);
+            let fitted = assign(&x, importance, &mut t, bf16_to_f32(h));
+            let mut best = f64::INFINITY;
+            for step in 1..4000 {
+                let s = bf16_to_f32(bf16_from_f32(step as f32 * 0.00025));
+                best = best.min(assign(&x, importance, &mut [0i8; 64], s));
+            }
+            assert!(
+                fitted <= best * (1.0 + 1e-9),
+                "fitted {fitted} above brute {best}"
+            );
         }
-        assert!(
-            fitted <= best * (1.0 + 1e-9),
-            "fitted {fitted} above brute {best}"
-        );
     }
 
     #[test]

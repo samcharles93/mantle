@@ -23,7 +23,7 @@
 //! the router prefers for it. The table lists such tensors under `off_route`.
 //! A tensor with any routed row is scored on routed rows only.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use clap::Args;
@@ -36,6 +36,7 @@ use mantle_tokenizer::from_mcf::TokenizerPaths;
 use mcf::{File, SectionType, TensorIndex};
 use rayon::prelude::*;
 
+use crate::importance::{column_mean_squares, normalised};
 use crate::quantize::{
     QuantMethod, TensorInfo, is_quantizable_dtype, parse_quant_method, quantize_tensor,
     read_tensor_f32, tensor_info,
@@ -98,6 +99,12 @@ pub struct ProbeArgs {
     /// Output file
     #[arg(long = "out")]
     pub out: Option<PathBuf>,
+
+    /// Also write each matrix's per-input-column mean square over the
+    /// captured rows, for `quantize --importance`. The table's nq4 and tq
+    /// candidates are scored with the same weighting
+    #[arg(long = "importance-out")]
+    pub importance_out: Option<PathBuf>,
 }
 
 /// One candidate's measurement for one tensor.
@@ -232,6 +239,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         .collect();
 
     let mut rows_out: Vec<Row> = Vec::new();
+    let mut importance_out: BTreeMap<String, Vec<f32>> = BTreeMap::new();
     let mut probed = 0usize;
     let mut skipped: Vec<String> = Vec::new();
     let mut off_route: Vec<String> = Vec::new();
@@ -245,7 +253,9 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
             Scored::Probed {
                 row,
                 off_route: tier,
+                importance,
             } => {
+                importance_out.insert(row.name.clone(), importance);
                 if tier {
                     off_route.push(row.name.clone());
                 }
@@ -274,6 +284,12 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         ),
     )?;
 
+    if let Some(path) = &args.importance_out {
+        crate::importance::write(path, &importance_out)
+            .map_err(|err| -> Box<dyn std::error::Error> { err })?;
+        println!("{}", path.display());
+    }
+
     eprintln!(
         "probe: {probed}/{} tensors, at most {} rows each, {ran} tokens, {} on off-route rows, {} skipped, {unseen} never reached",
         targets.len(),
@@ -299,6 +315,7 @@ enum Scored {
     Probed {
         row: Row,
         off_route: bool,
+        importance: Vec<f32>,
     },
 }
 
@@ -330,6 +347,9 @@ fn score(
             "{name}: source has the wrong element count"
         )));
     }
+    // What `quantize --importance` would hand the encoders for this tensor.
+    let importance = column_mean_squares(&tensor.values, tensor.rows, cols);
+    let weighting = normalised(&importance);
     // The full-precision output of this tensor over the captured rows.
     let reference = matvec_rows(&source, tensor_rows, cols, &tensor.values, tensor.rows);
     let denominator: f64 = reference
@@ -354,6 +374,7 @@ fn score(
             None,
             None,
             None,
+            weighting.as_deref(),
         )?;
         let decoded = decode_payload(&payload, method, tensor_rows, cols)?;
         let output = matvec_rows(&decoded, tensor_rows, cols, &tensor.values, tensor.rows);
@@ -380,6 +401,7 @@ fn score(
             candidates,
         },
         off_route: tensor.off_route,
+        importance,
     })
 }
 
