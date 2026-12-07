@@ -3355,6 +3355,7 @@ pub(crate) fn load_moe_layer(
     let router_score = match spec.moe_router_score {
         RouterScoreKind::FastSigmoid => mantle_ops::RouterScore::FastSigmoid,
         RouterScoreKind::ExactSigmoid => mantle_ops::RouterScore::ExactSigmoid,
+        RouterScoreKind::Softmax => mantle_ops::RouterScore::Softmax,
     };
     let route_scale = if cfg.route_scale == 0.0 {
         1.0

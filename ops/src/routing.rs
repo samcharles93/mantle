@@ -1,28 +1,51 @@
 //! Routed mixture-of-experts selection.
 //!
-//! One implementation of the router contract: sigmoid scores, a selection
-//! bias that changes only the ranking, the chosen experts' raw scores
-//! renormalised to sum one, then `route_scale`. The caller computes the router
-//! logits; this module turns them into the selection, so every architecture
-//! shares the same top-k order and tie-break.
+//! One implementation of the router contract: per-expert scores (a sigmoid of
+//! each logit, or a softmax over all of them), a selection bias that changes
+//! only the ranking, the chosen experts' raw scores renormalised to sum one,
+//! then `route_scale`. The caller computes the router logits; this module turns
+//! them into the selection, so every architecture shares the same top-k order
+//! and tie-break.
 
 use crate::activations::{exact_sigmoid, sigmoid};
 
-/// Which sigmoid the router applies to its logits.
+/// How the router turns its logits into scores.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouterScore {
-    /// The fast approximation used by the decoder architectures.
+    /// The fast sigmoid approximation used by the decoder architectures.
     FastSigmoid,
-    /// The exact exponential the reference comparisons use.
+    /// The exact exponential sigmoid the reference comparisons use.
     ExactSigmoid,
+    /// A float32 softmax over every expert's logit, `exp(l - max) / sum`. The
+    /// bias, when present, is added to the probability, not the logit.
+    Softmax,
 }
 
-impl RouterScore {
+/// A [`RouterScore`] bound to one token's logits: the softmax needs the
+/// maximum and the normaliser over every expert before any one score exists.
+#[derive(Clone, Copy)]
+struct Scorer {
+    kind: RouterScore,
+    max: f32,
+    sum: f32,
+}
+
+impl Scorer {
+    fn new(kind: RouterScore, logits: &[f32]) -> Self {
+        let (mut max, mut sum) = (0.0, 1.0);
+        if kind == RouterScore::Softmax {
+            max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            sum = logits.iter().map(|&logit| (logit - max).exp()).sum();
+        }
+        Self { kind, max, sum }
+    }
+
     #[inline]
-    pub fn apply(self, logit: f32) -> f32 {
-        match self {
-            Self::FastSigmoid => sigmoid(logit),
-            Self::ExactSigmoid => exact_sigmoid(logit),
+    fn score(self, logit: f32) -> f32 {
+        match self.kind {
+            RouterScore::FastSigmoid => sigmoid(logit),
+            RouterScore::ExactSigmoid => exact_sigmoid(logit),
+            RouterScore::Softmax => (logit - self.max).exp() / self.sum,
         }
     }
 }
@@ -73,10 +96,11 @@ pub fn select_routed_experts(
             "ops: router selects {top_k} experts, above the {MAX_TOP_K} this selector holds"
         ));
     }
+    let scorer = Scorer::new(score, logits);
     let mut best_idx = [usize::MAX; MAX_TOP_K];
     let mut best_score = [-f32::MAX; MAX_TOP_K];
     for (i, &logit) in logits.iter().enumerate() {
-        let candidate = score.apply(logit) + bias[i];
+        let candidate = scorer.score(logit) + bias[i];
         let mut pos = top_k;
         for (j, &best) in best_score.iter().enumerate().take(top_k) {
             if candidate > best {
@@ -98,7 +122,7 @@ pub fn select_routed_experts(
     let mut denom = 0.0f32;
     for &id in indices.iter().take(top_k) {
         if id < experts {
-            denom += score.apply(logits[id]);
+            denom += scorer.score(logits[id]);
         }
     }
     if denom + norm_eps == 0.0 {
@@ -109,7 +133,7 @@ pub fn select_routed_experts(
     for slot in 0..top_k {
         let id = indices[slot];
         weights[slot] = if id < experts {
-            (score.apply(logits[id]) / denom) * route_scale
+            (scorer.score(logits[id]) / denom) * route_scale
         } else {
             0.0
         };
@@ -289,6 +313,107 @@ mod tests {
         let sum = score(0.5) + score(1.5);
         assert!((weights[0] - score(1.5) / (sum + 1e-6)).abs() < 1e-9);
         assert!((weights[1] - score(0.5) / (sum + 1e-6)).abs() < 1e-9);
+    }
+
+    /// The reference's float32 softmax over every logit, then the top-k
+    /// renormalised: `softmax -> topk -> / sum(topk)`.
+    fn reference_softmax_weights(logits: &[f32], chosen: &[usize]) -> Vec<f32> {
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = logits.iter().map(|&l| (l - max).exp()).collect();
+        let total: f32 = exps.iter().sum();
+        let probs: Vec<f32> = exps.iter().map(|&e| e / total).collect();
+        let kept: f32 = chosen.iter().map(|&i| probs[i]).sum();
+        chosen.iter().map(|&i| probs[i] / kept).collect()
+    }
+
+    #[test]
+    fn softmax_selects_and_renormalises_like_the_reference() {
+        let logits = [0.3f32, -1.2, 2.1, 0.9, 2.0, -0.4, 1.7, 0.0];
+        let mut indices = [usize::MAX; 3];
+        let mut weights = [0.0f32; 3];
+        select_routed_experts(
+            &logits,
+            &[0.0; 8],
+            3,
+            1.0,
+            0.0,
+            RouterScore::Softmax,
+            &mut indices,
+            &mut weights,
+        )
+        .expect("router");
+        assert_eq!(indices, [2, 4, 6], "the three largest logits, descending");
+        let want = reference_softmax_weights(&logits, &indices);
+        for (got, want) in weights.iter().zip(&want) {
+            assert!((got - want).abs() < 1e-7, "weight {got} want {want}");
+        }
+
+        // The same logits through a sigmoid score select the same experts but
+        // weigh them far apart, so a port that keeps the sigmoid fails here.
+        let mut sigmoid_weights = [0.0f32; 3];
+        select_routed_experts(
+            &logits,
+            &[0.0; 8],
+            3,
+            1.0,
+            0.0,
+            RouterScore::ExactSigmoid,
+            &mut indices,
+            &mut sigmoid_weights,
+        )
+        .expect("router");
+        let gap = (sigmoid_weights[0] - weights[0]).abs();
+        assert!(gap > 1e-2, "softmax and sigmoid weights only {gap} apart");
+    }
+
+    #[test]
+    fn softmax_bias_is_added_to_the_probability() {
+        // Probabilities 0.9526 and 0.0474. A bias of 0.95 on expert 1 lifts it
+        // to 0.9974 and past expert 0; added to the logit instead (0.95 against
+        // 3.0) it would not.
+        let mut indices = [usize::MAX; 1];
+        let mut weights = [0.0f32; 1];
+        select_routed_experts(
+            &[3.0, 0.0],
+            &[0.0, 0.95],
+            1,
+            1.0,
+            0.0,
+            RouterScore::Softmax,
+            &mut indices,
+            &mut weights,
+        )
+        .expect("router");
+        assert_eq!(indices, [1]);
+        assert!(
+            (weights[0] - 1.0).abs() < 1e-7,
+            "one expert keeps all the weight"
+        );
+    }
+
+    #[test]
+    fn softmax_survives_logits_that_overflow_exp() {
+        let mut indices = [usize::MAX; 2];
+        let mut weights = [0.0f32; 2];
+        select_routed_experts(
+            &[1000.0, 999.0, -1000.0],
+            &[0.0; 3],
+            2,
+            1.0,
+            0.0,
+            RouterScore::Softmax,
+            &mut indices,
+            &mut weights,
+        )
+        .expect("router");
+        assert_eq!(indices, [0, 1]);
+        let want = 1.0 / (1.0 + (-1.0f32).exp());
+        assert!(
+            (weights[0] - want).abs() < 1e-6,
+            "weight {} want {want}",
+            weights[0]
+        );
+        assert!(weights.iter().all(|w| w.is_finite()));
     }
 
     #[test]

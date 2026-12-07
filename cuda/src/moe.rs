@@ -209,11 +209,17 @@ pub const MOE_ROUTER_FAST_SIGMOID: i32 = 0;
 /// The device router's exact sigmoid, matching [`RouterScore::ExactSigmoid`].
 pub const MOE_ROUTER_EXACT_SIGMOID: i32 = 1;
 
-/// Maps the CPU's router score onto the device kernel's mode.
-fn score_mode(score: RouterScore) -> i32 {
+/// Maps the CPU's router score onto the device kernel's mode. The kernel has
+/// no softmax, so a softmax router is refused here; such a block runs its
+/// router and experts on the host (`DeviceOptions::host_routed_experts`).
+fn score_mode(score: RouterScore) -> Result<i32, CudaError> {
     match score {
-        RouterScore::FastSigmoid => MOE_ROUTER_FAST_SIGMOID,
-        RouterScore::ExactSigmoid => MOE_ROUTER_EXACT_SIGMOID,
+        RouterScore::FastSigmoid => Ok(MOE_ROUTER_FAST_SIGMOID),
+        RouterScore::ExactSigmoid => Ok(MOE_ROUTER_EXACT_SIGMOID),
+        RouterScore::Softmax => Err(CudaError::invalid(
+            "routed_ffn",
+            "the device router has no softmax score; route this block on the host".to_string(),
+        )),
     }
 }
 
@@ -407,7 +413,7 @@ pub fn routed_ffn(
         bias_len,
         top_k,
         route_scale,
-        score_mode(router_score),
+        score_mode(router_score)?,
         experts,
         &mut scratch.indices,
         &mut scratch.weights,

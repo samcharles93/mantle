@@ -170,7 +170,7 @@ pub enum MoEActivationKind {
     SoftcappedSwiglu,
 }
 
-/// Which sigmoid the router applies to its logits.
+/// How the router scores its logits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RouterScoreKind {
     /// Fast rational approximation of sigmoid.
@@ -178,6 +178,8 @@ pub enum RouterScoreKind {
     FastSigmoid,
     /// The exact exponential the reference comparisons use.
     ExactSigmoid,
+    /// A softmax over every expert's logit (Qwen-MoE routers).
+    Softmax,
 }
 
 /// One architecture specification.
