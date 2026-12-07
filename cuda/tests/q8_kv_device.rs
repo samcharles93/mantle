@@ -4,12 +4,12 @@
 //! [`Int8Decode::Exact`] against the CPU reference (`mantle_engine::forward::Model`
 //! loaded with [`KvDtype::Q8`]) across:
 //!
-//! - Qwen3-0.6B K4: whole prefill (`BatchRows`), split prefill across two calls
+//! - Qwen3-0.6B K4: whole prefill (`Tiled`), split prefill across two calls
 //!   (`37 + 63`), 16 decode steps, prefill vs token-by-token consistency on Q8,
 //!   KV residency reduction against F16, and logit discrimination against a
 //!   device F16 run.
 //! - LFM3-1.7B K4: 328-token sliding-window ring wrap (`PerRow` on sliding
-//!   layers, `BatchRows` on full layers, and `short_conv` on recurrent layers),
+//!   layers, `Tiled` on full layers, and `short_conv` on recurrent layers),
 //!   split prefill across the ring wrap (`180 + 148`), 16 hybrid decode steps,
 //!   prefill vs token-by-token consistency on Q8, KV residency reduction, and
 //!   non-zero device Q8 vs F16 logit separation.
@@ -63,7 +63,7 @@ const QWEN3_MAX_PREFILL_TBT_REL_DELTA: f32 = 0.08;
 const LFM3_MAX_PREFILL_TBT_REL_DELTA: f32 = 0.02;
 
 /// 100-token Qwen3 prompt (split 37 + 63 exercises non-zero `start_pos` in
-/// `BatchRows` with both halves above the tensor-core GEMM threshold).
+/// `Tiled` with both halves above the tensor-core GEMM threshold).
 const QWEN3_PROMPT: [u32; 100] = [
     9620, 220, 16, 13, 576, 3974, 13876, 38835, 34208, 916, 279, 15678, 5562, 1393, 279, 7015,
     7289, 13970, 4815, 279, 28727, 34131, 11, 323, 264, 9255, 9956, 23377, 279, 22068, 315, 11174,
@@ -76,7 +76,7 @@ const QWEN3_PROMPT: [u32; 100] = [
 
 /// 328-token LFM3 prompt: exceeds the 256-slot sliding-window ring so sliding
 /// attention layers run `PerRow` Q8 prefill while full attention layers run
-/// `BatchRows` Q8 prefill.
+/// `Tiled` Q8 prefill.
 const LFM3_RING_PROMPT: [u32; 328] = [
     21101, 229, 25, 22, 440, 4104, 10299, 35886, 56085, 890, 278, 45698, 4448, 1657, 278, 4478,
     8252, 11597, 5097, 278, 19367, 23319, 20, 309, 267, 6206, 3347, 22331, 278, 19443, 302, 7624,
@@ -454,8 +454,8 @@ fn lfm3_k4_q8_kv_sliding_ring_wrap_and_hybrid_decode() {
         run_device_trace(&mut q8_model, &LFM3_RING_PROMPT, &cpu_q8.greedy_tokens);
 
     // Split prefill across the 256-slot sliding ring boundary (180 + 148 = 328):
-    // call 1 takes BatchRows on all attention layers; call 2 wraps sliding layers
-    // into PerRow while full layers stay on BatchRows.
+    // call 1 takes Tiled on all attention layers; call 2 wraps sliding layers
+    // into PerRow while full layers stay on Tiled.
     q8_model.reset().expect("reset for split ring prefill");
     let _part1 = q8_model
         .prefill(&LFM3_RING_PROMPT[..180])

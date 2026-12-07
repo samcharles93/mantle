@@ -20,6 +20,9 @@
 //     read from a slot the chunk writes, the cache store can follow the
 //     attention, and a chunk longer than a sliding-window ring needs no
 //     per-row interleaving.
+//   attention_prefill_q8: the same kernels over a q8 cache. The chunk is
+//     stored (store_kv_q8_rows, attn_fused.cu) before the launch and every key
+//     is read from the cache, dequantised to f16 as its tile is staged.
 
 __global__ void apply_rope_f32_rows_kernel(
     float* __restrict__ x,
@@ -124,6 +127,77 @@ extern "C" __host__ int mantleCudaStoreKVF16Rows(
     return cudaGetLastError();
 }
 
+// The tiled kernels read positions already in the cache through one of these
+// readers. Both hand back f16 bits for the shared-memory tiles, so staging and
+// everything after it is the same code for either cache. `slot` is the ring
+// slot and `col` the element within the row (kv head offset plus dim).
+struct F16CacheReader {
+    const uint16_t* k;
+    const uint16_t* v;
+    int kv_stride;
+
+    __device__ __forceinline__ void load(size_t slot, int col, uint16_t& kOut, uint16_t& vOut) const {
+        const size_t off = slot * (size_t)kv_stride + col;
+        kOut = k[off];
+        vOut = v[off];
+    }
+
+    // Eight consecutive elements from a col that is a multiple of 8.
+    __device__ __forceinline__ void load8(size_t slot, int col, uint4& kOut, uint4& vOut) const {
+        const size_t off = slot * (size_t)kv_stride + col;
+        kOut = *reinterpret_cast<const uint4*>(k + off);
+        vOut = *reinterpret_cast<const uint4*>(v + off);
+    }
+};
+
+// A q8 cache row holds int8 values and one f32 scale per 32 elements. Each value
+// is dequantised in f32, as the row-at-a-time kernel does, and then rounded to
+// f16 for the tile: a relative 2^-11 on top of the q8 step, which is up to
+// absmax/254 of its block. A block whose absmax lies past the f16 range
+// saturates at the f16 limit, as the CPU f16 store does; rounding it unclamped
+// would give an infinity that softmax spreads as NaN.
+struct Q8CacheReader {
+    const int8_t* k;
+    const int8_t* v;
+    const float* kScales;
+    const float* vScales;
+    int kv_stride;
+    int blocks_per_row;
+
+    __device__ __forceinline__ void load(size_t slot, int col, uint16_t& kOut, uint16_t& vOut) const {
+        const size_t off = slot * (size_t)kv_stride + col;
+        const size_t s = slot * (size_t)blocks_per_row + (col >> 5);
+        kOut = __half_as_ushort(__float2half(saturate(static_cast<float>(k[off]) * kScales[s])));
+        vOut = __half_as_ushort(__float2half(saturate(static_cast<float>(v[off]) * vScales[s])));
+    }
+
+    // A col that is a multiple of 8 keeps all eight in one 32-element block.
+    __device__ __forceinline__ void load8(size_t slot, int col, uint4& kOut, uint4& vOut) const {
+        const size_t off = slot * (size_t)kv_stride + col;
+        const size_t s = slot * (size_t)blocks_per_row + (col >> 5);
+        kOut = dequant8(*reinterpret_cast<const uint2*>(k + off), kScales[s]);
+        vOut = dequant8(*reinterpret_cast<const uint2*>(v + off), vScales[s]);
+    }
+
+    static __device__ __forceinline__ float saturate(float x) {
+        return fminf(fmaxf(x, -65504.0f), 65504.0f);
+    }
+
+    static __device__ __forceinline__ uint4 dequant8(uint2 raw, float scale) {
+        unsigned packed[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const uint32_t word = i < 2 ? raw.x : raw.y;
+            const int shift = 16 * (i & 1);
+            const float lo = static_cast<float>(static_cast<int8_t>((word >> shift) & 0xFFu)) * scale;
+            const float hi = static_cast<float>(static_cast<int8_t>((word >> (shift + 8)) & 0xFFu)) * scale;
+            const __half2 h = __floats2half2_rn(saturate(lo), saturate(hi));
+            packed[i] = *reinterpret_cast<const unsigned*>(&h);
+        }
+        return make_uint4(packed[0], packed[1], packed[2], packed[3]);
+    }
+};
+
 #define PREFILL_WARPS 4
 #define PREFILL_KT 32                          // keys per tile, one per lane
 
@@ -143,13 +217,12 @@ extern "C" __host__ int mantleCudaStoreKVF16Rows(
 // directly from cache_k/cache_v.
 //
 // DPL is head_dim / 32; QPW is query vectors per warp (8 for HD<=256, 4 for HD=512).
-template <int DPL, int QPW>
+template <int DPL, int QPW, typename Cache>
 __global__ void __launch_bounds__(PREFILL_WARPS * 32) attention_prefill_f16_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k_new,
     const float* __restrict__ v_new,
-    const uint16_t* __restrict__ cache_k,
-    const uint16_t* __restrict__ cache_v,
+    const Cache cache,
     float* __restrict__ out,
     int n,
     int start_pos,
@@ -224,9 +297,7 @@ __global__ void __launch_bounds__(PREFILL_WARPS * 32) attention_prefill_f16_kern
             uint16_t kv = 0, vv = 0;
             if (t <= keyEnd) {
                 if (!k_new || t < start_pos) {
-                    const size_t off = (size_t)(t % cache_len) * kv_stride + headOff + d;
-                    kv = cache_k[off];
-                    vv = cache_v[off];
+                    cache.load((size_t)(t % cache_len), (int)headOff + d, kv, vv);
                 } else {
                     const size_t off = (size_t)(t - start_pos) * kv_stride + headOff + d;
                     kv = __half_as_ushort(__float2half(k_new[off]));
@@ -301,7 +372,8 @@ __global__ void __launch_bounds__(PREFILL_WARPS * 32) attention_prefill_f16_kern
 // m16n8k16 f16 mma with f32 accumulation, the online softmax runs on the
 // accumulator fragments, and the probabilities are rounded to f16 straight into
 // the A fragments of the P*V mma, so nothing but K/V tiles passes through
-// shared memory. K and V are f16 in the cache, so their mma operands are exact.
+// shared memory. An f16 cache makes the K/V mma operands exact; a q8 cache
+// adds the f16 rounding of each dequantised value (see Q8CacheReader).
 // P is in [0, 1] and its f16 rounding is a relative 2^-11 on a weight, which
 // averages out over the keys. Q is split into two f16 terms because the score
 // error is absolute in the logit, and exp() turns that into a relative error on
@@ -340,13 +412,12 @@ __device__ __forceinline__ unsigned att_pack_f16(float lo, float hi) {
 }
 #endif
 
-template <int HD>
+template <int HD, typename Cache>
 __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k_new,
     const float* __restrict__ v_new,
-    const uint16_t* __restrict__ cache_k,
-    const uint16_t* __restrict__ cache_v,
+    const Cache cache,
     float* __restrict__ out,
     int n,
     int start_pos,
@@ -460,9 +531,7 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
             uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
             if (t <= keyEnd) {
                 if (!k_new || t < start_pos) {
-                    const size_t off = (size_t)(t % cache_len) * kv_stride + headOff + d;
-                    kv = *reinterpret_cast<const uint4*>(cache_k + off);
-                    vv = *reinterpret_cast<const uint4*>(cache_v + off);
+                    cache.load8((size_t)(t % cache_len), (int)headOff + d, kv, vv);
                 } else {
                     const size_t off = (size_t)(t - start_pos) * kv_stride + headOff + d;
                     const float4 k0 = *reinterpret_cast<const float4*>(k_new + off);
@@ -610,18 +679,18 @@ static bool prefillMmaUsable(int headDim, int group) {
     return major >= 8 && prefillMmaSmemBytes(headDim) <= (size_t)optin;
 }
 
-template <int HD>
-static int launchPrefillMma(const float* q, const float* kNew, const float* vNew, const uint16_t* cacheK,
-                            const uint16_t* cacheV, float* out, int n, int startPos, int kvStride, int nHead,
-                            int group, int cacheLen, float scale, float softcap, int window, cudaStream_t stream) {
+template <int HD, typename Cache>
+static int launchPrefillMma(const float* q, const float* kNew, const float* vNew, const Cache& cache, float* out,
+                            int n, int startPos, int kvStride, int nHead, int group, int cacheLen, float scale,
+                            float softcap, int window, cudaStream_t stream) {
     const size_t smem = prefillMmaSmemBytes(HD);
-    cudaError_t e = cudaFuncSetAttribute(attention_prefill_mma_kernel<HD>,
+    cudaError_t e = cudaFuncSetAttribute(attention_prefill_mma_kernel<HD, Cache>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
     if (e != cudaSuccess) return e;
     const int blocks = (int)(((int64_t)n * group + MMA_ATT_BQ - 1) / MMA_ATT_BQ);
     dim3 grid(blocks, nHead / group);
-    attention_prefill_mma_kernel<HD><<<grid, MMA_ATT_WARPS * 32, smem, stream>>>(
-        q, kNew, vNew, cacheK, cacheV, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window);
+    attention_prefill_mma_kernel<HD, Cache><<<grid, MMA_ATT_WARPS * 32, smem, stream>>>(
+        q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window);
     return cudaGetLastError();
 }
 
@@ -635,20 +704,45 @@ static size_t prefillSmemBytes(int headDim) {
     return qBytes + kvBytes;
 }
 
-template <int DPL, int QPW>
-static int launchPrefill(const float* q, const float* kNew, const float* vNew, const uint16_t* cacheK,
-                         const uint16_t* cacheV, float* out, int n, int startPos, int kvStride, int nHead,
-                         int group, int cacheLen, float scale, float softcap, int window, cudaStream_t stream) {
+template <int DPL, int QPW, typename Cache>
+static int launchPrefill(const float* q, const float* kNew, const float* vNew, const Cache& cache, float* out,
+                         int n, int startPos, int kvStride, int nHead, int group, int cacheLen, float scale,
+                         float softcap, int window, cudaStream_t stream) {
     const size_t smem = prefillSmemBytes(DPL * 32);
-    cudaError_t e = cudaFuncSetAttribute(attention_prefill_f16_kernel<DPL, QPW>,
+    cudaError_t e = cudaFuncSetAttribute(attention_prefill_f16_kernel<DPL, QPW, Cache>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
     if (e != cudaSuccess) return e;
     const int qv = PREFILL_WARPS * QPW;
     const int blocks = (int)(((int64_t)n * group + qv - 1) / qv);
     dim3 grid(blocks, nHead / group);
-    attention_prefill_f16_kernel<DPL, QPW><<<grid, PREFILL_WARPS * 32, smem, stream>>>(
-        q, kNew, vNew, cacheK, cacheV, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window);
+    attention_prefill_f16_kernel<DPL, QPW, Cache><<<grid, PREFILL_WARPS * 32, smem, stream>>>(
+        q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window);
     return cudaGetLastError();
+}
+
+// The tensor-core kernel where it fits, else the scalar kernel for headDim.
+// The caller has checked mantleCudaAttentionPrefillF16Supported.
+template <typename Cache>
+static int dispatchPrefill(const float* q, const float* kNew, const float* vNew, const Cache& cache, float* out,
+                           int n, int startPos, int kvStride, int headDim, int nHead, int group, int cacheLen,
+                           float scale, float softcap, int window, cudaStream_t stream) {
+    if (prefillMmaUsable(headDim, group)) {
+        return headDim == 64
+            ? launchPrefillMma<64>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream)
+            : launchPrefillMma<128>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+    }
+    switch (headDim) {
+    case 32:
+        return launchPrefill<1, 8>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+    case 64:
+        return launchPrefill<2, 8>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+    case 128:
+        return launchPrefill<4, 8>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+    case 256:
+        return launchPrefill<8, 8>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+    default:
+        return launchPrefill<16, 4>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+    }
 }
 
 // mantleCudaAttentionPrefillF16Supported reports whether
@@ -703,23 +797,44 @@ extern "C" __host__ int mantleCudaAttentionPrefillF16(
     if (startPos > INT32_MAX - n) {
         return cudaErrorInvalidValue;
     }
-    const int group = nHead / kvHeads;
-    if (prefillMmaUsable(headDim, group)) {
-        return headDim == 64
-            ? launchPrefillMma<64>(q, kNew, vNew, cacheK, cacheV, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream)
-            : launchPrefillMma<128>(q, kNew, vNew, cacheK, cacheV, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
-    }
-    switch (headDim) {
-    case 32:
-        return launchPrefill<1, 8>(q, kNew, vNew, cacheK, cacheV, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
-    case 64:
-        return launchPrefill<2, 8>(q, kNew, vNew, cacheK, cacheV, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
-    case 128:
-        return launchPrefill<4, 8>(q, kNew, vNew, cacheK, cacheV, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
-    case 256:
-        return launchPrefill<8, 8>(q, kNew, vNew, cacheK, cacheV, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
-    default:
-        return launchPrefill<16, 4>(q, kNew, vNew, cacheK, cacheV, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
-    }
+    const F16CacheReader cache{cacheK, cacheV, kvStride};
+    return dispatchPrefill(q, kNew, vNew, cache, out, n, startPos, kvStride, headDim, nHead, nHead / kvHeads,
+                           cacheLen, scale, softcap, window, stream);
 }
 
+// mantleCudaAttentionPrefillQ8 is mantleCudaAttentionPrefillF16 over a q8 cache
+// (int8 rows, one f32 scale per 32 elements), with every position read from the
+// cache: the caller stores the chunk first, so the chunk's own rows are seen as
+// quantised, as decode will see them. That needs the whole chunk resident in
+// its own slots, so startPos + n must not pass cacheLen.
+extern "C" __host__ int mantleCudaAttentionPrefillQ8(
+    const float* q,
+    const int8_t* cacheK,
+    const int8_t* cacheV,
+    const float* kScales,
+    const float* vScales,
+    float* out,
+    int n,
+    int startPos,
+    int kvStride,
+    int headDim,
+    int nHead,
+    int kvHeads,
+    int cacheLen,
+    int blocksPerRow,
+    float scale,
+    float softcap,
+    int window,
+    cudaStream_t stream)
+{
+    if (!q || !cacheK || !cacheV || !kScales || !vScales || !out || n <= 0 || startPos < 0 ||
+        kvStride <= 0 || cacheLen <= 0 || blocksPerRow <= 0 || (int64_t)blocksPerRow * 32 < kvStride ||
+        (int64_t)startPos + n > cacheLen ||
+        !mantleCudaAttentionPrefillF16Supported(headDim, nHead, kvHeads)) {
+        return cudaErrorInvalidValue;
+    }
+    const Q8CacheReader cache{cacheK, cacheV, kScales, vScales, kvStride, blocksPerRow};
+    return dispatchPrefill(q, static_cast<const float*>(nullptr), static_cast<const float*>(nullptr), cache, out,
+                           n, startPos, kvStride, headDim, nHead, nHead / kvHeads, cacheLen, scale, softcap,
+                           window, stream);
+}

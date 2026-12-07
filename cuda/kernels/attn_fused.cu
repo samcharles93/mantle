@@ -333,6 +333,68 @@ __host__ int mantleCudaStoreKVPairsQ8RowBroadcast(
   return cudaGetLastError();
 }
 
+// Rows row0..n_rows of K and V into a q8 cache in one launch, one block per
+// (row, K or V) with blockIdx.y selecting V. Every row goes through
+// quantize_block_q8 exactly as the single-row store does, so the bytes and
+// scales are identical to n_rows - row0 store_kv_pair_q8_row_broadcast
+// launches.
+__global__ void store_kv_q8_rows_kernel(
+    int8_t* __restrict__ k_q_cache,
+    float* __restrict__ k_scales,
+    int8_t* __restrict__ v_q_cache,
+    float* __restrict__ v_scales,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    int start_pos,
+    int row0,
+    int kv_stride,
+    int blocks_per_row,
+    int modulo_len)
+{
+  const int row = row0 + blockIdx.x;
+  const bool is_v = blockIdx.y == 1;
+  int8_t* q_cache = is_v ? v_q_cache : k_q_cache;
+  float* scales = is_v ? v_scales : k_scales;
+  const float* src = (is_v ? v : k) + (size_t)row * (size_t)kv_stride;
+  // Summed wide, as in store_kv_f16_rows: start_pos runs to INT_MAX.
+  const size_t slot = ((size_t)start_pos + (size_t)row) % (size_t)modulo_len;
+  int8_t* qdst = q_cache + slot * (size_t)kv_stride;
+  float* sdst = scales + slot * (size_t)blocks_per_row;
+  const int lane = threadIdx.x & 31;
+  const int warps = blockDim.x >> 5;
+  for (int block = threadIdx.x >> 5; block < blocks_per_row; block += warps) {
+    quantize_block_q8(qdst, sdst, src, block, kv_stride, lane);
+  }
+}
+
+__host__ int mantleCudaStoreKVQ8Rows(
+    int8_t* k_q_cache,
+    float* k_scales,
+    int8_t* v_q_cache,
+    float* v_scales,
+    const float* k,
+    const float* v,
+    int start_pos,
+    int row0,
+    int n_rows,
+    int kv_stride,
+    int blocks_per_row,
+    int modulo_len,
+    cudaStream_t stream)
+{
+  if (!k_q_cache || !k_scales || !v_q_cache || !v_scales || !k || !v || start_pos < 0 ||
+      row0 < 0 || n_rows <= row0 || kv_stride <= 0 || blocks_per_row <= 0 ||
+      (int64_t)blocks_per_row * 32 < kv_stride || modulo_len <= 0 ||
+      n_rows - row0 > modulo_len) {
+    return cudaErrorInvalidValue;
+  }
+  dim3 grid(n_rows - row0, 2);
+  store_kv_q8_rows_kernel<<<grid, 256, 0, stream>>>(
+      k_q_cache, k_scales, v_q_cache, v_scales, k, v, start_pos, row0, kv_stride,
+      blocks_per_row, modulo_len);
+  return cudaGetLastError();
+}
+
 // Deinterleave fused [q_0 | gate_0 | q_1 | gate_1 | ...] into contiguous q and
 // gate tensors of [n_head, head_dim].
 __global__ void split_fused_q_gate_f32_kernel(

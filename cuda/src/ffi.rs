@@ -762,6 +762,22 @@ unsafe extern "C" {
         blocks_per_row: i32,
         stream: CudaStream,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaStoreKVQ8Rows(
+        k_q_cache: *mut i8,
+        k_scales: *mut f32,
+        v_q_cache: *mut i8,
+        v_scales: *mut f32,
+        k: *const f32,
+        v: *const f32,
+        start_pos: i32,
+        row0: i32,
+        n_rows: i32,
+        kv_stride: i32,
+        blocks_per_row: i32,
+        modulo_len: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaSplitFusedQGateF32(
         q: *mut f32,
         gate: *mut f32,
@@ -817,6 +833,27 @@ unsafe extern "C" {
         n_head: i32,
         kv_heads: i32,
         cache_len: i32,
+        scale: f32,
+        softcap: f32,
+        window: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAttentionPrefillQ8(
+        q: *const f32,
+        cache_k: *const i8,
+        cache_v: *const i8,
+        k_scales: *const f32,
+        v_scales: *const f32,
+        out: *mut f32,
+        n: i32,
+        start_pos: i32,
+        kv_stride: i32,
+        head_dim: i32,
+        n_head: i32,
+        kv_heads: i32,
+        cache_len: i32,
+        blocks_per_row: i32,
         scale: f32,
         softcap: f32,
         window: i32,

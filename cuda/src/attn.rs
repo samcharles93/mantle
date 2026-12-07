@@ -493,6 +493,94 @@ pub fn store_kv_pairs_q8_row_broadcast(
     )
 }
 
+/// Quantizes rows `row0..n_rows` of K and V into a q8 cache in one launch.
+///
+/// Each row is quantized exactly as [`store_kv_pairs_q8_row_broadcast`] does,
+/// one scale per 32-element block, so the cache holds the same bytes as one
+/// store per row. Row `r` lands in slot `(start_pos + r) % modulo_len`. This is
+/// the store half of [`attention_prefill_q8`] and runs **before** it.
+#[allow(clippy::too_many_arguments)]
+pub fn store_kv_q8_rows(
+    cuda: &Cuda,
+    k_q8: &mut DeviceBuffer,
+    k_scales: &mut DeviceBuffer,
+    v_q8: &mut DeviceBuffer,
+    v_scales: &mut DeviceBuffer,
+    k: &DeviceBuffer,
+    v: &DeviceBuffer,
+    start_pos: usize,
+    row0: usize,
+    n_rows: usize,
+    kv_stride: usize,
+    blocks_per_row: usize,
+    modulo_len: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaStoreKVQ8Rows";
+    if n_rows <= row0 || n_rows - row0 > modulo_len {
+        return Err(CudaError::invalid(
+            OP,
+            format!("invalid rows: row0={row0}, n_rows={n_rows}, modulo_len={modulo_len}"),
+        ));
+    }
+    // The last slot's layout covers every slot below it.
+    store_q8_layout(
+        OP,
+        k_q8,
+        k_scales,
+        modulo_len - 1,
+        kv_stride,
+        blocks_per_row,
+    )?;
+    store_q8_layout(
+        OP,
+        v_q8,
+        v_scales,
+        modulo_len - 1,
+        kv_stride,
+        blocks_per_row,
+    )?;
+    let row_elems = n_rows
+        .checked_mul(kv_stride)
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * kv_stride overflows"))?;
+    require_f32(OP, k, row_elems, "k")?;
+    require_f32(OP, v, row_elems, "v")?;
+    let start_pos_cuda = crate::count(OP, "start_pos", start_pos)?;
+    let row0_cuda = crate::count(OP, "row0", row0)?;
+    let n_rows_cuda = dim(OP, "n_rows", n_rows)?;
+    let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
+    let bpr_cuda = dim(OP, "blocks_per_row", blocks_per_row)?;
+    let modulo_cuda = dim(OP, "modulo_len", modulo_len)?;
+    let k_q8_ptr = k_q8.i8_ptr(OP)?;
+    let k_scales_ptr = k_scales.f32_ptr(OP)?;
+    let v_q8_ptr = v_q8.i8_ptr(OP)?;
+    let v_scales_ptr = v_scales.f32_ptr(OP)?;
+    let k_ptr = k.f32_const(OP)?;
+    let v_ptr = v.f32_const(OP)?;
+    // SAFETY: both caches and scale strips cover modulo_len rows, K/V cover
+    // n_rows*kv_stride f32 elements, no two rows collide, and the stream is
+    // live.
+    check(
+        unsafe {
+            ffi::mantleCudaStoreKVQ8Rows(
+                k_q8_ptr,
+                k_scales_ptr,
+                v_q8_ptr,
+                v_scales_ptr,
+                k_ptr,
+                v_ptr,
+                start_pos_cuda,
+                row0_cuda,
+                n_rows_cuda,
+                kv_stride_cuda,
+                bpr_cuda,
+                modulo_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Whether the device runs [`attention_prefill_f16`] for this head layout.
 pub fn attention_prefill_f16_supported(
     _cuda: &Cuda,
@@ -684,6 +772,136 @@ pub fn attention_prefill_f16(
                 n_head_cuda,
                 kv_heads_cuda,
                 cache_len_cuda,
+                scale,
+                softcap,
+                window_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Prefill attention over a q8 KV cache (int8 rows, one `f32` scale per 32
+/// elements), on the same tiled kernels as [`attention_prefill_f16`] and under
+/// the same layout gate, [`attention_prefill_f16_supported`].
+///
+/// # Ordering
+///
+/// Every position, the chunk's own included, is read from the cache, so the
+/// caller stores the chunk with [`store_kv_q8_rows`] **before** this launch.
+/// The chunk's rows are then attended as quantised, exactly as decode and the
+/// row-at-a-time q8 path see them.
+///
+/// # Ring constraint
+///
+/// Storing first means a chunk that wraps the ring would overwrite keys its
+/// own earlier rows still read, so the launch is refused unless
+/// `start_pos + n <= cache_len`.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_prefill_q8(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    cache_k: &DeviceBuffer,
+    cache_v: &DeviceBuffer,
+    k_scales: &DeviceBuffer,
+    v_scales: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    n: usize,
+    start_pos: usize,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+    blocks_per_row: usize,
+    scale: f32,
+    softcap: f32,
+    window: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaAttentionPrefillQ8";
+    let q_elems = n
+        .checked_mul(n_head)
+        .and_then(|value| value.checked_mul(head_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "query shape overflows"))?;
+    require_f32(OP, q, q_elems, "q")?;
+    require_f32(OP, out, q_elems, "out")?;
+    if cache_len == 0 {
+        return Err(CudaError::invalid(OP, "cache_len must be positive"));
+    }
+    store_q8_layout(
+        OP,
+        cache_k,
+        k_scales,
+        cache_len - 1,
+        kv_stride,
+        blocks_per_row,
+    )?;
+    store_q8_layout(
+        OP,
+        cache_v,
+        v_scales,
+        cache_len - 1,
+        kv_stride,
+        blocks_per_row,
+    )?;
+    if kv_stride < kv_heads * head_dim {
+        return Err(CudaError::invalid(
+            OP,
+            "kv_stride must cover kv_heads * head_dim",
+        ));
+    }
+    if !attention_prefill_f16_supported(cuda, head_dim, n_head, kv_heads)? {
+        return Err(CudaError::invalid(
+            OP,
+            "head layout is not supported by the prefill kernel on this device",
+        ));
+    }
+    if start_pos.saturating_add(n) > cache_len {
+        return Err(CudaError::invalid(
+            OP,
+            format!(
+                "chunk [{start_pos}, {}) does not fit cache_len {cache_len}; a q8 chunk \
+                 is stored before it is attended, so it must not wrap the ring",
+                start_pos.saturating_add(n)
+            ),
+        ));
+    }
+    let n_cuda = dim(OP, "n", n)?;
+    let start_cuda = crate::count(OP, "start_pos", start_pos)?;
+    let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
+    let head_dim_cuda = dim(OP, "head_dim", head_dim)?;
+    let n_head_cuda = dim(OP, "n_head", n_head)?;
+    let kv_heads_cuda = dim(OP, "kv_heads", kv_heads)?;
+    let cache_len_cuda = dim(OP, "cache_len", cache_len)?;
+    let bpr_cuda = dim(OP, "blocks_per_row", blocks_per_row)?;
+    let window_cuda = crate::count(OP, "window", window)?;
+    let q_ptr = q.f32_const(OP)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    let cache_k_ptr = cache_k.i8_const(OP)?;
+    let cache_v_ptr = cache_v.i8_const(OP)?;
+    let k_scales_ptr = k_scales.f32_const(OP)?;
+    let v_scales_ptr = v_scales.f32_const(OP)?;
+    // SAFETY: query/output cover n*n_head*head_dim f32 elements, both caches
+    // and scale strips cover cache_len rows, the chunk is resident in its own
+    // slots, and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaAttentionPrefillQ8(
+                q_ptr,
+                cache_k_ptr,
+                cache_v_ptr,
+                k_scales_ptr,
+                v_scales_ptr,
+                out_ptr,
+                n_cuda,
+                start_cuda,
+                kv_stride_cuda,
+                head_dim_cuda,
+                n_head_cuda,
+                kv_heads_cuda,
+                cache_len_cuda,
+                bpr_cuda,
                 scale,
                 softcap,
                 window_cuda,
