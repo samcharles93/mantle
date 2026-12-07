@@ -1029,7 +1029,7 @@ fn load_cuda(
     container: &File,
     load_opts: &LoadOptions,
 ) -> Result<Engine, CudaLoadError> {
-    use mantle_cuda::{Cuda, DeviceError, DeviceModel, DeviceOptions};
+    use mantle_cuda::{Cuda, DeviceError, DeviceModel, DeviceOptions, MmaTerms};
     let cuda = Cuda::new().map_err(|err| CudaLoadError::Failed(Box::new(err)))?;
     let options = DeviceOptions {
         // 0 means the model maximum, as on the CPU; the loader clamps to it.
@@ -1047,6 +1047,7 @@ fn load_cuda(
         // few, so they stay in host memory and the trunk takes the device.
         host_routed_experts: true,
         loop_passes: req.loops,
+        mma_terms: MmaTerms::from_env_value(std::env::var("MANTLE_CUDA_MMA_TERMS").ok().as_deref()),
         ..DeviceOptions::default()
     };
     let label = req.model.display().to_string();

@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use mantle_cuda::{Cuda, DeviceError, DeviceModel, DeviceOptions, Int8Decode};
+use mantle_cuda::{Cuda, DeviceError, DeviceModel, DeviceOptions, Int8Decode, MmaTerms};
 use mantle_testkit::{argmax, max_abs_diff};
 
 const MODEL_DIR: &str = "/work/models/mcf";
@@ -91,6 +91,10 @@ fn untiled_attention_fallbacks_agree_with_tiled() {
 /// Loads `model_file` for a test that needs no fixtures, with `max_context`.
 /// `None` when the model or the device is absent, or when it does not fit.
 fn load_direct(model_file: &str, max_context: usize) -> Option<DeviceModel> {
+    load_direct_with(model_file, max_context, MmaTerms::Two)
+}
+
+fn load_direct_with(model_file: &str, max_context: usize, terms: MmaTerms) -> Option<DeviceModel> {
     let path = model_path(model_file);
     if !path.exists() {
         mantle_testkit::skip!("skipping {model_file}: {} does not exist", path.display());
@@ -103,6 +107,9 @@ fn load_direct(model_file: &str, max_context: usize) -> Option<DeviceModel> {
         int8_decode: Int8Decode::Exact,
         // Ambient `MANTLE_CUDA_GRAPHS` must not decide what this compares.
         graph_replay: false,
+        // The path-agreement tests pin the exact activation split; the
+        // single-term test bounds the default against it.
+        mma_terms: terms,
         ..DeviceOptions::default()
     };
     match DeviceModel::load(cuda, &path, &options) {
@@ -323,5 +330,56 @@ fn allocation_failure_falls_back_without_a_stale_cuda_error() {
         rel <= MAX_FALLBACK_REL_DELTA,
         "{model_file}: the token-by-token path drifted by {rel:.3e} of max |logit|, bound \
          {MAX_FALLBACK_REL_DELTA}"
+    );
+}
+
+/// Bound on max |logit delta| / max |logit| between the default single-term
+/// GEMM and the exact two-term split on the same batched path. Measured
+/// 1.68e-2 on Qwen3-0.6B.k4 with a 200-token prompt, RTX 3050 Laptop, release;
+/// the bound adds about half for other prompts. The shifted-prompt control,
+/// which must sit far above it, measures 5.1e-1.
+const MAX_SINGLE_TERM_REL_DELTA: f32 = 2.5e-2;
+
+#[test]
+fn single_term_prefill_stays_near_two_term() {
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let model_file = "Qwen3-0.6B.k4.mcf";
+    let prompt: Vec<u32> = (100..300).collect();
+    let shifted: Vec<u32> = (101..301).collect();
+    let (exact, wrong) = {
+        let Some(mut model) = load_direct_with(model_file, 512, MmaTerms::Two) else {
+            return;
+        };
+        let exact = model.prefill(&prompt).expect("two-term prefill");
+        model.reset().expect("reset");
+        (exact, model.prefill(&shifted).expect("shifted prefill"))
+    };
+    let Some(mut model) = load_direct_with(model_file, 512, MmaTerms::One) else {
+        return;
+    };
+    let single = model.prefill(&prompt).expect("single-term prefill");
+    assert!(
+        model.last_prefill().batched,
+        "{model_file}: the prompt must run batched"
+    );
+    let scale = exact.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let rel = max_abs_diff(&exact, &single) / scale;
+    let wrong_rel = max_abs_diff(&exact, &wrong) / scale;
+    eprintln!(
+        "{model_file}: single vs two-term logits {rel:.3e} of max |logit| (shifted-prompt control \
+         {wrong_rel:.3e}), argmax {} vs {}",
+        argmax(&exact),
+        argmax(&single)
+    );
+    assert_eq!(argmax(&exact), argmax(&single), "{model_file}: argmax");
+    assert!(
+        rel <= MAX_SINGLE_TERM_REL_DELTA,
+        "{model_file}: single-term logits drifted by {rel:.3e}, bound {MAX_SINGLE_TERM_REL_DELTA}"
+    );
+    assert!(
+        wrong_rel > 10.0 * rel,
+        "{model_file}: the shifted prompt ({wrong_rel:.3e}) must sit well above the single-term \
+         residual ({rel:.3e}), or the gate cannot fail"
     );
 }

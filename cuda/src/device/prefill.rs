@@ -77,8 +77,8 @@ use crate::{
 
 use super::{
     DeviceAttention, DeviceDeltaNet, DeviceError, DeviceKv, DeviceKvStorage, DeviceLayer,
-    DeviceModel, DevicePerLayerInputs, DeviceShortConv, Resident, ResidentLayout, Scratch,
-    apply_activation_mul, branch_scale, host_embedding_row, matvec_selected, shape,
+    DeviceModel, DevicePerLayerInputs, DeviceShortConv, MmaTerms, Resident, ResidentLayout,
+    Scratch, apply_activation_mul, branch_scale, host_embedding_row, matvec_selected, shape,
 };
 use crate::nvtx::nvtx_range;
 
@@ -373,12 +373,13 @@ impl DeviceModel {
             attn_logit_softcap,
             pos,
             untiled_prefill_attention,
+            mma_terms,
             ..
         } = self;
         let hidden = dims.hidden;
         let start_pos = *pos;
         let eps = *rms_epsilon;
-        let gemm = Gemm::new(cuda, blas);
+        let gemm = Gemm::new(cuda, blas, *mma_terms);
 
         let _chunk = nvtx_range!("prefill chunk [{n} tokens at {start_pos}]");
         // Embeddings: gathered and scaled on the host, one upload.
@@ -767,13 +768,6 @@ fn mma_env_enabled() -> bool {
     !matches!(std::env::var("MANTLE_CUDA_MMA").as_deref(), Ok("0"))
 }
 
-/// `MANTLE_CUDA_MMA_TERMS=2` keeps the activations as a two-term (hi/lo) int8
-/// split, which doubles the tensor-core work for roughly 14 bits of activation
-/// precision instead of the 8 a single Q8 block carries.
-fn two_term_env_enabled() -> bool {
-    matches!(std::env::var("MANTLE_CUDA_MMA_TERMS").as_deref(), Ok("2"))
-}
-
 /// The pieces a batched projection needs besides its buffers.
 pub(super) struct Gemm<'a> {
     pub(super) cuda: &'a Cuda,
@@ -785,12 +779,12 @@ pub(super) struct Gemm<'a> {
 }
 
 impl<'a> Gemm<'a> {
-    pub(super) fn new(cuda: &'a Cuda, blas: &'a Blas) -> Self {
+    pub(super) fn new(cuda: &'a Cuda, blas: &'a Blas, terms: MmaTerms) -> Self {
         Self {
             cuda,
             blas,
             mma: quant_batch_mma_supported(cuda) && mma_env_enabled(),
-            two_term: two_term_env_enabled(),
+            two_term: terms == MmaTerms::Two,
         }
     }
 

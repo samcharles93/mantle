@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use mantle_cuda::{Cuda, DeviceError, DeviceModel, DeviceOptions, Int8Decode};
+use mantle_cuda::{Cuda, DeviceError, DeviceModel, DeviceOptions, Int8Decode, MmaTerms};
 use mantle_testkit::{argmax, max_abs_diff};
 
 const MODEL_DIR: &str = "/work/models/mcf";
@@ -33,6 +33,10 @@ fn f16_to_f32(bits: u16) -> f32 {
 }
 
 fn load(model_file: &str, max_context: usize) -> Option<DeviceModel> {
+    load_with(model_file, max_context, MmaTerms::Two)
+}
+
+fn load_with(model_file: &str, max_context: usize, terms: MmaTerms) -> Option<DeviceModel> {
     let path = Path::new(MODEL_DIR).join(model_file);
     if !path.exists() {
         mantle_testkit::skip!("skipping {model_file}: {} does not exist", path.display());
@@ -52,6 +56,9 @@ fn load(model_file: &str, max_context: usize) -> Option<DeviceModel> {
         int8_decode: Int8Decode::Exact,
         // Ambient `MANTLE_CUDA_GRAPHS` must not decide what this compares.
         graph_replay: false,
+        // The path-agreement tests pin the exact activation split; the
+        // single-term test bounds the default against it.
+        mma_terms: terms,
         ..DeviceOptions::default()
     };
     match DeviceModel::load(cuda, &path, &options) {
@@ -222,4 +229,109 @@ fn gemma4_e2b_k4_chunked_prefill_matches_single_batch() {
     );
     assert_eq!(argmax(&single), argmax(&chunked));
     assert!(rel <= MAX_LOGIT_REL_DELTA, "chunked drifted by {rel:.3e}");
+}
+
+/// Indices of the `k` largest logits, best first.
+fn top_k(logits: &[f32], k: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+    order.truncate(k);
+    order
+}
+
+/// The default single-term GEMM against the exact two-term split on the same
+/// batched path. Measured as max |logit delta| / max |logit| on this device,
+/// release, with the prompts below:
+///
+///   k4 700 rows 3.84e-2, k4 200 rows 2.90e-2, q8 200 rows 2.46e-2
+///
+/// The bound adds about a third on the largest, which is the noise of the
+/// block-wise Q8 activation rounding compounding over the layers, so a kernel
+/// that drops or misplaces a term lands well above it (the shifted-prompt
+/// control measures 0.56 to 0.68).
+const MAX_SINGLE_TERM_REL_DELTA: f32 = 5e-2;
+
+/// These prompts are arbitrary token ids, so the logits are nearly flat and the
+/// argmax can swap between tokens a fraction of a logit apart. The test prints
+/// both modes' top two and the gap, and requires the single-term choice to stay
+/// among the exact path's five best rather than requiring the same argmax.
+fn single_term_check(model_file: &str, len: usize) {
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let tokens = prompt(len, 0);
+    let shifted = prompt(len, 1);
+    let (exact, wrong) = {
+        let Some(mut model) = load_with(model_file, 1024, MmaTerms::Two) else {
+            return;
+        };
+        let exact = model.prefill(&tokens).expect("two-term prefill");
+        model.reset().expect("reset");
+        let wrong = model.prefill(&shifted).expect("shifted two-term prefill");
+        (exact, wrong)
+    };
+    let Some(mut model) = load_with(model_file, 1024, MmaTerms::One) else {
+        return;
+    };
+    let single = model.prefill(&tokens).expect("single-term prefill");
+    assert!(
+        model.last_prefill().batched,
+        "{model_file}: the prompt must run batched"
+    );
+    let rel = rel_delta(&exact, &single);
+    let wrong_rel = rel_delta(&exact, &wrong);
+    let describe = |logits: &[f32]| {
+        let top = top_k(logits, 2);
+        format!(
+            "{} ({:.3}) over {} ({:.3}), gap {:.3}",
+            top[0],
+            logits[top[0]],
+            top[1],
+            logits[top[1]],
+            logits[top[0]] - logits[top[1]]
+        )
+    };
+    eprintln!(
+        "{model_file}: {len} rows, single vs two-term logits rel delta {rel:.3e} (shifted-prompt \
+         control {wrong_rel:.3e})\n  two-term top: {}\n  single-term top: {}",
+        describe(&exact),
+        describe(&single),
+    );
+    let exact_best = argmax(&exact);
+    let single_best = argmax(&single);
+    if exact_best != single_best {
+        eprintln!(
+            "{model_file}: argmax differs, two-term {exact_best} scores {:.3} under single-term \
+             against {:.3} for {single_best}",
+            single[exact_best], single[single_best]
+        );
+    }
+    assert!(
+        top_k(&exact, 5).contains(&single_best),
+        "{model_file}: single-term argmax {single_best} is outside the exact path's top five"
+    );
+    assert!(
+        rel <= MAX_SINGLE_TERM_REL_DELTA,
+        "{model_file}: single-term logits drifted by {rel:.3e}, bound {MAX_SINGLE_TERM_REL_DELTA}"
+    );
+    assert!(
+        wrong_rel > 10.0 * rel,
+        "{model_file}: the shifted prompt ({wrong_rel:.3e}) must sit well above the single-term \
+         residual ({rel:.3e}), or the gate cannot fail"
+    );
+}
+
+#[test]
+fn gemma4_e2b_k4_single_term_prefill_stays_near_two_term() {
+    single_term_check("gemma-4-E2B-it.k4.mcf", 200);
+}
+
+#[test]
+fn gemma4_e2b_q8_single_term_prefill_stays_near_two_term() {
+    single_term_check("gemma-4-E2B-it.q8.mcf", 200);
+}
+
+/// Past the sliding window the shared layers read wrapped rings, and this is
+/// the prompt on which the single-term argmax swaps with a near-by token.
+#[test]
+fn gemma4_e2b_k4_single_term_past_the_sliding_window() {
+    single_term_check("gemma-4-E2B-it.k4.mcf", 700);
 }

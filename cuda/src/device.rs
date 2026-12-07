@@ -255,6 +255,30 @@ pub const FIT_HEADROOM: usize = 256 << 20;
 /// `cudaMalloc` rounds an allocation of this size or more up to a multiple of it.
 const ALLOC_GRANULE: usize = 2 << 20;
 
+/// How many int8 terms carry the activations in the tensor-core prefill GEMM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MmaTerms {
+    /// One Q8 block per 32 activations, as llama.cpp's MMQ does. Half the
+    /// tensor-core work of [`MmaTerms::Two`].
+    #[default]
+    One,
+    /// A hi/lo split that carries roughly 14 bits of activation precision
+    /// instead of 8, for runs that must agree with the per-token path tightly.
+    Two,
+}
+
+impl MmaTerms {
+    /// Parses the `MANTLE_CUDA_MMA_TERMS` value: `2` selects [`MmaTerms::Two`],
+    /// anything else (or unset) [`MmaTerms::One`].
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        if value == Some("2") {
+            Self::Two
+        } else {
+            Self::One
+        }
+    }
+}
+
 /// Load-time options for the device model.
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceOptions {
@@ -284,6 +308,8 @@ pub struct DeviceOptions {
     /// Number of loop passes for a looped decoder (`None` uses the container's
     /// `loop_passes_max`).
     pub loop_passes: Option<usize>,
+    /// Activation terms in the tensor-core prefill GEMM. See [`MmaTerms`].
+    pub mma_terms: MmaTerms,
 }
 
 impl Default for DeviceOptions {
@@ -298,6 +324,7 @@ impl Default for DeviceOptions {
             fit_context: None,
             host_routed_experts: false,
             loop_passes: None,
+            mma_terms: MmaTerms::One,
         }
     }
 }
@@ -1281,6 +1308,8 @@ pub struct DeviceModel {
     /// instead of the tiled kernel, as the reference does when the tiled
     /// kernel is unavailable.
     untiled_prefill_attention: bool,
+    /// Activation terms the prefill GEMM carries.
+    mma_terms: MmaTerms,
     /// Test hook: rows one batched prefill pass allocates for, capped; 0 uses
     /// the whole prompt.
     prefill_batch_rows_cap: usize,
@@ -1598,6 +1627,7 @@ impl DeviceModel {
             pos: 0,
             prefill_stats: PrefillStats::default(),
             untiled_prefill_attention: false,
+            mma_terms: options.mma_terms,
             prefill_batch_rows_cap: 0,
             inject_batch_alloc_failure: false,
             arch: config.arch.clone(),

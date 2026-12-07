@@ -2502,13 +2502,14 @@ impl DeviceModel {
             final_logit_softcap,
             attn_logit_softcap,
             pos: model_pos,
+            mma_terms,
             ..
         } = self;
 
         let looped = looped
             .as_mut()
             .ok_or_else(|| unsupported("missing looped decoder state"))?;
-        let gemm = Gemm::new(cuda, blas);
+        let gemm = Gemm::new(cuda, blas, *mma_terms);
         let row_stride = batch.cap * hidden;
         let tok_elems = n * hidden;
 
