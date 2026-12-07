@@ -1212,7 +1212,17 @@ static inline void recordProfileSplit(cudaStream_t stream) {
     }
 }
 
+// The next single-launch tensor-core batch finds its activations already
+// quantised in the buffers it is given, because the previous projection of the
+// same input left them there, and skips the quantise kernel. Consumed by that
+// launch.
+static thread_local int g_reuseQuantised = 0;
+
 extern "C" {
+
+__host__ void mantleCudaQuantReuseNext(void) {
+    g_reuseQuantised = 1;
+}
 
 __host__ void mantleCudaProfileArmSplit(cudaEvent_t event) {
     g_profileSplit = event;
@@ -1280,6 +1290,8 @@ static int launchBatchMMA(WType W, const void* wPtr, const float* x, int8_t* xq,
 
 template <typename WType>
 static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t* xq, float* xsc, int8_t* xq2, float* xsc2, float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
+    const bool reuse = g_reuseQuantised != 0;
+    g_reuseQuantised = 0;
     if (static_cast<size_t>(cols) != static_cast<size_t>(blocksPerRow) * 32 ||
         ((reinterpret_cast<uintptr_t>(wPtr) | reinterpret_cast<uintptr_t>(xq) | reinterpret_cast<uintptr_t>(xq2)) & 15) != 0 ||
         !mantleCudaQuantBatchMMASupported()) {
@@ -1289,7 +1301,9 @@ static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t*
     const dim3 qGrid = makeQuantizeGrid(n, blocksPerRow, qThreads);
     // Without a residual buffer the activations stay a single Q8 term.
     const bool lo = xq2 != nullptr;
-    if (lo) {
+    if (reuse) {
+        // Nothing to quantise: the buffers already hold this input.
+    } else if (lo) {
         quantize_x_blocks_hi_lo_kernel<<<qGrid, qThreads, 0, stream>>>(
             x, xq, xsc, xq2, xsc2, n, cols, blocksPerRow);
     } else if ((reinterpret_cast<uintptr_t>(x) & 15) != 0) {

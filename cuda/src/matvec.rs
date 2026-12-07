@@ -1359,6 +1359,14 @@ pub fn quant_matvec_cached_batch_mma(
     )
 }
 
+/// Makes the next tensor-core quant batch on this thread skip quantising its
+/// activations: the buffers it is given already hold the quantisation of the
+/// same input, left by the projection before it.
+pub(crate) fn quant_reuse_next() {
+    // SAFETY: sets a thread-local flag; takes and returns nothing.
+    unsafe { ffi::mantleCudaQuantReuseNext() };
+}
+
 /// Cached-int8 two-term (14-bit; no residual buffers selects the single Q8 term) tensor-core batch, bit-identical to dp4a.
 pub fn quant_matvec_cached_batch_mma_hilo(
     cuda: &Cuda,

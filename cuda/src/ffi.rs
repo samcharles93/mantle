@@ -25,6 +25,7 @@ pub(crate) const CUDA_MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
 unsafe extern "C" {
     pub(crate) fn mantleCudaNvtxPush(label: *const c_char) -> i32;
     pub(crate) fn mantleCudaNvtxPop() -> i32;
+    pub(crate) fn mantleCudaQuantReuseNext();
     pub(crate) fn mantleCudaProfileArmSplit(event: CudaEvent);
     pub(crate) fn mantleCudaProfileDisarmSplit() -> i32;
     pub(crate) fn cudaGetDeviceCount(count: *mut i32) -> i32;

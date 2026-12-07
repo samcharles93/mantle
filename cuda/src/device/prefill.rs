@@ -69,10 +69,10 @@ use crate::{
     deltanet_conv_silu_batch, deltanet_prefill_batch, logit_softcap, quant_batch_mma_supported,
     quant_matvec_cached_batch, quant_matvec_cached_batch_mma_hilo, quant_matvec_k4_batch,
     quant_matvec_k4_batch_mma_hilo, quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo,
-    quant_matvec_table_batch, quant_matvec_table_batch_mma_hilo, rmsnorm, rmsnorm_gated_heads,
-    rmsnorm_rows, round_bf16_n, scale_add, scale_f32_in_place, scale_f32_in_place_n,
-    shortconv_depthwise_batch, shortconv_state_rotate, split_fused_q_gate, store_kv_f16_row,
-    store_kv_f16_rows, store_kv_pairs_q8_row_broadcast,
+    quant_matvec_table_batch, quant_matvec_table_batch_mma_hilo, quant_reuse_next, rmsnorm,
+    rmsnorm_gated_heads, rmsnorm_rows, round_bf16_n, scale_add, scale_f32_in_place,
+    scale_f32_in_place_n, shortconv_depthwise_batch, shortconv_state_rotate, split_fused_q_gate,
+    store_kv_f16_row, store_kv_f16_rows, store_kv_pairs_q8_row_broadcast,
 };
 
 use super::cost;
@@ -629,6 +629,17 @@ pub(super) struct GemmScratch {
     pub(super) xsc: DeviceBuffer,
     pub(super) xq2: DeviceBuffer,
     pub(super) xsc2: DeviceBuffer,
+    pub(super) reuse: QuantReuse,
+}
+
+/// Which input the quantised-activation buffers currently hold, so that the
+/// next projection of the same input can skip quantising it again.
+#[derive(Default)]
+pub(super) struct QuantReuse {
+    /// Device address, rows and columns of the input the buffers were filled from.
+    held: Option<(usize, usize, usize)>,
+    /// Set by `Gemm::project_again` for the next projection only.
+    requested: bool,
 }
 
 /// Short-conv staging, present when the model has a recurrent layer.
@@ -802,6 +813,7 @@ impl Batch {
                 xsc: cuda.alloc_f32(n * blocks)?,
                 xq2: cuda.alloc_i8(n * blocks * 32)?,
                 xsc2: cuda.alloc_f32(n * blocks)?,
+                reuse: QuantReuse::default(),
             },
         })
     }
@@ -863,8 +875,12 @@ impl<'a> Gemm<'a> {
             xsc,
             xq2,
             xsc2,
+            reuse,
         } = scratch;
         let (rows, cols) = (weight.rows, weight.cols);
+        let key = (x.address(), n, cols);
+        let skip_quantise = std::mem::take(&mut reuse.requested) && reuse.held == Some(key);
+        reuse.held = None;
         let unit = cost::gemm_unit(weight, n, QUANT_MMA_MIN_ROWS, self.mma);
         let _range = span!(
             self.cuda,
@@ -935,6 +951,10 @@ impl<'a> Gemm<'a> {
                     n,
                     [primary.address(), xq.address(), xq2.address()],
                 ) {
+                    reuse.held = Some(key);
+                    if skip_quantise {
+                        quant_reuse_next();
+                    }
                     quant_matvec_cached_batch_mma_hilo(
                         self.cuda,
                         primary,
@@ -972,6 +992,10 @@ impl<'a> Gemm<'a> {
                     n,
                     [primary.address(), xq.address(), xq2.address()],
                 ) {
+                    reuse.held = Some(key);
+                    if skip_quantise {
+                        quant_reuse_next();
+                    }
                     quant_matvec_q4_batch_mma_hilo(
                         self.cuda,
                         primary,
@@ -1012,6 +1036,10 @@ impl<'a> Gemm<'a> {
                     n,
                     [primary.address(), xq.address(), xq2.address()],
                 ) {
+                    reuse.held = Some(key);
+                    if skip_quantise {
+                        quant_reuse_next();
+                    }
                     quant_matvec_table_batch_mma_hilo(
                         self.cuda,
                         primary,
@@ -1056,6 +1084,10 @@ impl<'a> Gemm<'a> {
                     n,
                     [primary.address(), xq.address(), xq2.address()],
                 ) {
+                    reuse.held = Some(key);
+                    if skip_quantise {
+                        quant_reuse_next();
+                    }
                     quant_matvec_k4_batch_mma_hilo(
                         self.cuda,
                         primary,
@@ -1089,6 +1121,23 @@ impl<'a> Gemm<'a> {
             }
         }
         Ok(())
+    }
+
+    /// `project` for the same unchanged input as the call just before it: the
+    /// activations are not quantised again when that call left them in the
+    /// scratch buffers. A caller must not write `x` or run another projection
+    /// between the two.
+    pub(super) fn project_again(
+        &self,
+        op: Op,
+        scratch: &mut GemmScratch,
+        weight: &Resident,
+        x: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        scratch.reuse.requested = true;
+        self.project(op, scratch, weight, x, out, n)
     }
 
     /// The reference's `tiled && quantBatchHiloAligned(...)`: a tensor-core
@@ -1151,7 +1200,7 @@ fn run_ffn_batch(
     let wide = n * ffn.width;
     let _ffn = nvtx_range!("L{index} ffn [{n} rows]");
     gemm.project(Op::GateUp, scratch, &ffn.up, normed, up, n)?;
-    gemm.project(Op::GateUp, scratch, &ffn.gate, normed, ffn_gate, n)?;
+    gemm.project_again(Op::GateUp, scratch, &ffn.gate, normed, ffn_gate, n)?;
     let range = span!(
         cuda,
         Op::Activation,
@@ -1604,9 +1653,9 @@ fn run_attention_batch(
     } else {
         gemm.project(Op::QkvProj, scratch, &attention.wq, normed, q, n)?;
     }
-    gemm.project(Op::QkvProj, scratch, wk, normed, k, n)?;
+    gemm.project_again(Op::QkvProj, scratch, wk, normed, k, n)?;
     match &attention.wv {
-        Some(wv) => gemm.project(Op::QkvProj, scratch, wv, normed, v, n)?,
+        Some(wv) => gemm.project_again(Op::QkvProj, scratch, wv, normed, v, n)?,
         None if attention.value_from_key => {
             v.copy_device_range(cuda, v, 0, k, 0, n * kv_stride)?;
         }

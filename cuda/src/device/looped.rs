@@ -2460,6 +2460,7 @@ impl LoopedBatch {
             xsc: cuda.alloc_f32(cap * blocks)?,
             xq2: cuda.alloc_i8(cap * blocks * 32)?,
             xsc2: cuda.alloc_f32(cap * blocks)?,
+            reuse: Default::default(),
         };
 
         Ok(Self {
