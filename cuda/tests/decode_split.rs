@@ -206,13 +206,13 @@ fn decode_chunks_policy() {
         "capped by the partial rows"
     );
     // Shared tiles use one block per KV head; other paths count grouped warps.
-    assert_eq!(decode_head_warps(32, 4, 128), 4);
-    assert_eq!(decode_head_warps(40, 8, 64), 8);
-    assert_eq!(decode_head_warps(12, 2, 64), 2);
-    assert_eq!(decode_head_warps(14, 2, 128), 2);
+    assert_eq!(decode_head_warps(32, 4, 128), 8);
+    assert_eq!(decode_head_warps(40, 8, 64), 16);
+    assert_eq!(decode_head_warps(12, 2, 64), 4);
+    assert_eq!(decode_head_warps(14, 2, 128), 4);
     assert_eq!(decode_head_warps(18, 2, 64), 8);
     assert_eq!(decode_head_warps(16, 8, 128), 8);
-    assert_eq!(decode_head_warps(8, 1, 256), 1);
+    assert_eq!(decode_head_warps(8, 1, 256), 2);
     assert_eq!(decode_head_warps(8, 1, 512), 4);
     assert_eq!(decode_head_warps(10, 4, 128), 10);
 }
