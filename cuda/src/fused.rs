@@ -1,0 +1,835 @@
+//! Decode-time kernels that fuse short elementwise launch chains.
+//!
+//! A decode token runs hundreds of kernels that each move a few kilobytes, so
+//! the time is launch and tail latency, not bandwidth. Each function here
+//! replaces a fixed sequence of the plain kernels with one launch that applies
+//! the same arithmetic.
+
+use crate::ffi;
+use crate::{Cuda, CudaError, DeviceBuffer, check, dim};
+
+unsafe extern "C" {
+    #[allow(clippy::too_many_arguments)]
+    fn mantleCudaDecodeResidualRmsNorm(
+        x: *mut f32,
+        branch: *const f32,
+        post_w: *const f32,
+        norm_w: *const f32,
+        out: *mut f32,
+        xq: *mut i8,
+        xs: *mut f32,
+        n: i32,
+        quant_cols: i32,
+        eps: f32,
+        res_scale: f32,
+        round_x: i32,
+        round_norm: i32,
+        stream: ffi::CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn mantleCudaDecodeQkPrep(
+        q_in: *const f32,
+        k_in: *const f32,
+        q_out: *mut f32,
+        k_out: *mut f32,
+        q_bias: *const f32,
+        k_bias: *const f32,
+        q_w: *const f32,
+        k_w: *const f32,
+        inv_freq: *const f64,
+        pos: i32,
+        rope_scale: f32,
+        head_dim: i32,
+        half: i32,
+        n_heads_q: i32,
+        n_heads_k: i32,
+        eps: f32,
+        stream: ffi::CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn mantleCudaDecodeEmbedGather(
+        out: *mut f32,
+        data: *const std::ffi::c_void,
+        scales: *const std::ffi::c_void,
+        sub_scales: *const std::ffi::c_void,
+        format: i32,
+        row: i32,
+        cols: i32,
+        stride: i32,
+        blocks_per_row: i32,
+        multiplier: f32,
+        mu_p: f32,
+        stream: ffi::CudaStream,
+    ) -> i32;
+    fn mantleCudaDecodeActMulQuant(
+        gate: *const f32,
+        up: *const f32,
+        out: *mut f32,
+        xq: *mut i8,
+        xs: *mut f32,
+        n: i32,
+        act: i32,
+        stream: ffi::CudaStream,
+    ) -> i32;
+}
+
+/// Where a norm leaves the int8 activation blocks the next matvecs read.
+pub struct QuantTarget<'a> {
+    pub xq: &'a mut DeviceBuffer,
+    pub xs: &'a mut DeviceBuffer,
+    /// Width the consuming matvec quantizes (its `cols`).
+    pub cols: usize,
+}
+
+/// `x += scale * postnorm(branch)`, then `out = rmsnorm(x) * norm_weight`, then
+/// optionally the int8 blocks of `out`.
+pub struct ResidualRmsNorm<'a> {
+    pub x: &'a mut DeviceBuffer,
+    /// The branch to add into `x`; `None` is a plain norm of `x`.
+    pub branch: Option<&'a DeviceBuffer>,
+    /// Sandwich norm applied to `branch` before the add.
+    pub post_weight: Option<&'a DeviceBuffer>,
+    /// Applied to the (post-normed) branch before the add; `1.0` is none.
+    pub scale: f32,
+    pub norm_weight: &'a DeviceBuffer,
+    pub out: &'a mut DeviceBuffer,
+    pub quant: Option<QuantTarget<'a>>,
+    pub eps: f32,
+    pub n: usize,
+    /// Round `x` to BF16 after the add.
+    pub round_x: bool,
+    /// Round `out` to BF16 before it is quantized.
+    pub round_norm: bool,
+}
+
+impl ResidualRmsNorm<'_> {
+    pub fn run(self, cuda: &Cuda) -> Result<(), CudaError> {
+        const OP: &str = "mantleCudaDecodeResidualRmsNorm";
+        let n = self.n;
+        let n_cuda = dim(OP, "n", n)?;
+        self.x.require_len(n, OP)?;
+        self.out.require_len(n, OP)?;
+        self.norm_weight.require_len(n, OP)?;
+        let branch = match self.branch {
+            Some(branch) => {
+                branch.require_len(n, OP)?;
+                branch.f32_const(OP)?
+            }
+            None => std::ptr::null(),
+        };
+        let post = match self.post_weight {
+            Some(weight) => {
+                weight.require_len(n, OP)?;
+                weight.f32_const(OP)?
+            }
+            None => std::ptr::null(),
+        };
+        let (xq, xs, quant_cols) = match self.quant {
+            Some(target) => {
+                let cols = dim(OP, "quant_cols", target.cols)?;
+                target.xq.require_len(target.cols.div_ceil(32) * 32, OP)?;
+                target.xs.require_len(target.cols.div_ceil(32), OP)?;
+                (target.xq.i8_ptr(OP)?, target.xs.f32_ptr(OP)?, cols)
+            }
+            None => (std::ptr::null_mut(), std::ptr::null_mut(), 0),
+        };
+        // SAFETY: every buffer covers `n` elements (or the quantized block
+        // count), the optional pointers are null or valid, and the stream is
+        // live.
+        check(
+            unsafe {
+                mantleCudaDecodeResidualRmsNorm(
+                    self.x.f32_ptr(OP)?,
+                    branch,
+                    post,
+                    self.norm_weight.f32_const(OP)?,
+                    self.out.f32_ptr(OP)?,
+                    xq,
+                    xs,
+                    n_cuda,
+                    quant_cols,
+                    self.eps,
+                    self.scale,
+                    i32::from(self.round_x),
+                    i32::from(self.round_norm),
+                    cuda.stream,
+                )
+            },
+            OP,
+        )
+    }
+}
+
+/// One side (Q or K) of [`QkPrep`].
+pub struct QkSide<'a> {
+    pub input: &'a DeviceBuffer,
+    pub output: &'a mut DeviceBuffer,
+    pub bias: Option<&'a DeviceBuffer>,
+    pub norm_weight: Option<&'a DeviceBuffer>,
+    pub heads: usize,
+}
+
+/// Bias, per-head RMSNorm and RoPE of the Q heads and the optional K heads in
+/// one launch. The inputs are left intact and the results land in the outputs.
+pub struct QkPrep<'a> {
+    pub q: QkSide<'a>,
+    pub k: Option<QkSide<'a>>,
+    pub head_dim: usize,
+    /// Rotated element pairs per head; `0` skips RoPE.
+    pub rope_half: usize,
+    pub inv_freq: &'a DeviceBuffer,
+    pub pos: usize,
+    pub rope_scale: f32,
+    pub eps: f32,
+}
+
+impl QkPrep<'_> {
+    pub fn run(self, cuda: &Cuda) -> Result<(), CudaError> {
+        const OP: &str = "mantleCudaDecodeQkPrep";
+        let head_dim = self.head_dim;
+        let head_dim_cuda = dim(OP, "head_dim", head_dim)?;
+        let pos = i32::try_from(self.pos)
+            .map_err(|_| CudaError::invalid(OP, format!("pos {} does not fit", self.pos)))?;
+        let half = i32::try_from(self.rope_half)
+            .map_err(|_| CudaError::invalid(OP, "rope_half does not fit"))?;
+        let inv_freq = if self.rope_half > 0 {
+            self.inv_freq.require_len(self.rope_half, OP)?;
+            self.inv_freq.f64_const(OP)?
+        } else {
+            std::ptr::null()
+        };
+        let QkPrep { q, k, .. } = self;
+        let q_total = q.heads * head_dim;
+        q.input.require_len(q_total, OP)?;
+        q.output.require_len(q_total, OP)?;
+        let side = |bias: Option<&DeviceBuffer>, total: usize| match bias {
+            Some(bias) => bias
+                .require_len(total, OP)
+                .and_then(|()| bias.f32_const(OP)),
+            None => Ok(std::ptr::null()),
+        };
+        let weight = |weight: Option<&DeviceBuffer>| match weight {
+            Some(weight) => weight
+                .require_len(head_dim, OP)
+                .and_then(|()| weight.f32_const(OP)),
+            None => Ok(std::ptr::null()),
+        };
+        let q_bias = side(q.bias, q_total)?;
+        let q_w = weight(q.norm_weight)?;
+        let q_in = q.input.f32_const(OP)?;
+        let q_out = q.output.f32_ptr(OP)?;
+        let n_heads_q = dim(OP, "n_heads_q", q.heads)?;
+        let (k_in, k_out, k_bias, k_w, n_heads_k) = match k {
+            Some(k) => {
+                let total = k.heads * head_dim;
+                k.input.require_len(total, OP)?;
+                k.output.require_len(total, OP)?;
+                (
+                    k.input.f32_const(OP)?,
+                    k.output.f32_ptr(OP)?,
+                    side(k.bias, total)?,
+                    weight(k.norm_weight)?,
+                    dim(OP, "n_heads_k", k.heads)?,
+                )
+            }
+            None => (
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            ),
+        };
+        // SAFETY: the Q and K buffers cover their head-major lengths, the
+        // weights cover `head_dim`, the biases their side's length, the
+        // frequency table `rope_half`, and the stream is live.
+        check(
+            unsafe {
+                mantleCudaDecodeQkPrep(
+                    q_in,
+                    k_in,
+                    q_out,
+                    k_out,
+                    q_bias,
+                    k_bias,
+                    q_w,
+                    k_w,
+                    inv_freq,
+                    pos,
+                    self.rope_scale,
+                    head_dim_cuda,
+                    half,
+                    n_heads_q,
+                    n_heads_k,
+                    self.eps,
+                    cuda.stream,
+                )
+            },
+            OP,
+        )
+    }
+}
+
+/// The gated activation of an FFN, `out = act(gate) * up`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GatedActivation {
+    Silu,
+    Gelu,
+}
+
+/// `out = act(gate) * up` over `n` values, then the int8 blocks of `out`.
+pub fn act_mul_quantize(
+    cuda: &Cuda,
+    activation: GatedActivation,
+    out: &mut DeviceBuffer,
+    gate: &DeviceBuffer,
+    up: &DeviceBuffer,
+    quant: QuantTarget<'_>,
+    n: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaDecodeActMulQuant";
+    let n_cuda = dim(OP, "n", n)?;
+    out.require_len(n, OP)?;
+    gate.require_len(n, OP)?;
+    up.require_len(n, OP)?;
+    quant.xq.require_len(n.div_ceil(32) * 32, OP)?;
+    quant.xs.require_len(n.div_ceil(32), OP)?;
+    let act = match activation {
+        GatedActivation::Silu => 1,
+        GatedActivation::Gelu => 2,
+    };
+    // SAFETY: the activation buffers cover `n` values, the quantized buffers
+    // cover its block count, and the stream is live.
+    check(
+        unsafe {
+            mantleCudaDecodeActMulQuant(
+                gate.f32_const(OP)?,
+                up.f32_const(OP)?,
+                out.f32_ptr(OP)?,
+                quant.xq.i8_ptr(OP)?,
+                quant.xs.f32_ptr(OP)?,
+                n_cuda,
+                act,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// How an embedding table is stored on the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbeddingFormat {
+    Bf16,
+    F32,
+    /// int8 codes (32 per block) with one f32 scale per block.
+    CachedInt8,
+    /// The raw k4 payload: packed nibbles, f16 super scales, u8 sub scales.
+    K4,
+}
+
+/// A resident embedding table: the buffers in their stored form.
+pub struct EmbeddingTable<'a> {
+    pub format: EmbeddingFormat,
+    pub data: &'a DeviceBuffer,
+    /// f32 block scales (cached int8) or f16 super scales (k4).
+    pub scales: Option<&'a DeviceBuffer>,
+    /// k4 sub scales.
+    pub sub_scales: Option<&'a DeviceBuffer>,
+    pub rows: usize,
+    pub cols: usize,
+    /// Elements per row of a dense table.
+    pub stride: usize,
+    pub blocks_per_row: usize,
+}
+
+/// Dequantizes row `token` of `table` into `out[..cols]`, applying each
+/// multiplier that is not `1.0` as its own rounding.
+pub fn embed_gather(
+    cuda: &Cuda,
+    table: &EmbeddingTable<'_>,
+    token: usize,
+    out: &mut DeviceBuffer,
+    multiplier: f32,
+    mu_p: f32,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaDecodeEmbedGather";
+    if token >= table.rows {
+        return Err(CudaError::invalid(
+            OP,
+            format!("token {token} is outside {} rows", table.rows),
+        ));
+    }
+    out.require_len(table.cols, OP)?;
+    let missing = |what: &str| CudaError::invalid(OP, format!("{what} is required"));
+    let (data, scales, sub_scales, format): (_, _, _, i32) = match table.format {
+        EmbeddingFormat::Bf16 => (
+            table.data.u16_const(OP)?.cast(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        ),
+        EmbeddingFormat::F32 => (
+            table.data.f32_const(OP)?.cast(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        ),
+        EmbeddingFormat::CachedInt8 => (
+            table.data.i8_const(OP)?.cast(),
+            table
+                .scales
+                .ok_or_else(|| missing("scales"))?
+                .f32_const(OP)?
+                .cast(),
+            std::ptr::null(),
+            2,
+        ),
+        EmbeddingFormat::K4 => (
+            table.data.u8_const(OP)?.cast(),
+            table
+                .scales
+                .ok_or_else(|| missing("super scales"))?
+                .u16_const(OP)?
+                .cast(),
+            table
+                .sub_scales
+                .ok_or_else(|| missing("sub scales"))?
+                .u8_const(OP)?
+                .cast(),
+            3,
+        ),
+    };
+    // SAFETY: the table buffers were sized for `rows` rows of this format when
+    // the weight was uploaded, `token < rows`, `out` holds `cols` floats, and
+    // the stream is live.
+    check(
+        unsafe {
+            mantleCudaDecodeEmbedGather(
+                out.f32_ptr(OP)?,
+                data,
+                scales,
+                sub_scales,
+                format,
+                dim(OP, "token", token + 1)? - 1,
+                dim(OP, "cols", table.cols)?,
+                dim(OP, "stride", table.stride.max(1))?,
+                dim(OP, "blocks_per_row", table.blocks_per_row.max(1))?,
+                multiplier,
+                mu_p,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        add_vectors, apply_rope_inplace, apply_rope_pair, gelu_mul_n, quant_decode_quantize_x,
+        rmsnorm, rmsnorm_rows, rmsnorm_rows_pair, round_bf16_n, scale_f32_in_place, silu_mul_n,
+    };
+
+    fn device() -> Option<Cuda> {
+        match Cuda::new() {
+            Ok(cuda) => Some(cuda),
+            Err(error) if error.is_unavailable() => {
+                mantle_testkit::skip!("skipping fused decode test: {error}");
+                None
+            }
+            Err(error) => panic!("CUDA device exists but initialization failed: {error}"),
+        }
+    }
+
+    /// Deterministic values in roughly `[-scale, scale]`, with a few large ones
+    /// so the quantiser sees blocks with different peaks.
+    fn values(len: usize, seed: u32, scale: f32) -> Vec<f32> {
+        let mut state = seed.wrapping_mul(2654435761).wrapping_add(12345);
+        (0..len)
+            .map(|i| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let unit = (state >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0;
+                let spike = if i % 97 == 0 { 8.0 } else { 1.0 };
+                unit * scale * spike
+            })
+            .collect()
+    }
+
+    fn upload(cuda: &Cuda, data: &[f32]) -> DeviceBuffer {
+        cuda.alloc_from(data).expect("upload")
+    }
+
+    fn read(cuda: &Cuda, buffer: &DeviceBuffer) -> Vec<f32> {
+        let mut out = vec![0.0; buffer.len()];
+        buffer.download(cuda, &mut out).expect("download");
+        out
+    }
+
+    fn read_i8(cuda: &Cuda, buffer: &DeviceBuffer) -> Vec<i8> {
+        let mut out = vec![0; buffer.len()];
+        buffer.download_i8(cuda, &mut out).expect("download");
+        out
+    }
+
+    /// Largest `|a - b| / (|b| + floor)`.
+    fn max_rel(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| (a - b).abs() / (b.abs() + 1e-3))
+            .fold(0.0, f32::max)
+    }
+
+    /// The int8 blocks and scales agree exactly.
+    fn assert_quant_close(
+        cuda: &Cuda,
+        got: (&DeviceBuffer, &DeviceBuffer),
+        want: (&DeviceBuffer, &DeviceBuffer),
+        cols: usize,
+    ) {
+        let (gq, wq) = (read_i8(cuda, got.0), read_i8(cuda, want.0));
+        let blocks = cols.div_ceil(32);
+        let (gs, ws) = (read(cuda, got.1), read(cuda, want.1));
+        assert!(
+            max_rel(&gs[..blocks], &ws[..blocks]) == 0.0,
+            "scales differ"
+        );
+        let worst = gq[..cols]
+            .iter()
+            .zip(&wq[..cols])
+            .map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(worst == 0, "int8 codes differ by {worst}");
+    }
+
+    struct Case {
+        post: bool,
+        scale: f32,
+        round_x: bool,
+        round_norm: bool,
+        quant: bool,
+        branch: bool,
+    }
+
+    fn check_residual_rmsnorm(cuda: &Cuda, n: usize, case: &Case) {
+        let eps = 1e-5;
+        let x0 = values(n, 1, 1.5);
+        let branch = values(n, 2, 0.7);
+        let post_w = values(n, 3, 0.5)
+            .iter()
+            .map(|v| v + 1.0)
+            .collect::<Vec<_>>();
+        let norm_w = values(n, 4, 0.5)
+            .iter()
+            .map(|v| v + 1.0)
+            .collect::<Vec<_>>();
+        let cols = n;
+        let blocks = cols.div_ceil(32);
+
+        // Unfused sequence, as the decode loop ran it before fusion.
+        let mut x_ref = upload(cuda, &x0);
+        let mut norm_ref = cuda.alloc_f32(n).unwrap();
+        let mut xq_ref = cuda.alloc_i8(blocks * 32).unwrap();
+        let mut xs_ref = cuda.alloc_f32(blocks).unwrap();
+        let (b_dev, post_dev, norm_dev) = (
+            upload(cuda, &branch),
+            upload(cuda, &post_w),
+            upload(cuda, &norm_w),
+        );
+        if case.branch {
+            let mut b = upload(cuda, &branch);
+            if case.post {
+                let mut tmp = cuda.alloc_f32(n).unwrap();
+                rmsnorm(cuda, &mut tmp, &b_dev, &post_dev, eps).unwrap();
+                b = tmp;
+            }
+            if case.scale != 1.0 {
+                scale_f32_in_place(cuda, &mut b, case.scale).unwrap();
+            }
+            add_vectors(cuda, &mut x_ref, &b).unwrap();
+            if case.round_x {
+                round_bf16_n(cuda, &mut x_ref, n).unwrap();
+            }
+        }
+        rmsnorm(cuda, &mut norm_ref, &x_ref, &norm_dev, eps).unwrap();
+        if case.round_norm {
+            round_bf16_n(cuda, &mut norm_ref, n).unwrap();
+        }
+        if case.quant {
+            quant_decode_quantize_x(cuda, &mut xq_ref, &mut xs_ref, &norm_ref, cols, blocks)
+                .unwrap();
+        }
+
+        // Fused.
+        let mut x = upload(cuda, &x0);
+        let mut norm = cuda.alloc_f32(n).unwrap();
+        let mut xq = cuda.alloc_i8(blocks * 32).unwrap();
+        let mut xs = cuda.alloc_f32(blocks).unwrap();
+        ResidualRmsNorm {
+            x: &mut x,
+            branch: case.branch.then_some(&b_dev),
+            post_weight: (case.branch && case.post).then_some(&post_dev),
+            scale: case.scale,
+            norm_weight: &norm_dev,
+            out: &mut norm,
+            quant: case.quant.then_some(QuantTarget {
+                xq: &mut xq,
+                xs: &mut xs,
+                cols,
+            }),
+            eps,
+            n,
+            round_x: case.round_x,
+            round_norm: case.round_norm,
+        }
+        .run(cuda)
+        .unwrap();
+
+        let x_err = max_rel(&read(cuda, &x), &read(cuda, &x_ref));
+        let n_err = max_rel(&read(cuda, &norm), &read(cuda, &norm_ref));
+        // The norm reduces in the order of the standalone kernel, so the
+        // fused result is the unfused one bit for bit; BF16 rounding would turn
+        // any other order into a visible step.
+        assert!(
+            x_err == 0.0 && n_err == 0.0,
+            "n={n}: x {x_err}, norm {n_err}"
+        );
+        if case.quant {
+            assert_quant_close(cuda, (&xq, &xs), (&xq_ref, &xs_ref), cols);
+        }
+    }
+
+    #[test]
+    fn residual_rmsnorm_matches_the_unfused_sequence() {
+        let Some(cuda) = device() else { return };
+        for n in [96, 320, 2048, 2560, 4096] {
+            for (post, scale, round, quant, branch) in [
+                (false, 1.0, false, true, true),
+                (false, 0.22, false, true, true),
+                (true, 0.22, false, true, true),
+                (true, 1.0, true, true, true),
+                (false, 1.0, false, false, false),
+                (false, 1.0, false, true, false),
+                (false, 1.0, false, false, true),
+            ] {
+                check_residual_rmsnorm(
+                    &cuda,
+                    n,
+                    &Case {
+                        post,
+                        scale,
+                        round_x: round,
+                        round_norm: round,
+                        quant,
+                        branch,
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn act_mul_quantize_matches_activation_then_quantise() {
+        let Some(cuda) = device() else { return };
+        for n in [32, 100, 2048, 8192] {
+            for (fused_act, gelu) in [
+                (GatedActivation::Silu, false),
+                (GatedActivation::Gelu, true),
+            ] {
+                let gate = upload(&cuda, &values(n, 5, 2.0));
+                let up = upload(&cuda, &values(n, 6, 2.0));
+                let blocks = n.div_ceil(32);
+                let mut want = cuda.alloc_f32(n).unwrap();
+                if gelu {
+                    gelu_mul_n(&cuda, &mut want, &gate, &up, n).unwrap();
+                } else {
+                    silu_mul_n(&cuda, &mut want, &gate, &up, n).unwrap();
+                }
+                let mut xq_ref = cuda.alloc_i8(blocks * 32).unwrap();
+                let mut xs_ref = cuda.alloc_f32(blocks).unwrap();
+                quant_decode_quantize_x(&cuda, &mut xq_ref, &mut xs_ref, &want, n, blocks).unwrap();
+
+                let mut out = cuda.alloc_f32(n).unwrap();
+                let mut xq = cuda.alloc_i8(blocks * 32).unwrap();
+                let mut xs = cuda.alloc_f32(blocks).unwrap();
+                act_mul_quantize(
+                    &cuda,
+                    fused_act,
+                    &mut out,
+                    &gate,
+                    &up,
+                    QuantTarget {
+                        xq: &mut xq,
+                        xs: &mut xs,
+                        cols: n,
+                    },
+                    n,
+                )
+                .unwrap();
+                // Same expressions as the unfused kernels, so exact.
+                assert_eq!(read(&cuda, &out), read(&cuda, &want), "n={n} gelu={gelu}");
+                assert_eq!(read_i8(&cuda, &xq)[..n], read_i8(&cuda, &xq_ref)[..n]);
+                assert_eq!(read(&cuda, &xs), read(&cuda, &xs_ref));
+            }
+        }
+    }
+
+    struct PrepCase {
+        q_norm: bool,
+        k_norm: bool,
+        bias: bool,
+        rope_half: usize,
+        with_k: bool,
+        rope_scale: f32,
+    }
+
+    fn check_qk_prep(cuda: &Cuda, head_dim: usize, case: &PrepCase) {
+        let (hq, hk, eps, pos) = (8, 2, 1e-6, 1234);
+        let q_in = values(hq * head_dim, 7, 1.0);
+        let k_in = values(hk * head_dim, 8, 1.0);
+        let q_bias = values(hq * head_dim, 9, 0.3);
+        let k_bias = values(hk * head_dim, 10, 0.3);
+        let q_w: Vec<f32> = values(head_dim, 11, 0.4).iter().map(|v| v + 1.0).collect();
+        let k_w: Vec<f32> = values(head_dim, 12, 0.4).iter().map(|v| v + 1.0).collect();
+        let half = case.rope_half;
+        let inv_freq: Vec<f64> = (0..half.max(1))
+            .map(|i| 10000f64.powf(-(i as f64) / half.max(1) as f64))
+            .collect();
+        let inv_dev = cuda.alloc_from_f64(&inv_freq).unwrap();
+        let (qw_dev, kw_dev) = (upload(cuda, &q_w), upload(cuda, &k_w));
+        let (qb_dev, kb_dev) = (upload(cuda, &q_bias), upload(cuda, &k_bias));
+
+        // Unfused: bias in place, norm or copy, then RoPE.
+        let (mut q, mut k) = (upload(cuda, &q_in), upload(cuda, &k_in));
+        if case.bias {
+            crate::add_vectors_n(cuda, &mut q, &qb_dev, hq * head_dim).unwrap();
+            if case.with_k {
+                crate::add_vectors_n(cuda, &mut k, &kb_dev, hk * head_dim).unwrap();
+            }
+        }
+        let mut q_ref = cuda.alloc_f32(hq * head_dim).unwrap();
+        let mut k_ref = cuda.alloc_f32(hk * head_dim).unwrap();
+        match (case.q_norm, case.k_norm && case.with_k) {
+            (true, true) => rmsnorm_rows_pair(
+                cuda, &mut q_ref, &q, &qw_dev, &mut k_ref, &k, &kw_dev, eps, head_dim, hq, hk,
+            )
+            .unwrap(),
+            (qn, kn) => {
+                if qn {
+                    rmsnorm_rows(cuda, &mut q_ref, &q, &qw_dev, eps, head_dim, hq).unwrap();
+                } else {
+                    q.copy_device_range(cuda, &q_ref, 0, &q, 0, hq * head_dim)
+                        .unwrap();
+                }
+                if case.with_k {
+                    if kn {
+                        rmsnorm_rows(cuda, &mut k_ref, &k, &kw_dev, eps, head_dim, hk).unwrap();
+                    } else {
+                        k.copy_device_range(cuda, &k_ref, 0, &k, 0, hk * head_dim)
+                            .unwrap();
+                    }
+                }
+            }
+        }
+        if half > 0 {
+            if case.with_k {
+                apply_rope_pair(
+                    cuda,
+                    &mut q_ref,
+                    &mut k_ref,
+                    &inv_dev,
+                    pos as i32,
+                    case.rope_scale,
+                    head_dim,
+                    half,
+                    hq,
+                    hk,
+                )
+                .unwrap();
+            } else {
+                apply_rope_inplace(
+                    cuda,
+                    &mut q_ref,
+                    &inv_dev,
+                    pos as i32,
+                    case.rope_scale,
+                    head_dim,
+                    half,
+                    hq,
+                )
+                .unwrap();
+            }
+        }
+
+        // Fused.
+        let (q_src, k_src) = (upload(cuda, &q_in), upload(cuda, &k_in));
+        let mut q_out = cuda.alloc_f32(hq * head_dim).unwrap();
+        let mut k_out = cuda.alloc_f32(hk * head_dim).unwrap();
+        QkPrep {
+            q: QkSide {
+                input: &q_src,
+                output: &mut q_out,
+                bias: case.bias.then_some(&qb_dev),
+                norm_weight: case.q_norm.then_some(&qw_dev),
+                heads: hq,
+            },
+            k: case.with_k.then_some(QkSide {
+                input: &k_src,
+                output: &mut k_out,
+                bias: case.bias.then_some(&kb_dev),
+                norm_weight: case.k_norm.then_some(&kw_dev),
+                heads: hk,
+            }),
+            head_dim,
+            rope_half: half,
+            inv_freq: &inv_dev,
+            pos,
+            rope_scale: case.rope_scale,
+            eps,
+        }
+        .run(cuda)
+        .unwrap();
+
+        let q_err = max_rel(&read(cuda, &q_out), &read(cuda, &q_ref));
+        assert!(q_err == 0.0, "head_dim {head_dim}: q {q_err}");
+        if case.with_k {
+            let k_err = max_rel(&read(cuda, &k_out), &read(cuda, &k_ref));
+            assert!(k_err == 0.0, "head_dim {head_dim}: k {k_err}");
+        }
+        // The inputs are left intact, which the decode loop relies on.
+        assert_eq!(read(cuda, &q_src), q_in);
+    }
+
+    #[test]
+    fn qk_prep_matches_bias_norm_rope() {
+        let Some(cuda) = device() else { return };
+        for head_dim in [64, 128, 256] {
+            for (q_norm, k_norm, bias, rope_half, with_k, rope_scale) in [
+                (false, false, false, head_dim / 2, true, 1.0),
+                (true, true, false, head_dim / 2, true, 1.0),
+                (true, true, true, head_dim / 2, true, 1.0),
+                (true, false, false, head_dim / 2, true, 1.0),
+                (false, true, true, head_dim / 4, true, 1.0),
+                (true, false, true, head_dim / 2, false, 1.0),
+                (false, false, true, 0, true, 1.0),
+                (true, true, false, head_dim / 2, true, 1.3),
+            ] {
+                check_qk_prep(
+                    &cuda,
+                    head_dim,
+                    &PrepCase {
+                        q_norm,
+                        k_norm,
+                        bias,
+                        rope_half,
+                        with_k,
+                        rope_scale,
+                    },
+                );
+            }
+        }
+    }
+}

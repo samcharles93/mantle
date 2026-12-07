@@ -72,6 +72,22 @@ pub(super) fn rmsnorm(rows: usize, width: usize) -> Cost {
     Cost::traffic(f32_bytes(2 * rows * width + width))
 }
 
+/// A norm of `elements` values that also leaves int8 blocks of `quant` columns.
+pub(super) fn norm(elements: usize, quant: Option<usize>) -> Cost {
+    let norm = rmsnorm(1, elements);
+    match quant {
+        Some(cols) => norm.plus(Cost::quantize_activations(1, cols)),
+        None => norm,
+    }
+}
+
+/// The residual add and the norm after it in one launch, plus the activation
+/// quantise when `quant` is set. The norm reads the vector the add just wrote,
+/// so the fused launch moves less than the two costs summed.
+pub(super) fn residual_norm(elements: usize, post_norm: bool, quant: Option<usize>) -> Cost {
+    residual(elements, post_norm).plus(norm(elements, quant))
+}
+
 /// A residual add over `elements` values, preceded by the layer's post-norm
 /// when it has one.
 pub(super) fn residual(elements: usize, post_norm: bool) -> Cost {
@@ -139,4 +155,17 @@ pub(super) fn attention(
         4 * n_head * attention.head_dim * positions,
         compute,
     )
+}
+
+/// One embedding row gathered from a resident table and written as f32.
+pub(super) fn embed_gather(table: &Resident) -> Cost {
+    let blocks = table.cols.div_ceil(32);
+    let row = match table.layout {
+        ResidentLayout::DenseBf16 => 2 * table.cols,
+        ResidentLayout::DenseF32 => 4 * table.cols,
+        // Codes plus one scale per block; k4 reads 4-bit codes plus its scales.
+        ResidentLayout::CachedInt8 { .. } => table.cols + 4 * blocks,
+        _ => table.cols / 2 + 2 * blocks,
+    };
+    Cost::traffic(row + f32_bytes(table.cols))
 }

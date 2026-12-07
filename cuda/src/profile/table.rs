@@ -55,12 +55,17 @@ pub enum Op {
     RecurrentProj,
     /// Residual add, with its post-norm when the layer has one.
     Residual,
+    /// Residual add fused with the RMSNorm that follows it, and the activation
+    /// quantise when the next matvec reads one.
+    ResidualNorm,
     /// Block-attention residual and message gates of a looped decoder.
     BlockResidual,
     /// Gate and up projections.
     GateUp,
     /// The gated activation between gate/up and down.
     Activation,
+    /// The gated activation fused with the activation quantise ahead of down.
+    ActivationQuant,
     /// Down projection.
     Down,
     /// Routed (mixture-of-experts) FFN.
@@ -84,9 +89,11 @@ impl Op {
             Op::Recurrent => "recurrent block",
             Op::RecurrentProj => "recurrent proj",
             Op::Residual => "residual add",
+            Op::ResidualNorm => "residual add + rmsnorm",
             Op::BlockResidual => "block residual",
             Op::GateUp => "gate/up proj",
             Op::Activation => "activation",
+            Op::ActivationQuant => "activation + quantise",
             Op::Down => "down proj",
             Op::RoutedFfn => "routed ffn",
             Op::LmHead => "lm_head",

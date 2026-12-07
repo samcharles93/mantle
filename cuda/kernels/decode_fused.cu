@@ -1,0 +1,401 @@
+#include <cstdint>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include "rope.h"
+
+// Decode-time elementwise kernels that replace short launch chains. Each
+// reproduces the arithmetic of the kernels it replaces, one expression per
+// original rounding step, so a fused launch matches the unfused sequence to
+// within the reduction order of its norms.
+
+#define DF_WARP 32
+#define DF_QBLOCK 32
+
+// Sum of `v` over the block, returned to every thread, with the pairwise tree
+// the standalone RMSNorm kernels use, so a fused norm reproduces their result
+// bit for bit (a different order moves BF16-rounded activations across a
+// rounding boundary). `shmem` holds one float per thread, at most 256, and must
+// not be reused by another call.
+__device__ __forceinline__ float df_block_sum(float v, float *shmem) {
+  const int tid = threadIdx.x;
+  shmem[tid] = v;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s >= DF_WARP; s >>= 1) {
+    if (tid < s)
+      shmem[tid] += shmem[tid + s];
+    __syncthreads();
+  }
+  // The last five levels pair lane l with lane l + s inside one warp, which
+  // is what a shuffle down does, without a barrier per level. Every warp
+  // repeats it so each thread has the total.
+  float total = shmem[tid & (DF_WARP - 1)];
+#pragma unroll
+  for (int s = DF_WARP / 2; s > 0; s >>= 1)
+    total += __shfl_down_sync(0xffffffffu, total, s);
+  return __shfl_sync(0xffffffffu, total, 0);
+}
+
+// The block size the standalone RMSNorm kernels pick for a vector of `n`.
+static __host__ int df_norm_threads(int n) {
+  if (n < 128)
+    return 64;
+  if (n < 256)
+    return 128;
+  return 256;
+}
+
+__device__ __forceinline__ float df_round_bf16(float value) {
+  const unsigned int bits = __float_as_uint(value);
+  const unsigned int lsb = (bits >> 16) & 1;
+  return __uint_as_float((bits + 0x7FFFu + lsb) & 0xFFFF0000u);
+}
+
+// One warp quantizes one 32-element block exactly as
+// quant_decode_quantize_x_kernel does: d = amax / 127, code = round(x / d).
+__device__ __forceinline__ void df_quantize_block(float value, int valid,
+                                                  int lane, int8_t *xq,
+                                                  float *xs, int blk) {
+  float amax = fabsf(valid ? value : 0.0f);
+#pragma unroll
+  for (int offset = DF_WARP / 2; offset > 0; offset >>= 1)
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+  const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+  int quantized = 0;
+  if (d > 0.0f && valid) {
+    const float scaled = value * (1.0f / d);
+    quantized = __float2int_rn(scaled);
+    quantized = max(-127, min(127, quantized));
+  }
+  if (valid)
+    xq[static_cast<size_t>(blk) * DF_QBLOCK + lane] =
+        static_cast<int8_t>(quantized);
+  if (lane == 0)
+    xs[blk] = d;
+}
+
+// x += scale * postnorm(branch); out = rmsnorm(x) * w; optionally the int8
+// blocks the following matvecs read.
+//
+// `branch` null skips the residual (a plain norm). `post_w` null skips the
+// sandwich norm on the branch. `xq` null skips the quantise; `quant_cols` is
+// the width the consumer quantizes. One block does the whole vector, with each
+// thread holding its K elements in registers across the reductions. Element
+// i = tid + k * blockDim, so for a fixed k one warp owns 32 consecutive
+// elements, which is exactly one int8 block: the quantise needs only warp
+// shuffles.
+template <int K>
+__global__ void df_residual_rmsnorm_kernel(
+    float *__restrict__ x, const float *__restrict__ branch,
+    const float *__restrict__ post_w, const float *__restrict__ norm_w,
+    float *__restrict__ out, int8_t *__restrict__ xq, float *__restrict__ xs,
+    int n, int quant_cols, float eps, float res_scale, int round_x,
+    int round_norm) {
+  __shared__ float red_post[256];
+  __shared__ float red_norm[256];
+  const int tid = threadIdx.x;
+  const int lane = tid & (DF_WARP - 1);
+  const int warp = tid / DF_WARP;
+  const int warps = blockDim.x / DF_WARP;
+
+  float v[K];
+#pragma unroll
+  for (int k = 0; k < K; ++k) {
+    const int i = tid + k * blockDim.x;
+    v[k] = i < n ? x[i] : 0.0f;
+  }
+
+  if (branch) {
+    float b[K];
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+      const int i = tid + k * blockDim.x;
+      b[k] = i < n ? branch[i] : 0.0f;
+    }
+    if (post_w) {
+      float sum_sq = 0.0f;
+#pragma unroll
+      for (int k = 0; k < K; ++k)
+        sum_sq += b[k] * b[k];
+      const float total = df_block_sum(sum_sq, red_post);
+      const float branch_scale = rsqrtf(total / float(n) + eps);
+#pragma unroll
+      for (int k = 0; k < K; ++k) {
+        const int i = tid + k * blockDim.x;
+        if (i < n)
+          b[k] = b[k] * branch_scale * post_w[i];
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+      const int i = tid + k * blockDim.x;
+      if (i < n) {
+        float t = b[k];
+        if (res_scale != 1.0f)
+          t = __fmul_rn(t, res_scale);
+        t = __fadd_rn(v[k], t);
+        if (round_x)
+          t = df_round_bf16(t);
+        v[k] = t;
+        x[i] = t;
+      }
+    }
+  }
+
+  float sum_sq = 0.0f;
+#pragma unroll
+  for (int k = 0; k < K; ++k)
+    sum_sq += v[k] * v[k];
+  const float total = df_block_sum(sum_sq, red_norm);
+  const float scale = rsqrtf(total / float(n) + eps);
+
+#pragma unroll
+  for (int k = 0; k < K; ++k) {
+    const int i = tid + k * blockDim.x;
+    float o = 0.0f;
+    if (i < n) {
+      o = v[k] * scale * norm_w[i];
+      if (round_norm)
+        o = df_round_bf16(o);
+      out[i] = o;
+    }
+    if (xq) {
+      const int blk = warp + k * warps;
+      if (blk * DF_QBLOCK < quant_cols)
+        df_quantize_block(o, i < quant_cols, lane, xq, xs, blk);
+    }
+  }
+}
+
+// Bias, per-head RMSNorm and RoPE for the Q heads and (when n_heads_k > 0) the
+// K heads, one block per head. Q and K are read from the projection buffers
+// and written to the normalised ones, so the projections stay intact.
+// Null weights skip the norm; null biases skip the bias.
+__global__ void df_qk_prep_kernel(
+    const float *__restrict__ q_in, const float *__restrict__ k_in,
+    float *__restrict__ q_out, float *__restrict__ k_out,
+    const float *__restrict__ q_bias, const float *__restrict__ k_bias,
+    const float *__restrict__ q_w, const float *__restrict__ k_w,
+    const double *__restrict__ inv_freq, int pos, float rope_scale,
+    int head_dim, int half, int n_heads_q, float eps) {
+  __shared__ float red[256];
+  const int tid = threadIdx.x;
+  const int head = blockIdx.x;
+  const float *src;
+  float *dst;
+  const float *bias;
+  const float *w;
+  int h;
+  if (head < n_heads_q) {
+    src = q_in;
+    dst = q_out;
+    bias = q_bias;
+    w = q_w;
+    h = head;
+  } else {
+    src = k_in;
+    dst = k_out;
+    bias = k_bias;
+    w = k_w;
+    h = head - n_heads_q;
+  }
+  const size_t base = static_cast<size_t>(h) * head_dim;
+
+  float sum_sq = 0.0f;
+  for (int i = tid; i < head_dim; i += blockDim.x) {
+    float v = src[base + i];
+    if (bias)
+      v = __fadd_rn(v, bias[base + i]);
+    dst[base + i] = v;
+    sum_sq += v * v;
+  }
+  if (w) {
+    const float total = df_block_sum(sum_sq, red);
+    const float scale = rsqrtf(total / float(head_dim) + eps);
+    for (int i = tid; i < head_dim; i += blockDim.x)
+      dst[base + i] = dst[base + i] * scale * w[i];
+  }
+
+  if (half > 0) {
+    __syncthreads();
+    float *xh = dst + base;
+    for (int i = tid; i < half; i += blockDim.x) {
+      float c, s;
+      rope_sincosf(static_cast<double>(pos), inv_freq[i], &s, &c);
+      c *= rope_scale;
+      s *= rope_scale;
+      const float x0 = xh[i];
+      const float x1 = xh[i + half];
+      xh[i] = x0 * c - x1 * s;
+      xh[i + half] = x0 * s + x1 * c;
+    }
+  }
+}
+
+// out[i] = act(gate[i]) * up[i], then the int8 blocks of `out`. One warp per
+// 32-element block. act: 1 silu, 2 gelu, with the expressions of
+// silu_mul_f32_kernel and gelu_mul_f32_kernel.
+__global__ void df_act_mul_quant_kernel(const float *__restrict__ gate,
+                                        const float *__restrict__ up,
+                                        float *__restrict__ out,
+                                        int8_t *__restrict__ xq,
+                                        float *__restrict__ xs, int n,
+                                        int act) {
+  const int lane = threadIdx.x & (DF_WARP - 1);
+  const int blk = blockIdx.x * (blockDim.x / DF_WARP) + threadIdx.x / DF_WARP;
+  const int idx = blk * DF_QBLOCK + lane;
+  const int valid = idx < n;
+  float value = 0.0f;
+  if (valid) {
+    const float g = gate[idx];
+    const float u = up[idx];
+    if (act == 1) {
+      const float s = 1.0f / (1.0f + __expf(-g));
+      value = (g * s) * u;
+    } else {
+      const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+      const float a = 0.5f * g *
+                      (1.0f + static_cast<float>(tanh(static_cast<double>(inner))));
+      value = a * u;
+    }
+    out[idx] = value;
+  }
+  if (blk * DF_QBLOCK < n)
+    df_quantize_block(value, valid, lane, xq, xs, blk);
+}
+
+// Dequantizes one embedding row to f32 and applies the model's embedding
+// multipliers, each as its own rounding (1.0 skips). format: 0 bf16, 1 f32,
+// 2 cached int8 codes with f32 block scales, 3 raw k4. The arithmetic is the
+// host `dequantize_row` one, `code * scale` in f32.
+__global__ void df_embed_gather_kernel(float *__restrict__ out,
+                                       const void *__restrict__ data,
+                                       const void *__restrict__ scales,
+                                       const void *__restrict__ sub_scales,
+                                       int format, int row, int cols,
+                                       int stride, int blocks_per_row,
+                                       float multiplier, float mu_p) {
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (col >= cols)
+    return;
+  const size_t r = static_cast<size_t>(row);
+  const int block = col >> 5;
+  const int in_block = col & 31;
+  float v;
+  if (format == 0) {
+    const uint16_t raw = static_cast<const uint16_t *>(data)[r * stride + col];
+    v = __uint_as_float(static_cast<uint32_t>(raw) << 16);
+  } else if (format == 1) {
+    v = static_cast<const float *>(data)[r * stride + col];
+  } else if (format == 2) {
+    const size_t blk = r * blocks_per_row + block;
+    const int8_t code = static_cast<const int8_t *>(data)[blk * 32 + in_block];
+    v = static_cast<float>(code) * static_cast<const float *>(scales)[blk];
+  } else {
+    const size_t blk = r * blocks_per_row + block;
+    const size_t super_row = r * ((blocks_per_row + 7) / 8);
+    const float super_scale = __half2float(
+        __ushort_as_half(static_cast<const uint16_t *>(scales)[super_row + block / 8]));
+    const uint8_t u6 = static_cast<const uint8_t *>(sub_scales)[blk] & 0x3F;
+    if (super_scale == 0.0f || u6 == 0) {
+      v = 0.0f;
+    } else {
+      const float s = super_scale * (static_cast<float>(u6) * (1.0f / 32.0f));
+      const uint8_t packed =
+          static_cast<const uint8_t *>(data)[blk * 16 + (in_block >> 1)];
+      const uint8_t nib = (in_block & 1) ? (packed >> 4) : (packed & 0x0F);
+      const int code = nib < 8 ? static_cast<int>(nib) : static_cast<int>(nib) - 16;
+      v = static_cast<float>(code) * s;
+    }
+  }
+  if (multiplier != 1.0f)
+    v = __fmul_rn(v, multiplier);
+  if (mu_p != 1.0f)
+    v = __fmul_rn(v, mu_p);
+  out[col] = v;
+}
+
+extern "C" {
+
+int mantleCudaDecodeResidualRmsNorm(
+    float *x, const float *branch, const float *post_w, const float *norm_w,
+    float *out, int8_t *xq, float *xs, int n, int quant_cols, float eps,
+    float res_scale, int round_x, int round_norm, cudaStream_t stream) {
+  if (!x || !norm_w || !out || n <= 0 || (xq && (!xs || quant_cols <= 0 ||
+                                                 quant_cols > n)))
+    return cudaErrorInvalidValue;
+  const int threads = df_norm_threads(n);
+  const int per_thread = (n + threads - 1) / threads;
+#define DF_LAUNCH(K)                                                          \
+  df_residual_rmsnorm_kernel<K><<<1, threads, 0, stream>>>(                   \
+      x, branch, post_w, norm_w, out, xq, xs, n, quant_cols, eps, res_scale,  \
+      round_x, round_norm)
+  if (per_thread <= 1)
+    DF_LAUNCH(1);
+  else if (per_thread <= 2)
+    DF_LAUNCH(2);
+  else if (per_thread <= 4)
+    DF_LAUNCH(4);
+  else if (per_thread <= 8)
+    DF_LAUNCH(8);
+  else if (per_thread <= 16)
+    DF_LAUNCH(16);
+  else if (per_thread <= 32)
+    DF_LAUNCH(32);
+  else if (per_thread <= 64)
+    DF_LAUNCH(64);
+  else
+    return cudaErrorInvalidValue;
+#undef DF_LAUNCH
+  return static_cast<int>(cudaGetLastError());
+}
+
+int mantleCudaDecodeQkPrep(const float *q_in, const float *k_in, float *q_out,
+                           float *k_out, const float *q_bias,
+                           const float *k_bias, const float *q_w,
+                           const float *k_w, const double *inv_freq, int pos,
+                           float rope_scale, int head_dim, int half,
+                           int n_heads_q, int n_heads_k, float eps,
+                           cudaStream_t stream) {
+  if (!q_in || !q_out || head_dim <= 0 || n_heads_q <= 0 || n_heads_k < 0 ||
+      half < 0 || half * 2 > head_dim || (half > 0 && !inv_freq) ||
+      (n_heads_k > 0 && (!k_in || !k_out)))
+    return cudaErrorInvalidValue;
+  if (rope_scale == 0.0f)
+    rope_scale = 1.0f;
+  const int threads = df_norm_threads(head_dim);
+  df_qk_prep_kernel<<<static_cast<unsigned>(n_heads_q + n_heads_k), threads, 0,
+                      stream>>>(q_in, k_in, q_out, k_out, q_bias, k_bias, q_w,
+                                k_w, inv_freq, pos, rope_scale, head_dim, half,
+                                n_heads_q, eps);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int mantleCudaDecodeActMulQuant(const float *gate, const float *up, float *out,
+                                int8_t *xq, float *xs, int n, int act,
+                                cudaStream_t stream) {
+  if (!gate || !up || !out || !xq || !xs || n <= 0 || (act != 1 && act != 2))
+    return cudaErrorInvalidValue;
+  const int blocks = (n + DF_QBLOCK - 1) / DF_QBLOCK;
+  const int warps_per_block = 8;
+  df_act_mul_quant_kernel<<<(blocks + warps_per_block - 1) / warps_per_block,
+                            warps_per_block * DF_WARP, 0, stream>>>(
+      gate, up, out, xq, xs, n, act);
+  return static_cast<int>(cudaGetLastError());
+}
+
+int mantleCudaDecodeEmbedGather(float *out, const void *data,
+                                const void *scales, const void *sub_scales,
+                                int format, int row, int cols, int stride,
+                                int blocks_per_row, float multiplier,
+                                float mu_p, cudaStream_t stream) {
+  if (!out || !data || row < 0 || cols <= 0 || format < 0 || format > 3 ||
+      (format >= 2 && !scales) || (format == 3 && !sub_scales))
+    return cudaErrorInvalidValue;
+  df_embed_gather_kernel<<<(cols + 255) / 256, 256, 0, stream>>>(
+      out, data, scales, sub_scales, format, row, cols, stride, blocks_per_row,
+      multiplier, mu_p);
+  return static_cast<int>(cudaGetLastError());
+}
+
+} // extern "C"

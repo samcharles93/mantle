@@ -2358,7 +2358,7 @@ fn run_looped_layer(
     }
     if !ran_routed {
         copy_d2d(cuda, &scratch.norm, 0, &ls.mlp_normed, 0, hidden)?;
-        run_ffn(cuda, blas, scratch, layer, hidden, mode, None)?;
+        run_ffn(cuda, blas, scratch, layer, hidden, mode, None, None)?;
     }
     drop(_p);
 
@@ -3672,7 +3672,7 @@ fn prefill_looped_layer(
                 row * hidden,
                 hidden,
             )?;
-            run_ffn(cuda, blas, scratch, layer, hidden, mode, None)?;
+            run_ffn(cuda, blas, scratch, layer, hidden, mode, None, None)?;
             copy_d2d(cuda, &batch.proj, row * hidden, &scratch.proj, 0, hidden)?;
         }
     }

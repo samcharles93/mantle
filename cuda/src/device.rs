@@ -45,9 +45,13 @@
 //! `HostRoutedFfn`). Each token moves one input row down and one output row up
 //! per routed layer; the experts never cross the bus.
 //!
-//! The token embedding is deliberately not resident: one row is produced on the
-//! host per token and queued to the device. That keeps quantized embedding
-//! tables off the device and costs one asynchronous 8 KiB copy per token.
+//! The token embedding table is resident in its stored format when it is tied
+//! to the output projection (it then costs nothing) or fits beside the
+//! requested context, and one row is gathered and dequantized on the device per
+//! token. Otherwise one row is produced on the host per token and queued to the
+//! device, which keeps a large table off the card at the cost of one
+//! asynchronous copy per token. The Gemma 4 per-layer table always stays on the
+//! host.
 //!
 //! # Synchronisation
 //!
@@ -100,16 +104,17 @@ use mcf::DType as ModelDType;
 use crate::graph::{CudaGraphExec, capture_graph};
 use crate::{
     AttentionSplits, Blas, Cuda, CudaError, DECODE_MAX_CHUNKS, DType, DeviceBuffer,
-    QuantActivation, QuantK4Segment, QuantSegment, QuantTableSegment, TableFormat, add_vectors,
-    add_vectors_n, apply_rope_inplace, apply_rope_pair, argmax_into_n, attention_inner_f16_cache,
+    EmbeddingFormat, EmbeddingTable, GatedActivation, QkPrep, QkSide, QuantActivation,
+    QuantK4Segment, QuantSegment, QuantTableSegment, QuantTarget, ResidualRmsNorm, TableFormat,
+    act_mul_quantize, add_vectors, add_vectors_n, argmax_into_n, attention_inner_f16_cache,
     attention_inner_mixed_cache, attn_gate_scale, convert_f32_to_bf16_n, deltanet_l2norm,
-    deltanet_recurrent, gelu_mul_n, logit_softcap, mamba_depthwise_conv, quant_decode_dp4a,
-    quant_decode_dp4a_multi, quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi,
+    deltanet_recurrent, embed_gather, gelu_mul_n, logit_softcap, mamba_depthwise_conv,
+    quant_decode_dp4a, quant_decode_dp4a_multi, quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi,
     quant_decode_quantize_x, quant_decode_table_dp4a_multi, quant_matvec_int8_blocks,
     quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4, quant_matvec_table, rmsnorm,
-    rmsnorm_gated_heads, rmsnorm_rows, rmsnorm_rows_pair, round_bf16_n, scale_f32_in_place,
-    scale_f32_in_place_n, shortconv_depthwise, shortconv_depthwise_exact, silu_f32_in_place_n,
-    silu_mul_n, split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
+    rmsnorm_gated_heads, rmsnorm_rows, round_bf16_n, scale_f32_in_place, scale_f32_in_place_n,
+    shortconv_depthwise, shortconv_depthwise_exact, silu_f32_in_place_n, silu_mul_n,
+    split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
 };
 
 /// Errors from device loading and decoding.
@@ -400,6 +405,8 @@ struct FfnGraphKey {
     norm: usize,
     x_quant: usize,
     x_scale: usize,
+    act_quant: usize,
+    act_scale: usize,
     ffn_up: usize,
     ffn_gate: usize,
     ffn_act: usize,
@@ -409,6 +416,8 @@ struct FfnGraphKey {
     mode: Int8Decode,
     activation: FfnActivation,
     gemma4_round: bool,
+    /// Width of an activation a fused norm already quantized.
+    ready: Option<usize>,
 }
 
 struct GraphCache {
@@ -489,6 +498,7 @@ fn ffn_graph_key(
     scratch: &Scratch,
     hidden: usize,
     mode: Int8Decode,
+    ready: Option<usize>,
 ) -> Option<FfnGraphKey> {
     let ffn = layer.ffn.dense()?;
     Some(FfnGraphKey {
@@ -498,6 +508,8 @@ fn ffn_graph_key(
         norm: scratch.norm.address(),
         x_quant: scratch.x_quant.address(),
         x_scale: scratch.x_scale.address(),
+        act_quant: scratch.act_quant.address(),
+        act_scale: scratch.act_scale.address(),
         ffn_up: scratch.ffn_up.address(),
         ffn_gate: scratch.ffn_gate.address(),
         ffn_act: scratch.ffn_act.address(),
@@ -507,6 +519,7 @@ fn ffn_graph_key(
         mode,
         activation: layer.ffn_activation,
         gemma4_round: layer.gemma4_round,
+        ready,
     })
 }
 
@@ -1204,6 +1217,11 @@ struct Scratch {
     /// 32 per weight block, plus one f32 scale per block.
     x_quant: DeviceBuffer,
     x_scale: DeviceBuffer,
+    /// The activation-kernel output for the down projection. Apart from
+    /// `x_quant` so a replayed FFN graph, whose first and second runs both see
+    /// the norm's blocks, never finds them overwritten.
+    act_quant: DeviceBuffer,
+    act_scale: DeviceBuffer,
     /// BF16 activation staging sized to the widest matrix input across the
     /// model (`hidden`, `max_q_dim`, `max_ffn`, `ple_hidden`).
     bf16_act: DeviceBuffer,
@@ -1287,6 +1305,9 @@ pub struct DeviceModel {
     scratch: Scratch,
     /// The embedding weight, kept for the per-token host row lookup.
     embedding: Weight,
+    /// The table in its stored format when it is resident, so the decode token
+    /// is gathered on the device instead of crossing the bus.
+    resident_embedding: Option<Resident>,
     per_layer: Option<DevicePerLayerInputs>,
     looped: Option<Box<looped::DeviceLooped>>,
     output: Resident,
@@ -1418,6 +1439,31 @@ impl DeviceModel {
         let requested_kv = planned_kv_bytes(&instance, options.kv_type, requested, loop_passes)?;
         let requested_footprint =
             planned_kv_footprint(&instance, options.kv_type, requested, loop_passes)?;
+        let floor_context = options.fit_context.map_or(requested, |f| f.min(requested));
+        let floor_kv = planned_kv_bytes(&instance, options.kv_type, floor_context, loop_passes)?;
+        // The embedding table goes on the device when it is free (tied to the
+        // output projection) or when it fits beside the smallest
+        // context the caller accepts. Otherwise one row per token is decoded on
+        // the host.
+        let embedding_extra = if embedding_gatherable(&instance.embeddings) {
+            planned_weight_bytes_with(&instance, true)?.saturating_sub(planned_matrices)
+        } else {
+            usize::MAX
+        };
+        let device_embedding = embedding_extra == 0
+            || (embedding_extra != usize::MAX
+                && fixed
+                    .saturating_add(embedding_extra)
+                    .saturating_add(floor_kv)
+                    <= budget);
+        let (planned_weights, fixed) = if device_embedding {
+            (
+                planned_weights.saturating_add(embedding_extra),
+                fixed.saturating_add(embedding_extra),
+            )
+        } else {
+            (planned_weights, fixed)
+        };
         let refuse = |free: usize, weights: usize| DeviceError::InsufficientVram {
             needed: weights
                 .saturating_add(requested_kv)
@@ -1430,8 +1476,6 @@ impl DeviceModel {
         };
         // The plan only refuses early and cheaply, before anything is
         // uploaded: the smallest context the caller accepts must fit.
-        let floor_context = options.fit_context.map_or(requested, |f| f.min(requested));
-        let floor_kv = planned_kv_bytes(&instance, options.kv_type, floor_context, loop_passes)?;
         if fixed.saturating_add(floor_kv) > budget {
             return Err(refuse(budget, planned_weights));
         }
@@ -1443,6 +1487,11 @@ impl DeviceModel {
         let mut cache: WeightCache = HashMap::new();
         let mut v_ones_cache: HashMap<usize, Rc<DeviceBuffer>> = HashMap::new();
         let output = upload_weight(&cuda, &instance.output, &mut cache)?;
+        let resident_embedding = if device_embedding {
+            Some(upload_weight(&cuda, &instance.embeddings, &mut cache)?)
+        } else {
+            None
+        };
         let output_norm = upload_values(&cuda, &instance.output_norm)?;
 
         let per_layer = match &instance.gemma4_per_layer {
@@ -1619,6 +1668,7 @@ impl DeviceModel {
             kv,
             scratch,
             embedding,
+            resident_embedding,
             per_layer,
             looped: looped_state,
             output,
@@ -1954,9 +2004,31 @@ impl DeviceModel {
 
     /// Loads `token`'s scaled embedding into the residual stream.
     fn embed_token(&mut self, token: u32) -> Result<(), DeviceError> {
+        // `0` and `1` both mean "unscaled" for the embedding multiplier.
+        let embedding_multiplier = if self.embedding_multiplier == 0.0 {
+            1.0
+        } else {
+            self.embedding_multiplier
+        };
+        if let Some(table) = &self.resident_embedding {
+            let _span = span!(
+                &self.cuda,
+                Op::Embed,
+                cost::embed_gather(table),
+                "embed [1x{}]",
+                self.dims.hidden
+            );
+            return gather_embedding_row(
+                &self.cuda,
+                table,
+                token as usize,
+                &mut self.scratch.x,
+                embedding_multiplier,
+                self.mu_p_scale,
+            );
+        }
         self.load_embedding_row(token)?;
-        let embedding_multiplier = self.embedding_multiplier;
-        if embedding_multiplier != 0.0 && embedding_multiplier != 1.0 {
+        if embedding_multiplier != 1.0 {
             scale_f32_in_place(&self.cuda, &mut self.scratch.x, embedding_multiplier)?;
         }
         if self.mu_p_scale != 1.0 {
@@ -1983,6 +2055,7 @@ impl DeviceModel {
             kv,
             scratch,
             embedding: _,
+            resident_embedding: _,
             output,
             output_norm,
             host_token_row: _,
@@ -2007,26 +2080,48 @@ impl DeviceModel {
         let _token = PhaseScope::new(cuda, Phase::Token);
         let _decode = nvtx_range!("decode token");
 
-        for (index, layer) in layers.iter_mut().enumerate().skip(first) {
+        // The norm that opens a layer is fused into the previous layer's
+        // residual add when that layer is not a Gemma 4 block; `attn_norm_done`
+        // carries that, and `ready` the width a norm already quantized.
+        let mut attn_norm_done = false;
+        let mut ready: Option<usize> = None;
+        for index in first..layers.len() {
+            let (head, tail) = layers.split_at_mut(index + 1);
+            let layer = &mut head[index];
+            let next = tail.first();
             nvtx::set_layer(index);
             let _layer = nvtx_range!("L{index} layer [1 row]");
-            let _p = PhaseScope::new(cuda, Phase::AttnNorm);
-            let _n = span!(
-                cuda,
-                Op::RmsNorm,
-                cost::rmsnorm(1, dims.hidden),
-                "L{index} attn_norm [1x{}]",
-                dims.hidden
-            );
-            rmsnorm(
-                cuda,
-                &mut scratch.norm,
-                &scratch.x,
-                &layer.attn_norm,
-                *rms_epsilon,
-            )?;
-            drop(_n);
-            drop(_p);
+            if !attn_norm_done {
+                let _p = PhaseScope::new(cuda, Phase::AttnNorm);
+                ready = attn_quantised_width(layer, *int8_decode);
+                let _n = span!(
+                    cuda,
+                    Op::RmsNorm,
+                    cost::norm(dims.hidden, ready),
+                    "L{index} attn_norm [1x{}]",
+                    dims.hidden
+                );
+                ResidualRmsNorm {
+                    x: &mut scratch.x,
+                    branch: None,
+                    post_weight: None,
+                    scale: 1.0,
+                    norm_weight: &layer.attn_norm,
+                    out: &mut scratch.norm,
+                    quant: ready.map(|cols| QuantTarget {
+                        xq: &mut scratch.x_quant,
+                        xs: &mut scratch.x_scale,
+                        cols,
+                    }),
+                    eps: *rms_epsilon,
+                    n: dims.hidden,
+                    round_x: false,
+                    round_norm: false,
+                }
+                .run(cuda)?;
+            }
+            attn_norm_done = false;
+            let attn_ready = ready.take();
 
             let _p = PhaseScope::new(cuda, Phase::Attention);
             let _n = nvtx_range!("L{index} attn_block [1x{}]", dims.hidden);
@@ -2037,7 +2132,7 @@ impl DeviceModel {
                     Cost::traffic(0),
                     "L{index} shortconv [1 row]"
                 );
-                run_shortconv(cuda, blas, scratch, conv, *int8_decode)?;
+                run_shortconv(cuda, blas, scratch, conv, *int8_decode, attn_ready)?;
             } else if let Some(dn) = &mut layer.delta_net {
                 let _r = span!(
                     cuda,
@@ -2065,6 +2160,7 @@ impl DeviceModel {
                     *attn_logit_softcap,
                     attention.head_count,
                     *int8_decode,
+                    attn_ready,
                 )?;
             }
             // The short-conv block has no phase of its own: it stands in for the
@@ -2072,47 +2168,38 @@ impl DeviceModel {
             drop(_n);
             drop(_p);
 
+            // Attention residual (with the sandwich post-norm when the layer
+            // has one) and the FFN norm, in one launch.
             let _p = PhaseScope::new(cuda, Phase::PostAttnResidual);
+            ready = ffn_quantised_width(layer, *int8_decode);
             let _n = span!(
                 cuda,
-                Op::Residual,
-                cost::residual(dims.hidden, layer.post_attn_norm.is_some()),
-                "L{index} attn_residual [1x{}]",
+                Op::ResidualNorm,
+                cost::residual_norm(dims.hidden, layer.post_attn_norm.is_some(), ready),
+                "L{index} attn_residual_ffn_norm [1x{}]",
                 dims.hidden
             );
-            // Sandwich post-attention norm, then the residual.
-            if let Some(post) = &layer.post_attn_norm {
-                rmsnorm(cuda, &mut scratch.norm2, &scratch.proj, post, *rms_epsilon)?;
-                residual(cuda, &mut scratch.x, &mut scratch.norm2, *residual_scale)?;
-            } else {
-                residual(cuda, &mut scratch.x, &mut scratch.proj, *residual_scale)?;
+            ResidualRmsNorm {
+                x: &mut scratch.x,
+                branch: Some(&scratch.proj),
+                post_weight: layer.post_attn_norm.as_ref(),
+                scale: *residual_scale,
+                norm_weight: &layer.ffn_norm,
+                out: &mut scratch.norm,
+                quant: ready.map(|cols| QuantTarget {
+                    xq: &mut scratch.x_quant,
+                    xs: &mut scratch.x_scale,
+                    cols,
+                }),
+                eps: *rms_epsilon,
+                n: dims.hidden,
+                round_x: layer.gemma4_round,
+                round_norm: layer.gemma4_round,
             }
-            if layer.gemma4_round {
-                round_bf16_n(cuda, &mut scratch.x, dims.hidden)?;
-            }
+            .run(cuda)?;
             drop(_n);
             drop(_p);
-
-            let _p = PhaseScope::new(cuda, Phase::FfnNorm);
-            let _n = span!(
-                cuda,
-                Op::RmsNorm,
-                cost::rmsnorm(1, dims.hidden),
-                "L{index} ffn_norm [1x{}]",
-                dims.hidden
-            );
-            rmsnorm(
-                cuda,
-                &mut scratch.norm,
-                &scratch.x,
-                &layer.ffn_norm,
-                *rms_epsilon,
-            )?;
-            if layer.gemma4_round {
-                round_bf16_n(cuda, &mut scratch.norm, dims.hidden)?;
-            }
-            drop(_n);
-            drop(_p);
+            let ffn_ready = ready.take();
 
             if layer.gemma4_round {
                 let _p = PhaseScope::new(cuda, Phase::Ffn);
@@ -2127,6 +2214,7 @@ impl DeviceModel {
                     dims,
                     *rms_epsilon,
                     *int8_decode,
+                    ffn_ready,
                     Some(&mut *graphs),
                 )?;
                 drop(_n);
@@ -2166,27 +2254,68 @@ impl DeviceModel {
                         layer,
                         dims.hidden,
                         *int8_decode,
+                        ffn_ready,
                         Some(&mut *graphs),
                     )?;
                 }
                 drop(_n);
                 drop(_p);
 
+                // The FFN residual and the norm that follows it (the next
+                // layer's attention norm, or the output norm after the last
+                // layer) share a launch. A tap wants the residual stream
+                // between them, so a tapped run keeps them apart.
                 let _p = PhaseScope::new(cuda, Phase::PostFfnResidual);
-                let _n = span!(
-                    cuda,
-                    Op::Residual,
-                    cost::residual(dims.hidden, layer.post_ffn_norm.is_some()),
-                    "L{index} ffn_residual [1x{}]",
-                    dims.hidden
-                );
-                if let Some(post) = &layer.post_ffn_norm {
-                    rmsnorm(cuda, &mut scratch.norm, &scratch.proj, post, *rms_epsilon)?;
-                    residual(cuda, &mut scratch.x, &mut scratch.norm, *residual_scale)?;
+                let (norm_weight, norm_label) = match next {
+                    Some(next) => (&next.attn_norm, "attn_norm"),
+                    None => (&*output_norm, "output_norm"),
+                };
+                if taps.is_none() {
+                    ready = match next {
+                        Some(next) => attn_quantised_width(next, *int8_decode),
+                        None => lm_head_quantised_width(output, *int8_decode),
+                    };
+                    let _n = span!(
+                        cuda,
+                        Op::ResidualNorm,
+                        cost::residual_norm(dims.hidden, layer.post_ffn_norm.is_some(), ready),
+                        "L{index} ffn_residual_{norm_label} [1x{}]",
+                        dims.hidden
+                    );
+                    ResidualRmsNorm {
+                        x: &mut scratch.x,
+                        branch: Some(&scratch.proj),
+                        post_weight: layer.post_ffn_norm.as_ref(),
+                        scale: *residual_scale,
+                        norm_weight,
+                        out: &mut scratch.norm,
+                        quant: ready.map(|cols| QuantTarget {
+                            xq: &mut scratch.x_quant,
+                            xs: &mut scratch.x_scale,
+                            cols,
+                        }),
+                        eps: *rms_epsilon,
+                        n: dims.hidden,
+                        round_x: false,
+                        round_norm: false,
+                    }
+                    .run(cuda)?;
+                    attn_norm_done = true;
                 } else {
-                    residual(cuda, &mut scratch.x, &mut scratch.proj, *residual_scale)?;
+                    let _n = span!(
+                        cuda,
+                        Op::Residual,
+                        cost::residual(dims.hidden, layer.post_ffn_norm.is_some()),
+                        "L{index} ffn_residual [1x{}]",
+                        dims.hidden
+                    );
+                    if let Some(post) = &layer.post_ffn_norm {
+                        rmsnorm(cuda, &mut scratch.norm, &scratch.proj, post, *rms_epsilon)?;
+                        residual(cuda, &mut scratch.x, &mut scratch.norm, *residual_scale)?;
+                    } else {
+                        residual(cuda, &mut scratch.x, &mut scratch.proj, *residual_scale)?;
+                    }
                 }
-                drop(_n);
                 drop(_p);
             }
 
@@ -2197,23 +2326,39 @@ impl DeviceModel {
             }
         }
 
-        let _p = PhaseScope::new(cuda, Phase::OutputNorm);
-        let _n = span!(
-            cuda,
-            Op::RmsNorm,
-            cost::rmsnorm(1, dims.hidden),
-            "output_norm [1x{}]",
-            dims.hidden
-        );
-        rmsnorm(
-            cuda,
-            &mut scratch.norm,
-            &scratch.x,
-            output_norm,
-            *rms_epsilon,
-        )?;
-        drop(_n);
-        drop(_p);
+        // After a fused last layer the output norm is already in `norm`.
+        let lm_ready = if attn_norm_done {
+            ready.take()
+        } else {
+            let _p = PhaseScope::new(cuda, Phase::OutputNorm);
+            let lm_ready = lm_head_quantised_width(output, *int8_decode);
+            let _n = span!(
+                cuda,
+                Op::RmsNorm,
+                cost::norm(dims.hidden, lm_ready),
+                "output_norm [1x{}]",
+                dims.hidden
+            );
+            ResidualRmsNorm {
+                x: &mut scratch.x,
+                branch: None,
+                post_weight: None,
+                scale: 1.0,
+                norm_weight: output_norm,
+                out: &mut scratch.norm,
+                quant: lm_ready.map(|cols| QuantTarget {
+                    xq: &mut scratch.x_quant,
+                    xs: &mut scratch.x_scale,
+                    cols,
+                }),
+                eps: *rms_epsilon,
+                n: dims.hidden,
+                round_x: false,
+                round_norm: false,
+            }
+            .run(cuda)?;
+            lm_ready
+        };
 
         let _p = PhaseScope::new(cuda, Phase::LmHead);
         let _n = span!(
@@ -2224,7 +2369,7 @@ impl DeviceModel {
             dims.hidden,
             dims.vocab
         );
-        matvec_selected(
+        matvec_selected_ready(
             cuda,
             blas,
             *int8_decode,
@@ -2234,6 +2379,7 @@ impl DeviceModel {
             &mut scratch.bf16_act,
             &mut scratch.x_quant,
             &mut scratch.x_scale,
+            lm_ready,
         )?;
         let scale = branch_scale(*lm_head_multiplier);
         if scale != 1.0 {
@@ -2340,10 +2486,96 @@ fn matvec_selected(
     x_quant: &mut DeviceBuffer,
     x_scale: &mut DeviceBuffer,
 ) -> Result<(), DeviceError> {
+    matvec_selected_ready(
+        cuda, blas, mode, weight, out, x, bf16, x_quant, x_scale, None,
+    )
+}
+
+/// Width of the activation a quantised decode matvec on `weight` quantizes, or
+/// `None` when the matvec reads f32 activations or its blocks do not tile the
+/// row as a norm kernel would write them.
+fn quantised_width(weight: &Resident) -> Option<usize> {
+    let bpr = weight
+        .cached_int8()
+        .map(|(_, _, bpr)| bpr)
+        .or_else(|| weight.raw_k4().map(|(_, _, _, bpr)| bpr))
+        .or_else(|| weight.raw_table().map(|(_, _, bpr, _)| bpr))?;
+    (bpr == weight.cols.div_ceil(32)).then_some(weight.cols)
+}
+
+/// Width a norm should quantize for the attention block of `layer`, when the
+/// block's first matvec reads quantized activations. The DeltaNet block
+/// quantizes inside its own helper.
+fn attn_quantised_width(layer: &DeviceLayer, mode: Int8Decode) -> Option<usize> {
+    if mode != Int8Decode::Fast || layer.delta_net.is_some() {
+        return None;
+    }
+    if let Some(conv) = &layer.short_conv {
+        return quantised_width(&conv.in_proj);
+    }
+    quantised_width(&layer.attention.as_ref()?.wq)
+}
+
+/// Width a norm should quantize for the dense FFN of `layer`. A routed FFN
+/// reads the f32 norm.
+fn ffn_quantised_width(layer: &DeviceLayer, mode: Int8Decode) -> Option<usize> {
+    if mode != Int8Decode::Fast {
+        return None;
+    }
+    quantised_width(&layer.ffn.dense()?.up)
+}
+
+/// Width the output norm should quantize for the vocabulary projection.
+fn lm_head_quantised_width(output: &Resident, mode: Int8Decode) -> Option<usize> {
+    (mode == Int8Decode::Fast)
+        .then(|| quantised_width(output))
+        .flatten()
+}
+
+/// Quantizes `x` for a decode matvec, unless `ready` says a fused kernel already
+/// left the blocks of a `cols`-wide activation in `x_quant` and `x_scale`.
+fn quantise_x(
+    cuda: &Cuda,
+    ready: Option<usize>,
+    x_quant: &mut DeviceBuffer,
+    x_scale: &mut DeviceBuffer,
+    x: &DeviceBuffer,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    if ready == Some(cols) && blocks_per_row == cols.div_ceil(32) {
+        return Ok(());
+    }
+    quant_decode_quantize_x(cuda, x_quant, x_scale, x, cols, blocks_per_row)
+}
+
+/// [`matvec_selected`] where `ready` is the width of an activation already
+/// quantized into `x_quant` and `x_scale`.
+#[allow(clippy::too_many_arguments)]
+fn matvec_selected_ready(
+    cuda: &Cuda,
+    blas: &Blas,
+    mode: Int8Decode,
+    weight: &Resident,
+    out: &mut DeviceBuffer,
+    x: &DeviceBuffer,
+    bf16: &mut DeviceBuffer,
+    x_quant: &mut DeviceBuffer,
+    x_scale: &mut DeviceBuffer,
+    ready: Option<usize>,
+) -> Result<(), DeviceError> {
     mantle_engine::profile::mark(Phase::Matvec);
     if mode == Int8Decode::Fast {
         if let Some((q, scales, blocks_per_row)) = weight.cached_int8() {
-            quant_decode_quantize_x(cuda, x_quant, x_scale, x, weight.cols, blocks_per_row)?;
+            quantise_x(
+                cuda,
+                ready,
+                x_quant,
+                x_scale,
+                x,
+                weight.cols,
+                blocks_per_row,
+            )?;
             quant_decode_dp4a(
                 cuda,
                 q,
@@ -2358,7 +2590,15 @@ fn matvec_selected(
             return Ok(());
         }
         if let Some((q, super_scales, sub_scales, blocks_per_row)) = weight.raw_k4() {
-            quant_decode_quantize_x(cuda, x_quant, x_scale, x, weight.cols, blocks_per_row)?;
+            quantise_x(
+                cuda,
+                ready,
+                x_quant,
+                x_scale,
+                x,
+                weight.cols,
+                blocks_per_row,
+            )?;
             quant_decode_k4_dp4a(
                 cuda,
                 q,
@@ -2374,7 +2614,15 @@ fn matvec_selected(
             return Ok(());
         }
         if let Some((q, scales, blocks_per_row, format)) = weight.raw_table() {
-            quant_decode_quantize_x(cuda, x_quant, x_scale, x, weight.cols, blocks_per_row)?;
+            quantise_x(
+                cuda,
+                ready,
+                x_quant,
+                x_scale,
+                x,
+                weight.cols,
+                blocks_per_row,
+            )?;
             quant_decode_table_dp4a_multi(
                 cuda,
                 &mut [QuantTableSegment {
@@ -2404,6 +2652,7 @@ fn try_dp4a_group(
     x: &DeviceBuffer,
     x_quant: &mut DeviceBuffer,
     x_scale: &mut DeviceBuffer,
+    ready: Option<usize>,
 ) -> Result<bool, DeviceError> {
     if mode != Int8Decode::Fast || pairs.len() < 2 || pairs.len() > 4 {
         return Ok(false);
@@ -2421,7 +2670,7 @@ fn try_dp4a_group(
     {
         return Ok(false);
     }
-    quant_decode_quantize_x(cuda, x_quant, x_scale, x, cols, bpr)?;
+    quantise_x(cuda, ready, x_quant, x_scale, x, cols, bpr)?;
     mantle_engine::profile::mark(Phase::MatvecGroup);
     if k4 {
         let mut segments = Vec::with_capacity(pairs.len());
@@ -2466,13 +2715,14 @@ fn run_ffn(
     layer: &DeviceLayer,
     hidden: usize,
     mode: Int8Decode,
+    ready: Option<usize>,
     graphs: Option<&mut GraphCache>,
 ) -> Result<(), DeviceError> {
     if let Some(graphs) = graphs
-        && let Some(key) = ffn_graph_key(layer, scratch, hidden, mode)
+        && let Some(key) = ffn_graph_key(layer, scratch, hidden, mode, ready)
     {
         return graphs.run(cuda, key, |cuda| {
-            run_ffn(cuda, blas, scratch, layer, hidden, mode, None)
+            run_ffn(cuda, blas, scratch, layer, hidden, mode, ready, None)
         });
     }
 
@@ -2512,8 +2762,9 @@ fn run_ffn(
             },
         ];
         if mode == Int8Decode::Fast {
-            quant_decode_quantize_x(
+            quantise_x(
                 cuda,
+                ready,
                 &mut scratch.x_quant,
                 &mut scratch.x_scale,
                 &scratch.norm,
@@ -2547,10 +2798,11 @@ fn run_ffn(
         &scratch.norm,
         &mut scratch.x_quant,
         &mut scratch.x_scale,
+        ready,
     )? {
         // Fused raw-K4 up|gate launch already wrote both outputs.
     } else {
-        matvec_selected(
+        matvec_selected_ready(
             cuda,
             blas,
             mode,
@@ -2560,8 +2812,9 @@ fn run_ffn(
             &mut scratch.bf16_act,
             &mut scratch.x_quant,
             &mut scratch.x_scale,
+            ready,
         )?;
-        matvec_selected(
+        matvec_selected_ready(
             cuda,
             blas,
             mode,
@@ -2571,6 +2824,7 @@ fn run_ffn(
             &mut scratch.bf16_act,
             &mut scratch.x_quant,
             &mut scratch.x_scale,
+            ready,
         )?;
     }
 
@@ -2581,24 +2835,58 @@ fn run_ffn(
     drop(_n);
     drop(_p);
 
+    // The down projection quantizes the activation it reads, so the quantise
+    // rides in the activation kernel. A Gemma 4 block rounds in between and
+    // keeps the separate steps.
+    let fused_quant = (mode == Int8Decode::Fast
+        && !layer.gemma4_round
+        && quantised_width(&ffn.down) == Some(width))
+    .then_some(width);
     let _p = PhaseScope::new(cuda, Phase::FfnAct);
     let _n = span!(
         cuda,
-        Op::Activation,
-        cost::elementwise(width, 3),
+        if fused_quant.is_some() {
+            Op::ActivationQuant
+        } else {
+            Op::Activation
+        },
+        cost::elementwise(width, 3).plus(if fused_quant.is_some() {
+            Cost::quantize_activations(1, width)
+        } else {
+            Cost::traffic(0)
+        }),
         "L{} ffn_act [{width}]",
         nvtx::layer()
     );
-    apply_activation_mul(
-        cuda,
-        layer.ffn_activation,
-        &mut scratch.ffn_act,
-        &scratch.ffn_gate,
-        &scratch.ffn_up,
-        width,
-    )?;
-    if layer.gemma4_round {
-        round_bf16_n(cuda, &mut scratch.ffn_act, width)?;
+    if fused_quant.is_some() {
+        act_mul_quantize(
+            cuda,
+            match layer.ffn_activation {
+                FfnActivation::Silu => GatedActivation::Silu,
+                FfnActivation::Gelu => GatedActivation::Gelu,
+            },
+            &mut scratch.ffn_act,
+            &scratch.ffn_gate,
+            &scratch.ffn_up,
+            QuantTarget {
+                xq: &mut scratch.act_quant,
+                xs: &mut scratch.act_scale,
+                cols: width,
+            },
+            width,
+        )?;
+    } else {
+        apply_activation_mul(
+            cuda,
+            layer.ffn_activation,
+            &mut scratch.ffn_act,
+            &scratch.ffn_gate,
+            &scratch.ffn_up,
+            width,
+        )?;
+        if layer.gemma4_round {
+            round_bf16_n(cuda, &mut scratch.ffn_act, width)?;
+        }
     }
     drop(_n);
     drop(_p);
@@ -2611,7 +2899,7 @@ fn run_ffn(
         "L{} down [1x{width}->{hidden}]",
         nvtx::layer()
     );
-    matvec_selected(
+    matvec_selected_ready(
         cuda,
         blas,
         mode,
@@ -2619,8 +2907,9 @@ fn run_ffn(
         &mut scratch.proj,
         &scratch.ffn_act,
         &mut scratch.bf16_act,
-        &mut scratch.x_quant,
-        &mut scratch.x_scale,
+        &mut scratch.act_quant,
+        &mut scratch.act_scale,
+        fused_quant,
     )?;
     if layer.gemma4_round {
         round_bf16_n(cuda, &mut scratch.proj, hidden)?;
@@ -2646,10 +2935,11 @@ fn run_gemma4_ffn_block(
     dims: &Dims,
     eps: f32,
     mode: Int8Decode,
+    ready: Option<usize>,
     graphs: Option<&mut GraphCache>,
 ) -> Result<(), DeviceError> {
     let hidden = dims.hidden;
-    run_ffn(cuda, blas, scratch, layer, hidden, mode, graphs)?;
+    run_ffn(cuda, blas, scratch, layer, hidden, mode, ready, graphs)?;
 
     // Round the branch output, then its post-FFN norm when the layer has one,
     // and round the update as the reference does.
@@ -2744,8 +3034,9 @@ fn run_shortconv(
     scratch: &mut Scratch,
     conv: &mut DeviceShortConv,
     mode: Int8Decode,
+    ready: Option<usize>,
 ) -> Result<(), DeviceError> {
-    matvec_selected(
+    matvec_selected_ready(
         cuda,
         blas,
         mode,
@@ -2755,6 +3046,7 @@ fn run_shortconv(
         &mut scratch.bf16_act,
         &mut scratch.x_quant,
         &mut scratch.x_scale,
+        ready,
     )?;
     let embd = conv.embd;
     let klen = conv.klen;
@@ -2828,6 +3120,7 @@ fn run_delta_net(
         norm,
         x_quant,
         x_scale,
+        None,
     )? {
         if try_dp4a_group(
             cuda,
@@ -2836,6 +3129,7 @@ fn run_delta_net(
             norm,
             x_quant,
             x_scale,
+            None,
         )? {
             matvec_selected(
                 cuda,
@@ -3054,6 +3348,7 @@ fn run_attention(
     softcap: f32,
     n_head: usize,
     mode: Int8Decode,
+    ready: Option<usize>,
 ) -> Result<(), DeviceError> {
     let q_dim = attention.q_dim;
     let kv_stride = attention.kv_stride;
@@ -3164,7 +3459,7 @@ fn run_attention(
             rows: attention.wv.as_ref().map_or(0, |wv| wv.rows),
         });
         if mode == Int8Decode::Fast {
-            quant_decode_quantize_x(cuda, x_quant, x_scale, norm, attention.wq.cols, bpr)?;
+            quantise_x(cuda, ready, x_quant, x_scale, norm, attention.wq.cols, bpr)?;
             quant_decode_dp4a_multi(
                 cuda,
                 &mut segments,
@@ -3215,10 +3510,10 @@ fn run_attention(
         if let Some(wv) = &attention.wv {
             k4_pairs.push((wv, v));
         }
-        if !try_dp4a_group(cuda, mode, &mut k4_pairs, norm, x_quant, x_scale)? {
+        if !try_dp4a_group(cuda, mode, &mut k4_pairs, norm, x_quant, x_scale, ready)? {
             for (weight, out) in k4_pairs {
-                matvec_selected(
-                    cuda, blas, mode, weight, out, norm, bf16_act, x_quant, x_scale,
+                matvec_selected_ready(
+                    cuda, blas, mode, weight, out, norm, bf16_act, x_quant, x_scale, ready,
                 )?;
             }
         }
@@ -3244,17 +3539,10 @@ fn run_attention(
     }
 
     // Scratch vectors are sized to the model maximum, while a bias is sized
-    // to its own layer. Add only that layer's prefix.
-    if let Some(bias) = &attention.q_bias {
-        add_vectors_n(cuda, &mut scratch.q, bias, q_dim)?;
-    }
-    if owns_kv {
-        if let Some(bias) = &attention.k_bias {
-            add_vectors_n(cuda, &mut scratch.k, bias, kv_stride)?;
-        }
-        if let Some(bias) = &attention.v_bias {
-            add_vectors_n(cuda, &mut scratch.v, bias, kv_stride)?;
-        }
+    // to its own layer. Add only that layer's prefix. The Q and K biases ride
+    // in the prep kernel below.
+    if owns_kv && let Some(bias) = &attention.v_bias {
+        add_vectors_n(cuda, &mut scratch.v, bias, kv_stride)?;
     }
     drop(_n);
     drop(_p);
@@ -3268,63 +3556,37 @@ fn run_attention(
         nvtx::layer(),
         n_head
     );
-    // Per-head Q/K/V norms. The batched kernels keep their output in a
-    // separate buffer; a layer without a norm copies its projection through
-    // unchanged so the following ops have one source.
-    match (&attention.q_norm, &attention.k_norm) {
-        (Some(q_norm), Some(k_norm)) if owns_kv => rmsnorm_rows_pair(
-            cuda,
-            &mut scratch.q_normed,
-            &scratch.q,
-            q_norm,
-            &mut scratch.k_normed,
-            &scratch.k,
-            k_norm,
-            eps,
-            attention.head_dim,
-            n_head,
-            kv_heads,
-        )?,
-        (q_norm, k_norm) => {
-            if let Some(q_norm) = q_norm {
-                rmsnorm_rows(
-                    cuda,
-                    &mut scratch.q_normed,
-                    &scratch.q,
-                    q_norm,
-                    eps,
-                    attention.head_dim,
-                    n_head,
-                )?;
-            } else {
-                scratch
-                    .q
-                    .copy_device_range(cuda, &scratch.q_normed, 0, &scratch.q, 0, q_dim)?;
-            }
-            if owns_kv {
-                if let Some(k_norm) = k_norm {
-                    rmsnorm_rows(
-                        cuda,
-                        &mut scratch.k_normed,
-                        &scratch.k,
-                        k_norm,
-                        eps,
-                        attention.head_dim,
-                        kv_heads,
-                    )?;
-                } else {
-                    scratch.k.copy_device_range(
-                        cuda,
-                        &scratch.k_normed,
-                        0,
-                        &scratch.k,
-                        0,
-                        kv_stride,
-                    )?;
-                }
-            }
-        }
+    // Bias, per-head Q/K norms and RoPE in one launch. A layer without a norm
+    // passes its projection through to the normalised buffer unchanged, so the
+    // following ops have one source.
+    let rope_half = if attention.apply_rope {
+        attention.rope_half
+    } else {
+        0
+    };
+    QkPrep {
+        q: QkSide {
+            input: &scratch.q,
+            output: &mut scratch.q_normed,
+            bias: attention.q_bias.as_ref(),
+            norm_weight: attention.q_norm.as_ref(),
+            heads: n_head,
+        },
+        k: owns_kv.then_some(QkSide {
+            input: &scratch.k,
+            output: &mut scratch.k_normed,
+            bias: attention.k_bias.as_ref(),
+            norm_weight: attention.k_norm.as_ref(),
+            heads: kv_heads,
+        }),
+        head_dim: attention.head_dim,
+        rope_half,
+        inv_freq: &attention.rope_inv_freq,
+        pos,
+        rope_scale: attention.rope_scale,
+        eps,
     }
+    .run(cuda)?;
 
     // The weightless V head norm runs through the batched kernel with a
     // `head_dim` vector of ones.
@@ -3338,34 +3600,6 @@ fn run_attention(
             attention.head_dim,
             kv_heads,
         )?;
-    }
-
-    if attention.apply_rope && attention.rope_half > 0 {
-        if owns_kv {
-            apply_rope_pair(
-                cuda,
-                &mut scratch.q_normed,
-                &mut scratch.k_normed,
-                &attention.rope_inv_freq,
-                pos as i32,
-                attention.rope_scale,
-                attention.head_dim,
-                attention.rope_half,
-                n_head,
-                kv_heads,
-            )?;
-        } else {
-            apply_rope_inplace(
-                cuda,
-                &mut scratch.q_normed,
-                &attention.rope_inv_freq,
-                pos as i32,
-                attention.rope_scale,
-                attention.head_dim,
-                attention.rope_half,
-                n_head,
-            )?;
-        }
     }
 
     // The KV store and the head pass are timed as one phase: the store writes
@@ -3568,6 +3802,8 @@ impl Scratch {
             logits: cuda.alloc_f32(dims.vocab)?,
             x_quant: cuda.alloc_i8(quant_blocks * 32)?,
             x_scale: cuda.alloc_f32(quant_blocks)?,
+            act_quant: cuda.alloc_i8(quant_blocks * 32)?,
+            act_scale: cuda.alloc_f32(quant_blocks)?,
             bf16_act: cuda.alloc_bf16(dims.max_activation())?,
             argmax_idx: cuda.alloc_i32(1)?,
             host_logits: vec![0.0; dims.vocab],
@@ -3609,6 +3845,8 @@ impl Scratch {
             Some(&self.logits),
             Some(&self.x_quant),
             Some(&self.x_scale),
+            Some(&self.act_quant),
+            Some(&self.act_scale),
             Some(&self.bf16_act),
             Some(&self.argmax_idx),
         ]
@@ -3635,7 +3873,7 @@ fn scratch_bytes(dims: &Dims) -> usize {
         + 3 * dims.max_ffn
         + 3 * dims.hidden
         + dims.vocab
-        + Scratch::quant_blocks(dims)
+        + 2 * Scratch::quant_blocks(dims)
         + (dims.max_q_dim + 2 * dims.head_count) * DECODE_MAX_CHUNKS
         + dims.max_fused_q_dim;
     if dims.max_delta_conv_dim > 0 {
@@ -3653,7 +3891,7 @@ fn scratch_bytes(dims: &Dims) -> usize {
     }
     let bf16_elems = dims.max_activation();
     let i32_elems = 1;
-    let i8_elems = Scratch::quant_blocks(dims) * 32;
+    let i8_elems = 2 * Scratch::quant_blocks(dims) * 32;
     f32_elems * 4 + bf16_elems * 2 + i32_elems * 4 + i8_elems
 }
 
@@ -4417,10 +4655,90 @@ fn require_device_embedding(weight: &Weight) -> Result<(), DeviceError> {
     }
 }
 
+/// How the device gathers rows of a resident embedding table, and its blocks
+/// per row.
+fn embedding_format(table: &Resident) -> Result<(EmbeddingFormat, usize), DeviceError> {
+    match table.layout {
+        ResidentLayout::DenseBf16 => Ok((EmbeddingFormat::Bf16, 0)),
+        ResidentLayout::DenseF32 => Ok((EmbeddingFormat::F32, 0)),
+        ResidentLayout::CachedInt8 { blocks_per_row } => {
+            Ok((EmbeddingFormat::CachedInt8, blocks_per_row))
+        }
+        ResidentLayout::RawK4 { blocks_per_row } => Ok((EmbeddingFormat::K4, blocks_per_row)),
+        ResidentLayout::RawQ4 { .. } | ResidentLayout::RawTable { .. } => {
+            Err(unsupported(format!(
+                "{}: no device row decoder for this embedding layout",
+                table.name
+            )))
+        }
+    }
+}
+
+/// Gathers row `token` of a resident embedding table into `out`.
+fn gather_embedding_row(
+    cuda: &Cuda,
+    table: &Resident,
+    token: usize,
+    out: &mut DeviceBuffer,
+    multiplier: f32,
+    mu_p: f32,
+) -> Result<(), DeviceError> {
+    let (format, blocks_per_row) = embedding_format(table)?;
+    embed_gather(
+        cuda,
+        &EmbeddingTable {
+            format,
+            data: &table.buffers.primary,
+            scales: table.buffers.scales.as_deref(),
+            sub_scales: table.buffers.sub_scales.as_deref(),
+            rows: table.rows,
+            cols: table.cols,
+            stride: table.stride,
+            blocks_per_row,
+        },
+        token,
+        out,
+        multiplier,
+        mu_p,
+    )
+    .map_err(DeviceError::from)
+}
+
+/// Whether the device can dequantize a row of this embedding table itself.
+/// A q4 or level-table payload has no device row decoder and keeps the host
+/// path.
+fn embedding_gatherable(weight: &Weight) -> bool {
+    match weight {
+        Weight::Dense { mat, .. } => matches!(mat.dtype, ModelDType::BF16 | ModelDType::F32),
+        Weight::Quant { .. } => true,
+        Weight::Packed4 { mat, .. } | Weight::QuantRaw { mat, .. } => {
+            matches!(
+                raw_quant_residency(weight, mat),
+                Ok((
+                    ResidentLayout::RawK4 { .. } | ResidentLayout::CachedInt8 { .. },
+                    _
+                ))
+            )
+        }
+    }
+}
+
 fn planned_weight_bytes(instance: &Instance) -> Result<usize, DeviceError> {
+    planned_weight_bytes_with(instance, false)
+}
+
+/// [`planned_weight_bytes`], plus the token embedding table when it is
+/// resident. A table tied to the output projection adds nothing.
+fn planned_weight_bytes_with(
+    instance: &Instance,
+    resident_embedding: bool,
+) -> Result<usize, DeviceError> {
     let mut seen: HashMap<(usize, usize, u8), usize> = HashMap::new();
     let mut total = 0usize;
     account_weight(&instance.output, &mut seen, &mut total)?;
+    if resident_embedding {
+        account_weight(&instance.embeddings, &mut seen, &mut total)?;
+    }
     for (index, layer) in instance.layers.iter().enumerate() {
         // A shared-KV consumer never projects K or V, so neither weight is
         // uploaded (see `upload_layer`).
@@ -6397,6 +6715,73 @@ mod tests {
         let src: Vec<f32> = (0..rows * cols).map(|i| (i as f32) * 0.05 - 3.0).collect();
         let payload = mcf::encode_q_tensor(&src, rows, cols, 8).expect("encode q8");
         assert_raw_int8_upload_matches_cached(ModelDType::Q8, "q8", rows, cols, payload);
+    }
+
+    /// A dense BF16 or F32 table with values in `[-3, 3]`.
+    fn dense_embedding(dtype: ModelDType, rows: usize, cols: usize) -> Weight {
+        let values: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.06)
+            .collect();
+        let bytes: Vec<u8> = match dtype {
+            ModelDType::BF16 => values
+                .iter()
+                .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+                .collect(),
+            _ => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        };
+        Weight::Dense {
+            name: format!("embed.{dtype}"),
+            mat: Mat::from_owned(rows, cols, dtype, bytes).expect("owned mat"),
+        }
+    }
+
+    #[test]
+    fn device_embedding_gather_matches_host_rows() {
+        let Ok(cuda) = Cuda::new() else { return };
+        let (rows, cols) = (24usize, 288usize);
+        let src: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i % 97) as f32 - 48.0) * 0.07)
+            .collect();
+        let mut weights = vec![
+            dense_embedding(ModelDType::BF16, rows, cols),
+            dense_embedding(ModelDType::F32, rows, cols),
+        ];
+        for (dtype, bits, tag) in [(ModelDType::K4, 4, "k4"), (ModelDType::K6, 6, "k6")] {
+            let payload = mcf::encode_k_tensor(&src, rows, cols, bits).expect("encode");
+            let (raw, cached, _) = raw_and_cached_weights(dtype, tag, rows, cols, &payload);
+            weights.push(raw);
+            weights.push(cached);
+        }
+        for weight in &weights {
+            assert!(super::embedding_gatherable(weight), "{}", weight.name());
+            let mut cache = super::WeightCache::new();
+            let table = super::upload_weight(&cuda, weight, &mut cache).expect("upload");
+            for (multiplier, mu_p) in [(1.0f32, 1.0f32), (12.0, 1.0), (1.0, 0.7), (3.0, 0.25)] {
+                for token in [0usize, 1, 13, rows - 1] {
+                    let mut want = Vec::new();
+                    super::host_embedding_row(weight, token as u32, &mut want).expect("host row");
+                    for value in &mut want {
+                        if multiplier != 1.0 {
+                            *value *= multiplier;
+                        }
+                        if mu_p != 1.0 {
+                            *value *= mu_p;
+                        }
+                    }
+                    let mut out = cuda.alloc_f32(cols).expect("alloc");
+                    super::gather_embedding_row(&cuda, &table, token, &mut out, multiplier, mu_p)
+                        .expect("gather");
+                    let mut got = vec![0.0f32; cols];
+                    out.download(&cuda, &mut got).expect("download");
+                    assert_eq!(
+                        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "{} token {token} x{multiplier} x{mu_p}",
+                        weight.name()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

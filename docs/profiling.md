@@ -40,24 +40,40 @@ timed total                        932.44   98.5%
 untimed gap                         14.48    1.5%
 wall clock                         946.92  100.0%
 
-Decode: 128 passes, 128 tokens, 56.8 tokens/s
+Decode: 128 passes, 128 tokens, 58.3 tokens/s
 operation                calls   total ms % phase    mean us     GB/s  TFLOP/s   bound  % roof
-gate/up proj              5120     657.56   29.2%      128.4    176.6     0.65  memory    92.0
-attention                 5120     462.38   20.5%       90.3     41.1     0.20  memory    21.4
-down proj                 5120     388.38   17.2%       75.9    149.3     0.55  memory    77.7
-q/k/v proj                5120     169.16    7.5%       33.0    150.4     0.56  memory    78.3
-o proj                    5120     145.22    6.4%       28.4    125.0     0.46  memory    65.1
-lm_head                    128      96.59    4.3%      754.6    184.1     0.68  memory    95.8
-rmsnorm                  10368      83.88    3.7%        8.1      3.8        -  memory     2.0
-quantise activations     20608      69.06    3.1%        3.4      6.1        -  memory     3.2
-bias, qk norm, rope       5120      37.68    1.7%        7.4      6.7        -  memory     3.5
-residual add             10240      33.70    1.5%        3.3      9.3        -  memory     4.9
-activation                5120      19.31    0.9%        3.8     26.1        -  memory    13.6
-embed                      128       6.20    0.3%       48.4        -        -       -       -
-timed total                       2169.13   96.2%
-untimed gap                         84.90    3.8%
-wall clock                        2254.03  100.0%
+gate/up proj              5120     656.85   29.9%      128.3    176.8     0.65  memory    92.1
+attention                 5120     481.39   21.9%       94.0     39.4     0.20  memory    20.5
+down proj                 5120     390.50   17.8%       76.3    148.5     0.55  memory    77.3
+q/k/v proj                5120     164.90    7.5%       32.2    154.3     0.57  memory    80.3
+o proj                    5120     149.97    6.8%       29.3    121.1     0.45  memory    63.0
+residual add + rmsnorm   10240     111.24    5.1%       10.9      6.9        -  memory     3.6
+lm_head                    128      96.46    4.4%      753.6    184.3     0.68  memory    96.0
+bias, qk norm, rope       5120      22.76    1.0%        4.4     11.1        -  memory     5.8
+activation + quantise     5120      21.38    1.0%        4.2     33.6        -  memory    17.5
+quantise activations      5120      18.56    0.8%        3.6      3.6        -  memory     1.9
+embed                      128       2.68    0.1%       20.9      0.6        -  memory     0.3
+rmsnorm                    128       1.37    0.1%       10.7      4.1        -  memory     2.1
+timed total                       2118.07   96.5%
+untimed gap                         77.51    3.5%
+wall clock                        2195.58  100.0%
 ```
+
+The small elementwise steps of a decode layer are fused, so a token launches
+about half the kernels it did:
+
+- `residual add + rmsnorm` is the residual add and the RMSNorm that follows it
+  in one launch (the attention residual into the FFN norm, the FFN residual into
+  the next layer's attention norm or the output norm). When the next matvec
+  reads quantised activations the same launch writes the int8 blocks, so those
+  layers show no `quantise activations` row for it.
+- `activation + quantise` is the gated activation and the quantise ahead of the
+  down projection.
+- `bias, qk norm, rope` is one launch over the Q and K heads.
+- `quantise activations` is what is left: the attention output ahead of the
+  output projection.
+- `rmsnorm` is the norm of the first layer and the output norm of a tapped
+  run, which have no residual to fuse with.
 
 ### Reading the columns
 
@@ -82,8 +98,11 @@ wall clock                        2254.03  100.0%
   operation runs as fast as the device could ever do it, 25 means it could be
   four times faster. This is the column to sort by once you know the biggest
   rows.
-- A `-` means the quantity is not derivable. `embed` is host work (the row is
-  dequantised on the CPU and copied over PCIe), so it has no device roof.
+- A `-` means the quantity is not derivable. Prefill `embed` is host work (the
+  rows are dequantised on the CPU and copied over PCIe), so it has no device
+  roof. Decode `embed` is a device gather when the table is resident, and host
+  work like prefill when it is not. Its mean is the idle stream before the
+  first launch of the token, not the gather.
 
 The footer reconciles the table with the clock. `timed total` is the sum of the
 rows. `untimed gap` is the wall clock minus that: host work between operations,
