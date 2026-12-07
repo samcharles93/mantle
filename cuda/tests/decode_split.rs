@@ -13,9 +13,9 @@
 //! Without a CUDA device the test prints why it skipped.
 
 use mantle_cuda::{
-    AttentionSplits, Cuda, DType, DeviceBuffer, attention_inner_f16_cache,
-    attention_inner_f16_cache_batch, attention_inner_mixed_cache,
-    attention_inner_mixed_cache_batch, convert_f32_to_f16, decode_chunks, decode_heads_per_warp,
+    AttentionBiasInputs, AttentionSplits, Cuda, DType, DeviceBuffer, attention_decode_mixed_biased,
+    attention_inner_f16_cache, attention_inner_f16_cache_batch, attention_inner_mixed_cache,
+    attention_inner_mixed_cache_batch, convert_f32_to_f16, decode_chunks, decode_head_warps,
 };
 
 /// Context lengths that force a split scan at every geometry below, from just
@@ -28,11 +28,20 @@ const CONTEXTS: [usize; 4] = [97, 1261, 2001, 7001];
 /// power of two; and head_dim 64 with a padded stash stride, which drops the
 /// vector lane shape and takes the strided fallback. `pad` widens the KV stride
 /// past `kv_heads * head_dim`.
-const GEOMETRIES: [(usize, usize, usize, usize); 4] = [
+const GEOMETRIES: [(usize, usize, usize, usize); 9] = [
     (64, 40, 8, 0),
     (128, 16, 8, 0),
     (64, 12, 4, 0),
     (64, 12, 4, 2),
+    // Gemma-style heads: one KV head under eight query heads at 256, and two KV
+    // heads under eight at 512, which puts two vectors on each lane.
+    (256, 8, 1, 0),
+    (512, 8, 2, 0),
+    // One query head per KV head, a GQA group of 8 over 4 KV heads, and head
+    // counts that do not divide, which keep one head per warp.
+    (128, 8, 8, 0),
+    (128, 32, 4, 0),
+    (128, 10, 4, 0),
 ];
 
 fn device_or_skip() -> Option<Cuda> {
@@ -108,6 +117,28 @@ fn quantize_q8(values: &[f32], rows: usize, stride: usize) -> (Vec<i8>, Vec<f32>
     (data, scales)
 }
 
+/// Largest absolute difference between two equal-length rows.
+fn max_delta(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b)
+        .fold(0.0f32, |worst, (a, b)| worst.max((a - b).abs()))
+}
+
+/// `check`, plus the same distance to a reference computed from the wrong input
+/// (one position short). A gate that cannot tell right from wrong passes
+/// anything, so the residual is printed beside that distance and has to sit far
+/// below it.
+fn check_discriminating(name: &str, got: &[f32], want: &[f32], wrong: &[f32]) {
+    check(name, got, want);
+    let residual = max_delta(got, want);
+    let wrong_delta = max_delta(got, wrong);
+    println!("{name}: residual {residual:e}, wrong-input distance {wrong_delta:e}");
+    assert!(
+        wrong_delta > 50.0 * residual.max(1e-9),
+        "{name}: residual {residual:e} is not far enough below the wrong-input distance {wrong_delta:e}"
+    );
+}
+
 fn check(name: &str, got: &[f32], want: &[f32]) {
     assert_eq!(got.len(), want.len(), "{name}: length");
     let mut worst = 0.0f32;
@@ -129,44 +160,41 @@ fn check(name: &str, got: &[f32], want: &[f32]) {
 
 #[test]
 fn decode_chunks_policy() {
-    // Head dim 64 packs two heads into a warp, so a block covers eight heads.
-    assert_eq!(decode_heads_per_warp(64), 2);
-    assert_eq!(decode_heads_per_warp(128), 1);
-    assert_eq!(decode_heads_per_warp(32), 1);
-    assert_eq!(decode_chunks(1, 40, 64), 1, "one position cannot be split");
+    const SMS: usize = 16;
+    assert_eq!(decode_chunks(1, 40, SMS), 1, "one position cannot be split");
     assert_eq!(
-        decode_chunks(16, 40, 64),
+        decode_chunks(16, 40, SMS),
         1,
-        "one chunk at the minimum size for a two-head warp"
+        "one chunk at the minimum size"
     );
+    assert_eq!(decode_chunks(17, 40, SMS), 2, "a second chunk past it");
+    // 40 head warps are ten blocks per chunk, so 4 chunks fill the 32 blocks
+    // two per SM.
+    assert_eq!(decode_chunks(8192, 40, SMS), 4);
+    // 8 head warps are two blocks per chunk and need 16 chunks.
+    assert_eq!(decode_chunks(8192, 8, SMS), 16);
+    // One block per chunk needs 32 chunks, and a longer scan stays there.
+    assert_eq!(decode_chunks(8192, 2, SMS), 32);
     assert_eq!(
-        decode_chunks(17, 40, 64),
-        2,
-        "a second chunk for 17 positions"
+        decode_chunks(1 << 20, 2, SMS),
+        32,
+        "capped, not proportional"
     );
+    // A wider device splits wider, up to the partial rows reserved.
+    assert_eq!(decode_chunks(8192, 40, 2 * SMS), 7);
     assert_eq!(
-        decode_chunks(32, 40, 128),
-        1,
-        "one chunk at the minimum size for a one-head warp"
-    );
-    // Granite 40 heads at head_dim 64: five blocks per chunk, so 39 chunks
-    // reach the 192-block target.
-    assert_eq!(decode_chunks(8192, 40, 64), 39);
-    // The same heads at head_dim 128 put one head in a warp: ten blocks per
-    // chunk reach the target at 20 chunks.
-    assert_eq!(decode_chunks(8192, 40, 128), 20);
-    // Qwen3 16 heads: four blocks per chunk needs 48 chunks to fill.
-    assert_eq!(decode_chunks(8192, 16, 128), 48);
-    assert_eq!(
-        decode_chunks(8192, 8, 128),
+        decode_chunks(1 << 20, 2, 8 * SMS),
         64,
         "capped by the partial rows"
     );
-    assert_eq!(
-        decode_chunks(1 << 20, 16, 128),
-        48,
-        "capped, not proportional"
-    );
+    // The warp count follows the GQA grouping: four heads per warp at one
+    // vector per lane, two at two, one at four, and one per head when the head
+    // counts do not divide.
+    assert_eq!(decode_head_warps(32, 4, 128), 8);
+    assert_eq!(decode_head_warps(16, 8, 128), 8);
+    assert_eq!(decode_head_warps(8, 1, 256), 2);
+    assert_eq!(decode_head_warps(8, 1, 512), 4);
+    assert_eq!(decode_head_warps(10, 4, 128), 10);
 }
 
 #[test]
@@ -199,7 +227,11 @@ fn split_decode_matches_unsplit_f16() {
                 // overwritten slots; since `e66342f` that is an error, so the
                 // window starts where the ring does.
                 let start = (pos + 1).saturating_sub(cache_len);
-                let n_chunks = decode_chunks(pos - start + 1, n_head, head_dim);
+                let n_chunks = decode_chunks(
+                    pos - start + 1,
+                    decode_head_warps(n_head, kv_heads, head_dim),
+                    cuda.sm_count(),
+                );
                 assert!(
                     n_chunks > 1,
                     "hd {head_dim} pos {pos} {label}: expected a split scan, got {n_chunks} chunk"
@@ -250,12 +282,34 @@ fn split_decode_matches_unsplit_f16() {
                 )
                 .expect("unsplit decode");
 
-                check(
+                let mut wrong_out = alloc(&cuda, DType::F32, q_dim);
+                attention_inner_f16_cache_batch(
+                    &cuda,
+                    &q,
+                    &k,
+                    &v,
+                    &mut wrong_out,
+                    1,
+                    pos - 1,
+                    kv_stride,
+                    head_dim,
+                    n_head,
+                    kv_heads,
+                    cache_len,
+                    scale,
+                    softcap,
+                    pos - start,
+                    cache_len <= pos,
+                )
+                .expect("wrong-input decode");
+
+                check_discriminating(
                     &format!(
-                        "f16 hd {head_dim} heads {n_head} pad {pad} pos {pos} {label} chunks {n_chunks}"
+                        "f16 hd {head_dim} heads {n_head} kv {kv_heads} pad {pad} pos {pos} {label} chunks {n_chunks}"
                     ),
                     &download(&cuda, &split_out, q_dim),
                     &download(&cuda, &unsplit_out, q_dim),
+                    &download(&cuda, &wrong_out, q_dim),
                 );
             }
         }
@@ -295,7 +349,11 @@ fn split_decode_matches_unsplit_q8() {
                 let pos = context - 1;
                 // Same window correction as the f16 case above.
                 let start = (pos + 1).saturating_sub(rows);
-                let n_chunks = decode_chunks(pos - start + 1, n_head, head_dim);
+                let n_chunks = decode_chunks(
+                    pos - start + 1,
+                    decode_head_warps(n_head, kv_heads, head_dim),
+                    cuda.sm_count(),
+                );
                 assert!(
                     n_chunks > 1,
                     "hd {head_dim} pos {pos}: expected a split scan, got {n_chunks} chunk"
@@ -365,6 +423,146 @@ fn split_decode_matches_unsplit_q8() {
                     ),
                     &download(&cuda, &split_out, q_dim),
                     &download(&cuda, &unsplit_out, q_dim),
+                );
+            }
+        }
+    }
+}
+
+/// Sinks and the relative-position bias, which the batched kernel does not take,
+/// against a host softmax over the same f16-exact caches. One context stays in a
+/// single chunk (the sink is seeded there) and one is split (the reduce seeds it).
+#[test]
+fn split_decode_sinks_and_bias_match_cpu() {
+    let Some(cuda) = device_or_skip() else { return };
+    const D_REL: usize = 3;
+    const EXTENT: usize = 40;
+    let scale = 0.17f32;
+    for (head_dim, n_head, kv_heads) in [(128usize, 16usize, 4usize), (256, 8, 1), (64, 6, 2)] {
+        for context in [12usize, 700] {
+            let kv_stride = kv_heads * head_dim;
+            let q_dim = n_head * head_dim;
+            // Multiples of 1/32 up to 1 are exact in f16, so the device sees the
+            // same K and V the host does.
+            let exact = |len: usize, seed: u64| -> Vec<f32> {
+                fill(len, seed)
+                    .iter()
+                    .map(|v| (v * 32.0).round() / 32.0)
+                    .collect()
+            };
+            let q = exact(q_dim, 3);
+            let k = exact(context * kv_stride, 5);
+            let v = exact(context * kv_stride, 7);
+            let sinks = fill(n_head, 11);
+            let states = fill(n_head * D_REL, 13);
+            let proj = fill(D_REL * EXTENT, 17);
+
+            let upload_f16 = |values: &[f32]| {
+                let f32_buffer = upload_f32(&cuda, values);
+                let mut f16_buffer = alloc(&cuda, DType::F16, values.len());
+                convert_f32_to_f16(&cuda, &mut f16_buffer, &f32_buffer).expect("to f16");
+                f16_buffer
+            };
+            let (k_dev, v_dev) = (upload_f16(&k), upload_f16(&v));
+            let (q_dev, sinks_dev) = (upload_f32(&cuda, &q), upload_f32(&cuda, &sinks));
+            let (states_dev, proj_dev) = (upload_f32(&cuda, &states), upload_f32(&cuda, &proj));
+
+            let pos = context - 1;
+            let run = |with_sinks: bool, with_bias: bool| -> Vec<f32> {
+                let mut out = alloc(&cuda, DType::F32, q_dim);
+                let mut splits = AttentionSplits::new(&cuda, q_dim, n_head).expect("splits");
+                let extras = AttentionBiasInputs {
+                    sinks: with_sinks.then_some(&sinks_dev),
+                    rel_bias: with_bias.then_some((&states_dev, &proj_dev, D_REL, EXTENT)),
+                };
+                attention_decode_mixed_biased(
+                    &cuda,
+                    &q_dev,
+                    &mut out,
+                    &mut splits,
+                    Some(&k_dev),
+                    Some(&v_dev),
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    pos,
+                    0,
+                    kv_stride,
+                    head_dim,
+                    n_head,
+                    kv_heads,
+                    context,
+                    0,
+                    false,
+                    scale,
+                    0.0,
+                    extras,
+                )
+                .expect("biased decode");
+                download(&cuda, &out, q_dim)
+            };
+
+            let host = |with_sinks: bool, with_bias: bool| -> Vec<f32> {
+                let mut out = vec![0.0f32; q_dim];
+                for h in 0..n_head {
+                    let kv_head = h * kv_heads / n_head;
+                    let scores: Vec<f32> = (0..context)
+                        .map(|t| {
+                            let row = t * kv_stride + kv_head * head_dim;
+                            let mut dot = 0.0f64;
+                            for d in 0..head_dim {
+                                dot += f64::from(q[h * head_dim + d]) * f64::from(k[row + d]);
+                            }
+                            let mut score = dot as f32 * scale;
+                            let dist = pos - t;
+                            if with_bias && dist < EXTENT {
+                                for r in 0..D_REL {
+                                    score += states[h * D_REL + r] * proj[r * EXTENT + dist];
+                                }
+                            }
+                            score
+                        })
+                        .collect();
+                    let sink = if with_sinks { Some(sinks[h]) } else { None };
+                    let max = scores
+                        .iter()
+                        .copied()
+                        .fold(sink.unwrap_or(f32::MIN), f32::max);
+                    let mut denom = sink.map_or(0.0, |s| f64::from((s - max).exp()));
+                    for d in 0..head_dim {
+                        let mut acc = 0.0f64;
+                        for (t, score) in scores.iter().enumerate() {
+                            acc += f64::from((score - max).exp())
+                                * f64::from(v[t * kv_stride + kv_head * head_dim + d]);
+                        }
+                        out[h * head_dim + d] = acc as f32;
+                    }
+                    for score in &scores {
+                        denom += f64::from((score - max).exp());
+                    }
+                    for d in 0..head_dim {
+                        out[h * head_dim + d] = (f64::from(out[h * head_dim + d]) / denom) as f32;
+                    }
+                }
+                out
+            };
+
+            let plain = host(false, false);
+            for (with_sinks, with_bias) in [(true, false), (false, true), (true, true)] {
+                let name = format!(
+                    "hd {head_dim} heads {n_head} kv {kv_heads} ctx {context} sinks {with_sinks} bias {with_bias}"
+                );
+                // The wrong input is the same call without the feature, so the
+                // check shows the feature changes the answer and the kernel
+                // follows the host.
+                check_discriminating(
+                    &name,
+                    &run(with_sinks, with_bias),
+                    &host(with_sinks, with_bias),
+                    &plain,
                 );
             }
         }
