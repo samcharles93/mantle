@@ -301,8 +301,11 @@ __global__ void __launch_bounds__(PREFILL_WARPS * 32) attention_prefill_f16_kern
 // m16n8k16 f16 mma with f32 accumulation, the online softmax runs on the
 // accumulator fragments, and the probabilities are rounded to f16 straight into
 // the A fragments of the P*V mma, so nothing but K/V tiles passes through
-// shared memory. Q and P are rounded to f16 where the scalar kernel keeps f32,
-// which is the same precision K and V already carry.
+// shared memory. K and V are f16 in the cache, so their mma operands are exact.
+// P is in [0, 1] and its f16 rounding is a relative 2^-11 on a weight, which
+// averages out over the keys. Q is split into two f16 terms because the score
+// error is absolute in the logit, and exp() turns that into a relative error on
+// every weight of the row.
 #define MMA_ATT_WARPS 4
 #define MMA_ATT_BQ (MMA_ATT_WARPS * 16)
 #define MMA_ATT_BK 64
@@ -377,18 +380,40 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
     const int64_t lastRow = (flat0 + MMA_ATT_BQ - 1) / group;
     const int rLast = lastRow < (int64_t)(n - 1) ? (int)lastRow : n - 1;
 
-    for (int idx = tid; idx < MMA_ATT_BQ * (HD / 4); idx += blockDim.x) {
-        const int qv = idx / (HD / 4);
-        const int d = (idx % (HD / 4)) * 4;
-        const int64_t flat = flat0 + qv;
-        const int r = (int)(flat / group);
-        const int h = kvHead * group + (int)(flat % group);
-        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (r < n) v = *reinterpret_cast<const float4*>(q + (size_t)r * qStride + (size_t)h * HD + d);
-        uint2 packed = make_uint2(att_pack_f16(v.x, v.y), att_pack_f16(v.z, v.w));
-        *reinterpret_cast<uint2*>(qs + qv * LD + d) = packed;
+    // Q is staged twice, as its f16 rounding and as the f16 rounding of what
+    // that dropped, so the scores see about 22 bits of Q rather than 11. The
+    // scores are scaled and exponentiated, so a rounding error of 2^-11 on a
+    // logit of 50 would otherwise move a probability by a few percent.
+    unsigned qf[KSTEPS][4], qlo[KSTEPS][4];
+#pragma unroll
+    for (int part = 0; part < 2; part++) {
+        for (int idx = tid; idx < MMA_ATT_BQ * (HD / 4); idx += blockDim.x) {
+            const int qv = idx / (HD / 4);
+            const int d = (idx % (HD / 4)) * 4;
+            const int64_t flat = flat0 + qv;
+            const int r = (int)(flat / group);
+            const int h = kvHead * group + (int)(flat % group);
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (r < n) v = *reinterpret_cast<const float4*>(q + (size_t)r * qStride + (size_t)h * HD + d);
+            if (part == 1) {
+                v.x -= __half2float(__float2half(v.x));
+                v.y -= __half2float(__float2half(v.y));
+                v.z -= __half2float(__float2half(v.z));
+                v.w -= __half2float(__float2half(v.w));
+            }
+            uint2 packed = make_uint2(att_pack_f16(v.x, v.y), att_pack_f16(v.z, v.w));
+            *reinterpret_cast<uint2*>(qs + qv * LD + d) = packed;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int ks_i = 0; ks_i < KSTEPS; ks_i++) {
+            const int mi = lane >> 3;
+            const int row = warp * 16 + (lane & 7) + ((mi & 1) << 3);
+            const int col = ks_i * 16 + ((mi >> 1) << 3);
+            att_ldmatrix_x4(part == 0 ? qf[ks_i] : qlo[ks_i], qs + row * LD + col);
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
     // This thread's two score rows (g and g + 8 of the warp's 16 vectors).
     int vPos[2], vStart[2];
@@ -413,15 +438,6 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
     warpStartMin = min(warpStartMin, __shfl_xor_sync(0xffffffffu, warpStartMin, 4));
     warpStartMin = min(warpStartMin, __shfl_xor_sync(0xffffffffu, warpStartMin, 8));
     warpStartMin = min(warpStartMin, __shfl_xor_sync(0xffffffffu, warpStartMin, 16));
-
-    unsigned qf[KSTEPS][4];
-#pragma unroll
-    for (int ks_i = 0; ks_i < KSTEPS; ks_i++) {
-        const int mi = lane >> 3;
-        const int row = warp * 16 + (lane & 7) + ((mi & 1) << 3);
-        const int col = ks_i * 16 + ((mi >> 1) << 3);
-        att_ldmatrix_x4(qf[ks_i], qs + row * LD + col);
-    }
 
     float m[2] = {-INFINITY, -INFINITY};
     float l[2] = {0.f, 0.f};
@@ -482,6 +498,8 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
                 att_ldmatrix_x4(b, ks + key * LD + col);
                 att_mma_f16(s[nt], qf[ks_i], b[0], b[1]);
                 att_mma_f16(s[nt + 1], qf[ks_i], b[2], b[3]);
+                att_mma_f16(s[nt], qlo[ks_i], b[0], b[1]);
+                att_mma_f16(s[nt + 1], qlo[ks_i], b[2], b[3]);
             }
         }
 
