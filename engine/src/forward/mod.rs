@@ -464,6 +464,30 @@ impl Model {
         }
     }
 
+    /// Move back to `pos`, keeping the KV rows before it; the rows after are
+    /// overwritten as new positions arrive. Refused (returning `false`) when a
+    /// short-conv, DeltaNet or Mamba state has absorbed the later tokens, and
+    /// when a ring cache has wrapped, since its slots may hold later positions
+    /// in place of rows the kept prefix needs.
+    pub fn rewind(&mut self, pos: usize) -> bool {
+        if pos > self.pos {
+            return false;
+        }
+        let layers = &self.instance.layers;
+        let recurrent = layers
+            .iter()
+            .any(|l| l.short_conv.is_some() || l.delta_net.is_some() || l.mamba.is_some());
+        let wrapped = layers.iter().any(|l| {
+            let len = l.attn_cache.cache_len();
+            len > 0 && self.pos > len
+        });
+        if recurrent || wrapped {
+            return false;
+        }
+        self.pos = pos;
+        true
+    }
+
     /// Run one autoregressive step and return the logits.
     ///
     /// The vector is an owned copy of the logits buffer; the `generate::Model`
@@ -1177,6 +1201,10 @@ impl crate::generate::Model for Model {
 
     fn reset(&mut self) {
         Model::reset(self);
+    }
+
+    fn rewind(&mut self, pos: usize) -> bool {
+        Model::rewind(self, pos)
     }
 }
 

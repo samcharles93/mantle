@@ -30,6 +30,17 @@ pub trait Model {
     fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String>;
     fn reset(&mut self);
 
+    /// Keep the first `pos` positions and drop the rest, so the next token
+    /// runs at `pos`. Returns `false` when the driver cannot: a recurrent
+    /// state has already absorbed the later tokens and keeps no earlier copy,
+    /// or a ring cache has overwritten rows the kept prefix needs. The caller
+    /// then resets.
+    ///
+    /// The default refuses, which keeps a driver without the hook correct.
+    fn rewind(&mut self, _pos: usize) -> bool {
+        false
+    }
+
     fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
         let mut logits = Vec::new();
         for &id in ids {
@@ -262,11 +273,24 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             return Ok((self.context.clone(), stats));
         }
 
-        let mismatch = self.context.len() > all_tokens.len()
-            || all_tokens.iter().zip(&self.context).any(|(a, b)| a != b);
-        if mismatch {
-            self.model.reset();
-            self.context.clear();
+        // A prompt that departs from the context partway (a chat template that
+        // drops earlier thinking, a retry, an edit) keeps the common prefix when
+        // the driver can rewind to it, so only the changed tail is prefilled.
+        // At least one prompt token is always run, because sampling needs its
+        // logits.
+        let common = all_tokens
+            .iter()
+            .zip(&self.context)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common < self.context.len() {
+            let keep = common.min(all_tokens.len().saturating_sub(1));
+            if keep > 0 && self.model.rewind(keep) {
+                self.context.truncate(keep);
+            } else {
+                self.model.reset();
+                self.context.clear();
+            }
         }
 
         let prompt_started = std::time::Instant::now();
@@ -590,6 +614,101 @@ mod tests {
         let (out, _) = g.run(&[9, 9], 1, None).unwrap();
         // Reset happened, so the second run starts from the new prompt.
         assert_eq!(out, vec![9, 9, 4]);
+    }
+
+    /// A driver that records the rewinds it is asked for and the tokens it
+    /// runs, and grants or refuses every rewind.
+    struct RewindModel {
+        inner: FakeModel,
+        allow: bool,
+        rewinds: Vec<usize>,
+        ran: Vec<i32>,
+    }
+
+    impl RewindModel {
+        fn new(allow: bool) -> Self {
+            Self {
+                inner: FakeModel::new(logits(&[3; 16])),
+                allow,
+                rewinds: Vec::new(),
+                ran: Vec::new(),
+            }
+        }
+    }
+
+    impl Model for RewindModel {
+        fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String> {
+            self.ran.push(id);
+            self.inner.forward_token(id)
+        }
+
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+
+        fn rewind(&mut self, pos: usize) -> bool {
+            self.rewinds.push(pos);
+            self.allow
+        }
+    }
+
+    /// What the model saw during the second of two runs.
+    struct Seen {
+        rewinds: Vec<usize>,
+        resets: usize,
+        ran: Vec<i32>,
+        prompt_tokens: usize,
+    }
+
+    fn two_prompts(allow: bool, first: &[i32], second: &[i32]) -> Seen {
+        let mut g = Generator::new(RewindModel::new(allow), greedy(), FakeDecoder, vec![]);
+        g.run(first, 0, None).unwrap();
+        g.model_mut().ran.clear();
+        let (out, stats) = g.run(second, 0, None).unwrap();
+        assert_eq!(out, second);
+        let model = g.model();
+        Seen {
+            rewinds: model.rewinds.clone(),
+            resets: model.inner.resets,
+            ran: model.ran.clone(),
+            prompt_tokens: stats.prompt_tokens,
+        }
+    }
+
+    #[test]
+    fn changed_prompt_rewinds_to_the_common_prefix() {
+        let seen = two_prompts(true, &[0, 1, 2, 5], &[0, 1, 9, 9, 9]);
+        assert_eq!(seen.rewinds, vec![2]);
+        assert_eq!(seen.resets, 0);
+        assert_eq!(seen.ran, vec![9, 9, 9]);
+        assert_eq!(seen.prompt_tokens, 3);
+    }
+
+    /// A prompt that is a prefix of the context still runs its last token,
+    /// because the sample after it needs that token's logits.
+    #[test]
+    fn a_shorter_prompt_reruns_its_last_token() {
+        let seen = two_prompts(true, &[0, 1, 2, 5], &[0, 1]);
+        assert_eq!(seen.rewinds, vec![1]);
+        assert_eq!(seen.ran, vec![1]);
+        assert_eq!(seen.prompt_tokens, 1);
+    }
+
+    #[test]
+    fn a_refused_rewind_resets_and_prefills_everything() {
+        let seen = two_prompts(false, &[0, 1, 2, 5], &[0, 1, 9, 9, 9]);
+        assert_eq!(seen.rewinds, vec![2]);
+        assert_eq!(seen.resets, 1);
+        assert_eq!(seen.ran, vec![0, 1, 9, 9, 9]);
+        assert_eq!(seen.prompt_tokens, 5);
+    }
+
+    /// Nothing in common: no rewind is asked for, the model resets.
+    #[test]
+    fn a_prompt_with_no_common_prefix_resets() {
+        let seen = two_prompts(true, &[0, 1], &[7, 1]);
+        assert!(seen.rewinds.is_empty());
+        assert_eq!(seen.resets, 1);
     }
 
     #[test]

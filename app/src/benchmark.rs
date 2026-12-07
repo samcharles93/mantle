@@ -336,8 +336,9 @@ fn print_report(results: &[RunResult]) {
     }
 }
 
-/// Runs the warmups, then the measured runs. Each run prefills the prompt
-/// again.
+/// Runs the warmups, then the measured runs. Each run resets first and
+/// prefills the whole prompt: the generator would otherwise keep the prompt
+/// in the cache from the run before and prefill one token.
 fn bench_runs<M: GenModel, D: GenDecoder>(
     mut generator: Generator<M, D>,
     tokens: &[i32],
@@ -345,11 +346,13 @@ fn bench_runs<M: GenModel, D: GenDecoder>(
     after_warmup: impl FnOnce(),
 ) -> Result<Vec<RunResult>, String> {
     for _ in 0..args.warmup {
+        generator.reset();
         generator.run(tokens, args.steps, None)?;
     }
     after_warmup();
     let mut results = Vec::with_capacity(args.runs);
     for _ in 0..args.runs {
+        generator.reset();
         let (_, stats) = generator.run(tokens, args.steps, None)?;
         results.push(RunResult::from_stats(&stats));
     }
@@ -418,6 +421,59 @@ mod tests {
         );
         assert_eq!(lines[5], "");
         assert_eq!(lines[6], "Avg          11.2       63.9       37.8");
+    }
+
+    /// A model that grants every rewind and counts the tokens it runs, so a
+    /// run that skipped the reset would run one prompt token, not the prompt.
+    struct Rewinds(std::rc::Rc<std::cell::Cell<usize>>);
+
+    impl GenModel for Rewinds {
+        fn forward_token(&mut self, _id: i32) -> Result<Vec<f32>, String> {
+            self.0.set(self.0.get() + 1);
+            Ok(vec![1.0, 0.0, 0.0, 0.0])
+        }
+
+        fn reset(&mut self) {}
+
+        fn rewind(&mut self, _pos: usize) -> bool {
+            true
+        }
+    }
+
+    struct Silent;
+
+    impl GenDecoder for Silent {
+        fn decode(&self, _ids: &[i32]) -> Result<String, String> {
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn every_run_prefills_the_whole_prompt() {
+        let tokens = [1, 2, 3, 2, 1];
+        let args = parse(&["--warmup", "1", "--runs", "3", "-n", "4"]);
+        let generator = |ran| {
+            Generator::new(
+                Rewinds(ran),
+                Sampler::new(SamplerConfig::default()),
+                Silent,
+                Vec::new(),
+            )
+        };
+
+        let ran = std::rc::Rc::default();
+        generator(std::rc::Rc::clone(&ran))
+            .run(&tokens, args.steps, None)
+            .expect("one run");
+        let one_run = ran.get();
+
+        let ran = std::rc::Rc::default();
+        bench_runs(generator(std::rc::Rc::clone(&ran)), &tokens, &args, || {}).expect("runs");
+        assert_eq!(
+            ran.get(),
+            4 * one_run,
+            "a warmup and three runs, each from a cold cache"
+        );
     }
 
     fn parse(extra: &[&str]) -> BenchmarkArgs {

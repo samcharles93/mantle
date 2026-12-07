@@ -1794,6 +1794,27 @@ impl DeviceModel {
         Ok(())
     }
 
+    /// Move back to `pos`, keeping the KV rows before it; the rows after are
+    /// overwritten as new positions arrive. Refused (returning `false`) when a
+    /// short-conv, DeltaNet or looped-block state has absorbed the later
+    /// tokens, and when a ring cache has wrapped, since its slots may hold
+    /// later positions in place of rows the kept prefix needs.
+    pub fn rewind(&mut self, pos: usize) -> bool {
+        if pos > self.pos || self.looped.is_some() {
+            return false;
+        }
+        let recurrent = self
+            .layers
+            .iter()
+            .any(|l| l.short_conv.is_some() || l.delta_net.is_some());
+        let wrapped = self.kv.iter().flatten().any(|c| self.pos > c.cache_len);
+        if recurrent || wrapped {
+            return false;
+        }
+        self.pos = pos;
+        true
+    }
+
     /// Run one token and return its logits.
     pub fn forward_token(&mut self, token: u32) -> Result<Vec<f32>, DeviceError> {
         let _stage = StageGuard::new(&self.cuda, Stage::Decode, 1);

@@ -106,6 +106,15 @@ impl Model for Runner {
         }
     }
 
+    /// The looped driver's key convolutions carry state with no earlier copy,
+    /// so it refuses and the caller resets.
+    fn rewind(&mut self, pos: usize) -> bool {
+        match self {
+            Self::Dense(model) => model.rewind(pos),
+            Self::Inkling(_) => false,
+        }
+    }
+
     fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
         match self {
             Self::Dense(model) => model.prefill(ids).map_err(|err| err.to_string()),

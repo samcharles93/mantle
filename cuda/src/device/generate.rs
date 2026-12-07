@@ -29,6 +29,11 @@ impl Model for DeviceModel {
         self.reset_error = DeviceModel::reset(self).err();
     }
 
+    /// A pending reset error refuses, so the reset path that follows reports it.
+    fn rewind(&mut self, pos: usize) -> bool {
+        self.reset_error.is_none() && DeviceModel::rewind(self, pos)
+    }
+
     fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
         self.take_reset_error()?;
         let tokens = ids

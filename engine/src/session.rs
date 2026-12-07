@@ -7,7 +7,8 @@
 //! encoded and appended to the cached context; if a full re-encode disagrees
 //! with the cached token prefix (for example, a BPE merge crossing the
 //! boundary between generated text and template markup), the session falls
-//! back to the full tokenization so the generator cleanly re-prefills.
+//! back to the full tokenization. The generator then keeps the cache up to the
+//! first token that differs, when the model can rewind, and prefills the rest.
 
 use std::sync::atomic::AtomicBool;
 

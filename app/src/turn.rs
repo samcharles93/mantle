@@ -2,7 +2,8 @@
 //!
 //! A one-shot answer, a conversation and a side-by-side run all go through
 //! [`load`] and [`stream_turn`], so each backend is wired up once. The session
-//! underneath reuses the KV cache when the next prompt extends the last one.
+//! underneath keeps the KV cache up to where the next prompt departs from the
+//! last one, when the model can rewind.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -627,6 +628,33 @@ pub(crate) mod tests {
             first.summary.prompt_tokens
         );
         assert_eq!(second.summary.context_limit, 512);
+
+        // A history that changes partway, as when a template drops earlier
+        // thinking, keeps the cache up to the change: everything before the
+        // first answer is reused.
+        let mut edited = messages.clone();
+        edited[1] = crate::assistant_message("Hi there, nice to meet you!");
+        let rendered_edit = crate::render_conversation(&loaded, &edited, &cli).expect("render");
+        let edited_len = loaded
+            .tokenizer
+            .encode(&rendered_edit.text)
+            .expect("encode")
+            .len();
+        let third = stream_turn(
+            &mut loaded,
+            &rendered_edit,
+            &media,
+            &cli,
+            &mut output,
+            &cancel,
+        )
+        .expect("edited turn");
+        assert!(
+            third.summary.prompt_tokens < edited_len - first.summary.prompt_tokens + 2,
+            "the edited turn prefilled {} of {edited_len} prompt tokens; turn one alone was {}",
+            third.summary.prompt_tokens,
+            first.summary.prompt_tokens
+        );
 
         // After a reset nothing is reused: the whole prompt is prefilled.
         loaded.turns.reset();
