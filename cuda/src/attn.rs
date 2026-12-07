@@ -923,7 +923,7 @@ impl AttentionSplits {
 /// at one 8-element vector per lane, two at two and one at four, and head counts
 /// that do not divide keep one head per warp.
 pub fn decode_head_warps(n_head: usize, kv_heads: usize, head_dim: usize) -> usize {
-    if kv_heads == 0 || n_head % kv_heads != 0 {
+    if kv_heads == 0 || !n_head.is_multiple_of(kv_heads) {
         return n_head;
     }
     let gqa = n_head / kv_heads;
