@@ -28,7 +28,7 @@ impl Message {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct ToolCall {
     #[serde(default)]
     pub id: String,
@@ -38,7 +38,7 @@ pub struct ToolCall {
     pub function: ToolCallFunction,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct ToolCallFunction {
     #[serde(default)]
     pub name: String,

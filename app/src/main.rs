@@ -22,6 +22,7 @@ use mantle_tokenizer::Tokenizer;
 use mantle_tokenizer::from_mcf::{TokenizerPaths, load_tokenizer_bytes};
 use mcf::{File, SectionType};
 
+mod agent;
 mod allocate;
 mod benchmark;
 mod catalog;
@@ -187,6 +188,7 @@ enum Commands {
 
 const SAMPLING: &str = "Sampling";
 const REASONING: &str = "Reasoning";
+const TOOLS: &str = "Tools";
 const MEDIA: &str = "Media";
 const OUTPUT: &str = "Output";
 const ADVANCED: &str = "Advanced";
@@ -270,6 +272,26 @@ struct RunArgs {
     /// `auto` shows thinking apart from the answer; `none` prints raw text
     #[arg(long = "reasoning-format", default_value = "auto", help_heading = REASONING)]
     reasoning_format: String,
+
+    /// Enable the built-in read-only tools (`read`, `grep`, `find`, `ls`) and run the tool loop
+    #[arg(long = "agent", help_heading = TOOLS)]
+    agent: bool,
+
+    /// Comma-separated built-in tools to enable (`read,grep,find,ls`, `all`, or `off`)
+    #[arg(short = 't', long = "tools", value_name = "LIST", help_heading = TOOLS)]
+    tools: Option<String>,
+
+    /// Prompt on stderr before running each tool call
+    #[arg(long = "confirm", help_heading = TOOLS)]
+    confirm: bool,
+
+    /// Maximum tool-call rounds per prompt; 0 means unlimited
+    #[arg(long = "max-tool-turns", default_value_t = 16, help_heading = TOOLS)]
+    max_tool_turns: usize,
+
+    /// Working directory for built-in tools (defaults to the current directory)
+    #[arg(long = "workdir", value_name = "DIR", help_heading = TOOLS)]
+    workdir: Option<PathBuf>,
 
     /// Image (PNG/JPEG) to attach; repeatable
     #[arg(long = "image", help_heading = MEDIA)]
@@ -676,6 +698,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
 
     let models = resolve_run_models(&cli, &cfg, &names, matches!(mode, Mode::Once(_)))?;
     let media = load_media(&cli)?;
+    let agent_cfg = resolve_agent_config(&cli)?;
     if cli.profile && !(matches!(mode, Mode::Once(_)) && models.len() == 1) {
         return Err(paths::Usage(
             "--profile reports one prompt on one model; give a prompt and name one model"
@@ -699,12 +722,18 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
                 (false, Some(path)) => (None, load_messages_json(path)?),
                 (false, None) => (None, Vec::new()),
             };
-            chat::run(model, &cli, &cfg, seed, start, media)
+            chat::run(model, &cli, &cfg, seed, start, media, agent_cfg)
         }
         Mode::Once(prompt) if models.len() > 1 => {
+            if agent_cfg.enabled() {
+                return Err(paths::Usage(
+                    "--agent / --tools runs on one model at a time".to_string(),
+                )
+                .into());
+            }
             chat::side_by_side(&models, &cli, &cfg, seed, &prompt)
         }
-        Mode::Once(prompt) => once(&models[0], &cli, &cfg, seed, &prompt, &media),
+        Mode::Once(prompt) => once(&models[0], &cli, &cfg, seed, &prompt, &media, &agent_cfg),
     }
 }
 
@@ -738,6 +767,47 @@ fn resolve_run_models(
     Ok(models)
 }
 
+/// Resolves `--agent`, `--tools`, `--workdir`, `--confirm` and
+/// `--max-tool-turns` into an [`agent::AgentConfig`].
+fn resolve_agent_config(cli: &RunArgs) -> Result<agent::AgentConfig, Box<dyn std::error::Error>> {
+    let tools = match (&cli.tools, cli.agent) {
+        (Some(spec), _) => mantle_app::tools::ToolSet::parse_list(spec).map_err(paths::Usage)?,
+        (None, true) => mantle_app::tools::ToolSet::read_only(),
+        (None, false) => mantle_app::tools::ToolSet::none(),
+    };
+    if !tools.is_empty() && cli.no_template {
+        return Err(paths::Usage(
+            "--agent / --tools cannot be combined with --no-template".to_string(),
+        )
+        .into());
+    }
+    if !tools.is_empty() && cli.tools_json.is_some() {
+        return Err(paths::Usage(
+            "--agent / --tools cannot be combined with --tools-json".to_string(),
+        )
+        .into());
+    }
+    let workdir = match &cli.workdir {
+        Some(dir) => {
+            if !dir.is_dir() {
+                return Err(paths::Usage(format!(
+                    "--workdir {} is not an existing directory",
+                    dir.display()
+                ))
+                .into());
+            }
+            dir.canonicalize().unwrap_or_else(|_| dir.clone())
+        }
+        None => std::env::current_dir()?,
+    };
+    Ok(agent::AgentConfig {
+        tools,
+        workdir,
+        max_turns: cli.max_tool_turns,
+        confirm: cli.confirm,
+    })
+}
+
 /// One answer: load, render, stream, report. With `--continue` the exchange
 /// is appended to the saved conversation.
 fn once(
@@ -747,6 +817,7 @@ fn once(
     seed: i64,
     prompt: &str,
     media: &MediaInput,
+    agent_cfg: &agent::AgentConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let saved = match cli.continue_chat {
         true => chat::latest(model)?,
@@ -767,20 +838,20 @@ fn once(
     if !messages.iter().any(|m| m.role.eq_ignore_ascii_case("user")) {
         return Err(paths::Usage("no prompt: the messages have no user turn".to_string()).into());
     }
-    let rendered = render_conversation(&loaded, &messages, cli)?;
-    let mut output = style::Output::detect()
-        .with_framing(rendered.display.framing.clone())
-        .with_stats(stats_form(cli, style::Stats::Full));
-    let outcome = chat::interruptible(|cancel| {
-        turn::stream_turn(&mut loaded, &rendered, media, cli, &mut output, cancel)
-    })?;
-    println!();
+    let outcome = agent::run_turn(
+        &mut loaded,
+        &mut messages,
+        media,
+        cli,
+        seed,
+        agent_cfg,
+        stats_form(cli, style::Stats::Full),
+    )?;
     if cli.verbose
         && let Some(reason) = loaded.turns.prefill_fallback()
     {
         style::warning(&format!("prompt ran one token at a time: {reason}"));
     }
-    output.summary(&outcome.summary, &loaded.name, seed);
     if mantle_engine::profile::enabled() {
         mantle_engine::profile::dump(outcome.summary.gen_tokens as u64);
     }
@@ -788,7 +859,6 @@ fn once(
         print_profile(loaded.profile.as_deref());
     }
     if let Some((path, _)) = saved {
-        messages.push(assistant_message(&outcome.answer));
         chat::save(&path, &loaded.name, &messages)?;
     }
     Ok(())
@@ -817,6 +887,20 @@ fn render_conversation(
     messages: &[Message],
     cli: &RunArgs,
 ) -> Result<RenderedPrompt, Box<dyn std::error::Error>> {
+    let tools = match &cli.tools_json {
+        Some(path) => load_tools_json(path)?,
+        None => Vec::new(),
+    };
+    render_conversation_with_tools(loaded, messages, &tools, cli)
+}
+
+/// Renders the conversation with an explicit tool definition list.
+pub(crate) fn render_conversation_with_tools(
+    loaded: &turn::Loaded,
+    messages: &[Message],
+    tools: &[Value],
+    cli: &RunArgs,
+) -> Result<RenderedPrompt, Box<dyn std::error::Error>> {
     if cli.no_template {
         return Ok(RenderedPrompt {
             text: last_user_text(messages)?,
@@ -824,13 +908,9 @@ fn render_conversation(
             display: Default::default(),
         });
     }
-    let tools = match &cli.tools_json {
-        Some(path) => load_tools_json(path)?,
-        None => Vec::new(),
-    };
     let rendered = render_messages_prompt(
         messages,
-        &tools,
+        tools,
         &last_user_text(messages).unwrap_or_default(),
         &loaded.tokenizer,
         &loaded.tok_cfg,
@@ -1913,6 +1993,39 @@ mod tests {
         let tools = load_tools_json(&tools_path).expect("tools");
         assert_eq!(tools.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_and_tools_flags_resolve_and_validate() {
+        use mantle_app::tools::{ToolName, ToolSet};
+
+        let cli = parse_run(&["--agent", "m.mcf", "hi"]);
+        let cfg = resolve_agent_config(&cli).expect("agent config");
+        assert_eq!(cfg.tools, ToolSet::read_only());
+        assert_eq!(cfg.max_turns, 16);
+        assert!(!cfg.confirm);
+
+        let cli = parse_run(&[
+            "--tools",
+            "read,grep",
+            "--confirm",
+            "--max-tool-turns",
+            "5",
+            "m.mcf",
+            "hi",
+        ]);
+        let cfg = resolve_agent_config(&cli).expect("subset config");
+        assert_eq!(cfg.tools.names(), &[ToolName::Read, ToolName::Grep]);
+        assert_eq!(cfg.max_turns, 5);
+        assert!(cfg.confirm);
+
+        let conflict = parse_run(&["--agent", "--no-template", "m.mcf", "hi"]);
+        let err = resolve_agent_config(&conflict).unwrap_err().to_string();
+        assert!(err.contains("--no-template"), "{err}");
+
+        let bad_tool = parse_run(&["--tools", "bogus", "m.mcf", "hi"]);
+        let err = resolve_agent_config(&bad_tool).unwrap_err().to_string();
+        assert!(err.contains("unknown tool"), "{err}");
     }
 
     #[cfg(feature = "cuda")]

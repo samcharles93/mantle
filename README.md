@@ -39,8 +39,10 @@ and the list. `default_model` in the config file is used when no model is given
 and nobody is at a terminal.
 
 In a conversation, `/?` lists the commands (`/model`, `/retry`, `/system`,
-`/clear`, `/save`, `/bye`). Ctrl-C stops a reply. Conversations save
+`/tools`, `/clear`, `/save`, `/bye`). Ctrl-C stops a reply. Conversations save
 themselves under `~/.local/state/mantle/chats/` in the `--messages-json` format.
+
+Pass `--agent` (or `--tools read,grep,find,ls`) to give the model read-only workspace tools and run a tool-calling loop in either one-shot or interactive mode. Tools run automatically by default; pass `--confirm` to prompt before each call, `--workdir` to set the root directory, or `--max-tool-turns` to cap rounds.
 
 For scripts: the answer is the only thing on stdout. `-q` drops thinking, stats
 and notices; `--stats json` prints one JSON line on stderr; `--seed` repeats a

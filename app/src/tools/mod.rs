@@ -1,0 +1,276 @@
+//! Built-in read-only tools (`read`, `grep`, `find`, `ls`), their JSON schemas,
+//! and a multi-format parser for model tool calls.
+
+pub mod defs;
+pub mod exec;
+pub mod parse;
+
+use std::fmt;
+use std::path::Path;
+
+use crate::template::Value;
+
+/// Built-in read-only tools available to `mantle run --agent` / `--tools`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ToolName {
+    Read,
+    Grep,
+    Find,
+    Ls,
+}
+
+impl ToolName {
+    /// All built-in read-only tools in canonical display order.
+    pub const READ_ONLY: [Self; 4] = [Self::Read, Self::Grep, Self::Find, Self::Ls];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Grep => "grep",
+            Self::Find => "find",
+            Self::Ls => "ls",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "read" => Some(Self::Read),
+            "grep" => Some(Self::Grep),
+            "find" => Some(Self::Find),
+            "ls" => Some(Self::Ls),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ToolName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The enabled set of built-in tools for a run or conversation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolSet {
+    tools: Vec<ToolName>,
+}
+
+impl ToolSet {
+    pub fn none() -> Self {
+        Self { tools: Vec::new() }
+    }
+
+    pub fn read_only() -> Self {
+        Self {
+            tools: ToolName::READ_ONLY.to_vec(),
+        }
+    }
+
+    /// Parses a comma-separated tool specification such as `read,grep`, `all`,
+    /// `readonly`, or `off`.
+    pub fn parse_list(spec: &str) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            return Ok(Self::none());
+        }
+        let mut selected = Vec::new();
+        for raw in trimmed.split(',') {
+            let item = raw.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if item.eq_ignore_ascii_case("all")
+                || item.eq_ignore_ascii_case("readonly")
+                || item.eq_ignore_ascii_case("read-only")
+                || item.eq_ignore_ascii_case("on")
+            {
+                for tool in ToolName::READ_ONLY {
+                    if !selected.contains(&tool) {
+                        selected.push(tool);
+                    }
+                }
+                continue;
+            }
+            let Some(tool) = ToolName::from_name(item) else {
+                let valid = ToolName::READ_ONLY
+                    .iter()
+                    .map(|t| t.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "unknown tool `{item}`; available tools: {valid} (or `all`, `off`)"
+                ));
+            };
+            if !selected.contains(&tool) {
+                selected.push(tool);
+            }
+        }
+        selected.sort();
+        Ok(Self { tools: selected })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
+    }
+
+    pub fn contains(&self, tool: ToolName) -> bool {
+        self.tools.contains(&tool)
+    }
+
+    pub fn names(&self) -> &[ToolName] {
+        &self.tools
+    }
+
+    /// Comma-separated list of enabled tool names.
+    pub fn summary(&self) -> String {
+        self.tools
+            .iter()
+            .map(|t| t.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// OpenAI-compatible function-tool schemas for the enabled tools.
+    pub fn definitions(&self) -> Vec<Value> {
+        self.tools.iter().map(|&t| defs::schema_for(t)).collect()
+    }
+
+    /// Short system-prompt note describing the enabled tools and working directory.
+    pub fn system_guidance(&self, workdir: &Path) -> String {
+        defs::system_guidance(self, workdir)
+    }
+}
+
+/// Output of one tool invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolResult {
+    /// Text fed back to the model in the `role: "tool"` message.
+    pub output: String,
+    /// True when execution failed (still returned to the model so it can recover).
+    pub is_error: bool,
+    /// Compact one-line summary for stderr status output.
+    pub brief: String,
+}
+
+impl ToolResult {
+    pub fn ok(output: String, brief: impl Into<String>) -> Self {
+        Self {
+            output,
+            is_error: false,
+            brief: brief.into(),
+        }
+    }
+
+    pub fn err(message: impl Into<String>) -> Self {
+        let msg = message.into();
+        let brief = msg.lines().next().unwrap_or("error").to_string();
+        Self {
+            output: format!("Error: {msg}"),
+            is_error: true,
+            brief,
+        }
+    }
+}
+
+/// Executes a tool call if `name` is enabled in `set`.
+pub fn execute(set: &ToolSet, workdir: &Path, name: &str, args: Option<&Value>) -> ToolResult {
+    let Some(tool) = ToolName::from_name(name) else {
+        let enabled = set.summary();
+        return ToolResult::err(format!("unknown tool `{name}`; enabled tools: {enabled}"));
+    };
+    if !set.contains(tool) {
+        let enabled = set.summary();
+        return ToolResult::err(format!(
+            "tool `{name}` is not enabled; enabled tools: {enabled}"
+        ));
+    }
+    match tool {
+        ToolName::Read => exec::read(workdir, args),
+        ToolName::Grep => exec::grep(workdir, args),
+        ToolName::Find => exec::find(workdir, args),
+        ToolName::Ls => exec::ls(workdir, args),
+    }
+}
+
+/// Formats a compact one-line description of a tool call for stderr status and
+/// `--confirm` prompts.
+pub fn format_call_summary(name: &str, args: Option<&Value>) -> String {
+    let map = args.and_then(Value::as_object);
+    let get_str = |k: &str| map.and_then(|m| m.get(k)).and_then(Value::as_str);
+    let get_int = |k: &str| {
+        map.and_then(|m| m.get(k)).and_then(|v| match v {
+            Value::Number(n) if n.is_finite() && *n >= 0.0 => Some(*n as usize),
+            Value::String(s) => s.trim().parse::<usize>().ok(),
+            _ => None,
+        })
+    };
+    match name {
+        "read" => {
+            let path = get_str("path").unwrap_or("?");
+            match (get_int("offset"), get_int("limit")) {
+                (Some(offset), Some(limit)) => format!("read {path} (lines {offset}..+{limit})"),
+                (Some(offset), None) => format!("read {path} (from line {offset})"),
+                (None, Some(limit)) => format!("read {path} (limit {limit})"),
+                (None, None) => format!("read {path}"),
+            }
+        }
+        "grep" => {
+            let pattern = get_str("pattern").unwrap_or("?");
+            let path = get_str("path").unwrap_or(".");
+            match get_str("glob") {
+                Some(glob) => format!("grep {pattern:?} in {path} ({glob})"),
+                None => format!("grep {pattern:?} in {path}"),
+            }
+        }
+        "find" => {
+            let pattern = get_str("pattern").unwrap_or("?");
+            let path = get_str("path").unwrap_or(".");
+            format!("find {pattern:?} in {path}")
+        }
+        "ls" => {
+            let path = get_str("path").unwrap_or(".");
+            format!("ls {path}")
+        }
+        other => match args {
+            Some(v) => match crate::template::json_string(v) {
+                Ok(json) => format!("{other} {json}"),
+                Err(_) => other.to_string(),
+            },
+            None => other.to_string(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_set_parses_names_and_aliases() {
+        assert_eq!(ToolSet::parse_list("all").unwrap(), ToolSet::read_only());
+        assert_eq!(
+            ToolSet::parse_list("readonly").unwrap(),
+            ToolSet::read_only()
+        );
+        assert_eq!(ToolSet::parse_list("off").unwrap(), ToolSet::none());
+        assert_eq!(ToolSet::parse_list("").unwrap(), ToolSet::none());
+
+        let subset = ToolSet::parse_list("ls, read, ls").unwrap();
+        assert_eq!(subset.names(), &[ToolName::Read, ToolName::Ls]);
+        assert_eq!(subset.summary(), "read, ls");
+
+        let err = ToolSet::parse_list("read,bash").unwrap_err();
+        assert!(err.contains("unknown tool `bash`"), "{err}");
+    }
+
+    #[test]
+    fn disabled_tool_returns_clear_error() {
+        let set = ToolSet::parse_list("read").unwrap();
+        let res = execute(&set, Path::new("."), "ls", None);
+        assert!(res.is_error);
+        assert!(res.output.contains("not enabled"), "{}", res.output);
+    }
+}

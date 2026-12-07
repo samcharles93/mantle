@@ -67,6 +67,8 @@ pub struct Output {
     thought_total: usize,
     /// Whether any answer text has been printed yet.
     answered: bool,
+    /// Optional filter that hides raw tool-call markup from stdout.
+    tool_filter: Option<mantle_app::tools::parse::ToolStreamFilter>,
 }
 
 impl Output {
@@ -82,7 +84,19 @@ impl Output {
             thinking_tokens: 0,
             thought_total: 0,
             answered: false,
+            tool_filter: None,
         }
+    }
+
+    /// Suppresses raw tool-call markup on stdout while keeping prose streaming.
+    pub fn with_tool_filter(mut self, enabled: bool) -> Self {
+        self.tool_filter = enabled.then(mantle_app::tools::parse::ToolStreamFilter::new);
+        self
+    }
+
+    /// True if any answer text was written to stdout during this turn.
+    pub fn has_answered(&self) -> bool {
+        self.answered
     }
 
     /// Sets the framing tokens to strip from the answer.
@@ -121,9 +135,26 @@ impl Output {
     pub fn content(&mut self, text: &str) {
         self.end_thinking();
         let text = self.unframed(text);
+        if let Some(filter) = self.tool_filter.as_mut() {
+            let safe = filter.push(&text);
+            self.write_answer(&safe);
+        } else {
+            self.write_answer(&text);
+        }
+    }
+
+    /// Flushes any tail held back by the tool-call stream filter.
+    pub fn finish_content(&mut self) {
+        if let Some(filter) = self.tool_filter.as_mut() {
+            let tail = filter.flush();
+            self.write_answer(&tail);
+        }
+    }
+
+    fn write_answer(&mut self, text: &str) {
         // Blank lines a model leaves after its thinking block are not answer.
         let text = match self.answered {
-            true => &*text,
+            true => text,
             false => text.trim_start_matches(['\n', '\r']),
         };
         if text.is_empty() {
@@ -233,6 +264,49 @@ pub fn warning(text: &str) {
         &format!("\x1b[2;33m  ! {text}\x1b[0m"),
         &format!("warning: {text}"),
     );
+}
+
+/// Prints a tool invocation line to stderr, unless `--quiet`.
+pub fn tool_call(summary: &str) {
+    emit(
+        &format!("{DIM}  ⚙ {summary}{RESET}"),
+        &format!("tool: {summary}"),
+    );
+}
+
+/// Prints a tool outcome line to stderr, unless `--quiet`.
+pub fn tool_result(name: &str, brief: &str, is_error: bool) {
+    if is_error {
+        emit(
+            &format!("\x1b[2;33m  ✗ {name} · {brief}\x1b[0m"),
+            &format!("tool {name} error: {brief}"),
+        );
+    } else {
+        emit(
+            &format!("{DIM}  ✓ {name} · {brief}{RESET}"),
+            &format!("tool {name}: {brief}"),
+        );
+    }
+}
+
+/// Prompts on stderr to confirm running a tool call (`--confirm`).
+pub fn confirm_tool(summary: &str) -> bool {
+    let mut stderr = std::io::stderr();
+    let _ = write!(stderr, "  ⚙ {summary} — run? [y/N] ");
+    let _ = stderr.flush();
+    let mut line = String::new();
+    let read_ok = std::fs::File::open("/dev/tty")
+        .ok()
+        .and_then(|tty| {
+            let mut reader = std::io::BufReader::new(tty);
+            std::io::BufRead::read_line(&mut reader, &mut line).ok()
+        })
+        .or_else(|| std::io::stdin().read_line(&mut line).ok())
+        .is_some();
+    if !read_ok {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// A horizontal rule above the footer.

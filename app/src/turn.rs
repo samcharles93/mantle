@@ -388,6 +388,10 @@ fn stop_tokens(tokenizer: &Tokenizer, gen_defaults: &GenDefaults) -> Vec<i32> {
 pub(crate) struct Outcome {
     /// The reply without its thinking, as it goes back into the conversation.
     pub answer: String,
+    /// The reply content before framing tokens were stripped, for tool-call parsing.
+    pub raw_answer: String,
+    /// Why generation stopped.
+    pub stopped: Stop,
     pub summary: RunSummary,
 }
 
@@ -459,6 +463,7 @@ pub(crate) fn stream_turn(
         }
         ran?
     };
+    output.finish_content();
     output.end_thinking();
     let stats = ran.result.stats;
     let rate = |tokens: usize, secs: f64| {
@@ -470,8 +475,11 @@ pub(crate) fn stream_turn(
     };
     let gen_secs = stats.generation_duration.as_secs_f64();
     let prompt_secs = stats.prompt_duration.as_secs_f64();
+    let stopped = Stop::of(&stats, ran.steps, ran.capped);
     Ok(Outcome {
         answer: output.unframed(&answer).into_owned(),
+        raw_answer: answer,
+        stopped,
         summary: RunSummary {
             gen_tps: rate(stats.tokens_generated, gen_secs),
             gen_tokens: stats.tokens_generated,
@@ -483,7 +491,7 @@ pub(crate) fn stream_turn(
             context: ran.result.tokens.len(),
             thought_tokens: output.thought_tokens(),
             context_limit: loaded.turns.context_limit(),
-            stop: Stop::of(&stats, ran.steps, ran.capped).label(),
+            stop: stopped.label(),
         },
     })
 }

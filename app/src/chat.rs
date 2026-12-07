@@ -11,14 +11,13 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mantle_app::template::{Message, Value, load_messages_json};
+use mantle_app::tools::ToolSet;
 use mantle_engine::multimodal::MediaInput;
 
+use crate::agent::{self, AgentConfig};
 use crate::style::{self, Output, Stats};
-use crate::turn::{self, Loaded, Outcome};
-use crate::{
-    RunArgs, add_system, assistant_message, config, paths, render_conversation, stats_form,
-    user_message,
-};
+use crate::turn::{self, Loaded};
+use crate::{RunArgs, add_system, config, paths, render_conversation, stats_form, user_message};
 
 /// Set by Ctrl-C while a reply is streaming.
 static CANCEL: AtomicBool = AtomicBool::new(false);
@@ -123,11 +122,62 @@ fn message_text(message: &Message) -> String {
 }
 
 /// Writes the conversation in the `--messages-json` format. Media blocks keep
-/// only their text, since the files they came from are not recorded.
+/// only their text, since the files they came from are not recorded; tool calls
+/// and tool results round-trip intact.
 pub fn save(path: &Path, model: &str, messages: &[Message]) -> Result<(), String> {
     let messages: Vec<serde_json::Value> = messages
         .iter()
-        .map(|m| serde_json::json!({ "role": m.role, "content": message_text(m) }))
+        .map(|m| {
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "role".to_string(),
+                serde_json::Value::String(m.role.clone()),
+            );
+            if m.content.is_none() && !m.tool_calls.is_empty() {
+                obj.insert("content".to_string(), serde_json::Value::Null);
+            } else {
+                obj.insert(
+                    "content".to_string(),
+                    serde_json::Value::String(message_text(m)),
+                );
+            }
+            if !m.tool_calls.is_empty() {
+                let calls = m
+                    .tool_calls
+                    .iter()
+                    .map(|c| {
+                        let args = c
+                            .function
+                            .arguments
+                            .as_ref()
+                            .map(serde_json::Value::from)
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        serde_json::json!({
+                            "id": c.id,
+                            "type": if c.call_type.is_empty() { "function" } else { &c.call_type },
+                            "function": {
+                                "name": c.function.name,
+                                "arguments": args,
+                            }
+                        })
+                    })
+                    .collect();
+                obj.insert("tool_calls".to_string(), serde_json::Value::Array(calls));
+            }
+            if !m.name.is_empty() {
+                obj.insert(
+                    "name".to_string(),
+                    serde_json::Value::String(m.name.clone()),
+                );
+            }
+            if !m.tool_call_id.is_empty() {
+                obj.insert(
+                    "tool_call_id".to_string(),
+                    serde_json::Value::String(m.tool_call_id.clone()),
+                );
+            }
+            serde_json::Value::Object(obj)
+        })
         .collect();
     let body = serde_json::json!({ "model": model, "messages": messages });
     if let Some(dir) = path.parent() {
@@ -145,6 +195,7 @@ enum Command<'a> {
     Clear,
     Retry,
     System(Option<&'a str>),
+    Tools(Option<&'a str>),
     Save(Option<&'a str>),
     Model(Option<&'a str>),
     Unknown(&'a str),
@@ -163,6 +214,7 @@ fn parse_command(line: &str) -> Option<Command<'_>> {
         "clear" => Command::Clear,
         "retry" => Command::Retry,
         "system" => Command::System(arg),
+        "tools" => Command::Tools(arg),
         "save" => Command::Save(arg),
         "model" => Command::Model(arg),
         other => Command::Unknown(other),
@@ -173,6 +225,7 @@ const HELP: &str = "\
 /model [name]   switch model, keeping the conversation
 /retry          answer the last message again
 /system [text]  set the system message, or clear it
+/tools [list]   show or set built-in tools (`on`, `off`, or `read,grep,find,ls`)
 /clear          start a new conversation
 /save [file]    save the conversation to a file
 /bye            leave (Ctrl-D also works)
@@ -264,34 +317,24 @@ fn load_announced(
     turn::load(path, cli, cfg, seed)
 }
 
-/// The one-line banner: model, backend, context, and how to get help.
-fn banner(loaded: &Loaded) -> String {
-    format!(
-        "{} · {} · ctx {} · /? for commands",
-        loaded.name,
-        loaded.backend,
-        loaded.turns.context_limit()
-    )
-}
-
-/// Answers the last message and prints the stats line.
-fn reply(
-    loaded: &mut Loaded,
-    messages: &[Message],
-    media: &MediaInput,
-    cli: &RunArgs,
-    seed: i64,
-) -> Result<Outcome, Box<dyn std::error::Error>> {
-    let rendered = render_conversation(loaded, messages, cli)?;
-    let mut output = Output::detect()
-        .with_framing(rendered.display.framing.clone())
-        .with_stats(stats_form(cli, Stats::Line));
-    let outcome = interruptible(|cancel| {
-        turn::stream_turn(loaded, &rendered, media, cli, &mut output, cancel)
-    })?;
-    println!();
-    output.summary(&outcome.summary, &loaded.name, seed);
-    Ok(outcome)
+/// The one-line banner: model, backend, context, optional tools, and help hint.
+fn banner(loaded: &Loaded, agent: &AgentConfig) -> String {
+    if agent.enabled() {
+        format!(
+            "{} · {} · ctx {} · tools: {} · /? for commands",
+            loaded.name,
+            loaded.backend,
+            loaded.turns.context_limit(),
+            agent.tools.summary()
+        )
+    } else {
+        format!(
+            "{} · {} · ctx {} · /? for commands",
+            loaded.name,
+            loaded.backend,
+            loaded.turns.context_limit()
+        )
+    }
 }
 
 /// A conversation with `model` until `/bye` or Ctrl-D.
@@ -302,12 +345,14 @@ pub fn run(
     seed: i64,
     start: (Option<PathBuf>, Vec<Message>),
     media: MediaInput,
+    agent: AgentConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut lines = Editor::new()?;
-    converse(&mut lines, model, cli, cfg, seed, start, media)
+    converse(&mut lines, model, cli, cfg, seed, start, media, agent)
 }
 
 /// The conversation loop, reading from any [`Lines`].
+#[allow(clippy::too_many_arguments)]
 pub fn converse(
     lines: &mut dyn Lines,
     model: &Path,
@@ -316,6 +361,7 @@ pub fn converse(
     seed: i64,
     start: (Option<PathBuf>, Vec<Message>),
     mut media: MediaInput,
+    mut agent: AgentConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut loaded = Some(load_announced(model, cli, cfg, seed)?);
     let (mut file, mut messages) = start;
@@ -326,7 +372,7 @@ pub fn converse(
     if file.is_none() {
         file = new_chat_path(&current(&loaded));
     }
-    style::notice(&banner(loaded.as_ref().expect("loaded")));
+    style::notice(&banner(loaded.as_ref().expect("loaded"), &agent));
     let turns = messages.iter().filter(|m| m.role == "user").count();
     if turns > 0 {
         style::notice(&format!("continuing a conversation of {turns} messages"));
@@ -365,6 +411,33 @@ pub fn converse(
                         None => "system message cleared",
                     });
                 }
+                Command::Tools(spec) => match spec {
+                    None => {
+                        if agent.enabled() {
+                            style::notice(&format!(
+                                "tools enabled: {} (workdir {})",
+                                agent.tools.summary(),
+                                agent.workdir.display()
+                            ));
+                        } else {
+                            style::notice("tools off; `/tools on` enables read, grep, find, ls");
+                        }
+                    }
+                    Some(raw) => match ToolSet::parse_list(raw) {
+                        Ok(next) => {
+                            agent.tools = next;
+                            if let Some(loaded) = loaded.as_mut() {
+                                loaded.turns.reset();
+                            }
+                            if agent.enabled() {
+                                style::notice(&format!("tools enabled: {}", agent.tools.summary()));
+                            } else {
+                                style::notice("tools disabled");
+                            }
+                        }
+                        Err(err) => style::warning(&err),
+                    },
+                },
                 Command::Save(target) => {
                     let path = target.map(PathBuf::from).or_else(|| file.clone());
                     match path {
@@ -392,7 +465,7 @@ pub fn converse(
                             let previous = loaded.take().map(|l| l.path);
                             match load_announced(&paths[0], cli, cfg, seed) {
                                 Ok(next) => {
-                                    style::notice(&banner(&next));
+                                    style::notice(&banner(&next, &agent));
                                     loaded = Some(next);
                                 }
                                 Err(err) => {
@@ -406,14 +479,19 @@ pub fn converse(
                         Err(err) => style::warning(&err.to_string()),
                     }
                 }
-                Command::Retry => match messages.last() {
-                    Some(last) if last.role == "assistant" => {
+                Command::Retry => {
+                    while messages
+                        .last()
+                        .is_some_and(|m| m.role == "assistant" || m.role == "tool")
+                    {
                         messages.pop();
-                        retry = true;
                     }
-                    Some(last) if last.role == "user" => retry = true,
-                    _ => style::warning("nothing to answer again"),
-                },
+                    if messages.last().is_some_and(|m| m.role == "user") {
+                        retry = true;
+                    } else {
+                        style::warning("nothing to answer again");
+                    }
+                }
                 Command::Unknown(word) => {
                     style::warning(&format!("no command /{word}; /? lists them"))
                 }
@@ -422,6 +500,7 @@ pub fn converse(
                 continue;
             }
         }
+        let checkpoint = messages.len();
         if !retry {
             let attach = if first_media {
                 &media
@@ -432,12 +511,20 @@ pub fn converse(
             first_media = false;
         }
         let Some(active) = loaded.as_mut() else {
+            messages.truncate(checkpoint);
             style::warning("no model loaded; /model to pick one");
             continue;
         };
-        match reply(active, &messages, &media, cli, seed) {
-            Ok(outcome) => {
-                messages.push(assistant_message(&outcome.answer));
+        match agent::run_turn(
+            active,
+            &mut messages,
+            &media,
+            cli,
+            seed,
+            &agent,
+            stats_form(cli, Stats::Line),
+        ) {
+            Ok(_) => {
                 if let Some(path) = &file
                     && let Err(err) = save(path, &active.name, &messages)
                 {
@@ -447,9 +534,7 @@ pub fn converse(
             Err(err) => {
                 // The KV cache may hold part of a turn that did not finish.
                 active.turns.reset();
-                if !retry {
-                    messages.pop();
-                }
+                messages.truncate(checkpoint);
                 let text = err.to_string();
                 let hint = match text.starts_with("context full") {
                     true => "; /clear to start over, or raise -c",
@@ -549,6 +634,11 @@ mod tests {
             Some(Command::Model(Some("granite")))
         );
         assert_eq!(parse_command("/save"), Some(Command::Save(None)));
+        assert_eq!(
+            parse_command("/tools read,grep"),
+            Some(Command::Tools(Some("read,grep")))
+        );
+        assert_eq!(parse_command("/tools"), Some(Command::Tools(None)));
         assert_eq!(parse_command("/frob"), Some(Command::Unknown("frob")));
         assert_eq!(
             parse_command("hello /bye"),
@@ -603,7 +693,7 @@ mod tests {
         let path = dir.join("c.json");
         let messages = vec![
             user_message("hi", &MediaInput::default()),
-            assistant_message("hello"),
+            crate::assistant_message("hello"),
             user_message(
                 "what is this",
                 &MediaInput {
@@ -626,6 +716,62 @@ mod tests {
                 ("user".to_string(), "what is this".to_string()),
             ]
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn saved_conversation_preserves_tool_calls_and_responses() {
+        use std::collections::BTreeMap;
+
+        use mantle_app::template::{ToolCall, ToolCallFunction};
+
+        let dir = std::env::temp_dir().join(format!("mantle-save-tools-{}", std::process::id()));
+        let path = dir.join("tools.json");
+        let messages = vec![
+            user_message("Read Cargo.toml", &MediaInput::default()),
+            Message {
+                role: "assistant".to_string(),
+                content: None,
+                tool_calls: vec![ToolCall {
+                    id: "call_1".to_string(),
+                    call_type: "function".to_string(),
+                    function: ToolCallFunction {
+                        name: "read".to_string(),
+                        arguments: Some(Value::Object(BTreeMap::from([(
+                            "path".to_string(),
+                            Value::String("Cargo.toml".to_string()),
+                        )]))),
+                    },
+                }],
+                ..Default::default()
+            },
+            Message {
+                role: "tool".to_string(),
+                name: "read".to_string(),
+                tool_call_id: "call_1".to_string(),
+                content: Some(Value::String("[workspace]".to_string())),
+                ..Default::default()
+            },
+            crate::assistant_message("Done."),
+        ];
+        save(&path, "m", &messages).expect("save");
+        let loaded = load_messages_json(&path).expect("load");
+        assert_eq!(loaded.len(), 4);
+        assert_eq!(loaded[1].tool_calls.len(), 1);
+        assert_eq!(loaded[1].tool_calls[0].id, "call_1");
+        assert_eq!(loaded[1].tool_calls[0].function.name, "read");
+        assert_eq!(
+            loaded[1].tool_calls[0]
+                .function
+                .arguments
+                .as_ref()
+                .and_then(|v| v.get("path"))
+                .and_then(Value::as_str),
+            Some("Cargo.toml")
+        );
+        assert_eq!(loaded[2].name, "read");
+        assert_eq!(loaded[2].tool_call_id, "call_1");
+        assert_eq!(loaded[2].text(), Some("[workspace]"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -667,6 +813,12 @@ mod tests {
             2,
             (Some(file.clone()), Vec::new()),
             MediaInput::default(),
+            AgentConfig {
+                tools: ToolSet::none(),
+                workdir: std::env::temp_dir(),
+                max_turns: 4,
+                confirm: false,
+            },
         )
         .expect("converse");
         assert_eq!(script.0, ["never read"], "/bye stops reading");
