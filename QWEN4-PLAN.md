@@ -172,9 +172,12 @@ device refuses all three. The residual form is a type (`Residual`,
 with every tensor accounted for. Config, detection, `qwen4_moe_spec` and its
 inventory are in (`model/src/qwen4.rs`); `engine/tests/qwen4_inventory.rs`
 matches the tiny and the published checkpoints' text tensors exactly, by name
-and shape. The inventory reads the spec's own name templates. Still to do:
-building the `Instance` (streams, n-gram block, indexer), with the loader
-refusing `qwen4_moe` until then.
+and shape. The inventory reads the spec's own name templates. The loader
+builds the `Instance` (`engine/tests/qwen4_load.rs`): stream mixers, the
+n-gram block with its hash buffers checked against the config, indexers on
+the attention layers, and the one-centred norms shifted at load. The shared
+decoder, prefill and device refuse streams by name, so a run fails cleanly
+until Q4's driver exists. Done.
 
 **Q4. Dense driver.** Hyper-connections, DeltaNet, dense gated attention, MoE,
 PLE, final mixer. Gate: tiny fixture at sequence lengths under the indexer

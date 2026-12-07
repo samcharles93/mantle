@@ -6263,6 +6263,8 @@ mod tests {
             controllers: None,
             short_conv: None,
             delta_net: None,
+            ngram_embed: None,
+            qsa_indexer: None,
             mamba: None,
             moe: None,
             ffn_up: Some(zero_weight("layers.0.ffn_up", ffn, hidden)),

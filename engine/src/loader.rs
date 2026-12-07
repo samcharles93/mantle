@@ -36,8 +36,9 @@ use crate::kv::{AttnCache, KvDtype};
 use crate::model::{Mat, ModelError, ModelFile, NativeExpertMat, element_size};
 use crate::runtime::{
     ConvKernel, Gemma4PerLayerInputs, Gemma4PleLayer, HeadInput, Instance, Layer, LoadedVec,
-    MambaLayer, MoEActivation, MoEExpert, MoEExperts, MoEShared, ModelConfig, Residual,
-    ShortConvLayer, StackedExperts, StackedMat, StackedRows, Tower, Weight,
+    MambaLayer, MoEActivation, MoEExpert, MoEExperts, MoEShared, ModelConfig, NgramEmbedding,
+    QsaIndexer, Residual, ShortConvLayer, StackedExperts, StackedMat, StackedRows, StreamMixer,
+    Tower, Weight,
 };
 use crate::vision;
 
@@ -629,18 +630,7 @@ fn load_model_with_spec(
         ffn_length = infer_ffn_length(model, names, 0);
     }
     if cfg.moe_intermediate_size > 0 {
-        let num_shared = if cfg.num_shared_experts <= 0 {
-            1
-        } else {
-            cfg.num_shared_experts
-        };
-        let shared_intermediate = cfg
-            .moe_intermediate_size
-            .checked_mul(num_shared)
-            .ok_or_else(|| LoadError::Shape {
-                name: "config".to_string(),
-                message: "shared MoE intermediate size overflow".to_string(),
-            })?;
+        let shared_intermediate = shared_expert_width(&cfg)?;
         ffn_length = ffn_length
             .max(shared_intermediate)
             .max(cfg.moe_intermediate_size);
@@ -752,7 +742,16 @@ fn load_model_with_spec(
         mamba_conv_kernel: 0,
     };
 
-    let output_norm = load_vec(model, &names.output_norm)?;
+    let head_input = match &names.streams {
+        Some(streams) => HeadInput::Streams(Box::new(load_stream_mixer(
+            model,
+            &cfg,
+            &streams.head,
+            0,
+            opts,
+        )?)),
+        None => HeadInput::Norm(load_vec(model, &names.output_norm)?),
+    };
     let embedding_norm = if names.embedding_norm.is_empty() {
         None
     } else {
@@ -829,7 +828,7 @@ fn load_model_with_spec(
 
     let mut layers = Vec::with_capacity(block_count);
     for (index, lc) in layer_cfgs.iter().enumerate() {
-        layers.push(load_layer(
+        let mut layer = load_layer(
             model,
             &cfg,
             spec,
@@ -838,7 +837,20 @@ fn load_model_with_spec(
             max_context,
             num_dense_layers,
             opts,
-        )?);
+        )?;
+        if let Some(names) = &spec.names.ngram_embed
+            && let Some(ple) = mantle_model::qwen4::ple_index(&cfg, index)
+        {
+            layer.ngram_embed = Some(Box::new(load_ngram_embedding(
+                model, &cfg, names, index, ple, opts,
+            )?));
+        }
+        if let Some(names) = &spec.names.qsa_indexer
+            && !layer.is_recurrent
+        {
+            layer.qsa_indexer = Some(Box::new(load_qsa_indexer(model, &cfg, names, index, opts)?));
+        }
+        layers.push(layer);
     }
 
     // Record the Mamba geometry on the model config from the first layer and
@@ -864,7 +876,7 @@ fn load_model_with_spec(
     let mut instance = Instance {
         config,
         embeddings,
-        head_input: HeadInput::Norm(output_norm),
+        head_input,
         output,
         layers,
         max_context,
@@ -969,8 +981,9 @@ fn load_gemma4_per_layer_inputs(
     }))
 }
 
-/// Gemma 2 and Gemma 3 norm weights are stored one-centred, so `1.0` is added
-/// after load. `gemma4` and `gemma3n` opt out.
+/// Gemma 2, Gemma 3, Qwen3.5 and Qwen4 RMSNorm weights are stored one-centred,
+/// so `1.0` is added after load. `gemma4` and `gemma3n` opt out. The gated
+/// DeltaNet norm is plain and is not touched.
 fn adjust_gemma_norms(instance: &mut Instance, cfg: &HFConfig) {
     if !needs_one_centered_rms_norm(cfg) {
         return;
@@ -980,17 +993,33 @@ fn adjust_gemma_norms(instance: &mut Instance, cfg: &HFConfig) {
             *value += 1.0;
         }
     };
-    if let Some(norm) = instance.head_input.norm_mut() {
-        add_one(norm);
+    let add_one_mixer = |mixer: &mut StreamMixer| add_one(&mut mixer.norm);
+    match &mut instance.head_input {
+        HeadInput::Norm(norm) => add_one(norm),
+        HeadInput::Streams(mixer) => add_one_mixer(mixer),
     }
     for layer in &mut instance.layers {
-        if let Residual::Single {
-            attn_norm,
-            ffn_norm,
-        } = &mut layer.residual
-        {
-            add_one(attn_norm);
-            add_one(ffn_norm);
+        match &mut layer.residual {
+            Residual::Single {
+                attn_norm,
+                ffn_norm,
+            } => {
+                add_one(attn_norm);
+                add_one(ffn_norm);
+            }
+            Residual::Streams { attn, ffn } => {
+                add_one_mixer(attn);
+                add_one_mixer(ffn);
+            }
+        }
+        if let Some(ngram) = &mut layer.ngram_embed {
+            add_one(&mut ngram.norm_key);
+            add_one(&mut ngram.norm_query);
+            add_one(&mut ngram.norm_conv);
+        }
+        if let Some(indexer) = &mut layer.qsa_indexer {
+            add_one(&mut indexer.q_norm);
+            add_one(&mut indexer.k_norm);
         }
         if let Some(norm) = &mut layer.post_attn_norm {
             add_one(norm);
@@ -1022,6 +1051,8 @@ fn needs_one_centered_rms_norm(cfg: &HFConfig) -> bool {
             || tag.contains("gemma2")
             || tag.contains("gemma3")
             || tag.contains("qwen3_5")
+            || tag.contains("qwen4_moe")
+            || tag.contains("qwen4_exp")
         {
             one_centered = true;
         }
@@ -1066,7 +1097,7 @@ fn ensure_supported_arch(spec: &ArchSpec) -> Result<(), LoadError> {
     match spec.name.as_str() {
         "llama" | "qwen3" | "mistral" | "smollm3" | "lfm2" | "lfm2_moe" | "lfm3" | "lfm3_vl"
         | "lfm3_omni" | "gemma3_text" | "gemma4" | "qwen3_5" | "granite" | "granitemoehybrid"
-        | "falcon_h1" | "inkling2_loop" | "minicpm5_moe" => Ok(()),
+        | "falcon_h1" | "inkling2_loop" | "minicpm5_moe" | "qwen4_moe" => Ok(()),
         other => Err(LoadError::Unsupported(format!(
             "architecture {other} is outside the implemented text slice"
         ))),
@@ -1834,27 +1865,46 @@ fn load_layer(
         )));
     }
 
-    // A full layer's pre-attention input norm is the query input norm; it
-    // plays the same role as the single sliding-layer `attn_norm`.
-    let attn_candidates = if lc.attn_type == "full_attention"
-        && let Some(q_input_norm) = names
-            .inkling
-            .as_ref()
-            .and_then(|ink| ink.q_input_norm.as_ref())
-    {
-        vec![q_input_norm(i)]
-    } else {
-        norm_candidates(
-            names.attn_norm.as_ref(),
-            names.attn_norm_candidates.as_ref(),
-            i,
-        )
+    let residual = match &names.streams {
+        Some(streams) => Residual::Streams {
+            attn: Box::new(load_stream_mixer(model, cfg, &streams.attn, i, opts)?),
+            ffn: Box::new(load_stream_mixer(model, cfg, &streams.ffn, i, opts)?),
+        },
+        None => {
+            // A full layer's pre-attention input norm is the query input norm; it
+            // plays the same role as the single sliding-layer `attn_norm`.
+            let attn_candidates = if lc.attn_type == "full_attention"
+                && let Some(q_input_norm) = names
+                    .inkling
+                    .as_ref()
+                    .and_then(|ink| ink.q_input_norm.as_ref())
+            {
+                vec![q_input_norm(i)]
+            } else {
+                norm_candidates(
+                    names.attn_norm.as_ref(),
+                    names.attn_norm_candidates.as_ref(),
+                    i,
+                )
+            };
+            let attn_norm = require_vec_candidates(
+                model,
+                &attn_candidates,
+                &format!("layer {index} attention norm"),
+            )?;
+            let ffn_candidates = norm_candidates(
+                names.ffn_norm.as_ref(),
+                names.ffn_norm_candidates.as_ref(),
+                i,
+            );
+            let ffn_norm =
+                require_vec_candidates(model, &ffn_candidates, &format!("layer {index} ffn norm"))?;
+            Residual::Single {
+                attn_norm,
+                ffn_norm,
+            }
+        }
     };
-    let attn_norm = require_vec_candidates(
-        model,
-        &attn_candidates,
-        &format!("layer {index} attention norm"),
-    )?;
     let post_attn_norm = match &names.post_attn_norm_candidates {
         Some(candidates) => Some(require_vec_candidates(
             model,
@@ -1863,13 +1913,6 @@ fn load_layer(
         )?),
         None => None,
     };
-    let ffn_candidates = norm_candidates(
-        names.ffn_norm.as_ref(),
-        names.ffn_norm_candidates.as_ref(),
-        i,
-    );
-    let ffn_norm =
-        require_vec_candidates(model, &ffn_candidates, &format!("layer {index} ffn norm"))?;
     let post_ffn_norm = match &names.post_ffn_norm_candidates {
         Some(candidates) => Some(require_vec_candidates(
             model,
@@ -1950,9 +1993,8 @@ fn load_layer(
                 cfg,
                 lc,
                 head_dim,
-                attn_norm,
+                residual,
                 post_attn_norm,
-                ffn_norm,
                 post_ffn_norm,
                 AttnCache::new(opts.cache_type, 0, 0),
             );
@@ -2036,9 +2078,8 @@ fn load_layer(
             cfg,
             lc,
             head_dim,
-            attn_norm,
+            residual,
             post_attn_norm,
-            ffn_norm,
             post_ffn_norm,
             AttnCache::new(opts.cache_type, 0, 0),
         );
@@ -2276,9 +2317,8 @@ fn load_layer(
         cfg,
         lc,
         head_dim,
-        attn_norm,
+        residual,
         post_attn_norm,
-        ffn_norm,
         post_ffn_norm,
         attn_cache,
     );
@@ -2333,9 +2373,8 @@ fn blank_layer(
     cfg: &HFConfig,
     lc: &LayerLoadConfig,
     head_dim: usize,
-    attn_norm: LoadedVec,
+    residual: Residual,
     post_attn_norm: Option<LoadedVec>,
-    ffn_norm: LoadedVec,
     post_ffn_norm: Option<LoadedVec>,
     attn_cache: AttnCache,
 ) -> Layer {
@@ -2363,10 +2402,7 @@ fn blank_layer(
         round_activations_bf16: false,
         gemma4_ple: None,
         gemma4_moe: None,
-        residual: Residual::Single {
-            attn_norm,
-            ffn_norm,
-        },
+        residual,
         post_attn_norm,
         post_ffn_norm,
         attn_q_norm: None,
@@ -2392,6 +2428,8 @@ fn blank_layer(
         controllers: None,
         short_conv: None,
         delta_net: None,
+        ngram_embed: None,
+        qsa_indexer: None,
         mamba: None,
         moe: None,
         ffn_up: None,
@@ -2772,6 +2810,240 @@ fn load_delta_net_layer(
         recurrent_state: vec![0.0; state_len],
         output_gate: mantle_ops::GateActivation::Silu,
     })
+}
+
+/// One hyper-connection mixer. The norm is grouped over `hc_count` streams of
+/// `hidden_size`, the mix is rank `hc_lowrank`, and the inject weights (when
+/// named) give one write-back weight per stream.
+fn load_stream_mixer(
+    model: &ModelFile,
+    cfg: &HFConfig,
+    names: &mantle_model::MixerNames,
+    layer: i64,
+    opts: &LoadOptions,
+) -> Result<StreamMixer, LoadError> {
+    let streams = to_usize(cfg.hc_count, "hc_count")?;
+    let hidden = to_usize(cfg.hidden_size, "hidden_size")?;
+    let rank = to_usize(cfg.hc_lowrank, "hc_lowrank")?;
+    let width = streams
+        .checked_mul(hidden)
+        .ok_or_else(|| LoadError::Shape {
+            name: "config".to_string(),
+            message: "hc_count * hidden_size overflows".to_string(),
+        })?;
+    let norm = load_vec(model, &(names.norm)(layer))?;
+    expect_len(&norm, width, &norm.name)?;
+    let down = load_mat(model, &(names.down)(layer), true, opts)?;
+    expect_shaped(&down, rank, width, down.name())?;
+    let up = load_mat(model, &(names.up)(layer), true, opts)?;
+    expect_shaped(&up, width, rank, up.name())?;
+    let inject = match &names.inject {
+        Some(name) => {
+            let inject = load_mat(model, &name(layer), true, opts)?;
+            expect_shaped(&inject, streams, width, inject.name())?;
+            Some(inject)
+        }
+        None => None,
+    };
+    Ok(StreamMixer {
+        streams,
+        norm,
+        down,
+        up,
+        inject,
+    })
+}
+
+/// A little-endian I64 buffer, such as the n-gram hash parameters.
+fn load_i64s(model: &ModelFile, name: &str, want: usize) -> Result<Vec<i64>, LoadError> {
+    let entry = model.tensor(name).ok_or_else(|| LoadError::MissingTensor {
+        name: name.to_string(),
+    })?;
+    if entry.dtype != DType::I64 || entry.shape.iter().product::<usize>() != want {
+        return Err(LoadError::Shape {
+            name: name.to_string(),
+            message: format!(
+                "is {} {:?}, expected i64 with {want} values",
+                entry.dtype, entry.shape
+            ),
+        });
+    }
+    let bytes = model.bytes(name).map_err(|err| LoadError::Shape {
+        name: name.to_string(),
+        message: err.to_string(),
+    })?;
+    Ok(bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|chunk| i64::from_le_bytes(*chunk))
+        .collect())
+}
+
+/// The hashed n-gram block of layer `layer`, the `ple`-th such block.
+///
+/// The hash parameters are read from the container and checked against the
+/// config: the head moduli must be the primes the config derives, and the
+/// offsets their running sum, so a container and a config that disagree are
+/// refused rather than hashed into the wrong rows.
+fn load_ngram_embedding(
+    model: &ModelFile,
+    cfg: &HFConfig,
+    names: &mantle_model::NgramEmbedNames,
+    layer: usize,
+    ple: usize,
+    opts: &LoadOptions,
+) -> Result<NgramEmbedding, LoadError> {
+    let l = layer as i64;
+    let ngram_size = to_usize(cfg.ngram_size, "ngram_size")?;
+    let heads_per_ngram = to_usize(cfg.heads_per_ngram, "heads_per_ngram")?;
+    let heads = mantle_model::qwen4::ngram_heads(cfg);
+    let embed = to_usize(cfg.ple_embed_dim, "ple_embed_dim")?;
+    let streams = to_usize(cfg.hc_count, "hc_count")?;
+    let hidden = to_usize(cfg.hidden_size, "hidden_size")?;
+    let width = streams * hidden;
+    let eos_token = cfg.eos_token_id.ok_or_else(|| LoadError::Shape {
+        name: "config".to_string(),
+        message: "the n-gram embedding needs eos_token_id".to_string(),
+    })?;
+    if heads == 0 || embed % heads != 0 {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: format!("ple_embed_dim {embed} does not split over {heads} n-gram heads"),
+        });
+    }
+    let head_dim = embed / heads;
+
+    let multipliers = load_i64s(model, &(names.multipliers)(l), ngram_size)?;
+    let head_sizes = load_i64s(model, &(names.head_sizes)(l), heads)?;
+    let head_offsets = load_i64s(model, &(names.head_offsets)(l), heads)?;
+    let derived = mantle_model::qwen4::ngram_head_sizes(cfg, ple);
+    let mut offset = 0i64;
+    for head in 0..heads {
+        if head_sizes[head] as u64 != derived[head] || head_offsets[head] != offset {
+            return Err(LoadError::Shape {
+                name: (names.head_sizes)(l),
+                message: format!(
+                    "head {head} has modulus {} at offset {}, the config derives {} at {offset}",
+                    head_sizes[head], head_offsets[head], derived[head]
+                ),
+            });
+        }
+        offset += head_sizes[head];
+    }
+
+    let shard_rows =
+        mantle_model::qwen4::ngram_shard_rows(cfg, ple).map_err(|message| LoadError::Shape {
+            name: "config".to_string(),
+            message,
+        })? as usize;
+    let parts = to_usize(cfg.split_ngram_parts, "split_ngram_parts")?;
+    let mut shards = Vec::with_capacity(parts);
+    for shard in 0..parts {
+        let name = (names.table_shard)(l, shard as i64);
+        let mat = Mat::from_model(model, &name)?;
+        if mat.rows != shard_rows || mat.cols != head_dim {
+            return Err(LoadError::Shape {
+                name,
+                message: format!(
+                    "has shape [{},{}], expected [{shard_rows},{head_dim}]",
+                    mat.rows, mat.cols
+                ),
+            });
+        }
+        shards.push(mat);
+    }
+
+    let key_proj = load_mat(model, &(names.key_proj)(l), true, opts)?;
+    expect_shaped(&key_proj, width, embed, key_proj.name())?;
+    let value_proj = load_mat(model, &(names.value_proj)(l), true, opts)?;
+    expect_shaped(&value_proj, hidden, embed, value_proj.name())?;
+    let norm_key = load_vec(model, &(names.norm_key)(l))?;
+    let norm_query = load_vec(model, &(names.norm_query)(l))?;
+    let norm_conv = load_vec(model, &(names.norm_conv)(l))?;
+    for norm in [&norm_key, &norm_query, &norm_conv] {
+        expect_len(norm, width, &norm.name)?;
+    }
+    let conv = load_conv_kernel(model, &(names.conv)(l))?;
+    let kernel = to_usize(cfg.ple_conv_kernel_size, "ple_conv_kernel_size")?;
+    if conv.rows != width || conv.cols != kernel {
+        return Err(LoadError::Shape {
+            name: conv.name.clone(),
+            message: format!(
+                "has {} channels of {} taps, expected {width} of {kernel}",
+                conv.rows, conv.cols
+            ),
+        });
+    }
+    Ok(NgramEmbedding {
+        ngram_size,
+        heads_per_ngram,
+        eos_token,
+        multipliers,
+        head_offsets,
+        head_sizes,
+        shards,
+        shard_rows,
+        head_dim,
+        key_proj,
+        value_proj,
+        norm_key,
+        norm_query,
+        norm_conv,
+        conv,
+        // The reference spaces the taps by the n-gram length.
+        conv_dilation: ngram_size,
+    })
+}
+
+/// The QSA indexer of attention layer `layer`.
+fn load_qsa_indexer(
+    model: &ModelFile,
+    cfg: &HFConfig,
+    names: &mantle_model::QsaIndexerNames,
+    layer: usize,
+    opts: &LoadOptions,
+) -> Result<QsaIndexer, LoadError> {
+    let l = layer as i64;
+    let heads = to_usize(cfg.indexer_n_heads, "indexer_n_heads")?;
+    let kv_heads = to_usize(cfg.indexer_kv_heads, "indexer_kv_heads")?;
+    let head_dim = to_usize(cfg.indexer_head_dim, "indexer_head_dim")?;
+    let hidden = to_usize(cfg.hidden_size, "hidden_size")?;
+    let qk_proj = load_mat(model, &(names.qk_proj)(l), true, opts)?;
+    expect_shaped(
+        &qk_proj,
+        (heads + kv_heads) * head_dim,
+        hidden,
+        qk_proj.name(),
+    )?;
+    let q_norm = load_vec(model, &(names.q_norm)(l))?;
+    let k_norm = load_vec(model, &(names.k_norm)(l))?;
+    expect_len(&q_norm, head_dim, &q_norm.name)?;
+    expect_len(&k_norm, head_dim, &k_norm.name)?;
+    Ok(QsaIndexer {
+        qk_proj,
+        q_norm,
+        k_norm,
+        heads,
+        head_dim,
+        budget: to_usize(cfg.indexer_budget, "indexer_budget")?,
+        compress_ratio: to_usize(cfg.indexer_compress_ratio, "indexer_compress_ratio")?,
+    })
+}
+
+/// The shared expert's width: `shared_expert_intermediate_size` when the
+/// config gives it, else `moe_intermediate_size` times the shared-expert
+/// count (one when unset).
+fn shared_expert_width(cfg: &HFConfig) -> Result<i64, LoadError> {
+    if cfg.shared_expert_intermediate_size > 0 {
+        return Ok(cfg.shared_expert_intermediate_size);
+    }
+    cfg.moe_intermediate_size
+        .checked_mul(cfg.num_shared_experts.max(1))
+        .ok_or_else(|| LoadError::Shape {
+            name: "config".to_string(),
+            message: "shared expert width overflows".to_string(),
+        })
 }
 
 /// The DeltaNet output gate's activation: `output_gate_type`, or SiLU for
@@ -3228,18 +3500,7 @@ pub(crate) fn load_moe_layer(
         &names.moe_shared_down,
     ) {
         (Some(up_fn), Some(gate_fn), Some(down_fn)) => {
-            let num_shared = if cfg.num_shared_experts <= 0 {
-                1
-            } else {
-                to_usize(cfg.num_shared_experts, "num_shared_experts")?
-            };
-            let shared_intermediate =
-                moe_intermediate
-                    .checked_mul(num_shared)
-                    .ok_or_else(|| LoadError::Shape {
-                        name: "config".to_string(),
-                        message: format!("layer {layer}: shared expert width overflow"),
-                    })?;
+            let shared_intermediate = to_usize(shared_expert_width(cfg)?, "shared expert width")?;
             let shared_up_name = up_fn(i);
             let shared_gate_name = gate_fn(i);
             let shared_down_name = down_fn(i);

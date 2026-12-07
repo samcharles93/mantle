@@ -753,6 +753,9 @@ fn finish_qwen4_config(cfg: &mut HFConfig) -> Result<(), ModelError> {
     if !is_qwen4_config(cfg) {
         return Ok(());
     }
+    // Every Qwen4 attention layer gates its output from the query projection;
+    // the config has no switch for it.
+    cfg.attn_output_gate = true;
     for (layer, kind) in cfg.layer_types.iter_mut().enumerate() {
         match kind.as_str() {
             "linear_attention" | "full_attention" => {}

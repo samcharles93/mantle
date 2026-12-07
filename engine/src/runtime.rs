@@ -821,6 +821,56 @@ pub struct StreamMixer {
     pub inject: Option<Weight>,
 }
 
+/// A hashed n-gram embedding injected into the residual streams.
+///
+/// Each token hashes its last `ngram_size - 1` predecessors (within the
+/// current EOS-delimited segment, padded with `eos_token`) into
+/// `(ngram_size - 1) * heads_per_ngram` table rows. The concatenated rows
+/// feed a value and a per-stream key; the stream-normalised query gates the
+/// value per stream, and a dilated causal conv adds local context. The table
+/// stays mapped: a token reads `heads` rows of `head_dim`.
+pub struct NgramEmbedding {
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub eos_token: i64,
+    /// One odd multiplier per history position, mixed by XOR.
+    pub multipliers: Vec<i64>,
+    /// Each head's first row in the concatenated table.
+    pub head_offsets: Vec<i64>,
+    /// Each head's modulus.
+    pub head_sizes: Vec<i64>,
+    /// The table in equal shards of `shard_rows` rows, `[shard_rows, head_dim]`.
+    pub shards: Vec<Mat>,
+    pub shard_rows: usize,
+    pub head_dim: usize,
+    /// `[streams * hidden, heads * head_dim]`.
+    pub key_proj: Weight,
+    /// `[hidden, heads * head_dim]`.
+    pub value_proj: Weight,
+    /// Grouped RMSNorms over `streams * hidden`, as applied.
+    pub norm_key: LoadedVec,
+    pub norm_query: LoadedVec,
+    pub norm_conv: LoadedVec,
+    /// Depthwise `[streams * hidden, kernel]` taps, spaced `conv_dilation`.
+    pub conv: ConvKernel,
+    pub conv_dilation: usize,
+}
+
+/// The query-selected attention indexer of one attention layer.
+///
+/// `qk_proj` projects `heads` query heads and one key head of `head_dim`;
+/// each query keeps the `budget / compress_ratio` best complete key blocks of
+/// `compress_ratio` tokens plus its own partial block.
+pub struct QsaIndexer {
+    pub qk_proj: Weight,
+    pub q_norm: LoadedVec,
+    pub k_norm: LoadedVec,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub budget: usize,
+    pub compress_ratio: usize,
+}
+
 /// What the output head reads.
 pub enum HeadInput {
     /// The single residual stream through the final RMSNorm.
@@ -932,6 +982,10 @@ pub struct Layer {
     /// The Gated DeltaNet block; set exactly when `is_recurrent` and the layer
     /// is a Qwen3.5 `linear_attention` layer.
     pub delta_net: Option<DeltaNetLayer>,
+    /// A hashed n-gram embedding added to the streams before the layer.
+    pub ngram_embed: Option<Box<NgramEmbedding>>,
+    /// The QSA indexer of an attention layer that selects its keys.
+    pub qsa_indexer: Option<Box<QsaIndexer>>,
 
     /// The Mamba block of a Falcon-H1 hybrid layer. It runs alongside the
     /// attention block and its output is added to the attention output.
