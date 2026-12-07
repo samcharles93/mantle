@@ -1149,10 +1149,10 @@ pub fn decode_head_warps(n_head: usize, kv_heads: usize, head_dim: usize) -> usi
         64 => 2,
         _ => 1,
     };
-    if matches!(head_dim, 64 | 128) && (5..=128).contains(&gqa) {
+    if matches!(head_dim, 64 | 128 | 256) && (9..=128).contains(&gqa) {
         return kv_heads * DECODE_WARPS_PER_BLOCK;
     }
-    let per_warp = if matches!(head_dim, 64 | 128) && gqa > 4 {
+    let per_warp = if matches!(head_dim, 64 | 128 | 256) && gqa > 2 {
         gqa.min(8)
     } else if gqa >= cap {
         cap

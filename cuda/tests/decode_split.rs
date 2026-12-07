@@ -28,7 +28,7 @@ const CONTEXTS: [usize; 4] = [97, 1261, 2001, 7001];
 /// power of two; and head_dim 64 with a padded stash stride, which drops the
 /// vector lane shape and takes the strided fallback. `pad` widens the KV stride
 /// past `kv_heads * head_dim`.
-const GEOMETRIES: [(usize, usize, usize, usize); 24] = [
+const GEOMETRIES: [(usize, usize, usize, usize); 27] = [
     (64, 40, 8, 0),
     (64, 12, 2, 0),
     (64, 14, 2, 0),
@@ -51,6 +51,9 @@ const GEOMETRIES: [(usize, usize, usize, usize); 24] = [
     // Gemma-style heads: one KV head under eight query heads at 256, and two KV
     // heads under eight at 512, which puts two vectors on each lane.
     (256, 8, 1, 0),
+    (256, 6, 2, 0),
+    (256, 10, 2, 0),
+    (256, 18, 2, 0),
     (512, 8, 2, 0),
     // One query head per KV head, a GQA group of 8 over 4 KV heads, and head
     // counts that do not divide, which keep one head per warp.
@@ -202,16 +205,14 @@ fn decode_chunks_policy() {
         64,
         "capped by the partial rows"
     );
-    // The warp count follows the GQA grouping: four heads per warp at one
-    // vector per lane, two at two, one at four, and one per head when the head
-    // counts do not divide.
-    assert_eq!(decode_head_warps(32, 4, 128), 16);
-    assert_eq!(decode_head_warps(40, 8, 64), 32);
-    assert_eq!(decode_head_warps(12, 2, 64), 8);
-    assert_eq!(decode_head_warps(14, 2, 128), 8);
+    // Shared tiles use one block per KV head; other paths count grouped warps.
+    assert_eq!(decode_head_warps(32, 4, 128), 4);
+    assert_eq!(decode_head_warps(40, 8, 64), 8);
+    assert_eq!(decode_head_warps(12, 2, 64), 2);
+    assert_eq!(decode_head_warps(14, 2, 128), 2);
     assert_eq!(decode_head_warps(18, 2, 64), 8);
     assert_eq!(decode_head_warps(16, 8, 128), 8);
-    assert_eq!(decode_head_warps(8, 1, 256), 2);
+    assert_eq!(decode_head_warps(8, 1, 256), 1);
     assert_eq!(decode_head_warps(8, 1, 512), 4);
     assert_eq!(decode_head_warps(10, 4, 128), 10);
 }

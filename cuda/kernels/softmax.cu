@@ -2549,10 +2549,10 @@ extern "C"
       const int vectors = a.head_dim / 8;
       const int gqa = (a.n_head % a.kv_heads == 0) ? a.n_head / a.kv_heads : 0;
       const int cap = vectors <= 32 ? 4 : (vectors == 64 ? 2 : 1);
-      const bool share = vectors <= 16 && gqa > 4 && gqa <= 128;
+      const bool share = vectors <= 32 && gqa > 8 && gqa <= 128;
       const int gh = share ? 4
                        : gqa == 0 ? 1
-                       : (vectors <= 16 && gqa > 4) ? min(gqa, 8)
+                       : (vectors <= 32 && gqa > 2) ? min(gqa, 8)
                        : (gqa >= cap ? cap : (gqa >= 2 ? 2 : 1));
       AttnDecodeArgs split = a;
       split.gqa = gqa;
@@ -2591,6 +2591,9 @@ extern "C"
     else if (gh == 5)                                                          \
       attention_decode_split_kernel<LPP, 1, 5>                                 \
           <<<split_grid, block, 0, stream>>>(split);                           \
+    else if (gh == 3)                                                          \
+      attention_decode_split_kernel<LPP, 1, 3>                                 \
+          <<<split_grid, block, 0, stream>>>(split);                           \
     else                                                                       \
       MANTLE_SPLIT_LAUNCH(LPP, 1);                                             \
   } while (0)
@@ -2606,11 +2609,17 @@ extern "C"
         else if (vectors == 8)
           attention_decode_split_kernel<8, 1, 4, true, 32>
               <<<shared_grid, shared_block, shared_size, stream>>>(split);
-        else if (gqa <= 16)
+        else if (vectors == 16 && gqa <= 16)
           attention_decode_split_kernel<16, 1, 4, true>
               <<<shared_grid, shared_block, shared_size, stream>>>(split);
-        else
+        else if (vectors == 16)
           attention_decode_split_kernel<16, 1, 4, true, 32>
+              <<<shared_grid, shared_block, shared_size, stream>>>(split);
+        else if (gqa <= 16)
+          attention_decode_split_kernel<32, 1, 4, true>
+              <<<shared_grid, shared_block, shared_size, stream>>>(split);
+        else
+          attention_decode_split_kernel<32, 1, 4, true, 32>
               <<<shared_grid, shared_block, shared_size, stream>>>(split);
       }
       else if (vectors == 8)
@@ -2618,7 +2627,7 @@ extern "C"
       else if (vectors == 16)
         MANTLE_SPLIT_WIDE_LAUNCH(16);
       else if (vectors == 32)
-        MANTLE_SPLIT_LAUNCH(32, 1);
+        MANTLE_SPLIT_WIDE_LAUNCH(32);
       else if (vectors == 64)
         MANTLE_SPLIT_LAUNCH(32, 2);
       else
