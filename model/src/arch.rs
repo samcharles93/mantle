@@ -17,7 +17,7 @@ use crate::modelspec::{
     ArchSpec, afmoe_spec, falcon_h1_spec, gemma_spec, gemma3_conditional_spec, gemma3_spec,
     gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, inkling2_spec, lfm2_moe_spec,
     lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec, llama_spec, minicpm5_moe_spec,
-    mistral_spec, mistral3_spec, qwen3_spec, qwen35_spec, smol_lm3_spec,
+    mistral_spec, mistral3_spec, qwen3_spec, qwen4_moe_spec, qwen35_spec, smol_lm3_spec,
 };
 
 /// Deserializes `T`, turning JSON `null` into `T::default()`.
@@ -27,6 +27,25 @@ where
     T: Deserialize<'de> + Default,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// A token id written as a number or a list of numbers; a list yields its first
+/// entry, and `null` or an empty list yields `None`.
+fn first_token_id<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(DeriveDeserialize)]
+    #[serde(untagged)]
+    enum Ids {
+        One(i64),
+        Many(Vec<i64>),
+    }
+    Ok(match Option::<Ids>::deserialize(deserializer)? {
+        Some(Ids::One(id)) => Some(id),
+        Some(Ids::Many(ids)) => ids.first().copied(),
+        None => None,
+    })
 }
 
 /// Integer that accepts a JSON number or an array of numbers. An array stores
@@ -542,6 +561,57 @@ pub struct HFConfig {
     #[serde(default = "default_scoring_func", deserialize_with = "null_or")]
     pub scoring_func: String,
 
+    // Hyper-connections: `hc_count` parallel residual streams, mixed through a
+    // rank-`hc_lowrank` projection before each sublayer (Qwen4).
+    #[serde(default, deserialize_with = "null_or")]
+    pub hc_count: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub hc_lowrank: i64,
+    /// The activation on the DeltaNet output gate, `silu` or `sigmoid`. Absent
+    /// in the Qwen3.5 configs, whose gate is SiLU.
+    #[serde(default, deserialize_with = "null_or")]
+    pub output_gate_type: String,
+    /// The shared expert's width when it is not `moe_intermediate_size *
+    /// num_shared_experts`.
+    #[serde(default, deserialize_with = "null_or")]
+    pub shared_expert_intermediate_size: i64,
+    /// The first end-of-sequence id when the config lists several. The n-gram
+    /// embedding uses it as the history's boundary and padding token.
+    #[serde(default, deserialize_with = "first_token_id")]
+    pub eos_token_id: Option<i64>,
+
+    // Hashed n-gram embeddings injected into the residual streams at the
+    // one-indexed `ple_layer_ids`.
+    #[serde(default, deserialize_with = "null_or")]
+    pub ple_layer_ids: Vec<i64>,
+    #[serde(default, deserialize_with = "null_or")]
+    pub ple_embed_dim: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub ple_conv_kernel_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub ngram_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub heads_per_ngram: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub ngram_vocab_size_base: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub make_ngram_vocab_size_divisible_by: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub split_ngram_parts: i64,
+
+    // Query-selected attention: a lightweight indexer picks the key blocks
+    // each query attends past the dense window.
+    #[serde(default, deserialize_with = "null_or")]
+    pub indexer_n_heads: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub indexer_kv_heads: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub indexer_head_dim: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub indexer_budget: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub indexer_compress_ratio: i64,
+
     #[serde(default)]
     pub vision_config: Option<VisionHFConfig>,
     #[serde(default, deserialize_with = "null_or")]
@@ -617,6 +687,7 @@ pub fn load_hf_config_bytes(raw: &[u8]) -> Result<HFConfig, ModelError> {
         cfg.hidden_size = cfg.block_dim;
     }
     finish_inkling_config(&mut cfg)?;
+    finish_qwen4_config(&mut cfg)?;
     fold_mlp_layer_types(&mut cfg, &root)?;
     Ok(cfg)
 }
@@ -659,6 +730,41 @@ fn fold_mlp_layer_types(cfg: &mut HFConfig, root: &Value) -> Result<(), ModelErr
         }
     }
     cfg.num_dense_layers = dense as i64;
+    Ok(())
+}
+
+/// True when the config names a Qwen4 hybrid (`qwen4_moe`, its text config, or
+/// the `qwen4_exp` base it derives from).
+pub fn is_qwen4_config(cfg: &HFConfig) -> bool {
+    let text = |value: &str| {
+        let value = value.to_ascii_lowercase();
+        value.contains("qwen4_moe") || value.contains("qwen4_exp") || value.contains("qwen4moe")
+    };
+    text(&cfg.model_type) || cfg.architectures.iter().any(|arch| text(arch))
+}
+
+/// Normalises Qwen4's layer types to the generic names.
+///
+/// Every Qwen4 attention layer carries a QSA indexer, and the published
+/// checkpoint writes those layers as `full_attention` while the reference
+/// config renames them `indexed_attention`. Both become `full_attention`; the
+/// indexer is the spec's, not the layer type's.
+fn finish_qwen4_config(cfg: &mut HFConfig) -> Result<(), ModelError> {
+    if !is_qwen4_config(cfg) {
+        return Ok(());
+    }
+    for (layer, kind) in cfg.layer_types.iter_mut().enumerate() {
+        match kind.as_str() {
+            "linear_attention" | "full_attention" => {}
+            "indexed_attention" => *kind = "full_attention".to_string(),
+            other => {
+                return Err(ModelError::UnsupportedLayerType {
+                    layer,
+                    value: other.to_string(),
+                });
+            }
+        }
+    }
     Ok(())
 }
 
@@ -979,6 +1085,29 @@ fn merge_text_config_missing(cfg: &mut HFConfig, root: &Value) -> Result<(), Mod
     fill_positive_float!(qk_l2_clip_threshold);
     fill_positive_float!(rel_l2_clip_threshold);
 
+    fill_int!(hc_count);
+    fill_int!(hc_lowrank);
+    if cfg.output_gate_type.is_empty() {
+        cfg.output_gate_type = text.output_gate_type.clone();
+    }
+    fill_int!(shared_expert_intermediate_size);
+    if cfg.eos_token_id.is_none() {
+        cfg.eos_token_id = text.eos_token_id;
+    }
+    fill_vec!(ple_layer_ids);
+    fill_int!(ple_embed_dim);
+    fill_int!(ple_conv_kernel_size);
+    fill_int!(ngram_size);
+    fill_int!(heads_per_ngram);
+    fill_int!(ngram_vocab_size_base);
+    fill_int!(make_ngram_vocab_size_divisible_by);
+    fill_int!(split_ngram_parts);
+    fill_int!(indexer_n_heads);
+    fill_int!(indexer_kv_heads);
+    fill_int!(indexer_head_dim);
+    fill_int!(indexer_budget);
+    fill_int!(indexer_compress_ratio);
+
     Ok(())
 }
 
@@ -1131,9 +1260,10 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
         model_type.contains(needle) || archs.iter().any(|arch| arch.contains(needle))
     };
 
-    // Most MoE models are rejected. AFMoE, Gemma4, Inkling, LFM2-MoE and
-    // MiniCPM5-MoE are explicit.
+    // Most MoE models are rejected. AFMoE, Gemma4, Inkling, LFM2-MoE,
+    // MiniCPM5-MoE and Qwen4 are explicit.
     if has_moe(cfg)
+        && !is_qwen4_config(cfg)
         && !has_arch("afmoe")
         && !has_arch("gemma4")
         && !has_arch("inkling2_loop")
@@ -1175,6 +1305,9 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
     if has_arch("minicpm5") {
         // Covers `minicpm5_moe` and both spellings of the HF class name.
         return Ok(minicpm5_moe_spec());
+    }
+    if is_qwen4_config(cfg) {
+        return Ok(qwen4_moe_spec());
     }
     if has_arch("qwen3_5") {
         return Ok(qwen35_spec());

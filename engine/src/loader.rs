@@ -24,10 +24,10 @@ use mantle_kernels::cpu;
 use mantle_kernels::gemm::layout::{MAX_BLOCKS_PER_ROW, is_packed4_dtype};
 use mantle_kernels::gemm::quant::{QuantMat, build_packed4x8, build_quant_cache};
 use mantle_model::{
-    ArchNames, ArchSpec, GateActivationKind, HFConfig, LayerGeometry, MoEActivationKind,
-    MoEExpertLayout, RouterScoreKind, TensorWidth, detect_arch, is_expert_companion,
-    layer_rope_for_config, layer_zero_tail_rope_for_config, load_hf_config_bytes,
-    rope_scaling_for_config, rotary_dim_for_config, round_float32_to_bf16,
+    ArchNames, ArchSpec, HFConfig, LayerGeometry, MoEActivationKind, MoEExpertLayout,
+    RouterScoreKind, TensorWidth, detect_arch, is_expert_companion, layer_rope_for_config,
+    layer_zero_tail_rope_for_config, load_hf_config_bytes, rope_scaling_for_config,
+    rotary_dim_for_config, round_float32_to_bf16,
 };
 use mcf::{DType, SectionType};
 
@@ -1944,10 +1944,7 @@ fn load_layer(
             // Qwen3.5 `linear_attention` layer: a Gated DeltaNet block instead of
             // a short-conv or attention block.
             let mut delta = load_delta_net_layer(model, cfg, names, index, opts)?;
-            delta.output_gate = match spec.delta_output_gate {
-                GateActivationKind::Silu => mantle_ops::GateActivation::Silu,
-                GateActivationKind::Sigmoid => mantle_ops::GateActivation::Sigmoid,
-            };
+            delta.output_gate = delta_output_gate(cfg)?;
             let mut layer = blank_layer(
                 index,
                 cfg,
@@ -2775,6 +2772,18 @@ fn load_delta_net_layer(
         recurrent_state: vec![0.0; state_len],
         output_gate: mantle_ops::GateActivation::Silu,
     })
+}
+
+/// The DeltaNet output gate's activation: `output_gate_type`, or SiLU for
+/// the configs that predate the field (Qwen3.5, whose `hidden_act` is SiLU).
+fn delta_output_gate(cfg: &HFConfig) -> Result<mantle_ops::GateActivation, LoadError> {
+    match cfg.output_gate_type.as_str() {
+        "" | "silu" => Ok(mantle_ops::GateActivation::Silu),
+        "sigmoid" => Ok(mantle_ops::GateActivation::Sigmoid),
+        other => Err(LoadError::Unsupported(format!(
+            "output_gate_type {other:?} is not silu or sigmoid"
+        ))),
+    }
 }
 
 /// Mamba geometry recorded on the model config from the first Mamba layer.

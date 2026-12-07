@@ -146,6 +146,11 @@ consumes the shared `Instance`, as `inkling.rs` does):
     two-token and conv state in the session.
 11. QSA indexer and compressed key cache, selection, and attention over the
     selected rows (the decode and prefill attention ops take an index list).
+12. **nq4 stacked experts.** `load_stacked_mat` takes F32, BF16, F16 and
+    native NVFP4/MXFP8 only, so a rank-3 nq4 tensor from `mantle quantize`
+    loads nowhere. It needs a quantised `StackedMat` that slices one expert's
+    rows from the nq4 payload, plus the batch prefill path over it.
+    `quantize --calibration` also skips rank-3 stacks today.
 
 ## Workstreams and gates
 
@@ -164,7 +169,12 @@ device refuses all three. The residual form is a type (`Residual`,
 `HeadInput`), so streams have a place on `Layer` and `Instance`.
 
 **Q3. Spec, config, loader** through the shared path; the tiny MCF loads
-with every tensor accounted for.
+with every tensor accounted for. Config, detection, `qwen4_moe_spec` and its
+inventory are in (`model/src/qwen4.rs`); `engine/tests/qwen4_inventory.rs`
+matches the tiny and the published checkpoints' text tensors exactly, by name
+and shape. The inventory reads the spec's own name templates. Still to do:
+building the `Instance` (streams, n-gram block, indexer), with the loader
+refusing `qwen4_moe` until then.
 
 **Q4. Dense driver.** Hyper-connections, DeltaNet, dense gated attention, MoE,
 PLE, final mixer. Gate: tiny fixture at sequence lengths under the indexer
@@ -190,4 +200,6 @@ tower. Both load-skip cleanly by name.
 - Whether PLE rows stay BF16 on storage or get an 8-bit copy. The table is
   read 4 KiB per token, so BF16 on disk costs nothing measurable; quantising
   it only saves disk.
-- The quant variant for the experts is the owner's call.
+- Experts are nq4 (decided). 32.2 B expert parameters come to 16.9 GiB at
+  nq4-32, 16.0 GiB at nq4-64 and 15.5 GiB at nq4-128; the group size is
+  still open.
