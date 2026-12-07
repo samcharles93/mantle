@@ -166,6 +166,8 @@ fn check(code: i32, operation: &'static str) -> Result<(), CudaError> {
 /// destroys the stream; buffers are freed independently.
 pub struct Cuda {
     stream: ffi::CudaStream,
+    /// Multiprocessors on the device, which sizes how widely a launch splits.
+    sm_count: usize,
     /// Present when per-operation timing is on; see [`profile`].
     profiler: Option<std::rc::Rc<profile::Recorder>>,
 }
@@ -209,10 +211,30 @@ impl Cuda {
             unsafe { ffi::cudaStreamCreate(&mut stream) },
             "cudaStreamCreate",
         )?;
+        let mut device = 0i32;
+        let mut sms = 0i32;
+        // SAFETY: both out-parameters are valid pointers to i32.
+        check(unsafe { ffi::cudaGetDevice(&mut device) }, "cudaGetDevice")?;
+        check(
+            unsafe {
+                ffi::cudaDeviceGetAttribute(
+                    &mut sms,
+                    ffi::CUDA_DEV_ATTR_MULTIPROCESSOR_COUNT,
+                    device,
+                )
+            },
+            "cudaDeviceGetAttribute",
+        )?;
         Ok(Self {
             stream,
+            sm_count: usize::try_from(sms).unwrap_or(1).max(1),
             profiler: None,
         })
+    }
+
+    /// Multiprocessors on the device.
+    pub fn sm_count(&self) -> usize {
+        self.sm_count
     }
 
     /// Turns on per-operation timing for work queued on this stream.
