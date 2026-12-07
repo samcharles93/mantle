@@ -238,6 +238,7 @@ impl ExecutionPlan {
                     consider(Some(&shared.up))?;
                     consider(Some(&shared.gate))?;
                     consider(Some(&shared.down))?;
+                    consider(shared.output_gate.as_ref())?;
                 }
                 match &moe.experts {
                     crate::runtime::MoEExperts::Separate(experts) => {
@@ -247,7 +248,7 @@ impl ExecutionPlan {
                             consider(Some(&expert.down))?;
                         }
                     }
-                    crate::runtime::MoEExperts::Interleaved(_) => {}
+                    crate::runtime::MoEExperts::Stacked(_) => {}
                 }
             }
         }

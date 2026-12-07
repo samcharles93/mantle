@@ -154,8 +154,14 @@ consumes the shared `Instance`, as `inkling.rs` does):
 experts, sharded n-gram table), packed to `tiny-model/tiny.mcf`. Positions
 0..10 are dense-exact, 11..23 need the indexer.
 
-**Q2. Shared ops 1 to 7**, each gated in its own crate, each with a
-discrimination assert.
+**Q2. Shared ops 1 to 7. Done.** Each is gated in its own crate with a
+discrimination assert. Softmax routing, the grouped norm, `GateActivation`,
+`causal_conv_step` (dilated) and the stream-mixer steps (`ops/src/streams.rs`;
+the caller runs the three matvecs) are in `mantle-ops`. Halves rows, the shared
+output gate and the DeltaNet sigmoid gate are runtime fields
+(`StackedRows`, `MoEShared::output_gate`, `DeltaNetLayer::output_gate`); the
+device refuses all three. The residual form is a type (`Residual`,
+`HeadInput`), so streams have a place on `Layer` and `Instance`.
 
 **Q3. Spec, config, loader** through the shared path; the tiny MCF loads
 with every tensor accounted for.

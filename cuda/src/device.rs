@@ -4182,6 +4182,13 @@ fn validate_supported(
         if layer.gemma4_moe.is_some() {
             return Err(what("Gemma 4 MoE block"));
         }
+        if layer
+            .delta_net
+            .as_ref()
+            .is_some_and(|dn| dn.output_gate != mantle_engine::runtime::GateActivation::Silu)
+        {
+            return Err(what("DeltaNet sigmoid output gate"));
+        }
         if !is_block {
             if layer.block_residual.is_some() {
                 return Err(what("block-attention residual"));
@@ -7084,6 +7091,7 @@ mod tests {
                 value_dim,
                 conv_state: vec![0.0; (klen - 1) * conv_dim],
                 recurrent_state: vec![0.0; value_heads * head_key_dim * head_value_dim],
+                output_gate: mantle_engine::runtime::GateActivation::Silu,
             });
 
             inst.embeddings = det_weight("embed", vocab, hidden, 41);

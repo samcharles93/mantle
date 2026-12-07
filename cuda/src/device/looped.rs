@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use mantle_engine::profile::Phase;
 use mantle_engine::runtime::{
     DepthwiseConv, Instance, Layer, MessageGate, MoEActivation, MoEExperts, MoELayer, StackedMat,
+    StackedRows,
 };
 
 use super::cost;
@@ -163,11 +164,16 @@ impl NativeRoutedFfn {
         moe: &MoELayer,
         hidden: usize,
     ) -> Result<Self, DeviceError> {
-        let MoEExperts::Interleaved(stacked) = &moe.experts else {
+        let MoEExperts::Stacked(stacked) = &moe.experts else {
             return Err(unsupported(
                 "on-device MoE requires interleaved native experts",
             ));
         };
+        if stacked.rows != StackedRows::Interleaved {
+            return Err(unsupported(
+                "on-device MoE requires interleaved gate/up rows",
+            ));
+        }
         let (StackedMat::Native(gate_up_mat), StackedMat::Native(down_mat)) =
             (&stacked.gate_up, &stacked.down)
         else {
@@ -295,11 +301,12 @@ pub(super) fn supports_native_device_moe(moe: &MoELayer) -> bool {
     moe.shared.is_none()
         && matches!(
             &moe.experts,
-            MoEExperts::Interleaved(stacked)
-                if matches!(
-                    (&stacked.gate_up, &stacked.down),
-                    (StackedMat::Native(_), StackedMat::Native(_))
-                )
+            MoEExperts::Stacked(stacked)
+                if stacked.rows == StackedRows::Interleaved
+                    && matches!(
+                        (&stacked.gate_up, &stacked.down),
+                        (StackedMat::Native(_), StackedMat::Native(_))
+                    )
         )
 }
 
@@ -308,11 +315,16 @@ pub(super) fn planned_native_moe_bytes(
     moe: &MoELayer,
     hidden: usize,
 ) -> Result<(usize, usize), DeviceError> {
-    let MoEExperts::Interleaved(stacked) = &moe.experts else {
+    let MoEExperts::Stacked(stacked) = &moe.experts else {
         return Err(unsupported(
             "on-device MoE requires interleaved native experts",
         ));
     };
+    if stacked.rows != StackedRows::Interleaved {
+        return Err(unsupported(
+            "on-device MoE requires interleaved gate/up rows",
+        ));
+    }
     let (StackedMat::Native(gu), StackedMat::Native(dn)) = (&stacked.gate_up, &stacked.down) else {
         return Err(unsupported(
             "on-device MoE requires native NVFP4/MXFP8 experts",

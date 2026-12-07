@@ -24,10 +24,10 @@ use mantle_kernels::cpu;
 use mantle_kernels::gemm::layout::{MAX_BLOCKS_PER_ROW, is_packed4_dtype};
 use mantle_kernels::gemm::quant::{QuantMat, build_packed4x8, build_quant_cache};
 use mantle_model::{
-    ArchNames, ArchSpec, HFConfig, LayerGeometry, MoEActivationKind, MoEExpertLayout,
-    RouterScoreKind, TensorWidth, detect_arch, is_expert_companion, layer_rope_for_config,
-    layer_zero_tail_rope_for_config, load_hf_config_bytes, rope_scaling_for_config,
-    rotary_dim_for_config, round_float32_to_bf16,
+    ArchNames, ArchSpec, GateActivationKind, HFConfig, LayerGeometry, MoEActivationKind,
+    MoEExpertLayout, RouterScoreKind, TensorWidth, detect_arch, is_expert_companion,
+    layer_rope_for_config, layer_zero_tail_rope_for_config, load_hf_config_bytes,
+    rope_scaling_for_config, rotary_dim_for_config, round_float32_to_bf16,
 };
 use mcf::{DType, SectionType};
 
@@ -37,7 +37,7 @@ use crate::model::{Mat, ModelError, ModelFile, NativeExpertMat, element_size};
 use crate::runtime::{
     ConvKernel, Gemma4PerLayerInputs, Gemma4PleLayer, HeadInput, Instance, Layer, LoadedVec,
     MambaLayer, MoEActivation, MoEExpert, MoEExperts, MoEShared, ModelConfig, Residual,
-    ShortConvLayer, StackedExperts, StackedMat, Tower, Weight,
+    ShortConvLayer, StackedExperts, StackedMat, StackedRows, Tower, Weight,
 };
 use crate::vision;
 
@@ -1943,7 +1943,11 @@ fn load_layer(
         if names.delta_qkv_proj.is_some() {
             // Qwen3.5 `linear_attention` layer: a Gated DeltaNet block instead of
             // a short-conv or attention block.
-            let delta = load_delta_net_layer(model, cfg, names, index, opts)?;
+            let mut delta = load_delta_net_layer(model, cfg, names, index, opts)?;
+            delta.output_gate = match spec.delta_output_gate {
+                GateActivationKind::Silu => mantle_ops::GateActivation::Silu,
+                GateActivationKind::Sigmoid => mantle_ops::GateActivation::Sigmoid,
+            };
             let mut layer = blank_layer(
                 index,
                 cfg,
@@ -2769,6 +2773,7 @@ fn load_delta_net_layer(
         value_dim,
         conv_state: vec![0.0; conv_state_len],
         recurrent_state: vec![0.0; state_len],
+        output_gate: mantle_ops::GateActivation::Silu,
     })
 }
 
@@ -3257,11 +3262,30 @@ pub(crate) fn load_moe_layer(
                     ),
                 });
             }
+            let output_gate = match &names.moe_shared_output_gate {
+                Some(name_fn) => {
+                    let name = name_fn(i);
+                    let weight = load_mat(model, &name, true, opts)?;
+                    if weight.rows() != 1 || weight.cols() != hidden {
+                        return Err(LoadError::Shape {
+                            name,
+                            message: format!(
+                                "layer {layer}: shared output gate shape [{},{}] incompatible with [1,{hidden}]",
+                                weight.rows(),
+                                weight.cols()
+                            ),
+                        });
+                    }
+                    Some(weight)
+                }
+                None => None,
+            };
             Some(MoEShared {
                 up: shared_up,
                 gate: shared_gate,
                 down: shared_down,
                 intermediate: shared_intermediate,
+                output_gate,
             })
         }
         (None, None, None) => None,
@@ -3317,7 +3341,7 @@ pub(crate) fn load_moe_layer(
             }
             MoEExperts::Separate(experts)
         }
-        MoEExpertLayout::Interleaved => {
+        layout @ (MoEExpertLayout::Interleaved | MoEExpertLayout::StackedHalves) => {
             let (Some(gate_up_fn), Some(down_fn)) =
                 (&names.moe_experts_gate_up, &names.moe_experts_down)
             else {
@@ -3337,11 +3361,16 @@ pub(crate) fn load_moe_layer(
                 load_stacked_mat(model, &gate_up_name, [num_experts, gate_up_rows, hidden])?;
             let down =
                 load_stacked_mat(model, &down_name, [num_experts, hidden, moe_intermediate])?;
-            MoEExperts::Interleaved(Box::new(StackedExperts {
+            MoEExperts::Stacked(Box::new(StackedExperts {
                 gate_up,
                 down,
                 experts: num_experts,
                 intermediate: moe_intermediate,
+                rows: if layout == MoEExpertLayout::StackedHalves {
+                    StackedRows::Halves
+                } else {
+                    StackedRows::Interleaved
+                },
             }))
         }
     };

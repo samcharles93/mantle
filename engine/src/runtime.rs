@@ -17,6 +17,7 @@ use crate::vision::VisionTower;
 use mantle_kernels::gemm::quant::{BuiltPacked4x8, BuiltQuantCache};
 use mantle_model::RopeTables;
 use mantle_model::rope::RopeScaling;
+pub use mantle_ops::GateActivation;
 use mcf::DType;
 
 /// One matrix the loader attached, with the tensor name it resolved to.
@@ -233,6 +234,8 @@ pub struct DeltaNetLayer {
     pub conv_state: Vec<f32>,
     /// `num_value_heads * head_key_dim * head_value_dim` floats.
     pub recurrent_state: Vec<f32>,
+    /// The activation on `z` before it gates the normalised output.
+    pub output_gate: GateActivation,
 }
 
 /// The Mamba block of one Falcon-H1 hybrid layer (`core.MambaLayer`).
@@ -320,8 +323,29 @@ impl StackedMat {
     }
 }
 
+/// How a stacked expert's `2 * intermediate` gate/up rows are ordered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StackedRows {
+    /// Even rows gate, odd rows up, unit by unit.
+    Interleaved,
+    /// The `intermediate` gate rows first, then the `intermediate` up rows.
+    Halves,
+}
+
+impl StackedRows {
+    /// Where unit `unit`'s gate and up values sit in one expert's
+    /// `2 * width` gate/up output.
+    #[inline]
+    pub fn gate_up_index(self, unit: usize, width: usize) -> (usize, usize) {
+        match self {
+            Self::Interleaved => (2 * unit, 2 * unit + 1),
+            Self::Halves => (unit, width + unit),
+        }
+    }
+}
+
 /// Stacked expert tensors: `gate_up` is `[experts, 2*intermediate, hidden]`
-/// with even rows gate and odd rows up; `down` is `[experts, hidden,
+/// with its rows ordered by `rows`; `down` is `[experts, hidden,
 /// intermediate]`.
 #[derive(Clone)]
 pub struct StackedExperts {
@@ -329,6 +353,7 @@ pub struct StackedExperts {
     pub down: StackedMat,
     pub experts: usize,
     pub intermediate: usize,
+    pub rows: StackedRows,
 }
 
 /// Where a routed block's experts live.
@@ -338,14 +363,14 @@ pub enum MoEExperts {
     Separate(Vec<MoEExpert>),
     /// One stacked gate/up tensor with interleaved rows and one stacked down
     /// tensor.
-    Interleaved(Box<StackedExperts>),
+    Stacked(Box<StackedExperts>),
 }
 
 impl MoEExperts {
     pub fn len(&self) -> usize {
         match self {
             Self::Separate(experts) => experts.len(),
-            Self::Interleaved(stacked) => stacked.experts,
+            Self::Stacked(stacked) => stacked.experts,
         }
     }
 
@@ -366,9 +391,7 @@ impl MoELayer {
                 .iter()
                 .map(|expert| triple(&expert.up, &expert.gate, &expert.down))
                 .sum(),
-            MoEExperts::Interleaved(stacked) => {
-                stacked.gate_up.raw().len() + stacked.down.raw().len()
-            }
+            MoEExperts::Stacked(stacked) => stacked.gate_up.raw().len() + stacked.down.raw().len(),
         };
         let shared = self
             .shared
@@ -394,6 +417,9 @@ pub struct MoEShared {
     pub gate: Weight,
     pub down: Weight,
     pub intermediate: usize,
+    /// `[1, hidden]`. When present the expert's output is scaled by
+    /// `sigmoid(output_gate · x)` before it joins the routed sum.
+    pub output_gate: Option<Weight>,
 }
 
 /// A mixture-of-experts block.
@@ -1111,6 +1137,7 @@ impl Instance {
                 out.push(&mut moe.router);
                 if let Some(shared) = moe.shared.as_mut() {
                     out.extend([&mut shared.up, &mut shared.gate, &mut shared.down]);
+                    out.extend(shared.output_gate.as_mut());
                 }
                 if let MoEExperts::Separate(experts) = &mut moe.experts {
                     for expert in experts {

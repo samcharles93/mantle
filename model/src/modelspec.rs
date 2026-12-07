@@ -89,6 +89,8 @@ pub struct ArchNames {
     pub moe_shared_up: Option<NameFn>,
     pub moe_shared_gate: Option<NameFn>,
     pub moe_shared_down: Option<NameFn>,
+    /// `[1, hidden]`: a sigmoid gate on the shared expert's output.
+    pub moe_shared_output_gate: Option<NameFn>,
     pub moe_expert_up: Option<ExpertFn>,
     pub moe_expert_gate: Option<ExpertFn>,
     pub moe_expert_down: Option<ExpertFn>,
@@ -158,6 +160,8 @@ pub enum MoEExpertLayout {
     Separate,
     /// One stacked tensor, even rows gate and odd rows up.
     Interleaved,
+    /// One stacked tensor, each expert's gate rows first and its up rows after.
+    StackedHalves,
 }
 
 /// The routed-expert activation. The caps live on the loaded block.
@@ -180,6 +184,14 @@ pub enum RouterScoreKind {
     ExactSigmoid,
     /// A softmax over every expert's logit (Qwen-MoE routers).
     Softmax,
+}
+
+/// The activation a gate applies before it multiplies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GateActivationKind {
+    #[default]
+    Silu,
+    Sigmoid,
 }
 
 /// One architecture specification.
@@ -205,6 +217,8 @@ pub struct ArchSpec {
     /// The epsilon the router adds to its weight denominator. The HF references
     /// for some architectures divide by `sum + 1e-6`, the rest by the sum alone.
     pub moe_router_norm_eps: f32,
+    /// The Gated DeltaNet output gate on `z` (SiLU in Qwen3.5, sigmoid in Qwen4).
+    pub delta_output_gate: GateActivationKind,
     /// The complete tensor set, when the architecture declares one. The loader
     /// refuses a container that misses a name, mis-shapes one, or carries an
     /// unlisted tensor in the architecture's own namespace.
@@ -727,6 +741,7 @@ pub fn prefix_arch_names(names: &mut ArchNames, prefix: &str) {
     names.moe_shared_up = prefixed_name(&names.moe_shared_up, prefix);
     names.moe_shared_gate = prefixed_name(&names.moe_shared_gate, prefix);
     names.moe_shared_down = prefixed_name(&names.moe_shared_down, prefix);
+    names.moe_shared_output_gate = prefixed_name(&names.moe_shared_output_gate, prefix);
     names.moe_experts_gate_up = prefixed_name(&names.moe_experts_gate_up, prefix);
     names.moe_experts_down = prefixed_name(&names.moe_experts_down, prefix);
     names.delta_qkv_proj = prefixed_name(&names.delta_qkv_proj, prefix);
@@ -779,6 +794,7 @@ pub fn inkling2_spec() -> ArchSpec {
         moe_activation: MoEActivationKind::SoftcappedSwiglu,
         moe_router_score: RouterScoreKind::ExactSigmoid,
         moe_router_norm_eps: 0.0,
+        delta_output_gate: GateActivationKind::Silu,
         names: ArchNames {
             embedding: "model.llm.embed.weight".to_string(),
             embedding_norm: "model.llm.embed_norm.weight".to_string(),

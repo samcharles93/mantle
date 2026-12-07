@@ -58,8 +58,8 @@ use crate::model::{Mat, NativeExpertMat};
 use crate::prefill::{BatchScratch, PrefillStats};
 use crate::profile::{self, Phase};
 use crate::runtime::{
-    ConvKernel, HiddenTaps, Instance, Layer, LoadedVec, MoEActivation, MoEExperts, MoELayer,
-    StackedMat, TraceSink, Weight,
+    ConvKernel, GateActivation, HiddenTaps, Instance, Layer, LoadedVec, MoEActivation, MoEExperts,
+    MoELayer, MoEShared, StackedMat, StackedRows, TraceSink, Weight,
 };
 
 /// Logit and residual multipliers passed from the runtime config rather than
@@ -2765,6 +2765,7 @@ fn delta_net(
     let out_proj = &dl.out_proj;
     let conv = &dl.conv;
     let norm_values = &dl.norm.values;
+    let output_gate = dl.output_gate;
     let a_log = &dl.a_log.values;
     let dt_bias = &dl.dt_bias.values;
     let conv_state = &mut dl.conv_state;
@@ -2904,19 +2905,14 @@ fn delta_net(
             delta_out[out_start + v] = sum;
         }
 
-        // `norm_before_gate = true`: norm through a copy so source and
-        // destination can alias cleanly.
-        delta_head[..head_value_dim]
-            .copy_from_slice(&delta_out[out_start..out_start + head_value_dim]);
-        rms_norm(
+        norm_and_gate_head(
             &mut delta_out[out_start..out_start + head_value_dim],
-            &delta_head[..head_value_dim],
+            &mut delta_head[..head_value_dim],
+            z_head,
             norm_values,
             eps,
+            output_gate,
         );
-        for v in 0..head_value_dim {
-            delta_out[out_start + v] *= silu(z_head[v]);
-        }
     }
 
     // The out projection consumes the whole value vector.
@@ -2967,6 +2963,24 @@ fn rms_norm_gated(
             tmp[i] = dst[i] * silu(gate[i]);
         }
         rms_norm(&mut dst[..n], &tmp[..n], weight, eps);
+    }
+}
+
+/// One DeltaNet value head's output: RMS-normalised (through `tmp`, so source
+/// and destination do not alias), then multiplied by the gate on `z`
+/// (`norm_before_gate = true`).
+fn norm_and_gate_head(
+    out: &mut [f32],
+    tmp: &mut [f32],
+    z: &[f32],
+    norm: &[f32],
+    eps: f32,
+    gate: GateActivation,
+) {
+    tmp.copy_from_slice(out);
+    rms_norm(out, tmp, norm, eps);
+    for (value, &z) in out.iter_mut().zip(z) {
+        *value *= gate.apply(z);
     }
 }
 
@@ -3242,6 +3256,27 @@ pub struct MoeScratch<'a> {
     pub gate: &'a mut [f32],
 }
 
+/// Scales the shared expert's output by `sigmoid(output_gate · x)` when the
+/// block has that gate; the exact sigmoid, as the float32 reference.
+fn gate_shared_output(
+    out: &mut [f32],
+    shared: &MoEShared,
+    x: &[f32],
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    let Some(gate) = &shared.output_gate else {
+        return Ok(());
+    };
+    let mut logit = [0.0f32];
+    matvec(&mut logit, gate, x, quant_q16, quant_scales)?;
+    let scale = mantle_ops::exact_sigmoid(logit[0]);
+    for value in out {
+        *value *= scale;
+    }
+    Ok(())
+}
+
 /// The widest expert (and shared-expert) activation a block needs, and the
 /// gate/up width the stacked layout writes.
 pub fn moe_scratch_widths(block: &MoELayer) -> (usize, usize) {
@@ -3258,7 +3293,7 @@ pub fn moe_scratch_widths(block: &MoELayer) -> (usize, usize) {
                 .unwrap_or(0);
             (intermediate.max(shared), 0)
         }
-        MoEExperts::Interleaved(stacked) => {
+        MoEExperts::Stacked(stacked) => {
             (stacked.intermediate.max(shared), 2 * stacked.intermediate)
         }
     }
@@ -3313,6 +3348,13 @@ pub fn moe_block(
             &mut scratch.gate[..width],
             &mut scratch.act[..width],
             block.activation,
+            quant_q16,
+            quant_scales,
+        )?;
+        gate_shared_output(
+            &mut scratch.expert_out[..hidden],
+            shared,
+            x,
             quant_q16,
             quant_scales,
         )?;
@@ -3385,7 +3427,7 @@ pub fn moe_block(
                 )?;
             }
         }
-        MoEExperts::Interleaved(stacked) => {
+        MoEExperts::Stacked(stacked) => {
             let width = stacked.intermediate;
             let mut active: [(usize, f32); mantle_ops::MAX_TOP_K] =
                 [(0, 0.0); mantle_ops::MAX_TOP_K];
@@ -3411,7 +3453,7 @@ pub fn moe_block(
                 && let (StackedMat::Native(gu_native), StackedMat::Native(dn_native)) =
                     (&stacked.gate_up, &stacked.down)
             {
-                moe_interleaved_native_batch(
+                moe_stacked_native_batch(
                     out,
                     gu_native,
                     dn_native,
@@ -3419,6 +3461,7 @@ pub fn moe_block(
                     &x[..hidden],
                     width,
                     hidden,
+                    stacked.rows,
                     block.activation,
                 )?;
                 return Ok(());
@@ -3438,11 +3481,9 @@ pub fn moe_block(
                     "moe gate/up",
                 )?;
                 for unit in 0..width {
-                    scratch.act[unit] = activated(
-                        scratch.gate_up[2 * unit],
-                        scratch.gate_up[2 * unit + 1],
-                        block.activation,
-                    );
+                    let (g, u) = stacked.rows.gate_up_index(unit, width);
+                    scratch.act[unit] =
+                        activated(scratch.gate_up[g], scratch.gate_up[u], block.activation);
                 }
                 stacked_matvec(
                     &mut scratch.expert_out[..hidden],
@@ -3510,7 +3551,10 @@ fn decode_native_expert_row(
 fn moe_quant_scratch(block: &MoELayer) -> Result<(usize, usize), ForwardError> {
     let mut blocks = quant_blocks_of(&block.router)?;
     if let Some(shared) = &block.shared {
-        for weight in [&shared.up, &shared.gate, &shared.down] {
+        for weight in [&shared.up, &shared.gate, &shared.down]
+            .into_iter()
+            .chain(shared.output_gate.as_ref())
+        {
             blocks = blocks.max(quant_blocks_of(weight)?);
         }
     }
@@ -3552,7 +3596,7 @@ pub fn moe_block_seq(
     let mut quant_scales = vec![0.0f32; quant_scales_len];
 
     let native = match &block.experts {
-        MoEExperts::Interleaved(stacked) => match (&stacked.gate_up, &stacked.down) {
+        MoEExperts::Stacked(stacked) => match (&stacked.gate_up, &stacked.down) {
             (StackedMat::Native(gate_up), StackedMat::Native(down)) => {
                 Some((stacked.as_ref(), gate_up, down))
             }
@@ -3621,6 +3665,13 @@ pub fn moe_block_seq(
                 &mut gate,
                 &mut act,
                 block.activation,
+                &mut quant_q16,
+                &mut quant_scales,
+            )?;
+            gate_shared_output(
+                &mut projected,
+                shared,
+                &xs[range.clone()],
                 &mut quant_q16,
                 &mut quant_scales,
             )?;
@@ -3713,9 +3764,10 @@ pub fn moe_block_seq(
             .enumerate()
             .for_each(|(slot, dst)| {
                 for (unit, value) in dst.iter_mut().enumerate() {
+                    let (g, u) = stacked.rows.gate_up_index(unit, width);
                     *value = activated(
-                        gate_up_out[2 * unit * rows + slot],
-                        gate_up_out[(2 * unit + 1) * rows + slot],
+                        gate_up_out[g * rows + slot],
+                        gate_up_out[u * rows + slot],
                         block.activation,
                     );
                 }
@@ -4465,7 +4517,7 @@ fn check_native_moe_shapes(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn moe_interleaved_native_batch(
+fn moe_stacked_native_batch(
     out: &mut [f32],
     gate_up: &NativeExpertMat,
     down: &NativeExpertMat,
@@ -4473,6 +4525,7 @@ fn moe_interleaved_native_batch(
     x: &[f32],
     width: usize,
     hidden: usize,
+    rows: StackedRows,
     activation: MoEActivation,
 ) -> Result<(), ForwardError> {
     let k = active.len();
@@ -4508,6 +4561,7 @@ fn moe_interleaved_native_batch(
             &mut act_buf[..k * width],
             &gu_buf[..k * gu_rows],
             width,
+            rows,
             activation,
         );
 
@@ -4539,11 +4593,36 @@ const ACTIVATION_MIN_PARALLEL: usize = 4096;
 
 /// Applies the routed block's activation across every active slot at once.
 ///
-/// `gate_up` holds `slots` interleaved `[gate, up]` pairs of `width` units, so
-/// unit `u` of slot `s` reads `gate_up[s * 2 * width + 2 * u]` and the flat
-/// array is interleaved unit by unit across the whole block: a chunk of `act`
-/// and twice as long a chunk of `gate_up` describe the same units.
-fn activate_slots(act: &mut [f32], gate_up: &[f32], width: usize, activation: MoEActivation) {
+/// `gate_up` holds `slots` blocks of `2 * width` values, slot `s` at
+/// `s * 2 * width`, ordered within the slot by `rows`. With interleaved rows
+/// the flat array is interleaved unit by unit across the whole block, so a
+/// chunk of `act` and twice as long a chunk of `gate_up` describe the same
+/// units and the work splits on any chunk boundary.
+fn activate_slots(
+    act: &mut [f32],
+    gate_up: &[f32],
+    width: usize,
+    rows: StackedRows,
+    activation: MoEActivation,
+) {
+    if rows == StackedRows::Halves {
+        let activate = |(act, gu): (&mut [f32], &[f32])| {
+            for (unit, value) in act.iter_mut().enumerate() {
+                *value = activated(gu[unit], gu[width + unit], activation);
+            }
+        };
+        if act.len() >= ACTIVATION_MIN_PARALLEL {
+            parallel::init();
+            act.par_chunks_mut(width)
+                .zip(gate_up.par_chunks(2 * width))
+                .for_each(activate);
+        } else {
+            act.chunks_mut(width)
+                .zip(gate_up.chunks(2 * width))
+                .for_each(activate);
+        }
+        return;
+    }
     if act.len() >= ACTIVATION_MIN_PARALLEL {
         parallel::init();
         act.par_chunks_mut(ACTIVATION_CHUNK)
