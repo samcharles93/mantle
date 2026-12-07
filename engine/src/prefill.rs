@@ -439,6 +439,9 @@ pub(crate) fn ineligible_reason(
     if instance.gemma4_per_layer.is_some() {
         return Some("per-layer input model runs the exact token-by-token path".into());
     }
+    if matches!(instance.head_input, crate::runtime::HeadInput::Streams(_)) {
+        return Some("parallel residual streams run the exact token-by-token path".into());
+    }
     if n < 2 {
         return Some(format!("prompt has {n} token(s); a batch needs at least 2"));
     }

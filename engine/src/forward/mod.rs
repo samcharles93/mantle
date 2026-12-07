@@ -205,10 +205,14 @@ pub(crate) struct Dims {
     /// vectors `A_log`/`dt_bias`/`in_proj_a`/`in_proj_b`.
     pub(crate) delta_head: usize,
     pub(crate) mamba: MambaDims,
+    /// Residual-stream widths; zero for a single-stream model.
+    pub(crate) streams: StreamDims,
 }
 
 pub(crate) struct Scratch {
     pub(crate) x: Vec<f32>,
+    /// The residual streams and mixer buffers of a stream model.
+    pub(crate) streams: StreamScratch,
     pub(crate) norm: Vec<f32>,
     pub(crate) norm2: Vec<f32>,
     pub(crate) q: Vec<f32>,
@@ -268,6 +272,7 @@ impl Scratch {
     fn new(d: Dims) -> Self {
         Self {
             x: vec![0.0; d.hidden],
+            streams: StreamScratch::new(&d.streams, d.hidden),
             norm: vec![0.0; d.hidden],
             norm2: vec![0.0; d.hidden],
             q: vec![0.0; d.max_q_dim],
@@ -358,8 +363,23 @@ impl Model {
         Self::with_config(instance, config)
     }
 
-    pub fn with_config(instance: Instance, config: ForwardConfig) -> Result<Self, ForwardError> {
+    pub fn with_config(
+        mut instance: Instance,
+        config: ForwardConfig,
+    ) -> Result<Self, ForwardError> {
         let dims = validate(&instance)?;
+        // shortcut: the decoder attends densely, which matches indexed
+        // attention only while the budget covers every causal token; the
+        // context stops there until the indexer's selection runs here.
+        if let Some(dense) = instance
+            .layers
+            .iter()
+            .filter_map(|layer| layer.qsa_indexer.as_ref())
+            .map(|indexer| indexer.dense_positions())
+            .min()
+        {
+            instance.max_context = instance.max_context.min(dense);
+        }
         let scratch = Scratch::new(dims);
         let max_batch = if config.prefill_max_batch > 0 {
             config.prefill_max_batch.clamp(1, 4096)
@@ -395,6 +415,12 @@ impl Model {
     ) -> Result<(), ForwardError> {
         let layer_count = self.instance.layers.len();
         let hidden = self.dims.hidden;
+        if self.has_streams() && !layers.is_empty() {
+            return Err(shape_error(
+                "hidden taps",
+                "a stream model has no single hidden row to tap",
+            ));
+        }
         self.hidden_taps
             .configure(layers, capacity, layer_count, hidden)
             .map_err(|message| shape_error("hidden taps", message))
@@ -466,6 +492,9 @@ impl Model {
                 mamba.conv_state.fill(0.0);
                 mamba.ssm_state.fill(0.0);
             }
+            if let Some(ngram) = &mut layer.ngram_embed {
+                ngram.reset();
+            }
         }
     }
 
@@ -479,9 +508,12 @@ impl Model {
             return false;
         }
         let layers = &self.instance.layers;
-        let recurrent = layers
-            .iter()
-            .any(|l| l.short_conv.is_some() || l.delta_net.is_some() || l.mamba.is_some());
+        let recurrent = layers.iter().any(|l| {
+            l.short_conv.is_some()
+                || l.delta_net.is_some()
+                || l.mamba.is_some()
+                || l.ngram_embed.is_some()
+        });
         let wrapped = layers.iter().any(|l| {
             let len = l.attn_cache.cache_len();
             len > 0 && self.pos > len
@@ -679,20 +711,23 @@ impl Model {
         {
             let _embed = profile::scope(Phase::Embed);
             self.embed(tok as usize, input)?;
+            if self.has_streams() {
+                self.embed_streams();
+            }
         }
         self.store_tap(-1);
         if let Some(trace) = trace.as_deref_mut() {
-            trace.hidden_state(-1, &self.scratch.x);
+            trace.hidden_state(-1, self.residual_view());
         }
 
         let eps = self.instance.rms_epsilon;
         {
             let _layers = profile::scope(Phase::Layers);
             for index in 0..self.instance.layers.len() {
-                self.decoder_layer(index, pos, eps, trace.as_deref_mut())?;
+                self.decoder_layer(index, tok, pos, eps, trace.as_deref_mut())?;
                 self.store_tap(index as i32);
                 if let Some(trace) = trace.as_deref_mut() {
-                    trace.hidden_state(index as i32, &self.scratch.x);
+                    trace.hidden_state(index as i32, self.residual_view());
                 }
             }
         }
@@ -823,21 +858,22 @@ impl Model {
         let eps = self.instance.rms_epsilon;
         let hidden = self.dims.hidden;
         let vocab = self.dims.vocab;
+        {
+            let _norm = profile::scope(Phase::OutputNorm);
+            match self.instance.head_input.norm() {
+                Some(output_norm) => {
+                    let Scratch { x, norm, .. } = &mut self.scratch;
+                    rms_norm(&mut norm[..hidden], &x[..hidden], &output_norm.values, eps);
+                }
+                None => self.stream_head()?,
+            }
+        }
         let Model {
             instance,
             scratch,
             config,
             ..
         } = self;
-        {
-            let _norm = profile::scope(Phase::OutputNorm);
-            let Scratch { x, norm, .. } = scratch;
-            let output_norm = instance
-                .head_input
-                .norm()
-                .ok_or_else(|| shape_error("output head", STREAMS_REFUSED))?;
-            rms_norm(&mut norm[..hidden], &x[..hidden], &output_norm.values, eps);
-        }
         {
             let _head = profile::scope(Phase::LmHead);
             let Scratch {
@@ -862,6 +898,7 @@ impl Model {
     fn decoder_layer<T: TraceSink + ?Sized>(
         &mut self,
         index: usize,
+        tok: i32,
         pos: usize,
         eps: f32,
         mut trace: Option<&mut T>,
@@ -870,14 +907,22 @@ impl Model {
         let scale = residual_scale(&self.config);
         let round_bf16 = self.instance.layers[index].round_activations_bf16;
 
+        let streams = self.has_streams();
+        if self.instance.layers[index].ngram_embed.is_some() {
+            self.ngram_inject(index, i64::from(tok))?;
+        }
         {
             let _norm = profile::scope(Phase::AttnNorm);
-            let layer = &self.instance.layers[index];
-            let (attn_norm, _) = layer
-                .single_norms()
-                .ok_or_else(|| shape_error(&format!("layer {index}"), STREAMS_REFUSED))?;
-            let Scratch { x, norm, .. } = &mut self.scratch;
-            rms_norm(&mut norm[..hidden], &x[..hidden], &attn_norm.values, eps);
+            if streams {
+                self.stream_read(index, Sublayer::Attn)?;
+            } else {
+                let layer = &self.instance.layers[index];
+                let (attn_norm, _) = layer
+                    .single_norms()
+                    .ok_or_else(|| shape_error(&format!("layer {index}"), STREAMS_REFUSED))?;
+                let Scratch { x, norm, .. } = &mut self.scratch;
+                rms_norm(&mut norm[..hidden], &x[..hidden], &attn_norm.values, eps);
+            }
         }
 
         let attn_in_scale = self.instance.config.attention_in_multiplier;
@@ -936,7 +981,12 @@ impl Model {
         drop(attn_timer);
 
         let residual_timer = profile::scope(Phase::PostAttnResidual);
-        {
+        if streams {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.attention_output(index, &self.scratch.attn_proj[..hidden]);
+            }
+            self.stream_write(Sublayer::Attn)?;
+        } else {
             let Model {
                 instance, scratch, ..
             } = self;
@@ -961,7 +1011,10 @@ impl Model {
         }
         drop(residual_timer);
 
-        {
+        if streams {
+            let _norm = profile::scope(Phase::FfnNorm);
+            self.stream_read(index, Sublayer::Ffn)?;
+        } else {
             let _norm = profile::scope(Phase::FfnNorm);
             let layer = &self.instance.layers[index];
             let (_, ffn_norm) = layer
@@ -987,7 +1040,18 @@ impl Model {
         }
 
         let tail_timer = profile::scope(Phase::PostFfnResidual);
-        {
+        if streams {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.ffn_output(index, &self.scratch.norm2[..hidden]);
+            }
+            self.stream_write(Sublayer::Ffn)?;
+            if let Some(trace) = trace {
+                trace.post_ffn_hidden(index, &self.scratch.streams.state);
+            }
+            // Post norms, per-layer inputs and layer scales are refused for
+            // stream models at validation.
+            return Ok(());
+        } else {
             let Model {
                 instance, scratch, ..
             } = self;
@@ -1376,11 +1440,9 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
     }
 
     check_embedding(&instance.embeddings, vocab, hidden)?;
-    let output_norm = instance
-        .head_input
-        .norm()
-        .ok_or_else(|| shape_error("output head", STREAMS_REFUSED))?;
-    if output_norm.values.len() != hidden {
+    if let Some(output_norm) = instance.head_input.norm()
+        && output_norm.values.len() != hidden
+    {
         return Err(shape_error(
             &output_norm.name,
             format!(
@@ -1451,11 +1513,10 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         }
         max_head_dim = max_head_dim.max(head_dim);
 
-        let (attn_norm, ffn_norm) = layer
-            .single_norms()
-            .ok_or_else(|| shape_error(&label("layer"), STREAMS_REFUSED))?;
-        check_vec(attn_norm, hidden, &label("attn norm"))?;
-        check_vec(ffn_norm, hidden, &label("ffn norm"))?;
+        if let Some((attn_norm, ffn_norm)) = layer.single_norms() {
+            check_vec(attn_norm, hidden, &label("attn norm"))?;
+            check_vec(ffn_norm, hidden, &label("ffn norm"))?;
+        }
         for norm in [&layer.post_attn_norm, &layer.post_ffn_norm]
             .into_iter()
             .flatten()
@@ -1478,7 +1539,12 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
                     quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
                 }
             }
-            (None, None, None) if layer.moe.is_some() => {}
+            (None, None, None) if layer.moe.is_some() => {
+                // A model routed on every layer still sizes the FFN scratch.
+                if let Some(block) = &layer.moe {
+                    max_ffn = max_ffn.max(moe_scratch_widths(block).0);
+                }
+            }
             _ => {
                 return Err(shape_error(
                     &label("ffn"),
@@ -1909,6 +1975,7 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         None => 0,
     };
     quant_blocks = quant_blocks.max(quant_blocks_of(&instance.output)?);
+    let streams = streams::validate_streams(instance, hidden, &mut quant_blocks)?;
 
     let max_q_dim = instance.head_count * max_head_dim;
     let max_kv_stride = instance
@@ -1941,6 +2008,7 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         delta_value,
         delta_head,
         mamba,
+        streams,
     })
 }
 
@@ -2864,10 +2932,17 @@ fn delta_net(
     let scale = (1.0f64 / (head_key_dim as f64).sqrt()) as f32;
     let state_per_head = head_key_dim * head_value_dim;
 
+    // Once per key head, before the value heads that share it: the epsilon
+    // makes the normalisation not quite idempotent, so a second pass moves
+    // a short key.
+    for head in delta_q[..key_dim]
+        .chunks_exact_mut(head_key_dim)
+        .chain(delta_k[..key_dim].chunks_exact_mut(head_key_dim))
+    {
+        l2_norm_in_place(head);
+    }
     for hv in 0..value_heads {
         let hk = if group > 1 { hv / group } else { hv };
-        l2_norm_in_place(&mut delta_q[hk * head_key_dim..(hk + 1) * head_key_dim]);
-        l2_norm_in_place(&mut delta_k[hk * head_key_dim..(hk + 1) * head_key_dim]);
         let q_head = &delta_q[hk * head_key_dim..(hk + 1) * head_key_dim];
         let k_head = &delta_k[hk * head_key_dim..(hk + 1) * head_key_dim];
         let v_head = &delta_v[hv * head_value_dim..(hv + 1) * head_value_dim];
@@ -5319,5 +5394,7 @@ pub(crate) fn embed_row(weight: &Weight, tok: usize, out: &mut [f32]) -> Result<
     Ok(())
 }
 
+mod streams;
 #[cfg(test)]
 mod tests;
+use streams::{StreamDims, StreamScratch, Sublayer};

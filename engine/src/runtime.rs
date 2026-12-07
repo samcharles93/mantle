@@ -840,7 +840,7 @@ pub struct NgramEmbedding {
     /// Each head's modulus.
     pub head_sizes: Vec<i64>,
     /// The table in equal shards of `shard_rows` rows, `[shard_rows, head_dim]`.
-    pub shards: Vec<Mat>,
+    pub shards: Vec<Weight>,
     pub shard_rows: usize,
     pub head_dim: usize,
     /// `[streams * hidden, heads * head_dim]`.
@@ -854,6 +854,18 @@ pub struct NgramEmbedding {
     /// Depthwise `[streams * hidden, kernel]` taps, spaced `conv_dilation`.
     pub conv: ConvKernel,
     pub conv_dilation: usize,
+    /// The previous `ngram_size - 1` tokens, newest last; EOS before the first.
+    pub history: Vec<i64>,
+    /// `(kernel - 1) * conv_dilation * streams * hidden` floats, oldest first.
+    pub conv_state: Vec<f32>,
+}
+
+impl NgramEmbedding {
+    /// Forget the history and the conv state, as at the start of a sequence.
+    pub fn reset(&mut self) {
+        self.history.fill(self.eos_token);
+        self.conv_state.fill(0.0);
+    }
 }
 
 /// The query-selected attention indexer of one attention layer.
@@ -869,6 +881,15 @@ pub struct QsaIndexer {
     pub head_dim: usize,
     pub budget: usize,
     pub compress_ratio: usize,
+}
+
+impl QsaIndexer {
+    /// Positions over which the selection keeps every causal token. A query
+    /// at `p` sees `(p + 1) / compress_ratio` complete blocks, and while the
+    /// budget covers them all, dense attention is exactly the indexed form.
+    pub fn dense_positions(&self) -> usize {
+        self.budget + self.compress_ratio.max(1) - 1
+    }
 }
 
 /// What the output head reads.

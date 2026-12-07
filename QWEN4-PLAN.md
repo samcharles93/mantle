@@ -183,6 +183,24 @@ until Q4's driver exists. Done.
 PLE, final mixer. Gate: tiny fixture at sequence lengths under the indexer
 threshold, per layer and logits, f32 tolerance.
 
+Landed in the shared decoder, not a separate driver: `forward/streams.rs`
+reads each sublayer's input from the streams into the same scratch a norm
+fills, and writes its output back, so DeltaNet, attention and the routed
+block are the shared ones. The n-gram block adds into the streams before
+layer 1 reads them. `engine/tests/qwen4_parity.rs`: every stream row, every
+routed output and the logits at positions 0..10 within 3.6e-7 (bound 2e-6),
+against 0.12 for the neighbouring position and 3.2e-4 for a skipped layer;
+prefill after a reset lands on the same logits. Before the context cap, the
+dense run past the threshold sat 4.271e-3 from the reference, exactly the
+fixture's own dense-versus-indexed figure. The context is capped at the
+dense-exact length (`QsaIndexer::dense_positions`, 2051 published) until Q5.
+
+The fixture exposed a shared DeltaNet bug: with more value than key heads,
+the CPU token path L2-normalised each key head once per value head. The
+epsilon makes a second pass move a key whose squared norm is near 1e-6; the
+tiny model's are about 7e-6, the published model's far larger. Fixed by
+normalising each key head once; the device path already did. Done.
+
 **Q5. QSA.** Indexer, compressed cache, selected attention. Gate: tiny
 fixture past the threshold, with the discrimination check that dense
 attention fails it.

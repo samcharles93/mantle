@@ -2896,6 +2896,12 @@ fn load_ngram_embedding(
 ) -> Result<NgramEmbedding, LoadError> {
     let l = layer as i64;
     let ngram_size = to_usize(cfg.ngram_size, "ngram_size")?;
+    if ngram_size < 2 {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: format!("ngram_size {ngram_size} has no history to hash"),
+        });
+    }
     let heads_per_ngram = to_usize(cfg.heads_per_ngram, "heads_per_ngram")?;
     let heads = mantle_model::qwen4::ngram_heads(cfg);
     let embed = to_usize(cfg.ple_embed_dim, "ple_embed_dim")?;
@@ -2951,7 +2957,7 @@ fn load_ngram_embedding(
                 ),
             });
         }
-        shards.push(mat);
+        shards.push(Weight::Dense { name, mat });
     }
 
     let key_proj = load_mat(model, &(names.key_proj)(l), true, opts)?;
@@ -2993,6 +2999,8 @@ fn load_ngram_embedding(
         conv,
         // The reference spaces the taps by the n-gram length.
         conv_dilation: ngram_size,
+        history: vec![eos_token; ngram_size - 1],
+        conv_state: vec![0.0; mantle_ops::conv::causal_conv_state_len(kernel, ngram_size, width)],
     })
 }
 
