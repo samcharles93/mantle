@@ -1136,10 +1136,9 @@ impl AttentionSplits {
     }
 }
 
-/// Warps one decode launch runs per chunk. Mirrors the launcher in
-/// `kernels/softmax.cu`: at head dimensions 64 and 128, groups above four use
-/// up to eight heads per warp. Other shapes use up to four heads at one vector
-/// per lane, two at two and one at four. Non-dividing counts use one per warp.
+/// Warp-equivalent block count for one decode chunk. Shared-tile launches use
+/// one block per KV head, even when the block holds fewer than four warps.
+/// Other layouts mirror the head grouping in `kernels/softmax.cu`.
 pub fn decode_head_warps(n_head: usize, kv_heads: usize, head_dim: usize) -> usize {
     if kv_heads == 0 || !n_head.is_multiple_of(kv_heads) {
         return n_head;
@@ -1150,6 +1149,9 @@ pub fn decode_head_warps(n_head: usize, kv_heads: usize, head_dim: usize) -> usi
         64 => 2,
         _ => 1,
     };
+    if matches!(head_dim, 64 | 128) && (5..=128).contains(&gqa) {
+        return kv_heads * DECODE_WARPS_PER_BLOCK;
+    }
     let per_warp = if matches!(head_dim, 64 | 128) && gqa > 4 {
         gqa.min(8)
     } else if gqa >= cap {

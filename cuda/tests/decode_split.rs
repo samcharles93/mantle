@@ -28,15 +28,23 @@ const CONTEXTS: [usize; 4] = [97, 1261, 2001, 7001];
 /// power of two; and head_dim 64 with a padded stash stride, which drops the
 /// vector lane shape and takes the strided fallback. `pad` widens the KV stride
 /// past `kv_heads * head_dim`.
-const GEOMETRIES: [(usize, usize, usize, usize); 16] = [
+const GEOMETRIES: [(usize, usize, usize, usize); 24] = [
     (64, 40, 8, 0),
     (64, 12, 2, 0),
     (64, 14, 2, 0),
     (64, 16, 2, 0),
+    (64, 18, 2, 0),
+    (64, 32, 2, 0),
+    (64, 33, 1, 0),
+    (64, 128, 1, 0),
     (64, 10, 4, 0),
     (128, 10, 2, 0),
     (128, 12, 2, 0),
     (128, 14, 2, 0),
+    (128, 18, 2, 0),
+    (128, 34, 2, 0),
+    (128, 33, 1, 0),
+    (128, 128, 1, 0),
     (128, 16, 8, 0),
     (64, 12, 4, 0),
     (64, 12, 4, 2),
@@ -197,10 +205,11 @@ fn decode_chunks_policy() {
     // The warp count follows the GQA grouping: four heads per warp at one
     // vector per lane, two at two, one at four, and one per head when the head
     // counts do not divide.
-    assert_eq!(decode_head_warps(32, 4, 128), 4);
-    assert_eq!(decode_head_warps(40, 8, 64), 8);
-    assert_eq!(decode_head_warps(12, 2, 64), 2);
-    assert_eq!(decode_head_warps(14, 2, 128), 2);
+    assert_eq!(decode_head_warps(32, 4, 128), 16);
+    assert_eq!(decode_head_warps(40, 8, 64), 32);
+    assert_eq!(decode_head_warps(12, 2, 64), 8);
+    assert_eq!(decode_head_warps(14, 2, 128), 8);
+    assert_eq!(decode_head_warps(18, 2, 64), 8);
     assert_eq!(decode_head_warps(16, 8, 128), 8);
     assert_eq!(decode_head_warps(8, 1, 256), 2);
     assert_eq!(decode_head_warps(8, 1, 512), 4);
@@ -477,7 +486,13 @@ fn split_decode_sinks_and_bias_match_cpu() {
     const D_REL: usize = 3;
     const EXTENT: usize = 40;
     let scale = 0.17f32;
-    for (head_dim, n_head, kv_heads) in [(128usize, 16usize, 4usize), (256, 8, 1), (64, 6, 2)] {
+    for (head_dim, n_head, kv_heads) in [
+        (128usize, 16usize, 4usize),
+        (256, 8, 1),
+        (64, 6, 2),
+        (64, 18, 2),
+        (128, 34, 2),
+    ] {
         for context in [12usize, 700] {
             let kv_stride = kv_heads * head_dim;
             let q_dim = n_head * head_dim;

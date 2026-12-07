@@ -1404,10 +1404,9 @@ namespace
     }
   }
 
-  // Decode attention for head layouts whose rows are read as 8-element
-  // vectors. One warp owns one (KV head, up to GH query heads, KV chunk): each
-  // K and V row is loaded once and serves all of the warp's query heads, so the
-  // heads of a GQA group stop re-reading the same row through L1 and L2.
+  // Decode attention for head layouts read as 8-element vectors. A warp owns
+  // up to GH query heads. The shared path stages a KV tile once per KV head
+  // and chunk, then lets its query-head warps consume the tile.
   //
   // A row of `head_dim` is `head_dim / 8` vectors. LPP lanes (lanes per
   // position) cover it, NV vectors each, so a warp holds `32 / LPP` positions at
@@ -1421,16 +1420,19 @@ namespace
   // through the accumulator. `__launch_bounds__` allows four 128-thread blocks
   // per SM; more resident warps measured no faster.
   //
-  // Wider groups use up to eight heads at head dimensions 64 and 128. Other
-  // shapes cap each lane's q and accumulator registers at about 64 floats.
-  template <int LPP, int NV, int GH>
-  __launch_bounds__(ATTN_DECODE_WARPS * WARP_SIZE, 2)
+  // The shared path keeps the warp group aligned to one KV head. Other shapes
+  // cap each lane's q and accumulator registers at about 64 floats.
+  template <int LPP, int NV, int GH, bool SHARE = false,
+            int MAX_WARPS = ATTN_DECODE_WARPS>
+  __launch_bounds__(MAX_WARPS * WARP_SIZE, MAX_WARPS > ATTN_DECODE_WARPS ? 1 : 2)
   __global__ void attention_decode_split_kernel(const AttnDecodeArgs a)
   {
     constexpr int SLOTS = WARP_SIZE / LPP;
     constexpr int U = SPLIT_UNROLL;
     const int lane = threadIdx.x & (WARP_SIZE - 1);
-    const int warp = blockIdx.y * ATTN_DECODE_WARPS + threadIdx.x / WARP_SIZE;
+    const int local_warp = threadIdx.x / WARP_SIZE;
+    const int warp = SHARE ? local_warp
+                           : blockIdx.y * ATTN_DECODE_WARPS + local_warp;
     const int slot = lane / LPP;
     const int sub = lane & (LPP - 1);
     const int chunk = blockIdx.x;
@@ -1444,8 +1446,8 @@ namespace
     if (a.gqa > 0)
     {
       const int per_kv = (a.gqa + GH - 1) / GH;
-      kv_head = warp / per_kv;
-      first = kv_head * a.gqa + (warp % per_kv) * GH;
+      kv_head = SHARE ? blockIdx.y : warp / per_kv;
+      first = kv_head * a.gqa + (SHARE ? warp : warp % per_kv) * GH;
       count = min(GH, kv_head * a.gqa + a.gqa - first);
       if (kv_head >= a.kv_heads)
         return;
@@ -1514,8 +1516,16 @@ namespace
       l[g] = seed_sink ? 1.0f : 0.0f;
     }
 
+    extern __shared__ uint4 tile[];
+    uint4 *tile_k = tile;
+    uint4 *tile_v = tile + U * NV * WARP_SIZE;
+    float *tile_ks = reinterpret_cast<float *>(tile_v + U * NV * WARP_SIZE);
+    float *tile_vs = tile_ks + U * NV * WARP_SIZE;
     for (int base = 0; base < span; base += SLOTS * U)
     {
+      // The previous tile must be consumed by every warp before it is replaced.
+      if constexpr (SHARE)
+        __syncthreads();
       uint4 kraw[U][NV];
       uint4 vraw[U][NV];
       float kscale[U][NV];
@@ -1536,33 +1546,59 @@ namespace
         for (int r = 0; r < NV; r++)
         {
           const size_t scale_index = scale_base + ((head_off + dim0[r]) >> 5);
-          if (kq8)
+          if (!SHARE || local_warp == 0)
           {
-            const uint2 raw = *reinterpret_cast<const uint2 *>(
-                a.cache_k_q8 + kv_base + dim0[r]);
-            kraw[j][r] = make_uint4(raw.x, raw.y, 0u, 0u);
-            kscale[j][r] = a.cache_k_scales[scale_index];
-          }
-          else
-          {
-            kraw[j][r] = *reinterpret_cast<const uint4 *>(a.cache_k_f16 +
-                                                          kv_base + dim0[r]);
-            kscale[j][r] = 1.0f;
-          }
-          if (vq8)
-          {
-            const uint2 raw = *reinterpret_cast<const uint2 *>(
-                a.cache_v_q8 + kv_base + dim0[r]);
-            vraw[j][r] = make_uint4(raw.x, raw.y, 0u, 0u);
-            vscale[j][r] = a.cache_v_scales[scale_index];
-          }
-          else
-          {
-            vraw[j][r] = *reinterpret_cast<const uint4 *>(a.cache_v_f16 +
-                                                          kv_base + dim0[r]);
-            vscale[j][r] = 1.0f;
+            if (kq8)
+            {
+              const uint2 raw = *reinterpret_cast<const uint2 *>(
+                  a.cache_k_q8 + kv_base + dim0[r]);
+              kraw[j][r] = make_uint4(raw.x, raw.y, 0u, 0u);
+              kscale[j][r] = a.cache_k_scales[scale_index];
+            }
+            else
+            {
+              kraw[j][r] = *reinterpret_cast<const uint4 *>(a.cache_k_f16 +
+                                                            kv_base + dim0[r]);
+              kscale[j][r] = 1.0f;
+            }
+            if (vq8)
+            {
+              const uint2 raw = *reinterpret_cast<const uint2 *>(
+                  a.cache_v_q8 + kv_base + dim0[r]);
+              vraw[j][r] = make_uint4(raw.x, raw.y, 0u, 0u);
+              vscale[j][r] = a.cache_v_scales[scale_index];
+            }
+            else
+            {
+              vraw[j][r] = *reinterpret_cast<const uint4 *>(a.cache_v_f16 +
+                                                            kv_base + dim0[r]);
+              vscale[j][r] = 1.0f;
+            }
+            if constexpr (SHARE)
+            {
+              const int idx = (j * NV + r) * WARP_SIZE + lane;
+              tile_k[idx] = kraw[j][r];
+              tile_v[idx] = vraw[j][r];
+              tile_ks[idx] = kscale[j][r];
+              tile_vs[idx] = vscale[j][r];
+            }
           }
         }
+      }
+      if constexpr (SHARE)
+      {
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < U; j++)
+#pragma unroll
+          for (int r = 0; r < NV; r++)
+          {
+            const int idx = (j * NV + r) * WARP_SIZE + lane;
+            kraw[j][r] = tile_k[idx];
+            vraw[j][r] = tile_v[idx];
+            kscale[j][r] = tile_ks[idx];
+            vscale[j][r] = tile_vs[idx];
+          }
       }
 
       float s[GH][U];
@@ -1601,7 +1637,7 @@ namespace
       for (int g = 0; g < GH; g++)
       {
         const int h = first + g;
-        if (a.rel_states != nullptr)
+        if (a.rel_states != nullptr && g < count)
         {
 #pragma unroll
           for (int j = 0; j < U; j++)
@@ -2513,7 +2549,9 @@ extern "C"
       const int vectors = a.head_dim / 8;
       const int gqa = (a.n_head % a.kv_heads == 0) ? a.n_head / a.kv_heads : 0;
       const int cap = vectors <= 32 ? 4 : (vectors == 64 ? 2 : 1);
-      const int gh = gqa == 0 ? 1
+      const bool share = vectors <= 16 && gqa > 4 && gqa <= 128;
+      const int gh = share ? 4
+                       : gqa == 0 ? 1
                        : (vectors <= 16 && gqa > 4) ? min(gqa, 8)
                        : (gqa >= cap ? cap : (gqa >= 2 ? 2 : 1));
       AttnDecodeArgs split = a;
@@ -2556,7 +2594,26 @@ extern "C"
     else                                                                       \
       MANTLE_SPLIT_LAUNCH(LPP, 1);                                             \
   } while (0)
-      if (vectors == 8)
+      if (share)
+      {
+        const dim3 shared_grid(a.n_chunks, a.kv_heads);
+        const dim3 shared_block(((gqa + gh - 1) / gh) * WARP_SIZE);
+        const size_t shared_size = SPLIT_UNROLL * WARP_SIZE *
+                                   (2 * sizeof(uint4) + 2 * sizeof(float));
+        if (vectors == 8 && gqa <= 16)
+          attention_decode_split_kernel<8, 1, 4, true>
+              <<<shared_grid, shared_block, shared_size, stream>>>(split);
+        else if (vectors == 8)
+          attention_decode_split_kernel<8, 1, 4, true, 32>
+              <<<shared_grid, shared_block, shared_size, stream>>>(split);
+        else if (gqa <= 16)
+          attention_decode_split_kernel<16, 1, 4, true>
+              <<<shared_grid, shared_block, shared_size, stream>>>(split);
+        else
+          attention_decode_split_kernel<16, 1, 4, true, 32>
+              <<<shared_grid, shared_block, shared_size, stream>>>(split);
+      }
+      else if (vectors == 8)
         MANTLE_SPLIT_WIDE_LAUNCH(8);
       else if (vectors == 16)
         MANTLE_SPLIT_WIDE_LAUNCH(16);
