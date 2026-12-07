@@ -28,8 +28,15 @@ const CONTEXTS: [usize; 4] = [97, 1261, 2001, 7001];
 /// power of two; and head_dim 64 with a padded stash stride, which drops the
 /// vector lane shape and takes the strided fallback. `pad` widens the KV stride
 /// past `kv_heads * head_dim`.
-const GEOMETRIES: [(usize, usize, usize, usize); 9] = [
+const GEOMETRIES: [(usize, usize, usize, usize); 16] = [
     (64, 40, 8, 0),
+    (64, 12, 2, 0),
+    (64, 14, 2, 0),
+    (64, 16, 2, 0),
+    (64, 10, 4, 0),
+    (128, 10, 2, 0),
+    (128, 12, 2, 0),
+    (128, 14, 2, 0),
     (128, 16, 8, 0),
     (64, 12, 4, 0),
     (64, 12, 4, 2),
@@ -190,7 +197,10 @@ fn decode_chunks_policy() {
     // The warp count follows the GQA grouping: four heads per warp at one
     // vector per lane, two at two, one at four, and one per head when the head
     // counts do not divide.
-    assert_eq!(decode_head_warps(32, 4, 128), 8);
+    assert_eq!(decode_head_warps(32, 4, 128), 4);
+    assert_eq!(decode_head_warps(40, 8, 64), 8);
+    assert_eq!(decode_head_warps(12, 2, 64), 2);
+    assert_eq!(decode_head_warps(14, 2, 128), 2);
     assert_eq!(decode_head_warps(16, 8, 128), 8);
     assert_eq!(decode_head_warps(8, 1, 256), 2);
     assert_eq!(decode_head_warps(8, 1, 512), 4);
@@ -200,8 +210,6 @@ fn decode_chunks_policy() {
 #[test]
 fn split_decode_matches_unsplit_f16() {
     let Some(cuda) = device_or_skip() else { return };
-    let softcap = 30.0;
-
     for (head_dim, n_head, kv_heads, pad) in GEOMETRIES {
         let kv_stride = kv_heads * head_dim + pad;
         let q_dim = n_head * head_dim;
@@ -209,6 +217,7 @@ fn split_decode_matches_unsplit_f16() {
         let q = upload_f32(&cuda, &fill(q_dim, 11));
 
         for context in CONTEXTS {
+            let softcap = if context == CONTEXTS[0] { 0.0 } else { 30.0 };
             // An exact ring that fits the context, then two sliding-window rings
             // short enough that the wrap lands inside the split.
             for (cache_len, label) in [(context + 1, "no ring"), (64, "ring 64"), (160, "ring 160")]
@@ -334,6 +343,7 @@ fn split_decode_matches_unsplit_q8() {
         let q = upload_f32(&cuda, &fill(q_dim, 17));
 
         for context in CONTEXTS {
+            let softcap = if context == CONTEXTS[0] { 0.0 } else { 30.0 };
             // A ring shorter than every context, so the split chunks wrap too,
             // then one ring that holds the whole context.
             for rows in [128, context + 1] {
@@ -384,7 +394,7 @@ fn split_decode_matches_unsplit_q8() {
                     blocks_per_row,
                     rows <= pos,
                     scale,
-                    0.0,
+                    softcap,
                 )
                 .expect("split q8 decode");
 
@@ -410,19 +420,48 @@ fn split_decode_matches_unsplit_q8() {
                     rows,
                     blocks_per_row,
                     scale,
-                    0.0,
+                    softcap,
                     // Same window reconstruction as the f16 case.
                     pos + 1 - start,
                     rows <= pos,
                 )
                 .expect("unsplit q8 decode");
 
-                check(
+                let mut wrong_out = alloc(&cuda, DType::F32, q_dim);
+                attention_inner_mixed_cache_batch(
+                    &cuda,
+                    &q,
+                    &mut wrong_out,
+                    None,
+                    None,
+                    Some(&k),
+                    Some(&v),
+                    Some(&k_scales_dev),
+                    Some(&v_scales_dev),
+                    true,
+                    true,
+                    1,
+                    pos - 1,
+                    kv_stride,
+                    head_dim,
+                    n_head,
+                    kv_heads,
+                    rows,
+                    blocks_per_row,
+                    scale,
+                    softcap,
+                    pos - start,
+                    rows <= pos,
+                )
+                .expect("wrong-input q8 decode");
+
+                check_discriminating(
                     &format!(
                         "q8 hd {head_dim} heads {n_head} pos {pos} rows {rows} chunks {n_chunks}"
                     ),
                     &download(&cuda, &split_out, q_dim),
                     &download(&cuda, &unsplit_out, q_dim),
+                    &download(&cuda, &wrong_out, q_dim),
                 );
             }
         }
