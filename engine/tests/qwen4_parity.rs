@@ -1,16 +1,17 @@
 //! The tiny Qwen4 model through the shared decoder, against the reference.
 //!
 //! `oracle/qwen4_moe/tiny.json` holds the reference's streams after every
-//! layer, each routed block's output, and the logits, for a 24-token prompt
-//! with an EOS at position 9. The decoder attends densely, which is what the
-//! reference's indexer selects up to `dense_positions`; the context stops
-//! there, and every capture before it must match.
+//! layer, each routed block's output, the indexer's selected positions, and
+//! the logits, for a 24-token prompt with an EOS at position 9. Up to
+//! `dense_positions` the indexer keeps every position; past it, attention
+//! reads a selection, so those positions gate the indexer.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use mantle_engine::forward::Model;
 use mantle_engine::loader::{LoadOptions, load_model};
-use mantle_engine::runtime::TraceSink;
+use mantle_engine::runtime::{Instance, TraceSink};
 use serde_json::Value;
 
 /// Both sides run in f32; the residual is summation order and the fixture's
@@ -40,12 +41,14 @@ fn max_abs(a: &[f32], b: &[f32]) -> f32 {
         .fold(0.0, f32::max)
 }
 
-/// Per-position captures: `streams[layer + 1]` (index 0 is the embedding),
-/// and `moe[layer]`, each a list of rows in position order.
+/// Per-position captures: `streams[layer + 1]` (index 0 is the embedding)
+/// and `moe[layer]`, each a list of rows in position order, and every
+/// selection as `(layer, positions)` in call order.
 #[derive(Default)]
 struct Capture {
     streams: Vec<Vec<Vec<f32>>>,
     moe: Vec<Vec<Vec<f32>>>,
+    selections: Vec<(usize, Vec<usize>)>,
 }
 
 impl TraceSink for Capture {
@@ -63,48 +66,52 @@ impl TraceSink for Capture {
         }
         self.moe[layer].push(values.to_vec());
     }
+
+    fn attention_selection(&mut self, layer: usize, positions: &[usize]) {
+        self.selections.push((layer, positions.to_vec()));
+    }
+}
+
+fn load() -> Instance {
+    load_model(oracle("tiny-model/tiny.mcf"), 0, &LoadOptions::default()).expect("load")
+}
+
+fn ids(fixture: &Value) -> Vec<i32> {
+    fixture["input_ids"]
+        .as_array()
+        .expect("input_ids")
+        .iter()
+        .map(|v| v.as_i64().expect("id") as i32)
+        .collect()
+}
+
+fn read_fixture() -> Value {
+    serde_json::from_slice(&std::fs::read(oracle("tiny.json")).expect("tiny.json")).expect("json")
 }
 
 #[test]
-fn tiny_decoder_matches_the_reference_where_attention_is_dense() {
-    let fixture: Value =
-        serde_json::from_slice(&std::fs::read(oracle("tiny.json")).expect("tiny.json"))
-            .expect("json");
-    let instance =
-        load_model(oracle("tiny-model/tiny.mcf"), 0, &LoadOptions::default()).expect("load");
+fn tiny_decoder_matches_the_reference_at_every_position() {
+    let fixture = read_fixture();
+    let instance = load();
     let hidden = instance.config.embedding_length;
     let vocab = instance.config.vocab_size;
     let layer_count = instance.layers.len();
     let dense = fixture["dense_positions"]
         .as_u64()
         .expect("dense_positions") as usize;
-    let ids: Vec<i32> = fixture["input_ids"]
-        .as_array()
-        .expect("input_ids")
-        .iter()
-        .map(|v| v.as_i64().expect("id") as i32)
-        .collect();
+    let ids = ids(&fixture);
     let width = 4 * hidden;
 
     let mut model = Model::new(instance).expect("model");
-    assert_eq!(
-        model.max_context(),
-        dense,
-        "the context stops where dense is exact"
-    );
     let mut capture = Capture::default();
     let mut logits = Vec::new();
-    for &id in &ids[..dense] {
+    for &id in &ids {
         logits.push(
             model
                 .forward_token_with_trace(id, &mut capture)
                 .expect("forward"),
         );
     }
-    assert!(
-        model.forward_token(ids[dense]).is_err(),
-        "a position the indexer would thin out is refused"
-    );
 
     let rows = |value: &Value, row: usize| -> Vec<Vec<f32>> {
         floats(value).chunks(row).map(<[f32]>::to_vec).collect()
@@ -125,13 +132,50 @@ fn tiny_decoder_matches_the_reference_where_attention_is_dense() {
     let want_logits = rows(&fixture["logits"], vocab);
     assert_eq!(layers.len(), layer_count);
 
+    // The selections, position by position, as sets: the reference pads
+    // with -1 and does not order them.
+    for entry in fixture["indexer"].as_array().expect("indexer") {
+        let layer = entry["layer"].as_u64().expect("layer") as usize;
+        let flat: Vec<i64> = entry["indices"]
+            .as_array()
+            .expect("indices")
+            .iter()
+            .map(|v| v.as_i64().expect("index"))
+            .collect();
+        let per_position = flat.len() / ids.len();
+        let ours: Vec<&Vec<usize>> = capture
+            .selections
+            .iter()
+            .filter(|(l, _)| *l == layer)
+            .map(|(_, positions)| positions)
+            .collect();
+        assert_eq!(
+            ours.len(),
+            ids.len() - dense,
+            "layer {layer}: one selection per sparse position"
+        );
+        for (pos, row) in flat.chunks(per_position).enumerate() {
+            let want: BTreeSet<usize> = row
+                .iter()
+                .filter(|&&i| i >= 0)
+                .map(|&i| i as usize)
+                .collect();
+            if pos < dense {
+                assert_eq!(want, (0..=pos).collect(), "layer {layer} @{pos} is dense");
+                continue;
+            }
+            let got: BTreeSet<usize> = ours[pos - dense].iter().copied().collect();
+            assert_eq!(got, want, "layer {layer} selection @{pos}");
+        }
+    }
+
     let mut worst = 0.0f32;
     let mut check = |what: String, got: &[f32], want: &[f32]| {
         let diff = max_abs(got, want);
         assert!(diff <= TOLERANCE, "{what}: max |diff| {diff:.3e}");
         worst = worst.max(diff);
     };
-    for pos in 0..dense {
+    for pos in 0..ids.len() {
         check(
             format!("embedding @{pos}"),
             &capture.streams[0][pos],
@@ -155,22 +199,50 @@ fn tiny_decoder_matches_the_reference_where_attention_is_dense() {
     // Discrimination: the same comparisons against the wrong row. The
     // neighbouring position stands for an off-by-one in the n-gram history
     // or the cache, the previous layer for a dropped write-back.
-    let shifted = (0..dense - 1)
+    let shifted = (0..ids.len() - 1)
         .map(|pos| max_abs(&logits[pos], &want_logits[pos + 1]))
         .fold(f32::INFINITY, f32::min);
     let skipped = (1..layer_count)
-        .flat_map(|layer| (0..dense).map(move |pos| (layer, pos)))
+        .flat_map(|layer| (0..ids.len()).map(move |pos| (layer, pos)))
         .map(|(layer, pos)| max_abs(&capture.streams[layer + 1][pos], &layers[layer - 1][pos]))
         .fold(f32::INFINITY, f32::min);
+
+    // And the indexer's: the same weights with a budget that keeps every
+    // block attend densely, which must miss the sparse positions.
+    let mut unbounded = load();
+    for indexer in unbounded
+        .layers
+        .iter_mut()
+        .filter_map(|l| l.qsa_indexer.as_mut())
+    {
+        indexer.budget = 4 * ids.len();
+    }
+    let mut dense_model = Model::new(unbounded).expect("model");
+    let mut dense_late = 0.0f32;
+    for (pos, &id) in ids.iter().enumerate() {
+        let row = dense_model.forward_token(id).expect("forward");
+        let diff = max_abs(&row, &want_logits[pos]);
+        if pos < dense {
+            assert!(diff <= TOLERANCE, "unbounded budget @{pos}: {diff:.3e}");
+        } else {
+            dense_late = dense_late.max(diff);
+        }
+    }
     eprintln!(
-        "worst residual {worst:.3e}; wrong position {shifted:.3e}, skipped layer {skipped:.3e}"
+        "worst residual {worst:.3e}; wrong position {shifted:.3e}, skipped layer \
+         {skipped:.3e}, dense past the threshold {dense_late:.3e}"
     );
-    assert!(shifted > 100.0 * TOLERANCE && skipped > 100.0 * TOLERANCE);
+    assert!(
+        shifted > 100.0 * TOLERANCE
+            && skipped > 100.0 * TOLERANCE
+            && dense_late > 100.0 * TOLERANCE
+    );
 
     // The production prefill after a reset, which must also clear the
-    // n-gram history and conv state, lands on the same logits.
+    // n-gram history, conv state and compressed keys, lands on the same
+    // logits.
     model.reset();
-    let prefilled = model.prefill(&ids[..dense]).expect("prefill");
-    let diff = max_abs(&prefilled, &want_logits[dense - 1]);
+    let prefilled = model.prefill(&ids).expect("prefill");
+    let diff = max_abs(&prefilled, &want_logits[ids.len() - 1]);
     assert!(diff <= TOLERANCE, "prefill logits: max |diff| {diff:.3e}");
 }

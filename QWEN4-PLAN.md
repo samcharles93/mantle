@@ -192,8 +192,7 @@ routed output and the logits at positions 0..10 within 3.6e-7 (bound 2e-6),
 against 0.12 for the neighbouring position and 3.2e-4 for a skipped layer;
 prefill after a reset lands on the same logits. Before the context cap, the
 dense run past the threshold sat 4.271e-3 from the reference, exactly the
-fixture's own dense-versus-indexed figure. The context is capped at the
-dense-exact length (`QsaIndexer::dense_positions`, 2051 published) until Q5.
+fixture's own dense-versus-indexed figure.
 
 The fixture exposed a shared DeltaNet bug: with more value than key heads,
 the CPU token path L2-normalised each key head once per value head. The
@@ -204,6 +203,16 @@ normalising each key head once; the device path already did. Done.
 **Q5. QSA.** Indexer, compressed cache, selected attention. Gate: tiny
 fixture past the threshold, with the discrimination check that dense
 attention fails it.
+
+`forward/qsa.rs` runs in the shared attention: each position's raw indexer
+key joins a block, a complete block is averaged, normalised, and rotated at
+its first position, and past the threshold the query keeps the best
+`budget / compress_ratio` blocks plus the incomplete block's tokens. The
+selected rows are gathered from the layer cache in its own encoding
+(`AttnCache::gather`) and the shared attention kernel reads them.
+`qwen4_parity` now covers all 24 positions: every selection equals the
+reference's, every capture within 3.6e-7, and the same weights with an
+unbounded budget miss the sparse positions by 4.271e-3. Done.
 
 **Q6. Real checkpoint.** Pack (BF16 trunk, experts and PLE as published),
 `mantle run` on helix with the experts quantised, greedy fixture from

@@ -231,6 +231,68 @@ impl AttnCache {
         }
     }
 
+    /// Copies the rows at `positions` (cache slots, not sequence positions)
+    /// into `dst` rows `0..positions.len()`, in order and in their stored
+    /// encoding, so attention over `dst` reads exactly the values it would
+    /// read here. `dst` must share the encoding and the row width.
+    pub fn gather(&self, positions: &[usize], dst: &mut AttnCache) -> Result<(), String> {
+        let stride = self.kv_stride;
+        if dst.kv_stride != stride || dst.dtype() != self.dtype() {
+            return Err("kv gather: destination encoding or width differs".into());
+        }
+        if positions.len() > dst.cache_len {
+            return Err(format!(
+                "kv gather: {} rows into a cache of {}",
+                positions.len(),
+                dst.cache_len
+            ));
+        }
+        if let Some(&bad) = positions.iter().find(|&&pos| pos >= self.cap) {
+            return Err(format!("kv gather: position {bad} is not materialised"));
+        }
+        if let Some(last) = positions.len().checked_sub(1) {
+            dst.ensure_pos(last);
+        }
+        fn rows<T: Copy>(src: &[T], dst: &mut [T], positions: &[usize], width: usize) {
+            for (row, &pos) in positions.iter().enumerate() {
+                dst[row * width..(row + 1) * width]
+                    .copy_from_slice(&src[pos * width..(pos + 1) * width]);
+            }
+        }
+        match (&self.storage, &mut dst.storage) {
+            (KvStorage::F32 { k, v }, KvStorage::F32 { k: dk, v: dv }) => {
+                rows(k, dk, positions, stride);
+                rows(v, dv, positions, stride);
+            }
+            (KvStorage::F16 { k, v }, KvStorage::F16 { k: dk, v: dv }) => {
+                rows(k, dk, positions, stride);
+                rows(v, dv, positions, stride);
+            }
+            (
+                KvStorage::Q8 {
+                    k,
+                    v,
+                    k_scales,
+                    v_scales,
+                },
+                KvStorage::Q8 {
+                    k: dk,
+                    v: dv,
+                    k_scales: dks,
+                    v_scales: dvs,
+                },
+            ) => {
+                let blocks = q8_row_scales(stride);
+                rows(k, dk, positions, stride);
+                rows(v, dv, positions, stride);
+                rows(k_scales, dks, positions, blocks);
+                rows(v_scales, dvs, positions, blocks);
+            }
+            _ => unreachable!("encodings were compared above"),
+        }
+        Ok(())
+    }
+
     pub fn k_f32(&self) -> Option<&[f32]> {
         match &self.storage {
             KvStorage::F32 { k, .. } => Some(k),
@@ -362,6 +424,76 @@ fn store_q8(src: &[f32], dst: &mut [i8], scales: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gather_copies_the_stored_rows_in_order() {
+        let stride = 40; // more than one q8 block per row
+        let row = |pos: usize, sign: f32| -> Vec<f32> {
+            (0..stride)
+                .map(|i| sign * ((pos * stride + i) as f32 * 0.37).sin() * (1.0 + pos as f32))
+                .collect()
+        };
+        for dtype in [KvDtype::F32, KvDtype::F16, KvDtype::Q8] {
+            let mut cache = AttnCache::new(dtype, stride, 16);
+            cache.ensure_pos(9);
+            for pos in 0..10 {
+                cache.store(pos, &row(pos, 1.0), &row(pos, -1.0));
+            }
+            let picks = [7usize, 2, 9];
+            let mut want = AttnCache::new(dtype, stride, 4);
+            want.ensure_pos(picks.len() - 1);
+            for (slot, &pos) in picks.iter().enumerate() {
+                want.store(slot, &row(pos, 1.0), &row(pos, -1.0));
+            }
+            let mut got = AttnCache::new(dtype, stride, 4);
+            cache.gather(&picks, &mut got).expect("gather");
+            let rows = picks.len() * stride;
+            let blocks = picks.len() * q8_row_scales(stride);
+            match (&got.storage, &want.storage) {
+                (KvStorage::F32 { k, v }, KvStorage::F32 { k: wk, v: wv }) => {
+                    assert_eq!((&k[..rows], &v[..rows]), (&wk[..rows], &wv[..rows]));
+                }
+                (KvStorage::F16 { k, v }, KvStorage::F16 { k: wk, v: wv }) => {
+                    assert_eq!((&k[..rows], &v[..rows]), (&wk[..rows], &wv[..rows]));
+                }
+                (
+                    KvStorage::Q8 {
+                        k,
+                        v,
+                        k_scales,
+                        v_scales,
+                    },
+                    KvStorage::Q8 {
+                        k: wk,
+                        v: wv,
+                        k_scales: wks,
+                        v_scales: wvs,
+                    },
+                ) => {
+                    assert_eq!((&k[..rows], &v[..rows]), (&wk[..rows], &wv[..rows]));
+                    assert_eq!(&k_scales[..blocks], &wks[..blocks]);
+                    assert_eq!(&v_scales[..blocks], &wvs[..blocks]);
+                }
+                _ => panic!("encoding changed"),
+            }
+            // A mismatched destination or an unstored row is refused.
+            assert!(
+                cache
+                    .gather(&picks, &mut AttnCache::new(dtype, stride + 1, 4))
+                    .is_err()
+            );
+            assert!(
+                cache
+                    .gather(&[300], &mut AttnCache::new(dtype, stride, 4))
+                    .is_err()
+            );
+            assert!(
+                cache
+                    .gather(&[0; 5], &mut AttnCache::new(dtype, stride, 4))
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn half_truncates_not_rounds() {

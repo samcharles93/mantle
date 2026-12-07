@@ -363,23 +363,8 @@ impl Model {
         Self::with_config(instance, config)
     }
 
-    pub fn with_config(
-        mut instance: Instance,
-        config: ForwardConfig,
-    ) -> Result<Self, ForwardError> {
+    pub fn with_config(instance: Instance, config: ForwardConfig) -> Result<Self, ForwardError> {
         let dims = validate(&instance)?;
-        // shortcut: the decoder attends densely, which matches indexed
-        // attention only while the budget covers every causal token; the
-        // context stops there until the indexer's selection runs here.
-        if let Some(dense) = instance
-            .layers
-            .iter()
-            .filter_map(|layer| layer.qsa_indexer.as_ref())
-            .map(|indexer| indexer.dense_positions())
-            .min()
-        {
-            instance.max_context = instance.max_context.min(dense);
-        }
         let scratch = Scratch::new(dims);
         let max_batch = if config.prefill_max_batch > 0 {
             config.prefill_max_batch.clamp(1, 4096)
@@ -495,6 +480,9 @@ impl Model {
             if let Some(ngram) = &mut layer.ngram_embed {
                 ngram.reset();
             }
+            if let Some(indexer) = &mut layer.qsa_indexer {
+                indexer.reset();
+            }
         }
     }
 
@@ -513,6 +501,7 @@ impl Model {
                 || l.delta_net.is_some()
                 || l.mamba.is_some()
                 || l.ngram_embed.is_some()
+                || l.qsa_indexer.is_some()
         });
         let wrapped = layers.iter().any(|l| {
             let len = l.attn_cache.cache_len();
@@ -964,6 +953,12 @@ impl Model {
                 index,
                 pos,
             )?;
+        }
+        if let Some(trace) = trace.as_deref_mut()
+            && let Some(indexer) = &self.instance.layers[index].qsa_indexer
+            && !indexer.selection.is_empty()
+        {
+            trace.attention_selection(index, &indexer.selection);
         }
         if scale_out {
             for value in &mut self.scratch.attn_proj[..hidden] {
@@ -1510,6 +1505,22 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         let head_dim = layer.head_dim;
         if head_dim == 0 {
             return Err(shape_error(&label("layer"), "head_dim is zero"));
+        }
+        if let Some(indexer) = &layer.qsa_indexer {
+            // The selection gathers from the layer's own cache.
+            if layer.shared_kv_source.is_some() || layer.delta_net.is_some() || layer.is_recurrent {
+                return Err(shape_error(
+                    &label("qsa indexer"),
+                    "an indexer needs an attention layer with its own KV cache",
+                ));
+            }
+            check_mat(
+                &indexer.qk_proj,
+                (indexer.heads + 1) * indexer.head_dim,
+                hidden,
+                &label("qsa indexer"),
+            )?;
+            quant_blocks = quant_blocks.max(quant_blocks_of(&indexer.qk_proj)?);
         }
         max_head_dim = max_head_dim.max(head_dim);
 
@@ -2385,15 +2396,44 @@ fn attention(
         cache.store(cache_pos, &k[..kv_stride], &v[..kv_stride]);
     }
 
+    // An indexer chooses the positions this query reads; while it keeps
+    // them all, attention reads the cache window directly.
+    let selecting = match instance.layers[index].qsa_indexer.take() {
+        Some(mut indexer) => {
+            let layer = &instance.layers[index];
+            let selected = qsa::select(
+                &mut indexer,
+                &layer.attn_cache,
+                &norm[..hidden],
+                pos,
+                eps,
+                layer.rope(instance),
+                quant_q16,
+                quant_scales,
+            );
+            instance.layers[index].qsa_indexer = Some(indexer);
+            selected?
+        }
+        None => false,
+    };
+
     let layer = &instance.layers[index];
-    let cache: &AttnCache = &instance.layers[params.kv_idx].attn_cache;
     let heads_timer = profile::scope(Phase::AttnHeads);
+    let selection = layer
+        .qsa_indexer
+        .as_ref()
+        .filter(|_| selecting)
+        .and_then(|indexer| Some((indexer.selected.as_ref()?, indexer.selection.len())));
+    let (cache, last, start) = match selection {
+        Some((selected, rows)) => (selected, rows - 1, 0),
+        None => (&instance.layers[params.kv_idx].attn_cache, pos, start),
+    };
     run_attention(
         cache,
         &q[..q_dim],
         &mut attn_out[..q_dim],
         scores,
-        pos,
+        last,
         start,
         params.head_dim,
         n_head,
@@ -5394,6 +5434,7 @@ pub(crate) fn embed_row(weight: &Weight, tok: usize, out: &mut [f32]) -> Result<
     Ok(())
 }
 
+mod qsa;
 mod streams;
 #[cfg(test)]
 mod tests;

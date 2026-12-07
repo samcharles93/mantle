@@ -656,6 +656,10 @@ pub trait TraceSink {
     /// Residual after the FFN add, taken before the Gemma 4 per-layer input
     /// residual and layer scale.
     fn post_ffn_hidden(&mut self, _layer: usize, _values: &[f32]) {}
+
+    /// The positions a selecting attention layer attended to, ascending;
+    /// not called while it attends to every position.
+    fn attention_selection(&mut self, _layer: usize, _positions: &[usize]) {}
 }
 
 /// Model configuration needed by the dense runtime.
@@ -881,14 +885,24 @@ pub struct QsaIndexer {
     pub head_dim: usize,
     pub budget: usize,
     pub compress_ratio: usize,
+    /// Raw keys of the incomplete block, `[compress_ratio, head_dim]`.
+    pub tail: Vec<f32>,
+    /// One normalised, rotated key per complete block, `[blocks, head_dim]`.
+    pub blocks: Vec<f32>,
+    /// The selected positions' rows, gathered for attention in the layer
+    /// cache's encoding; created on the first selection.
+    pub selected: Option<crate::kv::AttnCache>,
+    /// The positions the current query attends to, ascending; empty while
+    /// it attends to every position.
+    pub selection: Vec<usize>,
 }
 
 impl QsaIndexer {
-    /// Positions over which the selection keeps every causal token. A query
-    /// at `p` sees `(p + 1) / compress_ratio` complete blocks, and while the
-    /// budget covers them all, dense attention is exactly the indexed form.
-    pub fn dense_positions(&self) -> usize {
-        self.budget + self.compress_ratio.max(1) - 1
+    /// Forget the compressed keys, as at the start of a sequence.
+    pub fn reset(&mut self) {
+        self.tail.fill(0.0);
+        self.blocks.clear();
+        self.selection.clear();
     }
 }
 

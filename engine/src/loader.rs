@@ -3028,14 +3028,32 @@ fn load_qsa_indexer(
     let k_norm = load_vec(model, &(names.k_norm)(l))?;
     expect_len(&q_norm, head_dim, &q_norm.name)?;
     expect_len(&k_norm, head_dim, &k_norm.name)?;
+    if kv_heads != 1 {
+        return Err(LoadError::Shape {
+            name: qk_proj.name().to_string(),
+            message: format!("{kv_heads} indexer key heads; blocks are scored against one"),
+        });
+    }
+    let budget = to_usize(cfg.indexer_budget, "indexer_budget")?;
+    let compress_ratio = to_usize(cfg.indexer_compress_ratio, "indexer_compress_ratio")?;
+    if compress_ratio == 0 || budget < compress_ratio {
+        return Err(LoadError::Shape {
+            name: qk_proj.name().to_string(),
+            message: format!("budget {budget} holds no block of {compress_ratio}"),
+        });
+    }
     Ok(QsaIndexer {
         qk_proj,
         q_norm,
         k_norm,
         heads,
         head_dim,
-        budget: to_usize(cfg.indexer_budget, "indexer_budget")?,
-        compress_ratio: to_usize(cfg.indexer_compress_ratio, "indexer_compress_ratio")?,
+        budget,
+        compress_ratio,
+        tail: vec![0.0; compress_ratio * head_dim],
+        blocks: Vec::new(),
+        selected: None,
+        selection: Vec::new(),
     })
 }
 
