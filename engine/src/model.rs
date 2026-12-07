@@ -233,11 +233,13 @@ impl Mat {
         })
     }
 
-    /// Build a dense view over a rank-3 tensor, flattening the leading
-    /// dimensions into rows. The last dimension is the column count.
+    /// Build a view over a rank-3 tensor, flattening the leading dimensions
+    /// into rows. The last dimension is the column count.
     ///
     /// Stacked expert tensors are `[experts, rows, cols]`; the expert loop
-    /// slices contiguous row ranges out of this view.
+    /// slices contiguous row ranges out of this view. A block-encoded
+    /// payload (nq4) is coded row by row over the flattened matrix, so an
+    /// expert is a row range of it too.
     pub fn from_model_flattened(model: &ModelFile, name: &str) -> Result<Self, ModelError> {
         let entry = model
             .tensor(name)
@@ -255,14 +257,19 @@ impl Mat {
                 )));
             }
         };
-        let elem = element_size(entry.dtype).ok_or(ModelError::BadDtype(
-            entry.dtype,
-            "stacked matrix element size is not fixed",
-        ))?;
-        let want = rows
-            .checked_mul(cols)
-            .and_then(|n| n.checked_mul(elem))
-            .ok_or_else(|| ModelError::Shape(format!("{name}: size overflow")))?;
+        // A block-encoded stack is laid out as the `[experts * rows, cols]`
+        // matrix, so its size comes from the container's geometry.
+        let want = match element_size(entry.dtype) {
+            Some(elem) => rows
+                .checked_mul(cols)
+                .and_then(|n| n.checked_mul(elem))
+                .ok_or_else(|| ModelError::Shape(format!("{name}: size overflow")))?,
+            None => {
+                let shape: Vec<u64> = entry.shape.iter().map(|&d| d as u64).collect();
+                usize::try_from(mcf::expected_tensor_size(&shape, entry.dtype)?)
+                    .map_err(|_| ModelError::Shape(format!("{name}: size overflow")))?
+            }
+        };
         let range = model.tensor_range(entry)?;
         let len = range.len();
         if len != want {

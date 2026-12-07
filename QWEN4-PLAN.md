@@ -146,11 +146,14 @@ consumes the shared `Instance`, as `inkling.rs` does):
     two-token and conv state in the session.
 11. QSA indexer and compressed key cache, selection, and attention over the
     selected rows (the decode and prefill attention ops take an index list).
-12. **nq4 stacked experts.** `load_stacked_mat` takes F32, BF16, F16 and
-    native NVFP4/MXFP8 only, so a rank-3 nq4 tensor from `mantle quantize`
-    loads nowhere. It needs a quantised `StackedMat` that slices one expert's
-    rows from the nq4 payload, plus the batch prefill path over it.
-    `quantize --calibration` also skips rank-3 stacks today.
+12. **nq4 stacked experts. Done.** A rank-3 nq4 payload is coded row by
+    row over `[experts * rows, cols]`, so `StackedMat::Quant` keeps it mapped
+    and one expert is a row range decoded in the matvec, exactly what that
+    expert alone as a rank-2 nq4 matrix gives. The batched MoE path falls
+    back per position to the same kernel. `app/tests/qwen4_nq4_experts.rs`
+    quantises the tiny container's gate/up stacks with `mantle quantize`:
+    logits 1.6e-4 from the reference against 4.5e-8 in float32.
+    `quantize --calibration` still codes rank-3 stacks without GPTQ.
 
 ## Workstreams and gates
 
@@ -230,6 +233,7 @@ tower. Both load-skip cleanly by name.
 - Whether PLE rows stay BF16 on storage or get an 8-bit copy. The table is
   read 4 KiB per token, so BF16 on disk costs nothing measurable; quantising
   it only saves disk.
-- Experts are nq4 (decided). 32.2 B expert parameters come to 16.9 GiB at
-  nq4-32, 16.0 GiB at nq4-64 and 15.5 GiB at nq4-128; the group size is
-  still open.
+- Experts are nq4-32 (decided). 32.2 B expert parameters come to 16.9 GiB
+  at nq4-32, against 16.0 GiB at nq4-64 and 15.5 GiB at nq4-128. All fit;
+  the levels are fitted to 32-element blocks, and the other nq4 models in
+  `/work/models/mcf` are nq4-32.

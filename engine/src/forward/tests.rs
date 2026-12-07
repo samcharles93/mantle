@@ -1742,3 +1742,80 @@ fn deltanet_head_gate_follows_the_layer_activation() {
         .fold(0.0f32, f32::max);
     assert!(gap > 1e-2, "the two gates only {gap} apart");
 }
+
+/// One expert of a stacked nq4 payload decodes to exactly what a rank-2 nq4
+/// matrix of that expert alone gives, for both stack shapes the routed
+/// block reads: gate/up `[E, 2I, H]` and down `[E, H, I]`.
+#[test]
+fn stacked_nq4_expert_matches_its_own_matrix() {
+    let experts = 4;
+    for (rows, cols) in [(48, 64), (64, 96)] {
+        let values: Vec<f32> = scrambled_f32(experts * rows, cols)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        let (dtype, stack) =
+            mcf::encode_nq_tensor(&values, experts * rows, cols, 32).expect("encode stack");
+        let stacked = StackedMat::Quant(
+            Mat::from_owned_raw(experts * rows, cols, dtype, stack).expect("stack"),
+        );
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.1)
+            .collect();
+        let blocks = cols / 32;
+        let mut q16 = vec![0i16; blocks * 32];
+        let mut scales = vec![0.0f32; blocks];
+        let mut outputs = Vec::new();
+        for expert in 0..experts {
+            let own = &values[expert * rows * cols..(expert + 1) * rows * cols];
+            let (own_dtype, payload) = mcf::encode_nq_tensor(own, rows, cols, 32).expect("encode");
+            let alone = Weight::QuantRaw {
+                name: "expert".to_string(),
+                mat: Mat::from_owned_raw(rows, cols, own_dtype, payload).expect("expert"),
+            };
+            let mut want = vec![0.0f32; rows];
+            matvec(&mut want, &alone, &x, &mut q16, &mut scales).expect("alone");
+            let mut got = vec![0.0f32; rows];
+            stacked_matvec(
+                &mut got,
+                &stacked,
+                expert,
+                &x,
+                "stack",
+                &mut q16,
+                &mut scales,
+            )
+            .expect("stacked");
+            assert_eq!(got, want, "expert {expert} of [{experts},{rows},{cols}]");
+            outputs.push(got);
+        }
+        // A slice off by one expert reads different rows.
+        assert!(
+            outputs
+                .windows(2)
+                .all(|pair| max_abs_diff(&pair[0], &pair[1]) > 1e-2)
+        );
+        let mut past = vec![0.0f32; rows];
+        assert!(
+            stacked_matvec(
+                &mut past,
+                &stacked,
+                experts,
+                &x,
+                "stack",
+                &mut q16,
+                &mut scales
+            )
+            .is_err()
+        );
+    }
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max)
+}

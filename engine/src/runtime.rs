@@ -284,40 +284,43 @@ pub struct MoEExpert {
 pub enum StackedMat {
     Dense(Mat),
     Native(NativeExpertMat),
+    /// A row-coded quantised payload (nq4) over the flattened
+    /// `[experts * rows, cols]` matrix, decoded in the matvec.
+    Quant(Mat),
 }
 
 impl StackedMat {
     pub fn dtype(&self) -> DType {
         match self {
-            Self::Dense(mat) => mat.dtype,
+            Self::Dense(mat) | Self::Quant(mat) => mat.dtype,
             Self::Native(native) => native.dtype,
         }
     }
 
     pub fn rows(&self) -> usize {
         match self {
-            Self::Dense(mat) => mat.rows,
+            Self::Dense(mat) | Self::Quant(mat) => mat.rows,
             Self::Native(native) => native.layout.experts * native.layout.rows,
         }
     }
 
     pub fn cols(&self) -> usize {
         match self {
-            Self::Dense(mat) => mat.cols,
+            Self::Dense(mat) | Self::Quant(mat) => mat.cols,
             Self::Native(native) => native.layout.cols,
         }
     }
 
     pub fn stride(&self) -> usize {
         match self {
-            Self::Dense(mat) => mat.stride,
+            Self::Dense(mat) | Self::Quant(mat) => mat.stride,
             Self::Native(native) => native.layout.cols,
         }
     }
 
     pub fn raw(&self) -> &[u8] {
         match self {
-            Self::Dense(mat) => mat.raw(),
+            Self::Dense(mat) | Self::Quant(mat) => mat.raw(),
             Self::Native(native) => native.raw(),
         }
     }

@@ -1535,6 +1535,9 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
             check_vec(norm, hidden, "post norm")?;
         }
 
+        if let Some(block) = &layer.moe {
+            quant_blocks = quant_blocks.max(moe_quant_scratch(block)?.1);
+        }
         // A layer has a dense SwiGLU FFN, a routed block, or both.
         match (&layer.ffn_up, &layer.ffn_gate, &layer.ffn_down) {
             (Some(up), Some(gate), Some(down)) => {
@@ -3594,6 +3597,8 @@ pub fn moe_block(
                     expert_id,
                     &x[..hidden],
                     "moe gate/up",
+                    quant_q16,
+                    quant_scales,
                 )?;
                 for unit in 0..width {
                     let (g, u) = stacked.rows.gate_up_index(unit, width);
@@ -3606,6 +3611,8 @@ pub fn moe_block(
                     expert_id,
                     &scratch.act[..width],
                     "moe down",
+                    quant_q16,
+                    quant_scales,
                 )?;
                 for (value, expert_value) in out.iter_mut().zip(&scratch.expert_out[..hidden]) {
                     *value += weight * expert_value;
@@ -3671,6 +3678,13 @@ fn moe_quant_scratch(block: &MoELayer) -> Result<(usize, usize), ForwardError> {
             .chain(shared.output_gate.as_ref())
         {
             blocks = blocks.max(quant_blocks_of(weight)?);
+        }
+    }
+    if let MoEExperts::Stacked(stacked) = &block.experts {
+        for mat in [&stacked.gate_up, &stacked.down] {
+            if let StackedMat::Quant(quant) = mat {
+                blocks = blocks.max(quant.cols.div_ceil(32));
+            }
         }
     }
     Ok((blocks * 32, blocks))
@@ -4821,6 +4835,8 @@ fn stacked_matvec(
     expert: usize,
     x: &[f32],
     name: &str,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
 ) -> Result<(), ForwardError> {
     match mat {
         StackedMat::Dense(dense) => {
@@ -4832,6 +4848,27 @@ fn stacked_matvec(
             dense_matvec(dst, &view, x, name)
         }
         StackedMat::Native(native) => native_expert_matvec(dst, native, expert, x, name),
+        StackedMat::Quant(quant) => {
+            let rows = dst.len();
+            let cols = quant.cols;
+            let end = (expert + 1)
+                .checked_mul(rows)
+                .filter(|&end| end <= quant.rows)
+                .ok_or_else(|| shape_error(name, format!("expert {expert} is past the stack")))?;
+            if x.len() < cols || !decodes_in_matvec(quant.dtype) {
+                return Err(shape_error(
+                    name,
+                    format!("{} stack over {} activations", quant.dtype, x.len()),
+                ));
+            }
+            let layout = quant_layout(quant.rows, cols, quant.dtype, quant.raw().len())
+                .map_err(|message| shape_error(name, message))?;
+            let bpr = layout.blocks_per_row;
+            let qx = prepare_quant_vec(name, cols, bpr, x, quant_q16, quant_scales)?;
+            let decoded = raw_decoded_weights(name, quant)?.slice_rows(end - rows, bpr);
+            parallel::quant_matvec_decoded(dst, &decoded, bpr, &qx, cols);
+            Ok(())
+        }
     }
 }
 

@@ -388,6 +388,8 @@ fn validate_spec_inventory(
                 // Native NVFP4 and MXFP8 experts are decoded to BF16 at load;
                 // see `load_stacked_mat`.
                 DType::F32 | DType::F16 | DType::BF16 | DType::NVFP4 | DType::MXFP8 => {}
+                // nq4 stacks are decoded per expert in the matvec.
+                dtype if dtype.is_nq() => {}
                 other => {
                     return Err(LoadError::Unsupported(format!(
                         "{name}: expert dtype {other} is not decoded by this loader"
@@ -3733,6 +3735,7 @@ fn load_stacked_mat(
         DType::NVFP4 | DType::MXFP8 => Ok(StackedMat::Native(NativeExpertMat::from_model(
             model, name, want,
         )?)),
+        dtype if dtype.is_nq() => Ok(StackedMat::Quant(Mat::from_model_flattened(model, name)?)),
         other => Err(LoadError::Unsupported(format!(
             "{name}: stacked expert dtype {other} is outside the stacked slice"
         ))),
