@@ -150,6 +150,11 @@ impl std::fmt::Display for ForwardError {
 
 impl std::error::Error for ForwardError {}
 
+/// Why the shared decoder refuses a multi-stream (hyper-connection) layer:
+/// those run in their architecture's own forward driver.
+pub(crate) const STREAMS_REFUSED: &str =
+    "the shared decoder runs single-stream layers only; this one has residual streams";
+
 pub(crate) fn shape_error(tensor: &str, message: impl Into<String>) -> ForwardError {
     ForwardError::Shape {
         tensor: tensor.to_string(),
@@ -827,12 +832,11 @@ impl Model {
         {
             let _norm = profile::scope(Phase::OutputNorm);
             let Scratch { x, norm, .. } = scratch;
-            rms_norm(
-                &mut norm[..hidden],
-                &x[..hidden],
-                &instance.output_norm.values,
-                eps,
-            );
+            let output_norm = instance
+                .head_input
+                .norm()
+                .ok_or_else(|| shape_error("output head", STREAMS_REFUSED))?;
+            rms_norm(&mut norm[..hidden], &x[..hidden], &output_norm.values, eps);
         }
         {
             let _head = profile::scope(Phase::LmHead);
@@ -869,13 +873,11 @@ impl Model {
         {
             let _norm = profile::scope(Phase::AttnNorm);
             let layer = &self.instance.layers[index];
+            let (attn_norm, _) = layer
+                .single_norms()
+                .ok_or_else(|| shape_error(&format!("layer {index}"), STREAMS_REFUSED))?;
             let Scratch { x, norm, .. } = &mut self.scratch;
-            rms_norm(
-                &mut norm[..hidden],
-                &x[..hidden],
-                &layer.attn_norm.values,
-                eps,
-            );
+            rms_norm(&mut norm[..hidden], &x[..hidden], &attn_norm.values, eps);
         }
 
         let attn_in_scale = self.instance.config.attention_in_multiplier;
@@ -962,13 +964,11 @@ impl Model {
         {
             let _norm = profile::scope(Phase::FfnNorm);
             let layer = &self.instance.layers[index];
+            let (_, ffn_norm) = layer
+                .single_norms()
+                .ok_or_else(|| shape_error(&format!("layer {index}"), STREAMS_REFUSED))?;
             let Scratch { x, norm, .. } = &mut self.scratch;
-            rms_norm(
-                &mut norm[..hidden],
-                &x[..hidden],
-                &layer.ffn_norm.values,
-                eps,
-            );
+            rms_norm(&mut norm[..hidden], &x[..hidden], &ffn_norm.values, eps);
         }
         if round_bf16 {
             round_bf16_in_place(&mut self.scratch.norm[..hidden]);
@@ -1376,12 +1376,16 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
     }
 
     check_embedding(&instance.embeddings, vocab, hidden)?;
-    if instance.output_norm.values.len() != hidden {
+    let output_norm = instance
+        .head_input
+        .norm()
+        .ok_or_else(|| shape_error("output head", STREAMS_REFUSED))?;
+    if output_norm.values.len() != hidden {
         return Err(shape_error(
-            &instance.output_norm.name,
+            &output_norm.name,
             format!(
                 "output norm has {} values, hidden is {hidden}",
-                instance.output_norm.values.len()
+                output_norm.values.len()
             ),
         ));
     }
@@ -1447,8 +1451,11 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         }
         max_head_dim = max_head_dim.max(head_dim);
 
-        check_vec(&layer.attn_norm, hidden, &label("attn norm"))?;
-        check_vec(&layer.ffn_norm, hidden, &label("ffn norm"))?;
+        let (attn_norm, ffn_norm) = layer
+            .single_norms()
+            .ok_or_else(|| shape_error(&label("layer"), STREAMS_REFUSED))?;
+        check_vec(attn_norm, hidden, &label("attn norm"))?;
+        check_vec(ffn_norm, hidden, &label("ffn norm"))?;
         for norm in [&layer.post_attn_norm, &layer.post_ffn_norm]
             .into_iter()
             .flatten()

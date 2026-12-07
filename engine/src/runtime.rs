@@ -755,6 +755,71 @@ pub struct Gemma4MoELayer {
     pub scalar_root_size: f32,
 }
 
+/// How a layer's sublayers read and update the residual.
+///
+/// The architecture spec decides the form; the loader never infers it from
+/// which tensors happen to exist.
+pub enum Residual {
+    /// One residual stream. Each sublayer reads it through its own RMSNorm and
+    /// adds its output back.
+    Single {
+        attn_norm: LoadedVec,
+        ffn_norm: LoadedVec,
+    },
+    /// Several parallel residual streams (hyper-connections). Each sublayer
+    /// reads a learned mix of the normalised streams and writes its output back
+    /// into every stream with a learned per-stream weight.
+    Streams {
+        attn: Box<StreamMixer>,
+        ffn: Box<StreamMixer>,
+    },
+}
+
+/// A hyper-connection mixer over `streams` copies of a `hidden`-wide residual.
+///
+/// With `n` the grouped RMSNorm of the streams, the sublayer input is
+/// `mean_s(sigmoid(up(silu(down(n) / streams)))[s] * n[s])`, and with `inject`
+/// present each stream `s` gains `2 * sigmoid(inject(n) / streams)[s]` times
+/// the sublayer output.
+pub struct StreamMixer {
+    pub streams: usize,
+    /// The grouped RMSNorm weight, `[streams * hidden]`, as applied (a
+    /// one-centred checkpoint weight has had its one added at load).
+    pub norm: LoadedVec,
+    /// `[rank, streams * hidden]`.
+    pub down: Weight,
+    /// `[streams * hidden, rank]`.
+    pub up: Weight,
+    /// `[streams, streams * hidden]`. Absent on the mixer that reduces the
+    /// streams to one before the output head.
+    pub inject: Option<Weight>,
+}
+
+/// What the output head reads.
+pub enum HeadInput {
+    /// The single residual stream through the final RMSNorm.
+    Norm(LoadedVec),
+    /// The streams reduced to one by a mixer, with no norm after it.
+    Streams(Box<StreamMixer>),
+}
+
+impl HeadInput {
+    /// The final norm, when the head reads a single normalised stream.
+    pub fn norm(&self) -> Option<&LoadedVec> {
+        match self {
+            Self::Norm(norm) => Some(norm),
+            Self::Streams(_) => None,
+        }
+    }
+
+    pub fn norm_mut(&mut self) -> Option<&mut LoadedVec> {
+        match self {
+            Self::Norm(norm) => Some(norm),
+            Self::Streams(_) => None,
+        }
+    }
+}
+
 /// One decoder layer.
 ///
 /// The per-layer rope vectors are `None` unless the architecture computes them
@@ -794,9 +859,9 @@ pub struct Layer {
     /// corpus.
     pub gemma4_moe: Option<Gemma4MoELayer>,
 
-    pub attn_norm: LoadedVec,
+    /// How the attention and FFN sublayers read and update the residual.
+    pub residual: Residual,
     pub post_attn_norm: Option<LoadedVec>,
-    pub ffn_norm: LoadedVec,
     pub post_ffn_norm: Option<LoadedVec>,
     pub attn_q_norm: Option<LoadedVec>,
     pub attn_k_norm: Option<LoadedVec>,
@@ -857,6 +922,18 @@ pub struct Layer {
 }
 
 impl Layer {
+    /// The attention and FFN input norms of a single-stream layer; `None` for a
+    /// layer whose residual is a set of streams.
+    pub fn single_norms(&self) -> Option<(&LoadedVec, &LoadedVec)> {
+        match &self.residual {
+            Residual::Single {
+                attn_norm,
+                ffn_norm,
+            } => Some((attn_norm, ffn_norm)),
+            Residual::Streams { .. } => None,
+        }
+    }
+
     /// The inverse frequencies and attention scale this layer rotates with.
     ///
     /// Uses the fallback chain: a per-layer vector wins, then the instance
@@ -909,7 +986,8 @@ impl std::fmt::Display for Tower {
 pub struct Instance {
     pub config: ModelConfig,
     pub embeddings: Weight,
-    pub output_norm: LoadedVec,
+    /// What the output head reads: the final norm or the stream mixer.
+    pub head_input: HeadInput,
     pub output: Weight,
     pub layers: Vec<Layer>,
 

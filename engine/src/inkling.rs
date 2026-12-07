@@ -27,13 +27,28 @@ use crate::generate;
 use crate::kv::{AttnCache, KvDtype};
 use crate::prefill::project_batch;
 use crate::profile::{self, Phase};
-use crate::runtime::{DepthwiseConv, Instance, Weight};
+use crate::runtime::{DepthwiseConv, Instance, Layer, LoadedVec, Weight};
 use mantle_kernels::parallel;
 use rayon::prelude::*;
 
 /// The block-attention residual's unweighted RMS epsilon, the class default
 /// rather than the config's `rms_norm_eps`.
 const BLOCK_RESIDUAL_EPS: f32 = 1e-6;
+
+/// The attention and FFN input norms; every Inkling layer is single-stream.
+fn single_norms(layer: &Layer) -> Result<(&LoadedVec, &LoadedVec), String> {
+    layer
+        .single_norms()
+        .ok_or_else(|| format!("layer {}: {}", layer.index, crate::forward::STREAMS_REFUSED))
+}
+
+/// The final norm before the head.
+fn output_norm(instance: &Instance) -> Result<&LoadedVec, String> {
+    instance
+        .head_input
+        .norm()
+        .ok_or_else(|| format!("output head: {}", crate::forward::STREAMS_REFUSED))
+}
 
 /// One layer's attention cache and four convolution states for one visit.
 struct VisitState {
@@ -541,7 +556,7 @@ impl InklingModel {
         rms_norm(
             &mut scratch.mlp_normed[..hidden],
             &scratch.block_outs[0][..hidden],
-            &instance.output_norm.values,
+            &output_norm(instance)?.values,
             instance.rms_epsilon,
         );
         let vocab = instance.config.vocab_size;
@@ -771,7 +786,7 @@ impl InklingModel {
         rms_norm(
             &mut ss.q_normed[..hidden],
             &ss.q_input[..hidden],
-            &layer.attn_norm.values,
+            &single_norms(layer)?.0.values,
             eps,
         );
         if full || messages.is_some() {
@@ -789,7 +804,10 @@ impl InklingModel {
                         .values,
                 )
             } else {
-                (&layer.attn_norm.values, &layer.attn_norm.values)
+                (
+                    &single_norms(layer)?.0.values,
+                    &single_norms(layer)?.0.values,
+                )
             };
             rms_norm(
                 &mut ss.k_normed[..hidden],
@@ -1119,7 +1137,7 @@ impl InklingModel {
         rms_norm(
             &mut ss.mlp_normed[..hidden],
             &ss.mlp_input[..hidden],
-            &layer.ffn_norm.values,
+            &single_norms(layer)?.1.values,
             eps,
         );
         let block = layer
@@ -1544,7 +1562,7 @@ impl InklingModel {
             rms_norm(
                 &mut scratch.mlp_normed[..hidden],
                 &scratch.block_outs[0][..hidden],
-                &self.instance.output_norm.values,
+                &output_norm(&self.instance)?.values,
                 eps,
             );
             matvec(
@@ -1761,7 +1779,7 @@ impl InklingModel {
             rms_norm(
                 &mut q_normed[range.clone()],
                 &q_in[range.clone()],
-                &layer.attn_norm.values,
+                &single_norms(layer)?.0.values,
                 eps,
             );
             if full || previous.is_some() {
@@ -1779,7 +1797,10 @@ impl InklingModel {
                             .values,
                     )
                 } else {
-                    (&layer.attn_norm.values, &layer.attn_norm.values)
+                    (
+                        &single_norms(layer)?.0.values,
+                        &single_norms(layer)?.0.values,
+                    )
                 };
                 rms_norm(
                     &mut k_normed[range.clone()],
@@ -2154,7 +2175,7 @@ impl InklingModel {
             rms_norm(
                 &mut ss.mlp_normed[..hidden],
                 &ss.mlp_input[..hidden],
-                &layer.ffn_norm.values,
+                &single_norms(layer)?.1.values,
                 eps,
             );
             mlp_seq[range.clone()].copy_from_slice(&ss.mlp_normed[..hidden]);
@@ -2677,7 +2698,9 @@ mod tests {
         let mut broken =
             crate::loader::load_model(&container, 0, &crate::loader::LoadOptions::default())
                 .expect("load tiny");
-        broken.layers[0].attn_norm.values.fill(0.0);
+        if let crate::runtime::Residual::Single { attn_norm, .. } = &mut broken.layers[0].residual {
+            attn_norm.values.fill(0.0);
+        }
         let mut broken_model = InklingModel::new(broken, 1).expect("model");
         let mut broken_logits = Vec::new();
         for &id in &ids {

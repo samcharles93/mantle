@@ -543,13 +543,14 @@ impl DSparkDraft {
         let has_conf = self.config.enable_confidence_head;
         let mut conf_in = vec![0.0f32; n];
         if has_conf {
+            let output_norm = self.decoder.instance.head_input.norm().ok_or_else(|| {
+                DSparkError::Forward(crate::forward::shape_error(
+                    "output head",
+                    crate::forward::STREAMS_REFUSED,
+                ))
+            })?;
             for (i, (_, hidden)) in rows.iter().enumerate() {
-                rms_norm(
-                    &mut self.embd[..h],
-                    &hidden[..h],
-                    &self.decoder.instance.output_norm.values,
-                    eps,
-                );
+                rms_norm(&mut self.embd[..h], &hidden[..h], &output_norm.values, eps);
                 conf_in[i] = dot(&self.conf_w[..h], &self.embd[..h]) + self.conf_b;
             }
         }

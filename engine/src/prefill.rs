@@ -36,9 +36,10 @@ use mcf::DType;
 use rayon::prelude::*;
 
 use crate::forward::{
-    ForwardConfig, ForwardError, Model, Scratch, add_residual, apply_attn_output_gate,
-    apply_rope_checked, build_attn_ctx, bytes_as_f32, embed_row, finish_logits, head_norm, matvec,
-    quant_mat_for_batch, residual_scale, scale_embeddings, shape_error,
+    ForwardConfig, ForwardError, Model, STREAMS_REFUSED, Scratch, add_residual,
+    apply_attn_output_gate, apply_rope_checked, build_attn_ctx, bytes_as_f32, embed_row,
+    finish_logits, head_norm, matvec, quant_mat_for_batch, residual_scale, scale_embeddings,
+    shape_error,
 };
 use crate::kv::AttnCache;
 use crate::runtime::{HiddenTaps, Instance, Layer, LoadedVec, Weight};
@@ -271,10 +272,15 @@ fn batch_layer_ineligible(instance: &Instance, index: usize, ffn_width: usize) -
             return Some(why("per-head q/k norm is not [headDim]"));
         }
     }
-    if layer.attn_norm.len() != hidden {
+    let Some((attn_norm, ffn_norm)) = layer.single_norms() else {
+        return Some(why(
+            "residual streams run in their architecture's own driver",
+        ));
+    };
+    if attn_norm.len() != hidden {
         return Some(why("attention norm is not [hidden]"));
     }
-    if layer.ffn_norm.len() != hidden {
+    if ffn_norm.len() != hidden {
         return Some(why("ffn norm is not [hidden]"));
     }
     for norm in [&layer.post_attn_norm, &layer.post_ffn_norm]
@@ -953,10 +959,14 @@ fn emit_logits_row(
     let hidden = row_hidden.len();
     let vocab = instance.config.vocab_size;
     let eps = instance.rms_epsilon;
+    let output_norm = instance
+        .head_input
+        .norm()
+        .ok_or_else(|| shape_error("output head", STREAMS_REFUSED))?;
     rms_norm(
         &mut scratch.norm[..hidden],
         row_hidden,
-        &instance.output_norm.values,
+        &output_norm.values,
         eps,
     );
     matvec(
@@ -1016,12 +1026,15 @@ fn chunk_forward(
     capture_tap_batch(taps, -1, n, &batch.x, hidden);
 
     for index in 0..instance.layers.len() {
+        let (attn_norm, _) = instance.layers[index]
+            .single_norms()
+            .ok_or_else(|| shape_error(&format!("layer {index}"), STREAMS_REFUSED))?;
         for r in 0..n {
             let row = r * hidden;
             rms_norm(
                 &mut batch.norm[row..row + hidden],
                 &batch.x[row..row + hidden],
-                &instance.layers[index].attn_norm.values,
+                &attn_norm.values,
                 eps,
             );
         }
@@ -1040,12 +1053,15 @@ fn chunk_forward(
             residual_scale(config),
         );
 
+        let (_, ffn_norm) = instance.layers[index]
+            .single_norms()
+            .ok_or_else(|| shape_error(&format!("layer {index}"), STREAMS_REFUSED))?;
         for r in 0..n {
             let row = r * hidden;
             rms_norm(
                 &mut batch.norm[row..row + hidden],
                 &batch.x[row..row + hidden],
-                &instance.layers[index].ffn_norm.values,
+                &ffn_norm.values,
                 eps,
             );
         }
@@ -1074,12 +1090,16 @@ fn chunk_forward(
             Ok(vec![logits])
         }
         Emit::All if batch_head_rows(&instance.output, n) => {
+            let output_norm = instance
+                .head_input
+                .norm()
+                .ok_or_else(|| shape_error("output head", STREAMS_REFUSED))?;
             for r in 0..n {
                 let row = r * hidden;
                 rms_norm(
                     &mut batch.norm[row..row + hidden],
                     &batch.x[row..row + hidden],
-                    &instance.output_norm.values,
+                    &output_norm.values,
                     eps,
                 );
             }

@@ -35,9 +35,9 @@ use crate::audio;
 use crate::kv::{AttnCache, KvDtype};
 use crate::model::{Mat, ModelError, ModelFile, NativeExpertMat, element_size};
 use crate::runtime::{
-    ConvKernel, Gemma4PerLayerInputs, Gemma4PleLayer, Instance, Layer, LoadedVec, MambaLayer,
-    MoEActivation, MoEExpert, MoEExperts, MoEShared, ModelConfig, ShortConvLayer, StackedExperts,
-    StackedMat, Tower, Weight,
+    ConvKernel, Gemma4PerLayerInputs, Gemma4PleLayer, HeadInput, Instance, Layer, LoadedVec,
+    MambaLayer, MoEActivation, MoEExpert, MoEExperts, MoEShared, ModelConfig, Residual,
+    ShortConvLayer, StackedExperts, StackedMat, Tower, Weight,
 };
 use crate::vision;
 
@@ -864,7 +864,7 @@ fn load_model_with_spec(
     let mut instance = Instance {
         config,
         embeddings,
-        output_norm,
+        head_input: HeadInput::Norm(output_norm),
         output,
         layers,
         max_context,
@@ -980,13 +980,21 @@ fn adjust_gemma_norms(instance: &mut Instance, cfg: &HFConfig) {
             *value += 1.0;
         }
     };
-    add_one(&mut instance.output_norm);
+    if let Some(norm) = instance.head_input.norm_mut() {
+        add_one(norm);
+    }
     for layer in &mut instance.layers {
-        add_one(&mut layer.attn_norm);
+        if let Residual::Single {
+            attn_norm,
+            ffn_norm,
+        } = &mut layer.residual
+        {
+            add_one(attn_norm);
+            add_one(ffn_norm);
+        }
         if let Some(norm) = &mut layer.post_attn_norm {
             add_one(norm);
         }
-        add_one(&mut layer.ffn_norm);
         if let Some(norm) = &mut layer.post_ffn_norm {
             add_one(norm);
         }
@@ -2354,9 +2362,11 @@ fn blank_layer(
         round_activations_bf16: false,
         gemma4_ple: None,
         gemma4_moe: None,
-        attn_norm,
+        residual: Residual::Single {
+            attn_norm,
+            ffn_norm,
+        },
         post_attn_norm,
-        ffn_norm,
         post_ffn_norm,
         attn_q_norm: None,
         attn_k_norm: None,
