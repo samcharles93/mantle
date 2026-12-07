@@ -83,17 +83,22 @@ fn profile_table_covers_every_operation_of_a_dense_model() {
         assert_eq!(table.calls(Stage::Prefill, op), calls, "prefill {op:?}");
     }
     // Decode fuses the Q, K and V matvecs into one timed group, and the gate
-    // and up matvecs into another.
+    // and up matvecs into another. Each residual add runs in one launch with
+    // the norm after it (the next layer's, or the output norm after the last),
+    // so only the first layer's norm stands alone. The activation and the
+    // quantise ahead of the down projection share a launch too.
     let decode = [
         (Op::Embed, 1),
-        (Op::RmsNorm, 2 * layers + 1),
+        (Op::RmsNorm, 1),
+        (Op::ResidualNorm, 2 * layers),
         (Op::QkvProj, layers),
         (Op::QkNormRope, layers),
         (Op::Attention, layers),
         (Op::OProj, layers),
-        (Op::Residual, 2 * layers),
+        (Op::Residual, 0),
         (Op::GateUp, layers),
-        (Op::Activation, layers),
+        (Op::Activation, 0),
+        (Op::ActivationQuant, layers),
         (Op::Down, layers),
         (Op::LmHead, 1),
     ];

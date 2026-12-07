@@ -38,6 +38,7 @@ const KERNELS: &[&str] = &[
     "attn_prefill",
     "vision",
     "block_residual",
+    "decode_fused",
     "nvtx_shim",
 ];
 
