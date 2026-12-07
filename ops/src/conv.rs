@@ -156,6 +156,73 @@ pub fn short_conv_static_step(
     })
 }
 
+/// Number of `f32` elements in the state of a causal depthwise convolution
+/// with `kernel` taps spaced `dilation` tokens apart over `channels`.
+pub fn causal_conv_state_len(kernel: usize, dilation: usize, channels: usize) -> usize {
+    kernel.saturating_sub(1) * dilation * channels
+}
+
+/// One position of a causal depthwise convolution with dilated taps:
+/// `dst[c] = sum_j weight[c, j] * x[t - (kernel - 1 - j) * dilation][c]`.
+///
+/// `weight` is `[channels, kernel]` in PyTorch's convolution orientation (the
+/// last tap weights the current token), as `nn.Conv1d(groups=channels,
+/// dilation=d, padding=(kernel - 1) * d)` truncated to the causal outputs. No
+/// residual, scale or activation is applied. `state` holds the previous
+/// `(kernel - 1) * dilation` inputs, oldest first, and starts at zero.
+pub fn causal_conv_step(
+    dst: &mut [f32],
+    x: &[f32],
+    weight: &[f32],
+    state: &mut [f32],
+    channels: usize,
+    kernel: usize,
+    dilation: usize,
+) -> Result<(), String> {
+    let history = kernel
+        .checked_sub(1)
+        .and_then(|taps| taps.checked_mul(dilation))
+        .ok_or_else(|| "ops: causal conv needs at least one tap".to_string())?;
+    let state_len = history
+        .checked_mul(channels)
+        .ok_or_else(|| "ops: causal conv state size overflows".to_string())?;
+    if channels == 0
+        || dilation == 0
+        || weight.len() != channels * kernel
+        || x.len() < channels
+        || dst.len() < channels
+        || state.len() != state_len
+    {
+        return Err(format!(
+            "ops: causal conv step shape mismatch: weight {}, x {}, dst {}, state {}, \
+             channels {channels}, kernel {kernel}, dilation {dilation}",
+            weight.len(),
+            x.len(),
+            dst.len(),
+            state.len()
+        ));
+    }
+    for channel in 0..channels {
+        let taps = &weight[channel * kernel..(channel + 1) * kernel];
+        let mut sum = 0.0f32;
+        for (j, &tap) in taps.iter().enumerate() {
+            let back = (kernel - 1 - j) * dilation;
+            let sample = if back == 0 {
+                x[channel]
+            } else {
+                state[(history - back) * channels + channel]
+            };
+            sum += tap * sample;
+        }
+        dst[channel] = sum;
+    }
+    if history > 0 {
+        state.copy_within(channels.., 0);
+        state[state_len - channels..].copy_from_slice(&x[..channels]);
+    }
+    Ok(())
+}
+
 /// Shape of one dynamic short convolution.
 #[derive(Clone, Copy, Debug)]
 pub struct DynamicConvGeometry {
@@ -375,6 +442,76 @@ pub fn conv2d_3x3(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The convolution written out from its definition over a whole sequence.
+    fn dilated_reference(
+        x: &[f32],
+        weight: &[f32],
+        seq: usize,
+        channels: usize,
+        kernel: usize,
+        dilation: usize,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0f32; seq * channels];
+        for t in 0..seq {
+            for c in 0..channels {
+                let mut sum = 0.0f32;
+                for j in 0..kernel {
+                    let back = (kernel - 1 - j) * dilation;
+                    if back <= t {
+                        sum += weight[c * kernel + j] * x[(t - back) * channels + c];
+                    }
+                }
+                out[t * channels + c] = sum;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn causal_conv_step_matches_the_dilated_definition() {
+        let (seq, channels, kernel, dilation) = (13, 3, 4, 3);
+        let x: Vec<f32> = (0..seq * channels)
+            .map(|i| ((i * 7 % 11) as f32) - 5.0)
+            .collect();
+        let weight: Vec<f32> = (0..channels * kernel)
+            .map(|i| 0.1 * i as f32 - 0.4)
+            .collect();
+        let want = dilated_reference(&x, &weight, seq, channels, kernel, dilation);
+        let mut state = vec![0.0f32; causal_conv_state_len(kernel, dilation, channels)];
+        let mut got = vec![0.0f32; seq * channels];
+        for t in 0..seq {
+            let range = t * channels..(t + 1) * channels;
+            causal_conv_step(
+                &mut got[range.clone()],
+                &x[range],
+                &weight,
+                &mut state,
+                channels,
+                kernel,
+                dilation,
+            )
+            .expect("step");
+        }
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!((g - w).abs() < 1e-5, "{i}: {g} vs {w}");
+        }
+        // Dilation 1 reads adjacent tokens instead, so it must not match.
+        let undilated = dilated_reference(&x, &weight, seq, channels, kernel, 1);
+        let gap = got
+            .iter()
+            .zip(&undilated)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(gap > 0.1, "dilation has to matter here, gap {gap}");
+    }
+
+    #[test]
+    fn causal_conv_step_refuses_a_wrong_state() {
+        let mut state = vec![0.0f32; 5];
+        let mut dst = [0.0f32; 2];
+        assert!(causal_conv_step(&mut dst, &[1.0, 2.0], &[0.0; 8], &mut state, 2, 4, 3).is_err());
+    }
 
     #[test]
     fn static_short_conv_reverses_the_stored_kernel_and_pads_the_start() {

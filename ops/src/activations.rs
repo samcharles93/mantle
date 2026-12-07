@@ -139,6 +139,26 @@ pub fn softplus(x: f32) -> f32 {
     (fast_exp(x) as f64).ln_1p() as f32
 }
 
+/// The activation a gate applies before it multiplies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GateActivation {
+    /// `silu(g)`, the Qwen3.5 and Mamba output gate.
+    #[default]
+    Silu,
+    /// `sigmoid(g)` with the exact exponential (Qwen4's DeltaNet output gate).
+    Sigmoid,
+}
+
+impl GateActivation {
+    #[inline]
+    pub fn apply(self, gate: f32) -> f32 {
+        match self {
+            Self::Silu => silu(gate),
+            Self::Sigmoid => exact_sigmoid(gate),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
