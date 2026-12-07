@@ -534,6 +534,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "human-repr",
+ "libc",
  "mantle-cuda",
  "mantle-decoding",
  "mantle-engine",

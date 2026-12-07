@@ -15,11 +15,12 @@ use mantle_app::tools::ToolSet;
 use mantle_engine::multimodal::MediaInput;
 
 use crate::agent::{self, AgentConfig};
+use crate::keys;
 use crate::style::{self, Output, Stats};
 use crate::turn::{self, Loaded};
 use crate::{RunArgs, add_system, config, paths, render_conversation, stats_form, user_message};
 
-/// Set by Ctrl-C while a reply is streaming.
+/// Set by Ctrl-C or Esc while a reply is streaming.
 static CANCEL: AtomicBool = AtomicBool::new(false);
 /// True while a reply is streaming; Ctrl-C at any other time exits.
 static STREAMING: AtomicBool = AtomicBool::new(false);
@@ -33,7 +34,7 @@ impl Drop for StreamingGuard {
     }
 }
 
-/// Runs `f` with a flag that Ctrl-C sets, so a turn (including tool
+/// Runs `f` with a flag that Ctrl-C or Esc sets, so a turn (including tool
 /// confirmation and execution) stops where it is instead of killing the
 /// process. Outside `f`, Ctrl-C exits as usual.
 pub fn interruptible<T>(f: impl FnOnce(&AtomicBool) -> T) -> T {
@@ -53,6 +54,7 @@ pub fn interruptible<T>(f: impl FnOnce(&AtomicBool) -> T) -> T {
     CANCEL.store(false, Ordering::SeqCst);
     STREAMING.store(true, Ordering::SeqCst);
     let _guard = StreamingGuard;
+    let _keys = keys::watch(&CANCEL);
     f(&CANCEL)
 }
 
@@ -209,7 +211,7 @@ pub fn save(path: &Path, model: &str, messages: &[Message]) -> Result<(), String
 #[derive(Debug, PartialEq, Eq)]
 enum Command<'a> {
     Help,
-    Bye,
+    Exit,
     Clear,
     Retry,
     System(Option<&'a str>),
@@ -228,7 +230,7 @@ fn parse_command(line: &str) -> Option<Command<'_>> {
     };
     Some(match word {
         "?" | "help" => Command::Help,
-        "bye" | "exit" | "quit" => Command::Bye,
+        "exit" | "quit" => Command::Exit,
         "clear" => Command::Clear,
         "retry" => Command::Retry,
         "system" => Command::System(arg),
@@ -246,8 +248,9 @@ const HELP: &str = "\
 /tools [list]   show or set built-in tools (`on`, `off`, or `read,grep,find,ls`)
 /clear          start a new conversation
 /save [file]    save the conversation to a file
-/bye            leave (Ctrl-D also works)
-Ctrl-C stops a reply. End a line with \\ to continue it on the next.";
+/exit           leave (Ctrl-D, or Ctrl-C twice, also works)
+Esc or Ctrl-C stops a reply. While it streams, type below it; Enter sends
+your message when the reply ends. End a line with \\ to continue it on the next.";
 
 /// One line of input.
 pub enum Input {
@@ -260,7 +263,8 @@ pub enum Input {
 
 /// Where the lines of a conversation come from.
 pub trait Lines {
-    fn read(&mut self, prompt: &str) -> Input;
+    /// Reads a line, starting from `initial` as if it had been typed.
+    fn read(&mut self, prompt: &str, initial: &str) -> Input;
     fn remember(&mut self, _line: &str) {}
 }
 
@@ -282,9 +286,9 @@ impl Editor {
 }
 
 impl Lines for Editor {
-    fn read(&mut self, prompt: &str) -> Input {
+    fn read(&mut self, prompt: &str, initial: &str) -> Input {
         use rustyline::error::ReadlineError;
-        match self.editor.readline(prompt) {
+        match self.editor.readline_with_initial(prompt, (initial, "")) {
             Ok(line) => Input::Line(line),
             Err(ReadlineError::Interrupted) => Input::Interrupted,
             Err(_) => Input::End,
@@ -302,12 +306,14 @@ impl Lines for Editor {
     }
 }
 
-/// Reads one message, joining lines that end in `\`.
-fn read_message(lines: &mut dyn Lines) -> Input {
+/// Reads one message, joining lines that end in `\`. The first line starts
+/// from `initial`.
+fn read_message(lines: &mut dyn Lines, initial: &str) -> Input {
     let mut message = String::new();
-    let mut prompt = ">>> ";
+    let mut prompt = "> ";
+    let mut initial = initial;
     loop {
-        match lines.read(prompt) {
+        match lines.read(prompt, std::mem::take(&mut initial)) {
             Input::Line(line) => match line.strip_suffix('\\') {
                 Some(head) => {
                     message.push_str(head);
@@ -339,7 +345,7 @@ fn load_announced(
 fn banner(loaded: &Loaded, agent: &AgentConfig) -> String {
     if agent.enabled() {
         format!(
-            "{} · {} · ctx {} · tools: {} · /? for commands",
+            "{} · {} · ctx {} · tools: {} · /help for commands",
             loaded.name,
             loaded.backend,
             loaded.turns.context_limit(),
@@ -347,7 +353,7 @@ fn banner(loaded: &Loaded, agent: &AgentConfig) -> String {
         )
     } else {
         format!(
-            "{} · {} · ctx {} · /? for commands",
+            "{} · {} · ctx {} · /help for commands",
             loaded.name,
             loaded.backend,
             loaded.turns.context_limit()
@@ -355,7 +361,7 @@ fn banner(loaded: &Loaded, agent: &AgentConfig) -> String {
     }
 }
 
-/// A conversation with `model` until `/bye` or Ctrl-D.
+/// A conversation with `model` until `/exit`, Ctrl-D or Ctrl-C twice.
 pub fn run(
     model: &Path,
     cli: &RunArgs,
@@ -399,6 +405,79 @@ fn apply_tools_command(raw: &str, cli: &RunArgs, agent: &mut AgentConfig) -> Res
     }
     agent.tools = next;
     Ok(agent.enabled())
+}
+
+/// A second Ctrl-C at the prompt within this long leaves.
+const QUIT_WINDOW: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// What the prompt's first line shows from the last reply.
+struct LastReply {
+    prompt_tps: f64,
+    gen_tps: f64,
+    context: usize,
+    context_limit: usize,
+    stop: &'static str,
+}
+
+impl From<&style::RunSummary> for LastReply {
+    fn from(summary: &style::RunSummary) -> Self {
+        Self {
+            prompt_tps: summary.prompt_tps,
+            gen_tps: summary.gen_tps,
+            context: summary.context,
+            context_limit: summary.context_limit,
+            stop: summary.stop,
+        }
+    }
+}
+
+/// The prompt's first line: the time, then the last reply's prompt and
+/// generation speeds and how full the context is, and why it stopped when the
+/// model did not end it.
+fn prompt_header(clock: &str, last: Option<&LastReply>) -> String {
+    let Some(last) = last else {
+        return format!("[{clock}]");
+    };
+    let context = match last.context_limit {
+        0 => last.context.to_string(),
+        limit => format!("{}/{limit}", last.context),
+    };
+    let mut line = format!(
+        "[{clock}] Prompt: {} | Gen: {} | Ctx: {context}",
+        crate::human::rate(last.prompt_tps),
+        crate::human::rate(last.gen_tps),
+    );
+    if last.stop != "eos" {
+        line.push_str(&format!(" | Stopped: {}", last.stop));
+    }
+    line
+}
+
+/// The local time as `HH:MM:SS`.
+#[cfg(unix)]
+fn local_clock() -> String {
+    // SAFETY: time with a null argument only returns the time; localtime_r
+    // fills `tm` on success, checked before it is read.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+        if libc::localtime_r(&now, tm.as_mut_ptr()).is_null() {
+            return utc_clock();
+        }
+        let tm = tm.assume_init();
+        format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    }
+}
+
+/// UTC where the local zone cannot be read.
+#[cfg(not(unix))]
+fn local_clock() -> String {
+    utc_clock()
+}
+
+fn utc_clock() -> String {
+    let day = unix_seconds() % 86_400;
+    format!("{:02}:{:02}:{:02}", day / 3600, day / 60 % 60, day % 60)
 }
 
 /// The conversation loop, reading from any [`Lines`].
@@ -446,11 +525,52 @@ fn converse_loaded(
         style::notice(&format!("continuing a conversation of {turns} messages"));
     }
     let mut first_media = !media.is_empty();
+    keys::enable_bar();
+    // Messages typed under a reply, sent one per turn once it ends.
+    let mut queued = std::collections::VecDeque::new();
+    let mut draft = String::new();
+    let mut last: Option<LastReply> = None;
+    let mut interrupted: Option<std::time::Instant> = None;
     loop {
-        let line = match read_message(lines) {
-            Input::Line(line) => line,
-            Input::Interrupted => continue,
-            Input::End => break,
+        let typed = keys::take();
+        if CANCEL.swap(false, Ordering::SeqCst) {
+            // A stopped reply sends nothing on its own: what was queued comes
+            // back at the prompt to send, change or drop.
+            let parts: Vec<String> = queued
+                .drain(..)
+                .chain(typed.queued)
+                .chain([typed.draft])
+                .collect();
+            draft = parts
+                .iter()
+                .map(|part| part.trim())
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+        } else {
+            queued.extend(typed.queued);
+            if !typed.draft.is_empty() {
+                draft = typed.draft;
+            }
+        }
+        style::notice(&prompt_header(&local_clock(), last.as_ref()));
+        let line = match queued.pop_front() {
+            Some(line) => {
+                println!("> {line}");
+                line
+            }
+            None => match read_message(lines, &std::mem::take(&mut draft)) {
+                Input::Line(line) => line,
+                Input::Interrupted => {
+                    if interrupted.is_some_and(|at| at.elapsed() < QUIT_WINDOW) {
+                        break;
+                    }
+                    interrupted = Some(std::time::Instant::now());
+                    style::notice("press Ctrl-C again to exit");
+                    continue;
+                }
+                Input::End => break,
+            },
         };
         if line.trim().is_empty() {
             continue;
@@ -461,7 +581,7 @@ fn converse_loaded(
         if let Some(command) = parse_command(&line) {
             match command {
                 Command::Help => style::notice(HELP),
-                Command::Bye => break,
+                Command::Exit => break,
                 Command::Clear => {
                     messages.retain(|m| m.role.eq_ignore_ascii_case("system"));
                     media = MediaInput::default();
@@ -557,7 +677,7 @@ fn converse_loaded(
                     }
                 }
                 Command::Unknown(word) => {
-                    style::warning(&format!("no command /{word}; /? lists them"))
+                    style::warning(&format!("no command /{word}; /help lists them"))
                 }
             }
             if !retry {
@@ -588,9 +708,11 @@ fn converse_loaded(
             cli,
             seed,
             &agent,
-            stats_form(cli, Stats::Line),
+            // The prompt's first line shows the speeds and context instead.
+            stats_form(cli, Stats::Off),
         ) {
-            Ok(_) => {
+            Ok(outcome) => {
+                last = Some(LastReply::from(&outcome.summary));
                 if messages
                     .last()
                     .is_some_and(|m| m.role.eq_ignore_ascii_case("user"))
@@ -700,8 +822,10 @@ mod tests {
     #[test]
     fn commands_are_read_with_their_argument() {
         assert_eq!(parse_command("/?"), Some(Command::Help));
-        assert_eq!(parse_command(" /bye "), Some(Command::Bye));
-        assert_eq!(parse_command("/exit"), Some(Command::Bye));
+        assert_eq!(parse_command("/help"), Some(Command::Help));
+        assert_eq!(parse_command(" /exit "), Some(Command::Exit));
+        assert_eq!(parse_command("/quit"), Some(Command::Exit));
+        assert_eq!(parse_command("/bye"), Some(Command::Unknown("bye")));
         assert_eq!(
             parse_command("/system be brief"),
             Some(Command::System(Some("be brief")))
@@ -719,16 +843,52 @@ mod tests {
         assert_eq!(parse_command("/tools"), Some(Command::Tools(None)));
         assert_eq!(parse_command("/frob"), Some(Command::Unknown("frob")));
         assert_eq!(
-            parse_command("hello /bye"),
+            parse_command("hello /exit"),
             None,
             "a message, not a command"
+        );
+    }
+
+    #[test]
+    fn the_prompt_header_shows_the_last_reply() {
+        assert_eq!(prompt_header("22:41:18", None), "[22:41:18]");
+        let mut last = LastReply {
+            prompt_tps: 1069.66,
+            gen_tps: 35.6,
+            context: 13537,
+            context_limit: 18432,
+            stop: "eos",
+        };
+        assert_eq!(
+            prompt_header("22:41:18", Some(&last)),
+            "[22:41:18] Prompt: 1070 tok/s | Gen: 35.6 tok/s | Ctx: 13537/18432"
+        );
+        last.stop = "context";
+        last.context = 18432;
+        assert_eq!(
+            prompt_header("22:41:18", Some(&last)),
+            "[22:41:18] Prompt: 1070 tok/s | Gen: 35.6 tok/s | Ctx: 18432/18432 | Stopped: context"
+        );
+    }
+
+    #[test]
+    fn the_clock_is_hours_minutes_seconds() {
+        let clock = local_clock();
+        let parts: Vec<u32> = clock
+            .split(':')
+            .map(|p| p.parse().expect("digits"))
+            .collect();
+        assert_eq!(clock.len(), 8, "{clock}");
+        assert!(
+            parts.len() == 3 && parts[0] < 24 && parts[1] < 60 && parts[2] < 61,
+            "{clock}"
         );
     }
 
     struct Script(Vec<&'static str>);
 
     impl Lines for Script {
-        fn read(&mut self, _prompt: &str) -> Input {
+        fn read(&mut self, _prompt: &str, _initial: &str) -> Input {
             match self.0.is_empty() {
                 true => Input::End,
                 false => Input::Line(self.0.remove(0).to_string()),
@@ -739,7 +899,7 @@ mod tests {
     #[test]
     fn a_trailing_backslash_continues_the_message() {
         let mut script = Script(vec!["first\\", "second", "third"]);
-        let Input::Line(message) = read_message(&mut script) else {
+        let Input::Line(message) = read_message(&mut script, "") else {
             panic!("expected a message");
         };
         assert_eq!(message, "first\nsecond");
@@ -953,7 +1113,7 @@ mod tests {
             },
             crate::assistant_message("keep me"),
         ];
-        let mut script = Script(vec!["/retry", "/save", "/bye"]);
+        let mut script = Script(vec!["/retry", "/save", "/exit"]);
         converse_loaded(
             &mut script,
             loaded,
@@ -979,7 +1139,7 @@ mod tests {
             ScriptedStep::ok("valid reply"),
             ScriptedStep::err("context full: limit reached"),
         ]);
-        let mut script = Script(vec!["hello", "/retry", "/save", "/bye"]);
+        let mut script = Script(vec!["hello", "/retry", "/save", "/exit"]);
         converse_loaded(
             &mut script,
             loaded,
@@ -1010,7 +1170,7 @@ mod tests {
             images: vec![vec![9, 8, 7]],
             ..MediaInput::default()
         };
-        let mut script = Script(vec!["first try", "second try", "/bye"]);
+        let mut script = Script(vec!["first try", "second try", "/exit"]);
         converse_loaded(
             &mut script,
             loaded,
@@ -1102,7 +1262,7 @@ mod tests {
             "second prompt",
             "/retry",
             "third prompt",
-            "/bye",
+            "/exit",
         ]);
         converse_loaded(
             &mut script,
@@ -1163,7 +1323,7 @@ mod tests {
             "/frob",
             "Tell me a fact.",
             "/retry",
-            "/bye",
+            "/exit",
             "never read",
         ]);
         converse(
@@ -1182,7 +1342,7 @@ mod tests {
             },
         )
         .expect("converse");
-        assert_eq!(script.0, ["never read"], "/bye stops reading");
+        assert_eq!(script.0, ["never read"], "/exit stops reading");
         let saved = load_messages_json(&file).expect("saved conversation");
         let roles: Vec<&str> = saved.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, ["system", "user", "assistant", "user", "assistant"]);

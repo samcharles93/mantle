@@ -33,6 +33,7 @@ mod fit;
 mod human;
 mod importance;
 mod inspect;
+mod keys;
 mod pack;
 mod paths;
 mod probe;

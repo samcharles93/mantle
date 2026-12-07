@@ -42,8 +42,6 @@ fn quiet() -> bool {
 pub enum Stats {
     /// The table on a terminal, the `Stats:` line otherwise.
     Full,
-    /// One short line, for a conversation.
-    Line,
     /// One JSON object on stderr.
     Json,
     /// Nothing.
@@ -239,8 +237,6 @@ impl Output {
         let text = match (self.stats, self.colour) {
             (Stats::Off, _) => return,
             (Stats::Json, _) => format!("{}\n", summary_json(summary, model, seed)),
-            (Stats::Line, true) => format!("{DIM}  {}{RESET}\n", summary_line(summary)),
-            (Stats::Line, false) => format!("  {}\n", summary_line(summary)),
             (Stats::Full, true) => {
                 let block = format!("{}\n{}", rule(), render_summary(summary, true));
                 format!("\n{}{}{RESET}\n", DIM, block.trim_end())
@@ -482,24 +478,6 @@ pub struct RunSummary {
     pub stop: &'static str,
 }
 
-/// One line for a conversation: speed, size, time and how full the context
-/// is. The stop reason shows only when it was not the model's own choice.
-pub fn summary_line(summary: &RunSummary) -> String {
-    let mut parts = vec![
-        human::rate(summary.gen_tps),
-        format!("{} tok", human::count(summary.gen_tokens)),
-        human::duration(summary.total_secs),
-    ];
-    parts.push(match summary.context_limit {
-        0 => format!("ctx {}", summary.context),
-        limit => format!("ctx {}/{limit}", summary.context),
-    });
-    if summary.stop != "eos" {
-        parts.push(format!("stopped: {}", summary.stop));
-    }
-    parts.join(" · ")
-}
-
 /// The statistics as one JSON object, for tools.
 pub fn summary_json(summary: &RunSummary, model: &str, seed: i64) -> String {
     serde_json::json!({
@@ -608,6 +586,11 @@ pub fn render_summary(summary: &RunSummary, colour: bool) -> String {
 /// Styling needs a terminal, with neither `NO_COLOR` nor `TERM=dumb` set.
 fn colour_allowed(is_terminal: bool, no_color: bool, term_dumb: bool) -> bool {
     is_terminal && !no_color && !term_dumb
+}
+
+/// Whether text on stderr may use colour and other terminal attributes.
+pub fn stderr_styled() -> bool {
+    colour_allowed(std::io::stderr().is_terminal(), no_color(), term_dumb())
 }
 
 fn no_color() -> bool {
@@ -727,18 +710,6 @@ mod tests {
         let block = render_summary(&summary, true);
         assert!(!block.contains("think"), "{block:?}");
         assert!(block.contains("generate"), "{block:?}");
-    }
-
-    #[test]
-    fn the_conversation_line_shows_the_stop_only_when_it_was_not_eos() {
-        let mut summary = sample();
-        summary.context_limit = 4096;
-        assert_eq!(
-            summary_line(&summary),
-            "61.8 tok/s · 1649 tok · 26.8s · ctx 1664/4096"
-        );
-        summary.stop = "length";
-        assert!(summary_line(&summary).ends_with(" · stopped: length"));
     }
 
     #[test]

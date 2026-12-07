@@ -64,7 +64,7 @@ pub(crate) fn run_turn(
             agent,
             stats_mode,
             cancel,
-            style::confirm_tool_checked,
+            |summary| crate::keys::released(|| style::confirm_tool_checked(summary)),
         )
     })
 }

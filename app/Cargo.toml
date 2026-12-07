@@ -34,5 +34,10 @@ rustyline = "19"
 # Lets Ctrl-C stop a reply instead of the process.
 ctrlc = "3"
 
+# Terminal mode and poll for Esc stopping a reply; already in the tree through
+# rustyline, so no new crate is built.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 mantle-testkit = { path = "../testkit" }
