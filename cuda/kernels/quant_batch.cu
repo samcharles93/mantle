@@ -632,6 +632,18 @@ __device__ __forceinline__ void mma_cp_async4(void* smem, const void* gmem, bool
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(s), "l"(gmem), "r"(size));
 }
 
+// The same copies with the shared address already converted and the source
+// byte count taken from `valid`: an invalid copy reads nothing and fills zero.
+__device__ __forceinline__ void mma_cp_async16_s(unsigned s, const void* gmem, bool valid) {
+    const int size = valid ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(s), "l"(gmem), "r"(size));
+}
+
+__device__ __forceinline__ void mma_cp_async4_s(unsigned s, const void* gmem, bool valid) {
+    const int size = valid ? 4 : 0;
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(s), "l"(gmem), "r"(size));
+}
+
 template <int BM, int BK, int KB, int LDS, int THREADS, bool Swiz64 = false>
 __device__ __forceinline__ void load_mma_w_stage(
     const CachedInt8Weights& W,
@@ -836,8 +848,11 @@ __global__ void __launch_bounds__(MMA_THREADS) quant_matmul_mma_kernel(
 
 // Lo selects the second (residual) activation term; without it the kernel is
 // the plain Q8 activation product over the same tiling.
+// Two resident CTAs per SM, not the three the register file would allow: the
+// deeper weight prefetch and the wide scale reads need the registers more than
+// a third CTA needs the occupancy.
 template <typename WType, int TILE_BN, bool Lo = true>
-__global__ void __launch_bounds__(MMA_HL_THREADS) quant_matmul_mma_hilo_kernel(
+__global__ void __launch_bounds__(MMA_HL_THREADS, 2) quant_matmul_mma_hilo_kernel(
     WType W,
     const int8_t* __restrict__ xq,
     const float* __restrict__ xsc,
@@ -850,14 +865,19 @@ __global__ void __launch_bounds__(MMA_HL_THREADS) quant_matmul_mma_hilo_kernel(
     int blocksPerRow
 ) {
 #if __CUDA_ARCH__ >= 800
+    constexpr int THREADS = MMA_HL_THREADS;
     constexpr int NI = TILE_BN / 16;
     __shared__ __align__(16) int8_t ws[2][MMA_HL_BM][MMA_HL_LDS];
     __shared__ __align__(16) int8_t xs[2][TILE_BN][MMA_HL_LDS];
     constexpr int LO_TILE = Lo ? TILE_BN : 1;
     __shared__ __align__(16) int8_t xs2[2][LO_TILE][MMA_HL_LDS];
-    __shared__ float wsc[2][MMA_HL_BM][MMA_HL_KB];
-    __shared__ float xss[2][TILE_BN][MMA_HL_KB];
-    __shared__ float xss2[2][LO_TILE][MMA_HL_KB];
+    static_assert(MMA_HL_KB == 2, "the scale layouts below pair the two blocks of a k-tile");
+    // Scales are laid out so that the fragment loop fetches them in wide reads:
+    // a weight row's two block scales sit together, and so do the two block
+    // scales of an activation row pair.
+    __shared__ __align__(16) float wsc[2][MMA_HL_BM][MMA_HL_KB];
+    __shared__ __align__(16) float xss[2][TILE_BN / 2][MMA_HL_KB][2];
+    __shared__ __align__(16) float xss2[2][Lo ? TILE_BN / 2 : 1][MMA_HL_KB][2];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -870,50 +890,117 @@ __global__ void __launch_bounds__(MMA_HL_THREADS) quant_matmul_mma_hilo_kernel(
     const int nBase = blockIdx.y * TILE_BN;
     const int nTiles = (blocksPerRow + MMA_HL_KB - 1) / MMA_HL_KB;
 
+    // Every copy a thread issues has the same shared destination and the same
+    // global row in every k-tile, so those are worked out once here and a tile
+    // only advances the k offset. Rows past the end are clamped onto the last
+    // one: their results are never stored, so they need no zero fill.
+    constexpr int X_ITEMS = (TILE_BN * (MMA_HL_BK / 16) + THREADS - 1) / THREADS;
+    constexpr int XS_ITEMS = (TILE_BN * MMA_HL_KB + THREADS - 1) / THREADS;
+    constexpr int XS_TILE_BYTES = TILE_BN * MMA_HL_LDS;
+    constexpr int XSS_TILE_BYTES = TILE_BN * MMA_HL_KB * 4;
+    unsigned xssDst[XS_ITEMS];
+    const unsigned xsBase = static_cast<unsigned>(__cvta_generic_to_shared(&xs[0][0][0]));
+    const unsigned xssBase = static_cast<unsigned>(__cvta_generic_to_shared(&xss[0][0][0]));
+    const unsigned xs2Base = static_cast<unsigned>(__cvta_generic_to_shared(&xs2[0][0][0]));
+    const unsigned xss2Base = static_cast<unsigned>(__cvta_generic_to_shared(&xss2[0][0][0]));
+    const int8_t* xg[X_ITEMS];
+    const int8_t* xg2[Lo ? X_ITEMS : 1];
+    unsigned xDst[X_ITEMS];
+#pragma unroll
+    for (int i = 0; i < X_ITEMS; i++) {
+        const int c = tid + i * THREADS;
+        const int r = c >> 2;
+        const int off = (c & 3) * 16;
+        const int gn = min(nBase + min(r, TILE_BN - 1), n - 1);
+        xg[i] = xq + (size_t)gn * cols + off;
+        if constexpr (Lo) xg2[i] = xq2 + (size_t)gn * cols + off;
+        xDst[i] = r * MMA_HL_LDS + qb_swizzle_64(r, off);
+    }
+    const float* xsg[XS_ITEMS];
+    const float* xsg2[Lo ? XS_ITEMS : 1];
+#pragma unroll
+    for (int i = 0; i < XS_ITEMS; i++) {
+        const int c = tid + i * THREADS;
+        const int gn = min(nBase + min(c / MMA_HL_KB, TILE_BN - 1), n - 1);
+        xsg[i] = xsc + (size_t)gn * blocksPerRow + c % MMA_HL_KB;
+        {
+            const int r = min(c / MMA_HL_KB, TILE_BN - 1);
+            xssDst[i] = (((r >> 1) * MMA_HL_KB + c % MMA_HL_KB) * 2 + (r & 1)) * 4;
+        }
+        if constexpr (Lo) xsg2[i] = xsc2 + (size_t)gn * blocksPerRow + c % MMA_HL_KB;
+    }
+    // Cached int8 weights are copied the same way. Raw packed ones are decoded
+    // by the threads below and need none of this.
+    constexpr int WCP_ITEMS = MMA_HL_BM * 4 / THREADS;
+    const int8_t* wg[WCP_ITEMS];
+    unsigned wDst[WCP_ITEMS];
+    const float* wsg;
+    if constexpr (!kRawPacked<WType>) {
+#pragma unroll
+        for (int i = 0; i < WCP_ITEMS; i++) {
+            const int c = tid + i * THREADS;
+            const int r = c >> 2;
+            const int off = (c & 3) * 16;
+            const int gr = min(mBase + r, rows - 1);
+            wg[i] = W.q + (size_t)gr * blocksPerRow * 32 + off;
+            wDst[i] = r * MMA_HL_LDS + qb_swizzle_64(r, off);
+        }
+        wsg = W.scales + (size_t)min(mBase + (tid >> 1), rows - 1) * blocksPerRow + (tid & 1);
+    }
+    const unsigned wsBase = static_cast<unsigned>(__cvta_generic_to_shared(&ws[0][0][0]));
+    const unsigned wscBase = static_cast<unsigned>(__cvta_generic_to_shared(&wsc[0][0][0]));
+
     auto loadStage = [&](int stage, int kt) {
         const int kb0 = kt * MMA_HL_KB;
         const int kByte = kb0 * 32;
-        for (int c = tid; c < TILE_BN * (MMA_HL_BK / 16); c += MMA_HL_THREADS) {
-            const int r = c >> 2;
-            const int off = (c & 3) * 16;
-            const bool inK = kByte + off < cols;
-            const int gn = nBase + r;
-            const bool xv = inK && gn < n;
-            const int swOff = qb_swizzle_64(r, off);
-            mma_cp_async16(&xs[stage][r][swOff], xv ? xq + (size_t)gn * cols + kByte + off : xq, xv);
-            if constexpr (Lo) {
-                mma_cp_async16(&xs2[stage][r][swOff], xv ? xq2 + (size_t)gn * cols + kByte + off : xq2, xv);
+        const int kRem = cols - kByte;
+#pragma unroll
+        for (int i = 0; i < X_ITEMS; i++) {
+            const int c = tid + i * THREADS;
+            if (c < TILE_BN * (MMA_HL_BK / 16)) {
+                const bool v = (c & 3) * 16 < kRem;
+                mma_cp_async16_s(xsBase + stage * XS_TILE_BYTES + xDst[i], xg[i] + kByte, v);
+                if constexpr (Lo) {
+                    mma_cp_async16_s(xs2Base + stage * XS_TILE_BYTES + xDst[i], xg2[i] + kByte, v);
+                }
             }
         }
-        for (int c = tid; c < TILE_BN * MMA_HL_KB; c += MMA_HL_THREADS) {
-            const int r = c / MMA_HL_KB;
-            const int j = c % MMA_HL_KB;
-            const bool inK = kb0 + j < blocksPerRow;
-            const int gn = nBase + r;
-            const bool xv = inK && gn < n;
-            mma_cp_async4(&xss[stage][r][j], xv ? xsc + (size_t)gn * blocksPerRow + kb0 + j : xsc, xv);
-            if constexpr (Lo) {
-                mma_cp_async4(&xss2[stage][r][j], xv ? xsc2 + (size_t)gn * blocksPerRow + kb0 + j : xsc2, xv);
+#pragma unroll
+        for (int i = 0; i < XS_ITEMS; i++) {
+            const int c = tid + i * THREADS;
+            if (c < TILE_BN * MMA_HL_KB) {
+                const bool v = kb0 + (c % MMA_HL_KB) < blocksPerRow;
+                mma_cp_async4_s(xssBase + stage * XSS_TILE_BYTES + xssDst[i], xsg[i] + kb0, v);
+                if constexpr (Lo) {
+                    mma_cp_async4_s(xss2Base + stage * XSS_TILE_BYTES + xssDst[i], xsg2[i] + kb0, v);
+                }
             }
         }
         if constexpr (!kRawPacked<WType>) {
-            load_mma_w_stage<MMA_HL_BM, MMA_HL_BK, MMA_HL_KB, MMA_HL_LDS, MMA_HL_THREADS, true>(
-                W, ws[stage], wsc[stage], tid, mBase, kb0, rows, cols, blocksPerRow);
+#pragma unroll
+            for (int i = 0; i < WCP_ITEMS; i++) {
+                const bool v = ((tid + i * THREADS) & 3) * 16 < kRem;
+                mma_cp_async16_s(wsBase + stage * MMA_HL_BM * MMA_HL_LDS + wDst[i], wg[i] + kByte, v);
+            }
+            mma_cp_async4_s(wscBase + stage * MMA_HL_BM * MMA_HL_KB * 4 + tid * 4, wsg + kb0,
+                            kb0 + (tid & 1) < blocksPerRow);
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
 
     // Packed weights are decoded by the threads rather than copied, so their
-    // global loads are issued a k-tile ahead into registers and unpacked into
+    // global loads are issued two k-tiles ahead into registers and unpacked into
     // shared memory once the current tile has been multiplied. Otherwise every
     // tile would stall on memory before its first mma.
-    constexpr int W_ITEMS = (MMA_HL_BM * MMA_HL_KB + MMA_HL_THREADS - 1) / MMA_HL_THREADS;
-    QbRawBlock wpf[kRawPacked<WType> ? W_ITEMS : 1];
-    auto fetchW = [&](int kt) {
+    constexpr int W_ITEMS = (MMA_HL_BM * MMA_HL_KB + THREADS - 1) / THREADS;
+    constexpr int W_REGS = kRawPacked<WType> ? W_ITEMS : 1;
+    QbRawBlock wpfA[W_REGS];
+    QbRawBlock wpfB[W_REGS];
+    auto fetchW = [&](QbRawBlock(&wpf)[W_REGS], int kt) {
         if constexpr (kRawPacked<WType>) {
 #pragma unroll
             for (int i = 0; i < W_ITEMS; i++) {
-                const int c = tid + i * MMA_HL_THREADS;
+                const int c = tid + i * THREADS;
                 const int gr = mBase + c / MMA_HL_KB;
                 const int gb = kt * MMA_HL_KB + c % MMA_HL_KB;
                 if (c < MMA_HL_BM * MMA_HL_KB && gr < rows && gb < blocksPerRow) {
@@ -926,11 +1013,11 @@ __global__ void __launch_bounds__(MMA_HL_THREADS) quant_matmul_mma_hilo_kernel(
             }
         }
     };
-    auto storeW = [&](int stage) {
+    auto storeW = [&](const QbRawBlock(&wpf)[W_REGS], int stage) {
         if constexpr (kRawPacked<WType>) {
 #pragma unroll
             for (int i = 0; i < W_ITEMS; i++) {
-                const int c = tid + i * MMA_HL_THREADS;
+                const int c = tid + i * THREADS;
                 if (c >= MMA_HL_BM * MMA_HL_KB) continue;
                 const int r = c / MMA_HL_KB;
                 const int j = c % MMA_HL_KB;
@@ -954,13 +1041,14 @@ __global__ void __launch_bounds__(MMA_HL_THREADS) quant_matmul_mma_hilo_kernel(
             for (int e = 0; e < 4; e++) acc[mi][ni][e] = 0.0f;
 
     loadStage(0, 0);
-    fetchW(0);
-    storeW(0);
-    for (int kt = 0; kt < nTiles; kt++) {
+    fetchW(wpfA, 0);
+    storeW(wpfA, 0);
+    if (nTiles > 1) fetchW(wpfA, 1);
+    auto step = [&](int kt, QbRawBlock(&held)[W_REGS], QbRawBlock(&flying)[W_REGS]) {
         const int s = kt & 1;
         if (kt + 1 < nTiles) {
             loadStage(s ^ 1, kt + 1);
-            fetchW(kt + 1);
+            if (kt + 2 < nTiles) fetchW(flying, kt + 2);
             asm volatile("cp.async.wait_group 1;\n" ::);
         } else {
             asm volatile("cp.async.wait_group 0;\n" ::);
@@ -968,7 +1056,17 @@ __global__ void __launch_bounds__(MMA_HL_THREADS) quant_matmul_mma_hilo_kernel(
         __syncthreads();
 
         const int kbValid = min(MMA_HL_KB, blocksPerRow - kt * MMA_HL_KB);
-        for (int j = 0; j < kbValid; j++) {
+        // Both blocks' weight scales of the rows this thread owns, in four reads.
+        float2 wsv2[2][2];
+#pragma unroll
+        for (int mi = 0; mi < 2; mi++) {
+            const int r0 = warpM + mi * 16 + g;
+            wsv2[mi][0] = *reinterpret_cast<const float2*>(&wsc[s][r0][0]);
+            wsv2[mi][1] = *reinterpret_cast<const float2*>(&wsc[s][r0 + 8][0]);
+        }
+#pragma unroll
+        for (int j = 0; j < MMA_HL_KB; j++) {
+            if (j >= kbValid) break;
             unsigned a[2][4], b[NI][2];
             float wsv[2][2], xsv[NI][2];
 #pragma unroll
@@ -976,9 +1074,8 @@ __global__ void __launch_bounds__(MMA_HL_THREADS) quant_matmul_mma_hilo_kernel(
                 const int rowA = warpM + mi * 16 + (lane & 15);
                 const int colA = j * 32 + (lane & 16);
                 qb_ldmatrix_x4(a[mi], &ws[s][rowA][qb_swizzle_64(rowA, colA)]);
-                const int r0 = warpM + mi * 16 + g;
-                wsv[mi][0] = wsc[s][r0][j];
-                wsv[mi][1] = wsc[s][r0 + 8][j];
+                wsv[mi][0] = j == 0 ? wsv2[mi][0].x : wsv2[mi][0].y;
+                wsv[mi][1] = j == 0 ? wsv2[mi][1].x : wsv2[mi][1].y;
             }
 
             // Phase 1: high activation term (xs / xss).
@@ -995,9 +1092,9 @@ __global__ void __launch_bounds__(MMA_HL_THREADS) quant_matmul_mma_hilo_kernel(
             }
 #pragma unroll
             for (int ni = 0; ni < NI; ni++) {
-                const int n0 = warpN + ni * 8;
-                xsv[ni][0] = xss[s][n0 + t * 2][j];
-                xsv[ni][1] = xss[s][n0 + t * 2 + 1][j];
+                const float2 xv = *reinterpret_cast<const float2*>(&xss[s][(warpN + ni * 8) / 2 + t][j][0]);
+                xsv[ni][0] = xv.x;
+                xsv[ni][1] = xv.y;
             }
 #pragma unroll
             for (int mi = 0; mi < 2; mi++) {
@@ -1032,9 +1129,9 @@ __global__ void __launch_bounds__(MMA_HL_THREADS) quant_matmul_mma_hilo_kernel(
                 }
 #pragma unroll
                 for (int ni = 0; ni < NI; ni++) {
-                    const int n0 = warpN + ni * 8;
-                    xsv[ni][0] = xss2[s][n0 + t * 2][j];
-                    xsv[ni][1] = xss2[s][n0 + t * 2 + 1][j];
+                    const float2 xv = *reinterpret_cast<const float2*>(&xss2[s][(warpN + ni * 8) / 2 + t][j][0]);
+                    xsv[ni][0] = xv.x;
+                    xsv[ni][1] = xv.y;
                 }
 #pragma unroll
                 for (int mi = 0; mi < 2; mi++) {
@@ -1055,8 +1152,12 @@ __global__ void __launch_bounds__(MMA_HL_THREADS) quant_matmul_mma_hilo_kernel(
                 }
             }
         }
-        if (kt + 1 < nTiles) storeW(s ^ 1);
+        if (kt + 1 < nTiles) storeW(held, s ^ 1);
         __syncthreads();
+    };
+    for (int kt = 0; kt < nTiles; kt += 2) {
+        step(kt, wpfA, wpfB);
+        if (kt + 1 < nTiles) step(kt + 1, wpfB, wpfA);
     }
 
 #pragma unroll
