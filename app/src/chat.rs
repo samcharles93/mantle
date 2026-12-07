@@ -24,8 +24,18 @@ static CANCEL: AtomicBool = AtomicBool::new(false);
 /// True while a reply is streaming; Ctrl-C at any other time exits.
 static STREAMING: AtomicBool = AtomicBool::new(false);
 
-/// Runs `f` with a flag that Ctrl-C sets, so a reply stops where it is
-/// instead of killing the process. Outside `f`, Ctrl-C exits as usual.
+/// Restores [`STREAMING`] to `false` when the guarded turn exits or panics.
+struct StreamingGuard;
+
+impl Drop for StreamingGuard {
+    fn drop(&mut self) {
+        STREAMING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Runs `f` with a flag that Ctrl-C sets, so a turn (including tool
+/// confirmation and execution) stops where it is instead of killing the
+/// process. Outside `f`, Ctrl-C exits as usual.
 pub fn interruptible<T>(f: impl FnOnce(&AtomicBool) -> T) -> T {
     static HANDLER: OnceLock<()> = OnceLock::new();
     HANDLER.get_or_init(|| {
@@ -42,9 +52,8 @@ pub fn interruptible<T>(f: impl FnOnce(&AtomicBool) -> T) -> T {
     });
     CANCEL.store(false, Ordering::SeqCst);
     STREAMING.store(true, Ordering::SeqCst);
-    let result = f(&CANCEL);
-    STREAMING.store(false, Ordering::SeqCst);
-    result
+    let _guard = StreamingGuard;
+    f(&CANCEL)
 }
 
 /// `$XDG_STATE_HOME/mantle`, else `~/.local/state/mantle`.
@@ -133,12 +142,21 @@ pub fn save(path: &Path, model: &str, messages: &[Message]) -> Result<(), String
                 "role".to_string(),
                 serde_json::Value::String(m.role.clone()),
             );
-            if m.content.is_none() && !m.tool_calls.is_empty() {
-                obj.insert("content".to_string(), serde_json::Value::Null);
-            } else {
+            let content = match &m.content {
+                None if !m.tool_calls.is_empty() => serde_json::Value::Null,
+                None => serde_json::Value::String(String::new()),
+                Some(Value::Null) => serde_json::Value::Null,
+                Some(Value::String(text)) => serde_json::Value::String(text.clone()),
+                Some(Value::Array(_)) => serde_json::Value::String(message_text(m)),
+                Some(other) => serde_json::Value::from(other),
+            };
+            obj.insert("content".to_string(), content);
+            if let Some(reasoning) = &m.reasoning_content
+                && !reasoning.is_empty()
+            {
                 obj.insert(
-                    "content".to_string(),
-                    serde_json::Value::String(message_text(m)),
+                    "reasoning_content".to_string(),
+                    serde_json::Value::String(reasoning.clone()),
                 );
             }
             if !m.tool_calls.is_empty() {
@@ -351,6 +369,38 @@ pub fn run(
     converse(&mut lines, model, cli, cfg, seed, start, media, agent)
 }
 
+/// Returns the length to truncate `messages` to so the last `user` message
+/// becomes the tail, or `None` if there is no `user` message behind trailing
+/// `assistant`/`tool` messages.
+fn retry_target_len(messages: &[Message]) -> Option<usize> {
+    let mut len = messages.len();
+    while len > 0
+        && (messages[len - 1].role.eq_ignore_ascii_case("assistant")
+            || messages[len - 1].role.eq_ignore_ascii_case("tool"))
+    {
+        len -= 1;
+    }
+    (len > 0 && messages[len - 1].role.eq_ignore_ascii_case("user")).then_some(len)
+}
+
+/// Applies `/tools <spec>` against the active CLI flags and agent config.
+/// Returns `Ok(enabled)` on success, or an explanatory warning message.
+fn apply_tools_command(raw: &str, cli: &RunArgs, agent: &mut AgentConfig) -> Result<bool, String> {
+    let next = ToolSet::parse_list(raw)?;
+    if !next.is_empty() && cli.no_template {
+        return Err("cannot enable tools when --no-template is set".to_string());
+    }
+    if !next.is_empty() && cli.tools_json.is_some() {
+        return Err("cannot enable built-in tools when --tools-json is set".to_string());
+    }
+    if !next.is_empty() && agent.workdir == Path::new(".") {
+        agent.workdir = std::env::current_dir()
+            .map_err(|err| format!("could not resolve working directory: {err}"))?;
+    }
+    agent.tools = next;
+    Ok(agent.enabled())
+}
+
 /// The conversation loop, reading from any [`Lines`].
 #[allow(clippy::too_many_arguments)]
 pub fn converse(
@@ -360,10 +410,25 @@ pub fn converse(
     cfg: &config::Config,
     seed: i64,
     start: (Option<PathBuf>, Vec<Message>),
+    media: MediaInput,
+    agent: AgentConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let loaded = load_announced(model, cli, cfg, seed)?;
+    converse_loaded(lines, loaded, cli, cfg, seed, start, media, agent)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn converse_loaded(
+    lines: &mut dyn Lines,
+    loaded: Loaded,
+    cli: &RunArgs,
+    cfg: &config::Config,
+    seed: i64,
+    start: (Option<PathBuf>, Vec<Message>),
     mut media: MediaInput,
     mut agent: AgentConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut loaded = Some(load_announced(model, cli, cfg, seed)?);
+    let mut loaded = Some(loaded);
     let (mut file, mut messages) = start;
     add_system(&mut messages, cli.system.as_deref());
     let current = |loaded: &Option<Loaded>| -> String {
@@ -373,7 +438,10 @@ pub fn converse(
         file = new_chat_path(&current(&loaded));
     }
     style::notice(&banner(loaded.as_ref().expect("loaded"), &agent));
-    let turns = messages.iter().filter(|m| m.role == "user").count();
+    let turns = messages
+        .iter()
+        .filter(|m| m.role.eq_ignore_ascii_case("user"))
+        .count();
     if turns > 0 {
         style::notice(&format!("continuing a conversation of {turns} messages"));
     }
@@ -389,6 +457,7 @@ pub fn converse(
         }
         lines.remember(&line);
         let mut retry = false;
+        let mut saved_snapshot: Option<(Vec<Message>, bool)> = None;
         if let Some(command) = parse_command(&line) {
             match command {
                 Command::Help => style::notice(HELP),
@@ -423,13 +492,12 @@ pub fn converse(
                             style::notice("tools off; `/tools on` enables read, grep, find, ls");
                         }
                     }
-                    Some(raw) => match ToolSet::parse_list(raw) {
-                        Ok(next) => {
-                            agent.tools = next;
+                    Some(raw) => match apply_tools_command(raw, cli, &mut agent) {
+                        Ok(enabled) => {
                             if let Some(loaded) = loaded.as_mut() {
                                 loaded.turns.reset();
                             }
-                            if agent.enabled() {
+                            if enabled {
                                 style::notice(&format!("tools enabled: {}", agent.tools.summary()));
                             } else {
                                 style::notice("tools disabled");
@@ -480,13 +548,9 @@ pub fn converse(
                     }
                 }
                 Command::Retry => {
-                    while messages
-                        .last()
-                        .is_some_and(|m| m.role == "assistant" || m.role == "tool")
-                    {
-                        messages.pop();
-                    }
-                    if messages.last().is_some_and(|m| m.role == "user") {
+                    if let Some(target_len) = retry_target_len(&messages) {
+                        saved_snapshot = Some((messages.clone(), first_media));
+                        messages.truncate(target_len);
                         retry = true;
                     } else {
                         style::warning("nothing to answer again");
@@ -500,7 +564,8 @@ pub fn converse(
                 continue;
             }
         }
-        let checkpoint = messages.len();
+        let (saved_messages, saved_first_media) =
+            saved_snapshot.unwrap_or_else(|| (messages.clone(), first_media));
         if !retry {
             let attach = if first_media {
                 &media
@@ -511,7 +576,8 @@ pub fn converse(
             first_media = false;
         }
         let Some(active) = loaded.as_mut() else {
-            messages.truncate(checkpoint);
+            messages = saved_messages;
+            first_media = saved_first_media;
             style::warning("no model loaded; /model to pick one");
             continue;
         };
@@ -525,7 +591,18 @@ pub fn converse(
             stats_form(cli, Stats::Line),
         ) {
             Ok(_) => {
-                if let Some(path) = &file
+                if messages
+                    .last()
+                    .is_some_and(|m| m.role.eq_ignore_ascii_case("user"))
+                {
+                    // Cancelled before any output or empty round-0 reply: roll
+                    // back so an unanswered user turn neither breaks strict
+                    // alternation on subsequent turns nor wipes a prior reply
+                    // on `/retry`.
+                    active.turns.reset();
+                    messages = saved_messages;
+                    first_media = saved_first_media;
+                } else if let Some(path) = &file
                     && let Err(err) = save(path, &active.name, &messages)
                 {
                     style::warning(&format!("could not save the conversation: {err}"));
@@ -534,7 +611,8 @@ pub fn converse(
             Err(err) => {
                 // The KV cache may hold part of a turn that did not finish.
                 active.turns.reset();
-                messages.truncate(checkpoint);
+                messages = saved_messages;
+                first_media = saved_first_media;
                 let text = err.to_string();
                 let hint = match text.starts_with("context full") {
                     true => "; /clear to start over, or raise -c",
@@ -773,6 +851,289 @@ mod tests {
         assert_eq!(loaded[2].tool_call_id, "call_1");
         assert_eq!(loaded[2].text(), Some("[workspace]"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn save_preserves_structured_content_and_reasoning_content() {
+        use std::collections::BTreeMap;
+
+        let dir = std::env::temp_dir().join(format!("mantle-save-struct-{}", std::process::id()));
+        let path = dir.join("structured.json");
+        let obj = Value::Object(BTreeMap::from([("count".to_string(), Value::Number(42.0))]));
+        let messages = vec![
+            Message {
+                role: "tool".to_string(),
+                name: "stats".to_string(),
+                tool_call_id: "call_1".to_string(),
+                content: Some(obj.clone()),
+                ..Default::default()
+            },
+            Message {
+                role: "tool".to_string(),
+                name: "flag".to_string(),
+                tool_call_id: "call_2".to_string(),
+                content: Some(Value::Bool(true)),
+                ..Default::default()
+            },
+            Message {
+                role: "tool".to_string(),
+                name: "num".to_string(),
+                tool_call_id: "call_3".to_string(),
+                content: Some(Value::Number(7.0)),
+                ..Default::default()
+            },
+            Message {
+                role: "assistant".to_string(),
+                content: Some(Value::String("final answer".to_string())),
+                reasoning_content: Some("thought through it".to_string()),
+                ..Default::default()
+            },
+        ];
+        save(&path, "m", &messages).expect("save");
+        let loaded = load_messages_json(&path).expect("load");
+        assert_eq!(loaded.len(), 4);
+        assert_eq!(loaded[0].content, Some(obj));
+        assert_eq!(loaded[1].content, Some(Value::Bool(true)));
+        assert_eq!(loaded[2].content, Some(Value::Number(7.0)));
+        assert_eq!(loaded[3].text(), Some("final answer"));
+        assert_eq!(
+            loaded[3].reasoning_content.as_deref(),
+            Some("thought through it")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn retry_target_requires_prior_user_and_skips_tool_rounds() {
+        let orphan = vec![
+            Message {
+                role: "system".to_string(),
+                content: Some(Value::String("sys".to_string())),
+                ..Default::default()
+            },
+            crate::assistant_message("orphan"),
+        ];
+        assert_eq!(retry_target_len(&orphan), None);
+
+        let with_tools = vec![
+            Message {
+                role: "System".to_string(),
+                content: Some(Value::String("sys".to_string())),
+                ..Default::default()
+            },
+            user_message("check file", &MediaInput::default()),
+            crate::assistant_message("calling tool"),
+            Message {
+                role: "Tool".to_string(),
+                content: Some(Value::String("ok".to_string())),
+                ..Default::default()
+            },
+            crate::assistant_message("done"),
+        ];
+        assert_eq!(retry_target_len(&with_tools), Some(2));
+    }
+
+    #[test]
+    fn retry_without_user_or_on_error_preserves_existing_messages() {
+        use crate::agent::tests::{ScriptedStep, mock_loaded_steps};
+
+        let dir = std::env::temp_dir().join(format!("mantle-retry-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let save_path = dir.join("chat.json");
+
+        // 1. `/retry` on `[system, assistant]` must not delete the assistant message.
+        let (loaded, _) = mock_loaded_steps(vec![]);
+        let cli = crate::turn::tests::run_args(&["-q"]);
+        let start_msgs = vec![
+            Message {
+                role: "system".to_string(),
+                content: Some(Value::String("sys".to_string())),
+                ..Default::default()
+            },
+            crate::assistant_message("keep me"),
+        ];
+        let mut script = Script(vec!["/retry", "/save", "/bye"]);
+        converse_loaded(
+            &mut script,
+            loaded,
+            &cli,
+            &config::Config::default(),
+            1,
+            (Some(save_path.clone()), start_msgs),
+            MediaInput::default(),
+            AgentConfig {
+                tools: ToolSet::none(),
+                workdir: dir.clone(),
+                max_turns: 4,
+                confirm: false,
+            },
+        )
+        .expect("converse");
+        let saved = load_messages_json(&save_path).expect("saved");
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[1].text(), Some("keep me"));
+
+        // 2. Failed `/retry` must restore the prior valid reply.
+        let (loaded, _) = mock_loaded_steps(vec![
+            ScriptedStep::ok("valid reply"),
+            ScriptedStep::err("context full: limit reached"),
+        ]);
+        let mut script = Script(vec!["hello", "/retry", "/save", "/bye"]);
+        converse_loaded(
+            &mut script,
+            loaded,
+            &cli,
+            &config::Config::default(),
+            1,
+            (Some(save_path.clone()), Vec::new()),
+            MediaInput::default(),
+            AgentConfig {
+                tools: ToolSet::none(),
+                workdir: dir.clone(),
+                max_turns: 4,
+                confirm: false,
+            },
+        )
+        .expect("converse");
+        let saved = load_messages_json(&save_path).expect("saved");
+        let roles: Vec<&str> = saved.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant"]);
+        assert_eq!(saved[1].text(), Some("valid reply"));
+
+        // 3. Turn 1 error with media must restore `first_media` for the next attempt.
+        let (loaded, log) = mock_loaded_steps(vec![
+            ScriptedStep::err("temporary failure"),
+            ScriptedStep::ok("saw image"),
+        ]);
+        let media = MediaInput {
+            images: vec![vec![9, 8, 7]],
+            ..MediaInput::default()
+        };
+        let mut script = Script(vec!["first try", "second try", "/bye"]);
+        converse_loaded(
+            &mut script,
+            loaded,
+            &cli,
+            &config::Config::default(),
+            1,
+            (Some(save_path.clone()), Vec::new()),
+            media,
+            AgentConfig {
+                tools: ToolSet::none(),
+                workdir: dir.clone(),
+                max_turns: 4,
+                confirm: false,
+            },
+        )
+        .expect("converse");
+        let prompts = &log.lock().expect("lock").prompts;
+        assert_eq!(prompts.len(), 2);
+        assert!(
+            prompts[1].contains("<|image_pad|>"),
+            "second attempt must still carry first_media: {}",
+            prompts[1]
+        );
+        let saved = load_messages_json(&save_path).expect("saved");
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].text(), Some("second try"));
+        assert_eq!(saved[1].text(), Some("saw image"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tools_command_rejects_conflicting_flags_and_resolves_dot_workdir() {
+        let mut agent = AgentConfig {
+            tools: ToolSet::none(),
+            workdir: PathBuf::from("."),
+            max_turns: 4,
+            confirm: false,
+        };
+        let no_tpl = crate::turn::tests::run_args(&["--no-template"]);
+        let err = apply_tools_command("on", &no_tpl, &mut agent).unwrap_err();
+        assert!(err.contains("--no-template"), "{err}");
+        assert!(!agent.enabled());
+
+        let tools_json = crate::turn::tests::run_args(&["--tools-json", "tools.json"]);
+        let err = apply_tools_command("read", &tools_json, &mut agent).unwrap_err();
+        assert!(err.contains("--tools-json"), "{err}");
+        assert!(!agent.enabled());
+
+        // Turning tools off is still allowed even when --no-template is set.
+        assert_eq!(apply_tools_command("off", &no_tpl, &mut agent), Ok(false));
+
+        let plain = crate::turn::tests::run_args(&[]);
+        assert_eq!(apply_tools_command("read", &plain, &mut agent), Ok(true));
+        assert!(agent.workdir.is_absolute(), "resolved '.' workdir");
+    }
+
+    #[test]
+    fn empty_cancelled_round_rolls_back_user_turn_for_mistral3_alternation() {
+        use crate::agent::tests::{ScriptedStep, mock_loaded_steps};
+
+        let dir =
+            std::env::temp_dir().join(format!("mantle-cancel-mistral3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let save_path = dir.join("mistral.json");
+
+        let (mut loaded, _) = mock_loaded_steps(vec![
+            ScriptedStep {
+                reply: Ok(String::new()),
+                tokens_generated: 0,
+                cancelled: true,
+                capped: false,
+            },
+            ScriptedStep::ok("second reply"),
+            ScriptedStep {
+                reply: Ok(String::new()),
+                tokens_generated: 0,
+                cancelled: true,
+                capped: false,
+            },
+            ScriptedStep::ok("third reply"),
+        ]);
+        loaded.arch = "mistral3".to_string();
+
+        let cli = crate::turn::tests::run_args(&["-q"]);
+        let mut script = Script(vec![
+            "cancelled first prompt",
+            "second prompt",
+            "/retry",
+            "third prompt",
+            "/bye",
+        ]);
+        converse_loaded(
+            &mut script,
+            loaded,
+            &cli,
+            &config::Config::default(),
+            1,
+            (Some(save_path.clone()), Vec::new()),
+            MediaInput::default(),
+            AgentConfig {
+                tools: ToolSet::read_only(),
+                workdir: dir.clone(),
+                max_turns: 4,
+                confirm: false,
+            },
+        )
+        .expect("converse");
+
+        let saved = load_messages_json(&save_path).expect("saved");
+        let pairs: Vec<(&str, Option<&str>)> =
+            saved.iter().map(|m| (m.role.as_str(), m.text())).collect();
+        assert_eq!(
+            pairs,
+            [
+                ("user", Some("second prompt")),
+                ("assistant", Some("second reply")),
+                ("user", Some("third prompt")),
+                ("assistant", Some("third reply")),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A scripted conversation: two messages, a retry and an unknown command,

@@ -142,7 +142,7 @@ impl From<&Value> for serde_json::Value {
                 if n.is_finite()
                     && n.fract() == 0.0
                     && *n >= i64::MIN as f64
-                    && *n <= i64::MAX as f64
+                    && *n < i64::MAX as f64
                 {
                     Self::Number((*n as i64).into())
                 } else {

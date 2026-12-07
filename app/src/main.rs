@@ -194,7 +194,7 @@ const OUTPUT: &str = "Output";
 const ADVANCED: &str = "Advanced";
 
 /// Arguments for `mantle run`.
-#[derive(Args, Debug)]
+#[derive(Clone, Args, Debug)]
 struct RunArgs {
     /// A model name from `mantle ls`, the start of one, or an .mcf path
     #[arg(index = 1, value_name = "MODEL")]
@@ -798,6 +798,7 @@ fn resolve_agent_config(cli: &RunArgs) -> Result<agent::AgentConfig, Box<dyn std
             }
             dir.canonicalize().unwrap_or_else(|_| dir.clone())
         }
+        None if tools.is_empty() => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         None => std::env::current_dir()?,
     };
     Ok(agent::AgentConfig {
@@ -891,7 +892,7 @@ fn render_conversation(
         Some(path) => load_tools_json(path)?,
         None => Vec::new(),
     };
-    render_conversation_with_tools(loaded, messages, &tools, cli)
+    render_conversation_with_tools(loaded, messages, &tools, cli, true)
 }
 
 /// Renders the conversation with an explicit tool definition list.
@@ -900,6 +901,7 @@ pub(crate) fn render_conversation_with_tools(
     messages: &[Message],
     tools: &[Value],
     cli: &RunArgs,
+    emit_warning: bool,
 ) -> Result<RenderedPrompt, Box<dyn std::error::Error>> {
     if cli.no_template {
         return Ok(RenderedPrompt {
@@ -920,7 +922,7 @@ pub(crate) fn render_conversation_with_tools(
         cli.reasoning_effort.as_deref(),
         cli.no_thinking,
     )?;
-    if let Some(warning) = &rendered.warning {
+    if emit_warning && let Some(warning) = &rendered.warning {
         style::warning(warning);
     }
     Ok(rendered)
@@ -2026,6 +2028,21 @@ mod tests {
         let bad_tool = parse_run(&["--tools", "bogus", "m.mcf", "hi"]);
         let err = resolve_agent_config(&bad_tool).unwrap_err().to_string();
         assert!(err.contains("unknown tool"), "{err}");
+
+        let conflict_tools_json =
+            parse_run(&["--agent", "--tools-json", "tools.json", "m.mcf", "hi"]);
+        let err = resolve_agent_config(&conflict_tools_json)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--tools-json"), "{err}");
+
+        let disabled = parse_run(&["m.mcf", "hi"]);
+        let cfg = resolve_agent_config(&disabled).expect("tools disabled config");
+        assert!(cfg.tools.is_empty());
+
+        let bad_dir = parse_run(&["--workdir", "/nonexistent-mantle-dir-xyz", "m.mcf", "hi"]);
+        let err = resolve_agent_config(&bad_dir).unwrap_err().to_string();
+        assert!(err.contains("--workdir"), "{err}");
     }
 
     #[cfg(feature = "cuda")]

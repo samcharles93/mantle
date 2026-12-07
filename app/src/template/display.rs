@@ -12,6 +12,19 @@ pub struct DisplayTags {
     pub framing: Vec<String>,
 }
 
+/// Reasoning delimiters that belong to the reasoning splitter, never to
+/// message framing.
+const REASONING_TOKENS: &[&str] = &[
+    "<think>",
+    "</think>",
+    "<|channel>thought",
+    "<channel|>",
+    "<|content_thinking|>",
+];
+
+const GEMMA4_THINK_OPEN: &str = "<|channel>thought";
+const GEMMA4_THINK_CLOSE: &str = "<channel|>";
+
 /// Reads the framing tokens and the reasoning block from a template source.
 ///
 /// A framing token is any short quoted `<...>` literal.
@@ -30,13 +43,20 @@ pub fn display_tags(template: &str) -> DisplayTags {
     // answers that mention them.
     let wrapping = wrapping_lines(template);
     let mut framing: Vec<String> = Vec::new();
-    for (position, token, _) in literals {
+    for (position, token) in literals {
         if Some(&token) == thinking_open.as_ref()
+            || REASONING_TOKENS.contains(&token.as_str())
             || framing.contains(&token)
-            || !wrapping
-                .iter()
-                .any(|(start, end)| position >= *start && position < *end)
         {
+            continue;
+        }
+        let Some(&(_, _, is_reasoning_line)) = wrapping
+            .iter()
+            .find(|(start, end, _)| position >= *start && position < *end)
+        else {
+            continue;
+        };
+        if Some(&token) == thinking_close.as_ref() && is_reasoning_line {
             continue;
         }
         framing.push(token);
@@ -48,22 +68,36 @@ pub fn display_tags(template: &str) -> DisplayTags {
     }
 }
 
-/// Byte ranges of the lines that wrap a message field.
-fn wrapping_lines(template: &str) -> Vec<(usize, usize)> {
+/// Byte ranges of the lines that wrap a message field, plus whether the line
+/// wraps a reasoning field.
+fn wrapping_lines(template: &str) -> Vec<(usize, usize, bool)> {
+    const INCLUDE: &[&str] = &[
+        "message.content",
+        "message.role",
+        "message['role']",
+        "message['content']",
+        "reasoning_content",
+        "reasoning_text",
+        "content_text",
+        "role_token",
+    ];
+    const EXCLUDE: &[&str] = &[
+        "tool_call",
+        "tool_response",
+        "content_invoke_tool_json",
+        "content_image",
+        "unused_",
+    ];
     let mut ranges = Vec::new();
     let mut start = 0usize;
     for line in template.split_inclusive('\n') {
         let end = start + line.len();
-        let wraps = [
-            "message.content",
-            "message.role",
-            "reasoning_content",
-            "message",
-        ]
-        .iter()
-        .any(|field| line.contains(field));
-        if wraps {
-            ranges.push((start, end));
+        let excluded = EXCLUDE.iter().any(|marker| line.contains(marker));
+        if !excluded && INCLUDE.iter().any(|field| line.contains(field)) {
+            let is_reasoning = line.contains("reasoning_content")
+                || line.contains("reasoning_text")
+                || line.contains("thinking_text");
+            ranges.push((start, end, is_reasoning));
         }
         start = end;
     }
@@ -73,62 +107,120 @@ fn wrapping_lines(template: &str) -> Vec<(usize, usize)> {
 /// Returns the literals around the reasoning field, if any.
 fn reasoning_block(
     template: &str,
-    literals: &[(usize, String, ())],
+    literals: &[(usize, String)],
 ) -> (Option<String>, Option<String>) {
+    const FIELDS: &[&str] = &["reasoning_content", "reasoning_text", "thinking_text"];
     let mut line_start = 0usize;
-    for (index, line) in template.split_inclusive('\n').enumerate() {
+    for line in template.split_inclusive('\n') {
         let line_end = line_start + line.len();
-        if line.contains("reasoning_content") || line.contains("reasoning_text") {
-            let on_line: Vec<&(usize, String, ())> = literals
+        if let Some(rel) = FIELDS.iter().filter_map(|field| line.find(field)).min() {
+            let field_pos = line_start + rel;
+            let open = literals
                 .iter()
-                .filter(|(pos, _, _)| *pos >= line_start && *pos < line_end)
-                .collect();
-            if on_line.len() >= 2 {
-                let open = on_line.first().map(|(_, token, _)| token.clone());
-                let close = on_line.last().map(|(_, token, _)| token.clone());
-                if open != close {
-                    return (open, close);
-                }
+                .filter(|(pos, _)| *pos >= line_start && *pos < field_pos)
+                .map(|(_, token)| token)
+                .next_back();
+            let close = literals
+                .iter()
+                .filter(|(pos, _)| *pos > field_pos && *pos < line_end)
+                .map(|(_, token)| token)
+                .next();
+            if let (Some(open), Some(close)) = (open, close)
+                && open != close
+            {
+                return (Some(open.clone()), Some(close.clone()));
             }
         }
-        let _ = index;
         line_start = line_end;
     }
+    if template.contains(GEMMA4_THINK_OPEN) && template.contains(GEMMA4_THINK_CLOSE) {
+        return (
+            Some(GEMMA4_THINK_OPEN.to_string()),
+            Some(GEMMA4_THINK_CLOSE.to_string()),
+        );
+    }
     (None, None)
+}
+
+/// Strips leading and trailing literal or escaped `\n`/`\r` sequences from a
+/// quoted template literal so `'\n</think>\n'` exposes `</think>`.
+fn trim_quoted_newlines(mut text: &str) -> &str {
+    loop {
+        if let Some(rest) = text
+            .strip_prefix('\n')
+            .or_else(|| text.strip_prefix('\r'))
+            .or_else(|| text.strip_prefix("\\n"))
+            .or_else(|| text.strip_prefix("\\r"))
+        {
+            text = rest;
+        } else if let Some(rest) = text
+            .strip_suffix('\n')
+            .or_else(|| text.strip_suffix('\r'))
+            .or_else(|| text.strip_suffix("\\n"))
+            .or_else(|| text.strip_suffix("\\r"))
+        {
+            text = rest;
+        } else {
+            break;
+        }
+    }
+    text
 }
 
 /// Every quoted `<...>` token in the source, with its position.
 ///
 /// One literal often carries several tokens back to back
 /// (`"<|message_system|><|content_text|>Thinking effort level: "`), so each
-/// literal is split into the run of tokens at its start. Duplicates keep their
-/// first position.
-fn quoted_angle_tokens(template: &str) -> Vec<(usize, String, ())> {
+/// literal is split into the run of tokens at its start.
+fn quoted_angle_tokens(template: &str) -> Vec<(usize, String)> {
     // Every occurrence keeps its position: the block's closing token usually
     // appears earlier in the template too, and only the one after the reasoning
     // field closes the block.
-    let mut out: Vec<(usize, String, ())> = Vec::new();
-    let mut push = |position: usize, token: String| out.push((position, token, ()));
+    let mut out: Vec<(usize, String)> = Vec::new();
     let bytes = template.as_bytes();
     let mut index = 0usize;
     while index < bytes.len() {
-        if bytes[index] != b'"' {
+        if bytes[index..].starts_with(b"{#") {
+            match template[index + 2..].find("#}") {
+                Some(rel) => index += 2 + rel + 2,
+                None => break,
+            }
+            continue;
+        }
+        let quote = bytes[index];
+        if quote != b'"' && quote != b'\'' {
             index += 1;
             continue;
         }
         let start = index + 1;
-        let Some(end) = template[start..].find('"').map(|at| start + at) else {
+        let mut end = start;
+        while end < bytes.len() {
+            if bytes[end] == b'\\' && end + 1 < bytes.len() {
+                end += 2;
+                continue;
+            }
+            if bytes[end] == quote {
+                break;
+            }
+            end += 1;
+        }
+        if end >= bytes.len() {
             break;
-        };
-        let mut rest = &template[start..end];
+        }
+        let mut rest = trim_quoted_newlines(&template[start..end]);
         while rest.starts_with('<') {
+            if let Some(after) = rest.strip_prefix(GEMMA4_THINK_OPEN) {
+                out.push((index, GEMMA4_THINK_OPEN.to_string()));
+                rest = after;
+                continue;
+            }
             let Some(close) = rest.find('>') else { break };
             let token = &rest[..=close];
             let plausible = token.len() <= 40 && !token.contains(' ') && token.len() > 2;
             if !plausible {
                 break;
             }
-            push(index, token.to_string());
+            out.push((index, token.to_string()));
             rest = &rest[close + 1..];
         }
         index = end + 1;
@@ -237,5 +329,135 @@ mod tests {
                 && kinds.contains(&mantle_decoding::reasoning::DeltaKind::Content),
             "{kinds:?}"
         );
+    }
+
+    #[test]
+    fn inkling_tool_and_image_lines_are_excluded_from_framing() {
+        let template = r#"
+{%- set role_token = {"user": "<|message_user|>", "assistant": "<|message_model|>", "system": "<|message_system|>", "tool": "<|message_tool|>"} -%}
+{{- rtok ~ "<|content_thinking|>" ~ message.reasoning_content ~ "<|end_message|>" -}}
+{{- rtok ~ "<|content_text|>" ~ message.content ~ "<|end_message|>" -}}
+{{- rtok ~ "<|content_image|><|unused_200054|><|end_message|>" -}}
+{{- "<|message_model|>" ~ fn.name ~ "<|content_invoke_tool_json|>" -}}
+"#;
+        let tags = display_tags(template);
+        assert_eq!(tags.thinking_open.as_deref(), Some("<|content_thinking|>"));
+        assert_eq!(tags.thinking_close.as_deref(), Some("<|end_message|>"));
+        for forbidden in [
+            "<|content_thinking|>",
+            "<|content_invoke_tool_json|>",
+            "<|content_image|>",
+            "<|unused_200054|>",
+        ] {
+            assert!(
+                !tags.framing.iter().any(|t| t == forbidden),
+                "{forbidden} leaked into framing: {:?}",
+                tags.framing
+            );
+        }
+        assert!(tags.framing.iter().any(|t| t == "<|message_model|>"));
+        assert!(tags.framing.iter().any(|t| t == "<|content_text|>"));
+    }
+
+    #[test]
+    fn gemma4_channel_thought_tags_are_detected_and_not_framing() {
+        let template = r#"
+{%- set thinking_text = message.get('reasoning') or message.get('reasoning_content') -%}
+{%- if thinking_text and loop.index0 > ns_turn.last_user_idx and message.get('tool_calls') -%}
+    {{- '<|channel>thought\n' + thinking_text + '\n<channel|>' -}}
+{%- endif -%}
+{{- '<|turn>' + message['role'] + '\n' + message['content'] + '<turn|>\n' -}}
+"#;
+        let tags = display_tags(template);
+        assert_eq!(tags.thinking_open.as_deref(), Some("<|channel>thought"));
+        assert_eq!(tags.thinking_close.as_deref(), Some("<channel|>"));
+        assert!(
+            !tags.framing.iter().any(|t| t == "<|channel>thought"),
+            "{tags:?}"
+        );
+        assert!(!tags.framing.iter().any(|t| t == "<channel|>"), "{tags:?}");
+    }
+
+    #[test]
+    fn granite_and_lfm3_think_tags_are_never_in_framing() {
+        let granite = r#"
+{%- set content = "<think>\n" ~ message.reasoning_content ~ "\n</think>\n" ~ (message.content | default('', true)) %}
+{{- '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>\n' }}
+"#;
+        let g_tags = display_tags(granite);
+        assert_eq!(g_tags.thinking_open.as_deref(), Some("<think>"));
+        assert_eq!(g_tags.thinking_close.as_deref(), Some("</think>"));
+        assert!(!g_tags.framing.iter().any(|t| t == "<think>"), "{g_tags:?}");
+        assert!(
+            !g_tags.framing.iter().any(|t| t == "</think>"),
+            "{g_tags:?}"
+        );
+        assert!(g_tags.framing.iter().any(|t| t == "<|im_start|>"));
+        assert!(g_tags.framing.iter().any(|t| t == "<|im_end|>"));
+
+        let lfm3 = r#"
+{{- "<|im_start|>" + message.role + "\n" -}}
+{{- "<think>" + (thinking or "") + "</think>" -}}
+{{- '<|im_start|>' + message.role + '\n<think>\n' + reasoning_content + '\n</think>\n\n' + content }}
+"#;
+        let l_tags = display_tags(lfm3);
+        assert_eq!(l_tags.thinking_open.as_deref(), Some("<think>"));
+        assert_eq!(l_tags.thinking_close.as_deref(), Some("</think>"));
+        assert!(!l_tags.framing.iter().any(|t| t == "<think>"), "{l_tags:?}");
+        assert!(
+            !l_tags.framing.iter().any(|t| t == "</think>"),
+            "{l_tags:?}"
+        );
+    }
+
+    #[test]
+    fn jinja_comment_apostrophe_does_not_desync_framing_quotes() {
+        let template = r#"
+{# Assistant message doesn't have tool calls. #}
+{{- '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>\n' }}
+"#;
+        let tags = display_tags(template);
+        assert!(
+            tags.framing.iter().any(|t| t == "<|im_start|>"),
+            "missing <|im_start|>: {tags:?}"
+        );
+        assert!(
+            tags.framing.iter().any(|t| t == "<|im_end|>"),
+            "missing <|im_end|>: {tags:?}"
+        );
+    }
+
+    #[test]
+    fn tool_response_check_lines_do_not_leak_into_framing() {
+        let template = r#"
+{%- if ns.multi_step_tool and message.role == "user" and message.content is string and not(message.content.startswith('<tool_response>') and message.content.endswith('</tool_response>')) %}
+    {%- set ns.multi_step_tool = false %}
+{%- endif %}
+{{- '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>\n' }}
+"#;
+        let tags = display_tags(template);
+        assert!(
+            !tags.framing.iter().any(|t| t == "<tool_response>"),
+            "<tool_response> leaked into framing: {tags:?}"
+        );
+        assert!(
+            !tags.framing.iter().any(|t| t == "</tool_response>"),
+            "</tool_response> leaked into framing: {tags:?}"
+        );
+        assert!(tags.framing.iter().any(|t| t == "<|im_start|>"));
+        assert!(tags.framing.iter().any(|t| t == "<|im_end|>"));
+    }
+
+    #[test]
+    fn multibyte_utf8_outside_quotes_and_in_comments_does_not_panic() {
+        assert_eq!(display_tags("café"), DisplayTags::default());
+        let template = r#"
+café — prefix
+{# comment with café — doesn't break #}
+{{- '<|im_start|>' + message.role + '\n' + "\é" + message.content + '<|im_end|>\n' }}
+"#;
+        let tags = display_tags(template);
+        assert!(tags.framing.iter().any(|t| t == "<|im_start|>"), "{tags:?}");
+        assert!(tags.framing.iter().any(|t| t == "<|im_end|>"), "{tags:?}");
     }
 }

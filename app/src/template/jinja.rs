@@ -17,11 +17,12 @@
 //! and converts the value when needed.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use minijinja::value::{Enumerator, Object, ObjectExt, ObjectRepr};
-use minijinja::{Environment, Error as MjError, ErrorKind, Value as MjValue};
+use minijinja::value::{Enumerator, Kwargs, Object, ObjectExt, ObjectRepr, ValueKind};
+use minijinja::{Environment, Error as MjError, ErrorKind, State, Value as MjValue};
 
 use crate::template::error::RenderError;
 use crate::template::types::{Message, RenderOptions};
@@ -126,39 +127,6 @@ impl Object for ContextMap {
 
     fn get_value_by_str(self: &Arc<Self>, key: &str) -> Option<MjValue> {
         self.0.get(key).cloned()
-    }
-
-    /// Python dict `.get()`: templates read messages with
-    /// `message.get("content")`.
-    fn call_method(
-        self: &Arc<Self>,
-        _state: &mut minijinja::State<'_, '_>,
-        method: &str,
-        args: &[MjValue],
-    ) -> Result<MjValue, MjError> {
-        match (method, args) {
-            ("get", [key]) => Ok(self
-                .0
-                .get(key.as_str().unwrap_or_default())
-                .cloned()
-                .unwrap_or(MjValue::UNDEFINED)),
-            ("get", [key, fallback]) => Ok(self
-                .0
-                .get(key.as_str().unwrap_or_default())
-                .cloned()
-                .unwrap_or_else(|| fallback.clone())),
-            ("keys", []) => Ok(MjValue::from_iter(self.0.keys().cloned())),
-            ("values", []) => Ok(MjValue::from_iter(self.0.values().cloned())),
-            ("items", []) => {
-                Ok(MjValue::from_iter(self.0.iter().map(|(key, value)| {
-                    (MjValue::from(key.clone()), value.clone())
-                })))
-            }
-            _ => Err(MjError::new(
-                ErrorKind::UnknownMethod,
-                format!("map has no method named {method}"),
-            )),
-        }
     }
 
     fn enumerate(self: &Arc<Self>) -> Enumerator {
@@ -409,9 +377,27 @@ pub(crate) fn render(opts: &RenderOptions<'_>) -> Result<String, RenderError> {
     env.add_function("strftime_now", move |_format: String| -> String {
         today.clone()
     });
-    env.add_filter("tojson", |value: MjValue| -> Result<String, MjError> {
-        to_json(&value).ok_or_else(|| MjError::new(ErrorKind::InvalidOperation, "tojson"))
-    });
+    env.add_filter(
+        "tojson",
+        |value: MjValue, kwargs: Kwargs| -> Result<String, MjError> {
+            let sort_keys = kwargs.get::<Option<bool>>("sort_keys")?.unwrap_or(false);
+            let ensure_ascii = kwargs.get::<Option<bool>>("ensure_ascii")?.unwrap_or(false);
+            let indent = parse_indent(kwargs.get::<Option<MjValue>>("indent")?)?;
+            let (item_sep, key_sep) = parse_separators(
+                kwargs.get::<Option<MjValue>>("separators")?,
+                indent.is_some(),
+            )?;
+            let fmt = JsonFormat {
+                sort_keys,
+                ensure_ascii,
+                item_sep,
+                key_sep,
+                indent,
+            };
+            to_json(&value, &fmt)
+        },
+    );
+    env.set_unknown_method_callback(unknown_method);
 
     let template = env
         .template_from_str(&source)
@@ -466,49 +452,53 @@ fn effort_value(text: &str) -> MjValue {
 }
 
 fn messages(messages: &[Message]) -> MjValue {
-    MjValue::from_iter(messages.iter().map(|message| {
-        let mut map: BTreeMap<String, MjValue> = BTreeMap::new();
-        map.insert("role".to_string(), MjValue::from(message.role.as_str()));
-        match message.content.as_ref() {
-            Some(value) => map.insert("content".to_string(), from_value(value)),
-            None => map.insert("content".to_string(), MjValue::from(())),
-        };
-        if !message.name.is_empty() {
-            map.insert("name".to_string(), MjValue::from(message.name.as_str()));
-        }
-        if !message.tool_call_id.is_empty() {
-            map.insert(
-                "tool_call_id".to_string(),
-                MjValue::from(message.tool_call_id.as_str()),
-            );
-        }
-        if !message.tool_calls.is_empty() {
-            map.insert(
-                "tool_calls".to_string(),
-                MjValue::from_iter(message.tool_calls.iter().map(|call| {
-                    let mut call_map: BTreeMap<String, MjValue> = BTreeMap::new();
-                    call_map.insert("id".to_string(), MjValue::from(call.id.as_str()));
-                    call_map.insert("type".to_string(), MjValue::from(call.call_type.as_str()));
-                    let mut function: BTreeMap<String, MjValue> = BTreeMap::new();
-                    function.insert(
-                        "name".to_string(),
-                        MjValue::from(call.function.name.as_str()),
-                    );
-                    function.insert(
-                        "arguments".to_string(),
-                        call.function
-                            .arguments
-                            .as_ref()
-                            .map(from_value)
-                            .unwrap_or_else(|| MjValue::from(())),
-                    );
-                    call_map.insert("function".to_string(), map_value(function));
-                    map_value(call_map)
-                })),
-            );
-        }
-        map_value(map)
-    }))
+    MjValue::from_iter(messages.iter().map(message_value))
+}
+
+fn message_value(message: &Message) -> MjValue {
+    let mut map: BTreeMap<String, MjValue> = BTreeMap::new();
+    map.insert("role".to_string(), MjValue::from(message.role.as_str()));
+    if let Some(value) = message.content.as_ref().filter(|v| !v.is_null()) {
+        map.insert("content".to_string(), from_value(value));
+    }
+    if let Some(ref text) = message.reasoning_content
+        && !text.is_empty()
+    {
+        map.insert(
+            "reasoning_content".to_string(),
+            MjValue::from(text.as_str()),
+        );
+    }
+    if !message.name.is_empty() {
+        map.insert("name".to_string(), MjValue::from(message.name.as_str()));
+    }
+    if !message.tool_call_id.is_empty() {
+        map.insert(
+            "tool_call_id".to_string(),
+            MjValue::from(message.tool_call_id.as_str()),
+        );
+    }
+    if !message.tool_calls.is_empty() {
+        map.insert(
+            "tool_calls".to_string(),
+            MjValue::from_iter(message.tool_calls.iter().map(|call| {
+                let mut call_map: BTreeMap<String, MjValue> = BTreeMap::new();
+                call_map.insert("id".to_string(), MjValue::from(call.id.as_str()));
+                call_map.insert("type".to_string(), MjValue::from(call.call_type.as_str()));
+                let mut function: BTreeMap<String, MjValue> = BTreeMap::new();
+                function.insert(
+                    "name".to_string(),
+                    MjValue::from(call.function.name.as_str()),
+                );
+                if let Some(args) = call.function.arguments.as_ref().filter(|v| !v.is_null()) {
+                    function.insert("arguments".to_string(), from_value(args));
+                }
+                call_map.insert("function".to_string(), map_value(function));
+                map_value(call_map)
+            })),
+        );
+    }
+    map_value(map)
 }
 
 fn tools(tools: &[Value]) -> MjValue {
@@ -533,44 +523,655 @@ fn from_value(value: &Value) -> MjValue {
     }
 }
 
-/// `tojson`, encoded with the crate's JSON writer.
-fn to_json(value: &MjValue) -> Option<String> {
-    if value.is_none() || value.is_undefined() {
-        return Some("null".to_string());
-    }
-    if let Some(text) = value.as_str() {
-        return Some(format!("\"{}\"", escape(text)));
-    }
-    if value.kind() == minijinja::value::ValueKind::Bool {
-        return Some(value.is_true().to_string());
-    }
-    if let Some(number) = value.as_i64() {
-        return crate::template::value::json_number(number as f64).ok();
-    }
-    if let Ok(number) = f64::try_from(value.clone()) {
-        return crate::template::value::json_number(number).ok();
-    }
-    if let Ok(items) = value.try_iter() {
-        let rendered: Vec<String> = items.filter_map(|item| to_json(&item)).collect();
-        return Some(format!("[{}]", rendered.join(",")));
-    }
-    None
+/// Maximum spaces per indentation level allowed by `tojson(indent=N)`.
+const MAX_TOJSON_INDENT: usize = 64;
+
+struct JsonFormat {
+    sort_keys: bool,
+    ensure_ascii: bool,
+    item_sep: String,
+    key_sep: String,
+    indent: Option<usize>,
 }
 
-fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn parse_indent(value: Option<MjValue>) -> Result<Option<usize>, MjError> {
+    let Some(val) = value else {
+        return Ok(None);
+    };
+    if val.is_none() || val.is_undefined() {
+        return Ok(None);
+    }
+    if val.kind() == ValueKind::Bool {
+        return Ok(val.is_true().then_some(2));
+    }
+    if let Some(n) = val.as_i64() {
+        return Ok(Some(n.clamp(0, MAX_TOJSON_INDENT as i64) as usize));
+    }
+    if let Ok(n) = u64::try_from(val.clone()) {
+        return Ok(Some(n.min(MAX_TOJSON_INDENT as u64) as usize));
+    }
+    Err(MjError::new(
+        ErrorKind::InvalidOperation,
+        "tojson indent must be an integer or none",
+    ))
+}
+
+fn parse_separators(value: Option<MjValue>, has_indent: bool) -> Result<(String, String), MjError> {
+    let Some(val) = value else {
+        let item_sep = if has_indent { "," } else { ", " };
+        return Ok((item_sep.to_string(), ": ".to_string()));
+    };
+    if val.is_none() || val.is_undefined() {
+        let item_sep = if has_indent { "," } else { ", " };
+        return Ok((item_sep.to_string(), ": ".to_string()));
+    }
+    let items: Vec<MjValue> = val
+        .try_iter()
+        .map_err(|_| {
+            MjError::new(
+                ErrorKind::InvalidOperation,
+                "tojson separators must be a 2-tuple",
+            )
+        })?
+        .collect();
+    if items.len() != 2 {
+        return Err(MjError::new(
+            ErrorKind::InvalidOperation,
+            "tojson separators must have 2 elements",
+        ));
+    }
+    let item_sep = items[0].as_str().ok_or_else(|| {
+        MjError::new(
+            ErrorKind::InvalidOperation,
+            "tojson separator must be a string",
+        )
+    })?;
+    let key_sep = items[1].as_str().ok_or_else(|| {
+        MjError::new(
+            ErrorKind::InvalidOperation,
+            "tojson separator must be a string",
+        )
+    })?;
+    Ok((item_sep.to_string(), key_sep.to_string()))
+}
+
+fn tojson_size_limit_err() -> MjError {
+    MjError::new(
+        ErrorKind::InvalidOperation,
+        "tojson output exceeded size limit",
+    )
+}
+
+fn push_capped(out: &mut String, text: &str) -> Result<(), MjError> {
+    let next = out
+        .len()
+        .checked_add(text.len())
+        .ok_or_else(tojson_size_limit_err)?;
+    if next > MAX_RENDERED_BYTES {
+        return Err(tojson_size_limit_err());
+    }
+    out.push_str(text);
+    Ok(())
+}
+
+fn push_spaces_capped(out: &mut String, count: usize) -> Result<(), MjError> {
+    let next = out
+        .len()
+        .checked_add(count)
+        .ok_or_else(tojson_size_limit_err)?;
+    if next > MAX_RENDERED_BYTES {
+        return Err(tojson_size_limit_err());
+    }
+    for _ in 0..count {
+        out.push(' ');
+    }
+    Ok(())
+}
+
+/// `tojson`, encoding maps, sequences, strings, numbers, bools, and nulls
+/// while enforcing [`MAX_RENDERED_BYTES`].
+fn to_json(value: &MjValue, fmt: &JsonFormat) -> Result<String, MjError> {
+    let mut out = String::new();
+    write_json_value(value, fmt, 0, &mut out)?;
+    Ok(out)
+}
+
+fn write_json_value(
+    value: &MjValue,
+    fmt: &JsonFormat,
+    depth: usize,
+    out: &mut String,
+) -> Result<(), MjError> {
+    if depth > MAX_TEMPLATE_RECURSION {
+        return Err(MjError::new(
+            ErrorKind::InvalidOperation,
+            "tojson exceeded maximum nesting depth",
+        ));
+    }
+    match value.kind() {
+        ValueKind::Undefined | ValueKind::None => push_capped(out, "null"),
+        ValueKind::Bool => push_capped(out, if value.is_true() { "true" } else { "false" }),
+        ValueKind::Number => {
+            let rendered = if let Some(number) = value.as_i64() {
+                number.to_string()
+            } else if let Ok(number) = u64::try_from(value.clone()) {
+                number.to_string()
+            } else if let Ok(number) = f64::try_from(value.clone()) {
+                crate::template::value::json_number(number)
+                    .map_err(|_| MjError::new(ErrorKind::InvalidOperation, "tojson"))?
+            } else {
+                return Err(MjError::new(ErrorKind::InvalidOperation, "tojson"));
+            };
+            push_capped(out, &rendered)
+        }
+        ValueKind::String => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| MjError::new(ErrorKind::InvalidOperation, "tojson"))?;
+            write_escaped_json_capped(text, fmt.ensure_ascii, out)
+        }
+        ValueKind::Map => {
+            let iter = value
+                .try_iter()
+                .map_err(|_| MjError::new(ErrorKind::InvalidOperation, "tojson"))?;
+            let mut entries: Vec<(String, MjValue)> = Vec::new();
+            for key in iter {
+                let item = value
+                    .get_item(&key)
+                    .map_err(|_| MjError::new(ErrorKind::InvalidOperation, "tojson"))?;
+                let key_str = key
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| key.to_string());
+                entries.push((key_str, item));
+            }
+            if fmt.sort_keys {
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            if entries.is_empty() {
+                return push_capped(out, "{}");
+            }
+            push_capped(out, "{")?;
+            let child_indent = fmt
+                .indent
+                .map(|n| depth.saturating_add(1).saturating_mul(n));
+            let close_indent = fmt.indent.map(|n| depth.saturating_mul(n));
+            for (i, (k, v)) in entries.iter().enumerate() {
+                if i > 0 {
+                    push_capped(out, &fmt.item_sep)?;
+                }
+                if let Some(pad) = child_indent {
+                    push_capped(out, "\n")?;
+                    push_spaces_capped(out, pad)?;
+                }
+                write_escaped_json_capped(k, fmt.ensure_ascii, out)?;
+                push_capped(out, &fmt.key_sep)?;
+                write_json_value(v, fmt, depth + 1, out)?;
+            }
+            if let Some(pad) = close_indent {
+                push_capped(out, "\n")?;
+                push_spaces_capped(out, pad)?;
+            }
+            push_capped(out, "}")
+        }
+        ValueKind::Seq | ValueKind::Iterable => {
+            let items: Vec<MjValue> = value
+                .try_iter()
+                .map_err(|_| MjError::new(ErrorKind::InvalidOperation, "tojson"))?
+                .collect();
+            if items.is_empty() {
+                return push_capped(out, "[]");
+            }
+            push_capped(out, "[")?;
+            let child_indent = fmt
+                .indent
+                .map(|n| depth.saturating_add(1).saturating_mul(n));
+            let close_indent = fmt.indent.map(|n| depth.saturating_mul(n));
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    push_capped(out, &fmt.item_sep)?;
+                }
+                if let Some(pad) = child_indent {
+                    push_capped(out, "\n")?;
+                    push_spaces_capped(out, pad)?;
+                }
+                write_json_value(item, fmt, depth + 1, out)?;
+            }
+            if let Some(pad) = close_indent {
+                push_capped(out, "\n")?;
+                push_spaces_capped(out, pad)?;
+            }
+            push_capped(out, "]")
+        }
+        _ => Err(MjError::new(ErrorKind::InvalidOperation, "tojson")),
+    }
+}
+
+fn write_escaped_json_capped(
+    text: &str,
+    ensure_ascii: bool,
+    out: &mut String,
+) -> Result<(), MjError> {
+    push_capped(out, "\"")?;
+    let mut scratch = String::new();
     for ch in text.chars() {
         match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+            '"' => push_capped(out, "\\\"")?,
+            '\\' => push_capped(out, "\\\\")?,
+            '\u{8}' => push_capped(out, "\\b")?,
+            '\u{c}' => push_capped(out, "\\f")?,
+            '\n' => push_capped(out, "\\n")?,
+            '\r' => push_capped(out, "\\r")?,
+            '\t' => push_capped(out, "\\t")?,
+            c if (c as u32) < 0x20 => {
+                scratch.clear();
+                let _ = write!(&mut scratch, "\\u{:04x}", c as u32);
+                push_capped(out, &scratch)?;
+            }
+            c if ensure_ascii && !c.is_ascii() => {
+                let mut units = [0u16; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    scratch.clear();
+                    let _ = write!(&mut scratch, "\\u{unit:04x}");
+                    push_capped(out, &scratch)?;
+                }
+            }
+            c => {
+                let mut buf = [0u8; 4];
+                push_capped(out, c.encode_utf8(&mut buf))?;
+            }
+        }
+    }
+    push_capped(out, "\"")
+}
+
+/// Python-compatible methods invoked by HuggingFace chat templates.
+fn unknown_method(
+    _state: &mut State<'_, '_>,
+    value: &MjValue,
+    method: &str,
+    args: &[MjValue],
+) -> Result<MjValue, MjError> {
+    match value.kind() {
+        ValueKind::String => {
+            let text = value.as_str().unwrap_or_default();
+            string_method(text, method, args)
+        }
+        ValueKind::Map => map_method(value, method, args),
+        ValueKind::Seq => seq_method(value, method, args),
+        _ => Err(MjError::from(ErrorKind::UnknownMethod)),
+    }
+}
+
+fn string_method(text: &str, method: &str, args: &[MjValue]) -> Result<MjValue, MjError> {
+    match method {
+        "startswith" => match_affix(text, args, false),
+        "endswith" => match_affix(text, args, true),
+        "split" => py_split(text, args, false),
+        "rsplit" => py_split(text, args, true),
+        "strip" => py_strip(text, args, true, true),
+        "lstrip" => py_strip(text, args, true, false),
+        "rstrip" => py_strip(text, args, false, true),
+        "replace" => py_replace(text, args),
+        "lower" if args.is_empty() => Ok(MjValue::from(text.to_lowercase())),
+        "upper" if args.is_empty() => Ok(MjValue::from(text.to_uppercase())),
+        "title" if args.is_empty() => Ok(MjValue::from(py_title(text))),
+        "find" => py_find(text, args),
+        "splitlines" => py_splitlines(text, args),
+        _ => Err(MjError::from(ErrorKind::UnknownMethod)),
+    }
+}
+
+fn match_affix(text: &str, args: &[MjValue], suffix: bool) -> Result<MjValue, MjError> {
+    let [needle] = args else {
+        return Err(MjError::new(
+            ErrorKind::InvalidOperation,
+            "startswith/endswith expects 1 argument",
+        ));
+    };
+    let matches_one = |affix: &str| {
+        if suffix {
+            text.ends_with(affix)
+        } else {
+            text.starts_with(affix)
+        }
+    };
+    if let Some(affix) = needle.as_str() {
+        return Ok(MjValue::from(matches_one(affix)));
+    }
+    if matches!(needle.kind(), ValueKind::Seq | ValueKind::Iterable) {
+        for item in needle.try_iter()? {
+            let Some(affix) = item.as_str() else {
+                return Err(MjError::new(
+                    ErrorKind::InvalidOperation,
+                    "startswith/endswith tuple elements must be strings",
+                ));
+            };
+            if matches_one(affix) {
+                return Ok(MjValue::from(true));
+            }
+        }
+        return Ok(MjValue::from(false));
+    }
+    Err(MjError::new(
+        ErrorKind::InvalidOperation,
+        "startswith/endswith argument must be a string or sequence of strings",
+    ))
+}
+
+fn py_split(text: &str, args: &[MjValue], from_right: bool) -> Result<MjValue, MjError> {
+    let (sep, maxsplit): (Option<&str>, i64) = match args {
+        [] => (None, -1),
+        [sep] => {
+            let s = if sep.is_none() || sep.is_undefined() {
+                None
+            } else {
+                Some(sep.as_str().ok_or_else(|| {
+                    MjError::new(
+                        ErrorKind::InvalidOperation,
+                        "split separator must be a string",
+                    )
+                })?)
+            };
+            (s, -1)
+        }
+        [sep, max] => {
+            let s = if sep.is_none() || sep.is_undefined() {
+                None
+            } else {
+                Some(sep.as_str().ok_or_else(|| {
+                    MjError::new(
+                        ErrorKind::InvalidOperation,
+                        "split separator must be a string",
+                    )
+                })?)
+            };
+            let n = max.as_i64().ok_or_else(|| {
+                MjError::new(ErrorKind::InvalidOperation, "maxsplit must be an integer")
+            })?;
+            (s, n)
+        }
+        _ => {
+            return Err(MjError::new(
+                ErrorKind::InvalidOperation,
+                "split accepts at most 2 arguments",
+            ));
+        }
+    };
+
+    if let Some(sep) = sep {
+        if sep.is_empty() {
+            return Err(MjError::new(ErrorKind::InvalidOperation, "empty separator"));
+        }
+        let parts: Vec<MjValue> = if maxsplit < 0 {
+            text.split(sep).map(MjValue::from).collect()
+        } else if from_right {
+            let mut v: Vec<MjValue> = text
+                .rsplitn((maxsplit as usize).saturating_add(1), sep)
+                .map(MjValue::from)
+                .collect();
+            v.reverse();
+            v
+        } else {
+            text.splitn((maxsplit as usize).saturating_add(1), sep)
+                .map(MjValue::from)
+                .collect()
+        };
+        return Ok(MjValue::from(parts));
+    }
+
+    if maxsplit < 0 {
+        let parts: Vec<MjValue> = text.split_whitespace().map(MjValue::from).collect();
+        return Ok(MjValue::from(parts));
+    }
+    let limit = maxsplit as usize;
+    if from_right {
+        let mut rest = text.trim_end();
+        if rest.is_empty() {
+            return Ok(MjValue::from(Vec::<MjValue>::new()));
+        }
+        let mut parts = Vec::new();
+        for _ in 0..limit {
+            let Some((ws_idx, ch)) = rest.char_indices().rev().find(|(_, c)| c.is_whitespace())
+            else {
+                break;
+            };
+            parts.push(MjValue::from(&rest[ws_idx + ch.len_utf8()..]));
+            rest = rest[..ws_idx].trim_end();
+            if rest.is_empty() {
+                break;
+            }
+        }
+        if !rest.is_empty() {
+            parts.push(MjValue::from(rest));
+        }
+        parts.reverse();
+        Ok(MjValue::from(parts))
+    } else {
+        let mut rest = text.trim_start();
+        if rest.is_empty() {
+            return Ok(MjValue::from(Vec::<MjValue>::new()));
+        }
+        let mut parts = Vec::new();
+        for _ in 0..limit {
+            let Some((ws_idx, _)) = rest.char_indices().find(|(_, c)| c.is_whitespace()) else {
+                break;
+            };
+            parts.push(MjValue::from(&rest[..ws_idx]));
+            rest = rest[ws_idx..].trim_start();
+            if rest.is_empty() {
+                break;
+            }
+        }
+        if !rest.is_empty() {
+            parts.push(MjValue::from(rest));
+        }
+        Ok(MjValue::from(parts))
+    }
+}
+
+fn py_strip(text: &str, args: &[MjValue], left: bool, right: bool) -> Result<MjValue, MjError> {
+    let chars: Option<&str> = match args {
+        [] => None,
+        [arg] if arg.is_none() || arg.is_undefined() => None,
+        [arg] => Some(arg.as_str().ok_or_else(|| {
+            MjError::new(
+                ErrorKind::InvalidOperation,
+                "strip argument must be a string",
+            )
+        })?),
+        _ => {
+            return Err(MjError::new(
+                ErrorKind::InvalidOperation,
+                "strip accepts at most 1 argument",
+            ));
+        }
+    };
+    let out = match (chars, left, right) {
+        (None, true, true) => text.trim(),
+        (None, true, false) => text.trim_start(),
+        (None, false, true) => text.trim_end(),
+        (Some(c), true, true) => text.trim_matches(|ch| c.contains(ch)),
+        (Some(c), true, false) => text.trim_start_matches(|ch| c.contains(ch)),
+        (Some(c), false, true) => text.trim_end_matches(|ch| c.contains(ch)),
+        (_, false, false) => text,
+    };
+    Ok(MjValue::from(out))
+}
+
+fn py_replace(text: &str, args: &[MjValue]) -> Result<MjValue, MjError> {
+    let (old, new, count): (&str, &str, Option<i64>) = match args {
+        [old, new] => (
+            old.as_str().ok_or_else(|| {
+                MjError::new(ErrorKind::InvalidOperation, "replace old must be a string")
+            })?,
+            new.as_str().ok_or_else(|| {
+                MjError::new(ErrorKind::InvalidOperation, "replace new must be a string")
+            })?,
+            None,
+        ),
+        [old, new, count] => (
+            old.as_str().ok_or_else(|| {
+                MjError::new(ErrorKind::InvalidOperation, "replace old must be a string")
+            })?,
+            new.as_str().ok_or_else(|| {
+                MjError::new(ErrorKind::InvalidOperation, "replace new must be a string")
+            })?,
+            Some(count.as_i64().ok_or_else(|| {
+                MjError::new(
+                    ErrorKind::InvalidOperation,
+                    "replace count must be an integer",
+                )
+            })?),
+        ),
+        _ => {
+            return Err(MjError::new(
+                ErrorKind::InvalidOperation,
+                "replace expects 2 or 3 arguments",
+            ));
+        }
+    };
+    let replaced = match count {
+        Some(n) if n >= 0 => text.replacen(old, new, n as usize),
+        _ => text.replace(old, new),
+    };
+    Ok(MjValue::from(replaced))
+}
+
+fn py_title(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_cased = false;
+    for ch in text.chars() {
+        if ch.is_alphabetic() {
+            if prev_cased {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            } else {
+                for uc in ch.to_uppercase() {
+                    out.push(uc);
+                }
+            }
+            prev_cased = true;
+        } else {
+            out.push(ch);
+            prev_cased = false;
         }
     }
     out
+}
+
+fn py_find(text: &str, args: &[MjValue]) -> Result<MjValue, MjError> {
+    let [sub] = args else {
+        return Err(MjError::new(
+            ErrorKind::InvalidOperation,
+            "find expects 1 argument",
+        ));
+    };
+    let sub = sub.as_str().ok_or_else(|| {
+        MjError::new(
+            ErrorKind::InvalidOperation,
+            "find argument must be a string",
+        )
+    })?;
+    let pos = text
+        .find(sub)
+        .map(|byte_idx| text[..byte_idx].chars().count() as i64)
+        .unwrap_or(-1);
+    Ok(MjValue::from(pos))
+}
+
+fn py_splitlines(text: &str, args: &[MjValue]) -> Result<MjValue, MjError> {
+    let keepends = match args {
+        [] => false,
+        [arg] => arg.is_true(),
+        _ => {
+            return Err(MjError::new(
+                ErrorKind::InvalidOperation,
+                "splitlines accepts at most 1 argument",
+            ));
+        }
+    };
+    let mut lines = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            let next = if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i + 2
+            } else {
+                i + 1
+            };
+            let end = if keepends { next } else { i };
+            lines.push(MjValue::from(&text[start..end]));
+            start = next;
+            i = next;
+        } else if bytes[i] == b'\n' {
+            let next = i + 1;
+            let end = if keepends { next } else { i };
+            lines.push(MjValue::from(&text[start..end]));
+            start = next;
+            i = next;
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        lines.push(MjValue::from(&text[start..]));
+    }
+    Ok(MjValue::from(lines))
+}
+
+fn map_method(value: &MjValue, method: &str, args: &[MjValue]) -> Result<MjValue, MjError> {
+    match (method, args) {
+        ("get", [key]) => match value.get_item(key) {
+            Ok(v) if !v.is_undefined() => Ok(v),
+            _ => Ok(MjValue::from(())),
+        },
+        ("get", [key, fallback]) => match value.get_item(key) {
+            Ok(v) if !v.is_undefined() => Ok(v),
+            _ => Ok(fallback.clone()),
+        },
+        ("keys", []) => Ok(MjValue::from_iter(value.try_iter()?)),
+        ("values", []) => {
+            let mut vals = Vec::new();
+            for key in value.try_iter()? {
+                vals.push(value.get_item(&key)?);
+            }
+            Ok(MjValue::from(vals))
+        }
+        ("items", []) => {
+            let mut pairs = Vec::new();
+            for key in value.try_iter()? {
+                let item = value.get_item(&key)?;
+                pairs.push((key, item));
+            }
+            Ok(MjValue::from_iter(pairs))
+        }
+        _ => Err(MjError::from(ErrorKind::UnknownMethod)),
+    }
+}
+
+fn seq_method(value: &MjValue, method: &str, args: &[MjValue]) -> Result<MjValue, MjError> {
+    match (method, args) {
+        ("copy", []) => {
+            let items: Vec<MjValue> = value.try_iter()?.collect();
+            Ok(MjValue::from(items))
+        }
+        ("index", [target]) => {
+            for (i, item) in value.try_iter()?.enumerate() {
+                if item == *target {
+                    return Ok(MjValue::from(i as i64));
+                }
+            }
+            Err(MjError::new(
+                ErrorKind::InvalidOperation,
+                "value is not in list",
+            ))
+        }
+        _ => Err(MjError::from(ErrorKind::UnknownMethod)),
+    }
 }
 
 #[cfg(test)]
@@ -733,5 +1334,131 @@ mod tests {
         for (level, float) in LEVELS {
             assert_eq!(float_level(float), level, "{level} -> {float} -> ?");
         }
+    }
+
+    #[test]
+    fn tojson_renders_maps_and_kwargs() {
+        let mut inner = BTreeMap::new();
+        inner.insert("b".to_string(), Value::Number(2.0));
+        inner.insert("a".to_string(), Value::String("café 🚀".to_string()));
+        let tools = vec![Value::Object(inner)];
+
+        // Default Python separators on ContextMap (not a key array!).
+        let mut options = opts("{{ tools[0] | tojson }}");
+        options.tools = &tools;
+        assert_eq!(
+            render(&options).expect("default tojson"),
+            r#"{"a": "café 🚀", "b": 2}"#
+        );
+
+        // Compact separators + sort_keys + ensure_ascii + extra harmless kwarg on dict literal.
+        let tpl = r#"{{ {"z": 1, "a": "é"} | tojson(sort_keys=true, ensure_ascii=true, separators=(",", ":"), allow_nan=false) }}"#;
+        let options = opts(tpl);
+        assert_eq!(
+            render(&options).expect("compact ascii tojson"),
+            r#"{"a":"\u00e9","z":1}"#
+        );
+
+        // Pretty indent.
+        let tpl = r#"{{ {"a": [1, 2]} | tojson(indent=2) }}"#;
+        assert_eq!(
+            render(&opts(tpl)).expect("indented tojson"),
+            "{\n  \"a\": [\n    1,\n    2\n  ]\n}"
+        );
+    }
+
+    #[test]
+    fn python_string_map_and_seq_methods_work() {
+        let tpl = concat!(
+            "{{ 'hello world'.startswith(('hi', 'hel')) }}|",
+            "{{ 'hello world'.endswith(('x', 'rld')) }}|",
+            "{{ '  a  b  c  '.split(none, 1) | join('/') }}|",
+            "{{ '  a  b  c  '.rsplit(none, 1) | join('/') }}|",
+            "{{ 'a:b:c'.rsplit(':', 1) | join('/') }}|",
+            "{{ 'xxhelloxx'.strip('x') }}|",
+            "{{ 'xxhelloxx'.lstrip('x') }}|",
+            "{{ 'xxhelloxx'.rstrip('x') }}|",
+            "{{ 'a-b-b'.replace('b', 'c', 1) }}|",
+            "{{ 'HeLLo'.lower() }}|",
+            "{{ 'HeLLo'.upper() }}|",
+            "{{ 'hello world'.title() }}|",
+            "{{ 'héllo'.find('l') }}|",
+            "{{ 'a\\r\\nb\\n'.splitlines() | join(',') }}|",
+            "{% set d = {'k': 1, 'm': 2} %}",
+            "{{ d.get('k') }}:{{ d.get('missing', 9) }}:{{ d.keys() | sort | join(',') }}:{{ d.values() | sort | join(',') }}|",
+            "{% set items = ['x', 'y', 'z'] %}",
+            "{{ items.copy() | join('') }}:{{ items.index('y') }}"
+        );
+        let out = render(&opts(tpl)).expect("py methods");
+        assert_eq!(
+            out,
+            "True|True|a/b  c  |  a  b/c|a:b/c|hello|helloxx|xxhello|a-c-b|hello|HELLO|Hello World|2|a,b|1:9:k,m:1,2|xyz:1"
+        );
+    }
+
+    #[test]
+    fn reasoning_content_is_exposed_only_when_non_empty() {
+        let messages = vec![
+            Message {
+                role: "assistant".to_string(),
+                content: Some(Value::String("answer".to_string())),
+                reasoning_content: Some("step by step".to_string()),
+                ..Default::default()
+            },
+            Message {
+                role: "assistant".to_string(),
+                content: Some(Value::String("plain".to_string())),
+                reasoning_content: Some(String::new()),
+                ..Default::default()
+            },
+        ];
+        let tpl = "{% for m in messages %}{% if m.reasoning_content is defined %}[{{ m.reasoning_content }}]{% else %}[none]{% endif %}{% endfor %}";
+        let mut options = opts(tpl);
+        options.messages = &messages;
+        assert_eq!(render(&options).expect("render"), "[step by step][none]");
+    }
+
+    #[test]
+    fn dict_get_missing_returns_none() {
+        assert_eq!(
+            render(&opts("{{ {}.get('missing') is none }}")).expect("dict get"),
+            "True"
+        );
+        let messages = vec![Message {
+            role: "tool".to_string(),
+            content: None,
+            ..Default::default()
+        }];
+        let mut options = opts("{{ messages[0].get('content') is none }}");
+        options.messages = &messages;
+        assert_eq!(render(&options).expect("message get"), "True");
+    }
+
+    #[test]
+    fn tojson_huge_indent_is_clamped_without_oom() {
+        let out = render(&opts(
+            r#"{{ {"a": 1} | tojson(indent=9223372036854775807) }}"#,
+        ))
+        .expect("clamped indent must succeed cleanly");
+        let pad = " ".repeat(MAX_TOJSON_INDENT);
+        assert_eq!(out, format!("{{\n{pad}\"a\": 1\n}}"));
+    }
+
+    #[test]
+    fn tojson_output_size_limit_is_enforced() {
+        // 10 MiB of `"` expands to 20 MiB of `\"`, exceeding `MAX_RENDERED_BYTES`
+        // (16 MiB) inside `to_json` with minimal Jinja fuel use.
+        let messages = vec![Message {
+            role: "user".to_string(),
+            content: Some(Value::String("\"".repeat(10 * 1024 * 1024))),
+            ..Default::default()
+        }];
+        let mut options = opts("{{ messages[0].content | tojson }}");
+        options.messages = &messages;
+        let err = render(&options).expect_err("oversized tojson must fail cleanly");
+        assert!(
+            err.to_string().contains("size limit"),
+            "expected size limit error: {err}"
+        );
     }
 }

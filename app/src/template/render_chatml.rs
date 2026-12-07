@@ -3,7 +3,7 @@
 use crate::template::error::{ChatMlError, RenderError};
 use crate::template::render::RenderResult;
 use crate::template::render::write_disabled_thinking;
-use crate::template::types::{Message, RenderOptions};
+use crate::template::types::{Message, RenderOptions, ToolCall};
 use crate::template::value::{Value, json_string};
 
 const THINK_CLOSE: &str = "</think>";
@@ -65,8 +65,10 @@ pub(crate) fn render_chatml(opts: &RenderOptions<'_>) -> RenderResult {
         b.push_str(&m.role);
         b.push('\n');
 
+        let is_assistant_with_tools = m.role == "assistant" && !m.tool_calls.is_empty();
         let mut text = String::new();
         match m.content.as_ref() {
+            None | Some(Value::Null) if is_assistant_with_tools => {}
             Some(Value::String(s)) => text.push_str(s),
             Some(Value::Array(items)) => {
                 // Image and video blocks become LFM3-VL markers, text blocks
@@ -114,6 +116,13 @@ pub(crate) fn render_chatml(opts: &RenderOptions<'_>) -> RenderResult {
             text = text[cut + THINK_CLOSE.len()..].trim().to_string();
         }
         b.push_str(&text);
+        if is_assistant_with_tools {
+            if !text.is_empty() {
+                b.push('\n');
+            }
+            write_chatml_tool_calls(&mut b, &m.tool_calls)
+                .map_err(|e| RenderError::ChatMl(ChatMlError::ToolToJson(e)))?;
+        }
         b.push_str("<|im_end|>\n");
     }
 
@@ -140,4 +149,35 @@ fn json_or_null(value: Option<&Value>) -> Result<String, crate::template::value:
         Some(value) => json_string(value),
         None => Ok("null".to_string()),
     }
+}
+
+/// Renders assistant tool calls in ChatML/LFM2 call-list form:
+/// `<|tool_call_start|>[name(k=v, ...)]<|tool_call_end|>`.
+fn write_chatml_tool_calls(
+    b: &mut String,
+    calls: &[ToolCall],
+) -> Result<(), crate::template::value::JsonError> {
+    b.push_str("<|tool_call_start|>[");
+    for (i, call) in calls.iter().enumerate() {
+        if i > 0 {
+            b.push_str(", ");
+        }
+        b.push_str(&call.function.name);
+        b.push('(');
+        if let Some(Value::Object(map)) = call.function.arguments.as_ref() {
+            for (j, (key, value)) in map.iter().enumerate() {
+                if j > 0 {
+                    b.push_str(", ");
+                }
+                b.push_str(key);
+                b.push('=');
+                b.push_str(&json_string(value)?);
+            }
+        } else if let Some(Value::String(raw)) = call.function.arguments.as_ref() {
+            b.push_str(raw);
+        }
+        b.push(')');
+    }
+    b.push_str("]<|tool_call_end|>");
+    Ok(())
 }

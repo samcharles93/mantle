@@ -58,6 +58,10 @@ pub struct Output {
     hide_thinking: bool,
     /// Framing tokens to strip, for example: `<|message_model|>`.
     framing: Vec<String>,
+    /// Trailing partial framing prefix held across answer chunks.
+    content_framing_pending: String,
+    /// Trailing partial framing prefix held across reasoning chunks.
+    reasoning_framing_pending: String,
     /// When the thinking block opened.
     thinking: Option<Instant>,
     /// Tokens in the open thinking block, for its status line.
@@ -80,6 +84,8 @@ impl Output {
             stats: Stats::Full,
             hide_thinking: quiet(),
             framing: Vec::new(),
+            content_framing_pending: String::new(),
+            reasoning_framing_pending: String::new(),
             thinking: None,
             thinking_tokens: 0,
             thought_total: 0,
@@ -113,56 +119,77 @@ impl Output {
 
     /// `text` with every framing token removed.
     pub fn unframed<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
-        if self.framing.is_empty()
-            || !self
-                .framing
-                .iter()
-                .any(|token| text.contains(token.as_str()))
-        {
-            return std::borrow::Cow::Borrowed(text);
-        }
-        let mut cleaned = text.to_string();
-        for token in &self.framing {
-            if cleaned.contains(token.as_str()) {
-                cleaned = cleaned.replace(token.as_str(), "");
-            }
-        }
-        std::borrow::Cow::Owned(cleaned)
+        strip_framing_tokens(&self.framing, text)
     }
 
     /// Writes answer text to stdout, minus framing tokens. The first call
     /// closes the thinking block.
     pub fn content(&mut self, text: &str) {
         self.end_thinking();
-        let text = self.unframed(text);
-        if let Some(filter) = self.tool_filter.as_mut() {
-            let safe = filter.push(&text);
-            self.write_answer(&safe);
+        let safe = if let Some(filter) = self.tool_filter.as_mut() {
+            filter.push(text)
         } else {
-            self.write_answer(&text);
-        }
+            text.to_string()
+        };
+        let cleaned = push_framing(&self.framing, &mut self.content_framing_pending, &safe);
+        let _ = self.write_answer(&cleaned);
     }
 
-    /// Flushes any tail held back by the tool-call stream filter.
+    /// Flushes any tail held back by the tool-call stream filter or framing
+    /// prefix holdback.
     pub fn finish_content(&mut self) {
         if let Some(filter) = self.tool_filter.as_mut() {
             let tail = filter.flush();
-            self.write_answer(&tail);
+            let cleaned = push_framing(&self.framing, &mut self.content_framing_pending, &tail);
+            let _ = self.write_answer(&cleaned);
+        }
+        let framing_tail = flush_framing(&self.framing, &mut self.content_framing_pending);
+        let _ = self.write_answer(&framing_tail);
+    }
+
+    /// Prints any text held back by the tool-call stream filter to stdout
+    /// (with framing tokens stripped), clears the suppressed buffer, and
+    /// returns `true` if any non-empty text was printed.
+    pub fn flush_suppressed(&mut self) -> bool {
+        let Some(filter) = self.tool_filter.as_mut() else {
+            return false;
+        };
+        let suppressed = filter.take_suppressed();
+        if suppressed.is_empty() {
+            return false;
+        }
+        let mut cleaned = push_framing(
+            &self.framing,
+            &mut self.content_framing_pending,
+            &suppressed,
+        );
+        cleaned.push_str(&flush_framing(
+            &self.framing,
+            &mut self.content_framing_pending,
+        ));
+        self.write_answer(&cleaned)
+    }
+
+    /// Discards held-back suppressed tool-call text without printing it.
+    pub fn clear_suppressed(&mut self) {
+        if let Some(filter) = self.tool_filter.as_mut() {
+            filter.clear_suppressed();
         }
     }
 
-    fn write_answer(&mut self, text: &str) {
+    fn write_answer(&mut self, text: &str) -> bool {
         // Blank lines a model leaves after its thinking block are not answer.
         let text = match self.answered {
             true => text,
             false => text.trim_start_matches(['\n', '\r']),
         };
         if text.is_empty() {
-            return;
+            return false;
         }
         self.answered = true;
         print!("{text}");
         let _ = std::io::stdout().flush();
+        true
     }
 
     /// Writes reasoning text to stderr.
@@ -173,7 +200,14 @@ impl Output {
         if self.hide_thinking {
             return;
         }
-        let text = self.unframed(text);
+        let text = push_framing(&self.framing, &mut self.reasoning_framing_pending, text);
+        self.write_reasoning(&text);
+    }
+
+    fn write_reasoning(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
         let mut err = std::io::stderr();
         let _ = match self.colour {
             true => write!(err, "{DIM}{text}{RESET}"),
@@ -188,9 +222,11 @@ impl Output {
             return;
         };
         let tokens = std::mem::take(&mut self.thinking_tokens);
+        let tail = flush_framing(&self.framing, &mut self.reasoning_framing_pending);
         if self.hide_thinking {
             return;
         }
+        self.write_reasoning(&tail);
         if let Some(block) = thought_block(tokens, started.elapsed().as_secs_f64()) {
             let _ = write!(std::io::stderr(), "{block}");
             let _ = std::io::stderr().flush();
@@ -220,6 +256,79 @@ impl Output {
     pub fn thought_tokens(&self) -> usize {
         self.thought_total
     }
+}
+
+/// Strips all non-empty framing tokens from `text`.
+fn strip_framing_tokens<'a>(framing: &[String], text: &'a str) -> std::borrow::Cow<'a, str> {
+    if framing.is_empty()
+        || !framing
+            .iter()
+            .any(|token| !token.is_empty() && text.contains(token.as_str()))
+    {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut cleaned = text.to_string();
+    loop {
+        let mut changed = false;
+        for token in framing {
+            if !token.is_empty() && cleaned.contains(token.as_str()) {
+                cleaned = cleaned.replace(token.as_str(), "");
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    std::borrow::Cow::Owned(cleaned)
+}
+
+/// Stateful chunk framing filter: strips complete framing tokens and holds back
+/// any trailing proper prefix of a framing token until the next chunk arrives.
+fn push_framing(framing: &[String], pending: &mut String, chunk: &str) -> String {
+    if framing.is_empty() {
+        return chunk.to_string();
+    }
+    if chunk.is_empty() {
+        return String::new();
+    }
+    pending.push_str(chunk);
+    if let std::borrow::Cow::Owned(cleaned) = strip_framing_tokens(framing, pending) {
+        *pending = cleaned;
+    }
+    let hold = trailing_framing_prefix_len(pending, framing);
+    let emit_len = pending.len() - hold;
+    if emit_len == 0 {
+        return String::new();
+    }
+    let out = pending[..emit_len].to_string();
+    pending.drain(..emit_len);
+    out
+}
+
+fn flush_framing(framing: &[String], pending: &mut String) -> String {
+    if pending.is_empty() {
+        return String::new();
+    }
+    let tail = std::mem::take(pending);
+    strip_framing_tokens(framing, &tail).into_owned()
+}
+
+fn trailing_framing_prefix_len(s: &str, framing: &[String]) -> usize {
+    let mut best = 0usize;
+    for token in framing {
+        let max_check = token.len().saturating_sub(1).min(s.len());
+        for len in (1..=max_check).rev() {
+            if len <= best {
+                break;
+            }
+            if s.is_char_boundary(s.len() - len) && token.starts_with(&s[s.len() - len..]) {
+                best = len;
+                break;
+            }
+        }
+    }
+    best
 }
 
 /// Returns the status line that closes a thinking block, or `None` if the
@@ -289,24 +398,65 @@ pub fn tool_result(name: &str, brief: &str, is_error: bool) {
     }
 }
 
-/// Prompts on stderr to confirm running a tool call (`--confirm`).
-pub fn confirm_tool(summary: &str) -> bool {
-    let mut stderr = std::io::stderr();
-    let _ = write!(stderr, "  ⚙ {summary} — run? [y/N] ");
-    let _ = stderr.flush();
-    let mut line = String::new();
-    let read_ok = std::fs::File::open("/dev/tty")
-        .ok()
-        .and_then(|tty| {
-            let mut reader = std::io::BufReader::new(tty);
-            std::io::BufRead::read_line(&mut reader, &mut line).ok()
-        })
-        .or_else(|| std::io::stdin().read_line(&mut line).ok())
-        .is_some();
-    if !read_ok {
-        return false;
+/// Result of prompting the user to confirm a tool call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmOutcome {
+    Yes,
+    No,
+    Eof,
+}
+
+fn format_confirm_prompt(summary: &str, is_tty: bool) -> String {
+    if is_tty {
+        format!("  ⚙ {summary} — run? [y/N] ")
+    } else {
+        format!("tool: {summary} — run? [y/N] ")
     }
-    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn confirm_tool_with_io(
+    summary: &str,
+    is_tty: bool,
+    reader: &mut dyn std::io::BufRead,
+    writer: &mut dyn Write,
+) -> ConfirmOutcome {
+    let prompt = format_confirm_prompt(summary, is_tty);
+    let _ = write!(writer, "{prompt}");
+    let _ = writer.flush();
+    let mut line = String::new();
+    let outcome = match reader.read_line(&mut line) {
+        Ok(0) | Err(_) => ConfirmOutcome::Eof,
+        Ok(_) => {
+            if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                ConfirmOutcome::Yes
+            } else {
+                ConfirmOutcome::No
+            }
+        }
+    };
+    if outcome == ConfirmOutcome::Eof {
+        let _ = writeln!(writer);
+        let _ = writer.flush();
+    }
+    outcome
+}
+
+/// Prompts on stderr to confirm running a tool call (`--confirm`),
+/// distinguishing an explicit decline from EOF / Ctrl-D.
+pub fn confirm_tool_checked(summary: &str) -> ConfirmOutcome {
+    let mut stderr = std::io::stderr();
+    let is_tty = stderr.is_terminal();
+    match std::fs::File::open("/dev/tty") {
+        Ok(tty) => {
+            let mut reader = std::io::BufReader::new(tty);
+            confirm_tool_with_io(summary, is_tty, &mut reader, &mut stderr)
+        }
+        Err(_) => {
+            let stdin = std::io::stdin();
+            let mut reader = stdin.lock();
+            confirm_tool_with_io(summary, is_tty, &mut reader, &mut stderr)
+        }
+    }
 }
 
 /// A horizontal rule above the footer.
@@ -606,5 +756,74 @@ mod tests {
         for line in render_summary(&sample(), true).lines() {
             assert_eq!(line, line.trim_end(), "trailing space in {line:?}");
         }
+    }
+
+    #[test]
+    fn split_framing_tokens_never_leak_across_chunks() {
+        let framing = vec![
+            "<|message_model|>".to_string(),
+            "<|content_text|>".to_string(),
+            "<|end_message|>".to_string(),
+        ];
+        let mut pending = String::new();
+        let mut out = String::new();
+        for chunk in [
+            "<|mes",
+            "sage_model|><|con",
+            "tent_text|>Hello <",
+            "world<|end_",
+            "message|>",
+        ] {
+            out.push_str(&push_framing(&framing, &mut pending, chunk));
+        }
+        out.push_str(&flush_framing(&framing, &mut pending));
+        assert_eq!(out, "Hello <world");
+    }
+
+    #[test]
+    fn suppressed_buffer_can_be_flushed_or_cleared() {
+        let mut out = Output::detect()
+            .with_framing(vec!["<|message_model|>".to_string()])
+            .with_tool_filter(true);
+        out.content("<tool_call>not a valid call</tool_call>");
+        out.finish_content();
+        assert!(out.flush_suppressed());
+        assert!(!out.flush_suppressed());
+
+        let mut cleared = Output::detect().with_tool_filter(true);
+        cleared.content("<tool_call>{}</tool_call>");
+        cleared.finish_content();
+        cleared.clear_suppressed();
+        assert!(!cleared.flush_suppressed());
+    }
+
+    #[test]
+    fn confirm_prompt_uses_plain_when_not_tty_and_emits_newline_on_eof() {
+        let mut writer = Vec::new();
+        let mut reader = std::io::Cursor::new(b"");
+        let eof = confirm_tool_with_io("read Cargo.toml", false, &mut reader, &mut writer);
+        assert_eq!(eof, ConfirmOutcome::Eof);
+        assert_eq!(
+            String::from_utf8(writer).unwrap(),
+            "tool: read Cargo.toml — run? [y/N] \n"
+        );
+
+        let mut tty_writer = Vec::new();
+        let mut yes_reader = std::io::Cursor::new(b"yes\n");
+        let yes = confirm_tool_with_io("ls src", true, &mut yes_reader, &mut tty_writer);
+        assert_eq!(yes, ConfirmOutcome::Yes);
+        assert_eq!(
+            String::from_utf8(tty_writer).unwrap(),
+            "  ⚙ ls src — run? [y/N] "
+        );
+
+        let mut no_writer = Vec::new();
+        let mut no_reader = std::io::Cursor::new(b"n\n");
+        let no = confirm_tool_with_io("ls src", false, &mut no_reader, &mut no_writer);
+        assert_eq!(no, ConfirmOutcome::No);
+        assert_eq!(
+            String::from_utf8(no_writer).unwrap(),
+            "tool: ls src — run? [y/N] "
+        );
     }
 }

@@ -55,6 +55,7 @@ impl ThinkTags {
     pub fn for_arch(arch: &str) -> Self {
         match arch.trim().to_ascii_lowercase().as_str() {
             "inkling2_loop" | "inkling2" => Self::new("<|content_thinking|>", "<|end_message|>"),
+            "gemma4" => Self::new("<|channel>thought", "<channel|>"),
             _ => Self::chatml(),
         }
     }
@@ -302,10 +303,7 @@ fn find_tag(hay: &str, tag: &str) -> Option<(usize, usize)> {
 /// non-ASCII characters whose simple lowercase is an ASCII letter in the tags
 /// used here.
 fn tag_char_matches(c: char, t: char) -> bool {
-    if c.is_ascii() {
-        return c.to_ascii_lowercase() == t;
-    }
-    false
+    c.is_ascii() && t.is_ascii() && c.eq_ignore_ascii_case(&t)
 }
 
 /// Longest suffix of `text` that is a proper prefix of `tag`, byte-based and
@@ -326,7 +324,7 @@ fn suffix_matches(suffix: &[u8], tag_prefix: &[u8]) -> bool {
         && suffix
             .iter()
             .zip(tag_prefix)
-            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
 #[cfg(test)]
@@ -377,7 +375,37 @@ mod tests {
             ThinkTags::for_arch("inkling2_loop").open,
             "<|content_thinking|>"
         );
+        assert_eq!(
+            ThinkTags::for_arch("gemma4"),
+            ThinkTags::new("<|channel>thought", "<channel|>")
+        );
         assert_eq!(ThinkTags::for_arch("lfm3").open, "<think>");
+    }
+
+    #[test]
+    fn gemma4_splits_thought_channel_across_chunks_and_prompt_open() {
+        let tags = ThinkTags::for_arch("gemma4");
+        let mut s = Splitter::with_tags(tags.clone());
+        let mut deltas = Vec::new();
+        for chunk in [
+            "<|chan",
+            "nel>thought\nchecking files",
+            "<chan",
+            "nel|>Here is the answer.",
+        ] {
+            deltas.extend(s.push(chunk));
+        }
+        deltas.extend(s.flush());
+        assert_eq!(s.result().reasoning, "\nchecking files");
+        assert_eq!(s.result().content, "Here is the answer.");
+
+        let mut opened = Splitter::with_tags(tags);
+        opened.start_inside_thinking();
+        let d2 = opened.push("plan<channel|>done");
+        assert_eq!(
+            kinds(&d2),
+            vec![(DeltaKind::Reasoning, "plan"), (DeltaKind::Content, "done"),]
+        );
     }
 
     #[test]

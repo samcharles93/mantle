@@ -11,7 +11,7 @@ pub fn schema_for(tool: ToolName) -> Value {
     match tool {
         ToolName::Read => function_tool(
             "read",
-            "Read the contents of a text file. Output is truncated to 2000 lines or 50 KiB. Use offset and limit to read large files in chunks.",
+            "Read the contents of a text file (up to 16 MiB). Output is truncated to 2000 lines or 50 KiB. Use offset and limit to read large files in chunks.",
             &[
                 (
                     "path",
@@ -92,7 +92,7 @@ pub fn schema_for(tool: ToolName) -> Value {
         ),
         ToolName::Find => function_tool(
             "find",
-            "Find files and directories matching a glob pattern. Returns sorted relative paths, truncated to 1000 results or 50 KiB.",
+            "Find files and directories matching a glob pattern (skips .git, target, and node_modules unless named in the pattern or path). Returns sorted paths relative to the working directory, truncated to 1000 results or 50 KiB.",
             &[
                 (
                     "pattern",
@@ -120,7 +120,7 @@ pub fn schema_for(tool: ToolName) -> Value {
         ),
         ToolName::Ls => function_tool(
             "ls",
-            "List files and directories in a path, sorted alphabetically with '/' suffix on directories.",
+            "List files and directories in a path, sorted alphabetically with '/' suffix on directories. Output is truncated to 500 entries or 50 KiB.",
             &[
                 (
                     "path",
@@ -221,12 +221,20 @@ mod tests {
                 fn_obj.get("name").and_then(Value::as_str),
                 Some(tool.as_str())
             );
-            assert!(
-                fn_obj
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .is_some_and(|d| !d.is_empty())
-            );
+            let desc = fn_obj
+                .get("description")
+                .and_then(Value::as_str)
+                .expect("description");
+            assert!(!desc.is_empty());
+            match tool {
+                ToolName::Read => assert!(desc.contains("16 MiB"), "{desc}"),
+                ToolName::Ls => assert!(desc.contains("50 KiB"), "{desc}"),
+                ToolName::Find => {
+                    assert!(desc.contains(".git"), "{desc}");
+                    assert!(desc.contains("working directory"), "{desc}");
+                }
+                ToolName::Grep => assert!(desc.contains("50 KiB"), "{desc}"),
+            }
             let params = fn_obj.get("parameters").expect("parameters");
             assert_eq!(params.get("type").and_then(Value::as_str), Some("object"));
             assert!(

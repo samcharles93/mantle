@@ -194,8 +194,8 @@ fn write_mistral_assistant(
         let arg_str = match call.function.arguments.as_ref() {
             Some(Value::String(s)) if s.is_empty() => "{}".to_string(),
             Some(Value::String(s)) => s.clone(),
+            None | Some(Value::Null) => "{}".to_string(),
             Some(other) => json_string(other).map_err(Mistral3Error::ToolArgsToJson)?,
-            None => "null".to_string(),
         };
         b.push_str("[TOOL_CALLS]");
         b.push_str(&call.function.name);

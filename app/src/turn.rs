@@ -390,9 +390,16 @@ pub(crate) struct Outcome {
     pub answer: String,
     /// The reply content before framing tokens were stripped, for tool-call parsing.
     pub raw_answer: String,
+    /// The reasoning text accumulated during this turn.
+    pub reasoning: String,
     /// Why generation stopped.
     pub stopped: Stop,
     pub summary: RunSummary,
+}
+
+fn prompt_starts_inside_thinking(prompt: &str, tags: &ThinkTags) -> bool {
+    let open = tags.open.to_ascii_lowercase();
+    !open.is_empty() && prompt.trim_end().to_ascii_lowercase().ends_with(&open)
 }
 
 /// Runs one turn and streams it through `output`: thinking dim on stderr,
@@ -421,24 +428,27 @@ pub(crate) fn stream_turn(
         (Some(open), Some(close)) => ThinkTags::new(open.clone(), close.clone()),
         _ => ThinkTags::for_arch(&loaded.arch),
     };
+    let starts_inside = prompt_starts_inside_thinking(&rendered.text, &tags);
     let mut splitter = Splitter::with_tags(tags);
     // A template with a thinking switch ends the prompt with the open tag, so
     // generation starts inside the thinking block.
-    if rendered
-        .text
-        .trim_end()
-        .to_ascii_lowercase()
-        .ends_with("<think>")
-    {
+    if starts_inside {
         splitter.start_inside_thinking();
     }
     if reasoning && cli.reasoning_budget >= 0 {
         splitter.set_reasoning_budget(cli.reasoning_budget);
     }
     let mut answer = String::new();
+    let mut reasoning_text = String::new();
     let ran = {
-        let mut route = |kind: DeltaKind, text: &str, answer: &mut String| match kind {
-            DeltaKind::Reasoning => output.reasoning(text),
+        let mut route = |kind: DeltaKind,
+                         text: &str,
+                         answer: &mut String,
+                         reasoning_out: &mut String| match kind {
+            DeltaKind::Reasoning => {
+                reasoning_out.push_str(text);
+                output.reasoning(text);
+            }
             DeltaKind::Content => {
                 answer.push_str(text);
                 output.content(text);
@@ -447,10 +457,10 @@ pub(crate) fn stream_turn(
         let mut stream = |text: &str| {
             if reasoning {
                 for delta in splitter.push(text) {
-                    route(delta.kind, &delta.text, &mut answer);
+                    route(delta.kind, &delta.text, &mut answer, &mut reasoning_text);
                 }
             } else {
-                route(DeltaKind::Content, text, &mut answer);
+                route(DeltaKind::Content, text, &mut answer, &mut reasoning_text);
             }
         };
         let ran = loaded
@@ -458,7 +468,7 @@ pub(crate) fn stream_turn(
             .turn(&rendered.text, media, cli.steps, cancel, &mut stream);
         if reasoning {
             for delta in splitter.flush() {
-                route(delta.kind, &delta.text, &mut answer);
+                route(delta.kind, &delta.text, &mut answer, &mut reasoning_text);
             }
         }
         ran?
@@ -479,6 +489,7 @@ pub(crate) fn stream_turn(
     Ok(Outcome {
         answer: output.unframed(&answer).into_owned(),
         raw_answer: answer,
+        reasoning: reasoning_text,
         stopped,
         summary: RunSummary {
             gen_tps: rate(stats.tokens_generated, gen_secs),
@@ -516,6 +527,24 @@ pub(crate) mod tests {
             cancelled,
             ..Stats::default()
         }
+    }
+
+    #[test]
+    fn prompt_open_tag_detection_uses_model_specific_tags() {
+        let gemma4 = ThinkTags::for_arch("gemma4");
+        assert!(prompt_starts_inside_thinking(
+            "<|turn>model\n<|channel>thought\n",
+            &gemma4
+        ));
+        assert!(!prompt_starts_inside_thinking(
+            "<|turn>model\n<think>\n",
+            &gemma4
+        ));
+        let chatml = ThinkTags::chatml();
+        assert!(prompt_starts_inside_thinking(
+            "<|im_start|>assistant\n<THINK>  ",
+            &chatml
+        ));
     }
 
     #[test]

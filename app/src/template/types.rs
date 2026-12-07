@@ -13,6 +13,10 @@ pub struct Message {
     /// Missing and JSON `null` both decode to `None`.
     #[serde(default)]
     pub content: Option<Value>,
+    /// Reasoning text for assistant turns, exposed to templates that read
+    /// `message.reasoning_content`.
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCall>,
     #[serde(default)]

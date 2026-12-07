@@ -53,11 +53,13 @@ pub(crate) fn render_qwen3(opts: &RenderOptions<'_>) -> RenderResult {
             }
             "assistant" => {
                 b.push_str("<|im_start|>assistant\n");
+                let content_start = b.len();
                 write_qwen_assistant_content(&mut b, msg.content.as_ref())
                     .map_err(RenderError::Qwen3)?;
+                let has_content = b.len() > content_start;
                 if !msg.tool_calls.is_empty() {
                     for (j, call) in msg.tool_calls.iter().enumerate() {
-                        if (j == 0 && msg.content.is_some()) || j > 0 {
+                        if (j == 0 && has_content) || j > 0 {
                             b.push('\n');
                         }
                         let fn_ = &call.function;

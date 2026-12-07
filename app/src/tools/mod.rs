@@ -70,18 +70,28 @@ impl ToolSet {
     /// `readonly`, or `off`.
     pub fn parse_list(spec: &str) -> Result<Self, String> {
         let trimmed = spec.trim();
-        if trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case("none")
-            || trimmed.eq_ignore_ascii_case("off")
-        {
+        if trimmed.is_empty() {
             return Ok(Self::none());
         }
-        let mut selected = Vec::new();
-        for raw in trimmed.split(',') {
-            let item = raw.trim();
-            if item.is_empty() {
-                continue;
+        let items: Vec<&str> = trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .collect();
+        if items.is_empty() {
+            return Err(format!(
+                "invalid tool list `{spec}`; expected tool names, `all`, or `off`"
+            ));
+        }
+        let is_off = |s: &str| s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("off");
+        if items.iter().any(|s| is_off(s)) {
+            if items.iter().all(|s| is_off(s)) {
+                return Ok(Self::none());
             }
+            return Err("cannot combine `off`/`none` with other tools".to_string());
+        }
+        let mut selected = Vec::new();
+        for item in items {
             if item.eq_ignore_ascii_case("all")
                 || item.eq_ignore_ascii_case("readonly")
                 || item.eq_ignore_ascii_case("read-only")
@@ -178,14 +188,26 @@ impl ToolResult {
 /// Executes a tool call if `name` is enabled in `set`.
 pub fn execute(set: &ToolSet, workdir: &Path, name: &str, args: Option<&Value>) -> ToolResult {
     let Some(tool) = ToolName::from_name(name) else {
-        let enabled = set.summary();
-        return ToolResult::err(format!("unknown tool `{name}`; enabled tools: {enabled}"));
+        return if set.is_empty() {
+            ToolResult::err(format!("unknown tool `{name}` (no tools are enabled)"))
+        } else {
+            ToolResult::err(format!(
+                "unknown tool `{name}`; enabled tools: {}",
+                set.summary()
+            ))
+        };
     };
     if !set.contains(tool) {
-        let enabled = set.summary();
-        return ToolResult::err(format!(
-            "tool `{name}` is not enabled; enabled tools: {enabled}"
-        ));
+        return if set.is_empty() {
+            ToolResult::err(format!(
+                "tool `{name}` is not enabled (no tools are enabled)"
+            ))
+        } else {
+            ToolResult::err(format!(
+                "tool `{name}` is not enabled; enabled tools: {}",
+                set.summary()
+            ))
+        };
     }
     match tool {
         ToolName::Read => exec::read(workdir, args),
@@ -207,46 +229,73 @@ pub fn format_call_summary(name: &str, args: Option<&Value>) -> String {
             _ => None,
         })
     };
-    match name {
-        "read" => {
-            let path = get_str("path").unwrap_or("?");
-            match (get_int("offset"), get_int("limit")) {
+    match ToolName::from_name(name) {
+        Some(ToolName::Read) => {
+            let path = format_arg_token(get_str("path").unwrap_or("?"));
+            let offset = get_int("offset").map(|n| n.max(1));
+            let limit = get_int("limit").map(|n| n.max(1));
+            match (offset, limit) {
                 (Some(offset), Some(limit)) => format!("read {path} (lines {offset}..+{limit})"),
                 (Some(offset), None) => format!("read {path} (from line {offset})"),
                 (None, Some(limit)) => format!("read {path} (limit {limit})"),
                 (None, None) => format!("read {path}"),
             }
         }
-        "grep" => {
+        Some(ToolName::Grep) => {
             let pattern = get_str("pattern").unwrap_or("?");
-            let path = get_str("path").unwrap_or(".");
+            let path = format_arg_token(get_str("path").unwrap_or("."));
             match get_str("glob") {
-                Some(glob) => format!("grep {pattern:?} in {path} ({glob})"),
+                Some(glob) => {
+                    let glob = format_arg_token(glob);
+                    format!("grep {pattern:?} in {path} ({glob})")
+                }
                 None => format!("grep {pattern:?} in {path}"),
             }
         }
-        "find" => {
+        Some(ToolName::Find) => {
             let pattern = get_str("pattern").unwrap_or("?");
-            let path = get_str("path").unwrap_or(".");
+            let path = format_arg_token(get_str("path").unwrap_or("."));
             format!("find {pattern:?} in {path}")
         }
-        "ls" => {
-            let path = get_str("path").unwrap_or(".");
+        Some(ToolName::Ls) => {
+            let path = format_arg_token(get_str("path").unwrap_or("."));
             format!("ls {path}")
         }
-        other => match args {
-            Some(v) => match crate::template::json_string(v) {
-                Ok(json) => format!("{other} {json}"),
-                Err(_) => other.to_string(),
-            },
-            None => other.to_string(),
-        },
+        None => {
+            let label = format_arg_token(name);
+            match args {
+                Some(v) => match crate::template::json_string(v) {
+                    Ok(json) => format!("{label} {json}"),
+                    Err(_) => label,
+                },
+                None => label,
+            }
+        }
+    }
+}
+
+fn format_arg_token(s: &str) -> String {
+    if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        format!("{s:?}")
+    } else {
+        s.to_string()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
+
+    fn obj(pairs: &[(&str, Value)]) -> Value {
+        Value::Object(
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect::<BTreeMap<_, _>>(),
+        )
+    }
 
     #[test]
     fn tool_set_parses_names_and_aliases() {
@@ -256,6 +305,8 @@ mod tests {
             ToolSet::read_only()
         );
         assert_eq!(ToolSet::parse_list("off").unwrap(), ToolSet::none());
+        assert_eq!(ToolSet::parse_list("off,").unwrap(), ToolSet::none());
+        assert_eq!(ToolSet::parse_list("none, ").unwrap(), ToolSet::none());
         assert_eq!(ToolSet::parse_list("").unwrap(), ToolSet::none());
 
         let subset = ToolSet::parse_list("ls, read, ls").unwrap();
@@ -264,6 +315,12 @@ mod tests {
 
         let err = ToolSet::parse_list("read,bash").unwrap_err();
         assert!(err.contains("unknown tool `bash`"), "{err}");
+
+        let commas = ToolSet::parse_list(",,,").unwrap_err();
+        assert!(commas.contains("invalid tool list"), "{commas}");
+
+        let conflict = ToolSet::parse_list("read,off").unwrap_err();
+        assert!(conflict.contains("cannot combine"), "{conflict}");
     }
 
     #[test]
@@ -272,5 +329,50 @@ mod tests {
         let res = execute(&set, Path::new("."), "ls", None);
         assert!(res.is_error);
         assert!(res.output.contains("not enabled"), "{}", res.output);
+
+        let empty = ToolSet::none();
+        let res = execute(&empty, Path::new("."), "read", None);
+        assert!(res.is_error);
+        assert_eq!(
+            res.output,
+            "Error: tool `read` is not enabled (no tools are enabled)"
+        );
+
+        let unknown = execute(&empty, Path::new("."), "bash", None);
+        assert!(unknown.is_error);
+        assert_eq!(
+            unknown.output,
+            "Error: unknown tool `bash` (no tools are enabled)"
+        );
+    }
+
+    #[test]
+    fn format_call_summary_normalizes_clamps_and_escapes() {
+        let read_args = obj(&[
+            ("path", Value::String("my dir/file\n\x1b[31m.rs".into())),
+            ("offset", Value::Number(0.0)),
+            ("limit", Value::Number(0.0)),
+        ]);
+        let summary = format_call_summary(" READ ", Some(&read_args));
+        assert_eq!(
+            summary,
+            "read \"my dir/file\\n\\u{1b}[31m.rs\" (lines 1..+1)"
+        );
+
+        let grep_args = obj(&[
+            ("pattern", Value::String("fn".into())),
+            ("path", Value::String("src dir".into())),
+            ("glob", Value::String("*.rs\n".into())),
+        ]);
+        assert_eq!(
+            format_call_summary("GREP", Some(&grep_args)),
+            "grep \"fn\" in \"src dir\" (\"*.rs\\n\")"
+        );
+
+        let clean = obj(&[("path", Value::String("src/main.rs".into()))]);
+        assert_eq!(
+            format_call_summary("read", Some(&clean)),
+            "read src/main.rs"
+        );
     }
 }
