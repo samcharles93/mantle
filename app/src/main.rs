@@ -315,6 +315,10 @@ struct RunArgs {
     #[arg(long = "show-plan", help_heading = ADVANCED)]
     show_plan: bool,
 
+    /// After the answer, print a table of where the GPU time went, by operation
+    #[arg(long = "profile", help_heading = ADVANCED)]
+    profile: bool,
+
     /// Loop count for a looped model; defaults to the model's value
     #[arg(long = "loops", help_heading = ADVANCED)]
     loops: Option<usize>,
@@ -514,6 +518,9 @@ pub(crate) struct BackendRequest<'a> {
     pub(crate) loops: Option<usize>,
     /// Reason the model must run on the CPU, if any.
     pub(crate) cpu_only: Option<&'static str>,
+    /// Time each operation on the GPU. Only the CUDA backend has a table.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) profile: bool,
 }
 
 /// The loaded model, tokenizer and config sections.
@@ -669,6 +676,13 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
 
     let models = resolve_run_models(&cli, &cfg, &names, matches!(mode, Mode::Once(_)))?;
     let media = load_media(&cli)?;
+    if cli.profile && !(matches!(mode, Mode::Once(_)) && models.len() == 1) {
+        return Err(paths::Usage(
+            "--profile reports one prompt on one model; give a prompt and name one model"
+                .to_string(),
+        )
+        .into());
+    }
     match mode {
         Mode::Chat => {
             let [model] = models.as_slice() else {
@@ -770,11 +784,22 @@ fn once(
     if mantle_engine::profile::enabled() {
         mantle_engine::profile::dump(outcome.summary.gen_tokens as u64);
     }
+    if cli.profile {
+        print_profile(loaded.profile.as_deref());
+    }
     if let Some((path, _)) = saved {
         messages.push(assistant_message(&outcome.answer));
         chat::save(&path, &loaded.name, &messages)?;
     }
     Ok(())
+}
+
+/// Prints the `--profile` table, or says why there is none.
+pub(crate) fn print_profile(report: Option<&dyn Fn() -> String>) {
+    match report {
+        Some(report) => eprintln!("\n{}", report()),
+        None => style::notice("--profile has a table only on the CUDA backend"),
+    }
 }
 
 /// The stats form: JSON when asked for, else `default`.
@@ -1048,6 +1073,7 @@ fn load_cuda(
         host_routed_experts: true,
         loop_passes: req.loops,
         mma_terms: MmaTerms::from_env_value(std::env::var("MANTLE_CUDA_MMA_TERMS").ok().as_deref()),
+        profile: req.profile,
         ..DeviceOptions::default()
     };
     let label = req.model.display().to_string();
@@ -1682,6 +1708,7 @@ mod tests {
             max_context: args.max_context,
             loops: args.loops,
             cpu_only: cpu_only(args),
+            profile: false,
         }
     }
 
@@ -1929,6 +1956,7 @@ mod tests {
             max_context: Some(64),
             loops: Some(1),
             cpu_only: None,
+            profile: false,
         };
         let container = File::map(&model).expect("map");
         let engine = load_engine(&req, &container, &LoadOptions::default())

@@ -1,0 +1,142 @@
+//! The traffic and arithmetic of each timed operation, for the profile table.
+//!
+//! Every figure comes from the shapes the call was made with and the buffers
+//! the weights occupy, so a new model or weight format needs no table here.
+//! Each cost is a lower bound: what the operation has to read and write once.
+
+use crate::profile::{Compute, Cost};
+
+use super::{DeviceAttention, DeviceKv, Resident, ResidentLayout};
+
+/// Bytes of an f32 activation of `elements` values.
+fn f32_bytes(elements: usize) -> usize {
+    elements * 4
+}
+
+impl Resident {
+    /// Bytes the matrix occupies on the device, scales included.
+    pub(super) fn resident_bytes(&self) -> usize {
+        self.buffers.primary.byte_len()
+            + self.buffers.scales.as_ref().map_or(0, |b| b.byte_len())
+            + self.buffers.sub_scales.as_ref().map_or(0, |b| b.byte_len())
+    }
+
+    fn is_quantized(&self) -> bool {
+        !matches!(
+            self.layout,
+            ResidentLayout::DenseBf16 | ResidentLayout::DenseF32
+        )
+    }
+}
+
+/// `n` rows through `weight`. A quantised matrix reads its activations as int8
+/// codes plus one f32 scale per 32 values, which a separate quantise step wrote
+/// (and is costed on its own); a dense one reads f32.
+pub(super) fn project(weight: &Resident, n: usize, compute: Compute) -> Cost {
+    let input = if weight.is_quantized() {
+        n * weight.cols + f32_bytes(n * weight.cols.div_ceil(32))
+    } else {
+        f32_bytes(n * weight.cols)
+    };
+    Cost::work(
+        weight.resident_bytes() + input + f32_bytes(n * weight.rows),
+        2 * n * weight.rows * weight.cols,
+        compute,
+    )
+}
+
+/// The compute unit of a batched projection: the int8 tensor cores for a
+/// quantised matrix of at least `mma_rows` rows when the device has them, the
+/// f16 tensor cores for a dense bf16 one, else the f32 cores.
+pub(super) fn gemm_unit(weight: &Resident, n: usize, mma_rows: usize, mma: bool) -> Compute {
+    match weight.layout {
+        ResidentLayout::DenseBf16 => Compute::TensorF16,
+        ResidentLayout::DenseF32 => Compute::Fp32,
+        _ if mma && n >= mma_rows => Compute::TensorI8,
+        _ => Compute::Fp32,
+    }
+}
+
+/// A one-row matvec: `__dp4a` over int8 codes when quantised.
+pub(super) fn matvec(weight: &Resident) -> Cost {
+    let unit = if weight.is_quantized() {
+        Compute::Dp4a
+    } else {
+        Compute::Fp32
+    };
+    project(weight, 1, unit)
+}
+
+/// `rows` vectors of `width` normalised and scaled by a `width` weight.
+pub(super) fn rmsnorm(rows: usize, width: usize) -> Cost {
+    Cost::traffic(f32_bytes(2 * rows * width + width))
+}
+
+/// A residual add over `elements` values, preceded by the layer's post-norm
+/// when it has one.
+pub(super) fn residual(elements: usize, post_norm: bool) -> Cost {
+    let add = elementwise(elements, 3);
+    if post_norm {
+        add.plus(rmsnorm(1, elements))
+    } else {
+        add
+    }
+}
+
+/// An elementwise pass over `elements` values that touches `streams` f32
+/// arrays, each read or written once.
+pub(super) fn elementwise(elements: usize, streams: usize) -> Cost {
+    Cost::traffic(f32_bytes(streams * elements))
+}
+
+/// `rows` vectors of `width` values read and written once.
+pub(super) fn read_write(rows: usize, width: usize) -> Cost {
+    elementwise(rows * width, 2)
+}
+
+/// Bias, per-head norm and RoPE over `n` rows of Q and K: each stage that the
+/// layer has reads and writes the rows once.
+pub(super) fn qk_prep(attention: &DeviceAttention, n: usize, n_head: usize) -> Cost {
+    let has_bias = attention.q_bias.is_some() || attention.k_bias.is_some();
+    let stages =
+        1 + usize::from(attention.apply_rope && attention.rope_half > 0) + usize::from(has_bias);
+    let width = (n_head + attention.kv_heads) * attention.head_dim;
+    Cost::traffic(f32_bytes(2 * stages * n * width))
+}
+
+/// Attention of `n` new rows starting at `start_pos` over `cache`.
+///
+/// Each row attends to the positions up to itself, clamped to the layer's
+/// window. Traffic is each distinct cached position read once plus Q in and the
+/// output out; arithmetic is a dot and an accumulate over the head dimension
+/// per head and position.
+pub(super) fn attention(
+    attention: &DeviceAttention,
+    cache: &DeviceKv,
+    n_head: usize,
+    n: usize,
+    start_pos: usize,
+    compute: Compute,
+) -> Cost {
+    let window = if attention.window > 0 {
+        attention.window
+    } else {
+        usize::MAX
+    };
+    let mut positions = 0usize;
+    for row in 0..n {
+        positions += (start_pos + row + 1).min(window);
+    }
+    let distinct = if attention.window > 0 {
+        (start_pos + n).min(n + attention.window - 1)
+    } else {
+        start_pos + n
+    };
+    let per_position = cache.byte_len() / cache.cache_len.max(1);
+    let q_dim = n_head * attention.head_dim;
+    Cost::work(
+        distinct * per_position + f32_bytes(2 * n * q_dim),
+        4 * n_head * attention.head_dim * positions,
+        compute,
+    )
+}

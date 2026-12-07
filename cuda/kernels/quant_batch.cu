@@ -1096,6 +1096,36 @@ static int launchBatchF32(WType W, const float* x, float* y, int rows, int n, in
     return cudaGetLastError();
 }
 
+// A profiler arms one event around a batched projection. The first launcher
+// that quantises its activations records it between the quantise kernel and the
+// GEMM, which splits the two in the stream's timeline. A launcher that has no
+// quantise step leaves it untaken. Disabled, this is one thread-local load.
+static thread_local cudaEvent_t g_profileSplit = nullptr;
+static thread_local int g_profileSplitTaken = 0;
+
+static inline void recordProfileSplit(cudaStream_t stream) {
+    if (g_profileSplit != nullptr) {
+        cudaEventRecord(g_profileSplit, stream);
+        g_profileSplit = nullptr;
+        g_profileSplitTaken = 1;
+    }
+}
+
+extern "C" {
+
+__host__ void mantleCudaProfileArmSplit(cudaEvent_t event) {
+    g_profileSplit = event;
+    g_profileSplitTaken = 0;
+}
+
+// Returns 1 when a launch recorded the armed event since it was armed.
+__host__ int mantleCudaProfileDisarmSplit(void) {
+    g_profileSplit = nullptr;
+    return g_profileSplitTaken;
+}
+
+} // extern "C"
+
 template <typename WType>
 static int launchBatchDp4a(WType W, const float* x, int8_t* xq, float* xsc, float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
     int qThreads = 0;
@@ -1103,6 +1133,7 @@ static int launchBatchDp4a(WType W, const float* x, int8_t* xq, float* xsc, floa
     quantize_x_blocks_kernel<<<qGrid, qThreads, 0, stream>>>(x, xq, xsc, n, cols, blocksPerRow);
     cudaError_t qe = cudaGetLastError();
     if (qe != cudaSuccess) return qe;
+    recordProfileSplit(stream);
 
     const int blockSize = TILE_R * TILE_N;
     dim3 block(blockSize);
@@ -1138,6 +1169,7 @@ static int launchBatchMMA(WType W, const void* wPtr, const float* x, int8_t* xq,
     quantize_x_blocks_kernel<<<qGrid, qThreads, 0, stream>>>(x, xq, xsc, n, cols, blocksPerRow);
     cudaError_t qe = cudaGetLastError();
     if (qe != cudaSuccess) return qe;
+    recordProfileSplit(stream);
 
     dim3 grid(static_cast<unsigned>((static_cast<size_t>(rows) + MMA_BM - 1) / MMA_BM),
               static_cast<unsigned>((static_cast<size_t>(n) + MMA_BN - 1) / MMA_BN));
@@ -1171,6 +1203,7 @@ static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t*
     }
     cudaError_t qe = cudaGetLastError();
     if (qe != cudaSuccess) return qe;
+    recordProfileSplit(stream);
 
     if (!lo) {
         // A wide tile amortises the weight unpack over more activation rows, but

@@ -14,6 +14,7 @@ use mantle_engine::runtime::{
     DepthwiseConv, Instance, Layer, MessageGate, MoEActivation, MoEExperts, MoELayer, StackedMat,
 };
 
+use super::cost;
 use super::prefill::{Gemm, GemmScratch, PrefillStats};
 use super::{
     DeviceAttention, DeviceError, DeviceFfn, DeviceKv, DeviceKvStorage, DeviceKvType, DeviceLayer,
@@ -23,6 +24,7 @@ use super::{
     upload_values, upload_weight,
 };
 use crate::moe::{NativeExpertWeights, RoutedActivation, RoutedScratch, routed_ffn};
+use crate::profile::{Cost, Op, span};
 use crate::{
     AttentionBiasInputs, Blas, Cuda, CudaError, DeviceBuffer, GemmShape, add_vectors_n,
     attention_batch_mixed_biased, attention_decode_mixed_biased, block_residual_multi,
@@ -1202,6 +1204,7 @@ fn project_group_decode(
 /// Batched equivalent of [`project_group_decode`]: converts `x` (`[n, cols]`)
 /// to BF16 once per shared input width across all `DenseBf16` targets.
 fn project_group_batch(
+    op: Op,
     gemm: &Gemm<'_>,
     gemm_scratch: &mut GemmScratch,
     x: &DeviceBuffer,
@@ -1235,7 +1238,7 @@ fn project_group_batch(
             gemm.blas
                 .gemm_bf16(out, &weight.buffers.primary, staged, gemm_shape)?;
         } else {
-            gemm.project(gemm_scratch, weight, x, out, n)?;
+            gemm.project(op, gemm_scratch, weight, x, out, n)?;
         }
     }
     Ok(())
@@ -1752,6 +1755,12 @@ impl DeviceModel {
 
         // Final block-attention residual, output norm, lm_head, softcap.
         let _p = PhaseScope::new(cuda, Phase::OutputNorm);
+        let section = span!(
+            cuda,
+            Op::BlockResidual,
+            Cost::traffic(0),
+            "output_block_residual [1x{hidden}]"
+        );
         let final_rows = block_count + 1;
         block_residual_multi(
             cuda,
@@ -1786,9 +1795,16 @@ impl DeviceModel {
             output_norm,
             eps,
         )?;
+        drop(section);
         drop(_p);
 
         let _p = PhaseScope::new(cuda, Phase::LmHead);
+        let section = span!(
+            cuda,
+            Op::LmHead,
+            cost::matvec(output),
+            "lm_head [1x{hidden}]"
+        );
         matvec_selected(
             cuda,
             blas,
@@ -1807,6 +1823,7 @@ impl DeviceModel {
         if *final_logit_softcap > 0.0 {
             logit_softcap(cuda, &mut scratch.logits, *final_logit_softcap)?;
         }
+        drop(section);
         drop(_p);
 
         *model_pos += 1;
@@ -1853,6 +1870,12 @@ fn run_looped_layer(
 
     copy_d2d(cuda, &ls.layer_input, 0, &scratch.x, 0, hidden)?;
 
+    let section = span!(
+        cuda,
+        Op::BlockResidual,
+        Cost::traffic(0),
+        "L{index} block_residual_in"
+    );
     // 1. Attention input block residual.
     let queries = blk
         .block_residual
@@ -1928,6 +1951,13 @@ fn run_looped_layer(
         }
     }
 
+    drop(section);
+    let section = span!(
+        cuda,
+        Op::RmsNorm,
+        cost::rmsnorm(1, hidden),
+        "L{index} input_norms [1x{hidden}]"
+    );
     // 2. Input norms.
     let _p = PhaseScope::new(cuda, Phase::AttnNorm);
     rmsnorm(cuda, &mut ls.q_normed, &ls.q_input, &layer.attn_norm, eps)?;
@@ -1952,6 +1982,15 @@ fn run_looped_layer(
     }
     drop(_p);
 
+    drop(section);
+    let section = span!(
+        cuda,
+        Op::QkvProj,
+        cost::matvec(&attn.wq)
+            .plus(attn.wk.as_ref().map_or(Cost::traffic(0), cost::matvec))
+            .plus(attn.wv.as_ref().map_or(Cost::traffic(0), cost::matvec)),
+        "L{index} qkv_proj [1x{hidden}]"
+    );
     // 3. Projections from q_normed (grouped so BF16 conversion runs once),
     // plus separate K/V projections when K/V have their own normed inputs.
     let _p = PhaseScope::new(cuda, Phase::QkvProj);
@@ -2016,6 +2055,13 @@ fn run_looped_layer(
         )?;
     }
 
+    drop(section);
+    let section = span!(
+        cuda,
+        Op::QkNormRope,
+        Cost::traffic(0),
+        "L{index} kv_conv_clip"
+    );
     // 4. Key & value causal depthwise convs, K L2 clip, V unweighted RMSNorm.
     if let Some(conv) = &blk.key_conv {
         run_depthwise_conv_in_place(
@@ -2112,6 +2158,8 @@ fn run_looped_layer(
     }
     drop(_p);
 
+    drop(section);
+    let section = span!(cuda, Op::Attention, Cost::traffic(0), "L{index} attn");
     // 7. KV store and biased cached attention.
     let _p = PhaseScope::new(cuda, Phase::AttnHeads);
     let start = if attn.window > 0 {
@@ -2146,6 +2194,8 @@ fn run_looped_layer(
     )?;
     drop(_p);
 
+    drop(section);
+    let section = span!(cuda, Op::OProj, cost::matvec(&attn.wo), "L{index} o_proj");
     // 8. Output sigmoid gate and O projection.
     let _p = PhaseScope::new(cuda, Phase::OProj);
     if attn.gate.is_some() {
@@ -2164,6 +2214,13 @@ fn run_looped_layer(
     )?;
     drop(_p);
 
+    drop(section);
+    let section = span!(
+        cuda,
+        Op::Residual,
+        Cost::traffic(0),
+        "L{index} attn_residual"
+    );
     // 9. Post-attention conv and block-boundary residual update.
     if let Some(conv) = &blk.post_attn_conv {
         run_depthwise_conv_in_place(
@@ -2203,6 +2260,13 @@ fn run_looped_layer(
         add_vectors_n(cuda, &mut ls.residual, &scratch.proj, hidden)?;
     }
 
+    drop(section);
+    let section = span!(
+        cuda,
+        Op::BlockResidual,
+        Cost::traffic(0),
+        "L{index} block_residual_mlp"
+    );
     // 10. MLP input block residual, optional message gate, FFN norm, FFN, post-FFN conv.
     let mlp_rows = *block_count + 1;
     block_residual_multi(
@@ -2249,6 +2313,13 @@ fn run_looped_layer(
         )?;
     }
 
+    drop(section);
+    let section = span!(
+        cuda,
+        Op::RmsNorm,
+        cost::rmsnorm(1, hidden),
+        "L{index} ffn_norm [1x{hidden}]"
+    );
     let _p = PhaseScope::new(cuda, Phase::FfnNorm);
     rmsnorm(
         cuda,
@@ -2259,14 +2330,27 @@ fn run_looped_layer(
     )?;
     drop(_p);
 
+    drop(section);
     let _p = PhaseScope::new(cuda, Phase::Ffn);
     let mut ran_routed = false;
     match &mut layer.ffn {
         DeviceFfn::HostRouted(host) => {
+            let _r = span!(
+                cuda,
+                Op::RoutedFfn,
+                Cost::traffic(0),
+                "L{index} routed_ffn [1 row]"
+            );
             host.run(cuda, &ls.mlp_normed, &mut scratch.proj)?;
             ran_routed = true;
         }
         DeviceFfn::NativeRouted(native) => {
+            let _r = span!(
+                cuda,
+                Op::RoutedFfn,
+                Cost::traffic(0),
+                "L{index} routed_ffn [1 row]"
+            );
             native.run(cuda, blas, &ls.mlp_normed, &mut scratch.proj)?;
             ran_routed = true;
         }
@@ -2278,6 +2362,12 @@ fn run_looped_layer(
     }
     drop(_p);
 
+    let section = span!(
+        cuda,
+        Op::Residual,
+        Cost::traffic(0),
+        "L{index} ffn_residual"
+    );
     if let Some(conv) = &blk.post_ffn_conv {
         run_depthwise_conv_in_place(
             cuda,
@@ -2296,6 +2386,7 @@ fn run_looped_layer(
 
     copy_d2d(cuda, &scratch.x, 0, &ls.residual, 0, hidden)?;
     add_vectors_n(cuda, &mut scratch.x, &scratch.proj, hidden)?;
+    drop(section);
     Ok(())
 }
 
@@ -2472,6 +2563,12 @@ impl DeviceModel {
         let keep_vocab = self.output_vocab_len();
 
         // Gather embeddings on host and upload once.
+        let embed = span!(
+            &self.cuda,
+            Op::Embed,
+            Cost::traffic(0),
+            "embed [{n}x{hidden}]"
+        );
         let mut host = vec![0.0f32; n * hidden];
         let mut row_buf = Vec::with_capacity(hidden);
         for (i, &token) in tokens.iter().enumerate() {
@@ -2489,6 +2586,7 @@ impl DeviceModel {
             host[i * hidden..(i + 1) * hidden].copy_from_slice(&row_buf);
         }
         batch.x.upload_f32_at(&self.cuda, 0, &host)?;
+        drop(embed);
 
         let DeviceModel {
             blas,
@@ -2709,6 +2807,12 @@ impl DeviceModel {
         copy_d2d(cuda, &scratch.x, 0, &batch.x, last_off, hidden)?;
 
         let final_rows = block_count + 1;
+        let section = span!(
+            cuda,
+            Op::BlockResidual,
+            Cost::traffic(0),
+            "output_block_residual [1x{hidden}]"
+        );
         block_residual_multi(
             cuda,
             if block_count > 0 {
@@ -2742,6 +2846,13 @@ impl DeviceModel {
             output_norm,
             eps,
         )?;
+        drop(section);
+        let section = span!(
+            cuda,
+            Op::LmHead,
+            cost::matvec(output),
+            "lm_head [1x{hidden}]"
+        );
         matvec_selected(
             cuda,
             blas,
@@ -2760,6 +2871,7 @@ impl DeviceModel {
         if *final_logit_softcap > 0.0 {
             logit_softcap(cuda, &mut scratch.logits, *final_logit_softcap)?;
         }
+        drop(section);
         scratch.logits.download(cuda, &mut scratch.host_logits)?;
         Ok(scratch.host_logits[..keep_vocab].to_vec())
     }
@@ -2801,7 +2913,14 @@ fn run_depthwise_conv_batch_in_place(
             kernel,
         } => {
             let dyn_in = dynamic_input.unwrap_or(data);
-            gemm.project(gemm_scratch, weight_proj, dyn_in, dynamic_rows, n)?;
+            gemm.project(
+                Op::QkNormRope,
+                gemm_scratch,
+                weight_proj,
+                dyn_in,
+                dynamic_rows,
+                n,
+            )?;
             let st = state
                 .as_mut()
                 .ok_or_else(|| unsupported("missing dynamic short-conv state"))?;
@@ -2849,8 +2968,16 @@ fn run_message_gate_batch(
         hidden,
         n,
     )?;
-    gemm.project(gemm_scratch, &gate.down, gate_concat, gate_rank, n)?;
+    gemm.project(
+        Op::BlockResidual,
+        gemm_scratch,
+        &gate.down,
+        gate_concat,
+        gate_rank,
+        n,
+    )?;
     project_group_batch(
+        Op::BlockResidual,
         gemm,
         gemm_scratch,
         gate_rank,
@@ -2913,6 +3040,12 @@ fn prefill_looped_layer(
 
     copy_d2d(cuda, &batch.layer_input, 0, &batch.x, 0, tok_elems)?;
 
+    let section = span!(
+        cuda,
+        Op::BlockResidual,
+        Cost::traffic(0),
+        "L{index} block_residual_in"
+    );
     // 1. Attention input block residual.
     let queries = blk
         .block_residual
@@ -3000,6 +3133,13 @@ fn prefill_looped_layer(
         }
     }
 
+    drop(section);
+    let section = span!(
+        cuda,
+        Op::RmsNorm,
+        cost::rmsnorm(n, hidden),
+        "L{index} input_norms [{n}x{hidden}]"
+    );
     // 2. Input norms.
     rmsnorm_rows(
         cuda,
@@ -3046,6 +3186,7 @@ fn prefill_looped_layer(
         copy_d2d(cuda, &batch.v_normed, 0, &batch.q_normed, 0, tok_elems)?;
     }
 
+    drop(section);
     // 3. Projections from q_normed (grouped so BF16 conversion runs once),
     // plus separate K/V projections when K/V have their own normed inputs.
     let wk = attn
@@ -3073,13 +3214,40 @@ fn prefill_looped_layer(
         if let Some(gate_w) = &attn.gate {
             q_targets.push((gate_w, &mut batch.gate));
         }
-        project_group_batch(gemm, &mut batch.gemm, &batch.q_normed, &mut q_targets, n)?;
+        project_group_batch(
+            Op::QkvProj,
+            gemm,
+            &mut batch.gemm,
+            &batch.q_normed,
+            &mut q_targets,
+            n,
+        )?;
     }
     if !shared_qkv_input {
-        gemm.project(&mut batch.gemm, wk, &batch.k_normed, &mut batch.k, n)?;
-        gemm.project(&mut batch.gemm, wv, &batch.v_normed, &mut batch.v, n)?;
+        gemm.project(
+            Op::QkvProj,
+            &mut batch.gemm,
+            wk,
+            &batch.k_normed,
+            &mut batch.k,
+            n,
+        )?;
+        gemm.project(
+            Op::QkvProj,
+            &mut batch.gemm,
+            wv,
+            &batch.v_normed,
+            &mut batch.v,
+            n,
+        )?;
     }
 
+    let section = span!(
+        cuda,
+        Op::QkNormRope,
+        Cost::traffic(0),
+        "L{index} kv_conv_clip"
+    );
     // 4. Key & value causal depthwise convs, K L2 clip, V unweighted RMSNorm.
     if let Some(conv) = &blk.key_conv {
         run_depthwise_conv_batch_in_place(
@@ -3169,6 +3337,8 @@ fn prefill_looped_layer(
         }
     }
 
+    drop(section);
+    let section = span!(cuda, Op::Attention, Cost::traffic(0), "L{index} attn");
     // 7. KV store and biased cached attention.
     let cache = &mut visit.kv;
     let window_start = if attn.window > 0 {
@@ -3334,11 +3504,13 @@ fn prefill_looped_layer(
         }
     }
 
+    drop(section);
     // 8. Output sigmoid gate and O projection.
     if attn.gate.is_some() {
         mul_sigmoid(cuda, &mut batch.attn_out, &batch.gate, n * q_dim)?;
     }
     gemm.project(
+        Op::OProj,
         &mut batch.gemm,
         &attn.wo,
         &batch.attn_out,
@@ -3346,6 +3518,12 @@ fn prefill_looped_layer(
         n,
     )?;
 
+    let section = span!(
+        cuda,
+        Op::Residual,
+        Cost::traffic(0),
+        "L{index} attn_residual"
+    );
     // 9. Post-attention conv and block-boundary residual update.
     if let Some(conv) = &blk.post_attn_conv {
         run_depthwise_conv_batch_in_place(
@@ -3382,6 +3560,13 @@ fn prefill_looped_layer(
         add_vectors_n(cuda, &mut batch.residual, &batch.proj, tok_elems)?;
     }
 
+    drop(section);
+    let section = span!(
+        cuda,
+        Op::BlockResidual,
+        Cost::traffic(0),
+        "L{index} block_residual_mlp"
+    );
     // 10. MLP input block residual, optional message gate, FFN norm, FFN, post-FFN conv.
     let mlp_rows = *block_count + 1;
     block_residual_multi(
@@ -3426,6 +3611,13 @@ fn prefill_looped_layer(
         )?;
     }
 
+    drop(section);
+    let section = span!(
+        cuda,
+        Op::RmsNorm,
+        cost::rmsnorm(n, hidden),
+        "L{index} ffn_norm [{n}x{hidden}]"
+    );
     rmsnorm_rows(
         cuda,
         &mut batch.mlp_normed,
@@ -3436,13 +3628,26 @@ fn prefill_looped_layer(
         n,
     )?;
 
+    drop(section);
     let mut ran_routed = false;
     match &mut layer.ffn {
         DeviceFfn::HostRouted(host) => {
+            let _r = span!(
+                cuda,
+                Op::RoutedFfn,
+                Cost::traffic(0),
+                "L{index} routed_ffn [{n} rows]"
+            );
             host.run_batch(cuda, &batch.mlp_normed, &mut batch.proj, n)?;
             ran_routed = true;
         }
         DeviceFfn::NativeRouted(native) => {
+            let _r = span!(
+                cuda,
+                Op::RoutedFfn,
+                Cost::traffic(0),
+                "L{index} routed_ffn [{n} rows]"
+            );
             native.run_batch(
                 cuda,
                 blas,
@@ -3472,6 +3677,12 @@ fn prefill_looped_layer(
         }
     }
 
+    let section = span!(
+        cuda,
+        Op::Residual,
+        Cost::traffic(0),
+        "L{index} ffn_residual"
+    );
     if let Some(conv) = &blk.post_ffn_conv {
         run_depthwise_conv_batch_in_place(
             gemm,
@@ -3487,5 +3698,6 @@ fn prefill_looped_layer(
 
     copy_d2d(cuda, &batch.x, 0, &batch.residual, 0, tok_elems)?;
     add_vectors_n(cuda, &mut batch.x, &batch.proj, tok_elems)?;
+    drop(section);
     Ok(())
 }

@@ -254,6 +254,7 @@ pub(crate) fn load_runner(
             max_context: Some(max_context),
             loops: None,
             cpu_only: None,
+            profile: false,
         },
         &load_options(),
     )?;
@@ -280,6 +281,7 @@ fn load(
             max_context: Some(max_context),
             loops: None,
             cpu_only: None,
+            profile: false,
         },
         &load_opts,
     )?;

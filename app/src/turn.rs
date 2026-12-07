@@ -223,9 +223,14 @@ impl<M: Backend> Turns for Live<M> {
     }
 }
 
+/// Renders the per-operation GPU table recorded so far.
+pub(crate) type ProfileReport = Box<dyn Fn() -> String>;
+
 /// A model ready to take turns, with what rendering a prompt needs.
 pub(crate) struct Loaded {
     pub turns: Box<dyn Turns>,
+    /// Present on the CUDA backend when `--profile` was given.
+    pub profile: Option<ProfileReport>,
     pub tokenizer: Arc<Tokenizer>,
     pub tok_cfg: Vec<u8>,
     pub hf_cfg: Vec<u8>,
@@ -268,6 +273,7 @@ pub(crate) fn load(
             max_context: cli.max_context,
             loops: cli.loops,
             cpu_only: cpu_only(cli),
+            profile: cli.profile,
         },
         &load_opts,
         verify_policy,
@@ -277,8 +283,9 @@ pub(crate) fn load(
     let sampler = Sampler::new(sampler_config(cli, cfg, &gen_defaults, seed));
     let stop = stop_tokens(&tokenizer, &gen_defaults);
     let codec = TokenizerDecoder(Arc::clone(&tokenizer));
-    let live = |turns: Box<dyn Turns>, backend| Loaded {
+    let live = |turns: Box<dyn Turns>, profile: Option<ProfileReport>, backend| Loaded {
         turns,
+        profile,
         tokenizer: Arc::clone(&tokenizer),
         tok_cfg,
         hf_cfg,
@@ -300,8 +307,11 @@ pub(crate) fn load(
             if cli.show_plan {
                 style::notice(&fit::cuda_plan(report));
             }
+            let profile = device
+                .profile_handle()
+                .map(|handle| Box::new(move || handle.report()) as ProfileReport);
             let session = Session::new(*device, sampler, codec, stop);
-            return Ok(live(boxed(session, &tokenizer), "cuda"));
+            return Ok(live(boxed(session, &tokenizer), profile, "cuda"));
         }
         Engine::Cpu(mut instance) => {
             let model_bytes = std::fs::metadata(path).map_or(0, |meta| meta.len());
@@ -354,7 +364,7 @@ pub(crate) fn load(
             }
         }
     };
-    Ok(live(turns, "cpu"))
+    Ok(live(turns, None, "cpu"))
 }
 
 fn boxed<M: Backend + 'static>(

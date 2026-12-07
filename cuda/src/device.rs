@@ -70,6 +70,7 @@
 //! Mamba are rejected with a typed error at load. Multimodal containers whose
 //! text decoder lies inside this subset still load for text-only decoding.
 
+mod cost;
 mod generate;
 mod looped;
 mod prefill;
@@ -88,6 +89,7 @@ use mantle_engine::model::Mat;
 use mantle_engine::profile::Phase;
 
 use crate::nvtx::{self, nvtx_range};
+use crate::profile::{Compute, Cost, Op, Stage, StageGuard, span};
 use mantle_engine::runtime::{
     ConvKernel, DeltaNetLayer, Instance, Layer, LoadedVec, MoELayer, Weight, largest_context_within,
 };
@@ -310,6 +312,11 @@ pub struct DeviceOptions {
     pub loop_passes: Option<usize>,
     /// Activation terms in the tensor-core prefill GEMM. See [`MmaTerms`].
     pub mma_terms: MmaTerms,
+    /// Time every operation on the device with CUDA events and keep a table
+    /// of the totals (see [`DeviceModel::profile_handle`]). Replays no CUDA
+    /// graphs, because a replayed FFN is one launch and its operations would
+    /// not show.
+    pub profile: bool,
 }
 
 impl Default for DeviceOptions {
@@ -325,6 +332,7 @@ impl Default for DeviceOptions {
             host_routed_experts: false,
             loop_passes: None,
             mma_terms: MmaTerms::One,
+            profile: false,
         }
     }
 }
@@ -1370,6 +1378,11 @@ impl DeviceModel {
         if options.max_context == 0 {
             return Err(unsupported("max_context must be greater than zero"));
         }
+        let cuda = if options.profile {
+            cuda.with_profiler()?
+        } else {
+            cuda
+        };
         let graphs_enabled =
             graphs_env_enabled(std::env::var("MANTLE_CUDA_GRAPHS").ok().as_deref());
         let loop_passes = looped::resolve_loop_passes(&instance, options.loop_passes)?;
@@ -1595,7 +1608,10 @@ impl DeviceModel {
             // A profile run replays no graphs: a captured FFN is one launch, so
             // its inner phases would be invisible in the table.
             graphs: GraphCache::new(
-                options.graph_replay && graphs_enabled && !mantle_engine::profile::enabled(),
+                options.graph_replay
+                    && graphs_enabled
+                    && !options.profile
+                    && !mantle_engine::profile::enabled(),
             ),
             blas,
             cuda,
@@ -1697,6 +1713,17 @@ impl DeviceModel {
         &self.graphs.stats
     }
 
+    /// Decoder layers the model runs.
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// A handle to the per-operation table, when the model was loaded with
+    /// [`DeviceOptions::profile`].
+    pub fn profile_handle(&self) -> Option<crate::ProfileHandle> {
+        self.cuda.profile_handle()
+    }
+
     /// Clear the position and the recurrent states (short-conv and DeltaNet).
     /// KV rows are not zeroed: attention only reads positions that were written
     /// at or before the current one.
@@ -1719,6 +1746,7 @@ impl DeviceModel {
 
     /// Run one token and return its logits.
     pub fn forward_token(&mut self, token: u32) -> Result<Vec<f32>, DeviceError> {
+        let _stage = StageGuard::new(&self.cuda, Stage::Decode, 1);
         self.run_core(token, None)?;
         self.scratch
             .logits
@@ -1729,6 +1757,7 @@ impl DeviceModel {
     /// Run one token and return only the greedy token id, using the device
     /// argmax so the logits vector never crosses the bus.
     pub fn forward_token_argmax(&mut self, token: u32) -> Result<u32, DeviceError> {
+        let _stage = StageGuard::new(&self.cuda, Stage::Decode, 1);
         self.run_core(token, None)?;
         argmax_into_n(
             &self.cuda,
@@ -1752,6 +1781,7 @@ impl DeviceModel {
         &mut self,
         token: u32,
     ) -> Result<(Vec<f32>, Vec<Vec<f32>>), DeviceError> {
+        let _stage = StageGuard::new(&self.cuda, Stage::Decode, 1);
         let mut taps = Vec::new();
         self.run_core(token, Some(&mut taps))?;
         self.scratch
@@ -1804,6 +1834,13 @@ impl DeviceModel {
 
     /// Produce one embedding row on the host and queue it into `scratch.x`.
     fn load_embedding_row(&mut self, token: u32) -> Result<(), DeviceError> {
+        let _span = span!(
+            &self.cuda,
+            Op::Embed,
+            Cost::traffic(0),
+            "embed [1x{}]",
+            self.dims.hidden
+        );
         let mut row = std::mem::take(&mut self.host_token_row);
         // Queued on the stream; the next synchronisation is the sampling
         // boundary, by which point the copy has executed.
@@ -1833,6 +1870,12 @@ impl DeviceModel {
         let projection = &per_layer.projection;
         let projection_norm = &per_layer.projection_norm;
         let embedding = &per_layer.embeddings;
+        let _span = span!(
+            &self.cuda,
+            Op::PerLayerInputs,
+            cost::matvec(projection).plus(Cost::traffic(total * 4 * 4)),
+            "per_layer_inputs [1 row]"
+        );
         let (embedding_scale, projection_scale, input_scale) = (
             per_layer.embedding_scale,
             per_layer.projection_scale,
@@ -1968,7 +2011,13 @@ impl DeviceModel {
             nvtx::set_layer(index);
             let _layer = nvtx_range!("L{index} layer [1 row]");
             let _p = PhaseScope::new(cuda, Phase::AttnNorm);
-            let _n = nvtx_range!("L{index} attn_norm [1x{}]", dims.hidden);
+            let _n = span!(
+                cuda,
+                Op::RmsNorm,
+                cost::rmsnorm(1, dims.hidden),
+                "L{index} attn_norm [1x{}]",
+                dims.hidden
+            );
             rmsnorm(
                 cuda,
                 &mut scratch.norm,
@@ -1982,8 +2031,20 @@ impl DeviceModel {
             let _p = PhaseScope::new(cuda, Phase::Attention);
             let _n = nvtx_range!("L{index} attn_block [1x{}]", dims.hidden);
             if let Some(conv) = &mut layer.short_conv {
+                let _r = span!(
+                    cuda,
+                    Op::Recurrent,
+                    Cost::traffic(0),
+                    "L{index} shortconv [1 row]"
+                );
                 run_shortconv(cuda, blas, scratch, conv, *int8_decode)?;
             } else if let Some(dn) = &mut layer.delta_net {
+                let _r = span!(
+                    cuda,
+                    Op::Recurrent,
+                    Cost::traffic(0),
+                    "L{index} delta_net [1 row]"
+                );
                 run_delta_net(cuda, blas, scratch, dn, *rms_epsilon, *int8_decode)?;
             } else {
                 let attention = layer
@@ -2012,7 +2073,13 @@ impl DeviceModel {
             drop(_p);
 
             let _p = PhaseScope::new(cuda, Phase::PostAttnResidual);
-            let _n = nvtx_range!("L{index} attn_residual [1x{}]", dims.hidden);
+            let _n = span!(
+                cuda,
+                Op::Residual,
+                cost::residual(dims.hidden, layer.post_attn_norm.is_some()),
+                "L{index} attn_residual [1x{}]",
+                dims.hidden
+            );
             // Sandwich post-attention norm, then the residual.
             if let Some(post) = &layer.post_attn_norm {
                 rmsnorm(cuda, &mut scratch.norm2, &scratch.proj, post, *rms_epsilon)?;
@@ -2027,7 +2094,13 @@ impl DeviceModel {
             drop(_p);
 
             let _p = PhaseScope::new(cuda, Phase::FfnNorm);
-            let _n = nvtx_range!("L{index} ffn_norm [1x{}]", dims.hidden);
+            let _n = span!(
+                cuda,
+                Op::RmsNorm,
+                cost::rmsnorm(1, dims.hidden),
+                "L{index} ffn_norm [1x{}]",
+                dims.hidden
+            );
             rmsnorm(
                 cuda,
                 &mut scratch.norm,
@@ -2064,10 +2137,22 @@ impl DeviceModel {
                 let mut ran_routed = false;
                 match &mut layer.ffn {
                     DeviceFfn::HostRouted(routed) => {
+                        let _r = span!(
+                            cuda,
+                            Op::RoutedFfn,
+                            Cost::traffic(0),
+                            "L{index} routed_ffn [1 row]"
+                        );
                         routed.run(cuda, &scratch.norm, &mut scratch.proj)?;
                         ran_routed = true;
                     }
                     DeviceFfn::NativeRouted(routed) => {
+                        let _r = span!(
+                            cuda,
+                            Op::RoutedFfn,
+                            Cost::traffic(0),
+                            "L{index} routed_ffn [1 row]"
+                        );
                         routed.run(cuda, blas, &scratch.norm, &mut scratch.proj)?;
                         ran_routed = true;
                     }
@@ -2088,7 +2173,13 @@ impl DeviceModel {
                 drop(_p);
 
                 let _p = PhaseScope::new(cuda, Phase::PostFfnResidual);
-                let _n = nvtx_range!("L{index} ffn_residual [1x{}]", dims.hidden);
+                let _n = span!(
+                    cuda,
+                    Op::Residual,
+                    cost::residual(dims.hidden, layer.post_ffn_norm.is_some()),
+                    "L{index} ffn_residual [1x{}]",
+                    dims.hidden
+                );
                 if let Some(post) = &layer.post_ffn_norm {
                     rmsnorm(cuda, &mut scratch.norm, &scratch.proj, post, *rms_epsilon)?;
                     residual(cuda, &mut scratch.x, &mut scratch.norm, *residual_scale)?;
@@ -2107,7 +2198,13 @@ impl DeviceModel {
         }
 
         let _p = PhaseScope::new(cuda, Phase::OutputNorm);
-        let _n = nvtx_range!("output_norm [1x{}]", dims.hidden);
+        let _n = span!(
+            cuda,
+            Op::RmsNorm,
+            cost::rmsnorm(1, dims.hidden),
+            "output_norm [1x{}]",
+            dims.hidden
+        );
         rmsnorm(
             cuda,
             &mut scratch.norm,
@@ -2119,7 +2216,14 @@ impl DeviceModel {
         drop(_p);
 
         let _p = PhaseScope::new(cuda, Phase::LmHead);
-        let _n = nvtx_range!("lm_head [1x{}->{}]", dims.hidden, dims.vocab);
+        let _n = span!(
+            cuda,
+            Op::LmHead,
+            cost::matvec(output),
+            "lm_head [1x{}->{}]",
+            dims.hidden,
+            dims.vocab
+        );
         matvec_selected(
             cuda,
             blas,
@@ -2380,7 +2484,13 @@ fn run_ffn(
     let gate = &ffn.gate;
     let width = ffn.width;
     let _p = PhaseScope::new(cuda, Phase::GateUp);
-    let _n = nvtx_range!("L{} gate_up [1x{hidden}->{width}]", nvtx::layer());
+    let _n = span!(
+        cuda,
+        Op::GateUp,
+        cost::matvec(up).plus(cost::matvec(gate)),
+        "L{} gate_up [1x{hidden}->{width}]",
+        nvtx::layer()
+    );
     let fused = up
         .cached_int8()
         .zip(gate.cached_int8())
@@ -2472,7 +2582,13 @@ fn run_ffn(
     drop(_p);
 
     let _p = PhaseScope::new(cuda, Phase::FfnAct);
-    let _n = nvtx_range!("L{} ffn_act [{width}]", nvtx::layer());
+    let _n = span!(
+        cuda,
+        Op::Activation,
+        cost::elementwise(width, 3),
+        "L{} ffn_act [{width}]",
+        nvtx::layer()
+    );
     apply_activation_mul(
         cuda,
         layer.ffn_activation,
@@ -2488,7 +2604,13 @@ fn run_ffn(
     drop(_p);
 
     let _p = PhaseScope::new(cuda, Phase::Down);
-    let _n = nvtx_range!("L{} down [1x{width}->{hidden}]", nvtx::layer());
+    let _n = span!(
+        cuda,
+        Op::Down,
+        cost::matvec(&ffn.down),
+        "L{} down [1x{width}->{hidden}]",
+        nvtx::layer()
+    );
     matvec_selected(
         cuda,
         blas,
@@ -2531,6 +2653,12 @@ fn run_gemma4_ffn_block(
 
     // Round the branch output, then its post-FFN norm when the layer has one,
     // and round the update as the reference does.
+    let span = span!(
+        cuda,
+        Op::Residual,
+        cost::residual(hidden, layer.post_ffn_norm.is_some()),
+        "L{index} ffn_residual [1x{hidden}]"
+    );
     if let Some(post) = &layer.post_ffn_norm {
         rmsnorm(cuda, &mut scratch.norm, &scratch.proj, post, eps)?;
         round_bf16_n(cuda, &mut scratch.norm, hidden)?;
@@ -2539,6 +2667,7 @@ fn run_gemma4_ffn_block(
         residual(cuda, &mut scratch.x, &mut scratch.proj, 1.0)?;
     }
     round_bf16_n(cuda, &mut scratch.x, hidden)?;
+    drop(span);
 
     // Per-layer input residual: gate the rounded residual stream, multiply by
     // this layer's per-layer input, project back, norm, add, round.
@@ -2550,6 +2679,12 @@ fn run_gemma4_ffn_block(
     ) {
         let width = per_layer.hidden_size;
         let start = index * width;
+        let _ple_span = span!(
+            cuda,
+            Op::PerLayerInputs,
+            cost::matvec(&ple.input_gate).plus(cost::matvec(&ple.projection)),
+            "L{index} per_layer_input [1x{width}]"
+        );
         scratch
             .x
             .copy_device_range(cuda, &scratch.norm2, 0, &scratch.x, 0, hidden)?;
@@ -2925,7 +3060,18 @@ fn run_attention(
     let kv_heads = attention.kv_heads;
     let owns_kv = attention.owns_kv;
     let _p = PhaseScope::new(cuda, Phase::QkvProj);
-    let _n = nvtx_range!(
+    let _n = span!(
+        cuda,
+        Op::QkvProj,
+        cost::matvec(&attention.wq)
+            .plus(
+                attention
+                    .gate
+                    .as_ref()
+                    .map_or(Cost::traffic(0), cost::matvec)
+            )
+            .plus(attention.wk.as_ref().map_or(Cost::traffic(0), cost::matvec))
+            .plus(attention.wv.as_ref().map_or(Cost::traffic(0), cost::matvec)),
         "L{} qkv_proj [1x{}->{q_dim}+{kv_stride}+{kv_stride}]",
         nvtx::layer(),
         attention.wq.cols
@@ -3114,7 +3260,10 @@ fn run_attention(
     drop(_p);
 
     let _p = PhaseScope::new(cuda, Phase::QkNormRope);
-    let _n = nvtx_range!(
+    let _n = span!(
+        cuda,
+        Op::QkNormRope,
+        cost::qk_prep(attention, 1, n_head),
         "L{} qk_norm_rope [{}+{kv_heads} heads]",
         nvtx::layer(),
         n_head
@@ -3225,7 +3374,10 @@ fn run_attention(
     drop(_n);
     drop(_p);
     let _p = PhaseScope::new(cuda, Phase::AttnHeads);
-    let _n = nvtx_range!(
+    let _n = span!(
+        cuda,
+        Op::Attention,
+        cost::attention(attention, cache, n_head, 1, pos, Compute::Fp32),
         "L{} attn [{n_head}h d{}]",
         nvtx::layer(),
         attention.head_dim
@@ -3337,7 +3489,10 @@ fn run_attention(
     drop(_p);
 
     let _p = PhaseScope::new(cuda, Phase::OProj);
-    let _n = nvtx_range!(
+    let _n = span!(
+        cuda,
+        Op::OProj,
+        cost::matvec(&attention.wo),
         "L{} o_proj [1x{}->{}]",
         nvtx::layer(),
         attention.wo.cols,

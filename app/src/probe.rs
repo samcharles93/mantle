@@ -208,6 +208,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
             max_context: Some(args.tokens + 8),
             loops: None,
             cpu_only: None,
+            profile: false,
         },
         &load_opts,
     )?;

@@ -21,6 +21,7 @@ mod graph;
 mod matvec;
 mod moe;
 mod nvtx;
+mod profile;
 mod recurrent;
 mod vision;
 
@@ -30,6 +31,7 @@ pub use device::*;
 pub use elementwise::*;
 pub use matvec::*;
 pub use moe::*;
+pub use profile::{Aggregate, Compute, Cost, Op, ProfileHandle, Stage};
 pub use recurrent::*;
 pub use vision::*;
 
@@ -162,6 +164,8 @@ fn check(code: i32, operation: &'static str) -> Result<(), CudaError> {
 /// destroys the stream; buffers are freed independently.
 pub struct Cuda {
     stream: ffi::CudaStream,
+    /// Present when per-operation timing is on; see [`profile`].
+    profiler: Option<std::rc::Rc<profile::Recorder>>,
 }
 
 impl Cuda {
@@ -203,7 +207,21 @@ impl Cuda {
             unsafe { ffi::cudaStreamCreate(&mut stream) },
             "cudaStreamCreate",
         )?;
-        Ok(Self { stream })
+        Ok(Self {
+            stream,
+            profiler: None,
+        })
+    }
+
+    /// Turns on per-operation timing for work queued on this stream.
+    pub(crate) fn with_profiler(mut self) -> Result<Self, CudaError> {
+        self.profiler = Some(profile::Recorder::new(self.stream)?);
+        Ok(self)
+    }
+
+    /// A handle to the profile table, when timing is on.
+    pub fn profile_handle(&self) -> Option<ProfileHandle> {
+        self.profiler.clone().map(ProfileHandle)
     }
 
     /// Allocates `len` `f32` elements of device memory.

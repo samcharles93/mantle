@@ -18,6 +18,7 @@ use mantle_engine::loader::LoadOptions;
 use mantle_engine::runner::Runner;
 use mantle_tokenizer::from_mcf::TokenizerPaths;
 
+use crate::turn::ProfileReport;
 use crate::{BackendRequest, Engine, TokenizerDecoder, prepare_model, render_prompt};
 
 /// Fixed seed, so runs compare.
@@ -89,6 +90,10 @@ pub struct BenchmarkArgs {
     /// Number of benchmark runs
     #[arg(long, default_value_t = 3)]
     pub runs: usize,
+
+    /// After the runs, print a table of where the GPU time went, by operation
+    #[arg(long)]
+    pub profile: bool,
 }
 
 /// One measured run.
@@ -219,6 +224,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             max_context: Some(args.max_context),
             loops: args.loops,
             cpu_only: None,
+            profile: args.profile,
         },
         &load_opts,
     )?;
@@ -286,22 +292,37 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     let decoder = TokenizerDecoder(&tokenizer);
     // Without the `cuda` feature this match has a single arm.
     #[allow(clippy::infallible_destructuring_match)]
-    let results = match engine {
+    let (results, profile): (_, Option<ProfileReport>) = match engine {
         Engine::Cpu(instance) => {
             let passes = args
                 .loops
                 .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
             let model = Runner::load_with_passes(*instance, passes)?;
             let generator = Generator::new(model, sampler, decoder, stop);
-            bench_runs(generator, &tokens, &args)?
+            (bench_runs(generator, &tokens, &args, || {})?, None)
         }
         #[cfg(feature = "cuda")]
         Engine::Cuda(device) => {
+            let handle = device.profile_handle();
             let generator = Generator::new(*device, sampler, decoder, stop);
-            bench_runs(generator, &tokens, &args)?
+            // The warm-up passes are not part of the table.
+            let results = bench_runs(generator, &tokens, &args, || {
+                if let Some(handle) = &handle {
+                    handle.reset();
+                }
+            })?;
+            let report = handle.map(|handle| Box::new(move || handle.report()) as ProfileReport);
+            (results, report)
         }
     };
     print_report(&results);
+    if args.profile {
+        println!();
+        match &profile {
+            Some(report) => println!("{}", report()),
+            None => crate::style::notice("--profile has a table only on the CUDA backend"),
+        }
+    }
     Ok(())
 }
 
@@ -321,10 +342,12 @@ fn bench_runs<M: GenModel, D: GenDecoder>(
     mut generator: Generator<M, D>,
     tokens: &[i32],
     args: &BenchmarkArgs,
+    after_warmup: impl FnOnce(),
 ) -> Result<Vec<RunResult>, String> {
     for _ in 0..args.warmup {
         generator.run(tokens, args.steps, None)?;
     }
+    after_warmup();
     let mut results = Vec::with_capacity(args.runs);
     for _ in 0..args.runs {
         let (_, stats) = generator.run(tokens, args.steps, None)?;

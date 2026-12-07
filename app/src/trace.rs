@@ -143,6 +143,7 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
             max_context: Some(args.max_context),
             loops: None,
             cpu_only: None,
+            profile: false,
         },
         &load_opts,
     )

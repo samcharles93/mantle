@@ -3,6 +3,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use crate::ffi;
+use crate::profile::{Cost, Op, span};
 use crate::{Cuda, CudaError, DType, DeviceBuffer, check, count, dim};
 
 /// Activation fused into a multi-segment quantized matvec.
@@ -427,6 +428,12 @@ pub fn quant_decode_quantize_x(
     require(OP, x, cols, "x")?;
     let cols_cuda = dim(OP, "cols", cols)?;
     let bpr_cuda = dim(OP, "blocks_per_row", blocks_per_row)?;
+    let _span = span!(
+        cuda,
+        Op::QuantizeActivations,
+        Cost::quantize_activations(1, cols),
+        "quantise_x [{cols}]"
+    );
     // SAFETY: the quantized block and scale buffers cover the block count and
     // the activation covers `cols`; the stream is live.
     check(

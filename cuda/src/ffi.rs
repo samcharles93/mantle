@@ -9,8 +9,15 @@ use std::ffi::{CStr, c_char, c_void};
 pub(crate) type CudaStream = *mut c_void;
 pub(crate) type CudaGraph = *mut c_void;
 pub(crate) type CudaGraphExec = *mut c_void;
+pub(crate) type CudaEvent = *mut c_void;
 
 pub(crate) const CUDA_SUCCESS: i32 = 0;
+pub(crate) const CUDA_DEV_ATTR_CLOCK_RATE: i32 = 13;
+pub(crate) const CUDA_DEV_ATTR_MULTIPROCESSOR_COUNT: i32 = 16;
+pub(crate) const CUDA_DEV_ATTR_MEMORY_CLOCK_RATE: i32 = 36;
+pub(crate) const CUDA_DEV_ATTR_GLOBAL_MEMORY_BUS_WIDTH: i32 = 37;
+pub(crate) const CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR: i32 = 75;
+pub(crate) const CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MINOR: i32 = 76;
 pub(crate) const CUDA_MEMCPY_HOST_TO_DEVICE: i32 = 1;
 pub(crate) const CUDA_MEMCPY_DEVICE_TO_HOST: i32 = 2;
 pub(crate) const CUDA_MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
@@ -18,7 +25,15 @@ pub(crate) const CUDA_MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
 unsafe extern "C" {
     pub(crate) fn mantleCudaNvtxPush(label: *const c_char) -> i32;
     pub(crate) fn mantleCudaNvtxPop() -> i32;
+    pub(crate) fn mantleCudaProfileArmSplit(event: CudaEvent);
+    pub(crate) fn mantleCudaProfileDisarmSplit() -> i32;
     pub(crate) fn cudaGetDeviceCount(count: *mut i32) -> i32;
+    pub(crate) fn cudaGetDevice(device: *mut i32) -> i32;
+    pub(crate) fn cudaDeviceGetAttribute(value: *mut i32, attribute: i32, device: i32) -> i32;
+    pub(crate) fn cudaEventCreate(event: *mut CudaEvent) -> i32;
+    pub(crate) fn cudaEventDestroy(event: CudaEvent) -> i32;
+    pub(crate) fn cudaEventRecord(event: CudaEvent, stream: CudaStream) -> i32;
+    pub(crate) fn cudaEventElapsedTime(ms: *mut f32, start: CudaEvent, end: CudaEvent) -> i32;
     pub(crate) fn cudaGetErrorString(code: i32) -> *const c_char;
     /// Returns and clears the runtime's last-error slot.
     pub(crate) fn cudaGetLastError() -> i32;
