@@ -1491,12 +1491,15 @@ fn moe_block_seq_matches_the_token_path_for_native_experts() {
     }
 }
 
-#[test]
-fn moe_block_seq_matches_the_token_path_for_stacked_nq4_experts() {
+fn assert_moe_block_seq_matches_token_path_for_stacked_quant(
+    label: &str,
+    hidden: usize,
+    moe: usize,
+    rows_order: crate::runtime::StackedRows,
+    encode: impl Fn(&[f32], usize, usize) -> (DType, Vec<u8>),
+) {
     let experts = 6usize;
     let top_k = 2usize;
-    let hidden = 64usize;
-    let moe = 32usize;
     let seq = 12usize;
 
     let gu_vals: Vec<f32> = scrambled_f32(experts * 2 * moe, hidden)
@@ -1511,10 +1514,8 @@ fn moe_block_seq_matches_the_token_path_for_stacked_nq4_experts() {
         .iter()
         .map(|b| f32::from_le_bytes(*b))
         .collect();
-    let (gu_dtype, gu_raw) =
-        mcf::encode_nq_tensor(&gu_vals, experts * 2 * moe, hidden, 32).expect("encode nq4 gu");
-    let (dn_dtype, dn_raw) =
-        mcf::encode_nq_tensor(&dn_vals, experts * hidden, moe, 32).expect("encode nq4 dn");
+    let (gu_dtype, gu_raw) = encode(&gu_vals, experts * 2 * moe, hidden);
+    let (dn_dtype, dn_raw) = encode(&dn_vals, experts * hidden, moe);
 
     let q8_weight = |name: &str, rows: usize, cols: usize, seed: usize| {
         let vals: Vec<f32> = (0..rows * cols)
@@ -1557,7 +1558,7 @@ fn moe_block_seq_matches_the_token_path_for_stacked_nq4_experts() {
             ),
             experts,
             intermediate: moe,
-            rows: crate::runtime::StackedRows::Halves,
+            rows: rows_order,
         })),
         activation: MoEActivation::Silu,
         router_score: mantle_ops::routing::RouterScore::Softmax,
@@ -1576,17 +1577,47 @@ fn moe_block_seq_matches_the_token_path_for_stacked_nq4_experts() {
 
     let (want, ..) = run_moe_seq(&block, &x_seq, seq, experts, top_k, hidden);
     let mut got = vec![0.0f32; seq * hidden];
-    moe_block_seq(&block, hidden, &x_seq, &mut got).expect("grouped nq4 block");
+    moe_block_seq(&block, hidden, &x_seq, &mut got).expect("grouped quant block");
 
     let magnitude = want.iter().fold(1e-30f32, |acc, v| acc.max(v.abs()));
     let worst = max_abs_diff(&got, &want) / magnitude;
     let wrong_row = max_abs_diff(&got[..hidden], &want[hidden..2 * hidden]) / magnitude;
-    println!("grouped nq4 vs token path: rel {worst:e}, wrong row {wrong_row:e}");
-    assert!(worst < 5e-3, "grouped nq4 rel diff {worst:e} >= 5e-3");
+    println!("grouped {label} vs token path: rel {worst:e}, wrong row {wrong_row:e}");
+    assert!(worst < 5e-3, "grouped {label} rel diff {worst:e} >= 5e-3");
     assert!(
         wrong_row > 10.0 * worst.max(1e-6),
-        "grouped nq4 cannot discriminate rows: {worst:e} vs {wrong_row:e}"
+        "grouped {label} cannot discriminate rows: {worst:e} vs {wrong_row:e}"
     );
+}
+
+#[test]
+fn moe_block_seq_matches_the_token_path_for_stacked_nq4_experts() {
+    assert_moe_block_seq_matches_token_path_for_stacked_quant(
+        "nq4-32",
+        64,
+        32,
+        crate::runtime::StackedRows::Halves,
+        |vals, rows, cols| mcf::encode_nq_tensor(vals, rows, cols, 32).expect("encode nq4"),
+    );
+}
+
+/// Stacked `tq-128` and `tq-64` experts agree between `moe_block_seq` and the
+/// per-token `stacked_matvec` path on non-256-multiple column widths (384 and
+/// 192), exercising partial 256-element super-blocks.
+#[test]
+fn moe_block_seq_matches_the_token_path_for_stacked_tq_experts() {
+    for (label, group, rows_order) in [
+        ("tq-128", 128u32, crate::runtime::StackedRows::Interleaved),
+        ("tq-64", 64u32, crate::runtime::StackedRows::Halves),
+    ] {
+        assert_moe_block_seq_matches_token_path_for_stacked_quant(
+            label,
+            384,
+            192,
+            rows_order,
+            |vals, rows, cols| mcf::encode_tq_tensor(vals, rows, cols, group).expect("encode tq"),
+        );
+    }
 }
 
 /// `cargo test --release -p mantle-engine --lib bench_native_expert_matvec -- --ignored --nocapture`
@@ -1842,21 +1873,19 @@ fn deltanet_head_gate_follows_the_layer_activation() {
     assert!(gap > 1e-2, "the two gates only {gap} apart");
 }
 
-/// One expert of a stacked nq4 payload decodes to exactly what a rank-2 nq4
-/// matrix of that expert alone gives, for both stack shapes the routed
-/// block reads: gate/up `[E, 2I, H]` and down `[E, H, I]`.
-#[test]
-fn stacked_nq4_expert_matches_its_own_matrix() {
+fn assert_stacked_quant_expert_matches_own_matrix(
+    shapes: &[(usize, usize)],
+    encode: impl Fn(&[f32], usize, usize) -> (DType, Vec<u8>),
+) {
     let experts = 4;
-    for (rows, cols) in [(48, 64), (64, 96)] {
+    for &(rows, cols) in shapes {
         let values: Vec<f32> = scrambled_f32(experts * rows, cols)
             .as_chunks::<4>()
             .0
             .iter()
             .map(|b| f32::from_le_bytes(*b))
             .collect();
-        let (dtype, stack) =
-            mcf::encode_nq_tensor(&values, experts * rows, cols, 32).expect("encode stack");
+        let (dtype, stack) = encode(&values, experts * rows, cols);
         let stacked = StackedMat::Quant(
             Mat::from_owned_raw(experts * rows, cols, dtype, stack).expect("stack"),
         );
@@ -1869,7 +1898,7 @@ fn stacked_nq4_expert_matches_its_own_matrix() {
         let mut outputs = Vec::new();
         for expert in 0..experts {
             let own = &values[expert * rows * cols..(expert + 1) * rows * cols];
-            let (own_dtype, payload) = mcf::encode_nq_tensor(own, rows, cols, 32).expect("encode");
+            let (own_dtype, payload) = encode(own, rows, cols);
             let alone = Weight::QuantRaw {
                 name: "expert".to_string(),
                 mat: Mat::from_owned_raw(rows, cols, own_dtype, payload).expect("expert"),
@@ -1908,6 +1937,29 @@ fn stacked_nq4_expert_matches_its_own_matrix() {
                 &mut scales
             )
             .is_err()
+        );
+    }
+}
+
+/// One expert of a stacked nq4 payload decodes to exactly what a rank-2 nq4
+/// matrix of that expert alone gives, for both stack shapes the routed
+/// block reads: gate/up `[E, 2I, H]` and down `[E, H, I]`.
+#[test]
+fn stacked_nq4_expert_matches_its_own_matrix() {
+    assert_stacked_quant_expert_matches_own_matrix(&[(48, 64), (64, 96)], |vals, rows, cols| {
+        mcf::encode_nq_tensor(vals, rows, cols, 32).expect("encode nq4")
+    });
+}
+
+/// One expert of a stacked `tq-64` or `tq-128` payload decodes bit-for-bit to
+/// its rank-2 matrix, including partial 256-element super-blocks (`cols` 384
+/// and 192).
+#[test]
+fn stacked_tq_expert_matches_its_own_matrix() {
+    for group in [64u32, 128] {
+        assert_stacked_quant_expert_matches_own_matrix(
+            &[(48, 384), (64, 192)],
+            |vals, rows, cols| mcf::encode_tq_tensor(vals, rows, cols, group).expect("encode tq"),
         );
     }
 }

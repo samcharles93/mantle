@@ -385,11 +385,10 @@ fn validate_spec_inventory(
         }
         if inventory.is_expert_tensor(cfg, name) {
             match entry.dtype {
-                // Native NVFP4 and MXFP8 experts are decoded to BF16 at load;
-                // see `load_stacked_mat`.
+                // Native NVFP4 and MXFP8 experts stay zero-copy; see `load_stacked_mat`.
                 DType::F32 | DType::F16 | DType::BF16 | DType::NVFP4 | DType::MXFP8 => {}
-                // nq4 stacks are decoded per expert in the matvec.
-                dtype if dtype.is_nq() => {}
+                // nq4 and tq stacks are decoded per expert in the matvec.
+                dtype if is_stacked_quant_dtype(dtype) => {}
                 other => {
                     return Err(LoadError::Unsupported(format!(
                         "{name}: expert dtype {other} is not decoded by this loader"
@@ -3712,8 +3711,15 @@ pub(crate) fn load_moe_layer(
     })
 }
 
+/// Quantised dtypes accepted for rank-3 stacked expert weights and decoded
+/// per expert in the matvec.
+fn is_stacked_quant_dtype(dtype: DType) -> bool {
+    dtype.is_nq() || dtype.is_tq()
+}
+
 /// A stacked expert payload (`[experts, rows, cols]`), either a flattened
-/// dense matrix or a zero-copy native `NVFP4`/`MXFP8` block view.
+/// dense matrix, a zero-copy native `NVFP4`/`MXFP8` block view, or a
+/// row-coded quantised (`nq4`/`tq`) stack.
 fn load_stacked_mat(
     model: &ModelFile,
     name: &str,
@@ -3735,7 +3741,9 @@ fn load_stacked_mat(
         DType::NVFP4 | DType::MXFP8 => Ok(StackedMat::Native(NativeExpertMat::from_model(
             model, name, want,
         )?)),
-        dtype if dtype.is_nq() => Ok(StackedMat::Quant(Mat::from_model_flattened(model, name)?)),
+        dtype if is_stacked_quant_dtype(dtype) => {
+            Ok(StackedMat::Quant(Mat::from_model_flattened(model, name)?))
+        }
         other => Err(LoadError::Unsupported(format!(
             "{name}: stacked expert dtype {other} is outside the stacked slice"
         ))),
@@ -4651,5 +4659,67 @@ mod tests {
         assert_eq!(layer_cfgs[0].attn_window, 0);
         assert_eq!(layer_cfgs[0].head_dim, 16);
         assert_eq!(layer_cfgs[1].head_dim, 32);
+    }
+
+    #[test]
+    fn tq_stacked_experts_load_as_quant_stacks() {
+        const EXPERTS: usize = 2;
+        const ROWS: usize = 4;
+        const COLS: usize = 384; // non-256-multiple, exercises partial super-blocks
+        let values: Vec<f32> = (0..EXPERTS * ROWS * COLS)
+            .map(|i| (((i * 19 + 7) % 53) as f32 / 26.0 - 1.0) * 0.4)
+            .collect();
+
+        let dir = std::env::temp_dir().join(format!("mantle-loader-tq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        for group in [64u32, 128, 256] {
+            let (dtype, payload) =
+                mcf::encode_tq_tensor(&values, EXPERTS * ROWS, COLS, group).expect("encode tq");
+            let path = dir.join(format!("tq-{group}.mcf"));
+            let mut writer =
+                mcf::Writer::new(std::fs::File::create(&path).expect("create")).expect("writer");
+            writer
+                .add_flags(mcf::FLAG_TENSOR_DATA_ALIGNED64)
+                .expect("align64 flag");
+            let mut td = writer
+                .begin_section(SectionType::TENSOR_DATA, 1)
+                .expect("begin tensor data");
+            td.align(64).expect("align64");
+            let off = td.current_abs_offset().expect("offset");
+            td.write_all(&payload).expect("write payload");
+            td.end().expect("end tensor data");
+            let records = vec![mcf::TensorIndexRecord {
+                name: "experts.w13".to_string(),
+                dtype,
+                shape: vec![EXPERTS as u64, ROWS as u64, COLS as u64],
+                data_off: off,
+                data_size: payload.len() as u64,
+            }];
+            let idx = mcf::encode_tensor_index_section(&records).expect("encode index");
+            writer
+                .write_section(SectionType::TENSOR_INDEX, mcf::TENSOR_INDEX_VERSION, &idx)
+                .expect("write index");
+            writer.finalise().expect("finalise");
+
+            let model = ModelFile::map(&path).expect("map tq mcf");
+            let loaded =
+                load_stacked_mat(&model, "experts.w13", [EXPERTS, ROWS, COLS]).expect("load tq");
+            match loaded {
+                StackedMat::Quant(mat) => {
+                    assert_eq!(mat.dtype, dtype);
+                    assert_eq!((mat.rows, mat.cols), (EXPERTS * ROWS, COLS));
+                    assert_eq!(mat.raw(), payload.as_slice());
+                }
+                other => panic!("tq-{group} loaded as {other:?}, expected StackedMat::Quant"),
+            }
+            assert!(is_stacked_quant_dtype(dtype));
+        }
+
+        // Unsupported quant dtypes remain rejected by both checks.
+        assert!(!is_stacked_quant_dtype(DType::Q8));
+        assert!(!is_stacked_quant_dtype(DType::Q4));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
