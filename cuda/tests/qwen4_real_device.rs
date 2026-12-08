@@ -17,6 +17,16 @@
 //! with position-discrimination checks for both residual and KL, and top-1
 //! agreement rate.
 //!
+//! Measured on carina (RTX 3060 12 GiB, `KvDtype::F16`):
+//! - Short (37 tokens, pos 0..36): `Fast` `max_layer_l2 9.120e-3`, max residual
+//!   `1.06e-1` (wrong pos `4.72e-1`), mean KL `0.0100` (wrong pos `11.6558`),
+//!   argmax `36/37`; `Exact` `max_layer_l2 2.558e-2`, max residual `1.50e-1`
+//!   (wrong pos `4.95e-1`), mean KL `0.0167` (wrong pos `11.6509`), argmax
+//!   `35/37`.
+//! - Sparse QSA past threshold (2,060 tokens, checked 12 from pos 2,048,
+//!   `Fast`): max residual `1.48e-1` (wrong pos `5.68e-1`), mean KL `0.0001`
+//!   (wrong pos `17.6448`), argmax `12/12`.
+//!
 //! Run on a GPU with at least ~10 GiB free VRAM for long-context QSA (e.g.
 //! carina's RTX 3060); the short 128-context gate also fits on a 4 GiB card:
 //!

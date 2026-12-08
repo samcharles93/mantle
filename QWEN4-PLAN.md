@@ -217,13 +217,64 @@ selected rows are gathered from the layer cache in its own encoding
 reference's, every capture within 3.6e-7, and the same weights with an
 unbounded budget miss the sparse positions by 4.271e-3. Done.
 
-**Q6. Real checkpoint.** Pack (BF16 trunk, experts and PLE as published),
-`mantle run` on helix with the experts quantised, greedy fixture from
-`hf_greedy_fixture.py` on a short prompt. A BF16 reference run of the full
-model needs about 106 GiB, so the real-tier fixture is generated where that
-fits or layer by layer.
+**Q6. Real checkpoint. Done.**
+- **Shipped container:** `/work/models/mcf/Qwen4-35B-A3B.nq4-32-q8.mcf`
+  (`60.77 GiB`; `nq4-32` stacked experts `16.88 GiB`, `q8` trunk + `lm_head`
+  `2.23 GiB`, routers / `shared_expert_gate` / embeddings / mmap-ed PLE `bf16`
+  `41.64 GiB`) refreshed with `tokenizer-compat` via `mantle quantize --method
+  keep --tokenizer-dir`; `mantle verify` passes full (`10` metadata sections,
+  `3888/3888` TensorData chunks, root
+  `blake3:501f904f67ce0a6210fd59bce1e57789d58c61117d972925bf1b720a45837771`,
+  template `sha256:b5711e0f73c9cf59136b40c9faa2f746c707f238a18e3e94837268aad1`).
+- **Smoke (`helix` CPU):** `"The capital of France is **Paris**."` (chat) and
+  `" Paris. The capital of Germany is Berlin..."` (raw); Max RSS
+  `9,768,952 KiB` (`9.32 GiB`, `27` prompt tok, `3.64` gen tok/s).
+- **Tokenizer parity:** `tokenizer/tests/qwen4.rs` (2/2 pass against
+  `ref-venv-main` `transformers` 5.27.0.dev0 across plain, multilingual, code,
+  special tokens, rendered chat template, EOS `248044`).
+- **Real BF16 parity:** `oracle/qwen4_moe/real_parity.py` (float32
+  layer-major; `--tiny` diff `7.451e-09`) produced `real_greedy.json` across 37
+  tokens. `engine/tests/qwen4_real_parity.rs` (`LAYER_TOL = 3e-5`): worst layer
+  `rel_l2` `7.877e-6` (layer 39; layer 0 `4.413e-7`, vs `7.137e-1` wrong pos and
+  `2.598e-1` skipped layer), `40/40` router top-8 sets (`max weight drift
+  1.982e-6`), and `37/37` next-token argmax (`worst top-16 logit drift
+  3.223e-4` vs `4.032e0` wrong pos).
+- **Quant quality (`mantle compare`, 511 prose positions of `QWEN4-PLAN.md`):**
+  mean KL `0.07131`, median KL `0.02175`, p99 KL `0.98151`, max KL `2.68864`,
+  top-1 agreement `90.41%`, ref PPL `6.6486`, `nq4-32-q8` PPL `6.6029`.
 
-**Q7. Device.** Carina 3060 with `host_routed_experts`, PLE kept on storage.
+**Q7. Device. Done.** Residual hyper-connection streams, DeltaNet sigmoid gate,
+PLE n-gram injection, and full device QSA (`cub::DeviceTopK::MaxKeys` +
+`DeviceRadixSort` + F16/Q8 KV gather) with `host_routed_experts: true`.
+- **Tiny CUDA gate (`cuda/tests/qwen4_device.rs`, 24 tokens across QSA
+  threshold):** dense residual `4.05e-5`, sparse QSA residual `1.49e-5`
+  (dense-only diff `4.33e-2`, next pos `8.88e-1`), greedy argmax `24/24`.
+- **Real CUDA gate (`cuda/tests/qwen4_real_device.rs`, carina RTX 3060 12 GiB,
+  `0e09c21`, `KvDtype::F16`, `894.93s`):**
+  - Short 37 real tokens: `Fast` `max_layer_l2 9.120e-3`, max residual `1.06e-1`
+    (wrong pos `4.72e-1`), mean KL `0.0100` (wrong pos `11.6558`), argmax
+    `36/37`; `Exact` `max_layer_l2 2.558e-2`, max residual `1.50e-1` (wrong pos
+    `4.95e-1`), mean KL `0.0167` (wrong pos `11.6509`), argmax `35/37`.
+  - Sparse QSA past threshold (2,060 tokens, checked 12 from pos 2,048,
+    `Fast`): max residual `1.48e-1` (wrong pos `5.68e-1`), mean KL `0.0001`
+    (wrong pos `17.6448`), argmax `12/12`.
+- **Carina benchmarks** (commit `0e09c21`, CUDA 13.5 binary
+  `sha256:11e674c5127d443417bd07ad0de0a2a84e46b751a0e4c719fe0f28a64630c1a0`,
+  `3.32 GiB` weights / `612` tensors on device, `17.04 GiB` experts on host,
+  `11.54 GiB` free VRAM):
+
+| Run | Prompt | Decode | Context / KV | Max RSS | Speed (tok/s) |
+| --- | --- | --- | --- | --- | --- |
+| Mantle CPU (`-c 4096`) | 541 tok | 64 tok | — | 15.61 GiB | `4.74` prompt / `4.02` gen |
+| Mantle CUDA F16 KV (`-c 4096`) | 541 tok | 64 tok | 85 MiB KV, 6.6 MiB scratch | 16.73 GiB | `11.63` prompt / `9.91` gen (`773p` cold: `6.48` / `7.01`) |
+| Mantle CUDA Q8 KV (`-c 4096 --cache-type q8`) | 541 tok | 64 tok | 50 MiB KV, 4.8 MiB scratch | 16.74 GiB | `11.20` prompt / `7.12` gen |
+| Mantle CUDA sparse QSA (`-c 8192`) | 2,211 tok | 32 tok | 170 MiB KV, 6.6 MiB scratch | 18.63 GiB | `9.33` prompt / `9.21` gen |
+| `llama-bench` (`UD-IQ2_XXS`, `-ncmoe 40 -fa 1`) | 512 tok | 64 tok | 21.78 GiB GGUF | — | `pp512: 156.13 ± 7.02` / `tg64: 20.00 ± 0.56` |
+
+Note on the yardstick: `llama.cpp` (`a4e5552dbb`) runs batched prefill and a
+smaller ~2.06 bpw `UD-IQ2_XXS` GGUF (`21.78 GiB`), whereas Mantle runs the
+`60.77 GiB` `nq4-32-q8` container whose host-routed prefill currently steps
+token-by-token.
 
 Out of scope until asked: the MTP block (speculative decoding) and the vision
 tower. Both load-skip cleanly by name.
