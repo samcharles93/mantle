@@ -32,7 +32,7 @@ use crate::{
     causal_short_conv_dynamic_in_place, causal_short_conv_static_in_place, convert_f32_to_bf16_n,
     l2_clip_headwise_in_place, log_scale_positions_in_place, logit_softcap, mul_sigmoid,
     rms0_concat_pair, rms0_headwise_in_place, rmsnorm, rmsnorm_rows, scale_f32_in_place,
-    store_kv_f16_rows, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
+    store_kv_f16_rows, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast, store_kv_q8_rows,
     tanh_gated_blend_in_place,
 };
 
@@ -2402,7 +2402,10 @@ fn run_looped_layer(
 }
 
 /// Default prompt chunk size for looped block-residual batched prefill.
-const LOOPED_PREFILL_CHUNK: usize = 64;
+/// Matches the non-looped path so a prompt fits in one chunk when scratch
+/// allocates, streaming host-resident experts once per chunk rather than once per
+/// 64 tokens.
+const LOOPED_PREFILL_CHUNK: usize = 256;
 
 /// Reusable device scratch for batched prefill of up to `cap` tokens.
 struct LoopedBatch {
@@ -3421,23 +3424,21 @@ fn prefill_looped_layer(
                 v_scales,
                 blocks_per_row,
             } => {
-                for row in 0..n {
-                    let cache_pos = (start_pos + row) % cache.cache_len;
-                    copy_d2d(cuda, &scratch.k, 0, &batch.k, row * kv_dim, kv_dim)?;
-                    copy_d2d(cuda, &scratch.v, 0, &batch.v, row * kv_dim, kv_dim)?;
-                    store_kv_pairs_q8_row_broadcast(
-                        cuda,
-                        k,
-                        k_scales,
-                        v,
-                        v_scales,
-                        &scratch.k,
-                        &scratch.v,
-                        cache_pos,
-                        kv_dim,
-                        *blocks_per_row,
-                    )?;
-                }
+                store_kv_q8_rows(
+                    cuda,
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    &batch.k,
+                    &batch.v,
+                    start_pos,
+                    0,
+                    n,
+                    kv_dim,
+                    *blocks_per_row,
+                    cache.cache_len,
+                )?;
                 attention_batch_mixed_biased(
                     cuda,
                     &batch.q,

@@ -218,6 +218,8 @@ impl DeviceModel {
         if n < 2 {
             return Some("fewer than two tokens: the reference needs at least two rows".into());
         }
+        // `prefill()` dispatches `self.looped.is_some()` to `self.prefill_looped`
+        // ahead of `prefill_gate`; keep this defensive guard here too.
         if self.looped.is_some() {
             return Some(format!(
                 "architecture {} runs the exact token-by-token path",
