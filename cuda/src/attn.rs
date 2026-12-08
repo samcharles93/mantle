@@ -1136,9 +1136,8 @@ impl AttentionSplits {
     }
 }
 
-/// Warp-equivalent block count for choosing the split count. Shared-tile
-/// launches use one block per KV head. Wide warps retain the original chunk
-/// boundaries so their softmax reductions follow the same order.
+/// Warp-equivalent block count for choosing the split count. Retaining the
+/// original chunk boundaries keeps softmax reductions in the same order.
 pub fn decode_head_warps(n_head: usize, kv_heads: usize, head_dim: usize) -> usize {
     if kv_heads == 0 || !n_head.is_multiple_of(kv_heads) {
         return n_head;
@@ -1149,9 +1148,6 @@ pub fn decode_head_warps(n_head: usize, kv_heads: usize, head_dim: usize) -> usi
         64 => 2,
         _ => 1,
     };
-    if matches!(head_dim, 64 | 128 | 256) && (9..=128).contains(&gqa) {
-        return kv_heads * DECODE_WARPS_PER_BLOCK;
-    }
     let per_warp = if gqa >= cap { cap } else { gqa.min(2) }.max(1);
     kv_heads * gqa.div_ceil(per_warp)
 }

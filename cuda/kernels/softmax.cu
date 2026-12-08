@@ -1423,7 +1423,7 @@ namespace
   // The shared path keeps the warp group aligned to one KV head. Other shapes
   // cap each lane's q and accumulator registers at about 64 floats.
   template <int LPP, int NV, int GH, bool SHARE = false,
-            int MAX_WARPS = ATTN_DECODE_WARPS, bool SLOT_WARPS = false>
+            int MAX_WARPS = ATTN_DECODE_WARPS>
   __launch_bounds__(MAX_WARPS * WARP_SIZE, MAX_WARPS > ATTN_DECODE_WARPS ? 1 : 2)
   __global__ void attention_decode_split_kernel(const AttnDecodeArgs a)
   {
@@ -1433,9 +1433,7 @@ namespace
     const int local_warp = threadIdx.x / WARP_SIZE;
     const int warp = SHARE ? local_warp
                            : blockIdx.y * ATTN_DECODE_WARPS + local_warp;
-    const int slot = SLOT_WARPS
-                         ? local_warp * (SLOTS / 2) + (lane / LPP) % (SLOTS / 2)
-                         : lane / LPP;
+    const int slot = lane / LPP;
     const int sub = lane & (LPP - 1);
     const int chunk = blockIdx.x;
 
@@ -1448,9 +1446,8 @@ namespace
     if (a.gqa > 0)
     {
       const int per_kv = (a.gqa + GH - 1) / GH;
-      kv_head = (SHARE || SLOT_WARPS) ? blockIdx.y : warp / per_kv;
-      first = kv_head * a.gqa +
-              (SLOT_WARPS ? 0 : (SHARE ? warp : warp % per_kv) * GH);
+      kv_head = SHARE ? blockIdx.y : warp / per_kv;
+      first = kv_head * a.gqa + (SHARE ? warp : warp % per_kv) * GH;
       count = min(GH, kv_head * a.gqa + a.gqa - first);
       if (kv_head >= a.kv_heads)
         return;
@@ -1519,16 +1516,60 @@ namespace
       l[g] = seed_sink ? 1.0f : 0.0f;
     }
 
+    constexpr int TILE_ROWS = LPP * NV <= 8 ? 128 : (LPP * NV <= 16 ? 64 : 32);
+    constexpr int VECTORS = LPP * NV;
+    constexpr int SCALE_BLOCKS = VECTORS / 4;
     extern __shared__ uint4 tile[];
     uint4 *tile_k = tile;
-    uint4 *tile_v = tile + U * NV * WARP_SIZE;
-    float *tile_ks = reinterpret_cast<float *>(tile_v + U * NV * WARP_SIZE);
-    float *tile_vs = tile_ks + U * NV * WARP_SIZE;
+    uint4 *tile_v = tile + TILE_ROWS * VECTORS;
+    float *tile_ks = reinterpret_cast<float *>(tile_v + TILE_ROWS * VECTORS);
+    float *tile_vs = tile_ks + TILE_ROWS * SCALE_BLOCKS;
     for (int base = 0; base < span; base += SLOTS * U)
     {
-      // The previous tile must be consumed by every warp before it is replaced.
       if constexpr (SHARE)
-        __syncthreads();
+      {
+        if (base % TILE_ROWS == 0)
+        {
+          // No warp may overwrite the tile until every reader has consumed it.
+          __syncthreads();
+          for (int idx = threadIdx.x; idx < TILE_ROWS * VECTORS; idx += blockDim.x)
+          {
+            const int t = static_cast<int>(min(static_cast<int64_t>(lo) + base + idx / VECTORS,
+                                               static_cast<int64_t>(hi)));
+            const int cache_pos = use_ring ? (t % a.cache_len) : t;
+            const size_t kv_base = static_cast<size_t>(cache_pos) * a.kv_stride +
+                                   head_off + (idx % VECTORS) * 8;
+            if (kq8)
+            {
+              const uint2 raw = *reinterpret_cast<const uint2 *>(a.cache_k_q8 + kv_base);
+              tile_k[idx] = make_uint4(raw.x, raw.y, 0u, 0u);
+            }
+            else
+              tile_k[idx] = *reinterpret_cast<const uint4 *>(a.cache_k_f16 + kv_base);
+            if (vq8)
+            {
+              const uint2 raw = *reinterpret_cast<const uint2 *>(a.cache_v_q8 + kv_base);
+              tile_v[idx] = make_uint4(raw.x, raw.y, 0u, 0u);
+            }
+            else
+              tile_v[idx] = *reinterpret_cast<const uint4 *>(a.cache_v_f16 + kv_base);
+          }
+          if (kq8 || vq8)
+          {
+            for (int idx = threadIdx.x; idx < TILE_ROWS * SCALE_BLOCKS; idx += blockDim.x)
+            {
+              const int t = static_cast<int>(min(static_cast<int64_t>(lo) + base + idx / SCALE_BLOCKS,
+                                                 static_cast<int64_t>(hi)));
+              const int cache_pos = use_ring ? (t % a.cache_len) : t;
+              const size_t scale_index = static_cast<size_t>(cache_pos) * scale_stride +
+                                         (head_off >> 5) + idx % SCALE_BLOCKS;
+              if (kq8) tile_ks[idx] = a.cache_k_scales[scale_index];
+              if (vq8) tile_vs[idx] = a.cache_v_scales[scale_index];
+            }
+          }
+          __syncthreads();
+        }
+      }
       uint4 kraw[U][NV];
       uint4 vraw[U][NV];
       float kscale[U][NV];
@@ -1548,60 +1589,43 @@ namespace
 #pragma unroll
         for (int r = 0; r < NV; r++)
         {
-          const size_t scale_index = scale_base + ((head_off + dim0[r]) >> 5);
-          if (!SHARE || local_warp == 0)
+          if constexpr (SHARE)
           {
+            const int row = (base % TILE_ROWS) + j * SLOTS + slot;
+            const int idx = row * VECTORS + dim0[r] / 8;
+            const int scale_idx = row * SCALE_BLOCKS + dim0[r] / 32;
+            kraw[j][r] = tile_k[idx];
+            vraw[j][r] = tile_v[idx];
+            kscale[j][r] = kq8 ? tile_ks[scale_idx] : 1.0f;
+            vscale[j][r] = vq8 ? tile_vs[scale_idx] : 1.0f;
+          }
+          else
+          {
+            const size_t scale_index = scale_base + ((head_off + dim0[r]) >> 5);
             if (kq8)
             {
-              const uint2 raw = *reinterpret_cast<const uint2 *>(
-                  a.cache_k_q8 + kv_base + dim0[r]);
+              const uint2 raw = *reinterpret_cast<const uint2 *>(a.cache_k_q8 + kv_base + dim0[r]);
               kraw[j][r] = make_uint4(raw.x, raw.y, 0u, 0u);
               kscale[j][r] = a.cache_k_scales[scale_index];
             }
             else
             {
-              kraw[j][r] = *reinterpret_cast<const uint4 *>(a.cache_k_f16 +
-                                                            kv_base + dim0[r]);
+              kraw[j][r] = *reinterpret_cast<const uint4 *>(a.cache_k_f16 + kv_base + dim0[r]);
               kscale[j][r] = 1.0f;
             }
             if (vq8)
             {
-              const uint2 raw = *reinterpret_cast<const uint2 *>(
-                  a.cache_v_q8 + kv_base + dim0[r]);
+              const uint2 raw = *reinterpret_cast<const uint2 *>(a.cache_v_q8 + kv_base + dim0[r]);
               vraw[j][r] = make_uint4(raw.x, raw.y, 0u, 0u);
               vscale[j][r] = a.cache_v_scales[scale_index];
             }
             else
             {
-              vraw[j][r] = *reinterpret_cast<const uint4 *>(a.cache_v_f16 +
-                                                            kv_base + dim0[r]);
+              vraw[j][r] = *reinterpret_cast<const uint4 *>(a.cache_v_f16 + kv_base + dim0[r]);
               vscale[j][r] = 1.0f;
-            }
-            if constexpr (SHARE)
-            {
-              const int idx = (j * NV + r) * WARP_SIZE + lane;
-              tile_k[idx] = kraw[j][r];
-              tile_v[idx] = vraw[j][r];
-              tile_ks[idx] = kscale[j][r];
-              tile_vs[idx] = vscale[j][r];
             }
           }
         }
-      }
-      if constexpr (SHARE)
-      {
-        __syncthreads();
-#pragma unroll
-        for (int j = 0; j < U; j++)
-#pragma unroll
-          for (int r = 0; r < NV; r++)
-          {
-            const int idx = (j * NV + r) * WARP_SIZE + lane;
-            kraw[j][r] = tile_k[idx];
-            vraw[j][r] = tile_v[idx];
-            kscale[j][r] = tile_ks[idx];
-            vscale[j][r] = tile_vs[idx];
-          }
       }
 
       float s[GH][U];
@@ -1721,64 +1745,33 @@ namespace
 #pragma unroll
       for (int offset = LPP; offset < WARP_SIZE; offset <<= 1)
       {
-        float m_o, l_o;
+        const float m_o = __shfl_xor_sync(0xFFFFFFFFu, m[g], offset);
+        const float l_o = __shfl_xor_sync(0xFFFFFFFFu, l[g], offset);
         float acc_o[NV][8];
-        if (SLOT_WARPS && offset >= WARP_SIZE / 2)
+#pragma unroll
+        for (int r = 0; r < NV; r++)
         {
-          float *states = reinterpret_cast<float *>(tile);
-          const int state_stride = a.head_dim + 2;
-          const int own = (slot * GH + g) * state_stride;
-          const int peer = ((slot ^ (offset / LPP)) * GH + g) * state_stride;
-          if (lane < WARP_SIZE / 2 && sub == 0)
-          {
-            states[own] = m[g];
-            states[own + 1] = l[g];
-          }
-          if (lane < WARP_SIZE / 2)
-          {
 #pragma unroll
-            for (int r = 0; r < NV; r++)
-#pragma unroll
-              for (int k = 0; k < 8; k++)
-                states[own + 2 + dim0[r] + k] = acc[g][r][k];
-          }
-          __syncthreads();
-          m_o = states[peer];
-          l_o = states[peer + 1];
-#pragma unroll
-          for (int r = 0; r < NV; r++)
-#pragma unroll
-            for (int k = 0; k < 8; k++)
-              acc_o[r][k] = states[peer + 2 + dim0[r] + k];
-        }
-        else
-        {
-          m_o = __shfl_xor_sync(0xFFFFFFFFu, m[g], offset);
-          l_o = __shfl_xor_sync(0xFFFFFFFFu, l[g], offset);
-#pragma unroll
-          for (int r = 0; r < NV; r++)
-#pragma unroll
-            for (int k = 0; k < 8; k++)
-              acc_o[r][k] = __shfl_xor_sync(0xFFFFFFFFu, acc[g][r][k], offset);
+          for (int k = 0; k < 8; k++)
+            acc_o[r][k] = __shfl_xor_sync(0xFFFFFFFFu, acc[g][r][k], offset);
         }
         const float m_new = fmaxf(m[g], m_o);
-        if (m_new != -INFINITY)
+        if (m_new == -INFINITY)
+          continue;
+        const float a1 = (m[g] == -INFINITY) ? 0.0f : __expf(m[g] - m_new);
+        const float a2 = (m_o == -INFINITY) ? 0.0f : __expf(m_o - m_new);
+        l[g] = l[g] * a1 + l_o * a2;
+#pragma unroll
+        for (int r = 0; r < NV; r++)
         {
-          const float a1 = (m[g] == -INFINITY) ? 0.0f : __expf(m[g] - m_new);
-          const float a2 = (m_o == -INFINITY) ? 0.0f : __expf(m_o - m_new);
-          l[g] = l[g] * a1 + l_o * a2;
 #pragma unroll
-          for (int r = 0; r < NV; r++)
-#pragma unroll
-            for (int k = 0; k < 8; k++)
-              acc[g][r][k] = acc[g][r][k] * a1 + acc_o[r][k] * a2;
-          m[g] = m_new;
+          for (int k = 0; k < 8; k++)
+            acc[g][r][k] = acc[g][r][k] * a1 + acc_o[r][k] * a2;
         }
-        if (SLOT_WARPS && offset >= WARP_SIZE / 2)
-          __syncthreads();
+        m[g] = m_new;
       }
     }
-    if (SLOT_WARPS ? (local_warp != 0 || lane >= LPP) : slot != 0)
+    if (slot != 0)
       return;
 
     const bool single = a.n_chunks == 1;
@@ -2583,9 +2576,8 @@ extern "C"
       const int vectors = a.head_dim / 8;
       const int gqa = (a.n_head % a.kv_heads == 0) ? a.n_head / a.kv_heads : 0;
       const int cap = vectors <= 32 ? 4 : (vectors == 64 ? 2 : 1);
-      const bool share = vectors <= 32 && gqa > 8 && gqa <= 128;
-      const bool slot_warps = vectors <= 16 && gqa >= 5 && gqa <= 8 &&
-                              a.n_chunks > 1;
+      const bool share = vectors <= 32 && gqa > 4 && gqa <= 128 &&
+                         a.pos - a.start + 1 >= 128;
       const int gh = share ? 4
                        : gqa == 0 ? 1
                        : (vectors <= 32 && gqa > 2) ? min(gqa, 8)
@@ -2633,38 +2625,14 @@ extern "C"
     else                                                                       \
       MANTLE_SPLIT_LAUNCH(LPP, 1);                                             \
   } while (0)
-      if (slot_warps)
-      {
-        const int slots = WARP_SIZE / vectors;
-        const dim3 slot_grid(a.n_chunks, a.kv_heads);
-        const dim3 slot_block(2 * WARP_SIZE);
-        const size_t slot_bytes = static_cast<size_t>(slots) * gh *
-                                  (a.head_dim + 2) * sizeof(float);
-#define MANTLE_SLOT_LAUNCH(LPP, GH)                                           \
-        attention_decode_split_kernel<LPP, 1, GH, false,                     \
-                                      ATTN_DECODE_WARPS, true>                \
-            <<<slot_grid, slot_block, slot_bytes, stream>>>(split)
-#define MANTLE_SLOT_GH(LPP)                                                    \
-  do                                                                           \
-  {                                                                            \
-    if (gh == 8) MANTLE_SLOT_LAUNCH(LPP, 8);                                  \
-    else if (gh == 7) MANTLE_SLOT_LAUNCH(LPP, 7);                             \
-    else if (gh == 6) MANTLE_SLOT_LAUNCH(LPP, 6);                             \
-    else MANTLE_SLOT_LAUNCH(LPP, 5);                                           \
-  } while (0)
-        if (vectors == 8)
-          MANTLE_SLOT_GH(8);
-        else
-          MANTLE_SLOT_GH(16);
-#undef MANTLE_SLOT_GH
-#undef MANTLE_SLOT_LAUNCH
-      }
-      else if (share)
+      if (share)
       {
         const dim3 shared_grid(a.n_chunks, a.kv_heads);
         const dim3 shared_block(((gqa + gh - 1) / gh) * WARP_SIZE);
-        const size_t shared_size = SPLIT_UNROLL * WARP_SIZE *
-                                   (2 * sizeof(uint4) + 2 * sizeof(float));
+        const int tile_rows = vectors <= 8 ? 128 : (vectors <= 16 ? 64 : 32);
+        const size_t shared_size = static_cast<size_t>(tile_rows) *
+                                   (2 * vectors * sizeof(uint4) +
+                                    2 * (vectors / 4) * sizeof(float));
         if (vectors == 8 && gqa <= 16)
           attention_decode_split_kernel<8, 1, 4, true>
               <<<shared_grid, shared_block, shared_size, stream>>>(split);
