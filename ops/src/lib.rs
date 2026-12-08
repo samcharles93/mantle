@@ -26,11 +26,12 @@ pub mod rope;
 pub mod routing;
 pub mod softmax;
 mod special;
+pub mod streams;
 pub mod vision;
 
 pub use activations::{
-    exact_sigmoid, exact_silu, fast_softcap, gelu, gelu_exact, sigmoid, silu, softcap,
-    softcapped_swiglu, softplus,
+    GateActivation, exact_sigmoid, exact_silu, fast_softcap, gelu, gelu_exact, sigmoid, silu,
+    softcap, softcapped_swiglu, softplus,
 };
 pub use attention::{
     AttentionMask, CachedAttentionBatch, CachedAttentionGeometry, CachedAttentionInputs,
@@ -40,12 +41,15 @@ pub use attention::{
 };
 pub use clip::{l2_clip_headwise, scaled_l2_clip_headwise};
 pub use conv::{
-    Conv2dGeometry, DynamicConvGeometry, DynamicConvStepGeometry, conv2d_3x3, short_conv_dynamic,
-    short_conv_dynamic_step, short_conv_static, short_conv_static_step,
+    Conv2dGeometry, DynamicConvGeometry, DynamicConvStepGeometry, causal_conv_state_len,
+    causal_conv_step, conv2d_3x3, short_conv_dynamic, short_conv_dynamic_step, short_conv_static,
+    short_conv_static_step,
 };
 pub use elementwise::{add, add_scalar, add_scaled};
 pub use fastmath::{fast_exp, fast_exp_vec, fast_exp_vec8, gelu_vec, sigmoid_vec, silu_vec};
-pub use norm::{bf16_to_f32, layer_norm, rms_norm, rms_norm_gated, rms_norm_scalar, rms0};
+pub use norm::{
+    bf16_to_f32, layer_norm, rms_norm, rms_norm_gated, rms_norm_grouped, rms_norm_scalar, rms0,
+};
 pub use position::{RelativeBiasGeometry, log_scale_positions, relative_position_bias};
 #[cfg(target_arch = "x86_64")]
 pub use reduce::hsum_avx2;
@@ -53,4 +57,7 @@ pub use reduce::{dot, dot_scalar};
 pub use rope::{apply_rope, apply_rope_scalar};
 pub use routing::{MAX_TOP_K, RouterScore, select_routed_experts};
 pub use softmax::softmax;
+pub use streams::{
+    stream_inject_weights, stream_mix_activation, stream_mix_reduce, stream_write_back,
+};
 pub use vision::{PreprocessConfig, process_images, process_video_frames};

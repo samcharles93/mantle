@@ -89,6 +89,8 @@ pub struct ArchNames {
     pub moe_shared_up: Option<NameFn>,
     pub moe_shared_gate: Option<NameFn>,
     pub moe_shared_down: Option<NameFn>,
+    /// `[1, hidden]`: a sigmoid gate on the shared expert's output.
+    pub moe_shared_output_gate: Option<NameFn>,
     pub moe_expert_up: Option<ExpertFn>,
     pub moe_expert_gate: Option<ExpertFn>,
     pub moe_expert_down: Option<ExpertFn>,
@@ -119,6 +121,57 @@ pub struct ArchNames {
     pub mamba_d: Option<NameFn>,
     pub mamba_dt_bias: Option<NameFn>,
     pub mamba_norm: Option<NameFn>,
+
+    /// Parallel residual streams and their mixers.
+    pub streams: Option<StreamNames>,
+    /// A hashed n-gram embedding injected into the streams.
+    pub ngram_embed: Option<NgramEmbedNames>,
+    /// A query-selected attention indexer on the full-attention layers.
+    pub qsa_indexer: Option<QsaIndexerNames>,
+}
+
+/// One hyper-connection mixer: the grouped norm over the streams, the
+/// low-rank `down`/`up` mix and, before a sublayer, the per-stream `inject`
+/// weights for the write-back.
+#[derive(Clone)]
+pub struct MixerNames {
+    pub norm: NameFn,
+    pub down: NameFn,
+    pub up: NameFn,
+    pub inject: Option<NameFn>,
+}
+
+/// The mixers of a parallel-stream residual: one before each sublayer and one
+/// that reduces the streams before the head (its names ignore the layer).
+#[derive(Clone)]
+pub struct StreamNames {
+    pub attn: MixerNames,
+    pub ffn: MixerNames,
+    pub head: MixerNames,
+}
+
+/// A hashed n-gram embedding block. `table_shard` takes `(layer, shard)`.
+#[derive(Clone)]
+pub struct NgramEmbedNames {
+    pub table_shard: ExpertFn,
+    pub multipliers: NameFn,
+    pub head_offsets: NameFn,
+    pub head_sizes: NameFn,
+    pub key_proj: NameFn,
+    pub value_proj: NameFn,
+    pub norm_key: NameFn,
+    pub norm_query: NameFn,
+    pub norm_conv: NameFn,
+    pub conv: NameFn,
+}
+
+/// A query-selected attention indexer: one fused query/key projection and
+/// the per-head norms.
+#[derive(Clone)]
+pub struct QsaIndexerNames {
+    pub qk_proj: NameFn,
+    pub q_norm: NameFn,
+    pub k_norm: NameFn,
 }
 
 /// Inkling-2-Mini-specific tensor name templates bolted onto [`ArchNames`].
@@ -158,6 +211,8 @@ pub enum MoEExpertLayout {
     Separate,
     /// One stacked tensor, even rows gate and odd rows up.
     Interleaved,
+    /// One stacked tensor, each expert's gate rows first and its up rows after.
+    StackedHalves,
 }
 
 /// The routed-expert activation. The caps live on the loaded block.
@@ -212,7 +267,7 @@ pub struct ArchSpec {
 }
 
 /// Formats a template with `%d` placeholders consumed in order.
-fn fmt_d(template: &str, args: &[i64]) -> String {
+pub(crate) fn fmt_d(template: &str, args: &[i64]) -> String {
     let mut out = String::with_capacity(template.len() + 8);
     let mut rest = template;
     let mut args = args.iter();
@@ -451,6 +506,94 @@ pub fn qwen35_spec() -> ArchSpec {
             delta_dt_bias: ns(format!("{P}layers.%d.linear_attn.dt_bias")),
             ..ArchNames::default()
         },
+        ..ArchSpec::default()
+    }
+}
+
+/// Qwen4 hybrid (`qwen4_moe`): Qwen3.5's DeltaNet and gated attention with
+/// parallel residual streams in place of the layer norms, a softmax-routed MoE
+/// with stacked halves-ordered experts and a gated shared expert on every
+/// layer, a QSA indexer on the attention layers, and a hashed n-gram
+/// embedding on the layers `ple_layer_ids` names.
+pub fn qwen4_moe_spec() -> ArchSpec {
+    const P: &str = "model.language_model.";
+    let base = qwen35_spec().names;
+    let mixer = |prefix: String, inject: bool| MixerNames {
+        norm: ns(format!("{prefix}.hc_norm.weight")).expect("name"),
+        down: ns(format!("{prefix}.input_mix_weight_down.weight")).expect("name"),
+        up: ns(format!("{prefix}.input_mix_weight_up.weight")).expect("name"),
+        inject: inject
+            .then(|| ns(format!("{prefix}.block_inject_weight.weight")))
+            .flatten(),
+    };
+    let ple = |leaf: &str| ns(format!("{P}layers.%d.ple.{leaf}")).expect("name");
+    let names = ArchNames {
+        embedding: format!("{P}embed_tokens.weight"),
+        output_candidates: outputs(&["lm_head.weight"]),
+        q_norm_candidates: base.q_norm_candidates,
+        k_norm_candidates: base.k_norm_candidates,
+        wq: base.wq,
+        wk: base.wk,
+        wv: base.wv,
+        wo: base.wo,
+        delta_qkv_proj: base.delta_qkv_proj,
+        delta_a_proj: base.delta_a_proj,
+        delta_b_proj: base.delta_b_proj,
+        delta_z_proj: base.delta_z_proj,
+        delta_out_proj: base.delta_out_proj,
+        delta_conv: base.delta_conv,
+        delta_norm: base.delta_norm,
+        delta_a_log: base.delta_a_log,
+        delta_dt_bias: base.delta_dt_bias,
+        moe_router: ns(format!("{P}layers.%d.mlp.gate.weight")),
+        moe_experts_gate_up: ns(format!("{P}layers.%d.mlp.experts.gate_up_proj")),
+        moe_experts_down: ns(format!("{P}layers.%d.mlp.experts.down_proj")),
+        moe_shared_up: ns(format!("{P}layers.%d.mlp.shared_expert.up_proj.weight")),
+        moe_shared_gate: ns(format!("{P}layers.%d.mlp.shared_expert.gate_proj.weight")),
+        moe_shared_down: ns(format!("{P}layers.%d.mlp.shared_expert.down_proj.weight")),
+        moe_shared_output_gate: ns(format!("{P}layers.%d.mlp.shared_expert_gate.weight")),
+        streams: Some(StreamNames {
+            attn: mixer(format!("{P}layers.%d.attn_hyper_connection"), true),
+            ffn: mixer(format!("{P}layers.%d.mlp_hyper_connection"), true),
+            head: mixer(format!("{P}hyper_connection_mixer"), false),
+        }),
+        ngram_embed: Some(NgramEmbedNames {
+            table_shard: Arc::new(|layer: i64, shard: i64| {
+                fmt_d(
+                    "model.language_model.layers.%d.ple.ple_embedding.ngram_embedding.shard_%d.weight",
+                    &[layer, shard],
+                )
+            }),
+            multipliers: ple("ple_embedding.layer_multipliers"),
+            head_offsets: ple("ple_embedding.ngram_heads_offsets"),
+            head_sizes: ple("ple_embedding.ngram_heads_vocab_sizes"),
+            key_proj: ple("key_proj.weight"),
+            value_proj: ple("value_proj.weight"),
+            norm_key: ple("norm_key.weight"),
+            norm_query: ple("norm_query.weight"),
+            norm_conv: ple("norm_conv.weight"),
+            conv: ple("conv1d.weight"),
+        }),
+        qsa_indexer: Some(QsaIndexerNames {
+            qk_proj: ns(format!(
+                "{P}layers.%d.self_attn.indexer.index_qk_proj.weight"
+            ))
+            .expect("name"),
+            q_norm: ns(format!("{P}layers.%d.self_attn.indexer.q_layernorm.weight")).expect("name"),
+            k_norm: ns(format!("{P}layers.%d.self_attn.indexer.k_layernorm.weight")).expect("name"),
+        }),
+        ..ArchNames::default()
+    };
+    ArchSpec {
+        name: "qwen4_moe".to_string(),
+        has_qk_norm: true,
+        use_layer_types: true,
+        moe_expert_layout: MoEExpertLayout::StackedHalves,
+        moe_activation: MoEActivationKind::Silu,
+        moe_router_score: RouterScoreKind::Softmax,
+        moe_router_norm_eps: 0.0,
+        inventory: Some(Arc::new(crate::qwen4::Qwen4Inventory::new(names.clone()))),
+        names,
         ..ArchSpec::default()
     }
 }
@@ -727,6 +870,7 @@ pub fn prefix_arch_names(names: &mut ArchNames, prefix: &str) {
     names.moe_shared_up = prefixed_name(&names.moe_shared_up, prefix);
     names.moe_shared_gate = prefixed_name(&names.moe_shared_gate, prefix);
     names.moe_shared_down = prefixed_name(&names.moe_shared_down, prefix);
+    names.moe_shared_output_gate = prefixed_name(&names.moe_shared_output_gate, prefix);
     names.moe_experts_gate_up = prefixed_name(&names.moe_experts_gate_up, prefix);
     names.moe_experts_down = prefixed_name(&names.moe_experts_down, prefix);
     names.delta_qkv_proj = prefixed_name(&names.delta_qkv_proj, prefix);

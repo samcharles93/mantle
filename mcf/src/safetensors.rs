@@ -63,7 +63,9 @@ impl SafetensorsFile {
     /// and every dimension is positive.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let mut file = fs::File::open(path)?;
+        // A missing shard is the usual failure; name it.
+        let mut file = fs::File::open(path)
+            .map_err(|e| err(format!("safetensors: open {}: {e}", path.display())))?;
         let size = file.metadata()?.len();
         if size < 8 {
             return Err(err(format!(

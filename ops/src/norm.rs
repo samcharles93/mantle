@@ -8,6 +8,7 @@
 //! The BF16-to-f32 helper shifts the 16-bit pattern into the top 16 bits of an
 //! f32.
 
+use crate::activations::GateActivation;
 use crate::cpu;
 
 /// BF16 to f32: the top 16 bits of the f32 pattern.
@@ -123,8 +124,8 @@ fn rms_norm_in_place(dst: &mut [f32], weight: &[f32], eps: f32) {
     }
 }
 
-/// Gated RMSNorm: apply the SiLU gate, then RMS-normalise (or normalise first
-/// when `norm_before_gate` is true).
+/// Gated RMSNorm: apply the gate, then RMS-normalise (or normalise first when
+/// `norm_before_gate` is true). The gate's activation is the architecture's.
 ///
 /// # Panics
 ///
@@ -137,6 +138,7 @@ pub fn rms_norm_gated(
     weight: &[f32],
     eps: f32,
     norm_before_gate: bool,
+    activation: GateActivation,
 ) {
     assert!(
         src.len() == gate.len() && src.len() == weight.len(),
@@ -147,15 +149,39 @@ pub fn rms_norm_gated(
     if norm_before_gate {
         rms_norm(&mut dst[..src.len()], src, weight, eps);
         for i in 0..src.len() {
-            dst[i] *= crate::activations::silu(gate[i]);
+            dst[i] *= activation.apply(gate[i]);
         }
         return;
     }
 
     for i in 0..src.len() {
-        dst[i] = src[i] * crate::activations::silu(gate[i]);
+        dst[i] = src[i] * activation.apply(gate[i]);
     }
     rms_norm_in_place(&mut dst[..src.len()], weight, eps);
+}
+
+/// RMSNorm applied independently to each `group`-wide slice, with one weight
+/// over the whole vector: the hyper-connection norm over parallel streams.
+///
+/// # Panics
+///
+/// Panics unless `dst`, `src` and `weight` share a length that is a nonzero
+/// multiple of `group`.
+pub fn rms_norm_grouped(dst: &mut [f32], src: &[f32], weight: &[f32], group: usize, eps: f32) {
+    assert!(
+        group > 0 && src.len().is_multiple_of(group),
+        "grouped RMSNorm: {} values in groups of {group}",
+        src.len()
+    );
+    assert_eq!(dst.len(), src.len(), "dst and src length mismatch");
+    assert_eq!(weight.len(), src.len(), "weight and src length mismatch");
+    for ((dst, src), weight) in dst
+        .chunks_exact_mut(group)
+        .zip(src.chunks_exact(group))
+        .zip(weight.chunks_exact(group))
+    {
+        rms_norm(dst, src, weight, eps);
+    }
 }
 
 /// LayerNorm.
@@ -471,7 +497,15 @@ mod tests {
         let eps = 1e-5;
 
         let mut before = vec![0.0f32; n];
-        rms_norm_gated(&mut before, &src, &gate, &weight, eps, true);
+        rms_norm_gated(
+            &mut before,
+            &src,
+            &gate,
+            &weight,
+            eps,
+            true,
+            GateActivation::Silu,
+        );
         let mut base = vec![0.0f32; n];
         rms_norm(&mut base, &src, &weight, eps);
         for i in 0..n {
@@ -480,7 +514,15 @@ mod tests {
         }
 
         let mut after = vec![0.0f32; n];
-        rms_norm_gated(&mut after, &src, &gate, &weight, eps, false);
+        rms_norm_gated(
+            &mut after,
+            &src,
+            &gate,
+            &weight,
+            eps,
+            false,
+            GateActivation::Silu,
+        );
         let mut gated = vec![0.0f32; n];
         for i in 0..n {
             gated[i] = src[i] * crate::activations::silu(gate[i]);
@@ -490,6 +532,53 @@ mod tests {
         for i in 0..n {
             assert_eq!(after[i].to_bits(), want[i].to_bits(), "after {i}");
         }
+    }
+
+    #[test]
+    fn gated_sigmoid_differs_from_silu() {
+        let n = 16;
+        let src = src_values(n);
+        let gate: Vec<f32> = (0..n).map(|i| (i as f32) * 0.3 - 2.0).collect();
+        let weight = vec![1.0f32; n];
+        let mut sig = vec![0.0f32; n];
+        rms_norm_gated(
+            &mut sig,
+            &src,
+            &gate,
+            &weight,
+            1e-6,
+            true,
+            GateActivation::Sigmoid,
+        );
+        let mut base = vec![0.0f32; n];
+        rms_norm(&mut base, &src, &weight, 1e-6);
+        let mut gap = 0.0f32;
+        for i in 0..n {
+            let want = base[i] * crate::activations::exact_sigmoid(gate[i]);
+            assert_eq!(sig[i].to_bits(), want.to_bits(), "sigmoid gate {i}");
+            gap = gap.max((want - base[i] * crate::activations::silu(gate[i])).abs());
+        }
+        assert!(gap > 1e-2, "sigmoid and silu gates only {gap} apart");
+    }
+
+    #[test]
+    fn grouped_norm_normalises_each_group_on_its_own() {
+        // Two groups at very different scales: a whole-vector norm would leave
+        // the small group near zero, a grouped one gives both unit RMS.
+        let src = [1.0f32, -2.0, 3.0, -4.0, 100.0, 200.0, -300.0, 400.0];
+        let weight = [1.0f32, 2.0, 0.5, 1.0, 1.0, 1.0, 1.5, 0.25];
+        let mut got = [0.0f32; 8];
+        rms_norm_grouped(&mut got, &src, &weight, 4, 1e-6);
+        let mut want = [0.0f32; 8];
+        rms_norm(&mut want[..4], &src[..4], &weight[..4], 1e-6);
+        rms_norm(&mut want[4..], &src[4..], &weight[4..], 1e-6);
+        assert_eq!(got, want);
+        let mut whole = [0.0f32; 8];
+        rms_norm(&mut whole, &src, &weight, 1e-6);
+        assert!(
+            (whole[0] - got[0]).abs() > 0.1,
+            "grouping has to matter here"
+        );
     }
 
     #[test]

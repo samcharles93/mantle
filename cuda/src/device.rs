@@ -209,6 +209,25 @@ fn shape(tensor: &str, message: impl Into<String>) -> DeviceError {
     }
 }
 
+/// The final norm. The device runs single-stream models only, so a stream
+/// mixer before the head is refused rather than skipped.
+fn head_norm(instance: &Instance) -> Result<&LoadedVec, DeviceError> {
+    instance
+        .head_input
+        .norm()
+        .ok_or_else(|| unsupported("residual streams (hyper-connections) before the output head"))
+}
+
+/// A layer's attention and FFN input norms, refusing a multi-stream layer.
+fn layer_norms(layer: &Layer) -> Result<(&LoadedVec, &LoadedVec), DeviceError> {
+    layer.single_norms().ok_or_else(|| {
+        unsupported(format!(
+            "layer {}: residual streams (hyper-connections)",
+            layer.index
+        ))
+    })
+}
+
 fn unsupported(message: impl Into<String>) -> DeviceError {
     DeviceError::Unsupported(message.into())
 }
@@ -1492,7 +1511,7 @@ impl DeviceModel {
         } else {
             None
         };
-        let output_norm = upload_values(&cuda, &instance.output_norm)?;
+        let output_norm = upload_values(&cuda, head_norm(&instance)?)?;
 
         let per_layer = match &instance.gemma4_per_layer {
             Some(pl) => Some(DevicePerLayerInputs {
@@ -4163,6 +4182,13 @@ fn validate_supported(
         if layer.gemma4_moe.is_some() {
             return Err(what("Gemma 4 MoE block"));
         }
+        if layer
+            .delta_net
+            .as_ref()
+            .is_some_and(|dn| dn.output_gate != mantle_engine::runtime::GateActivation::Silu)
+        {
+            return Err(what("DeltaNet sigmoid output gate"));
+        }
         if !is_block {
             if layer.block_residual.is_some() {
                 return Err(what("block-attention residual"));
@@ -4196,7 +4222,10 @@ fn validate_supported(
         // An empty activation means the loader did not populate it; the
         // engine's dense FFN defaults to SiLU in that case.
         parse_ffn_activation(&layer.ffn_activation)?;
-        if layer.attn_norm.len() != hidden || layer.ffn_norm.len() != hidden {
+        let Some((attn_norm, ffn_norm)) = layer.single_norms() else {
+            return Err(what("residual streams (hyper-connections)"));
+        };
+        if attn_norm.len() != hidden || ffn_norm.len() != hidden {
             return Err(what("norm width differs from hidden size"));
         }
         for norm in [&layer.post_attn_norm, &layer.post_ffn_norm]
@@ -4411,9 +4440,10 @@ fn validate_supported(
             ),
         ));
     }
-    if instance.output_norm.len() != hidden {
+    let output_norm = head_norm(instance)?;
+    if output_norm.len() != hidden {
         return Err(shape(
-            &instance.output_norm.name,
+            &output_norm.name,
             "output norm width differs from hidden size",
         ));
     }
@@ -4908,7 +4938,7 @@ fn planned_aux_bytes(
         *count += 1;
         Ok(())
     }
-    add_typed(&mut bytes, &mut count, instance.output_norm.len(), 4)?;
+    add_typed(&mut bytes, &mut count, head_norm(instance)?.len(), 4)?;
     let mut v_ones_sizes: BTreeSet<usize> = BTreeSet::new();
     if let Some(per_layer) = &instance.gemma4_per_layer {
         add_typed(&mut bytes, &mut count, per_layer.projection_norm.len(), 4)?;
@@ -4929,8 +4959,9 @@ fn planned_aux_bytes(
                 .ok_or_else(|| shape("residency", "native MoE size overflows usize"))?;
             count += moe_tensors;
         }
-        add_typed(&mut bytes, &mut count, layer.attn_norm.len(), 4)?;
-        add_typed(&mut bytes, &mut count, layer.ffn_norm.len(), 4)?;
+        let (attn_norm, ffn_norm) = layer_norms(layer)?;
+        add_typed(&mut bytes, &mut count, attn_norm.len(), 4)?;
+        add_typed(&mut bytes, &mut count, ffn_norm.len(), 4)?;
         if let Some(norm) = &layer.post_attn_norm {
             add_typed(&mut bytes, &mut count, norm.len(), 4)?;
         }
@@ -5738,12 +5769,13 @@ fn upload_layer(
     // Gemma 4 BF16 rounding: the block rounds activations to BF16 when
     // it has a per-layer input, an MoE block, or a non-unit layer scale.
     let gemma4_round = ple.is_some() || layer.gemma4_moe.is_some() || layer.layer_scale != 1.0;
-    let attn_norm = upload_values(cuda, &layer.attn_norm)?;
+    let (attn_norm, ffn_norm) = layer_norms(layer)?;
+    let attn_norm = upload_values(cuda, attn_norm)?;
     let post_attn_norm = match &layer.post_attn_norm {
         Some(norm) => Some(upload_values(cuda, norm)?),
         None => None,
     };
-    let ffn_norm = upload_values(cuda, &layer.ffn_norm)?;
+    let ffn_norm = upload_values(cuda, ffn_norm)?;
     let post_ffn_norm = match &layer.post_ffn_norm {
         Some(norm) => Some(upload_values(cuda, norm)?),
         None => None,
@@ -6202,9 +6234,11 @@ mod tests {
             round_activations_bf16: false,
             gemma4_ple: None,
             gemma4_moe: None,
-            attn_norm: ones_vec("layers.0.attn_norm", hidden),
+            residual: mantle_engine::runtime::Residual::Single {
+                attn_norm: ones_vec("layers.0.attn_norm", hidden),
+                ffn_norm: ones_vec("layers.0.ffn_norm", hidden),
+            },
             post_attn_norm: None,
-            ffn_norm: ones_vec("layers.0.ffn_norm", hidden),
             post_ffn_norm: None,
             attn_q_norm: None,
             attn_k_norm: None,
@@ -6229,6 +6263,8 @@ mod tests {
             controllers: None,
             short_conv: None,
             delta_net: None,
+            ngram_embed: None,
+            qsa_indexer: None,
             mamba: None,
             moe: None,
             ffn_up: Some(zero_weight("layers.0.ffn_up", ffn, hidden)),
@@ -6240,7 +6276,7 @@ mod tests {
         Instance {
             config,
             embeddings: zero_weight("embed_tokens", vocab, hidden),
-            output_norm: ones_vec("output_norm", hidden),
+            head_input: mantle_engine::runtime::HeadInput::Norm(ones_vec("output_norm", hidden)),
             output: zero_weight("lm_head", vocab, hidden),
             layers: vec![layer],
             max_context,
@@ -7057,6 +7093,7 @@ mod tests {
                 value_dim,
                 conv_state: vec![0.0; (klen - 1) * conv_dim],
                 recurrent_state: vec![0.0; value_heads * head_key_dim * head_value_dim],
+                output_gate: mantle_engine::runtime::GateActivation::Silu,
             });
 
             inst.embeddings = det_weight("embed", vocab, hidden, 41);

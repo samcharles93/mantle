@@ -17,6 +17,7 @@ use crate::vision::VisionTower;
 use mantle_kernels::gemm::quant::{BuiltPacked4x8, BuiltQuantCache};
 use mantle_model::RopeTables;
 use mantle_model::rope::RopeScaling;
+pub use mantle_ops::GateActivation;
 use mcf::DType;
 
 /// One matrix the loader attached, with the tensor name it resolved to.
@@ -233,6 +234,8 @@ pub struct DeltaNetLayer {
     pub conv_state: Vec<f32>,
     /// `num_value_heads * head_key_dim * head_value_dim` floats.
     pub recurrent_state: Vec<f32>,
+    /// The activation on `z` before it gates the normalised output.
+    pub output_gate: GateActivation,
 }
 
 /// The Mamba block of one Falcon-H1 hybrid layer (`core.MambaLayer`).
@@ -281,47 +284,71 @@ pub struct MoEExpert {
 pub enum StackedMat {
     Dense(Mat),
     Native(NativeExpertMat),
+    /// A row-coded quantised payload (nq4) over the flattened
+    /// `[experts * rows, cols]` matrix, decoded in the matvec.
+    Quant(Mat),
 }
 
 impl StackedMat {
     pub fn dtype(&self) -> DType {
         match self {
-            Self::Dense(mat) => mat.dtype,
+            Self::Dense(mat) | Self::Quant(mat) => mat.dtype,
             Self::Native(native) => native.dtype,
         }
     }
 
     pub fn rows(&self) -> usize {
         match self {
-            Self::Dense(mat) => mat.rows,
+            Self::Dense(mat) | Self::Quant(mat) => mat.rows,
             Self::Native(native) => native.layout.experts * native.layout.rows,
         }
     }
 
     pub fn cols(&self) -> usize {
         match self {
-            Self::Dense(mat) => mat.cols,
+            Self::Dense(mat) | Self::Quant(mat) => mat.cols,
             Self::Native(native) => native.layout.cols,
         }
     }
 
     pub fn stride(&self) -> usize {
         match self {
-            Self::Dense(mat) => mat.stride,
+            Self::Dense(mat) | Self::Quant(mat) => mat.stride,
             Self::Native(native) => native.layout.cols,
         }
     }
 
     pub fn raw(&self) -> &[u8] {
         match self {
-            Self::Dense(mat) => mat.raw(),
+            Self::Dense(mat) | Self::Quant(mat) => mat.raw(),
             Self::Native(native) => native.raw(),
         }
     }
 }
 
+/// How a stacked expert's `2 * intermediate` gate/up rows are ordered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StackedRows {
+    /// Even rows gate, odd rows up, unit by unit.
+    Interleaved,
+    /// The `intermediate` gate rows first, then the `intermediate` up rows.
+    Halves,
+}
+
+impl StackedRows {
+    /// Where unit `unit`'s gate and up values sit in one expert's
+    /// `2 * width` gate/up output.
+    #[inline]
+    pub fn gate_up_index(self, unit: usize, width: usize) -> (usize, usize) {
+        match self {
+            Self::Interleaved => (2 * unit, 2 * unit + 1),
+            Self::Halves => (unit, width + unit),
+        }
+    }
+}
+
 /// Stacked expert tensors: `gate_up` is `[experts, 2*intermediate, hidden]`
-/// with even rows gate and odd rows up; `down` is `[experts, hidden,
+/// with its rows ordered by `rows`; `down` is `[experts, hidden,
 /// intermediate]`.
 #[derive(Clone)]
 pub struct StackedExperts {
@@ -329,6 +356,7 @@ pub struct StackedExperts {
     pub down: StackedMat,
     pub experts: usize,
     pub intermediate: usize,
+    pub rows: StackedRows,
 }
 
 /// Where a routed block's experts live.
@@ -338,14 +366,14 @@ pub enum MoEExperts {
     Separate(Vec<MoEExpert>),
     /// One stacked gate/up tensor with interleaved rows and one stacked down
     /// tensor.
-    Interleaved(Box<StackedExperts>),
+    Stacked(Box<StackedExperts>),
 }
 
 impl MoEExperts {
     pub fn len(&self) -> usize {
         match self {
             Self::Separate(experts) => experts.len(),
-            Self::Interleaved(stacked) => stacked.experts,
+            Self::Stacked(stacked) => stacked.experts,
         }
     }
 
@@ -366,9 +394,7 @@ impl MoELayer {
                 .iter()
                 .map(|expert| triple(&expert.up, &expert.gate, &expert.down))
                 .sum(),
-            MoEExperts::Interleaved(stacked) => {
-                stacked.gate_up.raw().len() + stacked.down.raw().len()
-            }
+            MoEExperts::Stacked(stacked) => stacked.gate_up.raw().len() + stacked.down.raw().len(),
         };
         let shared = self
             .shared
@@ -394,6 +420,9 @@ pub struct MoEShared {
     pub gate: Weight,
     pub down: Weight,
     pub intermediate: usize,
+    /// `[1, hidden]`. When present the expert's output is scaled by
+    /// `sigmoid(output_gate · x)` before it joins the routed sum.
+    pub output_gate: Option<Weight>,
 }
 
 /// A mixture-of-experts block.
@@ -630,6 +659,10 @@ pub trait TraceSink {
     /// Residual after the FFN add, taken before the Gemma 4 per-layer input
     /// residual and layer scale.
     fn post_ffn_hidden(&mut self, _layer: usize, _values: &[f32]) {}
+
+    /// The positions a selecting attention layer attended to, ascending;
+    /// not called while it attends to every position.
+    fn attention_selection(&mut self, _layer: usize, _positions: &[usize]) {}
 }
 
 /// Model configuration needed by the dense runtime.
@@ -755,6 +788,152 @@ pub struct Gemma4MoELayer {
     pub scalar_root_size: f32,
 }
 
+/// How a layer's sublayers read and update the residual.
+///
+/// The architecture spec decides the form; the loader never infers it from
+/// which tensors happen to exist.
+pub enum Residual {
+    /// One residual stream. Each sublayer reads it through its own RMSNorm and
+    /// adds its output back.
+    Single {
+        attn_norm: LoadedVec,
+        ffn_norm: LoadedVec,
+    },
+    /// Several parallel residual streams (hyper-connections). Each sublayer
+    /// reads a learned mix of the normalised streams and writes its output back
+    /// into every stream with a learned per-stream weight.
+    Streams {
+        attn: Box<StreamMixer>,
+        ffn: Box<StreamMixer>,
+    },
+}
+
+/// A hyper-connection mixer over `streams` copies of a `hidden`-wide residual.
+///
+/// With `n` the grouped RMSNorm of the streams, the sublayer input is
+/// `mean_s(sigmoid(up(silu(down(n) / streams)))[s] * n[s])`, and with `inject`
+/// present each stream `s` gains `2 * sigmoid(inject(n) / streams)[s]` times
+/// the sublayer output.
+pub struct StreamMixer {
+    pub streams: usize,
+    /// The grouped RMSNorm weight, `[streams * hidden]`, as applied (a
+    /// one-centred checkpoint weight has had its one added at load).
+    pub norm: LoadedVec,
+    /// `[rank, streams * hidden]`.
+    pub down: Weight,
+    /// `[streams * hidden, rank]`.
+    pub up: Weight,
+    /// `[streams, streams * hidden]`. Absent on the mixer that reduces the
+    /// streams to one before the output head.
+    pub inject: Option<Weight>,
+}
+
+/// A hashed n-gram embedding injected into the residual streams.
+///
+/// Each token hashes its last `ngram_size - 1` predecessors (within the
+/// current EOS-delimited segment, padded with `eos_token`) into
+/// `(ngram_size - 1) * heads_per_ngram` table rows. The concatenated rows
+/// feed a value and a per-stream key; the stream-normalised query gates the
+/// value per stream, and a dilated causal conv adds local context. The table
+/// stays mapped: a token reads `heads` rows of `head_dim`.
+pub struct NgramEmbedding {
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub eos_token: i64,
+    /// One odd multiplier per history position, mixed by XOR.
+    pub multipliers: Vec<i64>,
+    /// Each head's first row in the concatenated table.
+    pub head_offsets: Vec<i64>,
+    /// Each head's modulus.
+    pub head_sizes: Vec<i64>,
+    /// The table in equal shards of `shard_rows` rows, `[shard_rows, head_dim]`.
+    pub shards: Vec<Weight>,
+    pub shard_rows: usize,
+    pub head_dim: usize,
+    /// `[streams * hidden, heads * head_dim]`.
+    pub key_proj: Weight,
+    /// `[hidden, heads * head_dim]`.
+    pub value_proj: Weight,
+    /// Grouped RMSNorms over `streams * hidden`, as applied.
+    pub norm_key: LoadedVec,
+    pub norm_query: LoadedVec,
+    pub norm_conv: LoadedVec,
+    /// Depthwise `[streams * hidden, kernel]` taps, spaced `conv_dilation`.
+    pub conv: ConvKernel,
+    pub conv_dilation: usize,
+    /// The previous `ngram_size - 1` tokens, newest last; EOS before the first.
+    pub history: Vec<i64>,
+    /// `(kernel - 1) * conv_dilation * streams * hidden` floats, oldest first.
+    pub conv_state: Vec<f32>,
+}
+
+impl NgramEmbedding {
+    /// Forget the history and the conv state, as at the start of a sequence.
+    pub fn reset(&mut self) {
+        self.history.fill(self.eos_token);
+        self.conv_state.fill(0.0);
+    }
+}
+
+/// The query-selected attention indexer of one attention layer.
+///
+/// `qk_proj` projects `heads` query heads and one key head of `head_dim`;
+/// each query keeps the `budget / compress_ratio` best complete key blocks of
+/// `compress_ratio` tokens plus its own partial block.
+pub struct QsaIndexer {
+    pub qk_proj: Weight,
+    pub q_norm: LoadedVec,
+    pub k_norm: LoadedVec,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub budget: usize,
+    pub compress_ratio: usize,
+    /// Raw keys of the incomplete block, `[compress_ratio, head_dim]`.
+    pub tail: Vec<f32>,
+    /// One normalised, rotated key per complete block, `[blocks, head_dim]`.
+    pub blocks: Vec<f32>,
+    /// The selected positions' rows, gathered for attention in the layer
+    /// cache's encoding; created on the first selection.
+    pub selected: Option<crate::kv::AttnCache>,
+    /// The positions the current query attends to, ascending; empty while
+    /// it attends to every position.
+    pub selection: Vec<usize>,
+}
+
+impl QsaIndexer {
+    /// Forget the compressed keys, as at the start of a sequence.
+    pub fn reset(&mut self) {
+        self.tail.fill(0.0);
+        self.blocks.clear();
+        self.selection.clear();
+    }
+}
+
+/// What the output head reads.
+pub enum HeadInput {
+    /// The single residual stream through the final RMSNorm.
+    Norm(LoadedVec),
+    /// The streams reduced to one by a mixer, with no norm after it.
+    Streams(Box<StreamMixer>),
+}
+
+impl HeadInput {
+    /// The final norm, when the head reads a single normalised stream.
+    pub fn norm(&self) -> Option<&LoadedVec> {
+        match self {
+            Self::Norm(norm) => Some(norm),
+            Self::Streams(_) => None,
+        }
+    }
+
+    pub fn norm_mut(&mut self) -> Option<&mut LoadedVec> {
+        match self {
+            Self::Norm(norm) => Some(norm),
+            Self::Streams(_) => None,
+        }
+    }
+}
+
 /// One decoder layer.
 ///
 /// The per-layer rope vectors are `None` unless the architecture computes them
@@ -794,9 +973,9 @@ pub struct Layer {
     /// corpus.
     pub gemma4_moe: Option<Gemma4MoELayer>,
 
-    pub attn_norm: LoadedVec,
+    /// How the attention and FFN sublayers read and update the residual.
+    pub residual: Residual,
     pub post_attn_norm: Option<LoadedVec>,
-    pub ffn_norm: LoadedVec,
     pub post_ffn_norm: Option<LoadedVec>,
     pub attn_q_norm: Option<LoadedVec>,
     pub attn_k_norm: Option<LoadedVec>,
@@ -841,6 +1020,10 @@ pub struct Layer {
     /// The Gated DeltaNet block; set exactly when `is_recurrent` and the layer
     /// is a Qwen3.5 `linear_attention` layer.
     pub delta_net: Option<DeltaNetLayer>,
+    /// A hashed n-gram embedding added to the streams before the layer.
+    pub ngram_embed: Option<Box<NgramEmbedding>>,
+    /// The QSA indexer of an attention layer that selects its keys.
+    pub qsa_indexer: Option<Box<QsaIndexer>>,
 
     /// The Mamba block of a Falcon-H1 hybrid layer. It runs alongside the
     /// attention block and its output is added to the attention output.
@@ -857,6 +1040,18 @@ pub struct Layer {
 }
 
 impl Layer {
+    /// The attention and FFN input norms of a single-stream layer; `None` for a
+    /// layer whose residual is a set of streams.
+    pub fn single_norms(&self) -> Option<(&LoadedVec, &LoadedVec)> {
+        match &self.residual {
+            Residual::Single {
+                attn_norm,
+                ffn_norm,
+            } => Some((attn_norm, ffn_norm)),
+            Residual::Streams { .. } => None,
+        }
+    }
+
     /// The inverse frequencies and attention scale this layer rotates with.
     ///
     /// Uses the fallback chain: a per-layer vector wins, then the instance
@@ -909,7 +1104,8 @@ impl std::fmt::Display for Tower {
 pub struct Instance {
     pub config: ModelConfig,
     pub embeddings: Weight,
-    pub output_norm: LoadedVec,
+    /// What the output head reads: the final norm or the stream mixer.
+    pub head_input: HeadInput,
     pub output: Weight,
     pub layers: Vec<Layer>,
 
@@ -1033,6 +1229,7 @@ impl Instance {
                 out.push(&mut moe.router);
                 if let Some(shared) = moe.shared.as_mut() {
                     out.extend([&mut shared.up, &mut shared.gate, &mut shared.down]);
+                    out.extend(shared.output_gate.as_mut());
                 }
                 if let MoEExperts::Separate(experts) = &mut moe.experts {
                     for expert in experts {

@@ -58,8 +58,8 @@ use crate::model::{Mat, NativeExpertMat};
 use crate::prefill::{BatchScratch, PrefillStats};
 use crate::profile::{self, Phase};
 use crate::runtime::{
-    ConvKernel, HiddenTaps, Instance, Layer, LoadedVec, MoEActivation, MoEExperts, MoELayer,
-    StackedMat, TraceSink, Weight,
+    ConvKernel, GateActivation, HiddenTaps, Instance, Layer, LoadedVec, MoEActivation, MoEExperts,
+    MoELayer, MoEShared, StackedMat, StackedRows, TraceSink, Weight,
 };
 
 /// Logit and residual multipliers passed from the runtime config rather than
@@ -150,6 +150,11 @@ impl std::fmt::Display for ForwardError {
 
 impl std::error::Error for ForwardError {}
 
+/// Why the shared decoder refuses a multi-stream (hyper-connection) layer:
+/// those run in their architecture's own forward driver.
+pub(crate) const STREAMS_REFUSED: &str =
+    "the shared decoder runs single-stream layers only; this one has residual streams";
+
 pub(crate) fn shape_error(tensor: &str, message: impl Into<String>) -> ForwardError {
     ForwardError::Shape {
         tensor: tensor.to_string(),
@@ -200,10 +205,14 @@ pub(crate) struct Dims {
     /// vectors `A_log`/`dt_bias`/`in_proj_a`/`in_proj_b`.
     pub(crate) delta_head: usize,
     pub(crate) mamba: MambaDims,
+    /// Residual-stream widths; zero for a single-stream model.
+    pub(crate) streams: StreamDims,
 }
 
 pub(crate) struct Scratch {
     pub(crate) x: Vec<f32>,
+    /// The residual streams and mixer buffers of a stream model.
+    pub(crate) streams: StreamScratch,
     pub(crate) norm: Vec<f32>,
     pub(crate) norm2: Vec<f32>,
     pub(crate) q: Vec<f32>,
@@ -263,6 +272,7 @@ impl Scratch {
     fn new(d: Dims) -> Self {
         Self {
             x: vec![0.0; d.hidden],
+            streams: StreamScratch::new(&d.streams, d.hidden),
             norm: vec![0.0; d.hidden],
             norm2: vec![0.0; d.hidden],
             q: vec![0.0; d.max_q_dim],
@@ -390,6 +400,12 @@ impl Model {
     ) -> Result<(), ForwardError> {
         let layer_count = self.instance.layers.len();
         let hidden = self.dims.hidden;
+        if self.has_streams() && !layers.is_empty() {
+            return Err(shape_error(
+                "hidden taps",
+                "a stream model has no single hidden row to tap",
+            ));
+        }
         self.hidden_taps
             .configure(layers, capacity, layer_count, hidden)
             .map_err(|message| shape_error("hidden taps", message))
@@ -461,6 +477,12 @@ impl Model {
                 mamba.conv_state.fill(0.0);
                 mamba.ssm_state.fill(0.0);
             }
+            if let Some(ngram) = &mut layer.ngram_embed {
+                ngram.reset();
+            }
+            if let Some(indexer) = &mut layer.qsa_indexer {
+                indexer.reset();
+            }
         }
     }
 
@@ -474,9 +496,13 @@ impl Model {
             return false;
         }
         let layers = &self.instance.layers;
-        let recurrent = layers
-            .iter()
-            .any(|l| l.short_conv.is_some() || l.delta_net.is_some() || l.mamba.is_some());
+        let recurrent = layers.iter().any(|l| {
+            l.short_conv.is_some()
+                || l.delta_net.is_some()
+                || l.mamba.is_some()
+                || l.ngram_embed.is_some()
+                || l.qsa_indexer.is_some()
+        });
         let wrapped = layers.iter().any(|l| {
             let len = l.attn_cache.cache_len();
             len > 0 && self.pos > len
@@ -674,20 +700,23 @@ impl Model {
         {
             let _embed = profile::scope(Phase::Embed);
             self.embed(tok as usize, input)?;
+            if self.has_streams() {
+                self.embed_streams();
+            }
         }
         self.store_tap(-1);
         if let Some(trace) = trace.as_deref_mut() {
-            trace.hidden_state(-1, &self.scratch.x);
+            trace.hidden_state(-1, self.residual_view());
         }
 
         let eps = self.instance.rms_epsilon;
         {
             let _layers = profile::scope(Phase::Layers);
             for index in 0..self.instance.layers.len() {
-                self.decoder_layer(index, pos, eps, trace.as_deref_mut())?;
+                self.decoder_layer(index, tok, pos, eps, trace.as_deref_mut())?;
                 self.store_tap(index as i32);
                 if let Some(trace) = trace.as_deref_mut() {
-                    trace.hidden_state(index as i32, &self.scratch.x);
+                    trace.hidden_state(index as i32, self.residual_view());
                 }
             }
         }
@@ -818,22 +847,22 @@ impl Model {
         let eps = self.instance.rms_epsilon;
         let hidden = self.dims.hidden;
         let vocab = self.dims.vocab;
+        {
+            let _norm = profile::scope(Phase::OutputNorm);
+            match self.instance.head_input.norm() {
+                Some(output_norm) => {
+                    let Scratch { x, norm, .. } = &mut self.scratch;
+                    rms_norm(&mut norm[..hidden], &x[..hidden], &output_norm.values, eps);
+                }
+                None => self.stream_head()?,
+            }
+        }
         let Model {
             instance,
             scratch,
             config,
             ..
         } = self;
-        {
-            let _norm = profile::scope(Phase::OutputNorm);
-            let Scratch { x, norm, .. } = scratch;
-            rms_norm(
-                &mut norm[..hidden],
-                &x[..hidden],
-                &instance.output_norm.values,
-                eps,
-            );
-        }
         {
             let _head = profile::scope(Phase::LmHead);
             let Scratch {
@@ -858,6 +887,7 @@ impl Model {
     fn decoder_layer<T: TraceSink + ?Sized>(
         &mut self,
         index: usize,
+        tok: i32,
         pos: usize,
         eps: f32,
         mut trace: Option<&mut T>,
@@ -866,16 +896,22 @@ impl Model {
         let scale = residual_scale(&self.config);
         let round_bf16 = self.instance.layers[index].round_activations_bf16;
 
+        let streams = self.has_streams();
+        if self.instance.layers[index].ngram_embed.is_some() {
+            self.ngram_inject(index, i64::from(tok))?;
+        }
         {
             let _norm = profile::scope(Phase::AttnNorm);
-            let layer = &self.instance.layers[index];
-            let Scratch { x, norm, .. } = &mut self.scratch;
-            rms_norm(
-                &mut norm[..hidden],
-                &x[..hidden],
-                &layer.attn_norm.values,
-                eps,
-            );
+            if streams {
+                self.stream_read(index, Sublayer::Attn)?;
+            } else {
+                let layer = &self.instance.layers[index];
+                let (attn_norm, _) = layer
+                    .single_norms()
+                    .ok_or_else(|| shape_error(&format!("layer {index}"), STREAMS_REFUSED))?;
+                let Scratch { x, norm, .. } = &mut self.scratch;
+                rms_norm(&mut norm[..hidden], &x[..hidden], &attn_norm.values, eps);
+            }
         }
 
         let attn_in_scale = self.instance.config.attention_in_multiplier;
@@ -918,6 +954,12 @@ impl Model {
                 pos,
             )?;
         }
+        if let Some(trace) = trace.as_deref_mut()
+            && let Some(indexer) = &self.instance.layers[index].qsa_indexer
+            && !indexer.selection.is_empty()
+        {
+            trace.attention_selection(index, &indexer.selection);
+        }
         if scale_out {
             for value in &mut self.scratch.attn_proj[..hidden] {
                 *value *= attn_out_scale;
@@ -934,7 +976,12 @@ impl Model {
         drop(attn_timer);
 
         let residual_timer = profile::scope(Phase::PostAttnResidual);
-        {
+        if streams {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.attention_output(index, &self.scratch.attn_proj[..hidden]);
+            }
+            self.stream_write(Sublayer::Attn)?;
+        } else {
             let Model {
                 instance, scratch, ..
             } = self;
@@ -959,16 +1006,17 @@ impl Model {
         }
         drop(residual_timer);
 
-        {
+        if streams {
+            let _norm = profile::scope(Phase::FfnNorm);
+            self.stream_read(index, Sublayer::Ffn)?;
+        } else {
             let _norm = profile::scope(Phase::FfnNorm);
             let layer = &self.instance.layers[index];
+            let (_, ffn_norm) = layer
+                .single_norms()
+                .ok_or_else(|| shape_error(&format!("layer {index}"), STREAMS_REFUSED))?;
             let Scratch { x, norm, .. } = &mut self.scratch;
-            rms_norm(
-                &mut norm[..hidden],
-                &x[..hidden],
-                &layer.ffn_norm.values,
-                eps,
-            );
+            rms_norm(&mut norm[..hidden], &x[..hidden], &ffn_norm.values, eps);
         }
         if round_bf16 {
             round_bf16_in_place(&mut self.scratch.norm[..hidden]);
@@ -987,7 +1035,18 @@ impl Model {
         }
 
         let tail_timer = profile::scope(Phase::PostFfnResidual);
-        {
+        if streams {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.ffn_output(index, &self.scratch.norm2[..hidden]);
+            }
+            self.stream_write(Sublayer::Ffn)?;
+            if let Some(trace) = trace {
+                trace.post_ffn_hidden(index, &self.scratch.streams.state);
+            }
+            // Post norms, per-layer inputs and layer scales are refused for
+            // stream models at validation.
+            return Ok(());
+        } else {
             let Model {
                 instance, scratch, ..
             } = self;
@@ -1376,12 +1435,14 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
     }
 
     check_embedding(&instance.embeddings, vocab, hidden)?;
-    if instance.output_norm.values.len() != hidden {
+    if let Some(output_norm) = instance.head_input.norm()
+        && output_norm.values.len() != hidden
+    {
         return Err(shape_error(
-            &instance.output_norm.name,
+            &output_norm.name,
             format!(
                 "output norm has {} values, hidden is {hidden}",
-                instance.output_norm.values.len()
+                output_norm.values.len()
             ),
         ));
     }
@@ -1445,10 +1506,28 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         if head_dim == 0 {
             return Err(shape_error(&label("layer"), "head_dim is zero"));
         }
+        if let Some(indexer) = &layer.qsa_indexer {
+            // The selection gathers from the layer's own cache.
+            if layer.shared_kv_source.is_some() || layer.delta_net.is_some() || layer.is_recurrent {
+                return Err(shape_error(
+                    &label("qsa indexer"),
+                    "an indexer needs an attention layer with its own KV cache",
+                ));
+            }
+            check_mat(
+                &indexer.qk_proj,
+                (indexer.heads + 1) * indexer.head_dim,
+                hidden,
+                &label("qsa indexer"),
+            )?;
+            quant_blocks = quant_blocks.max(quant_blocks_of(&indexer.qk_proj)?);
+        }
         max_head_dim = max_head_dim.max(head_dim);
 
-        check_vec(&layer.attn_norm, hidden, &label("attn norm"))?;
-        check_vec(&layer.ffn_norm, hidden, &label("ffn norm"))?;
+        if let Some((attn_norm, ffn_norm)) = layer.single_norms() {
+            check_vec(attn_norm, hidden, &label("attn norm"))?;
+            check_vec(ffn_norm, hidden, &label("ffn norm"))?;
+        }
         for norm in [&layer.post_attn_norm, &layer.post_ffn_norm]
             .into_iter()
             .flatten()
@@ -1456,6 +1535,9 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
             check_vec(norm, hidden, "post norm")?;
         }
 
+        if let Some(block) = &layer.moe {
+            quant_blocks = quant_blocks.max(moe_quant_scratch(block)?.1);
+        }
         // A layer has a dense SwiGLU FFN, a routed block, or both.
         match (&layer.ffn_up, &layer.ffn_gate, &layer.ffn_down) {
             (Some(up), Some(gate), Some(down)) => {
@@ -1471,7 +1553,12 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
                     quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
                 }
             }
-            (None, None, None) if layer.moe.is_some() => {}
+            (None, None, None) if layer.moe.is_some() => {
+                // A model routed on every layer still sizes the FFN scratch.
+                if let Some(block) = &layer.moe {
+                    max_ffn = max_ffn.max(moe_scratch_widths(block).0);
+                }
+            }
             _ => {
                 return Err(shape_error(
                     &label("ffn"),
@@ -1902,6 +1989,7 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         None => 0,
     };
     quant_blocks = quant_blocks.max(quant_blocks_of(&instance.output)?);
+    let streams = streams::validate_streams(instance, hidden, &mut quant_blocks)?;
 
     let max_q_dim = instance.head_count * max_head_dim;
     let max_kv_stride = instance
@@ -1934,6 +2022,7 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         delta_value,
         delta_head,
         mamba,
+        streams,
     })
 }
 
@@ -2310,15 +2399,44 @@ fn attention(
         cache.store(cache_pos, &k[..kv_stride], &v[..kv_stride]);
     }
 
+    // An indexer chooses the positions this query reads; while it keeps
+    // them all, attention reads the cache window directly.
+    let selecting = match instance.layers[index].qsa_indexer.take() {
+        Some(mut indexer) => {
+            let layer = &instance.layers[index];
+            let selected = qsa::select(
+                &mut indexer,
+                &layer.attn_cache,
+                &norm[..hidden],
+                pos,
+                eps,
+                layer.rope(instance),
+                quant_q16,
+                quant_scales,
+            );
+            instance.layers[index].qsa_indexer = Some(indexer);
+            selected?
+        }
+        None => false,
+    };
+
     let layer = &instance.layers[index];
-    let cache: &AttnCache = &instance.layers[params.kv_idx].attn_cache;
     let heads_timer = profile::scope(Phase::AttnHeads);
+    let selection = layer
+        .qsa_indexer
+        .as_ref()
+        .filter(|_| selecting)
+        .and_then(|indexer| Some((indexer.selected.as_ref()?, indexer.selection.len())));
+    let (cache, last, start) = match selection {
+        Some((selected, rows)) => (selected, rows - 1, 0),
+        None => (&instance.layers[params.kv_idx].attn_cache, pos, start),
+    };
     run_attention(
         cache,
         &q[..q_dim],
         &mut attn_out[..q_dim],
         scores,
-        pos,
+        last,
         start,
         params.head_dim,
         n_head,
@@ -2758,6 +2876,7 @@ fn delta_net(
     let out_proj = &dl.out_proj;
     let conv = &dl.conv;
     let norm_values = &dl.norm.values;
+    let output_gate = dl.output_gate;
     let a_log = &dl.a_log.values;
     let dt_bias = &dl.dt_bias.values;
     let conv_state = &mut dl.conv_state;
@@ -2856,10 +2975,17 @@ fn delta_net(
     let scale = (1.0f64 / (head_key_dim as f64).sqrt()) as f32;
     let state_per_head = head_key_dim * head_value_dim;
 
+    // Once per key head, before the value heads that share it: the epsilon
+    // makes the normalisation not quite idempotent, so a second pass moves
+    // a short key.
+    for head in delta_q[..key_dim]
+        .chunks_exact_mut(head_key_dim)
+        .chain(delta_k[..key_dim].chunks_exact_mut(head_key_dim))
+    {
+        l2_norm_in_place(head);
+    }
     for hv in 0..value_heads {
         let hk = if group > 1 { hv / group } else { hv };
-        l2_norm_in_place(&mut delta_q[hk * head_key_dim..(hk + 1) * head_key_dim]);
-        l2_norm_in_place(&mut delta_k[hk * head_key_dim..(hk + 1) * head_key_dim]);
         let q_head = &delta_q[hk * head_key_dim..(hk + 1) * head_key_dim];
         let k_head = &delta_k[hk * head_key_dim..(hk + 1) * head_key_dim];
         let v_head = &delta_v[hv * head_value_dim..(hv + 1) * head_value_dim];
@@ -2897,19 +3023,14 @@ fn delta_net(
             delta_out[out_start + v] = sum;
         }
 
-        // `norm_before_gate = true`: norm through a copy so source and
-        // destination can alias cleanly.
-        delta_head[..head_value_dim]
-            .copy_from_slice(&delta_out[out_start..out_start + head_value_dim]);
-        rms_norm(
+        norm_and_gate_head(
             &mut delta_out[out_start..out_start + head_value_dim],
-            &delta_head[..head_value_dim],
+            &mut delta_head[..head_value_dim],
+            z_head,
             norm_values,
             eps,
+            output_gate,
         );
-        for v in 0..head_value_dim {
-            delta_out[out_start + v] *= silu(z_head[v]);
-        }
     }
 
     // The out projection consumes the whole value vector.
@@ -2960,6 +3081,24 @@ fn rms_norm_gated(
             tmp[i] = dst[i] * silu(gate[i]);
         }
         rms_norm(&mut dst[..n], &tmp[..n], weight, eps);
+    }
+}
+
+/// One DeltaNet value head's output: RMS-normalised (through `tmp`, so source
+/// and destination do not alias), then multiplied by the gate on `z`
+/// (`norm_before_gate = true`).
+fn norm_and_gate_head(
+    out: &mut [f32],
+    tmp: &mut [f32],
+    z: &[f32],
+    norm: &[f32],
+    eps: f32,
+    gate: GateActivation,
+) {
+    tmp.copy_from_slice(out);
+    rms_norm(out, tmp, norm, eps);
+    for (value, &z) in out.iter_mut().zip(z) {
+        *value *= gate.apply(z);
     }
 }
 
@@ -3235,6 +3374,27 @@ pub struct MoeScratch<'a> {
     pub gate: &'a mut [f32],
 }
 
+/// Scales the shared expert's output by `sigmoid(output_gate · x)` when the
+/// block has that gate; the exact sigmoid, as the float32 reference.
+fn gate_shared_output(
+    out: &mut [f32],
+    shared: &MoEShared,
+    x: &[f32],
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    let Some(gate) = &shared.output_gate else {
+        return Ok(());
+    };
+    let mut logit = [0.0f32];
+    matvec(&mut logit, gate, x, quant_q16, quant_scales)?;
+    let scale = mantle_ops::exact_sigmoid(logit[0]);
+    for value in out {
+        *value *= scale;
+    }
+    Ok(())
+}
+
 /// The widest expert (and shared-expert) activation a block needs, and the
 /// gate/up width the stacked layout writes.
 pub fn moe_scratch_widths(block: &MoELayer) -> (usize, usize) {
@@ -3251,7 +3411,7 @@ pub fn moe_scratch_widths(block: &MoELayer) -> (usize, usize) {
                 .unwrap_or(0);
             (intermediate.max(shared), 0)
         }
-        MoEExperts::Interleaved(stacked) => {
+        MoEExperts::Stacked(stacked) => {
             (stacked.intermediate.max(shared), 2 * stacked.intermediate)
         }
     }
@@ -3306,6 +3466,13 @@ pub fn moe_block(
             &mut scratch.gate[..width],
             &mut scratch.act[..width],
             block.activation,
+            quant_q16,
+            quant_scales,
+        )?;
+        gate_shared_output(
+            &mut scratch.expert_out[..hidden],
+            shared,
+            x,
             quant_q16,
             quant_scales,
         )?;
@@ -3378,7 +3545,7 @@ pub fn moe_block(
                 )?;
             }
         }
-        MoEExperts::Interleaved(stacked) => {
+        MoEExperts::Stacked(stacked) => {
             let width = stacked.intermediate;
             let mut active: [(usize, f32); mantle_ops::MAX_TOP_K] =
                 [(0, 0.0); mantle_ops::MAX_TOP_K];
@@ -3404,7 +3571,7 @@ pub fn moe_block(
                 && let (StackedMat::Native(gu_native), StackedMat::Native(dn_native)) =
                     (&stacked.gate_up, &stacked.down)
             {
-                moe_interleaved_native_batch(
+                moe_stacked_native_batch(
                     out,
                     gu_native,
                     dn_native,
@@ -3412,6 +3579,7 @@ pub fn moe_block(
                     &x[..hidden],
                     width,
                     hidden,
+                    stacked.rows,
                     block.activation,
                 )?;
                 return Ok(());
@@ -3429,13 +3597,13 @@ pub fn moe_block(
                     expert_id,
                     &x[..hidden],
                     "moe gate/up",
+                    quant_q16,
+                    quant_scales,
                 )?;
                 for unit in 0..width {
-                    scratch.act[unit] = activated(
-                        scratch.gate_up[2 * unit],
-                        scratch.gate_up[2 * unit + 1],
-                        block.activation,
-                    );
+                    let (g, u) = stacked.rows.gate_up_index(unit, width);
+                    scratch.act[unit] =
+                        activated(scratch.gate_up[g], scratch.gate_up[u], block.activation);
                 }
                 stacked_matvec(
                     &mut scratch.expert_out[..hidden],
@@ -3443,6 +3611,8 @@ pub fn moe_block(
                     expert_id,
                     &scratch.act[..width],
                     "moe down",
+                    quant_q16,
+                    quant_scales,
                 )?;
                 for (value, expert_value) in out.iter_mut().zip(&scratch.expert_out[..hidden]) {
                     *value += weight * expert_value;
@@ -3503,8 +3673,18 @@ fn decode_native_expert_row(
 fn moe_quant_scratch(block: &MoELayer) -> Result<(usize, usize), ForwardError> {
     let mut blocks = quant_blocks_of(&block.router)?;
     if let Some(shared) = &block.shared {
-        for weight in [&shared.up, &shared.gate, &shared.down] {
+        for weight in [&shared.up, &shared.gate, &shared.down]
+            .into_iter()
+            .chain(shared.output_gate.as_ref())
+        {
             blocks = blocks.max(quant_blocks_of(weight)?);
+        }
+    }
+    if let MoEExperts::Stacked(stacked) = &block.experts {
+        for mat in [&stacked.gate_up, &stacked.down] {
+            if let StackedMat::Quant(quant) = mat {
+                blocks = blocks.max(quant.cols.div_ceil(32));
+            }
         }
     }
     Ok((blocks * 32, blocks))
@@ -3545,7 +3725,7 @@ pub fn moe_block_seq(
     let mut quant_scales = vec![0.0f32; quant_scales_len];
 
     let native = match &block.experts {
-        MoEExperts::Interleaved(stacked) => match (&stacked.gate_up, &stacked.down) {
+        MoEExperts::Stacked(stacked) => match (&stacked.gate_up, &stacked.down) {
             (StackedMat::Native(gate_up), StackedMat::Native(down)) => {
                 Some((stacked.as_ref(), gate_up, down))
             }
@@ -3614,6 +3794,13 @@ pub fn moe_block_seq(
                 &mut gate,
                 &mut act,
                 block.activation,
+                &mut quant_q16,
+                &mut quant_scales,
+            )?;
+            gate_shared_output(
+                &mut projected,
+                shared,
+                &xs[range.clone()],
                 &mut quant_q16,
                 &mut quant_scales,
             )?;
@@ -3706,9 +3893,10 @@ pub fn moe_block_seq(
             .enumerate()
             .for_each(|(slot, dst)| {
                 for (unit, value) in dst.iter_mut().enumerate() {
+                    let (g, u) = stacked.rows.gate_up_index(unit, width);
                     *value = activated(
-                        gate_up_out[2 * unit * rows + slot],
-                        gate_up_out[(2 * unit + 1) * rows + slot],
+                        gate_up_out[g * rows + slot],
+                        gate_up_out[u * rows + slot],
                         block.activation,
                     );
                 }
@@ -4458,7 +4646,7 @@ fn check_native_moe_shapes(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn moe_interleaved_native_batch(
+fn moe_stacked_native_batch(
     out: &mut [f32],
     gate_up: &NativeExpertMat,
     down: &NativeExpertMat,
@@ -4466,6 +4654,7 @@ fn moe_interleaved_native_batch(
     x: &[f32],
     width: usize,
     hidden: usize,
+    rows: StackedRows,
     activation: MoEActivation,
 ) -> Result<(), ForwardError> {
     let k = active.len();
@@ -4501,6 +4690,7 @@ fn moe_interleaved_native_batch(
             &mut act_buf[..k * width],
             &gu_buf[..k * gu_rows],
             width,
+            rows,
             activation,
         );
 
@@ -4532,11 +4722,36 @@ const ACTIVATION_MIN_PARALLEL: usize = 4096;
 
 /// Applies the routed block's activation across every active slot at once.
 ///
-/// `gate_up` holds `slots` interleaved `[gate, up]` pairs of `width` units, so
-/// unit `u` of slot `s` reads `gate_up[s * 2 * width + 2 * u]` and the flat
-/// array is interleaved unit by unit across the whole block: a chunk of `act`
-/// and twice as long a chunk of `gate_up` describe the same units.
-fn activate_slots(act: &mut [f32], gate_up: &[f32], width: usize, activation: MoEActivation) {
+/// `gate_up` holds `slots` blocks of `2 * width` values, slot `s` at
+/// `s * 2 * width`, ordered within the slot by `rows`. With interleaved rows
+/// the flat array is interleaved unit by unit across the whole block, so a
+/// chunk of `act` and twice as long a chunk of `gate_up` describe the same
+/// units and the work splits on any chunk boundary.
+fn activate_slots(
+    act: &mut [f32],
+    gate_up: &[f32],
+    width: usize,
+    rows: StackedRows,
+    activation: MoEActivation,
+) {
+    if rows == StackedRows::Halves {
+        let activate = |(act, gu): (&mut [f32], &[f32])| {
+            for (unit, value) in act.iter_mut().enumerate() {
+                *value = activated(gu[unit], gu[width + unit], activation);
+            }
+        };
+        if act.len() >= ACTIVATION_MIN_PARALLEL {
+            parallel::init();
+            act.par_chunks_mut(width)
+                .zip(gate_up.par_chunks(2 * width))
+                .for_each(activate);
+        } else {
+            act.chunks_mut(width)
+                .zip(gate_up.chunks(2 * width))
+                .for_each(activate);
+        }
+        return;
+    }
     if act.len() >= ACTIVATION_MIN_PARALLEL {
         parallel::init();
         act.par_chunks_mut(ACTIVATION_CHUNK)
@@ -4620,6 +4835,8 @@ fn stacked_matvec(
     expert: usize,
     x: &[f32],
     name: &str,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
 ) -> Result<(), ForwardError> {
     match mat {
         StackedMat::Dense(dense) => {
@@ -4631,6 +4848,27 @@ fn stacked_matvec(
             dense_matvec(dst, &view, x, name)
         }
         StackedMat::Native(native) => native_expert_matvec(dst, native, expert, x, name),
+        StackedMat::Quant(quant) => {
+            let rows = dst.len();
+            let cols = quant.cols;
+            let end = (expert + 1)
+                .checked_mul(rows)
+                .filter(|&end| end <= quant.rows)
+                .ok_or_else(|| shape_error(name, format!("expert {expert} is past the stack")))?;
+            if x.len() < cols || !decodes_in_matvec(quant.dtype) {
+                return Err(shape_error(
+                    name,
+                    format!("{} stack over {} activations", quant.dtype, x.len()),
+                ));
+            }
+            let layout = quant_layout(quant.rows, cols, quant.dtype, quant.raw().len())
+                .map_err(|message| shape_error(name, message))?;
+            let bpr = layout.blocks_per_row;
+            let qx = prepare_quant_vec(name, cols, bpr, x, quant_q16, quant_scales)?;
+            let decoded = raw_decoded_weights(name, quant)?.slice_rows(end - rows, bpr);
+            parallel::quant_matvec_decoded(dst, &decoded, bpr, &qx, cols);
+            Ok(())
+        }
     }
 }
 
@@ -5233,5 +5471,8 @@ pub(crate) fn embed_row(weight: &Weight, tok: usize, out: &mut [f32]) -> Result<
     Ok(())
 }
 
+mod qsa;
+mod streams;
 #[cfg(test)]
 mod tests;
+use streams::{StreamDims, StreamScratch, Sublayer};

@@ -16,19 +16,29 @@ fn activate_slots_matches_the_per_unit_formula() {
         ACTIVATION_MIN_PARALLEL,
         ACTIVATION_MIN_PARALLEL + 61,
     ] {
-        for width in [1usize, units] {
+        for (width, rows) in [1usize, units].into_iter().flat_map(|width| {
+            [
+                crate::runtime::StackedRows::Interleaved,
+                crate::runtime::StackedRows::Halves,
+            ]
+            .map(|rows| (width, rows))
+        }) {
             let gate_up: Vec<f32> = (0..2 * units)
                 .map(|index| ((index % 37) as f32 * 0.21 - 3.1).sin() * 6.0)
                 .collect();
             let want: Vec<f32> = (0..units)
-                .map(|unit| activated(gate_up[2 * unit], gate_up[2 * unit + 1], activation))
+                .map(|unit| {
+                    let base = unit / width * 2 * width;
+                    let (gate, up) = rows.gate_up_index(unit % width, width);
+                    activated(gate_up[base + gate], gate_up[base + up], activation)
+                })
                 .collect();
             let mut act = vec![0.0f32; units];
-            activate_slots(&mut act, &gate_up, width, activation);
+            activate_slots(&mut act, &gate_up, width, rows, activation);
             assert_eq!(
                 act.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                "{units} units in slots of {width}"
+                "{units} units in slots of {width}, {rows:?} rows"
             );
         }
     }
@@ -369,18 +379,19 @@ fn moe_block_matches_the_tiny_oracle() {
             .collect();
         let mat = crate::model::Mat::from_owned(experts * 2 * moe, hidden, DType::F32, bytes)
             .expect("halves matrix");
-        let MoEExperts::Interleaved(stacked) = &block.experts else {
+        let MoEExperts::Stacked(stacked) = &block.experts else {
             panic!("the tiny experts are interleaved");
         };
         let halves_block = MoELayer {
             router: block.router.clone(),
             expert_bias: block.expert_bias.clone(),
             shared: None,
-            experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
+            experts: MoEExperts::Stacked(Box::new(crate::runtime::StackedExperts {
                 gate_up: StackedMat::Dense(mat),
                 down: stacked.down.clone(),
                 experts,
                 intermediate: moe,
+                rows: crate::runtime::StackedRows::Interleaved,
             })),
             activation: block.activation,
             router_score: block.router_score,
@@ -897,11 +908,12 @@ fn bench_moe_block() {
             values: vec![0.0f32; experts],
         },
         shared: None,
-        experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
+        experts: MoEExperts::Stacked(Box::new(crate::runtime::StackedExperts {
             gate_up: StackedMat::Dense(gate_up),
             down: StackedMat::Dense(down),
             experts,
             intermediate: moe,
+            rows: crate::runtime::StackedRows::Interleaved,
         })),
         activation: MoEActivation::Silu,
         router_score: mantle_ops::routing::RouterScore::FastSigmoid,
@@ -1161,11 +1173,12 @@ fn native_expert_moe_block_matches_f32_dense() {
             values: vec![0.0f32; experts],
         },
         shared: None,
-        experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
+        experts: MoEExperts::Stacked(Box::new(crate::runtime::StackedExperts {
             gate_up,
             down,
             experts,
             intermediate: moe,
+            rows: crate::runtime::StackedRows::Interleaved,
         })),
         activation: MoEActivation::Silu,
         router_score: mantle_ops::routing::RouterScore::FastSigmoid,
@@ -1265,7 +1278,7 @@ fn bench_moe_block_seq() {
             values: vec![0.0f32; experts],
         },
         shared: None,
-        experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
+        experts: MoEExperts::Stacked(Box::new(crate::runtime::StackedExperts {
             gate_up: StackedMat::Native(
                 NativeExpertMat::from_owned(DType::NVFP4, [experts, 2 * moe, hidden], gu_payload)
                     .expect("native gate_up"),
@@ -1276,6 +1289,7 @@ fn bench_moe_block_seq() {
             ),
             experts,
             intermediate: moe,
+            rows: crate::runtime::StackedRows::Interleaved,
         })),
         activation: MoEActivation::Silu,
         router_score: mantle_ops::routing::RouterScore::FastSigmoid,
@@ -1408,6 +1422,7 @@ fn moe_block_seq_matches_the_token_path_for_native_experts() {
                 gate: dense("shared_gate", moe, hidden),
                 down: dense("shared_down", hidden, moe),
                 intermediate: moe,
+                output_gate: None,
             }
         });
 
@@ -1423,7 +1438,7 @@ fn moe_block_seq_matches_the_token_path_for_native_experts() {
                 values: vec![0.0f32; experts],
             },
             shared,
-            experts: MoEExperts::Interleaved(Box::new(crate::runtime::StackedExperts {
+            experts: MoEExperts::Stacked(Box::new(crate::runtime::StackedExperts {
                 gate_up: StackedMat::Native(
                     NativeExpertMat::from_owned(
                         DType::NVFP4,
@@ -1442,6 +1457,7 @@ fn moe_block_seq_matches_the_token_path_for_native_experts() {
                 ),
                 experts,
                 intermediate: moe,
+                rows: crate::runtime::StackedRows::Interleaved,
             })),
             activation: MoEActivation::Silu,
             router_score: mantle_ops::routing::RouterScore::FastSigmoid,
@@ -1527,4 +1543,279 @@ fn bench_native_expert_matvec() {
         let us = start.elapsed().as_secs_f64() * 1e6 / iters as f64;
         println!("{format:?} ({rows}x{cols}): {us:.1} us/call");
     }
+}
+
+/// Weights that vary from row to row, so pairing the wrong rows shows.
+fn scrambled_f32(rows: usize, cols: usize) -> Vec<u8> {
+    (0..rows * cols)
+        .flat_map(|i| {
+            let value = ((i * 2_654_435_761) % 1009) as f32 / 1009.0 - 0.5;
+            (value * 0.4).to_le_bytes()
+        })
+        .collect()
+}
+
+/// A dense stacked block whose gate/up rows are ordered by `rows`, built from
+/// one interleaved weight set so both orders describe the same experts.
+fn dense_stacked_block(
+    rows: crate::runtime::StackedRows,
+    shared: Option<crate::runtime::MoEShared>,
+) -> MoELayer {
+    let (experts, hidden, moe, top_k) = (6usize, 32usize, 8usize, 2usize);
+    let interleaved = scrambled_f32(experts * 2 * moe, hidden);
+    let gate_up_values = match rows {
+        crate::runtime::StackedRows::Interleaved => interleaved,
+        crate::runtime::StackedRows::Halves => {
+            let mut halves = vec![0u8; interleaved.len()];
+            let row_bytes = hidden * 4;
+            for expert in 0..experts {
+                for unit in 0..moe {
+                    for (dst_row, src_row) in [(unit, 2 * unit), (moe + unit, 2 * unit + 1)] {
+                        let dst = (expert * 2 * moe + dst_row) * row_bytes;
+                        let src = (expert * 2 * moe + src_row) * row_bytes;
+                        halves[dst..dst + row_bytes]
+                            .copy_from_slice(&interleaved[src..src + row_bytes]);
+                    }
+                }
+            }
+            halves
+        }
+    };
+    let mat = |rows: usize, cols: usize, values: Vec<u8>| {
+        crate::model::Mat::from_owned(rows, cols, DType::F32, values).expect("matrix")
+    };
+    MoELayer {
+        router: Weight::Dense {
+            name: "router".to_string(),
+            mat: mat(experts, hidden, scrambled_f32(experts, hidden)),
+        },
+        expert_bias: LoadedVec {
+            name: "bias".to_string(),
+            dtype: DType::F32,
+            values: vec![0.0f32; experts],
+        },
+        shared,
+        experts: MoEExperts::Stacked(Box::new(crate::runtime::StackedExperts {
+            gate_up: StackedMat::Dense(mat(experts * 2 * moe, hidden, gate_up_values)),
+            down: StackedMat::Dense(mat(
+                experts * hidden,
+                moe,
+                scrambled_f32(experts * hidden, moe),
+            )),
+            experts,
+            intermediate: moe,
+            rows,
+        })),
+        activation: MoEActivation::Silu,
+        router_score: mantle_ops::routing::RouterScore::Softmax,
+        top_k,
+        route_scale: 1.0,
+        norm_eps: 0.0,
+    }
+}
+
+fn stacked_input(seq: usize, hidden: usize) -> Vec<f32> {
+    (0..seq * hidden)
+        .map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.07)
+        .collect()
+}
+
+#[test]
+fn halves_rows_route_the_same_experts_as_interleaved_rows() {
+    use crate::runtime::StackedRows;
+    let (seq, hidden) = (3, 32);
+    let x = stacked_input(seq, hidden);
+    let (want, ..) = run_moe_seq(
+        &dense_stacked_block(StackedRows::Interleaved, None),
+        &x,
+        seq,
+        6,
+        2,
+        hidden,
+    );
+    let halves = dense_stacked_block(StackedRows::Halves, None);
+    let (got, ..) = run_moe_seq(&halves, &x, seq, 6, 2, hidden);
+    assert_eq!(got, want, "the two row orders must compute the same block");
+
+    // The same halves weights read as interleaved pair the wrong rows.
+    let mut misread = halves.clone();
+    if let MoEExperts::Stacked(stacked) = &mut misread.experts {
+        stacked.rows = StackedRows::Interleaved;
+    }
+    let (wrong, ..) = run_moe_seq(&misread, &x, seq, 6, 2, hidden);
+    let gap = wrong
+        .iter()
+        .zip(&want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(gap > 1e-3, "misread row order only {gap} off");
+}
+
+#[test]
+fn shared_output_gate_scales_the_shared_expert_by_its_sigmoid() {
+    use crate::runtime::{MoEShared, StackedRows};
+    let (seq, hidden, width) = (3, 32, 12);
+    let x = stacked_input(seq, hidden);
+    let dense = |name: &str, rows: usize, cols: usize, values: Vec<u8>| Weight::Dense {
+        name: name.to_string(),
+        mat: crate::model::Mat::from_owned(rows, cols, DType::F32, values).expect("weight"),
+    };
+    let gate_values: Vec<f32> = (0..hidden).map(|i| (i as f32 - 15.5) * 0.11).collect();
+    let shared = |output_gate: Option<Weight>| MoEShared {
+        up: dense("up", width, hidden, scrambled_f32(width, hidden)),
+        gate: dense("gate", width, hidden, scrambled_f32(width, hidden)),
+        down: dense("down", hidden, width, scrambled_f32(hidden, width)),
+        intermediate: width,
+        output_gate,
+    };
+    let run = |shared: Option<MoEShared>| {
+        run_moe_seq(
+            &dense_stacked_block(StackedRows::Halves, shared),
+            &x,
+            seq,
+            6,
+            2,
+            hidden,
+        )
+        .0
+    };
+    let routed = run(None);
+    let ungated = run(Some(shared(None)));
+    let gated = run(Some(shared(Some(dense(
+        "shared_expert_gate",
+        1,
+        hidden,
+        gate_values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    )))));
+
+    let mut spread = (f32::MAX, f32::MIN);
+    for position in 0..seq {
+        let row = &x[position * hidden..(position + 1) * hidden];
+        let logit: f32 = row.iter().zip(&gate_values).map(|(a, b)| a * b).sum();
+        let scale = mantle_ops::exact_sigmoid(logit);
+        spread = (spread.0.min(scale), spread.1.max(scale));
+        for i in position * hidden..(position + 1) * hidden {
+            let want = routed[i] + scale * (ungated[i] - routed[i]);
+            assert!(
+                (gated[i] - want).abs() <= 1e-5 * want.abs().max(1.0),
+                "position {position} lane {i}: {} vs {want}",
+                gated[i]
+            );
+        }
+    }
+    // The fixture has to exercise the gate: scales away from 1 and unequal.
+    assert!(
+        spread.1 < 0.95 && spread.1 - spread.0 > 0.05,
+        "gate spread {spread:?}"
+    );
+}
+
+#[test]
+fn deltanet_head_gate_follows_the_layer_activation() {
+    let n = 16;
+    let head: Vec<f32> = (0..n).map(|i| (i as f32 - 7.5) * 0.3).collect();
+    let z: Vec<f32> = (0..n).map(|i| (i as f32) * 0.4 - 3.0).collect();
+    let norm: Vec<f32> = (0..n).map(|i| 0.5 + 0.05 * i as f32).collect();
+    let mut normed = vec![0.0f32; n];
+    rms_norm(&mut normed, &head, &norm, 1e-6);
+
+    let gated = |gate| {
+        let mut out = head.clone();
+        let mut tmp = vec![0.0f32; n];
+        norm_and_gate_head(&mut out, &mut tmp, &z, &norm, 1e-6, gate);
+        out
+    };
+    let silu_out = gated(GateActivation::Silu);
+    let sigmoid_out = gated(GateActivation::Sigmoid);
+    for i in 0..n {
+        assert_eq!(silu_out[i], normed[i] * silu(z[i]), "silu {i}");
+        assert_eq!(
+            sigmoid_out[i],
+            normed[i] * mantle_ops::exact_sigmoid(z[i]),
+            "sigmoid {i}"
+        );
+    }
+    let gap = silu_out
+        .iter()
+        .zip(&sigmoid_out)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(gap > 1e-2, "the two gates only {gap} apart");
+}
+
+/// One expert of a stacked nq4 payload decodes to exactly what a rank-2 nq4
+/// matrix of that expert alone gives, for both stack shapes the routed
+/// block reads: gate/up `[E, 2I, H]` and down `[E, H, I]`.
+#[test]
+fn stacked_nq4_expert_matches_its_own_matrix() {
+    let experts = 4;
+    for (rows, cols) in [(48, 64), (64, 96)] {
+        let values: Vec<f32> = scrambled_f32(experts * rows, cols)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        let (dtype, stack) =
+            mcf::encode_nq_tensor(&values, experts * rows, cols, 32).expect("encode stack");
+        let stacked = StackedMat::Quant(
+            Mat::from_owned_raw(experts * rows, cols, dtype, stack).expect("stack"),
+        );
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.1)
+            .collect();
+        let blocks = cols / 32;
+        let mut q16 = vec![0i16; blocks * 32];
+        let mut scales = vec![0.0f32; blocks];
+        let mut outputs = Vec::new();
+        for expert in 0..experts {
+            let own = &values[expert * rows * cols..(expert + 1) * rows * cols];
+            let (own_dtype, payload) = mcf::encode_nq_tensor(own, rows, cols, 32).expect("encode");
+            let alone = Weight::QuantRaw {
+                name: "expert".to_string(),
+                mat: Mat::from_owned_raw(rows, cols, own_dtype, payload).expect("expert"),
+            };
+            let mut want = vec![0.0f32; rows];
+            matvec(&mut want, &alone, &x, &mut q16, &mut scales).expect("alone");
+            let mut got = vec![0.0f32; rows];
+            stacked_matvec(
+                &mut got,
+                &stacked,
+                expert,
+                &x,
+                "stack",
+                &mut q16,
+                &mut scales,
+            )
+            .expect("stacked");
+            assert_eq!(got, want, "expert {expert} of [{experts},{rows},{cols}]");
+            outputs.push(got);
+        }
+        // A slice off by one expert reads different rows.
+        assert!(
+            outputs
+                .windows(2)
+                .all(|pair| max_abs_diff(&pair[0], &pair[1]) > 1e-2)
+        );
+        let mut past = vec![0.0f32; rows];
+        assert!(
+            stacked_matvec(
+                &mut past,
+                &stacked,
+                experts,
+                &x,
+                "stack",
+                &mut q16,
+                &mut scales
+            )
+            .is_err()
+        );
+    }
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max)
 }

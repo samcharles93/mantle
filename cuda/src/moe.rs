@@ -513,7 +513,7 @@ mod tests {
                 values: vec![0.0f32; experts],
             },
             shared: None,
-            experts: MoEExperts::Interleaved(Box::new(StackedExperts {
+            experts: MoEExperts::Stacked(Box::new(StackedExperts {
                 gate_up: StackedMat::Native(
                     NativeExpertMat::from_owned(
                         ModelDType::NVFP4,
@@ -532,6 +532,7 @@ mod tests {
                 ),
                 experts,
                 intermediate: width,
+                rows: mantle_engine::runtime::StackedRows::Interleaved,
             })),
             activation,
             router_score: RouterScore::ExactSigmoid,

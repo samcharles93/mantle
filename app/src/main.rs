@@ -40,6 +40,7 @@ mod probe;
 mod probe_kl;
 mod quantize;
 mod show;
+mod staged;
 mod style;
 mod text;
 mod trace;

@@ -146,6 +146,14 @@ consumes the shared `Instance`, as `inkling.rs` does):
     two-token and conv state in the session.
 11. QSA indexer and compressed key cache, selection, and attention over the
     selected rows (the decode and prefill attention ops take an index list).
+12. **nq4 stacked experts. Done.** A rank-3 nq4 payload is coded row by
+    row over `[experts * rows, cols]`, so `StackedMat::Quant` keeps it mapped
+    and one expert is a row range decoded in the matvec, exactly what that
+    expert alone as a rank-2 nq4 matrix gives. The batched MoE path falls
+    back per position to the same kernel. `app/tests/qwen4_nq4_experts.rs`
+    quantises the tiny container's gate/up stacks with `mantle quantize`:
+    logits 1.6e-4 from the reference against 4.5e-8 in float32.
+    `quantize --calibration` still codes rank-3 stacks without GPTQ.
 
 ## Workstreams and gates
 
@@ -154,19 +162,60 @@ consumes the shared `Instance`, as `inkling.rs` does):
 experts, sharded n-gram table), packed to `tiny-model/tiny.mcf`. Positions
 0..10 are dense-exact, 11..23 need the indexer.
 
-**Q2. Shared ops 1 to 7**, each gated in its own crate, each with a
-discrimination assert.
+**Q2. Shared ops 1 to 7. Done.** Each is gated in its own crate with a
+discrimination assert. Softmax routing, the grouped norm, `GateActivation`,
+`causal_conv_step` (dilated) and the stream-mixer steps (`ops/src/streams.rs`;
+the caller runs the three matvecs) are in `mantle-ops`. Halves rows, the shared
+output gate and the DeltaNet sigmoid gate are runtime fields
+(`StackedRows`, `MoEShared::output_gate`, `DeltaNetLayer::output_gate`); the
+device refuses all three. The residual form is a type (`Residual`,
+`HeadInput`), so streams have a place on `Layer` and `Instance`.
 
 **Q3. Spec, config, loader** through the shared path; the tiny MCF loads
-with every tensor accounted for.
+with every tensor accounted for. Config, detection, `qwen4_moe_spec` and its
+inventory are in (`model/src/qwen4.rs`); `engine/tests/qwen4_inventory.rs`
+matches the tiny and the published checkpoints' text tensors exactly, by name
+and shape. The inventory reads the spec's own name templates. The loader
+builds the `Instance` (`engine/tests/qwen4_load.rs`): stream mixers, the
+n-gram block with its hash buffers checked against the config, indexers on
+the attention layers, and the one-centred norms shifted at load. The shared
+decoder, prefill and device refuse streams by name, so a run fails cleanly
+until Q4's driver exists. Done.
 
 **Q4. Dense driver.** Hyper-connections, DeltaNet, dense gated attention, MoE,
 PLE, final mixer. Gate: tiny fixture at sequence lengths under the indexer
 threshold, per layer and logits, f32 tolerance.
 
+Landed in the shared decoder, not a separate driver: `forward/streams.rs`
+reads each sublayer's input from the streams into the same scratch a norm
+fills, and writes its output back, so DeltaNet, attention and the routed
+block are the shared ones. The n-gram block adds into the streams before
+layer 1 reads them. `engine/tests/qwen4_parity.rs`: every stream row, every
+routed output and the logits at positions 0..10 within 3.6e-7 (bound 2e-6),
+against 0.12 for the neighbouring position and 3.2e-4 for a skipped layer;
+prefill after a reset lands on the same logits. Before the context cap, the
+dense run past the threshold sat 4.271e-3 from the reference, exactly the
+fixture's own dense-versus-indexed figure.
+
+The fixture exposed a shared DeltaNet bug: with more value than key heads,
+the CPU token path L2-normalised each key head once per value head. The
+epsilon makes a second pass move a key whose squared norm is near 1e-6; the
+tiny model's are about 7e-6, the published model's far larger. Fixed by
+normalising each key head once; the device path already did. Done.
+
 **Q5. QSA.** Indexer, compressed cache, selected attention. Gate: tiny
 fixture past the threshold, with the discrimination check that dense
 attention fails it.
+
+`forward/qsa.rs` runs in the shared attention: each position's raw indexer
+key joins a block, a complete block is averaged, normalised, and rotated at
+its first position, and past the threshold the query keeps the best
+`budget / compress_ratio` blocks plus the incomplete block's tokens. The
+selected rows are gathered from the layer cache in its own encoding
+(`AttnCache::gather`) and the shared attention kernel reads them.
+`qwen4_parity` now covers all 24 positions: every selection equals the
+reference's, every capture within 3.6e-7, and the same weights with an
+unbounded budget miss the sparse positions by 4.271e-3. Done.
 
 **Q6. Real checkpoint.** Pack (BF16 trunk, experts and PLE as published),
 `mantle run` on helix with the experts quantised, greedy fixture from
@@ -184,4 +233,7 @@ tower. Both load-skip cleanly by name.
 - Whether PLE rows stay BF16 on storage or get an 8-bit copy. The table is
   read 4 KiB per token, so BF16 on disk costs nothing measurable; quantising
   it only saves disk.
-- The quant variant for the experts is the owner's call.
+- Experts are nq4-32 (decided). 32.2 B expert parameters come to 16.9 GiB
+  at nq4-32, against 16.0 GiB at nq4-64 and 15.5 GiB at nq4-128. All fit;
+  the levels are fitted to 32-element blocks, and the other nq4 models in
+  `/work/models/mcf` are nq4-32.
