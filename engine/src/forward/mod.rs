@@ -37,7 +37,8 @@ use std::sync::OnceLock;
 
 use mantle_kernels::gemm::layout::{Family, grouped_regions, is_packed4_dtype, quant_layout};
 use mantle_kernels::gemm::quant::{
-    Packed4x8Ref, QuantCacheRef, QuantMat, dequantize_row, matvec_packed4, matvec_packed4_group,
+    Packed4x8Ref, QuantCacheRef, QuantMat, can_batch_quant, dequantize_row,
+    matmat_quant_rows_serial, matvec_packed4, matvec_packed4_group,
 };
 use mantle_kernels::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
 use mantle_kernels::quant::BLOCK;
@@ -3738,8 +3739,23 @@ pub fn moe_block_seq(
         },
         MoEExperts::Separate(_) => None,
     };
+    let quant_stacked = match &block.experts {
+        MoEExperts::Stacked(stacked) => match (&stacked.gate_up, &stacked.down) {
+            (StackedMat::Quant(gate_up), StackedMat::Quant(down)) => {
+                let gu_qm = mat_quant_mat(gate_up);
+                let dn_qm = mat_quant_mat(down);
+                if can_batch_quant(&gu_qm) && can_batch_quant(&dn_qm) {
+                    Some((stacked.as_ref(), gate_up, down, gu_qm, dn_qm))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        MoEExperts::Separate(_) => None,
+    };
 
-    let Some((stacked, gate_up, down)) = native else {
+    if native.is_none() && quant_stacked.is_none() {
         let (intermediate, gate_up_len) = moe_scratch_widths(block);
         let mut logits = vec![0.0f32; experts];
         let mut indices = vec![0usize; limit.max(1)];
@@ -3774,71 +3790,44 @@ pub fn moe_block_seq(
             out[range].copy_from_slice(&scratch.out[..hidden]);
         }
         return Ok(());
-    };
+    }
 
-    let width = stacked.intermediate;
-    let gate_up_rows = 2 * width;
-    check_native_moe_shapes(gate_up, down, width, hidden)?;
-
-    // A shared expert is one expert, so it keeps the per-token path.
     if let Some(shared) = &block.shared {
-        let shared_width = shared.intermediate;
-        let mut up = vec![0.0f32; shared_width];
-        let mut gate = vec![0.0f32; shared_width];
-        let mut act = vec![0.0f32; shared_width];
-        let mut projected = vec![0.0f32; hidden];
-        for position in 0..seq {
-            let range = position * hidden..(position + 1) * hidden;
-            ffn_project(
-                &mut projected,
-                &shared.up,
-                &shared.gate,
-                &shared.down,
-                &xs[range.clone()],
-                &mut up,
-                &mut gate,
-                &mut act,
-                block.activation,
-                &mut quant_q16,
-                &mut quant_scales,
-            )?;
-            gate_shared_output(
-                &mut projected,
-                shared,
-                &xs[range.clone()],
-                &mut quant_q16,
-                &mut quant_scales,
-            )?;
-            out[range].copy_from_slice(&projected);
-        }
+        run_moe_shared_seq(
+            shared,
+            hidden,
+            xs,
+            out,
+            block.activation,
+            &mut quant_q16,
+            &mut quant_scales,
+        )?;
     } else {
         out.fill(0.0);
     }
 
-    let mut logits = vec![0.0f32; experts];
-    let mut indices = vec![0usize; limit.max(1)];
-    let mut weights = vec![0.0f32; limit.max(1)];
-    let mut selections: Vec<(usize, usize, f32)> = Vec::with_capacity(seq * limit);
-    for position in 0..seq {
-        let range = position * hidden..(position + 1) * hidden;
-        route_moe_token(
-            block,
-            &xs[range],
-            &mut logits,
-            &mut indices[..limit],
-            &mut weights[..limit],
-            &mut quant_q16,
-            &mut quant_scales,
-        )?;
-        for slot in 0..limit {
-            let (expert, weight) = (indices[slot], weights[slot]);
-            if weight != 0.0 && expert < experts {
-                selections.push((expert, position, weight));
-            }
-        }
+    let selections = route_moe_seq(block, hidden, xs, limit, &mut quant_q16, &mut quant_scales)?;
+
+    if let Some((stacked, gate_up_mat, down_mat, gu_qm, dn_qm)) = quant_stacked {
+        return run_moe_quant_grouped(
+            out,
+            xs,
+            hidden,
+            experts,
+            stacked,
+            gate_up_mat,
+            down_mat,
+            gu_qm,
+            dn_qm,
+            block.activation,
+            &selections,
+        );
     }
-    // Visiting order, so the output does not depend on the router's tie order.
-    selections.sort_unstable_by_key(|&(expert, position, _)| (expert, position));
+
+    let (stacked, gate_up, down) = native.expect("checked native or quant_stacked");
+    let width = stacked.intermediate;
+    let gate_up_rows = 2 * width;
+    check_native_moe_shapes(gate_up, down, width, hidden)?;
 
     // Sized once for the widest group so a chunk does not churn buffers per
     // expert.
@@ -3929,6 +3918,235 @@ pub fn moe_block_seq(
             }
         }
         start = end;
+    }
+    Ok(())
+}
+
+fn mat_quant_mat(mat: &Mat) -> QuantMat<'_> {
+    QuantMat {
+        rows: mat.rows,
+        cols: mat.cols,
+        dtype: mat.dtype,
+        raw: mat.raw(),
+        cache: None,
+        packed4x8: None,
+    }
+}
+
+fn run_moe_shared_seq(
+    shared: &MoEShared,
+    hidden: usize,
+    xs: &[f32],
+    out: &mut [f32],
+    activation: MoEActivation,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    let seq = xs.len() / hidden;
+    let sw = shared.intermediate;
+    let mut up = vec![0.0f32; seq * sw];
+    let mut gate = vec![0.0f32; seq * sw];
+    let mut act = vec![0.0f32; seq * sw];
+    crate::prefill::project_batch(&mut up, &shared.up, xs, seq, quant_q16, quant_scales)?;
+    crate::prefill::project_batch(&mut gate, &shared.gate, xs, seq, quant_q16, quant_scales)?;
+    for ((dst, &g), &u) in act.iter_mut().zip(&gate).zip(&up) {
+        *dst = activated(g, u, activation);
+    }
+    crate::prefill::project_batch(out, &shared.down, &act, seq, quant_q16, quant_scales)?;
+    if let Some(output_gate) = &shared.output_gate {
+        let mut gate_logits = vec![0.0f32; seq * output_gate.rows()];
+        crate::prefill::project_batch(
+            &mut gate_logits,
+            output_gate,
+            xs,
+            seq,
+            quant_q16,
+            quant_scales,
+        )?;
+        let rows = output_gate.rows();
+        if rows == 0 {
+            return Err(shape_error(output_gate.name(), "empty shared expert gate"));
+        }
+        for (pos, chunk) in out.chunks_exact_mut(hidden).enumerate() {
+            let scale = mantle_ops::exact_sigmoid(gate_logits[pos * rows]);
+            for value in chunk {
+                *value *= scale;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn route_moe_seq(
+    block: &MoELayer,
+    hidden: usize,
+    xs: &[f32],
+    limit: usize,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<Vec<(usize, usize, f32)>, ForwardError> {
+    let seq = xs.len() / hidden;
+    let experts = block.experts.len();
+    let mut all_logits = vec![0.0f32; seq * experts];
+    crate::prefill::project_batch(
+        &mut all_logits,
+        &block.router,
+        xs,
+        seq,
+        quant_q16,
+        quant_scales,
+    )?;
+    let mut indices = vec![0usize; limit.max(1)];
+    let mut weights = vec![0.0f32; limit.max(1)];
+    let mut selections: Vec<(usize, usize, f32)> = Vec::with_capacity(seq * limit);
+    for (position, row_logits) in all_logits.chunks_exact_mut(experts).enumerate() {
+        select_routed_experts(
+            row_logits,
+            &block.expert_bias.values,
+            block.top_k,
+            block.route_scale,
+            block.norm_eps,
+            block.router_score,
+            &mut indices[..limit],
+            &mut weights[..limit],
+        )
+        .map_err(|message| shape_error("moe router", &message))?;
+        for slot in 0..limit {
+            let (expert, weight) = (indices[slot], weights[slot]);
+            if weight != 0.0 && expert < experts {
+                selections.push((expert, position, weight));
+            }
+        }
+    }
+    // Visiting order, so the output does not depend on the router's tie order.
+    selections.sort_unstable_by_key(|&(expert, position, _)| (expert, position));
+    Ok(selections)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_moe_quant_grouped(
+    out: &mut [f32],
+    xs: &[f32],
+    hidden: usize,
+    experts: usize,
+    stacked: &crate::runtime::StackedExperts,
+    gate_up_mat: &Mat,
+    down_mat: &Mat,
+    gu_qm: QuantMat<'_>,
+    dn_qm: QuantMat<'_>,
+    activation: MoEActivation,
+    selections: &[(usize, usize, f32)],
+) -> Result<(), ForwardError> {
+    let width = stacked.intermediate;
+    let gu_rows = 2 * width;
+    if gate_up_mat.cols != hidden || gate_up_mat.rows < experts * gu_rows {
+        return Err(shape_error(
+            "moe gate/up",
+            format!(
+                "expected at least [{}, {hidden}], got [{}, {}]",
+                experts * gu_rows,
+                gate_up_mat.rows,
+                gate_up_mat.cols
+            ),
+        ));
+    }
+    if down_mat.cols != width || down_mat.rows < experts * hidden {
+        return Err(shape_error(
+            "moe down",
+            format!(
+                "expected at least [{}, {width}], got [{}, {}]",
+                experts * hidden,
+                down_mat.rows,
+                down_mat.cols
+            ),
+        ));
+    }
+    if selections.is_empty() {
+        return Ok(());
+    }
+
+    let mut groups: Vec<(usize, usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    while start < selections.len() {
+        let expert = selections[start].0;
+        let mut end = start + 1;
+        while end < selections.len() && selections[end].0 == expert {
+            end += 1;
+        }
+        groups.push((expert, start, end));
+        start = end;
+    }
+
+    let mut down_slab = vec![0.0f32; selections.len() * hidden];
+    let mut work = Vec::with_capacity(groups.len());
+    let mut rem = down_slab.as_mut_slice();
+    for &(expert, s, e) in &groups {
+        let count = e - s;
+        let (head, tail) = rem.split_at_mut(count * hidden);
+        work.push((expert, &selections[s..e], head));
+        rem = tail;
+    }
+
+    struct GroupScratch {
+        x: Vec<f32>,
+        gate_up: Vec<f32>,
+        act: Vec<f32>,
+    }
+
+    parallel::init();
+    work.into_par_iter().for_each_init(
+        || GroupScratch {
+            x: Vec::new(),
+            gate_up: Vec::new(),
+            act: Vec::new(),
+        },
+        |buf, (expert, group, dst)| {
+            let rows = group.len();
+            if buf.x.len() < rows * hidden {
+                buf.x.resize(rows * hidden, 0.0);
+            }
+            if buf.gate_up.len() < rows * gu_rows {
+                buf.gate_up.resize(rows * gu_rows, 0.0);
+            }
+            if buf.act.len() < rows * width {
+                buf.act.resize(rows * width, 0.0);
+            }
+            for (slot, &(_, position, _)) in group.iter().enumerate() {
+                buf.x[slot * hidden..(slot + 1) * hidden]
+                    .copy_from_slice(&xs[position * hidden..(position + 1) * hidden]);
+            }
+            matmat_quant_rows_serial(
+                &mut buf.gate_up[..rows * gu_rows],
+                &gu_qm,
+                expert * gu_rows,
+                gu_rows,
+                &buf.x[..rows * hidden],
+                rows,
+            );
+            for slot in 0..rows {
+                let gu_row = &buf.gate_up[slot * gu_rows..(slot + 1) * gu_rows];
+                let act_row = &mut buf.act[slot * width..(slot + 1) * width];
+                for (unit, value) in act_row.iter_mut().enumerate() {
+                    let (g, u) = stacked.rows.gate_up_index(unit, width);
+                    *value = activated(gu_row[g], gu_row[u], activation);
+                }
+            }
+            matmat_quant_rows_serial(
+                dst,
+                &dn_qm,
+                expert * hidden,
+                hidden,
+                &buf.act[..rows * width],
+                rows,
+            );
+        },
+    );
+
+    for (&(_, position, weight), src) in selections.iter().zip(down_slab.chunks_exact(hidden)) {
+        let base = position * hidden;
+        for (dst, &val) in out[base..base + hidden].iter_mut().zip(src) {
+            *dst += weight * val;
+        }
     }
     Ok(())
 }

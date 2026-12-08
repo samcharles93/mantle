@@ -224,8 +224,9 @@ fn run_moe_seq(
     top_k: usize,
     hidden: usize,
 ) -> (Vec<f32>, Vec<f32>, Vec<usize>, Vec<f32>) {
-    let mut quant_q16: Vec<i16> = Vec::new();
-    let mut quant_scales: Vec<f32> = Vec::new();
+    let (q16_len, scales_len) = moe_quant_scratch(block).expect("quant scratch");
+    let mut quant_q16 = vec![0i16; q16_len];
+    let mut quant_scales = vec![0.0f32; scales_len];
     let (intermediate, gate_up_len) = moe_scratch_widths(block);
     let mut logits = vec![0.0f32; experts];
     let mut indices = vec![0usize; top_k];
@@ -1488,6 +1489,104 @@ fn moe_block_seq_matches_the_token_path_for_native_experts() {
                  with {down_format:?} down, shared {with_shared}"
         );
     }
+}
+
+#[test]
+fn moe_block_seq_matches_the_token_path_for_stacked_nq4_experts() {
+    let experts = 6usize;
+    let top_k = 2usize;
+    let hidden = 64usize;
+    let moe = 32usize;
+    let seq = 12usize;
+
+    let gu_vals: Vec<f32> = scrambled_f32(experts * 2 * moe, hidden)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    let dn_vals: Vec<f32> = scrambled_f32(experts * hidden, moe)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    let (gu_dtype, gu_raw) =
+        mcf::encode_nq_tensor(&gu_vals, experts * 2 * moe, hidden, 32).expect("encode nq4 gu");
+    let (dn_dtype, dn_raw) =
+        mcf::encode_nq_tensor(&dn_vals, experts * hidden, moe, 32).expect("encode nq4 dn");
+
+    let q8_weight = |name: &str, rows: usize, cols: usize, seed: usize| {
+        let vals: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * (seed + 3) + 5) % 97) as f32 / 48.0 - 1.0) * 0.3)
+            .collect();
+        let dt = mcf::q_dtype_for_bits(8).expect("q8 dtype");
+        let payload = mcf::encode_q_tensor(&vals, rows, cols, 8).expect("encode q8");
+        Weight::QuantRaw {
+            name: name.to_string(),
+            mat: Mat::from_owned_raw(rows, cols, dt, payload).expect("q8 mat"),
+        }
+    };
+    let dense = |name: &str, rows: usize, cols: usize| Weight::Dense {
+        name: name.to_string(),
+        mat: Mat::from_owned(rows, cols, DType::F32, synthetic_f32(rows, cols))
+            .expect("dense weight"),
+    };
+
+    let block = MoELayer {
+        router: dense("router", experts, hidden),
+        expert_bias: LoadedVec {
+            name: "bias".to_string(),
+            dtype: DType::F32,
+            values: vec![0.0f32; experts],
+        },
+        shared: Some(crate::runtime::MoEShared {
+            up: q8_weight("shared_up", moe, hidden, 1),
+            gate: q8_weight("shared_gate", moe, hidden, 2),
+            down: q8_weight("shared_down", hidden, moe, 3),
+            intermediate: moe,
+            output_gate: Some(dense("shared_gate_out", 1, hidden)),
+        }),
+        experts: MoEExperts::Stacked(Box::new(crate::runtime::StackedExperts {
+            gate_up: StackedMat::Quant(
+                Mat::from_owned_raw(experts * 2 * moe, hidden, gu_dtype, gu_raw)
+                    .expect("stacked gu"),
+            ),
+            down: StackedMat::Quant(
+                Mat::from_owned_raw(experts * hidden, moe, dn_dtype, dn_raw).expect("stacked dn"),
+            ),
+            experts,
+            intermediate: moe,
+            rows: crate::runtime::StackedRows::Halves,
+        })),
+        activation: MoEActivation::Silu,
+        router_score: mantle_ops::routing::RouterScore::Softmax,
+        top_k,
+        route_scale: 1.0,
+        norm_eps: 0.0,
+    };
+
+    let mut x_seq = vec![0.0f32; seq * hidden];
+    for pos in 0..seq {
+        let seed = pos % 4;
+        for col in 0..hidden {
+            x_seq[pos * hidden + col] = (((seed * 11 + col * 7) % 41) as f32 * 0.04 - 0.8).sin();
+        }
+    }
+
+    let (want, ..) = run_moe_seq(&block, &x_seq, seq, experts, top_k, hidden);
+    let mut got = vec![0.0f32; seq * hidden];
+    moe_block_seq(&block, hidden, &x_seq, &mut got).expect("grouped nq4 block");
+
+    let magnitude = want.iter().fold(1e-30f32, |acc, v| acc.max(v.abs()));
+    let worst = max_abs_diff(&got, &want) / magnitude;
+    let wrong_row = max_abs_diff(&got[..hidden], &want[hidden..2 * hidden]) / magnitude;
+    println!("grouped nq4 vs token path: rel {worst:e}, wrong row {wrong_row:e}");
+    assert!(worst < 5e-3, "grouped nq4 rel diff {worst:e} >= 5e-3");
+    assert!(
+        wrong_row > 10.0 * worst.max(1e-6),
+        "grouped nq4 cannot discriminate rows: {worst:e} vs {wrong_row:e}"
+    );
 }
 
 /// `cargo test --release -p mantle-engine --lib bench_native_expert_matvec -- --ignored --nocapture`

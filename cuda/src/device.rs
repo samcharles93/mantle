@@ -3648,6 +3648,134 @@ fn attend_kv_storage(
     Ok(())
 }
 
+struct SparseQsaArgs<'a> {
+    q_attn: &'a DeviceBuffer,
+    attn_out: &'a mut DeviceBuffer,
+    attn_splits: &'a mut AttentionSplits,
+    qsa: &'a DeviceQsaIndexer,
+    qs: &'a mut QsaScratch,
+    cache: &'a DeviceKv,
+    attention: &'a DeviceAttention,
+    pos: usize,
+    n_head: usize,
+    softcap: f32,
+}
+
+fn attend_sparse_qsa_row(cuda: &Cuda, args: SparseQsaArgs<'_>) -> Result<(), DeviceError> {
+    let SparseQsaArgs {
+        q_attn,
+        attn_out,
+        attn_splits,
+        qsa,
+        qs,
+        cache,
+        attention,
+        pos,
+        n_head,
+        softcap,
+    } = args;
+    if cache.ring || pos >= cache.cache_len {
+        return Err(unsupported(format!(
+            "QSA sparse selection past KV cache length {} at pos {pos}",
+            cache.cache_len
+        )));
+    }
+    let keep = qsa.budget / qsa.compress_ratio;
+    let complete = (pos + 1) / qsa.compress_ratio;
+    let blocks = cache
+        .qsa_blocks
+        .as_ref()
+        .ok_or_else(|| shape("qsa", "missing qsa_blocks buffer"))?;
+    qsa_score_blocks_u64(
+        cuda,
+        &mut qs.keys,
+        &qs.q_normed,
+        blocks,
+        qsa.heads,
+        qsa.head_dim,
+        complete,
+    )?;
+    let selected_len = qsa_select_positions(
+        cuda,
+        &mut qs.topk_temp,
+        &qs.keys,
+        &mut qs.topk_keys,
+        &mut qs.kept_unsorted,
+        &mut qs.kept_sorted,
+        &mut qs.selected_pos,
+        complete,
+        keep,
+        qsa.compress_ratio,
+        pos,
+    )?;
+    match (&cache.storage, &mut qs.selected_kv) {
+        (DeviceKvStorage::F16 { k: sk, v: sv }, DeviceKvStorage::F16 { k: dk, v: dv }) => {
+            gather_kv_f16(
+                cuda,
+                dk,
+                dv,
+                sk,
+                sv,
+                &qs.selected_pos,
+                selected_len,
+                attention.kv_stride,
+                cache.cache_len,
+            )?;
+        }
+        (
+            DeviceKvStorage::Q8 {
+                k: sk,
+                k_scales: sks,
+                v: sv,
+                v_scales: svs,
+                blocks_per_row,
+            },
+            DeviceKvStorage::Q8 {
+                k: dk,
+                k_scales: dks,
+                v: dv,
+                v_scales: dvs,
+                ..
+            },
+        ) => {
+            gather_kv_q8(
+                cuda,
+                dk,
+                dks,
+                dv,
+                dvs,
+                sk,
+                sks,
+                sv,
+                svs,
+                &qs.selected_pos,
+                selected_len,
+                attention.kv_stride,
+                *blocks_per_row,
+                cache.cache_len,
+            )?;
+        }
+        _ => return Err(shape("qsa", "selected_kv storage dtype mismatch")),
+    }
+    attend_kv_storage(
+        cuda,
+        q_attn,
+        attn_out,
+        attn_splits,
+        &qs.selected_kv,
+        selected_len - 1,
+        0,
+        attention.kv_stride,
+        attention.head_dim,
+        n_head,
+        attention.kv_heads,
+        selected_len,
+        false,
+        attention.scale,
+        softcap,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_qsa_attention(
     cuda: &Cuda,
@@ -3785,99 +3913,20 @@ fn run_qsa_attention(
         );
     }
 
-    if cache.ring || pos >= cache.cache_len {
-        return Err(unsupported(format!(
-            "QSA sparse selection past KV cache length {} at pos {pos}",
-            cache.cache_len
-        )));
-    }
-    qsa_score_blocks_u64(
+    attend_sparse_qsa_row(
         cuda,
-        &mut qs.keys,
-        &qs.q_normed,
-        blocks,
-        heads,
-        head_dim,
-        complete,
-    )?;
-    let selected_len = qsa_select_positions(
-        cuda,
-        &mut qs.topk_temp,
-        &qs.keys,
-        &mut qs.topk_keys,
-        &mut qs.kept_unsorted,
-        &mut qs.kept_sorted,
-        &mut qs.selected_pos,
-        complete,
-        keep,
-        qsa.compress_ratio,
-        pos,
-    )?;
-    match (&cache.storage, &mut qs.selected_kv) {
-        (DeviceKvStorage::F16 { k: sk, v: sv }, DeviceKvStorage::F16 { k: dk, v: dv }) => {
-            gather_kv_f16(
-                cuda,
-                dk,
-                dv,
-                sk,
-                sv,
-                &qs.selected_pos,
-                selected_len,
-                attention.kv_stride,
-                cache.cache_len,
-            )?;
-        }
-        (
-            DeviceKvStorage::Q8 {
-                k: sk,
-                k_scales: sks,
-                v: sv,
-                v_scales: svs,
-                blocks_per_row,
-            },
-            DeviceKvStorage::Q8 {
-                k: dk,
-                k_scales: dks,
-                v: dv,
-                v_scales: dvs,
-                ..
-            },
-        ) => {
-            gather_kv_q8(
-                cuda,
-                dk,
-                dks,
-                dv,
-                dvs,
-                sk,
-                sks,
-                sv,
-                svs,
-                &qs.selected_pos,
-                selected_len,
-                attention.kv_stride,
-                *blocks_per_row,
-                cache.cache_len,
-            )?;
-        }
-        _ => return Err(shape("qsa", "selected_kv storage dtype mismatch")),
-    }
-    attend_kv_storage(
-        cuda,
-        q_normed,
-        attn_out,
-        attn_splits,
-        &qs.selected_kv,
-        selected_len - 1,
-        0,
-        attention.kv_stride,
-        attention.head_dim,
-        n_head,
-        attention.kv_heads,
-        selected_len,
-        false,
-        attention.scale,
-        softcap,
+        SparseQsaArgs {
+            q_attn: q_normed,
+            attn_out,
+            attn_splits,
+            qsa,
+            qs,
+            cache,
+            attention,
+            pos,
+            n_head,
+            softcap,
+        },
     )
 }
 

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use mantle_engine::runtime::{HeadInput, Instance, NgramEmbedding, Residual, StreamMixer};
 
+use super::prefill::{Gemm, GemmScratch};
 use super::{
     Blas, Cuda, DeviceBuffer, DeviceError, DeviceFfn, DeviceLayer, Int8Decode, PhaseScope,
     Resident, Scratch, WeightCache, check_weight_shape, host_embedding_row, matvec_selected,
@@ -13,9 +14,10 @@ use super::{
 use crate::nvtx::{self, nvtx_range};
 use crate::profile::{Op, span};
 use crate::{
-    CudaError, causal_conv_dilated_step, logit_softcap, ngram_gate_value, ngram_residual_silu_add,
-    repeat_streams, rmsnorm_grouped, scale_f32_in_place, stream_inject_weights,
-    stream_mix_activation, stream_mix_reduce, stream_write_back,
+    CudaError, causal_conv_dilated_batch, logit_softcap, ngram_gate_value_rows,
+    ngram_residual_silu_add, repeat_streams, rmsnorm_grouped_rows, scale_f32_in_place,
+    stream_inject_weights_rows, stream_mix_activation_rows, stream_mix_reduce_rows,
+    stream_write_back_rows,
 };
 
 /// Device hyper-connection mixer over `streams` parallel residual copies.
@@ -134,6 +136,17 @@ impl StreamScratch {
         max_rank: usize,
         max_ngram_embed: usize,
     ) -> Result<Self, CudaError> {
+        Self::new_rows(cuda, hidden, streams, max_rank, max_ngram_embed, 1)
+    }
+
+    pub(super) fn new_rows(
+        cuda: &Cuda,
+        hidden: usize,
+        streams: usize,
+        max_rank: usize,
+        max_ngram_embed: usize,
+        n_rows: usize,
+    ) -> Result<Self, CudaError> {
         let width = streams * hidden;
         let (
             ngram_rows,
@@ -145,23 +158,23 @@ impl StreamScratch {
             ngram_conv,
         ) = if max_ngram_embed > 0 {
             (
-                Some(cuda.alloc_f32(max_ngram_embed)?),
-                Some(cuda.alloc_f32(width)?),
-                Some(cuda.alloc_f32(width)?),
-                Some(cuda.alloc_f32(hidden)?),
-                Some(cuda.alloc_f32(width)?),
-                Some(cuda.alloc_f32(width)?),
-                Some(cuda.alloc_f32(width)?),
+                Some(cuda.alloc_f32(n_rows * max_ngram_embed)?),
+                Some(cuda.alloc_f32(n_rows * width)?),
+                Some(cuda.alloc_f32(n_rows * width)?),
+                Some(cuda.alloc_f32(n_rows * hidden)?),
+                Some(cuda.alloc_f32(n_rows * width)?),
+                Some(cuda.alloc_f32(n_rows * width)?),
+                Some(cuda.alloc_f32(n_rows * width)?),
             )
         } else {
             (None, None, None, None, None, None, None)
         };
         Ok(Self {
-            state: cuda.alloc_f32(width)?,
-            normed: cuda.alloc_f32(width)?,
-            low: cuda.alloc_f32(max_rank)?,
-            up: cuda.alloc_f32(width)?,
-            inject: cuda.alloc_f32(streams)?,
+            state: cuda.alloc_f32(n_rows * width)?,
+            normed: cuda.alloc_f32(n_rows * width)?,
+            low: cuda.alloc_f32(n_rows * max_rank)?,
+            up: cuda.alloc_f32(n_rows * width)?,
+            inject: cuda.alloc_f32(n_rows * streams)?,
             ngram_rows,
             ngram_key,
             ngram_key_normed,
@@ -487,7 +500,7 @@ pub(super) fn upload_ngram(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mix_read(
+pub(super) fn mix_read(
     cuda: &Cuda,
     blas: &Blas,
     mixer: &DeviceStreamMixer,
@@ -501,7 +514,7 @@ fn mix_read(
     x_scale: &mut DeviceBuffer,
 ) -> Result<(), DeviceError> {
     let streams = mixer.streams;
-    rmsnorm_grouped(
+    rmsnorm_grouped_rows(
         cuda,
         &mut ss.normed,
         &ss.state,
@@ -509,6 +522,7 @@ fn mix_read(
         eps,
         hidden,
         streams,
+        1,
     )?;
     matvec_selected(
         cuda,
@@ -521,11 +535,11 @@ fn mix_read(
         x_quant,
         x_scale,
     )?;
-    stream_mix_activation(cuda, &mut ss.low, mixer.rank, streams)?;
+    stream_mix_activation_rows(cuda, &mut ss.low, mixer.rank, streams, 1)?;
     matvec_selected(
         cuda, blas, mode, &mixer.up, &mut ss.up, &ss.low, bf16_act, x_quant, x_scale,
     )?;
-    stream_mix_reduce(cuda, out, &ss.up, &ss.normed, hidden, streams)?;
+    stream_mix_reduce_rows(cuda, out, &ss.up, &ss.normed, hidden, streams, 1)?;
     if let Some(inject_w) = &mixer.inject {
         matvec_selected(
             cuda,
@@ -538,8 +552,167 @@ fn mix_read(
             x_quant,
             x_scale,
         )?;
-        stream_inject_weights(cuda, &mut ss.inject, streams)?;
+        stream_inject_weights_rows(cuda, &mut ss.inject, streams, 1)?;
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mix_read_batch(
+    gemm: &Gemm,
+    gemm_scratch: &mut GemmScratch,
+    mixer: &DeviceStreamMixer,
+    ss: &mut StreamScratch,
+    out: &mut DeviceBuffer,
+    hidden: usize,
+    eps: f32,
+    n: usize,
+) -> Result<(), DeviceError> {
+    let cuda = gemm.cuda;
+    let streams = mixer.streams;
+    rmsnorm_grouped_rows(
+        cuda,
+        &mut ss.normed,
+        &ss.state,
+        &mixer.norm,
+        eps,
+        hidden,
+        streams,
+        n,
+    )?;
+    gemm.project(
+        Op::RmsNorm,
+        gemm_scratch,
+        &mixer.down,
+        &ss.normed,
+        &mut ss.low,
+        n,
+    )?;
+    if let Some(inject_w) = &mixer.inject {
+        gemm.project_again(
+            Op::RmsNorm,
+            gemm_scratch,
+            inject_w,
+            &ss.normed,
+            &mut ss.inject,
+            n,
+        )?;
+        stream_inject_weights_rows(cuda, &mut ss.inject, streams, n)?;
+    }
+    stream_mix_activation_rows(cuda, &mut ss.low, mixer.rank, streams, n)?;
+    gemm.project(Op::RmsNorm, gemm_scratch, &mixer.up, &ss.low, &mut ss.up, n)?;
+    stream_mix_reduce_rows(cuda, out, &ss.up, &ss.normed, hidden, streams, n)?;
+    Ok(())
+}
+
+fn gather_ngram_rows(
+    ngram: &mut DeviceNgramEmbedding,
+    tokens: &[u32],
+    host_out: &mut [f32],
+) -> Result<(), DeviceError> {
+    let heads = (ngram.inner.ngram_size - 1) * ngram.inner.heads_per_ngram;
+    let head_dim = ngram.inner.head_dim;
+    let embed_width = heads * head_dim;
+    let shard_rows = ngram.inner.shard_rows;
+    let mut row_scratch = Vec::with_capacity(head_dim);
+    for (row_idx, &token) in tokens.iter().enumerate() {
+        ngram.inner.hash_rows(i64::from(token), &mut ngram.row_ids);
+        for (head, &row) in ngram.row_ids.iter().enumerate() {
+            let row = usize::try_from(row).map_err(|_| shape("ngram", "negative row"))?;
+            let shard = ngram
+                .inner
+                .shards
+                .get(row / shard_rows)
+                .ok_or_else(|| shape("ngram", format!("row {row} is past the table")))?;
+            host_embedding_row(shard, (row % shard_rows) as u32, &mut row_scratch)?;
+            let off = row_idx * embed_width + head * head_dim;
+            host_out[off..off + head_dim].copy_from_slice(&row_scratch);
+        }
+        ngram.inner.advance_history(i64::from(token));
+    }
+    Ok(())
+}
+
+fn finish_ngram_embed(
+    cuda: &Cuda,
+    ngram: &mut DeviceNgramEmbedding,
+    ss: &mut StreamScratch,
+    hidden: usize,
+    eps: f32,
+    n: usize,
+) -> Result<(), DeviceError> {
+    let streams = ngram.streams;
+    let width = streams * hidden;
+    let (
+        Some(ngram_key),
+        Some(ngram_key_normed),
+        Some(ngram_value),
+        Some(ngram_gated),
+        Some(ngram_normed),
+        Some(ngram_conv),
+    ) = (
+        &ss.ngram_key,
+        &mut ss.ngram_key_normed,
+        &ss.ngram_value,
+        &mut ss.ngram_gated,
+        &mut ss.ngram_normed,
+        &mut ss.ngram_conv,
+    )
+    else {
+        return Err(shape("ngram", "missing n-gram device scratch"));
+    };
+    rmsnorm_grouped_rows(
+        cuda,
+        ngram_key_normed,
+        ngram_key,
+        &ngram.norm_key,
+        eps,
+        hidden,
+        streams,
+        n,
+    )?;
+    rmsnorm_grouped_rows(
+        cuda,
+        &mut ss.normed,
+        &ss.state,
+        &ngram.norm_query,
+        eps,
+        hidden,
+        streams,
+        n,
+    )?;
+    ngram_gate_value_rows(
+        cuda,
+        ngram_gated,
+        ngram_key_normed,
+        &ss.normed,
+        ngram_value,
+        hidden,
+        streams,
+        n,
+    )?;
+    rmsnorm_grouped_rows(
+        cuda,
+        ngram_normed,
+        ngram_gated,
+        &ngram.norm_conv,
+        eps,
+        hidden,
+        streams,
+        n,
+    )?;
+    causal_conv_dilated_batch(
+        cuda,
+        ngram_normed,
+        &ngram.conv_kernel,
+        &mut ngram.conv_state,
+        ngram_conv,
+        width,
+        ngram.conv_klen,
+        ngram.conv_dilation,
+        n,
+    )?;
+    ngram_residual_silu_add(cuda, &mut ss.state, ngram_gated, ngram_conv, n * width)?;
     Ok(())
 }
 
@@ -557,45 +730,14 @@ fn run_ngram_embed(
     x_quant: &mut DeviceBuffer,
     x_scale: &mut DeviceBuffer,
 ) -> Result<(), DeviceError> {
-    let streams = ngram.streams;
-    let width = streams * hidden;
-    let head_dim = ngram.inner.head_dim;
-    let shard_rows = ngram.inner.shard_rows;
-    ngram.inner.hash_rows(i64::from(token), &mut ngram.row_ids);
-    let mut row_scratch = Vec::with_capacity(head_dim);
-    for (head, &row) in ngram.row_ids.iter().enumerate() {
-        let row = usize::try_from(row).map_err(|_| shape("ngram", "negative row"))?;
-        let shard = ngram
-            .inner
-            .shards
-            .get(row / shard_rows)
-            .ok_or_else(|| shape("ngram", format!("row {row} is past the table")))?;
-        host_embedding_row(shard, (row % shard_rows) as u32, &mut row_scratch)?;
-        let dst = &mut ngram.host_rows[head * head_dim..(head + 1) * head_dim];
-        dst.copy_from_slice(&row_scratch);
-    }
-
-    let (
-        Some(ngram_rows),
-        Some(ngram_key),
-        Some(ngram_key_normed),
-        Some(ngram_value),
-        Some(ngram_gated),
-        Some(ngram_normed),
-        Some(ngram_conv),
-    ) = (
-        &mut ss.ngram_rows,
-        &mut ss.ngram_key,
-        &mut ss.ngram_key_normed,
-        &mut ss.ngram_value,
-        &mut ss.ngram_gated,
-        &mut ss.ngram_normed,
-        &mut ss.ngram_conv,
-    )
+    let mut host_rows = std::mem::take(&mut ngram.host_rows);
+    gather_ngram_rows(ngram, &[token], &mut host_rows)?;
+    ngram.host_rows = host_rows;
+    let (Some(ngram_rows), Some(ngram_key), Some(ngram_value)) =
+        (&mut ss.ngram_rows, &mut ss.ngram_key, &mut ss.ngram_value)
     else {
         return Err(shape("ngram", "missing n-gram device scratch"));
     };
-
     ngram_rows.upload_f32_at(cuda, 0, &ngram.host_rows)?;
     matvec_selected(
         cuda,
@@ -619,55 +761,46 @@ fn run_ngram_embed(
         x_quant,
         x_scale,
     )?;
-    rmsnorm_grouped(
-        cuda,
-        ngram_key_normed,
+    finish_ngram_embed(cuda, ngram, ss, hidden, eps, 1)
+}
+
+pub(super) fn run_ngram_embed_batch(
+    gemm: &Gemm,
+    gemm_scratch: &mut GemmScratch,
+    ngram: &mut DeviceNgramEmbedding,
+    ss: &mut StreamScratch,
+    tokens: &[u32],
+    hidden: usize,
+    eps: f32,
+) -> Result<(), DeviceError> {
+    let n = tokens.len();
+    let heads = (ngram.inner.ngram_size - 1) * ngram.inner.heads_per_ngram;
+    let embed_width = heads * ngram.inner.head_dim;
+    let mut host_rows = vec![0.0f32; n * embed_width];
+    gather_ngram_rows(ngram, tokens, &mut host_rows)?;
+    let (Some(ngram_rows), Some(ngram_key), Some(ngram_value)) =
+        (&mut ss.ngram_rows, &mut ss.ngram_key, &mut ss.ngram_value)
+    else {
+        return Err(shape("ngram", "missing n-gram device scratch"));
+    };
+    ngram_rows.upload_f32_at(gemm.cuda, 0, &host_rows)?;
+    gemm.project(
+        Op::PerLayerInputs,
+        gemm_scratch,
+        &ngram.key_proj,
+        ngram_rows,
         ngram_key,
-        &ngram.norm_key,
-        eps,
-        hidden,
-        streams,
+        n,
     )?;
-    rmsnorm_grouped(
-        cuda,
-        &mut ss.normed,
-        &ss.state,
-        &ngram.norm_query,
-        eps,
-        hidden,
-        streams,
-    )?;
-    ngram_gate_value(
-        cuda,
-        ngram_gated,
-        ngram_key_normed,
-        &ss.normed,
+    gemm.project_again(
+        Op::PerLayerInputs,
+        gemm_scratch,
+        &ngram.value_proj,
+        ngram_rows,
         ngram_value,
-        hidden,
-        streams,
+        n,
     )?;
-    rmsnorm_grouped(
-        cuda,
-        ngram_normed,
-        ngram_gated,
-        &ngram.norm_conv,
-        eps,
-        hidden,
-        streams,
-    )?;
-    causal_conv_dilated_step(
-        cuda,
-        ngram_normed,
-        &ngram.conv_kernel,
-        &mut ngram.conv_state,
-        ngram_conv,
-        width,
-        ngram.conv_klen,
-        ngram.conv_dilation,
-    )?;
-    ngram_residual_silu_add(cuda, &mut ss.state, ngram_gated, ngram_conv, width)?;
-    ngram.inner.advance_history(i64::from(token));
-    Ok(())
+    finish_ngram_embed(gemm.cuda, ngram, ss, hidden, eps, n)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -791,13 +924,14 @@ pub(super) fn run_stream_decoder_layers(
                 .streams
                 .as_mut()
                 .ok_or_else(|| shape("streams", "missing stream scratch"))?;
-            stream_write_back(
+            stream_write_back_rows(
                 cuda,
                 &mut ss.state,
                 &scratch.proj,
                 &ss.inject,
                 hidden,
                 streams,
+                1,
             )?;
             mix_read(
                 cuda,
@@ -834,13 +968,14 @@ pub(super) fn run_stream_decoder_layers(
             .streams
             .as_mut()
             .ok_or_else(|| shape("streams", "missing stream scratch"))?;
-        stream_write_back(
+        stream_write_back_rows(
             cuda,
             &mut ss.state,
             &scratch.proj,
             &ss.inject,
             hidden,
             streams,
+            1,
         )?;
         if let Some(taps) = taps.as_deref_mut() {
             let mut row = vec![0.0; stream_width];

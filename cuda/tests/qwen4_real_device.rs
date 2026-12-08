@@ -231,6 +231,49 @@ fn eval_mode(
         "qwen4 real device [{mode:?}] ({} tokens, checked {checked} from pos {check_from}): max_layer_l2 {max_layer_l2:.3e}, max residual {worst_rel:.2e} (wrong pos {wrong_position:.2e}), mean KL {mean_kl:.4} (wrong pos {wrong_pos_kl:.4}), argmax {agreements}/{checked}",
         tokens.len()
     );
+    if check_from == 0 {
+        device.reset().expect("reset before batched prefill");
+        let prefilled = device.prefill(tokens).expect("batched prefill");
+        let stats = device.last_prefill();
+        assert!(
+            stats.batched,
+            "[{mode:?}] expected batched prefill: {stats:?}"
+        );
+        assert!(
+            stats.fallback_reason.is_none(),
+            "[{mode:?}] unexpected fallback reason: {stats:?}"
+        );
+        let want_last = &cpu_logits[tokens.len() - 1];
+        let want_prev = &cpu_logits[tokens.len() - 2];
+        let p_rel = relative(&prefilled, want_last);
+        let p_wrong_rel = relative(&prefilled, want_prev);
+        let p_kl = kl_divergence(want_last, &prefilled);
+        let p_wrong_kl = kl_divergence(want_prev, &prefilled);
+        eprintln!(
+            "qwen4 real batched prefill [{mode:?}] ({} tokens, chunks {}, chunk_rows {}): rel {p_rel:.2e} (wrong pos {p_wrong_rel:.2e}), KL {p_kl:.4} (wrong pos {p_wrong_kl:.4}), argmax cpu={} prefill={}",
+            stats.prompt_tokens,
+            stats.chunks,
+            stats.chunk_rows,
+            argmax(want_last),
+            argmax(&prefilled)
+        );
+        assert!(
+            p_rel < 0.25,
+            "[{mode:?}] batched prefill rel {p_rel:.2e} >= 0.25"
+        );
+        assert!(
+            p_wrong_rel > 2.0 * p_rel,
+            "[{mode:?}] batched prefill residual cannot discriminate positions: {p_rel:.2e} vs {p_wrong_rel:.2e}"
+        );
+        assert!(
+            p_kl < 0.05,
+            "[{mode:?}] batched prefill KL {p_kl:.4} >= 0.05"
+        );
+        assert!(
+            p_wrong_kl > 50.0 * p_kl,
+            "[{mode:?}] batched prefill KL cannot discriminate positions: {p_kl:.4} vs {p_wrong_kl:.4}"
+        );
+    }
     EvalMetrics {
         worst_rel,
         wrong_position,

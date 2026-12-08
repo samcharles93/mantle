@@ -179,22 +179,52 @@ fn qwen4_device_matches_cpu_across_qsa_threshold_and_manages_state() {
         "reset left stale state: {replay_diff:.2e}"
     );
 
-    // Prefill falls back explicitly and lands on the same logits across all 24 tokens.
+    // Full 24-token batched prefill crosses the QSA threshold in one batch and matches decode.
     device.reset().expect("reset before prefill");
     let prefilled = device.prefill(&ids).expect("prefill");
     let stats = device.last_prefill();
-    assert!(!stats.batched, "{stats:?}");
-    let reason = stats.fallback_reason.as_deref().unwrap_or_default();
-    assert!(
-        reason.contains("stream")
-            || reason.contains("n-gram")
-            || reason.contains("QSA")
-            || reason.contains("host-routed"),
-        "{reason}"
-    );
+    assert!(stats.batched, "{stats:?}");
+    assert!(stats.fallback_reason.is_none(), "{stats:?}");
     let prefill_residual = relative(&prefilled, want.last().expect("want"));
+    let prefill_dense_diff = relative(&prefilled, dense_only_cpu.last().expect("dense"));
+    eprintln!(
+        "qwen4 batched prefill ({} tokens): residual {prefill_residual:.2e}, dense-only diff {prefill_dense_diff:.2e}",
+        ids.len()
+    );
     assert!(
         prefill_residual < 1e-3,
         "prefill residual {prefill_residual:.2e}"
+    );
+    assert!(
+        prefill_dense_diff > 10.0 * prefill_residual,
+        "batched prefill did not preserve sparse QSA: {prefill_residual:.2e} vs {prefill_dense_diff:.2e}"
+    );
+
+    // Multi-chunk batched prefill across a mid-block boundary and the QSA threshold.
+    device.reset().expect("reset before chunked prefill");
+    device.prefill(&ids[..13]).expect("chunk 1");
+    assert!(device.last_prefill().batched);
+    let chunked = device.prefill(&ids[13..]).expect("chunk 2");
+    assert!(device.last_prefill().batched);
+    let chunked_residual = relative(&chunked, &first_run_last);
+    eprintln!("qwen4 multi-chunk batched prefill: residual {chunked_residual:.2e}");
+    assert!(
+        chunked_residual < 1e-3,
+        "chunked prefill residual {chunked_residual:.2e}"
+    );
+
+    // Batched prefill followed by token-by-token decode.
+    device.reset().expect("reset before prefill+decode");
+    device.prefill(&ids[..20]).expect("prefill prefix");
+    assert!(device.last_prefill().batched);
+    let mut mixed_last = Vec::new();
+    for &token in &ids[20..] {
+        mixed_last = device.forward_token(token).expect("decode suffix");
+    }
+    let mixed_residual = relative(&mixed_last, &first_run_last);
+    eprintln!("qwen4 batched prefill + decode suffix: residual {mixed_residual:.2e}");
+    assert!(
+        mixed_residual < 1e-3,
+        "prefill+decode residual {mixed_residual:.2e}"
     );
 }

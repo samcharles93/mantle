@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include "rope.h"
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_topk.cuh>
 #include <cuda/__execution/determinism.h>
@@ -157,6 +158,163 @@ __global__ void gather_kv_q8_kernel(
     for (int blk = threadIdx.x; blk < blocks_per_row; blk += blockDim.x) {
         dst_k_scales[dst_sbase + (size_t)blk] = src_k_scales[src_sbase + (size_t)blk];
         dst_v_scales[dst_sbase + (size_t)blk] = src_v_scales[src_sbase + (size_t)blk];
+    }
+}
+
+__global__ void qsa_compress_blocks_batch_f32_kernel(
+    float* __restrict__ blocks_out,
+    const float* __restrict__ qk_batch,
+    const float* __restrict__ tail,
+    const float* __restrict__ k_norm,
+    const double* __restrict__ inv_freq,
+    int start_pos,
+    int first_block,
+    int heads,
+    int head_dim,
+    int ratio,
+    int rope_half,
+    float rope_scale,
+    float eps,
+    int max_blocks) {
+    const int block_idx = first_block + blockIdx.x;
+    if (block_idx >= max_blocks) {
+        return;
+    }
+    const size_t qk_stride = (size_t)(heads + 1) * (size_t)head_dim;
+    const size_t key_off = (size_t)heads * (size_t)head_dim;
+    float* dst = blocks_out + (size_t)block_idx * (size_t)head_dim;
+
+    __shared__ float shmem[256];
+    __shared__ float scale;
+    const int tid = threadIdx.x;
+
+    float sum_sq = 0.0f;
+    const int base_pos = block_idx * ratio;
+    const float inv_ratio = 1.0f / static_cast<float>(ratio);
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        float sum = 0.0f;
+        for (int r = 0; r < ratio; ++r) {
+            int p = base_pos + r;
+            float val = (p < start_pos)
+                ? tail[(size_t)(p % ratio) * (size_t)head_dim + (size_t)d]
+                : qk_batch[(size_t)(p - start_pos) * qk_stride + key_off + (size_t)d];
+            sum += val;
+        }
+        float avg = sum * inv_ratio;
+        dst[d] = avg;
+        sum_sq += avg * avg;
+    }
+    shmem[tid] = sum_sq;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            shmem[tid] += shmem[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        scale = rsqrtf(shmem[0] / static_cast<float>(head_dim) + eps);
+    }
+    __syncthreads();
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        dst[d] *= scale * k_norm[d];
+    }
+    if (rope_half > 0) {
+        __syncthreads();
+        for (int i = tid; i < rope_half; i += blockDim.x) {
+            float c, s;
+            rope_sincosf(static_cast<double>(base_pos), inv_freq[i], &s, &c);
+            c *= rope_scale;
+            s *= rope_scale;
+            float x0 = dst[i];
+            float x1 = dst[i + rope_half];
+            dst[i] = x0 * c - x1 * s;
+            dst[i + rope_half] = x0 * s + x1 * c;
+        }
+    }
+}
+
+__global__ void qsa_update_tail_batch_f32_kernel(
+    float* __restrict__ tail,
+    const float* __restrict__ qk_batch,
+    int start_pos,
+    int first_tail_pos,
+    int tail_rows,
+    int heads,
+    int head_dim,
+    int ratio) {
+    const int t = blockIdx.x;
+    if (t >= tail_rows) {
+        return;
+    }
+    const int p = first_tail_pos + t;
+    const size_t qk_stride = (size_t)(heads + 1) * (size_t)head_dim;
+    const float* src = qk_batch
+        + (size_t)(p - start_pos) * qk_stride
+        + (size_t)heads * (size_t)head_dim;
+    float* dst = tail + (size_t)(p % ratio) * (size_t)head_dim;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        dst[d] = src[d];
+    }
+}
+
+__global__ void qsa_prep_queries_batch_f32_kernel(
+    float* __restrict__ q_out,
+    const float* __restrict__ qk_batch,
+    const float* __restrict__ q_norm,
+    const double* __restrict__ inv_freq,
+    int start_pos,
+    int row_offset,
+    int heads,
+    int head_dim,
+    int rope_half,
+    float rope_scale,
+    float eps) {
+    const int r = blockIdx.x;
+    const int h = blockIdx.y;
+    const size_t qk_stride = (size_t)(heads + 1) * (size_t)head_dim;
+    const float* src = qk_batch
+        + (size_t)(row_offset + r) * qk_stride
+        + (size_t)h * (size_t)head_dim;
+    float* dst = q_out + ((size_t)r * (size_t)heads + (size_t)h) * (size_t)head_dim;
+
+    __shared__ float shmem[256];
+    __shared__ float scale;
+    const int tid = threadIdx.x;
+
+    float sum_sq = 0.0f;
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        float v = src[d];
+        sum_sq += v * v;
+    }
+    shmem[tid] = sum_sq;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            shmem[tid] += shmem[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        scale = rsqrtf(shmem[0] / static_cast<float>(head_dim) + eps);
+    }
+    __syncthreads();
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        dst[d] = src[d] * scale * q_norm[d];
+    }
+    if (rope_half > 0) {
+        __syncthreads();
+        const double pos = static_cast<double>(start_pos + row_offset + r);
+        for (int i = tid; i < rope_half; i += blockDim.x) {
+            float c, s;
+            rope_sincosf(pos, inv_freq[i], &s, &c);
+            c *= rope_scale;
+            s *= rope_scale;
+            float x0 = dst[i];
+            float x1 = dst[i + rope_half];
+            dst[i] = x0 * c - x1 * s;
+            dst[i + rope_half] = x0 * s + x1 * c;
+        }
     }
 }
 
@@ -379,6 +537,114 @@ int mantleCudaGatherKvQ8(
         dst_k, dst_k_scales, dst_v, dst_v_scales,
         src_k, src_k_scales, src_v, src_v_scales,
         selected_pos, kv_stride, blocks_per_row);
+    return cudaGetLastError();
+}
+
+int mantleCudaQsaCompressBlocksBatchF32(
+    float* blocks_out,
+    const float* qk_batch,
+    const float* tail,
+    const float* k_norm,
+    const double* inv_freq,
+    int start_pos,
+    int n_rows,
+    int heads,
+    int head_dim,
+    int ratio,
+    int rope_half,
+    float rope_scale,
+    float eps,
+    int max_blocks,
+    cudaStream_t stream) {
+    if (!blocks_out || !qk_batch || !tail || !k_norm || start_pos < 0 || n_rows < 0 ||
+        heads <= 0 || head_dim <= 0 || ratio <= 0 || rope_half < 0 || rope_half * 2 > head_dim ||
+        max_blocks < 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (rope_half > 0 && !inv_freq) {
+        return cudaErrorInvalidValue;
+    }
+    int first_block = start_pos / ratio;
+    int end_block = (start_pos + n_rows) / ratio;
+    int new_blocks = end_block - first_block;
+    if (new_blocks <= 0) {
+        return cudaSuccess;
+    }
+    if (rope_scale == 0.0f) {
+        rope_scale = 1.0f;
+    }
+    int block = 256;
+    if (head_dim < 256) block = 128;
+    if (head_dim < 128) block = 64;
+    qsa_compress_blocks_batch_f32_kernel<<<new_blocks, block, 0, stream>>>(
+        blocks_out, qk_batch, tail, k_norm, inv_freq, start_pos, first_block,
+        heads, head_dim, ratio, rope_half, rope_scale, eps, max_blocks);
+    return cudaGetLastError();
+}
+
+int mantleCudaQsaUpdateTailBatchF32(
+    float* tail,
+    const float* qk_batch,
+    int start_pos,
+    int n_rows,
+    int heads,
+    int head_dim,
+    int ratio,
+    cudaStream_t stream) {
+    if (!tail || !qk_batch || start_pos < 0 || n_rows < 0 ||
+        heads <= 0 || head_dim <= 0 || ratio <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    int end_pos = start_pos + n_rows;
+    int end_block = end_pos / ratio;
+    int first_tail_pos = (start_pos > end_block * ratio) ? start_pos : end_block * ratio;
+    int tail_rows = end_pos - first_tail_pos;
+    if (tail_rows <= 0) {
+        return cudaSuccess;
+    }
+    int block = 256;
+    if (head_dim < 256) block = 128;
+    if (head_dim < 128) block = 64;
+    qsa_update_tail_batch_f32_kernel<<<tail_rows, block, 0, stream>>>(
+        tail, qk_batch, start_pos, first_tail_pos, tail_rows, heads, head_dim, ratio);
+    return cudaGetLastError();
+}
+
+int mantleCudaQsaPrepQueriesBatchF32(
+    float* q_out,
+    const float* qk_batch,
+    const float* q_norm,
+    const double* inv_freq,
+    int start_pos,
+    int row_offset,
+    int out_rows,
+    int heads,
+    int head_dim,
+    int rope_half,
+    float rope_scale,
+    float eps,
+    cudaStream_t stream) {
+    if (!q_out || !qk_batch || !q_norm || start_pos < 0 || row_offset < 0 || out_rows < 0 ||
+        heads <= 0 || head_dim <= 0 || rope_half < 0 || rope_half * 2 > head_dim ||
+        heads > 65535) {
+        return cudaErrorInvalidValue;
+    }
+    if (rope_half > 0 && !inv_freq) {
+        return cudaErrorInvalidValue;
+    }
+    if (out_rows == 0) {
+        return cudaSuccess;
+    }
+    if (rope_scale == 0.0f) {
+        rope_scale = 1.0f;
+    }
+    int block = 256;
+    if (head_dim < 256) block = 128;
+    if (head_dim < 128) block = 64;
+    dim3 grid(out_rows, heads);
+    qsa_prep_queries_batch_f32_kernel<<<grid, block, 0, stream>>>(
+        q_out, qk_batch, q_norm, inv_freq, start_pos, row_offset,
+        heads, head_dim, rope_half, rope_scale, eps);
     return cudaGetLastError();
 }
 

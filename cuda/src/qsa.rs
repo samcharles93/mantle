@@ -332,6 +332,235 @@ pub fn gather_kv_q8(
     )
 }
 
+/// Parameters for batched QSA compressed-key block completion.
+pub struct QsaCompressBatchArgs<'a> {
+    pub blocks_out: &'a mut DeviceBuffer,
+    pub qk_batch: &'a DeviceBuffer,
+    pub tail: &'a DeviceBuffer,
+    pub k_norm: &'a DeviceBuffer,
+    pub inv_freq: &'a DeviceBuffer,
+    pub start_pos: usize,
+    pub n_rows: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub ratio: usize,
+    pub rope_half: usize,
+    pub rope_scale: f32,
+    pub eps: f32,
+    pub max_blocks: usize,
+}
+
+/// Averages, RMSNorms, rotates, and writes every QSA compressed-key block
+/// completed by `qk_batch[0..n_rows]` into `blocks_out` before `tail` is updated.
+pub fn qsa_compress_blocks_batch(
+    cuda: &Cuda,
+    args: QsaCompressBatchArgs<'_>,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaQsaCompressBlocksBatchF32";
+    let first_block = args.start_pos / args.ratio.max(1);
+    let end_block = (args.start_pos + args.n_rows) / args.ratio.max(1);
+    if end_block <= first_block {
+        return Ok(());
+    }
+    let qk_stride = args
+        .heads
+        .checked_add(1)
+        .and_then(|s| s.checked_mul(args.head_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "qk_stride overflows"))?;
+    let qk_need = args
+        .n_rows
+        .checked_mul(qk_stride)
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * qk_stride overflows"))?;
+    let tail_need = args
+        .ratio
+        .checked_mul(args.head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "ratio * head_dim overflows"))?;
+    let out_need = end_block
+        .min(args.max_blocks)
+        .checked_mul(args.head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "blocks_out size overflows"))?;
+    args.blocks_out.require_len(out_need, OP)?;
+    args.qk_batch.require_len(qk_need, OP)?;
+    args.tail.require_len(tail_need, OP)?;
+    args.k_norm.require_len(args.head_dim, OP)?;
+    let inv_ptr = if args.rope_half > 0 {
+        args.inv_freq.require_len(args.rope_half, OP)?;
+        args.inv_freq.f64_const(OP)?
+    } else {
+        std::ptr::null()
+    };
+    let start_c = count(OP, "start_pos", args.start_pos)?;
+    let rows_c = dim(OP, "n_rows", args.n_rows)?;
+    let heads_c = dim(OP, "heads", args.heads)?;
+    let hd_c = dim(OP, "head_dim", args.head_dim)?;
+    let ratio_c = dim(OP, "ratio", args.ratio)?;
+    let rope_c = count(OP, "rope_half", args.rope_half)?;
+    let max_blocks_c = count(OP, "max_blocks", args.max_blocks)?;
+    let blocks_ptr = args.blocks_out.f32_ptr(OP)?;
+    let qk_ptr = args.qk_batch.f32_const(OP)?;
+    let tail_ptr = args.tail.f32_const(OP)?;
+    let kn_ptr = args.k_norm.f32_const(OP)?;
+    // SAFETY: buffers cover all checked ranges on a live stream.
+    check(
+        unsafe {
+            ffi::mantleCudaQsaCompressBlocksBatchF32(
+                blocks_ptr,
+                qk_ptr,
+                tail_ptr,
+                kn_ptr,
+                inv_ptr,
+                start_c,
+                rows_c,
+                heads_c,
+                hd_c,
+                ratio_c,
+                rope_c,
+                args.rope_scale,
+                args.eps,
+                max_blocks_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Copies the trailing incomplete-block raw indexer keys from `qk_batch` into
+/// `tail` after `qsa_compress_blocks_batch` has read the prior tail.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_update_tail_batch(
+    cuda: &Cuda,
+    tail: &mut DeviceBuffer,
+    qk_batch: &DeviceBuffer,
+    start_pos: usize,
+    n_rows: usize,
+    heads: usize,
+    head_dim: usize,
+    ratio: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaQsaUpdateTailBatchF32";
+    let end_pos = start_pos
+        .checked_add(n_rows)
+        .ok_or_else(|| CudaError::invalid(OP, "start_pos + n_rows overflows"))?;
+    let end_block = end_pos / ratio.max(1);
+    let first_tail_pos = start_pos.max(end_block * ratio);
+    if first_tail_pos >= end_pos {
+        return Ok(());
+    }
+    let qk_stride = heads
+        .checked_add(1)
+        .and_then(|s| s.checked_mul(head_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "qk_stride overflows"))?;
+    let qk_need = n_rows
+        .checked_mul(qk_stride)
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * qk_stride overflows"))?;
+    let tail_need = ratio
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "ratio * head_dim overflows"))?;
+    tail.require_len(tail_need, OP)?;
+    qk_batch.require_len(qk_need, OP)?;
+    let start_c = count(OP, "start_pos", start_pos)?;
+    let rows_c = dim(OP, "n_rows", n_rows)?;
+    let heads_c = dim(OP, "heads", heads)?;
+    let hd_c = dim(OP, "head_dim", head_dim)?;
+    let ratio_c = dim(OP, "ratio", ratio)?;
+    let tail_ptr = tail.f32_ptr(OP)?;
+    let qk_ptr = qk_batch.f32_const(OP)?;
+    // SAFETY: `tail` and `qk_batch` cover all checked ranges on a live stream.
+    check(
+        unsafe {
+            ffi::mantleCudaQsaUpdateTailBatchF32(
+                tail_ptr,
+                qk_ptr,
+                start_c,
+                rows_c,
+                heads_c,
+                hd_c,
+                ratio_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Extracts, RMSNorms, and applies partial RoPE to QSA queries for rows
+/// `row_offset..row_offset + out_rows` of `qk_batch`.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_prep_queries_batch(
+    cuda: &Cuda,
+    q_out: &mut DeviceBuffer,
+    qk_batch: &DeviceBuffer,
+    q_norm: &DeviceBuffer,
+    inv_freq: &DeviceBuffer,
+    start_pos: usize,
+    row_offset: usize,
+    out_rows: usize,
+    heads: usize,
+    head_dim: usize,
+    rope_half: usize,
+    rope_scale: f32,
+    eps: f32,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaQsaPrepQueriesBatchF32";
+    if out_rows == 0 {
+        return Ok(());
+    }
+    let total_rows = row_offset
+        .checked_add(out_rows)
+        .ok_or_else(|| CudaError::invalid(OP, "row_offset + out_rows overflows"))?;
+    let qk_stride = heads
+        .checked_add(1)
+        .and_then(|s| s.checked_mul(head_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "qk_stride overflows"))?;
+    let qk_need = total_rows
+        .checked_mul(qk_stride)
+        .ok_or_else(|| CudaError::invalid(OP, "rows * qk_stride overflows"))?;
+    let out_need = out_rows
+        .checked_mul(heads)
+        .and_then(|s| s.checked_mul(head_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "out_rows * heads * head_dim overflows"))?;
+    q_out.require_len(out_need, OP)?;
+    qk_batch.require_len(qk_need, OP)?;
+    q_norm.require_len(head_dim, OP)?;
+    let inv_ptr = if rope_half > 0 {
+        inv_freq.require_len(rope_half, OP)?;
+        inv_freq.f64_const(OP)?
+    } else {
+        std::ptr::null()
+    };
+    let start_c = count(OP, "start_pos", start_pos)?;
+    let off_c = count(OP, "row_offset", row_offset)?;
+    let out_rows_c = dim(OP, "out_rows", out_rows)?;
+    let heads_c = dim(OP, "heads", heads)?;
+    let hd_c = dim(OP, "head_dim", head_dim)?;
+    let rope_c = count(OP, "rope_half", rope_half)?;
+    let q_out_ptr = q_out.f32_ptr(OP)?;
+    let qk_ptr = qk_batch.f32_const(OP)?;
+    let qn_ptr = q_norm.f32_const(OP)?;
+    // SAFETY: `q_out`, `qk_batch`, `q_norm`, and `inv_freq` cover checked ranges.
+    check(
+        unsafe {
+            ffi::mantleCudaQsaPrepQueriesBatchF32(
+                q_out_ptr,
+                qk_ptr,
+                qn_ptr,
+                inv_ptr,
+                start_c,
+                off_c,
+                out_rows_c,
+                heads_c,
+                hd_c,
+                rope_c,
+                rope_scale,
+                eps,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,6 +820,231 @@ mod tests {
             assert_eq!(
                 &got_vs[row * bpr..(row + 1) * bpr],
                 &src_vsc[p * bpr..(p + 1) * bpr]
+            );
+        }
+    }
+
+    #[test]
+    fn batch_block_compression_tail_update_and_queries_match_single_step() {
+        use crate::fused::{QkPrep, QkSide};
+
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let heads = 4usize;
+        let head_dim = 64usize;
+        let ratio = 4usize;
+        let max_blocks = 12usize;
+        let n_total = 17usize;
+        let eps = 1e-6f32;
+        let qk_stride = (heads + 1) * head_dim;
+
+        let qk_all: Vec<f32> = (0..n_total * qk_stride)
+            .map(|i| ((i * 19 % 53) as f32 - 26.0) * 0.04)
+            .collect();
+        let q_norm: Vec<f32> = (0..head_dim)
+            .map(|i| 0.9 + (i % 11) as f32 * 0.02)
+            .collect();
+        let k_norm: Vec<f32> = (0..head_dim).map(|i| 1.1 - (i % 9) as f32 * 0.02).collect();
+        let d_qn = cuda.alloc_from(&q_norm).expect("qn");
+        let d_kn = cuda.alloc_from(&k_norm).expect("kn");
+
+        for rope_half in [0usize, 16usize] {
+            let inv_freq: Vec<f64> = (0..rope_half.max(1))
+                .map(|i| 1.0 / 10000.0f64.powf(i as f64 / rope_half.max(1) as f64))
+                .collect();
+            let d_inv = cuda.alloc_f64(inv_freq.len()).expect("inv");
+            d_inv.upload_f64(&cuda, &inv_freq).expect("up_inv");
+
+            let ref_tail = cuda
+                .alloc_from(&vec![0.0f32; ratio * head_dim])
+                .expect("rtail");
+            let ref_blocks = cuda
+                .alloc_from(&vec![0.0f32; max_blocks * head_dim])
+                .expect("rblk");
+            let d_row_qk = cuda.alloc_f32(qk_stride).expect("rqk");
+            let mut d_row_q = cuda.alloc_f32(heads * head_dim).expect("rq");
+            let mut d_avg = cuda.alloc_f32(head_dim).expect("avg");
+            let mut d_knormed = cuda.alloc_f32(head_dim).expect("kn");
+            let mut ref_q_all = vec![0.0f32; n_total * heads * head_dim];
+
+            for pos in 0..n_total {
+                d_row_qk
+                    .upload(&cuda, &qk_all[pos * qk_stride..(pos + 1) * qk_stride])
+                    .expect("up");
+                let slot = pos % ratio;
+                ref_tail
+                    .copy_device_range(
+                        &cuda,
+                        &ref_tail,
+                        slot * head_dim,
+                        &d_row_qk,
+                        heads * head_dim,
+                        head_dim,
+                    )
+                    .expect("cp");
+                QkPrep {
+                    q: QkSide {
+                        input: &d_row_qk,
+                        output: &mut d_row_q,
+                        bias: None,
+                        norm_weight: Some(&d_qn),
+                        heads,
+                    },
+                    k: None,
+                    head_dim,
+                    rope_half,
+                    inv_freq: &d_inv,
+                    pos,
+                    rope_scale: 1.0,
+                    eps,
+                }
+                .run(&cuda)
+                .expect("qprep");
+                d_row_q
+                    .download(
+                        &cuda,
+                        &mut ref_q_all[pos * heads * head_dim..(pos + 1) * heads * head_dim],
+                    )
+                    .expect("dl_q");
+                if slot + 1 == ratio {
+                    qsa_average_tail(&cuda, &mut d_avg, &ref_tail, ratio, head_dim).expect("avg");
+                    QkPrep {
+                        q: QkSide {
+                            input: &d_avg,
+                            output: &mut d_knormed,
+                            bias: None,
+                            norm_weight: Some(&d_kn),
+                            heads: 1,
+                        },
+                        k: None,
+                        head_dim,
+                        rope_half,
+                        inv_freq: &d_inv,
+                        pos: pos + 1 - ratio,
+                        rope_scale: 1.0,
+                        eps,
+                    }
+                    .run(&cuda)
+                    .expect("kprep");
+                    let b = pos / ratio;
+                    ref_blocks
+                        .copy_device_range(
+                            &cuda,
+                            &ref_blocks,
+                            b * head_dim,
+                            &d_knormed,
+                            0,
+                            head_dim,
+                        )
+                        .expect("cpb");
+                }
+            }
+            let mut want_blocks = vec![0.0f32; max_blocks * head_dim];
+            let mut want_tail = vec![0.0f32; ratio * head_dim];
+            ref_blocks.download(&cuda, &mut want_blocks).expect("dlb");
+            ref_tail.download(&cuda, &mut want_tail).expect("dlt");
+
+            let mut got_tail_dev = cuda
+                .alloc_from(&vec![0.0f32; ratio * head_dim])
+                .expect("gtail");
+            let mut got_blocks_dev = cuda
+                .alloc_from(&vec![0.0f32; max_blocks * head_dim])
+                .expect("gblk");
+
+            for (start_pos, n_rows) in [(0usize, 2usize), (2, 5), (7, 10)] {
+                let d_qk = cuda
+                    .alloc_from(&qk_all[start_pos * qk_stride..(start_pos + n_rows) * qk_stride])
+                    .expect("dqk");
+                qsa_compress_blocks_batch(
+                    &cuda,
+                    QsaCompressBatchArgs {
+                        blocks_out: &mut got_blocks_dev,
+                        qk_batch: &d_qk,
+                        tail: &got_tail_dev,
+                        k_norm: &d_kn,
+                        inv_freq: &d_inv,
+                        start_pos,
+                        n_rows,
+                        heads,
+                        head_dim,
+                        ratio,
+                        rope_half,
+                        rope_scale: 1.0,
+                        eps,
+                        max_blocks,
+                    },
+                )
+                .expect("compress");
+                qsa_update_tail_batch(
+                    &cuda,
+                    &mut got_tail_dev,
+                    &d_qk,
+                    start_pos,
+                    n_rows,
+                    heads,
+                    head_dim,
+                    ratio,
+                )
+                .expect("tail");
+
+                let row_offset = usize::from(n_rows > 1);
+                let out_rows = n_rows - row_offset;
+                let mut d_qout = cuda.alloc_f32(out_rows * heads * head_dim).expect("qout");
+                qsa_prep_queries_batch(
+                    &cuda,
+                    &mut d_qout,
+                    &d_qk,
+                    &d_qn,
+                    &d_inv,
+                    start_pos,
+                    row_offset,
+                    out_rows,
+                    heads,
+                    head_dim,
+                    rope_half,
+                    1.0,
+                    eps,
+                )
+                .expect("qprep_batch");
+                let mut got_q = vec![0.0f32; out_rows * heads * head_dim];
+                d_qout.download(&cuda, &mut got_q).expect("dl");
+
+                let q_diff = got_q
+                    .iter()
+                    .zip(
+                        &ref_q_all[(start_pos + row_offset) * heads * head_dim
+                            ..(start_pos + n_rows) * heads * head_dim],
+                    )
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    q_diff < 1e-6,
+                    "rope_half={rope_half} start_pos={start_pos}: q_diff {q_diff:.3e}"
+                );
+            }
+            let mut got_blocks = vec![0.0f32; max_blocks * head_dim];
+            let mut got_tail = vec![0.0f32; ratio * head_dim];
+            got_blocks_dev.download(&cuda, &mut got_blocks).expect("dl");
+            got_tail_dev.download(&cuda, &mut got_tail).expect("dl");
+            let b_diff = got_blocks
+                .iter()
+                .zip(&want_blocks)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let live_tail = (n_total % ratio) * head_dim;
+            let t_diff = got_tail[..live_tail]
+                .iter()
+                .zip(&want_tail[..live_tail])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                b_diff < 1e-6,
+                "rope_half={rope_half}: blocks diff {b_diff:.3e}"
+            );
+            assert!(
+                t_diff < 1e-6,
+                "rope_half={rope_half}: tail diff {t_diff:.3e}"
             );
         }
     }
