@@ -1433,7 +1433,9 @@ namespace
     const int local_warp = threadIdx.x / WARP_SIZE;
     const int warp = SHARE ? local_warp
                            : blockIdx.y * ATTN_DECODE_WARPS + local_warp;
-    const int slot = SLOT_WARPS ? local_warp : lane / LPP;
+    const int slot = SLOT_WARPS
+                         ? local_warp * (SLOTS / 2) + (lane / LPP) % (SLOTS / 2)
+                         : lane / LPP;
     const int sub = lane & (LPP - 1);
     const int chunk = blockIdx.x;
 
@@ -1721,18 +1723,18 @@ namespace
       {
         float m_o, l_o;
         float acc_o[NV][8];
-        if constexpr (SLOT_WARPS)
+        if (SLOT_WARPS && offset >= WARP_SIZE / 2)
         {
           float *states = reinterpret_cast<float *>(tile);
           const int state_stride = a.head_dim + 2;
-          const int own = (local_warp * GH + g) * state_stride;
-          const int peer = ((local_warp ^ (offset / LPP)) * GH + g) * state_stride;
-          if (lane == 0)
+          const int own = (slot * GH + g) * state_stride;
+          const int peer = ((slot ^ (offset / LPP)) * GH + g) * state_stride;
+          if (lane < WARP_SIZE / 2 && sub == 0)
           {
             states[own] = m[g];
             states[own + 1] = l[g];
           }
-          if (lane < LPP)
+          if (lane < WARP_SIZE / 2)
           {
 #pragma unroll
             for (int r = 0; r < NV; r++)
@@ -1772,7 +1774,7 @@ namespace
               acc[g][r][k] = acc[g][r][k] * a1 + acc_o[r][k] * a2;
           m[g] = m_new;
         }
-        if constexpr (SLOT_WARPS)
+        if (SLOT_WARPS && offset >= WARP_SIZE / 2)
           __syncthreads();
       }
     }
@@ -2635,7 +2637,7 @@ extern "C"
       {
         const int slots = WARP_SIZE / vectors;
         const dim3 slot_grid(a.n_chunks, a.kv_heads);
-        const dim3 slot_block(slots * WARP_SIZE);
+        const dim3 slot_block(2 * WARP_SIZE);
         const size_t slot_bytes = static_cast<size_t>(slots) * gh *
                                   (a.head_dim + 2) * sizeof(float);
 #define MANTLE_SLOT_LAUNCH(LPP, GH)                                           \
