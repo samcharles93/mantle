@@ -24,15 +24,11 @@ The profile is a separate set of three interleaved runs. `--profile` records CUD
 
 Attention accounts for the depth-dependent slowdown. It adds 12.54 ms/token between the first and last rows, while the remainder stays near 13.4 ms/token. At 16k, the median profile attributes 49.7% of decode wall time to attention and reports 101.4 GB/s using the profiler's minimum byte count. That figure isn't a hardware-counter measurement and doesn't count rereads. For this Granite config, 40 layers, 8 KV heads, head dimension 64 and f16 K/V imply about 1.34 GB of unique KV data per 16k decode token.
 
-The existing split decode kernel groups up to four query heads per warp. Granite has five query heads per KV head, so the fifth head uses a second warp for the same KV head (`cuda/src/attn.rs`, `cuda/kernels/softmax.cu`). This creates an opportunity for duplicate KV loads, but the actual DRAM traffic and its contribution to the slowdown haven't been measured.
+At this commit the split decode kernel grouped up to four query heads per warp. Granite has five query heads per KV head, so the fifth head used a second warp for the same KV head. [Decode GQA investigation](decode-gqa-investigation.md) measured the DRAM traffic and retains a launcher that gives a whole five-head group one warp; it lifts the 16k rate from 34.52 to 43.84 tok/s on the same host.
 
-## Next experiments
+## Follow-up
 
-1. **Profile the f16 decode kernel at 16k.** Use `nsys` to separate the scan, reduction and KV-store launches, then use hardware counters if permitted to check rereads, occupancy and bandwidth. This is a small investigation with no numerical risk. The target is the measured 13.27 ms/token attention phase, not a predicted speedup.
-2. **Test sharing KV reads across all five Granite query heads.** This is a candidate, not a demonstrated improvement. It could reduce repeated loads, but extra registers or lower occupancy could erase the gain. Compare at all four depths, including short-context regressions, and retain only a repeatable end-to-end gain. A zero-cost attention phase would be a theoretical ceiling of about 75 profiled tok/s at 16k, not an achievable forecast.
-3. **Compare q8 and f16 KV at depth.** Measure both end-to-end and per phase, including the additional dequantisation work. Quantisation may reduce traffic but changes numerical results; no speed or quality gain is established here.
-
-For any speed change, compare logits and generated tokens with the f16 baseline across depths and relevant GQA shapes, set and measure an error bound, and print a wrong-input residual beside the real residual to prove the check discriminates. Run `just check`, `just check-cuda`, and both CUDA clippy commands specified in `AGENTS.md` on the changed tree.
+Experiments 1 and 2 of the original list (profiling the 16k scan, and sharing KV reads across a five-head group) are recorded in [Decode GQA investigation](decode-gqa-investigation.md). Comparing q8 and f16 KV at depth hasn't been measured. Any speed change should be gated as that document describes: logits against the f16 baseline across depths and GQA shapes, a measured error bound, and a wrong-input residual beside it.
 
 ## Reproduce
 

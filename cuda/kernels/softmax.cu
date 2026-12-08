@@ -1422,7 +1422,10 @@ namespace
   // per SM; more resident warps measured no faster.
   //
   // GH is capped so a lane's q and accumulator registers stay near 64 floats:
-  // 4 heads at one vector per lane, 2 at two, 1 at four.
+  // 4 heads at one vector per lane, 2 at two, 1 at four. The exception is a
+  // GQA group of 3 to 8 heads at one vector per lane, which one warp takes
+  // whole: on Granite's five-head groups that measured faster at depth than
+  // splitting the group across warps, despite the extra registers.
   template <int LPP, int NV, int GH>
   __launch_bounds__(ATTN_DECODE_WARPS * WARP_SIZE, 2)
   __global__ void attention_decode_split_kernel(const AttnDecodeArgs a)
@@ -2513,7 +2516,13 @@ extern "C"
       const int vectors = a.head_dim / 8;
       const int gqa = (a.n_head % a.kv_heads == 0) ? a.n_head / a.kv_heads : 0;
       const int cap = vectors <= 32 ? 4 : (vectors == 64 ? 2 : 1);
-      const int gh = gqa == 0 ? 1 : (gqa >= cap ? cap : (gqa >= 2 ? 2 : 1));
+      // A whole GQA group of 3 to 8 heads takes one warp when a row is one
+      // vector per lane (8, 16 or 32 vectors); other shapes keep the cap.
+      const bool wide = (vectors == 8 || vectors == 16 || vectors == 32) &&
+                        gqa > 2 && gqa <= 8;
+      const int gh = gqa == 0 ? 1
+                     : wide   ? gqa
+                     : (gqa >= cap ? cap : (gqa >= 2 ? 2 : 1));
       AttnDecodeArgs split = a;
       split.gqa = gqa;
       const int warps = gqa == 0
@@ -2536,7 +2545,35 @@ extern "C"
       attention_decode_split_kernel<LPP, NV, 1>                                \
           <<<split_grid, block, 0, stream>>>(split);                           \
   } while (0)
-      if (vectors == 8)
+#define MANTLE_SPLIT_WIDE(LPP)                                                 \
+  do                                                                           \
+  {                                                                            \
+    if (gh == 8)                                                               \
+      attention_decode_split_kernel<LPP, 1, 8>                                 \
+          <<<split_grid, block, 0, stream>>>(split);                           \
+    else if (gh == 7)                                                          \
+      attention_decode_split_kernel<LPP, 1, 7>                                 \
+          <<<split_grid, block, 0, stream>>>(split);                           \
+    else if (gh == 6)                                                          \
+      attention_decode_split_kernel<LPP, 1, 6>                                 \
+          <<<split_grid, block, 0, stream>>>(split);                           \
+    else if (gh == 5)                                                          \
+      attention_decode_split_kernel<LPP, 1, 5>                                 \
+          <<<split_grid, block, 0, stream>>>(split);                           \
+    else if (gh == 4)                                                          \
+      attention_decode_split_kernel<LPP, 1, 4>                                 \
+          <<<split_grid, block, 0, stream>>>(split);                           \
+    else                                                                       \
+      attention_decode_split_kernel<LPP, 1, 3>                                 \
+          <<<split_grid, block, 0, stream>>>(split);                           \
+  } while (0)
+      if (wide && vectors == 8)
+        MANTLE_SPLIT_WIDE(8);
+      else if (wide && vectors == 16)
+        MANTLE_SPLIT_WIDE(16);
+      else if (wide)
+        MANTLE_SPLIT_WIDE(32);
+      else if (vectors == 8)
         MANTLE_SPLIT_LAUNCH(8, 1);
       else if (vectors == 16)
         MANTLE_SPLIT_LAUNCH(16, 1);
@@ -2546,6 +2583,7 @@ extern "C"
         MANTLE_SPLIT_LAUNCH(32, 2);
       else
         MANTLE_SPLIT_LAUNCH(32, 4);
+#undef MANTLE_SPLIT_WIDE
 #undef MANTLE_SPLIT_LAUNCH
       launch_decode_reduce(a, stream);
       return;

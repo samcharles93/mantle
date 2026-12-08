@@ -1,6 +1,6 @@
 # Decode GQA investigation
 
-On an RTX 3050 Laptop (sm_86), the Granite 4.2 3B f16 KV decode scan issued two sets of global loads for each five-head GQA group. Hardware counters show that, for the measured 16k scan, almost all of the second set hit L1. The baseline already read about one unique KV pass from DRAM. The faster wider-warp experiment changed split boundaries and greedy output; the bit-identical alternatives were slower or no faster. No decode speed change is retained.
+On an RTX 3050 Laptop (sm_86), the Granite 4.2 3B f16 KV decode scan issued two sets of global loads for each five-head GQA group. Hardware counters show that, for the measured 16k scan, almost all of the second set hit L1. The baseline already read about one unique KV pass from DRAM. The wider-warp experiment is retained: one warp now takes a whole GQA group of 3 to 8 heads at head dimension 64, 128 or 256. It changes split boundaries and therefore greedy output on some prompts, and is accepted on a measured error bound rather than bit-identity (see [Retained change](#retained-change)). The bit-identical alternatives were slower or no faster.
 
 The measurements used Mantle baseline commit `db1f3f1` and the experimental commits listed below, CUDA 13.2, and llama-bench build 13016 (`fac2b1567`). Mantle used `granite-4.2-3b.nq4-32.mcf`, and llama-bench used `granite-4.2-3b-Q4_K_S.gguf`. These quantisations and prompt contents differ, so llama-bench is a yardstick, not a same-bits comparison. Mantle's synthetic prompt repeats ` hello`; at depth zero it has one token. Each unprofiled sample generated 64 tokens with f16 KV and full GPU offload. Raw measurements and counter output are in `scratchpad/decode-gqa-evidence.json`.
 
@@ -53,6 +53,21 @@ On a fixed repeated-token input, the 16k logit maximum absolute difference was 0
 A two-warp position split kept those fixed-token logits bit-identical but measured 34.84, 33.99 and 32.79 tok/s at 16k, against 38.01, 37.69 and 36.01 for its paired baseline. An earlier shared-tile prototype measured 21.30 tok/s median against 37.65 baseline in three paired runs. A larger shared-tile prototype measured 24.91 against 38.26 in one quiet pair; its subsequent pair was interrupted by competing load, so it wasn't a complete sweep.
 
 The already-fitting Qwen3-0.6B GQA control for `8ede799` measured a 16k median of 73.13 tok/s versus 72.85 baseline, and a depth-zero median of 312.33 versus 310.80. These are three samples per side, not a claim about other shapes.
+
+## Retained change
+
+The retained launcher keeps the `8ede799` grouping for groups of 3 to 8 heads at one vector per lane, and drops its shared-tile path for groups above 8, whose prototypes were slower and which no measured model exercises. Larger groups, head dimension 512, other row widths and non-dividing head counts keep the capped grouping. For Granite this is the same warp count and split count as `8ede799`, so the logit bound above (0.03185 maximum absolute difference at 16k, 0.00208 relative) applies to it.
+
+Re-measured on 2026-12-08 against `main` at `116b7a1`, interleaving the two binaries in three rounds with the same command as above. Median tok/s, range in parentheses:
+
+| Starting depth | Baseline | Wide warps | Change |
+| ---: | ---: | ---: | ---: |
+| 0 | 75.99 (74.14-76.97) | 75.09 (73.55-76.15) | -1.2% |
+| 2,048 | 65.90 (63.60-66.60) | 67.60 (65.89-68.55) | +2.6% |
+| 8,192 | 48.85 (45.97-49.55) | 56.02 (52.35-56.51) | +14.7% |
+| 16,384 | 34.52 (33.73-36.84) | 43.84 (42.42-45.40) | +27.0% |
+
+The depth-zero loss repeated in every pair and matches the longer profiled attention time at depth 0 above; it is accepted for the gain at depth. Generated text matched at depths 0 and 8,192 and diverged at 2,048 and 16,384, where both arms emit repeated formatting and split on a near-tie between `*` and `#`. The GPU warmed from 66 to 86 C during the sweep.
 
 ## Correctness coverage
 
