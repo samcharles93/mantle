@@ -157,7 +157,7 @@ Measured real-checkpoint parity against `real_greedy.json`:
   `0.02175`, p99 KL `0.98151`, max KL `2.68864`, top-1 agreement `90.41%`,
   ref PPL `6.6486`, quant PPL `6.6029`.
 - **CUDA vs CPU on `Qwen4-35B-A3B.nq4-32-q8.mcf`
-  (`cuda/tests/qwen4_real_device.rs`, carina RTX 3060, `host_routed_experts`,
+  (`cuda/tests/qwen4_real_device.rs`, RTX 3060 12 GiB, `host_routed_experts`,
   `KvDtype::F16`)**:
   - Short 37 tokens (`Int8Decode::Fast`): `max_layer_l2 9.120e-3`, max
     residual `1.06e-1` (wrong pos `4.72e-1`), mean KL `0.0100` (wrong pos

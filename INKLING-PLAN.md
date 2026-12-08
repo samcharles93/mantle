@@ -24,7 +24,7 @@ developed and gated against real checkpoint names before the full model.
 
 ## The baseline to match or beat
 
-llama.cpp on carina (RTX 3060 12 GiB) runs the ISTA-DASLab GSQ-RCO IQ3_S GGUF:
+llama.cpp on an RTX 3060 (12 GiB) runs the ISTA-DASLab GSQ-RCO IQ3_S GGUF:
 
 | | |
 | --- | --- |
@@ -50,7 +50,7 @@ near 11 GiB.
 | Mantle gq3-32 | 3.31 | 10.9 GiB | only with embeddings re-quantised and little headroom |
 | llama.cpp IQ3_S | 3.06 | 10.6 GiB | yes, with q4_0 KV |
 
-So the route that reproduces Sam's 49 tok/s all-resident run is a 3-bit
+So the route that reproduces the 49 tok/s all-resident run is a 3-bit
 container. The faithful NVFP4/MXFP8 container exceeds 12 GiB VRAM on its own,
 and pure CPU decode of 5.5 GB of expert bytes per token is roughly 4 to 6 tok/s
 (research 4A, section 8). Go's naive PCIe/CPU-layer offload wasn't worth porting,

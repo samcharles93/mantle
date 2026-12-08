@@ -17,7 +17,7 @@
 //! with position-discrimination checks for both residual and KL, and top-1
 //! agreement rate.
 //!
-//! Measured on carina (RTX 3060 12 GiB, `KvDtype::F16`):
+//! Measured on an RTX 3060 (12 GiB, `KvDtype::F16`):
 //! - Short (37 tokens, pos 0..36): `Fast` `max_layer_l2 9.120e-3`, max residual
 //!   `1.06e-1` (wrong pos `4.72e-1`), mean KL `0.0100` (wrong pos `11.6558`),
 //!   argmax `36/37`, batched prefill (`chunks 1, chunk_rows 37`) `rel 8.39e-2`
@@ -31,7 +31,7 @@
 //!   (wrong pos `17.6448`), argmax `12/12`.
 //!
 //! Run on a GPU with at least ~10 GiB free VRAM for long-context QSA (e.g.
-//! carina's RTX 3060); the short 128-context gate also fits on a 4 GiB card:
+//! an RTX 3060 12 GiB); the short 128-context gate also fits on a 4 GiB card:
 //!
 //! ```sh
 //! cargo test --release --manifest-path cuda/Cargo.toml --features full-parity --test qwen4_real_device -- --test-threads=1 --nocapture
@@ -69,17 +69,12 @@ fn resolve_model() -> PathBuf {
         return path;
     }
     let primary = model_dir().join(MODEL);
-    if primary.exists() {
-        return primary;
-    }
-    let carina_fallback = PathBuf::from("/mnt/ai_models/mcf").join(MODEL);
     assert!(
-        carina_fallback.exists(),
-        "shipped Qwen4 container not found at {} or {}; set MANTLE_QWEN4_Q8_MODEL",
-        primary.display(),
-        carina_fallback.display()
+        primary.exists(),
+        "shipped Qwen4 container not found at {}; set MANTLE_QWEN4_Q8_MODEL or MANTLE_MCF_DIR",
+        primary.display()
     );
-    carina_fallback
+    primary
 }
 
 fn tiled_real_tokens(count: usize) -> Vec<u32> {
