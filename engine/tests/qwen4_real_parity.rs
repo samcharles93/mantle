@@ -27,9 +27,16 @@ use serde::Deserialize;
 
 const MODEL: &str = "Qwen4-35B-A3B.mcf";
 
-/// Initial bound on relative L2 error per layer's stream state for BF16 weights
-/// evaluated in float32; tighten from the first measured run.
-const LAYER_TOL: f32 = 1e-2;
+/// Tightened bound on relative L2 error per layer's stream state for BF16
+/// weights evaluated in float32 (~3.8x measured ceiling).
+///
+/// First measured run against `oracle/qwen4_moe/real_greedy.json` (37 tokens):
+/// - Worst layer rel_l2: `7.877e-6` (layer 39; vs `7.137e-1` wrong position,
+///   `2.598e-1` skipped layer)
+/// - Routers gated: 40/40 layers (`max weight drift 1.982e-6`)
+/// - Logits gated: 37/37 positions (`worst top-16 drift 3.223e-4`,
+///   `wrong-pos min drift 4.032e0`)
+const LAYER_TOL: f32 = 3e-5;
 
 /// Minimum router drift floor when comparing the 8th-vs-9th softmax weight gap.
 const ROUTER_DRIFT_FLOOR: f32 = 1e-6;
