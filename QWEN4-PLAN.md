@@ -245,36 +245,45 @@ unbounded budget miss the sparse positions by 4.271e-3. Done.
 
 **Q7. Device. Done.** Residual hyper-connection streams, DeltaNet sigmoid gate,
 PLE n-gram injection, and full device QSA (`cub::DeviceTopK::MaxKeys` +
-`DeviceRadixSort` + F16/Q8 KV gather) with `host_routed_experts: true`.
+`DeviceRadixSort` + F16/Q8 KV gather) with `host_routed_experts: true` and
+batched prefill across streams, PLE n-gram conv/gather, hybrid dense/sparse QSA,
+and expert-grouped host `StackedMat::Quant` MoE (`matmat_quant_rows_serial`).
 - **Tiny CUDA gate (`cuda/tests/qwen4_device.rs`, 24 tokens across QSA
   threshold):** dense residual `4.05e-5`, sparse QSA residual `1.49e-5`
-  (dense-only diff `4.33e-2`, next pos `8.88e-1`), greedy argmax `24/24`.
+  (dense-only diff `4.33e-2`, next pos `8.88e-1`), greedy argmax `24/24`; batched
+  prefill `9.18e-6` (24-tok, dense diff `3.98e-2`), multi-chunk `1.41e-7`,
+  prefill + decode `1.41e-7`.
 - **Real CUDA gate (`cuda/tests/qwen4_real_device.rs`, carina RTX 3060 12 GiB,
-  `0e09c21`, `KvDtype::F16`, `894.93s`):**
-  - Short 37 real tokens: `Fast` `max_layer_l2 9.120e-3`, max residual `1.06e-1`
-    (wrong pos `4.72e-1`), mean KL `0.0100` (wrong pos `11.6558`), argmax
-    `36/37`; `Exact` `max_layer_l2 2.558e-2`, max residual `1.50e-1` (wrong pos
-    `4.95e-1`), mean KL `0.0167` (wrong pos `11.6509`), argmax `35/37`.
+  `KvDtype::F16`):**
+  - Short 37 real tokens (`2d0f8f0`, `34.72s`, token-by-token + batched prefill):
+    `Fast` `max_layer_l2 9.120e-3`, max residual `1.06e-1` (wrong pos `4.72e-1`),
+    mean KL `0.0100` (wrong pos `11.6558`), argmax `36/37`, batched prefill
+    (`chunks 1, chunk_rows 37`) `rel 8.39e-2` (wrong pos `7.32e-1`), KL `0.0244`
+    (wrong pos `15.3449`), argmax `cpu=9284 prefill=9284`; `Exact` `max_layer_l2
+    2.558e-2`, max residual `1.50e-1` (wrong pos `4.95e-1`), mean KL `0.0167`
+    (wrong pos `11.6509`), argmax `35/37`, batched prefill `rel 8.38e-2` (wrong
+    pos `7.31e-1`), KL `0.0251` (wrong pos `15.3050`), argmax `cpu=9284
+    prefill=9284`.
   - Sparse QSA past threshold (2,060 tokens, checked 12 from pos 2,048,
-    `Fast`): max residual `1.48e-1` (wrong pos `5.68e-1`), mean KL `0.0001`
-    (wrong pos `17.6448`), argmax `12/12`.
-- **Carina benchmarks** (commit `0e09c21`, CUDA 13.5 binary
-  `sha256:11e674c5127d443417bd07ad0de0a2a84e46b751a0e4c719fe0f28a64630c1a0`,
+    `0e09c21`, `Fast`): max residual `1.48e-1` (wrong pos `5.68e-1`), mean KL
+    `0.0001` (wrong pos `17.6448`), argmax `12/12`.
+- **Carina benchmarks** (commit `2d0f8f0` batched prefill, CUDA 13.5 binary
+  `sha256:972b8972ef65f8286ef51ae10c8ac1f7b8cefcffc852f9f514722152b5552d5b`,
   `3.32 GiB` weights / `612` tensors on device, `17.04 GiB` experts on host,
-  `11.54 GiB` free VRAM):
+  `11.54 GiB` free VRAM; prior non-batched `0e09c21` shown in parentheses):
 
 | Run | Prompt | Decode | Context / KV | Max RSS | Speed (tok/s) |
 | --- | --- | --- | --- | --- | --- |
 | Mantle CPU (`-c 4096`) | 541 tok | 64 tok | — | 15.61 GiB | `4.74` prompt / `4.02` gen |
-| Mantle CUDA F16 KV (`-c 4096`) | 541 tok | 64 tok | 85 MiB KV, 6.6 MiB scratch | 16.73 GiB | `11.63` prompt / `9.91` gen (`773p` cold: `6.48` / `7.01`) |
-| Mantle CUDA Q8 KV (`-c 4096 --cache-type q8`) | 541 tok | 64 tok | 50 MiB KV, 4.8 MiB scratch | 16.74 GiB | `11.20` prompt / `7.12` gen |
-| Mantle CUDA sparse QSA (`-c 8192`) | 2,211 tok | 32 tok | 170 MiB KV, 6.6 MiB scratch | 18.63 GiB | `9.33` prompt / `9.21` gen |
+| Mantle CUDA F16 KV (`-c 4096`) | 541 tok | 64 tok | 85 MiB KV, 6.6 MiB scratch | 17.22 GiB | `65.32` prompt (was `11.63`) / `10.33` gen (was `9.91`) |
+| Mantle CUDA Q8 KV (`-c 4096 --cache-type q8`) | 541 tok | 64 tok | 50 MiB KV, 4.8 MiB scratch | 17.23 GiB | `69.88` prompt (was `11.20`) / `11.37` gen (was `7.12`) |
+| Mantle CUDA sparse QSA (`-c 8192`) | 2,211 tok | 32 tok | 170 MiB KV, 6.6 MiB scratch | 20.36 GiB | `62.11` prompt (was `9.33`) / `8.91` gen (was `9.21`) |
 | `llama-bench` (`UD-IQ2_XXS`, `-ncmoe 40 -fa 1`) | 512 tok | 64 tok | 21.78 GiB GGUF | — | `pp512: 156.13 ± 7.02` / `tg64: 20.00 ± 0.56` |
 
-Note on the yardstick: `llama.cpp` (`a4e5552dbb`) runs batched prefill and a
-smaller ~2.06 bpw `UD-IQ2_XXS` GGUF (`21.78 GiB`), whereas Mantle runs the
-`60.77 GiB` `nq4-32-q8` container whose host-routed prefill currently steps
-token-by-token.
+Note on the yardstick: `llama.cpp` (`a4e5552dbb`) runs a smaller ~2.06 bpw
+`UD-IQ2_XXS` GGUF (`21.78 GiB`), whereas Mantle runs the `60.77 GiB`
+`nq4-32-q8` container (`16.88 GiB` `nq4-32` experts in host RAM) with host-routed
+expert-grouped MoE prefill (`5.6x`–`6.7x` faster than token-by-token prefill).
 
 Out of scope until asked: the MTP block (speculative decoding) and the vision
 tower. Both load-skip cleanly by name.

@@ -20,9 +20,12 @@
 //! Measured on carina (RTX 3060 12 GiB, `KvDtype::F16`):
 //! - Short (37 tokens, pos 0..36): `Fast` `max_layer_l2 9.120e-3`, max residual
 //!   `1.06e-1` (wrong pos `4.72e-1`), mean KL `0.0100` (wrong pos `11.6558`),
-//!   argmax `36/37`; `Exact` `max_layer_l2 2.558e-2`, max residual `1.50e-1`
-//!   (wrong pos `4.95e-1`), mean KL `0.0167` (wrong pos `11.6509`), argmax
-//!   `35/37`.
+//!   argmax `36/37`, batched prefill (`chunks 1, chunk_rows 37`) `rel 8.39e-2`
+//!   (wrong pos `7.32e-1`), KL `0.0244` (wrong pos `15.3449`), argmax
+//!   `cpu=9284 prefill=9284`; `Exact` `max_layer_l2 2.558e-2`, max residual
+//!   `1.50e-1` (wrong pos `4.95e-1`), mean KL `0.0167` (wrong pos `11.6509`),
+//!   argmax `35/37`, batched prefill `rel 8.38e-2` (wrong pos `7.31e-1`), KL
+//!   `0.0251` (wrong pos `15.3050`), argmax `cpu=9284 prefill=9284`.
 //! - Sparse QSA past threshold (2,060 tokens, checked 12 from pos 2,048,
 //!   `Fast`): max residual `1.48e-1` (wrong pos `5.68e-1`), mean KL `0.0001`
 //!   (wrong pos `17.6448`), argmax `12/12`.
