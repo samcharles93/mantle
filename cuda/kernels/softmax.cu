@@ -1423,7 +1423,7 @@ namespace
   // The shared path keeps the warp group aligned to one KV head. Other shapes
   // cap each lane's q and accumulator registers at about 64 floats.
   template <int LPP, int NV, int GH, bool SHARE = false,
-            int MAX_WARPS = ATTN_DECODE_WARPS>
+            int MAX_WARPS = ATTN_DECODE_WARPS, bool SLOT_WARPS = false>
   __launch_bounds__(MAX_WARPS * WARP_SIZE, MAX_WARPS > ATTN_DECODE_WARPS ? 1 : 2)
   __global__ void attention_decode_split_kernel(const AttnDecodeArgs a)
   {
@@ -1433,7 +1433,7 @@ namespace
     const int local_warp = threadIdx.x / WARP_SIZE;
     const int warp = SHARE ? local_warp
                            : blockIdx.y * ATTN_DECODE_WARPS + local_warp;
-    const int slot = lane / LPP;
+    const int slot = SLOT_WARPS ? local_warp : lane / LPP;
     const int sub = lane & (LPP - 1);
     const int chunk = blockIdx.x;
 
@@ -1446,8 +1446,9 @@ namespace
     if (a.gqa > 0)
     {
       const int per_kv = (a.gqa + GH - 1) / GH;
-      kv_head = SHARE ? blockIdx.y : warp / per_kv;
-      first = kv_head * a.gqa + (SHARE ? warp : warp % per_kv) * GH;
+      kv_head = (SHARE || SLOT_WARPS) ? blockIdx.y : warp / per_kv;
+      first = kv_head * a.gqa +
+              (SLOT_WARPS ? 0 : (SHARE ? warp : warp % per_kv) * GH);
       count = min(GH, kv_head * a.gqa + a.gqa - first);
       if (kv_head >= a.kv_heads)
         return;
@@ -1718,33 +1719,64 @@ namespace
 #pragma unroll
       for (int offset = LPP; offset < WARP_SIZE; offset <<= 1)
       {
-        const float m_o = __shfl_xor_sync(0xFFFFFFFFu, m[g], offset);
-        const float l_o = __shfl_xor_sync(0xFFFFFFFFu, l[g], offset);
+        float m_o, l_o;
         float acc_o[NV][8];
-#pragma unroll
-        for (int r = 0; r < NV; r++)
+        if constexpr (SLOT_WARPS)
         {
+          float *states = reinterpret_cast<float *>(tile);
+          const int state_stride = a.head_dim + 2;
+          const int own = (local_warp * GH + g) * state_stride;
+          const int peer = ((local_warp ^ (offset / LPP)) * GH + g) * state_stride;
+          if (lane == 0)
+          {
+            states[own] = m[g];
+            states[own + 1] = l[g];
+          }
+          if (lane < LPP)
+          {
 #pragma unroll
-          for (int k = 0; k < 8; k++)
-            acc_o[r][k] = __shfl_xor_sync(0xFFFFFFFFu, acc[g][r][k], offset);
+            for (int r = 0; r < NV; r++)
+#pragma unroll
+              for (int k = 0; k < 8; k++)
+                states[own + 2 + dim0[r] + k] = acc[g][r][k];
+          }
+          __syncthreads();
+          m_o = states[peer];
+          l_o = states[peer + 1];
+#pragma unroll
+          for (int r = 0; r < NV; r++)
+#pragma unroll
+            for (int k = 0; k < 8; k++)
+              acc_o[r][k] = states[peer + 2 + dim0[r] + k];
+        }
+        else
+        {
+          m_o = __shfl_xor_sync(0xFFFFFFFFu, m[g], offset);
+          l_o = __shfl_xor_sync(0xFFFFFFFFu, l[g], offset);
+#pragma unroll
+          for (int r = 0; r < NV; r++)
+#pragma unroll
+            for (int k = 0; k < 8; k++)
+              acc_o[r][k] = __shfl_xor_sync(0xFFFFFFFFu, acc[g][r][k], offset);
         }
         const float m_new = fmaxf(m[g], m_o);
-        if (m_new == -INFINITY)
-          continue;
-        const float a1 = (m[g] == -INFINITY) ? 0.0f : __expf(m[g] - m_new);
-        const float a2 = (m_o == -INFINITY) ? 0.0f : __expf(m_o - m_new);
-        l[g] = l[g] * a1 + l_o * a2;
-#pragma unroll
-        for (int r = 0; r < NV; r++)
+        if (m_new != -INFINITY)
         {
+          const float a1 = (m[g] == -INFINITY) ? 0.0f : __expf(m[g] - m_new);
+          const float a2 = (m_o == -INFINITY) ? 0.0f : __expf(m_o - m_new);
+          l[g] = l[g] * a1 + l_o * a2;
 #pragma unroll
-          for (int k = 0; k < 8; k++)
-            acc[g][r][k] = acc[g][r][k] * a1 + acc_o[r][k] * a2;
+          for (int r = 0; r < NV; r++)
+#pragma unroll
+            for (int k = 0; k < 8; k++)
+              acc[g][r][k] = acc[g][r][k] * a1 + acc_o[r][k] * a2;
+          m[g] = m_new;
         }
-        m[g] = m_new;
+        if constexpr (SLOT_WARPS)
+          __syncthreads();
       }
     }
-    if (slot != 0)
+    if (SLOT_WARPS ? (local_warp != 0 || lane >= LPP) : slot != 0)
       return;
 
     const bool single = a.n_chunks == 1;
@@ -2550,6 +2582,8 @@ extern "C"
       const int gqa = (a.n_head % a.kv_heads == 0) ? a.n_head / a.kv_heads : 0;
       const int cap = vectors <= 32 ? 4 : (vectors == 64 ? 2 : 1);
       const bool share = vectors <= 32 && gqa > 8 && gqa <= 128;
+      const bool slot_warps = vectors <= 16 && gqa >= 5 && gqa <= 8 &&
+                              a.n_chunks > 1;
       const int gh = share ? 4
                        : gqa == 0 ? 1
                        : (vectors <= 32 && gqa > 2) ? min(gqa, 8)
@@ -2597,7 +2631,33 @@ extern "C"
     else                                                                       \
       MANTLE_SPLIT_LAUNCH(LPP, 1);                                             \
   } while (0)
-      if (share)
+      if (slot_warps)
+      {
+        const int slots = WARP_SIZE / vectors;
+        const dim3 slot_grid(a.n_chunks, a.kv_heads);
+        const dim3 slot_block(slots * WARP_SIZE);
+        const size_t slot_bytes = static_cast<size_t>(slots) * gh *
+                                  (a.head_dim + 2) * sizeof(float);
+#define MANTLE_SLOT_LAUNCH(LPP, GH)                                           \
+        attention_decode_split_kernel<LPP, 1, GH, false,                     \
+                                      ATTN_DECODE_WARPS, true>                \
+            <<<slot_grid, slot_block, slot_bytes, stream>>>(split)
+#define MANTLE_SLOT_GH(LPP)                                                    \
+  do                                                                           \
+  {                                                                            \
+    if (gh == 8) MANTLE_SLOT_LAUNCH(LPP, 8);                                  \
+    else if (gh == 7) MANTLE_SLOT_LAUNCH(LPP, 7);                             \
+    else if (gh == 6) MANTLE_SLOT_LAUNCH(LPP, 6);                             \
+    else MANTLE_SLOT_LAUNCH(LPP, 5);                                           \
+  } while (0)
+        if (vectors == 8)
+          MANTLE_SLOT_GH(8);
+        else
+          MANTLE_SLOT_GH(16);
+#undef MANTLE_SLOT_GH
+#undef MANTLE_SLOT_LAUNCH
+      }
+      else if (share)
       {
         const dim3 shared_grid(a.n_chunks, a.kv_heads);
         const dim3 shared_block(((gqa + gh - 1) / gh) * WARP_SIZE);
