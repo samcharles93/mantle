@@ -115,13 +115,15 @@ use crate::{
     QuantK4Segment, QuantSegment, QuantTableSegment, QuantTarget, ResidualRmsNorm, TableFormat,
     act_mul_quantize, add_vectors, add_vectors_n, argmax_into_n, attention_inner_f16_cache,
     attention_inner_mixed_cache, attn_gate_scale, convert_f32_to_bf16_n, deltanet_l2norm,
-    deltanet_recurrent, embed_gather, gelu_mul_n, logit_softcap, mamba_depthwise_conv,
-    quant_decode_dp4a, quant_decode_dp4a_multi, quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi,
-    quant_decode_quantize_x, quant_decode_table_dp4a_multi, quant_matvec_int8_blocks,
-    quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4, quant_matvec_table, rmsnorm,
-    rmsnorm_gated_heads, rmsnorm_rows, round_bf16_n, scale_f32_in_place, scale_f32_in_place_n,
-    shortconv_depthwise, shortconv_depthwise_exact, silu_f32_in_place_n, silu_mul_n,
-    split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
+    deltanet_recurrent, embed_gather, gather_kv_f16, gather_kv_q8, gelu_mul_n, logit_softcap,
+    mamba_depthwise_conv, qsa_average_tail, qsa_score_blocks_u64, qsa_select_positions,
+    qsa_topk_temp_bytes, quant_decode_dp4a, quant_decode_dp4a_multi, quant_decode_k4_dp4a,
+    quant_decode_k4_dp4a_multi, quant_decode_quantize_x, quant_decode_table_dp4a_multi,
+    quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4,
+    quant_matvec_table, rmsnorm, rmsnorm_gated_heads, rmsnorm_rows, round_bf16_n,
+    scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise, shortconv_depthwise_exact,
+    silu_f32_in_place_n, silu_mul_n, split_fused_q_gate, store_kv_pairs_f16,
+    store_kv_pairs_q8_row_broadcast,
 };
 
 /// Errors from device loading and decoding.
@@ -868,8 +870,20 @@ struct DeviceAttention {
     /// Why the batched prefill gate refuses this layer's RoPE setup, if it
     /// does (the reference's `batchedLayerEligible` NoRoPE and table checks).
     prefill_blocker: Option<String>,
-    /// Temporary dense-only cap for QSA layers before GPU QSA lands.
-    qsa_dense_cap: Option<(usize, usize)>,
+    /// Query-selected attention indexer weights and config, when present.
+    qsa_indexer: Option<Box<DeviceQsaIndexer>>,
+}
+
+/// Static device weights and metadata for one attention layer's QSA indexer.
+struct DeviceQsaIndexer {
+    qk_proj: Resident,
+    q_norm: DeviceBuffer,
+    k_norm: DeviceBuffer,
+    heads: usize,
+    head_dim: usize,
+    budget: usize,
+    compress_ratio: usize,
+    apply_rope: bool,
 }
 
 /// The LFM2/LFM3 short-conv block of one recurrent layer.
@@ -1143,20 +1157,160 @@ struct DeviceKv {
     /// which is shorter than the context this run can reach. Attention takes
     /// this from here and never re-derives it from a position count.
     ring: bool,
+    /// Raw indexer keys of the incomplete compression block, `[ratio, head_dim]` f32.
+    qsa_tail: Option<DeviceBuffer>,
+    /// Compressed normalised, first-position-rotated keys, `[blocks, head_dim]` f32.
+    qsa_blocks: Option<DeviceBuffer>,
 }
 
 impl DeviceKv {
     fn byte_len(&self) -> usize {
-        match &self.storage {
-            DeviceKvStorage::F16 { k, v } => k.byte_len() + v.byte_len(),
-            DeviceKvStorage::Q8 {
-                k,
-                k_scales,
-                v,
-                v_scales,
-                ..
-            } => k.byte_len() + k_scales.byte_len() + v.byte_len() + v_scales.byte_len(),
+        kv_storage_byte_len(&self.storage)
+            + self.qsa_tail.as_ref().map_or(0, DeviceBuffer::byte_len)
+            + self.qsa_blocks.as_ref().map_or(0, DeviceBuffer::byte_len)
+    }
+}
+
+fn kv_storage_byte_len(storage: &DeviceKvStorage) -> usize {
+    match storage {
+        DeviceKvStorage::F16 { k, v } => k.byte_len() + v.byte_len(),
+        DeviceKvStorage::Q8 {
+            k,
+            k_scales,
+            v,
+            v_scales,
+            ..
+        } => k.byte_len() + k_scales.byte_len() + v.byte_len() + v_scales.byte_len(),
+    }
+}
+
+fn planned_kv_storage_bytes(
+    kv_type: DeviceKvType,
+    rows: usize,
+    stride: usize,
+) -> Result<usize, DeviceError> {
+    let overflow = || shape("kv cache", "allocation size overflows usize");
+    let elems = rows.checked_mul(stride).ok_or_else(overflow)?;
+    match kv_type {
+        DeviceKvType::F16 => elems.checked_mul(4).ok_or_else(overflow),
+        DeviceKvType::Q8 => {
+            if !stride.is_multiple_of(32) {
+                return Err(unsupported(format!(
+                    "Q8 KV cache requires kv_stride ({stride}) to be a multiple of 32"
+                )));
+            }
+            let scales = rows
+                .checked_mul(stride / 32)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(overflow)?;
+            elems
+                .checked_add(scales)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(overflow)
         }
+    }
+}
+
+fn allocate_kv_storage(
+    cuda: &Cuda,
+    kv_type: DeviceKvType,
+    rows: usize,
+    stride: usize,
+) -> Result<DeviceKvStorage, DeviceError> {
+    let elems = rows
+        .checked_mul(stride)
+        .ok_or_else(|| shape("kv cache", "layer allocation overflows usize"))?;
+    Ok(match kv_type {
+        DeviceKvType::F16 => DeviceKvStorage::F16 {
+            k: cuda.alloc_f16(elems)?,
+            v: cuda.alloc_f16(elems)?,
+        },
+        DeviceKvType::Q8 => {
+            if !stride.is_multiple_of(32) {
+                return Err(unsupported(format!(
+                    "Q8 KV cache requires kv_stride ({stride}) to be a multiple of 32"
+                )));
+            }
+            let blocks_per_row = stride / 32;
+            let scale_elems = rows
+                .checked_mul(blocks_per_row)
+                .ok_or_else(|| shape("kv cache", "scale allocation overflows usize"))?;
+            DeviceKvStorage::Q8 {
+                k: cuda.alloc_i8(elems)?,
+                k_scales: cuda.alloc_f32(scale_elems)?,
+                v: cuda.alloc_i8(elems)?,
+                v_scales: cuda.alloc_f32(scale_elems)?,
+                blocks_per_row,
+            }
+        }
+    })
+}
+
+/// Per-token QSA indexer scoring, Top-K selection, and gathered KV scratch.
+struct QsaScratch {
+    qk: DeviceBuffer,
+    q_normed: DeviceBuffer,
+    key_avg: DeviceBuffer,
+    key_normed: DeviceBuffer,
+    keys: DeviceBuffer,
+    topk_keys: DeviceBuffer,
+    kept_unsorted: DeviceBuffer,
+    kept_sorted: DeviceBuffer,
+    selected_pos: DeviceBuffer,
+    topk_temp: DeviceBuffer,
+    selected_kv: DeviceKvStorage,
+}
+
+impl QsaScratch {
+    fn new(cuda: &Cuda, dims: &Dims, kv_type: DeviceKvType) -> Result<Self, DeviceError> {
+        let temp_bytes = qsa_topk_temp_bytes(dims.max_qsa_blocks, dims.max_qsa_keep)?;
+        Ok(Self {
+            qk: cuda.alloc_f32((dims.max_qsa_heads + 1) * dims.max_qsa_head_dim)?,
+            q_normed: cuda.alloc_f32(dims.max_qsa_heads * dims.max_qsa_head_dim)?,
+            key_avg: cuda.alloc_f32(dims.max_qsa_head_dim)?,
+            key_normed: cuda.alloc_f32(dims.max_qsa_head_dim)?,
+            keys: cuda.alloc_u64(dims.max_qsa_blocks)?,
+            topk_keys: cuda.alloc_u64(dims.max_qsa_keep)?,
+            kept_unsorted: cuda.alloc_i32(dims.max_qsa_keep)?,
+            kept_sorted: cuda.alloc_i32(dims.max_qsa_keep)?,
+            selected_pos: cuda.alloc_i32(dims.max_qsa_selected_len)?,
+            topk_temp: cuda.alloc_u8(temp_bytes)?,
+            selected_kv: allocate_kv_storage(
+                cuda,
+                kv_type,
+                dims.max_qsa_selected_len,
+                dims.max_qsa_kv_stride,
+            )?,
+        })
+    }
+
+    fn planned_bytes(dims: &Dims, kv_type: DeviceKvType) -> Result<usize, DeviceError> {
+        if dims.max_qsa_keep == 0 {
+            return Ok(0);
+        }
+        let temp_bytes = qsa_topk_temp_bytes(dims.max_qsa_blocks, dims.max_qsa_keep)?;
+        let f32_elems = (dims.max_qsa_heads + 1) * dims.max_qsa_head_dim
+            + dims.max_qsa_heads * dims.max_qsa_head_dim
+            + 2 * dims.max_qsa_head_dim;
+        let u64_elems = dims.max_qsa_blocks + dims.max_qsa_keep;
+        let i32_elems = 2 * dims.max_qsa_keep + dims.max_qsa_selected_len;
+        let selected_bytes =
+            planned_kv_storage_bytes(kv_type, dims.max_qsa_selected_len, dims.max_qsa_kv_stride)?;
+        Ok(f32_elems * 4 + u64_elems * 8 + i32_elems * 4 + temp_bytes + selected_bytes)
+    }
+
+    fn byte_len(&self) -> usize {
+        self.qk.byte_len()
+            + self.q_normed.byte_len()
+            + self.key_avg.byte_len()
+            + self.key_normed.byte_len()
+            + self.keys.byte_len()
+            + self.topk_keys.byte_len()
+            + self.kept_unsorted.byte_len()
+            + self.kept_sorted.byte_len()
+            + self.selected_pos.byte_len()
+            + self.topk_temp.byte_len()
+            + kv_storage_byte_len(&self.selected_kv)
     }
 }
 
@@ -1229,6 +1383,7 @@ struct Scratch {
     sc_conv: DeviceBuffer,
     delta: Option<DeltaScratch>,
     streams: Option<StreamScratch>,
+    qsa: Option<QsaScratch>,
     /// Gemma 4 per-layer inputs, `[layer_count * ple_hidden]` each.
     /// `ple_input` holds the per-layer inputs across the layer loop,
     /// `ple_proj` the projection output, `ple_tok` the token row, and
@@ -1300,6 +1455,12 @@ struct Dims {
     streams: usize,
     max_stream_rank: usize,
     max_ngram_embed: usize,
+    max_qsa_heads: usize,
+    max_qsa_head_dim: usize,
+    max_qsa_keep: usize,
+    max_qsa_selected_len: usize,
+    max_qsa_kv_stride: usize,
+    max_qsa_blocks: usize,
     max_context: usize,
 }
 
@@ -1455,7 +1616,7 @@ impl DeviceModel {
             .ok_or_else(|| shape("residency", "resident size overflows usize"))?;
         // Scratch does not depend on the context, so only the KV cache moves
         // when the context is fitted.
-        let scratch_bytes = scratch_bytes(&dims_of(&instance)?)
+        let scratch_bytes = scratch_bytes(&dims_of(&instance)?, options.kv_type)?
             .checked_add(if is_looped {
                 looped::LoopedScratch::planned_bytes(&instance)
             } else {
@@ -1557,7 +1718,7 @@ impl DeviceModel {
             )?);
         }
 
-        let scratch = Scratch::new(&cuda, &dims)?;
+        let scratch = Scratch::new(&cuda, &dims, options.kv_type)?;
         let looped_static = if is_looped {
             Some(looped::DeviceLooped::build_static(
                 &cuda,
@@ -1830,6 +1991,11 @@ impl DeviceModel {
         if let Some(looped) = &mut self.looped {
             looped.reset(&self.cuda)?;
         }
+        for cache in self.kv.iter_mut().flatten() {
+            if let Some(tail) = &mut cache.qsa_tail {
+                scale_f32_in_place(&self.cuda, tail, 0.0)?;
+            }
+        }
         Ok(())
     }
 
@@ -1842,10 +2008,14 @@ impl DeviceModel {
         if pos > self.pos || self.looped.is_some() {
             return false;
         }
-        let recurrent = self
-            .layers
-            .iter()
-            .any(|l| l.short_conv.is_some() || l.delta_net.is_some() || l.ngram_embed.is_some());
+        let recurrent = self.layers.iter().any(|l| {
+            l.short_conv.is_some()
+                || l.delta_net.is_some()
+                || l.ngram_embed.is_some()
+                || l.attention
+                    .as_ref()
+                    .is_some_and(|a| a.qsa_indexer.is_some())
+        });
         let wrapped = self.kv.iter().flatten().any(|c| self.pos > c.cache_len);
         if recurrent || wrapped {
             return false;
@@ -3420,6 +3590,297 @@ impl Drop for PhaseScope<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn attend_kv_storage(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    splits: &mut AttentionSplits,
+    storage: &DeviceKvStorage,
+    pos: usize,
+    start: usize,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+    ring: bool,
+    scale: f32,
+    softcap: f32,
+) -> Result<(), DeviceError> {
+    match storage {
+        DeviceKvStorage::F16 { k, v } => attention_inner_f16_cache(
+            cuda, q, k, v, out, splits, pos, start, kv_stride, head_dim, n_head, kv_heads,
+            cache_len, ring, scale, softcap,
+        )?,
+        DeviceKvStorage::Q8 {
+            k,
+            k_scales,
+            v,
+            v_scales,
+            blocks_per_row,
+        } => attention_inner_mixed_cache(
+            cuda,
+            q,
+            out,
+            splits,
+            None,
+            None,
+            Some(k),
+            Some(v),
+            Some(k_scales),
+            Some(v_scales),
+            true,
+            true,
+            pos,
+            start,
+            kv_stride,
+            head_dim,
+            n_head,
+            kv_heads,
+            cache_len,
+            *blocks_per_row,
+            ring,
+            scale,
+            softcap,
+        )?,
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_qsa_attention(
+    cuda: &Cuda,
+    blas: &Blas,
+    mode: Int8Decode,
+    scratch: &mut Scratch,
+    attention: &DeviceAttention,
+    qsa: &DeviceQsaIndexer,
+    cache: &mut DeviceKv,
+    pos: usize,
+    start: usize,
+    eps: f32,
+    softcap: f32,
+    n_head: usize,
+) -> Result<(), DeviceError> {
+    let Scratch {
+        norm,
+        q_normed,
+        attn_out,
+        attn_splits,
+        bf16_act,
+        x_quant,
+        x_scale,
+        qsa: qsa_scratch,
+        ..
+    } = scratch;
+    let qs = qsa_scratch
+        .as_mut()
+        .ok_or_else(|| shape("qsa", "missing QsaScratch"))?;
+    let slot = pos % qsa.compress_ratio;
+    let heads = qsa.heads;
+    let head_dim = qsa.head_dim;
+
+    matvec_selected(
+        cuda,
+        blas,
+        mode,
+        &qsa.qk_proj,
+        &mut qs.qk,
+        norm,
+        bf16_act,
+        x_quant,
+        x_scale,
+    )?;
+    let tail = cache
+        .qsa_tail
+        .as_ref()
+        .ok_or_else(|| shape("qsa", "missing qsa_tail buffer"))?;
+    tail.copy_device_range(
+        cuda,
+        tail,
+        slot * head_dim,
+        &qs.qk,
+        heads * head_dim,
+        head_dim,
+    )?;
+    let rope_half = if qsa.apply_rope {
+        attention.rope_half
+    } else {
+        0
+    };
+    QkPrep {
+        q: QkSide {
+            input: &qs.qk,
+            output: &mut qs.q_normed,
+            bias: None,
+            norm_weight: Some(&qsa.q_norm),
+            heads,
+        },
+        k: None,
+        head_dim,
+        rope_half,
+        inv_freq: &attention.rope_inv_freq,
+        pos,
+        rope_scale: attention.rope_scale,
+        eps,
+    }
+    .run(cuda)?;
+
+    let blocks = cache
+        .qsa_blocks
+        .as_ref()
+        .ok_or_else(|| shape("qsa", "missing qsa_blocks buffer"))?;
+    if slot + 1 == qsa.compress_ratio {
+        qsa_average_tail(cuda, &mut qs.key_avg, tail, qsa.compress_ratio, head_dim)?;
+        QkPrep {
+            q: QkSide {
+                input: &qs.key_avg,
+                output: &mut qs.key_normed,
+                bias: None,
+                norm_weight: Some(&qsa.k_norm),
+                heads: 1,
+            },
+            k: None,
+            head_dim,
+            rope_half,
+            inv_freq: &attention.rope_inv_freq,
+            pos: pos + 1 - qsa.compress_ratio,
+            rope_scale: attention.rope_scale,
+            eps,
+        }
+        .run(cuda)?;
+        let block_idx = pos / qsa.compress_ratio;
+        if (block_idx + 1) * head_dim <= blocks.len() {
+            blocks.copy_device_range(
+                cuda,
+                blocks,
+                block_idx * head_dim,
+                &qs.key_normed,
+                0,
+                head_dim,
+            )?;
+        }
+    }
+
+    let complete = (pos + 1) / qsa.compress_ratio;
+    let keep = qsa.budget / qsa.compress_ratio;
+    if complete <= keep {
+        return attend_kv_storage(
+            cuda,
+            q_normed,
+            attn_out,
+            attn_splits,
+            &cache.storage,
+            pos,
+            start,
+            attention.kv_stride,
+            attention.head_dim,
+            n_head,
+            attention.kv_heads,
+            cache.cache_len,
+            cache.ring,
+            attention.scale,
+            softcap,
+        );
+    }
+
+    if cache.ring || pos >= cache.cache_len {
+        return Err(unsupported(format!(
+            "QSA sparse selection past KV cache length {} at pos {pos}",
+            cache.cache_len
+        )));
+    }
+    qsa_score_blocks_u64(
+        cuda,
+        &mut qs.keys,
+        &qs.q_normed,
+        blocks,
+        heads,
+        head_dim,
+        complete,
+    )?;
+    let selected_len = qsa_select_positions(
+        cuda,
+        &mut qs.topk_temp,
+        &qs.keys,
+        &mut qs.topk_keys,
+        &mut qs.kept_unsorted,
+        &mut qs.kept_sorted,
+        &mut qs.selected_pos,
+        complete,
+        keep,
+        qsa.compress_ratio,
+        pos,
+    )?;
+    match (&cache.storage, &mut qs.selected_kv) {
+        (DeviceKvStorage::F16 { k: sk, v: sv }, DeviceKvStorage::F16 { k: dk, v: dv }) => {
+            gather_kv_f16(
+                cuda,
+                dk,
+                dv,
+                sk,
+                sv,
+                &qs.selected_pos,
+                selected_len,
+                attention.kv_stride,
+                cache.cache_len,
+            )?;
+        }
+        (
+            DeviceKvStorage::Q8 {
+                k: sk,
+                k_scales: sks,
+                v: sv,
+                v_scales: svs,
+                blocks_per_row,
+            },
+            DeviceKvStorage::Q8 {
+                k: dk,
+                k_scales: dks,
+                v: dv,
+                v_scales: dvs,
+                ..
+            },
+        ) => {
+            gather_kv_q8(
+                cuda,
+                dk,
+                dks,
+                dv,
+                dvs,
+                sk,
+                sks,
+                sv,
+                svs,
+                &qs.selected_pos,
+                selected_len,
+                attention.kv_stride,
+                *blocks_per_row,
+                cache.cache_len,
+            )?;
+        }
+        _ => return Err(shape("qsa", "selected_kv storage dtype mismatch")),
+    }
+    attend_kv_storage(
+        cuda,
+        q_normed,
+        attn_out,
+        attn_splits,
+        &qs.selected_kv,
+        selected_len - 1,
+        0,
+        attention.kv_stride,
+        attention.head_dim,
+        n_head,
+        attention.kv_heads,
+        selected_len,
+        false,
+        attention.scale,
+        softcap,
+    )
+}
+
 /// The attention half of one layer, in fast-path order:
 /// Q|gate|K|V projections, biases, per-head Q/K/V norms, RoPE, KV store,
 /// attention, output gate, output projection.
@@ -3441,11 +3902,6 @@ fn run_attention(
     mode: Int8Decode,
     ready: Option<usize>,
 ) -> Result<(), DeviceError> {
-    if let Some((budget, ratio)) = attention.qsa_dense_cap
-        && (pos + 1) / ratio > budget / ratio
-    {
-        return Err(unsupported("QSA sparse selection past dense threshold"));
-    }
     let q_dim = attention.q_dim;
     let kv_stride = attention.kv_stride;
     let kv_heads = attention.kv_heads;
@@ -3722,85 +4178,59 @@ fn run_attention(
         (Some(_), Some(normed)) => normed,
         _ => &scratch.v,
     };
-    match &mut cache.storage {
-        DeviceKvStorage::F16 { k, v } => {
-            if owns_kv {
-                store_kv_pairs_f16(
-                    cuda,
-                    k,
-                    v,
-                    &scratch.k_normed,
-                    v_source,
-                    cache_pos,
-                    kv_stride,
-                )?;
-            }
-            attention_inner_f16_cache(
+    if owns_kv {
+        match &mut cache.storage {
+            DeviceKvStorage::F16 { k, v } => store_kv_pairs_f16(
                 cuda,
-                &scratch.q_normed,
                 k,
                 v,
-                &mut scratch.attn_out,
-                &mut scratch.attn_splits,
-                pos,
-                start,
+                &scratch.k_normed,
+                v_source,
+                cache_pos,
                 kv_stride,
-                attention.head_dim,
-                n_head,
-                kv_heads,
-                cache.cache_len,
-                cache.ring,
-                attention.scale,
-                softcap,
-            )?;
-        }
-        DeviceKvStorage::Q8 {
-            k,
-            k_scales,
-            v,
-            v_scales,
-            blocks_per_row,
-        } => {
-            if owns_kv {
-                store_kv_pairs_q8_row_broadcast(
-                    cuda,
-                    k,
-                    k_scales,
-                    v,
-                    v_scales,
-                    &scratch.k_normed,
-                    v_source,
-                    cache_pos,
-                    kv_stride,
-                    *blocks_per_row,
-                )?;
-            }
-            attention_inner_mixed_cache(
+            )?,
+            DeviceKvStorage::Q8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+                blocks_per_row,
+            } => store_kv_pairs_q8_row_broadcast(
                 cuda,
-                &scratch.q_normed,
-                &mut scratch.attn_out,
-                &mut scratch.attn_splits,
-                None,
-                None,
-                Some(k),
-                Some(v),
-                Some(k_scales),
-                Some(v_scales),
-                true,
-                true,
-                pos,
-                start,
+                k,
+                k_scales,
+                v,
+                v_scales,
+                &scratch.k_normed,
+                v_source,
+                cache_pos,
                 kv_stride,
-                attention.head_dim,
-                n_head,
-                kv_heads,
-                cache.cache_len,
                 *blocks_per_row,
-                cache.ring,
-                attention.scale,
-                softcap,
-            )?;
+            )?,
         }
+    }
+    if let Some(qsa) = &attention.qsa_indexer {
+        run_qsa_attention(
+            cuda, blas, mode, scratch, attention, qsa, cache, pos, start, eps, softcap, n_head,
+        )?;
+    } else {
+        attend_kv_storage(
+            cuda,
+            &scratch.q_normed,
+            &mut scratch.attn_out,
+            &mut scratch.attn_splits,
+            &cache.storage,
+            pos,
+            start,
+            kv_stride,
+            attention.head_dim,
+            n_head,
+            kv_heads,
+            cache.cache_len,
+            cache.ring,
+            attention.scale,
+            softcap,
+        )?;
     }
 
     if attention.gate.is_some() || attention.fused_q_gate {
@@ -3843,7 +4273,7 @@ fn run_attention(
 }
 
 impl Scratch {
-    fn new(cuda: &Cuda, dims: &Dims) -> Result<Self, CudaError> {
+    fn new(cuda: &Cuda, dims: &Dims, kv_type: DeviceKvType) -> Result<Self, DeviceError> {
         let quant_cols = dims.max_activation();
         let quant_blocks = quant_cols.div_ceil(32);
         let ple = dims.ple_total();
@@ -3878,6 +4308,11 @@ impl Scratch {
         } else {
             None
         };
+        let qsa = if dims.max_qsa_keep > 0 {
+            Some(QsaScratch::new(cuda, dims, kv_type)?)
+        } else {
+            None
+        };
         Ok(Self {
             x: cuda.alloc_f32(dims.hidden)?,
             norm: cuda.alloc_f32(dims.hidden)?,
@@ -3903,6 +4338,7 @@ impl Scratch {
             sc_conv: cuda.alloc_f32(dims.hidden)?,
             delta,
             streams,
+            qsa,
             ple_input,
             ple_proj,
             ple_tok,
@@ -3965,11 +4401,12 @@ impl Scratch {
         }
         total += self.delta.as_ref().map_or(0, DeltaScratch::byte_len);
         total += self.streams.as_ref().map_or(0, StreamScratch::byte_len);
+        total += self.qsa.as_ref().map_or(0, QsaScratch::byte_len);
         total + self.attn_splits.byte_len()
     }
 }
 
-fn scratch_bytes(dims: &Dims) -> usize {
+fn scratch_bytes(dims: &Dims, kv_type: DeviceKvType) -> Result<usize, DeviceError> {
     // x, norm, norm2, proj, sc_conv: five hidden-sized vectors.
     // q, q_normed, attn_out, gate: four max_q_dim-sized vectors.
     // k, v, k_normed: three max_kv_stride-sized vectors.
@@ -4007,7 +4444,8 @@ fn scratch_bytes(dims: &Dims) -> usize {
     let bf16_elems = dims.max_activation();
     let i32_elems = 1;
     let i8_elems = 2 * Scratch::quant_blocks(dims) * 32;
-    f32_elems * 4 + bf16_elems * 2 + i32_elems * 4 + i8_elems
+    let qsa_bytes = QsaScratch::planned_bytes(dims, kv_type)?;
+    Ok(f32_elems * 4 + bf16_elems * 2 + i32_elems * 4 + i8_elems + qsa_bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -4083,6 +4521,12 @@ fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
     let mut max_gate_concat = 0usize;
     let mut have_attention = false;
     let mut has_v_norm = false;
+    let mut max_qsa_heads = 0usize;
+    let mut max_qsa_head_dim = 0usize;
+    let mut max_qsa_keep = 0usize;
+    let mut max_qsa_selected_len = 0usize;
+    let mut max_qsa_kv_stride = 0usize;
+    let mut max_qsa_blocks = 0usize;
     for (index, layer) in instance.layers.iter().enumerate() {
         if layer.moe.is_none() {
             let (ffn_up, _, _) = dense_ffn_weights(layer, index)?;
@@ -4108,6 +4552,17 @@ fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
             max_delta_value_dim = max_delta_value_dim.max(dn.value_dim);
             max_delta_conv_dim = max_delta_conv_dim.max(2 * dn.key_dim + dn.value_dim);
             max_delta_value_heads = max_delta_value_heads.max(dn.num_value_heads);
+        }
+        if let Some(qsa) = &layer.qsa_indexer {
+            let keep = qsa.budget / qsa.compress_ratio;
+            max_qsa_heads = max_qsa_heads.max(qsa.heads);
+            max_qsa_head_dim = max_qsa_head_dim.max(qsa.head_dim);
+            max_qsa_keep = max_qsa_keep.max(keep);
+            max_qsa_selected_len = max_qsa_selected_len.max(qsa.budget + qsa.compress_ratio - 1);
+            max_qsa_kv_stride =
+                max_qsa_kv_stride.max(layer_kv_heads(instance, index) * layer.head_dim);
+            max_qsa_blocks =
+                max_qsa_blocks.max((instance.max_context / qsa.compress_ratio).max(keep + 1));
         }
     }
     if !have_attention {
@@ -4144,6 +4599,12 @@ fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
         streams,
         max_stream_rank,
         max_ngram_embed,
+        max_qsa_heads,
+        max_qsa_head_dim,
+        max_qsa_keep,
+        max_qsa_selected_len,
+        max_qsa_kv_stride,
+        max_qsa_blocks,
         max_context: instance.max_context,
     })
 }
@@ -4333,6 +4794,7 @@ fn validate_supported(
                 || layer.wo.is_some()
                 || layer.attn_gate.is_some()
                 || layer.fused_q_gate
+                || layer.qsa_indexer.is_some()
             {
                 return Err(what("recurrent layer also carries attention weights"));
             }
@@ -4481,6 +4943,43 @@ fn validate_supported(
             }
             check_weight_shape(gate, hidden, gate.rows(), "attn_gate")?;
             require_device_weight(gate, &format!("layer {index} attn_gate"))?;
+        }
+        if let Some(qsa) = &layer.qsa_indexer {
+            if layer.shared_kv_source.is_some() {
+                return Err(what("shared-KV consumer layer carries QSA indexer"));
+            }
+            if layer.attn_window > 0 {
+                return Err(what("sliding-window QSA is unsupported"));
+            }
+            if qsa.compress_ratio == 0 || qsa.budget < qsa.compress_ratio {
+                return Err(what("QSA budget must cover compress_ratio"));
+            }
+            if !qsa.budget.is_multiple_of(qsa.compress_ratio) {
+                return Err(what("QSA budget is not a multiple of compress_ratio"));
+            }
+            if qsa.heads == 0 || qsa.head_dim == 0 {
+                return Err(what("QSA head count and head_dim must be positive"));
+            }
+            check_weight_shape(
+                &qsa.qk_proj,
+                hidden,
+                (qsa.heads + 1) * qsa.head_dim,
+                "qsa.qk_proj",
+            )?;
+            require_device_weight(&qsa.qk_proj, &format!("layer {index} qsa.qk_proj"))?;
+            if qsa.q_norm.len() != qsa.head_dim || qsa.k_norm.len() != qsa.head_dim {
+                return Err(what("QSA norm width differs from QSA head_dim"));
+            }
+            if qsa.tail.len() != qsa.compress_ratio * qsa.head_dim {
+                return Err(what(
+                    "QSA tail buffer differs from compress_ratio * head_dim",
+                ));
+            }
+            if !inv_freq.is_empty()
+                && (!qsa.head_dim.is_multiple_of(2) || inv_freq.len() * 2 > qsa.head_dim)
+            {
+                return Err(what("QSA head_dim does not fit RoPE table"));
+            }
         }
     }
     if !have_attention {
@@ -4887,6 +5386,9 @@ fn planned_weight_bytes_with(
         if let Some(gate) = &layer.attn_gate {
             account_weight(gate, &mut seen, &mut total)?;
         }
+        if let Some(qsa) = &layer.qsa_indexer {
+            account_weight(&qsa.qk_proj, &mut seen, &mut total)?;
+        }
         if let Some(conv) = &layer.short_conv {
             account_weight(&conv.in_proj, &mut seen, &mut total)?;
             account_weight(&conv.out_proj, &mut seen, &mut total)?;
@@ -5099,6 +5601,10 @@ fn planned_aux_bytes(
         if let Some(norm) = &layer.attn_k_norm {
             add_typed(&mut bytes, &mut count, norm.len(), 4)?;
         }
+        if let Some(qsa) = &layer.qsa_indexer {
+            add_typed(&mut bytes, &mut count, qsa.q_norm.len(), 4)?;
+            add_typed(&mut bytes, &mut count, qsa.k_norm.len(), 4)?;
+        }
         if layer.apply_v_norm && v_ones_sizes.insert(layer.head_dim) {
             add_typed(&mut bytes, &mut count, layer.head_dim, 4)?;
         }
@@ -5204,7 +5710,24 @@ fn planned_kv_rounded(
                 sum.checked_add(bytes.div_ceil(granule).checked_mul(granule)?)
             })
             .ok_or_else(overflow)?;
-        let bytes = per_side.checked_mul(2).ok_or_else(overflow)?;
+        let mut bytes = per_side.checked_mul(2).ok_or_else(overflow)?;
+        if let Some(qsa) = &layer.qsa_indexer {
+            let tail_bytes = qsa
+                .compress_ratio
+                .checked_mul(qsa.head_dim)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(overflow)?;
+            let blocks_bytes = (cache_len / qsa.compress_ratio)
+                .max(1)
+                .checked_mul(qsa.head_dim)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(overflow)?;
+            let round = |b: usize| b.div_ceil(granule).checked_mul(granule);
+            bytes = bytes
+                .checked_add(round(tail_bytes).ok_or_else(overflow)?)
+                .and_then(|v| v.checked_add(round(blocks_bytes)?))
+                .ok_or_else(overflow)?;
+        }
         let visits = looped::layer_visit_count(instance, index, loop_passes);
         total = bytes
             .checked_mul(visits)
@@ -5269,6 +5792,10 @@ fn actual_aux_bytes(
         if let Some(attention) = &layer.attention {
             total += attention.q_norm.as_ref().map_or(0, DeviceBuffer::byte_len)
                 + attention.k_norm.as_ref().map_or(0, DeviceBuffer::byte_len)
+                + attention
+                    .qsa_indexer
+                    .as_ref()
+                    .map_or(0, |qsa| qsa.q_norm.byte_len() + qsa.k_norm.byte_len())
                 + attention.q_bias.as_ref().map_or(0, DeviceBuffer::byte_len)
                 + attention.k_bias.as_ref().map_or(0, DeviceBuffer::byte_len)
                 + attention.v_bias.as_ref().map_or(0, DeviceBuffer::byte_len)
@@ -5794,32 +6321,13 @@ fn allocate_kv(
         return Ok(None);
     }
     let cache_len = layer_kv_cache_len(layer, max_context, is_block);
-    let elems = cache_len
-        .checked_mul(stride)
-        .ok_or_else(|| shape("kv cache", "layer allocation overflows usize"))?;
-    let storage = match kv_type {
-        DeviceKvType::F16 => DeviceKvStorage::F16 {
-            k: cuda.alloc_f16(elems)?,
-            v: cuda.alloc_f16(elems)?,
-        },
-        DeviceKvType::Q8 => {
-            if !stride.is_multiple_of(32) {
-                return Err(unsupported(format!(
-                    "Q8 KV cache requires kv_stride ({stride}) to be a multiple of 32"
-                )));
-            }
-            let blocks_per_row = stride / 32;
-            let scale_elems = cache_len
-                .checked_mul(blocks_per_row)
-                .ok_or_else(|| shape("kv cache", "scale allocation overflows usize"))?;
-            DeviceKvStorage::Q8 {
-                k: cuda.alloc_i8(elems)?,
-                k_scales: cuda.alloc_f32(scale_elems)?,
-                v: cuda.alloc_i8(elems)?,
-                v_scales: cuda.alloc_f32(scale_elems)?,
-                blocks_per_row,
-            }
-        }
+    let storage = allocate_kv_storage(cuda, kv_type, cache_len, stride)?;
+    let (qsa_tail, qsa_blocks) = match &layer.qsa_indexer {
+        Some(qsa) => (
+            Some(cuda.alloc_f32(qsa.compress_ratio * qsa.head_dim)?),
+            Some(cuda.alloc_f32((cache_len / qsa.compress_ratio).max(1) * qsa.head_dim)?),
+        ),
+        None => (None, None),
     };
     Ok(Some(DeviceKv {
         storage,
@@ -5829,6 +6337,8 @@ fn allocate_kv(
         // a cache shorter than the run's context limit is a ring by
         // construction. A full-context cache never wraps.
         ring: cache_len < max_context,
+        qsa_tail,
+        qsa_blocks,
     }))
 }
 
@@ -6110,10 +6620,19 @@ fn upload_layer(
             kv_source,
             owns_kv,
             prefill_blocker,
-            qsa_dense_cap: layer
-                .qsa_indexer
-                .as_ref()
-                .map(|q| (q.budget, q.compress_ratio)),
+            qsa_indexer: match &layer.qsa_indexer {
+                Some(qsa) => Some(Box::new(DeviceQsaIndexer {
+                    qk_proj: upload_weight(cuda, &qsa.qk_proj, cache)?,
+                    q_norm: upload_values(cuda, &qsa.q_norm)?,
+                    k_norm: upload_values(cuda, &qsa.k_norm)?,
+                    heads: qsa.heads,
+                    head_dim: qsa.head_dim,
+                    budget: qsa.budget,
+                    compress_ratio: qsa.compress_ratio,
+                    apply_rope: !inv_freq.is_empty(),
+                })),
+                None => None,
+            },
         }),
         short_conv: None,
         delta_net: None,

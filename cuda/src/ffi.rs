@@ -1359,6 +1359,77 @@ unsafe extern "C" {
         n: i32,
         stream: CudaStream,
     ) -> i32;
+
+    // QSA indexer scoring, TopK selection, and KV row gathering.
+    pub(crate) fn mantleCudaQsaAverageTailF32(
+        out: *mut f32,
+        tail: *const f32,
+        ratio: i32,
+        head_dim: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaQsaScoreBlocksU64(
+        keys_out: *mut u64,
+        q: *const f32,
+        blocks: *const f32,
+        heads: i32,
+        head_dim: i32,
+        complete_blocks: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaQsaPackScoresU64(
+        keys_out: *mut u64,
+        scores: *const f32,
+        complete_blocks: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaQsaTopKTempBytes(
+        max_blocks: i32,
+        keep: i32,
+        out_bytes: *mut usize,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQsaSelectPositions(
+        temp_storage: *mut c_void,
+        temp_bytes: usize,
+        keys_in: *const u64,
+        topk_keys: *mut u64,
+        kept_unsorted: *mut i32,
+        kept_sorted: *mut i32,
+        selected_pos: *mut i32,
+        complete_blocks: i32,
+        keep: i32,
+        ratio: i32,
+        pos: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaGatherKvF16(
+        dst_k: *mut u16,
+        dst_v: *mut u16,
+        src_k: *const u16,
+        src_v: *const u16,
+        selected_pos: *const i32,
+        selected_len: i32,
+        kv_stride: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaGatherKvQ8(
+        dst_k: *mut i8,
+        dst_k_scales: *mut f32,
+        dst_v: *mut i8,
+        dst_v_scales: *mut f32,
+        src_k: *const i8,
+        src_k_scales: *const f32,
+        src_v: *const i8,
+        src_v_scales: *const f32,
+        selected_pos: *const i32,
+        selected_len: i32,
+        kv_stride: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
 }
 
 /// Copies the runtime's message for `code` into a `String`.

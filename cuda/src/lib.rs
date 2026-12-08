@@ -23,6 +23,7 @@ mod matvec;
 mod moe;
 mod nvtx;
 mod profile;
+mod qsa;
 mod recurrent;
 mod streams;
 mod vision;
@@ -35,6 +36,7 @@ pub use fused::*;
 pub use matvec::*;
 pub use moe::*;
 pub use profile::{Aggregate, Compute, Cost, Op, ProfileHandle, Stage};
+pub use qsa::*;
 pub use recurrent::*;
 pub use streams::*;
 pub use vision::*;
@@ -62,6 +64,8 @@ pub enum DType {
     U8,
     /// Signed 32-bit integer (indices, segment tables).
     I32,
+    /// Unsigned 64-bit integer (packed QSA block sort keys).
+    U64,
 }
 
 impl DType {
@@ -69,7 +73,7 @@ impl DType {
     pub const fn size(self) -> usize {
         match self {
             Self::F32 | Self::I32 => 4,
-            Self::F64 => 8,
+            Self::F64 | Self::U64 => 8,
             Self::F16 | Self::BF16 => 2,
             Self::I8 | Self::U8 => 1,
         }
@@ -321,6 +325,11 @@ impl Cuda {
         self.alloc_typed(DType::I32, len)
     }
 
+    /// Allocates `len` `u64` elements.
+    pub fn alloc_u64(&self, len: usize) -> Result<DeviceBuffer, CudaError> {
+        self.alloc_typed(DType::U64, len)
+    }
+
     /// Allocates a device buffer and copies `data` into it, synchronously.
     pub fn alloc_from(&self, data: &[f32]) -> Result<DeviceBuffer, CudaError> {
         let buffer = self.alloc(data.len())?;
@@ -561,6 +570,13 @@ impl DeviceBuffer {
         self.copy_to_device(cuda, pointer, data.as_ptr().cast())
     }
 
+    /// Copies `data` into a `u64` buffer and waits.
+    pub fn upload_u64(&self, cuda: &Cuda, data: &[u64]) -> Result<(), CudaError> {
+        let pointer = self.typed_ptr(DType::U64, "cudaMemcpyAsync (H2D)")?;
+        self.check_host_len(data.len(), "cudaMemcpyAsync (H2D)")?;
+        self.copy_to_device(cuda, pointer, data.as_ptr().cast())
+    }
+
     /// Copies raw bytes into the buffer, preserving the on-disk encoding.
     ///
     /// Used to upload BF16/F32 weight payloads without a host conversion. The
@@ -741,6 +757,12 @@ impl DeviceBuffer {
         self.copy_from_device(cuda, pointer, out.as_mut_ptr().cast())
     }
 
+    /// Copies a `u64` buffer into `out` and waits.
+    pub fn download_u64(&self, cuda: &Cuda, out: &mut [u64]) -> Result<(), CudaError> {
+        let pointer = self.typed_ptr(DType::U64, "cudaMemcpyAsync (D2H)")?;
+        self.copy_from_device(cuda, pointer, out.as_mut_ptr().cast())
+    }
+
     fn copy_to_device(
         &self,
         cuda: &Cuda,
@@ -871,6 +893,10 @@ impl DeviceBuffer {
         Ok(self.typed_ptr(DType::I8, operation)?.cast_const().cast())
     }
 
+    pub(crate) fn u8_ptr(&self, operation: &'static str) -> Result<*mut u8, CudaError> {
+        Ok(self.typed_ptr(DType::U8, operation)?.cast())
+    }
+
     pub(crate) fn u8_const(&self, operation: &'static str) -> Result<*const u8, CudaError> {
         Ok(self.typed_ptr(DType::U8, operation)?.cast_const().cast())
     }
@@ -881,6 +907,14 @@ impl DeviceBuffer {
 
     pub(crate) fn i32_const(&self, operation: &'static str) -> Result<*const i32, CudaError> {
         Ok(self.typed_ptr(DType::I32, operation)?.cast_const().cast())
+    }
+
+    pub(crate) fn u64_ptr(&self, operation: &'static str) -> Result<*mut u64, CudaError> {
+        Ok(self.typed_ptr(DType::U64, operation)?.cast())
+    }
+
+    pub(crate) fn u64_const(&self, operation: &'static str) -> Result<*const u64, CudaError> {
+        Ok(self.typed_ptr(DType::U64, operation)?.cast_const().cast())
     }
 }
 

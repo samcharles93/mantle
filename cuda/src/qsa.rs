@@ -1,0 +1,597 @@
+//! Safe wrappers for query-selected attention (QSA) indexer scoring,
+//! Top-K block selection, and KV gather kernels.
+
+use crate::ffi;
+use crate::{Cuda, CudaError, DType, DeviceBuffer, check, count, dim};
+
+/// Averages `ratio` rows of `head_dim` values from `tail` into `out`.
+pub fn qsa_average_tail(
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    tail: &DeviceBuffer,
+    ratio: usize,
+    head_dim: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaQsaAverageTailF32";
+    let tail_need = ratio
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "ratio * head_dim overflows"))?;
+    out.require_len(head_dim, OP)?;
+    tail.require_len(tail_need, OP)?;
+    let ratio_c = dim(OP, "ratio", ratio)?;
+    let head_dim_c = dim(OP, "head_dim", head_dim)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    let tail_ptr = tail.f32_const(OP)?;
+    // SAFETY: `out` covers `head_dim` and `tail` covers `ratio * head_dim` on a live stream.
+    check(
+        unsafe {
+            ffi::mantleCudaQsaAverageTailF32(out_ptr, tail_ptr, ratio_c, head_dim_c, cuda.stream)
+        },
+        OP,
+    )
+}
+
+/// Scores `complete_blocks` compressed keys against `q` and packs
+/// `(ordered_score << 32) | !block_idx` sort keys for descending Top-K with
+/// smaller-index tie breaking.
+pub fn qsa_score_blocks_u64(
+    cuda: &Cuda,
+    keys_out: &mut DeviceBuffer,
+    q: &DeviceBuffer,
+    blocks: &DeviceBuffer,
+    heads: usize,
+    head_dim: usize,
+    complete_blocks: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaQsaScoreBlocksU64";
+    let q_need = heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "heads * head_dim overflows"))?;
+    let blocks_need = complete_blocks
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "complete_blocks * head_dim overflows"))?;
+    keys_out.require_len(complete_blocks, OP)?;
+    q.require_len(q_need, OP)?;
+    blocks.require_len(blocks_need, OP)?;
+    let heads_c = dim(OP, "heads", heads)?;
+    let head_dim_c = dim(OP, "head_dim", head_dim)?;
+    let complete_c = dim(OP, "complete_blocks", complete_blocks)?;
+    let keys_ptr = keys_out.u64_ptr(OP)?;
+    let q_ptr = q.f32_const(OP)?;
+    let blocks_ptr = blocks.f32_const(OP)?;
+    // SAFETY: `q`, `blocks`, and `keys_out` cover their checked dimensions on a live stream.
+    check(
+        unsafe {
+            ffi::mantleCudaQsaScoreBlocksU64(
+                keys_ptr,
+                q_ptr,
+                blocks_ptr,
+                heads_c,
+                head_dim_c,
+                complete_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Packs precomputed `f32` scores into `u64` Top-K keys for deterministic
+/// tie-breaking checks.
+pub fn qsa_pack_scores_u64(
+    cuda: &Cuda,
+    keys_out: &mut DeviceBuffer,
+    scores: &DeviceBuffer,
+    complete_blocks: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaQsaPackScoresU64";
+    keys_out.require_len(complete_blocks, OP)?;
+    scores.require_len(complete_blocks, OP)?;
+    let complete_c = dim(OP, "complete_blocks", complete_blocks)?;
+    let keys_ptr = keys_out.u64_ptr(OP)?;
+    let scores_ptr = scores.f32_const(OP)?;
+    // SAFETY: `scores` and `keys_out` hold `complete_blocks` elements on a live stream.
+    check(
+        unsafe { ffi::mantleCudaQsaPackScoresU64(keys_ptr, scores_ptr, complete_c, cuda.stream) },
+        OP,
+    )
+}
+
+/// Returns the temporary device storage bytes required by [`qsa_select_positions`]
+/// for any `complete_blocks` up to `max_blocks` and fixed `keep`.
+pub fn qsa_topk_temp_bytes(max_blocks: usize, keep: usize) -> Result<usize, CudaError> {
+    const OP: &str = "mantleCudaQsaTopKTempBytes";
+    let max_blocks_c = dim(OP, "max_blocks", max_blocks)?;
+    let keep_c = dim(OP, "keep", keep)?;
+    let mut bytes = 0usize;
+    // SAFETY: `bytes` is a valid stack pointer written synchronously by the CUB query.
+    check(
+        unsafe { ffi::mantleCudaQsaTopKTempBytes(max_blocks_c, keep_c, &raw mut bytes) },
+        OP,
+    )?;
+    Ok(bytes)
+}
+
+/// Selects the top `keep` blocks from `keys_in[0..complete_blocks]`, sorts
+/// those block indices ascending, expands them to token positions, and appends
+/// the partial tail `[complete_blocks * ratio ..= pos]`.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_select_positions(
+    cuda: &Cuda,
+    temp_storage: &mut DeviceBuffer,
+    keys_in: &DeviceBuffer,
+    topk_keys: &mut DeviceBuffer,
+    kept_unsorted: &mut DeviceBuffer,
+    kept_sorted: &mut DeviceBuffer,
+    selected_pos: &mut DeviceBuffer,
+    complete_blocks: usize,
+    keep: usize,
+    ratio: usize,
+    pos: usize,
+) -> Result<usize, CudaError> {
+    const OP: &str = "mantleCudaQsaSelectPositions";
+    if complete_blocks <= keep {
+        return Err(CudaError::invalid(
+            OP,
+            "complete_blocks must exceed keep when QSA selects sparse blocks",
+        ));
+    }
+    let prefix_len = keep
+        .checked_mul(ratio)
+        .ok_or_else(|| CudaError::invalid(OP, "keep * ratio overflows"))?;
+    let complete_end = complete_blocks
+        .checked_mul(ratio)
+        .ok_or_else(|| CudaError::invalid(OP, "complete_blocks * ratio overflows"))?;
+    if pos + 1 < complete_end {
+        return Err(CudaError::invalid(
+            OP,
+            "pos predates complete_blocks * ratio",
+        ));
+    }
+    let selected_len = prefix_len + (pos + 1 - complete_end);
+    keys_in.require_len(complete_blocks, OP)?;
+    topk_keys.require_len(keep, OP)?;
+    kept_unsorted.require_len(keep, OP)?;
+    kept_sorted.require_len(keep, OP)?;
+    selected_pos.require_len(selected_len, OP)?;
+
+    let complete_c = dim(OP, "complete_blocks", complete_blocks)?;
+    let keep_c = dim(OP, "keep", keep)?;
+    let ratio_c = dim(OP, "ratio", ratio)?;
+    let pos_c = count(OP, "pos", pos)?;
+
+    let temp_bytes = temp_storage.byte_len();
+    let temp_ptr = temp_storage.u8_ptr(OP)?.cast();
+    let keys_ptr = keys_in.u64_const(OP)?;
+    let topk_ptr = topk_keys.u64_ptr(OP)?;
+    let unsorted_ptr = kept_unsorted.i32_ptr(OP)?;
+    let sorted_ptr = kept_sorted.i32_ptr(OP)?;
+    let sel_ptr = selected_pos.i32_ptr(OP)?;
+
+    // SAFETY: all device buffers cover their checked ranges and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaQsaSelectPositions(
+                temp_ptr,
+                temp_bytes,
+                keys_ptr,
+                topk_ptr,
+                unsorted_ptr,
+                sorted_ptr,
+                sel_ptr,
+                complete_c,
+                keep_c,
+                ratio_c,
+                pos_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )?;
+    Ok(selected_len)
+}
+
+/// Gathers `selected_len` F16 K/V rows indexed by `selected_pos` into dense
+/// scratch KV buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn gather_kv_f16(
+    cuda: &Cuda,
+    dst_k: &mut DeviceBuffer,
+    dst_v: &mut DeviceBuffer,
+    src_k: &DeviceBuffer,
+    src_v: &DeviceBuffer,
+    selected_pos: &DeviceBuffer,
+    selected_len: usize,
+    kv_stride: usize,
+    src_cache_len: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaGatherKvF16";
+    for (buf, name) in [
+        (&*dst_k, "dst_k"),
+        (&*dst_v, "dst_v"),
+        (src_k, "src_k"),
+        (src_v, "src_v"),
+    ] {
+        if buf.dtype() != DType::F16 {
+            return Err(CudaError::invalid(OP, format!("{name} must be F16")));
+        }
+    }
+    let dst_need = selected_len
+        .checked_mul(kv_stride)
+        .ok_or_else(|| CudaError::invalid(OP, "selected_len * kv_stride overflows"))?;
+    let src_need = src_cache_len
+        .checked_mul(kv_stride)
+        .ok_or_else(|| CudaError::invalid(OP, "src_cache_len * kv_stride overflows"))?;
+    dst_k.require_len(dst_need, OP)?;
+    dst_v.require_len(dst_need, OP)?;
+    src_k.require_len(src_need, OP)?;
+    src_v.require_len(src_need, OP)?;
+    selected_pos.require_len(selected_len, OP)?;
+
+    let len_c = dim(OP, "selected_len", selected_len)?;
+    let stride_c = dim(OP, "kv_stride", kv_stride)?;
+    let dk_ptr = dst_k.u16_ptr(OP)?;
+    let dv_ptr = dst_v.u16_ptr(OP)?;
+    let sk_ptr = src_k.u16_const(OP)?;
+    let sv_ptr = src_v.u16_const(OP)?;
+    let sel_ptr = selected_pos.i32_const(OP)?;
+
+    // SAFETY: destination and source KV buffers cover their checked shapes on a live stream.
+    check(
+        unsafe {
+            ffi::mantleCudaGatherKvF16(
+                dk_ptr,
+                dv_ptr,
+                sk_ptr,
+                sv_ptr,
+                sel_ptr,
+                len_c,
+                stride_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Gathers `selected_len` Q8 K/V payload rows and their block scale rows indexed
+/// by `selected_pos`.
+#[allow(clippy::too_many_arguments)]
+pub fn gather_kv_q8(
+    cuda: &Cuda,
+    dst_k: &mut DeviceBuffer,
+    dst_k_scales: &mut DeviceBuffer,
+    dst_v: &mut DeviceBuffer,
+    dst_v_scales: &mut DeviceBuffer,
+    src_k: &DeviceBuffer,
+    src_k_scales: &DeviceBuffer,
+    src_v: &DeviceBuffer,
+    src_v_scales: &DeviceBuffer,
+    selected_pos: &DeviceBuffer,
+    selected_len: usize,
+    kv_stride: usize,
+    blocks_per_row: usize,
+    src_cache_len: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaGatherKvQ8";
+    let dst_need = selected_len
+        .checked_mul(kv_stride)
+        .ok_or_else(|| CudaError::invalid(OP, "selected_len * kv_stride overflows"))?;
+    let dst_sneed = selected_len
+        .checked_mul(blocks_per_row)
+        .ok_or_else(|| CudaError::invalid(OP, "selected_len * blocks_per_row overflows"))?;
+    let src_need = src_cache_len
+        .checked_mul(kv_stride)
+        .ok_or_else(|| CudaError::invalid(OP, "src_cache_len * kv_stride overflows"))?;
+    let src_sneed = src_cache_len
+        .checked_mul(blocks_per_row)
+        .ok_or_else(|| CudaError::invalid(OP, "src_cache_len * blocks_per_row overflows"))?;
+    dst_k.require_len(dst_need, OP)?;
+    dst_v.require_len(dst_need, OP)?;
+    src_k.require_len(src_need, OP)?;
+    src_v.require_len(src_need, OP)?;
+    dst_k_scales.require_len(dst_sneed, OP)?;
+    dst_v_scales.require_len(dst_sneed, OP)?;
+    src_k_scales.require_len(src_sneed, OP)?;
+    src_v_scales.require_len(src_sneed, OP)?;
+    selected_pos.require_len(selected_len, OP)?;
+
+    let len_c = dim(OP, "selected_len", selected_len)?;
+    let stride_c = dim(OP, "kv_stride", kv_stride)?;
+    let bpr_c = dim(OP, "blocks_per_row", blocks_per_row)?;
+    let dk_ptr = dst_k.i8_ptr(OP)?;
+    let dv_ptr = dst_v.i8_ptr(OP)?;
+    let dks_ptr = dst_k_scales.f32_ptr(OP)?;
+    let dvs_ptr = dst_v_scales.f32_ptr(OP)?;
+    let sk_ptr = src_k.i8_const(OP)?;
+    let sv_ptr = src_v.i8_const(OP)?;
+    let sks_ptr = src_k_scales.f32_const(OP)?;
+    let svs_ptr = src_v_scales.f32_const(OP)?;
+    let sel_ptr = selected_pos.i32_const(OP)?;
+
+    // SAFETY: destination and source Q8 buffers and scales cover their checked shapes on a live stream.
+    check(
+        unsafe {
+            ffi::mantleCudaGatherKvQ8(
+                dk_ptr,
+                dks_ptr,
+                dv_ptr,
+                dvs_ptr,
+                sk_ptr,
+                sks_ptr,
+                sv_ptr,
+                svs_ptr,
+                sel_ptr,
+                len_c,
+                stride_c,
+                bpr_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crafted_scores_tie_break_earlier_block_and_sort_positions_ascending() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        // 6 complete blocks with keep = 2, ratio = 4, pos = 25 (partial tail 24..=25).
+        // Blocks 1 and 3 tie at +2.5: smaller block index 1 must beat 3.
+        // Block 4 scores +3.0 (highest), block 2 scores -1.0, block 0 scores 0.0, block 5 scores +2.5.
+        let scores = [0.0f32, 2.5, -1.0, 2.5, 3.0, 2.5];
+        let complete = scores.len();
+        let keep = 2;
+        let ratio = 4;
+        let pos = 25;
+
+        let mut scored: Vec<(f32, usize)> = scores.iter().copied().zip(0..complete).collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut expected_blocks: Vec<usize> = scored[..keep].iter().map(|&(_, b)| b).collect();
+        expected_blocks.sort_unstable();
+        let mut expected_pos: Vec<i32> = Vec::new();
+        for b in expected_blocks {
+            expected_pos.extend((b * ratio..(b + 1) * ratio).map(|p| p as i32));
+        }
+        expected_pos.extend((complete * ratio..=pos).map(|p| p as i32));
+        assert_eq!(expected_pos, vec![4, 5, 6, 7, 16, 17, 18, 19, 24, 25]);
+
+        let scores_dev = cuda.alloc_from(&scores).expect("scores");
+        let mut keys_in = cuda.alloc_u64(complete).expect("keys_in");
+        let mut topk_keys = cuda.alloc_u64(keep).expect("topk_keys");
+        let mut kept_unsorted = cuda.alloc_i32(keep).expect("unsorted");
+        let mut kept_sorted = cuda.alloc_i32(keep).expect("sorted");
+        let mut selected_pos = cuda.alloc_i32(expected_pos.len()).expect("selected_pos");
+        let temp_bytes = qsa_topk_temp_bytes(complete, keep).expect("temp_bytes");
+        let mut temp_storage = cuda.alloc_u8(temp_bytes).expect("temp_storage");
+
+        qsa_pack_scores_u64(&cuda, &mut keys_in, &scores_dev, complete).expect("pack");
+        let len = qsa_select_positions(
+            &cuda,
+            &mut temp_storage,
+            &keys_in,
+            &mut topk_keys,
+            &mut kept_unsorted,
+            &mut kept_sorted,
+            &mut selected_pos,
+            complete,
+            keep,
+            ratio,
+            pos,
+        )
+        .expect("select");
+        assert_eq!(len, expected_pos.len());
+
+        let mut got = vec![0i32; len];
+        selected_pos
+            .download_i32(&cuda, &mut got)
+            .expect("download");
+        assert_eq!(got, expected_pos);
+    }
+
+    #[test]
+    fn score_blocks_average_tail_and_gather_kv_match_reference() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let ratio = 4;
+        let head_dim = 16;
+        let heads = 2;
+        let keep = 2;
+
+        // Average tail check.
+        let tail_host: Vec<f32> = (0..ratio * head_dim)
+            .map(|i| (i as f32) * 0.25 - 2.0)
+            .collect();
+        let tail_dev = cuda.alloc_from(&tail_host).expect("tail");
+        let mut avg_dev = cuda.alloc_f32(head_dim).expect("avg");
+        qsa_average_tail(&cuda, &mut avg_dev, &tail_dev, ratio, head_dim).expect("avg_tail");
+        let mut avg_got = vec![0.0f32; head_dim];
+        avg_dev.download(&cuda, &mut avg_got).expect("dl");
+        for d in 0..head_dim {
+            let expected: f32 =
+                (0..ratio).map(|r| tail_host[r * head_dim + d]).sum::<f32>() / ratio as f32;
+            assert!((avg_got[d] - expected).abs() < 1e-6);
+        }
+
+        // Score blocks + select check matching CPU dot.max(0.0).sum() / sqrt(head_dim).
+        let complete = 5;
+        let q_host: Vec<f32> = (0..heads * head_dim)
+            .map(|i| ((i as f32 * 0.37).sin()) * 0.5)
+            .collect();
+        let blocks_host: Vec<f32> = (0..complete * head_dim)
+            .map(|i| ((i as f32 * 0.19).cos()) * 0.8)
+            .collect();
+        let norm = (head_dim as f32).sqrt();
+        let mut scored: Vec<(f32, usize)> = blocks_host
+            .chunks_exact(head_dim)
+            .enumerate()
+            .map(|(b, key)| {
+                let s: f32 = q_host
+                    .chunks_exact(head_dim)
+                    .map(|qh| qh.iter().zip(key).map(|(a, x)| a * x).sum::<f32>().max(0.0))
+                    .sum();
+                (s / norm, b)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut kept: Vec<usize> = scored[..keep].iter().map(|&(_, b)| b).collect();
+        kept.sort_unstable();
+        let pos = complete * ratio; // 1 partial token at 20
+        let mut expected_pos: Vec<i32> = kept
+            .iter()
+            .flat_map(|&b| (b * ratio..(b + 1) * ratio).map(|p| p as i32))
+            .collect();
+        expected_pos.push((complete * ratio) as i32);
+
+        let q_dev = cuda.alloc_from(&q_host).expect("q");
+        let blocks_dev = cuda.alloc_from(&blocks_host).expect("blocks");
+        let mut keys_in = cuda.alloc_u64(complete).expect("keys_in");
+        let mut topk_keys = cuda.alloc_u64(keep).expect("topk");
+        let mut kept_unsorted = cuda.alloc_i32(keep).expect("unsorted");
+        let mut kept_sorted = cuda.alloc_i32(keep).expect("sorted");
+        let mut selected_pos = cuda.alloc_i32(expected_pos.len()).expect("sel");
+        let temp_bytes = qsa_topk_temp_bytes(complete, keep).expect("temp");
+        let mut temp_storage = cuda.alloc_u8(temp_bytes).expect("tmp");
+
+        qsa_score_blocks_u64(
+            &cuda,
+            &mut keys_in,
+            &q_dev,
+            &blocks_dev,
+            heads,
+            head_dim,
+            complete,
+        )
+        .expect("score");
+        qsa_select_positions(
+            &cuda,
+            &mut temp_storage,
+            &keys_in,
+            &mut topk_keys,
+            &mut kept_unsorted,
+            &mut kept_sorted,
+            &mut selected_pos,
+            complete,
+            keep,
+            ratio,
+            pos,
+        )
+        .expect("select");
+        let mut got_pos = vec![0i32; expected_pos.len()];
+        selected_pos.download_i32(&cuda, &mut got_pos).expect("dl");
+        assert_eq!(got_pos, expected_pos);
+
+        // Gather F16 & Q8 rows.
+        let kv_stride = 64;
+        let src_len = pos + 1;
+        let sel_len = expected_pos.len();
+        let src_k_f16: Vec<u16> = (0..src_len * kv_stride)
+            .map(|i| (i as u16) ^ 0x1234)
+            .collect();
+        let src_v_f16: Vec<u16> = (0..src_len * kv_stride)
+            .map(|i| (i as u16) ^ 0x5678)
+            .collect();
+        let src_k_dev = cuda.alloc_f16(src_len * kv_stride).expect("sk");
+        src_k_dev.upload_u16(&cuda, &src_k_f16).expect("up");
+        let src_v_dev = cuda.alloc_f16(src_len * kv_stride).expect("sv");
+        src_v_dev.upload_u16(&cuda, &src_v_f16).expect("up");
+        let mut dst_k_dev = cuda.alloc_f16(sel_len * kv_stride).expect("dk");
+        let mut dst_v_dev = cuda.alloc_f16(sel_len * kv_stride).expect("dv");
+        gather_kv_f16(
+            &cuda,
+            &mut dst_k_dev,
+            &mut dst_v_dev,
+            &src_k_dev,
+            &src_v_dev,
+            &selected_pos,
+            sel_len,
+            kv_stride,
+            src_len,
+        )
+        .expect("gather_f16");
+        let mut got_k = vec![0u16; sel_len * kv_stride];
+        let mut got_v = vec![0u16; sel_len * kv_stride];
+        dst_k_dev.download_u16(&cuda, &mut got_k).expect("dl");
+        dst_v_dev.download_u16(&cuda, &mut got_v).expect("dl");
+        for (row, &p) in expected_pos.iter().enumerate() {
+            let s = p as usize * kv_stride;
+            let d = row * kv_stride;
+            assert_eq!(&got_k[d..d + kv_stride], &src_k_f16[s..s + kv_stride]);
+            assert_eq!(&got_v[d..d + kv_stride], &src_v_f16[s..s + kv_stride]);
+        }
+
+        let bpr = kv_stride / 32;
+        let src_kq8: Vec<i8> = (0..src_len * kv_stride)
+            .map(|i| (i % 120) as i8 - 60)
+            .collect();
+        let src_vq8: Vec<i8> = (0..src_len * kv_stride)
+            .map(|i| 50 - (i % 100) as i8)
+            .collect();
+        let src_ksc: Vec<f32> = (0..src_len * bpr)
+            .map(|i| 0.1 + (i as f32) * 0.01)
+            .collect();
+        let src_vsc: Vec<f32> = (0..src_len * bpr)
+            .map(|i| 0.2 + (i as f32) * 0.02)
+            .collect();
+        let skq = cuda.alloc_i8(src_kq8.len()).expect("skq");
+        skq.upload_i8(&cuda, &src_kq8).expect("up");
+        let svq = cuda.alloc_i8(src_vq8.len()).expect("svq");
+        svq.upload_i8(&cuda, &src_vq8).expect("up");
+        let sks = cuda.alloc_from(&src_ksc).expect("sks");
+        let svs = cuda.alloc_from(&src_vsc).expect("svs");
+        let mut dkq = cuda.alloc_i8(sel_len * kv_stride).expect("dkq");
+        let mut dvq = cuda.alloc_i8(sel_len * kv_stride).expect("dvq");
+        let mut dks = cuda.alloc_f32(sel_len * bpr).expect("dks");
+        let mut dvs = cuda.alloc_f32(sel_len * bpr).expect("dvs");
+        gather_kv_q8(
+            &cuda,
+            &mut dkq,
+            &mut dks,
+            &mut dvq,
+            &mut dvs,
+            &skq,
+            &sks,
+            &svq,
+            &svs,
+            &selected_pos,
+            sel_len,
+            kv_stride,
+            bpr,
+            src_len,
+        )
+        .expect("gather_q8");
+        let mut got_kq = vec![0i8; sel_len * kv_stride];
+        let mut got_vq = vec![0i8; sel_len * kv_stride];
+        let mut got_ks = vec![0.0f32; sel_len * bpr];
+        let mut got_vs = vec![0.0f32; sel_len * bpr];
+        dkq.download_i8(&cuda, &mut got_kq).expect("dl");
+        dvq.download_i8(&cuda, &mut got_vq).expect("dl");
+        dks.download(&cuda, &mut got_ks).expect("dl");
+        dvs.download(&cuda, &mut got_vs).expect("dl");
+        for (row, &p) in expected_pos.iter().enumerate() {
+            let p = p as usize;
+            assert_eq!(
+                &got_kq[row * kv_stride..(row + 1) * kv_stride],
+                &src_kq8[p * kv_stride..(p + 1) * kv_stride]
+            );
+            assert_eq!(
+                &got_vq[row * kv_stride..(row + 1) * kv_stride],
+                &src_vq8[p * kv_stride..(p + 1) * kv_stride]
+            );
+            assert_eq!(
+                &got_ks[row * bpr..(row + 1) * bpr],
+                &src_ksc[p * bpr..(p + 1) * bpr]
+            );
+            assert_eq!(
+                &got_vs[row * bpr..(row + 1) * bpr],
+                &src_vsc[p * bpr..(p + 1) * bpr]
+            );
+        }
+    }
+}

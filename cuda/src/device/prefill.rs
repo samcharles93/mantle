@@ -272,6 +272,9 @@ impl DeviceModel {
             let Some(attention) = &layer.attention else {
                 continue;
             };
+            if attention.qsa_indexer.is_some() {
+                return Some(format!("layer {index}: QSA indexer runs token by token"));
+            }
             if let Some(reason) = &attention.prefill_blocker {
                 return Some(reason.clone());
             }
