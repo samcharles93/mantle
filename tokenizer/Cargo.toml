@@ -1,7 +1,7 @@
 [package]
 name = "mantle-tokenizer"
 description = "BPE tokenizer for Mantle"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 license = "MIT"
 
