@@ -112,6 +112,9 @@ pub struct PackArgs {
     /// Override the merges.txt path
     #[arg(long = "merges-txt")]
     pub merges_txt: Option<PathBuf>,
+    /// Chat template to embed, replacing any the tokenizer config carries
+    #[arg(long = "chat-template")]
+    pub chat_template: Option<PathBuf>,
 
     /// Omit the 0x0108 AuxData integrity manifest
     #[arg(long = "no-integrity")]
@@ -217,6 +220,8 @@ pub struct Resources {
     pub processor_config_json: Option<PathBuf>,
     pub vocab_json: Option<PathBuf>,
     pub merges_txt: Option<PathBuf>,
+    /// Replaces the tokenizer config's template rather than filling a gap.
+    pub chat_template: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,6 +275,7 @@ impl PackOptions {
                 processor_config_json: args.processor_config_json.clone(),
                 vocab_json: args.vocab_json.clone(),
                 merges_txt: args.merges_txt.clone(),
+                chat_template: args.chat_template.clone(),
             },
             audio_tokenizer_dir: args.audio_tokenizer_dir.clone(),
             include_integrity: !args.no_integrity,
@@ -315,30 +321,43 @@ fn resolve_pack_out(input: &Path, output: Option<&Path>) -> io::Result<(PathBuf,
 /// Packs a checkpoint.
 pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
     let st = SafetensorsModel::open(&opts.model_path)?;
-    let out = fs::File::create(&opts.output)?;
+    let (staged, out) = crate::staged::StagedOutput::create(&opts.output)?;
     let mut w = Writer::new(out)?;
     let input = &opts.input_dir;
     let res = &opts.resources;
     let canonical_input = fs::canonicalize(input).ok();
-    let resolve_resource = |explicit: &Option<PathBuf>, name: &str| -> Result<PathBuf, PackError> {
-        if let Some(path) = explicit {
-            return Ok(path.clone());
-        }
-        let candidate = input.join(name);
-        if candidate.exists()
-            && let Some(root) = &canonical_input
-        {
-            let resolved = fs::canonicalize(&candidate)?;
-            if !resolved.starts_with(root) {
-                return fail(format!(
-                    "mcf: pack: {name} resolves outside input directory via symlink"
-                ));
+    let resolve_in =
+        |dir: &Path, explicit: &Option<PathBuf>, name: &str| -> Result<PathBuf, PackError> {
+            if let Some(path) = explicit {
+                return Ok(path.clone());
             }
-        }
-        Ok(candidate)
-    };
+            let candidate = dir.join(name);
+            if candidate.exists()
+                && let Some(root) = &canonical_input
+            {
+                let resolved = fs::canonicalize(&candidate)?;
+                if !resolved.starts_with(root) {
+                    return fail(format!(
+                        "mcf: pack: {name} resolves outside input directory via symlink"
+                    ));
+                }
+            }
+            Ok(candidate)
+        };
+    let resolve_resource =
+        |explicit: &Option<PathBuf>, name: &str| resolve_in(input, explicit, name);
+    let tokenizer_dir = tokenizer_dir(input, res);
+    if tokenizer_dir != *input {
+        eprintln!(
+            "pack: no tokenizer.json in the input; taking the tokenizer files from {}",
+            tokenizer_dir.display()
+        );
+    }
+    let resolve_tokenizer =
+        |explicit: &Option<PathBuf>, name: &str| resolve_in(&tokenizer_dir, explicit, name);
 
     let mut chat_template_sha256: Option<String> = None;
+    let mut found = FoundResources::default();
     if opts.include_resources {
         write_optional_file(
             &mut w,
@@ -350,26 +369,36 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
             SectionType::HF_GENERATION_CONFIG_JSON,
             &resolve_resource(&res.generation_config_json, "generation_config.json")?,
         )?;
-        write_optional_file(
+        found.tokenizer_json = write_optional_file(
             &mut w,
             SectionType::TOKENIZER_JSON,
-            &resolve_resource(&res.tokenizer_json, "tokenizer.json")?,
+            &resolve_tokenizer(&res.tokenizer_json, "tokenizer.json")?,
         )?;
-        write_optional_file(
+        found.vocab_json = write_optional_file(
             &mut w,
             SectionType::VOCAB_JSON,
-            &resolve_resource(&res.vocab_json, "vocab.json")?,
+            &resolve_tokenizer(&res.vocab_json, "vocab.json")?,
         )?;
+        let template = match &res.chat_template {
+            Some(path) => TemplateSource::Replace(path.clone()),
+            None => TemplateSource::Fill(resolve_tokenizer(&None, "chat_template.jinja")?),
+        };
         let tok_cfg = tokenizer_config_with_template(
-            &resolve_resource(&res.tokenizer_config_json, "tokenizer_config.json")?,
-            &resolve_resource(&None, "chat_template.jinja")?,
+            &resolve_tokenizer(&res.tokenizer_config_json, "tokenizer_config.json")?,
+            &template,
         )?;
         if !tok_cfg.is_empty() {
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&tok_cfg)
-                && let Some(tpl) = val.get("chat_template").and_then(|v| v.as_str())
-                && !tpl.is_empty()
-            {
-                chat_template_sha256 = Some(sha256_hex(tpl.as_bytes()));
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&tok_cfg) {
+                found.custom_tokenizer_code = val
+                    .get("auto_map")
+                    .and_then(|map| map.get("AutoTokenizer"))
+                    .is_some();
+                if let Some(tpl) = val.get("chat_template").and_then(|v| v.as_str())
+                    && !tpl.is_empty()
+                {
+                    found.chat_template = true;
+                    chat_template_sha256 = Some(sha256_hex(tpl.as_bytes()));
+                }
             }
             w.write_section(
                 SectionType::TOKENIZER_CONFIG_JSON,
@@ -377,10 +406,10 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
                 &tok_cfg,
             )?;
         }
-        write_optional_file(
+        found.merges_txt = write_optional_file(
             &mut w,
             SectionType::MERGES_TXT,
-            &resolve_resource(&res.merges_txt, "merges.txt")?,
+            &resolve_tokenizer(&res.merges_txt, "merges.txt")?,
         )?;
         write_optional_file(
             &mut w,
@@ -388,6 +417,10 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
             &resolve_resource(&res.processor_config_json, "processor_config.json")?,
         )?;
         write_audio_tokenizer(&mut w, input, opts.audio_tokenizer_dir.as_deref())?;
+    }
+    found.tiktoken = has_tiktoken_ranks(input)?;
+    for warning in resource_warnings(opts.include_resources, &found) {
+        eprintln!("pack: warning: {warning}");
     }
 
     let mut info = model_info_from_hf_config(input).unwrap_or_else(|| ModelInfo {
@@ -423,7 +456,7 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
     // Dedup reads back what was just written. The writer does not buffer, so a
     // second handle sees it.
     let readback = if opts.dedup {
-        Some(fs::File::open(&opts.output)?)
+        Some(fs::File::open(staged.path())?)
     } else {
         None
     };
@@ -477,7 +510,7 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
     }
     eprintln!("pack: wrote tensor index with {} records", records.len());
     if opts.include_integrity {
-        let verify_handle = fs::File::open(&opts.output)?;
+        let verify_handle = fs::File::open(staged.path())?;
         let manifest =
             build_integrity_from_file(&verify_handle, w.minor(), w.flags(), w.sections())?;
         let provenance = Provenance {
@@ -492,6 +525,7 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
         w.write_section(SectionType::AUX_DATA, AUX_DATA_VERSION, &aux)?;
     }
     w.finalise()?;
+    staged.commit()?;
     Ok(())
 }
 
@@ -784,18 +818,113 @@ fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>, PackError> {
     }
 }
 
+/// Writes the file as a section if it exists, returning whether it did.
 fn write_optional_file(
     w: &mut Writer<fs::File>,
     ty: SectionType,
     path: &Path,
-) -> Result<(), PackError> {
+) -> Result<bool, PackError> {
     let mut file = match fs::File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
     };
     w.write_section_from_reader(ty, RESOURCE_SECTION_VERSION, &mut file)?;
-    Ok(())
+    Ok(true)
+}
+
+/// Subdirectories some checkpoints keep a Hugging Face tokenizer in when their
+/// primary tokenizer is something else (Qwen4 ships tiktoken ranks plus
+/// remote code at the top level and `tokenizer.json` here).
+const TOKENIZER_FALLBACK_DIRS: &[&str] = &["tokenizer-compat"];
+
+/// The directory the tokenizer files come from. The fallback is taken as a
+/// whole, config and template included, because a top-level config written
+/// for a different tokenizer would not match its vocabulary. Explicit paths
+/// still win file by file.
+fn tokenizer_dir(input: &Path, res: &Resources) -> PathBuf {
+    if res.tokenizer_json.is_some() || input.join("tokenizer.json").exists() {
+        return input.to_path_buf();
+    }
+    TOKENIZER_FALLBACK_DIRS
+        .iter()
+        .map(|dir| input.join(dir))
+        .find(|dir| dir.join("tokenizer.json").is_file())
+        .unwrap_or_else(|| input.to_path_buf())
+}
+
+/// What the resource pass embedded or saw, for [`resource_warnings`].
+#[derive(Default, Debug)]
+struct FoundResources {
+    tokenizer_json: bool,
+    vocab_json: bool,
+    merges_txt: bool,
+    chat_template: bool,
+    custom_tokenizer_code: bool,
+    tiktoken: bool,
+}
+
+/// Whether the input carries tiktoken rank files, which Mantle cannot load.
+fn has_tiktoken_ranks(input: &Path) -> Result<bool, PackError> {
+    for entry in fs::read_dir(input)? {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        if name == "tiktoken.model" || name.ends_with(".tiktoken") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Problems a packed model will show at run time rather than at pack time.
+fn resource_warnings(include_resources: bool, found: &FoundResources) -> Vec<String> {
+    if !include_resources {
+        return vec![
+            "--no-resources: no tokenizer or chat template embedded; mantle run will need \
+             --tokenizer-json and --chat-template"
+                .into(),
+        ];
+    }
+    let mut warnings = Vec::new();
+    let has_tokenizer = found.tokenizer_json || (found.vocab_json && found.merges_txt);
+    if !has_tokenizer {
+        let mut message = String::from(
+            "no tokenizer embedded (tokenizer.json, or vocab.json with merges.txt); \
+             mantle run will need --tokenizer-json",
+        );
+        if found.tiktoken {
+            message.push_str(
+                ". The input has tiktoken ranks, which Mantle cannot load; look for a \
+                 tokenizer.json elsewhere in the repo",
+            );
+        }
+        warnings.push(message);
+    }
+    if !found.chat_template {
+        warnings.push(
+            "no chat template embedded; chat prompts will need --chat-template or \
+             --no-template, and pack accepts --chat-template"
+                .into(),
+        );
+    }
+    if found.custom_tokenizer_code {
+        warnings.push(
+            "tokenizer_config.json names custom tokenizer code (auto_map); Mantle never \
+             runs it, so tokenisation follows tokenizer.json alone and may differ from \
+             the reference"
+                .into(),
+        );
+    }
+    warnings
+}
+
+/// Where the chat template comes from.
+enum TemplateSource {
+    /// `chat_template.jinja` beside the config, used only when the config
+    /// has no template.
+    Fill(PathBuf),
+    /// `--chat-template`, which replaces the config's template.
+    Replace(PathBuf),
 }
 
 /// Section 0x0107 from `audio_tokenizer/` (config.json and model.safetensors).
@@ -847,12 +976,23 @@ fn write_audio_tokenizer(
     Ok(())
 }
 
-/// Reads the tokenizer config, adding `chat_template.jinja` if the config has
-/// no template. The original bytes are kept unless a template is added.
+/// Reads the tokenizer config and adds the template: a `Fill` only when the
+/// config has none, a `Replace` always. The original bytes are kept unless a
+/// template is written.
 fn tokenizer_config_with_template(
     cfg_path: &Path,
-    template_path: &Path,
+    template: &TemplateSource,
 ) -> Result<Vec<u8>, PackError> {
+    let (template_path, replace) = match template {
+        TemplateSource::Fill(path) => (path, false),
+        TemplateSource::Replace(path) => (path, true),
+    };
+    if replace && !template_path.is_file() {
+        return fail(format!(
+            "mcf: chat template {} not found",
+            template_path.display()
+        ));
+    }
     let raw = read_if_exists(cfg_path)?.unwrap_or_default();
     let mut map = if raw.is_empty() {
         serde_json::Map::new()
@@ -871,7 +1011,7 @@ fn tokenizer_config_with_template(
         .get("chat_template")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|existing| !existing.trim().is_empty());
-    let Some(template) = template.filter(|_| !has_template) else {
+    let Some(template) = template.filter(|_| replace || !has_template) else {
         return Ok(raw);
     };
     map.insert("chat_template".into(), template.into());
@@ -1753,7 +1893,8 @@ mod tests {
         fs::write(&cfg, r#"{"z": 1.0, "a": "<s>"}"#).unwrap();
         let tpl = dir.join("chat_template.jinja");
         fs::write(&tpl, "  {{ x }}\n").unwrap();
-        let out = tokenizer_config_with_template(&cfg, &tpl).unwrap();
+        let fill = TemplateSource::Fill(tpl.clone());
+        let out = tokenizer_config_with_template(&cfg, &fill).unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(
             parsed,
@@ -1764,9 +1905,91 @@ mod tests {
         fs::write(&cfg, original).unwrap();
         fs::remove_file(&tpl).unwrap();
         assert_eq!(
-            tokenizer_config_with_template(&cfg, &tpl).unwrap(),
+            tokenizer_config_with_template(&cfg, &fill).unwrap(),
             original
         );
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_explicit_template_replaces_the_configs_and_must_exist() {
+        let dir = std::env::temp_dir().join(format!("mantle-pack-tpl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("tokenizer_config.json");
+        fs::write(&cfg, r#"{"chat_template": "old"}"#).unwrap();
+        let tpl = dir.join("chat.jinja");
+        fs::write(&tpl, "new\n").unwrap();
+
+        // A template beside the config only fills a gap.
+        let kept = tokenizer_config_with_template(&cfg, &TemplateSource::Fill(tpl.clone()));
+        assert_eq!(kept.unwrap(), br#"{"chat_template": "old"}"#);
+        // --chat-template replaces it.
+        let replaced =
+            tokenizer_config_with_template(&cfg, &TemplateSource::Replace(tpl.clone())).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&replaced).unwrap();
+        assert_eq!(parsed, serde_json::json!({"chat_template": "new"}));
+        // A missing explicit template is an error, not a silent skip.
+        let missing = TemplateSource::Replace(dir.join("absent.jinja"));
+        let err = tokenizer_config_with_template(&cfg, &missing).unwrap_err();
+        assert!(err.to_string().contains("absent.jinja"), "{err}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_compat_tokenizer_directory_is_used_only_without_a_top_level_one() {
+        let dir = std::env::temp_dir().join(format!("mantle-pack-compat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tokenizer-compat")).unwrap();
+        let none = Resources::default();
+
+        // Without a tokenizer.json in the fallback either, stay at the top.
+        assert_eq!(tokenizer_dir(&dir, &none), dir);
+        fs::write(dir.join("tokenizer-compat/tokenizer.json"), "{}").unwrap();
+        assert_eq!(tokenizer_dir(&dir, &none), dir.join("tokenizer-compat"));
+        // An explicit tokenizer.json keeps the rest at the top level.
+        let explicit = Resources {
+            tokenizer_json: Some(dir.join("elsewhere.json")),
+            ..Resources::default()
+        };
+        assert_eq!(tokenizer_dir(&dir, &explicit), dir);
+        // So does a top-level tokenizer.json.
+        fs::write(dir.join("tokenizer.json"), "{}").unwrap();
+        assert_eq!(tokenizer_dir(&dir, &none), dir);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resource_warnings_name_what_a_run_will_miss() {
+        let complete = FoundResources {
+            tokenizer_json: true,
+            chat_template: true,
+            ..FoundResources::default()
+        };
+        assert!(resource_warnings(true, &complete).is_empty());
+        // vocab.json with merges.txt is a complete tokenizer too.
+        let bpe = FoundResources {
+            vocab_json: true,
+            merges_txt: true,
+            chat_template: true,
+            ..FoundResources::default()
+        };
+        assert!(resource_warnings(true, &bpe).is_empty());
+
+        let bare = FoundResources {
+            tiktoken: true,
+            custom_tokenizer_code: true,
+            vocab_json: true,
+            ..FoundResources::default()
+        };
+        let warnings = resource_warnings(true, &bare);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings[0].contains("no tokenizer") && warnings[0].contains("tiktoken"));
+        assert!(warnings[1].contains("no chat template"));
+        assert!(warnings[2].contains("auto_map"));
+
+        let skipped = resource_warnings(false, &FoundResources::default());
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].contains("--no-resources"));
     }
 }

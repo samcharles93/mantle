@@ -1165,7 +1165,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
         HashMap::new()
     };
 
-    let output = std::fs::File::create(&opts.output)?;
+    let (staged, output) = crate::staged::StagedOutput::create(&opts.output)?;
     let mut writer = Writer::new(output)?;
     // A per-tensor plan can pick a 64-byte-aligned dtype that the global
     // method does not, so check every method the plan can use.
@@ -1208,6 +1208,18 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
     let mut quant_records: Vec<QuantRecord> = Vec::with_capacity(names.len());
     let mut quantized_bytes: u64 = 0;
 
+    // Records for tensors the source already coded, by source index
+    // position, so a kept tensor keeps its block geometry and clip range.
+    let mut prior_quant: HashMap<usize, QuantRecord> = HashMap::new();
+    if let Some(section) = file.section(SectionType::QUANT_INFO) {
+        let bytes = file.read_section(section)?;
+        for record in mcf::QuantInfo::parse(&bytes)?.records() {
+            let record = record?;
+            prior_quant.insert(record.tensor_index as usize, record);
+        }
+    }
+    let mut carried_aligned64 = false;
+
     let mut required_minor = 0u16;
     {
         let mut tensor_data =
@@ -1223,10 +1235,6 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
             }
 
             let info = tensor_info(&index, name)?;
-            if info.dtype.requires_aligned64() && !matches!(info.dtype, DType::NVFP4 | DType::MXFP8)
-            {
-                return Err(QuantizeError::tensor(name, "already quantized"));
-            }
             let shape = shape_as_u64(&info.shape);
 
             let mut method = opts.method.clone();
@@ -1236,6 +1244,29 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
             if let Some(upgraded) = recipe_plan.get(name) {
                 method = upgraded.clone();
             }
+            // A coded tensor can only be carried over: coding it again would
+            // round the already-rounded values a second time.
+            let carried = if info.dtype.requires_aligned64()
+                && !matches!(info.dtype, DType::NVFP4 | DType::MXFP8)
+            {
+                if !method.keep {
+                    return Err(QuantizeError::tensor(
+                        name,
+                        format!(
+                            "already quantized as {}; assign it keep to carry it over",
+                            info.dtype
+                        ),
+                    ));
+                }
+                let position = index
+                    .find(name)
+                    .ok_or_else(|| QuantizeError::tensor(name, "not in the tensor index"))?;
+                Some(prior_quant.get(&position).copied().ok_or_else(|| {
+                    QuantizeError::tensor(name, "quantized without a QuantInfo record")
+                })?)
+            } else {
+                None
+            };
             // `keep` copies the payload unchanged, for leave-one-out tests.
             let should_quantize = is_quantizable_shape(&info.shape)
                 && is_quantizable_dtype(info.dtype)
@@ -1329,7 +1360,13 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
                 data_size: payload.len() as u64,
             });
 
-            if should_quantize {
+            if let Some(record) = carried {
+                carried_aligned64 = true;
+                quant_records.push(QuantRecord {
+                    tensor_index,
+                    ..record
+                });
+            } else if should_quantize {
                 quant_records.push(QuantRecord {
                     tensor_index,
                     method: out_dtype.0 as u8,
@@ -1343,6 +1380,9 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
         }
 
         tensor_data.end()?;
+    }
+    if carried_aligned64 {
+        writer.add_flags(FLAG_TENSOR_DATA_ALIGNED64)?;
     }
     // Raised from the dtypes actually written, kept ones included, so an
     // older reader refuses only files whose tensors it cannot decode.
@@ -1368,7 +1408,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
     writer.write_section(SectionType::QUANT_INFO, QUANT_INFO_VERSION, &quant_payload)?;
 
     if opts.include_integrity {
-        let verify_handle = std::fs::File::open(&opts.output)?;
+        let verify_handle = std::fs::File::open(staged.path())?;
         let manifest = build_integrity_from_file(
             &verify_handle,
             writer.minor(),
@@ -1392,6 +1432,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
     }
 
     writer.finalise()?;
+    staged.commit()?;
     Ok(())
 }
 
@@ -2097,15 +2138,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A container is raised to the header minor of the newest dtype it
-    /// writes, and only then: a k4 output stays v1.2 and readable by older
-    /// readers, an nq4 or tq output is v1.4, and every written quant record
-    /// passes the reader's validation.
-    #[test]
-    fn header_minor_follows_the_dtypes_written() {
-        let dir = std::env::temp_dir().join(format!("mantle-q-minor-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
+    /// One `[8, 256]` BF16 projection in a fresh container at `dir/src.mcf`.
+    fn write_bf16_source(dir: &Path) -> PathBuf {
         let src = dir.join("src.mcf");
         let shape = [8u64, 256u64];
         let bytes: Vec<u8> = (0..8 * 256)
@@ -2135,6 +2169,19 @@ mod tests {
             )
             .expect("write idx");
         writer.finalise().expect("finish src");
+        src
+    }
+
+    /// A container is raised to the header minor of the newest dtype it
+    /// writes, and only then: a k4 output stays v1.2 and readable by older
+    /// readers, an nq4 or tq output is v1.4, and every written quant record
+    /// passes the reader's validation.
+    #[test]
+    fn header_minor_follows_the_dtypes_written() {
+        let dir = std::env::temp_dir().join(format!("mantle-q-minor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src = write_bf16_source(&dir);
 
         for (method, minor) in [("k4", 2u16), ("nq4-32", 4), ("tq-128", 4)] {
             let dst = dir.join(format!("{method}.mcf"));
@@ -2172,5 +2219,89 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn quantize_with(
+        src: &Path,
+        dst: &Path,
+        method: &str,
+        assignments: Option<&Path>,
+    ) -> Result<(), QuantizeError> {
+        run(QuantizeArgs {
+            input_pos: None,
+            input: Some(src.to_path_buf()),
+            output_pos: None,
+            output: Some(dst.to_path_buf()),
+            method: method.to_string(),
+            recipe: "uniform".to_string(),
+            min_clip: None,
+            max_clip: None,
+            assignments: assignments.map(Path::to_path_buf),
+            codebooks: None,
+            importance: None,
+            calibration: None,
+            damp: mcf::DEFAULT_DAMP,
+            act_order: false,
+            budget_bytes: None,
+            no_integrity: false,
+        })
+    }
+
+    /// The bytes, dtype and quant record of the only tensor in `path`.
+    fn only_tensor(path: &Path) -> (Vec<u8>, DType, QuantRecord) {
+        let file = mcf::File::map(path).expect("map");
+        let index_bytes = file
+            .read_section(file.section(SectionType::TENSOR_INDEX).expect("index"))
+            .expect("index bytes");
+        let index = TensorIndex::parse(&index_bytes).expect("parse index");
+        let entry = index.entry(0).expect("entry");
+        let mapped = file.mapped().expect("mapped");
+        let bytes =
+            mapped[entry.data_off as usize..(entry.data_off + entry.data_size) as usize].to_vec();
+        let quant = file.section(SectionType::QUANT_INFO).expect("quant info");
+        let info =
+            mcf::QuantInfo::parse(file.section_data(quant).expect("quant data")).expect("parse");
+        assert_eq!(info.count(), 1);
+        (bytes, entry.dtype, info.record(0).expect("record"))
+    }
+
+    /// A second pass over a quantized container copies a coded tensor
+    /// assigned `keep` byte for byte with its quant record, so passes can be
+    /// stacked (experts first, the trunk later). Any other method refuses,
+    /// because coding coded values rounds twice.
+    #[test]
+    fn keep_carries_an_already_quantized_tensor_over() {
+        let dir = std::env::temp_dir().join(format!("mantle-q-carry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src = write_bf16_source(&dir);
+        let coded = dir.join("nq4.mcf");
+        quantize_with(&src, &coded, "nq4-32", None).expect("first pass");
+
+        let kept = dir.join("kept.mcf");
+        quantize_with(&coded, &kept, "keep", None).expect("keep pass");
+        let (want_bytes, want_dtype, want_record) = only_tensor(&coded);
+        let (got_bytes, got_dtype, got_record) = only_tensor(&kept);
+        assert_eq!(got_dtype, want_dtype);
+        assert_eq!(got_bytes, want_bytes);
+        assert_eq!(got_record, want_record);
+        let header = mcf::File::map(&kept).expect("map").header().flags;
+        assert_ne!(
+            header & FLAG_TENSOR_DATA_ALIGNED64,
+            0,
+            "aligned flag carried"
+        );
+
+        let again = dir.join("again.mcf");
+        let err = quantize_with(&coded, &again, "q8", None).expect_err("second coding");
+        assert!(err.to_string().contains("already quantized"), "{err}");
+        assert!(!again.exists(), "a failed pass leaves no output");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains("partial"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary file removed");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
