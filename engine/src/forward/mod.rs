@@ -37,7 +37,8 @@ use std::sync::OnceLock;
 
 use mantle_kernels::gemm::layout::{Family, grouped_regions, is_packed4_dtype, quant_layout};
 use mantle_kernels::gemm::quant::{
-    Packed4x8Ref, QuantCacheRef, QuantMat, dequantize_row, matvec_packed4, matvec_packed4_group,
+    Packed4x8Ref, QuantCacheRef, QuantMat, can_batch_quant, dequantize_row,
+    matmat_quant_rows_serial, matvec_packed4, matvec_packed4_group,
 };
 use mantle_kernels::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
 use mantle_kernels::quant::BLOCK;
@@ -1027,7 +1028,12 @@ impl Model {
         } else {
             let ffn_timer = profile::scope(Phase::Ffn);
             if self.instance.layers[index].moe.is_some() {
-                moe(&self.instance, &mut self.scratch, index)?;
+                moe(
+                    &self.instance,
+                    &mut self.scratch,
+                    index,
+                    trace.as_deref_mut(),
+                )?;
             } else {
                 ffn(&self.instance, &mut self.scratch, index)?;
             }
@@ -3680,10 +3686,19 @@ fn moe_quant_scratch(block: &MoELayer) -> Result<(usize, usize), ForwardError> {
             blocks = blocks.max(quant_blocks_of(weight)?);
         }
     }
-    if let MoEExperts::Stacked(stacked) = &block.experts {
-        for mat in [&stacked.gate_up, &stacked.down] {
-            if let StackedMat::Quant(quant) = mat {
-                blocks = blocks.max(quant.cols.div_ceil(32));
+    match &block.experts {
+        MoEExperts::Stacked(stacked) => {
+            for mat in [&stacked.gate_up, &stacked.down] {
+                if let StackedMat::Quant(quant) = mat {
+                    blocks = blocks.max(quant.cols.div_ceil(32));
+                }
+            }
+        }
+        MoEExperts::Separate(experts) => {
+            for expert in experts {
+                for weight in [&expert.up, &expert.gate, &expert.down] {
+                    blocks = blocks.max(quant_blocks_of(weight)?);
+                }
             }
         }
     }
@@ -3693,17 +3708,13 @@ fn moe_quant_scratch(block: &MoELayer) -> Result<(usize, usize), ForwardError> {
 /// Runs a routed block over `seq` rows of `xs`, which is `seq * hidden`
 /// row-major.
 ///
-/// Router and selection stay per token, but the routed experts are then
-/// visited once per distinct expert for the whole chunk: a native `NVFP4` or
-/// `MXFP8` payload is decoded once per group instead of once per token, which
-/// is where a prefill chunk reads each active expert's weights once rather
-/// than `top_k` times per position. Dense or quantised stacked experts fall
-/// back to [`moe_block`] per token, because their weights carry no decode to
-/// amortise.
-///
-/// Numerics: a row's dot is a different summation order from
-/// [`native_expert_matvec`], so a chunk's result is equivalent rather than
-/// bit-identical to the per-token path.
+/// Router and selection stay per token, while routed experts execute once per
+/// distinct active expert across all tokens in the chunk (per-expert parallel
+/// over `MoEExperts::Separate`, stacked `BF16`/`F16`/`F32`, stacked quantized
+/// `nq*`/`q*`, and stacked native `NVFP4`/`MXFP8`). When an activation capture
+/// session is open (`taps::is_active()`), or for mixed/non-batchable stacked
+/// expert layouts, falls back to the per-token [`moe_block`] loop so off-route
+/// rows are preserved verbatim.
 pub fn moe_block_seq(
     block: &MoELayer,
     hidden: usize,
@@ -3724,17 +3735,44 @@ pub fn moe_block_seq(
     let mut quant_q16 = vec![0i16; quant_q16_len];
     let mut quant_scales = vec![0.0f32; quant_scales_len];
 
-    let native = match &block.experts {
-        MoEExperts::Stacked(stacked) => match (&stacked.gate_up, &stacked.down) {
-            (StackedMat::Native(gate_up), StackedMat::Native(down)) => {
-                Some((stacked.as_ref(), gate_up, down))
-            }
-            _ => None,
-        },
-        MoEExperts::Separate(_) => None,
+    enum GroupedKind<'a> {
+        Separate(&'a [crate::runtime::MoEExpert]),
+        DenseStacked(&'a crate::runtime::StackedExperts, &'a Mat, &'a Mat),
+        QuantStacked(&'a crate::runtime::StackedExperts, &'a Mat, &'a Mat),
+        NativeStacked(
+            &'a crate::runtime::StackedExperts,
+            &'a NativeExpertMat,
+            &'a NativeExpertMat,
+        ),
+    }
+
+    let grouped = if crate::taps::is_active() {
+        None
+    } else {
+        match &block.experts {
+            MoEExperts::Separate(expert_list) => Some(GroupedKind::Separate(expert_list)),
+            MoEExperts::Stacked(stacked) => match (&stacked.gate_up, &stacked.down) {
+                (StackedMat::Native(gate_up), StackedMat::Native(down)) => {
+                    Some(GroupedKind::NativeStacked(stacked.as_ref(), gate_up, down))
+                }
+                (StackedMat::Dense(gate_up), StackedMat::Dense(down))
+                    if matches!(gate_up.dtype, DType::F32 | DType::F16 | DType::BF16)
+                        && matches!(down.dtype, DType::F32 | DType::F16 | DType::BF16) =>
+                {
+                    Some(GroupedKind::DenseStacked(stacked.as_ref(), gate_up, down))
+                }
+                (StackedMat::Quant(gate_up), StackedMat::Quant(down))
+                    if can_batch_quant(&mat_quant_mat(gate_up))
+                        && can_batch_quant(&mat_quant_mat(down)) =>
+                {
+                    Some(GroupedKind::QuantStacked(stacked.as_ref(), gate_up, down))
+                }
+                _ => None,
+            },
+        }
     };
 
-    let Some((stacked, gate_up, down)) = native else {
+    let Some(grouped) = grouped else {
         let (intermediate, gate_up_len) = moe_scratch_widths(block);
         let mut logits = vec![0.0f32; experts];
         let mut indices = vec![0usize; limit.max(1)];
@@ -3771,60 +3809,152 @@ pub fn moe_block_seq(
         return Ok(());
     };
 
-    let width = stacked.intermediate;
-    let gate_up_rows = 2 * width;
-    check_native_moe_shapes(gate_up, down, width, hidden)?;
-
-    // A shared expert is one expert, so it keeps the per-token path.
     if let Some(shared) = &block.shared {
-        let shared_width = shared.intermediate;
-        let mut up = vec![0.0f32; shared_width];
-        let mut gate = vec![0.0f32; shared_width];
-        let mut act = vec![0.0f32; shared_width];
-        let mut projected = vec![0.0f32; hidden];
-        for position in 0..seq {
-            let range = position * hidden..(position + 1) * hidden;
-            ffn_project(
-                &mut projected,
-                &shared.up,
-                &shared.gate,
-                &shared.down,
-                &xs[range.clone()],
-                &mut up,
-                &mut gate,
-                &mut act,
-                block.activation,
-                &mut quant_q16,
-                &mut quant_scales,
-            )?;
-            gate_shared_output(
-                &mut projected,
-                shared,
-                &xs[range.clone()],
-                &mut quant_q16,
-                &mut quant_scales,
-            )?;
-            out[range].copy_from_slice(&projected);
-        }
+        run_moe_shared_seq(
+            shared,
+            hidden,
+            xs,
+            out,
+            block.activation,
+            &mut quant_q16,
+            &mut quant_scales,
+        )?;
     } else {
         out.fill(0.0);
     }
 
-    let mut logits = vec![0.0f32; experts];
+    let selections = route_moe_seq(block, hidden, xs, limit, &mut quant_q16, &mut quant_scales)?;
+
+    match grouped {
+        GroupedKind::Separate(expert_list) => {
+            run_moe_separate_grouped(out, xs, hidden, expert_list, block.activation, &selections)
+        }
+        GroupedKind::DenseStacked(stacked, gate_up, down) => run_moe_dense_stacked_grouped(
+            out,
+            xs,
+            hidden,
+            experts,
+            stacked,
+            gate_up,
+            down,
+            block.activation,
+            &selections,
+        ),
+        GroupedKind::QuantStacked(stacked, gate_up_mat, down_mat) => run_moe_quant_grouped(
+            out,
+            xs,
+            hidden,
+            experts,
+            stacked,
+            gate_up_mat,
+            down_mat,
+            mat_quant_mat(gate_up_mat),
+            mat_quant_mat(down_mat),
+            block.activation,
+            &selections,
+        ),
+        GroupedKind::NativeStacked(stacked, gate_up, down) => run_moe_native_grouped(
+            out,
+            xs,
+            hidden,
+            stacked,
+            gate_up,
+            down,
+            &selections,
+            block.activation,
+        ),
+    }
+}
+
+fn mat_quant_mat(mat: &Mat) -> QuantMat<'_> {
+    QuantMat {
+        rows: mat.rows,
+        cols: mat.cols,
+        dtype: mat.dtype,
+        raw: mat.raw(),
+        cache: None,
+        packed4x8: None,
+    }
+}
+
+fn run_moe_shared_seq(
+    shared: &MoEShared,
+    hidden: usize,
+    xs: &[f32],
+    out: &mut [f32],
+    activation: MoEActivation,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    let seq = xs.len() / hidden;
+    let sw = shared.intermediate;
+    let mut up = vec![0.0f32; seq * sw];
+    let mut gate = vec![0.0f32; seq * sw];
+    let mut act = vec![0.0f32; seq * sw];
+    crate::prefill::project_batch(&mut up, &shared.up, xs, seq, quant_q16, quant_scales)?;
+    crate::prefill::project_batch(&mut gate, &shared.gate, xs, seq, quant_q16, quant_scales)?;
+    for ((dst, &g), &u) in act.iter_mut().zip(&gate).zip(&up) {
+        *dst = activated(g, u, activation);
+    }
+    crate::prefill::project_batch(out, &shared.down, &act, seq, quant_q16, quant_scales)?;
+    if let Some(output_gate) = &shared.output_gate {
+        let mut gate_logits = vec![0.0f32; seq * output_gate.rows()];
+        crate::prefill::project_batch(
+            &mut gate_logits,
+            output_gate,
+            xs,
+            seq,
+            quant_q16,
+            quant_scales,
+        )?;
+        let rows = output_gate.rows();
+        if rows == 0 {
+            return Err(shape_error(output_gate.name(), "empty shared expert gate"));
+        }
+        for (pos, chunk) in out.chunks_exact_mut(hidden).enumerate() {
+            let scale = mantle_ops::exact_sigmoid(gate_logits[pos * rows]);
+            for value in chunk {
+                *value *= scale;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn route_moe_seq(
+    block: &MoELayer,
+    hidden: usize,
+    xs: &[f32],
+    limit: usize,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<Vec<(usize, usize, f32)>, ForwardError> {
+    let seq = xs.len() / hidden;
+    let experts = block.experts.len();
+    let mut all_logits = vec![0.0f32; seq * experts];
+    crate::prefill::project_batch(
+        &mut all_logits,
+        &block.router,
+        xs,
+        seq,
+        quant_q16,
+        quant_scales,
+    )?;
     let mut indices = vec![0usize; limit.max(1)];
     let mut weights = vec![0.0f32; limit.max(1)];
     let mut selections: Vec<(usize, usize, f32)> = Vec::with_capacity(seq * limit);
-    for position in 0..seq {
-        let range = position * hidden..(position + 1) * hidden;
-        route_moe_token(
-            block,
-            &xs[range],
-            &mut logits,
+    for (position, row_logits) in all_logits.chunks_exact_mut(experts).enumerate() {
+        select_routed_experts(
+            row_logits,
+            &block.expert_bias.values,
+            block.top_k,
+            block.route_scale,
+            block.norm_eps,
+            block.router_score,
             &mut indices[..limit],
             &mut weights[..limit],
-            &mut quant_q16,
-            &mut quant_scales,
-        )?;
+        )
+        .map_err(|message| shape_error("moe router", &message))?;
         for slot in 0..limit {
             let (expert, weight) = (indices[slot], weights[slot]);
             if weight != 0.0 && expert < experts {
@@ -3834,15 +3964,176 @@ pub fn moe_block_seq(
     }
     // Visiting order, so the output does not depend on the router's tie order.
     selections.sort_unstable_by_key(|&(expert, position, _)| (expert, position));
+    Ok(selections)
+}
 
-    // Sized once for the widest group so a chunk does not churn buffers per
-    // expert.
-    let mut gate_up_out = vec![0.0f32; gate_up_rows * seq];
-    let mut act_out = vec![0.0f32; width * seq];
-    let mut down_out = vec![0.0f32; hidden * seq];
-    let gate_up_shape = (gate_up.layout.packed_cols(), gate_up.layout.scale_cols());
-    let down_shape = (down.layout.packed_cols(), down.layout.scale_cols());
+fn check_stacked_mat_shapes(
+    gate_up: &Mat,
+    down: &Mat,
+    experts: usize,
+    width: usize,
+    hidden: usize,
+) -> Result<(), ForwardError> {
+    let gu_rows = 2 * width;
+    if gate_up.cols != hidden || gate_up.rows < experts * gu_rows {
+        return Err(shape_error(
+            "moe gate/up",
+            format!(
+                "expected at least [{}, {hidden}], got [{}, {}]",
+                experts * gu_rows,
+                gate_up.rows,
+                gate_up.cols
+            ),
+        ));
+    }
+    if down.cols != width || down.rows < experts * hidden {
+        return Err(shape_error(
+            "moe down",
+            format!(
+                "expected at least [{}, {width}], got [{}, {}]",
+                experts * hidden,
+                down.rows,
+                down.cols
+            ),
+        ));
+    }
+    Ok(())
+}
 
+fn gather_expert_rows(
+    dst: &mut Vec<f32>,
+    xs: &[f32],
+    group: &[(usize, usize, f32)],
+    hidden: usize,
+) {
+    let need = group.len() * hidden;
+    if dst.len() < need {
+        dst.resize(need, 0.0);
+    }
+    for (slot, &(_, position, _)) in group.iter().enumerate() {
+        dst[slot * hidden..(slot + 1) * hidden]
+            .copy_from_slice(&xs[position * hidden..(position + 1) * hidden]);
+    }
+}
+
+fn activate_stacked_gate_up(
+    act: &mut [f32],
+    gate_up: &[f32],
+    rows_order: StackedRows,
+    width: usize,
+    slots: usize,
+    activation: MoEActivation,
+) {
+    let gu_rows = 2 * width;
+    for slot in 0..slots {
+        let gu_row = &gate_up[slot * gu_rows..(slot + 1) * gu_rows];
+        let act_row = &mut act[slot * width..(slot + 1) * width];
+        for (unit, value) in act_row.iter_mut().enumerate() {
+            let (g, u) = rows_order.gate_up_index(unit, width);
+            *value = activated(gu_row[g], gu_row[u], activation);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_moe_quant_grouped(
+    out: &mut [f32],
+    xs: &[f32],
+    hidden: usize,
+    experts: usize,
+    stacked: &crate::runtime::StackedExperts,
+    gate_up_mat: &Mat,
+    down_mat: &Mat,
+    gu_qm: QuantMat<'_>,
+    dn_qm: QuantMat<'_>,
+    activation: MoEActivation,
+    selections: &[(usize, usize, f32)],
+) -> Result<(), ForwardError> {
+    let width = stacked.intermediate;
+    let gu_rows = 2 * width;
+    check_stacked_mat_shapes(gate_up_mat, down_mat, experts, width, hidden)?;
+
+    if selections.is_empty() {
+        return Ok(());
+    }
+    struct QuantGroupScratch {
+        x: Vec<f32>,
+        gate_up: Vec<f32>,
+        act: Vec<f32>,
+    }
+    let mut down_slab = vec![0.0f32; selections.len() * hidden];
+    let work = partition_expert_work(selections, &mut down_slab, hidden);
+
+    parallel::init();
+    work.into_par_iter().for_each_init(
+        || QuantGroupScratch {
+            x: Vec::new(),
+            gate_up: Vec::new(),
+            act: Vec::new(),
+        },
+        |buf, (expert, group, dst)| {
+            let rows = group.len();
+            gather_expert_rows(&mut buf.x, xs, group, hidden);
+            if buf.gate_up.len() < rows * gu_rows {
+                buf.gate_up.resize(rows * gu_rows, 0.0);
+            }
+            if buf.act.len() < rows * width {
+                buf.act.resize(rows * width, 0.0);
+            }
+            matmat_quant_rows_serial(
+                &mut buf.gate_up[..rows * gu_rows],
+                &gu_qm,
+                expert * gu_rows,
+                gu_rows,
+                &buf.x[..rows * hidden],
+                rows,
+            );
+            activate_stacked_gate_up(
+                &mut buf.act[..rows * width],
+                &buf.gate_up[..rows * gu_rows],
+                stacked.rows,
+                width,
+                rows,
+                activation,
+            );
+            matmat_quant_rows_serial(
+                dst,
+                &dn_qm,
+                expert * hidden,
+                hidden,
+                &buf.act[..rows * width],
+                rows,
+            );
+        },
+    );
+
+    accumulate_expert_slab(out, selections, &down_slab, hidden);
+    Ok(())
+}
+
+fn accumulate_expert_slab(
+    out: &mut [f32],
+    selections: &[(usize, usize, f32)],
+    down_slab: &[f32],
+    hidden: usize,
+) {
+    for (&(_, position, weight), src) in selections.iter().zip(down_slab.chunks_exact(hidden)) {
+        let base = position * hidden;
+        for (dst, &val) in out[base..base + hidden].iter_mut().zip(src) {
+            *dst += weight * val;
+        }
+    }
+}
+
+type ExpertWorkGroup<'a> = (usize, &'a [(usize, usize, f32)], &'a mut [f32]);
+
+fn partition_expert_work<'a>(
+    selections: &'a [(usize, usize, f32)],
+    down_slab: &'a mut [f32],
+    hidden: usize,
+) -> Vec<ExpertWorkGroup<'a>> {
+    let mut work = Vec::new();
+    let mut rem = down_slab;
     let mut start = 0usize;
     while start < selections.len() {
         let expert = selections[start].0;
@@ -3850,86 +4141,313 @@ pub fn moe_block_seq(
         while end < selections.len() && selections[end].0 == expert {
             end += 1;
         }
-        let group = &selections[start..end];
-        let rows = group.len();
-        let (gu_codes, gu_scales, gu_factor) = gate_up.expert_slices(expert).ok_or_else(|| {
-            shape_error(
-                "moe gate/up",
-                format!("expert {expert} out of range ({})", gate_up.layout.experts),
-            )
-        })?;
-        let (dn_codes, dn_scales, dn_factor) = down.expert_slices(expert).ok_or_else(|| {
-            shape_error(
-                "moe down",
-                format!("expert {expert} out of range ({})", down.layout.experts),
-            )
-        })?;
-
-        // One decode per (row, expert) serves every token in the group.
-        gate_up_out[..gate_up_rows * rows]
-            .par_chunks_mut(rows)
-            .enumerate()
-            .for_each_init(
-                || vec![0.0f32; gate_up.layout.cols],
-                |decoded, (row, dst)| {
-                    let codes = &gu_codes[row * gate_up_shape.0..(row + 1) * gate_up_shape.0];
-                    let scales = &gu_scales[row * gate_up_shape.1..(row + 1) * gate_up_shape.1];
-                    decode_native_expert_row(
-                        gate_up.layout.format,
-                        codes,
-                        scales,
-                        gu_factor,
-                        decoded,
-                    );
-                    for (slot, &(_, position, _)) in group.iter().enumerate() {
-                        let x = &xs[position * hidden..position * hidden + gate_up.layout.cols];
-                        dst[slot] = dot_f32(decoded, x);
-                    }
-                },
-            );
-
-        act_out[..width * rows]
-            .par_chunks_mut(width)
-            .enumerate()
-            .for_each(|(slot, dst)| {
-                for (unit, value) in dst.iter_mut().enumerate() {
-                    let (g, u) = stacked.rows.gate_up_index(unit, width);
-                    *value = activated(
-                        gate_up_out[g * rows + slot],
-                        gate_up_out[u * rows + slot],
-                        block.activation,
-                    );
-                }
-            });
-
-        down_out[..hidden * rows]
-            .par_chunks_mut(rows)
-            .enumerate()
-            .for_each_init(
-                || vec![0.0f32; down.layout.cols],
-                |decoded, (row, dst)| {
-                    let codes = &dn_codes[row * down_shape.0..(row + 1) * down_shape.0];
-                    let scales = &dn_scales[row * down_shape.1..(row + 1) * down_shape.1];
-                    decode_native_expert_row(down.layout.format, codes, scales, dn_factor, decoded);
-                    for (slot, value) in dst.iter_mut().enumerate() {
-                        *value = dot_f32(decoded, &act_out[slot * width..(slot + 1) * width]);
-                    }
-                },
-            );
-
-        for (slot, &(_, position, weight)) in group.iter().enumerate() {
-            let base = position * hidden;
-            for (offset, value) in out[base..base + hidden].iter_mut().enumerate() {
-                *value += weight * down_out[offset * rows + slot];
-            }
-        }
+        let (head, tail) = rem.split_at_mut((end - start) * hidden);
+        work.push((expert, &selections[start..end], head));
+        rem = tail;
         start = end;
     }
+    work
+}
+
+fn run_moe_separate_grouped(
+    out: &mut [f32],
+    xs: &[f32],
+    hidden: usize,
+    expert_list: &[crate::runtime::MoEExpert],
+    activation: MoEActivation,
+    selections: &[(usize, usize, f32)],
+) -> Result<(), ForwardError> {
+    if selections.is_empty() {
+        return Ok(());
+    }
+    let mut quant_blocks = hidden.div_ceil(32).max(1);
+    for expert in expert_list {
+        for weight in [&expert.up, &expert.gate, &expert.down] {
+            quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
+        }
+    }
+    struct SeparateScratch {
+        x: Vec<f32>,
+        up: Vec<f32>,
+        gate: Vec<f32>,
+        act: Vec<f32>,
+        quant_q16: Vec<i16>,
+        quant_scales: Vec<f32>,
+    }
+    let mut down_slab = vec![0.0f32; selections.len() * hidden];
+    let work = partition_expert_work(selections, &mut down_slab, hidden);
+
+    parallel::init();
+    work.into_par_iter().try_for_each_init(
+        || SeparateScratch {
+            x: Vec::new(),
+            up: Vec::new(),
+            gate: Vec::new(),
+            act: Vec::new(),
+            quant_q16: vec![0i16; quant_blocks * 32],
+            quant_scales: vec![0.0f32; quant_blocks],
+        },
+        |buf, (expert_id, group, dst)| {
+            let expert = expert_list.get(expert_id).ok_or_else(|| {
+                shape_error(
+                    "moe expert",
+                    format!("expert {expert_id} out of range ({})", expert_list.len()),
+                )
+            })?;
+            let width = expert.up.rows();
+            if expert.up.cols() != hidden
+                || expert.gate.rows() != width
+                || expert.gate.cols() != hidden
+                || expert.down.rows() != hidden
+                || expert.down.cols() != width
+            {
+                return Err(shape_error(
+                    expert.up.name(),
+                    format!(
+                        "expert {expert_id} shape mismatch against hidden={hidden} width={width}"
+                    ),
+                ));
+            }
+            let rows = group.len();
+            gather_expert_rows(&mut buf.x, xs, group, hidden);
+            if buf.up.len() < rows * width {
+                buf.up.resize(rows * width, 0.0);
+            }
+            if buf.gate.len() < rows * width {
+                buf.gate.resize(rows * width, 0.0);
+            }
+            if buf.act.len() < rows * width {
+                buf.act.resize(rows * width, 0.0);
+            }
+            crate::prefill::project_weight_rows_serial(
+                &mut buf.up[..rows * width],
+                &expert.up,
+                &buf.x[..rows * hidden],
+                rows,
+                &mut buf.quant_q16,
+                &mut buf.quant_scales,
+            )?;
+            crate::prefill::project_weight_rows_serial(
+                &mut buf.gate[..rows * width],
+                &expert.gate,
+                &buf.x[..rows * hidden],
+                rows,
+                &mut buf.quant_q16,
+                &mut buf.quant_scales,
+            )?;
+            for ((dst_a, &g), &u) in buf.act[..rows * width]
+                .iter_mut()
+                .zip(&buf.gate[..rows * width])
+                .zip(&buf.up[..rows * width])
+            {
+                *dst_a = activated(g, u, activation);
+            }
+            crate::prefill::project_weight_rows_serial(
+                dst,
+                &expert.down,
+                &buf.act[..rows * width],
+                rows,
+                &mut buf.quant_q16,
+                &mut buf.quant_scales,
+            )
+        },
+    )?;
+
+    accumulate_expert_slab(out, selections, &down_slab, hidden);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_moe_dense_stacked_grouped(
+    out: &mut [f32],
+    xs: &[f32],
+    hidden: usize,
+    experts: usize,
+    stacked: &crate::runtime::StackedExperts,
+    gate_up: &Mat,
+    down: &Mat,
+    activation: MoEActivation,
+    selections: &[(usize, usize, f32)],
+) -> Result<(), ForwardError> {
+    let width = stacked.intermediate;
+    let gu_rows = 2 * width;
+    check_stacked_mat_shapes(gate_up, down, experts, width, hidden)?;
+    if selections.is_empty() {
+        return Ok(());
+    }
+    struct DenseGroupScratch {
+        x: Vec<f32>,
+        gate_up: Vec<f32>,
+        act: Vec<f32>,
+    }
+    let mut down_slab = vec![0.0f32; selections.len() * hidden];
+    let work = partition_expert_work(selections, &mut down_slab, hidden);
+
+    parallel::init();
+    work.into_par_iter().try_for_each_init(
+        || DenseGroupScratch {
+            x: Vec::new(),
+            gate_up: Vec::new(),
+            act: Vec::new(),
+        },
+        |buf, (expert, group, dst)| {
+            let rows = group.len();
+            gather_expert_rows(&mut buf.x, xs, group, hidden);
+            if buf.gate_up.len() < rows * gu_rows {
+                buf.gate_up.resize(rows * gu_rows, 0.0);
+            }
+            if buf.act.len() < rows * width {
+                buf.act.resize(rows * width, 0.0);
+            }
+            crate::prefill::project_dense_mat_rows_serial(
+                "moe gate/up",
+                &mut buf.gate_up[..rows * gu_rows],
+                gate_up,
+                expert * gu_rows,
+                gu_rows,
+                &buf.x[..rows * hidden],
+                rows,
+            )?;
+            activate_stacked_gate_up(
+                &mut buf.act[..rows * width],
+                &buf.gate_up[..rows * gu_rows],
+                stacked.rows,
+                width,
+                rows,
+                activation,
+            );
+            crate::prefill::project_dense_mat_rows_serial(
+                "moe down",
+                dst,
+                down,
+                expert * hidden,
+                hidden,
+                &buf.act[..rows * width],
+                rows,
+            )
+        },
+    )?;
+
+    accumulate_expert_slab(out, selections, &down_slab, hidden);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_moe_native_grouped(
+    out: &mut [f32],
+    xs: &[f32],
+    hidden: usize,
+    stacked: &crate::runtime::StackedExperts,
+    gate_up: &NativeExpertMat,
+    down: &NativeExpertMat,
+    selections: &[(usize, usize, f32)],
+    activation: MoEActivation,
+) -> Result<(), ForwardError> {
+    let width = stacked.intermediate;
+    let gu_rows = 2 * width;
+    check_native_moe_shapes(gate_up, down, width, hidden)?;
+    if selections.is_empty() {
+        return Ok(());
+    }
+    struct NativeGroupScratch {
+        x: Vec<f32>,
+        x_even: Vec<f32>,
+        x_odd: Vec<f32>,
+        gate_up: Vec<f32>,
+        act: Vec<f32>,
+        decoded: Vec<f32>,
+    }
+    let mut down_slab = vec![0.0f32; selections.len() * hidden];
+    let work = partition_expert_work(selections, &mut down_slab, hidden);
+
+    parallel::init();
+    work.into_par_iter().try_for_each_init(
+        || NativeGroupScratch {
+            x: Vec::new(),
+            x_even: Vec::new(),
+            x_odd: Vec::new(),
+            gate_up: Vec::new(),
+            act: Vec::new(),
+            decoded: vec![0.0f32; hidden.max(width)],
+        },
+        |buf, (expert, group, dst)| {
+            let (gu_codes, gu_scales, gu_factor) =
+                gate_up.expert_slices(expert).ok_or_else(|| {
+                    shape_error(
+                        "moe gate/up",
+                        format!("expert {expert} out of range ({})", gate_up.layout.experts),
+                    )
+                })?;
+            let (dn_codes, dn_scales, dn_factor) = down.expert_slices(expert).ok_or_else(|| {
+                shape_error(
+                    "moe down",
+                    format!("expert {expert} out of range ({})", down.layout.experts),
+                )
+            })?;
+            let rows = group.len();
+            gather_expert_rows(&mut buf.x, xs, group, hidden);
+            if buf.gate_up.len() < rows * gu_rows {
+                buf.gate_up.resize(rows * gu_rows, 0.0);
+            }
+            if buf.act.len() < rows * width {
+                buf.act.resize(rows * width, 0.0);
+            }
+            let max_half = (rows * hidden.max(width)) / 2 + 16;
+            if buf.x_even.len() < max_half {
+                buf.x_even.resize(max_half, 0.0);
+                buf.x_odd.resize(max_half, 0.0);
+            }
+            native_expert_matmat_rows(
+                gate_up.layout.format,
+                &mut buf.gate_up[..rows * gu_rows],
+                gu_codes,
+                gu_scales,
+                gu_factor,
+                gu_rows,
+                hidden,
+                &buf.x[..rows * hidden],
+                rows,
+                &mut buf.x_even,
+                &mut buf.x_odd,
+                &mut buf.decoded,
+            );
+            activate_stacked_gate_up(
+                &mut buf.act[..rows * width],
+                &buf.gate_up[..rows * gu_rows],
+                stacked.rows,
+                width,
+                rows,
+                activation,
+            );
+            native_expert_matmat_rows(
+                down.layout.format,
+                dst,
+                dn_codes,
+                dn_scales,
+                dn_factor,
+                hidden,
+                width,
+                &buf.act[..rows * width],
+                rows,
+                &mut buf.x_even,
+                &mut buf.x_odd,
+                &mut buf.decoded,
+            );
+            Ok(())
+        },
+    )?;
+
+    accumulate_expert_slab(out, selections, &down_slab, hidden);
     Ok(())
 }
 
 /// MoE block: the shared expert, when present, plus the top-k routed experts.
-fn moe(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), ForwardError> {
+fn moe<T: TraceSink + ?Sized>(
+    instance: &Instance,
+    scratch: &mut Scratch,
+    index: usize,
+    trace: Option<&mut T>,
+) -> Result<(), ForwardError> {
     let layer = &instance.layers[index];
     let block = layer
         .moe
@@ -3978,7 +4496,11 @@ fn moe(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), F
         quant_q16,
         quant_scales,
         &mut moe_scratch,
-    )
+    )?;
+    if let Some(trace) = trace {
+        trace.router_selection(index, &indices, &weights);
+    }
+    Ok(())
 }
 
 /// The routed-expert activation for one gate/up pair.
@@ -5047,6 +5569,108 @@ unsafe fn hsum_avx2(v: std::arch::x86_64::__m256) -> f32 {
     unsafe { mantle_ops::hsum_avx2(v) }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn native_expert_matmat_rows(
+    format: ExpertFormat,
+    dst: &mut [f32],
+    codes: &[u8],
+    scales: &[u8],
+    factor: f32,
+    rows_out: usize,
+    cols: usize,
+    x: &[f32],
+    n_tok: usize,
+    x_even: &mut [f32],
+    x_odd: &mut [f32],
+    decoded: &mut [f32],
+) {
+    if rows_out == 0 || cols == 0 || n_tok == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let features = cpu::features();
+        if features.avx2 && features.fma {
+            // SAFETY: runtime check confirmed AVX2 and FMA support.
+            unsafe {
+                match format {
+                    ExpertFormat::NvFp4 => nvfp4_matmat_rows_avx2(
+                        dst, codes, scales, factor, rows_out, cols, x, n_tok, x_even, x_odd,
+                    ),
+                    ExpertFormat::MxFp8 => {
+                        mxfp8_matmat_rows_avx2(dst, codes, scales, rows_out, cols, x, n_tok);
+                    }
+                }
+            }
+            return;
+        }
+    }
+    let _ = (x_even, x_odd);
+    let (packed_cols, scale_cols) = match format {
+        ExpertFormat::NvFp4 => (cols / 2, cols / 16),
+        ExpertFormat::MxFp8 => (cols, cols / 32),
+    };
+    for row in 0..rows_out {
+        let rc = &codes[row * packed_cols..(row + 1) * packed_cols];
+        let rs = &scales[row * scale_cols..(row + 1) * scale_cols];
+        decode_native_expert_row(format, rc, rs, factor, &mut decoded[..cols]);
+        for slot in 0..n_tok {
+            dst[slot * rows_out + row] =
+                dot_f32(&decoded[..cols], &x[slot * cols..(slot + 1) * cols]);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct Nvfp4ConstsAvx2 {
+    mag: std::arch::x86_64::__m256,
+    mask_lo: std::arch::x86_64::__m256i,
+    mask_low3: std::arch::x86_64::__m256i,
+    mask_sign: std::arch::x86_64::__m256i,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Nvfp4ConstsAvx2 {
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn new() -> Self {
+        use std::arch::x86_64::*;
+        Self {
+            mag: _mm256_setr_ps(0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0),
+            mask_lo: _mm256_set1_epi32(0x0F),
+            mask_low3: _mm256_set1_epi32(0x07),
+            mask_sign: _mm256_set1_epi32(0x08),
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn decode_16(
+        &self,
+        p_ptr: *const u8,
+    ) -> (std::arch::x86_64::__m256, std::arch::x86_64::__m256) {
+        use std::arch::x86_64::*;
+        // SAFETY: caller guarantees `p_ptr` reads 8 valid bytes under AVX2+FMA.
+        unsafe {
+            let bytes = _mm256_cvtepu8_epi32(_mm_loadl_epi64(p_ptr.cast::<__m128i>()));
+            let lo_codes = _mm256_and_si256(bytes, self.mask_lo);
+            let hi_codes = _mm256_srli_epi32(bytes, 4);
+
+            let lo_mag =
+                _mm256_permutevar8x32_ps(self.mag, _mm256_and_si256(lo_codes, self.mask_low3));
+            let lo_sgn = _mm256_slli_epi32(_mm256_and_si256(lo_codes, self.mask_sign), 28);
+            let w_lo = _mm256_xor_ps(lo_mag, _mm256_castsi256_ps(lo_sgn));
+
+            let hi_mag =
+                _mm256_permutevar8x32_ps(self.mag, _mm256_and_si256(hi_codes, self.mask_low3));
+            let hi_sgn = _mm256_slli_epi32(_mm256_and_si256(hi_codes, self.mask_sign), 28);
+            let w_hi = _mm256_xor_ps(hi_mag, _mm256_castsi256_ps(hi_sgn));
+            (w_lo, w_hi)
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn nvfp4_matvec_rows_avx2(
@@ -5060,10 +5684,8 @@ unsafe fn nvfp4_matvec_rows_avx2(
     use std::arch::x86_64::*;
     let packed_cols = cols / 2;
     let scale_cols = cols / 16;
-    let mag = _mm256_setr_ps(0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0);
-    let mask_lo = _mm256_set1_epi32(0x0F);
-    let mask_low3 = _mm256_set1_epi32(0x07);
-    let mask_sign = _mm256_set1_epi32(0x08);
+    // SAFETY: AVX2+FMA are active on this function.
+    let c = unsafe { Nvfp4ConstsAvx2::new() };
     let half = cols / 2;
 
     // `x` is read once per weight row, and NVFP4 interleaves the even and odd
@@ -5087,21 +5709,7 @@ unsafe fn nvfp4_matvec_rows_avx2(
                 let scale = _mm256_set1_ps(e4m3_to_f32(scale_byte) * factor);
                 // SAFETY: `b * 8 + 8 <= packed_cols` and `b * 8 + 8 <= half`.
                 unsafe {
-                    let p_ptr = prow.as_ptr().add(b * 8).cast::<__m128i>();
-                    let bytes = _mm256_cvtepu8_epi32(_mm_loadl_epi64(p_ptr));
-                    let lo_codes = _mm256_and_si256(bytes, mask_lo);
-                    let hi_codes = _mm256_srli_epi32(bytes, 4);
-
-                    let lo_mag =
-                        _mm256_permutevar8x32_ps(mag, _mm256_and_si256(lo_codes, mask_low3));
-                    let lo_sgn = _mm256_slli_epi32(_mm256_and_si256(lo_codes, mask_sign), 28);
-                    let w_lo = _mm256_xor_ps(lo_mag, _mm256_castsi256_ps(lo_sgn));
-
-                    let hi_mag =
-                        _mm256_permutevar8x32_ps(mag, _mm256_and_si256(hi_codes, mask_low3));
-                    let hi_sgn = _mm256_slli_epi32(_mm256_and_si256(hi_codes, mask_sign), 28);
-                    let w_hi = _mm256_xor_ps(hi_mag, _mm256_castsi256_ps(hi_sgn));
-
+                    let (w_lo, w_hi) = c.decode_16(prow.as_ptr().add(b * 8));
                     let ev = _mm256_loadu_ps(x_even.as_ptr().add(b * 8));
                     let od = _mm256_loadu_ps(x_odd.as_ptr().add(b * 8));
 
@@ -5113,6 +5721,161 @@ unsafe fn nvfp4_matvec_rows_avx2(
             *out = unsafe { hsum_avx2(row_acc) };
         }
     });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn nvfp4_matmat_tile_avx2<const T: usize>(
+    c: &Nvfp4ConstsAvx2,
+    dst: *mut f32,
+    codes: *const u8,
+    scales: *const u8,
+    factor: f32,
+    rows_out: usize,
+    packed_cols: usize,
+    scale_cols: usize,
+    ev_ptrs: [*const f32; T],
+    od_ptrs: [*const f32; T],
+) {
+    use std::arch::x86_64::*;
+    for r in 0..rows_out {
+        // SAFETY: caller validated bounds for `rows_out`, `packed_cols`, `scale_cols`, and `ev_ptrs`/`od_ptrs`.
+        unsafe {
+            let prow = codes.add(r * packed_cols);
+            let srow = scales.add(r * scale_cols);
+            let mut acc = [_mm256_setzero_ps(); T];
+            for b in 0..scale_cols {
+                let scale = _mm256_set1_ps(e4m3_to_f32(*srow.add(b)) * factor);
+                let (w_lo, w_hi) = c.decode_16(prow.add(b * 8));
+                let ws_lo = _mm256_mul_ps(w_lo, scale);
+                let ws_hi = _mm256_mul_ps(w_hi, scale);
+                let off = b * 8;
+                for t in 0..T {
+                    let ev = _mm256_loadu_ps(ev_ptrs[t].add(off));
+                    let od = _mm256_loadu_ps(od_ptrs[t].add(off));
+                    acc[t] = _mm256_fmadd_ps(ws_lo, ev, _mm256_fmadd_ps(ws_hi, od, acc[t]));
+                }
+            }
+            for (t, acc_t) in acc.into_iter().enumerate() {
+                *dst.add(t * rows_out + r) = hsum_avx2(acc_t);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn nvfp4_matmat_rows_avx2(
+    dst: &mut [f32],
+    codes: &[u8],
+    scales: &[u8],
+    factor: f32,
+    rows_out: usize,
+    cols: usize,
+    x: &[f32],
+    n_tok: usize,
+    x_even: &mut [f32],
+    x_odd: &mut [f32],
+) {
+    assert!(cols.is_multiple_of(16), "nvfp4 requires cols % 16 == 0");
+    let packed_cols = cols / 2;
+    let scale_cols = cols / 16;
+    let half = cols / 2;
+    assert!(dst.len() >= n_tok * rows_out);
+    assert!(codes.len() >= rows_out * packed_cols);
+    assert!(scales.len() >= rows_out * scale_cols);
+    assert!(x.len() >= n_tok * cols);
+    assert!(x_even.len() >= n_tok * half && x_odd.len() >= n_tok * half);
+
+    for slot in 0..n_tok {
+        // SAFETY: AVX2+FMA active and bounds asserted above.
+        unsafe {
+            deinterleave_x(
+                &x[slot * cols..(slot + 1) * cols],
+                &mut x_even[slot * half..(slot + 1) * half],
+                &mut x_odd[slot * half..(slot + 1) * half],
+            );
+        }
+    }
+    // SAFETY: AVX2+FMA active.
+    let c = unsafe { Nvfp4ConstsAvx2::new() };
+    let mut t0 = 0usize;
+    while t0 + 4 <= n_tok {
+        // SAFETY: `t0 + 4 <= n_tok` and bounds asserted above.
+        unsafe {
+            let ev = [
+                x_even.as_ptr().add(t0 * half),
+                x_even.as_ptr().add((t0 + 1) * half),
+                x_even.as_ptr().add((t0 + 2) * half),
+                x_even.as_ptr().add((t0 + 3) * half),
+            ];
+            let od = [
+                x_odd.as_ptr().add(t0 * half),
+                x_odd.as_ptr().add((t0 + 1) * half),
+                x_odd.as_ptr().add((t0 + 2) * half),
+                x_odd.as_ptr().add((t0 + 3) * half),
+            ];
+            nvfp4_matmat_tile_avx2(
+                &c,
+                dst.as_mut_ptr().add(t0 * rows_out),
+                codes.as_ptr(),
+                scales.as_ptr(),
+                factor,
+                rows_out,
+                packed_cols,
+                scale_cols,
+                ev,
+                od,
+            );
+        }
+        t0 += 4;
+    }
+    if t0 + 2 <= n_tok {
+        // SAFETY: `t0 + 2 <= n_tok` and bounds asserted above.
+        unsafe {
+            let ev = [
+                x_even.as_ptr().add(t0 * half),
+                x_even.as_ptr().add((t0 + 1) * half),
+            ];
+            let od = [
+                x_odd.as_ptr().add(t0 * half),
+                x_odd.as_ptr().add((t0 + 1) * half),
+            ];
+            nvfp4_matmat_tile_avx2(
+                &c,
+                dst.as_mut_ptr().add(t0 * rows_out),
+                codes.as_ptr(),
+                scales.as_ptr(),
+                factor,
+                rows_out,
+                packed_cols,
+                scale_cols,
+                ev,
+                od,
+            );
+        }
+        t0 += 2;
+    }
+    if t0 < n_tok {
+        // SAFETY: `t0 < n_tok` and bounds asserted above.
+        unsafe {
+            nvfp4_matmat_tile_avx2(
+                &c,
+                dst.as_mut_ptr().add(t0 * rows_out),
+                codes.as_ptr(),
+                scales.as_ptr(),
+                factor,
+                rows_out,
+                packed_cols,
+                scale_cols,
+                [x_even.as_ptr().add(t0 * half)],
+                [x_odd.as_ptr().add(t0 * half)],
+            );
+        }
+    }
 }
 
 /// Splits `cols` activations into the even and odd column halves the NVFP4
@@ -5154,6 +5917,59 @@ unsafe fn deinterleave_x(x: &[f32], even: &mut [f32], odd: &mut [f32]) {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct E4m3ConstsAvx2 {
+    mask_sign: std::arch::x86_64::__m256i,
+    mask_abs: std::arch::x86_64::__m256i,
+    exp_bias: std::arch::x86_64::__m256i,
+    sub_thresh: std::arch::x86_64::__m256i,
+    nan_code: std::arch::x86_64::__m256i,
+    sub_scale: std::arch::x86_64::__m256,
+    nan_val: std::arch::x86_64::__m256,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl E4m3ConstsAvx2 {
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn new() -> Self {
+        use std::arch::x86_64::*;
+        Self {
+            mask_sign: _mm256_set1_epi32(0x80),
+            mask_abs: _mm256_set1_epi32(0x7F),
+            exp_bias: _mm256_set1_epi32(120 << 23),
+            sub_thresh: _mm256_set1_epi32(8),
+            nan_code: _mm256_set1_epi32(0x7F),
+            sub_scale: _mm256_set1_ps(1.0 / 512.0),
+            nan_val: _mm256_set1_ps(f32::NAN),
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn decode_8(&self, p_ptr: *const u8) -> std::arch::x86_64::__m256 {
+        use std::arch::x86_64::*;
+        // SAFETY: caller guarantees `p_ptr` reads 8 valid bytes under AVX2+FMA.
+        unsafe {
+            let bytes = _mm256_cvtepu8_epi32(_mm_loadl_epi64(p_ptr.cast()));
+            let sign = _mm256_slli_epi32(_mm256_and_si256(bytes, self.mask_sign), 24);
+            let abs = _mm256_and_si256(bytes, self.mask_abs);
+            let norm_bits = _mm256_add_epi32(_mm256_slli_epi32(abs, 20), self.exp_bias);
+            let sub_f = _mm256_mul_ps(_mm256_cvtepi32_ps(abs), self.sub_scale);
+            let is_sub = _mm256_cmpgt_epi32(self.sub_thresh, abs);
+            let mut mag_f = _mm256_blendv_ps(
+                _mm256_castsi256_ps(norm_bits),
+                sub_f,
+                _mm256_castsi256_ps(is_sub),
+            );
+            let is_nan = _mm256_cmpeq_epi32(abs, self.nan_code);
+            mag_f = _mm256_blendv_ps(mag_f, self.nan_val, _mm256_castsi256_ps(is_nan));
+            _mm256_or_ps(mag_f, _mm256_castsi256_ps(sign))
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn mxfp8_matvec_rows_avx2(
     dst: &mut [f32],
@@ -5164,13 +5980,8 @@ unsafe fn mxfp8_matvec_rows_avx2(
 ) {
     use std::arch::x86_64::*;
     let scale_cols = cols / 32;
-    let mask_sign = _mm256_set1_epi32(0x80);
-    let mask_abs = _mm256_set1_epi32(0x7F);
-    let exp_bias = _mm256_set1_epi32(120 << 23);
-    let sub_thresh = _mm256_set1_epi32(8);
-    let nan_code = _mm256_set1_epi32(0x7F);
-    let sub_scale = _mm256_set1_ps(1.0 / 512.0);
-    let nan_val = _mm256_set1_ps(f32::NAN);
+    // SAFETY: AVX2+FMA active on this function.
+    let c = unsafe { E4m3ConstsAvx2::new() };
 
     for (r, out) in dst.iter_mut().enumerate() {
         let prow = &codes[r * cols..(r + 1) * cols];
@@ -5183,21 +5994,7 @@ unsafe fn mxfp8_matvec_rows_avx2(
                 let off = b * 32 + chunk * 8;
                 // SAFETY: `off + 8 <= cols`.
                 unsafe {
-                    let bytes =
-                        _mm256_cvtepu8_epi32(_mm_loadl_epi64(prow.as_ptr().add(off).cast()));
-                    let sign = _mm256_slli_epi32(_mm256_and_si256(bytes, mask_sign), 24);
-                    let abs = _mm256_and_si256(bytes, mask_abs);
-                    let norm_bits = _mm256_add_epi32(_mm256_slli_epi32(abs, 20), exp_bias);
-                    let sub_f = _mm256_mul_ps(_mm256_cvtepi32_ps(abs), sub_scale);
-                    let is_sub = _mm256_cmpgt_epi32(sub_thresh, abs);
-                    let mut mag_f = _mm256_blendv_ps(
-                        _mm256_castsi256_ps(norm_bits),
-                        sub_f,
-                        _mm256_castsi256_ps(is_sub),
-                    );
-                    let is_nan = _mm256_cmpeq_epi32(abs, nan_code);
-                    mag_f = _mm256_blendv_ps(mag_f, nan_val, _mm256_castsi256_ps(is_nan));
-                    let w = _mm256_or_ps(mag_f, _mm256_castsi256_ps(sign));
+                    let w = c.decode_8(prow.as_ptr().add(off));
                     let xv = _mm256_loadu_ps(x.as_ptr().add(off));
                     block_acc = _mm256_fmadd_ps(w, xv, block_acc);
                 }
@@ -5206,6 +6003,121 @@ unsafe fn mxfp8_matvec_rows_avx2(
         }
         // SAFETY: `hsum_avx2` requires AVX2+FMA, active on this function.
         *out = unsafe { hsum_avx2(row_acc) };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn mxfp8_matmat_tile_avx2<const T: usize>(
+    c: &E4m3ConstsAvx2,
+    dst: *mut f32,
+    codes: *const u8,
+    scales: *const u8,
+    rows_out: usize,
+    cols: usize,
+    scale_cols: usize,
+    x_ptrs: [*const f32; T],
+) {
+    use std::arch::x86_64::*;
+    for r in 0..rows_out {
+        // SAFETY: caller validated bounds for `rows_out`, `cols`, `scale_cols`, and `x_ptrs`.
+        unsafe {
+            let prow = codes.add(r * cols);
+            let srow = scales.add(r * scale_cols);
+            let mut acc = [_mm256_setzero_ps(); T];
+            for b in 0..scale_cols {
+                let scale = _mm256_set1_ps(e8m0_to_f32(*srow.add(b)));
+                for chunk in 0..4 {
+                    let off = b * 32 + chunk * 8;
+                    let w = c.decode_8(prow.add(off));
+                    let ws = _mm256_mul_ps(w, scale);
+                    for t in 0..T {
+                        let xv = _mm256_loadu_ps(x_ptrs[t].add(off));
+                        acc[t] = _mm256_fmadd_ps(ws, xv, acc[t]);
+                    }
+                }
+            }
+            for (t, acc_t) in acc.into_iter().enumerate() {
+                *dst.add(t * rows_out + r) = hsum_avx2(acc_t);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mxfp8_matmat_rows_avx2(
+    dst: &mut [f32],
+    codes: &[u8],
+    scales: &[u8],
+    rows_out: usize,
+    cols: usize,
+    x: &[f32],
+    n_tok: usize,
+) {
+    assert!(cols.is_multiple_of(32), "mxfp8 requires cols % 32 == 0");
+    let scale_cols = cols / 32;
+    assert!(dst.len() >= n_tok * rows_out);
+    assert!(codes.len() >= rows_out * cols);
+    assert!(scales.len() >= rows_out * scale_cols);
+    assert!(x.len() >= n_tok * cols);
+
+    // SAFETY: AVX2+FMA active on this function.
+    let c = unsafe { E4m3ConstsAvx2::new() };
+    let mut t0 = 0usize;
+    while t0 + 4 <= n_tok {
+        // SAFETY: `t0 + 4 <= n_tok` and bounds asserted above.
+        unsafe {
+            mxfp8_matmat_tile_avx2(
+                &c,
+                dst.as_mut_ptr().add(t0 * rows_out),
+                codes.as_ptr(),
+                scales.as_ptr(),
+                rows_out,
+                cols,
+                scale_cols,
+                [
+                    x.as_ptr().add(t0 * cols),
+                    x.as_ptr().add((t0 + 1) * cols),
+                    x.as_ptr().add((t0 + 2) * cols),
+                    x.as_ptr().add((t0 + 3) * cols),
+                ],
+            );
+        }
+        t0 += 4;
+    }
+    if t0 + 2 <= n_tok {
+        // SAFETY: `t0 + 2 <= n_tok` and bounds asserted above.
+        unsafe {
+            mxfp8_matmat_tile_avx2(
+                &c,
+                dst.as_mut_ptr().add(t0 * rows_out),
+                codes.as_ptr(),
+                scales.as_ptr(),
+                rows_out,
+                cols,
+                scale_cols,
+                [x.as_ptr().add(t0 * cols), x.as_ptr().add((t0 + 1) * cols)],
+            );
+        }
+        t0 += 2;
+    }
+    if t0 < n_tok {
+        // SAFETY: `t0 < n_tok` and bounds asserted above.
+        unsafe {
+            mxfp8_matmat_tile_avx2(
+                &c,
+                dst.as_mut_ptr().add(t0 * rows_out),
+                codes.as_ptr(),
+                scales.as_ptr(),
+                rows_out,
+                cols,
+                scale_cols,
+                [x.as_ptr().add(t0 * cols)],
+            );
+        }
     }
 }
 

@@ -255,17 +255,16 @@ Match the prompt lengths and use the same GPU. Flash attention on, all layers
 offloaded:
 
 ```sh
-/work/ai/llama.cpp/build/bin/llama-bench -m model.gguf -ngl 99 -fa 1 \
+llama-bench -m model.gguf -ngl 99 -fa 1 \
   -p 173,1730 -n 128 -r 3
 nsys profile -o llama -f true --stats=false \
-  /work/ai/llama.cpp/build/bin/llama-bench -m model.gguf -ngl 99 -fa 1 \
+  llama-bench -m model.gguf -ngl 99 -fa 1 \
   -p 1730 -n 0 -r 1
 nsys stats -r cuda_gpu_kern_sum llama.nsys-rep
 ```
 
-The llama.cpp checkout is `/work/ai/llama.cpp` on helix and
-`/mnt/ai_models/llama.cpp` on carina. `llama-bench` runs one warm-up pass, so its
-kernel counts are those of two prefills. Divide by two before comparing.
+`llama-bench` runs one warm-up pass, so its kernel counts are those of two
+prefills. Divide by two before comparing.
 
 For a CPU baseline from a CUDA build, `-ngl 0` is not enough: prefill is still
 offloaded to the GPU. Add `-nopo 1` (`--no-op-offload 1`) or use a CPU-only

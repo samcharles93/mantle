@@ -353,6 +353,13 @@ pub(crate) fn record(name: &str, x: &[f32]) {
     });
 }
 
+/// True when an activation capture session is active on this thread.
+pub(crate) fn is_active() -> bool {
+    RECORDER
+        .try_with(|cell| cell.borrow().is_some())
+        .unwrap_or(false)
+}
+
 /// True when a capture is open and `name` still needs off-route rows: it has no
 /// routed row and its off-route rows are below the limit. The MoE block asks
 /// before running an expert the router passed over, so the extra work stops

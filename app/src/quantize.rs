@@ -209,6 +209,11 @@ pub struct QuantizeArgs {
     /// Omit the 0x0108 AuxData integrity manifest
     #[arg(long = "no-integrity")]
     pub no_integrity: bool,
+
+    /// Embed or replace tokenizer sections from this directory (or its
+    /// `tokenizer-compat/` fallback)
+    #[arg(long = "tokenizer-dir")]
+    pub tokenizer_dir: Option<PathBuf>,
 }
 
 /// Runs `mantle quantize`.
@@ -298,6 +303,7 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
         calibration,
         progress: PROGRESS,
         include_integrity: !args.no_integrity,
+        tokenizer_dir: args.tokenizer_dir,
     };
     run_quantize(&opts)
 }
@@ -1126,6 +1132,7 @@ struct QuantizeOptions {
     calibration: Option<crate::importance::Calibration>,
     progress: usize,
     include_integrity: bool,
+    tokenizer_dir: Option<PathBuf>,
 }
 
 impl QuantizeOptions {
@@ -1185,7 +1192,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
     }
 
     let prior_provenance = read_integrity_metadata(&file).ok().and_then(|(_, p)| p);
-    let chat_template_sha256 = extract_chat_template_sha256(&file);
+    let mut chat_template_sha256 = extract_chat_template_sha256(&file);
 
     for section in file.sections() {
         match section.ty {
@@ -1195,6 +1202,14 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
             | SectionType::AUX_DATA => {
                 continue;
             }
+            SectionType::TOKENIZER_JSON
+            | SectionType::TOKENIZER_CONFIG_JSON
+            | SectionType::VOCAB_JSON
+            | SectionType::MERGES_TXT
+                if opts.tokenizer_dir.is_some() =>
+            {
+                continue;
+            }
             _ => {
                 let data = file.read_section(section).map_err(|_| {
                     QuantizeError::invalid("quantize: failed to read section payload")
@@ -1202,6 +1217,10 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
                 writer.write_section(section.ty, section.version, &data)?;
             }
         }
+    }
+    if let Some(dir) = &opts.tokenizer_dir {
+        chat_template_sha256 = crate::pack::write_tokenizer_sections_from_dir(&mut writer, dir)
+            .map_err(|err| QuantizeError::invalid(format!("quantize: {err}")))?;
     }
 
     let mut records: Vec<TensorIndexRecord> = Vec::with_capacity(names.len());
@@ -1839,6 +1858,7 @@ mod tests {
             act_order: false,
             budget_bytes: None,
             no_integrity: false,
+            tokenizer_dir: None,
         })
         .expect("quantize rank3 native experts");
 
@@ -1940,6 +1960,7 @@ mod tests {
             act_order: false,
             budget_bytes: None,
             no_integrity: false,
+            tokenizer_dir: None,
         })
         .expect("quantize preserves conv kernel");
 
@@ -2094,6 +2115,7 @@ mod tests {
                 act_order: false,
                 budget_bytes: None,
                 no_integrity: true,
+                tokenizer_dir: None,
             })
             .map(|()| {
                 let file = mcf::File::map(&dst).expect("open dst");
@@ -2202,6 +2224,7 @@ mod tests {
                 act_order: false,
                 budget_bytes: None,
                 no_integrity: false,
+                tokenizer_dir: None,
             })
             .unwrap_or_else(|err| panic!("quantize {method}: {err}"));
             let out = mcf::File::map(&dst).expect("open dst");
@@ -2244,6 +2267,7 @@ mod tests {
             act_order: false,
             budget_bytes: None,
             no_integrity: false,
+            tokenizer_dir: None,
         })
     }
 
@@ -2302,6 +2326,68 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains("partial"))
             .collect();
         assert!(leftovers.is_empty(), "temporary file removed");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tokenizer_dir_embeds_and_replaces_tokenizer_sections() {
+        let dir = std::env::temp_dir().join(format!("mantle-q-tokdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tok_dir = dir.join("tok");
+        std::fs::create_dir_all(&tok_dir).expect("mkdir");
+        let src = write_bf16_source(&dir);
+        let coded = dir.join("coded.mcf");
+        quantize_with(&src, &coded, "nq4-32", None).expect("encode");
+
+        std::fs::write(tok_dir.join("tokenizer.json"), br#"{"version":"1.0"}"#).expect("tok");
+        std::fs::write(
+            tok_dir.join("tokenizer_config.json"),
+            br#"{"eos_token":"</s>"}"#,
+        )
+        .expect("cfg");
+        std::fs::write(tok_dir.join("chat_template.jinja"), b"{{ messages }}").expect("tpl");
+
+        let out = dir.join("with-tok.mcf");
+        run(QuantizeArgs {
+            input_pos: None,
+            input: Some(coded.clone()),
+            output_pos: None,
+            output: Some(out.clone()),
+            method: "keep".to_string(),
+            recipe: "uniform".to_string(),
+            min_clip: None,
+            max_clip: None,
+            assignments: None,
+            codebooks: None,
+            importance: None,
+            calibration: None,
+            damp: mcf::DEFAULT_DAMP,
+            act_order: false,
+            budget_bytes: None,
+            no_integrity: false,
+            tokenizer_dir: Some(tok_dir),
+        })
+        .expect("quantize with tokenizer dir");
+
+        let file = mcf::File::open(&out).expect("open");
+        assert_eq!(
+            file.read_section(file.section(SectionType::TOKENIZER_JSON).expect("tok sec"))
+                .expect("tok data"),
+            br#"{"version":"1.0"}"#
+        );
+        let cfg: serde_json::Value = serde_json::from_slice(
+            &file
+                .read_section(
+                    file.section(SectionType::TOKENIZER_CONFIG_JSON)
+                        .expect("cfg sec"),
+                )
+                .expect("cfg data"),
+        )
+        .expect("parse cfg");
+        assert_eq!(cfg["chat_template"], "{{ messages }}");
+        let verify = mcf::verify_container(&file, mcf::VerifyMode::Full).expect("verify passes");
+        assert_eq!(verify.status, mcf::IntegrityStatus::VerifiedFull);
+        assert_eq!(only_tensor(&coded), only_tensor(&out));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

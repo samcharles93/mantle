@@ -10,8 +10,8 @@ use mantle_cuda::{
     AttentionBiasInputs, AttentionSplits, Cuda, DeviceModel, DeviceOptions,
     attention_batch_mixed_biased, attention_decode_mixed_biased, block_residual_multi,
     causal_short_conv_dynamic, causal_short_conv_static, l2_clip_headwise, log_scale_positions,
-    mul_sigmoid, rms0_concat_pair, rms0_headwise, store_kv_pairs_f16, tanh_gated_blend,
-    tanh_gated_blend_in_place,
+    mul_sigmoid, rms0_concat_pair, rms0_headwise, store_kv_pairs_f16, store_kv_q8_rows,
+    tanh_gated_blend, tanh_gated_blend_in_place,
 };
 use mantle_engine::generate::Model as _;
 use mantle_engine::inkling::InklingModel;
@@ -555,4 +555,133 @@ fn looped_block_residual_device_matches_cpu_across_passes() {
             "passes={passes}: decode after chunked prefill diverged"
         );
     }
+}
+
+#[test]
+fn batched_q8_kv_store_and_biased_attention_matches_cpu() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+
+    let n_head = 4usize;
+    let kv_heads = 2usize;
+    let hdim = 32usize;
+    let kv_stride = kv_heads * hdim;
+    let blocks_per_row = kv_stride / 32;
+    let d_rel = 4usize;
+    let extent = 12usize;
+    let cache_len = 16usize;
+    let seq = 8usize;
+    let scale = 1.0 / (hdim as f32).sqrt();
+
+    let qs = det_vec(seq * n_head * hdim, 41);
+    let ks = det_vec(seq * kv_stride, 53);
+    let vs = det_vec(seq * kv_stride, 59);
+    let sinks = det_vec(seq * n_head, 67);
+    let rel_states = det_vec(seq * n_head * d_rel, 71);
+    let rel_proj = det_vec(d_rel * extent, 73);
+
+    let mut cpu_out = vec![0.0f32; seq * n_head * hdim];
+    let mut scores = vec![0.0f32; seq];
+    for pos in 0..seq {
+        cached_attention(
+            &mut cpu_out[pos * n_head * hdim..(pos + 1) * n_head * hdim],
+            CachedAttentionInputs {
+                query: &qs[pos * n_head * hdim..(pos + 1) * n_head * hdim],
+                keys: &ks[..(pos + 1) * kv_stride],
+                values: &vs[..(pos + 1) * kv_stride],
+                sinks: Some(&sinks[pos * n_head..(pos + 1) * n_head]),
+                bias: Some((
+                    &rel_states[pos * n_head * d_rel..(pos + 1) * n_head * d_rel],
+                    &rel_proj,
+                    d_rel,
+                )),
+            },
+            &mut scores[..pos + 1],
+            CachedAttentionGeometry {
+                heads: n_head,
+                kv_heads,
+                head_dim: hdim,
+                position: pos,
+                count: 1,
+                mask: AttentionMask::Causal,
+                scaling: scale,
+            },
+        )
+        .expect("cpu q8 biased attention");
+    }
+
+    let d_q = cuda.alloc_from(&qs).expect("d_q");
+    let d_k = cuda.alloc_from(&ks).expect("d_k");
+    let d_v = cuda.alloc_from(&vs).expect("d_v");
+    let mut d_cache_k = cuda.alloc_i8(cache_len * kv_stride).expect("k_q8");
+    let mut d_cache_ks = cuda.alloc_f32(cache_len * blocks_per_row).expect("k_sc");
+    let mut d_cache_v = cuda.alloc_i8(cache_len * kv_stride).expect("v_q8");
+    let mut d_cache_vs = cuda.alloc_f32(cache_len * blocks_per_row).expect("v_sc");
+    store_kv_q8_rows(
+        &cuda,
+        &mut d_cache_k,
+        &mut d_cache_ks,
+        &mut d_cache_v,
+        &mut d_cache_vs,
+        &d_k,
+        &d_v,
+        0,
+        0,
+        seq,
+        kv_stride,
+        blocks_per_row,
+        cache_len,
+    )
+    .expect("store_kv_q8_rows");
+
+    let d_sinks = cuda.alloc_from(&sinks).expect("d_sinks");
+    let d_rel_buf = cuda.alloc_from(&rel_states).expect("d_rel");
+    let d_proj = cuda.alloc_from(&rel_proj).expect("d_proj");
+    let mut d_attn_out = cuda.alloc_f32(seq * n_head * hdim).expect("d_attn_out");
+    let extras = AttentionBiasInputs {
+        sinks: Some(&d_sinks),
+        rel_bias: Some((&d_rel_buf, &d_proj, d_rel, extent)),
+    };
+    attention_batch_mixed_biased(
+        &cuda,
+        &d_q,
+        &mut d_attn_out,
+        None,
+        None,
+        Some(&d_cache_k),
+        Some(&d_cache_v),
+        Some(&d_cache_ks),
+        Some(&d_cache_vs),
+        true,
+        true,
+        seq,
+        0,
+        kv_stride,
+        hdim,
+        n_head,
+        kv_heads,
+        cache_len,
+        blocks_per_row,
+        scale,
+        0.0,
+        0,
+        false,
+        extras,
+    )
+    .expect("gpu batched q8 biased attention");
+
+    let mut gpu_out = vec![0.0f32; seq * n_head * hdim];
+    d_attn_out.download(&cuda, &mut gpu_out).expect("download");
+    let row_elems = n_head * hdim;
+    let rel = relative(&gpu_out, &cpu_out);
+    let wrong = relative(
+        &gpu_out[(seq - 1) * row_elems..],
+        &cpu_out[(seq - 2) * row_elems..(seq - 1) * row_elems],
+    );
+    eprintln!("batched q8 biased attn: rel {rel:.2e}, wrong pos {wrong:.2e}");
+    assert!(rel < 1e-2, "batched q8 biased attn residual {rel:.2e}");
+    assert!(wrong > 20.0 * rel.max(1e-4));
 }

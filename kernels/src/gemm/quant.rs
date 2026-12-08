@@ -997,6 +997,46 @@ pub fn matmat_quant_serial(dst: &mut [f32], w: &QuantMat<'_>, x: &[f32], n: usiz
     matmat_quant_impl(dst, w, x, n, true)
 }
 
+/// Serial [`matmat_quant`] restricted to contiguous weight rows
+/// `row0..row0 + row_count`, writing `[n, row_count]` row-major.
+///
+/// Used by grouped MoE prefill so each worker processes one active expert's row
+/// slice on a stack without spawning nested parallel work or re-decoding the
+/// expert weights per token.
+///
+/// # Panics
+///
+/// Panics on out-of-range rows, insufficient buffers, or unsupported layout.
+pub fn matmat_quant_rows_serial(
+    dst: &mut [f32],
+    w: &QuantMat<'_>,
+    row0: usize,
+    row_count: usize,
+    x: &[f32],
+    n: usize,
+) {
+    if w.rows == 0 || w.cols == 0 || n == 0 || row_count == 0 {
+        return;
+    }
+    assert!(
+        can_batch_quant(w),
+        "matmat: MatMatQuant needs a cached int8 or packed 4-bit quant weight on an AVX2 host"
+    );
+    let row1 = row0.checked_add(row_count).expect("row range overflow");
+    assert!(row1 <= w.rows, "matmat row range past matrix");
+    assert!(
+        dst.len() >= n * row_count && x.len() >= n * w.cols,
+        "matmat shape mismatch"
+    );
+    let blocks = w.cols / 32;
+    let mut needs = Needs::for_weight(w);
+    if needs.repacked && (!row0.is_multiple_of(8) || !row_count.is_multiple_of(8)) {
+        needs.packed = true;
+    }
+    let tables = ActivationTables::build(x, n, blocks, needs, false);
+    matmat_quant_range(dst, row_count, w, &tables, n, row0, row1);
+}
+
 /// Computes a packed Q4, K4 or GQ4 decode matvec. The optional 8-row repack
 /// changes only the integer dot products, not the order of the float fold.
 pub fn matvec_packed4(dst: &mut [f32], w: &QuantMat<'_>, x: &[f32]) -> Result<(), String> {
@@ -3625,5 +3665,90 @@ mod tests {
             .sum::<f32>()
             / want[..cols].iter().map(|v| v.abs()).sum::<f32>();
         assert!(off > 0.5, "misreading nq4 as gq4 only moves the row {off}");
+    }
+
+    #[test]
+    fn matmat_quant_rows_serial_matches_nq4_matvec_and_whole_slice() {
+        if !cpu::features().avx2 {
+            return;
+        }
+        let experts = 3usize;
+        let rows = 16usize;
+        let cols = 64usize;
+        let values: Vec<f32> = (0..experts * rows * cols)
+            .map(|i| (((i * 29 + 7) % 101) as f32 / 50.0 - 1.0) * 0.4)
+            .collect();
+        let (dtype, stack_raw) =
+            mcf::encode_nq_tensor(&values, experts * rows, cols, 32).expect("encode nq4 stack");
+        let stack = QuantMat {
+            rows: experts * rows,
+            cols,
+            dtype,
+            raw: &stack_raw,
+            cache: None,
+            packed4x8: None,
+        };
+        assert!(can_batch_quant(&stack));
+
+        let expert = 1usize;
+        let slice_vals = &values[expert * rows * cols..(expert + 1) * rows * cols];
+        let (_, slice_raw) =
+            mcf::encode_nq_tensor(slice_vals, rows, cols, 32).expect("encode nq4 slice");
+        let slice_w = QuantMat {
+            rows,
+            cols,
+            dtype,
+            raw: &slice_raw,
+            cache: None,
+            packed4x8: None,
+        };
+        let nq4 = raw_nq4(&slice_w).expect("raw_nq4");
+
+        for n in [1usize, 3, 4, 7, 12] {
+            let x: Vec<f32> = (0..n * cols)
+                .map(|i| ((i * 17 + 3) % 73) as f32 / 36.0 - 1.0)
+                .collect();
+            let mut got = vec![0.0f32; n * rows];
+            matmat_quant_rows_serial(&mut got, &stack, expert * rows, rows, &x, n);
+
+            let mut exact_slice = vec![0.0f32; n * rows];
+            matmat_quant_serial(&mut exact_slice, &slice_w, &x, n);
+            assert_eq!(got, exact_slice, "n={n}: sliced output must equal alone");
+
+            let blocks = cols / 32;
+            let mut q16 = vec![0i16; cols];
+            let mut scales = vec![0.0f32; blocks];
+            let mut row_out = vec![0.0f32; rows];
+            for t in 0..n {
+                quantize_activation_blocks(
+                    &x[t * cols..(t + 1) * cols],
+                    blocks,
+                    &mut scales,
+                    QuantOutputs {
+                        q16: Some(&mut q16),
+                        ..Default::default()
+                    },
+                );
+                let qv = crate::quant::QuantVec {
+                    q16: &q16,
+                    scales: &scales,
+                };
+                crate::quant::matvec_nq4(&mut row_out, &nq4, blocks, &qv, cols);
+                let scale = row_out
+                    .iter()
+                    .fold(0.0f32, |m, v| m.max(v.abs()))
+                    .max(1e-30);
+                let diff = got[t * rows..(t + 1) * rows]
+                    .iter()
+                    .zip(&row_out)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    diff / scale < 5e-3,
+                    "n={n} t={t}: rel diff {:.3e} against matvec_nq4",
+                    diff / scale
+                );
+            }
+        }
     }
 }

@@ -567,6 +567,26 @@ fn supported_weight(w: &WeightRef<'_>) -> bool {
     }
 }
 
+fn validate_gemm_wt(cfg: &GemmConfig, c: &MatMut<'_>, a: &MatRef<'_>, w: &WeightRef<'_>) {
+    assert!(
+        a.cols == w.cols() && c.rows == a.rows && c.cols == w.rows(),
+        "gemm: dimension mismatch (want A[m,k] * W[n,k]^T -> C[m,n])"
+    );
+    assert!(
+        supported_weight(w),
+        "gemm: GemmParWT supports f32/f16/bf16 weights only (got quint8 style Raw storage)"
+    );
+    if c.rows == 0 || c.cols == 0 {
+        return;
+    }
+    check_tiles(cfg);
+    check_mat(a.data, a.rows, a.cols, a.stride, "gemm A");
+    check_mat(c.data, c.rows, c.cols, c.stride, "gemm C");
+    if let WeightRef::F32(m) = w {
+        check_mat(m.data, m.rows, m.cols, m.stride, "gemm W");
+    }
+}
+
 /// `GemmParWT`: `C = alpha*A*Wᵀ + beta*C`, with `A [m,k]`, `W [n,k]`, `C
 /// [m,n]`.
 ///
@@ -587,22 +607,9 @@ pub fn gemm_par_wt(
     beta: f32,
     workers: isize,
 ) {
-    assert!(
-        a.cols == w.cols() && c.rows == a.rows && c.cols == w.rows(),
-        "gemm: dimension mismatch (want A[m,k] * W[n,k]^T -> C[m,n])"
-    );
-    assert!(
-        supported_weight(w),
-        "gemm: GemmParWT supports f32/f16/bf16 weights only (got quint8 style Raw storage)"
-    );
+    validate_gemm_wt(&cfg, c, a, w);
     if c.rows == 0 || c.cols == 0 {
         return;
-    }
-    check_tiles(&cfg);
-    check_mat(a.data, a.rows, a.cols, a.stride, "gemm A");
-    check_mat(c.data, c.rows, c.cols, c.stride, "gemm C");
-    if let WeightRef::F32(m) = w {
-        check_mat(m.data, m.rows, m.cols, m.stride, "gemm W");
     }
     let mut cfg = cfg;
     cfg.b_transposed = true;
@@ -660,6 +667,32 @@ pub fn gemm_par_wt(
                 .copy_from_slice(&buf[i * width..(i + 1) * width]);
         }
     }
+}
+
+/// Serial form of [`gemm_par_wt`]: runs directly on the calling thread without
+/// spawning Rayon tasks or allocating an output copy, for callers (like grouped
+/// MoE prefill) that already parallelize across experts.
+pub fn gemm_wt_serial(
+    cfg: GemmConfig,
+    c: &mut MatMut<'_>,
+    a: &MatRef<'_>,
+    w: &WeightRef<'_>,
+    alpha: f32,
+    beta: f32,
+) {
+    validate_gemm_wt(&cfg, c, a, w);
+    if c.rows == 0 || c.cols == 0 {
+        return;
+    }
+    let mut cfg = cfg;
+    cfg.b_transposed = true;
+    if cfg.tile_k == 0 || cfg.tile_n == 0 || !cpu::features().avx2 || alpha != 1.0 {
+        gemm_serial_wt(&cfg, c, a, w, alpha, beta);
+        return;
+    }
+    scale_rows_beta(c, 0, c.rows, beta);
+    let mut pack_b = vec![0.0f32; MAX_TILE_K * MAX_TILE_N];
+    gemm_range_cols_wt(&cfg, c, a, w, 0, c.cols, 0, &mut pack_b);
 }
 
 fn scale_rows_beta(c: &mut MatMut<'_>, rs: usize, re: usize, beta: f32) {
@@ -1583,6 +1616,124 @@ mod tests {
         }
         for (x, y) in c.iter().zip(&want) {
             assert_eq!(x.to_bits(), y.to_bits());
+        }
+    }
+
+    #[test]
+    fn gemm_wt_serial_matches_gemm_par_wt() {
+        let (k, n) = (73usize, 41usize);
+        let f16_vals: [u16; 8] = [
+            0x3C00, 0xBC00, 0x3800, 0xB800, 0x4000, 0xC000, 0x3E00, 0x3400,
+        ];
+        let mut w_f32 = mat(n, k, 0.4);
+        let mut w_bf16_bytes = Vec::with_capacity(n * k * 2);
+        let mut w_f16_bytes = Vec::with_capacity(n * k * 2);
+        for (idx, val) in w_f32.iter_mut().enumerate() {
+            let b = ((val.to_bits() + 0x7FFF) >> 16) as u16;
+            *val = bf16_to_f32(b);
+            w_bf16_bytes.extend_from_slice(&b.to_le_bytes());
+            w_f16_bytes.extend_from_slice(&f16_vals[idx % f16_vals.len()].to_le_bytes());
+        }
+        let wrong_a = mat(35, k, 1.9);
+
+        for &m in &[1usize, 3, 17, 35] {
+            let a = mat(m, k, 0.25);
+            let av = MatRef {
+                rows: m,
+                cols: k,
+                stride: k,
+                data: &a,
+            };
+            let cfg = select_gemm_config(m, k, n);
+            for &beta in &[0.0f32, 0.5] {
+                for dtype in [DType::F32, DType::BF16, DType::F16] {
+                    let wv = match dtype {
+                        DType::F32 => WeightRef::F32(MatRef {
+                            rows: n,
+                            cols: k,
+                            stride: k,
+                            data: &w_f32,
+                        }),
+                        DType::BF16 => WeightRef::Raw {
+                            rows: n,
+                            cols: k,
+                            stride: k,
+                            dtype,
+                            raw: &w_bf16_bytes,
+                        },
+                        DType::F16 => WeightRef::Raw {
+                            rows: n,
+                            cols: k,
+                            stride: k,
+                            dtype,
+                            raw: &w_f16_bytes,
+                        },
+                        _ => unreachable!(),
+                    };
+                    let mut c_par = mat(m, n, 0.9);
+                    let mut c_ser = c_par.clone();
+                    let mut c_wrong = c_par.clone();
+                    gemm_par_wt(
+                        cfg,
+                        &mut MatMut {
+                            rows: m,
+                            cols: n,
+                            stride: n,
+                            data: &mut c_par,
+                        },
+                        &av,
+                        &wv,
+                        1.0,
+                        beta,
+                        4,
+                    );
+                    gemm_wt_serial(
+                        cfg,
+                        &mut MatMut {
+                            rows: m,
+                            cols: n,
+                            stride: n,
+                            data: &mut c_ser,
+                        },
+                        &av,
+                        &wv,
+                        1.0,
+                        beta,
+                    );
+                    gemm_wt_serial(
+                        cfg,
+                        &mut MatMut {
+                            rows: m,
+                            cols: n,
+                            stride: n,
+                            data: &mut c_wrong,
+                        },
+                        &MatRef {
+                            rows: m,
+                            cols: k,
+                            stride: k,
+                            data: &wrong_a[..m * k],
+                        },
+                        &wv,
+                        1.0,
+                        beta,
+                    );
+                    let max_diff = c_ser
+                        .iter()
+                        .zip(&c_par)
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0f32, f32::max);
+                    let wrong_diff = c_wrong
+                        .iter()
+                        .zip(&c_par)
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_diff < 1e-6 && wrong_diff > 1.0,
+                        "{dtype:?} m={m} beta={beta}: max_diff={max_diff} wrong_diff={wrong_diff}"
+                    );
+                }
+            }
         }
     }
 }

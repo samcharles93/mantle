@@ -138,6 +138,7 @@ unsafe extern "C" {
         head_dim: i32,
         n_heads: i32,
         norm_before_gate: i32,
+        sigmoid_gate: i32,
         stream: CudaStream,
     ) -> i32;
     pub(crate) fn mantleCudaAddVectorsF32(
@@ -158,6 +159,85 @@ unsafe extern "C" {
         data: *mut f32,
         scale: f32,
         n: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaRepeatStreamsF32(
+        dst: *mut f32,
+        src: *const f32,
+        hidden: i32,
+        streams: i32,
+        n_rows: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaRMSNormGroupedF32(
+        out: *mut f32,
+        x: *const f32,
+        weight: *const f32,
+        eps: f32,
+        hidden: i32,
+        streams: i32,
+        n_rows: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaStreamMixActivationF32(
+        down: *mut f32,
+        rank: i32,
+        streams: i32,
+        n_rows: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaStreamMixReduceF32(
+        mixed: *mut f32,
+        up: *const f32,
+        normed: *const f32,
+        hidden: i32,
+        streams: i32,
+        n_rows: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaStreamInjectWeightsF32(
+        logits: *mut f32,
+        streams: i32,
+        n_rows: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaStreamWriteBackF32(
+        state: *mut f32,
+        out: *const f32,
+        inject: *const f32,
+        hidden: i32,
+        streams: i32,
+        n_rows: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaNgramGateValueF32(
+        gated: *mut f32,
+        key_normed: *const f32,
+        query_normed: *const f32,
+        value: *const f32,
+        hidden: i32,
+        streams: i32,
+        n_rows: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaCausalConvDilatedStepF32(
+        input: *const f32,
+        weight: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        channels: i32,
+        klen: i32,
+        dilation: i32,
+        n_rows: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaNgramResidualSiluAddF32(
+        state: *mut f32,
+        gated: *const f32,
+        conv: *const f32,
+        width: usize,
         stream: CudaStream,
     ) -> i32;
     pub(crate) fn mantleCudaCopyStridedRowsF32(
@@ -1286,6 +1366,122 @@ unsafe extern "C" {
         dst: *mut f32,
         gate: *const f32,
         n: i32,
+        stream: CudaStream,
+    ) -> i32;
+
+    // QSA indexer scoring, TopK selection, and KV row gathering.
+    pub(crate) fn mantleCudaQsaAverageTailF32(
+        out: *mut f32,
+        tail: *const f32,
+        ratio: i32,
+        head_dim: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaQsaScoreBlocksU64(
+        keys_out: *mut u64,
+        q: *const f32,
+        blocks: *const f32,
+        heads: i32,
+        head_dim: i32,
+        complete_blocks: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaQsaPackScoresU64(
+        keys_out: *mut u64,
+        scores: *const f32,
+        complete_blocks: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaQsaTopKTempBytes(
+        max_blocks: i32,
+        keep: i32,
+        out_bytes: *mut usize,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQsaSelectPositions(
+        temp_storage: *mut c_void,
+        temp_bytes: usize,
+        keys_in: *const u64,
+        topk_keys: *mut u64,
+        kept_unsorted: *mut i32,
+        kept_sorted: *mut i32,
+        selected_pos: *mut i32,
+        complete_blocks: i32,
+        keep: i32,
+        ratio: i32,
+        pos: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaGatherKvF16(
+        dst_k: *mut u16,
+        dst_v: *mut u16,
+        src_k: *const u16,
+        src_v: *const u16,
+        selected_pos: *const i32,
+        selected_len: i32,
+        kv_stride: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaGatherKvQ8(
+        dst_k: *mut i8,
+        dst_k_scales: *mut f32,
+        dst_v: *mut i8,
+        dst_v_scales: *mut f32,
+        src_k: *const i8,
+        src_k_scales: *const f32,
+        src_v: *const i8,
+        src_v_scales: *const f32,
+        selected_pos: *const i32,
+        selected_len: i32,
+        kv_stride: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQsaCompressBlocksBatchF32(
+        blocks_out: *mut f32,
+        qk_batch: *const f32,
+        tail: *const f32,
+        k_norm: *const f32,
+        inv_freq: *const f64,
+        start_pos: i32,
+        n_rows: i32,
+        heads: i32,
+        head_dim: i32,
+        ratio: i32,
+        rope_half: i32,
+        rope_scale: f32,
+        eps: f32,
+        max_blocks: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQsaUpdateTailBatchF32(
+        tail: *mut f32,
+        qk_batch: *const f32,
+        start_pos: i32,
+        n_rows: i32,
+        heads: i32,
+        head_dim: i32,
+        ratio: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQsaPrepQueriesBatchF32(
+        q_out: *mut f32,
+        qk_batch: *const f32,
+        q_norm: *const f32,
+        inv_freq: *const f64,
+        start_pos: i32,
+        row_offset: i32,
+        out_rows: i32,
+        heads: i32,
+        head_dim: i32,
+        rope_half: i32,
+        rope_scale: f32,
+        eps: f32,
         stream: CudaStream,
     ) -> i32;
 }

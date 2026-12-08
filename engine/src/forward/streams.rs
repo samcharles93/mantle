@@ -300,36 +300,6 @@ fn mix_read(
     Ok(())
 }
 
-/// The n-gram ids of the current token: one table row per head.
-///
-/// History position `k` (one back is `k = 1`) holds the token `k` steps
-/// back, or EOS once an EOS lies between it and the current token: a segment
-/// never hashes across a document boundary. The `n`-gram heads XOR the
-/// first `n` positions, each times its multiplier, and reduce by their own
-/// prime.
-fn ngram_rows(block: &NgramEmbedding, token: i64, rows: &mut Vec<i64>) {
-    let n = block.ngram_size;
-    let mut context = Vec::with_capacity(n);
-    context.push(token);
-    let mut cut = false;
-    for back in 1..n {
-        let previous = block.history[n - 1 - back];
-        context.push(if cut { block.eos_token } else { previous });
-        cut |= previous == block.eos_token;
-    }
-    rows.clear();
-    for ngram in 2..=n {
-        let mut mixed = 0i64;
-        for (position, &id) in context.iter().take(ngram).enumerate() {
-            mixed ^= id.wrapping_mul(block.multipliers[position]);
-        }
-        let first = (ngram - 2) * block.heads_per_ngram;
-        for head in first..first + block.heads_per_ngram {
-            rows.push(mixed.rem_euclid(block.head_sizes[head]) + block.head_offsets[head]);
-        }
-    }
-}
-
 impl Model {
     /// Every stream starts as the embedded token.
     pub(super) fn embed_streams(&mut self) {
@@ -450,7 +420,7 @@ impl Model {
         } = streams;
 
         let mut rows = Vec::with_capacity(heads);
-        ngram_rows(block, token, &mut rows);
+        block.hash_rows(token, &mut rows);
         for (head, &row) in rows.iter().enumerate() {
             let row = usize::try_from(row).map_err(|_| shape_error(&what, "negative row"))?;
             let shard = block
@@ -531,10 +501,7 @@ impl Model {
             state[i] += ngram_gated[i] + exact_silu(ngram_conv[i]);
         }
 
-        block.history.rotate_left(1);
-        if let Some(newest) = block.history.last_mut() {
-            *newest = token;
-        }
+        block.advance_history(token);
         Ok(())
     }
 }
@@ -605,7 +572,7 @@ mod tests {
     fn rows_hash_the_current_token_and_its_history() {
         let mut rows = Vec::new();
         // History is oldest first: 40 two back, 20 one back.
-        ngram_rows(&block(&[40, 20]), 9, &mut rows);
+        block(&[40, 20]).hash_rows(9, &mut rows);
         assert_eq!(rows, expected([9, 20, 40]));
     }
 
@@ -613,10 +580,10 @@ mod tests {
     fn an_eos_cuts_the_history_behind_it() {
         let mut rows = Vec::new();
         // EOS one back: the token two back belongs to the previous document.
-        ngram_rows(&block(&[40, 1]), 9, &mut rows);
+        block(&[40, 1]).hash_rows(9, &mut rows);
         assert_eq!(rows, expected([9, 1, 1]));
         // EOS two back is itself kept; nothing lies behind it in the window.
-        ngram_rows(&block(&[1, 20]), 9, &mut rows);
+        block(&[1, 20]).hash_rows(9, &mut rows);
         assert_eq!(rows, expected([9, 20, 1]));
         // Ignoring the cut would hash the stale token.
         assert_ne!(expected([9, 1, 40]), expected([9, 1, 1]));

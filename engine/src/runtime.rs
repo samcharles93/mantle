@@ -663,6 +663,9 @@ pub trait TraceSink {
     /// The positions a selecting attention layer attended to, ascending;
     /// not called while it attends to every position.
     fn attention_selection(&mut self, _layer: usize, _positions: &[usize]) {}
+
+    /// Top-k routed expert indices and their weights for one layer.
+    fn router_selection(&mut self, _layer: usize, _indices: &[usize], _weights: &[f32]) {}
 }
 
 /// Model configuration needed by the dense runtime.
@@ -836,6 +839,7 @@ pub struct StreamMixer {
 /// feed a value and a per-stream key; the stream-normalised query gates the
 /// value per stream, and a dilated causal conv adds local context. The table
 /// stays mapped: a token reads `heads` rows of `head_dim`.
+#[derive(Clone)]
 pub struct NgramEmbedding {
     pub ngram_size: usize,
     pub heads_per_ngram: usize,
@@ -872,6 +876,42 @@ impl NgramEmbedding {
     pub fn reset(&mut self) {
         self.history.fill(self.eos_token);
         self.conv_state.fill(0.0);
+    }
+
+    /// Hash `token` and its predecessor window into one table row per head.
+    ///
+    /// History position `k` (one back is `k = 1`) holds the token `k` steps
+    /// back, or `eos_token` once an EOS lies between it and the current token
+    /// so a segment never hashes across a document boundary.
+    pub fn hash_rows(&self, token: i64, rows: &mut Vec<i64>) {
+        let n = self.ngram_size;
+        let mut context = Vec::with_capacity(n);
+        context.push(token);
+        let mut cut = false;
+        for back in 1..n {
+            let previous = self.history[n - 1 - back];
+            context.push(if cut { self.eos_token } else { previous });
+            cut |= previous == self.eos_token;
+        }
+        rows.clear();
+        for ngram in 2..=n {
+            let mut mixed = 0i64;
+            for (position, &id) in context.iter().take(ngram).enumerate() {
+                mixed ^= id.wrapping_mul(self.multipliers[position]);
+            }
+            let first = (ngram - 2) * self.heads_per_ngram;
+            for head in first..first + self.heads_per_ngram {
+                rows.push(mixed.rem_euclid(self.head_sizes[head]) + self.head_offsets[head]);
+            }
+        }
+    }
+
+    /// Shift `token` into the predecessor window after consuming the current step.
+    pub fn advance_history(&mut self, token: i64) {
+        self.history.rotate_left(1);
+        if let Some(newest) = self.history.last_mut() {
+            *newest = token;
+        }
     }
 }
 

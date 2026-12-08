@@ -24,9 +24,11 @@
 //! earlier row still reads.
 
 use mantle_kernels::cpu;
-use mantle_kernels::gemm::bf16::{Bf16Mat, SMALL_BATCH_MAX_ROWS, matmat_bf16};
-use mantle_kernels::gemm::gemm::{MatMut, MatRef, WeightRef, gemm_par_wt, select_gemm_config};
-use mantle_kernels::gemm::quant::{can_batch_quant, matmat_quant};
+use mantle_kernels::gemm::bf16::{Bf16Mat, SMALL_BATCH_MAX_ROWS, matmat_bf16, matmat_bf16_serial};
+use mantle_kernels::gemm::gemm::{
+    MatMut, MatRef, WeightRef, gemm_par_wt, gemm_wt_serial, select_gemm_config,
+};
+use mantle_kernels::gemm::quant::{can_batch_quant, matmat_quant, matmat_quant_serial};
 use mantle_ops::attn::prefill::run_attn_prefill;
 use mantle_ops::attn::{AttnContext, run_attn_heads};
 use mantle_ops::elementwise::add;
@@ -42,6 +44,7 @@ use crate::forward::{
     shape_error,
 };
 use crate::kv::AttnCache;
+use crate::model::Mat;
 use crate::runtime::{HiddenTaps, Instance, Layer, LoadedVec, Weight};
 
 /// Prompt positions one chunk processes.
@@ -291,25 +294,51 @@ fn batch_layer_ineligible(instance: &Instance, index: usize, ffn_width: usize) -
             return Some(why("post-block norm is not [hidden]"));
         }
     }
-    if layer.moe.is_some() {
-        return Some(why("mixture-of-experts FFN on the batched path"));
-    }
-    let (Some(up), Some(gate), Some(down)) = (&layer.ffn_up, &layer.ffn_gate, &layer.ffn_down)
-    else {
-        return Some(why("missing dense FFN weights"));
-    };
-    if up.rows() != ffn_width || up.cols() != hidden {
-        return Some(why("ffn up projection shape differs"));
-    }
-    if gate.rows() != ffn_width || gate.cols() != hidden {
-        return Some(why("ffn gate projection shape differs"));
-    }
-    if down.rows() != hidden || down.cols() != ffn_width {
-        return Some(why("ffn down projection shape differs"));
-    }
-    for weight in [up, gate, down] {
-        if !batch_projectable(weight) {
-            return Some(why("unsupported FFN weight dtype"));
+    if let Some(moe) = &layer.moe {
+        if moe.router.cols() != hidden || moe.router.rows() != moe.experts.len() {
+            return Some(why("moe router shape differs"));
+        }
+        if !batch_projectable(&moe.router) {
+            return Some(why("unsupported moe router weight dtype"));
+        }
+        if let Some(shared) = &moe.shared {
+            for weight in [&shared.up, &shared.gate, &shared.down]
+                .into_iter()
+                .chain(shared.output_gate.as_ref())
+            {
+                if !batch_projectable(weight) {
+                    return Some(why("unsupported moe shared expert weight dtype"));
+                }
+            }
+            let sw = shared.intermediate;
+            if shared.up.rows() != sw
+                || shared.up.cols() != hidden
+                || shared.gate.rows() != sw
+                || shared.gate.cols() != hidden
+                || shared.down.rows() != hidden
+                || shared.down.cols() != sw
+            {
+                return Some(why("moe shared expert shape differs"));
+            }
+        }
+    } else {
+        let (Some(up), Some(gate), Some(down)) = (&layer.ffn_up, &layer.ffn_gate, &layer.ffn_down)
+        else {
+            return Some(why("missing dense FFN weights"));
+        };
+        if up.rows() == 0 || up.rows() > ffn_width || up.cols() != hidden {
+            return Some(why("ffn up projection shape differs"));
+        }
+        if gate.rows() != up.rows() || gate.cols() != hidden {
+            return Some(why("ffn gate projection shape differs"));
+        }
+        if down.rows() != hidden || down.cols() != up.rows() {
+            return Some(why("ffn down projection shape differs"));
+        }
+        for weight in [up, gate, down] {
+            if !batch_projectable(weight) {
+                return Some(why("unsupported FFN weight dtype"));
+            }
         }
     }
 
@@ -436,6 +465,9 @@ pub(crate) fn ineligible_reason(
     let cfg = &instance.config;
     let hidden = cfg.embedding_length;
     let n = tokens.len();
+    if crate::taps::is_active() {
+        return Some("activation capture runs the exact token-by-token path".into());
+    }
     if instance.gemma4_per_layer.is_some() {
         return Some("per-layer input model runs the exact token-by-token path".into());
     }
@@ -479,9 +511,15 @@ pub(crate) fn ineligible_reason(
     if instance.layers.is_empty() {
         return Some("model has no layers".into());
     }
-    let ffn_width = instance.layers[0].ffn_up.as_ref().map_or(0, Weight::rows);
-    if ffn_width == 0 {
-        return Some("layer 0 has no dense FFN weights".into());
+    let ffn_width = instance
+        .layers
+        .iter()
+        .filter_map(|layer| layer.ffn_up.as_ref().map(Weight::rows))
+        .max()
+        .unwrap_or(0);
+    let has_moe = instance.layers.iter().any(|layer| layer.moe.is_some());
+    if ffn_width == 0 && !has_moe {
+        return Some("model has no FFN weights".into());
     }
     for index in 0..instance.layers.len() {
         if let Some(reason) = batch_layer_ineligible(instance, index, ffn_width) {
@@ -1298,6 +1336,37 @@ pub(crate) fn project_rows(
     Ok(())
 }
 
+/// The `GemmWT` weight view for a contiguous slice of dense rows.
+fn dense_weight_ref<'a>(
+    label: &str,
+    rows: usize,
+    cols: usize,
+    stride: usize,
+    dtype: DType,
+    raw: &'a [u8],
+) -> Result<WeightRef<'a>, ForwardError> {
+    match dtype {
+        DType::F32 => {
+            let data = bytes_as_f32(raw)
+                .ok_or_else(|| shape_error(label, "f32 payload cannot be viewed as f32"))?;
+            Ok(WeightRef::F32(MatRef {
+                rows,
+                cols,
+                stride,
+                data,
+            }))
+        }
+        DType::F16 | DType::BF16 => Ok(WeightRef::Raw {
+            rows,
+            cols,
+            stride,
+            dtype,
+            raw,
+        }),
+        other => Err(shape_error(label, format!("tiled GEMM dtype {other}"))),
+    }
+}
+
 /// The `GemmParWT` weight view for a dense f32/f16/bf16 projection.
 fn weight_ref(weight: &Weight) -> Result<WeightRef<'_>, ForwardError> {
     let Weight::Dense { mat, .. } = weight else {
@@ -1306,28 +1375,156 @@ fn weight_ref(weight: &Weight) -> Result<WeightRef<'_>, ForwardError> {
             "tiled GEMM needs a dense weight",
         ));
     };
-    match mat.dtype {
-        DType::F32 => {
-            let data = bytes_as_f32(mat.raw())
-                .ok_or_else(|| shape_error(weight.name(), "f32 payload cannot be viewed as f32"))?;
-            Ok(WeightRef::F32(MatRef {
-                rows: mat.rows,
-                cols: mat.cols,
-                stride: mat.stride,
-                data,
-            }))
+    dense_weight_ref(
+        weight.name(),
+        mat.rows,
+        mat.cols,
+        mat.stride,
+        mat.dtype,
+        mat.raw(),
+    )
+}
+
+/// Serial row-batched projection over contiguous rows `row0..row0 + row_count`
+/// of a dense [`Mat`], writing `[n, row_count]` row-major into `dst`.
+///
+/// Used inside expert-parallel workers so each worker projects its active
+/// expert's token group on-stack without spawning nested Rayon tasks.
+pub(crate) fn project_dense_mat_rows_serial(
+    label: &str,
+    dst: &mut [f32],
+    mat: &Mat,
+    row0: usize,
+    row_count: usize,
+    src: &[f32],
+    n: usize,
+) -> Result<(), ForwardError> {
+    if row_count == 0 || mat.cols == 0 || n == 0 {
+        return Ok(());
+    }
+    let Some(row1) = row0.checked_add(row_count) else {
+        return Err(shape_error(label, "row range overflows usize"));
+    };
+    if row1 > mat.rows || mat.stride < mat.cols {
+        return Err(shape_error(label, "dense row range out of matrix bounds"));
+    }
+    if dst.len() < n * row_count || src.len() < n * mat.cols {
+        return Err(shape_error(
+            label,
+            format!(
+                "serial batched projection needs {n} rows but buffers hold {} x {}",
+                dst.len(),
+                src.len()
+            ),
+        ));
+    }
+    let elem_bytes = match mat.dtype {
+        DType::F32 => 4usize,
+        DType::F16 | DType::BF16 => 2usize,
+        other => {
+            return Err(shape_error(
+                label,
+                format!("unsupported dense dtype {other}"),
+            ));
         }
-        DType::F16 | DType::BF16 => Ok(WeightRef::Raw {
-            rows: mat.rows,
+    };
+    let row_bytes = mat
+        .stride
+        .checked_mul(elem_bytes)
+        .ok_or_else(|| shape_error(label, "row stride byte overflow"))?;
+    let byte_start = row0
+        .checked_mul(row_bytes)
+        .ok_or_else(|| shape_error(label, "row start byte overflow"))?;
+    let byte_len = (row_count - 1)
+        .checked_mul(row_bytes)
+        .and_then(|b| b.checked_add(mat.cols * elem_bytes))
+        .ok_or_else(|| shape_error(label, "row slice length overflow"))?;
+    let sliced = mat
+        .raw()
+        .get(byte_start..byte_start + byte_len)
+        .ok_or_else(|| shape_error(label, "dense row slice past buffer end"))?;
+    let dst = &mut dst[..n * row_count];
+    let src = &src[..n * mat.cols];
+
+    if mat.dtype == DType::BF16
+        && (1..=SMALL_BATCH_MAX_ROWS).contains(&n)
+        && cpu::features().avx2
+        && cpu::features().fma
+    {
+        let w = Bf16Mat {
+            rows: row_count,
             cols: mat.cols,
             stride: mat.stride,
-            dtype: mat.dtype,
-            raw: mat.raw(),
-        }),
-        other => Err(shape_error(
-            weight.name(),
-            format!("tiled GEMM dtype {other}"),
-        )),
+            raw: sliced,
+        };
+        matmat_bf16_serial(dst, &w, src, n);
+        return Ok(());
+    }
+
+    let wref = dense_weight_ref(label, row_count, mat.cols, mat.stride, mat.dtype, sliced)?;
+    let cfg = select_gemm_config(n, mat.cols, row_count);
+    let mut c = MatMut {
+        rows: n,
+        cols: row_count,
+        stride: row_count,
+        data: dst,
+    };
+    let a = MatRef {
+        rows: n,
+        cols: mat.cols,
+        stride: mat.cols,
+        data: src,
+    };
+    gemm_wt_serial(cfg, &mut c, &a, &wref, 1.0, 0.0);
+    Ok(())
+}
+
+/// Serial row-batched projection through a whole [`Weight`], for use inside
+/// expert-parallel MoE prefill workers.
+pub(crate) fn project_weight_rows_serial(
+    dst: &mut [f32],
+    weight: &Weight,
+    src: &[f32],
+    n: usize,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    let rows = weight.rows();
+    let cols = weight.cols();
+    if rows == 0 || cols == 0 || n == 0 {
+        return Ok(());
+    }
+    match weight {
+        Weight::Dense { mat, .. } => {
+            project_dense_mat_rows_serial(weight.name(), dst, mat, 0, mat.rows, src, n)
+        }
+        Weight::Quant { .. } | Weight::Packed4 { .. } | Weight::QuantRaw { .. } => {
+            if dst.len() < n * rows || src.len() < n * cols {
+                return Err(shape_error(
+                    weight.name(),
+                    format!(
+                        "serial batched projection needs {n} rows but buffers hold {} x {}",
+                        dst.len(),
+                        src.len()
+                    ),
+                ));
+            }
+            let qm = quant_mat_for_batch(weight);
+            if can_batch_quant(&qm) {
+                matmat_quant_serial(&mut dst[..n * rows], &qm, &src[..n * cols], n);
+                return Ok(());
+            }
+            for r in 0..n {
+                matvec(
+                    &mut dst[r * rows..(r + 1) * rows],
+                    weight,
+                    &src[r * cols..(r + 1) * cols],
+                    quant_q16,
+                    quant_scales,
+                )?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1833,7 +2030,6 @@ fn ffn_block(
     use_gelu: bool,
 ) -> Result<(), ForwardError> {
     let hidden = batch.hidden;
-    let ffn = batch.ffn;
     let layer = &instance.layers[index];
     let BatchScratch {
         norm,
@@ -1845,11 +2041,25 @@ fn ffn_block(
     } = batch;
     let norm_s = &norm[..n * hidden];
 
+    if let Some(moe) = &layer.moe {
+        return crate::forward::moe_block_seq(moe, hidden, norm_s, &mut proj[..n * hidden]);
+    }
+
     let (Some(up_weight), Some(gate_weight), Some(down_weight)) =
         (&layer.ffn_up, &layer.ffn_gate, &layer.ffn_down)
     else {
         return Err(shape_error("batch ffn", "missing dense FFN weights"));
     };
+    let ffn = up_weight.rows();
+    if ffn > batch.ffn {
+        return Err(shape_error(
+            "batch ffn",
+            format!(
+                "layer {index} ffn width {ffn} exceeds batch scratch {}",
+                batch.ffn
+            ),
+        ));
+    }
     project(scratch, &mut up[..n * ffn], up_weight, norm_s, n)?;
     project(scratch, &mut gate[..n * ffn], gate_weight, norm_s, n)?;
     for r in 0..n {
@@ -2346,6 +2556,266 @@ mod tests {
                 .map(|i| scale * ((i % 7) as f32 - 3.0) * 0.01)
                 .collect(),
         }
+    }
+
+    #[test]
+    fn separate_moe_batched_prefill_matches_token_by_token() {
+        use crate::forward::Model as ForwardModel;
+        use crate::kv::{AttnCache, KvDtype};
+        use crate::model::Mat;
+        use crate::runtime::{
+            HeadInput, Instance, Layer, LoadedVec, MoEActivation, MoEExpert, MoEExperts, MoELayer,
+            MoEShared, ModelConfig, Residual, Weight,
+        };
+        use mcf::DType;
+
+        let hidden = 32usize;
+        let vocab = 16usize;
+        let heads = 4usize;
+        let head_dim = 8usize;
+        let kv_heads = 2usize;
+        let kv_stride = kv_heads * head_dim;
+        let q_dim = heads * head_dim;
+        let moe_width = 16usize;
+        let dense_width = 24usize;
+        let experts = 4usize;
+        let max_ctx = 16usize;
+
+        let bf16_weight = |name: &str, rows: usize, cols: usize, seed: usize| {
+            let mut raw = Vec::with_capacity(rows * cols * 2);
+            for i in 0..rows * cols {
+                let v = (((i * (seed + 7) + seed * 3) % 97) as f32 - 48.0) * 0.015;
+                let bits = ((v.to_bits().wrapping_add(0x7FFF)) >> 16) as u16;
+                raw.extend_from_slice(&bits.to_le_bytes());
+            }
+            Weight::Dense {
+                name: name.to_string(),
+                mat: Mat::from_owned_raw(rows, cols, DType::BF16, raw).expect("bf16 mat"),
+            }
+        };
+        let norm_vec = |name: &str| LoadedVec {
+            name: name.to_string(),
+            dtype: DType::F32,
+            values: vec![1.0f32; hidden],
+        };
+        let base_layer = |index: usize| Layer {
+            index,
+            is_recurrent: false,
+            head_count: heads,
+            head_kv: kv_heads,
+            head_dim,
+            kv_head_dim: head_dim,
+            attn_type: "full_attention".to_string(),
+            attn_window: 0,
+            attn_scale: 1.0 / (head_dim as f32).sqrt(),
+            no_rope: false,
+            fused_q_gate: false,
+            value_from_key: false,
+            apply_v_norm: false,
+            shared_kv_source: None,
+            store_full_kv: false,
+            rope_inv_freq: None,
+            rope_attn_scale: 1.0,
+            layer_scale: 1.0,
+            layer_scalar: None,
+            ffn_activation: String::new(),
+            round_activations_bf16: false,
+            gemma4_ple: None,
+            gemma4_moe: None,
+            residual: Residual::Single {
+                attn_norm: norm_vec("attn_norm"),
+                ffn_norm: norm_vec("ffn_norm"),
+            },
+            post_attn_norm: None,
+            post_ffn_norm: None,
+            attn_q_norm: None,
+            attn_k_norm: None,
+            wq: Some(bf16_weight("wq", q_dim, hidden, index * 10 + 1)),
+            wk: Some(bf16_weight("wk", kv_stride, hidden, index * 10 + 2)),
+            wv: Some(bf16_weight("wv", kv_stride, hidden, index * 10 + 3)),
+            wo: Some(bf16_weight("wo", hidden, q_dim, index * 10 + 4)),
+            wq_bias: None,
+            wk_bias: None,
+            wv_bias: None,
+            attn_gate: None,
+            block_residual: None,
+            relative_bias: None,
+            attn_sink: None,
+            q_l2_clip: None,
+            key_input_norm: None,
+            value_input_norm: None,
+            key_conv: None,
+            value_conv: None,
+            post_attn_conv: None,
+            post_ffn_conv: None,
+            controllers: None,
+            short_conv: None,
+            delta_net: None,
+            ngram_embed: None,
+            qsa_indexer: None,
+            mamba: None,
+            moe: None,
+            ffn_up: None,
+            ffn_gate: None,
+            ffn_down: None,
+            attn_cache: AttnCache::new(KvDtype::F32, kv_stride, max_ctx),
+        };
+
+        let build_instance = || {
+            let mut l0 = base_layer(0);
+            l0.ffn_up = Some(bf16_weight("l0_up", dense_width, hidden, 31));
+            l0.ffn_gate = Some(bf16_weight("l0_gate", dense_width, hidden, 32));
+            l0.ffn_down = Some(bf16_weight("l0_down", hidden, dense_width, 33));
+
+            let mut l1 = base_layer(1);
+            let expert_list = (0..experts)
+                .map(|e| MoEExpert {
+                    up: bf16_weight(&format!("e{e}_up"), moe_width, hidden, 50 + e * 3),
+                    gate: bf16_weight(&format!("e{e}_gate"), moe_width, hidden, 51 + e * 3),
+                    down: bf16_weight(&format!("e{e}_down"), hidden, moe_width, 52 + e * 3),
+                })
+                .collect();
+            l1.moe = Some(MoELayer {
+                router: bf16_weight("router", experts, hidden, 91),
+                expert_bias: LoadedVec {
+                    name: "bias".into(),
+                    dtype: DType::F32,
+                    values: vec![0.0; experts],
+                },
+                shared: Some(MoEShared {
+                    up: bf16_weight("s_up", moe_width, hidden, 81),
+                    gate: bf16_weight("s_gate", moe_width, hidden, 82),
+                    down: bf16_weight("s_down", hidden, moe_width, 83),
+                    intermediate: moe_width,
+                    output_gate: None,
+                }),
+                experts: MoEExperts::Separate(expert_list),
+                activation: MoEActivation::Silu,
+                router_score: mantle_ops::routing::RouterScore::Softmax,
+                top_k: 2,
+                route_scale: 1.0,
+                norm_eps: 0.0,
+            });
+
+            Instance {
+                config: ModelConfig {
+                    arch: "minicpm5_moe".into(),
+                    block_count: 2,
+                    embedding_length: hidden,
+                    ffn_length: moe_width,
+                    head_count: heads,
+                    head_dim,
+                    rotary_dim: head_dim,
+                    head_count_kv: vec![kv_heads, kv_heads],
+                    rms_epsilon: 1e-6,
+                    rope_freq_base: 10000.0,
+                    rope_freq_base_local: 0.0,
+                    rope_scaling: None,
+                    context_length: max_ctx,
+                    vocab_size: vocab,
+                    sliding_window: 0,
+                    block_residual_layers: 0,
+                    loop_layer_start: 0,
+                    loop_layer_end: 0,
+                    loop_passes_max: 0,
+                    qk_l2_clip_threshold: 0.0,
+                    rel_l2_clip_threshold: 0.0,
+                    log_scaling_alpha: 0.0,
+                    log_scaling_n_floor: 0,
+                    d_rel: 0,
+                    unpadded_vocab_size: 0,
+                    layer_types: vec!["full_attention".into(); 2],
+                    attention_bias: false,
+                    hidden_act: "silu".into(),
+                    cache_type: KvDtype::F32,
+                    embedding_multiplier: 0.0,
+                    lm_head_multiplier: 0.0,
+                    final_logit_softcap: 0.0,
+                    attn_logit_softcap: 0.0,
+                    residual_scale: 1.0,
+                    attention_in_multiplier: 0.0,
+                    attention_out_multiplier: 0.0,
+                    ssm_in_multiplier: 0.0,
+                    ssm_out_multiplier: 0.0,
+                    mamba_rms_norm: false,
+                    mamba_norm_before_gate: false,
+                    time_step_min: 0.0,
+                    time_step_max: 0.0,
+                    time_step_floor: 0.0,
+                    mamba_inner: 0,
+                    mamba_head_count: 0,
+                    mamba_head_dim: 0,
+                    mamba_d_state: 0,
+                    mamba_groups: 0,
+                    mamba_conv_channels: 0,
+                    mamba_conv_kernel: 0,
+                },
+                embeddings: bf16_weight("embed", vocab, hidden, 1),
+                head_input: HeadInput::Norm(norm_vec("output_norm")),
+                output: bf16_weight("output", vocab, hidden, 2),
+                layers: vec![l0, l1],
+                max_context: max_ctx,
+                embedding_norm: None,
+                attention_residual_output_query: None,
+                message_queries: None,
+                rms_epsilon: 1e-6,
+                head_dim,
+                head_count: heads,
+                max_head_kv: kv_heads,
+                max_q_dim: q_dim,
+                max_kv_stride: kv_stride,
+                rope_inv_freq: (0..head_dim / 2)
+                    .map(|i| 1.0 / 10000.0f64.powf((2 * i) as f64 / head_dim as f64))
+                    .collect(),
+                rope_attn_scale: 1.0,
+                rope_inv_freq_local: None,
+                rope_attn_scale_local: 1.0,
+                mu_p_scale: 1.0,
+                rope_local_only: false,
+                gemma4_per_layer: None,
+                audio: None,
+                vision: None,
+                declared_towers: Vec::new(),
+            }
+        };
+
+        let prompt = [1i32, 3, 5, 2, 7, 11];
+        let mut batched = ForwardModel::new(build_instance()).expect("batched model");
+        let mut reference = ForwardModel::new(build_instance()).expect("ref model");
+
+        let got = batched.prefill(&prompt).expect("batched moe prefill");
+        assert!(
+            batched.prefill_stats().batched,
+            "separate-expert MoE must batch on CPU: {:?}",
+            batched.prefill_stats()
+        );
+        let mut per_tok = Vec::with_capacity(prompt.len());
+        for &tok in &prompt {
+            per_tok.push(reference.forward_token(tok).expect("forward"));
+        }
+        let want = per_tok.last().expect("last");
+        let prev = &per_tok[prompt.len() - 2];
+        let scale = want.iter().fold(1e-30f32, |m, v| m.max(v.abs()));
+        let rel = max_diff(&got, want) / scale;
+        let wrong_pos = max_diff(&got, prev) / scale;
+        assert!(rel < 1e-4, "separate MoE prefill rel {rel:e} >= 1e-4");
+        assert!(
+            wrong_pos > 100.0 * rel.max(1e-6),
+            "insufficient position discrimination: {rel:e} vs {wrong_pos:e}"
+        );
+
+        // Activation capture session forces token-by-token fallback so off-route
+        // capture stays intact.
+        batched.reset();
+        let names = vec!["e0_up".to_string()];
+        let session = crate::taps::begin(&names, 4);
+        let _captured_logits = batched.prefill(&prompt).expect("captured prefill");
+        assert!(
+            !batched.prefill_stats().batched,
+            "taps session must disable batched prefill"
+        );
+        let captured = session.finish();
+        assert!(captured.get("e0_up").is_some());
     }
 
     fn max_diff(a: &[f32], b: &[f32]) -> f32 {

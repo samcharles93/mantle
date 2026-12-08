@@ -82,13 +82,12 @@ fn host_routed_experts_match_the_cpu_forward() {
         "the residual cannot tell positions apart: {worst:.2e} vs {wrong_position:.2e}"
     );
 
-    // Prefill takes the token-by-token path and lands on the same logits.
+    // Prefill runs batched through HostRoutedFfn::run_batch and lands on the same logits.
     device.reset().expect("reset");
     let last = device.prefill(&PROMPT).expect("prefill");
     let stats = device.last_prefill();
-    assert!(!stats.batched, "{stats:?}");
-    let reason = stats.fallback_reason.as_deref().unwrap_or_default();
-    assert!(reason.contains("host-routed"), "{reason}");
+    assert!(stats.batched, "{stats:?}");
+    assert!(stats.fallback_reason.is_none(), "{stats:?}");
     let residual = relative(&last, want.last().expect("logits"));
     eprintln!("prefill: residual {residual:.2e}");
     assert!(residual < 5e-3, "prefill residual {residual:.2e}");

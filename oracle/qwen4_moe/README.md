@@ -1,14 +1,14 @@
 # Qwen4 MoE fixtures
 
-One fixture so far, for the default tier:
+Two parity tiers:
 
 - `tiny.json` + `tiny-model/tiny.mcf`: a random 8-layer `Qwen4MoeConfig` run
   in float32 on a 24-token prompt by `gen_tiny.py`, with transformers
   5.27.0.dev0 (`main` at `e021188`, installed in `/work/models/ref-venv-main`;
   5.22.2 in `ref-venv` predates the indexer and conv changes).
-
-The real-checkpoint tier comes later; the published checkpoint is 106 GiB and
-a float32 reference forward does not fit on helix in one piece.
+- `real_greedy.json`: layer-major float32 reference captures from the
+  published 105.8 GiB `Qwen4-35B-A3B` checkpoint (`real_parity.py`) across a
+  37-token teacher-forced sequence (`REAL_IDS`).
 
 ## The tiny model
 
@@ -122,3 +122,46 @@ mantle pack --input oracle/qwen4_moe/tiny-model --output oracle/qwen4_moe/tiny-m
 
 Regenerating is deliberate: rerun the gates, read the diff, update the numbers
 here.
+
+## Real-checkpoint layer-major driver (`real_parity.py`)
+
+`real_parity.py` runs the published 105.8 GiB checkpoint in `float32` on a
+62 GiB host by building `Qwen4MoeForConditionalGeneration` on the `meta` device
+and materialising one decoder layer at a time (~3 GiB in `float32`) over a
+37-token teacher-forced sequence (dense-exact QSA, well under position 2,050).
+
+- **PLE table stays on storage.** The 128 `ngram_embedding.shard_N.weight`
+  tensors (38.1 GiB) are backed by mmap-ed `safetensors.safe_open(...,
+  device="cpu")` slices; only the requested rows are read and upcast from BF16
+  to F32. Because BF16-to-F32 widening is exact, the gathered embedding rows
+  are bit-identical to loading the full table in F32.
+- **Proof on `tiny-model`.** Running the same layer-major driver on
+  `tiny-model` (`--tiny`) reproduces `tiny.json`'s per-layer stream outputs,
+  router selections/weights, and all 24 positions' logits within `7.451e-09`
+  (tol `1.0e-06`).
+
+```sh
+/work/models/ref-venv-main/bin/python -I oracle/qwen4_moe/real_parity.py --tiny
+/work/models/ref-venv-main/bin/python -I oracle/qwen4_moe/real_parity.py
+```
+
+Measured real-checkpoint parity against `real_greedy.json`:
+
+- **BF16 CPU (`Qwen4-35B-A3B.mcf`, `engine/tests/qwen4_real_parity.rs`)**: worst
+  layer `rel_l2` `7.877e-6` (layer 39; `4.413e-7` at layer 0, vs `7.137e-1`
+  wrong position and `2.598e-1` skipped layer), `40/40` router top-8 sets
+  gated (`max weight drift 1.982e-6`), and `37/37` next-token argmax agreed
+  (`worst top-16 logit drift 3.223e-4` vs `4.032e0` wrong position).
+- **Shipped quant (`Qwen4-35B-A3B.nq4-32-q8.mcf` vs `Qwen4-35B-A3B.mcf`,
+  `mantle compare` over 511 prose positions)**: mean KL `0.07131`, median KL
+  `0.02175`, p99 KL `0.98151`, max KL `2.68864`, top-1 agreement `90.41%`,
+  ref PPL `6.6486`, quant PPL `6.6029`.
+- **CUDA vs CPU on `Qwen4-35B-A3B.nq4-32-q8.mcf`
+  (`cuda/tests/qwen4_real_device.rs`, RTX 3060 12 GiB, `host_routed_experts`,
+  `KvDtype::F16`)**:
+  - Short 37 tokens (`Int8Decode::Fast`): `max_layer_l2 9.120e-3`, max
+    residual `1.06e-1` (wrong pos `4.72e-1`), mean KL `0.0100` (wrong pos
+    `11.6558`), argmax `36/37`.
+  - Sparse QSA past threshold (2,060 tokens, checked 12 from pos 2,048,
+    `Int8Decode::Fast`): max residual `1.48e-1` (wrong pos `5.68e-1`), mean KL
+    `0.0001` (wrong pos `17.6448`), argmax `12/12`.

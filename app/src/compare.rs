@@ -72,6 +72,14 @@ pub struct CompareArgs {
     /// JSON object per line
     #[arg(long = "positions")]
     pub positions: Option<PathBuf>,
+
+    /// Override the tokenizer.json path
+    #[arg(long = "tokenizer-json")]
+    pub tokenizer_json: Option<PathBuf>,
+
+    /// Override the tokenizer_config.json path
+    #[arg(long = "tokenizer-config")]
+    pub tokenizer_config: Option<PathBuf>,
 }
 
 /// Summary of the per-position divergence from the reference.
@@ -120,6 +128,10 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let started = Instant::now();
+    let tokenizer_paths = TokenizerPaths {
+        tokenizer_json: args.tokenizer_json.clone(),
+        tokenizer_config: args.tokenizer_config.clone(),
+    };
     let cache_path = match &args.ref_cache {
         Some(dir) => Some(ref_cache_path(dir, &reference, &text, max_tokens)?),
         None => None,
@@ -131,7 +143,7 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         eprintln!("compare: loading reference {}", reference.display());
         let (mut reference_model, reference_tokenizer) =
-            load(&reference, &args.backend, max_tokens + 1)?;
+            load(&reference, &args.backend, max_tokens + 1, &tokenizer_paths)?;
         let mut tokens = encode(&reference_tokenizer, &text)?;
         if tokens.len() > max_tokens {
             tokens.truncate(max_tokens);
@@ -159,7 +171,12 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
             model_path.display(),
             reference.len()
         );
-        let (mut model, tokenizer) = load(model_path, &args.backend, tokens.len() + 1)?;
+        let (mut model, tokenizer) = load(
+            model_path,
+            &args.backend,
+            tokens.len() + 1,
+            &tokenizer_paths,
+        )?;
         let own = encode(&tokenizer, &text)?;
         if own.len() < tokens.len() || own[..tokens.len()] != tokens[..] {
             return Err(format!(
@@ -270,13 +287,13 @@ fn load(
     path: &Path,
     backend: &str,
     max_context: usize,
+    paths: &TokenizerPaths,
 ) -> Result<(Box<dyn GenModel>, Tokenizer), Box<dyn std::error::Error>> {
     let load_opts = load_options();
-    let paths = TokenizerPaths::default();
     let prepared = prepare_model(
         BackendRequest {
             model: path,
-            tokenizer_paths: &paths,
+            tokenizer_paths: paths,
             backend,
             max_context: Some(max_context),
             loops: None,
@@ -756,5 +773,36 @@ mod tests {
         assert_eq!(parsed["positions"], 10);
         assert_eq!(parsed["mean_kl"], 0.25);
         assert_eq!(parsed["top1_agree"], 0.9);
+    }
+
+    #[test]
+    fn compare_args_accept_tokenizer_overrides() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            compare: CompareArgs,
+        }
+
+        let cli = Cli::try_parse_from([
+            "mantle",
+            "ref.mcf",
+            "text.txt",
+            "cand.mcf",
+            "--tokenizer-json",
+            "tok/tokenizer.json",
+            "--tokenizer-config",
+            "tok/tokenizer_config.json",
+        ])
+        .expect("parse compare args");
+        assert_eq!(
+            cli.compare.tokenizer_json.as_deref(),
+            Some(Path::new("tok/tokenizer.json"))
+        );
+        assert_eq!(
+            cli.compare.tokenizer_config.as_deref(),
+            Some(Path::new("tok/tokenizer_config.json"))
+        );
     }
 }

@@ -326,26 +326,9 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
     let input = &opts.input_dir;
     let res = &opts.resources;
     let canonical_input = fs::canonicalize(input).ok();
-    let resolve_in =
-        |dir: &Path, explicit: &Option<PathBuf>, name: &str| -> Result<PathBuf, PackError> {
-            if let Some(path) = explicit {
-                return Ok(path.clone());
-            }
-            let candidate = dir.join(name);
-            if candidate.exists()
-                && let Some(root) = &canonical_input
-            {
-                let resolved = fs::canonicalize(&candidate)?;
-                if !resolved.starts_with(root) {
-                    return fail(format!(
-                        "mcf: pack: {name} resolves outside input directory via symlink"
-                    ));
-                }
-            }
-            Ok(candidate)
-        };
-    let resolve_resource =
-        |explicit: &Option<PathBuf>, name: &str| resolve_in(input, explicit, name);
+    let resolve_resource = |explicit: &Option<PathBuf>, name: &str| {
+        resolve_in(canonical_input.as_deref(), input, explicit.as_deref(), name)
+    };
     let tokenizer_dir = tokenizer_dir(input, res);
     if tokenizer_dir != *input {
         eprintln!(
@@ -353,8 +336,6 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
             tokenizer_dir.display()
         );
     }
-    let resolve_tokenizer =
-        |explicit: &Option<PathBuf>, name: &str| resolve_in(&tokenizer_dir, explicit, name);
 
     let mut chat_template_sha256: Option<String> = None;
     let mut found = FoundResources::default();
@@ -369,47 +350,13 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
             SectionType::HF_GENERATION_CONFIG_JSON,
             &resolve_resource(&res.generation_config_json, "generation_config.json")?,
         )?;
-        found.tokenizer_json = write_optional_file(
+        write_tokenizer_resources(
             &mut w,
-            SectionType::TOKENIZER_JSON,
-            &resolve_tokenizer(&res.tokenizer_json, "tokenizer.json")?,
-        )?;
-        found.vocab_json = write_optional_file(
-            &mut w,
-            SectionType::VOCAB_JSON,
-            &resolve_tokenizer(&res.vocab_json, "vocab.json")?,
-        )?;
-        let template = match &res.chat_template {
-            Some(path) => TemplateSource::Replace(path.clone()),
-            None => TemplateSource::Fill(resolve_tokenizer(&None, "chat_template.jinja")?),
-        };
-        let tok_cfg = tokenizer_config_with_template(
-            &resolve_tokenizer(&res.tokenizer_config_json, "tokenizer_config.json")?,
-            &template,
-        )?;
-        if !tok_cfg.is_empty() {
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&tok_cfg) {
-                found.custom_tokenizer_code = val
-                    .get("auto_map")
-                    .and_then(|map| map.get("AutoTokenizer"))
-                    .is_some();
-                if let Some(tpl) = val.get("chat_template").and_then(|v| v.as_str())
-                    && !tpl.is_empty()
-                {
-                    found.chat_template = true;
-                    chat_template_sha256 = Some(sha256_hex(tpl.as_bytes()));
-                }
-            }
-            w.write_section(
-                SectionType::TOKENIZER_CONFIG_JSON,
-                RESOURCE_SECTION_VERSION,
-                &tok_cfg,
-            )?;
-        }
-        found.merges_txt = write_optional_file(
-            &mut w,
-            SectionType::MERGES_TXT,
-            &resolve_tokenizer(&res.merges_txt, "merges.txt")?,
+            canonical_input.as_deref(),
+            &tokenizer_dir,
+            res,
+            &mut found,
+            &mut chat_template_sha256,
         )?;
         write_optional_file(
             &mut w,
@@ -816,6 +763,120 @@ fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>, PackError> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+fn resolve_in(
+    canonical_root: Option<&Path>,
+    dir: &Path,
+    explicit: Option<&Path>,
+    name: &str,
+) -> Result<PathBuf, PackError> {
+    if let Some(path) = explicit {
+        return Ok(path.to_path_buf());
+    }
+    let candidate = dir.join(name);
+    if candidate.exists()
+        && let Some(root) = canonical_root
+    {
+        let resolved = fs::canonicalize(&candidate)?;
+        if !resolved.starts_with(root) {
+            return fail(format!(
+                "mcf: pack: {name} resolves outside input directory via symlink"
+            ));
+        }
+    }
+    Ok(candidate)
+}
+
+fn write_tokenizer_resources(
+    w: &mut Writer<fs::File>,
+    canonical_root: Option<&Path>,
+    dir: &Path,
+    res: &Resources,
+    found: &mut FoundResources,
+    chat_template_sha256: &mut Option<String>,
+) -> Result<(), PackError> {
+    let resolve_tok = |explicit: &Option<PathBuf>, name: &str| {
+        resolve_in(canonical_root, dir, explicit.as_deref(), name)
+    };
+    found.tokenizer_json = write_optional_file(
+        w,
+        SectionType::TOKENIZER_JSON,
+        &resolve_tok(&res.tokenizer_json, "tokenizer.json")?,
+    )?;
+    found.vocab_json = write_optional_file(
+        w,
+        SectionType::VOCAB_JSON,
+        &resolve_tok(&res.vocab_json, "vocab.json")?,
+    )?;
+    let template = match &res.chat_template {
+        Some(path) => TemplateSource::Replace(path.clone()),
+        None => TemplateSource::Fill(resolve_tok(&None, "chat_template.jinja")?),
+    };
+    let tok_cfg = tokenizer_config_with_template(
+        &resolve_tok(&res.tokenizer_config_json, "tokenizer_config.json")?,
+        &template,
+    )?;
+    if !tok_cfg.is_empty() {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&tok_cfg) {
+            found.custom_tokenizer_code = val
+                .get("auto_map")
+                .and_then(|map| map.get("AutoTokenizer"))
+                .is_some();
+            if let Some(tpl) = val.get("chat_template").and_then(|v| v.as_str())
+                && !tpl.is_empty()
+            {
+                found.chat_template = true;
+                *chat_template_sha256 = Some(sha256_hex(tpl.as_bytes()));
+            }
+        }
+        w.write_section(
+            SectionType::TOKENIZER_CONFIG_JSON,
+            RESOURCE_SECTION_VERSION,
+            &tok_cfg,
+        )?;
+    }
+    found.merges_txt = write_optional_file(
+        w,
+        SectionType::MERGES_TXT,
+        &resolve_tok(&res.merges_txt, "merges.txt")?,
+    )?;
+    Ok(())
+}
+
+/// Writes tokenizer sections (`TOKENIZER_JSON`, `VOCAB_JSON`,
+/// `TOKENIZER_CONFIG_JSON` with optional `chat_template.jinja` fill, and
+/// `MERGES_TXT`) from `dir` into `w`, returning the SHA-256 of any embedded
+/// chat template.
+pub(crate) fn write_tokenizer_sections_from_dir(
+    w: &mut Writer<fs::File>,
+    dir: &Path,
+) -> Result<Option<String>, PackError> {
+    if !dir.is_dir() {
+        return fail(format!(
+            "mcf: tokenizer directory {} is not a directory",
+            dir.display()
+        ));
+    }
+    let resolved_dir = tokenizer_dir(dir, &Resources::default());
+    let canonical = fs::canonicalize(dir).ok();
+    let mut found = FoundResources::default();
+    let mut chat_template_sha256 = None;
+    write_tokenizer_resources(
+        w,
+        canonical.as_deref(),
+        &resolved_dir,
+        &Resources::default(),
+        &mut found,
+        &mut chat_template_sha256,
+    )?;
+    if !found.tokenizer_json && !found.vocab_json && !found.merges_txt {
+        return fail(format!(
+            "mcf: no tokenizer files found in {}",
+            resolved_dir.display()
+        ));
+    }
+    Ok(chat_template_sha256)
 }
 
 /// Writes the file as a section if it exists, returning whether it did.

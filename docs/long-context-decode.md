@@ -1,6 +1,6 @@
-# Long-context decode on helix
+# Long-context decode on RTX 3050 Laptop
 
-Measured on 2026-12-08 at Mantle commit `991809ae40a0981736a3ce85050632a52df5f38e`, in `/work/worktrees/conversation-perf`. The CPU is an i5-12500H and the GPU is an RTX 3050 Laptop (sm_86, 4 GiB). The Mantle CUDA binary's SHA-256 is `2990d6ae86f70b7cc41da771ec698ef45246fd074df048f7ff4b109e277bc7c3`. The comparison uses `/work/ai/llama.cpp/build/bin/llama-bench`, build 13016, commit `fac2b1567`, SHA-256 `fd77dbae73f75398cb461929f57103f55bc11f2a8b49e71f8e9422978949b647`.
+Measured on 2026-12-08 at Mantle commit `991809ae40a0981736a3ce85050632a52df5f38e`. The CPU is an i5-12500H and the GPU is an RTX 3050 Laptop (sm_86, 4 GiB). The Mantle CUDA binary's SHA-256 is `2990d6ae86f70b7cc41da771ec698ef45246fd074df048f7ff4b109e277bc7c3`. The comparison uses `llama-bench`, build 13016, commit `fac2b1567`, SHA-256 `fd77dbae73f75398cb461929f57103f55bc11f2a8b49e71f8e9422978949b647`.
 
 Mantle used `granite-4.2-3b.nq4-32.mcf`; llama-bench used `granite-4.2-3b-Q4_K_S.gguf`. These are different quantisations, so the comparison isn't same-bits. Mantle doesn't run the GGUF directly. Mantle's prompt repeats ` hello` once per input token; llama-bench generates its own depth-filling tokens. Both generated exactly 64 timed tokens at each depth, with f16 KV and full GPU offload. At depth zero, Mantle used a one-token prompt and llama-bench used `-d 0`.
 
@@ -39,7 +39,7 @@ target/release/mantle run -m /work/models/mcf/granite-4.2-3b.nq4-32.mcf \
   --backend cuda --cache-type f16 --no-template --temp 0 -n 64 -c 16512 \
   --stats json -p "$PROMPT"
 # Repeat the Mantle command with --profile for the phase table.
-/work/ai/llama.cpp/build/bin/llama-bench \
+llama-bench \
   -m /work/models/gguf/ibm-granite/granite-4.2-3b-GGUF/granite-4.2-3b-Q4_K_S.gguf \
   -ngl 99 -fa on -ctk f16 -ctv f16 -p 0 -n 64 -d "$DEPTH" -r 1 -o json
 ```

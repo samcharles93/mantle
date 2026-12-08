@@ -257,14 +257,14 @@ mod tests {
     #[test]
     fn config_dir_needs_an_absolute_xdg_or_a_home() {
         assert_eq!(
-            user_config_dir(Some("/xdg"), Some("/home/sam")),
+            user_config_dir(Some("/xdg"), Some("/home/user")),
             Some(PathBuf::from("/xdg"))
         );
         assert_eq!(
-            user_config_dir(None, Some("/home/sam")),
-            Some(PathBuf::from("/home/sam/.config"))
+            user_config_dir(None, Some("/home/user")),
+            Some(PathBuf::from("/home/user/.config"))
         );
-        assert_eq!(user_config_dir(Some("relative"), Some("/home/sam")), None);
+        assert_eq!(user_config_dir(Some("relative"), Some("/home/user")), None);
         assert_eq!(user_config_dir(None, None), None);
     }
 
