@@ -78,8 +78,14 @@ mod cost;
 mod generate;
 mod looped;
 mod prefill;
+mod streams;
 
 pub use prefill::PrefillStats;
+use streams::{
+    DeviceHeadInput, DeviceNgramEmbedding, DeviceResidual, StreamScratch, account_mixer_weights,
+    account_ngram_weights, planned_stream_aux_bytes, run_stream_decoder_layers, stream_dims,
+    upload_mixer, upload_ngram, validate_streams,
+};
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
@@ -95,7 +101,8 @@ use mantle_engine::profile::Phase;
 use crate::nvtx::{self, nvtx_range};
 use crate::profile::{Compute, Cost, Op, Stage, StageGuard, span};
 use mantle_engine::runtime::{
-    ConvKernel, DeltaNetLayer, Instance, Layer, LoadedVec, MoELayer, Weight, largest_context_within,
+    ConvKernel, DeltaNetLayer, GateActivation, HeadInput, Instance, Layer, LoadedVec, MoELayer,
+    Residual, Weight, largest_context_within,
 };
 use mantle_kernels::gemm::quant::{QuantMat, dequantize_row};
 use mantle_kernels::quant::{K6_BLOCK_BYTES, K6Weights, decode_k6_row};
@@ -207,25 +214,6 @@ fn shape(tensor: &str, message: impl Into<String>) -> DeviceError {
         tensor: tensor.to_string(),
         message: message.into(),
     }
-}
-
-/// The final norm. The device runs single-stream models only, so a stream
-/// mixer before the head is refused rather than skipped.
-fn head_norm(instance: &Instance) -> Result<&LoadedVec, DeviceError> {
-    instance
-        .head_input
-        .norm()
-        .ok_or_else(|| unsupported("residual streams (hyper-connections) before the output head"))
-}
-
-/// A layer's attention and FFN input norms, refusing a multi-stream layer.
-fn layer_norms(layer: &Layer) -> Result<(&LoadedVec, &LoadedVec), DeviceError> {
-    layer.single_norms().ok_or_else(|| {
-        unsupported(format!(
-            "layer {}: residual streams (hyper-connections)",
-            layer.index
-        ))
-    })
 }
 
 fn unsupported(message: impl Into<String>) -> DeviceError {
@@ -880,6 +868,8 @@ struct DeviceAttention {
     /// Why the batched prefill gate refuses this layer's RoPE setup, if it
     /// does (the reference's `batchedLayerEligible` NoRoPE and table checks).
     prefill_blocker: Option<String>,
+    /// Temporary dense-only cap for QSA layers before GPU QSA lands.
+    qsa_dense_cap: Option<(usize, usize)>,
 }
 
 /// The LFM2/LFM3 short-conv block of one recurrent layer.
@@ -950,23 +940,38 @@ struct DeviceDeltaNet {
     value_dim: usize,
     conv_dim: usize,
     conv_klen: usize,
+    output_gate: GateActivation,
 }
 
 /// Per-layer resident parameters.
 struct DeviceLayer {
-    attn_norm: DeviceBuffer,
+    residual: DeviceResidual,
     post_attn_norm: Option<DeviceBuffer>,
-    ffn_norm: DeviceBuffer,
     post_ffn_norm: Option<DeviceBuffer>,
     attention: Option<DeviceAttention>,
     short_conv: Option<DeviceShortConv>,
     delta_net: Option<DeviceDeltaNet>,
+    ngram_embed: Option<Box<DeviceNgramEmbedding>>,
     ffn: DeviceFfn,
     ffn_activation: FfnActivation,
     gemma4_round: bool,
     layer_scale: f32,
     ple: Option<DevicePleLayer>,
     block: Option<Box<looped::DeviceBlockLayer>>,
+}
+
+impl DeviceLayer {
+    pub(super) fn single_norms(&self) -> Result<(&DeviceBuffer, &DeviceBuffer), DeviceError> {
+        match &self.residual {
+            DeviceResidual::Single {
+                attn_norm,
+                ffn_norm,
+            } => Ok((attn_norm, ffn_norm)),
+            DeviceResidual::Streams { .. } => {
+                Err(shape("residual", "expected single-stream layer norms"))
+            }
+        }
+    }
 }
 
 /// A layer's feed-forward block.
@@ -1223,6 +1228,7 @@ struct Scratch {
     sc_proj: DeviceBuffer,
     sc_conv: DeviceBuffer,
     delta: Option<DeltaScratch>,
+    streams: Option<StreamScratch>,
     /// Gemma 4 per-layer inputs, `[layer_count * ple_hidden]` each.
     /// `ple_input` holds the per-layer inputs across the layer loop,
     /// `ple_proj` the projection output, `ple_tok` the token row, and
@@ -1291,6 +1297,9 @@ struct Dims {
     ple_layer_count: usize,
     max_gate_concat: usize,
     has_v_norm: bool,
+    streams: usize,
+    max_stream_rank: usize,
+    max_ngram_embed: usize,
     max_context: usize,
 }
 
@@ -1309,6 +1318,9 @@ impl Dims {
             .max(self.max_delta_value_dim)
             .max(self.ple_total())
             .max(self.max_gate_concat)
+            .max(self.streams * self.hidden)
+            .max(self.max_stream_rank)
+            .max(self.max_ngram_embed)
     }
 }
 
@@ -1330,7 +1342,7 @@ pub struct DeviceModel {
     per_layer: Option<DevicePerLayerInputs>,
     looped: Option<Box<looped::DeviceLooped>>,
     output: Resident,
-    output_norm: DeviceBuffer,
+    head_input: DeviceHeadInput,
     /// Holds the latest host embedding row until its queued copy completes.
     host_token_row: Vec<f32>,
     /// Holds the latest host per-layer embedding row when `per_layer` is set.
@@ -1511,7 +1523,12 @@ impl DeviceModel {
         } else {
             None
         };
-        let output_norm = upload_values(&cuda, head_norm(&instance)?)?;
+        let head_input = match &instance.head_input {
+            HeadInput::Norm(norm) => DeviceHeadInput::Norm(upload_values(&cuda, norm)?),
+            HeadInput::Streams(mixer) => {
+                DeviceHeadInput::Streams(Box::new(upload_mixer(&cuda, mixer, &mut cache)?))
+            }
+        };
 
         let per_layer = match &instance.gemma4_per_layer {
             Some(pl) => Some(DevicePerLayerInputs {
@@ -1552,7 +1569,7 @@ impl DeviceModel {
         };
 
         let actual_aux_bytes = actual_aux_bytes(
-            &output_norm,
+            &head_input,
             per_layer.as_ref(),
             looped_static
                 .as_ref()
@@ -1691,7 +1708,7 @@ impl DeviceModel {
             per_layer,
             looped: looped_state,
             output,
-            output_norm,
+            head_input,
             host_token_row: vec![0.0; dims.hidden],
             host_ple_row,
             unpadded_vocab_size: config.unpadded_vocab_size,
@@ -1806,6 +1823,9 @@ impl DeviceModel {
                 scale_f32_in_place(&self.cuda, &mut dn.conv_state, 0.0)?;
                 scale_f32_in_place(&self.cuda, &mut dn.recurrent_state, 0.0)?;
             }
+            if let Some(ngram) = &mut layer.ngram_embed {
+                ngram.reset(&self.cuda)?;
+            }
         }
         if let Some(looped) = &mut self.looped {
             looped.reset(&self.cuda)?;
@@ -1825,7 +1845,7 @@ impl DeviceModel {
         let recurrent = self
             .layers
             .iter()
-            .any(|l| l.short_conv.is_some() || l.delta_net.is_some());
+            .any(|l| l.short_conv.is_some() || l.delta_net.is_some() || l.ngram_embed.is_some());
         let wrapped = self.kv.iter().flatten().any(|c| self.pos > c.cache_len);
         if recurrent || wrapped {
             return false;
@@ -2039,7 +2059,7 @@ impl DeviceModel {
             return self.run_looped_core(taps);
         }
         self.load_per_layer_inputs(token)?;
-        self.run_decoder_layers(0, taps)
+        self.run_decoder_layers(token, 0, taps)
     }
 
     /// Loads `token`'s scaled embedding into the residual stream.
@@ -2082,6 +2102,7 @@ impl DeviceModel {
     /// resumes a token whose earlier layers ran elsewhere.
     fn run_decoder_layers(
         &mut self,
+        token: u32,
         first: usize,
         mut taps: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<(), DeviceError> {
@@ -2097,7 +2118,7 @@ impl DeviceModel {
             embedding: _,
             resident_embedding: _,
             output,
-            output_norm,
+            head_input,
             host_token_row: _,
             per_layer,
             dims,
@@ -2110,6 +2131,33 @@ impl DeviceModel {
             pos: model_pos,
             ..
         } = self;
+
+        if let Some(head_mixer) = head_input.streams() {
+            run_stream_decoder_layers(
+                cuda,
+                blas,
+                layers,
+                kv,
+                scratch,
+                head_mixer,
+                output,
+                token,
+                pos,
+                dims.hidden,
+                dims.vocab,
+                *rms_epsilon,
+                *lm_head_multiplier,
+                *final_logit_softcap,
+                *attn_logit_softcap,
+                *int8_decode,
+                taps,
+            )?;
+            *model_pos += 1;
+            return Ok(());
+        }
+        let output_norm = head_input
+            .norm()
+            .ok_or_else(|| shape("output_norm", "missing output norm"))?;
 
         if let Some(taps) = taps.as_deref_mut() {
             let mut row = vec![0.0; dims.hidden];
@@ -2131,6 +2179,7 @@ impl DeviceModel {
             let next = tail.first();
             nvtx::set_layer(index);
             let _layer = nvtx_range!("L{index} layer [1 row]");
+            let (attn_norm, _) = layer.single_norms()?;
             if !attn_norm_done {
                 let _p = PhaseScope::new(cuda, Phase::AttnNorm);
                 ready = attn_quantised_width(layer, *int8_decode);
@@ -2146,7 +2195,7 @@ impl DeviceModel {
                     branch: None,
                     post_weight: None,
                     scale: 1.0,
-                    norm_weight: &layer.attn_norm,
+                    norm_weight: attn_norm,
                     out: &mut scratch.norm,
                     quant: ready.map(|cols| QuantTarget {
                         xq: &mut scratch.x_quant,
@@ -2219,12 +2268,13 @@ impl DeviceModel {
                 "L{index} attn_residual_ffn_norm [1x{}]",
                 dims.hidden
             );
+            let (_, ffn_norm) = layer.single_norms()?;
             ResidualRmsNorm {
                 x: &mut scratch.x,
                 branch: Some(&scratch.proj),
                 post_weight: layer.post_attn_norm.as_ref(),
                 scale: *residual_scale,
-                norm_weight: &layer.ffn_norm,
+                norm_weight: ffn_norm,
                 out: &mut scratch.norm,
                 quant: ready.map(|cols| QuantTarget {
                     xq: &mut scratch.x_quant,
@@ -2307,8 +2357,8 @@ impl DeviceModel {
                 // between them, so a tapped run keeps them apart.
                 let _p = PhaseScope::new(cuda, Phase::PostFfnResidual);
                 let (norm_weight, norm_label) = match next {
-                    Some(next) => (&next.attn_norm, "attn_norm"),
-                    None => (&*output_norm, "output_norm"),
+                    Some(next) => (next.single_norms()?.0, "attn_norm"),
+                    None => (output_norm, "output_norm"),
                 };
                 if taps.is_none() {
                     ready = match next {
@@ -3303,6 +3353,7 @@ fn run_delta_net(
         dn.head_value_dim,
         dn.num_value_heads,
         true,
+        dn.output_gate == GateActivation::Sigmoid,
     )?;
 
     matvec_selected(
@@ -3390,6 +3441,11 @@ fn run_attention(
     mode: Int8Decode,
     ready: Option<usize>,
 ) -> Result<(), DeviceError> {
+    if let Some((budget, ratio)) = attention.qsa_dense_cap
+        && (pos + 1) / ratio > budget / ratio
+    {
+        return Err(unsupported("QSA sparse selection past dense threshold"));
+    }
     let q_dim = attention.q_dim;
     let kv_stride = attention.kv_stride;
     let kv_heads = attention.kv_heads;
@@ -3811,6 +3867,17 @@ impl Scratch {
         } else {
             None
         };
+        let streams = if dims.streams > 0 {
+            Some(StreamScratch::new(
+                cuda,
+                dims.hidden,
+                dims.streams,
+                dims.max_stream_rank,
+                dims.max_ngram_embed,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             x: cuda.alloc_f32(dims.hidden)?,
             norm: cuda.alloc_f32(dims.hidden)?,
@@ -3835,6 +3902,7 @@ impl Scratch {
             sc_proj: cuda.alloc_f32(3 * dims.hidden)?,
             sc_conv: cuda.alloc_f32(dims.hidden)?,
             delta,
+            streams,
             ple_input,
             ple_proj,
             ple_tok,
@@ -3896,6 +3964,7 @@ impl Scratch {
             total += buffer.byte_len();
         }
         total += self.delta.as_ref().map_or(0, DeltaScratch::byte_len);
+        total += self.streams.as_ref().map_or(0, StreamScratch::byte_len);
         total + self.attn_splits.byte_len()
     }
 }
@@ -3929,6 +3998,12 @@ fn scratch_bytes(dims: &Dims) -> usize {
     if ple > 0 {
         f32_elems += 3 * ple + dims.ple_hidden;
     }
+    f32_elems += StreamScratch::planned_f32_elems(
+        dims.hidden,
+        dims.streams,
+        dims.max_stream_rank,
+        dims.max_ngram_embed,
+    );
     let bf16_elems = dims.max_activation();
     let i32_elems = 1;
     let i8_elems = 2 * Scratch::quant_blocks(dims) * 32;
@@ -4049,6 +4124,7 @@ fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
         Some(per_layer) => (per_layer.hidden_size, per_layer.layer_count),
         None => (0, 0),
     };
+    let (streams, max_stream_rank, max_ngram_embed) = stream_dims(instance);
     Ok(Dims {
         hidden,
         vocab,
@@ -4065,6 +4141,9 @@ fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
         ple_layer_count,
         max_gate_concat,
         has_v_norm,
+        streams,
+        max_stream_rank,
+        max_ngram_embed,
         max_context: instance.max_context,
     })
 }
@@ -4182,13 +4261,6 @@ fn validate_supported(
         if layer.gemma4_moe.is_some() {
             return Err(what("Gemma 4 MoE block"));
         }
-        if layer
-            .delta_net
-            .as_ref()
-            .is_some_and(|dn| dn.output_gate != mantle_engine::runtime::GateActivation::Silu)
-        {
-            return Err(what("DeltaNet sigmoid output gate"));
-        }
         if !is_block {
             if layer.block_residual.is_some() {
                 return Err(what("block-attention residual"));
@@ -4222,10 +4294,9 @@ fn validate_supported(
         // An empty activation means the loader did not populate it; the
         // engine's dense FFN defaults to SiLU in that case.
         parse_ffn_activation(&layer.ffn_activation)?;
-        let Some((attn_norm, ffn_norm)) = layer.single_norms() else {
-            return Err(what("residual streams (hyper-connections)"));
-        };
-        if attn_norm.len() != hidden || ffn_norm.len() != hidden {
+        if let Some((attn_norm, ffn_norm)) = layer.single_norms()
+            && (attn_norm.len() != hidden || ffn_norm.len() != hidden)
+        {
             return Err(what("norm width differs from hidden size"));
         }
         for norm in [&layer.post_attn_norm, &layer.post_ffn_norm]
@@ -4292,6 +4363,7 @@ fn validate_supported(
         if !attn_type.is_empty()
             && attn_type != "full_attention"
             && attn_type != "sliding_attention"
+            && attn_type != "indexed_attention"
             && attn_type != "attention"
         {
             return Err(what(&format!(
@@ -4440,8 +4512,15 @@ fn validate_supported(
             ),
         ));
     }
-    let output_norm = head_norm(instance)?;
-    if output_norm.len() != hidden {
+    if is_block && instance.head_input.norm().is_none() {
+        return Err(unsupported(
+            "stream models do not support block-residual loops",
+        ));
+    }
+    validate_streams(instance)?;
+    if let Some(output_norm) = instance.head_input.norm()
+        && output_norm.len() != hidden
+    {
         return Err(shape(
             &output_norm.name,
             "output norm width differs from hidden size",
@@ -4834,10 +4913,20 @@ fn planned_weight_bytes_with(
             account_weight(&ple.input_gate, &mut seen, &mut total)?;
             account_weight(&ple.projection, &mut seen, &mut total)?;
         }
+        if let Residual::Streams { attn, ffn } = &layer.residual {
+            account_mixer_weights(attn, &mut seen, &mut total)?;
+            account_mixer_weights(ffn, &mut seen, &mut total)?;
+        }
+        if let Some(ngram) = &layer.ngram_embed {
+            account_ngram_weights(ngram, &mut seen, &mut total)?;
+        }
         looped::account_block_layer_weights(layer, &mut seen, &mut total)?;
     }
     if let Some(per_layer) = &instance.gemma4_per_layer {
         account_weight(&per_layer.projection, &mut seen, &mut total)?;
+    }
+    if let HeadInput::Streams(head) = &instance.head_input {
+        account_mixer_weights(head, &mut seen, &mut total)?;
     }
     Ok(total)
 }
@@ -4938,7 +5027,14 @@ fn planned_aux_bytes(
         *count += 1;
         Ok(())
     }
-    add_typed(&mut bytes, &mut count, head_norm(instance)?.len(), 4)?;
+    if let Some(norm) = instance.head_input.norm() {
+        add_typed(&mut bytes, &mut count, norm.len(), 4)?;
+    }
+    let (stream_aux, stream_count) = planned_stream_aux_bytes(instance)?;
+    bytes = bytes
+        .checked_add(stream_aux)
+        .ok_or_else(|| shape("residency", "stream auxiliary size overflows usize"))?;
+    count += stream_count;
     let mut v_ones_sizes: BTreeSet<usize> = BTreeSet::new();
     if let Some(per_layer) = &instance.gemma4_per_layer {
         add_typed(&mut bytes, &mut count, per_layer.projection_norm.len(), 4)?;
@@ -4959,9 +5055,10 @@ fn planned_aux_bytes(
                 .ok_or_else(|| shape("residency", "native MoE size overflows usize"))?;
             count += moe_tensors;
         }
-        let (attn_norm, ffn_norm) = layer_norms(layer)?;
-        add_typed(&mut bytes, &mut count, attn_norm.len(), 4)?;
-        add_typed(&mut bytes, &mut count, ffn_norm.len(), 4)?;
+        if let Some((attn_norm, ffn_norm)) = layer.single_norms() {
+            add_typed(&mut bytes, &mut count, attn_norm.len(), 4)?;
+            add_typed(&mut bytes, &mut count, ffn_norm.len(), 4)?;
+        }
         if let Some(norm) = &layer.post_attn_norm {
             add_typed(&mut bytes, &mut count, norm.len(), 4)?;
         }
@@ -5120,20 +5217,28 @@ fn planned_kv_rounded(
 /// What the upload path actually allocated for [`planned_aux_bytes`]'s part of
 /// the residency report.
 fn actual_aux_bytes(
-    output_norm: &DeviceBuffer,
+    head_input: &DeviceHeadInput,
     per_layer: Option<&DevicePerLayerInputs>,
     looped_aux: usize,
     layers: &[DeviceLayer],
     v_ones: &HashMap<usize, Rc<DeviceBuffer>>,
 ) -> usize {
-    let mut total = output_norm.byte_len();
+    let mut total = head_input.aux_byte_len();
     if let Some(per_layer) = per_layer {
         total += per_layer.projection_norm.byte_len();
     }
     total += looped_aux;
     for layer in layers {
-        total += layer.attn_norm.byte_len()
-            + layer.ffn_norm.byte_len()
+        total += match &layer.residual {
+            DeviceResidual::Single {
+                attn_norm,
+                ffn_norm,
+            } => attn_norm.byte_len() + ffn_norm.byte_len(),
+            DeviceResidual::Streams { attn, ffn } => attn.aux_byte_len() + ffn.aux_byte_len(),
+        } + layer
+            .ngram_embed
+            .as_ref()
+            .map_or(0, |ngram| ngram.aux_byte_len())
             + layer
                 .post_attn_norm
                 .as_ref()
@@ -5769,13 +5874,35 @@ fn upload_layer(
     // Gemma 4 BF16 rounding: the block rounds activations to BF16 when
     // it has a per-layer input, an MoE block, or a non-unit layer scale.
     let gemma4_round = ple.is_some() || layer.gemma4_moe.is_some() || layer.layer_scale != 1.0;
-    let (attn_norm, ffn_norm) = layer_norms(layer)?;
-    let attn_norm = upload_values(cuda, attn_norm)?;
+    let residual = match &layer.residual {
+        Residual::Single {
+            attn_norm,
+            ffn_norm,
+        } => DeviceResidual::Single {
+            attn_norm: upload_values(cuda, attn_norm)?,
+            ffn_norm: upload_values(cuda, ffn_norm)?,
+        },
+        Residual::Streams { attn, ffn } => DeviceResidual::Streams {
+            attn: Box::new(upload_mixer(cuda, attn, cache)?),
+            ffn: Box::new(upload_mixer(cuda, ffn, cache)?),
+        },
+    };
+    let ngram_embed = match &layer.ngram_embed {
+        Some(ngram) => {
+            let streams = match &residual {
+                DeviceResidual::Streams { attn, .. } => attn.streams,
+                DeviceResidual::Single { .. } => {
+                    return Err(unsupported("n-gram PLE block requires residual streams"));
+                }
+            };
+            Some(Box::new(upload_ngram(cuda, ngram, streams, cache)?))
+        }
+        None => None,
+    };
     let post_attn_norm = match &layer.post_attn_norm {
         Some(norm) => Some(upload_values(cuda, norm)?),
         None => None,
     };
-    let ffn_norm = upload_values(cuda, ffn_norm)?;
     let post_ffn_norm = match &layer.post_ffn_norm {
         Some(norm) => Some(upload_values(cuda, norm)?),
         None => None,
@@ -5785,9 +5912,8 @@ fn upload_layer(
         if let Some(conv) = &layer.short_conv {
             let exact = shortconv_is_exact(conv);
             return Ok(DeviceLayer {
-                attn_norm,
+                residual,
                 post_attn_norm,
-                ffn_norm,
                 post_ffn_norm,
                 attention: None,
                 short_conv: Some(DeviceShortConv {
@@ -5800,6 +5926,7 @@ fn upload_layer(
                     exact,
                 }),
                 delta_net: None,
+                ngram_embed,
                 ffn,
                 ffn_activation,
                 gemma4_round,
@@ -5817,9 +5944,8 @@ fn upload_layer(
             cuda.alloc_from(&dn.conv_state)?
         };
         return Ok(DeviceLayer {
-            attn_norm,
+            residual,
             post_attn_norm,
-            ffn_norm,
             post_ffn_norm,
             attention: None,
             short_conv: None,
@@ -5843,7 +5969,9 @@ fn upload_layer(
                 value_dim: dn.value_dim,
                 conv_dim: 2 * dn.key_dim + dn.value_dim,
                 conv_klen: dn.conv.cols,
+                output_gate: dn.output_gate,
             }),
+            ngram_embed,
             ffn,
             ffn_activation,
             gemma4_round,
@@ -5928,9 +6056,8 @@ fn upload_layer(
     };
 
     Ok(DeviceLayer {
-        attn_norm,
+        residual,
         post_attn_norm,
-        ffn_norm,
         post_ffn_norm,
         attention: Some(DeviceAttention {
             wq: upload_weight(cuda, wq, cache)?,
@@ -5983,9 +6110,14 @@ fn upload_layer(
             kv_source,
             owns_kv,
             prefill_blocker,
+            qsa_dense_cap: layer
+                .qsa_indexer
+                .as_ref()
+                .map(|q| (q.budget, q.compress_ratio)),
         }),
         short_conv: None,
         delta_net: None,
+        ngram_embed,
         ffn,
         ffn_activation,
         gemma4_round,

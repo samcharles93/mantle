@@ -243,8 +243,16 @@ impl DeviceModel {
                 ));
             }
         }
+        if self.head_input.streams().is_some() {
+            return Some("residual streams run token by token".into());
+        }
         let dims = &self.dims;
         for (index, layer) in self.layers.iter().enumerate().take(owned_end) {
+            if layer.ngram_embed.is_some() {
+                return Some(format!(
+                    "layer {index}: n-gram embedding runs token by token"
+                ));
+            }
             // A recurrent layer has no attention block, but it still has the
             // batched FFN.
             if layer.ffn.dense().is_none() {
@@ -348,7 +356,7 @@ impl DeviceModel {
             hidden,
         )?;
         self.pos += n - 1;
-        self.run_decoder_layers(owned_end, None)?;
+        self.run_decoder_layers(last_token, owned_end, None)?;
         self.scratch
             .logits
             .download(&self.cuda, &mut self.scratch.host_logits)?;
@@ -426,15 +434,8 @@ impl DeviceModel {
                 cost::rmsnorm(n, hidden),
                 "L{index} attn_norm [{n}x{hidden}]"
             );
-            rmsnorm_rows(
-                cuda,
-                &mut batch.normed,
-                &batch.x,
-                &layer.attn_norm,
-                eps,
-                hidden,
-                n,
-            )?;
+            let attn_norm = layer.single_norms()?.0;
+            rmsnorm_rows(cuda, &mut batch.normed, &batch.x, attn_norm, eps, hidden, n)?;
             drop(range);
             if let Some(conv) = &mut layer.short_conv {
                 let _range = span!(
@@ -499,15 +500,8 @@ impl DeviceModel {
                 cost::rmsnorm(n, hidden),
                 "L{index} ffn_norm [{n}x{hidden}]"
             );
-            rmsnorm_rows(
-                cuda,
-                &mut batch.normed,
-                &batch.x,
-                &layer.ffn_norm,
-                eps,
-                hidden,
-                n,
-            )?;
+            let ffn_norm = layer.single_norms()?.1;
+            rmsnorm_rows(cuda, &mut batch.normed, &batch.x, ffn_norm, eps, hidden, n)?;
             if layer.gemma4_round {
                 round_bf16_n(cuda, &mut batch.normed, n * hidden)?;
             }
@@ -539,7 +533,7 @@ impl DeviceModel {
             cuda,
             scratch,
             output,
-            output_norm,
+            head_input,
             dims,
             rms_epsilon,
             lm_head_multiplier,
@@ -548,6 +542,12 @@ impl DeviceModel {
             pos,
             ..
         } = self;
+        let output_norm = head_input.norm().ok_or_else(|| {
+            shape(
+                "output_norm",
+                "batched prefill requires a single output norm",
+            )
+        })?;
         let hidden = dims.hidden;
         let eps = *rms_epsilon;
         // Norm, then the n = 1 decode matvec.
@@ -1319,7 +1319,8 @@ fn finish_gemma4_layer(
         gemm: scratch,
         ..
     } = batch;
-    let hidden = layer.ffn_norm.len();
+    let (_, ffn_norm) = layer.single_norms()?;
+    let hidden = ffn_norm.len();
     let wide = n * hidden;
 
     if let Some(post) = &layer.post_ffn_norm {
@@ -1547,6 +1548,7 @@ fn run_delta_net_batch(
         dn.head_value_dim,
         n * dn.num_value_heads,
         true,
+        dn.output_gate == mantle_engine::runtime::GateActivation::Sigmoid,
     )?;
 
     gemm.project(Op::RecurrentProj, scratch, &dn.out_proj, &delta.v, proj, n)

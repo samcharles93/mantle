@@ -24,6 +24,7 @@ mod moe;
 mod nvtx;
 mod profile;
 mod recurrent;
+mod streams;
 mod vision;
 
 pub use attn::*;
@@ -35,6 +36,7 @@ pub use matvec::*;
 pub use moe::*;
 pub use profile::{Aggregate, Compute, Cost, Op, ProfileHandle, Stage};
 pub use recurrent::*;
+pub use streams::*;
 pub use vision::*;
 
 use std::ffi::c_void;

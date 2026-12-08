@@ -4,7 +4,11 @@ __device__ __forceinline__ float silu_fast(float x) {
     return x / (1.0f + __expf(-x));
 }
 
-template <bool NormBeforeGate>
+__device__ __forceinline__ float sigmoid_exact(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+template <bool NormBeforeGate, bool SigmoidGate>
 __global__ void rmsnorm_gated_f32_kernel(
     float *__restrict__ out,
     const float *__restrict__ y,
@@ -39,12 +43,14 @@ __global__ void rmsnorm_gated_f32_kernel(
         __syncthreads();
         for (size_t i = tid; i < (size_t)n; i += blockDim.x) {
             float yn = y[i] * scale * weight[i];
-            out[i] = yn * silu_fast(z[i]);
+            float gate = SigmoidGate ? sigmoid_exact(z[i]) : silu_fast(z[i]);
+            out[i] = yn * gate;
         }
     } else {
         float sum_sq = 0.0f;
         for (size_t i = tid; i < (size_t)n; i += blockDim.x) {
-            float t = y[i] * silu_fast(z[i]);
+            float gate = SigmoidGate ? sigmoid_exact(z[i]) : silu_fast(z[i]);
+            float t = y[i] * gate;
             out[i] = t;
             sum_sq += t * t;
         }
@@ -75,6 +81,7 @@ int mantleCudaRMSNormGatedHeadsF32(
     int head_dim,
     int n_heads,
     int norm_before_gate,
+    int sigmoid_gate,
     cudaStream_t stream) {
     if (head_dim <= 0 || n_heads <= 0) {
         return cudaSuccess;
@@ -82,11 +89,17 @@ int mantleCudaRMSNormGatedHeadsF32(
     int blockSize = 256;
     if (head_dim < 256) blockSize = 128;
     if (head_dim < 128) blockSize = 64;
-    if (norm_before_gate) {
-        rmsnorm_gated_f32_kernel<true>
+    if (norm_before_gate && sigmoid_gate) {
+        rmsnorm_gated_f32_kernel<true, true>
+            <<<n_heads, blockSize, 0, stream>>>(out, y, z, weight, eps, head_dim);
+    } else if (norm_before_gate) {
+        rmsnorm_gated_f32_kernel<true, false>
+            <<<n_heads, blockSize, 0, stream>>>(out, y, z, weight, eps, head_dim);
+    } else if (sigmoid_gate) {
+        rmsnorm_gated_f32_kernel<false, true>
             <<<n_heads, blockSize, 0, stream>>>(out, y, z, weight, eps, head_dim);
     } else {
-        rmsnorm_gated_f32_kernel<false>
+        rmsnorm_gated_f32_kernel<false, false>
             <<<n_heads, blockSize, 0, stream>>>(out, y, z, weight, eps, head_dim);
     }
     return cudaGetLastError();
@@ -100,9 +113,10 @@ int mantleCudaRMSNormGatedF32(
     float eps,
     int n,
     int norm_before_gate,
+    int sigmoid_gate,
     cudaStream_t stream) {
     return mantleCudaRMSNormGatedHeadsF32(
-        out, y, z, weight, eps, n, 1, norm_before_gate, stream);
+        out, y, z, weight, eps, n, 1, norm_before_gate, sigmoid_gate, stream);
 }
 
 }

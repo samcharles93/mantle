@@ -138,6 +138,7 @@ unsafe extern "C" {
         head_dim: i32,
         n_heads: i32,
         norm_before_gate: i32,
+        sigmoid_gate: i32,
         stream: CudaStream,
     ) -> i32;
     pub(crate) fn mantleCudaAddVectorsF32(
@@ -158,6 +159,76 @@ unsafe extern "C" {
         data: *mut f32,
         scale: f32,
         n: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaRepeatStreamsF32(
+        dst: *mut f32,
+        src: *const f32,
+        hidden: i32,
+        streams: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaRMSNormGroupedF32(
+        out: *mut f32,
+        x: *const f32,
+        weight: *const f32,
+        eps: f32,
+        hidden: i32,
+        streams: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaStreamMixActivationF32(
+        down: *mut f32,
+        rank: i32,
+        streams: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaStreamMixReduceF32(
+        mixed: *mut f32,
+        up: *const f32,
+        normed: *const f32,
+        hidden: i32,
+        streams: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaStreamInjectWeightsF32(
+        logits: *mut f32,
+        streams: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaStreamWriteBackF32(
+        state: *mut f32,
+        out: *const f32,
+        inject: *const f32,
+        hidden: i32,
+        streams: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaNgramGateValueF32(
+        gated: *mut f32,
+        key_normed: *const f32,
+        query_normed: *const f32,
+        value: *const f32,
+        hidden: i32,
+        streams: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaCausalConvDilatedStepF32(
+        input: *const f32,
+        weight: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        channels: i32,
+        klen: i32,
+        dilation: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaNgramResidualSiluAddF32(
+        state: *mut f32,
+        gated: *const f32,
+        conv: *const f32,
+        width: i32,
         stream: CudaStream,
     ) -> i32;
     pub(crate) fn mantleCudaCopyStridedRowsF32(

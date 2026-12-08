@@ -234,6 +234,7 @@ fn launch_rmsnorm_gated(
     head_dim: usize,
     n_heads: usize,
     norm_before_gate: bool,
+    sigmoid_gate: bool,
 ) -> Result<(), CudaError> {
     let head_cuda = dim(op, "head_dim", head_dim)?;
     let heads_cuda = dim(op, "n_heads", n_heads)?;
@@ -254,6 +255,7 @@ fn launch_rmsnorm_gated(
                 head_cuda,
                 heads_cuda,
                 i32::from(norm_before_gate),
+                i32::from(sigmoid_gate),
                 cuda.stream,
             )
         },
@@ -261,10 +263,10 @@ fn launch_rmsnorm_gated(
     )
 }
 
-/// Fused RMSNorm with a SiLU gate.
+/// Fused RMSNorm with a SiLU or sigmoid gate.
 ///
-/// `norm_before_gate` selects `rmsnorm(y) * silu(z)` when true, or
-/// `rmsnorm(y * silu(z))` when false. All buffers hold `n` f32 elements.
+/// `norm_before_gate` selects `rmsnorm(y) * gate(z)` when true, or
+/// `rmsnorm(y * gate(z))` when false. All buffers hold `n` f32 elements.
 pub fn rmsnorm_gated(
     cuda: &Cuda,
     out: &mut DeviceBuffer,
@@ -273,14 +275,28 @@ pub fn rmsnorm_gated(
     weight: &DeviceBuffer,
     eps: f32,
     norm_before_gate: bool,
+    sigmoid_gate: bool,
 ) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaRMSNormGatedF32";
     let n = y.len;
     same_len(OP, &[(out, "out"), (z, "z"), (weight, "weight")], n)?;
-    launch_rmsnorm_gated(OP, cuda, out, y, z, weight, eps, n, 1, norm_before_gate)
+    launch_rmsnorm_gated(
+        OP,
+        cuda,
+        out,
+        y,
+        z,
+        weight,
+        eps,
+        n,
+        1,
+        norm_before_gate,
+        sigmoid_gate,
+    )
 }
 
-/// Per-head fused RMSNorm with a SiLU gate over `n_heads` heads of `head_dim`.
+/// Per-head fused RMSNorm with a SiLU or sigmoid gate over `n_heads` heads of
+/// `head_dim`.
 ///
 /// `out`, `y`, and `z` hold at least `n_heads * head_dim` f32 elements, and
 /// `weight` holds at least `head_dim` f32 elements shared across heads.
@@ -294,6 +310,7 @@ pub fn rmsnorm_gated_heads(
     head_dim: usize,
     n_heads: usize,
     norm_before_gate: bool,
+    sigmoid_gate: bool,
 ) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaRMSNormGatedHeadsF32";
     let total = head_dim
@@ -314,6 +331,7 @@ pub fn rmsnorm_gated_heads(
         head_dim,
         n_heads,
         norm_before_gate,
+        sigmoid_gate,
     )
 }
 

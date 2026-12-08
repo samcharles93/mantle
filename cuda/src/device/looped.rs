@@ -1541,7 +1541,7 @@ impl DeviceModel {
             layers,
             scratch,
             output,
-            output_norm,
+            head_input,
             looped,
             dims,
             rms_epsilon,
@@ -1552,6 +1552,9 @@ impl DeviceModel {
             pos: model_pos,
             ..
         } = self;
+        let output_norm = head_input
+            .norm()
+            .ok_or_else(|| shape("output_norm", "looped model requires a single output norm"))?;
 
         let looped = looped
             .as_mut()
@@ -1972,7 +1975,8 @@ fn run_looped_layer(
     );
     // 2. Input norms.
     let _p = PhaseScope::new(cuda, Phase::AttnNorm);
-    rmsnorm(cuda, &mut ls.q_normed, &ls.q_input, &layer.attn_norm, eps)?;
+    let (attn_norm, _) = layer.single_norms()?;
+    rmsnorm(cuda, &mut ls.q_normed, &ls.q_input, attn_norm, eps)?;
     if blk.full || has_messages {
         let (k_norm_w, v_norm_w) = if blk.full {
             (
@@ -1984,7 +1988,7 @@ fn run_looped_layer(
                 })?,
             )
         } else {
-            (&layer.attn_norm, &layer.attn_norm)
+            (attn_norm, attn_norm)
         };
         rmsnorm(cuda, &mut ls.k_normed, &ls.k_input, k_norm_w, eps)?;
         rmsnorm(cuda, &mut ls.v_normed, &ls.v_input, v_norm_w, eps)?;
@@ -2333,13 +2337,8 @@ fn run_looped_layer(
         "L{index} ffn_norm [1x{hidden}]"
     );
     let _p = PhaseScope::new(cuda, Phase::FfnNorm);
-    rmsnorm(
-        cuda,
-        &mut ls.mlp_normed,
-        &ls.mlp_input,
-        &layer.ffn_norm,
-        eps,
-    )?;
+    let (_, ffn_norm) = layer.single_norms()?;
+    rmsnorm(cuda, &mut ls.mlp_normed, &ls.mlp_input, ffn_norm, eps)?;
     drop(_p);
 
     drop(section);
@@ -2607,7 +2606,7 @@ impl DeviceModel {
             layers,
             scratch,
             output,
-            output_norm,
+            head_input,
             looped,
             lm_head_multiplier,
             final_logit_softcap,
@@ -2616,6 +2615,9 @@ impl DeviceModel {
             mma_terms,
             ..
         } = self;
+        let output_norm = head_input
+            .norm()
+            .ok_or_else(|| shape("output_norm", "looped model requires a single output norm"))?;
 
         let looped = looped
             .as_mut()
@@ -3154,11 +3156,12 @@ fn prefill_looped_layer(
         "L{index} input_norms [{n}x{hidden}]"
     );
     // 2. Input norms.
+    let (attn_norm, _) = layer.single_norms()?;
     rmsnorm_rows(
         cuda,
         &mut batch.q_normed,
         &batch.q_input,
-        &layer.attn_norm,
+        attn_norm,
         eps,
         hidden,
         n,
@@ -3174,7 +3177,7 @@ fn prefill_looped_layer(
                 })?,
             )
         } else {
-            (&layer.attn_norm, &layer.attn_norm)
+            (attn_norm, attn_norm)
         };
         rmsnorm_rows(
             cuda,
@@ -3631,11 +3634,12 @@ fn prefill_looped_layer(
         cost::rmsnorm(n, hidden),
         "L{index} ffn_norm [{n}x{hidden}]"
     );
+    let (_, ffn_norm) = layer.single_norms()?;
     rmsnorm_rows(
         cuda,
         &mut batch.mlp_normed,
         &batch.mlp_input,
-        &layer.ffn_norm,
+        ffn_norm,
         eps,
         hidden,
         n,
