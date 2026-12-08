@@ -663,6 +663,9 @@ pub trait TraceSink {
     /// The positions a selecting attention layer attended to, ascending;
     /// not called while it attends to every position.
     fn attention_selection(&mut self, _layer: usize, _positions: &[usize]) {}
+
+    /// Top-k routed expert indices and their weights for one layer.
+    fn router_selection(&mut self, _layer: usize, _indices: &[usize], _weights: &[f32]) {}
 }
 
 /// Model configuration needed by the dense runtime.

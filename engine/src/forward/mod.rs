@@ -1027,7 +1027,12 @@ impl Model {
         } else {
             let ffn_timer = profile::scope(Phase::Ffn);
             if self.instance.layers[index].moe.is_some() {
-                moe(&self.instance, &mut self.scratch, index)?;
+                moe(
+                    &self.instance,
+                    &mut self.scratch,
+                    index,
+                    trace.as_deref_mut(),
+                )?;
             } else {
                 ffn(&self.instance, &mut self.scratch, index)?;
             }
@@ -3929,7 +3934,12 @@ pub fn moe_block_seq(
 }
 
 /// MoE block: the shared expert, when present, plus the top-k routed experts.
-fn moe(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), ForwardError> {
+fn moe<T: TraceSink + ?Sized>(
+    instance: &Instance,
+    scratch: &mut Scratch,
+    index: usize,
+    trace: Option<&mut T>,
+) -> Result<(), ForwardError> {
     let layer = &instance.layers[index];
     let block = layer
         .moe
@@ -3978,7 +3988,11 @@ fn moe(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), F
         quant_q16,
         quant_scales,
         &mut moe_scratch,
-    )
+    )?;
+    if let Some(trace) = trace {
+        trace.router_selection(index, &indices, &weights);
+    }
+    Ok(())
 }
 
 /// The routed-expert activation for one gate/up pair.
