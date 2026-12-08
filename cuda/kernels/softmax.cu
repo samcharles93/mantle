@@ -1601,7 +1601,7 @@ namespace
       for (int g = 0; g < GH; g++)
       {
         const int h = first + g;
-        if (a.rel_states != nullptr)
+        if (a.rel_states != nullptr && g < count)
         {
 #pragma unroll
           for (int j = 0; j < U; j++)
