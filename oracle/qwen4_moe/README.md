@@ -6,9 +6,10 @@ Two parity tiers:
   in float32 on a 24-token prompt by `gen_tiny.py`, with transformers
   5.27.0.dev0 (`main` at `e021188`, installed in `/work/models/ref-venv-main`;
   5.22.2 in `ref-venv` predates the indexer and conv changes).
-- `real_greedy.json`: layer-major float32 reference captures from the
-  published 105.8 GiB `Qwen4-35B-A3B` checkpoint (`real_parity.py`) across a
-  37-token teacher-forced sequence (`REAL_IDS`).
+- `Qwen4-35B-A3B.real_greedy.json` (generated outside git in `$MANTLE_MCF_DIR`,
+  default `/work/models/mcf`, beside `Qwen4-35B-A3B.mcf`): layer-major float32
+  reference captures from the published 105.8 GiB `Qwen4-35B-A3B` checkpoint
+  (`real_parity.py`) across a 37-token teacher-forced sequence (`REAL_IDS`).
 
 ## The tiny model
 
@@ -145,7 +146,7 @@ and materialising one decoder layer at a time (~3 GiB in `float32`) over a
 /work/models/ref-venv-main/bin/python -I oracle/qwen4_moe/real_parity.py
 ```
 
-Measured real-checkpoint parity against `real_greedy.json`:
+Measured real-checkpoint parity against `Qwen4-35B-A3B.real_greedy.json`:
 
 - **BF16 CPU (`Qwen4-35B-A3B.mcf`, `engine/tests/qwen4_real_parity.rs`)**: worst
   layer `rel_l2` `7.877e-6` (layer 39; `4.413e-7` at layer 0, vs `7.137e-1`

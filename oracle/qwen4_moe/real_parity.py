@@ -28,6 +28,7 @@ import argparse
 import gc
 import importlib.metadata
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -45,7 +46,10 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
 MODEL_DIR = Path("/work/models/hf_repos/Qwen4-35B-A3B")
 TINY_DIR = Path(__file__).with_name("tiny-model")
 TINY_JSON = Path(__file__).with_name("tiny.json")
-OUT_JSON = Path(__file__).with_name("real_greedy.json")
+OUT_JSON = (
+    Path(os.environ.get("MANTLE_MCF_DIR", "/work/models/mcf"))
+    / "Qwen4-35B-A3B.real_greedy.json"
+)
 
 # Teacher-forced 37-token sequence: "The capital of France is" followed by the
 # greedy continuation observed on the CPU runtime.
@@ -361,6 +365,7 @@ def main() -> None:
 
     result = run_layer_major(MODEL_DIR, REAL_IDS, verbose=True)
     result.pop("_full_logits", None)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {args.out} ({args.out.stat().st_size} bytes)", file=sys.stderr)
 
