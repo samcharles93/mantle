@@ -5,7 +5,8 @@
 //! Sampling uses the model's `generation_config.json` and seed 42. The output
 //! is not printed, and timings exclude terminal output.
 //!
-//! The memory line is process RSS from `/proc/self/status`.
+//! The memory lines report process RSS from `/proc/self/status` and, on the
+//! CUDA backend, device VRAM usage from `cudaMemGetInfo`.
 
 use std::time::{Duration, Instant};
 
@@ -188,6 +189,33 @@ fn resident_mib() -> Option<f64> {
     Some(kib / 1024.0)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VramReport {
+    used_bytes: usize,
+    total_bytes: usize,
+    weight_bytes: usize,
+    kv_bytes: usize,
+    scratch_bytes: usize,
+    host_weight_bytes: usize,
+}
+
+fn vram_line(vram: &VramReport) -> String {
+    let bytes = |n: usize| crate::human::bytes(n as u64);
+    let host = if vram.host_weight_bytes > 0 {
+        format!("; host experts {}", bytes(vram.host_weight_bytes))
+    } else {
+        String::new()
+    };
+    format!(
+        "VRAM:   {} / {} (weights {}, KV {}, scratch {}{host})",
+        bytes(vram.used_bytes),
+        bytes(vram.total_bytes),
+        bytes(vram.weight_bytes),
+        bytes(vram.kv_bytes),
+        bytes(vram.scratch_bytes),
+    )
+}
+
 /// Runs `mantle benchmark`.
 pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     args.prompt = args
@@ -292,30 +320,48 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     let decoder = TokenizerDecoder(&tokenizer);
     // Without the `cuda` feature this match has a single arm.
     #[allow(clippy::infallible_destructuring_match)]
-    let (results, profile): (_, Option<ProfileReport>) = match engine {
-        Engine::Cpu(instance) => {
-            let passes = args
-                .loops
-                .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
-            let model = Runner::load_with_passes(*instance, passes)?;
-            let generator = Generator::new(model, sampler, decoder, stop);
-            (bench_runs(generator, &tokens, &args, || {})?, None)
-        }
-        #[cfg(feature = "cuda")]
-        Engine::Cuda(device) => {
-            let handle = device.profile_handle();
-            let generator = Generator::new(*device, sampler, decoder, stop);
-            // The warm-up passes are not part of the table.
-            let results = bench_runs(generator, &tokens, &args, || {
-                if let Some(handle) = &handle {
-                    handle.reset();
-                }
-            })?;
-            let report = handle.map(|handle| Box::new(move || handle.report()) as ProfileReport);
-            (results, report)
-        }
-    };
-    print_report(&results);
+    let (results, rss_mib, vram, profile): (_, _, Option<VramReport>, Option<ProfileReport>) =
+        match engine {
+            Engine::Cpu(instance) => {
+                let passes = args
+                    .loops
+                    .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
+                let model = Runner::load_with_passes(*instance, passes)?;
+                let mut generator = Generator::new(model, sampler, decoder, stop);
+                let results = bench_runs(&mut generator, &tokens, &args, || {})?;
+                let rss_mib = resident_mib();
+                (results, rss_mib, None, None)
+            }
+            #[cfg(feature = "cuda")]
+            Engine::Cuda(device) => {
+                let handle = device.profile_handle();
+                let mut generator = Generator::new(*device, sampler, decoder, stop);
+                // The warm-up passes are not part of the table.
+                let results = bench_runs(&mut generator, &tokens, &args, || {
+                    if let Some(handle) = &handle {
+                        handle.reset();
+                    }
+                })?;
+                let rss_mib = resident_mib();
+                let dev = generator.model();
+                let residency = dev.residency();
+                let vram = dev
+                    .vram_usage()
+                    .ok()
+                    .map(|(used_bytes, total_bytes)| VramReport {
+                        used_bytes,
+                        total_bytes,
+                        weight_bytes: residency.weight_bytes,
+                        kv_bytes: residency.kv_bytes,
+                        scratch_bytes: residency.scratch_bytes,
+                        host_weight_bytes: residency.host_weight_bytes,
+                    });
+                let report =
+                    handle.map(|handle| Box::new(move || handle.report()) as ProfileReport);
+                (results, rss_mib, vram, report)
+            }
+        };
+    print_report(&results, rss_mib, vram.as_ref());
     if args.profile {
         println!();
         match &profile {
@@ -326,13 +372,19 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn print_report(results: &[RunResult]) {
+fn print_report(results: &[RunResult], rss_mib: Option<f64>, vram: Option<&VramReport>) {
     print!("{}", results_table(results));
-    if let Some(mib) = resident_mib() {
+    if rss_mib.is_some() || vram.is_some() {
+        println!();
+    }
+    if let Some(mib) = rss_mib {
         println!(
-            "\nMemory: {} RSS",
+            "Memory: {} RSS",
             crate::human::bytes((mib * 1048576.0) as u64)
         );
+    }
+    if let Some(vram) = vram {
+        println!("{}", vram_line(vram));
     }
 }
 
@@ -340,7 +392,7 @@ fn print_report(results: &[RunResult]) {
 /// prefills the whole prompt: the generator would otherwise keep the prompt
 /// in the cache from the run before and prefill one token.
 fn bench_runs<M: GenModel, D: GenDecoder>(
-    mut generator: Generator<M, D>,
+    generator: &mut Generator<M, D>,
     tokens: &[i32],
     args: &BenchmarkArgs,
     after_warmup: impl FnOnce(),
@@ -468,7 +520,8 @@ mod tests {
         let one_run = ran.get();
 
         let ran = std::rc::Rc::default();
-        bench_runs(generator(std::rc::Rc::clone(&ran)), &tokens, &args, || {}).expect("runs");
+        let mut bench_gen = generator(std::rc::Rc::clone(&ran));
+        bench_runs(&mut bench_gen, &tokens, &args, || {}).expect("runs");
         assert_eq!(
             ran.get(),
             4 * one_run,
@@ -498,5 +551,32 @@ mod tests {
             "Explain the theory of relativity in simple terms."
         );
         assert_eq!(parse(&["-p", "hi", "-n", "8"]).steps, 8);
+    }
+
+    #[test]
+    fn vram_line_formats_with_and_without_host_experts() {
+        let gib = 1024 * 1024 * 1024;
+        let mib = 1024 * 1024;
+        let resident = VramReport {
+            used_bytes: 5 * gib,
+            total_bytes: 12 * gib,
+            weight_bytes: 4 * gib,
+            kv_bytes: 256 * mib,
+            scratch_bytes: 128 * mib,
+            host_weight_bytes: 0,
+        };
+        assert_eq!(
+            vram_line(&resident),
+            "VRAM:   5GiB / 12GiB (weights 4GiB, KV 256MiB, scratch 128MiB)"
+        );
+
+        let host_routed = VramReport {
+            host_weight_bytes: 19 * gib,
+            ..resident
+        };
+        assert_eq!(
+            vram_line(&host_routed),
+            "VRAM:   5GiB / 12GiB (weights 4GiB, KV 256MiB, scratch 128MiB; host experts 19GiB)"
+        );
     }
 }

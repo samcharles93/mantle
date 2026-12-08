@@ -1945,6 +1945,12 @@ impl DeviceModel {
         &self.residency
     }
 
+    /// Current device memory `(used_bytes, total_bytes)` from `cudaMemGetInfo`.
+    pub fn vram_usage(&self) -> Result<(usize, usize), CudaError> {
+        let (free, total) = self.cuda.mem_info()?;
+        Ok((total.saturating_sub(free), total))
+    }
+
     /// The architecture the engine detected for this container.
     pub fn arch(&self) -> &str {
         &self.arch
