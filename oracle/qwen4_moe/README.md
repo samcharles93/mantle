@@ -122,3 +122,25 @@ mantle pack --input oracle/qwen4_moe/tiny-model --output oracle/qwen4_moe/tiny-m
 
 Regenerating is deliberate: rerun the gates, read the diff, update the numbers
 here.
+
+## Real-checkpoint layer-major driver (`real_parity.py`)
+
+`real_parity.py` runs the published 105.8 GiB checkpoint in `float32` on a
+62 GiB host by building `Qwen4MoeForConditionalGeneration` on the `meta` device
+and materialising one decoder layer at a time (~3 GiB in `float32`) over a
+37-token teacher-forced sequence (dense-exact QSA, well under position 2,050).
+
+- **PLE table stays on storage.** The 128 `ngram_embedding.shard_N.weight`
+  tensors (38.1 GiB) are backed by mmap-ed `safetensors.safe_open(...,
+  device="cpu")` slices; only the requested rows are read and upcast from BF16
+  to F32. Because BF16-to-F32 widening is exact, the gathered embedding rows
+  are bit-identical to loading the full table in F32.
+- **Proof on `tiny-model`.** Running the same layer-major driver on
+  `tiny-model` (`--tiny`) reproduces `tiny.json`'s per-layer stream outputs,
+  router selections/weights, and all 24 positions' logits within `7.451e-09`
+  (tol `1.0e-06`).
+
+```sh
+/work/models/ref-venv-main/bin/python -I oracle/qwen4_moe/real_parity.py --tiny
+/work/models/ref-venv-main/bin/python -I oracle/qwen4_moe/real_parity.py
+```

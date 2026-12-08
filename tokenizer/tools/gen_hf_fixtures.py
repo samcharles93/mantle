@@ -68,8 +68,12 @@ def main() -> None:
     models = {m["model"]: m for m in fixtures["models"]}
     tokenizers = {}
     for name, entry in models.items():
-        payload = read_section(entry["path"], SECTION_TOKENIZER_JSON)
-        tokenizers[name] = Tokenizer.from_str(payload.decode("utf-8"))
+        if entry.get("tokenizer_json"):
+            with open(entry["tokenizer_json"], encoding="utf-8") as tf:
+                tokenizers[name] = Tokenizer.from_str(tf.read())
+        else:
+            payload = read_section(entry["path"], SECTION_TOKENIZER_JSON)
+            tokenizers[name] = Tokenizer.from_str(payload.decode("utf-8"))
 
     rewritten = skipped = 0
     for case in fixtures["cases"]:
