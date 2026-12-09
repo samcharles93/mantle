@@ -310,11 +310,11 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "mantle-audio"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "mantle-cuda"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "human-repr",
  "mantle-decoding",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "mantle-decoding"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "mantle-ops",
  "serde",
@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "mantle-engine"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "mantle-audio",
  "mantle-decoding",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "mantle-kernels"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "mcf",
  "rayon",
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "mantle-model"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "mantle-ops"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "jpeg-decoder",
  "mantle-model",
@@ -377,11 +377,11 @@ dependencies = [
 
 [[package]]
 name = "mantle-testkit"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "mcf"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",
