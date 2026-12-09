@@ -197,17 +197,33 @@ struct VramReport {
     kv_bytes: usize,
     scratch_bytes: usize,
     host_weight_bytes: usize,
+    device_expert_layers: usize,
+    host_expert_layers: usize,
 }
 
 fn vram_line(vram: &VramReport) -> String {
     let bytes = |n: usize| crate::human::bytes(n as u64);
-    let host = if vram.host_weight_bytes > 0 {
-        format!("; host experts {}", bytes(vram.host_weight_bytes))
+    let total_moe = vram.device_expert_layers + vram.host_expert_layers;
+    let device_moe = if vram.device_expert_layers > 0 {
+        format!(", {}/{total_moe} MoE on device", vram.device_expert_layers)
+    } else {
+        String::new()
+    };
+    let host = if vram.host_weight_bytes > 0 || vram.host_expert_layers > 0 {
+        if total_moe > 0 {
+            format!(
+                "; host experts {} ({}/{total_moe} MoE)",
+                bytes(vram.host_weight_bytes),
+                vram.host_expert_layers,
+            )
+        } else {
+            format!("; host experts {}", bytes(vram.host_weight_bytes))
+        }
     } else {
         String::new()
     };
     format!(
-        "VRAM:   {} / {} (weights {}, KV {}, scratch {}{host})",
+        "VRAM:   {} / {} (weights {}{device_moe}, KV {}, scratch {}{host})",
         bytes(vram.used_bytes),
         bytes(vram.total_bytes),
         bytes(vram.weight_bytes),
@@ -355,6 +371,8 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
                         kv_bytes: residency.kv_bytes,
                         scratch_bytes: residency.scratch_bytes,
                         host_weight_bytes: residency.host_weight_bytes,
+                        device_expert_layers: residency.device_expert_layers,
+                        host_expert_layers: residency.host_expert_layers,
                     });
                 let report =
                     handle.map(|handle| Box::new(move || handle.report()) as ProfileReport);
@@ -564,19 +582,44 @@ mod tests {
             kv_bytes: 256 * mib,
             scratch_bytes: 128 * mib,
             host_weight_bytes: 0,
+            device_expert_layers: 0,
+            host_expert_layers: 0,
         };
         assert_eq!(
             vram_line(&resident),
             "VRAM:   5GiB / 12GiB (weights 4GiB, KV 256MiB, scratch 128MiB)"
         );
 
+        let all_device_moe = VramReport {
+            device_expert_layers: 27,
+            host_expert_layers: 0,
+            ..resident
+        };
+        assert_eq!(
+            vram_line(&all_device_moe),
+            "VRAM:   5GiB / 12GiB (weights 4GiB, 27/27 MoE on device, KV 256MiB, scratch 128MiB)"
+        );
+
+        let split_moe = VramReport {
+            host_weight_bytes: 4915 * mib,
+            device_expert_layers: 16,
+            host_expert_layers: 8,
+            ..resident
+        };
+        assert_eq!(
+            vram_line(&split_moe),
+            "VRAM:   5GiB / 12GiB (weights 4GiB, 16/24 MoE on device, KV 256MiB, scratch 128MiB; host experts 4.8GiB (8/24 MoE))"
+        );
+
         let host_routed = VramReport {
             host_weight_bytes: 19 * gib,
+            device_expert_layers: 0,
+            host_expert_layers: 24,
             ..resident
         };
         assert_eq!(
             vram_line(&host_routed),
-            "VRAM:   5GiB / 12GiB (weights 4GiB, KV 256MiB, scratch 128MiB; host experts 19GiB)"
+            "VRAM:   5GiB / 12GiB (weights 4GiB, KV 256MiB, scratch 128MiB; host experts 19GiB (24/24 MoE))"
         );
     }
 }

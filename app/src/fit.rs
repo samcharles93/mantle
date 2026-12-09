@@ -107,11 +107,28 @@ pub(crate) fn cuda_plan(report: &mantle_cuda::ResidencyReport) -> String {
         .map_or_else(String::new, |requested| {
             format!(", fitted from {}", crate::human::count(requested))
         });
-    let host = if report.host_weight_bytes > 0 {
+    let total_moe = report.device_expert_layers + report.host_expert_layers;
+    let device_moe = if report.device_expert_layers > 0 {
         format!(
-            " · experts {} in host memory",
-            bytes(report.host_weight_bytes)
+            ", {}/{total_moe} MoE on device",
+            report.device_expert_layers
         )
+    } else {
+        String::new()
+    };
+    let host = if report.host_weight_bytes > 0 || report.host_expert_layers > 0 {
+        if total_moe > 0 {
+            format!(
+                " · host experts {} ({}/{total_moe} MoE)",
+                bytes(report.host_weight_bytes),
+                report.host_expert_layers,
+            )
+        } else {
+            format!(
+                " · experts {} in host memory",
+                bytes(report.host_weight_bytes)
+            )
+        }
     } else {
         String::new()
     };
@@ -126,7 +143,7 @@ pub(crate) fn cuda_plan(report: &mantle_cuda::ResidencyReport) -> String {
         String::new()
     };
     format!(
-        "plan: cuda · weights {} ({} tensors){host} · KV cache {} for {} tokens{fitted} · \
+        "plan: cuda · weights {} ({} tensors{device_moe}){host} · KV cache {} for {} tokens{fitted} · \
          scratch {}{drift} · device {} free of {}",
         bytes(report.weight_bytes),
         report.weight_tensors,
@@ -201,6 +218,8 @@ mod tests {
             kv_bytes: 100 * mib,
             scratch_bytes: 24 * mib,
             host_weight_bytes: 0,
+            device_expert_layers: 0,
+            host_expert_layers: 0,
             total_needed: 1124 * mib,
             actual_resident_bytes: 1030 * mib,
             free_before: 3000 * mib,
@@ -211,5 +230,57 @@ mod tests {
         report.actual_resident_bytes = 1124 * mib;
         let plan = cuda_plan(&report);
         assert!(plan.contains("uploaded 1.1GiB for 1GiB planned"), "{plan}");
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_plan_reports_moe_device_and_host_split() {
+        let mib = 1usize << 20;
+        let gib = 1usize << 30;
+        let base = mantle_cuda::ResidencyReport {
+            weight_tensors: 120,
+            weight_bytes: 4 * gib,
+            context: 4096,
+            requested_context: None,
+            kv_bytes: 256 * mib,
+            scratch_bytes: 128 * mib,
+            host_weight_bytes: 0,
+            device_expert_layers: 0,
+            host_expert_layers: 0,
+            total_needed: 4 * gib + 384 * mib,
+            actual_resident_bytes: 4 * gib + 128 * mib,
+            free_before: 10 * gib,
+            free_after: 5 * gib,
+            total_vram: 12 * gib,
+        };
+
+        let all_device = mantle_cuda::ResidencyReport {
+            device_expert_layers: 27,
+            host_expert_layers: 0,
+            ..base
+        };
+        let plan = cuda_plan(&all_device);
+        assert!(plan.contains("120 tensors, 27/27 MoE on device"), "{plan}");
+        assert!(!plan.contains("host experts"), "{plan}");
+
+        let split = mantle_cuda::ResidencyReport {
+            device_expert_layers: 16,
+            host_expert_layers: 8,
+            host_weight_bytes: 4915 * mib,
+            ..base
+        };
+        let plan = cuda_plan(&split);
+        assert!(plan.contains("120 tensors, 16/24 MoE on device"), "{plan}");
+        assert!(plan.contains("· host experts 4.8GiB (8/24 MoE)"), "{plan}");
+
+        let all_host = mantle_cuda::ResidencyReport {
+            device_expert_layers: 0,
+            host_expert_layers: 24,
+            host_weight_bytes: 19 * gib,
+            ..base
+        };
+        let plan = cuda_plan(&all_host);
+        assert!(!plan.contains("MoE on device"), "{plan}");
+        assert!(plan.contains("· host experts 19GiB (24/24 MoE)"), "{plan}");
     }
 }

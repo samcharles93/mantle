@@ -279,6 +279,12 @@ pub const FIT_HEADROOM: usize = 256 << 20;
 /// bytes directly).
 const AUTO_MOE_DRIVER_OVERHEAD: usize = 192 << 20;
 
+/// Working-context KV reserve kept aside by `MoePlacement::Auto` when fitting
+/// context against real device free VRAM (`fit_context` set, no explicit
+/// `vram_budget`), so hot experts do not starve interactive context down to
+/// the fitting floor.
+const AUTO_MOE_FIT_CONTEXT_RESERVE: usize = 16_384;
+
 /// `cudaMalloc` rounds an allocation of this size or more up to a multiple of it.
 const ALLOC_GRANULE: usize = 2 << 20;
 
@@ -314,8 +320,8 @@ pub enum MoePlacement {
     /// All MoE layers stay in host memory (`HostRoutedFfn`).
     HostOnly,
     /// Place as many device-capable MoE layers on the device as fit in the
-    /// VRAM budget (prioritising looped layers), spilling the rest to host
-    /// memory.
+    /// VRAM budget (prioritising higher heat density: visits per byte),
+    /// spilling the rest to host memory.
     Auto,
 }
 
@@ -1711,7 +1717,10 @@ fn plan_moe_placement(
                     planned_kv_bytes(instance, kv_type, requested, loop_passes)?
                 }
             } else if has_fit_context {
-                planned_kv_footprint(instance, kv_type, floor_context, loop_passes)?
+                let reserve_context = requested
+                    .min(AUTO_MOE_FIT_CONTEXT_RESERVE)
+                    .max(floor_context);
+                planned_kv_footprint(instance, kv_type, reserve_context, loop_passes)?
                     .saturating_add(FIT_HEADROOM)
                     .saturating_add(AUTO_MOE_DRIVER_OVERHEAD)
             } else {
@@ -1725,24 +1734,32 @@ fn plan_moe_placement(
                 .saturating_add(kv_reserve);
             let hidden = instance.config.embedding_length;
             let is_looped = looped::is_block_residual_model(instance);
-            let loop_start = instance.config.loop_layer_start.min(n);
-            let loop_end = instance.config.loop_layer_end.min(n);
-            let mut candidates = Vec::new();
-            if is_looped && loop_passes > 1 {
-                candidates.extend(loop_start..loop_end);
-                candidates.extend(0..loop_start);
-                candidates.extend(loop_end..n);
-            } else {
-                candidates.extend(0..n);
-            }
-            for index in candidates {
-                let Some(moe) = &instance.layers[index].moe else {
+            let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
+            for (index, layer) in instance.layers.iter().enumerate() {
+                let Some(moe) = &layer.moe else {
                     continue;
                 };
                 if !supports_device_moe(moe, hidden) {
                     continue;
                 }
+                let visits = if is_looped && loop_passes > 1 {
+                    looped::layer_visit_count(instance, index, loop_passes)
+                } else {
+                    1
+                };
                 let footprint = planned_device_moe_footprint(moe, hidden)?;
+                candidates.push((index, visits, footprint));
+            }
+            // Rank by descending heat density (visits / footprint), breaking ties
+            // by lower layer index so looped layers and compact expert layers win
+            // per byte of VRAM.
+            candidates.sort_by(|&(a_idx, a_visits, a_fp), &(b_idx, b_visits, b_fp)| {
+                (a_visits as u128 * b_fp as u128)
+                    .cmp(&(b_visits as u128 * a_fp as u128))
+                    .reverse()
+                    .then_with(|| a_idx.cmp(&b_idx))
+            });
+            for (index, _, footprint) in candidates {
                 if running.saturating_add(footprint) <= budget {
                     on_device[index] = true;
                     running = running.saturating_add(footprint);
@@ -2160,6 +2177,10 @@ pub struct ResidencyReport {
     /// Routed expert weights left in host memory (see
     /// [`DeviceOptions::host_routed_experts`]); not part of `total_needed`.
     pub host_weight_bytes: usize,
+    /// Routed MoE layers whose experts are resident on the device.
+    pub device_expert_layers: usize,
+    /// Routed MoE layers whose experts remain in host memory.
+    pub host_expert_layers: usize,
     pub total_needed: usize,
     /// Device memory the upload took, from the free-memory difference across
     /// weights, scratch and the cuBLAS handle. Compare with
@@ -2598,14 +2619,19 @@ impl DeviceModel {
         let host_ple_row = per_layer
             .as_ref()
             .map_or_else(Vec::new, |pl| vec![0.0; pl.total_size()]);
-        let host_weight_bytes = instance
-            .layers
-            .iter()
-            .enumerate()
-            .filter(|&(index, _)| !moe_on_device[index])
-            .filter_map(|(_, layer)| layer.moe.as_ref())
-            .map(MoELayer::weight_bytes)
-            .sum();
+        let mut device_expert_layers = 0usize;
+        let mut host_expert_layers = 0usize;
+        let mut host_weight_bytes = 0usize;
+        for (index, layer) in instance.layers.iter().enumerate() {
+            if let Some(moe) = &layer.moe {
+                if moe_on_device[index] {
+                    device_expert_layers += 1;
+                } else {
+                    host_expert_layers += 1;
+                    host_weight_bytes += moe.weight_bytes();
+                }
+            }
+        }
         Ok(Self {
             // A profile run replays no graphs: a captured FFN is one launch, so
             // its inner phases would be invisible in the table.
@@ -2659,6 +2685,8 @@ impl DeviceModel {
                 kv_bytes,
                 scratch_bytes,
                 host_weight_bytes,
+                device_expert_layers,
+                host_expert_layers,
                 total_needed,
                 actual_resident_bytes,
                 free_before,
@@ -7567,7 +7595,7 @@ mod tests {
     use super::{
         Cuda, DeviceError, DeviceKvType, DeviceModel, DeviceOptions, MoePlacement, TableFormat,
         dims_of, graphs_env_enabled, plan_moe_placement, planned_aux_bytes,
-        planned_device_moe_footprint, planned_kv_bytes, planned_weight_bytes,
+        planned_device_moe_footprint, planned_kv_bytes, planned_kv_footprint, planned_weight_bytes,
         planned_weight_bytes_with, scratch_bytes, validate_supported,
     };
 
@@ -8683,8 +8711,39 @@ mod tests {
         );
     }
 
-    #[test]
-    fn auto_placement_prioritizes_looped_layers_under_budget() {
+    fn encode_stacked_moe_nq4(
+        moe: &mut mantle_engine::runtime::MoELayer,
+        hidden: usize,
+        width: usize,
+    ) {
+        let mantle_engine::runtime::MoEExperts::Stacked(stacked) = &mut moe.experts else {
+            panic!("expected stacked MoE experts");
+        };
+        let experts = stacked.experts;
+        stacked.intermediate = width;
+        let (gu_dt, gu_raw) = mcf::encode_nq_tensor(
+            &vec![0.1f32; experts * 2 * width * hidden],
+            experts * 2 * width,
+            hidden,
+            32,
+        )
+        .expect("encode gu");
+        let (dn_dt, dn_raw) = mcf::encode_nq_tensor(
+            &vec![0.1f32; experts * hidden * width],
+            experts * hidden,
+            width,
+            32,
+        )
+        .expect("encode dn");
+        stacked.gate_up = mantle_engine::runtime::StackedMat::Quant(
+            Mat::from_owned_raw(experts * 2 * width, hidden, gu_dt, gu_raw).expect("gu"),
+        );
+        stacked.down = mantle_engine::runtime::StackedMat::Quant(
+            Mat::from_owned_raw(experts * hidden, width, dn_dt, dn_raw).expect("dn"),
+        );
+    }
+
+    fn load_tiny_inkling_nq4(max_context: usize) -> Instance {
         let path = tiny_inkling_path();
         let opts = LoadOptions {
             build_quant_cache: false,
@@ -8692,48 +8751,41 @@ mod tests {
             cache_type: KvDtype::F16,
             ..LoadOptions::default()
         };
-        let mut instance = loader::load_model(&path, 64, &opts).expect("load tiny inkling");
+        let mut instance =
+            loader::load_model(&path, max_context, &opts).expect("load tiny inkling");
         let hidden = instance.config.embedding_length;
         for layer in &mut instance.layers {
-            if let Some(moe) = &mut layer.moe
-                && let mantle_engine::runtime::MoEExperts::Stacked(stacked) = &mut moe.experts
-            {
-                let experts = stacked.experts;
-                let width = stacked.intermediate;
-                let (gu_dt, gu_raw) = mcf::encode_nq_tensor(
-                    &vec![0.1f32; experts * 2 * width * hidden],
-                    experts * 2 * width,
-                    hidden,
-                    32,
-                )
-                .expect("encode gu");
-                let (dn_dt, dn_raw) = mcf::encode_nq_tensor(
-                    &vec![0.1f32; experts * hidden * width],
-                    experts * hidden,
-                    width,
-                    32,
-                )
-                .expect("encode dn");
-                stacked.gate_up = mantle_engine::runtime::StackedMat::Quant(
-                    Mat::from_owned_raw(experts * 2 * width, hidden, gu_dt, gu_raw).expect("gu"),
-                );
-                stacked.down = mantle_engine::runtime::StackedMat::Quant(
-                    Mat::from_owned_raw(experts * hidden, width, dn_dt, dn_raw).expect("dn"),
-                );
+            if let Some(moe) = &mut layer.moe {
+                let width = match &moe.experts {
+                    mantle_engine::runtime::MoEExperts::Stacked(stacked) => stacked.intermediate,
+                    _ => panic!("expected stacked MoE experts"),
+                };
+                encode_stacked_moe_nq4(moe, hidden, width);
             }
         }
+        instance
+    }
 
+    fn base_moe_plan_bytes(instance: &Instance, loop_passes: usize) -> (usize, usize) {
+        let all_host = vec![false; instance.layers.len()];
+        let base_w = planned_weight_bytes_with(instance, false, &all_host).expect("base w");
+        let (base_aux, _) = planned_aux_bytes(instance, &all_host, loop_passes).expect("base aux");
+        let scratch = scratch_bytes(&dims_of(instance).expect("dims"), DeviceKvType::F16)
+            .expect("scratch")
+            + super::looped::LoopedScratch::planned_bytes(instance);
+        (base_w + base_aux + scratch, scratch)
+    }
+
+    #[test]
+    fn auto_placement_prioritizes_looped_layers_under_budget() {
+        let instance = load_tiny_inkling_nq4(64);
+        let hidden = instance.config.embedding_length;
         let loop_passes = 3usize;
         let loop_start = instance.config.loop_layer_start;
         let loop_end = instance.config.loop_layer_end;
         assert!(loop_start > 0 && loop_end > loop_start + 1);
 
-        let all_host = vec![false; instance.layers.len()];
-        let base_w = planned_weight_bytes_with(&instance, false, &all_host).expect("base w");
-        let (base_aux, _) = planned_aux_bytes(&instance, &all_host, loop_passes).expect("base aux");
-        let scratch = scratch_bytes(&dims_of(&instance).expect("dims"), DeviceKvType::F16)
-            .expect("scratch")
-            + super::looped::LoopedScratch::planned_bytes(&instance);
+        let (base, scratch) = base_moe_plan_bytes(&instance, loop_passes);
         let kv = planned_kv_bytes(&instance, DeviceKvType::F16, 64, loop_passes).expect("kv");
         let moe0 =
             planned_device_moe_footprint(instance.layers[loop_start].moe.as_ref().unwrap(), hidden)
@@ -8743,7 +8795,7 @@ mod tests {
             hidden,
         )
         .expect("moe1");
-        let budget = base_w + base_aux + scratch + kv + moe0 + moe1;
+        let budget = base + kv + moe0 + moe1;
 
         let placed = plan_moe_placement(
             &instance,
@@ -8768,5 +8820,238 @@ mod tests {
                 assert!(!on_dev, "layer {idx} should stay on host");
             }
         }
+    }
+
+    #[test]
+    fn auto_placement_ranks_by_heat_density() {
+        let mut instance = load_tiny_inkling_nq4(64);
+        let hidden = instance.config.embedding_length;
+        let loop_passes = 3usize;
+        let loop_start = instance.config.loop_layer_start;
+        let loop_end = instance.config.loop_layer_end;
+        let compact_idx = loop_end + 1;
+        assert!(loop_start > 0 && compact_idx < instance.layers.len());
+
+        // Looped layers (3x visits) at medium width, one late non-looped layer (1x)
+        // at compact width, and all other non-looped layers (including index 0) at
+        // wide width so 3x looped > 1x compact > 1x wide in visits/byte.
+        for (idx, layer) in instance.layers.iter_mut().enumerate() {
+            let moe = layer.moe.as_mut().expect("moe layer");
+            let width = if idx >= loop_start && idx < loop_end {
+                32
+            } else if idx == compact_idx {
+                16
+            } else {
+                48
+            };
+            encode_stacked_moe_nq4(moe, hidden, width);
+        }
+
+        let fp_wide =
+            planned_device_moe_footprint(instance.layers[0].moe.as_ref().unwrap(), hidden)
+                .expect("wide fp");
+        let fp_looped =
+            planned_device_moe_footprint(instance.layers[loop_start].moe.as_ref().unwrap(), hidden)
+                .expect("looped fp");
+        let fp_compact = planned_device_moe_footprint(
+            instance.layers[compact_idx].moe.as_ref().unwrap(),
+            hidden,
+        )
+        .expect("compact fp");
+        assert!(
+            fp_looped > fp_compact && (loop_passes * fp_compact) > fp_looped,
+            "3x looped ({fp_looped}) must be larger than 1x compact ({fp_compact}) yet higher heat density"
+        );
+        assert!(
+            fp_compact > 0 && fp_wide > fp_compact,
+            "1x wide ({fp_wide}) must be larger than 1x compact ({fp_compact})"
+        );
+
+        let (base, scratch) = base_moe_plan_bytes(&instance, loop_passes);
+        let kv = planned_kv_bytes(&instance, DeviceKvType::F16, 64, loop_passes).expect("kv");
+
+        // Case 1: budget fits either one 3x looped layer or the 1x compact layer, not both.
+        // Heat density must pick the 3x looped layer even though it is larger.
+        let one_looped = plan_moe_placement(
+            &instance,
+            MoePlacement::Auto,
+            DeviceKvType::F16,
+            loop_passes,
+            base + kv + fp_looped,
+            scratch,
+            false,
+            true,
+            64,
+            64,
+        )
+        .expect("plan one looped");
+        assert!(
+            one_looped[loop_start],
+            "3x looped layer must outrank 1x compact layer"
+        );
+        assert!(
+            !one_looped[compact_idx],
+            "compact layer must not displace 3x looped layer"
+        );
+
+        // Case 2: budget fits all 6 looped layers plus one wide layer (enough for either
+        // wide layer 0 or compact layer `compact_idx`, but not both). Heat density must
+        // pick compact `compact_idx` ahead of lower-index wide layer 0.
+        let all_looped_fp: usize = (loop_start..loop_end)
+            .map(|i| {
+                planned_device_moe_footprint(instance.layers[i].moe.as_ref().unwrap(), hidden)
+                    .expect("looped fp")
+            })
+            .sum();
+        let with_compact = plan_moe_placement(
+            &instance,
+            MoePlacement::Auto,
+            DeviceKvType::F16,
+            loop_passes,
+            base + kv + all_looped_fp + fp_wide,
+            scratch,
+            false,
+            true,
+            64,
+            64,
+        )
+        .expect("plan with compact");
+        for (idx, &on_dev) in with_compact
+            .iter()
+            .enumerate()
+            .take(loop_end)
+            .skip(loop_start)
+        {
+            assert!(on_dev, "looped layer {idx} must be on device");
+        }
+        assert!(
+            with_compact[compact_idx],
+            "1x compact layer {compact_idx} must beat lower-index 1x wide layer 0"
+        );
+        assert!(
+            !with_compact[0],
+            "1x wide layer 0 must stay on host after compact layer takes the slot"
+        );
+    }
+
+    #[test]
+    fn auto_placement_reserves_working_context_when_fitting() {
+        let mut instance = load_tiny_inkling_nq4(64);
+        let hidden = instance.config.embedding_length;
+        let loop_passes = 3usize;
+        let loop_start = instance.config.loop_layer_start;
+
+        // Widen KV head_dim so the 2 MiB allocator granule distinguishes 256,
+        // 16_384, 32_768, and 524_288 token contexts.
+        for layer in &mut instance.layers {
+            layer.head_dim = 128;
+        }
+
+        let floor = 256usize;
+        let working = super::AUTO_MOE_FIT_CONTEXT_RESERVE;
+        let requested = 524_288usize;
+        let kv_floor =
+            planned_kv_footprint(&instance, DeviceKvType::F16, floor, loop_passes).expect("floor");
+        let kv_working = planned_kv_footprint(&instance, DeviceKvType::F16, working, loop_passes)
+            .expect("working");
+        let kv_requested =
+            planned_kv_footprint(&instance, DeviceKvType::F16, requested, loop_passes)
+                .expect("requested");
+        assert!(
+            kv_floor < kv_working && kv_working < kv_requested,
+            "expected kv_floor ({kv_floor}) < kv_working ({kv_working}) < kv_requested ({kv_requested})"
+        );
+
+        let (base, scratch) = base_moe_plan_bytes(&instance, loop_passes);
+        let moe0 =
+            planned_device_moe_footprint(instance.layers[loop_start].moe.as_ref().unwrap(), hidden)
+                .expect("moe0");
+        assert!(
+            kv_working - kv_floor > moe0,
+            "working-context KV delta must exceed one MoE layer"
+        );
+
+        let overhead = super::FIT_HEADROOM + super::AUTO_MOE_DRIVER_OVERHEAD;
+
+        // Budget that only covers floor KV + 1 MoE must place 0 MoE layers when
+        // fitting against real VRAM, protecting the 16k working context.
+        let starved = plan_moe_placement(
+            &instance,
+            MoePlacement::Auto,
+            DeviceKvType::F16,
+            loop_passes,
+            base + overhead + kv_floor + moe0,
+            scratch,
+            true,
+            false,
+            floor,
+            requested,
+        )
+        .expect("plan starved");
+        assert!(
+            starved.iter().all(|&on_dev| !on_dev),
+            "must not starve working-context KV reserve down to 256 tokens"
+        );
+
+        // Budget covering working (16k) KV + 1 MoE places the hottest layer without
+        // reserving the full 512k requested context.
+        let fitted = plan_moe_placement(
+            &instance,
+            MoePlacement::Auto,
+            DeviceKvType::F16,
+            loop_passes,
+            base + overhead + kv_working + moe0,
+            scratch,
+            true,
+            false,
+            floor,
+            requested,
+        )
+        .expect("plan fitted");
+        assert_eq!(fitted.iter().filter(|&&on_dev| on_dev).count(), 1);
+        assert!(fitted[loop_start]);
+
+        // A floor larger than the 16k default must still be honoured via `.max(floor_context)`.
+        let higher_floor = 32_768usize;
+        let kv_higher =
+            planned_kv_footprint(&instance, DeviceKvType::F16, higher_floor, loop_passes)
+                .expect("higher floor");
+        assert!(kv_higher > kv_working);
+        let respects_floor = plan_moe_placement(
+            &instance,
+            MoePlacement::Auto,
+            DeviceKvType::F16,
+            loop_passes,
+            base + overhead + kv_working + moe0,
+            scratch,
+            true,
+            false,
+            higher_floor,
+            requested,
+        )
+        .expect("plan higher floor");
+        assert!(
+            respects_floor.iter().all(|&on_dev| !on_dev),
+            "floor above 16k must still be reserved"
+        );
+
+        // Explicit custom_budget keeps exact floor_context reserve.
+        let kv_floor_exact =
+            planned_kv_bytes(&instance, DeviceKvType::F16, floor, loop_passes).expect("exact");
+        let explicit = plan_moe_placement(
+            &instance,
+            MoePlacement::Auto,
+            DeviceKvType::F16,
+            loop_passes,
+            base + super::FIT_HEADROOM + kv_floor_exact + moe0,
+            scratch,
+            true,
+            true,
+            floor,
+            requested,
+        )
+        .expect("plan explicit budget");
+        assert_eq!(explicit.iter().filter(|&&on_dev| on_dev).count(), 1);
+        assert!(explicit[loop_start]);
     }
 }
