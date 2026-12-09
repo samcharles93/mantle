@@ -1133,16 +1133,9 @@ impl Model {
             ));
         }
         let x = &norm[..hidden];
-        matvec(
-            &mut ffn_up[..ffn_len],
-            up_weight,
-            x,
-            quant_q16,
-            quant_scales,
-        )?;
-        matvec(
-            &mut ffn_gate[..ffn_len],
-            gate_weight,
+        matvec_group(
+            [&mut ffn_up[..ffn_len], &mut ffn_gate[..ffn_len]],
+            [up_weight, gate_weight],
             x,
             quant_q16,
             quant_scales,
@@ -2283,21 +2276,24 @@ fn attention(
         })?;
 
         let qkv_timer = profile::scope(Phase::QkvProj);
-        if params.fused {
-            matvec(&mut gate[..2 * q_dim], wq, x, quant_q16, quant_scales)?;
-            split_fused_q_gate(gate, 2 * q_dim, &mut q[..q_dim], params.head_dim)?;
-        } else if params.kv_idx == index && !params.value_from_key {
-            // q, k and v share one activation: one quantisation, one dispatch.
+        if params.kv_idx == index && !params.value_from_key {
+            // q (or fused q+gate), k and v share one activation: one
+            // quantisation, one dispatch.
+            let q_dst = if params.fused {
+                &mut gate[..2 * q_dim]
+            } else {
+                &mut q[..q_dim]
+            };
             match &layer.wv {
                 Some(wv) => matvec_group(
-                    [&mut q[..q_dim], &mut k[..kv_stride], &mut v[..kv_stride]],
+                    [q_dst, &mut k[..kv_stride], &mut v[..kv_stride]],
                     [wq, wk, wv],
                     x,
                     quant_q16,
                     quant_scales,
                 )?,
                 None => {
-                    matvec(&mut q[..q_dim], wq, x, quant_q16, quant_scales)?;
+                    matvec(q_dst, wq, x, quant_q16, quant_scales)?;
                     matvec(&mut k[..kv_stride], wk, x, quant_q16, quant_scales)?;
                     return Err(shape_error(
                         &format!("layer {index} v_proj"),
@@ -2305,24 +2301,22 @@ fn attention(
                     ));
                 }
             }
+            if params.fused {
+                split_fused_q_gate(gate, 2 * q_dim, &mut q[..q_dim], params.head_dim)?;
+            }
         } else {
-            matvec(&mut q[..q_dim], wq, x, quant_q16, quant_scales)?;
-        }
-
-        if params.kv_idx == index && (params.value_from_key || params.fused) {
-            matvec(&mut k[..kv_stride], wk, x, quant_q16, quant_scales)?;
-            if params.value_from_key {
+            if params.fused {
+                matvec(&mut gate[..2 * q_dim], wq, x, quant_q16, quant_scales)?;
+                split_fused_q_gate(gate, 2 * q_dim, &mut q[..q_dim], params.head_dim)?;
+            } else {
+                matvec(&mut q[..q_dim], wq, x, quant_q16, quant_scales)?;
+            }
+            if params.kv_idx == index && params.value_from_key {
+                matvec(&mut k[..kv_stride], wk, x, quant_q16, quant_scales)?;
                 v[..kv_stride].copy_from_slice(&k[..kv_stride]);
                 if let Some(wv) = &layer.wv {
                     matvec(&mut v[..kv_stride], wv, x, quant_q16, quant_scales)?;
                 }
-            } else if let Some(wv) = &layer.wv {
-                matvec(&mut v[..kv_stride], wv, x, quant_q16, quant_scales)?;
-            } else {
-                return Err(shape_error(
-                    &format!("layer {index} v_proj"),
-                    "missing value projection",
-                ));
             }
         }
 
@@ -2929,29 +2923,14 @@ fn delta_net(
     }
 
     let x = &norm[..hidden];
-    matvec(
+    project_deltanet_inputs(
         &mut delta_qkv[..conv_dim],
-        qkv_proj,
-        x,
-        quant_q16,
-        quant_scales,
-    )?;
-    matvec(
         &mut delta_a[..value_heads],
-        a_proj,
-        x,
-        quant_q16,
-        quant_scales,
-    )?;
-    matvec(
         &mut delta_b[..value_heads],
-        b_proj,
-        x,
-        quant_q16,
-        quant_scales,
-    )?;
-    matvec(
         &mut delta_z[..value_dim],
+        qkv_proj,
+        a_proj,
+        b_proj,
         z_proj,
         x,
         quant_q16,
@@ -4709,18 +4688,7 @@ pub(crate) fn matvec(
             let bpr = layout.blocks_per_row;
             let qx = prepare_quant_vec(name, cols, bpr, x, quant_q16, quant_scales)?;
             if layout.family == Family::Q && layout.bits == 8 {
-                if !cpu::features().avx2 {
-                    return Err(unsupported(name, "quantized matvec needs AVX2"));
-                }
-                let raw = mat.raw();
-                let data = raw
-                    .get(layout.data_off..layout.data_off + layout.data_bytes)
-                    .and_then(bytes_as_i8)
-                    .ok_or_else(|| shape_error(name, "int8 block data out of range"))?;
-                let scales = raw
-                    .get(layout.scale_off..layout.scale_off + layout.scale_count * 2)
-                    .and_then(bytes_as_u16)
-                    .ok_or_else(|| shape_error(name, "block scales out of range"))?;
+                let (data, scales) = raw_q8_slices(name, mat.raw(), &layout)?;
                 parallel::quant_matvec(dst, data, WScales::F16(scales), bpr, &qx, cols);
                 Ok(())
             } else if decodes_in_matvec(mat.dtype) {
@@ -4954,6 +4922,100 @@ pub(crate) fn short_conv_token(
     matvec(dst, out_proj, conv, quant_q16, quant_scales)
 }
 
+fn raw_q8_slices<'a>(
+    name: &str,
+    raw: &'a [u8],
+    layout: &mantle_kernels::gemm::layout::QuantLayout,
+) -> Result<(&'a [i8], &'a [u16]), ForwardError> {
+    if !cpu::features().avx2 {
+        return Err(unsupported(name, "quantized matvec needs AVX2"));
+    }
+    let data = raw
+        .get(layout.data_off..layout.data_off + layout.data_bytes)
+        .and_then(bytes_as_i8)
+        .ok_or_else(|| shape_error(name, "int8 block data out of range"))?;
+    let scales = raw
+        .get(layout.scale_off..layout.scale_off + layout.scale_count * 2)
+        .and_then(bytes_as_u16)
+        .ok_or_else(|| shape_error(name, "block scales out of range"))?;
+    Ok((data, scales))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupBackend {
+    Packed4,
+    RawDecoded,
+    RawQ8,
+    QuantCached,
+    DenseBf16,
+}
+
+fn weight_group_backend(weight: &Weight) -> Option<GroupBackend> {
+    match weight {
+        Weight::Packed4 { mat, .. } | Weight::QuantRaw { mat, .. }
+            if is_packed4_dtype(mat.dtype) =>
+        {
+            Some(GroupBackend::Packed4)
+        }
+        Weight::QuantRaw { mat, .. } if decodes_in_matvec(mat.dtype) => {
+            Some(GroupBackend::RawDecoded)
+        }
+        Weight::QuantRaw { mat, .. } if mat.dtype == DType::Q8 => Some(GroupBackend::RawQ8),
+        Weight::Quant { .. } => Some(GroupBackend::QuantCached),
+        Weight::Dense { mat, .. } if mat.dtype == DType::BF16 => Some(GroupBackend::DenseBf16),
+        _ => None,
+    }
+}
+
+fn weights_share_group_backend(weights: &[&Weight]) -> Option<GroupBackend> {
+    let first = weight_group_backend(*weights.first()?)?;
+    weights
+        .iter()
+        .skip(1)
+        .all(|w| weight_group_backend(w) == Some(first))
+        .then_some(first)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_deltanet_inputs(
+    delta_qkv: &mut [f32],
+    delta_a: &mut [f32],
+    delta_b: &mut [f32],
+    delta_z: &mut [f32],
+    qkv_proj: &Weight,
+    a_proj: &Weight,
+    b_proj: &Weight,
+    z_proj: &Weight,
+    x: &[f32],
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    if weights_share_group_backend(&[qkv_proj, a_proj, b_proj, z_proj]).is_some() {
+        matvec_group(
+            [delta_qkv, delta_a, delta_b, delta_z],
+            [qkv_proj, a_proj, b_proj, z_proj],
+            x,
+            quant_q16,
+            quant_scales,
+        )
+    } else {
+        matvec_group(
+            [delta_qkv, delta_z],
+            [qkv_proj, z_proj],
+            x,
+            quant_q16,
+            quant_scales,
+        )?;
+        matvec_group(
+            [delta_a, delta_b],
+            [a_proj, b_proj],
+            x,
+            quant_q16,
+            quant_scales,
+        )
+    }
+}
+
 /// `N` matvecs over one activation, with one activation quantisation and one
 /// pool dispatch when every weight takes the same grouped path.
 ///
@@ -4981,86 +5043,118 @@ fn matvec_group<const N: usize>(
         }};
     }
 
-    // Packed 4-bit path: the kernel owns the activation tables and the row
-    // split, so the whole group goes in one call.
-    let packed4 = weight
-        .iter()
-        .all(|w| matches!(w, Weight::Packed4 { .. } | Weight::QuantRaw { .. }))
-        && weight.iter().all(|w| is_packed4_dtype(w.mat().dtype));
-    if N >= 2 && packed4 {
-        let mats: [QuantMat<'_>; N] = std::array::from_fn(|i| quant_mat(weight[i]));
-        let refs: [&QuantMat<'_>; N] = std::array::from_fn(|i| &mats[i]);
-        crate::taps::record_group(&weight, x);
-        let slices = take_dst!();
-        return matvec_packed4_group(slices, refs, x)
-            .map_err(|message| shape_error(weight[0].name(), message));
-    }
-
-    // Raw `k6`/`nq4`/`tq` path: quantise the activation once and decode the packed
-    // payloads from the mapping.
-    if N >= 2
-        && weight
-            .iter()
-            .all(|w| matches!(w, Weight::QuantRaw { mat, .. } if decodes_in_matvec(mat.dtype)))
-    {
-        let cols = weight[0].cols();
-        let bpr = cols / BLOCK;
-        if bpr > 0 && bpr * BLOCK == cols && weight.iter().all(|w| w.cols() == cols) {
-            let mut decoded = Vec::with_capacity(N);
-            for w in &weight {
-                decoded.push(raw_decoded_weights(w.name(), w.mat())?);
-            }
-            let decoded: [DecodedWeights<'_>; N] = decoded.try_into().expect("N elements");
-            let qx = prepare_quant_vec(weight[0].name(), cols, bpr, x, quant_q16, quant_scales)?;
-            crate::taps::record_group(&weight, x);
-            let slices = take_dst!();
-            parallel::quant_matvec_decoded_group(slices, decoded, bpr, &qx, cols);
-            return Ok(());
-        }
-    }
-
-    // Load-time int8 cache path: quantise the activation once, then one split.
-    if N >= 2 && weight.iter().all(|w| matches!(w, Weight::Quant { .. })) {
-        let caches: [&_; N] = std::array::from_fn(|i| match &weight[i] {
-            Weight::Quant { cache, .. } => cache,
-            _ => unreachable!("filtered above"),
-        });
-        let bpr = caches[0].blocks_per_row;
-        let cols = weight[0].cols();
-        if bpr > 0 && bpr * BLOCK == cols && caches.iter().all(|c| c.blocks_per_row == bpr) {
-            let qx = prepare_quant_vec(weight[0].name(), cols, bpr, x, quant_q16, quant_scales)?;
-            let q: [&[i8]; N] = std::array::from_fn(|i| caches[i].q.as_slice());
-            let scales: [WScales<'_>; N] =
-                std::array::from_fn(|i| WScales::F32(caches[i].scales.as_slice()));
-            crate::taps::record_group(&weight, x);
-            let slices = take_dst!();
-            parallel::quant_matvec_group(slices, q, scales, bpr, &qx, cols);
-            return Ok(());
-        }
-    }
-
-    // Dense BF16: only the row split is shared, so fuse the handoff.
-    if N >= 2
-        && weight
-            .iter()
-            .all(|w| matches!(w, Weight::Dense { mat, .. } if mat.dtype == DType::BF16))
-    {
-        let mats: [&Mat; N] = std::array::from_fn(|i| weight[i].mat());
-        let stride = mats[0].stride;
-        let cols = mats[0].cols;
-        let uniform = mats.iter().all(|m| m.stride == stride && m.cols == cols);
-        if uniform {
-            let each: [Option<&[u16]>; N] = std::array::from_fn(|i| bytes_as_u16(mats[i].raw()));
-            let words = each
-                .into_iter()
-                .collect::<Option<Vec<_>>>()
-                .and_then(|v| <[&[u16]; N]>::try_from(v).ok());
-            if let Some(words) = words {
+    if N >= 2 {
+        match weights_share_group_backend(&weight) {
+            Some(GroupBackend::Packed4) => {
+                // Packed 4-bit path: the kernel owns the activation tables and
+                // the row split, so the whole group goes in one call.
+                let mats: [QuantMat<'_>; N] = std::array::from_fn(|i| quant_mat(weight[i]));
+                let refs: [&QuantMat<'_>; N] = std::array::from_fn(|i| &mats[i]);
                 crate::taps::record_group(&weight, x);
                 let slices = take_dst!();
-                parallel::bf16_matvec_group(slices, words, stride, cols, x);
-                return Ok(());
+                return matvec_packed4_group(slices, refs, x)
+                    .map_err(|message| shape_error(weight[0].name(), message));
             }
+            Some(GroupBackend::RawDecoded) => {
+                // Raw `k6`/`nq4`/`tq` path: quantise the activation once and
+                // decode the packed payloads from the mapping.
+                let cols = weight[0].cols();
+                let bpr = cols / BLOCK;
+                if bpr > 0 && bpr * BLOCK == cols && weight.iter().all(|w| w.cols() == cols) {
+                    let mut decoded = Vec::with_capacity(N);
+                    for w in &weight {
+                        decoded.push(raw_decoded_weights(w.name(), w.mat())?);
+                    }
+                    let decoded: [DecodedWeights<'_>; N] = decoded.try_into().expect("N elements");
+                    let qx =
+                        prepare_quant_vec(weight[0].name(), cols, bpr, x, quant_q16, quant_scales)?;
+                    crate::taps::record_group(&weight, x);
+                    let slices = take_dst!();
+                    parallel::quant_matvec_decoded_group(slices, decoded, bpr, &qx, cols);
+                    return Ok(());
+                }
+            }
+            Some(GroupBackend::RawQ8) => {
+                // Zero-copy on-disk `q8`: quantise the activation once, then one split.
+                let cols = weight[0].cols();
+                let bpr = cols / BLOCK;
+                if x.len() >= cols
+                    && bpr > 0
+                    && bpr * BLOCK == cols
+                    && weight.iter().all(|w| w.cols() == cols)
+                    && dst
+                        .as_ref()
+                        .is_some_and(|s| s.iter().zip(&weight).all(|(d, w)| d.len() == w.rows()))
+                {
+                    let mut qs = Vec::with_capacity(N);
+                    let mut ws = Vec::with_capacity(N);
+                    for w in &weight {
+                        let mat = w.mat();
+                        let layout = quant_layout(mat.rows, mat.cols, mat.dtype, mat.raw().len())
+                            .map_err(|message| shape_error(w.name(), message))?;
+                        if layout.blocks_per_row != bpr {
+                            return Err(shape_error(
+                                w.name(),
+                                format!("{} blocks per row != group {bpr}", layout.blocks_per_row),
+                            ));
+                        }
+                        let (data, scales) = raw_q8_slices(w.name(), mat.raw(), &layout)?;
+                        qs.push(data);
+                        ws.push(WScales::F16(scales));
+                    }
+                    let q: [&[i8]; N] = qs.try_into().expect("N elements");
+                    let scales: [WScales<'_>; N] = ws.try_into().expect("N elements");
+                    let qx =
+                        prepare_quant_vec(weight[0].name(), cols, bpr, x, quant_q16, quant_scales)?;
+                    crate::taps::record_group(&weight, x);
+                    let slices = take_dst!();
+                    parallel::quant_matvec_group(slices, q, scales, bpr, &qx, cols);
+                    return Ok(());
+                }
+            }
+            Some(GroupBackend::QuantCached) => {
+                // Load-time int8 cache path: quantise the activation once, then one split.
+                let caches: [&_; N] = std::array::from_fn(|i| match &weight[i] {
+                    Weight::Quant { cache, .. } => cache,
+                    _ => unreachable!("filtered above"),
+                });
+                let bpr = caches[0].blocks_per_row;
+                let cols = weight[0].cols();
+                if bpr > 0 && bpr * BLOCK == cols && caches.iter().all(|c| c.blocks_per_row == bpr)
+                {
+                    let qx =
+                        prepare_quant_vec(weight[0].name(), cols, bpr, x, quant_q16, quant_scales)?;
+                    let q: [&[i8]; N] = std::array::from_fn(|i| caches[i].q.as_slice());
+                    let scales: [WScales<'_>; N] =
+                        std::array::from_fn(|i| WScales::F32(caches[i].scales.as_slice()));
+                    crate::taps::record_group(&weight, x);
+                    let slices = take_dst!();
+                    parallel::quant_matvec_group(slices, q, scales, bpr, &qx, cols);
+                    return Ok(());
+                }
+            }
+            Some(GroupBackend::DenseBf16) => {
+                // Dense BF16: only the row split is shared, so fuse the handoff.
+                let mats: [&Mat; N] = std::array::from_fn(|i| weight[i].mat());
+                let stride = mats[0].stride;
+                let cols = mats[0].cols;
+                let uniform = mats.iter().all(|m| m.stride == stride && m.cols == cols);
+                if uniform {
+                    let each: [Option<&[u16]>; N] =
+                        std::array::from_fn(|i| bytes_as_u16(mats[i].raw()));
+                    let words = each
+                        .into_iter()
+                        .collect::<Option<Vec<_>>>()
+                        .and_then(|v| <[&[u16]; N]>::try_from(v).ok());
+                    if let Some(words) = words {
+                        crate::taps::record_group(&weight, x);
+                        let slices = take_dst!();
+                        parallel::bf16_matvec_group(slices, words, stride, cols, x);
+                        return Ok(());
+                    }
+                }
+            }
+            None => {}
         }
     }
 

@@ -2684,3 +2684,233 @@ fn moe_stacked_quant_batch_handles_zero_weights_and_full_moe_block() {
         }
     }
 }
+
+fn make_bf16_weight(name: &str, rows: usize, cols: usize, seed: usize) -> Weight {
+    let mut raw = Vec::with_capacity(rows * cols * 2);
+    for i in 0..rows * cols {
+        let v = (((i * (seed + 5) + 11) % 197) as f32 / 98.0 - 1.0) * 0.4;
+        let bits = ((v.to_bits().wrapping_add(0x7FFF)) >> 16) as u16;
+        raw.extend_from_slice(&bits.to_le_bytes());
+    }
+    Weight::Dense {
+        name: name.to_string(),
+        mat: Mat::from_owned_raw(rows, cols, DType::BF16, raw).expect("bf16 mat"),
+    }
+}
+
+fn make_q8_weight(name: &str, rows: usize, cols: usize, seed: usize) -> Weight {
+    let vals: Vec<f32> = (0..rows * cols)
+        .map(|i| (((i * (seed + 7) + 13) % 193) as f32 / 96.0 - 1.0) * 0.4)
+        .collect();
+    let payload = mcf::encode_q_tensor(&vals, rows, cols, 8).expect("encode q8");
+    Weight::QuantRaw {
+        name: name.to_string(),
+        mat: Mat::from_owned_raw(rows, cols, DType::Q8, payload).expect("q8 mat"),
+    }
+}
+
+#[test]
+fn deltanet_grouped_projections_match_serial_mixed_and_uniform() {
+    let hidden = 512usize;
+    let conv_dim = 512usize;
+    let value_dim = 256usize;
+    let value_heads = 32usize;
+    let x: Vec<f32> = (0..hidden)
+        .map(|i| ((i * 11 + 3) as f32 * 0.04 - 0.9).sin())
+        .collect();
+    let x_wrong: Vec<f32> = x.iter().map(|&v| -v).collect();
+    let blocks = hidden / 32;
+    let mut q16 = vec![0i16; hidden];
+    let mut scales = vec![0.0f32; blocks];
+
+    let mixed = (
+        "mixed-q8-bf16",
+        make_q8_weight("qkv", conv_dim, hidden, 1),
+        make_bf16_weight("a", value_heads, hidden, 2),
+        make_bf16_weight("b", value_heads, hidden, 3),
+        make_q8_weight("z", value_dim, hidden, 4),
+        false,
+    );
+    let uniform = (
+        "uniform-bf16",
+        make_bf16_weight("qkv", conv_dim, hidden, 5),
+        make_bf16_weight("a", value_heads, hidden, 6),
+        make_bf16_weight("b", value_heads, hidden, 7),
+        make_bf16_weight("z", value_dim, hidden, 8),
+        true,
+    );
+
+    for (label, qkv_w, a_w, b_w, z_w, expect_all_shared) in [mixed, uniform] {
+        assert_eq!(
+            weights_share_group_backend(&[&qkv_w, &a_w, &b_w, &z_w]).is_some(),
+            expect_all_shared,
+            "{label} 4-way backend check"
+        );
+        assert!(
+            weights_share_group_backend(&[&qkv_w, &z_w]).is_some(),
+            "{label} qkv+z backend check"
+        );
+        assert!(
+            weights_share_group_backend(&[&a_w, &b_w]).is_some(),
+            "{label} a+b backend check"
+        );
+
+        let mut g_qkv = vec![0.0f32; conv_dim];
+        let mut g_a = vec![0.0f32; value_heads];
+        let mut g_b = vec![0.0f32; value_heads];
+        let mut g_z = vec![0.0f32; value_dim];
+        project_deltanet_inputs(
+            &mut g_qkv,
+            &mut g_a,
+            &mut g_b,
+            &mut g_z,
+            &qkv_w,
+            &a_w,
+            &b_w,
+            &z_w,
+            &x,
+            &mut q16,
+            &mut scales,
+        )
+        .expect("grouped deltanet projections");
+
+        let mut s_qkv = vec![0.0f32; conv_dim];
+        let mut s_a = vec![0.0f32; value_heads];
+        let mut s_b = vec![0.0f32; value_heads];
+        let mut s_z = vec![0.0f32; value_dim];
+        matvec(&mut s_qkv, &qkv_w, &x, &mut q16, &mut scales).expect("serial qkv");
+        matvec(&mut s_a, &a_w, &x, &mut q16, &mut scales).expect("serial a");
+        matvec(&mut s_b, &b_w, &x, &mut q16, &mut scales).expect("serial b");
+        matvec(&mut s_z, &z_w, &x, &mut q16, &mut scales).expect("serial z");
+
+        let mut w_qkv = vec![0.0f32; conv_dim];
+        matvec(&mut w_qkv, &qkv_w, &x_wrong, &mut q16, &mut scales).expect("wrong qkv");
+        let wrong_err = max_abs_diff(&g_qkv, &w_qkv);
+        let residual = max_abs_diff(&g_qkv, &s_qkv)
+            .max(max_abs_diff(&g_a, &s_a))
+            .max(max_abs_diff(&g_b, &s_b))
+            .max(max_abs_diff(&g_z, &s_z));
+        println!("deltanet {label}: residual={residual:e}, wrong={wrong_err:e}");
+        assert!(
+            wrong_err > 1e-2,
+            "{label} discrimination failed: {wrong_err:e}"
+        );
+
+        for (tag, got, want) in [
+            ("qkv", g_qkv.as_slice(), s_qkv.as_slice()),
+            ("a", g_a.as_slice(), s_a.as_slice()),
+            ("b", g_b.as_slice(), s_b.as_slice()),
+            ("z", g_z.as_slice(), s_z.as_slice()),
+        ] {
+            for (i, (a, b)) in got.iter().zip(want).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{label} {tag}[{i}]: {a} != {b}");
+            }
+        }
+    }
+}
+
+#[test]
+fn fused_q_gate_grouped_qkv_matches_separate_matvecs() {
+    let hidden = 512usize;
+    let head_dim = 64usize;
+    let q_dim = 256usize;
+    let kv_stride = 128usize;
+    let x: Vec<f32> = (0..hidden)
+        .map(|i| ((i * 17 + 9) as f32 * 0.03 - 0.5).cos())
+        .collect();
+    let blocks = hidden / 32;
+    let mut q16 = vec![0i16; hidden];
+    let mut scales = vec![0.0f32; blocks];
+
+    let cases = [
+        (
+            "bf16",
+            make_bf16_weight("wq", 2 * q_dim, hidden, 1),
+            make_bf16_weight("wk", kv_stride, hidden, 2),
+            make_bf16_weight("wv", kv_stride, hidden, 3),
+        ),
+        (
+            "q8",
+            make_q8_weight("wq", 2 * q_dim, hidden, 4),
+            make_q8_weight("wk", kv_stride, hidden, 5),
+            make_q8_weight("wv", kv_stride, hidden, 6),
+        ),
+    ];
+
+    for (label, wq, wk, wv) in cases {
+        let mut g_gate = vec![0.0f32; 2 * q_dim];
+        let mut g_q = vec![0.0f32; q_dim];
+        let mut g_k = vec![0.0f32; kv_stride];
+        let mut g_v = vec![0.0f32; kv_stride];
+        matvec_group(
+            [&mut g_gate[..], &mut g_k[..], &mut g_v[..]],
+            [&wq, &wk, &wv],
+            &x,
+            &mut q16,
+            &mut scales,
+        )
+        .expect("grouped fused qkv");
+        split_fused_q_gate(&mut g_gate, 2 * q_dim, &mut g_q, head_dim).expect("split grouped");
+
+        let mut s_gate = vec![0.0f32; 2 * q_dim];
+        let mut s_q = vec![0.0f32; q_dim];
+        let mut s_k = vec![0.0f32; kv_stride];
+        let mut s_v = vec![0.0f32; kv_stride];
+        matvec(&mut s_gate, &wq, &x, &mut q16, &mut scales).expect("serial wq");
+        split_fused_q_gate(&mut s_gate, 2 * q_dim, &mut s_q, head_dim).expect("split serial");
+        matvec(&mut s_k, &wk, &x, &mut q16, &mut scales).expect("serial wk");
+        matvec(&mut s_v, &wv, &x, &mut q16, &mut scales).expect("serial wv");
+
+        for (tag, got, want) in [
+            ("q", g_q.as_slice(), s_q.as_slice()),
+            ("gate", &g_gate[..q_dim], &s_gate[..q_dim]),
+            ("k", g_k.as_slice(), s_k.as_slice()),
+            ("v", g_v.as_slice(), s_v.as_slice()),
+        ] {
+            for (i, (a, b)) in got.iter().zip(want).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{label} {tag}[{i}]: {a} != {b}");
+            }
+        }
+    }
+}
+
+#[test]
+fn gemma4_bf16_ffn_grouped_up_gate_matches_separate_matvecs() {
+    let hidden = 512usize;
+    let ffn_len = 512usize;
+    let up_weight = make_bf16_weight("ffn_up", ffn_len, hidden, 11);
+    let gate_weight = make_bf16_weight("ffn_gate", ffn_len, hidden, 12);
+    let x: Vec<f32> = (0..hidden)
+        .map(|i| ((i * 23 + 7) as f32 * 0.02 - 0.6).sin())
+        .collect();
+    let mut q16 = vec![0i16; hidden];
+    let mut scales = vec![0.0f32; hidden / 32];
+
+    let mut g_up = vec![0.0f32; ffn_len];
+    let mut g_gate = vec![0.0f32; ffn_len];
+    matvec_group(
+        [&mut g_up[..], &mut g_gate[..]],
+        [&up_weight, &gate_weight],
+        &x,
+        &mut q16,
+        &mut scales,
+    )
+    .expect("grouped bf16 ffn");
+    round_bf16_in_place(&mut g_up);
+    round_bf16_in_place(&mut g_gate);
+
+    let mut s_up = vec![0.0f32; ffn_len];
+    let mut s_gate = vec![0.0f32; ffn_len];
+    matvec(&mut s_up, &up_weight, &x, &mut q16, &mut scales).expect("serial up");
+    matvec(&mut s_gate, &gate_weight, &x, &mut q16, &mut scales).expect("serial gate");
+    round_bf16_in_place(&mut s_up);
+    round_bf16_in_place(&mut s_gate);
+
+    for i in 0..ffn_len {
+        assert_eq!(g_up[i].to_bits(), s_up[i].to_bits(), "up[{i}]");
+        assert_eq!(g_gate[i].to_bits(), s_gate[i].to_bits(), "gate[{i}]");
+        let g_act = round_bf16(round_bf16(exact_gelu_tanh_f64(g_gate[i])) * g_up[i]);
+        let s_act = round_bf16(round_bf16(exact_gelu_tanh_f64(s_gate[i])) * s_up[i]);
+        assert_eq!(g_act.to_bits(), s_act.to_bits(), "act[{i}]");
+    }
+}
