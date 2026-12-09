@@ -214,6 +214,11 @@ pub struct QuantizeArgs {
     /// `tokenizer-compat/` fallback)
     #[arg(long = "tokenizer-dir")]
     pub tokenizer_dir: Option<PathBuf>,
+
+    /// Quantize only tensors matching this `*` glob (repeatable); all other
+    /// tensors, including already-quantized ones, are carried over verbatim
+    #[arg(long = "only", value_name = "GLOB")]
+    pub only: Vec<String>,
 }
 
 /// Runs `mantle quantize`.
@@ -259,10 +264,32 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             "quantize: --recipe and --assignments are mutually exclusive",
         ));
     }
+    if !args.only.is_empty() && args.assignments.is_some() {
+        return Err(QuantizeError::invalid(
+            "quantize: --only and --assignments are mutually exclusive",
+        ));
+    }
+    if !args.only.is_empty() && recipe != Recipe::Uniform {
+        return Err(QuantizeError::invalid(
+            "quantize: --only and --recipe mixed are mutually exclusive",
+        ));
+    }
 
-    let assignments = match args.assignments.as_deref() {
-        Some(path) => Some(load_quant_assignments(path).map_err(|err| err.prefixed("quantize: "))?),
-        None => None,
+    let only_mode = !args.only.is_empty();
+    let assignments = if only_mode {
+        Some(assignments_for_only(&args.only, &method)?)
+    } else {
+        match args.assignments.as_deref() {
+            Some(path) => {
+                Some(load_quant_assignments(path).map_err(|err| err.prefixed("quantize: "))?)
+            }
+            None => None,
+        }
+    };
+    let effective_method = if only_mode {
+        parse_quant_method("keep")?
+    } else {
+        method
     };
     let codebooks = match args.codebooks.as_deref() {
         Some(path) => Some(load_uq_codebooks(path).map_err(|err| err.prefixed("quantize: "))?),
@@ -292,9 +319,10 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
     let opts = QuantizeOptions {
         input,
         output: out_path,
-        method,
+        method: effective_method,
         recipe,
         assignments,
+        require_assignment_match: only_mode,
         budget_bytes: args.budget_bytes,
         min_clip,
         max_clip,
@@ -625,25 +653,92 @@ struct QuantAssignments {
 }
 
 struct QuantGlob {
-    prefix: String,
     pattern: String,
+    literal_len: usize,
     is_glob: bool,
     method: QuantMethod,
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let (p, t) = (pattern.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+impl QuantGlob {
+    fn new(pattern: String, method: QuantMethod) -> Self {
+        let is_glob = pattern.contains('*');
+        let literal_len = pattern.bytes().filter(|&b| b != b'*').count();
+        Self {
+            pattern,
+            literal_len,
+            is_glob,
+            method,
+        }
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        if self.is_glob {
+            glob_match(&self.pattern, name)
+        } else {
+            name == self.pattern
+        }
+    }
 }
 
 impl QuantAssignments {
     fn method_for(&self, name: &str) -> QuantMethod {
         for glob in &self.globs {
-            if glob.is_glob {
-                if name.starts_with(&glob.prefix) {
-                    return glob.method.clone();
-                }
-            } else if name == glob.pattern {
+            if glob.matches(name) {
                 return glob.method.clone();
             }
         }
         self.default_method.clone()
     }
+
+    fn matches_any(&self, name: &str) -> bool {
+        self.globs.iter().any(|glob| glob.matches(name))
+    }
+}
+
+fn assignments_for_only(
+    patterns: &[String],
+    method: &QuantMethod,
+) -> Result<QuantAssignments, QuantizeError> {
+    let mut globs = Vec::with_capacity(patterns.len());
+    for pattern in patterns {
+        if pattern.trim().is_empty() {
+            return Err(QuantizeError::invalid(
+                "quantize: --only pattern cannot be empty",
+            ));
+        }
+        globs.push(QuantGlob::new(pattern.clone(), method.clone()));
+    }
+    Ok(QuantAssignments {
+        default_method: parse_quant_method("keep")?,
+        globs,
+        budget: 0,
+    })
 }
 
 fn json_string(
@@ -707,24 +802,13 @@ fn load_quant_assignments(path: &Path) -> Result<QuantAssignments, QuantizeError
             })?;
             let method = parse_quant_method(method_name)
                 .map_err(|err| err.prefixed(&format!("assignments {pattern:?}: ")))?;
-            let is_glob = pattern.contains('*');
-            let prefix = if is_glob {
-                pattern.strip_suffix('*').unwrap_or(pattern).to_string()
-            } else {
-                pattern.clone()
-            };
-            globs.push(QuantGlob {
-                prefix,
-                pattern: pattern.clone(),
-                is_glob,
-                method,
-            });
+            globs.push(QuantGlob::new(pattern.clone(), method));
         }
     }
     globs.sort_by(|a, b| {
-        b.prefix
-            .len()
-            .cmp(&a.prefix.len())
+        a.is_glob
+            .cmp(&b.is_glob)
+            .then_with(|| b.literal_len.cmp(&a.literal_len))
             .then_with(|| a.pattern.cmp(&b.pattern))
     });
 
@@ -1124,6 +1208,7 @@ struct QuantizeOptions {
     method: QuantMethod,
     recipe: Recipe,
     assignments: Option<QuantAssignments>,
+    require_assignment_match: bool,
     budget_bytes: Option<u64>,
     min_clip: Option<f32>,
     max_clip: Option<f32>,
@@ -1163,6 +1248,15 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
         names.push(index.name(position)?.to_string());
     }
     names.sort();
+
+    if opts.require_assignment_match
+        && let Some(assignments) = &opts.assignments
+        && !names.iter().any(|name| assignments.matches_any(name))
+    {
+        return Err(QuantizeError::invalid(
+            "quantize: --only pattern(s) matched no tensors",
+        ));
+    }
 
     let recipe_plan = if opts.recipe == Recipe::Mixed {
         let plan = plan_mixed_recipe(&names, &opts.method);
@@ -1859,6 +1953,7 @@ mod tests {
             budget_bytes: None,
             no_integrity: false,
             tokenizer_dir: None,
+            only: Vec::new(),
         })
         .expect("quantize rank3 native experts");
 
@@ -1961,6 +2056,7 @@ mod tests {
             budget_bytes: None,
             no_integrity: false,
             tokenizer_dir: None,
+            only: Vec::new(),
         })
         .expect("quantize preserves conv kernel");
 
@@ -2116,6 +2212,7 @@ mod tests {
                 budget_bytes: None,
                 no_integrity: true,
                 tokenizer_dir: None,
+                only: Vec::new(),
             })
             .map(|()| {
                 let file = mcf::File::map(&dst).expect("open dst");
@@ -2225,6 +2322,7 @@ mod tests {
                 budget_bytes: None,
                 no_integrity: false,
                 tokenizer_dir: None,
+                only: Vec::new(),
             })
             .unwrap_or_else(|err| panic!("quantize {method}: {err}"));
             let out = mcf::File::map(&dst).expect("open dst");
@@ -2268,6 +2366,7 @@ mod tests {
             budget_bytes: None,
             no_integrity: false,
             tokenizer_dir: None,
+            only: Vec::new(),
         })
     }
 
@@ -2366,6 +2465,7 @@ mod tests {
             budget_bytes: None,
             no_integrity: false,
             tokenizer_dir: Some(tok_dir),
+            only: Vec::new(),
         })
         .expect("quantize with tokenizer dir");
 
@@ -2388,6 +2488,207 @@ mod tests {
         let verify = mcf::verify_container(&file, mcf::VerifyMode::Full).expect("verify passes");
         assert_eq!(verify.status, mcf::IntegrityStatus::VerifiedFull);
         assert_eq!(only_tensor(&coded), only_tensor(&out));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn glob_match_handles_wildcards() {
+        assert!(glob_match("a.weight", "a.weight"));
+        assert!(!glob_match("a.weight", "b.weight"));
+        assert!(glob_match("model.layers.*", "model.layers.0.weight"));
+        assert!(glob_match(
+            "*ngram_embedding.shard_*",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_12.weight"
+        ));
+        assert!(!glob_match(
+            "*ngram_embedding.shard_*",
+            "model.language_model.layers.1.self_attn.q_proj.weight"
+        ));
+        assert!(glob_match("a*b*c", "axxxbyyyc"));
+        assert!(!glob_match("a*b*c", "axxxbyyy"));
+    }
+
+    #[test]
+    fn only_flag_quantizes_targeted_tensors_incrementally() {
+        let dir = std::env::temp_dir().join(format!("mantle-q-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("src.mcf");
+
+        let shape = [4u64, 64u64];
+        let a_bytes: Vec<u8> = (0..4 * 64)
+            .flat_map(|i| mcf::bf16_from_f32(((i * 13) % 41) as f32 / 20.0 - 1.0).to_le_bytes())
+            .collect();
+        let b_bytes: Vec<u8> = (0..4 * 64)
+            .flat_map(|i| mcf::bf16_from_f32(((i * 19) % 53) as f32 / 25.0 - 1.0).to_le_bytes())
+            .collect();
+
+        let mut writer =
+            mcf::Writer::new(std::fs::File::create(&src).expect("create src")).expect("writer");
+        let mut data = writer
+            .begin_section(mcf::SectionType::TENSOR_DATA, 1)
+            .expect("begin");
+        let a_off = data.current_abs_offset().expect("off");
+        data.write_all(&a_bytes).expect("write a");
+        let b_off = data.current_abs_offset().expect("off");
+        data.write_all(&b_bytes).expect("write b");
+        data.end().expect("end data");
+        let records = vec![
+            mcf::TensorIndexRecord {
+                name: "model.layers.0.mlp.up_proj.weight".to_string(),
+                dtype: DType::BF16,
+                shape: shape.to_vec(),
+                data_off: a_off,
+                data_size: a_bytes.len() as u64,
+            },
+            mcf::TensorIndexRecord {
+                name: "model.layers.0.ple.ngram_embedding.shard_0.weight".to_string(),
+                dtype: DType::BF16,
+                shape: shape.to_vec(),
+                data_off: b_off,
+                data_size: b_bytes.len() as u64,
+            },
+        ];
+        let idx_bytes = encode_tensor_index_section(&records).expect("encode idx");
+        writer
+            .write_section(
+                mcf::SectionType::TENSOR_INDEX,
+                mcf::TENSOR_INDEX_VERSION,
+                &idx_bytes,
+            )
+            .expect("write idx");
+        writer.finalise().expect("finish src");
+
+        let pass1 = dir.join("pass1.mcf");
+        run(QuantizeArgs {
+            input_pos: None,
+            input: Some(src),
+            output_pos: None,
+            output: Some(pass1.clone()),
+            method: "k4".to_string(),
+            recipe: "uniform".to_string(),
+            min_clip: None,
+            max_clip: None,
+            assignments: None,
+            codebooks: None,
+            importance: None,
+            calibration: None,
+            damp: mcf::DEFAULT_DAMP,
+            act_order: false,
+            budget_bytes: None,
+            no_integrity: false,
+            tokenizer_dir: None,
+            only: vec!["*.mlp.*".to_string()],
+        })
+        .expect("pass 1");
+
+        let pass2 = dir.join("pass2.mcf");
+        run(QuantizeArgs {
+            input_pos: None,
+            input: Some(pass1.clone()),
+            output_pos: None,
+            output: Some(pass2.clone()),
+            method: "q8".to_string(),
+            recipe: "uniform".to_string(),
+            min_clip: None,
+            max_clip: None,
+            assignments: None,
+            codebooks: None,
+            importance: None,
+            calibration: None,
+            damp: mcf::DEFAULT_DAMP,
+            act_order: false,
+            budget_bytes: None,
+            no_integrity: false,
+            tokenizer_dir: None,
+            only: vec!["*ngram_embedding.shard_*".to_string()],
+        })
+        .expect("pass 2");
+
+        let map1 = mcf::File::map(&pass1).expect("map1");
+        let idx1_bytes = map1
+            .read_section(map1.section(SectionType::TENSOR_INDEX).expect("idx"))
+            .expect("bytes");
+        let idx1 = TensorIndex::parse(&idx1_bytes).expect("parse");
+        let e1_mlp = idx1.entry(0).expect("e0");
+        assert_eq!(e1_mlp.dtype, DType::K4);
+        assert_eq!(idx1.entry(1).expect("e1").dtype, DType::BF16);
+        let p1_data = map1.data().expect("d1");
+        let a_payload_pass1 = p1_data
+            [e1_mlp.data_off as usize..(e1_mlp.data_off + e1_mlp.data_size) as usize]
+            .to_vec();
+
+        let map2 = mcf::File::map(&pass2).expect("map2");
+        let idx2_bytes = map2
+            .read_section(map2.section(SectionType::TENSOR_INDEX).expect("idx"))
+            .expect("bytes");
+        let idx2 = TensorIndex::parse(&idx2_bytes).expect("parse");
+        let e2_mlp = idx2.entry(0).expect("e0");
+        let e2_ple = idx2.entry(1).expect("e1");
+        assert_eq!(e2_mlp.dtype, DType::K4);
+        assert_eq!(e2_ple.dtype, DType::Q8);
+        let p2_data = map2.data().expect("d2");
+        let a_payload_pass2 = p2_data
+            [e2_mlp.data_off as usize..(e2_mlp.data_off + e2_mlp.data_size) as usize]
+            .to_vec();
+        assert_eq!(
+            a_payload_pass1, a_payload_pass2,
+            "k4 payload carried verbatim"
+        );
+
+        // Unmatched --only rejects cleanly before creating output.
+        let unmatched = dir.join("unmatched.mcf");
+        let err = run(QuantizeArgs {
+            input_pos: None,
+            input: Some(pass2.clone()),
+            output_pos: None,
+            output: Some(unmatched.clone()),
+            method: "q8".to_string(),
+            recipe: "uniform".to_string(),
+            min_clip: None,
+            max_clip: None,
+            assignments: None,
+            codebooks: None,
+            importance: None,
+            calibration: None,
+            damp: mcf::DEFAULT_DAMP,
+            act_order: false,
+            budget_bytes: None,
+            no_integrity: false,
+            tokenizer_dir: None,
+            only: vec!["*nonexistent*".to_string()],
+        })
+        .expect_err("unmatched pattern must fail");
+        assert!(err.to_string().contains("matched no tensors"), "{err}");
+        assert!(!unmatched.exists());
+
+        // Incompatible flags reject cleanly.
+        let bad_recipe = run(QuantizeArgs {
+            input_pos: None,
+            input: Some(pass2),
+            output_pos: None,
+            output: Some(dir.join("bad.mcf")),
+            method: "q8".to_string(),
+            recipe: "mixed".to_string(),
+            min_clip: None,
+            max_clip: None,
+            assignments: None,
+            codebooks: None,
+            importance: None,
+            calibration: None,
+            damp: mcf::DEFAULT_DAMP,
+            act_order: false,
+            budget_bytes: None,
+            no_integrity: false,
+            tokenizer_dir: None,
+            only: vec!["*".to_string()],
+        })
+        .expect_err("--only with --recipe mixed must fail");
+        assert!(
+            bad_recipe.to_string().contains("mutually exclusive"),
+            "{bad_recipe}"
+        );
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

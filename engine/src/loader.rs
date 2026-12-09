@@ -3209,17 +3209,18 @@ fn load_ngram_embedding(
     let mut shards = Vec::with_capacity(parts);
     for shard in 0..parts {
         let name = (names.table_shard)(l, shard as i64);
-        let mat = Mat::from_model(model, &name)?;
-        if mat.rows != shard_rows || mat.cols != head_dim {
+        let weight = load_raw_weight(model, &name)?;
+        if weight.rows() != shard_rows || weight.cols() != head_dim {
             return Err(LoadError::Shape {
                 name,
                 message: format!(
                     "has shape [{},{}], expected [{shard_rows},{head_dim}]",
-                    mat.rows, mat.cols
+                    weight.rows(),
+                    weight.cols()
                 ),
             });
         }
-        shards.push(Weight::Dense { name, mat });
+        shards.push(weight);
     }
 
     let key_proj = load_mat(model, &(names.key_proj)(l), true, opts)?;
@@ -4047,12 +4048,7 @@ pub(crate) fn expect_shaped(
     Ok(())
 }
 
-pub(crate) fn load_mat(
-    model: &ModelFile,
-    name: &str,
-    allow_repack: bool,
-    opts: &LoadOptions,
-) -> Result<Weight, LoadError> {
+fn load_validated_mat(model: &ModelFile, name: &str) -> Result<Mat, LoadError> {
     let entry = model.tensor(name).ok_or_else(|| LoadError::MissingTensor {
         name: name.to_string(),
     })?;
@@ -4091,8 +4087,7 @@ pub(crate) fn load_mat(
                     message: format!("payload {payload_len} bytes, matrix needs {want}"),
                 });
             }
-            let mat = Mat::from_model(model, name)?;
-            weight_from_mat(name, mat, allow_repack, opts)
+            Ok(Mat::from_model(model, name)?)
         }
         other if other.requires_aligned64() => {
             let shape = entry
@@ -4110,13 +4105,43 @@ pub(crate) fn load_mat(
                     message: format!("payload {payload_len} bytes, layout wants {want}"),
                 });
             }
-            let mat = Mat::from_model_raw(model, name)?;
-            weight_from_mat(name, mat, allow_repack, opts)
+            Ok(Mat::from_model_raw(model, name)?)
         }
         other => Err(LoadError::Unsupported(format!(
             "{name}: dtype {other} is outside the dense slice"
         ))),
     }
+}
+
+/// Loads a matrix without building any repacked or int8-cached copy in host RAM,
+/// so large row-indexed tables (such as n-gram PLE shards) stay mmap'd.
+pub(crate) fn load_raw_weight(model: &ModelFile, name: &str) -> Result<Weight, LoadError> {
+    let mat = load_validated_mat(model, name)?;
+    match mat.dtype {
+        DType::F32 | DType::BF16 | DType::F16 => Ok(Weight::Dense {
+            name: name.to_string(),
+            mat,
+        }),
+        other if other.requires_aligned64() && !matches!(other, DType::NVFP4 | DType::MXFP8) => {
+            Ok(Weight::QuantRaw {
+                name: name.to_string(),
+                mat,
+            })
+        }
+        other => Err(LoadError::Unsupported(format!(
+            "{name}: dtype {other} is not supported as a raw embedding weight"
+        ))),
+    }
+}
+
+pub(crate) fn load_mat(
+    model: &ModelFile,
+    name: &str,
+    allow_repack: bool,
+    opts: &LoadOptions,
+) -> Result<Weight, LoadError> {
+    let mat = load_validated_mat(model, name)?;
+    weight_from_mat(name, mat, allow_repack, opts)
 }
 
 /// Wraps a matrix in the [`Weight`] variant the forward reads, building the
@@ -4982,6 +5007,65 @@ mod tests {
         // Unsupported quant dtypes remain rejected by both checks.
         assert!(!is_stacked_quant_dtype(DType::Q8));
         assert!(!is_stacked_quant_dtype(DType::Q4));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_embedding_weight_loads_q8_and_dequantizes_rows() {
+        const ROWS: usize = 4;
+        const COLS: usize = 128;
+        let values: Vec<f32> = (0..ROWS * COLS)
+            .map(|i| (((i * 29 + 11) % 71) as f32 / 35.0 - 1.0) * 0.6)
+            .collect();
+        let payload = mcf::encode_q_tensor(&values, ROWS, COLS, 8).expect("encode q8");
+
+        let dir = std::env::temp_dir().join(format!("mantle-loader-pleq8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("ple-q8.mcf");
+
+        let mut writer =
+            mcf::Writer::new(std::fs::File::create(&path).expect("create")).expect("writer");
+        writer
+            .add_flags(mcf::FLAG_TENSOR_DATA_ALIGNED64)
+            .expect("align64 flag");
+        let mut td = writer
+            .begin_section(SectionType::TENSOR_DATA, 1)
+            .expect("begin tensor data");
+        td.align(64).expect("align64");
+        let off = td.current_abs_offset().expect("offset");
+        td.write_all(&payload).expect("write payload");
+        td.end().expect("end tensor data");
+        let records = vec![mcf::TensorIndexRecord {
+            name: "ple.ngram_embedding.shard_0.weight".to_string(),
+            dtype: DType::Q8,
+            shape: vec![ROWS as u64, COLS as u64],
+            data_off: off,
+            data_size: payload.len() as u64,
+        }];
+        let idx = mcf::encode_tensor_index_section(&records).expect("encode index");
+        writer
+            .write_section(SectionType::TENSOR_INDEX, mcf::TENSOR_INDEX_VERSION, &idx)
+            .expect("write index");
+        writer.finalise().expect("finalise");
+
+        let model = ModelFile::map(&path).expect("map q8 mcf");
+        let weight =
+            load_raw_weight(&model, "ple.ngram_embedding.shard_0.weight").expect("load raw");
+        assert!(matches!(weight, Weight::QuantRaw { .. }));
+        assert!(weight.quant_cache().is_none());
+        assert_eq!((weight.rows(), weight.cols()), (ROWS, COLS));
+
+        let mut decoded = vec![0.0f32; COLS];
+        crate::forward::embed_row(&weight, 2, &mut decoded).expect("embed_row");
+        let expected = &values[2 * COLS..3 * COLS];
+        let max_err = decoded
+            .iter()
+            .zip(expected.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 0.01, "max Q8 row error {max_err} too large");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
