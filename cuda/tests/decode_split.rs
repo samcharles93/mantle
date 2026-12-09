@@ -14,8 +14,10 @@
 
 use mantle_cuda::{
     AttentionBiasInputs, AttentionSplits, Cuda, DType, DeviceBuffer, attention_decode_mixed_biased,
-    attention_inner_f16_cache, attention_inner_f16_cache_batch, attention_inner_mixed_cache,
-    attention_inner_mixed_cache_batch, convert_f32_to_f16, decode_chunks, decode_head_warps,
+    attention_decode_mixed_biased_dev, attention_inner_f16_cache, attention_inner_f16_cache_batch,
+    attention_inner_f16_cache_dev, attention_inner_mixed_cache, attention_inner_mixed_cache_batch,
+    convert_f32_to_f16, decode_chunks, decode_head_warps, store_kv_pairs_f16,
+    store_kv_pairs_f16_dev, store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev,
 };
 
 /// Context lengths that force a split scan at every geometry below, from just
@@ -626,4 +628,352 @@ fn split_decode_sinks_and_bias_match_cpu() {
             }
         }
     }
+}
+
+#[test]
+fn dev_meta_store_and_attention_match_scalar_bit_for_bit() {
+    let Some(cuda) = device_or_skip() else { return };
+    let step_meta = cuda.alloc_i32(2).expect("step_meta");
+    let (head_dim, n_head, kv_heads) = (64usize, 12usize, 2usize);
+    let kv_stride = kv_heads * head_dim;
+    let q_dim = n_head * head_dim;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let cache_len = 16usize;
+    let bpr = kv_stride / 32;
+    let q = upload_f32(&cuda, &fill(q_dim, 101));
+    let mut splits = AttentionSplits::new(&cuda, q_dim, n_head).expect("splits");
+
+    const D_REL: usize = 4;
+    const EXTENT: usize = 32;
+    let sinks_dev = upload_f32(&cuda, &fill(n_head, 102));
+    let rel_states_dev = upload_f32(&cuda, &fill(n_head * D_REL, 103));
+    let rel_proj_dev = upload_f32(&cuda, &fill(D_REL * EXTENT, 104));
+
+    // Exercise sequential stores wrapping around a sliding ring cache (`cache_len = 16`),
+    // both F16 and Q8 storage, windowed and non-windowed, with sinks & rel_bias,
+    // and with chunk counts 1 and 2.
+    let mut k_f16_ref = alloc(&cuda, DType::F16, cache_len * kv_stride);
+    let mut v_f16_ref = alloc(&cuda, DType::F16, cache_len * kv_stride);
+    let mut k_f16_dev = alloc(&cuda, DType::F16, cache_len * kv_stride);
+    let mut v_f16_dev = alloc(&cuda, DType::F16, cache_len * kv_stride);
+
+    let mut k_q8_ref = alloc(&cuda, DType::I8, cache_len * kv_stride);
+    let mut v_q8_ref = alloc(&cuda, DType::I8, cache_len * kv_stride);
+    let mut k_q8_sc_ref = alloc(&cuda, DType::F32, cache_len * bpr);
+    let mut v_q8_sc_ref = alloc(&cuda, DType::F32, cache_len * bpr);
+    let mut k_q8_dev = alloc(&cuda, DType::I8, cache_len * kv_stride);
+    let mut v_q8_dev = alloc(&cuda, DType::I8, cache_len * kv_stride);
+    let mut k_q8_sc_dev = alloc(&cuda, DType::F32, cache_len * bpr);
+    let mut v_q8_sc_dev = alloc(&cuda, DType::F32, cache_len * bpr);
+
+    let mut out_ref = alloc(&cuda, DType::F32, q_dim);
+    let mut out_dev = alloc(&cuda, DType::F32, q_dim);
+    let mut out_wrong = alloc(&cuda, DType::F32, q_dim);
+
+    for pos in 0..20usize {
+        let k_row = upload_f32(&cuda, &fill(kv_stride, 200 + pos as u64));
+        let v_row = upload_f32(&cuda, &fill(kv_stride, 300 + pos as u64));
+        let slot = pos % cache_len;
+        step_meta
+            .upload_i32_async(&cuda, &[0, pos as i32])
+            .expect("upload meta");
+
+        store_kv_pairs_f16(
+            &cuda,
+            &mut k_f16_ref,
+            &mut v_f16_ref,
+            &k_row,
+            &v_row,
+            slot,
+            kv_stride,
+        )
+        .expect("f16 ref");
+        store_kv_pairs_f16_dev(
+            &cuda,
+            &mut k_f16_dev,
+            &mut v_f16_dev,
+            &k_row,
+            &v_row,
+            &step_meta,
+            cache_len,
+            kv_stride,
+        )
+        .expect("f16 dev");
+
+        store_kv_pairs_q8_row_broadcast(
+            &cuda,
+            &mut k_q8_ref,
+            &mut k_q8_sc_ref,
+            &mut v_q8_ref,
+            &mut v_q8_sc_ref,
+            &k_row,
+            &v_row,
+            slot,
+            kv_stride,
+            bpr,
+        )
+        .expect("q8 ref");
+        store_kv_pairs_q8_row_broadcast_dev(
+            &cuda,
+            &mut k_q8_dev,
+            &mut k_q8_sc_dev,
+            &mut v_q8_dev,
+            &mut v_q8_sc_dev,
+            &k_row,
+            &v_row,
+            &step_meta,
+            cache_len,
+            kv_stride,
+            bpr,
+        )
+        .expect("q8 dev");
+
+        // Compare outputs at pos = 0, 7, 15, 19 across both windowed and full KV cache.
+        if !matches!(pos, 0 | 7 | 15 | 19) {
+            continue;
+        }
+        let window = 10usize;
+        let start = pos.saturating_sub(window - 1);
+        let ring = pos >= cache_len;
+        // Ensure when ring is false we fit `cache_len`, and when ring is true `window < cache_len`.
+        let n_chunks = decode_chunks(
+            pos - start + 1,
+            decode_head_warps(n_head, kv_heads, head_dim),
+            cuda.sm_count(),
+        );
+        attention_inner_f16_cache(
+            &cuda,
+            &q,
+            &k_f16_ref,
+            &v_f16_ref,
+            &mut out_ref,
+            &mut splits,
+            pos,
+            start,
+            kv_stride,
+            head_dim,
+            n_head,
+            kv_heads,
+            cache_len,
+            ring,
+            scale,
+            0.0,
+        )
+        .expect("f16 attn ref");
+        attention_inner_f16_cache_dev(
+            &cuda,
+            &q,
+            &k_f16_dev,
+            &v_f16_dev,
+            &mut out_dev,
+            &mut splits,
+            &step_meta,
+            window,
+            n_chunks,
+            kv_stride,
+            head_dim,
+            n_head,
+            kv_heads,
+            cache_len,
+            ring,
+            scale,
+            0.0,
+        )
+        .expect("f16 attn dev");
+        let want_f16 = download(&cuda, &out_ref, q_dim);
+        let got_f16 = download(&cuda, &out_dev, q_dim);
+        assert_eq!(
+            got_f16.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want_f16.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "f16 dev attn mismatch at pos={pos}"
+        );
+
+        let extras = AttentionBiasInputs {
+            sinks: Some(&sinks_dev),
+            rel_bias: Some((&rel_states_dev, &rel_proj_dev, D_REL, EXTENT)),
+        };
+        attention_decode_mixed_biased(
+            &cuda,
+            &q,
+            &mut out_ref,
+            &mut splits,
+            None,
+            None,
+            Some(&k_q8_ref),
+            Some(&v_q8_ref),
+            Some(&k_q8_sc_ref),
+            Some(&v_q8_sc_ref),
+            true,
+            true,
+            pos,
+            start,
+            kv_stride,
+            head_dim,
+            n_head,
+            kv_heads,
+            cache_len,
+            bpr,
+            ring,
+            scale,
+            30.0,
+            extras,
+        )
+        .expect("q8 biased ref");
+        attention_decode_mixed_biased_dev(
+            &cuda,
+            &q,
+            &mut out_dev,
+            &mut splits,
+            None,
+            None,
+            Some(&k_q8_dev),
+            Some(&v_q8_dev),
+            Some(&k_q8_sc_dev),
+            Some(&v_q8_sc_dev),
+            true,
+            true,
+            &step_meta,
+            window,
+            n_chunks,
+            kv_stride,
+            head_dim,
+            n_head,
+            kv_heads,
+            cache_len,
+            bpr,
+            ring,
+            scale,
+            30.0,
+            extras,
+        )
+        .expect("q8 biased dev");
+        let want_q8 = download(&cuda, &out_ref, q_dim);
+        let got_q8 = download(&cuda, &out_dev, q_dim);
+        assert_eq!(
+            got_q8.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want_q8.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "q8 biased dev attn mismatch at pos={pos}"
+        );
+        if pos > 0 {
+            step_meta.upload_i32_async(&cuda, &[0, 0]).expect("meta 0");
+            attention_decode_mixed_biased_dev(
+                &cuda,
+                &q,
+                &mut out_wrong,
+                &mut splits,
+                None,
+                None,
+                Some(&k_q8_dev),
+                Some(&v_q8_dev),
+                Some(&k_q8_sc_dev),
+                Some(&v_q8_sc_dev),
+                true,
+                true,
+                &step_meta,
+                0,
+                1,
+                kv_stride,
+                head_dim,
+                n_head,
+                kv_heads,
+                cache_len,
+                bpr,
+                ring,
+                scale,
+                30.0,
+                extras,
+            )
+            .expect("wrong pos");
+            assert_ne!(download(&cuda, &out_wrong, q_dim), want_q8);
+        }
+    }
+
+    // Explicitly verify multi-chunk (n_chunks = 2) with window == 0 at pos = 35 over larger cache.
+    let big_len = 48usize;
+    let k_big_host = upload_f32(&cuda, &fill(big_len * kv_stride, 401));
+    let v_big_host = upload_f32(&cuda, &fill(big_len * kv_stride, 402));
+    let mut k_big_f16 = alloc(&cuda, DType::F16, big_len * kv_stride);
+    let mut v_big_f16 = alloc(&cuda, DType::F16, big_len * kv_stride);
+    convert_f32_to_f16(&cuda, &mut k_big_f16, &k_big_host).expect("cvt k big");
+    convert_f32_to_f16(&cuda, &mut v_big_f16, &v_big_host).expect("cvt v big");
+    let pos = 35usize;
+    let chunks = decode_chunks(
+        pos + 1,
+        decode_head_warps(n_head, kv_heads, head_dim),
+        cuda.sm_count(),
+    );
+    assert!(chunks >= 2, "pos=35 should use multi-chunk split decode");
+    step_meta
+        .upload_i32_async(&cuda, &[0, pos as i32])
+        .expect("meta 35");
+    attention_inner_f16_cache(
+        &cuda,
+        &q,
+        &k_big_f16,
+        &v_big_f16,
+        &mut out_ref,
+        &mut splits,
+        pos,
+        0,
+        kv_stride,
+        head_dim,
+        n_head,
+        kv_heads,
+        big_len,
+        false,
+        scale,
+        0.0,
+    )
+    .expect("big ref");
+    attention_inner_f16_cache_dev(
+        &cuda,
+        &q,
+        &k_big_f16,
+        &v_big_f16,
+        &mut out_dev,
+        &mut splits,
+        &step_meta,
+        0,
+        chunks,
+        kv_stride,
+        head_dim,
+        n_head,
+        kv_heads,
+        big_len,
+        false,
+        scale,
+        0.0,
+    )
+    .expect("big dev");
+    let want_big = download(&cuda, &out_ref, q_dim);
+    let got_big = download(&cuda, &out_dev, q_dim);
+    assert_eq!(
+        got_big.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        want_big.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "multi-chunk dev attn mismatch at pos={pos}"
+    );
+    step_meta
+        .upload_i32_async(&cuda, &[0, (pos - 1) as i32])
+        .expect("meta 34");
+    attention_inner_f16_cache_dev(
+        &cuda,
+        &q,
+        &k_big_f16,
+        &v_big_f16,
+        &mut out_wrong,
+        &mut splits,
+        &step_meta,
+        0,
+        chunks,
+        kv_stride,
+        head_dim,
+        n_head,
+        kv_heads,
+        big_len,
+        false,
+        scale,
+        0.0,
+    )
+    .expect("big wrong");
+    assert_ne!(download(&cuda, &out_wrong, q_dim), want_big);
 }

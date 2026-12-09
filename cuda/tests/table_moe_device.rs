@@ -753,3 +753,117 @@ fn table_moe_graph_replay_matches_direct_across_decoders() {
         "HostRouted unexpected fallback: {host_stats:?}"
     );
 }
+
+#[test]
+fn whole_token_and_piecewise_graphs_cross_chunk_and_qsa_thresholds() {
+    if Cuda::new().is_err() {
+        eprintln!("skip: no CUDA device");
+        return;
+    }
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let dir = TempDir::new("mantle-whole-graph-transitions");
+
+    // 1. Whole-token graph crossing attention chunk bucket transition (`pos = 31 -> 32`)
+    //    plus `forward_token_argmax` and `reset()`.
+    let mini_nq = dir.path().join("minicpm5_chunks.mcf");
+    quantize_routed_experts_nq4(&oracle_path("minicpm5_moe/tiny-model/tiny.mcf"), &mini_nq);
+    let run_mini = |graph_replay: bool| {
+        let opts = DeviceOptions {
+            max_context: 96,
+            moe_placement: Some(MoePlacement::DeviceOnly),
+            graph_replay,
+            ..DeviceOptions::default()
+        };
+        let mut device =
+            DeviceModel::load(Cuda::new().expect("cuda"), &mini_nq, &opts).expect("load minicpm5");
+        let mut logits_seq = Vec::with_capacity(42);
+        let mut argmax_seq = Vec::with_capacity(6);
+        for step in 0..40u32 {
+            let tok = (step * 7 + 1) % 32;
+            logits_seq.push(device.forward_token(tok).expect("forward"));
+        }
+        for step in 0..6u32 {
+            argmax_seq.push(
+                device
+                    .forward_token_argmax((step * 5 + 3) % 32)
+                    .expect("argmax"),
+            );
+        }
+        device.reset().expect("reset");
+        for &tok in &[1u32, 2, 3] {
+            logits_seq.push(device.forward_token(tok).expect("post-reset"));
+        }
+        let stats = device.graph_stats().clone();
+        (logits_seq, argmax_seq, stats)
+    };
+    let (on_logits, on_argmax, on_stats) = run_mini(true);
+    let (off_logits, off_argmax, off_stats) = run_mini(false);
+    assert!(
+        on_stats.fallback_reasons.is_empty(),
+        "unexpected chunk transition fallback: {:?}",
+        on_stats.fallback_reasons
+    );
+    assert!(
+        on_stats.graph_launches > 30,
+        "expected > 30 whole-token graph launches, got {on_stats:?}"
+    );
+    assert_eq!(off_stats.graph_launches, 0);
+    assert_eq!(on_argmax, off_argmax, "argmax mismatch across transitions");
+    let mini_max_diff = on_logits
+        .iter()
+        .zip(&off_logits)
+        .map(|(a, b)| mantle_testkit::max_abs_diff_checked(a, b, "minicpm5 chunks"))
+        .fold(0.0f32, f32::max);
+    assert!(
+        mini_max_diff < 1e-5,
+        "minicpm5 chunk-transition graph max_abs_diff {mini_max_diff:.2e}"
+    );
+
+    // 2. Stream + QSA + DeltaNet + n-gram PLE crossing dense->sparse QSA threshold
+    //    with all MoE experts on device (`pos < budget` whole-token -> `pos >= budget`
+    //    piecewise DeltaNet segment graphs + sparse QSA -> `reset()`).
+    let qwen_nq = dir.path().join("qwen4_qsa_segments.mcf");
+    quantize_routed_experts_nq4(&oracle_path("qwen4_moe/tiny-model/tiny.mcf"), &qwen_nq);
+    let run_qwen = |graph_replay: bool| {
+        let opts = DeviceOptions {
+            max_context: 64,
+            moe_placement: Some(MoePlacement::DeviceOnly),
+            graph_replay,
+            ..DeviceOptions::default()
+        };
+        let mut device =
+            DeviceModel::load(Cuda::new().expect("cuda"), &qwen_nq, &opts).expect("load qwen4");
+        let mut logits_seq = Vec::with_capacity(28);
+        for step in 0..24u32 {
+            let tok = (step * 11 + 2) % 64;
+            logits_seq.push(device.forward_token(tok).expect("qwen4 forward"));
+        }
+        device.reset().expect("reset qwen4");
+        for &tok in &[4u32, 5, 6] {
+            logits_seq.push(device.forward_token(tok).expect("qwen4 post-reset"));
+        }
+        let stats = device.graph_stats().clone();
+        (logits_seq, stats)
+    };
+    let (q_on, q_on_stats) = run_qwen(true);
+    let (q_off, q_off_stats) = run_qwen(false);
+    assert!(
+        q_on_stats.fallback_reasons.is_empty(),
+        "unexpected qwen4 whole/segment graph fallback: {:?}",
+        q_on_stats.fallback_reasons
+    );
+    assert!(
+        q_on_stats.graph_launches > 15,
+        "expected whole-token + segment graph launches > 15, got {q_on_stats:?}"
+    );
+    assert_eq!(q_off_stats.graph_launches, 0);
+    let qwen_max_diff = q_on
+        .iter()
+        .zip(&q_off)
+        .map(|(a, b)| mantle_testkit::max_abs_diff_checked(a, b, "qwen4 qsa segments"))
+        .fold(0.0f32, f32::max);
+    assert!(
+        qwen_max_diff < 1e-5,
+        "qwen4 whole+segment graph max_abs_diff {qwen_max_diff:.2e}"
+    );
+}

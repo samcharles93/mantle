@@ -1016,6 +1016,17 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaStoreKVPairsF16Dev(
+        k_cache: *mut u16,
+        v_cache: *mut u16,
+        k_src: *const f32,
+        v_src: *const f32,
+        pos_ptr: *const i32,
+        cache_len: i32,
+        kv_stride: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaStoreKVPairsQ8RowBroadcast(
         k_q_cache: *mut i8,
         k_scales: *mut f32,
@@ -1024,6 +1035,20 @@ unsafe extern "C" {
         k_src: *const f32,
         v_src: *const f32,
         cache_pos: i32,
+        kv_stride: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaStoreKVPairsQ8RowBroadcastDev(
+        k_q_cache: *mut i8,
+        k_scales: *mut f32,
+        v_q_cache: *mut i8,
+        v_scales: *mut f32,
+        k_src: *const f32,
+        v_src: *const f32,
+        pos_ptr: *const i32,
+        cache_len: i32,
         kv_stride: i32,
         blocks_per_row: i32,
         stream: CudaStream,
@@ -1152,6 +1177,28 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAttentionInnerF16CacheF32Dev(
+        q: *const f32,
+        cache_k: *const u16,
+        cache_v: *const u16,
+        out: *mut f32,
+        part_acc: *mut f32,
+        part_m: *mut f32,
+        part_l: *mut f32,
+        pos_ptr: *const i32,
+        window: i32,
+        kv_stride: i32,
+        head_dim: i32,
+        n_head: i32,
+        kv_heads: i32,
+        cache_len: i32,
+        n_chunks: i32,
+        scale: f32,
+        softcap: f32,
+        ring: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaAttentionDecodeMixedBiasedF32(
         q: *const f32,
         cache_k_f16: *const u16,
@@ -1171,6 +1218,39 @@ unsafe extern "C" {
         part_l: *mut f32,
         pos: i32,
         start: i32,
+        kv_stride: i32,
+        head_dim: i32,
+        n_head: i32,
+        kv_heads: i32,
+        cache_len: i32,
+        n_chunks: i32,
+        scale: f32,
+        softcap: f32,
+        ring: i32,
+        d_rel: i32,
+        rel_extent: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAttentionDecodeMixedBiasedF32Dev(
+        q: *const f32,
+        cache_k_f16: *const u16,
+        cache_v_f16: *const u16,
+        cache_k_q8: *const i8,
+        cache_v_q8: *const i8,
+        cache_k_scales: *const f32,
+        cache_v_scales: *const f32,
+        sinks: *const f32,
+        rel_states: *const f32,
+        rel_proj: *const f32,
+        out: *mut f32,
+        use_q8_k: i32,
+        use_q8_v: i32,
+        part_acc: *mut f32,
+        part_m: *mut f32,
+        part_l: *mut f32,
+        pos_ptr: *const i32,
+        window: i32,
         kv_stride: i32,
         head_dim: i32,
         n_head: i32,
@@ -1532,6 +1612,17 @@ unsafe extern "C" {
         floor_pos: i32,
         stream: CudaStream,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaLogScalePositionsF32Dev(
+        dst: *mut f32,
+        src: *const f32,
+        width: i32,
+        n_tokens: i32,
+        pos_ptr: *const i32,
+        alpha: f32,
+        floor_pos: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaRMS0HeadwiseF32(
         dst: *mut f32,
         src: *const f32,
@@ -1644,6 +1735,24 @@ unsafe extern "C" {
     ) -> i32;
 
     // QSA indexer scoring, TopK selection, and KV row gathering.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQsaStepTailCompressF32(
+        tail: *mut f32,
+        blocks_out: *mut f32,
+        qk: *const f32,
+        k_norm: *const f32,
+        inv_freq: *const f64,
+        pos_ptr: *const i32,
+        pos_val: i32,
+        heads: i32,
+        head_dim: i32,
+        ratio: i32,
+        rope_half: i32,
+        rope_scale: f32,
+        eps: f32,
+        max_blocks: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaQsaAverageTailF32(
         out: *mut f32,
         tail: *const f32,

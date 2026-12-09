@@ -4,6 +4,92 @@
 use crate::ffi;
 use crate::{Cuda, CudaError, DType, DeviceBuffer, check, count, dim};
 
+/// Writes the current QSA compressed-key projection row into `tail[pos % ratio]`
+/// and, whenever `(pos + 1) % ratio == 0`, averages `tail`, applies `k_norm` and
+/// optional RoPE, and stores the compressed block into `blocks_out[pos / ratio]`.
+///
+/// When `step_meta` is `Some`, reads `pos` from `step_meta[1]` so a captured
+/// graph steps across compression boundaries without re-capture.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_step_tail_compress(
+    cuda: &Cuda,
+    tail: &mut DeviceBuffer,
+    blocks_out: &mut DeviceBuffer,
+    qk: &DeviceBuffer,
+    k_norm: &DeviceBuffer,
+    inv_freq: Option<&DeviceBuffer>,
+    pos: usize,
+    step_meta: Option<&DeviceBuffer>,
+    heads: usize,
+    head_dim: usize,
+    ratio: usize,
+    rope_half: usize,
+    rope_scale: f32,
+    eps: f32,
+    max_blocks: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaQsaStepTailCompressF32";
+    let qk_need = heads
+        .checked_add(1)
+        .and_then(|h| h.checked_mul(head_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "qk length overflows"))?;
+    let tail_need = ratio
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "tail length overflows"))?;
+    let blocks_need = max_blocks
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "blocks length overflows"))?;
+    tail.require_len(tail_need, OP)?;
+    blocks_out.require_len(blocks_need, OP)?;
+    qk.require_len(qk_need, OP)?;
+    k_norm.require_len(head_dim, OP)?;
+    let inv_ptr = if rope_half > 0 {
+        let freq = inv_freq.ok_or_else(|| CudaError::invalid(OP, "inv_freq is required"))?;
+        freq.require_len(rope_half, OP)?;
+        freq.f64_const(OP)?
+    } else {
+        std::ptr::null()
+    };
+    let pos_ptr = match step_meta {
+        Some(meta) => meta.i32_const_at(OP, 1)?,
+        None => std::ptr::null(),
+    };
+    let pos_c = count(OP, "pos", pos)?;
+    let heads_c = dim(OP, "heads", heads)?;
+    let head_dim_c = dim(OP, "head_dim", head_dim)?;
+    let ratio_c = dim(OP, "ratio", ratio)?;
+    let half_c = count(OP, "rope_half", rope_half)?;
+    let max_blocks_c = count(OP, "max_blocks", max_blocks)?;
+    let tail_ptr = tail.f32_ptr(OP)?;
+    let blocks_ptr = blocks_out.f32_ptr(OP)?;
+    let qk_ptr = qk.f32_const(OP)?;
+    let k_norm_ptr = k_norm.f32_const(OP)?;
+    // SAFETY: `tail`, `blocks_out`, `qk`, `k_norm`, `inv_freq`, and optional
+    // `step_meta` cover their validated shapes on a live stream.
+    check(
+        unsafe {
+            ffi::mantleCudaQsaStepTailCompressF32(
+                tail_ptr,
+                blocks_ptr,
+                qk_ptr,
+                k_norm_ptr,
+                inv_ptr,
+                pos_ptr,
+                pos_c,
+                heads_c,
+                head_dim_c,
+                ratio_c,
+                half_c,
+                rope_scale,
+                eps,
+                max_blocks_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Averages `ratio` rows of `head_dim` values from `tail` into `out`.
 pub fn qsa_average_tail(
     cuda: &Cuda,
@@ -1046,6 +1132,135 @@ mod tests {
                 t_diff < 1e-6,
                 "rope_half={rope_half}: tail diff {t_diff:.3e}"
             );
+        }
+    }
+
+    #[test]
+    fn qsa_step_tail_compress_matches_unfused_and_dev_pos() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let step_meta = cuda.alloc_i32(2).expect("step_meta");
+        let heads = 2usize;
+        let head_dim = 64usize;
+        let ratio = 4usize;
+        let eps = 1e-6f32;
+        let steps = 10usize;
+        let max_blocks = steps.div_ceil(ratio);
+        let qk_stride = (heads + 1) * head_dim;
+
+        let kn_host: Vec<f32> = (0..head_dim)
+            .map(|d| 0.7 + ((d % 7) as f32) * 0.1)
+            .collect();
+        let d_kn = cuda.alloc_from(&kn_host).expect("kn");
+        let inv_freq: Vec<f64> = (0..(head_dim / 2))
+            .map(|i| 10000.0f64.powf(-(i as f64) / (head_dim / 2) as f64))
+            .collect();
+        let d_inv = cuda.alloc_from_f64(&inv_freq).expect("inv");
+
+        for &rope_half in &[0usize, head_dim / 2] {
+            let ref_tail = cuda.alloc_f32(ratio * head_dim).expect("rtail");
+            let ref_blocks = cuda.alloc_f32(max_blocks * head_dim).expect("rblk");
+            let mut d_avg = cuda.alloc_f32(head_dim).expect("avg");
+            let mut d_knormed = cuda.alloc_f32(head_dim).expect("knorm");
+
+            let mut dev_tail = cuda.alloc_f32(ratio * head_dim).expect("dtail");
+            let mut dev_blocks = cuda.alloc_f32(max_blocks * head_dim).expect("dblk");
+
+            for pos in 0..steps {
+                let row: Vec<f32> = (0..qk_stride)
+                    .map(|i| (((pos * 31 + i * 7) % 101) as f32 - 50.0) * 0.05)
+                    .collect();
+                let d_qk = cuda.alloc_from(&row).expect("qk");
+
+                let slot = pos % ratio;
+                ref_tail
+                    .copy_device_range(
+                        &cuda,
+                        &ref_tail,
+                        slot * head_dim,
+                        &d_qk,
+                        heads * head_dim,
+                        head_dim,
+                    )
+                    .expect("cp tail");
+                if slot + 1 == ratio {
+                    qsa_average_tail(&cuda, &mut d_avg, &ref_tail, ratio, head_dim).expect("avg");
+                    crate::QkPrep {
+                        q: crate::QkSide {
+                            input: &d_avg,
+                            output: &mut d_knormed,
+                            bias: None,
+                            norm_weight: Some(&d_kn),
+                            heads: 1,
+                        },
+                        k: None,
+                        head_dim,
+                        rope_half,
+                        inv_freq: &d_inv,
+                        pos: pos + 1 - ratio,
+                        rope_scale: 1.0,
+                        eps,
+                    }
+                    .run(&cuda)
+                    .expect("qk_prep");
+                    let blk = pos / ratio;
+                    ref_blocks
+                        .copy_device_range(
+                            &cuda,
+                            &ref_blocks,
+                            blk * head_dim,
+                            &d_knormed,
+                            0,
+                            head_dim,
+                        )
+                        .expect("cp blk");
+                }
+
+                step_meta
+                    .upload_i32_async(&cuda, &[0, pos as i32])
+                    .expect("meta");
+                qsa_step_tail_compress(
+                    &cuda,
+                    &mut dev_tail,
+                    &mut dev_blocks,
+                    &d_qk,
+                    &d_kn,
+                    (rope_half > 0).then_some(&d_inv),
+                    0,
+                    Some(&step_meta),
+                    heads,
+                    head_dim,
+                    ratio,
+                    rope_half,
+                    1.0,
+                    eps,
+                    max_blocks,
+                )
+                .expect("step_compress");
+            }
+
+            let mut want_b = vec![0.0f32; max_blocks * head_dim];
+            let mut got_b = vec![0.0f32; max_blocks * head_dim];
+            ref_blocks.download(&cuda, &mut want_b).expect("dl wb");
+            dev_blocks.download(&cuda, &mut got_b).expect("dl gb");
+            let max_diff = want_b
+                .iter()
+                .zip(&got_b)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-6,
+                "rope_half={rope_half}: step compress blocks diff {max_diff:.3e}"
+            );
+            let mut want_t = vec![0.0f32; ratio * head_dim];
+            let mut got_t = vec![0.0f32; ratio * head_dim];
+            ref_tail.download(&cuda, &mut want_t).expect("dl wt");
+            dev_tail.download(&cuda, &mut got_t).expect("dl gt");
+            assert_eq!(got_t, want_t, "tail must match identically");
+
+            // Discrimination: wrong position updates wrong slot instead of overwriting expected block.
+            assert_ne!(&want_b[0..head_dim], &want_b[head_dim..2 * head_dim]);
         }
     }
 }

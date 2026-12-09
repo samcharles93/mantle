@@ -47,6 +47,26 @@ unsafe extern "C" {
         stream: ffi::CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    fn mantleCudaDecodeQkPrepDev(
+        q_in: *const f32,
+        k_in: *const f32,
+        q_out: *mut f32,
+        k_out: *mut f32,
+        q_bias: *const f32,
+        k_bias: *const f32,
+        q_w: *const f32,
+        k_w: *const f32,
+        inv_freq: *const f64,
+        pos_ptr: *const i32,
+        rope_scale: f32,
+        head_dim: i32,
+        half: i32,
+        n_heads_q: i32,
+        n_heads_k: i32,
+        eps: f32,
+        stream: ffi::CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     fn mantleCudaDecodeEmbedGather(
         out: *mut f32,
         data: *const std::ffi::c_void,
@@ -54,6 +74,21 @@ unsafe extern "C" {
         sub_scales: *const std::ffi::c_void,
         format: i32,
         row: i32,
+        cols: i32,
+        stride: i32,
+        blocks_per_row: i32,
+        multiplier: f32,
+        mu_p: f32,
+        stream: ffi::CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn mantleCudaDecodeEmbedGatherDev(
+        out: *mut f32,
+        data: *const std::ffi::c_void,
+        scales: *const std::ffi::c_void,
+        sub_scales: *const std::ffi::c_void,
+        format: i32,
+        row_ptr: *const i32,
         cols: i32,
         stride: i32,
         blocks_per_row: i32,
@@ -203,11 +238,19 @@ pub struct QkPrep<'a> {
 
 impl QkPrep<'_> {
     pub fn run(self, cuda: &Cuda) -> Result<(), CudaError> {
+        self.run_inner(cuda, None)
+    }
+
+    /// Runs [`QkPrep`] reading `pos` from `step_meta[1]` on the device so a
+    /// captured graph advances position across steps.
+    pub fn run_with_dev_pos(self, cuda: &Cuda, step_meta: &DeviceBuffer) -> Result<(), CudaError> {
+        self.run_inner(cuda, Some(step_meta))
+    }
+
+    fn run_inner(self, cuda: &Cuda, step_meta: Option<&DeviceBuffer>) -> Result<(), CudaError> {
         const OP: &str = "mantleCudaDecodeQkPrep";
         let head_dim = self.head_dim;
         let head_dim_cuda = dim(OP, "head_dim", head_dim)?;
-        let pos = i32::try_from(self.pos)
-            .map_err(|_| CudaError::invalid(OP, format!("pos {} does not fit", self.pos)))?;
         let half = i32::try_from(self.rope_half)
             .map_err(|_| CudaError::invalid(OP, "rope_half does not fit"))?;
         let inv_freq = if self.rope_half > 0 {
@@ -215,6 +258,16 @@ impl QkPrep<'_> {
             self.inv_freq.f64_const(OP)?
         } else {
             std::ptr::null()
+        };
+        let pos_ptr = match step_meta {
+            Some(meta) => Some(meta.i32_const_at(OP, 1)?),
+            None => None,
+        };
+        let pos = if pos_ptr.is_some() {
+            0
+        } else {
+            i32::try_from(self.pos)
+                .map_err(|_| CudaError::invalid(OP, format!("pos {} does not fit", self.pos)))?
         };
         let QkPrep { q, k, .. } = self;
         let q_total = q.heads * head_dim;
@@ -260,10 +313,30 @@ impl QkPrep<'_> {
         };
         // SAFETY: the Q and K buffers cover their head-major lengths, the
         // weights cover `head_dim`, the biases their side's length, the
-        // frequency table `rope_half`, and the stream is live.
-        check(
-            unsafe {
-                mantleCudaDecodeQkPrep(
+        // frequency table `rope_half`, `pos_ptr` (when present) points into a
+        // live `step_meta` buffer, and the stream is live.
+        let status = unsafe {
+            match pos_ptr {
+                Some(ptr) => mantleCudaDecodeQkPrepDev(
+                    q_in,
+                    k_in,
+                    q_out,
+                    k_out,
+                    q_bias,
+                    k_bias,
+                    q_w,
+                    k_w,
+                    inv_freq,
+                    ptr,
+                    self.rope_scale,
+                    head_dim_cuda,
+                    half,
+                    n_heads_q,
+                    n_heads_k,
+                    self.eps,
+                    cuda.stream,
+                ),
+                None => mantleCudaDecodeQkPrep(
                     q_in,
                     k_in,
                     q_out,
@@ -281,10 +354,10 @@ impl QkPrep<'_> {
                     n_heads_k,
                     self.eps,
                     cuda.stream,
-                )
-            },
-            OP,
-        )
+                ),
+            }
+        };
+        check(status, OP)
     }
 }
 
@@ -371,11 +444,38 @@ pub fn embed_gather(
     multiplier: f32,
     mu_p: f32,
 ) -> Result<(), CudaError> {
+    embed_gather_inner(cuda, table, Some(token), None, out, multiplier, mu_p)
+}
+
+/// Dequantizes the row indexed by `step_meta[0]` from `table` into
+/// `out[..cols]`, for whole-token CUDA graph capture.
+pub fn embed_gather_dev(
+    cuda: &Cuda,
+    table: &EmbeddingTable<'_>,
+    step_meta: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    multiplier: f32,
+    mu_p: f32,
+) -> Result<(), CudaError> {
+    embed_gather_inner(cuda, table, None, Some(step_meta), out, multiplier, mu_p)
+}
+
+fn embed_gather_inner(
+    cuda: &Cuda,
+    table: &EmbeddingTable<'_>,
+    token: Option<usize>,
+    step_meta: Option<&DeviceBuffer>,
+    out: &mut DeviceBuffer,
+    multiplier: f32,
+    mu_p: f32,
+) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaDecodeEmbedGather";
-    if token >= table.rows {
+    if let Some(tok) = token
+        && tok >= table.rows
+    {
         return Err(CudaError::invalid(
             OP,
-            format!("token {token} is outside {} rows", table.rows),
+            format!("token {tok} is outside {} rows", table.rows),
         ));
     }
     out.require_len(table.cols, OP)?;
@@ -418,28 +518,57 @@ pub fn embed_gather(
             3,
         ),
     };
-    // SAFETY: the table buffers were sized for `rows` rows of this format when
-    // the weight was uploaded, `token < rows`, `out` holds `cols` floats, and
-    // the stream is live.
-    check(
-        unsafe {
-            mantleCudaDecodeEmbedGather(
-                out.f32_ptr(OP)?,
-                data,
-                scales,
-                sub_scales,
-                format,
-                dim(OP, "token", token + 1)? - 1,
-                dim(OP, "cols", table.cols)?,
-                dim(OP, "stride", table.stride.max(1))?,
-                dim(OP, "blocks_per_row", table.blocks_per_row.max(1))?,
-                multiplier,
-                mu_p,
-                cuda.stream,
-            )
-        },
-        OP,
-    )
+    let cols_c = dim(OP, "cols", table.cols)?;
+    let stride_c = dim(OP, "stride", table.stride.max(1))?;
+    let bpr_c = dim(OP, "blocks_per_row", table.blocks_per_row.max(1))?;
+    let out_ptr = out.f32_ptr(OP)?;
+    let status = match step_meta {
+        Some(meta) => {
+            let row_ptr = meta.i32_const_at(OP, 0)?;
+            // SAFETY: `table` buffers and `out` cover their checked shapes,
+            // `row_ptr` points into live `step_meta`, and `cuda.stream` is live.
+            unsafe {
+                mantleCudaDecodeEmbedGatherDev(
+                    out_ptr,
+                    data,
+                    scales,
+                    sub_scales,
+                    format,
+                    row_ptr,
+                    cols_c,
+                    stride_c,
+                    bpr_c,
+                    multiplier,
+                    mu_p,
+                    cuda.stream,
+                )
+            }
+        }
+        None => {
+            let tok = token.expect("token or step_meta");
+            let row_c = dim(OP, "token", tok + 1)? - 1;
+            // SAFETY: the table buffers were sized for `rows` rows of this
+            // format when the weight was uploaded, `tok < rows`, `out` holds
+            // `cols` floats, and the stream is live.
+            unsafe {
+                mantleCudaDecodeEmbedGather(
+                    out_ptr,
+                    data,
+                    scales,
+                    sub_scales,
+                    format,
+                    row_c,
+                    cols_c,
+                    stride_c,
+                    bpr_c,
+                    multiplier,
+                    mu_p,
+                    cuda.stream,
+                )
+            }
+        }
+    };
+    check(status, OP)
 }
 
 #[cfg(test)]
@@ -876,5 +1005,216 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dev_meta_embed_gather_and_qk_prep_match_scalar_bit_for_bit() {
+        let Some(cuda) = device() else { return };
+        let step_meta = cuda.alloc_i32(2).unwrap();
+
+        // 1. embed_gather_dev vs embed_gather across Bf16/F32/CachedInt8/K4.
+        let (rows, cols) = (8usize, 64usize);
+        let bpr = cols / 32;
+        let bf16_raw: Vec<u16> = values(rows * cols, 31, 1.0)
+            .iter()
+            .map(|v| (v.to_bits() >> 16) as u16)
+            .collect();
+        let bf16_buf = cuda.alloc_bf16(bf16_raw.len()).unwrap();
+        bf16_buf.upload_u16(&cuda, &bf16_raw).unwrap();
+        let f32_buf = upload(&cuda, &values(rows * cols, 32, 1.0));
+        let i8_raw: Vec<i8> = (0..(rows * cols))
+            .map(|i| ((i as i32 * 13 + 5) % 251 - 125) as i8)
+            .collect();
+        let i8_buf = cuda.alloc_i8(i8_raw.len()).unwrap();
+        i8_buf.upload_i8(&cuda, &i8_raw).unwrap();
+        let i8_sc = upload(&cuda, &values(rows * bpr, 33, 0.2));
+        let k4_nib: Vec<u8> = (0..(rows * bpr * 16))
+            .map(|i| ((i * 37 + 11) & 0xFF) as u8)
+            .collect();
+        let k4_sup: Vec<u16> = vec![0x3C00; rows * bpr.div_ceil(8)];
+        let k4_sub: Vec<u8> = (0..(rows * bpr)).map(|i| ((i % 63) + 1) as u8).collect();
+        let k4_buf = cuda.alloc_u8(k4_nib.len()).unwrap();
+        k4_buf.upload_u8(&cuda, &k4_nib).unwrap();
+        let k4_sup_buf = cuda.alloc_f16(k4_sup.len()).unwrap();
+        k4_sup_buf.upload_u16(&cuda, &k4_sup).unwrap();
+        let k4_sub_buf = cuda.alloc_u8(k4_sub.len()).unwrap();
+        k4_sub_buf.upload_u8(&cuda, &k4_sub).unwrap();
+
+        let tables = [
+            EmbeddingTable {
+                format: EmbeddingFormat::Bf16,
+                data: &bf16_buf,
+                scales: None,
+                sub_scales: None,
+                rows,
+                cols,
+                stride: cols,
+                blocks_per_row: bpr,
+            },
+            EmbeddingTable {
+                format: EmbeddingFormat::F32,
+                data: &f32_buf,
+                scales: None,
+                sub_scales: None,
+                rows,
+                cols,
+                stride: cols,
+                blocks_per_row: bpr,
+            },
+            EmbeddingTable {
+                format: EmbeddingFormat::CachedInt8,
+                data: &i8_buf,
+                scales: Some(&i8_sc),
+                sub_scales: None,
+                rows,
+                cols,
+                stride: cols,
+                blocks_per_row: bpr,
+            },
+            EmbeddingTable {
+                format: EmbeddingFormat::K4,
+                data: &k4_buf,
+                scales: Some(&k4_sup_buf),
+                sub_scales: Some(&k4_sub_buf),
+                rows,
+                cols,
+                stride: cols,
+                blocks_per_row: bpr,
+            },
+        ];
+
+        for (t_idx, table) in tables.iter().enumerate() {
+            let mut out_scalar = cuda.alloc_f32(cols).unwrap();
+            let mut out_dev = cuda.alloc_f32(cols).unwrap();
+            let mut out_wrong = cuda.alloc_f32(cols).unwrap();
+            for &tok in &[0usize, 3, 7] {
+                embed_gather(&cuda, table, tok, &mut out_scalar, 0.75, 1.25).unwrap();
+                step_meta.upload_i32_async(&cuda, &[tok as i32, 0]).unwrap();
+                embed_gather_dev(&cuda, table, &step_meta, &mut out_dev, 0.75, 1.25).unwrap();
+                let want = read(&cuda, &out_scalar);
+                let got = read(&cuda, &out_dev);
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "embed_gather_dev bit mismatch table={t_idx} tok={tok}"
+                );
+                let other = (tok + 1) % rows;
+                step_meta
+                    .upload_i32_async(&cuda, &[other as i32, 0])
+                    .unwrap();
+                embed_gather_dev(&cuda, table, &step_meta, &mut out_wrong, 0.75, 1.25).unwrap();
+                assert_ne!(read(&cuda, &out_wrong), want);
+            }
+        }
+
+        // 2. QkPrep::run_with_dev_pos vs QkPrep::run bit-for-bit across positions.
+        let (head_dim, hq, hk, half, eps) = (64usize, 4usize, 2usize, 32usize, 1e-6f32);
+        let q_src = upload(&cuda, &values(hq * head_dim, 41, 1.0));
+        let k_src = upload(&cuda, &values(hk * head_dim, 42, 1.0));
+        let q_w = upload(&cuda, &values(head_dim, 43, 0.4));
+        let k_w = upload(&cuda, &values(head_dim, 44, 0.4));
+        let inv_freq: Vec<f64> = (0..half)
+            .map(|i| 10000f64.powf(-(i as f64) / half as f64))
+            .collect();
+        let inv_dev = cuda.alloc_from_f64(&inv_freq).unwrap();
+        let mut q_scalar = cuda.alloc_f32(hq * head_dim).unwrap();
+        let mut k_scalar = cuda.alloc_f32(hk * head_dim).unwrap();
+        let mut q_dev = cuda.alloc_f32(hq * head_dim).unwrap();
+        let mut k_dev = cuda.alloc_f32(hk * head_dim).unwrap();
+        for &pos in &[0usize, 17, 1234] {
+            QkPrep {
+                q: QkSide {
+                    input: &q_src,
+                    output: &mut q_scalar,
+                    bias: None,
+                    norm_weight: Some(&q_w),
+                    heads: hq,
+                },
+                k: Some(QkSide {
+                    input: &k_src,
+                    output: &mut k_scalar,
+                    bias: None,
+                    norm_weight: Some(&k_w),
+                    heads: hk,
+                }),
+                head_dim,
+                rope_half: half,
+                inv_freq: &inv_dev,
+                pos,
+                rope_scale: 1.0,
+                eps,
+            }
+            .run(&cuda)
+            .unwrap();
+            step_meta.upload_i32_async(&cuda, &[0, pos as i32]).unwrap();
+            QkPrep {
+                q: QkSide {
+                    input: &q_src,
+                    output: &mut q_dev,
+                    bias: None,
+                    norm_weight: Some(&q_w),
+                    heads: hq,
+                },
+                k: Some(QkSide {
+                    input: &k_src,
+                    output: &mut k_dev,
+                    bias: None,
+                    norm_weight: Some(&k_w),
+                    heads: hk,
+                }),
+                head_dim,
+                rope_half: half,
+                inv_freq: &inv_dev,
+                pos: 0,
+                rope_scale: 1.0,
+                eps,
+            }
+            .run_with_dev_pos(&cuda, &step_meta)
+            .unwrap();
+            assert_eq!(
+                read(&cuda, &q_dev)
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                read(&cuda, &q_scalar)
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                "QkPrep dev pos q mismatch at pos={pos}"
+            );
+            assert_eq!(
+                read(&cuda, &k_dev)
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                read(&cuda, &k_scalar)
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                "QkPrep dev pos k mismatch at pos={pos}"
+            );
+        }
+        // Wrong pos discrimination against pos=1234.
+        let mut q_wrong = cuda.alloc_f32(hq * head_dim).unwrap();
+        step_meta.upload_i32_async(&cuda, &[0, 5]).unwrap();
+        QkPrep {
+            q: QkSide {
+                input: &q_src,
+                output: &mut q_wrong,
+                bias: None,
+                norm_weight: Some(&q_w),
+                heads: hq,
+            },
+            k: None,
+            head_dim,
+            rope_half: half,
+            inv_freq: &inv_dev,
+            pos: 0,
+            rope_scale: 1.0,
+            eps,
+        }
+        .run_with_dev_pos(&cuda, &step_meta)
+        .unwrap();
+        assert_ne!(read(&cuda, &q_wrong), read(&cuda, &q_scalar));
     }
 }

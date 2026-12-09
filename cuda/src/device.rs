@@ -84,12 +84,12 @@ mod streams;
 pub use prefill::PrefillStats;
 use streams::{
     DeviceHeadInput, DeviceNgramEmbedding, DeviceResidual, StreamScratch, account_mixer_weights,
-    account_ngram_weights, planned_stream_aux_bytes, run_stream_decoder_layers, stream_dims,
-    upload_mixer, upload_ngram, validate_streams,
+    account_ngram_weights, layer_is_qsa_sparse, planned_stream_aux_bytes, prepare_ngram_rows,
+    run_stream_decoder_layers_inner, stream_dims, upload_mixer, upload_ngram, validate_streams,
 };
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -110,7 +110,7 @@ use mantle_kernels::gemm::quant::{QuantMat, dequantize_row};
 use mantle_kernels::quant::{K6_BLOCK_BYTES, K6Weights, decode_k6_row};
 use mcf::DType as ModelDType;
 
-use crate::graph::{CudaGraphExec, capture_graph};
+use crate::graph::{CudaGraphExec, capture_graph, capture_graph_no_warmup};
 use crate::moe::{
     NativeRoutedBatchScratch, RoutedActivation, TableExpertLayout, TableExpertMatrix,
     TableGateUpLayout, TablePreQuant, TableRoutedBatchScratch, TableRoutedScratch,
@@ -122,17 +122,19 @@ use crate::{
     EmbeddingFormat, EmbeddingTable, GatedActivation, GemmShape, PinnedBuffer, QkPrep, QkSide,
     QuantActivation, QuantK4Segment, QuantSegment, QuantTableSegment, QuantTarget, ResidualRmsNorm,
     StreamEvent, TableFormat, act_mul_quantize, add_vectors, add_vectors_n, argmax_into_n,
-    attention_inner_f16_cache, attention_inner_mixed_cache, attn_gate_scale_quant,
-    convert_f32_to_bf16_n, deltanet_l2norm, deltanet_recurrent, embed_gather, gather_kv_f16,
-    gather_kv_q8, gelu_mul_n, logit_softcap, mamba_depthwise_conv, qsa_average_tail,
-    qsa_score_blocks_u64, qsa_select_positions, qsa_topk_temp_bytes, quant_decode_dp4a,
-    quant_decode_dp4a_multi, quant_decode_dp4a_multi_split, quant_decode_k4_dp4a,
-    quant_decode_k4_dp4a_multi, quant_decode_quantize_x, quant_decode_table_dp4a_multi,
-    quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4,
-    quant_matvec_table, rmsnorm, rmsnorm_gated_heads_quant, rmsnorm_rows, round_bf16_n,
-    scale_by_sigmoid_rows, scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise,
-    shortconv_depthwise_exact, silu_f32_in_place_n, silu_mul_n, split_fused_q_gate,
-    store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
+    attention_inner_f16_cache, attention_inner_f16_cache_dev, attention_inner_mixed_cache,
+    attention_inner_mixed_cache_dev, attn_gate_scale_quant, convert_f32_to_bf16_n, decode_chunks,
+    decode_head_warps, deltanet_l2norm, deltanet_recurrent, embed_gather, embed_gather_dev,
+    gather_kv_f16, gather_kv_q8, gelu_mul_n, logit_softcap, mamba_depthwise_conv,
+    qsa_score_blocks_u64, qsa_select_positions, qsa_step_tail_compress, qsa_topk_temp_bytes,
+    quant_decode_dp4a, quant_decode_dp4a_multi, quant_decode_dp4a_multi_split,
+    quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi, quant_decode_quantize_x,
+    quant_decode_table_dp4a_multi, quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi,
+    quant_matvec_k4, quant_matvec_q4, quant_matvec_table, rmsnorm, rmsnorm_gated_heads_quant,
+    rmsnorm_rows, round_bf16_n, scale_by_sigmoid_rows, scale_f32_in_place, scale_f32_in_place_n,
+    shortconv_depthwise, shortconv_depthwise_exact, silu_f32_in_place_n, silu_mul_n,
+    split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_f16_dev,
+    store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev,
 };
 
 /// Errors from device loading and decoding.
@@ -498,10 +500,36 @@ struct RoutedFfnGraphKey {
     mode: Int8Decode,
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct TokenGraphKey {
+    mode: Int8Decode,
+    include_embed: bool,
+    include_argmax: bool,
+    mtp_taps: bool,
+    chunk_counts: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub(super) struct SegmentGraphKey {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) mode: Int8Decode,
+    pub(super) chunk_counts: Vec<u8>,
+}
+
+const TOKEN_GRAPH_CAP: usize = 4;
+const SEGMENT_GRAPH_CAP: usize = 64;
+
 pub(super) struct GraphCache {
     enabled: bool,
     execs: HashMap<FfnGraphKey, CudaGraphExec>,
     routed_execs: HashMap<RoutedFfnGraphKey, CudaGraphExec>,
+    token_enabled: bool,
+    token_warmed: bool,
+    token_execs: Vec<(TokenGraphKey, CudaGraphExec)>,
+    segment_enabled: bool,
+    segment_warmed: HashSet<(usize, usize)>,
+    segment_execs: HashMap<SegmentGraphKey, CudaGraphExec>,
     stats: GraphStats,
 }
 
@@ -511,7 +539,167 @@ impl GraphCache {
             enabled,
             execs: HashMap::new(),
             routed_execs: HashMap::new(),
+            token_enabled: enabled,
+            token_warmed: false,
+            token_execs: Vec::new(),
+            segment_enabled: enabled,
+            segment_warmed: HashSet::new(),
+            segment_execs: HashMap::new(),
             stats: GraphStats::default(),
+        }
+    }
+
+    pub(super) fn segment_enabled(&self) -> bool {
+        self.segment_enabled
+    }
+
+    fn run_token<F>(
+        &mut self,
+        cuda: &Cuda,
+        key: TokenGraphKey,
+        direct: F,
+    ) -> Result<(), DeviceError>
+    where
+        F: FnMut(&Cuda) -> Result<(), DeviceError>,
+    {
+        let warmed = self.token_warmed;
+        Self::capture_or_launch_stateful(
+            &mut self.token_enabled,
+            warmed,
+            || self.token_warmed = true,
+            key,
+            &mut self.token_execs,
+            |execs, key| execs.iter().find(|(k, _)| k == key).map(|(_, exec)| exec),
+            |execs, key, exec| {
+                if execs.len() >= TOKEN_GRAPH_CAP {
+                    execs.remove(0);
+                }
+                execs.push((key, exec));
+            },
+            &mut self.stats,
+            cuda,
+            "token",
+            direct,
+        )
+    }
+
+    pub(super) fn run_segment<F>(
+        &mut self,
+        cuda: &Cuda,
+        key: SegmentGraphKey,
+        direct: F,
+    ) -> Result<(), DeviceError>
+    where
+        F: FnMut(&Cuda) -> Result<(), DeviceError>,
+    {
+        let range = (key.start, key.end);
+        let warmed = self.segment_warmed.contains(&range);
+        Self::capture_or_launch_stateful(
+            &mut self.segment_enabled,
+            warmed,
+            || {
+                self.segment_warmed.insert(range);
+            },
+            key,
+            &mut self.segment_execs,
+            |execs, key| execs.get(key),
+            |execs, key, exec| {
+                if execs.len() >= SEGMENT_GRAPH_CAP {
+                    execs.clear();
+                }
+                execs.insert(key, exec);
+            },
+            &mut self.stats,
+            cuda,
+            "segment",
+            direct,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_or_launch_stateful<K, E, F>(
+        enabled: &mut bool,
+        warmed: bool,
+        mark_warmed: impl FnOnce(),
+        key: K,
+        execs: &mut E,
+        find_cached: impl for<'a> FnOnce(&'a E, &K) -> Option<&'a CudaGraphExec>,
+        insert_cached: impl FnOnce(&mut E, K, CudaGraphExec),
+        stats: &mut GraphStats,
+        cuda: &Cuda,
+        label: &'static str,
+        mut direct: F,
+    ) -> Result<(), DeviceError>
+    where
+        F: FnMut(&Cuda) -> Result<(), DeviceError>,
+    {
+        let fallback = |enabled: &mut bool, stats: &mut GraphStats, reason: String| {
+            eprintln!("CUDA {label} graph replay disabled, using direct launches: {reason}");
+            stats.fallback_reasons.push(reason);
+            *enabled = false;
+        };
+
+        if !*enabled {
+            direct(cuda)?;
+            stats.direct_launches += 1;
+            return Ok(());
+        }
+
+        if !warmed {
+            direct(cuda)?;
+            mark_warmed();
+            stats.direct_launches += 1;
+            return Ok(());
+        }
+
+        if let Some(exec) = find_cached(execs, &key) {
+            match exec.launch(cuda) {
+                Ok(()) => {
+                    stats.graph_launches += 1;
+                    return Ok(());
+                }
+                Err(error) => {
+                    fallback(
+                        enabled,
+                        stats,
+                        format!("{label} graph launch failed: {error}"),
+                    );
+                    direct(cuda)?;
+                    stats.direct_launches += 1;
+                    return Ok(());
+                }
+            }
+        }
+
+        match capture_graph_no_warmup(cuda, &mut direct) {
+            Ok(exec) => match exec.launch(cuda) {
+                Ok(()) => {
+                    insert_cached(execs, key, exec);
+                    stats.graph_launches += 1;
+                    Ok(())
+                }
+                Err(error) => {
+                    drop(exec);
+                    fallback(
+                        enabled,
+                        stats,
+                        format!("{label} graph launch failed: {error}"),
+                    );
+                    direct(cuda)?;
+                    stats.direct_launches += 1;
+                    Ok(())
+                }
+            },
+            Err(reason) => {
+                fallback(
+                    enabled,
+                    stats,
+                    format!("{label} graph capture failed: {reason}"),
+                );
+                direct(cuda)?;
+                stats.direct_launches += 1;
+                Ok(())
+            }
         }
     }
 
@@ -2950,6 +3138,8 @@ pub struct DeviceModel {
     /// `None` for short-conv layers and shared-KV consumer layers.
     kv: Vec<Option<DeviceKv>>,
     scratch: Scratch,
+    /// Two-element device buffer holding `[token_id, pos]` for captured decode graphs.
+    step_meta: DeviceBuffer,
     /// The embedding weight, kept for the per-token host row lookup.
     embedding: Weight,
     /// The table in its stored format when it is resident, so the decode token
@@ -3270,6 +3460,7 @@ impl DeviceModel {
         }
 
         let scratch = Scratch::new(&cuda, &dims, options.kv_type)?;
+        let step_meta = cuda.alloc_i32(2)?;
         let verify_cfg = instance
             .inkling_mtp
             .as_deref()
@@ -3320,6 +3511,7 @@ impl DeviceModel {
             .sum::<usize>()
             + actual_aux_bytes;
         let actual_scratch_bytes = scratch.byte_len()
+            + step_meta.byte_len()
             + looped_static
                 .as_ref()
                 .map_or(0, looped::LoopedStatic::scratch_byte_len)
@@ -3456,6 +3648,7 @@ impl DeviceModel {
             layers,
             kv,
             scratch,
+            step_meta,
             embedding,
             resident_embedding,
             per_layer,
@@ -3632,7 +3825,7 @@ impl DeviceModel {
     pub fn forward_token(&mut self, token: u32) -> Result<Vec<f32>, DeviceError> {
         let _stage = StageGuard::new(&self.cuda, Stage::Decode, 1);
         let start_pos = self.pos;
-        self.run_core(token, None)?;
+        self.run_token_step(token, false, None)?;
         self.inject_mtp_taps_if_active(start_pos, 1)?;
         self.scratch
             .logits
@@ -3645,19 +3838,224 @@ impl DeviceModel {
     pub fn forward_token_argmax(&mut self, token: u32) -> Result<u32, DeviceError> {
         let _stage = StageGuard::new(&self.cuda, Stage::Decode, 1);
         let start_pos = self.pos;
-        self.run_core(token, None)?;
+        self.run_token_step(token, true, None)?;
         self.inject_mtp_taps_if_active(start_pos, 1)?;
-        argmax_into_n(
-            &self.cuda,
-            &self.scratch.logits,
-            self.output_vocab_len(),
-            &mut self.scratch.argmax_idx,
-        )?;
         let mut index = [0i32; 1];
         self.scratch
             .argmax_idx
             .download_i32(&self.cuda, &mut index)?;
         Ok(index[0].max(0) as u32)
+    }
+
+    fn has_host_routed_layers(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|layer| matches!(layer.ffn, DeviceFfn::HostRouted(_)))
+    }
+
+    fn any_qsa_sparse(&self, pos: usize) -> bool {
+        self.layers
+            .iter()
+            .any(|layer| layer_is_qsa_sparse(layer, pos))
+    }
+
+    fn any_kv_would_overflow_ring(&self, pos: usize) -> bool {
+        if let Some(looped) = self.looped.as_deref() {
+            return looped.kv_would_overflow_ring(&self.layers, pos);
+        }
+        self.layers
+            .iter()
+            .any(|layer| attention_would_overflow_ring(layer, &self.kv, pos))
+    }
+
+    fn can_graph_whole_token(&self, pos: usize) -> bool {
+        self.graphs.token_enabled
+            && self.cuda.profile_handle().is_none()
+            && !mantle_engine::profile::enabled()
+            && !self.has_host_routed_layers()
+            && !self.any_qsa_sparse(pos)
+            && !self.any_kv_would_overflow_ring(pos)
+    }
+
+    fn token_graph_key(
+        &self,
+        pos: usize,
+        include_embed: bool,
+        include_argmax: bool,
+    ) -> TokenGraphKey {
+        TokenGraphKey {
+            mode: self.int8_decode,
+            include_embed,
+            include_argmax,
+            mtp_taps: self
+                .looped
+                .as_deref()
+                .is_some_and(looped::DeviceLooped::has_taps),
+            chunk_counts: attention_chunk_counts(&self.layers, pos, self.cuda.sm_count()),
+        }
+    }
+
+    fn run_token_step(
+        &mut self,
+        token: u32,
+        include_argmax: bool,
+        taps: Option<&mut Vec<Vec<f32>>>,
+    ) -> Result<(), DeviceError> {
+        if token as usize >= self.dims.vocab {
+            return Err(DeviceError::TokenOutOfRange {
+                token,
+                vocab: self.dims.vocab,
+            });
+        }
+        let pos = self.pos;
+        if pos >= self.dims.max_context {
+            return Err(DeviceError::ContextExceeded {
+                pos,
+                max: self.dims.max_context,
+            });
+        }
+
+        if taps.is_none() && self.can_graph_whole_token(pos) {
+            let include_embed = self.resident_embedding.is_some() && self.per_layer.is_none();
+            let tok_i32 = i32::try_from(token)
+                .map_err(|_| shape("step_meta", format!("token {token} exceeds i32")))?;
+            let pos_i32 = i32::try_from(pos)
+                .map_err(|_| shape("step_meta", format!("pos {pos} exceeds i32")))?;
+            self.step_meta
+                .upload_i32_async(&self.cuda, &[tok_i32, pos_i32])?;
+
+            if !include_embed {
+                self.embed_token(token)?;
+                self.load_per_layer_inputs(token)?;
+            }
+            let is_stream = self.head_input.streams().is_some();
+            if is_stream {
+                prepare_ngram_rows(&self.cuda, &mut self.layers, token)?;
+            }
+
+            let key = self.token_graph_key(pos, include_embed, include_argmax);
+            let output_vocab_len = self.output_vocab_len();
+            let embedding_multiplier = if self.embedding_multiplier == 0.0 {
+                1.0
+            } else {
+                self.embedding_multiplier
+            };
+            let DeviceModel {
+                graphs,
+                blas,
+                cuda,
+                layers,
+                kv,
+                scratch,
+                step_meta,
+                resident_embedding,
+                per_layer,
+                looped,
+                output,
+                head_input,
+                dims,
+                rms_epsilon,
+                residual_scale,
+                lm_head_multiplier,
+                final_logit_softcap,
+                attn_logit_softcap,
+                int8_decode,
+                mu_p_scale,
+                ..
+            } = self;
+
+            graphs.run_token(cuda, key, |cuda| {
+                if include_embed {
+                    let table = resident_embedding
+                        .as_ref()
+                        .expect("include_embed requires resident_embedding");
+                    gather_embedding_row_dev(
+                        cuda,
+                        table,
+                        step_meta,
+                        &mut scratch.x,
+                        embedding_multiplier,
+                        *mu_p_scale,
+                    )?;
+                }
+                if let Some(looped) = looped.as_deref_mut() {
+                    let output_norm = head_input.norm().ok_or_else(|| {
+                        shape("output_norm", "looped model requires a single output norm")
+                    })?;
+                    looped::run_looped_core_layers(
+                        cuda,
+                        blas,
+                        layers,
+                        scratch,
+                        output,
+                        output_norm,
+                        looped,
+                        dims.hidden,
+                        *rms_epsilon,
+                        *lm_head_multiplier,
+                        *final_logit_softcap,
+                        *attn_logit_softcap,
+                        *int8_decode,
+                        pos,
+                        Some(step_meta),
+                        None,
+                        None,
+                    )?;
+                } else {
+                    run_decoder_layers_inner(
+                        cuda,
+                        blas,
+                        layers,
+                        kv,
+                        scratch,
+                        step_meta,
+                        per_layer.as_ref(),
+                        output,
+                        head_input,
+                        token,
+                        pos,
+                        0,
+                        dims,
+                        *rms_epsilon,
+                        *residual_scale,
+                        *lm_head_multiplier,
+                        *final_logit_softcap,
+                        *attn_logit_softcap,
+                        *int8_decode,
+                        Some(step_meta),
+                        None,
+                        is_stream,
+                        None,
+                    )?;
+                }
+                if include_argmax {
+                    argmax_into_n(
+                        cuda,
+                        &scratch.logits,
+                        output_vocab_len,
+                        &mut scratch.argmax_idx,
+                    )?;
+                }
+                Ok(())
+            })?;
+
+            self.pos += 1;
+            if let Some(looped) = self.looped.as_deref_mut() {
+                looped.finish_decode_step();
+            }
+            return Ok(());
+        }
+
+        self.run_core(token, taps)?;
+        if include_argmax {
+            argmax_into_n(
+                &self.cuda,
+                &self.scratch.logits,
+                self.output_vocab_len(),
+                &mut self.scratch.argmax_idx,
+            )?;
+        }
+        Ok(())
     }
 
     /// Toggle MTP speculative decoding at runtime (no-op if not loaded with `mtp`).
@@ -3925,7 +4323,7 @@ impl DeviceModel {
         &mut self,
         token: u32,
         first: usize,
-        mut taps: Option<&mut Vec<Vec<f32>>>,
+        taps: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<(), DeviceError> {
         let pos = self.pos;
 
@@ -3936,12 +4334,13 @@ impl DeviceModel {
             layers,
             kv,
             scratch,
+            step_meta,
             embedding: _,
             resident_embedding: _,
-            output,
             head_input,
             host_token_row: _,
             per_layer,
+            output,
             dims,
             rms_epsilon,
             residual_scale,
@@ -3953,329 +4352,120 @@ impl DeviceModel {
             ..
         } = self;
 
-        if let Some(head_mixer) = head_input.streams() {
-            run_stream_decoder_layers(
-                cuda,
-                blas,
-                layers,
-                kv,
-                scratch,
-                head_mixer,
-                output,
-                token,
-                pos,
-                dims.hidden,
-                dims.vocab,
-                *rms_epsilon,
-                *lm_head_multiplier,
-                *final_logit_softcap,
-                *attn_logit_softcap,
-                *int8_decode,
-                graphs,
-                taps,
-            )?;
-            *model_pos += 1;
-            return Ok(());
-        }
-        let output_norm = head_input
-            .norm()
-            .ok_or_else(|| shape("output_norm", "missing output norm"))?;
+        run_decoder_layers_inner(
+            cuda,
+            blas,
+            layers,
+            kv,
+            scratch,
+            step_meta,
+            per_layer.as_ref(),
+            output,
+            head_input,
+            token,
+            pos,
+            first,
+            dims,
+            *rms_epsilon,
+            *residual_scale,
+            *lm_head_multiplier,
+            *final_logit_softcap,
+            *attn_logit_softcap,
+            *int8_decode,
+            None,
+            Some(graphs),
+            false,
+            taps,
+        )?;
+        *model_pos += 1;
+        Ok(())
+    }
+}
 
-        if let Some(taps) = taps.as_deref_mut() {
-            let mut row = vec![0.0; dims.hidden];
-            scratch.x.download(cuda, &mut row)?;
-            taps.push(row);
-        }
+#[allow(clippy::too_many_arguments)]
+fn run_decoder_layers_inner(
+    cuda: &Cuda,
+    blas: &Blas,
+    layers: &mut [DeviceLayer],
+    kv: &mut [Option<DeviceKv>],
+    scratch: &mut Scratch,
+    step_meta: &DeviceBuffer,
+    per_layer: Option<&DevicePerLayerInputs>,
+    output: &Resident,
+    head_input: &DeviceHeadInput,
+    token: u32,
+    pos: usize,
+    first: usize,
+    dims: &Dims,
+    rms_epsilon: f32,
+    residual_scale: f32,
+    lm_head_multiplier: f32,
+    final_logit_softcap: f32,
+    attn_logit_softcap: f32,
+    int8_decode: Int8Decode,
+    dev_meta: Option<&DeviceBuffer>,
+    mut graphs: Option<&mut GraphCache>,
+    prepared_ngram: bool,
+    mut taps: Option<&mut Vec<Vec<f32>>>,
+) -> Result<(), DeviceError> {
+    if let Some(head_mixer) = head_input.streams() {
+        return run_stream_decoder_layers_inner(
+            cuda,
+            blas,
+            layers,
+            kv,
+            scratch,
+            step_meta,
+            head_mixer,
+            output,
+            token,
+            pos,
+            dims.hidden,
+            dims.vocab,
+            rms_epsilon,
+            lm_head_multiplier,
+            final_logit_softcap,
+            attn_logit_softcap,
+            int8_decode,
+            dev_meta,
+            graphs,
+            prepared_ngram,
+            taps,
+        );
+    }
+    let output_norm = head_input
+        .norm()
+        .ok_or_else(|| shape("output_norm", "missing output norm"))?;
 
-        let _token = PhaseScope::new(cuda, Phase::Token);
-        let _decode = nvtx_range!("decode token");
+    if let Some(taps) = taps.as_deref_mut() {
+        let mut row = vec![0.0; dims.hidden];
+        scratch.x.download(cuda, &mut row)?;
+        taps.push(row);
+    }
 
-        // The norm that opens a layer is fused into the previous layer's
-        // residual add when that layer is not a Gemma 4 block; `attn_norm_done`
-        // carries that, and `ready` the width a norm already quantized.
-        let mut attn_norm_done = false;
-        let mut ready: Option<usize> = None;
-        for index in first..layers.len() {
-            let (head, tail) = layers.split_at_mut(index + 1);
-            let layer = &mut head[index];
-            let next = tail.first();
-            nvtx::set_layer(index);
-            let _layer = nvtx_range!("L{index} layer [1 row]");
-            let (attn_norm, _) = layer.single_norms()?;
-            if !attn_norm_done {
-                let _p = PhaseScope::new(cuda, Phase::AttnNorm);
-                ready = attn_quantised_width(layer, *int8_decode);
-                let _n = span!(
-                    cuda,
-                    Op::RmsNorm,
-                    cost::norm(dims.hidden, ready),
-                    "L{index} attn_norm [1x{}]",
-                    dims.hidden
-                );
-                ResidualRmsNorm {
-                    x: &mut scratch.x,
-                    branch: None,
-                    post_weight: None,
-                    scale: 1.0,
-                    norm_weight: attn_norm,
-                    out: &mut scratch.norm,
-                    quant: ready.map(|cols| QuantTarget {
-                        xq: &mut scratch.x_quant,
-                        xs: &mut scratch.x_scale,
-                        cols,
-                    }),
-                    eps: *rms_epsilon,
-                    n: dims.hidden,
-                    round_x: false,
-                    round_norm: false,
-                }
-                .run(cuda)?;
-            }
-            attn_norm_done = false;
-            let attn_ready = ready.take();
+    let _token = PhaseScope::new(cuda, Phase::Token);
+    let _decode = nvtx_range!("decode token");
 
-            let _p = PhaseScope::new(cuda, Phase::Attention);
-            let _n = nvtx_range!("L{index} attn_block [1x{}]", dims.hidden);
-            if let Some(conv) = &mut layer.short_conv {
-                let _r = span!(
-                    cuda,
-                    Op::Recurrent,
-                    Cost::traffic(0),
-                    "L{index} shortconv [1 row]"
-                );
-                run_shortconv(cuda, blas, scratch, conv, *int8_decode, attn_ready)?;
-            } else if let Some(dn) = &mut layer.delta_net {
-                let _r = span!(
-                    cuda,
-                    Op::Recurrent,
-                    Cost::traffic(0),
-                    "L{index} delta_net [1 row]"
-                );
-                run_delta_net(
-                    cuda,
-                    blas,
-                    scratch,
-                    dn,
-                    *rms_epsilon,
-                    *int8_decode,
-                    attn_ready,
-                )?;
-            } else {
-                let attention = layer
-                    .attention
-                    .as_ref()
-                    .ok_or_else(|| unsupported(format!("layer {index}: no attention block")))?;
-                let cache = kv[attention.kv_source]
-                    .as_mut()
-                    .ok_or_else(|| unsupported(format!("layer {index}: no KV cache")))?;
-                run_attention(
-                    cuda,
-                    blas,
-                    scratch,
-                    attention,
-                    cache,
-                    pos,
-                    *rms_epsilon,
-                    *attn_logit_softcap,
-                    attention.head_count,
-                    *int8_decode,
-                    attn_ready,
-                )?;
-            }
-            // The short-conv block has no phase of its own: it stands in for the
-            // attention block and is timed as one.
-            drop(_n);
-            drop(_p);
-
-            // Attention residual (with the sandwich post-norm when the layer
-            // has one) and the FFN norm, in one launch.
-            let _p = PhaseScope::new(cuda, Phase::PostAttnResidual);
-            ready = ffn_quantised_width(layer, *int8_decode);
-            let _n = span!(
-                cuda,
-                Op::ResidualNorm,
-                cost::residual_norm(dims.hidden, layer.post_attn_norm.is_some(), ready),
-                "L{index} attn_residual_ffn_norm [1x{}]",
-                dims.hidden
-            );
-            let (_, ffn_norm) = layer.single_norms()?;
-            ResidualRmsNorm {
-                x: &mut scratch.x,
-                branch: Some(&scratch.proj),
-                post_weight: layer.post_attn_norm.as_ref(),
-                scale: *residual_scale,
-                norm_weight: ffn_norm,
-                out: &mut scratch.norm,
-                quant: ready.map(|cols| QuantTarget {
-                    xq: &mut scratch.x_quant,
-                    xs: &mut scratch.x_scale,
-                    cols,
-                }),
-                eps: *rms_epsilon,
-                n: dims.hidden,
-                round_x: layer.gemma4_round,
-                round_norm: layer.gemma4_round,
-            }
-            .run(cuda)?;
-            drop(_n);
-            drop(_p);
-            let ffn_ready = ready.take();
-
-            if layer.gemma4_round {
-                let _p = PhaseScope::new(cuda, Phase::Ffn);
-                let _n = nvtx_range!("L{index} ffn_block [1x{}]", dims.hidden);
-                run_gemma4_ffn_block(
-                    cuda,
-                    blas,
-                    scratch,
-                    layer,
-                    per_layer.as_ref(),
-                    index,
-                    dims,
-                    *rms_epsilon,
-                    *int8_decode,
-                    ffn_ready,
-                    Some(&mut *graphs),
-                )?;
-                drop(_n);
-                drop(_p);
-            } else {
-                let _p = PhaseScope::new(cuda, Phase::Ffn);
-                let _n = nvtx_range!("L{index} ffn_block [1x{}]", dims.hidden);
-                let mut ran_routed = false;
-                match &mut layer.ffn {
-                    DeviceFfn::HostRouted(routed) => {
-                        let _r = span!(
-                            cuda,
-                            Op::RoutedFfn,
-                            Cost::traffic(0),
-                            "L{index} routed_ffn [1 row]"
-                        );
-                        routed.run_with_shared(
-                            cuda,
-                            blas,
-                            *int8_decode,
-                            &scratch.norm,
-                            &mut scratch.proj,
-                        )?;
-                        ran_routed = true;
-                    }
-                    DeviceFfn::DeviceRouted(routed) => {
-                        let _r = span!(
-                            cuda,
-                            Op::RoutedFfn,
-                            Cost::traffic(0),
-                            "L{index} routed_ffn [1 row]"
-                        );
-                        let pre_quant = ffn_ready.map(|cols| {
-                            debug_assert_eq!(cols, dims.hidden);
-                            (&scratch.x_quant, &scratch.x_scale)
-                        });
-                        routed.run_graphed(
-                            cuda,
-                            blas,
-                            *int8_decode,
-                            index,
-                            &scratch.norm,
-                            &mut scratch.proj,
-                            pre_quant,
-                            Some(&mut *graphs),
-                        )?;
-                        ran_routed = true;
-                    }
-                    DeviceFfn::Dense(_) => {}
-                }
-                if !ran_routed {
-                    run_ffn(
-                        cuda,
-                        blas,
-                        scratch,
-                        layer,
-                        dims.hidden,
-                        *int8_decode,
-                        ffn_ready,
-                        Some(&mut *graphs),
-                    )?;
-                }
-                drop(_n);
-                drop(_p);
-
-                // The FFN residual and the norm that follows it (the next
-                // layer's attention norm, or the output norm after the last
-                // layer) share a launch. A tap wants the residual stream
-                // between them, so a tapped run keeps them apart.
-                let _p = PhaseScope::new(cuda, Phase::PostFfnResidual);
-                let (norm_weight, norm_label) = match next {
-                    Some(next) => (next.single_norms()?.0, "attn_norm"),
-                    None => (output_norm, "output_norm"),
-                };
-                if taps.is_none() {
-                    ready = match next {
-                        Some(next) => attn_quantised_width(next, *int8_decode),
-                        None => lm_head_quantised_width(output, *int8_decode),
-                    };
-                    let _n = span!(
-                        cuda,
-                        Op::ResidualNorm,
-                        cost::residual_norm(dims.hidden, layer.post_ffn_norm.is_some(), ready),
-                        "L{index} ffn_residual_{norm_label} [1x{}]",
-                        dims.hidden
-                    );
-                    ResidualRmsNorm {
-                        x: &mut scratch.x,
-                        branch: Some(&scratch.proj),
-                        post_weight: layer.post_ffn_norm.as_ref(),
-                        scale: *residual_scale,
-                        norm_weight,
-                        out: &mut scratch.norm,
-                        quant: ready.map(|cols| QuantTarget {
-                            xq: &mut scratch.x_quant,
-                            xs: &mut scratch.x_scale,
-                            cols,
-                        }),
-                        eps: *rms_epsilon,
-                        n: dims.hidden,
-                        round_x: false,
-                        round_norm: false,
-                    }
-                    .run(cuda)?;
-                    attn_norm_done = true;
-                } else {
-                    let _n = span!(
-                        cuda,
-                        Op::Residual,
-                        cost::residual(dims.hidden, layer.post_ffn_norm.is_some()),
-                        "L{index} ffn_residual [1x{}]",
-                        dims.hidden
-                    );
-                    if let Some(post) = &layer.post_ffn_norm {
-                        rmsnorm(cuda, &mut scratch.norm, &scratch.proj, post, *rms_epsilon)?;
-                        residual(cuda, &mut scratch.x, &mut scratch.norm, *residual_scale)?;
-                    } else {
-                        residual(cuda, &mut scratch.x, &mut scratch.proj, *residual_scale)?;
-                    }
-                }
-                drop(_p);
-            }
-
-            if let Some(taps) = taps.as_deref_mut() {
-                let mut row = vec![0.0; dims.hidden];
-                scratch.x.download(cuda, &mut row)?;
-                taps.push(row);
-            }
-        }
-
-        // After a fused last layer the output norm is already in `norm`.
-        let lm_ready = if attn_norm_done {
-            ready.take()
-        } else {
-            let _p = PhaseScope::new(cuda, Phase::OutputNorm);
-            let lm_ready = lm_head_quantised_width(output, *int8_decode);
+    // The norm that opens a layer is fused into the previous layer's
+    // residual add when that layer is not a Gemma 4 block; `attn_norm_done`
+    // carries that, and `ready` the width a norm already quantized.
+    let mut attn_norm_done = false;
+    let mut ready: Option<usize> = None;
+    for index in first..layers.len() {
+        let (head, tail) = layers.split_at_mut(index + 1);
+        let layer = &mut head[index];
+        let next = tail.first();
+        nvtx::set_layer(index);
+        let _layer = nvtx_range!("L{index} layer [1 row]");
+        let (attn_norm, _) = layer.single_norms()?;
+        if !attn_norm_done {
+            let _p = PhaseScope::new(cuda, Phase::AttnNorm);
+            ready = attn_quantised_width(layer, int8_decode);
             let _n = span!(
                 cuda,
                 Op::RmsNorm,
-                cost::norm(dims.hidden, lm_ready),
-                "output_norm [1x{}]",
+                cost::norm(dims.hidden, ready),
+                "L{index} attn_norm [1x{}]",
                 dims.hidden
             );
             ResidualRmsNorm {
@@ -4283,56 +4473,321 @@ impl DeviceModel {
                 branch: None,
                 post_weight: None,
                 scale: 1.0,
-                norm_weight: output_norm,
+                norm_weight: attn_norm,
                 out: &mut scratch.norm,
-                quant: lm_ready.map(|cols| QuantTarget {
+                quant: ready.map(|cols| QuantTarget {
                     xq: &mut scratch.x_quant,
                     xs: &mut scratch.x_scale,
                     cols,
                 }),
-                eps: *rms_epsilon,
+                eps: rms_epsilon,
                 n: dims.hidden,
                 round_x: false,
                 round_norm: false,
             }
             .run(cuda)?;
-            lm_ready
-        };
+        }
+        attn_norm_done = false;
+        let attn_ready = ready.take();
 
-        let _p = PhaseScope::new(cuda, Phase::LmHead);
-        let _n = span!(
-            cuda,
-            Op::LmHead,
-            cost::matvec(output),
-            "lm_head [1x{}->{}]",
-            dims.hidden,
-            dims.vocab
-        );
-        matvec_selected_ready(
-            cuda,
-            blas,
-            *int8_decode,
-            output,
-            &mut scratch.logits,
-            &scratch.norm,
-            &mut scratch.bf16_act,
-            &mut scratch.x_quant,
-            &mut scratch.x_scale,
-            lm_ready,
-        )?;
-        let scale = branch_scale(*lm_head_multiplier);
-        if scale != 1.0 {
-            scale_f32_in_place(cuda, &mut scratch.logits, scale)?;
+        let _p = PhaseScope::new(cuda, Phase::Attention);
+        let _n = nvtx_range!("L{index} attn_block [1x{}]", dims.hidden);
+        if let Some(conv) = &mut layer.short_conv {
+            let _r = span!(
+                cuda,
+                Op::Recurrent,
+                Cost::traffic(0),
+                "L{index} shortconv [1 row]"
+            );
+            run_shortconv(cuda, blas, scratch, conv, int8_decode, attn_ready)?;
+        } else if let Some(dn) = &mut layer.delta_net {
+            let _r = span!(
+                cuda,
+                Op::Recurrent,
+                Cost::traffic(0),
+                "L{index} delta_net [1 row]"
+            );
+            run_delta_net(
+                cuda,
+                blas,
+                scratch,
+                dn,
+                rms_epsilon,
+                int8_decode,
+                attn_ready,
+            )?;
+        } else {
+            let attention = layer
+                .attention
+                .as_ref()
+                .ok_or_else(|| unsupported(format!("layer {index}: no attention block")))?;
+            let cache = kv[attention.kv_source]
+                .as_mut()
+                .ok_or_else(|| unsupported(format!("layer {index}: no KV cache")))?;
+            run_attention(
+                cuda,
+                blas,
+                scratch,
+                attention,
+                cache,
+                pos,
+                dev_meta,
+                rms_epsilon,
+                attn_logit_softcap,
+                attention.head_count,
+                int8_decode,
+                attn_ready,
+            )?;
         }
-        if *final_logit_softcap > 0.0 {
-            logit_softcap(cuda, &mut scratch.logits, *final_logit_softcap)?;
-        }
+        // The short-conv block has no phase of its own: it stands in for the
+        // attention block and is timed as one.
         drop(_n);
         drop(_p);
 
-        *model_pos += 1;
-        Ok(())
+        // Attention residual (with the sandwich post-norm when the layer
+        // has one) and the FFN norm, in one launch.
+        let _p = PhaseScope::new(cuda, Phase::PostAttnResidual);
+        ready = ffn_quantised_width(layer, int8_decode);
+        let _n = span!(
+            cuda,
+            Op::ResidualNorm,
+            cost::residual_norm(dims.hidden, layer.post_attn_norm.is_some(), ready),
+            "L{index} attn_residual_ffn_norm [1x{}]",
+            dims.hidden
+        );
+        let (_, ffn_norm) = layer.single_norms()?;
+        ResidualRmsNorm {
+            x: &mut scratch.x,
+            branch: Some(&scratch.proj),
+            post_weight: layer.post_attn_norm.as_ref(),
+            scale: residual_scale,
+            norm_weight: ffn_norm,
+            out: &mut scratch.norm,
+            quant: ready.map(|cols| QuantTarget {
+                xq: &mut scratch.x_quant,
+                xs: &mut scratch.x_scale,
+                cols,
+            }),
+            eps: rms_epsilon,
+            n: dims.hidden,
+            round_x: layer.gemma4_round,
+            round_norm: layer.gemma4_round,
+        }
+        .run(cuda)?;
+        drop(_n);
+        drop(_p);
+        let ffn_ready = ready.take();
+
+        if layer.gemma4_round {
+            let _p = PhaseScope::new(cuda, Phase::Ffn);
+            let _n = nvtx_range!("L{index} ffn_block [1x{}]", dims.hidden);
+            run_gemma4_ffn_block(
+                cuda,
+                blas,
+                scratch,
+                layer,
+                per_layer,
+                index,
+                dims,
+                rms_epsilon,
+                int8_decode,
+                ffn_ready,
+                graphs.as_deref_mut(),
+            )?;
+            drop(_n);
+            drop(_p);
+        } else {
+            let _p = PhaseScope::new(cuda, Phase::Ffn);
+            let _n = nvtx_range!("L{index} ffn_block [1x{}]", dims.hidden);
+            let mut ran_routed = false;
+            match &mut layer.ffn {
+                DeviceFfn::HostRouted(routed) => {
+                    let _r = span!(
+                        cuda,
+                        Op::RoutedFfn,
+                        Cost::traffic(0),
+                        "L{index} routed_ffn [1 row]"
+                    );
+                    routed.run_with_shared(
+                        cuda,
+                        blas,
+                        int8_decode,
+                        &scratch.norm,
+                        &mut scratch.proj,
+                    )?;
+                    ran_routed = true;
+                }
+                DeviceFfn::DeviceRouted(routed) => {
+                    let _r = span!(
+                        cuda,
+                        Op::RoutedFfn,
+                        Cost::traffic(0),
+                        "L{index} routed_ffn [1 row]"
+                    );
+                    let pre_quant = ffn_ready.map(|cols| {
+                        debug_assert_eq!(cols, dims.hidden);
+                        (&scratch.x_quant, &scratch.x_scale)
+                    });
+                    routed.run_graphed(
+                        cuda,
+                        blas,
+                        int8_decode,
+                        index,
+                        &scratch.norm,
+                        &mut scratch.proj,
+                        pre_quant,
+                        graphs.as_deref_mut(),
+                    )?;
+                    ran_routed = true;
+                }
+                DeviceFfn::Dense(_) => {}
+            }
+            if !ran_routed {
+                run_ffn(
+                    cuda,
+                    blas,
+                    scratch,
+                    layer,
+                    dims.hidden,
+                    int8_decode,
+                    ffn_ready,
+                    graphs.as_deref_mut(),
+                )?;
+            }
+            drop(_n);
+            drop(_p);
+
+            // The FFN residual and the norm that follows it (the next
+            // layer's attention norm, or the output norm after the last
+            // layer) share a launch. A tap wants the residual stream
+            // between them, so a tapped run keeps them apart.
+            let _p = PhaseScope::new(cuda, Phase::PostFfnResidual);
+            let (norm_weight, norm_label) = match next {
+                Some(next) => (next.single_norms()?.0, "attn_norm"),
+                None => (output_norm, "output_norm"),
+            };
+            if taps.is_none() {
+                ready = match next {
+                    Some(next) => attn_quantised_width(next, int8_decode),
+                    None => lm_head_quantised_width(output, int8_decode),
+                };
+                let _n = span!(
+                    cuda,
+                    Op::ResidualNorm,
+                    cost::residual_norm(dims.hidden, layer.post_ffn_norm.is_some(), ready),
+                    "L{index} ffn_residual_{norm_label} [1x{}]",
+                    dims.hidden
+                );
+                ResidualRmsNorm {
+                    x: &mut scratch.x,
+                    branch: Some(&scratch.proj),
+                    post_weight: layer.post_ffn_norm.as_ref(),
+                    scale: residual_scale,
+                    norm_weight,
+                    out: &mut scratch.norm,
+                    quant: ready.map(|cols| QuantTarget {
+                        xq: &mut scratch.x_quant,
+                        xs: &mut scratch.x_scale,
+                        cols,
+                    }),
+                    eps: rms_epsilon,
+                    n: dims.hidden,
+                    round_x: false,
+                    round_norm: false,
+                }
+                .run(cuda)?;
+                attn_norm_done = true;
+            } else {
+                let _n = span!(
+                    cuda,
+                    Op::Residual,
+                    cost::residual(dims.hidden, layer.post_ffn_norm.is_some()),
+                    "L{index} ffn_residual [1x{}]",
+                    dims.hidden
+                );
+                if let Some(post) = &layer.post_ffn_norm {
+                    rmsnorm(cuda, &mut scratch.norm, &scratch.proj, post, rms_epsilon)?;
+                    residual(cuda, &mut scratch.x, &mut scratch.norm, residual_scale)?;
+                } else {
+                    residual(cuda, &mut scratch.x, &mut scratch.proj, residual_scale)?;
+                }
+            }
+            drop(_p);
+        }
+
+        if let Some(taps) = taps.as_deref_mut() {
+            let mut row = vec![0.0; dims.hidden];
+            scratch.x.download(cuda, &mut row)?;
+            taps.push(row);
+        }
     }
+
+    // After a fused last layer the output norm is already in `norm`.
+    let lm_ready = if attn_norm_done {
+        ready.take()
+    } else {
+        let _p = PhaseScope::new(cuda, Phase::OutputNorm);
+        let lm_ready = lm_head_quantised_width(output, int8_decode);
+        let _n = span!(
+            cuda,
+            Op::RmsNorm,
+            cost::norm(dims.hidden, lm_ready),
+            "output_norm [1x{}]",
+            dims.hidden
+        );
+        ResidualRmsNorm {
+            x: &mut scratch.x,
+            branch: None,
+            post_weight: None,
+            scale: 1.0,
+            norm_weight: output_norm,
+            out: &mut scratch.norm,
+            quant: lm_ready.map(|cols| QuantTarget {
+                xq: &mut scratch.x_quant,
+                xs: &mut scratch.x_scale,
+                cols,
+            }),
+            eps: rms_epsilon,
+            n: dims.hidden,
+            round_x: false,
+            round_norm: false,
+        }
+        .run(cuda)?;
+        lm_ready
+    };
+
+    let _p = PhaseScope::new(cuda, Phase::LmHead);
+    let _n = span!(
+        cuda,
+        Op::LmHead,
+        cost::matvec(output),
+        "lm_head [1x{}->{}]",
+        dims.hidden,
+        dims.vocab
+    );
+    matvec_selected_ready(
+        cuda,
+        blas,
+        int8_decode,
+        output,
+        &mut scratch.logits,
+        &scratch.norm,
+        &mut scratch.bf16_act,
+        &mut scratch.x_quant,
+        &mut scratch.x_scale,
+        lm_ready,
+    )?;
+    let scale = branch_scale(lm_head_multiplier);
+    if scale != 1.0 {
+        scale_f32_in_place(cuda, &mut scratch.logits, scale)?;
+    }
+    if final_logit_softcap > 0.0 {
+        logit_softcap(cuda, &mut scratch.logits, final_logit_softcap)?;
+    }
+    drop(_n);
+    drop(_p);
+
+    Ok(())
 }
 
 /// Fills `row` with the embedding of `token`, widening BF16 and dequantizing
@@ -5341,6 +5796,36 @@ impl Drop for PhaseScope<'_> {
     }
 }
 
+fn attention_would_overflow_ring(layer: &DeviceLayer, kv: &[Option<DeviceKv>], pos: usize) -> bool {
+    let Some(attn) = &layer.attention else {
+        return false;
+    };
+    if attn.window > 0 {
+        return false;
+    }
+    kv.get(attn.kv_source)
+        .and_then(Option::as_ref)
+        .is_some_and(|cache| cache.ring && pos >= cache.cache_len)
+}
+
+fn attention_chunk_counts(layers: &[DeviceLayer], pos: usize, sm_count: usize) -> Vec<u8> {
+    let mut counts = Vec::new();
+    for layer in layers {
+        let Some(attn) = &layer.attention else {
+            continue;
+        };
+        let positions = if attn.window > 0 {
+            (pos + 1).min(attn.window)
+        } else {
+            pos + 1
+        };
+        let warps = decode_head_warps(attn.head_count, attn.kv_heads, attn.head_dim);
+        let chunks = decode_chunks(positions, warps, sm_count);
+        counts.push(chunks.min(u8::MAX as usize) as u8);
+    }
+    counts
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attend_kv_storage(
     cuda: &Cuda,
@@ -5350,6 +5835,7 @@ fn attend_kv_storage(
     storage: &DeviceKvStorage,
     pos: usize,
     start: usize,
+    dev_step: Option<(&DeviceBuffer, usize, usize)>,
     kv_stride: usize,
     head_dim: usize,
     n_head: usize,
@@ -5360,41 +5846,81 @@ fn attend_kv_storage(
     softcap: f32,
 ) -> Result<(), DeviceError> {
     match storage {
-        DeviceKvStorage::F16 { k, v } => attention_inner_f16_cache(
-            cuda, q, k, v, out, splits, pos, start, kv_stride, head_dim, n_head, kv_heads,
-            cache_len, ring, scale, softcap,
-        )?,
+        DeviceKvStorage::F16 { k, v } => {
+            if let Some((step_meta, window, n_chunks)) = dev_step {
+                attention_inner_f16_cache_dev(
+                    cuda, q, k, v, out, splits, step_meta, window, n_chunks, kv_stride, head_dim,
+                    n_head, kv_heads, cache_len, ring, scale, softcap,
+                )?;
+            } else {
+                attention_inner_f16_cache(
+                    cuda, q, k, v, out, splits, pos, start, kv_stride, head_dim, n_head, kv_heads,
+                    cache_len, ring, scale, softcap,
+                )?;
+            }
+        }
         DeviceKvStorage::Q8 {
             k,
             k_scales,
             v,
             v_scales,
             blocks_per_row,
-        } => attention_inner_mixed_cache(
-            cuda,
-            q,
-            out,
-            splits,
-            None,
-            None,
-            Some(k),
-            Some(v),
-            Some(k_scales),
-            Some(v_scales),
-            true,
-            true,
-            pos,
-            start,
-            kv_stride,
-            head_dim,
-            n_head,
-            kv_heads,
-            cache_len,
-            *blocks_per_row,
-            ring,
-            scale,
-            softcap,
-        )?,
+        } => {
+            if let Some((step_meta, window, n_chunks)) = dev_step {
+                attention_inner_mixed_cache_dev(
+                    cuda,
+                    q,
+                    out,
+                    splits,
+                    None,
+                    None,
+                    Some(k),
+                    Some(v),
+                    Some(k_scales),
+                    Some(v_scales),
+                    true,
+                    true,
+                    step_meta,
+                    window,
+                    n_chunks,
+                    kv_stride,
+                    head_dim,
+                    n_head,
+                    kv_heads,
+                    cache_len,
+                    *blocks_per_row,
+                    ring,
+                    scale,
+                    softcap,
+                )?;
+            } else {
+                attention_inner_mixed_cache(
+                    cuda,
+                    q,
+                    out,
+                    splits,
+                    None,
+                    None,
+                    Some(k),
+                    Some(v),
+                    Some(k_scales),
+                    Some(v_scales),
+                    true,
+                    true,
+                    pos,
+                    start,
+                    kv_stride,
+                    head_dim,
+                    n_head,
+                    kv_heads,
+                    cache_len,
+                    *blocks_per_row,
+                    ring,
+                    scale,
+                    softcap,
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -5516,6 +6042,7 @@ fn attend_sparse_qsa_row(cuda: &Cuda, args: SparseQsaArgs<'_>) -> Result<(), Dev
         &qs.selected_kv,
         selected_len - 1,
         0,
+        None,
         attention.kv_stride,
         attention.head_dim,
         n_head,
@@ -5538,6 +6065,7 @@ fn run_qsa_attention(
     cache: &mut DeviceKv,
     pos: usize,
     start: usize,
+    dev_step: Option<(&DeviceBuffer, usize, usize)>,
     eps: f32,
     softcap: f32,
     n_head: usize,
@@ -5557,7 +6085,6 @@ fn run_qsa_attention(
     let qs = qsa_scratch
         .as_mut()
         .ok_or_else(|| shape("qsa", "missing QsaScratch"))?;
-    let slot = pos % qsa.compress_ratio;
     let heads = qsa.heads;
     let head_dim = qsa.head_dim;
 
@@ -5573,24 +6100,13 @@ fn run_qsa_attention(
         x_scale,
         ready,
     )?;
-    let tail = cache
-        .qsa_tail
-        .as_ref()
-        .ok_or_else(|| shape("qsa", "missing qsa_tail buffer"))?;
-    tail.copy_device_range(
-        cuda,
-        tail,
-        slot * head_dim,
-        &qs.qk,
-        heads * head_dim,
-        head_dim,
-    )?;
     let rope_half = if qsa.apply_rope {
         attention.rope_half
     } else {
         0
     };
-    QkPrep {
+    let dev_meta = dev_step.map(|(meta, _, _)| meta);
+    let q_prep = QkPrep {
         q: QkSide {
             input: &qs.qk,
             output: &mut qs.q_normed,
@@ -5605,44 +6121,34 @@ fn run_qsa_attention(
         pos,
         rope_scale: attention.rope_scale,
         eps,
+    };
+    if let Some(meta) = dev_meta {
+        q_prep.run_with_dev_pos(cuda, meta)?;
+    } else {
+        q_prep.run(cuda)?;
     }
-    .run(cuda)?;
 
-    let blocks = cache
-        .qsa_blocks
-        .as_ref()
-        .ok_or_else(|| shape("qsa", "missing qsa_blocks buffer"))?;
-    if slot + 1 == qsa.compress_ratio {
-        qsa_average_tail(cuda, &mut qs.key_avg, tail, qsa.compress_ratio, head_dim)?;
-        QkPrep {
-            q: QkSide {
-                input: &qs.key_avg,
-                output: &mut qs.key_normed,
-                bias: None,
-                norm_weight: Some(&qsa.k_norm),
-                heads: 1,
-            },
-            k: None,
-            head_dim,
-            rope_half,
-            inv_freq: &attention.rope_inv_freq,
-            pos: pos + 1 - qsa.compress_ratio,
-            rope_scale: attention.rope_scale,
-            eps,
-        }
-        .run(cuda)?;
-        let block_idx = pos / qsa.compress_ratio;
-        if (block_idx + 1) * head_dim <= blocks.len() {
-            blocks.copy_device_range(
-                cuda,
-                blocks,
-                block_idx * head_dim,
-                &qs.key_normed,
-                0,
-                head_dim,
-            )?;
-        }
-    }
+    let (Some(tail), Some(blocks)) = (&mut cache.qsa_tail, &mut cache.qsa_blocks) else {
+        return Err(shape("qsa", "missing qsa_tail or qsa_blocks buffer"));
+    };
+    let max_blocks = blocks.len() / head_dim;
+    qsa_step_tail_compress(
+        cuda,
+        tail,
+        blocks,
+        &qs.qk,
+        &qsa.k_norm,
+        (rope_half > 0).then_some(&*attention.rope_inv_freq),
+        pos,
+        dev_meta,
+        heads,
+        head_dim,
+        qsa.compress_ratio,
+        rope_half,
+        attention.rope_scale,
+        eps,
+        max_blocks,
+    )?;
 
     let complete = (pos + 1) / qsa.compress_ratio;
     let keep = qsa.budget / qsa.compress_ratio;
@@ -5655,6 +6161,7 @@ fn run_qsa_attention(
             &cache.storage,
             pos,
             start,
+            dev_step,
             attention.kv_stride,
             attention.head_dim,
             n_head,
@@ -5698,6 +6205,7 @@ fn run_attention(
     attention: &DeviceAttention,
     cache: &mut DeviceKv,
     pos: usize,
+    dev_meta: Option<&DeviceBuffer>,
     eps: f32,
     softcap: f32,
     n_head: usize,
@@ -5927,7 +6435,7 @@ fn run_attention(
     } else {
         0
     };
-    QkPrep {
+    let qk_prep = QkPrep {
         q: QkSide {
             input: &scratch.q,
             output: &mut scratch.q_normed,
@@ -5948,8 +6456,12 @@ fn run_attention(
         pos,
         rope_scale: attention.rope_scale,
         eps,
+    };
+    if let Some(meta) = dev_meta {
+        qk_prep.run_with_dev_pos(cuda, meta)?;
+    } else {
+        qk_prep.run(cuda)?;
     }
-    .run(cuda)?;
 
     // The weightless V head norm runs through the batched kernel with a
     // `head_dim` vector of ones.
@@ -5991,43 +6503,89 @@ fn run_attention(
     };
     if owns_kv {
         match &mut cache.storage {
-            DeviceKvStorage::F16 { k, v } => store_kv_pairs_f16(
-                cuda,
-                k,
-                v,
-                &scratch.k_normed,
-                v_source,
-                cache_pos,
-                kv_stride,
-            )?,
+            DeviceKvStorage::F16 { k, v } => {
+                if let Some(meta) = dev_meta {
+                    store_kv_pairs_f16_dev(
+                        cuda,
+                        k,
+                        v,
+                        &scratch.k_normed,
+                        v_source,
+                        meta,
+                        cache.cache_len,
+                        kv_stride,
+                    )?;
+                } else {
+                    store_kv_pairs_f16(
+                        cuda,
+                        k,
+                        v,
+                        &scratch.k_normed,
+                        v_source,
+                        cache_pos,
+                        kv_stride,
+                    )?;
+                }
+            }
             DeviceKvStorage::Q8 {
                 k,
                 k_scales,
                 v,
                 v_scales,
                 blocks_per_row,
-            } => store_kv_pairs_q8_row_broadcast(
-                cuda,
-                k,
-                k_scales,
-                v,
-                v_scales,
-                &scratch.k_normed,
-                v_source,
-                cache_pos,
-                kv_stride,
-                *blocks_per_row,
-            )?,
+            } => {
+                if let Some(meta) = dev_meta {
+                    store_kv_pairs_q8_row_broadcast_dev(
+                        cuda,
+                        k,
+                        k_scales,
+                        v,
+                        v_scales,
+                        &scratch.k_normed,
+                        v_source,
+                        meta,
+                        cache.cache_len,
+                        kv_stride,
+                        *blocks_per_row,
+                    )?;
+                } else {
+                    store_kv_pairs_q8_row_broadcast(
+                        cuda,
+                        k,
+                        k_scales,
+                        v,
+                        v_scales,
+                        &scratch.k_normed,
+                        v_source,
+                        cache_pos,
+                        kv_stride,
+                        *blocks_per_row,
+                    )?;
+                }
+            }
         }
     }
+    let dev_step = dev_meta.map(|meta| {
+        let positions = if attention.window > 0 {
+            (pos + 1).min(attention.window)
+        } else {
+            pos + 1
+        };
+        let n_chunks = decode_chunks(
+            positions,
+            decode_head_warps(n_head, kv_heads, attention.head_dim),
+            cuda.sm_count(),
+        );
+        (meta, attention.window, n_chunks)
+    });
     if let Some(qsa) = &attention.qsa_indexer {
         let qsa_ready = (mode == Int8Decode::Fast
             && (ready.is_some() || quantised_width(&attention.wq) == Some(attention.wq.cols))
             && quantised_width(&qsa.qk_proj) == Some(attention.wq.cols))
         .then_some(attention.wq.cols);
         run_qsa_attention(
-            cuda, blas, mode, scratch, attention, qsa, cache, pos, start, eps, softcap, n_head,
-            qsa_ready,
+            cuda, blas, mode, scratch, attention, qsa, cache, pos, start, dev_step, eps, softcap,
+            n_head, qsa_ready,
         )?;
     } else {
         attend_kv_storage(
@@ -6038,6 +6596,7 @@ fn run_attention(
             &cache.storage,
             pos,
             start,
+            dev_step,
             kv_stride,
             attention.head_dim,
             n_head,
@@ -6268,7 +6827,7 @@ fn scratch_bytes(dims: &Dims, kv_type: DeviceKvType) -> Result<usize, DeviceErro
         dims.max_ngram_embed,
     );
     let bf16_elems = dims.max_activation();
-    let i32_elems = 1;
+    let i32_elems = 3;
     let i8_elems = 2 * Scratch::quant_blocks(dims) * 32;
     let qsa_bytes = QsaScratch::planned_bytes(dims, kv_type)?;
     Ok(f32_elems * 4 + bf16_elems * 2 + i32_elems * 4 + i8_elems + qsa_bytes)
@@ -7129,6 +7688,37 @@ fn embedding_format(table: &Resident) -> Result<(EmbeddingFormat, usize), Device
     }
 }
 
+fn gather_embedding_row_inner(
+    cuda: &Cuda,
+    table: &Resident,
+    token: Option<usize>,
+    step_meta: Option<&DeviceBuffer>,
+    out: &mut DeviceBuffer,
+    multiplier: f32,
+    mu_p: f32,
+) -> Result<(), DeviceError> {
+    let (format, blocks_per_row) = embedding_format(table)?;
+    let embed = EmbeddingTable {
+        format,
+        data: &table.buffers.primary,
+        scales: table.buffers.scales.as_deref(),
+        sub_scales: table.buffers.sub_scales.as_deref(),
+        rows: table.rows,
+        cols: table.cols,
+        stride: table.stride,
+        blocks_per_row,
+    };
+    match (token, step_meta) {
+        (None, Some(meta)) => {
+            embed_gather_dev(cuda, &embed, meta, out, multiplier, mu_p).map_err(DeviceError::from)
+        }
+        (Some(tok), None) => {
+            embed_gather(cuda, &embed, tok, out, multiplier, mu_p).map_err(DeviceError::from)
+        }
+        _ => Err(shape("embed", "invalid token selector")),
+    }
+}
+
 /// Gathers row `token` of a resident embedding table into `out`.
 fn gather_embedding_row(
     cuda: &Cuda,
@@ -7138,25 +7728,19 @@ fn gather_embedding_row(
     multiplier: f32,
     mu_p: f32,
 ) -> Result<(), DeviceError> {
-    let (format, blocks_per_row) = embedding_format(table)?;
-    embed_gather(
-        cuda,
-        &EmbeddingTable {
-            format,
-            data: &table.buffers.primary,
-            scales: table.buffers.scales.as_deref(),
-            sub_scales: table.buffers.sub_scales.as_deref(),
-            rows: table.rows,
-            cols: table.cols,
-            stride: table.stride,
-            blocks_per_row,
-        },
-        token,
-        out,
-        multiplier,
-        mu_p,
-    )
-    .map_err(DeviceError::from)
+    gather_embedding_row_inner(cuda, table, Some(token), None, out, multiplier, mu_p)
+}
+
+/// Gathers the row indexed by `step_meta[0]` of a resident embedding table into `out`.
+fn gather_embedding_row_dev(
+    cuda: &Cuda,
+    table: &Resident,
+    step_meta: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    multiplier: f32,
+    mu_p: f32,
+) -> Result<(), DeviceError> {
+    gather_embedding_row_inner(cuda, table, None, Some(step_meta), out, multiplier, mu_p)
 }
 
 /// Whether the device can dequantize a row of this embedding table itself.

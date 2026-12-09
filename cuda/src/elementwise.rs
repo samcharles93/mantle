@@ -1069,6 +1069,7 @@ pub fn l2_clip_headwise_in_place(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn launch_log_scale(
     cuda: &Cuda,
     dst_ptr: *mut f32,
@@ -1076,30 +1077,48 @@ fn launch_log_scale(
     width: usize,
     n_tokens: usize,
     start_pos: usize,
+    pos_ptr: Option<*const i32>,
     alpha: f32,
     floor: usize,
 ) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaLogScalePositionsF32";
     let width_c = dim(OP, "width", width)?;
     let n_tokens_c = dim(OP, "n_tokens", n_tokens)?;
-    let start_pos_c = crate::count(OP, "start_pos", start_pos)?;
     let floor_c = dim(OP, "floor", floor)?;
-    // SAFETY: caller validated dst/src lengths.
-    check(
-        unsafe {
-            ffi::mantleCudaLogScalePositionsF32(
-                dst_ptr,
-                src_ptr,
-                width_c,
-                n_tokens_c,
-                start_pos_c,
-                alpha,
-                floor_c,
-                cuda.stream,
-            )
-        },
-        OP,
-    )
+    let status = match pos_ptr {
+        Some(ptr) => {
+            // SAFETY: caller validated dst/src lengths and `ptr` points into live `step_meta`.
+            unsafe {
+                ffi::mantleCudaLogScalePositionsF32Dev(
+                    dst_ptr,
+                    src_ptr,
+                    width_c,
+                    n_tokens_c,
+                    ptr,
+                    alpha,
+                    floor_c,
+                    cuda.stream,
+                )
+            }
+        }
+        None => {
+            let start_pos_c = crate::count(OP, "start_pos", start_pos)?;
+            // SAFETY: caller validated dst/src lengths.
+            unsafe {
+                ffi::mantleCudaLogScalePositionsF32(
+                    dst_ptr,
+                    src_ptr,
+                    width_c,
+                    n_tokens_c,
+                    start_pos_c,
+                    alpha,
+                    floor_c,
+                    cuda.stream,
+                )
+            }
+        }
+    };
+    check(status, OP)
 }
 
 /// Per-position log scaling: `dst[t] = src[t] * (1 + alpha * ln(max((pos + 1) / floor, 1)))`.
@@ -1126,6 +1145,7 @@ pub fn log_scale_positions(
         width,
         n_tokens,
         start_pos,
+        None,
         alpha,
         floor,
     )
@@ -1154,6 +1174,33 @@ pub fn log_scale_positions_in_place(
         width,
         n_tokens,
         start_pos,
+        None,
+        alpha,
+        floor,
+    )
+}
+
+/// In-place per-position log scaling reading `pos` from `step_meta[1]`.
+pub fn log_scale_positions_in_place_dev(
+    cuda: &Cuda,
+    data: &mut DeviceBuffer,
+    width: usize,
+    step_meta: &DeviceBuffer,
+    alpha: f32,
+    floor: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaLogScalePositionsF32";
+    data.require_len(width, OP)?;
+    let pos_ptr = step_meta.i32_const_at(OP, 1)?;
+    let ptr = data.f32_ptr(OP)?;
+    launch_log_scale(
+        cuda,
+        ptr,
+        ptr as *const f32,
+        width,
+        1,
+        0,
+        Some(pos_ptr),
         alpha,
         floor,
     )
@@ -2071,6 +2118,48 @@ mod tests {
                     .fold(0.0f32, f32::max)
                     > 1e-2
             );
+        }
+    }
+
+    #[test]
+    fn log_scale_positions_dev_matches_scalar_bit_for_bit() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let step_meta = cuda.alloc_i32(2).expect("step_meta");
+        let width = 128usize;
+        let alpha = 0.35f32;
+        let floor = 16usize;
+        let input = pattern(width, 91, 1.0);
+        let mut wrong = cuda.alloc_from(&input).expect("wrong");
+        step_meta.upload_i32_async(&cuda, &[0, 0]).expect("meta 0");
+        log_scale_positions_in_place_dev(&cuda, &mut wrong, width, &step_meta, alpha, floor)
+            .expect("wrong run");
+        let mut pos0 = vec![0.0f32; width];
+        wrong.download(&cuda, &mut pos0).expect("dl 0");
+
+        for &pos in &[0usize, 5, 31, 64, 257] {
+            let mut ref_buf = cuda.alloc_from(&input).expect("ref");
+            let mut dev_buf = cuda.alloc_from(&input).expect("dev");
+            log_scale_positions_in_place(&cuda, &mut ref_buf, width, 1, pos, alpha, floor)
+                .expect("scalar");
+            step_meta
+                .upload_i32_async(&cuda, &[0, pos as i32])
+                .expect("meta");
+            log_scale_positions_in_place_dev(&cuda, &mut dev_buf, width, &step_meta, alpha, floor)
+                .expect("dev");
+            let mut want = vec![0.0f32; width];
+            let mut got = vec![0.0f32; width];
+            ref_buf.download(&cuda, &mut want).expect("dl want");
+            dev_buf.download(&cuda, &mut got).expect("dl got");
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "pos={pos}: bit mismatch"
+            );
+            if pos >= floor {
+                assert_ne!(got, pos0, "pos={pos} must differ from pos=0");
+            }
         }
     }
 }

@@ -318,6 +318,85 @@ __global__ void qsa_prep_queries_batch_f32_kernel(
     }
 }
 
+__global__ void qsa_step_tail_compress_f32_kernel(
+    float* __restrict__ tail,
+    float* __restrict__ blocks_out,
+    const float* __restrict__ qk,
+    const float* __restrict__ k_norm,
+    const double* __restrict__ inv_freq,
+    const int* pos_ptr,
+    int pos_val,
+    int heads,
+    int head_dim,
+    int ratio,
+    int rope_half,
+    float rope_scale,
+    float eps,
+    int max_blocks) {
+    const int pos = pos_ptr ? *pos_ptr : pos_val;
+    const int slot = pos % ratio;
+    const int tid = threadIdx.x;
+    const float* src_key = qk + (size_t)heads * (size_t)head_dim;
+    float* tail_slot = tail + (size_t)slot * (size_t)head_dim;
+
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        tail_slot[d] = src_key[d];
+    }
+    __syncthreads();
+
+    if (slot + 1 != ratio) {
+        return;
+    }
+    const int block_idx = pos / ratio;
+    if (block_idx >= max_blocks) {
+        return;
+    }
+
+    float* dst = blocks_out + (size_t)block_idx * (size_t)head_dim;
+    __shared__ float shmem[256];
+    __shared__ float scale;
+    const float inv_ratio = 1.0f / static_cast<float>(ratio);
+    float sum_sq = 0.0f;
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        float sum = 0.0f;
+        for (int r = 0; r < ratio; ++r) {
+            sum += tail[(size_t)r * (size_t)head_dim + (size_t)d];
+        }
+        float avg = sum * inv_ratio;
+        dst[d] = avg;
+        sum_sq += avg * avg;
+    }
+    shmem[tid] = sum_sq;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            shmem[tid] += shmem[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        scale = rsqrtf(shmem[0] / static_cast<float>(head_dim) + eps);
+    }
+    __syncthreads();
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        dst[d] *= scale * k_norm[d];
+    }
+    if (rope_half > 0) {
+        __syncthreads();
+        const double rope_pos = static_cast<double>(pos + 1 - ratio);
+        for (int i = tid; i < rope_half; i += blockDim.x) {
+            float c, s;
+            rope_sincosf(rope_pos, inv_freq[i], &s, &c);
+            c *= rope_scale;
+            s *= rope_scale;
+            float x0 = dst[i];
+            float x1 = dst[i + rope_half];
+            dst[i] = x0 * c - x1 * s;
+            dst[i + rope_half] = x0 * s + x1 * c;
+        }
+    }
+}
+
 inline auto make_topk_env(cudaStream_t stream) {
     return cuda::std::execution::env{
         cuda::stream_ref{stream},
@@ -329,6 +408,42 @@ inline auto make_topk_env(cudaStream_t stream) {
 } // namespace
 
 extern "C" {
+
+int mantleCudaQsaStepTailCompressF32(
+    float* tail,
+    float* blocks_out,
+    const float* qk,
+    const float* k_norm,
+    const double* inv_freq,
+    const int* pos_ptr,
+    int pos_val,
+    int heads,
+    int head_dim,
+    int ratio,
+    int rope_half,
+    float rope_scale,
+    float eps,
+    int max_blocks,
+    cudaStream_t stream) {
+    if (!tail || !blocks_out || !qk || !k_norm || (!pos_ptr && pos_val < 0) ||
+        heads <= 0 || head_dim <= 0 || ratio <= 0 || rope_half < 0 ||
+        rope_half * 2 > head_dim || max_blocks < 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (rope_half > 0 && !inv_freq) {
+        return cudaErrorInvalidValue;
+    }
+    if (rope_scale == 0.0f) {
+        rope_scale = 1.0f;
+    }
+    int block = 256;
+    if (head_dim < 256) block = 128;
+    if (head_dim < 128) block = 64;
+    qsa_step_tail_compress_f32_kernel<<<1, block, 0, stream>>>(
+        tail, blocks_out, qk, k_norm, inv_freq, pos_ptr, pos_val,
+        heads, head_dim, ratio, rope_half, rope_scale, eps, max_blocks);
+    return cudaGetLastError();
+}
 
 int mantleCudaQsaAverageTailF32(
     float* out,

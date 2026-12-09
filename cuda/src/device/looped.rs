@@ -33,11 +33,13 @@ use crate::profile::{Cost, Op, span};
 use crate::{
     AttentionBiasInputs, Blas, Cuda, CudaError, DeviceBuffer, GemmShape, QuantTarget,
     ResidualRmsNorm, add_vectors_n, attention_batch_mixed_biased, attention_decode_mixed_biased,
-    block_residual_multi, causal_short_conv_dynamic_in_place, causal_short_conv_static_in_place,
-    convert_f32_to_bf16_n, l2_clip_headwise_in_place, log_scale_positions_in_place, logit_softcap,
-    logit_softcap_n, message_gate_down, message_gate_up_blend, mul_sigmoid, mul_sigmoid_quant,
-    rms0_concat_pair, rms0_headwise_in_place, rmsnorm, rmsnorm_rows, scale_f32_in_place,
-    scale_f32_in_place_n, store_kv_f16_rows, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
+    attention_decode_mixed_biased_dev, block_residual_multi, causal_short_conv_dynamic_in_place,
+    causal_short_conv_static_in_place, convert_f32_to_bf16_n, decode_chunks, decode_head_warps,
+    l2_clip_headwise_in_place, log_scale_positions_in_place, log_scale_positions_in_place_dev,
+    logit_softcap, logit_softcap_n, message_gate_down, message_gate_up_blend, mul_sigmoid,
+    mul_sigmoid_quant, rms0_concat_pair, rms0_headwise_in_place, rmsnorm, rmsnorm_rows,
+    scale_f32_in_place, scale_f32_in_place_n, store_kv_f16_rows, store_kv_pairs_f16,
+    store_kv_pairs_f16_dev, store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev,
     store_kv_q8_rows, tanh_gated_blend_in_place,
 };
 
@@ -1026,6 +1028,35 @@ impl DeviceLooped {
         self.taps.as_ref().map(|t| (&t.buf, t.cap, t.rows))
     }
 
+    pub(super) fn has_taps(&self) -> bool {
+        self.taps.is_some()
+    }
+
+    pub(super) fn finish_decode_step(&mut self) {
+        self.verify_start = None;
+        self.verify_len = 0;
+        if let Some(dt) = &mut self.taps {
+            dt.rows = 1;
+        }
+    }
+
+    pub(super) fn kv_would_overflow_ring(&self, layers: &[DeviceLayer], pos: usize) -> bool {
+        for (index, layer) in layers.iter().enumerate() {
+            let Some(attn) = &layer.attention else {
+                continue;
+            };
+            if attn.window > 0 {
+                continue;
+            }
+            if let Some(visits) = self.visits.get(index)
+                && visits.iter().any(|v| v.kv.ring && pos >= v.kv.cache_len)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn kv_byte_len(&self) -> usize {
         self.visits
             .iter()
@@ -1526,6 +1557,8 @@ fn project_group_batch(
 }
 
 /// Stores one K/V row at `cache_pos` and runs biased cached decode attention.
+/// When `dev_step` is `Some((step_meta, window, n_chunks))`, reads position from
+/// `step_meta[1]` so a captured whole-token graph can advance across tokens.
 #[allow(clippy::too_many_arguments)]
 fn store_and_attend_row(
     cuda: &Cuda,
@@ -1537,6 +1570,7 @@ fn store_and_attend_row(
     splits: &mut crate::AttentionSplits,
     position: usize,
     start: usize,
+    dev_step: Option<(&DeviceBuffer, usize, usize)>,
     kv_dim: usize,
     head_dim: usize,
     heads: usize,
@@ -1548,33 +1582,73 @@ fn store_and_attend_row(
     let cache_pos = position % cache.cache_len;
     match &mut cache.storage {
         DeviceKvStorage::F16 { k, v } => {
-            store_kv_pairs_f16(cuda, k, v, k_row, v_row, cache_pos, kv_dim)?;
-            attention_decode_mixed_biased(
-                cuda,
-                q,
-                attn_out,
-                splits,
-                Some(k),
-                Some(v),
-                None,
-                None,
-                None,
-                None,
-                false,
-                false,
-                position,
-                start,
-                kv_dim,
-                head_dim,
-                heads,
-                kv_heads,
-                cache.cache_len,
-                0,
-                cache.ring,
-                scale,
-                softcap,
-                extras,
-            )?;
+            if let Some((step_meta, window, n_chunks)) = dev_step {
+                store_kv_pairs_f16_dev(
+                    cuda,
+                    k,
+                    v,
+                    k_row,
+                    v_row,
+                    step_meta,
+                    cache.cache_len,
+                    kv_dim,
+                )?;
+                attention_decode_mixed_biased_dev(
+                    cuda,
+                    q,
+                    attn_out,
+                    splits,
+                    Some(k),
+                    Some(v),
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    step_meta,
+                    window,
+                    n_chunks,
+                    kv_dim,
+                    head_dim,
+                    heads,
+                    kv_heads,
+                    cache.cache_len,
+                    0,
+                    cache.ring,
+                    scale,
+                    softcap,
+                    extras,
+                )?;
+            } else {
+                store_kv_pairs_f16(cuda, k, v, k_row, v_row, cache_pos, kv_dim)?;
+                attention_decode_mixed_biased(
+                    cuda,
+                    q,
+                    attn_out,
+                    splits,
+                    Some(k),
+                    Some(v),
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    position,
+                    start,
+                    kv_dim,
+                    head_dim,
+                    heads,
+                    kv_heads,
+                    cache.cache_len,
+                    0,
+                    cache.ring,
+                    scale,
+                    softcap,
+                    extras,
+                )?;
+            }
         }
         DeviceKvStorage::Q8 {
             k,
@@ -1583,44 +1657,87 @@ fn store_and_attend_row(
             v_scales,
             blocks_per_row,
         } => {
-            store_kv_pairs_q8_row_broadcast(
-                cuda,
-                k,
-                k_scales,
-                v,
-                v_scales,
-                k_row,
-                v_row,
-                cache_pos,
-                kv_dim,
-                *blocks_per_row,
-            )?;
-            attention_decode_mixed_biased(
-                cuda,
-                q,
-                attn_out,
-                splits,
-                None,
-                None,
-                Some(k),
-                Some(v),
-                Some(k_scales),
-                Some(v_scales),
-                true,
-                true,
-                position,
-                start,
-                kv_dim,
-                head_dim,
-                heads,
-                kv_heads,
-                cache.cache_len,
-                *blocks_per_row,
-                cache.ring,
-                scale,
-                softcap,
-                extras,
-            )?;
+            if let Some((step_meta, window, n_chunks)) = dev_step {
+                store_kv_pairs_q8_row_broadcast_dev(
+                    cuda,
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    k_row,
+                    v_row,
+                    step_meta,
+                    cache.cache_len,
+                    kv_dim,
+                    *blocks_per_row,
+                )?;
+                attention_decode_mixed_biased_dev(
+                    cuda,
+                    q,
+                    attn_out,
+                    splits,
+                    None,
+                    None,
+                    Some(k),
+                    Some(v),
+                    Some(k_scales),
+                    Some(v_scales),
+                    true,
+                    true,
+                    step_meta,
+                    window,
+                    n_chunks,
+                    kv_dim,
+                    head_dim,
+                    heads,
+                    kv_heads,
+                    cache.cache_len,
+                    *blocks_per_row,
+                    cache.ring,
+                    scale,
+                    softcap,
+                    extras,
+                )?;
+            } else {
+                store_kv_pairs_q8_row_broadcast(
+                    cuda,
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    k_row,
+                    v_row,
+                    cache_pos,
+                    kv_dim,
+                    *blocks_per_row,
+                )?;
+                attention_decode_mixed_biased(
+                    cuda,
+                    q,
+                    attn_out,
+                    splits,
+                    None,
+                    None,
+                    Some(k),
+                    Some(v),
+                    Some(k_scales),
+                    Some(v_scales),
+                    true,
+                    true,
+                    position,
+                    start,
+                    kv_dim,
+                    head_dim,
+                    heads,
+                    kv_heads,
+                    cache.cache_len,
+                    *blocks_per_row,
+                    cache.ring,
+                    scale,
+                    softcap,
+                    extras,
+                )?;
+            }
         }
     }
     Ok(())
@@ -1841,70 +1958,98 @@ fn run_message_gate(
     Ok(())
 }
 
-impl DeviceModel {
-    /// Executes one token through the block-residual / looped decoder path.
-    pub(super) fn run_looped_core(
-        &mut self,
-        mut taps: Option<&mut Vec<Vec<f32>>>,
-    ) -> Result<(), DeviceError> {
-        let DeviceModel {
-            graphs,
-            blas,
-            cuda,
-            layers,
-            scratch,
-            output,
-            head_input,
-            looped,
-            dims,
-            rms_epsilon,
-            lm_head_multiplier,
-            final_logit_softcap,
-            attn_logit_softcap,
-            int8_decode,
-            pos: model_pos,
-            ..
-        } = self;
-        let output_norm = head_input
-            .norm()
-            .ok_or_else(|| shape("output_norm", "looped model requires a single output norm"))?;
+/// Executes one token through the block-residual / looped decoder path with
+/// optional device-side `step_meta` for whole-token CUDA graph capture.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_looped_core_layers(
+    cuda: &Cuda,
+    blas: &Blas,
+    layers: &mut [DeviceLayer],
+    scratch: &mut Scratch,
+    output: &Resident,
+    output_norm: &DeviceBuffer,
+    looped: &mut DeviceLooped,
+    hidden: usize,
+    eps: f32,
+    lm_head_multiplier: f32,
+    final_logit_softcap: f32,
+    attn_logit_softcap: f32,
+    mode: Int8Decode,
+    position: usize,
+    dev_meta: Option<&DeviceBuffer>,
+    mut graphs: Option<&mut GraphCache>,
+    mut taps: Option<&mut Vec<Vec<f32>>>,
+) -> Result<(), DeviceError> {
+    if let Some(norm) = &looped.embedding_norm {
+        rmsnorm(cuda, &mut scratch.norm, &scratch.x, norm, eps)?;
+        copy_d2d(cuda, &scratch.x, 0, &scratch.norm, 0, hidden)?;
+    }
 
-        let looped = looped
-            .as_mut()
-            .ok_or_else(|| unsupported("missing looped decoder state"))?;
-        let hidden = dims.hidden;
-        let eps = *rms_epsilon;
-        let position = *model_pos;
-        let mode = *int8_decode;
+    if let Some(taps) = taps.as_deref_mut() {
+        let mut row = vec![0.0; hidden];
+        scratch.x.download(cuda, &mut row)?;
+        taps.push(row);
+    }
 
-        if let Some(norm) = &looped.embedding_norm {
-            rmsnorm(cuda, &mut scratch.norm, &scratch.x, norm, eps)?;
-            copy_d2d(cuda, &scratch.x, 0, &scratch.norm, 0, hidden)?;
+    let _token = PhaseScope::new(cuda, Phase::Token);
+
+    let mut block_count = 0usize;
+
+    let layer_count = layers.len();
+    let loop_start = looped.loop_start.min(layer_count);
+    let loop_end = looped.loop_end.min(layer_count);
+    let passes = looped.passes;
+    looped.verify_start = None;
+    looped.verify_len = 0;
+    if let Some(dt) = &mut looped.taps {
+        dt.rows = 0;
+    }
+    let mut exec_visit = 0usize;
+
+    // Pre-loop layers (visit 0, no messages).
+    for index in 0..loop_start {
+        if let Some(dt) = &mut looped.taps {
+            dt.record(cuda, exec_visit, &scratch.x, 1)?;
         }
-
+        run_looped_layer(
+            cuda,
+            blas,
+            &mut layers[index],
+            &mut looped.visits[index][0],
+            &mut looped.scratch,
+            scratch,
+            graphs.as_deref_mut(),
+            dev_meta,
+            index,
+            position,
+            eps,
+            attn_logit_softcap,
+            mode,
+            hidden,
+            looped.block_residual_layers,
+            looped.d_rel,
+            looped.qk_l2_clip_threshold,
+            looped.rel_l2_clip_threshold,
+            looped.log_scaling_alpha,
+            looped.log_scaling_n_floor,
+            false,
+            &mut block_count,
+        )?;
         if let Some(taps) = taps.as_deref_mut() {
             let mut row = vec![0.0; hidden];
             scratch.x.download(cuda, &mut row)?;
             taps.push(row);
         }
+        exec_visit += 1;
+    }
 
-        let _token = PhaseScope::new(cuda, Phase::Token);
+    if loop_start < loop_end {
+        copy_d2d(cuda, &looped.scratch.pre_hidden, 0, &scratch.x, 0, hidden)?;
+        let pre_count = block_count;
+        let mut previous_count = 0usize;
 
-        let mut block_count = 0usize;
-
-        let layer_count = layers.len();
-        let loop_start = looped.loop_start.min(layer_count);
-        let loop_end = looped.loop_end.min(layer_count);
-        let passes = looped.passes;
-        looped.verify_start = None;
-        looped.verify_len = 0;
-        if let Some(dt) = &mut looped.taps {
-            dt.rows = 0;
-        }
-        let mut exec_visit = 0usize;
-
-        // Pre-loop layers (visit 0, no messages).
-        for index in 0..loop_start {
+        // First loop pass (visit 0, no messages).
+        for index in loop_start..loop_end {
             if let Some(dt) = &mut looped.taps {
                 dt.record(cuda, exec_visit, &scratch.x, 1)?;
             }
@@ -1915,11 +2060,12 @@ impl DeviceModel {
                 &mut looped.visits[index][0],
                 &mut looped.scratch,
                 scratch,
-                graphs,
+                graphs.as_deref_mut(),
+                dev_meta,
                 index,
                 position,
                 eps,
-                *attn_logit_softcap,
+                attn_logit_softcap,
                 mode,
                 hidden,
                 looped.block_residual_layers,
@@ -1938,29 +2084,73 @@ impl DeviceModel {
             }
             exec_visit += 1;
         }
+        save_previous_rows(
+            cuda,
+            &looped.scratch.previous_rows,
+            &looped.scratch.previous_hidden,
+            &looped.scratch.block_rows,
+            &scratch.x,
+            pre_count,
+            block_count,
+            looped.scratch.max_rows,
+            hidden,
+            hidden,
+            &mut previous_count,
+        )?;
 
-        if loop_start < loop_end {
-            copy_d2d(cuda, &looped.scratch.pre_hidden, 0, &scratch.x, 0, hidden)?;
-            let pre_count = block_count;
-            let mut previous_count = 0usize;
-
-            // First loop pass (visit 0, no messages).
+        // Later passes restart from the pre-loop state and take messages
+        // from the previous pass.
+        for pass in 1..passes {
+            copy_d2d(cuda, &scratch.x, 0, &looped.scratch.pre_hidden, 0, hidden)?;
+            block_count = pre_count;
             for index in loop_start..loop_end {
                 if let Some(dt) = &mut looped.taps {
                     dt.record(cuda, exec_visit, &scratch.x, 1)?;
+                }
+                let loop_idx = index - loop_start;
+                let mq = looped.message_queries.get(loop_idx).ok_or_else(|| {
+                    unsupported(format!("loop layer {loop_idx} has no message queries"))
+                })?;
+                let rows = previous_count + 1;
+                {
+                    let _m = span!(
+                        cuda,
+                        Op::BlockResidual,
+                        Cost::traffic(0),
+                        "L{index} message_out"
+                    );
+                    block_residual_multi(
+                        cuda,
+                        if previous_count > 0 {
+                            Some(&looped.scratch.previous_rows)
+                        } else {
+                            None
+                        },
+                        &looped.scratch.previous_hidden,
+                        mq,
+                        &mut looped.scratch.message_out,
+                        BLOCK_RESIDUAL_EPS,
+                        rows,
+                        4,
+                        1,
+                        hidden,
+                        hidden,
+                        hidden,
+                    )?;
                 }
                 run_looped_layer(
                     cuda,
                     blas,
                     &mut layers[index],
-                    &mut looped.visits[index][0],
+                    &mut looped.visits[index][pass],
                     &mut looped.scratch,
                     scratch,
-                    graphs,
+                    graphs.as_deref_mut(),
+                    dev_meta,
                     index,
                     position,
                     eps,
-                    *attn_logit_softcap,
+                    attn_logit_softcap,
                     mode,
                     hidden,
                     looped.block_residual_layers,
@@ -1969,7 +2159,7 @@ impl DeviceModel {
                     looped.rel_l2_clip_threshold,
                     looped.log_scaling_alpha,
                     looped.log_scaling_n_floor,
-                    false,
+                    true,
                     &mut block_count,
                 )?;
                 if let Some(taps) = taps.as_deref_mut() {
@@ -1992,226 +2182,195 @@ impl DeviceModel {
                 hidden,
                 &mut previous_count,
             )?;
-
-            // Later passes restart from the pre-loop state and take messages
-            // from the previous pass.
-            for pass in 1..passes {
-                copy_d2d(cuda, &scratch.x, 0, &looped.scratch.pre_hidden, 0, hidden)?;
-                block_count = pre_count;
-                for index in loop_start..loop_end {
-                    if let Some(dt) = &mut looped.taps {
-                        dt.record(cuda, exec_visit, &scratch.x, 1)?;
-                    }
-                    let loop_idx = index - loop_start;
-                    let mq = looped.message_queries.get(loop_idx).ok_or_else(|| {
-                        unsupported(format!("loop layer {loop_idx} has no message queries"))
-                    })?;
-                    let rows = previous_count + 1;
-                    {
-                        let _m = span!(
-                            cuda,
-                            Op::BlockResidual,
-                            Cost::traffic(0),
-                            "L{index} message_out"
-                        );
-                        block_residual_multi(
-                            cuda,
-                            if previous_count > 0 {
-                                Some(&looped.scratch.previous_rows)
-                            } else {
-                                None
-                            },
-                            &looped.scratch.previous_hidden,
-                            mq,
-                            &mut looped.scratch.message_out,
-                            BLOCK_RESIDUAL_EPS,
-                            rows,
-                            4,
-                            1,
-                            hidden,
-                            hidden,
-                            hidden,
-                        )?;
-                    }
-                    run_looped_layer(
-                        cuda,
-                        blas,
-                        &mut layers[index],
-                        &mut looped.visits[index][pass],
-                        &mut looped.scratch,
-                        scratch,
-                        graphs,
-                        index,
-                        position,
-                        eps,
-                        *attn_logit_softcap,
-                        mode,
-                        hidden,
-                        looped.block_residual_layers,
-                        looped.d_rel,
-                        looped.qk_l2_clip_threshold,
-                        looped.rel_l2_clip_threshold,
-                        looped.log_scaling_alpha,
-                        looped.log_scaling_n_floor,
-                        true,
-                        &mut block_count,
-                    )?;
-                    if let Some(taps) = taps.as_deref_mut() {
-                        let mut row = vec![0.0; hidden];
-                        scratch.x.download(cuda, &mut row)?;
-                        taps.push(row);
-                    }
-                    exec_visit += 1;
-                }
-                save_previous_rows(
-                    cuda,
-                    &looped.scratch.previous_rows,
-                    &looped.scratch.previous_hidden,
-                    &looped.scratch.block_rows,
-                    &scratch.x,
-                    pre_count,
-                    block_count,
-                    looped.scratch.max_rows,
-                    hidden,
-                    hidden,
-                    &mut previous_count,
-                )?;
-            }
         }
+    }
 
-        // Post-loop layers (visit 0, no messages).
-        for index in loop_end..layer_count {
-            if let Some(dt) = &mut looped.taps {
-                dt.record(cuda, exec_visit, &scratch.x, 1)?;
-            }
-            run_looped_layer(
-                cuda,
-                blas,
-                &mut layers[index],
-                &mut looped.visits[index][0],
-                &mut looped.scratch,
-                scratch,
-                graphs,
-                index,
-                position,
-                eps,
-                *attn_logit_softcap,
-                mode,
-                hidden,
-                looped.block_residual_layers,
-                looped.d_rel,
-                looped.qk_l2_clip_threshold,
-                looped.rel_l2_clip_threshold,
-                looped.log_scaling_alpha,
-                looped.log_scaling_n_floor,
-                false,
-                &mut block_count,
-            )?;
-            if let Some(taps) = taps.as_deref_mut() {
-                let mut row = vec![0.0; hidden];
-                scratch.x.download(cuda, &mut row)?;
-                taps.push(row);
-            }
-            exec_visit += 1;
-        }
-
-        // Final block-attention residual, output norm, lm_head, softcap.
-        let _p = PhaseScope::new(cuda, Phase::OutputNorm);
-        let section = span!(
-            cuda,
-            Op::BlockResidual,
-            Cost::traffic(0),
-            "output_block_residual [1x{hidden}]"
-        );
-        let final_rows = block_count + 1;
-        block_residual_multi(
-            cuda,
-            if block_count > 0 {
-                Some(&looped.scratch.block_rows)
-            } else {
-                None
-            },
-            &scratch.x,
-            &looped.output_residual_query,
-            &mut looped.scratch.block_outs,
-            BLOCK_RESIDUAL_EPS,
-            final_rows,
-            1,
-            1,
-            hidden,
-            hidden,
-            hidden,
-        )?;
-        copy_d2d(
-            cuda,
-            &looped.scratch.mlp_input,
-            0,
-            &looped.scratch.block_outs,
-            0,
-            hidden,
-        )?;
-        drop(section);
-        let lm_ready = lm_head_quantised_width(output, mode);
-        {
-            let _n = span!(
-                cuda,
-                Op::RmsNorm,
-                cost::norm(hidden, lm_ready),
-                "output_norm [1x{hidden}]"
-            );
-            ResidualRmsNorm {
-                x: &mut looped.scratch.mlp_input,
-                branch: None,
-                post_weight: None,
-                scale: 1.0,
-                norm_weight: output_norm,
-                out: &mut scratch.norm,
-                quant: lm_ready.map(|cols| QuantTarget {
-                    xq: &mut scratch.x_quant,
-                    xs: &mut scratch.x_scale,
-                    cols,
-                }),
-                eps,
-                n: hidden,
-                round_x: false,
-                round_norm: false,
-            }
-            .run(cuda)?;
-        }
+    // Post-loop layers (visit 0, no messages).
+    for index in loop_end..layer_count {
         if let Some(dt) = &mut looped.taps {
-            dt.record(cuda, exec_visit, &scratch.norm, 1)?;
+            dt.record(cuda, exec_visit, &scratch.x, 1)?;
         }
-        drop(_p);
-
-        let _p = PhaseScope::new(cuda, Phase::LmHead);
-        let section = span!(
-            cuda,
-            Op::LmHead,
-            cost::matvec(output),
-            "lm_head [1x{hidden}]"
-        );
-        matvec_selected_ready(
+        run_looped_layer(
             cuda,
             blas,
+            &mut layers[index],
+            &mut looped.visits[index][0],
+            &mut looped.scratch,
+            scratch,
+            graphs.as_deref_mut(),
+            dev_meta,
+            index,
+            position,
+            eps,
+            attn_logit_softcap,
             mode,
-            output,
-            &mut scratch.logits,
-            &scratch.norm,
-            &mut scratch.bf16_act,
-            &mut scratch.x_quant,
-            &mut scratch.x_scale,
-            lm_ready,
+            hidden,
+            looped.block_residual_layers,
+            looped.d_rel,
+            looped.qk_l2_clip_threshold,
+            looped.rel_l2_clip_threshold,
+            looped.log_scaling_alpha,
+            looped.log_scaling_n_floor,
+            false,
+            &mut block_count,
         )?;
-        let lm_scale = branch_scale(*lm_head_multiplier);
-        if lm_scale != 1.0 {
-            scale_f32_in_place(cuda, &mut scratch.logits, lm_scale)?;
+        if let Some(taps) = taps.as_deref_mut() {
+            let mut row = vec![0.0; hidden];
+            scratch.x.download(cuda, &mut row)?;
+            taps.push(row);
         }
-        if *final_logit_softcap > 0.0 {
-            logit_softcap(cuda, &mut scratch.logits, *final_logit_softcap)?;
-        }
-        drop(section);
-        drop(_p);
+        exec_visit += 1;
+    }
 
+    // Final block-attention residual, output norm, lm_head, softcap.
+    let _p = PhaseScope::new(cuda, Phase::OutputNorm);
+    let section = span!(
+        cuda,
+        Op::BlockResidual,
+        Cost::traffic(0),
+        "output_block_residual [1x{hidden}]"
+    );
+    let final_rows = block_count + 1;
+    block_residual_multi(
+        cuda,
+        if block_count > 0 {
+            Some(&looped.scratch.block_rows)
+        } else {
+            None
+        },
+        &scratch.x,
+        &looped.output_residual_query,
+        &mut looped.scratch.block_outs,
+        BLOCK_RESIDUAL_EPS,
+        final_rows,
+        1,
+        1,
+        hidden,
+        hidden,
+        hidden,
+    )?;
+    copy_d2d(
+        cuda,
+        &looped.scratch.mlp_input,
+        0,
+        &looped.scratch.block_outs,
+        0,
+        hidden,
+    )?;
+    drop(section);
+    let lm_ready = lm_head_quantised_width(output, mode);
+    {
+        let _n = span!(
+            cuda,
+            Op::RmsNorm,
+            cost::norm(hidden, lm_ready),
+            "output_norm [1x{hidden}]"
+        );
+        ResidualRmsNorm {
+            x: &mut looped.scratch.mlp_input,
+            branch: None,
+            post_weight: None,
+            scale: 1.0,
+            norm_weight: output_norm,
+            out: &mut scratch.norm,
+            quant: lm_ready.map(|cols| QuantTarget {
+                xq: &mut scratch.x_quant,
+                xs: &mut scratch.x_scale,
+                cols,
+            }),
+            eps,
+            n: hidden,
+            round_x: false,
+            round_norm: false,
+        }
+        .run(cuda)?;
+    }
+    if let Some(dt) = &mut looped.taps {
+        dt.record(cuda, exec_visit, &scratch.norm, 1)?;
+    }
+    drop(_p);
+
+    let _p = PhaseScope::new(cuda, Phase::LmHead);
+    let section = span!(
+        cuda,
+        Op::LmHead,
+        cost::matvec(output),
+        "lm_head [1x{hidden}]"
+    );
+    matvec_selected_ready(
+        cuda,
+        blas,
+        mode,
+        output,
+        &mut scratch.logits,
+        &scratch.norm,
+        &mut scratch.bf16_act,
+        &mut scratch.x_quant,
+        &mut scratch.x_scale,
+        lm_ready,
+    )?;
+    let lm_scale = branch_scale(lm_head_multiplier);
+    if lm_scale != 1.0 {
+        scale_f32_in_place(cuda, &mut scratch.logits, lm_scale)?;
+    }
+    if final_logit_softcap > 0.0 {
+        logit_softcap(cuda, &mut scratch.logits, final_logit_softcap)?;
+    }
+    drop(section);
+    drop(_p);
+    Ok(())
+}
+
+impl DeviceModel {
+    /// Executes one token through the block-residual / looped decoder path.
+    pub(super) fn run_looped_core(
+        &mut self,
+        taps: Option<&mut Vec<Vec<f32>>>,
+    ) -> Result<(), DeviceError> {
+        let DeviceModel {
+            graphs,
+            blas,
+            cuda,
+            layers,
+            scratch,
+            output,
+            head_input,
+            looped,
+            dims,
+            rms_epsilon,
+            lm_head_multiplier,
+            final_logit_softcap,
+            attn_logit_softcap,
+            int8_decode,
+            pos: model_pos,
+            ..
+        } = self;
+        let output_norm = head_input
+            .norm()
+            .ok_or_else(|| shape("output_norm", "looped model requires a single output norm"))?;
+        let looped = looped
+            .as_mut()
+            .ok_or_else(|| unsupported("missing looped decoder state"))?;
+        let position = *model_pos;
+        run_looped_core_layers(
+            cuda,
+            blas,
+            layers,
+            scratch,
+            output,
+            output_norm,
+            looped,
+            dims.hidden,
+            *rms_epsilon,
+            *lm_head_multiplier,
+            *final_logit_softcap,
+            *attn_logit_softcap,
+            *int8_decode,
+            position,
+            None,
+            Some(graphs),
+            taps,
+        )?;
         *model_pos += 1;
         Ok(())
     }
@@ -2225,7 +2384,8 @@ fn run_looped_layer(
     visit: &mut DeviceVisitState,
     ls: &mut LoopedScratch,
     scratch: &mut Scratch,
-    graphs: &mut GraphCache,
+    mut graphs: Option<&mut GraphCache>,
+    dev_meta: Option<&DeviceBuffer>,
     index: usize,
     position: usize,
     eps: f32,
@@ -2546,15 +2706,26 @@ fn run_looped_layer(
             qk_l2_clip_threshold,
         )?;
         if blk.full && log_scaling_alpha != 0.0 && log_scaling_n_floor > 0 {
-            log_scale_positions_in_place(
-                cuda,
-                &mut scratch.q,
-                q_dim,
-                1,
-                position,
-                log_scaling_alpha,
-                log_scaling_n_floor,
-            )?;
+            if let Some(meta) = dev_meta {
+                log_scale_positions_in_place_dev(
+                    cuda,
+                    &mut scratch.q,
+                    q_dim,
+                    meta,
+                    log_scaling_alpha,
+                    log_scaling_n_floor,
+                )?;
+            } else {
+                log_scale_positions_in_place(
+                    cuda,
+                    &mut scratch.q,
+                    q_dim,
+                    1,
+                    position,
+                    log_scaling_alpha,
+                    log_scaling_n_floor,
+                )?;
+            }
         }
     }
 
@@ -2571,15 +2742,26 @@ fn run_looped_layer(
             rel_l2_clip_threshold,
         )?;
         if blk.full && log_scaling_alpha != 0.0 && log_scaling_n_floor > 0 {
-            log_scale_positions_in_place(
-                cuda,
-                &mut ls.rel,
-                rel_width,
-                1,
-                position,
-                log_scaling_alpha,
-                log_scaling_n_floor,
-            )?;
+            if let Some(meta) = dev_meta {
+                log_scale_positions_in_place_dev(
+                    cuda,
+                    &mut ls.rel,
+                    rel_width,
+                    meta,
+                    log_scaling_alpha,
+                    log_scaling_n_floor,
+                )?;
+            } else {
+                log_scale_positions_in_place(
+                    cuda,
+                    &mut ls.rel,
+                    rel_width,
+                    1,
+                    position,
+                    log_scaling_alpha,
+                    log_scaling_n_floor,
+                )?;
+            }
         }
     }
     drop(_p);
@@ -2600,6 +2782,19 @@ fn run_looped_layer(
             .as_ref()
             .map(|rb| (&ls.rel, &rb.proj, d_rel, rb.extent)),
     };
+    let dev_step = dev_meta.map(|meta| {
+        let positions = if attn.window > 0 {
+            (position + 1).min(attn.window)
+        } else {
+            position + 1
+        };
+        let n_chunks = decode_chunks(
+            positions,
+            decode_head_warps(heads, kv_heads, head_dim),
+            cuda.sm_count(),
+        );
+        (meta, attn.window, n_chunks)
+    });
     store_and_attend_row(
         cuda,
         &mut visit.kv,
@@ -2610,6 +2805,7 @@ fn run_looped_layer(
         &mut scratch.attn_splits,
         position,
         start,
+        dev_step,
         kv_dim,
         head_dim,
         heads,
@@ -2820,7 +3016,7 @@ fn run_looped_layer(
                 &ls.mlp_normed,
                 &mut scratch.proj,
                 pre_quant,
-                Some(graphs),
+                graphs.as_deref_mut(),
             )?;
             ran_routed = true;
         }
@@ -2828,16 +3024,7 @@ fn run_looped_layer(
     }
     if !ran_routed {
         copy_d2d(cuda, &scratch.norm, 0, &ls.mlp_normed, 0, hidden)?;
-        run_ffn(
-            cuda,
-            blas,
-            scratch,
-            layer,
-            hidden,
-            mode,
-            ffn_ready,
-            Some(graphs),
-        )?;
+        run_ffn(cuda, blas, scratch, layer, hidden, mode, ffn_ready, graphs)?;
     }
     drop(_p);
 
@@ -4209,6 +4396,7 @@ fn prefill_looped_layer(
                 &mut scratch.attn_splits,
                 pos,
                 start,
+                None,
                 kv_dim,
                 head_dim,
                 heads,

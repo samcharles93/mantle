@@ -42,19 +42,11 @@ impl Drop for CudaGraphExec {
     }
 }
 
-/// Records one launch sequence after warming it up outside capture mode.
-///
-/// The caller launches the returned executable once to produce the output the
-/// captured sequence would have written.
-pub(crate) fn capture_graph<F, E>(
-    cuda: &Cuda,
-    launch_sequence: &mut F,
-) -> Result<CudaGraphExec, String>
+fn capture_only<F, E>(cuda: &Cuda, launch_sequence: &mut F) -> Result<CudaGraphExec, String>
 where
     F: FnMut(&Cuda) -> Result<(), E>,
     E: fmt::Display,
 {
-    launch_sequence(cuda).map_err(|error| format!("warm-up: {error}"))?;
     // Lazy kernel and cuBLAS setup must happen before the stream is capturing.
     cuda.synchronize()
         .map_err(|error| format!("warm-up synchronize: {error}"))?;
@@ -79,4 +71,37 @@ where
         .map_err(|error| format!("instantiate: {error}"))?;
     drop(graph);
     Ok(exec)
+}
+
+/// Records one launch sequence after warming it up outside capture mode.
+///
+/// The caller launches the returned executable once to produce the output the
+/// captured sequence would have written.
+pub(crate) fn capture_graph<F, E>(
+    cuda: &Cuda,
+    launch_sequence: &mut F,
+) -> Result<CudaGraphExec, String>
+where
+    F: FnMut(&Cuda) -> Result<(), E>,
+    E: fmt::Display,
+{
+    launch_sequence(cuda).map_err(|error| format!("warm-up: {error}"))?;
+    capture_only(cuda, launch_sequence)
+}
+
+/// Records a launch sequence that must NOT run twice per step during capture
+/// (for instance, whole-token or recurrent-layer graphs that advance state).
+///
+/// The caller must have warmed up CUDA / cuBLAS kernels on an earlier step
+/// before invoking this function, and must launch the returned executable
+/// once for the current step.
+pub(crate) fn capture_graph_no_warmup<F, E>(
+    cuda: &Cuda,
+    launch_sequence: &mut F,
+) -> Result<CudaGraphExec, String>
+where
+    F: FnMut(&Cuda) -> Result<(), E>,
+    E: fmt::Display,
+{
+    capture_only(cuda, launch_sequence)
 }

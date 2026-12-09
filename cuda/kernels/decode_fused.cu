@@ -161,8 +161,8 @@ __global__ void df_qk_prep_kernel(
     float *__restrict__ q_out, float *__restrict__ k_out,
     const float *__restrict__ q_bias, const float *__restrict__ k_bias,
     const float *__restrict__ q_w, const float *__restrict__ k_w,
-    const double *__restrict__ inv_freq, int pos, float rope_scale,
-    int head_dim, int half, int n_heads_q, float eps) {
+    const double *__restrict__ inv_freq, const int *pos_ptr, int pos,
+    float rope_scale, int head_dim, int half, int n_heads_q, float eps) {
   __shared__ float red[256];
   const int tid = threadIdx.x;
   const int head = blockIdx.x;
@@ -203,10 +203,11 @@ __global__ void df_qk_prep_kernel(
 
   if (half > 0) {
     __syncthreads();
+    const int pos_val = pos_ptr ? *pos_ptr : pos;
     float *xh = dst + base;
     for (int i = tid; i < half; i += blockDim.x) {
       float c, s;
-      rope_sincosf(static_cast<double>(pos), inv_freq[i], &s, &c);
+      rope_sincosf(static_cast<double>(pos_val), inv_freq[i], &s, &c);
       c *= rope_scale;
       s *= rope_scale;
       const float x0 = xh[i];
@@ -257,13 +258,14 @@ __global__ void df_embed_gather_kernel(float *__restrict__ out,
                                        const void *__restrict__ data,
                                        const void *__restrict__ scales,
                                        const void *__restrict__ sub_scales,
-                                       int format, int row, int cols,
-                                       int stride, int blocks_per_row,
+                                       int format, const int *row_ptr, int row,
+                                       int cols, int stride, int blocks_per_row,
                                        float multiplier, float mu_p) {
   const int col = blockIdx.x * blockDim.x + threadIdx.x;
   if (col >= cols)
     return;
-  const size_t r = static_cast<size_t>(row);
+  const int r_val = row_ptr ? *row_ptr : row;
+  const size_t r = static_cast<size_t>(r_val);
   const int block = col >> 5;
   const int in_block = col & 31;
   float v;
@@ -298,6 +300,39 @@ __global__ void df_embed_gather_kernel(float *__restrict__ out,
   if (mu_p != 1.0f)
     v = __fmul_rn(v, mu_p);
   out[col] = v;
+}
+
+static int launch_decode_qk_prep(
+    const float *q_in, const float *k_in, float *q_out, float *k_out,
+    const float *q_bias, const float *k_bias, const float *q_w,
+    const float *k_w, const double *inv_freq, const int *pos_ptr, int pos,
+    float rope_scale, int head_dim, int half, int n_heads_q, int n_heads_k,
+    float eps, cudaStream_t stream) {
+  if (!q_in || !q_out || head_dim <= 0 || n_heads_q <= 0 || n_heads_k < 0 ||
+      half < 0 || half * 2 > head_dim || (half > 0 && !inv_freq) ||
+      (n_heads_k > 0 && (!k_in || !k_out)))
+    return cudaErrorInvalidValue;
+  if (rope_scale == 0.0f)
+    rope_scale = 1.0f;
+  const int threads = df_norm_threads(head_dim);
+  df_qk_prep_kernel<<<static_cast<unsigned>(n_heads_q + n_heads_k), threads, 0,
+                      stream>>>(q_in, k_in, q_out, k_out, q_bias, k_bias, q_w,
+                                k_w, inv_freq, pos_ptr, pos, rope_scale,
+                                head_dim, half, n_heads_q, eps);
+  return static_cast<int>(cudaGetLastError());
+}
+
+static int launch_decode_embed_gather(
+    float *out, const void *data, const void *scales, const void *sub_scales,
+    int format, const int *row_ptr, int row, int cols, int stride,
+    int blocks_per_row, float multiplier, float mu_p, cudaStream_t stream) {
+  if (!out || !data || (!row_ptr && row < 0) || cols <= 0 || format < 0 ||
+      format > 3 || (format >= 2 && !scales) || (format == 3 && !sub_scales))
+    return cudaErrorInvalidValue;
+  df_embed_gather_kernel<<<(cols + 255) / 256, 256, 0, stream>>>(
+      out, data, scales, sub_scales, format, row_ptr, row, cols, stride,
+      blocks_per_row, multiplier, mu_p);
+  return static_cast<int>(cudaGetLastError());
 }
 
 extern "C" {
@@ -342,18 +377,24 @@ int mantleCudaDecodeQkPrep(const float *q_in, const float *k_in, float *q_out,
                            float rope_scale, int head_dim, int half,
                            int n_heads_q, int n_heads_k, float eps,
                            cudaStream_t stream) {
-  if (!q_in || !q_out || head_dim <= 0 || n_heads_q <= 0 || n_heads_k < 0 ||
-      half < 0 || half * 2 > head_dim || (half > 0 && !inv_freq) ||
-      (n_heads_k > 0 && (!k_in || !k_out)))
+  return launch_decode_qk_prep(q_in, k_in, q_out, k_out, q_bias, k_bias, q_w,
+                               k_w, inv_freq, nullptr, pos, rope_scale,
+                               head_dim, half, n_heads_q, n_heads_k, eps,
+                               stream);
+}
+
+int mantleCudaDecodeQkPrepDev(const float *q_in, const float *k_in,
+                              float *q_out, float *k_out, const float *q_bias,
+                              const float *k_bias, const float *q_w,
+                              const float *k_w, const double *inv_freq,
+                              const int *pos_ptr, float rope_scale,
+                              int head_dim, int half, int n_heads_q,
+                              int n_heads_k, float eps, cudaStream_t stream) {
+  if (!pos_ptr)
     return cudaErrorInvalidValue;
-  if (rope_scale == 0.0f)
-    rope_scale = 1.0f;
-  const int threads = df_norm_threads(head_dim);
-  df_qk_prep_kernel<<<static_cast<unsigned>(n_heads_q + n_heads_k), threads, 0,
-                      stream>>>(q_in, k_in, q_out, k_out, q_bias, k_bias, q_w,
-                                k_w, inv_freq, pos, rope_scale, head_dim, half,
-                                n_heads_q, eps);
-  return static_cast<int>(cudaGetLastError());
+  return launch_decode_qk_prep(q_in, k_in, q_out, k_out, q_bias, k_bias, q_w,
+                               k_w, inv_freq, pos_ptr, 0, rope_scale, head_dim,
+                               half, n_heads_q, n_heads_k, eps, stream);
 }
 
 int mantleCudaDecodeActMulQuant(const float *gate, const float *up, float *out,
@@ -374,13 +415,22 @@ int mantleCudaDecodeEmbedGather(float *out, const void *data,
                                 int format, int row, int cols, int stride,
                                 int blocks_per_row, float multiplier,
                                 float mu_p, cudaStream_t stream) {
-  if (!out || !data || row < 0 || cols <= 0 || format < 0 || format > 3 ||
-      (format >= 2 && !scales) || (format == 3 && !sub_scales))
+  return launch_decode_embed_gather(out, data, scales, sub_scales, format,
+                                    nullptr, row, cols, stride, blocks_per_row,
+                                    multiplier, mu_p, stream);
+}
+
+int mantleCudaDecodeEmbedGatherDev(float *out, const void *data,
+                                   const void *scales, const void *sub_scales,
+                                   int format, const int *row_ptr, int cols,
+                                   int stride, int blocks_per_row,
+                                   float multiplier, float mu_p,
+                                   cudaStream_t stream) {
+  if (!row_ptr)
     return cudaErrorInvalidValue;
-  df_embed_gather_kernel<<<(cols + 255) / 256, 256, 0, stream>>>(
-      out, data, scales, sub_scales, format, row, cols, stride, blocks_per_row,
-      multiplier, mu_p);
-  return static_cast<int>(cudaGetLastError());
+  return launch_decode_embed_gather(out, data, scales, sub_scales, format,
+                                    row_ptr, 0, cols, stride, blocks_per_row,
+                                    multiplier, mu_p, stream);
 }
 
 } // extern "C"

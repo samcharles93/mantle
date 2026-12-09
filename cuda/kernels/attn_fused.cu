@@ -251,17 +251,43 @@ __global__ void store_kv_pair_f16_kernel(
     uint16_t* __restrict__ v_cache,
     const float* __restrict__ k_src,
     const float* __restrict__ v_src,
+    const int* pos_ptr,
+    int cache_len,
     int cache_pos,
     int kv_stride)
 {
   uint16_t* cache = (blockIdx.x == 0) ? k_cache : v_cache;
   const float* src = (blockIdx.x == 0) ? k_src : v_src;
   const int tid = threadIdx.x;
-  uint16_t* dst = cache + (size_t)cache_pos * (size_t)kv_stride;
+  const int slot = pos_ptr ? (*pos_ptr % cache_len) : cache_pos;
+  uint16_t* dst = cache + (size_t)slot * (size_t)kv_stride;
   for (size_t i = tid; i < (size_t)kv_stride; i += blockDim.x) {
     __half h = __float2half(src[i]);
     dst[i] = __half_as_ushort(h);
   }
+}
+
+static __host__ int launch_store_kv_pairs_f16(
+    uint16_t* k_cache,
+    uint16_t* v_cache,
+    const float* k_src,
+    const float* v_src,
+    const int* pos_ptr,
+    int cache_len,
+    int cache_pos,
+    int kv_stride,
+    cudaStream_t stream)
+{
+  if (!k_cache || !v_cache || !k_src || !v_src || kv_stride <= 0 ||
+      (pos_ptr ? cache_len <= 0 : cache_pos < 0)) {
+    return cudaErrorInvalidValue;
+  }
+  int block = 256;
+  if (kv_stride < 256) block = 128;
+  if (kv_stride < 128) block = 64;
+  store_kv_pair_f16_kernel<<<2, block, 0, stream>>>(
+      k_cache, v_cache, k_src, v_src, pos_ptr, cache_len, cache_pos, kv_stride);
+  return cudaGetLastError();
 }
 
 __host__ int mantleCudaStoreKVPairsF16(
@@ -273,15 +299,25 @@ __host__ int mantleCudaStoreKVPairsF16(
     int kv_stride,
     cudaStream_t stream)
 {
-  if (!k_cache || !v_cache || !k_src || !v_src || cache_pos < 0 || kv_stride <= 0) {
+  return launch_store_kv_pairs_f16(
+      k_cache, v_cache, k_src, v_src, nullptr, 1, cache_pos, kv_stride, stream);
+}
+
+__host__ int mantleCudaStoreKVPairsF16Dev(
+    uint16_t* k_cache,
+    uint16_t* v_cache,
+    const float* k_src,
+    const float* v_src,
+    const int* pos_ptr,
+    int cache_len,
+    int kv_stride,
+    cudaStream_t stream)
+{
+  if (!pos_ptr) {
     return cudaErrorInvalidValue;
   }
-  int block = 256;
-  if (kv_stride < 256) block = 128;
-  if (kv_stride < 128) block = 64;
-  store_kv_pair_f16_kernel<<<2, block, 0, stream>>>(
-      k_cache, v_cache, k_src, v_src, cache_pos, kv_stride);
-  return cudaGetLastError();
+  return launch_store_kv_pairs_f16(
+      k_cache, v_cache, k_src, v_src, pos_ptr, cache_len, 0, kv_stride, stream);
 }
 
 // One launch quantizes and stores both the K and V q8 rows (grid = 2:
@@ -295,6 +331,8 @@ __global__ void store_kv_pair_q8_row_broadcast_kernel(
     float* __restrict__ v_scales,
     const float* __restrict__ k_src,
     const float* __restrict__ v_src,
+    const int* pos_ptr,
+    int cache_len,
     int cache_pos,
     int kv_stride,
     int blocks_per_row)
@@ -305,11 +343,37 @@ __global__ void store_kv_pair_q8_row_broadcast_kernel(
 
   const int lane = threadIdx.x & 31;
   const int warps = blockDim.x >> 5;
-  int8_t* qdst = q_cache + (size_t)cache_pos * (size_t)kv_stride;
-  float* sdst = scales + (size_t)cache_pos * (size_t)blocks_per_row;
+  const int slot = pos_ptr ? (*pos_ptr % cache_len) : cache_pos;
+  int8_t* qdst = q_cache + (size_t)slot * (size_t)kv_stride;
+  float* sdst = scales + (size_t)slot * (size_t)blocks_per_row;
   for (int block = threadIdx.x >> 5; block < blocks_per_row; block += warps) {
     quantize_block_q8(qdst, sdst, src, block, kv_stride, lane);
   }
+}
+
+static __host__ int launch_store_kv_pairs_q8_row_broadcast(
+    int8_t* k_q_cache,
+    float* k_scales,
+    int8_t* v_q_cache,
+    float* v_scales,
+    const float* k_src,
+    const float* v_src,
+    const int* pos_ptr,
+    int cache_len,
+    int cache_pos,
+    int kv_stride,
+    int blocks_per_row,
+    cudaStream_t stream)
+{
+  if (!k_q_cache || !k_scales || !v_q_cache || !v_scales || !k_src || !v_src ||
+      kv_stride <= 0 || blocks_per_row <= 0 ||
+      (pos_ptr ? cache_len <= 0 : cache_pos < 0)) {
+    return cudaErrorInvalidValue;
+  }
+  store_kv_pair_q8_row_broadcast_kernel<<<2, 256, 0, stream>>>(
+      k_q_cache, k_scales, v_q_cache, v_scales, k_src, v_src,
+      pos_ptr, cache_len, cache_pos, kv_stride, blocks_per_row);
+  return cudaGetLastError();
 }
 
 __host__ int mantleCudaStoreKVPairsQ8RowBroadcast(
@@ -324,13 +388,30 @@ __host__ int mantleCudaStoreKVPairsQ8RowBroadcast(
     int blocks_per_row,
     cudaStream_t stream)
 {
-  if (!k_q_cache || !k_scales || !v_q_cache || !v_scales || !k_src || !v_src ||
-      cache_pos < 0 || kv_stride <= 0 || blocks_per_row <= 0) {
+  return launch_store_kv_pairs_q8_row_broadcast(
+      k_q_cache, k_scales, v_q_cache, v_scales, k_src, v_src,
+      nullptr, 1, cache_pos, kv_stride, blocks_per_row, stream);
+}
+
+__host__ int mantleCudaStoreKVPairsQ8RowBroadcastDev(
+    int8_t* k_q_cache,
+    float* k_scales,
+    int8_t* v_q_cache,
+    float* v_scales,
+    const float* k_src,
+    const float* v_src,
+    const int* pos_ptr,
+    int cache_len,
+    int kv_stride,
+    int blocks_per_row,
+    cudaStream_t stream)
+{
+  if (!pos_ptr) {
     return cudaErrorInvalidValue;
   }
-  store_kv_pair_q8_row_broadcast_kernel<<<2, 256, 0, stream>>>(
-      k_q_cache, k_scales, v_q_cache, v_scales, k_src, v_src, cache_pos, kv_stride, blocks_per_row);
-  return cudaGetLastError();
+  return launch_store_kv_pairs_q8_row_broadcast(
+      k_q_cache, k_scales, v_q_cache, v_scales, k_src, v_src,
+      pos_ptr, cache_len, 0, kv_stride, blocks_per_row, stream);
 }
 
 // Rows row0..n_rows of K and V into a q8 cache in one launch, one block per

@@ -713,6 +713,28 @@ impl DeviceBuffer {
     }
 
     /// Copies `data` into the first `data.len()` `i32` elements of the buffer
+    /// on `cuda`'s stream without synchronizing.
+    pub fn upload_i32_async(&self, cuda: &Cuda, data: &[i32]) -> Result<(), CudaError> {
+        const OP: &str = "cudaMemcpyAsync (H2D i32 async)";
+        if self.dtype != DType::I32 {
+            return Err(CudaError::invalid(OP, "buffer must be I32"));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.require_len(data.len(), OP)?;
+        let bytes = data
+            .len()
+            .checked_mul(4)
+            .ok_or_else(|| CudaError::invalid(OP, "i32 byte length overflows usize"))?;
+        // SAFETY: `data` holds `data.len()` initialized i32 values (`bytes`
+        // readable bytes) and small pageable H2D transfers are staged by CUDA
+        // before returning.
+        let raw = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), bytes) };
+        self.upload_bytes_at(cuda, 0, raw)
+    }
+
+    /// Copies `data` into the first `data.len()` `i32` elements of the buffer
     /// and waits for the transfer.
     pub fn upload_i32_prefix(&self, cuda: &Cuda, data: &[i32]) -> Result<(), CudaError> {
         const OP: &str = "cudaMemcpyAsync (H2D prefix)";
@@ -1039,6 +1061,17 @@ impl DeviceBuffer {
 
     pub(crate) fn i32_const(&self, operation: &'static str) -> Result<*const i32, CudaError> {
         Ok(self.typed_ptr(DType::I32, operation)?.cast_const().cast())
+    }
+
+    pub(crate) fn i32_const_at(
+        &self,
+        operation: &'static str,
+        index: usize,
+    ) -> Result<*const i32, CudaError> {
+        self.require_len(index + 1, operation)?;
+        let base = self.i32_const(operation)?;
+        // SAFETY: `index < self.len` is checked above.
+        Ok(unsafe { base.add(index) })
     }
 
     pub(crate) fn u64_ptr(&self, operation: &'static str) -> Result<*mut u64, CudaError> {

@@ -372,13 +372,14 @@ __global__ void log_scale_positions_f32_kernel(
     const float* src,
     int width,
     int n_tokens,
+    const int* pos_ptr,
     int start_pos,
     float alpha,
     int floor_pos
 ) {
     int t = blockIdx.x;
     if (t >= n_tokens) return;
-    int pos = start_pos + t;
+    int pos = (pos_ptr ? *pos_ptr : start_pos) + t;
     float ratio = fmaxf((float)(pos + 1) / (float)floor_pos, 1.0f);
     float scale = 1.0f + alpha * logf(ratio);
 
@@ -552,6 +553,26 @@ int mantleCudaL2ClipHeadwiseF32(
     return cudaGetLastError();
 }
 
+static int launch_log_scale_positions(
+    float* dst,
+    const float* src,
+    int width,
+    int n_tokens,
+    const int* pos_ptr,
+    int start_pos,
+    float alpha,
+    int floor_pos,
+    cudaStream_t stream
+) {
+    if (!dst || !src || width <= 0 || n_tokens <= 0 || floor_pos <= 0 ||
+        (!pos_ptr && start_pos < 0)) {
+        return cudaErrorInvalidValue;
+    }
+    log_scale_positions_f32_kernel<<<n_tokens, 256, 0, stream>>>(
+        dst, src, width, n_tokens, pos_ptr, start_pos, alpha, floor_pos);
+    return cudaGetLastError();
+}
+
 int mantleCudaLogScalePositionsF32(
     float* dst,
     const float* src,
@@ -562,12 +583,25 @@ int mantleCudaLogScalePositionsF32(
     int floor_pos,
     cudaStream_t stream
 ) {
-    if (!dst || !src || width <= 0 || n_tokens <= 0 || floor_pos <= 0) {
+    return launch_log_scale_positions(
+        dst, src, width, n_tokens, nullptr, start_pos, alpha, floor_pos, stream);
+}
+
+int mantleCudaLogScalePositionsF32Dev(
+    float* dst,
+    const float* src,
+    int width,
+    int n_tokens,
+    const int* pos_ptr,
+    float alpha,
+    int floor_pos,
+    cudaStream_t stream
+) {
+    if (!pos_ptr) {
         return cudaErrorInvalidValue;
     }
-    log_scale_positions_f32_kernel<<<n_tokens, 256, 0, stream>>>(
-        dst, src, width, n_tokens, start_pos, alpha, floor_pos);
-    return cudaGetLastError();
+    return launch_log_scale_positions(
+        dst, src, width, n_tokens, pos_ptr, 0, alpha, floor_pos, stream);
 }
 
 int mantleCudaRMS0HeadwiseF32(

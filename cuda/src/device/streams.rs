@@ -6,12 +6,13 @@ use mantle_engine::runtime::{HeadInput, Instance, NgramEmbedding, Residual, Stre
 
 use super::prefill::{Gemm, GemmScratch};
 use super::{
-    Blas, Cuda, DeviceBuffer, DeviceError, DeviceFfn, DeviceLayer, GraphCache, Int8Decode,
-    PhaseScope, Resident, Scratch, WeightCache, attn_quantised_width, check_weight_shape,
-    ffn_quantised_width, host_embedding_row, lm_head_quantised_width, matvec_selected,
-    matvec_selected_ready, quantised_width, require_device_embedding, require_device_weight,
-    run_attention, run_delta_net, run_ffn, run_shortconv, shape, try_dp4a_group, unsupported,
-    upload_values, upload_weight,
+    Blas, Cuda, DeviceBuffer, DeviceError, DeviceFfn, DeviceKv, DeviceLayer, GraphCache,
+    Int8Decode, PhaseScope, Resident, Scratch, SegmentGraphKey, WeightCache,
+    attention_chunk_counts, attention_would_overflow_ring, attn_quantised_width,
+    check_weight_shape, ffn_quantised_width, host_embedding_row, lm_head_quantised_width,
+    matvec_selected, matvec_selected_ready, quantised_width, require_device_embedding,
+    require_device_weight, run_attention, run_delta_net, run_ffn, run_shortconv, shape,
+    try_dp4a_group, unsupported, upload_values, upload_weight,
 };
 use crate::nvtx::{self, nvtx_range};
 use crate::profile::{Cost, Op, span};
@@ -87,6 +88,7 @@ pub(super) struct DeviceNgramEmbedding {
     pub(super) inner: NgramEmbedding,
     pub(super) row_ids: Vec<i64>,
     pub(super) host_rows: Vec<f32>,
+    pub(super) device_row: DeviceBuffer,
     pub(super) key_proj: Resident,
     pub(super) value_proj: Resident,
     pub(super) norm_key: DeviceBuffer,
@@ -101,7 +103,8 @@ pub(super) struct DeviceNgramEmbedding {
 
 impl DeviceNgramEmbedding {
     pub(super) fn aux_byte_len(&self) -> usize {
-        self.norm_key.byte_len()
+        self.device_row.byte_len()
+            + self.norm_key.byte_len()
             + self.norm_query.byte_len()
             + self.norm_conv.byte_len()
             + self.conv_kernel.byte_len()
@@ -443,6 +446,8 @@ pub(super) fn planned_stream_aux_bytes(instance: &Instance) -> Result<(usize, us
             add(ffn.norm.len())?;
         }
         if let Some(block) = &layer.ngram_embed {
+            let heads = (block.ngram_size - 1) * block.heads_per_ngram;
+            add(heads * block.head_dim)?;
             add(block.norm_key.len())?;
             add(block.norm_query.len())?;
             add(block.norm_conv.len())?;
@@ -488,6 +493,7 @@ pub(super) fn upload_ngram(
     Ok(DeviceNgramEmbedding {
         row_ids: Vec::with_capacity(heads),
         host_rows: vec![0.0; embed_width],
+        device_row: cuda.alloc_f32(embed_width)?,
         key_proj: upload_weight(cuda, &block.key_proj, cache)?,
         value_proj: upload_weight(cuda, &block.value_proj, cache)?,
         norm_key: upload_values(cuda, &block.norm_key)?,
@@ -790,13 +796,33 @@ fn finish_ngram_embed(
     Ok(())
 }
 
+/// Gathers and asynchronously uploads the per-layer n-gram embedding rows
+/// for `token` across all stream layers before launching a graphed or direct
+/// layer sequence.
+pub(super) fn prepare_ngram_rows(
+    cuda: &Cuda,
+    layers: &mut [DeviceLayer],
+    token: u32,
+) -> Result<(), DeviceError> {
+    for layer in layers {
+        let Some(ngram) = &mut layer.ngram_embed else {
+            continue;
+        };
+        let mut host_rows = std::mem::take(&mut ngram.host_rows);
+        let gather_result = gather_ngram_rows(ngram, &[token], &mut host_rows);
+        ngram.host_rows = host_rows;
+        gather_result?;
+        ngram.device_row.upload_f32_at(cuda, 0, &ngram.host_rows)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_ngram_embed(
     cuda: &Cuda,
     blas: &Blas,
     ngram: &mut DeviceNgramEmbedding,
     ss: &mut StreamScratch,
-    token: u32,
     hidden: usize,
     eps: f32,
     mode: Int8Decode,
@@ -804,22 +830,16 @@ fn run_ngram_embed(
     x_quant: &mut DeviceBuffer,
     x_scale: &mut DeviceBuffer,
 ) -> Result<(), DeviceError> {
-    let mut host_rows = std::mem::take(&mut ngram.host_rows);
-    gather_ngram_rows(ngram, &[token], &mut host_rows)?;
-    ngram.host_rows = host_rows;
-    let (Some(ngram_rows), Some(ngram_key), Some(ngram_value)) =
-        (&mut ss.ngram_rows, &mut ss.ngram_key, &mut ss.ngram_value)
-    else {
+    let (Some(ngram_key), Some(ngram_value)) = (&mut ss.ngram_key, &mut ss.ngram_value) else {
         return Err(shape("ngram", "missing n-gram device scratch"));
     };
-    ngram_rows.upload_f32_at(cuda, 0, &ngram.host_rows)?;
     matvec_selected(
         cuda,
         blas,
         mode,
         &ngram.key_proj,
         ngram_key,
-        ngram_rows,
+        &ngram.device_row,
         bf16_act,
         x_quant,
         x_scale,
@@ -830,7 +850,7 @@ fn run_ngram_embed(
         mode,
         &ngram.value_proj,
         ngram_value,
-        ngram_rows,
+        &ngram.device_row,
         bf16_act,
         x_quant,
         x_scale,
@@ -877,46 +897,50 @@ pub(super) fn run_ngram_embed_batch(
     finish_ngram_embed(gemm.cuda, ngram, ss, hidden, eps, n)
 }
 
+/// Whether `layer`'s QSA attention is currently sparse (`complete_blocks > keep`)
+/// at `pos` and therefore runs host-driven Top-K indexing.
+pub(super) fn layer_is_qsa_sparse(layer: &DeviceLayer, pos: usize) -> bool {
+    layer
+        .attention
+        .as_ref()
+        .and_then(|attn| attn.qsa_indexer.as_ref())
+        .is_some_and(|qsa| (pos + 1) / qsa.compress_ratio > qsa.budget / qsa.compress_ratio)
+}
+
+fn layer_segment_graphable(layer: &DeviceLayer, kv: &[Option<DeviceKv>], pos: usize) -> bool {
+    !matches!(layer.ffn, DeviceFfn::HostRouted(_))
+        && !layer_is_qsa_sparse(layer, pos)
+        && !attention_would_overflow_ring(layer, kv, pos)
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_stream_decoder_layers(
+fn run_stream_layer_range(
     cuda: &Cuda,
     blas: &Blas,
     layers: &mut [DeviceLayer],
-    kv: &mut [Option<super::DeviceKv>],
+    start_index: usize,
+    kv: &mut [Option<DeviceKv>],
     scratch: &mut Scratch,
-    head_mixer: &DeviceStreamMixer,
-    output: &Resident,
-    token: u32,
     pos: usize,
     hidden: usize,
-    vocab: usize,
     rms_epsilon: f32,
-    lm_head_multiplier: f32,
-    final_logit_softcap: f32,
     attn_logit_softcap: f32,
     int8_decode: Int8Decode,
-    graphs: &mut GraphCache,
+    dev_meta: Option<&DeviceBuffer>,
+    mut graphs: Option<&mut GraphCache>,
     mut taps: Option<&mut Vec<Vec<f32>>>,
 ) -> Result<(), DeviceError> {
-    let streams = head_mixer.streams;
+    let streams = scratch
+        .streams
+        .as_ref()
+        .ok_or_else(|| shape("streams", "missing stream scratch"))?
+        .state
+        .len()
+        / hidden;
     let stream_width = streams * hidden;
-    {
-        let ss = scratch
-            .streams
-            .as_mut()
-            .ok_or_else(|| shape("streams", "missing stream scratch"))?;
-        repeat_streams(cuda, &mut ss.state, &scratch.x, hidden, streams)?;
-        if let Some(taps) = taps.as_deref_mut() {
-            let mut row = vec![0.0; stream_width];
-            ss.state.download(cuda, &mut row)?;
-            taps.push(row);
-        }
-    }
 
-    let _token = PhaseScope::new(cuda, super::Phase::Token);
-    let _decode = nvtx_range!("decode token");
-
-    for (index, layer) in layers.iter_mut().enumerate() {
+    for (offset, layer) in layers.iter_mut().enumerate() {
+        let index = start_index + offset;
         nvtx::set_layer(index);
         let _layer = nvtx_range!("L{index} stream layer [1 row]");
         let DeviceResidual::Streams {
@@ -943,7 +967,6 @@ pub(super) fn run_stream_decoder_layers(
                 blas,
                 ngram,
                 ss,
-                token,
                 hidden,
                 rms_epsilon,
                 int8_decode,
@@ -1013,6 +1036,7 @@ pub(super) fn run_stream_decoder_layers(
                 attention,
                 cache,
                 pos,
+                dev_meta,
                 rms_epsilon,
                 attn_logit_softcap,
                 attention.head_count,
@@ -1092,7 +1116,7 @@ pub(super) fn run_stream_decoder_layers(
                     &scratch.norm,
                     &mut scratch.proj,
                     pre_quant,
-                    Some(graphs),
+                    graphs.as_deref_mut(),
                 )?;
                 ran_routed = true;
             }
@@ -1107,7 +1131,7 @@ pub(super) fn run_stream_decoder_layers(
                 hidden,
                 int8_decode,
                 ffn_ready,
-                Some(graphs),
+                graphs.as_deref_mut(),
             )?;
         }
 
@@ -1137,6 +1161,139 @@ pub(super) fn run_stream_decoder_layers(
                 taps.push(row);
             }
         }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_stream_decoder_layers_inner(
+    cuda: &Cuda,
+    blas: &Blas,
+    layers: &mut [DeviceLayer],
+    kv: &mut [Option<DeviceKv>],
+    scratch: &mut Scratch,
+    step_meta: &DeviceBuffer,
+    head_mixer: &DeviceStreamMixer,
+    output: &Resident,
+    token: u32,
+    pos: usize,
+    hidden: usize,
+    vocab: usize,
+    rms_epsilon: f32,
+    lm_head_multiplier: f32,
+    final_logit_softcap: f32,
+    attn_logit_softcap: f32,
+    int8_decode: Int8Decode,
+    dev_meta: Option<&DeviceBuffer>,
+    graphs: Option<&mut GraphCache>,
+    prepared_ngram: bool,
+    mut taps: Option<&mut Vec<Vec<f32>>>,
+) -> Result<(), DeviceError> {
+    if !prepared_ngram {
+        prepare_ngram_rows(cuda, layers, token)?;
+    }
+
+    let streams = head_mixer.streams;
+    let stream_width = streams * hidden;
+    {
+        let ss = scratch
+            .streams
+            .as_mut()
+            .ok_or_else(|| shape("streams", "missing stream scratch"))?;
+        repeat_streams(cuda, &mut ss.state, &scratch.x, hidden, streams)?;
+        if let Some(taps) = taps.as_deref_mut() {
+            let mut row = vec![0.0; stream_width];
+            ss.state.download(cuda, &mut row)?;
+            taps.push(row);
+        }
+    }
+
+    let _token = PhaseScope::new(cuda, super::Phase::Token);
+    let _decode = nvtx_range!("decode token");
+
+    let use_segments = dev_meta.is_none()
+        && taps.is_none()
+        && cuda.profile_handle().is_none()
+        && !mantle_engine::profile::enabled()
+        && graphs.as_deref().is_some_and(GraphCache::segment_enabled);
+
+    if use_segments {
+        let tok_i32 = i32::try_from(token)
+            .map_err(|_| shape("step_meta", format!("token {token} exceeds i32")))?;
+        let pos_i32 =
+            i32::try_from(pos).map_err(|_| shape("step_meta", format!("pos {pos} exceeds i32")))?;
+        step_meta.upload_i32_async(cuda, &[tok_i32, pos_i32])?;
+
+        let graphs_ref = graphs.expect("checked above");
+        let mut idx = 0usize;
+        while idx < layers.len() {
+            if !layer_segment_graphable(&layers[idx], kv, pos) {
+                run_stream_layer_range(
+                    cuda,
+                    blas,
+                    &mut layers[idx..idx + 1],
+                    idx,
+                    kv,
+                    scratch,
+                    pos,
+                    hidden,
+                    rms_epsilon,
+                    attn_logit_softcap,
+                    int8_decode,
+                    None,
+                    Some(graphs_ref),
+                    None,
+                )?;
+                idx += 1;
+                continue;
+            }
+            let mut end = idx + 1;
+            while end < layers.len() && layer_segment_graphable(&layers[end], kv, pos) {
+                end += 1;
+            }
+            let key = SegmentGraphKey {
+                start: idx,
+                end,
+                mode: int8_decode,
+                chunk_counts: attention_chunk_counts(&layers[idx..end], pos, cuda.sm_count()),
+            };
+            graphs_ref.run_segment(cuda, key, |cuda| {
+                run_stream_layer_range(
+                    cuda,
+                    blas,
+                    &mut layers[idx..end],
+                    idx,
+                    kv,
+                    scratch,
+                    pos,
+                    hidden,
+                    rms_epsilon,
+                    attn_logit_softcap,
+                    int8_decode,
+                    Some(step_meta),
+                    None,
+                    None,
+                )
+            })?;
+            idx = end;
+        }
+    } else {
+        run_stream_layer_range(
+            cuda,
+            blas,
+            layers,
+            0,
+            kv,
+            scratch,
+            pos,
+            hidden,
+            rms_epsilon,
+            attn_logit_softcap,
+            int8_decode,
+            dev_meta,
+            graphs,
+            taps,
+        )?;
     }
 
     let lm_ready = {
