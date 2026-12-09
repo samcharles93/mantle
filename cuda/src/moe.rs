@@ -3960,4 +3960,605 @@ mod tests {
             assert!(rel < 1e-5, "chunked native tok={tok}: residual {rel:.2e}");
         }
     }
+
+    #[test]
+    fn routed_table_ffn_multi_row_and_halfwarp_paths_match_cpu() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("skip: no CUDA device");
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let blas = Blas::new(&cuda).expect("cublas");
+
+        let experts = 4usize;
+        // 1. Multiple-of-32 cols against CPU `moe_block` (CPU quant matvec
+        //    requires `cols % 32 == 0`), exercising `kRows = 2` on both
+        //    `gate_up` and `down`, half-warp (`bpr <= 16`), general multi-row
+        //    (`bpr > 16`), odd `top_k`, `top_k = 1`, mixed nq4+tq, and `accumulate`.
+        let cases = [
+            // (label, hidden, width, top_k, separate, tq, accumulate)
+            (
+                "sep bpr16 odd-topk mix",
+                544usize,
+                512usize,
+                3usize,
+                true,
+                false,
+                true,
+            ),
+            ("sep 288x512", 512, 288, 2, true, false, false),
+            ("stk tq bpr16 even-topk", 544, 512, 4, false, true, false),
+            (
+                "stk nq4 bpr18 general-multi",
+                544,
+                576,
+                2,
+                false,
+                false,
+                true,
+            ),
+            ("stk nq4 topk1 fallback", 544, 512, 1, false, false, false),
+        ];
+
+        for (label, hidden, width, top_k, separate, tq, accumulate) in cases {
+            let router = synthetic_f32(experts, hidden);
+            let router_bytes: Vec<u8> = router.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let bias = [0.25f32, -0.1, 0.3, -0.2];
+            let x: Vec<f32> = (0..hidden)
+                .map(|i| ((i % 23) as f32 * 0.09 - 1.0).sin() * 0.75)
+                .collect();
+            let wrong_x: Vec<f32> = x.iter().map(|v| -v * 0.65 + 0.12).collect();
+
+            let (cpu_experts, dev_layout) = if separate {
+                let gates: Vec<Mat> = (0..experts)
+                    .map(|e| make_table_mat(width, hidden, e + 3, e % 2 == 1))
+                    .collect();
+                let ups: Vec<Mat> = (0..experts)
+                    .map(|e| make_table_mat(width, hidden, e + 17, false))
+                    .collect();
+                let downs: Vec<Mat> = (0..experts)
+                    .map(|e| make_table_mat(hidden, width, e + 31, e % 2 == 1))
+                    .collect();
+                let g_refs: Vec<&Mat> = gates.iter().collect();
+                let u_refs: Vec<&Mat> = ups.iter().collect();
+                let d_refs: Vec<&Mat> = downs.iter().collect();
+                let dev = TableExpertLayout::Separate {
+                    gate: TableExpertMatrix::from_separate(&cuda, &g_refs).expect("gate"),
+                    up: TableExpertMatrix::from_separate(&cuda, &u_refs).expect("up"),
+                    down: TableExpertMatrix::from_separate(&cuda, &d_refs).expect("down"),
+                };
+                let cpu = MoEExperts::Separate(
+                    (0..experts)
+                        .map(|e| mantle_engine::runtime::MoEExpert {
+                            gate: Weight::QuantRaw {
+                                name: format!("g{e}"),
+                                mat: gates[e].clone(),
+                            },
+                            up: Weight::QuantRaw {
+                                name: format!("u{e}"),
+                                mat: ups[e].clone(),
+                            },
+                            down: Weight::QuantRaw {
+                                name: format!("d{e}"),
+                                mat: downs[e].clone(),
+                            },
+                        })
+                        .collect(),
+                );
+                (cpu, dev)
+            } else {
+                let gu_mat = make_table_mat(experts * 2 * width, hidden, 53, tq);
+                let dn_mat = make_table_mat(experts * hidden, width, 79, tq);
+                let dev = TableExpertLayout::Stacked {
+                    gate_up: TableExpertMatrix::from_stacked(&cuda, &gu_mat, experts, 2 * width)
+                        .expect("gu"),
+                    down: TableExpertMatrix::from_stacked(&cuda, &dn_mat, experts, hidden)
+                        .expect("dn"),
+                    layout: TableGateUpLayout::Interleaved,
+                };
+                let cpu = MoEExperts::Stacked(Box::new(StackedExperts {
+                    gate_up: StackedMat::Quant(gu_mat),
+                    down: StackedMat::Quant(dn_mat),
+                    experts,
+                    intermediate: width,
+                    rows: mantle_engine::runtime::StackedRows::Interleaved,
+                }));
+                (cpu, dev)
+            };
+
+            let cpu_block = MoELayer {
+                router: Weight::Dense {
+                    name: "router".to_string(),
+                    mat: Mat::from_owned(experts, hidden, ModelDType::F32, router_bytes)
+                        .expect("router"),
+                },
+                expert_bias: LoadedVec {
+                    name: "bias".to_string(),
+                    dtype: ModelDType::F32,
+                    values: bias.to_vec(),
+                },
+                shared: None,
+                experts: cpu_experts,
+                activation: MoEActivation::Silu,
+                router_score: RouterScore::ExactSigmoid,
+                top_k,
+                route_scale: 1.25,
+                norm_eps: 1e-6,
+            };
+            let (_, cpu_out) = run_cpu_moe(&cpu_block, hidden, &x);
+            let pre: Vec<f32> = (0..hidden).map(|i| (i as f32) * 0.004 - 0.5).collect();
+            let want: Vec<f32> = if accumulate {
+                pre.iter().zip(&cpu_out).map(|(a, b)| a + b).collect()
+            } else {
+                cpu_out
+            };
+
+            let d_router = cuda.alloc_from(&router).expect("router");
+            let d_bias = cuda.alloc_from(&bias).expect("bias");
+            let d_x = cuda.alloc_from(&x).expect("x");
+            let d_wrong_x = cuda.alloc_from(&wrong_x).expect("wrong_x");
+            let mut d_out = if accumulate {
+                cuda.alloc_from(&pre).expect("pre")
+            } else {
+                cuda.alloc_from(&vec![999.0f32; hidden]).expect("dirty")
+            };
+            let mut d_wrong_out = if accumulate {
+                cuda.alloc_from(&pre).expect("pre wrong")
+            } else {
+                cuda.alloc_from(&vec![-999.0f32; hidden])
+                    .expect("dirty wrong")
+            };
+            let mut scratch =
+                TableRoutedScratch::new(&cuda, experts, top_k, width, hidden).expect("scratch");
+
+            routed_table_ffn(
+                &cuda,
+                &blas,
+                &d_x,
+                &d_router,
+                Some(&d_bias),
+                bias.len(),
+                &dev_layout,
+                top_k,
+                1.25,
+                1e-6,
+                RouterScore::ExactSigmoid,
+                RoutedActivation::Silu,
+                &mut scratch,
+                &mut d_out,
+                accumulate,
+            )
+            .expect("routed table ffn");
+            routed_table_ffn(
+                &cuda,
+                &blas,
+                &d_wrong_x,
+                &d_router,
+                Some(&d_bias),
+                bias.len(),
+                &dev_layout,
+                top_k,
+                1.25,
+                1e-6,
+                RouterScore::ExactSigmoid,
+                RoutedActivation::Silu,
+                &mut scratch,
+                &mut d_wrong_out,
+                accumulate,
+            )
+            .expect("routed table ffn wrong");
+
+            let mut got = vec![0.0f32; hidden];
+            let mut got_wrong = vec![0.0f32; hidden];
+            d_out.download(&cuda, &mut got).expect("dl");
+            d_wrong_out
+                .download(&cuda, &mut got_wrong)
+                .expect("dl wrong");
+            let rel = relative(&got, &want);
+            let wrong_rel = relative(&got_wrong, &want);
+            println!("table decode [{label}]: rel {rel:.2e}, wrong x {wrong_rel:.2e}");
+            assert!(rel < 5e-3, "{label}: residual {rel:.2e}");
+            assert!(
+                wrong_rel > 50.0 * rel.max(1e-5),
+                "{label}: insufficient discrimination ({rel:.2e} vs {wrong_rel:.2e})"
+            );
+        }
+
+        // 2. Odd `rows` and ragged-tail `cols % 32 != 0` (including `rem = 20 > 16`
+        //    in half-warp and `rem = 16` in `bpr > 16`) verified against the
+        //    batched grouped kernel (`n = 1`), covering odd-row tails on both
+        //    `gate_up` (`Separate` and `Stacked`) and `down`.
+        let ragged_cases = [
+            // (label, hidden, width, top_k, separate, tq, accumulate)
+            (
+                "sep odd-515 rem20 halfwarp",
+                515usize,
+                500usize,
+                3usize,
+                true,
+                false,
+                true,
+            ),
+            ("sep odd-513 odd-width-259", 513, 259, 2, true, false, false),
+            (
+                "stk tq odd-515 rem20 halfwarp",
+                515,
+                500,
+                4,
+                false,
+                true,
+                false,
+            ),
+            (
+                "stk nq4 odd-515 bpr18 rem16",
+                515,
+                560,
+                2,
+                false,
+                false,
+                true,
+            ),
+        ];
+        for (label, hidden, width, top_k, separate, tq, accumulate) in ragged_cases {
+            let router = synthetic_f32(experts, hidden);
+            let bias = [0.2f32, -0.15, 0.3, -0.05];
+            let x: Vec<f32> = (0..hidden)
+                .map(|i| ((i % 23) as f32 * 0.09 - 1.0).sin() * 0.75)
+                .collect();
+            let pre: Vec<f32> = (0..hidden).map(|i| (i as f32) * 0.004 - 0.5).collect();
+            let dev_layout = if separate {
+                let gates: Vec<Mat> = (0..experts)
+                    .map(|e| make_table_mat(width, hidden, e + 5, e % 2 == 1))
+                    .collect();
+                let ups: Vec<Mat> = (0..experts)
+                    .map(|e| make_table_mat(width, hidden, e + 19, false))
+                    .collect();
+                let downs: Vec<Mat> = (0..experts)
+                    .map(|e| make_table_mat(hidden, width, e + 37, e % 2 == 1))
+                    .collect();
+                let g_refs: Vec<&Mat> = gates.iter().collect();
+                let u_refs: Vec<&Mat> = ups.iter().collect();
+                let d_refs: Vec<&Mat> = downs.iter().collect();
+                TableExpertLayout::Separate {
+                    gate: TableExpertMatrix::from_separate(&cuda, &g_refs).expect("gate"),
+                    up: TableExpertMatrix::from_separate(&cuda, &u_refs).expect("up"),
+                    down: TableExpertMatrix::from_separate(&cuda, &d_refs).expect("down"),
+                }
+            } else {
+                let gu_mat = make_table_mat(experts * 2 * width, hidden, 61, tq);
+                let dn_mat = make_table_mat(experts * hidden, width, 83, tq);
+                TableExpertLayout::Stacked {
+                    gate_up: TableExpertMatrix::from_stacked(&cuda, &gu_mat, experts, 2 * width)
+                        .expect("gu"),
+                    down: TableExpertMatrix::from_stacked(&cuda, &dn_mat, experts, hidden)
+                        .expect("dn"),
+                    layout: TableGateUpLayout::Interleaved,
+                }
+            };
+            let d_router = cuda.alloc_from(&router).expect("router");
+            let d_bias = cuda.alloc_from(&bias).expect("bias");
+            let d_x = cuda.alloc_from(&x).expect("x");
+            let mut d_single = if accumulate {
+                cuda.alloc_from(&pre).expect("pre single")
+            } else {
+                cuda.alloc_from(&vec![999.0f32; hidden])
+                    .expect("dirty single")
+            };
+            let mut d_batch = if accumulate {
+                cuda.alloc_from(&pre).expect("pre batch")
+            } else {
+                cuda.alloc_from(&vec![-999.0f32; hidden])
+                    .expect("dirty batch")
+            };
+            let mut single_scratch =
+                TableRoutedScratch::new(&cuda, experts, top_k, width, hidden).expect("scratch");
+            let mut batch_scratch = TableRoutedBatchScratch::default();
+            routed_table_ffn(
+                &cuda,
+                &blas,
+                &d_x,
+                &d_router,
+                Some(&d_bias),
+                bias.len(),
+                &dev_layout,
+                top_k,
+                1.25,
+                1e-6,
+                RouterScore::ExactSigmoid,
+                RoutedActivation::Silu,
+                &mut single_scratch,
+                &mut d_single,
+                accumulate,
+            )
+            .expect("single ragged");
+            routed_table_ffn_batch(
+                &cuda,
+                &blas,
+                &d_x,
+                &d_router,
+                Some(&d_bias),
+                bias.len(),
+                &dev_layout,
+                top_k,
+                1.25,
+                1e-6,
+                RouterScore::ExactSigmoid,
+                RoutedActivation::Silu,
+                &mut batch_scratch,
+                &mut d_batch,
+                1,
+                accumulate,
+            )
+            .expect("batch ragged");
+            let mut got = vec![0.0f32; hidden];
+            let mut want = vec![0.0f32; hidden];
+            d_single.download(&cuda, &mut got).expect("dl single");
+            d_batch.download(&cuda, &mut want).expect("dl batch");
+            let rel = relative(&got, &want);
+            println!("table decode ragged [{label}]: single vs batch rel {rel:.2e}");
+            assert!(rel < 1e-5, "{label}: single vs batch residual {rel:.2e}");
+        }
+    }
+
+    #[test]
+    fn routed_ffn_multi_row_matches_cpu_for_nvfp4_and_mxfp8() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("skip: no CUDA device");
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let blas = Blas::new(&cuda).expect("cublas");
+
+        // Full routed_ffn at rows >= 512 (triggers kRows = 2 on both gate_up and down).
+        let experts = 4usize;
+        let top_k = 3usize;
+        let hidden = 512usize;
+        let width = 512usize;
+        let router = synthetic_f32(experts, hidden);
+        let router_bytes: Vec<u8> = router.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x: Vec<f32> = (0..hidden)
+            .map(|i| ((i % 23) as f32 * 0.09 - 1.0).sin() * 0.25)
+            .collect();
+        let d_router = cuda.alloc_from(&router).expect("router");
+        let d_x = cuda.alloc_from(&x).expect("x");
+
+        let nv_gu_codes: Vec<u8> = (0..experts * 2 * width * hidden / 2)
+            .map(|i| {
+                let hi =
+                    ((i.wrapping_mul(37) ^ (i >> 7).wrapping_mul(13) ^ (i >> 11) ^ 5) & 0x0F) as u8;
+                let lo =
+                    ((i.wrapping_mul(29) ^ (i >> 8).wrapping_mul(17) ^ (i >> 12) ^ 9) & 0x0F) as u8;
+                (hi << 4) | lo
+            })
+            .collect();
+        let nv_gu_scales: Vec<u8> = (0..experts * 2 * width * hidden / 16)
+            .map(|i| 0x24 + ((i * 5) % 8) as u8)
+            .collect();
+        let nv_gu_factors: Vec<f32> = (0..experts).map(|e| 0.5 - 0.05 * e as f32).collect();
+        let nv_gu_payload = mcf::encode_native_experts(
+            ExpertFormat::NvFp4,
+            &[experts as u64, (2 * width) as u64, hidden as u64],
+            &nv_gu_codes,
+            &nv_gu_scales,
+            Some(&nv_gu_factors),
+        )
+        .expect("nv gu");
+
+        let nv_dn_codes: Vec<u8> = (0..experts * hidden * width / 2)
+            .map(|i| {
+                let hi =
+                    ((i.wrapping_mul(41) ^ (i >> 7).wrapping_mul(19) ^ (i >> 11) ^ 3) & 0x0F) as u8;
+                let lo =
+                    ((i.wrapping_mul(31) ^ (i >> 8).wrapping_mul(23) ^ (i >> 12) ^ 7) & 0x0F) as u8;
+                (hi << 4) | lo
+            })
+            .collect();
+        let nv_dn_scales: Vec<u8> = (0..experts * hidden * width / 16)
+            .map(|i| 0x24 + ((i * 7) % 8) as u8)
+            .collect();
+        let nv_dn_factors: Vec<f32> = (0..experts).map(|e| 0.4 + 0.04 * e as f32).collect();
+        let nv_dn_payload = mcf::encode_native_experts(
+            ExpertFormat::NvFp4,
+            &[experts as u64, hidden as u64, width as u64],
+            &nv_dn_codes,
+            &nv_dn_scales,
+            Some(&nv_dn_factors),
+        )
+        .expect("nv dn");
+
+        let mx_gu_codes: Vec<u8> = (0..experts * 2 * width * hidden)
+            .map(|i| ((((i * 7) & 1) << 7) as u8) | (((i * 13 + 5) % 0x48) as u8))
+            .collect();
+        let mx_gu_scales: Vec<u8> = (0..experts * 2 * width * hidden / 32)
+            .map(|i| 124 + (i % 5) as u8)
+            .collect();
+        let mx_gu_payload = mcf::encode_native_experts(
+            ExpertFormat::MxFp8,
+            &[experts as u64, (2 * width) as u64, hidden as u64],
+            &mx_gu_codes,
+            &mx_gu_scales,
+            None,
+        )
+        .expect("mx gu");
+
+        let mx_dn_codes: Vec<u8> = (0..experts * hidden * width)
+            .map(|i| ((((i * 11 + 1) & 1) << 7) as u8) | (((i * 17 + 3) % 0x48) as u8))
+            .collect();
+        let mx_dn_scales: Vec<u8> = (0..experts * hidden * width / 32)
+            .map(|i| 123 + (i % 4) as u8)
+            .collect();
+        let mx_dn_payload = mcf::encode_native_experts(
+            ExpertFormat::MxFp8,
+            &[experts as u64, hidden as u64, width as u64],
+            &mx_dn_codes,
+            &mx_dn_scales,
+            None,
+        )
+        .expect("mx dn");
+
+        let mut scratch =
+            RoutedScratch::new(&cuda, experts, top_k, width, hidden).expect("scratch");
+        for (label, fmt, dt, gu_p, dn_p) in [
+            (
+                "nvfp4 512x512",
+                ExpertFormat::NvFp4,
+                ModelDType::NVFP4,
+                &nv_gu_payload,
+                &nv_dn_payload,
+            ),
+            (
+                "mxfp8 512x512",
+                ExpertFormat::MxFp8,
+                ModelDType::MXFP8,
+                &mx_gu_payload,
+                &mx_dn_payload,
+            ),
+        ] {
+            let cpu_block = MoELayer {
+                router: Weight::Dense {
+                    name: "router".to_string(),
+                    mat: Mat::from_owned(experts, hidden, ModelDType::F32, router_bytes.clone())
+                        .expect("router"),
+                },
+                expert_bias: LoadedVec {
+                    name: "bias".to_string(),
+                    dtype: ModelDType::F32,
+                    values: vec![0.0; experts],
+                },
+                shared: None,
+                experts: MoEExperts::Stacked(Box::new(StackedExperts {
+                    gate_up: StackedMat::Native(
+                        NativeExpertMat::from_owned(dt, [experts, 2 * width, hidden], gu_p.clone())
+                            .expect("cpu gu"),
+                    ),
+                    down: StackedMat::Native(
+                        NativeExpertMat::from_owned(dt, [experts, hidden, width], dn_p.clone())
+                            .expect("cpu dn"),
+                    ),
+                    experts,
+                    intermediate: width,
+                    rows: mantle_engine::runtime::StackedRows::Interleaved,
+                })),
+                activation: MoEActivation::SoftcappedSwiglu {
+                    gate_cap: 12.0,
+                    up_cap: 8.0,
+                },
+                router_score: RouterScore::ExactSigmoid,
+                top_k,
+                route_scale: 1.0,
+                norm_eps: 0.0,
+            };
+            let (_, cpu_out) = run_cpu_moe(&cpu_block, hidden, &x);
+            let d_gu =
+                NativeExpertWeights::from_payload(&cuda, fmt, [experts, 2 * width, hidden], gu_p)
+                    .expect("d gu");
+            let d_dn =
+                NativeExpertWeights::from_payload(&cuda, fmt, [experts, hidden, width], dn_p)
+                    .expect("d dn");
+            let mut d_out = cuda.alloc_from(&vec![999.0f32; hidden]).expect("out");
+            routed_ffn(
+                &cuda,
+                &blas,
+                &d_x,
+                &d_router,
+                None,
+                0,
+                &d_gu,
+                &d_dn,
+                top_k,
+                1.0,
+                0.0,
+                RouterScore::ExactSigmoid,
+                RoutedActivation::SoftcappedSwiglu {
+                    gate_cap: 12.0,
+                    up_cap: 8.0,
+                },
+                &mut scratch,
+                &mut d_out,
+            )
+            .expect("routed ffn");
+            let mut got = vec![0.0f32; hidden];
+            d_out.download(&cuda, &mut got).expect("dl");
+            let signal = cpu_out.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let rel = relative(&got, &cpu_out);
+            println!("native multi-row [{label}]: rel {rel:.2e} (signal {signal:.2e})");
+            assert!(
+                signal > 1e-2,
+                "{label}: degenerate zero signal {signal:.2e}"
+            );
+            assert!(rel < 1e-5, "{label}: residual {rel:.2e}");
+        }
+
+        // Odd rows >= 512 (515) directly exercises the kRows = 2 tail guard
+        // against single-expert `matvec` for both NVFP4 and MXFP8.
+        let odd_rows = 515usize;
+        let odd_cols = 512usize;
+        let d_indices = cuda.alloc_i32(2).expect("idx");
+        d_indices.upload_i32(&cuda, &[2, 0]).expect("upload idx");
+        let d_weights = cuda.alloc_from(&[0.6f32, 0.4]).expect("w");
+        let d_x_odd = cuda.alloc_from(&x).expect("x_odd");
+        for (label, fmt) in [
+            ("nvfp4 odd-515", ExpertFormat::NvFp4),
+            ("mxfp8 odd-515", ExpertFormat::MxFp8),
+        ] {
+            let payload = match fmt {
+                ExpertFormat::NvFp4 => {
+                    let codes: Vec<u8> = (0..experts * odd_rows * odd_cols / 2)
+                        .map(|i| (((i * 9 + 1) & 0x0F) << 4) as u8 | ((i * 5 + 3) & 0x0F) as u8)
+                        .collect();
+                    let scales: Vec<u8> = (0..experts * odd_rows * odd_cols / 16)
+                        .map(|i| 0x30 + ((i * 3) % 10) as u8)
+                        .collect();
+                    let factors = vec![0.8f32; experts];
+                    mcf::encode_native_experts(
+                        fmt,
+                        &[experts as u64, odd_rows as u64, odd_cols as u64],
+                        &codes,
+                        &scales,
+                        Some(&factors),
+                    )
+                    .expect("nv odd")
+                }
+                ExpertFormat::MxFp8 => {
+                    let codes: Vec<u8> = (0..experts * odd_rows * odd_cols)
+                        .map(|i| ((((i * 5) & 1) << 7) as u8) | (((i * 11 + 3) % 0x48) as u8))
+                        .collect();
+                    let scales: Vec<u8> = (0..experts * odd_rows * odd_cols / 32)
+                        .map(|i| 124 + (i % 5) as u8)
+                        .collect();
+                    mcf::encode_native_experts(
+                        fmt,
+                        &[experts as u64, odd_rows as u64, odd_cols as u64],
+                        &codes,
+                        &scales,
+                        None,
+                    )
+                    .expect("mx odd")
+                }
+            };
+            let mat = NativeExpertWeights::from_payload(
+                &cuda,
+                fmt,
+                [experts, odd_rows, odd_cols],
+                &payload,
+            )
+            .expect("odd mat");
+            let mut d_routed = cuda.alloc_f32(2 * odd_rows).expect("routed y");
+            mat.routed_matvec(&cuda, &d_indices, &d_weights, 2, &d_x_odd, 0, &mut d_routed)
+                .expect("odd routed");
+            let mut got_all = vec![0.0f32; 2 * odd_rows];
+            d_routed.download(&cuda, &mut got_all).expect("dl odd");
+            for (slot, &eid) in [2usize, 0].iter().enumerate() {
+                let mut d_ref = cuda.alloc_f32(odd_rows).expect("ref y");
+                mat.matvec(&cuda, eid, &d_x_odd, &mut d_ref).expect("ref");
+                let mut want = vec![0.0f32; odd_rows];
+                d_ref.download(&cuda, &mut want).expect("dl ref");
+                let rel = relative(&got_all[slot * odd_rows..(slot + 1) * odd_rows], &want);
+                assert_eq!(
+                    rel, 0.0,
+                    "{label} slot {slot} should be bit-exact vs matvec"
+                );
+            }
+        }
+    }
 }
