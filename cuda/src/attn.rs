@@ -3,7 +3,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use crate::ffi;
-use crate::{Cuda, CudaError, DeviceBuffer, check, dim};
+use crate::{Cuda, CudaError, DType, DeviceBuffer, check, dim};
 
 fn require(
     operation: &'static str,
@@ -1241,7 +1241,7 @@ const DECODE_WARPS_PER_BLOCK: usize = 4;
 
 /// Fewest KV positions a split chunk keeps, so the per-chunk partial write and
 /// the reduce pass stay amortised against the scan.
-const DECODE_MIN_CHUNK_POSITIONS: usize = 32;
+const DECODE_MIN_CHUNK_POSITIONS: usize = 128;
 
 /// Decode blocks the kernel keeps resident per SM (`__launch_bounds__` minimum
 /// in `kernels/softmax.cu`). A launch aims for one resident wave.
@@ -1316,7 +1316,7 @@ pub fn decode_head_warps(n_head: usize, kv_heads: usize, head_dim: usize) -> usi
         64 => 2,
         _ => 1,
     };
-    let wide = matches!(head_dim, 64 | 128 | 256) && (3..=8).contains(&gqa);
+    let wide = matches!(head_dim, 64 | 128) && (3..=8).contains(&gqa);
     let per_warp = if wide {
         gqa
     } else if gqa >= cap {
@@ -1561,8 +1561,28 @@ pub struct AttentionBiasInputs<'a> {
     /// denominator with zero value.
     pub sinks: Option<&'a DeviceBuffer>,
     /// `(states, proj, d_rel, extent)`: `states` is `[n_tokens, n_head, d_rel]`
-    /// and `proj` is `[d_rel, extent]` f32.
+    /// and `proj` is `[extent, d_rel]` f32.
     pub rel_bias: Option<(&'a DeviceBuffer, &'a DeviceBuffer, usize, usize)>,
+}
+
+/// Optional fused output gate (`attn *= sigmoid(gate)`) and Q8 quantization
+/// epilogue for single-token decode attention.
+#[derive(Default)]
+pub struct AttentionOutEpilogue<'a> {
+    /// Optional sigmoid output gate (`[n_head]` if `per_head`, else `[n_head * head_dim]`).
+    pub gate: Option<&'a DeviceBuffer>,
+    /// When `true`, `gate` has one scalar per head; otherwise one scalar per element.
+    pub per_head: bool,
+    /// Optional quantized output codes (`[(n_head * head_dim)]` i8).
+    pub xq: Option<&'a mut DeviceBuffer>,
+    /// Optional quantized output scales (`[(n_head * head_dim) / 32]` f32), required when `xq` is `Some`.
+    pub xs: Option<&'a mut DeviceBuffer>,
+}
+
+/// Whether `head_dim` and `kv_stride` hit the grouped register split-decode
+/// kernel that supports the fused output-gate and Q8-quantization epilogue.
+pub fn supports_fused_out_gate_quant(head_dim: usize, kv_stride: usize) -> bool {
+    (64..=1024).contains(&head_dim) && head_dim.is_power_of_two() && kv_stride.is_multiple_of(8)
 }
 
 fn check_bias_inputs(
@@ -1630,6 +1650,7 @@ fn attention_decode_mixed_biased_impl(
     scale: f32,
     softcap: f32,
     extras: AttentionBiasInputs<'_>,
+    epilogue: Option<AttentionOutEpilogue<'_>>,
 ) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaAttentionDecodeMixedBiasedF32";
     let q_elems = n_head * head_dim;
@@ -1658,6 +1679,49 @@ fn attention_decode_mixed_biased_impl(
     };
     let (sinks_ptr, rel_states_ptr, rel_proj_ptr, d_rel_c, extent_c) =
         check_bias_inputs(OP, extras, 1, n_head)?;
+    let (out_gate_ptr, out_xq_ptr, out_xs_ptr, gate_per_head) = match epilogue {
+        Some(epi) => {
+            let gate_ptr = match epi.gate {
+                Some(gate) => {
+                    let need = if epi.per_head { n_head } else { q_elems };
+                    require_f32(OP, gate, need, "out_gate")?;
+                    gate.f32_const(OP)?
+                }
+                None => std::ptr::null(),
+            };
+            let (xq_ptr, xs_ptr) = match (epi.xq, epi.xs) {
+                (Some(xq), Some(xs)) => {
+                    if !supports_fused_out_gate_quant(head_dim, kv_stride) {
+                        return Err(CudaError::invalid(
+                            OP,
+                            "fused out quant requires power-of-two head_dim in 64..=1024 and kv_stride % 8 == 0",
+                        ));
+                    }
+                    if xq.dtype() != DType::I8 {
+                        return Err(CudaError::invalid(OP, "out_xq must be i8"));
+                    }
+                    xq.require_len(q_elems, OP)?;
+                    require_f32(OP, xs, q_elems / 32, "out_xs")?;
+                    (xq.i8_ptr(OP)?, xs.f32_ptr(OP)?)
+                }
+                (None, None) => (std::ptr::null_mut(), std::ptr::null_mut()),
+                _ => {
+                    return Err(CudaError::invalid(
+                        OP,
+                        "out_xq and out_xs must both be present or both omitted",
+                    ));
+                }
+            };
+            (gate_ptr, xq_ptr, xs_ptr, i32::from(epi.per_head))
+        }
+        None => (
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        ),
+    };
+    let has_epilogue = !out_gate_ptr.is_null() || !out_xq_ptr.is_null();
     let sides = CacheSides {
         cache_k_f16,
         cache_v_f16,
@@ -1680,6 +1744,65 @@ fn attention_decode_mixed_biased_impl(
     let n_chunks_cuda = dim(OP, "n_chunks", n_chunks)?;
     let q_ptr = q.f32_const(OP)?;
     let out_ptr = out.f32_ptr(OP)?;
+    if has_epilogue {
+        let (pos_ptr, pos_cuda, start_cuda, window_cuda) = match (pos_start, dev_meta) {
+            (None, Some((step_meta, window, _))) => (
+                step_meta.i32_const_at(OP, 1)?,
+                0,
+                0,
+                crate::count(OP, "window", window)?,
+            ),
+            (Some((pos, start)), None) => (
+                std::ptr::null(),
+                crate::count(OP, "pos", pos)?,
+                crate::count(OP, "start", start)?,
+                0,
+            ),
+            _ => unreachable!(),
+        };
+        let args = ffi::AttnDecodeArgsC {
+            q: q_ptr,
+            cache_k_f16: kf16,
+            cache_v_f16: vf16,
+            cache_k_q8: kq8,
+            cache_v_q8: vq8,
+            cache_k_scales: ksc,
+            cache_v_scales: vsc,
+            out: out_ptr,
+            part_acc,
+            part_m,
+            part_l,
+            pos: pos_cuda,
+            start: start_cuda,
+            kv_stride: kv_stride_cuda,
+            head_dim: head_dim_cuda,
+            n_head: n_head_cuda,
+            kv_heads: kv_heads_cuda,
+            cache_len: cache_len_cuda,
+            scale,
+            softcap,
+            use_q8_k: i32::from(use_q8_k),
+            use_q8_v: i32::from(use_q8_v),
+            n_chunks: n_chunks_cuda,
+            gqa: 0,
+            ring: i32::from(ring),
+            sinks: sinks_ptr,
+            rel_states: rel_states_ptr,
+            rel_proj: rel_proj_ptr,
+            d_rel: d_rel_c,
+            rel_extent: extent_c,
+            pos_ptr,
+            window: window_cuda,
+            out_gate: out_gate_ptr,
+            out_xq: out_xq_ptr,
+            out_xs: out_xs_ptr,
+            gate_per_head,
+        };
+        // SAFETY: all pointers inside `args` cover their validated shapes and the stream is live.
+        let status =
+            unsafe { ffi::mantleCudaAttentionDecodeMixedBiasedEpilogueF32(&args, cuda.stream) };
+        return check(status, OP);
+    }
     let status = match (pos_start, dev_meta) {
         (None, Some((step_meta, window, _))) => {
             let pos_ptr = step_meta.i32_const_at(OP, 1)?;
@@ -1821,6 +1944,65 @@ pub fn attention_decode_mixed_biased(
         scale,
         softcap,
         extras,
+        None,
+    )
+}
+
+/// Decode attention with optional fused output sigmoid gate and Q8 output quantization.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_decode_mixed_biased_epilogue(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    splits: &mut AttentionSplits,
+    cache_k_f16: Option<&DeviceBuffer>,
+    cache_v_f16: Option<&DeviceBuffer>,
+    cache_k_q8: Option<&DeviceBuffer>,
+    cache_v_q8: Option<&DeviceBuffer>,
+    cache_k_scales: Option<&DeviceBuffer>,
+    cache_v_scales: Option<&DeviceBuffer>,
+    use_q8_k: bool,
+    use_q8_v: bool,
+    pos_start: Option<(usize, usize)>,
+    dev_meta: Option<(&DeviceBuffer, usize, usize)>,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+    blocks_per_row: usize,
+    ring: bool,
+    scale: f32,
+    softcap: f32,
+    extras: AttentionBiasInputs<'_>,
+    epilogue: AttentionOutEpilogue<'_>,
+) -> Result<(), CudaError> {
+    attention_decode_mixed_biased_impl(
+        cuda,
+        q,
+        out,
+        splits,
+        cache_k_f16,
+        cache_v_f16,
+        cache_k_q8,
+        cache_v_q8,
+        cache_k_scales,
+        cache_v_scales,
+        use_q8_k,
+        use_q8_v,
+        pos_start,
+        dev_meta,
+        kv_stride,
+        head_dim,
+        n_head,
+        kv_heads,
+        cache_len,
+        blocks_per_row,
+        ring,
+        scale,
+        softcap,
+        extras,
+        Some(epilogue),
     )
 }
 
@@ -1879,6 +2061,7 @@ pub fn attention_decode_mixed_biased_dev(
         scale,
         softcap,
         extras,
+        None,
     )
 }
 

@@ -8,6 +8,37 @@
 use crate::ffi;
 use crate::{Cuda, CudaError, DeviceBuffer, check, dim};
 
+#[repr(C)]
+struct DecodeQkPrepStoreQ8ArgsC {
+    q_in: *const f32,
+    k_in: *const f32,
+    v_in: *const f32,
+    q_out: *mut f32,
+    k_q_cache: *mut i8,
+    k_scales: *mut f32,
+    v_q_cache: *mut i8,
+    v_scales: *mut f32,
+    q_bias: *const f32,
+    k_bias: *const f32,
+    v_bias: *const f32,
+    q_w: *const f32,
+    k_w: *const f32,
+    v_ones: *const f32,
+    inv_freq: *const f64,
+    pos_ptr: *const i32,
+    pos: i32,
+    cache_pos: i32,
+    cache_len: i32,
+    kv_stride: i32,
+    blocks_per_row: i32,
+    rope_scale: f32,
+    head_dim: i32,
+    half: i32,
+    n_heads_q: i32,
+    n_heads_k: i32,
+    eps: f32,
+}
+
 unsafe extern "C" {
     #[allow(clippy::too_many_arguments)]
     fn mantleCudaDecodeResidualRmsNorm(
@@ -94,6 +125,10 @@ unsafe extern "C" {
         blocks_per_row: i32,
         multiplier: f32,
         mu_p: f32,
+        stream: ffi::CudaStream,
+    ) -> i32;
+    fn mantleCudaDecodeQkPrepStoreKvQ8(
+        args: *const DecodeQkPrepStoreQ8ArgsC,
         stream: ffi::CudaStream,
     ) -> i32;
     fn mantleCudaDecodeActMulQuant(
@@ -359,6 +394,113 @@ impl QkPrep<'_> {
         };
         check(status, OP)
     }
+}
+
+/// Fused Q/K norm+RoPE + V optional bias/norm + Q8 KV cache quantize & store.
+#[allow(clippy::too_many_arguments)]
+pub fn qk_prep_store_kv_q8(
+    cuda: &Cuda,
+    q_in: &DeviceBuffer,
+    k_in: &DeviceBuffer,
+    v_in: &DeviceBuffer,
+    q_out: &mut DeviceBuffer,
+    k_q_cache: &mut DeviceBuffer,
+    k_scales: &mut DeviceBuffer,
+    v_q_cache: &mut DeviceBuffer,
+    v_scales: &mut DeviceBuffer,
+    q_bias: Option<&DeviceBuffer>,
+    k_bias: Option<&DeviceBuffer>,
+    v_bias: Option<&DeviceBuffer>,
+    q_w: Option<&DeviceBuffer>,
+    k_w: Option<&DeviceBuffer>,
+    v_ones: Option<&DeviceBuffer>,
+    inv_freq: Option<&DeviceBuffer>,
+    step_meta: Option<&DeviceBuffer>,
+    pos: usize,
+    cache_pos: usize,
+    cache_len: usize,
+    kv_stride: usize,
+    blocks_per_row: usize,
+    rope_scale: f32,
+    head_dim: usize,
+    rope_half: usize,
+    n_heads_q: usize,
+    n_heads_k: usize,
+    eps: f32,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaDecodeQkPrepStoreKvQ8";
+    if head_dim > 1024 || !head_dim.is_multiple_of(32) {
+        return Err(CudaError::invalid(
+            OP,
+            "head_dim must be a positive multiple of 32 <= 1024",
+        ));
+    }
+    let q_total = n_heads_q * head_dim;
+    let kv_total = n_heads_k * head_dim;
+    if kv_stride < kv_total || blocks_per_row < kv_total / 32 {
+        return Err(CudaError::invalid(OP, "kv_stride/blocks_per_row too small"));
+    }
+    q_in.require_len(q_total, OP)?;
+    q_out.require_len(q_total, OP)?;
+    k_in.require_len(kv_total, OP)?;
+    v_in.require_len(kv_total, OP)?;
+    k_q_cache.require_len(cache_len * kv_stride, OP)?;
+    v_q_cache.require_len(cache_len * kv_stride, OP)?;
+    k_scales.require_len(cache_len * blocks_per_row, OP)?;
+    v_scales.require_len(cache_len * blocks_per_row, OP)?;
+    let opt_buf = |b: Option<&DeviceBuffer>, need: usize| match b {
+        Some(buf) => buf.require_len(need, OP).and_then(|()| buf.f32_const(OP)),
+        None => Ok(std::ptr::null()),
+    };
+    let inv_ptr = if rope_half > 0 {
+        let freq = inv_freq.ok_or_else(|| CudaError::invalid(OP, "inv_freq is required"))?;
+        freq.require_len(rope_half, OP)?;
+        freq.f64_const(OP)?
+    } else {
+        std::ptr::null()
+    };
+    let (pos_ptr, pos_c, cache_pos_c) = match step_meta {
+        Some(meta) => (meta.i32_const_at(OP, 1)?, 0, 0),
+        None => (
+            std::ptr::null(),
+            crate::count(OP, "pos", pos)?,
+            crate::count(OP, "cache_pos", cache_pos)?,
+        ),
+    };
+    let args = DecodeQkPrepStoreQ8ArgsC {
+        q_in: q_in.f32_const(OP)?,
+        k_in: k_in.f32_const(OP)?,
+        v_in: v_in.f32_const(OP)?,
+        q_out: q_out.f32_ptr(OP)?,
+        k_q_cache: k_q_cache.i8_ptr(OP)?,
+        k_scales: k_scales.f32_ptr(OP)?,
+        v_q_cache: v_q_cache.i8_ptr(OP)?,
+        v_scales: v_scales.f32_ptr(OP)?,
+        q_bias: opt_buf(q_bias, q_total)?,
+        k_bias: opt_buf(k_bias, kv_total)?,
+        v_bias: opt_buf(v_bias, kv_total)?,
+        q_w: opt_buf(q_w, head_dim)?,
+        k_w: opt_buf(k_w, head_dim)?,
+        v_ones: opt_buf(v_ones, head_dim)?,
+        inv_freq: inv_ptr,
+        pos_ptr,
+        pos: pos_c,
+        cache_pos: cache_pos_c,
+        cache_len: dim(OP, "cache_len", cache_len)?,
+        kv_stride: dim(OP, "kv_stride", kv_stride)?,
+        blocks_per_row: dim(OP, "blocks_per_row", blocks_per_row)?,
+        rope_scale,
+        head_dim: dim(OP, "head_dim", head_dim)?,
+        half: crate::count(OP, "rope_half", rope_half)?,
+        n_heads_q: dim(OP, "n_heads_q", n_heads_q)?,
+        n_heads_k: dim(OP, "n_heads_k", n_heads_k)?,
+        eps,
+    };
+    // SAFETY: all pointers inside `args` cover their validated shapes on a live stream.
+    check(
+        unsafe { mantleCudaDecodeQkPrepStoreKvQ8(&args, cuda.stream) },
+        OP,
+    )
 }
 
 /// The gated activation of an FFN, `out = act(gate) * up`.

@@ -55,7 +55,7 @@ pub fn qsa_step_tail_compress(
         None => std::ptr::null(),
     };
     let pos_c = count(OP, "pos", pos)?;
-    let heads_c = dim(OP, "heads", heads)?;
+    let heads_c = count(OP, "heads", heads)?;
     let head_dim_c = dim(OP, "head_dim", head_dim)?;
     let ratio_c = dim(OP, "ratio", ratio)?;
     let half_c = count(OP, "rope_half", rope_half)?;

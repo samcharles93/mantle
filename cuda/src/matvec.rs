@@ -2385,6 +2385,105 @@ pub fn quant_matvec_table_batch_mma_hilo(
     )
 }
 
+/// `y = W[row_offset..row_offset + rows, ..] * x` for BF16 weights and F32 activation.
+pub fn small_bf16_matvec_f32_slice(
+    cuda: &Cuda,
+    w: &DeviceBuffer,
+    row_offset: usize,
+    x: &DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    cols: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaSmallBf16MatVecF32";
+    require_dtype(OP, w, DType::BF16, "w")?;
+    let end_row = row_offset
+        .checked_add(rows)
+        .ok_or_else(|| CudaError::invalid(OP, "row_offset + rows overflows usize"))?;
+    let need = end_row
+        .checked_mul(cols)
+        .ok_or_else(|| CudaError::invalid(OP, "end_row * cols overflows usize"))?;
+    let w_elem_offset = row_offset
+        .checked_mul(cols)
+        .ok_or_else(|| CudaError::invalid(OP, "row_offset * cols overflows usize"))?;
+    require(OP, w, need, "w")?;
+    require(OP, x, cols, "x")?;
+    require(OP, y, rows, "y")?;
+    // SAFETY: `w` covers `(row_offset + rows) * cols` BF16 elements, `x` and `y` cover `cols`/`rows`,
+    // and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaSmallBf16MatVecF32(
+                w.typed_ptr(DType::BF16, OP)?.cast_const().cast(),
+                w_elem_offset,
+                x.f32_const(OP)?,
+                y.f32_ptr(OP)?,
+                dim(OP, "rows", rows)?,
+                dim(OP, "cols", cols)?,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// `y = W * x` for small BF16 matrices and an F32 activation.
+pub fn small_bf16_matvec_f32(
+    cuda: &Cuda,
+    w: &DeviceBuffer,
+    x: &DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    cols: usize,
+) -> Result<(), CudaError> {
+    small_bf16_matvec_f32_slice(cuda, w, 0, x, y, rows, cols)
+}
+
+/// Fused two-segment `y0 = W0 * x`, `y1 = W1 * x` for small BF16 matrices and shared F32 input.
+pub fn small_bf16_matvec2_f32(
+    cuda: &Cuda,
+    w0: &DeviceBuffer,
+    y0: &mut DeviceBuffer,
+    rows0: usize,
+    w1: &DeviceBuffer,
+    y1: &mut DeviceBuffer,
+    rows1: usize,
+    x: &DeviceBuffer,
+    cols: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaSmallBf16MatVec2F32";
+    require_dtype(OP, w0, DType::BF16, "w0")?;
+    require_dtype(OP, w1, DType::BF16, "w1")?;
+    let n0 = rows0
+        .checked_mul(cols)
+        .ok_or_else(|| CudaError::invalid(OP, "rows0 * cols overflows usize"))?;
+    let n1 = rows1
+        .checked_mul(cols)
+        .ok_or_else(|| CudaError::invalid(OP, "rows1 * cols overflows usize"))?;
+    require(OP, w0, n0, "w0")?;
+    require(OP, w1, n1, "w1")?;
+    require(OP, x, cols, "x")?;
+    require(OP, y0, rows0, "y0")?;
+    require(OP, y1, rows1, "y1")?;
+    // SAFETY: both weight buffers, outputs, and input cover their checked shapes and stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaSmallBf16MatVec2F32(
+                w0.typed_ptr(DType::BF16, OP)?.cast_const().cast(),
+                y0.f32_ptr(OP)?,
+                dim(OP, "rows0", rows0)?,
+                w1.typed_ptr(DType::BF16, OP)?.cast_const().cast(),
+                y1.f32_ptr(OP)?,
+                dim(OP, "rows1", rows1)?,
+                x.f32_const(OP)?,
+                dim(OP, "cols", cols)?,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3763,6 +3862,125 @@ mod tests {
                 k4_got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 k4_multi.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             );
+        }
+    }
+
+    #[test]
+    fn small_bf16_matvec_matches_blas_and_handles_slice_and_two_segments() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let blas = crate::Blas::new(&cuda).expect("blas");
+        let f32_to_bf16_bits = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+        let bf16_to_f32 = |b: u16| -> f32 { f32::from_bits(u32::from(b) << 16) };
+
+        for (rows, cols) in [(24, 2304), (32, 2048), (128, 2048), (19, 77)] {
+            let w_bits: Vec<u16> = (0..rows * cols)
+                .map(|i| {
+                    let v = ((i % 29) as f32 - 14.0) * 0.0625;
+                    f32_to_bf16_bits(v)
+                })
+                .collect();
+            let x_f32: Vec<f32> = (0..cols)
+                .map(|i| bf16_to_f32(f32_to_bf16_bits(((i % 19) as f32 - 9.0) * 0.125)))
+                .collect();
+            let x_bf16: Vec<u16> = x_f32.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+
+            let d_w = cuda.alloc_bf16(w_bits.len()).expect("alloc bf16 w");
+            let w_bytes: Vec<u8> = w_bits.iter().flat_map(|v| v.to_le_bytes()).collect();
+            d_w.upload_bytes(&cuda, &w_bytes).expect("upload bf16 w");
+
+            let d_x_f32 = cuda.alloc_from(&x_f32).expect("x f32");
+            let d_x_bf16 = cuda.alloc_bf16(cols).expect("alloc bf16 x");
+            let x_bytes: Vec<u8> = x_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+            d_x_bf16
+                .upload_bytes(&cuda, &x_bytes)
+                .expect("upload bf16 x");
+
+            let mut d_ref = cuda.alloc_f32(rows).expect("y ref");
+            blas.matvec_bf16(&mut d_ref, &d_w, &d_x_bf16, rows, cols, cols)
+                .expect("blas bf16");
+            let mut d_got = cuda.alloc_f32(rows).expect("y got");
+            small_bf16_matvec_f32(&cuda, &d_w, &d_x_f32, &mut d_got, rows, cols)
+                .expect("small bf16");
+
+            let want = download(&cuda, &d_ref, rows);
+            let got = download(&cuda, &d_got, rows);
+            assert!(
+                max_abs_diff(&got, &want) <= 1e-3,
+                "rows={rows} cols={cols} diff={}",
+                max_abs_diff(&got, &want)
+            );
+        }
+
+        // Row slice (e.g. QSA key rows 512..640) + 2-segment dispatch (a_proj + b_proj)
+        let total_rows = 640usize;
+        let cols = 2048usize;
+        let full_w: Vec<u16> = (0..total_rows * cols)
+            .map(|i| f32_to_bf16_bits(((i * 7 % 31) as f32 - 15.0) * 0.03125))
+            .collect();
+        let x: Vec<f32> = (0..cols).map(|i| ((i % 23) as f32 - 11.0) * 0.1).collect();
+        let d_full_w = cuda.alloc_bf16(full_w.len()).expect("alloc full");
+        d_full_w
+            .upload_bytes(
+                &cuda,
+                &full_w
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .expect("upload full");
+        let d_x = cuda.alloc_from(&x).expect("x");
+        let mut d_slice_y = cuda.alloc_f32(128).expect("slice y");
+        small_bf16_matvec_f32_slice(&cuda, &d_full_w, 512, &d_x, &mut d_slice_y, 128, cols)
+            .expect("slice bf16");
+        let got_slice = download(&cuda, &d_slice_y, 128);
+        for (r, &g) in got_slice.iter().enumerate() {
+            let want: f32 = (0..cols)
+                .map(|c| bf16_to_f32(full_w[(512 + r) * cols + c]) * x[c])
+                .sum();
+            assert!((g - want).abs() <= 1e-3, "slice row {r}: {g} vs {want}");
+        }
+
+        let r0 = 32usize;
+        let r1 = 32usize;
+        let w0_bits = full_w[..r0 * cols].to_vec();
+        let w1_bits = full_w[512 * cols..(512 + r1) * cols].to_vec();
+        let d_w0 = cuda.alloc_bf16(w0_bits.len()).expect("w0");
+        let d_w1 = cuda.alloc_bf16(w1_bits.len()).expect("w1");
+        d_w0.upload_bytes(
+            &cuda,
+            &w0_bits
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .expect("up w0");
+        d_w1.upload_bytes(
+            &cuda,
+            &w1_bits
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .expect("up w1");
+        let mut d_y0 = cuda.alloc_f32(r0).expect("y0");
+        let mut d_y1 = cuda.alloc_f32(r1).expect("y1");
+        small_bf16_matvec2_f32(
+            &cuda, &d_w0, &mut d_y0, r0, &d_w1, &mut d_y1, r1, &d_x, cols,
+        )
+        .expect("two seg");
+        let got0 = download(&cuda, &d_y0, r0);
+        let got1 = download(&cuda, &d_y1, r1);
+        for r in 0..r0 {
+            let want0: f32 = (0..cols)
+                .map(|c| bf16_to_f32(w0_bits[r * cols + c]) * x[c])
+                .sum();
+            let want1: f32 = (0..cols)
+                .map(|c| bf16_to_f32(w1_bits[r * cols + c]) * x[c])
+                .sum();
+            assert!((got0[r] - want0).abs() <= 1e-3);
+            assert!((got1[r] - want1).abs() <= 1e-3);
         }
     }
 }

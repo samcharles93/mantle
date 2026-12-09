@@ -1,4 +1,39 @@
 #include <cuda_runtime.h>
+#include <math.h>
+#include <stdint.h>
+
+#include "pdl.h"
+#include "quant_act.h"
+
+struct InklingLocalQkvrArgs {
+    float* q;
+    const float* q_clip_scale;
+    float* k;
+    const float* k_conv_w;
+    float* k_conv_state;
+    float* v;
+    const float* v_conv_w;
+    float* v_conv_state;
+    float* rel;
+    const float* rel_clip_scale;
+    int8_t* k_q_cache;
+    float* k_scales;
+    int8_t* v_q_cache;
+    float* v_scales;
+    const int* pos_ptr;
+    int cache_pos;
+    int cache_len;
+    int kv_stride;
+    int blocks_per_row;
+    int n_head;
+    int kv_heads;
+    int head_dim;
+    int d_rel;
+    int kernel;
+    float qk_threshold;
+    float rel_threshold;
+    float eps;
+};
 
 extern "C" {
 
@@ -297,6 +332,163 @@ __global__ void causal_shortconv_f32_kernel(
     }
 }
 
+__device__ __forceinline__ float sc_warp_sum(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xFFFFFFFFu, v, offset);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float sc_block_sum_128(float v, float* red) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    v = sc_warp_sum(v);
+    if (lane == 0) {
+        red[warp] = v;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float t = (tid < 4) ? red[tid] : 0.0f;
+        t = sc_warp_sum(t);
+        if (tid == 0) {
+            red[0] = t;
+        }
+    }
+    __syncthreads();
+    return red[0];
+}
+
+__device__ __forceinline__ float sc_static_step_1tok(
+    float x_cur,
+    const float* __restrict__ w_c,
+    float* __restrict__ state,
+    int channels,
+    int c,
+    int kernel,
+    float inv_sqrt_k1
+) {
+    float ring[4];
+    float taps[4];
+    if (kernel == 4) {
+#pragma unroll
+        for (int lag = 1; lag < 4; ++lag) {
+            ring[lag] = state[(size_t)(3 - lag) * channels + c];
+        }
+        ring[0] = x_cur;
+#pragma unroll
+        for (int lag = 0; lag < 4; ++lag) {
+            taps[lag] = w_c[3 - lag];
+        }
+        float sum = 0.0f;
+#pragma unroll
+        for (int lag = 0; lag < 4; ++lag) {
+            sum += taps[lag] * ring[lag];
+        }
+#pragma unroll
+        for (int lag = 1; lag < 4; ++lag) {
+            state[(size_t)(3 - lag) * channels + c] = ring[lag - 1];
+        }
+        return (sum + x_cur) * inv_sqrt_k1;
+    }
+    float old_h[3];
+    for (int lag = 1; lag < kernel; ++lag) {
+        old_h[lag - 1] = state[(size_t)(kernel - 1 - lag) * channels + c];
+    }
+    float sum = w_c[kernel - 1] * x_cur;
+    for (int lag = 1; lag < kernel; ++lag) {
+        sum += w_c[kernel - 1 - lag] * old_h[lag - 1];
+    }
+    for (int lag = kernel - 1; lag >= 2; --lag) {
+        state[(size_t)(kernel - 1 - lag) * channels + c] = old_h[lag - 2];
+    }
+    if (kernel > 1) {
+        state[(size_t)(kernel - 2) * channels + c] = x_cur;
+    }
+    return (sum + x_cur) * inv_sqrt_k1;
+}
+
+__global__ void inkling_local_qkvr_prep_store_q8_kernel(const InklingLocalQkvrArgs a) {
+    const int blk = blockIdx.x;
+    const int tid = threadIdx.x;
+    __shared__ float red[4];
+    __shared__ float smem_kv[512];
+
+    if (blk < a.n_head || blk >= a.n_head + 2 * a.kv_heads) {
+        const bool is_q = blk < a.n_head;
+        if (is_q && !a.q_clip_scale) {
+            return;
+        }
+        const int h = is_q ? blk : (blk - a.n_head - 2 * a.kv_heads);
+        const int dim = is_q ? a.head_dim : a.d_rel;
+        const float thresh = is_q ? a.qk_threshold : a.rel_threshold;
+        const float* sc_h = is_q
+            ? (a.q_clip_scale ? a.q_clip_scale + (size_t)h * dim : nullptr)
+            : (a.rel_clip_scale ? a.rel_clip_scale + (size_t)h * dim : nullptr);
+        float* x_h = (is_q ? a.q : a.rel) + (size_t)h * dim;
+
+        float sum_sq = 0.0f;
+        for (int i = tid; i < dim; i += 128) {
+            float v = sc_h ? (x_h[i] * sc_h[i]) : x_h[i];
+            sum_sq += v * v;
+        }
+        const float total = sc_block_sum_128(sum_sq, red);
+        const float factor = fminf(thresh / (sqrtf(total) + 1e-6f), 1.0f);
+        for (int i = tid; i < dim; i += 128) {
+            float v = sc_h ? (x_h[i] * sc_h[i]) : x_h[i];
+            x_h[i] = v * factor;
+        }
+        return;
+    }
+
+    const int kv_rel = blk - a.n_head;
+    const bool is_k = kv_rel < a.kv_heads;
+    const int h = is_k ? kv_rel : (kv_rel - a.kv_heads);
+    const int channels = a.kv_heads * a.head_dim;
+    const float* conv_w = is_k ? a.k_conv_w : a.v_conv_w;
+    float* conv_state = is_k ? a.k_conv_state : a.v_conv_state;
+    const float* src = is_k ? a.k : a.v;
+    const float inv_sqrt_k1 = rsqrtf((float)(a.kernel + 1));
+
+    float vals[4];
+    float sum_sq = 0.0f;
+    for (int r = 0; tid + r * 128 < a.head_dim; ++r) {
+        const int i = tid + r * 128;
+        const int c = h * a.head_dim + i;
+        const float v = sc_static_step_1tok(
+            src[c], conv_w + (size_t)c * a.kernel, conv_state, channels, c, a.kernel, inv_sqrt_k1);
+        vals[r] = v;
+        sum_sq += v * v;
+    }
+    const float total = sc_block_sum_128(sum_sq, red);
+    const float factor = is_k
+        ? fminf(a.qk_threshold / (sqrtf(total) + 1e-6f), 1.0f)
+        : rsqrtf(total / (float)a.head_dim + a.eps);
+    for (int r = 0; tid + r * 128 < a.head_dim; ++r) {
+        const int i = tid + r * 128;
+        smem_kv[i] = vals[r] * factor;
+    }
+    __syncthreads();
+
+    const int pos_val = a.pos_ptr ? *a.pos_ptr : 0;
+    const int cache_mask = ((a.cache_len & (a.cache_len - 1)) == 0) ? (a.cache_len - 1) : -1;
+    const int slot = a.pos_ptr
+        ? (cache_mask >= 0 ? (pos_val & cache_mask) : (pos_val % a.cache_len))
+        : a.cache_pos;
+    const int blocks_per_head = a.head_dim >> 5;
+    const int lane = tid & 31;
+    int8_t* qdst = (is_k ? a.k_q_cache : a.v_q_cache)
+        + (size_t)slot * a.kv_stride
+        + (size_t)h * a.head_dim;
+    float* sdst = (is_k ? a.k_scales : a.v_scales)
+        + (size_t)slot * a.blocks_per_row
+        + (size_t)h * blocks_per_head;
+    for (int qblk = tid >> 5; qblk < blocks_per_head; qblk += 4) {
+        mantle_quantize_kv_block_q8(qdst, sdst, smem_kv, qblk, a.head_dim, lane);
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -318,8 +510,13 @@ __host__ int mantleCudaCausalShortConvStaticF32(
     const float scale = sqrtf((float)(kernel + 1));
     const int block_size = 256;
     const unsigned grid_size = (unsigned)(((size_t)channels + block_size - 1) / block_size);
-    causal_shortconv_f32_kernel<false, 16><<<grid_size, block_size, 0, stream>>>(
-        dst, src, weight, nullptr, state, n_tokens, channels, kernel, 1, channels, scale);
+    if (kernel == 4) {
+        causal_shortconv_f32_kernel<false, 4><<<grid_size, block_size, 0, stream>>>(
+            dst, src, weight, nullptr, state, n_tokens, channels, kernel, 1, channels, scale);
+    } else {
+        causal_shortconv_f32_kernel<false, 16><<<grid_size, block_size, 0, stream>>>(
+            dst, src, weight, nullptr, state, n_tokens, channels, kernel, 1, channels, scale);
+    }
     return cudaGetLastError();
 }
 
@@ -343,9 +540,36 @@ __host__ int mantleCudaCausalShortConvDynamicF32(
     const float scale = sqrtf((float)(2 * kernel + 1));
     const int block_size = 256;
     const unsigned grid_size = (unsigned)(((size_t)channels + block_size - 1) / block_size);
-    causal_shortconv_f32_kernel<true, 16><<<grid_size, block_size, 0, stream>>>(
-        dst, src, static_weight, dynamic, state, n_tokens, channels, kernel, heads, head_dim, scale);
+    if (kernel == 4) {
+        causal_shortconv_f32_kernel<true, 4><<<grid_size, block_size, 0, stream>>>(
+            dst, src, static_weight, dynamic, state, n_tokens, channels, kernel, heads, head_dim, scale);
+    } else {
+        causal_shortconv_f32_kernel<true, 16><<<grid_size, block_size, 0, stream>>>(
+            dst, src, static_weight, dynamic, state, n_tokens, channels, kernel, heads, head_dim, scale);
+    }
     return cudaGetLastError();
+}
+
+__host__ int mantleCudaInklingLocalQkvrPrepStoreQ8(
+    const InklingLocalQkvrArgs* args,
+    cudaStream_t stream
+) {
+    if (!args) return cudaErrorInvalidValue;
+    const InklingLocalQkvrArgs a = *args;
+    if (!a.q || !a.k || !a.k_conv_w || !a.k_conv_state || !a.v || !a.v_conv_w || !a.v_conv_state ||
+        !a.k_q_cache || !a.k_scales || !a.v_q_cache || !a.v_scales ||
+        a.n_head <= 0 || a.kv_heads <= 0 || a.head_dim <= 0 || a.head_dim > 512 ||
+        (a.head_dim & 31) != 0 || a.kernel <= 1 || a.kernel > 4 ||
+        a.kv_stride < a.kv_heads * a.head_dim ||
+        a.blocks_per_row < (a.kv_heads * a.head_dim) / 32 ||
+        (a.pos_ptr ? a.cache_len <= 0 : a.cache_pos < 0) ||
+        (a.rel && (a.d_rel <= 0 || a.d_rel > 128))) {
+        return cudaErrorInvalidValue;
+    }
+    const int blocks = a.n_head + 2 * a.kv_heads + (a.rel ? a.n_head : 0);
+    return static_cast<int>(mantle_launch_pdl(
+        stream, dim3(static_cast<unsigned>(blocks)), dim3(128), 0,
+        inkling_local_qkvr_prep_store_q8_kernel, a));
 }
 
 } // extern "C"

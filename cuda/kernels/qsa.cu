@@ -426,7 +426,7 @@ int mantleCudaQsaStepTailCompressF32(
     int max_blocks,
     cudaStream_t stream) {
     if (!tail || !blocks_out || !qk || !k_norm || (!pos_ptr && pos_val < 0) ||
-        heads <= 0 || head_dim <= 0 || ratio <= 0 || rope_half < 0 ||
+        heads < 0 || head_dim <= 0 || ratio <= 0 || rope_half < 0 ||
         rope_half * 2 > head_dim || max_blocks < 0) {
         return cudaErrorInvalidValue;
     }

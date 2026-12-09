@@ -109,11 +109,18 @@ fn profile_table_covers_every_operation_of_a_dense_model() {
             "decode {op:?}"
         );
     }
+    assert!(
+        table.calls(Stage::Prefill, Op::QuantizeActivations) > 0,
+        "Prefill quantises its activations"
+    );
+    // Every dense decode producer (ResidualNorm, ActivationQuant, and fused
+    // attention epilogue) now emits Q8 activations inline.
+    assert_eq!(
+        table.calls(Stage::Decode, Op::QuantizeActivations),
+        0,
+        "Decode fuses all activation quantisations into producers"
+    );
     for stage in [Stage::Prefill, Stage::Decode] {
-        assert!(
-            table.calls(stage, Op::QuantizeActivations) > 0,
-            "{stage:?} quantises its activations"
-        );
         assert_eq!(table.calls(stage, Op::Recurrent), 0);
     }
 

@@ -21,8 +21,8 @@ use mantle_cuda::{
 };
 
 /// Context lengths that force a split scan at every geometry below, from just
-/// past the shortest chunk floor (97 positions) to the longest (7001).
-const CONTEXTS: [usize; 4] = [97, 1261, 2001, 7001];
+/// past the shortest chunk floor (385 positions) to the longest (7001).
+const CONTEXTS: [usize; 4] = [385, 1261, 2001, 7001];
 
 /// Query head layouts `(head_dim, n_head, kv_heads, pad)`. The two head dims the
 /// device path runs in the corpus at GQA ratios 5 and 2; head_dim 64 at 12 heads,
@@ -183,11 +183,11 @@ fn decode_chunks_policy() {
     const SMS: usize = 16;
     assert_eq!(decode_chunks(1, 40, SMS), 1, "one position cannot be split");
     assert_eq!(
-        decode_chunks(32, 40, SMS),
+        decode_chunks(128, 40, SMS),
         1,
         "one chunk at the minimum size"
     );
-    assert_eq!(decode_chunks(33, 40, SMS), 2, "a second chunk past it");
+    assert_eq!(decode_chunks(129, 40, SMS), 2, "a second chunk past it");
     // 40 head warps are ten blocks per chunk, so 4 chunks fill the 32 blocks
     // two per SM.
     assert_eq!(decode_chunks(8192, 40, SMS), 4);
@@ -209,8 +209,8 @@ fn decode_chunks_policy() {
         128,
         "capped by the partial rows"
     );
-    // A group of 3 to 8 heads at one vector per lane takes one warp; larger
-    // groups, wider rows and non-dividing head counts keep the capped grouping.
+    // A group of 3 to 8 heads at one vector per lane takes one warp (head_dim 64/128);
+    // wider head_dims cap at four heads per warp so registers stay in bounds.
     assert_eq!(decode_head_warps(32, 4, 128), 4);
     assert_eq!(decode_head_warps(40, 8, 64), 8);
     assert_eq!(decode_head_warps(12, 2, 64), 2);
@@ -218,7 +218,7 @@ fn decode_chunks_policy() {
     assert_eq!(decode_head_warps(6, 2, 64), 2);
     assert_eq!(decode_head_warps(18, 2, 64), 6);
     assert_eq!(decode_head_warps(16, 8, 128), 8);
-    assert_eq!(decode_head_warps(8, 1, 256), 1);
+    assert_eq!(decode_head_warps(8, 1, 256), 2);
     assert_eq!(decode_head_warps(8, 1, 512), 4);
     assert_eq!(decode_head_warps(10, 4, 128), 10);
 }
@@ -236,8 +236,11 @@ fn split_decode_matches_unsplit_f16() {
             let softcap = if context == CONTEXTS[0] { 0.0 } else { 30.0 };
             // An exact ring that fits the context, then two sliding-window rings
             // short enough that the wrap lands inside the split.
-            for (cache_len, label) in [(context + 1, "no ring"), (64, "ring 64"), (160, "ring 160")]
-            {
+            for (cache_len, label) in [
+                (context + 1, "no ring"),
+                (160, "ring 160"),
+                (256, "ring 256"),
+            ] {
                 let positions = cache_len * kv_stride;
                 let k_f32 = upload_f32(&cuda, &fill(positions, 7 + context as u64));
                 let v_f32 = upload_f32(&cuda, &fill(positions, 13 + context as u64));
@@ -362,7 +365,7 @@ fn split_decode_matches_unsplit_q8() {
             let softcap = if context == CONTEXTS[0] { 0.0 } else { 30.0 };
             // A ring shorter than every context, so the split chunks wrap too,
             // then one ring that holds the whole context.
-            for rows in [128, context + 1] {
+            for rows in [160, context + 1] {
                 let positions = rows * kv_stride;
                 let (k_q8, k_scales) = quantize_q8(&fill(positions, 5), rows, kv_stride);
                 let (v_q8, v_scales) = quantize_q8(&fill(positions, 23), rows, kv_stride);
@@ -525,8 +528,14 @@ fn split_decode_sinks_and_bias_match_cpu() {
                 f16_buffer
             };
             let (k_dev, v_dev) = (upload_f16(&k), upload_f16(&v));
+            let mut proj_t = vec![0.0f32; D_REL * EXTENT];
+            for r in 0..D_REL {
+                for dist in 0..EXTENT {
+                    proj_t[dist * D_REL + r] = proj[r * EXTENT + dist];
+                }
+            }
             let (q_dev, sinks_dev) = (upload_f32(&cuda, &q), upload_f32(&cuda, &sinks));
-            let (states_dev, proj_dev) = (upload_f32(&cuda, &states), upload_f32(&cuda, &proj));
+            let (states_dev, proj_dev) = (upload_f32(&cuda, &states), upload_f32(&cuda, &proj_t));
 
             let pos = context - 1;
             let run = |with_sinks: bool, with_bias: bool| -> Vec<f32> {
@@ -888,24 +897,24 @@ fn dev_meta_store_and_attention_match_scalar_bit_for_bit() {
         }
     }
 
-    // Explicitly verify multi-chunk (n_chunks = 2) with window == 0 at pos = 35 over larger cache.
-    let big_len = 48usize;
+    // Explicitly verify multi-chunk (n_chunks >= 2) with window == 0 past single-chunk limit.
+    let big_len = 160usize;
     let k_big_host = upload_f32(&cuda, &fill(big_len * kv_stride, 401));
     let v_big_host = upload_f32(&cuda, &fill(big_len * kv_stride, 402));
     let mut k_big_f16 = alloc(&cuda, DType::F16, big_len * kv_stride);
     let mut v_big_f16 = alloc(&cuda, DType::F16, big_len * kv_stride);
     convert_f32_to_f16(&cuda, &mut k_big_f16, &k_big_host).expect("cvt k big");
     convert_f32_to_f16(&cuda, &mut v_big_f16, &v_big_host).expect("cvt v big");
-    let pos = 35usize;
+    let pos = 140usize;
     let chunks = decode_chunks(
         pos + 1,
         decode_head_warps(n_head, kv_heads, head_dim),
         cuda.sm_count(),
     );
-    assert!(chunks >= 2, "pos=35 should use multi-chunk split decode");
+    assert!(chunks >= 2, "pos=140 should use multi-chunk split decode");
     step_meta
         .upload_i32_async(&cuda, &[0, pos as i32])
-        .expect("meta 35");
+        .expect("meta 140");
     attention_inner_f16_cache(
         &cuda,
         &q,
@@ -976,4 +985,142 @@ fn dev_meta_store_and_attention_match_scalar_bit_for_bit() {
     )
     .expect("big wrong");
     assert_ne!(download(&cuda, &out_wrong, q_dim), want_big);
+}
+
+#[test]
+fn decode_epilogue_gate_and_quant_matches_standalone() {
+    let Some(cuda) = device_or_skip() else { return };
+    let (head_dim, n_head, kv_heads) = (128usize, 16usize, 2usize);
+    let kv_stride = kv_heads * head_dim;
+    let q_dim = n_head * head_dim;
+    let bpr = kv_stride / 32;
+    let q_bpr = q_dim / 32;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let cache_len = 192usize;
+
+    let q = upload_f32(&cuda, &fill(q_dim, 51));
+    let k_raw = upload_f32(&cuda, &fill(cache_len * kv_stride, 52));
+    let v_raw = upload_f32(&cuda, &fill(cache_len * kv_stride, 53));
+    let mut k_q8 = alloc(&cuda, DType::I8, cache_len * kv_stride);
+    let mut v_q8 = alloc(&cuda, DType::I8, cache_len * kv_stride);
+    let mut k_sc = alloc(&cuda, DType::F32, cache_len * bpr);
+    let mut v_sc = alloc(&cuda, DType::F32, cache_len * bpr);
+    mantle_cuda::store_kv_q8_rows(
+        &cuda, &mut k_q8, &mut k_sc, &mut v_q8, &mut v_sc, &k_raw, &v_raw, 0, 0, cache_len,
+        kv_stride, bpr, cache_len,
+    )
+    .expect("store kv q8");
+
+    let gate_elem = upload_f32(&cuda, &fill(q_dim, 54));
+    let gate_head = upload_f32(&cuda, &fill(n_head, 55));
+    let mut splits = AttentionSplits::new(&cuda, q_dim, n_head).expect("splits");
+
+    for (pos, per_head) in [(20usize, false), (160usize, true), (160usize, false)] {
+        let gate_buf = if per_head { &gate_head } else { &gate_elem };
+        let mut ref_out = alloc(&cuda, DType::F32, q_dim);
+        let mut ref_xq = alloc(&cuda, DType::I8, q_dim);
+        let mut ref_xs = alloc(&cuda, DType::F32, q_bpr);
+        mantle_cuda::attention_decode_mixed_biased(
+            &cuda,
+            &q,
+            &mut ref_out,
+            &mut splits,
+            None,
+            None,
+            Some(&k_q8),
+            Some(&v_q8),
+            Some(&k_sc),
+            Some(&v_sc),
+            true,
+            true,
+            pos,
+            0,
+            kv_stride,
+            head_dim,
+            n_head,
+            kv_heads,
+            cache_len,
+            bpr,
+            false,
+            scale,
+            0.0,
+            AttentionBiasInputs::default(),
+        )
+        .expect("ref attn");
+        mantle_cuda::attn_gate_scale_quant(
+            &cuda,
+            &mut ref_out,
+            gate_buf,
+            1,
+            q_dim,
+            n_head,
+            head_dim,
+            per_head,
+            Some(mantle_cuda::QuantTarget {
+                xq: &mut ref_xq,
+                xs: &mut ref_xs,
+                cols: q_dim,
+            }),
+        )
+        .expect("ref gate quant");
+
+        let mut got_out = alloc(&cuda, DType::F32, q_dim);
+        let mut got_xq = alloc(&cuda, DType::I8, q_dim);
+        let mut got_xs = alloc(&cuda, DType::F32, q_bpr);
+        mantle_cuda::attention_decode_mixed_biased_epilogue(
+            &cuda,
+            &q,
+            &mut got_out,
+            &mut splits,
+            None,
+            None,
+            Some(&k_q8),
+            Some(&v_q8),
+            Some(&k_sc),
+            Some(&v_sc),
+            true,
+            true,
+            Some((pos, 0)),
+            None,
+            kv_stride,
+            head_dim,
+            n_head,
+            kv_heads,
+            cache_len,
+            bpr,
+            false,
+            scale,
+            0.0,
+            AttentionBiasInputs::default(),
+            mantle_cuda::AttentionOutEpilogue {
+                gate: Some(gate_buf),
+                per_head,
+                xq: Some(&mut got_xq),
+                xs: Some(&mut got_xs),
+            },
+        )
+        .expect("fused epilogue");
+
+        let want_out = download(&cuda, &ref_out, q_dim);
+        let got_out_h = download(&cuda, &got_out, q_dim);
+        check(
+            &format!("epilogue out pos={pos} per_head={per_head}"),
+            &got_out_h,
+            &want_out,
+        );
+
+        let want_xs = download(&cuda, &ref_xs, q_bpr);
+        let got_xs_h = download(&cuda, &got_xs, q_bpr);
+        check(
+            &format!("epilogue xs pos={pos} per_head={per_head}"),
+            &got_xs_h,
+            &want_xs,
+        );
+
+        let mut want_xq = vec![0i8; q_dim];
+        let mut got_xq_h = vec![0i8; q_dim];
+        ref_xq.download_i8(&cuda, &mut want_xq).expect("dl want xq");
+        got_xq.download_i8(&cuda, &mut got_xq_h).expect("dl got xq");
+        assert_eq!(got_xq_h, want_xq, "epilogue xq mismatch pos={pos}");
+    }
 }

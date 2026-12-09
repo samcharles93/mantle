@@ -176,6 +176,8 @@ pub struct Cuda {
     stream: ffi::CudaStream,
     /// Multiprocessors on the device, which sizes how widely a launch splits.
     sm_count: usize,
+    /// `(major, minor)` compute capability of the active device.
+    compute_cap: (i32, i32),
     /// Present when per-operation timing is on; see [`profile`].
     profiler: Option<std::rc::Rc<profile::Recorder>>,
 }
@@ -221,7 +223,9 @@ impl Cuda {
         )?;
         let mut device = 0i32;
         let mut sms = 0i32;
-        // SAFETY: both out-parameters are valid pointers to i32.
+        let mut major = 0i32;
+        let mut minor = 0i32;
+        // SAFETY: all out-parameters are valid pointers to i32.
         check(unsafe { ffi::cudaGetDevice(&mut device) }, "cudaGetDevice")?;
         check(
             unsafe {
@@ -233,9 +237,30 @@ impl Cuda {
             },
             "cudaDeviceGetAttribute",
         )?;
+        check(
+            unsafe {
+                ffi::cudaDeviceGetAttribute(
+                    &mut major,
+                    ffi::CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR,
+                    device,
+                )
+            },
+            "cudaDeviceGetAttribute",
+        )?;
+        check(
+            unsafe {
+                ffi::cudaDeviceGetAttribute(
+                    &mut minor,
+                    ffi::CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MINOR,
+                    device,
+                )
+            },
+            "cudaDeviceGetAttribute",
+        )?;
         Ok(Self {
             stream,
             sm_count: usize::try_from(sms).unwrap_or(1).max(1),
+            compute_cap: (major, minor),
             profiler: None,
         })
     }
@@ -243,6 +268,16 @@ impl Cuda {
     /// Multiprocessors on the device.
     pub fn sm_count(&self) -> usize {
         self.sm_count
+    }
+
+    /// `(major, minor)` compute capability of the active CUDA device.
+    pub fn compute_cap(&self) -> (i32, i32) {
+        self.compute_cap
+    }
+
+    /// Whether Hopper+ Programmatic Dependent Launch (`sm_90+`) is supported.
+    pub fn supports_pdl(&self) -> bool {
+        self.compute_cap.0 >= 9
     }
 
     /// Turns on per-operation timing for work queued on this stream.

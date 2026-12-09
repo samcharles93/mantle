@@ -1046,6 +1046,255 @@ fn launch_l2_clip(
     )
 }
 
+/// Fused in-place per-head L2 clip and per-position log scaling (`pos` from host).
+#[allow(clippy::too_many_arguments)]
+pub fn l2_clip_log_scale_headwise_in_place(
+    cuda: &Cuda,
+    data: &mut DeviceBuffer,
+    scale: Option<&DeviceBuffer>,
+    head_dim: usize,
+    heads_per_token: usize,
+    total_heads: usize,
+    threshold: f32,
+    start_pos: usize,
+    alpha: f32,
+    floor: usize,
+) -> Result<(), CudaError> {
+    launch_l2_clip_log_scale_in_place(
+        cuda,
+        data,
+        scale,
+        head_dim,
+        heads_per_token,
+        total_heads,
+        threshold,
+        None,
+        start_pos,
+        alpha,
+        floor,
+    )
+}
+
+/// Fused in-place per-head L2 clip and per-position log scaling (`pos` from `step_meta[1]`).
+#[allow(clippy::too_many_arguments)]
+pub fn l2_clip_log_scale_headwise_in_place_dev(
+    cuda: &Cuda,
+    data: &mut DeviceBuffer,
+    scale: Option<&DeviceBuffer>,
+    head_dim: usize,
+    heads_per_token: usize,
+    total_heads: usize,
+    threshold: f32,
+    step_meta: &DeviceBuffer,
+    alpha: f32,
+    floor: usize,
+) -> Result<(), CudaError> {
+    launch_l2_clip_log_scale_in_place(
+        cuda,
+        data,
+        scale,
+        head_dim,
+        heads_per_token,
+        total_heads,
+        threshold,
+        Some(step_meta),
+        0,
+        alpha,
+        floor,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_l2_clip_log_scale_in_place(
+    cuda: &Cuda,
+    data: &mut DeviceBuffer,
+    scale: Option<&DeviceBuffer>,
+    head_dim: usize,
+    heads_per_token: usize,
+    total_heads: usize,
+    threshold: f32,
+    step_meta: Option<&DeviceBuffer>,
+    start_pos: usize,
+    alpha: f32,
+    floor: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaL2ClipLogScaleHeadwiseF32";
+    let total = total_heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "total_heads * head_dim overflows"))?;
+    data.require_len(total, OP)?;
+    let scale_ptr = match scale {
+        Some(s) => {
+            s.require_len(heads_per_token * head_dim, OP)?;
+            s.f32_const(OP)?
+        }
+        None => std::ptr::null(),
+    };
+    let head_dim_c = dim(OP, "head_dim", head_dim)?;
+    let heads_pt_c = dim(OP, "heads_per_token", heads_per_token)?;
+    let total_heads_c = dim(OP, "total_heads", total_heads)?;
+    let floor_c = dim(OP, "floor", floor)?;
+    let ptr = data.f32_ptr(OP)?;
+    let status = match step_meta {
+        Some(meta) => {
+            let pos_ptr = meta.i32_const_at(OP, 1)?;
+            // SAFETY: validated `data`, optional `scale`, and `pos_ptr` into live `step_meta`.
+            unsafe {
+                ffi::mantleCudaL2ClipLogScaleHeadwiseF32Dev(
+                    ptr,
+                    ptr as *const f32,
+                    scale_ptr,
+                    head_dim_c,
+                    heads_pt_c,
+                    total_heads_c,
+                    threshold,
+                    pos_ptr,
+                    alpha,
+                    floor_c,
+                    cuda.stream,
+                )
+            }
+        }
+        None => {
+            let start_c = crate::count(OP, "start_pos", start_pos)?;
+            // SAFETY: validated `data` and optional `scale`.
+            unsafe {
+                ffi::mantleCudaL2ClipLogScaleHeadwiseF32(
+                    ptr,
+                    ptr as *const f32,
+                    scale_ptr,
+                    head_dim_c,
+                    heads_pt_c,
+                    total_heads_c,
+                    threshold,
+                    start_c,
+                    alpha,
+                    floor_c,
+                    cuda.stream,
+                )
+            }
+        }
+    };
+    check(status, OP)
+}
+
+/// Fused local-layer Inkling Q/K/V/rel prep (static short-conv + L2 clip + V rms0) and Q8 KV store.
+#[allow(clippy::too_many_arguments)]
+pub fn inkling_local_qkvr_prep_store_q8(
+    cuda: &Cuda,
+    q: &mut DeviceBuffer,
+    q_clip_scale: Option<&DeviceBuffer>,
+    k: &mut DeviceBuffer,
+    k_conv_w: &DeviceBuffer,
+    k_conv_state: &mut DeviceBuffer,
+    v: &mut DeviceBuffer,
+    v_conv_w: &DeviceBuffer,
+    v_conv_state: &mut DeviceBuffer,
+    rel: Option<&mut DeviceBuffer>,
+    rel_clip_scale: Option<&DeviceBuffer>,
+    k_q_cache: &mut DeviceBuffer,
+    k_scales: &mut DeviceBuffer,
+    v_q_cache: &mut DeviceBuffer,
+    v_scales: &mut DeviceBuffer,
+    step_meta: Option<&DeviceBuffer>,
+    cache_pos: usize,
+    cache_len: usize,
+    kv_stride: usize,
+    blocks_per_row: usize,
+    n_head: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    d_rel: usize,
+    kernel: usize,
+    qk_threshold: f32,
+    rel_threshold: f32,
+    eps: f32,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaInklingLocalQkvrPrepStoreQ8";
+    if head_dim > 512 || !head_dim.is_multiple_of(32) || !(2..=4).contains(&kernel) {
+        return Err(CudaError::invalid(
+            OP,
+            "requires head_dim <= 512 multiple of 32 and kernel in 2..=4",
+        ));
+    }
+    let q_total = n_head * head_dim;
+    let kv_total = kv_heads * head_dim;
+    if kv_stride < kv_total || blocks_per_row < kv_total / 32 {
+        return Err(CudaError::invalid(OP, "kv_stride/blocks_per_row too small"));
+    }
+    q.require_len(q_total, OP)?;
+    k.require_len(kv_total, OP)?;
+    v.require_len(kv_total, OP)?;
+    k_conv_w.require_len(kv_total * kernel, OP)?;
+    v_conv_w.require_len(kv_total * kernel, OP)?;
+    k_conv_state.require_len(kv_total * (kernel - 1), OP)?;
+    v_conv_state.require_len(kv_total * (kernel - 1), OP)?;
+    k_q_cache.require_len(cache_len * kv_stride, OP)?;
+    v_q_cache.require_len(cache_len * kv_stride, OP)?;
+    k_scales.require_len(cache_len * blocks_per_row, OP)?;
+    v_scales.require_len(cache_len * blocks_per_row, OP)?;
+
+    let q_clip_ptr = match q_clip_scale {
+        Some(sc) => {
+            sc.require_len(q_total, OP)?;
+            sc.f32_const(OP)?
+        }
+        None => std::ptr::null(),
+    };
+    let (rel_ptr, rel_clip_ptr, d_rel_c) = match (rel, rel_clip_scale) {
+        (Some(r), Some(rc)) => {
+            let rel_total = n_head * d_rel;
+            r.require_len(rel_total, OP)?;
+            rc.require_len(rel_total, OP)?;
+            (r.f32_ptr(OP)?, rc.f32_const(OP)?, dim(OP, "d_rel", d_rel)?)
+        }
+        (Some(r), None) => {
+            let rel_total = n_head * d_rel;
+            r.require_len(rel_total, OP)?;
+            (r.f32_ptr(OP)?, std::ptr::null(), dim(OP, "d_rel", d_rel)?)
+        }
+        (None, _) => (std::ptr::null_mut(), std::ptr::null(), 0),
+    };
+    let (pos_ptr, cache_pos_c) = match step_meta {
+        Some(meta) => (meta.i32_const_at(OP, 1)?, 0),
+        None => (std::ptr::null(), crate::count(OP, "cache_pos", cache_pos)?),
+    };
+    let args = ffi::InklingLocalQkvrArgsC {
+        q: q.f32_ptr(OP)?,
+        q_clip_scale: q_clip_ptr,
+        k: k.f32_ptr(OP)?,
+        k_conv_w: k_conv_w.f32_const(OP)?,
+        k_conv_state: k_conv_state.f32_ptr(OP)?,
+        v: v.f32_ptr(OP)?,
+        v_conv_w: v_conv_w.f32_const(OP)?,
+        v_conv_state: v_conv_state.f32_ptr(OP)?,
+        rel: rel_ptr,
+        rel_clip_scale: rel_clip_ptr,
+        k_q_cache: k_q_cache.i8_ptr(OP)?,
+        k_scales: k_scales.f32_ptr(OP)?,
+        v_q_cache: v_q_cache.i8_ptr(OP)?,
+        v_scales: v_scales.f32_ptr(OP)?,
+        pos_ptr,
+        cache_pos: cache_pos_c,
+        cache_len: dim(OP, "cache_len", cache_len)?,
+        kv_stride: dim(OP, "kv_stride", kv_stride)?,
+        blocks_per_row: dim(OP, "blocks_per_row", blocks_per_row)?,
+        n_head: dim(OP, "n_head", n_head)?,
+        kv_heads: dim(OP, "kv_heads", kv_heads)?,
+        head_dim: dim(OP, "head_dim", head_dim)?,
+        d_rel: d_rel_c,
+        kernel: dim(OP, "kernel", kernel)?,
+        qk_threshold,
+        rel_threshold,
+        eps,
+    };
+    // SAFETY: every buffer pointer inside `args` covers its validated shape on the live stream.
+    check(
+        unsafe { ffi::mantleCudaInklingLocalQkvrPrepStoreQ8(&args, cuda.stream) },
+        OP,
+    )
+}
+
 /// Per-head L2 clip: `dst = clip(src * scale?, threshold)` over `total_heads`
 /// contiguous chunks of `head_dim`.
 pub fn l2_clip_headwise(
@@ -2237,5 +2486,214 @@ mod tests {
         let mut got = vec![0i32; rows];
         d_out.download_i32(&cuda, &mut got).expect("dl");
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn inkling_local_qkvr_prep_store_q8_matches_unfused_path() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let (n_head, kv_heads, head_dim, d_rel, kernel) =
+            (24usize, 8usize, 128usize, 16usize, 4usize);
+        let q_total = n_head * head_dim;
+        let kv_total = kv_heads * head_dim;
+        let rel_total = n_head * d_rel;
+        let cache_len = 8usize;
+        let bpr = kv_total / 32;
+        let (qk_thresh, rel_thresh, eps) = (25.0f32, 25.0f32, 1e-6f32);
+
+        let vec = |len: usize, seed: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i * 17 + seed) % 97) as f32 - 48.0) * 0.05)
+                .collect()
+        };
+        let q_init = vec(q_total, 1);
+        let q_sc = vec(q_total, 2)
+            .into_iter()
+            .map(|v| v.abs() + 0.5)
+            .collect::<Vec<_>>();
+        let k_init = vec(kv_total, 3);
+        let v_init = vec(kv_total, 4);
+        let kw_init = vec(kv_total * kernel, 5);
+        let vw_init = vec(kv_total * kernel, 6);
+        let ks_init = vec(kv_total * (kernel - 1), 7);
+        let vs_init = vec(kv_total * (kernel - 1), 8);
+        let rel_init = vec(rel_total, 9);
+        let rel_sc = vec(rel_total, 10)
+            .into_iter()
+            .map(|v| v.abs() + 0.5)
+            .collect::<Vec<_>>();
+
+        // Unfused reference
+        let mut ref_q = cuda.alloc_from(&q_init).expect("rq");
+        let d_q_sc = cuda.alloc_from(&q_sc).expect("qs");
+        let mut ref_k = cuda.alloc_from(&k_init).expect("rk");
+        let mut ref_v = cuda.alloc_from(&v_init).expect("rv");
+        let d_kw = cuda.alloc_from(&kw_init).expect("kw");
+        let d_vw = cuda.alloc_from(&vw_init).expect("vw");
+        let mut ref_ks = cuda.alloc_from(&ks_init).expect("rks");
+        let mut ref_vs = cuda.alloc_from(&vs_init).expect("rvs");
+        let mut ref_rel = cuda.alloc_from(&rel_init).expect("rrel");
+        let d_rel_sc = cuda.alloc_from(&rel_sc).expect("rs");
+        let mut ref_kq = cuda.alloc_i8(cache_len * kv_total).expect("rkq");
+        let mut ref_ksc = cuda.alloc_f32(cache_len * bpr).expect("rksc");
+        let mut ref_vq = cuda.alloc_i8(cache_len * kv_total).expect("rvq");
+        let mut ref_vsc = cuda.alloc_f32(cache_len * bpr).expect("rvsc");
+
+        crate::causal_short_conv_static_in_place(
+            &cuda,
+            &mut ref_k,
+            &d_kw,
+            &mut ref_ks,
+            1,
+            kv_total,
+            kernel,
+        )
+        .expect("conv k");
+        l2_clip_headwise_in_place(
+            &cuda, &mut ref_k, None, head_dim, kv_heads, kv_heads, qk_thresh,
+        )
+        .expect("clip k");
+        crate::causal_short_conv_static_in_place(
+            &cuda,
+            &mut ref_v,
+            &d_vw,
+            &mut ref_vs,
+            1,
+            kv_total,
+            kernel,
+        )
+        .expect("conv v");
+        rms0_headwise_in_place(&cuda, &mut ref_v, eps, head_dim, kv_heads).expect("rms0 v");
+        l2_clip_headwise_in_place(
+            &cuda,
+            &mut ref_q,
+            Some(&d_q_sc),
+            head_dim,
+            n_head,
+            n_head,
+            qk_thresh,
+        )
+        .expect("clip q");
+        l2_clip_headwise_in_place(
+            &cuda,
+            &mut ref_rel,
+            Some(&d_rel_sc),
+            d_rel,
+            n_head,
+            n_head,
+            rel_thresh,
+        )
+        .expect("clip rel");
+        let slot = 3usize;
+        crate::store_kv_pairs_q8_row_broadcast(
+            &cuda,
+            &mut ref_kq,
+            &mut ref_ksc,
+            &mut ref_vq,
+            &mut ref_vsc,
+            &ref_k,
+            &ref_v,
+            slot,
+            kv_total,
+            bpr,
+        )
+        .expect("store ref");
+
+        // Fused path
+        let mut got_q = cuda.alloc_from(&q_init).expect("gq");
+        let mut got_k = cuda.alloc_from(&k_init).expect("gk");
+        let mut got_v = cuda.alloc_from(&v_init).expect("gv");
+        let mut got_ks = cuda.alloc_from(&ks_init).expect("gks");
+        let mut got_vs = cuda.alloc_from(&vs_init).expect("gvs");
+        let mut got_rel = cuda.alloc_from(&rel_init).expect("grel");
+        let mut got_kq = cuda.alloc_i8(cache_len * kv_total).expect("gkq");
+        let mut got_ksc = cuda.alloc_f32(cache_len * bpr).expect("gksc");
+        let mut got_vq = cuda.alloc_i8(cache_len * kv_total).expect("gvq");
+        let mut got_vsc = cuda.alloc_f32(cache_len * bpr).expect("gvsc");
+        let step_meta = cuda.alloc_i32(2).expect("meta");
+        step_meta
+            .upload_i32_async(&cuda, &[0, (cache_len + slot) as i32])
+            .expect("up meta");
+
+        inkling_local_qkvr_prep_store_q8(
+            &cuda,
+            &mut got_q,
+            Some(&d_q_sc),
+            &mut got_k,
+            &d_kw,
+            &mut got_ks,
+            &mut got_v,
+            &d_vw,
+            &mut got_vs,
+            Some(&mut got_rel),
+            Some(&d_rel_sc),
+            &mut got_kq,
+            &mut got_ksc,
+            &mut got_vq,
+            &mut got_vsc,
+            Some(&step_meta),
+            0,
+            cache_len,
+            kv_total,
+            bpr,
+            n_head,
+            kv_heads,
+            head_dim,
+            d_rel,
+            kernel,
+            qk_thresh,
+            rel_thresh,
+            eps,
+        )
+        .expect("fused qkvr");
+
+        let mut rq_h = vec![0.0f32; q_total];
+        let mut gq_h = vec![0.0f32; q_total];
+        ref_q.download(&cuda, &mut rq_h).expect("dl rq");
+        got_q.download(&cuda, &mut gq_h).expect("dl gq");
+        let max_q = rq_h
+            .iter()
+            .zip(&gq_h)
+            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(max_q <= 1e-5, "q diff={max_q}");
+
+        let mut rr_h = vec![0.0f32; rel_total];
+        let mut gr_h = vec![0.0f32; rel_total];
+        ref_rel.download(&cuda, &mut rr_h).expect("dl rr");
+        got_rel.download(&cuda, &mut gr_h).expect("dl gr");
+        let max_rel = rr_h
+            .iter()
+            .zip(&gr_h)
+            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(max_rel <= 1e-5, "rel diff={max_rel}");
+
+        let mut rks_h = vec![0.0f32; kv_total * (kernel - 1)];
+        let mut gks_h = vec![0.0f32; kv_total * (kernel - 1)];
+        ref_ks.download(&cuda, &mut rks_h).expect("dl rks");
+        got_ks.download(&cuda, &mut gks_h).expect("dl gks");
+        assert_eq!(rks_h, gks_h, "k conv state mismatch");
+
+        let mut rkq_h = vec![0i8; cache_len * kv_total];
+        let mut gkq_h = vec![0i8; cache_len * kv_total];
+        ref_kq.download_i8(&cuda, &mut rkq_h).expect("dl rkq");
+        got_kq.download_i8(&cuda, &mut gkq_h).expect("dl gkq");
+        let slice_range = slot * kv_total..(slot + 1) * kv_total;
+        let max_iq = rkq_h[slice_range.clone()]
+            .iter()
+            .zip(&gkq_h[slice_range])
+            .fold(0i32, |m, (a, b)| m.max((*a as i32 - *b as i32).abs()));
+        assert!(max_iq <= 1, "k q8 max code delta={max_iq}");
+
+        let mut rvq_h = vec![0i8; cache_len * kv_total];
+        let mut gvq_h = vec![0i8; cache_len * kv_total];
+        ref_vq.download_i8(&cuda, &mut rvq_h).expect("dl rvq");
+        got_vq.download_i8(&cuda, &mut gvq_h).expect("dl gvq");
+        let slice_range = slot * kv_total..(slot + 1) * kv_total;
+        let max_vq = rvq_h[slice_range.clone()]
+            .iter()
+            .zip(&gvq_h[slice_range])
+            .fold(0i32, |m, (a, b)| m.max((*a as i32 - *b as i32).abs()));
+        assert!(max_vq <= 1, "v q8 max code delta={max_vq}");
     }
 }

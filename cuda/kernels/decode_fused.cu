@@ -2,6 +2,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "pdl.h"
 #include "quant_act.h"
 #include "rope.h"
 
@@ -152,6 +153,72 @@ __global__ void df_residual_rmsnorm_kernel(
   }
 }
 
+struct DecodeQkPrepStoreQ8Args {
+  const float *q_in;
+  const float *k_in;
+  const float *v_in;
+  float *q_out;
+  int8_t *k_q_cache;
+  float *k_scales;
+  int8_t *v_q_cache;
+  float *v_scales;
+  const float *q_bias;
+  const float *k_bias;
+  const float *v_bias;
+  const float *q_w;
+  const float *k_w;
+  const float *v_ones;
+  const double *inv_freq;
+  const int *pos_ptr;
+  int pos;
+  int cache_pos;
+  int cache_len;
+  int kv_stride;
+  int blocks_per_row;
+  float rope_scale;
+  int head_dim;
+  int half;
+  int n_heads_q;
+  int n_heads_k;
+  float eps;
+};
+
+__device__ __forceinline__ void df_prep_head(
+    const float *__restrict__ src, const float *__restrict__ bias,
+    const float *__restrict__ w, const double *__restrict__ inv_freq,
+    float *dst, float *red, int pos_val, float rope_scale, int head_dim,
+    int half, float eps) {
+  const int tid = threadIdx.x;
+  float sum_sq = 0.0f;
+  for (int i = tid; i < head_dim; i += blockDim.x) {
+    float v = src[i];
+    if (bias)
+      v = __fadd_rn(v, bias[i]);
+    dst[i] = v;
+    sum_sq += v * v;
+  }
+  if (w) {
+    const float total = df_block_sum(sum_sq, red);
+    const float scale = rsqrtf(total / float(head_dim) + eps);
+    for (int i = tid; i < head_dim; i += blockDim.x)
+      dst[i] = dst[i] * scale * w[i];
+  }
+
+  if (half > 0) {
+    __syncthreads();
+    for (int i = tid; i < half; i += blockDim.x) {
+      float c, s;
+      rope_sincosf(static_cast<double>(pos_val), inv_freq[i], &s, &c);
+      c *= rope_scale;
+      s *= rope_scale;
+      const float x0 = dst[i];
+      const float x1 = dst[i + half];
+      dst[i] = x0 * c - x1 * s;
+      dst[i + half] = x0 * s + x1 * c;
+    }
+  }
+}
+
 // Bias, per-head RMSNorm and RoPE for the Q heads and (when n_heads_k > 0) the
 // K heads, one block per head. Q and K are read from the projection buffers
 // and written to the normalised ones, so the projections stay intact.
@@ -164,7 +231,6 @@ __global__ void df_qk_prep_kernel(
     const double *__restrict__ inv_freq, const int *pos_ptr, int pos,
     float rope_scale, int head_dim, int half, int n_heads_q, float eps) {
   __shared__ float red[256];
-  const int tid = threadIdx.x;
   const int head = blockIdx.x;
   const float *src;
   float *dst;
@@ -185,36 +251,55 @@ __global__ void df_qk_prep_kernel(
     h = head - n_heads_q;
   }
   const size_t base = static_cast<size_t>(h) * head_dim;
+  const int pos_val = pos_ptr ? *pos_ptr : pos;
+  df_prep_head(src + base, bias ? bias + base : nullptr, w, inv_freq,
+               dst + base, red, pos_val, rope_scale, head_dim, half, eps);
+}
 
-  float sum_sq = 0.0f;
-  for (int i = tid; i < head_dim; i += blockDim.x) {
-    float v = src[base + i];
-    if (bias)
-      v = __fadd_rn(v, bias[base + i]);
-    dst[base + i] = v;
-    sum_sq += v * v;
-  }
-  if (w) {
-    const float total = df_block_sum(sum_sq, red);
-    const float scale = rsqrtf(total / float(head_dim) + eps);
-    for (int i = tid; i < head_dim; i += blockDim.x)
-      dst[base + i] = dst[base + i] * scale * w[i];
+// Fused Q/K norm+RoPE + V optional bias/norm + Q8 K/V cache quantization/store.
+// Grid: n_heads_q (Q) + n_heads_k (K) + n_heads_k (V).
+__global__ void df_qk_prep_store_kv_q8_kernel(const DecodeQkPrepStoreQ8Args a) {
+  __shared__ float red[256];
+  __shared__ float kv_tmp[1024];
+  const int head = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int pos_val = a.pos_ptr ? *a.pos_ptr : a.pos;
+
+  if (head < a.n_heads_q) {
+    const size_t base = static_cast<size_t>(head) * a.head_dim;
+    df_prep_head(a.q_in + base, a.q_bias ? a.q_bias + base : nullptr, a.q_w,
+                 a.inv_freq, a.q_out + base, red, pos_val, a.rope_scale,
+                 a.head_dim, a.half, a.eps);
+    return;
   }
 
-  if (half > 0) {
-    __syncthreads();
-    const int pos_val = pos_ptr ? *pos_ptr : pos;
-    float *xh = dst + base;
-    for (int i = tid; i < half; i += blockDim.x) {
-      float c, s;
-      rope_sincosf(static_cast<double>(pos_val), inv_freq[i], &s, &c);
-      c *= rope_scale;
-      s *= rope_scale;
-      const float x0 = xh[i];
-      const float x1 = xh[i + half];
-      xh[i] = x0 * c - x1 * s;
-      xh[i + half] = x0 * s + x1 * c;
-    }
+  const int kv_idx = head - a.n_heads_q;
+  const bool is_k = kv_idx < a.n_heads_k;
+  const int h = is_k ? kv_idx : (kv_idx - a.n_heads_k);
+  const size_t base = static_cast<size_t>(h) * a.head_dim;
+  if (is_k) {
+    df_prep_head(a.k_in + base, a.k_bias ? a.k_bias + base : nullptr, a.k_w,
+                 a.inv_freq, kv_tmp, red, pos_val, a.rope_scale, a.head_dim,
+                 a.half, a.eps);
+  } else {
+    df_prep_head(a.v_in + base, a.v_bias ? a.v_bias + base : nullptr,
+                 a.v_ones, nullptr, kv_tmp, red, pos_val, 1.0f, a.head_dim, 0,
+                 a.eps);
+  }
+  __syncthreads();
+
+  const int slot = a.pos_ptr ? (pos_val % a.cache_len) : a.cache_pos;
+  const int blocks_per_head = a.head_dim >> 5;
+  const int warps = blockDim.x >> 5;
+  const int lane = tid & 31;
+  int8_t *qdst = (is_k ? a.k_q_cache : a.v_q_cache) +
+                 static_cast<size_t>(slot) * a.kv_stride +
+                 static_cast<size_t>(h) * a.head_dim;
+  float *sdst = (is_k ? a.k_scales : a.v_scales) +
+                static_cast<size_t>(slot) * a.blocks_per_row +
+                static_cast<size_t>(h) * blocks_per_head;
+  for (int blk = tid >> 5; blk < blocks_per_head; blk += warps) {
+    mantle_quantize_kv_block_q8(qdst, sdst, kv_tmp, blk, a.head_dim, lane);
   }
 }
 
@@ -395,6 +480,29 @@ int mantleCudaDecodeQkPrepDev(const float *q_in, const float *k_in,
   return launch_decode_qk_prep(q_in, k_in, q_out, k_out, q_bias, k_bias, q_w,
                                k_w, inv_freq, pos_ptr, 0, rope_scale, head_dim,
                                half, n_heads_q, n_heads_k, eps, stream);
+}
+
+int mantleCudaDecodeQkPrepStoreKvQ8(const DecodeQkPrepStoreQ8Args *args,
+                                      cudaStream_t stream) {
+  if (!args)
+    return cudaErrorInvalidValue;
+  DecodeQkPrepStoreQ8Args a = *args;
+  if (!a.q_in || !a.k_in || !a.v_in || !a.q_out || !a.k_q_cache ||
+      !a.k_scales || !a.v_q_cache || !a.v_scales || a.head_dim <= 0 ||
+      a.head_dim > 1024 || (a.head_dim & 31) != 0 || a.n_heads_q <= 0 ||
+      a.n_heads_k <= 0 || a.half < 0 || a.half * 2 > a.head_dim ||
+      (a.half > 0 && !a.inv_freq) ||
+      a.kv_stride < a.n_heads_k * a.head_dim ||
+      a.blocks_per_row < (a.n_heads_k * a.head_dim) / 32 ||
+      (a.pos_ptr ? a.cache_len <= 0 : a.cache_pos < 0))
+    return cudaErrorInvalidValue;
+  if (a.rope_scale == 0.0f)
+    a.rope_scale = 1.0f;
+  const int threads = df_norm_threads(a.head_dim);
+  const unsigned grid_x = static_cast<unsigned>(a.n_heads_q + 2 * a.n_heads_k);
+  return static_cast<int>(mantle_launch_pdl(
+      stream, dim3(grid_x), dim3(threads), 0,
+      df_qk_prep_store_kv_q8_kernel, a));
 }
 
 int mantleCudaDecodeActMulQuant(const float *gate, const float *up, float *out,

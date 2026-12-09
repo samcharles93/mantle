@@ -118,14 +118,15 @@ use crate::moe::{
     table_mat_regions,
 };
 use crate::{
-    AttentionSplits, Blas, Cuda, CudaError, DECODE_MAX_CHUNKS, DType, DeviceBuffer,
-    EmbeddingFormat, EmbeddingTable, GatedActivation, GemmShape, PinnedBuffer, QkPrep, QkSide,
-    QuantActivation, QuantK4Segment, QuantSegment, QuantTableSegment, QuantTarget, ResidualRmsNorm,
-    StreamEvent, TableFormat, act_mul_quantize, add_vectors, add_vectors_n, argmax_into_n,
-    attention_inner_f16_cache, attention_inner_f16_cache_dev, attention_inner_mixed_cache,
-    attention_inner_mixed_cache_dev, attn_gate_scale_quant, convert_f32_to_bf16_n, decode_chunks,
-    decode_head_warps, deltanet_l2norm, deltanet_recurrent, embed_gather, embed_gather_dev,
-    gather_kv_f16, gather_kv_q8, gelu_mul_n, logit_softcap, mamba_depthwise_conv,
+    AttentionOutEpilogue, AttentionSplits, Blas, Cuda, CudaError, DECODE_MAX_CHUNKS, DType,
+    DeviceBuffer, EmbeddingFormat, EmbeddingTable, GatedActivation, GemmShape, PinnedBuffer,
+    QkPrep, QkSide, QuantActivation, QuantK4Segment, QuantSegment, QuantTableSegment, QuantTarget,
+    ResidualRmsNorm, StreamEvent, TableFormat, act_mul_quantize, add_vectors, add_vectors_n,
+    argmax_into_n, attention_decode_mixed_biased_epilogue, attention_inner_f16_cache,
+    attention_inner_f16_cache_dev, attention_inner_mixed_cache, attention_inner_mixed_cache_dev,
+    attn_gate_scale_quant, convert_f32_to_bf16_n, decode_chunks, decode_head_warps,
+    deltanet_l2norm, deltanet_recurrent, embed_gather, embed_gather_dev, gather_kv_f16,
+    gather_kv_q8, gelu_mul_n, logit_softcap, mamba_depthwise_conv, qk_prep_store_kv_q8,
     qsa_score_blocks_u64, qsa_select_positions, qsa_step_tail_compress, qsa_topk_temp_bytes,
     quant_decode_dp4a, quant_decode_dp4a_multi, quant_decode_dp4a_multi_split,
     quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi, quant_decode_quantize_x,
@@ -133,8 +134,9 @@ use crate::{
     quant_matvec_k4, quant_matvec_q4, quant_matvec_table, rmsnorm, rmsnorm_gated_heads_quant,
     rmsnorm_rows, round_bf16_n, scale_by_sigmoid_rows, scale_f32_in_place, scale_f32_in_place_n,
     shortconv_depthwise, shortconv_depthwise_exact, silu_f32_in_place_n, silu_mul_n,
-    split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_f16_dev,
+    small_bf16_matvec_f32_slice, split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_f16_dev,
     store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev,
+    supports_fused_out_gate_quant,
 };
 
 /// Errors from device loading and decoding.
@@ -960,6 +962,14 @@ impl Resident {
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn bf16_matrix(&self) -> Option<(&DeviceBuffer, usize, usize)> {
+        (self.layout == ResidentLayout::DenseBf16 && self.stride == self.cols).then_some((
+            &self.buffers.primary,
+            self.rows,
+            self.cols,
+        ))
     }
 
     /// `out = W * x`. `x` must hold at least `self.cols` elements, `out` at
@@ -5857,6 +5867,92 @@ fn attention_chunk_counts(layers: &[DeviceLayer], pos: usize, sm_count: usize) -
 }
 
 #[allow(clippy::too_many_arguments)]
+fn attend_kv_storage_epilogue(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    splits: &mut AttentionSplits,
+    storage: &DeviceKvStorage,
+    pos: usize,
+    start: usize,
+    dev_step: Option<(&DeviceBuffer, usize, usize)>,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+    ring: bool,
+    scale: f32,
+    softcap: f32,
+    epilogue: AttentionOutEpilogue<'_>,
+) -> Result<(), DeviceError> {
+    let pos_start = dev_step.is_none().then_some((pos, start));
+    match storage {
+        DeviceKvStorage::F16 { k, v } => attention_decode_mixed_biased_epilogue(
+            cuda,
+            q,
+            out,
+            splits,
+            Some(k),
+            Some(v),
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            pos_start,
+            dev_step,
+            kv_stride,
+            head_dim,
+            n_head,
+            kv_heads,
+            cache_len,
+            0,
+            ring,
+            scale,
+            softcap,
+            crate::AttentionBiasInputs::default(),
+            epilogue,
+        )?,
+        DeviceKvStorage::Q8 {
+            k,
+            k_scales,
+            v,
+            v_scales,
+            blocks_per_row,
+        } => attention_decode_mixed_biased_epilogue(
+            cuda,
+            q,
+            out,
+            splits,
+            None,
+            None,
+            Some(k),
+            Some(v),
+            Some(k_scales),
+            Some(v_scales),
+            true,
+            true,
+            pos_start,
+            dev_step,
+            kv_stride,
+            head_dim,
+            n_head,
+            kv_heads,
+            cache_len,
+            *blocks_per_row,
+            ring,
+            scale,
+            softcap,
+            crate::AttentionBiasInputs::default(),
+            epilogue,
+        )?,
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn attend_kv_storage(
     cuda: &Cuda,
     q: &DeviceBuffer,
@@ -6100,13 +6196,18 @@ fn run_qsa_attention(
     softcap: f32,
     n_head: usize,
     ready: Option<usize>,
-) -> Result<(), DeviceError> {
+    fuse_epilogue: bool,
+    has_gate: bool,
+    gate_per_head: bool,
+    wants_o_ready: bool,
+) -> Result<bool, DeviceError> {
     let Scratch {
         norm,
         q_normed,
         attn_out,
         attn_splits,
         bf16_act,
+        gate,
         x_quant,
         x_scale,
         qsa: qsa_scratch,
@@ -6117,6 +6218,118 @@ fn run_qsa_attention(
         .ok_or_else(|| shape("qsa", "missing QsaScratch"))?;
     let heads = qsa.heads;
     let head_dim = qsa.head_dim;
+    let complete = (pos + 1) / qsa.compress_ratio;
+    let keep = qsa.budget / qsa.compress_ratio;
+    let non_sparse = complete <= keep;
+    let dev_meta = dev_step.map(|(meta, _, _)| meta);
+    let rope_half = if qsa.apply_rope {
+        attention.rope_half
+    } else {
+        0
+    };
+
+    if non_sparse {
+        // Skip QSA completely if the ring/cache capacity can never exceed `budget`.
+        if cache.cache_len > qsa.budget {
+            let (Some(tail), Some(blocks)) = (&mut cache.qsa_tail, &mut cache.qsa_blocks) else {
+                return Err(shape("qsa", "missing qsa_tail or qsa_blocks buffer"));
+            };
+            let max_blocks = blocks.len() / head_dim;
+            let tail_heads = if let Some((w, rows, cols)) = qsa.qk_proj.bf16_matrix()
+                && rows >= (heads + 1) * head_dim
+            {
+                small_bf16_matvec_f32_slice(
+                    cuda,
+                    w,
+                    heads * head_dim,
+                    norm,
+                    &mut qs.qk,
+                    head_dim,
+                    cols,
+                )?;
+                0
+            } else {
+                matvec_selected_ready(
+                    cuda,
+                    blas,
+                    mode,
+                    &qsa.qk_proj,
+                    &mut qs.qk,
+                    norm,
+                    bf16_act,
+                    x_quant,
+                    x_scale,
+                    ready,
+                )?;
+                heads
+            };
+            qsa_step_tail_compress(
+                cuda,
+                tail,
+                blocks,
+                &qs.qk,
+                &qsa.k_norm,
+                (rope_half > 0).then_some(&*attention.rope_inv_freq),
+                pos,
+                dev_meta,
+                tail_heads,
+                head_dim,
+                qsa.compress_ratio,
+                rope_half,
+                attention.rope_scale,
+                eps,
+                max_blocks,
+            )?;
+        }
+
+        if fuse_epilogue {
+            let epi = AttentionOutEpilogue {
+                gate: has_gate.then_some(&*gate),
+                per_head: gate_per_head,
+                xq: wants_o_ready.then_some(&mut *x_quant),
+                xs: wants_o_ready.then_some(&mut *x_scale),
+            };
+            attend_kv_storage_epilogue(
+                cuda,
+                q_normed,
+                attn_out,
+                attn_splits,
+                &cache.storage,
+                pos,
+                start,
+                dev_step,
+                attention.kv_stride,
+                attention.head_dim,
+                n_head,
+                attention.kv_heads,
+                cache.cache_len,
+                cache.ring,
+                attention.scale,
+                softcap,
+                epi,
+            )?;
+            return Ok(true);
+        }
+        attend_kv_storage(
+            cuda,
+            q_normed,
+            attn_out,
+            attn_splits,
+            &cache.storage,
+            pos,
+            start,
+            dev_step,
+            attention.kv_stride,
+            attention.head_dim,
+            n_head,
+            attention.kv_heads,
+            cache.cache_len,
+            cache.ring,
+            attention.scale,
+            softcap,
+        )?;
+        return Ok(false);
+    }
 
     matvec_selected_ready(
         cuda,
@@ -6130,12 +6343,6 @@ fn run_qsa_attention(
         x_scale,
         ready,
     )?;
-    let rope_half = if qsa.apply_rope {
-        attention.rope_half
-    } else {
-        0
-    };
-    let dev_meta = dev_step.map(|(meta, _, _)| meta);
     let q_prep = QkPrep {
         q: QkSide {
             input: &qs.qk,
@@ -6180,29 +6387,6 @@ fn run_qsa_attention(
         max_blocks,
     )?;
 
-    let complete = (pos + 1) / qsa.compress_ratio;
-    let keep = qsa.budget / qsa.compress_ratio;
-    if complete <= keep {
-        return attend_kv_storage(
-            cuda,
-            q_normed,
-            attn_out,
-            attn_splits,
-            &cache.storage,
-            pos,
-            start,
-            dev_step,
-            attention.kv_stride,
-            attention.head_dim,
-            n_head,
-            attention.kv_heads,
-            cache.cache_len,
-            cache.ring,
-            attention.scale,
-            softcap,
-        );
-    }
-
     attend_sparse_qsa_row(
         cuda,
         SparseQsaArgs {
@@ -6217,7 +6401,8 @@ fn run_qsa_attention(
             n_head,
             softcap,
         },
-    )
+    )?;
+    Ok(false)
 }
 
 /// The attention half of one layer, in fast-path order:
@@ -6439,10 +6624,20 @@ fn run_attention(
             .copy_device_range(cuda, &scratch.v, 0, &scratch.k, 0, kv_stride)?;
     }
 
-    // Scratch vectors are sized to the model maximum, while a bias is sized
-    // to its own layer. Add only that layer's prefix. The Q and K biases ride
-    // in the prep kernel below.
-    if owns_kv && let Some(bias) = &attention.v_bias {
+    let cache_pos = pos % cache.cache_len;
+    let rope_half = if attention.apply_rope {
+        attention.rope_half
+    } else {
+        0
+    };
+    let fused_q8_store = owns_kv
+        && attention.head_dim <= 1024
+        && attention.head_dim.is_multiple_of(32)
+        && matches!(cache.storage, DeviceKvStorage::Q8 { .. });
+    if owns_kv
+        && !fused_q8_store
+        && let Some(bias) = &attention.v_bias
+    {
         add_vectors_n(cuda, &mut scratch.v, bias, kv_stride)?;
     }
     drop(_n);
@@ -6457,59 +6652,93 @@ fn run_attention(
         nvtx::layer(),
         n_head
     );
-    // Bias, per-head Q/K norms and RoPE in one launch. A layer without a norm
-    // passes its projection through to the normalised buffer unchanged, so the
-    // following ops have one source.
-    let rope_half = if attention.apply_rope {
-        attention.rope_half
-    } else {
-        0
-    };
-    let qk_prep = QkPrep {
-        q: QkSide {
-            input: &scratch.q,
-            output: &mut scratch.q_normed,
-            bias: attention.q_bias.as_ref(),
-            norm_weight: attention.q_norm.as_ref(),
-            heads: n_head,
-        },
-        k: owns_kv.then_some(QkSide {
-            input: &scratch.k,
-            output: &mut scratch.k_normed,
-            bias: attention.k_bias.as_ref(),
-            norm_weight: attention.k_norm.as_ref(),
-            heads: kv_heads,
-        }),
-        head_dim: attention.head_dim,
-        rope_half,
-        inv_freq: &attention.rope_inv_freq,
-        pos,
-        rope_scale: attention.rope_scale,
-        eps,
-    };
-    if let Some(meta) = dev_meta {
-        qk_prep.run_with_dev_pos(cuda, meta)?;
-    } else {
-        qk_prep.run(cuda)?;
-    }
-
-    // The weightless V head norm runs through the batched kernel with a
-    // `head_dim` vector of ones.
-    if owns_kv && let (Some(ones), Some(v_normed)) = (&attention.v_ones, &mut scratch.v_normed) {
-        rmsnorm_rows(
+    if fused_q8_store
+        && let DeviceKvStorage::Q8 {
+            k,
+            k_scales,
+            v,
+            v_scales,
+            blocks_per_row,
+        } = &mut cache.storage
+    {
+        qk_prep_store_kv_q8(
             cuda,
-            v_normed,
+            &scratch.q,
+            &scratch.k,
             &scratch.v,
-            ones,
-            eps,
+            &mut scratch.q_normed,
+            k,
+            k_scales,
+            v,
+            v_scales,
+            attention.q_bias.as_ref(),
+            attention.k_bias.as_ref(),
+            attention.v_bias.as_ref(),
+            attention.q_norm.as_ref(),
+            attention.k_norm.as_ref(),
+            attention.v_ones.as_deref(),
+            (rope_half > 0).then_some(&*attention.rope_inv_freq),
+            dev_meta,
+            pos,
+            cache_pos,
+            cache.cache_len,
+            kv_stride,
+            *blocks_per_row,
+            attention.rope_scale,
             attention.head_dim,
+            rope_half,
+            n_head,
             kv_heads,
+            eps,
         )?;
+    } else {
+        // Bias, per-head Q/K norms and RoPE in one launch. A layer without a norm
+        // passes its projection through to the normalised buffer unchanged, so the
+        // following ops have one source.
+        let qk_prep = QkPrep {
+            q: QkSide {
+                input: &scratch.q,
+                output: &mut scratch.q_normed,
+                bias: attention.q_bias.as_ref(),
+                norm_weight: attention.q_norm.as_ref(),
+                heads: n_head,
+            },
+            k: owns_kv.then_some(QkSide {
+                input: &scratch.k,
+                output: &mut scratch.k_normed,
+                bias: attention.k_bias.as_ref(),
+                norm_weight: attention.k_norm.as_ref(),
+                heads: kv_heads,
+            }),
+            head_dim: attention.head_dim,
+            rope_half,
+            inv_freq: &attention.rope_inv_freq,
+            pos,
+            rope_scale: attention.rope_scale,
+            eps,
+        };
+        if let Some(meta) = dev_meta {
+            qk_prep.run_with_dev_pos(cuda, meta)?;
+        } else {
+            qk_prep.run(cuda)?;
+        }
+
+        // The weightless V head norm runs through the batched kernel with a
+        // `head_dim` vector of ones.
+        if owns_kv && let (Some(ones), Some(v_normed)) = (&attention.v_ones, &mut scratch.v_normed)
+        {
+            rmsnorm_rows(
+                cuda,
+                v_normed,
+                &scratch.v,
+                ones,
+                eps,
+                attention.head_dim,
+                kv_heads,
+            )?;
+        }
     }
 
-    // The KV store and the head pass are timed as one phase: the store writes
-    // two rows, and splitting it would cost two more syncs per layer than the
-    // number it reports is worth.
     drop(_n);
     drop(_p);
     let _p = PhaseScope::new(cuda, Phase::AttnHeads);
@@ -6521,7 +6750,6 @@ fn run_attention(
         nvtx::layer(),
         attention.head_dim
     );
-    let cache_pos = pos % cache.cache_len;
     let start = if attention.window > 0 {
         pos.saturating_sub(attention.window - 1)
     } else {
@@ -6531,7 +6759,7 @@ fn run_attention(
         (Some(_), Some(normed)) => normed,
         _ => &scratch.v,
     };
-    if owns_kv {
+    if owns_kv && !fused_q8_store {
         match &mut cache.storage {
             DeviceKvStorage::F16 { k, v } => {
                 if let Some(meta) = dev_meta {
@@ -6608,15 +6836,62 @@ fn run_attention(
         );
         (meta, attention.window, n_chunks)
     });
-    if let Some(qsa) = &attention.qsa_indexer {
+    let has_gate = attention.gate.is_some() || attention.fused_q_gate;
+    let wants_o_ready = mode == Int8Decode::Fast && quantised_width(&attention.wo) == Some(q_dim);
+    let can_fuse_epilogue =
+        supports_fused_out_gate_quant(attention.head_dim, kv_stride) && (has_gate || wants_o_ready);
+    let fused_epilogue = if let Some(qsa) = &attention.qsa_indexer {
         let qsa_ready = (mode == Int8Decode::Fast
             && (ready.is_some() || quantised_width(&attention.wq) == Some(attention.wq.cols))
             && quantised_width(&qsa.qk_proj) == Some(attention.wq.cols))
         .then_some(attention.wq.cols);
         run_qsa_attention(
-            cuda, blas, mode, scratch, attention, qsa, cache, pos, start, dev_step, eps, softcap,
-            n_head, qsa_ready,
+            cuda,
+            blas,
+            mode,
+            scratch,
+            attention,
+            qsa,
+            cache,
+            pos,
+            start,
+            dev_step,
+            eps,
+            softcap,
+            n_head,
+            qsa_ready,
+            can_fuse_epilogue,
+            has_gate,
+            attention.gate_per_head,
+            wants_o_ready,
+        )?
+    } else if can_fuse_epilogue {
+        let epilogue = AttentionOutEpilogue {
+            gate: has_gate.then_some(&scratch.gate),
+            per_head: attention.gate_per_head,
+            xq: wants_o_ready.then_some(&mut scratch.x_quant),
+            xs: wants_o_ready.then_some(&mut scratch.x_scale),
+        };
+        attend_kv_storage_epilogue(
+            cuda,
+            &scratch.q_normed,
+            &mut scratch.attn_out,
+            &mut scratch.attn_splits,
+            &cache.storage,
+            pos,
+            start,
+            dev_step,
+            kv_stride,
+            attention.head_dim,
+            n_head,
+            kv_heads,
+            cache.cache_len,
+            cache.ring,
+            attention.scale,
+            softcap,
+            epilogue,
         )?;
+        true
     } else {
         attend_kv_storage(
             cuda,
@@ -6636,13 +6911,12 @@ fn run_attention(
             attention.scale,
             softcap,
         )?;
-    }
+        false
+    };
 
-    let o_ready = ((attention.gate.is_some() || attention.fused_q_gate)
-        && mode == Int8Decode::Fast
-        && quantised_width(&attention.wo) == Some(q_dim))
-    .then_some(q_dim);
-    if attention.gate.is_some() || attention.fused_q_gate {
+    let mut o_ready = (fused_epilogue && wants_o_ready).then_some(q_dim);
+    if !fused_epilogue && has_gate {
+        o_ready = wants_o_ready.then_some(q_dim);
         attn_gate_scale_quant(
             cuda,
             &mut scratch.attn_out,

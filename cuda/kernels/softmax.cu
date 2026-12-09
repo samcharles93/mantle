@@ -4,6 +4,9 @@
 #include <cuda_runtime.h>
 #include <float.h>
 
+#include "pdl.h"
+#include "quant_act.h"
+
 #define WARP_SIZE 32
 #define Q8_BLOCK_SIZE 32
 // Warps one decode-attention block runs, one (query head, KV chunk) each. Four
@@ -1053,6 +1056,10 @@ extern "C"
     int rel_extent;
     const int *pos_ptr;
     int window;
+    const float *out_gate;
+    int8_t *out_xq;
+    float *out_xs;
+    int gate_per_head;
   };
 
 } // extern "C": the templated decode kernel below cannot carry C linkage
@@ -1271,7 +1278,7 @@ namespace
           const float *rs = a.rel_states + static_cast<size_t>(h) * a.d_rel;
           for (int r = sub; r < a.d_rel; r += LANES)
           {
-            bias = fmaf(__ldg(rs + r), __ldg(a.rel_proj + static_cast<size_t>(r) * a.rel_extent + dist), bias);
+            bias = fmaf(__ldg(rs + r), __ldg(a.rel_proj + static_cast<size_t>(dist) * a.d_rel + r), bias);
           }
           s += group_reduce_sum<LANES>(bias, mask, base_lane);
         }
@@ -1493,6 +1500,8 @@ namespace
     const size_t head_off = static_cast<size_t>(kv_head) * a.head_dim;
     const int scale_stride = a.kv_stride >> 5;
     const bool use_ring = a.ring != 0;
+    const int cache_mask =
+        ((a.cache_len & (a.cache_len - 1)) == 0) ? (a.cache_len - 1) : -1;
     const bool kq8 = a.use_q8_k != 0;
     const bool vq8 = a.use_q8_v != 0;
 
@@ -1510,6 +1519,7 @@ namespace
     float acc[GH][NV][8];
     float m[GH];
     float l[GH];
+    float rs_reg[GH];
 #pragma unroll
     for (int g = 0; g < GH; g++)
     {
@@ -1535,6 +1545,9 @@ namespace
                              slot == 0 && g < count;
       m[g] = seed_sink ? a.sinks[first + g] : -INFINITY;
       l[g] = seed_sink ? 1.0f : 0.0f;
+      rs_reg[g] = (a.rel_states != nullptr && a.d_rel <= LPP && g < count && sub < a.d_rel)
+                      ? __ldg(a.rel_states + static_cast<size_t>(first + g) * a.d_rel + sub)
+                      : 0.0f;
     }
 
     for (int base = 0; base < span; base += SLOTS * U)
@@ -1551,7 +1564,9 @@ namespace
         const int t = lo + base + j * SLOTS + slot;
         live[j] = t <= hi;
         tpos[j] = live[j] ? t : hi;
-        const int cache_pos = use_ring ? (tpos[j] % a.cache_len) : tpos[j];
+        const int cache_pos =
+            use_ring ? (cache_mask >= 0 ? (tpos[j] & cache_mask) : (tpos[j] % a.cache_len))
+                     : tpos[j];
         const size_t kv_base =
             static_cast<size_t>(cache_pos) * a.kv_stride + head_off;
         const size_t scale_base = static_cast<size_t>(cache_pos) * scale_stride;
@@ -1620,30 +1635,58 @@ namespace
         }
       }
 
+      float rp_reg[U];
+      if (a.rel_states != nullptr && a.d_rel <= LPP)
+      {
+#pragma unroll
+        for (int j = 0; j < U; j++)
+        {
+          const int dist = pos - tpos[j];
+          rp_reg[j] = (live[j] && dist >= 0 && dist < a.rel_extent && sub < a.d_rel)
+                          ? __ldg(a.rel_proj + static_cast<size_t>(dist) * a.d_rel + sub)
+                          : 0.0f;
+        }
+      }
+
 #pragma unroll
       for (int g = 0; g < GH; g++)
       {
         const int h = first + g;
         if (a.rel_states != nullptr && g < count)
         {
-          const float *rs = a.rel_states + static_cast<size_t>(h) * a.d_rel;
-#pragma unroll
-          for (int j = 0; j < U; j++)
+          if (a.d_rel <= LPP)
           {
-            const int dist = pos - tpos[j];
-            float bias = 0.0f;
-            if (live[j] && dist >= 0 && dist < a.rel_extent)
-            {
-              for (int r = sub; r < a.d_rel; r += LPP)
-                bias = fmaf(
-                    __ldg(rs + r),
-                    __ldg(a.rel_proj + static_cast<size_t>(r) * a.rel_extent + dist),
-                    bias);
-            }
 #pragma unroll
-            for (int offset = LPP / 2; offset > 0; offset >>= 1)
-              bias += __shfl_xor_sync(0xFFFFFFFFu, bias, offset, LPP);
-            s[g][j] += bias;
+            for (int j = 0; j < U; j++)
+            {
+              float bias = rs_reg[g] * rp_reg[j];
+#pragma unroll
+              for (int offset = LPP / 2; offset > 0; offset >>= 1)
+                bias += __shfl_xor_sync(0xFFFFFFFFu, bias, offset, LPP);
+              s[g][j] += bias;
+            }
+          }
+          else
+          {
+            const float *rs = a.rel_states + static_cast<size_t>(h) * a.d_rel;
+#pragma unroll
+            for (int j = 0; j < U; j++)
+            {
+              const int dist = pos - tpos[j];
+              float bias = 0.0f;
+              if (live[j] && dist >= 0 && dist < a.rel_extent)
+              {
+                for (int r = sub; r < a.d_rel; r += LPP)
+                  bias = fmaf(
+                      __ldg(rs + r),
+                      __ldg(a.rel_proj + static_cast<size_t>(dist) * a.d_rel + r),
+                      bias);
+              }
+#pragma unroll
+              for (int offset = LPP / 2; offset > 0; offset >>= 1)
+                bias += __shfl_xor_sync(0xFFFFFFFFu, bias, offset, LPP);
+              s[g][j] += bias;
+            }
           }
         }
         float batch_max = -INFINITY;
@@ -1738,6 +1781,8 @@ namespace
       return;
 
     const bool single = a.n_chunks == 1;
+    const unsigned slot0_mask =
+        (LPP == WARP_SIZE) ? 0xFFFFFFFFu : ((1u << LPP) - 1u);
 #pragma unroll
     for (int g = 0; g < GH; g++)
     {
@@ -1749,15 +1794,76 @@ namespace
       float *dst = single ? a.out + static_cast<size_t>(h) * a.head_dim
                           : a.part_acc + part_row * a.head_dim;
       const float scale_out = single ? inv_l : 1.0f;
+      const float gate_head_scale =
+          (single && a.out_gate != nullptr && a.gate_per_head != 0)
+              ? (1.0f / (1.0f + __expf(-a.out_gate[h])))
+              : 1.0f;
 #pragma unroll
       for (int r = 0; r < NV; r++)
       {
+        const size_t out_off = static_cast<size_t>(h) * a.head_dim + dim0[r];
+        float val[8];
+#pragma unroll
+        for (int k = 0; k < 8; k++)
+          val[k] = acc[g][r][k] * scale_out;
+        if (single && a.out_gate != nullptr)
+        {
+          if (a.gate_per_head != 0)
+          {
+#pragma unroll
+            for (int k = 0; k < 8; k++)
+              val[k] *= gate_head_scale;
+          }
+          else
+          {
+            const float4 g0 =
+                *reinterpret_cast<const float4 *>(a.out_gate + out_off);
+            const float4 g1 =
+                *reinterpret_cast<const float4 *>(a.out_gate + out_off + 4);
+            const float gs[8] = {g0.x, g0.y, g0.z, g0.w,
+                                 g1.x, g1.y, g1.z, g1.w};
+#pragma unroll
+            for (int k = 0; k < 8; k++)
+              val[k] *= 1.0f / (1.0f + __expf(-gs[k]));
+          }
+        }
         *reinterpret_cast<float4 *>(dst + dim0[r]) =
-            make_float4(acc[g][r][0] * scale_out, acc[g][r][1] * scale_out,
-                        acc[g][r][2] * scale_out, acc[g][r][3] * scale_out);
+            make_float4(val[0], val[1], val[2], val[3]);
         *reinterpret_cast<float4 *>(dst + dim0[r] + 4) =
-            make_float4(acc[g][r][4] * scale_out, acc[g][r][5] * scale_out,
-                        acc[g][r][6] * scale_out, acc[g][r][7] * scale_out);
+            make_float4(val[4], val[5], val[6], val[7]);
+        if (single && a.out_xq != nullptr)
+        {
+          float amax = 0.0f;
+#pragma unroll
+          for (int k = 0; k < 8; k++)
+            amax = fmaxf(amax, fabsf(val[k]));
+          amax = fmaxf(amax, __shfl_xor_sync(slot0_mask, amax, 1, LPP));
+          amax = fmaxf(amax, __shfl_xor_sync(slot0_mask, amax, 2, LPP));
+          const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+          const float inv_d = d > 0.0f ? (1.0f / d) : 0.0f;
+          uint32_t p0 = 0;
+          uint32_t p1 = 0;
+#pragma unroll
+          for (int k = 0; k < 4; k++)
+          {
+            int q0 = 0;
+            int q1 = 0;
+            if (d > 0.0f)
+            {
+              q0 = max(-127, min(127, __float2int_rn(val[k] * inv_d)));
+              q1 = max(-127, min(127, __float2int_rn(val[k + 4] * inv_d)));
+            }
+            p0 |= static_cast<uint32_t>(
+                      static_cast<uint8_t>(static_cast<int8_t>(q0)))
+                  << (8 * k);
+            p1 |= static_cast<uint32_t>(
+                      static_cast<uint8_t>(static_cast<int8_t>(q1)))
+                  << (8 * k);
+          }
+          *reinterpret_cast<uint2 *>(a.out_xq + out_off) = make_uint2(p0, p1);
+          if ((sub & 3) == 0)
+            a.out_xs[out_off >> 5] = d;
+        }
       }
       if (!single && sub == 0)
       {
@@ -1780,46 +1886,64 @@ extern "C"
   __global__ void attention_decode_reduce_kernel(
       const float *__restrict__ part_acc, const float *__restrict__ part_m,
       const float *__restrict__ part_l, const float *__restrict__ sinks,
-      float *__restrict__ out, int head_dim, int n_chunks)
+      float *__restrict__ out, const float *__restrict__ out_gate,
+      int8_t *__restrict__ out_xq, float *__restrict__ out_xs, int head_dim,
+      int n_chunks, int gate_per_head)
   {
     const int h = blockIdx.x;
     const int d = threadIdx.x;
-    if (d >= head_dim)
-      return;
-
-    const float *m_row = part_m + static_cast<size_t>(h) * n_chunks;
-    const float *l_row = part_l + static_cast<size_t>(h) * n_chunks;
-    const float *acc_row =
-        part_acc + static_cast<size_t>(h) * n_chunks * head_dim + d;
-
-    float m = sinks ? sinks[h] : -INFINITY;
-    float l = sinks ? 1.0f : 0.0f;
-    float acc = 0.0f;
-    for (int c = 0; c < n_chunks; c++)
+    const bool valid = d < head_dim;
+    float val = 0.0f;
+    if (valid)
     {
-      const float m_c = m_row[c];
-      // Every chunk covers at least one position, so `m_c` is finite; the
-      // guard keeps a zero-length chunk from turning the merge into exp(-inf -
-      // -inf) = NaN.
-      if (m_c == -INFINITY)
-        continue;
-      const float l_c = l_row[c];
-      const float acc_c = acc_row[static_cast<size_t>(c) * head_dim];
-      if (m == -INFINITY)
+      const float *m_row = part_m + static_cast<size_t>(h) * n_chunks;
+      const float *l_row = part_l + static_cast<size_t>(h) * n_chunks;
+      const float *acc_row =
+          part_acc + static_cast<size_t>(h) * n_chunks * head_dim + d;
+
+      float m = sinks ? sinks[h] : -INFINITY;
+      float l = sinks ? 1.0f : 0.0f;
+      float acc = 0.0f;
+      for (int c = 0; c < n_chunks; c++)
       {
-        m = m_c;
-        l = l_c;
-        acc = acc_c;
-        continue;
+        const float m_c = m_row[c];
+        // Every chunk covers at least one position, so `m_c` is finite; the
+        // guard keeps a zero-length chunk from turning the merge into exp(-inf -
+        // -inf) = NaN.
+        if (m_c == -INFINITY)
+          continue;
+        const float l_c = l_row[c];
+        const float acc_c = acc_row[static_cast<size_t>(c) * head_dim];
+        if (m == -INFINITY)
+        {
+          m = m_c;
+          l = l_c;
+          acc = acc_c;
+          continue;
+        }
+        const float m_new = fmaxf(m, m_c);
+        const float alpha = __expf(m - m_new);
+        const float beta = __expf(m_c - m_new);
+        l = l * alpha + l_c * beta;
+        acc = acc * alpha + acc_c * beta;
+        m = m_new;
       }
-      const float m_new = fmaxf(m, m_c);
-      const float alpha = __expf(m - m_new);
-      const float beta = __expf(m_c - m_new);
-      l = l * alpha + l_c * beta;
-      acc = acc * alpha + acc_c * beta;
-      m = m_new;
+      val = acc / (l + 1e-12f);
+      if (out_gate != nullptr)
+      {
+        const float g = gate_per_head
+                            ? out_gate[h]
+                            : out_gate[static_cast<size_t>(h) * head_dim + d];
+        val *= 1.0f / (1.0f + __expf(-g));
+      }
+      out[static_cast<size_t>(h) * head_dim + d] = val;
     }
-    out[static_cast<size_t>(h) * head_dim + d] = acc / (l + 1e-12f);
+    if (out_xq != nullptr && (d & ~31) < head_dim)
+    {
+      const size_t base = static_cast<size_t>(h) * head_dim;
+      const int blk = static_cast<int>((base + d) >> 5);
+      mantle_quantize_block_32(val, valid, d & 31, out_xq, out_xs, blk);
+    }
   }
   // Batched variant of attention_inner_f16_cache_f32_kernel. One block per
   // (query row, head) pair: blockIdx.x selects the query row and blockIdx.y the
@@ -2049,7 +2173,7 @@ extern "C"
           float b = 0.0f;
           for (int r = lane; r < d_rel; r += 32)
           {
-            b = fmaf(__ldg(rs + r), __ldg(rel_proj + static_cast<size_t>(r) * rel_extent + dist), b);
+            b = fmaf(__ldg(rs + r), __ldg(rel_proj + static_cast<size_t>(dist) * d_rel + r), b);
           }
           rel_bias_val = warp_reduce_sum(b);
         }
@@ -2514,7 +2638,8 @@ extern "C"
       const int threads = static_cast<int>(
           ((static_cast<size_t>(a.head_dim) + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE);
       attention_decode_reduce_kernel<<<a.n_head, threads, 0, stream>>>(
-          a.part_acc, a.part_m, a.part_l, a.sinks, a.out, a.head_dim, a.n_chunks);
+          a.part_acc, a.part_m, a.part_l, a.sinks, a.out, a.out_gate,
+          a.out_xq, a.out_xs, a.head_dim, a.n_chunks, a.gate_per_head);
     }
   }
 
@@ -2548,8 +2673,9 @@ extern "C"
       const int gqa = (a.n_head % a.kv_heads == 0) ? a.n_head / a.kv_heads : 0;
       const int cap = vectors <= 32 ? 4 : (vectors == 64 ? 2 : 1);
       // A whole GQA group of 3 to 8 heads takes one warp when a row is one
-      // vector per lane (8, 16 or 32 vectors); other shapes keep the cap.
-      const bool wide = (vectors == 8 || vectors == 16 || vectors == 32) &&
+      // vector per lane (8 or 16 vectors = head_dim 64 or 128); head_dim >= 256
+      // keeps cap <= 4 so registers never spill to local memory.
+      const bool wide = (vectors == 8 || vectors == 16) &&
                         gqa > 2 && gqa <= 8;
       const int gh = gqa == 0 ? 1
                      : wide   ? gqa
@@ -2835,6 +2961,46 @@ extern "C"
         sinks, relStates, relProj, out, useQ8K, useQ8V, partAcc, partM, partL,
         posPtr, 0, 0, window, kvStride, headDim, nHead, kvHeads, cacheLen,
         nChunks, scale, softcap, ring, dRel, relExtent, stream);
+  }
+
+  int mantleCudaAttentionDecodeMixedBiasedEpilogueF32(
+      const AttnDecodeArgs *args, cudaStream_t stream)
+  {
+    if (!args)
+      return cudaErrorInvalidValue;
+    const AttnDecodeArgs &a = *args;
+    if (!a.q || !a.out || a.kv_stride <= 0 || a.head_dim <= 0 || a.n_head <= 0 ||
+        a.kv_heads <= 0 || a.cache_len <= 0 || a.n_chunks < 1 ||
+        (a.n_chunks > 1 && (!a.part_acc || !a.part_m || !a.part_l)))
+      return cudaErrorInvalidValue;
+    if (a.out_xq && (!a.out_xs || (a.head_dim & 31) != 0 || a.head_dim < 64 ||
+                     a.head_dim > 1024 || (a.head_dim & (a.head_dim - 1)) != 0 ||
+                     (a.kv_stride & 7) != 0))
+      return cudaErrorInvalidValue;
+    if ((a.rel_states != nullptr) != (a.rel_proj != nullptr) ||
+        (a.rel_states != nullptr && (a.d_rel <= 0 || a.rel_extent <= 0)))
+      return cudaErrorInvalidValue;
+    if (a.pos_ptr)
+    {
+      if (a.window < 0)
+        return cudaErrorInvalidValue;
+    }
+    else
+    {
+      if (a.pos < 0 || a.start < 0 || a.start > a.pos ||
+          a.n_chunks > a.pos - a.start + 1)
+        return cudaErrorInvalidValue;
+      if (a.ring != 0 && a.pos - a.start + 1 > a.cache_len)
+        return cudaErrorInvalidValue;
+    }
+    if (a.use_q8_k ? (!a.cache_k_q8 || !a.cache_k_scales) : !a.cache_k_f16)
+      return cudaErrorInvalidValue;
+    if (a.use_q8_v ? (!a.cache_v_q8 || !a.cache_v_scales) : !a.cache_v_f16)
+      return cudaErrorInvalidValue;
+    AttnDecodeArgs copy = a;
+    copy.gqa = 0;
+    attention_decode_launch(copy, stream);
+    return (int)cudaGetLastError();
   }
 
   // Decode attention, mixed f16/Q8 cache. The Q8 sides are dequantized in the

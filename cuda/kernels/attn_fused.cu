@@ -3,6 +3,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "quant_act.h"
 #include "rope.h"
 
 // Kernels used to keep the fused attention pipeline fully on the device:
@@ -114,27 +115,7 @@ __device__ __forceinline__ void quantize_block_q8(
     int kv_stride,
     int lane)
 {
-  const int index = block * 32 + lane;
-  const bool live = index < kv_stride;
-  const float v = live ? src[index] : 0.0f;
-  float absmax = fabsf(v);
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    absmax = fmaxf(absmax, __shfl_xor_sync(0xFFFFFFFFu, absmax, offset));
-  }
-  const float scale = (absmax == 0.0f) ? 0.0f : (absmax / 127.0f);
-  const float inv_scale = (scale == 0.0f) ? 0.0f : (127.0f / absmax);
-  if (lane == 0) sdst[block] = scale;
-  if (!live) return;
-  if (inv_scale == 0.0f) {
-    qdst[index] = 0;
-    return;
-  }
-  const float scaled = v * inv_scale;
-  const float rounded = (v >= 0.0f) ? (scaled + 0.5f) : (scaled - 0.5f);
-  int q = static_cast<int>(rounded);
-  if (q > 127) q = 127;
-  else if (q < -127) q = -127;
-  qdst[index] = static_cast<int8_t>(q);
+  mantle_quantize_kv_block_q8(qdst, sdst, src, block, kv_stride, lane);
 }
 
 __global__ void store_kv_q8_row_broadcast_kernel(

@@ -323,10 +323,12 @@ __global__ void message_gate_up_blend_kernel(
     }
 }
 
-// Per-head L2 clip with optional per-element learned scale:
+// Per-head L2 clip with optional per-element learned scale and optional
+// per-position log scaling:
 //   v = scale ? src * scale : src
-//   dst = v * min(threshold / (|v|_2 + 1e-6), 1.0)
+//   dst = v * min(threshold / (|v|_2 + 1e-6), 1.0) * (LOG_SCALE ? log_scale : 1.0)
 // Safe in-place when dst == src.
+template <bool LOG_SCALE>
 __global__ void l2_clip_headwise_f32_kernel(
     float* dst,
     const float* src,
@@ -334,7 +336,11 @@ __global__ void l2_clip_headwise_f32_kernel(
     int head_dim,
     int heads_per_token,
     int total_heads,
-    float threshold
+    float threshold,
+    const int* pos_ptr,
+    int start_pos,
+    float alpha,
+    int floor_pos
 ) {
     int h = blockIdx.x;
     if (h >= total_heads) return;
@@ -354,7 +360,13 @@ __global__ void l2_clip_headwise_f32_kernel(
     __shared__ float factor;
     if (tid == 0) {
         float norm = sqrtf(total);
-        factor = fminf(threshold / (norm + 1e-6f), 1.0f);
+        float f = fminf(threshold / (norm + 1e-6f), 1.0f);
+        if constexpr (LOG_SCALE) {
+            int pos = (pos_ptr ? *pos_ptr : start_pos) + (h / heads_per_token);
+            float ratio = fmaxf((float)(pos + 1) / (float)floor_pos, 1.0f);
+            f *= (1.0f + alpha * logf(ratio));
+        }
+        factor = f;
     }
     __syncthreads();
 
@@ -548,9 +560,72 @@ int mantleCudaL2ClipHeadwiseF32(
     if (!dst || !src || head_dim <= 0 || heads_per_token <= 0 || total_heads <= 0) {
         return cudaErrorInvalidValue;
     }
-    l2_clip_headwise_f32_kernel<<<total_heads, head_block_size(head_dim), 0, stream>>>(
-        dst, src, scale, head_dim, heads_per_token, total_heads, threshold);
+    l2_clip_headwise_f32_kernel<false><<<total_heads, head_block_size(head_dim), 0, stream>>>(
+        dst, src, scale, head_dim, heads_per_token, total_heads, threshold, nullptr, 0, 0.0f, 1);
     return cudaGetLastError();
+}
+
+static int launch_l2_clip_log_scale(
+    float* dst,
+    const float* src,
+    const float* scale,
+    int head_dim,
+    int heads_per_token,
+    int total_heads,
+    float threshold,
+    const int* pos_ptr,
+    int start_pos,
+    float alpha,
+    int floor_pos,
+    cudaStream_t stream
+) {
+    if (!dst || !src || head_dim <= 0 || heads_per_token <= 0 || total_heads <= 0 ||
+        floor_pos <= 0 || (!pos_ptr && start_pos < 0)) {
+        return cudaErrorInvalidValue;
+    }
+    l2_clip_headwise_f32_kernel<true><<<total_heads, head_block_size(head_dim), 0, stream>>>(
+        dst, src, scale, head_dim, heads_per_token, total_heads, threshold, pos_ptr, start_pos,
+        alpha, floor_pos);
+    return cudaGetLastError();
+}
+
+int mantleCudaL2ClipLogScaleHeadwiseF32(
+    float* dst,
+    const float* src,
+    const float* scale,
+    int head_dim,
+    int heads_per_token,
+    int total_heads,
+    float threshold,
+    int start_pos,
+    float alpha,
+    int floor_pos,
+    cudaStream_t stream
+) {
+    return launch_l2_clip_log_scale(
+        dst, src, scale, head_dim, heads_per_token, total_heads, threshold, nullptr, start_pos,
+        alpha, floor_pos, stream);
+}
+
+int mantleCudaL2ClipLogScaleHeadwiseF32Dev(
+    float* dst,
+    const float* src,
+    const float* scale,
+    int head_dim,
+    int heads_per_token,
+    int total_heads,
+    float threshold,
+    const int* pos_ptr,
+    float alpha,
+    int floor_pos,
+    cudaStream_t stream
+) {
+    if (!pos_ptr) {
+        return cudaErrorInvalidValue;
+    }
+    return launch_l2_clip_log_scale(
+        dst, src, scale, head_dim, heads_per_token, total_heads, threshold, pos_ptr, 0, alpha,
+        floor_pos, stream);
 }
 
 static int launch_log_scale_positions(

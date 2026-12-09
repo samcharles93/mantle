@@ -23,6 +23,81 @@ pub(crate) const CUDA_MEMCPY_DEVICE_TO_HOST: i32 = 2;
 pub(crate) const CUDA_MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
 pub(crate) const CUDA_EVENT_DISABLE_TIMING: u32 = 0x02;
 
+/// FFI layout matching `AttnDecodeArgs` in `cuda/kernels/softmax.cu`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct AttnDecodeArgsC {
+    pub(crate) q: *const f32,
+    pub(crate) cache_k_f16: *const u16,
+    pub(crate) cache_v_f16: *const u16,
+    pub(crate) cache_k_q8: *const i8,
+    pub(crate) cache_v_q8: *const i8,
+    pub(crate) cache_k_scales: *const f32,
+    pub(crate) cache_v_scales: *const f32,
+    pub(crate) out: *mut f32,
+    pub(crate) part_acc: *mut f32,
+    pub(crate) part_m: *mut f32,
+    pub(crate) part_l: *mut f32,
+    pub(crate) pos: i32,
+    pub(crate) start: i32,
+    pub(crate) kv_stride: i32,
+    pub(crate) head_dim: i32,
+    pub(crate) n_head: i32,
+    pub(crate) kv_heads: i32,
+    pub(crate) cache_len: i32,
+    pub(crate) scale: f32,
+    pub(crate) softcap: f32,
+    pub(crate) use_q8_k: i32,
+    pub(crate) use_q8_v: i32,
+    pub(crate) n_chunks: i32,
+    pub(crate) gqa: i32,
+    pub(crate) ring: i32,
+    pub(crate) sinks: *const f32,
+    pub(crate) rel_states: *const f32,
+    pub(crate) rel_proj: *const f32,
+    pub(crate) d_rel: i32,
+    pub(crate) rel_extent: i32,
+    pub(crate) pos_ptr: *const i32,
+    pub(crate) window: i32,
+    pub(crate) out_gate: *const f32,
+    pub(crate) out_xq: *mut i8,
+    pub(crate) out_xs: *mut f32,
+    pub(crate) gate_per_head: i32,
+}
+
+/// FFI layout matching `InklingLocalQkvrArgs` in `cuda/kernels/shortconv.cu`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct InklingLocalQkvrArgsC {
+    pub(crate) q: *mut f32,
+    pub(crate) q_clip_scale: *const f32,
+    pub(crate) k: *mut f32,
+    pub(crate) k_conv_w: *const f32,
+    pub(crate) k_conv_state: *mut f32,
+    pub(crate) v: *mut f32,
+    pub(crate) v_conv_w: *const f32,
+    pub(crate) v_conv_state: *mut f32,
+    pub(crate) rel: *mut f32,
+    pub(crate) rel_clip_scale: *const f32,
+    pub(crate) k_q_cache: *mut i8,
+    pub(crate) k_scales: *mut f32,
+    pub(crate) v_q_cache: *mut i8,
+    pub(crate) v_scales: *mut f32,
+    pub(crate) pos_ptr: *const i32,
+    pub(crate) cache_pos: i32,
+    pub(crate) cache_len: i32,
+    pub(crate) kv_stride: i32,
+    pub(crate) blocks_per_row: i32,
+    pub(crate) n_head: i32,
+    pub(crate) kv_heads: i32,
+    pub(crate) head_dim: i32,
+    pub(crate) d_rel: i32,
+    pub(crate) kernel: i32,
+    pub(crate) qk_threshold: f32,
+    pub(crate) rel_threshold: f32,
+    pub(crate) eps: f32,
+}
+
 /// Per-expert slice descriptor for device-indexed level-table MoE kernels.
 /// Matches `QuantTableExpertDesc` in `cuda/kernels/quant_decode.cu`.
 #[repr(C)]
@@ -1380,6 +1455,11 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAttentionDecodeMixedBiasedEpilogueF32(
+        args: *const AttnDecodeArgsC,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaAttentionBatchMixedBiasedF32(
         q: *const f32,
         cache_k_f16: *const u16,
@@ -1747,6 +1827,38 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaL2ClipLogScaleHeadwiseF32(
+        dst: *mut f32,
+        src: *const f32,
+        scale: *const f32,
+        head_dim: i32,
+        heads_per_token: i32,
+        total_heads: i32,
+        threshold: f32,
+        start_pos: i32,
+        alpha: f32,
+        floor_pos: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaL2ClipLogScaleHeadwiseF32Dev(
+        dst: *mut f32,
+        src: *const f32,
+        scale: *const f32,
+        head_dim: i32,
+        heads_per_token: i32,
+        total_heads: i32,
+        threshold: f32,
+        pos_ptr: *const i32,
+        alpha: f32,
+        floor_pos: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaInklingLocalQkvrPrepStoreQ8(
+        args: *const InklingLocalQkvrArgsC,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaCausalShortConvStaticF32(
         dst: *mut f32,
         src: *const f32,
@@ -1980,6 +2092,29 @@ unsafe extern "C" {
         rope_half: i32,
         rope_scale: f32,
         eps: f32,
+        stream: CudaStream,
+    ) -> i32;
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaSmallBf16MatVecF32(
+        w: *const u16,
+        w_elem_offset: usize,
+        x: *const f32,
+        y: *mut f32,
+        rows: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaSmallBf16MatVec2F32(
+        w0: *const u16,
+        y0: *mut f32,
+        rows0: i32,
+        w1: *const u16,
+        y1: *mut f32,
+        rows1: i32,
+        x: *const f32,
+        cols: i32,
         stream: CudaStream,
     ) -> i32;
 

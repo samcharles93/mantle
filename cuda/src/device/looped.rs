@@ -31,16 +31,19 @@ use crate::moe::{
 };
 use crate::profile::{Cost, Op, span};
 use crate::{
-    AttentionBiasInputs, Blas, Cuda, CudaError, DeviceBuffer, GemmShape, QuantTarget,
-    ResidualRmsNorm, add_vectors_n, argmax_rows_into, attention_batch_mixed_biased,
-    attention_decode_mixed_biased, attention_decode_mixed_biased_dev, block_residual_multi,
+    AttentionBiasInputs, AttentionOutEpilogue, Blas, Cuda, CudaError, DeviceBuffer, GemmShape,
+    QuantTarget, ResidualRmsNorm, add_vectors_n, argmax_rows_into, attention_batch_mixed_biased,
+    attention_decode_mixed_biased, attention_decode_mixed_biased_dev,
+    attention_decode_mixed_biased_epilogue, block_residual_multi,
     causal_short_conv_dynamic_in_place, causal_short_conv_static_in_place, convert_f32_to_bf16_n,
-    decode_chunks, decode_head_warps, l2_clip_headwise_in_place, log_scale_positions_in_place,
-    log_scale_positions_in_place_dev, logit_softcap, logit_softcap_n, message_gate_down,
+    decode_chunks, decode_head_warps, inkling_local_qkvr_prep_store_q8, l2_clip_headwise_in_place,
+    l2_clip_log_scale_headwise_in_place, l2_clip_log_scale_headwise_in_place_dev,
+    log_scale_positions_in_place, logit_softcap, logit_softcap_n, message_gate_down,
     message_gate_up_blend, mul_sigmoid, mul_sigmoid_quant, rms0_concat_pair,
     rms0_headwise_in_place, rmsnorm, rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n,
-    store_kv_f16_rows, store_kv_pairs_f16, store_kv_pairs_f16_dev, store_kv_pairs_q8_row_broadcast,
-    store_kv_pairs_q8_row_broadcast_dev, store_kv_q8_rows, tanh_gated_blend_in_place,
+    small_bf16_matvec_f32, store_kv_f16_rows, store_kv_pairs_f16, store_kv_pairs_f16_dev,
+    store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev, store_kv_q8_rows,
+    supports_fused_out_gate_quant, tanh_gated_blend_in_place,
 };
 
 /// Unweighted RMS epsilon for block-attention residuals.
@@ -1398,12 +1401,23 @@ pub(super) fn upload_block_layer(
         None => None,
     };
     let relative_bias = match &layer.relative_bias {
-        Some(rb) => Some(DeviceRelativeBias {
-            w: upload_weight(cuda, &rb.w, cache)?,
-            clip_scale: upload_values(cuda, &rb.clip_scale)?,
-            proj: upload_values(cuda, &rb.proj)?,
-            extent: rb.extent,
-        }),
+        Some(rb) => {
+            let extent = rb.extent;
+            let total = rb.proj.values.len();
+            let d_rel = total.checked_div(extent).unwrap_or(0);
+            let mut transposed = vec![0.0f32; total];
+            for r in 0..d_rel {
+                for dist in 0..extent {
+                    transposed[dist * d_rel + r] = rb.proj.values[r * extent + dist];
+                }
+            }
+            Some(DeviceRelativeBias {
+                w: upload_weight(cuda, &rb.w, cache)?,
+                clip_scale: upload_values(cuda, &rb.clip_scale)?,
+                proj: cuda.alloc_from(&transposed)?,
+                extent,
+            })
+        }
         None => None,
     };
     Ok(Some(Box::new(DeviceBlockLayer {
@@ -1494,6 +1508,17 @@ fn project_group_decode(
         .partition(|(w, _)| matches!(w.layout, ResidentLayout::DenseBf16));
     let mut bf16_ready_cols = 0usize;
     for (weight, out) in bf16_targets {
+        if weight.rows <= 512 && weight.stride == weight.cols {
+            small_bf16_matvec_f32(
+                cuda,
+                &weight.buffers.primary,
+                x,
+                out,
+                weight.rows,
+                weight.cols,
+            )?;
+            continue;
+        }
         if bf16_ready_cols != weight.cols {
             convert_f32_to_bf16_n(cuda, bf16, x, weight.cols)?;
             bf16_ready_cols = weight.cols;
@@ -1567,8 +1592,6 @@ fn project_group_batch(
 }
 
 /// Stores one K/V row at `cache_pos` and runs biased cached decode attention.
-/// When `dev_step` is `Some((step_meta, window, n_chunks))`, reads position from
-/// `step_meta[1]` so a captured whole-token graph can advance across tokens.
 #[allow(clippy::too_many_arguments)]
 fn store_and_attend_row(
     cuda: &Cuda,
@@ -1589,166 +1612,195 @@ fn store_and_attend_row(
     softcap: f32,
     extras: AttentionBiasInputs<'_>,
 ) -> Result<(), DeviceError> {
+    store_and_attend_row_epilogue(
+        cuda, cache, q, k_row, v_row, attn_out, splits, position, start, dev_step, kv_dim,
+        head_dim, heads, kv_heads, scale, softcap, extras, None, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_and_attend_row_epilogue(
+    cuda: &Cuda,
+    cache: &mut DeviceKv,
+    q: &DeviceBuffer,
+    k_row: &DeviceBuffer,
+    v_row: &DeviceBuffer,
+    attn_out: &mut DeviceBuffer,
+    splits: &mut crate::AttentionSplits,
+    position: usize,
+    start: usize,
+    dev_step: Option<(&DeviceBuffer, usize, usize)>,
+    kv_dim: usize,
+    head_dim: usize,
+    heads: usize,
+    kv_heads: usize,
+    scale: f32,
+    softcap: f32,
+    extras: AttentionBiasInputs<'_>,
+    epilogue: Option<AttentionOutEpilogue<'_>>,
+    skip_kv_store: bool,
+) -> Result<(), DeviceError> {
     let cache_pos = position % cache.cache_len;
-    match &mut cache.storage {
-        DeviceKvStorage::F16 { k, v } => {
-            if let Some((step_meta, window, n_chunks)) = dev_step {
-                store_kv_pairs_f16_dev(
-                    cuda,
-                    k,
-                    v,
-                    k_row,
-                    v_row,
-                    step_meta,
-                    cache.cache_len,
-                    kv_dim,
-                )?;
-                attention_decode_mixed_biased_dev(
-                    cuda,
-                    q,
-                    attn_out,
-                    splits,
-                    Some(k),
-                    Some(v),
-                    None,
-                    None,
-                    None,
-                    None,
-                    false,
-                    false,
-                    step_meta,
-                    window,
-                    n_chunks,
-                    kv_dim,
-                    head_dim,
-                    heads,
-                    kv_heads,
-                    cache.cache_len,
-                    0,
-                    cache.ring,
-                    scale,
-                    softcap,
-                    extras,
-                )?;
-            } else {
-                store_kv_pairs_f16(cuda, k, v, k_row, v_row, cache_pos, kv_dim)?;
-                attention_decode_mixed_biased(
-                    cuda,
-                    q,
-                    attn_out,
-                    splits,
-                    Some(k),
-                    Some(v),
-                    None,
-                    None,
-                    None,
-                    None,
-                    false,
-                    false,
-                    position,
-                    start,
-                    kv_dim,
-                    head_dim,
-                    heads,
-                    kv_heads,
-                    cache.cache_len,
-                    0,
-                    cache.ring,
-                    scale,
-                    softcap,
-                    extras,
-                )?;
+    if !skip_kv_store {
+        match &mut cache.storage {
+            DeviceKvStorage::F16 { k, v } => {
+                if let Some((step_meta, _, _)) = dev_step {
+                    store_kv_pairs_f16_dev(
+                        cuda,
+                        k,
+                        v,
+                        k_row,
+                        v_row,
+                        step_meta,
+                        cache.cache_len,
+                        kv_dim,
+                    )?;
+                } else {
+                    store_kv_pairs_f16(cuda, k, v, k_row, v_row, cache_pos, kv_dim)?;
+                }
+            }
+            DeviceKvStorage::Q8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+                blocks_per_row,
+            } => {
+                if let Some((step_meta, _, _)) = dev_step {
+                    store_kv_pairs_q8_row_broadcast_dev(
+                        cuda,
+                        k,
+                        k_scales,
+                        v,
+                        v_scales,
+                        k_row,
+                        v_row,
+                        step_meta,
+                        cache.cache_len,
+                        kv_dim,
+                        *blocks_per_row,
+                    )?;
+                } else {
+                    store_kv_pairs_q8_row_broadcast(
+                        cuda,
+                        k,
+                        k_scales,
+                        v,
+                        v_scales,
+                        k_row,
+                        v_row,
+                        cache_pos,
+                        kv_dim,
+                        *blocks_per_row,
+                    )?;
+                }
             }
         }
+    }
+
+    let pos_start = dev_step.is_none().then_some((position, start));
+    let (kf16, vf16, kq8, vq8, ksc, vsc, use_q8, bpr) = match &cache.storage {
+        DeviceKvStorage::F16 { k, v } => (Some(k), Some(v), None, None, None, None, false, 0),
         DeviceKvStorage::Q8 {
             k,
             k_scales,
             v,
             v_scales,
             blocks_per_row,
-        } => {
-            if let Some((step_meta, window, n_chunks)) = dev_step {
-                store_kv_pairs_q8_row_broadcast_dev(
-                    cuda,
-                    k,
-                    k_scales,
-                    v,
-                    v_scales,
-                    k_row,
-                    v_row,
-                    step_meta,
-                    cache.cache_len,
-                    kv_dim,
-                    *blocks_per_row,
-                )?;
-                attention_decode_mixed_biased_dev(
-                    cuda,
-                    q,
-                    attn_out,
-                    splits,
-                    None,
-                    None,
-                    Some(k),
-                    Some(v),
-                    Some(k_scales),
-                    Some(v_scales),
-                    true,
-                    true,
-                    step_meta,
-                    window,
-                    n_chunks,
-                    kv_dim,
-                    head_dim,
-                    heads,
-                    kv_heads,
-                    cache.cache_len,
-                    *blocks_per_row,
-                    cache.ring,
-                    scale,
-                    softcap,
-                    extras,
-                )?;
-            } else {
-                store_kv_pairs_q8_row_broadcast(
-                    cuda,
-                    k,
-                    k_scales,
-                    v,
-                    v_scales,
-                    k_row,
-                    v_row,
-                    cache_pos,
-                    kv_dim,
-                    *blocks_per_row,
-                )?;
-                attention_decode_mixed_biased(
-                    cuda,
-                    q,
-                    attn_out,
-                    splits,
-                    None,
-                    None,
-                    Some(k),
-                    Some(v),
-                    Some(k_scales),
-                    Some(v_scales),
-                    true,
-                    true,
-                    position,
-                    start,
-                    kv_dim,
-                    head_dim,
-                    heads,
-                    kv_heads,
-                    cache.cache_len,
-                    *blocks_per_row,
-                    cache.ring,
-                    scale,
-                    softcap,
-                    extras,
-                )?;
-            }
-        }
+        } => (
+            None,
+            None,
+            Some(k),
+            Some(v),
+            Some(k_scales),
+            Some(v_scales),
+            true,
+            *blocks_per_row,
+        ),
+    };
+    if let Some(epi) = epilogue {
+        attention_decode_mixed_biased_epilogue(
+            cuda,
+            q,
+            attn_out,
+            splits,
+            kf16,
+            vf16,
+            kq8,
+            vq8,
+            ksc,
+            vsc,
+            use_q8,
+            use_q8,
+            pos_start,
+            dev_step,
+            kv_dim,
+            head_dim,
+            heads,
+            kv_heads,
+            cache.cache_len,
+            bpr,
+            cache.ring,
+            scale,
+            softcap,
+            extras,
+            epi,
+        )?;
+    } else if let Some((step_meta, window, n_chunks)) = dev_step {
+        attention_decode_mixed_biased_dev(
+            cuda,
+            q,
+            attn_out,
+            splits,
+            kf16,
+            vf16,
+            kq8,
+            vq8,
+            ksc,
+            vsc,
+            use_q8,
+            use_q8,
+            step_meta,
+            window,
+            n_chunks,
+            kv_dim,
+            head_dim,
+            heads,
+            kv_heads,
+            cache.cache_len,
+            bpr,
+            cache.ring,
+            scale,
+            softcap,
+            extras,
+        )?;
+    } else {
+        attention_decode_mixed_biased(
+            cuda,
+            q,
+            attn_out,
+            splits,
+            kf16,
+            vf16,
+            kq8,
+            vq8,
+            ksc,
+            vsc,
+            use_q8,
+            use_q8,
+            position,
+            start,
+            kv_dim,
+            head_dim,
+            heads,
+            kv_heads,
+            cache.cache_len,
+            bpr,
+            cache.ring,
+            scale,
+            softcap,
+            extras,
+        )?;
     }
     Ok(())
 }
@@ -1829,17 +1881,23 @@ fn run_depthwise_conv_in_place(
             kernel,
         } => {
             let dyn_in = dynamic_input.unwrap_or(data);
-            project(
-                cuda,
-                blas,
-                mode,
-                weight_proj,
-                dynamic_row,
-                dyn_in,
-                bf16,
-                x_quant,
-                x_scale,
-            )?;
+            if let Some((w, rows, cols)) = weight_proj.bf16_matrix()
+                && rows <= 512
+            {
+                small_bf16_matvec_f32(cuda, w, dyn_in, dynamic_row, rows, cols)?;
+            } else {
+                project(
+                    cuda,
+                    blas,
+                    mode,
+                    weight_proj,
+                    dynamic_row,
+                    dyn_in,
+                    bf16,
+                    x_quant,
+                    x_scale,
+                )?;
+            }
             let st = state
                 .as_mut()
                 .ok_or_else(|| unsupported("missing dynamic short-conv state"))?;
@@ -2658,118 +2716,213 @@ fn run_looped_layer(
         Cost::traffic(0),
         "L{index} kv_conv_clip"
     );
-    // 4. Key & value causal depthwise convs, K L2 clip, V unweighted RMSNorm.
-    if let Some(conv) = &blk.key_conv {
-        run_depthwise_conv_in_place(
-            cuda,
-            blas,
-            mode,
-            conv,
-            Some(&ls.k_normed),
-            &mut scratch.k,
-            &mut visit.conv[0],
-            &mut ls.dynamic_row,
-            &mut scratch.bf16_act,
-            &mut scratch.x_quant,
-            &mut scratch.x_scale,
-        )?;
-    }
-    if qk_l2_clip_threshold > 0.0 {
-        l2_clip_headwise_in_place(
-            cuda,
-            &mut scratch.k,
-            None,
-            head_dim,
-            kv_heads,
-            kv_heads,
-            qk_l2_clip_threshold,
-        )?;
-    }
-    if let Some(conv) = &blk.value_conv {
-        run_depthwise_conv_in_place(
-            cuda,
-            blas,
-            mode,
-            conv,
-            Some(&ls.v_normed),
-            &mut scratch.v,
-            &mut visit.conv[1],
-            &mut ls.dynamic_row,
-            &mut scratch.bf16_act,
-            &mut scratch.x_quant,
-            &mut scratch.x_scale,
-        )?;
-    }
-    rms0_headwise_in_place(cuda, &mut scratch.v, eps, head_dim, kv_heads)?;
-
-    // 5. Query scaled L2 clip and full-layer position log scale.
-    if let Some(q_clip) = &blk.q_l2_clip
+    let mut stored_kv_in_prep = false;
+    let can_fuse_local_prep = !blk.full
         && qk_l2_clip_threshold > 0.0
+        && head_dim <= 512
+        && head_dim.is_multiple_of(32)
+        && matches!(visit.kv.storage, DeviceKvStorage::Q8 { .. })
+        && matches!(
+            (&blk.key_conv, &blk.value_conv, &visit.conv),
+            (
+                Some(DeviceDepthwiseConv::Static { kernel: kk, .. }),
+                Some(DeviceDepthwiseConv::Static { kernel: vk, .. }),
+                [Some(_), Some(_), ..]
+            ) if (2..=4).contains(kk) && kk == vk
+        );
+    if can_fuse_local_prep
+        && let (
+            Some(DeviceDepthwiseConv::Static {
+                weight: k_w,
+                kernel: kk,
+                ..
+            }),
+            Some(DeviceDepthwiseConv::Static { weight: v_w, .. }),
+            [Some(k_state), Some(v_state), ..],
+            DeviceKvStorage::Q8 {
+                k: k_q,
+                k_scales: k_sc,
+                v: v_q,
+                v_scales: v_sc,
+                blocks_per_row,
+            },
+        ) = (
+            &blk.key_conv,
+            &blk.value_conv,
+            &mut visit.conv,
+            &mut visit.kv.storage,
+        )
     {
-        l2_clip_headwise_in_place(
+        let rel_pair = blk
+            .relative_bias
+            .as_ref()
+            .filter(|_| rel_l2_clip_threshold > 0.0)
+            .map(|rb| (&mut ls.rel, &rb.clip_scale));
+        let (rel_buf, rel_clip) = match rel_pair {
+            Some((r, rc)) => (Some(r), Some(rc)),
+            None => (None, None),
+        };
+        inkling_local_qkvr_prep_store_q8(
             cuda,
             &mut scratch.q,
-            Some(q_clip),
+            blk.q_l2_clip.as_ref(),
+            &mut scratch.k,
+            k_w,
+            k_state,
+            &mut scratch.v,
+            v_w,
+            v_state,
+            rel_buf,
+            rel_clip,
+            k_q,
+            k_sc,
+            v_q,
+            v_sc,
+            dev_meta,
+            position % visit.kv.cache_len,
+            visit.kv.cache_len,
+            kv_dim,
+            *blocks_per_row,
+            heads,
+            kv_heads,
             head_dim,
-            heads,
-            heads,
+            d_rel,
+            *kk,
             qk_l2_clip_threshold,
+            rel_l2_clip_threshold,
+            eps,
         )?;
-        if blk.full && log_scaling_alpha != 0.0 && log_scaling_n_floor > 0 {
-            if let Some(meta) = dev_meta {
-                log_scale_positions_in_place_dev(
-                    cuda,
-                    &mut scratch.q,
-                    q_dim,
-                    meta,
-                    log_scaling_alpha,
-                    log_scaling_n_floor,
-                )?;
+        stored_kv_in_prep = true;
+    } else {
+        // 4. Key & value causal depthwise convs, K L2 clip, V unweighted RMSNorm.
+        if let Some(conv) = &blk.key_conv {
+            run_depthwise_conv_in_place(
+                cuda,
+                blas,
+                mode,
+                conv,
+                Some(&ls.k_normed),
+                &mut scratch.k,
+                &mut visit.conv[0],
+                &mut ls.dynamic_row,
+                &mut scratch.bf16_act,
+                &mut scratch.x_quant,
+                &mut scratch.x_scale,
+            )?;
+        }
+        if qk_l2_clip_threshold > 0.0 {
+            l2_clip_headwise_in_place(
+                cuda,
+                &mut scratch.k,
+                None,
+                head_dim,
+                kv_heads,
+                kv_heads,
+                qk_l2_clip_threshold,
+            )?;
+        }
+        if let Some(conv) = &blk.value_conv {
+            run_depthwise_conv_in_place(
+                cuda,
+                blas,
+                mode,
+                conv,
+                Some(&ls.v_normed),
+                &mut scratch.v,
+                &mut visit.conv[1],
+                &mut ls.dynamic_row,
+                &mut scratch.bf16_act,
+                &mut scratch.x_quant,
+                &mut scratch.x_scale,
+            )?;
+        }
+        rms0_headwise_in_place(cuda, &mut scratch.v, eps, head_dim, kv_heads)?;
+
+        // 5. Query scaled L2 clip and full-layer position log scale.
+        let use_log_scale = blk.full && log_scaling_alpha != 0.0 && log_scaling_n_floor > 0;
+        if let Some(q_clip) = &blk.q_l2_clip
+            && qk_l2_clip_threshold > 0.0
+        {
+            if use_log_scale {
+                if let Some(meta) = dev_meta {
+                    l2_clip_log_scale_headwise_in_place_dev(
+                        cuda,
+                        &mut scratch.q,
+                        Some(q_clip),
+                        head_dim,
+                        heads,
+                        heads,
+                        qk_l2_clip_threshold,
+                        meta,
+                        log_scaling_alpha,
+                        log_scaling_n_floor,
+                    )?;
+                } else {
+                    l2_clip_log_scale_headwise_in_place(
+                        cuda,
+                        &mut scratch.q,
+                        Some(q_clip),
+                        head_dim,
+                        heads,
+                        heads,
+                        qk_l2_clip_threshold,
+                        position,
+                        log_scaling_alpha,
+                        log_scaling_n_floor,
+                    )?;
+                }
             } else {
-                log_scale_positions_in_place(
+                l2_clip_headwise_in_place(
                     cuda,
                     &mut scratch.q,
-                    q_dim,
-                    1,
-                    position,
-                    log_scaling_alpha,
-                    log_scaling_n_floor,
+                    Some(q_clip),
+                    head_dim,
+                    heads,
+                    heads,
+                    qk_l2_clip_threshold,
                 )?;
             }
         }
-    }
 
-    // 6. Relative-position bias clip and full-layer position log scale.
-    if let Some(rb) = &blk.relative_bias {
-        let rel_width = heads * d_rel;
-        l2_clip_headwise_in_place(
-            cuda,
-            &mut ls.rel,
-            Some(&rb.clip_scale),
-            d_rel,
-            heads,
-            heads,
-            rel_l2_clip_threshold,
-        )?;
-        if blk.full && log_scaling_alpha != 0.0 && log_scaling_n_floor > 0 {
-            if let Some(meta) = dev_meta {
-                log_scale_positions_in_place_dev(
-                    cuda,
-                    &mut ls.rel,
-                    rel_width,
-                    meta,
-                    log_scaling_alpha,
-                    log_scaling_n_floor,
-                )?;
+        // 6. Relative-position bias clip and full-layer position log scale.
+        if let Some(rb) = &blk.relative_bias {
+            if use_log_scale {
+                if let Some(meta) = dev_meta {
+                    l2_clip_log_scale_headwise_in_place_dev(
+                        cuda,
+                        &mut ls.rel,
+                        Some(&rb.clip_scale),
+                        d_rel,
+                        heads,
+                        heads,
+                        rel_l2_clip_threshold,
+                        meta,
+                        log_scaling_alpha,
+                        log_scaling_n_floor,
+                    )?;
+                } else {
+                    l2_clip_log_scale_headwise_in_place(
+                        cuda,
+                        &mut ls.rel,
+                        Some(&rb.clip_scale),
+                        d_rel,
+                        heads,
+                        heads,
+                        rel_l2_clip_threshold,
+                        position,
+                        log_scaling_alpha,
+                        log_scaling_n_floor,
+                    )?;
+                }
             } else {
-                log_scale_positions_in_place(
+                l2_clip_headwise_in_place(
                     cuda,
                     &mut ls.rel,
-                    rel_width,
-                    1,
-                    position,
-                    log_scaling_alpha,
-                    log_scaling_n_floor,
+                    Some(&rb.clip_scale),
+                    d_rel,
+                    heads,
+                    heads,
+                    rel_l2_clip_threshold,
                 )?;
             }
         }
@@ -2778,7 +2931,7 @@ fn run_looped_layer(
 
     drop(section);
     let section = span!(cuda, Op::Attention, Cost::traffic(0), "L{index} attn");
-    // 7. KV store and biased cached attention.
+    // 7. KV store and biased cached attention (optionally fusing output sigmoid gate + Q8 quant).
     let _p = PhaseScope::new(cuda, Phase::AttnHeads);
     let start = if attn.window > 0 {
         position.saturating_sub(attn.window - 1)
@@ -2805,7 +2958,11 @@ fn run_looped_layer(
         );
         (meta, attn.window, n_chunks)
     });
-    store_and_attend_row(
+    let wants_o_ready = mode == Int8Decode::Fast && quantised_width(&attn.wo) == Some(q_dim);
+    let has_gate = attn.gate.is_some();
+    let fuse_out_epilogue =
+        supports_fused_out_gate_quant(head_dim, kv_dim) && (has_gate || wants_o_ready);
+    store_and_attend_row_epilogue(
         cuda,
         &mut visit.kv,
         &scratch.q,
@@ -2823,18 +2980,23 @@ fn run_looped_layer(
         attn.scale,
         attn_logit_softcap,
         extras,
+        fuse_out_epilogue.then(|| AttentionOutEpilogue {
+            gate: has_gate.then_some(&scratch.gate),
+            per_head: false,
+            xq: wants_o_ready.then_some(&mut scratch.x_quant),
+            xs: wants_o_ready.then_some(&mut scratch.x_scale),
+        }),
+        stored_kv_in_prep,
     )?;
     drop(_p);
 
     drop(section);
     let section = span!(cuda, Op::OProj, cost::matvec(&attn.wo), "L{index} o_proj");
-    // 8. Output sigmoid gate and O projection.
+    // 8. Output sigmoid gate (fallback if not fused into attention) and O projection.
     let _p = PhaseScope::new(cuda, Phase::OProj);
-    let o_ready = (attn.gate.is_some()
-        && mode == Int8Decode::Fast
-        && quantised_width(&attn.wo) == Some(q_dim))
-    .then_some(q_dim);
-    if attn.gate.is_some() {
+    let mut o_ready = (fuse_out_epilogue && wants_o_ready).then_some(q_dim);
+    if !fuse_out_epilogue && has_gate {
+        o_ready = wants_o_ready.then_some(q_dim);
         mul_sigmoid_quant(
             cuda,
             &mut scratch.attn_out,

@@ -41,6 +41,7 @@ const KERNELS: &[&str] = &[
     "decode_fused",
     "streams",
     "qsa",
+    "small_bf16",
     "mtp",
     "nvtx_shim",
 ];
@@ -55,6 +56,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/table_format.h");
     println!("cargo:rerun-if-changed=kernels/quant_act.h");
     println!("cargo:rerun-if-changed=kernels/rope.h");
+    println!("cargo:rerun-if-changed=kernels/pdl.h");
     println!("cargo:rerun-if-env-changed=MANTLE_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=MANTLE_CUDA_HOST_COMPILER");
     println!("cargo:rerun-if-env-changed=NVCC");

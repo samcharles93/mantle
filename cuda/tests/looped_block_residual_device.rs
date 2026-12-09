@@ -396,7 +396,13 @@ fn causal_short_conv_and_biased_attention_match_cpu_ops() {
     let d_q = cuda.alloc_from(&q).expect("d_q");
     let d_sinks = cuda.alloc_from(&sinks).expect("d_sinks");
     let d_rel_buf = cuda.alloc_from(&rel_states).expect("d_rel");
-    let d_proj = cuda.alloc_from(&rel_proj).expect("d_proj");
+    let mut rel_proj_t = vec![0.0f32; rel_proj.len()];
+    for r in 0..d_rel {
+        for dist in 0..extent {
+            rel_proj_t[dist * d_rel + r] = rel_proj[r * extent + dist];
+        }
+    }
+    let d_proj = cuda.alloc_from(&rel_proj_t).expect("d_proj");
     let mut d_attn_out = cuda.alloc_f32(n_head * hdim).expect("d_attn_out");
     let mut splits = AttentionSplits::new(&cuda, n_head * hdim, n_head).expect("splits");
     let extras = AttentionBiasInputs {
@@ -646,7 +652,13 @@ fn batched_q8_kv_store_and_biased_attention_matches_cpu() {
 
     let d_sinks = cuda.alloc_from(&sinks).expect("d_sinks");
     let d_rel_buf = cuda.alloc_from(&rel_states).expect("d_rel");
-    let d_proj = cuda.alloc_from(&rel_proj).expect("d_proj");
+    let mut rel_proj_t = vec![0.0f32; rel_proj.len()];
+    for r in 0..d_rel {
+        for dist in 0..extent {
+            rel_proj_t[dist * d_rel + r] = rel_proj[r * extent + dist];
+        }
+    }
+    let d_proj = cuda.alloc_from(&rel_proj_t).expect("d_proj");
     let mut d_attn_out = cuda.alloc_f32(seq * n_head * hdim).expect("d_attn_out");
     let extras = AttentionBiasInputs {
         sinks: Some(&d_sinks),
