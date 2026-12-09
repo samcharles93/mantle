@@ -952,7 +952,13 @@ pub(super) fn run_stream_decoder_layers(
         let mut ran_routed = false;
         match &mut layer.ffn {
             DeviceFfn::HostRouted(routed) => {
-                routed.run(cuda, &scratch.norm, &mut scratch.proj)?;
+                routed.run_with_shared(
+                    cuda,
+                    blas,
+                    int8_decode,
+                    &scratch.norm,
+                    &mut scratch.proj,
+                )?;
                 ran_routed = true;
             }
             DeviceFfn::DeviceRouted(routed) => {

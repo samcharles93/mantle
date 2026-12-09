@@ -21,6 +21,7 @@ pub(crate) const CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MINOR: i32 = 76;
 pub(crate) const CUDA_MEMCPY_HOST_TO_DEVICE: i32 = 1;
 pub(crate) const CUDA_MEMCPY_DEVICE_TO_HOST: i32 = 2;
 pub(crate) const CUDA_MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
+pub(crate) const CUDA_EVENT_DISABLE_TIMING: u32 = 0x02;
 
 /// Per-expert slice descriptor for device-indexed level-table MoE kernels.
 /// Matches `QuantTableExpertDesc` in `cuda/kernels/quant_decode.cu`.
@@ -45,8 +46,10 @@ unsafe extern "C" {
     pub(crate) fn cudaGetDevice(device: *mut i32) -> i32;
     pub(crate) fn cudaDeviceGetAttribute(value: *mut i32, attribute: i32, device: i32) -> i32;
     pub(crate) fn cudaEventCreate(event: *mut CudaEvent) -> i32;
+    pub(crate) fn cudaEventCreateWithFlags(event: *mut CudaEvent, flags: u32) -> i32;
     pub(crate) fn cudaEventDestroy(event: CudaEvent) -> i32;
     pub(crate) fn cudaEventRecord(event: CudaEvent, stream: CudaStream) -> i32;
+    pub(crate) fn cudaEventSynchronize(event: CudaEvent) -> i32;
     pub(crate) fn cudaEventElapsedTime(ms: *mut f32, start: CudaEvent, end: CudaEvent) -> i32;
     pub(crate) fn cudaGetErrorString(code: i32) -> *const c_char;
     /// Returns and clears the runtime's last-error slot.
@@ -66,6 +69,8 @@ unsafe extern "C" {
     pub(crate) fn cudaGraphExecDestroy(exec: CudaGraphExec) -> i32;
     pub(crate) fn cudaMalloc(ptr: *mut *mut c_void, size: usize) -> i32;
     pub(crate) fn cudaFree(ptr: *mut c_void) -> i32;
+    pub(crate) fn cudaMallocHost(ptr: *mut *mut c_void, size: usize) -> i32;
+    pub(crate) fn cudaFreeHost(ptr: *mut c_void) -> i32;
     pub(crate) fn cudaMemcpyAsync(
         dst: *mut c_void,
         src: *const c_void,

@@ -332,6 +332,11 @@ impl Cuda {
         self.alloc_typed(DType::U64, len)
     }
 
+    /// Allocates `len` `f32` elements of page-locked (pinned) host memory.
+    pub fn alloc_pinned_f32(&self, len: usize) -> Result<PinnedBuffer, CudaError> {
+        PinnedBuffer::new(self, len)
+    }
+
     /// Allocates a device buffer and copies `data` into it, synchronously.
     pub fn alloc_from(&self, data: &[f32]) -> Result<DeviceBuffer, CudaError> {
         let buffer = self.alloc(data.len())?;
@@ -774,6 +779,86 @@ impl DeviceBuffer {
         self.download_prefix_raw(cuda, DType::F32, out.as_mut_ptr().cast(), out.len())
     }
 
+    fn pinned_f32_copy_args(
+        &self,
+        pinned_len: usize,
+        len: usize,
+        operation: &'static str,
+    ) -> Result<(*mut c_void, usize), CudaError> {
+        self.require_len(len, operation)?;
+        let device_ptr = self.typed_ptr(DType::F32, operation)?;
+        if pinned_len < len {
+            return Err(CudaError::invalid(
+                operation,
+                format!("pinned buffer has {pinned_len} elements, transfer needs {len}"),
+            ));
+        }
+        let bytes = len
+            .checked_mul(DType::F32.size())
+            .ok_or_else(|| CudaError::invalid(operation, "transfer byte length overflows usize"))?;
+        Ok((device_ptr, bytes))
+    }
+
+    /// Queues an asynchronous device-to-host copy of the first `len` `f32`
+    /// elements into page-locked `dst` on `cuda`'s stream without synchronizing.
+    ///
+    /// The caller must synchronize the stream (or an event recorded after this
+    /// call) before reading `dst`.
+    pub fn download_f32_into_pinned(
+        &self,
+        cuda: &Cuda,
+        dst: &mut PinnedBuffer,
+        len: usize,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "cudaMemcpyAsync (D2H pinned)";
+        if len == 0 {
+            return Ok(());
+        }
+        let (src_ptr, bytes) = self.pinned_f32_copy_args(dst.len, len, OP)?;
+        // SAFETY: `self` holds at least `len` f32 elements, `dst` holds at least
+        // `len` writable page-locked f32 elements, and `cuda.stream` is live.
+        let code = unsafe {
+            ffi::cudaMemcpyAsync(
+                dst.pointer.cast(),
+                src_ptr.cast_const(),
+                bytes,
+                ffi::CUDA_MEMCPY_DEVICE_TO_HOST,
+                cuda.stream,
+            )
+        };
+        check(code, OP)
+    }
+
+    /// Queues an asynchronous host-to-device copy of the first `len` `f32`
+    /// elements from page-locked `src` on `cuda`'s stream without synchronizing.
+    ///
+    /// The caller must keep `src` unmodified and alive until the copy completes
+    /// on `cuda`'s stream.
+    pub fn upload_f32_from_pinned(
+        &self,
+        cuda: &Cuda,
+        src: &PinnedBuffer,
+        len: usize,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "cudaMemcpyAsync (H2D pinned)";
+        if len == 0 {
+            return Ok(());
+        }
+        let (dst_ptr, bytes) = self.pinned_f32_copy_args(src.len, len, OP)?;
+        // SAFETY: `self` holds at least `len` writable f32 elements, `src` holds
+        // at least `len` readable page-locked f32 elements, and `cuda.stream` is live.
+        let code = unsafe {
+            ffi::cudaMemcpyAsync(
+                dst_ptr,
+                src.pointer.cast_const().cast(),
+                bytes,
+                ffi::CUDA_MEMCPY_HOST_TO_DEVICE,
+                cuda.stream,
+            )
+        };
+        check(code, OP)
+    }
+
     /// Copies the first `out.len()` `i32` elements of the buffer into `out` and
     /// waits.
     pub fn download_i32_prefix(&self, cuda: &Cuda, out: &mut [i32]) -> Result<(), CudaError> {
@@ -987,6 +1072,160 @@ impl Drop for DeviceBuffer {
     }
 }
 
+/// Page-locked (pinned) host buffer of `f32` elements allocated via
+/// `cudaMallocHost`.
+///
+/// Enables truly asynchronous DMA transfers with [`DeviceBuffer`] without
+/// hidden staging copies in the CUDA driver. Neither `Send` nor `Sync`: the
+/// raw pointer keeps it on the thread whose CUDA context created it.
+pub struct PinnedBuffer {
+    pointer: *mut f32,
+    len: usize,
+}
+
+impl PinnedBuffer {
+    /// Allocates `len` zero-initialised `f32` elements of page-locked host memory.
+    pub fn new(_cuda: &Cuda, len: usize) -> Result<Self, CudaError> {
+        const OP: &str = "cudaMallocHost";
+        if len == 0 {
+            return Err(CudaError::invalid(
+                OP,
+                "allocation length must be greater than zero",
+            ));
+        }
+        let bytes = len
+            .checked_mul(DType::F32.size())
+            .ok_or_else(|| CudaError::invalid(OP, "allocation size overflows usize"))?;
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `raw` is a valid out-parameter and `bytes` was checked.
+        let code = unsafe { ffi::cudaMallocHost(&mut raw, bytes) };
+        if code != ffi::CUDA_SUCCESS {
+            // Clear the runtime's sticky last-error slot so subsequent kernel
+            // launches do not inherit this allocation failure.
+            // SAFETY: cudaGetLastError takes no arguments and resets the thread's slot.
+            let _ = unsafe { ffi::cudaGetLastError() };
+        }
+        check(code, OP)?;
+        if raw.is_null() {
+            return Err(CudaError::invalid(OP, "runtime returned a null pointer"));
+        }
+        let pointer = raw.cast::<f32>();
+        if !(pointer as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+            // SAFETY: `raw` came from cudaMallocHost and is freed once on misalignment.
+            unsafe {
+                ffi::cudaFreeHost(raw);
+            }
+            return Err(CudaError::invalid(
+                OP,
+                "runtime returned a misaligned host pointer",
+            ));
+        }
+        // SAFETY: `pointer` is non-null, aligned for `f32`, and valid for `len`
+        // elements; zero-initialising ensures `as_slice` never reads uninit memory.
+        unsafe {
+            std::ptr::write_bytes(pointer, 0, len);
+        }
+        Ok(Self { pointer, len })
+    }
+
+    /// Number of `f32` elements in this buffer.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Always false; allocation rejects empty buffers.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Shared view of the pinned host elements.
+    pub fn as_slice(&self) -> &[f32] {
+        // SAFETY: `self.pointer` is valid, aligned, initialised, and lives for
+        // `&self`'s borrow.
+        unsafe { std::slice::from_raw_parts(self.pointer, self.len) }
+    }
+
+    /// Exclusive view of the pinned host elements.
+    pub fn as_mut_slice(&mut self) -> &mut [f32] {
+        // SAFETY: `self.pointer` is valid, aligned, initialised, and uniquely
+        // borrowed via `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.pointer, self.len) }
+    }
+}
+
+impl fmt::Debug for PinnedBuffer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PinnedBuffer")
+            .field("pointer", &self.pointer)
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+impl Drop for PinnedBuffer {
+    fn drop(&mut self) {
+        if !self.pointer.is_null() {
+            // SAFETY: `self.pointer` came from cudaMallocHost and is freed once here.
+            unsafe {
+                ffi::cudaFreeHost(self.pointer.cast());
+            }
+        }
+    }
+}
+
+/// Non-timing CUDA event used to synchronise host reads/writes against specific
+/// transfers on a stream without draining work queued after the event.
+pub(crate) struct StreamEvent {
+    raw: ffi::CudaEvent,
+}
+
+impl StreamEvent {
+    pub(crate) fn new(_cuda: &Cuda) -> Result<Self, CudaError> {
+        const OP: &str = "cudaEventCreateWithFlags";
+        let mut raw: ffi::CudaEvent = std::ptr::null_mut();
+        // SAFETY: `raw` is a valid out-parameter.
+        let code =
+            unsafe { ffi::cudaEventCreateWithFlags(&mut raw, ffi::CUDA_EVENT_DISABLE_TIMING) };
+        if code != ffi::CUDA_SUCCESS {
+            // SAFETY: clears the thread's last-error slot.
+            let _ = unsafe { ffi::cudaGetLastError() };
+        }
+        check(code, OP)?;
+        if raw.is_null() {
+            return Err(CudaError::invalid(OP, "runtime returned a null event"));
+        }
+        Ok(Self { raw })
+    }
+
+    pub(crate) fn record(&self, cuda: &Cuda) -> Result<(), CudaError> {
+        // SAFETY: `self.raw` and `cuda.stream` are live handles.
+        check(
+            unsafe { ffi::cudaEventRecord(self.raw, cuda.stream) },
+            "cudaEventRecord",
+        )
+    }
+
+    pub(crate) fn synchronize(&self) -> Result<(), CudaError> {
+        // SAFETY: `self.raw` is a live event handle.
+        check(
+            unsafe { ffi::cudaEventSynchronize(self.raw) },
+            "cudaEventSynchronize",
+        )
+    }
+}
+
+impl Drop for StreamEvent {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` came from cudaEventCreateWithFlags and is destroyed once.
+            unsafe {
+                ffi::cudaEventDestroy(self.raw);
+            }
+        }
+    }
+}
+
 /// Converts a host length to a positive CUDA `int` dimension.
 pub(crate) fn dim(
     operation: &'static str,
@@ -1109,4 +1348,84 @@ pub fn round_bf16_n(cuda: &Cuda, data: &mut DeviceBuffer, n: usize) -> Result<()
 /// keeping the value as `f32`. The launch is asynchronous.
 pub fn round_bf16(cuda: &Cuda, data: &mut DeviceBuffer) -> Result<(), CudaError> {
     round_bf16_n(cuda, data, data.len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cuda, PinnedBuffer, StreamEvent};
+
+    #[test]
+    fn pinned_buffer_alloc_slice_and_async_round_trip() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("skip: no CUDA device");
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+
+        // Zero-length allocations must be rejected cleanly.
+        assert!(cuda.alloc_pinned_f32(0).is_err());
+        assert!(PinnedBuffer::new(&cuda, 0).is_err());
+
+        let len = 257usize;
+        let mut src = cuda.alloc_pinned_f32(len).expect("alloc src pinned");
+        let mut dst = cuda.alloc_pinned_f32(len).expect("alloc dst pinned");
+        assert_eq!(src.len(), len);
+        assert!(!src.is_empty());
+        assert!(
+            src.as_slice().iter().all(|&v| v == 0.0),
+            "new PinnedBuffer must be zero-initialised"
+        );
+
+        let pattern: Vec<f32> = (0..len)
+            .map(|i| ((i as f32) * 0.125 - 16.0) * if i % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        src.as_mut_slice().copy_from_slice(&pattern);
+        assert_eq!(src.as_slice(), pattern.as_slice());
+
+        let dev = cuda.alloc_f32(len).expect("alloc device f32");
+        let event = StreamEvent::new(&cuda).expect("create event");
+
+        // Full async round-trip through DeviceBuffer.
+        dev.upload_f32_from_pinned(&cuda, &src, len)
+            .expect("upload_f32_from_pinned");
+        dev.download_f32_into_pinned(&cuda, &mut dst, len)
+            .expect("download_f32_into_pinned");
+        event.record(&cuda).expect("record event");
+        event.synchronize().expect("sync event");
+        assert_eq!(dst.as_slice(), pattern.as_slice());
+
+        // Partial prefix transfer must update only the requested prefix.
+        let prefix = 64usize;
+        dst.as_mut_slice().fill(-999.0);
+        for (i, slot) in src.as_mut_slice()[..prefix].iter_mut().enumerate() {
+            *slot = (i as f32) * 3.5 + 1.0;
+        }
+        dev.upload_f32_from_pinned(&cuda, &src, prefix)
+            .expect("upload prefix");
+        dev.download_f32_into_pinned(&cuda, &mut dst, prefix)
+            .expect("download prefix");
+        cuda.synchronize().expect("sync prefix");
+        assert_eq!(&dst.as_slice()[..prefix], &src.as_slice()[..prefix]);
+        assert!(
+            dst.as_slice()[prefix..].iter().all(|&v| v == -999.0),
+            "tail elements past prefix must remain untouched"
+        );
+
+        // Bounds checks must reject lengths past either buffer.
+        assert!(dev.upload_f32_from_pinned(&cuda, &src, len + 1).is_err());
+        assert!(
+            dev.download_f32_into_pinned(&cuda, &mut dst, len + 1)
+                .is_err()
+        );
+        let short = cuda.alloc_f32(16).expect("short device buffer");
+        assert!(short.upload_f32_from_pinned(&cuda, &src, 32).is_err());
+        assert!(short.download_f32_into_pinned(&cuda, &mut dst, 32).is_err());
+        let non_f32 = cuda.alloc_i32(len).expect("i32 device buffer");
+        assert!(non_f32.upload_f32_from_pinned(&cuda, &src, 8).is_err());
+        assert!(
+            non_f32
+                .download_f32_into_pinned(&cuda, &mut dst, 8)
+                .is_err()
+        );
+    }
 }

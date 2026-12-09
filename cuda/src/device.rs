@@ -118,19 +118,19 @@ use crate::moe::{
 };
 use crate::{
     AttentionSplits, Blas, Cuda, CudaError, DECODE_MAX_CHUNKS, DType, DeviceBuffer,
-    EmbeddingFormat, EmbeddingTable, GatedActivation, GemmShape, QkPrep, QkSide, QuantActivation,
-    QuantK4Segment, QuantSegment, QuantTableSegment, QuantTarget, ResidualRmsNorm, TableFormat,
-    act_mul_quantize, add_vectors, add_vectors_n, argmax_into_n, attention_inner_f16_cache,
-    attention_inner_mixed_cache, attn_gate_scale, convert_f32_to_bf16_n, deltanet_l2norm,
-    deltanet_recurrent, embed_gather, gather_kv_f16, gather_kv_q8, gelu_mul_n, logit_softcap,
-    mamba_depthwise_conv, qsa_average_tail, qsa_score_blocks_u64, qsa_select_positions,
-    qsa_topk_temp_bytes, quant_decode_dp4a, quant_decode_dp4a_multi, quant_decode_k4_dp4a,
-    quant_decode_k4_dp4a_multi, quant_decode_quantize_x, quant_decode_table_dp4a_multi,
-    quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4,
-    quant_matvec_table, rmsnorm, rmsnorm_gated_heads, rmsnorm_rows, round_bf16_n,
-    scale_by_sigmoid_rows, scale_by_sigmoid_scalar, scale_f32_in_place, scale_f32_in_place_n,
-    shortconv_depthwise, shortconv_depthwise_exact, silu_f32_in_place_n, silu_mul_n,
-    split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
+    EmbeddingFormat, EmbeddingTable, GatedActivation, GemmShape, PinnedBuffer, QkPrep, QkSide,
+    QuantActivation, QuantK4Segment, QuantSegment, QuantTableSegment, QuantTarget, ResidualRmsNorm,
+    StreamEvent, TableFormat, act_mul_quantize, add_vectors, add_vectors_n, argmax_into_n,
+    attention_inner_f16_cache, attention_inner_mixed_cache, attn_gate_scale, convert_f32_to_bf16_n,
+    deltanet_l2norm, deltanet_recurrent, embed_gather, gather_kv_f16, gather_kv_q8, gelu_mul_n,
+    logit_softcap, mamba_depthwise_conv, qsa_average_tail, qsa_score_blocks_u64,
+    qsa_select_positions, qsa_topk_temp_bytes, quant_decode_dp4a, quant_decode_dp4a_multi,
+    quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi, quant_decode_quantize_x,
+    quant_decode_table_dp4a_multi, quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi,
+    quant_matvec_k4, quant_matvec_q4, quant_matvec_table, rmsnorm, rmsnorm_gated_heads,
+    rmsnorm_rows, round_bf16_n, scale_by_sigmoid_rows, scale_by_sigmoid_scalar, scale_f32_in_place,
+    scale_f32_in_place_n, shortconv_depthwise, shortconv_depthwise_exact, silu_f32_in_place_n,
+    silu_mul_n, split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
 };
 
 /// Errors from device loading and decoding.
@@ -1426,6 +1426,22 @@ pub(super) struct MoeBatchScratch {
     table: TableRoutedBatchScratch,
     native: NativeRoutedBatchScratch,
     shared: Option<SharedBatchScratch>,
+    host_routed_out: Option<DeviceBuffer>,
+    host_batch_xs: Option<PinnedBuffer>,
+    host_batch_ys: Option<PinnedBuffer>,
+    host_h2d_event: Option<StreamEvent>,
+    host_h2d_pending: bool,
+}
+
+impl Drop for MoeBatchScratch {
+    fn drop(&mut self) {
+        if self.host_h2d_pending {
+            if let Some(event) = &self.host_h2d_event {
+                let _ = event.synchronize();
+            }
+            self.host_h2d_pending = false;
+        }
+    }
 }
 
 /// On-device level-table (`nq4` / `tq`) routed mixture-of-experts FFN.
@@ -1725,6 +1741,31 @@ impl DeviceRoutedFfn {
     }
 }
 
+fn supports_device_shared_ffn(moe: &MoELayer, hidden: usize) -> bool {
+    let Some(shared) = &moe.shared else {
+        return false;
+    };
+    let width = shared.intermediate;
+    if !matches!(moe.activation, MoEActivation::Silu)
+        || width == 0
+        || check_weight_shape(&shared.up, hidden, width, "shared.up").is_err()
+        || check_weight_shape(&shared.gate, hidden, width, "shared.gate").is_err()
+        || check_weight_shape(&shared.down, width, hidden, "shared.down").is_err()
+        || require_device_weight(&shared.up, "shared.up").is_err()
+        || require_device_weight(&shared.gate, "shared.gate").is_err()
+        || require_device_weight(&shared.down, "shared.down").is_err()
+    {
+        return false;
+    }
+    if let Some(gate) = &shared.output_gate
+        && (check_weight_shape(gate, hidden, 1, "shared.output_gate").is_err()
+            || require_device_embedding(gate).is_err())
+    {
+        return false;
+    }
+    true
+}
+
 fn supports_table_device_moe(moe: &MoELayer, hidden: usize) -> bool {
     const MAX_ROUTED_TOP_K: usize = 16;
     let experts = moe.experts.len();
@@ -1740,25 +1781,8 @@ fn supports_table_device_moe(moe: &MoELayer, hidden: usize) -> bool {
     {
         return false;
     }
-    if let Some(shared) = &moe.shared {
-        let width = shared.intermediate;
-        if !matches!(moe.activation, MoEActivation::Silu)
-            || width == 0
-            || check_weight_shape(&shared.up, hidden, width, "shared.up").is_err()
-            || check_weight_shape(&shared.gate, hidden, width, "shared.gate").is_err()
-            || check_weight_shape(&shared.down, width, hidden, "shared.down").is_err()
-            || require_device_weight(&shared.up, "shared.up").is_err()
-            || require_device_weight(&shared.gate, "shared.gate").is_err()
-            || require_device_weight(&shared.down, "shared.down").is_err()
-        {
-            return false;
-        }
-        if let Some(gate) = &shared.output_gate
-            && (check_weight_shape(gate, hidden, 1, "shared.output_gate").is_err()
-                || require_device_embedding(gate).is_err())
-        {
-            return false;
-        }
+    if moe.shared.is_some() && !supports_device_shared_ffn(moe, hidden) {
+        return false;
     }
     match &moe.experts {
         MoEExperts::Separate(list) => {
@@ -1875,6 +1899,21 @@ fn granule_round(bytes: usize) -> usize {
     }
 }
 
+fn planned_shared_ffn_footprint(shared: &MoEShared, hidden: usize) -> Result<usize, DeviceError> {
+    let mut seen = HashMap::new();
+    let mut footprint = 0usize;
+    for w in [&shared.up, &shared.gate, &shared.down] {
+        let mut w_bytes = 0usize;
+        account_weight(w, &mut seen, &mut w_bytes)?;
+        footprint = footprint.saturating_add(granule_round(w_bytes));
+    }
+    Ok(footprint.saturating_add(DeviceSharedFfn::planned_aux_bytes(shared, hidden).0))
+}
+
+fn planned_host_shared_footprint(shared: &MoEShared, hidden: usize) -> Result<usize, DeviceError> {
+    Ok(planned_shared_ffn_footprint(shared, hidden)?.saturating_add(hidden.saturating_mul(4)))
+}
+
 fn planned_device_moe_footprint(moe: &MoELayer, hidden: usize) -> Result<usize, DeviceError> {
     let mut footprint = granule_round(moe.experts.len() * hidden * 4);
     if !moe.expert_bias.is_empty() {
@@ -1949,15 +1988,46 @@ fn planned_device_moe_footprint(moe: &MoELayer, hidden: usize) -> Result<usize, 
         hidden,
     ));
     if let Some(shared) = &moe.shared {
-        let mut seen = HashMap::new();
-        for w in [&shared.up, &shared.gate, &shared.down] {
-            let mut w_bytes = 0usize;
-            account_weight(w, &mut seen, &mut w_bytes)?;
-            footprint = footprint.saturating_add(granule_round(w_bytes));
-        }
-        footprint = footprint.saturating_add(DeviceSharedFfn::planned_aux_bytes(shared, hidden).0);
+        footprint = footprint.saturating_add(planned_shared_ffn_footprint(shared, hidden)?);
     }
     Ok(footprint)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_kv_reserve(
+    instance: &Instance,
+    kv_type: DeviceKvType,
+    loop_passes: usize,
+    has_fit_context: bool,
+    custom_budget: bool,
+    floor_context: usize,
+    requested: usize,
+) -> Result<usize, DeviceError> {
+    if custom_budget {
+        if has_fit_context {
+            Ok(
+                planned_kv_bytes(instance, kv_type, floor_context, loop_passes)?
+                    .saturating_add(FIT_HEADROOM),
+            )
+        } else {
+            planned_kv_bytes(instance, kv_type, requested, loop_passes)
+        }
+    } else if has_fit_context {
+        let reserve_context = requested
+            .min(AUTO_MOE_FIT_CONTEXT_RESERVE)
+            .max(floor_context);
+        Ok(
+            planned_kv_footprint(instance, kv_type, reserve_context, loop_passes)?
+                .saturating_add(FIT_HEADROOM)
+                .saturating_add(AUTO_MOE_DRIVER_OVERHEAD),
+        )
+    } else {
+        Ok(
+            planned_kv_footprint(instance, kv_type, requested, loop_passes)?
+                .saturating_add(64 << 20)
+                .saturating_add(AUTO_MOE_DRIVER_OVERHEAD),
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1979,27 +2049,18 @@ fn plan_moe_placement(
         MoePlacement::DeviceOnly => Ok(instance.layers.iter().map(|l| l.moe.is_some()).collect()),
         MoePlacement::Auto => {
             let mut on_device = vec![false; n];
-            let base_matrices = planned_weight_bytes_with(instance, false, &on_device)?;
-            let (base_aux, _) = planned_aux_bytes(instance, &on_device, loop_passes)?;
-            let kv_reserve = if custom_budget {
-                if has_fit_context {
-                    planned_kv_bytes(instance, kv_type, floor_context, loop_passes)?
-                        .saturating_add(FIT_HEADROOM)
-                } else {
-                    planned_kv_bytes(instance, kv_type, requested, loop_passes)?
-                }
-            } else if has_fit_context {
-                let reserve_context = requested
-                    .min(AUTO_MOE_FIT_CONTEXT_RESERVE)
-                    .max(floor_context);
-                planned_kv_footprint(instance, kv_type, reserve_context, loop_passes)?
-                    .saturating_add(FIT_HEADROOM)
-                    .saturating_add(AUTO_MOE_DRIVER_OVERHEAD)
-            } else {
-                planned_kv_footprint(instance, kv_type, requested, loop_passes)?
-                    .saturating_add(64 << 20)
-                    .saturating_add(AUTO_MOE_DRIVER_OVERHEAD)
-            };
+            let no_shared = vec![false; n];
+            let base_matrices = planned_weight_bytes_with(instance, false, &on_device, &no_shared)?;
+            let (base_aux, _) = planned_aux_bytes(instance, &on_device, &no_shared, loop_passes)?;
+            let kv_reserve = moe_kv_reserve(
+                instance,
+                kv_type,
+                loop_passes,
+                has_fit_context,
+                custom_budget,
+                floor_context,
+                requested,
+            )?;
             let mut running = base_matrices
                 .saturating_add(base_aux)
                 .saturating_add(scratch_bytes)
@@ -2042,22 +2103,125 @@ fn plan_moe_placement(
     }
 }
 
+/// Decides which host-routed MoE layers keep their always-on shared expert
+/// resident on the device so it can overlap with CPU routed experts without
+/// exceeding the VRAM budget.
+#[allow(clippy::too_many_arguments)]
+fn plan_host_shared_placement(
+    instance: &Instance,
+    moe_on_device: &[bool],
+    kv_type: DeviceKvType,
+    loop_passes: usize,
+    budget: usize,
+    scratch_bytes: usize,
+    has_fit_context: bool,
+    custom_budget: bool,
+    floor_context: usize,
+    requested: usize,
+) -> Result<Vec<bool>, DeviceError> {
+    let n = instance.layers.len();
+    let mut shared_on_device = vec![false; n];
+    // Looped block-residual layers dispatch host-routed FFNs without a cuBLAS
+    // handle, so keep any shared expert on the host for looped models.
+    if looped::is_block_residual_model(instance) {
+        return Ok(shared_on_device);
+    }
+    let hidden = instance.config.embedding_length;
+    let has_candidate = instance.layers.iter().enumerate().any(|(index, layer)| {
+        !moe_on_device[index]
+            && layer
+                .moe
+                .as_ref()
+                .is_some_and(|moe| supports_device_shared_ffn(moe, hidden))
+    });
+    if !has_candidate {
+        return Ok(shared_on_device);
+    }
+    let base_matrices =
+        planned_weight_bytes_with(instance, false, moe_on_device, &shared_on_device)?;
+    let (base_aux, _) = planned_aux_bytes(instance, moe_on_device, &shared_on_device, loop_passes)?;
+    let kv_reserve = moe_kv_reserve(
+        instance,
+        kv_type,
+        loop_passes,
+        has_fit_context,
+        custom_budget,
+        floor_context,
+        requested,
+    )?;
+    let mut running = base_matrices
+        .saturating_add(base_aux)
+        .saturating_add(scratch_bytes)
+        .saturating_add(kv_reserve);
+    for (index, layer) in instance.layers.iter().enumerate() {
+        if moe_on_device[index] {
+            continue;
+        }
+        let Some(moe) = &layer.moe else {
+            continue;
+        };
+        if !supports_device_shared_ffn(moe, hidden) {
+            continue;
+        }
+        let Some(shared) = &moe.shared else {
+            continue;
+        };
+        let footprint = planned_host_shared_footprint(shared, hidden)?;
+        if running.saturating_add(footprint) <= budget {
+            shared_on_device[index] = true;
+            running = running.saturating_add(footprint);
+        }
+    }
+    Ok(shared_on_device)
+}
+
+fn ensure_pinned_batch_buffers(
+    cuda: &Cuda,
+    xs: &mut Option<PinnedBuffer>,
+    ys: &mut Option<PinnedBuffer>,
+    h2d_event: Option<&StreamEvent>,
+    h2d_pending: &mut bool,
+    elems: usize,
+) -> Result<(), CudaError> {
+    let need_grow =
+        xs.as_ref().is_none_or(|b| b.len() < elems) || ys.as_ref().is_none_or(|b| b.len() < elems);
+    if need_grow {
+        if *h2d_pending {
+            if let Some(event) = h2d_event {
+                event.synchronize()?;
+            }
+            *h2d_pending = false;
+        }
+        *xs = Some(cuda.alloc_pinned_f32(elems)?);
+        *ys = Some(cuda.alloc_pinned_f32(elems)?);
+    }
+    Ok(())
+}
+
 /// A routed (mixture-of-experts) FFN whose router and experts stay in host
 /// memory, mapped from the container, and run through the engine's
 /// [`moe_block`] on the CPU.
 ///
-/// Each token the layer's normed input row comes down from the device, the
-/// block runs, and its output row goes back up into the FFN output buffer, so
-/// the residual and everything after it stay on the device. Only the experts a
-/// token selects are read, and they never cross the bus.
+/// Transfers stage through page-locked host memory ([`PinnedBuffer`]). When the
+/// layer has an eligible shared expert that fits the VRAM budget, the shared
+/// expert stays resident on the device (`gpu_shared`) and executes concurrently
+/// on the GPU stream while the CPU evaluates the routed experts, then the two
+/// outputs are summed on the device.
 struct HostRoutedFfn {
     block: MoELayer,
     hidden: usize,
-    input: Vec<f32>,
+    gpu_shared: Option<DeviceSharedFfn>,
+    routed_out: Option<DeviceBuffer>,
+    pinned_in: PinnedBuffer,
+    pinned_out: PinnedBuffer,
+    batch_xs: Option<PinnedBuffer>,
+    batch_ys: Option<PinnedBuffer>,
+    d2h_event: StreamEvent,
+    h2d_event: StreamEvent,
+    h2d_pending: bool,
     logits: Vec<f32>,
     indices: Vec<usize>,
     weights: Vec<f32>,
-    out: Vec<f32>,
     gate_up: Vec<f32>,
     act: Vec<f32>,
     expert_out: Vec<f32>,
@@ -2065,25 +2229,59 @@ struct HostRoutedFfn {
     gate: Vec<f32>,
     quant_q16: Vec<i16>,
     quant_scales: Vec<f32>,
-    batch_xs: Vec<f32>,
-    batch_ys: Vec<f32>,
+}
+
+impl Drop for HostRoutedFfn {
+    fn drop(&mut self) {
+        if self.h2d_pending {
+            let _ = self.h2d_event.synchronize();
+            self.h2d_pending = false;
+        }
+    }
 }
 
 impl HostRoutedFfn {
-    fn new(block: MoELayer, hidden: usize) -> Self {
+    fn new(
+        cuda: &Cuda,
+        mut block: MoELayer,
+        hidden: usize,
+        shared_on_device: bool,
+        cache: &mut WeightCache,
+    ) -> Result<Self, DeviceError> {
+        let (gpu_shared, routed_out) = if shared_on_device {
+            let shared = block.shared.take().ok_or_else(|| {
+                shape(
+                    "host routed FFN",
+                    "shared expert requested on device but absent from layer",
+                )
+            })?;
+            (
+                Some(DeviceSharedFfn::from_shared(cuda, &shared, hidden, cache)?),
+                Some(cuda.alloc_f32(hidden)?),
+            )
+        } else {
+            (None, None)
+        };
         let (intermediate, gate_up_len) = moe_scratch_widths(&block);
         // Every matrix the block reads has `hidden` or `intermediate` columns,
         // so this many 32-element activation blocks covers the widest.
         let quant_blocks = hidden.max(intermediate).div_ceil(32).max(1);
         let experts = block.experts.len();
         let top_k = block.top_k;
-        Self {
+        Ok(Self {
             hidden,
-            input: vec![0.0; hidden],
+            gpu_shared,
+            routed_out,
+            pinned_in: cuda.alloc_pinned_f32(hidden)?,
+            pinned_out: cuda.alloc_pinned_f32(hidden)?,
+            batch_xs: None,
+            batch_ys: None,
+            d2h_event: StreamEvent::new(cuda)?,
+            h2d_event: StreamEvent::new(cuda)?,
+            h2d_pending: false,
             logits: vec![0.0; experts],
             indices: vec![0; top_k],
             weights: vec![0.0; top_k],
-            out: vec![0.0; hidden],
             gate_up: vec![0.0; gate_up_len],
             act: vec![0.0; intermediate],
             expert_out: vec![0.0; hidden],
@@ -2091,26 +2289,70 @@ impl HostRoutedFfn {
             gate: vec![0.0; intermediate],
             quant_q16: vec![0; quant_blocks * 32],
             quant_scales: vec![0.0; quant_blocks],
-            batch_xs: Vec::new(),
-            batch_ys: Vec::new(),
             block,
-        }
+        })
+    }
+
+    fn aux_byte_len(&self) -> usize {
+        self.gpu_shared
+            .as_ref()
+            .map_or(0, DeviceSharedFfn::aux_byte_len)
+            + self.routed_out.as_ref().map_or(0, DeviceBuffer::byte_len)
     }
 
     /// Runs the block on `norm` (the layer's normed input, on the device) and
-    /// writes its output into `proj`.
+    /// writes its output into `proj` (host-only shared expert path).
     fn run(
         &mut self,
         cuda: &Cuda,
         norm: &DeviceBuffer,
         proj: &mut DeviceBuffer,
     ) -> Result<(), DeviceError> {
-        norm.download(cuda, &mut self.input)?;
+        self.run_inner(cuda, None, norm, proj)
+    }
+
+    /// Runs the block on `norm` and writes its output into `proj`, overlapping
+    /// the GPU-resident shared expert with CPU routed experts when resident.
+    pub(super) fn run_with_shared(
+        &mut self,
+        cuda: &Cuda,
+        blas: &Blas,
+        mode: Int8Decode,
+        norm: &DeviceBuffer,
+        proj: &mut DeviceBuffer,
+    ) -> Result<(), DeviceError> {
+        self.run_inner(cuda, Some((blas, mode)), norm, proj)
+    }
+
+    fn run_inner(
+        &mut self,
+        cuda: &Cuda,
+        shared_ctx: Option<(&Blas, Int8Decode)>,
+        norm: &DeviceBuffer,
+        proj: &mut DeviceBuffer,
+    ) -> Result<(), DeviceError> {
+        norm.download_f32_into_pinned(cuda, &mut self.pinned_in, self.hidden)?;
+        self.d2h_event.record(cuda)?;
+        let has_gpu_shared = if let Some(shared) = &mut self.gpu_shared {
+            let (blas, mode) = shared_ctx.ok_or_else(|| {
+                shape(
+                    "host routed FFN",
+                    "GPU shared expert requires cuBLAS context",
+                )
+            })?;
+            shared.run(cuda, blas, mode, norm, proj)?;
+            true
+        } else {
+            false
+        };
+        // Wait only for the D2H copy of `norm`; GPU shared expert continues
+        // concurrently on the stream while CPU computes routed experts.
+        self.d2h_event.synchronize()?;
         let mut scratch = MoeScratch {
             logits: &mut self.logits,
             indices: &mut self.indices,
             weights: &mut self.weights,
-            out: &mut self.out,
+            out: self.pinned_out.as_mut_slice(),
             gate_up: &mut self.gate_up,
             act: &mut self.act,
             expert_out: &mut self.expert_out,
@@ -2120,7 +2362,7 @@ impl HostRoutedFfn {
         moe_block(
             &self.block,
             self.hidden,
-            &self.input,
+            self.pinned_in.as_slice(),
             &mut self.quant_q16,
             &mut self.quant_scales,
             &mut scratch,
@@ -2129,7 +2371,20 @@ impl HostRoutedFfn {
             tensor: "host routed FFN".to_string(),
             message: error.to_string(),
         })?;
-        proj.upload_f32_at(cuda, 0, &self.out)?;
+        if has_gpu_shared {
+            let routed_out = self
+                .routed_out
+                .as_ref()
+                .ok_or_else(|| shape("host routed FFN", "missing device routed_out buffer"))?;
+            routed_out.upload_f32_from_pinned(cuda, &self.pinned_out, self.hidden)?;
+            self.h2d_event.record(cuda)?;
+            self.h2d_pending = true;
+            add_vectors_n(cuda, proj, routed_out, self.hidden)?;
+        } else {
+            proj.upload_f32_from_pinned(cuda, &self.pinned_out, self.hidden)?;
+            self.h2d_event.record(cuda)?;
+            self.h2d_pending = true;
+        }
         Ok(())
     }
 
@@ -2142,19 +2397,119 @@ impl HostRoutedFfn {
         proj: &mut DeviceBuffer,
         n: usize,
     ) -> Result<(), DeviceError> {
-        let elems = n * self.hidden;
-        if self.batch_xs.len() < elems {
-            self.batch_xs.resize(elems, 0.0);
-            self.batch_ys.resize(elems, 0.0);
+        self.run_batch_inner(cuda, None, norm, proj, n)
+    }
+
+    /// Runs the routed block across `n` rows, overlapping the batched GPU
+    /// shared expert with CPU `moe_block_seq` when resident.
+    pub(super) fn run_batch_with_shared(
+        &mut self,
+        gemm: &prefill::Gemm,
+        moe_scratch: &mut MoeBatchScratch,
+        norm: &DeviceBuffer,
+        proj: &mut DeviceBuffer,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        self.run_batch_inner(gemm.cuda, Some((gemm, moe_scratch)), norm, proj, n)
+    }
+
+    fn run_batch_inner(
+        &mut self,
+        cuda: &Cuda,
+        mut shared_ctx: Option<(&prefill::Gemm, &mut MoeBatchScratch)>,
+        norm: &DeviceBuffer,
+        proj: &mut DeviceBuffer,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        if n == 0 {
+            return Ok(());
         }
-        let xs = &mut self.batch_xs[..elems];
-        let ys = &mut self.batch_ys[..elems];
-        norm.download_f32_prefix(cuda, xs)?;
+        let elems = n * self.hidden;
+        if self.gpu_shared.is_some() && shared_ctx.is_none() {
+            return Err(shape(
+                "host routed FFN",
+                "GPU shared expert batch requires GEMM context",
+            ));
+        }
+        let (batch_xs, batch_ys, h2d_event, h2d_pending, shared_runner) = match &mut shared_ctx {
+            Some((gemm, moe_scratch)) => {
+                if moe_scratch.host_h2d_event.is_none() {
+                    moe_scratch.host_h2d_event = Some(StreamEvent::new(cuda)?);
+                }
+                if self.gpu_shared.is_some()
+                    && moe_scratch
+                        .host_routed_out
+                        .as_ref()
+                        .is_none_or(|b| b.len() < elems)
+                {
+                    if moe_scratch.host_h2d_pending {
+                        if let Some(event) = &moe_scratch.host_h2d_event {
+                            event.synchronize()?;
+                        }
+                        moe_scratch.host_h2d_pending = false;
+                    }
+                    moe_scratch.host_routed_out = Some(cuda.alloc_f32(elems)?);
+                }
+                (
+                    &mut moe_scratch.host_batch_xs,
+                    &mut moe_scratch.host_batch_ys,
+                    moe_scratch
+                        .host_h2d_event
+                        .as_ref()
+                        .expect("host_h2d_event allocated"),
+                    &mut moe_scratch.host_h2d_pending,
+                    Some((*gemm, &mut moe_scratch.shared, &moe_scratch.host_routed_out)),
+                )
+            }
+            None => (
+                &mut self.batch_xs,
+                &mut self.batch_ys,
+                &self.h2d_event,
+                &mut self.h2d_pending,
+                None,
+            ),
+        };
+        ensure_pinned_batch_buffers(
+            cuda,
+            batch_xs,
+            batch_ys,
+            Some(h2d_event),
+            h2d_pending,
+            elems,
+        )?;
+        let xs_buf = batch_xs.as_mut().expect("batch_xs allocated");
+        norm.download_f32_into_pinned(cuda, xs_buf, elems)?;
+        self.d2h_event.record(cuda)?;
+        let mut routed_out_dev: Option<&DeviceBuffer> = None;
+        if let (Some(shared), Some((gemm, shared_scratch, host_routed_out))) =
+            (&mut self.gpu_shared, shared_runner)
+        {
+            shared.run_batch(gemm, shared_scratch, norm, proj, n)?;
+            routed_out_dev = host_routed_out.as_ref();
+        }
+        // Wait only for the D2H copy of `norm`; GPU shared expert continues
+        // concurrently on the stream while CPU computes routed experts.
+        self.d2h_event.synchronize()?;
+        let xs = &batch_xs.as_ref().expect("batch_xs allocated").as_slice()[..elems];
+        let ys = &mut batch_ys
+            .as_mut()
+            .expect("batch_ys allocated")
+            .as_mut_slice()[..elems];
         moe_block_seq(&self.block, self.hidden, xs, ys).map_err(|error| DeviceError::Shape {
             tensor: "host routed FFN".to_string(),
             message: error.to_string(),
         })?;
-        proj.upload_f32_at(cuda, 0, ys)?;
+        let ys_buf = batch_ys.as_ref().expect("batch_ys allocated");
+        if let Some(routed_out) = routed_out_dev {
+            routed_out.upload_f32_from_pinned(cuda, ys_buf, elems)?;
+            h2d_event.record(cuda)?;
+            *h2d_pending = true;
+            add_vectors_n(cuda, proj, routed_out, elems)?;
+        } else {
+            proj.upload_f32_from_pinned(cuda, ys_buf, elems)?;
+            h2d_event.record(cuda)?;
+            *h2d_pending = true;
+        }
         Ok(())
     }
 }
@@ -2722,8 +3077,22 @@ impl DeviceModel {
             floor_context,
             requested,
         )?;
-        let planned_matrices = planned_weight_bytes_with(&instance, false, &moe_on_device)?;
-        let (aux_bytes, aux_tensors) = planned_aux_bytes(&instance, &moe_on_device, loop_passes)?;
+        let shared_on_device = plan_host_shared_placement(
+            &instance,
+            &moe_on_device,
+            options.kv_type,
+            loop_passes,
+            budget,
+            scratch_bytes,
+            options.fit_context.is_some(),
+            options.vram_budget.is_some(),
+            floor_context,
+            requested,
+        )?;
+        let planned_matrices =
+            planned_weight_bytes_with(&instance, false, &moe_on_device, &shared_on_device)?;
+        let (aux_bytes, aux_tensors) =
+            planned_aux_bytes(&instance, &moe_on_device, &shared_on_device, loop_passes)?;
         let planned_weights = planned_matrices
             .checked_add(aux_bytes)
             .ok_or_else(|| shape("residency", "resident size overflows usize"))?;
@@ -2735,7 +3104,7 @@ impl DeviceModel {
         // context the caller accepts. Otherwise one row per token is decoded on
         // the host.
         let embedding_extra = if embedding_gatherable(&instance.embeddings) {
-            planned_weight_bytes_with(&instance, true, &moe_on_device)?
+            planned_weight_bytes_with(&instance, true, &moe_on_device, &shared_on_device)?
                 .saturating_sub(planned_matrices)
         } else {
             usize::MAX
@@ -2824,6 +3193,7 @@ impl DeviceModel {
                 index,
                 layer,
                 moe_on_device[index],
+                shared_on_device[index],
                 &mut cache,
                 &mut v_ones_cache,
             )?);
@@ -2991,12 +3361,14 @@ impl DeviceModel {
         let mut host_expert_layers = 0usize;
         let mut host_weight_bytes = 0usize;
         for (index, layer) in instance.layers.iter().enumerate() {
-            if let Some(moe) = &layer.moe {
-                if moe_on_device[index] {
-                    device_expert_layers += 1;
-                } else {
-                    host_expert_layers += 1;
-                    host_weight_bytes += moe.weight_bytes();
+            if layer.moe.is_some() {
+                match &layers[index].ffn {
+                    DeviceFfn::DeviceRouted(_) => device_expert_layers += 1,
+                    DeviceFfn::HostRouted(host) => {
+                        host_expert_layers += 1;
+                        host_weight_bytes += host.block.weight_bytes();
+                    }
+                    DeviceFfn::Dense(_) => {}
                 }
             }
         }
@@ -3701,7 +4073,13 @@ impl DeviceModel {
                             Cost::traffic(0),
                             "L{index} routed_ffn [1 row]"
                         );
-                        routed.run(cuda, &scratch.norm, &mut scratch.proj)?;
+                        routed.run_with_shared(
+                            cuda,
+                            blas,
+                            *int8_decode,
+                            &scratch.norm,
+                            &mut scratch.proj,
+                        )?;
                         ran_routed = true;
                     }
                     DeviceFfn::DeviceRouted(routed) => {
@@ -6622,7 +7000,7 @@ fn embedding_gatherable(weight: &Weight) -> bool {
 #[cfg(test)]
 fn planned_weight_bytes(instance: &Instance) -> Result<usize, DeviceError> {
     let all_host = vec![false; instance.layers.len()];
-    planned_weight_bytes_with(instance, false, &all_host)
+    planned_weight_bytes_with(instance, false, &all_host, &all_host)
 }
 
 /// Planned resident matrix bytes, plus the token embedding table when it is
@@ -6631,6 +7009,7 @@ fn planned_weight_bytes_with(
     instance: &Instance,
     resident_embedding: bool,
     moe_on_device: &[bool],
+    shared_on_device: &[bool],
 ) -> Result<usize, DeviceError> {
     let mut seen: HashMap<(usize, usize, u8), usize> = HashMap::new();
     let mut total = 0usize;
@@ -6681,7 +7060,7 @@ fn planned_weight_bytes_with(
                 account_weight(ffn_gate, &mut seen, &mut total)?;
                 account_weight(ffn_down, &mut seen, &mut total)?;
             }
-            Some(moe) if moe_on_device[index] => {
+            Some(moe) if moe_on_device[index] || shared_on_device[index] => {
                 if let Some(shared) = &moe.shared {
                     account_weight(&shared.up, &mut seen, &mut total)?;
                     account_weight(&shared.gate, &mut seen, &mut total)?;
@@ -6791,6 +7170,7 @@ fn account_weight(
 fn planned_aux_bytes(
     instance: &Instance,
     moe_on_device: &[bool],
+    shared_on_device: &[bool],
     loop_passes: usize,
 ) -> Result<(usize, usize), DeviceError> {
     let mut bytes = 0usize;
@@ -6837,14 +7217,27 @@ fn planned_aux_bytes(
     }
     let hidden = instance.config.embedding_length;
     for (index, layer) in instance.layers.iter().enumerate() {
-        if let Some(moe) = &layer.moe
-            && moe_on_device[index]
-        {
-            let (moe_bytes, moe_tensors) = planned_device_moe_aux_bytes(moe, hidden)?;
-            bytes = bytes
-                .checked_add(moe_bytes)
-                .ok_or_else(|| shape("residency", "device MoE size overflows usize"))?;
-            count += moe_tensors;
+        if let Some(moe) = &layer.moe {
+            if moe_on_device[index] {
+                let (moe_bytes, moe_tensors) = planned_device_moe_aux_bytes(moe, hidden)?;
+                bytes = bytes
+                    .checked_add(moe_bytes)
+                    .ok_or_else(|| shape("residency", "device MoE size overflows usize"))?;
+                count += moe_tensors;
+            } else if shared_on_device[index]
+                && let Some(shared) = &moe.shared
+            {
+                let (shared_bytes, shared_tensors) =
+                    DeviceSharedFfn::planned_aux_bytes(shared, hidden);
+                let routed_out_bytes = hidden
+                    .checked_mul(4)
+                    .ok_or_else(|| shape("residency", "host routed output size overflows usize"))?;
+                bytes = bytes
+                    .checked_add(shared_bytes)
+                    .and_then(|v| v.checked_add(routed_out_bytes))
+                    .ok_or_else(|| shape("residency", "device shared FFN size overflows usize"))?;
+                count += shared_tensors + 1;
+            }
         }
         if let Some((attn_norm, ffn_norm)) = layer.single_norms() {
             add_typed(&mut bytes, &mut count, attn_norm.len(), 4)?;
@@ -7080,8 +7473,10 @@ fn actual_aux_bytes(
                 .block
                 .as_deref()
                 .map_or(0, looped::DeviceBlockLayer::aux_byte_len);
-        if let DeviceFfn::DeviceRouted(routed) = &layer.ffn {
-            total += routed.aux_byte_len();
+        match &layer.ffn {
+            DeviceFfn::DeviceRouted(routed) => total += routed.aux_byte_len(),
+            DeviceFfn::HostRouted(host) => total += host.aux_byte_len(),
+            DeviceFfn::Dense(_) => {}
         }
         if let Some(conv) = &layer.short_conv {
             total += conv.kernel.byte_len() + conv.state.byte_len();
@@ -7648,20 +8043,25 @@ fn allocate_kv(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upload_layer(
     cuda: &Cuda,
     instance: &Instance,
     index: usize,
     layer: &Layer,
     moe_on_device: bool,
+    shared_on_device: bool,
     cache: &mut WeightCache,
     v_ones_cache: &mut HashMap<usize, Rc<DeviceBuffer>>,
 ) -> Result<DeviceLayer, DeviceError> {
     let ffn = match &layer.moe {
         Some(block) if !moe_on_device => DeviceFfn::HostRouted(Box::new(HostRoutedFfn::new(
+            cuda,
             block.clone(),
             instance.config.embedding_length,
-        ))),
+            shared_on_device,
+            cache,
+        )?)),
         Some(block) => DeviceFfn::DeviceRouted(Box::new(DeviceRoutedFfn::from_moe(
             cuda,
             block,
@@ -9225,8 +9625,10 @@ mod tests {
 
     fn base_moe_plan_bytes(instance: &Instance, loop_passes: usize) -> (usize, usize) {
         let all_host = vec![false; instance.layers.len()];
-        let base_w = planned_weight_bytes_with(instance, false, &all_host).expect("base w");
-        let (base_aux, _) = planned_aux_bytes(instance, &all_host, loop_passes).expect("base aux");
+        let base_w =
+            planned_weight_bytes_with(instance, false, &all_host, &all_host).expect("base w");
+        let (base_aux, _) =
+            planned_aux_bytes(instance, &all_host, &all_host, loop_passes).expect("base aux");
         let scratch = scratch_bytes(&dims_of(instance).expect("dims"), DeviceKvType::F16)
             .expect("scratch")
             + super::looped::LoopedScratch::planned_bytes(instance);
@@ -9510,5 +9912,401 @@ mod tests {
         .expect("plan explicit budget");
         assert_eq!(explicit.iter().filter(|&&on_dev| on_dev).count(), 1);
         assert!(explicit[loop_start]);
+    }
+
+    fn seeded_f32_weight(name: &str, rows: usize, cols: usize, seed: u64, scale: f32) -> Weight {
+        let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut bytes = Vec::with_capacity(rows * cols * 4);
+        for _ in 0..(rows * cols) {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let unit = ((state >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+            bytes.extend_from_slice(&(unit * scale).to_le_bytes());
+        }
+        let mat = Mat::from_owned(rows, cols, ModelDType::F32, bytes).expect("owned f32 mat");
+        Weight::Dense {
+            name: name.to_string(),
+            mat,
+        }
+    }
+
+    fn synthetic_moe_layer(
+        hidden: usize,
+        routed_width: usize,
+        shared_width: usize,
+        with_shared: bool,
+        with_output_gate: bool,
+    ) -> mantle_engine::runtime::MoELayer {
+        use mantle_engine::runtime::{MoEActivation, MoEExpert, MoEExperts, MoELayer, MoEShared};
+        let experts = (0..4)
+            .map(|e| MoEExpert {
+                up: seeded_f32_weight(
+                    &format!("exp.{e}.up"),
+                    routed_width,
+                    hidden,
+                    100 + e as u64,
+                    0.2,
+                ),
+                gate: seeded_f32_weight(
+                    &format!("exp.{e}.gate"),
+                    routed_width,
+                    hidden,
+                    200 + e as u64,
+                    0.2,
+                ),
+                down: seeded_f32_weight(
+                    &format!("exp.{e}.down"),
+                    hidden,
+                    routed_width,
+                    300 + e as u64,
+                    0.2,
+                ),
+            })
+            .collect();
+        let shared = with_shared.then(|| MoEShared {
+            up: seeded_f32_weight("shared.up", shared_width, hidden, 401, 0.25),
+            gate: seeded_f32_weight("shared.gate", shared_width, hidden, 402, 0.25),
+            down: seeded_f32_weight("shared.down", hidden, shared_width, 403, 0.25),
+            intermediate: shared_width,
+            output_gate: with_output_gate
+                .then(|| seeded_f32_weight("shared.output_gate", 1, hidden, 404, 0.4)),
+        });
+        MoELayer {
+            router: seeded_f32_weight("router", 4, hidden, 501, 0.3),
+            expert_bias: LoadedVec {
+                name: String::new(),
+                dtype: ModelDType::F32,
+                values: vec![0.0; 4],
+            },
+            shared,
+            experts: MoEExperts::Separate(experts),
+            activation: MoEActivation::Silu,
+            router_score: mantle_engine::RouterScore::Softmax,
+            top_k: 2,
+            route_scale: 1.0,
+            norm_eps: 0.0,
+        }
+    }
+
+    #[test]
+    fn host_routed_gpu_shared_expert_matches_cpu_single_and_batch() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("skip: no CUDA device");
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let blas = super::Blas::new(&cuda).expect("blas");
+        let hidden = 64usize;
+        let routed_width = 32usize;
+        let shared_width = 48usize;
+
+        for with_output_gate in [true, false] {
+            let moe =
+                synthetic_moe_layer(hidden, routed_width, shared_width, true, with_output_gate);
+            let mut routed_only_moe = moe.clone();
+            routed_only_moe.shared = None;
+
+            let mut cache = std::collections::HashMap::new();
+            let mut gpu_ffn =
+                super::HostRoutedFfn::new(&cuda, moe.clone(), hidden, true, &mut cache)
+                    .expect("gpu shared HostRoutedFfn");
+            let mut cpu_ffn = super::HostRoutedFfn::new(&cuda, moe, hidden, false, &mut cache)
+                .expect("cpu shared HostRoutedFfn");
+            let mut no_shared_ffn =
+                super::HostRoutedFfn::new(&cuda, routed_only_moe, hidden, false, &mut cache)
+                    .expect("no-shared HostRoutedFfn");
+
+            assert!(gpu_ffn.gpu_shared.is_some());
+            assert!(gpu_ffn.block.shared.is_none());
+            assert!(cpu_ffn.gpu_shared.is_none());
+            assert!(cpu_ffn.block.shared.is_some());
+
+            // Single-token decode across consecutive calls (tests event ordering across calls).
+            let norm_dev = cuda.alloc_f32(hidden).expect("norm_dev");
+            let mut gpu_proj = cuda.alloc_f32(hidden).expect("gpu_proj");
+            let mut cpu_proj = cuda.alloc_f32(hidden).expect("cpu_proj");
+            let mut routed_proj = cuda.alloc_f32(hidden).expect("routed_proj");
+            let mut gpu_out = vec![0.0f32; hidden];
+            let mut cpu_out = vec![0.0f32; hidden];
+            let mut routed_out = vec![0.0f32; hidden];
+            for step in 0..3usize {
+                let x: Vec<f32> = (0..hidden)
+                    .map(|i| (((i + step * 17) as f32) * 0.13).sin() * 0.8)
+                    .collect();
+                norm_dev.upload(&cuda, &x).expect("upload norm");
+                gpu_ffn
+                    .run_with_shared(
+                        &cuda,
+                        &blas,
+                        super::Int8Decode::Fast,
+                        &norm_dev,
+                        &mut gpu_proj,
+                    )
+                    .expect("gpu_ffn run");
+                cpu_ffn
+                    .run_with_shared(
+                        &cuda,
+                        &blas,
+                        super::Int8Decode::Fast,
+                        &norm_dev,
+                        &mut cpu_proj,
+                    )
+                    .expect("cpu_ffn run");
+                no_shared_ffn
+                    .run_with_shared(
+                        &cuda,
+                        &blas,
+                        super::Int8Decode::Fast,
+                        &norm_dev,
+                        &mut routed_proj,
+                    )
+                    .expect("no_shared_ffn run");
+                gpu_proj.download(&cuda, &mut gpu_out).expect("dl gpu");
+                cpu_proj.download(&cuda, &mut cpu_out).expect("dl cpu");
+                routed_proj
+                    .download(&cuda, &mut routed_out)
+                    .expect("dl routed");
+                let max_diff = mantle_testkit::max_abs_diff_checked(
+                    &gpu_out,
+                    &cpu_out,
+                    "host_routed single decode",
+                );
+                let shared_contrib = mantle_testkit::max_abs_diff_checked(
+                    &gpu_out,
+                    &routed_out,
+                    "shared expert contribution",
+                );
+                eprintln!(
+                    "single decode (output_gate={with_output_gate}, step={step}): max_diff={max_diff:.2e}, shared_contrib={shared_contrib:.2e}"
+                );
+                assert!(
+                    max_diff < 1e-4,
+                    "single decode parity failed (output_gate={with_output_gate}, step={step}): max_diff={max_diff:.2e}"
+                );
+                assert!(
+                    shared_contrib > 100.0 * max_diff.max(1e-7),
+                    "shared expert contribution too small to discriminate: {shared_contrib:.2e} vs {max_diff:.2e}"
+                );
+            }
+
+            // Batched prefill across growing batch sizes (exercises PinnedBuffer growth).
+            let gemm = super::prefill::Gemm::new(&cuda, &blas, super::MmaTerms::One);
+            let mut gpu_scratch = super::MoeBatchScratch::default();
+            let mut cpu_scratch = super::MoeBatchScratch::default();
+            let mut routed_scratch = super::MoeBatchScratch::default();
+            for n in [1usize, 5, 12] {
+                let elems = n * hidden;
+                let xs: Vec<f32> = (0..elems)
+                    .map(|i| ((i as f32) * 0.07 - 1.5).cos() * 0.7)
+                    .collect();
+                let norm_batch = cuda.alloc_from(&xs).expect("norm_batch");
+                let mut gpu_batch = cuda.alloc_f32(elems).expect("gpu_batch");
+                let mut cpu_batch = cuda.alloc_f32(elems).expect("cpu_batch");
+                let mut routed_batch = cuda.alloc_f32(elems).expect("routed_batch");
+                gpu_ffn
+                    .run_batch_with_shared(&gemm, &mut gpu_scratch, &norm_batch, &mut gpu_batch, n)
+                    .expect("gpu_ffn run_batch");
+                cpu_ffn
+                    .run_batch_with_shared(&gemm, &mut cpu_scratch, &norm_batch, &mut cpu_batch, n)
+                    .expect("cpu_ffn run_batch");
+                no_shared_ffn
+                    .run_batch_with_shared(
+                        &gemm,
+                        &mut routed_scratch,
+                        &norm_batch,
+                        &mut routed_batch,
+                        n,
+                    )
+                    .expect("no_shared_ffn run_batch");
+                let mut gpu_ys = vec![0.0f32; elems];
+                let mut cpu_ys = vec![0.0f32; elems];
+                let mut routed_ys = vec![0.0f32; elems];
+                gpu_batch
+                    .download(&cuda, &mut gpu_ys)
+                    .expect("dl gpu batch");
+                cpu_batch
+                    .download(&cuda, &mut cpu_ys)
+                    .expect("dl cpu batch");
+                routed_batch
+                    .download(&cuda, &mut routed_ys)
+                    .expect("dl routed batch");
+                let max_diff = mantle_testkit::max_abs_diff_checked(
+                    &gpu_ys,
+                    &cpu_ys,
+                    "host_routed batch prefill",
+                );
+                let shared_contrib = mantle_testkit::max_abs_diff_checked(
+                    &gpu_ys,
+                    &routed_ys,
+                    "batch shared expert contribution",
+                );
+                eprintln!(
+                    "batch prefill (output_gate={with_output_gate}, n={n}): max_diff={max_diff:.2e}, shared_contrib={shared_contrib:.2e}"
+                );
+                assert!(
+                    max_diff < 1e-4,
+                    "batch parity failed (output_gate={with_output_gate}, n={n}): max_diff={max_diff:.2e}"
+                );
+                assert!(
+                    shared_contrib > 100.0 * max_diff.max(1e-7),
+                    "batch shared expert contribution too small to discriminate: {shared_contrib:.2e} vs {max_diff:.2e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn host_shared_placement_respects_vram_budget_and_falls_back_cleanly() {
+        let qwen4_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../oracle/qwen4_moe/tiny-model/tiny.mcf");
+        let instance =
+            loader::load_model(&qwen4_path, 64, &LoadOptions::default()).expect("load tiny qwen4");
+        let hidden = instance.config.embedding_length;
+        let all_host = vec![false; instance.layers.len()];
+        let moe_indices: Vec<usize> = instance
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| l.moe.as_ref().and_then(|m| m.shared.as_ref()).map(|_| i))
+            .collect();
+        assert!(
+            moe_indices.len() >= 2,
+            "expected at least 2 MoE layers with shared experts in tiny qwen4"
+        );
+
+        let base_w =
+            planned_weight_bytes_with(&instance, false, &all_host, &all_host).expect("base w");
+        let (base_aux, _) =
+            planned_aux_bytes(&instance, &all_host, &all_host, 1).expect("base aux");
+        let scratch =
+            scratch_bytes(&dims_of(&instance).expect("dims"), DeviceKvType::F16).expect("scratch");
+        let kv = planned_kv_bytes(&instance, DeviceKvType::F16, 64, 1).expect("kv");
+        let base_total = base_w + base_aux + scratch + kv;
+        let first_fp = super::planned_host_shared_footprint(
+            instance.layers[moe_indices[0]]
+                .moe
+                .as_ref()
+                .unwrap()
+                .shared
+                .as_ref()
+                .unwrap(),
+            hidden,
+        )
+        .expect("shared fp");
+
+        // Tight budget (only base + KV): zero shared experts on GPU (CPU fallback).
+        let tight = super::plan_host_shared_placement(
+            &instance,
+            &all_host,
+            DeviceKvType::F16,
+            1,
+            base_total,
+            scratch,
+            false,
+            true,
+            64,
+            64,
+        )
+        .expect("plan tight");
+        assert!(
+            tight.iter().all(|&on_dev| !on_dev),
+            "tight budget must keep all shared experts on host"
+        );
+
+        // Partial budget (fits exactly one layer's shared expert).
+        let partial = super::plan_host_shared_placement(
+            &instance,
+            &all_host,
+            DeviceKvType::F16,
+            1,
+            base_total + first_fp,
+            scratch,
+            false,
+            true,
+            64,
+            64,
+        )
+        .expect("plan partial");
+        assert_eq!(partial.iter().filter(|&&on_dev| on_dev).count(), 1);
+        assert!(partial[moe_indices[0]]);
+
+        // Generous budget: every shared expert placed on GPU.
+        let full = super::plan_host_shared_placement(
+            &instance,
+            &all_host,
+            DeviceKvType::F16,
+            1,
+            base_total + first_fp * moe_indices.len() * 2,
+            scratch,
+            false,
+            true,
+            64,
+            64,
+        )
+        .expect("plan full");
+        assert_eq!(
+            full.iter().filter(|&&on_dev| on_dev).count(),
+            moe_indices.len()
+        );
+
+        // End-to-end DeviceModel fallback check on GPU when available.
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let tight_opts = DeviceOptions {
+            max_context: 64,
+            vram_budget: Some(base_total),
+            host_routed_experts: true,
+            ..DeviceOptions::default()
+        };
+        let mut tight_model =
+            DeviceModel::load(cuda, &qwen4_path, &tight_opts).expect("load tight budget");
+        assert!(
+            tight_model
+                .layers
+                .iter()
+                .filter_map(|l| match &l.ffn {
+                    super::DeviceFfn::HostRouted(h) => Some(h.gpu_shared.is_some()),
+                    _ => None,
+                })
+                .all(|has_gpu| !has_gpu),
+            "tight budget model must keep shared experts on host"
+        );
+        let tight_logits = tight_model.forward_token(1).expect("tight forward");
+        let tight_weight_bytes = tight_model.residency().weight_bytes;
+        drop(tight_model);
+
+        let cuda = Cuda::new().expect("cuda");
+        let full_opts = DeviceOptions {
+            max_context: 64,
+            host_routed_experts: true,
+            ..DeviceOptions::default()
+        };
+        let mut full_model =
+            DeviceModel::load(cuda, &qwen4_path, &full_opts).expect("load full budget");
+        let gpu_shared_count = full_model
+            .layers
+            .iter()
+            .filter_map(|l| match &l.ffn {
+                super::DeviceFfn::HostRouted(h) => Some(h.gpu_shared.is_some()),
+                _ => None,
+            })
+            .filter(|&has_gpu| has_gpu)
+            .count();
+        assert_eq!(gpu_shared_count, moe_indices.len());
+        assert!(full_model.residency().weight_bytes > tight_weight_bytes);
+        let full_logits = full_model.forward_token(1).expect("full forward");
+
+        let max_diff = mantle_testkit::max_abs_diff_checked(
+            &full_logits,
+            &tight_logits,
+            "qwen4 gpu-shared vs cpu-shared logits",
+        );
+        assert!(
+            max_diff < 1e-4,
+            "qwen4 GPU shared expert diverged from CPU shared fallback: max_diff={max_diff:.2e}"
+        );
     }
 }

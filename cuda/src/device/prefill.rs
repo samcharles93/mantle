@@ -1372,7 +1372,13 @@ fn run_ffn_batch(
                 Cost::traffic(0),
                 "L{index} routed_ffn [{n} rows]"
             );
-            return host.run_batch(cuda, &batch.normed, &mut batch.down, n);
+            return host.run_batch_with_shared(
+                gemm,
+                &mut batch.moe,
+                &batch.normed,
+                &mut batch.down,
+                n,
+            );
         }
         DeviceFfn::DeviceRouted(routed) => {
             let _r = span!(
