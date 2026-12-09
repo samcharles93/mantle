@@ -41,8 +41,11 @@ use mantle_kernels::gemm::quant::{
     matmat_quant_rows_serial, matvec_packed4, matvec_packed4_group,
 };
 use mantle_kernels::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
-use mantle_kernels::quant::BLOCK;
-use mantle_kernels::quant::{DecodedWeights, K6Weights, Nq4Weights, QuantVec, TqWeights, WScales};
+use mantle_kernels::parallel::DecodedMatvecSlot;
+use mantle_kernels::quant::{
+    BLOCK, DecodedWeights, K6Weights, Nq4Weights, QuantVec, TqWeights, WScales, fill_nq4_planes,
+    nq4_planes_bytes,
+};
 use mantle_kernels::{bf16, cpu, parallel};
 use mantle_ops::activations::{fast_softcap, sigmoid, silu, softcapped_swiglu, softplus};
 use mantle_ops::attn::{AttnContext, run_attn_heads, run_attn_heads_slice};
@@ -3557,12 +3560,12 @@ pub fn moe_block(
                 [(0, 0.0); mantle_ops::MAX_TOP_K];
             let mut active_len = 0usize;
             let limit = top_k.min(experts);
-            if limit <= active.len()
-                && matches!(
-                    (&stacked.gate_up, &stacked.down),
-                    (StackedMat::Native(_), StackedMat::Native(_))
-                )
-            {
+            let batchable = matches!(
+                (&stacked.gate_up, &stacked.down),
+                (StackedMat::Native(_), StackedMat::Native(_))
+                    | (StackedMat::Quant(_), StackedMat::Quant(_))
+            );
+            if limit <= active.len() && batchable {
                 for slot in 0..limit {
                     let expert_id = scratch.indices[slot];
                     let weight = scratch.weights[slot];
@@ -3573,22 +3576,40 @@ pub fn moe_block(
                 }
             }
 
-            if active_len >= 2
-                && let (StackedMat::Native(gu_native), StackedMat::Native(dn_native)) =
-                    (&stacked.gate_up, &stacked.down)
-            {
-                moe_stacked_native_batch(
-                    out,
-                    gu_native,
-                    dn_native,
-                    &active[..active_len],
-                    &x[..hidden],
-                    width,
-                    hidden,
-                    stacked.rows,
-                    block.activation,
-                )?;
-                return Ok(());
+            if active_len >= 2 {
+                match (&stacked.gate_up, &stacked.down) {
+                    (StackedMat::Native(gu_native), StackedMat::Native(dn_native)) => {
+                        moe_stacked_native_batch(
+                            out,
+                            gu_native,
+                            dn_native,
+                            &active[..active_len],
+                            &x[..hidden],
+                            width,
+                            hidden,
+                            stacked.rows,
+                            block.activation,
+                        )?;
+                        return Ok(());
+                    }
+                    (StackedMat::Quant(gu_quant), StackedMat::Quant(dn_quant)) => {
+                        moe_stacked_quant_batch(
+                            out,
+                            gu_quant,
+                            dn_quant,
+                            &active[..active_len],
+                            &x[..hidden],
+                            width,
+                            hidden,
+                            stacked.rows,
+                            block.activation,
+                            quant_q16,
+                            quant_scales,
+                        )?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
             }
 
             for slot in 0..limit {
@@ -5105,6 +5126,9 @@ struct MoeBatchScratch {
     gate_up: Vec<f32>,
     act: Vec<f32>,
     expert_out: Vec<f32>,
+    down_q16: Vec<i16>,
+    down_scales: Vec<f32>,
+    planes: Vec<u8>,
 }
 
 thread_local! {
@@ -5198,6 +5222,7 @@ fn moe_stacked_native_batch(
             gate_up: gu_buf,
             act: act_buf,
             expert_out: out_buf,
+            ..
         } = &mut *buf;
 
         native_expert_matvec_batch(
@@ -5224,12 +5249,211 @@ fn moe_stacked_native_batch(
             "moe down",
         )?;
 
-        for (slot, &(_, weight)) in active.iter().enumerate() {
-            let expert_out = &out_buf[slot * hidden..(slot + 1) * hidden];
-            for (value, &ev) in out.iter_mut().zip(expert_out) {
-                *value += weight * ev;
-            }
+        accumulate_weighted_slots(out, &out_buf[..k * hidden], active, hidden);
+        Ok(())
+    })
+}
+
+fn accumulate_weighted_slots(
+    out: &mut [f32],
+    expert_out: &[f32],
+    active: &[(usize, f32)],
+    hidden: usize,
+) {
+    for (slot, &(_, weight)) in active.iter().enumerate() {
+        if weight == 0.0 {
+            continue;
         }
+        let slot_out = &expert_out[slot * hidden..(slot + 1) * hidden];
+        for (value, &ev) in out.iter_mut().zip(slot_out) {
+            *value += weight * ev;
+        }
+    }
+}
+
+fn prepare_stacked_quant<'a>(
+    mat: &'a Mat,
+    rows_per_expert: usize,
+    x_len: usize,
+    active: &[(usize, f32)],
+    name: &str,
+) -> Result<(DecodedWeights<'a>, usize, usize), ForwardError> {
+    let cols = mat.cols;
+    for &(expert, _) in active {
+        (expert + 1)
+            .checked_mul(rows_per_expert)
+            .filter(|&end| end <= mat.rows)
+            .ok_or_else(|| shape_error(name, format!("expert {expert} is past the stack")))?;
+    }
+    if x_len < cols || !decodes_in_matvec(mat.dtype) {
+        return Err(shape_error(
+            name,
+            format!("{} stack over {x_len} activations", mat.dtype),
+        ));
+    }
+    let layout = quant_layout(mat.rows, cols, mat.dtype, mat.raw().len())
+        .map_err(|message| shape_error(name, message))?;
+    let bpr = layout.blocks_per_row;
+    if bpr == 0 || bpr * BLOCK != cols {
+        return Err(shape_error(
+            name,
+            format!("{bpr} blocks per row do not cover {cols} columns"),
+        ));
+    }
+    let decoded = raw_decoded_weights(name, mat)?;
+    Ok((decoded, bpr, cols))
+}
+
+/// Evaluates `active.len()` stacked quantized experts (`nq4-*`, `tq-*`, `k6`)
+/// with one activation quantisation and plane build for `x`, one parallel
+/// dispatch for `gate_up`, one for `down`, and deterministic slot-order
+/// accumulation into `out`.
+#[allow(clippy::too_many_arguments)]
+fn moe_stacked_quant_batch(
+    out: &mut [f32],
+    gate_up: &Mat,
+    down: &Mat,
+    active: &[(usize, f32)],
+    x: &[f32],
+    width: usize,
+    hidden: usize,
+    rows: StackedRows,
+    activation: MoEActivation,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    let k = active.len();
+    if k == 0 {
+        return Ok(());
+    }
+    if k > mantle_ops::MAX_TOP_K {
+        return Err(shape_error(
+            "moe block",
+            format!("active expert count {k} exceeds {}", mantle_ops::MAX_TOP_K),
+        ));
+    }
+    let gu_rows = 2 * width;
+    let (gu_decoded, gu_bpr, gu_cols) =
+        prepare_stacked_quant(gate_up, gu_rows, x.len(), active, "moe gate/up")?;
+    let (dn_decoded, dn_bpr, dn_cols) =
+        prepare_stacked_quant(down, hidden, width, active, "moe down")?;
+
+    let gu_qx = prepare_quant_vec("moe gate/up", gu_cols, gu_bpr, x, quant_q16, quant_scales)?;
+    let dn_n16 = dn_bpr * BLOCK;
+    let gu_plane_bytes = if gu_decoded.wants_planes() {
+        nq4_planes_bytes(gu_bpr)
+    } else {
+        0
+    };
+    let dn_plane_bytes = if dn_decoded.wants_planes() {
+        nq4_planes_bytes(dn_bpr)
+    } else {
+        0
+    };
+    let need_planes = gu_plane_bytes.max(k * dn_plane_bytes);
+
+    MOE_BATCH_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.gate_up.len() < k * gu_rows {
+            buf.gate_up.resize(k * gu_rows, 0.0);
+        }
+        if buf.act.len() < k * width {
+            buf.act.resize(k * width, 0.0);
+        }
+        if buf.expert_out.len() < k * hidden {
+            buf.expert_out.resize(k * hidden, 0.0);
+        }
+        if buf.down_q16.len() < k * dn_n16 {
+            buf.down_q16.resize(k * dn_n16, 0);
+        }
+        if buf.down_scales.len() < k * dn_bpr {
+            buf.down_scales.resize(k * dn_bpr, 0.0);
+        }
+        if buf.planes.len() < need_planes {
+            buf.planes.resize(need_planes, 0);
+        }
+        let MoeBatchScratch {
+            gate_up: gu_buf,
+            act: act_buf,
+            expert_out: out_buf,
+            down_q16,
+            down_scales,
+            planes: planes_buf,
+        } = &mut *buf;
+
+        {
+            let gu_planes = if gu_plane_bytes > 0 {
+                fill_nq4_planes(&mut planes_buf[..gu_plane_bytes], &gu_qx, gu_bpr)
+            } else {
+                None
+            };
+            let mut gu_slots = [DecodedMatvecSlot {
+                weights: gu_decoded,
+                x: gu_qx,
+                planes: gu_planes,
+            }; mantle_ops::MAX_TOP_K];
+            for (slot, &(expert, _)) in active.iter().enumerate() {
+                gu_slots[slot].weights = gu_decoded.slice_rows(expert * gu_rows, gu_bpr);
+            }
+            parallel::quant_matvec_decoded_batch(
+                &mut gu_buf[..k * gu_rows],
+                gu_rows,
+                gu_bpr,
+                gu_cols,
+                &gu_slots[..k],
+            );
+        }
+
+        activate_slots(
+            &mut act_buf[..k * width],
+            &gu_buf[..k * gu_rows],
+            width,
+            rows,
+            activation,
+        );
+
+        {
+            let mut act_it = act_buf[..k * width].chunks(width);
+            let mut q16_it = down_q16[..k * dn_n16].chunks_mut(dn_n16);
+            let mut sc_it = down_scales[..k * dn_bpr].chunks_mut(dn_bpr);
+            let mut pl_it = (dn_plane_bytes > 0)
+                .then(|| planes_buf[..k * dn_plane_bytes].chunks_mut(dn_plane_bytes));
+            let mut dn_slots = [DecodedMatvecSlot {
+                weights: dn_decoded,
+                x: QuantVec {
+                    q16: &[],
+                    scales: &[],
+                },
+                planes: None,
+            }; mantle_ops::MAX_TOP_K];
+            for (slot, &(expert, _)) in active.iter().enumerate() {
+                let qx = prepare_quant_vec(
+                    "moe down",
+                    dn_cols,
+                    dn_bpr,
+                    act_it.next().expect("k activation chunks"),
+                    q16_it.next().expect("k q16 chunks"),
+                    sc_it.next().expect("k scale chunks"),
+                )?;
+                let planes = pl_it.as_mut().and_then(|it| {
+                    fill_nq4_planes(it.next().expect("k plane chunks"), &qx, dn_bpr)
+                });
+                dn_slots[slot] = DecodedMatvecSlot {
+                    weights: dn_decoded.slice_rows(expert * hidden, dn_bpr),
+                    x: qx,
+                    planes,
+                };
+            }
+            parallel::quant_matvec_decoded_batch(
+                &mut out_buf[..k * hidden],
+                hidden,
+                dn_bpr,
+                dn_cols,
+                &dn_slots[..k],
+            );
+        }
+
+        accumulate_weighted_slots(out, &out_buf[..k * hidden], active, hidden);
         Ok(())
     })
 }

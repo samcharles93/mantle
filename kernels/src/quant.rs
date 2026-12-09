@@ -478,18 +478,26 @@ pub fn matvec_nq4(
     cols: usize,
 ) {
     let planes = nq4_planes(x, blocks_per_row);
-    matvec_nq4_prepared(dst, w, blocks_per_row, x, cols, planes.as_ref());
+    matvec_nq4_prepared(
+        dst,
+        w,
+        blocks_per_row,
+        x,
+        cols,
+        planes.as_ref().map(Nq4Planes::as_ref_planes),
+    );
 }
 
-/// [`matvec_nq4`] with the activation planes from [`nq4_planes`] for the same
-/// `x`; `None` takes the path that reads `x.q16` directly.
+/// [`matvec_nq4`] with the activation planes from [`nq4_planes`] or
+/// [`fill_nq4_planes`] for the same `x`; `None` takes the path that reads
+/// `x.q16` directly.
 pub fn matvec_nq4_prepared(
     dst: &mut [f32],
     w: &Nq4Weights<'_>,
     blocks_per_row: usize,
     x: &QuantVec<'_>,
     cols: usize,
-    planes: Option<&Nq4Planes>,
+    planes: Option<Nq4PlanesRef<'_>>,
 ) {
     let rows = dst.len();
     assert!(
@@ -551,6 +559,30 @@ pub fn matvec_nq4_prepared(
 #[derive(Debug)]
 pub struct Nq4Planes(Vec<u8>);
 
+/// Borrowed view of activation byte planes built by [`nq4_planes`] or
+/// [`fill_nq4_planes`] for the `vpdpbusd` `nq4` kernel.
+#[derive(Clone, Copy, Debug)]
+pub struct Nq4PlanesRef<'a>(&'a [u8]);
+
+impl Nq4Planes {
+    /// Borrows the underlying byte planes.
+    #[inline]
+    pub fn as_ref_planes(&self) -> Nq4PlanesRef<'_> {
+        Nq4PlanesRef(&self.0)
+    }
+}
+
+/// Byte length required by [`fill_nq4_planes`] for `blocks_per_row` blocks on
+/// this host, or `0` when the host does not use AVX-VNNI plane dispatch.
+pub fn nq4_planes_bytes(blocks_per_row: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if cpu::features().avxvnni {
+        return blocks_per_row.div_ceil(2) * NQ4_PLANE_PAIR_BYTES;
+    }
+    let _ = blocks_per_row;
+    0
+}
+
 /// The planes for `x`, or `None` where the host has no AVX-VNNI and
 /// [`matvec_nq4_prepared`] reads `x.q16` instead.
 pub fn nq4_planes(x: &QuantVec<'_>, blocks_per_row: usize) -> Option<Nq4Planes> {
@@ -561,6 +593,24 @@ pub fn nq4_planes(x: &QuantVec<'_>, blocks_per_row: usize) -> Option<Nq4Planes> 
         )));
     }
     let _ = (x, blocks_per_row);
+    None
+}
+
+/// Splits `x` into byte planes inside caller-owned `dst` when the host uses
+/// AVX-VNNI, returning a borrowed view, or `None` when the kernel reads
+/// `x.q16` directly.
+pub fn fill_nq4_planes<'a>(
+    dst: &'a mut [u8],
+    x: &QuantVec<'_>,
+    blocks_per_row: usize,
+) -> Option<Nq4PlanesRef<'a>> {
+    #[cfg(target_arch = "x86_64")]
+    if cpu::features().avxvnni {
+        let need = blocks_per_row.div_ceil(2) * NQ4_PLANE_PAIR_BYTES;
+        fill_nq4_activation_planes(&mut dst[..need], &x.q16[..blocks_per_row * BLOCK]);
+        return Some(Nq4PlanesRef(&dst[..need]));
+    }
+    let _ = (dst, x, blocks_per_row);
     None
 }
 
@@ -580,9 +630,17 @@ const _: () = assert!(MAX_BLOCKS_PER_ROW.is_multiple_of(2));
 /// nibbles decode to that order for free: the low nibble of a byte is the
 /// even element. An odd block count leaves the last pair's second half zero.
 #[cfg(target_arch = "x86_64")]
-fn nq4_activation_planes(x: &[i16]) -> Vec<u8> {
+fn fill_nq4_activation_planes(planes: &mut [u8], x: &[i16]) {
     let blocks = x.len() / BLOCK;
-    let mut planes = vec![0u8; blocks.div_ceil(2) * NQ4_PLANE_PAIR_BYTES];
+    let need = blocks.div_ceil(2) * NQ4_PLANE_PAIR_BYTES;
+    assert!(
+        planes.len() >= need,
+        "nq4 activation plane buffer too short"
+    );
+    if !blocks.is_multiple_of(2) {
+        let last = (blocks / 2) * NQ4_PLANE_PAIR_BYTES;
+        planes[last..last + NQ4_PLANE_PAIR_BYTES].fill(0);
+    }
     for blk in 0..blocks {
         let base = (blk / 2) * NQ4_PLANE_PAIR_BYTES + (blk % 2) * 16;
         let xs = &x[blk * BLOCK..(blk + 1) * BLOCK];
@@ -594,6 +652,13 @@ fn nq4_activation_planes(x: &[i16]) -> Vec<u8> {
             }
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn nq4_activation_planes(x: &[i16]) -> Vec<u8> {
+    let blocks = x.len() / BLOCK;
+    let mut planes = vec![0u8; blocks.div_ceil(2) * NQ4_PLANE_PAIR_BYTES];
+    fill_nq4_activation_planes(&mut planes, x);
     planes
 }
 
@@ -915,7 +980,7 @@ impl<'a> DecodedWeights<'a> {
         blocks_per_row: usize,
         x: &QuantVec<'_>,
         cols: usize,
-        planes: Option<&Nq4Planes>,
+        planes: Option<Nq4PlanesRef<'_>>,
     ) {
         match self {
             Self::K6(w) => matvec_k6(dst, w, blocks_per_row, x, cols),
@@ -2323,6 +2388,30 @@ mod tests {
                     assert!(apart <= 16.0 * eps, "row {r} against the cached fold");
                 }
                 eprintln!("{rows}x{cols} group {group}: worst error {worst:.2} eps of term mass");
+            }
+        }
+    }
+
+    #[test]
+    fn fill_nq4_planes_matches_allocating_planes_on_dirty_scratch() {
+        for bpr in [1usize, 2, 3, 7, 8] {
+            let cols = bpr * BLOCK;
+            let x_q16 = pattern_x(cols);
+            let x_scales = vec![0.01f32; bpr];
+            let x = QuantVec {
+                q16: &x_q16,
+                scales: &x_scales,
+            };
+            let owned = nq4_planes(&x, bpr);
+            let need = nq4_planes_bytes(bpr);
+            // Seed with non-zero bytes to prove odd block counts still zero
+            // the trailing half of the last pair.
+            let mut scratch = vec![0xAAu8; need];
+            let borrowed = fill_nq4_planes(&mut scratch, &x, bpr);
+            match (owned, borrowed) {
+                (Some(a), Some(b)) => assert_eq!(a.0.as_slice(), b.0, "bpr={bpr}"),
+                (None, None) => assert_eq!(need, 0),
+                other => panic!("plane presence mismatch for bpr={bpr}: {other:?}"),
             }
         }
     }

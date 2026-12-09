@@ -2290,3 +2290,397 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .map(|(x, y)| (x - y).abs())
         .fold(0.0, f32::max)
 }
+
+#[allow(clippy::too_many_arguments)]
+fn run_stacked_quant_serial(
+    out: &mut [f32],
+    gate_up: &StackedMat,
+    down: &StackedMat,
+    active: &[(usize, f32)],
+    x: &[f32],
+    width: usize,
+    hidden: usize,
+    rows: crate::runtime::StackedRows,
+    activation: MoEActivation,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) {
+    let mut gu_buf = vec![0.0f32; 2 * width];
+    let mut act_buf = vec![0.0f32; width];
+    let mut expert_out = vec![0.0f32; hidden];
+    for &(expert_id, weight) in active {
+        if weight == 0.0 {
+            continue;
+        }
+        stacked_matvec(
+            &mut gu_buf,
+            gate_up,
+            expert_id,
+            x,
+            "moe gate/up",
+            quant_q16,
+            quant_scales,
+        )
+        .expect("serial gate_up");
+        for (unit, dst) in act_buf.iter_mut().enumerate() {
+            let (g, u) = rows.gate_up_index(unit, width);
+            *dst = activated(gu_buf[g], gu_buf[u], activation);
+        }
+        stacked_matvec(
+            &mut expert_out,
+            down,
+            expert_id,
+            &act_buf,
+            "moe down",
+            quant_q16,
+            quant_scales,
+        )
+        .expect("serial down");
+        for (value, &ev) in out.iter_mut().zip(&expert_out) {
+            *value += weight * ev;
+        }
+    }
+}
+
+fn make_stacked_quant_mats(
+    experts: usize,
+    hidden: usize,
+    width: usize,
+    encode: impl Fn(&[f32], usize, usize) -> (DType, Vec<u8>),
+) -> (Mat, Mat) {
+    let gu_vals: Vec<f32> = (0..experts * 2 * width * hidden)
+        .map(|i| (((i * 29 + 11) % 199) as f32 / 99.0 - 1.0) * 0.35)
+        .collect();
+    let dn_vals: Vec<f32> = (0..experts * hidden * width)
+        .map(|i| (((i * 31 + 17) % 193) as f32 / 96.0 - 1.0) * 0.35)
+        .collect();
+    let (gu_dtype, gu_raw) = encode(&gu_vals, experts * 2 * width, hidden);
+    let (dn_dtype, dn_raw) = encode(&dn_vals, experts * hidden, width);
+    let gu = Mat::from_owned_raw(experts * 2 * width, hidden, gu_dtype, gu_raw)
+        .expect("stacked quant gu");
+    let dn =
+        Mat::from_owned_raw(experts * hidden, width, dn_dtype, dn_raw).expect("stacked quant dn");
+    (gu, dn)
+}
+
+#[test]
+fn moe_stacked_quant_batch_matches_serial_per_expert_loop() {
+    type QuantEncoder = fn(&[f32], usize, usize) -> (DType, Vec<u8>);
+    struct Case {
+        label: &'static str,
+        experts: usize,
+        hidden: usize,
+        width: usize,
+        rows_order: crate::runtime::StackedRows,
+        activation: MoEActivation,
+        active: &'static [(usize, f32)],
+        encode: QuantEncoder,
+    }
+    let cases = [
+        Case {
+            label: "nq4-32-k2-halves-silu",
+            experts: 4,
+            hidden: 128,
+            width: 64,
+            rows_order: crate::runtime::StackedRows::Halves,
+            activation: MoEActivation::Silu,
+            active: &[(2, 0.73), (0, 0.27)],
+            encode: |v, r, c| mcf::encode_nq_tensor(v, r, c, 32).expect("encode nq4-32"),
+        },
+        Case {
+            label: "nq4-64-k8-interleaved-silu-parallel",
+            experts: 10,
+            hidden: 512,
+            width: 256,
+            rows_order: crate::runtime::StackedRows::Interleaved,
+            activation: MoEActivation::Silu,
+            active: &[
+                (7, 0.31),
+                (2, 0.19),
+                (9, 0.14),
+                (0, 0.11),
+                (4, 0.09),
+                (6, 0.07),
+                (1, 0.05),
+                (3, 0.04),
+            ],
+            encode: |v, r, c| mcf::encode_nq_tensor(v, r, c, 64).expect("encode nq4-64"),
+        },
+        Case {
+            label: "nq4-128-k2-interleaved-softcapped",
+            experts: 4,
+            hidden: 256,
+            width: 128,
+            rows_order: crate::runtime::StackedRows::Interleaved,
+            activation: MoEActivation::SoftcappedSwiglu {
+                gate_cap: 7.0,
+                up_cap: 7.0,
+            },
+            active: &[(3, 0.61), (1, 0.39)],
+            encode: |v, r, c| mcf::encode_nq_tensor(v, r, c, 128).expect("encode nq4-128"),
+        },
+        Case {
+            label: "tq-64-k8-halves-silu-parallel",
+            experts: 10,
+            hidden: 384,
+            width: 192,
+            rows_order: crate::runtime::StackedRows::Halves,
+            activation: MoEActivation::Silu,
+            active: &[
+                (5, 0.28),
+                (8, 0.21),
+                (1, 0.15),
+                (9, 0.12),
+                (3, 0.09),
+                (0, 0.07),
+                (6, 0.05),
+                (2, 0.03),
+            ],
+            encode: |v, r, c| mcf::encode_tq_tensor(v, r, c, 64).expect("encode tq-64"),
+        },
+        Case {
+            label: "tq-64-k2-interleaved-silu",
+            experts: 4,
+            hidden: 192,
+            width: 128,
+            rows_order: crate::runtime::StackedRows::Interleaved,
+            activation: MoEActivation::Silu,
+            active: &[(1, 0.82), (3, 0.18)],
+            encode: |v, r, c| mcf::encode_tq_tensor(v, r, c, 64).expect("encode tq-64"),
+        },
+    ];
+
+    for Case {
+        label,
+        experts,
+        hidden,
+        width,
+        rows_order,
+        activation,
+        active,
+        encode,
+    } in cases
+    {
+        let (gu_mat, dn_mat) = make_stacked_quant_mats(experts, hidden, width, encode);
+        let x: Vec<f32> = (0..hidden)
+            .map(|i| ((i * 13 + 5) as f32 * 0.03 - 1.1).sin())
+            .collect();
+        // Seed both outputs with a non-zero shared-expert baseline to verify
+        // accumulation order and bit preservation.
+        let base_out: Vec<f32> = (0..hidden)
+            .map(|i| ((i * 7 + 3) as f32 * 0.02).cos() * 0.1)
+            .collect();
+
+        let scratch_blocks = hidden.max(width).div_ceil(32);
+        let mut q16 = vec![0i16; scratch_blocks * 32];
+        let mut scales = vec![0.0f32; scratch_blocks];
+
+        let mut got = base_out.clone();
+        moe_stacked_quant_batch(
+            &mut got,
+            &gu_mat,
+            &dn_mat,
+            active,
+            &x,
+            width,
+            hidden,
+            rows_order,
+            activation,
+            &mut q16,
+            &mut scales,
+        )
+        .expect("moe_stacked_quant_batch");
+
+        let mut want = base_out.clone();
+        let gu_stacked = StackedMat::Quant(gu_mat);
+        let dn_stacked = StackedMat::Quant(dn_mat);
+        run_stacked_quant_serial(
+            &mut want,
+            &gu_stacked,
+            &dn_stacked,
+            active,
+            &x,
+            width,
+            hidden,
+            rows_order,
+            activation,
+            &mut q16,
+            &mut scales,
+        );
+
+        let mut wrong = base_out;
+        let wrong_active = [(active[0].0, active[0].1 * 2.0)];
+        run_stacked_quant_serial(
+            &mut wrong,
+            &gu_stacked,
+            &dn_stacked,
+            &wrong_active,
+            &x,
+            width,
+            hidden,
+            rows_order,
+            activation,
+            &mut q16,
+            &mut scales,
+        );
+
+        let residual = max_abs_diff(&got, &want);
+        let wrong_err = max_abs_diff(&got, &wrong);
+        println!("moe_stacked_quant_batch {label}: max_abs_diff={residual:e}, wrong={wrong_err:e}");
+        assert!(
+            wrong_err > 1e-3,
+            "{label}: discrimination error too small ({wrong_err:e})"
+        );
+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{label} col {i}: batched {a} != serial {b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn moe_stacked_quant_batch_handles_zero_weights_and_full_moe_block() {
+    let experts = 8usize;
+    let hidden = 256usize;
+    let width = 128usize;
+    let (gu_mat, dn_mat) = make_stacked_quant_mats(experts, hidden, width, |v, r, c| {
+        mcf::encode_nq_tensor(v, r, c, 32).expect("encode nq4-32")
+    });
+    let x: Vec<f32> = (0..hidden)
+        .map(|i| ((i * 19 + 1) as f32 * 0.05 - 0.7).sin())
+        .collect();
+    let scratch_blocks = hidden.max(width).div_ceil(32);
+    let mut q16 = vec![0i16; scratch_blocks * 32];
+    let mut scales = vec![0.0f32; scratch_blocks];
+
+    // Direct call including a zero-weight entry matches serial loop bit-for-bit.
+    let active_with_zero = [(1, 0.45f32), (4, 0.0f32), (6, 0.55f32)];
+    let mut got = vec![0.0f32; hidden];
+    moe_stacked_quant_batch(
+        &mut got,
+        &gu_mat,
+        &dn_mat,
+        &active_with_zero,
+        &x,
+        width,
+        hidden,
+        crate::runtime::StackedRows::Halves,
+        MoEActivation::Silu,
+        &mut q16,
+        &mut scales,
+    )
+    .expect("batch with zero weight");
+
+    let gu_stacked = StackedMat::Quant(gu_mat);
+    let dn_stacked = StackedMat::Quant(dn_mat);
+    let mut want = vec![0.0f32; hidden];
+    run_stacked_quant_serial(
+        &mut want,
+        &gu_stacked,
+        &dn_stacked,
+        &active_with_zero,
+        &x,
+        width,
+        hidden,
+        crate::runtime::StackedRows::Halves,
+        MoEActivation::Silu,
+        &mut q16,
+        &mut scales,
+    );
+    for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "zero-weight col {i}: {a} != {b}");
+    }
+
+    // End-to-end `moe_block` with `top_k = 4` (including `route_scale = 0.0`
+    // zero-weight fallback and normal `route_scale = 1.0` batched path).
+    for (label, top_k, route_scale) in [
+        ("top_k=4-normal", 4usize, 1.0f32),
+        ("top_k=4-zero-weights", 4usize, 0.0f32),
+        ("top_k=1-single-expert", 1usize, 1.0f32),
+    ] {
+        let (gu_m, dn_m) = make_stacked_quant_mats(experts, hidden, width, |v, r, c| {
+            mcf::encode_nq_tensor(v, r, c, 64).expect("encode nq4-64")
+        });
+        let block = MoELayer {
+            router: Weight::Dense {
+                name: "router".to_string(),
+                mat: Mat::from_owned(experts, hidden, DType::F32, synthetic_f32(experts, hidden))
+                    .expect("router"),
+            },
+            expert_bias: LoadedVec {
+                name: "bias".to_string(),
+                dtype: DType::F32,
+                values: vec![0.0; experts],
+            },
+            shared: None,
+            experts: MoEExperts::Stacked(Box::new(crate::runtime::StackedExperts {
+                gate_up: StackedMat::Quant(gu_m),
+                down: StackedMat::Quant(dn_m),
+                experts,
+                intermediate: width,
+                rows: crate::runtime::StackedRows::Halves,
+            })),
+            activation: MoEActivation::Silu,
+            router_score: mantle_ops::routing::RouterScore::Softmax,
+            top_k,
+            route_scale,
+            norm_eps: 0.0,
+        };
+
+        let mut logits = vec![0.0f32; experts];
+        let mut indices = vec![0usize; top_k];
+        let mut weights = vec![0.0f32; top_k];
+        let mut out = vec![0.0f32; hidden];
+        let mut gate_up_buf = vec![0.0f32; 2 * width];
+        let mut act = vec![0.0f32; width];
+        let mut expert_out = vec![0.0f32; hidden];
+        let mut up = vec![0.0f32; width];
+        let mut gate = vec![0.0f32; width];
+        let mut scratch = MoeScratch {
+            logits: &mut logits,
+            indices: &mut indices,
+            weights: &mut weights,
+            out: &mut out,
+            gate_up: &mut gate_up_buf,
+            act: &mut act,
+            expert_out: &mut expert_out,
+            up: &mut up,
+            gate: &mut gate,
+        };
+        moe_block(&block, hidden, &x, &mut q16, &mut scales, &mut scratch).expect("moe_block");
+
+        let active: Vec<(usize, f32)> = scratch
+            .indices
+            .iter()
+            .copied()
+            .zip(scratch.weights.iter().copied())
+            .collect();
+        let MoEExperts::Stacked(stacked) = &block.experts else {
+            unreachable!()
+        };
+        let mut serial_out = vec![0.0f32; hidden];
+        run_stacked_quant_serial(
+            &mut serial_out,
+            &stacked.gate_up,
+            &stacked.down,
+            &active,
+            &x,
+            width,
+            hidden,
+            stacked.rows,
+            block.activation,
+            &mut q16,
+            &mut scales,
+        );
+        for (i, (a, b)) in scratch.out.iter().zip(&serial_out).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{label} col {i}: moe_block {a} != serial {b}"
+            );
+        }
+    }
+}
