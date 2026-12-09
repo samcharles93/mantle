@@ -39,3 +39,6 @@ styles/config/grammars/
 styles/config/models/
 !styles/AI/
 !styles/Mantle/
+
+# Local RunPod benchmark harness skill
+.agents/skills/mantle-runpod-bench/
