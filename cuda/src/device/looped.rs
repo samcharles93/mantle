@@ -301,10 +301,9 @@ pub(super) fn planned_native_moe_bytes(
     } else {
         moe.expert_bias.len() * 4
     };
-    let weights_bytes =
-        (gu.layout.codes_len + gu.layout.scales_len + dn.layout.codes_len + dn.layout.scales_len)
-            as usize;
-    let scratch_bytes = (experts + top_k + top_k + 2 * intermediate + intermediate + hidden) * 4;
+    let weights_bytes = NativeExpertWeights::planned_bytes(&gu.layout)
+        + NativeExpertWeights::planned_bytes(&dn.layout);
+    let scratch_bytes = RoutedScratch::planned_bytes(experts, top_k, intermediate, hidden);
     let tensors = 2 + usize::from(!moe.expert_bias.is_empty());
     Ok((
         router_bytes + bias_bytes + weights_bytes + scratch_bytes,

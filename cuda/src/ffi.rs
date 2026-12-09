@@ -627,6 +627,37 @@ unsafe extern "C" {
         cols: i32,
         stream: CudaStream,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaNvfp4RoutedMatVecF32(
+        codes: *const u8,
+        scales: *const u8,
+        factors: *const f32,
+        indices: *const i32,
+        weights: *const f32,
+        x: *const f32,
+        y: *mut f32,
+        num_experts: i32,
+        top_k: i32,
+        rows: i32,
+        cols: i32,
+        x_stride: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMxfp8RoutedMatVecF32(
+        codes: *const u8,
+        scales: *const u8,
+        indices: *const i32,
+        weights: *const f32,
+        x: *const f32,
+        y: *mut f32,
+        num_experts: i32,
+        top_k: i32,
+        rows: i32,
+        cols: i32,
+        x_stride: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaMoeSwigluInterleavedF32(
         gate_up: *const f32,
         out: *mut f32,
@@ -1270,6 +1301,14 @@ unsafe extern "C" {
         y: *mut f32,
         logit: *const f32,
         n: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaMoEWeightedReduceF32(
+        out: *mut f32,
+        expert_out: *const f32,
+        weights: *const f32,
+        top_k: i32,
+        hidden: i32,
         stream: CudaStream,
     ) -> i32;
 

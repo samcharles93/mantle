@@ -9,8 +9,8 @@
 
 use crate::ffi;
 use crate::{
-    Blas, Cuda, CudaError, DType, DeviceBuffer, TableFormat, check, dim, moe_accumulate,
-    moe_router, quant_decode_quantize_x,
+    Blas, Cuda, CudaError, DType, DeviceBuffer, TableFormat, check, dim, moe_router,
+    quant_decode_quantize_x,
 };
 use mantle_engine::RouterScore;
 use mantle_engine::model::Mat;
@@ -21,13 +21,15 @@ use mcf::{ExpertFormat, NativeExpertLayout};
 /// in its native payload layout.
 ///
 /// Each expert is a byte offset into the shared code and scale buffers rather
-/// than its own allocation, so a 128-expert layer is two allocations, not 256.
-/// The per-expert factors are `experts` f32 values and stay on the host, where
-/// the kernel launch can pass one as an argument.
+/// than its own allocation, so a 128-expert layer is a small fixed set of
+/// allocations regardless of expert count. Per-expert factors (`NVFP4`) are
+/// uploaded once to `factors_dev` for device-indexed routed launches and kept
+/// on the host for single-expert [`Self::matvec`] calls.
 pub struct NativeExpertWeights {
     codes: DeviceBuffer,
     scales: DeviceBuffer,
     factors: Vec<f32>,
+    factors_dev: Option<DeviceBuffer>,
     layout: NativeExpertLayout,
 }
 
@@ -62,7 +64,7 @@ impl NativeExpertWeights {
         let scales_bytes = region(layout.scales_off, layout.scales_len)?;
         let scales = cuda.alloc_u8(scales_bytes.len())?;
         scales.upload_u8(cuda, scales_bytes)?;
-        let factors = match layout.factors_off {
+        let factors: Vec<f32> = match layout.factors_off {
             Some(offset) => region(offset, layout.factors_len)?
                 .as_chunks::<4>()
                 .0
@@ -71,12 +73,28 @@ impl NativeExpertWeights {
                 .collect(),
             None => Vec::new(),
         };
+        let factors_dev = if layout.factors_off.is_some() {
+            Some(cuda.alloc_from(&factors)?)
+        } else {
+            None
+        };
         Ok(Self {
             codes,
             scales,
             factors,
+            factors_dev,
             layout,
         })
+    }
+
+    /// Resident device bytes [`Self::from_payload`] allocates for `layout`.
+    pub fn planned_bytes(layout: &NativeExpertLayout) -> usize {
+        let factors_bytes = if layout.factors_off.is_some() {
+            layout.factors_len as usize
+        } else {
+            0
+        };
+        layout.codes_len as usize + layout.scales_len as usize + factors_bytes
     }
 
     pub fn experts(&self) -> usize {
@@ -91,9 +109,11 @@ impl NativeExpertWeights {
         self.layout.cols
     }
 
-    /// Resident device bytes held by the codes and scales buffers.
+    /// Resident device bytes held by the codes, scales, and factor buffers.
     pub fn byte_len(&self) -> usize {
-        self.codes.byte_len() + self.scales.byte_len()
+        self.codes.byte_len()
+            + self.scales.byte_len()
+            + self.factors_dev.as_ref().map_or(0, DeviceBuffer::byte_len)
     }
 
     /// Bytes of codes in one expert; the layout owns this stride so the two
@@ -173,6 +193,121 @@ impl NativeExpertWeights {
                     y_ptr,
                     rows,
                     cols,
+                    cuda.stream,
+                ),
+            }
+        };
+        check(status, OP)
+    }
+
+    /// `y[slot] = W[indices[slot]] * x[slot * x_stride ..]` for every `slot` in
+    /// `0..top_k` in a single 2D-grid launch, reading expert indices, routing
+    /// weights, and per-expert factors directly on the device.
+    ///
+    /// Slots with `weights[slot] == 0.0` or an out-of-range index exit early
+    /// without touching `y[slot]`. Pass `x_stride = 0` when every slot shares
+    /// the same input vector (`gate_up`) and `x_stride = cols` when each slot
+    /// has its own activation row (`down`).
+    pub fn routed_matvec(
+        &self,
+        cuda: &Cuda,
+        indices: &DeviceBuffer,
+        weights: &DeviceBuffer,
+        top_k: usize,
+        x: &DeviceBuffer,
+        x_stride: usize,
+        y: &mut DeviceBuffer,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "native expert routed matvec";
+        if top_k == 0 {
+            return Ok(());
+        }
+        if indices.dtype() != DType::I32 || indices.len() < top_k {
+            return Err(CudaError::invalid(
+                OP,
+                format!("indices must hold {top_k} i32 values"),
+            ));
+        }
+        if weights.dtype() != DType::F32 || weights.len() < top_k {
+            return Err(CudaError::invalid(
+                OP,
+                format!("weights must hold {top_k} f32 values"),
+            ));
+        }
+        let needed_x = (top_k - 1)
+            .checked_mul(x_stride)
+            .and_then(|off| off.checked_add(self.cols()))
+            .ok_or_else(|| CudaError::invalid(OP, "x span overflows usize"))?;
+        if x.dtype() != DType::F32 || x.len() < needed_x {
+            return Err(CudaError::invalid(
+                OP,
+                format!("x must hold {needed_x} f32 values"),
+            ));
+        }
+        let needed_y = top_k
+            .checked_mul(self.rows())
+            .ok_or_else(|| CudaError::invalid(OP, "y span overflows usize"))?;
+        if y.dtype() != DType::F32 || y.len() < needed_y {
+            return Err(CudaError::invalid(
+                OP,
+                format!("y must hold {needed_y} f32 values"),
+            ));
+        }
+        if self.layout.format == ExpertFormat::NvFp4
+            && (!x.address().is_multiple_of(16) || !x_stride.is_multiple_of(4))
+        {
+            return Err(CudaError::invalid(
+                OP,
+                "x and x_stride must be 16-byte aligned for NVFP4",
+            ));
+        }
+        let num_experts = dim(OP, "experts", self.experts())?;
+        let top_k_i32 = dim(OP, "top_k", top_k)?;
+        let rows = dim(OP, "rows", self.rows())?;
+        let cols = dim(OP, "cols", self.cols())?;
+        let x_stride_i32 = i32::try_from(x_stride)
+            .map_err(|_| CudaError::invalid(OP, format!("x_stride {x_stride} exceeds i32::MAX")))?;
+        let codes = self.codes.u8_const(OP)?;
+        let scales = self.scales.u8_const(OP)?;
+        let factors = match &self.factors_dev {
+            Some(buf) => buf.f32_const(OP)?,
+            None => std::ptr::null(),
+        };
+        let idx_ptr = indices.i32_const(OP)?;
+        let w_ptr = weights.f32_const(OP)?;
+        let x_ptr = x.f32_const(OP)?;
+        let y_ptr = y.f32_ptr(OP)?;
+        // SAFETY: buffer dtypes, alignment, and spans were validated above to
+        // cover all `experts` stacked weights and `top_k` slots on a live stream.
+        let status = unsafe {
+            match self.layout.format {
+                ExpertFormat::NvFp4 => ffi::mantleCudaNvfp4RoutedMatVecF32(
+                    codes,
+                    scales,
+                    factors,
+                    idx_ptr,
+                    w_ptr,
+                    x_ptr,
+                    y_ptr,
+                    num_experts,
+                    top_k_i32,
+                    rows,
+                    cols,
+                    x_stride_i32,
+                    cuda.stream,
+                ),
+                ExpertFormat::MxFp8 => ffi::mantleCudaMxfp8RoutedMatVecF32(
+                    codes,
+                    scales,
+                    idx_ptr,
+                    w_ptr,
+                    x_ptr,
+                    y_ptr,
+                    num_experts,
+                    top_k_i32,
+                    rows,
+                    cols,
+                    x_stride_i32,
                     cuda.stream,
                 ),
             }
@@ -821,11 +956,8 @@ pub fn routed_table_ffn(
 /// Reusable device buffers for one routed block, sized from the block's shape.
 pub struct RoutedScratch {
     logits: DeviceBuffer,
-    zeros: Vec<f32>,
     indices: DeviceBuffer,
     weights: DeviceBuffer,
-    host_indices: Vec<i32>,
-    host_weights: Vec<f32>,
     gate_up: DeviceBuffer,
     act: DeviceBuffer,
     expert_out: DeviceBuffer,
@@ -851,23 +983,35 @@ impl RoutedScratch {
         }
         Ok(Self {
             logits: cuda.alloc_f32(experts)?,
-            zeros: vec![0.0; hidden],
             indices: cuda.alloc_i32(top_k)?,
             weights: cuda.alloc_f32(top_k)?,
-            host_indices: vec![0; top_k],
-            host_weights: vec![0.0; top_k],
-            gate_up: cuda.alloc_f32(2 * intermediate)?,
-            act: cuda.alloc_f32(intermediate)?,
-            expert_out: cuda.alloc_f32(hidden)?,
+            gate_up: cuda.alloc_f32(top_k * 2 * intermediate)?,
+            act: cuda.alloc_f32(top_k * intermediate)?,
+            expert_out: cuda.alloc_f32(top_k * hidden)?,
         })
     }
 
-    /// The selection the last [`routed_ffn`] made, as `(indices, weights)`.
+    /// Resident device bytes [`Self::new`] allocates for this routed shape.
+    pub fn planned_bytes(
+        experts: usize,
+        top_k: usize,
+        intermediate: usize,
+        hidden: usize,
+    ) -> usize {
+        (experts + top_k + top_k + top_k * 2 * intermediate + top_k * intermediate + top_k * hidden)
+            * 4
+    }
+
+    /// Downloads the selection the last [`routed_ffn`] made, as `(indices, weights)`.
     ///
-    /// Both are host copies taken during the call, so this costs nothing extra and
-    /// is what a caller (or a parity test) needs to see the routing decision.
-    pub fn selection(&self) -> (&[i32], &[f32]) {
-        (&self.host_indices, &self.host_weights)
+    /// Synchronises the stream; intended for tests and diagnostics, never the
+    /// hot decode path.
+    pub fn download_selection(&self, cuda: &Cuda) -> Result<(Vec<i32>, Vec<f32>), CudaError> {
+        let mut indices = vec![0i32; self.indices.len()];
+        let mut weights = vec![0.0f32; self.weights.len()];
+        self.indices.download_i32(cuda, &mut indices)?;
+        self.weights.download(cuda, &mut weights)?;
+        Ok((indices, weights))
     }
 
     /// Resident device bytes held by the routed-block scratch buffers.
@@ -890,6 +1034,7 @@ fn activate(
     activation: RoutedActivation,
 ) -> Result<(), CudaError> {
     const OP: &str = "moe activation";
+    gate_up.require_len(2 * width, OP)?;
     out.require_len(width, OP)?;
     let (gate_cap, up_cap) = activation.caps();
     let gate_up_ptr = gate_up.f32_const(OP)?;
@@ -912,26 +1057,57 @@ fn activate(
     )
 }
 
+/// Overwrites `out[i] = Σ_{slot=0..top_k-1} (weights[slot] != 0 ? weights[slot] * expert_out[slot * hidden + i] : 0)`.
+fn weighted_reduce(
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    expert_out: &DeviceBuffer,
+    weights: &DeviceBuffer,
+    top_k: usize,
+    hidden: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "moe weighted reduce";
+    out.require_len(hidden, OP)?;
+    expert_out.require_len(top_k * hidden, OP)?;
+    weights.require_len(top_k, OP)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    let expert_ptr = expert_out.f32_const(OP)?;
+    let weights_ptr = weights.f32_const(OP)?;
+    let top_k_i32 = dim(OP, "top_k", top_k)?;
+    let hidden_i32 = dim(OP, "hidden", hidden)?;
+    // SAFETY: `out` holds `hidden`, `expert_out` holds `top_k * hidden`, and
+    // `weights` holds `top_k` f32 values, on a live stream.
+    check(
+        unsafe {
+            ffi::mantleCudaMoEWeightedReduceF32(
+                out_ptr,
+                expert_ptr,
+                weights_ptr,
+                top_k_i32,
+                hidden_i32,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Runs one routed block:
 /// `out = Σ_j w_j · down_{e_j}(act(gate_up_{e_j}(x)))`.
 ///
 /// `out` is overwritten, not accumulated into, matching [`crate::moe_block`]'s
-/// CPU counterpart.
+/// CPU counterpart. All `top_k` selected experts execute in parallel on the
+/// device with no host synchronisation or host-device transfers.
 ///
 /// The router score is the block's own: `RouterScore::ExactSigmoid` runs the exact
 /// sigmoid in the kernel rather than the fast one, so the device selects what the
 /// CPU selector selects.
 ///
-/// Three divergences from [`mantle_ops::select_routed_experts`] remain, none
+/// Two divergences from [`mantle_ops::select_routed_experts`] remain, none
 /// reachable on a shipped model: a `top_k` above [`mantle_ops::MAX_TOP_K`]
-/// selects here where the CPU selector refuses, the slot order is the kernel's
-/// descending argmax rather than the CPU's insertion sort, which agree whenever
-/// two experts do not score exactly equal, and the weights are normalised by the
-/// plain sum where the CPU selector adds the architecture's `norm_eps`.
-///
-/// shortcut: the top-k indices round-trip to the host so each selected expert's
-/// matvec can be launched by index. Fuse the loop into one kernel when this path
-/// reaches the C2 critical path; today it costs one synchronisation per block.
+/// selects here where the CPU selector refuses, and the slot order is the
+/// kernel's descending argmax rather than the CPU's insertion sort, which agree
+/// whenever two experts do not score exactly equal.
 #[allow(clippy::too_many_arguments)]
 pub fn routed_ffn(
     cuda: &Cuda,
@@ -1015,25 +1191,39 @@ pub fn routed_ffn(
         &mut scratch.indices,
         &mut scratch.weights,
     )?;
-    scratch
-        .indices
-        .download_i32(cuda, &mut scratch.host_indices)?;
-    scratch.weights.download(cuda, &mut scratch.host_weights)?;
-
-    out.upload(cuda, &scratch.zeros)?;
-    for slot in 0..top_k {
-        let expert = scratch.host_indices[slot];
-        let weight = scratch.host_weights[slot];
-        if weight == 0.0 {
-            continue;
-        }
-        let expert = usize::try_from(expert)
-            .map_err(|_| CudaError::invalid(OP, format!("expert index {expert} is negative")))?;
-        gate_up.matvec(cuda, expert, x, &mut scratch.gate_up)?;
-        activate(cuda, &scratch.gate_up, &mut scratch.act, width, activation)?;
-        down.matvec(cuda, expert, &scratch.act, &mut scratch.expert_out)?;
-        moe_accumulate(cuda, out, &scratch.expert_out, weight, hidden)?;
-    }
+    gate_up.routed_matvec(
+        cuda,
+        &scratch.indices,
+        &scratch.weights,
+        top_k,
+        x,
+        0,
+        &mut scratch.gate_up,
+    )?;
+    activate(
+        cuda,
+        &scratch.gate_up,
+        &mut scratch.act,
+        top_k * width,
+        activation,
+    )?;
+    down.routed_matvec(
+        cuda,
+        &scratch.indices,
+        &scratch.weights,
+        top_k,
+        &scratch.act,
+        width,
+        &mut scratch.expert_out,
+    )?;
+    weighted_reduce(
+        cuda,
+        out,
+        &scratch.expert_out,
+        &scratch.weights,
+        top_k,
+        hidden,
+    )?;
     Ok(())
 }
 
@@ -1143,6 +1333,7 @@ mod tests {
             .collect();
 
         let cuda = Cuda::new().expect("cuda device");
+        let _gpu_guard = mantle_testkit::gpu_lock();
         let blas = Blas::new(&cuda).expect("cublas");
         let d_x = cuda.alloc_from(&x).expect("x");
         let d_router = cuda.alloc_from(&router).expect("router");
@@ -1235,7 +1426,7 @@ mod tests {
 
             // The device must pick the same experts, not merely a similar output:
             // this is what the router score mode is for.
-            let (device_indices, _) = device_scratch.selection();
+            let (device_indices, _) = device_scratch.download_selection(&cuda).expect("selection");
             let cpu_indices: Vec<i32> = indices[..top_k].iter().map(|&i| i as i32).collect();
             assert_eq!(
                 device_indices, cpu_indices,
@@ -1252,6 +1443,337 @@ mod tests {
                 "device block differs from the CPU block by {worst:e}"
             );
         }
+    }
+
+    /// MXFP8 routed block against the engine's CPU routed block, exercising
+    /// `mantleCudaMxfp8RoutedMatVecF32` and `factors_dev == None`.
+    #[test]
+    fn routed_ffn_mxfp8_matches_the_cpu_moe_block() {
+        let experts = 4usize;
+        let top_k = 2usize;
+        let hidden = 64usize;
+        let width = 32usize;
+
+        // Valid finite E4M3 codes (avoid 0x7F/0xFF NaNs) and non-trivial E8M0 exponents.
+        let gu_codes: Vec<u8> = (0..experts * 2 * width * hidden)
+            .map(|i| {
+                let sign = ((i * 7) & 1) << 7;
+                let mag = ((i * 13 + 5) % 0x48) as u8;
+                (sign as u8) | mag
+            })
+            .collect();
+        let gu_scales: Vec<u8> = (0..experts * 2 * width * hidden / 32)
+            .map(|i| 124 + (i % 5) as u8)
+            .collect();
+        let gu_payload = mcf::encode_native_experts(
+            ExpertFormat::MxFp8,
+            &[experts as u64, (2 * width) as u64, hidden as u64],
+            &gu_codes,
+            &gu_scales,
+            None,
+        )
+        .expect("encode mxfp8 gate_up");
+
+        let dn_codes: Vec<u8> = (0..experts * hidden * width)
+            .map(|i| {
+                let sign = ((i * 11 + 1) & 1) << 7;
+                let mag = ((i * 17 + 3) % 0x48) as u8;
+                (sign as u8) | mag
+            })
+            .collect();
+        let dn_scales: Vec<u8> = (0..experts * hidden * width / 32)
+            .map(|i| 123 + (i % 4) as u8)
+            .collect();
+        let dn_payload = mcf::encode_native_experts(
+            ExpertFormat::MxFp8,
+            &[experts as u64, hidden as u64, width as u64],
+            &dn_codes,
+            &dn_scales,
+            None,
+        )
+        .expect("encode mxfp8 down");
+
+        let router = synthetic_f32(experts, hidden);
+        let router_bytes: Vec<u8> = router
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+
+        let make_cpu_block = |activation: MoEActivation| MoELayer {
+            router: Weight::Dense {
+                name: "router".to_string(),
+                mat: Mat::from_owned(experts, hidden, ModelDType::F32, router_bytes.clone())
+                    .expect("router"),
+            },
+            expert_bias: LoadedVec {
+                name: "bias".to_string(),
+                dtype: ModelDType::F32,
+                values: vec![0.0f32; experts],
+            },
+            shared: None,
+            experts: MoEExperts::Stacked(Box::new(StackedExperts {
+                gate_up: StackedMat::Native(
+                    NativeExpertMat::from_owned(
+                        ModelDType::MXFP8,
+                        [experts, 2 * width, hidden],
+                        gu_payload.clone(),
+                    )
+                    .expect("cpu mxfp8 gate_up"),
+                ),
+                down: StackedMat::Native(
+                    NativeExpertMat::from_owned(
+                        ModelDType::MXFP8,
+                        [experts, hidden, width],
+                        dn_payload.clone(),
+                    )
+                    .expect("cpu mxfp8 down"),
+                ),
+                experts,
+                intermediate: width,
+                rows: mantle_engine::runtime::StackedRows::Interleaved,
+            })),
+            activation,
+            router_score: RouterScore::ExactSigmoid,
+            top_k,
+            route_scale: 1.0,
+            norm_eps: 0.0,
+        };
+
+        let x: Vec<f32> = (0..hidden)
+            .map(|i| ((i % 13) as f32 * 0.09 - 0.5).cos())
+            .collect();
+
+        let cuda = Cuda::new().expect("cuda device");
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let blas = Blas::new(&cuda).expect("cublas");
+        let d_x = cuda.alloc_from(&x).expect("x");
+        let d_router = cuda.alloc_from(&router).expect("router");
+        let d_gate_up = NativeExpertWeights::from_payload(
+            &cuda,
+            ExpertFormat::MxFp8,
+            [experts, 2 * width, hidden],
+            &gu_payload,
+        )
+        .expect("device mxfp8 gate_up");
+        let d_down = NativeExpertWeights::from_payload(
+            &cuda,
+            ExpertFormat::MxFp8,
+            [experts, hidden, width],
+            &dn_payload,
+        )
+        .expect("device mxfp8 down");
+        let mut device_scratch =
+            RoutedScratch::new(&cuda, experts, top_k, width, hidden).expect("scratch");
+        let mut d_out = cuda.alloc_from(&vec![999.0f32; hidden]).expect("out");
+
+        let cpu_block = make_cpu_block(MoEActivation::SoftcappedSwiglu {
+            gate_cap: 12.0,
+            up_cap: 8.0,
+        });
+        let (indices, cpu_out) = run_cpu_moe(&cpu_block, hidden, &x);
+
+        routed_ffn(
+            &cuda,
+            &blas,
+            &d_x,
+            &d_router,
+            None,
+            0,
+            &d_gate_up,
+            &d_down,
+            top_k,
+            1.0,
+            0.0,
+            RouterScore::ExactSigmoid,
+            RoutedActivation::SoftcappedSwiglu {
+                gate_cap: 12.0,
+                up_cap: 8.0,
+            },
+            &mut device_scratch,
+            &mut d_out,
+        )
+        .expect("mxfp8 routed ffn");
+
+        let mut got = vec![0.0f32; hidden];
+        d_out.download(&cuda, &mut got).expect("download");
+        let (device_indices, _) = device_scratch.download_selection(&cuda).expect("selection");
+        let cpu_indices: Vec<i32> = indices[..top_k].iter().map(|&i| i as i32).collect();
+        assert_eq!(device_indices, cpu_indices);
+
+        let worst = got
+            .iter()
+            .zip(&cpu_out)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let signal = cpu_out.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        println!("mxfp8 routed block: device vs CPU {worst:e} (signal {signal:e})");
+        assert!(signal > 1e-2, "degenerate zero signal in mxfp8 test");
+        assert!(
+            worst <= 1e-5,
+            "mxfp8 device block differs from CPU by {worst:e}"
+        );
+    }
+
+    /// Zero-weight / out-of-range slots must be skipped without NaN poisoning
+    /// from untouched scratch memory, and `out` must be overwritten cleanly.
+    #[test]
+    fn routed_kernels_skip_zero_weight_and_overwrite_out() {
+        let experts = 3usize;
+        let top_k = 3usize;
+        let rows = 16usize;
+        let cols = 16usize;
+
+        let codes: Vec<u8> = (0..experts * rows * cols / 2)
+            .map(|i| (((i * 5 + 2) & 0x0F) << 4) as u8 | ((i * 3 + 1) & 0x0F) as u8)
+            .collect();
+        let scales = vec![0x38u8; experts * rows * cols / 16];
+        let factors = vec![0.5f32, 1.25, 2.0];
+        let payload = mcf::encode_native_experts(
+            ExpertFormat::NvFp4,
+            &[experts as u64, rows as u64, cols as u64],
+            &codes,
+            &scales,
+            Some(&factors),
+        )
+        .expect("encode nvfp4");
+
+        let cuda = Cuda::new().expect("cuda device");
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let d_w = NativeExpertWeights::from_payload(
+            &cuda,
+            ExpertFormat::NvFp4,
+            [experts, rows, cols],
+            &payload,
+        )
+        .expect("weights");
+
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32 + 1.0) * 0.1).collect();
+        let d_x = cuda.alloc_from(&x).expect("x");
+
+        // Reference: single-expert matvec for expert 1 scaled by 0.75.
+        let mut d_ref = cuda.alloc_f32(rows).expect("ref");
+        d_w.matvec(&cuda, 1, &d_x, &mut d_ref).expect("ref matvec");
+        let mut ref_out = vec![0.0f32; rows];
+        d_ref.download(&cuda, &mut ref_out).expect("download ref");
+
+        // Slot 0: active (expert 1, w=0.75).
+        // Slot 1: zero weight with valid expert (must not touch NaN slot).
+        // Slot 2: zero weight with out-of-range expert -1.
+        let d_indices = cuda.alloc_i32(top_k).expect("indices");
+        d_indices
+            .upload_i32(&cuda, &[1, 2, -1])
+            .expect("upload idx");
+        let d_weights = cuda.alloc_from(&[0.75f32, 0.0, 0.0]).expect("weights");
+        let mut d_expert_out = cuda
+            .alloc_from(&vec![f32::NAN; top_k * rows])
+            .expect("nan expert_out");
+        let mut d_out = cuda.alloc_from(&vec![f32::NAN; rows]).expect("nan out");
+
+        d_w.routed_matvec(
+            &cuda,
+            &d_indices,
+            &d_weights,
+            top_k,
+            &d_x,
+            0,
+            &mut d_expert_out,
+        )
+        .expect("routed matvec");
+        weighted_reduce(&cuda, &mut d_out, &d_expert_out, &d_weights, top_k, rows)
+            .expect("weighted reduce");
+
+        let mut got = vec![0.0f32; rows];
+        d_out.download(&cuda, &mut got).expect("download out");
+        for (i, (&g, &r)) in got.iter().zip(&ref_out).enumerate() {
+            let expected = 0.75 * r;
+            assert!(g.is_finite(), "non-finite output at {i}: {g}");
+            assert!(
+                (g - expected).abs() <= 1e-6,
+                "row {i}: got {g}, expected {expected}"
+            );
+        }
+
+        // All-zero weights must overwrite stale output with exact zeros.
+        let d_zero_w = cuda.alloc_from(&[0.0f32; 3]).expect("zero weights");
+        weighted_reduce(&cuda, &mut d_out, &d_expert_out, &d_zero_w, top_k, rows)
+            .expect("zero reduce");
+        d_out.download(&cuda, &mut got).expect("download zeros");
+        assert!(got.iter().all(|&v| v == 0.0));
+    }
+
+    /// `planned_bytes` must match `byte_len()` byte-for-byte for NVFP4, MXFP8,
+    /// and `RoutedScratch` so VRAM planner debug assertions never drift.
+    #[test]
+    fn planned_bytes_matches_allocated_byte_len() {
+        let cuda = Cuda::new().expect("cuda device");
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let experts = 6usize;
+        let top_k = 3usize;
+        let rows = 32usize;
+        let cols = 32usize;
+
+        let nv_codes = vec![0u8; experts * rows * cols / 2];
+        let nv_scales = vec![0x38u8; experts * rows * cols / 16];
+        let nv_factors = vec![1.0f32; experts];
+        let nv_payload = mcf::encode_native_experts(
+            ExpertFormat::NvFp4,
+            &[experts as u64, rows as u64, cols as u64],
+            &nv_codes,
+            &nv_scales,
+            Some(&nv_factors),
+        )
+        .expect("encode nvfp4");
+        let nv_layout = mcf::native_experts_layout(
+            ExpertFormat::NvFp4,
+            &[experts as u64, rows as u64, cols as u64],
+            nv_payload.len(),
+        )
+        .expect("nvfp4 layout");
+        let nv_weights = NativeExpertWeights::from_payload(
+            &cuda,
+            ExpertFormat::NvFp4,
+            [experts, rows, cols],
+            &nv_payload,
+        )
+        .expect("nvfp4 weights");
+        assert_eq!(
+            NativeExpertWeights::planned_bytes(&nv_layout),
+            nv_weights.byte_len()
+        );
+
+        let mx_codes = vec![0u8; experts * rows * cols];
+        let mx_scales = vec![127u8; experts * rows * cols / 32];
+        let mx_payload = mcf::encode_native_experts(
+            ExpertFormat::MxFp8,
+            &[experts as u64, rows as u64, cols as u64],
+            &mx_codes,
+            &mx_scales,
+            None,
+        )
+        .expect("encode mxfp8");
+        let mx_layout = mcf::native_experts_layout(
+            ExpertFormat::MxFp8,
+            &[experts as u64, rows as u64, cols as u64],
+            mx_payload.len(),
+        )
+        .expect("mxfp8 layout");
+        let mx_weights = NativeExpertWeights::from_payload(
+            &cuda,
+            ExpertFormat::MxFp8,
+            [experts, rows, cols],
+            &mx_payload,
+        )
+        .expect("mxfp8 weights");
+        assert_eq!(
+            NativeExpertWeights::planned_bytes(&mx_layout),
+            mx_weights.byte_len()
+        );
+
+        let scratch = RoutedScratch::new(&cuda, experts, top_k, rows, cols).expect("scratch");
+        assert_eq!(
+            RoutedScratch::planned_bytes(experts, top_k, rows, cols),
+            scratch.byte_len()
+        );
     }
 
     #[test]
