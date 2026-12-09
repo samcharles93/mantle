@@ -16,11 +16,14 @@ use mantle_ops::attn::simd::{
 };
 
 fn cycles() -> u64 {
+    #[cfg(target_arch = "x86_64")]
     // SAFETY: rdtsc is unprivileged, ordered with lfence.
     unsafe {
         core::arch::x86_64::_mm_lfence();
         core::arch::x86_64::_rdtsc()
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    0
 }
 
 fn bench<T>(label: &str, elems: usize, reps: usize, mut f: impl FnMut() -> T) {

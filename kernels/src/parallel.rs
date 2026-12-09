@@ -31,10 +31,20 @@ pub fn init() {
             .map(|n| n.get())
             .unwrap_or(1);
         let threads = pool_threads(logical, cpu::physical_cores());
+        #[cfg_attr(
+            not(all(target_os = "android", target_arch = "aarch64")),
+            allow(unused_mut)
+        )]
+        let mut builder = rayon::ThreadPoolBuilder::new().num_threads(threads);
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        if let Some(perf_ids) = cpu::performance_cpu_ids()
+            && perf_ids.len() < logical
+        {
+            cpu::pin_current_thread(&perf_ids);
+            builder = builder.start_handler(move |_| cpu::pin_current_thread(&perf_ids));
+        }
         // An error means rayon's global pool already exists; keep its size.
-        let _ = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build_global();
+        let _ = builder.build_global();
     });
 }
 

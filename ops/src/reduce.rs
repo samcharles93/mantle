@@ -3,6 +3,7 @@
 //! The SIMD kernels use FMA, and the lane reduction is written out in
 //! left-to-right `tmp[0] + tmp[1] + ...` order.
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::cpu;
 
 /// Dot product of `a` and `b`.
@@ -31,7 +32,16 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
             dot_scalar(a, b)
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        if cpu::features().neon {
+            // SAFETY: neon was detected; `b` is at least `a.len()` long.
+            unsafe { neon::dot(a, b) }
+        } else {
+            dot_scalar(a, b)
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         dot_scalar(a, b)
     }
@@ -256,6 +266,47 @@ mod avx512 {
             }
             sum
         }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use core::arch::aarch64::*;
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dot(a: &[f32], b: &[f32]) -> f32 {
+        let n = a.len();
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        // SAFETY: `b` is at least `n` long; every 8-float load is in bounds.
+        unsafe {
+            while i + 8 <= n {
+                acc0 = vfmaq_f32(
+                    acc0,
+                    vld1q_f32(a.as_ptr().add(i)),
+                    vld1q_f32(b.as_ptr().add(i)),
+                );
+                acc1 = vfmaq_f32(
+                    acc1,
+                    vld1q_f32(a.as_ptr().add(i + 4)),
+                    vld1q_f32(b.as_ptr().add(i + 4)),
+                );
+                i += 8;
+            }
+        }
+        let mut t = [0.0f32; 8];
+        // SAFETY: `t` holds eight f32s.
+        unsafe {
+            vst1q_f32(t.as_mut_ptr(), acc0);
+            vst1q_f32(t.as_mut_ptr().add(4), acc1);
+        }
+        let mut sum = t[0] + t[1] + t[2] + t[3] + t[4] + t[5] + t[6] + t[7];
+        while i < n {
+            sum += a[i] * b[i];
+            i += 1;
+        }
+        sum
     }
 }
 

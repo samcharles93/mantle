@@ -7,6 +7,8 @@
 
 use crate::cpu;
 
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::{vdupq_n_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps, _mm256_storeu_ps};
 
@@ -34,6 +36,12 @@ pub fn matvec(dst: &mut [f32], w: &[f32], stride: usize, cols: usize, x: &[f32])
     if f.avx2 && f.fma {
         // SAFETY: AVX2 and FMA were detected at runtime just above.
         unsafe { matvec_avx2(dst, w, stride, cols, x) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if f.neon {
+        // SAFETY: NEON was detected at runtime just above.
+        unsafe { matvec_neon(dst, w, stride, cols, x) };
         return;
     }
     let _ = f;
@@ -86,13 +94,58 @@ fn matvec_avx2(dst: &mut [f32], w: &[f32], stride: usize, cols: usize, x: &[f32]
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+fn matvec_neon(dst: &mut [f32], w: &[f32], stride: usize, cols: usize, x: &[f32]) {
+    let full = cols - cols % 8;
+    for (r, out) in dst.iter_mut().enumerate() {
+        let row = &w[r * stride..r * stride + cols];
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut j = 0;
+        while j < full {
+            // SAFETY: j + 8 <= full <= cols, and both `row` and `x` hold at
+            // least `cols` elements, so each 4-float load is in bounds.
+            unsafe {
+                let w0 = vld1q_f32(row.as_ptr().add(j));
+                let x0 = vld1q_f32(x.as_ptr().add(j));
+                let w1 = vld1q_f32(row.as_ptr().add(j + 4));
+                let x1 = vld1q_f32(x.as_ptr().add(j + 4));
+                acc0 = vfmaq_f32(acc0, w0, x0);
+                acc1 = vfmaq_f32(acc1, w1, x1);
+            }
+            j += 8;
+        }
+        let mut lanes = [0.0f32; 8];
+        // SAFETY: `lanes` holds eight f32s; each store writes four.
+        unsafe {
+            vst1q_f32(lanes.as_mut_ptr(), acc0);
+            vst1q_f32(lanes.as_mut_ptr().add(4), acc1);
+        }
+        let mut sum = 0.0f32;
+        if full > 0 {
+            let mut group = lanes[0];
+            for lane in &lanes[1..] {
+                group += *lane;
+            }
+            sum += group;
+        }
+        while j < cols {
+            sum += row[j] * x[j];
+            j += 1;
+        }
+        *out = sum;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// The original engine loop, kept as the order reference.
     fn reference(w: &[f32], stride: usize, cols: usize, x: &[f32], rows: usize) -> Vec<f32> {
-        let fma = cpu::features().avx2 && cpu::features().fma;
+        let f = cpu::features();
+        let fma = (f.avx2 && f.fma) || f.neon;
         (0..rows)
             .map(|r| {
                 let row = &w[r * stride..r * stride + cols];

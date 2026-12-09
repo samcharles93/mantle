@@ -74,6 +74,7 @@ pub fn features() -> Features {
 pub const MAX_GROUP: usize = 4;
 
 /// 2^-24, one subnormal f16 ulp, as an f32 bit pattern (`0x33800000`).
+#[cfg(target_arch = "x86_64")]
 const F16_SUB_SCALE: u32 = 0x3380_0000;
 
 /// Convert IEEE half bits to f32: normals rebias, Inf and NaN keep their
@@ -1107,6 +1108,7 @@ mod tests {
         dot_f32_group(&[&a[..], &b[..]], &k);
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn is_signalling_nan(h: u16) -> bool {
         (h & 0x7c00) == 0x7c00 && (h & 0x3ff) != 0 && (h & 0x200) == 0
     }
@@ -1135,6 +1137,7 @@ mod tests {
         assert_eq!(quieted, 1022);
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn check_f16c_kernels<const G: usize>() {
         for n in [8usize, 12, 16, 24, 64, 67, 128] {
             let qv = queries::<G>(n, 23 + n as u32);

@@ -19,6 +19,46 @@ default:
 build:
     cargo build --release -p mantle-app
 
+# Build for Android aarch64 (Pixel Tensor / ARMv9) using the Android NDK
+build-android api="35":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ndk="${ANDROID_NDK_HOME:-}"
+    if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+        sdk="${ANDROID_HOME:-$HOME/Android/Sdk}"
+        ndk="$(ls -d "$sdk"/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+    fi
+    if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+        echo "Android NDK not found; set ANDROID_NDK_HOME or install under ~/Android/Sdk/ndk" >&2
+        exit 1
+    fi
+    bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+    clang="$bin/aarch64-linux-android{{ api }}-clang"
+    CC_aarch64_linux_android="$clang" \
+    AR_aarch64_linux_android="$bin/llvm-ar" \
+    CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang" \
+        cargo build --release --target aarch64-linux-android -p mantle-app
+
+# Typecheck and clippy for Android aarch64
+check-android api="35":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ndk="${ANDROID_NDK_HOME:-}"
+    if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+        sdk="${ANDROID_HOME:-$HOME/Android/Sdk}"
+        ndk="$(ls -d "$sdk"/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+    fi
+    if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+        echo "Android NDK not found; set ANDROID_NDK_HOME or install under ~/Android/Sdk/ndk" >&2
+        exit 1
+    fi
+    bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+    clang="$bin/aarch64-linux-android{{ api }}-clang"
+    CC_aarch64_linux_android="$clang" \
+    AR_aarch64_linux_android="$bin/llvm-ar" \
+    CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang" \
+        cargo clippy --target aarch64-linux-android --all-targets -- -D warnings
+
 # Build and put `mantle` on PATH (~/.local/bin), so a bare `mantle` works
 install: build
     install -Dm755 target/release/mantle "$HOME/.local/bin/mantle"
