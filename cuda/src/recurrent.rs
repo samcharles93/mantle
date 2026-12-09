@@ -1103,3 +1103,282 @@ pub fn causal_short_conv_dynamic_in_place(
         kernel,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mantle_testkit::{gpu_lock, max_abs_diff};
+
+    fn synth_vec(len: usize, seed: usize, scale: f32) -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let x = ((i.wrapping_mul(37).wrapping_add(seed * 13)) % 97) as f32 - 48.0;
+                x * scale
+            })
+            .collect()
+    }
+
+    fn cpu_l2norm_inplace(v: &mut [f32]) {
+        let sq: f32 = v.iter().map(|&x| x * x).sum();
+        let inv = 1.0f32 / (sq + 1e-6f32).sqrt();
+        for x in v.iter_mut() {
+            *x *= inv;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cpu_deltanet_step(
+        state: &mut [f32],
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        a_log: &[f32],
+        delta_a: &[f32],
+        delta_b: &[f32],
+        dt_bias: &[f32],
+        out: &mut [f32],
+        scale: f32,
+        hkd: usize,
+        hvd: usize,
+        n_vh: usize,
+        group_size: usize,
+    ) {
+        let kv_size = hkd * hvd;
+        for hv in 0..n_vh {
+            let hk = if group_size > 1 { hv / group_size } else { hv };
+            let state_h = &mut state[hv * kv_size..(hv + 1) * kv_size];
+            let q_h = &q[hk * hkd..(hk + 1) * hkd];
+            let k_h = &k[hk * hkd..(hk + 1) * hkd];
+            let v_h = &v[hv * hvd..(hv + 1) * hvd];
+            let out_h = &mut out[hv * hvd..(hv + 1) * hvd];
+
+            let da = delta_a[hv] + dt_bias[hv];
+            let sp = if da > 20.0 {
+                da
+            } else if da < -20.0 {
+                da.exp()
+            } else {
+                da.exp().ln_1p()
+            };
+            let dec = (-a_log[hv].exp() * sp).exp();
+            let bet = 1.0f32 / (1.0f32 + (-delta_b[hv]).exp());
+
+            for v_idx in 0..hvd {
+                let mut kv_mem = 0.0f32;
+                for (kk, &kv) in k_h.iter().enumerate() {
+                    let s = state_h[kk * hvd + v_idx] * dec;
+                    state_h[kk * hvd + v_idx] = s;
+                    kv_mem += s * kv;
+                }
+                let delta = (v_h[v_idx] - kv_mem) * bet;
+                let mut sum = 0.0f32;
+                for (kk, (&kv, &qv)) in k_h.iter().zip(q_h.iter()).enumerate() {
+                    let s = state_h[kk * hvd + v_idx] + kv * delta;
+                    state_h[kk * hvd + v_idx] = s;
+                    sum += s * qv;
+                }
+                out_h[v_idx] = sum * scale;
+            }
+        }
+    }
+
+    const SHAPES: &[(usize, usize, usize, usize, usize)] = &[
+        // (hkd, hvd, n_value_heads, n_key_heads, group_size)
+        (16, 32, 2, 2, 1),
+        (16, 37, 4, 2, 2),
+        (64, 64, 2, 2, 1),
+        (64, 53, 4, 2, 2),
+        (128, 128, 4, 2, 2),
+        (128, 77, 4, 2, 2),
+        (128, 19, 2, 1, 2),
+        (48, 37, 4, 2, 2),
+        (144, 45, 2, 1, 2),
+    ];
+
+    #[test]
+    fn deltanet_recurrent_and_prefill_match_cpu_across_shapes() {
+        let _gpu = gpu_lock();
+        let cuda = match Cuda::new() {
+            Ok(c) => c,
+            Err(err) if err.is_unavailable() => return,
+            Err(err) => panic!("CUDA init failed: {err}"),
+        };
+
+        let n_steps = 7usize;
+        let bound = 1e-5f32;
+
+        for &(hkd, hvd, n_vh, n_kh, group_size) in SHAPES {
+            let scale = 1.0f32 / (hkd as f32).sqrt();
+            let key_dim = n_kh * hkd;
+            let value_dim = n_vh * hvd;
+            let conv_dim = 2 * key_dim + value_dim;
+            let state_len = n_vh * hkd * hvd;
+
+            let init_state = synth_vec(state_len, hkd + hvd, 0.015);
+            let a_log: Vec<f32> = (0..n_vh).map(|h| -1.5 + 0.4 * (h as f32)).collect();
+            let dt_bias: Vec<f32> = (0..n_vh).map(|h| -0.3 + 0.25 * (h as f32)).collect();
+            // Exercise all three softplus branches (<-20, [-20, 20], >20) across heads/steps.
+            let delta_a: Vec<f32> = (0..n_steps * n_vh)
+                .map(|i| match i % 5 {
+                    0 => -25.0,
+                    1 => 24.0,
+                    _ => ((i * 7 % 19) as f32 - 9.0) * 0.2,
+                })
+                .collect();
+            let delta_b = synth_vec(n_steps * n_vh, hkd + 3, 0.04);
+            let conv_out = synth_vec(n_steps * conv_dim, hvd + 11, 0.03);
+
+            // CPU reference across all n_steps.
+            let mut cpu_state = init_state.clone();
+            let mut cpu_out = vec![0.0f32; n_steps * value_dim];
+            for t in 0..n_steps {
+                let row = &conv_out[t * conv_dim..(t + 1) * conv_dim];
+                let mut q_t = row[..key_dim].to_vec();
+                let mut k_t = row[key_dim..2 * key_dim].to_vec();
+                let v_t = &row[2 * key_dim..];
+                for hk in 0..n_kh {
+                    cpu_l2norm_inplace(&mut q_t[hk * hkd..(hk + 1) * hkd]);
+                    cpu_l2norm_inplace(&mut k_t[hk * hkd..(hk + 1) * hkd]);
+                }
+                cpu_deltanet_step(
+                    &mut cpu_state,
+                    &q_t,
+                    &k_t,
+                    v_t,
+                    &a_log,
+                    &delta_a[t * n_vh..(t + 1) * n_vh],
+                    &delta_b[t * n_vh..(t + 1) * n_vh],
+                    &dt_bias,
+                    &mut cpu_out[t * value_dim..(t + 1) * value_dim],
+                    scale,
+                    hkd,
+                    hvd,
+                    n_vh,
+                    group_size,
+                );
+            }
+
+            // 1. Batched prefill kernel on GPU.
+            let mut d_state = cuda.alloc_from(&init_state).expect("state");
+            let d_conv = cuda.alloc_from(&conv_out).expect("conv_out");
+            let d_a_log = cuda.alloc_from(&a_log).expect("a_log");
+            let d_da = cuda.alloc_from(&delta_a).expect("delta_a");
+            let d_db = cuda.alloc_from(&delta_b).expect("delta_b");
+            let d_dt = cuda.alloc_from(&dt_bias).expect("dt_bias");
+            let mut d_out = cuda.alloc_f32(n_steps * value_dim).expect("out");
+
+            deltanet_prefill_batch(
+                &cuda,
+                &mut d_state,
+                &d_conv,
+                &d_a_log,
+                &d_da,
+                &d_db,
+                &d_dt,
+                &mut d_out,
+                scale,
+                n_steps,
+                hkd,
+                hvd,
+                n_vh,
+                n_kh,
+                group_size,
+            )
+            .expect("deltanet_prefill_batch");
+
+            let mut prefill_out = vec![0.0f32; n_steps * value_dim];
+            let mut prefill_state = vec![0.0f32; state_len];
+            d_out.download(&cuda, &mut prefill_out).expect("dl out");
+            d_state
+                .download(&cuda, &mut prefill_state)
+                .expect("dl state");
+
+            let prefill_out_err = max_abs_diff(&cpu_out, &prefill_out);
+            let prefill_state_err = max_abs_diff(&cpu_state, &prefill_state);
+            // Wrong-input discrimination: reversing the output steps must exceed 1e-2.
+            let mut wrong_out = cpu_out.clone();
+            wrong_out.reverse();
+            let discrimination = max_abs_diff(&wrong_out, &prefill_out);
+            assert!(
+                discrimination > 1e-2,
+                "shape ({hkd},{hvd},{n_vh},{n_kh},g={group_size}): fixture output too flat ({discrimination:e})"
+            );
+            assert!(
+                prefill_out_err < bound,
+                "prefill out mismatch for ({hkd},{hvd},{n_vh},{n_kh},g={group_size}): {prefill_out_err:e} >= {bound:e} (wrong-input {discrimination:e})"
+            );
+            assert!(
+                prefill_state_err < bound,
+                "prefill state mismatch for ({hkd},{hvd},{n_vh},{n_kh},g={group_size}): {prefill_state_err:e} >= {bound:e}"
+            );
+
+            // 2. Token-by-token decode kernel (`deltanet_l2norm` + `deltanet_recurrent`) on GPU.
+            d_state.upload(&cuda, &init_state).expect("reset state");
+            let mut d_q = cuda.alloc_f32(key_dim).expect("q");
+            let mut d_k = cuda.alloc_f32(key_dim).expect("k");
+            let d_v = cuda.alloc_f32(value_dim).expect("v");
+            let d_da_step = cuda.alloc_f32(n_vh).expect("da_step");
+            let d_db_step = cuda.alloc_f32(n_vh).expect("db_step");
+            let mut d_out_step = cuda.alloc_f32(value_dim).expect("out_step");
+            let mut step_out = vec![0.0f32; n_steps * value_dim];
+
+            for t in 0..n_steps {
+                let row = &conv_out[t * conv_dim..(t + 1) * conv_dim];
+                d_q.upload(&cuda, &row[..key_dim]).expect("up q");
+                d_k.upload(&cuda, &row[key_dim..2 * key_dim]).expect("up k");
+                d_v.upload(&cuda, &row[2 * key_dim..]).expect("up v");
+                d_da_step
+                    .upload(&cuda, &delta_a[t * n_vh..(t + 1) * n_vh])
+                    .expect("up da");
+                d_db_step
+                    .upload(&cuda, &delta_b[t * n_vh..(t + 1) * n_vh])
+                    .expect("up db");
+                deltanet_l2norm(&cuda, &mut d_q, 1e-6, hkd, n_kh).expect("l2norm q");
+                deltanet_l2norm(&cuda, &mut d_k, 1e-6, hkd, n_kh).expect("l2norm k");
+                deltanet_recurrent(
+                    &cuda,
+                    &mut d_state,
+                    &d_q,
+                    &d_k,
+                    &d_v,
+                    &d_a_log,
+                    &d_da_step,
+                    &d_db_step,
+                    &d_dt,
+                    &mut d_out_step,
+                    scale,
+                    hkd,
+                    hvd,
+                    n_vh,
+                    n_kh,
+                    group_size,
+                )
+                .expect("deltanet_recurrent");
+                d_out_step
+                    .download(&cuda, &mut step_out[t * value_dim..(t + 1) * value_dim])
+                    .expect("dl step out");
+            }
+
+            let mut step_state = vec![0.0f32; state_len];
+            d_state
+                .download(&cuda, &mut step_state)
+                .expect("dl step state");
+
+            let step_out_err = max_abs_diff(&cpu_out, &step_out);
+            let step_state_err = max_abs_diff(&cpu_state, &step_state);
+            let prefill_vs_step = max_abs_diff(&prefill_out, &step_out);
+            assert!(
+                step_out_err < bound,
+                "decode out mismatch for ({hkd},{hvd},{n_vh},{n_kh},g={group_size}): {step_out_err:e} >= {bound:e}"
+            );
+            assert!(
+                step_state_err < bound,
+                "decode state mismatch for ({hkd},{hvd},{n_vh},{n_kh},g={group_size}): {step_state_err:e} >= {bound:e}"
+            );
+            assert!(
+                prefill_vs_step < bound,
+                "prefill vs decode mismatch for ({hkd},{hvd},{n_vh},{n_kh},g={group_size}): {prefill_vs_step:e} >= {bound:e}"
+            );
+        }
+    }
+}

@@ -288,7 +288,8 @@ __global__ void deltanet_prefill_f32_kernel(
     }
 }
 
-template <int HKD_CAP>
+template <int HKD, int WARPS>
+__launch_bounds__(WARPS * 32, 8)
 __global__ void deltanet_recurrent_col_kernel(
     float* __restrict__ state,
     const float* __restrict__ q,
@@ -300,42 +301,100 @@ __global__ void deltanet_recurrent_col_kernel(
     const float* __restrict__ dt_bias,
     float* __restrict__ out,
     float scale,
-    int head_key_dim,
     int head_value_dim,
     int n_value_heads,
     int group_size
 ) {
+    static_assert(HKD % WARPS == 0, "HKD must be divisible by WARPS");
+    static_assert(HKD / WARPS <= 32, "K_PER_WARP must fit in one warp");
+
     const int hv = blockIdx.x;
-    const int v_idx = blockIdx.y * 32 + threadIdx.x;
-    if (hv >= n_value_heads || v_idx >= head_value_dim) return;
+    if (hv >= n_value_heads) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int v_idx = blockIdx.y * 32 + lane;
+    const bool valid_v = v_idx < head_value_dim;
     const int hk = (group_size > 1) ? (hv / group_size) : hv;
 
-    const size_t kvSize = (size_t)head_key_dim * head_value_dim;
+    constexpr int K_PER_WARP = HKD / WARPS;
+    const int k_start = warp * K_PER_WARP;
+
+    const size_t stride = (size_t)head_value_dim;
+    const size_t kvSize = (size_t)HKD * stride;
     float* state_h = state + (size_t)hv * kvSize;
-    const float* q_h = q + (size_t)hk * head_key_dim;
-    const float* k_h = k_buf + (size_t)hk * head_key_dim;
+    const size_t base_off = (size_t)k_start * stride + (size_t)v_idx;
+    const float* q_h = q + (size_t)hk * HKD;
+    const float* k_h = k_buf + (size_t)hk * HKD;
 
-    float dec, bet;
-    deltanet_decay_beta(a_log[hv], delta_a[hv], dt_bias[hv], delta_b[hv], dec, bet);
+    __shared__ float red_kv[WARPS][32];
+    __shared__ float red_out[WARPS][32];
 
-    float s[HKD_CAP];
+    float dec = 0.0f;
+    float bet = 0.0f;
+    if (lane == 0) {
+        deltanet_decay_beta(a_log[hv], delta_a[hv], dt_bias[hv], delta_b[hv], dec, bet);
+    }
+    dec = __shfl_sync(0xffffffffu, dec, 0);
+    bet = __shfl_sync(0xffffffffu, bet, 0);
+
+    const float k_lane = (lane < K_PER_WARP) ? k_h[k_start + lane] : 0.0f;
+    const float q_lane = (lane < K_PER_WARP) ? q_h[k_start + lane] : 0.0f;
+
+    float s[K_PER_WARP];
     float kvMem = 0.0f;
-    for (int kk = 0; kk < head_key_dim; ++kk) {
-        float sk = state_h[(size_t)kk * head_value_dim + v_idx] * dec;
-        s[kk] = sk;
-        kvMem += sk * k_h[kk];
+    #pragma unroll
+    for (int i = 0; i < K_PER_WARP; ++i) {
+        const float k_val = __shfl_sync(0xffffffffu, k_lane, i);
+        const float sk = valid_v ? (state_h[base_off + (size_t)i * stride] * dec) : 0.0f;
+        s[i] = sk;
+        kvMem += sk * k_val;
     }
-    const float delta = (v[(size_t)hv * head_value_dim + v_idx] - kvMem) * bet;
+
+    if (WARPS > 1) {
+        red_kv[warp][lane] = kvMem;
+        __syncthreads();
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < WARPS; ++w) {
+            total += red_kv[w][lane];
+        }
+        kvMem = total;
+    }
+
+    const float v_val = valid_v ? v[(size_t)hv * stride + (size_t)v_idx] : 0.0f;
+    const float delta = (v_val - kvMem) * bet;
+
     float sum = 0.0f;
-    for (int kk = 0; kk < head_key_dim; ++kk) {
-        float sk = s[kk] + k_h[kk] * delta;
-        state_h[(size_t)kk * head_value_dim + v_idx] = sk;
-        sum += sk * q_h[kk];
+    #pragma unroll
+    for (int i = 0; i < K_PER_WARP; ++i) {
+        const float k_val = __shfl_sync(0xffffffffu, k_lane, i);
+        const float q_val = __shfl_sync(0xffffffffu, q_lane, i);
+        const float sk = s[i] + k_val * delta;
+        if (valid_v) {
+            state_h[base_off + (size_t)i * stride] = sk;
+        }
+        sum += sk * q_val;
     }
-    out[(size_t)hv * head_value_dim + v_idx] = sum * scale;
+
+    if (WARPS > 1) {
+        red_out[warp][lane] = sum;
+        __syncthreads();
+        if (warp == 0 && valid_v) {
+            float total = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < WARPS; ++w) {
+                total += red_out[w][lane];
+            }
+            out[(size_t)hv * stride + (size_t)v_idx] = total * scale;
+        }
+    } else if (valid_v) {
+        out[(size_t)hv * stride + (size_t)v_idx] = sum * scale;
+    }
 }
 
-template <int HKD_CAP>
+template <int HKD, int WARPS>
 __global__ void deltanet_prefill_col_kernel(
     float* __restrict__ state,
     const float* __restrict__ conv_out,
@@ -346,94 +405,159 @@ __global__ void deltanet_prefill_col_kernel(
     float* __restrict__ out,
     float scale,
     int n,
-    int head_key_dim,
     int head_value_dim,
     int n_value_heads,
     int n_key_heads,
     int group_size
 ) {
-    const int hv = blockIdx.x;
-    const int lane = threadIdx.x;
-    const int v_idx = blockIdx.y * 32 + lane;
-    if (hv >= n_value_heads) return;
-    const int hk = (group_size > 1) ? (hv / group_size) : hv;
-    const bool valid_v = v_idx < head_value_dim;
+    static_assert(HKD % WARPS == 0, "HKD must be divisible by WARPS");
+    static_assert(HKD / WARPS <= 32, "K_PER_WARP must fit in one warp");
 
-    const int key_dim = n_key_heads * head_key_dim;
+    const int hv = blockIdx.x;
+    if (hv >= n_value_heads || n <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int v_idx = blockIdx.y * 32 + lane;
+    const bool valid_v = v_idx < head_value_dim;
+    const int hk = (group_size > 1) ? (hv / group_size) : hv;
+
+    constexpr int K_PER_WARP = HKD / WARPS;
+    const int k_start = warp * K_PER_WARP;
+
+    const int key_dim = n_key_heads * HKD;
     const int value_dim = n_value_heads * head_value_dim;
     const int conv_dim = 2 * key_dim + value_dim;
-    const size_t kvSize = (size_t)head_key_dim * head_value_dim;
+    const size_t stride = (size_t)head_value_dim;
+    const size_t kvSize = (size_t)HKD * stride;
     float* state_h = state + (size_t)hv * kvSize;
+    const size_t base_off = (size_t)k_start * stride + (size_t)v_idx;
 
     const float a = a_log[hv];
     const float dt_b = dt_bias[hv];
 
-    extern __shared__ float shmem[];
-    float* q_sh = shmem;
-    float* k_sh = q_sh + head_key_dim;
+    // Three separate scratch regions keep every read-to-next-write across
+    // iterations separated by at least two block barriers.
+    __shared__ float red_q[WARPS];
+    __shared__ float red_k[WARPS];
+    __shared__ float s_scalars[2];
+    __shared__ float red_kv[WARPS][32];
+    __shared__ float red_out[WARPS][32];
 
-    float s[HKD_CAP];
-    if (valid_v) {
-        for (int kk = 0; kk < head_key_dim; ++kk) {
-            s[kk] = state_h[(size_t)kk * head_value_dim + v_idx];
-        }
+    float s[K_PER_WARP];
+    #pragma unroll
+    for (int i = 0; i < K_PER_WARP; ++i) {
+        s[i] = valid_v ? state_h[base_off + (size_t)i * stride] : 0.0f;
     }
 
     for (int t = 0; t < n; ++t) {
         const float* row = conv_out + (size_t)t * (size_t)conv_dim;
-        const float* q_t = row + (size_t)hk * head_key_dim;
-        const float* k_t = row + (size_t)key_dim + (size_t)hk * head_key_dim;
-        const float* v_t = row + (size_t)(2 * key_dim) + (size_t)hv * head_value_dim;
-        float* out_t = out + (size_t)t * (size_t)value_dim + (size_t)hv * head_value_dim;
+        const float* q_t = row + (size_t)hk * HKD;
+        const float* k_t = row + (size_t)key_dim + (size_t)hk * HKD;
+        const float* v_t = row + (size_t)(2 * key_dim) + (size_t)hv * stride;
+        float* out_t = out + (size_t)t * (size_t)value_dim + (size_t)hv * stride;
+        const size_t t_hv = (size_t)t * (size_t)n_value_heads + (size_t)hv;
 
-        float q_sq = 0.0f;
-        float k_sq = 0.0f;
-        for (int i = lane; i < head_key_dim; i += 32) {
-            float qv = q_t[i];
-            float kv = k_t[i];
-            q_sh[i] = qv;
-            k_sh[i] = kv;
-            q_sq += qv * qv;
-            k_sq += kv * kv;
-        }
+        const float qv = (lane < K_PER_WARP) ? q_t[k_start + lane] : 0.0f;
+        const float kv = (lane < K_PER_WARP) ? k_t[k_start + lane] : 0.0f;
+        float q_sq = qv * qv;
+        float k_sq = kv * kv;
+        #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             q_sq += __shfl_xor_sync(0xffffffffu, q_sq, off);
             k_sq += __shfl_xor_sync(0xffffffffu, k_sq, off);
         }
-        const float qs = rsqrtf(q_sq + 1e-6f);
-        const float ks = rsqrtf(k_sq + 1e-6f);
-        for (int i = lane; i < head_key_dim; i += 32) {
-            q_sh[i] *= qs;
-            k_sh[i] *= ks;
+
+        float dec = 0.0f;
+        float bet = 0.0f;
+        if (WARPS > 1) {
+            if (lane == 0) {
+                red_q[warp] = q_sq;
+                red_k[warp] = k_sq;
+            }
+            if (tid == 0) {
+                float d, b;
+                deltanet_decay_beta(a, delta_a[t_hv], dt_b, delta_b[t_hv], d, b);
+                s_scalars[0] = d;
+                s_scalars[1] = b;
+            }
+            __syncthreads();
+            float q_tot = 0.0f;
+            float k_tot = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < WARPS; ++w) {
+                q_tot += red_q[w];
+                k_tot += red_k[w];
+            }
+            q_sq = q_tot;
+            k_sq = k_tot;
+            dec = s_scalars[0];
+            bet = s_scalars[1];
+        } else {
+            if (lane == 0) {
+                deltanet_decay_beta(a, delta_a[t_hv], dt_b, delta_b[t_hv], dec, bet);
+            }
+            dec = __shfl_sync(0xffffffffu, dec, 0);
+            bet = __shfl_sync(0xffffffffu, bet, 0);
         }
-        __syncwarp();
 
-        if (valid_v) {
-            const size_t t_hv = (size_t)t * (size_t)n_value_heads + (size_t)hv;
-            float dec, bet;
-            deltanet_decay_beta(a, delta_a[t_hv], dt_b, delta_b[t_hv], dec, bet);
+        const float q_lane = qv * rsqrtf(q_sq + 1e-6f);
+        const float k_lane = kv * rsqrtf(k_sq + 1e-6f);
 
-            float kvMem = 0.0f;
-            for (int kk = 0; kk < head_key_dim; ++kk) {
-                float sk = s[kk] * dec;
-                s[kk] = sk;
-                kvMem += sk * k_sh[kk];
+        float kvMem = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < K_PER_WARP; ++i) {
+            const float k_val = __shfl_sync(0xffffffffu, k_lane, i);
+            const float sk = s[i] * dec;
+            s[i] = sk;
+            kvMem += sk * k_val;
+        }
+
+        if (WARPS > 1) {
+            red_kv[warp][lane] = kvMem;
+            __syncthreads();
+            float total = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < WARPS; ++w) {
+                total += red_kv[w][lane];
             }
-            const float delta = (v_t[v_idx] - kvMem) * bet;
-            float sum = 0.0f;
-            for (int kk = 0; kk < head_key_dim; ++kk) {
-                float sk = s[kk] + k_sh[kk] * delta;
-                s[kk] = sk;
-                sum += sk * q_sh[kk];
+            kvMem = total;
+        }
+
+        const float v_val = valid_v ? v_t[v_idx] : 0.0f;
+        const float delta = (v_val - kvMem) * bet;
+
+        float sum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < K_PER_WARP; ++i) {
+            const float k_val = __shfl_sync(0xffffffffu, k_lane, i);
+            const float q_val = __shfl_sync(0xffffffffu, q_lane, i);
+            const float sk = s[i] + k_val * delta;
+            s[i] = sk;
+            sum += sk * q_val;
+        }
+
+        if (WARPS > 1) {
+            red_out[warp][lane] = sum;
+            __syncthreads();
+            if (warp == 0 && valid_v) {
+                float total = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < WARPS; ++w) {
+                    total += red_out[w][lane];
+                }
+                out_t[v_idx] = total * scale;
             }
+        } else if (valid_v) {
             out_t[v_idx] = sum * scale;
         }
-        __syncwarp();
     }
 
     if (valid_v) {
-        for (int kk = 0; kk < head_key_dim; ++kk) {
-            state_h[(size_t)kk * head_value_dim + v_idx] = s[kk];
+        #pragma unroll
+        for (int i = 0; i < K_PER_WARP; ++i) {
+            state_h[base_off + (size_t)i * stride] = s[i];
         }
     }
 }
@@ -458,20 +582,20 @@ int mantleCudaDeltaNetRecurrentF32(
     int group_size,
     cudaStream_t stream
 ) {
-    if (head_key_dim <= 128) {
+    if (head_key_dim == 16 || head_key_dim == 64 || head_key_dim == 128) {
         dim3 grid((unsigned)n_value_heads, (unsigned)((head_value_dim + 31) / 32));
-        if (head_key_dim <= 16) {
-            deltanet_recurrent_col_kernel<16><<<grid, 32, 0, stream>>>(
+        if (head_key_dim == 16) {
+            deltanet_recurrent_col_kernel<16, 1><<<grid, 32, 0, stream>>>(
                 state, q, k_buf, v, a_log, delta_a, delta_b, dt_bias, out, scale,
-                head_key_dim, head_value_dim, n_value_heads, group_size);
-        } else if (head_key_dim <= 64) {
-            deltanet_recurrent_col_kernel<64><<<grid, 32, 0, stream>>>(
+                head_value_dim, n_value_heads, group_size);
+        } else if (head_key_dim == 64) {
+            deltanet_recurrent_col_kernel<64, 4><<<grid, 128, 0, stream>>>(
                 state, q, k_buf, v, a_log, delta_a, delta_b, dt_bias, out, scale,
-                head_key_dim, head_value_dim, n_value_heads, group_size);
+                head_value_dim, n_value_heads, group_size);
         } else {
-            deltanet_recurrent_col_kernel<128><<<grid, 32, 0, stream>>>(
+            deltanet_recurrent_col_kernel<128, 4><<<grid, 128, 0, stream>>>(
                 state, q, k_buf, v, a_log, delta_a, delta_b, dt_bias, out, scale,
-                head_key_dim, head_value_dim, n_value_heads, group_size);
+                head_value_dim, n_value_heads, group_size);
         }
         return cudaGetLastError();
     }
@@ -521,21 +645,20 @@ int mantleCudaDeltaNetPrefillF32(
     int group_size,
     cudaStream_t stream
 ) {
-    if (head_key_dim <= 128) {
+    if (head_key_dim == 16 || head_key_dim == 64 || head_key_dim == 128) {
         dim3 grid((unsigned)n_value_heads, (unsigned)((head_value_dim + 31) / 32));
-        size_t shmemBytes = (size_t)(2 * head_key_dim) * sizeof(float);
-        if (head_key_dim <= 16) {
-            deltanet_prefill_col_kernel<16><<<grid, 32, shmemBytes, stream>>>(
+        if (head_key_dim == 16) {
+            deltanet_prefill_col_kernel<16, 1><<<grid, 32, 0, stream>>>(
                 state, conv_out, a_log, delta_a, delta_b, dt_bias, out, scale,
-                n, head_key_dim, head_value_dim, n_value_heads, n_key_heads, group_size);
-        } else if (head_key_dim <= 64) {
-            deltanet_prefill_col_kernel<64><<<grid, 32, shmemBytes, stream>>>(
+                n, head_value_dim, n_value_heads, n_key_heads, group_size);
+        } else if (head_key_dim == 64) {
+            deltanet_prefill_col_kernel<64, 4><<<grid, 128, 0, stream>>>(
                 state, conv_out, a_log, delta_a, delta_b, dt_bias, out, scale,
-                n, head_key_dim, head_value_dim, n_value_heads, n_key_heads, group_size);
+                n, head_value_dim, n_value_heads, n_key_heads, group_size);
         } else {
-            deltanet_prefill_col_kernel<128><<<grid, 32, shmemBytes, stream>>>(
+            deltanet_prefill_col_kernel<128, 4><<<grid, 128, 0, stream>>>(
                 state, conv_out, a_log, delta_a, delta_b, dt_bias, out, scale,
-                n, head_key_dim, head_value_dim, n_value_heads, n_key_heads, group_size);
+                n, head_value_dim, n_value_heads, n_key_heads, group_size);
         }
         return cudaGetLastError();
     }
