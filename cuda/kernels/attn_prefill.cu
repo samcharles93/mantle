@@ -365,22 +365,22 @@ __global__ void __launch_bounds__(PREFILL_WARPS * 32) attention_prefill_f16_kern
     }
 }
 
-// Tensor-core variant of attention_prefill_f16 for head_dim 64 and 128. One
-// block owns MMA_ATT_BQ consecutive (row, head-in-group) pairs, each warp 16 of
-// them, so a KV group shares every staged K/V tile across its heads and the
+// Tensor-core variant of attention_prefill_f16 for head_dim 64, 128, 256 and
+// 512. One block owns BQ = WARP_ROWS * 16 consecutive (row, head-in-group)
+// pairs, with D_SPLITS = MMA_ATT_WARPS / WARP_ROWS warps splitting head_dim
+// across the output columns so each warp's accumulator stays within 128
+// columns. A KV group shares every staged K/V tile across its heads and the
 // block's key range is that of the rows the tile spans. Scores come from
 // m16n8k16 f16 mma with f32 accumulation, the online softmax runs on the
 // accumulator fragments, and the probabilities are rounded to f16 straight into
-// the A fragments of the P*V mma, so nothing but K/V tiles passes through
-// shared memory. An f16 cache makes the K/V mma operands exact; a q8 cache
-// adds the f16 rounding of each dequantised value (see Q8CacheReader).
+// the A fragments of the P*V mma, so nothing but K/V (and Q for HD >= 256)
+// passes through shared memory. An f16 cache makes the K/V mma operands exact;
+// a q8 cache adds the f16 rounding of each dequantised value (see Q8CacheReader).
 // P is in [0, 1] and its f16 rounding is a relative 2^-11 on a weight, which
 // averages out over the keys. Q is split into two f16 terms because the score
 // error is absolute in the logit, and exp() turns that into a relative error on
 // every weight of the row.
 #define MMA_ATT_WARPS 4
-#define MMA_ATT_BQ (MMA_ATT_WARPS * 16)
-#define MMA_ATT_BK 64
 #define MMA_ATT_PAD 8
 
 #if __CUDA_ARCH__ >= 800
@@ -412,7 +412,7 @@ __device__ __forceinline__ unsigned att_pack_f16(float lo, float hi) {
 }
 #endif
 
-template <int HD, typename Cache>
+template <int HD, int WARP_ROWS, int BK, typename Cache>
 __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k_new,
@@ -430,35 +430,73 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
     int window)
 {
 #if __CUDA_ARCH__ >= 800
+    constexpr int BQ = WARP_ROWS * 16;
+    constexpr int D_SPLITS = MMA_ATT_WARPS / WARP_ROWS;
+    constexpr int HD_OUT = HD / D_SPLITS;
     constexpr int LD = HD + MMA_ATT_PAD;
     constexpr int KSTEPS = HD / 16;
-    constexpr int NT_S = MMA_ATT_BK / 8;
-    constexpr int NT_O = HD / 8;
+    constexpr int NT_S = BK / 8;
+    constexpr int NT_O = HD_OUT / 8;
+    constexpr bool Q_IN_REG = HD <= 128;
     extern __shared__ __align__(16) uint16_t att_smem[];
-    uint16_t* qs = att_smem;                       // [BQ][LD]
-    uint16_t* ks = qs + MMA_ATT_BQ * LD;           // [BK][LD]
-    uint16_t* vs = ks + MMA_ATT_BK * LD;           // [BK][LD]
+    uint16_t* qf_smem = att_smem;                                 // [BQ][LD]
+    uint16_t* qlo_smem = Q_IN_REG ? qf_smem : qf_smem + BQ * LD;  // [BQ][LD] when !Q_IN_REG
+    uint16_t* ks = qlo_smem + BQ * LD;                            // [BK][LD]
+    uint16_t* vs = ks + BK * LD;                                  // [BK][LD]
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
+    const int warpRow = warp / D_SPLITS;
+    const int dOut0 = (warp % D_SPLITS) * HD_OUT;
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int t4 = lane & 3;
     const int kvHead = blockIdx.y;
     const size_t qStride = (size_t)n_head * HD;
-    const int64_t flat0 = (int64_t)blockIdx.x * MMA_ATT_BQ;
+    const int64_t flat0 = (int64_t)blockIdx.x * BQ;
     const int r0 = (int)(flat0 / group);
-    const int64_t lastRow = (flat0 + MMA_ATT_BQ - 1) / group;
+    const int64_t lastRow = (flat0 + BQ - 1) / group;
     const int rLast = lastRow < (int64_t)(n - 1) ? (int)lastRow : n - 1;
 
     // Q is staged twice, as its f16 rounding and as the f16 rounding of what
     // that dropped, so the scores see about 22 bits of Q rather than 11. The
     // scores are scaled and exponentiated, so a rounding error of 2^-11 on a
     // logit of 50 would otherwise move a probability by a few percent.
-    unsigned qf[KSTEPS][4], qlo[KSTEPS][4];
+    // For HD <= 128, both terms stay in registers across the key loop; for
+    // HD >= 256, they stay in shared memory to avoid register spilling.
+    unsigned qf[Q_IN_REG ? KSTEPS : 1][4], qlo[Q_IN_REG ? KSTEPS : 1][4];
+    if constexpr (Q_IN_REG) {
 #pragma unroll
-    for (int part = 0; part < 2; part++) {
-        for (int idx = tid; idx < MMA_ATT_BQ * (HD / 4); idx += blockDim.x) {
+        for (int part = 0; part < 2; part++) {
+            for (int idx = tid; idx < BQ * (HD / 4); idx += blockDim.x) {
+                const int qv = idx / (HD / 4);
+                const int d = (idx % (HD / 4)) * 4;
+                const int64_t flat = flat0 + qv;
+                const int r = (int)(flat / group);
+                const int h = kvHead * group + (int)(flat % group);
+                float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (r < n) v = *reinterpret_cast<const float4*>(q + (size_t)r * qStride + (size_t)h * HD + d);
+                if (part == 1) {
+                    v.x -= __half2float(__float2half(v.x));
+                    v.y -= __half2float(__float2half(v.y));
+                    v.z -= __half2float(__float2half(v.z));
+                    v.w -= __half2float(__float2half(v.w));
+                }
+                uint2 packed = make_uint2(att_pack_f16(v.x, v.y), att_pack_f16(v.z, v.w));
+                *reinterpret_cast<uint2*>(qf_smem + qv * LD + d) = packed;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int ks_i = 0; ks_i < KSTEPS; ks_i++) {
+                const int mi = lane >> 3;
+                const int row = warpRow * 16 + (lane & 7) + ((mi & 1) << 3);
+                const int col = ks_i * 16 + ((mi >> 1) << 3);
+                att_ldmatrix_x4(part == 0 ? qf[ks_i] : qlo[ks_i], qf_smem + row * LD + col);
+            }
+            __syncthreads();
+        }
+    } else {
+        for (int idx = tid; idx < BQ * (HD / 4); idx += blockDim.x) {
             const int qv = idx / (HD / 4);
             const int d = (idx % (HD / 4)) * 4;
             const int64_t flat = flat0 + qv;
@@ -466,22 +504,14 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
             const int h = kvHead * group + (int)(flat % group);
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             if (r < n) v = *reinterpret_cast<const float4*>(q + (size_t)r * qStride + (size_t)h * HD + d);
-            if (part == 1) {
-                v.x -= __half2float(__float2half(v.x));
-                v.y -= __half2float(__float2half(v.y));
-                v.z -= __half2float(__float2half(v.z));
-                v.w -= __half2float(__float2half(v.w));
-            }
-            uint2 packed = make_uint2(att_pack_f16(v.x, v.y), att_pack_f16(v.z, v.w));
-            *reinterpret_cast<uint2*>(qs + qv * LD + d) = packed;
-        }
-        __syncthreads();
-#pragma unroll
-        for (int ks_i = 0; ks_i < KSTEPS; ks_i++) {
-            const int mi = lane >> 3;
-            const int row = warp * 16 + (lane & 7) + ((mi & 1) << 3);
-            const int col = ks_i * 16 + ((mi >> 1) << 3);
-            att_ldmatrix_x4(part == 0 ? qf[ks_i] : qlo[ks_i], qs + row * LD + col);
+            *reinterpret_cast<uint2*>(qf_smem + qv * LD + d) =
+                make_uint2(att_pack_f16(v.x, v.y), att_pack_f16(v.z, v.w));
+            v.x -= __half2float(__float2half(v.x));
+            v.y -= __half2float(__float2half(v.y));
+            v.z -= __half2float(__float2half(v.z));
+            v.w -= __half2float(__float2half(v.w));
+            *reinterpret_cast<uint2*>(qlo_smem + qv * LD + d) =
+                make_uint2(att_pack_f16(v.x, v.y), att_pack_f16(v.z, v.w));
         }
         __syncthreads();
     }
@@ -490,7 +520,7 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
     int vPos[2], vStart[2];
 #pragma unroll
     for (int i = 0; i < 2; i++) {
-        const int64_t flat = flat0 + warp * 16 + g + i * 8;
+        const int64_t flat = flat0 + warpRow * 16 + g + i * 8;
         const int r = (int)(flat / group);
         if (r < n) {
             vPos[i] = start_pos + r;
@@ -522,9 +552,9 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
     const int keyBegin = window > 0 ? max(start_pos + r0 - window + 1, 0) : 0;
     const size_t headOff = (size_t)kvHead * HD;
 
-    for (int t0 = keyBegin; t0 <= keyEnd; t0 += MMA_ATT_BK) {
+    for (int t0 = keyBegin; t0 <= keyEnd; t0 += BK) {
         __syncthreads();
-        for (int idx = tid; idx < MMA_ATT_BK * (HD / 8); idx += blockDim.x) {
+        for (int idx = tid; idx < BK * (HD / 8); idx += blockDim.x) {
             const int j = idx / (HD / 8);
             const int d = (idx % (HD / 8)) * 8;
             const int t = t0 + j;
@@ -549,7 +579,7 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
         }
         __syncthreads();
 
-        if (t0 > warpPosMax || t0 + MMA_ATT_BK <= warpStartMin) continue;
+        if (t0 > warpPosMax || t0 + BK <= warpStartMin) continue;
 
         float s[NT_S][4];
 #pragma unroll
@@ -558,6 +588,14 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
             for (int e = 0; e < 4; e++) s[i][e] = 0.f;
 #pragma unroll
         for (int ks_i = 0; ks_i < KSTEPS; ks_i++) {
+            unsigned qf_t[4], qlo_t[4];
+            if constexpr (!Q_IN_REG) {
+                const int mi = lane >> 3;
+                const int qrow = warpRow * 16 + (lane & 7) + ((mi & 1) << 3);
+                const int qcol = ks_i * 16 + ((mi >> 1) << 3);
+                att_ldmatrix_x4(qf_t, qf_smem + qrow * LD + qcol);
+                att_ldmatrix_x4(qlo_t, qlo_smem + qrow * LD + qcol);
+            }
 #pragma unroll
             for (int nt = 0; nt < NT_S; nt += 2) {
                 const int mi = lane >> 3;
@@ -565,10 +603,12 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
                 const int col = ks_i * 16 + ((mi & 1) << 3);
                 unsigned b[4];
                 att_ldmatrix_x4(b, ks + key * LD + col);
-                att_mma_f16(s[nt], qf[ks_i], b[0], b[1]);
-                att_mma_f16(s[nt + 1], qf[ks_i], b[2], b[3]);
-                att_mma_f16(s[nt], qlo[ks_i], b[0], b[1]);
-                att_mma_f16(s[nt + 1], qlo[ks_i], b[2], b[3]);
+                const unsigned (&qa)[4] = Q_IN_REG ? qf[Q_IN_REG ? ks_i : 0] : qf_t;
+                const unsigned (&qloa)[4] = Q_IN_REG ? qlo[Q_IN_REG ? ks_i : 0] : qlo_t;
+                att_mma_f16(s[nt], qa, b[0], b[1]);
+                att_mma_f16(s[nt + 1], qa, b[2], b[3]);
+                att_mma_f16(s[nt], qloa, b[0], b[1]);
+                att_mma_f16(s[nt + 1], qloa, b[2], b[3]);
             }
         }
 
@@ -619,7 +659,7 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
         }
 
 #pragma unroll
-        for (int kk = 0; kk < MMA_ATT_BK / 16; kk++) {
+        for (int kk = 0; kk < BK / 16; kk++) {
             unsigned a[4];
             a[0] = att_pack_f16(s[2 * kk][0], s[2 * kk][1]);
             a[1] = att_pack_f16(s[2 * kk][2], s[2 * kk][3]);
@@ -629,7 +669,7 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
             for (int dt = 0; dt < NT_O; dt += 2) {
                 const int mi = lane >> 3;
                 const int key = kk * 16 + ((mi & 1) << 3) + (lane & 7);
-                const int d = (dt + (mi >> 1)) * 8;
+                const int d = dOut0 + (dt + (mi >> 1)) * 8;
                 unsigned b[4];
                 att_ldmatrix_x4_trans(b, vs + key * LD + d);
                 att_mma_f16(o[dt], a, b[0], b[1]);
@@ -647,10 +687,10 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
 #pragma unroll
     for (int i = 0; i < 2; i++) {
         if (vPos[i] < 0) continue;
-        const int64_t flat = flat0 + warp * 16 + g + i * 8;
+        const int64_t flat = flat0 + warpRow * 16 + g + i * 8;
         const int r = (int)(flat / group);
         const int h = kvHead * group + (int)(flat % group);
-        float* oh = out + (size_t)r * qStride + (size_t)h * HD;
+        float* oh = out + (size_t)r * qStride + (size_t)h * HD + dOut0;
         const float inv = 1.0f / (l[i] + 1e-12f);
 #pragma unroll
         for (int nt = 0; nt < NT_O; nt++) {
@@ -663,15 +703,24 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
 #endif
 }
 
-static size_t prefillMmaSmemBytes(int headDim) {
-    return sizeof(uint16_t) * (size_t)(MMA_ATT_BQ + 2 * MMA_ATT_BK) * (size_t)(headDim + MMA_ATT_PAD);
+static int prefillMmaBQ(int headDim) {
+    if (headDim <= 128) return 64;
+    if (headDim == 256) return 32;
+    return 16;
 }
 
-// The tensor-core kernel takes head_dim 64 and 128 on sm_80+ when its tiles
-// fit the opt-in shared memory.
+static size_t prefillMmaSmemBytes(int headDim) {
+    const int bq = prefillMmaBQ(headDim);
+    const int bk = headDim <= 128 ? 64 : 32;
+    const int qCopies = headDim <= 128 ? 1 : 2;
+    return sizeof(uint16_t) * (size_t)(qCopies * bq + 2 * bk) * (size_t)(headDim + MMA_ATT_PAD);
+}
+
+// The tensor-core kernel takes head_dim 64, 128, 256 and 512 on sm_80+ when
+// its tiles fit the opt-in shared memory.
 static bool prefillMmaUsable(int headDim, int group) {
-    if (headDim != 64 && headDim != 128) return false;
-    if (group > MMA_ATT_BQ) return false;
+    if (headDim != 64 && headDim != 128 && headDim != 256 && headDim != 512) return false;
+    if (group > prefillMmaBQ(headDim)) return false;
     int dev = 0, major = 0, optin = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
@@ -679,17 +728,18 @@ static bool prefillMmaUsable(int headDim, int group) {
     return major >= 8 && prefillMmaSmemBytes(headDim) <= (size_t)optin;
 }
 
-template <int HD, typename Cache>
+template <int HD, int WARP_ROWS, int BK, typename Cache>
 static int launchPrefillMma(const float* q, const float* kNew, const float* vNew, const Cache& cache, float* out,
                             int n, int startPos, int kvStride, int nHead, int group, int cacheLen, float scale,
                             float softcap, int window, cudaStream_t stream) {
     const size_t smem = prefillMmaSmemBytes(HD);
-    cudaError_t e = cudaFuncSetAttribute(attention_prefill_mma_kernel<HD, Cache>,
+    cudaError_t e = cudaFuncSetAttribute(attention_prefill_mma_kernel<HD, WARP_ROWS, BK, Cache>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
     if (e != cudaSuccess) return e;
-    const int blocks = (int)(((int64_t)n * group + MMA_ATT_BQ - 1) / MMA_ATT_BQ);
+    const int bq = WARP_ROWS * 16;
+    const int blocks = (int)(((int64_t)n * group + bq - 1) / bq);
     dim3 grid(blocks, nHead / group);
-    attention_prefill_mma_kernel<HD, Cache><<<grid, MMA_ATT_WARPS * 32, smem, stream>>>(
+    attention_prefill_mma_kernel<HD, WARP_ROWS, BK, Cache><<<grid, MMA_ATT_WARPS * 32, smem, stream>>>(
         q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window);
     return cudaGetLastError();
 }
@@ -727,9 +777,16 @@ static int dispatchPrefill(const float* q, const float* kNew, const float* vNew,
                            int n, int startPos, int kvStride, int headDim, int nHead, int group, int cacheLen,
                            float scale, float softcap, int window, cudaStream_t stream) {
     if (prefillMmaUsable(headDim, group)) {
-        return headDim == 64
-            ? launchPrefillMma<64>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream)
-            : launchPrefillMma<128>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+        switch (headDim) {
+        case 64:
+            return launchPrefillMma<64, 4, 64>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+        case 128:
+            return launchPrefillMma<128, 4, 64>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+        case 256:
+            return launchPrefillMma<256, 2, 32>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+        default:
+            return launchPrefillMma<512, 1, 32>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+        }
     }
     switch (headDim) {
     case 32:
