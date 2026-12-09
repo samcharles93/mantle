@@ -1,6 +1,25 @@
 #include <cuda_runtime.h>
 
-extern "C" {
+__device__ __forceinline__ void deltanet_decay_beta(
+    float a,
+    float da_val,
+    float dt_b,
+    float db_val,
+    float& dec,
+    float& bet
+) {
+    float da = da_val + dt_b;
+    float sp;
+    if (da > 20.0f) {
+        sp = da;
+    } else if (da < -20.0f) {
+        sp = expf(da);
+    } else {
+        sp = log1pf(expf(da));
+    }
+    dec = expf(-expf(a) * sp);
+    bet = 1.0f / (1.0f + expf(-db_val));
+}
 
 __device__ __forceinline__ void deltanet_step_device(
     float* __restrict__ state_h,
@@ -25,17 +44,10 @@ __device__ __forceinline__ void deltanet_step_device(
     // decay = exp(-exp(a_log) * softplus(delta_a + dt_bias))
     // beta  = sigmoid(delta_b)
     if (tid == 0) {
-        float da = da_val + dt_b;
-        float sp;
-        if (da > 20.0f) {
-            sp = da;
-        } else if (da < -20.0f) {
-            sp = expf(da);
-        } else {
-            sp = log1pf(expf(da));
-        }
-        s_scalars[0] = expf(-expf(a) * sp);
-        s_scalars[1] = 1.0f / (1.0f + expf(-db_val));
+        float dec_val, bet_val;
+        deltanet_decay_beta(a, da_val, dt_b, db_val, dec_val, bet_val);
+        s_scalars[0] = dec_val;
+        s_scalars[1] = bet_val;
     }
     __syncthreads();
 
@@ -276,6 +288,158 @@ __global__ void deltanet_prefill_f32_kernel(
     }
 }
 
+template <int HKD_CAP>
+__global__ void deltanet_recurrent_col_kernel(
+    float* __restrict__ state,
+    const float* __restrict__ q,
+    const float* __restrict__ k_buf,
+    const float* __restrict__ v,
+    const float* __restrict__ a_log,
+    const float* __restrict__ delta_a,
+    const float* __restrict__ delta_b,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ out,
+    float scale,
+    int head_key_dim,
+    int head_value_dim,
+    int n_value_heads,
+    int group_size
+) {
+    const int hv = blockIdx.x;
+    const int v_idx = blockIdx.y * 32 + threadIdx.x;
+    if (hv >= n_value_heads || v_idx >= head_value_dim) return;
+    const int hk = (group_size > 1) ? (hv / group_size) : hv;
+
+    const size_t kvSize = (size_t)head_key_dim * head_value_dim;
+    float* state_h = state + (size_t)hv * kvSize;
+    const float* q_h = q + (size_t)hk * head_key_dim;
+    const float* k_h = k_buf + (size_t)hk * head_key_dim;
+
+    float dec, bet;
+    deltanet_decay_beta(a_log[hv], delta_a[hv], dt_bias[hv], delta_b[hv], dec, bet);
+
+    float s[HKD_CAP];
+    float kvMem = 0.0f;
+    for (int kk = 0; kk < head_key_dim; ++kk) {
+        float sk = state_h[(size_t)kk * head_value_dim + v_idx] * dec;
+        s[kk] = sk;
+        kvMem += sk * k_h[kk];
+    }
+    const float delta = (v[(size_t)hv * head_value_dim + v_idx] - kvMem) * bet;
+    float sum = 0.0f;
+    for (int kk = 0; kk < head_key_dim; ++kk) {
+        float sk = s[kk] + k_h[kk] * delta;
+        state_h[(size_t)kk * head_value_dim + v_idx] = sk;
+        sum += sk * q_h[kk];
+    }
+    out[(size_t)hv * head_value_dim + v_idx] = sum * scale;
+}
+
+template <int HKD_CAP>
+__global__ void deltanet_prefill_col_kernel(
+    float* __restrict__ state,
+    const float* __restrict__ conv_out,
+    const float* __restrict__ a_log,
+    const float* __restrict__ delta_a,
+    const float* __restrict__ delta_b,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ out,
+    float scale,
+    int n,
+    int head_key_dim,
+    int head_value_dim,
+    int n_value_heads,
+    int n_key_heads,
+    int group_size
+) {
+    const int hv = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int v_idx = blockIdx.y * 32 + lane;
+    if (hv >= n_value_heads) return;
+    const int hk = (group_size > 1) ? (hv / group_size) : hv;
+    const bool valid_v = v_idx < head_value_dim;
+
+    const int key_dim = n_key_heads * head_key_dim;
+    const int value_dim = n_value_heads * head_value_dim;
+    const int conv_dim = 2 * key_dim + value_dim;
+    const size_t kvSize = (size_t)head_key_dim * head_value_dim;
+    float* state_h = state + (size_t)hv * kvSize;
+
+    const float a = a_log[hv];
+    const float dt_b = dt_bias[hv];
+
+    extern __shared__ float shmem[];
+    float* q_sh = shmem;
+    float* k_sh = q_sh + head_key_dim;
+
+    float s[HKD_CAP];
+    if (valid_v) {
+        for (int kk = 0; kk < head_key_dim; ++kk) {
+            s[kk] = state_h[(size_t)kk * head_value_dim + v_idx];
+        }
+    }
+
+    for (int t = 0; t < n; ++t) {
+        const float* row = conv_out + (size_t)t * (size_t)conv_dim;
+        const float* q_t = row + (size_t)hk * head_key_dim;
+        const float* k_t = row + (size_t)key_dim + (size_t)hk * head_key_dim;
+        const float* v_t = row + (size_t)(2 * key_dim) + (size_t)hv * head_value_dim;
+        float* out_t = out + (size_t)t * (size_t)value_dim + (size_t)hv * head_value_dim;
+
+        float q_sq = 0.0f;
+        float k_sq = 0.0f;
+        for (int i = lane; i < head_key_dim; i += 32) {
+            float qv = q_t[i];
+            float kv = k_t[i];
+            q_sh[i] = qv;
+            k_sh[i] = kv;
+            q_sq += qv * qv;
+            k_sq += kv * kv;
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            q_sq += __shfl_xor_sync(0xffffffffu, q_sq, off);
+            k_sq += __shfl_xor_sync(0xffffffffu, k_sq, off);
+        }
+        const float qs = rsqrtf(q_sq + 1e-6f);
+        const float ks = rsqrtf(k_sq + 1e-6f);
+        for (int i = lane; i < head_key_dim; i += 32) {
+            q_sh[i] *= qs;
+            k_sh[i] *= ks;
+        }
+        __syncwarp();
+
+        if (valid_v) {
+            const size_t t_hv = (size_t)t * (size_t)n_value_heads + (size_t)hv;
+            float dec, bet;
+            deltanet_decay_beta(a, delta_a[t_hv], dt_b, delta_b[t_hv], dec, bet);
+
+            float kvMem = 0.0f;
+            for (int kk = 0; kk < head_key_dim; ++kk) {
+                float sk = s[kk] * dec;
+                s[kk] = sk;
+                kvMem += sk * k_sh[kk];
+            }
+            const float delta = (v_t[v_idx] - kvMem) * bet;
+            float sum = 0.0f;
+            for (int kk = 0; kk < head_key_dim; ++kk) {
+                float sk = s[kk] + k_sh[kk] * delta;
+                s[kk] = sk;
+                sum += sk * q_sh[kk];
+            }
+            out_t[v_idx] = sum * scale;
+        }
+        __syncwarp();
+    }
+
+    if (valid_v) {
+        for (int kk = 0; kk < head_key_dim; ++kk) {
+            state_h[(size_t)kk * head_value_dim + v_idx] = s[kk];
+        }
+    }
+}
+
+extern "C" {
+
 int mantleCudaDeltaNetRecurrentF32(
     float* state,
     const float* q,
@@ -294,6 +458,23 @@ int mantleCudaDeltaNetRecurrentF32(
     int group_size,
     cudaStream_t stream
 ) {
+    if (head_key_dim <= 128) {
+        dim3 grid((unsigned)n_value_heads, (unsigned)((head_value_dim + 31) / 32));
+        if (head_key_dim <= 16) {
+            deltanet_recurrent_col_kernel<16><<<grid, 32, 0, stream>>>(
+                state, q, k_buf, v, a_log, delta_a, delta_b, dt_bias, out, scale,
+                head_key_dim, head_value_dim, n_value_heads, group_size);
+        } else if (head_key_dim <= 64) {
+            deltanet_recurrent_col_kernel<64><<<grid, 32, 0, stream>>>(
+                state, q, k_buf, v, a_log, delta_a, delta_b, dt_bias, out, scale,
+                head_key_dim, head_value_dim, n_value_heads, group_size);
+        } else {
+            deltanet_recurrent_col_kernel<128><<<grid, 32, 0, stream>>>(
+                state, q, k_buf, v, a_log, delta_a, delta_b, dt_bias, out, scale,
+                head_key_dim, head_value_dim, n_value_heads, group_size);
+        }
+        return cudaGetLastError();
+    }
     int blockSize = 128;
     if (head_value_dim >= 256) blockSize = 256;
     size_t shmemBytes = (size_t)(head_value_dim + 2) * sizeof(float);
@@ -340,6 +521,24 @@ int mantleCudaDeltaNetPrefillF32(
     int group_size,
     cudaStream_t stream
 ) {
+    if (head_key_dim <= 128) {
+        dim3 grid((unsigned)n_value_heads, (unsigned)((head_value_dim + 31) / 32));
+        size_t shmemBytes = (size_t)(2 * head_key_dim) * sizeof(float);
+        if (head_key_dim <= 16) {
+            deltanet_prefill_col_kernel<16><<<grid, 32, shmemBytes, stream>>>(
+                state, conv_out, a_log, delta_a, delta_b, dt_bias, out, scale,
+                n, head_key_dim, head_value_dim, n_value_heads, n_key_heads, group_size);
+        } else if (head_key_dim <= 64) {
+            deltanet_prefill_col_kernel<64><<<grid, 32, shmemBytes, stream>>>(
+                state, conv_out, a_log, delta_a, delta_b, dt_bias, out, scale,
+                n, head_key_dim, head_value_dim, n_value_heads, n_key_heads, group_size);
+        } else {
+            deltanet_prefill_col_kernel<128><<<grid, 32, shmemBytes, stream>>>(
+                state, conv_out, a_log, delta_a, delta_b, dt_bias, out, scale,
+                n, head_key_dim, head_value_dim, n_value_heads, n_key_heads, group_size);
+        }
+        return cudaGetLastError();
+    }
     int blockSize = 128;
     if (head_value_dim >= 256 || head_key_dim >= 256) blockSize = 256;
     size_t shmemBytes =
