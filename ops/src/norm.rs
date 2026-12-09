@@ -9,6 +9,7 @@
 //! f32.
 
 use crate::activations::GateActivation;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::cpu;
 
 /// BF16 to f32: the top 16 bits of the f32 pattern.
@@ -47,6 +48,14 @@ pub fn rms_norm(dst: &mut [f32], src: &[f32], weight: &[f32], eps: f32) {
         if f.avx2 && f.fma {
             // SAFETY: avx2 and fma were detected; lengths were checked above.
             unsafe { avx2::rms_norm(dst, src, weight, eps) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if cpu::features().neon {
+            // SAFETY: neon was detected; lengths were checked above.
+            unsafe { neon::rms_norm(dst, src, weight, eps) };
             return;
         }
     }
@@ -429,6 +438,57 @@ mod avx512 {
                     *dst.get_unchecked(i) * scale * *weight.get_unchecked(i);
                 i += 1;
             }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::scale_from_sum;
+    use core::arch::aarch64::*;
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn rms_norm(dst: &mut [f32], src: &[f32], weight: &[f32], eps: f32) {
+        let n = src.len();
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        // SAFETY: `src`, `dst`, and `weight` have equal length `n`.
+        unsafe {
+            while i + 8 <= n {
+                let x0 = vld1q_f32(src.as_ptr().add(i));
+                let x1 = vld1q_f32(src.as_ptr().add(i + 4));
+                acc0 = vfmaq_f32(acc0, x0, x0);
+                acc1 = vfmaq_f32(acc1, x1, x1);
+                i += 8;
+            }
+        }
+        let mut t = [0.0f32; 8];
+        // SAFETY: `t` holds eight f32s.
+        unsafe {
+            vst1q_f32(t.as_mut_ptr(), acc0);
+            vst1q_f32(t.as_mut_ptr().add(4), acc1);
+        }
+        let mut sum = t[0] + t[1] + t[2] + t[3] + t[4] + t[5] + t[6] + t[7];
+        while i < n {
+            sum += src[i] * src[i];
+            i += 1;
+        }
+        let scale = scale_from_sum(sum, n, eps);
+        let vs = vdupq_n_f32(scale);
+        let mut j = 0usize;
+        // SAFETY: `dst`, `src`, and `weight` have length `n`.
+        unsafe {
+            while j + 4 <= n {
+                let x = vld1q_f32(src.as_ptr().add(j));
+                let w = vld1q_f32(weight.as_ptr().add(j));
+                vst1q_f32(dst.as_mut_ptr().add(j), vmulq_f32(vmulq_f32(x, vs), w));
+                j += 4;
+            }
+        }
+        while j < n {
+            dst[j] = src[j] * scale * weight[j];
+            j += 1;
         }
     }
 }

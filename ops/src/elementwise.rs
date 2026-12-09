@@ -3,6 +3,7 @@
 //! `add_scaled` delegates to `add` at scale 1; otherwise the multiplication
 //! happens before the add.
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::cpu;
 
 /// `dst[i] += src[i]`.
@@ -23,6 +24,14 @@ pub fn add(dst: &mut [f32], src: &[f32]) {
         if f.avx2 {
             // SAFETY: avx2 was detected; `src` is at least `n` long.
             unsafe { avx2::add(dst, src) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if cpu::features().neon {
+            // SAFETY: neon was detected; `src` is at least `dst.len()` long.
+            unsafe { neon::add(dst, src) };
             return;
         }
     }
@@ -58,6 +67,14 @@ pub fn add_scaled(dst: &mut [f32], src: &[f32], scale: f32) {
         if f.avx2 {
             // SAFETY: avx2 was detected; `dst` is at least `src.len()` long.
             unsafe { avx2::add_scaled(dst, src, scale) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if cpu::features().neon {
+            // SAFETY: neon was detected; `dst` is at least `src.len()` long.
+            unsafe { neon::add_scaled(dst, src, scale) };
             return;
         }
     }
@@ -204,6 +221,50 @@ mod avx512 {
                 *dst.get_unchecked_mut(i) += *src.get_unchecked(i) * scale;
                 i += 1;
             }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use core::arch::aarch64::*;
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn add(dst: &mut [f32], src: &[f32]) {
+        let n = dst.len();
+        let mut i = 0usize;
+        // SAFETY: `src` is at least `n` long; every 4-float load/store is in bounds.
+        unsafe {
+            while i + 4 <= n {
+                let d = vld1q_f32(dst.as_ptr().add(i));
+                let s = vld1q_f32(src.as_ptr().add(i));
+                vst1q_f32(dst.as_mut_ptr().add(i), vaddq_f32(d, s));
+                i += 4;
+            }
+        }
+        while i < n {
+            dst[i] += src[i];
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn add_scaled(dst: &mut [f32], src: &[f32], scale: f32) {
+        let n = src.len();
+        let vs = vdupq_n_f32(scale);
+        let mut i = 0usize;
+        // SAFETY: `dst` is at least `n` long; every 4-float load/store is in bounds.
+        unsafe {
+            while i + 4 <= n {
+                let d = vld1q_f32(dst.as_ptr().add(i));
+                let s = vld1q_f32(src.as_ptr().add(i));
+                vst1q_f32(dst.as_mut_ptr().add(i), vfmaq_f32(d, s, vs));
+                i += 4;
+            }
+        }
+        while i < n {
+            dst[i] += src[i] * scale;
+            i += 1;
         }
     }
 }

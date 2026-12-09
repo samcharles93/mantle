@@ -9,6 +9,7 @@
 //! carry the same bits. The AVX2 path fuses `x0*s + x1*c`; the scalar path
 //! does not.
 
+#[cfg(target_arch = "x86_64")]
 use crate::cpu;
 
 /// Apply RoPE in place.

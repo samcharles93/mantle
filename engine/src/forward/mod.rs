@@ -5226,11 +5226,13 @@ struct MoeBatchScratch {
 }
 
 thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)]
     static MOE_BATCH_SCRATCH: std::cell::RefCell<MoeBatchScratch> =
         std::cell::RefCell::new(MoeBatchScratch::default());
     /// `x` split into the even and odd column halves, per thread, so a native
     /// `NVFP4` matvec deinterleaves the activations once per call rather than
     /// once per weight row.
+    #[allow(clippy::missing_const_for_thread_local)]
     static NVFP4_X_SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 

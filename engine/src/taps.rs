@@ -49,6 +49,7 @@ use mcf::SecondMoment;
 
 thread_local! {
     /// The recorder for this thread. `None` outside a session.
+    #[allow(clippy::missing_const_for_thread_local)]
     static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
 }
 

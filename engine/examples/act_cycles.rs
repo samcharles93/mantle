@@ -12,11 +12,14 @@ use std::time::Instant;
 use mantle_ops::fastmath::{gelu_vec, silu_vec};
 
 fn cycles() -> u64 {
+    #[cfg(target_arch = "x86_64")]
     // SAFETY: rdtsc is unprivileged, ordered here with lfence.
     unsafe {
         core::arch::x86_64::_mm_lfence();
         core::arch::x86_64::_rdtsc()
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    0
 }
 
 fn bench(label: &str, reps: usize, mut f: impl FnMut()) {

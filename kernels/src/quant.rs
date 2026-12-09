@@ -7,6 +7,7 @@
 //! Where AVX-VNNI is available, `vpdpwssd` replaces the sign-extend plus
 //! `vpmaddwd` plus add sequence; it is still exact integer arithmetic.
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::cpu;
 
 /// Elements sharing one scale in the quantized layouts.
@@ -562,6 +563,7 @@ pub struct Nq4Planes(Vec<u8>);
 /// Borrowed view of activation byte planes built by [`nq4_planes`] or
 /// [`fill_nq4_planes`] for the `vpdpbusd` `nq4` kernel.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub struct Nq4PlanesRef<'a>(&'a [u8]);
 
 impl Nq4Planes {
@@ -1021,6 +1023,14 @@ pub fn dot_blocks(q: &[i8], x: &[i16], out: &mut [i32]) {
         if f.avx2 {
             // SAFETY: avx2 detected; lengths checked above.
             unsafe { avx2::dot_blocks(q, x, out) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if cpu::features().neon {
+            // SAFETY: neon detected; lengths checked above.
+            unsafe { neon::dot_blocks(q, x, out) };
             return;
         }
     }
@@ -1546,6 +1556,44 @@ mod avx2 {
 /// AVX-512. The per-lane integer sums are the same as the AVX2 path, so the
 /// block dot stays bit-identical; it still needs a run on Zen 4/5 or a
 /// Sapphire Rapids part before it is trusted.
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use core::arch::aarch64::*;
+
+    /// NEON int8 * int16 block dot over 32-element blocks.
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dot_blocks(q: &[i8], x: &[i16], out: &mut [i32]) {
+        for (b, o) in out.iter_mut().enumerate() {
+            let base = b * super::BLOCK;
+            // SAFETY: caller verified `q` and `x` hold `out.len() * BLOCK`
+            // elements.
+            unsafe {
+                let qp = q.as_ptr().add(base);
+                let xp = x.as_ptr().add(base);
+                let q0 = vld1q_s8(qp);
+                let q1 = vld1q_s8(qp.add(16));
+                let x0 = vld1q_s16(xp);
+                let x1 = vld1q_s16(xp.add(8));
+                let x2 = vld1q_s16(xp.add(16));
+                let x3 = vld1q_s16(xp.add(24));
+                let mut acc = vmull_s16(vget_low_s16(vmovl_s8(vget_low_s8(q0))), vget_low_s16(x0));
+                acc = vmlal_high_s16(acc, vmovl_s8(vget_low_s8(q0)), x0);
+                acc = vmlal_s16(acc, vget_low_s16(vmovl_high_s8(q0)), vget_low_s16(x1));
+                acc = vmlal_high_s16(acc, vmovl_high_s8(q0), x1);
+                acc = vmlal_s16(
+                    acc,
+                    vget_low_s16(vmovl_s8(vget_low_s8(q1))),
+                    vget_low_s16(x2),
+                );
+                acc = vmlal_high_s16(acc, vmovl_s8(vget_low_s8(q1)), x2);
+                acc = vmlal_s16(acc, vget_low_s16(vmovl_high_s8(q1)), vget_low_s16(x3));
+                acc = vmlal_high_s16(acc, vmovl_high_s8(q1), x3);
+                *o = vaddvq_s32(acc);
+            }
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod avx512 {
     use core::arch::x86_64::*;
@@ -1919,6 +1967,7 @@ mod tests {
     /// none, so this is the check that will verify the top tier on Zen 4/5 or
     /// Sapphire Rapids. Integer blocks are exact, so it must match the scalar
     /// reference bit for bit.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn avx512_path_matches_scalar_when_present() {
         let f = super::cpu::features();

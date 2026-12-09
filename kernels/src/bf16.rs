@@ -3,6 +3,7 @@
 //! Preserves the exact arithmetic order: one accumulator per row, eight-lane
 //! FMA into it, lanes summed in order at the end, then a scalar tail.
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::cpu;
 
 /// BF16 to f32 is the top 16 bits of the f32 bit pattern. No rounding, no
@@ -44,6 +45,16 @@ pub fn matvec(dst: &mut [f32], raw: &[u16], stride: usize, cols: usize, x: &[f32
             // SAFETY: avx2 and fma were detected at runtime. Bounds are
             // checked above, so every row slice used below is in range.
             unsafe { avx2::matvec(dst, raw, stride, cols, x) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let f = cpu::features();
+        if f.neon {
+            // SAFETY: neon was detected at runtime. Bounds are checked above,
+            // so every row slice used below is in range.
+            unsafe { neon::matvec(dst, raw, stride, cols, x) };
             return;
         }
     }
@@ -180,6 +191,64 @@ mod avx2 {
                 let row = raw.get_unchecked(r * stride..r * stride + cols);
                 dst[r] = dot_row(row, cols, x);
                 r += 1;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use core::arch::aarch64::*;
+
+    /// Load four BF16 values and widen them to f32 lanes.
+    #[inline(always)]
+    unsafe fn bf16x4(p: *const u16) -> float32x4_t {
+        // SAFETY: the caller guarantees four readable BF16 elements at `p`.
+        unsafe {
+            let v = vld1_u16(p);
+            vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(v)))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn lane_sum2(v0: float32x4_t, v1: float32x4_t) -> f32 {
+        let mut t = [0.0f32; 8];
+        // SAFETY: `t` holds eight f32s; each store writes four.
+        unsafe {
+            vst1q_f32(t.as_mut_ptr(), v0);
+            vst1q_f32(t.as_mut_ptr().add(4), v1);
+        }
+        t[0] + t[1] + t[2] + t[3] + t[4] + t[5] + t[6] + t[7]
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn matvec(dst: &mut [f32], raw: &[u16], stride: usize, cols: usize, x: &[f32]) {
+        for (r, out) in dst.iter_mut().enumerate() {
+            let row = &raw[r * stride..r * stride + cols];
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let mut j = 0usize;
+            // SAFETY: `row` and `x` both have length `cols`, so each 8- or
+            // 4-element load stays inside bounds.
+            unsafe {
+                while j + 8 <= cols {
+                    let x0 = vld1q_f32(x.as_ptr().add(j));
+                    let x1 = vld1q_f32(x.as_ptr().add(j + 4));
+                    acc0 = vfmaq_f32(acc0, bf16x4(row.as_ptr().add(j)), x0);
+                    acc1 = vfmaq_f32(acc1, bf16x4(row.as_ptr().add(j + 4)), x1);
+                    j += 8;
+                }
+                if j + 4 <= cols {
+                    let x0 = vld1q_f32(x.as_ptr().add(j));
+                    acc0 = vfmaq_f32(acc0, bf16x4(row.as_ptr().add(j)), x0);
+                    j += 4;
+                }
+                let mut sum = lane_sum2(acc0, acc1);
+                while j < cols {
+                    sum += super::bf16_to_f32(row[j]) * x[j];
+                    j += 1;
+                }
+                *out = sum;
             }
         }
     }

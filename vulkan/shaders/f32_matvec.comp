@@ -1,0 +1,50 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+    uint stride;
+} params;
+
+layout(std430, binding = 0) readonly buffer Weights {
+    float w[];
+};
+
+layout(std430, binding = 1) readonly buffer Input {
+    float x[];
+};
+
+layout(std430, binding = 2) writeonly buffer Output {
+    float dst[];
+};
+
+shared float sdata[64];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= params.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * params.stride;
+
+    float sum = 0.0;
+    for (uint col = tid; col < params.cols; col += 64u) {
+        sum += w[base + col] * x[col];
+    }
+    sdata[tid] = sum;
+    barrier();
+
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        dst[row] = sdata[0];
+    }
+}

@@ -569,7 +569,8 @@ fn valid_packed4x8<'a>(w: &QuantMat<'a>) -> Option<Packed4x8Ref<'a>> {
 /// needs. Also guarantees `w.cols % 32 == 0` and blocks per row at most
 /// [`MAX_BLOCKS_PER_ROW`].
 pub fn can_batch_quant(w: &QuantMat<'_>) -> bool {
-    if !cpu::features().avx2
+    let f = cpu::features();
+    if !(f.avx2 || f.neon)
         || w.raw.is_empty()
         || !w.dtype.requires_aligned64()
         || w.dtype.is_uq()
@@ -579,7 +580,7 @@ pub fn can_batch_quant(w: &QuantMat<'_>) -> bool {
     }
     let blocks_per_row = w.cols / 32;
     if signed_weights(w).is_some() {
-        return blocks_per_row <= MAX_BLOCKS_PER_ROW;
+        return f.avx2 && blocks_per_row <= MAX_BLOCKS_PER_ROW;
     }
     is_packed4_dtype(w.dtype) && blocks_per_row <= MAX_BLOCKS_PER_ROW
 }
@@ -639,6 +640,7 @@ impl Needs {
 }
 
 /// Quantized activation tables read by the batched quantized kernels.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 struct ActivationTables {
     rows: QuantRows,
     q8_pair: Vec<i8>,
@@ -1075,9 +1077,9 @@ pub fn matvec_packed4_group<const N: usize>(
     }
     // One activation table only serves matrices of one shape and codec; a mixed
     // group (k4 beside gq4, say) is valid and runs one matrix at a time.
-    let uniform = w.iter().all(|m| m.cols == cols && m.dtype == w[0].dtype);
+    let _uniform = w.iter().all(|m| m.cols == cols && m.dtype == w[0].dtype);
     #[cfg(target_arch = "x86_64")]
-    if uniform && cpu::features().avx2 && cols.is_multiple_of(BLOCK) {
+    if _uniform && cpu::features().avx2 && cols.is_multiple_of(BLOCK) {
         let mut layouts: [Option<QuantLayout>; N] = [None; N];
         for (slot, m) in layouts.iter_mut().zip(&w) {
             *slot = Some(quant_layout(m.rows, m.cols, m.dtype, m.raw.len())?);
@@ -1115,6 +1117,47 @@ pub fn matvec_packed4_group<const N: usize>(
             unsafe {
                 packed_avx2_range(out, out.len(), &m, &tables, 1, r0, r0 + out.len(), layout);
             }
+        });
+        return Ok(());
+    }
+    #[cfg(target_arch = "aarch64")]
+    if _uniform && cpu::features().neon && cols.is_multiple_of(BLOCK) {
+        let mut layouts: [Option<QuantLayout>; N] = [None; N];
+        for (slot, m) in layouts.iter_mut().zip(&w) {
+            *slot = Some(quant_layout(m.rows, m.cols, m.dtype, m.raw.len())?);
+        }
+        let layouts: [QuantLayout; N] = layouts.map(|l| l.expect("filled above"));
+        let blocks = layouts[0].blocks_per_row;
+        let mut q_pair = vec![0i8; blocks * BLOCK];
+        let mut x_scales = vec![0.0f32; blocks];
+        quantize_activation_blocks(
+            x,
+            blocks,
+            &mut x_scales,
+            QuantOutputs {
+                q8_pair: Some(&mut q_pair),
+                ..Default::default()
+            },
+        );
+        let dotprod = cpu::features().dotprod;
+        let total: usize = dst.iter().map(|d| d.len()).sum();
+        if total.saturating_mul(cols) < parallel::MIN_WORK {
+            for ((out, m), layout) in dst.into_iter().zip(w).zip(&layouts) {
+                neon_packed4::matvec_range(out, m.raw, layout, &q_pair, &x_scales, 0, dotprod);
+            }
+            return Ok(());
+        }
+        parallel::init();
+        let threads = rayon::current_num_threads().max(1);
+        let per = total.div_ceil(threads * 4).max(8).next_multiple_of(8);
+        let mut jobs = Vec::with_capacity(total.div_ceil(per) + N);
+        for ((out, m), layout) in dst.into_iter().zip(w).zip(&layouts) {
+            for (i, chunk) in out.chunks_mut(per).enumerate() {
+                jobs.push((m.raw, *layout, chunk, i * per));
+            }
+        }
+        jobs.into_par_iter().for_each(|(raw, layout, out, r0)| {
+            neon_packed4::matvec_range(out, raw, &layout, &q_pair, &x_scales, r0, dotprod);
         });
         return Ok(());
     }
@@ -1175,9 +1218,474 @@ fn matvec_packed4_impl(
         }
         return Ok(());
     }
+    #[cfg(target_arch = "aarch64")]
+    if cpu::features().neon && w.cols.is_multiple_of(BLOCK) {
+        matvec_packed4_neon(dst, w, x, &layout, serial);
+        return Ok(());
+    }
     let _ = serial;
     matvec_packed4_scalar(dst, w, x, &layout);
     Ok(())
+}
+
+#[cfg(target_arch = "aarch64")]
+fn matvec_packed4_neon(
+    dst: &mut [f32],
+    w: &QuantMat<'_>,
+    x: &[f32],
+    layout: &QuantLayout,
+    serial: bool,
+) {
+    let blocks = layout.blocks_per_row;
+    let mut q_pair = vec![0i8; blocks * BLOCK];
+    let mut x_scales = vec![0.0f32; blocks];
+    quantize_activation_blocks(
+        x,
+        blocks,
+        &mut x_scales,
+        QuantOutputs {
+            q8_pair: Some(&mut q_pair),
+            ..Default::default()
+        },
+    );
+    let dotprod = cpu::features().dotprod;
+    let run_chunk = |rs: usize, out: &mut [f32]| {
+        neon_packed4::matvec_range(out, w.raw, layout, &q_pair, &x_scales, rs, dotprod);
+    };
+    if !serial && w.rows.saturating_mul(w.cols) >= parallel::MIN_WORK {
+        parallel::init();
+        let per = w
+            .rows
+            .div_ceil(rayon::current_num_threads() * 4)
+            .max(8)
+            .next_multiple_of(8);
+        dst.par_chunks_mut(per)
+            .enumerate()
+            .for_each(|(i, out)| run_chunk(i * per, out));
+    } else {
+        run_chunk(0, dst);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon_packed4 {
+    use super::{BLOCK, Family, QuantLayout, packed4_row_scales};
+    use core::arch::aarch64::*;
+    use mcf::fp16_to_f32;
+
+    #[inline(always)]
+    fn u16_le(bytes: &[u8], off: usize) -> u16 {
+        u16::from_le_bytes([bytes[off], bytes[off + 1]])
+    }
+
+    /// Unpack 16 packed-4 bytes into signed even/odd int8x16 lanes.
+    #[inline(always)]
+    unsafe fn unpack4(wp: *const u8) -> (int8x16_t, int8x16_t) {
+        // SAFETY: caller guarantees 16 readable bytes at `wp`.
+        unsafe {
+            let packed = vld1q_u8(wp);
+            let w_even = vshrq_n_s8::<4>(vreinterpretq_s8_u8(vshlq_n_u8::<4>(packed)));
+            let w_odd = vshrq_n_s8::<4>(vreinterpretq_s8_u8(packed));
+            (w_even, w_odd)
+        }
+    }
+
+    /// Unreduced 4-lane int32 dot product of 32 packed-4 weights against pair-ordered activations.
+    #[inline(always)]
+    unsafe fn dot_block_dotprod_v(wp: *const u8, q_even: int8x16_t, q_odd: int8x16_t) -> int32x4_t {
+        // SAFETY: caller guarantees 16 readable bytes at `wp` and `dotprod` enabled.
+        unsafe {
+            let (w_even, w_odd) = unpack4(wp);
+            let acc = vdotq_s32(vdupq_n_s32(0), w_even, q_even);
+            vdotq_s32(acc, w_odd, q_odd)
+        }
+    }
+
+    /// Unpack 16 packed-4 bytes in registers into signed even/odd int8x16 lanes
+    /// and dot against pair-ordered activations using `sdot`.
+    #[inline(always)]
+    unsafe fn dot_block_dotprod(wp: *const u8, q_even: int8x16_t, q_odd: int8x16_t) -> i32 {
+        // SAFETY: caller guarantees 16 readable bytes at `wp` and `dotprod` enabled.
+        unsafe { vaddvq_s32(dot_block_dotprod_v(wp, q_even, q_odd)) }
+    }
+
+    /// Baseline NEON fallback (no `dotprod`) for 16 packed-4 bytes.
+    #[inline(always)]
+    unsafe fn dot_block_neon(wp: *const u8, q_even: int8x16_t, q_odd: int8x16_t) -> i32 {
+        // SAFETY: caller guarantees 16 readable bytes at `wp` and `neon` enabled.
+        unsafe {
+            let packed = vld1q_u8(wp);
+            let w_even = vshrq_n_s8::<4>(vreinterpretq_s8_u8(vshlq_n_u8::<4>(packed)));
+            let w_odd = vshrq_n_s8::<4>(vreinterpretq_s8_u8(packed));
+            let p0 = vmull_s8(vget_low_s8(w_even), vget_low_s8(q_even));
+            let p1 = vmull_high_s8(w_even, q_even);
+            let p2 = vmull_s8(vget_low_s8(w_odd), vget_low_s8(q_odd));
+            let p3 = vmull_high_s8(w_odd, q_odd);
+            let s0 = vaddq_s16(p0, p1);
+            let s1 = vaddq_s16(p2, p3);
+            vaddvq_s32(vaddq_s32(vpaddlq_s16(s0), vpaddlq_s16(s1)))
+        }
+    }
+
+    pub fn matvec_range(
+        dst: &mut [f32],
+        raw: &[u8],
+        layout: &QuantLayout,
+        q_pair: &[i8],
+        x_scales: &[f32],
+        r0: usize,
+        dotprod: bool,
+    ) {
+        // SAFETY: `neon` (and `dotprod` when flag is set) were detected at runtime;
+        // payload and slice bounds were validated by `quant_layout` and callers.
+        unsafe {
+            if layout.family == Family::K {
+                if dotprod {
+                    k4_range_dotprod(dst, raw, layout, q_pair, x_scales, r0);
+                } else {
+                    k4_range_neon(dst, raw, layout, q_pair, x_scales, r0);
+                }
+            } else if dotprod {
+                generic_range_dotprod(dst, raw, layout, q_pair, x_scales, r0);
+            } else {
+                generic_range_neon(dst, raw, layout, q_pair, x_scales, r0);
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon,dotprod")]
+    unsafe fn k4_range_dotprod(
+        dst: &mut [f32],
+        raw: &[u8],
+        layout: &QuantLayout,
+        q_pair: &[i8],
+        x_scales: &[f32],
+        r0: usize,
+    ) {
+        let bpr = layout.blocks_per_row;
+        let sbpr = bpr.div_ceil(8);
+        let row_bytes = bpr * 16;
+        let scales = &raw[layout.scale_off..layout.scale_off + layout.scale_count * 2];
+        let subs = &raw[layout.sub_scale_off..layout.sub_scale_off + layout.sub_scale_count];
+        let data = &raw[layout.data_off..];
+        let mut i = 0usize;
+        // SAFETY: `quant_layout` verified all region sizes for `r0 + dst.len()` rows.
+        unsafe {
+            while i + 4 <= dst.len() {
+                let r = r0 + i;
+                let base0 = data.as_ptr().add(r * row_bytes);
+                let base1 = base0.add(row_bytes);
+                let base2 = base1.add(row_bytes);
+                let base3 = base2.add(row_bytes);
+                let sub0 = r * bpr;
+                let sub1 = (r + 1) * bpr;
+                let sub2 = (r + 2) * bpr;
+                let sub3 = (r + 3) * bpr;
+                let mut acc0 = 0.0f32;
+                let mut acc1 = 0.0f32;
+                let mut acc2 = 0.0f32;
+                let mut acc3 = 0.0f32;
+                for sb in 0..sbpr {
+                    let b0 = sb * 8;
+                    let b_end = (b0 + 8).min(bpr);
+                    let sup0 = fp16_to_f32(u16_le(scales, (r * sbpr + sb) * 2)) * (1.0 / 32.0);
+                    let sup1 =
+                        fp16_to_f32(u16_le(scales, ((r + 1) * sbpr + sb) * 2)) * (1.0 / 32.0);
+                    let sup2 =
+                        fp16_to_f32(u16_le(scales, ((r + 2) * sbpr + sb) * 2)) * (1.0 / 32.0);
+                    let sup3 =
+                        fp16_to_f32(u16_le(scales, ((r + 3) * sbpr + sb) * 2)) * (1.0 / 32.0);
+                    let mut s0 = 0.0f32;
+                    let mut s1 = 0.0f32;
+                    let mut s2 = 0.0f32;
+                    let mut s3 = 0.0f32;
+                    for b in b0..b_end {
+                        let qp = q_pair.as_ptr().add(b * BLOCK);
+                        let q_even = vld1q_s8(qp);
+                        let q_odd = vld1q_s8(qp.add(16));
+                        let xs = *x_scales.get_unchecked(b);
+                        let off = b * 16;
+                        let d0 = dot_block_dotprod(base0.add(off), q_even, q_odd) as f32;
+                        let d1 = dot_block_dotprod(base1.add(off), q_even, q_odd) as f32;
+                        let d2 = dot_block_dotprod(base2.add(off), q_even, q_odd) as f32;
+                        let d3 = dot_block_dotprod(base3.add(off), q_even, q_odd) as f32;
+                        let u0 = f32::from(*subs.get_unchecked(sub0 + b) & 0x3F);
+                        let u1 = f32::from(*subs.get_unchecked(sub1 + b) & 0x3F);
+                        let u2 = f32::from(*subs.get_unchecked(sub2 + b) & 0x3F);
+                        let u3 = f32::from(*subs.get_unchecked(sub3 + b) & 0x3F);
+                        s0 = (d0 * u0).mul_add(xs, s0);
+                        s1 = (d1 * u1).mul_add(xs, s1);
+                        s2 = (d2 * u2).mul_add(xs, s2);
+                        s3 = (d3 * u3).mul_add(xs, s3);
+                    }
+                    acc0 = s0.mul_add(sup0, acc0);
+                    acc1 = s1.mul_add(sup1, acc1);
+                    acc2 = s2.mul_add(sup2, acc2);
+                    acc3 = s3.mul_add(sup3, acc3);
+                }
+                dst[i] = acc0;
+                dst[i + 1] = acc1;
+                dst[i + 2] = acc2;
+                dst[i + 3] = acc3;
+                i += 4;
+            }
+            while i < dst.len() {
+                let r = r0 + i;
+                let base = data.as_ptr().add(r * row_bytes);
+                let sub = r * bpr;
+                let mut sum = 0.0f32;
+                let mut sup = 0.0f32;
+                for b in 0..bpr {
+                    if (b & 7) == 0 {
+                        sup = fp16_to_f32(u16_le(scales, (r * sbpr + (b >> 3)) * 2)) * (1.0 / 32.0);
+                    }
+                    let qp = q_pair.as_ptr().add(b * BLOCK);
+                    let d = dot_block_dotprod(base.add(b * 16), vld1q_s8(qp), vld1q_s8(qp.add(16)))
+                        as f32;
+                    sum += d * (sup * f32::from(subs[sub + b] & 0x3F) * x_scales[b]);
+                }
+                dst[i] = sum;
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn k4_range_neon(
+        dst: &mut [f32],
+        raw: &[u8],
+        layout: &QuantLayout,
+        q_pair: &[i8],
+        x_scales: &[f32],
+        r0: usize,
+    ) {
+        let bpr = layout.blocks_per_row;
+        let sbpr = bpr.div_ceil(8);
+        let row_bytes = bpr * 16;
+        let scales = &raw[layout.scale_off..layout.scale_off + layout.scale_count * 2];
+        let subs = &raw[layout.sub_scale_off..layout.sub_scale_off + layout.sub_scale_count];
+        let data = &raw[layout.data_off..];
+        // SAFETY: `quant_layout` verified all region sizes for `r0 + dst.len()` rows.
+        unsafe {
+            for (i, out) in dst.iter_mut().enumerate() {
+                let r = r0 + i;
+                let base = data.as_ptr().add(r * row_bytes);
+                let sub = r * bpr;
+                let mut sum = 0.0f32;
+                let mut sup = 0.0f32;
+                for b in 0..bpr {
+                    if (b & 7) == 0 {
+                        sup = fp16_to_f32(u16_le(scales, (r * sbpr + (b >> 3)) * 2)) * (1.0 / 32.0);
+                    }
+                    let qp = q_pair.as_ptr().add(b * BLOCK);
+                    let d =
+                        dot_block_neon(base.add(b * 16), vld1q_s8(qp), vld1q_s8(qp.add(16))) as f32;
+                    sum += d * (sup * f32::from(subs[sub + b] & 0x3F) * x_scales[b]);
+                }
+                *out = sum;
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn generic_range_with<F>(
+        dst: &mut [f32],
+        raw: &[u8],
+        layout: &QuantLayout,
+        q_pair: &[i8],
+        x_scales: &[f32],
+        r0: usize,
+        mut dot_block: F,
+    ) where
+        F: FnMut(*const u8, int8x16_t, int8x16_t) -> i32,
+    {
+        let bpr = layout.blocks_per_row;
+        let row_bytes = bpr * 16;
+        let data = &raw[layout.data_off..];
+        let mut w_scales = vec![0.0f32; bpr];
+        // SAFETY: `quant_layout` verified all region sizes for `r0 + dst.len()` rows.
+        unsafe {
+            for (i, out) in dst.iter_mut().enumerate() {
+                let r = r0 + i;
+                packed4_row_scales(layout, raw, r, &mut w_scales);
+                let base = data.as_ptr().add(r * row_bytes);
+                let mut sum = 0.0f32;
+                for b in 0..bpr {
+                    let qp = q_pair.as_ptr().add(b * BLOCK);
+                    let d = dot_block(base.add(b * 16), vld1q_s8(qp), vld1q_s8(qp.add(16))) as f32;
+                    sum += d * (w_scales[b] * x_scales[b]);
+                }
+                *out = sum;
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon,dotprod")]
+    unsafe fn generic_range_dotprod(
+        dst: &mut [f32],
+        raw: &[u8],
+        layout: &QuantLayout,
+        q_pair: &[i8],
+        x_scales: &[f32],
+        r0: usize,
+    ) {
+        // SAFETY: `dotprod` enabled by `target_feature`; bounds checked by caller.
+        unsafe {
+            generic_range_with(dst, raw, layout, q_pair, x_scales, r0, |wp, qe, qo| {
+                dot_block_dotprod(wp, qe, qo)
+            });
+        }
+    }
+
+    /// Batched prefill GEMM over rows `[i0, i1)` and `n` tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmat_range(
+        dst: &mut [f32],
+        ld: usize,
+        raw: &[u8],
+        layout: &QuantLayout,
+        q_pair: &[i8],
+        x_scales: &[f32],
+        n: usize,
+        i0: usize,
+        i1: usize,
+        dotprod: bool,
+    ) {
+        let width = i1 - i0;
+        let bpr = layout.blocks_per_row;
+        let stride_q = bpr * BLOCK;
+        let mut tok = 0usize;
+        if layout.family == Family::K && dotprod {
+            while tok + 4 <= n {
+                // SAFETY: `dotprod` detected; `q_pair` and `x_scales` hold `n` tokens
+                // and `dst` holds `n * ld` outputs.
+                unsafe {
+                    k4_tile4_dotprod(dst, ld, raw, layout, q_pair, x_scales, tok, i0, width);
+                }
+                tok += 4;
+            }
+        }
+        while tok < n {
+            matvec_range(
+                &mut dst[tok * ld..tok * ld + width],
+                raw,
+                layout,
+                &q_pair[tok * stride_q..(tok + 1) * stride_q],
+                &x_scales[tok * bpr..(tok + 1) * bpr],
+                i0,
+                dotprod,
+            );
+            tok += 1;
+        }
+    }
+
+    /// 4-token tile for `Family::K` prefill: unpacks each weight block once
+    /// and dots it against four activation tokens.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon,dotprod")]
+    unsafe fn k4_tile4_dotprod(
+        dst: &mut [f32],
+        ld: usize,
+        raw: &[u8],
+        layout: &QuantLayout,
+        q_pair: &[i8],
+        x_scales: &[f32],
+        tok0: usize,
+        i0: usize,
+        width: usize,
+    ) {
+        let bpr = layout.blocks_per_row;
+        let sbpr = bpr.div_ceil(8);
+        let row_bytes = bpr * 16;
+        let stride_q = bpr * BLOCK;
+        let scales = &raw[layout.scale_off..layout.scale_off + layout.scale_count * 2];
+        let subs = &raw[layout.sub_scale_off..layout.sub_scale_off + layout.sub_scale_count];
+        let data = &raw[layout.data_off..];
+        let q0_base = q_pair.as_ptr().wrapping_add(tok0 * stride_q);
+        let q1_base = q0_base.wrapping_add(stride_q);
+        let q2_base = q1_base.wrapping_add(stride_q);
+        let q3_base = q2_base.wrapping_add(stride_q);
+        let xs0 = &x_scales[tok0 * bpr..(tok0 + 1) * bpr];
+        let xs1 = &x_scales[(tok0 + 1) * bpr..(tok0 + 2) * bpr];
+        let xs2 = &x_scales[(tok0 + 2) * bpr..(tok0 + 3) * bpr];
+        let xs3 = &x_scales[(tok0 + 3) * bpr..(tok0 + 4) * bpr];
+        // SAFETY: caller verified `tok0 + 4 <= n`, `i0 + width <= rows`, and
+        // `quant_layout` validated all weight slices.
+        unsafe {
+            for col in 0..width {
+                let r = i0 + col;
+                let wbase = data.as_ptr().add(r * row_bytes);
+                let sub_base = r * bpr;
+                let mut acc0 = 0.0f32;
+                let mut acc1 = 0.0f32;
+                let mut acc2 = 0.0f32;
+                let mut acc3 = 0.0f32;
+                for sb in 0..sbpr {
+                    let b0 = sb * 8;
+                    let b_end = (b0 + 8).min(bpr);
+                    let sup = fp16_to_f32(u16_le(scales, (r * sbpr + sb) * 2)) * (1.0 / 32.0);
+                    let mut s0 = 0.0f32;
+                    let mut s1 = 0.0f32;
+                    let mut s2 = 0.0f32;
+                    let mut s3 = 0.0f32;
+                    for b in b0..b_end {
+                        let (w_even, w_odd) = unpack4(wbase.add(b * 16));
+                        let qoff = b * BLOCK;
+                        let d0 = vaddvq_s32(vdotq_s32(
+                            vdotq_s32(vdupq_n_s32(0), w_even, vld1q_s8(q0_base.add(qoff))),
+                            w_odd,
+                            vld1q_s8(q0_base.add(qoff + 16)),
+                        )) as f32;
+                        let d1 = vaddvq_s32(vdotq_s32(
+                            vdotq_s32(vdupq_n_s32(0), w_even, vld1q_s8(q1_base.add(qoff))),
+                            w_odd,
+                            vld1q_s8(q1_base.add(qoff + 16)),
+                        )) as f32;
+                        let d2 = vaddvq_s32(vdotq_s32(
+                            vdotq_s32(vdupq_n_s32(0), w_even, vld1q_s8(q2_base.add(qoff))),
+                            w_odd,
+                            vld1q_s8(q2_base.add(qoff + 16)),
+                        )) as f32;
+                        let d3 = vaddvq_s32(vdotq_s32(
+                            vdotq_s32(vdupq_n_s32(0), w_even, vld1q_s8(q3_base.add(qoff))),
+                            w_odd,
+                            vld1q_s8(q3_base.add(qoff + 16)),
+                        )) as f32;
+                        let u = f32::from(*subs.get_unchecked(sub_base + b) & 0x3F);
+                        s0 = (d0 * u).mul_add(*xs0.get_unchecked(b), s0);
+                        s1 = (d1 * u).mul_add(*xs1.get_unchecked(b), s1);
+                        s2 = (d2 * u).mul_add(*xs2.get_unchecked(b), s2);
+                        s3 = (d3 * u).mul_add(*xs3.get_unchecked(b), s3);
+                    }
+                    acc0 = s0.mul_add(sup, acc0);
+                    acc1 = s1.mul_add(sup, acc1);
+                    acc2 = s2.mul_add(sup, acc2);
+                    acc3 = s3.mul_add(sup, acc3);
+                }
+                dst[tok0 * ld + col] = acc0;
+                dst[(tok0 + 1) * ld + col] = acc1;
+                dst[(tok0 + 2) * ld + col] = acc2;
+                dst[(tok0 + 3) * ld + col] = acc3;
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn generic_range_neon(
+        dst: &mut [f32],
+        raw: &[u8],
+        layout: &QuantLayout,
+        q_pair: &[i8],
+        x_scales: &[f32],
+        r0: usize,
+    ) {
+        // SAFETY: `neon` enabled by `target_feature`; bounds checked by caller.
+        unsafe {
+            generic_range_with(dst, raw, layout, q_pair, x_scales, r0, |wp, qe, qo| {
+                dot_block_neon(wp, qe, qo)
+            });
+        }
+    }
 }
 
 fn matvec_packed4_scalar(dst: &mut [f32], w: &QuantMat<'_>, x: &[f32], layout: &QuantLayout) {
@@ -1334,7 +1842,7 @@ fn matmat_quant_range(
         cached_range(dst, ld, &t.rows, weights, n, blocks, i0, i1);
         return;
     }
-    let layout = match quant_layout(w.rows, w.cols, w.dtype, w.raw.len()) {
+    let _layout = match quant_layout(w.rows, w.cols, w.dtype, w.raw.len()) {
         Ok(layout) => layout,
         Err(err) => panic!("{err}"),
     };
@@ -1344,14 +1852,32 @@ fn matmat_quant_range(
             // SAFETY: `can_batch_quant` has established AVX2 and a packed
             // 4-bit layout; the kernels bounds-check their own slices.
             unsafe {
-                packed_avx2_range(dst, ld, w, t, n, i0, i1, &layout);
+                packed_avx2_range(dst, ld, w, t, n, i0, i1, &_layout);
             }
             return;
         }
     }
-    // `can_batch_quant` requires AVX2 for packed weights, so this is only
-    // reached on a host where the public entry point already panicked.
-    unreachable!("packed quant kernels require AVX2");
+    #[cfg(target_arch = "aarch64")]
+    {
+        if cpu::features().neon {
+            neon_packed4::matmat_range(
+                dst,
+                ld,
+                w.raw,
+                &_layout,
+                &t.q8_pair,
+                &t.rows.scales,
+                n,
+                i0,
+                i1,
+                cpu::features().dotprod,
+            );
+            return;
+        }
+    }
+    // `can_batch_quant` requires AVX2 or NEON for packed weights, so this is
+    // only reached on a host where the public entry point already panicked.
+    unreachable!("packed quant kernels require AVX2 or NEON");
 }
 
 /// Cached int8 path over the element-order int8 cache.
@@ -1381,6 +1907,7 @@ fn cached_range(
     // Scratch for widened f16 scales or decoded rows; unused for cached int8.
     let mut sbuf0 = vec![0.0f32; blocks];
     let mut sbuf1 = vec![0.0f32; blocks];
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut, unused_variables))]
     let (mut dec_qbuf, mut dec_sbuf) = match weights {
         SignedWeights::Int8(_) => (Vec::new(), Vec::new()),
         SignedWeights::K6(_) | SignedWeights::Nq4(_) | SignedWeights::Tq(_) => {
@@ -1573,6 +2100,7 @@ fn single_row_fold(
 /// because it dominates the small-batch repacked kernel. The scalar arm is
 /// bit-identical except for the sign of a zero (which a fresh float sum cannot
 /// observe).
+#[cfg(target_arch = "x86_64")]
 fn packed4_group_weight_scales(
     layout: &QuantLayout,
     raw: &[u8],
@@ -3375,6 +3903,7 @@ mod tests {
     // The repacked AVX2 kernels are not reached on an AVX-VNNI host (the VNNI
     // sibling wins the dispatch), so check both against a scalar reference.
 
+    #[cfg(target_arch = "x86_64")]
     fn pattern_bytes(len: usize, seed: u32) -> Vec<u8> {
         (0..len)
             .map(|i| ((i as u32).wrapping_mul(37).wrapping_add(seed) & 0xFF) as u8)
@@ -3382,6 +3911,7 @@ mod tests {
     }
 
     /// Signed 4-bit code `col` of row `j` in repacked block `b`.
+    #[cfg(target_arch = "x86_64")]
     fn repacked_w(wd: &[u8], b: usize, col: usize, j: usize) -> i32 {
         let byte = wd[b * 128 + (col / 8) * 32 + j * 4 + (col % 4)];
         let u = if col % 8 < 4 { byte & 0x0F } else { byte >> 4 };
@@ -3389,11 +3919,13 @@ mod tests {
     }
 
     /// Activation byte `col` of quad row `m` in block `b`.
+    #[cfg(target_arch = "x86_64")]
     fn quad_x(xq: &[i32], b: usize, col: usize, m: usize) -> i32 {
         let v = xq[b * 32 + 4 * (col / 4) + m] as u32;
         (((v >> (8 * (col % 4))) & 0xFF) as u8 as i8) as i32
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn scalar_8x4(wd: &[u8], ws: &[f32], xq: &[i32], xm: &[u32], bpr: usize) -> [f32; 32] {
         let mut out = [0.0f32; 32];
         for b in 0..bpr {
@@ -3412,6 +3944,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn scalar_8x2(wd: &[u8], ws: &[f32], xp: &[i32], xm: &[u32], bpr: usize) -> [f32; 16] {
         let mut out = [0.0f32; 16];
         for b in 0..bpr {
@@ -3432,6 +3965,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn scalar_8x1(wd: &[u8], ws: &[f32], xr: &[i32], xm: &[u32], bpr: usize) -> [f32; 8] {
         let mut out = [0.0f32; 8];
         for b in 0..bpr {
@@ -3450,6 +3984,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn repacked_avx2_and_vnni_match_scalar() {
         let f = cpu::features();

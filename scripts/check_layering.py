@@ -142,11 +142,11 @@ def main() -> int:
         for stale in FOLDED & deps:
             violations.append(f"{name} depends on the folded crate {stale}")
 
-    # The workspace manifest must keep the device crate out, and that crate must
-    # still be the only thing `mantle-app` reaches it through.
+    # The workspace manifest must keep the device crates out, and `mantle-app`
+    # must reach them only through optional backend features.
     workspace_manifest = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
-    if 'exclude = ["cuda"]' not in workspace_manifest:
-        violations.append('Cargo.toml must keep `exclude = ["cuda"]`')
+    if 'exclude = ["cuda", "vulkan"]' not in workspace_manifest:
+        violations.append('Cargo.toml must keep `exclude = ["cuda", "vulkan"]`')
 
     cuda = cargo_metadata(ROOT / "cuda" / "Cargo.toml")
     cuda_names = workspace_names(cuda)

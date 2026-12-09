@@ -129,7 +129,8 @@ pub fn quantize_activation_blocks(
         assert!(out.len() >= blocks, "bias buffer too short");
     }
 
-    let full = if cpu::features().avx2 {
+    let f = cpu::features();
+    let full = if f.avx2 || f.neon {
         blocks.min(x.len() / BLOCK)
     } else {
         0
@@ -137,12 +138,25 @@ pub fn quantize_activation_blocks(
     let mut q = [0i8; BLOCK];
     #[cfg(target_arch = "x86_64")]
     {
-        if full > 0 {
+        if full > 0 && f.avx2 {
             // SAFETY: avx2 was detected above; each call reads exactly one
             // 32-element block from `x` and writes 32 int8 values.
             unsafe {
                 for b in 0..full {
                     scales[b] = avx2::quantize_block(&x[b * BLOCK..(b + 1) * BLOCK], &mut q);
+                    write_block(&mut w, b, &q);
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if full > 0 && f.neon {
+            // SAFETY: neon was detected above; each call reads exactly one
+            // 32-element block from `x` and writes 32 int8 values.
+            unsafe {
+                for b in 0..full {
+                    scales[b] = neon::quantize_block(&x[b * BLOCK..(b + 1) * BLOCK], &mut q);
                     write_block(&mut w, b, &q);
                 }
             }
@@ -259,6 +273,53 @@ mod avx2 {
                     q[chunk * 8 + lane] = v as i8;
                 }
             }
+            scale_out
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::{BLOCK, QUANT_ACT_MAX_ABS};
+    use core::arch::aarch64::*;
+
+    /// Quantizes one full 32-element block using NEON `frinta` (round half away
+    /// from zero) and returns its scale.
+    #[target_feature(enable = "neon")]
+    pub unsafe fn quantize_block(x: &[f32], q: &mut [i8; BLOCK]) -> f32 {
+        let x = &x[..BLOCK];
+        // SAFETY: `x` is 32 f32s and `q` is 32 i8s.
+        unsafe {
+            let mut max_vec = vdupq_n_f32(0.0);
+            for chunk in 0..8 {
+                let v = vld1q_f32(x.as_ptr().add(chunk * 4));
+                max_vec = vmaxq_f32(max_vec, vabsq_f32(v));
+            }
+            let max_abs = vmaxvq_f32(max_vec);
+            if max_abs == 0.0 {
+                q.fill(0);
+                return 0.0;
+            }
+            let scale_out = max_abs / QUANT_ACT_MAX_ABS as f32;
+            let inv = vdupq_n_f32(1.0 / scale_out);
+            let lo = vdupq_n_f32(-(QUANT_ACT_MAX_ABS as f32));
+            let hi = vdupq_n_f32(QUANT_ACT_MAX_ABS as f32);
+
+            let quant4 = |offset: usize| -> int16x4_t {
+                let v = vld1q_f32(x.as_ptr().add(offset));
+                let scaled = vmulq_f32(v, inv);
+                let clamped = vminq_f32(vmaxq_f32(vrndaq_f32(scaled), lo), hi);
+                vqmovn_s32(vcvtq_s32_f32(clamped))
+            };
+            let p0 = vcombine_s16(quant4(0), quant4(4));
+            let p1 = vcombine_s16(quant4(8), quant4(12));
+            let p2 = vcombine_s16(quant4(16), quant4(20));
+            let p3 = vcombine_s16(quant4(24), quant4(28));
+            vst1q_s8(q.as_mut_ptr(), vcombine_s8(vqmovn_s16(p0), vqmovn_s16(p1)));
+            vst1q_s8(
+                q.as_mut_ptr().add(16),
+                vcombine_s8(vqmovn_s16(p2), vqmovn_s16(p3)),
+            );
             scale_out
         }
     }

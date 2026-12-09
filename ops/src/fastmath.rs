@@ -8,6 +8,7 @@
 //! exponent uses round-half-to-even (`VROUNDPS`), and the polynomial is the
 //! same five-term expansion. Both are kept because either can reach an output.
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::cpu;
 
 /// Conversion matching amd64 `CVTTSS2SI`: out-of-range and NaN inputs yield
@@ -104,6 +105,13 @@ pub fn fast_exp_vec(dst: &mut [f32], src: &[f32]) {
             i = unsafe { avx2::fast_exp_chunks(dst, src) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if cpu::features().neon {
+            // SAFETY: NEON was detected and both slices are `n` long.
+            i = unsafe { neon::fast_exp_chunks(dst, src) };
+        }
+    }
     while i < n {
         dst[i] = fast_exp_lane(src[i]);
         i += 1;
@@ -120,6 +128,13 @@ pub fn sigmoid_vec(dst: &mut [f32], src: &[f32]) {
         if cpu::features().avx2 {
             // SAFETY: AVX2 was detected and both slices are `n` long.
             i = unsafe { avx2::sigmoid_chunks(dst, src) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if cpu::features().neon {
+            // SAFETY: NEON was detected and both slices are `n` long.
+            i = unsafe { neon::sigmoid_chunks(dst, src) };
         }
     }
     while i < n {
@@ -140,6 +155,13 @@ pub fn silu_vec(dst: &mut [f32], src: &[f32]) {
             i = unsafe { avx2::silu_chunks(dst, src) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if cpu::features().neon {
+            // SAFETY: NEON was detected and both slices are `n` long.
+            i = unsafe { neon::silu_chunks(dst, src) };
+        }
+    }
     while i < n {
         dst[i] = crate::activations::silu(src[i]);
         i += 1;
@@ -156,6 +178,13 @@ pub fn gelu_vec(dst: &mut [f32], src: &[f32]) {
         if cpu::features().avx2 {
             // SAFETY: AVX2 was detected and both slices are `n` long.
             i = unsafe { avx2::gelu_chunks(dst, src) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if cpu::features().neon {
+            // SAFETY: NEON was detected and both slices are `n` long.
+            i = unsafe { neon::gelu_chunks(dst, src) };
         }
     }
     while i < n {
@@ -315,6 +344,109 @@ mod avx2 {
             }
         }
         i
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use core::arch::aarch64::*;
+
+    #[inline(always)]
+    unsafe fn fast_exp4(x: float32x4_t) -> float32x4_t {
+        // SAFETY: pure register work; the caller holds a NEON context.
+        unsafe {
+            let ln2 = vdupq_n_f32(f32::from_bits(0x3f317218));
+            let ln2_inv = vdupq_n_f32(f32::from_bits(0x3fb8aa3b));
+            let max_val = vdupq_n_f32(88.0);
+            let min_val = vdupq_n_f32(-88.0);
+            let one = vdupq_n_f32(1.0);
+            let c2 = vdupq_n_f32(0.5);
+            let c3 = vdupq_n_f32(f32::from_bits(0x3e2aaaab));
+            let c4 = vdupq_n_f32(f32::from_bits(0x3d2aaaab));
+            let c5 = vdupq_n_f32(f32::from_bits(0x3c088888));
+
+            let x = vminq_f32(vmaxq_f32(x, min_val), max_val);
+            let k = vcvtq_s32_f32(vrndnq_f32(vmulq_f32(x, ln2_inv)));
+            let kf = vcvtq_f32_s32(k);
+            let r = vsubq_f32(x, vmulq_f32(kf, ln2));
+            let r2 = vmulq_f32(r, r);
+            let r3 = vmulq_f32(r2, r);
+            let r4 = vmulq_f32(r2, r2);
+            let r5 = vmulq_f32(r4, r);
+
+            let mut poly = vaddq_f32(one, r);
+            poly = vaddq_f32(poly, vmulq_f32(r2, c2));
+            poly = vaddq_f32(poly, vmulq_f32(r3, c3));
+            poly = vaddq_f32(poly, vmulq_f32(r4, c4));
+            poly = vaddq_f32(poly, vmulq_f32(r5, c5));
+
+            let exp = vshlq_n_s32::<23>(vaddq_s32(k, vdupq_n_s32(127)));
+            vmulq_f32(poly, vreinterpretq_f32_s32(exp))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn sigmoid4(x: float32x4_t) -> float32x4_t {
+        // SAFETY: pure register work; the caller holds a NEON context.
+        unsafe {
+            let one = vdupq_n_f32(1.0);
+            let e = fast_exp4(vnegq_f32(x));
+            vdivq_f32(one, vaddq_f32(one, e))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn apply_chunks<F>(dst: &mut [f32], src: &[f32], mut op: F) -> usize
+    where
+        F: FnMut(float32x4_t) -> float32x4_t,
+    {
+        let n = src.len();
+        let mut i = 0usize;
+        // SAFETY: `dst` and `src` have equal length `n`; 4-float accesses stay in bounds.
+        unsafe {
+            while i + 4 <= n {
+                let x = vld1q_f32(src.as_ptr().add(i));
+                vst1q_f32(dst.as_mut_ptr().add(i), op(x));
+                i += 4;
+            }
+        }
+        i
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn fast_exp_chunks(dst: &mut [f32], src: &[f32]) -> usize {
+        // SAFETY: NEON enabled by `target_feature`.
+        unsafe { apply_chunks(dst, src, |x| fast_exp4(x)) }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn sigmoid_chunks(dst: &mut [f32], src: &[f32]) -> usize {
+        // SAFETY: NEON enabled by `target_feature`.
+        unsafe { apply_chunks(dst, src, |x| sigmoid4(x)) }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn silu_chunks(dst: &mut [f32], src: &[f32]) -> usize {
+        // SAFETY: NEON enabled by `target_feature`.
+        unsafe { apply_chunks(dst, src, |x| vmulq_f32(x, sigmoid4(x))) }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn gelu_chunks(dst: &mut [f32], src: &[f32]) -> usize {
+        let sqrt2_over_pi = vdupq_n_f32(f32::from_bits(0x3f4c422a));
+        let coeff = vdupq_n_f32(f32::from_bits(0x3d372713));
+        let half = vdupq_n_f32(0.5);
+        let one = vdupq_n_f32(1.0);
+        let two = vdupq_n_f32(2.0);
+        // SAFETY: NEON enabled by `target_feature`.
+        unsafe {
+            apply_chunks(dst, src, |x| {
+                let x3 = vmulq_f32(vmulq_f32(x, x), x);
+                let inner = vmulq_f32(sqrt2_over_pi, vaddq_f32(x, vmulq_f32(coeff, x3)));
+                let tanh_approx = vsubq_f32(vmulq_f32(sigmoid4(vmulq_f32(inner, two)), two), one);
+                vmulq_f32(vmulq_f32(half, x), vaddq_f32(one, tanh_approx))
+            })
+        }
     }
 }
 
