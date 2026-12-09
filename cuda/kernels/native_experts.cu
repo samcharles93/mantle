@@ -42,16 +42,43 @@ __device__ __forceinline__ void ne_decode_u32_4(uint32_t p16, float &w0, float &
   w3 = f23.y;
 }
 
+__device__ __constant__ uint32_t NE_E4M3_BITS[256] = {
+    0x00000000u, 0x3B000000u, 0x3B800000u, 0x3BC00000u, 0x3C000000u, 0x3C200000u, 0x3C400000u, 0x3C600000u,
+    0x3C800000u, 0x3C900000u, 0x3CA00000u, 0x3CB00000u, 0x3CC00000u, 0x3CD00000u, 0x3CE00000u, 0x3CF00000u,
+    0x3D000000u, 0x3D100000u, 0x3D200000u, 0x3D300000u, 0x3D400000u, 0x3D500000u, 0x3D600000u, 0x3D700000u,
+    0x3D800000u, 0x3D900000u, 0x3DA00000u, 0x3DB00000u, 0x3DC00000u, 0x3DD00000u, 0x3DE00000u, 0x3DF00000u,
+    0x3E000000u, 0x3E100000u, 0x3E200000u, 0x3E300000u, 0x3E400000u, 0x3E500000u, 0x3E600000u, 0x3E700000u,
+    0x3E800000u, 0x3E900000u, 0x3EA00000u, 0x3EB00000u, 0x3EC00000u, 0x3ED00000u, 0x3EE00000u, 0x3EF00000u,
+    0x3F000000u, 0x3F100000u, 0x3F200000u, 0x3F300000u, 0x3F400000u, 0x3F500000u, 0x3F600000u, 0x3F700000u,
+    0x3F800000u, 0x3F900000u, 0x3FA00000u, 0x3FB00000u, 0x3FC00000u, 0x3FD00000u, 0x3FE00000u, 0x3FF00000u,
+    0x40000000u, 0x40100000u, 0x40200000u, 0x40300000u, 0x40400000u, 0x40500000u, 0x40600000u, 0x40700000u,
+    0x40800000u, 0x40900000u, 0x40A00000u, 0x40B00000u, 0x40C00000u, 0x40D00000u, 0x40E00000u, 0x40F00000u,
+    0x41000000u, 0x41100000u, 0x41200000u, 0x41300000u, 0x41400000u, 0x41500000u, 0x41600000u, 0x41700000u,
+    0x41800000u, 0x41900000u, 0x41A00000u, 0x41B00000u, 0x41C00000u, 0x41D00000u, 0x41E00000u, 0x41F00000u,
+    0x42000000u, 0x42100000u, 0x42200000u, 0x42300000u, 0x42400000u, 0x42500000u, 0x42600000u, 0x42700000u,
+    0x42800000u, 0x42900000u, 0x42A00000u, 0x42B00000u, 0x42C00000u, 0x42D00000u, 0x42E00000u, 0x42F00000u,
+    0x43000000u, 0x43100000u, 0x43200000u, 0x43300000u, 0x43400000u, 0x43500000u, 0x43600000u, 0x43700000u,
+    0x43800000u, 0x43900000u, 0x43A00000u, 0x43B00000u, 0x43C00000u, 0x43D00000u, 0x43E00000u, 0x7FC00000u,
+    0x80000000u, 0xBB000000u, 0xBB800000u, 0xBBC00000u, 0xBC000000u, 0xBC200000u, 0xBC400000u, 0xBC600000u,
+    0xBC800000u, 0xBC900000u, 0xBCA00000u, 0xBCB00000u, 0xBCC00000u, 0xBCD00000u, 0xBCE00000u, 0xBCF00000u,
+    0xBD000000u, 0xBD100000u, 0xBD200000u, 0xBD300000u, 0xBD400000u, 0xBD500000u, 0xBD600000u, 0xBD700000u,
+    0xBD800000u, 0xBD900000u, 0xBDA00000u, 0xBDB00000u, 0xBDC00000u, 0xBDD00000u, 0xBDE00000u, 0xBDF00000u,
+    0xBE000000u, 0xBE100000u, 0xBE200000u, 0xBE300000u, 0xBE400000u, 0xBE500000u, 0xBE600000u, 0xBE700000u,
+    0xBE800000u, 0xBE900000u, 0xBEA00000u, 0xBEB00000u, 0xBEC00000u, 0xBED00000u, 0xBEE00000u, 0xBEF00000u,
+    0xBF000000u, 0xBF100000u, 0xBF200000u, 0xBF300000u, 0xBF400000u, 0xBF500000u, 0xBF600000u, 0xBF700000u,
+    0xBF800000u, 0xBF900000u, 0xBFA00000u, 0xBFB00000u, 0xBFC00000u, 0xBFD00000u, 0xBFE00000u, 0xBFF00000u,
+    0xC0000000u, 0xC0100000u, 0xC0200000u, 0xC0300000u, 0xC0400000u, 0xC0500000u, 0xC0600000u, 0xC0700000u,
+    0xC0800000u, 0xC0900000u, 0xC0A00000u, 0xC0B00000u, 0xC0C00000u, 0xC0D00000u, 0xC0E00000u, 0xC0F00000u,
+    0xC1000000u, 0xC1100000u, 0xC1200000u, 0xC1300000u, 0xC1400000u, 0xC1500000u, 0xC1600000u, 0xC1700000u,
+    0xC1800000u, 0xC1900000u, 0xC1A00000u, 0xC1B00000u, 0xC1C00000u, 0xC1D00000u, 0xC1E00000u, 0xC1F00000u,
+    0xC2000000u, 0xC2100000u, 0xC2200000u, 0xC2300000u, 0xC2400000u, 0xC2500000u, 0xC2600000u, 0xC2700000u,
+    0xC2800000u, 0xC2900000u, 0xC2A00000u, 0xC2B00000u, 0xC2C00000u, 0xC2D00000u, 0xC2E00000u, 0xC2F00000u,
+    0xC3000000u, 0xC3100000u, 0xC3200000u, 0xC3300000u, 0xC3400000u, 0xC3500000u, 0xC3600000u, 0xC3700000u,
+    0xC3800000u, 0xC3900000u, 0xC3A00000u, 0xC3B00000u, 0xC3C00000u, 0xC3D00000u, 0xC3E00000u, 0xFFC00000u,
+};
+
 __device__ __forceinline__ float ne_decode_e4m3(uint8_t bits) {
-  uint32_t sign = static_cast<uint32_t>(bits & 0x80u) << 24;
-  uint32_t abs = bits & 0x7Fu;
-  if (abs < 8u) {
-    return __uint_as_float(__float_as_uint(static_cast<float>(abs) * (1.0f / 512.0f)) | sign);
-  }
-  if (abs == 0x7Fu) {
-    return __uint_as_float(0x7FC00000u | sign);
-  }
-  return __uint_as_float(sign | ((abs << 20) + (120u << 23)));
+  return __uint_as_float(NE_E4M3_BITS[bits]);
 }
 
 __device__ __forceinline__ float ne_decode_e8m0(uint8_t bits) {
@@ -402,6 +429,47 @@ __global__ void native_matvec_f32_kernel(
   }
 }
 
+template <typename Fmt>
+__device__ __forceinline__ bool ne_routed_slot_weights(
+    const uint8_t *codes,
+    const uint8_t *scales,
+    const float *factors,
+    const int *indices,
+    const float *weights,
+    int num_experts,
+    int slot,
+    int rows,
+    int cols,
+    const uint8_t *&ecodes,
+    const uint8_t *&escales,
+    float &factor) {
+  float w = __ldg(weights + slot);
+  int expert = __ldg(indices + slot);
+  if (w == 0.0f || expert < 0 || expert >= num_experts) {
+    return false;
+  }
+  size_t codes_per_expert = static_cast<size_t>(rows) * Fmt::packed_cols(cols);
+  size_t scales_per_expert =
+      static_cast<size_t>(rows) * static_cast<size_t>(cols / Fmt::kBlockCols);
+  ecodes = codes + static_cast<size_t>(expert) * codes_per_expert;
+  escales = scales + static_cast<size_t>(expert) * scales_per_expert;
+  factor = (Fmt::kHasFactors && factors != nullptr) ? __ldg(factors + expert) : 1.0f;
+  return true;
+}
+
+__device__ __forceinline__ float ne_softcap(float x, float cap) {
+  return cap * tanhf(x / cap);
+}
+
+__device__ __forceinline__ float ne_swiglu_value(
+    float g, float u, int mode, float gate_cap, float up_cap) {
+  float sig = 1.0f / (1.0f + expf(-g));
+  if (mode == 0) {
+    return sig * g * u;
+  }
+  return ne_softcap(g, gate_cap) * sig * ne_softcap(u, up_cap);
+}
+
 // 3D-grid routed matvec: blockIdx.x tiles output rows, blockIdx.y indexes the
 // selected slot in [0, top_k), and blockIdx.z indexes the token in [0, n_tokens).
 // Reads `indices[slot]` and `weights[slot]` from device memory so all tokens
@@ -424,24 +492,20 @@ __global__ void native_routed_matvec_f32_kernel(
   int tok = static_cast<int>(blockIdx.z);
   int slot_in_tok = static_cast<int>(blockIdx.y);
   int slot = tok * top_k + slot_in_tok;
-  float w = __ldg(weights + slot);
-  int expert = __ldg(indices + slot);
-  if (w == 0.0f || expert < 0 || expert >= num_experts) {
-    return;
-  }
   int warp_id = threadIdx.x / NE_WARP;
   int lane = threadIdx.x & (NE_WARP - 1);
   int row0 = (static_cast<int>(blockIdx.x) * NE_WARPS_PER_BLOCK + warp_id) * kRows;
   if (row0 >= rows) {
     return;
   }
-
-  size_t codes_per_expert = static_cast<size_t>(rows) * Fmt::packed_cols(cols);
-  size_t scales_per_expert =
-      static_cast<size_t>(rows) * static_cast<size_t>(cols / Fmt::kBlockCols);
-  const uint8_t *ecodes = codes + static_cast<size_t>(expert) * codes_per_expert;
-  const uint8_t *escales = scales + static_cast<size_t>(expert) * scales_per_expert;
-  float factor = (Fmt::kHasFactors && factors != nullptr) ? __ldg(factors + expert) : 1.0f;
+  const uint8_t *ecodes = nullptr;
+  const uint8_t *escales = nullptr;
+  float factor = 1.0f;
+  if (!ne_routed_slot_weights<Fmt>(
+          codes, scales, factors, indices, weights, num_experts, slot, rows, cols, ecodes, escales,
+          factor)) {
+    return;
+  }
   const float *x_slot = (x_stride == 0)
       ? (x + static_cast<size_t>(tok) * static_cast<size_t>(cols))
       : (x + static_cast<size_t>(slot) * static_cast<size_t>(x_stride));
@@ -454,6 +518,59 @@ __global__ void native_routed_matvec_f32_kernel(
     float total = ne_warp_reduce_sum(sum[r]);
     if (lane == 0 && row0 + r < rows) {
       y[y_base + static_cast<size_t>(r)] = total;
+    }
+  }
+}
+
+// Fused gate_up + interleaved SwiGLU activation directly into `act_out`.
+template <typename Fmt, int kPairs>
+__global__ void native_routed_gate_up_act_f32_kernel(
+    const uint8_t *__restrict__ codes,
+    const uint8_t *__restrict__ scales,
+    const float *__restrict__ factors,
+    const int *__restrict__ indices,
+    const float *__restrict__ weights,
+    const float *__restrict__ x,
+    float *__restrict__ act_out,
+    int num_experts,
+    int top_k,
+    int width,
+    int cols,
+    int mode,
+    float gate_cap,
+    float up_cap) {
+  int tok = static_cast<int>(blockIdx.z);
+  int slot_in_tok = static_cast<int>(blockIdx.y);
+  int slot = tok * top_k + slot_in_tok;
+  int warp_id = threadIdx.x / NE_WARP;
+  int lane = threadIdx.x & (NE_WARP - 1);
+  int pair0 = (static_cast<int>(blockIdx.x) * NE_WARPS_PER_BLOCK + warp_id) * kPairs;
+  if (pair0 >= width) {
+    return;
+  }
+  int rows = 2 * width;
+  const uint8_t *ecodes = nullptr;
+  const uint8_t *escales = nullptr;
+  float factor = 1.0f;
+  if (!ne_routed_slot_weights<Fmt>(
+          codes, scales, factors, indices, weights, num_experts, slot, rows, cols, ecodes, escales,
+          factor)) {
+    return;
+  }
+  const float *x_tok = x + static_cast<size_t>(tok) * static_cast<size_t>(cols);
+
+  float sum[2 * kPairs];
+  Fmt::template rows_dot<2 * kPairs>(
+      ecodes, escales, factor, x_tok, 2 * pair0, rows, cols, lane, sum);
+  size_t out_base =
+      static_cast<size_t>(slot) * static_cast<size_t>(width) + static_cast<size_t>(pair0);
+#pragma unroll
+  for (int p = 0; p < kPairs; ++p) {
+    float g = ne_warp_reduce_sum(sum[2 * p]);
+    float u = ne_warp_reduce_sum(sum[2 * p + 1]);
+    if (lane == 0 && pair0 + p < width) {
+      act_out[out_base + static_cast<size_t>(p)] =
+          ne_swiglu_value(g, u, mode, gate_cap, up_cap);
     }
   }
 }
@@ -480,6 +597,124 @@ static int launch_native_matvec(
   native_matvec_f32_kernel<Fmt><<<grid, block, 0, stream>>>(
       codes, scales, factor, x, y, rows, cols);
   return static_cast<int>(cudaGetLastError());
+}
+
+template <typename Fmt, int kPairs>
+static int launch_routed_gate_up_act_variant(
+    const uint8_t *codes,
+    const uint8_t *scales,
+    const float *factors,
+    const int *indices,
+    const float *weights,
+    const float *x,
+    float *act_out,
+    int num_experts,
+    int n_tokens,
+    int top_k,
+    int width,
+    int cols,
+    int mode,
+    float gate_cap,
+    float up_cap,
+    cudaStream_t stream) {
+  constexpr int ppb = NE_WARPS_PER_BLOCK * kPairs;
+  unsigned pair_blocks = static_cast<unsigned>((static_cast<size_t>(width) + ppb - 1) / ppb);
+  dim3 grid(pair_blocks, static_cast<unsigned>(top_k), static_cast<unsigned>(n_tokens));
+  int block = NE_WARP * NE_WARPS_PER_BLOCK;
+  native_routed_gate_up_act_f32_kernel<Fmt, kPairs><<<grid, block, 0, stream>>>(
+      codes, scales, factors, indices, weights, x, act_out, num_experts, top_k, width, cols, mode,
+      gate_cap, up_cap);
+  return static_cast<int>(cudaGetLastError());
+}
+
+template <typename Fmt>
+static int launch_native_routed_gate_up_act(
+    const uint8_t *codes,
+    const uint8_t *scales,
+    const float *factors,
+    const int *indices,
+    const float *weights,
+    const float *x,
+    float *act_out,
+    int num_experts,
+    int n_tokens,
+    int top_k,
+    int width,
+    int cols,
+    int mode,
+    float gate_cap,
+    float up_cap,
+    cudaStream_t stream) {
+  if (n_tokens <= 0 || width <= 0 || cols <= 0 || top_k <= 0) {
+    return 0;
+  }
+  if (num_experts <= 0 || cols % Fmt::kBlockCols != 0) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  if (n_tokens > 1 && cols % Fmt::kStrideAlign != 0) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  if (mode != 0 && mode != 1) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  if (mode == 1 && (!(gate_cap > 0.0f) || !(up_cap > 0.0f))) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  if (codes == nullptr || scales == nullptr || indices == nullptr || weights == nullptr ||
+      x == nullptr || act_out == nullptr) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  if (Fmt::kHasFactors && width >= 512 && static_cast<size_t>(n_tokens) * top_k >= 8) {
+    return launch_routed_gate_up_act_variant<Fmt, 2>(
+        codes, scales, factors, indices, weights, x, act_out, num_experts, n_tokens, top_k, width,
+        cols, mode, gate_cap, up_cap, stream);
+  }
+  return launch_routed_gate_up_act_variant<Fmt, 1>(
+      codes, scales, factors, indices, weights, x, act_out, num_experts, n_tokens, top_k, width,
+      cols, mode, gate_cap, up_cap, stream);
+}
+
+extern "C" int mantleCudaNvfp4RoutedGateUpActF32(
+    const uint8_t *codes,
+    const uint8_t *scales,
+    const float *factors,
+    const int *indices,
+    const float *weights,
+    const float *x,
+    float *act_out,
+    int num_experts,
+    int n_tokens,
+    int top_k,
+    int width,
+    int cols,
+    int mode,
+    float gate_cap,
+    float up_cap,
+    cudaStream_t stream) {
+  return launch_native_routed_gate_up_act<Nvfp4Format>(
+      codes, scales, factors, indices, weights, x, act_out, num_experts, n_tokens, top_k, width,
+      cols, mode, gate_cap, up_cap, stream);
+}
+
+extern "C" int mantleCudaMxfp8RoutedGateUpActF32(
+    const uint8_t *codes,
+    const uint8_t *scales,
+    const int *indices,
+    const float *weights,
+    const float *x,
+    float *act_out,
+    int num_experts,
+    int n_tokens,
+    int top_k,
+    int width,
+    int cols,
+    int mode,
+    float gate_cap,
+    float up_cap,
+    cudaStream_t stream) {
+  return launch_native_routed_gate_up_act<Mxfp8Format>(
+      codes, scales, nullptr, indices, weights, x, act_out, num_experts, n_tokens, top_k, width,
+      cols, mode, gate_cap, up_cap, stream);
 }
 
 template <typename Fmt>
@@ -722,6 +957,35 @@ __global__ void native_routed_down_accum_f32_kernel(
   }
 }
 
+template <typename Fmt, int kRows, int kSlotWarps>
+static int launch_native_down_accum_variant(
+    const uint8_t *codes,
+    const uint8_t *scales,
+    const float *factors,
+    const int *indices,
+    const float *weights,
+    const float *x,
+    float *out,
+    int accumulate,
+    int num_experts,
+    int n_tokens,
+    int top_k,
+    int rows,
+    int cols,
+    int x_stride,
+    cudaStream_t stream) {
+  constexpr int row_step = (kSlotWarps > 1 ? 1 : NE_WARPS_PER_BLOCK) * kRows;
+  unsigned row_blocks =
+      static_cast<unsigned>((static_cast<size_t>(rows) + row_step - 1) / row_step);
+  dim3 grid(row_blocks, static_cast<unsigned>(n_tokens));
+  constexpr int warps = (kSlotWarps > 1) ? kSlotWarps : NE_WARPS_PER_BLOCK;
+  native_routed_down_accum_f32_kernel<Fmt, kRows, kSlotWarps>
+      <<<grid, warps * NE_WARP, 0, stream>>>(
+          codes, scales, factors, indices, weights, x, out, accumulate, num_experts, top_k, rows,
+          cols, x_stride);
+  return static_cast<int>(cudaGetLastError());
+}
+
 template <typename Fmt>
 static int launch_native_routed_down_accum(
     const uint8_t *codes,
@@ -750,36 +1014,24 @@ static int launch_native_routed_down_accum(
       x == nullptr || out == nullptr) {
     return static_cast<int>(cudaErrorInvalidValue);
   }
-  constexpr int kRows = 2;
   if (top_k >= 8) {
-    constexpr int kSlotWarps = 8;
-    unsigned row_blocks =
-        static_cast<unsigned>((static_cast<size_t>(rows) + kRows - 1) / kRows);
-    dim3 grid(row_blocks, static_cast<unsigned>(n_tokens));
-    native_routed_down_accum_f32_kernel<Fmt, kRows, kSlotWarps>
-        <<<grid, kSlotWarps * NE_WARP, 0, stream>>>(
-            codes, scales, factors, indices, weights, x, out, accumulate, num_experts, top_k, rows,
-            cols, x_stride);
-  } else if (top_k >= 4) {
-    constexpr int kSlotWarps = 4;
-    unsigned row_blocks =
-        static_cast<unsigned>((static_cast<size_t>(rows) + kRows - 1) / kRows);
-    dim3 grid(row_blocks, static_cast<unsigned>(n_tokens));
-    native_routed_down_accum_f32_kernel<Fmt, kRows, kSlotWarps>
-        <<<grid, kSlotWarps * NE_WARP, 0, stream>>>(
-            codes, scales, factors, indices, weights, x, out, accumulate, num_experts, top_k, rows,
-            cols, x_stride);
-  } else {
-    constexpr int rpb = NE_WARPS_PER_BLOCK * kRows;
-    unsigned row_blocks =
-        static_cast<unsigned>((static_cast<size_t>(rows) + rpb - 1) / rpb);
-    dim3 grid(row_blocks, static_cast<unsigned>(n_tokens));
-    native_routed_down_accum_f32_kernel<Fmt, kRows, 1>
-        <<<grid, NE_WARPS_PER_BLOCK * NE_WARP, 0, stream>>>(
-            codes, scales, factors, indices, weights, x, out, accumulate, num_experts, top_k, rows,
-            cols, x_stride);
+    if (Fmt::kHasFactors && rows >= 256) {
+      return launch_native_down_accum_variant<Fmt, 4, 8>(
+          codes, scales, factors, indices, weights, x, out, accumulate, num_experts, n_tokens,
+          top_k, rows, cols, x_stride, stream);
+    }
+    return launch_native_down_accum_variant<Fmt, 2, 8>(
+        codes, scales, factors, indices, weights, x, out, accumulate, num_experts, n_tokens,
+        top_k, rows, cols, x_stride, stream);
   }
-  return static_cast<int>(cudaGetLastError());
+  if (top_k >= 4) {
+    return launch_native_down_accum_variant<Fmt, 2, 4>(
+        codes, scales, factors, indices, weights, x, out, accumulate, num_experts, n_tokens,
+        top_k, rows, cols, x_stride, stream);
+  }
+  return launch_native_down_accum_variant<Fmt, 2, 1>(
+      codes, scales, factors, indices, weights, x, out, accumulate, num_experts, n_tokens,
+      top_k, rows, cols, x_stride, stream);
 }
 
 extern "C" int mantleCudaNvfp4RoutedDownAccumF32(
@@ -1028,10 +1280,6 @@ extern "C" int mantleCudaMxfp8GroupedMatVecF32(
 // 1e-6; past the clamp the unit differs by ~4.5e-5 relative. That is inside
 // ADR-010's bound, but a fixture with large gates is what would show it, so do
 // not read a small-gate parity number as a global guarantee.
-__device__ __forceinline__ float ne_softcap(float x, float cap) {
-  return cap * tanhf(x / cap);
-}
-
 __global__ void moe_swiglu_interleaved_f32_kernel(
     const float *__restrict__ gate_up,
     float *__restrict__ out,
@@ -1043,14 +1291,7 @@ __global__ void moe_swiglu_interleaved_f32_kernel(
   if (i >= static_cast<size_t>(n)) {
     return;
   }
-  float g = gate_up[2 * i];
-  float u = gate_up[2 * i + 1];
-  float sig = 1.0f / (1.0f + expf(-g));
-  if (mode == 0) {
-    out[i] = sig * g * u;
-    return;
-  }
-  out[i] = ne_softcap(g, gate_cap) * sig * ne_softcap(u, up_cap);
+  out[i] = ne_swiglu_value(gate_up[2 * i], gate_up[2 * i + 1], mode, gate_cap, up_cap);
 }
 
 extern "C" int mantleCudaMoeSwigluInterleavedF32(

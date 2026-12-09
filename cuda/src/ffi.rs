@@ -21,6 +21,7 @@ pub(crate) const CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MINOR: i32 = 76;
 pub(crate) const CUDA_MEMCPY_HOST_TO_DEVICE: i32 = 1;
 pub(crate) const CUDA_MEMCPY_DEVICE_TO_HOST: i32 = 2;
 pub(crate) const CUDA_MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
+pub(crate) const CUDA_STREAM_NON_BLOCKING: u32 = 0x01;
 pub(crate) const CUDA_EVENT_DISABLE_TIMING: u32 = 0x02;
 
 /// FFI layout matching `AttnDecodeArgs` in `cuda/kernels/softmax.cu`.
@@ -130,7 +131,9 @@ unsafe extern "C" {
     /// Returns and clears the runtime's last-error slot.
     pub(crate) fn cudaGetLastError() -> i32;
     pub(crate) fn cudaStreamCreate(stream: *mut CudaStream) -> i32;
+    pub(crate) fn cudaStreamCreateWithFlags(stream: *mut CudaStream, flags: u32) -> i32;
     pub(crate) fn cudaStreamDestroy(stream: CudaStream) -> i32;
+    pub(crate) fn cudaStreamWaitEvent(stream: CudaStream, event: CudaEvent, flags: u32) -> i32;
     pub(crate) fn cudaStreamSynchronize(stream: CudaStream) -> i32;
     pub(crate) fn cudaStreamBeginCapture(stream: CudaStream, mode: i32) -> i32;
     pub(crate) fn cudaStreamEndCapture(stream: CudaStream, graph: *mut CudaGraph) -> i32;
@@ -645,6 +648,7 @@ unsafe extern "C" {
         cols: i32,
         stream: CudaStream,
     ) -> i32;
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaMoeTableGateUpDp4a(
         q_gate: *const u8,
@@ -662,8 +666,10 @@ unsafe extern "C" {
         num_experts: i32,
         cols: i32,
         blocks_per_row: i32,
+        format_hint: i32,
         stream: CudaStream,
     ) -> i32;
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaMoeTableGateUpDp4aBatch(
         q_gate: *const u8,
@@ -682,6 +688,34 @@ unsafe extern "C" {
         num_experts: i32,
         cols: i32,
         blocks_per_row: i32,
+        format_hint: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMoeTableGateUpActQuantDp4a(
+        q_gate: *const u8,
+        scales_gate: *const u16,
+        desc_gate: *const QuantTableExpertDesc,
+        q_up: *const u8,
+        scales_up: *const u16,
+        desc_up: *const QuantTableExpertDesc,
+        expert_ids: *const i32,
+        xq: *const i8,
+        xs: *const f32,
+        act_xq: *mut i8,
+        act_xs: *mut f32,
+        width: i32,
+        n_tokens: i32,
+        top_k: i32,
+        num_experts: i32,
+        cols: i32,
+        x_bpr: i32,
+        act_bpr: i32,
+        layout: i32,
+        act_mode: i32,
+        gate_cap: f32,
+        up_cap: f32,
+        format_hint: i32,
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -714,6 +748,7 @@ unsafe extern "C" {
         blocks_per_row: i32,
         top_k: i32,
         num_experts: i32,
+        format_hint: i32,
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -733,6 +768,7 @@ unsafe extern "C" {
         n_tokens: i32,
         top_k: i32,
         num_experts: i32,
+        format_hint: i32,
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -983,6 +1019,43 @@ unsafe extern "C" {
         num_tiles: i32,
         rows: i32,
         cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaNvfp4RoutedGateUpActF32(
+        codes: *const u8,
+        scales: *const u8,
+        factors: *const f32,
+        indices: *const i32,
+        weights: *const f32,
+        x: *const f32,
+        act_out: *mut f32,
+        num_experts: i32,
+        n_tokens: i32,
+        top_k: i32,
+        width: i32,
+        cols: i32,
+        mode: i32,
+        gate_cap: f32,
+        up_cap: f32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMxfp8RoutedGateUpActF32(
+        codes: *const u8,
+        scales: *const u8,
+        indices: *const i32,
+        weights: *const f32,
+        x: *const f32,
+        act_out: *mut f32,
+        num_experts: i32,
+        n_tokens: i32,
+        top_k: i32,
+        width: i32,
+        cols: i32,
+        mode: i32,
+        gate_cap: f32,
+        up_cap: f32,
         stream: CudaStream,
     ) -> i32;
     pub(crate) fn mantleCudaMoeSwigluInterleavedF32(

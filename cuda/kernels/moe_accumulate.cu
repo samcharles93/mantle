@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include <stdint.h>
 
 extern "C" {
 
@@ -90,26 +91,60 @@ __global__ void dot_sigmoid_scale_f32_kernel(
     const float* __restrict__ x,
     int n
 ) {
-    __shared__ float sdata[256];
     const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
     float sum = 0.0f;
-    for (int i = tid; i < n; i += blockDim.x) {
-        sum = fmaf(w[i], x[i], sum);
+    if ((n & 3) == 0 && (((uintptr_t)w | (uintptr_t)x) & 15u) == 0) {
+        const int n4 = n >> 2;
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        for (int i4 = tid; i4 < n4; i4 += blockDim.x) {
+            const float4 wv = __ldg(w4 + i4);
+            const float4 xv = __ldg(x4 + i4);
+            sum = fmaf(
+                wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, sum))));
+        }
+    } else {
+        for (int i = tid; i < n; i += blockDim.x) {
+            sum = fmaf(w[i], x[i], sum);
+        }
     }
-    sdata[tid] = sum;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_down_sync(0xffffffffu, sum, off);
+    }
+    __shared__ float warp_smem[8];
+    if (lane == 0) warp_smem[warp] = sum;
     __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) sdata[tid] += sdata[tid + s];
-        __syncthreads();
-    }
     __shared__ float gate;
-    if (tid == 0) {
-        gate = 1.0f / (1.0f + expf(-sdata[0]));
+    if (warp == 0) {
+        float wv = (lane < 8) ? warp_smem[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            wv += __shfl_down_sync(0xffffffffu, wv, off);
+        }
+        if (lane == 0) {
+            gate = 1.0f / (1.0f + expf(-wv));
+        }
     }
     __syncthreads();
     const float g = gate;
-    for (int i = tid; i < n; i += blockDim.x) {
-        y[i] *= g;
+    if ((n & 3) == 0 && ((uintptr_t)y & 15u) == 0) {
+        const int n4 = n >> 2;
+        float4* y4 = reinterpret_cast<float4*>(y);
+        for (int i4 = tid; i4 < n4; i4 += blockDim.x) {
+            float4 yv = y4[i4];
+            yv.x *= g;
+            yv.y *= g;
+            yv.z *= g;
+            yv.w *= g;
+            y4[i4] = yv;
+        }
+    } else {
+        for (int i = tid; i < n; i += blockDim.x) {
+            y[i] *= g;
+        }
     }
 }
 

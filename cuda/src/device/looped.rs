@@ -342,7 +342,7 @@ pub(super) fn planned_native_moe_bytes(
     let experts = stacked.experts;
     let intermediate = stacked.intermediate;
     let top_k = moe.top_k;
-    let router_bytes = experts * hidden * 4;
+    let router_bytes = super::router_planned_bytes(moe, experts, hidden);
     let bias_bytes = if moe.expert_bias.is_empty() {
         0
     } else {

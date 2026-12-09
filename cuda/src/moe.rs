@@ -9,8 +9,9 @@
 
 use crate::ffi;
 use crate::{
-    Blas, Cuda, CudaError, DType, DeviceBuffer, GemmShape, TableFormat, check, dim, moe_router,
-    moe_router_batch, quant_decode_quantize_x, quant_decode_quantize_x_batch,
+    Blas, Cuda, CudaError, DType, DeviceBuffer, GemmShape, TableFormat, check,
+    convert_f32_to_bf16_n, dim, moe_router, moe_router_batch, quant_decode_quantize_x,
+    quant_decode_quantize_x_batch, small_bf16_matvec_f32,
 };
 use mantle_engine::RouterScore;
 use mantle_engine::model::Mat;
@@ -406,6 +407,103 @@ impl NativeExpertWeights {
         self.routed_matvec_inner(cuda, indices, weights, n_tokens, top_k, x, x_stride, y)
     }
 
+    /// Fused `gate_up` projection + interleaved SwiGLU activation directly
+    /// into `act_out` (`[n_tokens * top_k * width]`), skipping the intermediate
+    /// `gate_up` buffer and standalone activation launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn routed_gate_up_act(
+        &self,
+        cuda: &Cuda,
+        indices: &DeviceBuffer,
+        weights: &DeviceBuffer,
+        n_tokens: usize,
+        top_k: usize,
+        x: &DeviceBuffer,
+        width: usize,
+        activation: RoutedActivation,
+        act_out: &mut DeviceBuffer,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "native expert routed gate_up_act";
+        if n_tokens == 0 || top_k == 0 {
+            return Ok(());
+        }
+        if self.rows() != 2 * width {
+            return Err(CudaError::invalid(
+                OP,
+                format!("gate/up rows {} != 2 * width {}", self.rows(), width),
+            ));
+        }
+        self.validate_routed_common(OP, indices, weights, n_tokens, top_k, x, 0)?;
+        let needed_act = n_tokens
+            .checked_mul(top_k)
+            .and_then(|s| s.checked_mul(width))
+            .ok_or_else(|| CudaError::invalid(OP, "act span overflows usize"))?;
+        if act_out.dtype() != DType::F32 || act_out.len() < needed_act {
+            return Err(CudaError::invalid(
+                OP,
+                format!("act_out must hold {needed_act} f32 values"),
+            ));
+        }
+        let num_experts = dim(OP, "experts", self.experts())?;
+        let n_tokens_i32 = dim(OP, "n_tokens", n_tokens)?;
+        let top_k_i32 = dim(OP, "top_k", top_k)?;
+        let width_i32 = dim(OP, "width", width)?;
+        let cols = dim(OP, "cols", self.cols())?;
+        let (gate_cap, up_cap) = activation.caps();
+        let codes = self.codes.u8_const(OP)?;
+        let scales = self.scales.u8_const(OP)?;
+        let factors = match &self.factors_dev {
+            Some(buf) => buf.f32_const(OP)?,
+            None => std::ptr::null(),
+        };
+        let idx_ptr = indices.i32_const(OP)?;
+        let w_ptr = weights.f32_const(OP)?;
+        let x_ptr = x.f32_const(OP)?;
+        let act_ptr = act_out.f32_ptr(OP)?;
+        // SAFETY: buffer dtypes, alignment, and spans were validated above to
+        // cover all `experts` stacked weights and `n_tokens * top_k` slots.
+        let status = unsafe {
+            match self.layout.format {
+                ExpertFormat::NvFp4 => ffi::mantleCudaNvfp4RoutedGateUpActF32(
+                    codes,
+                    scales,
+                    factors,
+                    idx_ptr,
+                    w_ptr,
+                    x_ptr,
+                    act_ptr,
+                    num_experts,
+                    n_tokens_i32,
+                    top_k_i32,
+                    width_i32,
+                    cols,
+                    activation.code(),
+                    gate_cap,
+                    up_cap,
+                    cuda.stream,
+                ),
+                ExpertFormat::MxFp8 => ffi::mantleCudaMxfp8RoutedGateUpActF32(
+                    codes,
+                    scales,
+                    idx_ptr,
+                    w_ptr,
+                    x_ptr,
+                    act_ptr,
+                    num_experts,
+                    n_tokens_i32,
+                    top_k_i32,
+                    width_i32,
+                    cols,
+                    activation.code(),
+                    gate_cap,
+                    up_cap,
+                    cuda.stream,
+                ),
+            }
+        };
+        check(status, OP)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn routed_down_accum_inner(
         &self,
@@ -786,6 +884,97 @@ fn encode_descs(descs: &[ffi::QuantTableExpertDesc]) -> Vec<u8> {
     bytes
 }
 
+fn check_router_buffer(
+    op: &'static str,
+    router: &DeviceBuffer,
+    experts: usize,
+    hidden: usize,
+) -> Result<(), CudaError> {
+    let need = experts
+        .checked_mul(hidden)
+        .ok_or_else(|| CudaError::invalid(op, "router size overflows usize"))?;
+    if !matches!(router.dtype(), DType::F32 | DType::BF16) || router.len() < need {
+        return Err(CudaError::invalid(
+            op,
+            format!("router must hold {need} f32 or bf16 values"),
+        ));
+    }
+    Ok(())
+}
+
+fn project_router_row(
+    cuda: &Cuda,
+    blas: &Blas,
+    logits: &mut DeviceBuffer,
+    router: &DeviceBuffer,
+    x: &DeviceBuffer,
+    experts: usize,
+    hidden: usize,
+) -> Result<(), CudaError> {
+    match router.dtype() {
+        DType::BF16 => small_bf16_matvec_f32(cuda, router, x, logits, experts, hidden),
+        DType::F32 => blas.matvec_f32(logits, router, x, experts, hidden, hidden),
+        other => Err(CudaError::invalid(
+            "router matvec",
+            format!("unsupported router dtype {other:?}"),
+        )),
+    }
+}
+
+fn project_router_batch(
+    cuda: &Cuda,
+    blas: &Blas,
+    logits: &mut DeviceBuffer,
+    router: &DeviceBuffer,
+    x: &DeviceBuffer,
+    x_bf16: &mut Option<DeviceBuffer>,
+    n: usize,
+    experts: usize,
+    hidden: usize,
+) -> Result<(), CudaError> {
+    match router.dtype() {
+        DType::BF16 => {
+            let need = n * hidden;
+            let reuse = x_bf16.as_ref().is_some_and(|b| b.len() >= need);
+            if !reuse {
+                *x_bf16 = Some(cuda.alloc_bf16(need)?);
+            }
+            let buf = x_bf16.as_mut().expect("x_bf16 allocated");
+            convert_f32_to_bf16_n(cuda, buf, x, need)?;
+            blas.gemm_bf16(
+                logits,
+                router,
+                buf,
+                GemmShape {
+                    rows: experts,
+                    n,
+                    cols: hidden,
+                    stride: hidden,
+                },
+            )
+        }
+        DType::F32 => blas.gemm_f32(
+            logits,
+            router,
+            x,
+            GemmShape {
+                rows: experts,
+                n,
+                cols: hidden,
+                stride: hidden,
+            },
+        ),
+        other => Err(CudaError::invalid(
+            "router gemm",
+            format!("unsupported router dtype {other:?}"),
+        )),
+    }
+}
+
+fn combine_format_hints(a: i32, b: i32) -> i32 {
+    if a == b && a >= 0 { a } else { -1 }
+}
+
 /// Device-resident level-table (`nq4`/`tq`) weight pool for one expert role
 /// across all experts in a layer, indexed on the device with zero host sync.
 pub struct TableExpertMatrix {
@@ -795,6 +984,7 @@ pub struct TableExpertMatrix {
     experts: usize,
     rows: usize,
     cols: usize,
+    uniform_format: Option<TableFormat>,
 }
 
 impl TableExpertMatrix {
@@ -850,12 +1040,19 @@ impl TableExpertMatrix {
         let mut total_scale_elems = 0usize;
         let mut descs = Vec::with_capacity(mats.len());
         let mut chunks: Vec<(usize, usize, &[u8], &[u8])> = Vec::with_capacity(mats.len());
+        let mut uniform_format: Option<TableFormat> = None;
+        let mut mixed_format = false;
 
         for mat in mats {
             if mat.rows != rows || mat.cols != cols {
                 return Err(CudaError::invalid(OP, "expert matrix shape mismatch"));
             }
             let reg = table_mat_regions(mat)?;
+            match uniform_format {
+                None => uniform_format = Some(reg.format),
+                Some(prev) if prev != reg.format => mixed_format = true,
+                _ => {}
+            }
             let q_off = align64(total_q)?;
             total_q = q_off
                 .checked_add(reg.data.len())
@@ -892,6 +1089,7 @@ impl TableExpertMatrix {
             experts: mats.len(),
             rows,
             cols,
+            uniform_format: if mixed_format { None } else { uniform_format },
         })
     }
 
@@ -939,7 +1137,12 @@ impl TableExpertMatrix {
             experts,
             rows: rows_per_expert,
             cols: reg.cols,
+            uniform_format: Some(reg.format),
         })
+    }
+
+    pub(crate) fn format_hint(&self) -> i32 {
+        self.uniform_format.map_or(-1, TableFormat::code)
     }
 
     pub fn experts(&self) -> usize {
@@ -996,6 +1199,15 @@ impl TableExpertLayout {
         match self {
             Self::Separate { gate, up, down } => gate.byte_len() + up.byte_len() + down.byte_len(),
             Self::Stacked { gate_up, down, .. } => gate_up.byte_len() + down.byte_len(),
+        }
+    }
+
+    pub(crate) fn gate_up_format_hint(&self) -> i32 {
+        match self {
+            Self::Separate { gate, up, .. } => {
+                combine_format_hints(gate.format_hint(), up.format_hint())
+            }
+            Self::Stacked { gate_up, .. } => gate_up.format_hint(),
         }
     }
 }
@@ -1221,6 +1433,46 @@ pub fn routed_table_ffn_with_prequant(
     accumulate: bool,
     pre_quant: TablePreQuant<'_>,
 ) -> Result<(), CudaError> {
+    routed_table_ffn_inner(
+        cuda,
+        blas,
+        x,
+        router,
+        bias,
+        bias_len,
+        experts_layout,
+        top_k,
+        route_scale,
+        norm_eps,
+        router_score,
+        activation,
+        scratch,
+        out,
+        accumulate,
+        pre_quant,
+        None,
+    )
+}
+
+pub(crate) fn routed_table_ffn_inner(
+    cuda: &Cuda,
+    blas: &Blas,
+    x: &DeviceBuffer,
+    router: &DeviceBuffer,
+    bias: Option<&DeviceBuffer>,
+    bias_len: usize,
+    experts_layout: &TableExpertLayout,
+    top_k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    router_score: RouterScore,
+    activation: RoutedActivation,
+    scratch: &mut TableRoutedScratch,
+    out: &mut DeviceBuffer,
+    accumulate: bool,
+    pre_quant: TablePreQuant<'_>,
+    pending_join: Option<crate::AuxJoinGuard<'_>>,
+) -> Result<(), CudaError> {
     const OP: &str = "routed_table_ffn";
     let hidden = experts_layout.hidden();
     let experts = experts_layout.experts();
@@ -1242,12 +1494,7 @@ pub fn routed_table_ffn_with_prequant(
             format!("out must hold at least {hidden} f32 values"),
         ));
     }
-    if router.dtype() != DType::F32 || router.len() < experts * hidden {
-        return Err(CudaError::invalid(
-            OP,
-            format!("router must hold {} f32 values", experts * hidden),
-        ));
-    }
+    check_router_buffer(OP, router, experts, hidden)?;
     if bias_len > experts {
         return Err(CudaError::invalid(
             OP,
@@ -1259,7 +1506,7 @@ pub fn routed_table_ffn_with_prequant(
     if matches!(pre_quant, TablePreQuant::QuantizeScratch) {
         quant_decode_quantize_x(cuda, &mut scratch.x_xq, &mut scratch.x_xs, x, hidden, x_bpr)?;
     }
-    blas.matvec_f32(&mut scratch.logits, router, x, experts, hidden, hidden)?;
+    project_router_row(cuda, blas, &mut scratch.logits, router, x, experts, hidden)?;
     moe_router(
         cuda,
         &mut scratch.logits,
@@ -1302,7 +1549,6 @@ pub fn routed_table_ffn_with_prequant(
         &scratch.weights,
         x_xq_ptr,
         x_xs_ptr,
-        &mut scratch.gate_up,
         &mut scratch.act_xq,
         &mut scratch.act_xs,
         out,
@@ -1310,10 +1556,11 @@ pub fn routed_table_ffn_with_prequant(
         top_k,
         activation,
         accumulate,
+        pending_join,
     )
 }
 
-/// Direct device-indexed gate/up -> activation+quant -> down+reduce over
+/// Direct device-indexed fused gate/up+activation+quant -> down+reduce over
 /// `n_tokens` with zero host synchronization.
 #[allow(clippy::too_many_arguments)]
 fn routed_table_direct_steps(
@@ -1324,7 +1571,6 @@ fn routed_table_direct_steps(
     weights: &DeviceBuffer,
     x_xq_ptr: *const i8,
     x_xs_ptr: *const f32,
-    gate_up_buf: &mut DeviceBuffer,
     act_xq: &mut DeviceBuffer,
     act_xs: &mut DeviceBuffer,
     out: &mut DeviceBuffer,
@@ -1332,6 +1578,7 @@ fn routed_table_direct_steps(
     top_k: usize,
     activation: RoutedActivation,
     accumulate: bool,
+    pending_join: Option<crate::AuxJoinGuard<'_>>,
 ) -> Result<(), CudaError> {
     let hidden = experts_layout.hidden();
     let experts = experts_layout.experts();
@@ -1340,15 +1587,17 @@ fn routed_table_direct_steps(
     let act_bpr = width.div_ceil(32);
     let idx_ptr = indices.i32_const(op)?;
     let w_ptr = weights.f32_const(op)?;
-    let gu_out_ptr = gate_up_buf.f32_ptr(op)?;
     let n_tokens_c = dim(op, "n_tokens", n_tokens)?;
     let top_k_c = dim(op, "top_k", top_k)?;
-    let total_slots_c = dim(op, "slots", n_tokens * top_k)?;
     let experts_c = dim(op, "experts", experts)?;
     let hidden_c = dim(op, "hidden", hidden)?;
+    let width_c = dim(op, "width", width)?;
     let x_bpr_c = dim(op, "x_bpr", x_bpr)?;
+    let act_bpr_c = dim(op, "act_bpr", act_bpr)?;
+    let (gate_cap, up_cap) = activation.caps();
+    let gu_hint = experts_layout.gate_up_format_hint();
 
-    let (down, gu_layout) = match experts_layout {
+    let down = match experts_layout {
         TableExpertLayout::Separate { gate, up, down } => {
             if gate.experts() != experts
                 || up.experts() != experts
@@ -1359,55 +1608,40 @@ fn routed_table_direct_steps(
             {
                 return Err(CudaError::invalid(op, "separate expert shape mismatch"));
             }
-            let rows_c = dim(op, "intermediate", width)?;
-            // SAFETY: descriptors cover `[experts, width, hidden]` and `gate_up_buf`
-            // holds `n_tokens * top_k * 2 * width` floats on a live stream.
+            // SAFETY: descriptors cover `[experts, width, hidden]` and
+            // `act_xq`/`act_xs` hold `n_tokens * top_k` slots on a live stream.
             check(
                 unsafe {
-                    if n_tokens == 1 {
-                        ffi::mantleCudaMoeTableGateUpDp4a(
-                            gate.q.u8_const(op)?,
-                            gate.scales.u16_const(op)?,
-                            gate.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
-                            up.q.u8_const(op)?,
-                            up.scales.u16_const(op)?,
-                            up.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
-                            idx_ptr,
-                            x_xq_ptr,
-                            x_xs_ptr,
-                            gu_out_ptr,
-                            rows_c,
-                            top_k_c,
-                            experts_c,
-                            hidden_c,
-                            x_bpr_c,
-                            cuda.stream,
-                        )
-                    } else {
-                        ffi::mantleCudaMoeTableGateUpDp4aBatch(
-                            gate.q.u8_const(op)?,
-                            gate.scales.u16_const(op)?,
-                            gate.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
-                            up.q.u8_const(op)?,
-                            up.scales.u16_const(op)?,
-                            up.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
-                            idx_ptr,
-                            x_xq_ptr,
-                            x_xs_ptr,
-                            gu_out_ptr,
-                            rows_c,
-                            n_tokens_c,
-                            top_k_c,
-                            experts_c,
-                            hidden_c,
-                            x_bpr_c,
-                            cuda.stream,
-                        )
-                    }
+                    ffi::mantleCudaMoeTableGateUpActQuantDp4a(
+                        gate.q.u8_const(op)?,
+                        gate.scales.u16_const(op)?,
+                        gate.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                        up.q.u8_const(op)?,
+                        up.scales.u16_const(op)?,
+                        up.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                        idx_ptr,
+                        x_xq_ptr,
+                        x_xs_ptr,
+                        act_xq.i8_ptr(op)?,
+                        act_xs.f32_ptr(op)?,
+                        width_c,
+                        n_tokens_c,
+                        top_k_c,
+                        experts_c,
+                        hidden_c,
+                        x_bpr_c,
+                        act_bpr_c,
+                        TableGateUpLayout::Halves as i32,
+                        activation.code(),
+                        gate_cap,
+                        up_cap,
+                        gu_hint,
+                        cuda.stream,
+                    )
                 },
                 op,
             )?;
-            (down, TableGateUpLayout::Halves)
+            down
         }
         TableExpertLayout::Stacked {
             gate_up,
@@ -1420,88 +1654,51 @@ fn routed_table_direct_steps(
             {
                 return Err(CudaError::invalid(op, "stacked gate_up shape mismatch"));
             }
-            let rows_c = dim(op, "gate_up_rows", 2 * width)?;
-            // SAFETY: descriptors cover `[experts, 2 * width, hidden]` and `gate_up_buf`
-            // holds `n_tokens * top_k * 2 * width` floats on a live stream.
+            // SAFETY: descriptors cover `[experts, 2 * width, hidden]` and
+            // `act_xq`/`act_xs` hold `n_tokens * top_k` slots on a live stream.
             check(
                 unsafe {
-                    if n_tokens == 1 {
-                        ffi::mantleCudaMoeTableGateUpDp4a(
-                            gate_up.q.u8_const(op)?,
-                            gate_up.scales.u16_const(op)?,
-                            gate_up
-                                .desc
-                                .u8_const(op)?
-                                .cast::<ffi::QuantTableExpertDesc>(),
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            idx_ptr,
-                            x_xq_ptr,
-                            x_xs_ptr,
-                            gu_out_ptr,
-                            rows_c,
-                            top_k_c,
-                            experts_c,
-                            hidden_c,
-                            x_bpr_c,
-                            cuda.stream,
-                        )
-                    } else {
-                        ffi::mantleCudaMoeTableGateUpDp4aBatch(
-                            gate_up.q.u8_const(op)?,
-                            gate_up.scales.u16_const(op)?,
-                            gate_up
-                                .desc
-                                .u8_const(op)?
-                                .cast::<ffi::QuantTableExpertDesc>(),
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            idx_ptr,
-                            x_xq_ptr,
-                            x_xs_ptr,
-                            gu_out_ptr,
-                            rows_c,
-                            n_tokens_c,
-                            top_k_c,
-                            experts_c,
-                            hidden_c,
-                            x_bpr_c,
-                            cuda.stream,
-                        )
-                    }
+                    ffi::mantleCudaMoeTableGateUpActQuantDp4a(
+                        gate_up.q.u8_const(op)?,
+                        gate_up.scales.u16_const(op)?,
+                        gate_up
+                            .desc
+                            .u8_const(op)?
+                            .cast::<ffi::QuantTableExpertDesc>(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        idx_ptr,
+                        x_xq_ptr,
+                        x_xs_ptr,
+                        act_xq.i8_ptr(op)?,
+                        act_xs.f32_ptr(op)?,
+                        width_c,
+                        n_tokens_c,
+                        top_k_c,
+                        experts_c,
+                        hidden_c,
+                        x_bpr_c,
+                        act_bpr_c,
+                        *layout as i32,
+                        activation.code(),
+                        gate_cap,
+                        up_cap,
+                        gu_hint,
+                        cuda.stream,
+                    )
                 },
                 op,
             )?;
-            (down, *layout)
+            down
         }
     };
 
-    let width_c = dim(op, "width", width)?;
-    let act_bpr_c = dim(op, "act_bpr", act_bpr)?;
-    let (gate_cap, up_cap) = activation.caps();
-    // SAFETY: `gate_up_buf` holds `n_tokens * top_k * 2 * width` and
-    // `act_xq`/`act_xs` hold `n_tokens * top_k` slots on a live stream.
-    check(
-        unsafe {
-            ffi::mantleCudaMoeActQuantize(
-                gate_up_buf.f32_const(op)?,
-                act_xq.i8_ptr(op)?,
-                act_xs.f32_ptr(op)?,
-                width_c,
-                act_bpr_c,
-                total_slots_c,
-                gu_layout as i32,
-                activation.code(),
-                gate_cap,
-                up_cap,
-                cuda.stream,
-            )
-        },
-        op,
-    )?;
+    if let Some(join) = pending_join {
+        join.join()?;
+    }
 
+    let down_hint = down.format_hint();
     // SAFETY: `down` descriptors cover `[experts, hidden, width]` and `out`
     // holds `n_tokens * hidden` floats on a live stream.
     check(
@@ -1522,6 +1719,7 @@ fn routed_table_direct_steps(
                     act_bpr_c,
                     top_k_c,
                     experts_c,
+                    down_hint,
                     cuda.stream,
                 )
             } else {
@@ -1541,6 +1739,7 @@ fn routed_table_direct_steps(
                     n_tokens_c,
                     top_k_c,
                     experts_c,
+                    down_hint,
                     cuda.stream,
                 )
             }
@@ -1907,6 +2106,7 @@ struct TableBatchBufs {
     plan: DeviceBuffer,
     x_xq: DeviceBuffer,
     x_xs: DeviceBuffer,
+    x_bf16: Option<DeviceBuffer>,
     gate_up: DeviceBuffer,
     act_xq: DeviceBuffer,
     act_xs: DeviceBuffer,
@@ -1946,6 +2146,7 @@ impl TableBatchBufs {
             plan: cuda.alloc_i32(5 * slots)?,
             x_xq: cuda.alloc_i8(cap_tokens * x_bpr * 32)?,
             x_xs: cuda.alloc_f32(cap_tokens * x_bpr)?,
+            x_bf16: None,
             gate_up: cuda.alloc_f32(slots * 2 * width)?,
             act_xq: cuda.alloc_i8(slots * act_bpr * 32)?,
             act_xs: cuda.alloc_f32(slots * act_bpr)?,
@@ -2058,16 +2259,16 @@ fn routed_table_chunk(
     let x_bpr = hidden.div_ceil(32);
     let act_bpr = width.div_ceil(32);
 
-    blas.gemm_f32(
+    project_router_batch(
+        cuda,
+        blas,
         &mut bufs.logits,
         router,
         x,
-        GemmShape {
-            rows: experts,
-            n,
-            cols: hidden,
-            stride: hidden,
-        },
+        &mut bufs.x_bf16,
+        n,
+        experts,
+        hidden,
     )?;
     moe_router_batch(
         cuda,
@@ -2094,7 +2295,6 @@ fn routed_table_chunk(
             &bufs.weights,
             bufs.x_xq.i8_const(OP)?,
             bufs.x_xs.f32_const(OP)?,
-            &mut bufs.gate_up,
             &mut bufs.act_xq,
             &mut bufs.act_xs,
             out,
@@ -2102,6 +2302,7 @@ fn routed_table_chunk(
             top_k,
             activation,
             accumulate,
+            None,
         );
     }
 
@@ -2319,12 +2520,7 @@ pub fn routed_table_ffn_batch(
             format!("out must hold at least {io_need} f32 values"),
         ));
     }
-    if router.dtype() != DType::F32 || router.len() < experts * hidden {
-        return Err(CudaError::invalid(
-            OP,
-            format!("router must hold {} f32 values", experts * hidden),
-        ));
-    }
+    check_router_buffer(OP, router, experts, hidden)?;
     if bias_len > experts {
         return Err(CudaError::invalid(
             OP,
@@ -2428,6 +2624,7 @@ struct NativeBatchBufs {
     indices: DeviceBuffer,
     weights: DeviceBuffer,
     plan: DeviceBuffer,
+    x_bf16: Option<DeviceBuffer>,
     gate_up: DeviceBuffer,
     act: DeviceBuffer,
     expert_out: DeviceBuffer,
@@ -2462,6 +2659,7 @@ impl NativeBatchBufs {
             indices: cuda.alloc_i32(slots)?,
             weights: cuda.alloc_f32(slots)?,
             plan: cuda.alloc_i32(5 * slots)?,
+            x_bf16: None,
             gate_up: cuda.alloc_f32(slots * 2 * width)?,
             act: cuda.alloc_f32(slots * width)?,
             expert_out: cuda.alloc_f32(slots * hidden)?,
@@ -2562,16 +2760,16 @@ fn routed_native_chunk(
     let experts = gate_up.experts();
     let width = down.cols();
 
-    blas.gemm_f32(
+    project_router_batch(
+        cuda,
+        blas,
         &mut bufs.logits,
         router,
         x,
-        GemmShape {
-            rows: experts,
-            n,
-            cols: hidden,
-            stride: hidden,
-        },
+        &mut bufs.x_bf16,
+        n,
+        experts,
+        hidden,
     )?;
     moe_router_batch(
         cuda,
@@ -2747,12 +2945,7 @@ pub fn routed_ffn_batch(
             format!("out must hold at least {io_need} f32 values"),
         ));
     }
-    if router.dtype() != DType::F32 || router.len() < experts * hidden {
-        return Err(CudaError::invalid(
-            OP,
-            format!("router must hold {} f32 values", experts * hidden),
-        ));
-    }
+    check_router_buffer(OP, router, experts, hidden)?;
     if bias_len > experts {
         return Err(CudaError::invalid(
             OP,
@@ -2892,12 +3085,7 @@ pub fn routed_ffn(
             ),
         ));
     }
-    if router.dtype() != DType::F32 || router.len() < experts * hidden {
-        return Err(CudaError::invalid(
-            OP,
-            format!("router must hold {} f32 values", experts * hidden),
-        ));
-    }
+    check_router_buffer(OP, router, experts, hidden)?;
     if out.dtype() != DType::F32 || out.len() != hidden {
         return Err(CudaError::invalid(
             OP,
@@ -2911,7 +3099,7 @@ pub fn routed_ffn(
         ));
     }
 
-    blas.matvec_f32(&mut scratch.logits, router, x, experts, hidden, hidden)?;
+    project_router_row(cuda, blas, &mut scratch.logits, router, x, experts, hidden)?;
     moe_router(
         cuda,
         &mut scratch.logits,
@@ -2925,21 +3113,16 @@ pub fn routed_ffn(
         &mut scratch.indices,
         &mut scratch.weights,
     )?;
-    gate_up.routed_matvec(
+    gate_up.routed_gate_up_act(
         cuda,
         &scratch.indices,
         &scratch.weights,
+        1,
         top_k,
         x,
-        0,
-        &mut scratch.gate_up,
-    )?;
-    activate(
-        cuda,
-        &scratch.gate_up,
-        &mut scratch.act,
-        top_k * width,
+        width,
         activation,
+        &mut scratch.act,
     )?;
     down.routed_down_accum(
         cuda,
@@ -5900,5 +6083,598 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn moe_table_gate_up_act_quant_matches_unfused() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let experts = 6usize;
+        let hidden = 128usize;
+        // Include partial-32 width (100) alongside multiples of 32 (64).
+        for width in [64usize, 100] {
+            let x_bpr = hidden.div_ceil(32);
+            let act_bpr = width.div_ceil(32);
+            let n_tokens = 2usize;
+            let top_k = 3usize;
+            let slots = n_tokens * top_k;
+            let x_vals: Vec<f32> = (0..n_tokens * hidden)
+                .map(|i| (((i * 11 + 3) % 37) as f32 - 18.0) * 0.05)
+                .collect();
+            let d_x = cuda.alloc_from(&x_vals).expect("x");
+            let mut d_xq = cuda.alloc_i8(n_tokens * x_bpr * 32).expect("xq");
+            let mut d_xs = cuda.alloc_f32(n_tokens * x_bpr).expect("xs");
+            quant_decode_quantize_x_batch(
+                &cuda, &mut d_xq, &mut d_xs, &d_x, n_tokens, hidden, x_bpr,
+            )
+            .expect("qx");
+            // Include out-of-range sentinel (-1) to verify empty-slot zeroing.
+            let expert_ids = vec![0i32, 3, -1, 5, 1, 2];
+            let d_ids = cuda.alloc_i32(slots).expect("ids");
+            d_ids.upload_i32(&cuda, &expert_ids).expect("up ids");
+            let wrong_ids = vec![1i32, 4, 2, 0, 5, 3];
+            let d_wrong_ids = cuda.alloc_i32(slots).expect("wrong ids");
+            d_wrong_ids
+                .upload_i32(&cuda, &wrong_ids)
+                .expect("up wrong ids");
+
+            for (label, mode_tq) in [("nq4", Some(false)), ("tq", Some(true)), ("mixed", None)] {
+                for layout_kind in [0usize, 1, 2] {
+                    // 0 = Separate, 1 = Stacked Halves, 2 = Stacked Interleaved
+                    if mode_tq.is_none() && layout_kind != 0 {
+                        continue;
+                    }
+                    let (gate_mat, up_mat, layout_code) = if layout_kind == 0 {
+                        let gates: Vec<Mat> = (0..experts)
+                            .map(|e| {
+                                make_table_mat(width, hidden, e + 5, mode_tq.unwrap_or(e % 2 == 1))
+                            })
+                            .collect();
+                        let ups: Vec<Mat> = (0..experts)
+                            .map(|e| {
+                                make_table_mat(width, hidden, e + 19, mode_tq.unwrap_or(e % 2 == 0))
+                            })
+                            .collect();
+                        let g_refs: Vec<&Mat> = gates.iter().collect();
+                        let u_refs: Vec<&Mat> = ups.iter().collect();
+                        (
+                            TableExpertMatrix::from_separate(&cuda, &g_refs).expect("gate"),
+                            Some(TableExpertMatrix::from_separate(&cuda, &u_refs).expect("up")),
+                            TableGateUpLayout::Halves as i32,
+                        )
+                    } else {
+                        let tq = mode_tq.expect("stacked uniform");
+                        let stacked_mat =
+                            make_table_mat(experts * 2 * width, hidden, layout_kind + 41, tq);
+                        let code = if layout_kind == 1 {
+                            TableGateUpLayout::Halves as i32
+                        } else {
+                            TableGateUpLayout::Interleaved as i32
+                        };
+                        (
+                            TableExpertMatrix::from_stacked(
+                                &cuda,
+                                &stacked_mat,
+                                experts,
+                                2 * width,
+                            )
+                            .expect("stacked"),
+                            None,
+                            code,
+                        )
+                    };
+
+                    for activation in [
+                        RoutedActivation::Silu,
+                        RoutedActivation::SoftcappedSwiglu {
+                            gate_cap: 7.0,
+                            up_cap: 7.0,
+                        },
+                    ] {
+                        let (gate_cap, up_cap) = activation.caps();
+                        let ref_gu = cuda.alloc_f32(slots * 2 * width).expect("ref gu");
+                        let ref_xq = cuda.alloc_i8(slots * act_bpr * 32).expect("ref xq");
+                        let ref_xs = cuda.alloc_f32(slots * act_bpr).expect("ref xs");
+                        let fused_xq = cuda.alloc_i8(slots * act_bpr * 32).expect("fused xq");
+                        let fused_xs = cuda.alloc_f32(slots * act_bpr).expect("fused xs");
+                        let wrong_xq = cuda.alloc_i8(slots * act_bpr * 32).expect("wrong xq");
+                        let wrong_xs = cuda.alloc_f32(slots * act_bpr).expect("wrong xs");
+
+                        let (q_up, s_up, d_up, gu_rows, hint) = match &up_mat {
+                            Some(up) => (
+                                up.q.u8_const("test").unwrap(),
+                                up.scales.u16_const("test").unwrap(),
+                                up.desc
+                                    .u8_const("test")
+                                    .unwrap()
+                                    .cast::<ffi::QuantTableExpertDesc>(),
+                                width as i32,
+                                combine_format_hints(gate_mat.format_hint(), up.format_hint()),
+                            ),
+                            None => (
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                (2 * width) as i32,
+                                gate_mat.format_hint(),
+                            ),
+                        };
+
+                        unsafe {
+                            let s1 = ffi::mantleCudaMoeTableGateUpDp4aBatch(
+                                gate_mat.q.u8_const("test").unwrap(),
+                                gate_mat.scales.u16_const("test").unwrap(),
+                                gate_mat
+                                    .desc
+                                    .u8_const("test")
+                                    .unwrap()
+                                    .cast::<ffi::QuantTableExpertDesc>(),
+                                q_up,
+                                s_up,
+                                d_up,
+                                d_ids.i32_const("test").unwrap(),
+                                d_xq.i8_const("test").unwrap(),
+                                d_xs.f32_const("test").unwrap(),
+                                ref_gu.f32_ptr("test").unwrap(),
+                                gu_rows,
+                                n_tokens as i32,
+                                top_k as i32,
+                                experts as i32,
+                                hidden as i32,
+                                x_bpr as i32,
+                                hint,
+                                cuda.stream,
+                            );
+                            assert_eq!(s1, 0);
+                            if layout_kind == 0
+                                && label == "nq4"
+                                && activation == RoutedActivation::Silu
+                            {
+                                let single_gu =
+                                    cuda.alloc_f32(top_k * 2 * width).expect("single gu");
+                                let s0 = ffi::mantleCudaMoeTableGateUpDp4a(
+                                    gate_mat.q.u8_const("test").unwrap(),
+                                    gate_mat.scales.u16_const("test").unwrap(),
+                                    gate_mat
+                                        .desc
+                                        .u8_const("test")
+                                        .unwrap()
+                                        .cast::<ffi::QuantTableExpertDesc>(),
+                                    q_up,
+                                    s_up,
+                                    d_up,
+                                    d_ids.i32_const("test").unwrap(),
+                                    d_xq.i8_const("test").unwrap(),
+                                    d_xs.f32_const("test").unwrap(),
+                                    single_gu.f32_ptr("test").unwrap(),
+                                    gu_rows,
+                                    top_k as i32,
+                                    experts as i32,
+                                    hidden as i32,
+                                    x_bpr as i32,
+                                    hint,
+                                    cuda.stream,
+                                );
+                                assert_eq!(s0, 0);
+                            }
+                            let s2 = ffi::mantleCudaMoeActQuantize(
+                                ref_gu.f32_const("test").unwrap(),
+                                ref_xq.i8_ptr("test").unwrap(),
+                                ref_xs.f32_ptr("test").unwrap(),
+                                width as i32,
+                                act_bpr as i32,
+                                slots as i32,
+                                layout_code,
+                                activation.code(),
+                                gate_cap,
+                                up_cap,
+                                cuda.stream,
+                            );
+                            assert_eq!(s2, 0);
+                            let s3 = ffi::mantleCudaMoeTableGateUpActQuantDp4a(
+                                gate_mat.q.u8_const("test").unwrap(),
+                                gate_mat.scales.u16_const("test").unwrap(),
+                                gate_mat
+                                    .desc
+                                    .u8_const("test")
+                                    .unwrap()
+                                    .cast::<ffi::QuantTableExpertDesc>(),
+                                q_up,
+                                s_up,
+                                d_up,
+                                d_ids.i32_const("test").unwrap(),
+                                d_xq.i8_const("test").unwrap(),
+                                d_xs.f32_const("test").unwrap(),
+                                fused_xq.i8_ptr("test").unwrap(),
+                                fused_xs.f32_ptr("test").unwrap(),
+                                width as i32,
+                                n_tokens as i32,
+                                top_k as i32,
+                                experts as i32,
+                                hidden as i32,
+                                x_bpr as i32,
+                                act_bpr as i32,
+                                layout_code,
+                                activation.code(),
+                                gate_cap,
+                                up_cap,
+                                hint,
+                                cuda.stream,
+                            );
+                            assert_eq!(s3, 0);
+                            let s4 = ffi::mantleCudaMoeTableGateUpActQuantDp4a(
+                                gate_mat.q.u8_const("test").unwrap(),
+                                gate_mat.scales.u16_const("test").unwrap(),
+                                gate_mat
+                                    .desc
+                                    .u8_const("test")
+                                    .unwrap()
+                                    .cast::<ffi::QuantTableExpertDesc>(),
+                                q_up,
+                                s_up,
+                                d_up,
+                                d_wrong_ids.i32_const("test").unwrap(),
+                                d_xq.i8_const("test").unwrap(),
+                                d_xs.f32_const("test").unwrap(),
+                                wrong_xq.i8_ptr("test").unwrap(),
+                                wrong_xs.f32_ptr("test").unwrap(),
+                                width as i32,
+                                n_tokens as i32,
+                                top_k as i32,
+                                experts as i32,
+                                hidden as i32,
+                                x_bpr as i32,
+                                act_bpr as i32,
+                                layout_code,
+                                activation.code(),
+                                gate_cap,
+                                up_cap,
+                                hint,
+                                cuda.stream,
+                            );
+                            assert_eq!(s4, 0);
+                        }
+
+                        let mut got_xq = vec![0i8; slots * act_bpr * 32];
+                        let mut got_xs = vec![0.0f32; slots * act_bpr];
+                        let mut want_xq = vec![0i8; slots * act_bpr * 32];
+                        let mut want_xs = vec![0.0f32; slots * act_bpr];
+                        let mut bad_xs = vec![0.0f32; slots * act_bpr];
+                        fused_xq.download_i8(&cuda, &mut got_xq).unwrap();
+                        fused_xs.download(&cuda, &mut got_xs).unwrap();
+                        ref_xq.download_i8(&cuda, &mut want_xq).unwrap();
+                        ref_xs.download(&cuda, &mut want_xs).unwrap();
+                        wrong_xs.download(&cuda, &mut bad_xs).unwrap();
+
+                        assert_eq!(
+                            got_xq, want_xq,
+                            "xq mismatch {label} layout={layout_kind} width={width}"
+                        );
+                        assert_eq!(
+                            got_xs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            want_xs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "xs mismatch {label} layout={layout_kind} width={width}"
+                        );
+                        assert_ne!(got_xs, bad_xs, "discrimination failed");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bf16_router_matches_f32_for_table_and_native_decode_and_batch() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let blas = Blas::new(&cuda).expect("blas");
+        let experts = 8usize;
+        let top_k = 2usize;
+        let width = 64usize;
+        let hidden = 64usize;
+        let n_tokens = 3usize;
+
+        // Quantize router weights to exact BF16 values and expand back to F32 so
+        // both buffers represent the exact same weights.
+        let mut router_bf16_bytes = Vec::with_capacity(experts * hidden * 2);
+        let mut router_f32 = Vec::with_capacity(experts * hidden);
+        for e in 0..experts {
+            for c in 0..hidden {
+                let raw = (((e * 17 + c * 5) % 29) as f32 - 14.0) * 0.04 + (e as f32) * 0.03;
+                let bf16 = ((raw.to_bits() + 0x8000) >> 16) as u16;
+                router_bf16_bytes.extend_from_slice(&bf16.to_le_bytes());
+                router_f32.push(f32::from_bits(u32::from(bf16) << 16));
+            }
+        }
+        let d_router_f32 = cuda.alloc_from(&router_f32).expect("router f32");
+        let d_router_bf16 = cuda.alloc_bf16(experts * hidden).expect("router bf16");
+        d_router_bf16
+            .upload_bytes(&cuda, &router_bf16_bytes)
+            .expect("upload bf16 router");
+
+        let bias: Vec<f32> = (0..experts).map(|i| (i as f32) * 0.25).collect();
+        let d_bias = cuda.alloc_from(&bias).expect("bias");
+        let x_batch: Vec<f32> = (0..n_tokens * hidden)
+            .map(|i| (((i * 13 + 7) % 31) as f32 - 15.0) * 0.06)
+            .collect();
+        let d_x_one = cuda.alloc_from(&x_batch[..hidden]).expect("x1");
+        let d_x_batch = cuda.alloc_from(&x_batch).expect("xb");
+        let d_wrong_x = cuda
+            .alloc_from(&x_batch.iter().map(|v| -v).collect::<Vec<_>>())
+            .expect("wrong x");
+
+        // Table MoE decode + batch
+        let table_gu = TableExpertMatrix::from_stacked(
+            &cuda,
+            &make_table_mat(experts * 2 * width, hidden, 71, false),
+            experts,
+            2 * width,
+        )
+        .expect("table gu");
+        let table_dn = TableExpertMatrix::from_stacked(
+            &cuda,
+            &make_table_mat(experts * hidden, width, 73, false),
+            experts,
+            hidden,
+        )
+        .expect("table dn");
+        let table_layout = TableExpertLayout::Stacked {
+            gate_up: table_gu,
+            down: table_dn,
+            layout: TableGateUpLayout::Interleaved,
+        };
+        let mut t_scratch = TableRoutedScratch::new(&cuda, experts, top_k, width, hidden).unwrap();
+        let mut t_f32 = cuda.alloc_f32(hidden).unwrap();
+        let mut t_bf16 = cuda.alloc_f32(hidden).unwrap();
+        let mut t_wrong = cuda.alloc_f32(hidden).unwrap();
+        routed_table_ffn(
+            &cuda,
+            &blas,
+            &d_x_one,
+            &d_router_f32,
+            Some(&d_bias),
+            bias.len(),
+            &table_layout,
+            top_k,
+            1.0,
+            0.0,
+            RouterScore::ExactSigmoid,
+            RoutedActivation::Silu,
+            &mut t_scratch,
+            &mut t_f32,
+            false,
+        )
+        .unwrap();
+        routed_table_ffn(
+            &cuda,
+            &blas,
+            &d_x_one,
+            &d_router_bf16,
+            Some(&d_bias),
+            bias.len(),
+            &table_layout,
+            top_k,
+            1.0,
+            0.0,
+            RouterScore::ExactSigmoid,
+            RoutedActivation::Silu,
+            &mut t_scratch,
+            &mut t_bf16,
+            false,
+        )
+        .unwrap();
+        routed_table_ffn(
+            &cuda,
+            &blas,
+            &d_wrong_x,
+            &d_router_bf16,
+            Some(&d_bias),
+            bias.len(),
+            &table_layout,
+            top_k,
+            1.0,
+            0.0,
+            RouterScore::ExactSigmoid,
+            RoutedActivation::Silu,
+            &mut t_scratch,
+            &mut t_wrong,
+            false,
+        )
+        .unwrap();
+        let mut got_t_f32 = vec![0.0f32; hidden];
+        let mut got_t_bf16 = vec![0.0f32; hidden];
+        let mut got_t_wrong = vec![0.0f32; hidden];
+        t_f32.download(&cuda, &mut got_t_f32).unwrap();
+        t_bf16.download(&cuda, &mut got_t_bf16).unwrap();
+        t_wrong.download(&cuda, &mut got_t_wrong).unwrap();
+        assert!(relative(&got_t_bf16, &got_t_f32) < 1e-4);
+        assert!(relative(&got_t_bf16, &got_t_wrong) > 0.1);
+
+        let mut tb_scratch = TableRoutedBatchScratch::default();
+        let mut tb_f32 = cuda.alloc_f32(n_tokens * hidden).unwrap();
+        let mut tb_bf16 = cuda.alloc_f32(n_tokens * hidden).unwrap();
+        routed_table_ffn_batch(
+            &cuda,
+            &blas,
+            &d_x_batch,
+            &d_router_f32,
+            Some(&d_bias),
+            bias.len(),
+            &table_layout,
+            top_k,
+            1.0,
+            0.0,
+            RouterScore::ExactSigmoid,
+            RoutedActivation::Silu,
+            &mut tb_scratch,
+            &mut tb_f32,
+            n_tokens,
+            false,
+        )
+        .unwrap();
+        routed_table_ffn_batch(
+            &cuda,
+            &blas,
+            &d_x_batch,
+            &d_router_bf16,
+            Some(&d_bias),
+            bias.len(),
+            &table_layout,
+            top_k,
+            1.0,
+            0.0,
+            RouterScore::ExactSigmoid,
+            RoutedActivation::Silu,
+            &mut tb_scratch,
+            &mut tb_bf16,
+            n_tokens,
+            false,
+        )
+        .unwrap();
+        let mut got_tb_f32 = vec![0.0f32; n_tokens * hidden];
+        let mut got_tb_bf16 = vec![0.0f32; n_tokens * hidden];
+        tb_f32.download(&cuda, &mut got_tb_f32).unwrap();
+        tb_bf16.download(&cuda, &mut got_tb_bf16).unwrap();
+        assert!(relative(&got_tb_bf16, &got_tb_f32) < 5e-3);
+
+        // Native NVFP4 MoE decode + batch
+        let nv_gu_codes: Vec<u8> = (0..experts * 2 * width * hidden / 2)
+            .map(|i| (((i * 37) & 0x0F) << 4 | ((i * 29) & 0x0F)) as u8)
+            .collect();
+        let nv_gu_scales: Vec<u8> = (0..experts * 2 * width * hidden / 16)
+            .map(|i| 0x30 + (i % 12) as u8)
+            .collect();
+        let nv_gu_factors: Vec<f32> = (0..experts).map(|e| 1.0 - 0.05 * e as f32).collect();
+        let nv_dn_codes: Vec<u8> = (0..experts * hidden * width / 2)
+            .map(|i| (((i * 41) & 0x0F) << 4 | ((i * 31) & 0x0F)) as u8)
+            .collect();
+        let nv_dn_scales: Vec<u8> = (0..experts * hidden * width / 16)
+            .map(|i| 0x2C + (i % 12) as u8)
+            .collect();
+        let nv_dn_factors: Vec<f32> = (0..experts).map(|e| 0.8 + 0.03 * e as f32).collect();
+        let gu_payload = mcf::encode_native_experts(
+            ExpertFormat::NvFp4,
+            &[experts as u64, (2 * width) as u64, hidden as u64],
+            &nv_gu_codes,
+            &nv_gu_scales,
+            Some(&nv_gu_factors),
+        )
+        .unwrap();
+        let dn_payload = mcf::encode_native_experts(
+            ExpertFormat::NvFp4,
+            &[experts as u64, hidden as u64, width as u64],
+            &nv_dn_codes,
+            &nv_dn_scales,
+            Some(&nv_dn_factors),
+        )
+        .unwrap();
+        let nv_gu = NativeExpertWeights::from_payload(
+            &cuda,
+            ExpertFormat::NvFp4,
+            [experts, 2 * width, hidden],
+            &gu_payload,
+        )
+        .unwrap();
+        let nv_dn = NativeExpertWeights::from_payload(
+            &cuda,
+            ExpertFormat::NvFp4,
+            [experts, hidden, width],
+            &dn_payload,
+        )
+        .unwrap();
+        let mut n_scratch = RoutedScratch::new(&cuda, experts, top_k, width, hidden).unwrap();
+        let mut n_f32 = cuda.alloc_f32(hidden).unwrap();
+        let mut n_bf16 = cuda.alloc_f32(hidden).unwrap();
+        routed_ffn(
+            &cuda,
+            &blas,
+            &d_x_one,
+            &d_router_f32,
+            Some(&d_bias),
+            bias.len(),
+            &nv_gu,
+            &nv_dn,
+            top_k,
+            1.0,
+            0.0,
+            RouterScore::ExactSigmoid,
+            RoutedActivation::Silu,
+            &mut n_scratch,
+            &mut n_f32,
+        )
+        .unwrap();
+        routed_ffn(
+            &cuda,
+            &blas,
+            &d_x_one,
+            &d_router_bf16,
+            Some(&d_bias),
+            bias.len(),
+            &nv_gu,
+            &nv_dn,
+            top_k,
+            1.0,
+            0.0,
+            RouterScore::ExactSigmoid,
+            RoutedActivation::Silu,
+            &mut n_scratch,
+            &mut n_bf16,
+        )
+        .unwrap();
+        let mut got_n_f32 = vec![0.0f32; hidden];
+        let mut got_n_bf16 = vec![0.0f32; hidden];
+        n_f32.download(&cuda, &mut got_n_f32).unwrap();
+        n_bf16.download(&cuda, &mut got_n_bf16).unwrap();
+        assert!(relative(&got_n_bf16, &got_n_f32) < 1e-4);
+
+        let mut nb_scratch = NativeRoutedBatchScratch::default();
+        let mut nb_f32 = cuda.alloc_f32(n_tokens * hidden).unwrap();
+        let mut nb_bf16 = cuda.alloc_f32(n_tokens * hidden).unwrap();
+        routed_ffn_batch(
+            &cuda,
+            &blas,
+            &d_x_batch,
+            &d_router_f32,
+            Some(&d_bias),
+            bias.len(),
+            &nv_gu,
+            &nv_dn,
+            top_k,
+            1.0,
+            0.0,
+            RouterScore::ExactSigmoid,
+            RoutedActivation::Silu,
+            &mut nb_scratch,
+            &mut nb_f32,
+            n_tokens,
+        )
+        .unwrap();
+        routed_ffn_batch(
+            &cuda,
+            &blas,
+            &d_x_batch,
+            &d_router_bf16,
+            Some(&d_bias),
+            bias.len(),
+            &nv_gu,
+            &nv_dn,
+            top_k,
+            1.0,
+            0.0,
+            RouterScore::ExactSigmoid,
+            RoutedActivation::Silu,
+            &mut nb_scratch,
+            &mut nb_bf16,
+            n_tokens,
+        )
+        .unwrap();
+        let mut got_nb_f32 = vec![0.0f32; n_tokens * hidden];
+        let mut got_nb_bf16 = vec![0.0f32; n_tokens * hidden];
+        nb_f32.download(&cuda, &mut got_nb_f32).unwrap();
+        nb_bf16.download(&cuda, &mut got_nb_bf16).unwrap();
+        assert!(relative(&got_nb_bf16, &got_nb_f32) < 5e-3);
     }
 }

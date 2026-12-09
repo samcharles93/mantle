@@ -114,8 +114,7 @@ use crate::graph::{CudaGraphExec, capture_graph, capture_graph_no_warmup};
 use crate::moe::{
     NativeRoutedBatchScratch, RoutedActivation, TableExpertLayout, TableExpertMatrix,
     TableGateUpLayout, TablePreQuant, TableRoutedBatchScratch, TableRoutedScratch,
-    dot_sigmoid_scale_f32, routed_table_ffn_batch, routed_table_ffn_with_prequant,
-    table_mat_regions,
+    dot_sigmoid_scale_f32, routed_table_ffn_batch, table_mat_regions,
 };
 use crate::{
     AttentionOutEpilogue, AttentionSplits, Blas, Cuda, CudaError, DECODE_MAX_CHUNKS, DType,
@@ -1332,19 +1331,49 @@ impl DeviceFfn {
 
 /// Uploads a router weight matrix (decoded to f32 for cuBLAS GEMV) and optional
 /// selection bias vector to the device.
+pub(super) fn router_is_bf16(moe: &MoELayer, experts: usize, hidden: usize) -> bool {
+    matches!(
+        &moe.router,
+        Weight::Dense { mat, .. }
+            if mat.dtype == ModelDType::BF16
+                && mat.rows >= experts
+                && mat.cols == hidden
+                && mat.raw().len() >= experts * hidden * 2
+    )
+}
+
+pub(super) fn router_planned_bytes(moe: &MoELayer, experts: usize, hidden: usize) -> usize {
+    experts
+        * hidden
+        * if router_is_bf16(moe, experts, hidden) {
+            2
+        } else {
+            4
+        }
+}
+
 pub(super) fn upload_router_and_bias(
     cuda: &Cuda,
     moe: &MoELayer,
     experts: usize,
     hidden: usize,
 ) -> Result<(DeviceBuffer, Option<DeviceBuffer>, usize), DeviceError> {
-    let mut router_f32 = vec![0.0f32; experts * hidden];
-    let mut row = Vec::with_capacity(hidden);
-    for expert in 0..experts {
-        host_embedding_row(&moe.router, expert as u32, &mut row)?;
-        router_f32[expert * hidden..(expert + 1) * hidden].copy_from_slice(&row);
-    }
-    let router = cuda.alloc_from(&router_f32)?;
+    let router = if router_is_bf16(moe, experts, hidden) {
+        let Weight::Dense { mat, .. } = &moe.router else {
+            return Err(unsupported("expected dense bf16 router"));
+        };
+        let buf = cuda.alloc_bf16(experts * hidden)?;
+        buf.upload_bytes(cuda, &mat.raw()[..experts * hidden * 2])?;
+        buf
+    } else {
+        let mut router_f32 = vec![0.0f32; experts * hidden];
+        let mut row = Vec::with_capacity(hidden);
+        for expert in 0..experts {
+            host_embedding_row(&moe.router, expert as u32, &mut row)?;
+            router_f32[expert * hidden..(expert + 1) * hidden].copy_from_slice(&row);
+        }
+        cuda.alloc_from(&router_f32)?
+    };
     let (bias, bias_len) = if moe.expert_bias.is_empty() {
         (None, 0)
     } else {
@@ -1439,6 +1468,14 @@ impl DeviceSharedFfn {
             + self.bf16_act.byte_len()
             + self.x_quant.byte_len()
             + self.x_scale.byte_len()
+    }
+
+    fn is_cublas_free(&self, mode: Int8Decode, has_pre_quant: bool) -> bool {
+        mode == Int8Decode::Fast
+            && has_pre_quant
+            && quantised_width(&self.up) == Some(self.hidden)
+            && quantised_width(&self.gate) == Some(self.hidden)
+            && quantised_width(&self.down) == Some(self.width)
     }
 
     fn run(
@@ -1800,25 +1837,42 @@ impl TableRoutedFfn {
         out: &mut DeviceBuffer,
         pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
     ) -> Result<(), DeviceError> {
-        let (accumulate, routed_pre_quant) = if let Some((xq, xs)) = pre_quant {
-            let acc = if let Some(shared) = &mut self.shared {
-                shared.run(cuda, blas, mode, input, out, Some((xq, xs)))?;
-                true
+        let can_fork_shared = cuda.profile_handle().is_none()
+            && self
+                .shared
+                .as_ref()
+                .is_some_and(|s| s.is_cublas_free(mode, true));
+        let (accumulate, pending_join, routed_pre_quant) = if let Some((xq, xs)) = pre_quant {
+            let (acc, join) = if let Some(shared) = &mut self.shared {
+                if can_fork_shared {
+                    let (aux, guard) = cuda.fork_aux()?;
+                    shared.run(&aux, blas, mode, input, out, Some((xq, xs)))?;
+                    (true, Some(guard))
+                } else {
+                    shared.run(cuda, blas, mode, input, out, Some((xq, xs)))?;
+                    (true, None)
+                }
             } else {
-                false
+                (false, None)
             };
-            (acc, TablePreQuant::External { xq, xs })
+            (acc, join, TablePreQuant::External { xq, xs })
         } else if mode == Int8Decode::Fast {
             let hidden = self.experts.hidden();
             self.scratch.quantize_x(cuda, input, hidden)?;
-            let acc = if let Some(shared) = &mut self.shared {
+            let (acc, join) = if let Some(shared) = &mut self.shared {
                 let (xq, xs) = self.scratch.x_quant_buffers();
-                shared.run(cuda, blas, mode, input, out, Some((xq, xs)))?;
-                true
+                if can_fork_shared {
+                    let (aux, guard) = cuda.fork_aux()?;
+                    shared.run(&aux, blas, mode, input, out, Some((xq, xs)))?;
+                    (true, Some(guard))
+                } else {
+                    shared.run(cuda, blas, mode, input, out, Some((xq, xs)))?;
+                    (true, None)
+                }
             } else {
-                false
+                (false, None)
             };
-            (acc, TablePreQuant::ScratchReady)
+            (acc, join, TablePreQuant::ScratchReady)
         } else {
             let acc = if let Some(shared) = &mut self.shared {
                 shared.run(cuda, blas, mode, input, out, None)?;
@@ -1826,9 +1880,9 @@ impl TableRoutedFfn {
             } else {
                 false
             };
-            (acc, TablePreQuant::QuantizeScratch)
+            (acc, None, TablePreQuant::QuantizeScratch)
         };
-        routed_table_ffn_with_prequant(
+        crate::moe::routed_table_ffn_inner(
             cuda,
             blas,
             input,
@@ -1845,6 +1899,7 @@ impl TableRoutedFfn {
             out,
             accumulate,
             routed_pre_quant,
+            pending_join,
         )?;
         Ok(())
     }
@@ -2094,7 +2149,7 @@ fn planned_table_moe_aux_bytes(
     hidden: usize,
 ) -> Result<(usize, usize), DeviceError> {
     let experts = moe.experts.len();
-    let router_bytes = experts * hidden * 4;
+    let router_bytes = router_planned_bytes(moe, experts, hidden);
     let bias_bytes = if moe.expert_bias.is_empty() {
         0
     } else {
@@ -2182,7 +2237,7 @@ fn planned_host_shared_footprint(shared: &MoEShared, hidden: usize) -> Result<us
 }
 
 fn planned_device_moe_footprint(moe: &MoELayer, hidden: usize) -> Result<usize, DeviceError> {
-    let mut footprint = granule_round(moe.experts.len() * hidden * 4);
+    let mut footprint = granule_round(router_planned_bytes(moe, moe.experts.len(), hidden));
     if !moe.expert_bias.is_empty() {
         footprint = footprint.saturating_add(moe.expert_bias.len() * 4);
     }

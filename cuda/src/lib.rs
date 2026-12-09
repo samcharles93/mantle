@@ -173,13 +173,61 @@ fn check(code: i32, operation: &'static str) -> Result<(), CudaError> {
 /// Constructing this initialises the CUDA runtime on device 0. Dropping it
 /// destroys the stream; buffers are freed independently.
 pub struct Cuda {
-    stream: ffi::CudaStream,
+    pub(crate) stream: ffi::CudaStream,
+    aux_stream: ffi::CudaStream,
+    fork_event: ffi::CudaEvent,
+    join_event: ffi::CudaEvent,
+    owns_handles: bool,
     /// Multiprocessors on the device, which sizes how widely a launch splits.
     sm_count: usize,
     /// `(major, minor)` compute capability of the active device.
     compute_cap: (i32, i32),
     /// Present when per-operation timing is on; see [`profile`].
     profiler: Option<std::rc::Rc<profile::Recorder>>,
+}
+
+/// RAII join guard returned by [`Cuda::fork_aux`].
+///
+/// Dropping this guard joins `aux_stream` back onto `primary` even if an early
+/// `?` return exits before [`Self::join`], keeping CUDA graph capture valid.
+pub(crate) struct AuxJoinGuard<'a> {
+    primary: ffi::CudaStream,
+    aux: ffi::CudaStream,
+    join_event: ffi::CudaEvent,
+    joined: bool,
+    _marker: std::marker::PhantomData<&'a Cuda>,
+}
+
+fn join_streams(
+    primary: ffi::CudaStream,
+    aux: ffi::CudaStream,
+    join_event: ffi::CudaEvent,
+) -> Result<(), CudaError> {
+    // SAFETY: `aux` and `join_event` are live handles created in `Cuda::new`.
+    check(
+        unsafe { ffi::cudaEventRecord(join_event, aux) },
+        "cudaEventRecord",
+    )?;
+    // SAFETY: `primary` and `join_event` are live handles; flags = 0.
+    check(
+        unsafe { ffi::cudaStreamWaitEvent(primary, join_event, 0) },
+        "cudaStreamWaitEvent",
+    )
+}
+
+impl AuxJoinGuard<'_> {
+    pub(crate) fn join(mut self) -> Result<(), CudaError> {
+        self.joined = true;
+        join_streams(self.primary, self.aux, self.join_event)
+    }
+}
+
+impl Drop for AuxJoinGuard<'_> {
+    fn drop(&mut self) {
+        if !self.joined {
+            let _ = join_streams(self.primary, self.aux, self.join_event);
+        }
+    }
 }
 
 impl Cuda {
@@ -216,53 +264,135 @@ impl Cuda {
             ));
         }
         let mut stream: ffi::CudaStream = std::ptr::null_mut();
-        // SAFETY: `stream` is a valid out-parameter for cudaStreamCreate.
-        check(
-            unsafe { ffi::cudaStreamCreate(&mut stream) },
-            "cudaStreamCreate",
-        )?;
+        let mut aux_stream: ffi::CudaStream = std::ptr::null_mut();
+        let mut fork_event: ffi::CudaEvent = std::ptr::null_mut();
+        let mut join_event: ffi::CudaEvent = std::ptr::null_mut();
         let mut device = 0i32;
         let mut sms = 0i32;
         let mut major = 0i32;
         let mut minor = 0i32;
-        // SAFETY: all out-parameters are valid pointers to i32.
-        check(unsafe { ffi::cudaGetDevice(&mut device) }, "cudaGetDevice")?;
-        check(
+        let init_res = (|| -> Result<(), CudaError> {
+            // SAFETY: valid out-parameters for stream, event, and device queries.
+            check(
+                unsafe { ffi::cudaStreamCreate(&mut stream) },
+                "cudaStreamCreate",
+            )?;
+            check(
+                unsafe {
+                    ffi::cudaStreamCreateWithFlags(&mut aux_stream, ffi::CUDA_STREAM_NON_BLOCKING)
+                },
+                "cudaStreamCreateWithFlags",
+            )?;
+            check(
+                unsafe {
+                    ffi::cudaEventCreateWithFlags(&mut fork_event, ffi::CUDA_EVENT_DISABLE_TIMING)
+                },
+                "cudaEventCreateWithFlags",
+            )?;
+            check(
+                unsafe {
+                    ffi::cudaEventCreateWithFlags(&mut join_event, ffi::CUDA_EVENT_DISABLE_TIMING)
+                },
+                "cudaEventCreateWithFlags",
+            )?;
+            check(unsafe { ffi::cudaGetDevice(&mut device) }, "cudaGetDevice")?;
+            check(
+                unsafe {
+                    ffi::cudaDeviceGetAttribute(
+                        &mut sms,
+                        ffi::CUDA_DEV_ATTR_MULTIPROCESSOR_COUNT,
+                        device,
+                    )
+                },
+                "cudaDeviceGetAttribute",
+            )?;
+            check(
+                unsafe {
+                    ffi::cudaDeviceGetAttribute(
+                        &mut major,
+                        ffi::CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR,
+                        device,
+                    )
+                },
+                "cudaDeviceGetAttribute",
+            )?;
+            check(
+                unsafe {
+                    ffi::cudaDeviceGetAttribute(
+                        &mut minor,
+                        ffi::CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MINOR,
+                        device,
+                    )
+                },
+                "cudaDeviceGetAttribute",
+            )?;
+            Ok(())
+        })();
+        if let Err(err) = init_res {
+            // SAFETY: clean up any partially initialized handles once on error.
             unsafe {
-                ffi::cudaDeviceGetAttribute(
-                    &mut sms,
-                    ffi::CUDA_DEV_ATTR_MULTIPROCESSOR_COUNT,
-                    device,
-                )
-            },
-            "cudaDeviceGetAttribute",
-        )?;
-        check(
-            unsafe {
-                ffi::cudaDeviceGetAttribute(
-                    &mut major,
-                    ffi::CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR,
-                    device,
-                )
-            },
-            "cudaDeviceGetAttribute",
-        )?;
-        check(
-            unsafe {
-                ffi::cudaDeviceGetAttribute(
-                    &mut minor,
-                    ffi::CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MINOR,
-                    device,
-                )
-            },
-            "cudaDeviceGetAttribute",
-        )?;
+                if !join_event.is_null() {
+                    let _ = ffi::cudaEventDestroy(join_event);
+                }
+                if !fork_event.is_null() {
+                    let _ = ffi::cudaEventDestroy(fork_event);
+                }
+                if !aux_stream.is_null() {
+                    let _ = ffi::cudaStreamDestroy(aux_stream);
+                }
+                if !stream.is_null() {
+                    let _ = ffi::cudaStreamDestroy(stream);
+                }
+            }
+            return Err(err);
+        }
         Ok(Self {
             stream,
+            aux_stream,
+            fork_event,
+            join_event,
+            owns_handles: true,
             sm_count: usize::try_from(sms).unwrap_or(1).max(1),
             compute_cap: (major, minor),
             profiler: None,
         })
+    }
+
+    /// Forks the execution timeline onto the internal non-blocking auxiliary
+    /// stream so cuBLAS-free kernels can overlap work on the primary stream.
+    ///
+    /// Callers must pass only pure CUDA kernels on the returned view (never
+    /// cuBLAS handles, which remain bound to `self.stream`).
+    pub(crate) fn fork_aux(
+        &self,
+    ) -> Result<(std::mem::ManuallyDrop<Self>, AuxJoinGuard<'_>), CudaError> {
+        // SAFETY: `stream`, `aux_stream`, and `fork_event` are live handles.
+        check(
+            unsafe { ffi::cudaEventRecord(self.fork_event, self.stream) },
+            "cudaEventRecord",
+        )?;
+        check(
+            unsafe { ffi::cudaStreamWaitEvent(self.aux_stream, self.fork_event, 0) },
+            "cudaStreamWaitEvent",
+        )?;
+        let aux_view = std::mem::ManuallyDrop::new(Self {
+            stream: self.aux_stream,
+            aux_stream: self.aux_stream,
+            fork_event: self.fork_event,
+            join_event: self.join_event,
+            owns_handles: false,
+            sm_count: self.sm_count,
+            compute_cap: self.compute_cap,
+            profiler: None,
+        });
+        let guard = AuxJoinGuard {
+            primary: self.stream,
+            aux: self.aux_stream,
+            join_event: self.join_event,
+            joined: false,
+            _marker: std::marker::PhantomData,
+        };
+        Ok((aux_view, guard))
     }
 
     /// Multiprocessors on the device.
@@ -474,10 +604,22 @@ impl Cuda {
 
 impl Drop for Cuda {
     fn drop(&mut self) {
-        if !self.stream.is_null() {
-            // SAFETY: the stream is owned by this `Cuda` and is destroyed once.
-            unsafe {
-                ffi::cudaStreamDestroy(self.stream);
+        if !self.owns_handles {
+            return;
+        }
+        // SAFETY: all handles are owned by this `Cuda` and destroyed once.
+        unsafe {
+            if !self.join_event.is_null() {
+                let _ = ffi::cudaEventDestroy(self.join_event);
+            }
+            if !self.fork_event.is_null() {
+                let _ = ffi::cudaEventDestroy(self.fork_event);
+            }
+            if !self.aux_stream.is_null() {
+                let _ = ffi::cudaStreamDestroy(self.aux_stream);
+            }
+            if !self.stream.is_null() {
+                let _ = ffi::cudaStreamDestroy(self.stream);
             }
         }
     }
@@ -1495,5 +1637,38 @@ mod tests {
                 .download_f32_into_pinned(&cuda, &mut dst, 8)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn fork_aux_stream_captures_and_replays_in_cuda_graph() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let a = cuda.alloc_from(&[1.0f32, 2.0, 3.0, 4.0]).expect("alloc a");
+        let b = cuda
+            .alloc_from(&[10.0f32, 20.0, 30.0, 40.0])
+            .expect("alloc b");
+        let mut out_aux = cuda.alloc_f32(4).expect("alloc aux");
+        let mut out_main = cuda.alloc_f32(4).expect("alloc main");
+
+        let mut graph_fn = |c: &Cuda| -> Result<(), super::CudaError> {
+            out_main.copy_device_range(c, &out_main, 0, &a, 0, 4)?;
+            out_aux.copy_device_range(c, &out_aux, 0, &b, 0, 4)?;
+            {
+                let (aux, join) = c.fork_aux()?;
+                crate::add_vectors(&aux, &mut out_aux, &a)?;
+                crate::add_vectors(c, &mut out_main, &b)?;
+                join.join()?;
+            }
+            crate::add_vectors(c, &mut out_main, &out_aux)?;
+            Ok(())
+        };
+        let graph =
+            crate::graph::capture_graph_no_warmup(&cuda, &mut graph_fn).expect("capture graph");
+
+        graph.launch(&cuda).expect("launch graph");
+        let mut got = vec![0.0f32; 4];
+        out_main.download(&cuda, &mut got).expect("download");
+        assert_eq!(got, vec![22.0, 44.0, 66.0, 88.0]);
     }
 }

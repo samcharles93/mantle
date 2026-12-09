@@ -1152,13 +1152,87 @@ __device__ __forceinline__ void qd_table_rows_dot_halfwarp_accum(
   }
 }
 
+// Format specialization mode for table MoE kernels (`formatHint`:
+// `0 = Nq4, 1 = Tq, other = Mixed/Dynamic`).
+enum TableFmtMode {
+  TABLE_FMT_DYNAMIC = 0,
+  TABLE_FMT_NQ4 = 1,
+  TABLE_FMT_TQ = 2,
+};
+
+static inline int qd_format_hint_to_mode(int formatHint) {
+  if (formatHint == TABLE_NQ4)
+    return TABLE_FMT_NQ4;
+  if (formatHint == TABLE_TQ)
+    return TABLE_FMT_TQ;
+  return TABLE_FMT_DYNAMIC;
+}
+
+template <int FmtMode, int kRows, bool kScaleByWeight>
+__device__ __forceinline__ void qd_table_rows_dot_dispatch(
+    const uint8_t *__restrict__ qBase, const uint16_t *__restrict__ scalesBase,
+    const QuantTableExpertDesc &d, int row0, int rows,
+    const int8_t *__restrict__ xq, const float *__restrict__ xs,
+    int blocks_per_row, int cols, int lane, float weight, float acc[kRows]) {
+  if constexpr (FmtMode == TABLE_FMT_NQ4) {
+    qd_table_rows_dot_accum<Nq4Format, kRows, kScaleByWeight>(
+        qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, lane,
+        weight, acc);
+  } else if constexpr (FmtMode == TABLE_FMT_TQ) {
+    qd_table_rows_dot_accum<TqFormat, kRows, kScaleByWeight>(
+        qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, lane,
+        weight, acc);
+  } else if (d.format == TABLE_TQ) {
+    qd_table_rows_dot_accum<TqFormat, kRows, kScaleByWeight>(
+        qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, lane,
+        weight, acc);
+  } else {
+    qd_table_rows_dot_accum<Nq4Format, kRows, kScaleByWeight>(
+        qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, lane,
+        weight, acc);
+  }
+}
+
+template <int FmtMode, int kRows>
+__device__ __forceinline__ void qd_table_rows_dot_halfwarp_dispatch(
+    const uint8_t *__restrict__ qBase, const uint16_t *__restrict__ scalesBase,
+    const QuantTableExpertDesc &d, int row0, int rows,
+    const int8_t *__restrict__ xq, const float *__restrict__ xs,
+    int blocks_per_row, int cols, int subLane, float weight, float acc[kRows]) {
+  if constexpr (FmtMode == TABLE_FMT_NQ4) {
+    qd_table_rows_dot_halfwarp_accum<Nq4Format, kRows>(
+        qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, subLane,
+        weight, acc);
+  } else if constexpr (FmtMode == TABLE_FMT_TQ) {
+    qd_table_rows_dot_halfwarp_accum<TqFormat, kRows>(
+        qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, subLane,
+        weight, acc);
+  } else if (d.format == TABLE_TQ) {
+    qd_table_rows_dot_halfwarp_accum<TqFormat, kRows>(
+        qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, subLane,
+        weight, acc);
+  } else {
+    qd_table_rows_dot_halfwarp_accum<Nq4Format, kRows>(
+        qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, subLane,
+        weight, acc);
+  }
+}
+
+__device__ __forceinline__ float qd_swiglu_value(
+    float g, float u, int actMode, float gateCap, float upCap) {
+  const float sig = 1.0f / (1.0f + expf(-g));
+  if (actMode == 0)
+    return sig * g * u;
+  return (gateCap * tanhf(g / gateCap)) * sig * (upCap * tanhf(u / upCap));
+}
+
 // Gate/Up projection for `topK` selected experts indexed directly on the device.
 // Separate experts (`qUp != nullptr`): `rows` is `intermediate`, `grid.x` is
 // `2 * halfBlocks` so gate and up never share a warp, and output per slot is
 // `[gate(rows), up(rows)]` (halves layout).
 // Stacked experts (`qUp == nullptr`): `rows` is `2 * intermediate` and output
 // per slot keeps the stacked tensor's row order.
-template <int kRows>
+template <int FmtMode, int kRows>
 __global__ void moe_table_gate_up_dp4a_kernel(
     const uint8_t *__restrict__ qGate, const uint16_t *__restrict__ scalesGate,
     const QuantTableExpertDesc *__restrict__ descGate,
@@ -1204,20 +1278,102 @@ __global__ void moe_table_gate_up_dp4a_kernel(
 #pragma unroll
   for (int r = 0; r < kRows; r++)
     acc[r] = 0.0f;
-  if (d.format == TABLE_TQ) {
-    qd_table_rows_dot_accum<TqFormat, kRows, false>(
-        qBase, scalesBase, d, localRow0, rows, xqTok, xsTok, blocksPerRow, cols,
-        lane, 1.0f, acc);
-  } else {
-    qd_table_rows_dot_accum<Nq4Format, kRows, false>(
-        qBase, scalesBase, d, localRow0, rows, xqTok, xsTok, blocksPerRow, cols,
-        lane, 1.0f, acc);
-  }
+  qd_table_rows_dot_dispatch<FmtMode, kRows, false>(
+      qBase, scalesBase, d, localRow0, rows, xqTok, xsTok, blocksPerRow, cols,
+      lane, 1.0f, acc);
 #pragma unroll
   for (int r = 0; r < kRows; r++) {
     const float total = qd_warp_reduce_sum(acc[r]);
     if (lane == 0 && localRow0 + r < rows)
       outPtr[r] = total;
+  }
+}
+
+// Fused gate_up + SwiGLU activation + int8 activation quantization per
+// 32-element output block (`blk = blockIdx.x`, `slot = blockIdx.y`,
+// `tok = blockIdx.z`), eliminating the `topK * 2 * width` F32 intermediate.
+template <int FmtMode>
+__global__ void moe_table_gate_up_act_quant_dp4a_kernel(
+    const uint8_t *__restrict__ qGate, const uint16_t *__restrict__ scalesGate,
+    const QuantTableExpertDesc *__restrict__ descGate,
+    const uint8_t *__restrict__ qUp, const uint16_t *__restrict__ scalesUp,
+    const QuantTableExpertDesc *__restrict__ descUp,
+    const int *__restrict__ expertIds, const int8_t *__restrict__ xq,
+    const float *__restrict__ xs, int8_t *__restrict__ actXq,
+    float *__restrict__ actXs, int width, int topK, int numExperts, int cols,
+    int xBpr, int actBpr, int layout, int actMode, float gateCap, float upCap) {
+  const int lane = threadIdx.x & (QD_WARP - 1);
+  const int warp = threadIdx.x / QD_WARP;
+  const int blk = blockIdx.x;
+  const int slot = blockIdx.y;
+  const int tok = blockIdx.z;
+  const int flatSlot = tok * topK + slot;
+  const int idx0 = blk * QD_BLOCK + warp * 4;
+  __shared__ float sAct[QD_BLOCK];
+
+  const int eid = __ldg(expertIds + flatSlot);
+  if (eid >= 0 && eid < numExperts && idx0 < width) {
+    const int8_t *xqTok = xq + static_cast<size_t>(tok) * xBpr * QD_BLOCK;
+    const float *xsTok = xs + static_cast<size_t>(tok) * xBpr;
+    const QuantTableExpertDesc dGate = descGate[eid];
+    float gate[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float up[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (qUp != nullptr) {
+      const QuantTableExpertDesc dUp = descUp[eid];
+      qd_table_rows_dot_dispatch<FmtMode, 4, false>(
+          qGate, scalesGate, dGate, idx0, width, xqTok, xsTok, xBpr, cols, lane,
+          1.0f, gate);
+      qd_table_rows_dot_dispatch<FmtMode, 4, false>(
+          qUp, scalesUp, dUp, idx0, width, xqTok, xsTok, xBpr, cols, lane,
+          1.0f, up);
+    } else if (layout == 0) {
+      qd_table_rows_dot_dispatch<FmtMode, 4, false>(
+          qGate, scalesGate, dGate, idx0, width, xqTok, xsTok, xBpr, cols, lane,
+          1.0f, gate);
+      qd_table_rows_dot_dispatch<FmtMode, 4, false>(
+          qGate, scalesGate, dGate, width + idx0, 2 * width, xqTok, xsTok, xBpr,
+          cols, lane, 1.0f, up);
+    } else {
+      float pair0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      qd_table_rows_dot_dispatch<FmtMode, 4, false>(
+          qGate, scalesGate, dGate, 2 * idx0, 2 * width, xqTok, xsTok, xBpr,
+          cols, lane, 1.0f, pair0);
+      gate[0] = pair0[0];
+      up[0] = pair0[1];
+      gate[1] = pair0[2];
+      up[1] = pair0[3];
+      if (idx0 + 2 < width) {
+        float pair1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        qd_table_rows_dot_dispatch<FmtMode, 4, false>(
+            qGate, scalesGate, dGate, 2 * idx0 + 4, 2 * width, xqTok, xsTok,
+            xBpr, cols, lane, 1.0f, pair1);
+        gate[2] = pair1[0];
+        up[2] = pair1[1];
+        gate[3] = pair1[2];
+        up[3] = pair1[3];
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < 4; r++) {
+      const float g = qd_warp_reduce_sum(gate[r]);
+      const float u = qd_warp_reduce_sum(up[r]);
+      if (lane == 0) {
+        sAct[warp * 4 + r] =
+            (idx0 + r < width) ? qd_swiglu_value(g, u, actMode, gateCap, upCap) : 0.0f;
+      }
+    }
+  } else if (lane == 0) {
+#pragma unroll
+    for (int r = 0; r < 4; r++)
+      sAct[warp * 4 + r] = 0.0f;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    const int col = blk * QD_BLOCK + lane;
+    const int valid = col < width;
+    qd_quantize_block(valid ? sAct[lane] : 0.0f, valid, lane,
+                      actXq + static_cast<size_t>(flatSlot) * actBpr * QD_BLOCK,
+                      actXs + static_cast<size_t>(flatSlot) * actBpr, blk);
   }
 }
 
@@ -1244,12 +1400,7 @@ __global__ void moe_act_quantize_kernel(const float *__restrict__ gateUp,
                                   : __ldg(gateUp + slotBase + col);
     const float u = (layout == 1) ? __ldg(gateUp + slotBase + 2 * col + 1)
                                   : __ldg(gateUp + slotBase + width + col);
-    const float sig = 1.0f / (1.0f + expf(-g));
-    if (actMode == 0) {
-      val = sig * g * u;
-    } else {
-      val = (gateCap * tanhf(g / gateCap)) * sig * (upCap * tanhf(u / upCap));
-    }
+    val = qd_swiglu_value(g, u, actMode, gateCap, upCap);
   }
   qd_quantize_block(val, valid, lane,
                     actXq + static_cast<size_t>(slot) * blocksPerRow * QD_BLOCK,
@@ -1262,7 +1413,7 @@ __global__ void moe_act_quantize_kernel(const float *__restrict__ gateUp,
 // `kHalfWarp` is true (`blocksPerRow <= 16 && topK >= 2`), two 16-lane
 // half-warps evaluate even and odd slots in parallel before the final 32-lane
 // warp reduction sums both halves together.
-template <int kRows, int kSlotWarps>
+template <int FmtMode, int kRows, int kSlotWarps>
 __global__ void moe_table_down_accum_slot_dp4a_kernel(
     const uint8_t *__restrict__ qDown, const uint16_t *__restrict__ scalesDown,
     const QuantTableExpertDesc *__restrict__ descDown,
@@ -1299,15 +1450,9 @@ __global__ void moe_table_down_accum_slot_dp4a_kernel(
     const int8_t *xqSlot =
         tokActXq + static_cast<size_t>(slot) * blocksPerRow * QD_BLOCK;
     const float *xsSlot = tokActXs + static_cast<size_t>(slot) * blocksPerRow;
-    if (d.format == TABLE_TQ) {
-      qd_table_rows_dot_accum<TqFormat, kRows, true>(
-          qDown, scalesDown, d, row0, rows, xqSlot, xsSlot, blocksPerRow, cols,
-          lane, w, acc);
-    } else {
-      qd_table_rows_dot_accum<Nq4Format, kRows, true>(
-          qDown, scalesDown, d, row0, rows, xqSlot, xsSlot, blocksPerRow, cols,
-          lane, w, acc);
-    }
+    qd_table_rows_dot_dispatch<FmtMode, kRows, true>(
+        qDown, scalesDown, d, row0, rows, xqSlot, xsSlot, blocksPerRow, cols,
+        lane, w, acc);
   }
 
   __shared__ float smem[kSlotWarps][kRows];
@@ -1328,7 +1473,7 @@ __global__ void moe_table_down_accum_slot_dp4a_kernel(
   }
 }
 
-template <int kRows, bool kHalfWarp>
+template <int FmtMode, int kRows, bool kHalfWarp>
 __global__ void moe_table_down_accum_dp4a_kernel(
     const uint8_t *__restrict__ qDown, const uint16_t *__restrict__ scalesDown,
     const QuantTableExpertDesc *__restrict__ descDown,
@@ -1369,15 +1514,9 @@ __global__ void moe_table_down_accum_dp4a_kernel(
       const int8_t *xqSlot =
           tokActXq + static_cast<size_t>(slot) * blocksPerRow * QD_BLOCK;
       const float *xsSlot = tokActXs + static_cast<size_t>(slot) * blocksPerRow;
-      if (d.format == TABLE_TQ) {
-        qd_table_rows_dot_halfwarp_accum<TqFormat, kRows>(
-            qDown, scalesDown, d, row0, rows, xqSlot, xsSlot, blocksPerRow,
-            cols, subLane, w, acc);
-      } else {
-        qd_table_rows_dot_halfwarp_accum<Nq4Format, kRows>(
-            qDown, scalesDown, d, row0, rows, xqSlot, xsSlot, blocksPerRow,
-            cols, subLane, w, acc);
-      }
+      qd_table_rows_dot_halfwarp_dispatch<FmtMode, kRows>(
+          qDown, scalesDown, d, row0, rows, xqSlot, xsSlot, blocksPerRow, cols,
+          subLane, w, acc);
     }
   } else {
     for (int slot = 0; slot < topK; slot++) {
@@ -1389,15 +1528,9 @@ __global__ void moe_table_down_accum_dp4a_kernel(
       const int8_t *xqSlot =
           tokActXq + static_cast<size_t>(slot) * blocksPerRow * QD_BLOCK;
       const float *xsSlot = tokActXs + static_cast<size_t>(slot) * blocksPerRow;
-      if (d.format == TABLE_TQ) {
-        qd_table_rows_dot_accum<TqFormat, kRows, true>(
-            qDown, scalesDown, d, row0, rows, xqSlot, xsSlot, blocksPerRow,
-            cols, lane, w, acc);
-      } else {
-        qd_table_rows_dot_accum<Nq4Format, kRows, true>(
-            qDown, scalesDown, d, row0, rows, xqSlot, xsSlot, blocksPerRow,
-            cols, lane, w, acc);
-      }
+      qd_table_rows_dot_dispatch<FmtMode, kRows, true>(
+          qDown, scalesDown, d, row0, rows, xqSlot, xsSlot, blocksPerRow, cols,
+          lane, w, acc);
     }
   }
 
@@ -1409,7 +1542,19 @@ __global__ void moe_table_down_accum_dp4a_kernel(
   }
 }
 
-template <int kRows>
+#define QD_DISPATCH_FMT_MODE(HINT, FN, ...)                                    \
+  do {                                                                         \
+    switch (qd_format_hint_to_mode(HINT)) {                                    \
+      case TABLE_FMT_NQ4:                                                      \
+        return FN<TABLE_FMT_NQ4>(__VA_ARGS__);                                 \
+      case TABLE_FMT_TQ:                                                       \
+        return FN<TABLE_FMT_TQ>(__VA_ARGS__);                                  \
+      default:                                                                 \
+        return FN<TABLE_FMT_DYNAMIC>(__VA_ARGS__);                             \
+    }                                                                          \
+  } while (0)
+
+template <int FmtMode, int kRows>
 static void launch_moe_table_gate_up_dp4a(
     const uint8_t *qGate, const uint16_t *scalesGate,
     const QuantTableExpertDesc *descGate, const uint8_t *qUp,
@@ -1425,9 +1570,30 @@ static void launch_moe_table_gate_up_dp4a(
       static_cast<unsigned>((qUp != nullptr) ? (2 * halfBlocks) : halfBlocks);
   const dim3 grid(gridX, static_cast<unsigned>(topK),
                   static_cast<unsigned>(nTokens));
-  moe_table_gate_up_dp4a_kernel<kRows><<<grid, threads, 0, stream>>>(
+  moe_table_gate_up_dp4a_kernel<FmtMode, kRows><<<grid, threads, 0, stream>>>(
       qGate, scalesGate, descGate, qUp, scalesUp, descUp, expertIds, xq, xs, y,
       rows, halfBlocks, topK, numExperts, cols, blocksPerRow);
+}
+
+template <int FmtMode>
+static int launch_moe_table_gate_up_dp4a_typed(
+    const uint8_t *qGate, const uint16_t *scalesGate,
+    const QuantTableExpertDesc *descGate, const uint8_t *qUp,
+    const uint16_t *scalesUp, const QuantTableExpertDesc *descUp,
+    const int *expertIds, const int8_t *xq, const float *xs, float *y,
+    int rows, int nTokens, int topK, int numExperts, int cols, int blocksPerRow,
+    cudaStream_t stream) {
+  const int outRowsPerSlot = (qUp != nullptr) ? (2 * rows) : rows;
+  if (outRowsPerSlot >= 512) {
+    launch_moe_table_gate_up_dp4a<FmtMode, 2>(
+        qGate, scalesGate, descGate, qUp, scalesUp, descUp, expertIds, xq, xs,
+        y, rows, nTokens, topK, numExperts, cols, blocksPerRow, stream);
+  } else {
+    launch_moe_table_gate_up_dp4a<FmtMode, 1>(
+        qGate, scalesGate, descGate, qUp, scalesUp, descUp, expertIds, xq, xs,
+        y, rows, nTokens, topK, numExperts, cols, blocksPerRow, stream);
+  }
+  return (int)cudaGetLastError();
 }
 
 static int launch_moe_table_gate_up_dp4a_dispatch(
@@ -1436,7 +1602,7 @@ static int launch_moe_table_gate_up_dp4a_dispatch(
     const uint16_t *scalesUp, const QuantTableExpertDesc *descUp,
     const int *expertIds, const int8_t *xq, const float *xs, float *y,
     int rows, int nTokens, int topK, int numExperts, int cols, int blocksPerRow,
-    cudaStream_t stream) {
+    int formatHint, cudaStream_t stream) {
   if (!qGate || !scalesGate || !descGate || !expertIds || !xq || !xs || !y ||
       rows <= 0 || nTokens <= 0 || topK <= 0 || numExperts <= 0 || cols <= 0 ||
       blocksPerRow <= 0)
@@ -1445,22 +1611,60 @@ static int launch_moe_table_gate_up_dp4a_dispatch(
     return cudaErrorInvalidValue;
   if (static_cast<size_t>(blocksPerRow) * QD_BLOCK < static_cast<size_t>(cols))
     return cudaErrorInvalidValue;
-  const int outRowsPerSlot = (qUp != nullptr) ? (2 * rows) : rows;
-  if (outRowsPerSlot >= 512) {
-    launch_moe_table_gate_up_dp4a<2>(qGate, scalesGate, descGate, qUp, scalesUp,
-                                     descUp, expertIds, xq, xs, y, rows,
-                                     nTokens, topK, numExperts, cols,
-                                     blocksPerRow, stream);
-  } else {
-    launch_moe_table_gate_up_dp4a<1>(qGate, scalesGate, descGate, qUp, scalesUp,
-                                     descUp, expertIds, xq, xs, y, rows,
-                                     nTokens, topK, numExperts, cols,
-                                     blocksPerRow, stream);
-  }
+  QD_DISPATCH_FMT_MODE(formatHint, launch_moe_table_gate_up_dp4a_typed, qGate,
+                       scalesGate, descGate, qUp, scalesUp, descUp, expertIds,
+                       xq, xs, y, rows, nTokens, topK, numExperts, cols,
+                       blocksPerRow, stream);
+}
+
+template <int FmtMode>
+static int launch_moe_table_gate_up_act_quant_dp4a_typed(
+    const uint8_t *qGate, const uint16_t *scalesGate,
+    const QuantTableExpertDesc *descGate, const uint8_t *qUp,
+    const uint16_t *scalesUp, const QuantTableExpertDesc *descUp,
+    const int *expertIds, const int8_t *xq, const float *xs,
+    int8_t *actXq, float *actXs, int width, int nTokens, int topK,
+    int numExperts, int cols, int xBpr, int actBpr, int layout, int actMode,
+    float gateCap, float upCap, cudaStream_t stream) {
+  const int threads = QD_ROWS_PER_BLOCK * QD_WARP;
+  const dim3 grid(static_cast<unsigned>(actBpr), static_cast<unsigned>(topK),
+                  static_cast<unsigned>(nTokens));
+  moe_table_gate_up_act_quant_dp4a_kernel<FmtMode><<<grid, threads, 0, stream>>>(
+      qGate, scalesGate, descGate, qUp, scalesUp, descUp, expertIds, xq, xs,
+      actXq, actXs, width, topK, numExperts, cols, xBpr, actBpr, layout,
+      actMode, gateCap, upCap);
   return (int)cudaGetLastError();
 }
 
-template <int kRows, bool kHalfWarp>
+static int launch_moe_table_gate_up_act_quant_dp4a_dispatch(
+    const uint8_t *qGate, const uint16_t *scalesGate,
+    const QuantTableExpertDesc *descGate, const uint8_t *qUp,
+    const uint16_t *scalesUp, const QuantTableExpertDesc *descUp,
+    const int *expertIds, const int8_t *xq, const float *xs,
+    int8_t *actXq, float *actXs, int width, int nTokens, int topK,
+    int numExperts, int cols, int xBpr, int actBpr, int layout, int actMode,
+    float gateCap, float upCap, int formatHint, cudaStream_t stream) {
+  if (!qGate || !scalesGate || !descGate || !expertIds || !xq || !xs ||
+      !actXq || !actXs || width <= 0 || nTokens <= 0 || topK <= 0 ||
+      numExperts <= 0 || cols <= 0 || xBpr <= 0 || actBpr <= 0)
+    return cudaErrorInvalidValue;
+  if (qUp != nullptr && (!scalesUp || !descUp))
+    return cudaErrorInvalidValue;
+  if (static_cast<size_t>(xBpr) * QD_BLOCK < static_cast<size_t>(cols) ||
+      static_cast<size_t>(actBpr) * QD_BLOCK < static_cast<size_t>(width))
+    return cudaErrorInvalidValue;
+  if ((layout != 0 && layout != 1) || (actMode != 0 && actMode != 1))
+    return cudaErrorInvalidValue;
+  if (actMode == 1 && (!(gateCap > 0.0f) || !(upCap > 0.0f)))
+    return cudaErrorInvalidValue;
+  QD_DISPATCH_FMT_MODE(formatHint, launch_moe_table_gate_up_act_quant_dp4a_typed,
+                       qGate, scalesGate, descGate, qUp, scalesUp, descUp,
+                       expertIds, xq, xs, actXq, actXs, width, nTokens, topK,
+                       numExperts, cols, xBpr, actBpr, layout, actMode, gateCap,
+                       upCap, stream);
+}
+
+template <int FmtMode, int kRows, bool kHalfWarp>
 static void launch_moe_table_down_accum_dp4a(
     const uint8_t *qDown, const uint16_t *scalesDown,
     const QuantTableExpertDesc *descDown, const int *expertIds,
@@ -1472,31 +1676,26 @@ static void launch_moe_table_down_accum_dp4a(
   const unsigned rowBlocks =
       static_cast<unsigned>((static_cast<size_t>(rows) + rpb - 1) / rpb);
   const dim3 grid(rowBlocks, static_cast<unsigned>(nTokens));
-  moe_table_down_accum_dp4a_kernel<kRows, kHalfWarp>
+  moe_table_down_accum_dp4a_kernel<FmtMode, kRows, kHalfWarp>
       <<<grid, threads, 0, stream>>>(
           qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
           out, accumulate, rows, cols, blocksPerRow, topK, numExperts);
 }
 
-static int launch_moe_table_down_accum_dp4a_dispatch(
+template <int FmtMode>
+static int launch_moe_table_down_accum_dp4a_typed(
     const uint8_t *qDown, const uint16_t *scalesDown,
     const QuantTableExpertDesc *descDown, const int *expertIds,
     const float *expertWeights, const int8_t *actXq, const float *actXs,
     float *out, int accumulate, int rows, int cols, int blocksPerRow,
     int nTokens, int topK, int numExperts, cudaStream_t stream) {
-  if (!qDown || !scalesDown || !descDown || !expertIds || !expertWeights ||
-      !actXq || !actXs || !out || rows <= 0 || cols <= 0 ||
-      blocksPerRow <= 0 || nTokens <= 0 || topK <= 0 || numExperts <= 0)
-    return cudaErrorInvalidValue;
-  if (static_cast<size_t>(blocksPerRow) * QD_BLOCK < static_cast<size_t>(cols))
-    return cudaErrorInvalidValue;
   if (topK >= 8 && rows >= 256) {
     constexpr int kRows = 4;
     constexpr int kSlotWarps = 8;
     const unsigned rowBlocks =
         static_cast<unsigned>((static_cast<size_t>(rows) + kRows - 1) / kRows);
     const dim3 grid(rowBlocks, static_cast<unsigned>(nTokens));
-    moe_table_down_accum_slot_dp4a_kernel<kRows, kSlotWarps>
+    moe_table_down_accum_slot_dp4a_kernel<FmtMode, kRows, kSlotWarps>
         <<<grid, kSlotWarps * QD_WARP, 0, stream>>>(
             qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
             out, accumulate, rows, cols, blocksPerRow, topK, numExperts);
@@ -1506,7 +1705,7 @@ static int launch_moe_table_down_accum_dp4a_dispatch(
     const unsigned rowBlocks =
         static_cast<unsigned>((static_cast<size_t>(rows) + kRows - 1) / kRows);
     const dim3 grid(rowBlocks, static_cast<unsigned>(nTokens));
-    moe_table_down_accum_slot_dp4a_kernel<kRows, kSlotWarps>
+    moe_table_down_accum_slot_dp4a_kernel<FmtMode, kRows, kSlotWarps>
         <<<grid, kSlotWarps * QD_WARP, 0, stream>>>(
             qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
             out, accumulate, rows, cols, blocksPerRow, topK, numExperts);
@@ -1514,24 +1713,24 @@ static int launch_moe_table_down_accum_dp4a_dispatch(
     const bool useHalfWarp = (blocksPerRow <= 16 && topK >= 2);
     if (rows >= 512) {
       if (useHalfWarp) {
-        launch_moe_table_down_accum_dp4a<2, true>(
+        launch_moe_table_down_accum_dp4a<FmtMode, 2, true>(
             qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
             out, accumulate, rows, cols, blocksPerRow, nTokens, topK,
             numExperts, stream);
       } else {
-        launch_moe_table_down_accum_dp4a<2, false>(
+        launch_moe_table_down_accum_dp4a<FmtMode, 2, false>(
             qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
             out, accumulate, rows, cols, blocksPerRow, nTokens, topK,
             numExperts, stream);
       }
     } else {
       if (useHalfWarp) {
-        launch_moe_table_down_accum_dp4a<1, true>(
+        launch_moe_table_down_accum_dp4a<FmtMode, 1, true>(
             qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
             out, accumulate, rows, cols, blocksPerRow, nTokens, topK,
             numExperts, stream);
       } else {
-        launch_moe_table_down_accum_dp4a<1, false>(
+        launch_moe_table_down_accum_dp4a<FmtMode, 1, false>(
             qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
             out, accumulate, rows, cols, blocksPerRow, nTokens, topK,
             numExperts, stream);
@@ -1539,6 +1738,24 @@ static int launch_moe_table_down_accum_dp4a_dispatch(
     }
   }
   return (int)cudaGetLastError();
+}
+
+static int launch_moe_table_down_accum_dp4a_dispatch(
+    const uint8_t *qDown, const uint16_t *scalesDown,
+    const QuantTableExpertDesc *descDown, const int *expertIds,
+    const float *expertWeights, const int8_t *actXq, const float *actXs,
+    float *out, int accumulate, int rows, int cols, int blocksPerRow,
+    int nTokens, int topK, int numExperts, int formatHint, cudaStream_t stream) {
+  if (!qDown || !scalesDown || !descDown || !expertIds || !expertWeights ||
+      !actXq || !actXs || !out || rows <= 0 || cols <= 0 ||
+      blocksPerRow <= 0 || nTokens <= 0 || topK <= 0 || numExperts <= 0)
+    return cudaErrorInvalidValue;
+  if (static_cast<size_t>(blocksPerRow) * QD_BLOCK < static_cast<size_t>(cols))
+    return cudaErrorInvalidValue;
+  QD_DISPATCH_FMT_MODE(formatHint, launch_moe_table_down_accum_dp4a_typed, qDown,
+                       scalesDown, descDown, expertIds, expertWeights, actXq,
+                       actXs, out, accumulate, rows, cols, blocksPerRow,
+                       nTokens, topK, numExperts, stream);
 }
 
 extern "C" {
@@ -1549,10 +1766,10 @@ int mantleCudaMoeTableGateUpDp4a(
     const uint16_t *scalesUp, const QuantTableExpertDesc *descUp,
     const int *expertIds, const int8_t *xq, const float *xs, float *y,
     int rows, int topK, int numExperts, int cols, int blocksPerRow,
-    cudaStream_t stream) {
+    int formatHint, cudaStream_t stream) {
   return launch_moe_table_gate_up_dp4a_dispatch(
       qGate, scalesGate, descGate, qUp, scalesUp, descUp, expertIds, xq, xs, y,
-      rows, 1, topK, numExperts, cols, blocksPerRow, stream);
+      rows, 1, topK, numExperts, cols, blocksPerRow, formatHint, stream);
 }
 
 int mantleCudaMoeTableGateUpDp4aBatch(
@@ -1561,10 +1778,24 @@ int mantleCudaMoeTableGateUpDp4aBatch(
     const uint16_t *scalesUp, const QuantTableExpertDesc *descUp,
     const int *expertIds, const int8_t *xq, const float *xs, float *y,
     int rows, int nTokens, int topK, int numExperts, int cols, int blocksPerRow,
-    cudaStream_t stream) {
+    int formatHint, cudaStream_t stream) {
   return launch_moe_table_gate_up_dp4a_dispatch(
       qGate, scalesGate, descGate, qUp, scalesUp, descUp, expertIds, xq, xs, y,
-      rows, nTokens, topK, numExperts, cols, blocksPerRow, stream);
+      rows, nTokens, topK, numExperts, cols, blocksPerRow, formatHint, stream);
+}
+
+int mantleCudaMoeTableGateUpActQuantDp4a(
+    const uint8_t *qGate, const uint16_t *scalesGate,
+    const QuantTableExpertDesc *descGate, const uint8_t *qUp,
+    const uint16_t *scalesUp, const QuantTableExpertDesc *descUp,
+    const int *expertIds, const int8_t *xq, const float *xs,
+    int8_t *actXq, float *actXs, int width, int nTokens, int topK,
+    int numExperts, int cols, int xBpr, int actBpr, int layout, int actMode,
+    float gateCap, float upCap, int formatHint, cudaStream_t stream) {
+  return launch_moe_table_gate_up_act_quant_dp4a_dispatch(
+      qGate, scalesGate, descGate, qUp, scalesUp, descUp, expertIds, xq, xs,
+      actXq, actXs, width, nTokens, topK, numExperts, cols, xBpr, actBpr,
+      layout, actMode, gateCap, upCap, formatHint, stream);
 }
 
 int mantleCudaMoeActQuantize(const float *gateUp, int8_t *actXq, float *actXs,
@@ -1593,10 +1824,11 @@ int mantleCudaMoeTableDownAccumDp4a(
     const QuantTableExpertDesc *descDown, const int *expertIds,
     const float *expertWeights, const int8_t *actXq, const float *actXs,
     float *out, int accumulate, int rows, int cols, int blocksPerRow, int topK,
-    int numExperts, cudaStream_t stream) {
+    int numExperts, int formatHint, cudaStream_t stream) {
   return launch_moe_table_down_accum_dp4a_dispatch(
       qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs, out,
-      accumulate, rows, cols, blocksPerRow, 1, topK, numExperts, stream);
+      accumulate, rows, cols, blocksPerRow, 1, topK, numExperts, formatHint,
+      stream);
 }
 
 int mantleCudaMoeTableDownAccumDp4aBatch(
@@ -1604,10 +1836,11 @@ int mantleCudaMoeTableDownAccumDp4aBatch(
     const QuantTableExpertDesc *descDown, const int *expertIds,
     const float *expertWeights, const int8_t *actXq, const float *actXs,
     float *out, int accumulate, int rows, int cols, int blocksPerRow,
-    int nTokens, int topK, int numExperts, cudaStream_t stream) {
+    int nTokens, int topK, int numExperts, int formatHint, cudaStream_t stream) {
   return launch_moe_table_down_accum_dp4a_dispatch(
       qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs, out,
-      accumulate, rows, cols, blocksPerRow, nTokens, topK, numExperts, stream);
+      accumulate, rows, cols, blocksPerRow, nTokens, topK, numExperts,
+      formatHint, stream);
 }
 
 } // extern "C"
