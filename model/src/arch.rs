@@ -641,6 +641,54 @@ pub struct HFConfig {
     pub audio_start_token_id: i64,
     #[serde(default, deserialize_with = "null_or")]
     pub audio_out_token_id: i64,
+
+    /// Multi-Token Prediction (MTP) drafter config (`mtp_config`), when present.
+    #[serde(default)]
+    pub mtp_config: Option<MtpHFConfig>,
+}
+
+/// Multi-Token Prediction (MTP) drafter configuration (`mtp_config`).
+///
+/// The container may declare this section alongside the text decoder; whether
+/// MTP speculative decoding runs is always an explicit runtime choice.
+#[derive(Clone, Debug, Default, PartialEq, DeriveDeserialize, Serialize)]
+pub struct MtpHFConfig {
+    #[serde(default, deserialize_with = "null_or")]
+    pub hidden_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub num_hidden_layers: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub num_attention_heads: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub num_key_value_heads: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub head_dim: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub intermediate_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub max_position_embeddings: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub torch_dtype: String,
+    #[serde(default, deserialize_with = "null_or")]
+    pub q_bias: bool,
+    #[serde(default, deserialize_with = "null_or")]
+    pub o_bias: bool,
+    #[serde(default, deserialize_with = "null_or")]
+    pub rms_norm_eps: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub rope_theta: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub local_layer_ids: Vec<i64>,
+    #[serde(default, deserialize_with = "null_or")]
+    pub sliding_window_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub block_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub markov_rank: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub markov_head_type: String,
+    #[serde(default, deserialize_with = "null_or")]
+    pub target_layer_ids: Vec<i64>,
 }
 
 /// Rounds `f` to the nearest value representable in BF16.

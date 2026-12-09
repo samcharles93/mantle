@@ -15,6 +15,7 @@ use crate::loader::LoadError;
 use crate::model::{Mat, NativeExpertMat};
 use crate::vision::VisionTower;
 use mantle_kernels::gemm::quant::{BuiltPacked4x8, BuiltQuantCache};
+use mantle_model::MtpHFConfig;
 use mantle_model::RopeTables;
 use mantle_model::rope::RopeScaling;
 pub use mantle_ops::GateActivation;
@@ -738,6 +739,84 @@ pub struct ModelConfig {
     pub mamba_groups: usize,
     pub mamba_conv_channels: usize,
     pub mamba_conv_kernel: usize,
+    /// Optional `mtp_config` parsed from the container's config.json.
+    pub mtp_config: Option<MtpHFConfig>,
+}
+
+/// Validated runtime configuration for the Inkling-2-Mini MTP drafter.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MtpConfig {
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub intermediate_size: usize,
+    pub max_position_embeddings: usize,
+    pub rms_norm_eps: f32,
+    pub rope_theta: f64,
+    pub local_layer_ids: Vec<usize>,
+    pub sliding_window_size: usize,
+    pub block_size: usize,
+    pub markov_rank: usize,
+    pub target_layer_ids: Vec<usize>,
+}
+
+impl MtpConfig {
+    pub fn is_local_layer(&self, layer: usize) -> bool {
+        self.local_layer_ids.contains(&layer)
+    }
+
+    pub fn q_dim(&self) -> usize {
+        self.num_attention_heads * self.head_dim
+    }
+
+    pub fn kv_dim(&self) -> usize {
+        self.num_key_value_heads * self.head_dim
+    }
+}
+
+/// Loaded weights for one Inkling MTP transformer layer.
+pub struct InklingMtpLayerWeights {
+    pub index: usize,
+    pub is_local: bool,
+    pub sliding_window: usize,
+    pub dflare_norm: LoadedVec,
+    pub input_layernorm: LoadedVec,
+    pub post_attention_layernorm: LoadedVec,
+    pub q_proj: Weight,
+    pub q_norm: LoadedVec,
+    pub k_proj: Weight,
+    pub k_norm: LoadedVec,
+    pub v_proj: Weight,
+    pub k_proj_ctx: Weight,
+    pub k_norm_ctx: LoadedVec,
+    pub v_proj_ctx: Weight,
+    pub o_proj: Weight,
+    pub gate_proj: Weight,
+    pub up_proj: Weight,
+    pub down_proj: Weight,
+}
+
+/// Loaded weights for the Inkling MTP RNN-hidden Markov head.
+pub struct InklingMtpMarkovWeights {
+    pub dflare_norm: LoadedVec,
+    pub markov_w1: Weight,
+    pub rnn_proj_weight: Weight,
+    pub rnn_proj_bias: LoadedVec,
+    pub hidden_out_weight: Weight,
+    pub hidden_out_bias: LoadedVec,
+}
+
+/// Complete Inkling MTP drafter weights loaded from the target container.
+pub struct InklingMtpWeights {
+    pub config: MtpConfig,
+    /// Row-wise softmax of `mtp.fuse_weight` in f32: `[num_layers + 1][num_taps]`.
+    pub fuse_alpha: Vec<Vec<f32>>,
+    pub mask_embed: LoadedVec,
+    pub norm: LoadedVec,
+    pub layers: Vec<InklingMtpLayerWeights>,
+    pub markov: InklingMtpMarkovWeights,
 }
 
 /// The Gemma 4 per-layer input model (`core.Gemma4PerLayerInputModel`).
@@ -1183,6 +1262,9 @@ pub struct Instance {
     /// A declared tower is not a load error: the text decoder still runs, and
     /// the refusal waits for a request that needs the tower.
     pub declared_towers: Vec<Tower>,
+    /// Loaded Inkling MTP drafter weights, populated ONLY when the caller
+    /// explicitly sets [`crate::loader::LoadOptions::load_mtp`].
+    pub inkling_mtp: Option<Box<InklingMtpWeights>>,
 }
 
 /// One weight in a loaded model, for swapping it in place.

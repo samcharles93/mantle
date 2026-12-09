@@ -136,6 +136,32 @@ pub struct Stats {
     /// True when generation stopped early because the caller's cancellation
     /// flag was set.
     pub cancelled: bool,
+    /// Speculative decoding rounds executed (`0` when running plain decode).
+    pub spec_rounds: usize,
+    /// Draft tokens proposed across speculative rounds (excluding anchors).
+    pub spec_drafted: usize,
+    /// Draft tokens accepted across speculative rounds (excluding anchors).
+    pub spec_accepted: usize,
+}
+
+impl Stats {
+    /// Mean committed tokens per speculative round (anchor + accepted draft tokens).
+    pub fn spec_mean_tokens(&self) -> f64 {
+        if self.spec_rounds == 0 {
+            0.0
+        } else {
+            (self.spec_rounds + self.spec_accepted) as f64 / self.spec_rounds as f64
+        }
+    }
+
+    /// Fraction of drafted tokens accepted (0.0..=1.0).
+    pub fn spec_accept_rate(&self) -> f64 {
+        if self.spec_drafted == 0 {
+            0.0
+        } else {
+            self.spec_accepted as f64 / self.spec_drafted as f64
+        }
+    }
 }
 
 enum StopSet {
@@ -473,6 +499,9 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                     "speculate: accepted block {accepted:?} does not start with anchor {anchor}"
                 ));
             }
+            stats.spec_rounds += 1;
+            stats.spec_drafted += n;
+            stats.spec_accepted += accepted.len().saturating_sub(1);
             q = next;
             let mut stopped = false;
             for &tok in &accepted[1..] {

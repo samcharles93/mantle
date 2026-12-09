@@ -15,6 +15,7 @@ use mantle_decoding::gen_config::build_stop_tokens;
 use mantle_decoding::sampler::{Sampler, SamplerConfig};
 use mantle_engine::generate::Stats;
 use mantle_engine::generate::{Decoder as GenDecoder, Generator, Model as GenModel};
+use mantle_engine::inkling_mtp::InklingMtpModel;
 use mantle_engine::loader::LoadOptions;
 use mantle_engine::runner::Runner;
 use mantle_tokenizer::from_mcf::TokenizerPaths;
@@ -95,6 +96,14 @@ pub struct BenchmarkArgs {
     /// After the runs, print a table of where the GPU time went, by operation
     #[arg(long)]
     pub profile: bool,
+
+    /// Enable integrated Multi-Token Prediction (MTP) speculative decoding
+    #[arg(long = "mtp", env = "MANTLE_MTP")]
+    pub mtp: bool,
+
+    /// MTP draft tokens per round; unset uses the model's mtp_config block_size
+    #[arg(long = "mtp-steps", env = "MANTLE_MTP_STEPS")]
+    pub mtp_steps: Option<usize>,
 }
 
 /// One measured run.
@@ -106,6 +115,9 @@ pub struct RunResult {
     /// Prompt plus generation time.
     pub duration: Duration,
     pub tokens: usize,
+    pub spec_rounds: usize,
+    pub spec_drafted: usize,
+    pub spec_accepted: usize,
 }
 
 impl RunResult {
@@ -132,6 +144,9 @@ impl RunResult {
             },
             duration,
             tokens: stats.tokens_generated,
+            spec_rounds: stats.spec_rounds,
+            spec_drafted: stats.spec_drafted,
+            spec_accepted: stats.spec_accepted,
         }
     }
 }
@@ -256,6 +271,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
         build_quant_cache: true,
         cache_q8: false,
         cache_type,
+        load_mtp: args.mtp,
         ..LoadOptions::default()
     };
     let tokenizer_paths = TokenizerPaths::default();
@@ -269,6 +285,8 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             loops: args.loops,
             cpu_only: None,
             profile: args.profile,
+            mtp: args.mtp,
+            mtp_steps: args.mtp_steps,
         },
         &load_opts,
     )?;
@@ -331,6 +349,12 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     println!("Steps:    {} tokens", args.steps);
     println!("Warmup:   {} runs", args.warmup);
     println!("Runs:     {}", args.runs);
+    if args.mtp {
+        match args.mtp_steps {
+            Some(steps) => println!("MTP:      enabled (steps={steps})"),
+            None => println!("MTP:      enabled"),
+        }
+    }
     println!();
 
     let decoder = TokenizerDecoder(&tokenizer);
@@ -342,9 +366,15 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
                 let passes = args
                     .loops
                     .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
-                let model = Runner::load_with_passes(*instance, passes)?;
-                let mut generator = Generator::new(model, sampler, decoder, stop);
-                let results = bench_runs(&mut generator, &tokens, &args, || {})?;
+                let results = if args.mtp {
+                    let model = InklingMtpModel::new(*instance, passes, args.mtp_steps)?;
+                    let mut generator = Generator::new(model, sampler, decoder, stop);
+                    bench_runs(&mut generator, &tokens, &args, || {})?
+                } else {
+                    let model = Runner::load_with_passes(*instance, passes)?;
+                    let mut generator = Generator::new(model, sampler, decoder, stop);
+                    bench_runs(&mut generator, &tokens, &args, || {})?
+                };
                 let rss_mib = resident_mib();
                 (results, rss_mib, None, None)
             }
@@ -392,6 +422,20 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
 
 fn print_report(results: &[RunResult], rss_mib: Option<f64>, vram: Option<&VramReport>) {
     print!("{}", results_table(results));
+    let total_rounds: usize = results.iter().map(|r| r.spec_rounds).sum();
+    let total_drafted: usize = results.iter().map(|r| r.spec_drafted).sum();
+    let total_accepted: usize = results.iter().map(|r| r.spec_accepted).sum();
+    if total_rounds > 0 {
+        let mean = (total_rounds + total_accepted) as f64 / total_rounds as f64;
+        let rate = if total_drafted > 0 {
+            100.0 * total_accepted as f64 / total_drafted as f64
+        } else {
+            0.0
+        };
+        println!(
+            "Spec:   {mean:.2} tok/step ({rate:.1}% draft accept, {total_accepted}/{total_drafted} across {total_rounds} rounds)"
+        );
+    }
     if rss_mib.is_some() || vram.is_some() {
         println!();
     }
@@ -442,6 +486,9 @@ mod tests {
             total_tps,
             duration: Duration::from_millis(ms),
             tokens,
+            spec_rounds: 0,
+            spec_drafted: 0,
+            spec_accepted: 0,
         }
     }
 
@@ -453,6 +500,7 @@ mod tests {
             prompt_duration: Duration::from_millis(100),
             generation_duration: Duration::from_millis(400),
             cancelled: false,
+            ..Stats::default()
         };
         let r = RunResult::from_stats(&stats);
         assert_eq!(r.prompt_tps, 100.0);

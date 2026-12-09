@@ -21,7 +21,7 @@ fn require(
     Ok(())
 }
 
-fn require_f16(
+pub(crate) fn require_f16(
     operation: &'static str,
     buffer: &DeviceBuffer,
     needed: usize,
@@ -51,7 +51,7 @@ fn require_i8(
     require(operation, buffer, needed, name)
 }
 
-fn require_f32(
+pub(crate) fn require_f32(
     operation: &'static str,
     buffer: &DeviceBuffer,
     needed: usize,

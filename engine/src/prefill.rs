@@ -2749,6 +2749,7 @@ mod tests {
                     mamba_groups: 0,
                     mamba_conv_channels: 0,
                     mamba_conv_kernel: 0,
+                    mtp_config: None,
                 },
                 embeddings: bf16_weight("embed", vocab, hidden, 1),
                 head_input: HeadInput::Norm(norm_vec("output_norm")),
@@ -2776,6 +2777,7 @@ mod tests {
                 audio: None,
                 vision: None,
                 declared_towers: Vec::new(),
+                inkling_mtp: None,
             }
         };
 

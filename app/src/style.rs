@@ -476,11 +476,17 @@ pub struct RunSummary {
     pub context_limit: usize,
     /// Why the reply ended: `eos`, `length`, `context` or `cancelled`.
     pub stop: &'static str,
+    /// Speculative decoding rounds (`0` for plain decode).
+    pub spec_rounds: usize,
+    /// Total draft tokens proposed across speculative rounds.
+    pub spec_drafted: usize,
+    /// Total draft tokens accepted across speculative rounds.
+    pub spec_accepted: usize,
 }
 
 /// The statistics as one JSON object, for tools.
 pub fn summary_json(summary: &RunSummary, model: &str, seed: i64) -> String {
-    serde_json::json!({
+    let mut obj = serde_json::json!({
         "model": model,
         "seed": seed,
         "stop": summary.stop,
@@ -494,8 +500,30 @@ pub fn summary_json(summary: &RunSummary, model: &str, seed: i64) -> String {
         "total_seconds": summary.total_secs,
         "context": summary.context,
         "context_limit": summary.context_limit,
-    })
-    .to_string()
+    });
+    if summary.spec_rounds > 0
+        && let Some(map) = obj.as_object_mut()
+    {
+        let mean =
+            (summary.spec_rounds + summary.spec_accepted) as f64 / summary.spec_rounds as f64;
+        let rate = if summary.spec_drafted > 0 {
+            summary.spec_accepted as f64 / summary.spec_drafted as f64
+        } else {
+            0.0
+        };
+        map.insert("spec_rounds".into(), serde_json::json!(summary.spec_rounds));
+        map.insert(
+            "spec_drafted".into(),
+            serde_json::json!(summary.spec_drafted),
+        );
+        map.insert(
+            "spec_accepted".into(),
+            serde_json::json!(summary.spec_accepted),
+        );
+        map.insert("spec_mean_tokens".into(), serde_json::json!(mean));
+        map.insert("spec_accept_rate".into(), serde_json::json!(rate));
+    }
+    obj.to_string()
 }
 
 /// Formats the run statistics: one line when plain, a table when styled.
@@ -513,12 +541,26 @@ pub fn render_summary(summary: &RunSummary, colour: bool) -> String {
         thought_tokens,
         context_limit,
         stop,
+        spec_rounds,
+        spec_drafted,
+        spec_accepted,
     } = *summary;
     if !colour {
+        let spec_suffix = if spec_rounds > 0 {
+            let mean = (spec_rounds + spec_accepted) as f64 / spec_rounds as f64;
+            let rate = if spec_drafted > 0 {
+                100.0 * spec_accepted as f64 / spec_drafted as f64
+            } else {
+                0.0
+            };
+            format!(", spec {mean:.2} tok/step ({rate:.1}% accept)")
+        } else {
+            String::new()
+        };
         return format!(
             "Stats: {gen_tps:.2} gen TPS ({gen_tokens} tokens in {gen_secs:.2}s), \
              {prompt_tps:.2} prompt TPS ({prompt_tokens} tokens in {prompt_secs:.2}s), \
-             total {total_secs:.2}s, context {context}\n"
+             total {total_secs:.2}s, context {context}{spec_suffix}\n"
         );
     }
     // `generate` includes thinking tokens. `context` is prompt plus generated
@@ -542,7 +584,7 @@ pub fn render_summary(summary: &RunSummary, colour: bool) -> String {
             human::duration(gen_secs),
         )
     };
-    let rows = [
+    let mut rows = vec![
         (
             "prefill",
             human::rate(prompt_tps),
@@ -569,6 +611,20 @@ pub fn render_summary(summary: &RunSummary, colour: bool) -> String {
             },
         ),
     ];
+    if spec_rounds > 0 {
+        let mean = (spec_rounds + spec_accepted) as f64 / spec_rounds as f64;
+        let rate = if spec_drafted > 0 {
+            100.0 * spec_accepted as f64 / spec_drafted as f64
+        } else {
+            0.0
+        };
+        rows.push((
+            "spec",
+            format!("{mean:.2} tok/step"),
+            format!("{rate:.1}% accept"),
+            format!("{spec_accepted}/{spec_drafted} in {spec_rounds} rounds"),
+        ));
+    }
     let label = rows.iter().map(|row| row.0.len()).max().unwrap_or(0);
     let rate = rows.iter().map(|row| row.1.len()).max().unwrap_or(0);
     let count = rows.iter().map(|row| row.2.len()).max().unwrap_or(0);
@@ -618,6 +674,9 @@ mod tests {
             thought_tokens: 358,
             context_limit: 0,
             stop: "eos",
+            spec_rounds: 0,
+            spec_drafted: 0,
+            spec_accepted: 0,
         }
     }
 

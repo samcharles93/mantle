@@ -41,6 +41,7 @@ const KERNELS: &[&str] = &[
     "decode_fused",
     "streams",
     "qsa",
+    "mtp",
     "nvtx_shim",
 ];
 

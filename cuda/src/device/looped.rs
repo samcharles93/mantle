@@ -33,10 +33,10 @@ use crate::{
     AttentionBiasInputs, Blas, Cuda, CudaError, DeviceBuffer, GemmShape, add_vectors_n,
     attention_batch_mixed_biased, attention_decode_mixed_biased, block_residual_multi,
     causal_short_conv_dynamic_in_place, causal_short_conv_static_in_place, convert_f32_to_bf16_n,
-    l2_clip_headwise_in_place, log_scale_positions_in_place, logit_softcap, mul_sigmoid,
-    rms0_concat_pair, rms0_headwise_in_place, rmsnorm, rmsnorm_rows, scale_f32_in_place,
-    store_kv_f16_rows, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast, store_kv_q8_rows,
-    tanh_gated_blend_in_place,
+    l2_clip_headwise_in_place, log_scale_positions_in_place, logit_softcap, logit_softcap_n,
+    mul_sigmoid, rms0_concat_pair, rms0_headwise_in_place, rmsnorm, rmsnorm_rows,
+    scale_f32_in_place, scale_f32_in_place_n, store_kv_f16_rows, store_kv_pairs_f16,
+    store_kv_pairs_q8_row_broadcast, store_kv_q8_rows, tanh_gated_blend_in_place,
 };
 
 /// Unweighted RMS epsilon for block-attention residuals.
@@ -407,6 +407,138 @@ pub(super) struct DeviceVisitState {
     kv: DeviceKv,
     /// `[key_conv, value_conv, post_attn_conv, post_ffn_conv]`, oldest first.
     conv: [Option<DeviceBuffer>; 4],
+    /// Channel widths per conv slot (`0` when absent).
+    conv_channels: [usize; 4],
+    /// Optional `[pre_state | verify_batch_inputs]` buffers for exact conv rollback.
+    conv_rollback: [Option<DeviceBuffer>; 4],
+}
+
+/// Optional target-side capture and rollback configuration for MTP speculation.
+#[derive(Clone, Copy)]
+pub(super) struct LoopedVerifyConfig<'a> {
+    pub(super) tap_visit_ids: &'a [usize],
+    pub(super) tap_cap: usize,
+    pub(super) max_verify_batch: usize,
+}
+
+/// On-device hidden-state tap buffer for looped Inkling MTP drafting.
+pub(super) struct DeviceLoopedTaps {
+    /// Slot index per `exec_visit` in `0..=total_visits`, or `usize::MAX` if untapped.
+    slots: Vec<usize>,
+    /// `[num_taps, cap, hidden]` f32 buffer on device.
+    buf: DeviceBuffer,
+    cap: usize,
+    hidden: usize,
+    rows: usize,
+}
+
+impl DeviceLoopedTaps {
+    fn new(
+        cuda: &Cuda,
+        visit_ids: &[usize],
+        total_visits: usize,
+        cap: usize,
+        hidden: usize,
+    ) -> Result<Self, DeviceError> {
+        let mut slots = vec![usize::MAX; total_visits + 1];
+        for (slot, &id) in visit_ids.iter().enumerate() {
+            if id > total_visits {
+                return Err(shape(
+                    "looped taps",
+                    format!("visit id {id} exceeds total visits {total_visits}"),
+                ));
+            }
+            if slots[id] != usize::MAX {
+                return Err(shape("looped taps", format!("duplicate tap visit id {id}")));
+            }
+            slots[id] = slot;
+        }
+        let buf = cuda.alloc_f32(visit_ids.len() * cap * hidden)?;
+        Ok(Self {
+            slots,
+            buf,
+            cap,
+            hidden,
+            rows: 0,
+        })
+    }
+
+    fn byte_len(&self) -> usize {
+        self.buf.byte_len()
+    }
+
+    fn wants(&self, exec_visit: usize) -> bool {
+        self.slots
+            .get(exec_visit)
+            .is_some_and(|&slot| slot != usize::MAX)
+    }
+
+    fn record(
+        &mut self,
+        cuda: &Cuda,
+        exec_visit: usize,
+        src: &DeviceBuffer,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        let Some(&slot) = self.slots.get(exec_visit) else {
+            return Ok(());
+        };
+        if slot == usize::MAX || n == 0 {
+            return Ok(());
+        }
+        if n > self.cap {
+            return Err(shape(
+                "looped taps",
+                format!("chunk of {n} rows exceeds tap capacity {}", self.cap),
+            ));
+        }
+        copy_d2d(
+            cuda,
+            &self.buf,
+            slot * self.cap * self.hidden,
+            src,
+            0,
+            n * self.hidden,
+        )?;
+        self.rows = n;
+        Ok(())
+    }
+}
+
+/// Planned device scratch bytes for looped tap capture, conv rollback buffers,
+/// and batched verify logits.
+pub(super) fn planned_looped_verify_scratch_bytes(
+    instance: &Instance,
+    passes: usize,
+    cfg: LoopedVerifyConfig<'_>,
+) -> usize {
+    let hidden = instance.config.embedding_length;
+    let vocab = instance.config.vocab_size;
+    let tap_bytes = cfg.tap_visit_ids.len() * cfg.tap_cap * hidden * 4;
+    let logits_bytes = cfg.max_verify_batch * vocab * 4;
+    let mut rollback_bytes = 0usize;
+    for (index, layer) in instance.layers.iter().enumerate() {
+        let visits = layer_visit_count(instance, index, passes);
+        let per_visit: usize = [
+            &layer.key_conv,
+            &layer.value_conv,
+            &layer.post_attn_conv,
+            &layer.post_ffn_conv,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|conv| {
+            let state_len = conv.state_len();
+            if state_len == 0 {
+                0
+            } else {
+                (state_len + cfg.max_verify_batch * conv.channels()) * 4
+            }
+        })
+        .sum();
+        rollback_bytes += visits * per_visit;
+    }
+    tap_bytes + logits_bytes + rollback_bytes
 }
 
 impl DeviceVisitState {
@@ -604,6 +736,12 @@ pub(super) struct DeviceLooped {
     message_queries: Vec<DeviceBuffer>,
     visits: Vec<Vec<DeviceVisitState>>,
     scratch: LoopedScratch,
+    taps: Option<DeviceLoopedTaps>,
+    verify_logits: Option<DeviceBuffer>,
+    verify_batch: Option<Box<LoopedBatch>>,
+    max_verify_batch: usize,
+    verify_start: Option<usize>,
+    verify_len: usize,
 }
 
 /// A looped decoder with its context-independent state resident and no KV
@@ -623,7 +761,12 @@ pub(super) struct LoopedStatic {
     message_queries: Vec<DeviceBuffer>,
     /// Per layer and visit, the four short-conv states.
     conv: Vec<Vec<[Option<DeviceBuffer>; 4]>>,
+    conv_channels: Vec<Vec<[usize; 4]>>,
+    conv_rollback: Vec<Vec<[Option<DeviceBuffer>; 4]>>,
     scratch: LoopedScratch,
+    taps: Option<DeviceLoopedTaps>,
+    verify_logits: Option<DeviceBuffer>,
+    max_verify_batch: usize,
 }
 
 impl LoopedStatic {
@@ -649,7 +792,21 @@ impl LoopedStatic {
     }
 
     pub(super) fn scratch_byte_len(&self) -> usize {
+        let rollback_bytes: usize = self
+            .conv_rollback
+            .iter()
+            .flatten()
+            .flatten()
+            .flatten()
+            .map(DeviceBuffer::byte_len)
+            .sum();
         self.scratch.byte_len()
+            + self.taps.as_ref().map_or(0, DeviceLoopedTaps::byte_len)
+            + self
+                .verify_logits
+                .as_ref()
+                .map_or(0, DeviceBuffer::byte_len)
+            + rollback_bytes
     }
 
     /// Allocates one KV cache per layer visit for `max_context` positions.
@@ -659,14 +816,28 @@ impl LoopedStatic {
         instance: &Instance,
         max_context: usize,
         kv_type: DeviceKvType,
+        extra_ring: usize,
     ) -> Result<DeviceLooped, DeviceError> {
         let mut visits = Vec::with_capacity(self.conv.len());
-        for (index, (layer, layer_conv)) in instance.layers.iter().zip(self.conv).enumerate() {
+        for (index, ((layer, layer_conv), (layer_ch, layer_rb))) in instance
+            .layers
+            .iter()
+            .zip(self.conv)
+            .zip(self.conv_channels.into_iter().zip(self.conv_rollback))
+            .enumerate()
+        {
             let mut layer_visits = Vec::with_capacity(layer_conv.len());
-            for conv in layer_conv {
-                let kv = allocate_kv(cuda, layer, max_context, kv_type, true)?
+            for ((conv, conv_channels), conv_rollback) in
+                layer_conv.into_iter().zip(layer_ch).zip(layer_rb)
+            {
+                let kv = allocate_kv(cuda, layer, max_context, kv_type, true, extra_ring)?
                     .ok_or_else(|| unsupported(format!("layer {index}: missing KV cache")))?;
-                layer_visits.push(DeviceVisitState { kv, conv });
+                layer_visits.push(DeviceVisitState {
+                    kv,
+                    conv,
+                    conv_channels,
+                    conv_rollback,
+                });
             }
             visits.push(layer_visits);
         }
@@ -685,6 +856,12 @@ impl LoopedStatic {
             message_queries: self.message_queries,
             visits,
             scratch: self.scratch,
+            taps: self.taps,
+            verify_logits: self.verify_logits,
+            verify_batch: None,
+            max_verify_batch: self.max_verify_batch,
+            verify_start: None,
+            verify_len: 0,
         })
     }
 }
@@ -697,6 +874,7 @@ impl DeviceLooped {
         cuda: &Cuda,
         instance: &Instance,
         passes: usize,
+        verify_cfg: Option<LoopedVerifyConfig<'_>>,
     ) -> Result<LoopedStatic, DeviceError> {
         let config = &instance.config;
         let hidden = config.embedding_length;
@@ -742,10 +920,43 @@ impl DeviceLooped {
                 }
                 Ok(Some(cuda.alloc_from(&vec![0.0f32; state_len])?))
             };
+        let max_verify_batch = verify_cfg.map_or(0, |c| c.max_verify_batch);
+        let alloc_rollback =
+            |conv: &Option<DepthwiseConv>| -> Result<Option<DeviceBuffer>, DeviceError> {
+                if max_verify_batch == 0 {
+                    return Ok(None);
+                }
+                let Some(conv) = conv else {
+                    return Ok(None);
+                };
+                let state_len = conv.state_len();
+                if state_len == 0 {
+                    return Ok(None);
+                }
+                Ok(Some(cuda.alloc_f32(
+                    state_len + max_verify_batch * conv.channels(),
+                )?))
+            };
         let mut conv = Vec::with_capacity(layers);
+        let mut conv_channels = Vec::with_capacity(layers);
+        let mut conv_rollback = Vec::with_capacity(layers);
         for (index, layer) in instance.layers.iter().enumerate() {
             let count = layer_visit_count(instance, index, passes);
+            let ch = [
+                layer.key_conv.as_ref().map_or(0, DepthwiseConv::channels),
+                layer.value_conv.as_ref().map_or(0, DepthwiseConv::channels),
+                layer
+                    .post_attn_conv
+                    .as_ref()
+                    .map_or(0, DepthwiseConv::channels),
+                layer
+                    .post_ffn_conv
+                    .as_ref()
+                    .map_or(0, DepthwiseConv::channels),
+            ];
             let mut layer_conv = Vec::with_capacity(count);
+            let mut layer_ch = Vec::with_capacity(count);
+            let mut layer_rb = Vec::with_capacity(count);
             for _ in 0..count {
                 layer_conv.push([
                     alloc_conv(&layer.key_conv)?,
@@ -753,9 +964,33 @@ impl DeviceLooped {
                     alloc_conv(&layer.post_attn_conv)?,
                     alloc_conv(&layer.post_ffn_conv)?,
                 ]);
+                layer_ch.push(ch);
+                layer_rb.push([
+                    alloc_rollback(&layer.key_conv)?,
+                    alloc_rollback(&layer.value_conv)?,
+                    alloc_rollback(&layer.post_attn_conv)?,
+                    alloc_rollback(&layer.post_ffn_conv)?,
+                ]);
             }
             conv.push(layer_conv);
+            conv_channels.push(layer_ch);
+            conv_rollback.push(layer_rb);
         }
+
+        let total_visits = layers + loop_end.saturating_sub(loop_start) * passes.saturating_sub(1);
+        let (taps, verify_logits) = match verify_cfg {
+            Some(cfg) => (
+                Some(DeviceLoopedTaps::new(
+                    cuda,
+                    cfg.tap_visit_ids,
+                    total_visits,
+                    cfg.tap_cap,
+                    hidden,
+                )?),
+                Some(cuda.alloc_f32(cfg.max_verify_batch * config.vocab_size)?),
+            ),
+            None => (None, None),
+        };
 
         let scratch = LoopedScratch::new(cuda, instance)?;
         Ok(LoopedStatic {
@@ -772,8 +1007,21 @@ impl DeviceLooped {
             output_residual_query,
             message_queries,
             conv,
+            conv_channels,
+            conv_rollback,
             scratch,
+            taps,
+            verify_logits,
+            max_verify_batch,
         })
+    }
+
+    pub(super) fn embedding_norm_buf(&self) -> Option<&DeviceBuffer> {
+        self.embedding_norm.as_ref()
+    }
+
+    pub(super) fn taps_buf(&self) -> Option<(&DeviceBuffer, usize, usize)> {
+        self.taps.as_ref().map(|t| (&t.buf, t.cap, t.rows))
     }
 
     pub(super) fn kv_byte_len(&self) -> usize {
@@ -785,6 +1033,11 @@ impl DeviceLooped {
     }
 
     pub(super) fn reset(&mut self, cuda: &Cuda) -> Result<(), DeviceError> {
+        self.verify_start = None;
+        self.verify_len = 0;
+        if let Some(taps) = &mut self.taps {
+            taps.rows = 0;
+        }
         for layer_visits in &mut self.visits {
             for visit in layer_visits {
                 for state in visit.conv.iter_mut().flatten() {
@@ -1150,7 +1403,7 @@ pub(super) fn upload_block_layer(
     })))
 }
 
-fn copy_d2d(
+pub(super) fn copy_d2d(
     cuda: &Cuda,
     dst: &DeviceBuffer,
     dst_offset: usize,
@@ -1583,9 +1836,18 @@ impl DeviceModel {
         let loop_start = looped.loop_start.min(layer_count);
         let loop_end = looped.loop_end.min(layer_count);
         let passes = looped.passes;
+        looped.verify_start = None;
+        looped.verify_len = 0;
+        if let Some(dt) = &mut looped.taps {
+            dt.rows = 0;
+        }
+        let mut exec_visit = 0usize;
 
         // Pre-loop layers (visit 0, no messages).
         for index in 0..loop_start {
+            if let Some(dt) = &mut looped.taps {
+                dt.record(cuda, exec_visit, &scratch.x, 1)?;
+            }
             run_looped_layer(
                 cuda,
                 blas,
@@ -1614,6 +1876,7 @@ impl DeviceModel {
                 scratch.x.download(cuda, &mut row)?;
                 taps.push(row);
             }
+            exec_visit += 1;
         }
 
         if loop_start < loop_end {
@@ -1623,6 +1886,9 @@ impl DeviceModel {
 
             // First loop pass (visit 0, no messages).
             for index in loop_start..loop_end {
+                if let Some(dt) = &mut looped.taps {
+                    dt.record(cuda, exec_visit, &scratch.x, 1)?;
+                }
                 run_looped_layer(
                     cuda,
                     blas,
@@ -1651,6 +1917,7 @@ impl DeviceModel {
                     scratch.x.download(cuda, &mut row)?;
                     taps.push(row);
                 }
+                exec_visit += 1;
             }
             save_previous_rows(
                 cuda,
@@ -1672,6 +1939,9 @@ impl DeviceModel {
                 copy_d2d(cuda, &scratch.x, 0, &looped.scratch.pre_hidden, 0, hidden)?;
                 block_count = pre_count;
                 for index in loop_start..loop_end {
+                    if let Some(dt) = &mut looped.taps {
+                        dt.record(cuda, exec_visit, &scratch.x, 1)?;
+                    }
                     let loop_idx = index - loop_start;
                     let mq = looped.message_queries.get(loop_idx).ok_or_else(|| {
                         unsupported(format!("loop layer {loop_idx} has no message queries"))
@@ -1723,6 +1993,7 @@ impl DeviceModel {
                         scratch.x.download(cuda, &mut row)?;
                         taps.push(row);
                     }
+                    exec_visit += 1;
                 }
                 save_previous_rows(
                     cuda,
@@ -1742,6 +2013,9 @@ impl DeviceModel {
 
         // Post-loop layers (visit 0, no messages).
         for index in loop_end..layer_count {
+            if let Some(dt) = &mut looped.taps {
+                dt.record(cuda, exec_visit, &scratch.x, 1)?;
+            }
             run_looped_layer(
                 cuda,
                 blas,
@@ -1770,6 +2044,7 @@ impl DeviceModel {
                 scratch.x.download(cuda, &mut row)?;
                 taps.push(row);
             }
+            exec_visit += 1;
         }
 
         // Final block-attention residual, output norm, lm_head, softcap.
@@ -1814,6 +2089,9 @@ impl DeviceModel {
             output_norm,
             eps,
         )?;
+        if let Some(dt) = &mut looped.taps {
+            dt.record(cuda, exec_visit, &scratch.norm, 1)?;
+        }
         drop(section);
         drop(_p);
 
@@ -2547,10 +2825,18 @@ impl DeviceModel {
                 "fewer than two tokens: batched prefill needs at least two rows".into(),
             );
         }
+        let tap_cap_limit = self
+            .looped
+            .as_deref()
+            .and_then(|l| l.taps.as_ref())
+            .map(|t| t.cap);
         let mut cap = match self.prefill_batch_rows_cap {
             0 => n.min(LOOPED_PREFILL_CHUNK),
             limit => n.min(limit),
         };
+        if let Some(tcap) = tap_cap_limit {
+            cap = cap.min(tcap);
+        }
         let mut batch = loop {
             match LoopedBatch::new(&self.cuda, self, cap) {
                 Ok(b) => break b,
@@ -2567,7 +2853,12 @@ impl DeviceModel {
         let mut logits = Vec::new();
         for (chunk_idx, chunk) in tokens.chunks(chunk_rows).enumerate() {
             let is_last = chunk_idx + 1 == total_chunks;
-            logits = self.prefill_looped_chunk(chunk, &mut batch, is_last)?;
+            let chunk_start = self.pos;
+            let mut rows = self.prefill_looped_chunk(chunk, &mut batch, is_last, false, false)?;
+            self.inject_mtp_taps_if_active(chunk_start, chunk.len())?;
+            if is_last {
+                logits = rows.pop().unwrap_or_default();
+            }
         }
         self.prefill_stats = PrefillStats {
             batched: true,
@@ -2579,14 +2870,104 @@ impl DeviceModel {
         Ok(logits)
     }
 
+    /// Runs a speculative verification batch of `tokens` (`1..=max_verify_batch`)
+    /// through the looped model using the persistent verify scratch, recording
+    /// conv rollback history and hidden taps, and returns trimmed logits for
+    /// every row.
+    pub(super) fn verify_tokens_looped(
+        &mut self,
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>, DeviceError> {
+        let n = tokens.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let max_verify = self.looped.as_deref().map_or(0, |l| l.max_verify_batch);
+        if max_verify == 0 || n > max_verify {
+            return Err(shape(
+                "verify_tokens_looped",
+                format!("batch length {n} outside 1..={max_verify}"),
+            ));
+        }
+        if self.pos + n > self.dims.max_context {
+            return Err(DeviceError::ContextExceeded {
+                pos: self.pos + n,
+                max: self.dims.max_context,
+            });
+        }
+        let mut batch = match self
+            .looped
+            .as_deref_mut()
+            .and_then(|l| l.verify_batch.take())
+        {
+            Some(b) => b,
+            None => Box::new(LoopedBatch::new(&self.cuda, self, max_verify)?),
+        };
+        let start = self.pos;
+        let result = self.prefill_looped_chunk(tokens, &mut batch, true, true, true);
+        if let Some(looped) = self.looped.as_deref_mut() {
+            looped.verify_batch = Some(batch);
+            if result.is_ok() {
+                looped.verify_start = Some(start);
+                looped.verify_len = n;
+            }
+        }
+        result
+    }
+
+    /// Restores position and all `(layer, visit, conv_slot)` states to
+    /// `start + accepted` after [`Self::verify_tokens_looped`].
+    pub(super) fn rollback_verify_looped(&mut self, accepted: usize) -> Result<(), DeviceError> {
+        let cuda = &self.cuda;
+        let looped = self
+            .looped
+            .as_deref_mut()
+            .ok_or_else(|| unsupported("rollback_verify_looped requires looped state"))?;
+        let Some(start) = looped.verify_start.take() else {
+            return Err(shape(
+                "rollback_verify_looped",
+                "called without an active verify batch",
+            ));
+        };
+        let total = looped.verify_len;
+        looped.verify_len = 0;
+        if accepted > total {
+            return Err(shape(
+                "rollback_verify_looped",
+                format!("accepted {accepted} exceeds verify batch length {total}"),
+            ));
+        }
+        self.pos = start + accepted;
+        if accepted == total {
+            return Ok(());
+        }
+        for layer_visits in &mut looped.visits {
+            for visit in layer_visits {
+                for slot in 0..4 {
+                    if let (Some(st), Some(rb)) = (
+                        visit.conv[slot].as_ref(),
+                        visit.conv_rollback[slot].as_ref(),
+                    ) {
+                        let ch = visit.conv_channels[slot];
+                        copy_d2d(cuda, st, 0, rb, accepted * ch, st.len())?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn prefill_looped_chunk(
         &mut self,
         tokens: &[u32],
         batch: &mut LoopedBatch,
         compute_logits: bool,
-    ) -> Result<Vec<f32>, DeviceError> {
+        all_logits: bool,
+        record_rollback: bool,
+    ) -> Result<Vec<Vec<f32>>, DeviceError> {
         let n = tokens.len();
         let hidden = self.dims.hidden;
+        let vocab = self.dims.vocab;
         let start_pos = self.pos;
         let eps = self.rms_epsilon;
         let mode = self.int8_decode;
@@ -2649,14 +3030,21 @@ impl DeviceModel {
             copy_d2d(cuda, &batch.x, 0, &batch.proj, 0, tok_elems)?;
         }
 
+        if let Some(dt) = &mut looped.taps {
+            dt.rows = 0;
+        }
         let mut block_count = 0usize;
         let layer_count = layers.len();
         let loop_start = looped.loop_start.min(layer_count);
         let loop_end = looped.loop_end.min(layer_count);
         let passes = looped.passes;
+        let mut exec_visit = 0usize;
 
         // Pre-loop layers.
         for index in 0..loop_start {
+            if let Some(dt) = &mut looped.taps {
+                dt.record(cuda, exec_visit, &batch.x, n)?;
+            }
             prefill_looped_layer(
                 &gemm,
                 &mut layers[index],
@@ -2678,8 +3066,10 @@ impl DeviceModel {
                 looped.log_scaling_alpha,
                 looped.log_scaling_n_floor,
                 false,
+                record_rollback,
                 &mut block_count,
             )?;
+            exec_visit += 1;
         }
 
         if loop_start < loop_end {
@@ -2688,6 +3078,9 @@ impl DeviceModel {
             let mut previous_count = 0usize;
 
             for index in loop_start..loop_end {
+                if let Some(dt) = &mut looped.taps {
+                    dt.record(cuda, exec_visit, &batch.x, n)?;
+                }
                 prefill_looped_layer(
                     &gemm,
                     &mut layers[index],
@@ -2709,8 +3102,10 @@ impl DeviceModel {
                     looped.log_scaling_alpha,
                     looped.log_scaling_n_floor,
                     false,
+                    record_rollback,
                     &mut block_count,
                 )?;
+                exec_visit += 1;
             }
             save_previous_rows(
                 cuda,
@@ -2730,6 +3125,9 @@ impl DeviceModel {
                 copy_d2d(cuda, &batch.x, 0, &batch.pre_hidden, 0, tok_elems)?;
                 block_count = pre_count;
                 for index in loop_start..loop_end {
+                    if let Some(dt) = &mut looped.taps {
+                        dt.record(cuda, exec_visit, &batch.x, n)?;
+                    }
                     let loop_idx = index - loop_start;
                     let mq = looped.message_queries.get(loop_idx).ok_or_else(|| {
                         unsupported(format!("loop layer {loop_idx} has no message queries"))
@@ -2774,8 +3172,10 @@ impl DeviceModel {
                         looped.log_scaling_alpha,
                         looped.log_scaling_n_floor,
                         true,
+                        record_rollback,
                         &mut block_count,
                     )?;
+                    exec_visit += 1;
                 }
                 save_previous_rows(
                     cuda,
@@ -2795,6 +3195,9 @@ impl DeviceModel {
 
         // Post-loop layers.
         for index in loop_end..layer_count {
+            if let Some(dt) = &mut looped.taps {
+                dt.record(cuda, exec_visit, &batch.x, n)?;
+            }
             prefill_looped_layer(
                 &gemm,
                 &mut layers[index],
@@ -2816,70 +3219,165 @@ impl DeviceModel {
                 looped.log_scaling_alpha,
                 looped.log_scaling_n_floor,
                 false,
+                record_rollback,
                 &mut block_count,
             )?;
+            exec_visit += 1;
         }
 
         *model_pos += n;
-        if !compute_logits {
+        let want_final_tap = looped.taps.as_ref().is_some_and(|dt| dt.wants(exec_visit));
+        if !compute_logits && !want_final_tap {
             return Ok(Vec::new());
         }
 
-        // Output head for the last position (n - 1) only.
-        let last_off = (n - 1) * hidden;
-        for row in 0..block_count {
+        let final_rows = block_count + 1;
+        let lm_scale = branch_scale(*lm_head_multiplier);
+
+        if all_logits || want_final_tap {
+            // Compute final block residual + output norm for ALL `n` rows in parallel.
+            let section = span!(
+                cuda,
+                Op::BlockResidual,
+                Cost::traffic(0),
+                "output_block_residual [{n}x{hidden}]"
+            );
+            block_residual_multi(
+                cuda,
+                if block_count > 0 {
+                    Some(&batch.block_rows)
+                } else {
+                    None
+                },
+                &batch.x,
+                &looped.output_residual_query,
+                &mut batch.block_outs,
+                BLOCK_RESIDUAL_EPS,
+                final_rows,
+                1,
+                n,
+                hidden,
+                row_stride,
+                row_stride,
+            )?;
+            rmsnorm_rows(
+                cuda,
+                &mut batch.mlp_normed,
+                &batch.block_outs,
+                output_norm,
+                eps,
+                hidden,
+                n,
+            )?;
+            drop(section);
+            if let Some(dt) = &mut looped.taps {
+                dt.record(cuda, exec_visit, &batch.mlp_normed, n)?;
+            }
+            if !compute_logits {
+                return Ok(Vec::new());
+            }
+            if all_logits {
+                let verify_logits = looped
+                    .verify_logits
+                    .as_mut()
+                    .ok_or_else(|| unsupported("missing verify_logits buffer"))?;
+                let section = span!(
+                    cuda,
+                    Op::LmHead,
+                    cost::matvec(output),
+                    "lm_head [{n}x{hidden}]"
+                );
+                gemm.project(
+                    Op::LmHead,
+                    &mut batch.gemm,
+                    output,
+                    &batch.mlp_normed,
+                    verify_logits,
+                    n,
+                )?;
+                let total_elems = n * vocab;
+                if lm_scale != 1.0 {
+                    scale_f32_in_place_n(cuda, verify_logits, lm_scale, total_elems)?;
+                }
+                if *final_logit_softcap > 0.0 {
+                    logit_softcap_n(cuda, verify_logits, *final_logit_softcap, total_elems)?;
+                }
+                drop(section);
+                let mut flat = vec![0.0f32; total_elems];
+                verify_logits.download_f32_prefix(cuda, &mut flat)?;
+                let mut rows = Vec::with_capacity(n);
+                for r in 0..n {
+                    let base = r * vocab;
+                    rows.push(flat[base..base + keep_vocab].to_vec());
+                }
+                return Ok(rows);
+            }
+            // Prompt prefill last chunk with taps enabled: reuse row `n - 1` of batch.mlp_normed.
             copy_d2d(
                 cuda,
-                &looped.scratch.block_rows,
-                row * hidden,
-                &batch.block_rows,
-                row * row_stride + last_off,
+                &scratch.norm,
+                0,
+                &batch.mlp_normed,
+                (n - 1) * hidden,
                 hidden,
             )?;
-        }
-        copy_d2d(cuda, &scratch.x, 0, &batch.x, last_off, hidden)?;
+        } else {
+            // Output head for the last position (n - 1) only.
+            let last_off = (n - 1) * hidden;
+            for row in 0..block_count {
+                copy_d2d(
+                    cuda,
+                    &looped.scratch.block_rows,
+                    row * hidden,
+                    &batch.block_rows,
+                    row * row_stride + last_off,
+                    hidden,
+                )?;
+            }
+            copy_d2d(cuda, &scratch.x, 0, &batch.x, last_off, hidden)?;
 
-        let final_rows = block_count + 1;
-        let section = span!(
-            cuda,
-            Op::BlockResidual,
-            Cost::traffic(0),
-            "output_block_residual [1x{hidden}]"
-        );
-        block_residual_multi(
-            cuda,
-            if block_count > 0 {
-                Some(&looped.scratch.block_rows)
-            } else {
-                None
-            },
-            &scratch.x,
-            &looped.output_residual_query,
-            &mut looped.scratch.block_outs,
-            BLOCK_RESIDUAL_EPS,
-            final_rows,
-            1,
-            1,
-            hidden,
-            hidden,
-            hidden,
-        )?;
-        copy_d2d(
-            cuda,
-            &looped.scratch.mlp_input,
-            0,
-            &looped.scratch.block_outs,
-            0,
-            hidden,
-        )?;
-        rmsnorm(
-            cuda,
-            &mut scratch.norm,
-            &looped.scratch.mlp_input,
-            output_norm,
-            eps,
-        )?;
-        drop(section);
+            let section = span!(
+                cuda,
+                Op::BlockResidual,
+                Cost::traffic(0),
+                "output_block_residual [1x{hidden}]"
+            );
+            block_residual_multi(
+                cuda,
+                if block_count > 0 {
+                    Some(&looped.scratch.block_rows)
+                } else {
+                    None
+                },
+                &scratch.x,
+                &looped.output_residual_query,
+                &mut looped.scratch.block_outs,
+                BLOCK_RESIDUAL_EPS,
+                final_rows,
+                1,
+                1,
+                hidden,
+                hidden,
+                hidden,
+            )?;
+            copy_d2d(
+                cuda,
+                &looped.scratch.mlp_input,
+                0,
+                &looped.scratch.block_outs,
+                0,
+                hidden,
+            )?;
+            rmsnorm(
+                cuda,
+                &mut scratch.norm,
+                &looped.scratch.mlp_input,
+                output_norm,
+                eps,
+            )?;
+            drop(section);
+        }
+
         let section = span!(
             cuda,
             Op::LmHead,
@@ -2897,7 +3395,6 @@ impl DeviceModel {
             &mut scratch.x_quant,
             &mut scratch.x_scale,
         )?;
-        let lm_scale = branch_scale(*lm_head_multiplier);
         if lm_scale != 1.0 {
             scale_f32_in_place(cuda, &mut scratch.logits, lm_scale)?;
         }
@@ -2906,7 +3403,7 @@ impl DeviceModel {
         }
         drop(section);
         scratch.logits.download(cuda, &mut scratch.host_logits)?;
-        Ok(scratch.host_logits[..keep_vocab].to_vec())
+        Ok(vec![scratch.host_logits[..keep_vocab].to_vec()])
     }
 }
 
@@ -2918,9 +3415,20 @@ fn run_depthwise_conv_batch_in_place(
     dynamic_input: Option<&DeviceBuffer>,
     data: &mut DeviceBuffer,
     state: &mut Option<DeviceBuffer>,
+    rollback: Option<&DeviceBuffer>,
     dynamic_rows: &mut DeviceBuffer,
     n: usize,
 ) -> Result<(), DeviceError> {
+    if let (Some(rb), Some(st)) = (rollback, state.as_ref()) {
+        let ch = match conv {
+            DeviceDepthwiseConv::Static { channels, .. } => *channels,
+            DeviceDepthwiseConv::Dynamic {
+                heads, head_dim, ..
+            } => heads * head_dim,
+        };
+        copy_d2d(gemm.cuda, rb, 0, st, 0, st.len())?;
+        copy_d2d(gemm.cuda, rb, st.len(), data, 0, n * ch)?;
+    }
     match conv {
         DeviceDepthwiseConv::Static {
             weight,
@@ -3051,6 +3559,7 @@ fn prefill_looped_layer(
     log_scaling_alpha: f32,
     log_scaling_n_floor: usize,
     has_messages: bool,
+    record_rollback: bool,
     block_count: &mut usize,
 ) -> Result<(), DeviceError> {
     let cuda = gemm.cuda;
@@ -3291,6 +3800,9 @@ fn prefill_looped_layer(
             Some(&batch.k_normed),
             &mut batch.k,
             &mut visit.conv[0],
+            record_rollback
+                .then(|| visit.conv_rollback[0].as_ref())
+                .flatten(),
             &mut batch.dynamic_rows,
             n,
         )?;
@@ -3314,6 +3826,9 @@ fn prefill_looped_layer(
             Some(&batch.v_normed),
             &mut batch.v,
             &mut visit.conv[1],
+            record_rollback
+                .then(|| visit.conv_rollback[1].as_ref())
+                .flatten(),
             &mut batch.dynamic_rows,
             n,
         )?;
@@ -3565,6 +4080,9 @@ fn prefill_looped_layer(
             None,
             &mut batch.proj,
             &mut visit.conv[2],
+            record_rollback
+                .then(|| visit.conv_rollback[2].as_ref())
+                .flatten(),
             &mut batch.dynamic_rows,
             n,
         )?;
@@ -3725,6 +4243,9 @@ fn prefill_looped_layer(
             None,
             &mut batch.proj,
             &mut visit.conv[3],
+            record_rollback
+                .then(|| visit.conv_rollback[3].as_ref())
+                .flatten(),
             &mut batch.dynamic_rows,
             n,
         )?;

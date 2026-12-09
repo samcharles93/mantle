@@ -209,6 +209,8 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
             loops: None,
             cpu_only: None,
             profile: false,
+            mtp: false,
+            mtp_steps: None,
         },
         &load_opts,
     )?;

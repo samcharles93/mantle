@@ -77,6 +77,7 @@
 mod cost;
 mod generate;
 mod looped;
+mod mtp;
 mod prefill;
 mod streams;
 
@@ -366,6 +367,12 @@ pub struct DeviceOptions {
     /// graphs, because a replayed FFN is one launch and its operations would
     /// not show.
     pub profile: bool,
+    /// Explicitly enable integrated Inkling MTP speculative decoding on device.
+    /// Never inferred from container contents.
+    pub mtp: bool,
+    /// Optional override for MTP draft tokens per round (`None` uses the
+    /// container's `block_size - 1`).
+    pub mtp_steps: Option<usize>,
 }
 
 impl DeviceOptions {
@@ -394,6 +401,8 @@ impl Default for DeviceOptions {
             loop_passes: None,
             mma_terms: MmaTerms::One,
             profile: false,
+            mtp: false,
+            mtp_steps: None,
         }
     }
 }
@@ -2523,6 +2532,7 @@ pub struct DeviceModel {
     resident_embedding: Option<Resident>,
     per_layer: Option<DevicePerLayerInputs>,
     looped: Option<Box<looped::DeviceLooped>>,
+    mtp: Option<Box<mtp::DeviceInklingMtp>>,
     output: Resident,
     head_input: DeviceHeadInput,
     /// Holds the latest host embedding row until its queued copy completes.
@@ -2598,6 +2608,7 @@ impl DeviceModel {
                 DeviceKvType::Q8 => KvDtype::Q8,
             },
             disable_swa: options.disable_swa,
+            load_mtp: options.mtp,
         };
         let instance =
             loader::load_model_from_file(file, label, options.max_context, &load_options)?;
@@ -2624,6 +2635,51 @@ impl DeviceModel {
         validate_supported(&instance, options.kv_type, placement, loop_passes)?;
         let is_looped = looped::is_block_residual_model(&instance);
 
+        // MTP is strictly opt-in via `options.mtp`; never infer it from container contents.
+        if !options.mtp {
+            instance.inkling_mtp = None;
+        }
+        let mtp_draft_tokens = if options.mtp {
+            if !is_looped {
+                return Err(unsupported(
+                    "mtp speculative decoding requires the inkling2_loop architecture",
+                ));
+            }
+            let mtp_weights = instance.inkling_mtp.as_deref().ok_or_else(|| {
+                unsupported("mtp requested, but container has no loaded inkling MTP weights")
+            })?;
+            mtp::validate_mtp_weights(mtp_weights)?;
+            let layers_n = instance.layers.len();
+            let loop_layers = instance
+                .config
+                .loop_layer_end
+                .min(layers_n)
+                .saturating_sub(instance.config.loop_layer_start.min(layers_n));
+            let total_visits = layers_n + loop_layers * loop_passes.saturating_sub(1);
+            if let Some(&bad) = mtp_weights
+                .config
+                .target_layer_ids
+                .iter()
+                .find(|&&id| id > total_visits)
+            {
+                return Err(unsupported(format!(
+                    "inkling mtp: target_layer_id {bad} exceeds executed visits {total_visits} for passes={loop_passes}"
+                )));
+            }
+            let draft_tokens = mantle_engine::inkling_mtp::resolve_mtp_draft_tokens(
+                mtp_weights.config.block_size,
+                options.mtp_steps,
+            )
+            .map_err(unsupported)?;
+            Some(draft_tokens)
+        } else {
+            None
+        };
+        let extra_ring = instance
+            .inkling_mtp
+            .as_deref()
+            .map_or(0, |m| m.config.block_size);
+
         let (free_before, total_vram) = cuda.mem_info()?;
         let budget = options.vram_budget.unwrap_or(free_before);
         let requested = instance.max_context;
@@ -2634,12 +2690,25 @@ impl DeviceModel {
         let floor_kv = planned_kv_bytes(&instance, options.kv_type, floor_context, loop_passes)?;
         // Scratch does not depend on the context, so only the KV cache moves
         // when the context is fitted.
+        let mtp_verify_scratch = match instance.inkling_mtp.as_deref() {
+            Some(mtp_w) => {
+                let vcfg = looped::LoopedVerifyConfig {
+                    tap_visit_ids: &mtp_w.config.target_layer_ids,
+                    tap_cap: mtp::MTP_TAP_CAP,
+                    max_verify_batch: mtp_w.config.block_size,
+                };
+                looped::planned_looped_verify_scratch_bytes(&instance, loop_passes, vcfg)
+                    + mtp::planned_mtp_scratch_bytes(&mtp_w.config)
+            }
+            None => 0,
+        };
         let scratch_bytes = scratch_bytes(&dims_of(&instance)?, options.kv_type)?
             .checked_add(if is_looped {
                 looped::LoopedScratch::planned_bytes(&instance)
             } else {
                 0
             })
+            .and_then(|v| v.checked_add(mtp_verify_scratch))
             .ok_or_else(|| shape("residency", "scratch size overflows usize"))?;
         let moe_on_device = plan_moe_placement(
             &instance,
@@ -2761,14 +2830,32 @@ impl DeviceModel {
         }
 
         let scratch = Scratch::new(&cuda, &dims, options.kv_type)?;
+        let verify_cfg = instance
+            .inkling_mtp
+            .as_deref()
+            .map(|mtp_w| looped::LoopedVerifyConfig {
+                tap_visit_ids: &mtp_w.config.target_layer_ids,
+                tap_cap: mtp::MTP_TAP_CAP,
+                max_verify_batch: mtp_w.config.block_size,
+            });
         let looped_static = if is_looped {
             Some(looped::DeviceLooped::build_static(
                 &cuda,
                 &instance,
                 loop_passes,
+                verify_cfg,
             )?)
         } else {
             None
+        };
+        let mtp_static = match (instance.inkling_mtp.as_deref(), mtp_draft_tokens) {
+            (Some(mtp_w), Some(draft_tokens)) => Some(mtp::MtpStatic::build(
+                &cuda,
+                mtp_w,
+                draft_tokens,
+                &mut cache,
+            )?),
+            _ => None,
         };
 
         let actual_aux_bytes = actual_aux_bytes(
@@ -2776,7 +2863,8 @@ impl DeviceModel {
             per_layer.as_ref(),
             looped_static
                 .as_ref()
-                .map_or(0, looped::LoopedStatic::aux_byte_len),
+                .map_or(0, looped::LoopedStatic::aux_byte_len)
+                + mtp_static.as_ref().map_or(0, mtp::MtpStatic::aux_byte_len),
             &layers,
             &v_ones_cache,
         );
@@ -2794,7 +2882,10 @@ impl DeviceModel {
         let actual_scratch_bytes = scratch.byte_len()
             + looped_static
                 .as_ref()
-                .map_or(0, looped::LoopedStatic::scratch_byte_len);
+                .map_or(0, looped::LoopedStatic::scratch_byte_len)
+            + mtp_static
+                .as_ref()
+                .map_or(0, mtp::MtpStatic::scratch_byte_len);
         debug_assert_eq!(scratch_bytes, actual_scratch_bytes);
 
         // The measured difference carries what the plan cannot see: the
@@ -2855,7 +2946,8 @@ impl DeviceModel {
 
         let (kv, looped_state) = match looped_static {
             Some(state) => {
-                let state = state.with_kv(&cuda, &instance, context, options.kv_type)?;
+                let state =
+                    state.with_kv(&cuda, &instance, context, options.kv_type, extra_ring)?;
                 (
                     (0..instance.layers.len()).map(|_| None).collect(),
                     Some(Box::new(state)),
@@ -2864,15 +2956,28 @@ impl DeviceModel {
             None => {
                 let mut kv = Vec::with_capacity(instance.layers.len());
                 for layer in &instance.layers {
-                    kv.push(allocate_kv(&cuda, layer, context, options.kv_type, false)?);
+                    kv.push(allocate_kv(
+                        &cuda,
+                        layer,
+                        context,
+                        options.kv_type,
+                        false,
+                        0,
+                    )?);
                 }
                 (kv, None)
             }
         };
+        let mtp_state = match mtp_static {
+            Some(state) => Some(Box::new(state.with_kv(&cuda, context)?)),
+            None => None,
+        };
         let actual_kv_bytes: usize = match &looped_state {
             Some(state) => state.kv_byte_len(),
             None => kv.iter().flatten().map(DeviceKv::byte_len).sum(),
-        };
+        } + mtp_state
+            .as_deref()
+            .map_or(0, mtp::DeviceInklingMtp::kv_byte_len);
         debug_assert_eq!(kv_bytes, actual_kv_bytes);
         debug_assert_eq!(total_needed, weight_bytes + kv_bytes + scratch_bytes);
         let (free_after, _) = cuda.mem_info()?;
@@ -2913,6 +3018,7 @@ impl DeviceModel {
             resident_embedding,
             per_layer,
             looped: looped_state,
+            mtp: mtp_state,
             output,
             head_input,
             host_token_row: vec![0.0; dims.hidden],
@@ -3044,6 +3150,9 @@ impl DeviceModel {
         if let Some(looped) = &mut self.looped {
             looped.reset(&self.cuda)?;
         }
+        if let Some(mtp) = &mut self.mtp {
+            mtp.reset(&self.cuda)?;
+        }
         for cache in self.kv.iter_mut().flatten() {
             if let Some(tail) = &mut cache.qsa_tail {
                 scale_f32_in_place(&self.cuda, tail, 0.0)?;
@@ -3080,7 +3189,9 @@ impl DeviceModel {
     /// Run one token and return its logits.
     pub fn forward_token(&mut self, token: u32) -> Result<Vec<f32>, DeviceError> {
         let _stage = StageGuard::new(&self.cuda, Stage::Decode, 1);
+        let start_pos = self.pos;
         self.run_core(token, None)?;
+        self.inject_mtp_taps_if_active(start_pos, 1)?;
         self.scratch
             .logits
             .download(&self.cuda, &mut self.scratch.host_logits)?;
@@ -3091,7 +3202,9 @@ impl DeviceModel {
     /// argmax so the logits vector never crosses the bus.
     pub fn forward_token_argmax(&mut self, token: u32) -> Result<u32, DeviceError> {
         let _stage = StageGuard::new(&self.cuda, Stage::Decode, 1);
+        let start_pos = self.pos;
         self.run_core(token, None)?;
+        self.inject_mtp_taps_if_active(start_pos, 1)?;
         argmax_into_n(
             &self.cuda,
             &self.scratch.logits,
@@ -3103,6 +3216,49 @@ impl DeviceModel {
             .argmax_idx
             .download_i32(&self.cuda, &mut index)?;
         Ok(index[0].max(0) as u32)
+    }
+
+    /// Toggle MTP speculative decoding at runtime (no-op if not loaded with `mtp`).
+    pub fn set_mtp_enabled(&mut self, enabled: bool) {
+        if let Some(mtp) = self.mtp.as_deref_mut() {
+            mtp.set_enabled(enabled);
+        }
+    }
+
+    /// Draft tokens per speculative round when MTP is loaded, or `None`.
+    pub fn mtp_draft_tokens(&self) -> Option<usize> {
+        self.mtp.as_deref().map(mtp::DeviceInklingMtp::draft_tokens)
+    }
+
+    pub(super) fn inject_mtp_taps_if_active(
+        &mut self,
+        start_pos: usize,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        let (Some(mtp), Some(looped)) = (self.mtp.as_deref_mut(), self.looped.as_deref()) else {
+            return Ok(());
+        };
+        if !mtp.is_enabled() || n == 0 {
+            return Ok(());
+        }
+        let Some((taps_buf, tap_cap, tap_rows)) = looped.taps_buf() else {
+            return Ok(());
+        };
+        if tap_rows < n {
+            return Err(shape(
+                "mtp inject",
+                format!("target captured {tap_rows} tap rows, need {n}"),
+            ));
+        }
+        mtp.inject_from_taps(
+            &self.cuda,
+            &self.blas,
+            self.mma_terms,
+            taps_buf,
+            tap_cap,
+            start_pos,
+            n,
+        )
     }
 
     /// `forward_token` plus the residual stream after the embedding and after
@@ -6553,6 +6709,9 @@ fn planned_weight_bytes_with(
     if let HeadInput::Streams(head) = &instance.head_input {
         account_mixer_weights(head, &mut seen, &mut total)?;
     }
+    if let Some(mtp_w) = instance.inkling_mtp.as_deref() {
+        mtp::account_mtp_matrices(mtp_w, &mut seen, &mut total)?;
+    }
     Ok(total)
 }
 
@@ -6669,6 +6828,13 @@ fn planned_aux_bytes(
         .checked_add(loop_aux)
         .ok_or_else(|| shape("residency", "auxiliary size overflows usize"))?;
     count += loop_count;
+    if let Some(mtp_w) = instance.inkling_mtp.as_deref() {
+        let (mtp_aux, mtp_count) = mtp::planned_mtp_aux_bytes(mtp_w);
+        bytes = bytes
+            .checked_add(mtp_aux)
+            .ok_or_else(|| shape("residency", "mtp auxiliary size overflows usize"))?;
+        count += mtp_count;
+    }
     let hidden = instance.config.embedding_length;
     for (index, layer) in instance.layers.iter().enumerate() {
         if let Some(moe) = &layer.moe
@@ -6751,13 +6917,21 @@ fn planned_aux_bytes(
     Ok((bytes, count))
 }
 
-fn layer_kv_cache_len(layer: &Layer, max_context: usize, is_block: bool) -> usize {
+fn layer_kv_cache_len(
+    layer: &Layer,
+    max_context: usize,
+    is_block: bool,
+    extra_ring: usize,
+) -> usize {
     let base = layer.attn_cache.cache_len();
     if base > 0 {
         base.min(max_context)
     } else if is_block {
         if layer.attn_type == "sliding_attention" && layer.attn_window > 0 {
-            layer.attn_window.min(max_context)
+            layer
+                .attn_window
+                .saturating_add(extra_ring)
+                .min(max_context)
         } else {
             max_context
         }
@@ -6798,6 +6972,10 @@ fn planned_kv_rounded(
 ) -> Result<usize, DeviceError> {
     let overflow = || shape("kv cache", "allocation size overflows usize");
     let is_block = looped::is_block_residual_model(instance);
+    let extra_ring = instance
+        .inkling_mtp
+        .as_deref()
+        .map_or(0, |m| m.config.block_size);
     let mut total = 0usize;
     for (index, layer) in instance.layers.iter().enumerate() {
         // A sharing consumer reads its source's cache and allocates nothing.
@@ -6808,7 +6986,7 @@ fn planned_kv_rounded(
         if stride == 0 {
             continue;
         }
-        let cache_len = layer_kv_cache_len(layer, context, is_block);
+        let cache_len = layer_kv_cache_len(layer, context, is_block, extra_ring);
         let elems = cache_len.checked_mul(stride).ok_or_else(overflow)?;
         // k and v are separate buffers, each with its own scales under Q8.
         let buffers: [usize; 4] = match kv_type {
@@ -6856,6 +7034,10 @@ fn planned_kv_rounded(
             .checked_mul(visits)
             .and_then(|v| total.checked_add(v))
             .ok_or_else(overflow)?;
+    }
+    if let Some(mtp_w) = instance.inkling_mtp.as_deref() {
+        let mtp_kv = mtp::planned_mtp_kv_rounded(mtp_w, context, granule)?;
+        total = total.checked_add(mtp_kv).ok_or_else(overflow)?;
     }
     Ok(total)
 }
@@ -7437,13 +7619,14 @@ fn allocate_kv(
     max_context: usize,
     kv_type: DeviceKvType,
     is_block: bool,
+    extra_ring: usize,
 ) -> Result<Option<DeviceKv>, DeviceError> {
     let stride = layer.kv_stride();
     // A sharing consumer reads its source's cache and allocates nothing.
     if stride == 0 || layer.is_recurrent || layer.shared_kv_source.is_some() {
         return Ok(None);
     }
-    let cache_len = layer_kv_cache_len(layer, max_context, is_block);
+    let cache_len = layer_kv_cache_len(layer, max_context, is_block, extra_ring);
     let storage = allocate_kv_storage(cuda, kv_type, cache_len, stride)?;
     let (qsa_tail, qsa_blocks) = match &layer.qsa_indexer {
         Some(qsa) => (
@@ -7985,6 +8168,7 @@ mod tests {
             mamba_groups: 0,
             mamba_conv_channels: 0,
             mamba_conv_kernel: 0,
+            mtp_config: None,
         };
 
         let layer = Layer {
@@ -8076,6 +8260,7 @@ mod tests {
             audio: None,
             vision: None,
             declared_towers: Vec::new(),
+            inkling_mtp: None,
         }
     }
 

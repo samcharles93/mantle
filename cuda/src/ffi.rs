@@ -1668,6 +1668,54 @@ unsafe extern "C" {
         eps: f32,
         stream: CudaStream,
     ) -> i32;
+
+    // Inkling MTP drafter kernels (`kernels/mtp.cu`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMtpMixTapsF32(
+        out: *mut f32,
+        taps: *const f32,
+        alpha: *const f32,
+        num_taps: i32,
+        tap_cap: i32,
+        n_rows: i32,
+        hidden: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAttentionMtpBlockF16(
+        q: *const f32,
+        k_blk: *const f32,
+        v_blk: *const f32,
+        cache_k: *const u16,
+        cache_v: *const u16,
+        out: *mut f32,
+        block_len: i32,
+        pos: i32,
+        kv_stride: i32,
+        head_dim: i32,
+        n_head: i32,
+        kv_heads: i32,
+        cache_len: i32,
+        scale: f32,
+        window: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaMtpMarkovStepF32(
+        joint: *const f32,
+        bias: *const f32,
+        state: *mut f32,
+        markov: *mut f32,
+        rank: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaMtpAddHiddenF32(
+        out: *mut f32,
+        h_row: *const f32,
+        delta_h: *const f32,
+        bias: *const f32,
+        hidden: i32,
+        stream: CudaStream,
+    ) -> i32;
 }
 
 /// Copies the runtime's message for `code` into a `String`.

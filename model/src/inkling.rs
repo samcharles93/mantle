@@ -13,7 +13,7 @@
 //! [`LayerGeometry`], which the loader resolves from the config's
 //! per-attention-type overrides.
 
-use crate::arch::HFConfig;
+use crate::arch::{HFConfig, MtpHFConfig};
 use crate::inventory::{LayerGeometry, TensorInventory, TensorWidth};
 
 fn as_usize(value: i64) -> usize {
@@ -273,5 +273,312 @@ impl TensorInventory for InklingInventory {
 
     fn is_expert_tensor(&self, _cfg: &HFConfig, name: &str) -> bool {
         name.contains(".mlp.experts.")
+    }
+}
+
+/// Maximum draft block size supported by the Inkling MTP kernels.
+pub const INKLING_MTP_MAX_BLOCK_SIZE: usize = 16;
+
+/// Total executed decoder visits for an Inkling target running `passes` loop passes.
+pub fn total_executed_visits(cfg: &HFConfig, passes: usize) -> usize {
+    let layers = as_usize(cfg.num_hidden_layers);
+    let loop_layers = cfg.loop_layers();
+    layers + loop_layers * passes.saturating_sub(1)
+}
+
+/// Validates an Inkling `mtp_config` against its target `HFConfig` and executed pass count.
+pub fn validate_mtp_config(cfg: &HFConfig, mtp: &MtpHFConfig, passes: usize) -> Result<(), String> {
+    for (what, value) in [
+        ("hidden_size", mtp.hidden_size),
+        ("num_hidden_layers", mtp.num_hidden_layers),
+        ("num_attention_heads", mtp.num_attention_heads),
+        ("num_key_value_heads", mtp.num_key_value_heads),
+        ("head_dim", mtp.head_dim),
+        ("intermediate_size", mtp.intermediate_size),
+        ("block_size", mtp.block_size),
+        ("markov_rank", mtp.markov_rank),
+    ] {
+        if value <= 0 {
+            return Err(format!("inkling mtp: {what} must be positive, got {value}"));
+        }
+    }
+    if mtp.hidden_size != cfg.hidden_size {
+        return Err(format!(
+            "inkling mtp: hidden_size {} does not match target {}",
+            mtp.hidden_size, cfg.hidden_size
+        ));
+    }
+    if mtp.num_attention_heads % mtp.num_key_value_heads != 0 {
+        return Err(format!(
+            "inkling mtp: num_attention_heads {} not divisible by num_key_value_heads {}",
+            mtp.num_attention_heads, mtp.num_key_value_heads
+        ));
+    }
+    if mtp.head_dim % 2 != 0 {
+        return Err(format!("inkling mtp: odd head_dim {}", mtp.head_dim));
+    }
+    if mtp.q_bias || mtp.o_bias {
+        return Err("inkling mtp: attention projection biases are not supported".to_string());
+    }
+    if mtp.markov_head_type != "rnn_hidden" {
+        return Err(format!(
+            "inkling mtp: markov_head_type {:?} is not supported (expected \"rnn_hidden\")",
+            mtp.markov_head_type
+        ));
+    }
+    let block = as_usize(mtp.block_size);
+    if !(2..=INKLING_MTP_MAX_BLOCK_SIZE).contains(&block) {
+        return Err(format!(
+            "inkling mtp: block_size {block} outside 2..={INKLING_MTP_MAX_BLOCK_SIZE}"
+        ));
+    }
+    let layers = mtp.num_hidden_layers;
+    for &id in &mtp.local_layer_ids {
+        if id < 0 || id >= layers {
+            return Err(format!(
+                "inkling mtp: local_layer_id {id} outside 0..{layers}"
+            ));
+        }
+    }
+    if !mtp.local_layer_ids.is_empty() && mtp.sliding_window_size <= 0 {
+        return Err(format!(
+            "inkling mtp: sliding_window_size must be positive when local_layer_ids is non-empty, got {}",
+            mtp.sliding_window_size
+        ));
+    }
+    if mtp.rms_norm_eps <= 0.0 || !mtp.rms_norm_eps.is_finite() {
+        return Err(format!(
+            "inkling mtp: invalid rms_norm_eps {}",
+            mtp.rms_norm_eps
+        ));
+    }
+    if mtp.rope_theta <= 0.0 || !mtp.rope_theta.is_finite() {
+        return Err(format!(
+            "inkling mtp: invalid rope_theta {}",
+            mtp.rope_theta
+        ));
+    }
+    if mtp.target_layer_ids.is_empty() {
+        return Err("inkling mtp: target_layer_ids is empty".to_string());
+    }
+    let total_visits = total_executed_visits(cfg, passes) as i64;
+    for &id in &mtp.target_layer_ids {
+        if id < 0 || id > total_visits {
+            return Err(format!(
+                "inkling mtp: target_layer_id {id} outside 0..={total_visits}"
+            ));
+        }
+    }
+    for pair in mtp.target_layer_ids.windows(2) {
+        if pair[1] <= pair[0] {
+            return Err(format!(
+                "inkling mtp: target_layer_ids {:?} must be strictly increasing",
+                mtp.target_layer_ids
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Complete sorted list of Inkling MTP tensor names for `mtp`.
+pub fn mtp_tensor_names(mtp: &MtpHFConfig) -> Vec<String> {
+    let mut names = Vec::with_capacity(9 + 15 * as_usize(mtp.num_hidden_layers));
+    names.push("mtp.fuse_weight".to_string());
+    names.push("mtp.mask_embed".to_string());
+    names.push("mtp.norm.weight".to_string());
+    for layer in 0..as_usize(mtp.num_hidden_layers) {
+        let base = format!("mtp.layers.{layer}");
+        for suffix in [
+            "dflare_norm.weight",
+            "input_layernorm.weight",
+            "post_attention_layernorm.weight",
+            "self_attn.q_proj.weight",
+            "self_attn.q_norm.weight",
+            "self_attn.k_proj.weight",
+            "self_attn.k_norm.weight",
+            "self_attn.v_proj.weight",
+            "self_attn.k_proj_ctx.weight",
+            "self_attn.k_norm_ctx.weight",
+            "self_attn.v_proj_ctx.weight",
+            "self_attn.o_proj.weight",
+            "mlp.gate_proj.weight",
+            "mlp.up_proj.weight",
+            "mlp.down_proj.weight",
+        ] {
+            names.push(format!("{base}.{suffix}"));
+        }
+    }
+    for name in [
+        "mtp.markov_head.dflare_norm.weight",
+        "mtp.markov_head.markov_w1.weight",
+        "mtp.markov_head.rnn_proj.weight",
+        "mtp.markov_head.rnn_proj.bias",
+        "mtp.markov_head.hidden_out.weight",
+        "mtp.markov_head.hidden_out.bias",
+    ] {
+        names.push(name.to_string());
+    }
+    names.sort();
+    names
+}
+
+/// Expected logical tensor shape for an Inkling MTP tensor.
+pub fn mtp_expected_shape(mtp: &MtpHFConfig, vocab: usize, name: &str) -> Result<Vec<u64>, String> {
+    let h = as_usize(mtp.hidden_size) as u64;
+    let inter = as_usize(mtp.intermediate_size) as u64;
+    let heads = as_usize(mtp.num_attention_heads) as u64;
+    let kv_heads = as_usize(mtp.num_key_value_heads) as u64;
+    let head_dim = as_usize(mtp.head_dim) as u64;
+    let q_dim = heads * head_dim;
+    let kv_dim = kv_heads * head_dim;
+    let layers = as_usize(mtp.num_hidden_layers) as u64;
+    let taps = mtp.target_layer_ids.len() as u64;
+    let rank = as_usize(mtp.markov_rank) as u64;
+
+    match name {
+        "mtp.fuse_weight" => return Ok(vec![layers + 1, taps]),
+        "mtp.mask_embed" | "mtp.norm.weight" => return Ok(vec![h]),
+        "mtp.markov_head.dflare_norm.weight" => return Ok(vec![h]),
+        "mtp.markov_head.markov_w1.weight" => return Ok(vec![vocab as u64, rank]),
+        "mtp.markov_head.rnn_proj.weight" => return Ok(vec![3 * rank, 2 * rank + 2 * h]),
+        "mtp.markov_head.rnn_proj.bias" => return Ok(vec![3 * rank]),
+        "mtp.markov_head.hidden_out.weight" => return Ok(vec![h, rank]),
+        "mtp.markov_head.hidden_out.bias" => return Ok(vec![h]),
+        _ => {}
+    }
+    let Some(rest) = name.strip_prefix("mtp.layers.") else {
+        return Err(format!("inkling mtp: unknown tensor {name}"));
+    };
+    let Some((idx_str, suffix)) = rest.split_once('.') else {
+        return Err(format!("inkling mtp: unknown tensor {name}"));
+    };
+    let idx: u64 = idx_str
+        .parse()
+        .map_err(|_| format!("inkling mtp: bad layer index in {name}"))?;
+    if idx >= layers {
+        return Err(format!(
+            "inkling mtp: layer index {idx} out of range 0..{layers} in {name}"
+        ));
+    }
+    let dims = match suffix {
+        "dflare_norm.weight" | "input_layernorm.weight" | "post_attention_layernorm.weight" => {
+            vec![h]
+        }
+        "self_attn.q_proj.weight" => vec![q_dim, h],
+        "self_attn.q_norm.weight" | "self_attn.k_norm.weight" | "self_attn.k_norm_ctx.weight" => {
+            vec![head_dim]
+        }
+        "self_attn.k_proj.weight"
+        | "self_attn.v_proj.weight"
+        | "self_attn.k_proj_ctx.weight"
+        | "self_attn.v_proj_ctx.weight" => vec![kv_dim, h],
+        "self_attn.o_proj.weight" => vec![h, q_dim],
+        "mlp.gate_proj.weight" | "mlp.up_proj.weight" => vec![inter, h],
+        "mlp.down_proj.weight" => vec![h, inter],
+        _ => return Err(format!("inkling mtp: unknown tensor {name}")),
+    };
+    Ok(dims)
+}
+
+#[cfg(test)]
+mod mtp_tests {
+    use super::*;
+    use crate::arch::load_hf_config_bytes;
+
+    fn sample_config() -> HFConfig {
+        let json = br#"{
+            "model_type": "inkling2_loop",
+            "architectures": ["Inkling2LoopForConditionalGeneration"],
+            "text_config": {
+                "hidden_size": 2304,
+                "num_hidden_layers": 24,
+                "vocab_size": 201024,
+                "unpadded_vocab_size": 200058,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "d_rel": 16,
+                "rel_extent": 1024,
+                "sliding_window_size": 1024,
+                "sconv_kernel_size": 4,
+                "n_routed_experts": 128,
+                "intermediate_size": 1152,
+                "n_layers_per_attn_res_block": 6,
+                "loop_config": {
+                    "core_start": 6,
+                    "core_end": 18,
+                    "num_passes": 3,
+                    "gate_rank": 64,
+                    "is_varloop": false
+                }
+            },
+            "mtp_config": {
+                "hidden_size": 2304,
+                "num_hidden_layers": 3,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "intermediate_size": 9216,
+                "max_position_embeddings": 1048576,
+                "torch_dtype": "bfloat16",
+                "q_bias": false,
+                "o_bias": false,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 1000000.0,
+                "local_layer_ids": [0, 2],
+                "sliding_window_size": 1024,
+                "block_size": 8,
+                "markov_rank": 256,
+                "markov_head_type": "rnn_hidden",
+                "target_layer_ids": [5, 23, 41, 48]
+            }
+        }"#;
+        load_hf_config_bytes(json).expect("parse inkling config")
+    }
+
+    #[test]
+    fn mtp_inventory_lists_all_54_tensors_with_expected_shapes() {
+        let cfg = sample_config();
+        let mtp = cfg.mtp_config.as_ref().expect("mtp_config");
+        validate_mtp_config(&cfg, mtp, 3).expect("valid mtp config");
+        let names = mtp_tensor_names(mtp);
+        assert_eq!(names.len(), 54);
+        for name in &names {
+            let shape = mtp_expected_shape(mtp, 201024, name).expect(name);
+            assert!(!shape.is_empty());
+        }
+        assert_eq!(
+            mtp_expected_shape(mtp, 201024, "mtp.fuse_weight").unwrap(),
+            vec![4, 4]
+        );
+        assert_eq!(
+            mtp_expected_shape(mtp, 201024, "mtp.markov_head.rnn_proj.weight").unwrap(),
+            vec![768, 5120]
+        );
+        assert_eq!(
+            mtp_expected_shape(mtp, 201024, "mtp.markov_head.markov_w1.weight").unwrap(),
+            vec![201024, 256]
+        );
+        assert_eq!(
+            mtp_expected_shape(mtp, 201024, "mtp.layers.1.self_attn.k_proj_ctx.weight").unwrap(),
+            vec![1024, 2304]
+        );
+    }
+
+    #[test]
+    fn mtp_validation_rejects_bad_head_type_unsorted_taps_and_short_loops() {
+        let cfg = sample_config();
+        let base = cfg.mtp_config.as_ref().expect("mtp_config");
+
+        let mut bad_head = base.clone();
+        bad_head.markov_head_type = "vanilla".to_string();
+        assert!(validate_mtp_config(&cfg, &bad_head, 3).is_err());
+
+        let mut unsorted = base.clone();
+        unsorted.target_layer_ids = vec![5, 41, 23, 48];
+        assert!(validate_mtp_config(&cfg, &unsorted, 3).is_err());
+
+        // With 1 pass there are only 24 executed visits, so tap 48 is invalid.
+        assert!(validate_mtp_config(&cfg, base, 1).is_err());
     }
 }

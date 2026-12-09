@@ -272,6 +272,8 @@ pub(crate) fn load_runner(
             loops: None,
             cpu_only: None,
             profile: false,
+            mtp: false,
+            mtp_steps: None,
         },
         &load_options(),
     )?;
@@ -299,6 +301,8 @@ fn load(
             loops: None,
             cpu_only: None,
             profile: false,
+            mtp: false,
+            mtp_steps: None,
         },
         &load_opts,
     )?;

@@ -392,6 +392,9 @@ fn merge_summary(prev: Option<RunSummary>, next: RunSummary) -> RunSummary {
         thought_tokens: prev.thought_tokens + next.thought_tokens,
         context_limit: next.context_limit,
         stop: next.stop,
+        spec_rounds: prev.spec_rounds + next.spec_rounds,
+        spec_drafted: prev.spec_drafted + next.spec_drafted,
+        spec_accepted: prev.spec_accepted + next.spec_accepted,
     }
 }
 
@@ -484,6 +487,9 @@ pub(crate) mod tests {
                         prompt_duration: Duration::from_millis(10),
                         generation_duration: Duration::from_millis(20),
                         cancelled,
+                        spec_rounds: 0,
+                        spec_drafted: 0,
+                        spec_accepted: 0,
                     },
                 },
                 steps: reported_steps,

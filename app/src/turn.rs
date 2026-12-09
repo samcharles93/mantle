@@ -15,6 +15,7 @@ use mantle_decoding::reasoning::{DeltaKind, Splitter, ThinkTags};
 use mantle_decoding::sampler::Sampler;
 use mantle_engine::dspark::{DSparkModel, load_dspark_for_target};
 use mantle_engine::generate::{Model as GenModel, Stats};
+use mantle_engine::inkling_mtp::InklingMtpModel;
 use mantle_engine::loader::LoadOptions;
 use mantle_engine::multimodal::{MediaInput, expand_prompt};
 use mantle_engine::runner::Runner;
@@ -56,6 +57,16 @@ impl Backend for DSparkModel {
 
     fn media_instance(&self) -> Option<&Instance> {
         Some(self.target().instance())
+    }
+}
+
+impl Backend for InklingMtpModel {
+    fn context_limit(&self) -> usize {
+        self.instance().max_context
+    }
+
+    fn media_instance(&self) -> Option<&Instance> {
+        Some(self.instance())
     }
 }
 
@@ -248,11 +259,18 @@ pub(crate) fn load(
     cfg: &config::Config,
     seed: i64,
 ) -> Result<Loaded, Box<dyn std::error::Error>> {
+    if cli.mtp && cli.draft_model.is_some() {
+        return Err("--mtp and --draft-model cannot be combined".into());
+    }
+    let mtp_steps = cli
+        .mtp_steps
+        .or((cli.draft_tokens > 0).then_some(cli.draft_tokens));
     let load_opts = LoadOptions {
         build_quant_cache: true,
         cache_q8: false,
         cache_type: kv_dtype(&cli.cache_type),
         disable_swa: cli.no_swa,
+        load_mtp: cli.mtp,
     };
     let tokenizer_paths = TokenizerPaths {
         tokenizer_json: cli.tokenizer_json.clone(),
@@ -275,6 +293,8 @@ pub(crate) fn load(
             loops: cli.loops,
             cpu_only: cpu_only(cli),
             profile: cli.profile,
+            mtp: cli.mtp,
+            mtp_steps,
         },
         &load_opts,
         verify_policy,
@@ -349,6 +369,17 @@ pub(crate) fn load(
                         cli.draft_tokens,
                         cli.draft_confidence,
                     )?;
+                    boxed(Session::new(model, sampler, codec, stop), &tokenizer)
+                }
+                None if cli.mtp => {
+                    let passes = cli
+                        .loops
+                        .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
+                    let lowered = budget.and_then(|b| fit::fit_instance(&mut instance, b));
+                    let model = InklingMtpModel::new(*instance, passes, mtp_steps)?;
+                    let context = model.instance().max_context;
+                    let kv_bytes = model.kv_cache_bytes(context).unwrap_or(0);
+                    cpu_notices(context, lowered, kv_bytes);
                     boxed(Session::new(model, sampler, codec, stop), &tokenizer)
                 }
                 None => {
@@ -504,6 +535,9 @@ pub(crate) fn stream_turn(
             thought_tokens: output.thought_tokens(),
             context_limit: loaded.turns.context_limit(),
             stop: stopped.label(),
+            spec_rounds: stats.spec_rounds,
+            spec_drafted: stats.spec_drafted,
+            spec_accepted: stats.spec_accepted,
         },
     })
 }

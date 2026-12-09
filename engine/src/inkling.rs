@@ -56,6 +56,135 @@ struct VisitState {
     /// Key, value, post-attention and post-FFN convolution states, each
     /// `(kernel - 1) * channels`, oldest first.
     conv: [Vec<f32>; 4],
+    /// Channel count for each of the four convolution slots (0 when absent).
+    conv_channels: [usize; 4],
+    /// Temporary `[pre_state | verify_batch_inputs]` history captured during
+    /// `verify_tokens` so `rollback_verify(accepted)` restores any prefix
+    /// bit-exactly.
+    conv_trace: [Vec<f32>; 4],
+}
+
+/// Captured target hidden states for Inkling MTP drafting.
+///
+/// Records rows from the most recent forward/prefill/verify call for the
+/// configured executed visit indices (`0..total_visits` capture the layer
+/// input entering that executed visit; `total_visits` captures the final
+/// post-`output_norm` vector).
+#[derive(Clone, Debug, Default)]
+pub struct InklingTaps {
+    visit_ids: Vec<usize>,
+    slots: Vec<usize>,
+    hidden: usize,
+    capacity: usize,
+    rows: usize,
+    data: Vec<f32>,
+}
+
+impl InklingTaps {
+    pub fn configure(
+        &mut self,
+        visit_ids: &[usize],
+        total_visits: usize,
+        hidden: usize,
+        capacity: usize,
+    ) -> Result<(), String> {
+        let mut slots = vec![usize::MAX; total_visits + 1];
+        for (slot, &id) in visit_ids.iter().enumerate() {
+            if id > total_visits {
+                return Err(format!(
+                    "inkling taps: visit id {id} exceeds total visits {total_visits}"
+                ));
+            }
+            if slots[id] != usize::MAX {
+                return Err(format!("inkling taps: duplicate visit id {id}"));
+            }
+            slots[id] = slot;
+        }
+        let cap = capacity.max(1);
+        self.visit_ids = visit_ids.to_vec();
+        self.slots = slots;
+        self.hidden = hidden;
+        self.capacity = cap;
+        self.rows = 0;
+        self.data.clear();
+        self.data.resize(visit_ids.len() * cap * hidden, 0.0);
+        Ok(())
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        !self.visit_ids.is_empty()
+    }
+
+    pub fn visit_ids(&self) -> &[usize] {
+        &self.visit_ids
+    }
+
+    pub fn num_taps(&self) -> usize {
+        self.visit_ids.len()
+    }
+
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn wants(&self, exec_visit: usize) -> bool {
+        self.slots
+            .get(exec_visit)
+            .is_some_and(|&slot| slot != usize::MAX)
+    }
+
+    fn ensure_capacity(&mut self, rows: usize) {
+        if rows <= self.capacity || self.visit_ids.is_empty() {
+            return;
+        }
+        self.capacity = rows;
+        self.data
+            .resize(self.visit_ids.len() * self.capacity * self.hidden, 0.0);
+    }
+
+    fn reset_rows(&mut self) {
+        self.rows = 0;
+    }
+
+    fn record_row(&mut self, exec_visit: usize, row: usize, x: &[f32]) {
+        let Some(&slot) = self.slots.get(exec_visit) else {
+            return;
+        };
+        if slot == usize::MAX || row >= self.capacity || x.len() < self.hidden {
+            return;
+        }
+        let base = (slot * self.capacity + row) * self.hidden;
+        self.data[base..base + self.hidden].copy_from_slice(&x[..self.hidden]);
+        if row + 1 > self.rows {
+            self.rows = row + 1;
+        }
+    }
+
+    fn record_batch(&mut self, exec_visit: usize, n: usize, x_seq: &[f32]) {
+        let Some(&slot) = self.slots.get(exec_visit) else {
+            return;
+        };
+        if slot == usize::MAX || n == 0 || n > self.capacity || x_seq.len() < n * self.hidden {
+            return;
+        }
+        let base = slot * self.capacity * self.hidden;
+        self.data[base..base + n * self.hidden].copy_from_slice(&x_seq[..n * self.hidden]);
+        if n > self.rows {
+            self.rows = n;
+        }
+    }
+
+    pub fn row(&self, slot: usize, row: usize) -> Option<&[f32]> {
+        if slot >= self.visit_ids.len() || row >= self.rows || self.hidden == 0 {
+            return None;
+        }
+        let base = (slot * self.capacity + row) * self.hidden;
+        self.data.get(base..base + self.hidden)
+    }
 }
 
 /// Every per-token buffer, sized once from the model.
@@ -182,6 +311,19 @@ impl ExecutionPlan {
                                     .map_or(0, DepthwiseConv::state_len)
                             ],
                         ],
+                        conv_channels: [
+                            layer.key_conv.as_ref().map_or(0, DepthwiseConv::channels),
+                            layer.value_conv.as_ref().map_or(0, DepthwiseConv::channels),
+                            layer
+                                .post_attn_conv
+                                .as_ref()
+                                .map_or(0, DepthwiseConv::channels),
+                            layer
+                                .post_ffn_conv
+                                .as_ref()
+                                .map_or(0, DepthwiseConv::channels),
+                        ],
+                        conv_trace: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
                     })
                     .collect()
             })
@@ -376,6 +518,7 @@ impl ExecutionPlan {
                 ] {
                     state.conv[slot].clear();
                     state.conv[slot].resize(len, 0.0);
+                    state.conv_trace[slot].clear();
                 }
             }
         }
@@ -389,6 +532,9 @@ pub struct InklingModel {
     plan: ExecutionPlan,
     position: usize,
     passes: usize,
+    taps: InklingTaps,
+    verify_start: Option<usize>,
+    verify_len: usize,
 }
 
 /// One layer's input and output for the current token, in execution order.
@@ -420,11 +566,47 @@ impl InklingModel {
             plan,
             position: 0,
             passes,
+            taps: InklingTaps::default(),
+            verify_start: None,
+            verify_len: 0,
         })
     }
 
     pub fn instance(&self) -> &Instance {
         &self.instance
+    }
+
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    pub fn max_context(&self) -> usize {
+        self.instance.max_context
+    }
+
+    pub fn passes(&self) -> usize {
+        self.passes
+    }
+
+    /// Total executed layer visits across pre-loop, looped passes, and post-loop.
+    pub fn total_visits(&self) -> usize {
+        let layers = self.instance.layers.len();
+        let loop_start = self.instance.config.loop_layer_start.min(layers);
+        let loop_end = self.instance.config.loop_layer_end.min(layers);
+        let loop_layers = loop_end.saturating_sub(loop_start);
+        layers + loop_layers * self.passes.saturating_sub(1)
+    }
+
+    /// Enables hidden-state tap capture for the given executed visit ids
+    /// (`0..total_visits` = layer inputs, `total_visits` = post-`output_norm`).
+    pub fn enable_taps(&mut self, visit_ids: &[usize], capacity: usize) -> Result<(), String> {
+        let total = self.total_visits();
+        let hidden = self.instance.config.embedding_length;
+        self.taps.configure(visit_ids, total, hidden, capacity)
+    }
+
+    pub fn taps(&self) -> &InklingTaps {
+        &self.taps
     }
 
     /// Gives the instance back, for changing weights and building a new model
@@ -478,13 +660,20 @@ impl InklingModel {
         }
 
         let position = self.position;
+        self.verify_start = None;
+        self.verify_len = 0;
+        self.taps.reset_rows();
         let layers = self.instance.layers.len();
         let loop_start = self.instance.config.loop_layer_start.min(layers);
         let loop_end = self.instance.config.loop_layer_end.min(layers);
+        let mut exec_visit = 0usize;
 
         // Pre-loop layers run once.
         for index in 0..loop_start {
+            self.taps
+                .record_row(exec_visit, 0, &self.plan.scratch.x[..hidden]);
             self.run_captured(index, 0, position, None, &mut capture)?;
+            exec_visit += 1;
         }
         {
             let scratch = &mut self.plan.scratch;
@@ -494,7 +683,10 @@ impl InklingModel {
         }
         // The first loop pass has no messages.
         for index in loop_start..loop_end {
+            self.taps
+                .record_row(exec_visit, 0, &self.plan.scratch.x[..hidden]);
             self.run_captured(index, 0, position, None, &mut capture)?;
+            exec_visit += 1;
         }
         self.save_previous()?;
         // Each later pass restarts from the pre-loop state and takes the
@@ -506,15 +698,21 @@ impl InklingModel {
                 scratch.block_count = scratch.pre_count;
             }
             for index in loop_start..loop_end {
+                self.taps
+                    .record_row(exec_visit, 0, &self.plan.scratch.x[..hidden]);
                 let messages = self.compute_messages(index - loop_start, hidden)?;
                 self.run_captured(index, pass, position, Some(&messages), &mut capture)?;
                 self.plan.scratch.message_out = messages;
+                exec_visit += 1;
             }
             self.save_previous()?;
         }
         // Post-loop layers run once with the last pass's stack.
         for index in loop_end..layers {
+            self.taps
+                .record_row(exec_visit, 0, &self.plan.scratch.x[..hidden]);
             self.run_captured(index, 0, position, None, &mut capture)?;
+            exec_visit += 1;
         }
 
         let query = self
@@ -547,6 +745,8 @@ impl InklingModel {
             &output_norm(instance)?.values,
             instance.rms_epsilon,
         );
+        self.taps
+            .record_row(exec_visit, 0, &scratch.mlp_normed[..hidden]);
         let vocab = instance.config.vocab_size;
         matvec(
             &mut scratch.logits[..vocab],
@@ -1399,7 +1599,7 @@ fn depthwise_step_into(
     .map_err(|err| err.to_string())
 }
 
-const PREFILL_CHUNK: usize = 64;
+pub const PREFILL_CHUNK: usize = 64;
 
 /// The previous pass's block rows and last hidden for a prefill chunk.
 struct PreviousPass<'a> {
@@ -1409,6 +1609,86 @@ struct PreviousPass<'a> {
 }
 
 impl InklingModel {
+    /// Runs a prompt chunk layer-major, returning the last position's logits
+    /// (and populating hidden taps for every position when enabled).
+    pub fn prefill_chunk_step(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
+        self.prefill_chunk(ids, None)
+    }
+
+    /// Runs a speculative verification batch layer-major, snapshotting every
+    /// visit's convolution state so [`Self::rollback_verify`] can rewind to
+    /// any accepted prefix `0..=ids.len()`, and returns logits for every row.
+    pub fn verify_tokens(&mut self, ids: &[i32]) -> Result<Vec<Vec<f32>>, String> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let start = self.position;
+        if start + ids.len() > self.instance.max_context {
+            return Err(format!(
+                "inkling verify: position {} exceeds max_context {}",
+                start + ids.len(),
+                self.instance.max_context
+            ));
+        }
+        for visits in &mut self.plan.states {
+            for state in visits {
+                for slot in 0..4 {
+                    state.conv_trace[slot].clear();
+                    if !state.conv[slot].is_empty() {
+                        state.conv_trace[slot].reserve(
+                            state.conv[slot].len() + ids.len() * state.conv_channels[slot],
+                        );
+                        state.conv_trace[slot].extend_from_slice(&state.conv[slot]);
+                    }
+                }
+            }
+        }
+        let rows = self.prefill_chunk_inner(ids, true, true, None)?;
+        self.verify_start = Some(start);
+        self.verify_len = ids.len();
+        Ok(rows)
+    }
+
+    /// Rewinds position and all 48x4 convolution states to `start + accepted`
+    /// after [`Self::verify_tokens`].
+    pub fn rollback_verify(&mut self, accepted: usize) -> Result<(), String> {
+        let Some(start) = self.verify_start.take() else {
+            return Err("inkling rollback_verify called without an active verify batch".into());
+        };
+        let total = self.verify_len;
+        self.verify_len = 0;
+        if accepted > total {
+            return Err(format!(
+                "inkling rollback_verify: accepted {accepted} exceeds batch length {total}"
+            ));
+        }
+        self.position = start + accepted;
+        if accepted == total {
+            return Ok(());
+        }
+        for visits in &mut self.plan.states {
+            for state in visits {
+                for slot in 0..4 {
+                    let len = state.conv[slot].len();
+                    if len == 0 {
+                        continue;
+                    }
+                    let ch = state.conv_channels[slot];
+                    let off = accepted * ch;
+                    if off + len > state.conv_trace[slot].len() {
+                        return Err(format!(
+                            "inkling rollback_verify: conv trace slot {slot} undersized ({} < {})",
+                            state.conv_trace[slot].len(),
+                            off + len
+                        ));
+                    }
+                    state.conv[slot].copy_from_slice(&state.conv_trace[slot][off..off + len]);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Runs a prompt chunk layer-major, returning the last position's logits.
     ///
     /// Every position goes through the same layer function as the token path,
@@ -1418,14 +1698,29 @@ impl InklingModel {
     fn prefill_chunk(
         &mut self,
         ids: &[i32],
-        mut capture: Option<&mut Vec<Vec<f32>>>,
+        capture: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<Vec<f32>, String> {
+        self.verify_start = None;
+        self.verify_len = 0;
+        let mut rows = self.prefill_chunk_inner(ids, false, false, capture)?;
+        Ok(rows.pop().unwrap_or_default())
+    }
+
+    fn prefill_chunk_inner(
+        &mut self,
+        ids: &[i32],
+        all_logits: bool,
+        record_conv_trace: bool,
+        mut capture: Option<&mut Vec<Vec<f32>>>,
+    ) -> Result<Vec<Vec<f32>>, String> {
         let hidden = self.instance.config.embedding_length;
         let n = ids.len();
         if n == 0 {
             return Ok(Vec::new());
         }
         let start = self.position;
+        self.taps.ensure_capacity(n);
+        self.taps.reset_rows();
         let layers = self.instance.layers.len();
         let loop_start = self.instance.config.loop_layer_start.min(layers);
         let loop_end = self.instance.config.loop_layer_end.min(layers);
@@ -1451,8 +1746,10 @@ impl InklingModel {
         let stack_rows = self.plan.scratch.block_rows.len();
         let mut stack: Vec<Vec<f32>> = vec![vec![0.0f32; n * hidden]; stack_rows];
         let mut stack_count = 0usize;
+        let mut exec_visit = 0usize;
 
         for index in 0..loop_start {
+            self.taps.record_batch(exec_visit, n, &x_seq);
             self.prefill_layer(
                 index,
                 0,
@@ -1461,14 +1758,17 @@ impl InklingModel {
                 &mut stack_count,
                 &mut x_seq,
                 None,
+                record_conv_trace,
             )?;
             if let Some(capture) = capture.as_deref_mut() {
                 capture.push(x_seq.to_vec());
             }
+            exec_visit += 1;
         }
         let pre_hidden = x_seq.clone();
         let pre_count = stack_count;
         for index in loop_start..loop_end {
+            self.taps.record_batch(exec_visit, n, &x_seq);
             self.prefill_layer(
                 index,
                 0,
@@ -1477,10 +1777,12 @@ impl InklingModel {
                 &mut stack_count,
                 &mut x_seq,
                 None,
+                record_conv_trace,
             )?;
             if let Some(capture) = capture.as_deref_mut() {
                 capture.push(x_seq.to_vec());
             }
+            exec_visit += 1;
         }
         let mut previous_rows = extract_rows(&stack, pre_count + 1, stack_count, n, hidden);
         let mut previous_hidden = x_seq.clone();
@@ -1488,6 +1790,7 @@ impl InklingModel {
             x_seq.copy_from_slice(&pre_hidden);
             stack_count = pre_count;
             for index in loop_start..loop_end {
+                self.taps.record_batch(exec_visit, n, &x_seq);
                 let count = previous_rows.len();
                 self.prefill_layer(
                     index,
@@ -1501,15 +1804,18 @@ impl InklingModel {
                         hidden: &previous_hidden,
                         count,
                     }),
+                    record_conv_trace,
                 )?;
                 if let Some(capture) = capture.as_deref_mut() {
                     capture.push(x_seq.to_vec());
                 }
+                exec_visit += 1;
             }
             previous_rows = extract_rows(&stack, pre_count + 1, stack_count, n, hidden);
             previous_hidden.copy_from_slice(&x_seq);
         }
         for index in loop_end..layers {
+            self.taps.record_batch(exec_visit, n, &x_seq);
             self.prefill_layer(
                 index,
                 0,
@@ -1518,10 +1824,12 @@ impl InklingModel {
                 &mut stack_count,
                 &mut x_seq,
                 None,
+                record_conv_trace,
             )?;
             if let Some(capture) = capture.as_deref_mut() {
                 capture.push(x_seq.to_vec());
             }
+            exec_visit += 1;
         }
 
         let query = self
@@ -1529,8 +1837,20 @@ impl InklingModel {
             .attention_residual_output_query
             .as_ref()
             .ok_or("model has no final block-attention query")?;
-        let mut logits = Vec::new();
-        for position in 0..n {
+        let want_final_tap = self.taps.wants(exec_visit);
+        let first_norm_pos = if all_logits || want_final_tap {
+            0
+        } else {
+            n - 1
+        };
+        let trim = self.instance.config.unpadded_vocab_size;
+        let keep = if trim > 0 && trim < vocab {
+            trim
+        } else {
+            vocab
+        };
+        let mut out_rows = Vec::with_capacity(if all_logits { n } else { 1 });
+        for position in first_norm_pos..n {
             let scratch = &mut self.plan.scratch;
             for row in 0..stack_count {
                 scratch.block_flat[row * hidden..(row + 1) * hidden]
@@ -1553,28 +1873,28 @@ impl InklingModel {
                 &output_norm(&self.instance)?.values,
                 eps,
             );
-            matvec(
-                &mut scratch.logits[..vocab],
-                &self.instance.output,
-                &scratch.mlp_normed[..hidden],
-                &mut scratch.quant_q16,
-                &mut scratch.quant_scales,
-            )
-            .map_err(|err| err.to_string())?;
-            let cap = self.instance.config.final_logit_softcap;
-            if cap != 0.0 {
-                softcap_vec(&mut scratch.logits[..vocab], cap);
+            if want_final_tap {
+                self.taps
+                    .record_row(exec_visit, position, &scratch.mlp_normed[..hidden]);
             }
-            let trim = self.instance.config.unpadded_vocab_size;
-            let keep = if trim > 0 && trim < vocab {
-                trim
-            } else {
-                vocab
-            };
-            logits = scratch.logits[..keep].to_vec();
+            if all_logits || position + 1 == n {
+                matvec(
+                    &mut scratch.logits[..vocab],
+                    &self.instance.output,
+                    &scratch.mlp_normed[..hidden],
+                    &mut scratch.quant_q16,
+                    &mut scratch.quant_scales,
+                )
+                .map_err(|err| err.to_string())?;
+                let cap = self.instance.config.final_logit_softcap;
+                if cap != 0.0 {
+                    softcap_vec(&mut scratch.logits[..vocab], cap);
+                }
+                out_rows.push(scratch.logits[..keep].to_vec());
+            }
         }
         self.position = start + n;
-        Ok(logits)
+        Ok(out_rows)
     }
 
     /// Runs one layer over every position of the chunk. The dense projections,
@@ -1591,6 +1911,7 @@ impl InklingModel {
         stack_count: &mut usize,
         x_seq: &mut [f32],
         previous: Option<PreviousPass<'_>>,
+        record_conv_trace: bool,
     ) -> Result<(), String> {
         let instance = &self.instance;
         let layer = &instance.layers[index];
@@ -1913,6 +2234,9 @@ impl InklingModel {
             let absolute = position0 + position;
             let k_range = position * kv_dim..(position + 1) * kv_dim;
             ss.k[..kv_dim].copy_from_slice(&k_all[k_range.clone()]);
+            if record_conv_trace && !state.conv[0].is_empty() {
+                state.conv_trace[0].extend_from_slice(&ss.k[..kv_dim]);
+            }
             depthwise_step_into(
                 &mut ss.conv_out[..kv_dim],
                 &ss.k[..kv_dim],
@@ -1936,6 +2260,9 @@ impl InklingModel {
             k_all[k_range].copy_from_slice(&ss.k_clipped[..kv_dim]);
 
             ss.v[..kv_dim].copy_from_slice(&v_all[position * kv_dim..(position + 1) * kv_dim]);
+            if record_conv_trace && !state.conv[1].is_empty() {
+                state.conv_trace[1].extend_from_slice(&ss.v[..kv_dim]);
+            }
             depthwise_step_into(
                 &mut ss.conv_out[..kv_dim],
                 &ss.v[..kv_dim],
@@ -2086,6 +2413,9 @@ impl InklingModel {
         for position in 0..n {
             let range = position * hidden..(position + 1) * hidden;
             ss.attn_hidden[..hidden].copy_from_slice(&attn_hidden[range.clone()]);
+            if record_conv_trace && !state.conv[2].is_empty() {
+                state.conv_trace[2].extend_from_slice(&ss.attn_hidden[..hidden]);
+            }
             depthwise_step_into(
                 &mut ss.conv_out[..hidden],
                 &ss.attn_hidden[..hidden],
@@ -2176,6 +2506,9 @@ impl InklingModel {
         moe_block_seq(block, hidden, &mlp_seq, &mut moe_seq).map_err(|err| err.to_string())?;
         for position in 0..n {
             let range = position * hidden..(position + 1) * hidden;
+            if record_conv_trace && !state.conv[3].is_empty() {
+                state.conv_trace[3].extend_from_slice(&moe_seq[range.clone()]);
+            }
             depthwise_step_into(
                 &mut ss.conv_out[..hidden],
                 &moe_seq[range.clone()],
@@ -2243,6 +2576,9 @@ impl generate::Model for InklingModel {
 
     fn reset(&mut self) {
         self.position = 0;
+        self.verify_start = None;
+        self.verify_len = 0;
+        self.taps.reset_rows();
         self.plan.reset(&self.instance);
     }
 
@@ -2702,5 +3038,109 @@ mod tests {
             broken_diff > 1e-5,
             "dropped norm weight moved the logits by only {broken_diff:.3e}"
         );
+    }
+
+    #[test]
+    fn verify_tokens_and_rollback_restore_exact_state_across_all_prefixes() {
+        let container = tiny_path("tiny-model/tiny.mcf");
+        let load = || {
+            let instance =
+                crate::loader::load_model(&container, 64, &crate::loader::LoadOptions::default())
+                    .expect("load tiny");
+            let passes = instance.config.loop_passes_max.max(1);
+            InklingModel::new(instance, passes).expect("model")
+        };
+
+        let prefix = [3i32, 7, 11, 5, 2];
+        let spec_batch = [9i32, 13, 17, 4, 8, 12, 6, 10];
+        let followup = [19i32, 21, 14, 15];
+
+        for accepted in 0..=spec_batch.len() {
+            // Reference: prefix + accepted tokens from spec_batch + followup.
+            let mut reference = load();
+            for &id in &prefix {
+                reference.forward_token(id).expect("ref prefix");
+            }
+            for &id in &spec_batch[..accepted] {
+                reference.forward_token(id).expect("ref accepted");
+            }
+            let mut ref_followup = Vec::new();
+            for &id in &followup {
+                ref_followup.push(reference.forward_token(id).expect("ref followup"));
+            }
+
+            // Candidate: prefill prefix, verify full spec_batch, rollback to `accepted`, run followup.
+            let mut candidate = load();
+            candidate.prefill(&prefix).expect("cand prefix");
+            let verify_rows = candidate.verify_tokens(&spec_batch).expect("verify");
+            assert_eq!(verify_rows.len(), spec_batch.len());
+            candidate.rollback_verify(accepted).expect("rollback");
+            assert_eq!(candidate.position(), prefix.len() + accepted);
+
+            for (step, &id) in followup.iter().enumerate() {
+                let got = candidate.forward_token(id).expect("cand followup");
+                let diff = max_abs(&got, &ref_followup[step]);
+                assert!(
+                    diff < 1e-4,
+                    "accepted={accepted} followup step {step}: max_abs={diff:.3e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_taps_match_layer_inputs_and_post_output_norm() {
+        let container = tiny_path("tiny-model/tiny.mcf");
+        let instance =
+            crate::loader::load_model(&container, 64, &crate::loader::LoadOptions::default())
+                .expect("load tiny");
+        let passes = instance.config.loop_passes_max.max(1);
+        let mut serial = InklingModel::new(instance, passes).expect("serial");
+        let total = serial.total_visits();
+        let tap_ids = vec![0, total / 2, total - 1, total];
+        serial
+            .enable_taps(&tap_ids, 16)
+            .expect("enable serial taps");
+
+        let tokens = [3i32, 7, 11, 5, 2, 9];
+        let mut serial_taps = vec![vec![Vec::<f32>::new(); tokens.len()]; tap_ids.len()];
+        for (row, &tok) in tokens.iter().enumerate() {
+            let mut cap = Vec::new();
+            serial
+                .forward_captured(tok as usize, Some(&mut cap))
+                .expect("serial forward");
+            assert_eq!(cap.len(), total);
+            assert_eq!(serial.taps().rows(), 1);
+            for (slot, &vid) in tap_ids.iter().enumerate() {
+                let got = serial.taps().row(slot, 0).expect("tap row").to_vec();
+                if vid < total {
+                    assert_eq!(
+                        got, cap[vid].input,
+                        "visit {vid} tap must match layer input"
+                    );
+                }
+                serial_taps[slot][row] = got;
+            }
+        }
+
+        let instance2 =
+            crate::loader::load_model(&container, 64, &crate::loader::LoadOptions::default())
+                .expect("load tiny 2");
+        let mut batched = InklingModel::new(instance2, passes).expect("batched");
+        batched
+            .enable_taps(&tap_ids, 16)
+            .expect("enable batched taps");
+        batched.prefill_chunk_step(&tokens).expect("prefill");
+        assert_eq!(batched.taps().rows(), tokens.len());
+        for (slot, &visit) in tap_ids.iter().enumerate() {
+            for (row, expected) in serial_taps[slot].iter().enumerate().take(tokens.len()) {
+                let got = batched.taps().row(slot, row).expect("batched tap");
+                let diff = max_abs(got, expected);
+                assert!(
+                    diff < 1e-4,
+                    "tap slot {slot} (visit {visit}) row {row}: diff {diff:.3e}",
+                );
+            }
+        }
     }
 }

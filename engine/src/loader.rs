@@ -35,8 +35,9 @@ use crate::audio;
 use crate::kv::{AttnCache, KvDtype};
 use crate::model::{Mat, ModelError, ModelFile, NativeExpertMat, element_size};
 use crate::runtime::{
-    ConvKernel, Gemma4PerLayerInputs, Gemma4PleLayer, HeadInput, Instance, Layer, LoadedVec,
-    MambaLayer, MoEActivation, MoEExpert, MoEExperts, MoEShared, ModelConfig, NgramEmbedding,
+    ConvKernel, Gemma4PerLayerInputs, Gemma4PleLayer, HeadInput, InklingMtpLayerWeights,
+    InklingMtpMarkovWeights, InklingMtpWeights, Instance, Layer, LoadedVec, MambaLayer,
+    MoEActivation, MoEExpert, MoEExperts, MoEShared, ModelConfig, MtpConfig, NgramEmbedding,
     QsaIndexer, Residual, ShortConvLayer, StackedExperts, StackedMat, StackedRows, StreamMixer,
     Tower, Weight,
 };
@@ -163,6 +164,10 @@ pub struct LoadOptions {
     /// Disable sliding-window attention clamping across all layers, allocating
     /// full-context KV caches while preserving each layer's weight geometry.
     pub disable_swa: bool,
+    /// Explicitly load integrated MTP drafter weights when requested by the
+    /// caller (`--mtp` / `MANTLE_MTP`). Off by default; never inferred from the
+    /// container.
+    pub load_mtp: bool,
 }
 
 impl Default for LoadOptions {
@@ -172,6 +177,7 @@ impl Default for LoadOptions {
             cache_q8: false,
             cache_type: KvDtype::F32,
             disable_swa: false,
+            load_mtp: false,
         }
     }
 }
@@ -741,6 +747,7 @@ fn load_model_with_spec(
         mamba_groups: 0,
         mamba_conv_channels: 0,
         mamba_conv_kernel: 0,
+        mtp_config: cfg.mtp_config.clone(),
     };
 
     let head_input = match &names.streams {
@@ -874,6 +881,12 @@ fn load_model_with_spec(
     let (rope_inv_freq, rope_attn_scale, rope_inv_freq_local, rope_attn_scale_local) =
         instance_rope(&config);
 
+    let inkling_mtp = if opts.load_mtp {
+        Some(Box::new(load_inkling_mtp_weights(model, &cfg, opts)?))
+    } else {
+        None
+    };
+
     let mut instance = Instance {
         config,
         embeddings,
@@ -900,6 +913,7 @@ fn load_model_with_spec(
         audio: None,
         vision: None,
         declared_towers: Vec::new(),
+        inkling_mtp,
     };
     adjust_gemma_norms(&mut instance, &cfg);
     Ok(instance)
@@ -921,6 +935,253 @@ pub(crate) fn load_dspark_draft_instance(
         output: target.output.clone(),
     };
     load_model_with_spec(model, cfg, &spec, Some(shared), max_context, opts)
+}
+
+/// Loads and validates the integrated Inkling MTP drafter weights from `model`.
+///
+/// Called only when the caller explicitly opts in via [`LoadOptions::load_mtp`].
+pub fn load_inkling_mtp_weights(
+    model: &ModelFile,
+    cfg: &HFConfig,
+    opts: &LoadOptions,
+) -> Result<InklingMtpWeights, LoadError> {
+    if !mantle_model::is_inkling2_loop_config(cfg) {
+        return Err(LoadError::Unsupported(format!(
+            "mtp speculative decoding is only supported for inkling2_loop, got {:?}",
+            cfg.model_type
+        )));
+    }
+    let mtp_hf = cfg.mtp_config.as_ref().ok_or_else(|| {
+        LoadError::Unsupported("container config has no mtp_config section".to_string())
+    })?;
+    let passes = usize::try_from(cfg.loop_num_passes.max(1)).unwrap_or(1);
+    mantle_model::inkling::validate_mtp_config(cfg, mtp_hf, passes)
+        .map_err(LoadError::Unsupported)?;
+
+    let hidden = to_usize(mtp_hf.hidden_size, "mtp.hidden_size")?;
+    let num_layers = to_usize(mtp_hf.num_hidden_layers, "mtp.num_hidden_layers")?;
+    let heads = to_usize(mtp_hf.num_attention_heads, "mtp.num_attention_heads")?;
+    let kv_heads = to_usize(mtp_hf.num_key_value_heads, "mtp.num_key_value_heads")?;
+    let head_dim = to_usize(mtp_hf.head_dim, "mtp.head_dim")?;
+    let intermediate = to_usize(mtp_hf.intermediate_size, "mtp.intermediate_size")?;
+    let block_size = to_usize(mtp_hf.block_size, "mtp.block_size")?;
+    let markov_rank = to_usize(mtp_hf.markov_rank, "mtp.markov_rank")?;
+    let vocab = to_usize(cfg.vocab_size, "vocab_size")?;
+    let q_dim = heads * head_dim;
+    let kv_dim = kv_heads * head_dim;
+    let sliding_window = if opts.disable_swa {
+        0
+    } else {
+        to_usize(mtp_hf.sliding_window_size.max(0), "mtp.sliding_window_size")?
+    };
+    let local_layer_ids: Vec<usize> = mtp_hf.local_layer_ids.iter().map(|&v| v as usize).collect();
+    let target_layer_ids: Vec<usize> = mtp_hf
+        .target_layer_ids
+        .iter()
+        .map(|&v| v as usize)
+        .collect();
+    let num_taps = target_layer_ids.len();
+
+    // Validate presence and exact tensor shapes for every expected MTP tensor.
+    for name in mantle_model::inkling::mtp_tensor_names(mtp_hf) {
+        let entry = model
+            .tensor(&name)
+            .ok_or_else(|| LoadError::MissingTensor { name: name.clone() })?;
+        let expected =
+            mantle_model::inkling::mtp_expected_shape(mtp_hf, vocab, &name).map_err(|message| {
+                LoadError::Shape {
+                    name: name.clone(),
+                    message,
+                }
+            })?;
+        let actual: Vec<u64> = entry.shape.iter().map(|&d| d as u64).collect();
+        if actual != expected {
+            return Err(LoadError::Shape {
+                name,
+                message: format!("shape {:?}, want {expected:?}", entry.shape),
+            });
+        }
+    }
+
+    // Fuse weights: [num_layers + 1, num_taps], row-wise softmax in f32.
+    let fuse_raw = model.read_f32("mtp.fuse_weight")?;
+    let fuse_rows = num_layers + 1;
+    if fuse_raw.len() != fuse_rows * num_taps {
+        return Err(LoadError::Shape {
+            name: "mtp.fuse_weight".to_string(),
+            message: format!("{} values, want {}", fuse_raw.len(), fuse_rows * num_taps),
+        });
+    }
+    let mut fuse_alpha = Vec::with_capacity(fuse_rows);
+    for r in 0..fuse_rows {
+        let row = &fuse_raw[r * num_taps..(r + 1) * num_taps];
+        let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut exps: Vec<f32> = row.iter().map(|&v| (v - max_v).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        for v in &mut exps {
+            *v /= sum;
+        }
+        fuse_alpha.push(exps);
+    }
+
+    let mask_embed = load_vec(model, "mtp.mask_embed")?;
+    expect_len(&mask_embed, hidden, "mtp.mask_embed")?;
+    let norm = load_vec(model, "mtp.norm.weight")?;
+    expect_len(&norm, hidden, "mtp.norm.weight")?;
+
+    let mut layers = Vec::with_capacity(num_layers);
+    for index in 0..num_layers {
+        let base = format!("mtp.layers.{index}");
+        let dflare_norm = load_vec(model, &format!("{base}.dflare_norm.weight"))?;
+        expect_len(&dflare_norm, hidden, &dflare_norm.name)?;
+        let input_layernorm = load_vec(model, &format!("{base}.input_layernorm.weight"))?;
+        expect_len(&input_layernorm, hidden, &input_layernorm.name)?;
+        let post_attention_layernorm =
+            load_vec(model, &format!("{base}.post_attention_layernorm.weight"))?;
+        expect_len(
+            &post_attention_layernorm,
+            hidden,
+            &post_attention_layernorm.name,
+        )?;
+
+        let q_proj = load_mat(
+            model,
+            &format!("{base}.self_attn.q_proj.weight"),
+            true,
+            opts,
+        )?;
+        expect_shaped(&q_proj, q_dim, hidden, q_proj.name())?;
+        let q_norm = load_vec(model, &format!("{base}.self_attn.q_norm.weight"))?;
+        expect_len(&q_norm, head_dim, &q_norm.name)?;
+        let k_proj = load_mat(
+            model,
+            &format!("{base}.self_attn.k_proj.weight"),
+            true,
+            opts,
+        )?;
+        expect_shaped(&k_proj, kv_dim, hidden, k_proj.name())?;
+        let k_norm = load_vec(model, &format!("{base}.self_attn.k_norm.weight"))?;
+        expect_len(&k_norm, head_dim, &k_norm.name)?;
+        let v_proj = load_mat(
+            model,
+            &format!("{base}.self_attn.v_proj.weight"),
+            true,
+            opts,
+        )?;
+        expect_shaped(&v_proj, kv_dim, hidden, v_proj.name())?;
+
+        let k_proj_ctx = load_mat(
+            model,
+            &format!("{base}.self_attn.k_proj_ctx.weight"),
+            true,
+            opts,
+        )?;
+        expect_shaped(&k_proj_ctx, kv_dim, hidden, k_proj_ctx.name())?;
+        let k_norm_ctx = load_vec(model, &format!("{base}.self_attn.k_norm_ctx.weight"))?;
+        expect_len(&k_norm_ctx, head_dim, &k_norm_ctx.name)?;
+        let v_proj_ctx = load_mat(
+            model,
+            &format!("{base}.self_attn.v_proj_ctx.weight"),
+            true,
+            opts,
+        )?;
+        expect_shaped(&v_proj_ctx, kv_dim, hidden, v_proj_ctx.name())?;
+        let o_proj = load_mat(
+            model,
+            &format!("{base}.self_attn.o_proj.weight"),
+            true,
+            opts,
+        )?;
+        expect_shaped(&o_proj, hidden, q_dim, o_proj.name())?;
+
+        let gate_proj = load_mat(model, &format!("{base}.mlp.gate_proj.weight"), true, opts)?;
+        expect_shaped(&gate_proj, intermediate, hidden, gate_proj.name())?;
+        let up_proj = load_mat(model, &format!("{base}.mlp.up_proj.weight"), true, opts)?;
+        expect_shaped(&up_proj, intermediate, hidden, up_proj.name())?;
+        let down_proj = load_mat(model, &format!("{base}.mlp.down_proj.weight"), true, opts)?;
+        expect_shaped(&down_proj, hidden, intermediate, down_proj.name())?;
+
+        let is_local = !opts.disable_swa && local_layer_ids.contains(&index);
+        layers.push(InklingMtpLayerWeights {
+            index,
+            is_local,
+            sliding_window: if is_local { sliding_window } else { 0 },
+            dflare_norm,
+            input_layernorm,
+            post_attention_layernorm,
+            q_proj,
+            q_norm,
+            k_proj,
+            k_norm,
+            v_proj,
+            k_proj_ctx,
+            k_norm_ctx,
+            v_proj_ctx,
+            o_proj,
+            gate_proj,
+            up_proj,
+            down_proj,
+        });
+    }
+
+    let markov_dflare_norm = load_vec(model, "mtp.markov_head.dflare_norm.weight")?;
+    expect_len(&markov_dflare_norm, hidden, &markov_dflare_norm.name)?;
+    let markov_w1 = load_mat(model, "mtp.markov_head.markov_w1.weight", false, opts)?;
+    expect_shaped(&markov_w1, vocab, markov_rank, markov_w1.name())?;
+    let rnn_proj_weight = load_mat(model, "mtp.markov_head.rnn_proj.weight", true, opts)?;
+    expect_shaped(
+        &rnn_proj_weight,
+        3 * markov_rank,
+        2 * markov_rank + 2 * hidden,
+        rnn_proj_weight.name(),
+    )?;
+    let rnn_proj_bias = load_vec(model, "mtp.markov_head.rnn_proj.bias")?;
+    expect_len(&rnn_proj_bias, 3 * markov_rank, &rnn_proj_bias.name)?;
+    let hidden_out_weight = load_mat(model, "mtp.markov_head.hidden_out.weight", true, opts)?;
+    expect_shaped(
+        &hidden_out_weight,
+        hidden,
+        markov_rank,
+        hidden_out_weight.name(),
+    )?;
+    let hidden_out_bias = load_vec(model, "mtp.markov_head.hidden_out.bias")?;
+    expect_len(&hidden_out_bias, hidden, &hidden_out_bias.name)?;
+
+    let config = MtpConfig {
+        hidden_size: hidden,
+        num_hidden_layers: num_layers,
+        num_attention_heads: heads,
+        num_key_value_heads: kv_heads,
+        head_dim,
+        intermediate_size: intermediate,
+        max_position_embeddings: to_usize(
+            mtp_hf.max_position_embeddings.max(0),
+            "mtp.max_position_embeddings",
+        )?,
+        rms_norm_eps: mtp_hf.rms_norm_eps as f32,
+        rope_theta: mtp_hf.rope_theta,
+        local_layer_ids,
+        sliding_window_size: sliding_window,
+        block_size,
+        markov_rank,
+        target_layer_ids,
+    };
+
+    Ok(InklingMtpWeights {
+        config,
+        fuse_alpha,
+        mask_embed,
+        norm,
+        layers,
+        markov: InklingMtpMarkovWeights {
+            dflare_norm: markov_dflare_norm,
+            markov_w1,
+            rnn_proj_weight,
+            rnn_proj_bias,
+            hidden_out_weight,
+            hidden_out_bias,
+        },
+    })
 }
 
 /// Load the Gemma 4 per-layer input projection and norm tensors.
@@ -4401,6 +4662,7 @@ mod tests {
             mamba_groups: 0,
             mamba_conv_channels: 0,
             mamba_conv_kernel: 0,
+            mtp_config: None,
         };
         let (inv, scale, local, local_scale) = instance_rope(&config);
         assert_eq!(inv.len(), 64);

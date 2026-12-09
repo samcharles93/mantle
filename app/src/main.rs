@@ -388,6 +388,14 @@ struct RunArgs {
     #[arg(long = "draft-confidence", default_value_t = 0.0, help_heading = ADVANCED)]
     draft_confidence: f64,
 
+    /// Enable integrated Multi-Token Prediction (MTP) speculative decoding
+    #[arg(long = "mtp", env = "MANTLE_MTP", help_heading = ADVANCED)]
+    mtp: bool,
+
+    /// MTP draft tokens per round; unset uses the model's mtp_config block_size
+    #[arg(long = "mtp-steps", env = "MANTLE_MTP_STEPS", help_heading = ADVANCED)]
+    mtp_steps: Option<usize>,
+
     /// Integrity check on load: `auto` (fast metadata check), `fast`, `full` (all weights), or `off`
     #[arg(
         long = "verify",
@@ -545,6 +553,12 @@ pub(crate) struct BackendRequest<'a> {
     /// Time each operation on the GPU. Only the CUDA backend has a table.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) profile: bool,
+    /// Explicitly enable integrated MTP speculative decoding.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) mtp: bool,
+    /// Optional MTP draft steps override.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) mtp_steps: Option<usize>,
 }
 
 /// The loaded model, tokenizer and config sections.
@@ -1166,6 +1180,8 @@ fn load_cuda(
         loop_passes: req.loops,
         mma_terms: MmaTerms::from_env_value(std::env::var("MANTLE_CUDA_MMA_TERMS").ok().as_deref()),
         profile: req.profile,
+        mtp: req.mtp,
+        mtp_steps: req.mtp_steps,
         ..DeviceOptions::default()
     };
     let label = req.model.display().to_string();
@@ -1801,6 +1817,8 @@ mod tests {
             loops: args.loops,
             cpu_only: cpu_only(args),
             profile: false,
+            mtp: args.mtp,
+            mtp_steps: args.mtp_steps,
         }
     }
 
@@ -2097,6 +2115,8 @@ mod tests {
             loops: Some(1),
             cpu_only: None,
             profile: false,
+            mtp: false,
+            mtp_steps: None,
         };
         let container = File::map(&model).expect("map");
         let engine = load_engine(&req, &container, &LoadOptions::default())

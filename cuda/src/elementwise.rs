@@ -746,14 +746,25 @@ pub fn softmax_rows(
 ///
 /// A non-positive `softcap` is a no-op.
 pub fn logit_softcap(cuda: &Cuda, data: &mut DeviceBuffer, softcap: f32) -> Result<(), CudaError> {
+    logit_softcap_n(cuda, data, softcap, data.len)
+}
+
+/// Applies `softcap * tanh(x / softcap)` to the first `n` floats of `data`.
+pub fn logit_softcap_n(
+    cuda: &Cuda,
+    data: &mut DeviceBuffer,
+    softcap: f32,
+    n: usize,
+) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaLogitSoftcapF32";
-    if softcap <= 0.0 {
+    if softcap <= 0.0 || n == 0 {
         return Ok(());
     }
-    let n_cuda = dim(OP, "n", data.len)?;
+    crate::attn::require_f32(OP, data, n, "data")?;
+    let n_cuda = dim(OP, "n", n)?;
     let data_ptr = data.f32_ptr(OP)?;
-    // SAFETY: `data` holds `n` f32 elements and is mutated in place on a live
-    // stream; `&mut` gives exclusive access.
+    // SAFETY: `data` holds at least `n` f32 elements and is mutated in place on
+    // a live stream; `&mut` gives exclusive access.
     check(
         unsafe { ffi::mantleCudaLogitSoftcapF32(data_ptr, softcap, n_cuda, cuda.stream) },
         OP,

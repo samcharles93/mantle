@@ -16,9 +16,9 @@ pub mod qwen4;
 pub mod rope;
 
 pub use arch::{
-    AudioEncoderHFConfig, AudioTowerHFConfig, FlexInt, HFConfig, RopeParams, RopeScalingConfig,
-    SlidingWindowPatternConfig, VisionHFConfig, detect_arch, has_moe, is_inkling2_loop_config,
-    is_qwen4_config, load_hf_config_bytes, round_float32_to_bf16,
+    AudioEncoderHFConfig, AudioTowerHFConfig, FlexInt, HFConfig, MtpHFConfig, RopeParams,
+    RopeScalingConfig, SlidingWindowPatternConfig, VisionHFConfig, detect_arch, has_moe,
+    is_inkling2_loop_config, is_qwen4_config, load_hf_config_bytes, round_float32_to_bf16,
 };
 pub use error::ModelError;
 pub use inventory::{LayerGeometry, TensorInventory, TensorWidth, is_expert_companion};
