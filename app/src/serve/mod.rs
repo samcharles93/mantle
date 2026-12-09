@@ -29,6 +29,9 @@ use self::store::ResponseStore;
 /// Maximum accepted HTTP request body size (`2 MiB`).
 pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 
+/// Maximum consecutive ports probed above the default port when `--port` is unset.
+const MAX_PORT_SCAN: u16 = 100;
+
 /// Arguments for `mantle serve`.
 #[derive(Clone, Args, Debug)]
 pub(crate) struct ServeArgs {
@@ -149,6 +152,52 @@ pub(crate) fn router(state: ServeState) -> Router {
         .with_state(state)
 }
 
+fn bind_listener(
+    addr: SocketAddr,
+    explicit_port: bool,
+) -> Result<(std::net::TcpListener, SocketAddr), String> {
+    use std::io::ErrorKind;
+
+    let bind_one =
+        |target: SocketAddr| -> Result<(std::net::TcpListener, SocketAddr), std::io::Error> {
+            let listener = std::net::TcpListener::bind(target)?;
+            listener.set_nonblocking(true)?;
+            let bound = listener.local_addr()?;
+            Ok((listener, bound))
+        };
+
+    if explicit_port || addr.port() == 0 {
+        return bind_one(addr).map_err(|err| {
+            if err.kind() == ErrorKind::AddrInUse {
+                format!(
+                    "cannot bind {addr}: address already in use (pass --port <N> to pick another, or --port 0 for an ephemeral port)"
+                )
+            } else {
+                format!("cannot bind {addr}: {err}")
+            }
+        });
+    }
+
+    for offset in 0..=MAX_PORT_SCAN {
+        let Some(port) = addr.port().checked_add(offset) else {
+            break;
+        };
+        let candidate = SocketAddr::new(addr.ip(), port);
+        match bind_one(candidate) {
+            Ok(bound) => return Ok(bound),
+            Err(err) if err.kind() == ErrorKind::AddrInUse => continue,
+            Err(err) => return Err(format!("cannot bind {candidate}: {err}")),
+        }
+    }
+
+    Err(format!(
+        "cannot bind {}:{}-{} (all ports in use; pass --port <N> or --port 0 for an ephemeral port)",
+        addr.ip(),
+        addr.port(),
+        addr.port().saturating_add(MAX_PORT_SCAN)
+    ))
+}
+
 /// Entrypoint for `mantle serve`.
 pub(crate) fn run(
     mut args: ServeArgs,
@@ -174,6 +223,8 @@ pub(crate) fn run(
                 args.host, args.port
             ))
         })?;
+    let explicit_port = config::was_set(matches, "port");
+    let (std_listener, bound) = bind_listener(addr, explicit_port).map_err(paths::Usage)?;
 
     let models_dir = paths::models_dir(args.models_path.as_deref(), &cfg.models_dir);
     let mut catalog = ModelCatalog::new(models_dir.clone());
@@ -239,9 +290,15 @@ pub(crate) fn run(
         .enable_all()
         .build()?;
     let result = runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(addr).await?;
-        let bound = listener.local_addr()?;
-        style::notice(&format!("mantle serve listening on http://{bound}"));
+        let listener = tokio::net::TcpListener::from_std(std_listener)?;
+        if bound.port() != addr.port() && addr.port() != 0 {
+            style::notice(&format!(
+                "port {} in use; mantle serve listening on http://{bound}",
+                addr.port()
+            ));
+        } else {
+            style::notice(&format!("mantle serve listening on http://{bound}"));
+        }
         axum::serve(listener, app)
             .with_graceful_shutdown(shutdown_signal())
             .await?;
@@ -1358,5 +1415,41 @@ mod tests {
         assert_eq!(args.queue_limit, 8);
         assert_eq!(args.verify, "full");
         assert_eq!(args.verify_key.as_deref(), Some("deadbeef"));
+    }
+
+    #[test]
+    fn bind_listener_advances_to_next_port_when_default_is_busy() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let occupied_port = occupied.local_addr().expect("local addr").port();
+        let addr = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            occupied_port,
+        );
+        let (listener, bound) =
+            bind_listener(addr, false).expect("bind_listener must advance past busy port");
+        assert!(
+            bound.port() > occupied_port
+                && bound.port() <= occupied_port.saturating_add(MAX_PORT_SCAN),
+            "bound port {} should be > occupied port {}",
+            bound.port(),
+            occupied_port
+        );
+        drop(listener);
+        drop(occupied);
+    }
+
+    #[test]
+    fn bind_listener_fails_with_clear_error_when_explicit_port_is_busy() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let occupied_port = occupied.local_addr().expect("local addr").port();
+        let addr = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            occupied_port,
+        );
+        let err = bind_listener(addr, true).expect_err("explicit busy port must fail");
+        assert!(err.contains("cannot bind"), "{err}");
+        assert!(err.contains(&occupied_port.to_string()), "{err}");
+        assert!(err.contains("address already in use"), "{err}");
+        drop(occupied);
     }
 }
