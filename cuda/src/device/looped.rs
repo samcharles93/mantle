@@ -20,9 +20,10 @@ use super::{
     DeviceAttention, DeviceError, DeviceFfn, DeviceKv, DeviceKvStorage, DeviceKvType, DeviceLayer,
     DeviceModel, GraphCache, Int8Decode, MoeBatchScratch, PhaseScope, Resident, ResidentLayout,
     Scratch, WeightCache, account_weight, allocate_kv, branch_scale, check_weight_shape,
-    host_embedding_row, layer_head_count, matvec_selected, require_device_weight,
-    routed_activation, run_ffn, shape, unsupported, upload_router_and_bias, upload_values,
-    upload_weight,
+    ffn_quantised_width, host_embedding_row, layer_head_count, lm_head_quantised_width,
+    matvec_selected, matvec_selected_ready, quantised_width, require_device_weight,
+    routed_activation, run_ffn, shape, try_dp4a_group, unsupported, upload_router_and_bias,
+    upload_values, upload_weight,
 };
 use crate::moe::{
     NativeExpertWeights, NativeRoutedBatchScratch, RoutedActivation, RoutedScratch, routed_ffn,
@@ -30,13 +31,14 @@ use crate::moe::{
 };
 use crate::profile::{Cost, Op, span};
 use crate::{
-    AttentionBiasInputs, Blas, Cuda, CudaError, DeviceBuffer, GemmShape, add_vectors_n,
-    attention_batch_mixed_biased, attention_decode_mixed_biased, block_residual_multi,
-    causal_short_conv_dynamic_in_place, causal_short_conv_static_in_place, convert_f32_to_bf16_n,
-    l2_clip_headwise_in_place, log_scale_positions_in_place, logit_softcap, logit_softcap_n,
-    mul_sigmoid, rms0_concat_pair, rms0_headwise_in_place, rmsnorm, rmsnorm_rows,
-    scale_f32_in_place, scale_f32_in_place_n, store_kv_f16_rows, store_kv_pairs_f16,
-    store_kv_pairs_q8_row_broadcast, store_kv_q8_rows, tanh_gated_blend_in_place,
+    AttentionBiasInputs, Blas, Cuda, CudaError, DeviceBuffer, GemmShape, QuantTarget,
+    ResidualRmsNorm, add_vectors_n, attention_batch_mixed_biased, attention_decode_mixed_biased,
+    block_residual_multi, causal_short_conv_dynamic_in_place, causal_short_conv_static_in_place,
+    convert_f32_to_bf16_n, l2_clip_headwise_in_place, log_scale_positions_in_place, logit_softcap,
+    logit_softcap_n, mul_sigmoid, mul_sigmoid_quant, rms0_concat_pair, rms0_headwise_in_place,
+    rmsnorm, rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n, store_kv_f16_rows,
+    store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast, store_kv_q8_rows,
+    tanh_gated_blend_in_place,
 };
 
 /// Unweighted RMS epsilon for block-attention residuals.
@@ -1431,7 +1433,8 @@ fn project(
 }
 
 /// Projects several weights sharing the same input `x`, converting `x` to BF16
-/// once when one or more weights are `DenseBf16`.
+/// once when one or more weights are `DenseBf16`, and fusing compatible
+/// quantized (`q8`/`k4`/`nq4`/`tq`) projections via [`try_dp4a_group`].
 #[allow(clippy::too_many_arguments)]
 fn project_group_decode(
     cuda: &Cuda,
@@ -1442,24 +1445,38 @@ fn project_group_decode(
     bf16: &mut DeviceBuffer,
     x_quant: &mut DeviceBuffer,
     x_scale: &mut DeviceBuffer,
+    ready: Option<usize>,
 ) -> Result<(), DeviceError> {
+    let (bf16_targets, mut other_targets): (Vec<_>, Vec<_>) = targets
+        .iter_mut()
+        .map(|(w, y)| (*w, &mut **y))
+        .partition(|(w, _)| matches!(w.layout, ResidentLayout::DenseBf16));
     let mut bf16_ready_cols = 0usize;
-    for (weight, out) in targets.iter_mut() {
-        if matches!(weight.layout, ResidentLayout::DenseBf16) {
-            if bf16_ready_cols != weight.cols {
-                convert_f32_to_bf16_n(cuda, bf16, x, weight.cols)?;
-                bf16_ready_cols = weight.cols;
-            }
-            blas.matvec_bf16(
-                out,
-                &weight.buffers.primary,
-                bf16,
-                weight.rows,
-                weight.cols,
-                weight.stride,
+    for (weight, out) in bf16_targets {
+        if bf16_ready_cols != weight.cols {
+            convert_f32_to_bf16_n(cuda, bf16, x, weight.cols)?;
+            bf16_ready_cols = weight.cols;
+        }
+        blas.matvec_bf16(
+            out,
+            &weight.buffers.primary,
+            bf16,
+            weight.rows,
+            weight.cols,
+            weight.stride,
+        )?;
+    }
+    if !other_targets.is_empty()
+        && !try_dp4a_group(cuda, mode, &mut other_targets, x, x_quant, x_scale, ready)?
+    {
+        let mut cur_ready = ready;
+        for (weight, out) in other_targets {
+            matvec_selected_ready(
+                cuda, blas, mode, weight, out, x, bf16, x_quant, x_scale, cur_ready,
             )?;
-        } else {
-            matvec_selected(cuda, blas, mode, weight, out, x, bf16, x_quant, x_scale)?;
+            if mode == Int8Decode::Fast && quantised_width(weight) == Some(weight.cols) {
+                cur_ready = Some(weight.cols);
+            }
         }
     }
     Ok(())
@@ -1767,6 +1784,7 @@ fn run_message_gate(
         bf16,
         x_quant,
         x_scale,
+        None,
     )?;
 
     tanh_gated_blend_in_place(
@@ -2090,17 +2108,37 @@ impl DeviceModel {
             0,
             hidden,
         )?;
-        rmsnorm(
-            cuda,
-            &mut scratch.norm,
-            &looped.scratch.mlp_input,
-            output_norm,
-            eps,
-        )?;
+        drop(section);
+        let lm_ready = lm_head_quantised_width(output, mode);
+        {
+            let _n = span!(
+                cuda,
+                Op::RmsNorm,
+                cost::norm(hidden, lm_ready),
+                "output_norm [1x{hidden}]"
+            );
+            ResidualRmsNorm {
+                x: &mut looped.scratch.mlp_input,
+                branch: None,
+                post_weight: None,
+                scale: 1.0,
+                norm_weight: output_norm,
+                out: &mut scratch.norm,
+                quant: lm_ready.map(|cols| QuantTarget {
+                    xq: &mut scratch.x_quant,
+                    xs: &mut scratch.x_scale,
+                    cols,
+                }),
+                eps,
+                n: hidden,
+                round_x: false,
+                round_norm: false,
+            }
+            .run(cuda)?;
+        }
         if let Some(dt) = &mut looped.taps {
             dt.record(cuda, exec_visit, &scratch.norm, 1)?;
         }
-        drop(section);
         drop(_p);
 
         let _p = PhaseScope::new(cuda, Phase::LmHead);
@@ -2110,7 +2148,7 @@ impl DeviceModel {
             cost::matvec(output),
             "lm_head [1x{hidden}]"
         );
-        matvec_selected(
+        matvec_selected_ready(
             cuda,
             blas,
             mode,
@@ -2120,6 +2158,7 @@ impl DeviceModel {
             &mut scratch.bf16_act,
             &mut scratch.x_quant,
             &mut scratch.x_scale,
+            lm_ready,
         )?;
         let lm_scale = branch_scale(*lm_head_multiplier);
         if lm_scale != 1.0 {
@@ -2264,16 +2303,36 @@ fn run_looped_layer(
         }
     }
 
+    let q_ready = (mode == Int8Decode::Fast)
+        .then(|| quantised_width(&attn.wq))
+        .flatten();
     let section = span!(
         cuda,
         Op::RmsNorm,
-        cost::rmsnorm(1, hidden),
+        cost::norm(hidden, q_ready),
         "L{index} input_norms [1x{hidden}]"
     );
     // 2. Input norms.
     let _p = PhaseScope::new(cuda, Phase::AttnNorm);
     let (attn_norm, _) = layer.single_norms()?;
-    rmsnorm(cuda, &mut ls.q_normed, &ls.q_input, attn_norm, eps)?;
+    ResidualRmsNorm {
+        x: &mut ls.q_input,
+        branch: None,
+        post_weight: None,
+        scale: 1.0,
+        norm_weight: attn_norm,
+        out: &mut ls.q_normed,
+        quant: q_ready.map(|cols| QuantTarget {
+            xq: &mut scratch.x_quant,
+            xs: &mut scratch.x_scale,
+            cols,
+        }),
+        eps,
+        n: hidden,
+        round_x: false,
+        round_norm: false,
+    }
+    .run(cuda)?;
     if blk.full || has_messages {
         let (k_norm_w, v_norm_w) = if blk.full {
             (
@@ -2352,6 +2411,7 @@ fn run_looped_layer(
             &mut scratch.bf16_act,
             &mut scratch.x_quant,
             &mut scratch.x_scale,
+            q_ready,
         )?;
     }
     if !shared_qkv_input {
@@ -2522,10 +2582,24 @@ fn run_looped_layer(
     let section = span!(cuda, Op::OProj, cost::matvec(&attn.wo), "L{index} o_proj");
     // 8. Output sigmoid gate and O projection.
     let _p = PhaseScope::new(cuda, Phase::OProj);
+    let o_ready = (attn.gate.is_some()
+        && mode == Int8Decode::Fast
+        && quantised_width(&attn.wo) == Some(q_dim))
+    .then_some(q_dim);
     if attn.gate.is_some() {
-        mul_sigmoid(cuda, &mut scratch.attn_out, &scratch.gate, q_dim)?;
+        mul_sigmoid_quant(
+            cuda,
+            &mut scratch.attn_out,
+            &scratch.gate,
+            q_dim,
+            o_ready.map(|cols| QuantTarget {
+                xq: &mut scratch.x_quant,
+                xs: &mut scratch.x_scale,
+                cols,
+            }),
+        )?;
     }
-    project(
+    matvec_selected_ready(
         cuda,
         blas,
         mode,
@@ -2535,6 +2609,7 @@ fn run_looped_layer(
         &mut scratch.bf16_act,
         &mut scratch.x_quant,
         &mut scratch.x_scale,
+        o_ready,
     )?;
     drop(_p);
 
@@ -2644,15 +2719,33 @@ fn run_looped_layer(
         )?;
     }
 
+    let ffn_ready = ffn_quantised_width(layer, mode);
     let section = span!(
         cuda,
         Op::RmsNorm,
-        cost::rmsnorm(1, hidden),
+        cost::norm(hidden, ffn_ready),
         "L{index} ffn_norm [1x{hidden}]"
     );
     let _p = PhaseScope::new(cuda, Phase::FfnNorm);
     let (_, ffn_norm) = layer.single_norms()?;
-    rmsnorm(cuda, &mut ls.mlp_normed, &ls.mlp_input, ffn_norm, eps)?;
+    ResidualRmsNorm {
+        x: &mut ls.mlp_input,
+        branch: None,
+        post_weight: None,
+        scale: 1.0,
+        norm_weight: ffn_norm,
+        out: &mut ls.mlp_normed,
+        quant: ffn_ready.map(|cols| QuantTarget {
+            xq: &mut scratch.x_quant,
+            xs: &mut scratch.x_scale,
+            cols,
+        }),
+        eps,
+        n: hidden,
+        round_x: false,
+        round_norm: false,
+    }
+    .run(cuda)?;
     drop(_p);
 
     drop(section);
@@ -2676,6 +2769,7 @@ fn run_looped_layer(
                 Cost::traffic(0),
                 "L{index} routed_ffn [1 row]"
             );
+            let pre_quant = ffn_ready.map(|_| (&scratch.x_quant, &scratch.x_scale));
             routed.run_graphed(
                 cuda,
                 blas,
@@ -2683,6 +2777,7 @@ fn run_looped_layer(
                 index,
                 &ls.mlp_normed,
                 &mut scratch.proj,
+                pre_quant,
                 Some(graphs),
             )?;
             ran_routed = true;
@@ -2691,7 +2786,16 @@ fn run_looped_layer(
     }
     if !ran_routed {
         copy_d2d(cuda, &scratch.norm, 0, &ls.mlp_normed, 0, hidden)?;
-        run_ffn(cuda, blas, scratch, layer, hidden, mode, None, Some(graphs))?;
+        run_ffn(
+            cuda,
+            blas,
+            scratch,
+            layer,
+            hidden,
+            mode,
+            ffn_ready,
+            Some(graphs),
+        )?;
     }
     drop(_p);
 

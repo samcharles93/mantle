@@ -1,6 +1,7 @@
 //! Safe wrappers for hyper-connection residual stream and n-gram PLE kernels.
 
 use crate::ffi;
+use crate::fused::{QuantTarget, quant_target_ptrs};
 use crate::{Cuda, CudaError, DeviceBuffer, check, dim};
 
 pub fn repeat_streams(
@@ -74,7 +75,22 @@ pub fn rmsnorm_grouped_rows(
     streams: usize,
     n_rows: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaRMSNormGroupedF32";
+    rmsnorm_grouped_rows_quant(cuda, out, x, weight, eps, hidden, streams, n_rows, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rmsnorm_grouped_rows_quant(
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    x: &DeviceBuffer,
+    weight: &DeviceBuffer,
+    eps: f32,
+    hidden: usize,
+    streams: usize,
+    n_rows: usize,
+    quant: Option<QuantTarget<'_>>,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaRMSNormGroupedQuantF32";
     let width = hidden
         .checked_mul(streams)
         .ok_or_else(|| CudaError::invalid(OP, "hidden * streams overflows"))?;
@@ -84,19 +100,30 @@ pub fn rmsnorm_grouped_rows(
     out.require_len(total, OP)?;
     x.require_len(total, OP)?;
     weight.require_len(width, OP)?;
+    if quant.is_some() && (n_rows != 1 || (streams > 1 && !hidden.is_multiple_of(32))) {
+        return Err(CudaError::invalid(
+            OP,
+            format!(
+                "quant requires n_rows == 1 and hidden % 32 == 0 when streams > 1 (got n_rows={n_rows}, hidden={hidden}, streams={streams})"
+            ),
+        ));
+    }
+    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(OP, quant, Some(width))?;
     let hidden_c = dim(OP, "hidden", hidden)?;
     let streams_c = dim(OP, "streams", streams)?;
     let rows_c = dim(OP, "n_rows", n_rows)?;
     let out_ptr = out.f32_ptr(OP)?;
     let x_ptr = x.f32_const(OP)?;
     let weight_ptr = weight.f32_const(OP)?;
-    // SAFETY: `x` and `out` cover `n_rows * width` and `weight` covers `width`.
+    // SAFETY: `x` and `out` cover `n_rows * width`, `weight` covers `width`, and any quant target covers `width`.
     check(
         unsafe {
-            ffi::mantleCudaRMSNormGroupedF32(
+            ffi::mantleCudaRMSNormGroupedQuantF32(
                 out_ptr,
                 x_ptr,
                 weight_ptr,
+                xq_ptr,
+                xs_ptr,
                 eps,
                 hidden_c,
                 streams_c,
@@ -124,19 +151,42 @@ pub fn stream_mix_activation_rows(
     streams: usize,
     n_rows: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaStreamMixActivationF32";
+    stream_mix_activation_rows_quant(cuda, down, rank, streams, n_rows, None)
+}
+
+pub fn stream_mix_activation_rows_quant(
+    cuda: &Cuda,
+    down: &mut DeviceBuffer,
+    rank: usize,
+    streams: usize,
+    n_rows: usize,
+    quant: Option<QuantTarget<'_>>,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaStreamMixActivationQuantF32";
     let total = n_rows
         .checked_mul(rank)
         .ok_or_else(|| CudaError::invalid(OP, "n_rows * rank overflows"))?;
     down.require_len(total, OP)?;
+    if quant.is_some() && n_rows != 1 {
+        return Err(CudaError::invalid(OP, "quantization requires n_rows == 1"));
+    }
+    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(OP, quant, Some(rank))?;
     let rank_c = dim(OP, "rank", rank)?;
     let streams_c = dim(OP, "streams", streams)?;
     let rows_c = dim(OP, "n_rows", n_rows)?;
     let down_ptr = down.f32_ptr(OP)?;
-    // SAFETY: `down` covers `n_rows * rank` f32 elements on a live stream.
+    // SAFETY: `down` covers `n_rows * rank` f32 elements and any quant target covers `rank`.
     check(
         unsafe {
-            ffi::mantleCudaStreamMixActivationF32(down_ptr, rank_c, streams_c, rows_c, cuda.stream)
+            ffi::mantleCudaStreamMixActivationQuantF32(
+                down_ptr,
+                xq_ptr,
+                xs_ptr,
+                rank_c,
+                streams_c,
+                rows_c,
+                cuda.stream,
+            )
         },
         OP,
     )
@@ -162,7 +212,21 @@ pub fn stream_mix_reduce_rows(
     streams: usize,
     n_rows: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaStreamMixReduceF32";
+    stream_mix_reduce_rows_quant(cuda, mixed, up, normed, hidden, streams, n_rows, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stream_mix_reduce_rows_quant(
+    cuda: &Cuda,
+    mixed: &mut DeviceBuffer,
+    up: &DeviceBuffer,
+    normed: &DeviceBuffer,
+    hidden: usize,
+    streams: usize,
+    n_rows: usize,
+    quant: Option<QuantTarget<'_>>,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaStreamMixReduceQuantF32";
     let mixed_elems = n_rows
         .checked_mul(hidden)
         .ok_or_else(|| CudaError::invalid(OP, "n_rows * hidden overflows"))?;
@@ -172,19 +236,25 @@ pub fn stream_mix_reduce_rows(
     mixed.require_len(mixed_elems, OP)?;
     up.require_len(stream_elems, OP)?;
     normed.require_len(stream_elems, OP)?;
+    if quant.is_some() && n_rows != 1 {
+        return Err(CudaError::invalid(OP, "quantization requires n_rows == 1"));
+    }
+    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(OP, quant, Some(hidden))?;
     let hidden_c = dim(OP, "hidden", hidden)?;
     let streams_c = dim(OP, "streams", streams)?;
     let rows_c = dim(OP, "n_rows", n_rows)?;
     let mixed_ptr = mixed.f32_ptr(OP)?;
     let up_ptr = up.f32_const(OP)?;
     let normed_ptr = normed.f32_const(OP)?;
-    // SAFETY: `mixed` covers `n_rows * hidden`, `up` and `normed` cover `n_rows * hidden * streams`.
+    // SAFETY: `mixed` covers `n_rows * hidden`, `up`/`normed` cover `n_rows * hidden * streams`, and any quant target covers `hidden`.
     check(
         unsafe {
-            ffi::mantleCudaStreamMixReduceF32(
+            ffi::mantleCudaStreamMixReduceQuantF32(
                 mixed_ptr,
                 up_ptr,
                 normed_ptr,
+                xq_ptr,
+                xs_ptr,
                 hidden_c,
                 streams_c,
                 rows_c,
@@ -736,5 +806,138 @@ mod tests {
 
         assert!(max_diff(&got_chunk_out, &seq_conv_out) < 1e-6);
         assert!(max_diff(&got_chunk_state, &want_state) < 1e-6);
+    }
+
+    #[test]
+    fn stream_mix_quant_kernels_match_reference() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let eps = 1e-5f32;
+        for (hidden, streams, rank) in [(40usize, 1usize, 40usize), (64, 4, 100)] {
+            let width = hidden * streams;
+            let x: Vec<f32> = (0..width)
+                .map(|i| (((i * 17 + 3) % 43) as f32 - 21.0) * 0.05)
+                .collect();
+            let norm_w: Vec<f32> = (0..width)
+                .map(|i| 0.75 + ((i * 11) % 13) as f32 * 0.03)
+                .collect();
+            let d_x = cuda.alloc_from(&x).expect("x");
+            let d_nw = cuda.alloc_from(&norm_w).expect("nw");
+
+            // 1. rmsnorm_grouped_rows_quant
+            let mut d_ref_norm = cuda.alloc_f32(width).expect("ref_norm");
+            rmsnorm_grouped_rows(&cuda, &mut d_ref_norm, &d_x, &d_nw, eps, hidden, streams, 1)
+                .expect("unfused norm");
+            let blocks_w = width.div_ceil(32);
+            let mut d_out_norm = cuda.alloc_f32(width).expect("out_norm");
+            let mut d_xq_w = cuda.alloc_i8(blocks_w * 32).expect("xq_w");
+            let mut d_xs_w = cuda.alloc_f32(blocks_w).expect("xs_w");
+            rmsnorm_grouped_rows_quant(
+                &cuda,
+                &mut d_out_norm,
+                &d_x,
+                &d_nw,
+                eps,
+                hidden,
+                streams,
+                1,
+                Some(QuantTarget {
+                    xq: &mut d_xq_w,
+                    xs: &mut d_xs_w,
+                    cols: width,
+                }),
+            )
+            .expect("quant norm");
+            let mut got_n = vec![0.0f32; width];
+            let mut want_n = vec![0.0f32; width];
+            d_out_norm.download(&cuda, &mut got_n).expect("dl got_n");
+            d_ref_norm.download(&cuda, &mut want_n).expect("dl want_n");
+            assert_eq!(got_n, want_n, "rmsnorm_grouped width={width}");
+            crate::fused::tests::assert_quant_matches_reference(
+                &cuda,
+                &d_out_norm,
+                &d_xq_w,
+                &d_xs_w,
+                width,
+            );
+
+            // 2. stream_mix_activation_rows_quant
+            let low: Vec<f32> = (0..rank)
+                .map(|i| (((i * 23 + 5) % 41) as f32 - 20.0) * 0.08)
+                .collect();
+            let mut d_ref_low = cuda.alloc_from(&low).expect("ref_low");
+            stream_mix_activation_rows(&cuda, &mut d_ref_low, rank, streams, 1)
+                .expect("unfused act");
+            let blocks_r = rank.div_ceil(32);
+            let mut d_out_low = cuda.alloc_from(&low).expect("out_low");
+            let mut d_xq_r = cuda.alloc_i8(blocks_r * 32).expect("xq_r");
+            let mut d_xs_r = cuda.alloc_f32(blocks_r).expect("xs_r");
+            stream_mix_activation_rows_quant(
+                &cuda,
+                &mut d_out_low,
+                rank,
+                streams,
+                1,
+                Some(QuantTarget {
+                    xq: &mut d_xq_r,
+                    xs: &mut d_xs_r,
+                    cols: rank,
+                }),
+            )
+            .expect("quant act");
+            let mut got_l = vec![0.0f32; rank];
+            let mut want_l = vec![0.0f32; rank];
+            d_out_low.download(&cuda, &mut got_l).expect("dl got_l");
+            d_ref_low.download(&cuda, &mut want_l).expect("dl want_l");
+            assert_eq!(got_l, want_l, "stream_mix_activation rank={rank}");
+            crate::fused::tests::assert_quant_matches_reference(
+                &cuda, &d_out_low, &d_xq_r, &d_xs_r, rank,
+            );
+
+            // 3. stream_mix_reduce_rows_quant
+            let up: Vec<f32> = (0..width)
+                .map(|i| (((i * 13 + 9) % 39) as f32 - 19.0) * 0.06)
+                .collect();
+            let d_up = cuda.alloc_from(&up).expect("up");
+            let mut d_ref_mix = cuda.alloc_f32(hidden).expect("ref_mix");
+            stream_mix_reduce_rows(
+                &cuda,
+                &mut d_ref_mix,
+                &d_up,
+                &d_out_norm,
+                hidden,
+                streams,
+                1,
+            )
+            .expect("unfused red");
+            let blocks_h = hidden.div_ceil(32);
+            let mut d_out_mix = cuda.alloc_f32(hidden).expect("out_mix");
+            let mut d_xq_h = cuda.alloc_i8(blocks_h * 32).expect("xq_h");
+            let mut d_xs_h = cuda.alloc_f32(blocks_h).expect("xs_h");
+            stream_mix_reduce_rows_quant(
+                &cuda,
+                &mut d_out_mix,
+                &d_up,
+                &d_out_norm,
+                hidden,
+                streams,
+                1,
+                Some(QuantTarget {
+                    xq: &mut d_xq_h,
+                    xs: &mut d_xs_h,
+                    cols: hidden,
+                }),
+            )
+            .expect("quant red");
+            let mut got_m = vec![0.0f32; hidden];
+            let mut want_m = vec![0.0f32; hidden];
+            d_out_mix.download(&cuda, &mut got_m).expect("dl got_m");
+            d_ref_mix.download(&cuda, &mut want_m).expect("dl want_m");
+            assert_eq!(got_m, want_m, "stream_mix_reduce hidden={hidden}");
+            crate::fused::tests::assert_quant_matches_reference(
+                &cuda, &d_out_mix, &d_xq_h, &d_xs_h, hidden,
+            );
+        }
     }
 }

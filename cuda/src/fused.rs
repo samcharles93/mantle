@@ -81,6 +81,32 @@ pub struct QuantTarget<'a> {
     pub cols: usize,
 }
 
+/// Validates an optional [`QuantTarget`] and returns `(xq, xs, quant_cols)`.
+pub(crate) fn quant_target_ptrs(
+    op: &'static str,
+    quant: Option<QuantTarget<'_>>,
+    expected_cols: Option<usize>,
+) -> Result<(*mut i8, *mut f32, i32), CudaError> {
+    match quant {
+        Some(target) => {
+            if let Some(expected) = expected_cols
+                && target.cols != expected
+            {
+                return Err(CudaError::invalid(
+                    op,
+                    format!("quant cols {} does not match width {expected}", target.cols),
+                ));
+            }
+            let cols = dim(op, "quant_cols", target.cols)?;
+            let blocks = target.cols.div_ceil(32);
+            target.xq.require_len(blocks * 32, op)?;
+            target.xs.require_len(blocks, op)?;
+            Ok((target.xq.i8_ptr(op)?, target.xs.f32_ptr(op)?, cols))
+        }
+        None => Ok((std::ptr::null_mut(), std::ptr::null_mut(), 0)),
+    }
+}
+
 /// `x += scale * postnorm(branch)`, then `out = rmsnorm(x) * norm_weight`, then
 /// optionally the int8 blocks of `out`.
 pub struct ResidualRmsNorm<'a> {
@@ -124,15 +150,7 @@ impl ResidualRmsNorm<'_> {
             }
             None => std::ptr::null(),
         };
-        let (xq, xs, quant_cols) = match self.quant {
-            Some(target) => {
-                let cols = dim(OP, "quant_cols", target.cols)?;
-                target.xq.require_len(target.cols.div_ceil(32) * 32, OP)?;
-                target.xs.require_len(target.cols.div_ceil(32), OP)?;
-                (target.xq.i8_ptr(OP)?, target.xs.f32_ptr(OP)?, cols)
-            }
-            None => (std::ptr::null_mut(), std::ptr::null_mut(), 0),
-        };
+        let (xq, xs, quant_cols) = quant_target_ptrs(OP, self.quant, None)?;
         // SAFETY: every buffer covers `n` elements (or the quantized block
         // count), the optional pointers are null or valid, and the stream is
         // live.
@@ -425,7 +443,7 @@ pub fn embed_gather(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         add_vectors, apply_rope_inplace, apply_rope_pair, gelu_mul_n, quant_decode_quantize_x,
@@ -471,6 +489,33 @@ mod tests {
         let mut out = vec![0; buffer.len()];
         buffer.download_i8(cuda, &mut out).expect("download");
         out
+    }
+
+    /// Asserts that pre-quantized `(xq, xs)` match `quant_decode_quantize_x(out)`
+    /// bit-for-bit across all padded `blocks * 32` lanes and all block scales.
+    pub(crate) fn assert_quant_matches_reference(
+        cuda: &Cuda,
+        out: &DeviceBuffer,
+        xq: &DeviceBuffer,
+        xs: &DeviceBuffer,
+        cols: usize,
+    ) {
+        let blocks = cols.div_ceil(32);
+        let mut xq_ref = cuda.alloc_i8(blocks * 32).expect("alloc xq_ref");
+        let mut xs_ref = cuda.alloc_f32(blocks).expect("alloc xs_ref");
+        quant_decode_quantize_x(cuda, &mut xq_ref, &mut xs_ref, out, cols, blocks)
+            .expect("quant_decode_quantize_x");
+        assert_eq!(
+            read_i8(cuda, xq),
+            read_i8(cuda, &xq_ref),
+            "xq mismatch for cols={cols}"
+        );
+        let got_scales: Vec<u32> = read(cuda, xs).into_iter().map(f32::to_bits).collect();
+        let want_scales: Vec<u32> = read(cuda, &xs_ref).into_iter().map(f32::to_bits).collect();
+        assert_eq!(
+            got_scales, want_scales,
+            "xs scale bits mismatch for cols={cols}"
+        );
     }
 
     /// Largest `|a - b| / (|b| + floor)`.

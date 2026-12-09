@@ -823,6 +823,93 @@ impl TableRoutedScratch {
             + self.act_xq.byte_len()
             + self.act_xs.byte_len()
     }
+
+    /// Quantizes `x` (`hidden` elements) into this scratch's `(x_xq, x_xs)`
+    /// once so both a shared expert and [`routed_table_ffn_with_prequant`] can
+    /// reuse it without re-quantizing.
+    pub fn quantize_x(
+        &mut self,
+        cuda: &Cuda,
+        x: &DeviceBuffer,
+        hidden: usize,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "TableRoutedScratch::quantize_x";
+        if x.dtype() != DType::F32 || x.len() < hidden {
+            return Err(CudaError::invalid(
+                OP,
+                format!("x must hold at least {hidden} f32 values"),
+            ));
+        }
+        quant_decode_quantize_x(
+            cuda,
+            &mut self.x_xq,
+            &mut self.x_xs,
+            x,
+            hidden,
+            hidden.div_ceil(32),
+        )
+    }
+
+    pub(crate) fn x_quant_buffers(&self) -> (&DeviceBuffer, &DeviceBuffer) {
+        (&self.x_xq, &self.x_xs)
+    }
+}
+
+/// Scales `y[..n]` by `sigmoid(dot(gate_w[..n], x[..n]))` in one launch.
+pub fn dot_sigmoid_scale_f32(
+    cuda: &Cuda,
+    y: &mut DeviceBuffer,
+    gate_w: &DeviceBuffer,
+    x: &DeviceBuffer,
+    n: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaDotSigmoidScaleF32";
+    if y.dtype() != DType::F32 || y.len() < n {
+        return Err(CudaError::invalid(
+            OP,
+            format!("y must hold at least {n} f32 values"),
+        ));
+    }
+    if gate_w.dtype() != DType::F32 || gate_w.len() < n {
+        return Err(CudaError::invalid(
+            OP,
+            format!("gate_w must hold at least {n} f32 values"),
+        ));
+    }
+    if x.dtype() != DType::F32 || x.len() < n {
+        return Err(CudaError::invalid(
+            OP,
+            format!("x must hold at least {n} f32 values"),
+        ));
+    }
+    let n_c = dim(OP, "n", n)?;
+    // SAFETY: `y`, `gate_w`, and `x` cover `n` f32 elements on a live stream.
+    check(
+        unsafe {
+            ffi::mantleCudaDotSigmoidScaleF32(
+                y.f32_ptr(OP)?,
+                gate_w.f32_const(OP)?,
+                x.f32_const(OP)?,
+                n_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Source of pre-quantized `(x_xq, x_xs)` for [`routed_table_ffn_with_prequant`].
+#[derive(Clone, Copy)]
+pub enum TablePreQuant<'a> {
+    /// Quantize `x` into `scratch.x_xq`/`scratch.x_xs`.
+    QuantizeScratch,
+    /// `scratch.x_xq`/`scratch.x_xs` already holds quantized `x`.
+    ScratchReady,
+    /// Caller provides pre-quantized `(xq, xs)`.
+    External {
+        xq: &'a DeviceBuffer,
+        xs: &'a DeviceBuffer,
+    },
 }
 
 /// Runs one level-table (`nq4` / `tq`) routed MoE block entirely on the device
@@ -846,6 +933,46 @@ pub fn routed_table_ffn(
     scratch: &mut TableRoutedScratch,
     out: &mut DeviceBuffer,
     accumulate: bool,
+) -> Result<(), CudaError> {
+    routed_table_ffn_with_prequant(
+        cuda,
+        blas,
+        x,
+        router,
+        bias,
+        bias_len,
+        experts_layout,
+        top_k,
+        route_scale,
+        norm_eps,
+        router_score,
+        activation,
+        scratch,
+        out,
+        accumulate,
+        TablePreQuant::QuantizeScratch,
+    )
+}
+
+/// [`routed_table_ffn`] that reuses already-quantized `(x_xq, x_xs)` when
+/// provided via `pre_quant`.
+pub fn routed_table_ffn_with_prequant(
+    cuda: &Cuda,
+    blas: &Blas,
+    x: &DeviceBuffer,
+    router: &DeviceBuffer,
+    bias: Option<&DeviceBuffer>,
+    bias_len: usize,
+    experts_layout: &TableExpertLayout,
+    top_k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    router_score: RouterScore,
+    activation: RoutedActivation,
+    scratch: &mut TableRoutedScratch,
+    out: &mut DeviceBuffer,
+    accumulate: bool,
+    pre_quant: TablePreQuant<'_>,
 ) -> Result<(), CudaError> {
     const OP: &str = "routed_table_ffn";
     let hidden = experts_layout.hidden();
@@ -884,7 +1011,9 @@ pub fn routed_table_ffn(
 
     let x_bpr = hidden.div_ceil(32);
     let act_bpr = width.div_ceil(32);
-    quant_decode_quantize_x(cuda, &mut scratch.x_xq, &mut scratch.x_xs, x, hidden, x_bpr)?;
+    if matches!(pre_quant, TablePreQuant::QuantizeScratch) {
+        quant_decode_quantize_x(cuda, &mut scratch.x_xq, &mut scratch.x_xs, x, hidden, x_bpr)?;
+    }
     blas.matvec_f32(&mut scratch.logits, router, x, experts, hidden, hidden)?;
     moe_router(
         cuda,
@@ -902,8 +1031,26 @@ pub fn routed_table_ffn(
 
     let idx_ptr = scratch.indices.i32_const(OP)?;
     let w_ptr = scratch.weights.f32_const(OP)?;
-    let x_xq_ptr = scratch.x_xq.i8_const(OP)?;
-    let x_xs_ptr = scratch.x_xs.f32_const(OP)?;
+    let (x_xq_ptr, x_xs_ptr) = match pre_quant {
+        TablePreQuant::QuantizeScratch | TablePreQuant::ScratchReady => {
+            (scratch.x_xq.i8_const(OP)?, scratch.x_xs.f32_const(OP)?)
+        }
+        TablePreQuant::External { xq, xs } => {
+            if xq.dtype() != DType::I8 || xq.len() < x_bpr * 32 {
+                return Err(CudaError::invalid(
+                    OP,
+                    format!("external xq must hold at least {} i8 values", x_bpr * 32),
+                ));
+            }
+            if xs.dtype() != DType::F32 || xs.len() < x_bpr {
+                return Err(CudaError::invalid(
+                    OP,
+                    format!("external xs must hold at least {x_bpr} f32 values"),
+                ));
+            }
+            (xq.i8_const(OP)?, xs.f32_const(OP)?)
+        }
+    };
     let gu_out_ptr = scratch.gate_up.f32_ptr(OP)?;
     let top_k_c = dim(OP, "top_k", top_k)?;
     let experts_c = dim(OP, "experts", experts)?;
@@ -4831,6 +4978,64 @@ mod tests {
                     "{label} slot {slot} should be bit-exact vs matvec"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn dot_sigmoid_scale_f32_matches_blas_and_discriminates_wrong_inputs() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let blas = crate::Blas::new(&cuda).expect("blas");
+        for hidden in [32usize, 137, 2048] {
+            let gate: Vec<f32> = (0..hidden)
+                .map(|i| (((i * 13 + 7) % 53) as f32 - 26.0) * 0.04)
+                .collect();
+            let x: Vec<f32> = (0..hidden)
+                .map(|i| (((i * 29 + 3) % 47) as f32 - 23.0) * 0.05)
+                .collect();
+            let y: Vec<f32> = (0..hidden)
+                .map(|i| (((i * 17 + 11) % 37) as f32 - 18.0) * 0.1)
+                .collect();
+            let d_gate = cuda.alloc_from(&gate).expect("gate");
+            let d_x = cuda.alloc_from(&x).expect("x");
+
+            let mut d_logit = cuda.alloc_f32(1).expect("logit");
+            blas.matvec_f32(&mut d_logit, &d_gate, &d_x, 1, hidden, hidden)
+                .expect("blas");
+            let mut d_ref = cuda.alloc_from(&y).expect("ref");
+            crate::scale_by_sigmoid_scalar(&cuda, &mut d_ref, &d_logit, hidden).expect("scale_ref");
+
+            let mut d_got = cuda.alloc_from(&y).expect("got");
+            dot_sigmoid_scale_f32(&cuda, &mut d_got, &d_gate, &d_x, hidden).expect("fused");
+
+            let mut got = vec![0.0f32; hidden];
+            let mut want = vec![0.0f32; hidden];
+            d_got.download(&cuda, &mut got).expect("dl got");
+            d_ref.download(&cuda, &mut want).expect("dl want");
+            let max_err = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 1e-6, "hidden={hidden}: max_err {max_err} >= 1e-6");
+
+            // Wrong-input check: negated gate flips the sigmoid scaling factor.
+            let neg_gate: Vec<f32> = gate.iter().map(|v| -v).collect();
+            let d_ngate = cuda.alloc_from(&neg_gate).expect("ngate");
+            let mut d_bad = cuda.alloc_from(&y).expect("bad");
+            dot_sigmoid_scale_f32(&cuda, &mut d_bad, &d_ngate, &d_x, hidden).expect("bad fused");
+            let mut bad = vec![0.0f32; hidden];
+            d_bad.download(&cuda, &mut bad).expect("dl bad");
+            let diff = got
+                .iter()
+                .zip(&bad)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff > 1e-2,
+                "hidden={hidden}: wrong input did not change output"
+            );
         }
     }
 }

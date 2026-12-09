@@ -84,6 +84,52 @@ int mantleCudaScaleBySigmoidScalarF32(
     return mantleCudaScaleBySigmoidRowsF32(y, logit, 1, n, stream);
 }
 
+__global__ void dot_sigmoid_scale_f32_kernel(
+    float* __restrict__ y,
+    const float* __restrict__ w,
+    const float* __restrict__ x,
+    int n
+) {
+    __shared__ float sdata[256];
+    const int tid = threadIdx.x;
+    float sum = 0.0f;
+    for (int i = tid; i < n; i += blockDim.x) {
+        sum = fmaf(w[i], x[i], sum);
+    }
+    sdata[tid] = sum;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+    __shared__ float gate;
+    if (tid == 0) {
+        gate = 1.0f / (1.0f + expf(-sdata[0]));
+    }
+    __syncthreads();
+    const float g = gate;
+    for (int i = tid; i < n; i += blockDim.x) {
+        y[i] *= g;
+    }
+}
+
+int mantleCudaDotSigmoidScaleF32(
+    float* y,
+    const float* w,
+    const float* x,
+    int n,
+    cudaStream_t stream
+) {
+    if (n <= 0) {
+        return cudaSuccess;
+    }
+    if (y == nullptr || w == nullptr || x == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    dot_sigmoid_scale_f32_kernel<<<1, 256, 0, stream>>>(y, w, x, n);
+    return cudaGetLastError();
+}
+
 // Reduces `top_k` expert outputs per token in deterministic slot order:
 //   acc = sum_{s=0..top_k-1} (w != 0 && valid(eid) ? w * expert_out[(tok*top_k + s)*hidden + i] : 0)
 //   out[tok*hidden + i] = accumulate ? (out[tok*hidden + i] + acc) : acc

@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include "quant_act.h"
 
 namespace {
 
@@ -330,11 +331,22 @@ __global__ void tanh_gated_blend_f32_kernel(
 __global__ void mul_sigmoid_f32_kernel(
     float* __restrict__ dst,
     const float* __restrict__ gate,
+    int8_t* __restrict__ xq,
+    float* __restrict__ xs,
     int n
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        dst[i] *= 1.0f / (1.0f + expf(-gate[i]));
+    int valid = i < n;
+    float val = 0.0f;
+    if (valid) {
+        val = dst[i] * (1.0f / (1.0f + expf(-gate[i])));
+        dst[i] = val;
+    }
+    if (xq != nullptr) {
+        int blk = i >> 5;
+        if ((size_t)blk * 32 < (size_t)n) {
+            mantle_quantize_block_32(val, valid, threadIdx.x & 31, xq, xs, blk);
+        }
     }
 }
 
@@ -459,19 +471,33 @@ int mantleCudaTanhGatedBlendF32(
     return cudaGetLastError();
 }
 
-int mantleCudaMulSigmoidF32(
+int mantleCudaMulSigmoidQuantF32(
     float* dst,
     const float* gate,
+    int8_t* xq,
+    float* xs,
     int n,
     cudaStream_t stream
 ) {
     if (!dst || !gate || n <= 0) {
         return cudaErrorInvalidValue;
     }
+    if (xq && !xs) {
+        return cudaErrorInvalidValue;
+    }
     int block_size = 256;
     int grid_size = (n + block_size - 1) / block_size;
-    mul_sigmoid_f32_kernel<<<grid_size, block_size, 0, stream>>>(dst, gate, n);
+    mul_sigmoid_f32_kernel<<<grid_size, block_size, 0, stream>>>(dst, gate, xq, xs, n);
     return cudaGetLastError();
+}
+
+int mantleCudaMulSigmoidF32(
+    float* dst,
+    const float* gate,
+    int n,
+    cudaStream_t stream
+) {
+    return mantleCudaMulSigmoidQuantF32(dst, gate, nullptr, nullptr, n, stream);
 }
 
 } // extern "C"

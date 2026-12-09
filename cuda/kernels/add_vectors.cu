@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include "quant_act.h"
 
 extern "C" {
 
@@ -62,6 +63,8 @@ __host__ int mantleCudaScaleAddF32(
 __global__ void attn_gate_scale_f32_kernel(
     float* __restrict__ attn,        // [nRows, qDim]
     const float* __restrict__ gate,  // [nRows, nHead] or [nRows, qDim]
+    int8_t* __restrict__ xq,
+    float* __restrict__ xs,
     int nRows,
     int qDim,
     int nHead,
@@ -70,16 +73,48 @@ __global__ void attn_gate_scale_f32_kernel(
 ) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     size_t total = (size_t)nRows * qDim;
-    if (idx >= total) return;
-    float g;
-    if (perHead) {
-        // Only the per-head layout needs the row split, and a 64-bit divide
-        // costs about 12% of this kernel on the 32K-element case.
-        g = gate[(idx / qDim) * nHead + ((idx % qDim) / headDim)];
-    } else {
-        g = gate[idx];
+    int valid = idx < total;
+    float val = 0.0f;
+    if (valid) {
+        float g;
+        if (perHead) {
+            // Only the per-head layout needs the row split, and a 64-bit divide
+            // costs about 12% of this kernel on the 32K-element case.
+            g = gate[(idx / qDim) * nHead + ((idx % qDim) / headDim)];
+        } else {
+            g = gate[idx];
+        }
+        val = attn[idx] * (1.0f / (1.0f + __expf(-g)));
+        attn[idx] = val;
     }
-    attn[idx] *= 1.0f / (1.0f + __expf(-g));
+    if (xq != nullptr) {
+        size_t blk = idx >> 5;
+        if (blk * 32 < total) {
+            mantle_quantize_block_32(val, valid, threadIdx.x & 31, xq, xs, (int)blk);
+        }
+    }
+}
+
+__host__ int mantleCudaAttnGateScaleQuantF32(
+    float* attn,
+    const float* gate,
+    int8_t* xq,
+    float* xs,
+    int nRows,
+    int qDim,
+    int nHead,
+    int headDim,
+    int perHead,
+    cudaStream_t stream
+) {
+    if (!attn || !gate || nRows <= 0 || qDim <= 0) return cudaErrorInvalidValue;
+    if (xq && (!xs || nRows != 1)) return cudaErrorInvalidValue;
+    size_t total = (size_t)nRows * qDim;
+    const int blockSize = 256;
+    size_t gridSize = (total + blockSize - 1) / blockSize;
+    attn_gate_scale_f32_kernel<<<gridSize, blockSize, 0, stream>>>(
+        attn, gate, xq, xs, nRows, qDim, nHead, headDim, perHead);
+    return cudaGetLastError();
 }
 
 __host__ int mantleCudaAttnGateScaleF32(
@@ -92,13 +127,8 @@ __host__ int mantleCudaAttnGateScaleF32(
     int perHead,
     cudaStream_t stream
 ) {
-    if (!attn || !gate || nRows <= 0 || qDim <= 0) return cudaErrorInvalidValue;
-    size_t total = (size_t)nRows * qDim;
-    const int blockSize = 256;
-    size_t gridSize = (total + blockSize - 1) / blockSize;
-    attn_gate_scale_f32_kernel<<<gridSize, blockSize, 0, stream>>>(
-        attn, gate, nRows, qDim, nHead, headDim, perHead);
-    return cudaGetLastError();
+    return mantleCudaAttnGateScaleQuantF32(
+        attn, gate, nullptr, nullptr, nRows, qDim, nHead, headDim, perHead, stream);
 }
 
 // Transpose [d0, d1, d2] -> [d1, d0, d2] (used to lay out batched per-layer

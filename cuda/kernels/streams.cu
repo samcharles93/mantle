@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stddef.h>
+#include "quant_act.h"
 
 extern "C" {
 
@@ -23,6 +24,8 @@ __global__ void rmsnorm_grouped_f32_kernel(
     float* __restrict__ out,
     const float* __restrict__ x,
     const float* __restrict__ weight,
+    int8_t* __restrict__ xq,
+    float* __restrict__ act_xs,
     float eps,
     int hidden,
     int streams) {
@@ -54,19 +57,44 @@ __global__ void rmsnorm_grouped_f32_kernel(
         scale = rsqrtf(shmem[0] / float(hidden) + eps);
     }
     __syncthreads();
-    for (int i = tid; i < hidden; i += blockDim.x) {
-        os[i] = xs[i] * scale * ws[i];
+    for (int base = 0; base < hidden; base += blockDim.x) {
+        int i = base + tid;
+        int valid = i < hidden;
+        float val = 0.0f;
+        if (valid) {
+            val = xs[i] * scale * ws[i];
+            os[i] = val;
+        }
+        if (xq != nullptr) {
+            int warp_base = base + (tid & ~31);
+            if (warp_base < hidden) {
+                mantle_quantize_block_32(
+                    val, valid, tid & 31, xq, act_xs,
+                    (int)((x_offset + (size_t)warp_base) >> 5));
+            }
+        }
     }
 }
 
 __global__ void stream_mix_activation_f32_kernel(
     float* __restrict__ down,
+    int8_t* __restrict__ xq,
+    float* __restrict__ xs,
     size_t total,
     float divisor) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < total) {
+    int valid = i < total;
+    float out_val = 0.0f;
+    if (valid) {
         float v = down[i] / divisor;
-        down[i] = v / (1.0f + expf(-v));
+        out_val = v / (1.0f + expf(-v));
+        down[i] = out_val;
+    }
+    if (xq != nullptr) {
+        size_t blk = i >> 5;
+        if (blk * 32 < total) {
+            mantle_quantize_block_32(out_val, valid, threadIdx.x & 31, xq, xs, (int)blk);
+        }
     }
 }
 
@@ -74,11 +102,15 @@ __global__ void stream_mix_reduce_f32_kernel(
     float* __restrict__ mixed,
     const float* __restrict__ up,
     const float* __restrict__ normed,
+    int8_t* __restrict__ xq,
+    float* __restrict__ xs,
     int hidden,
     int streams,
     size_t total) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < total) {
+    int valid = idx < total;
+    float out_val = 0.0f;
+    if (valid) {
         size_t row = idx / (size_t)hidden;
         size_t i = idx % (size_t)hidden;
         size_t row_base = row * (size_t)streams * (size_t)hidden + i;
@@ -88,7 +120,14 @@ __global__ void stream_mix_reduce_f32_kernel(
             float gate = 1.0f / (1.0f + expf(-up[at]));
             sum += gate * normed[at];
         }
-        mixed[idx] = sum / float(streams);
+        out_val = sum / float(streams);
+        mixed[idx] = out_val;
+    }
+    if (xq != nullptr) {
+        size_t blk = idx >> 5;
+        if (blk * 32 < total) {
+            mantle_quantize_block_32(out_val, valid, threadIdx.x & 31, xq, xs, (int)blk);
+        }
     }
 }
 
@@ -228,6 +267,32 @@ int mantleCudaRepeatStreamsF32(
     return cudaGetLastError();
 }
 
+int mantleCudaRMSNormGroupedQuantF32(
+    float* out,
+    const float* x,
+    const float* weight,
+    int8_t* xq,
+    float* xs,
+    float eps,
+    int hidden,
+    int streams,
+    int n_rows,
+    cudaStream_t stream) {
+    if (!out || !x || !weight || hidden <= 0 || streams <= 0 || n_rows <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (xq && (!xs || n_rows != 1 || (streams > 1 && (hidden % 32) != 0))) {
+        return cudaErrorInvalidValue;
+    }
+    int block = 256;
+    if (hidden < 256) block = 128;
+    if (hidden < 128) block = 64;
+    int grid = n_rows * streams;
+    rmsnorm_grouped_f32_kernel<<<grid, block, 0, stream>>>(
+        out, x, weight, xq, xs, eps, hidden, streams);
+    return cudaGetLastError();
+}
+
 int mantleCudaRMSNormGroupedF32(
     float* out,
     const float* x,
@@ -237,15 +302,29 @@ int mantleCudaRMSNormGroupedF32(
     int streams,
     int n_rows,
     cudaStream_t stream) {
-    if (!out || !x || !weight || hidden <= 0 || streams <= 0 || n_rows <= 0) {
+    return mantleCudaRMSNormGroupedQuantF32(
+        out, x, weight, nullptr, nullptr, eps, hidden, streams, n_rows, stream);
+}
+
+int mantleCudaStreamMixActivationQuantF32(
+    float* down,
+    int8_t* xq,
+    float* xs,
+    int rank,
+    int streams,
+    int n_rows,
+    cudaStream_t stream) {
+    if (!down || rank <= 0 || streams <= 0 || n_rows <= 0) {
         return cudaErrorInvalidValue;
     }
+    if (xq && (!xs || n_rows != 1)) {
+        return cudaErrorInvalidValue;
+    }
+    size_t total = (size_t)n_rows * (size_t)rank;
     int block = 256;
-    if (hidden < 256) block = 128;
-    if (hidden < 128) block = 64;
-    int grid = n_rows * streams;
-    rmsnorm_grouped_f32_kernel<<<grid, block, 0, stream>>>(
-        out, x, weight, eps, hidden, streams);
+    int grid = (int)((total + block - 1) / block);
+    stream_mix_activation_f32_kernel<<<grid, block, 0, stream>>>(
+        down, xq, xs, total, float(streams));
     return cudaGetLastError();
 }
 
@@ -255,13 +334,31 @@ int mantleCudaStreamMixActivationF32(
     int streams,
     int n_rows,
     cudaStream_t stream) {
-    if (!down || rank <= 0 || streams <= 0 || n_rows <= 0) {
+    return mantleCudaStreamMixActivationQuantF32(
+        down, nullptr, nullptr, rank, streams, n_rows, stream);
+}
+
+int mantleCudaStreamMixReduceQuantF32(
+    float* mixed,
+    const float* up,
+    const float* normed,
+    int8_t* xq,
+    float* xs,
+    int hidden,
+    int streams,
+    int n_rows,
+    cudaStream_t stream) {
+    if (!mixed || !up || !normed || hidden <= 0 || streams <= 0 || n_rows <= 0) {
         return cudaErrorInvalidValue;
     }
-    size_t total = (size_t)n_rows * (size_t)rank;
+    if (xq && (!xs || n_rows != 1)) {
+        return cudaErrorInvalidValue;
+    }
+    size_t total = (size_t)n_rows * (size_t)hidden;
     int block = 256;
     int grid = (int)((total + block - 1) / block);
-    stream_mix_activation_f32_kernel<<<grid, block, 0, stream>>>(down, total, float(streams));
+    stream_mix_reduce_f32_kernel<<<grid, block, 0, stream>>>(
+        mixed, up, normed, xq, xs, hidden, streams, total);
     return cudaGetLastError();
 }
 
@@ -273,15 +370,8 @@ int mantleCudaStreamMixReduceF32(
     int streams,
     int n_rows,
     cudaStream_t stream) {
-    if (!mixed || !up || !normed || hidden <= 0 || streams <= 0 || n_rows <= 0) {
-        return cudaErrorInvalidValue;
-    }
-    size_t total = (size_t)n_rows * (size_t)hidden;
-    int block = 256;
-    int grid = (int)((total + block - 1) / block);
-    stream_mix_reduce_f32_kernel<<<grid, block, 0, stream>>>(
-        mixed, up, normed, hidden, streams, total);
-    return cudaGetLastError();
+    return mantleCudaStreamMixReduceQuantF32(
+        mixed, up, normed, nullptr, nullptr, hidden, streams, n_rows, stream);
 }
 
 int mantleCudaStreamInjectWeightsF32(

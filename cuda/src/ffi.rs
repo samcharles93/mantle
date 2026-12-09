@@ -147,11 +147,13 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn mantleCudaRMSNormGatedHeadsF32(
+    pub(crate) fn mantleCudaRMSNormGatedHeadsQuantF32(
         out: *mut f32,
         y: *const f32,
         z: *const f32,
         weight: *const f32,
+        xq: *mut i8,
+        xs: *mut f32,
         eps: f32,
         head_dim: i32,
         n_heads: i32,
@@ -187,27 +189,35 @@ unsafe extern "C" {
         n_rows: i32,
         stream: CudaStream,
     ) -> i32;
-    pub(crate) fn mantleCudaRMSNormGroupedF32(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaRMSNormGroupedQuantF32(
         out: *mut f32,
         x: *const f32,
         weight: *const f32,
+        xq: *mut i8,
+        xs: *mut f32,
         eps: f32,
         hidden: i32,
         streams: i32,
         n_rows: i32,
         stream: CudaStream,
     ) -> i32;
-    pub(crate) fn mantleCudaStreamMixActivationF32(
+    pub(crate) fn mantleCudaStreamMixActivationQuantF32(
         down: *mut f32,
+        xq: *mut i8,
+        xs: *mut f32,
         rank: i32,
         streams: i32,
         n_rows: i32,
         stream: CudaStream,
     ) -> i32;
-    pub(crate) fn mantleCudaStreamMixReduceF32(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaStreamMixReduceQuantF32(
         mixed: *mut f32,
         up: *const f32,
         normed: *const f32,
+        xq: *mut i8,
+        xs: *mut f32,
         hidden: i32,
         streams: i32,
         n_rows: i32,
@@ -288,9 +298,12 @@ unsafe extern "C" {
         scale: f32,
         stream: CudaStream,
     ) -> i32;
-    pub(crate) fn mantleCudaAttnGateScaleF32(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAttnGateScaleQuantF32(
         attn: *mut f32,
         gate: *const f32,
+        xq: *mut i8,
+        xs: *mut f32,
         n_rows: i32,
         q_dim: i32,
         n_head: i32,
@@ -429,24 +442,13 @@ unsafe extern "C" {
         cols: i32,
         stream: CudaStream,
     ) -> i32;
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaQuantDecodeDp4aMulti(
-        q0: *const i8,
-        s0: *const f32,
-        y0: *mut f32,
-        rows0: i32,
-        q1: *const i8,
-        s1: *const f32,
-        y1: *mut f32,
-        rows1: i32,
-        q2: *const i8,
-        s2: *const f32,
-        y2: *mut f32,
-        rows2: i32,
-        q3: *const i8,
-        s3: *const f32,
-        y3: *mut f32,
-        rows3: i32,
+        qs: *const *const i8,
+        scales: *const *const f32,
+        ys: *const *mut f32,
+        y2s: *const *mut f32,
+        rows: *const i32,
+        split_head_dims: *const i32,
         n_segs: i32,
         xq: *const i8,
         xs: *const f32,
@@ -467,28 +469,12 @@ unsafe extern "C" {
         cols: i32,
         stream: CudaStream,
     ) -> i32;
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaQuantDecodeK4Dp4aMulti(
-        q0: *const u8,
-        sup0: *const u16,
-        sub0: *const u8,
-        y0: *mut f32,
-        rows0: i32,
-        q1: *const u8,
-        sup1: *const u16,
-        sub1: *const u8,
-        y1: *mut f32,
-        rows1: i32,
-        q2: *const u8,
-        sup2: *const u16,
-        sub2: *const u8,
-        y2: *mut f32,
-        rows2: i32,
-        q3: *const u8,
-        sup3: *const u16,
-        sub3: *const u8,
-        y3: *mut f32,
-        rows3: i32,
+        qs: *const *const u8,
+        sups: *const *const u16,
+        subs: *const *const u8,
+        ys: *const *mut f32,
+        rows: *const i32,
         n_segs: i32,
         xq: *const i8,
         xs: *const f32,
@@ -1369,6 +1355,13 @@ unsafe extern "C" {
         cols: i32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn mantleCudaDotSigmoidScaleF32(
+        y: *mut f32,
+        w: *const f32,
+        x: *const f32,
+        n: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaMoEWeightedReduceF32(
         out: *mut f32,
         expert_out: *const f32,
@@ -1551,9 +1544,11 @@ unsafe extern "C" {
         n: i32,
         stream: CudaStream,
     ) -> i32;
-    pub(crate) fn mantleCudaMulSigmoidF32(
+    pub(crate) fn mantleCudaMulSigmoidQuantF32(
         dst: *mut f32,
         gate: *const f32,
+        xq: *mut i8,
+        xs: *mut f32,
         n: i32,
         stream: CudaStream,
     ) -> i32;

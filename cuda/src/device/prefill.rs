@@ -86,7 +86,8 @@ use super::{
     DeviceAttention, DeviceDeltaNet, DeviceError, DeviceFfn, DeviceHeadInput, DeviceKv,
     DeviceKvStorage, DeviceLayer, DeviceModel, DevicePerLayerInputs, DeviceShortConv, MmaTerms,
     MoeBatchScratch, Resident, ResidentLayout, Scratch, SparseQsaArgs, apply_activation_mul,
-    attend_sparse_qsa_row, branch_scale, host_embedding_row, matvec_selected, shape, unsupported,
+    attend_sparse_qsa_row, branch_scale, host_embedding_row, lm_head_quantised_width,
+    matvec_selected_ready, shape, unsupported,
 };
 use crate::nvtx::nvtx_range;
 use crate::profile::{Compute, Cost, Op, Stage, StageGuard, span};
@@ -646,7 +647,7 @@ impl DeviceModel {
             cost::rmsnorm(1, hidden),
             "output_norm [1x{hidden}]"
         );
-        match head_input {
+        let lm_ready = match head_input {
             DeviceHeadInput::Norm(output_norm) => {
                 batch.last.copy_device_range(
                     cuda,
@@ -657,6 +658,7 @@ impl DeviceModel {
                     hidden,
                 )?;
                 rmsnorm(cuda, &mut scratch.norm, &batch.last, output_norm, eps)?;
+                None
             }
             DeviceHeadInput::Streams(head_mixer) => {
                 let width = head_mixer.streams * hidden;
@@ -688,9 +690,10 @@ impl DeviceModel {
                     &mut scratch.bf16_act,
                     &mut scratch.x_quant,
                     &mut scratch.x_scale,
-                )?;
+                    lm_head_quantised_width(output, *int8_decode),
+                )?
             }
-        }
+        };
         drop(range);
         let _range = span!(
             cuda,
@@ -699,7 +702,7 @@ impl DeviceModel {
             "lm_head [1x{hidden}->{}]",
             output.rows
         );
-        matvec_selected(
+        matvec_selected_ready(
             cuda,
             blas,
             *int8_decode,
@@ -709,6 +712,7 @@ impl DeviceModel {
             &mut scratch.bf16_act,
             &mut scratch.x_quant,
             &mut scratch.x_scale,
+            lm_ready,
         )?;
         let scale = branch_scale(*lm_head_multiplier);
         if scale != 1.0 {

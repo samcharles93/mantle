@@ -2,6 +2,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "quant_act.h"
 #include "rope.h"
 
 // Decode-time elementwise kernels that replace short launch chains. Each
@@ -51,27 +52,11 @@ __device__ __forceinline__ float df_round_bf16(float value) {
   return __uint_as_float((bits + 0x7FFFu + lsb) & 0xFFFF0000u);
 }
 
-// One warp quantizes one 32-element block exactly as
-// quant_decode_quantize_x_kernel does: d = amax / 127, code = round(x / d).
+// `df_quantize_block` shares the warp-32 quantizer from `quant_act.h`.
 __device__ __forceinline__ void df_quantize_block(float value, int valid,
                                                   int lane, int8_t *xq,
                                                   float *xs, int blk) {
-  float amax = fabsf(valid ? value : 0.0f);
-#pragma unroll
-  for (int offset = DF_WARP / 2; offset > 0; offset >>= 1)
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
-  const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
-  int quantized = 0;
-  if (d > 0.0f && valid) {
-    const float scaled = value * (1.0f / d);
-    quantized = __float2int_rn(scaled);
-    quantized = max(-127, min(127, quantized));
-  }
-  if (valid)
-    xq[static_cast<size_t>(blk) * DF_QBLOCK + lane] =
-        static_cast<int8_t>(quantized);
-  if (lane == 0)
-    xs[blk] = d;
+  mantle_quantize_block_32(value, valid, lane, xq, xs, blk);
 }
 
 // x += scale * postnorm(branch); out = rmsnorm(x) * w; optionally the int8

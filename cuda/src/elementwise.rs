@@ -3,6 +3,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use crate::ffi;
+use crate::fused::{QuantTarget, quant_target_ptrs};
 use crate::{Cuda, CudaError, DType, DeviceBuffer, check, dim};
 
 fn same_len(
@@ -235,22 +236,35 @@ fn launch_rmsnorm_gated(
     n_heads: usize,
     norm_before_gate: bool,
     sigmoid_gate: bool,
+    quant: Option<QuantTarget<'_>>,
 ) -> Result<(), CudaError> {
+    if quant.is_some() && n_heads > 1 && !head_dim.is_multiple_of(32) {
+        return Err(CudaError::invalid(
+            op,
+            format!("multi-head quant requires head_dim divisible by 32, got {head_dim}"),
+        ));
+    }
+    let total = head_dim
+        .checked_mul(n_heads)
+        .ok_or_else(|| CudaError::invalid(op, "head_dim * n_heads overflows"))?;
+    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(op, quant, Some(total))?;
     let head_cuda = dim(op, "head_dim", head_dim)?;
     let heads_cuda = dim(op, "n_heads", n_heads)?;
     let out_ptr = out.f32_ptr(op)?;
     let y_ptr = y.f32_const(op)?;
     let z_ptr = z.f32_const(op)?;
     let weight_ptr = weight.f32_const(op)?;
-    // SAFETY: callers verified out/y/z cover n_heads*head_dim and weight
-    // covers head_dim f32 elements on a live stream.
+    // SAFETY: callers verified out/y/z cover n_heads*head_dim, weight covers
+    // head_dim f32 elements, and any optional quant target covers the row blocks.
     check(
         unsafe {
-            ffi::mantleCudaRMSNormGatedHeadsF32(
+            ffi::mantleCudaRMSNormGatedHeadsQuantF32(
                 out_ptr,
                 y_ptr,
                 z_ptr,
                 weight_ptr,
+                xq_ptr,
+                xs_ptr,
                 eps,
                 head_cuda,
                 heads_cuda,
@@ -292,6 +306,7 @@ pub fn rmsnorm_gated(
         1,
         norm_before_gate,
         sigmoid_gate,
+        None,
     )
 }
 
@@ -312,7 +327,37 @@ pub fn rmsnorm_gated_heads(
     norm_before_gate: bool,
     sigmoid_gate: bool,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaRMSNormGatedHeadsF32";
+    rmsnorm_gated_heads_quant(
+        cuda,
+        out,
+        y,
+        z,
+        weight,
+        eps,
+        head_dim,
+        n_heads,
+        norm_before_gate,
+        sigmoid_gate,
+        None,
+    )
+}
+
+/// Per-head fused RMSNorm with gate, optionally quantizing the flattened output
+/// row into `(xq, xs)` blocks of 32.
+pub fn rmsnorm_gated_heads_quant(
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    y: &DeviceBuffer,
+    z: &DeviceBuffer,
+    weight: &DeviceBuffer,
+    eps: f32,
+    head_dim: usize,
+    n_heads: usize,
+    norm_before_gate: bool,
+    sigmoid_gate: bool,
+    quant: Option<QuantTarget<'_>>,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaRMSNormGatedHeadsQuantF32";
     let total = head_dim
         .checked_mul(n_heads)
         .ok_or_else(|| CudaError::invalid(OP, "head_dim * n_heads overflows"))?;
@@ -332,6 +377,7 @@ pub fn rmsnorm_gated_heads(
         n_heads,
         norm_before_gate,
         sigmoid_gate,
+        quant,
     )
 }
 
@@ -597,7 +643,25 @@ pub fn attn_gate_scale(
     head_dim: usize,
     per_head: bool,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaAttnGateScaleF32";
+    attn_gate_scale_quant(
+        cuda, attn, gate, n_rows, q_dim, n_head, head_dim, per_head, None,
+    )
+}
+
+/// `attn[row, i] *= sigmoid(gate[row, ...])`, optionally quantizing single-row
+/// output blocks into `(xq, xs)`.
+pub fn attn_gate_scale_quant(
+    cuda: &Cuda,
+    attn: &mut DeviceBuffer,
+    gate: &DeviceBuffer,
+    n_rows: usize,
+    q_dim: usize,
+    n_head: usize,
+    head_dim: usize,
+    per_head: bool,
+    quant: Option<QuantTarget<'_>>,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaAttnGateScaleQuantF32";
     let total = n_rows
         .checked_mul(q_dim)
         .ok_or_else(|| CudaError::invalid(OP, "n_rows * q_dim overflows usize"))?;
@@ -613,19 +677,25 @@ pub fn attn_gate_scale(
     if per_head && head_dim == 0 {
         return Err(CudaError::invalid(OP, "head_dim must be greater than zero"));
     }
+    if quant.is_some() && n_rows != 1 {
+        return Err(CudaError::invalid(OP, "quantization requires n_rows == 1"));
+    }
+    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(OP, quant, Some(q_dim))?;
     let n_rows_cuda = dim(OP, "n_rows", n_rows)?;
     let q_dim_cuda = dim(OP, "q_dim", q_dim)?;
     let n_head_cuda = dim(OP, "n_head", n_head)?;
     let head_dim_cuda = dim(OP, "head_dim", head_dim)?;
     let attn_ptr = attn.f32_ptr(OP)?;
     let gate_ptr = gate.f32_const(OP)?;
-    // SAFETY: `attn` covers n_rows*q_dim f32 elements and `gate` covers the
-    // per-head or per-element length checked above; the stream is live.
+    // SAFETY: `attn` covers n_rows*q_dim f32 elements, `gate` covers the
+    // per-head or per-element length checked above, and quant pointers match `q_dim`.
     check(
         unsafe {
-            ffi::mantleCudaAttnGateScaleF32(
+            ffi::mantleCudaAttnGateScaleQuantF32(
                 attn_ptr,
                 gate_ptr,
+                xq_ptr,
+                xs_ptr,
                 n_rows_cuda,
                 q_dim_cuda,
                 n_head_cuda,
@@ -1292,15 +1362,190 @@ pub fn mul_sigmoid(
     gate: &DeviceBuffer,
     n: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaMulSigmoidF32";
+    mul_sigmoid_quant(cuda, dst, gate, n, None)
+}
+
+/// `dst[i] *= sigmoid(gate[i])`, optionally quantizing `dst[..n]` into `(xq, xs)`.
+pub fn mul_sigmoid_quant(
+    cuda: &Cuda,
+    dst: &mut DeviceBuffer,
+    gate: &DeviceBuffer,
+    n: usize,
+    quant: Option<QuantTarget<'_>>,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaMulSigmoidQuantF32";
     dst.require_len(n, OP)?;
     gate.require_len(n, OP)?;
+    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(OP, quant, Some(n))?;
     let n_c = dim(OP, "n", n)?;
     let dst_ptr = dst.f32_ptr(OP)?;
     let gate_ptr = gate.f32_const(OP)?;
-    // SAFETY: buffer sizes are validated above.
+    // SAFETY: buffer sizes and optional quant targets are validated above.
     check(
-        unsafe { ffi::mantleCudaMulSigmoidF32(dst_ptr, gate_ptr, n_c, cuda.stream) },
+        unsafe {
+            ffi::mantleCudaMulSigmoidQuantF32(dst_ptr, gate_ptr, xq_ptr, xs_ptr, n_c, cuda.stream)
+        },
         OP,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fused::tests::assert_quant_matches_reference;
+
+    fn pattern(len: usize, seed: usize, scale: f32) -> Vec<f32> {
+        (0..len)
+            .map(|i| (((i * 19 + seed * 7) % 61) as f32 - 30.0) * scale)
+            .collect()
+    }
+
+    #[test]
+    fn attn_gate_scale_and_mul_sigmoid_quant_match_reference() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        for (n_head, head_dim, per_head) in [(2, 20, false), (4, 32, false), (4, 32, true)] {
+            let q_dim = n_head * head_dim;
+            let attn_v = pattern(q_dim, 1, 0.05);
+            let gate_v = pattern(if per_head { n_head } else { q_dim }, 2, 0.08);
+            let mut d_ref = cuda.alloc_from(&attn_v).expect("ref");
+            let d_gate = cuda.alloc_from(&gate_v).expect("gate");
+            attn_gate_scale(
+                &cuda, &mut d_ref, &d_gate, 1, q_dim, n_head, head_dim, per_head,
+            )
+            .expect("unfused");
+
+            let blocks = q_dim.div_ceil(32);
+            let mut d_out = cuda.alloc_from(&attn_v).expect("out");
+            let mut d_xq = cuda.alloc_i8(blocks * 32).expect("xq");
+            let mut d_xs = cuda.alloc_f32(blocks).expect("xs");
+            attn_gate_scale_quant(
+                &cuda,
+                &mut d_out,
+                &d_gate,
+                1,
+                q_dim,
+                n_head,
+                head_dim,
+                per_head,
+                Some(QuantTarget {
+                    xq: &mut d_xq,
+                    xs: &mut d_xs,
+                    cols: q_dim,
+                }),
+            )
+            .expect("quant");
+
+            let mut got = vec![0.0f32; q_dim];
+            let mut want = vec![0.0f32; q_dim];
+            d_out.download(&cuda, &mut got).expect("dl got");
+            d_ref.download(&cuda, &mut want).expect("dl want");
+            assert_eq!(got, want, "attn_gate_scale q_dim={q_dim}");
+            assert_quant_matches_reference(&cuda, &d_out, &d_xq, &d_xs, q_dim);
+        }
+
+        for n in [32usize, 40, 256] {
+            let dst_v = pattern(n, 3, 0.06);
+            let gate_v = pattern(n, 4, 0.07);
+            let mut d_ref = cuda.alloc_from(&dst_v).expect("ref");
+            let d_gate = cuda.alloc_from(&gate_v).expect("gate");
+            mul_sigmoid(&cuda, &mut d_ref, &d_gate, n).expect("unfused");
+
+            let blocks = n.div_ceil(32);
+            let mut d_out = cuda.alloc_from(&dst_v).expect("out");
+            let mut d_xq = cuda.alloc_i8(blocks * 32).expect("xq");
+            let mut d_xs = cuda.alloc_f32(blocks).expect("xs");
+            mul_sigmoid_quant(
+                &cuda,
+                &mut d_out,
+                &d_gate,
+                n,
+                Some(QuantTarget {
+                    xq: &mut d_xq,
+                    xs: &mut d_xs,
+                    cols: n,
+                }),
+            )
+            .expect("quant");
+
+            let mut got = vec![0.0f32; n];
+            let mut want = vec![0.0f32; n];
+            d_out.download(&cuda, &mut got).expect("dl got");
+            d_ref.download(&cuda, &mut want).expect("dl want");
+            assert_eq!(got, want, "mul_sigmoid n={n}");
+            assert_quant_matches_reference(&cuda, &d_out, &d_xq, &d_xs, n);
+        }
+    }
+
+    #[test]
+    fn rmsnorm_gated_heads_quant_matches_reference() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        for (n_heads, head_dim) in [(1usize, 40usize), (4, 64), (4, 256)] {
+            let total = n_heads * head_dim;
+            let blocks = total.div_ceil(32);
+            let d_y = cuda.alloc_from(&pattern(total, 5, 0.05)).expect("y");
+            let d_z = cuda.alloc_from(&pattern(total, 6, 0.08)).expect("z");
+            let d_w = cuda
+                .alloc_from(
+                    &pattern(head_dim, 7, 0.03)
+                        .into_iter()
+                        .map(|v| v + 1.0)
+                        .collect::<Vec<_>>(),
+                )
+                .expect("w");
+            for norm_before_gate in [false, true] {
+                for sigmoid_gate in [false, true] {
+                    let mut d_ref = cuda.alloc_f32(total).expect("ref");
+                    rmsnorm_gated_heads(
+                        &cuda,
+                        &mut d_ref,
+                        &d_y,
+                        &d_z,
+                        &d_w,
+                        1e-6,
+                        head_dim,
+                        n_heads,
+                        norm_before_gate,
+                        sigmoid_gate,
+                    )
+                    .expect("unfused");
+
+                    let mut d_out = cuda.alloc_f32(total).expect("out");
+                    let mut d_xq = cuda.alloc_i8(blocks * 32).expect("xq");
+                    let mut d_xs = cuda.alloc_f32(blocks).expect("xs");
+                    rmsnorm_gated_heads_quant(
+                        &cuda,
+                        &mut d_out,
+                        &d_y,
+                        &d_z,
+                        &d_w,
+                        1e-6,
+                        head_dim,
+                        n_heads,
+                        norm_before_gate,
+                        sigmoid_gate,
+                        Some(QuantTarget {
+                            xq: &mut d_xq,
+                            xs: &mut d_xs,
+                            cols: total,
+                        }),
+                    )
+                    .expect("quant");
+
+                    let mut got = vec![0.0f32; total];
+                    let mut want = vec![0.0f32; total];
+                    d_out.download(&cuda, &mut got).expect("dl got");
+                    d_ref.download(&cuda, &mut want).expect("dl want");
+                    assert_eq!(
+                        got, want,
+                        "n_heads={n_heads} head_dim={head_dim} before={norm_before_gate} sig={sigmoid_gate}"
+                    );
+                    assert_quant_matches_reference(&cuda, &d_out, &d_xq, &d_xs, total);
+                }
+            }
+        }
+    }
 }

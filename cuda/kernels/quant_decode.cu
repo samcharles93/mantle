@@ -2,6 +2,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include "quant_act.h"
 #include "table_format.h"
 
 // Fast cached-int8 decode matvec (ADR-010).
@@ -124,16 +125,19 @@ __global__ void quant_decode_dp4a_kernel(const int8_t *__restrict__ q,
     y[row] = total;
 }
 
-// Multi-segment launch: up to four cached-int8 matrices that share one
-// quantized activation, dispatched per warp exactly like the exact multi
-// kernel (segments concatenated, warp resolves its global row to a segment).
-#define QD_MAX_SEGS 4
+// Multi-segment launch: up to six cached-int8 matrices that share one
+// quantized activation, dispatched per warp cleanly (segments concatenated,
+// warp resolves its global row to a segment). Segment `y2` optionally writes
+// the second half of interleaved `[n_head, 2 * splitHeadDim]` Q+gate heads.
+#define QD_MAX_SEGS 6
 
 struct QuantDecodeSeg {
   const int8_t *q;
   const float *scales;
   float *y;
+  float *y2;
   int rows;
+  int splitHeadDim;
 };
 
 struct QuantDecodeSegArray {
@@ -177,30 +181,26 @@ __global__ void quant_decode_dp4a_multi_kernel(QuantDecodeSegArray sa,
                  static_cast<size_t>(lrow) * blocksPerRow, full_blocks,
                  blocksPerRow, cols, lane);
   const float total = qd_warp_reduce_sum(sum);
-  if (lane == 0)
-    segs[seg].y[lrow] = total;
+  if (lane == 0) {
+    if (segs[seg].y2 != nullptr) {
+      const int d = segs[seg].splitHeadDim;
+      const int head = lrow / (2 * d);
+      const int off = lrow - head * (2 * d);
+      if (off < d)
+        segs[seg].y[head * d + off] = total;
+      else
+        segs[seg].y2[head * d + (off - d)] = total;
+    } else {
+      segs[seg].y[lrow] = total;
+    }
+  }
 }
 
-// Quantizes one 32-element block per warp: d = amax / 127; xq = round(x / d)
-// clamped to [-127, 127]. Unused tail lanes write 0 so partial blocks stay clean.
+// Quantizes one 32-element block per warp via shared `quant_act.h`.
 __device__ __forceinline__ void qd_quantize_block(float value, int valid,
                                                   int lane, int8_t *xq,
                                                   float *xs, int blk) {
-  float amax = fabsf(valid ? value : 0.0f);
-#pragma unroll
-  for (int offset = QD_WARP / 2; offset > 0; offset >>= 1)
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
-  const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
-  int quantized = 0;
-  if (d > 0.0f && valid) {
-    const float scaled = value * (1.0f / d);
-    quantized = __float2int_rn(scaled);
-    quantized = max(-127, min(127, quantized));
-  }
-  xq[static_cast<size_t>(blk) * QD_BLOCK + lane] =
-      valid ? static_cast<int8_t>(quantized) : static_cast<int8_t>(0);
-  if (lane == 0)
-    xs[blk] = d;
+  mantle_quantize_block_32(value, valid, lane, xq, xs, blk);
 }
 
 // Per-32-block int8 activation quantizer with one f32 scale per block.
@@ -738,32 +738,31 @@ int mantleCudaQuantDecodeDp4a(const int8_t *q, const float *scales,
   return (int)cudaGetLastError();
 }
 
-int mantleCudaQuantDecodeDp4aMulti(
-    const int8_t *q0, const float *s0, float *y0, int rows0,
-    const int8_t *q1, const float *s1, float *y1, int rows1,
-    const int8_t *q2, const float *s2, float *y2, int rows2,
-    const int8_t *q3, const float *s3, float *y3, int rows3, int nSegs,
-    const int8_t *xq, const float *xs, int cols, int blocksPerRow,
-    cudaStream_t stream) {
-  if (nSegs < 1 || nSegs > QD_MAX_SEGS || !xq || !xs || cols <= 0 ||
-      blocksPerRow <= 0)
+int mantleCudaQuantDecodeDp4aMulti(const int8_t *const *qs,
+                                   const float *const *scales, float *const *ys,
+                                   float *const *y2s, const int *rows,
+                                   const int *splitHeadDims, int nSegs,
+                                   const int8_t *xq, const float *xs, int cols,
+                                   int blocksPerRow, cudaStream_t stream) {
+  if (nSegs < 1 || nSegs > QD_MAX_SEGS || !qs || !scales || !ys || !rows ||
+      !xq || !xs || cols <= 0 || blocksPerRow <= 0)
     return cudaErrorInvalidValue;
   if (static_cast<size_t>(blocksPerRow) * QD_BLOCK < static_cast<size_t>(cols))
     return cudaErrorInvalidValue;
   QuantDecodeSegArray sa;
-  const int8_t *qp[QD_MAX_SEGS] = {q0, q1, q2, q3};
-  const float *sp[QD_MAX_SEGS] = {s0, s1, s2, s3};
-  float *yp[QD_MAX_SEGS] = {y0, y1, y2, y3};
-  const int rp[QD_MAX_SEGS] = {rows0, rows1, rows2, rows3};
   size_t total = 0;
   for (int i = 0; i < QD_MAX_SEGS; i++) {
-    sa.seg[i] = QuantDecodeSeg{nullptr, nullptr, nullptr, 0};
+    sa.seg[i] = QuantDecodeSeg{nullptr, nullptr, nullptr, nullptr, 0, 0};
   }
   for (int i = 0; i < nSegs; i++) {
-    if (!qp[i] || !sp[i] || !yp[i] || rp[i] <= 0)
+    float *y2 = y2s ? y2s[i] : nullptr;
+    int split_d = splitHeadDims ? splitHeadDims[i] : 0;
+    if (!qs[i] || !scales[i] || !ys[i] || rows[i] <= 0)
       return cudaErrorInvalidValue;
-    sa.seg[i] = QuantDecodeSeg{qp[i], sp[i], yp[i], rp[i]};
-    total += static_cast<size_t>(rp[i]);
+    if (y2 != nullptr && (split_d <= 0 || (rows[i] % (2 * split_d)) != 0))
+      return cudaErrorInvalidValue;
+    sa.seg[i] = QuantDecodeSeg{qs[i], scales[i], ys[i], y2, rows[i], split_d};
+    total += static_cast<size_t>(rows[i]);
   }
   if (total > static_cast<size_t>(INT_MAX))
     return cudaErrorInvalidValue;
@@ -814,34 +813,28 @@ int mantleCudaQuantDecodeK4Dp4a(const uint8_t *qData,
   return (int)cudaGetLastError();
 }
 
-int mantleCudaQuantDecodeK4Dp4aMulti(
-    const uint8_t *q0, const uint16_t *sup0, const uint8_t *sub0, float *y0,
-    int rows0, const uint8_t *q1, const uint16_t *sup1, const uint8_t *sub1,
-    float *y1, int rows1, const uint8_t *q2, const uint16_t *sup2,
-    const uint8_t *sub2, float *y2, int rows2, const uint8_t *q3,
-    const uint16_t *sup3, const uint8_t *sub3, float *y3, int rows3, int nSegs,
-    const int8_t *xq, const float *xs, int cols, int blocksPerRow,
-    cudaStream_t stream) {
-  if (nSegs < 1 || nSegs > QD_MAX_SEGS || !xq || !xs || cols <= 0 ||
-      blocksPerRow <= 0)
+int mantleCudaQuantDecodeK4Dp4aMulti(const uint8_t *const *qs,
+                                     const uint16_t *const *sups,
+                                     const uint8_t *const *subs,
+                                     float *const *ys, const int *rows,
+                                     int nSegs, const int8_t *xq,
+                                     const float *xs, int cols,
+                                     int blocksPerRow, cudaStream_t stream) {
+  if (nSegs < 1 || nSegs > QD_MAX_SEGS || !qs || !sups || !subs || !ys ||
+      !rows || !xq || !xs || cols <= 0 || blocksPerRow <= 0)
     return cudaErrorInvalidValue;
   if (static_cast<size_t>(blocksPerRow) * QD_BLOCK < static_cast<size_t>(cols))
     return cudaErrorInvalidValue;
   QuantDecodeK4SegArray sa;
-  const uint8_t *qp[QD_MAX_SEGS] = {q0, q1, q2, q3};
-  const uint16_t *supp[QD_MAX_SEGS] = {sup0, sup1, sup2, sup3};
-  const uint8_t *subp[QD_MAX_SEGS] = {sub0, sub1, sub2, sub3};
-  float *yp[QD_MAX_SEGS] = {y0, y1, y2, y3};
-  const int rp[QD_MAX_SEGS] = {rows0, rows1, rows2, rows3};
   size_t total = 0;
   for (int i = 0; i < QD_MAX_SEGS; i++) {
     sa.seg[i] = QuantDecodeK4Seg{nullptr, nullptr, nullptr, nullptr, 0};
   }
   for (int i = 0; i < nSegs; i++) {
-    if (!qp[i] || !supp[i] || !subp[i] || !yp[i] || rp[i] <= 0)
+    if (!qs[i] || !sups[i] || !subs[i] || !ys[i] || rows[i] <= 0)
       return cudaErrorInvalidValue;
-    sa.seg[i] = QuantDecodeK4Seg{qp[i], supp[i], subp[i], yp[i], rp[i]};
-    total += static_cast<size_t>(rp[i]);
+    sa.seg[i] = QuantDecodeK4Seg{qs[i], sups[i], subs[i], ys[i], rows[i]};
+    total += static_cast<size_t>(rows[i]);
   }
   if (total > static_cast<size_t>(INT_MAX))
     return cudaErrorInvalidValue;

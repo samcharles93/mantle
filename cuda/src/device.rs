@@ -113,24 +113,26 @@ use mcf::DType as ModelDType;
 use crate::graph::{CudaGraphExec, capture_graph};
 use crate::moe::{
     NativeRoutedBatchScratch, RoutedActivation, TableExpertLayout, TableExpertMatrix,
-    TableGateUpLayout, TableRoutedBatchScratch, TableRoutedScratch, routed_table_ffn,
-    routed_table_ffn_batch, table_mat_regions,
+    TableGateUpLayout, TablePreQuant, TableRoutedBatchScratch, TableRoutedScratch,
+    dot_sigmoid_scale_f32, routed_table_ffn_batch, routed_table_ffn_with_prequant,
+    table_mat_regions,
 };
 use crate::{
     AttentionSplits, Blas, Cuda, CudaError, DECODE_MAX_CHUNKS, DType, DeviceBuffer,
     EmbeddingFormat, EmbeddingTable, GatedActivation, GemmShape, PinnedBuffer, QkPrep, QkSide,
     QuantActivation, QuantK4Segment, QuantSegment, QuantTableSegment, QuantTarget, ResidualRmsNorm,
     StreamEvent, TableFormat, act_mul_quantize, add_vectors, add_vectors_n, argmax_into_n,
-    attention_inner_f16_cache, attention_inner_mixed_cache, attn_gate_scale, convert_f32_to_bf16_n,
-    deltanet_l2norm, deltanet_recurrent, embed_gather, gather_kv_f16, gather_kv_q8, gelu_mul_n,
-    logit_softcap, mamba_depthwise_conv, qsa_average_tail, qsa_score_blocks_u64,
-    qsa_select_positions, qsa_topk_temp_bytes, quant_decode_dp4a, quant_decode_dp4a_multi,
-    quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi, quant_decode_quantize_x,
-    quant_decode_table_dp4a_multi, quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi,
-    quant_matvec_k4, quant_matvec_q4, quant_matvec_table, rmsnorm, rmsnorm_gated_heads,
-    rmsnorm_rows, round_bf16_n, scale_by_sigmoid_rows, scale_by_sigmoid_scalar, scale_f32_in_place,
-    scale_f32_in_place_n, shortconv_depthwise, shortconv_depthwise_exact, silu_f32_in_place_n,
-    silu_mul_n, split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
+    attention_inner_f16_cache, attention_inner_mixed_cache, attn_gate_scale_quant,
+    convert_f32_to_bf16_n, deltanet_l2norm, deltanet_recurrent, embed_gather, gather_kv_f16,
+    gather_kv_q8, gelu_mul_n, logit_softcap, mamba_depthwise_conv, qsa_average_tail,
+    qsa_score_blocks_u64, qsa_select_positions, qsa_topk_temp_bytes, quant_decode_dp4a,
+    quant_decode_dp4a_multi, quant_decode_dp4a_multi_split, quant_decode_k4_dp4a,
+    quant_decode_k4_dp4a_multi, quant_decode_quantize_x, quant_decode_table_dp4a_multi,
+    quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4,
+    quant_matvec_table, rmsnorm, rmsnorm_gated_heads_quant, rmsnorm_rows, round_bf16_n,
+    scale_by_sigmoid_rows, scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise,
+    shortconv_depthwise_exact, silu_f32_in_place_n, silu_mul_n, split_fused_q_gate,
+    store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
 };
 
 /// Errors from device loading and decoding.
@@ -491,6 +493,8 @@ struct RoutedFfnGraphKey {
     router: usize,
     input: usize,
     out: usize,
+    pre_quant_xq: usize,
+    pre_quant_xs: usize,
     mode: Int8Decode,
 }
 
@@ -1176,7 +1180,6 @@ struct DeviceSharedFfn {
     bf16_act: DeviceBuffer,
     x_quant: DeviceBuffer,
     x_scale: DeviceBuffer,
-    gate_logit: Option<DeviceBuffer>,
 }
 
 impl DeviceSharedFfn {
@@ -1198,11 +1201,6 @@ impl DeviceSharedFfn {
             }
             None => None,
         };
-        let gate_logit = if output_gate.is_some() {
-            Some(cuda.alloc_f32(1)?)
-        } else {
-            None
-        };
         let max_w = hidden.max(width);
         let max_blocks = max_w.div_ceil(32).max(1);
         Ok(Self {
@@ -1218,7 +1216,6 @@ impl DeviceSharedFfn {
             bf16_act: cuda.alloc_bf16(max_w)?,
             x_quant: cuda.alloc_i8(max_blocks * 32)?,
             x_scale: cuda.alloc_f32(max_blocks)?,
-            gate_logit,
         })
     }
 
@@ -1227,11 +1224,11 @@ impl DeviceSharedFfn {
         let max_w = hidden.max(width);
         let max_blocks = max_w.div_ceil(32).max(1);
         let gate_bytes = if shared.output_gate.is_some() {
-            hidden * 4 + 4
+            hidden * 4
         } else {
             0
         };
-        let gate_tensors = usize::from(shared.output_gate.is_some()) * 2;
+        let gate_tensors = usize::from(shared.output_gate.is_some());
         let bytes =
             gate_bytes + (3 * width * 4) + (max_w * 2) + (max_blocks * 32) + (max_blocks * 4);
         (bytes, 6 + gate_tensors)
@@ -1239,7 +1236,6 @@ impl DeviceSharedFfn {
 
     fn aux_byte_len(&self) -> usize {
         self.output_gate.as_ref().map_or(0, DeviceBuffer::byte_len)
-            + self.gate_logit.as_ref().map_or(0, DeviceBuffer::byte_len)
             + self.up_out.byte_len()
             + self.gate_out.byte_len()
             + self.act_out.byte_len()
@@ -1255,37 +1251,78 @@ impl DeviceSharedFfn {
         mode: Int8Decode,
         input: &DeviceBuffer,
         out: &mut DeviceBuffer,
+        pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
     ) -> Result<(), DeviceError> {
-        matvec_selected(
-            cuda,
-            blas,
-            mode,
-            &self.up,
-            &mut self.up_out,
-            input,
-            &mut self.bf16_act,
-            &mut self.x_quant,
-            &mut self.x_scale,
-        )?;
-        matvec_selected(
-            cuda,
-            blas,
-            mode,
-            &self.gate,
-            &mut self.gate_out,
-            input,
-            &mut self.bf16_act,
-            &mut self.x_quant,
-            &mut self.x_scale,
-        )?;
-        silu_mul_n(
-            cuda,
-            &mut self.act_out,
-            &self.gate_out,
-            &self.up_out,
-            self.width,
-        )?;
-        matvec_selected(
+        let up_gate_fused = {
+            let mut pairs = [
+                (&self.up, &mut self.up_out),
+                (&self.gate, &mut self.gate_out),
+            ];
+            if let Some((xq, xs)) = pre_quant {
+                try_dp4a_group_with(cuda, mode, &mut pairs, xq, xs)?
+            } else {
+                try_dp4a_group(
+                    cuda,
+                    mode,
+                    &mut pairs,
+                    input,
+                    &mut self.x_quant,
+                    &mut self.x_scale,
+                    None,
+                )?
+            }
+        };
+        if !up_gate_fused {
+            matvec_selected(
+                cuda,
+                blas,
+                mode,
+                &self.up,
+                &mut self.up_out,
+                input,
+                &mut self.bf16_act,
+                &mut self.x_quant,
+                &mut self.x_scale,
+            )?;
+            matvec_selected(
+                cuda,
+                blas,
+                mode,
+                &self.gate,
+                &mut self.gate_out,
+                input,
+                &mut self.bf16_act,
+                &mut self.x_quant,
+                &mut self.x_scale,
+            )?;
+        }
+        let fused_down_quant = (mode == Int8Decode::Fast
+            && quantised_width(&self.down) == Some(self.width))
+        .then_some(self.width);
+        if fused_down_quant.is_some() {
+            act_mul_quantize(
+                cuda,
+                GatedActivation::Silu,
+                &mut self.act_out,
+                &self.gate_out,
+                &self.up_out,
+                QuantTarget {
+                    xq: &mut self.x_quant,
+                    xs: &mut self.x_scale,
+                    cols: self.width,
+                },
+                self.width,
+            )?;
+        } else {
+            silu_mul_n(
+                cuda,
+                &mut self.act_out,
+                &self.gate_out,
+                &self.up_out,
+                self.width,
+            )?;
+        }
+        matvec_selected_ready(
             cuda,
             blas,
             mode,
@@ -1295,10 +1332,10 @@ impl DeviceSharedFfn {
             &mut self.bf16_act,
             &mut self.x_quant,
             &mut self.x_scale,
+            fused_down_quant,
         )?;
-        if let (Some(gate_w), Some(logit)) = (&self.output_gate, &mut self.gate_logit) {
-            blas.matvec_f32(logit, gate_w, input, 1, self.hidden, self.hidden)?;
-            scale_by_sigmoid_scalar(cuda, out, logit, self.hidden)?;
+        if let Some(gate_w) = &self.output_gate {
+            dot_sigmoid_scale_f32(cuda, out, gate_w, input, self.hidden)?;
         }
         Ok(())
     }
@@ -1564,14 +1601,37 @@ impl TableRoutedFfn {
         mode: Int8Decode,
         input: &DeviceBuffer,
         out: &mut DeviceBuffer,
+        pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
     ) -> Result<(), DeviceError> {
-        let accumulate = if let Some(shared) = &mut self.shared {
-            shared.run(cuda, blas, mode, input, out)?;
-            true
+        let (accumulate, routed_pre_quant) = if let Some((xq, xs)) = pre_quant {
+            let acc = if let Some(shared) = &mut self.shared {
+                shared.run(cuda, blas, mode, input, out, Some((xq, xs)))?;
+                true
+            } else {
+                false
+            };
+            (acc, TablePreQuant::External { xq, xs })
+        } else if mode == Int8Decode::Fast {
+            let hidden = self.experts.hidden();
+            self.scratch.quantize_x(cuda, input, hidden)?;
+            let acc = if let Some(shared) = &mut self.shared {
+                let (xq, xs) = self.scratch.x_quant_buffers();
+                shared.run(cuda, blas, mode, input, out, Some((xq, xs)))?;
+                true
+            } else {
+                false
+            };
+            (acc, TablePreQuant::ScratchReady)
         } else {
-            false
+            let acc = if let Some(shared) = &mut self.shared {
+                shared.run(cuda, blas, mode, input, out, None)?;
+                true
+            } else {
+                false
+            };
+            (acc, TablePreQuant::QuantizeScratch)
         };
-        routed_table_ffn(
+        routed_table_ffn_with_prequant(
             cuda,
             blas,
             input,
@@ -1587,6 +1647,7 @@ impl TableRoutedFfn {
             &mut self.scratch,
             out,
             accumulate,
+            routed_pre_quant,
         )?;
         Ok(())
     }
@@ -1663,17 +1724,22 @@ impl DeviceRoutedFfn {
         layer_index: usize,
         input: &DeviceBuffer,
         out: &DeviceBuffer,
+        pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
         mode: Int8Decode,
     ) -> RoutedFfnGraphKey {
         let router = match self {
             Self::Native(native) => native.router_address(),
             Self::Table(table) => table.router.address(),
         };
+        let (pre_quant_xq, pre_quant_xs) =
+            pre_quant.map_or((0, 0), |(xq, xs)| (xq.address(), xs.address()));
         RoutedFfnGraphKey {
             layer_index,
             router,
             input: input.address(),
             out: out.address(),
+            pre_quant_xq,
+            pre_quant_xs,
             mode,
         }
     }
@@ -1685,10 +1751,11 @@ impl DeviceRoutedFfn {
         mode: Int8Decode,
         input: &DeviceBuffer,
         out: &mut DeviceBuffer,
+        pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
     ) -> Result<(), DeviceError> {
         match self {
             Self::Native(native) => native.run(cuda, blas, input, out),
-            Self::Table(table) => table.run(cuda, blas, mode, input, out),
+            Self::Table(table) => table.run(cuda, blas, mode, input, out, pre_quant),
         }
     }
 
@@ -1701,13 +1768,16 @@ impl DeviceRoutedFfn {
         layer_index: usize,
         input: &DeviceBuffer,
         out: &mut DeviceBuffer,
+        pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
         graphs: Option<&mut GraphCache>,
     ) -> Result<(), DeviceError> {
         if let Some(graphs) = graphs {
-            let key = self.graph_key(layer_index, input, out, mode);
-            return graphs.run_routed(cuda, key, |cuda| self.run(cuda, blas, mode, input, out));
+            let key = self.graph_key(layer_index, input, out, pre_quant, mode);
+            return graphs.run_routed(cuda, key, |cuda| {
+                self.run(cuda, blas, mode, input, out, pre_quant)
+            });
         }
-        self.run(cuda, blas, mode, input, out)
+        self.run(cuda, blas, mode, input, out, pre_quant)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1728,7 +1798,7 @@ impl DeviceRoutedFfn {
         }
         if n == 1 {
             row_in.copy_device_range(gemm.cuda, row_in, 0, input, 0, hidden)?;
-            self.run(gemm.cuda, gemm.blas, mode, row_in, row_out)?;
+            self.run(gemm.cuda, gemm.blas, mode, row_in, row_out, None)?;
             out.copy_device_range(gemm.cuda, out, 0, row_out, 0, hidden)?;
             return Ok(());
         }
@@ -2340,7 +2410,7 @@ impl HostRoutedFfn {
                     "GPU shared expert requires cuBLAS context",
                 )
             })?;
-            shared.run(cuda, blas, mode, norm, proj)?;
+            shared.run(cuda, blas, mode, norm, proj, None)?;
             true
         } else {
             false
@@ -3981,7 +4051,15 @@ impl DeviceModel {
                     Cost::traffic(0),
                     "L{index} delta_net [1 row]"
                 );
-                run_delta_net(cuda, blas, scratch, dn, *rms_epsilon, *int8_decode)?;
+                run_delta_net(
+                    cuda,
+                    blas,
+                    scratch,
+                    dn,
+                    *rms_epsilon,
+                    *int8_decode,
+                    attn_ready,
+                )?;
             } else {
                 let attention = layer
                     .attention
@@ -4089,6 +4167,10 @@ impl DeviceModel {
                             Cost::traffic(0),
                             "L{index} routed_ffn [1 row]"
                         );
+                        let pre_quant = ffn_ready.map(|cols| {
+                            debug_assert_eq!(cols, dims.hidden);
+                            (&scratch.x_quant, &scratch.x_scale)
+                        });
                         routed.run_graphed(
                             cuda,
                             blas,
@@ -4096,6 +4178,7 @@ impl DeviceModel {
                             index,
                             &scratch.norm,
                             &mut scratch.proj,
+                            pre_quant,
                             Some(&mut *graphs),
                         )?;
                         ran_routed = true;
@@ -4362,23 +4445,35 @@ fn quantised_width(weight: &Resident) -> Option<usize> {
 /// Width a norm should quantize for the attention block of `layer`, when the
 /// block's first matvec reads quantized activations. The DeltaNet block
 /// quantizes inside its own helper.
+/// Width a norm should quantize for the attention or recurrent block of `layer`.
 fn attn_quantised_width(layer: &DeviceLayer, mode: Int8Decode) -> Option<usize> {
-    if mode != Int8Decode::Fast || layer.delta_net.is_some() {
+    if mode != Int8Decode::Fast {
         return None;
     }
     if let Some(conv) = &layer.short_conv {
         return quantised_width(&conv.in_proj);
     }
+    if let Some(dn) = &layer.delta_net {
+        return quantised_width(&dn.qkv_proj);
+    }
     quantised_width(&layer.attention.as_ref()?.wq)
 }
 
-/// Width a norm should quantize for the dense FFN of `layer`. A routed FFN
-/// reads the f32 norm.
+/// Width a norm should quantize for the FFN of `layer`. Native NVFP4/MXFP8
+/// routed FFNs read `f32`; dense and table-quantized (`nq4`/`tq`) routed FFNs
+/// read `int8` blocks.
 fn ffn_quantised_width(layer: &DeviceLayer, mode: Int8Decode) -> Option<usize> {
     if mode != Int8Decode::Fast {
         return None;
     }
-    quantised_width(&layer.ffn.dense()?.up)
+    match &layer.ffn {
+        DeviceFfn::Dense(dense) => quantised_width(&dense.up),
+        DeviceFfn::DeviceRouted(routed) => match routed.as_ref() {
+            DeviceRoutedFfn::Table(table) => Some(table.experts.hidden()),
+            DeviceRoutedFfn::Native(_) => None,
+        },
+        DeviceFfn::HostRouted(_) => None,
+    }
 }
 
 /// Width the output norm should quantize for the vocabulary projection.
@@ -4499,36 +4594,57 @@ fn matvec_selected_ready(
     weight.matvec(cuda, blas, out, x, bf16)
 }
 
-/// Fuses 2..=4 raw-K4 or raw level-table matrices sharing one activation into
-/// a single DP4A launch. All must be the same layout family and width.
-fn try_dp4a_group(
-    cuda: &Cuda,
+/// Checks whether `pairs` (`2..=6`) can run as one fused DP4A multi-segment
+/// launch, returning `(cols, blocks_per_row)`.
+fn dp4a_group_spec(
     mode: Int8Decode,
-    pairs: &mut [(&Resident, &mut DeviceBuffer)],
-    x: &DeviceBuffer,
-    x_quant: &mut DeviceBuffer,
-    x_scale: &mut DeviceBuffer,
-    ready: Option<usize>,
-) -> Result<bool, DeviceError> {
-    if mode != Int8Decode::Fast || pairs.len() < 2 || pairs.len() > 4 {
-        return Ok(false);
+    pairs: &[(&Resident, &mut DeviceBuffer)],
+) -> Option<(usize, usize)> {
+    if mode != Int8Decode::Fast || pairs.len() < 2 || pairs.len() > 6 {
+        return None;
     }
     let cols = pairs[0].0.cols;
     let tag = pairs[0].0.layout.tag();
-    let Some(bpr) = pairs[0].0.layout.blocks_per_row() else {
-        return Ok(false);
-    };
-    let k4 = pairs[0].0.raw_k4().is_some();
-    if !(k4 || pairs[0].0.raw_table().is_some())
+    let bpr = pairs[0].0.layout.blocks_per_row()?;
+    let supported = pairs[0].0.cached_int8().is_some()
+        || pairs[0].0.raw_k4().is_some()
+        || pairs[0].0.raw_table().is_some();
+    if !supported
         || !pairs.iter().all(|(w, _)| {
             w.cols == cols && w.layout.tag() == tag && w.layout.blocks_per_row() == Some(bpr)
         })
     {
-        return Ok(false);
+        return None;
     }
-    quantise_x(cuda, ready, x_quant, x_scale, x, cols, bpr)?;
+    Some((cols, bpr))
+}
+
+/// Dispatches 2..=6 compatible cached-int8, raw-K4, or raw level-table matrices
+/// sharing an already-quantized `(x_quant, x_scale)` activation in one launch.
+fn try_dp4a_group_with(
+    cuda: &Cuda,
+    mode: Int8Decode,
+    pairs: &mut [(&Resident, &mut DeviceBuffer)],
+    x_quant: &DeviceBuffer,
+    x_scale: &DeviceBuffer,
+) -> Result<bool, DeviceError> {
+    let Some((cols, bpr)) = dp4a_group_spec(mode, pairs) else {
+        return Ok(false);
+    };
     mantle_engine::profile::mark(Phase::MatvecGroup);
-    if k4 {
+    if pairs[0].0.cached_int8().is_some() {
+        let mut segments = Vec::with_capacity(pairs.len());
+        for (w, y) in pairs.iter_mut() {
+            let (q, scales, _) = w.cached_int8().expect("checked above");
+            segments.push(QuantSegment {
+                q,
+                scales,
+                y,
+                rows: w.rows,
+            });
+        }
+        quant_decode_dp4a_multi(cuda, &mut segments, x_quant, x_scale, cols, bpr)?;
+    } else if pairs[0].0.raw_k4().is_some() {
         let mut segments = Vec::with_capacity(pairs.len());
         for (w, y) in pairs.iter_mut() {
             let (q, super_scales, sub_scales, _) = w.raw_k4().expect("checked above");
@@ -4556,6 +4672,24 @@ fn try_dp4a_group(
         quant_decode_table_dp4a_multi(cuda, &mut segments, x_quant, x_scale, cols, bpr)?;
     }
     Ok(true)
+}
+
+/// Fuses 2..=6 cached-int8, raw-K4, or raw level-table matrices sharing one
+/// activation into a single DP4A launch.
+fn try_dp4a_group(
+    cuda: &Cuda,
+    mode: Int8Decode,
+    pairs: &mut [(&Resident, &mut DeviceBuffer)],
+    x: &DeviceBuffer,
+    x_quant: &mut DeviceBuffer,
+    x_scale: &mut DeviceBuffer,
+    ready: Option<usize>,
+) -> Result<bool, DeviceError> {
+    let Some((cols, bpr)) = dp4a_group_spec(mode, pairs) else {
+        return Ok(false);
+    };
+    quantise_x(cuda, ready, x_quant, x_scale, x, cols, bpr)?;
+    try_dp4a_group_with(cuda, mode, pairs, x_quant, x_scale)
 }
 
 /// The feed-forward half of one layer: up, gate, gated activation, down.
@@ -4943,6 +5077,7 @@ fn run_shortconv(
 
 /// Gated DeltaNet linear-attention block for one token step, mirroring
 /// `engine::forward::delta_net`.
+#[allow(clippy::too_many_arguments)]
 fn run_delta_net(
     cuda: &Cuda,
     blas: &Blas,
@@ -4950,6 +5085,7 @@ fn run_delta_net(
     dn: &mut DeviceDeltaNet,
     eps: f32,
     mode: Int8Decode,
+    ready: Option<usize>,
 ) -> Result<(), DeviceError> {
     let Scratch {
         norm,
@@ -4964,6 +5100,7 @@ fn run_delta_net(
         .as_mut()
         .ok_or_else(|| unsupported("missing DeltaNet scratch buffers"))?;
 
+    let mut qkv_z_ready = ready;
     if !try_dp4a_group(
         cuda,
         mode,
@@ -4976,7 +5113,7 @@ fn run_delta_net(
         norm,
         x_quant,
         x_scale,
-        None,
+        qkv_z_ready,
     )? {
         if try_dp4a_group(
             cuda,
@@ -4985,7 +5122,7 @@ fn run_delta_net(
             norm,
             x_quant,
             x_scale,
-            None,
+            qkv_z_ready,
         )? {
             matvec_selected(
                 cuda,
@@ -5010,7 +5147,7 @@ fn run_delta_net(
                 x_scale,
             )?;
         } else {
-            matvec_selected(
+            matvec_selected_ready(
                 cuda,
                 blas,
                 mode,
@@ -5020,8 +5157,12 @@ fn run_delta_net(
                 bf16_act,
                 x_quant,
                 x_scale,
+                qkv_z_ready,
             )?;
-            matvec_selected(
+            if mode == Int8Decode::Fast && quantised_width(&dn.qkv_proj) == Some(dn.qkv_proj.cols) {
+                qkv_z_ready = Some(dn.qkv_proj.cols);
+            }
+            matvec_selected_ready(
                 cuda,
                 blas,
                 mode,
@@ -5031,8 +5172,9 @@ fn run_delta_net(
                 bf16_act,
                 x_quant,
                 x_scale,
+                qkv_z_ready,
             )?;
-            matvec_selected(
+            matvec_selected_ready(
                 cuda,
                 blas,
                 mode,
@@ -5042,8 +5184,9 @@ fn run_delta_net(
                 bf16_act,
                 x_quant,
                 x_scale,
+                qkv_z_ready,
             )?;
-            matvec_selected(
+            matvec_selected_ready(
                 cuda,
                 blas,
                 mode,
@@ -5053,6 +5196,7 @@ fn run_delta_net(
                 bf16_act,
                 x_quant,
                 x_scale,
+                qkv_z_ready,
             )?;
         }
     }
@@ -5109,7 +5253,12 @@ fn run_delta_net(
 
     // Write the normed, gated output into `delta.v` (dead after
     // `deltanet_recurrent`) so `out` and `y` remain distinct for `__restrict__`.
-    rmsnorm_gated_heads(
+    let o_ready = (mode == Int8Decode::Fast
+        && (dn.num_value_heads == 1 || dn.head_value_dim.is_multiple_of(32))
+        && dn.num_value_heads * dn.head_value_dim == dn.out_proj.cols
+        && quantised_width(&dn.out_proj) == Some(dn.out_proj.cols))
+    .then_some(dn.out_proj.cols);
+    rmsnorm_gated_heads_quant(
         cuda,
         &mut delta.v,
         &delta.out,
@@ -5120,9 +5269,14 @@ fn run_delta_net(
         dn.num_value_heads,
         true,
         dn.output_gate == GateActivation::Sigmoid,
+        o_ready.map(|cols| QuantTarget {
+            xq: x_quant,
+            xs: x_scale,
+            cols,
+        }),
     )?;
 
-    matvec_selected(
+    matvec_selected_ready(
         cuda,
         blas,
         mode,
@@ -5132,6 +5286,7 @@ fn run_delta_net(
         bf16_act,
         x_quant,
         x_scale,
+        o_ready,
     )?;
     Ok(())
 }
@@ -5386,6 +5541,7 @@ fn run_qsa_attention(
     eps: f32,
     softcap: f32,
     n_head: usize,
+    ready: Option<usize>,
 ) -> Result<(), DeviceError> {
     let Scratch {
         norm,
@@ -5405,7 +5561,7 @@ fn run_qsa_attention(
     let heads = qsa.heads;
     let head_dim = qsa.head_dim;
 
-    matvec_selected(
+    matvec_selected_ready(
         cuda,
         blas,
         mode,
@@ -5415,6 +5571,7 @@ fn run_qsa_attention(
         bf16_act,
         x_quant,
         x_scale,
+        ready,
     )?;
     let tail = cache
         .qsa_tail
@@ -5609,6 +5766,7 @@ fn run_attention(
         _ => None,
     };
 
+    let mut did_split_q_gate = false;
     if let Some(((q_w, q_scales, bpr), (k_w, k_scales, _), (v_w, v_scales, _))) = fused {
         let Scratch {
             q,
@@ -5621,7 +5779,8 @@ fn run_attention(
             x_scale,
             ..
         } = scratch;
-        let q_target = if attention.fused_q_gate {
+        let fused_dp4a = mode == Int8Decode::Fast && attention.fused_q_gate;
+        let q_target = if attention.fused_q_gate && !fused_dp4a {
             q_fused
                 .as_mut()
                 .ok_or_else(|| unsupported("missing q_fused scratch"))?
@@ -5635,14 +5794,19 @@ fn run_attention(
             y: q_target,
             rows: attention.wq.rows,
         });
-        if let (Some(attn_gate), Some((g, g_scales, _))) = (&attention.gate, gate_cached) {
-            segments.push(QuantSegment {
-                q: g,
-                scales: g_scales,
-                y: gate,
-                rows: attn_gate.rows,
-            });
-        }
+        let split = if fused_dp4a {
+            Some((gate, attention.head_dim))
+        } else {
+            if let (Some(attn_gate), Some((g, g_scales, _))) = (&attention.gate, gate_cached) {
+                segments.push(QuantSegment {
+                    q: g,
+                    scales: g_scales,
+                    y: gate,
+                    rows: attn_gate.rows,
+                });
+            }
+            None
+        };
         segments.push(QuantSegment {
             q: k_w,
             scales: k_scales,
@@ -5657,14 +5821,16 @@ fn run_attention(
         });
         if mode == Int8Decode::Fast {
             quantise_x(cuda, ready, x_quant, x_scale, norm, attention.wq.cols, bpr)?;
-            quant_decode_dp4a_multi(
+            quant_decode_dp4a_multi_split(
                 cuda,
                 &mut segments,
+                split,
                 x_quant,
                 x_scale,
                 attention.wq.cols,
                 bpr,
             )?;
+            did_split_q_gate = fused_dp4a;
         } else {
             quant_matvec_int8_blocks_multi(
                 cuda,
@@ -5716,7 +5882,7 @@ fn run_attention(
         }
     }
 
-    if attention.fused_q_gate {
+    if attention.fused_q_gate && !did_split_q_gate {
         let Scratch {
             q, q_fused, gate, ..
         } = scratch;
@@ -5855,8 +6021,13 @@ fn run_attention(
         }
     }
     if let Some(qsa) = &attention.qsa_indexer {
+        let qsa_ready = (mode == Int8Decode::Fast
+            && (ready.is_some() || quantised_width(&attention.wq) == Some(attention.wq.cols))
+            && quantised_width(&qsa.qk_proj) == Some(attention.wq.cols))
+        .then_some(attention.wq.cols);
         run_qsa_attention(
             cuda, blas, mode, scratch, attention, qsa, cache, pos, start, eps, softcap, n_head,
+            qsa_ready,
         )?;
     } else {
         attend_kv_storage(
@@ -5878,8 +6049,12 @@ fn run_attention(
         )?;
     }
 
+    let o_ready = ((attention.gate.is_some() || attention.fused_q_gate)
+        && mode == Int8Decode::Fast
+        && quantised_width(&attention.wo) == Some(q_dim))
+    .then_some(q_dim);
     if attention.gate.is_some() || attention.fused_q_gate {
-        attn_gate_scale(
+        attn_gate_scale_quant(
             cuda,
             &mut scratch.attn_out,
             &scratch.gate,
@@ -5888,6 +6063,11 @@ fn run_attention(
             n_head,
             attention.head_dim,
             attention.gate_per_head,
+            o_ready.map(|cols| QuantTarget {
+                xq: &mut scratch.x_quant,
+                xs: &mut scratch.x_scale,
+                cols,
+            }),
         )?;
     }
     drop(_n);
@@ -5903,7 +6083,7 @@ fn run_attention(
         attention.wo.cols,
         attention.wo.rows
     );
-    matvec_selected(
+    matvec_selected_ready(
         cuda,
         blas,
         mode,
@@ -5913,6 +6093,7 @@ fn run_attention(
         &mut scratch.bf16_act,
         &mut scratch.x_quant,
         &mut scratch.x_scale,
+        o_ready,
     )?;
     Ok(())
 }

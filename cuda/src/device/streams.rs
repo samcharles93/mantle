@@ -7,16 +7,19 @@ use mantle_engine::runtime::{HeadInput, Instance, NgramEmbedding, Residual, Stre
 use super::prefill::{Gemm, GemmScratch};
 use super::{
     Blas, Cuda, DeviceBuffer, DeviceError, DeviceFfn, DeviceLayer, GraphCache, Int8Decode,
-    PhaseScope, Resident, Scratch, WeightCache, check_weight_shape, host_embedding_row,
-    matvec_selected, require_device_embedding, require_device_weight, run_attention, run_delta_net,
-    run_ffn, run_shortconv, shape, unsupported, upload_values, upload_weight,
+    PhaseScope, Resident, Scratch, WeightCache, attn_quantised_width, check_weight_shape,
+    ffn_quantised_width, host_embedding_row, lm_head_quantised_width, matvec_selected,
+    matvec_selected_ready, quantised_width, require_device_embedding, require_device_weight,
+    run_attention, run_delta_net, run_ffn, run_shortconv, shape, try_dp4a_group, unsupported,
+    upload_values, upload_weight,
 };
 use crate::nvtx::{self, nvtx_range};
 use crate::profile::{Cost, Op, span};
 use crate::{
-    CudaError, causal_conv_dilated_batch, logit_softcap, ngram_gate_value_rows,
-    ngram_residual_silu_add, repeat_streams, rmsnorm_grouped_rows, scale_f32_in_place,
-    stream_inject_weights_rows, stream_mix_activation_rows, stream_mix_reduce_rows,
+    CudaError, QuantTarget, causal_conv_dilated_batch, logit_softcap, ngram_gate_value_rows,
+    ngram_residual_silu_add, repeat_streams, rmsnorm_grouped_rows, rmsnorm_grouped_rows_quant,
+    scale_f32_in_place, stream_inject_weights_rows, stream_mix_activation_rows,
+    stream_mix_activation_rows_quant, stream_mix_reduce_rows, stream_mix_reduce_rows_quant,
     stream_write_back_rows,
 };
 
@@ -512,9 +515,19 @@ pub(super) fn mix_read(
     bf16_act: &mut DeviceBuffer,
     x_quant: &mut DeviceBuffer,
     x_scale: &mut DeviceBuffer,
-) -> Result<(), DeviceError> {
+    out_quant_cols: Option<usize>,
+) -> Result<Option<usize>, DeviceError> {
     let streams = mixer.streams;
-    rmsnorm_grouped_rows(
+    let normed_width = streams * hidden;
+    let normed_ready = (mode == Int8Decode::Fast
+        && (streams == 1 || hidden.is_multiple_of(32))
+        && (quantised_width(&mixer.down) == Some(normed_width)
+            || mixer
+                .inject
+                .as_ref()
+                .is_some_and(|w| quantised_width(w) == Some(normed_width))))
+    .then_some(normed_width);
+    rmsnorm_grouped_rows_quant(
         cuda,
         &mut ss.normed,
         &ss.state,
@@ -523,38 +536,99 @@ pub(super) fn mix_read(
         hidden,
         streams,
         1,
+        normed_ready.map(|cols| QuantTarget {
+            xq: x_quant,
+            xs: x_scale,
+            cols,
+        }),
     )?;
-    matvec_selected(
-        cuda,
-        blas,
-        mode,
-        &mixer.down,
-        &mut ss.low,
-        &ss.normed,
-        bf16_act,
-        x_quant,
-        x_scale,
-    )?;
-    stream_mix_activation_rows(cuda, &mut ss.low, mixer.rank, streams, 1)?;
-    matvec_selected(
-        cuda, blas, mode, &mixer.up, &mut ss.up, &ss.low, bf16_act, x_quant, x_scale,
-    )?;
-    stream_mix_reduce_rows(cuda, out, &ss.up, &ss.normed, hidden, streams, 1)?;
     if let Some(inject_w) = &mixer.inject {
-        matvec_selected(
+        if !try_dp4a_group(
+            cuda,
+            mode,
+            &mut [(&mixer.down, &mut ss.low), (inject_w, &mut ss.inject)],
+            &ss.normed,
+            x_quant,
+            x_scale,
+            normed_ready,
+        )? {
+            matvec_selected_ready(
+                cuda,
+                blas,
+                mode,
+                &mixer.down,
+                &mut ss.low,
+                &ss.normed,
+                bf16_act,
+                x_quant,
+                x_scale,
+                normed_ready,
+            )?;
+            let inject_ready = normed_ready.or_else(|| {
+                (mode == Int8Decode::Fast && quantised_width(&mixer.down) == Some(normed_width))
+                    .then_some(normed_width)
+            });
+            matvec_selected_ready(
+                cuda,
+                blas,
+                mode,
+                inject_w,
+                &mut ss.inject,
+                &ss.normed,
+                bf16_act,
+                x_quant,
+                x_scale,
+                inject_ready,
+            )?;
+        }
+        stream_inject_weights_rows(cuda, &mut ss.inject, streams, 1)?;
+    } else {
+        matvec_selected_ready(
             cuda,
             blas,
             mode,
-            inject_w,
-            &mut ss.inject,
+            &mixer.down,
+            &mut ss.low,
             &ss.normed,
             bf16_act,
             x_quant,
             x_scale,
+            normed_ready,
         )?;
-        stream_inject_weights_rows(cuda, &mut ss.inject, streams, 1)?;
     }
-    Ok(())
+    let low_ready = (mode == Int8Decode::Fast && quantised_width(&mixer.up) == Some(mixer.rank))
+        .then_some(mixer.rank);
+    stream_mix_activation_rows_quant(
+        cuda,
+        &mut ss.low,
+        mixer.rank,
+        streams,
+        1,
+        low_ready.map(|cols| QuantTarget {
+            xq: x_quant,
+            xs: x_scale,
+            cols,
+        }),
+    )?;
+    matvec_selected_ready(
+        cuda, blas, mode, &mixer.up, &mut ss.up, &ss.low, bf16_act, x_quant, x_scale, low_ready,
+    )?;
+    let out_ready = (mode == Int8Decode::Fast && out_quant_cols == Some(hidden)).then_some(hidden);
+    stream_mix_reduce_rows_quant(
+        cuda,
+        out,
+        &ss.up,
+        &ss.normed,
+        hidden,
+        streams,
+        1,
+        out_ready.map(|cols| QuantTarget {
+            xq: x_quant,
+            xs: x_scale,
+            cols,
+        }),
+    )?;
+    Ok(out_ready)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -879,7 +953,7 @@ pub(super) fn run_stream_decoder_layers(
             )?;
         }
 
-        {
+        let attn_ready = {
             let _m = span!(
                 cuda,
                 Op::StreamMix,
@@ -902,11 +976,12 @@ pub(super) fn run_stream_decoder_layers(
                 &mut scratch.bf16_act,
                 &mut scratch.x_quant,
                 &mut scratch.x_scale,
-            )?;
-        }
+                attn_quantised_width(layer, int8_decode),
+            )?
+        };
 
         if let Some(conv) = &mut layer.short_conv {
-            run_shortconv(cuda, blas, scratch, conv, int8_decode, None)?;
+            run_shortconv(cuda, blas, scratch, conv, int8_decode, attn_ready)?;
         } else if let Some(dn) = &mut layer.delta_net {
             let _r = span!(
                 cuda,
@@ -914,7 +989,15 @@ pub(super) fn run_stream_decoder_layers(
                 Cost::traffic(0),
                 "L{index} delta_net [1 row]"
             );
-            run_delta_net(cuda, blas, scratch, dn, rms_epsilon, int8_decode)?;
+            run_delta_net(
+                cuda,
+                blas,
+                scratch,
+                dn,
+                rms_epsilon,
+                int8_decode,
+                attn_ready,
+            )?;
         } else {
             let attention = layer
                 .attention
@@ -934,17 +1017,18 @@ pub(super) fn run_stream_decoder_layers(
                 attn_logit_softcap,
                 attention.head_count,
                 int8_decode,
-                None,
+                attn_ready,
             )?;
         }
 
-        {
+        let ffn_ready = {
             let _m = span!(
                 cuda,
                 Op::StreamMix,
                 Cost::traffic(0),
                 "L{index} stream_mix_ffn"
             );
+            let ffn_quant_cols = ffn_quantised_width(layer, int8_decode);
             let ss = scratch
                 .streams
                 .as_mut()
@@ -970,8 +1054,9 @@ pub(super) fn run_stream_decoder_layers(
                 &mut scratch.bf16_act,
                 &mut scratch.x_quant,
                 &mut scratch.x_scale,
-            )?;
-        }
+                ffn_quant_cols,
+            )?
+        };
 
         let mut ran_routed = false;
         match &mut layer.ffn {
@@ -998,6 +1083,7 @@ pub(super) fn run_stream_decoder_layers(
                     Cost::traffic(0),
                     "L{index} routed_ffn [1 row]"
                 );
+                let pre_quant = ffn_ready.map(|_| (&scratch.x_quant, &scratch.x_scale));
                 routed.run_graphed(
                     cuda,
                     blas,
@@ -1005,6 +1091,7 @@ pub(super) fn run_stream_decoder_layers(
                     index,
                     &scratch.norm,
                     &mut scratch.proj,
+                    pre_quant,
                     Some(graphs),
                 )?;
                 ran_routed = true;
@@ -1019,7 +1106,7 @@ pub(super) fn run_stream_decoder_layers(
                 layer,
                 hidden,
                 int8_decode,
-                None,
+                ffn_ready,
                 Some(graphs),
             )?;
         }
@@ -1052,7 +1139,7 @@ pub(super) fn run_stream_decoder_layers(
         }
     }
 
-    {
+    let lm_ready = {
         let _m = span!(cuda, Op::StreamMix, Cost::traffic(0), "head_stream_mix");
         let ss = scratch
             .streams
@@ -1070,8 +1157,9 @@ pub(super) fn run_stream_decoder_layers(
             &mut scratch.bf16_act,
             &mut scratch.x_quant,
             &mut scratch.x_scale,
-        )?;
-    }
+            lm_head_quantised_width(output, int8_decode),
+        )?
+    };
 
     let _p = PhaseScope::new(cuda, super::Phase::LmHead);
     let _n = span!(
@@ -1080,7 +1168,7 @@ pub(super) fn run_stream_decoder_layers(
         super::cost::matvec(output),
         "lm_head [1x{hidden}->{vocab}]"
     );
-    matvec_selected(
+    matvec_selected_ready(
         cuda,
         blas,
         int8_decode,
@@ -1090,6 +1178,7 @@ pub(super) fn run_stream_decoder_layers(
         &mut scratch.bf16_act,
         &mut scratch.x_quant,
         &mut scratch.x_scale,
+        lm_ready,
     )?;
     let scale = super::branch_scale(lm_head_multiplier);
     if scale != 1.0 {
