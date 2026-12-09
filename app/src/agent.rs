@@ -492,11 +492,16 @@ pub(crate) mod tests {
                         spec_accepted: 0,
                     },
                 },
+                prompt_len: 5,
                 steps: reported_steps,
                 capped: step.capped,
             })
         }
 
+        fn set_sampler(&mut self, _sampler: mantle_decoding::sampler::Sampler) {}
+        fn prefill_logits(&mut self, _tokens: &[i32]) -> Result<(Vec<f32>, usize), String> {
+            Err("scripted turns do not support prefill_logits".to_string())
+        }
         fn reset(&mut self) {}
         fn context_limit(&self) -> usize {
             4096
@@ -518,6 +523,7 @@ pub(crate) mod tests {
             }),
             profile: None,
             tokenizer,
+            gen_defaults: mantle_decoding::gen_config::GenDefaults::default(),
             tok_cfg: tok_cfg.to_vec(),
             hf_cfg: Vec::new(),
             arch: "qwen3".to_string(),

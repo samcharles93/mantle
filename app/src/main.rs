@@ -39,6 +39,7 @@ mod paths;
 mod probe;
 mod probe_kl;
 mod quantize;
+mod serve;
 mod show;
 mod staged;
 mod style;
@@ -137,6 +138,8 @@ enum Commands {
     /// With a prompt, prints one answer. With none, a terminal opens a
     /// conversation and a pipe is read as the prompt.
     Run(Box<RunArgs>),
+    /// Serve models over an OpenAI-compatible HTTP/1.1 API
+    Serve(Box<serve::ServeArgs>),
     /// List the models, grouped by family
     #[command(name = "list-models", visible_alias = "ls", alias = "models")]
     ListModels(show::ListModelsArgs),
@@ -448,6 +451,10 @@ fn main() {
             let run_matches = matches.subcommand_matches("run").expect("run matches");
             run(*args, run_matches)
         }
+        Some(Commands::Serve(args)) => {
+            let serve_matches = matches.subcommand_matches("serve").expect("serve matches");
+            serve::run(*args, serve_matches)
+        }
         Some(Commands::Inspect(args)) => inspect::run(args),
         Some(Commands::Quantize(args)) => quantize::run(args).map_err(Into::into),
         Some(Commands::Probe(args)) => probe::run(args),
@@ -681,7 +688,7 @@ fn prompt_mode(
 }
 
 /// A seed for runs that did not set one.
-fn random_seed() -> i64 {
+pub(crate) fn random_seed() -> i64 {
     use std::hash::{BuildHasher, Hasher};
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
     hasher.write_u128(
@@ -1010,35 +1017,68 @@ fn video_frames(path: &Path) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>>
         .collect()
 }
 
+/// Sampling parameter overrides layered over a model's `generation_config`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SamplerOverrides {
+    pub temperature: Option<f32>,
+    pub top_k: Option<i32>,
+    pub top_p: Option<f32>,
+    pub min_p: Option<f32>,
+    pub repeat_penalty: Option<f32>,
+    pub seed: Option<i64>,
+}
+
+/// Builds sampler settings from per-request/CLI overrides, falling back to
+/// the model's `generation_config` and then built-in defaults.
+pub(crate) fn build_sampler_config(
+    overrides: SamplerOverrides,
+    gen_defaults: &GenDefaults,
+    default_seed: i64,
+) -> SamplerConfig {
+    SamplerConfig {
+        seed: overrides.seed.unwrap_or(default_seed),
+        temperature: overrides
+            .temperature
+            .or(gen_defaults.temperature.map(|v| v as f32))
+            .unwrap_or(0.8),
+        top_k: overrides
+            .top_k
+            .or(gen_defaults.top_k.map(|v| v as i32))
+            .unwrap_or(40),
+        top_p: overrides
+            .top_p
+            .or(gen_defaults.top_p.map(|v| v as f32))
+            .unwrap_or(0.95),
+        min_p: overrides.min_p.unwrap_or_default(),
+        repeat_penalty: overrides
+            .repeat_penalty
+            .or(gen_defaults.repetition_penalty.map(|v| v as f32))
+            .unwrap_or(1.1),
+        ..Default::default()
+    }
+}
+
 /// Builds the sampler settings from the flags (already merged with the config
 /// file), then the model's `generation_config`, then defaults.
+#[cfg(test)]
 fn sampler_config(
     cli: &RunArgs,
     cfg: &config::Config,
     gen_defaults: &GenDefaults,
     seed: i64,
 ) -> SamplerConfig {
-    SamplerConfig {
+    build_sampler_config(
+        SamplerOverrides {
+            temperature: cli.temperature,
+            top_k: cli.top_k,
+            top_p: cli.top_p,
+            min_p: cfg.min_p.map(|v| v as f32),
+            repeat_penalty: cli.repeat_penalty,
+            seed: Some(seed),
+        },
+        gen_defaults,
         seed,
-        temperature: cli
-            .temperature
-            .or(gen_defaults.temperature.map(|v| v as f32))
-            .unwrap_or(0.8),
-        top_k: cli
-            .top_k
-            .or(gen_defaults.top_k.map(|v| v as i32))
-            .unwrap_or(40),
-        top_p: cli
-            .top_p
-            .or(gen_defaults.top_p.map(|v| v as f32))
-            .unwrap_or(0.95),
-        min_p: cfg.min_p.map(|v| v as f32).unwrap_or_default(),
-        repeat_penalty: cli
-            .repeat_penalty
-            .or(gen_defaults.repetition_penalty.map(|v| v as f32))
-            .unwrap_or(1.1),
-        ..Default::default()
-    }
+    )
 }
 
 /// The loaded model and the backend it runs on.
@@ -1289,7 +1329,7 @@ fn render_prompt(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_messages_prompt(
+pub(crate) fn render_messages_prompt(
     messages: &[Message],
     tools: &[Value],
     fallback_prompt: &str,
@@ -1358,10 +1398,10 @@ fn render_messages_prompt(
 }
 
 /// A rendered prompt and the tags used to display the reply.
-struct RenderedPrompt {
-    text: String,
-    warning: Option<String>,
-    display: mantle_app::template::DisplayTags,
+pub(crate) struct RenderedPrompt {
+    pub(crate) text: String,
+    pub(crate) warning: Option<String>,
+    pub(crate) display: mantle_app::template::DisplayTags,
 }
 
 /// Builds the user message: the prompt alone, or one block per media item

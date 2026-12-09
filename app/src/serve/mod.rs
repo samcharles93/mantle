@@ -1,0 +1,1362 @@
+//! `mantle serve`: OpenAI-compatible HTTP/1.1 inference server.
+
+pub(crate) mod chat;
+pub(crate) mod decide;
+pub(crate) mod error;
+pub(crate) mod models;
+pub(crate) mod responses;
+pub(crate) mod slots;
+pub(crate) mod store;
+pub(crate) mod wire;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{DefaultBodyLimit, State};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use clap::{ArgMatches, Args};
+use serde::Serialize;
+
+use crate::turn::ServeLoadOpts;
+use crate::{config, paths, style, verify};
+
+use self::models::{ModelCatalog, ResolvedModel};
+use self::slots::{ProductionLoader, SlotPool, SlotPoolConfig, SlotStatusSnapshot};
+use self::store::ResponseStore;
+
+/// Maximum accepted HTTP request body size (`2 MiB`).
+pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Arguments for `mantle serve`.
+#[derive(Clone, Args, Debug)]
+pub(crate) struct ServeArgs {
+    /// Bind address
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+
+    /// Listen port
+    #[arg(long, default_value_t = 8080)]
+    pub port: u16,
+
+    /// Directory of .mcf models (falls back to MANTLE_MODELS_DIR / config.yaml)
+    #[arg(long = "models-path", alias = "path", env = "MANTLE_MODELS_DIR")]
+    pub models_path: Option<String>,
+
+    /// Preload this model into the Main Slot at startup
+    #[arg(short = 'm', long = "model", value_name = "NAME")]
+    pub model: Option<String>,
+
+    /// Main Slot backend: auto|cpu|cuda
+    #[arg(
+        long = "backend",
+        env = "MANTLE_BACKEND",
+        default_value = "auto",
+        value_parser = ["auto", "cpu", "cuda"]
+    )]
+    pub backend: String,
+
+    /// KV cache precision (defaults to f16 on CUDA, f32 on CPU)
+    #[arg(long = "cache-type", value_parser = ["f32", "f16", "q8"])]
+    pub cache_type: Option<String>,
+
+    /// Context limit in tokens (unset fits to available VRAM/RAM)
+    #[arg(
+        short = 'c',
+        long = "max-context",
+        visible_aliases = ["max-ctx", "ctx"],
+        env = "MANTLE_MAX_CONTEXT"
+    )]
+    pub max_context: Option<usize>,
+
+    /// Pin a small model in the dedicated Decide Slot (never evicted)
+    #[arg(long = "decide-model", value_name = "NAME")]
+    pub decide_model: Option<String>,
+
+    /// Decide Slot backend: auto|cpu|cuda
+    #[arg(
+        long = "decide-backend",
+        default_value = "auto",
+        value_parser = ["auto", "cpu", "cuda"]
+    )]
+    pub decide_backend: String,
+
+    /// Decide Slot context limit
+    #[arg(long = "decide-context", default_value_t = 2048)]
+    pub decide_context: usize,
+
+    /// Unload Main Slot after N idle seconds; 0 disables
+    #[arg(long = "idle-unload", default_value_t = 0)]
+    pub idle_unload: u64,
+
+    /// Max stored responses in memory
+    #[arg(long = "max-responses", default_value_t = 256)]
+    pub max_responses: usize,
+
+    /// Max queued requests per slot before returning 429
+    #[arg(long = "queue-limit", default_value_t = 16)]
+    pub queue_limit: usize,
+
+    /// Integrity verification policy on load: auto|fast|full|off
+    #[arg(
+        long = "verify",
+        env = "MANTLE_VERIFY",
+        default_value = "auto",
+        value_parser = ["auto", "fast", "full", "off"]
+    )]
+    pub verify: String,
+
+    /// Optional Ed25519 public key (path or hex) for signature enforcement
+    #[arg(long = "verify-key", env = "MANTLE_VERIFY_KEY")]
+    pub verify_key: Option<String>,
+}
+
+/// Shared application state cloned into Axum handlers.
+#[derive(Clone)]
+pub(crate) struct ServeState {
+    pub catalog: Arc<ModelCatalog>,
+    pub slots: Arc<SlotPool>,
+    pub store: Arc<ResponseStore>,
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    slots: SlotStatusSnapshot,
+}
+
+async fn healthz(State(state): State<ServeState>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok",
+        slots: state.slots.snapshot(),
+    })
+}
+
+/// Builds the Axum router with all serving routes and the `2 MiB` body cap.
+pub(crate) fn router(state: ServeState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/v1/models", get(models::list_models))
+        .route("/v1/responses", post(responses::create_response))
+        .route(
+            "/v1/responses/{id}",
+            get(responses::get_response).delete(responses::delete_response),
+        )
+        .route("/v1/chat/completions", post(chat::create_chat_completion))
+        .route("/v1/decisions", post(decide::create_decision))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .with_state(state)
+}
+
+/// Entrypoint for `mantle serve`.
+pub(crate) fn run(
+    mut args: ServeArgs,
+    matches: &ArgMatches,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = config::load_config();
+    if !cfg.models_dir.is_empty() && !config::was_set(matches, "models_path") {
+        args.models_path = Some(cfg.models_dir.clone());
+    }
+    if !cfg.backend.is_empty() && !config::was_set(matches, "backend") {
+        args.backend = cfg.backend.clone();
+    }
+    if args.queue_limit == 0 {
+        return Err(paths::Usage("--queue-limit must be at least 1".to_string()).into());
+    }
+    verify::VerifyPolicy::parse(&args.verify).map_err(paths::Usage)?;
+
+    let addr: SocketAddr = format!("{}:{}", args.host, args.port)
+        .parse()
+        .map_err(|err| {
+            paths::Usage(format!(
+                "invalid bind address {}:{}: {err}",
+                args.host, args.port
+            ))
+        })?;
+
+    let models_dir = paths::models_dir(args.models_path.as_deref(), &cfg.models_dir);
+    let mut catalog = ModelCatalog::new(models_dir.clone());
+
+    let decide_model = match args.decide_model.as_deref() {
+        Some(name) => {
+            let path = slots::resolve_startup_path(name, models_dir.clone())?;
+            let id = catalog.register_startup_model(&path);
+            Some(ResolvedModel { id, path })
+        }
+        None => None,
+    };
+    let preload_model = match args.model.as_deref() {
+        Some(name) => {
+            let path = slots::resolve_startup_path(name, models_dir)?;
+            let id = catalog.register_startup_model(&path);
+            Some(ResolvedModel { id, path })
+        }
+        None => None,
+    };
+
+    // Unset `--cache-type` uses `"f32"`, which maps to f16 on CUDA and f32 on CPU.
+    let cache_type = args.cache_type.unwrap_or_else(|| "f32".to_string());
+    let main_opts = ServeLoadOpts {
+        backend: args.backend,
+        cache_type: cache_type.clone(),
+        max_context: args.max_context,
+        verify: args.verify.clone(),
+        verify_key: args.verify_key.clone(),
+    };
+    let decide_opts = decide_model.as_ref().map(|_| ServeLoadOpts {
+        backend: args.decide_backend,
+        cache_type,
+        max_context: Some(args.decide_context),
+        verify: args.verify,
+        verify_key: args.verify_key,
+    });
+    let idle_unload = (args.idle_unload > 0).then(|| Duration::from_secs(args.idle_unload));
+
+    let catalog = Arc::new(catalog);
+    let slots = Arc::new(SlotPool::start(
+        SlotPoolConfig {
+            main_opts,
+            preload_model,
+            decide_opts,
+            decide_model,
+            idle_unload,
+            queue_limit: args.queue_limit,
+        },
+        Arc::clone(&catalog),
+        Arc::new(ProductionLoader),
+    )?);
+    let store = Arc::new(ResponseStore::new(args.max_responses));
+
+    let state = ServeState {
+        catalog,
+        slots: Arc::clone(&slots),
+        store,
+    };
+    let app = router(state);
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let bound = listener.local_addr()?;
+        style::notice(&format!("mantle serve listening on http://{bound}"));
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await?;
+        Ok::<(), std::io::Error>(())
+    });
+
+    slots.shutdown();
+    result.map_err(Into::into)
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::path::PathBuf;
+    use std::sync::Barrier;
+    use std::sync::atomic::Ordering;
+
+    use mantle_app::template::{ToolCall, ToolCallFunction, Value};
+    use serde_json::json;
+
+    use super::slots::tests::{LifecycleEvent, MockLoader};
+    use super::*;
+
+    struct TestServer {
+        dir: PathBuf,
+        addr: SocketAddr,
+        state: ServeState,
+        stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        join: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    impl TestServer {
+        async fn start(tag: &str, loader: Arc<MockLoader>, queue_limit: usize) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("mantle-serve-http-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            std::fs::write(dir.join("gemma-3-270m-it.k4.mcf"), b"stub").expect("write");
+            std::fs::write(dir.join("granite-4.2-3b.k4.mcf"), b"stub").expect("write");
+            let catalog = Arc::new(ModelCatalog::new(Some(dir.clone())));
+            let opts = ServeLoadOpts {
+                backend: "cpu".to_string(),
+                cache_type: "f32".to_string(),
+                max_context: Some(2048),
+                verify: "off".to_string(),
+                verify_key: None,
+            };
+            let slots = Arc::new(
+                SlotPool::start(
+                    SlotPoolConfig {
+                        main_opts: opts.clone(),
+                        preload_model: Some(catalog.resolve("granite-4.2-3b.k4").unwrap()),
+                        decide_opts: Some(opts),
+                        decide_model: Some(catalog.resolve("gemma-3-270m-it.k4").unwrap()),
+                        idle_unload: None,
+                        queue_limit,
+                    },
+                    Arc::clone(&catalog),
+                    Arc::clone(&loader) as Arc<dyn slots::SlotLoader>,
+                )
+                .expect("start slots"),
+            );
+            let store = Arc::new(ResponseStore::new(16));
+            let state = ServeState {
+                catalog,
+                slots,
+                store,
+            };
+            let app = router(state.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let join = tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = stop_rx.await;
+                    })
+                    .await
+                    .expect("serve");
+            });
+            Self {
+                dir,
+                addr,
+                state,
+                stop_tx: Some(stop_tx),
+                join: Some(join),
+            }
+        }
+
+        async fn shutdown(mut self) {
+            if let Some(tx) = self.stop_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(join) = self.join.take() {
+                join.await.expect("server join");
+            }
+            self.state.slots.shutdown();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn run_async<F: std::future::Future<Output = ()>>(fut: F) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        runtime.block_on(fut);
+    }
+
+    struct RawHttpResponse {
+        status: u16,
+        headers: BTreeMap<String, String>,
+        body: String,
+    }
+
+    fn decode_chunked(raw: &str) -> String {
+        let mut out = String::new();
+        let mut rest = raw;
+        while let Some((size_line, after_size)) = rest.split_once("\r\n") {
+            let hex = size_line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(hex, 16).unwrap_or(0);
+            if size == 0 {
+                break;
+            }
+            if after_size.len() < size {
+                out.push_str(after_size);
+                break;
+            }
+            out.push_str(&after_size[..size]);
+            rest = after_size[size..].strip_prefix("\r\n").unwrap_or("");
+        }
+        out
+    }
+
+    fn http_request(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> RawHttpResponse {
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        let payload = body.map(|v| v.to_string()).unwrap_or_default();
+        let req = if body.is_some() {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+        } else {
+            format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        };
+        stream.write_all(req.as_bytes()).expect("write");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("read");
+        let text = String::from_utf8(raw).expect("utf8");
+        let (head, raw_body) = text.split_once("\r\n\r\n").expect("http response split");
+        let mut lines = head.lines();
+        let status: u16 = lines
+            .next()
+            .expect("status line")
+            .split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .expect("u16");
+        let mut headers = BTreeMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let body = if headers
+            .get("transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        {
+            decode_chunked(raw_body)
+        } else {
+            raw_body.to_string()
+        };
+        RawHttpResponse {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    async fn req_json(
+        addr: SocketAddr,
+        method: &'static str,
+        path: String,
+        body: Option<serde_json::Value>,
+    ) -> (u16, BTreeMap<String, String>, serde_json::Value) {
+        tokio::task::spawn_blocking(move || {
+            let resp = http_request(addr, method, &path, body.as_ref());
+            let json: serde_json::Value = serde_json::from_str(&resp.body).unwrap_or_else(|e| {
+                panic!(
+                    "expected JSON (status {}): {e}\nbody={}",
+                    resp.status, resp.body
+                )
+            });
+            (resp.status, resp.headers, json)
+        })
+        .await
+        .expect("http join")
+    }
+
+    async fn req_raw(
+        addr: SocketAddr,
+        method: &'static str,
+        path: String,
+        body: Option<serde_json::Value>,
+    ) -> RawHttpResponse {
+        tokio::task::spawn_blocking(move || http_request(addr, method, &path, body.as_ref()))
+            .await
+            .expect("http join")
+    }
+
+    fn parse_sse_frames(body: &str) -> Vec<(Option<String>, String)> {
+        let mut frames = Vec::new();
+        for block in body.split("\n\n") {
+            let mut event = None;
+            let mut data_lines = Vec::new();
+            for line in block.lines() {
+                if let Some(ev) = line.strip_prefix("event:") {
+                    event = Some(ev.trim().to_string());
+                } else if let Some(d) = line.strip_prefix("data:") {
+                    data_lines.push(d.trim().to_string());
+                }
+            }
+            if !data_lines.is_empty() {
+                frames.push((event, data_lines.join("\n")));
+            }
+        }
+        frames
+    }
+
+    fn sample_tool_call() -> ToolCall {
+        ToolCall {
+            id: "call_weather_1".to_string(),
+            call_type: "function".to_string(),
+            function: ToolCallFunction {
+                name: "get_weather".to_string(),
+                arguments: Some(Value::Object(BTreeMap::from([(
+                    "city".to_string(),
+                    Value::String("Sydney".to_string()),
+                )]))),
+            },
+        }
+    }
+
+    #[test]
+    fn healthz_and_models_endpoints_report_live_slots_and_modalities() {
+        run_async(async {
+            let server = TestServer::start("endpoints", Arc::new(MockLoader::new()), 4).await;
+
+            let (health_status, _, health) =
+                req_json(server.addr, "GET", "/healthz".to_string(), None).await;
+            assert_eq!(health_status, 200);
+            assert_eq!(health["status"], "ok");
+            assert_eq!(health["slots"]["main"]["model"], "granite-4.2-3b.k4");
+            assert_eq!(health["slots"]["decide"]["model"], "gemma-3-270m-it.k4");
+
+            let (models_status, _, models) =
+                req_json(server.addr, "GET", "/v1/models".to_string(), None).await;
+            assert_eq!(models_status, 200);
+            assert_eq!(models["object"], "list");
+            let data = models["data"].as_array().expect("data array");
+            assert_eq!(data.len(), 2);
+            assert_eq!(data[0]["id"], "gemma-3-270m-it.k4");
+            assert_eq!(
+                data[0]["architecture"]["output_modalities"],
+                json!(["text", "decisions"])
+            );
+            assert_eq!(data[0]["mantle"]["slot"], "decide");
+            assert_eq!(data[0]["mantle"]["backend"], "mock");
+            assert_eq!(data[1]["id"], "granite-4.2-3b.k4");
+            assert_eq!(data[1]["mantle"]["slot"], "main");
+
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn unsafe_model_names_are_rejected_with_400_across_all_endpoints() {
+        run_async(async {
+            let server = TestServer::start("unsafe-models", Arc::new(MockLoader::new()), 4).await;
+            for bad in ["../foo", "/etc/passwd", "a\\b"] {
+                let (st, _, body) = req_json(
+                    server.addr,
+                    "POST",
+                    "/v1/responses".to_string(),
+                    Some(json!({ "model": bad, "input": "hi" })),
+                )
+                .await;
+                assert_eq!(st, 400, "responses {bad}");
+                assert_eq!(body["error"]["code"], "invalid_model_id");
+
+                let (st, _, body) = req_json(
+                    server.addr,
+                    "POST",
+                    "/v1/chat/completions".to_string(),
+                    Some(json!({
+                        "model": bad,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })),
+                )
+                .await;
+                assert_eq!(st, 400, "chat {bad}");
+                assert_eq!(body["error"]["code"], "invalid_model_id");
+
+                let (st, _, body) = req_json(
+                    server.addr,
+                    "POST",
+                    "/v1/decisions".to_string(),
+                    Some(json!({
+                        "model": bad,
+                        "input": "evidence",
+                        "questions": [{ "name": "q", "type": "predicate", "instructions": "yes?" }]
+                    })),
+                )
+                .await;
+                assert_eq!(st, 400, "decisions {bad}");
+                assert_eq!(body["error"]["code"], "invalid_model_id");
+            }
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn responses_non_streaming_chaining_store_delete_and_validation() {
+        run_async(async {
+            let loader = Arc::new(MockLoader::new());
+            loader.profile.lock().unwrap().tool_calls = vec![sample_tool_call()];
+            let server = TestServer::start("resp-chain", Arc::clone(&loader), 4).await;
+
+            // Turn 1: stored with reasoning + message + tool call.
+            let (st, _, r1) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "instructions": "Be brief.",
+                    "input": "Weather in Sydney?",
+                    "tools": [{
+                        "type": "function",
+                        "name": "get_weather",
+                        "description": "Weather lookup",
+                        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+                    }],
+                    "tool_choice": "auto",
+                    "reasoning": { "effort": "low" }
+                })),
+            )
+            .await;
+            assert_eq!(st, 200);
+            let id1 = r1["id"].as_str().expect("id1").to_string();
+            assert!(id1.starts_with("resp_"));
+            assert_eq!(r1["object"], "response");
+            assert_eq!(r1["status"], "completed");
+            assert_eq!(r1["model"], "granite-4.2-3b.k4");
+            assert!(r1["previous_response_id"].is_null());
+            let out1 = r1["output"].as_array().expect("output");
+            assert_eq!(out1[0]["type"], "reasoning");
+            assert_eq!(out1[1]["type"], "message");
+            assert_eq!(out1[2]["type"], "function_call");
+            assert_eq!(out1[2]["call_id"], "call_weather_1");
+            assert_eq!(out1[2]["name"], "get_weather");
+            assert_eq!(r1["mantle"]["backend"], "mock");
+
+            // GET retrieves stored response.
+            let (st, _, fetched) =
+                req_json(server.addr, "GET", format!("/v1/responses/{id1}"), None).await;
+            assert_eq!(st, 200);
+            assert_eq!(fetched["id"], id1);
+
+            // Turn 2: chain with previous_response_id + function_call_output + effort=none.
+            loader.profile.lock().unwrap().tool_calls.clear();
+            let (st, _, r2) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "previous_response_id": id1,
+                    "input": [{
+                        "type": "function_call_output",
+                        "call_id": "call_weather_1",
+                        "output": "{\"temp_c\": 21}"
+                    }],
+                    "reasoning": { "effort": "none" }
+                })),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert_eq!(r2["previous_response_id"], id1);
+            assert!(
+                r2["usage"]["input_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap()
+                    > 0,
+                "expected KV prefix reuse on chained turn: {r2}"
+            );
+
+            // Inspect recorded job 2: resolved tool name and disabled thinking.
+            {
+                let jobs = loader.recorded_jobs.lock().unwrap();
+                let job2 = &jobs[1];
+                assert!(job2.disable_thinking);
+                let tool_msg = job2.messages.last().expect("tool msg");
+                assert_eq!(tool_msg.role, "tool");
+                assert_eq!(tool_msg.tool_call_id, "call_weather_1");
+                assert_eq!(tool_msg.name, "get_weather");
+            }
+
+            // store: false omits persistence.
+            let (st, _, r_ephemeral) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "input": "ephemeral",
+                    "store": false
+                })),
+            )
+            .await;
+            assert_eq!(st, 200);
+            let ephemeral_id = r_ephemeral["id"].as_str().unwrap().to_string();
+            let (st, _, _) = req_json(
+                server.addr,
+                "GET",
+                format!("/v1/responses/{ephemeral_id}"),
+                None,
+            )
+            .await;
+            assert_eq!(st, 404);
+
+            // DELETE removes id1; subsequent GET, DELETE, and previous_response_id return 404.
+            let (st, _, del) =
+                req_json(server.addr, "DELETE", format!("/v1/responses/{id1}"), None).await;
+            assert_eq!(st, 200);
+            assert_eq!(del["deleted"], true);
+
+            let (st, _, _) =
+                req_json(server.addr, "GET", format!("/v1/responses/{id1}"), None).await;
+            assert_eq!(st, 404);
+
+            let (st, _, prev_err) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "previous_response_id": id1,
+                    "input": "after delete"
+                })),
+            )
+            .await;
+            assert_eq!(st, 404);
+            assert_eq!(prev_err["error"]["code"], "previous_response_not_found");
+
+            // Unsupported media items rejected with 400 unsupported_media.
+            for media_item in [
+                json!({"role": "user", "content": [{"type": "input_image", "image_url": "https://example.com/a.png"}]}),
+                json!({"type": "input_audio", "data": "abc"}),
+                json!({"type": "input_file", "file_id": "f1"}),
+            ] {
+                let (st, _, err) = req_json(
+                    server.addr,
+                    "POST",
+                    "/v1/responses".to_string(),
+                    Some(json!({ "model": "granite-4.2-3b.k4", "input": [media_item] })),
+                )
+                .await;
+                assert_eq!(st, 400);
+                assert_eq!(err["error"]["code"], "unsupported_media");
+            }
+
+            // Stateless full-history replay (reasoning + message + function_call + function_call_output).
+            let (st, _, r_replay) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "instructions": "You are helpful.",
+                    "input": [
+                        { "role": "user", "content": [{ "type": "input_text", "text": "Weather?" }] },
+                        { "type": "reasoning", "summary": [{ "type": "summary_text", "text": "need tool" }] },
+                        { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Checking." }] },
+                        { "type": "function_call", "call_id": "call_r1", "name": "get_weather", "arguments": "{\"city\":\"Sydney\"}" },
+                        { "type": "function_call_output", "call_id": "call_r1", "output": "{\"temp_c\": 22}" }
+                    ],
+                    "store": false
+                })),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert_eq!(r_replay["status"], "completed");
+            {
+                let jobs = loader.recorded_jobs.lock().unwrap();
+                let replay_job = jobs.last().expect("replay job");
+                assert_eq!(replay_job.messages.len(), 4);
+                assert_eq!(replay_job.messages[0].role, "system");
+                assert_eq!(replay_job.messages[1].role, "user");
+                assert_eq!(replay_job.messages[2].role, "assistant");
+                assert_eq!(
+                    replay_job.messages[2].reasoning_content.as_deref(),
+                    Some("need tool")
+                );
+                assert_eq!(replay_job.messages[2].tool_calls.len(), 1);
+                assert_eq!(replay_job.messages[3].role, "tool");
+                assert_eq!(replay_job.messages[3].name, "get_weather");
+            }
+
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn responses_streaming_sse_events_and_post_stream_store() {
+        run_async(async {
+            let loader = Arc::new(MockLoader::new());
+            loader.profile.lock().unwrap().tool_calls = vec![sample_tool_call()];
+            let server = TestServer::start("resp-sse", Arc::clone(&loader), 4).await;
+
+            let raw = req_raw(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "input": "stream weather",
+                    "stream": true,
+                    "store": true
+                })),
+            )
+            .await;
+            assert_eq!(raw.status, 200);
+            let frames = parse_sse_frames(&raw.body);
+            let names: Vec<Option<&str>> = frames.iter().map(|(e, _)| e.as_deref()).collect();
+            assert_eq!(
+                names,
+                vec![
+                    Some("response.created"),
+                    Some("response.output_item.added"),
+                    Some("response.reasoning_text.delta"),
+                    Some("response.output_item.done"),
+                    Some("response.output_item.added"),
+                    Some("response.output_text.delta"),
+                    Some("response.output_item.done"),
+                    Some("response.output_item.added"),
+                    Some("response.function_call_arguments.delta"),
+                    Some("response.function_call_arguments.done"),
+                    Some("response.output_item.done"),
+                    Some("response.completed"),
+                ]
+            );
+
+            let completed: serde_json::Value =
+                serde_json::from_str(&frames.last().unwrap().1).expect("completed json");
+            let resp_id = completed["response"]["id"].as_str().unwrap().to_string();
+            assert_eq!(completed["response"]["status"], "completed");
+
+            // Stored after stream finished.
+            let (st, _, stored) =
+                req_json(server.addr, "GET", format!("/v1/responses/{resp_id}"), None).await;
+            assert_eq!(st, 200);
+            assert_eq!(stored["id"], resp_id);
+
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn chat_completions_non_streaming_and_streaming_wire_contract() {
+        run_async(async {
+            let loader = Arc::new(MockLoader::new());
+            {
+                let mut profile = loader.profile.lock().unwrap();
+                profile.reasoning_chunks = Vec::new();
+                profile.text_chunks = vec!["Hello there.".to_string()];
+                profile.tool_calls = Vec::new();
+            }
+            let server = TestServer::start("chat-wire", Arc::clone(&loader), 4).await;
+
+            // Non-streaming without reasoning/tool calls omits those fields.
+            let (st, _, resp) = req_json(
+                server.addr,
+                "POST",
+                "/v1/chat/completions".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "messages": [
+                        {"role": "developer", "content": "Be helpful."},
+                        {"role": "user", "content": [{"type": "text", "text": "Hi"}]}
+                    ],
+                    "reasoning_effort": "none",
+                    "max_completion_tokens": 64
+                })),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert!(resp["id"].as_str().unwrap().starts_with("chatcmpl_"));
+            assert_eq!(resp["object"], "chat.completion");
+            assert_eq!(resp["choices"][0]["message"]["role"], "assistant");
+            assert_eq!(resp["choices"][0]["message"]["content"], "Hello there.");
+            assert!(
+                resp["choices"][0]["message"]
+                    .get("reasoning_content")
+                    .is_none()
+            );
+            assert!(resp["choices"][0]["message"].get("tool_calls").is_none());
+            assert_eq!(resp["choices"][0]["finish_reason"], "stop");
+            assert_eq!(resp["mantle"]["backend"], "mock");
+
+            // Verify developer mapped to system and reasoning_effort=none disabled thinking.
+            {
+                let jobs = loader.recorded_jobs.lock().unwrap();
+                assert_eq!(jobs[0].messages[0].role, "system");
+                assert!(jobs[0].disable_thinking);
+                assert_eq!(jobs[0].max_output_tokens, Some(64));
+            }
+
+            // Streaming with reasoning, text, tool calls, and include_usage: true.
+            {
+                let mut profile = loader.profile.lock().unwrap();
+                profile.reasoning_chunks = vec!["plan".to_string()];
+                profile.text_chunks = vec!["Calling tool.".to_string()];
+                profile.tool_calls = vec![sample_tool_call()];
+            }
+            let raw = req_raw(
+                server.addr,
+                "POST",
+                "/v1/chat/completions".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "messages": [
+                        {"role": "developer", "content": "Be helpful."},
+                        {"role": "user", "content": "Hi"},
+                        {"role": "assistant", "content": "Hello there."},
+                        {"role": "user", "content": "Check Sydney weather."}
+                    ],
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "description": "Weather lookup",
+                            "parameters": {"type": "object"}
+                        }
+                    }],
+                    "stream": true,
+                    "stream_options": { "include_usage": true }
+                })),
+            )
+            .await;
+            assert_eq!(raw.status, 200);
+            let frames = parse_sse_frames(&raw.body);
+            assert_eq!(frames.last().unwrap().1, "[DONE]");
+
+            let chunks: Vec<serde_json::Value> = frames[..frames.len() - 1]
+                .iter()
+                .map(|(_, data)| serde_json::from_str(data).expect("chunk json"))
+                .collect();
+            assert_eq!(chunks[0]["object"], "chat.completion.chunk");
+            assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+            assert_eq!(
+                chunks[1]["choices"][0]["delta"]["reasoning_content"],
+                "plan"
+            );
+            assert_eq!(chunks[2]["choices"][0]["delta"]["content"], "Calling tool.");
+            assert_eq!(
+                chunks[3]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
+                "get_weather"
+            );
+            assert_eq!(chunks[4]["choices"][0]["finish_reason"], "tool_calls");
+            let usage_chunk = chunks.last().unwrap();
+            assert_eq!(usage_chunk["choices"].as_array().unwrap().len(), 0);
+            assert!(
+                usage_chunk["usage"]["prompt_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap()
+                    > 0,
+                "multi-turn chat completions should report cached_tokens"
+            );
+            assert_eq!(
+                usage_chunk["usage"]["completion_tokens_details"]["reasoning_tokens"],
+                1
+            );
+
+            // Unsupported media rejected with 400 unsupported_media.
+            let (st, _, err) = req_json(
+                server.addr,
+                "POST",
+                "/v1/chat/completions".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "messages": [{
+                        "role": "user",
+                        "content": [{"type": "image_url", "image_url": {"url": "https://example.com/x.png"}}]
+                    }]
+                })),
+            )
+            .await;
+            assert_eq!(st, 400);
+            assert_eq!(err["error"]["code"], "unsupported_media");
+
+            // Non-streaming with stop_reason = "length" reports finish_reason = "length".
+            {
+                let mut profile = loader.profile.lock().unwrap();
+                profile.reasoning_chunks = Vec::new();
+                profile.text_chunks = vec!["cut off".to_string()];
+                profile.tool_calls = Vec::new();
+                profile.stop_reason = "length";
+            }
+            let (st, _, len_resp) = req_json(
+                server.addr,
+                "POST",
+                "/v1/chat/completions".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "messages": [{"role": "user", "content": "count forever"}],
+                    "max_tokens": 4
+                })),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert_eq!(len_resp["choices"][0]["finish_reason"], "length");
+
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn disconnect_cancels_streaming_responses_and_chat_completions() {
+        for (tag, path, body) in [
+            (
+                "cancel-resp",
+                "/v1/responses",
+                json!({"model": "granite-4.2-3b.k4", "input": "hi", "stream": true}),
+            ),
+            (
+                "cancel-chat",
+                "/v1/chat/completions",
+                json!({"model": "granite-4.2-3b.k4", "messages": [{"role": "user", "content": "hi"}], "stream": true}),
+            ),
+        ] {
+            run_async(async {
+                let gate = Arc::new(Barrier::new(2));
+                let loader = Arc::new(MockLoader {
+                    gate: Some(Arc::clone(&gate)),
+                    ..MockLoader::new()
+                });
+                let saw_cancel = Arc::clone(&loader.saw_cancel);
+                let server = TestServer::start(tag, Arc::clone(&loader), 4).await;
+                let addr = server.addr;
+                let payload = body.to_string();
+
+                tokio::task::spawn_blocking(move || {
+                    let mut stream = TcpStream::connect(addr).expect("connect");
+                    let req = format!(
+                        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    stream.write_all(req.as_bytes()).expect("write");
+                    // Read until headers + first SSE line arrive so worker has entered execute_generate.
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let n = reader.read_line(&mut line).expect("read line");
+                        assert!(n > 0, "unexpected EOF before SSE data");
+                        if line.starts_with("data:") {
+                            break;
+                        }
+                    }
+                    // Drop the TCP stream before releasing the barrier so Axum tears down the SSE stream.
+                    drop(reader);
+                    gate.wait();
+                })
+                .await
+                .expect("client task");
+
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while !saw_cancel.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(
+                    saw_cancel.load(Ordering::Relaxed),
+                    "expected disconnect on {path} to flip cancel AtomicBool"
+                );
+                server.shutdown().await;
+            });
+        }
+    }
+
+    #[test]
+    fn decisions_predicate_choice_bool_vs_string_score_and_validation() {
+        run_async(async {
+            let loader = Arc::new(MockLoader::new());
+            loader.profile.lock().unwrap().decide_logits = vec![
+                vec![3.0_f32, 1.0_f32],          // predicate
+                vec![2.5_f32, 1.0_f32, 0.0_f32], // choice: bool(true) wins over string("true")
+                vec![0.0_f32, 1.0_f32, 2.0_f32], // score: 3 levels
+            ];
+            let server = TestServer::start("decisions", Arc::clone(&loader), 4).await;
+
+            let (st, _, resp) = req_json(
+                server.addr,
+                "POST",
+                "/v1/decisions".to_string(),
+                Some(json!({
+                    "model": "default",
+                    "input": "Customer invoice #4421 was charged twice.",
+                    "questions": [
+                        {
+                            "name": "needs_human",
+                            "type": "predicate",
+                            "instructions": "Does this require manual billing intervention?"
+                        },
+                        {
+                            "name": "flag_or_label",
+                            "type": "choice",
+                            "instructions": "Select boolean true vs string true vs false.",
+                            "choices": [
+                                { "value": true, "description": "JSON boolean true" },
+                                { "value": "true", "description": "JSON string true" },
+                                { "value": "false", "description": "JSON string false" }
+                            ]
+                        },
+                        {
+                            "name": "urgency",
+                            "type": "score",
+                            "instructions": "Rate response urgency.",
+                            "levels": [
+                                { "label": "low" },
+                                { "label": "medium" },
+                                { "label": "high" }
+                            ]
+                        }
+                    ]
+                })),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert_eq!(resp["model"], "gemma-3-270m-it.k4");
+            assert_eq!(resp["mantle"]["slot"], "decide");
+            assert_eq!(resp["usage"]["output_tokens"], 0);
+            assert!(
+                resp["usage"]["input_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap()
+                    > 0
+            );
+
+            let answers = resp["answers"].as_array().expect("answers");
+            assert_eq!(answers.len(), 3);
+
+            // Exact f64 softmax for predicate [3.0, 1.0].
+            let exp_p_yes = 1.0_f64 / (1.0_f64 + (-2.0_f64).exp());
+            assert_eq!(answers[0]["name"], "needs_human");
+            assert_eq!(answers[0]["type"], "predicate");
+            assert!((answers[0]["probability"].as_f64().unwrap() - exp_p_yes).abs() < 1e-12);
+            assert!((answers[0]["confidence"].as_f64().unwrap() - exp_p_yes).abs() < 1e-12);
+
+            // Choice preserves exact bool(true) vs string("true") distinction.
+            assert_eq!(answers[1]["name"], "flag_or_label");
+            assert_eq!(answers[1]["choice"].as_bool(), Some(true));
+            let cprobs = answers[1]["probabilities"].as_array().unwrap();
+            assert_eq!(cprobs[0]["value"].as_bool(), Some(true));
+            assert_eq!(cprobs[1]["value"].as_str(), Some("true"));
+            assert_eq!(cprobs[2]["value"].as_str(), Some("false"));
+            let c_sum: f64 = cprobs
+                .iter()
+                .map(|p| p["probability"].as_f64().unwrap())
+                .sum();
+            assert!((c_sum - 1.0).abs() < 1e-12);
+
+            // Now flip logits so string("true") wins over bool(true).
+            loader.profile.lock().unwrap().decide_logits = vec![vec![0.5_f32, 3.0_f32]];
+            let (st, _, resp_str) = req_json(
+                server.addr,
+                "POST",
+                "/v1/decisions".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "input": [{"role": "user", "content": [{"type": "input_text", "text": "evidence"}]}],
+                    "questions": [{
+                        "name": "kind",
+                        "type": "choice",
+                        "instructions": "Pick one.",
+                        "choices": [{ "value": true }, { "value": "true" }]
+                    }]
+                })),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert_eq!(resp_str["mantle"]["slot"], "main");
+            assert_eq!(resp_str["answers"][0]["choice"].as_str(), Some("true"));
+
+            // Exact f64 softmax for score [0.0, 1.0, 2.0] with 3 levels.
+            let z0 = 0.0_f64.exp();
+            let z1 = 1.0_f64.exp();
+            let z2 = 2.0_f64.exp();
+            let z_sum = z0 + z1 + z2;
+            let expected_score =
+                (0.0 * (z0 / z_sum) + 1.0 * (z1 / z_sum) + 2.0 * (z2 / z_sum)) / 2.0;
+            assert_eq!(answers[2]["name"], "urgency");
+            assert!((answers[2]["score"].as_f64().unwrap() - expected_score).abs() < 1e-12);
+            assert!((answers[2]["confidence"].as_f64().unwrap() - (z2 / z_sum)).abs() < 1e-12);
+            let sprobs = answers[2]["probabilities"].as_array().unwrap();
+            assert_eq!(sprobs[0]["label"], "low");
+            assert_eq!(sprobs[0]["value"], 0);
+            assert_eq!(sprobs[2]["label"], "high");
+            assert_eq!(sprobs[2]["value"], 2);
+
+            // Validation errors return 400.
+            for invalid in [
+                json!({"input": "x", "questions": []}),
+                json!({"input": "", "questions": [{"name": "a", "type": "predicate", "instructions": "q"}]}),
+                json!({"input": "x", "questions": [
+                    {"name": "dup", "type": "predicate", "instructions": "q1"},
+                    {"name": "dup", "type": "predicate", "instructions": "q2"}
+                ]}),
+                json!({"input": "x", "questions": [{"name": "c", "type": "choice", "instructions": "q", "choices": [{"value": "only"}]}]}),
+                json!({"input": "x", "questions": [{"name": "c", "type": "choice", "instructions": "q", "choices": [{"value": 123}, {"value": "ok"}]}]}),
+                json!({"input": "x", "questions": [{"name": "s", "type": "score", "instructions": "q", "levels": []}]}),
+                json!({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "https://example.com/a.png"}]}], "questions": [{"name": "p", "type": "predicate", "instructions": "q"}]}),
+            ] {
+                let (st, _, _) = req_json(
+                    server.addr,
+                    "POST",
+                    "/v1/decisions".to_string(),
+                    Some(invalid),
+                )
+                .await;
+                assert_eq!(st, 400);
+            }
+
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn http_slot_switching_unloads_before_load_and_queue_full_returns_429() {
+        run_async(async {
+            // Part 1: strict unload-before-load on dynamic HTTP model switch.
+            let loader = Arc::new(MockLoader::new());
+            let events = Arc::clone(&loader.events);
+            let server = TestServer::start("http-switch", Arc::clone(&loader), 4).await;
+
+            let (st, _, resp) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({ "model": "gemma-3-270m-it.k4", "input": "switch" })),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert_eq!(resp["model"], "gemma-3-270m-it.k4");
+            assert_eq!(
+                events.lock().unwrap().clone(),
+                vec![
+                    LifecycleEvent::Load("gemma-3-270m-it.k4".to_string()),
+                    LifecycleEvent::Load("granite-4.2-3b.k4".to_string()),
+                    LifecycleEvent::Drop("granite-4.2-3b.k4".to_string()),
+                    LifecycleEvent::Load("gemma-3-270m-it.k4".to_string()),
+                ]
+            );
+            server.shutdown().await;
+
+            // Part 2: queue full over HTTP returns 429 with Retry-After: 1.
+            let gate = Arc::new(Barrier::new(2));
+            let busy_loader = Arc::new(MockLoader {
+                gate: Some(Arc::clone(&gate)),
+                ..MockLoader::new()
+            });
+            let busy_server = TestServer::start("http-429", Arc::clone(&busy_loader), 1).await;
+            let addr = busy_server.addr;
+
+            // Request 1 occupies the worker and waits at the barrier.
+            let r1 = tokio::spawn(req_json(
+                addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({ "model": "granite-4.2-3b.k4", "input": "first" })),
+            ));
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while busy_loader.recorded_jobs.lock().unwrap().is_empty()
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            // Request 2 fills the single queue slot (`queue_limit = 1`).
+            let r2 = tokio::spawn(req_json(
+                addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({ "model": "granite-4.2-3b.k4", "input": "second" })),
+            ));
+            // Give Request 2 a brief moment to enter the bounded mpsc channel.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            // Request 3 overflows immediately with 429 and Retry-After: 1.
+            let (st3, headers3, body3) = req_json(
+                addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({ "model": "granite-4.2-3b.k4", "input": "third" })),
+            )
+            .await;
+            assert_eq!(st3, 429);
+            assert_eq!(headers3.get("retry-after").map(String::as_str), Some("1"));
+            assert_eq!(body3["error"]["code"], "server_busy");
+
+            // Release requests 1 and 2 cleanly.
+            gate.wait();
+            let (st1, _, _) = r1.await.expect("r1 join");
+            assert_eq!(st1, 200);
+            gate.wait();
+            let (st2, _, _) = r2.await.expect("r2 join");
+            assert_eq!(st2, 200);
+
+            busy_server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn serve_cli_flags_parse_with_defaults_and_overrides() {
+        use clap::Parser;
+        // Pass explicit CLI flags for every env-backed option so ambient
+        // `MANTLE_*` variables cannot affect the parsed values.
+        let parsed = crate::Cli::try_parse_from([
+            "mantle",
+            "serve",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "9090",
+            "--models-path",
+            "/tmp/models",
+            "--model",
+            "granite-4.2-3b.k4",
+            "--backend",
+            "cpu",
+            "--cache-type",
+            "q8",
+            "-c",
+            "4096",
+            "--decide-model",
+            "gemma-3-270m-it.k4",
+            "--decide-backend",
+            "cpu",
+            "--decide-context",
+            "1024",
+            "--idle-unload",
+            "300",
+            "--max-responses",
+            "128",
+            "--queue-limit",
+            "8",
+            "--verify",
+            "full",
+            "--verify-key",
+            "deadbeef",
+        ])
+        .expect("parse serve args");
+        let Some(crate::Commands::Serve(args)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        assert_eq!(args.host, "0.0.0.0");
+        assert_eq!(args.port, 9090);
+        assert_eq!(args.models_path.as_deref(), Some("/tmp/models"));
+        assert_eq!(args.model.as_deref(), Some("granite-4.2-3b.k4"));
+        assert_eq!(args.backend, "cpu");
+        assert_eq!(args.cache_type.as_deref(), Some("q8"));
+        assert_eq!(args.max_context, Some(4096));
+        assert_eq!(args.decide_model.as_deref(), Some("gemma-3-270m-it.k4"));
+        assert_eq!(args.decide_backend, "cpu");
+        assert_eq!(args.decide_context, 1024);
+        assert_eq!(args.idle_unload, 300);
+        assert_eq!(args.max_responses, 128);
+        assert_eq!(args.queue_limit, 8);
+        assert_eq!(args.verify, "full");
+        assert_eq!(args.verify_key.as_deref(), Some("deadbeef"));
+    }
+}

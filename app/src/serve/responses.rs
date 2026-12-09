@@ -1,0 +1,778 @@
+//! OpenAI Responses API endpoints:
+//! - `POST /v1/responses` (non-streaming JSON and SSE streaming)
+//! - `GET /v1/responses/{id}`
+//! - `DELETE /v1/responses/{id}`
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::response::sse::{Event, Sse};
+use axum::response::{IntoResponse, Response};
+use mantle_app::template::{Message, ToolCall, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::ServeState;
+use super::error::ApiError;
+use super::slots::{GenerateJob, GenerateOutcome, StreamEvent};
+use super::store::{ResponseRecord, ResponseStore};
+use super::wire::{
+    MantleRunMeta, MappedSseStream, StopInput, StreamEncoder, apply_instructions,
+    apply_tool_choice, assistant_message_from_outcome, collect_outcome, extract_text_from_content,
+    is_unsupported_media_type, make_tool_call, normalize_optional_model, normalize_role,
+    normalize_tools, parse_reasoning_effort, parse_tool_arguments, resolve_tool_name,
+    sse_keepalive, tool_call_arguments_json, unix_timestamp_secs, validate_sampling,
+};
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CreateResponseRequest {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    previous_response_id: Option<String>,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    input: Option<ResponsesInput>,
+    #[serde(default)]
+    tools: Vec<serde_json::Value>,
+    #[serde(default)]
+    tool_choice: Option<serde_json::Value>,
+    #[serde(default)]
+    max_output_tokens: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    stop: Option<StopInput>,
+    #[serde(default)]
+    reasoning: Option<ReasoningOptions>,
+    #[serde(default = "default_store")]
+    store: bool,
+    #[serde(default)]
+    stream: bool,
+}
+
+fn default_store() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct ReasoningOptions {
+    #[serde(default)]
+    effort: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ResponsesInput {
+    Text(String),
+    Items(Vec<serde_json::Value>),
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct InputTokensDetails {
+    cached_tokens: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct OutputTokensDetails {
+    reasoning_tokens: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ResponsesUsage {
+    input_tokens: usize,
+    output_tokens: usize,
+    total_tokens: usize,
+    input_tokens_details: InputTokensDetails,
+    output_tokens_details: OutputTokensDetails,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ResponseObject {
+    id: String,
+    object: &'static str,
+    created_at: i64,
+    status: &'static str,
+    model: String,
+    previous_response_id: Option<String>,
+    output: Vec<serde_json::Value>,
+    usage: ResponsesUsage,
+    mantle: MantleRunMeta,
+}
+
+/// `POST /v1/responses` handler.
+pub(crate) async fn create_response(
+    State(state): State<ServeState>,
+    Json(req): Json<CreateResponseRequest>,
+) -> Result<Response, ApiError> {
+    let previous_response_id = req
+        .previous_response_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut messages = match previous_response_id.as_deref() {
+        Some(prev_id) => {
+            let parent = state.store.get(prev_id).ok_or_else(|| {
+                ApiError::not_found(
+                    "previous_response_not_found",
+                    format!("previous response not found: {prev_id}"),
+                )
+            })?;
+            parent.messages
+        }
+        None => Vec::new(),
+    };
+
+    apply_instructions(&mut messages, req.instructions.as_deref());
+    if let Some(input) = req.input {
+        append_input_messages(&mut messages, input)?;
+    }
+    if messages.is_empty() {
+        return Err(ApiError::invalid_request(
+            "invalid_input",
+            "responses request requires non-empty `input` or `previous_response_id`",
+        ));
+    }
+
+    let normalized_tools = normalize_tools(&req.tools)?;
+    let tools = apply_tool_choice(normalized_tools, req.tool_choice.as_ref())?;
+    let sampling = validate_sampling(req.temperature, req.top_p)?;
+    let (reasoning_effort, disable_thinking) =
+        parse_reasoning_effort(req.reasoning.as_ref().and_then(|r| r.effort.as_deref()));
+
+    let job = GenerateJob {
+        model: normalize_optional_model(req.model),
+        messages: messages.clone(),
+        tools,
+        max_output_tokens: req.max_output_tokens,
+        sampling,
+        stop: req.stop.map(StopInput::into_vec).unwrap_or_default(),
+        reasoning_effort,
+        disable_thinking,
+        reasoning_budget: -1,
+    };
+
+    let mut stream = state.slots.generate(job)?;
+    let response_id = state.store.next_id();
+    let created_at = unix_timestamp_secs();
+    let model_id = stream.model_id().to_string();
+
+    if req.stream {
+        let initial = VecDeque::from([sse_event(
+            "response.created",
+            json!({
+                "type": "response.created",
+                "response": {
+                    "id": response_id,
+                    "object": "response",
+                    "created_at": created_at,
+                    "status": "in_progress",
+                    "model": model_id,
+                    "previous_response_id": previous_response_id,
+                    "output": [],
+                }
+            }),
+        )]);
+        let encoder = ResponsesEncoder {
+            meta: ResponsesStreamMeta {
+                id: response_id,
+                created_at,
+                previous_response_id,
+                messages,
+                store: req.store,
+                response_store: Arc::clone(&state.store),
+            },
+            next_index: 0,
+            reasoning_open: None,
+            message_open: None,
+        };
+        let sse_stream = MappedSseStream::new(stream, encoder, initial);
+        return Ok(Sse::new(sse_stream)
+            .keep_alive(sse_keepalive())
+            .into_response());
+    }
+
+    let outcome = collect_outcome(&mut stream).await?;
+    let payload = build_response_object(
+        response_id.clone(),
+        created_at,
+        previous_response_id.clone(),
+        &outcome,
+    );
+    let payload_value = serde_json::to_value(&payload)
+        .map_err(|err| ApiError::internal(format!("serialize response: {err}")))?;
+
+    if req.store {
+        let mut stored_messages = messages;
+        stored_messages.push(assistant_message_from_outcome(&outcome));
+        state.store.insert(ResponseRecord {
+            id: response_id,
+            previous_response_id,
+            created_at,
+            model: outcome.model,
+            messages: stored_messages,
+            response: payload_value.clone(),
+        });
+    }
+
+    Ok(Json(payload_value).into_response())
+}
+
+/// `GET /v1/responses/{id}` handler.
+pub(crate) async fn get_response(
+    State(state): State<ServeState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let record = state.store.get(&id).ok_or_else(|| {
+        ApiError::not_found("response_not_found", format!("response not found: {id}"))
+    })?;
+    Ok(Json(record.response))
+}
+
+/// `DELETE /v1/responses/{id}` handler.
+pub(crate) async fn delete_response(
+    State(state): State<ServeState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !state.store.delete(&id) {
+        return Err(ApiError::not_found(
+            "response_not_found",
+            format!("response not found: {id}"),
+        ));
+    }
+    Ok(Json(json!({
+        "id": id,
+        "object": "response.deleted",
+        "deleted": true,
+    })))
+}
+
+fn append_input_messages(
+    messages: &mut Vec<Message>,
+    input: ResponsesInput,
+) -> Result<(), ApiError> {
+    match input {
+        ResponsesInput::Text(text) => {
+            if !text.is_empty() {
+                messages.push(Message {
+                    role: "user".to_string(),
+                    content: Some(Value::String(text)),
+                    ..Message::default()
+                });
+            }
+            Ok(())
+        }
+        ResponsesInput::Items(items) => {
+            let mut pending_reasoning: Option<String> = None;
+            for (idx, item) in items.iter().enumerate() {
+                let Some(obj) = item.as_object() else {
+                    return Err(ApiError::invalid_request(
+                        "invalid_input_item",
+                        format!("input item at index {idx} must be a JSON object"),
+                    ));
+                };
+                let item_type = obj.get("type").and_then(serde_json::Value::as_str);
+                if let Some(ty) = item_type
+                    && is_unsupported_media_type(ty)
+                {
+                    return Err(ApiError::invalid_request(
+                        "unsupported_media",
+                        format!("input item type `{ty}` is not supported"),
+                    ));
+                }
+
+                match item_type {
+                    Some("reasoning") => {
+                        let text = extract_reasoning_text(obj)?;
+                        if !text.is_empty() {
+                            match pending_reasoning.as_mut() {
+                                Some(buf) => buf.push_str(&text),
+                                None => pending_reasoning = Some(text),
+                            }
+                        }
+                    }
+                    Some("function_call") => {
+                        let name = obj
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                ApiError::invalid_request(
+                                    "invalid_input_item",
+                                    format!("function_call at index {idx} is missing `name`"),
+                                )
+                            })?;
+                        let call_id = obj
+                            .get("call_id")
+                            .or_else(|| obj.get("id"))
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("call_{idx}"));
+                        let arguments = obj.get("arguments").and_then(parse_tool_arguments);
+                        let call = make_tool_call(call_id, name.to_string(), arguments);
+
+                        attach_assistant_tool_call(messages, &mut pending_reasoning, call);
+                    }
+                    Some("function_call_output") => {
+                        flush_pending_reasoning(messages, &mut pending_reasoning);
+                        let call_id = obj
+                            .get("call_id")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                ApiError::invalid_request(
+                                    "invalid_input_item",
+                                    format!(
+                                        "function_call_output at index {idx} is missing `call_id`"
+                                    ),
+                                )
+                            })?;
+                        let output_text = match obj.get("output") {
+                            None | Some(serde_json::Value::Null) => String::new(),
+                            Some(serde_json::Value::String(s)) => s.clone(),
+                            Some(other) => other.to_string(),
+                        };
+                        let name = resolve_tool_name(messages, call_id);
+                        messages.push(Message {
+                            role: "tool".to_string(),
+                            content: Some(Value::String(output_text)),
+                            tool_call_id: call_id.to_string(),
+                            name,
+                            ..Message::default()
+                        });
+                    }
+                    Some("message") | None => {
+                        let role_raw = obj
+                            .get("role")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or_else(|| {
+                                ApiError::invalid_request(
+                                    "invalid_input_item",
+                                    format!("message item at index {idx} is missing `role`"),
+                                )
+                            })?;
+                        let role = normalize_role(role_raw)?;
+                        let text = match obj.get("content") {
+                            Some(content) => extract_text_from_content(content)?,
+                            None => String::new(),
+                        };
+                        if role == "assistant" {
+                            let reasoning_content = pending_reasoning.take();
+                            messages.push(Message {
+                                role: "assistant".to_string(),
+                                content: Some(Value::String(text)),
+                                reasoning_content,
+                                ..Message::default()
+                            });
+                        } else {
+                            flush_pending_reasoning(messages, &mut pending_reasoning);
+                            messages.push(Message {
+                                role: role.to_string(),
+                                content: Some(Value::String(text)),
+                                ..Message::default()
+                            });
+                        }
+                    }
+                    Some(other) => {
+                        return Err(ApiError::invalid_request(
+                            "invalid_input_item",
+                            format!("unsupported input item type `{other}` at index {idx}"),
+                        ));
+                    }
+                }
+            }
+            flush_pending_reasoning(messages, &mut pending_reasoning);
+            Ok(())
+        }
+    }
+}
+
+fn extract_reasoning_text(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<String, ApiError> {
+    let mut out = String::new();
+    for field in ["summary", "content"] {
+        if let Some(val) = obj.get(field)
+            && !val.is_null()
+        {
+            out.push_str(&extract_text_from_content(val)?);
+        }
+    }
+    Ok(out)
+}
+
+fn attach_assistant_tool_call(
+    messages: &mut Vec<Message>,
+    pending_reasoning: &mut Option<String>,
+    call: ToolCall,
+) {
+    if let Some(last) = messages.last_mut()
+        && last.role == "assistant"
+    {
+        if let Some(reasoning) = pending_reasoning.take() {
+            match last.reasoning_content.as_mut() {
+                Some(existing) => existing.push_str(&reasoning),
+                None => last.reasoning_content = Some(reasoning),
+            }
+        }
+        last.tool_calls.push(call);
+        return;
+    }
+    messages.push(Message {
+        role: "assistant".to_string(),
+        content: None,
+        reasoning_content: pending_reasoning.take(),
+        tool_calls: vec![call],
+        ..Message::default()
+    });
+}
+
+fn flush_pending_reasoning(messages: &mut Vec<Message>, pending_reasoning: &mut Option<String>) {
+    if let Some(reasoning) = pending_reasoning.take() {
+        messages.push(Message {
+            role: "assistant".to_string(),
+            content: None,
+            reasoning_content: Some(reasoning),
+            ..Message::default()
+        });
+    }
+}
+
+fn build_output_items(outcome: &GenerateOutcome) -> Vec<serde_json::Value> {
+    let mut items = Vec::new();
+    let mut idx = 0usize;
+    if !outcome.reasoning.is_empty() {
+        items.push(reasoning_item_json(idx, &outcome.reasoning));
+        idx += 1;
+    }
+    if !outcome.text.is_empty() || (outcome.reasoning.is_empty() && outcome.tool_calls.is_empty()) {
+        items.push(message_item_json(idx, &outcome.text, "completed"));
+        idx += 1;
+    }
+    for call in &outcome.tool_calls {
+        let call_id = if call.id.is_empty() {
+            format!("call_{idx}")
+        } else {
+            call.id.clone()
+        };
+        let args = tool_call_arguments_json(call.function.arguments.as_ref());
+        items.push(function_call_item_json(
+            idx,
+            &call_id,
+            &call.function.name,
+            &args,
+            "completed",
+        ));
+        idx += 1;
+    }
+    items
+}
+
+fn reasoning_item_json(idx: usize, text: &str) -> serde_json::Value {
+    let summary = if text.is_empty() {
+        json!([])
+    } else {
+        json!([{ "type": "summary_text", "text": text }])
+    };
+    json!({
+        "id": format!("rs_{idx}"),
+        "type": "reasoning",
+        "summary": summary,
+    })
+}
+
+fn message_item_json(idx: usize, text: &str, status: &str) -> serde_json::Value {
+    let content = if status == "in_progress" {
+        json!([])
+    } else {
+        json!([{ "type": "output_text", "text": text }])
+    };
+    json!({
+        "id": format!("msg_{idx}"),
+        "type": "message",
+        "role": "assistant",
+        "status": status,
+        "content": content,
+    })
+}
+
+fn function_call_item_json(
+    idx: usize,
+    call_id: &str,
+    name: &str,
+    arguments: &str,
+    status: &str,
+) -> serde_json::Value {
+    json!({
+        "id": format!("fc_{idx}"),
+        "type": "function_call",
+        "call_id": call_id,
+        "name": name,
+        "arguments": arguments,
+        "status": status,
+    })
+}
+
+fn build_response_object(
+    id: String,
+    created_at: i64,
+    previous_response_id: Option<String>,
+    outcome: &GenerateOutcome,
+) -> ResponseObject {
+    ResponseObject {
+        id,
+        object: "response",
+        created_at,
+        status: "completed",
+        model: outcome.model.clone(),
+        previous_response_id,
+        output: build_output_items(outcome),
+        usage: ResponsesUsage {
+            input_tokens: outcome.input_tokens,
+            output_tokens: outcome.output_tokens,
+            total_tokens: outcome.input_tokens + outcome.output_tokens,
+            input_tokens_details: InputTokensDetails {
+                cached_tokens: outcome.cached_tokens,
+            },
+            output_tokens_details: OutputTokensDetails {
+                reasoning_tokens: outcome.reasoning_tokens,
+            },
+        },
+        mantle: MantleRunMeta::from(outcome),
+    }
+}
+
+fn sse_event(event_type: &str, payload: serde_json::Value) -> Event {
+    Event::default().event(event_type).data(payload.to_string())
+}
+
+struct ResponsesStreamMeta {
+    id: String,
+    created_at: i64,
+    previous_response_id: Option<String>,
+    messages: Vec<Message>,
+    store: bool,
+    response_store: Arc<ResponseStore>,
+}
+
+struct ResponsesEncoder {
+    meta: ResponsesStreamMeta,
+    next_index: usize,
+    reasoning_open: Option<(usize, String)>,
+    message_open: Option<(usize, String)>,
+}
+
+impl ResponsesEncoder {
+    fn close_reasoning(&mut self, out: &mut VecDeque<Event>) {
+        if let Some((idx, text)) = self.reasoning_open.take() {
+            out.push_back(sse_event(
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": idx,
+                    "item": reasoning_item_json(idx, &text),
+                }),
+            ));
+        }
+    }
+
+    fn close_message(&mut self, out: &mut VecDeque<Event>) {
+        if let Some((idx, text)) = self.message_open.take() {
+            out.push_back(sse_event(
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": idx,
+                    "item": message_item_json(idx, &text, "completed"),
+                }),
+            ));
+        }
+    }
+}
+
+impl StreamEncoder for ResponsesEncoder {
+    fn on_event(&mut self, event: StreamEvent, out: &mut VecDeque<Event>) -> bool {
+        match event {
+            StreamEvent::ReasoningDelta(delta) => {
+                let idx = if let Some((idx, buf)) = self.reasoning_open.as_mut() {
+                    buf.push_str(&delta);
+                    *idx
+                } else {
+                    let idx = self.next_index;
+                    self.next_index += 1;
+                    out.push_back(sse_event(
+                        "response.output_item.added",
+                        json!({
+                            "type": "response.output_item.added",
+                            "output_index": idx,
+                            "item": reasoning_item_json(idx, ""),
+                        }),
+                    ));
+                    self.reasoning_open = Some((idx, delta.clone()));
+                    idx
+                };
+                out.push_back(sse_event(
+                    "response.reasoning_text.delta",
+                    json!({
+                        "type": "response.reasoning_text.delta",
+                        "item_id": format!("rs_{idx}"),
+                        "output_index": idx,
+                        "delta": delta,
+                    }),
+                ));
+                false
+            }
+            StreamEvent::TextDelta(delta) => {
+                self.close_reasoning(out);
+                let idx = if let Some((idx, buf)) = self.message_open.as_mut() {
+                    buf.push_str(&delta);
+                    *idx
+                } else {
+                    let idx = self.next_index;
+                    self.next_index += 1;
+                    out.push_back(sse_event(
+                        "response.output_item.added",
+                        json!({
+                            "type": "response.output_item.added",
+                            "output_index": idx,
+                            "item": message_item_json(idx, "", "in_progress"),
+                        }),
+                    ));
+                    self.message_open = Some((idx, delta.clone()));
+                    idx
+                };
+                out.push_back(sse_event(
+                    "response.output_text.delta",
+                    json!({
+                        "type": "response.output_text.delta",
+                        "item_id": format!("msg_{idx}"),
+                        "output_index": idx,
+                        "delta": delta,
+                    }),
+                ));
+                false
+            }
+            StreamEvent::ToolCalls(calls) => {
+                self.close_reasoning(out);
+                self.close_message(out);
+                for call in calls {
+                    let idx = self.next_index;
+                    self.next_index += 1;
+                    let item_id = format!("fc_{idx}");
+                    let call_id = if call.id.is_empty() {
+                        format!("call_{idx}")
+                    } else {
+                        call.id
+                    };
+                    let args = tool_call_arguments_json(call.function.arguments.as_ref());
+                    out.push_back(sse_event(
+                        "response.output_item.added",
+                        json!({
+                            "type": "response.output_item.added",
+                            "output_index": idx,
+                            "item": function_call_item_json(
+                                idx,
+                                &call_id,
+                                &call.function.name,
+                                "",
+                                "in_progress",
+                            ),
+                        }),
+                    ));
+                    out.push_back(sse_event(
+                        "response.function_call_arguments.delta",
+                        json!({
+                            "type": "response.function_call_arguments.delta",
+                            "item_id": item_id,
+                            "output_index": idx,
+                            "call_id": call_id,
+                            "name": call.function.name,
+                            "delta": args,
+                        }),
+                    ));
+                    out.push_back(sse_event(
+                        "response.function_call_arguments.done",
+                        json!({
+                            "type": "response.function_call_arguments.done",
+                            "item_id": item_id,
+                            "output_index": idx,
+                            "call_id": call_id,
+                            "name": call.function.name,
+                            "arguments": args,
+                        }),
+                    ));
+                    out.push_back(sse_event(
+                        "response.output_item.done",
+                        json!({
+                            "type": "response.output_item.done",
+                            "output_index": idx,
+                            "item": function_call_item_json(
+                                idx,
+                                &call_id,
+                                &call.function.name,
+                                &args,
+                                "completed",
+                            ),
+                        }),
+                    ));
+                }
+                false
+            }
+            StreamEvent::Done(outcome) => {
+                self.close_reasoning(out);
+                self.close_message(out);
+                let payload = build_response_object(
+                    self.meta.id.clone(),
+                    self.meta.created_at,
+                    self.meta.previous_response_id.clone(),
+                    &outcome,
+                );
+                let payload_value = serde_json::to_value(&payload).unwrap_or_else(|_| json!({}));
+                if self.meta.store {
+                    let mut stored_messages = self.meta.messages.clone();
+                    stored_messages.push(assistant_message_from_outcome(&outcome));
+                    self.meta.response_store.insert(ResponseRecord {
+                        id: self.meta.id.clone(),
+                        previous_response_id: self.meta.previous_response_id.clone(),
+                        created_at: self.meta.created_at,
+                        model: outcome.model,
+                        messages: stored_messages,
+                        response: payload_value.clone(),
+                    });
+                }
+                out.push_back(sse_event(
+                    "response.completed",
+                    json!({
+                        "type": "response.completed",
+                        "response": payload_value,
+                    }),
+                ));
+                true
+            }
+            StreamEvent::Error(err) => {
+                out.push_back(sse_event(
+                    "error",
+                    json!({
+                        "type": "error",
+                        "error": {
+                            "type": err.error_type,
+                            "code": err.code,
+                            "message": err.message,
+                        }
+                    }),
+                ));
+                true
+            }
+        }
+    }
+}

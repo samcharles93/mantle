@@ -120,8 +120,29 @@ impl Tokenizer {
         self.encode_bytes(text.as_bytes())
     }
 
+    /// `Encode` for a `&str` without automatically wrapping with BOS/EOS.
+    pub fn encode_raw(&self, text: &str) -> Result<Vec<u32>, Error> {
+        self.encode_bytes_raw(text.as_bytes())
+    }
+
     /// `Encode` over arbitrary bytes.
     pub fn encode_bytes(&self, text: &[u8]) -> Result<Vec<u32>, Error> {
+        let mut ids = self.encode_bytes_raw(text)?;
+        if self.add_bos
+            && let Some(bos) = self.bos_id
+        {
+            ids.insert(0, bos);
+        }
+        if self.add_eos
+            && let Some(eos) = self.eos_id
+        {
+            ids.push(eos);
+        }
+        Ok(ids)
+    }
+
+    /// `Encode` over arbitrary bytes without automatically adding BOS/EOS.
+    pub fn encode_bytes_raw(&self, text: &[u8]) -> Result<Vec<u32>, Error> {
         let mut ids = Vec::new();
         for part in special::split_specials(text, &self.special_trie) {
             if part.is_special {
@@ -193,16 +214,6 @@ impl Tokenizer {
             }
         }
 
-        if self.add_bos
-            && let Some(bos) = self.bos_id
-        {
-            ids.insert(0, bos);
-        }
-        if self.add_eos
-            && let Some(eos) = self.eos_id
-        {
-            ids.push(eos);
-        }
         Ok(ids)
     }
 
@@ -945,5 +956,21 @@ mod tests {
         let tok = tokenizer(json);
         assert_eq!(tok.encode("a-b").expect("encode"), vec![0, 1, 2]);
         assert_eq!(tok.encode("<x>").expect("encode"), vec![3]);
+    }
+
+    #[test]
+    fn encode_raw_omits_automatic_bos_and_eos() {
+        let json = r#"{
+            "model":{"type":"BPE","vocab":{"<bos>":1,"<eos>":2,"Yes":3,"No":4},"merges":[],"ignore_merges":true},
+            "added_tokens":[
+                {"id":1,"content":"<bos>","special":true},
+                {"id":2,"content":"<eos>","special":true}
+            ]
+        }"#;
+        let cfg = r#"{"bos_token":"<bos>","eos_token":"<eos>","add_bos_token":true,"add_eos_token":true}"#;
+        let tok = Tokenizer::from_slices(json.as_bytes(), cfg.as_bytes()).expect("tokenizer");
+        assert_eq!(tok.encode("Yes").expect("encode"), vec![1, 3, 2]);
+        assert_eq!(tok.encode_raw("Yes").expect("encode_raw"), vec![3]);
+        assert_eq!(tok.encode_raw("No").expect("encode_raw"), vec![4]);
     }
 }

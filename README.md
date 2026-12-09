@@ -58,6 +58,24 @@ mantle run LFM3-1.7B-Looped --loops 3 "Name three primary colours."
 mantle run Inkling-2-Mini --temp 0 --system "You are a helpful assistant." "Name three primary colours."
 ```
 
+## Serve
+
+Start an OpenAI-compatible HTTP server backed by local `.mcf` models:
+
+```sh
+mantle serve --models-path "$MANTLE_MODELS_DIR" --model granite-4.2-3b.k4
+mantle serve --models-path "$MANTLE_MODELS_DIR" --decide-model gemma-3-270m-it.k4 --model granite-4.2-3b.k4
+```
+
+Endpoints:
+- `GET /healthz` — server and slot residency status
+- `GET /v1/models` — discovered `.mcf` catalog and active slots
+- `POST /v1/responses`, `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}` — Responses API (SSE streaming, tool calls, reasoning, `previous_response_id` KV reuse)
+- `POST /v1/chat/completions` — Chat Completions (SSE streaming, `stream_options.include_usage`)
+- `POST /v1/decisions` — zero-decode logit scoring for `predicate`, `choice`, and `score` questions
+
+Requests run in a dynamic Main Slot (unloaded before loading a replacement, with optional `--idle-unload <seconds>`). Pass `--decide-model` to pin a separate model for `/v1/decisions` without evicting the Main Slot. Use `--host`, `--port` (default `127.0.0.1:8080`), `--backend`, `--max-context`, `--queue-limit`, and `--max-responses` to configure serving limits.
+
 ## Pack & quantise containers
 
 ```sh

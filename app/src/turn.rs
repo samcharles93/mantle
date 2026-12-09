@@ -26,8 +26,8 @@ use mantle_tokenizer::from_mcf::TokenizerPaths;
 
 use crate::style::{self, Output, RunSummary};
 use crate::{
-    BackendRequest, Engine, Prepared, RenderedPrompt, RunArgs, TokenizerDecoder, config, cpu_only,
-    fit, kv_dtype, prepare_model_verified, sampler_config, verify,
+    BackendRequest, Engine, Prepared, RenderedPrompt, RunArgs, SamplerOverrides, TokenizerDecoder,
+    build_sampler_config, config, cpu_only, fit, kv_dtype, prepare_model_verified, verify,
 };
 
 /// What a model driver needs beyond [`GenModel`] to run a turn.
@@ -100,7 +100,7 @@ impl Stop {
         }
     }
 
-    fn of(stats: &Stats, steps: i64, capped: bool) -> Self {
+    pub(crate) fn of(stats: &Stats, steps: i64, capped: bool) -> Self {
         let used_all = steps >= 0 && stats.tokens_generated as i64 >= steps;
         match () {
             _ if stats.cancelled => Stop::Cancelled,
@@ -133,6 +133,7 @@ fn cap_steps(steps: i64, prompt_len: usize, limit: usize) -> Result<(i64, bool),
 /// context limit set them.
 pub(crate) struct Ran {
     pub result: TurnResult,
+    pub prompt_len: usize,
     pub steps: i64,
     pub capped: bool,
 }
@@ -147,6 +148,11 @@ pub(crate) trait Turns {
         cancel: &AtomicBool,
         stream: &mut dyn FnMut(&str),
     ) -> Result<Ran, String>;
+    /// Replaces sampling parameters without clearing the KV cache.
+    fn set_sampler(&mut self, sampler: Sampler);
+    /// Prefills `tokens` (reusing any matching KV prefix) and returns the final
+    /// position's raw logits plus the count of newly prefilled tokens.
+    fn prefill_logits(&mut self, tokens: &[i32]) -> Result<(Vec<f32>, usize), String>;
     /// Drops the KV cache, after an error or when the conversation changes.
     fn reset(&mut self);
     fn context_limit(&self) -> usize;
@@ -174,12 +180,14 @@ impl<M: Backend> Turns for Live<M> {
         let limit = self.session.model().context_limit();
         if media.is_empty() {
             let ids = self.session.encode_prompt(prompt)?;
-            let (steps, capped) = cap_steps(steps, ids.len(), limit)?;
+            let prompt_len = ids.len();
+            let (steps, capped) = cap_steps(steps, prompt_len, limit)?;
             let result =
                 self.session
                     .generate_tokens(prompt, &ids, steps, Some(cancel), Some(stream))?;
             return Ok(Ran {
                 result,
+                prompt_len,
                 steps,
                 capped,
             });
@@ -201,7 +209,8 @@ impl<M: Backend> Turns for Live<M> {
         let mut encode_text = encode;
         let expanded =
             expand_prompt(instance, media, &ids, &mut encode_text).map_err(|e| e.to_string())?;
-        let (steps, capped) = cap_steps(steps, expanded.tokens.len(), limit)?;
+        let prompt_len = expanded.tokens.len();
+        let (steps, capped) = cap_steps(steps, prompt_len, limit)?;
         self.session.reset();
         let result = self.session.generate_with_embeds(
             prompt,
@@ -213,9 +222,25 @@ impl<M: Backend> Turns for Live<M> {
         )?;
         Ok(Ran {
             result,
+            prompt_len,
             steps,
             capped,
         })
+    }
+
+    fn set_sampler(&mut self, sampler: Sampler) {
+        self.session.set_sampler(sampler);
+    }
+
+    fn prefill_logits(&mut self, tokens: &[i32]) -> Result<(Vec<f32>, usize), String> {
+        let limit = self.session.model().context_limit();
+        if limit > 0 && tokens.len() > limit {
+            return Err(format!(
+                "context length exceeded: prompt is {} tokens, limit is {limit}",
+                tokens.len()
+            ));
+        }
+        self.session.prefill_logits(tokens)
     }
 
     fn reset(&mut self) {
@@ -244,12 +269,45 @@ pub(crate) struct Loaded {
     /// Present on the CUDA backend when `--profile` was given.
     pub profile: Option<ProfileReport>,
     pub tokenizer: Arc<Tokenizer>,
+    pub gen_defaults: GenDefaults,
     pub tok_cfg: Vec<u8>,
     pub hf_cfg: Vec<u8>,
     pub arch: String,
     pub path: PathBuf,
     pub name: String,
     pub backend: &'static str,
+}
+
+/// Model-loading options for `mantle serve` slots.
+#[derive(Clone, Debug)]
+pub(crate) struct ServeLoadOpts {
+    pub backend: String,
+    pub cache_type: String,
+    pub max_context: Option<usize>,
+    pub verify: String,
+    pub verify_key: Option<String>,
+}
+
+/// Shared model-loading parameters used by both `run` and `serve`.
+struct ModelLoadOpts {
+    backend: String,
+    cache_type: String,
+    max_context: Option<usize>,
+    loops: Option<usize>,
+    no_swa: bool,
+    profile: bool,
+    show_plan: bool,
+    cpu_only: Option<&'static str>,
+    mtp: bool,
+    mtp_steps: Option<usize>,
+    draft_model: Option<PathBuf>,
+    draft_tokens: usize,
+    draft_confidence: f64,
+    tokenizer_paths: TokenizerPaths,
+    verify: String,
+    verify_key: Option<String>,
+    sampling: SamplerOverrides,
+    seed: i64,
 }
 
 /// Loads `path` with the run flags, ready to take turns.
@@ -265,18 +323,76 @@ pub(crate) fn load(
     let mtp_steps = cli
         .mtp_steps
         .or((cli.draft_tokens > 0).then_some(cli.draft_tokens));
+    let opts = ModelLoadOpts {
+        backend: cli.backend.clone(),
+        cache_type: cli.cache_type.clone(),
+        max_context: cli.max_context,
+        loops: cli.loops,
+        no_swa: cli.no_swa,
+        profile: cli.profile,
+        show_plan: cli.show_plan,
+        cpu_only: cpu_only(cli),
+        mtp: cli.mtp,
+        mtp_steps,
+        draft_model: cli.draft_model.clone(),
+        draft_tokens: cli.draft_tokens,
+        draft_confidence: cli.draft_confidence,
+        tokenizer_paths: TokenizerPaths {
+            tokenizer_json: cli.tokenizer_json.clone(),
+            tokenizer_config: cli.tokenizer_config.clone(),
+        },
+        verify: cli.verify.clone(),
+        verify_key: cli.verify_key.clone(),
+        sampling: SamplerOverrides {
+            temperature: cli.temperature,
+            top_k: cli.top_k,
+            top_p: cli.top_p,
+            min_p: cfg.min_p.map(|v| v as f32),
+            repeat_penalty: cli.repeat_penalty,
+            seed: Some(seed),
+        },
+        seed,
+    };
+    load_model(path, &opts)
+}
+
+/// Loads `path` for a `mantle serve` worker slot through the shared loader.
+pub(crate) fn load_for_serve(
+    path: &Path,
+    serve: &ServeLoadOpts,
+) -> Result<Loaded, Box<dyn std::error::Error>> {
+    let opts = ModelLoadOpts {
+        backend: serve.backend.clone(),
+        cache_type: serve.cache_type.clone(),
+        max_context: serve.max_context,
+        loops: None,
+        no_swa: false,
+        profile: false,
+        show_plan: false,
+        cpu_only: None,
+        mtp: false,
+        mtp_steps: None,
+        draft_model: None,
+        draft_tokens: 0,
+        draft_confidence: 0.0,
+        tokenizer_paths: TokenizerPaths::default(),
+        verify: serve.verify.clone(),
+        verify_key: serve.verify_key.clone(),
+        sampling: SamplerOverrides::default(),
+        seed: 0,
+    };
+    load_model(path, &opts)
+}
+
+fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::error::Error>> {
     let load_opts = LoadOptions {
         build_quant_cache: true,
         cache_q8: false,
-        cache_type: kv_dtype(&cli.cache_type),
-        disable_swa: cli.no_swa,
-        load_mtp: cli.mtp,
+        cache_type: kv_dtype(&opts.cache_type),
+        disable_swa: opts.no_swa,
+        load_mtp: opts.mtp,
     };
-    let tokenizer_paths = TokenizerPaths {
-        tokenizer_json: cli.tokenizer_json.clone(),
-        tokenizer_config: cli.tokenizer_config.clone(),
-    };
-    let verify_policy = verify::VerifyPolicy::parse(&cli.verify)?;
+    let verify_policy = verify::VerifyPolicy::parse(&opts.verify)?;
     let Prepared {
         engine,
         tokenizer,
@@ -287,27 +403,32 @@ pub(crate) fn load(
     } = prepare_model_verified(
         BackendRequest {
             model: path,
-            tokenizer_paths: &tokenizer_paths,
-            backend: &cli.backend,
-            max_context: cli.max_context,
-            loops: cli.loops,
-            cpu_only: cpu_only(cli),
-            profile: cli.profile,
-            mtp: cli.mtp,
-            mtp_steps,
+            tokenizer_paths: &opts.tokenizer_paths,
+            backend: &opts.backend,
+            max_context: opts.max_context,
+            loops: opts.loops,
+            cpu_only: opts.cpu_only,
+            profile: opts.profile,
+            mtp: opts.mtp,
+            mtp_steps: opts.mtp_steps,
         },
         &load_opts,
         verify_policy,
-        cli.verify_key.as_deref(),
+        opts.verify_key.as_deref(),
     )?;
     let tokenizer = Arc::new(tokenizer);
-    let sampler = Sampler::new(sampler_config(cli, cfg, &gen_defaults, seed));
+    let sampler = Sampler::new(build_sampler_config(
+        opts.sampling,
+        &gen_defaults,
+        opts.seed,
+    ));
     let stop = stop_tokens(&tokenizer, &gen_defaults);
     let codec = TokenizerDecoder(Arc::clone(&tokenizer));
     let live = |turns: Box<dyn Turns>, profile: Option<ProfileReport>, backend| Loaded {
         turns,
         profile,
         tokenizer: Arc::clone(&tokenizer),
+        gen_defaults: gen_defaults.clone(),
         tok_cfg,
         hf_cfg,
         arch,
@@ -322,10 +443,10 @@ pub(crate) fn load(
             if let Some(requested) = report.requested_context {
                 style::notice(&fit::lowered_notice(report.context, requested, "VRAM"));
             }
-            if let Some(notice) = fit::clamped_notice(cli.max_context, report.context) {
+            if let Some(notice) = fit::clamped_notice(opts.max_context, report.context) {
                 style::notice(&notice);
             }
-            if cli.show_plan {
+            if opts.show_plan {
                 style::notice(&fit::cuda_plan(report));
             }
             let profile = device
@@ -338,7 +459,7 @@ pub(crate) fn load(
             let model_bytes = std::fs::metadata(path).map_or(0, |meta| meta.len());
             let available = crate::catalog::available_memory();
             // Unknown memory gives no budget, which keeps the fitting floor.
-            let budget = cli
+            let budget = opts
                 .max_context
                 .is_none()
                 .then(|| fit::host_kv_budget(available.unwrap_or(0), model_bytes));
@@ -346,14 +467,14 @@ pub(crate) fn load(
                 if let Some(requested) = lowered {
                     style::notice(&fit::lowered_notice(context, requested, "RAM"));
                 }
-                if let Some(notice) = fit::clamped_notice(cli.max_context, context) {
+                if let Some(notice) = fit::clamped_notice(opts.max_context, context) {
                     style::notice(&notice);
                 }
-                if cli.show_plan {
+                if opts.show_plan {
                     style::notice(&fit::cpu_plan(model_bytes, kv_bytes, context, available));
                 }
             };
-            match &cli.draft_model {
+            match &opts.draft_model {
                 Some(draft) => {
                     // shortcut: the draft model's own KV cache is not in the
                     // budget; it is small beside the target's, and counting
@@ -366,24 +487,24 @@ pub(crate) fn load(
                         *instance,
                         draft,
                         &load_opts,
-                        cli.draft_tokens,
-                        cli.draft_confidence,
+                        opts.draft_tokens,
+                        opts.draft_confidence,
                     )?;
                     boxed(Session::new(model, sampler, codec, stop), &tokenizer)
                 }
-                None if cli.mtp => {
-                    let passes = cli
+                None if opts.mtp => {
+                    let passes = opts
                         .loops
                         .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
                     let lowered = budget.and_then(|b| fit::fit_instance(&mut instance, b));
-                    let model = InklingMtpModel::new(*instance, passes, mtp_steps)?;
+                    let model = InklingMtpModel::new(*instance, passes, opts.mtp_steps)?;
                     let context = model.instance().max_context;
                     let kv_bytes = model.kv_cache_bytes(context).unwrap_or(0);
                     cpu_notices(context, lowered, kv_bytes);
                     boxed(Session::new(model, sampler, codec, stop), &tokenizer)
                 }
                 None => {
-                    let passes = cli
+                    let passes = opts
                         .loops
                         .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
                     let mut model = Runner::load_with_passes(*instance, passes)?;
@@ -429,7 +550,7 @@ pub(crate) struct Outcome {
     pub summary: RunSummary,
 }
 
-fn prompt_starts_inside_thinking(prompt: &str, tags: &ThinkTags) -> bool {
+pub(crate) fn prompt_starts_inside_thinking(prompt: &str, tags: &ThinkTags) -> bool {
     let open = tags.open.to_ascii_lowercase();
     !open.is_empty() && prompt.trim_end().to_ascii_lowercase().ends_with(&open)
 }

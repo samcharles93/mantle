@@ -735,3 +735,33 @@ a RoPE error at short positions, and says so in `oracle/minicpm5_moe/README.md`.
 Those mechanisms belong to the float32 tiny fixture and the `ops` tests, which is
 where the next architecture should put them too. A future checkpoint small enough
 for a float32 reference must be gated in float32 regardless of this ADR.
+
+## ADR-027: HTTP serving dependencies in `mantle-app` (`axum`, `tokio`, `futures-core`)
+
+Status: accepted (2026-12-09), owner-approved.
+
+Context: ADR-002 deferred `mantle serve` until the execution engine and CLI were
+complete. Serving OpenAI-compatible HTTP and SSE endpoints (`/v1/responses`,
+`/v1/chat/completions`, `/v1/decisions`, `/v1/models`, `/healthz`) requires
+HTTP/1.1 keep-alive, chunked SSE streaming with immediate peer-disconnect
+detection (to flip the lock-free cancellation flag during prefill or decode),
+request body size limits, and graceful `SIGINT`/`SIGTERM` shutdown. ADR-006
+treats HTTP framing and socket multiplexing as plumbing rather than the
+experiment.
+
+Decision: Extending ADR-005, approve three crates in `app/Cargo.toml` only (no
+library crate in the workspace or `cuda/` takes an async or HTTP dependency, and
+no new workspace crate is added):
+
+- `axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }`
+- `tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "sync", "signal", "time"] }`
+- `futures-core = "0.3"` (already transitive through `axum`, used directly for SSE `Stream` without pulling `tokio-stream`)
+
+No TLS stack, `tower-http`, or `uuid` crate is added. Model instances remain
+`!Send` and live exclusively on dedicated OS worker threads communicating with
+HTTP handlers over bounded channels.
+
+Consequences: `scripts/check_layering.py` stays unchanged, `mcf` / `kernels` /
+`ops` / `engine` / `cuda` remain completely free of async runtime dependencies,
+and `axum::response::Sse` drops response streams immediately on client
+disconnect so cancellation propagates reliably without polling.

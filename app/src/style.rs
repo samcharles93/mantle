@@ -255,7 +255,10 @@ impl Output {
 }
 
 /// Strips all non-empty framing tokens from `text`.
-fn strip_framing_tokens<'a>(framing: &[String], text: &'a str) -> std::borrow::Cow<'a, str> {
+pub(crate) fn strip_framing_tokens<'a>(
+    framing: &[String],
+    text: &'a str,
+) -> std::borrow::Cow<'a, str> {
     if framing.is_empty()
         || !framing
             .iter()
@@ -281,7 +284,7 @@ fn strip_framing_tokens<'a>(framing: &[String], text: &'a str) -> std::borrow::C
 
 /// Stateful chunk framing filter: strips complete framing tokens and holds back
 /// any trailing proper prefix of a framing token until the next chunk arrives.
-fn push_framing(framing: &[String], pending: &mut String, chunk: &str) -> String {
+pub(crate) fn push_framing(framing: &[String], pending: &mut String, chunk: &str) -> String {
     if framing.is_empty() {
         return chunk.to_string();
     }
@@ -302,7 +305,7 @@ fn push_framing(framing: &[String], pending: &mut String, chunk: &str) -> String
     out
 }
 
-fn flush_framing(framing: &[String], pending: &mut String) -> String {
+pub(crate) fn flush_framing(framing: &[String], pending: &mut String) -> String {
     if pending.is_empty() {
         return String::new();
     }

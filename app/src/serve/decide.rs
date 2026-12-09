@@ -1,0 +1,583 @@
+//! Single-prefill, zero-decode option scoring endpoint (`POST /v1/decisions`).
+
+use std::collections::HashSet;
+
+use axum::Json;
+use axum::extract::State;
+use mantle_app::template::{Message, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::ServeState;
+use super::error::ApiError;
+use super::slots::{DecideItem, DecideJob};
+use super::wire::{extract_text_from_content, normalize_optional_model};
+
+const SYSTEM_FRAMING: &str = "You are a precise classification and scoring assistant. Reply with only the single requested label.";
+const MAX_CHOICE_OPTIONS: usize = 62;
+const MAX_SCORE_LEVELS: usize = 26;
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DecideRequest {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    input: Option<DecideInput>,
+    #[serde(default)]
+    questions: Vec<DecideQuestion>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum DecideInput {
+    Text(String),
+    Messages(Vec<serde_json::Value>),
+}
+
+#[derive(Debug, Deserialize)]
+struct DecideQuestion {
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    instructions: String,
+    #[serde(default)]
+    choices: Vec<ChoiceOption>,
+    #[serde(default)]
+    levels: Vec<ScoreLevel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChoiceOption {
+    value: serde_json::Value,
+    #[serde(default)]
+    description: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScoreLevel {
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    description: String,
+}
+
+#[derive(Serialize)]
+struct DecideInputTokensDetails {
+    cached_tokens: usize,
+    cache_write_tokens: usize,
+}
+
+#[derive(Serialize)]
+struct DecideOutputTokensDetails {
+    reasoning_tokens: usize,
+}
+
+#[derive(Serialize)]
+struct DecideUsage {
+    input_tokens: usize,
+    output_tokens: usize,
+    total_tokens: usize,
+    input_tokens_details: DecideInputTokensDetails,
+    output_tokens_details: DecideOutputTokensDetails,
+}
+
+#[derive(Serialize)]
+struct MantleDecideMeta {
+    backend: String,
+    latency_ms: f64,
+    slot: &'static str,
+}
+
+#[derive(Serialize)]
+struct DecideResponse {
+    model: String,
+    answers: Vec<serde_json::Value>,
+    usage: DecideUsage,
+    mantle: MantleDecideMeta,
+}
+
+/// `POST /v1/decisions` handler.
+pub(crate) async fn create_decision(
+    State(state): State<ServeState>,
+    Json(req): Json<DecideRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let evidence = extract_evidence(req.input.as_ref())?;
+    validate_questions(&req.questions)?;
+
+    let items: Vec<DecideItem> = req
+        .questions
+        .iter()
+        .map(|q| build_decide_item(&evidence, q))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let job = DecideJob {
+        model: normalize_optional_model(req.model),
+        items,
+    };
+
+    let outcome = state.slots.decide(job).await?;
+    if outcome.items.len() != req.questions.len() {
+        return Err(ApiError::internal(format!(
+            "decision item count mismatch: expected {}, got {}",
+            req.questions.len(),
+            outcome.items.len()
+        )));
+    }
+
+    let mut answers = Vec::with_capacity(req.questions.len());
+    for (question, result) in req.questions.iter().zip(&outcome.items) {
+        answers.push(score_question(question, &result.candidate_logits)?);
+    }
+
+    let payload = DecideResponse {
+        model: outcome.model,
+        answers,
+        usage: DecideUsage {
+            input_tokens: outcome.total_input_tokens,
+            output_tokens: 0,
+            total_tokens: outcome.total_input_tokens,
+            input_tokens_details: DecideInputTokensDetails {
+                cached_tokens: outcome.cached_tokens,
+                cache_write_tokens: 0,
+            },
+            output_tokens_details: DecideOutputTokensDetails {
+                reasoning_tokens: 0,
+            },
+        },
+        mantle: MantleDecideMeta {
+            backend: outcome.backend,
+            latency_ms: outcome.latency_ms,
+            slot: outcome.slot,
+        },
+    };
+    let value = serde_json::to_value(payload)
+        .map_err(|err| ApiError::internal(format!("serialize decision response: {err}")))?;
+    Ok(Json(value))
+}
+
+fn extract_evidence(input: Option<&DecideInput>) -> Result<String, ApiError> {
+    let Some(input) = input else {
+        return Err(ApiError::invalid_request(
+            "invalid_input",
+            "decisions request requires non-empty `input`",
+        ));
+    };
+    match input {
+        DecideInput::Text(text) => {
+            if text.trim().is_empty() {
+                return Err(ApiError::invalid_request(
+                    "invalid_input",
+                    "decisions `input` must not be empty",
+                ));
+            }
+            Ok(text.clone())
+        }
+        DecideInput::Messages(messages) => {
+            if messages.is_empty() {
+                return Err(ApiError::invalid_request(
+                    "invalid_input",
+                    "decisions `input` message array must not be empty",
+                ));
+            }
+            let mut parts = Vec::with_capacity(messages.len());
+            for (idx, msg) in messages.iter().enumerate() {
+                let Some(obj) = msg.as_object() else {
+                    return Err(ApiError::invalid_request(
+                        "invalid_input",
+                        format!("input message at index {idx} must be a JSON object"),
+                    ));
+                };
+                let text = match obj.get("content") {
+                    Some(content) => extract_text_from_content(content)?,
+                    None => String::new(),
+                };
+                if text.trim().is_empty() {
+                    return Err(ApiError::invalid_request(
+                        "invalid_input",
+                        format!("input message at index {idx} must have non-empty text content"),
+                    ));
+                }
+                parts.push(text);
+            }
+            Ok(parts.join("\n\n"))
+        }
+    }
+}
+
+fn validate_questions(questions: &[DecideQuestion]) -> Result<(), ApiError> {
+    if questions.is_empty() {
+        return Err(ApiError::invalid_request(
+            "invalid_questions",
+            "decisions request requires at least one question",
+        ));
+    }
+    let mut names = HashSet::with_capacity(questions.len());
+    for (idx, q) in questions.iter().enumerate() {
+        if q.name.trim().is_empty() {
+            return Err(ApiError::invalid_request(
+                "invalid_question",
+                format!("question at index {idx} requires a non-empty `name`"),
+            ));
+        }
+        if !names.insert(q.name.as_str()) {
+            return Err(ApiError::invalid_request(
+                "duplicate_question",
+                format!("duplicate question name `{}`", q.name),
+            ));
+        }
+        if q.instructions.trim().is_empty() {
+            return Err(ApiError::invalid_request(
+                "invalid_question",
+                format!("question `{}` requires non-empty `instructions`", q.name),
+            ));
+        }
+        match q.kind.as_str() {
+            "predicate" => {
+                if !q.choices.is_empty() || !q.levels.is_empty() {
+                    return Err(ApiError::invalid_request(
+                        "invalid_question",
+                        format!(
+                            "predicate question `{}` cannot have choices or levels",
+                            q.name
+                        ),
+                    ));
+                }
+            }
+            "choice" => {
+                if !q.levels.is_empty() {
+                    return Err(ApiError::invalid_request(
+                        "invalid_question",
+                        format!("choice question `{}` cannot have levels", q.name),
+                    ));
+                }
+                if q.choices.len() < 2 || q.choices.len() > MAX_CHOICE_OPTIONS {
+                    return Err(ApiError::invalid_request(
+                        "invalid_question",
+                        format!(
+                            "choice question `{}` requires between 2 and {MAX_CHOICE_OPTIONS} choices",
+                            q.name
+                        ),
+                    ));
+                }
+                let mut seen = HashSet::with_capacity(q.choices.len());
+                for choice in &q.choices {
+                    if !choice.value.is_string() && !choice.value.is_boolean() {
+                        return Err(ApiError::invalid_request(
+                            "invalid_choice",
+                            format!(
+                                "choice values for `{}` must be JSON string or boolean",
+                                q.name
+                            ),
+                        ));
+                    }
+                    // JSON encoding preserves the distinction between `true` and `"true"`.
+                    let key = choice.value.to_string();
+                    if !seen.insert(key) {
+                        return Err(ApiError::invalid_request(
+                            "duplicate_choice",
+                            format!(
+                                "choice question `{}` contains duplicate choice values",
+                                q.name
+                            ),
+                        ));
+                    }
+                }
+            }
+            "score" => {
+                if !q.choices.is_empty() {
+                    return Err(ApiError::invalid_request(
+                        "invalid_question",
+                        format!("score question `{}` cannot have choices", q.name),
+                    ));
+                }
+                if q.levels.len() < 2 || q.levels.len() > MAX_SCORE_LEVELS {
+                    return Err(ApiError::invalid_request(
+                        "invalid_question",
+                        format!(
+                            "score question `{}` requires between 2 and {MAX_SCORE_LEVELS} levels",
+                            q.name
+                        ),
+                    ));
+                }
+                let mut seen = HashSet::with_capacity(q.levels.len());
+                for level in &q.levels {
+                    if level.label.trim().is_empty() || !seen.insert(level.label.as_str()) {
+                        return Err(ApiError::invalid_request(
+                            "invalid_score_level",
+                            format!(
+                                "score question `{}` requires unique non-empty level labels",
+                                q.name
+                            ),
+                        ));
+                    }
+                }
+            }
+            other => {
+                return Err(ApiError::invalid_request(
+                    "invalid_question_type",
+                    format!("unsupported question type `{other}` for `{}`", q.name),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn choice_labels(count: usize) -> Vec<String> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    ALPHABET
+        .iter()
+        .take(count)
+        .map(|&ch| (ch as char).to_string())
+        .collect()
+}
+
+fn score_labels(count: usize) -> Vec<String> {
+    if count <= 10 {
+        (0..count).map(|i| i.to_string()).collect()
+    } else {
+        (0..count)
+            .map(|i| ((b'A' + i as u8) as char).to_string())
+            .collect()
+    }
+}
+
+fn display_choice_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn build_decide_item(evidence: &str, question: &DecideQuestion) -> Result<DecideItem, ApiError> {
+    // Keep the prefix `Evidence:\n{evidence}\n\nQuestion:\n` identical across
+    // every question in the request so `Session::prefill_logits` reuses the KV
+    // prefix for questions 2..N.
+    let mut prompt = format!(
+        "Evidence:\n{evidence}\n\nQuestion:\n{}\n",
+        question.instructions
+    );
+    let candidate_groups = match question.kind.as_str() {
+        "predicate" => {
+            prompt.push_str("Respond with Yes or No.");
+            vec![
+                vec!["Yes".to_string(), "No".to_string()],
+                vec!["1".to_string(), "0".to_string()],
+            ]
+        }
+        "choice" => {
+            let labels = choice_labels(question.choices.len());
+            for (label, opt) in labels.iter().zip(&question.choices) {
+                let shown = display_choice_value(&opt.value);
+                if opt.description.trim().is_empty() {
+                    prompt.push_str(&format!("{label}: {shown}\n"));
+                } else {
+                    prompt.push_str(&format!("{label}: {shown} - {}\n", opt.description));
+                }
+            }
+            prompt.push_str("Respond with the single option label.");
+            let mut groups = vec![labels];
+            if question.choices.len() <= 10 {
+                groups.push((0..question.choices.len()).map(|i| i.to_string()).collect());
+            }
+            groups
+        }
+        "score" => {
+            let labels = score_labels(question.levels.len());
+            for (label, level) in labels.iter().zip(&question.levels) {
+                if level.description.trim().is_empty() {
+                    prompt.push_str(&format!("{label}: {}\n", level.label));
+                } else {
+                    prompt.push_str(&format!(
+                        "{label}: {} - {}\n",
+                        level.label, level.description
+                    ));
+                }
+            }
+            if question.levels.len() <= 10 {
+                prompt.push_str("Respond with the single score digit.");
+            } else {
+                prompt.push_str("Respond with the single score letter.");
+            }
+            vec![labels]
+        }
+        other => {
+            return Err(ApiError::invalid_request(
+                "invalid_question_type",
+                format!("unsupported question type `{other}`"),
+            ));
+        }
+    };
+
+    let messages = vec![
+        Message {
+            role: "system".to_string(),
+            content: Some(Value::String(SYSTEM_FRAMING.to_string())),
+            ..Message::default()
+        },
+        Message {
+            role: "user".to_string(),
+            content: Some(Value::String(prompt)),
+            ..Message::default()
+        },
+    ];
+    Ok(DecideItem {
+        messages,
+        candidate_groups,
+    })
+}
+
+/// Computes stable `(probability, logprob)` pairs via `f64` log-sum-exp.
+pub(crate) fn log_softmax_f64(logits: &[f32]) -> Result<Vec<(f64, f64)>, ApiError> {
+    if logits.is_empty() {
+        return Err(ApiError::internal("decision candidate logits are empty"));
+    }
+    let mut max_z = f64::NEG_INFINITY;
+    for &z in logits {
+        let z64 = f64::from(z);
+        if !z64.is_finite() {
+            return Err(ApiError::internal("non-finite candidate logit"));
+        }
+        if z64 > max_z {
+            max_z = z64;
+        }
+    }
+    let sum_exp: f64 = logits.iter().map(|&z| (f64::from(z) - max_z).exp()).sum();
+    let log_z = max_z + sum_exp.ln();
+    Ok(logits
+        .iter()
+        .map(|&z| {
+            let logp = f64::from(z) - log_z;
+            let p = logp.exp().clamp(0.0, 1.0);
+            (p, logp)
+        })
+        .collect())
+}
+
+fn score_question(
+    question: &DecideQuestion,
+    logits: &[f32],
+) -> Result<serde_json::Value, ApiError> {
+    let probs = log_softmax_f64(logits)?;
+    match question.kind.as_str() {
+        "predicate" => {
+            if probs.len() != 2 {
+                return Err(ApiError::internal(format!(
+                    "predicate `{}` expected 2 candidate logits, got {}",
+                    question.name,
+                    probs.len()
+                )));
+            }
+            let p_yes = probs[0].0;
+            let confidence = p_yes.max(1.0 - p_yes);
+            Ok(json!({
+                "name": question.name,
+                "type": "predicate",
+                "probability": p_yes,
+                "confidence": confidence,
+            }))
+        }
+        "choice" => {
+            if probs.len() != question.choices.len() {
+                return Err(ApiError::internal(format!(
+                    "choice `{}` expected {} candidate logits, got {}",
+                    question.name,
+                    question.choices.len(),
+                    probs.len()
+                )));
+            }
+            let mut best_idx = 0usize;
+            let mut best_prob = -1.0_f64;
+            let mut entries = Vec::with_capacity(question.choices.len());
+            for (idx, (opt, &(prob, logprob))) in question.choices.iter().zip(&probs).enumerate() {
+                if prob > best_prob {
+                    best_prob = prob;
+                    best_idx = idx;
+                }
+                entries.push(json!({
+                    "value": opt.value,
+                    "probability": prob,
+                    "logprob": logprob,
+                }));
+            }
+            Ok(json!({
+                "name": question.name,
+                "type": "choice",
+                "choice": question.choices[best_idx].value,
+                "confidence": best_prob,
+                "probabilities": entries,
+            }))
+        }
+        "score" => {
+            if probs.len() != question.levels.len() {
+                return Err(ApiError::internal(format!(
+                    "score `{}` expected {} candidate logits, got {}",
+                    question.name,
+                    question.levels.len(),
+                    probs.len()
+                )));
+            }
+            let denom = (question.levels.len() - 1) as f64;
+            let mut expected = 0.0_f64;
+            let mut best_prob = -1.0_f64;
+            let mut entries = Vec::with_capacity(question.levels.len());
+            for (idx, (level, &(prob, logprob))) in question.levels.iter().zip(&probs).enumerate() {
+                expected += (idx as f64) * prob;
+                if prob > best_prob {
+                    best_prob = prob;
+                }
+                entries.push(json!({
+                    "label": level.label,
+                    "value": idx,
+                    "probability": prob,
+                    "logprob": logprob,
+                }));
+            }
+            let score = (expected / denom).clamp(0.0, 1.0);
+            Ok(json!({
+                "name": question.name,
+                "type": "score",
+                "score": score,
+                "confidence": best_prob,
+                "probabilities": entries,
+            }))
+        }
+        other => Err(ApiError::invalid_request(
+            "invalid_question_type",
+            format!("unsupported question type `{other}`"),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_softmax_f64_is_shift_invariant_and_overflow_safe() {
+        let base = log_softmax_f64(&[1.0_f32, 3.0_f32, -2.0_f32]).expect("base");
+        let shifted = log_softmax_f64(&[1001.0_f32, 1003.0_f32, 998.0_f32]).expect("shifted");
+        let sum: f64 = shifted.iter().map(|(p, _)| *p).sum();
+        assert!((sum - 1.0).abs() < 1e-12);
+        for ((p1, lp1), (p2, lp2)) in base.iter().zip(&shifted) {
+            assert!((p1 - p2).abs() < 1e-12);
+            assert!((lp1 - lp2).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn score_labels_use_digits_up_to_ten_and_letters_above_ten() {
+        assert_eq!(score_labels(3), vec!["0", "1", "2"]);
+        assert_eq!(
+            score_labels(10),
+            vec!["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+        );
+        let eleven = score_labels(11);
+        assert_eq!(eleven.len(), 11);
+        assert_eq!(eleven[0], "A");
+        assert_eq!(eleven[10], "K");
+    }
+}

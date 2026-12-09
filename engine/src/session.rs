@@ -72,6 +72,16 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
         self.last_gen_text.clear();
     }
 
+    /// Prefill `tokens` (reusing any matching KV prefix via `rewind`) and
+    /// return the final position's raw logits plus the count of newly prefilled
+    /// tokens. Clears tracked text prefix so subsequent text turns re-encode
+    /// safely against the updated token context.
+    pub fn prefill_logits(&mut self, tokens: &[i32]) -> Result<(Vec<f32>, usize), String> {
+        self.last_prompt.clear();
+        self.last_gen_text.clear();
+        self.generator.prefill_logits(tokens)
+    }
+
     /// Encode `prompt`, reusing cached context tokens when `prompt` extends
     /// `last_prompt + last_gen_text` without altering the token prefix.
     pub fn encode_prompt(&self, prompt: &str) -> Result<Vec<i32>, String> {
@@ -383,5 +393,25 @@ mod tests {
         let t2 = session.generate("xay", 0, None, None).unwrap();
         assert_eq!(t2.stats.prompt_tokens, 1);
         assert_eq!(session.model().resets, 0);
+    }
+
+    #[test]
+    fn prefill_logits_updates_context_and_invalidates_text_prefix() {
+        let outputs = vec![
+            i32::from(b'a'),
+            i32::from(b'b'),
+            i32::from(b'c'),
+            i32::from(b'!'),
+        ];
+        let mut session = Session::new(
+            ScriptedModel::new(outputs),
+            greedy(),
+            MockCodec { merge_ab: false },
+            vec![i32::from(b'!')],
+        );
+        let (logits, n) = session.prefill_logits(&[10, 20]).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(logits.len(), 256);
+        assert_eq!(session.context(), &[10, 20]);
     }
 }

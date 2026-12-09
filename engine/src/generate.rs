@@ -270,6 +270,80 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         self.run_cancellable(all_tokens, Some(embeds), steps, None, stream)
     }
 
+    /// Prefill `all_tokens` (reusing any matching KV prefix via `rewind`) and
+    /// return the final position's raw logits plus the count of newly prefilled
+    /// tokens, keeping `self.context` synchronized with the model's KV cache.
+    pub fn prefill_logits(&mut self, all_tokens: &[i32]) -> Result<(Vec<f32>, usize), String> {
+        if all_tokens.is_empty() {
+            return Err("prefill_logits requires at least one token".to_string());
+        }
+        let (logits, prompt_tokens, _) = self.prefill_prefix(all_tokens, None, None)?;
+        Ok((logits, prompt_tokens))
+    }
+
+    /// Aligns `self.context` to the longest reusable prefix of `all_tokens`
+    /// (keeping at most `all_tokens.len() - 1` tokens so the final position
+    /// always produces logits) and prefills the remaining suffix.
+    fn prefill_prefix(
+        &mut self,
+        all_tokens: &[i32],
+        embeds: Option<&[Option<Vec<f32>>]>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(Vec<f32>, usize, bool), String> {
+        // A prompt that departs from the context partway (a chat template that
+        // drops earlier thinking, a retry, an edit) keeps the common prefix when
+        // the driver can rewind to it, so only the changed tail is prefilled.
+        // At least one prompt token is always run, because sampling and logits
+        // scoring need its output.
+        let common = all_tokens
+            .iter()
+            .zip(&self.context)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let keep = common.min(all_tokens.len().saturating_sub(1));
+        if self.context.len() > keep {
+            if keep > 0 && self.model.rewind(keep) {
+                self.context.truncate(keep);
+            } else {
+                self.model.reset();
+                self.context.clear();
+            }
+        }
+
+        let start = self.context.len();
+        let new_tokens = &all_tokens[start..];
+        let mut prompt_tokens = 0usize;
+        // Prefer the prefill hook for a multi-token prompt and leave the
+        // single-token (and empty) case to the per-token loop.
+        let logits = match embeds.map(|embeds| &embeds[start..]) {
+            Some(embeds) if !new_tokens.is_empty() => {
+                let out = self.model.prefill_embeds(new_tokens, embeds)?;
+                self.context.extend_from_slice(new_tokens);
+                prompt_tokens = new_tokens.len();
+                out
+            }
+            _ if new_tokens.len() > 1 => {
+                let out = self.model.prefill(new_tokens)?;
+                self.context.extend_from_slice(new_tokens);
+                prompt_tokens = new_tokens.len();
+                out
+            }
+            _ => {
+                let mut last = Vec::new();
+                for &id in new_tokens {
+                    if is_cancelled(cancel) {
+                        return Ok((last, prompt_tokens, true));
+                    }
+                    last = self.model.forward_token(id)?;
+                    self.context.push(id);
+                    prompt_tokens += 1;
+                }
+                last
+            }
+        };
+        Ok((logits, prompt_tokens, false))
+    }
+
     /// Generate up to `steps` tokens, checking `cancel` before prefill and
     /// before every decode step.
     ///
@@ -299,62 +373,11 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             return Ok((self.context.clone(), stats));
         }
 
-        // A prompt that departs from the context partway (a chat template that
-        // drops earlier thinking, a retry, an edit) keeps the common prefix when
-        // the driver can rewind to it, so only the changed tail is prefilled.
-        // At least one prompt token is always run, because sampling needs its
-        // logits.
-        let common = all_tokens
-            .iter()
-            .zip(&self.context)
-            .take_while(|(a, b)| a == b)
-            .count();
-        if common < self.context.len() {
-            let keep = common.min(all_tokens.len().saturating_sub(1));
-            if keep > 0 && self.model.rewind(keep) {
-                self.context.truncate(keep);
-            } else {
-                self.model.reset();
-                self.context.clear();
-            }
-        }
-
         let prompt_started = std::time::Instant::now();
-        let start = self.context.len();
-        let new_tokens = &all_tokens[start..];
-        // Prefer the prefill hook for a multi-token prompt and leave the
-        // single-token (and empty) case to the per-token loop.
-        let logits = match embeds.map(|embeds| &embeds[start..]) {
-            Some(embeds) if !new_tokens.is_empty() => {
-                let out = self.model.prefill_embeds(new_tokens, embeds)?;
-                self.context.extend_from_slice(new_tokens);
-                stats.prompt_tokens = new_tokens.len();
-                out
-            }
-            _ if new_tokens.len() > 1 => {
-                let out = self.model.prefill(new_tokens)?;
-                self.context.extend_from_slice(new_tokens);
-                stats.prompt_tokens = new_tokens.len();
-                out
-            }
-            _ => {
-                let mut last = Vec::new();
-                for &id in new_tokens {
-                    if is_cancelled(cancel) {
-                        stats.cancelled = true;
-                        stats.prompt_duration = prompt_started.elapsed();
-                        return Ok((self.context.clone(), stats));
-                    }
-                    last = self.model.forward_token(id)?;
-                    self.context.push(id);
-                    stats.prompt_tokens += 1;
-                }
-                last
-            }
-        };
+        let (logits, prompt_tokens, cancelled) = self.prefill_prefix(all_tokens, embeds, cancel)?;
+        stats.prompt_tokens = prompt_tokens;
         stats.prompt_duration = prompt_started.elapsed();
-
-        if is_cancelled(cancel) {
+        if cancelled || is_cancelled(cancel) {
             stats.cancelled = true;
             return Ok((self.context.clone(), stats));
         }
@@ -1058,5 +1081,55 @@ mod tests {
         assert_eq!(stats.tokens_generated, 2);
         assert!(stats.cancelled);
         assert_eq!(g.context(), &[0, 1, 2]);
+    }
+
+    #[test]
+    fn prefill_logits_reuses_prefix_via_rewind_and_syncs_context() {
+        let mut g = Generator::new(RewindModel::new(true), greedy(), FakeDecoder, vec![]);
+        let (first_logits, first_n) = g.prefill_logits(&[10, 20, 30, 40]).unwrap();
+        assert_eq!(first_n, 4);
+        assert_eq!(first_logits.len(), 8);
+        assert_eq!(g.context(), &[10, 20, 30, 40]);
+
+        g.model_mut().ran.clear();
+        let (second_logits, second_n) = g.prefill_logits(&[10, 20, 99, 100]).unwrap();
+        assert_eq!(second_n, 2);
+        assert_eq!(second_logits.len(), 8);
+        assert_eq!(g.model().rewinds, vec![2]);
+        assert_eq!(g.model().inner.resets, 0);
+        assert_eq!(g.model().ran, vec![99, 100]);
+        assert_eq!(g.context(), &[10, 20, 99, 100]);
+
+        // Re-evaluating the exact same prompt still runs the final token so
+        // fresh logits are returned.
+        g.model_mut().ran.clear();
+        let (same_logits, same_n) = g.prefill_logits(&[10, 20, 99, 100]).unwrap();
+        assert_eq!(same_n, 1);
+        assert_eq!(same_logits.len(), 8);
+        assert_eq!(g.model().rewinds, vec![2, 3]);
+        assert_eq!(g.model().ran, vec![100]);
+        assert_eq!(g.context(), &[10, 20, 99, 100]);
+    }
+
+    #[test]
+    fn prefill_logits_resets_when_rewind_is_refused() {
+        let mut g = Generator::new(RewindModel::new(false), greedy(), FakeDecoder, vec![]);
+        let (_, first_n) = g.prefill_logits(&[1, 2, 3, 4]).unwrap();
+        assert_eq!(first_n, 4);
+
+        g.model_mut().ran.clear();
+        let (logits, second_n) = g.prefill_logits(&[1, 2, 8, 9]).unwrap();
+        assert_eq!(logits.len(), 8);
+        assert_eq!(second_n, 4);
+        assert_eq!(g.model().rewinds, vec![2]);
+        assert_eq!(g.model().inner.resets, 1);
+        assert_eq!(g.model().ran, vec![1, 2, 8, 9]);
+        assert_eq!(g.context(), &[1, 2, 8, 9]);
+    }
+
+    #[test]
+    fn prefill_logits_rejects_empty_prompt() {
+        let mut g = Generator::new(RewindModel::new(true), greedy(), FakeDecoder, vec![]);
+        assert!(g.prefill_logits(&[]).is_err());
     }
 }

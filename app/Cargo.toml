@@ -33,6 +33,10 @@ serde = { version = "1", features = ["derive"] }
 rustyline = "19"
 # Lets Ctrl-C stop a reply instead of the process.
 ctrlc = "3"
+# HTTP/1.1 serving and SSE streaming for `mantle serve` (ADR-027).
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "sync", "signal", "time"] }
+futures-core = "0.3"
 
 # Terminal mode and poll for Esc stopping a reply; already in the tree through
 # rustyline, so no new crate is built.
