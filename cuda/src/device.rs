@@ -3396,6 +3396,35 @@ impl DeviceModel {
         } else {
             (planned_weights, fixed)
         };
+        let matrices_after_embed =
+            planned_matrices.saturating_add(if device_embedding { embedding_extra } else { 0 });
+        let markov_w1_extra = match instance.inkling_mtp.as_deref() {
+            Some(mtp_w) if embedding_gatherable(&mtp_w.markov.markov_w1) => {
+                planned_weight_bytes_inner(
+                    &instance,
+                    device_embedding,
+                    true,
+                    &moe_on_device,
+                    &shared_on_device,
+                )?
+                .saturating_sub(matrices_after_embed)
+            }
+            _ => usize::MAX,
+        };
+        let device_markov_w1 = markov_w1_extra == 0
+            || (markov_w1_extra != usize::MAX
+                && fixed
+                    .saturating_add(markov_w1_extra)
+                    .saturating_add(embed_kv_reserve)
+                    <= budget);
+        let (planned_weights, fixed) = if device_markov_w1 {
+            (
+                planned_weights.saturating_add(markov_w1_extra),
+                fixed.saturating_add(markov_w1_extra),
+            )
+        } else {
+            (planned_weights, fixed)
+        };
         let refuse = |free: usize, weights: usize| DeviceError::InsufficientVram {
             needed: weights
                 .saturating_add(requested_kv)
@@ -3484,6 +3513,7 @@ impl DeviceModel {
                 &cuda,
                 mtp_w,
                 draft_tokens,
+                device_markov_w1,
                 &mut cache,
             )?),
             _ => None,
@@ -7776,6 +7806,22 @@ fn planned_weight_bytes_with(
     moe_on_device: &[bool],
     shared_on_device: &[bool],
 ) -> Result<usize, DeviceError> {
+    planned_weight_bytes_inner(
+        instance,
+        resident_embedding,
+        false,
+        moe_on_device,
+        shared_on_device,
+    )
+}
+
+fn planned_weight_bytes_inner(
+    instance: &Instance,
+    resident_embedding: bool,
+    resident_markov_w1: bool,
+    moe_on_device: &[bool],
+    shared_on_device: &[bool],
+) -> Result<usize, DeviceError> {
     let mut seen: HashMap<(usize, usize, u8), usize> = HashMap::new();
     let mut total = 0usize;
     account_weight(&instance.output, &mut seen, &mut total)?;
@@ -7854,7 +7900,7 @@ fn planned_weight_bytes_with(
         account_mixer_weights(head, &mut seen, &mut total)?;
     }
     if let Some(mtp_w) = instance.inkling_mtp.as_deref() {
-        mtp::account_mtp_matrices(mtp_w, &mut seen, &mut total)?;
+        mtp::account_mtp_matrices(mtp_w, resident_markov_w1, &mut seen, &mut total)?;
     }
     Ok(total)
 }
@@ -11073,5 +11119,207 @@ mod tests {
             max_diff < 1e-4,
             "qwen4 GPU shared expert diverged from CPU shared fallback: max_diff={max_diff:.2e}"
         );
+    }
+
+    #[test]
+    fn cuda_sync_free_mtp_matches_plain_greedy_and_runs_stochastic() {
+        use mantle_decoding::sampler::{Sampler, SamplerConfig};
+        use mantle_engine::generate::{Decoder, Generator};
+        use mantle_engine::runtime::{
+            InklingMtpLayerWeights, InklingMtpMarkovWeights, InklingMtpWeights, MtpConfig,
+        };
+
+        struct NoopDecoder;
+        impl Decoder for NoopDecoder {
+            fn decode(&self, _ids: &[i32]) -> Result<String, String> {
+                Ok(String::new())
+            }
+        }
+
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+
+        let path = tiny_inkling_path();
+        let load_opts = LoadOptions {
+            build_quant_cache: false,
+            cache_q8: false,
+            cache_type: KvDtype::F16,
+            ..LoadOptions::default()
+        };
+        let base_inst = loader::load_model(&path, 64, &load_opts).expect("load tiny inkling");
+        let passes = base_inst.config.loop_passes_max.max(1);
+        let hidden = base_inst.config.embedding_length;
+        let vocab = base_inst.config.vocab_size;
+        let layer_len = base_inst.layers.len();
+        let loop_span = base_inst
+            .config
+            .loop_layer_end
+            .min(layer_len)
+            .saturating_sub(base_inst.config.loop_layer_start.min(layer_len));
+        let total_visits = layer_len + loop_span * passes.saturating_sub(1);
+
+        let det_vec = |name: &str, len: usize, seed: u64, scale: f32| -> LoadedVec {
+            let mut s = seed.wrapping_add(0x9e3779b97f4a7c15);
+            let values = (0..len)
+                .map(|_| {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let u = ((s >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+                    u * scale
+                })
+                .collect();
+            LoadedVec {
+                name: name.to_string(),
+                dtype: ModelDType::F32,
+                values,
+            }
+        };
+        let det_weight = |name: &str, rows: usize, cols: usize, seed: u64, scale: f32| -> Weight {
+            let v = det_vec(name, rows * cols, seed, scale);
+            let mut bytes = Vec::with_capacity(v.values.len() * 4);
+            for val in v.values {
+                bytes.extend_from_slice(&val.to_le_bytes());
+            }
+            Weight::Dense {
+                name: name.to_string(),
+                mat: Mat::from_owned(rows, cols, ModelDType::F32, bytes).expect("mat"),
+            }
+        };
+
+        let heads = 4usize;
+        let kv_heads = 2usize;
+        let head_dim = hidden / heads;
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let inter = hidden * 2;
+        let rank = 16usize;
+        let num_layers = 2usize;
+        let tap_ids = vec![0, total_visits / 2, total_visits];
+        let mut fuse_alpha = Vec::new();
+        for r in 0..=num_layers {
+            let raw: Vec<f32> = (0..tap_ids.len())
+                .map(|k| ((r * 3 + k) as f32) * 0.25)
+                .collect();
+            let max_v = raw.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = raw.iter().map(|&v| (v - max_v).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            fuse_alpha.push(exps.into_iter().map(|v| v / sum).collect());
+        }
+        let layers = (0..num_layers)
+            .map(|i| {
+                let is_local = i == 0;
+                let s = (i as u64 + 1) * 100;
+                InklingMtpLayerWeights {
+                    index: i,
+                    is_local,
+                    sliding_window: if is_local { 4 } else { 0 },
+                    dflare_norm: det_vec("dflare_norm", hidden, s + 1, 1.0),
+                    input_layernorm: det_vec("input_layernorm", hidden, s + 2, 1.0),
+                    post_attention_layernorm: det_vec("post_attn_norm", hidden, s + 3, 1.0),
+                    q_proj: det_weight("q_proj", q_dim, hidden, s + 4, 0.2),
+                    q_norm: det_vec("q_norm", head_dim, s + 5, 1.0),
+                    k_proj: det_weight("k_proj", kv_dim, hidden, s + 6, 0.2),
+                    k_norm: det_vec("k_norm", head_dim, s + 7, 1.0),
+                    v_proj: det_weight("v_proj", kv_dim, hidden, s + 8, 0.2),
+                    k_proj_ctx: det_weight("k_proj_ctx", kv_dim, hidden, s + 9, 0.2),
+                    k_norm_ctx: det_vec("k_norm_ctx", head_dim, s + 10, 1.0),
+                    v_proj_ctx: det_weight("v_proj_ctx", kv_dim, hidden, s + 11, 0.2),
+                    o_proj: det_weight("o_proj", hidden, q_dim, s + 12, 0.2),
+                    gate_proj: det_weight("gate_proj", inter, hidden, s + 13, 0.2),
+                    up_proj: det_weight("up_proj", inter, hidden, s + 14, 0.2),
+                    down_proj: det_weight("down_proj", hidden, inter, s + 15, 0.2),
+                }
+            })
+            .collect();
+        let mtp_weights = InklingMtpWeights {
+            config: MtpConfig {
+                hidden_size: hidden,
+                num_hidden_layers: num_layers,
+                num_attention_heads: heads,
+                num_key_value_heads: kv_heads,
+                head_dim,
+                intermediate_size: inter,
+                max_position_embeddings: 4096,
+                rms_norm_eps: 1e-6,
+                rope_theta: 1_000_000.0,
+                local_layer_ids: vec![0],
+                sliding_window_size: 4,
+                block_size: 4,
+                markov_rank: rank,
+                target_layer_ids: tap_ids,
+            },
+            fuse_alpha,
+            mask_embed: det_vec("mask_embed", hidden, 777, 0.5),
+            norm: det_vec("norm", hidden, 778, 1.0),
+            layers,
+            markov: InklingMtpMarkovWeights {
+                dflare_norm: det_vec("markov_dflare", hidden, 900, 1.0),
+                markov_w1: det_weight("markov_w1", vocab, rank, 901, 0.2),
+                rnn_proj_weight: det_weight(
+                    "rnn_proj_w",
+                    3 * rank,
+                    2 * rank + 2 * hidden,
+                    902,
+                    0.1,
+                ),
+                rnn_proj_bias: det_vec("rnn_proj_b", 3 * rank, 903, 0.1),
+                hidden_out_weight: det_weight("hidden_out_w", hidden, rank, 904, 0.2),
+                hidden_out_bias: det_vec("hidden_out_b", hidden, 905, 0.1),
+            },
+        };
+
+        let plain_opts = DeviceOptions {
+            max_context: 64,
+            host_routed_experts: true,
+            ..DeviceOptions::default()
+        };
+        let plain_dev =
+            DeviceModel::from_instance(cuda, base_inst, &plain_opts).expect("plain device");
+        let greedy_sampler = || {
+            Sampler::new(SamplerConfig {
+                temperature: 0.0,
+                repeat_penalty: 1.0,
+                ..Default::default()
+            })
+        };
+        let prompt = [3i32, 7, 11, 5, 2];
+        let mut plain_gen = Generator::new(plain_dev, greedy_sampler(), NoopDecoder, vec![]);
+        let (plain_out, _) = plain_gen.run(&prompt, 16, None).expect("plain greedy");
+        drop(plain_gen);
+
+        let cuda2 = Cuda::new().expect("cuda");
+        let mut mtp_inst = loader::load_model(&path, 64, &load_opts).expect("load tiny inkling 2");
+        mtp_inst.inkling_mtp = Some(Box::new(mtp_weights));
+        let mtp_opts = DeviceOptions {
+            max_context: 64,
+            host_routed_experts: true,
+            mtp: true,
+            ..DeviceOptions::default()
+        };
+        let mtp_dev = DeviceModel::from_instance(cuda2, mtp_inst, &mtp_opts).expect("mtp device");
+        let mut mtp_gen = Generator::new(mtp_dev, greedy_sampler(), NoopDecoder, vec![]);
+        let (spec_out, spec_stats) = mtp_gen.run(&prompt, 16, None).expect("mtp greedy");
+        assert!(spec_stats.spec_rounds > 0);
+        assert_eq!(
+            spec_out, plain_out,
+            "CUDA sync-free MTP greedy must match plain CUDA greedy identically"
+        );
+
+        mtp_gen.reset();
+        mtp_gen.set_sampler(Sampler::new(SamplerConfig {
+            seed: 42,
+            temperature: 0.8,
+            top_k: 40,
+            top_p: 0.95,
+            repeat_penalty: 1.0,
+            ..Default::default()
+        }));
+        let (stoch_out, stoch_stats) = mtp_gen.run(&prompt, 16, None).expect("mtp stochastic");
+        assert_eq!(stoch_out.len(), prompt.len() + 16);
+        assert!(stoch_stats.spec_rounds > 0);
+        assert!(stoch_stats.spec_drafted > 0);
     }
 }

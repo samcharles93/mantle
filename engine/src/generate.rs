@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mantle_decoding::sampler::Sampler;
+use mantle_decoding::sampler::{SampleDist, Sampler, SpeculativeDecision};
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
@@ -96,6 +96,96 @@ pub struct Speculator {
     pub confidence: f64,
 }
 
+/// Verification decision for a single drafted token slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyAction {
+    Accept,
+    Reject(i32),
+}
+
+/// Target continuation returned by [`SpeculativeDraft::speculate`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpeculateNext {
+    /// Already-sampled replacement or greedy bonus token for the next anchor.
+    Token(i32),
+    /// Bonus-position target logits to sample the next anchor from.
+    Logits(Vec<f32>),
+}
+
+/// Sampling and rejection-verification callbacks passed into [`SpeculativeDraft::speculate`].
+pub trait SpeculateOracle {
+    /// True when the active sampler is stochastic and needs full draft logits
+    /// for exact rejection sampling.
+    fn needs_draft_logits(&self) -> bool;
+
+    /// Sample one draft token from `logits` and record its filtered distribution.
+    fn sample_draft(&mut self, logits: &mut [f32]) -> i32;
+
+    /// Verify `drafted` at slot `slot` against `target_logits`.
+    fn verify(
+        &mut self,
+        slot: usize,
+        target_logits: &mut [f32],
+        drafted: i32,
+        conf: f32,
+    ) -> VerifyAction;
+}
+
+struct RoundOracle<'a> {
+    sampler: &'a mut Sampler,
+    stop_ids: &'a [i32],
+    run_toks: Vec<i32>,
+    draft_toks: Vec<i32>,
+    draft_dists: Vec<SampleDist>,
+    confidence: f64,
+}
+
+impl SpeculateOracle for RoundOracle<'_> {
+    fn needs_draft_logits(&self) -> bool {
+        !self.sampler.is_greedy()
+    }
+
+    fn sample_draft(&mut self, logits: &mut [f32]) -> i32 {
+        let (tok, dist) = self
+            .sampler
+            .sample_with_dist(logits, &self.draft_toks, self.stop_ids);
+        let tok_i32 = tok as i32;
+        self.draft_toks.push(tok_i32);
+        self.draft_dists.push(dist);
+        tok_i32
+    }
+
+    fn verify(
+        &mut self,
+        slot: usize,
+        target_logits: &mut [f32],
+        drafted: i32,
+        conf: f32,
+    ) -> VerifyAction {
+        let target_dist = self
+            .sampler
+            .distribution(target_logits, &self.run_toks, self.stop_ids);
+        let draft_dist = self.draft_dists.get(slot);
+        match self
+            .sampler
+            .verify_speculative(&target_dist, draft_dist, drafted as usize)
+        {
+            SpeculativeDecision::Accept => {
+                self.run_toks.push(drafted);
+                VerifyAction::Accept
+            }
+            SpeculativeDecision::Reject(rep) => {
+                if self.confidence > 0.0 && conf >= self.confidence as f32 {
+                    self.run_toks.push(drafted);
+                    VerifyAction::Accept
+                } else {
+                    VerifyAction::Reject(rep as i32)
+                }
+            }
+        }
+    }
+}
+
 /// The draft half of a speculative pair.
 pub trait SpeculativeDraft {
     fn speculator(&self) -> Speculator;
@@ -104,17 +194,24 @@ pub trait SpeculativeDraft {
     /// Discard injected positions at and after `pos`; 0 resets.
     fn truncate(&mut self, pos: usize);
     /// Draft up to `n` tokens after `anchor` and verify them against the target
-    /// in one batched forward. `disagree` decides per row whether the target
-    /// rejects `drafted`; it receives a mutable copy of the row because samplers
-    /// apply the repetition penalty in place. Returns the accepted tokens
-    /// (always starting with `anchor`) and the target distribution for the next
-    /// position.
+    /// in one batched forward using `oracle`. Returns the accepted tokens
+    /// (always starting with `anchor`) and the continuation for the next anchor.
     fn speculate(
         &mut self,
         anchor: i32,
         n: usize,
-        disagree: &mut dyn FnMut(&mut [f32], i32, f32) -> bool,
-    ) -> Result<(Vec<i32>, Vec<f32>), String>;
+        oracle: &mut dyn SpeculateOracle,
+    ) -> Result<(Vec<i32>, SpeculateNext), String>;
+
+    /// Optional device-side greedy speculative round: drafts, verifies, and
+    /// computes argmax tokens on device without downloading full logits.
+    fn speculate_greedy(
+        &mut self,
+        _anchor: i32,
+        _n: usize,
+    ) -> Option<Result<(Vec<i32>, i32), String>> {
+        None
+    }
 }
 
 /// Token decoding for stream output.
@@ -455,18 +552,26 @@ impl<M: Model, D: Decoder> Generator<M, D> {
     /// the returned logits are the target distribution for the next position.
     fn run_speculative(
         &mut self,
-        mut q: Vec<f32>,
+        q: Vec<f32>,
         limit: usize,
         cancel: Option<&AtomicBool>,
         stream: &mut Option<&mut dyn FnMut(&str)>,
         stats: &mut Stats,
     ) -> Result<Option<Vec<f32>>, String> {
+        let mut next_anchor = SpeculateNext::Logits(q);
         while stats.tokens_generated < limit {
             if is_cancelled(cancel) {
                 stats.cancelled = true;
                 return Ok(None);
             }
-            let anchor = self.sampler.sample(&mut q, &self.context, &self.stop_ids) as i32;
+            let anchor = match next_anchor {
+                SpeculateNext::Token(tok) => tok,
+                SpeculateNext::Logits(mut logits) => {
+                    self.sampler
+                        .sample(&mut logits, &self.context, &self.stop_ids)
+                        as i32
+                }
+            };
             if self.stop.contains(anchor) {
                 return Ok(None);
             }
@@ -495,26 +600,31 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                     .map_err(|e| e.to_string())?;
                 return Ok(Some(next));
             }
-            // The penalty window for row i must include the round's accepted
-            // prefix (anchor + drafted[:i]), matching the per-token loop where
-            // every committed token is in the window.
-            let mut run_toks = self.context.clone();
-            let confidence = spec.confidence;
-            let (accepted, next) = {
+            let can_device_greedy = self.sampler.can_use_device_greedy() && spec.confidence <= 0.0;
+            let (accepted, next) = if can_device_greedy
+                && let Some(draft) = self.model.speculative_draft()
+                && let Some(res) = draft.speculate_greedy(anchor, n)
+            {
+                let (acc, next_tok) = res.map_err(|e| format!("speculate: {e}"))?;
+                (acc, SpeculateNext::Token(next_tok))
+            } else {
+                // The penalty window for row i must include the round's accepted
+                // prefix (anchor + drafted[:i]), matching the per-token loop
+                // where every committed token is in the window.
+                let mut oracle = RoundOracle {
+                    sampler: &mut self.sampler,
+                    stop_ids: &self.stop_ids,
+                    run_toks: self.context.clone(),
+                    draft_toks: self.context.clone(),
+                    draft_dists: Vec::with_capacity(n),
+                    confidence: spec.confidence,
+                };
                 let draft = match self.model.speculative_draft() {
                     Some(draft) => draft,
                     None => return Err("speculative draft disappeared".to_string()),
                 };
-                let mut disagree = |row: &mut [f32], drafted: i32, conf: f32| -> bool {
-                    let sampled = self.sampler.sample(row, &run_toks, &self.stop_ids) as i32;
-                    if sampled == drafted {
-                        run_toks.push(drafted);
-                        return false;
-                    }
-                    !(confidence > 0.0 && conf >= confidence as f32)
-                };
                 draft
-                    .speculate(anchor, n, &mut disagree)
+                    .speculate(anchor, n, &mut oracle)
                     .map_err(|e| format!("speculate: {e}"))?
             };
             if accepted.first() != Some(&anchor) {
@@ -525,7 +635,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             stats.spec_rounds += 1;
             stats.spec_drafted += n;
             stats.spec_accepted += accepted.len().saturating_sub(1);
-            q = next;
+            next_anchor = next;
             let mut stopped = false;
             for &tok in &accepted[1..] {
                 if stats.tokens_generated >= limit {
@@ -829,15 +939,16 @@ mod tests {
             &mut self,
             anchor: i32,
             _n: usize,
-            disagree: &mut dyn FnMut(&mut [f32], i32, f32) -> bool,
-        ) -> Result<(Vec<i32>, Vec<f32>), String> {
+            oracle: &mut dyn SpeculateOracle,
+        ) -> Result<(Vec<i32>, SpeculateNext), String> {
             let mut row = self.row.clone();
-            let accepted = if disagree(&mut row, self.drafted, self.conf) {
-                vec![anchor]
-            } else {
-                vec![anchor, self.drafted]
-            };
-            Ok((accepted, self.row.clone()))
+            match oracle.verify(0, &mut row, self.drafted, self.conf) {
+                VerifyAction::Accept => Ok((
+                    vec![anchor, self.drafted],
+                    SpeculateNext::Logits(self.row.clone()),
+                )),
+                VerifyAction::Reject(rep) => Ok((vec![anchor], SpeculateNext::Token(rep))),
+            }
         }
     }
 
@@ -894,6 +1005,90 @@ mod tests {
         assert!(speculative_output(0.9, 0.95, 9).contains(&9));
         assert!(!speculative_output(0.9, 0.5, 9).contains(&9));
         assert!(!speculative_output(1.1, 1.0, 9).contains(&9));
+    }
+
+    #[test]
+    fn stochastic_speculative_accepts_matching_draft_logits() {
+        struct MatchingStochasticDraft {
+            logits: Vec<f32>,
+        }
+
+        impl SpeculativeDraft for MatchingStochasticDraft {
+            fn speculator(&self) -> Speculator {
+                Speculator {
+                    tokens: 3,
+                    confidence: 0.0,
+                }
+            }
+
+            fn room(&self) -> usize {
+                32
+            }
+
+            fn truncate(&mut self, _pos: usize) {}
+
+            fn speculate(
+                &mut self,
+                anchor: i32,
+                n: usize,
+                oracle: &mut dyn SpeculateOracle,
+            ) -> Result<(Vec<i32>, SpeculateNext), String> {
+                let mut drafted = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let mut dl = self.logits.clone();
+                    let tok = if oracle.needs_draft_logits() {
+                        oracle.sample_draft(&mut dl)
+                    } else {
+                        0
+                    };
+                    drafted.push(tok);
+                }
+                let mut accepted = vec![anchor];
+                for (k, &tok) in drafted.iter().enumerate() {
+                    let mut tl = self.logits.clone();
+                    match oracle.verify(k, &mut tl, tok, 0.0) {
+                        VerifyAction::Accept => accepted.push(tok),
+                        VerifyAction::Reject(rep) => {
+                            return Ok((accepted, SpeculateNext::Token(rep)));
+                        }
+                    }
+                }
+                Ok((accepted, SpeculateNext::Logits(self.logits.clone())))
+            }
+        }
+
+        struct MatchingModel {
+            draft: MatchingStochasticDraft,
+        }
+
+        impl Model for MatchingModel {
+            fn forward_token(&mut self, _id: i32) -> Result<Vec<f32>, String> {
+                Ok(self.draft.logits.clone())
+            }
+
+            fn reset(&mut self) {}
+
+            fn speculative_draft(&mut self) -> Option<&mut dyn SpeculativeDraft> {
+                Some(&mut self.draft)
+            }
+        }
+
+        let logits = vec![2.0, 1.5, 1.0, 0.5, 0.0, -0.5, -1.0, -1.5];
+        let model = MatchingModel {
+            draft: MatchingStochasticDraft { logits },
+        };
+        let sampler = Sampler::new(SamplerConfig {
+            seed: 42,
+            temperature: 0.8,
+            top_k: 8,
+            top_p: 0.95,
+            repeat_penalty: 1.0,
+            ..Default::default()
+        });
+        let mut g = Generator::new(model, sampler, FakeDecoder, vec![]);
+        let (_out, stats) = g.run(&[0], 40, None).unwrap();
+        assert!(stats.spec_rounds > 0);
+        assert_eq!(stats.spec_accepted, stats.spec_drafted);
     }
 
     #[test]

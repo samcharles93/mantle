@@ -107,6 +107,13 @@ int mantleCudaArgMaxF32(
     int n,
     int* outIdx,
     cudaStream_t stream);
+int mantleCudaArgMaxRowsF32(
+    const float* x,
+    int rows,
+    int n,
+    int stride,
+    int* outIdx,
+    cudaStream_t stream);
 
 #ifdef __cplusplus
 }

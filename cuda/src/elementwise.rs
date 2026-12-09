@@ -850,23 +850,58 @@ pub fn argmax_into_n(
     n: usize,
     out_idx: &mut DeviceBuffer,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaArgMaxF32";
-    if out_idx.len < 1 || out_idx.dtype() != DType::I32 {
+    argmax_rows_into(cuda, x, 1, n, n, out_idx)
+}
+
+/// Writes the per-row argmax of `rows` contiguous slices of `n` elements spaced
+/// by `stride` in `x` into `out_idx[..rows]`.
+///
+/// Used by batched MTP verification so `[n, vocab]` logits stay on the device
+/// and only `rows` `i32` indices cross PCIe.
+pub fn argmax_rows_into(
+    cuda: &Cuda,
+    x: &DeviceBuffer,
+    rows: usize,
+    n: usize,
+    stride: usize,
+    out_idx: &mut DeviceBuffer,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaArgMaxRowsF32";
+    if rows == 0 {
+        return Ok(());
+    }
+    if stride < n {
         return Err(CudaError::invalid(
             OP,
-            "out_idx must hold at least one i32 element",
+            format!("stride {stride} must be >= n {n}"),
         ));
     }
-    x.require_len(n, OP)?;
+    if out_idx.len < rows || out_idx.dtype() != DType::I32 {
+        return Err(CudaError::invalid(
+            OP,
+            format!("out_idx must hold at least {rows} i32 elements"),
+        ));
+    }
+    let need_x = (rows - 1)
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(n))
+        .ok_or_else(|| CudaError::invalid(OP, "x span overflows usize"))?;
+    x.require_len(need_x, OP)?;
+    let rows_c = dim(OP, "rows", rows)?;
     let n_cuda = dim(OP, "n", n)?;
+    let stride_c = dim(OP, "stride", stride)?;
     let x_ptr = x.f32_const(OP)?;
     let out_ptr = out_idx.i32_ptr(OP)?;
-    // SAFETY: `x` holds at least `n` f32 elements, `out_idx` holds at least one
-    // i32, and the stream is live.
-    check(
-        unsafe { ffi::mantleCudaArgMaxF32(x_ptr, n_cuda, out_ptr, cuda.stream) },
-        OP,
-    )
+    // SAFETY: `x` covers `(rows - 1) * stride + n` f32 elements, `out_idx` holds
+    // at least `rows` i32 values, and the stream is live.
+    let status = unsafe {
+        if rows == 1 && stride == n {
+            ffi::mantleCudaArgMaxF32(x_ptr, n_cuda, out_ptr, cuda.stream)
+        } else {
+            ffi::mantleCudaArgMaxRowsF32(x_ptr, rows_c, n_cuda, stride_c, out_ptr, cuda.stream)
+        }
+    };
+    check(status, OP)
 }
 
 /// Writes the index of the largest element of `x` into `out_idx[0]`.
@@ -2161,5 +2196,46 @@ mod tests {
                 assert_ne!(got, pos0, "pos={pos} must differ from pos=0");
             }
         }
+    }
+
+    #[test]
+    fn argmax_rows_into_matches_scalar_and_respects_stride() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let rows = 5usize;
+        let n = 300usize;
+        let stride = 320usize;
+        let mut flat = vec![-100.0f32; rows * stride];
+        let mut want = Vec::with_capacity(rows);
+        // Include ties (row 2 has identical peaks at 17 and 290; lower index 17 must win)
+        // and larger padding noise in columns n..stride that must be ignored.
+        for r in 0..rows {
+            let base = r * stride;
+            for c in 0..n {
+                flat[base + c] = ((r * 31 + c * 17) % 101) as f32 * 0.01 - 0.5;
+            }
+            for c in n..stride {
+                flat[base + c] = 999.0;
+            }
+            let peak = match r {
+                0 => 0,
+                1 => 299,
+                2 => {
+                    flat[base + 290] = 42.0;
+                    17
+                }
+                3 => 155,
+                _ => 260,
+            };
+            flat[base + peak] = 42.0;
+            want.push(peak as i32);
+        }
+        let d_x = cuda.alloc_from(&flat).expect("x");
+        let mut d_out = cuda.alloc_i32(rows).expect("out");
+        argmax_rows_into(&cuda, &d_x, rows, n, stride, &mut d_out).expect("argmax_rows");
+        let mut got = vec![0i32; rows];
+        d_out.download_i32(&cuda, &mut got).expect("dl");
+        assert_eq!(got, want);
     }
 }

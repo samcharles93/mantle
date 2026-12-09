@@ -17,7 +17,10 @@ use serde::Deserialize;
 use mantle_ops::norm::rms_norm;
 
 use crate::forward::{self, ForwardError, Model as ForwardModel};
-use crate::generate::{Model as GenerateModel, SpeculativeDraft, Speculator};
+use crate::generate::{
+    Model as GenerateModel, SpeculateNext, SpeculateOracle, SpeculativeDraft, Speculator,
+    VerifyAction,
+};
 use crate::loader::{self, LoadError, LoadOptions};
 use crate::model::{ModelError, ModelFile};
 use crate::prefill;
@@ -778,8 +781,8 @@ impl SpeculativeDraft for DSparkModel {
         &mut self,
         anchor: i32,
         mut n: usize,
-        disagree: &mut dyn FnMut(&mut [f32], i32, f32) -> bool,
-    ) -> Result<(Vec<i32>, Vec<f32>), String> {
+        oracle: &mut dyn SpeculateOracle,
+    ) -> Result<(Vec<i32>, SpeculateNext), String> {
         let block_size = self.draft.config.block_size as usize;
         if !(2..=block_size).contains(&n) {
             return Err(format!("dspark: draft length {n} outside [2,{block_size}]"));
@@ -824,22 +827,26 @@ impl SpeculativeDraft for DSparkModel {
         let tracing = self.rounds.is_some();
         let mut recorded_rows: Vec<Vec<u32>> = Vec::new();
         let mut k = 0usize;
+        let mut next: Option<SpeculateNext> = None;
         while k < n {
             let ck = conf.get(k).copied().unwrap_or(0.0);
             let mut row = rows[k].clone();
             if tracing {
                 recorded_rows.push(row.iter().map(|value| value.to_bits()).collect());
             }
-            if disagree(&mut row, drafted[k], ck) {
-                break;
+            match oracle.verify(k, &mut row, drafted[k], ck) {
+                VerifyAction::Accept => k += 1,
+                VerifyAction::Reject(rep) => {
+                    next = Some(SpeculateNext::Token(rep));
+                    break;
+                }
             }
-            k += 1;
         }
+        let next = next.unwrap_or_else(|| SpeculateNext::Logits(rows[k].clone()));
         // The verification forward published all n+1 rows to both caches. Roll
         // both back to the accepted prefix.
         self.target.set_position(pos + k + 1);
         self.draft.truncate(pos + k + 1);
-        let next = rows[k].clone();
 
         if let Some(rounds) = &mut self.rounds {
             let taps = if rounds.len() < 2 && self.target.hidden_taps().rows() > 0 {
@@ -855,7 +862,7 @@ impl SpeculativeDraft for DSparkModel {
                 drafted,
                 accepted: batch[..k + 1].to_vec(),
                 row_logits: recorded_rows,
-                next_logits: next.iter().map(|value| value.to_bits()).collect(),
+                next_logits: rows[k].iter().map(|value| value.to_bits()).collect(),
                 taps,
             });
         }

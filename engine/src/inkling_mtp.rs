@@ -23,7 +23,10 @@ use mantle_ops::{
 };
 
 use crate::forward::{embed_row, matvec, quant_blocks_of};
-use crate::generate::{Model as GenerateModel, SpeculativeDraft, Speculator};
+use crate::generate::{
+    Model as GenerateModel, SpeculateNext, SpeculateOracle, SpeculativeDraft, Speculator,
+    VerifyAction,
+};
 use crate::inkling::{InklingModel, InklingTaps, PREFILL_CHUNK};
 use crate::kv::{AttnCache, KvDtype};
 use crate::prefill::project_batch;
@@ -52,6 +55,9 @@ pub fn resolve_mtp_draft_tokens(
         )),
     }
 }
+
+/// Callback used to sample each draft token from logit slice `[keep_vocab]`.
+pub type DraftSampler<'a> = &'a mut dyn FnMut(&mut [f32]) -> i32;
 
 /// CPU state and weights for the 3-layer Inkling MTP drafter.
 pub struct InklingMtpDraft {
@@ -312,6 +318,19 @@ impl InklingMtpDraft {
         n_draft: usize,
         target: &Instance,
         return_logits: bool,
+    ) -> Result<(Vec<i32>, Vec<Vec<f32>>), String> {
+        self.draft_block_with_sampler(anchor, n_draft, target, return_logits, None)
+    }
+
+    /// Drafts `n_draft` tokens, choosing each slot with `sample_draft` when
+    /// provided (stochastic rejection sampling) or argmax otherwise.
+    pub fn draft_block_with_sampler(
+        &mut self,
+        anchor: i32,
+        n_draft: usize,
+        target: &Instance,
+        return_logits: bool,
+        mut sample_draft: Option<DraftSampler<'_>>,
     ) -> Result<(Vec<i32>, Vec<Vec<f32>>), String> {
         let cfg = &self.weights.config;
         let max_draft = cfg.block_size.saturating_sub(1);
@@ -635,12 +654,22 @@ impl InklingMtpDraft {
                 softcap_vec(&mut logits[..keep], softcap);
             }
 
-            let next_tok = argmax(&logits[..keep]) as i32;
+            let next_tok = match sample_draft.as_deref_mut() {
+                Some(sample) => {
+                    if return_logits {
+                        all_logits.push(logits[..keep].to_vec());
+                    }
+                    sample(&mut logits[..keep])
+                }
+                None => {
+                    if return_logits {
+                        all_logits.push(logits[..keep].to_vec());
+                    }
+                    argmax(&logits[..keep]) as i32
+                }
+            };
             drafted.push(next_tok);
             prev_tok = next_tok;
-            if return_logits {
-                all_logits.push(logits[..keep].to_vec());
-            }
         }
 
         Ok((drafted, all_logits))
@@ -797,8 +826,8 @@ impl SpeculativeDraft for InklingMtpModel {
         &mut self,
         anchor: i32,
         mut n: usize,
-        disagree: &mut dyn FnMut(&mut [f32], i32, f32) -> bool,
-    ) -> Result<(Vec<i32>, Vec<f32>), String> {
+        oracle: &mut dyn SpeculateOracle,
+    ) -> Result<(Vec<i32>, SpeculateNext), String> {
         let max_draft = self.draft.config().block_size.saturating_sub(1);
         n = n.min(max_draft).min(self.room());
         if n == 0 {
@@ -812,7 +841,21 @@ impl SpeculativeDraft for InklingMtpModel {
             ));
         }
 
-        let drafted = self.draft.draft_block(anchor, n, self.target.instance())?;
+        let (drafted, _) = if oracle.needs_draft_logits() {
+            let mut sampler = |logits: &mut [f32]| oracle.sample_draft(logits);
+            self.draft.draft_block_with_sampler(
+                anchor,
+                n,
+                self.target.instance(),
+                false,
+                Some(&mut sampler),
+            )?
+        } else {
+            (
+                self.draft.draft_block(anchor, n, self.target.instance())?,
+                Vec::new(),
+            )
+        };
         let mut batch = Vec::with_capacity(n + 1);
         batch.push(anchor);
         batch.extend_from_slice(&drafted);
@@ -827,18 +870,23 @@ impl SpeculativeDraft for InklingMtpModel {
         }
 
         let mut k = 0usize;
+        let mut next: Option<SpeculateNext> = None;
         while k < n {
             let mut row = rows[k].clone();
-            if disagree(&mut row, drafted[k], 0.0) {
-                break;
+            match oracle.verify(k, &mut row, drafted[k], 0.0) {
+                VerifyAction::Accept => k += 1,
+                VerifyAction::Reject(rep) => {
+                    next = Some(SpeculateNext::Token(rep));
+                    break;
+                }
             }
-            k += 1;
         }
         let accepted_count = k + 1;
+        let next = next.unwrap_or_else(|| SpeculateNext::Logits(rows[k].clone()));
         self.target.rollback_verify(accepted_count)?;
         self.draft.inject(self.target.taps(), pos, accepted_count)?;
 
-        Ok((batch[..accepted_count].to_vec(), rows[k].clone()))
+        Ok((batch[..accepted_count].to_vec(), next))
     }
 }
 
@@ -1155,5 +1203,40 @@ mod tests {
             spec_out, plain_out,
             "greedy tokens under MTP must match plain decode identically"
         );
+    }
+
+    #[test]
+    fn speculative_stochastic_sampling_runs_without_greedy_collapse() {
+        struct NoopDecoder;
+        impl Decoder for NoopDecoder {
+            fn decode(&self, _ids: &[i32]) -> Result<String, String> {
+                Ok(String::new())
+            }
+        }
+
+        let prompt = [3i32, 7, 11, 5, 2];
+        let spec_inst = load_tiny_instance(64);
+        let passes = spec_inst.config.loop_passes_max.max(1);
+        let total_visits = InklingModel::new(load_tiny_instance(64), passes)
+            .expect("plain")
+            .total_visits();
+        let hidden = spec_inst.config.embedding_length;
+        let vocab = spec_inst.config.vocab_size;
+        let weights = synthetic_mtp_weights(hidden, vocab, total_visits, 4);
+        let mtp_model =
+            InklingMtpModel::from_parts(spec_inst, weights, passes, None).expect("mtp model");
+        let sampler = Sampler::new(SamplerConfig {
+            seed: 42,
+            temperature: 0.8,
+            top_k: 40,
+            top_p: 0.95,
+            repeat_penalty: 1.0,
+            ..Default::default()
+        });
+        let mut spec_gen = Generator::new(mtp_model, sampler, NoopDecoder, vec![]);
+        let (out, stats) = spec_gen.run(&prompt, 16, None).expect("stochastic run");
+        assert_eq!(out.len(), prompt.len() + 16);
+        assert!(stats.spec_rounds > 0);
+        assert!(stats.spec_drafted > 0);
     }
 }

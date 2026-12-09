@@ -402,9 +402,10 @@ __global__ void native_matvec_f32_kernel(
   }
 }
 
-// 2D-grid routed matvec: blockIdx.x tiles output rows, blockIdx.y indexes the
-// selected slot in [0, top_k). Reads `indices[slot]` and `weights[slot]` from
-// device memory so all top-k experts run in parallel without a host sync.
+// 3D-grid routed matvec: blockIdx.x tiles output rows, blockIdx.y indexes the
+// selected slot in [0, top_k), and blockIdx.z indexes the token in [0, n_tokens).
+// Reads `indices[slot]` and `weights[slot]` from device memory so all tokens
+// and top-k experts run in parallel without a host sync.
 // Processes `kRows` consecutive rows per warp to reuse `x` loads in registers.
 template <typename Fmt, int kRows>
 __global__ void native_routed_matvec_f32_kernel(
@@ -416,10 +417,13 @@ __global__ void native_routed_matvec_f32_kernel(
     const float *__restrict__ x,
     float *__restrict__ y,
     int num_experts,
+    int top_k,
     int rows,
     int cols,
     int x_stride) {
-  int slot = static_cast<int>(blockIdx.y);
+  int tok = static_cast<int>(blockIdx.z);
+  int slot_in_tok = static_cast<int>(blockIdx.y);
+  int slot = tok * top_k + slot_in_tok;
   float w = __ldg(weights + slot);
   int expert = __ldg(indices + slot);
   if (w == 0.0f || expert < 0 || expert >= num_experts) {
@@ -438,7 +442,9 @@ __global__ void native_routed_matvec_f32_kernel(
   const uint8_t *ecodes = codes + static_cast<size_t>(expert) * codes_per_expert;
   const uint8_t *escales = scales + static_cast<size_t>(expert) * scales_per_expert;
   float factor = (Fmt::kHasFactors && factors != nullptr) ? __ldg(factors + expert) : 1.0f;
-  const float *x_slot = x + static_cast<size_t>(slot) * static_cast<size_t>(x_stride);
+  const float *x_slot = (x_stride == 0)
+      ? (x + static_cast<size_t>(tok) * static_cast<size_t>(cols))
+      : (x + static_cast<size_t>(slot) * static_cast<size_t>(x_stride));
 
   float sum[kRows];
   Fmt::template rows_dot<kRows>(ecodes, escales, factor, x_slot, row0, rows, cols, lane, sum);
@@ -486,12 +492,13 @@ static int launch_native_routed_matvec(
     const float *x,
     float *y,
     int num_experts,
+    int n_tokens,
     int top_k,
     int rows,
     int cols,
     int x_stride,
     cudaStream_t stream) {
-  if (rows <= 0 || cols <= 0 || top_k <= 0) {
+  if (n_tokens <= 0 || rows <= 0 || cols <= 0 || top_k <= 0) {
     return 0;
   }
   if (num_experts <= 0 || cols % Fmt::kBlockCols != 0 || x_stride < 0 ||
@@ -508,15 +515,15 @@ static int launch_native_routed_matvec(
     int rpb = NE_WARPS_PER_BLOCK * kRows;
     unsigned row_blocks =
         static_cast<unsigned>((static_cast<size_t>(rows) + rpb - 1) / rpb);
-    dim3 grid(row_blocks, static_cast<unsigned>(top_k));
+    dim3 grid(row_blocks, static_cast<unsigned>(top_k), static_cast<unsigned>(n_tokens));
     native_routed_matvec_f32_kernel<Fmt, kRows><<<grid, block, 0, stream>>>(
-        codes, scales, factors, indices, weights, x, y, num_experts, rows, cols, x_stride);
+        codes, scales, factors, indices, weights, x, y, num_experts, top_k, rows, cols, x_stride);
   } else {
     unsigned row_blocks = static_cast<unsigned>(
         (static_cast<size_t>(rows) + NE_WARPS_PER_BLOCK - 1) / NE_WARPS_PER_BLOCK);
-    dim3 grid(row_blocks, static_cast<unsigned>(top_k));
+    dim3 grid(row_blocks, static_cast<unsigned>(top_k), static_cast<unsigned>(n_tokens));
     native_routed_matvec_f32_kernel<Fmt, 1><<<grid, block, 0, stream>>>(
-        codes, scales, factors, indices, weights, x, y, num_experts, rows, cols, x_stride);
+        codes, scales, factors, indices, weights, x, y, num_experts, top_k, rows, cols, x_stride);
   }
   return static_cast<int>(cudaGetLastError());
 }
@@ -559,7 +566,7 @@ extern "C" int mantleCudaNvfp4RoutedMatVecF32(
     int x_stride,
     cudaStream_t stream) {
   return launch_native_routed_matvec<Nvfp4Format>(
-      codes, scales, factors, indices, weights, x, y, num_experts, top_k, rows, cols, x_stride,
+      codes, scales, factors, indices, weights, x, y, num_experts, 1, top_k, rows, cols, x_stride,
       stream);
 }
 
@@ -577,8 +584,47 @@ extern "C" int mantleCudaMxfp8RoutedMatVecF32(
     int x_stride,
     cudaStream_t stream) {
   return launch_native_routed_matvec<Mxfp8Format>(
-      codes, scales, nullptr, indices, weights, x, y, num_experts, top_k, rows, cols, x_stride,
+      codes, scales, nullptr, indices, weights, x, y, num_experts, 1, top_k, rows, cols, x_stride,
       stream);
+}
+
+extern "C" int mantleCudaNvfp4RoutedMatVecBatchF32(
+    const uint8_t *codes,
+    const uint8_t *scales,
+    const float *factors,
+    const int *indices,
+    const float *weights,
+    const float *x,
+    float *y,
+    int num_experts,
+    int n_tokens,
+    int top_k,
+    int rows,
+    int cols,
+    int x_stride,
+    cudaStream_t stream) {
+  return launch_native_routed_matvec<Nvfp4Format>(
+      codes, scales, factors, indices, weights, x, y, num_experts, n_tokens, top_k, rows, cols,
+      x_stride, stream);
+}
+
+extern "C" int mantleCudaMxfp8RoutedMatVecBatchF32(
+    const uint8_t *codes,
+    const uint8_t *scales,
+    const int *indices,
+    const float *weights,
+    const float *x,
+    float *y,
+    int num_experts,
+    int n_tokens,
+    int top_k,
+    int rows,
+    int cols,
+    int x_stride,
+    cudaStream_t stream) {
+  return launch_native_routed_matvec<Mxfp8Format>(
+      codes, scales, nullptr, indices, weights, x, y, num_experts, n_tokens, top_k, rows, cols,
+      x_stride, stream);
 }
 
 template <typename Fmt, int kRows, int kSlotWarps>
@@ -598,12 +644,19 @@ __global__ void native_routed_down_accum_f32_kernel(
     int x_stride) {
   int warp_id = static_cast<int>(threadIdx.x) / NE_WARP;
   int lane = static_cast<int>(threadIdx.x) & (NE_WARP - 1);
+  int tok = static_cast<int>(blockIdx.y);
   int row0 = (kSlotWarps > 1)
       ? (static_cast<int>(blockIdx.x) * kRows)
       : ((static_cast<int>(blockIdx.x) * NE_WARPS_PER_BLOCK + warp_id) * kRows);
   if (row0 >= rows) {
     return;
   }
+
+  const int *tok_indices = indices + static_cast<size_t>(tok) * static_cast<size_t>(top_k);
+  const float *tok_weights = weights + static_cast<size_t>(tok) * static_cast<size_t>(top_k);
+  const float *tok_x =
+      x + static_cast<size_t>(tok) * static_cast<size_t>(top_k) * static_cast<size_t>(x_stride);
+  float *tok_out = out + static_cast<size_t>(tok) * static_cast<size_t>(rows);
 
   float slot_acc[kRows];
 #pragma unroll
@@ -618,15 +671,15 @@ __global__ void native_routed_down_accum_f32_kernel(
   const int slot_start = (kSlotWarps > 1) ? warp_id : 0;
   const int slot_step = (kSlotWarps > 1) ? kSlotWarps : 1;
   for (int slot = slot_start; slot < top_k; slot += slot_step) {
-    float w_slot = __ldg(weights + slot);
-    int expert = __ldg(indices + slot);
+    float w_slot = __ldg(tok_weights + slot);
+    int expert = __ldg(tok_indices + slot);
     if (w_slot == 0.0f || expert < 0 || expert >= num_experts) {
       continue;
     }
     const uint8_t *ecodes = codes + static_cast<size_t>(expert) * codes_per_expert;
     const uint8_t *escales = scales + static_cast<size_t>(expert) * scales_per_expert;
     float factor = (Fmt::kHasFactors && factors != nullptr) ? __ldg(factors + expert) : 1.0f;
-    const float *x_slot = x + static_cast<size_t>(slot) * static_cast<size_t>(x_stride);
+    const float *x_slot = tok_x + static_cast<size_t>(slot) * static_cast<size_t>(x_stride);
 
     float sum[kRows];
     Fmt::template rows_dot<kRows>(ecodes, escales, factor, x_slot, row0, rows, cols, lane, sum);
@@ -655,14 +708,14 @@ __global__ void native_routed_down_accum_f32_kernel(
       for (int s = 0; s < kSlotWarps; ++s) {
         total += smem[s][r];
       }
-      out[row0 + r] = accumulate ? (out[row0 + r] + total) : total;
+      tok_out[row0 + r] = accumulate ? (tok_out[row0 + r] + total) : total;
     }
   } else {
     if (lane == 0) {
 #pragma unroll
       for (int r = 0; r < kRows; ++r) {
         if (row0 + r < rows) {
-          out[row0 + r] = accumulate ? (out[row0 + r] + slot_acc[r]) : slot_acc[r];
+          tok_out[row0 + r] = accumulate ? (tok_out[row0 + r] + slot_acc[r]) : slot_acc[r];
         }
       }
     }
@@ -680,12 +733,13 @@ static int launch_native_routed_down_accum(
     float *out,
     int accumulate,
     int num_experts,
+    int n_tokens,
     int top_k,
     int rows,
     int cols,
     int x_stride,
     cudaStream_t stream) {
-  if (rows <= 0 || cols <= 0 || top_k <= 0) {
+  if (n_tokens <= 0 || rows <= 0 || cols <= 0 || top_k <= 0) {
     return 0;
   }
   if (num_experts <= 0 || cols % Fmt::kBlockCols != 0 || x_stride < 0 ||
@@ -699,24 +753,27 @@ static int launch_native_routed_down_accum(
   constexpr int kRows = 2;
   if (top_k >= 8) {
     constexpr int kSlotWarps = 8;
-    unsigned grid =
+    unsigned row_blocks =
         static_cast<unsigned>((static_cast<size_t>(rows) + kRows - 1) / kRows);
+    dim3 grid(row_blocks, static_cast<unsigned>(n_tokens));
     native_routed_down_accum_f32_kernel<Fmt, kRows, kSlotWarps>
         <<<grid, kSlotWarps * NE_WARP, 0, stream>>>(
             codes, scales, factors, indices, weights, x, out, accumulate, num_experts, top_k, rows,
             cols, x_stride);
   } else if (top_k >= 4) {
     constexpr int kSlotWarps = 4;
-    unsigned grid =
+    unsigned row_blocks =
         static_cast<unsigned>((static_cast<size_t>(rows) + kRows - 1) / kRows);
+    dim3 grid(row_blocks, static_cast<unsigned>(n_tokens));
     native_routed_down_accum_f32_kernel<Fmt, kRows, kSlotWarps>
         <<<grid, kSlotWarps * NE_WARP, 0, stream>>>(
             codes, scales, factors, indices, weights, x, out, accumulate, num_experts, top_k, rows,
             cols, x_stride);
   } else {
     constexpr int rpb = NE_WARPS_PER_BLOCK * kRows;
-    unsigned grid =
+    unsigned row_blocks =
         static_cast<unsigned>((static_cast<size_t>(rows) + rpb - 1) / rpb);
+    dim3 grid(row_blocks, static_cast<unsigned>(n_tokens));
     native_routed_down_accum_f32_kernel<Fmt, kRows, 1>
         <<<grid, NE_WARPS_PER_BLOCK * NE_WARP, 0, stream>>>(
             codes, scales, factors, indices, weights, x, out, accumulate, num_experts, top_k, rows,
@@ -741,8 +798,8 @@ extern "C" int mantleCudaNvfp4RoutedDownAccumF32(
     int x_stride,
     cudaStream_t stream) {
   return launch_native_routed_down_accum<Nvfp4Format>(
-      codes, scales, factors, indices, weights, x, out, accumulate, num_experts, top_k, rows, cols,
-      x_stride, stream);
+      codes, scales, factors, indices, weights, x, out, accumulate, num_experts, 1, top_k, rows,
+      cols, x_stride, stream);
 }
 
 extern "C" int mantleCudaMxfp8RoutedDownAccumF32(
@@ -760,8 +817,49 @@ extern "C" int mantleCudaMxfp8RoutedDownAccumF32(
     int x_stride,
     cudaStream_t stream) {
   return launch_native_routed_down_accum<Mxfp8Format>(
-      codes, scales, nullptr, indices, weights, x, out, accumulate, num_experts, top_k, rows, cols,
-      x_stride, stream);
+      codes, scales, nullptr, indices, weights, x, out, accumulate, num_experts, 1, top_k, rows,
+      cols, x_stride, stream);
+}
+
+extern "C" int mantleCudaNvfp4RoutedDownAccumBatchF32(
+    const uint8_t *codes,
+    const uint8_t *scales,
+    const float *factors,
+    const int *indices,
+    const float *weights,
+    const float *x,
+    float *out,
+    int accumulate,
+    int num_experts,
+    int n_tokens,
+    int top_k,
+    int rows,
+    int cols,
+    int x_stride,
+    cudaStream_t stream) {
+  return launch_native_routed_down_accum<Nvfp4Format>(
+      codes, scales, factors, indices, weights, x, out, accumulate, num_experts, n_tokens, top_k,
+      rows, cols, x_stride, stream);
+}
+
+extern "C" int mantleCudaMxfp8RoutedDownAccumBatchF32(
+    const uint8_t *codes,
+    const uint8_t *scales,
+    const int *indices,
+    const float *weights,
+    const float *x,
+    float *out,
+    int accumulate,
+    int num_experts,
+    int n_tokens,
+    int top_k,
+    int rows,
+    int cols,
+    int x_stride,
+    cudaStream_t stream) {
+  return launch_native_routed_down_accum<Mxfp8Format>(
+      codes, scales, nullptr, indices, weights, x, out, accumulate, num_experts, n_tokens, top_k,
+      rows, cols, x_stride, stream);
 }
 
 // Expert-grouped multi-token native matmul: `blockIdx.x` tiles output rows,

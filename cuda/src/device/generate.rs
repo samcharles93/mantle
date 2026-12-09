@@ -2,12 +2,21 @@
 //! sampler, stop sets and streaming in `engine::generate` drive CUDA exactly as
 //! they drive the CPU forward.
 
-use mantle_engine::generate::{Model, SpeculativeDraft, Speculator};
+use mantle_engine::generate::{
+    Model, SpeculateNext, SpeculateOracle, SpeculativeDraft, Speculator, VerifyAction,
+};
 
 use super::{DeviceError, DeviceModel};
 
 fn token_id(id: i32) -> Result<u32, String> {
     u32::try_from(id).map_err(|_| format!("token id {id} is negative"))
+}
+
+struct DraftSetup {
+    pos: usize,
+    n: usize,
+    batch_i32: Vec<i32>,
+    batch_u32: Vec<u32>,
 }
 
 impl DeviceModel {
@@ -16,6 +25,80 @@ impl DeviceModel {
             Some(error) => Err(format!("device reset failed: {error}")),
             None => Ok(()),
         }
+    }
+
+    fn run_mtp_draft(
+        &mut self,
+        anchor: i32,
+        mut n: usize,
+        sample_draft: Option<super::mtp::DraftSampler<'_>>,
+    ) -> Result<DraftSetup, String> {
+        self.take_reset_error()?;
+        let anchor_u32 = token_id(anchor)?;
+        let pos = self.pos;
+        let room = self.room();
+        let Some(mut mtp) = self.mtp.take() else {
+            return Err("cuda mtp: no drafter loaded".to_string());
+        };
+        let max_draft = mtp.config().block_size.saturating_sub(1);
+        n = n.min(max_draft).min(room);
+        if n == 0 {
+            self.mtp = Some(mtp);
+            return Err("cuda mtp: no room for a speculative round".to_string());
+        }
+        if mtp.position() != pos {
+            let draft_pos = mtp.position();
+            self.mtp = Some(mtp);
+            return Err(format!(
+                "cuda mtp: draft holds {draft_pos} positions, target holds {pos}"
+            ));
+        }
+
+        let keep_vocab = self.output_vocab_len();
+        let embed_norm = self
+            .looped
+            .as_deref()
+            .and_then(super::looped::DeviceLooped::embedding_norm_buf);
+        let draft_res = mtp.draft_block(
+            &self.cuda,
+            &self.blas,
+            self.mma_terms,
+            self.int8_decode,
+            anchor_u32,
+            n,
+            &self.embedding,
+            self.resident_embedding.as_ref(),
+            embed_norm,
+            self.rms_epsilon,
+            self.embedding_multiplier,
+            self.mu_p_scale,
+            &self.output,
+            self.lm_head_multiplier,
+            self.final_logit_softcap,
+            keep_vocab,
+            &mut self.scratch.logits,
+            &mut self.scratch.argmax_idx,
+            &mut self.scratch.host_logits,
+            false,
+            sample_draft,
+        );
+        self.mtp = Some(mtp);
+        let (drafted, _) = draft_res.map_err(|e| e.to_string())?;
+
+        let mut batch_i32 = Vec::with_capacity(n + 1);
+        let mut batch_u32 = Vec::with_capacity(n + 1);
+        batch_i32.push(anchor);
+        batch_u32.push(anchor_u32);
+        for &tok in &drafted {
+            batch_i32.push(tok);
+            batch_u32.push(token_id(tok)?);
+        }
+        Ok(DraftSetup {
+            pos,
+            n,
+            batch_i32,
+            batch_u32,
+        })
     }
 }
 
@@ -93,93 +176,81 @@ impl SpeculativeDraft for DeviceModel {
     fn speculate(
         &mut self,
         anchor: i32,
-        mut n: usize,
-        disagree: &mut dyn FnMut(&mut [f32], i32, f32) -> bool,
-    ) -> Result<(Vec<i32>, Vec<f32>), String> {
-        self.take_reset_error()?;
-        let anchor_u32 = token_id(anchor)?;
-        let pos = self.pos;
-        let room = self.room();
-        let Some(mut mtp) = self.mtp.take() else {
-            return Err("cuda mtp: no drafter loaded".to_string());
+        n: usize,
+        oracle: &mut dyn SpeculateOracle,
+    ) -> Result<(Vec<i32>, SpeculateNext), String> {
+        let setup = if oracle.needs_draft_logits() {
+            let mut sampler = |logits: &mut [f32]| oracle.sample_draft(logits);
+            self.run_mtp_draft(anchor, n, Some(&mut sampler))?
+        } else {
+            self.run_mtp_draft(anchor, n, None)?
         };
-        let max_draft = mtp.config().block_size.saturating_sub(1);
-        n = n.min(max_draft).min(room);
-        if n == 0 {
-            self.mtp = Some(mtp);
-            return Err("cuda mtp: no room for a speculative round".to_string());
-        }
-        if mtp.position() != pos {
-            let draft_pos = mtp.position();
-            self.mtp = Some(mtp);
-            return Err(format!(
-                "cuda mtp: draft holds {draft_pos} positions, target holds {pos}"
-            ));
-        }
-
-        let keep_vocab = self.output_vocab_len();
-        let embed_norm = self
-            .looped
-            .as_deref()
-            .and_then(super::looped::DeviceLooped::embedding_norm_buf);
-        let draft_res = mtp.draft_block(
-            &self.cuda,
-            &self.blas,
-            self.mma_terms,
-            self.int8_decode,
-            anchor_u32,
-            n,
-            &self.embedding,
-            embed_norm,
-            self.rms_epsilon,
-            self.embedding_multiplier,
-            self.mu_p_scale,
-            &self.output,
-            self.lm_head_multiplier,
-            self.final_logit_softcap,
-            keep_vocab,
-            &mut self.scratch.logits,
-            &mut self.scratch.argmax_idx,
-            &mut self.scratch.host_logits,
-            false,
-        );
-        self.mtp = Some(mtp);
-        let (drafted, _) = draft_res.map_err(|e| e.to_string())?;
-
-        let mut batch_i32 = Vec::with_capacity(n + 1);
-        let mut batch_u32 = Vec::with_capacity(n + 1);
-        batch_i32.push(anchor);
-        batch_u32.push(anchor_u32);
-        for &tok in &drafted {
-            batch_i32.push(tok);
-            batch_u32.push(token_id(tok)?);
-        }
-
         let rows = self
-            .verify_tokens_looped(&batch_u32)
+            .verify_tokens_looped(&setup.batch_u32)
             .map_err(|e| e.to_string())?;
-        if rows.len() != n + 1 {
+        if rows.len() != setup.n + 1 {
             return Err(format!(
                 "cuda mtp: verify returned {} rows, want {}",
                 rows.len(),
-                n + 1
+                setup.n + 1
             ));
         }
 
         let mut k = 0usize;
-        while k < n {
+        let mut next: Option<SpeculateNext> = None;
+        while k < setup.n {
             let mut row = rows[k].clone();
-            if disagree(&mut row, drafted[k], 0.0) {
-                break;
+            let drafted_tok = setup.batch_i32[k + 1];
+            match oracle.verify(k, &mut row, drafted_tok, 0.0) {
+                VerifyAction::Accept => k += 1,
+                VerifyAction::Reject(rep) => {
+                    next = Some(SpeculateNext::Token(rep));
+                    break;
+                }
             }
-            k += 1;
         }
         let accepted_count = k + 1;
+        let next = next.unwrap_or_else(|| SpeculateNext::Logits(rows[k].clone()));
         self.rollback_verify_looped(accepted_count)
             .map_err(|e| e.to_string())?;
-        self.inject_mtp_taps_if_active(pos, accepted_count)
+        self.inject_mtp_taps_if_active(setup.pos, accepted_count)
             .map_err(|e| e.to_string())?;
 
-        Ok((batch_i32[..accepted_count].to_vec(), rows[k].clone()))
+        Ok((setup.batch_i32[..accepted_count].to_vec(), next))
+    }
+
+    fn speculate_greedy(
+        &mut self,
+        anchor: i32,
+        n: usize,
+    ) -> Option<Result<(Vec<i32>, i32), String>> {
+        self.mtp.as_ref()?;
+        Some((|| {
+            let setup = self.run_mtp_draft(anchor, n, None)?;
+            let target_argmax = self
+                .verify_tokens_looped_argmax(&setup.batch_u32)
+                .map_err(|e| e.to_string())?;
+            if target_argmax.len() != setup.n + 1 {
+                return Err(format!(
+                    "cuda mtp: verify argmax returned {} ids, want {}",
+                    target_argmax.len(),
+                    setup.n + 1
+                ));
+            }
+            let mut k = 0usize;
+            while k < setup.n {
+                if target_argmax[k] != setup.batch_i32[k + 1] {
+                    break;
+                }
+                k += 1;
+            }
+            let accepted_count = k + 1;
+            let next_tok = target_argmax[k];
+            self.rollback_verify_looped(accepted_count)
+                .map_err(|e| e.to_string())?;
+            self.inject_mtp_taps_if_active(setup.pos, accepted_count)
+                .map_err(|e| e.to_string())?;
+            Ok((setup.batch_i32[..accepted_count].to_vec(), next_tok))
+        })())
     }
 }

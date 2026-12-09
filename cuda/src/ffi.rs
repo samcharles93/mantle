@@ -349,6 +349,14 @@ unsafe extern "C" {
         out_idx: *mut i32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn mantleCudaArgMaxRowsF32(
+        x: *const f32,
+        rows: i32,
+        n: i32,
+        stride: i32,
+        out_idx: *mut i32,
+        stream: CudaStream,
+    ) -> i32;
 
     // Fused RMSNorm + matvec.
     pub(crate) fn launchFusedRMSNormMatVecBF16(
@@ -536,6 +544,26 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMoeTableGateUpDp4aBatch(
+        q_gate: *const u8,
+        scales_gate: *const u16,
+        desc_gate: *const QuantTableExpertDesc,
+        q_up: *const u8,
+        scales_up: *const u16,
+        desc_up: *const QuantTableExpertDesc,
+        expert_ids: *const i32,
+        xq: *const i8,
+        xs: *const f32,
+        y: *mut f32,
+        rows: i32,
+        n_tokens: i32,
+        top_k: i32,
+        num_experts: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaMoeActQuantize(
         gate_up: *const f32,
         act_xq: *mut i8,
@@ -563,6 +591,25 @@ unsafe extern "C" {
         rows: i32,
         cols: i32,
         blocks_per_row: i32,
+        top_k: i32,
+        num_experts: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMoeTableDownAccumDp4aBatch(
+        q_down: *const u8,
+        scales_down: *const u16,
+        desc_down: *const QuantTableExpertDesc,
+        expert_ids: *const i32,
+        expert_weights: *const f32,
+        act_xq: *const i8,
+        act_xs: *const f32,
+        out: *mut f32,
+        accumulate: i32,
+        rows: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        n_tokens: i32,
         top_k: i32,
         num_experts: i32,
         stream: CudaStream,
@@ -682,6 +729,39 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaNvfp4RoutedMatVecBatchF32(
+        codes: *const u8,
+        scales: *const u8,
+        factors: *const f32,
+        indices: *const i32,
+        weights: *const f32,
+        x: *const f32,
+        y: *mut f32,
+        num_experts: i32,
+        n_tokens: i32,
+        top_k: i32,
+        rows: i32,
+        cols: i32,
+        x_stride: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMxfp8RoutedMatVecBatchF32(
+        codes: *const u8,
+        scales: *const u8,
+        indices: *const i32,
+        weights: *const f32,
+        x: *const f32,
+        y: *mut f32,
+        num_experts: i32,
+        n_tokens: i32,
+        top_k: i32,
+        rows: i32,
+        cols: i32,
+        x_stride: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaNvfp4RoutedDownAccumF32(
         codes: *const u8,
         scales: *const u8,
@@ -708,6 +788,41 @@ unsafe extern "C" {
         out: *mut f32,
         accumulate: i32,
         num_experts: i32,
+        top_k: i32,
+        rows: i32,
+        cols: i32,
+        x_stride: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaNvfp4RoutedDownAccumBatchF32(
+        codes: *const u8,
+        scales: *const u8,
+        factors: *const f32,
+        indices: *const i32,
+        weights: *const f32,
+        x: *const f32,
+        out: *mut f32,
+        accumulate: i32,
+        num_experts: i32,
+        n_tokens: i32,
+        top_k: i32,
+        rows: i32,
+        cols: i32,
+        x_stride: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMxfp8RoutedDownAccumBatchF32(
+        codes: *const u8,
+        scales: *const u8,
+        indices: *const i32,
+        weights: *const f32,
+        x: *const f32,
+        out: *mut f32,
+        accumulate: i32,
+        num_experts: i32,
+        n_tokens: i32,
         top_k: i32,
         rows: i32,
         cols: i32,

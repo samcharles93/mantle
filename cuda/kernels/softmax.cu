@@ -949,19 +949,20 @@ extern "C"
     out[idx] = f32_to_bf16(in[idx]);
   }
 
-  __global__ void argmax_f32_kernel(const float *__restrict__ x, int n,
-                                    int *__restrict__ out_idx)
+  __global__ void argmax_rows_f32_kernel(const float *__restrict__ x, int n,
+                                         int stride, int *__restrict__ out_idx)
   {
     extern __shared__ unsigned char smem[];
     float *s_val = reinterpret_cast<float *>(smem);
     int *s_idx = reinterpret_cast<int *>(s_val + blockDim.x);
 
+    const float *row = x + static_cast<size_t>(blockIdx.x) * static_cast<size_t>(stride);
     const int tid = threadIdx.x;
     float best_val = -FLT_MAX;
     int best_idx = 0;
     for (size_t i = tid; i < static_cast<size_t>(n); i += blockDim.x)
     {
-      const float v = x[i];
+      const float v = row[i];
       if (v > best_val)
       {
         best_val = v;
@@ -972,13 +973,13 @@ extern "C"
     s_idx[tid] = best_idx;
     __syncthreads();
 
-    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1)
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1)
     {
-      if (tid < stride)
+      if (tid < s)
       {
-        const float v = s_val[tid + stride];
-        const int idx = s_idx[tid + stride];
-        if (v > s_val[tid])
+        const float v = s_val[tid + s];
+        const int idx = s_idx[tid + s];
+        if (v > s_val[tid] || (v == s_val[tid] && idx < s_idx[tid]))
         {
           s_val[tid] = v;
           s_idx[tid] = idx;
@@ -988,7 +989,7 @@ extern "C"
     }
     if (tid == 0)
     {
-      out_idx[0] = s_idx[0];
+      out_idx[blockIdx.x] = s_idx[0];
     }
   }
 
@@ -2423,15 +2424,22 @@ extern "C"
     return (int)cudaGetLastError();
   }
 
-  int mantleCudaArgMaxF32(const float *x, int n, int *outIdx,
-                          cudaStream_t stream)
+  int mantleCudaArgMaxRowsF32(const float *x, int rows, int n, int stride,
+                              int *outIdx, cudaStream_t stream)
   {
-    if (!x || !outIdx || n <= 0)
+    if (!x || !outIdx || rows <= 0 || n <= 0 || stride < n)
       return cudaErrorInvalidValue;
     const int threads = 256;
     const size_t shmem = threads * (sizeof(float) + sizeof(int));
-    argmax_f32_kernel<<<1, threads, shmem, stream>>>(x, n, outIdx);
+    argmax_rows_f32_kernel<<<static_cast<unsigned>(rows), threads, shmem,
+                             stream>>>(x, n, stride, outIdx);
     return (int)cudaGetLastError();
+  }
+
+  int mantleCudaArgMaxF32(const float *x, int n, int *outIdx,
+                          cudaStream_t stream)
+  {
+    return mantleCudaArgMaxRowsF32(x, 1, n, n, outIdx, stream);
   }
 
   int mantleCudaLogitSoftcapF32(float *data, float softcap, int n,

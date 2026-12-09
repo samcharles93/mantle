@@ -32,15 +32,15 @@ use crate::moe::{
 use crate::profile::{Cost, Op, span};
 use crate::{
     AttentionBiasInputs, Blas, Cuda, CudaError, DeviceBuffer, GemmShape, QuantTarget,
-    ResidualRmsNorm, add_vectors_n, attention_batch_mixed_biased, attention_decode_mixed_biased,
-    attention_decode_mixed_biased_dev, block_residual_multi, causal_short_conv_dynamic_in_place,
-    causal_short_conv_static_in_place, convert_f32_to_bf16_n, decode_chunks, decode_head_warps,
-    l2_clip_headwise_in_place, log_scale_positions_in_place, log_scale_positions_in_place_dev,
-    logit_softcap, logit_softcap_n, message_gate_down, message_gate_up_blend, mul_sigmoid,
-    mul_sigmoid_quant, rms0_concat_pair, rms0_headwise_in_place, rmsnorm, rmsnorm_rows,
-    scale_f32_in_place, scale_f32_in_place_n, store_kv_f16_rows, store_kv_pairs_f16,
-    store_kv_pairs_f16_dev, store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev,
-    store_kv_q8_rows, tanh_gated_blend_in_place,
+    ResidualRmsNorm, add_vectors_n, argmax_rows_into, attention_batch_mixed_biased,
+    attention_decode_mixed_biased, attention_decode_mixed_biased_dev, block_residual_multi,
+    causal_short_conv_dynamic_in_place, causal_short_conv_static_in_place, convert_f32_to_bf16_n,
+    decode_chunks, decode_head_warps, l2_clip_headwise_in_place, log_scale_positions_in_place,
+    log_scale_positions_in_place_dev, logit_softcap, logit_softcap_n, message_gate_down,
+    message_gate_up_blend, mul_sigmoid, mul_sigmoid_quant, rms0_concat_pair,
+    rms0_headwise_in_place, rmsnorm, rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n,
+    store_kv_f16_rows, store_kv_pairs_f16, store_kv_pairs_f16_dev, store_kv_pairs_q8_row_broadcast,
+    store_kv_pairs_q8_row_broadcast_dev, store_kv_q8_rows, tanh_gated_blend_in_place,
 };
 
 /// Unweighted RMS epsilon for block-attention residuals.
@@ -520,6 +520,7 @@ pub(super) fn planned_looped_verify_scratch_bytes(
     let vocab = instance.config.vocab_size;
     let tap_bytes = cfg.tap_visit_ids.len() * cfg.tap_cap * hidden * 4;
     let logits_bytes = cfg.max_verify_batch * vocab * 4;
+    let argmax_bytes = cfg.max_verify_batch * 4;
     let mut rollback_bytes = 0usize;
     for (index, layer) in instance.layers.iter().enumerate() {
         let visits = layer_visit_count(instance, index, passes);
@@ -542,7 +543,7 @@ pub(super) fn planned_looped_verify_scratch_bytes(
         .sum();
         rollback_bytes += visits * per_visit;
     }
-    tap_bytes + logits_bytes + rollback_bytes
+    tap_bytes + logits_bytes + argmax_bytes + rollback_bytes
 }
 
 impl DeviceVisitState {
@@ -742,6 +743,7 @@ pub(super) struct DeviceLooped {
     scratch: LoopedScratch,
     taps: Option<DeviceLoopedTaps>,
     verify_logits: Option<DeviceBuffer>,
+    verify_argmax: Option<DeviceBuffer>,
     verify_batch: Option<Box<LoopedBatch>>,
     max_verify_batch: usize,
     verify_start: Option<usize>,
@@ -770,6 +772,7 @@ pub(super) struct LoopedStatic {
     scratch: LoopedScratch,
     taps: Option<DeviceLoopedTaps>,
     verify_logits: Option<DeviceBuffer>,
+    verify_argmax: Option<DeviceBuffer>,
     max_verify_batch: usize,
 }
 
@@ -808,6 +811,10 @@ impl LoopedStatic {
             + self.taps.as_ref().map_or(0, DeviceLoopedTaps::byte_len)
             + self
                 .verify_logits
+                .as_ref()
+                .map_or(0, DeviceBuffer::byte_len)
+            + self
+                .verify_argmax
                 .as_ref()
                 .map_or(0, DeviceBuffer::byte_len)
             + rollback_bytes
@@ -862,6 +869,7 @@ impl LoopedStatic {
             scratch: self.scratch,
             taps: self.taps,
             verify_logits: self.verify_logits,
+            verify_argmax: self.verify_argmax,
             verify_batch: None,
             max_verify_batch: self.max_verify_batch,
             verify_start: None,
@@ -982,7 +990,7 @@ impl DeviceLooped {
         }
 
         let total_visits = layers + loop_end.saturating_sub(loop_start) * passes.saturating_sub(1);
-        let (taps, verify_logits) = match verify_cfg {
+        let (taps, verify_logits, verify_argmax) = match verify_cfg {
             Some(cfg) => (
                 Some(DeviceLoopedTaps::new(
                     cuda,
@@ -992,8 +1000,9 @@ impl DeviceLooped {
                     hidden,
                 )?),
                 Some(cuda.alloc_f32(cfg.max_verify_batch * config.vocab_size)?),
+                Some(cuda.alloc_i32(cfg.max_verify_batch)?),
             ),
-            None => (None, None),
+            None => (None, None, None),
         };
 
         let scratch = LoopedScratch::new(cuda, instance)?;
@@ -1016,6 +1025,7 @@ impl DeviceLooped {
             scratch,
             taps,
             verify_logits,
+            verify_argmax,
             max_verify_batch,
         })
     }
@@ -3174,6 +3184,14 @@ impl LoopedBatch {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoopedLogitsMode {
+    None,
+    LastRow,
+    AllRows,
+    AllRowsArgmax,
+}
+
 impl DeviceModel {
     /// Batched chunked prefill for block-residual / looped decoders.
     ///
@@ -3218,7 +3236,12 @@ impl DeviceModel {
         for (chunk_idx, chunk) in tokens.chunks(chunk_rows).enumerate() {
             let is_last = chunk_idx + 1 == total_chunks;
             let chunk_start = self.pos;
-            let mut rows = self.prefill_looped_chunk(chunk, &mut batch, is_last, false, false)?;
+            let mode = if is_last {
+                LoopedLogitsMode::LastRow
+            } else {
+                LoopedLogitsMode::None
+            };
+            let (mut rows, _) = self.prefill_looped_chunk(chunk, &mut batch, mode, false)?;
             self.inject_mtp_taps_if_active(chunk_start, chunk.len())?;
             if is_last {
                 logits = rows.pop().unwrap_or_default();
@@ -3242,9 +3265,28 @@ impl DeviceModel {
         &mut self,
         tokens: &[u32],
     ) -> Result<Vec<Vec<f32>>, DeviceError> {
+        let (rows, _) = self.verify_tokens_looped_inner(tokens, LoopedLogitsMode::AllRows)?;
+        Ok(rows)
+    }
+
+    /// Sync-free greedy variant of [`Self::verify_tokens_looped`] that reduces
+    /// `[n, keep_vocab]` logits via device argmax and downloads only `n` `i32`s.
+    pub(super) fn verify_tokens_looped_argmax(
+        &mut self,
+        tokens: &[u32],
+    ) -> Result<Vec<i32>, DeviceError> {
+        let (_, ids) = self.verify_tokens_looped_inner(tokens, LoopedLogitsMode::AllRowsArgmax)?;
+        Ok(ids)
+    }
+
+    fn verify_tokens_looped_inner(
+        &mut self,
+        tokens: &[u32],
+        logits_mode: LoopedLogitsMode,
+    ) -> Result<(Vec<Vec<f32>>, Vec<i32>), DeviceError> {
         let n = tokens.len();
         if n == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let max_verify = self.looped.as_deref().map_or(0, |l| l.max_verify_batch);
         if max_verify == 0 || n > max_verify {
@@ -3268,7 +3310,7 @@ impl DeviceModel {
             None => Box::new(LoopedBatch::new(&self.cuda, self, max_verify)?),
         };
         let start = self.pos;
-        let result = self.prefill_looped_chunk(tokens, &mut batch, true, true, true);
+        let result = self.prefill_looped_chunk(tokens, &mut batch, logits_mode, true);
         if let Some(looped) = self.looped.as_deref_mut() {
             looped.verify_batch = Some(batch);
             if result.is_ok() {
@@ -3325,10 +3367,9 @@ impl DeviceModel {
         &mut self,
         tokens: &[u32],
         batch: &mut LoopedBatch,
-        compute_logits: bool,
-        all_logits: bool,
+        logits_mode: LoopedLogitsMode,
         record_rollback: bool,
-    ) -> Result<Vec<Vec<f32>>, DeviceError> {
+    ) -> Result<(Vec<Vec<f32>>, Vec<i32>), DeviceError> {
         let n = tokens.len();
         let hidden = self.dims.hidden;
         let vocab = self.dims.vocab;
@@ -3591,8 +3632,13 @@ impl DeviceModel {
 
         *model_pos += n;
         let want_final_tap = looped.taps.as_ref().is_some_and(|dt| dt.wants(exec_visit));
+        let compute_logits = logits_mode != LoopedLogitsMode::None;
+        let all_logits = matches!(
+            logits_mode,
+            LoopedLogitsMode::AllRows | LoopedLogitsMode::AllRowsArgmax
+        );
         if !compute_logits && !want_final_tap {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
 
         let final_rows = block_count + 1;
@@ -3638,7 +3684,7 @@ impl DeviceModel {
                 dt.record(cuda, exec_visit, &batch.mlp_normed, n)?;
             }
             if !compute_logits {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), Vec::new()));
             }
             if all_logits {
                 let verify_logits = looped
@@ -3660,6 +3706,20 @@ impl DeviceModel {
                     n,
                 )?;
                 let total_elems = n * vocab;
+                if logits_mode == LoopedLogitsMode::AllRowsArgmax {
+                    if lm_scale < 0.0 {
+                        scale_f32_in_place_n(cuda, verify_logits, lm_scale, total_elems)?;
+                    }
+                    let verify_argmax = looped
+                        .verify_argmax
+                        .as_mut()
+                        .ok_or_else(|| unsupported("missing verify_argmax buffer"))?;
+                    argmax_rows_into(cuda, verify_logits, n, keep_vocab, vocab, verify_argmax)?;
+                    drop(section);
+                    let mut ids = vec![0i32; n];
+                    verify_argmax.download_i32_prefix(cuda, &mut ids)?;
+                    return Ok((Vec::new(), ids));
+                }
                 if lm_scale != 1.0 {
                     scale_f32_in_place_n(cuda, verify_logits, lm_scale, total_elems)?;
                 }
@@ -3674,7 +3734,7 @@ impl DeviceModel {
                     let base = r * vocab;
                     rows.push(flat[base..base + keep_vocab].to_vec());
                 }
-                return Ok(rows);
+                return Ok((rows, Vec::new()));
             }
             // Prompt prefill last chunk with taps enabled: reuse row `n - 1` of batch.mlp_normed.
             copy_d2d(
@@ -3767,7 +3827,7 @@ impl DeviceModel {
         }
         drop(section);
         scratch.logits.download(cuda, &mut scratch.host_logits)?;
-        Ok(vec![scratch.host_logits[..keep_vocab].to_vec()])
+        Ok((vec![scratch.host_logits[..keep_vocab].to_vec()], Vec::new()))
     }
 }
 

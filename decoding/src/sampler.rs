@@ -39,6 +39,34 @@ impl Rng for SplitMix64 {
     }
 }
 
+/// Normalized sparse candidate probability distribution produced by [`Sampler::distribution`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SampleDist {
+    indices: Vec<usize>,
+    probs: Vec<f64>,
+}
+
+impl SampleDist {
+    /// Probability assigned to `token` under this filtered distribution (`0.0` if pruned).
+    pub fn prob(&self, token: usize) -> f64 {
+        self.indices
+            .iter()
+            .zip(&self.probs)
+            .find_map(|(&idx, &p)| (idx == token).then_some(p))
+            .unwrap_or(0.0)
+    }
+}
+
+/// Result of verifying a drafted token against a target distribution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeculativeDecision {
+    /// Keep the drafted token and advance to the next slot.
+    Accept,
+    /// Reject the drafted token and emit this replacement sampled from the
+    /// residual distribution `norm(max(0, p_target - p_draft))`.
+    Reject(usize),
+}
+
 /// Sampler configuration.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SamplerConfig {
@@ -105,14 +133,22 @@ impl Sampler {
         self.cfg
     }
 
+    pub fn is_greedy(&self) -> bool {
+        self.greedy || self.cfg.top_k == 1
+    }
+
     pub fn can_use_device_greedy(&self) -> bool {
         self.greedy && self.cfg.repeat_penalty <= 1.0
     }
 
-    /// Draw one index from `logits`, applying `recent` penalties in place.
-    ///
-    /// Panics on empty `logits` (via [`argmax`]).
-    pub fn sample(&mut self, logits: &mut [f32], recent: &[i32], exclude_penalty: &[i32]) -> usize {
+    /// Apply repetition penalties in place and compute the normalized candidate
+    /// distribution for the current logits.
+    pub fn distribution(
+        &mut self,
+        logits: &mut [f32],
+        recent: &[i32],
+        exclude_penalty: &[i32],
+    ) -> SampleDist {
         if self.cfg.repeat_penalty > 1.0 && !recent.is_empty() {
             let start = recent.len().saturating_sub(self.cfg.repeat_last_n as usize);
             let window = &recent[start..];
@@ -165,15 +201,21 @@ impl Sampler {
         // scale so it can't change the argmax, and `top_p` with a single
         // candidate always keeps it. Handle it directly to skip the top-k
         // scan and softmax machinery.
-        if self.greedy || self.cfg.top_k == 1 {
-            return argmax(logits);
+        if self.is_greedy() {
+            return SampleDist {
+                indices: vec![argmax(logits)],
+                probs: vec![1.0],
+            };
         }
 
         let inv_temp = 1.0f32 / self.cfg.temperature;
         let k = (self.cfg.top_k as usize).min(logits.len());
         let (mut top_idx, top_val) = top_k(logits, k, inv_temp);
         if top_val.is_empty() {
-            return 0;
+            return SampleDist {
+                indices: vec![0],
+                probs: vec![1.0],
+            };
         }
 
         let mut maxv = top_val[0];
@@ -189,7 +231,10 @@ impl Sampler {
             sum += p;
         }
         if sum == 0.0 {
-            return top_idx[0];
+            return SampleDist {
+                indices: vec![top_idx[0]],
+                probs: vec![1.0],
+            };
         }
         let inv_sum = 1.0 / sum;
         for p in &mut prob {
@@ -242,19 +287,123 @@ impl Sampler {
                 }
             }
         }
+        prob.truncate(cut);
+        top_idx.truncate(cut);
 
+        SampleDist {
+            indices: top_idx,
+            probs: prob,
+        }
+    }
+
+    /// Draw a token index from a [`SampleDist`] without consuming RNG when the
+    /// distribution is a 1-element point mass (greedy / `top_k == 1`).
+    pub fn draw_from_dist(&mut self, dist: &SampleDist) -> usize {
+        if dist.indices.len() == 1 {
+            return dist.indices[0];
+        }
         let r = self.rng.next_f64();
         let mut c = 0.0f64;
-        for i in 0..cut {
-            c += prob[i];
+        for (&idx, &p) in dist.indices.iter().zip(&dist.probs) {
+            c += p;
             if r <= c {
-                return top_idx[i];
+                return idx;
             }
         }
-
         // Numerical safety: `r` slightly above the accumulated prefix sum
         // due to float rounding. Return the last kept candidate.
-        top_idx[cut - 1]
+        *dist.indices.last().unwrap_or(&0)
+    }
+
+    /// Draw one index from `logits`, applying `recent` penalties in place.
+    ///
+    /// Panics on empty `logits` (via [`argmax`]).
+    pub fn sample(&mut self, logits: &mut [f32], recent: &[i32], exclude_penalty: &[i32]) -> usize {
+        let dist = self.distribution(logits, recent, exclude_penalty);
+        self.draw_from_dist(&dist)
+    }
+
+    /// Draw one index from `logits` and return the normalized distribution used.
+    pub fn sample_with_dist(
+        &mut self,
+        logits: &mut [f32],
+        recent: &[i32],
+        exclude_penalty: &[i32],
+    ) -> (usize, SampleDist) {
+        let dist = self.distribution(logits, recent, exclude_penalty);
+        let tok = self.draw_from_dist(&dist);
+        (tok, dist)
+    }
+
+    /// Verify a `drafted` token using exact speculative rejection sampling
+    /// against `target`, preserving `target`'s exact output distribution.
+    ///
+    /// When `draft` is `None`, the drafter is treated as a deterministic point
+    /// mass on `drafted`.
+    pub fn verify_speculative(
+        &mut self,
+        target: &SampleDist,
+        draft: Option<&SampleDist>,
+        drafted: usize,
+    ) -> SpeculativeDecision {
+        if self.is_greedy() {
+            let best = target.indices[0];
+            return if best == drafted {
+                SpeculativeDecision::Accept
+            } else {
+                SpeculativeDecision::Reject(best)
+            };
+        }
+
+        let p_x = target.prob(drafted);
+        let q_x = match draft {
+            Some(q) => q.prob(drafted),
+            None => 1.0,
+        };
+        let accept = if q_x == 0.0 {
+            p_x > 0.0
+        } else if p_x >= q_x {
+            true
+        } else {
+            self.rng.next_f64() < (p_x / q_x)
+        };
+        if accept {
+            return SpeculativeDecision::Accept;
+        }
+
+        let mut res_idx = Vec::with_capacity(target.indices.len());
+        let mut res_w = Vec::with_capacity(target.indices.len());
+        let mut res_sum = 0.0f64;
+        for (&idx, &p_v) in target.indices.iter().zip(&target.probs) {
+            let q_v = match draft {
+                Some(q) => q.prob(idx),
+                None => {
+                    if idx == drafted {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+            };
+            let r = (p_v - q_v).max(0.0);
+            if r > 0.0 {
+                res_sum += r;
+                res_idx.push(idx);
+                res_w.push(r);
+            }
+        }
+        if res_sum > 0.0 {
+            let u = self.rng.next_f64() * res_sum;
+            let mut c = 0.0f64;
+            for (&idx, &w) in res_idx.iter().zip(&res_w) {
+                c += w;
+                if u <= c {
+                    return SpeculativeDecision::Reject(idx);
+                }
+            }
+            return SpeculativeDecision::Reject(*res_idx.last().expect("res_sum > 0"));
+        }
+        SpeculativeDecision::Reject(self.draw_from_dist(target))
     }
 }
 
@@ -487,5 +636,103 @@ mod tests {
         let mut logs = vec![1.0f32, 2.0, 3.0, 4.0, 5.0];
         let idx = s.sample(&mut logs, &[], &[]);
         assert!(idx < logs.len());
+    }
+
+    #[test]
+    fn speculative_rejection_sampling_preserves_target_distribution() {
+        let cfg = SamplerConfig {
+            seed: 123,
+            temperature: 0.8,
+            top_k: 4,
+            top_p: 1.0,
+            ..Default::default()
+        };
+        let mut s = Sampler::new(cfg);
+        let mut target_logits = [1.5f32, 0.8, -0.2, -1.0];
+        let mut draft_logits = [0.4f32, 1.4, 0.3, -0.5];
+        let target_dist = s.distribution(&mut target_logits, &[], &[]);
+        let draft_dist = s.distribution(&mut draft_logits, &[], &[]);
+
+        let trials = 24_000usize;
+        let mut counts = [0usize; 4];
+        for _ in 0..trials {
+            let drafted = s.draw_from_dist(&draft_dist);
+            let emitted = match s.verify_speculative(&target_dist, Some(&draft_dist), drafted) {
+                SpeculativeDecision::Accept => drafted,
+                SpeculativeDecision::Reject(rep) => rep,
+            };
+            counts[emitted] += 1;
+        }
+        for (i, &count) in counts.iter().enumerate() {
+            let empirical = count as f64 / trials as f64;
+            let expected = target_dist.prob(i);
+            assert!(
+                (empirical - expected).abs() < 0.015,
+                "token {i}: empirical {empirical:.4} != expected {expected:.4}"
+            );
+        }
+
+        // Deterministic (no draft distribution) case also matches exact target p.
+        let mut point_counts = [0usize; 4];
+        for _ in 0..trials {
+            let drafted = 1usize;
+            let emitted = match s.verify_speculative(&target_dist, None, drafted) {
+                SpeculativeDecision::Accept => drafted,
+                SpeculativeDecision::Reject(rep) => rep,
+            };
+            point_counts[emitted] += 1;
+        }
+        for (i, &count) in point_counts.iter().enumerate() {
+            let empirical = count as f64 / trials as f64;
+            let expected = target_dist.prob(i);
+            assert!(
+                (empirical - expected).abs() < 0.015,
+                "point draft token {i}: empirical {empirical:.4} != expected {expected:.4}"
+            );
+        }
+    }
+
+    #[test]
+    fn speculative_rejection_accepts_all_when_draft_matches_target() {
+        let cfg = SamplerConfig {
+            seed: 77,
+            temperature: 0.8,
+            top_k: 4,
+            top_p: 0.95,
+            ..Default::default()
+        };
+        let mut s = Sampler::new(cfg);
+        let mut logits_a = [2.0f32, 1.0, 0.5, -0.5];
+        let mut logits_b = logits_a;
+        let target_dist = s.distribution(&mut logits_a, &[], &[]);
+        let draft_dist = s.distribution(&mut logits_b, &[], &[]);
+        for _ in 0..500 {
+            let drafted = s.draw_from_dist(&draft_dist);
+            assert_eq!(
+                s.verify_speculative(&target_dist, Some(&draft_dist), drafted),
+                SpeculativeDecision::Accept
+            );
+        }
+    }
+
+    #[test]
+    fn speculative_greedy_accepts_argmax_and_rejects_mismatch() {
+        let mut s = Sampler::with_rng(
+            SamplerConfig {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            Box::new(Seq(Vec::new().into_iter())),
+        );
+        let mut logs = [0.1f32, 3.0, 1.0];
+        let target_dist = s.distribution(&mut logs, &[], &[]);
+        assert_eq!(
+            s.verify_speculative(&target_dist, None, 1),
+            SpeculativeDecision::Accept
+        );
+        assert_eq!(
+            s.verify_speculative(&target_dist, None, 2),
+            SpeculativeDecision::Reject(1)
+        );
     }
 }

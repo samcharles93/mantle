@@ -213,34 +213,49 @@ impl NativeExpertWeights {
         op: &'static str,
         indices: &DeviceBuffer,
         weights: &DeviceBuffer,
+        n_tokens: usize,
         top_k: usize,
         x: &DeviceBuffer,
         x_stride: usize,
     ) -> Result<(), CudaError> {
-        if indices.dtype() != DType::I32 || indices.len() < top_k {
+        let slots = n_tokens
+            .checked_mul(top_k)
+            .ok_or_else(|| CudaError::invalid(op, "slot count overflows usize"))?;
+        if indices.dtype() != DType::I32 || indices.len() < slots {
             return Err(CudaError::invalid(
                 op,
-                format!("indices must hold {top_k} i32 values"),
+                format!("indices must hold {slots} i32 values"),
             ));
         }
-        if weights.dtype() != DType::F32 || weights.len() < top_k {
+        if weights.dtype() != DType::F32 || weights.len() < slots {
             return Err(CudaError::invalid(
                 op,
-                format!("weights must hold {top_k} f32 values"),
+                format!("weights must hold {slots} f32 values"),
             ));
         }
-        let needed_x = (top_k - 1)
-            .checked_mul(x_stride)
-            .and_then(|off| off.checked_add(self.cols()))
-            .ok_or_else(|| CudaError::invalid(op, "x span overflows usize"))?;
+        let needed_x = if x_stride == 0 {
+            n_tokens
+                .checked_mul(self.cols())
+                .ok_or_else(|| CudaError::invalid(op, "x span overflows usize"))?
+        } else {
+            (slots - 1)
+                .checked_mul(x_stride)
+                .and_then(|off| off.checked_add(self.cols()))
+                .ok_or_else(|| CudaError::invalid(op, "x span overflows usize"))?
+        };
         if x.dtype() != DType::F32 || x.len() < needed_x {
             return Err(CudaError::invalid(
                 op,
                 format!("x must hold {needed_x} f32 values"),
             ));
         }
+        let stride_check = if x_stride == 0 && n_tokens > 1 {
+            self.cols()
+        } else {
+            x_stride
+        };
         if self.layout.format == ExpertFormat::NvFp4
-            && (!x.address().is_multiple_of(16) || !x_stride.is_multiple_of(4))
+            && (!x.address().is_multiple_of(16) || !stride_check.is_multiple_of(4))
         {
             return Err(CudaError::invalid(
                 op,
@@ -250,23 +265,26 @@ impl NativeExpertWeights {
         Ok(())
     }
 
-    pub fn routed_matvec(
+    #[allow(clippy::too_many_arguments)]
+    fn routed_matvec_inner(
         &self,
         cuda: &Cuda,
         indices: &DeviceBuffer,
         weights: &DeviceBuffer,
+        n_tokens: usize,
         top_k: usize,
         x: &DeviceBuffer,
         x_stride: usize,
         y: &mut DeviceBuffer,
     ) -> Result<(), CudaError> {
         const OP: &str = "native expert routed matvec";
-        if top_k == 0 {
+        if n_tokens == 0 || top_k == 0 {
             return Ok(());
         }
-        self.validate_routed_common(OP, indices, weights, top_k, x, x_stride)?;
-        let needed_y = top_k
-            .checked_mul(self.rows())
+        self.validate_routed_common(OP, indices, weights, n_tokens, top_k, x, x_stride)?;
+        let needed_y = n_tokens
+            .checked_mul(top_k)
+            .and_then(|s| s.checked_mul(self.rows()))
             .ok_or_else(|| CudaError::invalid(OP, "y span overflows usize"))?;
         if y.dtype() != DType::F32 || y.len() < needed_y {
             return Err(CudaError::invalid(
@@ -275,6 +293,7 @@ impl NativeExpertWeights {
             ));
         }
         let num_experts = dim(OP, "experts", self.experts())?;
+        let n_tokens_i32 = dim(OP, "n_tokens", n_tokens)?;
         let top_k_i32 = dim(OP, "top_k", top_k)?;
         let rows = dim(OP, "rows", self.rows())?;
         let cols = dim(OP, "cols", self.cols())?;
@@ -291,10 +310,10 @@ impl NativeExpertWeights {
         let x_ptr = x.f32_const(OP)?;
         let y_ptr = y.f32_ptr(OP)?;
         // SAFETY: buffer dtypes, alignment, and spans were validated above to
-        // cover all `experts` stacked weights and `top_k` slots on a live stream.
+        // cover all `experts` stacked weights and `n_tokens * top_k` slots.
         let status = unsafe {
-            match self.layout.format {
-                ExpertFormat::NvFp4 => ffi::mantleCudaNvfp4RoutedMatVecF32(
+            match (self.layout.format, n_tokens) {
+                (ExpertFormat::NvFp4, 1) => ffi::mantleCudaNvfp4RoutedMatVecF32(
                     codes,
                     scales,
                     factors,
@@ -309,7 +328,7 @@ impl NativeExpertWeights {
                     x_stride_i32,
                     cuda.stream,
                 ),
-                ExpertFormat::MxFp8 => ffi::mantleCudaMxfp8RoutedMatVecF32(
+                (ExpertFormat::MxFp8, 1) => ffi::mantleCudaMxfp8RoutedMatVecF32(
                     codes,
                     scales,
                     idx_ptr,
@@ -317,6 +336,182 @@ impl NativeExpertWeights {
                     x_ptr,
                     y_ptr,
                     num_experts,
+                    top_k_i32,
+                    rows,
+                    cols,
+                    x_stride_i32,
+                    cuda.stream,
+                ),
+                (ExpertFormat::NvFp4, _) => ffi::mantleCudaNvfp4RoutedMatVecBatchF32(
+                    codes,
+                    scales,
+                    factors,
+                    idx_ptr,
+                    w_ptr,
+                    x_ptr,
+                    y_ptr,
+                    num_experts,
+                    n_tokens_i32,
+                    top_k_i32,
+                    rows,
+                    cols,
+                    x_stride_i32,
+                    cuda.stream,
+                ),
+                (ExpertFormat::MxFp8, _) => ffi::mantleCudaMxfp8RoutedMatVecBatchF32(
+                    codes,
+                    scales,
+                    idx_ptr,
+                    w_ptr,
+                    x_ptr,
+                    y_ptr,
+                    num_experts,
+                    n_tokens_i32,
+                    top_k_i32,
+                    rows,
+                    cols,
+                    x_stride_i32,
+                    cuda.stream,
+                ),
+            }
+        };
+        check(status, OP)
+    }
+
+    pub fn routed_matvec(
+        &self,
+        cuda: &Cuda,
+        indices: &DeviceBuffer,
+        weights: &DeviceBuffer,
+        top_k: usize,
+        x: &DeviceBuffer,
+        x_stride: usize,
+        y: &mut DeviceBuffer,
+    ) -> Result<(), CudaError> {
+        self.routed_matvec_inner(cuda, indices, weights, 1, top_k, x, x_stride, y)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn routed_matvec_batch(
+        &self,
+        cuda: &Cuda,
+        indices: &DeviceBuffer,
+        weights: &DeviceBuffer,
+        n_tokens: usize,
+        top_k: usize,
+        x: &DeviceBuffer,
+        x_stride: usize,
+        y: &mut DeviceBuffer,
+    ) -> Result<(), CudaError> {
+        self.routed_matvec_inner(cuda, indices, weights, n_tokens, top_k, x, x_stride, y)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn routed_down_accum_inner(
+        &self,
+        cuda: &Cuda,
+        indices: &DeviceBuffer,
+        weights: &DeviceBuffer,
+        n_tokens: usize,
+        top_k: usize,
+        x: &DeviceBuffer,
+        x_stride: usize,
+        out: &mut DeviceBuffer,
+        accumulate: bool,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "native expert routed down accum";
+        if n_tokens == 0 || top_k == 0 {
+            return Ok(());
+        }
+        self.validate_routed_common(OP, indices, weights, n_tokens, top_k, x, x_stride)?;
+        let needed_out = n_tokens
+            .checked_mul(self.rows())
+            .ok_or_else(|| CudaError::invalid(OP, "out span overflows usize"))?;
+        if out.dtype() != DType::F32 || out.len() < needed_out {
+            return Err(CudaError::invalid(
+                OP,
+                format!("out must hold {needed_out} f32 values"),
+            ));
+        }
+        let num_experts = dim(OP, "experts", self.experts())?;
+        let n_tokens_i32 = dim(OP, "n_tokens", n_tokens)?;
+        let top_k_i32 = dim(OP, "top_k", top_k)?;
+        let rows = dim(OP, "rows", self.rows())?;
+        let cols = dim(OP, "cols", self.cols())?;
+        let x_stride_i32 = i32::try_from(x_stride)
+            .map_err(|_| CudaError::invalid(OP, format!("x_stride {x_stride} exceeds i32::MAX")))?;
+        let codes = self.codes.u8_const(OP)?;
+        let scales = self.scales.u8_const(OP)?;
+        let factors = match &self.factors_dev {
+            Some(buf) => buf.f32_const(OP)?,
+            None => std::ptr::null(),
+        };
+        let idx_ptr = indices.i32_const(OP)?;
+        let w_ptr = weights.f32_const(OP)?;
+        let x_ptr = x.f32_const(OP)?;
+        let out_ptr = out.f32_ptr(OP)?;
+        // SAFETY: buffer dtypes, alignment, and spans were validated above to
+        // cover all `experts` stacked weights and `n_tokens * top_k` slots.
+        let status = unsafe {
+            match (self.layout.format, n_tokens) {
+                (ExpertFormat::NvFp4, 1) => ffi::mantleCudaNvfp4RoutedDownAccumF32(
+                    codes,
+                    scales,
+                    factors,
+                    idx_ptr,
+                    w_ptr,
+                    x_ptr,
+                    out_ptr,
+                    i32::from(accumulate),
+                    num_experts,
+                    top_k_i32,
+                    rows,
+                    cols,
+                    x_stride_i32,
+                    cuda.stream,
+                ),
+                (ExpertFormat::MxFp8, 1) => ffi::mantleCudaMxfp8RoutedDownAccumF32(
+                    codes,
+                    scales,
+                    idx_ptr,
+                    w_ptr,
+                    x_ptr,
+                    out_ptr,
+                    i32::from(accumulate),
+                    num_experts,
+                    top_k_i32,
+                    rows,
+                    cols,
+                    x_stride_i32,
+                    cuda.stream,
+                ),
+                (ExpertFormat::NvFp4, _) => ffi::mantleCudaNvfp4RoutedDownAccumBatchF32(
+                    codes,
+                    scales,
+                    factors,
+                    idx_ptr,
+                    w_ptr,
+                    x_ptr,
+                    out_ptr,
+                    i32::from(accumulate),
+                    num_experts,
+                    n_tokens_i32,
+                    top_k_i32,
+                    rows,
+                    cols,
+                    x_stride_i32,
+                    cuda.stream,
+                ),
+                (ExpertFormat::MxFp8, _) => ffi::mantleCudaMxfp8RoutedDownAccumBatchF32(
+                    codes,
+                    scales,
+                    idx_ptr,
+                    w_ptr,
+                    x_ptr,
+                    out_ptr,
+                    i32::from(accumulate),
+                    num_experts,
+                    n_tokens_i32,
                     top_k_i32,
                     rows,
                     cols,
@@ -343,71 +538,28 @@ impl NativeExpertWeights {
         out: &mut DeviceBuffer,
         accumulate: bool,
     ) -> Result<(), CudaError> {
-        const OP: &str = "native expert routed down accum";
-        if top_k == 0 {
-            return Ok(());
-        }
-        self.validate_routed_common(OP, indices, weights, top_k, x, x_stride)?;
-        if out.dtype() != DType::F32 || out.len() < self.rows() {
-            return Err(CudaError::invalid(
-                OP,
-                format!("out must hold {} f32 values", self.rows()),
-            ));
-        }
-        let num_experts = dim(OP, "experts", self.experts())?;
-        let top_k_i32 = dim(OP, "top_k", top_k)?;
-        let rows = dim(OP, "rows", self.rows())?;
-        let cols = dim(OP, "cols", self.cols())?;
-        let x_stride_i32 = i32::try_from(x_stride)
-            .map_err(|_| CudaError::invalid(OP, format!("x_stride {x_stride} exceeds i32::MAX")))?;
-        let codes = self.codes.u8_const(OP)?;
-        let scales = self.scales.u8_const(OP)?;
-        let factors = match &self.factors_dev {
-            Some(buf) => buf.f32_const(OP)?,
-            None => std::ptr::null(),
-        };
-        let idx_ptr = indices.i32_const(OP)?;
-        let w_ptr = weights.f32_const(OP)?;
-        let x_ptr = x.f32_const(OP)?;
-        let out_ptr = out.f32_ptr(OP)?;
-        // SAFETY: buffer dtypes, alignment, and spans were validated above to
-        // cover all `experts` stacked weights and `top_k` slots on a live stream.
-        let status = unsafe {
-            match self.layout.format {
-                ExpertFormat::NvFp4 => ffi::mantleCudaNvfp4RoutedDownAccumF32(
-                    codes,
-                    scales,
-                    factors,
-                    idx_ptr,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    i32::from(accumulate),
-                    num_experts,
-                    top_k_i32,
-                    rows,
-                    cols,
-                    x_stride_i32,
-                    cuda.stream,
-                ),
-                ExpertFormat::MxFp8 => ffi::mantleCudaMxfp8RoutedDownAccumF32(
-                    codes,
-                    scales,
-                    idx_ptr,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    i32::from(accumulate),
-                    num_experts,
-                    top_k_i32,
-                    rows,
-                    cols,
-                    x_stride_i32,
-                    cuda.stream,
-                ),
-            }
-        };
-        check(status, OP)
+        self.routed_down_accum_inner(
+            cuda, indices, weights, 1, top_k, x, x_stride, out, accumulate,
+        )
+    }
+
+    /// Batched fused down-projection + weighted slot accumulation over `n_tokens`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn routed_down_accum_batch(
+        &self,
+        cuda: &Cuda,
+        indices: &DeviceBuffer,
+        weights: &DeviceBuffer,
+        n_tokens: usize,
+        top_k: usize,
+        x: &DeviceBuffer,
+        x_stride: usize,
+        out: &mut DeviceBuffer,
+        accumulate: bool,
+    ) -> Result<(), CudaError> {
+        self.routed_down_accum_inner(
+            cuda, indices, weights, n_tokens, top_k, x, x_stride, out, accumulate,
+        )
     }
 
     /// Expert-grouped multi-token matmul: each tile in `0..num_tiles` loads
@@ -1072,7 +1224,6 @@ pub fn routed_table_ffn_with_prequant(
     const OP: &str = "routed_table_ffn";
     let hidden = experts_layout.hidden();
     let experts = experts_layout.experts();
-    let width = experts_layout.intermediate();
     if hidden == 0 || top_k == 0 || top_k > experts {
         return Err(CudaError::invalid(
             OP,
@@ -1105,7 +1256,6 @@ pub fn routed_table_ffn_with_prequant(
     }
 
     let x_bpr = hidden.div_ceil(32);
-    let act_bpr = width.div_ceil(32);
     if matches!(pre_quant, TablePreQuant::QuantizeScratch) {
         quant_decode_quantize_x(cuda, &mut scratch.x_xq, &mut scratch.x_xs, x, hidden, x_bpr)?;
     }
@@ -1124,8 +1274,6 @@ pub fn routed_table_ffn_with_prequant(
         &mut scratch.weights,
     )?;
 
-    let idx_ptr = scratch.indices.i32_const(OP)?;
-    let w_ptr = scratch.weights.f32_const(OP)?;
     let (x_xq_ptr, x_xs_ptr) = match pre_quant {
         TablePreQuant::QuantizeScratch | TablePreQuant::ScratchReady => {
             (scratch.x_xq.i8_const(OP)?, scratch.x_xs.f32_const(OP)?)
@@ -1146,11 +1294,59 @@ pub fn routed_table_ffn_with_prequant(
             (xq.i8_const(OP)?, xs.f32_const(OP)?)
         }
     };
-    let gu_out_ptr = scratch.gate_up.f32_ptr(OP)?;
-    let top_k_c = dim(OP, "top_k", top_k)?;
-    let experts_c = dim(OP, "experts", experts)?;
-    let hidden_c = dim(OP, "hidden", hidden)?;
-    let x_bpr_c = dim(OP, "x_bpr", x_bpr)?;
+    routed_table_direct_steps(
+        cuda,
+        OP,
+        experts_layout,
+        &scratch.indices,
+        &scratch.weights,
+        x_xq_ptr,
+        x_xs_ptr,
+        &mut scratch.gate_up,
+        &mut scratch.act_xq,
+        &mut scratch.act_xs,
+        out,
+        1,
+        top_k,
+        activation,
+        accumulate,
+    )
+}
+
+/// Direct device-indexed gate/up -> activation+quant -> down+reduce over
+/// `n_tokens` with zero host synchronization.
+#[allow(clippy::too_many_arguments)]
+fn routed_table_direct_steps(
+    cuda: &Cuda,
+    op: &'static str,
+    experts_layout: &TableExpertLayout,
+    indices: &DeviceBuffer,
+    weights: &DeviceBuffer,
+    x_xq_ptr: *const i8,
+    x_xs_ptr: *const f32,
+    gate_up_buf: &mut DeviceBuffer,
+    act_xq: &mut DeviceBuffer,
+    act_xs: &mut DeviceBuffer,
+    out: &mut DeviceBuffer,
+    n_tokens: usize,
+    top_k: usize,
+    activation: RoutedActivation,
+    accumulate: bool,
+) -> Result<(), CudaError> {
+    let hidden = experts_layout.hidden();
+    let experts = experts_layout.experts();
+    let width = experts_layout.intermediate();
+    let x_bpr = hidden.div_ceil(32);
+    let act_bpr = width.div_ceil(32);
+    let idx_ptr = indices.i32_const(op)?;
+    let w_ptr = weights.f32_const(op)?;
+    let gu_out_ptr = gate_up_buf.f32_ptr(op)?;
+    let n_tokens_c = dim(op, "n_tokens", n_tokens)?;
+    let top_k_c = dim(op, "top_k", top_k)?;
+    let total_slots_c = dim(op, "slots", n_tokens * top_k)?;
+    let experts_c = dim(op, "experts", experts)?;
+    let hidden_c = dim(op, "hidden", hidden)?;
+    let x_bpr_c = dim(op, "x_bpr", x_bpr)?;
 
     let (down, gu_layout) = match experts_layout {
         TableExpertLayout::Separate { gate, up, down } => {
@@ -1161,33 +1357,55 @@ pub fn routed_table_ffn_with_prequant(
                 || gate.cols() != hidden
                 || up.cols() != hidden
             {
-                return Err(CudaError::invalid(OP, "separate expert shape mismatch"));
+                return Err(CudaError::invalid(op, "separate expert shape mismatch"));
             }
-            let rows_c = dim(OP, "intermediate", width)?;
-            // SAFETY: descriptors and pools cover `experts * width * hidden`
-            // and `gate_up` holds `top_k * 2 * width` floats on a live stream.
+            let rows_c = dim(op, "intermediate", width)?;
+            // SAFETY: descriptors cover `[experts, width, hidden]` and `gate_up_buf`
+            // holds `n_tokens * top_k * 2 * width` floats on a live stream.
             check(
                 unsafe {
-                    ffi::mantleCudaMoeTableGateUpDp4a(
-                        gate.q.u8_const(OP)?,
-                        gate.scales.u16_const(OP)?,
-                        gate.desc.u8_const(OP)?.cast::<ffi::QuantTableExpertDesc>(),
-                        up.q.u8_const(OP)?,
-                        up.scales.u16_const(OP)?,
-                        up.desc.u8_const(OP)?.cast::<ffi::QuantTableExpertDesc>(),
-                        idx_ptr,
-                        x_xq_ptr,
-                        x_xs_ptr,
-                        gu_out_ptr,
-                        rows_c,
-                        top_k_c,
-                        experts_c,
-                        hidden_c,
-                        x_bpr_c,
-                        cuda.stream,
-                    )
+                    if n_tokens == 1 {
+                        ffi::mantleCudaMoeTableGateUpDp4a(
+                            gate.q.u8_const(op)?,
+                            gate.scales.u16_const(op)?,
+                            gate.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                            up.q.u8_const(op)?,
+                            up.scales.u16_const(op)?,
+                            up.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                            idx_ptr,
+                            x_xq_ptr,
+                            x_xs_ptr,
+                            gu_out_ptr,
+                            rows_c,
+                            top_k_c,
+                            experts_c,
+                            hidden_c,
+                            x_bpr_c,
+                            cuda.stream,
+                        )
+                    } else {
+                        ffi::mantleCudaMoeTableGateUpDp4aBatch(
+                            gate.q.u8_const(op)?,
+                            gate.scales.u16_const(op)?,
+                            gate.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                            up.q.u8_const(op)?,
+                            up.scales.u16_const(op)?,
+                            up.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                            idx_ptr,
+                            x_xq_ptr,
+                            x_xs_ptr,
+                            gu_out_ptr,
+                            rows_c,
+                            n_tokens_c,
+                            top_k_c,
+                            experts_c,
+                            hidden_c,
+                            x_bpr_c,
+                            cuda.stream,
+                        )
+                    }
                 },
-                OP,
+                op,
             )?;
             (down, TableGateUpLayout::Halves)
         }
@@ -1200,55 +1418,80 @@ pub fn routed_table_ffn_with_prequant(
                 || gate_up.rows() != 2 * width
                 || gate_up.cols() != hidden
             {
-                return Err(CudaError::invalid(OP, "stacked gate_up shape mismatch"));
+                return Err(CudaError::invalid(op, "stacked gate_up shape mismatch"));
             }
-            let rows_c = dim(OP, "gate_up_rows", 2 * width)?;
-            // SAFETY: descriptors and pool cover `experts * 2 * width * hidden`
-            // and `gate_up` holds `top_k * 2 * width` floats on a live stream.
+            let rows_c = dim(op, "gate_up_rows", 2 * width)?;
+            // SAFETY: descriptors cover `[experts, 2 * width, hidden]` and `gate_up_buf`
+            // holds `n_tokens * top_k * 2 * width` floats on a live stream.
             check(
                 unsafe {
-                    ffi::mantleCudaMoeTableGateUpDp4a(
-                        gate_up.q.u8_const(OP)?,
-                        gate_up.scales.u16_const(OP)?,
-                        gate_up
-                            .desc
-                            .u8_const(OP)?
-                            .cast::<ffi::QuantTableExpertDesc>(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        idx_ptr,
-                        x_xq_ptr,
-                        x_xs_ptr,
-                        gu_out_ptr,
-                        rows_c,
-                        top_k_c,
-                        experts_c,
-                        hidden_c,
-                        x_bpr_c,
-                        cuda.stream,
-                    )
+                    if n_tokens == 1 {
+                        ffi::mantleCudaMoeTableGateUpDp4a(
+                            gate_up.q.u8_const(op)?,
+                            gate_up.scales.u16_const(op)?,
+                            gate_up
+                                .desc
+                                .u8_const(op)?
+                                .cast::<ffi::QuantTableExpertDesc>(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            idx_ptr,
+                            x_xq_ptr,
+                            x_xs_ptr,
+                            gu_out_ptr,
+                            rows_c,
+                            top_k_c,
+                            experts_c,
+                            hidden_c,
+                            x_bpr_c,
+                            cuda.stream,
+                        )
+                    } else {
+                        ffi::mantleCudaMoeTableGateUpDp4aBatch(
+                            gate_up.q.u8_const(op)?,
+                            gate_up.scales.u16_const(op)?,
+                            gate_up
+                                .desc
+                                .u8_const(op)?
+                                .cast::<ffi::QuantTableExpertDesc>(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            idx_ptr,
+                            x_xq_ptr,
+                            x_xs_ptr,
+                            gu_out_ptr,
+                            rows_c,
+                            n_tokens_c,
+                            top_k_c,
+                            experts_c,
+                            hidden_c,
+                            x_bpr_c,
+                            cuda.stream,
+                        )
+                    }
                 },
-                OP,
+                op,
             )?;
             (down, *layout)
         }
     };
 
-    let width_c = dim(OP, "width", width)?;
-    let act_bpr_c = dim(OP, "act_bpr", act_bpr)?;
+    let width_c = dim(op, "width", width)?;
+    let act_bpr_c = dim(op, "act_bpr", act_bpr)?;
     let (gate_cap, up_cap) = activation.caps();
-    // SAFETY: `gate_up` holds `top_k * 2 * width`, `act_xq` holds `top_k * act_bpr * 32`,
-    // and `act_xs` holds `top_k * act_bpr` on a live stream.
+    // SAFETY: `gate_up_buf` holds `n_tokens * top_k * 2 * width` and
+    // `act_xq`/`act_xs` hold `n_tokens * top_k` slots on a live stream.
     check(
         unsafe {
             ffi::mantleCudaMoeActQuantize(
-                scratch.gate_up.f32_const(OP)?,
-                scratch.act_xq.i8_ptr(OP)?,
-                scratch.act_xs.f32_ptr(OP)?,
+                gate_up_buf.f32_const(op)?,
+                act_xq.i8_ptr(op)?,
+                act_xs.f32_ptr(op)?,
                 width_c,
                 act_bpr_c,
-                top_k_c,
+                total_slots_c,
                 gu_layout as i32,
                 activation.code(),
                 gate_cap,
@@ -1256,32 +1499,53 @@ pub fn routed_table_ffn_with_prequant(
                 cuda.stream,
             )
         },
-        OP,
+        op,
     )?;
 
-    // SAFETY: `down` descriptors and pool cover `experts * hidden * width`,
-    // `act_xq`/`act_xs` hold `top_k` slots, and `out` holds `hidden` floats.
+    // SAFETY: `down` descriptors cover `[experts, hidden, width]` and `out`
+    // holds `n_tokens * hidden` floats on a live stream.
     check(
         unsafe {
-            ffi::mantleCudaMoeTableDownAccumDp4a(
-                down.q.u8_const(OP)?,
-                down.scales.u16_const(OP)?,
-                down.desc.u8_const(OP)?.cast::<ffi::QuantTableExpertDesc>(),
-                idx_ptr,
-                w_ptr,
-                scratch.act_xq.i8_const(OP)?,
-                scratch.act_xs.f32_const(OP)?,
-                out.f32_ptr(OP)?,
-                i32::from(accumulate),
-                hidden_c,
-                width_c,
-                act_bpr_c,
-                top_k_c,
-                experts_c,
-                cuda.stream,
-            )
+            if n_tokens == 1 {
+                ffi::mantleCudaMoeTableDownAccumDp4a(
+                    down.q.u8_const(op)?,
+                    down.scales.u16_const(op)?,
+                    down.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                    idx_ptr,
+                    w_ptr,
+                    act_xq.i8_const(op)?,
+                    act_xs.f32_const(op)?,
+                    out.f32_ptr(op)?,
+                    i32::from(accumulate),
+                    hidden_c,
+                    width_c,
+                    act_bpr_c,
+                    top_k_c,
+                    experts_c,
+                    cuda.stream,
+                )
+            } else {
+                ffi::mantleCudaMoeTableDownAccumDp4aBatch(
+                    down.q.u8_const(op)?,
+                    down.scales.u16_const(op)?,
+                    down.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                    idx_ptr,
+                    w_ptr,
+                    act_xq.i8_const(op)?,
+                    act_xs.f32_const(op)?,
+                    out.f32_ptr(op)?,
+                    i32::from(accumulate),
+                    hidden_c,
+                    width_c,
+                    act_bpr_c,
+                    n_tokens_c,
+                    top_k_c,
+                    experts_c,
+                    cuda.stream,
+                )
+            }
         },
-        OP,
+        op,
     )
 }
 
@@ -1492,6 +1756,10 @@ fn weighted_reduce_batch(
 
 /// Token tile width shared with `QD_MOE_TILE_M` and `NE_MOE_TILE_M`.
 const MOE_BATCH_TILE_M: usize = 8;
+
+/// Small-batch threshold below which MoE verification/prefill executes
+/// directly with device-indexed slots and zero host synchronization.
+const SMALL_BATCH_DIRECT_MAX: usize = 8;
 
 /// Target cap on temporary MoE prefill batch scratch (bytes).
 const MOE_BATCH_BUDGET_BYTES: usize = 32 * 1024 * 1024;
@@ -1815,6 +2083,27 @@ fn routed_table_chunk(
         &mut bufs.indices,
         &mut bufs.weights,
     )?;
+
+    if n <= SMALL_BATCH_DIRECT_MAX {
+        quant_decode_quantize_x_batch(cuda, &mut bufs.x_xq, &mut bufs.x_xs, x, n, hidden, x_bpr)?;
+        return routed_table_direct_steps(
+            cuda,
+            OP,
+            experts_layout,
+            &bufs.indices,
+            &bufs.weights,
+            bufs.x_xq.i8_const(OP)?,
+            bufs.x_xs.f32_const(OP)?,
+            &mut bufs.gate_up,
+            &mut bufs.act_xq,
+            &mut bufs.act_xs,
+            out,
+            n,
+            top_k,
+            activation,
+            accumulate,
+        );
+    }
 
     host.indices.resize(n * top_k, 0);
     bufs.indices.download_i32_prefix(cuda, &mut host.indices)?;
@@ -2298,6 +2587,37 @@ fn routed_native_chunk(
         &mut bufs.indices,
         &mut bufs.weights,
     )?;
+
+    if n <= SMALL_BATCH_DIRECT_MAX {
+        gate_up.routed_matvec_batch(
+            cuda,
+            &bufs.indices,
+            &bufs.weights,
+            n,
+            top_k,
+            x,
+            0,
+            &mut bufs.gate_up,
+        )?;
+        activate(
+            cuda,
+            &bufs.gate_up,
+            &mut bufs.act,
+            n * top_k * width,
+            activation,
+        )?;
+        return down.routed_down_accum_batch(
+            cuda,
+            &bufs.indices,
+            &bufs.weights,
+            n,
+            top_k,
+            &bufs.act,
+            width,
+            out,
+            false,
+        );
+    }
 
     host.indices.resize(n * top_k, 0);
     bufs.indices.download_i32_prefix(cuda, &mut host.indices)?;
@@ -4183,6 +4503,76 @@ mod tests {
             let rel = relative(&got[tok * hidden..(tok + 1) * hidden], &want);
             assert!(rel < 1e-5, "chunked table tok={tok}: residual {rel:.2e}");
         }
+
+        // Exercise sync-free small-batch direct path (n = 1, 4, 8) against single-token.
+        for small_n in [1usize, 4, 8] {
+            for accumulate in [false, true] {
+                let d_xs_small = cuda.alloc_from(&xs[..small_n * hidden]).expect("xs");
+                let mut d_out_small = if accumulate {
+                    cuda.alloc_from(&pre[..small_n * hidden]).expect("pre")
+                } else {
+                    cuda.alloc_from(&vec![999.0f32; small_n * hidden])
+                        .expect("dirty")
+                };
+                routed_table_ffn_batch(
+                    &cuda,
+                    &blas,
+                    &d_xs_small,
+                    &d_router,
+                    None,
+                    0,
+                    &layout,
+                    top_k,
+                    1.0,
+                    0.0,
+                    RouterScore::ExactSigmoid,
+                    RoutedActivation::Silu,
+                    &mut batch_scratch,
+                    &mut d_out_small,
+                    small_n,
+                    accumulate,
+                )
+                .expect("small table batch");
+                let mut got_small = vec![0.0f32; small_n * hidden];
+                d_out_small.download(&cuda, &mut got_small).expect("dl");
+                for tok in 0..small_n {
+                    let d_x = cuda
+                        .alloc_from(&xs[tok * hidden..(tok + 1) * hidden])
+                        .expect("x");
+                    let mut d_row = if accumulate {
+                        cuda.alloc_from(&pre[tok * hidden..(tok + 1) * hidden])
+                            .expect("pre row")
+                    } else {
+                        cuda.alloc_f32(hidden).expect("row")
+                    };
+                    routed_table_ffn(
+                        &cuda,
+                        &blas,
+                        &d_x,
+                        &d_router,
+                        None,
+                        0,
+                        &layout,
+                        top_k,
+                        1.0,
+                        0.0,
+                        RouterScore::ExactSigmoid,
+                        RoutedActivation::Silu,
+                        &mut single_scratch,
+                        &mut d_row,
+                        accumulate,
+                    )
+                    .expect("single");
+                    let mut want = vec![0.0f32; hidden];
+                    d_row.download(&cuda, &mut want).expect("dl single");
+                    let rel = relative(&got_small[tok * hidden..(tok + 1) * hidden], &want);
+                    assert!(
+                        rel < 1e-5,
+                        "small table n={small_n} accum={accumulate} tok={tok}: residual {rel:.2e}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -4466,6 +4856,73 @@ mod tests {
             d_row.download(&cuda, &mut want).expect("dl single");
             let rel = relative(&got[tok * hidden..(tok + 1) * hidden], &want);
             assert!(rel < 1e-5, "chunked native tok={tok}: residual {rel:.2e}");
+        }
+
+        // Exercise sync-free small-batch direct path (n = 1, 4, 8) for both NVFP4 and MXFP8.
+        for (label, gu, dn) in [("nvfp4", &nv_gu, &nv_dn), ("mxfp8", &mx_gu, &mx_dn)] {
+            for small_n in [1usize, 4, 8] {
+                let mut d_out_small = cuda
+                    .alloc_from(&vec![999.0f32; small_n * hidden])
+                    .expect("dirty");
+                routed_ffn_batch(
+                    &cuda,
+                    &blas,
+                    &d_xs,
+                    &d_router,
+                    Some(&d_bias),
+                    bias.len(),
+                    gu,
+                    dn,
+                    top_k,
+                    1.0,
+                    1e-6,
+                    RouterScore::ExactSigmoid,
+                    RoutedActivation::SoftcappedSwiglu {
+                        gate_cap: 12.0,
+                        up_cap: 8.0,
+                    },
+                    &mut batch_scratch,
+                    &mut d_out_small,
+                    small_n,
+                )
+                .expect("small native batch");
+                let mut got_small = vec![0.0f32; small_n * hidden];
+                d_out_small.download(&cuda, &mut got_small).expect("dl");
+                for tok in 0..small_n {
+                    let d_x = cuda
+                        .alloc_from(&xs[tok * hidden..(tok + 1) * hidden])
+                        .expect("row x");
+                    let mut d_row = cuda.alloc_f32(hidden).expect("row out");
+                    routed_ffn(
+                        &cuda,
+                        &blas,
+                        &d_x,
+                        &d_router,
+                        Some(&d_bias),
+                        bias.len(),
+                        gu,
+                        dn,
+                        top_k,
+                        1.0,
+                        1e-6,
+                        RouterScore::ExactSigmoid,
+                        RoutedActivation::SoftcappedSwiglu {
+                            gate_cap: 12.0,
+                            up_cap: 8.0,
+                        },
+                        &mut single_scratch,
+                        &mut d_row,
+                    )
+                    .expect("single");
+                    let mut want = vec![0.0f32; hidden];
+                    d_row.download(&cuda, &mut want).expect("dl row");
+                    let rel = relative(&got_small[tok * hidden..(tok + 1) * hidden], &want);
+                    assert!(
+                        rel < 1e-5,
+                        "{label} small batch n={small_n} tok={tok}: residual {rel:.2e}"
+                    );
+                }
+            }
         }
     }
 

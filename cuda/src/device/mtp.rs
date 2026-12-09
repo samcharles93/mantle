@@ -24,6 +24,7 @@ use crate::{
     rmsnorm_rows, scale_f32_in_place, silu_mul_n, store_kv_f16_rows,
 };
 
+pub(super) type DraftSampler<'a> = &'a mut dyn FnMut(&mut [f32]) -> i32;
 /// Maximum rows held in the target tap capture & MTP injection scratch per chunk.
 pub(super) const MTP_TAP_CAP: usize = 64;
 
@@ -72,11 +73,12 @@ impl DeviceMtpLayer {
     }
 }
 
-/// Device-resident weights for the MTP RNN-hidden Markov head (except `markov_w1`,
-/// which stays on the host).
+/// Device-resident weights for the MTP RNN-hidden Markov head (`markov_w1_dev`
+/// is uploaded when VRAM allows alongside target weights).
 struct DeviceMtpMarkov {
     dflare_norm: DeviceBuffer,
     markov_w1: Weight,
+    markov_w1_dev: Option<Resident>,
     rnn_proj_weight: Resident,
     rnn_proj_bias: DeviceBuffer,
     hidden_out_weight: Resident,
@@ -116,12 +118,14 @@ struct MtpScratch {
     up: DeviceBuffer,
     act: DeviceBuffer,
     // Markov RNN buffers (1 row).
+    w1_row: DeviceBuffer,
     state: DeviceBuffer,
     joint_in: DeviceBuffer,
     joint: DeviceBuffer,
     markov_out: DeviceBuffer,
     delta_h: DeviceBuffer,
     h_adj: DeviceBuffer,
+    draft_tokens: DeviceBuffer,
     // Batched GEMM scratch (sized for max(MTP_TAP_CAP, block_size) rows).
     gemm: GemmScratch,
     // Matvec activation scratch (sized for widest 1-row Markov/unembed input).
@@ -154,6 +158,7 @@ impl MtpScratch {
             + b * q * 3 // q, q_normed, attn_out
             + b * kv * 3 // k_blk, k_normed, v_blk
             + b * inter * 3 // gate, up, act
+            + rank // w1_row
             + rank // state
             + joint_in_w // joint_in
             + 3 * rank // joint
@@ -164,7 +169,8 @@ impl MtpScratch {
             + matvec_blocks; // x_scale
         let bf16_elems = cap * gemm_widest + matvec_widest;
         let i8_elems = cap * gemm_blocks * 32 * 2 + matvec_blocks * 32;
-        f32_elems * 4 + bf16_elems * 2 + i8_elems
+        let i32_elems = b; // draft_tokens
+        f32_elems * 4 + bf16_elems * 2 + i8_elems + i32_elems * 4
     }
 
     fn new(cuda: &Cuda, cfg: &MtpConfig) -> Result<Self, DeviceError> {
@@ -211,11 +217,13 @@ impl MtpScratch {
             up: cuda.alloc_f32(b * inter)?,
             act: cuda.alloc_f32(b * inter)?,
             state: cuda.alloc_f32(rank)?,
+            w1_row: cuda.alloc_f32(rank)?,
             joint_in: cuda.alloc_f32(joint_in_w)?,
             joint: cuda.alloc_f32(3 * rank)?,
             markov_out: cuda.alloc_f32(rank)?,
             delta_h: cuda.alloc_f32(h)?,
             h_adj: cuda.alloc_f32(h)?,
+            draft_tokens: cuda.alloc_i32(b)?,
             gemm,
             bf16_act: cuda.alloc_bf16(matvec_widest)?,
             x_quant: cuda.alloc_i8(matvec_blocks * 32)?,
@@ -244,12 +252,14 @@ impl MtpScratch {
             + self.gate.byte_len()
             + self.up.byte_len()
             + self.act.byte_len()
+            + self.w1_row.byte_len()
             + self.state.byte_len()
             + self.joint_in.byte_len()
             + self.joint.byte_len()
             + self.markov_out.byte_len()
             + self.delta_h.byte_len()
             + self.h_adj.byte_len()
+            + self.draft_tokens.byte_len()
             + self
                 .gemm
                 .bf16
@@ -292,9 +302,10 @@ pub(super) fn validate_mtp_weights(weights: &InklingMtpWeights) -> Result<(), De
     Ok(())
 }
 
-/// Accounts for all device-resident MTP matrices (excluding host-resident `markov_w1`).
+/// Accounts for all device-resident MTP matrices (including `markov_w1` when resident).
 pub(super) fn account_mtp_matrices(
     weights: &InklingMtpWeights,
+    resident_markov_w1: bool,
     seen: &mut HashMap<(usize, usize, u8), usize>,
     total: &mut usize,
 ) -> Result<(), DeviceError> {
@@ -312,6 +323,9 @@ pub(super) fn account_mtp_matrices(
         ] {
             account_weight(w, seen, total)?;
         }
+    }
+    if resident_markov_w1 {
+        account_weight(&weights.markov.markov_w1, seen, total)?;
     }
     account_weight(&weights.markov.rnn_proj_weight, seen, total)?;
     account_weight(&weights.markov.hidden_out_weight, seen, total)?;
@@ -415,6 +429,7 @@ impl MtpStatic {
         cuda: &Cuda,
         weights: &InklingMtpWeights,
         draft_tokens: usize,
+        device_markov_w1: bool,
         cache: &mut WeightCache,
     ) -> Result<Self, DeviceError> {
         let cfg = &weights.config;
@@ -456,6 +471,11 @@ impl MtpStatic {
         let markov = DeviceMtpMarkov {
             dflare_norm: upload_values(cuda, &weights.markov.dflare_norm)?,
             markov_w1: weights.markov.markov_w1.clone(),
+            markov_w1_dev: if device_markov_w1 {
+                Some(upload_weight(cuda, &weights.markov.markov_w1, cache)?)
+            } else {
+                None
+            },
             rnn_proj_weight: upload_weight(cuda, &weights.markov.rnn_proj_weight, cache)?,
             rnn_proj_bias: upload_values(cuda, &weights.markov.rnn_proj_bias)?,
             hidden_out_weight: upload_weight(cuda, &weights.markov.hidden_out_weight, cache)?,
@@ -754,6 +774,7 @@ impl DeviceInklingMtp {
         anchor: u32,
         n_draft: usize,
         target_embedding: &Weight,
+        target_resident_embedding: Option<&Resident>,
         target_embed_norm: Option<&DeviceBuffer>,
         target_rms_eps: f32,
         embedding_multiplier: f32,
@@ -766,6 +787,7 @@ impl DeviceInklingMtp {
         target_argmax: &mut DeviceBuffer,
         target_host_logits: &mut [f32],
         return_logits: bool,
+        mut sample_draft: Option<DraftSampler<'_>>,
     ) -> Result<(Vec<i32>, Vec<Vec<f32>>), DeviceError> {
         let max_draft = self.config.block_size.saturating_sub(1);
         if n_draft == 0 || n_draft > max_draft {
@@ -794,34 +816,70 @@ impl DeviceInklingMtp {
         let gemm = Gemm::new(cuda, blas, mma_terms);
 
         // 1. Build block input: slot 0 = target embed_norm(embed[anchor]), slots 1..B = mask_embed.
-        host_embedding_row(target_embedding, anchor, &mut self.host_anchor_row)?;
-        if embedding_multiplier != 0.0 && embedding_multiplier != 1.0 {
-            for v in &mut self.host_anchor_row {
-                *v *= embedding_multiplier;
-            }
-        }
-        if mu_p_scale != 1.0 {
-            for v in &mut self.host_anchor_row {
-                *v *= mu_p_scale;
-            }
-        }
-        if let Some(enorm) = target_embed_norm {
-            self.scratch
-                .h_tmp
-                .upload_f32_at(cuda, 0, &self.host_anchor_row)?;
-            rmsnorm_rows(
-                cuda,
-                &mut self.scratch.h,
-                &self.scratch.h_tmp,
-                enorm,
-                target_rms_eps,
-                hidden,
-                1,
-            )?;
+        let emb_mult = if embedding_multiplier == 0.0 {
+            1.0
         } else {
-            self.scratch
-                .h
-                .upload_f32_at(cuda, 0, &self.host_anchor_row)?;
+            embedding_multiplier
+        };
+        if let Some(table) = target_resident_embedding {
+            if let Some(enorm) = target_embed_norm {
+                super::gather_embedding_row(
+                    cuda,
+                    table,
+                    anchor as usize,
+                    &mut self.scratch.h_tmp,
+                    emb_mult,
+                    mu_p_scale,
+                )?;
+                rmsnorm_rows(
+                    cuda,
+                    &mut self.scratch.h,
+                    &self.scratch.h_tmp,
+                    enorm,
+                    target_rms_eps,
+                    hidden,
+                    1,
+                )?;
+            } else {
+                super::gather_embedding_row(
+                    cuda,
+                    table,
+                    anchor as usize,
+                    &mut self.scratch.h,
+                    emb_mult,
+                    mu_p_scale,
+                )?;
+            }
+        } else {
+            host_embedding_row(target_embedding, anchor, &mut self.host_anchor_row)?;
+            if emb_mult != 1.0 {
+                for v in &mut self.host_anchor_row {
+                    *v *= emb_mult;
+                }
+            }
+            if mu_p_scale != 1.0 {
+                for v in &mut self.host_anchor_row {
+                    *v *= mu_p_scale;
+                }
+            }
+            if let Some(enorm) = target_embed_norm {
+                self.scratch
+                    .h_tmp
+                    .upload_f32_at(cuda, 0, &self.host_anchor_row)?;
+                rmsnorm_rows(
+                    cuda,
+                    &mut self.scratch.h,
+                    &self.scratch.h_tmp,
+                    enorm,
+                    target_rms_eps,
+                    hidden,
+                    1,
+                )?;
+            } else {
+                self.scratch
+                    .h
+                    .upload_f32_at(cuda, 0, &self.host_anchor_row)?;
+            }
         }
         for s in 1..b {
             copy_d2d(
@@ -1019,11 +1077,65 @@ impl DeviceInklingMtp {
         let mut drafted = Vec::with_capacity(n_draft);
         let mut all_logits = Vec::with_capacity(if return_logits { n_draft } else { 0 });
 
+        let sync_free_greedy =
+            sample_draft.is_none() && !return_logits && self.markov.markov_w1_dev.is_some();
+
         for i in 1..b {
-            host_embedding_row(&self.markov.markov_w1, prev_tok, &mut self.host_w1_row)?;
-            self.scratch
-                .joint_in
-                .upload_f32_at(cuda, rank, &self.host_w1_row)?;
+            match (sync_free_greedy, &self.markov.markov_w1_dev) {
+                (true, Some(w1_dev)) => {
+                    if i == 1 {
+                        super::gather_embedding_row(
+                            cuda,
+                            w1_dev,
+                            anchor as usize,
+                            &mut self.scratch.w1_row,
+                            1.0,
+                            1.0,
+                        )?;
+                    } else {
+                        super::gather_embedding_row_dev(
+                            cuda,
+                            w1_dev,
+                            target_argmax,
+                            &mut self.scratch.w1_row,
+                            1.0,
+                            1.0,
+                        )?;
+                    }
+                    copy_d2d(
+                        cuda,
+                        &self.scratch.joint_in,
+                        rank,
+                        &self.scratch.w1_row,
+                        0,
+                        rank,
+                    )?;
+                }
+                (false, Some(w1_dev)) => {
+                    super::gather_embedding_row(
+                        cuda,
+                        w1_dev,
+                        prev_tok as usize,
+                        &mut self.scratch.w1_row,
+                        1.0,
+                        1.0,
+                    )?;
+                    copy_d2d(
+                        cuda,
+                        &self.scratch.joint_in,
+                        rank,
+                        &self.scratch.w1_row,
+                        0,
+                        rank,
+                    )?;
+                }
+                (_, None) => {
+                    host_embedding_row(&self.markov.markov_w1, prev_tok, &mut self.host_w1_row)?;
+                    self.scratch
+                        .joint_in
+                        .upload_f32_at(cuda, rank, &self.host_w1_row)?;
+                }
+            }
             copy_d2d(
                 cuda,
                 &self.scratch.joint_in,
@@ -1092,33 +1204,54 @@ impl DeviceInklingMtp {
                 &mut self.scratch.x_quant,
                 &mut self.scratch.x_scale,
             )?;
-            if lm_scale != 1.0 {
+            if lm_scale != 1.0 && (!sync_free_greedy || lm_scale < 0.0) {
                 scale_f32_in_place(cuda, target_logits, lm_scale)?;
             }
 
-            let next_tok = if return_logits {
+            if sync_free_greedy {
+                argmax_into_n(cuda, target_logits, keep_vocab, target_argmax)?;
+                self.scratch.draft_tokens.copy_device_range(
+                    cuda,
+                    &self.scratch.draft_tokens,
+                    i - 1,
+                    target_argmax,
+                    0,
+                    1,
+                )?;
+            } else if sample_draft.is_some() || return_logits {
                 if final_logit_softcap > 0.0 {
                     logit_softcap(cuda, target_logits, final_logit_softcap)?;
                 }
                 target_logits.download(cuda, target_host_logits)?;
-                let row = target_host_logits[..keep_vocab].to_vec();
-                let best = row
-                    .iter()
-                    .enumerate()
-                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                    .map_or(0, |(idx, _)| idx) as u32;
-                all_logits.push(row);
-                best
+                let row = &mut target_host_logits[..keep_vocab];
+                if return_logits {
+                    all_logits.push(row.to_vec());
+                }
+                let next_tok = match sample_draft.as_deref_mut() {
+                    Some(sample) => sample(row).max(0) as u32,
+                    None => row
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                        .map_or(0, |(idx, _)| idx) as u32,
+                };
+                drafted.push(next_tok as i32);
+                prev_tok = next_tok;
             } else {
                 // Softcap (30 * tanh(x/30)) is strictly monotonic, so argmax is identical.
                 argmax_into_n(cuda, target_logits, keep_vocab, target_argmax)?;
                 let mut idx = [0i32; 1];
                 target_argmax.download_i32(cuda, &mut idx)?;
-                idx[0].max(0) as u32
-            };
-
-            drafted.push(next_tok as i32);
-            prev_tok = next_tok;
+                let next_tok = idx[0].max(0) as u32;
+                drafted.push(next_tok as i32);
+                prev_tok = next_tok;
+            }
+        }
+        if sync_free_greedy {
+            drafted.resize(n_draft, 0);
+            self.scratch
+                .draft_tokens
+                .download_i32_prefix(cuda, &mut drafted)?;
         }
 
         Ok((drafted, all_logits))
