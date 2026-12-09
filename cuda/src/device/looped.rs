@@ -18,12 +18,15 @@ use super::cost;
 use super::prefill::{Gemm, GemmScratch, PrefillStats};
 use super::{
     DeviceAttention, DeviceError, DeviceFfn, DeviceKv, DeviceKvStorage, DeviceKvType, DeviceLayer,
-    DeviceModel, Int8Decode, PhaseScope, Resident, ResidentLayout, Scratch, WeightCache,
-    account_weight, allocate_kv, branch_scale, check_weight_shape, host_embedding_row,
+    DeviceModel, Int8Decode, MoeBatchScratch, PhaseScope, Resident, ResidentLayout, Scratch,
+    WeightCache, account_weight, allocate_kv, branch_scale, check_weight_shape, host_embedding_row,
     layer_head_count, matvec_selected, require_device_weight, routed_activation, run_ffn, shape,
     unsupported, upload_router_and_bias, upload_values, upload_weight,
 };
-use crate::moe::{NativeExpertWeights, RoutedActivation, RoutedScratch, routed_ffn};
+use crate::moe::{
+    NativeExpertWeights, NativeRoutedBatchScratch, RoutedActivation, RoutedScratch, routed_ffn,
+    routed_ffn_batch,
+};
 use crate::profile::{Cost, Op, span};
 use crate::{
     AttentionBiasInputs, Blas, Cuda, CudaError, DeviceBuffer, GemmShape, add_vectors_n,
@@ -253,6 +256,36 @@ impl NativeRoutedFfn {
             self.activation,
             &mut self.scratch,
             out,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn run_batch(
+        &mut self,
+        cuda: &Cuda,
+        blas: &Blas,
+        batch: &mut NativeRoutedBatchScratch,
+        input: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        routed_ffn_batch(
+            cuda,
+            blas,
+            input,
+            &self.router,
+            self.bias.as_ref(),
+            self.bias_len,
+            &self.gate_up,
+            &self.down,
+            self.top_k,
+            self.route_scale,
+            self.norm_eps,
+            self.router_score,
+            self.activation,
+            batch,
+            out,
+            n,
         )?;
         Ok(())
     }
@@ -2404,6 +2437,7 @@ struct LoopedBatch {
     row_in: DeviceBuffer,
     row_out: DeviceBuffer,
     gemm: GemmScratch,
+    moe: MoeBatchScratch,
     max_rows: usize,
 }
 
@@ -2473,6 +2507,7 @@ impl LoopedBatch {
             row_in: cuda.alloc_f32(hidden)?,
             row_out: cuda.alloc_f32(hidden)?,
             gemm,
+            moe: MoeBatchScratch::default(),
             max_rows,
         })
     }
@@ -3628,9 +3663,9 @@ fn prefill_looped_layer(
                 "L{index} routed_ffn [{n} rows]"
             );
             routed.run_batch(
-                cuda,
-                blas,
+                gemm,
                 mode,
+                &mut batch.moe,
                 &batch.mlp_normed,
                 &mut batch.proj,
                 &mut batch.row_in,

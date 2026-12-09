@@ -111,12 +111,13 @@ use mcf::DType as ModelDType;
 
 use crate::graph::{CudaGraphExec, capture_graph};
 use crate::moe::{
-    RoutedActivation, TableExpertLayout, TableExpertMatrix, TableGateUpLayout, TableRoutedScratch,
-    routed_table_ffn, table_mat_regions,
+    NativeRoutedBatchScratch, RoutedActivation, TableExpertLayout, TableExpertMatrix,
+    TableGateUpLayout, TableRoutedBatchScratch, TableRoutedScratch, routed_table_ffn,
+    routed_table_ffn_batch, table_mat_regions,
 };
 use crate::{
     AttentionSplits, Blas, Cuda, CudaError, DECODE_MAX_CHUNKS, DType, DeviceBuffer,
-    EmbeddingFormat, EmbeddingTable, GatedActivation, QkPrep, QkSide, QuantActivation,
+    EmbeddingFormat, EmbeddingTable, GatedActivation, GemmShape, QkPrep, QkSide, QuantActivation,
     QuantK4Segment, QuantSegment, QuantTableSegment, QuantTarget, ResidualRmsNorm, TableFormat,
     act_mul_quantize, add_vectors, add_vectors_n, argmax_into_n, attention_inner_f16_cache,
     attention_inner_mixed_cache, attn_gate_scale, convert_f32_to_bf16_n, deltanet_l2norm,
@@ -126,9 +127,9 @@ use crate::{
     quant_decode_k4_dp4a_multi, quant_decode_quantize_x, quant_decode_table_dp4a_multi,
     quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4,
     quant_matvec_table, rmsnorm, rmsnorm_gated_heads, rmsnorm_rows, round_bf16_n,
-    scale_by_sigmoid_scalar, scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise,
-    shortconv_depthwise_exact, silu_f32_in_place_n, silu_mul_n, split_fused_q_gate,
-    store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
+    scale_by_sigmoid_rows, scale_by_sigmoid_scalar, scale_f32_in_place, scale_f32_in_place_n,
+    shortconv_depthwise, shortconv_depthwise_exact, silu_f32_in_place_n, silu_mul_n,
+    split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
 };
 
 /// Errors from device loading and decoding.
@@ -1236,6 +1237,130 @@ impl DeviceSharedFfn {
         }
         Ok(())
     }
+
+    fn run_batch(
+        &mut self,
+        gemm: &prefill::Gemm,
+        scratch: &mut Option<SharedBatchScratch>,
+        input: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        let buf = SharedBatchScratch::ensure(
+            scratch,
+            gemm.cuda,
+            n,
+            self.width,
+            self.hidden,
+            self.output_gate.is_some(),
+        )?;
+        gemm.project(
+            Op::GateUp,
+            &mut buf.gemm,
+            &self.up,
+            input,
+            &mut buf.up_out,
+            n,
+        )?;
+        gemm.project_again(
+            Op::GateUp,
+            &mut buf.gemm,
+            &self.gate,
+            input,
+            &mut buf.gate_out,
+            n,
+        )?;
+        silu_mul_n(
+            gemm.cuda,
+            &mut buf.act_out,
+            &buf.gate_out,
+            &buf.up_out,
+            n * self.width,
+        )?;
+        gemm.project(Op::Down, &mut buf.gemm, &self.down, &buf.act_out, out, n)?;
+        if let (Some(gate_w), Some(logits)) = (&self.output_gate, &mut buf.gate_logits) {
+            gemm.blas.gemm_f32(
+                logits,
+                gate_w,
+                input,
+                GemmShape {
+                    rows: 1,
+                    n,
+                    cols: self.hidden,
+                    stride: self.hidden,
+                },
+            )?;
+            scale_by_sigmoid_rows(gemm.cuda, out, logits, n, self.hidden)?;
+        }
+        Ok(())
+    }
+}
+
+/// Prefill-scoped temporary scratch for batched [`DeviceSharedFfn`] execution.
+struct SharedBatchScratch {
+    up_out: DeviceBuffer,
+    gate_out: DeviceBuffer,
+    act_out: DeviceBuffer,
+    gate_logits: Option<DeviceBuffer>,
+    gemm: prefill::GemmScratch,
+}
+
+impl SharedBatchScratch {
+    fn ensure<'a>(
+        slot: &'a mut Option<Self>,
+        cuda: &Cuda,
+        n: usize,
+        width: usize,
+        hidden: usize,
+        need_gate_logits: bool,
+    ) -> Result<&'a mut Self, CudaError> {
+        let widest = hidden.max(width);
+        let blocks = widest.div_ceil(32).max(1);
+        let fits = slot.as_ref().is_some_and(|s| {
+            s.up_out.len() >= n * width
+                && s.gate_out.len() >= n * width
+                && s.act_out.len() >= n * width
+                && s.gemm.bf16.iter().any(|b| b.len() >= n * widest)
+                && s.gemm.xq.len() >= n * blocks * 32
+                && s.gemm.xsc.len() >= n * blocks
+                && (!need_gate_logits || s.gate_logits.as_ref().is_some_and(|b| b.len() >= n))
+        });
+        if !fits {
+            *slot = None;
+            let gemm = prefill::GemmScratch {
+                bf16: vec![cuda.alloc_bf16(n * widest)?],
+                xq: cuda.alloc_i8(n * blocks * 32)?,
+                xsc: cuda.alloc_f32(n * blocks)?,
+                xq2: cuda.alloc_i8(n * blocks * 32)?,
+                xsc2: cuda.alloc_f32(n * blocks)?,
+                reuse: Default::default(),
+            };
+            let gate_logits = if need_gate_logits {
+                Some(cuda.alloc_f32(n)?)
+            } else {
+                None
+            };
+            *slot = Some(Self {
+                up_out: cuda.alloc_f32(n * width)?,
+                gate_out: cuda.alloc_f32(n * width)?,
+                act_out: cuda.alloc_f32(n * width)?,
+                gate_logits,
+                gemm,
+            });
+        }
+        Ok(slot.as_mut().expect("shared batch scratch allocated"))
+    }
+}
+
+/// Prefill-scoped temporary scratch reused across MoE layers in one prefill.
+///
+/// Initialises empty (zero device bytes) and drops when the prefill batch ends,
+/// keeping load-time residency budgets unchanged.
+#[derive(Default)]
+pub(super) struct MoeBatchScratch {
+    table: TableRoutedBatchScratch,
+    native: NativeRoutedBatchScratch,
+    shared: Option<SharedBatchScratch>,
 }
 
 /// On-device level-table (`nq4` / `tq`) routed mixture-of-experts FFN.
@@ -1384,6 +1509,41 @@ impl TableRoutedFfn {
         )?;
         Ok(())
     }
+
+    fn run_batch(
+        &mut self,
+        gemm: &prefill::Gemm,
+        moe_scratch: &mut MoeBatchScratch,
+        input: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        let accumulate = if let Some(shared) = &mut self.shared {
+            shared.run_batch(gemm, &mut moe_scratch.shared, input, out, n)?;
+            true
+        } else {
+            false
+        };
+        routed_table_ffn_batch(
+            gemm.cuda,
+            gemm.blas,
+            input,
+            &self.router,
+            self.bias.as_ref(),
+            self.bias_len,
+            &self.experts,
+            self.top_k,
+            self.route_scale,
+            self.norm_eps,
+            self.router_score,
+            self.activation,
+            &mut moe_scratch.table,
+            out,
+            n,
+            accumulate,
+        )?;
+        Ok(())
+    }
 }
 
 /// On-device routed MoE FFN (native `NVFP4`/`MXFP8` or level-table `nq4`/`tq`).
@@ -1434,9 +1594,9 @@ impl DeviceRoutedFfn {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_batch(
         &mut self,
-        cuda: &Cuda,
-        blas: &Blas,
+        gemm: &prefill::Gemm,
         mode: Int8Decode,
+        moe_scratch: &mut MoeBatchScratch,
         input: &DeviceBuffer,
         out: &mut DeviceBuffer,
         row_in: &mut DeviceBuffer,
@@ -1444,12 +1604,21 @@ impl DeviceRoutedFfn {
         hidden: usize,
         n: usize,
     ) -> Result<(), DeviceError> {
-        for row in 0..n {
-            row_in.copy_device_range(cuda, row_in, 0, input, row * hidden, hidden)?;
-            self.run(cuda, blas, mode, row_in, row_out)?;
-            out.copy_device_range(cuda, out, row * hidden, row_out, 0, hidden)?;
+        if n == 0 {
+            return Ok(());
         }
-        Ok(())
+        if n == 1 {
+            row_in.copy_device_range(gemm.cuda, row_in, 0, input, 0, hidden)?;
+            self.run(gemm.cuda, gemm.blas, mode, row_in, row_out)?;
+            out.copy_device_range(gemm.cuda, out, 0, row_out, 0, hidden)?;
+            return Ok(());
+        }
+        match self {
+            Self::Native(native) => {
+                native.run_batch(gemm.cuda, gemm.blas, &mut moe_scratch.native, input, out, n)
+            }
+            Self::Table(table) => table.run_batch(gemm, moe_scratch, input, out, n),
+        }
     }
 }
 

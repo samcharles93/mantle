@@ -683,6 +683,94 @@ pub fn deltanet_prefill_batch(
     )
 }
 
+/// Batched fused MoE router over `n_tokens` rows: `raw` holds
+/// `n_tokens * num_experts` f32 logits (overwritten with scores), `idx_out` and
+/// `weights_out` hold `n_tokens * k` elements.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_router_batch(
+    cuda: &Cuda,
+    raw: &mut DeviceBuffer,
+    bias: Option<&DeviceBuffer>,
+    bias_len: usize,
+    k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    score_mode: i32,
+    num_experts: usize,
+    n_tokens: usize,
+    idx_out: &mut DeviceBuffer,
+    weights_out: &mut DeviceBuffer,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaMoERouterBatchF32";
+    if n_tokens == 0 {
+        return Ok(());
+    }
+    if k == 0 || k > num_experts {
+        return Err(CudaError::invalid(
+            OP,
+            format!("k = {k} must be in [1, {num_experts}]"),
+        ));
+    }
+    if bias_len > num_experts {
+        return Err(CudaError::invalid(
+            OP,
+            format!("bias_len = {bias_len} exceeds num_experts = {num_experts}"),
+        ));
+    }
+    if !(0..=2).contains(&score_mode) {
+        return Err(CudaError::invalid(
+            OP,
+            format!("score_mode = {score_mode} must be 0 (fast), 1 (exact), or 2 (softmax)"),
+        ));
+    }
+    let raw_need = n_tokens
+        .checked_mul(num_experts)
+        .ok_or_else(|| CudaError::invalid(OP, "raw length overflows usize"))?;
+    let slot_need = n_tokens
+        .checked_mul(k)
+        .ok_or_else(|| CudaError::invalid(OP, "slot length overflows usize"))?;
+    require(OP, raw, raw_need, "raw")?;
+    if bias_len > 0 {
+        let bias = bias
+            .ok_or_else(|| CudaError::invalid(OP, "bias buffer is required when bias_len > 0"))?;
+        require(OP, bias, bias_len, "bias")?;
+    }
+    require_i32(OP, idx_out, slot_need, "idx_out")?;
+    require(OP, weights_out, slot_need, "weights_out")?;
+    let bias_ptr = match bias {
+        Some(buffer) => buffer.f32_const(OP)?,
+        None => std::ptr::null(),
+    };
+    let bias_len_cuda = count(OP, "bias_len", bias_len)?;
+    let k_cuda = dim(OP, "k", k)?;
+    let num_cuda = dim(OP, "num_experts", num_experts)?;
+    let n_tokens_cuda = dim(OP, "n_tokens", n_tokens)?;
+    let raw_ptr = raw.f32_ptr(OP)?;
+    let idx_ptr = idx_out.i32_ptr(OP)?;
+    let weights_ptr = weights_out.f32_ptr(OP)?;
+    // SAFETY: raw covers n_tokens * num_experts, bias is absent or covers
+    // bias_len, the outputs cover n_tokens * k, and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaMoERouterBatchF32(
+                raw_ptr,
+                bias_ptr,
+                bias_len_cuda,
+                k_cuda,
+                route_scale,
+                norm_eps,
+                score_mode,
+                num_cuda,
+                n_tokens_cuda,
+                idx_ptr,
+                weights_ptr,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Fused MoE router: sigmoid, bias, deterministic top-k and normalised weights.
 ///
 /// `raw` holds `num_experts` f32 and is overwritten with `sigmoid(raw)`.
@@ -704,62 +792,19 @@ pub fn moe_router(
     idx_out: &mut DeviceBuffer,
     weights_out: &mut DeviceBuffer,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaMoERouterF32";
-    if k == 0 || k > num_experts {
-        return Err(CudaError::invalid(
-            OP,
-            format!("k = {k} must be in [1, {num_experts}]"),
-        ));
-    }
-    if bias_len > num_experts {
-        return Err(CudaError::invalid(
-            OP,
-            format!("bias_len = {bias_len} exceeds num_experts = {num_experts}"),
-        ));
-    }
-    if !(0..=2).contains(&score_mode) {
-        return Err(CudaError::invalid(
-            OP,
-            format!("score_mode = {score_mode} must be 0 (fast), 1 (exact), or 2 (softmax)"),
-        ));
-    }
-    require(OP, raw, num_experts, "raw")?;
-    if bias_len > 0 {
-        let bias = bias
-            .ok_or_else(|| CudaError::invalid(OP, "bias buffer is required when bias_len > 0"))?;
-        require(OP, bias, bias_len, "bias")?;
-    }
-    require_i32(OP, idx_out, k, "idx_out")?;
-    require(OP, weights_out, k, "weights_out")?;
-    let bias_ptr = match bias {
-        Some(buffer) => buffer.f32_const(OP)?,
-        None => std::ptr::null(),
-    };
-    let bias_len_cuda = count(OP, "bias_len", bias_len)?;
-    let k_cuda = dim(OP, "k", k)?;
-    let num_cuda = dim(OP, "num_experts", num_experts)?;
-    let raw_ptr = raw.f32_ptr(OP)?;
-    let idx_ptr = idx_out.i32_ptr(OP)?;
-    let weights_ptr = weights_out.f32_ptr(OP)?;
-    // SAFETY: raw covers num_experts, bias is absent or covers bias_len, the
-    // outputs cover k, and the stream is live.
-    check(
-        unsafe {
-            ffi::mantleCudaMoERouterF32(
-                raw_ptr,
-                bias_ptr,
-                bias_len_cuda,
-                k_cuda,
-                route_scale,
-                norm_eps,
-                score_mode,
-                num_cuda,
-                idx_ptr,
-                weights_ptr,
-                cuda.stream,
-            )
-        },
-        OP,
+    moe_router_batch(
+        cuda,
+        raw,
+        bias,
+        bias_len,
+        k,
+        route_scale,
+        norm_eps,
+        score_mode,
+        num_experts,
+        1,
+        idx_out,
+        weights_out,
     )
 }
 
@@ -787,6 +832,44 @@ pub fn moe_accumulate(
     )
 }
 
+/// Scales each row `r` of `y[n_rows, cols]` in place by
+/// `1 / (1 + exp(-logits[r]))` on the stream.
+pub fn scale_by_sigmoid_rows(
+    cuda: &Cuda,
+    y: &mut DeviceBuffer,
+    logits: &DeviceBuffer,
+    n_rows: usize,
+    cols: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaScaleBySigmoidRowsF32";
+    if n_rows == 0 || cols == 0 {
+        return Ok(());
+    }
+    let total = n_rows
+        .checked_mul(cols)
+        .ok_or_else(|| CudaError::invalid(OP, "y length overflows usize"))?;
+    require(OP, y, total, "y")?;
+    require(OP, logits, n_rows, "logits")?;
+    let rows_cuda = dim(OP, "n_rows", n_rows)?;
+    let cols_cuda = dim(OP, "cols", cols)?;
+    let y_ptr = y.f32_ptr(OP)?;
+    let logits_ptr = logits.f32_const(OP)?;
+    // SAFETY: `y` holds at least `n_rows * cols` f32 elements, `logits` holds
+    // at least `n_rows`, and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaScaleBySigmoidRowsF32(
+                y_ptr,
+                logits_ptr,
+                rows_cuda,
+                cols_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Scales `y[0..n]` in place by `1 / (1 + exp(-logit[0]))` on the stream.
 pub fn scale_by_sigmoid_scalar(
     cuda: &Cuda,
@@ -794,21 +877,7 @@ pub fn scale_by_sigmoid_scalar(
     logit: &DeviceBuffer,
     n: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaScaleBySigmoidScalarF32";
-    if n == 0 {
-        return Ok(());
-    }
-    require(OP, y, n, "y")?;
-    require(OP, logit, 1, "logit")?;
-    let n_cuda = dim(OP, "n", n)?;
-    let y_ptr = y.f32_ptr(OP)?;
-    let logit_ptr = logit.f32_const(OP)?;
-    // SAFETY: `y` holds at least `n` f32 elements, `logit` holds at least 1,
-    // and the stream is live.
-    check(
-        unsafe { ffi::mantleCudaScaleBySigmoidScalarF32(y_ptr, logit_ptr, n_cuda, cuda.stream) },
-        OP,
-    )
+    scale_by_sigmoid_rows(cuda, y, logit, 1, n)
 }
 
 fn launch_causal_short_conv_static(

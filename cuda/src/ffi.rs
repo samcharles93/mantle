@@ -403,10 +403,11 @@ unsafe extern "C" {
     ) -> i32;
     // Fast cached-int8 decode path (ADR-010). The activation is quantized to
     // int8 blocks first, then dotted against the int8 weights with `__dp4a`.
-    pub(crate) fn mantleCudaQuantDecodeQuantizeX(
+    pub(crate) fn mantleCudaQuantDecodeQuantizeXBatch(
         x: *const f32,
         xq: *mut i8,
         xs: *mut f32,
+        n_rows: i32,
         cols: i32,
         blocks_per_row: i32,
         stream: CudaStream,
@@ -567,6 +568,29 @@ unsafe extern "C" {
         num_experts: i32,
         stream: CudaStream,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMoeTableGroupedDp4a(
+        q_gate: *const u8,
+        scales_gate: *const u16,
+        desc_gate: *const QuantTableExpertDesc,
+        q_up: *const u8,
+        scales_up: *const u16,
+        desc_up: *const QuantTableExpertDesc,
+        tile_expert: *const i32,
+        tile_offset: *const i32,
+        tile_len: *const i32,
+        in_indices: *const i32,
+        out_indices: *const i32,
+        xq: *const i8,
+        xs: *const f32,
+        y: *mut f32,
+        rows: i32,
+        num_tiles: i32,
+        num_experts: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaQuantMatVecTableBatch(
         q_data: *const u8,
         scales_bf16: *const u16,
@@ -656,6 +680,41 @@ unsafe extern "C" {
         rows: i32,
         cols: i32,
         x_stride: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaNvfp4GroupedMatVecF32(
+        codes: *const u8,
+        scales: *const u8,
+        factors: *const f32,
+        tile_expert: *const i32,
+        tile_offset: *const i32,
+        tile_len: *const i32,
+        in_indices: *const i32,
+        out_indices: *const i32,
+        x: *const f32,
+        y: *mut f32,
+        num_experts: i32,
+        num_tiles: i32,
+        rows: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMxfp8GroupedMatVecF32(
+        codes: *const u8,
+        scales: *const u8,
+        tile_expert: *const i32,
+        tile_offset: *const i32,
+        tile_len: *const i32,
+        in_indices: *const i32,
+        out_indices: *const i32,
+        x: *const f32,
+        y: *mut f32,
+        num_experts: i32,
+        num_tiles: i32,
+        rows: i32,
+        cols: i32,
         stream: CudaStream,
     ) -> i32;
     pub(crate) fn mantleCudaMoeSwigluInterleavedF32(
@@ -1277,7 +1336,7 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn mantleCudaMoERouterF32(
+    pub(crate) fn mantleCudaMoERouterBatchF32(
         raw: *mut f32,
         bias: *const f32,
         bias_len: i32,
@@ -1286,6 +1345,7 @@ unsafe extern "C" {
         norm_eps: f32,
         score_mode: i32,
         num_experts: i32,
+        n_tokens: i32,
         idx_out: *mut i32,
         weights_out: *mut f32,
         stream: CudaStream,
@@ -1297,10 +1357,11 @@ unsafe extern "C" {
         n: i32,
         stream: CudaStream,
     ) -> i32;
-    pub(crate) fn mantleCudaScaleBySigmoidScalarF32(
+    pub(crate) fn mantleCudaScaleBySigmoidRowsF32(
         y: *mut f32,
-        logit: *const f32,
-        n: i32,
+        logits: *const f32,
+        n_rows: i32,
+        cols: i32,
         stream: CudaStream,
     ) -> i32;
     pub(crate) fn mantleCudaMoEWeightedReduceF32(
@@ -1309,6 +1370,19 @@ unsafe extern "C" {
         weights: *const f32,
         top_k: i32,
         hidden: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMoEWeightedReduceBatchF32(
+        out: *mut f32,
+        expert_out: *const f32,
+        indices: *const i32,
+        weights: *const f32,
+        n_tokens: i32,
+        top_k: i32,
+        num_experts: i32,
+        hidden: i32,
+        accumulate: i32,
         stream: CudaStream,
     ) -> i32;
 

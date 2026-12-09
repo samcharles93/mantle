@@ -705,24 +705,57 @@ impl DeviceBuffer {
         self.copy_from_device(cuda, pointer, out.as_mut_ptr().cast())
     }
 
-    /// Copies the first `out.len()` `f32` elements of the buffer into `out` and
-    /// waits.
-    pub fn download_f32_prefix(&self, cuda: &Cuda, out: &mut [f32]) -> Result<(), CudaError> {
-        const OP: &str = "cudaMemcpyAsync (D2H prefix)";
-        if out.is_empty() {
+    /// Copies `data` into the first `data.len()` `i32` elements of the buffer
+    /// and waits for the transfer.
+    pub fn upload_i32_prefix(&self, cuda: &Cuda, data: &[i32]) -> Result<(), CudaError> {
+        const OP: &str = "cudaMemcpyAsync (H2D prefix)";
+        if data.is_empty() {
             return Ok(());
         }
-        self.require_len(out.len(), OP)?;
-        let pointer = self.typed_ptr(DType::F32, OP)?;
-        let bytes = out
+        self.require_len(data.len(), OP)?;
+        let pointer = self.typed_ptr(DType::I32, OP)?;
+        let bytes = data
             .len()
             .checked_mul(4)
             .ok_or_else(|| CudaError::invalid(OP, "prefix byte length overflows usize"))?;
-        // SAFETY: `self` holds at least `out.len()` f32 elements and `out` is
-        // valid for `bytes` writable bytes; synchronized before returning.
+        // SAFETY: `self` holds at least `data.len()` i32 elements and `data` is
+        // valid for `bytes` readable bytes; synchronized before returning.
         let code = unsafe {
             ffi::cudaMemcpyAsync(
-                out.as_mut_ptr().cast(),
+                pointer,
+                data.as_ptr().cast(),
+                bytes,
+                ffi::CUDA_MEMCPY_HOST_TO_DEVICE,
+                cuda.stream,
+            )
+        };
+        check(code, OP)?;
+        cuda.synchronize()
+    }
+
+    /// Copies the first `out.len()` elements of dtype `expected` from the
+    /// device buffer into `dst_ptr` and waits.
+    fn download_prefix_raw(
+        &self,
+        cuda: &Cuda,
+        expected: DType,
+        dst_ptr: *mut c_void,
+        len: usize,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "cudaMemcpyAsync (D2H prefix)";
+        if len == 0 {
+            return Ok(());
+        }
+        self.require_len(len, OP)?;
+        let pointer = self.typed_ptr(expected, OP)?;
+        let bytes = len
+            .checked_mul(expected.size())
+            .ok_or_else(|| CudaError::invalid(OP, "prefix byte length overflows usize"))?;
+        // SAFETY: caller ensures `dst_ptr` is valid for `bytes` writable bytes;
+        // `self` was verified to hold at least `len` elements of `expected`.
+        let code = unsafe {
+            ffi::cudaMemcpyAsync(
+                dst_ptr,
                 pointer,
                 bytes,
                 ffi::CUDA_MEMCPY_DEVICE_TO_HOST,
@@ -731,6 +764,18 @@ impl DeviceBuffer {
         };
         check(code, OP)?;
         cuda.synchronize()
+    }
+
+    /// Copies the first `out.len()` `f32` elements of the buffer into `out` and
+    /// waits.
+    pub fn download_f32_prefix(&self, cuda: &Cuda, out: &mut [f32]) -> Result<(), CudaError> {
+        self.download_prefix_raw(cuda, DType::F32, out.as_mut_ptr().cast(), out.len())
+    }
+
+    /// Copies the first `out.len()` `i32` elements of the buffer into `out` and
+    /// waits.
+    pub fn download_i32_prefix(&self, cuda: &Cuda, out: &mut [i32]) -> Result<(), CudaError> {
+        self.download_prefix_raw(cuda, DType::I32, out.as_mut_ptr().cast(), out.len())
     }
 
     /// Copies an `f16` or `bf16` buffer into `out` and waits.

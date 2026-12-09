@@ -5,14 +5,17 @@
 //! Without a CUDA device each test prints why it skipped.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mantle_cuda::{
-    AttentionBiasInputs, AttentionSplits, Cuda, DeviceModel, DeviceOptions,
+    AttentionBiasInputs, AttentionSplits, Blas, Cuda, DeviceModel, DeviceOptions, MoePlacement,
+    NativeExpertWeights, NativeRoutedBatchScratch, RoutedActivation, RoutedScratch,
     attention_batch_mixed_biased, attention_decode_mixed_biased, block_residual_multi,
     causal_short_conv_dynamic, causal_short_conv_static, l2_clip_headwise, log_scale_positions,
-    mul_sigmoid, rms0_concat_pair, rms0_headwise, store_kv_pairs_f16, store_kv_q8_rows,
-    tanh_gated_blend, tanh_gated_blend_in_place,
+    mul_sigmoid, rms0_concat_pair, rms0_headwise, routed_ffn, routed_ffn_batch, store_kv_pairs_f16,
+    store_kv_q8_rows, tanh_gated_blend, tanh_gated_blend_in_place,
 };
+use mantle_engine::RouterScore;
 use mantle_engine::generate::Model as _;
 use mantle_engine::inkling::InklingModel;
 use mantle_engine::loader::{LoadOptions, load_model};
@@ -22,6 +25,10 @@ use mantle_ops::{
     elementwise::{mul_exact_sigmoid, tanh_gated_blend as cpu_tanh_gated_blend},
     l2_clip_headwise as cpu_l2_clip, log_scale_positions as cpu_log_scale, rms0,
     scaled_l2_clip_headwise as cpu_scaled_l2_clip, short_conv_dynamic_step, short_conv_static_step,
+};
+use mcf::{
+    DType, ExpertFormat, FLAG_TENSOR_DATA_ALIGNED64, File, SectionType, TensorIndex,
+    TensorIndexRecord, Writer, encode_native_experts, encode_tensor_index_section,
 };
 
 const PROMPT: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -684,4 +691,427 @@ fn batched_q8_kv_store_and_biased_attention_matches_cpu() {
     eprintln!("batched q8 biased attn: rel {rel:.2e}, wrong pos {wrong:.2e}");
     assert!(rel < 1e-2, "batched q8 biased attn residual {rel:.2e}");
     assert!(wrong > 20.0 * rel.max(1e-4));
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn rewrite_inkling_native_experts(src_path: &Path, dst_path: &Path, format: ExpertFormat) {
+    let src = File::map(src_path).expect("map source mcf");
+    let index_sec = src
+        .section(SectionType::TENSOR_INDEX)
+        .expect("tensor index");
+    let index_bytes = src.read_section(index_sec).expect("read index");
+    let index = TensorIndex::parse(&index_bytes).expect("parse index");
+
+    let mut writer =
+        Writer::new(std::fs::File::create(dst_path).expect("create dst")).expect("writer");
+    writer.require_minor(4).expect("minor 4");
+    writer
+        .add_flags(FLAG_TENSOR_DATA_ALIGNED64)
+        .expect("align64 flag");
+
+    for sec in src.sections() {
+        if matches!(
+            sec.ty,
+            SectionType::TENSOR_DATA
+                | SectionType::TENSOR_INDEX
+                | SectionType::QUANT_INFO
+                | SectionType::AUX_DATA
+        ) {
+            continue;
+        }
+        let payload = src.read_section(sec).expect("read metadata section");
+        if sec.ty == SectionType::HF_CONFIG_JSON {
+            let text = String::from_utf8(payload).expect("hf config utf8");
+            let updated = text.replacen(
+                "\"moe_intermediate_size\": 16",
+                "\"moe_intermediate_size\": 32",
+                1,
+            );
+            writer
+                .write_section(sec.ty, sec.version, updated.as_bytes())
+                .expect("write hf config");
+        } else {
+            writer
+                .write_section(sec.ty, sec.version, &payload)
+                .expect("write metadata section");
+        }
+    }
+
+    let mut new_records = Vec::with_capacity(index.count());
+    {
+        let mut td = writer
+            .begin_section(SectionType::TENSOR_DATA, 1)
+            .expect("begin tensor data");
+        for i in 0..index.count() {
+            let entry = index.entry(i).expect("entry");
+            let name = index.name(i).expect("name");
+            let shape = index.shape(i).expect("shape");
+            let raw = src
+                .read_range(entry.data_off, entry.data_size)
+                .expect("read tensor");
+            td.align(64).expect("align64");
+            let data_off = td.current_abs_offset().expect("abs offset");
+            if name.contains(".experts.") {
+                let (e, rows, cols) = match shape.as_slice() {
+                    [e, 32, 64] => (*e as usize, 64usize, 64usize),
+                    [e, 64, 16] => (*e as usize, 64usize, 32usize),
+                    other => panic!("unexpected expert shape {other:?} for {name}"),
+                };
+                let new_shape = vec![e as u64, rows as u64, cols as u64];
+                let (dtype, payload) = match format {
+                    ExpertFormat::NvFp4 => {
+                        let codes: Vec<u8> = (0..e * rows * cols / 2)
+                            .map(|k| {
+                                let hi = ((k.wrapping_mul(37)
+                                    ^ (k >> 3).wrapping_mul(13)
+                                    ^ i.wrapping_mul(7)
+                                    ^ 5)
+                                    & 0x0F) as u8;
+                                let lo = ((k.wrapping_mul(29)
+                                    ^ (k >> 4).wrapping_mul(17)
+                                    ^ i.wrapping_mul(11)
+                                    ^ 9)
+                                    & 0x0F) as u8;
+                                (hi << 4) | lo
+                            })
+                            .collect();
+                        let scales: Vec<u8> = (0..e * rows * cols / 16)
+                            .map(|k| 0x2C + ((k * 7 + i) % 10) as u8)
+                            .collect();
+                        let factors: Vec<f32> = (0..e).map(|k| 0.12 - 0.01 * k as f32).collect();
+                        let p = encode_native_experts(
+                            ExpertFormat::NvFp4,
+                            &new_shape,
+                            &codes,
+                            &scales,
+                            Some(&factors),
+                        )
+                        .expect("encode nvfp4");
+                        (DType::NVFP4, p)
+                    }
+                    ExpertFormat::MxFp8 => {
+                        let codes: Vec<u8> = (0..e * rows * cols)
+                            .map(|k| {
+                                ((((k * 7 + i) & 1) << 7) as u8) | (((k * 13 + i + 5) % 0x38) as u8)
+                            })
+                            .collect();
+                        let scales: Vec<u8> = (0..e * rows * cols / 32)
+                            .map(|k| 122 + (k % 3) as u8)
+                            .collect();
+                        let p = encode_native_experts(
+                            ExpertFormat::MxFp8,
+                            &new_shape,
+                            &codes,
+                            &scales,
+                            None,
+                        )
+                        .expect("encode mxfp8");
+                        (DType::MXFP8, p)
+                    }
+                };
+                td.write_all(&payload).expect("write native experts");
+                new_records.push(TensorIndexRecord {
+                    name: name.to_string(),
+                    dtype,
+                    shape: new_shape,
+                    data_off,
+                    data_size: payload.len() as u64,
+                });
+            } else {
+                td.write_all(&raw).expect("write raw");
+                new_records.push(TensorIndexRecord {
+                    name: name.to_string(),
+                    dtype: entry.dtype,
+                    shape,
+                    data_off,
+                    data_size: raw.len() as u64,
+                });
+            }
+        }
+        td.end().expect("end tensor data");
+    }
+
+    let idx_bytes = encode_tensor_index_section(&new_records).expect("encode index");
+    writer
+        .write_section(
+            SectionType::TENSOR_INDEX,
+            mcf::TENSOR_INDEX_VERSION,
+            &idx_bytes,
+        )
+        .expect("write index");
+    writer.finalise().expect("finalise");
+}
+
+#[test]
+fn batched_native_moe_prefill_matches_per_token_for_nvfp4_and_mxfp8() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let blas = Blas::new(&cuda).expect("cublas");
+
+    // 1. Direct routed_ffn_batch vs per-token routed_ffn over n=28 tokens
+    //    (4 experts, top_k=2 -> ~14 tokens/expert, exercising multi-tile splits).
+    let n = 28usize;
+    let experts = 4usize;
+    let top_k = 2usize;
+    let hidden = 64usize;
+    let width = 32usize;
+    let router = det_vec(experts * hidden, 19);
+    let bias = [0.2f32, -0.1, 0.35, -0.25];
+    let xs = det_vec(n * hidden, 29);
+    let d_router = cuda.alloc_from(&router).expect("router");
+    let d_bias = cuda.alloc_from(&bias).expect("bias");
+    let d_xs = cuda.alloc_from(&xs).expect("xs");
+    let mut batch_scratch = NativeRoutedBatchScratch::default();
+    let mut single_scratch =
+        RoutedScratch::new(&cuda, experts, top_k, width, hidden).expect("scratch");
+
+    for format in [ExpertFormat::NvFp4, ExpertFormat::MxFp8] {
+        let (gu_payload, dn_payload) = match format {
+            ExpertFormat::NvFp4 => {
+                let gu_c: Vec<u8> = (0..experts * 2 * width * hidden / 2)
+                    .map(|i| {
+                        let hi =
+                            ((i.wrapping_mul(37) ^ (i >> 3).wrapping_mul(13) ^ 5) & 0x0F) as u8;
+                        let lo =
+                            ((i.wrapping_mul(29) ^ (i >> 4).wrapping_mul(17) ^ 9) & 0x0F) as u8;
+                        (hi << 4) | lo
+                    })
+                    .collect();
+                let gu_s: Vec<u8> = (0..experts * 2 * width * hidden / 16)
+                    .map(|i| 0x30 + ((i * 7) % 12) as u8)
+                    .collect();
+                let gu_f: Vec<f32> = (0..experts).map(|e| 1.0 - 0.1 * e as f32).collect();
+                let dn_c: Vec<u8> = (0..experts * hidden * width / 2)
+                    .map(|i| {
+                        let hi =
+                            ((i.wrapping_mul(41) ^ (i >> 3).wrapping_mul(19) ^ 3) & 0x0F) as u8;
+                        let lo =
+                            ((i.wrapping_mul(31) ^ (i >> 4).wrapping_mul(23) ^ 7) & 0x0F) as u8;
+                        (hi << 4) | lo
+                    })
+                    .collect();
+                let dn_s: Vec<u8> = (0..experts * hidden * width / 16)
+                    .map(|i| 0x2C + ((i * 5) % 12) as u8)
+                    .collect();
+                let dn_f: Vec<f32> = (0..experts).map(|e| 0.75 + 0.05 * e as f32).collect();
+                (
+                    encode_native_experts(
+                        format,
+                        &[experts as u64, (2 * width) as u64, hidden as u64],
+                        &gu_c,
+                        &gu_s,
+                        Some(&gu_f),
+                    )
+                    .expect("nv gu"),
+                    encode_native_experts(
+                        format,
+                        &[experts as u64, hidden as u64, width as u64],
+                        &dn_c,
+                        &dn_s,
+                        Some(&dn_f),
+                    )
+                    .expect("nv dn"),
+                )
+            }
+            ExpertFormat::MxFp8 => {
+                let gu_c: Vec<u8> = (0..experts * 2 * width * hidden)
+                    .map(|i| ((((i * 7) & 1) << 7) as u8) | (((i * 13 + 5) % 0x48) as u8))
+                    .collect();
+                let gu_s: Vec<u8> = (0..experts * 2 * width * hidden / 32)
+                    .map(|i| 124 + (i % 5) as u8)
+                    .collect();
+                let dn_c: Vec<u8> = (0..experts * hidden * width)
+                    .map(|i| ((((i * 11 + 1) & 1) << 7) as u8) | (((i * 17 + 3) % 0x48) as u8))
+                    .collect();
+                let dn_s: Vec<u8> = (0..experts * hidden * width / 32)
+                    .map(|i| 123 + (i % 4) as u8)
+                    .collect();
+                (
+                    encode_native_experts(
+                        format,
+                        &[experts as u64, (2 * width) as u64, hidden as u64],
+                        &gu_c,
+                        &gu_s,
+                        None,
+                    )
+                    .expect("mx gu"),
+                    encode_native_experts(
+                        format,
+                        &[experts as u64, hidden as u64, width as u64],
+                        &dn_c,
+                        &dn_s,
+                        None,
+                    )
+                    .expect("mx dn"),
+                )
+            }
+        };
+        let gu = NativeExpertWeights::from_payload(
+            &cuda,
+            format,
+            [experts, 2 * width, hidden],
+            &gu_payload,
+        )
+        .expect("gu");
+        let dn =
+            NativeExpertWeights::from_payload(&cuda, format, [experts, hidden, width], &dn_payload)
+                .expect("dn");
+
+        let mut d_batch = cuda.alloc_from(&vec![999.0f32; n * hidden]).expect("out");
+        routed_ffn_batch(
+            &cuda,
+            &blas,
+            &d_xs,
+            &d_router,
+            Some(&d_bias),
+            bias.len(),
+            &gu,
+            &dn,
+            top_k,
+            1.0,
+            1e-6,
+            RouterScore::ExactSigmoid,
+            RoutedActivation::SoftcappedSwiglu {
+                gate_cap: 12.0,
+                up_cap: 8.0,
+            },
+            &mut batch_scratch,
+            &mut d_batch,
+            n,
+        )
+        .expect("routed_ffn_batch");
+        let mut got = vec![0.0f32; n * hidden];
+        d_batch.download(&cuda, &mut got).expect("dl");
+
+        let mut want = vec![0.0f32; n * hidden];
+        for tok in 0..n {
+            let d_x = cuda
+                .alloc_from(&xs[tok * hidden..(tok + 1) * hidden])
+                .expect("row x");
+            let mut d_out = cuda.alloc_f32(hidden).expect("row out");
+            routed_ffn(
+                &cuda,
+                &blas,
+                &d_x,
+                &d_router,
+                Some(&d_bias),
+                bias.len(),
+                &gu,
+                &dn,
+                top_k,
+                1.0,
+                1e-6,
+                RouterScore::ExactSigmoid,
+                RoutedActivation::SoftcappedSwiglu {
+                    gate_cap: 12.0,
+                    up_cap: 8.0,
+                },
+                &mut single_scratch,
+                &mut d_out,
+            )
+            .expect("routed_ffn");
+            d_out
+                .download(&cuda, &mut want[tok * hidden..(tok + 1) * hidden])
+                .expect("dl row");
+        }
+
+        let mut worst = 0.0f32;
+        let mut wrong_row = f32::INFINITY;
+        for tok in 0..n {
+            let g = &got[tok * hidden..(tok + 1) * hidden];
+            let w = &want[tok * hidden..(tok + 1) * hidden];
+            let other = &want[((tok + 1) % n) * hidden..(((tok + 1) % n) + 1) * hidden];
+            worst = worst.max(relative(g, w));
+            wrong_row = wrong_row.min(relative(g, other));
+        }
+        eprintln!(
+            "native {format:?} routed_ffn_batch (n={n}): residual {worst:.2e}, wrong row {wrong_row:.2e}"
+        );
+        assert!(worst < 1e-5, "{format:?} batch residual {worst:.2e}");
+        assert!(
+            wrong_row > 100.0 * worst.max(1e-6),
+            "{format:?} insufficient discrimination ({worst:.2e} vs {wrong_row:.2e})"
+        );
+    }
+
+    // 2. End-to-end DeviceModel prefill (28 tokens) vs per-token decode on
+    //    native NVFP4 and MXFP8 looped Inkling models.
+    const PROMPT_28: [u32; 28] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 2, 4, 6, 8, 10, 12, 14, 3, 5, 7, 11, 13,
+        1,
+    ];
+    let dir = TempDir::new("mantle-native-moe-batch-28");
+    for format in [ExpertFormat::NvFp4, ExpertFormat::MxFp8] {
+        let dst = dir.path().join(format!("inkling_{format:?}.mcf"));
+        rewrite_inkling_native_experts(&fixture(), &dst, format);
+
+        let opts = DeviceOptions {
+            max_context: 64,
+            loop_passes: Some(2),
+            moe_placement: Some(MoePlacement::DeviceOnly),
+            ..DeviceOptions::default()
+        };
+        let dev_cuda = Cuda::new().expect("cuda");
+        let mut device = DeviceModel::load(dev_cuda, &dst, &opts).expect("load native inkling");
+        assert_eq!(device.residency().host_weight_bytes, 0);
+
+        let mut per_token = Vec::with_capacity(PROMPT_28.len());
+        for &tok in &PROMPT_28 {
+            per_token.push(device.forward_token(tok).expect("per-token"));
+        }
+        let per_token_next = device.forward_token(9).expect("per-token next");
+
+        device.reset().expect("reset");
+        let batched_last = device.prefill(&PROMPT_28).expect("batched prefill");
+        let stats = device.last_prefill();
+        assert!(
+            stats.batched,
+            "{format:?}: expected batched prefill: {stats:?}"
+        );
+        let batched_next = device.forward_token(9).expect("batched next");
+
+        let residual = relative(&batched_last, per_token.last().expect("last"));
+        let wrong_row = relative(&batched_last, &per_token[per_token.len() - 2]);
+        let next_residual = relative(&batched_next, &per_token_next);
+        eprintln!(
+            "inkling {format:?} prefill (n={}): residual {residual:.2e}, wrong row {wrong_row:.2e}, next {next_residual:.2e}",
+            PROMPT_28.len()
+        );
+        assert!(
+            residual < 5e-3,
+            "inkling {format:?} prefill residual {residual:.2e}"
+        );
+        assert!(
+            next_residual < 5e-3,
+            "inkling {format:?} next residual {next_residual:.2e}"
+        );
+        assert!(
+            wrong_row > 50.0 * residual.max(1e-5),
+            "inkling {format:?} insufficient discrimination ({residual:.2e} vs {wrong_row:.2e})"
+        );
+    }
 }

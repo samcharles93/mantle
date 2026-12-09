@@ -9,8 +9,8 @@
 
 use crate::ffi;
 use crate::{
-    Blas, Cuda, CudaError, DType, DeviceBuffer, TableFormat, check, dim, moe_router,
-    quant_decode_quantize_x,
+    Blas, Cuda, CudaError, DType, DeviceBuffer, GemmShape, TableFormat, check, dim, moe_router,
+    moe_router_batch, quant_decode_quantize_x, quant_decode_quantize_x_batch,
 };
 use mantle_engine::RouterScore;
 use mantle_engine::model::Mat;
@@ -308,6 +308,96 @@ impl NativeExpertWeights {
                     rows,
                     cols,
                     x_stride_i32,
+                    cuda.stream,
+                ),
+            }
+        };
+        check(status, OP)
+    }
+
+    /// Expert-grouped multi-token matmul: each tile in `0..num_tiles` loads
+    /// one expert's weight blocks once and dots them against up to 8 input rows
+    /// in registers.
+    ///
+    /// When `in_indices` is `Some`, tile item `p` reads row `in_indices[p]` of
+    /// `x`; otherwise it reads row `p`. Likewise `out_indices` selects the
+    /// destination row in `y`.
+    pub(crate) unsafe fn grouped_matvec(
+        &self,
+        cuda: &Cuda,
+        tile_expert: *const i32,
+        tile_offset: *const i32,
+        tile_len: *const i32,
+        num_tiles: usize,
+        in_indices: Option<*const i32>,
+        out_indices: Option<*const i32>,
+        x: &DeviceBuffer,
+        y: &mut DeviceBuffer,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "native expert grouped matvec";
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        if x.dtype() != DType::F32 || y.dtype() != DType::F32 {
+            return Err(CudaError::invalid(OP, "x and y must be F32"));
+        }
+        if self.layout.format == ExpertFormat::NvFp4
+            && (!x.address().is_multiple_of(16) || !self.cols().is_multiple_of(16))
+        {
+            return Err(CudaError::invalid(
+                OP,
+                "x and cols must be 16-byte aligned for NVFP4",
+            ));
+        }
+        let num_experts = dim(OP, "experts", self.experts())?;
+        let num_tiles_i32 = dim(OP, "num_tiles", num_tiles)?;
+        let rows = dim(OP, "rows", self.rows())?;
+        let cols = dim(OP, "cols", self.cols())?;
+        let codes = self.codes.u8_const(OP)?;
+        let scales = self.scales.u8_const(OP)?;
+        let factors = match &self.factors_dev {
+            Some(buf) => buf.f32_const(OP)?,
+            None => std::ptr::null(),
+        };
+        let in_ptr = in_indices.unwrap_or(std::ptr::null());
+        let out_ptr = out_indices.unwrap_or(std::ptr::null());
+        let x_ptr = x.f32_const(OP)?;
+        let y_ptr = y.f32_ptr(OP)?;
+        // SAFETY: caller guarantees the plan pointers hold `num_tiles` tiles
+        // whose indices stay within `x` and `y` rows, on a live stream.
+        let status = unsafe {
+            match self.layout.format {
+                ExpertFormat::NvFp4 => ffi::mantleCudaNvfp4GroupedMatVecF32(
+                    codes,
+                    scales,
+                    factors,
+                    tile_expert,
+                    tile_offset,
+                    tile_len,
+                    in_ptr,
+                    out_ptr,
+                    x_ptr,
+                    y_ptr,
+                    num_experts,
+                    num_tiles_i32,
+                    rows,
+                    cols,
+                    cuda.stream,
+                ),
+                ExpertFormat::MxFp8 => ffi::mantleCudaMxfp8GroupedMatVecF32(
+                    codes,
+                    scales,
+                    tile_expert,
+                    tile_offset,
+                    tile_len,
+                    in_ptr,
+                    out_ptr,
+                    x_ptr,
+                    y_ptr,
+                    num_experts,
+                    num_tiles_i32,
+                    rows,
+                    cols,
                     cuda.stream,
                 ),
             }
@@ -1090,6 +1180,1087 @@ fn weighted_reduce(
         },
         OP,
     )
+}
+
+/// Batched deterministic slot-order weighted reduction over `n_tokens` rows.
+#[allow(clippy::too_many_arguments)]
+fn weighted_reduce_batch(
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    expert_out: &DeviceBuffer,
+    indices: Option<&DeviceBuffer>,
+    weights: &DeviceBuffer,
+    n_tokens: usize,
+    top_k: usize,
+    num_experts: usize,
+    hidden: usize,
+    accumulate: bool,
+) -> Result<(), CudaError> {
+    const OP: &str = "moe weighted reduce batch";
+    if n_tokens == 0 || hidden == 0 {
+        return Ok(());
+    }
+    let slots = n_tokens
+        .checked_mul(top_k)
+        .ok_or_else(|| CudaError::invalid(OP, "slot count overflows usize"))?;
+    let out_need = n_tokens
+        .checked_mul(hidden)
+        .ok_or_else(|| CudaError::invalid(OP, "out span overflows usize"))?;
+    let expert_need = slots
+        .checked_mul(hidden)
+        .ok_or_else(|| CudaError::invalid(OP, "expert_out span overflows usize"))?;
+    out.require_len(out_need, OP)?;
+    expert_out.require_len(expert_need, OP)?;
+    weights.require_len(slots, OP)?;
+    let idx_ptr = match indices {
+        Some(buf) => {
+            buf.require_len(slots, OP)?;
+            buf.i32_const(OP)?
+        }
+        None => std::ptr::null(),
+    };
+    let out_ptr = out.f32_ptr(OP)?;
+    let expert_ptr = expert_out.f32_const(OP)?;
+    let weights_ptr = weights.f32_const(OP)?;
+    let n_tokens_i32 = dim(OP, "n_tokens", n_tokens)?;
+    let top_k_i32 = dim(OP, "top_k", top_k)?;
+    let experts_i32 = dim(OP, "num_experts", num_experts)?;
+    let hidden_i32 = dim(OP, "hidden", hidden)?;
+    // SAFETY: all buffers were length-checked for `n_tokens`, `top_k`, and
+    // `hidden` on a live stream.
+    check(
+        unsafe {
+            ffi::mantleCudaMoEWeightedReduceBatchF32(
+                out_ptr,
+                expert_ptr,
+                idx_ptr,
+                weights_ptr,
+                n_tokens_i32,
+                top_k_i32,
+                experts_i32,
+                hidden_i32,
+                i32::from(accumulate),
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Token tile width shared with `QD_MOE_TILE_M` and `NE_MOE_TILE_M`.
+const MOE_BATCH_TILE_M: usize = 8;
+
+/// Target cap on temporary MoE prefill batch scratch (bytes).
+const MOE_BATCH_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum tokens grouped in one MoE batch chunk.
+const MOE_BATCH_MAX_CHUNK: usize = 256;
+
+fn choose_chunk_cap(n: usize, per_token_bytes: usize) -> usize {
+    (MOE_BATCH_BUDGET_BYTES / per_token_bytes.max(1))
+        .clamp(1, MOE_BATCH_MAX_CHUNK)
+        .min(n.max(1))
+}
+
+#[derive(Default)]
+struct HostGroupScratch {
+    indices: Vec<i32>,
+    counts: Vec<usize>,
+    offsets: Vec<usize>,
+    plan: Vec<i32>,
+}
+
+#[derive(Clone, Copy)]
+struct GroupedPlan {
+    num_tiles: usize,
+    total_active: usize,
+}
+
+/// Groups valid `(token, slot)` assignments by `expert_id` via counting sort
+/// and splits each active expert's range into tiles of up to [`MOE_BATCH_TILE_M`].
+///
+/// Packs `[tile_expert, tile_offset, tile_len, sorted_tokens, sorted_slots]`
+/// into `host.plan` for one small H2D upload.
+fn build_expert_groups(
+    host: &mut HostGroupScratch,
+    n_tokens: usize,
+    top_k: usize,
+    experts: usize,
+) -> GroupedPlan {
+    host.counts.clear();
+    host.counts.resize(experts, 0);
+    let mut total_active = 0usize;
+    for &eid in &host.indices {
+        if eid >= 0 && (eid as usize) < experts {
+            host.counts[eid as usize] += 1;
+            total_active += 1;
+        }
+    }
+    if total_active == 0 {
+        host.plan.clear();
+        return GroupedPlan {
+            num_tiles: 0,
+            total_active: 0,
+        };
+    }
+
+    host.offsets.clear();
+    host.offsets.resize(experts, 0);
+    let mut num_tiles = 0usize;
+    let mut running = 0usize;
+    for e in 0..experts {
+        host.offsets[e] = running;
+        let c = host.counts[e];
+        if c > 0 {
+            num_tiles += c.div_ceil(MOE_BATCH_TILE_M);
+            running += c;
+        }
+    }
+
+    host.plan.clear();
+    host.plan.resize(3 * num_tiles + 2 * total_active, 0);
+    let mut tile_idx = 0usize;
+    for e in 0..experts {
+        let c = host.counts[e];
+        if c == 0 {
+            continue;
+        }
+        let mut off = host.offsets[e];
+        let mut rem = c;
+        while rem > 0 {
+            let take = rem.min(MOE_BATCH_TILE_M);
+            host.plan[tile_idx] = e as i32;
+            host.plan[num_tiles + tile_idx] = off as i32;
+            host.plan[2 * num_tiles + tile_idx] = take as i32;
+            tile_idx += 1;
+            off += take;
+            rem -= take;
+        }
+    }
+
+    let tok_base = 3 * num_tiles;
+    let slot_base = tok_base + total_active;
+    for tok in 0..n_tokens {
+        for s in 0..top_k {
+            let slot = tok * top_k + s;
+            let eid = host.indices[slot];
+            if eid >= 0 && (eid as usize) < experts {
+                let pos = host.offsets[eid as usize];
+                host.offsets[eid as usize] = pos + 1;
+                host.plan[tok_base + pos] = tok as i32;
+                host.plan[slot_base + pos] = slot as i32;
+            }
+        }
+    }
+
+    GroupedPlan {
+        num_tiles,
+        total_active,
+    }
+}
+
+struct PlanPtrs {
+    tile_expert: *const i32,
+    tile_offset: *const i32,
+    tile_len: *const i32,
+    sorted_tokens: *const i32,
+    sorted_slots: *const i32,
+}
+
+fn plan_ptrs(
+    plan: &DeviceBuffer,
+    grouped: GroupedPlan,
+    op: &'static str,
+) -> Result<PlanPtrs, CudaError> {
+    let need = 3 * grouped.num_tiles + 2 * grouped.total_active;
+    plan.require_len(need, op)?;
+    let base = plan.i32_const(op)?;
+    // SAFETY: `plan` was validated to hold at least `3 * num_tiles + 2 * total_active`
+    // `i32` elements, so every sub-slice stays inside the allocation.
+    unsafe {
+        Ok(PlanPtrs {
+            tile_expert: base,
+            tile_offset: base.add(grouped.num_tiles),
+            tile_len: base.add(2 * grouped.num_tiles),
+            sorted_tokens: base.add(3 * grouped.num_tiles),
+            sorted_slots: base.add(3 * grouped.num_tiles + grouped.total_active),
+        })
+    }
+}
+
+struct TableBatchBufs {
+    cap_tokens: usize,
+    logits: DeviceBuffer,
+    indices: DeviceBuffer,
+    weights: DeviceBuffer,
+    plan: DeviceBuffer,
+    x_xq: DeviceBuffer,
+    x_xs: DeviceBuffer,
+    gate_up: DeviceBuffer,
+    act_xq: DeviceBuffer,
+    act_xs: DeviceBuffer,
+    expert_out: DeviceBuffer,
+    chunk_in: Option<DeviceBuffer>,
+    chunk_out: Option<DeviceBuffer>,
+}
+
+impl TableBatchBufs {
+    fn alloc(
+        cuda: &Cuda,
+        cap_tokens: usize,
+        experts: usize,
+        top_k: usize,
+        width: usize,
+        hidden: usize,
+        need_chunk_io: bool,
+    ) -> Result<Self, CudaError> {
+        let slots = cap_tokens * top_k;
+        let x_bpr = hidden.div_ceil(32);
+        let act_bpr = width.div_ceil(32);
+        let chunk_in = if need_chunk_io {
+            Some(cuda.alloc_f32(cap_tokens * hidden)?)
+        } else {
+            None
+        };
+        let chunk_out = if need_chunk_io {
+            Some(cuda.alloc_f32(cap_tokens * hidden)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            cap_tokens,
+            logits: cuda.alloc_f32(cap_tokens * experts)?,
+            indices: cuda.alloc_i32(slots)?,
+            weights: cuda.alloc_f32(slots)?,
+            plan: cuda.alloc_i32(5 * slots)?,
+            x_xq: cuda.alloc_i8(cap_tokens * x_bpr * 32)?,
+            x_xs: cuda.alloc_f32(cap_tokens * x_bpr)?,
+            gate_up: cuda.alloc_f32(slots * 2 * width)?,
+            act_xq: cuda.alloc_i8(slots * act_bpr * 32)?,
+            act_xs: cuda.alloc_f32(slots * act_bpr)?,
+            expert_out: cuda.alloc_f32(slots * hidden)?,
+            chunk_in,
+            chunk_out,
+        })
+    }
+
+    fn covers(&self, n: usize, experts: usize, top_k: usize, width: usize, hidden: usize) -> bool {
+        let cap = self.cap_tokens;
+        let slots = cap * top_k;
+        let x_bpr = hidden.div_ceil(32);
+        let act_bpr = width.div_ceil(32);
+        let io_ok = n <= cap
+            || (self
+                .chunk_in
+                .as_ref()
+                .is_some_and(|b| b.len() >= cap * hidden)
+                && self
+                    .chunk_out
+                    .as_ref()
+                    .is_some_and(|b| b.len() >= cap * hidden));
+        self.logits.len() >= cap * experts
+            && self.indices.len() >= slots
+            && self.weights.len() >= slots
+            && self.plan.len() >= 5 * slots
+            && self.x_xq.len() >= cap * x_bpr * 32
+            && self.x_xs.len() >= cap * x_bpr
+            && self.gate_up.len() >= slots * 2 * width
+            && self.act_xq.len() >= slots * act_bpr * 32
+            && self.act_xs.len() >= slots * act_bpr
+            && self.expert_out.len() >= slots * hidden
+            && io_ok
+    }
+}
+
+/// Reusable prefill-scoped scratch for [`routed_table_ffn_batch`].
+///
+/// Allocates lazily on first use with a bounded temporary VRAM budget and
+/// releases all device memory when dropped, leaving load-time residency
+/// budgets untouched.
+#[derive(Default)]
+pub struct TableRoutedBatchScratch {
+    bufs: Option<TableBatchBufs>,
+    host: HostGroupScratch,
+}
+
+impl TableRoutedBatchScratch {
+    fn ensure(
+        &mut self,
+        cuda: &Cuda,
+        n: usize,
+        experts: usize,
+        top_k: usize,
+        width: usize,
+        hidden: usize,
+    ) -> Result<&mut TableBatchBufs, CudaError> {
+        let x_bpr = hidden.div_ceil(32);
+        let act_bpr = width.div_ceil(32);
+        let per_tok =
+            experts * 4 + top_k * (28 + 2 * width * 4 + act_bpr * 36 + hidden * 4) + x_bpr * 36;
+        let target = choose_chunk_cap(n, per_tok);
+        let reuse = self
+            .bufs
+            .as_ref()
+            .is_some_and(|b| b.cap_tokens >= target && b.covers(n, experts, top_k, width, hidden));
+        if !reuse {
+            self.bufs = None;
+            let mut cap = target;
+            loop {
+                match TableBatchBufs::alloc(cuda, cap, experts, top_k, width, hidden, n > cap) {
+                    Ok(bufs) => {
+                        self.bufs = Some(bufs);
+                        break;
+                    }
+                    Err(_) if cap > 1 => cap = (cap / 2).max(1),
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Ok(self.bufs.as_mut().expect("table batch bufs allocated"))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn routed_table_chunk(
+    cuda: &Cuda,
+    blas: &Blas,
+    x: &DeviceBuffer,
+    router: &DeviceBuffer,
+    bias: Option<&DeviceBuffer>,
+    bias_len: usize,
+    experts_layout: &TableExpertLayout,
+    top_k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    router_score: RouterScore,
+    activation: RoutedActivation,
+    bufs: &mut TableBatchBufs,
+    host: &mut HostGroupScratch,
+    out: &mut DeviceBuffer,
+    n: usize,
+    accumulate: bool,
+) -> Result<(), CudaError> {
+    const OP: &str = "routed_table_ffn_batch";
+    let hidden = experts_layout.hidden();
+    let experts = experts_layout.experts();
+    let width = experts_layout.intermediate();
+    let x_bpr = hidden.div_ceil(32);
+    let act_bpr = width.div_ceil(32);
+
+    blas.gemm_f32(
+        &mut bufs.logits,
+        router,
+        x,
+        GemmShape {
+            rows: experts,
+            n,
+            cols: hidden,
+            stride: hidden,
+        },
+    )?;
+    moe_router_batch(
+        cuda,
+        &mut bufs.logits,
+        bias,
+        bias_len,
+        top_k,
+        route_scale,
+        norm_eps,
+        score_mode(router_score),
+        experts,
+        n,
+        &mut bufs.indices,
+        &mut bufs.weights,
+    )?;
+
+    host.indices.resize(n * top_k, 0);
+    bufs.indices.download_i32_prefix(cuda, &mut host.indices)?;
+    let grouped = build_expert_groups(host, n, top_k, experts);
+
+    if grouped.num_tiles > 0 {
+        bufs.plan.upload_i32_prefix(cuda, &host.plan)?;
+        quant_decode_quantize_x_batch(cuda, &mut bufs.x_xq, &mut bufs.x_xs, x, n, hidden, x_bpr)?;
+        let ptrs = plan_ptrs(&bufs.plan, grouped, OP)?;
+
+        let num_tiles_c = dim(OP, "num_tiles", grouped.num_tiles)?;
+        let experts_c = dim(OP, "experts", experts)?;
+        let hidden_c = dim(OP, "hidden", hidden)?;
+        let x_bpr_c = dim(OP, "x_bpr", x_bpr)?;
+        let x_xq_ptr = bufs.x_xq.i8_const(OP)?;
+        let x_xs_ptr = bufs.x_xs.f32_const(OP)?;
+        let gu_out_ptr = bufs.gate_up.f32_ptr(OP)?;
+
+        let (down, gu_layout) = match experts_layout {
+            TableExpertLayout::Separate { gate, up, down } => {
+                let rows_c = dim(OP, "intermediate", width)?;
+                // SAFETY: descriptors cover `[experts, width, hidden]`, `ptrs`
+                // hold `grouped.num_tiles` validated tiles, and `gate_up` holds
+                // `grouped.total_active * 2 * width` floats.
+                check(
+                    unsafe {
+                        ffi::mantleCudaMoeTableGroupedDp4a(
+                            gate.q.u8_const(OP)?,
+                            gate.scales.u16_const(OP)?,
+                            gate.desc.u8_const(OP)?.cast::<ffi::QuantTableExpertDesc>(),
+                            up.q.u8_const(OP)?,
+                            up.scales.u16_const(OP)?,
+                            up.desc.u8_const(OP)?.cast::<ffi::QuantTableExpertDesc>(),
+                            ptrs.tile_expert,
+                            ptrs.tile_offset,
+                            ptrs.tile_len,
+                            ptrs.sorted_tokens,
+                            std::ptr::null(),
+                            x_xq_ptr,
+                            x_xs_ptr,
+                            gu_out_ptr,
+                            rows_c,
+                            num_tiles_c,
+                            experts_c,
+                            hidden_c,
+                            x_bpr_c,
+                            cuda.stream,
+                        )
+                    },
+                    OP,
+                )?;
+                (down, TableGateUpLayout::Halves)
+            }
+            TableExpertLayout::Stacked {
+                gate_up,
+                down,
+                layout,
+            } => {
+                let rows_c = dim(OP, "gate_up_rows", 2 * width)?;
+                // SAFETY: descriptors cover `[experts, 2 * width, hidden]`,
+                // `ptrs` hold `grouped.num_tiles` tiles, and `gate_up` holds
+                // `grouped.total_active * 2 * width` floats.
+                check(
+                    unsafe {
+                        ffi::mantleCudaMoeTableGroupedDp4a(
+                            gate_up.q.u8_const(OP)?,
+                            gate_up.scales.u16_const(OP)?,
+                            gate_up
+                                .desc
+                                .u8_const(OP)?
+                                .cast::<ffi::QuantTableExpertDesc>(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            ptrs.tile_expert,
+                            ptrs.tile_offset,
+                            ptrs.tile_len,
+                            ptrs.sorted_tokens,
+                            std::ptr::null(),
+                            x_xq_ptr,
+                            x_xs_ptr,
+                            gu_out_ptr,
+                            rows_c,
+                            num_tiles_c,
+                            experts_c,
+                            hidden_c,
+                            x_bpr_c,
+                            cuda.stream,
+                        )
+                    },
+                    OP,
+                )?;
+                (down, *layout)
+            }
+        };
+
+        let width_c = dim(OP, "width", width)?;
+        let act_bpr_c = dim(OP, "act_bpr", act_bpr)?;
+        let active_c = dim(OP, "total_active", grouped.total_active)?;
+        let (gate_cap, up_cap) = activation.caps();
+        // SAFETY: `gate_up` holds `total_active * 2 * width`, `act_xq` holds
+        // `total_active * act_bpr * 32`, and `act_xs` holds `total_active * act_bpr`.
+        check(
+            unsafe {
+                ffi::mantleCudaMoeActQuantize(
+                    bufs.gate_up.f32_const(OP)?,
+                    bufs.act_xq.i8_ptr(OP)?,
+                    bufs.act_xs.f32_ptr(OP)?,
+                    width_c,
+                    act_bpr_c,
+                    active_c,
+                    gu_layout as i32,
+                    activation.code(),
+                    gate_cap,
+                    up_cap,
+                    cuda.stream,
+                )
+            },
+            OP,
+        )?;
+
+        // SAFETY: `down` covers `[experts, hidden, width]`, `act_xq`/`act_xs`
+        // hold `total_active` contiguous rows, and `expert_out` holds `n * top_k * hidden`.
+        check(
+            unsafe {
+                ffi::mantleCudaMoeTableGroupedDp4a(
+                    down.q.u8_const(OP)?,
+                    down.scales.u16_const(OP)?,
+                    down.desc.u8_const(OP)?.cast::<ffi::QuantTableExpertDesc>(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    ptrs.tile_expert,
+                    ptrs.tile_offset,
+                    ptrs.tile_len,
+                    std::ptr::null(),
+                    ptrs.sorted_slots,
+                    bufs.act_xq.i8_const(OP)?,
+                    bufs.act_xs.f32_const(OP)?,
+                    bufs.expert_out.f32_ptr(OP)?,
+                    hidden_c,
+                    num_tiles_c,
+                    experts_c,
+                    width_c,
+                    act_bpr_c,
+                    cuda.stream,
+                )
+            },
+            OP,
+        )?;
+    }
+
+    weighted_reduce_batch(
+        cuda,
+        out,
+        &bufs.expert_out,
+        Some(&bufs.indices),
+        &bufs.weights,
+        n,
+        top_k,
+        experts,
+        hidden,
+        accumulate,
+    )
+}
+
+/// Runs `n` tokens through a level-table (`nq4` / `tq`) routed MoE block using
+/// batched routing and expert-grouped multi-token GPU kernels.
+#[allow(clippy::too_many_arguments)]
+pub fn routed_table_ffn_batch(
+    cuda: &Cuda,
+    blas: &Blas,
+    x: &DeviceBuffer,
+    router: &DeviceBuffer,
+    bias: Option<&DeviceBuffer>,
+    bias_len: usize,
+    experts_layout: &TableExpertLayout,
+    top_k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    router_score: RouterScore,
+    activation: RoutedActivation,
+    scratch: &mut TableRoutedBatchScratch,
+    out: &mut DeviceBuffer,
+    n: usize,
+    accumulate: bool,
+) -> Result<(), CudaError> {
+    const OP: &str = "routed_table_ffn_batch";
+    if n == 0 {
+        return Ok(());
+    }
+    let hidden = experts_layout.hidden();
+    let experts = experts_layout.experts();
+    let width = experts_layout.intermediate();
+    if hidden == 0 || top_k == 0 || top_k > experts {
+        return Err(CudaError::invalid(
+            OP,
+            format!("invalid routed shape: hidden {hidden}, top_k {top_k}, experts {experts}"),
+        ));
+    }
+    let io_need = n
+        .checked_mul(hidden)
+        .ok_or_else(|| CudaError::invalid(OP, "n * hidden overflows usize"))?;
+    if x.dtype() != DType::F32 || x.len() < io_need {
+        return Err(CudaError::invalid(
+            OP,
+            format!("x must hold at least {io_need} f32 values"),
+        ));
+    }
+    if out.dtype() != DType::F32 || out.len() < io_need {
+        return Err(CudaError::invalid(
+            OP,
+            format!("out must hold at least {io_need} f32 values"),
+        ));
+    }
+    if router.dtype() != DType::F32 || router.len() < experts * hidden {
+        return Err(CudaError::invalid(
+            OP,
+            format!("router must hold {} f32 values", experts * hidden),
+        ));
+    }
+    if bias_len > experts {
+        return Err(CudaError::invalid(
+            OP,
+            format!("bias_len {bias_len} exceeds {experts} experts"),
+        ));
+    }
+    match experts_layout {
+        TableExpertLayout::Separate { gate, up, .. } => {
+            if gate.experts() != experts
+                || up.experts() != experts
+                || gate.rows() != width
+                || up.rows() != width
+                || gate.cols() != hidden
+                || up.cols() != hidden
+            {
+                return Err(CudaError::invalid(OP, "separate expert shape mismatch"));
+            }
+        }
+        TableExpertLayout::Stacked { gate_up, .. } => {
+            if gate_up.experts() != experts
+                || gate_up.rows() != 2 * width
+                || gate_up.cols() != hidden
+            {
+                return Err(CudaError::invalid(OP, "stacked gate_up shape mismatch"));
+            }
+        }
+    }
+
+    let cap = scratch
+        .ensure(cuda, n, experts, top_k, width, hidden)?
+        .cap_tokens;
+    let bufs = scratch.bufs.as_mut().expect("table batch bufs allocated");
+    let host = &mut scratch.host;
+    if n <= cap {
+        return routed_table_chunk(
+            cuda,
+            blas,
+            x,
+            router,
+            bias,
+            bias_len,
+            experts_layout,
+            top_k,
+            route_scale,
+            norm_eps,
+            router_score,
+            activation,
+            bufs,
+            host,
+            out,
+            n,
+            accumulate,
+        );
+    }
+
+    let chunk_in = bufs.chunk_in.take().expect("chunk_in allocated");
+    let mut chunk_out = bufs.chunk_out.take().expect("chunk_out allocated");
+    let mut result = Ok(());
+    for start in (0..n).step_by(cap) {
+        let cur = (n - start).min(cap);
+        let elems = cur * hidden;
+        let step = (|| -> Result<(), CudaError> {
+            chunk_in.copy_device_range(cuda, &chunk_in, 0, x, start * hidden, elems)?;
+            if accumulate {
+                chunk_out.copy_device_range(cuda, &chunk_out, 0, out, start * hidden, elems)?;
+            }
+            routed_table_chunk(
+                cuda,
+                blas,
+                &chunk_in,
+                router,
+                bias,
+                bias_len,
+                experts_layout,
+                top_k,
+                route_scale,
+                norm_eps,
+                router_score,
+                activation,
+                bufs,
+                host,
+                &mut chunk_out,
+                cur,
+                accumulate,
+            )?;
+            out.copy_device_range(cuda, out, start * hidden, &chunk_out, 0, elems)
+        })();
+        if let Err(err) = step {
+            result = Err(err);
+            break;
+        }
+    }
+    bufs.chunk_in = Some(chunk_in);
+    bufs.chunk_out = Some(chunk_out);
+    result
+}
+
+struct NativeBatchBufs {
+    cap_tokens: usize,
+    logits: DeviceBuffer,
+    indices: DeviceBuffer,
+    weights: DeviceBuffer,
+    plan: DeviceBuffer,
+    gate_up: DeviceBuffer,
+    act: DeviceBuffer,
+    expert_out: DeviceBuffer,
+    chunk_in: Option<DeviceBuffer>,
+    chunk_out: Option<DeviceBuffer>,
+}
+
+impl NativeBatchBufs {
+    fn alloc(
+        cuda: &Cuda,
+        cap_tokens: usize,
+        experts: usize,
+        top_k: usize,
+        width: usize,
+        hidden: usize,
+        need_chunk_io: bool,
+    ) -> Result<Self, CudaError> {
+        let slots = cap_tokens * top_k;
+        let chunk_in = if need_chunk_io {
+            Some(cuda.alloc_f32(cap_tokens * hidden)?)
+        } else {
+            None
+        };
+        let chunk_out = if need_chunk_io {
+            Some(cuda.alloc_f32(cap_tokens * hidden)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            cap_tokens,
+            logits: cuda.alloc_f32(cap_tokens * experts)?,
+            indices: cuda.alloc_i32(slots)?,
+            weights: cuda.alloc_f32(slots)?,
+            plan: cuda.alloc_i32(5 * slots)?,
+            gate_up: cuda.alloc_f32(slots * 2 * width)?,
+            act: cuda.alloc_f32(slots * width)?,
+            expert_out: cuda.alloc_f32(slots * hidden)?,
+            chunk_in,
+            chunk_out,
+        })
+    }
+
+    fn covers(&self, n: usize, experts: usize, top_k: usize, width: usize, hidden: usize) -> bool {
+        let cap = self.cap_tokens;
+        let slots = cap * top_k;
+        let io_ok = n <= cap
+            || (self
+                .chunk_in
+                .as_ref()
+                .is_some_and(|b| b.len() >= cap * hidden)
+                && self
+                    .chunk_out
+                    .as_ref()
+                    .is_some_and(|b| b.len() >= cap * hidden));
+        self.logits.len() >= cap * experts
+            && self.indices.len() >= slots
+            && self.weights.len() >= slots
+            && self.plan.len() >= 5 * slots
+            && self.gate_up.len() >= slots * 2 * width
+            && self.act.len() >= slots * width
+            && self.expert_out.len() >= slots * hidden
+            && io_ok
+    }
+}
+
+/// Reusable prefill-scoped scratch for [`routed_ffn_batch`].
+///
+/// Allocates lazily on first use with a bounded temporary VRAM budget and
+/// releases all device memory when dropped.
+#[derive(Default)]
+pub struct NativeRoutedBatchScratch {
+    bufs: Option<NativeBatchBufs>,
+    host: HostGroupScratch,
+}
+
+impl NativeRoutedBatchScratch {
+    fn ensure(
+        &mut self,
+        cuda: &Cuda,
+        n: usize,
+        experts: usize,
+        top_k: usize,
+        width: usize,
+        hidden: usize,
+    ) -> Result<&mut NativeBatchBufs, CudaError> {
+        let per_tok = experts * 4 + top_k * (28 + (3 * width + hidden) * 4);
+        let target = choose_chunk_cap(n, per_tok);
+        let reuse = self
+            .bufs
+            .as_ref()
+            .is_some_and(|b| b.cap_tokens >= target && b.covers(n, experts, top_k, width, hidden));
+        if !reuse {
+            self.bufs = None;
+            let mut cap = target;
+            loop {
+                match NativeBatchBufs::alloc(cuda, cap, experts, top_k, width, hidden, n > cap) {
+                    Ok(bufs) => {
+                        self.bufs = Some(bufs);
+                        break;
+                    }
+                    Err(_) if cap > 1 => cap = (cap / 2).max(1),
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Ok(self.bufs.as_mut().expect("native batch bufs allocated"))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn routed_native_chunk(
+    cuda: &Cuda,
+    blas: &Blas,
+    x: &DeviceBuffer,
+    router: &DeviceBuffer,
+    bias: Option<&DeviceBuffer>,
+    bias_len: usize,
+    gate_up: &NativeExpertWeights,
+    down: &NativeExpertWeights,
+    top_k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    router_score: RouterScore,
+    activation: RoutedActivation,
+    bufs: &mut NativeBatchBufs,
+    host: &mut HostGroupScratch,
+    out: &mut DeviceBuffer,
+    n: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "routed_ffn_batch";
+    let hidden = down.rows();
+    let experts = gate_up.experts();
+    let width = down.cols();
+
+    blas.gemm_f32(
+        &mut bufs.logits,
+        router,
+        x,
+        GemmShape {
+            rows: experts,
+            n,
+            cols: hidden,
+            stride: hidden,
+        },
+    )?;
+    moe_router_batch(
+        cuda,
+        &mut bufs.logits,
+        bias,
+        bias_len,
+        top_k,
+        route_scale,
+        norm_eps,
+        score_mode(router_score),
+        experts,
+        n,
+        &mut bufs.indices,
+        &mut bufs.weights,
+    )?;
+
+    host.indices.resize(n * top_k, 0);
+    bufs.indices.download_i32_prefix(cuda, &mut host.indices)?;
+    let grouped = build_expert_groups(host, n, top_k, experts);
+
+    if grouped.num_tiles > 0 {
+        bufs.plan.upload_i32_prefix(cuda, &host.plan)?;
+        let ptrs = plan_ptrs(&bufs.plan, grouped, OP)?;
+        // SAFETY: `ptrs` hold `grouped.num_tiles` tiles whose `sorted_tokens`
+        // stay in `0..n` and whose contiguous outputs `0..total_active` fit in
+        // `bufs.gate_up`.
+        unsafe {
+            gate_up.grouped_matvec(
+                cuda,
+                ptrs.tile_expert,
+                ptrs.tile_offset,
+                ptrs.tile_len,
+                grouped.num_tiles,
+                Some(ptrs.sorted_tokens),
+                None,
+                x,
+                &mut bufs.gate_up,
+            )?;
+        }
+        activate(
+            cuda,
+            &bufs.gate_up,
+            &mut bufs.act,
+            grouped.total_active * width,
+            activation,
+        )?;
+        // SAFETY: `ptrs` hold `grouped.num_tiles` tiles reading contiguous
+        // `0..total_active` rows of `bufs.act` and writing `sorted_slots` in
+        // `0..n * top_k` into `bufs.expert_out`.
+        unsafe {
+            down.grouped_matvec(
+                cuda,
+                ptrs.tile_expert,
+                ptrs.tile_offset,
+                ptrs.tile_len,
+                grouped.num_tiles,
+                None,
+                Some(ptrs.sorted_slots),
+                &bufs.act,
+                &mut bufs.expert_out,
+            )?;
+        }
+    }
+
+    weighted_reduce_batch(
+        cuda,
+        out,
+        &bufs.expert_out,
+        Some(&bufs.indices),
+        &bufs.weights,
+        n,
+        top_k,
+        experts,
+        hidden,
+        false,
+    )
+}
+
+/// Runs `n` tokens through a native (`NVFP4` / `MXFP8`) routed MoE block using
+/// batched routing and expert-grouped multi-token GPU kernels.
+#[allow(clippy::too_many_arguments)]
+pub fn routed_ffn_batch(
+    cuda: &Cuda,
+    blas: &Blas,
+    x: &DeviceBuffer,
+    router: &DeviceBuffer,
+    bias: Option<&DeviceBuffer>,
+    bias_len: usize,
+    gate_up: &NativeExpertWeights,
+    down: &NativeExpertWeights,
+    top_k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    router_score: RouterScore,
+    activation: RoutedActivation,
+    scratch: &mut NativeRoutedBatchScratch,
+    out: &mut DeviceBuffer,
+    n: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "routed_ffn_batch";
+    if n == 0 {
+        return Ok(());
+    }
+    let hidden = down.rows();
+    let experts = gate_up.experts();
+    let width = down.cols();
+    if hidden == 0 || top_k == 0 || top_k > experts {
+        return Err(CudaError::invalid(
+            OP,
+            format!("invalid routed shape: hidden {hidden}, top_k {top_k}, experts {experts}"),
+        ));
+    }
+    if gate_up.rows() != 2 * width || gate_up.cols() != hidden {
+        return Err(CudaError::invalid(
+            OP,
+            format!(
+                "gate/up must be [{}, {hidden}], got [{}, {}]",
+                2 * width,
+                gate_up.rows(),
+                gate_up.cols()
+            ),
+        ));
+    }
+    if down.experts() != experts {
+        return Err(CudaError::invalid(
+            OP,
+            format!("down must have {experts} experts, got {}", down.experts()),
+        ));
+    }
+    let io_need = n
+        .checked_mul(hidden)
+        .ok_or_else(|| CudaError::invalid(OP, "n * hidden overflows usize"))?;
+    if x.dtype() != DType::F32 || x.len() < io_need {
+        return Err(CudaError::invalid(
+            OP,
+            format!("x must hold at least {io_need} f32 values"),
+        ));
+    }
+    if out.dtype() != DType::F32 || out.len() < io_need {
+        return Err(CudaError::invalid(
+            OP,
+            format!("out must hold at least {io_need} f32 values"),
+        ));
+    }
+    if router.dtype() != DType::F32 || router.len() < experts * hidden {
+        return Err(CudaError::invalid(
+            OP,
+            format!("router must hold {} f32 values", experts * hidden),
+        ));
+    }
+    if bias_len > experts {
+        return Err(CudaError::invalid(
+            OP,
+            format!("bias_len {bias_len} exceeds {experts} experts"),
+        ));
+    }
+
+    let cap = scratch
+        .ensure(cuda, n, experts, top_k, width, hidden)?
+        .cap_tokens;
+    let bufs = scratch.bufs.as_mut().expect("native batch bufs allocated");
+    let host = &mut scratch.host;
+    if n <= cap {
+        return routed_native_chunk(
+            cuda,
+            blas,
+            x,
+            router,
+            bias,
+            bias_len,
+            gate_up,
+            down,
+            top_k,
+            route_scale,
+            norm_eps,
+            router_score,
+            activation,
+            bufs,
+            host,
+            out,
+            n,
+        );
+    }
+
+    let chunk_in = bufs.chunk_in.take().expect("chunk_in allocated");
+    let mut chunk_out = bufs.chunk_out.take().expect("chunk_out allocated");
+    let mut result = Ok(());
+    for start in (0..n).step_by(cap) {
+        let cur = (n - start).min(cap);
+        let elems = cur * hidden;
+        let step = (|| -> Result<(), CudaError> {
+            chunk_in.copy_device_range(cuda, &chunk_in, 0, x, start * hidden, elems)?;
+            routed_native_chunk(
+                cuda,
+                blas,
+                &chunk_in,
+                router,
+                bias,
+                bias_len,
+                gate_up,
+                down,
+                top_k,
+                route_scale,
+                norm_eps,
+                router_score,
+                activation,
+                bufs,
+                host,
+                &mut chunk_out,
+                cur,
+            )?;
+            out.copy_device_range(cuda, out, start * hidden, &chunk_out, 0, elems)
+        })();
+        if let Err(err) = step {
+            result = Err(err);
+            break;
+        }
+    }
+    bufs.chunk_in = Some(chunk_in);
+    bufs.chunk_out = Some(chunk_out);
+    result
 }
 
 /// Runs one routed block:
@@ -2220,6 +3391,573 @@ mod tests {
             );
             assert!(rel < 5e-3, "stacked table moe residual {rel:.2e}");
             assert!(wrong_rel > 50.0 * rel.max(1e-5));
+        }
+    }
+
+    #[test]
+    fn routed_table_ffn_batch_matches_single_token_with_expert_collisions() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("skip: no CUDA device");
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let blas = Blas::new(&cuda).expect("cublas");
+
+        let n = 28usize;
+        let experts = 6usize;
+        let top_k = 2usize;
+
+        for (label, hidden, width, separate, tq, rows_order, score, act, accumulate) in [
+            (
+                "separate nq4+tq accum",
+                96usize,
+                64usize,
+                true,
+                false,
+                TableGateUpLayout::Halves,
+                RouterScore::ExactSigmoid,
+                RoutedActivation::Silu,
+                true,
+            ),
+            (
+                "stacked nq4 interleaved",
+                96,
+                64,
+                false,
+                false,
+                TableGateUpLayout::Interleaved,
+                RouterScore::ExactSigmoid,
+                RoutedActivation::SoftcappedSwiglu {
+                    gate_cap: 4.0,
+                    up_cap: 25.0,
+                },
+                false,
+            ),
+            (
+                "stacked tq-64 interleaved",
+                96,
+                64,
+                false,
+                true,
+                TableGateUpLayout::Interleaved,
+                RouterScore::ExactSigmoid,
+                RoutedActivation::SoftcappedSwiglu {
+                    gate_cap: 4.0,
+                    up_cap: 25.0,
+                },
+                false,
+            ),
+            (
+                "stacked nq4 halves ragged tail",
+                70,
+                40,
+                false,
+                false,
+                TableGateUpLayout::Halves,
+                RouterScore::Softmax,
+                RoutedActivation::Silu,
+                false,
+            ),
+        ] {
+            let router = synthetic_f32(experts, hidden);
+            let bias = [0.25f32, -0.15, 0.3, -0.05, -0.2, 0.1];
+            let xs: Vec<f32> = (0..n * hidden)
+                .map(|i| {
+                    let tok = i / hidden;
+                    let col = i % hidden;
+                    (((tok * 7 + col * 3 + 1) % 31) as f32 * 0.09 - 1.35).sin() * 0.75
+                })
+                .collect();
+            let pre_accum: Vec<f32> = (0..n * hidden)
+                .map(|i| ((i % 23) as f32) * 0.02 - 0.2)
+                .collect();
+
+            let layout = if separate {
+                let gates: Vec<Mat> = (0..experts)
+                    .map(|e| make_table_mat(width, hidden, e + 1, e % 3 == 0))
+                    .collect();
+                let ups: Vec<Mat> = (0..experts)
+                    .map(|e| make_table_mat(width, hidden, e + 21, false))
+                    .collect();
+                let downs: Vec<Mat> = (0..experts)
+                    .map(|e| make_table_mat(hidden, width, e + 41, e % 2 == 1))
+                    .collect();
+                let g_refs: Vec<&Mat> = gates.iter().collect();
+                let u_refs: Vec<&Mat> = ups.iter().collect();
+                let d_refs: Vec<&Mat> = downs.iter().collect();
+                TableExpertLayout::Separate {
+                    gate: TableExpertMatrix::from_separate(&cuda, &g_refs).expect("gate"),
+                    up: TableExpertMatrix::from_separate(&cuda, &u_refs).expect("up"),
+                    down: TableExpertMatrix::from_separate(&cuda, &d_refs).expect("down"),
+                }
+            } else {
+                let gu_mat = make_table_mat(experts * 2 * width, hidden, 71, tq);
+                let dn_mat = make_table_mat(experts * hidden, width, 91, tq);
+                TableExpertLayout::Stacked {
+                    gate_up: TableExpertMatrix::from_stacked(&cuda, &gu_mat, experts, 2 * width)
+                        .expect("gu"),
+                    down: TableExpertMatrix::from_stacked(&cuda, &dn_mat, experts, hidden)
+                        .expect("dn"),
+                    layout: rows_order,
+                }
+            };
+
+            let d_router = cuda.alloc_from(&router).expect("router");
+            let d_bias = cuda.alloc_from(&bias).expect("bias");
+            let d_xs = cuda.alloc_from(&xs).expect("xs");
+            let mut d_batch_out = if accumulate {
+                cuda.alloc_from(&pre_accum).expect("pre_accum")
+            } else {
+                cuda.alloc_from(&vec![999.0f32; n * hidden]).expect("dirty")
+            };
+            let mut batch_scratch = TableRoutedBatchScratch::default();
+            routed_table_ffn_batch(
+                &cuda,
+                &blas,
+                &d_xs,
+                &d_router,
+                Some(&d_bias),
+                bias.len(),
+                &layout,
+                top_k,
+                1.25,
+                1e-6,
+                score,
+                act,
+                &mut batch_scratch,
+                &mut d_batch_out,
+                n,
+                accumulate,
+            )
+            .expect("batched table moe");
+
+            let mut got_batch = vec![0.0f32; n * hidden];
+            d_batch_out.download(&cuda, &mut got_batch).expect("dl");
+
+            let mut single_scratch =
+                TableRoutedScratch::new(&cuda, experts, top_k, width, hidden).expect("scratch");
+            let mut want_all = vec![0.0f32; n * hidden];
+            for tok in 0..n {
+                let d_x = cuda
+                    .alloc_from(&xs[tok * hidden..(tok + 1) * hidden])
+                    .expect("row x");
+                let mut d_out = if accumulate {
+                    cuda.alloc_from(&pre_accum[tok * hidden..(tok + 1) * hidden])
+                        .expect("row accum")
+                } else {
+                    cuda.alloc_from(&vec![-777.0f32; hidden]).expect("row out")
+                };
+                routed_table_ffn(
+                    &cuda,
+                    &blas,
+                    &d_x,
+                    &d_router,
+                    Some(&d_bias),
+                    bias.len(),
+                    &layout,
+                    top_k,
+                    1.25,
+                    1e-6,
+                    score,
+                    act,
+                    &mut single_scratch,
+                    &mut d_out,
+                    accumulate,
+                )
+                .expect("single table moe");
+                d_out
+                    .download(&cuda, &mut want_all[tok * hidden..(tok + 1) * hidden])
+                    .expect("dl row");
+            }
+
+            let mut worst = 0.0f32;
+            let mut wrong_row = f32::INFINITY;
+            for tok in 0..n {
+                let got_row = &got_batch[tok * hidden..(tok + 1) * hidden];
+                let want_row = &want_all[tok * hidden..(tok + 1) * hidden];
+                let other_tok = (tok + 1) % n;
+                let other_row = &want_all[other_tok * hidden..(other_tok + 1) * hidden];
+                worst = worst.max(relative(got_row, want_row));
+                wrong_row = wrong_row.min(relative(got_row, other_row));
+            }
+            println!(
+                "table batch [{label}] n={n}: residual {worst:.2e}, wrong row {wrong_row:.2e}"
+            );
+            assert!(
+                worst < 1e-5,
+                "{label}: batch vs single residual {worst:.2e}"
+            );
+            assert!(
+                wrong_row > 100.0 * worst.max(1e-6),
+                "{label}: insufficient discrimination ({worst:.2e} vs {wrong_row:.2e})"
+            );
+        }
+
+        // Exercise internal chunking (n > MOE_BATCH_MAX_CHUNK) with accumulate=true.
+        let chunk_n = MOE_BATCH_MAX_CHUNK + 5;
+        let hidden = 32usize;
+        let width = 32usize;
+        let router = synthetic_f32(experts, hidden);
+        let gu_mat = make_table_mat(experts * 2 * width, hidden, 101, false);
+        let dn_mat = make_table_mat(experts * hidden, width, 131, false);
+        let layout = TableExpertLayout::Stacked {
+            gate_up: TableExpertMatrix::from_stacked(&cuda, &gu_mat, experts, 2 * width)
+                .expect("chunk gu"),
+            down: TableExpertMatrix::from_stacked(&cuda, &dn_mat, experts, hidden)
+                .expect("chunk dn"),
+            layout: TableGateUpLayout::Interleaved,
+        };
+        let xs: Vec<f32> = (0..chunk_n * hidden)
+            .map(|i| (((i * 7 + 3) % 29) as f32 * 0.08 - 1.1).sin() * 0.6)
+            .collect();
+        let pre: Vec<f32> = (0..chunk_n * hidden)
+            .map(|i| ((i % 17) as f32) * 0.03 - 0.25)
+            .collect();
+        let d_router = cuda.alloc_from(&router).expect("router");
+        let d_xs = cuda.alloc_from(&xs).expect("xs");
+        let mut d_out = cuda.alloc_from(&pre).expect("pre");
+        let mut batch_scratch = TableRoutedBatchScratch::default();
+        routed_table_ffn_batch(
+            &cuda,
+            &blas,
+            &d_xs,
+            &d_router,
+            None,
+            0,
+            &layout,
+            top_k,
+            1.0,
+            0.0,
+            RouterScore::ExactSigmoid,
+            RoutedActivation::Silu,
+            &mut batch_scratch,
+            &mut d_out,
+            chunk_n,
+            true,
+        )
+        .expect("chunked table batch");
+        let mut got = vec![0.0f32; chunk_n * hidden];
+        d_out.download(&cuda, &mut got).expect("dl chunked");
+        let mut single_scratch =
+            TableRoutedScratch::new(&cuda, experts, top_k, width, hidden).expect("scratch");
+        for tok in [
+            0usize,
+            MOE_BATCH_MAX_CHUNK - 1,
+            MOE_BATCH_MAX_CHUNK,
+            chunk_n - 1,
+        ] {
+            let d_x = cuda
+                .alloc_from(&xs[tok * hidden..(tok + 1) * hidden])
+                .expect("x");
+            let mut d_row = cuda
+                .alloc_from(&pre[tok * hidden..(tok + 1) * hidden])
+                .expect("pre row");
+            routed_table_ffn(
+                &cuda,
+                &blas,
+                &d_x,
+                &d_router,
+                None,
+                0,
+                &layout,
+                top_k,
+                1.0,
+                0.0,
+                RouterScore::ExactSigmoid,
+                RoutedActivation::Silu,
+                &mut single_scratch,
+                &mut d_row,
+                true,
+            )
+            .expect("single");
+            let mut want = vec![0.0f32; hidden];
+            d_row.download(&cuda, &mut want).expect("dl single");
+            let rel = relative(&got[tok * hidden..(tok + 1) * hidden], &want);
+            assert!(rel < 1e-5, "chunked table tok={tok}: residual {rel:.2e}");
+        }
+    }
+
+    #[test]
+    fn routed_ffn_batch_matches_single_token_for_nvfp4_and_mxfp8() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("skip: no CUDA device");
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let blas = Blas::new(&cuda).expect("cublas");
+
+        let n = 28usize;
+        let experts = 4usize;
+        let top_k = 2usize;
+        let hidden = 64usize;
+        let width = 32usize;
+
+        let router = synthetic_f32(experts, hidden);
+        let bias = [0.2f32, -0.1, 0.35, -0.25];
+        let xs: Vec<f32> = (0..n * hidden)
+            .map(|i| {
+                let tok = i / hidden;
+                let col = i % hidden;
+                (((tok * 5 + col * 7 + 3) % 29) as f32 * 0.08 - 1.1).cos() * 0.7
+            })
+            .collect();
+        let d_router = cuda.alloc_from(&router).expect("router");
+        let d_bias = cuda.alloc_from(&bias).expect("bias");
+        let d_xs = cuda.alloc_from(&xs).expect("xs");
+
+        let nv_gu_codes: Vec<u8> = (0..experts * 2 * width * hidden / 2)
+            .map(|i| {
+                let hi = ((i.wrapping_mul(37) ^ (i >> 3).wrapping_mul(13) ^ 5) & 0x0F) as u8;
+                let lo = ((i.wrapping_mul(29) ^ (i >> 4).wrapping_mul(17) ^ 9) & 0x0F) as u8;
+                (hi << 4) | lo
+            })
+            .collect();
+        let nv_gu_scales: Vec<u8> = (0..experts * 2 * width * hidden / 16)
+            .map(|i| 0x30 + ((i * 7) % 12) as u8)
+            .collect();
+        let nv_gu_factors: Vec<f32> = (0..experts).map(|e| 1.0 - 0.1 * e as f32).collect();
+        let nv_gu = NativeExpertWeights::from_payload(
+            &cuda,
+            ExpertFormat::NvFp4,
+            [experts, 2 * width, hidden],
+            &mcf::encode_native_experts(
+                ExpertFormat::NvFp4,
+                &[experts as u64, (2 * width) as u64, hidden as u64],
+                &nv_gu_codes,
+                &nv_gu_scales,
+                Some(&nv_gu_factors),
+            )
+            .expect("nv gu"),
+        )
+        .expect("d nv gu");
+        let nv_dn_codes: Vec<u8> = (0..experts * hidden * width / 2)
+            .map(|i| {
+                let hi = ((i.wrapping_mul(41) ^ (i >> 3).wrapping_mul(19) ^ 3) & 0x0F) as u8;
+                let lo = ((i.wrapping_mul(31) ^ (i >> 4).wrapping_mul(23) ^ 7) & 0x0F) as u8;
+                (hi << 4) | lo
+            })
+            .collect();
+        let nv_dn_scales: Vec<u8> = (0..experts * hidden * width / 16)
+            .map(|i| 0x2C + ((i * 5) % 12) as u8)
+            .collect();
+        let nv_dn_factors: Vec<f32> = (0..experts).map(|e| 0.75 + 0.05 * e as f32).collect();
+        let nv_dn = NativeExpertWeights::from_payload(
+            &cuda,
+            ExpertFormat::NvFp4,
+            [experts, hidden, width],
+            &mcf::encode_native_experts(
+                ExpertFormat::NvFp4,
+                &[experts as u64, hidden as u64, width as u64],
+                &nv_dn_codes,
+                &nv_dn_scales,
+                Some(&nv_dn_factors),
+            )
+            .expect("nv dn"),
+        )
+        .expect("d nv dn");
+
+        let mx_gu_codes: Vec<u8> = (0..experts * 2 * width * hidden)
+            .map(|i| ((((i * 7) & 1) << 7) as u8) | (((i * 13 + 5) % 0x48) as u8))
+            .collect();
+        let mx_gu_scales: Vec<u8> = (0..experts * 2 * width * hidden / 32)
+            .map(|i| 124 + (i % 5) as u8)
+            .collect();
+        let mx_gu = NativeExpertWeights::from_payload(
+            &cuda,
+            ExpertFormat::MxFp8,
+            [experts, 2 * width, hidden],
+            &mcf::encode_native_experts(
+                ExpertFormat::MxFp8,
+                &[experts as u64, (2 * width) as u64, hidden as u64],
+                &mx_gu_codes,
+                &mx_gu_scales,
+                None,
+            )
+            .expect("mx gu"),
+        )
+        .expect("d mx gu");
+        let mx_dn_codes: Vec<u8> = (0..experts * hidden * width)
+            .map(|i| ((((i * 11 + 1) & 1) << 7) as u8) | (((i * 17 + 3) % 0x48) as u8))
+            .collect();
+        let mx_dn_scales: Vec<u8> = (0..experts * hidden * width / 32)
+            .map(|i| 123 + (i % 4) as u8)
+            .collect();
+        let mx_dn = NativeExpertWeights::from_payload(
+            &cuda,
+            ExpertFormat::MxFp8,
+            [experts, hidden, width],
+            &mcf::encode_native_experts(
+                ExpertFormat::MxFp8,
+                &[experts as u64, hidden as u64, width as u64],
+                &mx_dn_codes,
+                &mx_dn_scales,
+                None,
+            )
+            .expect("mx dn"),
+        )
+        .expect("d mx dn");
+
+        let mut batch_scratch = NativeRoutedBatchScratch::default();
+        let mut single_scratch =
+            RoutedScratch::new(&cuda, experts, top_k, width, hidden).expect("scratch");
+        for (label, gu, dn, act) in [
+            ("nvfp4 silu", &nv_gu, &nv_dn, RoutedActivation::Silu),
+            (
+                "nvfp4 softcapped",
+                &nv_gu,
+                &nv_dn,
+                RoutedActivation::SoftcappedSwiglu {
+                    gate_cap: 12.0,
+                    up_cap: 8.0,
+                },
+            ),
+            (
+                "mxfp8 softcapped",
+                &mx_gu,
+                &mx_dn,
+                RoutedActivation::SoftcappedSwiglu {
+                    gate_cap: 12.0,
+                    up_cap: 8.0,
+                },
+            ),
+        ] {
+            let mut d_batch_out = cuda.alloc_from(&vec![999.0f32; n * hidden]).expect("dirty");
+            routed_ffn_batch(
+                &cuda,
+                &blas,
+                &d_xs,
+                &d_router,
+                Some(&d_bias),
+                bias.len(),
+                gu,
+                dn,
+                top_k,
+                1.0,
+                1e-6,
+                RouterScore::ExactSigmoid,
+                act,
+                &mut batch_scratch,
+                &mut d_batch_out,
+                n,
+            )
+            .expect("batched native moe");
+            let mut got_batch = vec![0.0f32; n * hidden];
+            d_batch_out.download(&cuda, &mut got_batch).expect("dl");
+
+            let mut want_all = vec![0.0f32; n * hidden];
+            for tok in 0..n {
+                let d_x = cuda
+                    .alloc_from(&xs[tok * hidden..(tok + 1) * hidden])
+                    .expect("row x");
+                let mut d_out = cuda.alloc_from(&vec![-777.0f32; hidden]).expect("row out");
+                routed_ffn(
+                    &cuda,
+                    &blas,
+                    &d_x,
+                    &d_router,
+                    Some(&d_bias),
+                    bias.len(),
+                    gu,
+                    dn,
+                    top_k,
+                    1.0,
+                    1e-6,
+                    RouterScore::ExactSigmoid,
+                    act,
+                    &mut single_scratch,
+                    &mut d_out,
+                )
+                .expect("single native moe");
+                d_out
+                    .download(&cuda, &mut want_all[tok * hidden..(tok + 1) * hidden])
+                    .expect("dl row");
+            }
+
+            let mut worst = 0.0f32;
+            let mut wrong_row = f32::INFINITY;
+            for tok in 0..n {
+                let got_row = &got_batch[tok * hidden..(tok + 1) * hidden];
+                let want_row = &want_all[tok * hidden..(tok + 1) * hidden];
+                let other_tok = (tok + 1) % n;
+                let other_row = &want_all[other_tok * hidden..(other_tok + 1) * hidden];
+                worst = worst.max(relative(got_row, want_row));
+                wrong_row = wrong_row.min(relative(got_row, other_row));
+            }
+            println!(
+                "native batch [{label}] n={n}: residual {worst:.2e}, wrong row {wrong_row:.2e}"
+            );
+            assert!(
+                worst < 1e-5,
+                "{label}: batch vs single residual {worst:.2e}"
+            );
+            assert!(
+                wrong_row > 100.0 * worst.max(1e-6),
+                "{label}: insufficient discrimination ({worst:.2e} vs {wrong_row:.2e})"
+            );
+        }
+
+        // Exercise internal chunking (n > MOE_BATCH_MAX_CHUNK) for native experts.
+        let chunk_n = MOE_BATCH_MAX_CHUNK + 5;
+        let chunk_xs: Vec<f32> = (0..chunk_n * hidden)
+            .map(|i| (((i * 11 + 5) % 31) as f32 * 0.07 - 1.05).sin() * 0.6)
+            .collect();
+        let d_chunk_xs = cuda.alloc_from(&chunk_xs).expect("chunk xs");
+        let mut d_chunk_out = cuda
+            .alloc_from(&vec![999.0f32; chunk_n * hidden])
+            .expect("chunk out");
+        routed_ffn_batch(
+            &cuda,
+            &blas,
+            &d_chunk_xs,
+            &d_router,
+            Some(&d_bias),
+            bias.len(),
+            &nv_gu,
+            &nv_dn,
+            top_k,
+            1.0,
+            1e-6,
+            RouterScore::ExactSigmoid,
+            RoutedActivation::Silu,
+            &mut batch_scratch,
+            &mut d_chunk_out,
+            chunk_n,
+        )
+        .expect("chunked native batch");
+        let mut got = vec![0.0f32; chunk_n * hidden];
+        d_chunk_out.download(&cuda, &mut got).expect("dl chunked");
+        for tok in [
+            0usize,
+            MOE_BATCH_MAX_CHUNK - 1,
+            MOE_BATCH_MAX_CHUNK,
+            chunk_n - 1,
+        ] {
+            let d_x = cuda
+                .alloc_from(&chunk_xs[tok * hidden..(tok + 1) * hidden])
+                .expect("x");
+            let mut d_row = cuda.alloc_f32(hidden).expect("row");
+            routed_ffn(
+                &cuda,
+                &blas,
+                &d_x,
+                &d_router,
+                Some(&d_bias),
+                bias.len(),
+                &nv_gu,
+                &nv_dn,
+                top_k,
+                1.0,
+                1e-6,
+                RouterScore::ExactSigmoid,
+                RoutedActivation::Silu,
+                &mut single_scratch,
+                &mut d_row,
+            )
+            .expect("single");
+            let mut want = vec![0.0f32; hidden];
+            d_row.download(&cuda, &mut want).expect("dl single");
+            let rel = relative(&got[tok * hidden..(tok + 1) * hidden], &want);
+            assert!(rel < 1e-5, "chunked native tok={tok}: residual {rel:.2e}");
         }
     }
 }

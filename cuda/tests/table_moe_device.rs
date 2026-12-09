@@ -15,10 +15,13 @@ use mantle_engine::loader::{LoadOptions, load_model};
 use mcf::{
     DType, FLAG_TENSOR_DATA_ALIGNED64, File, QuantDomain, QuantRecord, SectionType, TensorIndex,
     TensorIndexRecord, Writer, encode_nq_tensor, encode_quant_info_section,
-    encode_tensor_index_section,
+    encode_tensor_index_section, encode_tq_tensor,
 };
 
 const PROMPT: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+const PROMPT_28: [u32; 28] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 2, 4, 6, 8, 10, 12, 14, 3, 5, 7, 11, 13, 1,
+];
 
 struct TempDir(PathBuf);
 
@@ -122,7 +125,7 @@ fn widen_expert_weights(
     }
 }
 
-fn quantize_routed_experts_nq4(src_path: &Path, dst_path: &Path) {
+fn quantize_routed_experts(src_path: &Path, dst_path: &Path, use_tq: bool) {
     let src = File::map(src_path).expect("map source mcf");
     let index_sec = src
         .section(SectionType::TENSOR_INDEX)
@@ -190,21 +193,27 @@ fn quantize_routed_experts_nq4(src_path: &Path, dst_path: &Path) {
             if name.contains(".experts.") {
                 let floats = decode_to_f32(entry.dtype, &raw);
                 let (new_shape, rows, cols, widened) = widen_expert_weights(&shape, &floats, name);
-                let (nq_dtype, payload) = encode_nq_tensor(&widened, rows, cols, 32).expect("nq4");
-                td.write_all(&payload).expect("write nq4");
+                let (q_dtype, block_size, super_size, payload) = if use_tq {
+                    let (dt, payload) = encode_tq_tensor(&widened, rows, cols, 64).expect("tq");
+                    (dt, 64u16, mcf::TQ_SUPER_SIZE as u16, payload)
+                } else {
+                    let (dt, payload) = encode_nq_tensor(&widened, rows, cols, 32).expect("nq4");
+                    (dt, 32u16, 0u16, payload)
+                };
+                td.write_all(&payload).expect("write table quant");
                 new_records.push(TensorIndexRecord {
                     name: name.to_string(),
-                    dtype: nq_dtype,
+                    dtype: q_dtype,
                     shape: new_shape,
                     data_off,
                     data_size: payload.len() as u64,
                 });
                 quant_records.push(QuantRecord {
                     tensor_index: i as u32,
-                    method: nq_dtype.0 as u8,
+                    method: q_dtype.0 as u8,
                     domain: QuantDomain::Weights as u8,
-                    block_size: 32,
-                    super_size: 0,
+                    block_size,
+                    super_size,
                     min_clip: 0.0,
                     max_clip: 0.0,
                 });
@@ -237,6 +246,10 @@ fn quantize_routed_experts_nq4(src_path: &Path, dst_path: &Path) {
         )
         .expect("write index");
     writer.finalise().expect("finalise");
+}
+
+fn quantize_routed_experts_nq4(src_path: &Path, dst_path: &Path) {
+    quantize_routed_experts(src_path, dst_path, false);
 }
 
 fn relative(got: &[f32], want: &[f32]) -> f32 {
@@ -490,4 +503,102 @@ fn stacked_halves_nq4_with_gated_shared_and_softmax_matches_cpu() {
     };
     let device = verify_device_against_cpu("qwen4 DeviceOnly", &nq_path, &opts, &want, &cpu_next);
     assert_eq!(device.residency().host_weight_bytes, 0);
+}
+
+#[test]
+fn batched_table_moe_prefill_matches_per_token_decode_across_variants() {
+    if Cuda::new().is_err() {
+        eprintln!("skip: no CUDA device");
+        return;
+    }
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let dir = TempDir::new("mantle-table-moe-batch-28");
+
+    let cases = [
+        (
+            "lfm2_moe nq4-32 separate",
+            "lfm2_moe/tiny-model/tiny.mcf",
+            false,
+            None,
+        ),
+        (
+            "inkling nq4-32 stacked",
+            "inkling/tiny-model/tiny.mcf",
+            false,
+            Some(2),
+        ),
+        (
+            "inkling tq-64 stacked",
+            "inkling/tiny-model/tiny.mcf",
+            true,
+            Some(2),
+        ),
+        (
+            "minicpm5 nq4-32 separate+shared",
+            "minicpm5_moe/tiny-model/tiny.mcf",
+            false,
+            None,
+        ),
+        (
+            "qwen4 nq4-32 stacked+gated-shared",
+            "qwen4_moe/tiny-model/tiny.mcf",
+            false,
+            None,
+        ),
+    ];
+
+    for (idx, (label, rel_oracle, use_tq, loop_passes)) in cases.iter().enumerate() {
+        let dst = dir.path().join(format!("case_{idx}.mcf"));
+        quantize_routed_experts(&oracle_path(rel_oracle), &dst, *use_tq);
+
+        let opts = DeviceOptions {
+            max_context: 64,
+            loop_passes: *loop_passes,
+            moe_placement: Some(MoePlacement::DeviceOnly),
+            ..DeviceOptions::default()
+        };
+        let cuda = Cuda::new().expect("cuda");
+        let mut device = DeviceModel::load(cuda, &dst, &opts).expect("device load");
+        assert_eq!(device.residency().host_weight_bytes, 0, "{label}");
+
+        // Reference: per-token decode over 28 tokens (exercises single-token `run`).
+        let mut per_token = Vec::with_capacity(PROMPT_28.len());
+        for &tok in &PROMPT_28 {
+            per_token.push(device.forward_token(tok).expect("per-token forward"));
+        }
+        let per_token_next = device.forward_token(9).expect("per-token next");
+
+        // Batched prefill over all 28 tokens (exercises expert-grouped `run_batch`
+        // with multi-token expert collisions and multi-tile splits).
+        device.reset().expect("reset");
+        let batched_last = device.prefill(&PROMPT_28).expect("batched prefill");
+        let stats = device.last_prefill();
+        assert!(
+            stats.batched,
+            "{label}: expected batched prefill, got {stats:?}"
+        );
+        let batched_next = device.forward_token(9).expect("batched next");
+
+        let last_ref = per_token.last().expect("last");
+        let prev_ref = &per_token[per_token.len() - 2];
+        let residual = relative(&batched_last, last_ref);
+        let wrong_row = relative(&batched_last, prev_ref);
+        let next_residual = relative(&batched_next, &per_token_next);
+        eprintln!(
+            "{label} (n={}): prefill vs per-token residual {residual:.2e}, wrong row {wrong_row:.2e}, next {next_residual:.2e}",
+            PROMPT_28.len()
+        );
+        assert!(
+            residual < 5e-3,
+            "{label}: batched prefill vs per-token decode residual {residual:.2e}"
+        );
+        assert!(
+            next_residual < 5e-3,
+            "{label}: follow-up decode residual {next_residual:.2e}"
+        );
+        assert!(
+            wrong_row > 50.0 * residual.max(1e-5),
+            "{label}: insufficient discrimination ({residual:.2e} vs {wrong_row:.2e})"
+        );
+    }
 }

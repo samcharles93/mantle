@@ -85,8 +85,8 @@ use super::streams::{DeviceResidual, StreamScratch, mix_read_batch, run_ngram_em
 use super::{
     DeviceAttention, DeviceDeltaNet, DeviceError, DeviceFfn, DeviceHeadInput, DeviceKv,
     DeviceKvStorage, DeviceLayer, DeviceModel, DevicePerLayerInputs, DeviceShortConv, MmaTerms,
-    Resident, ResidentLayout, Scratch, SparseQsaArgs, apply_activation_mul, attend_sparse_qsa_row,
-    branch_scale, host_embedding_row, matvec_selected, shape, unsupported,
+    MoeBatchScratch, Resident, ResidentLayout, Scratch, SparseQsaArgs, apply_activation_mul,
+    attend_sparse_qsa_row, branch_scale, host_embedding_row, matvec_selected, shape, unsupported,
 };
 use crate::nvtx::nvtx_range;
 use crate::profile::{Compute, Cost, Op, Stage, StageGuard, span};
@@ -845,6 +845,7 @@ struct Batch {
     streams: Option<StreamScratch>,
     qsa: Option<QsaBatchScratch>,
     gemm: GemmScratch,
+    moe: MoeBatchScratch,
 }
 
 impl Batch {
@@ -989,6 +990,7 @@ impl Batch {
                 xsc2: cuda.alloc_f32(n * blocks)?,
                 reuse: QuantReuse::default(),
             },
+            moe: MoeBatchScratch::default(),
         })
     }
 }
@@ -1380,9 +1382,9 @@ fn run_ffn_batch(
                 "L{index} routed_ffn [{n} rows]"
             );
             return routed.run_batch(
-                cuda,
-                gemm.blas,
+                gemm,
                 mode,
+                &mut batch.moe,
                 &batch.normed,
                 &mut batch.down,
                 &mut row_scratch.norm,

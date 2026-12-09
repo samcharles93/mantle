@@ -35,17 +35,44 @@ int mantleCudaMoEAccumulateF32(
     return cudaGetLastError();
 }
 
-__global__ void scale_by_sigmoid_scalar_f32_kernel(
+__global__ void scale_by_sigmoid_rows_f32_kernel(
     float* __restrict__ y,
-    const float* __restrict__ logit,
-    int n
+    const float* __restrict__ logits,
+    int n_rows,
+    int cols
 ) {
-    const float s = 1.0f / (1.0f + expf(-logit[0]));
+    const int row = static_cast<int>(blockIdx.y);
+    if (row >= n_rows) {
+        return;
+    }
+    const float s = 1.0f / (1.0f + expf(-__ldg(logits + row)));
+    float* y_row = y + static_cast<size_t>(row) * static_cast<size_t>(cols);
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     size_t stride = (size_t)blockDim.x * gridDim.x;
-    for (size_t i = idx; i < (size_t)n; i += stride) {
-        y[i] *= s;
+    for (size_t i = idx; i < (size_t)cols; i += stride) {
+        y_row[i] *= s;
     }
+}
+
+int mantleCudaScaleBySigmoidRowsF32(
+    float* y,
+    const float* logits,
+    int n_rows,
+    int cols,
+    cudaStream_t stream
+) {
+    if (n_rows <= 0 || cols <= 0) {
+        return cudaSuccess;
+    }
+    if (y == nullptr || logits == nullptr || n_rows > 65535) {
+        return cudaErrorInvalidValue;
+    }
+    int block = 256;
+    size_t gx = ((size_t)cols + block - 1) / block;
+    if (gx > 1024) gx = 1024;
+    dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(n_rows));
+    scale_by_sigmoid_rows_f32_kernel<<<grid, block, 0, stream>>>(y, logits, n_rows, cols);
+    return cudaGetLastError();
 }
 
 int mantleCudaScaleBySigmoidScalarF32(
@@ -54,41 +81,87 @@ int mantleCudaScaleBySigmoidScalarF32(
     int n,
     cudaStream_t stream
 ) {
-    if (n <= 0) {
-        return cudaSuccess;
-    }
-    if (y == nullptr || logit == nullptr) {
-        return cudaErrorInvalidValue;
-    }
-    int block = 256;
-    size_t grid = ((size_t)n + block - 1) / block;
-    if (grid > 1024) grid = 1024;
-    scale_by_sigmoid_scalar_f32_kernel<<<(unsigned)grid, block, 0, stream>>>(y, logit, n);
-    return cudaGetLastError();
+    return mantleCudaScaleBySigmoidRowsF32(y, logit, 1, n, stream);
 }
 
-// Overwrites `out[i] = sum_{slot=0..top_k-1} (w != 0 ? w * expert_out[slot*hidden + i] : 0)`.
-// Zero-weight slots are skipped before loading `expert_out`, so untouched slots
-// cannot introduce NaNs and `out` needs no prior zero-fill.
-__global__ void moe_weighted_reduce_f32_kernel(
+// Reduces `top_k` expert outputs per token in deterministic slot order:
+//   acc = sum_{s=0..top_k-1} (w != 0 && valid(eid) ? w * expert_out[(tok*top_k + s)*hidden + i] : 0)
+//   out[tok*hidden + i] = accumulate ? (out[tok*hidden + i] + acc) : acc
+// Zero-weight or out-of-range-expert slots are skipped before loading `expert_out`,
+// so untouched slots cannot introduce NaNs and `out` needs no prior zero-fill.
+__global__ void moe_weighted_reduce_batch_f32_kernel(
     float* __restrict__ out,
     const float* __restrict__ expert_out,
+    const int* __restrict__ indices,
     const float* __restrict__ weights,
+    int n_tokens,
     int top_k,
-    int hidden
+    int num_experts,
+    int hidden,
+    int accumulate
 ) {
+    const int tok = static_cast<int>(blockIdx.y);
+    if (tok >= n_tokens) {
+        return;
+    }
+    const size_t tok_slot_base = static_cast<size_t>(tok) * static_cast<size_t>(top_k);
+    const size_t tok_out_base = static_cast<size_t>(tok) * static_cast<size_t>(hidden);
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     size_t stride = (size_t)blockDim.x * gridDim.x;
     for (size_t i = idx; i < (size_t)hidden; i += stride) {
         float acc = 0.0f;
-        for (int slot = 0; slot < top_k; ++slot) {
-            float w = __ldg(weights + slot);
+        for (int s = 0; s < top_k; ++s) {
+            const size_t slot = tok_slot_base + static_cast<size_t>(s);
+            const float w = __ldg(weights + slot);
             if (w != 0.0f) {
-                acc = fmaf(w, expert_out[(size_t)slot * (size_t)hidden + i], acc);
+                if (indices != nullptr) {
+                    const int eid = __ldg(indices + slot);
+                    if (eid < 0 || eid >= num_experts) {
+                        continue;
+                    }
+                }
+                acc = fmaf(w, expert_out[slot * (size_t)hidden + i], acc);
             }
         }
-        out[i] = acc;
+        if (accumulate) {
+            out[tok_out_base + i] += acc;
+        } else {
+            out[tok_out_base + i] = acc;
+        }
     }
+}
+
+int mantleCudaMoEWeightedReduceBatchF32(
+    float* out,
+    const float* expert_out,
+    const int* indices,
+    const float* weights,
+    int n_tokens,
+    int top_k,
+    int num_experts,
+    int hidden,
+    int accumulate,
+    cudaStream_t stream
+) {
+    if (n_tokens <= 0 || hidden <= 0) {
+        return cudaSuccess;
+    }
+    if (top_k < 0 || out == nullptr || n_tokens > 65535) {
+        return cudaErrorInvalidValue;
+    }
+    if (top_k > 0 && (expert_out == nullptr || weights == nullptr)) {
+        return cudaErrorInvalidValue;
+    }
+    if (indices != nullptr && num_experts <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    int block = 256;
+    size_t gx = ((size_t)hidden + block - 1) / block;
+    if (gx > 1024) gx = 1024;
+    dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(n_tokens));
+    moe_weighted_reduce_batch_f32_kernel<<<grid, block, 0, stream>>>(
+        out, expert_out, indices, weights, n_tokens, top_k, num_experts, hidden, accumulate);
+    return cudaGetLastError();
 }
 
 int mantleCudaMoEWeightedReduceF32(
@@ -99,21 +172,8 @@ int mantleCudaMoEWeightedReduceF32(
     int hidden,
     cudaStream_t stream
 ) {
-    if (hidden <= 0) {
-        return cudaSuccess;
-    }
-    if (top_k < 0 || out == nullptr) {
-        return cudaErrorInvalidValue;
-    }
-    if (top_k > 0 && (expert_out == nullptr || weights == nullptr)) {
-        return cudaErrorInvalidValue;
-    }
-    int block = 256;
-    size_t grid = ((size_t)hidden + block - 1) / block;
-    if (grid > 1024) grid = 1024;
-    moe_weighted_reduce_f32_kernel<<<(unsigned)grid, block, 0, stream>>>(
-        out, expert_out, weights, top_k, hidden);
-    return cudaGetLastError();
+    return mantleCudaMoEWeightedReduceBatchF32(
+        out, expert_out, nullptr, weights, 1, top_k, 0, hidden, 0, stream);
 }
 
 } // extern "C"

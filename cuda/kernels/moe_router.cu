@@ -27,7 +27,8 @@ extern "C" {
 //   denom    = sum(raw[idx[j]] for j in 0..k-1); if denom + normEps == 0 -> denom=1 else denom += normEps
 //   w[j]     = raw[idx[j]] / denom * routeScale   (or 0 if idx<0)
 //
-// Single block. Threads == numExperts (rounded to next pow2, capped at 1024).
+// One block per token (grid.x == nTokens). Threads == numExperts (rounded to
+// next pow2, capped at 1024).
 
 __global__ void moe_router_f32_kernel(
     float* __restrict__ raw,
@@ -51,13 +52,18 @@ __global__ void moe_router_f32_kernel(
     float* redVal = smem + 2 * numExperts;
     int* redIdx = (int*)(redVal + blockDim.x);
 
+    const size_t tok = static_cast<size_t>(blockIdx.x);
+    float* rawTok = raw + tok * static_cast<size_t>(numExperts);
+    int* idxTok = idxOut + tok * static_cast<size_t>(k);
+    float* weightsTok = weightsOut + tok * static_cast<size_t>(k);
+
     int tid = threadIdx.x;
 
     // Phase 1: score(raw) into both sig[] and raw[]; sel[] = score + bias
     if (scoreMode == 2) {
         float localMax = -FLT_MAX;
         for (int i = tid; i < numExperts; i += blockDim.x) {
-            localMax = fmaxf(localMax, raw[i]);
+            localMax = fmaxf(localMax, rawTok[i]);
         }
         redVal[tid] = localMax;
         __syncthreads();
@@ -72,7 +78,7 @@ __global__ void moe_router_f32_kernel(
 
         float localSum = 0.0f;
         for (int i = tid; i < numExperts; i += blockDim.x) {
-            float e = expf(raw[i] - maxVal);
+            float e = expf(rawTok[i] - maxVal);
             sig[i] = e;
             localSum += e;
         }
@@ -88,20 +94,20 @@ __global__ void moe_router_f32_kernel(
         for (int i = tid; i < numExperts; i += blockDim.x) {
             float s = sig[i] / sumExp;
             sig[i] = s;
-            raw[i] = s;
+            rawTok[i] = s;
             float b = (bias != nullptr && i < biasLen) ? bias[i] : 0.0f;
             sel[i] = s + b;
         }
     } else {
         for (int i = tid; i < numExperts; i += blockDim.x) {
-            float v = raw[i];
+            float v = rawTok[i];
             // scoreMode 0 is `RouterScore::FastSigmoid`, 1 is `ExactSigmoid`. The two
             // must not be collapsed: a block configured for the exact score would
             // otherwise route on a different sigmoid here than on the CPU.
             float s = (scoreMode == 1) ? 1.0f / (1.0f + expf(-v))
                                        : 1.0f / (1.0f + __expf(-v));
             sig[i] = s;
-            raw[i] = s;
+            rawTok[i] = s;
             float b = (bias != nullptr && i < biasLen) ? bias[i] : 0.0f;
             sel[i] = s + b;
         }
@@ -142,7 +148,7 @@ __global__ void moe_router_f32_kernel(
 
         if (tid == 0) {
             int chosen = redIdx[0];
-            idxOut[j] = chosen;
+            idxTok[j] = chosen;
             if (chosen >= 0 && chosen < numExperts) {
                 sel[chosen] = -FLT_MAX;
             }
@@ -154,7 +160,7 @@ __global__ void moe_router_f32_kernel(
     if (tid == 0) {
         float denom = 0.0f;
         for (int j = 0; j < k; ++j) {
-            int id = idxOut[j];
+            int id = idxTok[j];
             if (id >= 0 && id < numExperts) {
                 denom += sig[id];
             }
@@ -165,11 +171,11 @@ __global__ void moe_router_f32_kernel(
             denom += normEps;
         }
         for (int j = 0; j < k; ++j) {
-            int id = idxOut[j];
+            int id = idxTok[j];
             if (id < 0 || id >= numExperts) {
-                weightsOut[j] = 0.0f;
+                weightsTok[j] = 0.0f;
             } else {
-                weightsOut[j] = (sig[id] / denom) * routeScale;
+                weightsTok[j] = (sig[id] / denom) * routeScale;
             }
         }
     }
@@ -179,6 +185,40 @@ static int nextPow2(int v) {
     int p = 1;
     while (p < v) p <<= 1;
     return p;
+}
+
+int mantleCudaMoERouterBatchF32(
+    float* raw,
+    const float* bias,
+    int biasLen,
+    int k,
+    float routeScale,
+    float normEps,
+    int scoreMode,
+    int numExperts,
+    int nTokens,
+    int* idxOut,
+    float* weightsOut,
+    cudaStream_t stream
+) {
+    if (nTokens <= 0) {
+        return cudaSuccess;
+    }
+    if (numExperts <= 0 || k <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (scoreMode != 0 && scoreMode != 1 && scoreMode != 2) {
+        return cudaErrorInvalidValue;
+    }
+    int blockSize = nextPow2(numExperts);
+    if (blockSize > 1024) blockSize = 1024;
+    if (blockSize < 32) blockSize = 32;
+    size_t shBytes = sizeof(float) * (size_t)numExperts * 2
+                   + sizeof(float) * (size_t)blockSize
+                   + sizeof(int)   * (size_t)blockSize;
+    moe_router_f32_kernel<<<static_cast<unsigned>(nTokens), blockSize, shBytes, stream>>>(
+        raw, bias, biasLen, k, routeScale, normEps, scoreMode, numExperts, idxOut, weightsOut);
+    return cudaGetLastError();
 }
 
 int mantleCudaMoERouterF32(
@@ -194,21 +234,9 @@ int mantleCudaMoERouterF32(
     float* weightsOut,
     cudaStream_t stream
 ) {
-    if (numExperts <= 0 || k <= 0) {
-        return cudaErrorInvalidValue;
-    }
-    if (scoreMode != 0 && scoreMode != 1 && scoreMode != 2) {
-        return cudaErrorInvalidValue;
-    }
-    int blockSize = nextPow2(numExperts);
-    if (blockSize > 1024) blockSize = 1024;
-    if (blockSize < 32) blockSize = 32;
-    size_t shBytes = sizeof(float) * (size_t)numExperts * 2
-                   + sizeof(float) * (size_t)blockSize
-                   + sizeof(int)   * (size_t)blockSize;
-    moe_router_f32_kernel<<<1, blockSize, shBytes, stream>>>(
-        raw, bias, biasLen, k, routeScale, normEps, scoreMode, numExperts, idxOut, weightsOut);
-    return cudaGetLastError();
+    return mantleCudaMoERouterBatchF32(
+        raw, bias, biasLen, k, routeScale, normEps, scoreMode, numExperts, 1,
+        idxOut, weightsOut, stream);
 }
 
 } // extern "C"

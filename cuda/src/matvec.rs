@@ -400,6 +400,69 @@ fn quant_matvec_int8_impl(
     check(code, op)
 }
 
+/// Quantizes `n_rows` rows of an `f32` activation `[n_rows, cols]` into int8
+/// blocks with one `f32` scale per 32 elements.
+pub fn quant_decode_quantize_x_batch(
+    cuda: &Cuda,
+    xq: &mut DeviceBuffer,
+    xs: &mut DeviceBuffer,
+    x: &DeviceBuffer,
+    n_rows: usize,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaQuantDecodeQuantizeXBatch";
+    if n_rows == 0 {
+        return Ok(());
+    }
+    if blocks_per_row == 0 || blocks_per_row * 32 < cols {
+        return Err(CudaError::invalid(
+            OP,
+            format!("blocks_per_row ({blocks_per_row}) does not cover cols ({cols})"),
+        ));
+    }
+    require_dtype(OP, xq, DType::I8, "xq")?;
+    require_dtype(OP, xs, DType::F32, "xs")?;
+    let xq_need = n_rows
+        .checked_mul(blocks_per_row)
+        .and_then(|v| v.checked_mul(32))
+        .ok_or_else(|| CudaError::invalid(OP, "xq size overflows usize"))?;
+    let xs_need = n_rows
+        .checked_mul(blocks_per_row)
+        .ok_or_else(|| CudaError::invalid(OP, "xs size overflows usize"))?;
+    let x_need = n_rows
+        .checked_mul(cols)
+        .ok_or_else(|| CudaError::invalid(OP, "x size overflows usize"))?;
+    require(OP, xq, xq_need, "xq")?;
+    require(OP, xs, xs_need, "xs")?;
+    require(OP, x, x_need, "x")?;
+    let rows_cuda = dim(OP, "n_rows", n_rows)?;
+    let cols_cuda = dim(OP, "cols", cols)?;
+    let bpr_cuda = dim(OP, "blocks_per_row", blocks_per_row)?;
+    let _span = span!(
+        cuda,
+        Op::QuantizeActivations,
+        Cost::quantize_activations(n_rows, cols),
+        "quantise_x [{n_rows}x{cols}]"
+    );
+    // SAFETY: the quantized block and scale buffers cover `n_rows * blocks_per_row`
+    // and the activation covers `n_rows * cols`; the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaQuantDecodeQuantizeXBatch(
+                x.f32_const(OP)?,
+                xq.i8_ptr(OP)?,
+                xs.f32_ptr(OP)?,
+                rows_cuda,
+                cols_cuda,
+                bpr_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Quantizes an `f32` activation into int8 blocks for the fast decode path.
 ///
 /// `xq` must hold `blocks_per_row * 32` `i8`, `xs` must hold
@@ -414,41 +477,7 @@ pub fn quant_decode_quantize_x(
     cols: usize,
     blocks_per_row: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaQuantDecodeQuantizeX";
-    if blocks_per_row == 0 || blocks_per_row * 32 < cols {
-        return Err(CudaError::invalid(
-            OP,
-            format!("blocks_per_row ({blocks_per_row}) does not cover cols ({cols})"),
-        ));
-    }
-    require_dtype(OP, xq, DType::I8, "xq")?;
-    require_dtype(OP, xs, DType::F32, "xs")?;
-    require(OP, xq, blocks_per_row * 32, "xq")?;
-    require(OP, xs, blocks_per_row, "xs")?;
-    require(OP, x, cols, "x")?;
-    let cols_cuda = dim(OP, "cols", cols)?;
-    let bpr_cuda = dim(OP, "blocks_per_row", blocks_per_row)?;
-    let _span = span!(
-        cuda,
-        Op::QuantizeActivations,
-        Cost::quantize_activations(1, cols),
-        "quantise_x [{cols}]"
-    );
-    // SAFETY: the quantized block and scale buffers cover the block count and
-    // the activation covers `cols`; the stream is live.
-    check(
-        unsafe {
-            ffi::mantleCudaQuantDecodeQuantizeX(
-                x.f32_const(OP)?,
-                xq.i8_ptr(OP)?,
-                xs.f32_ptr(OP)?,
-                cols_cuda,
-                bpr_cuda,
-                cuda.stream,
-            )
-        },
-        OP,
-    )
+    quant_decode_quantize_x_batch(cuda, xq, xs, x, 1, cols, blocks_per_row)
 }
 
 /// `y = W * x` on cached-int8 weights with a pre-quantized activation, using
