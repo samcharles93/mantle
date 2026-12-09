@@ -35,10 +35,10 @@ use crate::{
     ResidualRmsNorm, add_vectors_n, attention_batch_mixed_biased, attention_decode_mixed_biased,
     block_residual_multi, causal_short_conv_dynamic_in_place, causal_short_conv_static_in_place,
     convert_f32_to_bf16_n, l2_clip_headwise_in_place, log_scale_positions_in_place, logit_softcap,
-    logit_softcap_n, mul_sigmoid, mul_sigmoid_quant, rms0_concat_pair, rms0_headwise_in_place,
-    rmsnorm, rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n, store_kv_f16_rows,
-    store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast, store_kv_q8_rows,
-    tanh_gated_blend_in_place,
+    logit_softcap_n, message_gate_down, message_gate_up_blend, mul_sigmoid, mul_sigmoid_quant,
+    rms0_concat_pair, rms0_headwise_in_place, rmsnorm, rmsnorm_rows, scale_f32_in_place,
+    scale_f32_in_place_n, store_kv_f16_rows, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
+    store_kv_q8_rows, tanh_gated_blend_in_place,
 };
 
 /// Unweighted RMS epsilon for block-attention residuals.
@@ -1752,50 +1752,92 @@ fn run_message_gate(
     x_scale: &mut DeviceBuffer,
 ) -> Result<(), DeviceError> {
     let msg_offset = message_slot * hidden;
-    rms0_concat_pair(
-        cuda,
-        ls_gate_concat,
-        input,
-        message_all,
-        msg_offset,
-        eps,
-        hidden,
-        1,
-    )?;
+    let is_dense = |w: &Resident| {
+        matches!(
+            w.layout,
+            ResidentLayout::DenseBf16 | ResidentLayout::DenseF32
+        )
+    };
+    if is_dense(&gate.down) && gate.down.stride == 2 * hidden {
+        message_gate_down(
+            cuda,
+            ls_gate_rank,
+            input,
+            message_all,
+            msg_offset,
+            &gate.down.buffers.primary,
+            eps,
+            hidden,
+            gate.rank,
+        )?;
+    } else {
+        rms0_concat_pair(
+            cuda,
+            ls_gate_concat,
+            input,
+            message_all,
+            msg_offset,
+            eps,
+            hidden,
+            1,
+        )?;
+        project(
+            cuda,
+            blas,
+            mode,
+            &gate.down,
+            ls_gate_rank,
+            ls_gate_concat,
+            bf16,
+            x_quant,
+            x_scale,
+        )?;
+    }
 
-    let _ = gate.rank;
-    project(
-        cuda,
-        blas,
-        mode,
-        &gate.down,
-        ls_gate_rank,
-        ls_gate_concat,
-        bf16,
-        x_quant,
-        x_scale,
-    )?;
-    project_group_decode(
-        cuda,
-        blas,
-        mode,
-        ls_gate_rank,
-        &mut [(&gate.forget, ls_gate_forget), (&gate.gain, ls_gate_gain)],
-        bf16,
-        x_quant,
-        x_scale,
-        None,
-    )?;
+    let same_dense = matches!(
+        (&gate.forget.layout, &gate.gain.layout),
+        (ResidentLayout::DenseBf16, ResidentLayout::DenseBf16)
+            | (ResidentLayout::DenseF32, ResidentLayout::DenseF32)
+    );
+    if gate.rank <= 256
+        && same_dense
+        && gate.forget.stride == gate.rank
+        && gate.gain.stride == gate.rank
+    {
+        message_gate_up_blend(
+            cuda,
+            input,
+            message_all,
+            msg_offset,
+            ls_gate_rank,
+            &gate.forget.buffers.primary,
+            &gate.gain.buffers.primary,
+            hidden,
+            gate.rank,
+        )?;
+    } else {
+        project_group_decode(
+            cuda,
+            blas,
+            mode,
+            ls_gate_rank,
+            &mut [(&gate.forget, ls_gate_forget), (&gate.gain, ls_gate_gain)],
+            bf16,
+            x_quant,
+            x_scale,
+            None,
+        )?;
 
-    tanh_gated_blend_in_place(
-        cuda,
-        input,
-        message_all,
-        msg_offset,
-        ls_gate_forget,
-        ls_gate_gain,
-        hidden,
-    )?;
+        tanh_gated_blend_in_place(
+            cuda,
+            input,
+            message_all,
+            msg_offset,
+            ls_gate_forget,
+            ls_gate_gain,
+            hidden,
+        )?;
+    }
     Ok(())
 }
 

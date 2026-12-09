@@ -181,11 +181,11 @@ fn decode_chunks_policy() {
     const SMS: usize = 16;
     assert_eq!(decode_chunks(1, 40, SMS), 1, "one position cannot be split");
     assert_eq!(
-        decode_chunks(16, 40, SMS),
+        decode_chunks(32, 40, SMS),
         1,
         "one chunk at the minimum size"
     );
-    assert_eq!(decode_chunks(17, 40, SMS), 2, "a second chunk past it");
+    assert_eq!(decode_chunks(33, 40, SMS), 2, "a second chunk past it");
     // 40 head warps are ten blocks per chunk, so 4 chunks fill the 32 blocks
     // two per SM.
     assert_eq!(decode_chunks(8192, 40, SMS), 4);

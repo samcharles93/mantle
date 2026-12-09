@@ -1261,15 +1261,12 @@ namespace
         if (dist >= 0 && dist < a.rel_extent)
         {
           float bias = 0.0f;
-          if (sub == 0)
+          const float *rs = a.rel_states + static_cast<size_t>(h) * a.d_rel;
+          for (int r = sub; r < a.d_rel; r += LANES)
           {
-            const float *rs = a.rel_states + static_cast<size_t>(h) * a.d_rel;
-            for (int r = 0; r < a.d_rel; r++)
-            {
-              bias = fmaf(rs[r], a.rel_proj[static_cast<size_t>(r) * a.rel_extent + dist], bias);
-            }
+            bias = fmaf(__ldg(rs + r), __ldg(a.rel_proj + static_cast<size_t>(r) * a.rel_extent + dist), bias);
           }
-          s += __shfl_sync(mask, bias, base_lane);
+          s += group_reduce_sum<LANES>(bias, mask, base_lane);
         }
       }
       if (a.softcap > 0.0f)
@@ -1618,21 +1615,24 @@ namespace
         const int h = first + g;
         if (a.rel_states != nullptr && g < count)
         {
+          const float *rs = a.rel_states + static_cast<size_t>(h) * a.d_rel;
 #pragma unroll
           for (int j = 0; j < U; j++)
           {
             const int dist = a.pos - tpos[j];
             float bias = 0.0f;
-            if (sub == 0 && live[j] && dist >= 0 && dist < a.rel_extent)
+            if (live[j] && dist >= 0 && dist < a.rel_extent)
             {
-              const float *rs = a.rel_states + static_cast<size_t>(h) * a.d_rel;
-              for (int r = 0; r < a.d_rel; r++)
+              for (int r = sub; r < a.d_rel; r += LPP)
                 bias = fmaf(
-                    rs[r],
-                    a.rel_proj[static_cast<size_t>(r) * a.rel_extent + dist],
+                    __ldg(rs + r),
+                    __ldg(a.rel_proj + static_cast<size_t>(r) * a.rel_extent + dist),
                     bias);
             }
-            s[g][j] += __shfl_sync(0xFFFFFFFFu, bias, slot * LPP);
+#pragma unroll
+            for (int offset = LPP / 2; offset > 0; offset >>= 1)
+              bias += __shfl_xor_sync(0xFFFFFFFFu, bias, offset, LPP);
+            s[g][j] += bias;
           }
         }
         float batch_max = -INFINITY;
@@ -2027,24 +2027,25 @@ extern "C"
       __syncthreads();
 
       // --- 2. Online Softmax Update ---
+      float rel_bias_val = 0.0f;
+      if (rel_states != nullptr)
+      {
+        const int dist = pos - t;
+        if (dist >= 0 && dist < rel_extent && warp == 0)
+        {
+          const float *rs =
+              rel_states + (static_cast<size_t>(row) * n_head + h) * d_rel;
+          float b = 0.0f;
+          for (int r = lane; r < d_rel; r += 32)
+          {
+            b = fmaf(__ldg(rs + r), __ldg(rel_proj + static_cast<size_t>(r) * rel_extent + dist), b);
+          }
+          rel_bias_val = warp_reduce_sum(b);
+        }
+      }
       if (tid == 0)
       {
-        float s = partial[0] * scale;
-        if (rel_states != nullptr)
-        {
-          const int dist = pos - t;
-          if (dist >= 0 && dist < rel_extent)
-          {
-            const float *rs =
-                rel_states + (static_cast<size_t>(row) * n_head + h) * d_rel;
-            float bias = 0.0f;
-            for (int r = 0; r < d_rel; r++)
-            {
-              bias = fmaf(rs[r], rel_proj[static_cast<size_t>(r) * rel_extent + dist], bias);
-            }
-            s += bias;
-          }
-        }
+        float s = partial[0] * scale + rel_bias_val;
         if (softcap > 0.0f)
           s = tanhf(s / softcap) * softcap;
 

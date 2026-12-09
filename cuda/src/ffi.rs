@@ -440,8 +440,10 @@ unsafe extern "C" {
         rows: i32,
         blocks_per_row: i32,
         cols: i32,
+        sm_count: i32,
         stream: CudaStream,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaQuantDecodeDp4aMulti(
         qs: *const *const i8,
         scales: *const *const f32,
@@ -454,6 +456,7 @@ unsafe extern "C" {
         xs: *const f32,
         cols: i32,
         blocks_per_row: i32,
+        sm_count: i32,
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -467,8 +470,10 @@ unsafe extern "C" {
         rows: i32,
         blocks_per_row: i32,
         cols: i32,
+        sm_count: i32,
         stream: CudaStream,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaQuantDecodeK4Dp4aMulti(
         qs: *const *const u8,
         sups: *const *const u16,
@@ -480,8 +485,10 @@ unsafe extern "C" {
         xs: *const f32,
         cols: i32,
         blocks_per_row: i32,
+        sm_count: i32,
         stream: CudaStream,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaQuantDecodeTableDp4a(
         qs: *const *const u8,
         scales_bf16: *const *const u16,
@@ -494,6 +501,7 @@ unsafe extern "C" {
         xs: *const f32,
         cols: i32,
         blocks_per_row: i32,
+        sm_count: i32,
         stream: CudaStream,
     ) -> i32;
     pub(crate) fn mantleCudaQuantMatVecTableF32(
@@ -666,6 +674,39 @@ unsafe extern "C" {
         weights: *const f32,
         x: *const f32,
         y: *mut f32,
+        num_experts: i32,
+        top_k: i32,
+        rows: i32,
+        cols: i32,
+        x_stride: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaNvfp4RoutedDownAccumF32(
+        codes: *const u8,
+        scales: *const u8,
+        factors: *const f32,
+        indices: *const i32,
+        weights: *const f32,
+        x: *const f32,
+        out: *mut f32,
+        accumulate: i32,
+        num_experts: i32,
+        top_k: i32,
+        rows: i32,
+        cols: i32,
+        x_stride: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMxfp8RoutedDownAccumF32(
+        codes: *const u8,
+        scales: *const u8,
+        indices: *const i32,
+        weights: *const f32,
+        x: *const f32,
+        out: *mut f32,
+        accumulate: i32,
         num_experts: i32,
         top_k: i32,
         rows: i32,
@@ -1362,6 +1403,7 @@ unsafe extern "C" {
         n: i32,
         stream: CudaStream,
     ) -> i32;
+    #[cfg(test)]
     pub(crate) fn mantleCudaMoEWeightedReduceF32(
         out: *mut f32,
         expert_out: *const f32,
@@ -1550,6 +1592,54 @@ unsafe extern "C" {
         xq: *mut i8,
         xs: *mut f32,
         n: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMessageGateDownF32(
+        out_rank: *mut f32,
+        input: *const f32,
+        message: *const f32,
+        message_offset: i64,
+        w_down: *const f32,
+        eps: f32,
+        hidden: i32,
+        rank: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMessageGateDownBF16(
+        out_rank: *mut f32,
+        input: *const f32,
+        message: *const f32,
+        message_offset: i64,
+        w_down: *const u16,
+        eps: f32,
+        hidden: i32,
+        rank: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMessageGateUpBlendF32(
+        input: *mut f32,
+        message: *const f32,
+        message_offset: i64,
+        rank_in: *const f32,
+        w_forget: *const f32,
+        w_gain: *const f32,
+        hidden: i32,
+        rank: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMessageGateUpBlendBF16(
+        input: *mut f32,
+        message: *const f32,
+        message_offset: i64,
+        rank_in: *const f32,
+        w_forget: *const u16,
+        w_gain: *const u16,
+        hidden: i32,
+        rank: i32,
         stream: CudaStream,
     ) -> i32;
 

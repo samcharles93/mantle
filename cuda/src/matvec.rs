@@ -516,6 +516,7 @@ pub fn quant_decode_dp4a(
                 dim(OP, "rows", rows)?,
                 dim(OP, "blocks_per_row", blocks_per_row)?,
                 dim(OP, "cols", cols)?,
+                cuda.sm_count() as i32,
                 cuda.stream,
             )
         },
@@ -619,6 +620,7 @@ pub fn quant_decode_dp4a_multi_split(
                 xs.f32_const(OP)?,
                 dim(OP, "cols", cols)?,
                 dim(OP, "blocks_per_row", blocks_per_row)?,
+                cuda.sm_count() as i32,
                 cuda.stream,
             )
         },
@@ -672,6 +674,7 @@ pub fn quant_decode_k4_dp4a(
                 dim(OP, "rows", rows)?,
                 dim(OP, "blocks_per_row", blocks_per_row)?,
                 dim(OP, "cols", cols)?,
+                cuda.sm_count() as i32,
                 cuda.stream,
             )
         },
@@ -738,6 +741,7 @@ pub fn quant_decode_k4_dp4a_multi(
                 xs.f32_const(OP)?,
                 dim(OP, "cols", cols)?,
                 dim(OP, "blocks_per_row", blocks_per_row)?,
+                cuda.sm_count() as i32,
                 cuda.stream,
             )
         },
@@ -2245,6 +2249,7 @@ pub fn quant_decode_table_dp4a_multi(
                 xs.f32_const(OP)?,
                 dim(OP, "cols", cols)?,
                 dim(OP, "blocks_per_row", blocks_per_row)?,
+                cuda.sm_count() as i32,
                 cuda.stream,
             )
         },
@@ -3520,5 +3525,244 @@ mod tests {
             download(&cuda, &neg_q, n_head * head_dim),
             download(&cuda, &want_q, n_head * head_dim)
         );
+    }
+
+    #[test]
+    fn split_k_decode_gemv_matches_exact_across_widths() {
+        let cuda = Cuda::new().expect("cuda device");
+        // Cols >= 2048 (bpr >= 64) triggers W = 2, 4, 8 split-K when rows are
+        // below 2 * sm_count * QD_ROWS_PER_BLOCK; 2245 covers <16 remainder
+        // blocks and a partial final block.
+        for &(rows, cols) in &[(16usize, 2048usize), (64, 2245), (128, 4096), (256, 2048)] {
+            for fmt in [nq4(32), tq(64)] {
+                let case = table_case(&cuda, fmt, rows, cols, rows + cols);
+                let wrong = table_case(&cuda, fmt, rows, cols, rows + cols + 7);
+                let (xq, xs) = quantized_activation(&cuda, cols, case.bpr);
+
+                let mut d_dp4a = cuda.alloc_f32(rows).expect("dp4a");
+                quant_decode_dp4a(
+                    &cuda,
+                    &case.cached_q,
+                    &case.cached_scales,
+                    &xq,
+                    &xs,
+                    &mut d_dp4a,
+                    rows,
+                    case.bpr,
+                    cols,
+                )
+                .expect("dp4a");
+
+                let mut d_table = cuda.alloc_f32(rows).expect("table");
+                quant_decode_table_dp4a_multi(
+                    &cuda,
+                    &mut [QuantTableSegment {
+                        q: &case.q,
+                        scales: &case.scales,
+                        format: fmt,
+                        y: &mut d_table,
+                        rows,
+                    }],
+                    &xq,
+                    &xs,
+                    cols,
+                    case.bpr,
+                )
+                .expect("table dp4a");
+
+                let mut d_wrong = cuda.alloc_f32(rows).expect("wrong");
+                quant_decode_dp4a(
+                    &cuda,
+                    &wrong.cached_q,
+                    &wrong.cached_scales,
+                    &xq,
+                    &xs,
+                    &mut d_wrong,
+                    rows,
+                    case.bpr,
+                    cols,
+                )
+                .expect("wrong dp4a");
+
+                let got_dp4a = download(&cuda, &d_dp4a, rows);
+                let got_table = download(&cuda, &d_table, rows);
+                let got_wrong = download(&cuda, &d_wrong, rows);
+                assert_eq!(
+                    got_table.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    got_dp4a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "split-K {fmt:?} {rows}x{cols} must equal dp4a bit-for-bit"
+                );
+                assert!(
+                    max_abs_diff(&got_dp4a, &got_wrong) > 1e-2,
+                    "split-K discrimination failed for {rows}x{cols}"
+                );
+            }
+
+            // Multi-segment + split_q_gate at W > 1 rows.
+            let x: Vec<f32> = (0..cols)
+                .map(|i| (((i * 19 + 5) % 41) as f32 - 20.0) * 0.04)
+                .collect();
+            let d_x = cuda.alloc_from(&x).expect("x");
+            let bpr = cols.div_ceil(32);
+            let mut d_xq = cuda.alloc_i8(bpr * 32).expect("xq");
+            let mut d_xs = cuda.alloc_f32(bpr).expect("xs");
+            quant_decode_quantize_x(&cuda, &mut d_xq, &mut d_xs, &d_x, cols, bpr).expect("qx");
+
+            let q0: Vec<i8> = (0..rows * bpr * 32)
+                .map(|i| (((i * 7 + 3) % 127) as i32 - 63) as i8)
+                .collect();
+            let s0: Vec<f32> = (0..rows * bpr)
+                .map(|i| 0.02 + ((i * 11) % 19) as f32 * 0.01)
+                .collect();
+            let d_q0 = cuda.alloc_i8(q0.len()).expect("dq0");
+            d_q0.upload_i8(&cuda, &q0).expect("up q0");
+            let d_s0 = cuda.alloc_from(&s0).expect("ds0");
+
+            let mut d_want = cuda.alloc_f32(rows).expect("want");
+            quant_decode_dp4a(
+                &cuda,
+                &d_q0,
+                &d_s0,
+                &d_xq,
+                &d_xs,
+                &mut d_want,
+                rows,
+                bpr,
+                cols,
+            )
+            .expect("single");
+            let mut d_ref = cuda.alloc_f32(rows).expect("exact ref");
+            quant_matvec_int8_blocks(&cuda, &d_q0, &d_s0, &d_x, &mut d_ref, rows, bpr, cols)
+                .expect("exact");
+            let want = download(&cuda, &d_want, rows);
+            let exact = download(&cuda, &d_ref, rows);
+            let max_abs = exact.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+            assert!(
+                max_abs_diff(&want, &exact) / max_abs <= 0.02,
+                "split-K dp4a {rows}x{cols} drifted from exact"
+            );
+
+            // Split Q+gate at half rows.
+            let head_dim = 4usize;
+            let half_rows = rows / 2;
+            let mut want_q = cuda.alloc_f32(half_rows).expect("wq");
+            let mut want_g = cuda.alloc_f32(half_rows).expect("wg");
+            crate::split_fused_q_gate(
+                &cuda,
+                &mut want_q,
+                &mut want_g,
+                &d_want,
+                rows / (2 * head_dim),
+                head_dim,
+            )
+            .expect("split ref");
+            let mut got_q = cuda.alloc_f32(half_rows).expect("gq");
+            let mut got_g = cuda.alloc_f32(half_rows).expect("gg");
+            quant_decode_dp4a_multi_split(
+                &cuda,
+                &mut [QuantSegment {
+                    q: &d_q0,
+                    scales: &d_s0,
+                    y: &mut got_q,
+                    rows,
+                }],
+                Some((&mut got_g, head_dim)),
+                &d_xq,
+                &d_xs,
+                cols,
+                bpr,
+            )
+            .expect("multi split");
+            assert_eq!(
+                download(&cuda, &got_q, half_rows)
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect::<Vec<_>>(),
+                download(&cuda, &want_q, half_rows)
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect::<Vec<_>>(),
+            );
+            assert_eq!(
+                download(&cuda, &got_g, half_rows)
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect::<Vec<_>>(),
+                download(&cuda, &want_g, half_rows)
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect::<Vec<_>>(),
+            );
+
+            // K4 single and multi split-K.
+            let sbpr = bpr.div_ceil(8);
+            let k4_q: Vec<u8> = (0..rows * bpr * 16)
+                .map(|i| (((i * 5 + 1) & 0x0F) << 4 | ((i * 3 + 7) & 0x0F)) as u8)
+                .collect();
+            let k4_sub: Vec<u8> = (0..rows * bpr)
+                .map(|i| ((i * 7 + 1) % 63 + 1) as u8)
+                .collect();
+            let k4_sup: Vec<u16> = (0..rows * sbpr)
+                .map(|i| if i % 3 == 0 { 0x3400 } else { 0x3800 })
+                .collect();
+            let dq_k4 = upload_u8(&cuda, &k4_q);
+            let d_sub = upload_u8(&cuda, &k4_sub);
+            let d_sup = cuda.alloc_f16(k4_sup.len()).expect("sup");
+            let sup_bytes: Vec<u8> = k4_sup.iter().flat_map(|v| v.to_le_bytes()).collect();
+            d_sup.upload_bytes(&cuda, &sup_bytes).expect("up sup");
+
+            let mut d_k4_ref = cuda.alloc_f32(rows).expect("k4 ref");
+            quant_matvec_k4(
+                &cuda,
+                &dq_k4,
+                &d_sup,
+                &d_sub,
+                &d_x,
+                &mut d_k4_ref,
+                rows,
+                bpr,
+                cols,
+            )
+            .expect("exact k4");
+            let mut d_k4_dp4a = cuda.alloc_f32(rows).expect("k4 dp4a");
+            quant_decode_k4_dp4a(
+                &cuda,
+                &dq_k4,
+                &d_sup,
+                &d_sub,
+                &d_xq,
+                &d_xs,
+                &mut d_k4_dp4a,
+                rows,
+                bpr,
+                cols,
+            )
+            .expect("dp4a k4");
+            let mut d_k4_multi = cuda.alloc_f32(rows).expect("k4 multi");
+            quant_decode_k4_dp4a_multi(
+                &cuda,
+                &mut [QuantK4Segment {
+                    q: &dq_k4,
+                    super_scales: &d_sup,
+                    sub_scales: &d_sub,
+                    y: &mut d_k4_multi,
+                    rows,
+                }],
+                &d_xq,
+                &d_xs,
+                cols,
+                bpr,
+            )
+            .expect("multi k4");
+            let k4_ref = download(&cuda, &d_k4_ref, rows);
+            let k4_got = download(&cuda, &d_k4_dp4a, rows);
+            let k4_multi = download(&cuda, &d_k4_multi, rows);
+            let k4_abs = k4_ref.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+            assert!(max_abs_diff(&k4_got, &k4_ref) / k4_abs <= 0.02);
+            assert_eq!(
+                k4_got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                k4_multi.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            );
+        }
     }
 }

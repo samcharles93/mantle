@@ -1076,7 +1076,7 @@ const DECODE_WARPS_PER_BLOCK: usize = 4;
 
 /// Fewest KV positions a split chunk keeps, so the per-chunk partial write and
 /// the reduce pass stay amortised against the scan.
-const DECODE_MIN_CHUNK_POSITIONS: usize = 16;
+const DECODE_MIN_CHUNK_POSITIONS: usize = 32;
 
 /// Decode blocks the kernel keeps resident per SM (`__launch_bounds__` minimum
 /// in `kernels/softmax.cu`). A launch aims for one resident wave.

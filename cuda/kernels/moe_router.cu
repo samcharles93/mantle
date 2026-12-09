@@ -30,6 +30,166 @@ extern "C" {
 // One block per token (grid.x == nTokens). Threads == numExperts (rounded to
 // next pow2, capped at 1024).
 
+__device__ __forceinline__ float mr_warp_max(float val) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, off));
+    }
+    return val;
+}
+
+__device__ __forceinline__ float mr_warp_sum(float val) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_xor_sync(0xffffffffu, val, off);
+    }
+    return val;
+}
+
+__device__ __forceinline__ void mr_warp_argmax(float& bestV, int& bestI) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float vO = __shfl_xor_sync(0xffffffffu, bestV, off);
+        int iO = __shfl_xor_sync(0xffffffffu, bestI, off);
+        if (vO > bestV || (vO == bestV && iO >= 0 && (bestI < 0 || iO < bestI))) {
+            bestV = vO;
+            bestI = iO;
+        }
+    }
+}
+
+// Register-resident 1-warp path when numExperts <= 256 && k <= 16: zero shared
+// memory and zero block barriers. Each lane owns up to 8 experts in registers.
+__global__ void moe_router_warp_f32_kernel(
+    float* __restrict__ raw,
+    const float* __restrict__ bias,
+    int biasLen,
+    int k,
+    float routeScale,
+    float normEps,
+    int scoreMode,
+    int numExperts,
+    int* __restrict__ idxOut,
+    float* __restrict__ weightsOut
+) {
+    const int lane = threadIdx.x;
+    const size_t tok = static_cast<size_t>(blockIdx.x);
+    float* rawTok = raw + tok * static_cast<size_t>(numExperts);
+    int* idxTok = idxOut + tok * static_cast<size_t>(k);
+    float* weightsTok = weightsOut + tok * static_cast<size_t>(k);
+
+    float my_sig[8];
+    float my_sel[8];
+    if (scoreMode == 2) {
+        float localMax = -FLT_MAX;
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            int i = lane + (m << 5);
+            if (i < numExperts) {
+                float v = rawTok[i];
+                my_sig[m] = v;
+                localMax = fmaxf(localMax, v);
+            } else {
+                my_sig[m] = -FLT_MAX;
+            }
+        }
+        const float maxVal = mr_warp_max(localMax);
+        float localSum = 0.0f;
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            int i = lane + (m << 5);
+            if (i < numExperts) {
+                float e = expf(my_sig[m] - maxVal);
+                my_sig[m] = e;
+                localSum += e;
+            } else {
+                my_sig[m] = 0.0f;
+            }
+        }
+        float sumExp = mr_warp_sum(localSum);
+        if (!(sumExp > 0.0f)) sumExp = 1.0f;
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            int i = lane + (m << 5);
+            if (i < numExperts) {
+                float s = my_sig[m] / sumExp;
+                my_sig[m] = s;
+                rawTok[i] = s;
+                float b = (bias != nullptr && i < biasLen) ? bias[i] : 0.0f;
+                my_sel[m] = s + b;
+            } else {
+                my_sig[m] = 0.0f;
+                my_sel[m] = -FLT_MAX;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            int i = lane + (m << 5);
+            if (i < numExperts) {
+                float v = rawTok[i];
+                float s = (scoreMode == 1) ? 1.0f / (1.0f + expf(-v))
+                                           : 1.0f / (1.0f + __expf(-v));
+                my_sig[m] = s;
+                rawTok[i] = s;
+                float b = (bias != nullptr && i < biasLen) ? bias[i] : 0.0f;
+                my_sel[m] = s + b;
+            } else {
+                my_sig[m] = 0.0f;
+                my_sel[m] = -FLT_MAX;
+            }
+        }
+    }
+
+    int slot_idx = -1;
+    float slot_sig = 0.0f;
+    float denom_seq = 0.0f;
+    for (int j = 0; j < k; ++j) {
+        float bestV = -FLT_MAX;
+        int bestI = -1;
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            int i = lane + (m << 5);
+            if (i < numExperts) {
+                float v = my_sel[m];
+                if (v > bestV || (v == bestV && (bestI < 0 || i < bestI))) {
+                    bestV = v;
+                    bestI = i;
+                }
+            }
+        }
+        mr_warp_argmax(bestV, bestI);
+        int chosen = bestI;
+        bool valid = (chosen >= 0 && chosen < numExperts);
+        int owner = valid ? (chosen & 31) : 0;
+        int slot_m = valid ? (chosen >> 5) : 0;
+        float chosen_sig = valid ? __shfl_sync(0xffffffffu, my_sig[slot_m], owner) : 0.0f;
+        if (valid && lane == owner) {
+            my_sel[slot_m] = -FLT_MAX;
+        }
+        if (lane == 0 && valid) {
+            denom_seq += chosen_sig;
+        }
+        if (lane == j) {
+            slot_idx = chosen;
+            slot_sig = chosen_sig;
+        }
+    }
+
+    float denom = __shfl_sync(0xffffffffu, denom_seq, 0);
+    if (denom + normEps == 0.0f) {
+        denom = 1.0f;
+    } else {
+        denom += normEps;
+    }
+    if (lane < k) {
+        idxTok[lane] = slot_idx;
+        weightsTok[lane] = (slot_idx < 0 || slot_idx >= numExperts)
+                               ? 0.0f
+                               : (slot_sig / denom) * routeScale;
+    }
+}
+
 __global__ void moe_router_f32_kernel(
     float* __restrict__ raw,
     const float* __restrict__ bias,
@@ -65,16 +225,20 @@ __global__ void moe_router_f32_kernel(
         for (int i = tid; i < numExperts; i += blockDim.x) {
             localMax = fmaxf(localMax, rawTok[i]);
         }
-        redVal[tid] = localMax;
+        localMax = mr_warp_max(localMax);
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const int nWarps = blockDim.x >> 5;
+        if (lane == 0) redVal[warp] = localMax;
         __syncthreads();
-        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-            if (tid < s) {
-                redVal[tid] = fmaxf(redVal[tid], redVal[tid + s]);
-            }
-            __syncthreads();
+        float maxVal = -FLT_MAX;
+        if (warp == 0) {
+            float v = (lane < nWarps) ? redVal[lane] : -FLT_MAX;
+            maxVal = mr_warp_max(v);
+            if (lane == 0) redVal[0] = maxVal;
         }
-        float maxVal = redVal[0];
         __syncthreads();
+        maxVal = redVal[0];
 
         float localSum = 0.0f;
         for (int i = tid; i < numExperts; i += blockDim.x) {
@@ -82,15 +246,16 @@ __global__ void moe_router_f32_kernel(
             sig[i] = e;
             localSum += e;
         }
-        redVal[tid] = localSum;
+        localSum = mr_warp_sum(localSum);
+        if (lane == 0) redVal[warp] = localSum;
         __syncthreads();
-        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-            if (tid < s) {
-                redVal[tid] += redVal[tid + s];
-            }
-            __syncthreads();
+        if (warp == 0) {
+            float v = (lane < nWarps) ? redVal[lane] : 0.0f;
+            v = mr_warp_sum(v);
+            if (lane == 0) redVal[0] = (v > 0.0f) ? v : 1.0f;
         }
-        float sumExp = (redVal[0] > 0.0f) ? redVal[0] : 1.0f;
+        __syncthreads();
+        float sumExp = redVal[0];
         for (int i = tid; i < numExperts; i += blockDim.x) {
             float s = sig[i] / sumExp;
             sig[i] = s;
@@ -115,6 +280,9 @@ __global__ void moe_router_f32_kernel(
     __syncthreads();
 
     // Phase 2: iterative top-K argmax with lower-index tiebreak.
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nWarps = blockDim.x >> 5;
     for (int j = 0; j < k; ++j) {
         // Each thread scans its strided slice; track local best (max value, lowest index).
         float bestV = -FLT_MAX;
@@ -126,31 +294,22 @@ __global__ void moe_router_f32_kernel(
                 bestI = i;
             }
         }
-        redVal[tid] = bestV;
-        redIdx[tid] = bestI;
+        mr_warp_argmax(bestV, bestI);
+        if (lane == 0) {
+            redVal[warp] = bestV;
+            redIdx[warp] = bestI;
+        }
         __syncthreads();
 
-        // Tree reduction: max value with lower-index tiebreak.
-        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-            if (tid < s) {
-                float vR = redVal[tid + s];
-                int   iR = redIdx[tid + s];
-                float vL = redVal[tid];
-                int   iL = redIdx[tid];
-                bool takeR = (vR > vL) || (vR == vL && iR >= 0 && (iL < 0 || iR < iL));
-                if (takeR) {
-                    redVal[tid] = vR;
-                    redIdx[tid] = iR;
+        if (warp == 0) {
+            float wV = (lane < nWarps) ? redVal[lane] : -FLT_MAX;
+            int wI = (lane < nWarps) ? redIdx[lane] : -1;
+            mr_warp_argmax(wV, wI);
+            if (lane == 0) {
+                idxTok[j] = wI;
+                if (wI >= 0 && wI < numExperts) {
+                    sel[wI] = -FLT_MAX;
                 }
-            }
-            __syncthreads();
-        }
-
-        if (tid == 0) {
-            int chosen = redIdx[0];
-            idxTok[j] = chosen;
-            if (chosen >= 0 && chosen < numExperts) {
-                sel[chosen] = -FLT_MAX;
             }
         }
         __syncthreads();
@@ -209,6 +368,11 @@ int mantleCudaMoERouterBatchF32(
     }
     if (scoreMode != 0 && scoreMode != 1 && scoreMode != 2) {
         return cudaErrorInvalidValue;
+    }
+    if (numExperts <= 256 && k <= 16) {
+        moe_router_warp_f32_kernel<<<static_cast<unsigned>(nTokens), 32, 0, stream>>>(
+            raw, bias, biasLen, k, routeScale, normEps, scoreMode, numExperts, idxOut, weightsOut);
+        return cudaGetLastError();
     }
     int blockSize = nextPow2(numExperts);
     if (blockSize > 1024) blockSize = 1024;

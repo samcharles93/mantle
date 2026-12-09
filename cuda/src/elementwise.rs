@@ -1389,6 +1389,163 @@ pub fn mul_sigmoid_quant(
     )
 }
 
+/// Fuses `rms0(input)`, `rms0(message[msg_offset..])`, and `w_down` into
+/// `out_rank[..rank]` in one launch for dense `F32` / `BF16` weights.
+pub fn message_gate_down(
+    cuda: &Cuda,
+    out_rank: &mut DeviceBuffer,
+    input: &DeviceBuffer,
+    message: &DeviceBuffer,
+    message_offset: usize,
+    w_down: &DeviceBuffer,
+    eps: f32,
+    hidden: usize,
+    rank: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaMessageGateDown";
+    let msg_end = message_offset
+        .checked_add(hidden)
+        .ok_or_else(|| CudaError::invalid(OP, "message_offset + hidden overflows"))?;
+    let w_elems = rank
+        .checked_mul(2 * hidden)
+        .ok_or_else(|| CudaError::invalid(OP, "rank * 2 * hidden overflows"))?;
+    out_rank.require_len(rank, OP)?;
+    input.require_len(hidden, OP)?;
+    message.require_len(msg_end, OP)?;
+    if w_down.len() < w_elems {
+        return Err(CudaError::invalid(
+            OP,
+            format!("w_down must hold {w_elems} elements"),
+        ));
+    }
+    let out_ptr = out_rank.f32_ptr(OP)?;
+    let in_ptr = input.f32_const(OP)?;
+    let msg_ptr = message.f32_const(OP)?;
+    let hidden_c = dim(OP, "hidden", hidden)?;
+    let rank_c = dim(OP, "rank", rank)?;
+    // SAFETY: all input/weight lengths and offsets were verified above.
+    check(
+        unsafe {
+            match w_down.dtype() {
+                DType::F32 => ffi::mantleCudaMessageGateDownF32(
+                    out_ptr,
+                    in_ptr,
+                    msg_ptr,
+                    message_offset as i64,
+                    w_down.f32_const(OP)?,
+                    eps,
+                    hidden_c,
+                    rank_c,
+                    cuda.stream,
+                ),
+                DType::BF16 => ffi::mantleCudaMessageGateDownBF16(
+                    out_ptr,
+                    in_ptr,
+                    msg_ptr,
+                    message_offset as i64,
+                    w_down.typed_ptr(DType::BF16, OP)?.cast(),
+                    eps,
+                    hidden_c,
+                    rank_c,
+                    cuda.stream,
+                ),
+                other => {
+                    return Err(CudaError::invalid(
+                        OP,
+                        format!("unsupported w_down dtype {other:?}"),
+                    ));
+                }
+            }
+        },
+        OP,
+    )
+}
+
+/// Fuses `forget = w_forget * rank_in`, `gain = w_gain * rank_in`, and
+/// `input = (1 - tanh(forget)) * input + tanh(gain) * message[msg_offset..]`
+/// into one launch (`rank <= 256`, matching `F32` / `BF16` weights).
+pub fn message_gate_up_blend(
+    cuda: &Cuda,
+    input: &mut DeviceBuffer,
+    message: &DeviceBuffer,
+    message_offset: usize,
+    rank_in: &DeviceBuffer,
+    w_forget: &DeviceBuffer,
+    w_gain: &DeviceBuffer,
+    hidden: usize,
+    rank: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaMessageGateUpBlend";
+    if rank == 0 || rank > 256 {
+        return Err(CudaError::invalid(
+            OP,
+            format!("rank {rank} must be in 1..=256"),
+        ));
+    }
+    if w_forget.dtype() != w_gain.dtype() {
+        return Err(CudaError::invalid(
+            OP,
+            "w_forget and w_gain must share a dtype",
+        ));
+    }
+    let msg_end = message_offset
+        .checked_add(hidden)
+        .ok_or_else(|| CudaError::invalid(OP, "message_offset + hidden overflows"))?;
+    let w_elems = hidden
+        .checked_mul(rank)
+        .ok_or_else(|| CudaError::invalid(OP, "hidden * rank overflows"))?;
+    input.require_len(hidden, OP)?;
+    message.require_len(msg_end, OP)?;
+    rank_in.require_len(rank, OP)?;
+    if w_forget.len() < w_elems || w_gain.len() < w_elems {
+        return Err(CudaError::invalid(
+            OP,
+            format!("weights must hold {w_elems} elements"),
+        ));
+    }
+    let in_ptr = input.f32_ptr(OP)?;
+    let msg_ptr = message.f32_const(OP)?;
+    let rank_ptr = rank_in.f32_const(OP)?;
+    let hidden_c = dim(OP, "hidden", hidden)?;
+    let rank_c = dim(OP, "rank", rank)?;
+    // SAFETY: input, message, rank vector, and weight matrices cover the checked dimensions.
+    check(
+        unsafe {
+            match w_forget.dtype() {
+                DType::F32 => ffi::mantleCudaMessageGateUpBlendF32(
+                    in_ptr,
+                    msg_ptr,
+                    message_offset as i64,
+                    rank_ptr,
+                    w_forget.f32_const(OP)?,
+                    w_gain.f32_const(OP)?,
+                    hidden_c,
+                    rank_c,
+                    cuda.stream,
+                ),
+                DType::BF16 => ffi::mantleCudaMessageGateUpBlendBF16(
+                    in_ptr,
+                    msg_ptr,
+                    message_offset as i64,
+                    rank_ptr,
+                    w_forget.typed_ptr(DType::BF16, OP)?.cast(),
+                    w_gain.typed_ptr(DType::BF16, OP)?.cast(),
+                    hidden_c,
+                    rank_c,
+                    cuda.stream,
+                ),
+                other => {
+                    return Err(CudaError::invalid(
+                        OP,
+                        format!("unsupported gate dtype {other:?}"),
+                    ));
+                }
+            }
+        },
+        OP,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1546,6 +1703,374 @@ mod tests {
                     assert_quant_matches_reference(&cuda, &d_out, &d_xq, &d_xs, total);
                 }
             }
+        }
+    }
+
+    fn bf16_round_to_f32(v: f32) -> (u16, f32) {
+        let bits = (v.to_bits() >> 16) as u16;
+        (bits, f32::from_bits(u32::from(bits) << 16))
+    }
+
+    #[test]
+    fn message_gate_down_and_up_blend_match_unfused() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let blas = crate::Blas::new(&cuda).expect("blas");
+        let eps = 1e-6f32;
+        for hidden in [256usize, 2048usize] {
+            let rank = 64usize;
+            let slots = 3usize;
+            let msg_slot = 1usize;
+            let msg_offset = msg_slot * hidden;
+
+            let input_v = pattern(hidden, 11, 0.04);
+            let msg_v = pattern(slots * hidden, 12, 0.05);
+            let w_down_f32 = pattern(rank * 2 * hidden, 13, 0.02);
+            let w_forget_f32 = pattern(hidden * rank, 14, 0.03);
+            let w_gain_f32 = pattern(hidden * rank, 15, 0.03);
+
+            // 1. F32 path
+            let d_in = cuda.alloc_from(&input_v).expect("in");
+            let d_msg = cuda.alloc_from(&msg_v).expect("msg");
+            let d_wd = cuda.alloc_from(&w_down_f32).expect("wd");
+            let d_wf = cuda.alloc_from(&w_forget_f32).expect("wf");
+            let d_wg = cuda.alloc_from(&w_gain_f32).expect("wg");
+
+            let mut d_concat = cuda.alloc_f32(2 * hidden).expect("concat");
+            crate::rms0_concat_pair(
+                &cuda,
+                &mut d_concat,
+                &d_in,
+                &d_msg,
+                msg_offset,
+                eps,
+                hidden,
+                1,
+            )
+            .expect("rms0");
+            let mut d_ref_rank = cuda.alloc_f32(rank).expect("ref rank");
+            blas.matvec_f32(
+                &mut d_ref_rank,
+                &d_wd,
+                &d_concat,
+                rank,
+                2 * hidden,
+                2 * hidden,
+            )
+            .expect("blas down");
+            let mut d_ref_f = cuda.alloc_f32(hidden).expect("ref f");
+            let mut d_ref_g = cuda.alloc_f32(hidden).expect("ref g");
+            blas.matvec_f32(&mut d_ref_f, &d_wf, &d_ref_rank, hidden, rank, rank)
+                .expect("blas f");
+            blas.matvec_f32(&mut d_ref_g, &d_wg, &d_ref_rank, hidden, rank, rank)
+                .expect("blas g");
+            let mut d_ref_out = cuda.alloc_from(&input_v).expect("ref out");
+            crate::tanh_gated_blend_in_place(
+                &cuda,
+                &mut d_ref_out,
+                &d_msg,
+                msg_offset,
+                &d_ref_f,
+                &d_ref_g,
+                hidden,
+            )
+            .expect("blend");
+
+            let mut d_got_rank = cuda.alloc_f32(rank).expect("got rank");
+            message_gate_down(
+                &cuda,
+                &mut d_got_rank,
+                &d_in,
+                &d_msg,
+                msg_offset,
+                &d_wd,
+                eps,
+                hidden,
+                rank,
+            )
+            .expect("fused down");
+            let mut d_got_out = cuda.alloc_from(&input_v).expect("got out");
+            message_gate_up_blend(
+                &cuda,
+                &mut d_got_out,
+                &d_msg,
+                msg_offset,
+                &d_got_rank,
+                &d_wf,
+                &d_wg,
+                hidden,
+                rank,
+            )
+            .expect("fused up blend");
+
+            let rel_err = |a: &[f32], b: &[f32]| {
+                let err = a
+                    .iter()
+                    .zip(b)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                let mag = b.iter().fold(1.0f32, |m, y| m.max(y.abs()));
+                err / mag
+            };
+
+            let mut got_r = vec![0.0f32; rank];
+            let mut want_r = vec![0.0f32; rank];
+            d_got_rank.download(&cuda, &mut got_r).expect("dl gr");
+            d_ref_rank.download(&cuda, &mut want_r).expect("dl wr");
+            let err_r = rel_err(&got_r, &want_r);
+            assert!(err_r < 1e-5, "F32 down hidden={hidden}: rel_err={err_r}");
+
+            let mut got_o = vec![0.0f32; hidden];
+            let mut want_o = vec![0.0f32; hidden];
+            d_got_out.download(&cuda, &mut got_o).expect("dl go");
+            d_ref_out.download(&cuda, &mut want_o).expect("dl wo");
+            let err_o = rel_err(&got_o, &want_o);
+            assert!(
+                err_o < 1e-5,
+                "F32 up blend hidden={hidden}: rel_err={err_o}"
+            );
+
+            // Wrong-input check.
+            let neg_msg: Vec<f32> = msg_v.iter().map(|v| -v).collect();
+            let d_nmsg = cuda.alloc_from(&neg_msg).expect("nmsg");
+            let mut d_bad_out = cuda.alloc_from(&input_v).expect("bad out");
+            message_gate_up_blend(
+                &cuda,
+                &mut d_bad_out,
+                &d_nmsg,
+                msg_offset,
+                &d_got_rank,
+                &d_wf,
+                &d_wg,
+                hidden,
+                rank,
+            )
+            .expect("bad blend");
+            let mut bad_o = vec![0.0f32; hidden];
+            d_bad_out.download(&cuda, &mut bad_o).expect("dl bad");
+            assert!(
+                got_o
+                    .iter()
+                    .zip(&bad_o)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max)
+                    > 1e-2
+            );
+
+            // 2. BF16 path against truncated-to-f32 weights on cuBLAS.
+            let upload_bf16 = |src: &[f32]| -> (DeviceBuffer, DeviceBuffer) {
+                let mut u16_v = Vec::with_capacity(src.len());
+                let mut f32_v = Vec::with_capacity(src.len());
+                for &v in src {
+                    let (b, f) = bf16_round_to_f32(v);
+                    u16_v.push(b);
+                    f32_v.push(f);
+                }
+                let d_b = cuda.alloc_bf16(src.len()).expect("alloc bf16");
+                let bytes: Vec<u8> = u16_v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                d_b.upload_bytes(&cuda, &bytes).expect("up bf16");
+                let d_f = cuda.alloc_from(&f32_v).expect("alloc f");
+                (d_b, d_f)
+            };
+            let (d_wd_b, d_wd_bf) = upload_bf16(&w_down_f32);
+            let (d_wf_b, d_wf_bf) = upload_bf16(&w_forget_f32);
+            let (d_wg_b, d_wg_bf) = upload_bf16(&w_gain_f32);
+
+            let mut d_ref_rb = cuda.alloc_f32(rank).expect("rr b");
+            blas.matvec_f32(
+                &mut d_ref_rb,
+                &d_wd_bf,
+                &d_concat,
+                rank,
+                2 * hidden,
+                2 * hidden,
+            )
+            .expect("blas bf down");
+            let mut d_got_rb = cuda.alloc_f32(rank).expect("gr b");
+            message_gate_down(
+                &cuda,
+                &mut d_got_rb,
+                &d_in,
+                &d_msg,
+                msg_offset,
+                &d_wd_b,
+                eps,
+                hidden,
+                rank,
+            )
+            .expect("fused bf down");
+            d_got_rb.download(&cuda, &mut got_r).expect("dl grb");
+            d_ref_rb.download(&cuda, &mut want_r).expect("dl wrb");
+            let err_rb = rel_err(&got_r, &want_r);
+            assert!(err_rb < 1e-5, "BF16 down hidden={hidden}: rel_err={err_rb}");
+
+            blas.matvec_f32(&mut d_ref_f, &d_wf_bf, &d_ref_rb, hidden, rank, rank)
+                .expect("blas bf f");
+            blas.matvec_f32(&mut d_ref_g, &d_wg_bf, &d_ref_rb, hidden, rank, rank)
+                .expect("blas bf g");
+            let mut d_ref_ob = cuda.alloc_from(&input_v).expect("ref ob");
+            crate::tanh_gated_blend_in_place(
+                &cuda,
+                &mut d_ref_ob,
+                &d_msg,
+                msg_offset,
+                &d_ref_f,
+                &d_ref_g,
+                hidden,
+            )
+            .expect("blend bf");
+            let mut d_got_ob = cuda.alloc_from(&input_v).expect("got ob");
+            message_gate_up_blend(
+                &cuda,
+                &mut d_got_ob,
+                &d_msg,
+                msg_offset,
+                &d_got_rb,
+                &d_wf_b,
+                &d_wg_b,
+                hidden,
+                rank,
+            )
+            .expect("fused bf up");
+            d_got_ob.download(&cuda, &mut got_o).expect("dl gob");
+            d_ref_ob.download(&cuda, &mut want_o).expect("dl wob");
+            let err_ob = rel_err(&got_o, &want_o);
+            assert!(
+                err_ob < 1e-5,
+                "BF16 up blend hidden={hidden}: rel_err={err_ob}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_residual_multi_parallel_and_aligned_variants_match_cpu() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let eps = 1e-6f32;
+        for &(rows, n_queries, hidden, n_tokens) in &[
+            (1usize, 1usize, 64usize, 1usize),
+            (3, 3, 65, 2),
+            (8, 4, 2048, 2),
+            (16, 3, 2048, 1),
+        ] {
+            let stack_stride = n_tokens * hidden;
+            let out_stride = n_tokens * hidden;
+            let cur = pattern(n_tokens * hidden, 21, 0.08);
+            let stack = if rows > 1 {
+                pattern((rows - 1) * stack_stride, 22, 0.08)
+            } else {
+                Vec::new()
+            };
+            let queries = pattern(n_queries * hidden, 23, 0.12);
+
+            let mut cpu_outs = vec![0.0f32; n_queries * out_stride];
+            let scale = 1.0f64 / (hidden as f64).sqrt();
+            for t in 0..n_tokens {
+                let mut norm_rows = vec![vec![0.0f64; hidden]; rows];
+                let mut scores = vec![vec![0.0f64; rows]; n_queries];
+                for r in 0..rows {
+                    let row = if r < rows - 1 {
+                        &stack[r * stack_stride + t * hidden..r * stack_stride + (t + 1) * hidden]
+                    } else {
+                        &cur[t * hidden..(t + 1) * hidden]
+                    };
+                    let mean_sq = row
+                        .iter()
+                        .map(|&v| f64::from(v) * f64::from(v))
+                        .sum::<f64>()
+                        / hidden as f64;
+                    let ir = 1.0f64 / (mean_sq + f64::from(eps)).sqrt();
+                    for i in 0..hidden {
+                        norm_rows[r][i] = f64::from(row[i]) * ir;
+                    }
+                    for q in 0..n_queries {
+                        let dot: f64 = (0..hidden)
+                            .map(|i| norm_rows[r][i] * f64::from(queries[q * hidden + i]))
+                            .sum();
+                        scores[q][r] = dot * scale;
+                    }
+                }
+                for q in 0..n_queries {
+                    let mx = scores[q].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let exps: Vec<f64> = scores[q].iter().map(|s| (s - mx).exp()).collect();
+                    let sum: f64 = exps.iter().sum();
+                    for i in 0..hidden {
+                        cpu_outs[q * out_stride + t * hidden + i] = (0..rows)
+                            .map(|r| (exps[r] / sum) * norm_rows[r][i])
+                            .sum::<f64>()
+                            as f32;
+                    }
+                }
+            }
+
+            let d_cur = cuda.alloc_from(&cur).expect("cur");
+            let d_stack = (rows > 1).then(|| cuda.alloc_from(&stack).expect("stack"));
+            let d_q = cuda.alloc_from(&queries).expect("q");
+            let mut d_outs = cuda.alloc_f32(n_queries * out_stride).expect("outs");
+            block_residual_multi(
+                &cuda,
+                d_stack.as_ref(),
+                &d_cur,
+                &d_q,
+                &mut d_outs,
+                eps,
+                rows,
+                n_queries,
+                n_tokens,
+                hidden,
+                stack_stride,
+                out_stride,
+            )
+            .expect("block_residual_multi");
+            let mut gpu_outs = vec![0.0f32; n_queries * out_stride];
+            d_outs.download(&cuda, &mut gpu_outs).expect("dl outs");
+            let max_err = gpu_outs
+                .iter()
+                .zip(&cpu_outs)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_abs = cpu_outs.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+            assert!(
+                max_err / max_abs < 1e-5,
+                "rows={rows} q={n_queries} h={hidden} tok={n_tokens}: rel_err={}",
+                max_err / max_abs
+            );
+
+            // Wrong-input discrimination: negating `cur` and `stack` negates output.
+            let neg_cur: Vec<f32> = cur.iter().map(|v| -v).collect();
+            let d_ncur = cuda.alloc_from(&neg_cur).expect("ncur");
+            let d_nstack = (rows > 1).then(|| {
+                let neg_stack: Vec<f32> = stack.iter().map(|v| -v).collect();
+                cuda.alloc_from(&neg_stack).expect("nstack")
+            });
+            let mut d_bad = cuda.alloc_f32(n_queries * out_stride).expect("bad");
+            block_residual_multi(
+                &cuda,
+                d_nstack.as_ref(),
+                &d_ncur,
+                &d_q,
+                &mut d_bad,
+                eps,
+                rows,
+                n_queries,
+                n_tokens,
+                hidden,
+                stack_stride,
+                out_stride,
+            )
+            .expect("bad");
+            let mut bad = vec![0.0f32; n_queries * out_stride];
+            d_bad.download(&cuda, &mut bad).expect("dl bad");
+            assert!(
+                gpu_outs
+                    .iter()
+                    .zip(&bad)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max)
+                    > 1e-2
+            );
         }
     }
 }
