@@ -1115,3 +1115,113 @@ fn batched_native_moe_prefill_matches_per_token_for_nvfp4_and_mxfp8() {
         );
     }
 }
+
+#[test]
+fn native_moe_graph_replay_matches_direct_for_nvfp4_and_mxfp8() {
+    if Cuda::new().is_err() {
+        eprintln!("skip: no CUDA device");
+        return;
+    }
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let dir = TempDir::new("mantle-native-moe-graphs");
+
+    for format in [ExpertFormat::NvFp4, ExpertFormat::MxFp8] {
+        let dst = dir.path().join(format!("inkling_graph_{format:?}.mcf"));
+        rewrite_inkling_native_experts(&fixture(), &dst, format);
+
+        let decode_native = |graph_replay: bool| {
+            let opts = DeviceOptions {
+                max_context: 64,
+                loop_passes: Some(3),
+                moe_placement: Some(MoePlacement::DeviceOnly),
+                graph_replay,
+                ..DeviceOptions::default()
+            };
+            let cuda = Cuda::new().expect("cuda");
+            let mut model = DeviceModel::load(cuda, &dst, &opts).expect("load native inkling");
+            assert_eq!(model.residency().host_weight_bytes, 0);
+
+            let mut outputs = Vec::with_capacity(PROMPT.len() + 8);
+            let mut chosen = Vec::with_capacity(6);
+            let mut logits = Vec::new();
+            for &tok in &PROMPT {
+                logits = model.forward_token(tok).expect("prompt forward");
+                outputs.push(logits.clone());
+            }
+            for _ in 0..6 {
+                let next = mantle_testkit::argmax(&logits) as u32;
+                chosen.push(next);
+                logits = model.forward_token(next).expect("greedy forward");
+                outputs.push(logits.clone());
+            }
+            model.reset().expect("reset");
+            for &tok in &PROMPT[..2] {
+                outputs.push(model.forward_token(tok).expect("post-reset forward"));
+            }
+            (outputs, chosen, model.graph_stats().clone())
+        };
+
+        let (on_out, on_toks, on_stats) = decode_native(true);
+        let (off_out, off_toks, off_stats) = decode_native(false);
+
+        assert!(
+            on_stats.fallback_reasons.is_empty(),
+            "inkling {format:?}: unexpected graph fallback: {:?}",
+            on_stats.fallback_reasons
+        );
+        assert!(
+            on_stats.graph_launches > 0,
+            "inkling {format:?}: expected graph launches > 0, got {on_stats:?}"
+        );
+        assert!(
+            on_stats.graph_launches > on_stats.direct_launches,
+            "inkling {format:?}: expected graph replay to exceed warm-ups: {on_stats:?}"
+        );
+        assert_eq!(
+            off_stats.graph_launches, 0,
+            "inkling {format:?}: graph_replay=false launched graphs: {off_stats:?}"
+        );
+        assert!(
+            off_stats.direct_launches > 0,
+            "inkling {format:?}: graph_replay=false recorded no direct launches: {off_stats:?}"
+        );
+        assert!(
+            off_stats.fallback_reasons.is_empty(),
+            "inkling {format:?}: graph_replay=false fallback reasons: {:?}",
+            off_stats.fallback_reasons
+        );
+        assert_eq!(
+            on_toks, off_toks,
+            "inkling {format:?}: greedy token mismatch"
+        );
+
+        let mut max_abs = 0.0f32;
+        let mut wrong_tok = f32::INFINITY;
+        for step in 0..on_out.len() {
+            max_abs = max_abs.max(mantle_testkit::max_abs_diff_checked(
+                &on_out[step],
+                &off_out[step],
+                "native graph logits",
+            ));
+            if let Some(other) = off_out.get(step + 1) {
+                wrong_tok = wrong_tok.min(mantle_testkit::max_abs_diff_checked(
+                    &on_out[step],
+                    other,
+                    "wrong token",
+                ));
+            }
+        }
+        eprintln!(
+            "inkling {format:?} graph replay: graph_launches={}, direct_launches={}, max_abs_diff={max_abs:.2e}, wrong_token_diff={wrong_tok:.2e}",
+            on_stats.graph_launches, on_stats.direct_launches
+        );
+        assert!(
+            max_abs < 1e-5,
+            "inkling {format:?}: graph_replay vs direct max_abs_diff {max_abs:.2e}"
+        );
+        assert!(
+            wrong_tok > 100.0 * max_abs.max(1e-6),
+            "inkling {format:?}: insufficient discrimination ({max_abs:.2e} vs {wrong_tok:.2e})"
+        );
+    }
+}

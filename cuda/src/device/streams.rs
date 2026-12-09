@@ -6,10 +6,10 @@ use mantle_engine::runtime::{HeadInput, Instance, NgramEmbedding, Residual, Stre
 
 use super::prefill::{Gemm, GemmScratch};
 use super::{
-    Blas, Cuda, DeviceBuffer, DeviceError, DeviceFfn, DeviceLayer, Int8Decode, PhaseScope,
-    Resident, Scratch, WeightCache, check_weight_shape, host_embedding_row, matvec_selected,
-    require_device_embedding, require_device_weight, run_attention, run_delta_net, run_ffn,
-    run_shortconv, shape, unsupported, upload_values, upload_weight,
+    Blas, Cuda, DeviceBuffer, DeviceError, DeviceFfn, DeviceLayer, GraphCache, Int8Decode,
+    PhaseScope, Resident, Scratch, WeightCache, check_weight_shape, host_embedding_row,
+    matvec_selected, require_device_embedding, require_device_weight, run_attention, run_delta_net,
+    run_ffn, run_shortconv, shape, unsupported, upload_values, upload_weight,
 };
 use crate::nvtx::{self, nvtx_range};
 use crate::profile::{Op, span};
@@ -821,6 +821,7 @@ pub(super) fn run_stream_decoder_layers(
     final_logit_softcap: f32,
     attn_logit_softcap: f32,
     int8_decode: Int8Decode,
+    graphs: &mut GraphCache,
     mut taps: Option<&mut Vec<Vec<f32>>>,
 ) -> Result<(), DeviceError> {
     let streams = head_mixer.streams;
@@ -955,13 +956,30 @@ pub(super) fn run_stream_decoder_layers(
                 ran_routed = true;
             }
             DeviceFfn::DeviceRouted(routed) => {
-                routed.run(cuda, blas, int8_decode, &scratch.norm, &mut scratch.proj)?;
+                routed.run_graphed(
+                    cuda,
+                    blas,
+                    int8_decode,
+                    index,
+                    &scratch.norm,
+                    &mut scratch.proj,
+                    Some(graphs),
+                )?;
                 ran_routed = true;
             }
             DeviceFfn::Dense(_) => {}
         }
         if !ran_routed {
-            run_ffn(cuda, blas, scratch, layer, hidden, int8_decode, None, None)?;
+            run_ffn(
+                cuda,
+                blas,
+                scratch,
+                layer,
+                hidden,
+                int8_decode,
+                None,
+                Some(graphs),
+            )?;
         }
 
         let ss = scratch

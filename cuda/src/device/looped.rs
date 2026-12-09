@@ -18,10 +18,11 @@ use super::cost;
 use super::prefill::{Gemm, GemmScratch, PrefillStats};
 use super::{
     DeviceAttention, DeviceError, DeviceFfn, DeviceKv, DeviceKvStorage, DeviceKvType, DeviceLayer,
-    DeviceModel, Int8Decode, MoeBatchScratch, PhaseScope, Resident, ResidentLayout, Scratch,
-    WeightCache, account_weight, allocate_kv, branch_scale, check_weight_shape, host_embedding_row,
-    layer_head_count, matvec_selected, require_device_weight, routed_activation, run_ffn, shape,
-    unsupported, upload_router_and_bias, upload_values, upload_weight,
+    DeviceModel, GraphCache, Int8Decode, MoeBatchScratch, PhaseScope, Resident, ResidentLayout,
+    Scratch, WeightCache, account_weight, allocate_kv, branch_scale, check_weight_shape,
+    host_embedding_row, layer_head_count, matvec_selected, require_device_weight,
+    routed_activation, run_ffn, shape, unsupported, upload_router_and_bias, upload_values,
+    upload_weight,
 };
 use crate::moe::{
     NativeExpertWeights, NativeRoutedBatchScratch, RoutedActivation, RoutedScratch, routed_ffn,
@@ -223,6 +224,10 @@ impl NativeRoutedFfn {
             activation,
             scratch,
         })
+    }
+
+    pub(super) fn router_address(&self) -> usize {
+        self.router.address()
     }
 
     pub(super) fn byte_len(&self) -> usize {
@@ -1530,6 +1535,7 @@ impl DeviceModel {
         mut taps: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<(), DeviceError> {
         let DeviceModel {
+            graphs,
             blas,
             cuda,
             layers,
@@ -1587,6 +1593,7 @@ impl DeviceModel {
                 &mut looped.visits[index][0],
                 &mut looped.scratch,
                 scratch,
+                graphs,
                 index,
                 position,
                 eps,
@@ -1623,6 +1630,7 @@ impl DeviceModel {
                     &mut looped.visits[index][0],
                     &mut looped.scratch,
                     scratch,
+                    graphs,
                     index,
                     position,
                     eps,
@@ -1694,6 +1702,7 @@ impl DeviceModel {
                         &mut looped.visits[index][pass],
                         &mut looped.scratch,
                         scratch,
+                        graphs,
                         index,
                         position,
                         eps,
@@ -1740,6 +1749,7 @@ impl DeviceModel {
                 &mut looped.visits[index][0],
                 &mut looped.scratch,
                 scratch,
+                graphs,
                 index,
                 position,
                 eps,
@@ -1848,6 +1858,7 @@ fn run_looped_layer(
     visit: &mut DeviceVisitState,
     ls: &mut LoopedScratch,
     scratch: &mut Scratch,
+    graphs: &mut GraphCache,
     index: usize,
     position: usize,
     eps: f32,
@@ -2356,14 +2367,22 @@ fn run_looped_layer(
                 Cost::traffic(0),
                 "L{index} routed_ffn [1 row]"
             );
-            routed.run(cuda, blas, mode, &ls.mlp_normed, &mut scratch.proj)?;
+            routed.run_graphed(
+                cuda,
+                blas,
+                mode,
+                index,
+                &ls.mlp_normed,
+                &mut scratch.proj,
+                Some(graphs),
+            )?;
             ran_routed = true;
         }
         DeviceFfn::Dense(_) => {}
     }
     if !ran_routed {
         copy_d2d(cuda, &scratch.norm, 0, &ls.mlp_normed, 0, hidden)?;
-        run_ffn(cuda, blas, scratch, layer, hidden, mode, None, None)?;
+        run_ffn(cuda, blas, scratch, layer, hidden, mode, None, Some(graphs))?;
     }
     drop(_p);
 

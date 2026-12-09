@@ -602,3 +602,154 @@ fn batched_table_moe_prefill_matches_per_token_decode_across_variants() {
         );
     }
 }
+
+#[test]
+fn table_moe_graph_replay_matches_direct_across_decoders() {
+    if Cuda::new().is_err() {
+        eprintln!("skip: no CUDA device");
+        return;
+    }
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let dir = TempDir::new("mantle-table-moe-graphs");
+
+    let cases = [
+        (
+            "minicpm5 standard+shared",
+            "minicpm5_moe/tiny-model/tiny.mcf",
+            None,
+        ),
+        (
+            "qwen4 streams+gated-shared",
+            "qwen4_moe/tiny-model/tiny.mcf",
+            None,
+        ),
+        (
+            "inkling looped-3",
+            "inkling/tiny-model/tiny.mcf",
+            Some(3usize),
+        ),
+    ];
+
+    for (idx, (label, rel_oracle, loop_passes)) in cases.iter().enumerate() {
+        let nq_path = dir.path().join(format!("graph_case_{idx}.mcf"));
+        quantize_routed_experts_nq4(&oracle_path(rel_oracle), &nq_path);
+
+        let run_seq = |graph_replay: bool| {
+            let opts = DeviceOptions {
+                max_context: 64,
+                loop_passes: *loop_passes,
+                moe_placement: Some(MoePlacement::DeviceOnly),
+                graph_replay,
+                ..DeviceOptions::default()
+            };
+            let cuda = Cuda::new().expect("cuda");
+            let mut device = DeviceModel::load(cuda, &nq_path, &opts).expect("device load");
+            assert_eq!(device.residency().host_weight_bytes, 0, "{label}");
+
+            let mut all_logits = Vec::with_capacity(PROMPT.len() + 8);
+            let mut greedy_tokens = Vec::with_capacity(6);
+            let mut last = Vec::new();
+            for &tok in &PROMPT {
+                last = device.forward_token(tok).expect("prompt token");
+                all_logits.push(last.clone());
+            }
+            for _ in 0..6 {
+                let next = mantle_testkit::argmax(&last) as u32;
+                greedy_tokens.push(next);
+                last = device.forward_token(next).expect("greedy token");
+                all_logits.push(last.clone());
+            }
+            // Reset and decode again to verify cached graphs replay cleanly after reset.
+            device.reset().expect("reset");
+            for &tok in &PROMPT[..2] {
+                all_logits.push(device.forward_token(tok).expect("post-reset token"));
+            }
+            let stats = device.graph_stats().clone();
+            (all_logits, greedy_tokens, stats)
+        };
+
+        let (on_logits, on_tokens, on_stats) = run_seq(true);
+        let (off_logits, off_tokens, off_stats) = run_seq(false);
+
+        assert!(
+            on_stats.fallback_reasons.is_empty(),
+            "{label}: unexpected graph fallback: {:?}",
+            on_stats.fallback_reasons
+        );
+        assert!(
+            on_stats.graph_launches > 0,
+            "{label}: expected graph launches > 0, got {on_stats:?}"
+        );
+        assert!(
+            on_stats.graph_launches > on_stats.direct_launches,
+            "{label}: expected graph replay to dominate direct warm-ups: {on_stats:?}"
+        );
+        assert_eq!(
+            off_stats.graph_launches, 0,
+            "{label}: graph_replay=false launched graphs: {off_stats:?}"
+        );
+        assert!(
+            off_stats.direct_launches > 0,
+            "{label}: graph_replay=false recorded no direct launches: {off_stats:?}"
+        );
+        assert!(
+            off_stats.fallback_reasons.is_empty(),
+            "{label}: graph_replay=false recorded fallback reasons: {:?}",
+            off_stats.fallback_reasons
+        );
+        assert_eq!(on_tokens, off_tokens, "{label}: greedy token mismatch");
+
+        let mut max_abs = 0.0f32;
+        let mut wrong_tok = f32::INFINITY;
+        for i in 0..on_logits.len() {
+            max_abs = max_abs.max(mantle_testkit::max_abs_diff_checked(
+                &on_logits[i],
+                &off_logits[i],
+                label,
+            ));
+            if let Some(other) = off_logits.get(i + 1) {
+                wrong_tok = wrong_tok.min(mantle_testkit::max_abs_diff_checked(
+                    &on_logits[i],
+                    other,
+                    "wrong token",
+                ));
+            }
+        }
+        eprintln!(
+            "{label} graph replay: graph_launches={}, direct_launches={}, max_abs_diff={max_abs:.2e}, wrong_token_diff={wrong_tok:.2e}",
+            on_stats.graph_launches, on_stats.direct_launches
+        );
+        assert!(
+            max_abs < 1e-5,
+            "{label}: graph_replay vs direct max_abs_diff {max_abs:.2e}"
+        );
+        assert!(
+            wrong_tok > 100.0 * max_abs.max(1e-6),
+            "{label}: insufficient discrimination ({max_abs:.2e} vs {wrong_tok:.2e})"
+        );
+    }
+
+    // HostRouted layers must never be captured into GraphCache.
+    let host_nq = dir.path().join("host_check.mcf");
+    quantize_routed_experts_nq4(&oracle_path("minicpm5_moe/tiny-model/tiny.mcf"), &host_nq);
+    let host_opts = DeviceOptions {
+        max_context: 64,
+        moe_placement: Some(MoePlacement::HostOnly),
+        graph_replay: true,
+        ..DeviceOptions::default()
+    };
+    let cuda = Cuda::new().expect("cuda");
+    let mut host_dev = DeviceModel::load(cuda, &host_nq, &host_opts).expect("host load");
+    for &tok in &PROMPT[..3] {
+        host_dev.forward_token(tok).expect("host forward");
+    }
+    let host_stats = host_dev.graph_stats();
+    assert_eq!(
+        host_stats.graph_launches, 0,
+        "HostRouted must never capture graphs: {host_stats:?}"
+    );
+    assert!(
+        host_stats.fallback_reasons.is_empty(),
+        "HostRouted unexpected fallback: {host_stats:?}"
+    );
+}

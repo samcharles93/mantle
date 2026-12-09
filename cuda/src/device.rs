@@ -339,8 +339,8 @@ pub struct DeviceOptions {
     pub int8_decode: Int8Decode,
     /// KV cache storage dtype. See [`DeviceKvType`].
     pub kv_type: DeviceKvType,
-    /// Replay static quantized FFN kernel sequences. `MANTLE_CUDA_GRAPHS=0`
-    /// disables it without a CLI flag.
+    /// Replay static quantized and device-routed FFN kernel sequences.
+    /// `MANTLE_CUDA_GRAPHS=0` disables it without a CLI flag.
     pub graph_replay: bool,
     /// Disable sliding-window attention clamping across all layers, allocating
     /// full-context KV caches while keeping each layer's weight geometry.
@@ -476,9 +476,19 @@ struct FfnGraphKey {
     ready: Option<usize>,
 }
 
-struct GraphCache {
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct RoutedFfnGraphKey {
+    layer_index: usize,
+    router: usize,
+    input: usize,
+    out: usize,
+    mode: Int8Decode,
+}
+
+pub(super) struct GraphCache {
     enabled: bool,
     execs: HashMap<FfnGraphKey, CudaGraphExec>,
+    routed_execs: HashMap<RoutedFfnGraphKey, CudaGraphExec>,
     stats: GraphStats,
 }
 
@@ -487,62 +497,108 @@ impl GraphCache {
         Self {
             enabled,
             execs: HashMap::new(),
+            routed_execs: HashMap::new(),
             stats: GraphStats::default(),
         }
     }
 
-    fn fallback(&mut self, reason: String) {
-        eprintln!("CUDA FFN graph replay disabled, using direct launches: {reason}");
-        self.stats.fallback_reasons.push(reason);
-        self.enabled = false;
-    }
-
-    fn run<F>(&mut self, cuda: &Cuda, key: FfnGraphKey, mut direct: F) -> Result<(), DeviceError>
+    fn run<F>(&mut self, cuda: &Cuda, key: FfnGraphKey, direct: F) -> Result<(), DeviceError>
     where
         F: FnMut(&Cuda) -> Result<(), DeviceError>,
     {
-        if !self.enabled {
+        Self::run_in(
+            &mut self.enabled,
+            &mut self.stats,
+            &mut self.execs,
+            cuda,
+            key,
+            direct,
+        )
+    }
+
+    fn run_routed<F>(
+        &mut self,
+        cuda: &Cuda,
+        key: RoutedFfnGraphKey,
+        direct: F,
+    ) -> Result<(), DeviceError>
+    where
+        F: FnMut(&Cuda) -> Result<(), DeviceError>,
+    {
+        Self::run_in(
+            &mut self.enabled,
+            &mut self.stats,
+            &mut self.routed_execs,
+            cuda,
+            key,
+            direct,
+        )
+    }
+
+    fn run_in<K, F>(
+        enabled: &mut bool,
+        stats: &mut GraphStats,
+        execs: &mut HashMap<K, CudaGraphExec>,
+        cuda: &Cuda,
+        key: K,
+        mut direct: F,
+    ) -> Result<(), DeviceError>
+    where
+        K: Eq + std::hash::Hash,
+        F: FnMut(&Cuda) -> Result<(), DeviceError>,
+    {
+        let fallback = |enabled: &mut bool, stats: &mut GraphStats, reason: String| {
+            eprintln!("CUDA FFN graph replay disabled, using direct launches: {reason}");
+            stats.fallback_reasons.push(reason);
+            *enabled = false;
+        };
+
+        if !*enabled {
             direct(cuda)?;
-            self.stats.direct_launches += 1;
+            stats.direct_launches += 1;
             return Ok(());
         }
 
-        let launch_result = self.execs.get(&key).map(|exec| exec.launch(cuda));
+        let launch_result = execs.get(&key).map(|exec| exec.launch(cuda));
         match launch_result {
             Some(Ok(())) => {
-                self.stats.graph_launches += 1;
+                stats.graph_launches += 1;
                 return Ok(());
             }
             Some(Err(error)) => {
-                self.fallback(format!("FFN graph launch failed: {error}"));
+                fallback(enabled, stats, format!("FFN graph launch failed: {error}"));
                 direct(cuda)?;
-                self.stats.direct_launches += 1;
+                stats.direct_launches += 1;
                 return Ok(());
             }
             None => {}
         }
 
         // The first direct sequence warms up the kernels outside capture mode.
-        self.stats.direct_launches += 1;
+        stats.direct_launches += 1;
         match capture_graph(cuda, &mut direct) {
             Ok(exec) => match exec.launch(cuda) {
                 Ok(()) => {
-                    self.execs.insert(key, exec);
-                    self.stats.graph_launches += 1;
+                    execs.insert(key, exec);
+                    stats.graph_launches += 1;
                     Ok(())
                 }
                 Err(error) => {
                     drop(exec);
-                    self.fallback(format!("FFN graph launch failed: {error}"));
+                    fallback(enabled, stats, format!("FFN graph launch failed: {error}"));
                     direct(cuda)?;
-                    self.stats.direct_launches += 1;
+                    stats.direct_launches += 1;
                     Ok(())
                 }
             },
             Err(reason) => {
-                self.fallback(format!("FFN graph capture failed: {reason}"));
+                fallback(
+                    enabled,
+                    stats,
+                    format!("FFN graph capture failed: {reason}"),
+                );
                 direct(cuda)?;
-                self.stats.direct_launches += 1;
+                stats.direct_launches += 1;
                 Ok(())
             }
         }
@@ -1577,6 +1633,26 @@ impl DeviceRoutedFfn {
         }
     }
 
+    fn graph_key(
+        &self,
+        layer_index: usize,
+        input: &DeviceBuffer,
+        out: &DeviceBuffer,
+        mode: Int8Decode,
+    ) -> RoutedFfnGraphKey {
+        let router = match self {
+            Self::Native(native) => native.router_address(),
+            Self::Table(table) => table.router.address(),
+        };
+        RoutedFfnGraphKey {
+            layer_index,
+            router,
+            input: input.address(),
+            out: out.address(),
+            mode,
+        }
+    }
+
     pub(super) fn run(
         &mut self,
         cuda: &Cuda,
@@ -1589,6 +1665,24 @@ impl DeviceRoutedFfn {
             Self::Native(native) => native.run(cuda, blas, input, out),
             Self::Table(table) => table.run(cuda, blas, mode, input, out),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_graphed(
+        &mut self,
+        cuda: &Cuda,
+        blas: &Blas,
+        mode: Int8Decode,
+        layer_index: usize,
+        input: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        graphs: Option<&mut GraphCache>,
+    ) -> Result<(), DeviceError> {
+        if let Some(graphs) = graphs {
+            let key = self.graph_key(layer_index, input, out, mode);
+            return graphs.run_routed(cuda, key, |cuda| self.run(cuda, blas, mode, input, out));
+        }
+        self.run(cuda, blas, mode, input, out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3279,6 +3373,7 @@ impl DeviceModel {
                 *final_logit_softcap,
                 *attn_logit_softcap,
                 *int8_decode,
+                graphs,
                 taps,
             )?;
             *model_pos += 1;
@@ -3460,7 +3555,15 @@ impl DeviceModel {
                             Cost::traffic(0),
                             "L{index} routed_ffn [1 row]"
                         );
-                        routed.run(cuda, blas, *int8_decode, &scratch.norm, &mut scratch.proj)?;
+                        routed.run_graphed(
+                            cuda,
+                            blas,
+                            *int8_decode,
+                            index,
+                            &scratch.norm,
+                            &mut scratch.proj,
+                            Some(&mut *graphs),
+                        )?;
                         ran_routed = true;
                     }
                     DeviceFfn::Dense(_) => {}
