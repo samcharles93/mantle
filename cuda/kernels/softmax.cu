@@ -1433,10 +1433,22 @@ namespace
     constexpr int SLOTS = WARP_SIZE / LPP;
     constexpr int U = SPLIT_UNROLL;
     const int lane = threadIdx.x & (WARP_SIZE - 1);
-    const int warp = blockIdx.y * ATTN_DECODE_WARPS + threadIdx.x / WARP_SIZE;
+    const int local_warp = threadIdx.x / WARP_SIZE;
+    const int head_warps =
+        (a.gqa > 0) ? a.kv_heads * ((a.gqa + GH - 1) / GH) : a.n_head;
+    const int chunks_per_block =
+        head_warps < ATTN_DECODE_WARPS ? ATTN_DECODE_WARPS / head_warps : 1;
+    if (chunks_per_block > 1 && local_warp >= chunks_per_block * head_warps)
+      return;
+    const int warp = chunks_per_block > 1
+                         ? (local_warp % head_warps)
+                         : (blockIdx.y * ATTN_DECODE_WARPS + local_warp);
     const int slot = lane / LPP;
     const int sub = lane & (LPP - 1);
-    const int chunk = blockIdx.x;
+    const int chunk =
+        chunks_per_block > 1
+            ? (blockIdx.x * chunks_per_block + local_warp / head_warps)
+            : blockIdx.x;
 
     // `a.gqa` query heads share each KV head, GH to a warp. Layouts where the
     // head counts do not divide (`gqa == 0`) keep one head per warp and map
@@ -2528,8 +2540,12 @@ extern "C"
       const int warps = gqa == 0
                             ? a.n_head
                             : a.kv_heads * ((gqa + gh - 1) / gh);
+      const int chunks_per_block =
+          warps < ATTN_DECODE_WARPS ? ATTN_DECODE_WARPS / warps : 1;
+      const int chunk_blocks =
+          (a.n_chunks + chunks_per_block - 1) / chunks_per_block;
       const dim3 split_grid(
-          static_cast<unsigned>(a.n_chunks),
+          static_cast<unsigned>(chunk_blocks),
           static_cast<unsigned>((warps + ATTN_DECODE_WARPS - 1) /
                                 ATTN_DECODE_WARPS));
 #define MANTLE_SPLIT_LAUNCH(LPP, NV)                                           \

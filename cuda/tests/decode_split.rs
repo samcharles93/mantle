@@ -191,18 +191,20 @@ fn decode_chunks_policy() {
     assert_eq!(decode_chunks(8192, 40, SMS), 4);
     // 8 head warps are two blocks per chunk and need 16 chunks.
     assert_eq!(decode_chunks(8192, 8, SMS), 16);
-    // One block per chunk needs 32 chunks, and a longer scan stays there.
-    assert_eq!(decode_chunks(8192, 2, SMS), 32);
+    // 2 head warps pack 2 chunks per block, so 32 blocks need 64 chunks.
+    assert_eq!(decode_chunks(8192, 2, SMS), 64);
     assert_eq!(
         decode_chunks(1 << 20, 2, SMS),
-        32,
+        64,
         "capped, not proportional"
     );
+    // 1 head warp packs 4 chunks per block, hitting the 128-chunk cap.
+    assert_eq!(decode_chunks(1 << 20, 1, SMS), 128);
     // A wider device splits wider, up to the partial rows reserved.
     assert_eq!(decode_chunks(8192, 40, 2 * SMS), 7);
     assert_eq!(
         decode_chunks(1 << 20, 2, 8 * SMS),
-        64,
+        128,
         "capped by the partial rows"
     );
     // A group of 3 to 8 heads at one vector per lane takes one warp; larger

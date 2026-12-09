@@ -236,6 +236,12 @@ fn divisible_and_indivisible_groups_take_the_tiled_path() {
             compare(&cuda, head_dim, group, 0);
         }
     }
+    for group in [1, 2, 5, 8, 32] {
+        compare(&cuda, 256, group, 0);
+    }
+    for group in [1, 2, 5, 8, 16] {
+        compare(&cuda, 512, group, 0);
+    }
 }
 
 /// A sliding window bounds the first row of a block differently from the last,
@@ -247,6 +253,8 @@ fn sliding_window_over_an_indivisible_group() {
     compare(&cuda, 64, 5, 7);
     compare(&cuda, 64, 3, 1);
     compare(&cuda, 128, 8, 45);
+    compare(&cuda, 256, 5, 19);
+    compare(&cuda, 512, 5, 19);
 }
 
 /// The bound above only means something if a wrong result clears it: a

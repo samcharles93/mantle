@@ -1068,7 +1068,7 @@ fn mixed_ptrs(
 /// Upper bound on the KV chunks one decode launch splits its scan into.
 /// [`AttentionSplits`] reserves a partial row per (query head, chunk) for this
 /// many chunks, and the kernel rejects a launch that asks for more.
-pub const DECODE_MAX_CHUNKS: usize = 64;
+pub const DECODE_MAX_CHUNKS: usize = 128;
 
 /// Warps one decode block runs, one (query head, KV chunk) each. Mirrors
 /// `ATTN_DECODE_WARPS` in `kernels/softmax.cu`.
@@ -1168,9 +1168,15 @@ pub fn decode_head_warps(n_head: usize, kv_heads: usize, head_dim: usize) -> usi
 /// [`DECODE_MIN_CHUNK_POSITIONS`] per chunk. One chunk means one launch and no
 /// reduce pass.
 pub fn decode_chunks(positions: usize, head_warps: usize, sm_count: usize) -> usize {
+    let head_warps = head_warps.max(1);
+    let chunks_per_block = if head_warps < DECODE_WARPS_PER_BLOCK {
+        DECODE_WARPS_PER_BLOCK / head_warps
+    } else {
+        1
+    };
     let head_blocks = head_warps.div_ceil(DECODE_WARPS_PER_BLOCK).max(1);
-    let by_fill = (sm_count.max(1) * DECODE_BLOCKS_PER_SM)
-        .div_ceil(head_blocks)
+    let by_fill = ((sm_count.max(1) * DECODE_BLOCKS_PER_SM).div_ceil(head_blocks)
+        * chunks_per_block)
         .min(DECODE_MAX_CHUNKS);
     let by_floor = positions.div_ceil(DECODE_MIN_CHUNK_POSITIONS).max(1);
     by_fill.min(by_floor).min(positions.max(1))
