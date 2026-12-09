@@ -1,28 +1,15 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stddef.h>
+#include "q8_dot.h"
 #include "quant_act.h"
 
-extern "C" {
-
-__global__ void repeat_streams_f32_kernel(
-    float* __restrict__ dst,
-    const float* __restrict__ src,
-    int hidden,
-    int streams,
-    size_t total) {
-    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < total) {
-        size_t width = (size_t)streams * (size_t)hidden;
-        size_t row = idx / width;
-        size_t col = idx % (size_t)hidden;
-        dst[idx] = src[row * (size_t)hidden + col];
-    }
-}
-
+template <bool WRITE_BACK>
 __global__ void rmsnorm_grouped_f32_kernel(
     float* __restrict__ out,
-    const float* __restrict__ x,
+    float* __restrict__ x,
+    const float* __restrict__ wb_out,
+    const float* __restrict__ wb_inject,
     const float* __restrict__ weight,
     int8_t* __restrict__ xq,
     float* __restrict__ act_xs,
@@ -34,9 +21,12 @@ __global__ void rmsnorm_grouped_f32_kernel(
     const int s = block_idx % streams;
     const size_t x_offset = ((size_t)row * (size_t)streams + (size_t)s) * (size_t)hidden;
     const size_t w_offset = (size_t)s * (size_t)hidden;
-    const float* xs = x + x_offset;
+    float* xs = x + x_offset;
     const float* ws = weight + w_offset;
     float* os = out + x_offset;
+    const float inj_s =
+        WRITE_BACK ? wb_inject[(size_t)row * (size_t)streams + (size_t)s] : 0.0f;
+    const float* wb_row = WRITE_BACK ? (wb_out + (size_t)row * (size_t)hidden) : nullptr;
 
     __shared__ float shmem[256];
     __shared__ float scale;
@@ -45,6 +35,10 @@ __global__ void rmsnorm_grouped_f32_kernel(
     float sum_sq = 0.0f;
     for (int i = tid; i < hidden; i += blockDim.x) {
         float v = xs[i];
+        if constexpr (WRITE_BACK) {
+            v += wb_row[i] * inj_s;
+            xs[i] = v;
+        }
         sum_sq += v * v;
     }
     shmem[tid] = sum_sq;
@@ -75,6 +69,191 @@ __global__ void rmsnorm_grouped_f32_kernel(
         }
     }
 }
+
+template <bool WRITE_BACK>
+static int launch_rmsnorm_grouped(
+    float* out,
+    float* x,
+    const float* wb_out,
+    const float* wb_inject,
+    const float* weight,
+    int8_t* xq,
+    float* xs,
+    float eps,
+    int hidden,
+    int streams,
+    int n_rows,
+    cudaStream_t stream) {
+    if (!out || !x || !weight || hidden <= 0 || streams <= 0 || n_rows <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    if constexpr (WRITE_BACK) {
+        if (!wb_out || !wb_inject) {
+            return cudaErrorInvalidValue;
+        }
+    }
+    if (xq && (!xs || n_rows != 1 || (streams > 1 && (hidden % 32) != 0))) {
+        return cudaErrorInvalidValue;
+    }
+    int block = 256;
+    if (hidden < 256) block = 128;
+    if (hidden < 128) block = 64;
+    int grid = n_rows * streams;
+    rmsnorm_grouped_f32_kernel<WRITE_BACK><<<grid, block, 0, stream>>>(
+        out, x, wb_out, wb_inject, weight, xq, xs, eps, hidden, streams);
+    return cudaGetLastError();
+}
+
+__global__ void stream_mix_down_inject_dp4a_kernel(
+    float* __restrict__ down_out,
+    float* __restrict__ inject_out,
+    const int8_t* __restrict__ down_q,
+    const float* __restrict__ down_s,
+    const uint16_t* __restrict__ inject_bf16,
+    const float* __restrict__ normed,
+    const int8_t* __restrict__ normed_xq,
+    const float* __restrict__ normed_xs,
+    int rank,
+    int width,
+    int down_bpr,
+    int streams) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    float partial = 0.0f;
+
+    if (blockIdx.x < (unsigned)rank) {
+        const int row = static_cast<int>(blockIdx.x);
+        const int full_blocks = min(down_bpr, width >> 5);
+        partial = qd_row_dot(
+            down_q, down_s, normed_xq, normed_xs,
+            static_cast<size_t>(row) * down_bpr,
+            full_blocks, down_bpr, width, lane, warp, 4);
+    } else {
+        const int s = static_cast<int>(blockIdx.x) - rank;
+        if (inject_bf16 == nullptr || s >= streams) return;
+        const uint16_t* wrow = inject_bf16 + static_cast<size_t>(s) * width;
+        if ((width & 7) == 0 &&
+            (((reinterpret_cast<uintptr_t>(wrow) | reinterpret_cast<uintptr_t>(normed)) & 15u) ==
+             0)) {
+            const uint4* wv = reinterpret_cast<const uint4*>(wrow);
+            const float4* xv = reinterpret_cast<const float4*>(normed);
+            const int n8 = width >> 3;
+            for (int i8 = tid; i8 < n8; i8 += 128) {
+                const uint4 wb = __ldg(wv + i8);
+                const float4 x0 = __ldg(xv + i8 * 2);
+                const float4 x1 = __ldg(xv + i8 * 2 + 1);
+                partial =
+                    fmaf(__int_as_float(static_cast<int>(wb.x & 0xffffu) << 16), x0.x, partial);
+                partial = fmaf(__int_as_float(static_cast<int>(wb.x & 0xffff0000u)), x0.y, partial);
+                partial =
+                    fmaf(__int_as_float(static_cast<int>(wb.y & 0xffffu) << 16), x0.z, partial);
+                partial = fmaf(__int_as_float(static_cast<int>(wb.y & 0xffff0000u)), x0.w, partial);
+                partial =
+                    fmaf(__int_as_float(static_cast<int>(wb.z & 0xffffu) << 16), x1.x, partial);
+                partial = fmaf(__int_as_float(static_cast<int>(wb.z & 0xffff0000u)), x1.y, partial);
+                partial =
+                    fmaf(__int_as_float(static_cast<int>(wb.w & 0xffffu) << 16), x1.z, partial);
+                partial = fmaf(__int_as_float(static_cast<int>(wb.w & 0xffff0000u)), x1.w, partial);
+            }
+        } else {
+            for (int i = tid; i < width; i += 128) {
+                float w = __int_as_float(static_cast<int>(__ldg(wrow + i)) << 16);
+                partial = fmaf(w, __ldg(normed + i), partial);
+            }
+        }
+    }
+
+    __shared__ float smem[4];
+    const float wsum = qd_warp_reduce_sum(partial);
+    if (lane == 0) smem[warp] = wsum;
+    __syncthreads();
+    if (warp == 0 && lane == 0) {
+        float total = smem[0] + smem[1] + smem[2] + smem[3];
+        float v = total / static_cast<float>(streams);
+        if (blockIdx.x < (unsigned)rank) {
+            down_out[blockIdx.x] = v / (1.0f + expf(-v));
+        } else {
+            inject_out[blockIdx.x - rank] = 2.0f / (1.0f + expf(-v));
+        }
+    }
+}
+
+__global__ void stream_mix_up_reduce_quant_dp4a_kernel(
+    float* __restrict__ mixed,
+    int8_t* __restrict__ out_xq,
+    float* __restrict__ out_xs,
+    const float* __restrict__ low,
+    const float* __restrict__ normed,
+    const int8_t* __restrict__ up_q,
+    const float* __restrict__ up_s,
+    int hidden,
+    int rank,
+    int up_bpr,
+    int streams) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int col_base = static_cast<int>(blockIdx.x) * 32;
+    const int n_blk = rank >> 5;
+
+    __shared__ alignas(16) int8_t s_low_q[512];
+    __shared__ float s_low_s[16];
+    __shared__ float s_out[32];
+
+    for (int b = warp; b < n_blk; b += 8) {
+        float v = __ldg(low + b * 32 + lane);
+        mantle_quantize_block_32(v, true, lane, s_low_q, s_low_s, b);
+    }
+    __syncthreads();
+
+    for (int c = warp; c < 32; c += 8) {
+        const int col = col_base + c;
+        float acc = 0.0f;
+        for (int s = 0; s < streams; ++s) {
+            const size_t row = static_cast<size_t>(s) * hidden + col;
+            float sum = qd_row_dot<true>(
+                up_q, up_s, s_low_q, s_low_s,
+                row * up_bpr, n_blk, up_bpr, rank, lane, 0, 1);
+            sum = qd_warp_reduce_sum(sum);
+            if (lane == 0) {
+                float gate = 1.0f / (1.0f + expf(-sum));
+                acc += gate * __ldg(normed + row);
+            }
+        }
+        if (lane == 0) {
+            s_out[c] = acc / static_cast<float>(streams);
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float out_val = s_out[lane];
+        mixed[col_base + lane] = out_val;
+        if (out_xq != nullptr) {
+            mantle_quantize_block_32(out_val, true, lane, out_xq, out_xs, blockIdx.x);
+        }
+    }
+}
+
+extern "C" {
+
+__global__ void repeat_streams_f32_kernel(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    int hidden,
+    int streams,
+    size_t total) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        size_t width = (size_t)streams * (size_t)hidden;
+        size_t row = idx / width;
+        size_t col = idx % (size_t)hidden;
+        dst[idx] = src[row * (size_t)hidden + col];
+    }
+}
+
+// rmsnorm_grouped_f32_kernel lives above extern "C" as a C++ template.
 
 __global__ void stream_mix_activation_f32_kernel(
     float* __restrict__ down,
@@ -278,18 +457,80 @@ int mantleCudaRMSNormGroupedQuantF32(
     int streams,
     int n_rows,
     cudaStream_t stream) {
-    if (!out || !x || !weight || hidden <= 0 || streams <= 0 || n_rows <= 0) {
+    return launch_rmsnorm_grouped<false>(
+        out, const_cast<float*>(x), nullptr, nullptr, weight, xq, xs, eps, hidden, streams,
+        n_rows, stream);
+}
+
+int mantleCudaStreamWriteBackRmsNormGroupedQuantF32(
+    float* out,
+    float* x,
+    const float* wb_out,
+    const float* wb_inject,
+    const float* weight,
+    int8_t* xq,
+    float* xs,
+    float eps,
+    int hidden,
+    int streams,
+    int n_rows,
+    cudaStream_t stream) {
+    return launch_rmsnorm_grouped<true>(
+        out, x, wb_out, wb_inject, weight, xq, xs, eps, hidden, streams, n_rows, stream);
+}
+
+int mantleCudaStreamMixDownInjectDp4aF32(
+    float* down_out,
+    float* inject_out,
+    const int8_t* down_q,
+    const float* down_s,
+    const uint16_t* inject_bf16,
+    const float* normed,
+    const int8_t* normed_xq,
+    const float* normed_xs,
+    int rank,
+    int width,
+    int down_bpr,
+    int streams,
+    cudaStream_t stream) {
+    if (!down_out || !down_q || !down_s || !normed || !normed_xq || !normed_xs || rank <= 0 ||
+        width <= 0 || down_bpr <= 0 || streams <= 0) {
         return cudaErrorInvalidValue;
     }
-    if (xq && (!xs || n_rows != 1 || (streams > 1 && (hidden % 32) != 0))) {
+    if ((inject_bf16 != nullptr) != (inject_out != nullptr)) {
         return cudaErrorInvalidValue;
     }
-    int block = 256;
-    if (hidden < 256) block = 128;
-    if (hidden < 128) block = 64;
-    int grid = n_rows * streams;
-    rmsnorm_grouped_f32_kernel<<<grid, block, 0, stream>>>(
-        out, x, weight, xq, xs, eps, hidden, streams);
+    int grid = rank + (inject_bf16 ? streams : 0);
+    stream_mix_down_inject_dp4a_kernel<<<grid, 128, 0, stream>>>(
+        down_out, inject_out, down_q, down_s, inject_bf16, normed, normed_xq, normed_xs, rank,
+        width, down_bpr, streams);
+    return cudaGetLastError();
+}
+
+int mantleCudaStreamMixUpReduceQuantDp4aF32(
+    float* mixed,
+    int8_t* out_xq,
+    float* out_xs,
+    const float* low,
+    const float* normed,
+    const int8_t* up_q,
+    const float* up_s,
+    int hidden,
+    int rank,
+    int up_bpr,
+    int streams,
+    cudaStream_t stream) {
+    if (!mixed || !low || !normed || !up_q || !up_s || hidden <= 0 || (hidden % 32) != 0 ||
+        rank <= 0 || rank > 512 || (rank % 32) != 0 || up_bpr <= 0 || streams <= 0 ||
+        streams > 8) {
+        return cudaErrorInvalidValue;
+    }
+    if (out_xq && !out_xs) {
+        return cudaErrorInvalidValue;
+    }
+    int grid = hidden / 32;
+    stream_mix_up_reduce_quant_dp4a_kernel<<<grid, 256, 0, stream>>>(
+        mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, rank, up_bpr, streams);
     return cudaGetLastError();
 }
 

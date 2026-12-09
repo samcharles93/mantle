@@ -952,6 +952,79 @@ pub fn causal_short_conv_static(
     )
 }
 
+/// Fused post-sublayer static causal depthwise short convolution + residual add
+/// (or boundary copy when saving block-residual inputs).
+///
+/// When `boundary_dst` is `None`: writes `dst = residual_base + conv(src)`.
+/// When `boundary_dst` is `Some((buf, offset))`: copies `residual_base[0..channels]`
+/// into `buf[offset..]` and writes `dst = conv(src)`.
+#[allow(clippy::too_many_arguments)]
+pub fn causal_short_conv_static_residual(
+    cuda: &Cuda,
+    dst: &mut DeviceBuffer,
+    src: &DeviceBuffer,
+    weight: &DeviceBuffer,
+    state: &mut DeviceBuffer,
+    residual_base: &DeviceBuffer,
+    boundary_dst: Option<(&mut DeviceBuffer, usize)>,
+    n_tokens: usize,
+    channels: usize,
+    kernel: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaCausalShortConvStaticResidualF32";
+    let total = n_tokens
+        .checked_mul(channels)
+        .ok_or_else(|| CudaError::invalid(OP, "n_tokens * channels overflows"))?;
+    src.require_len(total, OP)?;
+    dst.require_len(total, OP)?;
+    residual_base.require_len(total, OP)?;
+    weight.require_len(channels * kernel, OP)?;
+    if kernel > 1 {
+        state.require_len((kernel - 1) * channels, OP)?;
+    }
+    let boundary_ptr = match boundary_dst {
+        Some((buf, offset)) => {
+            let need = offset
+                .checked_add(channels)
+                .ok_or_else(|| CudaError::invalid(OP, "boundary offset overflows"))?;
+            buf.require_len(need, OP)?;
+            // SAFETY: `offset + channels <= buf.len()` validated above.
+            unsafe { buf.f32_ptr(OP)?.add(offset) }
+        }
+        None => std::ptr::null_mut(),
+    };
+    let n_tokens_c = dim(OP, "n_tokens", n_tokens)?;
+    let channels_c = dim(OP, "channels", channels)?;
+    let kernel_c = dim(OP, "kernel", kernel)?;
+    let dst_ptr = dst.f32_ptr(OP)?;
+    let src_ptr = src.f32_const(OP)?;
+    let weight_ptr = weight.f32_const(OP)?;
+    let state_ptr = if kernel > 1 {
+        state.f32_ptr(OP)?
+    } else {
+        std::ptr::null_mut()
+    };
+    let base_ptr = residual_base.f32_const(OP)?;
+    // SAFETY: all buffer spans and optional boundary slice are validated above.
+    check(
+        unsafe {
+            ffi::mantleCudaCausalShortConvStaticResidualF32(
+                dst_ptr,
+                src_ptr,
+                weight_ptr,
+                state_ptr,
+                base_ptr,
+                boundary_ptr,
+                n_tokens_c,
+                channels_c,
+                kernel_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// In-place static causal depthwise short convolution over `n_tokens`.
 pub fn causal_short_conv_static_in_place(
     cuda: &Cuda,
@@ -1379,6 +1452,218 @@ mod tests {
                 prefill_vs_step < bound,
                 "prefill vs decode mismatch for ({hkd},{hvd},{n_vh},{n_kh},g={group_size}): {prefill_vs_step:e} >= {bound:e}"
             );
+
+            // 3. Single-step fused conv_out path (`deltanet_prefill_batch(..., n=1)`) across all shapes,
+            //    exercising the `<128, 4, 8>` decode column slice when `hkd == 128 && hvd % 8 == 0`.
+            d_state.upload(&cuda, &init_state).expect("reset state n=1");
+            let mut single_out = vec![0.0f32; n_steps * value_dim];
+            let d_row = cuda.alloc_f32(conv_dim).expect("conv row");
+            for t in 0..n_steps {
+                let row = &conv_out[t * conv_dim..(t + 1) * conv_dim];
+                d_row.upload(&cuda, row).expect("up row");
+                d_da_step
+                    .upload(&cuda, &delta_a[t * n_vh..(t + 1) * n_vh])
+                    .expect("up da n=1");
+                d_db_step
+                    .upload(&cuda, &delta_b[t * n_vh..(t + 1) * n_vh])
+                    .expect("up db n=1");
+                deltanet_prefill_batch(
+                    &cuda,
+                    &mut d_state,
+                    &d_row,
+                    &d_a_log,
+                    &d_da_step,
+                    &d_db_step,
+                    &d_dt,
+                    &mut d_out_step,
+                    scale,
+                    1,
+                    hkd,
+                    hvd,
+                    n_vh,
+                    n_kh,
+                    group_size,
+                )
+                .expect("deltanet_prefill_batch n=1");
+                d_out_step
+                    .download(&cuda, &mut single_out[t * value_dim..(t + 1) * value_dim])
+                    .expect("dl single out");
+            }
+            let mut single_state = vec![0.0f32; state_len];
+            d_state
+                .download(&cuda, &mut single_state)
+                .expect("dl single state");
+            assert!(
+                max_abs_diff(&cpu_out, &single_out) < bound,
+                "single-step fused decode out mismatch for ({hkd},{hvd},{n_vh},{n_kh},g={group_size})"
+            );
+            assert!(
+                max_abs_diff(&cpu_state, &single_state) < bound,
+                "single-step fused decode state mismatch for ({hkd},{hvd},{n_vh},{n_kh},g={group_size})"
+            );
         }
+    }
+
+    #[test]
+    fn deltanet_conv_silu_n1_klen4_matches_batched_loop() {
+        let _gpu = gpu_lock();
+        let cuda = match Cuda::new() {
+            Ok(c) => c,
+            Err(err) if err.is_unavailable() => return,
+            Err(err) => panic!("CUDA init failed: {err}"),
+        };
+        let channels = 256usize;
+        let klen = 4usize;
+        let steps = 4usize;
+        let init_state: Vec<f32> = (0..(klen - 1) * channels)
+            .map(|i| (((i * 13 + 5) % 41) as f32 - 20.0) * 0.05)
+            .collect();
+        let input: Vec<f32> = (0..steps * channels)
+            .map(|i| (((i * 17 + 3) % 53) as f32 - 26.0) * 0.04)
+            .collect();
+        let weight: Vec<f32> = (0..channels * klen)
+            .map(|i| (((i * 19 + 7) % 37) as f32 - 18.0) * 0.03)
+            .collect();
+
+        let d_w = cuda.alloc_from(&weight).expect("w");
+        let d_in_all = cuda.alloc_from(&input).expect("in all");
+        let mut d_state_batch = cuda.alloc_from(&init_state).expect("st batch");
+        let mut d_out_batch = cuda.alloc_f32(steps * channels).expect("out batch");
+        deltanet_conv_silu_batch(
+            &cuda,
+            &d_in_all,
+            &d_w,
+            &mut d_state_batch,
+            &mut d_out_batch,
+            steps,
+            channels,
+            klen,
+        )
+        .expect("batch");
+
+        let mut d_state_step = cuda.alloc_from(&init_state).expect("st step");
+        let d_in_one = cuda.alloc_f32(channels).expect("in one");
+        let mut d_out_one = cuda.alloc_f32(channels).expect("out one");
+        let mut step_out = vec![0.0f32; steps * channels];
+        for t in 0..steps {
+            d_in_one
+                .upload(&cuda, &input[t * channels..(t + 1) * channels])
+                .expect("up in one");
+            deltanet_conv_silu_batch(
+                &cuda,
+                &d_in_one,
+                &d_w,
+                &mut d_state_step,
+                &mut d_out_one,
+                1,
+                channels,
+                klen,
+            )
+            .expect("step n=1");
+            d_out_one
+                .download(&cuda, &mut step_out[t * channels..(t + 1) * channels])
+                .expect("dl out one");
+        }
+        let mut batch_out = vec![0.0f32; steps * channels];
+        d_out_batch
+            .download(&cuda, &mut batch_out)
+            .expect("dl batch");
+        assert!(max_abs_diff(&batch_out, &step_out) < 1e-6);
+        let mut s_batch = vec![0.0f32; init_state.len()];
+        let mut s_step = vec![0.0f32; init_state.len()];
+        d_state_batch.download(&cuda, &mut s_batch).expect("dl sb");
+        d_state_step.download(&cuda, &mut s_step).expect("dl ss");
+        assert!(max_abs_diff(&s_batch, &s_step) < 1e-6);
+    }
+
+    #[test]
+    fn causal_short_conv_residual_matches_unfused() {
+        let _gpu = gpu_lock();
+        let cuda = match Cuda::new() {
+            Ok(c) => c,
+            Err(err) if err.is_unavailable() => return,
+            Err(err) => panic!("CUDA init failed: {err}"),
+        };
+        let channels = 128usize;
+        let kernel = 4usize;
+        let w: Vec<f32> = (0..channels * kernel)
+            .map(|i| (((i * 7 + 3) % 31) as f32 - 15.0) * 0.04)
+            .collect();
+        let state_init: Vec<f32> = (0..(kernel - 1) * channels)
+            .map(|i| (((i * 11 + 5) % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let proj_v: Vec<f32> = (0..channels)
+            .map(|i| (((i * 13 + 1) % 37) as f32 - 18.0) * 0.03)
+            .collect();
+        let base_v: Vec<f32> = (0..channels)
+            .map(|i| (((i * 19 + 2) % 41) as f32 - 20.0) * 0.02)
+            .collect();
+
+        let d_w = cuda.alloc_from(&w).expect("w");
+        let d_base = cuda.alloc_from(&base_v).expect("base");
+        let d_src = cuda.alloc_from(&proj_v).expect("src");
+
+        // 1. Add residual mode
+        let mut d_ref_proj = cuda.alloc_from(&proj_v).expect("ref proj");
+        let mut d_ref_state = cuda.alloc_from(&state_init).expect("ref state");
+        causal_short_conv_static_in_place(
+            &cuda,
+            &mut d_ref_proj,
+            &d_w,
+            &mut d_ref_state,
+            1,
+            channels,
+            kernel,
+        )
+        .expect("ref conv");
+        let mut d_ref_out = cuda.alloc_from(&base_v).expect("ref out");
+        crate::add_vectors_n(&cuda, &mut d_ref_out, &d_ref_proj, channels).expect("ref add");
+
+        let mut d_fus_out = cuda.alloc_f32(channels).expect("fus out");
+        let mut d_fus_state = cuda.alloc_from(&state_init).expect("fus state");
+        causal_short_conv_static_residual(
+            &cuda,
+            &mut d_fus_out,
+            &d_src,
+            &d_w,
+            &mut d_fus_state,
+            &d_base,
+            None,
+            1,
+            channels,
+            kernel,
+        )
+        .expect("fus res conv");
+        let mut r_out = vec![0.0f32; channels];
+        let mut f_out = vec![0.0f32; channels];
+        d_ref_out.download(&cuda, &mut r_out).expect("dl ro");
+        d_fus_out.download(&cuda, &mut f_out).expect("dl fo");
+        assert!(max_abs_diff(&r_out, &f_out) < 1e-6);
+
+        // 2. Boundary copy mode
+        let mut d_fus_res2 = cuda.alloc_f32(channels).expect("fus res2");
+        let mut d_fus_state2 = cuda.alloc_from(&state_init).expect("fus state2");
+        let mut d_boundary = cuda.alloc_f32(2 * channels).expect("boundary");
+        causal_short_conv_static_residual(
+            &cuda,
+            &mut d_fus_res2,
+            &d_src,
+            &d_w,
+            &mut d_fus_state2,
+            &d_base,
+            Some((&mut d_boundary, channels)),
+            1,
+            channels,
+            kernel,
+        )
+        .expect("fus boundary");
+        let mut b_conv = vec![0.0f32; channels];
+        let mut r_conv = vec![0.0f32; channels];
+        d_fus_res2.download(&cuda, &mut b_conv).expect("dl bc");
+        d_ref_proj.download(&cuda, &mut r_conv).expect("dl rc");
+        assert!(max_abs_diff(&b_conv, &r_conv) < 1e-6);
+        let mut b_all = vec![0.0f32; 2 * channels];
+        d_boundary.download(&cuda, &mut b_all).expect("dl ball");
+        assert!(max_abs_diff(&b_all[channels..], &base_v) < 1e-6);
     }
 }

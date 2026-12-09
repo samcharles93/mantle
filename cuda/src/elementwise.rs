@@ -1007,6 +1007,83 @@ pub fn block_residual_multi(
     )
 }
 
+/// Fused single-query, single-token block-attention residual followed by
+/// RMSNorm and optional Q8 activation quantization.
+#[allow(clippy::too_many_arguments)]
+pub fn block_residual_rmsnorm_quant(
+    cuda: &Cuda,
+    stack: Option<&DeviceBuffer>,
+    cur: &DeviceBuffer,
+    query: &DeviceBuffer,
+    normed_out: &mut DeviceBuffer,
+    raw_out: Option<&mut DeviceBuffer>,
+    norm_weight: &DeviceBuffer,
+    res_eps: f32,
+    norm_eps: f32,
+    rows: usize,
+    hidden: usize,
+    stack_row_stride: usize,
+    quant: Option<QuantTarget<'_>>,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaBlockResidualRmsNormQuantF32";
+    if rows == 0 || rows > 16 {
+        return Err(CudaError::invalid(
+            OP,
+            format!("rows {rows} must be in 1..=16"),
+        ));
+    }
+    cur.require_len(hidden, OP)?;
+    query.require_len(hidden, OP)?;
+    normed_out.require_len(hidden, OP)?;
+    norm_weight.require_len(hidden, OP)?;
+    let raw_ptr = match raw_out {
+        Some(raw) => {
+            raw.require_len(hidden, OP)?;
+            raw.f32_ptr(OP)?
+        }
+        None => std::ptr::null_mut(),
+    };
+    let stack_ptr = if rows > 1 {
+        let s = stack.ok_or_else(|| CudaError::invalid(OP, "missing stack buffer"))?;
+        if stack_row_stride < hidden {
+            return Err(CudaError::invalid(OP, "stack_row_stride < hidden"));
+        }
+        s.require_len((rows - 2) * stack_row_stride + hidden, OP)?;
+        s.f32_const(OP)?
+    } else {
+        std::ptr::null()
+    };
+    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(OP, quant, Some(hidden))?;
+    let rows_c = dim(OP, "rows", rows)?;
+    let hidden_c = dim(OP, "hidden", hidden)?;
+    let cur_ptr = cur.f32_const(OP)?;
+    let q_ptr = query.f32_const(OP)?;
+    let normed_ptr = normed_out.f32_ptr(OP)?;
+    let nw_ptr = norm_weight.f32_const(OP)?;
+    // SAFETY: all buffer shapes, strides, and optional quant targets are validated above.
+    check(
+        unsafe {
+            ffi::mantleCudaBlockResidualRmsNormQuantF32(
+                stack_ptr,
+                cur_ptr,
+                q_ptr,
+                normed_ptr,
+                raw_ptr,
+                nw_ptr,
+                xq_ptr,
+                xs_ptr,
+                res_eps,
+                norm_eps,
+                rows_c,
+                hidden_c,
+                stack_row_stride as i64,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 fn launch_l2_clip(
     cuda: &Cuda,
     dst_ptr: *mut f32,
@@ -1877,6 +1954,192 @@ pub fn message_gate_up_blend(
     )
 }
 
+/// Fused 3-slot `message_gate_down` over Q, K, V inputs and contiguous
+/// `[3 * hidden]` messages into `out_rank[3 * rank]`.
+#[allow(clippy::too_many_arguments)]
+pub fn message_gate_down_batch3(
+    cuda: &Cuda,
+    out_rank: &mut DeviceBuffer,
+    in0: &mut DeviceBuffer,
+    in1: &mut DeviceBuffer,
+    in2: &mut DeviceBuffer,
+    message: &DeviceBuffer,
+    w_down: [&DeviceBuffer; 3],
+    eps: f32,
+    hidden: usize,
+    rank: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaMessageGateDownBatch3";
+    let msg_elems = 3usize
+        .checked_mul(hidden)
+        .ok_or_else(|| CudaError::invalid(OP, "3 * hidden overflows"))?;
+    let rank_elems = 3usize
+        .checked_mul(rank)
+        .ok_or_else(|| CudaError::invalid(OP, "3 * rank overflows"))?;
+    let w_elems = rank
+        .checked_mul(2 * hidden)
+        .ok_or_else(|| CudaError::invalid(OP, "rank * 2 * hidden overflows"))?;
+    out_rank.require_len(rank_elems, OP)?;
+    in0.require_len(hidden, OP)?;
+    in1.require_len(hidden, OP)?;
+    in2.require_len(hidden, OP)?;
+    message.require_len(msg_elems, OP)?;
+    let dtype = w_down[0].dtype();
+    for w in w_down {
+        if w.dtype() != dtype || w.len() < w_elems {
+            return Err(CudaError::invalid(
+                OP,
+                "w_down matrices must match dtype and cover rank * 2 * hidden",
+            ));
+        }
+    }
+    let is_bf16 = match dtype {
+        DType::F32 => 0,
+        DType::BF16 => 1,
+        other => {
+            return Err(CudaError::invalid(
+                OP,
+                format!("unsupported w_down dtype {other:?}"),
+            ));
+        }
+    };
+    let hidden_c = dim(OP, "hidden", hidden)?;
+    let rank_c = dim(OP, "rank", rank)?;
+    let out_ptr = out_rank.f32_ptr(OP)?;
+    let p0 = in0.f32_ptr(OP)?;
+    let p1 = in1.f32_ptr(OP)?;
+    let p2 = in2.f32_ptr(OP)?;
+    let msg_ptr = message.f32_const(OP)?;
+    let w_ptr = |w: &DeviceBuffer| -> Result<*const std::ffi::c_void, CudaError> {
+        Ok(match dtype {
+            DType::F32 => w.f32_const(OP)?.cast(),
+            DType::BF16 => w.typed_ptr(DType::BF16, OP)?.cast(),
+            _ => unreachable!(),
+        })
+    };
+    let (wd0, wd1, wd2) = (w_ptr(w_down[0])?, w_ptr(w_down[1])?, w_ptr(w_down[2])?);
+    // SAFETY: all 3 slot buffers, weights, and rank output are validated above.
+    check(
+        unsafe {
+            ffi::mantleCudaMessageGateDownBatch3(
+                out_ptr,
+                p0,
+                p1,
+                p2,
+                msg_ptr,
+                wd0,
+                wd1,
+                wd2,
+                eps,
+                hidden_c,
+                rank_c,
+                is_bf16,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Fused 3-slot `message_gate_up_blend` over Q, K, V inputs using `rank_in[3 * rank]`.
+#[allow(clippy::too_many_arguments)]
+pub fn message_gate_up_blend_batch3(
+    cuda: &Cuda,
+    in0: &mut DeviceBuffer,
+    in1: &mut DeviceBuffer,
+    in2: &mut DeviceBuffer,
+    message: &DeviceBuffer,
+    rank_in: &DeviceBuffer,
+    w_forget: [&DeviceBuffer; 3],
+    w_gain: [&DeviceBuffer; 3],
+    hidden: usize,
+    rank: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaMessageGateUpBlendBatch3";
+    if rank == 0 || rank > 256 {
+        return Err(CudaError::invalid(
+            OP,
+            format!("rank {rank} must be in 1..=256"),
+        ));
+    }
+    let msg_elems = 3usize
+        .checked_mul(hidden)
+        .ok_or_else(|| CudaError::invalid(OP, "3 * hidden overflows"))?;
+    let rank_elems = 3usize
+        .checked_mul(rank)
+        .ok_or_else(|| CudaError::invalid(OP, "3 * rank overflows"))?;
+    let w_elems = hidden
+        .checked_mul(rank)
+        .ok_or_else(|| CudaError::invalid(OP, "hidden * rank overflows"))?;
+    in0.require_len(hidden, OP)?;
+    in1.require_len(hidden, OP)?;
+    in2.require_len(hidden, OP)?;
+    message.require_len(msg_elems, OP)?;
+    rank_in.require_len(rank_elems, OP)?;
+    let dtype = w_forget[0].dtype();
+    for w in w_forget.into_iter().chain(w_gain) {
+        if w.dtype() != dtype || w.len() < w_elems {
+            return Err(CudaError::invalid(
+                OP,
+                "gate weights must match dtype and cover hidden * rank",
+            ));
+        }
+    }
+    let is_bf16 = match dtype {
+        DType::F32 => 0,
+        DType::BF16 => 1,
+        other => {
+            return Err(CudaError::invalid(
+                OP,
+                format!("unsupported gate dtype {other:?}"),
+            ));
+        }
+    };
+    let hidden_c = dim(OP, "hidden", hidden)?;
+    let rank_c = dim(OP, "rank", rank)?;
+    let p0 = in0.f32_ptr(OP)?;
+    let p1 = in1.f32_ptr(OP)?;
+    let p2 = in2.f32_ptr(OP)?;
+    let msg_ptr = message.f32_const(OP)?;
+    let rank_ptr = rank_in.f32_const(OP)?;
+    let w_ptr = |w: &DeviceBuffer| -> Result<*const std::ffi::c_void, CudaError> {
+        Ok(match dtype {
+            DType::F32 => w.f32_const(OP)?.cast(),
+            DType::BF16 => w.typed_ptr(DType::BF16, OP)?.cast(),
+            _ => unreachable!(),
+        })
+    };
+    let (wf0, wf1, wf2) = (
+        w_ptr(w_forget[0])?,
+        w_ptr(w_forget[1])?,
+        w_ptr(w_forget[2])?,
+    );
+    let (wg0, wg1, wg2) = (w_ptr(w_gain[0])?, w_ptr(w_gain[1])?, w_ptr(w_gain[2])?);
+    // SAFETY: all 3 slot buffers, weights, and rank vectors are validated above.
+    check(
+        unsafe {
+            ffi::mantleCudaMessageGateUpBlendBatch3(
+                p0,
+                p1,
+                p2,
+                msg_ptr,
+                rank_ptr,
+                wf0,
+                wf1,
+                wf2,
+                wg0,
+                wg1,
+                wg2,
+                hidden_c,
+                rank_c,
+                is_bf16,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2695,5 +2958,215 @@ mod tests {
             .zip(&gvq_h[slice_range])
             .fold(0i32, |m, (a, b)| m.max((*a as i32 - *b as i32).abs()));
         assert!(max_vq <= 1, "v q8 max code delta={max_vq}");
+    }
+
+    #[test]
+    fn block_residual_rmsnorm_quant_and_batch3_message_gate_match_unfused() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let hidden = 128usize;
+        let rows = 3usize;
+        let stack_v = pattern((rows - 1) * hidden, 3, 0.05);
+        let cur_v = pattern(hidden, 7, 0.04);
+        let query_v = pattern(hidden, 11, 0.03);
+        let nw_v = pattern(hidden, 13, 0.02);
+
+        let d_stack = cuda.alloc_from(&stack_v).expect("stack");
+        let d_cur = cuda.alloc_from(&cur_v).expect("cur");
+        let d_query = cuda.alloc_from(&query_v).expect("query");
+        let d_nw = cuda.alloc_from(&nw_v).expect("nw");
+
+        // Reference: block_residual_multi + rmsnorm_quant
+        let mut d_ref_res = cuda.alloc_f32(hidden).expect("ref_res");
+        block_residual_multi(
+            &cuda,
+            Some(&d_stack),
+            &d_cur,
+            &d_query,
+            &mut d_ref_res,
+            1e-6,
+            rows,
+            1,
+            1,
+            hidden,
+            hidden,
+            hidden,
+        )
+        .expect("ref res");
+        let mut d_ref_norm = cuda.alloc_f32(hidden).expect("ref_norm");
+        let mut d_ref_xq = cuda.alloc_i8(hidden).expect("ref_xq");
+        let mut d_ref_xs = cuda.alloc_f32(hidden / 32).expect("ref_xs");
+        crate::ResidualRmsNorm {
+            x: &mut d_ref_res,
+            branch: None,
+            post_weight: None,
+            scale: 1.0,
+            norm_weight: &d_nw,
+            out: &mut d_ref_norm,
+            quant: Some(QuantTarget {
+                xq: &mut d_ref_xq,
+                xs: &mut d_ref_xs,
+                cols: hidden,
+            }),
+            eps: 1e-6,
+            n: hidden,
+            round_x: false,
+            round_norm: false,
+        }
+        .run(&cuda)
+        .expect("ref norm");
+
+        // Fused
+        let mut d_fus_raw = cuda.alloc_f32(hidden).expect("fus_raw");
+        let mut d_fus_norm = cuda.alloc_f32(hidden).expect("fus_norm");
+        let mut d_fus_xq = cuda.alloc_i8(hidden).expect("fus_xq");
+        let mut d_fus_xs = cuda.alloc_f32(hidden / 32).expect("fus_xs");
+        block_residual_rmsnorm_quant(
+            &cuda,
+            Some(&d_stack),
+            &d_cur,
+            &d_query,
+            &mut d_fus_norm,
+            Some(&mut d_fus_raw),
+            &d_nw,
+            1e-6,
+            1e-6,
+            rows,
+            hidden,
+            hidden,
+            Some(QuantTarget {
+                xq: &mut d_fus_xq,
+                xs: &mut d_fus_xs,
+                cols: hidden,
+            }),
+        )
+        .expect("fus res+norm");
+
+        let mut got_r = vec![0.0f32; hidden];
+        let mut want_r = vec![0.0f32; hidden];
+        d_fus_raw.download(&cuda, &mut got_r).expect("dl raw");
+        d_ref_res.download(&cuda, &mut want_r).expect("dl ref_raw");
+        for (a, b) in got_r.iter().zip(&want_r) {
+            assert!((a - b).abs() <= 1e-6, "raw diff {a} vs {b}");
+        }
+        let mut got_n = vec![0.0f32; hidden];
+        let mut want_n = vec![0.0f32; hidden];
+        d_fus_norm.download(&cuda, &mut got_n).expect("dl norm");
+        d_ref_norm
+            .download(&cuda, &mut want_n)
+            .expect("dl ref_norm");
+        for (a, b) in got_n.iter().zip(&want_n) {
+            assert!((a - b).abs() <= 1e-5, "norm diff {a} vs {b}");
+        }
+        assert_quant_matches_reference(&cuda, &d_fus_norm, &d_fus_xq, &d_fus_xs, hidden);
+
+        // Batch3 BF16 message gate parity vs 3 individual calls
+        let rank = 64usize;
+        let to_bf16_buf = |vals: &[f32]| {
+            let bits: Vec<u16> = vals
+                .iter()
+                .map(|v| ((v.to_bits() >> 16) & 0xffff) as u16)
+                .collect();
+            let b = cuda.alloc_bf16(bits.len()).expect("alloc bf16");
+            b.upload_u16(&cuda, &bits).expect("ul bf16");
+            b
+        };
+        let msg_v = pattern(3 * hidden, 21, 0.05);
+        let d_msg = cuda.alloc_from(&msg_v).expect("msg");
+        let in0_v = pattern(hidden, 31, 0.04);
+        let in1_v = pattern(hidden, 37, 0.04);
+        let in2_v = pattern(hidden, 41, 0.04);
+        let wd = [
+            to_bf16_buf(&pattern(rank * 2 * hidden, 51, 0.02)),
+            to_bf16_buf(&pattern(rank * 2 * hidden, 53, 0.02)),
+            to_bf16_buf(&pattern(rank * 2 * hidden, 59, 0.02)),
+        ];
+        let wf = [
+            to_bf16_buf(&pattern(hidden * rank, 61, 0.03)),
+            to_bf16_buf(&pattern(hidden * rank, 67, 0.03)),
+            to_bf16_buf(&pattern(hidden * rank, 71, 0.03)),
+        ];
+        let wg = [
+            to_bf16_buf(&pattern(hidden * rank, 73, 0.03)),
+            to_bf16_buf(&pattern(hidden * rank, 79, 0.03)),
+            to_bf16_buf(&pattern(hidden * rank, 83, 0.03)),
+        ];
+
+        let mut ref_ins = [
+            cuda.alloc_from(&in0_v).expect("ri0"),
+            cuda.alloc_from(&in1_v).expect("ri1"),
+            cuda.alloc_from(&in2_v).expect("ri2"),
+        ];
+        let mut ref_rank = cuda.alloc_f32(rank).expect("rr");
+        for s in 0..3 {
+            message_gate_down(
+                &cuda,
+                &mut ref_rank,
+                &ref_ins[s],
+                &d_msg,
+                s * hidden,
+                &wd[s],
+                1e-6,
+                hidden,
+                rank,
+            )
+            .expect("single down");
+            message_gate_up_blend(
+                &cuda,
+                &mut ref_ins[s],
+                &d_msg,
+                s * hidden,
+                &ref_rank,
+                &wf[s],
+                &wg[s],
+                hidden,
+                rank,
+            )
+            .expect("single up");
+        }
+
+        let mut b0 = cuda.alloc_from(&in0_v).expect("b0");
+        let mut b1 = cuda.alloc_from(&in1_v).expect("b1");
+        let mut b2 = cuda.alloc_from(&in2_v).expect("b2");
+        let mut d_rank3 = cuda.alloc_f32(3 * rank).expect("rank3");
+        message_gate_down_batch3(
+            &cuda,
+            &mut d_rank3,
+            &mut b0,
+            &mut b1,
+            &mut b2,
+            &d_msg,
+            [&wd[0], &wd[1], &wd[2]],
+            1e-6,
+            hidden,
+            rank,
+        )
+        .expect("batch3 down");
+        message_gate_up_blend_batch3(
+            &cuda,
+            &mut b0,
+            &mut b1,
+            &mut b2,
+            &d_msg,
+            &d_rank3,
+            [&wf[0], &wf[1], &wf[2]],
+            [&wg[0], &wg[1], &wg[2]],
+            hidden,
+            rank,
+        )
+        .expect("batch3 up");
+
+        for (s, (rb, bb)) in ref_ins.iter().zip([&b0, &b1, &b2]).enumerate() {
+            let mut rv = vec![0.0f32; hidden];
+            let mut bv = vec![0.0f32; hidden];
+            rb.download(&cuda, &mut rv).expect("dl rv");
+            bb.download(&cuda, &mut bv).expect("dl bv");
+            let diff = rv
+                .iter()
+                .zip(&bv)
+                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(diff <= 1e-5, "batch3 slot {s} diff {diff}");
+        }
     }
 }

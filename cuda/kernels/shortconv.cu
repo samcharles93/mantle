@@ -278,6 +278,8 @@ __global__ void causal_shortconv_f32_kernel(
     const float* __restrict__ weight,
     const float* __restrict__ dynamic,
     float* __restrict__ state,
+    const float* __restrict__ residual_base,
+    float* __restrict__ boundary_dst,
     int n_tokens,
     int channels,
     int kernel,
@@ -320,7 +322,20 @@ __global__ void causal_shortconv_f32_kernel(
                 sum += static_taps[lag] * ring[lag];
             }
         }
-        dst[(size_t)t * channels + c] = (sum + x_cur) / scale;
+        float conv_val = (sum + x_cur) / scale;
+        if (residual_base != nullptr) {
+            float base_val = residual_base[(size_t)t * channels + c];
+            if (boundary_dst != nullptr) {
+                if (t == 0) {
+                    boundary_dst[c] = base_val;
+                }
+                dst[(size_t)t * channels + c] = conv_val;
+            } else {
+                dst[(size_t)t * channels + c] = base_val + conv_val;
+            }
+        } else {
+            dst[(size_t)t * channels + c] = conv_val;
+        }
 
         for (int lag = kernel - 1; lag >= 1; --lag) {
             ring[lag] = ring[lag - 1];
@@ -493,11 +508,13 @@ __global__ void inkling_local_qkvr_prep_store_q8_kernel(const InklingLocalQkvrAr
 
 extern "C" {
 
-__host__ int mantleCudaCausalShortConvStaticF32(
+static int launch_causal_shortconv_static(
     float* dst,
     const float* src,
     const float* weight,
     float* state,
+    const float* residual_base,
+    float* boundary_dst,
     int n_tokens,
     int channels,
     int kernel,
@@ -512,12 +529,47 @@ __host__ int mantleCudaCausalShortConvStaticF32(
     const unsigned grid_size = (unsigned)(((size_t)channels + block_size - 1) / block_size);
     if (kernel == 4) {
         causal_shortconv_f32_kernel<false, 4><<<grid_size, block_size, 0, stream>>>(
-            dst, src, weight, nullptr, state, n_tokens, channels, kernel, 1, channels, scale);
+            dst, src, weight, nullptr, state, residual_base, boundary_dst, n_tokens, channels,
+            kernel, 1, channels, scale);
     } else {
         causal_shortconv_f32_kernel<false, 16><<<grid_size, block_size, 0, stream>>>(
-            dst, src, weight, nullptr, state, n_tokens, channels, kernel, 1, channels, scale);
+            dst, src, weight, nullptr, state, residual_base, boundary_dst, n_tokens, channels,
+            kernel, 1, channels, scale);
     }
     return cudaGetLastError();
+}
+
+__host__ int mantleCudaCausalShortConvStaticF32(
+    float* dst,
+    const float* src,
+    const float* weight,
+    float* state,
+    int n_tokens,
+    int channels,
+    int kernel,
+    cudaStream_t stream
+) {
+    return launch_causal_shortconv_static(
+        dst, src, weight, state, nullptr, nullptr, n_tokens, channels, kernel, stream);
+}
+
+__host__ int mantleCudaCausalShortConvStaticResidualF32(
+    float* dst,
+    const float* src,
+    const float* weight,
+    float* state,
+    const float* residual_base,
+    float* boundary_dst,
+    int n_tokens,
+    int channels,
+    int kernel,
+    cudaStream_t stream
+) {
+    if (!residual_base) {
+        return cudaErrorInvalidValue;
+    }
+    return launch_causal_shortconv_static(
+        dst, src, weight, state, residual_base, boundary_dst, n_tokens, channels, kernel, stream);
 }
 
 __host__ int mantleCudaCausalShortConvDynamicF32(
@@ -542,10 +594,12 @@ __host__ int mantleCudaCausalShortConvDynamicF32(
     const unsigned grid_size = (unsigned)(((size_t)channels + block_size - 1) / block_size);
     if (kernel == 4) {
         causal_shortconv_f32_kernel<true, 4><<<grid_size, block_size, 0, stream>>>(
-            dst, src, static_weight, dynamic, state, n_tokens, channels, kernel, heads, head_dim, scale);
+            dst, src, static_weight, dynamic, state, nullptr, nullptr, n_tokens, channels, kernel,
+            heads, head_dim, scale);
     } else {
         causal_shortconv_f32_kernel<true, 16><<<grid_size, block_size, 0, stream>>>(
-            dst, src, static_weight, dynamic, state, n_tokens, channels, kernel, heads, head_dim, scale);
+            dst, src, static_weight, dynamic, state, nullptr, nullptr, n_tokens, channels, kernel,
+            heads, head_dim, scale);
     }
     return cudaGetLastError();
 }

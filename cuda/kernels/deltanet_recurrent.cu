@@ -146,6 +146,19 @@ __global__ void deltanet_conv_silu_batch_kernel(
     if (c >= (size_t)channels) return;
 
     const float* kw = conv_w + c * (size_t)klen;
+    if (n == 1 && klen == 4) {
+        const size_t ch = (size_t)channels;
+        const float xt = in[c];
+        const float h0 = state[c];
+        const float h1 = state[ch + c];
+        const float h2 = state[2 * ch + c];
+        float sum = kw[3] * xt + kw[0] * h0 + kw[1] * h1 + kw[2] * h2;
+        state[c] = h1;
+        state[ch + c] = h2;
+        state[2 * ch + c] = xt;
+        out[c] = sum / (1.0f + __expf(-sum));
+        return;
+    }
     if (klen <= 16) {
         float w[16];
         float h[15];
@@ -394,7 +407,7 @@ __global__ void deltanet_recurrent_col_kernel(
     }
 }
 
-template <int HKD, int WARPS>
+template <int HKD, int WARPS, int COL_SLICE = 32>
 __global__ void deltanet_prefill_col_kernel(
     float* __restrict__ state,
     const float* __restrict__ conv_out,
@@ -410,8 +423,12 @@ __global__ void deltanet_prefill_col_kernel(
     int n_key_heads,
     int group_size
 ) {
-    static_assert(HKD % WARPS == 0, "HKD must be divisible by WARPS");
-    static_assert(HKD / WARPS <= 32, "K_PER_WARP must fit in one warp");
+    constexpr int COL_SUB = 32 / COL_SLICE;
+    constexpr int TOTAL_SLICES = WARPS * COL_SUB;
+    constexpr int K_PER_THREAD = HKD / TOTAL_SLICES;
+    static_assert(32 % COL_SLICE == 0, "COL_SLICE must divide warp width 32");
+    static_assert(HKD % TOTAL_SLICES == 0, "HKD must be divisible by TOTAL_SLICES");
+    static_assert(K_PER_THREAD <= COL_SLICE, "K_PER_THREAD must fit in COL_SLICE lanes");
 
     const int hv = blockIdx.x;
     if (hv >= n_value_heads || n <= 0) return;
@@ -419,12 +436,14 @@ __global__ void deltanet_prefill_col_kernel(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int v_idx = blockIdx.y * 32 + lane;
+    const int sub = lane / COL_SLICE;
+    const int v_off = lane % COL_SLICE;
+    const int slice = warp * COL_SUB + sub;
+    const int v_idx = blockIdx.y * COL_SLICE + v_off;
     const bool valid_v = v_idx < head_value_dim;
     const int hk = (group_size > 1) ? (hv / group_size) : hv;
 
-    constexpr int K_PER_WARP = HKD / WARPS;
-    const int k_start = warp * K_PER_WARP;
+    const int k_start = slice * K_PER_THREAD;
 
     const int key_dim = n_key_heads * HKD;
     const int value_dim = n_value_heads * head_value_dim;
@@ -442,12 +461,12 @@ __global__ void deltanet_prefill_col_kernel(
     __shared__ float red_q[WARPS];
     __shared__ float red_k[WARPS];
     __shared__ float s_scalars[2];
-    __shared__ float red_kv[WARPS][32];
-    __shared__ float red_out[WARPS][32];
+    __shared__ float red_kv[TOTAL_SLICES][COL_SLICE];
+    __shared__ float red_out[TOTAL_SLICES][COL_SLICE];
 
-    float s[K_PER_WARP];
+    float s[K_PER_THREAD];
     #pragma unroll
-    for (int i = 0; i < K_PER_WARP; ++i) {
+    for (int i = 0; i < K_PER_THREAD; ++i) {
         s[i] = valid_v ? state_h[base_off + (size_t)i * stride] : 0.0f;
     }
 
@@ -459,8 +478,8 @@ __global__ void deltanet_prefill_col_kernel(
         float* out_t = out + (size_t)t * (size_t)value_dim + (size_t)hv * stride;
         const size_t t_hv = (size_t)t * (size_t)n_value_heads + (size_t)hv;
 
-        const float qv = (lane < K_PER_WARP) ? q_t[k_start + lane] : 0.0f;
-        const float kv = (lane < K_PER_WARP) ? k_t[k_start + lane] : 0.0f;
+        const float qv = (v_off < K_PER_THREAD) ? q_t[k_start + v_off] : 0.0f;
+        const float kv = (v_off < K_PER_THREAD) ? k_t[k_start + v_off] : 0.0f;
         float q_sq = qv * qv;
         float k_sq = kv * kv;
         #pragma unroll
@@ -471,7 +490,7 @@ __global__ void deltanet_prefill_col_kernel(
 
         float dec = 0.0f;
         float bet = 0.0f;
-        if (WARPS > 1) {
+        if constexpr (WARPS > 1) {
             if (lane == 0) {
                 red_q[warp] = q_sq;
                 red_k[warp] = k_sq;
@@ -507,20 +526,20 @@ __global__ void deltanet_prefill_col_kernel(
 
         float kvMem = 0.0f;
         #pragma unroll
-        for (int i = 0; i < K_PER_WARP; ++i) {
-            const float k_val = __shfl_sync(0xffffffffu, k_lane, i);
+        for (int i = 0; i < K_PER_THREAD; ++i) {
+            const float k_val = __shfl_sync(0xffffffffu, k_lane, sub * COL_SLICE + i);
             const float sk = s[i] * dec;
             s[i] = sk;
             kvMem += sk * k_val;
         }
 
-        if (WARPS > 1) {
-            red_kv[warp][lane] = kvMem;
+        if constexpr (TOTAL_SLICES > 1) {
+            red_kv[slice][v_off] = kvMem;
             __syncthreads();
             float total = 0.0f;
             #pragma unroll
-            for (int w = 0; w < WARPS; ++w) {
-                total += red_kv[w][lane];
+            for (int sl = 0; sl < TOTAL_SLICES; ++sl) {
+                total += red_kv[sl][v_off];
             }
             kvMem = total;
         }
@@ -530,22 +549,22 @@ __global__ void deltanet_prefill_col_kernel(
 
         float sum = 0.0f;
         #pragma unroll
-        for (int i = 0; i < K_PER_WARP; ++i) {
-            const float k_val = __shfl_sync(0xffffffffu, k_lane, i);
-            const float q_val = __shfl_sync(0xffffffffu, q_lane, i);
+        for (int i = 0; i < K_PER_THREAD; ++i) {
+            const float k_val = __shfl_sync(0xffffffffu, k_lane, sub * COL_SLICE + i);
+            const float q_val = __shfl_sync(0xffffffffu, q_lane, sub * COL_SLICE + i);
             const float sk = s[i] + k_val * delta;
             s[i] = sk;
             sum += sk * q_val;
         }
 
-        if (WARPS > 1) {
-            red_out[warp][lane] = sum;
+        if constexpr (TOTAL_SLICES > 1) {
+            red_out[slice][v_off] = sum;
             __syncthreads();
-            if (warp == 0 && valid_v) {
+            if (slice == 0 && valid_v) {
                 float total = 0.0f;
                 #pragma unroll
-                for (int w = 0; w < WARPS; ++w) {
-                    total += red_out[w][lane];
+                for (int sl = 0; sl < TOTAL_SLICES; ++sl) {
+                    total += red_out[sl][v_off];
                 }
                 out_t[v_idx] = total * scale;
             }
@@ -556,7 +575,7 @@ __global__ void deltanet_prefill_col_kernel(
 
     if (valid_v) {
         #pragma unroll
-        for (int i = 0; i < K_PER_WARP; ++i) {
+        for (int i = 0; i < K_PER_THREAD; ++i) {
             state_h[base_off + (size_t)i * stride] = s[i];
         }
     }
@@ -646,6 +665,13 @@ int mantleCudaDeltaNetPrefillF32(
     cudaStream_t stream
 ) {
     if (head_key_dim == 16 || head_key_dim == 64 || head_key_dim == 128) {
+        if (head_key_dim == 128 && n == 1 && (head_value_dim & 7) == 0) {
+            dim3 grid((unsigned)n_value_heads, (unsigned)(head_value_dim / 8));
+            deltanet_prefill_col_kernel<128, 4, 8><<<grid, 128, 0, stream>>>(
+                state, conv_out, a_log, delta_a, delta_b, dt_bias, out, scale,
+                n, head_value_dim, n_value_heads, n_key_heads, group_size);
+            return cudaGetLastError();
+        }
         dim3 grid((unsigned)n_value_heads, (unsigned)((head_value_dim + 31) / 32));
         if (head_key_dim == 16) {
             deltanet_prefill_col_kernel<16, 1><<<grid, 32, 0, stream>>>(

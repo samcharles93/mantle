@@ -63,35 +63,26 @@ __device__ __forceinline__ float mg_read_w(const void* w, size_t idx) {
 }
 
 template <int MAX_ROWS, int MAX_QUERIES>
-__global__ void block_residual_multi_f32_kernel(
+__device__ __forceinline__ void block_residual_compute_weights(
     const float* __restrict__ stack,
-    const float* __restrict__ cur,
+    const float* __restrict__ cur_t,
     const float* __restrict__ queries,
-    float* __restrict__ outs,
     float eps,
     int rows,
     int n_queries,
     int hidden,
     int64_t stack_row_stride,
-    int64_t out_query_stride
+    int t,
+    bool vec4_p1,
+    float (*weights)[MAX_ROWS],
+    float* inv_rms
 ) {
     constexpr int NUM_WARPS = 16;
-    int t = blockIdx.x;
-    int tid = threadIdx.x;
-    int lane = tid & 31;
-    int warp = tid >> 5;
-
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
     __shared__ float warp_buf[NUM_WARPS][MAX_QUERIES + 1];
-    __shared__ float inv_rms[MAX_ROWS];
-    __shared__ float weights[MAX_QUERIES][MAX_ROWS];
-
-    const float* cur_t = cur + (int64_t)t * hidden;
     const float scale = rsqrtf((float)hidden);
-    const bool vec4_p1 = ((hidden & 3) == 0) && ((stack_row_stride & 3) == 0)
-        && (((uintptr_t)cur & 15) == 0) && (((uintptr_t)queries & 15) == 0)
-        && (rows <= 1 || (((uintptr_t)stack & 15) == 0));
-    const bool vec4_p2 = vec4_p1 && ((out_query_stride & 3) == 0)
-        && (((uintptr_t)outs & 15) == 0);
 
     // Pass 1: assign at least one warp per boundary row so all rows run concurrently.
     const int warps_per_row = NUM_WARPS / rows;
@@ -181,6 +172,37 @@ __global__ void block_residual_multi_f32_kernel(
         }
     }
     __syncthreads();
+}
+
+template <int MAX_ROWS, int MAX_QUERIES>
+__global__ void block_residual_multi_f32_kernel(
+    const float* __restrict__ stack,
+    const float* __restrict__ cur,
+    const float* __restrict__ queries,
+    float* __restrict__ outs,
+    float eps,
+    int rows,
+    int n_queries,
+    int hidden,
+    int64_t stack_row_stride,
+    int64_t out_query_stride
+) {
+    int t = blockIdx.x;
+    int tid = threadIdx.x;
+
+    __shared__ float inv_rms[MAX_ROWS];
+    __shared__ float weights[MAX_QUERIES][MAX_ROWS];
+
+    const float* cur_t = cur + (int64_t)t * hidden;
+    const bool vec4_p1 = ((hidden & 3) == 0) && ((stack_row_stride & 3) == 0)
+        && (((uintptr_t)cur & 15) == 0) && (((uintptr_t)queries & 15) == 0)
+        && (rows <= 1 || (((uintptr_t)stack & 15) == 0));
+    const bool vec4_p2 = vec4_p1 && ((out_query_stride & 3) == 0)
+        && (((uintptr_t)outs & 15) == 0);
+
+    block_residual_compute_weights<MAX_ROWS, MAX_QUERIES>(
+        stack, cur_t, queries, eps, rows, n_queries, hidden, stack_row_stride, t, vec4_p1, weights,
+        inv_rms);
 
     // Pass 2: one read of each row accumulates all n_queries outputs.
     if (vec4_p2) {
@@ -232,16 +254,100 @@ __global__ void block_residual_multi_f32_kernel(
     }
 }
 
+template <int MAX_ROWS>
+__global__ void block_residual_rmsnorm_quant_f32_kernel(
+    const float* __restrict__ stack,
+    const float* __restrict__ cur,
+    const float* __restrict__ query,
+    float* __restrict__ normed_out,
+    float* __restrict__ raw_out,
+    const float* __restrict__ norm_weight,
+    int8_t* __restrict__ xq,
+    float* __restrict__ xs,
+    float res_eps,
+    float norm_eps,
+    int rows,
+    int hidden,
+    int64_t stack_row_stride
+) {
+    const int tid = threadIdx.x;
+    __shared__ float inv_rms[MAX_ROWS];
+    __shared__ float weights[1][MAX_ROWS];
+    __shared__ float red_buf[16];
+
+    const bool vec4_p1 = ((hidden & 3) == 0) && ((stack_row_stride & 3) == 0)
+        && (((uintptr_t)cur & 15) == 0) && (((uintptr_t)query & 15) == 0)
+        && (rows <= 1 || (((uintptr_t)stack & 15) == 0));
+
+    block_residual_compute_weights<MAX_ROWS, 1>(
+        stack, cur, query, res_eps, rows, 1, hidden, stack_row_stride, 0, vec4_p1, weights,
+        inv_rms);
+
+    float sum_sq = 0.0f;
+    if (vec4_p1 && (((uintptr_t)normed_out & 15) == 0)
+        && (!raw_out || (((uintptr_t)raw_out & 15) == 0))) {
+        const int hidden4 = hidden >> 2;
+        for (int i4 = tid; i4 < hidden4; i4 += blockDim.x) {
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int row = 0; row < rows; ++row) {
+                const float* row_ptr = (row < rows - 1) ? (stack + (int64_t)row * stack_row_stride) : cur;
+                const float4 v = reinterpret_cast<const float4*>(row_ptr)[i4];
+                const float w = weights[0][row];
+                acc.x = fmaf(w, v.x, acc.x);
+                acc.y = fmaf(w, v.y, acc.y);
+                acc.z = fmaf(w, v.z, acc.z);
+                acc.w = fmaf(w, v.w, acc.w);
+            }
+            reinterpret_cast<float4*>(normed_out)[i4] = acc;
+            if (raw_out != nullptr) {
+                reinterpret_cast<float4*>(raw_out)[i4] = acc;
+            }
+            sum_sq += acc.x * acc.x + acc.y * acc.y + acc.z * acc.z + acc.w * acc.w;
+        }
+    } else {
+        for (int i = tid; i < hidden; i += blockDim.x) {
+            float acc = 0.0f;
+            for (int row = 0; row < rows; ++row) {
+                const float* row_ptr = (row < rows - 1) ? (stack + (int64_t)row * stack_row_stride) : cur;
+                acc = fmaf(weights[0][row], row_ptr[i], acc);
+            }
+            normed_out[i] = acc;
+            if (raw_out != nullptr) {
+                raw_out[i] = acc;
+            }
+            sum_sq += acc * acc;
+        }
+    }
+    const float total_sq = block_reduce_sum(sum_sq, red_buf);
+    const float norm_scale = rsqrtf(total_sq / (float)hidden + norm_eps);
+
+    for (int base = 0; base < hidden; base += blockDim.x) {
+        const int i = base + tid;
+        const int valid = i < hidden;
+        float val = 0.0f;
+        if (valid) {
+            val = normed_out[i] * norm_scale * norm_weight[i];
+            normed_out[i] = val;
+        }
+        if (xq != nullptr) {
+            const int warp_base = base + (tid & ~31);
+            if (warp_base < hidden) {
+                mantle_quantize_block_32(val, valid, tid & 31, xq, xs, warp_base >> 5);
+            }
+        }
+    }
+}
+
 template <bool IsBf16>
-__global__ void message_gate_down_kernel(
+__device__ __forceinline__ void mg_down_slot(
     float* __restrict__ out_rank,
     const float* __restrict__ input,
     const float* __restrict__ msg,
     const void* __restrict__ w_down,
     float eps,
-    int hidden
+    int hidden,
+    int r
 ) {
-    const int r = blockIdx.x;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -251,14 +357,68 @@ __global__ void message_gate_down_kernel(
     float sum_b = 0.0f;
     float dot_a = 0.0f;
     float dot_b = 0.0f;
-    for (int i = tid; i < hidden; i += blockDim.x) {
-        float va = input[i];
-        float vb = msg[i];
-        sum_a += va * va;
-        sum_b += vb * vb;
-        dot_a = fmaf(mg_read_w<IsBf16>(w_down, row_off + static_cast<size_t>(i)), va, dot_a);
-        dot_b = fmaf(
-            mg_read_w<IsBf16>(w_down, row_off + static_cast<size_t>(hidden + i)), vb, dot_b);
+    if constexpr (IsBf16) {
+        const uint16_t* wa = static_cast<const uint16_t*>(w_down) + row_off;
+        const uint16_t* wb = wa + hidden;
+        if ((hidden & 7) == 0 &&
+            (((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(msg) |
+               reinterpret_cast<uintptr_t>(wa) | reinterpret_cast<uintptr_t>(wb)) & 15u) == 0)) {
+            const int n8 = hidden >> 3;
+            const float4* iv = reinterpret_cast<const float4*>(input);
+            const float4* mv = reinterpret_cast<const float4*>(msg);
+            const uint4* wav = reinterpret_cast<const uint4*>(wa);
+            const uint4* wbv = reinterpret_cast<const uint4*>(wb);
+            for (int i8 = tid; i8 < n8; i8 += blockDim.x) {
+                const float4 a0 = __ldg(iv + i8 * 2);
+                const float4 a1 = __ldg(iv + i8 * 2 + 1);
+                const float4 b0 = __ldg(mv + i8 * 2);
+                const float4 b1 = __ldg(mv + i8 * 2 + 1);
+                const uint4 wa8 = __ldg(wav + i8);
+                const uint4 wb8 = __ldg(wbv + i8);
+                sum_a += a0.x * a0.x + a0.y * a0.y + a0.z * a0.z + a0.w * a0.w +
+                         a1.x * a1.x + a1.y * a1.y + a1.z * a1.z + a1.w * a1.w;
+                sum_b += b0.x * b0.x + b0.y * b0.y + b0.z * b0.z + b0.w * b0.w +
+                         b1.x * b1.x + b1.y * b1.y + b1.z * b1.z + b1.w * b1.w;
+                auto bf_lo = [](uint32_t p) { return __uint_as_float((p & 0xffffu) << 16); };
+                auto bf_hi = [](uint32_t p) { return __uint_as_float(p & 0xffff0000u); };
+                dot_a = fmaf(bf_lo(wa8.x), a0.x, dot_a);
+                dot_a = fmaf(bf_hi(wa8.x), a0.y, dot_a);
+                dot_a = fmaf(bf_lo(wa8.y), a0.z, dot_a);
+                dot_a = fmaf(bf_hi(wa8.y), a0.w, dot_a);
+                dot_a = fmaf(bf_lo(wa8.z), a1.x, dot_a);
+                dot_a = fmaf(bf_hi(wa8.z), a1.y, dot_a);
+                dot_a = fmaf(bf_lo(wa8.w), a1.z, dot_a);
+                dot_a = fmaf(bf_hi(wa8.w), a1.w, dot_a);
+                dot_b = fmaf(bf_lo(wb8.x), b0.x, dot_b);
+                dot_b = fmaf(bf_hi(wb8.x), b0.y, dot_b);
+                dot_b = fmaf(bf_lo(wb8.y), b0.z, dot_b);
+                dot_b = fmaf(bf_hi(wb8.y), b0.w, dot_b);
+                dot_b = fmaf(bf_lo(wb8.z), b1.x, dot_b);
+                dot_b = fmaf(bf_hi(wb8.z), b1.y, dot_b);
+                dot_b = fmaf(bf_lo(wb8.w), b1.z, dot_b);
+                dot_b = fmaf(bf_hi(wb8.w), b1.w, dot_b);
+            }
+        } else {
+            for (int i = tid; i < hidden; i += blockDim.x) {
+                float va = input[i];
+                float vb = msg[i];
+                sum_a += va * va;
+                sum_b += vb * vb;
+                dot_a = fmaf(mg_read_w<true>(w_down, row_off + static_cast<size_t>(i)), va, dot_a);
+                dot_b = fmaf(
+                    mg_read_w<true>(w_down, row_off + static_cast<size_t>(hidden + i)), vb, dot_b);
+            }
+        }
+    } else {
+        for (int i = tid; i < hidden; i += blockDim.x) {
+            float va = input[i];
+            float vb = msg[i];
+            sum_a += va * va;
+            sum_b += vb * vb;
+            dot_a = fmaf(mg_read_w<false>(w_down, row_off + static_cast<size_t>(i)), va, dot_a);
+            dot_b = fmaf(
+                mg_read_w<false>(w_down, row_off + static_cast<size_t>(hidden + i)), vb, dot_b);
+        }
     }
 
     __shared__ float warp_buf[8][4];
@@ -287,7 +447,44 @@ __global__ void message_gate_down_kernel(
 }
 
 template <bool IsBf16>
-__global__ void message_gate_up_blend_kernel(
+__global__ void message_gate_down_kernel(
+    float* __restrict__ out_rank,
+    const float* __restrict__ input,
+    const float* __restrict__ msg,
+    const void* __restrict__ w_down,
+    float eps,
+    int hidden
+) {
+    mg_down_slot<IsBf16>(out_rank, input, msg, w_down, eps, hidden, blockIdx.x);
+}
+
+struct MessageGateBatch3Params {
+    float* out_rank;
+    float* inputs[3];
+    const float* message;
+    const void* w_down[3];
+    const void* w_forget[3];
+    const void* w_gain[3];
+    float eps;
+    int hidden;
+    int rank;
+};
+
+template <bool IsBf16>
+__global__ void message_gate_down_batch3_kernel(MessageGateBatch3Params p) {
+    const int s = blockIdx.y;
+    mg_down_slot<IsBf16>(
+        p.out_rank + static_cast<size_t>(s) * p.rank,
+        p.inputs[s],
+        p.message + static_cast<size_t>(s) * p.hidden,
+        p.w_down[s],
+        p.eps,
+        p.hidden,
+        blockIdx.x);
+}
+
+template <bool IsBf16>
+__device__ __forceinline__ void mg_up_blend_slot(
     float* __restrict__ input,
     const float* __restrict__ msg,
     const float* __restrict__ rank_in,
@@ -311,16 +508,69 @@ __global__ void message_gate_up_blend_kernel(
     const size_t row_off = static_cast<size_t>(i) * static_cast<size_t>(rank);
     float f_acc = 0.0f;
     float g_acc = 0.0f;
-    for (int r = lane; r < rank; r += 32) {
-        float rk = s_rank[r];
-        f_acc = fmaf(mg_read_w<IsBf16>(w_forget, row_off + r), rk, f_acc);
-        g_acc = fmaf(mg_read_w<IsBf16>(w_gain, row_off + r), rk, g_acc);
+    if constexpr (IsBf16) {
+        const uint16_t* wf = static_cast<const uint16_t*>(w_forget) + row_off;
+        const uint16_t* wg = static_cast<const uint16_t*>(w_gain) + row_off;
+        if ((rank & 1) == 0 &&
+            (((reinterpret_cast<uintptr_t>(wf) | reinterpret_cast<uintptr_t>(wg)) & 3u) == 0)) {
+            const int r2 = rank >> 1;
+            const uint32_t* wf2 = reinterpret_cast<const uint32_t*>(wf);
+            const uint32_t* wg2 = reinterpret_cast<const uint32_t*>(wg);
+            for (int k2 = lane; k2 < r2; k2 += 32) {
+                const uint32_t fp = __ldg(wf2 + k2);
+                const uint32_t gp = __ldg(wg2 + k2);
+                const float r0 = s_rank[k2 * 2];
+                const float r1 = s_rank[k2 * 2 + 1];
+                f_acc = fmaf(__uint_as_float((fp & 0xffffu) << 16), r0, f_acc);
+                f_acc = fmaf(__uint_as_float(fp & 0xffff0000u), r1, f_acc);
+                g_acc = fmaf(__uint_as_float((gp & 0xffffu) << 16), r0, g_acc);
+                g_acc = fmaf(__uint_as_float(gp & 0xffff0000u), r1, g_acc);
+            }
+        } else {
+            for (int r = lane; r < rank; r += 32) {
+                float rk = s_rank[r];
+                f_acc = fmaf(mg_read_w<true>(w_forget, row_off + r), rk, f_acc);
+                g_acc = fmaf(mg_read_w<true>(w_gain, row_off + r), rk, g_acc);
+            }
+        }
+    } else {
+        for (int r = lane; r < rank; r += 32) {
+            float rk = s_rank[r];
+            f_acc = fmaf(mg_read_w<false>(w_forget, row_off + r), rk, f_acc);
+            g_acc = fmaf(mg_read_w<false>(w_gain, row_off + r), rk, g_acc);
+        }
     }
     f_acc = warp_reduce_sum(f_acc);
     g_acc = warp_reduce_sum(g_acc);
     if (lane == 0) {
         input[i] = (1.0f - tanhf(f_acc)) * input[i] + tanhf(g_acc) * msg[i];
     }
+}
+
+template <bool IsBf16>
+__global__ void message_gate_up_blend_kernel(
+    float* __restrict__ input,
+    const float* __restrict__ msg,
+    const float* __restrict__ rank_in,
+    const void* __restrict__ w_forget,
+    const void* __restrict__ w_gain,
+    int hidden,
+    int rank
+) {
+    mg_up_blend_slot<IsBf16>(input, msg, rank_in, w_forget, w_gain, hidden, rank);
+}
+
+template <bool IsBf16>
+__global__ void message_gate_up_blend_batch3_kernel(MessageGateBatch3Params p) {
+    const int s = blockIdx.y;
+    mg_up_blend_slot<IsBf16>(
+        p.inputs[s],
+        p.message + static_cast<size_t>(s) * p.hidden,
+        p.out_rank + static_cast<size_t>(s) * p.rank,
+        p.w_forget[s],
+        p.w_gain[s],
+        p.hidden,
+        p.rank);
 }
 
 // Per-head L2 clip with optional per-element learned scale and optional
@@ -842,6 +1092,121 @@ int mantleCudaMessageGateUpBlendBF16(
     int grid = (hidden + 3) / 4;
     message_gate_up_blend_kernel<true><<<grid, 128, 0, stream>>>(
         input, message + message_offset, rank_in, w_forget, w_gain, hidden, rank);
+    return cudaGetLastError();
+}
+
+int mantleCudaBlockResidualRmsNormQuantF32(
+    const float* stack,
+    const float* cur,
+    const float* query,
+    float* normed_out,
+    float* raw_out,
+    const float* norm_weight,
+    int8_t* xq,
+    float* xs,
+    float res_eps,
+    float norm_eps,
+    int rows,
+    int hidden,
+    int64_t stack_row_stride,
+    cudaStream_t stream
+) {
+    if (!cur || !query || !normed_out || !norm_weight || rows <= 0 || rows > 16 || hidden <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (rows > 1 && !stack) {
+        return cudaErrorInvalidValue;
+    }
+    if (xq && !xs) {
+        return cudaErrorInvalidValue;
+    }
+    block_residual_rmsnorm_quant_f32_kernel<16><<<1, 512, 0, stream>>>(
+        stack, cur, query, normed_out, raw_out, norm_weight, xq, xs, res_eps, norm_eps, rows,
+        hidden, stack_row_stride);
+    return cudaGetLastError();
+}
+
+int mantleCudaMessageGateDownBatch3(
+    float* out_rank,
+    float* in0,
+    float* in1,
+    float* in2,
+    const float* message,
+    const void* wd0,
+    const void* wd1,
+    const void* wd2,
+    float eps,
+    int hidden,
+    int rank,
+    int is_bf16,
+    cudaStream_t stream
+) {
+    if (!out_rank || !in0 || !in1 || !in2 || !message || !wd0 || !wd1 || !wd2 || hidden <= 0 ||
+        rank <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    MessageGateBatch3Params p{};
+    p.out_rank = out_rank;
+    p.inputs[0] = in0;
+    p.inputs[1] = in1;
+    p.inputs[2] = in2;
+    p.message = message;
+    p.w_down[0] = wd0;
+    p.w_down[1] = wd1;
+    p.w_down[2] = wd2;
+    p.eps = eps;
+    p.hidden = hidden;
+    p.rank = rank;
+    dim3 grid(static_cast<unsigned>(rank), 3);
+    if (is_bf16) {
+        message_gate_down_batch3_kernel<true><<<grid, 256, 0, stream>>>(p);
+    } else {
+        message_gate_down_batch3_kernel<false><<<grid, 256, 0, stream>>>(p);
+    }
+    return cudaGetLastError();
+}
+
+int mantleCudaMessageGateUpBlendBatch3(
+    float* in0,
+    float* in1,
+    float* in2,
+    const float* message,
+    const float* rank_in,
+    const void* wf0,
+    const void* wf1,
+    const void* wf2,
+    const void* wg0,
+    const void* wg1,
+    const void* wg2,
+    int hidden,
+    int rank,
+    int is_bf16,
+    cudaStream_t stream
+) {
+    if (!in0 || !in1 || !in2 || !message || !rank_in || !wf0 || !wf1 || !wf2 || !wg0 || !wg1 ||
+        !wg2 || hidden <= 0 || rank <= 0 || rank > 256) {
+        return cudaErrorInvalidValue;
+    }
+    MessageGateBatch3Params p{};
+    p.out_rank = const_cast<float*>(rank_in);
+    p.inputs[0] = in0;
+    p.inputs[1] = in1;
+    p.inputs[2] = in2;
+    p.message = message;
+    p.w_forget[0] = wf0;
+    p.w_forget[1] = wf1;
+    p.w_forget[2] = wf2;
+    p.w_gain[0] = wg0;
+    p.w_gain[1] = wg1;
+    p.w_gain[2] = wg2;
+    p.hidden = hidden;
+    p.rank = rank;
+    dim3 grid(static_cast<unsigned>((hidden + 3) / 4), 3);
+    if (is_bf16) {
+        message_gate_up_blend_batch3_kernel<true><<<grid, 128, 0, stream>>>(p);
+    } else {
+        message_gate_up_blend_batch3_kernel<false><<<grid, 128, 0, stream>>>(p);
+    }
     return cudaGetLastError();
 }
 

@@ -9,6 +9,31 @@ __device__ __forceinline__ float sigmoid_exact(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
+__device__ __forceinline__ float rmsnorm_gated_block_sum_f32(float val, float *warp_smem) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int warps = (blockDim.x + 31) >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_down_sync(0xffffffffu, val, off);
+    }
+    if (lane == 0) {
+        warp_smem[warp] = val;
+    }
+    __syncthreads();
+    float total = 0.0f;
+    if (warp == 0) {
+        float wv = (lane < warps) ? warp_smem[lane] : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            wv += __shfl_down_sync(0xffffffffu, wv, off);
+        }
+        total = wv;
+    }
+    return total;
+}
+
 template <bool NormBeforeGate, bool SigmoidGate>
 __global__ void rmsnorm_gated_f32_kernel(
     float *__restrict__ out,
@@ -24,45 +49,29 @@ __global__ void rmsnorm_gated_f32_kernel(
     y += head_offset;
     z += head_offset;
 
-    __shared__ float shmem[256];
+    __shared__ float shmem[32];
     __shared__ float scale;
     const int tid = threadIdx.x;
 
+    float sum_sq = 0.0f;
     if (NormBeforeGate) {
-        float sum_sq = 0.0f;
         for (size_t i = tid; i < (size_t)n; i += blockDim.x) {
             float v = y[i];
             sum_sq += v * v;
         }
-        shmem[tid] = sum_sq;
-        __syncthreads();
-        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-            if (tid < s) shmem[tid] += shmem[tid + s];
-            __syncthreads();
-        }
-        if (tid == 0) {
-            scale = rsqrtf(shmem[0] / float(n) + eps);
-        }
-        __syncthreads();
     } else {
-        float sum_sq = 0.0f;
         for (size_t i = tid; i < (size_t)n; i += blockDim.x) {
             float gate = SigmoidGate ? sigmoid_exact(z[i]) : silu_fast(z[i]);
             float t = y[i] * gate;
             out[i] = t;
             sum_sq += t * t;
         }
-        shmem[tid] = sum_sq;
-        __syncthreads();
-        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-            if (tid < s) shmem[tid] += shmem[tid + s];
-            __syncthreads();
-        }
-        if (tid == 0) {
-            scale = rsqrtf(shmem[0] / float(n) + eps);
-        }
-        __syncthreads();
     }
+    float total = rmsnorm_gated_block_sum_f32(sum_sq, shmem);
+    if (tid == 0) {
+        scale = rsqrtf(total / float(n) + eps);
+    }
+    __syncthreads();
 
     for (size_t base = 0; base < (size_t)n; base += blockDim.x) {
         size_t i = base + (size_t)tid;

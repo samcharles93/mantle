@@ -34,16 +34,18 @@ use crate::{
     AttentionBiasInputs, AttentionOutEpilogue, Blas, Cuda, CudaError, DeviceBuffer, GemmShape,
     QuantTarget, ResidualRmsNorm, add_vectors_n, argmax_rows_into, attention_batch_mixed_biased,
     attention_decode_mixed_biased, attention_decode_mixed_biased_dev,
-    attention_decode_mixed_biased_epilogue, block_residual_multi,
-    causal_short_conv_dynamic_in_place, causal_short_conv_static_in_place, convert_f32_to_bf16_n,
-    decode_chunks, decode_head_warps, inkling_local_qkvr_prep_store_q8, l2_clip_headwise_in_place,
+    attention_decode_mixed_biased_epilogue, block_residual_multi, block_residual_rmsnorm_quant,
+    causal_short_conv_dynamic_in_place, causal_short_conv_static_in_place,
+    causal_short_conv_static_residual, convert_f32_to_bf16_n, decode_chunks, decode_head_warps,
+    inkling_local_qkvr_prep_store_q8, l2_clip_headwise_in_place,
     l2_clip_log_scale_headwise_in_place, l2_clip_log_scale_headwise_in_place_dev,
     log_scale_positions_in_place, logit_softcap, logit_softcap_n, message_gate_down,
-    message_gate_up_blend, mul_sigmoid, mul_sigmoid_quant, rms0_concat_pair,
-    rms0_headwise_in_place, rmsnorm, rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n,
-    small_bf16_matvec_f32, store_kv_f16_rows, store_kv_pairs_f16, store_kv_pairs_f16_dev,
-    store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev, store_kv_q8_rows,
-    supports_fused_out_gate_quant, tanh_gated_blend_in_place,
+    message_gate_down_batch3, message_gate_up_blend, message_gate_up_blend_batch3, mul_sigmoid,
+    mul_sigmoid_quant, rms0_concat_pair, rms0_headwise_in_place, rmsnorm, rmsnorm_rows,
+    scale_f32_in_place, scale_f32_in_place_n, small_bf16_matvec_f32, store_kv_f16_rows,
+    store_kv_pairs_f16, store_kv_pairs_f16_dev, store_kv_pairs_q8_row_broadcast,
+    store_kv_pairs_q8_row_broadcast_dev, store_kv_q8_rows, supports_fused_out_gate_quant,
+    tanh_gated_blend_in_place,
 };
 
 /// Unweighted RMS epsilon for block-attention residuals.
@@ -653,7 +655,7 @@ impl LoopedScratch {
             + s.hidden // previous_hidden
             + 4 * s.hidden // message_out
             + 2 * s.hidden // gate_concat
-            + s.max_rank // gate_rank
+            + 3 * s.max_rank // gate_rank
             + s.hidden // gate_forget
             + s.hidden // gate_gain
             + s.hidden // mlp_input
@@ -682,7 +684,7 @@ impl LoopedScratch {
             previous_hidden: cuda.alloc_f32(s.hidden)?,
             message_out: cuda.alloc_f32(4 * s.hidden)?,
             gate_concat: cuda.alloc_f32(2 * s.hidden)?,
-            gate_rank: cuda.alloc_f32(s.max_rank)?,
+            gate_rank: cuda.alloc_f32(3 * s.max_rank)?,
             gate_forget: cuda.alloc_f32(s.hidden)?,
             gate_gain: cuda.alloc_f32(s.hidden)?,
             mlp_input: cuda.alloc_f32(s.hidden)?,
@@ -2292,14 +2294,15 @@ pub(super) fn run_looped_core_layers(
 
     // Final block-attention residual, output norm, lm_head, softcap.
     let _p = PhaseScope::new(cuda, Phase::OutputNorm);
+    let lm_ready = lm_head_quantised_width(output, mode);
     let section = span!(
         cuda,
         Op::BlockResidual,
-        Cost::traffic(0),
+        cost::norm(hidden, lm_ready),
         "output_block_residual [1x{hidden}]"
     );
     let final_rows = block_count + 1;
-    block_residual_multi(
+    block_residual_rmsnorm_quant(
         cuda,
         if block_count > 0 {
             Some(&looped.scratch.block_rows)
@@ -2308,51 +2311,21 @@ pub(super) fn run_looped_core_layers(
         },
         &scratch.x,
         &looped.output_residual_query,
-        &mut looped.scratch.block_outs,
+        &mut scratch.norm,
+        None,
+        output_norm,
         BLOCK_RESIDUAL_EPS,
+        eps,
         final_rows,
-        1,
-        1,
         hidden,
         hidden,
-        hidden,
-    )?;
-    copy_d2d(
-        cuda,
-        &looped.scratch.mlp_input,
-        0,
-        &looped.scratch.block_outs,
-        0,
-        hidden,
+        lm_ready.map(|cols| QuantTarget {
+            xq: &mut scratch.x_quant,
+            xs: &mut scratch.x_scale,
+            cols,
+        }),
     )?;
     drop(section);
-    let lm_ready = lm_head_quantised_width(output, mode);
-    {
-        let _n = span!(
-            cuda,
-            Op::RmsNorm,
-            cost::norm(hidden, lm_ready),
-            "output_norm [1x{hidden}]"
-        );
-        ResidualRmsNorm {
-            x: &mut looped.scratch.mlp_input,
-            branch: None,
-            post_weight: None,
-            scale: 1.0,
-            norm_weight: output_norm,
-            out: &mut scratch.norm,
-            quant: lm_ready.map(|cols| QuantTarget {
-                xq: &mut scratch.x_quant,
-                xs: &mut scratch.x_scale,
-                cols,
-            }),
-            eps,
-            n: hidden,
-            round_x: false,
-            round_norm: false,
-        }
-        .run(cuda)?;
-    }
     if let Some(dt) = &mut looped.taps {
         dt.record(cuda, exec_visit, &scratch.norm, 1)?;
     }
@@ -2485,146 +2458,248 @@ fn run_looped_layer(
 
     copy_d2d(cuda, &ls.layer_input, 0, &scratch.x, 0, hidden)?;
 
-    let section = span!(
-        cuda,
-        Op::BlockResidual,
-        Cost::traffic(0),
-        "L{index} block_residual_in"
-    );
-    // 1. Attention input block residual.
     let queries = blk
         .block_residual
         .as_ref()
         .ok_or_else(|| unsupported(format!("layer {index}: missing block residual queries")))?;
-    match &queries.attn {
-        None => {
-            copy_d2d(cuda, &ls.q_input, 0, &ls.layer_input, 0, hidden)?;
-            copy_d2d(cuda, &ls.k_input, 0, &ls.layer_input, 0, hidden)?;
-            copy_d2d(cuda, &ls.v_input, 0, &ls.layer_input, 0, hidden)?;
-        }
-        Some(attn_q) => {
-            let rows = *block_count + 1;
-            block_residual_multi(
-                cuda,
-                if *block_count > 0 {
-                    Some(&ls.block_rows)
-                } else {
-                    None
-                },
-                &ls.layer_input,
-                attn_q,
-                &mut ls.block_outs,
-                BLOCK_RESIDUAL_EPS,
-                rows,
-                queries.attn_rows,
-                1,
-                hidden,
-                hidden,
-                hidden,
-            )?;
-            if queries.attn_rows == 1 {
-                copy_d2d(cuda, &ls.q_input, 0, &ls.block_outs, 0, hidden)?;
-                copy_d2d(cuda, &ls.k_input, 0, &ls.block_outs, 0, hidden)?;
-                copy_d2d(cuda, &ls.v_input, 0, &ls.block_outs, 0, hidden)?;
-            } else {
-                copy_d2d(cuda, &ls.q_input, 0, &ls.block_outs, 0, hidden)?;
-                copy_d2d(cuda, &ls.k_input, 0, &ls.block_outs, hidden, hidden)?;
-                copy_d2d(cuda, &ls.v_input, 0, &ls.block_outs, 2 * hidden, hidden)?;
-            }
-        }
-    }
-
-    drop(section);
-    // 1b. Cross-pass message gates on Q, K, V inputs.
-    if has_messages {
-        let _mg = span!(
-            cuda,
-            Op::MessageGate,
-            Cost::traffic(0),
-            "L{index} message_gate_in"
-        );
-        let ctrl = blk
-            .controllers
-            .as_ref()
-            .ok_or_else(|| unsupported(format!("layer {index}: missing message controllers")))?;
-        for (slot, gate, target) in [
-            (0usize, &ctrl.attn, &mut ls.q_input),
-            (1, &ctrl.key, &mut ls.k_input),
-            (2, &ctrl.value, &mut ls.v_input),
-        ] {
-            run_message_gate(
-                cuda,
-                blas,
-                mode,
-                gate,
-                target,
-                &ls.message_out,
-                slot,
-                hidden,
-                eps,
-                &mut ls.gate_concat,
-                &mut ls.gate_rank,
-                &mut ls.gate_forget,
-                &mut ls.gate_gain,
-                &mut scratch.bf16_act,
-                &mut scratch.x_quant,
-                &mut scratch.x_scale,
-            )?;
-        }
-    }
-
+    let (attn_norm, _) = layer.single_norms()?;
     let q_ready = (mode == Int8Decode::Fast)
         .then(|| quantised_width(&attn.wq))
         .flatten();
-    let section = span!(
-        cuda,
-        Op::RmsNorm,
-        cost::norm(hidden, q_ready),
-        "L{index} input_norms [1x{hidden}]"
-    );
-    // 2. Input norms.
-    let _p = PhaseScope::new(cuda, Phase::AttnNorm);
-    let (attn_norm, _) = layer.single_norms()?;
-    ResidualRmsNorm {
-        x: &mut ls.q_input,
-        branch: None,
-        post_weight: None,
-        scale: 1.0,
-        norm_weight: attn_norm,
-        out: &mut ls.q_normed,
-        quant: q_ready.map(|cols| QuantTarget {
-            xq: &mut scratch.x_quant,
-            xs: &mut scratch.x_scale,
-            cols,
-        }),
-        eps,
-        n: hidden,
-        round_x: false,
-        round_norm: false,
-    }
-    .run(cuda)?;
-    if blk.full || has_messages {
-        let (k_norm_w, v_norm_w) = if blk.full {
-            (
-                blk.key_input_norm
-                    .as_ref()
-                    .ok_or_else(|| unsupported(format!("layer {index}: missing key input norm")))?,
-                blk.value_input_norm.as_ref().ok_or_else(|| {
-                    unsupported(format!("layer {index}: missing value input norm"))
-                })?,
-            )
-        } else {
-            (attn_norm, attn_norm)
-        };
-        rmsnorm(cuda, &mut ls.k_normed, &ls.k_input, k_norm_w, eps)?;
-        rmsnorm(cuda, &mut ls.v_normed, &ls.v_input, v_norm_w, eps)?;
-    } else {
-        copy_d2d(cuda, &ls.k_normed, 0, &ls.q_normed, 0, hidden)?;
-        copy_d2d(cuda, &ls.v_normed, 0, &ls.q_normed, 0, hidden)?;
-    }
-    drop(_p);
+    let shared_qkv_input = !blk.full && !has_messages;
+    let fused_in_norm = queries
+        .attn
+        .as_ref()
+        .is_some_and(|_| queries.attn_rows == 1)
+        && !has_messages;
 
-    drop(section);
+    if let Some(attn_q) = &queries.attn
+        && fused_in_norm
+    {
+        let section = span!(
+            cuda,
+            Op::BlockResidual,
+            cost::norm(hidden, q_ready),
+            "L{index} block_residual_in"
+        );
+        let rows = *block_count + 1;
+        block_residual_rmsnorm_quant(
+            cuda,
+            if *block_count > 0 {
+                Some(&ls.block_rows)
+            } else {
+                None
+            },
+            &ls.layer_input,
+            attn_q,
+            &mut ls.q_normed,
+            blk.full.then_some(&mut ls.k_input),
+            attn_norm,
+            BLOCK_RESIDUAL_EPS,
+            eps,
+            rows,
+            hidden,
+            hidden,
+            q_ready.map(|cols| QuantTarget {
+                xq: &mut scratch.x_quant,
+                xs: &mut scratch.x_scale,
+                cols,
+            }),
+        )?;
+        if blk.full {
+            copy_d2d(cuda, &ls.v_input, 0, &ls.k_input, 0, hidden)?;
+        } else {
+            if matches!(blk.key_conv, Some(DeviceDepthwiseConv::Dynamic { .. })) {
+                copy_d2d(cuda, &ls.k_normed, 0, &ls.q_normed, 0, hidden)?;
+            }
+            if matches!(blk.value_conv, Some(DeviceDepthwiseConv::Dynamic { .. })) {
+                copy_d2d(cuda, &ls.v_normed, 0, &ls.q_normed, 0, hidden)?;
+            }
+        }
+        drop(section);
+    } else {
+        let section = span!(
+            cuda,
+            Op::BlockResidual,
+            Cost::traffic(0),
+            "L{index} block_residual_in"
+        );
+        match &queries.attn {
+            None => {
+                copy_d2d(cuda, &ls.q_input, 0, &ls.layer_input, 0, hidden)?;
+                copy_d2d(cuda, &ls.k_input, 0, &ls.layer_input, 0, hidden)?;
+                copy_d2d(cuda, &ls.v_input, 0, &ls.layer_input, 0, hidden)?;
+            }
+            Some(attn_q) => {
+                let rows = *block_count + 1;
+                block_residual_multi(
+                    cuda,
+                    if *block_count > 0 {
+                        Some(&ls.block_rows)
+                    } else {
+                        None
+                    },
+                    &ls.layer_input,
+                    attn_q,
+                    &mut ls.block_outs,
+                    BLOCK_RESIDUAL_EPS,
+                    rows,
+                    queries.attn_rows,
+                    1,
+                    hidden,
+                    hidden,
+                    hidden,
+                )?;
+                if queries.attn_rows == 1 {
+                    copy_d2d(cuda, &ls.q_input, 0, &ls.block_outs, 0, hidden)?;
+                    copy_d2d(cuda, &ls.k_input, 0, &ls.block_outs, 0, hidden)?;
+                    copy_d2d(cuda, &ls.v_input, 0, &ls.block_outs, 0, hidden)?;
+                } else {
+                    copy_d2d(cuda, &ls.q_input, 0, &ls.block_outs, 0, hidden)?;
+                    copy_d2d(cuda, &ls.k_input, 0, &ls.block_outs, hidden, hidden)?;
+                    copy_d2d(cuda, &ls.v_input, 0, &ls.block_outs, 2 * hidden, hidden)?;
+                }
+            }
+        }
+        drop(section);
+
+        // 1b. Cross-pass message gates on Q, K, V inputs.
+        if has_messages {
+            let _mg = span!(
+                cuda,
+                Op::MessageGate,
+                Cost::traffic(0),
+                "L{index} message_gate_in"
+            );
+            let ctrl = blk.controllers.as_ref().ok_or_else(|| {
+                unsupported(format!("layer {index}: missing message controllers"))
+            })?;
+            let is_dense = |w: &Resident| {
+                matches!(
+                    w.layout,
+                    ResidentLayout::DenseBf16 | ResidentLayout::DenseF32
+                )
+            };
+            let gates = [&ctrl.attn, &ctrl.key, &ctrl.value];
+            let r0 = gates[0].rank;
+            let batch_down = gates.iter().all(|g| {
+                g.rank == r0
+                    && is_dense(&g.down)
+                    && g.down.stride == 2 * hidden
+                    && g.down.layout == gates[0].down.layout
+            });
+            let batch_up = r0 <= 256
+                && gates.iter().all(|g| {
+                    g.rank == r0
+                        && is_dense(&g.forget)
+                        && g.forget.layout == gates[0].forget.layout
+                        && g.gain.layout == gates[0].forget.layout
+                        && g.forget.stride == r0
+                        && g.gain.stride == r0
+                });
+            if batch_down && batch_up {
+                message_gate_down_batch3(
+                    cuda,
+                    &mut ls.gate_rank,
+                    &mut ls.q_input,
+                    &mut ls.k_input,
+                    &mut ls.v_input,
+                    &ls.message_out,
+                    [
+                        &gates[0].down.buffers.primary,
+                        &gates[1].down.buffers.primary,
+                        &gates[2].down.buffers.primary,
+                    ],
+                    eps,
+                    hidden,
+                    r0,
+                )?;
+                message_gate_up_blend_batch3(
+                    cuda,
+                    &mut ls.q_input,
+                    &mut ls.k_input,
+                    &mut ls.v_input,
+                    &ls.message_out,
+                    &ls.gate_rank,
+                    [
+                        &gates[0].forget.buffers.primary,
+                        &gates[1].forget.buffers.primary,
+                        &gates[2].forget.buffers.primary,
+                    ],
+                    [
+                        &gates[0].gain.buffers.primary,
+                        &gates[1].gain.buffers.primary,
+                        &gates[2].gain.buffers.primary,
+                    ],
+                    hidden,
+                    r0,
+                )?;
+            } else {
+                for (slot, gate, target) in [
+                    (0usize, &ctrl.attn, &mut ls.q_input),
+                    (1, &ctrl.key, &mut ls.k_input),
+                    (2, &ctrl.value, &mut ls.v_input),
+                ] {
+                    run_message_gate(
+                        cuda,
+                        blas,
+                        mode,
+                        gate,
+                        target,
+                        &ls.message_out,
+                        slot,
+                        hidden,
+                        eps,
+                        &mut ls.gate_concat,
+                        &mut ls.gate_rank,
+                        &mut ls.gate_forget,
+                        &mut ls.gate_gain,
+                        &mut scratch.bf16_act,
+                        &mut scratch.x_quant,
+                        &mut scratch.x_scale,
+                    )?;
+                }
+            }
+        }
+
+        let section = span!(
+            cuda,
+            Op::RmsNorm,
+            cost::norm(hidden, q_ready),
+            "L{index} input_norms [1x{hidden}]"
+        );
+        // 2. Q input norm (K and V norms fuse quantization just before wk/wv when distinct).
+        let _p = PhaseScope::new(cuda, Phase::AttnNorm);
+        ResidualRmsNorm {
+            x: &mut ls.q_input,
+            branch: None,
+            post_weight: None,
+            scale: 1.0,
+            norm_weight: attn_norm,
+            out: &mut ls.q_normed,
+            quant: q_ready.map(|cols| QuantTarget {
+                xq: &mut scratch.x_quant,
+                xs: &mut scratch.x_scale,
+                cols,
+            }),
+            eps,
+            n: hidden,
+            round_x: false,
+            round_norm: false,
+        }
+        .run(cuda)?;
+        if shared_qkv_input {
+            if matches!(blk.key_conv, Some(DeviceDepthwiseConv::Dynamic { .. })) {
+                copy_d2d(cuda, &ls.k_normed, 0, &ls.q_normed, 0, hidden)?;
+            }
+            if matches!(blk.value_conv, Some(DeviceDepthwiseConv::Dynamic { .. })) {
+                copy_d2d(cuda, &ls.v_normed, 0, &ls.q_normed, 0, hidden)?;
+            }
+        }
+        drop(_p);
+        drop(section);
+    }
+
     let section = span!(
         cuda,
         Op::QkvProj,
@@ -2645,7 +2720,7 @@ fn run_looped_layer(
         "L{index} qkv_proj [1x{hidden}]"
     );
     // 3. Projections from q_normed (grouped so BF16 conversion runs once),
-    // plus separate K/V projections when K/V have their own normed inputs.
+    // plus fused norm+quant and projection for K/V when K/V have distinct inputs.
     let _p = PhaseScope::new(cuda, Phase::QkvProj);
     let wk = attn
         .wk
@@ -2655,7 +2730,6 @@ fn run_looped_layer(
         .wv
         .as_ref()
         .ok_or_else(|| unsupported(format!("layer {index}: missing wv")))?;
-    let shared_qkv_input = !blk.full && !has_messages;
     {
         let mut q_targets: Vec<(&Resident, &mut DeviceBuffer)> = Vec::with_capacity(6);
         q_targets.push((&attn.wq, &mut scratch.q));
@@ -2685,7 +2759,40 @@ fn run_looped_layer(
         )?;
     }
     if !shared_qkv_input {
-        project(
+        let (k_norm_w, v_norm_w) = if blk.full {
+            (
+                blk.key_input_norm
+                    .as_ref()
+                    .ok_or_else(|| unsupported(format!("layer {index}: missing key input norm")))?,
+                blk.value_input_norm.as_ref().ok_or_else(|| {
+                    unsupported(format!("layer {index}: missing value input norm"))
+                })?,
+            )
+        } else {
+            (attn_norm, attn_norm)
+        };
+        let k_ready = (mode == Int8Decode::Fast)
+            .then(|| quantised_width(wk))
+            .flatten();
+        ResidualRmsNorm {
+            x: &mut ls.k_input,
+            branch: None,
+            post_weight: None,
+            scale: 1.0,
+            norm_weight: k_norm_w,
+            out: &mut ls.k_normed,
+            quant: k_ready.map(|cols| QuantTarget {
+                xq: &mut scratch.x_quant,
+                xs: &mut scratch.x_scale,
+                cols,
+            }),
+            eps,
+            n: hidden,
+            round_x: false,
+            round_norm: false,
+        }
+        .run(cuda)?;
+        matvec_selected_ready(
             cuda,
             blas,
             mode,
@@ -2695,8 +2802,30 @@ fn run_looped_layer(
             &mut scratch.bf16_act,
             &mut scratch.x_quant,
             &mut scratch.x_scale,
+            k_ready,
         )?;
-        project(
+        let v_ready = (mode == Int8Decode::Fast)
+            .then(|| quantised_width(wv))
+            .flatten();
+        ResidualRmsNorm {
+            x: &mut ls.v_input,
+            branch: None,
+            post_weight: None,
+            scale: 1.0,
+            norm_weight: v_norm_w,
+            out: &mut ls.v_normed,
+            quant: v_ready.map(|cols| QuantTarget {
+                xq: &mut scratch.x_quant,
+                xs: &mut scratch.x_scale,
+                cols,
+            }),
+            eps,
+            n: hidden,
+            round_x: false,
+            round_norm: false,
+        }
+        .run(cuda)?;
+        matvec_selected_ready(
             cuda,
             blas,
             mode,
@@ -2706,6 +2835,7 @@ fn run_looped_layer(
             &mut scratch.bf16_act,
             &mut scratch.x_quant,
             &mut scratch.x_scale,
+            v_ready,
         )?;
     }
 
@@ -3031,74 +3161,131 @@ fn run_looped_layer(
         "L{index} attn_residual"
     );
     // 9. Post-attention conv and block-boundary residual update.
-    if let Some(conv) = &blk.post_attn_conv {
-        run_depthwise_conv_in_place(
-            cuda,
-            blas,
-            mode,
-            conv,
-            None,
-            &mut scratch.proj,
-            &mut visit.conv[2],
-            &mut ls.dynamic_row,
-            &mut scratch.bf16_act,
-            &mut scratch.x_quant,
-            &mut scratch.x_scale,
-        )?;
-    }
     let boundary = index.is_multiple_of(block_residual_layers.max(1));
-    if boundary {
-        if *block_count >= ls.max_rows {
-            return Err(shape(
-                "block_rows",
-                format!("layer {index}: block-state stack overflow"),
-            ));
-        }
-        copy_d2d(
+    if boundary && *block_count >= ls.max_rows {
+        return Err(shape(
+            "block_rows",
+            format!("layer {index}: block-state stack overflow"),
+        ));
+    }
+    if let Some(DeviceDepthwiseConv::Static { weight, kernel, .. }) = &blk.post_attn_conv {
+        let conv_state = visit.conv[2]
+            .as_mut()
+            .ok_or_else(|| shape("short_conv", "missing post_attn conv state"))?;
+        let boundary_dst = boundary.then(|| {
+            let off = *block_count * hidden;
+            *block_count += 1;
+            (&mut ls.block_rows, off)
+        });
+        causal_short_conv_static_residual(
             cuda,
-            &ls.block_rows,
-            *block_count * hidden,
+            &mut ls.residual,
+            &scratch.proj,
+            weight,
+            conv_state,
             &ls.layer_input,
-            0,
+            boundary_dst,
+            1,
             hidden,
+            *kernel,
         )?;
-        *block_count += 1;
-        copy_d2d(cuda, &ls.residual, 0, &scratch.proj, 0, hidden)?;
     } else {
-        copy_d2d(cuda, &ls.residual, 0, &ls.layer_input, 0, hidden)?;
-        add_vectors_n(cuda, &mut ls.residual, &scratch.proj, hidden)?;
+        if let Some(conv) = &blk.post_attn_conv {
+            run_depthwise_conv_in_place(
+                cuda,
+                blas,
+                mode,
+                conv,
+                None,
+                &mut scratch.proj,
+                &mut visit.conv[2],
+                &mut ls.dynamic_row,
+                &mut scratch.bf16_act,
+                &mut scratch.x_quant,
+                &mut scratch.x_scale,
+            )?;
+        }
+        if boundary {
+            copy_d2d(
+                cuda,
+                &ls.block_rows,
+                *block_count * hidden,
+                &ls.layer_input,
+                0,
+                hidden,
+            )?;
+            *block_count += 1;
+            copy_d2d(cuda, &ls.residual, 0, &scratch.proj, 0, hidden)?;
+        } else {
+            copy_d2d(cuda, &ls.residual, 0, &ls.layer_input, 0, hidden)?;
+            add_vectors_n(cuda, &mut ls.residual, &scratch.proj, hidden)?;
+        }
     }
 
     drop(section);
-    let section = span!(
-        cuda,
-        Op::BlockResidual,
-        Cost::traffic(0),
-        "L{index} block_residual_mlp"
-    );
+    let ffn_ready = ffn_quantised_width(layer, mode);
     // 10. MLP input block residual, optional message gate, FFN norm, FFN, post-FFN conv.
     let mlp_rows = *block_count + 1;
-    block_residual_multi(
-        cuda,
-        if *block_count > 0 {
-            Some(&ls.block_rows)
-        } else {
-            None
-        },
-        &ls.residual,
-        &queries.ffn,
-        &mut ls.block_outs,
-        BLOCK_RESIDUAL_EPS,
-        mlp_rows,
-        1,
-        1,
-        hidden,
-        hidden,
-        hidden,
-    )?;
-    copy_d2d(cuda, &ls.mlp_input, 0, &ls.block_outs, 0, hidden)?;
-    drop(section);
-    if has_messages {
+    let (_, ffn_norm) = layer.single_norms()?;
+    if !has_messages {
+        let section = span!(
+            cuda,
+            Op::BlockResidual,
+            cost::norm(hidden, ffn_ready),
+            "L{index} block_residual_mlp"
+        );
+        let _p = PhaseScope::new(cuda, Phase::FfnNorm);
+        block_residual_rmsnorm_quant(
+            cuda,
+            if *block_count > 0 {
+                Some(&ls.block_rows)
+            } else {
+                None
+            },
+            &ls.residual,
+            &queries.ffn,
+            &mut ls.mlp_normed,
+            None,
+            ffn_norm,
+            BLOCK_RESIDUAL_EPS,
+            eps,
+            mlp_rows,
+            hidden,
+            hidden,
+            ffn_ready.map(|cols| QuantTarget {
+                xq: &mut scratch.x_quant,
+                xs: &mut scratch.x_scale,
+                cols,
+            }),
+        )?;
+        drop(_p);
+        drop(section);
+    } else {
+        let section = span!(
+            cuda,
+            Op::BlockResidual,
+            Cost::traffic(0),
+            "L{index} block_residual_mlp"
+        );
+        block_residual_multi(
+            cuda,
+            if *block_count > 0 {
+                Some(&ls.block_rows)
+            } else {
+                None
+            },
+            &ls.residual,
+            &queries.ffn,
+            &mut ls.mlp_input,
+            BLOCK_RESIDUAL_EPS,
+            mlp_rows,
+            1,
+            1,
+            hidden,
+            hidden,
+            hidden,
+        )?;
+        drop(section);
         let _mg = span!(
             cuda,
             Op::MessageGate,
@@ -3127,38 +3314,34 @@ fn run_looped_layer(
             &mut scratch.x_quant,
             &mut scratch.x_scale,
         )?;
+        let section = span!(
+            cuda,
+            Op::RmsNorm,
+            cost::norm(hidden, ffn_ready),
+            "L{index} ffn_norm [1x{hidden}]"
+        );
+        let _p = PhaseScope::new(cuda, Phase::FfnNorm);
+        ResidualRmsNorm {
+            x: &mut ls.mlp_input,
+            branch: None,
+            post_weight: None,
+            scale: 1.0,
+            norm_weight: ffn_norm,
+            out: &mut ls.mlp_normed,
+            quant: ffn_ready.map(|cols| QuantTarget {
+                xq: &mut scratch.x_quant,
+                xs: &mut scratch.x_scale,
+                cols,
+            }),
+            eps,
+            n: hidden,
+            round_x: false,
+            round_norm: false,
+        }
+        .run(cuda)?;
+        drop(_p);
+        drop(section);
     }
-
-    let ffn_ready = ffn_quantised_width(layer, mode);
-    let section = span!(
-        cuda,
-        Op::RmsNorm,
-        cost::norm(hidden, ffn_ready),
-        "L{index} ffn_norm [1x{hidden}]"
-    );
-    let _p = PhaseScope::new(cuda, Phase::FfnNorm);
-    let (_, ffn_norm) = layer.single_norms()?;
-    ResidualRmsNorm {
-        x: &mut ls.mlp_input,
-        branch: None,
-        post_weight: None,
-        scale: 1.0,
-        norm_weight: ffn_norm,
-        out: &mut ls.mlp_normed,
-        quant: ffn_ready.map(|cols| QuantTarget {
-            xq: &mut scratch.x_quant,
-            xs: &mut scratch.x_scale,
-            cols,
-        }),
-        eps,
-        n: hidden,
-        round_x: false,
-        round_norm: false,
-    }
-    .run(cuda)?;
-    drop(_p);
-
-    drop(section);
     let _p = PhaseScope::new(cuda, Phase::Ffn);
     let mut ran_routed = false;
     match &mut layer.ffn {
@@ -3206,24 +3389,42 @@ fn run_looped_layer(
         Cost::traffic(0),
         "L{index} ffn_residual"
     );
-    if let Some(conv) = &blk.post_ffn_conv {
-        run_depthwise_conv_in_place(
+    if let Some(DeviceDepthwiseConv::Static { weight, kernel, .. }) = &blk.post_ffn_conv {
+        let conv_state = visit.conv[3]
+            .as_mut()
+            .ok_or_else(|| shape("short_conv", "missing post_ffn conv state"))?;
+        causal_short_conv_static_residual(
             cuda,
-            blas,
-            mode,
-            conv,
+            &mut scratch.x,
+            &scratch.proj,
+            weight,
+            conv_state,
+            &ls.residual,
             None,
-            &mut scratch.proj,
-            &mut visit.conv[3],
-            &mut ls.dynamic_row,
-            &mut scratch.bf16_act,
-            &mut scratch.x_quant,
-            &mut scratch.x_scale,
+            1,
+            hidden,
+            *kernel,
         )?;
-    }
+    } else {
+        if let Some(conv) = &blk.post_ffn_conv {
+            run_depthwise_conv_in_place(
+                cuda,
+                blas,
+                mode,
+                conv,
+                None,
+                &mut scratch.proj,
+                &mut visit.conv[3],
+                &mut ls.dynamic_row,
+                &mut scratch.bf16_act,
+                &mut scratch.x_quant,
+                &mut scratch.x_scale,
+            )?;
+        }
 
-    copy_d2d(cuda, &scratch.x, 0, &ls.residual, 0, hidden)?;
-    add_vectors_n(cuda, &mut scratch.x, &scratch.proj, hidden)?;
+        copy_d2d(cuda, &scratch.x, 0, &ls.residual, 0, hidden)?;
+        add_vectors_n(cuda, &mut scratch.x, &scratch.proj, hidden)?;
+    }
     drop(section);
     Ok(())
 }

@@ -277,6 +277,52 @@ unsafe extern "C" {
         n_rows: i32,
         stream: CudaStream,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaStreamWriteBackRmsNormGroupedQuantF32(
+        out: *mut f32,
+        x: *mut f32,
+        wb_out: *const f32,
+        wb_inject: *const f32,
+        weight: *const f32,
+        xq: *mut i8,
+        xs: *mut f32,
+        eps: f32,
+        hidden: i32,
+        streams: i32,
+        n_rows: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaStreamMixDownInjectDp4aF32(
+        down_out: *mut f32,
+        inject_out: *mut f32,
+        down_q: *const i8,
+        down_s: *const f32,
+        inject_bf16: *const u16,
+        normed: *const f32,
+        normed_xq: *const i8,
+        normed_xs: *const f32,
+        rank: i32,
+        width: i32,
+        down_bpr: i32,
+        streams: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaStreamMixUpReduceQuantDp4aF32(
+        mixed: *mut f32,
+        out_xq: *mut i8,
+        out_xs: *mut f32,
+        low: *const f32,
+        normed: *const f32,
+        up_q: *const i8,
+        up_s: *const f32,
+        hidden: i32,
+        rank: i32,
+        up_bpr: i32,
+        streams: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaStreamMixActivationQuantF32(
         down: *mut f32,
         xq: *mut i8,
@@ -1870,6 +1916,19 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaCausalShortConvStaticResidualF32(
+        dst: *mut f32,
+        src: *const f32,
+        weight: *const f32,
+        state: *mut f32,
+        residual_base: *const f32,
+        boundary_dst: *mut f32,
+        n_tokens: i32,
+        channels: i32,
+        kernel: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaCausalShortConvDynamicF32(
         dst: *mut f32,
         src: *const f32,
@@ -1958,6 +2017,57 @@ unsafe extern "C" {
         w_gain: *const u16,
         hidden: i32,
         rank: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaBlockResidualRmsNormQuantF32(
+        stack: *const f32,
+        cur: *const f32,
+        query: *const f32,
+        normed_out: *mut f32,
+        raw_out: *mut f32,
+        norm_weight: *const f32,
+        xq: *mut i8,
+        xs: *mut f32,
+        res_eps: f32,
+        norm_eps: f32,
+        rows: i32,
+        hidden: i32,
+        stack_row_stride: i64,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMessageGateDownBatch3(
+        out_rank: *mut f32,
+        in0: *mut f32,
+        in1: *mut f32,
+        in2: *mut f32,
+        message: *const f32,
+        wd0: *const c_void,
+        wd1: *const c_void,
+        wd2: *const c_void,
+        eps: f32,
+        hidden: i32,
+        rank: i32,
+        is_bf16: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMessageGateUpBlendBatch3(
+        in0: *mut f32,
+        in1: *mut f32,
+        in2: *mut f32,
+        message: *const f32,
+        rank_in: *const f32,
+        wf0: *const c_void,
+        wf1: *const c_void,
+        wf2: *const c_void,
+        wg0: *const c_void,
+        wg1: *const c_void,
+        wg2: *const c_void,
+        hidden: i32,
+        rank: i32,
+        is_bf16: i32,
         stream: CudaStream,
     ) -> i32;
 

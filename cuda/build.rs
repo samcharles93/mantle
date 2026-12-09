@@ -55,6 +55,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/nq4_lut.h");
     println!("cargo:rerun-if-changed=kernels/table_format.h");
     println!("cargo:rerun-if-changed=kernels/quant_act.h");
+    println!("cargo:rerun-if-changed=kernels/q8_dot.h");
     println!("cargo:rerun-if-changed=kernels/rope.h");
     println!("cargo:rerun-if-changed=kernels/pdl.h");
     println!("cargo:rerun-if-env-changed=MANTLE_CUDA_ARCH");

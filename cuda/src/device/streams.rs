@@ -20,8 +20,9 @@ use crate::{
     CudaError, QuantTarget, causal_conv_dilated_batch, logit_softcap, ngram_gate_value_rows,
     ngram_residual_silu_add, repeat_streams, rmsnorm_grouped_rows, rmsnorm_grouped_rows_quant,
     scale_f32_in_place, stream_inject_weights_rows, stream_mix_activation_rows,
-    stream_mix_activation_rows_quant, stream_mix_reduce_rows, stream_mix_reduce_rows_quant,
-    stream_write_back_rows,
+    stream_mix_activation_rows_quant, stream_mix_down_inject_dp4a, stream_mix_reduce_rows,
+    stream_mix_reduce_rows_quant, stream_mix_up_reduce_quant_dp4a,
+    stream_write_back_rmsnorm_grouped_rows_quant, stream_write_back_rows,
 };
 
 /// Device hyper-connection mixer over `streams` parallel residual copies.
@@ -523,6 +524,39 @@ pub(super) fn mix_read(
     x_scale: &mut DeviceBuffer,
     out_quant_cols: Option<usize>,
 ) -> Result<Option<usize>, DeviceError> {
+    mix_read_maybe_wb(
+        cuda,
+        blas,
+        mixer,
+        ss,
+        out,
+        hidden,
+        eps,
+        mode,
+        bf16_act,
+        x_quant,
+        x_scale,
+        out_quant_cols,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mix_read_maybe_wb(
+    cuda: &Cuda,
+    blas: &Blas,
+    mixer: &DeviceStreamMixer,
+    ss: &mut StreamScratch,
+    out: &mut DeviceBuffer,
+    hidden: usize,
+    eps: f32,
+    mode: Int8Decode,
+    bf16_act: &mut DeviceBuffer,
+    x_quant: &mut DeviceBuffer,
+    x_scale: &mut DeviceBuffer,
+    out_quant_cols: Option<usize>,
+    wb_out: Option<&DeviceBuffer>,
+) -> Result<Option<usize>, DeviceError> {
     let streams = mixer.streams;
     let normed_width = streams * hidden;
     let normed_ready = (mode == Int8Decode::Fast
@@ -533,21 +567,89 @@ pub(super) fn mix_read(
                 .as_ref()
                 .is_some_and(|w| quantised_width(w) == Some(normed_width))))
     .then_some(normed_width);
-    rmsnorm_grouped_rows_quant(
-        cuda,
-        &mut ss.normed,
-        &ss.state,
-        &mixer.norm,
-        eps,
-        hidden,
-        streams,
-        1,
-        normed_ready.map(|cols| QuantTarget {
-            xq: x_quant,
-            xs: x_scale,
-            cols,
-        }),
-    )?;
+    let normed_quant = normed_ready.map(|cols| QuantTarget {
+        xq: x_quant,
+        xs: x_scale,
+        cols,
+    });
+    if let Some(wb) = wb_out {
+        stream_write_back_rmsnorm_grouped_rows_quant(
+            cuda,
+            &mut ss.normed,
+            &mut ss.state,
+            wb,
+            &ss.inject,
+            &mixer.norm,
+            eps,
+            hidden,
+            streams,
+            1,
+            normed_quant,
+        )?;
+    } else {
+        rmsnorm_grouped_rows_quant(
+            cuda,
+            &mut ss.normed,
+            &ss.state,
+            &mixer.norm,
+            eps,
+            hidden,
+            streams,
+            1,
+            normed_quant,
+        )?;
+    }
+
+    if mode == Int8Decode::Fast
+        && normed_ready.is_some()
+        && hidden.is_multiple_of(32)
+        && mixer.rank <= 512
+        && mixer.rank.is_multiple_of(32)
+        && streams <= 8
+        && let Some((down_q, down_s, down_bpr)) = mixer.down.cached_int8()
+        && let Some((up_q, up_s, up_bpr)) = mixer.up.cached_int8()
+        && let Some(inject_bf16) = match &mixer.inject {
+            None => Some(None),
+            Some(inj) => inj.bf16_matrix().map(|(buf, _, _)| Some(buf)),
+        }
+    {
+        let inject_arg = inject_bf16.map(|buf| (buf, &mut ss.inject));
+        stream_mix_down_inject_dp4a(
+            cuda,
+            &mut ss.low,
+            inject_arg,
+            down_q,
+            down_s,
+            &ss.normed,
+            x_quant,
+            x_scale,
+            mixer.rank,
+            hidden,
+            streams,
+            down_bpr,
+        )?;
+        let out_ready =
+            (mode == Int8Decode::Fast && out_quant_cols == Some(hidden)).then_some(hidden);
+        stream_mix_up_reduce_quant_dp4a(
+            cuda,
+            out,
+            &ss.low,
+            &ss.normed,
+            up_q,
+            up_s,
+            hidden,
+            mixer.rank,
+            up_bpr,
+            streams,
+            out_ready.map(|cols| QuantTarget {
+                xq: x_quant,
+                xs: x_scale,
+                cols,
+            }),
+        )?;
+        return Ok(out_ready);
+    }
+
     if let Some(inject_w) = &mixer.inject {
         if !try_dp4a_group(
             cuda,
@@ -929,6 +1031,7 @@ fn run_stream_layer_range(
     dev_meta: Option<&DeviceBuffer>,
     mut graphs: Option<&mut GraphCache>,
     mut taps: Option<&mut Vec<Vec<f32>>>,
+    defer_tail_wb: bool,
 ) -> Result<(), DeviceError> {
     let streams = scratch
         .streams
@@ -938,6 +1041,7 @@ fn run_stream_layer_range(
         .len()
         / hidden;
     let stream_width = streams * hidden;
+    let mut pending_wb = false;
 
     for (offset, layer) in layers.iter_mut().enumerate() {
         let index = start_index + offset;
@@ -962,6 +1066,17 @@ fn run_stream_layer_range(
                 .streams
                 .as_mut()
                 .ok_or_else(|| shape("streams", "missing stream scratch"))?;
+            if std::mem::take(&mut pending_wb) {
+                stream_write_back_rows(
+                    cuda,
+                    &mut ss.state,
+                    &scratch.proj,
+                    &ss.inject,
+                    hidden,
+                    streams,
+                    1,
+                )?;
+            }
             run_ngram_embed(
                 cuda,
                 blas,
@@ -987,7 +1102,7 @@ fn run_stream_layer_range(
                 .streams
                 .as_mut()
                 .ok_or_else(|| shape("streams", "missing stream scratch"))?;
-            mix_read(
+            mix_read_maybe_wb(
                 cuda,
                 blas,
                 attn_mixer,
@@ -1000,6 +1115,7 @@ fn run_stream_layer_range(
                 &mut scratch.x_quant,
                 &mut scratch.x_scale,
                 attn_quantised_width(layer, int8_decode),
+                std::mem::take(&mut pending_wb).then_some(&scratch.proj),
             )?
         };
 
@@ -1057,16 +1173,7 @@ fn run_stream_layer_range(
                 .streams
                 .as_mut()
                 .ok_or_else(|| shape("streams", "missing stream scratch"))?;
-            stream_write_back_rows(
-                cuda,
-                &mut ss.state,
-                &scratch.proj,
-                &ss.inject,
-                hidden,
-                streams,
-                1,
-            )?;
-            mix_read(
+            mix_read_maybe_wb(
                 cuda,
                 blas,
                 ffn_mixer,
@@ -1079,6 +1186,7 @@ fn run_stream_layer_range(
                 &mut scratch.x_quant,
                 &mut scratch.x_scale,
                 ffn_quant_cols,
+                Some(&scratch.proj),
             )?
         };
 
@@ -1135,7 +1243,7 @@ fn run_stream_layer_range(
             )?;
         }
 
-        {
+        if let Some(taps) = taps.as_deref_mut() {
             let _m = span!(
                 cuda,
                 Op::StreamMix,
@@ -1155,12 +1263,33 @@ fn run_stream_layer_range(
                 streams,
                 1,
             )?;
-            if let Some(taps) = taps.as_deref_mut() {
-                let mut row = vec![0.0; stream_width];
-                ss.state.download(cuda, &mut row)?;
-                taps.push(row);
-            }
+            let mut row = vec![0.0; stream_width];
+            ss.state.download(cuda, &mut row)?;
+            taps.push(row);
+        } else {
+            pending_wb = true;
         }
+    }
+    if pending_wb && !defer_tail_wb {
+        let _m = span!(
+            cuda,
+            Op::StreamMix,
+            Cost::traffic(0),
+            "segment_write_back_ffn"
+        );
+        let ss = scratch
+            .streams
+            .as_mut()
+            .ok_or_else(|| shape("streams", "missing stream scratch"))?;
+        stream_write_back_rows(
+            cuda,
+            &mut ss.state,
+            &scratch.proj,
+            &ss.inject,
+            hidden,
+            streams,
+            1,
+        )?;
     }
     Ok(())
 }
@@ -1217,6 +1346,8 @@ pub(super) fn run_stream_decoder_layers_inner(
         && !mantle_engine::profile::enabled()
         && graphs.as_deref().is_some_and(GraphCache::segment_enabled);
 
+    let defer_tail_wb = !layers.is_empty() && taps.is_none();
+    let total_layers = layers.len();
     if use_segments {
         let tok_i32 = i32::try_from(token)
             .map_err(|_| shape("step_meta", format!("token {token} exceeds i32")))?;
@@ -1243,6 +1374,7 @@ pub(super) fn run_stream_decoder_layers_inner(
                     None,
                     Some(graphs_ref),
                     None,
+                    defer_tail_wb && idx + 1 == total_layers,
                 )?;
                 idx += 1;
                 continue;
@@ -1257,6 +1389,7 @@ pub(super) fn run_stream_decoder_layers_inner(
                 mode: int8_decode,
                 chunk_counts: attention_chunk_counts(&layers[idx..end], pos, cuda.sm_count()),
             };
+            let segment_defer_tail = defer_tail_wb && end == total_layers;
             graphs_ref.run_segment(cuda, key, |cuda| {
                 run_stream_layer_range(
                     cuda,
@@ -1273,6 +1406,7 @@ pub(super) fn run_stream_decoder_layers_inner(
                     Some(step_meta),
                     None,
                     None,
+                    segment_defer_tail,
                 )
             })?;
             idx = end;
@@ -1293,6 +1427,7 @@ pub(super) fn run_stream_decoder_layers_inner(
             dev_meta,
             graphs,
             taps,
+            defer_tail_wb,
         )?;
     }
 
@@ -1302,7 +1437,7 @@ pub(super) fn run_stream_decoder_layers_inner(
             .streams
             .as_mut()
             .ok_or_else(|| shape("streams", "missing stream scratch"))?;
-        mix_read(
+        mix_read_maybe_wb(
             cuda,
             blas,
             head_mixer,
@@ -1315,6 +1450,7 @@ pub(super) fn run_stream_decoder_layers_inner(
             &mut scratch.x_quant,
             &mut scratch.x_scale,
             lm_head_quantised_width(output, int8_decode),
+            defer_tail_wb.then_some(&scratch.proj),
         )?
     };
 

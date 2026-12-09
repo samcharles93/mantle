@@ -125,16 +125,16 @@ use crate::{
     argmax_into_n, attention_decode_mixed_biased_epilogue, attention_inner_f16_cache,
     attention_inner_f16_cache_dev, attention_inner_mixed_cache, attention_inner_mixed_cache_dev,
     attn_gate_scale_quant, convert_f32_to_bf16_n, decode_chunks, decode_head_warps,
-    deltanet_l2norm, deltanet_recurrent, embed_gather, embed_gather_dev, gather_kv_f16,
-    gather_kv_q8, gelu_mul_n, logit_softcap, mamba_depthwise_conv, qk_prep_store_kv_q8,
+    deltanet_conv_silu_batch, deltanet_prefill_batch, embed_gather, embed_gather_dev,
+    gather_kv_f16, gather_kv_q8, gelu_mul_n, logit_softcap, qk_prep_store_kv_q8,
     qsa_score_blocks_u64, qsa_select_positions, qsa_step_tail_compress, qsa_topk_temp_bytes,
     quant_decode_dp4a, quant_decode_dp4a_multi, quant_decode_dp4a_multi_split,
     quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi, quant_decode_quantize_x,
     quant_decode_table_dp4a_multi, quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi,
     quant_matvec_k4, quant_matvec_q4, quant_matvec_table, rmsnorm, rmsnorm_gated_heads_quant,
     rmsnorm_rows, round_bf16_n, scale_by_sigmoid_rows, scale_f32_in_place, scale_f32_in_place_n,
-    shortconv_depthwise, shortconv_depthwise_exact, silu_f32_in_place_n, silu_mul_n,
-    small_bf16_matvec_f32_slice, split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_f16_dev,
+    shortconv_depthwise, shortconv_depthwise_exact, silu_mul_n, small_bf16_matvec_f32_slice,
+    small_bf16_matvec2_f32, split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_f16_dev,
     store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev,
     supports_fused_out_gate_quant,
 };
@@ -1264,7 +1264,6 @@ struct DeviceDeltaNet {
     num_value_heads: usize,
     head_key_dim: usize,
     head_value_dim: usize,
-    key_dim: usize,
     value_dim: usize,
     conv_dim: usize,
     conv_klen: usize,
@@ -5619,28 +5618,35 @@ fn run_delta_net(
             x_scale,
             qkv_z_ready,
         )? {
-            matvec_selected(
-                cuda,
-                blas,
-                mode,
-                &dn.a_proj,
-                &mut delta.a,
-                norm,
-                bf16_act,
-                x_quant,
-                x_scale,
-            )?;
-            matvec_selected(
-                cuda,
-                blas,
-                mode,
-                &dn.b_proj,
-                &mut delta.b,
-                norm,
-                bf16_act,
-                x_quant,
-                x_scale,
-            )?;
+            if let (Some((wa, ra, ca)), Some((wb, rb, cb))) =
+                (dn.a_proj.bf16_matrix(), dn.b_proj.bf16_matrix())
+                && ca == cb
+            {
+                small_bf16_matvec2_f32(cuda, wa, &mut delta.a, ra, wb, &mut delta.b, rb, norm, ca)?;
+            } else {
+                matvec_selected(
+                    cuda,
+                    blas,
+                    mode,
+                    &dn.a_proj,
+                    &mut delta.a,
+                    norm,
+                    bf16_act,
+                    x_quant,
+                    x_scale,
+                )?;
+                matvec_selected(
+                    cuda,
+                    blas,
+                    mode,
+                    &dn.b_proj,
+                    &mut delta.b,
+                    norm,
+                    bf16_act,
+                    x_quant,
+                    x_scale,
+                )?;
+            }
         } else {
             matvec_selected_ready(
                 cuda,
@@ -5696,30 +5702,16 @@ fn run_delta_net(
         }
     }
 
-    mamba_depthwise_conv(
+    deltanet_conv_silu_batch(
         cuda,
         &delta.qkv,
         &dn.conv_kernel,
-        None,
         &mut dn.conv_state,
         &mut delta.conv,
+        1,
         dn.conv_dim,
         dn.conv_klen,
     )?;
-    silu_f32_in_place_n(cuda, &mut delta.conv, dn.conv_dim)?;
-
-    delta
-        .q
-        .copy_device_range(cuda, &delta.q, 0, &delta.conv, 0, dn.key_dim)?;
-    delta
-        .k
-        .copy_device_range(cuda, &delta.k, 0, &delta.conv, dn.key_dim, dn.key_dim)?;
-    delta
-        .v
-        .copy_device_range(cuda, &delta.v, 0, &delta.conv, 2 * dn.key_dim, dn.value_dim)?;
-
-    deltanet_l2norm(cuda, &mut delta.q, 1e-6, dn.head_key_dim, dn.num_key_heads)?;
-    deltanet_l2norm(cuda, &mut delta.k, 1e-6, dn.head_key_dim, dn.num_key_heads)?;
 
     let scale = (1.0f64 / (dn.head_key_dim as f64).sqrt()) as f32;
     let group_size = if dn.num_key_heads > 0 && dn.num_value_heads > dn.num_key_heads {
@@ -5727,18 +5719,17 @@ fn run_delta_net(
     } else {
         1
     };
-    deltanet_recurrent(
+    deltanet_prefill_batch(
         cuda,
         &mut dn.recurrent_state,
-        &delta.q,
-        &delta.k,
-        &delta.v,
+        &delta.conv,
         &dn.a_log,
         &delta.a,
         &delta.b,
         &dn.dt_bias,
         &mut delta.out,
         scale,
+        1,
         dn.head_key_dim,
         dn.head_value_dim,
         dn.num_value_heads,
@@ -9267,7 +9258,6 @@ fn upload_layer(
                 num_value_heads: dn.num_value_heads,
                 head_key_dim: dn.head_key_dim,
                 head_value_dim: dn.head_value_dim,
-                key_dim: dn.key_dim,
                 value_dim: dn.value_dim,
                 conv_dim: 2 * dn.key_dim + dn.value_dim,
                 conv_klen: dn.conv.cols,
