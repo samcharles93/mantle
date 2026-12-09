@@ -58,8 +58,12 @@ pub enum Op {
     /// Residual add fused with the RMSNorm that follows it, and the activation
     /// quantise when the next matvec reads one.
     ResidualNorm,
-    /// Block-attention residual and message gates of a looped decoder.
+    /// Block-attention residual of a looped decoder.
     BlockResidual,
+    /// Cross-pass message-gate controllers of a looped decoder.
+    MessageGate,
+    /// Hyper-connection stream read/write mixers.
+    StreamMix,
     /// Gate and up projections.
     GateUp,
     /// The gated activation between gate/up and down.
@@ -91,6 +95,8 @@ impl Op {
             Op::Residual => "residual add",
             Op::ResidualNorm => "residual add + rmsnorm",
             Op::BlockResidual => "block residual",
+            Op::MessageGate => "message gate",
+            Op::StreamMix => "stream mix",
             Op::GateUp => "gate/up proj",
             Op::Activation => "activation",
             Op::ActivationQuant => "activation + quantise",

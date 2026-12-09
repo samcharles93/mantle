@@ -1,3 +1,4 @@
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -18,11 +19,27 @@ __device__ __forceinline__ float ne_warp_reduce_sum(float value) {
   return value;
 }
 
+// High bytes of IEEE-754 binary16 magnitudes {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}.
+// Every E2M1 value has low byte 0x00 in binary16, and sign sits in bit 15.
+static constexpr uint32_t NE_E2M1_FP16_HI_LO = 0x3E3C3800u;
+static constexpr uint32_t NE_E2M1_FP16_HI_HI = 0x46444240u;
+
 __device__ __forceinline__ float ne_decode_e2m1(uint32_t code) {
-  const float mags[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-  uint32_t sign = (code & 8u) << 28;
-  uint32_t mag = code & 7u;
-  return __uint_as_float(__float_as_uint(mags[mag]) | sign);
+  uint32_t hi = __byte_perm(NE_E2M1_FP16_HI_LO, NE_E2M1_FP16_HI_HI, ((code & 7u) << 4) | 0x4404u);
+  uint16_t hbits = static_cast<uint16_t>(hi | ((code & 8u) << 12));
+  return __half2float(*reinterpret_cast<const __half *>(&hbits));
+}
+
+__device__ __forceinline__ void ne_decode_u32_4(uint32_t p16, float &w0, float &w1, float &w2, float &w3) {
+  uint32_t hi4 = __byte_perm(NE_E2M1_FP16_HI_LO, NE_E2M1_FP16_HI_HI, p16 & 0x7777u);
+  uint32_t h01 = __byte_perm(hi4, 0u, 0x1404u) | ((p16 & 0x0008u) << 12) | ((p16 & 0x0080u) << 24);
+  uint32_t h23 = __byte_perm(hi4, 0u, 0x3424u) | ((p16 & 0x0800u) << 4) | ((p16 & 0x8000u) << 16);
+  float2 f01 = __half22float2(*reinterpret_cast<const __half2 *>(&h01));
+  float2 f23 = __half22float2(*reinterpret_cast<const __half2 *>(&h23));
+  w0 = f01.x;
+  w1 = f01.y;
+  w2 = f23.x;
+  w3 = f23.y;
 }
 
 __device__ __forceinline__ float ne_decode_e4m3(uint8_t bits) {
@@ -45,14 +62,8 @@ __device__ __forceinline__ float ne_decode_e8m0(uint8_t bits) {
 }
 
 __device__ __forceinline__ void ne_decode_u32_8(uint32_t packed4, float w[8]) {
-  w[0] = ne_decode_e2m1(packed4 & 0x0Fu);
-  w[1] = ne_decode_e2m1((packed4 >> 4) & 0x0Fu);
-  w[2] = ne_decode_e2m1((packed4 >> 8) & 0x0Fu);
-  w[3] = ne_decode_e2m1((packed4 >> 12) & 0x0Fu);
-  w[4] = ne_decode_e2m1((packed4 >> 16) & 0x0Fu);
-  w[5] = ne_decode_e2m1((packed4 >> 20) & 0x0Fu);
-  w[6] = ne_decode_e2m1((packed4 >> 24) & 0x0Fu);
-  w[7] = ne_decode_e2m1((packed4 >> 28) & 0x0Fu);
+  ne_decode_u32_4(packed4, w[0], w[1], w[2], w[3]);
+  ne_decode_u32_4(packed4 >> 16, w[4], w[5], w[6], w[7]);
 }
 
 __device__ __forceinline__ float ne_dot_w8(const float w[8], const float4 x0, const float4 x1) {

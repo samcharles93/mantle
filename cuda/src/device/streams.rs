@@ -12,7 +12,7 @@ use super::{
     run_ffn, run_shortconv, shape, unsupported, upload_values, upload_weight,
 };
 use crate::nvtx::{self, nvtx_range};
-use crate::profile::{Op, span};
+use crate::profile::{Cost, Op, span};
 use crate::{
     CudaError, causal_conv_dilated_batch, logit_softcap, ngram_gate_value_rows,
     ngram_residual_silu_add, repeat_streams, rmsnorm_grouped_rows, scale_f32_in_place,
@@ -854,6 +854,12 @@ pub(super) fn run_stream_decoder_layers(
         };
 
         if let Some(ngram) = &mut layer.ngram_embed {
+            let _n = span!(
+                cuda,
+                Op::PerLayerInputs,
+                Cost::traffic(0),
+                "L{index} ngram_embed [1 row]"
+            );
             let ss = scratch
                 .streams
                 .as_mut()
@@ -874,6 +880,12 @@ pub(super) fn run_stream_decoder_layers(
         }
 
         {
+            let _m = span!(
+                cuda,
+                Op::StreamMix,
+                Cost::traffic(0),
+                "L{index} stream_mix_attn"
+            );
             let ss = scratch
                 .streams
                 .as_mut()
@@ -896,6 +908,12 @@ pub(super) fn run_stream_decoder_layers(
         if let Some(conv) = &mut layer.short_conv {
             run_shortconv(cuda, blas, scratch, conv, int8_decode, None)?;
         } else if let Some(dn) = &mut layer.delta_net {
+            let _r = span!(
+                cuda,
+                Op::Recurrent,
+                Cost::traffic(0),
+                "L{index} delta_net [1 row]"
+            );
             run_delta_net(cuda, blas, scratch, dn, rms_epsilon, int8_decode)?;
         } else {
             let attention = layer
@@ -921,6 +939,12 @@ pub(super) fn run_stream_decoder_layers(
         }
 
         {
+            let _m = span!(
+                cuda,
+                Op::StreamMix,
+                Cost::traffic(0),
+                "L{index} stream_mix_ffn"
+            );
             let ss = scratch
                 .streams
                 .as_mut()
@@ -952,6 +976,12 @@ pub(super) fn run_stream_decoder_layers(
         let mut ran_routed = false;
         match &mut layer.ffn {
             DeviceFfn::HostRouted(routed) => {
+                let _r = span!(
+                    cuda,
+                    Op::RoutedFfn,
+                    Cost::traffic(0),
+                    "L{index} routed_ffn [1 row]"
+                );
                 routed.run_with_shared(
                     cuda,
                     blas,
@@ -962,6 +992,12 @@ pub(super) fn run_stream_decoder_layers(
                 ran_routed = true;
             }
             DeviceFfn::DeviceRouted(routed) => {
+                let _r = span!(
+                    cuda,
+                    Op::RoutedFfn,
+                    Cost::traffic(0),
+                    "L{index} routed_ffn [1 row]"
+                );
                 routed.run_graphed(
                     cuda,
                     blas,
@@ -988,27 +1024,36 @@ pub(super) fn run_stream_decoder_layers(
             )?;
         }
 
-        let ss = scratch
-            .streams
-            .as_mut()
-            .ok_or_else(|| shape("streams", "missing stream scratch"))?;
-        stream_write_back_rows(
-            cuda,
-            &mut ss.state,
-            &scratch.proj,
-            &ss.inject,
-            hidden,
-            streams,
-            1,
-        )?;
-        if let Some(taps) = taps.as_deref_mut() {
-            let mut row = vec![0.0; stream_width];
-            ss.state.download(cuda, &mut row)?;
-            taps.push(row);
+        {
+            let _m = span!(
+                cuda,
+                Op::StreamMix,
+                Cost::traffic(0),
+                "L{index} stream_write_back_ffn"
+            );
+            let ss = scratch
+                .streams
+                .as_mut()
+                .ok_or_else(|| shape("streams", "missing stream scratch"))?;
+            stream_write_back_rows(
+                cuda,
+                &mut ss.state,
+                &scratch.proj,
+                &ss.inject,
+                hidden,
+                streams,
+                1,
+            )?;
+            if let Some(taps) = taps.as_deref_mut() {
+                let mut row = vec![0.0; stream_width];
+                ss.state.download(cuda, &mut row)?;
+                taps.push(row);
+            }
         }
     }
 
     {
+        let _m = span!(cuda, Op::StreamMix, Cost::traffic(0), "head_stream_mix");
         let ss = scratch
             .streams
             .as_mut()

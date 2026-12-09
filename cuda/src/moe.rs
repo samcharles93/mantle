@@ -2616,6 +2616,278 @@ mod tests {
         }
     }
 
+    /// Verifies every E2M1 nibble code `0x0..=0xF` (positive/negative, including
+    /// `-0.0` and all magnitudes `{0, 0.5, 1, 1.5, 2, 3, 4, 6}`) and edge E4M3
+    /// scales (subnormal, normal, zero) through both single-row and multi-row
+    /// NVFP4 routed matvec paths against the CPU decoder.
+    #[test]
+    fn nvfp4_all_nibble_codes_and_edge_scales_match_cpu() {
+        let experts = 2usize;
+        let top_k = 1usize;
+        let hidden = 32usize;
+        // 512 rows triggers the multi-row kRows=2 decode path in `native_experts.cu`.
+        let width = 512usize;
+
+        let mut gu_codes = vec![0u8; experts * 2 * width * hidden / 2];
+        for (idx, byte) in gu_codes.iter_mut().enumerate() {
+            let lo = (idx * 2) & 0x0F;
+            let hi = (idx * 2 + 1) & 0x0F;
+            *byte = ((hi as u8) << 4) | (lo as u8);
+        }
+        // Mix subnormal (0x01..0x07), zero (0x00), and normal (0x38, 0x3C, 0x42) E4M3 scales.
+        let scale_palette = [0x00u8, 0x01, 0x03, 0x07, 0x30, 0x38, 0x3C, 0x42];
+        let gu_scales: Vec<u8> = (0..experts * 2 * width * hidden / 16)
+            .map(|i| scale_palette[i % scale_palette.len()])
+            .collect();
+        let gu_factors = vec![1.25f32, 0.75f32];
+        let gu_payload = mcf::encode_native_experts(
+            ExpertFormat::NvFp4,
+            &[experts as u64, (2 * width) as u64, hidden as u64],
+            &gu_codes,
+            &gu_scales,
+            Some(&gu_factors),
+        )
+        .expect("encode gate_up");
+
+        let mut dn_codes = vec![0u8; experts * hidden * width / 2];
+        for (idx, byte) in dn_codes.iter_mut().enumerate() {
+            let lo = (15 - (idx % 16)) & 0x0F;
+            let hi = ((idx + 5) % 16) & 0x0F;
+            *byte = ((hi as u8) << 4) | (lo as u8);
+        }
+        let dn_scales: Vec<u8> = (0..experts * hidden * width / 16)
+            .map(|i| scale_palette[(i + 2) % scale_palette.len()])
+            .collect();
+        let dn_factors = vec![0.5f32, 1.5f32];
+        let dn_payload = mcf::encode_native_experts(
+            ExpertFormat::NvFp4,
+            &[experts as u64, hidden as u64, width as u64],
+            &dn_codes,
+            &dn_scales,
+            Some(&dn_factors),
+        )
+        .expect("encode down");
+
+        let router = vec![1.0f32; experts * hidden];
+        let router_bytes: Vec<u8> = router.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let cpu_block = MoELayer {
+            router: Weight::Dense {
+                name: "router".to_string(),
+                mat: Mat::from_owned(experts, hidden, ModelDType::F32, router_bytes)
+                    .expect("router"),
+            },
+            expert_bias: LoadedVec {
+                name: "bias".to_string(),
+                dtype: ModelDType::F32,
+                values: vec![0.0f32; experts],
+            },
+            shared: None,
+            experts: MoEExperts::Stacked(Box::new(StackedExperts {
+                gate_up: StackedMat::Native(
+                    NativeExpertMat::from_owned(
+                        ModelDType::NVFP4,
+                        [experts, 2 * width, hidden],
+                        gu_payload.clone(),
+                    )
+                    .expect("cpu gate_up"),
+                ),
+                down: StackedMat::Native(
+                    NativeExpertMat::from_owned(
+                        ModelDType::NVFP4,
+                        [experts, hidden, width],
+                        dn_payload.clone(),
+                    )
+                    .expect("cpu down"),
+                ),
+                experts,
+                intermediate: width,
+                rows: mantle_engine::runtime::StackedRows::Interleaved,
+            })),
+            activation: MoEActivation::Silu,
+            router_score: RouterScore::ExactSigmoid,
+            top_k,
+            route_scale: 1.0,
+            norm_eps: 0.0,
+        };
+
+        let cuda = Cuda::new().expect("cuda device");
+        let _gpu_guard = mantle_testkit::gpu_lock();
+
+        // First verify each of the 16 E2M1 nibble values individually via `native_matvec`
+        // (routes through `ne_nvfp4_row_dot` -> `ne_decode_u32_8`, scale = 1.0).
+        let exact_vals = [
+            0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0,
+            -6.0,
+        ];
+        let mut unit_codes = vec![0u8; 16 * 8];
+        for r in 0..16 {
+            let b0 = r * 8;
+            unit_codes[b0] = (r as u8) & 0x0F;
+        }
+        let unit_scales = vec![0x38u8; 16];
+        let unit_factors = vec![1.0f32];
+        let unit_payload = mcf::encode_native_experts(
+            ExpertFormat::NvFp4,
+            &[1u64, 16u64, 16u64],
+            &unit_codes,
+            &unit_scales,
+            Some(&unit_factors),
+        )
+        .expect("encode unit nibbles");
+        let d_unit = NativeExpertWeights::from_payload(
+            &cuda,
+            ExpertFormat::NvFp4,
+            [1, 16, 16],
+            &unit_payload,
+        )
+        .expect("device unit weights");
+        let mut x_e0 = vec![0.0f32; 16];
+        x_e0[0] = 1.0;
+        let d_x0 = cuda.alloc_from(&x_e0).expect("x_e0");
+        let mut d_y0 = cuda.alloc_f32(16).expect("y0");
+        d_unit
+            .matvec(&cuda, 0, &d_x0, &mut d_y0)
+            .expect("native_matvec nibbles");
+        let mut y0 = vec![0.0f32; 16];
+        d_y0.download(&cuda, &mut y0).expect("download y0");
+        for (code, (&got_v, &exp_v)) in y0.iter().zip(&exact_vals).enumerate() {
+            assert!(
+                (got_v - exp_v).abs() == 0.0,
+                "nibble 0x{code:X}: expected {exp_v}, got {got_v}"
+            );
+        }
+
+        // Now verify the multi-row kRows=2 routed path with all nibbles & edge E4M3 scales.
+        // Vary signs across `x` so gate_up + down terms don't cancel symmetrically to ~0.
+        let x: Vec<f32> = (0..hidden)
+            .map(|i| if (i / 8) % 2 == 0 { 0.05 } else { -0.05 } * (i as f32 + 1.0))
+            .collect();
+        let wrong_x: Vec<f32> = x.iter().map(|v| -v).collect();
+
+        let mut quant_q16 = Vec::new();
+        let mut quant_scales = Vec::new();
+        let mut logits = vec![0.0f32; experts];
+        let mut indices = vec![0usize; top_k];
+        let mut weights = vec![0.0f32; top_k];
+        let mut cpu_out = vec![0.0f32; hidden];
+        let mut gate_up = vec![0.0f32; 2 * width];
+        let mut act = vec![0.0f32; width];
+        let mut expert_out = vec![0.0f32; hidden];
+        let mut up = vec![0.0f32; width];
+        let mut gate = vec![0.0f32; width];
+        let mut scratch = MoeScratch {
+            logits: &mut logits,
+            indices: &mut indices,
+            weights: &mut weights,
+            out: &mut cpu_out,
+            gate_up: &mut gate_up,
+            act: &mut act,
+            expert_out: &mut expert_out,
+            up: &mut up,
+            gate: &mut gate,
+        };
+        moe_block(
+            &cpu_block,
+            hidden,
+            &x,
+            &mut quant_q16,
+            &mut quant_scales,
+            &mut scratch,
+        )
+        .expect("cpu moe");
+
+        let blas = Blas::new(&cuda).expect("cublas");
+        let d_x = cuda.alloc_from(&x).expect("x");
+        let d_wrong_x = cuda.alloc_from(&wrong_x).expect("wrong_x");
+        let d_router = cuda.alloc_from(&router).expect("router");
+        let d_gate_up = NativeExpertWeights::from_payload(
+            &cuda,
+            ExpertFormat::NvFp4,
+            [experts, 2 * width, hidden],
+            &gu_payload,
+        )
+        .expect("device gate_up");
+        let d_down = NativeExpertWeights::from_payload(
+            &cuda,
+            ExpertFormat::NvFp4,
+            [experts, hidden, width],
+            &dn_payload,
+        )
+        .expect("device down");
+        let mut device_scratch =
+            RoutedScratch::new(&cuda, experts, top_k, width, hidden).expect("scratch");
+        let mut d_out = cuda.alloc_f32(hidden).expect("out");
+
+        routed_ffn(
+            &cuda,
+            &blas,
+            &d_x,
+            &d_router,
+            None,
+            0,
+            &d_gate_up,
+            &d_down,
+            top_k,
+            1.0,
+            0.0,
+            RouterScore::ExactSigmoid,
+            RoutedActivation::Silu,
+            &mut device_scratch,
+            &mut d_out,
+        )
+        .expect("routed ffn");
+        let mut got = vec![0.0f32; hidden];
+        d_out.download(&cuda, &mut got).expect("download");
+
+        // Also run with wrong input for discrimination.
+        routed_ffn(
+            &cuda,
+            &blas,
+            &d_wrong_x,
+            &d_router,
+            None,
+            0,
+            &d_gate_up,
+            &d_down,
+            top_k,
+            1.0,
+            0.0,
+            RouterScore::ExactSigmoid,
+            RoutedActivation::Silu,
+            &mut device_scratch,
+            &mut d_out,
+        )
+        .expect("routed ffn wrong");
+        let mut got_wrong = vec![0.0f32; hidden];
+        d_out
+            .download(&cuda, &mut got_wrong)
+            .expect("download wrong");
+
+        let cpu_peak = cpu_out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let worst = got
+            .iter()
+            .zip(&cpu_out)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let rel = worst / cpu_peak.max(1.0);
+        let wrong_diff = got_wrong
+            .iter()
+            .zip(&cpu_out)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!(
+            "nvfp4 all-nibbles abs {worst:e}, rel {rel:e} (peak {cpu_peak:e}), wrong-input diff {wrong_diff:e}"
+        );
+        assert!(
+            rel <= 1e-5,
+            "nvfp4 all-nibbles relative residual {rel:e} exceeds 1e-5 (abs {worst:e}, peak {cpu_peak:e})"
+        );
+        assert!(
+            wrong_diff > 1.0,
+            "discrimination failed: wrong_diff={wrong_diff:e}"
+        );
+    }
+
     /// MXFP8 routed block against the engine's CPU routed block, exercising
     /// `mantleCudaMxfp8RoutedMatVecF32` and `factors_dev == None`.
     #[test]

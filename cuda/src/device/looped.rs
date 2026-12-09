@@ -1947,24 +1947,32 @@ impl DeviceModel {
                         unsupported(format!("loop layer {loop_idx} has no message queries"))
                     })?;
                     let rows = previous_count + 1;
-                    block_residual_multi(
-                        cuda,
-                        if previous_count > 0 {
-                            Some(&looped.scratch.previous_rows)
-                        } else {
-                            None
-                        },
-                        &looped.scratch.previous_hidden,
-                        mq,
-                        &mut looped.scratch.message_out,
-                        BLOCK_RESIDUAL_EPS,
-                        rows,
-                        4,
-                        1,
-                        hidden,
-                        hidden,
-                        hidden,
-                    )?;
+                    {
+                        let _m = span!(
+                            cuda,
+                            Op::BlockResidual,
+                            Cost::traffic(0),
+                            "L{index} message_out"
+                        );
+                        block_residual_multi(
+                            cuda,
+                            if previous_count > 0 {
+                                Some(&looped.scratch.previous_rows)
+                            } else {
+                                None
+                            },
+                            &looped.scratch.previous_hidden,
+                            mq,
+                            &mut looped.scratch.message_out,
+                            BLOCK_RESIDUAL_EPS,
+                            rows,
+                            4,
+                            1,
+                            hidden,
+                            hidden,
+                            hidden,
+                        )?;
+                    }
                     run_looped_layer(
                         cuda,
                         blas,
@@ -2217,8 +2225,15 @@ fn run_looped_layer(
         }
     }
 
+    drop(section);
     // 1b. Cross-pass message gates on Q, K, V inputs.
     if has_messages {
+        let _mg = span!(
+            cuda,
+            Op::MessageGate,
+            Cost::traffic(0),
+            "L{index} message_gate_in"
+        );
         let ctrl = blk
             .controllers
             .as_ref()
@@ -2249,7 +2264,6 @@ fn run_looped_layer(
         }
     }
 
-    drop(section);
     let section = span!(
         cuda,
         Op::RmsNorm,
@@ -2287,7 +2301,18 @@ fn run_looped_layer(
         Op::QkvProj,
         cost::matvec(&attn.wq)
             .plus(attn.wk.as_ref().map_or(Cost::traffic(0), cost::matvec))
-            .plus(attn.wv.as_ref().map_or(Cost::traffic(0), cost::matvec)),
+            .plus(attn.wv.as_ref().map_or(Cost::traffic(0), cost::matvec))
+            .plus(
+                blk.relative_bias
+                    .as_ref()
+                    .map_or(Cost::traffic(0), |rb| cost::matvec(&rb.w))
+            )
+            .plus(
+                blk.attn_sink
+                    .as_ref()
+                    .map_or(Cost::traffic(0), cost::matvec)
+            )
+            .plus(attn.gate.as_ref().map_or(Cost::traffic(0), cost::matvec)),
         "L{index} qkv_proj [1x{hidden}]"
     );
     // 3. Projections from q_normed (grouped so BF16 conversion runs once),
@@ -2587,7 +2612,14 @@ fn run_looped_layer(
         hidden,
     )?;
     copy_d2d(cuda, &ls.mlp_input, 0, &ls.block_outs, 0, hidden)?;
+    drop(section);
     if has_messages {
+        let _mg = span!(
+            cuda,
+            Op::MessageGate,
+            Cost::traffic(0),
+            "L{index} message_gate_mlp"
+        );
         let ctrl = blk
             .controllers
             .as_ref()
@@ -2612,7 +2644,6 @@ fn run_looped_layer(
         )?;
     }
 
-    drop(section);
     let section = span!(
         cuda,
         Op::RmsNorm,
