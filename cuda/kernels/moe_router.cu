@@ -10,19 +10,21 @@ extern "C" {
 //   biasLen                — number of valid bias entries (rest treated as 0)
 //   k                      — number of experts to select (k <= 16, mantle_ops::MAX_TOP_K)
 //   routeScale             — final weight scaling factor
+//   normEps                — added to denominator sum before normalization
 //   scoreMode              — 0 = fast sigmoid (RouterScore::FastSigmoid),
-//                            1 = exact sigmoid (RouterScore::ExactSigmoid)
+//                            1 = exact sigmoid (RouterScore::ExactSigmoid),
+//                            2 = softmax (RouterScore::Softmax)
 //   numExperts             — total experts
 // Outputs:
-//   raw                    — overwritten with sigmoid(raw)        (no bias added)
+//   raw                    — overwritten with score(raw) (no bias added)
 //   idx[k]                 — selected expert indices (deterministic, lower-index wins ties)
-//   weights[k]             — normalized weights: (raw[idx[j]] / sum_raw_selected) * routeScale
+//   weights[k]             — normalized weights: (raw[idx[j]] / (sum_raw_selected + normEps)) * routeScale
 //
 // Semantics:
-//   raw[i]   = sigmoid(raw[i])
+//   raw[i]   = score(raw[i])
 //   sel[i]   = raw[i] + (i < biasLen ? bias[i] : 0)
 //   top-k argmax over sel[] with lower-index tiebreak
-//   denom    = sum(raw[idx[j]] for j in 0..k-1); if denom==0 -> denom=1
+//   denom    = sum(raw[idx[j]] for j in 0..k-1); if denom + normEps == 0 -> denom=1 else denom += normEps
 //   w[j]     = raw[idx[j]] / denom * routeScale   (or 0 if idx<0)
 //
 // Single block. Threads == numExperts (rounded to next pow2, capped at 1024).
@@ -33,6 +35,7 @@ __global__ void moe_router_f32_kernel(
     int biasLen,
     int k,
     float routeScale,
+    float normEps,
     int scoreMode,
     int numExperts,
     int* __restrict__ idxOut,
@@ -41,7 +44,7 @@ __global__ void moe_router_f32_kernel(
     extern __shared__ float smem[];
     // Layout:
     //   smem[0 .. numExperts-1]            : sel scores (mutable; -INF marks selected)
-    //   smem[numExperts .. 2*numExperts-1] : raw scores (post-sigmoid, immutable)
+    //   smem[numExperts .. 2*numExperts-1] : raw scores (post-score, immutable)
     //   smem[2*numExperts .. ]             : reduction scratch (val pairs)
     float* sel = smem;
     float* sig = smem + numExperts;
@@ -50,18 +53,58 @@ __global__ void moe_router_f32_kernel(
 
     int tid = threadIdx.x;
 
-    // Phase 1: sigmoid(raw) into both sig[] and raw[]; sel[] = sig + bias
-    for (int i = tid; i < numExperts; i += blockDim.x) {
-        float v = raw[i];
-        // scoreMode 0 is `RouterScore::FastSigmoid`, 1 is `ExactSigmoid`. The two
-        // must not be collapsed: a block configured for the exact score would
-        // otherwise route on a different sigmoid here than on the CPU.
-        float s = (scoreMode == 1) ? 1.0f / (1.0f + expf(-v))
-                                   : 1.0f / (1.0f + __expf(-v));
-        sig[i] = s;
-        raw[i] = s;
-        float b = (bias != nullptr && i < biasLen) ? bias[i] : 0.0f;
-        sel[i] = s + b;
+    // Phase 1: score(raw) into both sig[] and raw[]; sel[] = score + bias
+    if (scoreMode == 2) {
+        float localMax = -FLT_MAX;
+        for (int i = tid; i < numExperts; i += blockDim.x) {
+            localMax = fmaxf(localMax, raw[i]);
+        }
+        redVal[tid] = localMax;
+        __syncthreads();
+        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+            if (tid < s) {
+                redVal[tid] = fmaxf(redVal[tid], redVal[tid + s]);
+            }
+            __syncthreads();
+        }
+        float maxVal = redVal[0];
+        __syncthreads();
+
+        float localSum = 0.0f;
+        for (int i = tid; i < numExperts; i += blockDim.x) {
+            float e = expf(raw[i] - maxVal);
+            sig[i] = e;
+            localSum += e;
+        }
+        redVal[tid] = localSum;
+        __syncthreads();
+        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+            if (tid < s) {
+                redVal[tid] += redVal[tid + s];
+            }
+            __syncthreads();
+        }
+        float sumExp = (redVal[0] > 0.0f) ? redVal[0] : 1.0f;
+        for (int i = tid; i < numExperts; i += blockDim.x) {
+            float s = sig[i] / sumExp;
+            sig[i] = s;
+            raw[i] = s;
+            float b = (bias != nullptr && i < biasLen) ? bias[i] : 0.0f;
+            sel[i] = s + b;
+        }
+    } else {
+        for (int i = tid; i < numExperts; i += blockDim.x) {
+            float v = raw[i];
+            // scoreMode 0 is `RouterScore::FastSigmoid`, 1 is `ExactSigmoid`. The two
+            // must not be collapsed: a block configured for the exact score would
+            // otherwise route on a different sigmoid here than on the CPU.
+            float s = (scoreMode == 1) ? 1.0f / (1.0f + expf(-v))
+                                       : 1.0f / (1.0f + __expf(-v));
+            sig[i] = s;
+            raw[i] = s;
+            float b = (bias != nullptr && i < biasLen) ? bias[i] : 0.0f;
+            sel[i] = s + b;
+        }
     }
     __syncthreads();
 
@@ -116,7 +159,11 @@ __global__ void moe_router_f32_kernel(
                 denom += sig[id];
             }
         }
-        if (denom == 0.0f) denom = 1.0f;
+        if (denom + normEps == 0.0f) {
+            denom = 1.0f;
+        } else {
+            denom += normEps;
+        }
         for (int j = 0; j < k; ++j) {
             int id = idxOut[j];
             if (id < 0 || id >= numExperts) {
@@ -140,6 +187,7 @@ int mantleCudaMoERouterF32(
     int biasLen,
     int k,
     float routeScale,
+    float normEps,
     int scoreMode,
     int numExperts,
     int* idxOut,
@@ -149,7 +197,7 @@ int mantleCudaMoERouterF32(
     if (numExperts <= 0 || k <= 0) {
         return cudaErrorInvalidValue;
     }
-    if (scoreMode != 0 && scoreMode != 1) {
+    if (scoreMode != 0 && scoreMode != 1 && scoreMode != 2) {
         return cudaErrorInvalidValue;
     }
     int blockSize = nextPow2(numExperts);
@@ -159,7 +207,7 @@ int mantleCudaMoERouterF32(
                    + sizeof(float) * (size_t)blockSize
                    + sizeof(int)   * (size_t)blockSize;
     moe_router_f32_kernel<<<1, blockSize, shBytes, stream>>>(
-        raw, bias, biasLen, k, routeScale, scoreMode, numExperts, idxOut, weightsOut);
+        raw, bias, biasLen, k, routeScale, normEps, scoreMode, numExperts, idxOut, weightsOut);
     return cudaGetLastError();
 }
 

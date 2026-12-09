@@ -1138,8 +1138,14 @@ fn load_cuda(
     container: &File,
     load_opts: &LoadOptions,
 ) -> Result<Engine, CudaLoadError> {
-    use mantle_cuda::{Cuda, DeviceError, DeviceModel, DeviceOptions, MmaTerms};
+    use mantle_cuda::{Cuda, DeviceError, DeviceModel, DeviceOptions, MmaTerms, MoePlacement};
     let cuda = Cuda::new().map_err(|err| CudaLoadError::Failed(Box::new(err)))?;
+    let host_only = std::env::var("MANTLE_HOST_EXPERTS").ok().is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("yes")
+    });
     let options = DeviceOptions {
         // 0 means the model maximum, as on the CPU; the loader clamps to it.
         max_context: match req.max_context {
@@ -1152,9 +1158,11 @@ fn load_cuda(
             .max_context
             .is_none()
             .then_some(crate::fit::MIN_FITTED_CONTEXT),
-        // Routed experts are most of an MoE model and a token reads only a
-        // few, so they stay in host memory and the trunk takes the device.
-        host_routed_experts: true,
+        moe_placement: Some(if host_only {
+            MoePlacement::HostOnly
+        } else {
+            MoePlacement::Auto
+        }),
         loop_passes: req.loops,
         mma_terms: MmaTerms::from_env_value(std::env::var("MANTLE_CUDA_MMA_TERMS").ok().as_deref()),
         profile: req.profile,

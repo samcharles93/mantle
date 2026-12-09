@@ -3676,7 +3676,7 @@ fn decode_native_expert_row(
 
 /// The quantised-activation scratch the block's dense weights need, as
 /// `(q16 length, scale count)`.
-fn moe_quant_scratch(block: &MoELayer) -> Result<(usize, usize), ForwardError> {
+pub(crate) fn moe_quant_scratch(block: &MoELayer) -> Result<(usize, usize), ForwardError> {
     let mut blocks = quant_blocks_of(&block.router)?;
     if let Some(shared) = &block.shared {
         for weight in [&shared.up, &shared.gate, &shared.down]

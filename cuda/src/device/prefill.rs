@@ -64,8 +64,8 @@
 //! synchronisation is the logits download.
 
 use crate::{
-    Blas, Cuda, CudaError, DeviceBuffer, GemmShape, QsaCompressBatchArgs, add_bias_rows,
-    add_vectors, add_vectors_n, apply_rope_rows, attention_inner_f16_cache,
+    Blas, Cuda, CudaError, DeviceBuffer, GemmShape, Int8Decode, QsaCompressBatchArgs,
+    add_bias_rows, add_vectors, add_vectors_n, apply_rope_rows, attention_inner_f16_cache,
     attention_inner_f16_cache_batch, attention_inner_mixed_cache,
     attention_inner_mixed_cache_batch, attention_prefill_f16, attention_prefill_f16_supported,
     attention_prefill_q8, attn_gate_scale, convert_f32_to_bf16_n, copy_strided_rows,
@@ -392,6 +392,7 @@ impl DeviceModel {
             attn_logit_softcap,
             pos,
             untiled_prefill_attention,
+            int8_decode,
             mma_terms,
             ..
         } = self;
@@ -582,7 +583,7 @@ impl DeviceModel {
                 }
             }
             drop(range);
-            run_ffn_batch(&gemm, batch, scratch, layer, index, hidden)?;
+            run_ffn_batch(&gemm, batch, scratch, layer, index, hidden, *int8_decode)?;
             let _range = span!(
                 cuda,
                 Op::Residual,
@@ -1356,6 +1357,7 @@ fn run_ffn_batch(
     layer: &mut DeviceLayer,
     index: usize,
     hidden: usize,
+    mode: Int8Decode,
 ) -> Result<(), DeviceError> {
     let n = batch.n;
     let cuda = gemm.cuda;
@@ -1370,16 +1372,17 @@ fn run_ffn_batch(
             );
             return host.run_batch(cuda, &batch.normed, &mut batch.down, n);
         }
-        DeviceFfn::NativeRouted(native) => {
+        DeviceFfn::DeviceRouted(routed) => {
             let _r = span!(
                 cuda,
                 Op::RoutedFfn,
                 Cost::traffic(0),
                 "L{index} routed_ffn [{n} rows]"
             );
-            return native.run_batch(
+            return routed.run_batch(
                 cuda,
                 gemm.blas,
+                mode,
                 &batch.normed,
                 &mut batch.down,
                 &mut row_scratch.norm,

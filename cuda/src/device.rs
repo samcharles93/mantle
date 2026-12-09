@@ -101,14 +101,19 @@ use mantle_engine::profile::Phase;
 use crate::nvtx::{self, nvtx_range};
 use crate::profile::{Compute, Cost, Op, Stage, StageGuard, span};
 use mantle_engine::runtime::{
-    ConvKernel, DeltaNetLayer, GateActivation, HeadInput, Instance, Layer, LoadedVec, MoELayer,
-    Residual, Weight, largest_context_within,
+    ConvKernel, DeltaNetLayer, GateActivation, HeadInput, Instance, Layer, LoadedVec,
+    MoEActivation, MoEExperts, MoELayer, MoEShared, Residual, StackedMat, StackedRows, Weight,
+    largest_context_within,
 };
 use mantle_kernels::gemm::quant::{QuantMat, dequantize_row};
 use mantle_kernels::quant::{K6_BLOCK_BYTES, K6Weights, decode_k6_row};
 use mcf::DType as ModelDType;
 
 use crate::graph::{CudaGraphExec, capture_graph};
+use crate::moe::{
+    RoutedActivation, TableExpertLayout, TableExpertMatrix, TableGateUpLayout, TableRoutedScratch,
+    routed_table_ffn, table_mat_regions,
+};
 use crate::{
     AttentionSplits, Blas, Cuda, CudaError, DECODE_MAX_CHUNKS, DType, DeviceBuffer,
     EmbeddingFormat, EmbeddingTable, GatedActivation, QkPrep, QkSide, QuantActivation,
@@ -121,9 +126,9 @@ use crate::{
     quant_decode_k4_dp4a_multi, quant_decode_quantize_x, quant_decode_table_dp4a_multi,
     quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4,
     quant_matvec_table, rmsnorm, rmsnorm_gated_heads, rmsnorm_rows, round_bf16_n,
-    scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise, shortconv_depthwise_exact,
-    silu_f32_in_place_n, silu_mul_n, split_fused_q_gate, store_kv_pairs_f16,
-    store_kv_pairs_q8_row_broadcast,
+    scale_by_sigmoid_scalar, scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise,
+    shortconv_depthwise_exact, silu_f32_in_place_n, silu_mul_n, split_fused_q_gate,
+    store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast,
 };
 
 /// Errors from device loading and decoding.
@@ -268,6 +273,12 @@ pub enum DeviceKvType {
 /// hundred rows rather than forcing token-by-token prefill.
 pub const FIT_HEADROOM: usize = 256 << 20;
 
+/// Driver, cuBLAS handle, and allocator fragmentation reserve kept aside by
+/// `MoePlacement::Auto` and untied embedding placement against real device
+/// free VRAM (omitted under an explicit `vram_budget`, which bounds planned
+/// bytes directly).
+const AUTO_MOE_DRIVER_OVERHEAD: usize = 192 << 20;
+
 /// `cudaMalloc` rounds an allocation of this size or more up to a multiple of it.
 const ALLOC_GRANULE: usize = 2 << 20;
 
@@ -293,6 +304,19 @@ impl MmaTerms {
             Self::One
         }
     }
+}
+
+/// Where routed MoE experts are placed across layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoePlacement {
+    /// All MoE layers run on the device; unsupported MoE layers are refused.
+    DeviceOnly,
+    /// All MoE layers stay in host memory (`HostRoutedFfn`).
+    HostOnly,
+    /// Place as many device-capable MoE layers on the device as fit in the
+    /// VRAM budget (prioritising looped layers), spilling the rest to host
+    /// memory.
+    Auto,
 }
 
 /// Load-time options for the device model.
@@ -321,6 +345,10 @@ pub struct DeviceOptions {
     /// while the rest of the model stays on the device. Off, non-native routed
     /// models are refused as unsupported.
     pub host_routed_experts: bool,
+    /// Per-layer MoE placement strategy. Overrides `host_routed_experts` when
+    /// set (`None` maps `host_routed_experts` false/true to
+    /// `DeviceOnly`/`HostOnly`).
+    pub moe_placement: Option<MoePlacement>,
     /// Number of loop passes for a looped decoder (`None` uses the container's
     /// `loop_passes_max`).
     pub loop_passes: Option<usize>,
@@ -331,6 +359,17 @@ pub struct DeviceOptions {
     /// graphs, because a replayed FFN is one launch and its operations would
     /// not show.
     pub profile: bool,
+}
+
+impl DeviceOptions {
+    /// Resolves `moe_placement` with fallback to `host_routed_experts`.
+    pub(crate) fn effective_moe_placement(&self) -> MoePlacement {
+        match self.moe_placement {
+            Some(placement) => placement,
+            None if self.host_routed_experts => MoePlacement::HostOnly,
+            None => MoePlacement::DeviceOnly,
+        }
+    }
 }
 
 impl Default for DeviceOptions {
@@ -344,6 +383,7 @@ impl Default for DeviceOptions {
             disable_swa: false,
             fit_context: None,
             host_routed_experts: false,
+            moe_placement: None,
             loop_passes: None,
             mma_terms: MmaTerms::One,
             profile: false,
@@ -995,8 +1035,9 @@ enum DeviceFfn {
     /// Routed experts left in host memory and run on the CPU. See
     /// [`HostRoutedFfn`].
     HostRouted(Box<HostRoutedFfn>),
-    /// Native (`NVFP4` / `MXFP8`) routed experts resident on the device.
-    NativeRouted(Box<looped::NativeRoutedFfn>),
+    /// Routed experts resident on the device (`NVFP4`/`MXFP8` or level-table
+    /// `nq4`/`tq`).
+    DeviceRouted(Box<DeviceRoutedFfn>),
 }
 
 /// A dense gated FFN resident on the device.
@@ -1011,7 +1052,703 @@ impl DeviceFfn {
     fn dense(&self) -> Option<&DenseFfn> {
         match self {
             Self::Dense(ffn) => Some(ffn),
-            Self::HostRouted(_) | Self::NativeRouted(_) => None,
+            Self::HostRouted(_) | Self::DeviceRouted(_) => None,
+        }
+    }
+}
+
+/// Uploads a router weight matrix (decoded to f32 for cuBLAS GEMV) and optional
+/// selection bias vector to the device.
+pub(super) fn upload_router_and_bias(
+    cuda: &Cuda,
+    moe: &MoELayer,
+    experts: usize,
+    hidden: usize,
+) -> Result<(DeviceBuffer, Option<DeviceBuffer>, usize), DeviceError> {
+    let mut router_f32 = vec![0.0f32; experts * hidden];
+    let mut row = Vec::with_capacity(hidden);
+    for expert in 0..experts {
+        host_embedding_row(&moe.router, expert as u32, &mut row)?;
+        router_f32[expert * hidden..(expert + 1) * hidden].copy_from_slice(&row);
+    }
+    let router = cuda.alloc_from(&router_f32)?;
+    let (bias, bias_len) = if moe.expert_bias.is_empty() {
+        (None, 0)
+    } else {
+        let len = moe.expert_bias.len();
+        (Some(upload_values(cuda, &moe.expert_bias)?), len)
+    };
+    Ok((router, bias, bias_len))
+}
+
+pub(super) fn routed_activation(activation: MoEActivation) -> RoutedActivation {
+    match activation {
+        MoEActivation::Silu => RoutedActivation::Silu,
+        MoEActivation::SoftcappedSwiglu { gate_cap, up_cap } => {
+            RoutedActivation::SoftcappedSwiglu { gate_cap, up_cap }
+        }
+    }
+}
+
+/// Always-on shared expert inside an on-device MoE block.
+struct DeviceSharedFfn {
+    up: Resident,
+    gate: Resident,
+    down: Resident,
+    hidden: usize,
+    width: usize,
+    output_gate: Option<DeviceBuffer>,
+    up_out: DeviceBuffer,
+    gate_out: DeviceBuffer,
+    act_out: DeviceBuffer,
+    bf16_act: DeviceBuffer,
+    x_quant: DeviceBuffer,
+    x_scale: DeviceBuffer,
+    gate_logit: Option<DeviceBuffer>,
+}
+
+impl DeviceSharedFfn {
+    fn from_shared(
+        cuda: &Cuda,
+        shared: &MoEShared,
+        hidden: usize,
+        cache: &mut WeightCache,
+    ) -> Result<Self, DeviceError> {
+        let width = shared.intermediate;
+        let up = upload_weight(cuda, &shared.up, cache)?;
+        let gate = upload_weight(cuda, &shared.gate, cache)?;
+        let down = upload_weight(cuda, &shared.down, cache)?;
+        let output_gate = match &shared.output_gate {
+            Some(weight) => {
+                let mut row = Vec::with_capacity(hidden);
+                host_embedding_row(weight, 0, &mut row)?;
+                Some(cuda.alloc_from(&row)?)
+            }
+            None => None,
+        };
+        let gate_logit = if output_gate.is_some() {
+            Some(cuda.alloc_f32(1)?)
+        } else {
+            None
+        };
+        let max_w = hidden.max(width);
+        let max_blocks = max_w.div_ceil(32).max(1);
+        Ok(Self {
+            up,
+            gate,
+            down,
+            hidden,
+            width,
+            output_gate,
+            up_out: cuda.alloc_f32(width)?,
+            gate_out: cuda.alloc_f32(width)?,
+            act_out: cuda.alloc_f32(width)?,
+            bf16_act: cuda.alloc_bf16(max_w)?,
+            x_quant: cuda.alloc_i8(max_blocks * 32)?,
+            x_scale: cuda.alloc_f32(max_blocks)?,
+            gate_logit,
+        })
+    }
+
+    fn planned_aux_bytes(shared: &MoEShared, hidden: usize) -> (usize, usize) {
+        let width = shared.intermediate;
+        let max_w = hidden.max(width);
+        let max_blocks = max_w.div_ceil(32).max(1);
+        let gate_bytes = if shared.output_gate.is_some() {
+            hidden * 4 + 4
+        } else {
+            0
+        };
+        let gate_tensors = usize::from(shared.output_gate.is_some()) * 2;
+        let bytes =
+            gate_bytes + (3 * width * 4) + (max_w * 2) + (max_blocks * 32) + (max_blocks * 4);
+        (bytes, 6 + gate_tensors)
+    }
+
+    fn aux_byte_len(&self) -> usize {
+        self.output_gate.as_ref().map_or(0, DeviceBuffer::byte_len)
+            + self.gate_logit.as_ref().map_or(0, DeviceBuffer::byte_len)
+            + self.up_out.byte_len()
+            + self.gate_out.byte_len()
+            + self.act_out.byte_len()
+            + self.bf16_act.byte_len()
+            + self.x_quant.byte_len()
+            + self.x_scale.byte_len()
+    }
+
+    fn run(
+        &mut self,
+        cuda: &Cuda,
+        blas: &Blas,
+        mode: Int8Decode,
+        input: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), DeviceError> {
+        matvec_selected(
+            cuda,
+            blas,
+            mode,
+            &self.up,
+            &mut self.up_out,
+            input,
+            &mut self.bf16_act,
+            &mut self.x_quant,
+            &mut self.x_scale,
+        )?;
+        matvec_selected(
+            cuda,
+            blas,
+            mode,
+            &self.gate,
+            &mut self.gate_out,
+            input,
+            &mut self.bf16_act,
+            &mut self.x_quant,
+            &mut self.x_scale,
+        )?;
+        silu_mul_n(
+            cuda,
+            &mut self.act_out,
+            &self.gate_out,
+            &self.up_out,
+            self.width,
+        )?;
+        matvec_selected(
+            cuda,
+            blas,
+            mode,
+            &self.down,
+            out,
+            &self.act_out,
+            &mut self.bf16_act,
+            &mut self.x_quant,
+            &mut self.x_scale,
+        )?;
+        if let (Some(gate_w), Some(logit)) = (&self.output_gate, &mut self.gate_logit) {
+            blas.matvec_f32(logit, gate_w, input, 1, self.hidden, self.hidden)?;
+            scale_by_sigmoid_scalar(cuda, out, logit, self.hidden)?;
+        }
+        Ok(())
+    }
+}
+
+/// On-device level-table (`nq4` / `tq`) routed mixture-of-experts FFN.
+struct TableRoutedFfn {
+    router: DeviceBuffer,
+    bias: Option<DeviceBuffer>,
+    bias_len: usize,
+    experts: TableExpertLayout,
+    shared: Option<DeviceSharedFfn>,
+    top_k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    router_score: mantle_engine::RouterScore,
+    activation: RoutedActivation,
+    scratch: TableRoutedScratch,
+}
+
+fn raw_table_mat(weight: &Weight) -> Result<&Mat, DeviceError> {
+    match weight {
+        Weight::QuantRaw { mat, .. } | Weight::Packed4 { mat, .. } => Ok(mat),
+        _ => Err(unsupported(format!(
+            "{}: on-device table MoE requires raw nq4/tq weights",
+            weight.name()
+        ))),
+    }
+}
+
+impl TableRoutedFfn {
+    fn from_moe(
+        cuda: &Cuda,
+        moe: &MoELayer,
+        hidden: usize,
+        cache: &mut WeightCache,
+    ) -> Result<Self, DeviceError> {
+        let experts = moe.experts.len();
+        let (router, bias, bias_len) = upload_router_and_bias(cuda, moe, experts, hidden)?;
+        let (experts_layout, intermediate) = match &moe.experts {
+            MoEExperts::Separate(list) => {
+                let mut gates = Vec::with_capacity(list.len());
+                let mut ups = Vec::with_capacity(list.len());
+                let mut downs = Vec::with_capacity(list.len());
+                for expert in list {
+                    gates.push(raw_table_mat(&expert.gate)?);
+                    ups.push(raw_table_mat(&expert.up)?);
+                    downs.push(raw_table_mat(&expert.down)?);
+                }
+                let width = ups[0].rows;
+                (
+                    TableExpertLayout::Separate {
+                        gate: TableExpertMatrix::from_separate(cuda, &gates)?,
+                        up: TableExpertMatrix::from_separate(cuda, &ups)?,
+                        down: TableExpertMatrix::from_separate(cuda, &downs)?,
+                    },
+                    width,
+                )
+            }
+            MoEExperts::Stacked(stacked) => {
+                let (StackedMat::Quant(gu), StackedMat::Quant(dn)) =
+                    (&stacked.gate_up, &stacked.down)
+                else {
+                    return Err(unsupported(
+                        "on-device table MoE requires stacked quant experts",
+                    ));
+                };
+                let layout = match stacked.rows {
+                    StackedRows::Interleaved => TableGateUpLayout::Interleaved,
+                    StackedRows::Halves => TableGateUpLayout::Halves,
+                };
+                (
+                    TableExpertLayout::Stacked {
+                        gate_up: TableExpertMatrix::from_stacked(
+                            cuda,
+                            gu,
+                            stacked.experts,
+                            2 * stacked.intermediate,
+                        )?,
+                        down: TableExpertMatrix::from_stacked(cuda, dn, stacked.experts, hidden)?,
+                        layout,
+                    },
+                    stacked.intermediate,
+                )
+            }
+        };
+        let shared = moe
+            .shared
+            .as_ref()
+            .map(|s| DeviceSharedFfn::from_shared(cuda, s, hidden, cache))
+            .transpose()?;
+        let scratch = TableRoutedScratch::new(cuda, experts, moe.top_k, intermediate, hidden)?;
+        Ok(Self {
+            router,
+            bias,
+            bias_len,
+            experts: experts_layout,
+            shared,
+            top_k: moe.top_k,
+            route_scale: moe.route_scale,
+            norm_eps: moe.norm_eps,
+            router_score: moe.router_score,
+            activation: routed_activation(moe.activation),
+            scratch,
+        })
+    }
+
+    fn aux_byte_len(&self) -> usize {
+        self.router.byte_len()
+            + self.bias.as_ref().map_or(0, DeviceBuffer::byte_len)
+            + self.experts.byte_len()
+            + self
+                .shared
+                .as_ref()
+                .map_or(0, DeviceSharedFfn::aux_byte_len)
+            + self.scratch.byte_len()
+    }
+
+    fn run(
+        &mut self,
+        cuda: &Cuda,
+        blas: &Blas,
+        mode: Int8Decode,
+        input: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), DeviceError> {
+        let accumulate = if let Some(shared) = &mut self.shared {
+            shared.run(cuda, blas, mode, input, out)?;
+            true
+        } else {
+            false
+        };
+        routed_table_ffn(
+            cuda,
+            blas,
+            input,
+            &self.router,
+            self.bias.as_ref(),
+            self.bias_len,
+            &self.experts,
+            self.top_k,
+            self.route_scale,
+            self.norm_eps,
+            self.router_score,
+            self.activation,
+            &mut self.scratch,
+            out,
+            accumulate,
+        )?;
+        Ok(())
+    }
+}
+
+/// On-device routed MoE FFN (native `NVFP4`/`MXFP8` or level-table `nq4`/`tq`).
+enum DeviceRoutedFfn {
+    Native(Box<looped::NativeRoutedFfn>),
+    Table(Box<TableRoutedFfn>),
+}
+
+impl DeviceRoutedFfn {
+    fn from_moe(
+        cuda: &Cuda,
+        moe: &MoELayer,
+        hidden: usize,
+        cache: &mut WeightCache,
+    ) -> Result<Self, DeviceError> {
+        if looped::supports_native_device_moe(moe) {
+            Ok(Self::Native(Box::new(looped::NativeRoutedFfn::from_moe(
+                cuda, moe, hidden,
+            )?)))
+        } else {
+            Ok(Self::Table(Box::new(TableRoutedFfn::from_moe(
+                cuda, moe, hidden, cache,
+            )?)))
+        }
+    }
+
+    fn aux_byte_len(&self) -> usize {
+        match self {
+            Self::Native(native) => native.byte_len(),
+            Self::Table(table) => table.aux_byte_len(),
+        }
+    }
+
+    pub(super) fn run(
+        &mut self,
+        cuda: &Cuda,
+        blas: &Blas,
+        mode: Int8Decode,
+        input: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), DeviceError> {
+        match self {
+            Self::Native(native) => native.run(cuda, blas, input, out),
+            Self::Table(table) => table.run(cuda, blas, mode, input, out),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_batch(
+        &mut self,
+        cuda: &Cuda,
+        blas: &Blas,
+        mode: Int8Decode,
+        input: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        row_in: &mut DeviceBuffer,
+        row_out: &mut DeviceBuffer,
+        hidden: usize,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        for row in 0..n {
+            row_in.copy_device_range(cuda, row_in, 0, input, row * hidden, hidden)?;
+            self.run(cuda, blas, mode, row_in, row_out)?;
+            out.copy_device_range(cuda, out, row * hidden, row_out, 0, hidden)?;
+        }
+        Ok(())
+    }
+}
+
+fn supports_table_device_moe(moe: &MoELayer, hidden: usize) -> bool {
+    const MAX_ROUTED_TOP_K: usize = 16;
+    let experts = moe.experts.len();
+    if hidden == 0
+        || experts == 0
+        || moe.top_k == 0
+        || moe.top_k > MAX_ROUTED_TOP_K
+        || moe.top_k > experts
+        || moe.router.rows() != experts
+        || moe.router.cols() != hidden
+        || require_device_embedding(&moe.router).is_err()
+        || (!moe.expert_bias.is_empty() && moe.expert_bias.len() != experts)
+    {
+        return false;
+    }
+    if let Some(shared) = &moe.shared {
+        let width = shared.intermediate;
+        if !matches!(moe.activation, MoEActivation::Silu)
+            || width == 0
+            || check_weight_shape(&shared.up, hidden, width, "shared.up").is_err()
+            || check_weight_shape(&shared.gate, hidden, width, "shared.gate").is_err()
+            || check_weight_shape(&shared.down, width, hidden, "shared.down").is_err()
+            || require_device_weight(&shared.up, "shared.up").is_err()
+            || require_device_weight(&shared.gate, "shared.gate").is_err()
+            || require_device_weight(&shared.down, "shared.down").is_err()
+        {
+            return false;
+        }
+        if let Some(gate) = &shared.output_gate
+            && (check_weight_shape(gate, hidden, 1, "shared.output_gate").is_err()
+                || require_device_embedding(gate).is_err())
+        {
+            return false;
+        }
+    }
+    match &moe.experts {
+        MoEExperts::Separate(list) => {
+            let width = list[0].up.rows();
+            if width == 0 {
+                return false;
+            }
+            list.iter().all(|expert| {
+                expert.up.rows() == width
+                    && expert.up.cols() == hidden
+                    && expert.gate.rows() == width
+                    && expert.gate.cols() == hidden
+                    && expert.down.rows() == hidden
+                    && expert.down.cols() == width
+                    && [&expert.gate, &expert.up, &expert.down]
+                        .into_iter()
+                        .all(|w| raw_table_mat(w).is_ok_and(|mat| table_mat_regions(mat).is_ok()))
+            })
+        }
+        MoEExperts::Stacked(stacked) => {
+            stacked.intermediate > 0
+                && matches!(
+                    (&stacked.gate_up, &stacked.down),
+                    (StackedMat::Quant(gu), StackedMat::Quant(dn))
+                        if gu.rows == stacked.experts * 2 * stacked.intermediate
+                            && gu.cols == hidden
+                            && dn.rows == stacked.experts * hidden
+                            && dn.cols == stacked.intermediate
+                            && table_mat_regions(gu).is_ok()
+                            && table_mat_regions(dn).is_ok()
+                )
+        }
+    }
+}
+
+fn supports_device_moe(moe: &MoELayer, hidden: usize) -> bool {
+    looped::supports_native_device_moe(moe) || supports_table_device_moe(moe, hidden)
+}
+
+fn planned_table_moe_aux_bytes(
+    moe: &MoELayer,
+    hidden: usize,
+) -> Result<(usize, usize), DeviceError> {
+    let experts = moe.experts.len();
+    let router_bytes = experts * hidden * 4;
+    let bias_bytes = if moe.expert_bias.is_empty() {
+        0
+    } else {
+        moe.expert_bias.len() * 4
+    };
+    let (intermediate, exp_bytes, exp_tensors) = match &moe.experts {
+        MoEExperts::Separate(list) => {
+            let gates: Vec<&Mat> = list
+                .iter()
+                .map(|e| raw_table_mat(&e.gate))
+                .collect::<Result<_, _>>()?;
+            let ups: Vec<&Mat> = list
+                .iter()
+                .map(|e| raw_table_mat(&e.up))
+                .collect::<Result<_, _>>()?;
+            let downs: Vec<&Mat> = list
+                .iter()
+                .map(|e| raw_table_mat(&e.down))
+                .collect::<Result<_, _>>()?;
+            let (gb, gt) = TableExpertMatrix::planned_separate_bytes(&gates)?;
+            let (ub, ut) = TableExpertMatrix::planned_separate_bytes(&ups)?;
+            let (db, dt) = TableExpertMatrix::planned_separate_bytes(&downs)?;
+            (ups[0].rows, gb + ub + db, gt + ut + dt)
+        }
+        MoEExperts::Stacked(stacked) => {
+            let (StackedMat::Quant(gu), StackedMat::Quant(dn)) = (&stacked.gate_up, &stacked.down)
+            else {
+                return Err(unsupported(
+                    "on-device table MoE requires stacked quant experts",
+                ));
+            };
+            let (gb, gt) = TableExpertMatrix::planned_stacked_bytes(
+                gu,
+                stacked.experts,
+                2 * stacked.intermediate,
+            )?;
+            let (db, dt) = TableExpertMatrix::planned_stacked_bytes(dn, stacked.experts, hidden)?;
+            (stacked.intermediate, gb + db, gt + dt)
+        }
+    };
+    let (shared_bytes, shared_tensors) = moe
+        .shared
+        .as_ref()
+        .map_or((0, 0), |s| DeviceSharedFfn::planned_aux_bytes(s, hidden));
+    let scratch_bytes = TableRoutedScratch::planned_bytes(experts, moe.top_k, intermediate, hidden);
+    let tensors = 1 + usize::from(!moe.expert_bias.is_empty()) + exp_tensors + shared_tensors;
+    Ok((
+        router_bytes + bias_bytes + exp_bytes + shared_bytes + scratch_bytes,
+        tensors,
+    ))
+}
+
+fn planned_device_moe_aux_bytes(
+    moe: &MoELayer,
+    hidden: usize,
+) -> Result<(usize, usize), DeviceError> {
+    if looped::supports_native_device_moe(moe) {
+        looped::planned_native_moe_bytes(moe, hidden)
+    } else {
+        planned_table_moe_aux_bytes(moe, hidden)
+    }
+}
+
+fn granule_round(bytes: usize) -> usize {
+    if bytes >= ALLOC_GRANULE {
+        bytes.div_ceil(ALLOC_GRANULE).saturating_mul(ALLOC_GRANULE)
+    } else {
+        bytes
+    }
+}
+
+fn planned_device_moe_footprint(moe: &MoELayer, hidden: usize) -> Result<usize, DeviceError> {
+    let mut footprint = granule_round(moe.experts.len() * hidden * 4);
+    if !moe.expert_bias.is_empty() {
+        footprint = footprint.saturating_add(moe.expert_bias.len() * 4);
+    }
+    if looped::supports_native_device_moe(moe) {
+        let MoEExperts::Stacked(stacked) = &moe.experts else {
+            return Err(unsupported("expected stacked native experts"));
+        };
+        let (StackedMat::Native(gu), StackedMat::Native(dn)) = (&stacked.gate_up, &stacked.down)
+        else {
+            return Err(unsupported("expected native NVFP4/MXFP8 experts"));
+        };
+        footprint = footprint
+            .saturating_add(granule_round(gu.layout.codes_len as usize))
+            .saturating_add(granule_round(gu.layout.scales_len as usize))
+            .saturating_add(granule_round(dn.layout.codes_len as usize))
+            .saturating_add(granule_round(dn.layout.scales_len as usize))
+            .saturating_add(
+                (stacked.experts + moe.top_k * 2 + 3 * stacked.intermediate + hidden) * 4,
+            );
+        return Ok(footprint);
+    }
+    let intermediate = match &moe.experts {
+        MoEExperts::Separate(list) => {
+            let gates: Vec<&Mat> = list
+                .iter()
+                .map(|e| raw_table_mat(&e.gate))
+                .collect::<Result<_, _>>()?;
+            let ups: Vec<&Mat> = list
+                .iter()
+                .map(|e| raw_table_mat(&e.up))
+                .collect::<Result<_, _>>()?;
+            let downs: Vec<&Mat> = list
+                .iter()
+                .map(|e| raw_table_mat(&e.down))
+                .collect::<Result<_, _>>()?;
+            for group in [&gates, &ups, &downs] {
+                let mut total_q = 0usize;
+                let mut total_s = 0usize;
+                for mat in group {
+                    let reg = table_mat_regions(mat)?;
+                    total_q = total_q.saturating_add(reg.data.len() + 63);
+                    total_s = total_s.saturating_add(reg.scales.len());
+                }
+                footprint = footprint
+                    .saturating_add(granule_round(total_q))
+                    .saturating_add(granule_round(total_s))
+                    .saturating_add(group.len() * 32);
+            }
+            ups[0].rows
+        }
+        MoEExperts::Stacked(stacked) => {
+            let (StackedMat::Quant(gu), StackedMat::Quant(dn)) = (&stacked.gate_up, &stacked.down)
+            else {
+                return Err(unsupported("expected stacked quant experts"));
+            };
+            for mat in [gu, dn] {
+                let reg = table_mat_regions(mat)?;
+                footprint = footprint
+                    .saturating_add(granule_round(reg.data.len()))
+                    .saturating_add(granule_round(reg.scales.len()))
+                    .saturating_add(stacked.experts * 32);
+            }
+            stacked.intermediate
+        }
+    };
+    footprint = footprint.saturating_add(TableRoutedScratch::planned_bytes(
+        moe.experts.len(),
+        moe.top_k,
+        intermediate,
+        hidden,
+    ));
+    if let Some(shared) = &moe.shared {
+        let mut seen = HashMap::new();
+        for w in [&shared.up, &shared.gate, &shared.down] {
+            let mut w_bytes = 0usize;
+            account_weight(w, &mut seen, &mut w_bytes)?;
+            footprint = footprint.saturating_add(granule_round(w_bytes));
+        }
+        footprint = footprint.saturating_add(DeviceSharedFfn::planned_aux_bytes(shared, hidden).0);
+    }
+    Ok(footprint)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_moe_placement(
+    instance: &Instance,
+    placement: MoePlacement,
+    kv_type: DeviceKvType,
+    loop_passes: usize,
+    budget: usize,
+    scratch_bytes: usize,
+    has_fit_context: bool,
+    custom_budget: bool,
+    floor_context: usize,
+    requested: usize,
+) -> Result<Vec<bool>, DeviceError> {
+    let n = instance.layers.len();
+    match placement {
+        MoePlacement::HostOnly => Ok(vec![false; n]),
+        MoePlacement::DeviceOnly => Ok(instance.layers.iter().map(|l| l.moe.is_some()).collect()),
+        MoePlacement::Auto => {
+            let mut on_device = vec![false; n];
+            let base_matrices = planned_weight_bytes_with(instance, false, &on_device)?;
+            let (base_aux, _) = planned_aux_bytes(instance, &on_device, loop_passes)?;
+            let kv_reserve = if custom_budget {
+                if has_fit_context {
+                    planned_kv_bytes(instance, kv_type, floor_context, loop_passes)?
+                        .saturating_add(FIT_HEADROOM)
+                } else {
+                    planned_kv_bytes(instance, kv_type, requested, loop_passes)?
+                }
+            } else if has_fit_context {
+                planned_kv_footprint(instance, kv_type, floor_context, loop_passes)?
+                    .saturating_add(FIT_HEADROOM)
+                    .saturating_add(AUTO_MOE_DRIVER_OVERHEAD)
+            } else {
+                planned_kv_footprint(instance, kv_type, requested, loop_passes)?
+                    .saturating_add(64 << 20)
+                    .saturating_add(AUTO_MOE_DRIVER_OVERHEAD)
+            };
+            let mut running = base_matrices
+                .saturating_add(base_aux)
+                .saturating_add(scratch_bytes)
+                .saturating_add(kv_reserve);
+            let hidden = instance.config.embedding_length;
+            let is_looped = looped::is_block_residual_model(instance);
+            let loop_start = instance.config.loop_layer_start.min(n);
+            let loop_end = instance.config.loop_layer_end.min(n);
+            let mut candidates = Vec::new();
+            if is_looped && loop_passes > 1 {
+                candidates.extend(loop_start..loop_end);
+                candidates.extend(0..loop_start);
+                candidates.extend(loop_end..n);
+            } else {
+                candidates.extend(0..n);
+            }
+            for index in candidates {
+                let Some(moe) = &instance.layers[index].moe else {
+                    continue;
+                };
+                if !supports_device_moe(moe, hidden) {
+                    continue;
+                }
+                let footprint = planned_device_moe_footprint(moe, hidden)?;
+                if running.saturating_add(footprint) <= budget {
+                    on_device[index] = true;
+                    running = running.saturating_add(footprint);
+                }
+            }
+            Ok(on_device)
         }
     }
 }
@@ -1598,22 +2335,19 @@ impl DeviceModel {
         };
         let graphs_enabled =
             graphs_env_enabled(std::env::var("MANTLE_CUDA_GRAPHS").ok().as_deref());
+        let placement = options.effective_moe_placement();
         let loop_passes = looped::resolve_loop_passes(&instance, options.loop_passes)?;
-        validate_supported(
-            &instance,
-            options.kv_type,
-            options.host_routed_experts,
-            loop_passes,
-        )?;
+        validate_supported(&instance, options.kv_type, placement, loop_passes)?;
         let is_looped = looped::is_block_residual_model(&instance);
 
         let (free_before, total_vram) = cuda.mem_info()?;
-        let planned_matrices = planned_weight_bytes(&instance)?;
-        let (aux_bytes, aux_tensors) =
-            planned_aux_bytes(&instance, options.host_routed_experts, loop_passes)?;
-        let planned_weights = planned_matrices
-            .checked_add(aux_bytes)
-            .ok_or_else(|| shape("residency", "resident size overflows usize"))?;
+        let budget = options.vram_budget.unwrap_or(free_before);
+        let requested = instance.max_context;
+        let requested_kv = planned_kv_bytes(&instance, options.kv_type, requested, loop_passes)?;
+        let requested_footprint =
+            planned_kv_footprint(&instance, options.kv_type, requested, loop_passes)?;
+        let floor_context = options.fit_context.map_or(requested, |f| f.min(requested));
+        let floor_kv = planned_kv_bytes(&instance, options.kv_type, floor_context, loop_passes)?;
         // Scratch does not depend on the context, so only the KV cache moves
         // when the context is fitted.
         let scratch_bytes = scratch_bytes(&dims_of(&instance)?, options.kv_type)?
@@ -1623,30 +2357,54 @@ impl DeviceModel {
                 0
             })
             .ok_or_else(|| shape("residency", "scratch size overflows usize"))?;
+        let moe_on_device = plan_moe_placement(
+            &instance,
+            placement,
+            options.kv_type,
+            loop_passes,
+            budget,
+            scratch_bytes,
+            options.fit_context.is_some(),
+            options.vram_budget.is_some(),
+            floor_context,
+            requested,
+        )?;
+        let planned_matrices = planned_weight_bytes_with(&instance, false, &moe_on_device)?;
+        let (aux_bytes, aux_tensors) = planned_aux_bytes(&instance, &moe_on_device, loop_passes)?;
+        let planned_weights = planned_matrices
+            .checked_add(aux_bytes)
+            .ok_or_else(|| shape("residency", "resident size overflows usize"))?;
         let fixed = planned_weights
             .checked_add(scratch_bytes)
             .ok_or_else(|| shape("residency", "allocation size overflows usize"))?;
-        let budget = options.vram_budget.unwrap_or(free_before);
-        let requested = instance.max_context;
-        let requested_kv = planned_kv_bytes(&instance, options.kv_type, requested, loop_passes)?;
-        let requested_footprint =
-            planned_kv_footprint(&instance, options.kv_type, requested, loop_passes)?;
-        let floor_context = options.fit_context.map_or(requested, |f| f.min(requested));
-        let floor_kv = planned_kv_bytes(&instance, options.kv_type, floor_context, loop_passes)?;
         // The embedding table goes on the device when it is free (tied to the
         // output projection) or when it fits beside the smallest
         // context the caller accepts. Otherwise one row per token is decoded on
         // the host.
         let embedding_extra = if embedding_gatherable(&instance.embeddings) {
-            planned_weight_bytes_with(&instance, true)?.saturating_sub(planned_matrices)
+            planned_weight_bytes_with(&instance, true, &moe_on_device)?
+                .saturating_sub(planned_matrices)
         } else {
             usize::MAX
+        };
+        let embed_kv_reserve = if options.vram_budget.is_some() {
+            if options.fit_context.is_some() {
+                floor_kv.saturating_add(FIT_HEADROOM)
+            } else {
+                floor_kv
+            }
+        } else if options.fit_context.is_some() {
+            planned_kv_footprint(&instance, options.kv_type, floor_context, loop_passes)?
+                .saturating_add(FIT_HEADROOM)
+                .saturating_add(AUTO_MOE_DRIVER_OVERHEAD)
+        } else {
+            planned_kv_footprint(&instance, options.kv_type, floor_context, loop_passes)?
         };
         let device_embedding = embedding_extra == 0
             || (embedding_extra != usize::MAX
                 && fixed
                     .saturating_add(embedding_extra)
-                    .saturating_add(floor_kv)
+                    .saturating_add(embed_kv_reserve)
                     <= budget);
         let (planned_weights, fixed) = if device_embedding {
             (
@@ -1712,7 +2470,7 @@ impl DeviceModel {
                 &instance,
                 index,
                 layer,
-                options.host_routed_experts,
+                moe_on_device[index],
                 &mut cache,
                 &mut v_ones_cache,
             )?);
@@ -1840,16 +2598,14 @@ impl DeviceModel {
         let host_ple_row = per_layer
             .as_ref()
             .map_or_else(Vec::new, |pl| vec![0.0; pl.total_size()]);
-        let host_weight_bytes = if options.host_routed_experts {
-            instance
-                .layers
-                .iter()
-                .filter_map(|layer| layer.moe.as_ref())
-                .map(MoELayer::weight_bytes)
-                .sum()
-        } else {
-            0
-        };
+        let host_weight_bytes = instance
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| !moe_on_device[index])
+            .filter_map(|(_, layer)| layer.moe.as_ref())
+            .map(MoELayer::weight_bytes)
+            .sum();
         Ok(Self {
             // A profile run replays no graphs: a captured FFN is one launch, so
             // its inner phases would be invisible in the table.
@@ -2500,14 +3256,14 @@ impl DeviceModel {
                         routed.run(cuda, &scratch.norm, &mut scratch.proj)?;
                         ran_routed = true;
                     }
-                    DeviceFfn::NativeRouted(routed) => {
+                    DeviceFfn::DeviceRouted(routed) => {
                         let _r = span!(
                             cuda,
                             Op::RoutedFfn,
                             Cost::traffic(0),
                             "L{index} routed_ffn [1 row]"
                         );
-                        routed.run(cuda, blas, &scratch.norm, &mut scratch.proj)?;
+                        routed.run(cuda, blas, *int8_decode, &scratch.norm, &mut scratch.proj)?;
                         ran_routed = true;
                     }
                     DeviceFfn::Dense(_) => {}
@@ -4668,7 +5424,7 @@ fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
 fn validate_supported(
     instance: &Instance,
     kv_type: DeviceKvType,
-    host_routed_experts: bool,
+    placement: MoePlacement,
     loop_passes: usize,
 ) -> Result<(), DeviceError> {
     let config = &instance.config;
@@ -4766,8 +5522,8 @@ fn validate_supported(
     for (index, layer) in instance.layers.iter().enumerate() {
         let what = |detail: &str| unsupported(format!("layer {index}: {detail}"));
         if let Some(moe) = &layer.moe
-            && !host_routed_experts
-            && !looped::supports_native_device_moe(moe)
+            && placement == MoePlacement::DeviceOnly
+            && !supports_device_moe(moe, hidden)
         {
             return Err(what("mixture-of-experts FFN"));
         }
@@ -5407,15 +6163,18 @@ fn embedding_gatherable(weight: &Weight) -> bool {
     }
 }
 
+#[cfg(test)]
 fn planned_weight_bytes(instance: &Instance) -> Result<usize, DeviceError> {
-    planned_weight_bytes_with(instance, false)
+    let all_host = vec![false; instance.layers.len()];
+    planned_weight_bytes_with(instance, false, &all_host)
 }
 
-/// [`planned_weight_bytes`], plus the token embedding table when it is
-/// resident. A table tied to the output projection adds nothing.
+/// Planned resident matrix bytes, plus the token embedding table when it is
+/// resident (a tied table adds nothing) and any on-device MoE shared experts.
 fn planned_weight_bytes_with(
     instance: &Instance,
     resident_embedding: bool,
+    moe_on_device: &[bool],
 ) -> Result<usize, DeviceError> {
     let mut seen: HashMap<(usize, usize, u8), usize> = HashMap::new();
     let mut total = 0usize;
@@ -5459,12 +6218,21 @@ fn planned_weight_bytes_with(
                 account_weight(weight, &mut seen, &mut total)?;
             }
         }
-        // Routed experts stay in host memory.
-        if layer.moe.is_none() {
-            let (ffn_up, ffn_gate, ffn_down) = dense_ffn_weights(layer, index)?;
-            account_weight(ffn_up, &mut seen, &mut total)?;
-            account_weight(ffn_gate, &mut seen, &mut total)?;
-            account_weight(ffn_down, &mut seen, &mut total)?;
+        match &layer.moe {
+            None => {
+                let (ffn_up, ffn_gate, ffn_down) = dense_ffn_weights(layer, index)?;
+                account_weight(ffn_up, &mut seen, &mut total)?;
+                account_weight(ffn_gate, &mut seen, &mut total)?;
+                account_weight(ffn_down, &mut seen, &mut total)?;
+            }
+            Some(moe) if moe_on_device[index] => {
+                if let Some(shared) = &moe.shared {
+                    account_weight(&shared.up, &mut seen, &mut total)?;
+                    account_weight(&shared.gate, &mut seen, &mut total)?;
+                    account_weight(&shared.down, &mut seen, &mut total)?;
+                }
+            }
+            Some(_) => {}
         }
         if let Some(ple) = &layer.gemma4_ple {
             account_weight(&ple.input_gate, &mut seen, &mut total)?;
@@ -5563,7 +6331,7 @@ fn account_weight(
 /// `(bytes, tensor count)` in the same shape the upload path allocates.
 fn planned_aux_bytes(
     instance: &Instance,
-    host_routed_experts: bool,
+    moe_on_device: &[bool],
     loop_passes: usize,
 ) -> Result<(usize, usize), DeviceError> {
     let mut bytes = 0usize;
@@ -5602,14 +6370,14 @@ fn planned_aux_bytes(
         .ok_or_else(|| shape("residency", "auxiliary size overflows usize"))?;
     count += loop_count;
     let hidden = instance.config.embedding_length;
-    for layer in &instance.layers {
+    for (index, layer) in instance.layers.iter().enumerate() {
         if let Some(moe) = &layer.moe
-            && !host_routed_experts
+            && moe_on_device[index]
         {
-            let (moe_bytes, moe_tensors) = looped::planned_native_moe_bytes(moe, hidden)?;
+            let (moe_bytes, moe_tensors) = planned_device_moe_aux_bytes(moe, hidden)?;
             bytes = bytes
                 .checked_add(moe_bytes)
-                .ok_or_else(|| shape("residency", "native MoE size overflows usize"))?;
+                .ok_or_else(|| shape("residency", "device MoE size overflows usize"))?;
             count += moe_tensors;
         }
         if let Some((attn_norm, ffn_norm)) = layer.single_norms() {
@@ -5830,8 +6598,8 @@ fn actual_aux_bytes(
                 .block
                 .as_deref()
                 .map_or(0, looped::DeviceBlockLayer::aux_byte_len);
-        if let DeviceFfn::NativeRouted(native) = &layer.ffn {
-            total += native.byte_len();
+        if let DeviceFfn::DeviceRouted(routed) = &layer.ffn {
+            total += routed.aux_byte_len();
         }
         if let Some(conv) = &layer.short_conv {
             total += conv.kernel.byte_len() + conv.state.byte_len();
@@ -6402,19 +7170,20 @@ fn upload_layer(
     instance: &Instance,
     index: usize,
     layer: &Layer,
-    host_routed_experts: bool,
+    moe_on_device: bool,
     cache: &mut WeightCache,
     v_ones_cache: &mut HashMap<usize, Rc<DeviceBuffer>>,
 ) -> Result<DeviceLayer, DeviceError> {
     let ffn = match &layer.moe {
-        Some(block) if host_routed_experts => DeviceFfn::HostRouted(Box::new(HostRoutedFfn::new(
+        Some(block) if !moe_on_device => DeviceFfn::HostRouted(Box::new(HostRoutedFfn::new(
             block.clone(),
             instance.config.embedding_length,
         ))),
-        Some(block) => DeviceFfn::NativeRouted(Box::new(looped::NativeRoutedFfn::from_moe(
+        Some(block) => DeviceFfn::DeviceRouted(Box::new(DeviceRoutedFfn::from_moe(
             cuda,
             block,
             instance.config.embedding_length,
+            cache,
         )?)),
         None => {
             let (up, gate, down) = dense_ffn_weights(layer, index)?;
@@ -6796,8 +7565,10 @@ mod tests {
     use mcf::DType as ModelDType;
 
     use super::{
-        Cuda, DeviceError, DeviceKvType, DeviceModel, DeviceOptions, TableFormat, dims_of,
-        graphs_env_enabled, planned_kv_bytes, planned_weight_bytes, validate_supported,
+        Cuda, DeviceError, DeviceKvType, DeviceModel, DeviceOptions, MoePlacement, TableFormat,
+        dims_of, graphs_env_enabled, plan_moe_placement, planned_aux_bytes,
+        planned_device_moe_footprint, planned_kv_bytes, planned_weight_bytes,
+        planned_weight_bytes_with, scratch_bytes, validate_supported,
     };
 
     #[test]
@@ -7035,15 +7806,17 @@ mod tests {
         };
         let instance = loader::load_model(&path, 64, &opts).expect("load looped checkpoint");
         // Dense routed experts require host_routed_experts when not native NVFP4/MXFP8.
-        match validate_supported(&instance, DeviceKvType::F16, false, 3) {
+        match validate_supported(&instance, DeviceKvType::F16, MoePlacement::DeviceOnly, 3) {
             Err(DeviceError::Unsupported(message)) => {
                 assert!(message.contains("mixture-of-experts"), "{message}");
             }
             Err(other) => panic!("expected DeviceError::Unsupported, got {other:?}"),
             Ok(()) => panic!("non-native MoE checkpoint must require host_routed_experts"),
         }
-        validate_supported(&instance, DeviceKvType::F16, true, 3)
+        validate_supported(&instance, DeviceKvType::F16, MoePlacement::HostOnly, 3)
             .expect("looped block-residual checkpoint with host_routed_experts must validate");
+        validate_supported(&instance, DeviceKvType::F16, MoePlacement::Auto, 3)
+            .expect("looped block-residual checkpoint with Auto placement must validate");
     }
 
     #[test]
@@ -7069,7 +7842,7 @@ mod tests {
     #[test]
     fn baseline_instance_and_multimodal_towers_are_accepted() {
         let mut instance = minimal_supported_instance();
-        validate_supported(&instance, DeviceKvType::F16, false, 1)
+        validate_supported(&instance, DeviceKvType::F16, MoePlacement::DeviceOnly, 1)
             .expect("baseline dense instance should pass");
         dims_of(&instance).expect("dims_of baseline");
         planned_weight_bytes(&instance).expect("planned_weight_bytes baseline");
@@ -7079,7 +7852,7 @@ mod tests {
         // A matching or trimmed unpadded_vocab_size and zero per-layer head_count are accepted.
         instance.config.unpadded_vocab_size = instance.config.vocab_size;
         instance.layers[0].head_count = 0;
-        validate_supported(&instance, DeviceKvType::F16, false, 1)
+        validate_supported(&instance, DeviceKvType::F16, MoePlacement::DeviceOnly, 1)
             .expect("text decoder with declared towers should pass");
     }
 
@@ -7087,27 +7860,39 @@ mod tests {
     fn q8_kv_requires_32_aligned_head_dim_and_kv_stride() {
         // head_dim = 4, kv_stride = 8: valid for F16, rejected for Q8.
         let non_aligned = supported_instance_with_heads(4, 2, 4);
-        validate_supported(&non_aligned, DeviceKvType::F16, false, 1)
+        validate_supported(&non_aligned, DeviceKvType::F16, MoePlacement::DeviceOnly, 1)
             .expect("F16 accepts head_dim not divisible by 32");
         assert_unsupported(
-            validate_supported(&non_aligned, DeviceKvType::Q8, false, 1),
+            validate_supported(&non_aligned, DeviceKvType::Q8, MoePlacement::DeviceOnly, 1),
             "Q8 rejects head_dim=4, kv_stride=8",
         );
 
         // head_dim = 16, head_kv = 2 -> kv_stride = 32 is divisible by 32,
         // but head_dim is not (mixed-cache kernel indexes blocks_per_head = head_dim / 32).
         let unaligned_head = supported_instance_with_heads(4, 2, 16);
-        validate_supported(&unaligned_head, DeviceKvType::F16, false, 1)
-            .expect("F16 accepts head_dim=16, kv_stride=32");
+        validate_supported(
+            &unaligned_head,
+            DeviceKvType::F16,
+            MoePlacement::DeviceOnly,
+            1,
+        )
+        .expect("F16 accepts head_dim=16, kv_stride=32");
         assert_unsupported(
-            validate_supported(&unaligned_head, DeviceKvType::Q8, false, 1),
+            validate_supported(
+                &unaligned_head,
+                DeviceKvType::Q8,
+                MoePlacement::DeviceOnly,
+                1,
+            ),
             "Q8 rejects head_dim=16 even when kv_stride=32",
         );
 
         // head_dim = 32, head_kv = 2 -> kv_stride = 64: valid for both F16 and Q8.
         let aligned = supported_instance_with_heads(4, 2, 32);
-        validate_supported(&aligned, DeviceKvType::F16, false, 1).expect("F16 accepts head_dim=32");
-        validate_supported(&aligned, DeviceKvType::Q8, false, 1).expect("Q8 accepts head_dim=32");
+        validate_supported(&aligned, DeviceKvType::F16, MoePlacement::DeviceOnly, 1)
+            .expect("F16 accepts head_dim=32");
+        validate_supported(&aligned, DeviceKvType::Q8, MoePlacement::DeviceOnly, 1)
+            .expect("Q8 accepts head_dim=32");
     }
 
     #[test]
@@ -7150,7 +7935,7 @@ mod tests {
             let mut instance = minimal_supported_instance();
             mutate(&mut instance.layers[0]);
             assert_unsupported(
-                validate_supported(&instance, DeviceKvType::F16, false, 1),
+                validate_supported(&instance, DeviceKvType::F16, MoePlacement::DeviceOnly, 1),
                 label,
             );
             assert_unsupported(dims_of(&instance).map(|_| ()), label);
@@ -7216,7 +8001,7 @@ mod tests {
             let mut instance = minimal_supported_instance();
             mutate(&mut instance);
             assert_unsupported(
-                validate_supported(&instance, DeviceKvType::F16, false, 1),
+                validate_supported(&instance, DeviceKvType::F16, MoePlacement::DeviceOnly, 1),
                 label,
             );
         }
@@ -7238,7 +8023,7 @@ mod tests {
         layer.attn_q_norm = Some(ones_vec("q_norm", layer.head_dim));
         layer.attn_k_norm = Some(ones_vec("k_norm", layer.head_dim));
         instance.config.hidden_act = "gelu_pytorch_tanh".to_string();
-        validate_supported(&instance, DeviceKvType::F16, false, 1)
+        validate_supported(&instance, DeviceKvType::F16, MoePlacement::DeviceOnly, 1)
             .expect("gemma-style layer is supported");
     }
 
@@ -7318,7 +8103,7 @@ mod tests {
             let mut instance = minimal_supported_instance();
             mutate(&mut instance.layers[0]);
             assert_unsupported(
-                validate_supported(&instance, DeviceKvType::F16, false, 1),
+                validate_supported(&instance, DeviceKvType::F16, MoePlacement::DeviceOnly, 1),
                 label,
             );
         }
@@ -7411,7 +8196,13 @@ mod tests {
             let mut cached_instance = minimal_supported_instance();
             cached_instance.layers[0].wq = Some(cached_weight.clone());
 
-            validate_supported(&raw_instance, DeviceKvType::F16, false, 1).expect("raw supported");
+            validate_supported(
+                &raw_instance,
+                DeviceKvType::F16,
+                MoePlacement::DeviceOnly,
+                1,
+            )
+            .expect("raw supported");
             let raw_bytes = planned_weight_bytes(&raw_instance).expect("raw bytes");
             let cached_bytes = planned_weight_bytes(&cached_instance).expect("cached bytes");
             assert_eq!(raw_bytes, cached_bytes);
@@ -7816,7 +8607,12 @@ mod tests {
         let mut bad_colliding = build_inst();
         bad_colliding.layers[1].attn_gate = Some(zero_weight("bad.gate", q_dim, hidden));
         assert_unsupported(
-            validate_supported(&bad_colliding, DeviceKvType::F16, false, 1),
+            validate_supported(
+                &bad_colliding,
+                DeviceKvType::F16,
+                MoePlacement::DeviceOnly,
+                1,
+            ),
             "fused_q_gate + attn_gate",
         );
 
@@ -7824,11 +8620,11 @@ mod tests {
         let mut bad_dn = build_inst();
         bad_dn.layers[0].delta_net.as_mut().unwrap().conv.rows += 1;
         assert_unsupported(
-            validate_supported(&bad_dn, DeviceKvType::F16, false, 1),
+            validate_supported(&bad_dn, DeviceKvType::F16, MoePlacement::DeviceOnly, 1),
             "bad deltanet conv",
         );
 
-        validate_supported(&inst, DeviceKvType::F16, false, 1)
+        validate_supported(&inst, DeviceKvType::F16, MoePlacement::DeviceOnly, 1)
             .expect("hybrid deltanet+fused_q_gate supported");
 
         let Ok(cuda) = Cuda::new() else {
@@ -7885,5 +8681,92 @@ mod tests {
             prefill1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             prefill2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         );
+    }
+
+    #[test]
+    fn auto_placement_prioritizes_looped_layers_under_budget() {
+        let path = tiny_inkling_path();
+        let opts = LoadOptions {
+            build_quant_cache: false,
+            cache_q8: false,
+            cache_type: KvDtype::F16,
+            ..LoadOptions::default()
+        };
+        let mut instance = loader::load_model(&path, 64, &opts).expect("load tiny inkling");
+        let hidden = instance.config.embedding_length;
+        for layer in &mut instance.layers {
+            if let Some(moe) = &mut layer.moe
+                && let mantle_engine::runtime::MoEExperts::Stacked(stacked) = &mut moe.experts
+            {
+                let experts = stacked.experts;
+                let width = stacked.intermediate;
+                let (gu_dt, gu_raw) = mcf::encode_nq_tensor(
+                    &vec![0.1f32; experts * 2 * width * hidden],
+                    experts * 2 * width,
+                    hidden,
+                    32,
+                )
+                .expect("encode gu");
+                let (dn_dt, dn_raw) = mcf::encode_nq_tensor(
+                    &vec![0.1f32; experts * hidden * width],
+                    experts * hidden,
+                    width,
+                    32,
+                )
+                .expect("encode dn");
+                stacked.gate_up = mantle_engine::runtime::StackedMat::Quant(
+                    Mat::from_owned_raw(experts * 2 * width, hidden, gu_dt, gu_raw).expect("gu"),
+                );
+                stacked.down = mantle_engine::runtime::StackedMat::Quant(
+                    Mat::from_owned_raw(experts * hidden, width, dn_dt, dn_raw).expect("dn"),
+                );
+            }
+        }
+
+        let loop_passes = 3usize;
+        let loop_start = instance.config.loop_layer_start;
+        let loop_end = instance.config.loop_layer_end;
+        assert!(loop_start > 0 && loop_end > loop_start + 1);
+
+        let all_host = vec![false; instance.layers.len()];
+        let base_w = planned_weight_bytes_with(&instance, false, &all_host).expect("base w");
+        let (base_aux, _) = planned_aux_bytes(&instance, &all_host, loop_passes).expect("base aux");
+        let scratch = scratch_bytes(&dims_of(&instance).expect("dims"), DeviceKvType::F16)
+            .expect("scratch")
+            + super::looped::LoopedScratch::planned_bytes(&instance);
+        let kv = planned_kv_bytes(&instance, DeviceKvType::F16, 64, loop_passes).expect("kv");
+        let moe0 =
+            planned_device_moe_footprint(instance.layers[loop_start].moe.as_ref().unwrap(), hidden)
+                .expect("moe0");
+        let moe1 = planned_device_moe_footprint(
+            instance.layers[loop_start + 1].moe.as_ref().unwrap(),
+            hidden,
+        )
+        .expect("moe1");
+        let budget = base_w + base_aux + scratch + kv + moe0 + moe1;
+
+        let placed = plan_moe_placement(
+            &instance,
+            MoePlacement::Auto,
+            DeviceKvType::F16,
+            loop_passes,
+            budget,
+            scratch,
+            false,
+            true,
+            64,
+            64,
+        )
+        .expect("plan placement");
+        assert!(placed[loop_start], "first looped layer must go on device");
+        assert!(
+            placed[loop_start + 1],
+            "second looped layer must go on device"
+        );
+        for (idx, &on_dev) in placed.iter().enumerate() {
+            if idx != loop_start && idx != loop_start + 1 {
+                assert!(!on_dev, "layer {idx} should stay on host");
+            }
+        }
     }
 }

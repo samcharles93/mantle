@@ -21,7 +21,7 @@ use mantle_ops::{
 
 use crate::forward::{
     MoeScratch, attention_min_window, embed_row, matvec, moe_block, moe_block_seq,
-    moe_scratch_widths, quant_blocks_of,
+    moe_quant_scratch, moe_scratch_widths, quant_blocks_of,
 };
 use crate::generate;
 use crate::kv::{AttnCache, KvDtype};
@@ -197,6 +197,7 @@ impl ExecutionPlan {
         let mut moe_intermediate = 1usize;
         let mut moe_gate_up = 1usize;
         let mut quant_blocks = 0usize;
+        let mut moe_quant_blocks = 0usize;
         let mut consider = |weight: Option<&Weight>| -> Result<(), String> {
             if let Some(weight) = weight {
                 quant_blocks =
@@ -228,32 +229,18 @@ impl ExecutionPlan {
                 consider(Some(weight))?;
             }
             if let Some(moe) = &layer.moe {
-                consider(Some(&moe.router))?;
                 moe_experts = moe_experts.max(moe.experts.len());
                 moe_top_k = moe_top_k.max(moe.top_k);
                 let (intermediate, gate_up_len) = moe_scratch_widths(moe);
                 moe_intermediate = moe_intermediate.max(intermediate);
                 moe_gate_up = moe_gate_up.max(gate_up_len.max(1));
-                if let Some(shared) = &moe.shared {
-                    consider(Some(&shared.up))?;
-                    consider(Some(&shared.gate))?;
-                    consider(Some(&shared.down))?;
-                    consider(shared.output_gate.as_ref())?;
-                }
-                match &moe.experts {
-                    crate::runtime::MoEExperts::Separate(experts) => {
-                        for expert in experts {
-                            consider(Some(&expert.up))?;
-                            consider(Some(&expert.gate))?;
-                            consider(Some(&expert.down))?;
-                        }
-                    }
-                    crate::runtime::MoEExperts::Stacked(_) => {}
-                }
+                moe_quant_blocks =
+                    moe_quant_blocks.max(moe_quant_scratch(moe).map_err(|err| err.to_string())?.1);
             }
         }
         consider(Some(&instance.embeddings))?;
         consider(Some(&instance.output))?;
+        quant_blocks = quant_blocks.max(moe_quant_blocks);
         // The block-attention residual supports at most eight rows.
         let block_layers = instance.config.block_residual_layers.max(1);
         let boundary_rows = instance

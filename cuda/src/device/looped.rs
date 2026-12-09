@@ -11,8 +11,7 @@ use std::collections::HashMap;
 
 use mantle_engine::profile::Phase;
 use mantle_engine::runtime::{
-    DepthwiseConv, Instance, Layer, MessageGate, MoEActivation, MoEExperts, MoELayer, StackedMat,
-    StackedRows,
+    DepthwiseConv, Instance, Layer, MessageGate, MoEExperts, MoELayer, StackedMat, StackedRows,
 };
 
 use super::cost;
@@ -21,8 +20,8 @@ use super::{
     DeviceAttention, DeviceError, DeviceFfn, DeviceKv, DeviceKvStorage, DeviceKvType, DeviceLayer,
     DeviceModel, Int8Decode, PhaseScope, Resident, ResidentLayout, Scratch, WeightCache,
     account_weight, allocate_kv, branch_scale, check_weight_shape, host_embedding_row,
-    layer_head_count, matvec_selected, require_device_weight, run_ffn, shape, unsupported,
-    upload_values, upload_weight,
+    layer_head_count, matvec_selected, require_device_weight, routed_activation, run_ffn, shape,
+    unsupported, upload_router_and_bias, upload_values, upload_weight,
 };
 use crate::moe::{NativeExpertWeights, RoutedActivation, RoutedScratch, routed_ffn};
 use crate::profile::{Cost, Op, span};
@@ -153,6 +152,7 @@ pub(super) struct NativeRoutedFfn {
     down: NativeExpertWeights,
     top_k: usize,
     route_scale: f32,
+    norm_eps: f32,
     router_score: mantle_engine::RouterScore,
     activation: RoutedActivation,
     scratch: RoutedScratch,
@@ -183,22 +183,7 @@ impl NativeRoutedFfn {
         };
         let experts = stacked.experts;
         let intermediate = stacked.intermediate;
-
-        // Decode router rows to f32 for `routed_ffn`'s cuBLAS GEMV.
-        let mut router_f32 = vec![0.0f32; experts * hidden];
-        let mut row = Vec::with_capacity(hidden);
-        for expert in 0..experts {
-            host_embedding_row(&moe.router, expert as u32, &mut row)?;
-            router_f32[expert * hidden..(expert + 1) * hidden].copy_from_slice(&row);
-        }
-        let router = cuda.alloc_from(&router_f32)?;
-
-        let (bias, bias_len) = if moe.expert_bias.is_empty() {
-            (None, 0)
-        } else {
-            let len = moe.expert_bias.len();
-            (Some(upload_values(cuda, &moe.expert_bias)?), len)
-        };
+        let (router, bias, bias_len) = upload_router_and_bias(cuda, moe, experts, hidden)?;
 
         let gate_up = NativeExpertWeights::from_payload(
             cuda,
@@ -220,12 +205,7 @@ impl NativeRoutedFfn {
             ],
             down_mat.raw(),
         )?;
-        let activation = match moe.activation {
-            MoEActivation::Silu => RoutedActivation::Silu,
-            MoEActivation::SoftcappedSwiglu { gate_cap, up_cap } => {
-                RoutedActivation::SoftcappedSwiglu { gate_cap, up_cap }
-            }
-        };
+        let activation = routed_activation(moe.activation);
         let scratch = RoutedScratch::new(cuda, experts, moe.top_k, intermediate, hidden)?;
         Ok(Self {
             router,
@@ -235,6 +215,7 @@ impl NativeRoutedFfn {
             down,
             top_k: moe.top_k,
             route_scale: moe.route_scale,
+            norm_eps: moe.norm_eps,
             router_score: moe.router_score,
             activation,
             scratch,
@@ -267,31 +248,12 @@ impl NativeRoutedFfn {
             &self.down,
             self.top_k,
             self.route_scale,
+            self.norm_eps,
             self.router_score,
             self.activation,
             &mut self.scratch,
             out,
         )?;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_batch(
-        &mut self,
-        cuda: &Cuda,
-        blas: &Blas,
-        input: &DeviceBuffer,
-        out: &mut DeviceBuffer,
-        row_in: &mut DeviceBuffer,
-        row_out: &mut DeviceBuffer,
-        hidden: usize,
-        n: usize,
-    ) -> Result<(), DeviceError> {
-        for row in 0..n {
-            copy_d2d(cuda, row_in, 0, input, row * hidden, hidden)?;
-            self.run(cuda, blas, row_in, row_out)?;
-            copy_d2d(cuda, out, row * hidden, row_out, 0, hidden)?;
-        }
         Ok(())
     }
 }
@@ -2355,14 +2317,14 @@ fn run_looped_layer(
             host.run(cuda, &ls.mlp_normed, &mut scratch.proj)?;
             ran_routed = true;
         }
-        DeviceFfn::NativeRouted(native) => {
+        DeviceFfn::DeviceRouted(routed) => {
             let _r = span!(
                 cuda,
                 Op::RoutedFfn,
                 Cost::traffic(0),
                 "L{index} routed_ffn [1 row]"
             );
-            native.run(cuda, blas, &ls.mlp_normed, &mut scratch.proj)?;
+            routed.run(cuda, blas, mode, &ls.mlp_normed, &mut scratch.proj)?;
             ran_routed = true;
         }
         DeviceFfn::Dense(_) => {}
@@ -3659,16 +3621,17 @@ fn prefill_looped_layer(
             host.run_batch(cuda, &batch.mlp_normed, &mut batch.proj, n)?;
             ran_routed = true;
         }
-        DeviceFfn::NativeRouted(native) => {
+        DeviceFfn::DeviceRouted(routed) => {
             let _r = span!(
                 cuda,
                 Op::RoutedFfn,
                 Cost::traffic(0),
                 "L{index} routed_ffn [{n} rows]"
             );
-            native.run_batch(
+            routed.run_batch(
                 cuda,
                 blas,
+                mode,
                 &batch.mlp_normed,
                 &mut batch.proj,
                 &mut batch.row_in,

@@ -22,6 +22,19 @@ pub(crate) const CUDA_MEMCPY_HOST_TO_DEVICE: i32 = 1;
 pub(crate) const CUDA_MEMCPY_DEVICE_TO_HOST: i32 = 2;
 pub(crate) const CUDA_MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
 
+/// Per-expert slice descriptor for device-indexed level-table MoE kernels.
+/// Matches `QuantTableExpertDesc` in `cuda/kernels/quant_decode.cu`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QuantTableExpertDesc {
+    pub(crate) q_off: u64,
+    pub(crate) scale_off: u64,
+    pub(crate) groups_per_row: i32,
+    pub(crate) gshift: i32,
+    pub(crate) format: i32,
+    pub(crate) pad: i32,
+}
+
 unsafe extern "C" {
     pub(crate) fn mantleCudaNvtxPush(label: *const c_char) -> i32;
     pub(crate) fn mantleCudaNvtxPop() -> i32;
@@ -501,6 +514,57 @@ unsafe extern "C" {
         rows: i32,
         blocks_per_row: i32,
         cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMoeTableGateUpDp4a(
+        q_gate: *const u8,
+        scales_gate: *const u16,
+        desc_gate: *const QuantTableExpertDesc,
+        q_up: *const u8,
+        scales_up: *const u16,
+        desc_up: *const QuantTableExpertDesc,
+        expert_ids: *const i32,
+        xq: *const i8,
+        xs: *const f32,
+        y: *mut f32,
+        rows: i32,
+        top_k: i32,
+        num_experts: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMoeActQuantize(
+        gate_up: *const f32,
+        act_xq: *mut i8,
+        act_xs: *mut f32,
+        width: i32,
+        blocks_per_row: i32,
+        top_k: i32,
+        layout: i32,
+        act_mode: i32,
+        gate_cap: f32,
+        up_cap: f32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMoeTableDownAccumDp4a(
+        q_down: *const u8,
+        scales_down: *const u16,
+        desc_down: *const QuantTableExpertDesc,
+        expert_ids: *const i32,
+        expert_weights: *const f32,
+        act_xq: *const i8,
+        act_xs: *const f32,
+        out: *mut f32,
+        accumulate: i32,
+        rows: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        top_k: i32,
+        num_experts: i32,
         stream: CudaStream,
     ) -> i32;
     pub(crate) fn mantleCudaQuantMatVecTableBatch(
@@ -1187,8 +1251,9 @@ unsafe extern "C" {
         bias: *const f32,
         bias_len: i32,
         k: i32,
-        score_mode: i32,
         route_scale: f32,
+        norm_eps: f32,
+        score_mode: i32,
         num_experts: i32,
         idx_out: *mut i32,
         weights_out: *mut f32,
@@ -1198,6 +1263,12 @@ unsafe extern "C" {
         accum: *mut f32,
         src: *const f32,
         w: f32,
+        n: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaScaleBySigmoidScalarF32(
+        y: *mut f32,
+        logit: *const f32,
         n: i32,
         stream: CudaStream,
     ) -> i32;

@@ -688,8 +688,8 @@ pub fn deltanet_prefill_batch(
 /// `raw` holds `num_experts` f32 and is overwritten with `sigmoid(raw)`.
 /// `bias` may be absent (`bias_len == 0`). `idx_out` and `weights_out` hold `k`
 /// elements. `score_mode` is the block's [`RouterScore`](mantle_engine::RouterScore)
-/// as the device kernel reads it: 0 for the fast sigmoid, 1 for the exact one. The
-/// two must agree with the CPU's selection for the block to route the same way.
+/// as the device kernel reads it: 0 for fast sigmoid, 1 for exact sigmoid, 2 for
+/// softmax. The two must agree with the CPU's selection for the block to route the same way.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_router(
     cuda: &Cuda,
@@ -698,6 +698,7 @@ pub fn moe_router(
     bias_len: usize,
     k: usize,
     route_scale: f32,
+    norm_eps: f32,
     score_mode: i32,
     num_experts: usize,
     idx_out: &mut DeviceBuffer,
@@ -716,10 +717,10 @@ pub fn moe_router(
             format!("bias_len = {bias_len} exceeds num_experts = {num_experts}"),
         ));
     }
-    if score_mode != 0 && score_mode != 1 {
+    if !(0..=2).contains(&score_mode) {
         return Err(CudaError::invalid(
             OP,
-            format!("score_mode = {score_mode} must be 0 (fast) or 1 (exact)"),
+            format!("score_mode = {score_mode} must be 0 (fast), 1 (exact), or 2 (softmax)"),
         ));
     }
     require(OP, raw, num_experts, "raw")?;
@@ -749,8 +750,9 @@ pub fn moe_router(
                 bias_ptr,
                 bias_len_cuda,
                 k_cuda,
-                score_mode,
                 route_scale,
+                norm_eps,
+                score_mode,
                 num_cuda,
                 idx_ptr,
                 weights_ptr,
@@ -781,6 +783,30 @@ pub fn moe_accumulate(
     // SAFETY: accum and src cover `n` f32 elements and the stream is live.
     check(
         unsafe { ffi::mantleCudaMoEAccumulateF32(accum_ptr, src_ptr, w, n_cuda, cuda.stream) },
+        OP,
+    )
+}
+
+/// Scales `y[0..n]` in place by `1 / (1 + exp(-logit[0]))` on the stream.
+pub fn scale_by_sigmoid_scalar(
+    cuda: &Cuda,
+    y: &mut DeviceBuffer,
+    logit: &DeviceBuffer,
+    n: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaScaleBySigmoidScalarF32";
+    if n == 0 {
+        return Ok(());
+    }
+    require(OP, y, n, "y")?;
+    require(OP, logit, 1, "logit")?;
+    let n_cuda = dim(OP, "n", n)?;
+    let y_ptr = y.f32_ptr(OP)?;
+    let logit_ptr = logit.f32_const(OP)?;
+    // SAFETY: `y` holds at least `n` f32 elements, `logit` holds at least 1,
+    // and the stream is live.
+    check(
+        unsafe { ffi::mantleCudaScaleBySigmoidScalarF32(y_ptr, logit_ptr, n_cuda, cuda.stream) },
         OP,
     )
 }

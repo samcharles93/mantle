@@ -1,0 +1,493 @@
+//! End-to-end device parity tests for level-table (`nq4` / `tq`) MoE layers
+//! (`Separate` and `Stacked`, with and without shared experts / `output_gate` /
+//! `Softmax` / looped passes) and per-layer `MoePlacement::Auto` GPU+host splits.
+//!
+//! Without a CUDA device each test prints why it skipped.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use mantle_cuda::{Cuda, DeviceModel, DeviceOptions, MoePlacement};
+use mantle_engine::forward::Model;
+use mantle_engine::generate::Model as _;
+use mantle_engine::inkling::InklingModel;
+use mantle_engine::loader::{LoadOptions, load_model};
+use mcf::{
+    DType, FLAG_TENSOR_DATA_ALIGNED64, File, QuantDomain, QuantRecord, SectionType, TensorIndex,
+    TensorIndexRecord, Writer, encode_nq_tensor, encode_quant_info_section,
+    encode_tensor_index_section,
+};
+
+const PROMPT: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn oracle_path(rel: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../oracle")
+        .join(rel)
+}
+
+fn decode_to_f32(dtype: DType, raw: &[u8]) -> Vec<f32> {
+    match dtype {
+        DType::F32 => raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect(),
+        DType::BF16 => raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| mcf::bf16_to_f32(u16::from_le_bytes(*b)))
+            .collect(),
+        DType::F16 => raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| mcf::fp16_to_f32(u16::from_le_bytes(*b)))
+            .collect(),
+        other => panic!("unexpected float dtype {other}"),
+    }
+}
+
+fn widen_expert_weights(
+    shape: &[u64],
+    floats: &[f32],
+    name: &str,
+) -> (Vec<u64>, usize, usize, Vec<f32>) {
+    match shape {
+        // Separate gate/up `[16, 64]` -> `[32, 64]`
+        [16, 64] => {
+            assert_eq!(floats.len(), 16 * 64, "shape mismatch for {name}");
+            let mut out = Vec::with_capacity(32 * 64);
+            out.extend_from_slice(floats);
+            out.extend(floats.iter().map(|&v| v * -0.125));
+            (vec![32, 64], 32, 64, out)
+        }
+        // Separate down `[64, 16]` -> `[64, 32]`
+        [64, 16] => {
+            assert_eq!(floats.len(), 64 * 16, "shape mismatch for {name}");
+            let mut out = Vec::with_capacity(64 * 32);
+            for row in floats.as_chunks::<16>().0 {
+                out.extend_from_slice(row);
+                out.extend(row.iter().map(|&v| v * 0.125));
+            }
+            (vec![64, 32], 64, 32, out)
+        }
+        // Stacked gate_up `[e, 32, 64]` -> `[e, 64, 64]`
+        [e, 32, 64] => {
+            let experts = *e as usize;
+            assert_eq!(floats.len(), experts * 32 * 64, "shape mismatch for {name}");
+            let mut out = Vec::with_capacity(experts * 64 * 64);
+            for chunk in floats.as_chunks::<{ 32 * 64 }>().0 {
+                out.extend_from_slice(chunk);
+                out.extend(chunk.iter().map(|&v| v * -0.125));
+            }
+            (vec![*e, 64, 64], experts * 64, 64, out)
+        }
+        // Stacked down `[e, 64, 16]` -> `[e, 64, 32]`
+        [e, 64, 16] => {
+            let experts = *e as usize;
+            assert_eq!(floats.len(), experts * 64 * 16, "shape mismatch for {name}");
+            let mut out = Vec::with_capacity(experts * 64 * 32);
+            for row in floats.as_chunks::<16>().0 {
+                out.extend_from_slice(row);
+                out.extend(row.iter().map(|&v| v * 0.125));
+            }
+            (vec![*e, 64, 32], experts * 64, 32, out)
+        }
+        other => panic!("unexpected expert shape {other:?} for {name}"),
+    }
+}
+
+fn quantize_routed_experts_nq4(src_path: &Path, dst_path: &Path) {
+    let src = File::map(src_path).expect("map source mcf");
+    let index_sec = src
+        .section(SectionType::TENSOR_INDEX)
+        .expect("tensor index");
+    let index_bytes = src.read_section(index_sec).expect("read index");
+    let index = TensorIndex::parse(&index_bytes).expect("parse index");
+
+    let mut writer =
+        Writer::new(std::fs::File::create(dst_path).expect("create dst")).expect("writer");
+    writer.require_minor(4).expect("minor 4");
+    writer
+        .add_flags(FLAG_TENSOR_DATA_ALIGNED64)
+        .expect("align64 flag");
+
+    for sec in src.sections() {
+        if matches!(
+            sec.ty,
+            SectionType::TENSOR_DATA
+                | SectionType::TENSOR_INDEX
+                | SectionType::QUANT_INFO
+                | SectionType::AUX_DATA
+        ) {
+            continue;
+        }
+        let payload = src.read_section(sec).expect("read metadata section");
+        if sec.ty == SectionType::HF_CONFIG_JSON {
+            let text = String::from_utf8(payload).expect("hf config utf8");
+            assert!(
+                text.contains("\"moe_intermediate_size\": 16"),
+                "expected moe_intermediate_size=16 in hf config"
+            );
+            let replacement = if text.contains("\"n_shared_experts\"")
+                && !text.contains("\"shared_expert_intermediate_size\"")
+            {
+                "\"moe_intermediate_size\": 32, \"shared_expert_intermediate_size\": 32"
+            } else {
+                "\"moe_intermediate_size\": 32"
+            };
+            let updated = text.replacen("\"moe_intermediate_size\": 16", replacement, 1);
+            writer
+                .write_section(sec.ty, sec.version, updated.as_bytes())
+                .expect("write updated hf config");
+        } else {
+            writer
+                .write_section(sec.ty, sec.version, &payload)
+                .expect("write metadata section");
+        }
+    }
+
+    let mut new_records = Vec::with_capacity(index.count());
+    let mut quant_records = Vec::new();
+    {
+        let mut td = writer
+            .begin_section(SectionType::TENSOR_DATA, 1)
+            .expect("begin tensor data");
+        for i in 0..index.count() {
+            let entry = index.entry(i).expect("entry");
+            let name = index.name(i).expect("name");
+            let shape = index.shape(i).expect("shape");
+            let raw = src
+                .read_range(entry.data_off, entry.data_size)
+                .expect("read tensor");
+            td.align(64).expect("align64");
+            let data_off = td.current_abs_offset().expect("abs offset");
+            if name.contains(".experts.") {
+                let floats = decode_to_f32(entry.dtype, &raw);
+                let (new_shape, rows, cols, widened) = widen_expert_weights(&shape, &floats, name);
+                let (nq_dtype, payload) = encode_nq_tensor(&widened, rows, cols, 32).expect("nq4");
+                td.write_all(&payload).expect("write nq4");
+                new_records.push(TensorIndexRecord {
+                    name: name.to_string(),
+                    dtype: nq_dtype,
+                    shape: new_shape,
+                    data_off,
+                    data_size: payload.len() as u64,
+                });
+                quant_records.push(QuantRecord {
+                    tensor_index: i as u32,
+                    method: nq_dtype.0 as u8,
+                    domain: QuantDomain::Weights as u8,
+                    block_size: 32,
+                    super_size: 0,
+                    min_clip: 0.0,
+                    max_clip: 0.0,
+                });
+            } else {
+                td.write_all(&raw).expect("write raw");
+                new_records.push(TensorIndexRecord {
+                    name: name.to_string(),
+                    dtype: entry.dtype,
+                    shape,
+                    data_off,
+                    data_size: raw.len() as u64,
+                });
+            }
+        }
+        td.end().expect("end tensor data");
+    }
+
+    if !quant_records.is_empty() {
+        let qi = encode_quant_info_section(&quant_records).expect("encode quant info");
+        writer
+            .write_section(SectionType::QUANT_INFO, 1, &qi)
+            .expect("write quant info");
+    }
+    let idx_bytes = encode_tensor_index_section(&new_records).expect("encode index");
+    writer
+        .write_section(
+            SectionType::TENSOR_INDEX,
+            mcf::TENSOR_INDEX_VERSION,
+            &idx_bytes,
+        )
+        .expect("write index");
+    writer.finalise().expect("finalise");
+}
+
+fn relative(got: &[f32], want: &[f32]) -> f32 {
+    let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-30);
+    mantle_testkit::max_abs_diff_checked(got, want, "logits") / scale
+}
+
+fn run_cpu_dense(path: &Path) -> (Vec<Vec<f32>>, Vec<f32>) {
+    let instance = load_model(path, 64, &LoadOptions::default()).expect("cpu load");
+    let mut cpu = Model::new(instance).expect("cpu model");
+    let want: Vec<Vec<f32>> = PROMPT
+        .iter()
+        .map(|&t| cpu.forward_token(t as i32).expect("cpu token"))
+        .collect();
+    let next = cpu.forward_token(9).expect("cpu follow-up");
+    (want, next)
+}
+
+fn verify_device_against_cpu(
+    label: &str,
+    path: &Path,
+    opts: &DeviceOptions,
+    want: &[Vec<f32>],
+    cpu_next: &[f32],
+) -> DeviceModel {
+    let cuda = Cuda::new().expect("cuda");
+    let mut device = DeviceModel::load(cuda, path, opts).expect("device load");
+    let mut worst = 0.0f32;
+    let mut wrong_pos = f32::INFINITY;
+    for (i, &tok) in PROMPT.iter().enumerate() {
+        let got = device.forward_token(tok).expect("device token");
+        worst = worst.max(relative(&got, &want[i]));
+        if let Some(next) = want.get(i + 1) {
+            wrong_pos = wrong_pos.min(relative(&got, next));
+        }
+    }
+    eprintln!("{label} decode: residual {worst:.2e}, wrong position {wrong_pos:.2e}");
+    assert!(worst < 5e-3, "{label} decode residual {worst:.2e}");
+    assert!(
+        wrong_pos > 50.0 * worst.max(1e-5),
+        "{label} insufficient discrimination: {worst:.2e} vs {wrong_pos:.2e}"
+    );
+
+    device.reset().expect("reset");
+    let last = device.prefill(&PROMPT).expect("prefill");
+    let stats = device.last_prefill();
+    assert!(stats.batched, "{label} expected batched prefill: {stats:?}");
+    let prefill_rel = relative(&last, want.last().expect("last"));
+    eprintln!("{label} prefill: residual {prefill_rel:.2e}");
+    assert!(
+        prefill_rel < 5e-3,
+        "{label} prefill residual {prefill_rel:.2e}"
+    );
+
+    let gpu_next = device.forward_token(9).expect("device follow-up");
+    let next_rel = relative(&gpu_next, cpu_next);
+    assert!(
+        next_rel < 5e-3,
+        "{label} decode after prefill residual {next_rel:.2e}"
+    );
+    device
+}
+
+#[test]
+fn separate_nq4_experts_device_only_and_auto_split() {
+    if Cuda::new().is_err() {
+        eprintln!("skip: no CUDA device");
+        return;
+    }
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let dir = TempDir::new("mantle-table-moe-sep");
+    let nq_path = dir.path().join("lfm2_moe_nq4.mcf");
+    quantize_routed_experts_nq4(&oracle_path("lfm2_moe/tiny-model/tiny.mcf"), &nq_path);
+
+    let (want, cpu_next) = run_cpu_dense(&nq_path);
+
+    let dev_only_opts = DeviceOptions {
+        max_context: 64,
+        moe_placement: Some(MoePlacement::DeviceOnly),
+        ..DeviceOptions::default()
+    };
+    let dev_only = verify_device_against_cpu(
+        "lfm2_moe DeviceOnly",
+        &nq_path,
+        &dev_only_opts,
+        &want,
+        &cpu_next,
+    );
+    let full_report = *dev_only.residency();
+    assert_eq!(full_report.host_weight_bytes, 0);
+    drop(dev_only);
+
+    let host_only_opts = DeviceOptions {
+        max_context: 64,
+        moe_placement: Some(MoePlacement::HostOnly),
+        ..DeviceOptions::default()
+    };
+    let cuda = Cuda::new().expect("cuda");
+    let host_only = DeviceModel::load(cuda, &nq_path, &host_only_opts).expect("host only load");
+    let host_report = *host_only.residency();
+    let total_moe_bytes = host_report.host_weight_bytes;
+    assert!(total_moe_bytes > 0);
+    drop(host_only);
+
+    // Budget halfway between HostOnly and DeviceOnly forces a partial GPU+host split.
+    let mid_budget = host_report.total_needed
+        + (full_report
+            .total_needed
+            .saturating_sub(host_report.total_needed))
+            / 2;
+    let auto_opts = DeviceOptions {
+        max_context: 64,
+        vram_budget: Some(mid_budget),
+        moe_placement: Some(MoePlacement::Auto),
+        ..DeviceOptions::default()
+    };
+    let split = verify_device_against_cpu(
+        "lfm2_moe Auto split",
+        &nq_path,
+        &auto_opts,
+        &want,
+        &cpu_next,
+    );
+    let split_report = split.residency();
+    eprintln!(
+        "lfm2_moe Auto split: host_weight_bytes={} of total_moe={total_moe_bytes}",
+        split_report.host_weight_bytes
+    );
+    assert!(
+        split_report.host_weight_bytes > 0 && split_report.host_weight_bytes < total_moe_bytes,
+        "expected partial split, got host {} of total {}",
+        split_report.host_weight_bytes,
+        total_moe_bytes
+    );
+}
+
+#[test]
+fn stacked_interleaved_nq4_looped_device_only_and_auto_split() {
+    if Cuda::new().is_err() {
+        eprintln!("skip: no CUDA device");
+        return;
+    }
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let dir = TempDir::new("mantle-table-moe-inkling");
+    let nq_path = dir.path().join("inkling_nq4.mcf");
+    quantize_routed_experts_nq4(&oracle_path("inkling/tiny-model/tiny.mcf"), &nq_path);
+
+    let instance = load_model(&nq_path, 64, &LoadOptions::default()).expect("cpu load");
+    let mut cpu = InklingModel::new(instance, 3).expect("cpu inkling");
+    let want: Vec<Vec<f32>> = PROMPT
+        .iter()
+        .map(|&t| cpu.forward_token(t as i32).expect("cpu token"))
+        .collect();
+    let cpu_next = cpu.forward_token(9).expect("cpu follow-up");
+
+    let dev_only_opts = DeviceOptions {
+        max_context: 64,
+        loop_passes: Some(3),
+        moe_placement: Some(MoePlacement::DeviceOnly),
+        ..DeviceOptions::default()
+    };
+    let dev_only = verify_device_against_cpu(
+        "inkling DeviceOnly",
+        &nq_path,
+        &dev_only_opts,
+        &want,
+        &cpu_next,
+    );
+    let full_report = *dev_only.residency();
+    assert_eq!(full_report.host_weight_bytes, 0);
+    drop(dev_only);
+
+    let host_only_opts = DeviceOptions {
+        max_context: 64,
+        loop_passes: Some(3),
+        moe_placement: Some(MoePlacement::HostOnly),
+        ..DeviceOptions::default()
+    };
+    let cuda = Cuda::new().expect("cuda");
+    let host_only = DeviceModel::load(cuda, &nq_path, &host_only_opts).expect("host only");
+    let host_report = *host_only.residency();
+    let total_moe_bytes = host_report.host_weight_bytes;
+    assert!(total_moe_bytes > 0);
+    drop(host_only);
+
+    let mid_budget = host_report.total_needed
+        + (full_report
+            .total_needed
+            .saturating_sub(host_report.total_needed))
+            / 2;
+    let auto_opts = DeviceOptions {
+        max_context: 64,
+        loop_passes: Some(3),
+        vram_budget: Some(mid_budget),
+        moe_placement: Some(MoePlacement::Auto),
+        ..DeviceOptions::default()
+    };
+    let split =
+        verify_device_against_cpu("inkling Auto split", &nq_path, &auto_opts, &want, &cpu_next);
+    let split_report = split.residency();
+    eprintln!(
+        "inkling Auto split: host_weight_bytes={} of total_moe={total_moe_bytes}",
+        split_report.host_weight_bytes
+    );
+    assert!(
+        split_report.host_weight_bytes > 0 && split_report.host_weight_bytes < total_moe_bytes,
+        "expected partial split, got host {} of total {}",
+        split_report.host_weight_bytes,
+        total_moe_bytes
+    );
+}
+
+#[test]
+fn separate_nq4_with_shared_expert_matches_cpu() {
+    if Cuda::new().is_err() {
+        eprintln!("skip: no CUDA device");
+        return;
+    }
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let dir = TempDir::new("mantle-table-moe-minicpm5");
+    let nq_path = dir.path().join("minicpm5_nq4.mcf");
+    quantize_routed_experts_nq4(&oracle_path("minicpm5_moe/tiny-model/tiny.mcf"), &nq_path);
+
+    let (want, cpu_next) = run_cpu_dense(&nq_path);
+    let opts = DeviceOptions {
+        max_context: 64,
+        moe_placement: Some(MoePlacement::DeviceOnly),
+        ..DeviceOptions::default()
+    };
+    let device =
+        verify_device_against_cpu("minicpm5 DeviceOnly", &nq_path, &opts, &want, &cpu_next);
+    assert_eq!(device.residency().host_weight_bytes, 0);
+}
+
+#[test]
+fn stacked_halves_nq4_with_gated_shared_and_softmax_matches_cpu() {
+    if Cuda::new().is_err() {
+        eprintln!("skip: no CUDA device");
+        return;
+    }
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let dir = TempDir::new("mantle-table-moe-qwen4");
+    let nq_path = dir.path().join("qwen4_nq4.mcf");
+    quantize_routed_experts_nq4(&oracle_path("qwen4_moe/tiny-model/tiny.mcf"), &nq_path);
+
+    let (want, cpu_next) = run_cpu_dense(&nq_path);
+    let opts = DeviceOptions {
+        max_context: 64,
+        moe_placement: Some(MoePlacement::DeviceOnly),
+        ..DeviceOptions::default()
+    };
+    let device = verify_device_against_cpu("qwen4 DeviceOnly", &nq_path, &opts, &want, &cpu_next);
+    assert_eq!(device.residency().host_weight_bytes, 0);
+}

@@ -954,8 +954,8 @@ pub(super) fn run_stream_decoder_layers(
                 routed.run(cuda, &scratch.norm, &mut scratch.proj)?;
                 ran_routed = true;
             }
-            DeviceFfn::NativeRouted(routed) => {
-                routed.run(cuda, blas, &scratch.norm, &mut scratch.proj)?;
+            DeviceFfn::DeviceRouted(routed) => {
+                routed.run(cuda, blas, int8_decode, &scratch.norm, &mut scratch.proj)?;
                 ran_routed = true;
             }
             DeviceFfn::Dense(_) => {}

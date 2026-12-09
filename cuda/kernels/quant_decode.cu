@@ -181,6 +181,28 @@ __global__ void quant_decode_dp4a_multi_kernel(QuantDecodeSegArray sa,
     segs[seg].y[lrow] = total;
 }
 
+// Quantizes one 32-element block per warp: d = amax / 127; xq = round(x / d)
+// clamped to [-127, 127]. Unused tail lanes write 0 so partial blocks stay clean.
+__device__ __forceinline__ void qd_quantize_block(float value, int valid,
+                                                  int lane, int8_t *xq,
+                                                  float *xs, int blk) {
+  float amax = fabsf(valid ? value : 0.0f);
+#pragma unroll
+  for (int offset = QD_WARP / 2; offset > 0; offset >>= 1)
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+  const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+  int quantized = 0;
+  if (d > 0.0f && valid) {
+    const float scaled = value * (1.0f / d);
+    quantized = __float2int_rn(scaled);
+    quantized = max(-127, min(127, quantized));
+  }
+  xq[static_cast<size_t>(blk) * QD_BLOCK + lane] =
+      valid ? static_cast<int8_t>(quantized) : static_cast<int8_t>(0);
+  if (lane == 0)
+    xs[blk] = d;
+}
+
 // Per-32-block int8 activation quantizer with one f32 scale per block.
 // d = amax / 127; xq = round(x / d) clamped to [-127, 127]. A zero block
 // produces d = 0 and xq = 0, so its contribution is exactly zero.
@@ -195,25 +217,9 @@ __global__ void quant_decode_quantize_x_kernel(const float *__restrict__ x,
   const int n = static_cast<int>(
       min(static_cast<size_t>(QD_BLOCK), static_cast<size_t>(cols) - base));
   const int lane = threadIdx.x;
-
-  float value = 0.0f;
-  if (lane < n)
-    value = __ldg(x + base + lane);
-  float amax = fabsf(value);
-#pragma unroll
-  for (int offset = QD_WARP / 2; offset > 0; offset >>= 1)
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
-  const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
-  int quantized = 0;
-  if (d > 0.0f && lane < n) {
-    const float scaled = value * (1.0f / d);
-    quantized = __float2int_rn(scaled);
-    quantized = max(-127, min(127, quantized));
-  }
-  if (lane < n)
-    xq[base + lane] = static_cast<int8_t>(quantized);
-  if (lane == 0)
-    xs[blk] = d;
+  const int valid = lane < n;
+  const float value = valid ? __ldg(x + base + lane) : 0.0f;
+  qd_quantize_block(value, valid, lane, xq, xs, blk);
 }
 
 // Fast raw-K4 decode matvec using pre-quantized int8 activations and `__dp4a`.
@@ -804,6 +810,213 @@ int mantleCudaQuantMatVecTableF32(const uint8_t *q, const uint16_t *scales,
   else
     quant_matvec_table_exact_kernel<Nq4Format><<<grid, threads, 0, stream>>>(
         q, scales, x, y, rows, blocksPerRow, cols, groupsPerRow, gshift);
+  return (int)cudaGetLastError();
+}
+
+// Per-expert slice descriptor for device-indexed level-table MoE kernels.
+// Layout matches `ffi::QuantTableExpertDesc` on the Rust side.
+struct QuantTableExpertDesc {
+  uint64_t qOff;       // byte offset into base q buffer
+  uint64_t scaleOff;   // uint16_t element offset into base scales buffer
+  int32_t groupsPerRow;
+  int32_t gshift;      // __builtin_ctz(group >> 5)
+  int32_t format;      // TABLE_NQ4 (0) or TABLE_TQ (1)
+  int32_t pad;
+};
+
+__device__ __forceinline__ float qd_table_expert_dot(
+    const uint8_t *__restrict__ qBase, const uint16_t *__restrict__ scalesBase,
+    const QuantTableExpertDesc &d, int row, int rows,
+    const int8_t *__restrict__ xq, const float *__restrict__ xs,
+    int blocksPerRow, int cols, int lane) {
+  QuantDecodeTableSeg seg{
+      qBase + d.qOff,
+      scalesBase + d.scaleOff,
+      nullptr,
+      rows,
+      d.groupsPerRow,
+      d.gshift,
+      d.format,
+  };
+  return d.format == TABLE_TQ
+             ? qd_table_row_dot<TqFormat>(seg, row, xq, xs, blocksPerRow, cols, lane)
+             : qd_table_row_dot<Nq4Format>(seg, row, xq, xs, blocksPerRow, cols, lane);
+}
+
+// Gate/Up projection for `topK` selected experts indexed directly on the device.
+// Separate experts (`qUp != nullptr`): `rows` is `intermediate` and output per
+// slot is `[gate(rows), up(rows)]` (halves layout).
+// Stacked experts (`qUp == nullptr`): `rows` is `2 * intermediate` and output
+// per slot keeps the stacked tensor's row order.
+__global__ void moe_table_gate_up_dp4a_kernel(
+    const uint8_t *__restrict__ qGate, const uint16_t *__restrict__ scalesGate,
+    const QuantTableExpertDesc *__restrict__ descGate,
+    const uint8_t *__restrict__ qUp, const uint16_t *__restrict__ scalesUp,
+    const QuantTableExpertDesc *__restrict__ descUp,
+    const int *__restrict__ expertIds, const int8_t *__restrict__ xq,
+    const float *__restrict__ xs, float *__restrict__ y, int rows, int topK,
+    int numExperts, int cols, int blocksPerRow) {
+  const int lane = threadIdx.x & (QD_WARP - 1);
+  const int outRow =
+      blockIdx.x * (blockDim.x / QD_WARP) + threadIdx.x / QD_WARP;
+  const int slot = blockIdx.y;
+  const int outRowsPerSlot = (qUp != nullptr) ? (2 * rows) : rows;
+  if (slot >= topK || outRow >= outRowsPerSlot)
+    return;
+  const int eid = expertIds[slot];
+  float *outPtr = y + static_cast<size_t>(slot) * outRowsPerSlot + outRow;
+  if (eid < 0 || eid >= numExperts) {
+    if (lane == 0)
+      *outPtr = 0.0f;
+    return;
+  }
+  float sum;
+  if (qUp != nullptr && outRow >= rows) {
+    sum = qd_table_expert_dot(qUp, scalesUp, descUp[eid], outRow - rows, rows,
+                              xq, xs, blocksPerRow, cols, lane);
+  } else {
+    sum = qd_table_expert_dot(qGate, scalesGate, descGate[eid], outRow, rows,
+                              xq, xs, blocksPerRow, cols, lane);
+  }
+  const float total = qd_warp_reduce_sum(sum);
+  if (lane == 0)
+    *outPtr = total;
+}
+
+// Applies gated activation (SiLU or softcapped SwiGLU) to `topK` gate/up slots
+// (`layout == 0`: halves, `layout == 1`: interleaved) and quantizes each slot's
+// output to int8 blocks for the down projection.
+__global__ void moe_act_quantize_kernel(const float *__restrict__ gateUp,
+                                        int8_t *__restrict__ actXq,
+                                        float *__restrict__ actXs, int width,
+                                        int blocksPerRow, int topK, int layout,
+                                        int actMode, float gateCap,
+                                        float upCap) {
+  const int blk = blockIdx.x;
+  const int slot = blockIdx.y;
+  if (blk >= blocksPerRow || slot >= topK)
+    return;
+  const int lane = threadIdx.x;
+  const int col = blk * QD_BLOCK + lane;
+  const int valid = col < width;
+  float val = 0.0f;
+  if (valid) {
+    const size_t slotBase = static_cast<size_t>(slot) * static_cast<size_t>(width) * 2;
+    const float g = (layout == 1) ? __ldg(gateUp + slotBase + 2 * col)
+                                  : __ldg(gateUp + slotBase + col);
+    const float u = (layout == 1) ? __ldg(gateUp + slotBase + 2 * col + 1)
+                                  : __ldg(gateUp + slotBase + width + col);
+    const float sig = 1.0f / (1.0f + expf(-g));
+    if (actMode == 0) {
+      val = sig * g * u;
+    } else {
+      val = (gateCap * tanhf(g / gateCap)) * sig * (upCap * tanhf(u / upCap));
+    }
+  }
+  qd_quantize_block(val, valid, lane,
+                    actXq + static_cast<size_t>(slot) * blocksPerRow * QD_BLOCK,
+                    actXs + static_cast<size_t>(slot) * blocksPerRow, blk);
+}
+
+// Down projection + weighted slot reduction in deterministic slot order with
+// zero host synchronization or atomics.
+__global__ void moe_table_down_accum_dp4a_kernel(
+    const uint8_t *__restrict__ qDown, const uint16_t *__restrict__ scalesDown,
+    const QuantTableExpertDesc *__restrict__ descDown,
+    const int *__restrict__ expertIds, const float *__restrict__ expertWeights,
+    const int8_t *__restrict__ actXq, const float *__restrict__ actXs,
+    float *__restrict__ out, int accumulate, int rows, int cols,
+    int blocksPerRow, int topK, int numExperts) {
+  const int lane = threadIdx.x & (QD_WARP - 1);
+  const int row = blockIdx.x * (blockDim.x / QD_WARP) + threadIdx.x / QD_WARP;
+  if (row >= rows)
+    return;
+  float acc = 0.0f;
+  for (int slot = 0; slot < topK; slot++) {
+    const float w = expertWeights[slot];
+    const int eid = expertIds[slot];
+    if (w == 0.0f || eid < 0 || eid >= numExperts)
+      continue;
+    const int8_t *xqSlot =
+        actXq + static_cast<size_t>(slot) * blocksPerRow * QD_BLOCK;
+    const float *xsSlot = actXs + static_cast<size_t>(slot) * blocksPerRow;
+    const float sum = qd_table_expert_dot(qDown, scalesDown, descDown[eid], row,
+                                          rows, xqSlot, xsSlot, blocksPerRow,
+                                          cols, lane);
+    const float total = qd_warp_reduce_sum(sum);
+    if (lane == 0)
+      acc = fmaf(w, total, acc);
+  }
+  if (lane == 0)
+    out[row] = accumulate ? (out[row] + acc) : acc;
+}
+
+int mantleCudaMoeTableGateUpDp4a(
+    const uint8_t *qGate, const uint16_t *scalesGate,
+    const QuantTableExpertDesc *descGate, const uint8_t *qUp,
+    const uint16_t *scalesUp, const QuantTableExpertDesc *descUp,
+    const int *expertIds, const int8_t *xq, const float *xs, float *y,
+    int rows, int topK, int numExperts, int cols, int blocksPerRow,
+    cudaStream_t stream) {
+  if (!qGate || !scalesGate || !descGate || !expertIds || !xq || !xs || !y ||
+      rows <= 0 || topK <= 0 || numExperts <= 0 || cols <= 0 ||
+      blocksPerRow <= 0)
+    return cudaErrorInvalidValue;
+  if (qUp != nullptr && (!scalesUp || !descUp))
+    return cudaErrorInvalidValue;
+  if (static_cast<size_t>(blocksPerRow) * QD_BLOCK < static_cast<size_t>(cols))
+    return cudaErrorInvalidValue;
+  const int outRowsPerSlot = (qUp != nullptr) ? (2 * rows) : rows;
+  const int threads = QD_ROWS_PER_BLOCK * QD_WARP;
+  const dim3 grid(static_cast<unsigned>(
+                      (static_cast<size_t>(outRowsPerSlot) + QD_ROWS_PER_BLOCK - 1) /
+                      QD_ROWS_PER_BLOCK),
+                  static_cast<unsigned>(topK));
+  moe_table_gate_up_dp4a_kernel<<<grid, threads, 0, stream>>>(
+      qGate, scalesGate, descGate, qUp, scalesUp, descUp, expertIds, xq, xs, y,
+      rows, topK, numExperts, cols, blocksPerRow);
+  return (int)cudaGetLastError();
+}
+
+int mantleCudaMoeActQuantize(const float *gateUp, int8_t *actXq, float *actXs,
+                             int width, int blocksPerRow, int topK, int layout,
+                             int actMode, float gateCap, float upCap,
+                             cudaStream_t stream) {
+  if (!gateUp || !actXq || !actXs || width <= 0 || blocksPerRow <= 0 ||
+      topK <= 0)
+    return cudaErrorInvalidValue;
+  if (static_cast<size_t>(blocksPerRow) * QD_BLOCK < static_cast<size_t>(width))
+    return cudaErrorInvalidValue;
+  if ((layout != 0 && layout != 1) || (actMode != 0 && actMode != 1))
+    return cudaErrorInvalidValue;
+  if (actMode == 1 && (!(gateCap > 0.0f) || !(upCap > 0.0f)))
+    return cudaErrorInvalidValue;
+  const dim3 grid(static_cast<unsigned>(blocksPerRow),
+                  static_cast<unsigned>(topK));
+  moe_act_quantize_kernel<<<grid, QD_WARP, 0, stream>>>(
+      gateUp, actXq, actXs, width, blocksPerRow, topK, layout, actMode, gateCap,
+      upCap);
+  return (int)cudaGetLastError();
+}
+
+int mantleCudaMoeTableDownAccumDp4a(
+    const uint8_t *qDown, const uint16_t *scalesDown,
+    const QuantTableExpertDesc *descDown, const int *expertIds,
+    const float *expertWeights, const int8_t *actXq, const float *actXs,
+    float *out, int accumulate, int rows, int cols, int blocksPerRow, int topK,
+    int numExperts, cudaStream_t stream) {
+  if (!qDown || !scalesDown || !descDown || !expertIds || !expertWeights ||
+      !actXq || !actXs || !out || rows <= 0 || cols <= 0 ||
+      blocksPerRow <= 0 || topK <= 0 || numExperts <= 0)
+    return cudaErrorInvalidValue;
+  if (static_cast<size_t>(blocksPerRow) * QD_BLOCK < static_cast<size_t>(cols))
+    return cudaErrorInvalidValue;
+  const int threads = QD_ROWS_PER_BLOCK * QD_WARP;
+  const unsigned grid = static_cast<unsigned>(
+      (static_cast<size_t>(rows) + QD_ROWS_PER_BLOCK - 1) / QD_ROWS_PER_BLOCK);
+  moe_table_down_accum_dp4a_kernel<<<grid, threads, 0, stream>>>(
+      qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs, out,
+      accumulate, rows, cols, blocksPerRow, topK, numExperts);
   return (int)cudaGetLastError();
 }
 

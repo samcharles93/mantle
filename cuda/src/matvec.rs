@@ -2064,7 +2064,7 @@ impl TableFormat {
     }
 
     /// The kernels' `TABLE_NQ4` / `TABLE_TQ` code (`table_format.h`).
-    fn code(self) -> i32 {
+    pub(crate) fn code(self) -> i32 {
         match self {
             Self::Nq4 { .. } => 0,
             Self::Tq { .. } => 1,
@@ -2078,7 +2078,7 @@ impl TableFormat {
         }
     }
 
-    fn group_valid(self) -> bool {
+    pub(crate) fn group_valid(self) -> bool {
         match self {
             Self::Nq4 { group } => matches!(group, 32 | 64 | 128),
             Self::Tq { group } => matches!(group, 64 | 128 | 256),
