@@ -17,7 +17,8 @@
 //! Without a CUDA device the test prints why it skipped.
 
 use mantle_cuda::{
-    Cuda, DeviceBuffer, quant_matvec_cached_batch_mma_hilo, quant_matvec_q4_batch_mma_hilo,
+    Cuda, DeviceBuffer, quant_batch_mma_supported, quant_matvec_cached_batch_mma_hilo,
+    quant_matvec_q4_batch_mma_hilo,
 };
 
 /// (weight rows, activation rows, columns). Columns of 1056 are 33 blocks.
@@ -240,6 +241,12 @@ fn partial_tiles_stay_inside_the_quantisation_bound() {
     let Some(cuda) = device_or_skip() else {
         return;
     };
+    if !quant_batch_mma_supported(&cuda) {
+        println!(
+            "skipping quant gemm shapes: device does not support sm_80+ tensor-core quant GEMM"
+        );
+        return;
+    }
     for (seed, (rows, n, cols)) in SHAPES.into_iter().enumerate() {
         run_case(&cuda, rows, n, cols, 17 + seed as u64);
     }
