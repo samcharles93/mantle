@@ -2676,8 +2676,8 @@ extern "C"
       // A whole GQA group of 3 to 8 heads takes one warp when a row is one
       // vector per lane (8 or 16 vectors = head_dim 64 or 128); head_dim >= 256
       // keeps cap <= 4 so registers never spill to local memory.
-      const bool wide = (vectors == 8 || vectors == 16) &&
-                        gqa > 2 && gqa <= 8;
+      const bool wide = (vectors == 8 && gqa > 2 && gqa <= 8) ||
+                        (vectors == 16 && gqa == 3);
       const int gh = gqa == 0 ? 1
                      : wide   ? gqa
                      : (gqa >= cap ? cap : (gqa >= 2 ? 2 : 1));

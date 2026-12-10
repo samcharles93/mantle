@@ -1316,7 +1316,7 @@ pub fn decode_head_warps(n_head: usize, kv_heads: usize, head_dim: usize) -> usi
         64 => 2,
         _ => 1,
     };
-    let wide = matches!(head_dim, 64 | 128) && (3..=8).contains(&gqa);
+    let wide = (head_dim == 64 && (3..=8).contains(&gqa)) || (head_dim == 128 && gqa == 3);
     let per_warp = if wide {
         gqa
     } else if gqa >= cap {

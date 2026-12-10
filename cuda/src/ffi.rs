@@ -133,6 +133,7 @@ unsafe extern "C" {
     pub(crate) fn cudaStreamCreate(stream: *mut CudaStream) -> i32;
     pub(crate) fn cudaStreamCreateWithFlags(stream: *mut CudaStream, flags: u32) -> i32;
     pub(crate) fn cudaStreamDestroy(stream: CudaStream) -> i32;
+    #[cfg(test)]
     pub(crate) fn cudaStreamWaitEvent(stream: CudaStream, event: CudaEvent, flags: u32) -> i32;
     pub(crate) fn cudaStreamSynchronize(stream: CudaStream) -> i32;
     pub(crate) fn cudaStreamBeginCapture(stream: CudaStream, mode: i32) -> i32;
