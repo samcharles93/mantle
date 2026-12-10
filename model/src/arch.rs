@@ -645,6 +645,43 @@ pub struct HFConfig {
     /// Multi-Token Prediction (MTP) drafter config (`mtp_config`), when present.
     #[serde(default)]
     pub mtp_config: Option<MtpHFConfig>,
+
+    // Qwen4's prediction block: `num_mtp_layers` extra decoder blocks sharing
+    // the target's token tables, stored under the `mtp.` tensor prefix. The
+    // checkpoint spells the count `mtp_num_hidden_layers` and leaves the field
+    // unnamed on the dataclass; both names are accepted.
+    #[serde(default, deserialize_with = "null_or")]
+    pub num_mtp_layers: i64,
+    /// The nested `mtp` object of a Qwen4 config.
+    #[serde(default)]
+    pub mtp: Option<Qwen4MtpHFConfig>,
+    /// The prediction block's attention types as the config dataclass spells
+    /// them, a sibling of `num_mtp_layers` rather than the published file's
+    /// nested object.
+    #[serde(default, deserialize_with = "null_or")]
+    pub mtp_layer_types: Vec<String>,
+    /// Whether the prediction block carries its own token tables. Sharing the
+    /// target's is the only form the loader implements.
+    #[serde(default, deserialize_with = "null_or")]
+    pub mtp_use_dedicated_embeddings: bool,
+}
+
+/// Qwen4's nested `mtp` config object.
+#[derive(Clone, Debug, Default, PartialEq, DeriveDeserialize, Serialize)]
+pub struct Qwen4MtpHFConfig {
+    #[serde(default, deserialize_with = "null_or")]
+    pub num_hidden_layers: i64,
+    /// Attention type per prediction block. The reference spells a QSA block
+    /// `full_attention` here and `indexed_attention` in the dataclass default.
+    #[serde(default, deserialize_with = "null_or")]
+    pub layer_types: Vec<String>,
+    #[serde(default, deserialize_with = "null_or")]
+    pub hybrid: bool,
+    /// Which trunk hidden state feeds the block. Absent means the last one.
+    #[serde(default, deserialize_with = "null_or")]
+    pub mtp_use_hidden_state_from_layer: Option<i64>,
+    #[serde(default, deserialize_with = "null_or")]
+    pub rope_theta: f64,
 }
 
 /// Multi-Token Prediction (MTP) drafter configuration (`mtp_config`).
@@ -816,6 +853,23 @@ fn finish_qwen4_config(cfg: &mut HFConfig) -> Result<(), ModelError> {
             }
         }
     }
+    // The nested `mtp` block spells its own types the same two ways. A config
+    // that only carries the flat `mtp_layer_types` list gets the nested object
+    // built from it, so everything downstream reads one shape.
+    if cfg.mtp.is_none() && !cfg.mtp_layer_types.is_empty() {
+        cfg.mtp = Some(Qwen4MtpHFConfig {
+            num_hidden_layers: cfg.num_mtp_layers,
+            layer_types: std::mem::take(&mut cfg.mtp_layer_types),
+            ..Qwen4MtpHFConfig::default()
+        });
+    }
+    if let Some(mtp) = &mut cfg.mtp {
+        for kind in &mut mtp.layer_types {
+            if kind == "indexed_attention" {
+                *kind = "full_attention".to_string();
+            }
+        }
+    }
     Ok(())
 }
 
@@ -927,6 +981,7 @@ fn normalize_config_aliases(root: &mut Value) {
         json_alias(object, "n_shared_experts", "num_shared_experts");
         json_alias(object, "first_k_dense_replace", "num_dense_layers");
         json_alias(object, "use_gated_attention", "attn_output_gate");
+        json_alias(object, "mtp_num_hidden_layers", "num_mtp_layers");
         if !inkling {
             continue;
         }
@@ -1138,6 +1193,12 @@ fn merge_text_config_missing(cfg: &mut HFConfig, root: &Value) -> Result<(), Mod
 
     fill_int!(hc_count);
     fill_int!(hc_lowrank);
+    fill_int!(num_mtp_layers);
+    fill_vec!(mtp_layer_types);
+    if cfg.mtp.is_none() && text.mtp.is_some() {
+        cfg.mtp = text.mtp.clone();
+    }
+    fill_true!(mtp_use_dedicated_embeddings);
     if cfg.output_gate_type.is_empty() {
         cfg.output_gate_type = text.output_gate_type.clone();
     }

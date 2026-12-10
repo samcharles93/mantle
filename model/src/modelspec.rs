@@ -128,6 +128,20 @@ pub struct ArchNames {
     pub ngram_embed: Option<NgramEmbedNames>,
     /// A query-selected attention indexer on the full-attention layers.
     pub qsa_indexer: Option<QsaIndexerNames>,
+    /// Qwen4's prediction-block input: the embedding and hidden-state norms
+    /// and the two projections whose sum mixes them into the block's residual
+    /// streams.
+    pub mtp_input: Option<MtpInputNames>,
+}
+
+/// The prediction block's input tap: `fc_embedding(enorm(e)) +
+/// fc_hidden(hnorm(h))`, one hidden state per residual stream.
+#[derive(Clone)]
+pub struct MtpInputNames {
+    pub embedding_norm: String,
+    pub hidden_norm: String,
+    pub embedding_proj: String,
+    pub hidden_proj: String,
 }
 
 /// One hyper-connection mixer: the grouped norm over the streams, the
@@ -264,6 +278,25 @@ pub struct ArchSpec {
     /// refuses a container that misses a name, mis-shapes one, or carries an
     /// unlisted tensor in the architecture's own namespace.
     pub inventory: Option<Arc<dyn TensorInventory>>,
+    /// Which blocks this spec describes. A prediction block takes its count
+    /// and attention types from the config's `mtp` section, not the decoder's.
+    pub blocks: BlockSource,
+    /// The prediction block this architecture stores beside its decoder, when
+    /// it declares one. A function pointer rather than a value, because the
+    /// block's own spec is derived from the decoder's and would otherwise have
+    /// to exist before it.
+    pub prediction: Option<fn() -> ArchSpec>,
+}
+
+/// The block sequence an [`ArchSpec`] describes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlockSource {
+    /// The text decoder: `layer_types` and `num_hidden_layers`.
+    #[default]
+    Decoder,
+    /// The prediction block stored beside the decoder: `num_mtp_layers` and
+    /// the nested `mtp.layer_types`.
+    Prediction,
 }
 
 /// Formats a template with `%d` placeholders consumed in order.
@@ -469,7 +502,13 @@ pub fn qwen3_spec() -> ArchSpec {
 
 /// Qwen3.5 naming: linear-attention layers plus the language-model prefix.
 pub fn qwen35_spec() -> ArchSpec {
-    const P: &str = "model.language_model.";
+    qwen35_spec_prefixed("model.language_model.")
+}
+
+/// Qwen3.5 naming under an arbitrary model prefix, for architectures whose
+/// blocks are not all under `model.language_model.` (Qwen4's `mtp.` head).
+#[allow(non_snake_case)]
+fn qwen35_spec_prefixed(P: &str) -> ArchSpec {
     ArchSpec {
         name: "qwen3_5".to_string(),
         has_qk_norm: true,
@@ -516,8 +555,22 @@ pub fn qwen35_spec() -> ArchSpec {
 /// layer, a QSA indexer on the attention layers, and a hashed n-gram
 /// embedding on the layers `ple_layer_ids` names.
 pub fn qwen4_moe_spec() -> ArchSpec {
-    const P: &str = "model.language_model.";
-    let base = qwen35_spec().names;
+    qwen4_spec("model.language_model.", true)
+}
+
+/// Qwen4's prediction block (`mtp.`): one full-attention QSA block sharing the
+/// target's token tables, with no n-gram embedding of its own.
+///
+/// The block's own residual starts at the combined input, not at the trunk's
+/// hidden state: the reference computes `fc_embedding(enorm(e)) +
+/// fc_hidden(hnorm(h))` per stream and runs the block from there.
+pub fn qwen4_mtp_spec() -> ArchSpec {
+    qwen4_spec("mtp.", false)
+}
+
+#[allow(non_snake_case)]
+fn qwen4_spec(P: &str, with_ple: bool) -> ArchSpec {
+    let base = qwen35_spec_prefixed(P).names;
     let mixer = |prefix: String, inject: bool| MixerNames {
         norm: ns(format!("{prefix}.hc_norm.weight")).expect("name"),
         down: ns(format!("{prefix}.input_mix_weight_down.weight")).expect("name"),
@@ -557,7 +610,7 @@ pub fn qwen4_moe_spec() -> ArchSpec {
             ffn: mixer(format!("{P}layers.%d.mlp_hyper_connection"), true),
             head: mixer(format!("{P}hyper_connection_mixer"), false),
         }),
-        ngram_embed: Some(NgramEmbedNames {
+        ngram_embed: with_ple.then(|| NgramEmbedNames {
             table_shard: Arc::new(|layer: i64, shard: i64| {
                 fmt_d(
                     "model.language_model.layers.%d.ple.ple_embedding.ngram_embedding.shard_%d.weight",
@@ -582,17 +635,32 @@ pub fn qwen4_moe_spec() -> ArchSpec {
             q_norm: ns(format!("{P}layers.%d.self_attn.indexer.q_layernorm.weight")).expect("name"),
             k_norm: ns(format!("{P}layers.%d.self_attn.indexer.k_layernorm.weight")).expect("name"),
         }),
+        mtp_input: (!with_ple).then(|| MtpInputNames {
+            embedding_norm: format!("{P}pre_fc_norm_embedding.weight"),
+            hidden_norm: format!("{P}pre_fc_norm_hidden.weight"),
+            embedding_proj: format!("{P}fc_embedding.weight"),
+            hidden_proj: format!("{P}fc_hidden.weight"),
+        }),
         ..ArchNames::default()
     };
     ArchSpec {
-        name: "qwen4_moe".to_string(),
+        name: if with_ple { "qwen4_moe" } else { "qwen4_mtp" }.to_string(),
         has_qk_norm: true,
         use_layer_types: true,
         moe_expert_layout: MoEExpertLayout::StackedHalves,
         moe_activation: MoEActivationKind::Silu,
         moe_router_score: RouterScoreKind::Softmax,
         moe_router_norm_eps: 0.0,
-        inventory: Some(Arc::new(crate::qwen4::Qwen4Inventory::new(names.clone()))),
+        inventory: Some(match with_ple {
+            true => Arc::new(crate::qwen4::Qwen4Inventory::new(names.clone())),
+            false => Arc::new(crate::qwen4::Qwen4Inventory::prediction(names.clone())),
+        }),
+        blocks: if with_ple {
+            BlockSource::Decoder
+        } else {
+            BlockSource::Prediction
+        },
+        prediction: with_ple.then_some(qwen4_mtp_spec as fn() -> ArchSpec),
         names,
         ..ArchSpec::default()
     }
@@ -919,6 +987,8 @@ pub fn inkling2_spec() -> ArchSpec {
         no_rope: true,
         zero_tail_partial_rope: false,
         inventory: Some(Arc::new(crate::inkling::InklingInventory)),
+        blocks: BlockSource::Decoder,
+        prediction: None,
         moe_expert_layout: MoEExpertLayout::Interleaved,
         moe_activation: MoEActivationKind::SoftcappedSwiglu,
         moe_router_score: RouterScoreKind::ExactSigmoid,

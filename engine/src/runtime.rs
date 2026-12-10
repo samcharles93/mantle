@@ -819,6 +819,29 @@ pub struct InklingMtpWeights {
     pub markov: InklingMtpMarkovWeights,
 }
 
+/// The Qwen4 prediction block, loaded from the target container.
+///
+/// The block shares the target's token tables, so the embedding and output
+/// projection stay on [`Instance`]; what lives here is the mixed input and the
+/// block itself.
+pub struct Qwen4MtpWeights {
+    /// `[hidden]`: the norm over the next token's embedding.
+    pub embedding_norm: LoadedVec,
+    /// `[streams * hidden]`: one RMS over the whole trunk residual, not one per
+    /// stream.
+    pub hidden_norm: LoadedVec,
+    /// `[hidden, hidden]`: the embedding half of the reference's fused
+    /// `eh_proj`, which the checkpoint ships unfused.
+    pub embedding_proj: Weight,
+    /// `[hidden, hidden]`: the hidden-state half of the same projection.
+    pub hidden_proj: Weight,
+    /// The single full-attention block, indexed past the decoder's layers.
+    pub layer: Layer,
+    /// Reduces the block's streams before the shared head; its `inject` is
+    /// absent because the head does not write back.
+    pub head_mixer: StreamMixer,
+}
+
 /// The Gemma 4 per-layer input model (`core.Gemma4PerLayerInputModel`).
 ///
 /// `embeddings` is `[vocab, layer_count * hidden_size]`; `projection` maps the
@@ -1265,6 +1288,9 @@ pub struct Instance {
     /// Loaded Inkling MTP drafter weights, populated ONLY when the caller
     /// explicitly sets [`crate::loader::LoadOptions::load_mtp`].
     pub inkling_mtp: Option<Box<InklingMtpWeights>>,
+    /// Loaded Qwen4 prediction block, populated ONLY when the caller explicitly
+    /// sets [`crate::loader::LoadOptions::load_mtp`].
+    pub qwen4_mtp: Option<Box<Qwen4MtpWeights>>,
 }
 
 /// One weight in a loaded model, for swapping it in place.

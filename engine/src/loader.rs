@@ -24,7 +24,7 @@ use mantle_kernels::cpu;
 use mantle_kernels::gemm::layout::{MAX_BLOCKS_PER_ROW, is_packed4_dtype};
 use mantle_kernels::gemm::quant::{QuantMat, build_packed4x8, build_quant_cache};
 use mantle_model::{
-    ArchNames, ArchSpec, HFConfig, LayerGeometry, MoEActivationKind, MoEExpertLayout,
+    ArchNames, ArchSpec, BlockSource, HFConfig, LayerGeometry, MoEActivationKind, MoEExpertLayout,
     RouterScoreKind, TensorWidth, detect_arch, is_expert_companion, layer_rope_for_config,
     layer_zero_tail_rope_for_config, load_hf_config_bytes, rope_scaling_for_config,
     rotary_dim_for_config, round_float32_to_bf16,
@@ -38,8 +38,8 @@ use crate::runtime::{
     ConvKernel, Gemma4PerLayerInputs, Gemma4PleLayer, HeadInput, InklingMtpLayerWeights,
     InklingMtpMarkovWeights, InklingMtpWeights, Instance, Layer, LoadedVec, MambaLayer,
     MoEActivation, MoEExpert, MoEExperts, MoEShared, ModelConfig, MtpConfig, NgramEmbedding,
-    QsaIndexer, Residual, ShortConvLayer, StackedExperts, StackedMat, StackedRows, StreamMixer,
-    Tower, Weight,
+    QsaIndexer, Qwen4MtpWeights, Residual, ShortConvLayer, StackedExperts, StackedMat, StackedRows,
+    StreamMixer, Tower, Weight,
 };
 use crate::vision;
 
@@ -881,7 +881,12 @@ fn load_model_with_spec(
     let (rope_inv_freq, rope_attn_scale, rope_inv_freq_local, rope_attn_scale_local) =
         instance_rope(&config);
 
-    let inkling_mtp = if opts.load_mtp {
+    let qwen4_mtp = if opts.load_mtp && spec.prediction.is_some() {
+        Some(Box::new(load_qwen4_mtp_weights(model, &cfg, spec, opts)?))
+    } else {
+        None
+    };
+    let inkling_mtp = if opts.load_mtp && qwen4_mtp.is_none() {
         Some(Box::new(load_inkling_mtp_weights(model, &cfg, opts)?))
     } else {
         None
@@ -914,6 +919,7 @@ fn load_model_with_spec(
         vision: None,
         declared_towers: Vec::new(),
         inkling_mtp,
+        qwen4_mtp,
     };
     adjust_gemma_norms(&mut instance, &cfg);
     Ok(instance)
@@ -935,6 +941,88 @@ pub(crate) fn load_dspark_draft_instance(
         output: target.output.clone(),
     };
     load_model_with_spec(model, cfg, &spec, Some(shared), max_context, opts)
+}
+
+/// Loads and validates Qwen4's prediction block from `model`.
+///
+/// Called only when the caller explicitly opts in via [`LoadOptions::load_mtp`].
+/// The block's tensors live under the container's `mtp.` prefix and share the
+/// target's token tables, so no embedding or output projection is read here.
+pub fn load_qwen4_mtp_weights(
+    model: &ModelFile,
+    cfg: &HFConfig,
+    decoder: &ArchSpec,
+    opts: &LoadOptions,
+) -> Result<Qwen4MtpWeights, LoadError> {
+    let spec = decoder
+        .prediction
+        .map(|prediction| prediction())
+        .ok_or_else(|| {
+            LoadError::Unsupported(format!(
+                "{} declares no prediction block to load",
+                decoder.name
+            ))
+        })?;
+    let spec = &spec;
+    validate_spec_inventory(model, cfg, spec)?;
+    let names = &spec.names;
+    let input = names
+        .mtp_input
+        .as_ref()
+        .ok_or_else(|| LoadError::Unsupported("qwen4_mtp spec has no input names".to_string()))?;
+    let streams = names
+        .streams
+        .as_ref()
+        .ok_or_else(|| LoadError::Unsupported("qwen4_mtp spec has no stream names".to_string()))?;
+
+    let hidden = to_usize(cfg.hidden_size, "hidden_size")?;
+    let mut embedding_norm = load_vec(model, &input.embedding_norm)?;
+    expect_len(&embedding_norm, hidden, &embedding_norm.name)?;
+    let mut hidden_norm = load_vec(model, &input.hidden_norm)?;
+    let embedding_proj = load_mat(model, &input.embedding_proj, true, opts)?;
+    expect_shaped(&embedding_proj, hidden, hidden, embedding_proj.name())?;
+    let hidden_proj = load_mat(model, &input.hidden_proj, true, opts)?;
+    expect_shaped(&hidden_proj, hidden, hidden, hidden_proj.name())?;
+
+    let layer_cfgs = resolve_layer_configs(cfg, spec)?;
+    let lc = layer_cfgs.first().ok_or_else(|| {
+        LoadError::Unsupported("the config declares no prediction block".to_string())
+    })?;
+    let max_context = to_usize(cfg.max_position_embeddings, "max_position_embeddings")?;
+    let mut layer = load_layer(model, cfg, spec, 0, lc, max_context, 0, opts)?;
+    // Names come from `mtp.layers.0.*`; the runtime address is one past the
+    // decoder so its KV cache and taps cannot alias a decoder layer's.
+    layer.index = to_usize(cfg.num_hidden_layers, "num_hidden_layers")?;
+    let indexer = names
+        .qsa_indexer
+        .as_ref()
+        .ok_or_else(|| LoadError::Unsupported("qwen4_mtp spec has no indexer names".to_string()))?;
+    layer.qsa_indexer = Some(Box::new(load_qsa_indexer(model, cfg, indexer, 0, opts)?));
+
+    let mut head_mixer = load_stream_mixer(model, cfg, &streams.head, 0, opts)?;
+    if head_mixer.inject.is_some() {
+        return Err(LoadError::Unsupported(
+            "the prediction head mixer writes back to the streams; the head reads one reduced \
+             state"
+                .to_string(),
+        ));
+    }
+    // The block's norms are stored one-centred exactly as the decoder's are, so
+    // they take the same adjustment the decoder pass applies.
+    if needs_one_centered_rms_norm(cfg) {
+        one_center(&mut embedding_norm);
+        one_center(&mut hidden_norm);
+        one_center_layer(&mut layer);
+        one_center(&mut head_mixer.norm);
+    }
+    Ok(Qwen4MtpWeights {
+        embedding_norm,
+        hidden_norm,
+        embedding_proj,
+        hidden_proj,
+        layer,
+        head_mixer,
+    })
 }
 
 /// Loads and validates the integrated Inkling MTP drafter weights from `model`.
@@ -1243,58 +1331,65 @@ fn load_gemma4_per_layer_inputs(
     }))
 }
 
+/// Adds `1.0` to one norm weight. Gemma 2, Gemma 3, Qwen3.5 and Qwen4 RMSNorm
+/// weights are stored one-centred. The gated DeltaNet norm is plain and is not
+/// touched.
+pub(crate) fn one_center(norm: &mut LoadedVec) {
+    for value in &mut norm.values {
+        *value += 1.0;
+    }
+}
+
+/// One-centres every norm a block carries: its residual mixers, its indexer,
+/// its n-gram block and its post-sublayer norms.
+pub(crate) fn one_center_layer(layer: &mut Layer) {
+    match &mut layer.residual {
+        Residual::Single {
+            attn_norm,
+            ffn_norm,
+        } => {
+            one_center(attn_norm);
+            one_center(ffn_norm);
+        }
+        Residual::Streams { attn, ffn } => {
+            one_center(&mut attn.norm);
+            one_center(&mut ffn.norm);
+        }
+    }
+    if let Some(ngram) = &mut layer.ngram_embed {
+        one_center(&mut ngram.norm_key);
+        one_center(&mut ngram.norm_query);
+        one_center(&mut ngram.norm_conv);
+    }
+    if let Some(indexer) = &mut layer.qsa_indexer {
+        one_center(&mut indexer.q_norm);
+        one_center(&mut indexer.k_norm);
+    }
+    for norm in [
+        &mut layer.post_attn_norm,
+        &mut layer.post_ffn_norm,
+        &mut layer.attn_q_norm,
+        &mut layer.attn_k_norm,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        one_center(norm);
+    }
+}
+
 /// Gemma 2, Gemma 3, Qwen3.5 and Qwen4 RMSNorm weights are stored one-centred,
-/// so `1.0` is added after load. `gemma4` and `gemma3n` opt out. The gated
-/// DeltaNet norm is plain and is not touched.
+/// so `1.0` is added after load. `gemma4` and `gemma3n` opt out.
 fn adjust_gemma_norms(instance: &mut Instance, cfg: &HFConfig) {
     if !needs_one_centered_rms_norm(cfg) {
         return;
     }
-    let add_one = |norm: &mut LoadedVec| {
-        for value in &mut norm.values {
-            *value += 1.0;
-        }
-    };
-    let add_one_mixer = |mixer: &mut StreamMixer| add_one(&mut mixer.norm);
     match &mut instance.head_input {
-        HeadInput::Norm(norm) => add_one(norm),
-        HeadInput::Streams(mixer) => add_one_mixer(mixer),
+        HeadInput::Norm(norm) => one_center(norm),
+        HeadInput::Streams(mixer) => one_center(&mut mixer.norm),
     }
     for layer in &mut instance.layers {
-        match &mut layer.residual {
-            Residual::Single {
-                attn_norm,
-                ffn_norm,
-            } => {
-                add_one(attn_norm);
-                add_one(ffn_norm);
-            }
-            Residual::Streams { attn, ffn } => {
-                add_one_mixer(attn);
-                add_one_mixer(ffn);
-            }
-        }
-        if let Some(ngram) = &mut layer.ngram_embed {
-            add_one(&mut ngram.norm_key);
-            add_one(&mut ngram.norm_query);
-            add_one(&mut ngram.norm_conv);
-        }
-        if let Some(indexer) = &mut layer.qsa_indexer {
-            add_one(&mut indexer.q_norm);
-            add_one(&mut indexer.k_norm);
-        }
-        if let Some(norm) = &mut layer.post_attn_norm {
-            add_one(norm);
-        }
-        if let Some(norm) = &mut layer.post_ffn_norm {
-            add_one(norm);
-        }
-        if let Some(norm) = &mut layer.attn_q_norm {
-            add_one(norm);
-        }
-        if let Some(norm) = &mut layer.attn_k_norm {
-            add_one(norm);
-        }
+        one_center_layer(layer);
     }
 }
 
@@ -1389,19 +1484,33 @@ fn validate_layer_types(cfg: &HFConfig, spec: &ArchSpec) -> Result<(), LoadError
 }
 
 fn block_count_for_config(cfg: &HFConfig, spec: &ArchSpec) -> Result<usize, LoadError> {
-    let count = if spec.use_layer_types && !cfg.layer_types.is_empty() {
-        cfg.layer_types.len()
-    } else if cfg.num_hidden_layers > 0 {
-        to_usize(cfg.num_hidden_layers, "num_hidden_layers")?
-    } else if !cfg.feed_forward_length.is_empty() {
-        cfg.feed_forward_length.len()
-    } else if !cfg.layer_types.is_empty() {
-        cfg.layer_types.len()
-    } else {
-        return Err(LoadError::Shape {
-            name: "config".to_string(),
-            message: "could not determine layer count from config".to_string(),
-        });
+    let count = match spec.blocks {
+        BlockSource::Prediction if cfg.num_mtp_layers > 0 => {
+            to_usize(cfg.num_mtp_layers, "num_mtp_layers")?
+        }
+        BlockSource::Prediction => {
+            return Err(LoadError::Shape {
+                name: "config".to_string(),
+                message: "num_mtp_layers is unset: the container declares no prediction block"
+                    .to_string(),
+            });
+        }
+        BlockSource::Decoder if spec.use_layer_types && !cfg.layer_types.is_empty() => {
+            cfg.layer_types.len()
+        }
+        BlockSource::Decoder if cfg.num_hidden_layers > 0 => {
+            to_usize(cfg.num_hidden_layers, "num_hidden_layers")?
+        }
+        BlockSource::Decoder if !cfg.feed_forward_length.is_empty() => {
+            cfg.feed_forward_length.len()
+        }
+        BlockSource::Decoder if !cfg.layer_types.is_empty() => cfg.layer_types.len(),
+        BlockSource::Decoder => {
+            return Err(LoadError::Shape {
+                name: "config".to_string(),
+                message: "could not determine layer count from config".to_string(),
+            });
+        }
     };
     if count > MAX_CONFIG_LAYERS {
         return Err(LoadError::Shape {
@@ -1489,7 +1598,11 @@ fn build_layer_load_configs(
     block_count: usize,
     default_head_dim: usize,
 ) -> Result<(Vec<LayerLoadConfig>, Vec<String>), LoadError> {
-    let layer_types = derive_layer_types(cfg, block_count);
+    let layer_types = match spec.blocks {
+        BlockSource::Prediction => cfg.mtp.as_ref().map(|m| m.layer_types.clone()),
+        BlockSource::Decoder => None,
+    }
+    .unwrap_or_else(|| derive_layer_types(cfg, block_count));
     let head_count = cfg.num_attention_heads;
     if head_count <= 0 {
         return Err(LoadError::Shape {

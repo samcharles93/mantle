@@ -1037,6 +1037,54 @@ impl DeviceBuffer {
         Ok((device_ptr, bytes))
     }
 
+    /// Queues an asynchronous device-to-host copy of the first `len` 32-bit
+    /// elements (`F32` or `I32`) into `dst[dst_offset .. dst_offset + len]` on
+    /// `cuda`'s stream without synchronizing.
+    pub fn download_words_into_pinned_at(
+        &self,
+        cuda: &Cuda,
+        dst: &mut PinnedBuffer,
+        dst_offset: usize,
+        len: usize,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "cudaMemcpyAsync (D2H pinned slice)";
+        if len == 0 {
+            return Ok(());
+        }
+        if !matches!(self.dtype, DType::F32 | DType::I32) {
+            return Err(CudaError::invalid(
+                OP,
+                format!("expected 32-bit F32 or I32 buffer, got {:?}", self.dtype),
+            ));
+        }
+        self.require_len(len, OP)?;
+        let end = dst_offset
+            .checked_add(len)
+            .ok_or_else(|| CudaError::invalid(OP, "pinned slice end overflows usize"))?;
+        if dst.len < end {
+            return Err(CudaError::invalid(
+                OP,
+                format!("pinned buffer has {} elements, slice needs {end}", dst.len),
+            ));
+        }
+        let bytes = len
+            .checked_mul(4)
+            .ok_or_else(|| CudaError::invalid(OP, "transfer byte length overflows usize"))?;
+        // SAFETY: `self` holds at least `len` 4-byte elements, `dst` holds at
+        // least `dst_offset + len` writable page-locked 4-byte slots, and
+        // `cuda.stream` is live.
+        let code = unsafe {
+            ffi::cudaMemcpyAsync(
+                dst.pointer.add(dst_offset).cast(),
+                self.pointer.cast_const(),
+                bytes,
+                ffi::CUDA_MEMCPY_DEVICE_TO_HOST,
+                cuda.stream,
+            )
+        };
+        check(code, OP)
+    }
+
     /// Queues an asynchronous device-to-host copy of the first `len` `f32`
     /// elements into page-locked `dst` on `cuda`'s stream without synchronizing.
     ///
@@ -1052,19 +1100,8 @@ impl DeviceBuffer {
         if len == 0 {
             return Ok(());
         }
-        let (src_ptr, bytes) = self.pinned_f32_copy_args(dst.len, len, OP)?;
-        // SAFETY: `self` holds at least `len` f32 elements, `dst` holds at least
-        // `len` writable page-locked f32 elements, and `cuda.stream` is live.
-        let code = unsafe {
-            ffi::cudaMemcpyAsync(
-                dst.pointer.cast(),
-                src_ptr.cast_const(),
-                bytes,
-                ffi::CUDA_MEMCPY_DEVICE_TO_HOST,
-                cuda.stream,
-            )
-        };
-        check(code, OP)
+        let _ = self.typed_ptr(DType::F32, OP)?;
+        self.download_words_into_pinned_at(cuda, dst, 0, len)
     }
 
     /// Queues an asynchronous host-to-device copy of the first `len` `f32`

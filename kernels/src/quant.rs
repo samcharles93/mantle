@@ -622,6 +622,18 @@ pub fn nq4_planes(x: &QuantVec<'_>, blocks_per_row: usize) -> Option<Nq4Planes> 
     None
 }
 
+/// Borrows already-populated `nq4` byte planes in `src` when the host uses
+/// AVX-VNNI, matching [`fill_nq4_planes`].
+pub(crate) fn nq4_planes_ref<'a>(src: &'a [u8], blocks_per_row: usize) -> Option<Nq4PlanesRef<'a>> {
+    #[cfg(target_arch = "x86_64")]
+    if cpu::features().avxvnni {
+        let need = blocks_per_row.div_ceil(2) * NQ4_PLANE_PAIR_BYTES;
+        return Some(Nq4PlanesRef(&src[..need]));
+    }
+    let _ = (src, blocks_per_row);
+    None
+}
+
 /// Splits `x` into byte planes inside caller-owned `dst` when the host uses
 /// AVX-VNNI, returning a borrowed view, or `None` when the kernel reads
 /// `x.q16` directly.

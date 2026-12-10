@@ -6,7 +6,7 @@
 
 use crate::arch::HFConfig;
 use crate::inventory::{LayerGeometry, TensorInventory, TensorWidth};
-use crate::modelspec::{ArchNames, MixerNames};
+use crate::modelspec::{ArchNames, BlockSource, MixerNames};
 
 fn as_u64(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
@@ -83,17 +83,42 @@ pub fn ngram_shard_rows(cfg: &HFConfig, ple_index: usize) -> Result<u64, String>
 /// The Qwen4 inventory over the spec's name templates.
 pub struct Qwen4Inventory {
     names: ArchNames,
+    blocks: BlockSource,
 }
 
 impl Qwen4Inventory {
     pub fn new(names: ArchNames) -> Self {
-        Self { names }
+        Self {
+            names,
+            blocks: BlockSource::Decoder,
+        }
     }
 
-    /// Every tensor with its shape. Attention widths come from `layers` when
-    /// the loader has resolved them; `tensor_names` passes none and ignores
-    /// the shapes.
+    /// The prediction block's inventory: the same rules over the `mtp.` tensor
+    /// set, plus the forms the reference does not implement. The block shares
+    /// the trunk's geometry and only its tensor set differs.
+    pub fn prediction(names: ArchNames) -> Self {
+        Self {
+            names,
+            blocks: BlockSource::Prediction,
+        }
+    }
+
+    /// Every tensor of the block sequence this inventory describes, with its
+    /// shape. Attention widths come from `layers` when the loader has resolved
+    /// them; `tensor_names` passes none and ignores the shapes.
     fn entries(
+        &self,
+        cfg: &HFConfig,
+        layers: &[LayerGeometry],
+    ) -> Result<Vec<(String, Vec<u64>)>, String> {
+        match self.blocks {
+            BlockSource::Decoder => self.decoder_entries(cfg, layers),
+            BlockSource::Prediction => self.prediction_entries(cfg, layers),
+        }
+    }
+
+    fn decoder_entries(
         &self,
         cfg: &HFConfig,
         layers: &[LayerGeometry],
@@ -256,6 +281,104 @@ impl Qwen4Inventory {
         }
         Ok(out)
     }
+
+    /// The prediction block carries no token tables of its own, so its tensor
+    /// set is the block plus the two norms and projections that mix the trunk's
+    /// state with the next token's embedding.
+    fn prediction_entries(
+        &self,
+        cfg: &HFConfig,
+        layers: &[LayerGeometry],
+    ) -> Result<Vec<(String, Vec<u64>)>, String> {
+        let names = &self.names;
+        let missing = |what: &str| format!("the qwen4_mtp spec has no {what} names");
+        let streams = names.streams.as_ref().ok_or_else(|| missing("stream"))?;
+        let input = names.mtp_input.as_ref().ok_or_else(|| missing("input"))?;
+        let indexer = names
+            .qsa_indexer
+            .as_ref()
+            .ok_or_else(|| missing("indexer"))?;
+        let name = |f: &Option<crate::modelspec::NameFn>, layer: i64, what: &str| {
+            f.as_ref().map(|f| f(layer)).ok_or_else(|| missing(what))
+        };
+
+        let hidden = as_u64(cfg.hidden_size);
+        let streams_width = as_u64(cfg.hc_count) * hidden;
+        let rank = as_u64(cfg.hc_lowrank);
+        let experts = as_u64(cfg.num_experts);
+        let width = as_u64(cfg.moe_intermediate_size);
+        let shared = as_u64(cfg.shared_expert_intermediate_size);
+        let index_heads = as_u64(cfg.indexer_n_heads + cfg.indexer_kv_heads);
+        let index_dim = as_u64(cfg.indexer_head_dim);
+        let mut out: Vec<(String, Vec<u64>)> = vec![
+            (input.embedding_norm.clone(), vec![hidden]),
+            (input.hidden_norm.clone(), vec![streams_width]),
+            (input.embedding_proj.clone(), vec![hidden, hidden]),
+            (input.hidden_proj.clone(), vec![hidden, hidden]),
+        ];
+
+        let mixer = |out: &mut Vec<(String, Vec<u64>)>, mixer: &MixerNames, layer: i64| {
+            out.push(((mixer.norm)(layer), vec![streams_width]));
+            out.push(((mixer.down)(layer), vec![rank, streams_width]));
+            out.push(((mixer.up)(layer), vec![streams_width, rank]));
+            if let Some(inject) = &mixer.inject {
+                out.push((inject(layer), vec![as_u64(cfg.hc_count), streams_width]));
+            }
+        };
+        mixer(&mut out, &streams.head, 0);
+
+        for layer in 0..usize::try_from(cfg.num_mtp_layers.max(0)).unwrap_or(0) {
+            let l = layer as i64;
+            mixer(&mut out, &streams.attn, l);
+            mixer(&mut out, &streams.ffn, l);
+            let geometry = layers.get(layer);
+            let heads = geometry.map_or(0, |g| g.heads as u64);
+            let kv_heads = geometry.map_or(0, |g| g.kv_heads as u64);
+            let head_dim = geometry.map_or(0, |g| g.head_dim as u64);
+            // The query projection carries the output gate: two rows per query
+            // row.
+            out.push((name(&names.wq, l, "q")?, vec![2 * heads * head_dim, hidden]));
+            out.push((name(&names.wk, l, "k")?, vec![kv_heads * head_dim, hidden]));
+            out.push((name(&names.wv, l, "v")?, vec![kv_heads * head_dim, hidden]));
+            out.push((name(&names.wo, l, "o")?, vec![hidden, heads * head_dim]));
+            for candidates in [&names.q_norm_candidates, &names.k_norm_candidates] {
+                let candidates = candidates.as_ref().ok_or_else(|| missing("q/k norm"))?;
+                for norm in candidates(l) {
+                    out.push((norm, vec![head_dim]));
+                }
+            }
+            out.push(((indexer.qk_proj)(l), vec![index_heads * index_dim, hidden]));
+            out.push(((indexer.q_norm)(l), vec![index_dim]));
+            out.push(((indexer.k_norm)(l), vec![index_dim]));
+
+            out.push((name(&names.moe_router, l, "router")?, vec![experts, hidden]));
+            out.push((
+                name(&names.moe_experts_gate_up, l, "expert")?,
+                vec![experts, 2 * width, hidden],
+            ));
+            out.push((
+                name(&names.moe_experts_down, l, "expert")?,
+                vec![experts, hidden, width],
+            ));
+            out.push((
+                name(&names.moe_shared_up, l, "shared expert")?,
+                vec![shared, hidden],
+            ));
+            out.push((
+                name(&names.moe_shared_gate, l, "shared expert")?,
+                vec![shared, hidden],
+            ));
+            out.push((
+                name(&names.moe_shared_down, l, "shared expert")?,
+                vec![hidden, shared],
+            ));
+            out.push((
+                name(&names.moe_shared_output_gate, l, "shared expert gate")?,
+                vec![1, hidden],
+            ));
+        }
+        Ok(out)
+    }
 }
 
 impl TensorInventory for Qwen4Inventory {
@@ -333,16 +456,63 @@ impl TensorInventory for Qwen4Inventory {
                 }
             }
         }
+        if self.blocks == BlockSource::Prediction {
+            return validate_prediction_block(cfg);
+        }
         Ok(())
     }
 
     fn refuses_unlisted(&self, _cfg: &HFConfig, name: &str) -> bool {
-        name.starts_with("model.language_model.")
+        match self.blocks {
+            BlockSource::Decoder => name.starts_with("model.language_model."),
+            BlockSource::Prediction => name.starts_with("mtp."),
+        }
     }
 
     fn is_expert_tensor(&self, _cfg: &HFConfig, name: &str) -> bool {
         name.contains(".mlp.experts.")
     }
+}
+
+/// The forms of a prediction block the reference does not implement. These run
+/// only for the block's own inventory, so a decoder config that happens to
+/// carry `mtp` keys is not held to them.
+fn validate_prediction_block(cfg: &HFConfig) -> Result<(), String> {
+    if cfg.num_mtp_layers != 1 {
+        return Err(format!(
+            "num_mtp_layers {} is not supported: the reference implements one prediction block",
+            cfg.num_mtp_layers
+        ));
+    }
+    if cfg.mtp_use_dedicated_embeddings {
+        return Err(
+            "mtp_use_dedicated_embeddings is set: the prediction block must share the \
+                    target's token tables"
+                .to_string(),
+        );
+    }
+    let Some(mtp) = &cfg.mtp else {
+        return Ok(());
+    };
+    if mtp.num_hidden_layers != cfg.num_mtp_layers {
+        return Err(format!(
+            "the nested mtp block declares {} layers against num_mtp_layers {}",
+            mtp.num_hidden_layers, cfg.num_mtp_layers
+        ));
+    }
+    if mtp.mtp_use_hidden_state_from_layer.is_some() {
+        return Err(
+            "mtp_use_hidden_state_from_layer is set: only the last trunk state is read".to_string(),
+        );
+    }
+    for kind in &mtp.layer_types {
+        if kind != "full_attention" {
+            return Err(format!(
+                "the prediction block type {kind} is not full_attention"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

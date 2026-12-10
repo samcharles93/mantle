@@ -911,14 +911,69 @@ fn project_router_row(
     experts: usize,
     hidden: usize,
 ) -> Result<(), CudaError> {
+    project_router_row_opt(cuda, Some(blas), logits, router, x, experts, hidden)
+}
+
+fn project_router_row_opt(
+    cuda: &Cuda,
+    blas: Option<&Blas>,
+    logits: &mut DeviceBuffer,
+    router: &DeviceBuffer,
+    x: &DeviceBuffer,
+    experts: usize,
+    hidden: usize,
+) -> Result<(), CudaError> {
     match router.dtype() {
         DType::BF16 => small_bf16_matvec_f32(cuda, router, x, logits, experts, hidden),
-        DType::F32 => blas.matvec_f32(logits, router, x, experts, hidden, hidden),
+        DType::F32 => {
+            let blas = blas.ok_or_else(|| {
+                CudaError::invalid("router matvec", "F32 router matvec requires cuBLAS handle")
+            })?;
+            blas.matvec_f32(logits, router, x, experts, hidden, hidden)
+        }
         other => Err(CudaError::invalid(
             "router matvec",
             format!("unsupported router dtype {other:?}"),
         )),
     }
+}
+
+/// Projects `x` through `router` (`BF16` or `F32`) and selects the top-k routed
+/// experts and weights on the device for a single token.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn route_single_token(
+    cuda: &Cuda,
+    blas: Option<&Blas>,
+    x: &DeviceBuffer,
+    router: &DeviceBuffer,
+    bias: Option<&DeviceBuffer>,
+    bias_len: usize,
+    experts: usize,
+    hidden: usize,
+    top_k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    router_score: RouterScore,
+    logits: &mut DeviceBuffer,
+    indices: &mut DeviceBuffer,
+    weights: &mut DeviceBuffer,
+) -> Result<(), CudaError> {
+    const OP: &str = "route_single_token";
+    check_router_buffer(OP, router, experts, hidden)?;
+    project_router_row_opt(cuda, blas, logits, router, x, experts, hidden)?;
+    moe_router(
+        cuda,
+        logits,
+        bias,
+        bias_len,
+        top_k,
+        route_scale,
+        norm_eps,
+        score_mode(router_score),
+        experts,
+        indices,
+        weights,
+    )
 }
 
 fn project_router_batch(

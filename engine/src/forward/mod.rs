@@ -41,7 +41,6 @@ use mantle_kernels::gemm::quant::{
     matmat_quant_rows_serial, matvec_packed4, matvec_packed4_group,
 };
 use mantle_kernels::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
-use mantle_kernels::parallel::DecodedMatvecSlot;
 use mantle_kernels::quant::{
     BLOCK, DecodedWeights, K6Weights, Nq4Weights, QuantVec, TqWeights, WScales, fill_nq4_planes,
     nq4_planes_bytes,
@@ -3566,13 +3565,39 @@ pub fn moe_block(
     quant_scales: &mut [f32],
     scratch: &mut MoeScratch<'_>,
 ) -> Result<(), ForwardError> {
+    moe_block_inner(block, hidden, x, quant_q16, quant_scales, scratch, false)
+}
+
+/// Runs one routed block when `scratch.indices[..top_k]` and
+/// `scratch.weights[..top_k]` have already been populated (for example by an
+/// on-device router). `scratch.logits` is unused.
+pub fn moe_block_prerouted(
+    block: &MoELayer,
+    hidden: usize,
+    x: &[f32],
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+    scratch: &mut MoeScratch<'_>,
+) -> Result<(), ForwardError> {
+    moe_block_inner(block, hidden, x, quant_q16, quant_scales, scratch, true)
+}
+
+fn moe_block_inner(
+    block: &MoELayer,
+    hidden: usize,
+    x: &[f32],
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+    scratch: &mut MoeScratch<'_>,
+    prerouted: bool,
+) -> Result<(), ForwardError> {
     let experts = block.experts.len();
     let top_k = block.top_k;
     let (intermediate, gate_up_len) = moe_scratch_widths(block);
     if experts == 0
         || hidden == 0
         || x.len() < hidden
-        || scratch.logits.len() < experts
+        || (!prerouted && scratch.logits.len() < experts)
         || scratch.indices.len() < top_k
         || scratch.weights.len() < top_k
         || scratch.out.len() < hidden
@@ -3588,9 +3613,13 @@ pub fn moe_block(
         ));
     }
     let out = &mut scratch.out[..hidden];
-    out.fill(0.0);
+    {
+        let _t = profile::host_moe::scope(profile::host_moe::Phase::OutZero);
+        out.fill(0.0);
+    }
 
     if let Some(shared) = &block.shared {
+        let _t = profile::host_moe::scope(profile::host_moe::Phase::CpuShared);
         let width = shared.intermediate;
         ffn_project(
             &mut scratch.expert_out[..hidden],
@@ -3615,15 +3644,18 @@ pub fn moe_block(
         out.copy_from_slice(&scratch.expert_out[..hidden]);
     }
 
-    route_moe_token(
-        block,
-        &x[..hidden],
-        &mut scratch.logits[..experts],
-        &mut scratch.indices[..top_k],
-        &mut scratch.weights[..top_k],
-        quant_q16,
-        quant_scales,
-    )?;
+    if !prerouted {
+        let _t = profile::host_moe::scope(profile::host_moe::Phase::Router);
+        route_moe_token(
+            block,
+            &x[..hidden],
+            &mut scratch.logits[..experts],
+            &mut scratch.indices[..top_k],
+            &mut scratch.weights[..top_k],
+            quant_q16,
+            quant_scales,
+        )?;
+    }
 
     match &block.experts {
         MoEExperts::Separate(expert_list) => {
@@ -5562,9 +5594,9 @@ fn prepare_stacked_quant<'a>(
 }
 
 /// Evaluates `active.len()` stacked quantized experts (`nq4-*`, `tq-*`, `k6`)
-/// with one activation quantisation and plane build for `x`, one parallel
-/// dispatch for `gate_up`, one for `down`, and deterministic slot-order
-/// accumulation into `out`.
+/// in a single pipelined parallel dispatch (`gate_up` -> per-expert activation
+/// and `down` input quantisation -> `down`) followed by deterministic
+/// slot-order accumulation into `out`.
 #[allow(clippy::too_many_arguments)]
 fn moe_stacked_quant_batch(
     out: &mut [f32],
@@ -5589,6 +5621,7 @@ fn moe_stacked_quant_batch(
             format!("active expert count {k} exceeds {}", mantle_ops::MAX_TOP_K),
         ));
     }
+    let prep_timer = profile::host_moe::scope(profile::host_moe::Phase::GateUpPrep);
     let gu_rows = 2 * width;
     let (gu_decoded, gu_bpr, gu_cols) =
         prepare_stacked_quant(gate_up, gu_rows, x.len(), active, "moe gate/up")?;
@@ -5607,7 +5640,9 @@ fn moe_stacked_quant_batch(
     } else {
         0
     };
-    let need_planes = gu_plane_bytes.max(k * dn_plane_bytes);
+    // `gu_planes` and per-expert `dn_planes` overlap in time inside the fused
+    // dispatch, so each gets its own disjoint region in `planes_buf`.
+    let need_planes = gu_plane_bytes + k * dn_plane_bytes;
 
     MOE_BATCH_SCRATCH.with(|cell| {
         let mut buf = cell.borrow_mut();
@@ -5638,81 +5673,77 @@ fn moe_stacked_quant_batch(
             planes: planes_buf,
         } = &mut *buf;
 
-        {
-            let gu_planes = if gu_plane_bytes > 0 {
-                fill_nq4_planes(&mut planes_buf[..gu_plane_bytes], &gu_qx, gu_bpr)
-            } else {
-                None
+        let (gu_planes_buf, dn_planes_buf) = planes_buf[..need_planes].split_at_mut(gu_plane_bytes);
+        let gu_planes = if gu_plane_bytes > 0 {
+            fill_nq4_planes(gu_planes_buf, &gu_qx, gu_bpr)
+        } else {
+            None
+        };
+        let mut slots = [parallel::FusedMoeSlotWeights {
+            gate_up: gu_decoded,
+            down: dn_decoded,
+        }; mantle_ops::MAX_TOP_K];
+        for (slot, &(expert, _)) in active.iter().enumerate() {
+            slots[slot] = parallel::FusedMoeSlotWeights {
+                gate_up: gu_decoded.slice_rows(expert * gu_rows, gu_bpr),
+                down: dn_decoded.slice_rows(expert * hidden, dn_bpr),
             };
-            let mut gu_slots = [DecodedMatvecSlot {
-                weights: gu_decoded,
-                x: gu_qx,
-                planes: gu_planes,
-            }; mantle_ops::MAX_TOP_K];
-            for (slot, &(expert, _)) in active.iter().enumerate() {
-                gu_slots[slot].weights = gu_decoded.slice_rows(expert * gu_rows, gu_bpr);
-            }
-            parallel::quant_matvec_decoded_batch(
-                &mut gu_buf[..k * gu_rows],
-                gu_rows,
-                gu_bpr,
-                gu_cols,
-                &gu_slots[..k],
+        }
+        let spec = parallel::FusedMoeSpec {
+            gu_rows,
+            gu_bpr,
+            gu_cols,
+            gu_qx,
+            gu_planes,
+            width,
+            dn_rows: hidden,
+            dn_bpr,
+            dn_cols,
+            dn_plane_bytes,
+        };
+        drop(prep_timer);
+        {
+            let _fused = profile::host_moe::scope(profile::host_moe::Phase::FusedDispatch);
+            parallel::moe_fused_decoded_batch(
+                &spec,
+                &slots[..k],
+                parallel::FusedMoeBuffers {
+                    gate_up: &mut gu_buf[..k * gu_rows],
+                    act: &mut act_buf[..k * width],
+                    down_q16: &mut down_q16[..k * dn_n16],
+                    down_scales: &mut down_scales[..k * dn_bpr],
+                    dn_planes: dn_planes_buf,
+                    expert_out: &mut out_buf[..k * hidden],
+                },
+                |act_s, gu_s| activate_single_slot(act_s, gu_s, width, rows, activation),
             );
         }
-
-        activate_slots(
-            &mut act_buf[..k * width],
-            &gu_buf[..k * gu_rows],
-            width,
-            rows,
-            activation,
-        );
 
         {
-            let mut act_it = act_buf[..k * width].chunks(width);
-            let mut q16_it = down_q16[..k * dn_n16].chunks_mut(dn_n16);
-            let mut sc_it = down_scales[..k * dn_bpr].chunks_mut(dn_bpr);
-            let mut pl_it = (dn_plane_bytes > 0)
-                .then(|| planes_buf[..k * dn_plane_bytes].chunks_mut(dn_plane_bytes));
-            let mut dn_slots = [DecodedMatvecSlot {
-                weights: dn_decoded,
-                x: QuantVec {
-                    q16: &[],
-                    scales: &[],
-                },
-                planes: None,
-            }; mantle_ops::MAX_TOP_K];
-            for (slot, &(expert, _)) in active.iter().enumerate() {
-                let qx = prepare_quant_vec(
-                    "moe down",
-                    dn_cols,
-                    dn_bpr,
-                    act_it.next().expect("k activation chunks"),
-                    q16_it.next().expect("k q16 chunks"),
-                    sc_it.next().expect("k scale chunks"),
-                )?;
-                let planes = pl_it.as_mut().and_then(|it| {
-                    fill_nq4_planes(it.next().expect("k plane chunks"), &qx, dn_bpr)
-                });
-                dn_slots[slot] = DecodedMatvecSlot {
-                    weights: dn_decoded.slice_rows(expert * hidden, dn_bpr),
-                    x: qx,
-                    planes,
-                };
-            }
-            parallel::quant_matvec_decoded_batch(
-                &mut out_buf[..k * hidden],
-                hidden,
-                dn_bpr,
-                dn_cols,
-                &dn_slots[..k],
-            );
+            let _red = profile::host_moe::scope(profile::host_moe::Phase::Reduce);
+            accumulate_weighted_slots(out, &out_buf[..k * hidden], active, hidden);
         }
-
-        accumulate_weighted_slots(out, &out_buf[..k * hidden], active, hidden);
         Ok(())
     })
+}
+
+#[inline]
+fn activate_single_slot(
+    act: &mut [f32],
+    gu: &[f32],
+    width: usize,
+    rows: StackedRows,
+    activation: MoEActivation,
+) {
+    if rows == StackedRows::Halves {
+        for (unit, value) in act.iter_mut().enumerate() {
+            *value = activated(gu[unit], gu[width + unit], activation);
+        }
+    } else {
+        for (unit, value) in act.iter_mut().enumerate() {
+            *value = activated(gu[2 * unit], gu[2 * unit + 1], activation);
+        }
+    }
 }
 
 /// Units of interleaved gate/up rows one worker takes in [`activate_slots`].

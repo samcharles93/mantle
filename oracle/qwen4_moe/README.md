@@ -103,6 +103,47 @@ The I64 buffers `layer_multipliers`, `ngram_heads_vocab_sizes` and
 `ngram_heads_offsets` are in the checkpoint and pack as `i64`; the loader
 should derive them from the config and check against these.
 
+## The prediction block (`mtp.*`)
+
+`gen_mtp.py` adds the 31 tensors of Qwen4's prediction block to the same
+directory, at the published names: the two input norms and two projections
+whose sum mixes the next token's embedding with the trunk's residual, one
+full-attention QSA block, and the mixer that reduces the block's streams before
+the shared head. The block carries no embedding and no output projection, so
+they do not appear. Its values are copied from the fixture's own last
+full-attention layer, except the two projections which are seeded noise: this
+fixture pins the names, the shapes and the load path, not the arithmetic.
+
+The block's own forward has no reference in this tree. The transformers Qwen4
+model skips `mtp.*` on load (`_keys_to_ignore_on_load_unexpected`) and implements
+no head, so a drafter port is gated against llama.cpp's `graph_mtp`
+(`src/models/qwen4exp.cpp`) and hand-derived equations, never against a saved
+reference here.
+
+The equations, read from that graph (one block, `h` from the trunk's last layer
+taken *before* its final mixer, never after):
+
+```
+h_norm = rms(h, hnorm)                 # one RMS over hc*hidden, not one per stream
+e_norm = rms(embed(token), enorm)      # [hidden], repeated across the streams
+res_hc = fc_embedding(e_norm) + fc_hidden(h_norm)   # per stream; the reference's
+                                                    # fused eh_proj, unfused here
+res_hc = hc_combine(res_hc, attn(hc_mix(res_hc, hc_attn)),  hc_attn.inject)
+res_hc = hc_combine(res_hc, ffn(hc_mix(res_hc,  hc_ffn)),   hc_ffn.inject)
+logits = lm_head(hc_mix(res_hc, nextn.hc_head))     # head mixer has no inject
+```
+
+The block's residual starts at `res_hc` above, not at the trunk's state, and the
+next draft step reads the block's own `res_hc` as its `h`.
+
+Run `gen_mtp.py` before packing, or the container loads without a block and
+`--mtp` fails naming the first missing tensor:
+
+```sh
+python3 oracle/qwen4_moe/gen_mtp.py
+mantle pack oracle/qwen4_moe/tiny-model oracle/qwen4_moe/tiny-model/tiny.mcf
+```
+
 ## What the fixture cannot see
 
 - Long-context behaviour of the indexer at the published budget (2048 tokens,
@@ -111,14 +152,16 @@ should derive them from the config and check against these.
 - Vision and M-RoPE sections: text-only positions make interleaved M-RoPE
   plain partial rope (checked exactly on this config), so the sections are
   never exercised.
-- The MTP block, which the reference skips on load.
+- The prediction block's arithmetic: `mtp.*` loads and is shape-checked here,
+  but the reference skips it and nothing in this tree computes it.
 - BF16 rounding of the published weights.
 
 ## Regenerating
 
 ```sh
 /work/models/ref-venv-main/bin/python -I oracle/qwen4_moe/gen_tiny.py
-mantle pack --input oracle/qwen4_moe/tiny-model --output oracle/qwen4_moe/tiny-model/tiny.mcf --dedup
+python3 oracle/qwen4_moe/gen_mtp.py
+mantle pack oracle/qwen4_moe/tiny-model oracle/qwen4_moe/tiny-model/tiny.mcf
 ```
 
 Regenerating is deliberate: rerun the gates, read the diff, update the numbers

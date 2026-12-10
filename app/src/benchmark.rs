@@ -505,6 +505,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(handle) = &handle {
                         handle.reset();
                     }
+                    mantle_engine::profile::host_moe::reset();
                 })?;
             let rss_mib = resident_mib();
             let dev = generator.model();
@@ -527,6 +528,9 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     print_report(&results, conv_meta.as_ref(), rss_mib, vram.as_ref());
+    if mantle_engine::profile::host_moe::enabled() {
+        mantle_engine::profile::host_moe::dump();
+    }
     if args.profile {
         println!();
         match &profile {

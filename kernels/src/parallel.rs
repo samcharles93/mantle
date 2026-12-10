@@ -8,10 +8,34 @@
 //! `rayon` is used for its persistent pool: decode issues thousands of matvecs
 //! per second, so spawning scoped threads per call would dominate the runtime.
 
-use crate::quant::{BLOCK, DecodedWeights, Nq4Planes, Nq4PlanesRef, QuantVec, WScales};
+use crate::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
+use crate::quant::{
+    BLOCK, DecodedWeights, Nq4Planes, Nq4PlanesRef, QuantVec, WScales, fill_nq4_planes,
+};
 use crate::{bf16, cpu, quant};
 use rayon::prelude::*;
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, Once, OnceLock};
+use std::time::Instant;
+
+static BATCH_WORKER_TIMING: AtomicBool = AtomicBool::new(false);
+static BATCH_WORKER_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// Enables or disables worker-side kernel timing inside
+/// [`quant_matvec_decoded_batch`].
+pub fn set_batch_worker_timing(enabled: bool) {
+    BATCH_WORKER_TIMING.store(enabled, Ordering::Relaxed);
+}
+
+/// Resets and returns the accumulated worker kernel nanoseconds across all
+/// pool threads, together with the active pool thread count.
+pub fn take_batch_worker_nanos() -> (u64, usize) {
+    init();
+    (
+        BATCH_WORKER_NANOS.swap(0, Ordering::Relaxed),
+        rayon::current_num_threads().max(1),
+    )
+}
 
 /// Below this many multiply-accumulate operations a single thread is faster.
 pub const MIN_WORK: usize = 1 << 18;
@@ -317,10 +341,12 @@ pub fn quant_matvec_decoded_batch(
         return;
     }
     init();
+    let time_workers = BATCH_WORKER_TIMING.load(Ordering::Relaxed);
     let per = total.div_ceil(workers_for(total) * 4).max(1);
     dst.par_chunks_mut(per)
         .enumerate()
         .for_each(|(chunk_idx, mut out)| {
+            let started = time_workers.then(Instant::now);
             let mut pos = chunk_idx * per;
             while !out.is_empty() {
                 let slot_idx = pos / rows;
@@ -338,7 +364,448 @@ pub fn quant_matvec_decoded_batch(
                 pos += take;
                 out = tail;
             }
+            if let Some(t0) = started {
+                BATCH_WORKER_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
         });
+}
+
+/// Maximum active routed slots in one [`moe_fused_decoded_batch`] call.
+pub const MAX_FUSED_MOE_SLOTS: usize = 16;
+
+/// Per-slot decoded weight slices for [`moe_fused_decoded_batch`].
+#[derive(Clone, Copy, Debug)]
+pub struct FusedMoeSlotWeights<'a> {
+    pub gate_up: DecodedWeights<'a>,
+    pub down: DecodedWeights<'a>,
+}
+
+/// Layer geometry and prepared `gate_up` input for [`moe_fused_decoded_batch`].
+pub struct FusedMoeSpec<'a> {
+    pub gu_rows: usize,
+    pub gu_bpr: usize,
+    pub gu_cols: usize,
+    pub gu_qx: QuantVec<'a>,
+    pub gu_planes: Option<Nq4PlanesRef<'a>>,
+    pub width: usize,
+    pub dn_rows: usize,
+    pub dn_bpr: usize,
+    pub dn_cols: usize,
+    pub dn_plane_bytes: usize,
+}
+
+/// Caller-owned scratch buffers across all `k` slots for [`moe_fused_decoded_batch`].
+pub struct FusedMoeBuffers<'a> {
+    pub gate_up: &'a mut [f32],
+    pub act: &'a mut [f32],
+    pub down_q16: &'a mut [i16],
+    pub down_scales: &'a mut [f32],
+    pub dn_planes: &'a mut [u8],
+    pub expert_out: &'a mut [f32],
+}
+
+#[derive(Clone, Copy)]
+struct DisjointPtr<T>(*mut T);
+
+// SAFETY: only constructed inside `moe_fused_decoded_batch`, where atomic
+// tickets partition slice accesses into non-overlapping per-slot / per-chunk
+// regions and `AcqRel`/`Release`-`Acquire` fences order stage handoffs.
+unsafe impl<T: Send> Send for DisjointPtr<T> {}
+unsafe impl<T: Send> Sync for DisjointPtr<T> {}
+
+impl<T> DisjointPtr<T> {
+    #[inline]
+    unsafe fn slice_mut<'a>(self, offset: usize, len: usize) -> &'a mut [T] {
+        // SAFETY: caller upholds bounds and exclusive ownership of `[offset..offset+len]`.
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(offset), len) }
+    }
+
+    #[inline]
+    unsafe fn slice_ref<'a>(self, offset: usize, len: usize) -> &'a [T] {
+        // SAFETY: caller upholds bounds and absence of concurrent writers on `[offset..offset+len]`.
+        unsafe { std::slice::from_raw_parts(self.0.add(offset), len) }
+    }
+}
+
+/// Evaluates `gate_up`, gated activation, `down` input quantisation + plane
+/// build, and `down` across `slots.len()` routed experts in a single Rayon
+/// dispatch with lock-free per-expert pipelining.
+///
+/// The worker that finishes the final `gate_up` row-chunk of slot `s`
+/// immediately activates and quantises slot `s` while its `gate_up` output is
+/// warm in L1 cache and publishes `s` into `dn_ring`, so fast cores begin
+/// `down` chunks of completed experts without waiting at a global barrier.
+/// Every row and element executes the exact same arithmetic as the two-stage
+/// path, preserving bit-identity.
+pub fn moe_fused_decoded_batch<A>(
+    spec: &FusedMoeSpec<'_>,
+    slots: &[FusedMoeSlotWeights<'_>],
+    bufs: FusedMoeBuffers<'_>,
+    activate_slot: A,
+) where
+    A: Fn(&mut [f32], &[f32]) + Sync,
+{
+    let k = slots.len();
+    if k == 0 {
+        return;
+    }
+    assert!(
+        k <= MAX_FUSED_MOE_SLOTS,
+        "active slots exceed MAX_FUSED_MOE_SLOTS"
+    );
+    assert!(spec.gu_rows > 0 && spec.width > 0 && spec.dn_rows > 0);
+    assert!(spec.gu_bpr > 0 && spec.gu_cols == spec.gu_bpr * BLOCK);
+    assert!(spec.dn_bpr > 0 && spec.dn_cols == spec.dn_bpr * BLOCK);
+    let dn_n16 = spec.dn_bpr * BLOCK;
+    assert!(bufs.gate_up.len() >= k * spec.gu_rows);
+    assert!(bufs.act.len() >= k * spec.width);
+    assert!(bufs.down_q16.len() >= k * dn_n16);
+    assert!(bufs.down_scales.len() >= k * spec.dn_bpr);
+    assert!(bufs.dn_planes.len() >= k * spec.dn_plane_bytes);
+    assert!(bufs.expert_out.len() >= k * spec.dn_rows);
+
+    let total_macs = k
+        .saturating_mul(spec.gu_rows)
+        .saturating_mul(spec.gu_cols)
+        .saturating_add(k.saturating_mul(spec.dn_rows).saturating_mul(spec.dn_cols));
+    if total_macs < MIN_WORK {
+        for (s, slot) in slots.iter().enumerate() {
+            let gu_s = &mut bufs.gate_up[s * spec.gu_rows..(s + 1) * spec.gu_rows];
+            slot.gate_up.matvec_prepared(
+                gu_s,
+                spec.gu_bpr,
+                &spec.gu_qx,
+                spec.gu_cols,
+                spec.gu_planes,
+            );
+            let act_s = &mut bufs.act[s * spec.width..(s + 1) * spec.width];
+            activate_slot(act_s, gu_s);
+            let q16_s = &mut bufs.down_q16[s * dn_n16..(s + 1) * dn_n16];
+            let sc_s = &mut bufs.down_scales[s * spec.dn_bpr..(s + 1) * spec.dn_bpr];
+            quantize_activation_blocks(
+                act_s,
+                spec.dn_bpr,
+                sc_s,
+                QuantOutputs {
+                    q16: Some(q16_s),
+                    ..Default::default()
+                },
+            );
+            let qx = QuantVec {
+                q16: q16_s,
+                scales: sc_s,
+            };
+            let planes = if spec.dn_plane_bytes > 0 {
+                let pl_s =
+                    &mut bufs.dn_planes[s * spec.dn_plane_bytes..(s + 1) * spec.dn_plane_bytes];
+                fill_nq4_planes(pl_s, &qx, spec.dn_bpr)
+            } else {
+                None
+            };
+            let out_s = &mut bufs.expert_out[s * spec.dn_rows..(s + 1) * spec.dn_rows];
+            slot.down
+                .matvec_prepared(out_s, spec.dn_bpr, &qx, spec.dn_cols, planes);
+        }
+        return;
+    }
+
+    init();
+    let threads = rayon::current_num_threads().max(1);
+    let time_workers = BATCH_WORKER_TIMING.load(Ordering::Relaxed);
+    let target_chunks = (threads * 8).max(k);
+    let gu_chunk_rows =
+        ((k * spec.gu_rows).div_ceil(target_chunks).div_ceil(4) * 4).clamp(4, spec.gu_rows);
+    let gu_chunks_per_slot = spec.gu_rows.div_ceil(gu_chunk_rows).max(1);
+    let total_gu = k * gu_chunks_per_slot;
+
+    let dn_chunk_rows =
+        ((k * spec.dn_rows).div_ceil(target_chunks).div_ceil(4) * 4).clamp(4, spec.dn_rows);
+    let dn_chunks_per_slot = spec.dn_rows.div_ceil(dn_chunk_rows).max(1);
+    let total_dn = k * dn_chunks_per_slot;
+
+    let gu_next = AtomicUsize::new(0);
+    let gu_rem: [AtomicUsize; MAX_FUSED_MOE_SLOTS] =
+        std::array::from_fn(|_| AtomicUsize::new(gu_chunks_per_slot));
+    let dn_ring: [AtomicUsize; MAX_FUSED_MOE_SLOTS] =
+        std::array::from_fn(|_| AtomicUsize::new(usize::MAX));
+    let dn_published = AtomicUsize::new(0);
+    let dn_cursor = AtomicUsize::new(0);
+
+    let gu_ptr = DisjointPtr(bufs.gate_up.as_mut_ptr());
+    let act_ptr = DisjointPtr(bufs.act.as_mut_ptr());
+    let q16_ptr = DisjointPtr(bufs.down_q16.as_mut_ptr());
+    let sc_ptr = DisjointPtr(bufs.down_scales.as_mut_ptr());
+    let pl_ptr = DisjointPtr(bufs.dn_planes.as_mut_ptr());
+    let out_ptr = DisjointPtr(bufs.expert_out.as_mut_ptr());
+
+    run_on_moe_pool(threads, || {
+        let started = time_workers.then(Instant::now);
+        loop {
+            let ticket = gu_next.fetch_add(1, Ordering::Relaxed);
+            if ticket >= total_gu {
+                break;
+            }
+            let s = ticket / gu_chunks_per_slot;
+            let c = ticket % gu_chunks_per_slot;
+            let r0 = c * gu_chunk_rows;
+            let len = (spec.gu_rows - r0).min(gu_chunk_rows);
+            // SAFETY: each `(s, c)` ticket is claimed once and maps to a
+            // disjoint `[s * gu_rows + r0 .. + len]` sub-slice inside `gate_up`.
+            let gu_chunk = unsafe { gu_ptr.slice_mut(s * spec.gu_rows + r0, len) };
+            slots[s]
+                .gate_up
+                .slice_rows(r0, spec.gu_bpr)
+                .matvec_prepared(
+                    gu_chunk,
+                    spec.gu_bpr,
+                    &spec.gu_qx,
+                    spec.gu_cols,
+                    spec.gu_planes,
+                );
+
+            if gu_rem[s].fetch_sub(1, Ordering::AcqRel) == 1 {
+                // SAFETY: `AcqRel` synchronizes with all prior `gate_up` chunk
+                // writers of slot `s`, and only this thread runs slot `s`'s
+                // activation + `down` input quantisation before publishing `s`
+                // with `Release`.
+                unsafe {
+                    let gu_s = gu_ptr.slice_ref(s * spec.gu_rows, spec.gu_rows);
+                    let act_s = act_ptr.slice_mut(s * spec.width, spec.width);
+                    activate_slot(act_s, gu_s);
+                    let q16_s = q16_ptr.slice_mut(s * dn_n16, dn_n16);
+                    let sc_s = sc_ptr.slice_mut(s * spec.dn_bpr, spec.dn_bpr);
+                    quantize_activation_blocks(
+                        act_s,
+                        spec.dn_bpr,
+                        sc_s,
+                        QuantOutputs {
+                            q16: Some(q16_s),
+                            ..Default::default()
+                        },
+                    );
+                    if spec.dn_plane_bytes > 0 {
+                        let qx = QuantVec {
+                            q16: q16_s,
+                            scales: sc_s,
+                        };
+                        let pl_s = pl_ptr.slice_mut(s * spec.dn_plane_bytes, spec.dn_plane_bytes);
+                        let _ = fill_nq4_planes(pl_s, &qx, spec.dn_bpr);
+                    }
+                }
+                let pos = dn_published.fetch_add(1, Ordering::Relaxed);
+                dn_ring[pos].store(s, Ordering::Release);
+            }
+        }
+
+        loop {
+            let ticket = dn_cursor.fetch_add(1, Ordering::Relaxed);
+            if ticket >= total_dn {
+                break;
+            }
+            let ring_pos = ticket / dn_chunks_per_slot;
+            let c = ticket % dn_chunks_per_slot;
+            let mut spins = 0u32;
+            let mut s = dn_ring[ring_pos].load(Ordering::Acquire);
+            while s == usize::MAX {
+                if spins < 64 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::yield_now();
+                }
+                s = dn_ring[ring_pos].load(Ordering::Acquire);
+            }
+            let r0 = c * dn_chunk_rows;
+            let len = (spec.dn_rows - r0).min(dn_chunk_rows);
+            // SAFETY: `Acquire` on `dn_ring[ring_pos]` synchronizes with the
+            // single `Release` store after slot `s`'s `down` activation buffers
+            // were populated (read-only from now on), and `(ring_pos, c)` maps
+            // injectively to a disjoint `[s * dn_rows + r0 .. + len]` slice.
+            unsafe {
+                let q16_s = q16_ptr.slice_ref(s * dn_n16, dn_n16);
+                let sc_s = sc_ptr.slice_ref(s * spec.dn_bpr, spec.dn_bpr);
+                let qx = QuantVec {
+                    q16: q16_s,
+                    scales: sc_s,
+                };
+                let planes = if spec.dn_plane_bytes > 0 {
+                    quant::nq4_planes_ref(
+                        pl_ptr.slice_ref(s * spec.dn_plane_bytes, spec.dn_plane_bytes),
+                        spec.dn_bpr,
+                    )
+                } else {
+                    None
+                };
+                let out_chunk = out_ptr.slice_mut(s * spec.dn_rows + r0, len);
+                slots[s].down.slice_rows(r0, spec.dn_bpr).matvec_prepared(
+                    out_chunk,
+                    spec.dn_bpr,
+                    &qx,
+                    spec.dn_cols,
+                    planes,
+                );
+            }
+        }
+
+        if let Some(t0) = started {
+            BATCH_WORKER_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    });
+}
+
+fn moe_spin_us() -> u64 {
+    static SPIN_US: OnceLock<u64> = OnceLock::new();
+    *SPIN_US.get_or_init(|| {
+        std::env::var("MANTLE_MOE_SPIN_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    })
+}
+
+struct MoeJobSlot {
+    invoke: unsafe fn(*const ()),
+    data: *const (),
+}
+
+// SAFETY: `invoke` and `data` point to a stack-pinned `F: Fn() + Sync` for the
+// duration of one synchronous `run_on_moe_pool` call; workers only read them
+// between `gen` Acquire and `done` Release.
+unsafe impl Send for MoeJobSlot {}
+unsafe impl Sync for MoeJobSlot {}
+
+struct MoeWorkerPool {
+    workers: usize,
+    run_lock: Mutex<()>,
+    generation: AtomicU64,
+    done: AtomicUsize,
+    parked: AtomicUsize,
+    job: AtomicPtr<MoeJobSlot>,
+    park_lock: Mutex<()>,
+    park_cv: Condvar,
+    spin_us: u64,
+}
+
+struct LeakedMoePool(&'static MoeWorkerPool);
+
+fn moe_pool(threads: usize) -> &'static MoeWorkerPool {
+    static POOL: OnceLock<LeakedMoePool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let spin_us = moe_spin_us();
+        let workers = threads.saturating_sub(1);
+        let pool = Box::leak(Box::new(MoeWorkerPool {
+            workers,
+            run_lock: Mutex::new(()),
+            generation: AtomicU64::new(0),
+            done: AtomicUsize::new(0),
+            parked: AtomicUsize::new(0),
+            job: AtomicPtr::new(std::ptr::null_mut()),
+            park_lock: Mutex::new(()),
+            park_cv: Condvar::new(),
+            spin_us,
+        }));
+        for id in 0..workers {
+            let p: &'static MoeWorkerPool = pool;
+            std::thread::Builder::new()
+                .name(format!("mantle-moe-{id}"))
+                .spawn(move || p.worker_loop())
+                .expect("spawn mantle-moe worker");
+        }
+        LeakedMoePool(pool)
+    })
+    .0
+}
+
+impl MoeWorkerPool {
+    fn worker_loop(&self) {
+        let mut my_gen = 0u64;
+        loop {
+            let mut cur_gen = self.generation.load(Ordering::Acquire);
+            if cur_gen == my_gen {
+                if self.spin_us > 0 {
+                    let start = Instant::now();
+                    let mut spins = 0u32;
+                    loop {
+                        cur_gen = self.generation.load(Ordering::Acquire);
+                        if cur_gen != my_gen {
+                            break;
+                        }
+                        std::hint::spin_loop();
+                        spins += 1;
+                        if spins.is_multiple_of(64)
+                            && start.elapsed().as_micros() as u64 >= self.spin_us
+                        {
+                            break;
+                        }
+                    }
+                }
+                if cur_gen == my_gen {
+                    self.parked.fetch_add(1, Ordering::SeqCst);
+                    let mut guard = self.park_lock.lock().expect("moe park lock");
+                    loop {
+                        cur_gen = self.generation.load(Ordering::Acquire);
+                        if cur_gen != my_gen {
+                            break;
+                        }
+                        guard = self.park_cv.wait(guard).expect("moe park wait");
+                    }
+                    drop(guard);
+                    self.parked.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            my_gen = cur_gen;
+            let slot = self.job.load(Ordering::Acquire);
+            if !slot.is_null() {
+                // SAFETY: `slot` points to a live `MoeJobSlot` on the caller's
+                // stack until `self.done` reaches `self.workers`.
+                unsafe {
+                    let s = &*slot;
+                    (s.invoke)(s.data);
+                }
+            }
+            self.done.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn run<F: Fn() + Sync>(&self, f: &F) {
+        if self.workers == 0 {
+            f();
+            return;
+        }
+        let _run_guard = self.run_lock.lock().expect("moe run lock");
+        unsafe fn call<F: Fn() + Sync>(ptr: *const ()) {
+            // SAFETY: `ptr` is `&F` valid for the synchronous `run` call.
+            unsafe { (&*(ptr.cast::<F>()))() }
+        }
+        let mut slot = MoeJobSlot {
+            invoke: call::<F>,
+            data: (f as *const F).cast(),
+        };
+        self.done.store(0, Ordering::Release);
+        self.job.store(&raw mut slot, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if self.parked.load(Ordering::SeqCst) > 0 {
+            let _guard = self.park_lock.lock().expect("moe park lock");
+            self.park_cv.notify_all();
+        }
+        f();
+        while self.done.load(Ordering::Acquire) < self.workers {
+            std::hint::spin_loop();
+        }
+        self.job.store(std::ptr::null_mut(), Ordering::Release);
+    }
+}
+
+fn run_on_moe_pool<F: Fn() + Sync>(threads: usize, f: F) {
+    if threads <= 1 {
+        f();
+        return;
+    }
+    if std::env::var_os("MANTLE_MOE_USE_RAYON").is_some() {
+        (0..threads).into_par_iter().for_each(|_| f());
+        return;
+    }
+    moe_pool(threads).run(&f);
 }
 
 fn quant_matvec_group_with<const N: usize, J: Send, M, F>(

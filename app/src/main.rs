@@ -441,6 +441,7 @@ impl<T: Borrow<Tokenizer>> GenEncoder for TokenizerDecoder<T> {
 }
 
 fn main() {
+    mantle_kernels::parallel::init();
     let matches = match Cli::command().try_get_matches() {
         Ok(matches) => matches,
         Err(err) => unknown_command_hint(err),

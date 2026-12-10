@@ -2778,6 +2778,7 @@ mod tests {
                 vision: None,
                 declared_towers: Vec::new(),
                 inkling_mtp: None,
+                qwen4_mtp: None,
             }
         };
 
