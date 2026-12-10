@@ -539,6 +539,27 @@ pub(super) struct SegmentGraphKey {
 
 const TOKEN_GRAPH_CAP: usize = 8;
 const SEGMENT_GRAPH_CAP: usize = 64;
+const DELTANET_GRAPH_CAP: usize = 128;
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct DeltaNetGraphKey {
+    recurrent_state: usize,
+    conv_state: usize,
+    norm: usize,
+    proj: usize,
+    x_quant: usize,
+    x_scale: usize,
+    bf16_act: usize,
+    qkv: usize,
+    a: usize,
+    b: usize,
+    z: usize,
+    conv: usize,
+    out: usize,
+    v: usize,
+    mode: Int8Decode,
+    ready: Option<usize>,
+}
 
 pub(super) struct GraphCache {
     enabled: bool,
@@ -550,6 +571,8 @@ pub(super) struct GraphCache {
     segment_enabled: bool,
     segment_warmed: HashSet<(usize, usize)>,
     segment_execs: HashMap<SegmentGraphKey, CudaGraphExec>,
+    deltanet_warmed: HashSet<usize>,
+    deltanet_execs: HashMap<DeltaNetGraphKey, CudaGraphExec>,
     stats: GraphStats,
 }
 
@@ -565,8 +588,43 @@ impl GraphCache {
             segment_enabled: enabled,
             segment_warmed: HashSet::new(),
             segment_execs: HashMap::new(),
+            deltanet_warmed: HashSet::new(),
+            deltanet_execs: HashMap::new(),
             stats: GraphStats::default(),
         }
+    }
+
+    fn run_delta_net<F>(
+        &mut self,
+        cuda: &Cuda,
+        key: DeltaNetGraphKey,
+        direct: F,
+    ) -> Result<(), DeviceError>
+    where
+        F: FnMut(&Cuda) -> Result<(), DeviceError>,
+    {
+        let layer_id = key.recurrent_state;
+        let warmed = self.deltanet_warmed.contains(&layer_id);
+        Self::capture_or_launch_stateful(
+            &mut self.enabled,
+            warmed,
+            || {
+                self.deltanet_warmed.insert(layer_id);
+            },
+            key,
+            &mut self.deltanet_execs,
+            |execs, key| execs.get(key),
+            |execs, key, exec| {
+                if execs.len() >= DELTANET_GRAPH_CAP {
+                    execs.clear();
+                }
+                execs.insert(key, exec);
+            },
+            &mut self.stats,
+            cuda,
+            "deltanet",
+            direct,
+        )
     }
 
     pub(super) fn segment_enabled(&self) -> bool {
@@ -5413,7 +5471,7 @@ fn run_decoder_layers_inner(
                 Cost::traffic(0),
                 "L{index} delta_net [1 row]"
             );
-            run_delta_net(
+            run_delta_net_graphed(
                 cuda,
                 blas,
                 scratch,
@@ -5421,6 +5479,7 @@ fn run_decoder_layers_inner(
                 rms_epsilon,
                 int8_decode,
                 attn_ready,
+                graphs.as_deref_mut(),
             )?;
         } else {
             let attention = layer
@@ -6439,6 +6498,46 @@ fn run_shortconv(
 /// Gated DeltaNet linear-attention block for one token step, mirroring
 /// `engine::forward::delta_net`.
 #[allow(clippy::too_many_arguments)]
+fn run_delta_net_graphed(
+    cuda: &Cuda,
+    blas: &Blas,
+    scratch: &mut Scratch,
+    dn: &mut DeviceDeltaNet,
+    eps: f32,
+    mode: Int8Decode,
+    ready: Option<usize>,
+    graphs: Option<&mut GraphCache>,
+) -> Result<(), DeviceError> {
+    let Some(graphs) = graphs else {
+        return run_delta_net(cuda, blas, scratch, dn, eps, mode, ready);
+    };
+    let delta = scratch
+        .delta
+        .as_ref()
+        .ok_or_else(|| unsupported("missing DeltaNet scratch buffers"))?;
+    let key = DeltaNetGraphKey {
+        recurrent_state: dn.recurrent_state.address(),
+        conv_state: dn.conv_state.address(),
+        norm: scratch.norm.address(),
+        proj: scratch.proj.address(),
+        x_quant: scratch.x_quant.address(),
+        x_scale: scratch.x_scale.address(),
+        bf16_act: scratch.bf16_act.address(),
+        qkv: delta.qkv.address(),
+        a: delta.a.address(),
+        b: delta.b.address(),
+        z: delta.z.address(),
+        conv: delta.conv.address(),
+        out: delta.out.address(),
+        v: delta.v.address(),
+        mode,
+        ready,
+    };
+    graphs.run_delta_net(cuda, key, |cuda| {
+        run_delta_net(cuda, blas, scratch, dn, eps, mode, ready)
+    })
+}
+
 fn run_delta_net(
     cuda: &Cuda,
     blas: &Blas,
@@ -6586,6 +6685,12 @@ fn run_delta_net(
     } else {
         1
     };
+    let o_ready = (mode == Int8Decode::Fast
+        && (dn.num_value_heads == 1 || dn.head_value_dim.is_multiple_of(32))
+        && dn.num_value_heads * dn.head_value_dim == dn.out_proj.cols
+        && quantised_width(&dn.out_proj) == Some(dn.out_proj.cols))
+    .then_some(dn.out_proj.cols);
+
     deltanet_prefill_batch(
         cuda,
         &mut dn.recurrent_state,
@@ -6606,11 +6711,6 @@ fn run_delta_net(
 
     // Write the normed, gated output into `delta.v` (dead after
     // `deltanet_recurrent`) so `out` and `y` remain distinct for `__restrict__`.
-    let o_ready = (mode == Int8Decode::Fast
-        && (dn.num_value_heads == 1 || dn.head_value_dim.is_multiple_of(32))
-        && dn.num_value_heads * dn.head_value_dim == dn.out_proj.cols
-        && quantised_width(&dn.out_proj) == Some(dn.out_proj.cols))
-    .then_some(dn.out_proj.cols);
     rmsnorm_gated_heads_quant(
         cuda,
         &mut delta.v,

@@ -1321,22 +1321,34 @@ static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t*
     recordProfileSplit(stream);
 
     if (!lo) {
-        // A wide tile amortises the weight unpack over more activation rows, but
-        // wastes the padding when a chunk is only a few rows. Chunks of up to 192
-        // rows take one 192-row tile, longer ones 128-row tiles.
+        // Select the smallest 32-multiple tile BN >= n (up to 192) to avoid
+        // excessive padding, register pressure, and 1-CTA/SM shared-memory
+        // limits on mid-size chunks (e.g. n=34, n=88).
         auto run = [&](auto bn) {
             constexpr int BN = decltype(bn)::value;
+            static bool carvedOutSingle = false;
+            if (!carvedOutSingle) {
+                (void)cudaFuncSetAttribute(
+                    reinterpret_cast<const void*>(quant_matmul_mma_hilo_kernel<WType, BN, false>),
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared);
+                carvedOutSingle = true;
+            }
             dim3 grid(static_cast<unsigned>((static_cast<size_t>(rows) + MMA_HL_BM - 1) / MMA_HL_BM),
                       static_cast<unsigned>((static_cast<size_t>(n) + BN - 1) / BN));
             quant_matmul_mma_hilo_kernel<WType, BN, false><<<grid, MMA_HL_THREADS, 0, stream>>>(
                 W, xq, xsc, nullptr, nullptr, y, rows, n, cols, blocksPerRow);
         };
-        if (n > MMA_Q8_ONE_TILE_ROWS) {
-            run(std::integral_constant<int, MMA_Q8_BN>{});
-        } else if (n > MMA_HL_BN) {
-            run(std::integral_constant<int, MMA_Q8_ONE_TILE_ROWS>{});
-        } else {
+        if (n <= 32) {
+            run(std::integral_constant<int, 32>{});
+        } else if (n <= MMA_HL_BN) {
             run(std::integral_constant<int, MMA_HL_BN>{});
+        } else if (n <= 96) {
+            run(std::integral_constant<int, 96>{});
+        } else if (n <= MMA_Q8_BN || n > MMA_Q8_ONE_TILE_ROWS) {
+            run(std::integral_constant<int, MMA_Q8_BN>{});
+        } else {
+            run(std::integral_constant<int, MMA_Q8_ONE_TILE_ROWS>{});
         }
     } else if (n <= 32) {
         dim3 grid(static_cast<unsigned>((static_cast<size_t>(rows) + MMA_HL_BM - 1) / MMA_HL_BM),

@@ -2484,6 +2484,64 @@ pub fn small_bf16_matvec2_f32(
     )
 }
 
+/// Fused two-segment `y0[n, rows0] = x[n, cols] * W0^T`, `y1[n, rows1] = x[n, cols] * W1^T`
+/// for small BF16 matrices sharing one F32 batched activation input.
+#[allow(clippy::too_many_arguments)]
+pub fn small_bf16_matmul2_f32(
+    cuda: &Cuda,
+    w0: &DeviceBuffer,
+    y0: &mut DeviceBuffer,
+    rows0: usize,
+    w1: &DeviceBuffer,
+    y1: &mut DeviceBuffer,
+    rows1: usize,
+    x: &DeviceBuffer,
+    n: usize,
+    cols: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaSmallBf16MatMul2F32";
+    require_dtype(OP, w0, DType::BF16, "w0")?;
+    require_dtype(OP, w1, DType::BF16, "w1")?;
+    let n0 = rows0
+        .checked_mul(cols)
+        .ok_or_else(|| CudaError::invalid(OP, "rows0 * cols overflows usize"))?;
+    let n1 = rows1
+        .checked_mul(cols)
+        .ok_or_else(|| CudaError::invalid(OP, "rows1 * cols overflows usize"))?;
+    let x_elems = n
+        .checked_mul(cols)
+        .ok_or_else(|| CudaError::invalid(OP, "n * cols overflows usize"))?;
+    let y0_elems = n
+        .checked_mul(rows0)
+        .ok_or_else(|| CudaError::invalid(OP, "n * rows0 overflows usize"))?;
+    let y1_elems = n
+        .checked_mul(rows1)
+        .ok_or_else(|| CudaError::invalid(OP, "n * rows1 overflows usize"))?;
+    require(OP, w0, n0, "w0")?;
+    require(OP, w1, n1, "w1")?;
+    require(OP, x, x_elems, "x")?;
+    require(OP, y0, y0_elems, "y0")?;
+    require(OP, y1, y1_elems, "y1")?;
+    // SAFETY: weight, activation, and output buffers cover their checked shapes and stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaSmallBf16MatMul2F32(
+                w0.typed_ptr(DType::BF16, OP)?.cast_const().cast(),
+                y0.f32_ptr(OP)?,
+                dim(OP, "rows0", rows0)?,
+                w1.typed_ptr(DType::BF16, OP)?.cast_const().cast(),
+                y1.f32_ptr(OP)?,
+                dim(OP, "rows1", rows1)?,
+                x.f32_const(OP)?,
+                dim(OP, "n", n)?,
+                dim(OP, "cols", cols)?,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3981,6 +4039,79 @@ mod tests {
                 .sum();
             assert!((got0[r] - want0).abs() <= 1e-3);
             assert!((got1[r] - want1).abs() <= 1e-3);
+        }
+    }
+
+    #[test]
+    fn small_bf16_matmul2_matches_reference() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let f32_to_bf16_bits = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+        let bf16_to_f32 = |b: u16| -> f32 { f32::from_bits(u32::from(b) << 16) };
+
+        for (r0, r1, n, cols) in [(32, 32, 34, 2048), (5, 7, 11, 131), (32, 32, 88, 2048)] {
+            let w0_bits: Vec<u16> = (0..r0 * cols)
+                .map(|i| f32_to_bf16_bits(((i * 7 % 31) as f32 - 15.0) * 0.03125))
+                .collect();
+            let w1_bits: Vec<u16> = (0..r1 * cols)
+                .map(|i| f32_to_bf16_bits(((i * 11 % 29) as f32 - 14.0) * 0.03125))
+                .collect();
+            let x: Vec<f32> = (0..n * cols)
+                .map(|i| ((i * 13 % 23) as f32 - 11.0) * 0.05)
+                .collect();
+
+            let d_w0 = cuda.alloc_bf16(w0_bits.len()).expect("w0");
+            let d_w1 = cuda.alloc_bf16(w1_bits.len()).expect("w1");
+            d_w0.upload_bytes(
+                &cuda,
+                &w0_bits
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .expect("up w0");
+            d_w1.upload_bytes(
+                &cuda,
+                &w1_bits
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .expect("up w1");
+            let d_x = cuda.alloc_from(&x).expect("x");
+            let mut d_y0 = cuda.alloc_f32(n * r0).expect("y0");
+            let mut d_y1 = cuda.alloc_f32(n * r1).expect("y1");
+
+            small_bf16_matmul2_f32(
+                &cuda, &d_w0, &mut d_y0, r0, &d_w1, &mut d_y1, r1, &d_x, n, cols,
+            )
+            .expect("matmul2");
+
+            let got0 = download(&cuda, &d_y0, n * r0);
+            let got1 = download(&cuda, &d_y1, n * r1);
+            for t in 0..n {
+                for r in 0..r0 {
+                    let want0: f32 = (0..cols)
+                        .map(|c| bf16_to_f32(w0_bits[r * cols + c]) * x[t * cols + c])
+                        .sum();
+                    assert!(
+                        (got0[t * r0 + r] - want0).abs() <= 1e-3,
+                        "r0={r0} n={n} cols={cols} t={t} r={r}: {} vs {want0}",
+                        got0[t * r0 + r]
+                    );
+                }
+                for r in 0..r1 {
+                    let want1: f32 = (0..cols)
+                        .map(|c| bf16_to_f32(w1_bits[r * cols + c]) * x[t * cols + c])
+                        .sum();
+                    assert!(
+                        (got1[t * r1 + r] - want1).abs() <= 1e-3,
+                        "r1={r1} n={n} cols={cols} t={t} r={r}: {} vs {want1}",
+                        got1[t * r1 + r]
+                    );
+                }
+            }
         }
     }
 }

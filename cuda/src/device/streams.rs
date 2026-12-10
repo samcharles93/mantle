@@ -11,7 +11,7 @@ use super::{
     attention_chunk_counts, attention_would_overflow_ring, attn_quantised_width,
     check_weight_shape, ffn_quantised_width, host_embedding_row, lm_head_quantised_width,
     matvec_selected, matvec_selected_ready, quantised_width, require_device_embedding,
-    require_device_weight, run_attention, run_delta_net, run_ffn, run_shortconv, shape,
+    require_device_weight, run_attention, run_delta_net_graphed, run_ffn, run_shortconv, shape,
     try_dp4a_group, unsupported, upload_values, upload_weight,
 };
 use crate::nvtx::{self, nvtx_range};
@@ -1128,7 +1128,7 @@ fn run_stream_layer_range(
                 Cost::traffic(0),
                 "L{index} delta_net [1 row]"
             );
-            run_delta_net(
+            run_delta_net_graphed(
                 cuda,
                 blas,
                 scratch,
@@ -1136,6 +1136,7 @@ fn run_stream_layer_range(
                 rms_epsilon,
                 int8_decode,
                 attn_ready,
+                graphs.as_deref_mut(),
             )?;
         } else {
             let attention = layer

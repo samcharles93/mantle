@@ -71,27 +71,57 @@ fn main() {
     let arch_flags = arch_flags(&nvcc);
     let host_flags = host_flags(&nvcc);
 
-    let mut objects = Vec::with_capacity(KERNELS.len());
-    for kernel in KERNELS {
-        let source = kernel_dir.join(format!("{kernel}.cu"));
-        let object = out_dir.join(format!("{kernel}.o"));
-        let mut command = Command::new(&nvcc);
-        command
-            .arg("-O3")
-            .arg("-lineinfo")
-            // Rust links a PIE, and a non-PIC object cannot be linked into one.
-            .arg("-Xcompiler")
-            .arg("-fPIC")
-            .args(&host_flags)
-            .args(&arch_flags)
-            .arg(format!("-I{}", kernel_dir.display()))
-            .arg("-c")
-            .arg(&source)
-            .arg("-o")
-            .arg(&object);
-        run(&mut command, &format!("nvcc ({kernel}.cu)"));
-        objects.push(object);
-    }
+    let jobs = env::var("NUM_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(4)
+                .min(8)
+        });
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let workers = jobs.min(KERNELS.len()).max(1);
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&kernel) = KERNELS.get(idx) else {
+                        break;
+                    };
+                    let source = kernel_dir.join(format!("{kernel}.cu"));
+                    let object = out_dir.join(format!("{kernel}.o"));
+                    let mut command = Command::new(&nvcc);
+                    command
+                        .arg("-O3")
+                        .arg("-lineinfo")
+                        // Rust links a PIE, and a non-PIC object cannot be linked into one.
+                        .arg("-Xcompiler")
+                        .arg("-fPIC")
+                        .args(&host_flags)
+                        .args(&arch_flags)
+                        .arg(format!("-I{}", kernel_dir.display()))
+                        .arg("-c")
+                        .arg(&source)
+                        .arg("-o")
+                        .arg(&object);
+                    run(&mut command, &format!("nvcc ({kernel}.cu)"));
+                }
+            }));
+        }
+        for handle in handles {
+            if let Err(err) = handle.join() {
+                std::panic::resume_unwind(err);
+            }
+        }
+    });
+    let objects: Vec<PathBuf> = KERNELS
+        .iter()
+        .map(|kernel| out_dir.join(format!("{kernel}.o")))
+        .collect();
 
     let archive = out_dir.join("libmantle_cuda_kernels.a");
     let mut ar = Command::new("ar");
