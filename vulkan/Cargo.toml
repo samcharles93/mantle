@@ -11,3 +11,9 @@ name = "mantle_vulkan"
 [dependencies]
 # Dynamic Vulkan 1.3 loader (`libvulkan.so` on Linux/Android); no link-time SDK needed.
 ash = "0.38"
+# The activation quantiser and the `k4` payload layout the shader mirrors.
+mantle-kernels = { path = "../kernels" }
+
+[dev-dependencies]
+# Building a `k4` fixture payload and the CPU reference matvec.
+mcf = { path = "../mcf" }

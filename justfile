@@ -125,6 +125,11 @@ lint:
     cargo clippy --release --all-targets -- -D warnings
     cargo clippy --release --all-targets --manifest-path cuda/Cargo.toml -- -D warnings
 
+# The Vulkan crate sits outside the workspace, so lint and test it by manifest
+check-vulkan:
+    cargo clippy --manifest-path vulkan/Cargo.toml --all-targets -- -D warnings
+    cargo test --manifest-path vulkan/Cargo.toml
+
 # Crate dependency direction, from `cargo metadata`
 check-layering:
     python3 scripts/check_layering.py

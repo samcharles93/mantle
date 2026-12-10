@@ -542,6 +542,105 @@ pub fn build_packed4x8(w: &QuantMat<'_>) -> Result<BuiltPacked4x8, String> {
     })
 }
 
+/// A `k4` payload laid out block-major for a GPU kernel: the same nibble bytes
+/// and scales, restrided so every row's 16 packed bytes for one block sit next
+/// to each other and a workgroup of rows reads one contiguous run per block.
+#[derive(Clone, Debug)]
+pub struct BuiltPacked4BlockMajor {
+    /// `[block][row][16]` packed signed nibbles, rows in matrix order.
+    pub data: Vec<u8>,
+    /// `[block][row]` sub-scale as the `u6` value widened to f32, which is
+    /// exact and keeps every buffer word-aligned for the kernel.
+    pub subs: Vec<f32>,
+    /// `[superblock][row]` super-scale, already divided by 32 as the kernels do.
+    pub supers: Vec<f32>,
+    pub rows: usize,
+    pub blocks_per_row: usize,
+}
+
+/// Repacks a `k4` payload into [`BuiltPacked4BlockMajor`].
+///
+/// Nothing is decoded: the nibble and sub-scale bytes are copied and only their
+/// strides change, so a kernel folding this layout folds exactly the values,
+/// and in exactly the block order, that `matvec_packed4` folds.
+pub fn build_packed4_block_major(w: &QuantMat<'_>) -> Result<BuiltPacked4BlockMajor, String> {
+    if w.dtype != DType::K4 {
+        return Err(
+            "repack block-major: k4 only, the other packed dtypes have no sub-scales".into(),
+        );
+    }
+    if w.cols == 0 || !w.cols.is_multiple_of(32) {
+        return Err("repack block-major: columns must be whole 32-element blocks".into());
+    }
+    let layout = quant_layout(w.rows, w.cols, w.dtype, w.raw.len())?;
+    if layout.family != Family::K {
+        return Err("repack block-major: payload is not a k-family layout".into());
+    }
+    let blocks = layout.blocks_per_row;
+    let sbpr = blocks.div_ceil(8);
+    let rows = w.rows;
+    let data_bytes = rows
+        .checked_mul(blocks)
+        .and_then(|v| v.checked_mul(16))
+        .ok_or_else(|| "repack block-major: data size overflow".to_string())?;
+    let scales_end = layout
+        .scale_off
+        .checked_add(layout.scale_count.checked_mul(2).ok_or("overflow")?)
+        .ok_or("overflow")?;
+    let subs_end = layout
+        .sub_scale_off
+        .checked_add(layout.sub_scale_count)
+        .ok_or("overflow")?;
+    let src_data = w
+        .raw
+        .get(layout.data_off..layout.data_off.saturating_add(layout.data_bytes))
+        .ok_or("repack block-major: data region out of bounds")?;
+    let src_scales = w
+        .raw
+        .get(layout.scale_off..scales_end)
+        .ok_or("repack block-major: scale region out of bounds")?;
+    let src_subs = w
+        .raw
+        .get(layout.sub_scale_off..subs_end)
+        .ok_or("repack block-major: sub-scale region out of bounds")?;
+    if src_data.len() < data_bytes
+        || src_subs.len() < rows * blocks
+        || src_scales.len() < rows * sbpr * 2
+    {
+        return Err("repack block-major: payload shorter than the shape needs".into());
+    }
+
+    let mut data = vec![0u8; data_bytes];
+    for b in 0..blocks {
+        for r in 0..rows {
+            let src = (r * blocks + b) * 16;
+            let dst = (b * rows + r) * 16;
+            data[dst..dst + 16].copy_from_slice(&src_data[src..src + 16]);
+        }
+    }
+    let mut subs = vec![0.0f32; rows * blocks];
+    for b in 0..blocks {
+        for r in 0..rows {
+            subs[b * rows + r] = f32::from(src_subs[r * blocks + b] & 0x3F);
+        }
+    }
+    let mut supers = vec![0.0f32; rows * sbpr];
+    for sb in 0..sbpr {
+        for r in 0..rows {
+            let off = (r * sbpr + sb) * 2;
+            let bits = u16::from_le_bytes([src_scales[off], src_scales[off + 1]]);
+            supers[sb * rows + r] = fp16_to_f32(bits) * (1.0 / 32.0);
+        }
+    }
+    Ok(BuiltPacked4BlockMajor {
+        data,
+        subs,
+        supers,
+        rows,
+        blocks_per_row: blocks,
+    })
+}
+
 fn packed4x8_valid(w: &QuantMat<'_>, p: &Packed4x8Ref<'_>) -> bool {
     if p.groups == 0 || p.blocks_per_row == 0 || w.rows == 0 || w.cols == 0 {
         return false;
@@ -4387,5 +4486,77 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod block_major_tests {
+    use super::*;
+
+    /// The repack is a stride change: every nibble byte, sub-scale and
+    /// super-scale in the block-major buffers must be the value the payload
+    /// holds for that (block, row), read back out of the row-major source.
+    #[test]
+    fn block_major_repack_moves_every_value_without_touching_it() {
+        let (rows, cols) = (24usize, 5 * BLOCK);
+        let size = mcf::quant_payload_size(&[rows as u64, cols as u64], DType::K4).expect("k4 size")
+            as usize;
+        let layout = quant_layout(rows, cols, DType::K4, size).expect("k4 layout");
+        let mut raw = vec![0u8; size];
+        for sb in 0..layout.scale_count {
+            let off = layout.scale_off + sb * 2;
+            raw[off..off + 2].copy_from_slice(&(0x3800u16 + (sb as u16 % 0x400)).to_le_bytes());
+        }
+        for b in 0..layout.sub_scale_count {
+            raw[layout.sub_scale_off + b] = 1 + (b * 29 % 63) as u8;
+        }
+        for (i, byte) in raw[layout.data_off..].iter_mut().enumerate() {
+            *byte = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes()[3];
+        }
+        let w = QuantMat {
+            rows,
+            cols,
+            dtype: DType::K4,
+            raw: &raw,
+            cache: None,
+            packed4x8: None,
+        };
+
+        let m = build_packed4_block_major(&w).expect("repack");
+        let blocks = layout.blocks_per_row;
+        let sbpr = blocks.div_ceil(8);
+        assert_eq!(m.rows, rows);
+        assert_eq!(m.blocks_per_row, blocks);
+
+        let row_len = blocks * 16;
+        for b in 0..blocks {
+            let sb = b / 8;
+            for r in 0..rows {
+                let src = &raw[layout.data_off + r * row_len + b * 16..][..16];
+                let dst = &m.data[(b * rows + r) * 16..][..16];
+                assert_eq!(src, dst, "nibbles block {b} row {r}");
+                let sub = raw[layout.sub_scale_off + r * blocks + b] & 0x3F;
+                assert_eq!(
+                    m.subs[b * rows + r],
+                    f32::from(sub),
+                    "sub block {b} row {r}"
+                );
+                let off = layout.scale_off + (r * sbpr + sb) * 2;
+                let bits = u16::from_le_bytes([raw[off], raw[off + 1]]);
+                let want = fp16_to_f32(bits) * (1.0 / 32.0);
+                assert_eq!(
+                    m.supers[sb * rows + r].to_bits(),
+                    want.to_bits(),
+                    "super {sb} row {r}"
+                );
+            }
+        }
+
+        // Only a k-family payload has the two scales this layout carries.
+        let not_k4 = QuantMat {
+            dtype: DType::Q8,
+            ..w
+        };
+        assert!(build_packed4_block_major(&not_k4).is_err());
     }
 }

@@ -1,0 +1,97 @@
+#version 450
+
+// One invocation per output row. Every invocation walks the whole row, so the
+// block fold order matches the CPU `matvec_packed4` kernel and the results come
+// out bit-identical: integer block dots are exact, so the only rounding is the
+// per-block and per-superblock scale fold, which stays in the same order.
+//
+// The weight buffer is block-major (`[block][row][16]`), so the 64 rows of a
+// workgroup read one contiguous 1 KiB run per block step.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint blocks;
+    uint super_blocks;
+} params;
+
+// Packed signed 4-bit weights, `[block][row][16]` bytes as uints.
+layout(std430, binding = 0) readonly buffer Weights {
+    uint w[];
+};
+
+// Sub-scale per `[block][row]`, the `u6` value widened to f32.
+layout(std430, binding = 1) readonly buffer Subs {
+    float subs[];
+};
+
+// Super-scale per `[superblock][row]`, already divided by 32.
+layout(std430, binding = 2) readonly buffer Supers {
+    float supers[];
+};
+
+// Pair-ordered int8 activations, `[block][32]` bytes as uints: the even half
+// then the odd half of the block.
+layout(std430, binding = 3) readonly buffer Act {
+    uint xq[];
+};
+
+// Activation scale per `[block]`.
+layout(std430, binding = 4) readonly buffer ActScales {
+    float xscales[];
+};
+
+layout(std430, binding = 5) writeonly buffer Out {
+    float dst[];
+};
+
+// Sign-extend the low four bits of `v`.
+int nibble_low(uint v) {
+    int b = int(v & 0xFu);
+    return (b << 28) >> 28;
+}
+
+// Sign-extend the high four bits of `v`.
+int nibble_high(uint v) {
+    int b = int((v >> 4) & 0xFu);
+    return (b << 28) >> 28;
+}
+
+// Sign-extend one byte of `v`.
+int signed_byte(uint v, uint byte_index) {
+    int b = int((v >> (8u * byte_index)) & 0xFFu);
+    return (b << 24) >> 24;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    if (row >= params.rows) {
+        return;
+    }
+    uint blocks = params.blocks;
+
+    float acc = 0.0;
+    for (uint sb = 0; sb < params.super_blocks; sb++) {
+        uint b0 = sb * 8u;
+        uint b_end = min(b0 + 8u, blocks);
+        float s = 0.0;
+        for (uint b = b0; b < b_end; b++) {
+            uint wbase = (b * params.rows + row) * 4u;
+            uint qbase = b * 8u;
+            int dot = 0;
+            for (uint i = 0; i < 4u; i++) {
+                uint packed = w[wbase + i];
+                uint even = xq[qbase + i];
+                uint odd = xq[qbase + 4u + i];
+                for (uint k = 0; k < 4u; k++) {
+                    dot += nibble_low(packed >> (8u * k)) * signed_byte(even, k);
+                    dot += nibble_high(packed >> (8u * k)) * signed_byte(odd, k);
+                }
+            }
+            float u = subs[b * params.rows + row];
+            s = fma(float(dot) * u, xscales[b], s);
+        }
+        acc = fma(s, supers[sb * params.rows + row], acc);
+    }
+    dst[row] = acc;
+}
