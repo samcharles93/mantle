@@ -227,7 +227,7 @@ pub fn rmsnorm_batched_pair(
 fn launch_rmsnorm_gated(
     op: &'static str,
     cuda: &Cuda,
-    out: &mut DeviceBuffer,
+    out: Option<&mut DeviceBuffer>,
     y: &DeviceBuffer,
     z: &DeviceBuffer,
     weight: &DeviceBuffer,
@@ -244,13 +244,31 @@ fn launch_rmsnorm_gated(
             format!("multi-head quant requires head_dim divisible by 32, got {head_dim}"),
         ));
     }
+    if out.is_none() && !norm_before_gate {
+        return Err(CudaError::invalid(
+            op,
+            "norm_before_gate=false requires a non-null out buffer",
+        ));
+    }
     let total = head_dim
         .checked_mul(n_heads)
         .ok_or_else(|| CudaError::invalid(op, "head_dim * n_heads overflows"))?;
+    let has_quant = quant.is_some();
     let (xq_ptr, xs_ptr, _) = quant_target_ptrs(op, quant, Some(total))?;
     let head_cuda = dim(op, "head_dim", head_dim)?;
     let heads_cuda = dim(op, "n_heads", n_heads)?;
-    let out_ptr = out.f32_ptr(op)?;
+    let out_ptr = match out {
+        Some(buf) => buf.f32_ptr(op)?,
+        None => {
+            if !has_quant {
+                return Err(CudaError::invalid(
+                    op,
+                    "either out or quant target must be provided",
+                ));
+            }
+            std::ptr::null_mut()
+        }
+    };
     let y_ptr = y.f32_const(op)?;
     let z_ptr = z.f32_const(op)?;
     let weight_ptr = weight.f32_const(op)?;
@@ -297,7 +315,7 @@ pub fn rmsnorm_gated(
     launch_rmsnorm_gated(
         OP,
         cuda,
-        out,
+        Some(out),
         y,
         z,
         weight,
@@ -357,11 +375,43 @@ pub fn rmsnorm_gated_heads_quant(
     sigmoid_gate: bool,
     quant: Option<QuantTarget<'_>>,
 ) -> Result<(), CudaError> {
+    rmsnorm_gated_heads_quant_opt(
+        cuda,
+        Some(out),
+        y,
+        z,
+        weight,
+        eps,
+        head_dim,
+        n_heads,
+        norm_before_gate,
+        sigmoid_gate,
+        quant,
+    )
+}
+
+/// Per-head fused RMSNorm with gate, writing f32 output when `out` is `Some`
+/// and/or quantizing the flattened output row into `(xq, xs)` blocks of 32.
+pub fn rmsnorm_gated_heads_quant_opt(
+    cuda: &Cuda,
+    out: Option<&mut DeviceBuffer>,
+    y: &DeviceBuffer,
+    z: &DeviceBuffer,
+    weight: &DeviceBuffer,
+    eps: f32,
+    head_dim: usize,
+    n_heads: usize,
+    norm_before_gate: bool,
+    sigmoid_gate: bool,
+    quant: Option<QuantTarget<'_>>,
+) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaRMSNormGatedHeadsQuantF32";
     let total = head_dim
         .checked_mul(n_heads)
         .ok_or_else(|| CudaError::invalid(OP, "head_dim * n_heads overflows"))?;
-    out.require_len(total, OP)?;
+    if let Some(buf) = out.as_deref() {
+        buf.require_len(total, OP)?;
+    }
     y.require_len(total, OP)?;
     z.require_len(total, OP)?;
     weight.require_len(head_dim, OP)?;

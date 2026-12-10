@@ -46,7 +46,7 @@ __global__ void rmsnorm_gated_f32_kernel(
     float eps,
     int n) {
     const size_t head_offset = (size_t)blockIdx.x * (size_t)n;
-    out += head_offset;
+    if (out != nullptr) out += head_offset;
     y += head_offset;
     z += head_offset;
 
@@ -86,7 +86,9 @@ __global__ void rmsnorm_gated_f32_kernel(
             } else {
                 val = out[i] * scale * weight[i];
             }
-            out[i] = val;
+            if (out != nullptr) {
+                out[i] = val;
+            }
         }
         if (xq != nullptr) {
             size_t warp_base = base + (size_t)(tid & ~31);
@@ -116,6 +118,9 @@ int mantleCudaRMSNormGatedHeadsQuantF32(
     cudaStream_t stream) {
     if (head_dim <= 0 || n_heads <= 0) {
         return cudaSuccess;
+    }
+    if ((!out && !xq) || (!norm_before_gate && !out)) {
+        return cudaErrorInvalidValue;
     }
     if (xq && (!xs || (n_heads > 1 && (head_dim % 32) != 0))) {
         return cudaErrorInvalidValue;

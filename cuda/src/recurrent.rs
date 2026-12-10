@@ -3,6 +3,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use crate::ffi;
+use crate::fused::{QuantTarget, quant_target_ptrs};
 use crate::{Cuda, CudaError, DeviceBuffer, check, count, dim};
 
 fn require(
@@ -676,6 +677,242 @@ pub fn deltanet_prefill_batch(
                 n_value_cuda,
                 n_key_cuda,
                 group_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Tensor-core chunked WY DeltaNet prefill for `head_key_dim == 128` and
+/// `head_value_dim == 128`. Reuses caller scratch `work_qkv` (`n * conv_dim`
+/// `f32` slots) and `work_meta` (`ceil(n / 16) * n_value_heads * 576` `f32` slots).
+#[allow(clippy::too_many_arguments)]
+pub fn deltanet_prefill_chunked(
+    cuda: &Cuda,
+    state: &mut DeviceBuffer,
+    conv_out: &DeviceBuffer,
+    a_log: &DeviceBuffer,
+    delta_a: &DeviceBuffer,
+    delta_b: &DeviceBuffer,
+    dt_bias: &DeviceBuffer,
+    work_qkv: &mut DeviceBuffer,
+    work_meta: &mut DeviceBuffer,
+    out: &mut DeviceBuffer,
+    scale: f32,
+    n: usize,
+    head_key_dim: usize,
+    head_value_dim: usize,
+    n_value_heads: usize,
+    n_key_heads: usize,
+    group_size: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaDeltaNetPrefillChunked128F32";
+    const PIECE: usize = 16;
+    const META_STRIDE_F32: usize = 576;
+    if head_key_dim != 128 || head_value_dim != 128 {
+        return Err(CudaError::invalid(
+            OP,
+            format!("specialized for 128x128 heads, got {head_key_dim}x{head_value_dim}"),
+        ));
+    }
+    if n == 0 || group_size == 0 || n_value_heads == 0 || n_key_heads == 0 {
+        return Err(CudaError::invalid(
+            OP,
+            "n, head counts and group_size must be greater than zero",
+        ));
+    }
+    let key_dim = n_key_heads
+        .checked_mul(head_key_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "key_dim overflows"))?;
+    let value_dim = n_value_heads
+        .checked_mul(head_value_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "value_dim overflows"))?;
+    let conv_dim = key_dim
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(value_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "conv_dim overflows"))?;
+    let state_elems = value_dim
+        .checked_mul(head_key_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "state shape overflows"))?;
+    let conv_elems = n
+        .checked_mul(conv_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "n * conv_dim overflows"))?;
+    let v_elems = n
+        .checked_mul(value_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "n * value_dim overflows"))?;
+    let gate_elems = n
+        .checked_mul(n_value_heads)
+        .ok_or_else(|| CudaError::invalid(OP, "n * n_value_heads overflows"))?;
+    let n_pieces = n.div_ceil(PIECE);
+    let meta_elems = n_pieces
+        .checked_mul(n_value_heads)
+        .and_then(|v| v.checked_mul(META_STRIDE_F32))
+        .ok_or_else(|| CudaError::invalid(OP, "work_meta overflows"))?;
+    require(OP, state, state_elems, "state")?;
+    require(OP, conv_out, conv_elems, "conv_out")?;
+    require(OP, a_log, n_value_heads, "a_log")?;
+    require(OP, dt_bias, n_value_heads, "dt_bias")?;
+    require(OP, delta_a, gate_elems, "delta_a")?;
+    require(OP, delta_b, gate_elems, "delta_b")?;
+    require(OP, work_qkv, conv_elems, "work_qkv")?;
+    require(OP, work_meta, meta_elems, "work_meta")?;
+    require(OP, out, v_elems, "out")?;
+
+    let n_cuda = dim(OP, "n", n)?;
+    let key_dim_cuda = dim(OP, "head_key_dim", head_key_dim)?;
+    let value_dim_cuda = dim(OP, "head_value_dim", head_value_dim)?;
+    let n_value_cuda = dim(OP, "n_value_heads", n_value_heads)?;
+    let n_key_cuda = dim(OP, "n_key_heads", n_key_heads)?;
+    let group_cuda = dim(OP, "group_size", group_size)?;
+    let state_ptr = state.f32_ptr(OP)?;
+    let conv_ptr = conv_out.f32_const(OP)?;
+    let a_ptr = a_log.f32_const(OP)?;
+    let da_ptr = delta_a.f32_const(OP)?;
+    let db_ptr = delta_b.f32_const(OP)?;
+    let dt_ptr = dt_bias.f32_const(OP)?;
+    let wqkv_ptr = work_qkv.f32_ptr(OP)?;
+    let wmeta_ptr = work_meta.f32_ptr(OP)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    // SAFETY: all buffers cover their documented batched shapes on a live stream.
+    check(
+        unsafe {
+            ffi::mantleCudaDeltaNetPrefillChunked128F32(
+                state_ptr,
+                conv_ptr,
+                a_ptr,
+                da_ptr,
+                db_ptr,
+                dt_ptr,
+                wqkv_ptr,
+                wmeta_ptr,
+                out_ptr,
+                scale,
+                n_cuda,
+                key_dim_cuda,
+                value_dim_cuda,
+                n_value_cuda,
+                n_key_cuda,
+                group_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Fused single-step (`n = 1`) DeltaNet recurrence + per-head RMSNorm-gated +
+/// optional int8 block quantization for `head_key_dim == 128` and
+/// `head_value_dim == 128`.
+#[allow(clippy::too_many_arguments)]
+pub fn deltanet_step_gated_quant(
+    cuda: &Cuda,
+    state: &mut DeviceBuffer,
+    conv_out: &DeviceBuffer,
+    a_log: &DeviceBuffer,
+    delta_a: &DeviceBuffer,
+    delta_b: &DeviceBuffer,
+    dt_bias: &DeviceBuffer,
+    z: &DeviceBuffer,
+    norm_weight: &DeviceBuffer,
+    out_f32: Option<&mut DeviceBuffer>,
+    quant: Option<QuantTarget<'_>>,
+    scale: f32,
+    eps: f32,
+    head_key_dim: usize,
+    head_value_dim: usize,
+    n_value_heads: usize,
+    n_key_heads: usize,
+    group_size: usize,
+    norm_before_gate: bool,
+    sigmoid_gate: bool,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaDeltaNetStepGatedQuantF32";
+    if head_key_dim != 128 || head_value_dim != 128 {
+        return Err(CudaError::invalid(
+            OP,
+            format!("specialized for 128x128 heads, got {head_key_dim}x{head_value_dim}"),
+        ));
+    }
+    if group_size == 0 || n_value_heads == 0 || n_key_heads == 0 {
+        return Err(CudaError::invalid(
+            OP,
+            "head counts and group_size must be greater than zero",
+        ));
+    }
+    let key_dim = n_key_heads
+        .checked_mul(head_key_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "key_dim overflows"))?;
+    let value_dim = n_value_heads
+        .checked_mul(head_value_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "value_dim overflows"))?;
+    let conv_dim = key_dim
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(value_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "conv_dim overflows"))?;
+    let state_elems = value_dim
+        .checked_mul(head_key_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "state shape overflows"))?;
+    require(OP, state, state_elems, "state")?;
+    require(OP, conv_out, conv_dim, "conv_out")?;
+    require(OP, a_log, n_value_heads, "a_log")?;
+    require(OP, dt_bias, n_value_heads, "dt_bias")?;
+    require(OP, delta_a, n_value_heads, "delta_a")?;
+    require(OP, delta_b, n_value_heads, "delta_b")?;
+    require(OP, z, value_dim, "z")?;
+    require(OP, norm_weight, head_value_dim, "norm_weight")?;
+    let out_ptr = if let Some(buf) = out_f32 {
+        require(OP, buf, value_dim, "out_f32")?;
+        buf.f32_ptr(OP)?
+    } else {
+        std::ptr::null_mut()
+    };
+    let has_quant = quant.is_some();
+    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(OP, quant, Some(value_dim))?;
+    if out_ptr.is_null() && !has_quant {
+        return Err(CudaError::invalid(
+            OP,
+            "either out_f32 or quant target must be provided",
+        ));
+    }
+    let key_dim_cuda = dim(OP, "head_key_dim", head_key_dim)?;
+    let value_dim_cuda = dim(OP, "head_value_dim", head_value_dim)?;
+    let n_value_cuda = dim(OP, "n_value_heads", n_value_heads)?;
+    let n_key_cuda = dim(OP, "n_key_heads", n_key_heads)?;
+    let group_cuda = dim(OP, "group_size", group_size)?;
+    let state_ptr = state.f32_ptr(OP)?;
+    let conv_ptr = conv_out.f32_const(OP)?;
+    let a_ptr = a_log.f32_const(OP)?;
+    let da_ptr = delta_a.f32_const(OP)?;
+    let db_ptr = delta_b.f32_const(OP)?;
+    let dt_ptr = dt_bias.f32_const(OP)?;
+    let z_ptr = z.f32_const(OP)?;
+    let nw_ptr = norm_weight.f32_const(OP)?;
+    // SAFETY: all buffers cover their documented shapes and any non-null output
+    // / quant pointers cover `value_dim` elements on a live stream.
+    check(
+        unsafe {
+            ffi::mantleCudaDeltaNetStepGatedQuantF32(
+                state_ptr,
+                conv_ptr,
+                a_ptr,
+                da_ptr,
+                db_ptr,
+                dt_ptr,
+                z_ptr,
+                nw_ptr,
+                out_ptr,
+                xq_ptr,
+                xs_ptr,
+                scale,
+                eps,
+                key_dim_cuda,
+                value_dim_cuda,
+                n_value_cuda,
+                n_key_cuda,
+                group_cuda,
+                i32::from(norm_before_gate),
+                i32::from(sigmoid_gate),
                 cuda.stream,
             )
         },
@@ -1665,5 +1902,342 @@ mod tests {
         let mut b_all = vec![0.0f32; 2 * channels];
         d_boundary.download(&cuda, &mut b_all).expect("dl ball");
         assert!(max_abs_diff(&b_all[channels..], &base_v) < 1e-6);
+    }
+
+    #[test]
+    fn deltanet_step_gated_quant_matches_unfused() {
+        let _gpu = gpu_lock();
+        let cuda = match Cuda::new() {
+            Ok(c) => c,
+            Err(err) if err.is_unavailable() => return,
+            Err(err) => panic!("CUDA init failed: {err}"),
+        };
+        let n_key_heads = 4usize;
+        let n_value_heads = 8usize;
+        let group_size = 2usize;
+        let hkd = 128usize;
+        let hvd = 128usize;
+        let key_dim = n_key_heads * hkd;
+        let value_dim = n_value_heads * hvd;
+        let conv_dim = 2 * key_dim + value_dim;
+        let state_elems = value_dim * hkd;
+
+        let state_init: Vec<f32> = (0..state_elems)
+            .map(|i| (((i * 17 + 3) % 41) as f32 - 20.0) * 0.025)
+            .collect();
+        let conv_out: Vec<f32> = (0..conv_dim)
+            .map(|i| (((i * 23 + 7) % 37) as f32 - 18.0) * 0.03)
+            .collect();
+        let a_log: Vec<f32> = (0..n_value_heads)
+            .map(|i| -0.5 + (i as f32) * 0.1)
+            .collect();
+        let delta_a: Vec<f32> = (0..n_value_heads)
+            .map(|i| ((i * 5 + 1) % 7) as f32 * 0.15 - 0.4)
+            .collect();
+        let delta_b: Vec<f32> = (0..n_value_heads)
+            .map(|i| ((i * 3 + 2) % 9) as f32 * 0.12 - 0.5)
+            .collect();
+        let dt_bias: Vec<f32> = (0..n_value_heads)
+            .map(|i| 0.2 + (i as f32) * 0.05)
+            .collect();
+        let z_vec: Vec<f32> = (0..value_dim)
+            .map(|i| (((i * 11 + 5) % 29) as f32 - 14.0) * 0.08)
+            .collect();
+        let norm_w: Vec<f32> = (0..hvd).map(|i| 0.75 + (i % 13) as f32 * 0.04).collect();
+
+        let d_conv = cuda.alloc_from(&conv_out).expect("conv");
+        let d_a_log = cuda.alloc_from(&a_log).expect("a_log");
+        let d_da = cuda.alloc_from(&delta_a).expect("da");
+        let d_db = cuda.alloc_from(&delta_b).expect("db");
+        let d_dt = cuda.alloc_from(&dt_bias).expect("dt");
+        let d_z = cuda.alloc_from(&z_vec).expect("z");
+        let d_nw = cuda.alloc_from(&norm_w).expect("nw");
+        let scale = 1.0f32 / (hkd as f32).sqrt();
+        let eps = 1e-6f32;
+        let blocks = value_dim / 32;
+
+        for (norm_before_gate, sigmoid_gate) in [(true, true), (true, false), (false, true)] {
+            let mut ref_state = cuda.alloc_from(&state_init).expect("ref state");
+            let mut ref_dn_out = cuda.alloc_f32(value_dim).expect("ref dn out");
+            deltanet_prefill_batch(
+                &cuda,
+                &mut ref_state,
+                &d_conv,
+                &d_a_log,
+                &d_da,
+                &d_db,
+                &d_dt,
+                &mut ref_dn_out,
+                scale,
+                1,
+                hkd,
+                hvd,
+                n_value_heads,
+                n_key_heads,
+                group_size,
+            )
+            .expect("ref prefill n=1");
+            let mut ref_v = cuda.alloc_f32(value_dim).expect("ref v");
+            let mut ref_xq = cuda
+                .alloc_typed(crate::DType::I8, value_dim)
+                .expect("ref xq");
+            let mut ref_xs = cuda.alloc_f32(blocks).expect("ref xs");
+            crate::rmsnorm_gated_heads_quant(
+                &cuda,
+                &mut ref_v,
+                &ref_dn_out,
+                &d_z,
+                &d_nw,
+                eps,
+                hvd,
+                n_value_heads,
+                norm_before_gate,
+                sigmoid_gate,
+                Some(QuantTarget {
+                    xq: &mut ref_xq,
+                    xs: &mut ref_xs,
+                    cols: value_dim,
+                }),
+            )
+            .expect("ref rmsnorm");
+
+            let mut fus_state = cuda.alloc_from(&state_init).expect("fus state");
+            let mut fus_v = cuda.alloc_f32(value_dim).expect("fus v");
+            let mut fus_xq = cuda
+                .alloc_typed(crate::DType::I8, value_dim)
+                .expect("fus xq");
+            let mut fus_xs = cuda.alloc_f32(blocks).expect("fus xs");
+            deltanet_step_gated_quant(
+                &cuda,
+                &mut fus_state,
+                &d_conv,
+                &d_a_log,
+                &d_da,
+                &d_db,
+                &d_dt,
+                &d_z,
+                &d_nw,
+                Some(&mut fus_v),
+                Some(QuantTarget {
+                    xq: &mut fus_xq,
+                    xs: &mut fus_xs,
+                    cols: value_dim,
+                }),
+                scale,
+                eps,
+                hkd,
+                hvd,
+                n_value_heads,
+                n_key_heads,
+                group_size,
+                norm_before_gate,
+                sigmoid_gate,
+            )
+            .expect("fus step");
+
+            let mut r_st = vec![0.0f32; state_elems];
+            let mut f_st = vec![0.0f32; state_elems];
+            ref_state.download(&cuda, &mut r_st).expect("dl rst");
+            fus_state.download(&cuda, &mut f_st).expect("dl fst");
+            assert!(
+                max_abs_diff(&r_st, &f_st) < 1e-5,
+                "state diff for ({norm_before_gate}, {sigmoid_gate}): {}",
+                max_abs_diff(&r_st, &f_st)
+            );
+
+            let mut r_v = vec![0.0f32; value_dim];
+            let mut f_v = vec![0.0f32; value_dim];
+            ref_v.download(&cuda, &mut r_v).expect("dl rv");
+            fus_v.download(&cuda, &mut f_v).expect("dl fv");
+            assert!(
+                max_abs_diff(&r_v, &f_v) < 1e-5,
+                "out diff for ({norm_before_gate}, {sigmoid_gate}): {}",
+                max_abs_diff(&r_v, &f_v)
+            );
+
+            let mut r_xs = vec![0.0f32; blocks];
+            let mut f_xs = vec![0.0f32; blocks];
+            ref_xs.download(&cuda, &mut r_xs).expect("dl rxs");
+            fus_xs.download(&cuda, &mut f_xs).expect("dl fxs");
+            assert!(
+                max_abs_diff(&r_xs, &f_xs) < 1e-6,
+                "scale diff for ({norm_before_gate}, {sigmoid_gate}): {}",
+                max_abs_diff(&r_xs, &f_xs)
+            );
+
+            let mut r_xq = vec![0u8; value_dim];
+            let mut f_xq = vec![0u8; value_dim];
+            ref_xq
+                .download_bytes_async(&cuda, &mut r_xq)
+                .expect("dl rxq");
+            fus_xq
+                .download_bytes_async(&cuda, &mut f_xq)
+                .expect("dl fxq");
+            cuda.synchronize().expect("sync xq");
+            let max_q_diff = r_xq
+                .iter()
+                .zip(&f_xq)
+                .map(|(a, b)| (i32::from(*a as i8) - i32::from(*b as i8)).abs())
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_q_diff <= 1,
+                "quant diff {max_q_diff} for ({norm_before_gate}, {sigmoid_gate})"
+            );
+        }
+
+        // Quant-only mode (`out_f32 = None`) must populate xq/xs cleanly without writing f32 output.
+        let mut qo_state = cuda.alloc_from(&state_init).expect("qo state");
+        let mut qo_xq = cuda
+            .alloc_typed(crate::DType::I8, value_dim)
+            .expect("qo xq");
+        let mut qo_xs = cuda.alloc_f32(blocks).expect("qo xs");
+        deltanet_step_gated_quant(
+            &cuda,
+            &mut qo_state,
+            &d_conv,
+            &d_a_log,
+            &d_da,
+            &d_db,
+            &d_dt,
+            &d_z,
+            &d_nw,
+            None,
+            Some(QuantTarget {
+                xq: &mut qo_xq,
+                xs: &mut qo_xs,
+                cols: value_dim,
+            }),
+            scale,
+            eps,
+            hkd,
+            hvd,
+            n_value_heads,
+            n_key_heads,
+            group_size,
+            true,
+            true,
+        )
+        .expect("quant-only step");
+        let mut h_qo_xs = vec![0.0f32; blocks];
+        qo_xs.download(&cuda, &mut h_qo_xs).expect("dl qoxs");
+        assert!(h_qo_xs.iter().all(|&s| s.is_finite() && s > 0.0));
+    }
+
+    #[test]
+    fn deltanet_prefill_chunked_matches_sequential() {
+        let _gpu = gpu_lock();
+        let cuda = match Cuda::new() {
+            Ok(c) => c,
+            Err(err) if err.is_unavailable() => return,
+            Err(err) => panic!("CUDA init failed: {err}"),
+        };
+        if !crate::quant_batch_mma_supported(&cuda) {
+            return;
+        }
+        let hkd = 128usize;
+        let hvd = 128usize;
+        for &(n_key_heads, n_value_heads, n) in &[(2usize, 4usize, 16usize), (4, 8, 34), (4, 8, 88)]
+        {
+            let group_size = n_value_heads / n_key_heads;
+            let key_dim = n_key_heads * hkd;
+            let value_dim = n_value_heads * hvd;
+            let conv_dim = 2 * key_dim + value_dim;
+            let state_elems = value_dim * hkd;
+
+            let state_init: Vec<f32> = (0..state_elems)
+                .map(|i| (((i * 19 + 3) % 37) as f32 - 18.0) * 0.02)
+                .collect();
+            let conv_out: Vec<f32> = (0..n * conv_dim)
+                .map(|i| (((i * 13 + 7) % 41) as f32 - 20.0) * 0.03)
+                .collect();
+            let a_log: Vec<f32> = (0..n_value_heads)
+                .map(|i| -0.8 + (i as f32) * 0.12)
+                .collect();
+            let delta_a: Vec<f32> = (0..n * n_value_heads)
+                .map(|i| (((i * 5 + 2) % 11) as f32 - 5.0) * 0.15)
+                .collect();
+            let delta_b: Vec<f32> = (0..n * n_value_heads)
+                .map(|i| (((i * 7 + 1) % 9) as f32 - 4.0) * 0.18)
+                .collect();
+            let dt_bias: Vec<f32> = (0..n_value_heads)
+                .map(|i| 0.1 + (i as f32) * 0.06)
+                .collect();
+
+            let d_conv = cuda.alloc_from(&conv_out).expect("conv");
+            let d_a = cuda.alloc_from(&a_log).expect("a");
+            let d_da = cuda.alloc_from(&delta_a).expect("da");
+            let d_db = cuda.alloc_from(&delta_b).expect("db");
+            let d_dt = cuda.alloc_from(&dt_bias).expect("dt");
+            let scale = 1.0f32 / (hkd as f32).sqrt();
+
+            let mut ref_state = cuda.alloc_from(&state_init).expect("ref st");
+            let mut ref_out = cuda.alloc_f32(n * value_dim).expect("ref out");
+            deltanet_prefill_batch(
+                &cuda,
+                &mut ref_state,
+                &d_conv,
+                &d_a,
+                &d_da,
+                &d_db,
+                &d_dt,
+                &mut ref_out,
+                scale,
+                n,
+                hkd,
+                hvd,
+                n_value_heads,
+                n_key_heads,
+                group_size,
+            )
+            .expect("ref prefill");
+
+            let mut ch_state = cuda.alloc_from(&state_init).expect("ch st");
+            let mut ch_out = cuda.alloc_f32(n * value_dim).expect("ch out");
+            let mut w_qkv = cuda.alloc_f32(n * conv_dim).expect("wqkv");
+            let mut w_meta = cuda
+                .alloc_f32(n.div_ceil(16) * n_value_heads * 576)
+                .expect("wmeta");
+            deltanet_prefill_chunked(
+                &cuda,
+                &mut ch_state,
+                &d_conv,
+                &d_a,
+                &d_da,
+                &d_db,
+                &d_dt,
+                &mut w_qkv,
+                &mut w_meta,
+                &mut ch_out,
+                scale,
+                n,
+                hkd,
+                hvd,
+                n_value_heads,
+                n_key_heads,
+                group_size,
+            )
+            .expect("chunked prefill");
+
+            let mut r_out = vec![0.0f32; n * value_dim];
+            let mut c_out = vec![0.0f32; n * value_dim];
+            ref_out.download(&cuda, &mut r_out).expect("dl rout");
+            ch_out.download(&cuda, &mut c_out).expect("dl cout");
+            let out_diff = max_abs_diff(&r_out, &c_out);
+            assert!(
+                out_diff < 5e-4,
+                "n={n} heads=({n_key_heads},{n_value_heads}) out diff {out_diff}"
+            );
+
+            let mut r_st = vec![0.0f32; state_elems];
+            let mut c_st = vec![0.0f32; state_elems];
+            ref_state.download(&cuda, &mut r_st).expect("dl rst");
+            ch_state.download(&cuda, &mut c_st).expect("dl cst");
+            let st_diff = max_abs_diff(&r_st, &c_st);
+            assert!(
+                st_diff < 5e-4,
+                "n={n} heads=({n_key_heads},{n_value_heads}) state diff {st_diff}"
+            );
+        }
     }
 }

@@ -64,20 +64,21 @@
 //! synchronisation is the logits download.
 
 use crate::{
-    Blas, Cuda, CudaError, DeviceBuffer, GemmShape, Int8Decode, QsaCompressBatchArgs,
+    Blas, Cuda, CudaError, DeviceBuffer, GemmShape, Int8Decode, QsaCompressBatchArgs, QuantTarget,
     add_bias_rows, add_vectors, add_vectors_n, apply_rope_rows, attention_inner_f16_cache,
     attention_inner_f16_cache_batch, attention_inner_mixed_cache,
     attention_inner_mixed_cache_batch, attention_prefill_f16, attention_prefill_f16_supported,
     attention_prefill_q8, attn_gate_scale, convert_f32_to_bf16_n, copy_strided_rows,
-    deltanet_conv_silu_batch, deltanet_prefill_batch, logit_softcap, qsa_compress_blocks_batch,
-    qsa_prep_queries_batch, qsa_update_tail_batch, quant_batch_mma_supported,
-    quant_matvec_cached_batch, quant_matvec_cached_batch_mma_hilo, quant_matvec_k4_batch,
-    quant_matvec_k4_batch_mma_hilo, quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo,
-    quant_matvec_table_batch, quant_matvec_table_batch_mma_hilo, quant_reuse_next,
-    repeat_streams_rows, rmsnorm, rmsnorm_gated_heads, rmsnorm_rows, round_bf16_n, scale_add,
-    scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise_batch, shortconv_state_rotate,
-    split_fused_q_gate, store_kv_f16_row, store_kv_f16_rows, store_kv_pairs_q8_row_broadcast,
-    store_kv_q8_rows, stream_write_back_rows,
+    deltanet_conv_silu_batch, deltanet_prefill_batch, deltanet_prefill_chunked, logit_softcap,
+    qsa_compress_blocks_batch, qsa_prep_queries_batch, qsa_update_tail_batch,
+    quant_batch_mma_supported, quant_matvec_cached_batch, quant_matvec_cached_batch_mma_hilo,
+    quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo, quant_matvec_q4_batch,
+    quant_matvec_q4_batch_mma_hilo, quant_matvec_table_batch, quant_matvec_table_batch_mma_hilo,
+    quant_reuse_next, repeat_streams_rows, rmsnorm, rmsnorm_gated_heads,
+    rmsnorm_gated_heads_quant_opt, rmsnorm_rows, round_bf16_n, scale_add, scale_f32_in_place,
+    scale_f32_in_place_n, shortconv_depthwise_batch, shortconv_state_rotate, split_fused_q_gate,
+    store_kv_f16_row, store_kv_f16_rows, store_kv_pairs_q8_row_broadcast, store_kv_q8_rows,
+    stream_write_back_rows,
 };
 
 use super::cost;
@@ -1352,6 +1353,29 @@ impl<'a> Gemm<'a> {
                 & 15
                 == 0
     }
+
+    fn can_reuse_single_term(&self, weight: &Resident, scratch: &GemmScratch, n: usize) -> bool {
+        if self.two_term || n < QUANT_MMA_MIN_ROWS || !self.mma {
+            return false;
+        }
+        let bpr = match weight.layout {
+            ResidentLayout::CachedInt8 { blocks_per_row }
+            | ResidentLayout::RawQ4 { blocks_per_row }
+            | ResidentLayout::RawTable { blocks_per_row, .. }
+            | ResidentLayout::RawK4 { blocks_per_row } => blocks_per_row,
+            ResidentLayout::DenseF32 | ResidentLayout::DenseBf16 => return false,
+        };
+        self.hilo(
+            weight,
+            bpr,
+            n,
+            [
+                weight.buffers.primary.address(),
+                scratch.xq.address(),
+                scratch.xq2.address(),
+            ],
+        )
+    }
 }
 
 fn scales_of(weight: &Resident) -> Result<&DeviceBuffer, DeviceError> {
@@ -1708,6 +1732,16 @@ fn run_delta_net_batch(
         &mut delta.qkv,
         n,
     )?;
+    // `z_proj` shares `normed` with `qkv_proj`; running it immediately via
+    // `project_again` avoids re-quantizing `normed` for the tensor-core GEMM.
+    gemm.project_again(
+        Op::RecurrentProj,
+        scratch,
+        &dn.z_proj,
+        normed,
+        &mut delta.z,
+        n,
+    )?;
     gemm.project(
         Op::RecurrentProj,
         scratch,
@@ -1722,14 +1756,6 @@ fn run_delta_net_batch(
         &dn.b_proj,
         normed,
         &mut delta.b,
-        n,
-    )?;
-    gemm.project(
-        Op::RecurrentProj,
-        scratch,
-        &dn.z_proj,
-        normed,
-        &mut delta.z,
         n,
     )?;
 
@@ -1750,38 +1776,86 @@ fn run_delta_net_batch(
     } else {
         1
     };
-    deltanet_prefill_batch(
-        cuda,
-        &mut dn.recurrent_state,
-        &delta.conv,
-        &dn.a_log,
-        &delta.a,
-        &delta.b,
-        &dn.dt_bias,
-        &mut delta.out,
-        scale,
-        n,
-        dn.head_key_dim,
-        dn.head_value_dim,
-        dn.num_value_heads,
-        dn.num_key_heads,
-        group_size,
-    )?;
+    if gemm.mma && n >= 16 && dn.head_key_dim == 128 && dn.head_value_dim == 128 {
+        deltanet_prefill_chunked(
+            cuda,
+            &mut dn.recurrent_state,
+            &delta.conv,
+            &dn.a_log,
+            &delta.a,
+            &delta.b,
+            &dn.dt_bias,
+            &mut delta.qkv,
+            &mut delta.v,
+            &mut delta.out,
+            scale,
+            n,
+            dn.head_key_dim,
+            dn.head_value_dim,
+            dn.num_value_heads,
+            dn.num_key_heads,
+            group_size,
+        )?;
+    } else {
+        deltanet_prefill_batch(
+            cuda,
+            &mut dn.recurrent_state,
+            &delta.conv,
+            &dn.a_log,
+            &delta.a,
+            &delta.b,
+            &dn.dt_bias,
+            &mut delta.out,
+            scale,
+            n,
+            dn.head_key_dim,
+            dn.head_value_dim,
+            dn.num_value_heads,
+            dn.num_key_heads,
+            group_size,
+        )?;
+    }
 
-    rmsnorm_gated_heads(
-        cuda,
-        &mut delta.v,
-        &delta.out,
-        &delta.z,
-        &dn.norm,
-        eps,
-        dn.head_value_dim,
-        n * dn.num_value_heads,
-        true,
-        dn.output_gate == mantle_engine::runtime::GateActivation::Sigmoid,
-    )?;
-
-    gemm.project(Op::RecurrentProj, scratch, &dn.out_proj, &delta.v, proj, n)
+    let can_fuse_quant = gemm.can_reuse_single_term(&dn.out_proj, scratch, n)
+        && (dn.num_value_heads == 1 || dn.head_value_dim.is_multiple_of(32))
+        && dn.num_value_heads * dn.head_value_dim == dn.out_proj.cols;
+    let sigmoid_gate = dn.output_gate == mantle_engine::runtime::GateActivation::Sigmoid;
+    if can_fuse_quant {
+        let total = n * dn.out_proj.cols;
+        rmsnorm_gated_heads_quant_opt(
+            cuda,
+            None,
+            &delta.out,
+            &delta.z,
+            &dn.norm,
+            eps,
+            dn.head_value_dim,
+            n * dn.num_value_heads,
+            true,
+            sigmoid_gate,
+            Some(QuantTarget {
+                xq: &mut scratch.xq,
+                xs: &mut scratch.xsc,
+                cols: total,
+            }),
+        )?;
+        scratch.reuse.held = Some((delta.v.address(), n, dn.out_proj.cols));
+        gemm.project_again(Op::RecurrentProj, scratch, &dn.out_proj, &delta.v, proj, n)
+    } else {
+        rmsnorm_gated_heads(
+            cuda,
+            &mut delta.v,
+            &delta.out,
+            &delta.z,
+            &dn.norm,
+            eps,
+            dn.head_value_dim,
+            n * dn.num_value_heads,
+            true,
+            sigmoid_gate,
+        )?;
+        gemm.project(Op::RecurrentProj, scratch, &dn.out_proj, &delta.v, proj, n)
+    }
 }
 
 struct AttentionArgs {

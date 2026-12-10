@@ -1802,6 +1802,50 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaDeltaNetStepGatedQuantF32(
+        state: *mut f32,
+        conv_out: *const f32,
+        a_log: *const f32,
+        delta_a: *const f32,
+        delta_b: *const f32,
+        dt_bias: *const f32,
+        z: *const f32,
+        norm_weight: *const f32,
+        out_f32: *mut f32,
+        xq: *mut i8,
+        xs: *mut f32,
+        scale: f32,
+        eps: f32,
+        head_key_dim: i32,
+        head_value_dim: i32,
+        n_value_heads: i32,
+        n_key_heads: i32,
+        group_size: i32,
+        norm_before_gate: i32,
+        sigmoid_gate: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaDeltaNetPrefillChunked128F32(
+        state: *mut f32,
+        conv_out: *const f32,
+        a_log: *const f32,
+        delta_a: *const f32,
+        delta_b: *const f32,
+        dt_bias: *const f32,
+        work_qkv: *mut f32,
+        work_meta: *mut f32,
+        out: *mut f32,
+        scale: f32,
+        n: i32,
+        head_key_dim: i32,
+        head_value_dim: i32,
+        n_value_heads: i32,
+        n_key_heads: i32,
+        group_size: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaMoERouterBatchF32(
         raw: *mut f32,
         bias: *const f32,
@@ -2337,6 +2381,19 @@ unsafe extern "C" {
         y1: *mut f32,
         rows1: i32,
         x: *const f32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaSmallBf16MatMul2F32(
+        w0: *const u16,
+        y0: *mut f32,
+        rows0: i32,
+        w1: *const u16,
+        y1: *mut f32,
+        rows1: i32,
+        x: *const f32,
+        n: i32,
         cols: i32,
         stream: CudaStream,
     ) -> i32;
