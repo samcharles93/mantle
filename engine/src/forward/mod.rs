@@ -4242,7 +4242,9 @@ fn run_moe_quant_grouped(
         act: Vec<f32>,
     }
     thread_local! {
+        #[allow(clippy::missing_const_for_thread_local)]
         static DOWN_SLAB: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        #[allow(clippy::missing_const_for_thread_local)]
         static QUANT_GROUP_SCRATCH: std::cell::RefCell<QuantGroupScratch> =
             const { std::cell::RefCell::new(QuantGroupScratch {
                 x: Vec::new(),

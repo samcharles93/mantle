@@ -258,7 +258,10 @@ mod neon {
             while i + 4 <= n {
                 let d = vld1q_f32(dst.as_ptr().add(i));
                 let s = vld1q_f32(src.as_ptr().add(i));
-                vst1q_f32(dst.as_mut_ptr().add(i), vfmaq_f32(d, s, vs));
+                // The multiply stays separate from the add, so each element
+                // rounds exactly as the scalar loop does (a fused form does
+                // not, and would drift from the x86_64 paths).
+                vst1q_f32(dst.as_mut_ptr().add(i), vaddq_f32(d, vmulq_f32(s, vs)));
                 i += 4;
             }
         }

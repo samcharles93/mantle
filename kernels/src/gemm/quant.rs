@@ -1950,6 +1950,8 @@ fn cached_range(
         if grouped < n && sc.ws8.len() < blocks * 8 {
             sc.ws8.resize(blocks * 8, 0.0);
         }
+        // `dec_sbuf` and `ws8` exist for the x86_64 eight-row tail path only.
+        #[cfg(target_arch = "x86_64")]
         let CachedRangeScratch {
             sbuf0,
             sbuf1,
@@ -1958,6 +1960,15 @@ fn cached_range(
             sums,
             ws8,
             dots,
+        } = &mut *sc;
+        #[cfg(not(target_arch = "x86_64"))]
+        let CachedRangeScratch {
+            sbuf0,
+            sbuf1,
+            dec_qbuf,
+            sums,
+            dots,
+            ..
         } = &mut *sc;
 
         if grouped > 0 {
