@@ -59,6 +59,13 @@ pub fn resolve_mtp_draft_tokens(
 /// Callback used to sample each draft token from logit slice `[keep_vocab]`.
 pub type DraftSampler<'a> = &'a mut dyn FnMut(&mut [f32]) -> i32;
 
+struct MtpDraftCheckpoint {
+    target_pos: usize,
+    position: usize,
+    f_rnn_ring: Vec<Vec<f32>>,
+    local_caches: Vec<(usize, AttnCache)>,
+}
+
 /// CPU state and weights for the 3-layer Inkling MTP drafter.
 pub struct InklingMtpDraft {
     weights: InklingMtpWeights,
@@ -163,6 +170,32 @@ impl InklingMtpDraft {
     pub fn truncate(&mut self, pos: usize) {
         if pos < self.position {
             self.position = pos;
+        }
+    }
+
+    fn checkpoint(&self, target_pos: usize) -> MtpDraftCheckpoint {
+        let local_caches = self
+            .weights
+            .layers
+            .iter()
+            .zip(&self.caches)
+            .enumerate()
+            .filter(|(_, (layer, _))| layer.is_local && layer.sliding_window > 0)
+            .map(|(i, (_, cache))| (i, cache.clone()))
+            .collect();
+        MtpDraftCheckpoint {
+            target_pos,
+            position: self.position,
+            f_rnn_ring: self.f_rnn_ring.clone(),
+            local_caches,
+        }
+    }
+
+    fn restore(&mut self, ckpt: &MtpDraftCheckpoint) {
+        self.position = ckpt.position;
+        self.f_rnn_ring = ckpt.f_rnn_ring.clone();
+        for (i, cache) in &ckpt.local_caches {
+            self.caches[*i] = cache.clone();
         }
     }
 
@@ -698,6 +731,7 @@ pub struct InklingMtpModel {
     draft: InklingMtpDraft,
     speculator: Speculator,
     speculation_enabled: bool,
+    draft_checkpoints: Vec<MtpDraftCheckpoint>,
 }
 
 impl InklingMtpModel {
@@ -744,6 +778,7 @@ impl InklingMtpModel {
                 confidence: 0.0,
             },
             speculation_enabled: true,
+            draft_checkpoints: Vec::new(),
         })
     }
 
@@ -783,6 +818,49 @@ impl GenerateModel for InklingMtpModel {
     fn reset(&mut self) {
         self.target.reset();
         self.draft.reset();
+        self.draft_checkpoints.clear();
+    }
+
+    fn needs_checkpoint(&self) -> bool {
+        true
+    }
+
+    fn checkpoint(&mut self) {
+        self.target.checkpoint();
+        let pos = self.target.position();
+        let ckpt = self.draft.checkpoint(pos);
+        self.draft_checkpoints.retain(|c| c.target_pos < pos);
+        self.draft_checkpoints.push(ckpt);
+        while self.draft_checkpoints.len() > 2 {
+            self.draft_checkpoints.remove(0);
+        }
+    }
+
+    fn rewind_to(&mut self, pos: usize) -> Option<usize> {
+        let restored = self.target.rewind_to(pos)?;
+        let idx = self
+            .draft_checkpoints
+            .iter()
+            .rposition(|c| c.target_pos == restored)?;
+        self.draft.restore(&self.draft_checkpoints[idx]);
+        self.draft_checkpoints.truncate(idx + 1);
+        Some(restored)
+    }
+
+    fn rewind(&mut self, pos: usize) -> bool {
+        let Some(idx) = self
+            .draft_checkpoints
+            .iter()
+            .rposition(|c| c.target_pos == pos)
+        else {
+            return false;
+        };
+        if !self.target.rewind(pos) {
+            return false;
+        }
+        self.draft.restore(&self.draft_checkpoints[idx]);
+        self.draft_checkpoints.truncate(idx + 1);
+        true
     }
 
     fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {

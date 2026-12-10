@@ -2231,6 +2231,19 @@ impl TableRoutedBatchScratch {
         }
         Ok(self.bufs.as_mut().expect("table batch bufs allocated"))
     }
+
+    pub(crate) fn preallocate(
+        &mut self,
+        cuda: &Cuda,
+        n: usize,
+        experts: usize,
+        top_k: usize,
+        width: usize,
+        hidden: usize,
+    ) -> Result<(), CudaError> {
+        self.ensure(cuda, n, experts, top_k, width, hidden)
+            .map(|_| ())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2733,6 +2746,19 @@ impl NativeRoutedBatchScratch {
             }
         }
         Ok(self.bufs.as_mut().expect("native batch bufs allocated"))
+    }
+
+    pub(crate) fn preallocate(
+        &mut self,
+        cuda: &Cuda,
+        n: usize,
+        experts: usize,
+        top_k: usize,
+        width: usize,
+        hidden: usize,
+    ) -> Result<(), CudaError> {
+        self.ensure(cuda, n, experts, top_k, width, hidden)
+            .map(|_| ())
     }
 }
 

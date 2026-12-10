@@ -117,6 +117,25 @@ impl Model for DeviceModel {
         self.reset_error.is_none() && DeviceModel::rewind(self, pos)
     }
 
+    fn needs_checkpoint(&self) -> bool {
+        DeviceModel::needs_checkpoint(self)
+    }
+
+    fn checkpoint(&mut self) {
+        if self.reset_error.is_none()
+            && let Err(err) = DeviceModel::checkpoint(self)
+        {
+            self.reset_error = Some(err);
+        }
+    }
+
+    fn rewind_to(&mut self, pos: usize) -> Option<usize> {
+        if self.reset_error.is_some() {
+            return None;
+        }
+        DeviceModel::rewind_to(self, pos)
+    }
+
     fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
         self.take_reset_error()?;
         let tokens = ids

@@ -30,7 +30,7 @@ pub enum KvDtype {
 }
 
 /// Backing storage for one attention cache.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum KvStorage {
     F32 {
         k: Vec<f32>,
@@ -50,7 +50,7 @@ pub enum KvStorage {
 
 /// One layer's KV cache. Positions up to `cap` are materialised; the cache
 /// grows in pages until `cache_len` and then wraps.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct AttnCache {
     storage: KvStorage,
     kv_stride: usize,

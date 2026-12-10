@@ -20,8 +20,13 @@ use mantle_engine::loader::LoadOptions;
 use mantle_engine::runner::Runner;
 use mantle_tokenizer::from_mcf::TokenizerPaths;
 
+use crate::benchmark_conv::{
+    load_conversation_file, preset_messages, split_turn_boundary, turn_split_probe_messages,
+};
 use crate::turn::ProfileReport;
-use crate::{BackendRequest, Engine, TokenizerDecoder, prepare_model, render_prompt};
+use crate::{
+    BackendRequest, Engine, TokenizerDecoder, prepare_model, render_messages_prompt, render_prompt,
+};
 
 /// Fixed seed, so runs compare.
 const SEED: i64 = 42;
@@ -76,6 +81,22 @@ pub struct BenchmarkArgs {
     )]
     pub prompt: String,
 
+    /// Multi-turn conversation JSON file (`[messages...]` or `{"messages": [...]}`)
+    #[arg(long = "conversation", value_name = "PATH", conflicts_with = "preset")]
+    pub conversation: Option<std::path::PathBuf>,
+
+    /// Built-in realistic multi-turn conversation preset
+    #[arg(
+        long = "preset",
+        value_parser = ["chat-2k", "chat-4k"],
+        conflicts_with = "conversation"
+    )]
+    pub preset: Option<String>,
+
+    /// In conversation mode, reset cache before every run instead of reusing the seeded prefix
+    #[arg(long = "cold")]
+    pub cold: bool,
+
     /// Number of tokens to generate per run
     #[arg(
         short = 'n',
@@ -114,6 +135,8 @@ pub struct RunResult {
     pub total_tps: f64,
     /// Prompt plus generation time.
     pub duration: Duration,
+    pub prompt_duration: Duration,
+    pub prompt_tokens: usize,
     pub tokens: usize,
     pub spec_rounds: usize,
     pub spec_drafted: usize,
@@ -143,12 +166,22 @@ impl RunResult {
                 0.0
             },
             duration,
+            prompt_duration: stats.prompt_duration,
+            prompt_tokens: stats.prompt_tokens,
             tokens: stats.tokens_generated,
             spec_rounds: stats.spec_rounds,
             spec_drafted: stats.spec_drafted,
             spec_accepted: stats.spec_accepted,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ConversationMeta {
+    seed_len: usize,
+    full_len: usize,
+    seed_duration: Option<Duration>,
+    cold: bool,
 }
 
 /// The results table with an average row.
@@ -266,6 +299,18 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     if stat.is_dir() || !is_mcf {
         return Err("benchmark only supports .mcf files".into());
     }
+    let conv_messages = match (&args.conversation, &args.preset) {
+        (Some(path), _) => Some(load_conversation_file(path)?),
+        (_, Some(preset)) => Some(preset_messages(preset)?),
+        (None, None) => None,
+    };
+    let effective_max_context =
+        if args.preset.as_deref() == Some("chat-4k") && args.max_context == 4096 {
+            8192
+        } else {
+            args.max_context
+        };
+
     let cache_type = crate::kv_dtype(&args.cache_type);
     let load_opts = LoadOptions {
         build_quant_cache: true,
@@ -281,7 +326,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             model: &model,
             tokenizer_paths: &tokenizer_paths,
             backend: &args.backend,
-            max_context: Some(args.max_context),
+            max_context: Some(effective_max_context),
             loops: args.loops,
             cpu_only: None,
             profile: args.profile,
@@ -300,26 +345,75 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
         hf_cfg,
         arch,
     } = prepared;
-    // Fixed prompt and sampling, and the model's default effort, so runs
-    // compare.
-    let prompt_text = render_prompt(
-        None,
-        &args.prompt,
-        &tokenizer,
-        &tok_cfg,
-        &hf_cfg,
-        &arch,
-        None,
-        &mantle_engine::multimodal::MediaInput::default(),
-        None,
-        false,
-    )?
-    .text;
-    let tokens: Vec<i32> = tokenizer
-        .encode(&prompt_text)?
-        .iter()
-        .map(|&id| id as i32)
-        .collect();
+    let encode_prompt = |text: &str| -> Result<Vec<i32>, Box<dyn std::error::Error>> {
+        Ok(tokenizer
+            .encode(text)?
+            .iter()
+            .map(|&id| id as i32)
+            .collect())
+    };
+    let (tokens, seed_len) = if let Some(messages) = &conv_messages {
+        let fallback = messages
+            .last()
+            .and_then(|m| m.text())
+            .unwrap_or(&args.prompt);
+        let full_text = render_messages_prompt(
+            messages,
+            &[],
+            fallback,
+            &tokenizer,
+            &tok_cfg,
+            &hf_cfg,
+            &arch,
+            None,
+            None,
+            false,
+        )?
+        .text;
+        let full_tokens = encode_prompt(&full_text)?;
+        let probe_msgs = turn_split_probe_messages(messages);
+        let probe_text = render_messages_prompt(
+            &probe_msgs,
+            &[],
+            fallback,
+            &tokenizer,
+            &tok_cfg,
+            &hf_cfg,
+            &arch,
+            None,
+            None,
+            false,
+        )?
+        .text;
+        let probe_tokens = encode_prompt(&probe_text)?;
+        let split = split_turn_boundary(&full_tokens, &probe_tokens);
+        let need = full_tokens.len() + usize::try_from(args.steps.max(0)).unwrap_or(0);
+        if effective_max_context > 0 && need > effective_max_context {
+            return Err(format!(
+                "benchmark: conversation + steps needs {need} tokens, exceeding --max-context {effective_max_context} (pass `-c {}`)",
+                need.next_power_of_two()
+            )
+            .into());
+        }
+        (full_tokens, Some(split))
+    } else {
+        // Fixed prompt and sampling, and the model's default effort, so runs
+        // compare.
+        let prompt_text = render_prompt(
+            None,
+            &args.prompt,
+            &tokenizer,
+            &tok_cfg,
+            &hf_cfg,
+            &arch,
+            None,
+            &mantle_engine::multimodal::MediaInput::default(),
+            None,
+            false,
+        )?
+        .text;
+        (encode_prompt(&prompt_text)?, None)
+    };
     let sampler = Sampler::new(SamplerConfig {
         seed: SEED,
         temperature: gen_defaults.temperature.map(|v| v as f32).unwrap_or(0.8),
@@ -355,61 +449,84 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             None => println!("MTP:      enabled"),
         }
     }
+    if let Some(split) = seed_len {
+        let mode_label = if args.cold {
+            "conversation (cold)"
+        } else {
+            "conversation (warm prefix)"
+        };
+        let label = args
+            .preset
+            .as_deref()
+            .or_else(|| args.conversation.as_ref().and_then(|p| p.to_str()))
+            .unwrap_or("custom");
+        println!("Mode:     {mode_label} [{label}]");
+        println!(
+            "Context:  {} total ({split} history + {} turn)",
+            tokens.len(),
+            tokens.len().saturating_sub(split)
+        );
+    }
     println!();
 
     let decoder = TokenizerDecoder(&tokenizer);
     // Without the `cuda` feature this match has a single arm.
     #[allow(clippy::infallible_destructuring_match)]
-    let (results, rss_mib, vram, profile): (_, _, Option<VramReport>, Option<ProfileReport>) =
-        match engine {
-            Engine::Cpu(instance) => {
-                let passes = args
-                    .loops
-                    .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
-                let results = if args.mtp {
-                    let model = InklingMtpModel::new(*instance, passes, args.mtp_steps)?;
-                    let mut generator = Generator::new(model, sampler, decoder, stop);
-                    bench_runs(&mut generator, &tokens, &args, || {})?
-                } else {
-                    let model = Runner::load_with_passes(*instance, passes)?;
-                    let mut generator = Generator::new(model, sampler, decoder, stop);
-                    bench_runs(&mut generator, &tokens, &args, || {})?
-                };
-                let rss_mib = resident_mib();
-                (results, rss_mib, None, None)
-            }
-            #[cfg(feature = "cuda")]
-            Engine::Cuda(device) => {
-                let handle = device.profile_handle();
-                let mut generator = Generator::new(*device, sampler, decoder, stop);
-                // The warm-up passes are not part of the table.
-                let results = bench_runs(&mut generator, &tokens, &args, || {
+    let (results, conv_meta, rss_mib, vram, profile): (
+        _,
+        Option<ConversationMeta>,
+        _,
+        Option<VramReport>,
+        Option<ProfileReport>,
+    ) = match engine {
+        Engine::Cpu(instance) => {
+            let passes = args
+                .loops
+                .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
+            let (results, conv_meta) = if args.mtp {
+                let model = InklingMtpModel::new(*instance, passes, args.mtp_steps)?;
+                let mut generator = Generator::new(model, sampler, decoder, stop);
+                bench_execute(&mut generator, &tokens, seed_len, &args, || {})?
+            } else {
+                let model = Runner::load_with_passes(*instance, passes)?;
+                let mut generator = Generator::new(model, sampler, decoder, stop);
+                bench_execute(&mut generator, &tokens, seed_len, &args, || {})?
+            };
+            let rss_mib = resident_mib();
+            (results, conv_meta, rss_mib, None, None)
+        }
+        #[cfg(feature = "cuda")]
+        Engine::Cuda(device) => {
+            let handle = device.profile_handle();
+            let mut generator = Generator::new(*device, sampler, decoder, stop);
+            // The warm-up passes are not part of the table.
+            let (results, conv_meta) =
+                bench_execute(&mut generator, &tokens, seed_len, &args, || {
                     if let Some(handle) = &handle {
                         handle.reset();
                     }
                 })?;
-                let rss_mib = resident_mib();
-                let dev = generator.model();
-                let residency = dev.residency();
-                let vram = dev
-                    .vram_usage()
-                    .ok()
-                    .map(|(used_bytes, total_bytes)| VramReport {
-                        used_bytes,
-                        total_bytes,
-                        weight_bytes: residency.weight_bytes,
-                        kv_bytes: residency.kv_bytes,
-                        scratch_bytes: residency.scratch_bytes,
-                        host_weight_bytes: residency.host_weight_bytes,
-                        device_expert_layers: residency.device_expert_layers,
-                        host_expert_layers: residency.host_expert_layers,
-                    });
-                let report =
-                    handle.map(|handle| Box::new(move || handle.report()) as ProfileReport);
-                (results, rss_mib, vram, report)
-            }
-        };
-    print_report(&results, rss_mib, vram.as_ref());
+            let rss_mib = resident_mib();
+            let dev = generator.model();
+            let residency = dev.residency();
+            let vram = dev
+                .vram_usage()
+                .ok()
+                .map(|(used_bytes, total_bytes)| VramReport {
+                    used_bytes,
+                    total_bytes,
+                    weight_bytes: residency.weight_bytes,
+                    kv_bytes: residency.kv_bytes,
+                    scratch_bytes: residency.scratch_bytes,
+                    host_weight_bytes: residency.host_weight_bytes,
+                    device_expert_layers: residency.device_expert_layers,
+                    host_expert_layers: residency.host_expert_layers,
+                });
+            let report = handle.map(|handle| Box::new(move || handle.report()) as ProfileReport);
+            (results, conv_meta, rss_mib, vram, report)
+        }
+    };
+    print_report(&results, conv_meta.as_ref(), rss_mib, vram.as_ref());
     if args.profile {
         println!();
         match &profile {
@@ -420,7 +537,12 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn print_report(results: &[RunResult], rss_mib: Option<f64>, vram: Option<&VramReport>) {
+fn print_report(
+    results: &[RunResult],
+    conv: Option<&ConversationMeta>,
+    rss_mib: Option<f64>,
+    vram: Option<&VramReport>,
+) {
     print!("{}", results_table(results));
     let total_rounds: usize = results.iter().map(|r| r.spec_rounds).sum();
     let total_drafted: usize = results.iter().map(|r| r.spec_drafted).sum();
@@ -436,6 +558,34 @@ fn print_report(results: &[RunResult], rss_mib: Option<f64>, vram: Option<&VramR
             "Spec:   {mean:.2} tok/step ({rate:.1}% draft accept, {total_accepted}/{total_drafted} across {total_rounds} rounds)"
         );
     }
+    if let Some(meta) = conv
+        && !results.is_empty()
+    {
+        if let Some(seed_dur) = meta.seed_duration {
+            let seed_tps = meta.seed_len as f64 / seed_dur.as_secs_f64().max(1e-9);
+            println!(
+                "Seed:   {} tok in {} ({})",
+                crate::human::count(meta.seed_len),
+                crate::human::duration(seed_dur.as_secs_f64()),
+                crate::human::rate(seed_tps),
+            );
+        }
+        let n = results.len() as f64;
+        let avg_prompt: f64 = results.iter().map(|r| r.prompt_tokens as f64).sum::<f64>() / n;
+        let avg_cached = (meta.full_len as f64 - avg_prompt).max(0.0);
+        let avg_ttft: f64 = results
+            .iter()
+            .map(|r| r.prompt_duration.as_secs_f64())
+            .sum::<f64>()
+            / n;
+        let prefix_label = if meta.cold { "Cold" } else { "Prefix" };
+        println!(
+            "{prefix_label}: {} cached tok, {} prefill tok, TTFT {}",
+            crate::human::count(avg_cached.round() as usize),
+            crate::human::count(avg_prompt.round() as usize),
+            crate::human::duration(avg_ttft),
+        );
+    }
     if rss_mib.is_some() || vram.is_some() {
         println!();
     }
@@ -448,6 +598,82 @@ fn print_report(results: &[RunResult], rss_mib: Option<f64>, vram: Option<&VramR
     if let Some(vram) = vram {
         println!("{}", vram_line(vram));
     }
+}
+
+fn bench_execute<M: GenModel, D: GenDecoder>(
+    generator: &mut Generator<M, D>,
+    tokens: &[i32],
+    seed_len: Option<usize>,
+    args: &BenchmarkArgs,
+    after_warmup: impl FnOnce(),
+) -> Result<(Vec<RunResult>, Option<ConversationMeta>), String> {
+    if let Some(split) = seed_len {
+        bench_conversation_runs(generator, tokens, split, args, after_warmup)
+    } else {
+        Ok((bench_runs(generator, tokens, args, after_warmup)?, None))
+    }
+}
+
+/// Runs warm or cold conversation benchmarks: in warm mode, seeds `tokens[..seed_len]`
+/// once, checkpoints mutable state, and rewinds back to `seed_len` before each run
+/// so every warmup and measured run times only the next turn's delta prefill + decode.
+fn bench_conversation_runs<M: GenModel, D: GenDecoder>(
+    generator: &mut Generator<M, D>,
+    tokens: &[i32],
+    seed_len: usize,
+    args: &BenchmarkArgs,
+    after_warmup: impl FnOnce(),
+) -> Result<(Vec<RunResult>, Option<ConversationMeta>), String> {
+    if args.cold {
+        let results = bench_runs(generator, tokens, args, after_warmup)?;
+        return Ok((
+            results,
+            Some(ConversationMeta {
+                seed_len,
+                full_len: tokens.len(),
+                seed_duration: None,
+                cold: true,
+            }),
+        ));
+    }
+
+    generator.reset();
+    let seed_start = Instant::now();
+    let (_, seed_stats) = generator.run(&tokens[..seed_len], 0, None)?;
+    if seed_stats.cancelled {
+        return Err("benchmark: conversation seeding cancelled".to_string());
+    }
+    generator.checkpoint();
+    let seed_duration = seed_start.elapsed();
+
+    for i in 0..args.warmup {
+        if i > 0 && !generator.rewind_to(seed_len) {
+            return Err("benchmark: driver failed to rewind to conversation seed".to_string());
+        }
+        generator.run(tokens, args.steps, None)?;
+    }
+    if !generator.rewind_to(seed_len) {
+        return Err("benchmark: driver failed to rewind to conversation seed".to_string());
+    }
+    after_warmup();
+
+    let mut results = Vec::with_capacity(args.runs);
+    for i in 0..args.runs {
+        if i > 0 && !generator.rewind_to(seed_len) {
+            return Err("benchmark: driver failed to rewind to conversation seed".to_string());
+        }
+        let (_, stats) = generator.run(tokens, args.steps, None)?;
+        results.push(RunResult::from_stats(&stats));
+    }
+    Ok((
+        results,
+        Some(ConversationMeta {
+            seed_len,
+            full_len: tokens.len(),
+            seed_duration: Some(seed_duration),
+            cold: false,
+        }),
+    ))
 }
 
 /// Runs the warmups, then the measured runs. Each run resets first and
@@ -475,6 +701,8 @@ fn bench_runs<M: GenModel, D: GenDecoder>(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use clap::Parser;
 
     use super::*;
@@ -485,6 +713,8 @@ mod tests {
             gen_tps,
             total_tps,
             duration: Duration::from_millis(ms),
+            prompt_duration: Duration::ZERO,
+            prompt_tokens: 0,
             tokens,
             spec_rounds: 0,
             spec_drafted: 0,
@@ -617,6 +847,154 @@ mod tests {
             "Explain the theory of relativity in simple terms."
         );
         assert_eq!(parse(&["-p", "hi", "-n", "8"]).steps, 8);
+        assert!(args.conversation.is_none());
+        assert!(args.preset.is_none());
+        assert!(!args.cold);
+
+        let conv_args = parse(&["--preset", "chat-2k", "--cold"]);
+        assert_eq!(conv_args.preset.as_deref(), Some("chat-2k"));
+        assert!(conv_args.cold);
+
+        let file_args = parse(&["--conversation", "chat.json"]);
+        assert_eq!(
+            file_args.conversation.as_deref(),
+            Some(Path::new("chat.json"))
+        );
+
+        assert!(
+            crate::Cli::try_parse_from([
+                "mantle",
+                "benchmark",
+                "--model",
+                "m.mcf",
+                "--preset",
+                "chat-2k",
+                "--conversation",
+                "chat.json",
+            ])
+            .is_err(),
+            "--preset and --conversation must conflict"
+        );
+    }
+
+    #[test]
+    fn conversation_json_and_presets_validate() {
+        use crate::benchmark_conv::parse_conversation_json;
+
+        let arr = r#"[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"next"}]"#;
+        assert_eq!(parse_conversation_json(arr).unwrap().len(), 3);
+
+        let obj =
+            r#"{"messages":[{"role":"system","content":"sys"},{"role":"user","content":"q"}]}"#;
+        assert_eq!(parse_conversation_json(obj).unwrap().len(), 2);
+
+        let single = r#"[{"role":"user","content":"only one"}]"#;
+        assert!(parse_conversation_json(single).is_err());
+
+        let ends_assistant =
+            r#"[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"}]"#;
+        assert!(parse_conversation_json(ends_assistant).is_err());
+
+        let p2 = preset_messages("chat-2k").unwrap();
+        let p4 = preset_messages("chat-4k").unwrap();
+        assert!(p4.len() > p2.len());
+        assert_eq!(p2.last().unwrap().role, "user");
+        assert_eq!(p4.last().unwrap().role, "user");
+    }
+
+    #[test]
+    fn split_turn_boundary_finds_exact_prefix() {
+        let full = vec![10, 11, 12, 13, 50, 51, 52, 99];
+        let probe = vec![10, 11, 12, 13, 70, 71, 99];
+        assert_eq!(split_turn_boundary(&full, &probe), 4);
+    }
+
+    struct CheckpointingMock {
+        pos: usize,
+        resets: usize,
+        checkpoints: Vec<usize>,
+        ran: Vec<i32>,
+    }
+
+    impl CheckpointingMock {
+        fn new() -> Self {
+            Self {
+                pos: 0,
+                resets: 0,
+                checkpoints: Vec::new(),
+                ran: Vec::new(),
+            }
+        }
+    }
+
+    impl GenModel for CheckpointingMock {
+        fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String> {
+            self.pos += 1;
+            self.ran.push(id);
+            Ok(vec![1.0, 0.0, 0.0, 0.0])
+        }
+
+        fn reset(&mut self) {
+            self.pos = 0;
+            self.resets += 1;
+            self.checkpoints.clear();
+        }
+
+        fn needs_checkpoint(&self) -> bool {
+            true
+        }
+
+        fn checkpoint(&mut self) {
+            self.checkpoints.push(self.pos);
+        }
+
+        fn rewind_to(&mut self, pos: usize) -> Option<usize> {
+            let idx = self.checkpoints.iter().rposition(|&c| c <= pos)?;
+            let restored = self.checkpoints[idx];
+            self.pos = restored;
+            self.checkpoints.truncate(idx + 1);
+            Some(restored)
+        }
+    }
+
+    #[test]
+    fn warm_conversation_runs_seed_once_and_prefill_only_turn_delta() {
+        let tokens: Vec<i32> = (0..30).collect();
+        let seed_len = 24usize;
+        let args = parse(&["--warmup", "1", "--runs", "2", "-n", "3"]);
+        let mut g = Generator::new(
+            CheckpointingMock::new(),
+            Sampler::new(SamplerConfig::default()),
+            Silent,
+            Vec::new(),
+        );
+        let (results, meta) =
+            bench_conversation_runs(&mut g, &tokens, seed_len, &args, || {}).expect("warm bench");
+        let meta = meta.expect("meta");
+        assert!(!meta.cold);
+        assert_eq!(meta.seed_len, 24);
+        assert_eq!(g.model().resets, 1, "seeds from reset once");
+        assert_eq!(results.len(), 2);
+        for r in &results {
+            assert_eq!(r.prompt_tokens, tokens.len() - seed_len);
+        }
+        // Seed (24) + 1 warmup (6 delta + 3 decode steps) + 2 runs * (6 delta + 3 decode steps) = 51.
+        assert_eq!(g.model().ran.len(), 24 + 3 * (6 + 3));
+
+        let cold_args = parse(&["--warmup", "1", "--runs", "2", "-n", "3", "--cold"]);
+        let mut cold_g = Generator::new(
+            CheckpointingMock::new(),
+            Sampler::new(SamplerConfig::default()),
+            Silent,
+            Vec::new(),
+        );
+        let (cold_res, cold_meta) =
+            bench_conversation_runs(&mut cold_g, &tokens, seed_len, &cold_args, || {})
+                .expect("cold bench");
+        assert!(cold_meta.unwrap().cold);
+        for r in &cold_res {
+            assert_eq!(r.prompt_tokens, tokens.len());
+        }
     }
 
     #[test]

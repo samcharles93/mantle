@@ -526,6 +526,14 @@ impl ExecutionPlan {
     }
 }
 
+const MAX_INKLING_CHECKPOINTS: usize = 2;
+
+struct InklingCheckpoint {
+    position: usize,
+    conv: Vec<Vec<[Vec<f32>; 4]>>,
+    ring_kv: Vec<(usize, usize, AttnCache)>,
+}
+
 /// A block-attention decoder with one visit per layer.
 pub struct InklingModel {
     instance: Instance,
@@ -535,6 +543,7 @@ pub struct InklingModel {
     taps: InklingTaps,
     verify_start: Option<usize>,
     verify_len: usize,
+    checkpoints: Vec<InklingCheckpoint>,
 }
 
 /// One layer's input and output for the current token, in execution order.
@@ -569,6 +578,7 @@ impl InklingModel {
             taps: InklingTaps::default(),
             verify_start: None,
             verify_len: 0,
+            checkpoints: Vec::new(),
         })
     }
 
@@ -632,6 +642,77 @@ impl InklingModel {
     /// [`crate::forward::Model::limit_context`].
     pub(crate) fn limit_context(&mut self, context: usize) {
         self.instance.max_context = self.instance.max_context.min(context.max(1));
+    }
+
+    pub fn checkpoint(&mut self) {
+        let conv = self
+            .plan
+            .states
+            .iter()
+            .map(|visits| visits.iter().map(|v| v.conv.clone()).collect())
+            .collect();
+        let mut ring_kv = Vec::new();
+        for (l, visits) in self.plan.states.iter().enumerate() {
+            for (v, state) in visits.iter().enumerate() {
+                if state.cache.cache_len() < self.instance.max_context {
+                    ring_kv.push((l, v, state.cache.clone()));
+                }
+            }
+        }
+        let pos = self.position;
+        self.checkpoints.retain(|c| c.position < pos);
+        self.checkpoints.push(InklingCheckpoint {
+            position: pos,
+            conv,
+            ring_kv,
+        });
+        while self.checkpoints.len() > MAX_INKLING_CHECKPOINTS {
+            self.checkpoints.remove(0);
+        }
+    }
+
+    fn restore_checkpoint(&mut self, idx: usize) -> usize {
+        let ckpt = &self.checkpoints[idx];
+        let pos = ckpt.position;
+        for (visits, saved) in self.plan.states.iter_mut().zip(&ckpt.conv) {
+            for (state, conv) in visits.iter_mut().zip(saved) {
+                for (dst, src) in state.conv.iter_mut().zip(conv) {
+                    dst.copy_from_slice(src);
+                }
+                for trace in &mut state.conv_trace {
+                    trace.clear();
+                }
+            }
+        }
+        for (l, v, cache) in &ckpt.ring_kv {
+            self.plan.states[*l][*v].cache = cache.clone();
+        }
+        self.position = pos;
+        self.verify_start = None;
+        self.verify_len = 0;
+        self.taps.reset_rows();
+        self.plan.scratch.block_count = 0;
+        self.checkpoints.truncate(idx + 1);
+        pos
+    }
+
+    pub fn rewind_to(&mut self, pos: usize) -> Option<usize> {
+        if pos > self.position {
+            return None;
+        }
+        let idx = self.checkpoints.iter().rposition(|c| c.position <= pos)?;
+        Some(self.restore_checkpoint(idx))
+    }
+
+    pub fn rewind(&mut self, pos: usize) -> bool {
+        if pos > self.position {
+            return false;
+        }
+        if let Some(idx) = self.checkpoints.iter().rposition(|c| c.position == pos) {
+            self.restore_checkpoint(idx);
+            return true;
+        }
+        false
     }
 
     /// Runs one token through the whole stack, optionally recording each
@@ -2579,7 +2660,24 @@ impl generate::Model for InklingModel {
         self.verify_start = None;
         self.verify_len = 0;
         self.taps.reset_rows();
+        self.checkpoints.clear();
         self.plan.reset(&self.instance);
+    }
+
+    fn rewind(&mut self, pos: usize) -> bool {
+        InklingModel::rewind(self, pos)
+    }
+
+    fn needs_checkpoint(&self) -> bool {
+        true
+    }
+
+    fn checkpoint(&mut self) {
+        InklingModel::checkpoint(self);
+    }
+
+    fn rewind_to(&mut self, pos: usize) -> Option<usize> {
+        InklingModel::rewind_to(self, pos)
     }
 
     fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {

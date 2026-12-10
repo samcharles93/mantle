@@ -939,6 +939,45 @@ impl DeviceBuffer {
         cuda.synchronize()
     }
 
+    /// Copies all bytes of the buffer to host memory without synchronising.
+    /// The caller must synchronise the stream before reading `out`.
+    pub fn download_bytes_async(&self, cuda: &Cuda, out: &mut [u8]) -> Result<(), CudaError> {
+        const OP: &str = "cudaMemcpyAsync (D2H bytes)";
+        if out.len() != self.byte_len() {
+            return Err(CudaError::invalid(
+                OP,
+                format!(
+                    "buffer has {} bytes, output has {}",
+                    self.byte_len(),
+                    out.len()
+                ),
+            ));
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `self.pointer` covers `out.len()` device bytes and `out` is live
+        // until the caller synchronises the stream.
+        let code = unsafe {
+            ffi::cudaMemcpyAsync(
+                out.as_mut_ptr().cast(),
+                self.pointer,
+                out.len(),
+                ffi::CUDA_MEMCPY_DEVICE_TO_HOST,
+                cuda.stream,
+            )
+        };
+        check(code, OP)
+    }
+
+    /// Allocates a host `Vec<u8>` matching this buffer's byte length and queues an
+    /// asynchronous device-to-host copy onto `cuda.stream`.
+    pub fn snapshot_bytes_async(&self, cuda: &Cuda) -> Result<Vec<u8>, CudaError> {
+        let mut buf = vec![0u8; self.byte_len()];
+        self.download_bytes_async(cuda, &mut buf)?;
+        Ok(buf)
+    }
+
     /// Copies the first `out.len()` elements of dtype `expected` from the
     /// device buffer into `dst_ptr` and waits.
     fn download_prefix_raw(

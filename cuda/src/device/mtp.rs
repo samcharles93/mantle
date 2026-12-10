@@ -559,6 +559,12 @@ impl MtpStatic {
     }
 }
 
+pub(super) struct MtpCheckpoint {
+    position: usize,
+    f_rnn_ring: Vec<u8>,
+    local_kv: Vec<(usize, Vec<u8>, Vec<u8>)>,
+}
+
 /// Complete on-device Inkling MTP speculative drafter.
 pub(super) struct DeviceInklingMtp {
     config: MtpConfig,
@@ -612,6 +618,41 @@ impl DeviceInklingMtp {
         if pos < self.position {
             self.position = pos;
         }
+    }
+
+    pub(super) fn checkpoint_async(&self, cuda: &Cuda) -> Result<MtpCheckpoint, DeviceError> {
+        let f_rnn_ring = self.scratch.f_rnn_ring.snapshot_bytes_async(cuda)?;
+        let mut local_kv = Vec::new();
+        for (i, (layer, kv)) in self.layers.iter().zip(&self.kv).enumerate() {
+            if layer.is_local && layer.sliding_window > 0 {
+                local_kv.push((
+                    i,
+                    kv.k.snapshot_bytes_async(cuda)?,
+                    kv.v.snapshot_bytes_async(cuda)?,
+                ));
+            }
+        }
+        Ok(MtpCheckpoint {
+            position: self.position,
+            f_rnn_ring,
+            local_kv,
+        })
+    }
+
+    pub(super) fn restore_checkpoint_async(
+        &mut self,
+        cuda: &Cuda,
+        ckpt: &MtpCheckpoint,
+    ) -> Result<(), DeviceError> {
+        self.position = ckpt.position;
+        self.scratch
+            .f_rnn_ring
+            .upload_bytes_at(cuda, 0, &ckpt.f_rnn_ring)?;
+        for (i, k, v) in &ckpt.local_kv {
+            self.kv[*i].k.upload_bytes_at(cuda, 0, k)?;
+            self.kv[*i].v.upload_bytes_at(cuda, 0, v)?;
+        }
+        Ok(())
     }
 
     /// Injects `n` target positions starting at `start_pos` directly from the

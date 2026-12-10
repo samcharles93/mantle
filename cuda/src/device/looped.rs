@@ -17,13 +17,13 @@ use mantle_engine::runtime::{
 use super::cost;
 use super::prefill::{Gemm, GemmScratch, PrefillStats};
 use super::{
-    DeviceAttention, DeviceError, DeviceFfn, DeviceKv, DeviceKvStorage, DeviceKvType, DeviceLayer,
-    DeviceModel, GraphCache, Int8Decode, MoeBatchScratch, PhaseScope, Resident, ResidentLayout,
-    Scratch, WeightCache, account_weight, allocate_kv, branch_scale, check_weight_shape,
-    ffn_quantised_width, host_embedding_row, layer_head_count, lm_head_quantised_width,
-    matvec_selected, matvec_selected_ready, quantised_width, require_device_weight,
-    routed_activation, run_ffn, shape, try_dp4a_group, unsupported, upload_router_and_bias,
-    upload_values, upload_weight,
+    DeviceAttention, DeviceError, DeviceFfn, DeviceKv, DeviceKvSnapshot, DeviceKvStorage,
+    DeviceKvType, DeviceLayer, DeviceModel, GraphCache, Int8Decode, MoeBatchScratch, PhaseScope,
+    Resident, ResidentLayout, Scratch, WeightCache, account_weight, allocate_kv, branch_scale,
+    check_weight_shape, ffn_quantised_width, host_embedding_row, layer_head_count,
+    lm_head_quantised_width, matvec_selected, matvec_selected_ready, quantised_width,
+    require_device_weight, routed_activation, run_ffn, shape, try_dp4a_group, unsupported,
+    upload_router_and_bias, upload_values, upload_weight,
 };
 use crate::moe::{
     NativeExpertWeights, NativeRoutedBatchScratch, RoutedActivation, RoutedScratch, routed_ffn,
@@ -302,6 +302,15 @@ impl NativeRoutedFfn {
             n,
         )?;
         Ok(())
+    }
+
+    pub(super) fn batch_shape(&self) -> (usize, usize, usize, usize) {
+        (
+            self.gate_up.experts(),
+            self.top_k,
+            self.down.cols(),
+            self.down.rows(),
+        )
     }
 }
 
@@ -729,6 +738,11 @@ struct LoopedScratchSizes {
     max_rows: usize,
 }
 
+pub(super) struct LoopedCheckpoint {
+    conv: Vec<Vec<[Option<Vec<u8>>; 4]>>,
+    ring_kv: Vec<(usize, usize, DeviceKvSnapshot)>,
+}
+
 /// Model-level state for a block-residual / looped decoder on the device.
 pub(super) struct DeviceLooped {
     passes: usize,
@@ -1092,6 +1106,61 @@ impl DeviceLooped {
                     scale_f32_in_place(cuda, state, 0.0)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_ring_kv(&self) -> bool {
+        self.visits.iter().flatten().any(|visit| visit.kv.ring)
+    }
+
+    pub(super) fn checkpoint_async(&self, cuda: &Cuda) -> Result<LoopedCheckpoint, DeviceError> {
+        let mut conv = Vec::with_capacity(self.visits.len());
+        let mut ring_kv = Vec::new();
+        for (l, layer_visits) in self.visits.iter().enumerate() {
+            let mut layer_conv = Vec::with_capacity(layer_visits.len());
+            for (v, visit) in layer_visits.iter().enumerate() {
+                let mut conv_slots: [Option<Vec<u8>>; 4] = Default::default();
+                for (slot, buf) in visit.conv.iter().enumerate() {
+                    if let Some(buf) = buf {
+                        conv_slots[slot] = Some(buf.snapshot_bytes_async(cuda)?);
+                    }
+                }
+                layer_conv.push(conv_slots);
+                if visit.kv.ring {
+                    ring_kv.push((
+                        l,
+                        v,
+                        DeviceKvSnapshot::capture_async(&visit.kv.storage, cuda)?,
+                    ));
+                }
+            }
+            conv.push(layer_conv);
+        }
+        Ok(LoopedCheckpoint { conv, ring_kv })
+    }
+
+    pub(super) fn restore_checkpoint_async(
+        &mut self,
+        cuda: &Cuda,
+        ckpt: &LoopedCheckpoint,
+    ) -> Result<(), DeviceError> {
+        self.verify_start = None;
+        self.verify_len = 0;
+        if let Some(taps) = &mut self.taps {
+            taps.rows = 0;
+        }
+        for (layer_visits, saved_visits) in self.visits.iter_mut().zip(&ckpt.conv) {
+            for (visit, saved) in layer_visits.iter_mut().zip(saved_visits) {
+                for (dst, src) in visit.conv.iter_mut().zip(saved) {
+                    if let (Some(dst), Some(src)) = (dst.as_ref(), src.as_ref()) {
+                        dst.upload_bytes_at(cuda, 0, src)?;
+                    }
+                }
+            }
+        }
+        for (l, v, snap) in &ckpt.ring_kv {
+            snap.restore_async(&mut self.visits[*l][*v].kv.storage, cuda)?;
         }
         Ok(())
     }
@@ -3506,7 +3575,7 @@ impl LoopedBatch {
             reuse: Default::default(),
         };
 
-        Ok(Self {
+        let batch = Self {
             cap,
             x: cuda.alloc_f32(cap * hidden)?,
             layer_input: cuda.alloc_f32(cap * hidden)?,
@@ -3541,9 +3610,11 @@ impl LoopedBatch {
             row_in: cuda.alloc_f32(hidden)?,
             row_out: cuda.alloc_f32(hidden)?,
             gemm,
-            moe: MoeBatchScratch::default(),
+            moe: MoeBatchScratch::preallocate(cuda, model, cap)?,
             max_rows,
-        })
+        };
+        super::ensure_prefill_headroom(cuda)?;
+        Ok(batch)
     }
 }
 

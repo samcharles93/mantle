@@ -280,6 +280,23 @@ pub enum DeviceKvType {
 /// hundred rows rather than forcing token-by-token prefill.
 pub const FIT_HEADROOM: usize = 256 << 20;
 
+/// Free-VRAM floor kept after allocating batched prefill scratch so cuBLAS
+/// workspace and driver/allocator fragmentation do not trigger OOM mid-prefill.
+pub(super) const PREFILL_WORKSPACE_HEADROOM: usize = 64 << 20;
+
+pub(super) fn ensure_prefill_headroom(cuda: &Cuda) -> Result<(), CudaError> {
+    let (free, _) = cuda.mem_info()?;
+    if free < PREFILL_WORKSPACE_HEADROOM {
+        return Err(CudaError::invalid(
+            "prefill batch",
+            format!(
+                "insufficient free VRAM after batch scratch ({free} B < {PREFILL_WORKSPACE_HEADROOM} B)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Driver, cuBLAS handle, and allocator fragmentation reserve kept aside by
 /// `MoePlacement::Auto` and untied embedding placement against real device
 /// free VRAM (omitted under an explicit `vram_budget`, which bounds planned
@@ -1704,6 +1721,94 @@ pub(super) struct MoeBatchScratch {
     host_h2d_pending: bool,
 }
 
+impl MoeBatchScratch {
+    /// Pre-allocates worst-case MoE batch scratch across `model.layers` for `n`
+    /// rows so VRAM budgeting happens during batch-size probing instead of
+    /// failing lazily inside `prefill_batched` / `prefill_looped`.
+    pub(super) fn preallocate(
+        cuda: &Cuda,
+        model: &DeviceModel,
+        n: usize,
+    ) -> Result<Self, CudaError> {
+        let mut shared_shape: Option<(usize, usize, bool)> = None;
+        let mut host_routed_hidden: Option<usize> = None;
+        let mut table_shape: Option<(usize, usize, usize, usize)> = None;
+        let mut native_shape: Option<(usize, usize, usize, usize)> = None;
+
+        let record_shared = |acc: &mut Option<(usize, usize, bool)>, s: &DeviceSharedFfn| {
+            let need_gate = s.output_gate.is_some();
+            *acc = Some(match *acc {
+                Some((w, h, g)) => (w.max(s.width), h.max(s.hidden), g || need_gate),
+                None => (s.width, s.hidden, need_gate),
+            });
+        };
+        let record_moe = |acc: &mut Option<(usize, usize, usize, usize)>,
+                          shape: (usize, usize, usize, usize)| {
+            *acc = Some(match *acc {
+                Some((e, k, w, h)) => (
+                    e.max(shape.0),
+                    k.max(shape.1),
+                    w.max(shape.2),
+                    h.max(shape.3),
+                ),
+                None => shape,
+            });
+        };
+
+        for layer in &model.layers {
+            match &layer.ffn {
+                DeviceFfn::Dense(_) => {}
+                DeviceFfn::HostRouted(host) => {
+                    if let Some(shared) = &host.gpu_shared {
+                        record_shared(&mut shared_shape, shared);
+                        host_routed_hidden =
+                            Some(host_routed_hidden.map_or(host.hidden, |h| h.max(host.hidden)));
+                    }
+                }
+                DeviceFfn::DeviceRouted(routed) => match routed.as_ref() {
+                    DeviceRoutedFfn::Table(table) => {
+                        if let Some(shared) = &table.shared {
+                            record_shared(&mut shared_shape, shared);
+                        }
+                        record_moe(
+                            &mut table_shape,
+                            (
+                                table.experts.experts(),
+                                table.top_k,
+                                table.experts.intermediate(),
+                                table.experts.hidden(),
+                            ),
+                        );
+                    }
+                    DeviceRoutedFfn::Native(native) => {
+                        record_moe(&mut native_shape, native.batch_shape());
+                    }
+                },
+            }
+        }
+
+        let mut scratch = Self::default();
+        if let Some((width, hidden, need_gate)) = shared_shape {
+            SharedBatchScratch::ensure(&mut scratch.shared, cuda, n, width, hidden, need_gate)?;
+        }
+        if let Some(hidden) = host_routed_hidden {
+            scratch.host_routed_out = Some(cuda.alloc_f32(n * hidden)?);
+            scratch.host_h2d_event = Some(StreamEvent::new(cuda)?);
+        }
+        if let Some((experts, top_k, width, hidden)) = table_shape {
+            scratch
+                .table
+                .preallocate(cuda, n, experts, top_k, width, hidden)?;
+        }
+        if let Some((experts, top_k, width, hidden)) = native_shape {
+            scratch
+                .native
+                .preallocate(cuda, n, experts, top_k, width, hidden)?;
+        }
+        Ok(scratch)
+    }
+}
+
 impl Drop for MoeBatchScratch {
     fn drop(&mut self) {
         if self.host_h2d_pending {
@@ -2837,7 +2942,7 @@ impl HostRoutedFfn {
 }
 
 /// Backing storage for one attention layer's device KV cache.
-enum DeviceKvStorage {
+pub(super) enum DeviceKvStorage {
     F16 {
         k: DeviceBuffer,
         v: DeviceBuffer,
@@ -2849,6 +2954,94 @@ enum DeviceKvStorage {
         v_scales: DeviceBuffer,
         blocks_per_row: usize,
     },
+}
+
+pub(super) enum DeviceKvSnapshot {
+    F16 {
+        k: Vec<u8>,
+        v: Vec<u8>,
+    },
+    Q8 {
+        k: Vec<u8>,
+        k_scales: Vec<u8>,
+        v: Vec<u8>,
+        v_scales: Vec<u8>,
+    },
+}
+
+impl DeviceKvSnapshot {
+    pub(super) fn capture_async(
+        storage: &DeviceKvStorage,
+        cuda: &Cuda,
+    ) -> Result<Self, DeviceError> {
+        Ok(match storage {
+            DeviceKvStorage::F16 { k, v } => Self::F16 {
+                k: k.snapshot_bytes_async(cuda)?,
+                v: v.snapshot_bytes_async(cuda)?,
+            },
+            DeviceKvStorage::Q8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+                ..
+            } => Self::Q8 {
+                k: k.snapshot_bytes_async(cuda)?,
+                k_scales: k_scales.snapshot_bytes_async(cuda)?,
+                v: v.snapshot_bytes_async(cuda)?,
+                v_scales: v_scales.snapshot_bytes_async(cuda)?,
+            },
+        })
+    }
+
+    pub(super) fn restore_async(
+        &self,
+        storage: &mut DeviceKvStorage,
+        cuda: &Cuda,
+    ) -> Result<(), DeviceError> {
+        match (self, storage) {
+            (Self::F16 { k: sk, v: sv }, DeviceKvStorage::F16 { k, v }) => {
+                k.upload_bytes_at(cuda, 0, sk)?;
+                v.upload_bytes_at(cuda, 0, sv)?;
+                Ok(())
+            }
+            (
+                Self::Q8 {
+                    k: sk,
+                    k_scales: sks,
+                    v: sv,
+                    v_scales: svs,
+                },
+                DeviceKvStorage::Q8 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    ..
+                },
+            ) => {
+                k.upload_bytes_at(cuda, 0, sk)?;
+                k_scales.upload_bytes_at(cuda, 0, sks)?;
+                v.upload_bytes_at(cuda, 0, sv)?;
+                v_scales.upload_bytes_at(cuda, 0, svs)?;
+                Ok(())
+            }
+            _ => Err(shape("checkpoint", "kv snapshot dtype mismatch")),
+        }
+    }
+}
+
+const MAX_DEVICE_CHECKPOINTS: usize = 2;
+
+struct DeviceCheckpoint {
+    pos: usize,
+    short_conv: Vec<(usize, Vec<u8>)>,
+    delta_net: Vec<(usize, Vec<u8>, Vec<u8>)>,
+    ngram_embed: Vec<(usize, Vec<i64>, Vec<u8>)>,
+    qsa_tail: Vec<(usize, Vec<u8>)>,
+    ring_kv: Vec<(usize, DeviceKvSnapshot)>,
+    looped: Option<looped::LoopedCheckpoint>,
+    mtp: Option<mtp::MtpCheckpoint>,
 }
 
 /// One layer's device KV cache, allocated once for the layer's cache length.
@@ -3232,6 +3425,7 @@ pub struct DeviceModel {
     /// KV cache storage dtype selected at load.
     kv_type: DeviceKvType,
     pos: usize,
+    checkpoints: Vec<DeviceCheckpoint>,
     residency: ResidencyReport,
     /// What the last [`DeviceModel::prefill`] call did.
     prefill_stats: PrefillStats,
@@ -3768,6 +3962,7 @@ impl DeviceModel {
             int8_decode: options.int8_decode,
             kv_type: options.kv_type,
             pos: 0,
+            checkpoints: Vec::new(),
             prefill_stats: PrefillStats::default(),
             untiled_prefill_attention: false,
             mma_terms: options.mma_terms,
@@ -3864,6 +4059,7 @@ impl DeviceModel {
     /// at or before the current one.
     pub fn reset(&mut self) -> Result<(), DeviceError> {
         self.pos = 0;
+        self.checkpoints.clear();
         for layer in &mut self.layers {
             if let Some(conv) = &mut layer.short_conv {
                 scale_f32_in_place(&self.cuda, &mut conv.state, 0.0)?;
@@ -3890,29 +4086,200 @@ impl DeviceModel {
         Ok(())
     }
 
-    /// Move back to `pos`, keeping the KV rows before it; the rows after are
-    /// overwritten as new positions arrive. Refused (returning `false`) when a
-    /// short-conv, DeltaNet or looped-block state has absorbed the later
-    /// tokens, and when a ring cache has wrapped, since its slots may hold
-    /// later positions in place of rows the kept prefix needs.
-    pub fn rewind(&mut self, pos: usize) -> bool {
-        if pos > self.pos || self.looped.is_some() {
-            return false;
+    fn has_non_kv_state(&self) -> bool {
+        self.looped.is_some()
+            || self.mtp.is_some()
+            || self.layers.iter().any(|l| {
+                l.short_conv.is_some()
+                    || l.delta_net.is_some()
+                    || l.ngram_embed.is_some()
+                    || l.attention
+                        .as_ref()
+                        .is_some_and(|a| a.qsa_indexer.is_some())
+            })
+    }
+
+    fn has_wrapped_cache(&self) -> bool {
+        self.kv
+            .iter()
+            .flatten()
+            .any(|c| c.ring && self.pos > c.cache_len)
+            || self
+                .looped
+                .as_deref()
+                .is_some_and(|l| l.kv_would_overflow_ring(&self.layers, self.pos))
+    }
+
+    /// True when the model holds recurrent, QSA, looped, MTP, or ring-KV state
+    /// that needs a turn-boundary checkpoint to rewind across edits or thinking tags.
+    pub fn needs_checkpoint(&self) -> bool {
+        self.has_non_kv_state()
+            || self.kv.iter().flatten().any(|c| c.ring)
+            || self
+                .looped
+                .as_deref()
+                .is_some_and(looped::DeviceLooped::has_ring_kv)
+    }
+
+    /// Snapshots mutable device recurrent, QSA-tail, looped, MTP, and ring-KV
+    /// state into host RAM at the current position.
+    pub fn checkpoint(&mut self) -> Result<(), DeviceError> {
+        let mut short_conv = Vec::new();
+        let mut delta_net = Vec::new();
+        let mut ngram_embed = Vec::new();
+        for (i, layer) in self.layers.iter().enumerate() {
+            if let Some(conv) = &layer.short_conv {
+                short_conv.push((i, conv.state.snapshot_bytes_async(&self.cuda)?));
+            }
+            if let Some(dn) = &layer.delta_net {
+                delta_net.push((
+                    i,
+                    dn.conv_state.snapshot_bytes_async(&self.cuda)?,
+                    dn.recurrent_state.snapshot_bytes_async(&self.cuda)?,
+                ));
+            }
+            if let Some(ngram) = &layer.ngram_embed {
+                ngram_embed.push((
+                    i,
+                    ngram.inner.history.clone(),
+                    ngram.conv_state.snapshot_bytes_async(&self.cuda)?,
+                ));
+            }
         }
-        let recurrent = self.layers.iter().any(|l| {
-            l.short_conv.is_some()
-                || l.delta_net.is_some()
-                || l.ngram_embed.is_some()
-                || l.attention
-                    .as_ref()
-                    .is_some_and(|a| a.qsa_indexer.is_some())
+        let mut qsa_tail = Vec::new();
+        let mut ring_kv = Vec::new();
+        for (i, cache) in self.kv.iter().enumerate() {
+            let Some(cache) = cache else { continue };
+            if let Some(tail) = &cache.qsa_tail {
+                qsa_tail.push((i, tail.snapshot_bytes_async(&self.cuda)?));
+            }
+            if cache.ring {
+                ring_kv.push((
+                    i,
+                    DeviceKvSnapshot::capture_async(&cache.storage, &self.cuda)?,
+                ));
+            }
+        }
+        let looped = self
+            .looped
+            .as_deref()
+            .map(|l| l.checkpoint_async(&self.cuda))
+            .transpose()?;
+        let mtp = self
+            .mtp
+            .as_deref()
+            .map(|m| m.checkpoint_async(&self.cuda))
+            .transpose()?;
+        self.cuda.synchronize()?;
+
+        let pos = self.pos;
+        self.checkpoints.retain(|c| c.pos < pos);
+        self.checkpoints.push(DeviceCheckpoint {
+            pos,
+            short_conv,
+            delta_net,
+            ngram_embed,
+            qsa_tail,
+            ring_kv,
+            looped,
+            mtp,
         });
-        let wrapped = self.kv.iter().flatten().any(|c| self.pos > c.cache_len);
-        if recurrent || wrapped {
+        while self.checkpoints.len() > MAX_DEVICE_CHECKPOINTS {
+            self.checkpoints.remove(0);
+        }
+        Ok(())
+    }
+
+    fn restore_checkpoint(&mut self, idx: usize) -> Result<usize, DeviceError> {
+        let ckpt = &self.checkpoints[idx];
+        for (i, state) in &ckpt.short_conv {
+            if let Some(conv) = &mut self.layers[*i].short_conv {
+                conv.state.upload_bytes_at(&self.cuda, 0, state)?;
+            }
+        }
+        for (i, conv_state, rec_state) in &ckpt.delta_net {
+            if let Some(dn) = &mut self.layers[*i].delta_net {
+                dn.conv_state.upload_bytes_at(&self.cuda, 0, conv_state)?;
+                dn.recurrent_state
+                    .upload_bytes_at(&self.cuda, 0, rec_state)?;
+            }
+        }
+        for (i, history, conv_state) in &ckpt.ngram_embed {
+            if let Some(ngram) = &mut self.layers[*i].ngram_embed {
+                ngram.inner.history.copy_from_slice(history);
+                ngram
+                    .conv_state
+                    .upload_bytes_at(&self.cuda, 0, conv_state)?;
+            }
+        }
+        for (i, tail) in &ckpt.qsa_tail {
+            if let Some(cache) = &mut self.kv[*i]
+                && let Some(dst) = &mut cache.qsa_tail
+            {
+                dst.upload_bytes_at(&self.cuda, 0, tail)?;
+            }
+        }
+        for (i, snap) in &ckpt.ring_kv {
+            if let Some(cache) = &mut self.kv[*i] {
+                snap.restore_async(&mut cache.storage, &self.cuda)?;
+            }
+        }
+        if let (Some(looped), Some(saved)) = (&mut self.looped, &ckpt.looped) {
+            looped.restore_checkpoint_async(&self.cuda, saved)?;
+        }
+        if let (Some(mtp), Some(saved)) = (&mut self.mtp, &ckpt.mtp) {
+            mtp.restore_checkpoint_async(&self.cuda, saved)?;
+        }
+        self.cuda.synchronize()?;
+
+        let pos = ckpt.pos;
+        self.pos = pos;
+        self.checkpoints.truncate(idx + 1);
+        Ok(pos)
+    }
+
+    /// Rewinds to the highest valid state at or before `pos`, restoring a saved
+    /// checkpoint when recurrent, QSA, looped, MTP, or wrapped ring-KV state
+    /// prevents arbitrary-position rewind.
+    pub fn rewind_to(&mut self, pos: usize) -> Option<usize> {
+        if pos > self.pos {
+            return None;
+        }
+        if !self.has_non_kv_state() && !self.has_wrapped_cache() {
+            self.pos = pos;
+            return Some(pos);
+        }
+        let idx = self.checkpoints.iter().rposition(|c| c.pos <= pos)?;
+        match self.restore_checkpoint(idx) {
+            Ok(restored) => Some(restored),
+            Err(err) => {
+                self.reset_error = Some(err);
+                None
+            }
+        }
+    }
+
+    /// Move back to `pos`, keeping the KV rows before it; the rows after are
+    /// overwritten as new positions arrive. Returns `true` when non-recurrent
+    /// and unwrapped, or when an exact checkpoint exists at `pos`.
+    pub fn rewind(&mut self, pos: usize) -> bool {
+        if pos > self.pos {
             return false;
         }
-        self.pos = pos;
-        true
+        if !self.has_non_kv_state() && !self.has_wrapped_cache() {
+            self.pos = pos;
+            return true;
+        }
+        let Some(idx) = self.checkpoints.iter().rposition(|c| c.pos == pos) else {
+            return false;
+        };
+        match self.restore_checkpoint(idx) {
+            Ok(_) => true,
+            Err(err) => {
+                self.reset_error = Some(err);
+                false
+            }
+        }
     }
 
     /// Run one token and return its logits.

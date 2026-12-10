@@ -106,12 +106,31 @@ impl Model for Runner {
         }
     }
 
-    /// The looped driver's key convolutions carry state with no earlier copy,
-    /// so it refuses and the caller resets.
     fn rewind(&mut self, pos: usize) -> bool {
         match self {
             Self::Dense(model) => model.rewind(pos),
-            Self::Inkling(_) => false,
+            Self::Inkling(model) => model.rewind(pos),
+        }
+    }
+
+    fn needs_checkpoint(&self) -> bool {
+        match self {
+            Self::Dense(model) => model.needs_checkpoint(),
+            Self::Inkling(_) => true,
+        }
+    }
+
+    fn checkpoint(&mut self) {
+        match self {
+            Self::Dense(model) => model.checkpoint(),
+            Self::Inkling(model) => model.checkpoint(),
+        }
+    }
+
+    fn rewind_to(&mut self, pos: usize) -> Option<usize> {
+        match self {
+            Self::Dense(model) => model.rewind_to(pos),
+            Self::Inkling(model) => model.rewind_to(pos),
         }
     }
 

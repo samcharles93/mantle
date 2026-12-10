@@ -25,6 +25,7 @@ use mcf::{File, SectionType};
 mod agent;
 mod allocate;
 mod benchmark;
+mod benchmark_conv;
 mod catalog;
 mod chat;
 mod compare;

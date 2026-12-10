@@ -339,6 +339,18 @@ struct AttnParams {
     gate_rows: usize,
 }
 
+const MAX_CPU_CHECKPOINTS: usize = 2;
+
+struct CpuCheckpoint {
+    pos: usize,
+    short_conv: Vec<(usize, Vec<f32>)>,
+    delta_net: Vec<(usize, Vec<f32>, Vec<f32>)>,
+    mamba: Vec<(usize, Vec<f32>, Vec<f32>)>,
+    ngram_embed: Vec<(usize, Vec<i64>, Vec<f32>)>,
+    qsa_tail: Vec<(usize, Vec<f32>)>,
+    ring_kv: Vec<(usize, AttnCache)>,
+}
+
 /// A loaded dense decoder plus its reusable per-token state.
 pub struct Model {
     pub(crate) instance: Instance,
@@ -346,6 +358,7 @@ pub struct Model {
     pub(crate) dims: Dims,
     pub(crate) scratch: Scratch,
     pub(crate) pos: usize,
+    checkpoints: Vec<CpuCheckpoint>,
     /// `[chunk,width]` buffers for the batched prefill path, sized once from
     /// the chunk capacity. `None` when batched prefill is disabled.
     pub(crate) batch: Option<BatchScratch>,
@@ -386,6 +399,7 @@ impl Model {
             dims,
             scratch,
             pos: 0,
+            checkpoints: Vec::new(),
             batch,
             max_batch,
             prefill_stats: PrefillStats::default(),
@@ -469,6 +483,7 @@ impl Model {
     /// first token of a new sequence.
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.checkpoints.clear();
         for layer in &mut self.instance.layers {
             if let Some(conv) = &mut layer.short_conv {
                 conv.state.fill(0.0);
@@ -490,32 +505,153 @@ impl Model {
         }
     }
 
-    /// Move back to `pos`, keeping the KV rows before it; the rows after are
-    /// overwritten as new positions arrive. Refused (returning `false`) when a
-    /// short-conv, DeltaNet or Mamba state has absorbed the later tokens, and
-    /// when a ring cache has wrapped, since its slots may hold later positions
-    /// in place of rows the kept prefix needs.
-    pub fn rewind(&mut self, pos: usize) -> bool {
-        if pos > self.pos {
-            return false;
-        }
-        let layers = &self.instance.layers;
-        let recurrent = layers.iter().any(|l| {
+    fn has_non_kv_state(&self) -> bool {
+        self.instance.layers.iter().any(|l| {
             l.short_conv.is_some()
                 || l.delta_net.is_some()
                 || l.mamba.is_some()
                 || l.ngram_embed.is_some()
                 || l.qsa_indexer.is_some()
-        });
-        let wrapped = layers.iter().any(|l| {
+        })
+    }
+
+    /// True when any layer carries recurrent, QSA, or sliding-window ring state
+    /// that cannot rewind cleanly without a saved checkpoint.
+    pub fn needs_checkpoint(&self) -> bool {
+        self.has_non_kv_state()
+            || self
+                .instance
+                .layers
+                .iter()
+                .any(|l| l.attn_window > 0 && l.attn_cache.cache_len() > 0)
+    }
+
+    fn has_wrapped_cache(&self) -> bool {
+        self.instance.layers.iter().any(|l| {
             let len = l.attn_cache.cache_len();
             len > 0 && self.pos > len
+        })
+    }
+
+    /// Snapshot mutable recurrent and ring-KV state at the current position.
+    pub fn checkpoint(&mut self) {
+        let mut short_conv = Vec::new();
+        let mut delta_net = Vec::new();
+        let mut mamba = Vec::new();
+        let mut ngram_embed = Vec::new();
+        let mut qsa_tail = Vec::new();
+        let mut ring_kv = Vec::new();
+
+        for (i, layer) in self.instance.layers.iter().enumerate() {
+            if let Some(conv) = &layer.short_conv {
+                short_conv.push((i, conv.state.clone()));
+            }
+            if let Some(delta) = &layer.delta_net {
+                delta_net.push((i, delta.conv_state.clone(), delta.recurrent_state.clone()));
+            }
+            if let Some(m) = &layer.mamba {
+                mamba.push((i, m.conv_state.clone(), m.ssm_state.clone()));
+            }
+            if let Some(ngram) = &layer.ngram_embed {
+                ngram_embed.push((i, ngram.history.clone(), ngram.conv_state.clone()));
+            }
+            if let Some(indexer) = &layer.qsa_indexer {
+                qsa_tail.push((i, indexer.tail.clone()));
+            }
+            if layer.attn_window > 0 && layer.attn_cache.cache_len() > 0 {
+                ring_kv.push((i, layer.attn_cache.clone()));
+            }
+        }
+
+        let pos = self.pos;
+        self.checkpoints.retain(|c| c.pos < pos);
+        self.checkpoints.push(CpuCheckpoint {
+            pos,
+            short_conv,
+            delta_net,
+            mamba,
+            ngram_embed,
+            qsa_tail,
+            ring_kv,
         });
-        if recurrent || wrapped {
-            return false;
+        while self.checkpoints.len() > MAX_CPU_CHECKPOINTS {
+            self.checkpoints.remove(0);
+        }
+    }
+
+    fn restore_checkpoint(&mut self, idx: usize) -> usize {
+        let ckpt = &self.checkpoints[idx];
+        let pos = ckpt.pos;
+        let layers = &mut self.instance.layers;
+        for (i, state) in &ckpt.short_conv {
+            if let Some(conv) = &mut layers[*i].short_conv {
+                conv.state.copy_from_slice(state);
+            }
+        }
+        for (i, conv_state, rec_state) in &ckpt.delta_net {
+            if let Some(delta) = &mut layers[*i].delta_net {
+                delta.conv_state.copy_from_slice(conv_state);
+                delta.recurrent_state.copy_from_slice(rec_state);
+            }
+        }
+        for (i, conv_state, ssm_state) in &ckpt.mamba {
+            if let Some(m) = &mut layers[*i].mamba {
+                m.conv_state.copy_from_slice(conv_state);
+                m.ssm_state.copy_from_slice(ssm_state);
+            }
+        }
+        for (i, history, conv_state) in &ckpt.ngram_embed {
+            if let Some(ngram) = &mut layers[*i].ngram_embed {
+                ngram.history.copy_from_slice(history);
+                ngram.conv_state.copy_from_slice(conv_state);
+            }
+        }
+        for (i, tail) in &ckpt.qsa_tail {
+            if let Some(indexer) = &mut layers[*i].qsa_indexer {
+                indexer.tail.copy_from_slice(tail);
+                let complete = pos / indexer.compress_ratio;
+                indexer.blocks.truncate(complete * indexer.head_dim);
+                indexer.selection.clear();
+            }
+        }
+        for (i, cache) in &ckpt.ring_kv {
+            layers[*i].attn_cache = cache.clone();
         }
         self.pos = pos;
-        true
+        self.checkpoints.truncate(idx + 1);
+        pos
+    }
+
+    /// Rewind to the highest valid state at or before `pos`, restoring a saved
+    /// checkpoint when the model holds recurrent, QSA, or wrapped ring-KV state.
+    pub fn rewind_to(&mut self, pos: usize) -> Option<usize> {
+        if pos > self.pos {
+            return None;
+        }
+        if !self.has_non_kv_state() && !self.has_wrapped_cache() {
+            self.pos = pos;
+            return Some(pos);
+        }
+        let idx = self.checkpoints.iter().rposition(|c| c.pos <= pos)?;
+        Some(self.restore_checkpoint(idx))
+    }
+
+    /// Move back to `pos`, keeping the KV rows before it; the rows after are
+    /// overwritten as new positions arrive. Returns `true` for non-recurrent
+    /// unwrapped caches or when an exact checkpoint exists at `pos`.
+    pub fn rewind(&mut self, pos: usize) -> bool {
+        if pos > self.pos {
+            return false;
+        }
+        if !self.has_non_kv_state() && !self.has_wrapped_cache() {
+            self.pos = pos;
+            return true;
+        }
+        if let Some(idx) = self.checkpoints.iter().rposition(|c| c.pos == pos) {
+            self.restore_checkpoint(idx);
+            return true;
+        }
+        false
     }
 
     /// Run one autoregressive step and return the logits.
@@ -1266,6 +1402,18 @@ impl crate::generate::Model for Model {
 
     fn rewind(&mut self, pos: usize) -> bool {
         Model::rewind(self, pos)
+    }
+
+    fn needs_checkpoint(&self) -> bool {
+        Model::needs_checkpoint(self)
+    }
+
+    fn checkpoint(&mut self) {
+        Model::checkpoint(self);
+    }
+
+    fn rewind_to(&mut self, pos: usize) -> Option<usize> {
+        Model::rewind_to(self, pos)
     }
 }
 

@@ -41,6 +41,23 @@ pub trait Model {
         false
     }
 
+    /// True when the driver holds non-rewindable state (recurrent layers, QSA,
+    /// looped state, or ring KV caches) that must be snapshotted at turn
+    /// boundaries to reuse prefixes across edits or stripped thinking blocks.
+    fn needs_checkpoint(&self) -> bool {
+        false
+    }
+
+    /// Snapshot mutable model state at the current position for later
+    /// [`Self::rewind_to`] calls. No-op by default.
+    fn checkpoint(&mut self) {}
+
+    /// Rewind to the highest recoverable position `<= pos`, returning that
+    /// restored position when successful or `None` when a full reset is needed.
+    fn rewind_to(&mut self, pos: usize) -> Option<usize> {
+        self.rewind(pos).then_some(pos)
+    }
+
     fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
         let mut logits = Vec::new();
         for &id in ids {
@@ -290,6 +307,11 @@ impl StopSet {
     }
 }
 
+/// Margin before the end of a prompt where a turn-boundary checkpoint is
+/// captured when [`Model::needs_checkpoint`] is true, covering template-emitted
+/// generation headers (such as `<think>`) that follow-up turns may rewrite.
+const CHECKPOINT_TAIL_MARGIN: usize = 8;
+
 /// A generation session over a model and sampler.
 pub struct Generator<M, D> {
     model: M,
@@ -343,6 +365,27 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         self.context.clear();
     }
 
+    /// Snapshot the model's mutable state at the current position.
+    pub fn checkpoint(&mut self) {
+        self.model.checkpoint();
+    }
+
+    /// Rewind context and model state to `pos`, returning `false` if the
+    /// underlying driver cannot restore that exact position.
+    pub fn rewind_to(&mut self, pos: usize) -> bool {
+        if pos >= self.context.len() {
+            return pos == self.context.len();
+        }
+        if let Some(restored) = self.model.rewind_to(pos)
+            && restored <= pos
+        {
+            self.context.truncate(restored);
+            restored == pos
+        } else {
+            false
+        }
+    }
+
     /// Generate up to `steps` tokens after `all_tokens`.
     ///
     /// `steps < 0` means unbounded (capped at one million tokens); `steps == 0`
@@ -378,6 +421,44 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         Ok((logits, prompt_tokens))
     }
 
+    fn prefill_slice(
+        &mut self,
+        tokens: &[i32],
+        embeds: Option<&[Option<Vec<f32>>]>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(Vec<f32>, usize, bool), String> {
+        let mut prompt_tokens = 0usize;
+        // Prefer the prefill hook for a multi-token prompt and leave the
+        // single-token (and empty) case to the per-token loop.
+        let logits = match embeds {
+            Some(embeds) if !tokens.is_empty() => {
+                let out = self.model.prefill_embeds(tokens, embeds)?;
+                self.context.extend_from_slice(tokens);
+                prompt_tokens = tokens.len();
+                out
+            }
+            _ if tokens.len() > 1 => {
+                let out = self.model.prefill(tokens)?;
+                self.context.extend_from_slice(tokens);
+                prompt_tokens = tokens.len();
+                out
+            }
+            _ => {
+                let mut last = Vec::new();
+                for &id in tokens {
+                    if is_cancelled(cancel) {
+                        return Ok((last, prompt_tokens, true));
+                    }
+                    last = self.model.forward_token(id)?;
+                    self.context.push(id);
+                    prompt_tokens += 1;
+                }
+                last
+            }
+        };
+        Ok((logits, prompt_tokens, false))
+    }
+
     /// Aligns `self.context` to the longest reusable prefix of `all_tokens`
     /// (keeping at most `all_tokens.len() - 1` tokens so the final position
     /// always produces logits) and prefills the remaining suffix.
@@ -399,8 +480,11 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             .count();
         let keep = common.min(all_tokens.len().saturating_sub(1));
         if self.context.len() > keep {
-            if keep > 0 && self.model.rewind(keep) {
-                self.context.truncate(keep);
+            if keep > 0
+                && let Some(restored) = self.model.rewind_to(keep)
+                && restored <= keep
+            {
+                self.context.truncate(restored);
             } else {
                 self.model.reset();
                 self.context.clear();
@@ -408,37 +492,29 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         }
 
         let start = self.context.len();
-        let new_tokens = &all_tokens[start..];
-        let mut prompt_tokens = 0usize;
-        // Prefer the prefill hook for a multi-token prompt and leave the
-        // single-token (and empty) case to the per-token loop.
-        let logits = match embeds.map(|embeds| &embeds[start..]) {
-            Some(embeds) if !new_tokens.is_empty() => {
-                let out = self.model.prefill_embeds(new_tokens, embeds)?;
-                self.context.extend_from_slice(new_tokens);
-                prompt_tokens = new_tokens.len();
-                out
-            }
-            _ if new_tokens.len() > 1 => {
-                let out = self.model.prefill(new_tokens)?;
-                self.context.extend_from_slice(new_tokens);
-                prompt_tokens = new_tokens.len();
-                out
-            }
-            _ => {
-                let mut last = Vec::new();
-                for &id in new_tokens {
-                    if is_cancelled(cancel) {
-                        return Ok((last, prompt_tokens, true));
-                    }
-                    last = self.model.forward_token(id)?;
-                    self.context.push(id);
-                    prompt_tokens += 1;
-                }
-                last
-            }
+        let ckpt_pos = if self.model.needs_checkpoint() {
+            all_tokens.len().saturating_sub(CHECKPOINT_TAIL_MARGIN)
+        } else {
+            0
         };
-        Ok((logits, prompt_tokens, false))
+        if ckpt_pos > start {
+            let (_logits, n1, cancelled) = self.prefill_slice(
+                &all_tokens[start..ckpt_pos],
+                embeds.map(|e| &e[start..ckpt_pos]),
+                cancel,
+            )?;
+            if cancelled {
+                return Ok((Vec::new(), n1, true));
+            }
+            self.model.checkpoint();
+            let (logits, n2, cancelled) = self.prefill_slice(
+                &all_tokens[ckpt_pos..],
+                embeds.map(|e| &e[ckpt_pos..]),
+                cancel,
+            )?;
+            return Ok((logits, n1 + n2, cancelled));
+        }
+        self.prefill_slice(&all_tokens[start..], embeds.map(|e| &e[start..]), cancel)
     }
 
     /// Generate up to `steps` tokens, checking `cancel` before prefill and
@@ -882,6 +958,98 @@ mod tests {
         // the model continues from its existing state.
         let (out, _) = g.run(&[0, 3, 1], 1, None).unwrap();
         assert_eq!(out, vec![0, 3, 1, 5]);
+    }
+
+    struct CheckpointModel {
+        pos: usize,
+        resets: usize,
+        checkpoints: Vec<usize>,
+        rewound_to: Vec<usize>,
+        ran: Vec<i32>,
+    }
+
+    impl CheckpointModel {
+        fn new() -> Self {
+            Self {
+                pos: 0,
+                resets: 0,
+                checkpoints: Vec::new(),
+                rewound_to: Vec::new(),
+                ran: Vec::new(),
+            }
+        }
+    }
+
+    impl Model for CheckpointModel {
+        fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String> {
+            self.pos += 1;
+            self.ran.push(id);
+            Ok(vec![1.0, 0.0, 0.0, 0.0])
+        }
+
+        fn reset(&mut self) {
+            self.pos = 0;
+            self.resets += 1;
+            self.checkpoints.clear();
+        }
+
+        fn needs_checkpoint(&self) -> bool {
+            true
+        }
+
+        fn checkpoint(&mut self) {
+            self.checkpoints.push(self.pos);
+        }
+
+        fn rewind_to(&mut self, pos: usize) -> Option<usize> {
+            let ckpt = self
+                .checkpoints
+                .iter()
+                .copied()
+                .filter(|&c| c <= pos)
+                .max()?;
+            self.pos = ckpt;
+            self.rewound_to.push(ckpt);
+            Some(ckpt)
+        }
+    }
+
+    #[test]
+    fn checkpointing_model_reuses_prefix_across_thinking_strip_rewind() {
+        let mut g = Generator::new(CheckpointModel::new(), greedy(), FakeDecoder, vec![]);
+        // Turn 1: 20 tokens; generator takes a tail-margin checkpoint at 20 - 8 = 12.
+        let turn1: Vec<i32> = (0..20).collect();
+        let (_, stats1) = g.run(&turn1, 0, None).unwrap();
+        assert_eq!(stats1.prompt_tokens, 20);
+        assert_eq!(g.model().checkpoints, vec![12]);
+
+        // Turn 2 strips the last 2 tokens of turn 1 (e.g. `<think>\n`) and adds 5 new tokens.
+        // `common == 18`, `rewind(18)` would fail on recurrent models, `rewind_to(18)` hits 12.
+        g.model_mut().ran.clear();
+        let mut turn2: Vec<i32> = (0..18).collect();
+        turn2.extend_from_slice(&[90, 91, 92, 93, 94]);
+        let (out2, stats2) = g.run(&turn2, 0, None).unwrap();
+        assert_eq!(out2, turn2);
+        assert_eq!(g.model().resets, 0, "must not fall back to full reset");
+        assert_eq!(g.model().rewound_to, vec![12]);
+        assert_eq!(g.model().ran, turn2[12..]);
+        assert_eq!(stats2.prompt_tokens, turn2.len() - 12);
+    }
+
+    #[test]
+    fn checkpointing_model_append_only_turn_does_not_rewind() {
+        let mut g = Generator::new(CheckpointModel::new(), greedy(), FakeDecoder, vec![]);
+        let turn1: Vec<i32> = (0..20).collect();
+        g.run(&turn1, 0, None).unwrap();
+
+        g.model_mut().ran.clear();
+        let mut turn2 = turn1.clone();
+        turn2.extend_from_slice(&[80, 81, 82]);
+        let (out2, stats2) = g.run(&turn2, 0, None).unwrap();
+        assert_eq!(out2, turn2);
+        assert!(g.model().rewound_to.is_empty());
+        assert_eq!(g.model().ran, vec![80, 81, 82]);
+        assert_eq!(stats2.prompt_tokens, 3);
     }
 
     #[test]

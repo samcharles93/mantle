@@ -961,7 +961,7 @@ impl Batch {
         } else {
             None
         };
-        Ok(Self {
+        let batch = Self {
             n,
             x: cuda.alloc_f32(n * hidden)?,
             normed: cuda.alloc_f32(n * hidden)?,
@@ -994,8 +994,10 @@ impl Batch {
                 xsc2: cuda.alloc_f32(n * blocks)?,
                 reuse: QuantReuse::default(),
             },
-            moe: MoeBatchScratch::default(),
-        })
+            moe: MoeBatchScratch::preallocate(cuda, model, n)?,
+        };
+        super::ensure_prefill_headroom(cuda)?;
+        Ok(batch)
     }
 }
 

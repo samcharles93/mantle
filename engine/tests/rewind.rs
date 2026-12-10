@@ -106,3 +106,42 @@ fn a_wrapped_ring_refuses_to_rewind() {
     wrapped.prefill(&tokens(1, 9)).expect("prefill");
     assert!(!wrapped.rewind(4), "position 8 overwrote position 0's slot");
 }
+
+fn check_checkpoint_rewind_cpu(label: &str, make_instance: impl Fn() -> Instance, tol: f32) {
+    let (kept, dropped, tail) = (tokens(3, 12), tokens(29, 10), tokens(47, 8));
+
+    let mut fresh = Runner::load(make_instance()).expect("fresh");
+    let want = fresh
+        .prefill(&[kept.as_slice(), &tail].concat())
+        .expect("fresh prefill");
+
+    let mut model = Runner::load(make_instance()).expect("model");
+    assert!(model.needs_checkpoint(), "{label} needs checkpoint");
+    model.prefill(&kept).expect("kept prefill");
+    model.checkpoint();
+    model.prefill(&dropped).expect("dropped prefill");
+    assert_eq!(model.rewind_to(kept.len() + 3), Some(kept.len()));
+    let got = model.prefill(&tail).expect("tail prefill");
+
+    let mut stale = Runner::load(make_instance()).expect("stale");
+    stale
+        .prefill(&[kept.as_slice(), &dropped].concat())
+        .expect("stale prefill");
+    let wrong = stale.prefill(&tail).expect("stale tail");
+
+    let residual = relative(&got, &want);
+    let without_rewind = relative(&wrong, &want);
+    eprintln!("{label}: checkpoint rewind {residual:.2e}, stale {without_rewind:.2e}");
+    assert!(residual < tol, "{label}: residual {residual:.2e}");
+    assert!(
+        without_rewind > 1e-2,
+        "{label}: check cannot discriminate ({without_rewind:.2e})"
+    );
+}
+
+#[test]
+fn checkpoints_enable_rewind_for_recurrent_qsa_and_wrapped_ring_cpu() {
+    check_checkpoint_rewind_cpu("lfm2_moe", || load("lfm2_moe"), 1e-5);
+    check_checkpoint_rewind_cpu("qwen4_moe", || load("qwen4_moe"), 1e-5);
+    check_checkpoint_rewind_cpu("windowed(8)", || windowed(8), 1e-5);
+}
