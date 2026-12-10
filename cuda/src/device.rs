@@ -3225,6 +3225,7 @@ impl HostRoutedFfn {
             false
         };
         drop(d2h_enq);
+        mantle_kernels::parallel::prewake_moe_pool();
         // Wait only for the D2H copies (`norm` + device routing selection); GPU
         // shared expert continues concurrently on the stream while CPU computes
         // routed experts.

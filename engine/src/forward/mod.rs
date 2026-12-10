@@ -37,8 +37,9 @@ use std::sync::OnceLock;
 
 use mantle_kernels::gemm::layout::{Family, grouped_regions, is_packed4_dtype, quant_layout};
 use mantle_kernels::gemm::quant::{
-    Packed4x8Ref, QuantCacheRef, QuantMat, can_batch_quant, dequantize_row,
-    matmat_quant_rows_serial, matvec_packed4, matvec_packed4_group,
+    Nq4ActBatch, Packed4x8Ref, QuantCacheRef, QuantMat, can_batch_quant, can_nq4_prequant,
+    dequantize_row, matmat_nq4_prequant, matmat_quant_rows_serial, matvec_packed4,
+    matvec_packed4_group,
 };
 use mantle_kernels::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
 use mantle_kernels::quant::{
@@ -4240,16 +4241,25 @@ fn run_moe_quant_grouped(
         x: Vec<f32>,
         gate_up: Vec<f32>,
         act: Vec<f32>,
+        gu_act: Nq4ActBatch,
+        dn_act: Nq4ActBatch,
     }
     thread_local! {
         static DOWN_SLAB: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        static XS_ACT_BATCH: std::cell::RefCell<Nq4ActBatch> =
+            const { std::cell::RefCell::new(Nq4ActBatch::new()) };
         static QUANT_GROUP_SCRATCH: std::cell::RefCell<QuantGroupScratch> =
             const { std::cell::RefCell::new(QuantGroupScratch {
                 x: Vec::new(),
                 gate_up: Vec::new(),
                 act: Vec::new(),
+                gu_act: Nq4ActBatch::new(),
+                dn_act: Nq4ActBatch::new(),
             }) };
     }
+    let seq = xs.len() / hidden;
+    let gu_prequant = can_nq4_prequant(&gu_qm);
+    let dn_prequant = can_nq4_prequant(&dn_qm);
     let need_slab = selections.len() * hidden;
     DOWN_SLAB.with(|slab_cell| {
         let mut down_slab_vec = slab_cell.borrow_mut();
@@ -4257,45 +4267,88 @@ fn run_moe_quant_grouped(
             down_slab_vec.resize(need_slab, 0.0);
         }
         let down_slab = &mut down_slab_vec[..need_slab];
-        let work = partition_expert_work(selections, down_slab, hidden);
+        let mut work = partition_expert_work(selections, down_slab, hidden);
+        // Sort ascending so `pop()` hands the largest-batch experts to fast cores first (LPT).
+        work.sort_unstable_by_key(|&(_, group, _)| group.len());
+        let total_experts = work.len();
 
         parallel::init();
-        work.into_par_iter().for_each(|(expert, group, dst)| {
-            QUANT_GROUP_SCRATCH.with(|cell| {
-                let mut guard = cell.borrow_mut();
-                let buf = &mut *guard;
-                let rows = group.len();
-                gather_expert_rows(&mut buf.x, xs, group, hidden);
-                if buf.gate_up.len() < rows * gu_rows {
-                    buf.gate_up.resize(rows * gu_rows, 0.0);
-                }
-                if buf.act.len() < rows * width {
-                    buf.act.resize(rows * width, 0.0);
-                }
-                matmat_quant_rows_serial(
-                    &mut buf.gate_up[..rows * gu_rows],
-                    &gu_qm,
-                    expert * gu_rows,
-                    gu_rows,
-                    &buf.x[..rows * hidden],
-                    rows,
-                );
-                activate_stacked_gate_up(
-                    &mut buf.act[..rows * width],
-                    &buf.gate_up[..rows * gu_rows],
-                    stacked.rows,
-                    width,
-                    rows,
-                    activation,
-                );
-                matmat_quant_rows_serial(
-                    dst,
-                    &dn_qm,
-                    expert * hidden,
-                    hidden,
-                    &buf.act[..rows * width],
-                    rows,
-                );
+        let workers = rayon::current_num_threads().max(1).min(total_experts);
+        let queue = std::sync::Mutex::new(work);
+        XS_ACT_BATCH.with(|xs_cell| {
+            let mut xs_batch = xs_cell.borrow_mut();
+            if gu_prequant {
+                xs_batch.quantize_rows(xs, seq, hidden, seq >= 4);
+            }
+            let xs_ref = &*xs_batch;
+            (0..workers).into_par_iter().for_each(|_| {
+                QUANT_GROUP_SCRATCH.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    let buf = &mut *guard;
+                    loop {
+                        let item = queue.lock().expect("expert queue poisoned").pop();
+                        let Some((expert, group, dst)) = item else {
+                            break;
+                        };
+                        let rows = group.len();
+                        if buf.gate_up.len() < rows * gu_rows {
+                            buf.gate_up.resize(rows * gu_rows, 0.0);
+                        }
+                        if buf.act.len() < rows * width {
+                            buf.act.resize(rows * width, 0.0);
+                        }
+                        if gu_prequant {
+                            buf.gu_act.gather_from_selections(xs_ref, group);
+                            let ok = matmat_nq4_prequant(
+                                &mut buf.gate_up[..rows * gu_rows],
+                                &gu_qm,
+                                expert * gu_rows,
+                                gu_rows,
+                                &buf.gu_act,
+                            );
+                            debug_assert!(ok);
+                        } else {
+                            gather_expert_rows(&mut buf.x, xs, group, hidden);
+                            matmat_quant_rows_serial(
+                                &mut buf.gate_up[..rows * gu_rows],
+                                &gu_qm,
+                                expert * gu_rows,
+                                gu_rows,
+                                &buf.x[..rows * hidden],
+                                rows,
+                            );
+                        }
+                        activate_stacked_gate_up(
+                            &mut buf.act[..rows * width],
+                            &buf.gate_up[..rows * gu_rows],
+                            stacked.rows,
+                            width,
+                            rows,
+                            activation,
+                        );
+                        if dn_prequant {
+                            buf.dn_act
+                                .quantize_rows(&buf.act[..rows * width], rows, width, false);
+                            let ok = matmat_nq4_prequant(
+                                dst,
+                                &dn_qm,
+                                expert * hidden,
+                                hidden,
+                                &buf.dn_act,
+                            );
+                            debug_assert!(ok);
+                        } else {
+                            matmat_quant_rows_serial(
+                                dst,
+                                &dn_qm,
+                                expert * hidden,
+                                hidden,
+                                &buf.act[..rows * width],
+                                rows,
+                            );
+                        }
+                    }
+                });
             });
         });
 

@@ -679,7 +679,15 @@ fn fill_nq4_activation_planes(planes: &mut [u8], x: &[i16]) {
         let last = (blocks / 2) * NQ4_PLANE_PAIR_BYTES;
         planes[last..last + NQ4_PLANE_PAIR_BYTES].fill(0);
     }
-    for blk in 0..blocks {
+    let start_blk = if cpu::features().avx2 && blocks >= 2 {
+        let pairs = blocks / 2;
+        // SAFETY: avx2 detected; `x` holds `pairs * 64` i16s and `planes` holds `pairs * 128` bytes.
+        unsafe { avx2::fill_nq4_plane_pairs(planes.as_mut_ptr(), x.as_ptr(), pairs) };
+        pairs * 2
+    } else {
+        0
+    };
+    for blk in start_blk..blocks {
         let base = (blk / 2) * NQ4_PLANE_PAIR_BYTES + (blk % 2) * 16;
         let xs = &x[blk * BLOCK..(blk + 1) * BLOCK];
         for (j, pair) in xs.as_chunks::<2>().0.iter().enumerate() {
@@ -1271,6 +1279,48 @@ mod avx2 {
 
     /// One 16-byte `nq4` block as its 32 int8 levels, elements 0..16 then
     /// 16..32.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn fill_nq4_plane_pairs(planes: *mut u8, x: *const i16, pairs: usize) {
+        // SAFETY: caller ensures `x` has `pairs * 64` i16s and `planes` has `pairs * 128` bytes.
+        unsafe {
+            let bias = _mm256_set1_epi16(-32768);
+            let shuf = _mm256_setr_epi8(
+                0, 4, 8, 12, 2, 6, 10, 14, 1, 5, 9, 13, 3, 7, 11, 15, 0, 4, 8, 12, 2, 6, 10, 14, 1,
+                5, 9, 13, 3, 7, 11, 15,
+            );
+            let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+            for p in 0..pairs {
+                let xp = x.add(p * 64);
+                let pp = planes.add(p * super::NQ4_PLANE_PAIR_BYTES);
+                let a0 = _mm256_xor_si256(_mm256_loadu_si256(xp.cast()), bias);
+                let a1 = _mm256_xor_si256(_mm256_loadu_si256(xp.add(16).cast()), bias);
+                let b0 = _mm256_xor_si256(_mm256_loadu_si256(xp.add(32).cast()), bias);
+                let b1 = _mm256_xor_si256(_mm256_loadu_si256(xp.add(48).cast()), bias);
+                let pa0 = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(a0, shuf), perm);
+                let pa1 = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(a1, shuf), perm);
+                let pb0 = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(b0, shuf), perm);
+                let pb1 = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(b1, shuf), perm);
+                let a_ev = _mm256_unpacklo_epi64(pa0, pa1);
+                let a_od = _mm256_unpackhi_epi64(pa0, pa1);
+                let b_ev = _mm256_unpacklo_epi64(pb0, pb1);
+                let b_od = _mm256_unpackhi_epi64(pb0, pb1);
+                _mm256_storeu_si256(pp.cast(), _mm256_permute2x128_si256(a_ev, b_ev, 0x20));
+                _mm256_storeu_si256(
+                    pp.add(32).cast(),
+                    _mm256_permute2x128_si256(a_od, b_od, 0x20),
+                );
+                _mm256_storeu_si256(
+                    pp.add(64).cast(),
+                    _mm256_permute2x128_si256(a_ev, b_ev, 0x31),
+                );
+                _mm256_storeu_si256(
+                    pp.add(96).cast(),
+                    _mm256_permute2x128_si256(a_od, b_od, 0x31),
+                );
+            }
+        }
+    }
+
     #[inline(always)]
     unsafe fn nq4_levels_i8x32(src: *const u8) -> (__m128i, __m128i) {
         // SAFETY: the caller guarantees 16 readable bytes at `src`; the table
@@ -1807,6 +1857,7 @@ mod vnni {
     /// lose it.
     macro_rules! vex_vnni {
         ($name:ident, $op:literal) => {
+            #[inline]
             #[target_feature(enable = "avx2,avxvnni")]
             unsafe fn $name(acc: __m256i, a: __m256i, b: __m256i) -> __m256i {
                 let mut out = acc;
@@ -1934,6 +1985,27 @@ mod vnni {
     /// i16 `vpmaddwd` path bit for bit.
     #[inline]
     #[target_feature(enable = "avx2,avxvnni")]
+    unsafe fn nq4_pair_partials_loaded(
+        v: __m256i,
+        p: [__m256i; 4],
+        mask: __m256i,
+        table: __m256i,
+        bias: __m256i,
+    ) -> __m256i {
+        // SAFETY: pure register VNNI work on loaded activation plane vectors.
+        unsafe {
+            let even = _mm256_shuffle_epi8(table, _mm256_and_si256(v, mask));
+            let odd = _mm256_shuffle_epi8(table, _mm256_and_si256(_mm256_srli_epi16(v, 4), mask));
+            let zero = _mm256_setzero_si256();
+            let sum_q = dpbusd(dpbusd(zero, bias, even), bias, odd);
+            let lo = dpbusd(dpbusd(zero, p[0], even), p[1], odd);
+            let hi = dpbusd(dpbusd(zero, p[2], even), p[3], odd);
+            _mm256_add_epi32(lo, _mm256_slli_epi32(_mm256_sub_epi32(hi, sum_q), 8))
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,avxvnni")]
     unsafe fn nq4_pair_partials(v: __m256i, planes: *const u8) -> __m256i {
         // SAFETY: the caller guarantees 128 readable bytes at `planes` and 16
         // bytes at `NQ4_LEVELS`.
@@ -1942,15 +2014,9 @@ mod vnni {
             let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(
                 mcf::NQ4_LEVELS.as_ptr() as *const __m128i
             ));
-            let even = _mm256_shuffle_epi8(table, _mm256_and_si256(v, mask));
-            let odd = _mm256_shuffle_epi8(table, _mm256_and_si256(_mm256_srli_epi16(v, 4), mask));
             let bias = _mm256_set1_epi8(-128);
-            let zero = _mm256_setzero_si256();
-            let sum_q = dpbusd(dpbusd(zero, bias, even), bias, odd);
             let load = |i: usize| _mm256_loadu_si256(planes.add(i * 32) as *const __m256i);
-            let lo = dpbusd(dpbusd(zero, load(0), even), load(1), odd);
-            let hi = dpbusd(dpbusd(zero, load(2), even), load(3), odd);
-            _mm256_add_epi32(lo, _mm256_slli_epi32(_mm256_sub_epi32(hi, sum_q), 8))
+            nq4_pair_partials_loaded(v, [load(0), load(1), load(2), load(3)], mask, table, bias)
         }
     }
 
@@ -2024,7 +2090,75 @@ mod vnni {
         // SAFETY: caller checked all slices cover `rows` rows and `blocks` blocks.
         unsafe {
             let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-            for (r, slot) in dst.iter_mut().enumerate().take(rows) {
+            let mask = _mm256_set1_epi8(0x0F);
+            let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                mcf::NQ4_LEVELS.as_ptr() as *const __m128i
+            ));
+            let bias = _mm256_set1_epi8(-128);
+            let mut r = 0usize;
+            while r + 2 <= rows {
+                let dp0 = data_ptr.add(r * row_data_bytes);
+                let dp1 = dp0.add(row_data_bytes);
+                let sp0 = scales_ptr.add(r * row_scale_bytes);
+                let sp1 = sp0.add(row_scale_bytes);
+                let mut acc0 = _mm256_setzero_ps();
+                let mut acc1 = _mm256_setzero_ps();
+                let mut b = 0usize;
+                while b + 8 <= blocks {
+                    if b + 16 <= blocks {
+                        _mm_prefetch(dp0.add((b + 16) * 16) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(dp1.add((b + 16) * 16) as *const i8, _MM_HINT_T0);
+                    }
+                    let p_b = pp.add((b / 2) * PAIR);
+                    let pair = |k: usize| {
+                        let q = p_b.add(k * PAIR);
+                        let p = [
+                            _mm256_loadu_si256(q as *const __m256i),
+                            _mm256_loadu_si256(q.add(32) as *const __m256i),
+                            _mm256_loadu_si256(q.add(64) as *const __m256i),
+                            _mm256_loadu_si256(q.add(96) as *const __m256i),
+                        ];
+                        let v0 = _mm256_loadu_si256(dp0.add((b + k * 2) * 16) as *const __m256i);
+                        let v1 = _mm256_loadu_si256(dp1.add((b + k * 2) * 16) as *const __m256i);
+                        (
+                            nq4_pair_partials_loaded(v0, p, mask, table, bias),
+                            nq4_pair_partials_loaded(v1, p, mask, table, bias),
+                        )
+                    };
+                    let (a0, b0) = pair(0);
+                    let (a1, b1) = pair(1);
+                    let h1a = _mm256_hadd_epi32(a0, a1);
+                    let h1b = _mm256_hadd_epi32(b0, b1);
+                    let (a2, b2) = pair(2);
+                    let (a3, b3) = pair(3);
+                    let h2a = _mm256_hadd_epi32(a2, a3);
+                    let h2b = _mm256_hadd_epi32(b2, b3);
+                    let d0 = _mm256_cvtepi32_ps(_mm256_permutevar8x32_epi32(
+                        _mm256_hadd_epi32(h1a, h2a),
+                        order,
+                    ));
+                    let d1 = _mm256_cvtepi32_ps(_mm256_permutevar8x32_epi32(
+                        _mm256_hadd_epi32(h1b, h2b),
+                        order,
+                    ));
+                    let xsv = _mm256_loadu_ps(xs.add(b));
+                    let ws0 = super::avx2::load_bf16_scales_x8::<BPG>(sp0, b);
+                    let ws1 = super::avx2::load_bf16_scales_x8::<BPG>(sp1, b);
+                    acc0 = _mm256_fmadd_ps(d0, _mm256_mul_ps(ws0, xsv), acc0);
+                    acc1 = _mm256_fmadd_ps(d1, _mm256_mul_ps(ws1, xsv), acc1);
+                    b += 8;
+                }
+                let mut s0 = super::avx2::hsum_ps(acc0);
+                let mut s1 = super::avx2::hsum_ps(acc1);
+                if b < blocks {
+                    s0 += nq4_tail_blocks(dp0, pp, xs, w, r, b, blocks);
+                    s1 += nq4_tail_blocks(dp1, pp, xs, w, r + 1, b, blocks);
+                }
+                *dst.get_unchecked_mut(r) = s0;
+                *dst.get_unchecked_mut(r + 1) = s1;
+                r += 2;
+            }
+            if r < rows {
                 let dp = data_ptr.add(r * row_data_bytes);
                 let sp = scales_ptr.add(r * row_scale_bytes);
                 let mut acc = _mm256_setzero_ps();
@@ -2041,7 +2175,7 @@ mod vnni {
                 if b < blocks {
                     s += nq4_tail_blocks(dp, pp, xs, w, r, b, blocks);
                 }
-                *slot = s;
+                *dst.get_unchecked_mut(r) = s;
             }
         }
     }

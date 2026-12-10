@@ -22,7 +22,7 @@ use crate::gemm::layout::{
     BLOCK, Family, MAX_BLOCKS_PER_ROW, QuantLayout, decode_packed4_row, grouped_regions,
     is_packed4_dtype, packed4_row_scales, quant_layout,
 };
-use crate::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
+use crate::gemm::quant_act::{QuantOutputs, quantize_activation_blocks, quantize_u8_pair_blocks};
 use crate::quant::{
     K6_BLOCK_BYTES, K6Weights, NQ4_BLOCK_BYTES, Nq4Weights, TqWeights, decode_k6_row,
     decode_nq4_row, decode_tq_row,
@@ -997,6 +997,169 @@ pub fn matmat_quant(dst: &mut [f32], w: &QuantMat<'_>, x: &[f32], n: usize) {
 /// Serial form of [`matmat_quant`]; same results as the parallel form.
 pub fn matmat_quant_serial(dst: &mut [f32], w: &QuantMat<'_>, x: &[f32], n: usize) {
     matmat_quant_impl(dst, w, x, n, true)
+}
+
+/// Pre-quantized activation batch for [`matmat_nq4_prequant`], holding biased
+/// pair-order `u8` activations (`[even0..15, odd0..15] ^ 0x80`) and per-block
+/// `f32` scales so a caller can quantize shared inputs once and reuse the
+/// buffers across multiple matrix multiplies without heap churn.
+#[derive(Clone, Debug, Default)]
+pub struct Nq4ActBatch {
+    pub n: usize,
+    pub blocks: usize,
+    pub u8_pair: Vec<u8>,
+    pub scales: Vec<f32>,
+}
+
+impl Nq4ActBatch {
+    pub const fn new() -> Self {
+        Self {
+            n: 0,
+            blocks: 0,
+            u8_pair: Vec::new(),
+            scales: Vec::new(),
+        }
+    }
+
+    /// Quantizes `n` rows of length `cols` (a multiple of 32) from `x`.
+    pub fn quantize_rows(&mut self, x: &[f32], n: usize, cols: usize, parallel_rows: bool) {
+        assert!(
+            cols.is_multiple_of(BLOCK),
+            "nq4 batch cols must be 32-aligned"
+        );
+        let blocks = cols / BLOCK;
+        self.n = n;
+        self.blocks = blocks;
+        let need_u8 = n * cols;
+        let need_s = n * blocks;
+        if self.u8_pair.len() < need_u8 {
+            self.u8_pair.resize(need_u8, 0);
+        }
+        if self.scales.len() < need_s {
+            self.scales.resize(need_s, 0.0);
+        }
+        if n == 0 || cols == 0 {
+            return;
+        }
+        assert!(x.len() >= need_u8, "nq4 batch input shorter than n * cols");
+        let xrows = &x[..need_u8];
+        let u8_out = &mut self.u8_pair[..need_u8];
+        let s_out = &mut self.scales[..need_s];
+        if parallel_rows && n >= 4 {
+            parallel::init();
+            xrows
+                .par_chunks_exact(cols)
+                .zip(u8_out.par_chunks_exact_mut(cols))
+                .zip(s_out.par_chunks_exact_mut(blocks))
+                .for_each(|((xr, ur), sr)| quantize_u8_pair_blocks(xr, blocks, sr, ur));
+        } else {
+            for ((xr, ur), sr) in xrows
+                .chunks_exact(cols)
+                .zip(u8_out.chunks_exact_mut(cols))
+                .zip(s_out.chunks_exact_mut(blocks))
+            {
+                quantize_u8_pair_blocks(xr, blocks, sr, ur);
+            }
+        }
+    }
+
+    /// Gathers pre-quantized rows indexed by `group[..].1` from `src`.
+    pub fn gather_from_selections(&mut self, src: &Self, group: &[(usize, usize, f32)]) {
+        let n = group.len();
+        let blocks = src.blocks;
+        let row_bytes = blocks * BLOCK;
+        self.n = n;
+        self.blocks = blocks;
+        let need_u8 = n * row_bytes;
+        let need_s = n * blocks;
+        if self.u8_pair.len() < need_u8 {
+            self.u8_pair.resize(need_u8, 0);
+        }
+        if self.scales.len() < need_s {
+            self.scales.resize(need_s, 0.0);
+        }
+        for (slot, &(_, pos, _)) in group.iter().enumerate() {
+            let src_u8 = pos * row_bytes;
+            let dst_u8 = slot * row_bytes;
+            self.u8_pair[dst_u8..dst_u8 + row_bytes]
+                .copy_from_slice(&src.u8_pair[src_u8..src_u8 + row_bytes]);
+            let src_s = pos * blocks;
+            let dst_s = slot * blocks;
+            self.scales[dst_s..dst_s + blocks].copy_from_slice(&src.scales[src_s..src_s + blocks]);
+        }
+    }
+}
+
+/// Returns `true` when `w` is an `nq4` weight supported by [`matmat_nq4_prequant`]
+/// on this host CPU.
+pub fn can_nq4_prequant(w: &QuantMat<'_>) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f = cpu::features();
+        if !f.avx2 || !f.avxvnni {
+            return false;
+        }
+        raw_nq4(w).is_some_and(|nq4| matches!(nq4.blocks_per_group, 1 | 2 | 4 | 8))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = w;
+        false
+    }
+}
+
+/// Direct `nq4 x q8` batched matrix multiply reading pre-quantized activation
+/// rows from `act` without intermediate `i8` weight decoding or heap
+/// allocation. Returns `false` if the weight or host CPU is unsupported.
+pub fn matmat_nq4_prequant(
+    dst: &mut [f32],
+    w: &QuantMat<'_>,
+    row0: usize,
+    row_count: usize,
+    act: &Nq4ActBatch,
+) -> bool {
+    if row_count == 0 || act.n == 0 || w.cols == 0 {
+        return true;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f = cpu::features();
+        if !f.avx2 || !f.avxvnni {
+            return false;
+        }
+        let Some(nq4) = raw_nq4(w) else {
+            return false;
+        };
+        if !matches!(nq4.blocks_per_group, 1 | 2 | 4 | 8) {
+            return false;
+        }
+        let Some(row1) = row0.checked_add(row_count) else {
+            return false;
+        };
+        if row1 > w.rows || w.cols != act.blocks * BLOCK {
+            return false;
+        }
+        assert!(dst.len() >= act.n * row_count, "nq4 prequant dst too short");
+        // SAFETY: avx2 and avxvnni detected; row bounds and buffer sizes verified.
+        unsafe {
+            avx2::matmat_nq4_prequant_vnni(
+                dst,
+                &nq4,
+                row0,
+                row1,
+                act.blocks,
+                &act.u8_pair[..act.n * act.blocks * BLOCK],
+                &act.scales[..act.n * act.blocks],
+                act.n,
+            );
+        }
+        true
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (dst, w, row0, row_count, act);
+        false
+    }
 }
 
 /// Serial [`matmat_quant`] restricted to contiguous weight rows
@@ -2560,6 +2723,7 @@ fn block_dots(w: &[i8], x: &[i8], out: &mut [i32]) {
 mod avx2 {
     use super::BLOCK;
     use super::fp16_to_f32;
+    use crate::quant::{NQ4_BLOCK_BYTES, Nq4Weights};
     use core::arch::x86_64::*;
 
     /// Fills `out[b*8 + j] = weight_scale[r + j][b]` for a k-family group
@@ -3327,6 +3491,7 @@ mod avx2 {
     /// Rust's `_mm256_dpbusd_epi32` lowers to EVEX (`62 ...`), which faults on
     /// CPUs with AVX-VNNI but no AVX-512, such as Alder Lake. The `{vex}`
     /// pseudo-prefix forces the VEX form.
+    #[inline]
     #[target_feature(enable = "avx2,avxvnni")]
     unsafe fn dpbusd(acc: __m256i, a: __m256i, b: __m256i) -> __m256i {
         let mut out = acc;
@@ -3520,6 +3685,330 @@ mod avx2 {
                 sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(d0, _mm256_mul_ps(ws, x0)));
             }
             _mm256_storeu_ps(out.as_mut_ptr(), sum0);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn unpack_nq4_pair_i8(p: *const u8, mask128: __m128i, table256: __m256i) -> __m256i {
+        // SAFETY: caller ensures 16 readable bytes at `p` and AVX2.
+        unsafe {
+            let v = _mm_loadu_si128(p.cast::<__m128i>());
+            let lo = _mm_and_si128(v, mask128);
+            let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask128);
+            _mm256_shuffle_epi8(table256, _mm256_set_m128i(hi, lo))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn reduce_4x8(a0: __m256i, a1: __m256i, a2: __m256i, a3: __m256i) -> __m128i {
+        // SAFETY: pure register work on 256-bit vectors.
+        unsafe {
+            let p01 = _mm256_hadd_epi32(a0, a1);
+            let p23 = _mm256_hadd_epi32(a2, a3);
+            let q03 = _mm256_hadd_epi32(p01, p23);
+            _mm_add_epi32(
+                _mm256_castsi256_si128(q03),
+                _mm256_extracti128_si256(q03, 1),
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn load_bf16_scales_x4<const BPG: usize>(sp: [*const u8; 4], b: usize) -> __m128 {
+        // SAFETY: caller guarantees `sp[j]` covers group `b / BPG`.
+        unsafe {
+            let off = (b / BPG) * 2;
+            let s = |j: usize| -> i32 {
+                (u16::from_le_bytes([*sp[j].add(off), *sp[j].add(off + 1)]) as i32) << 16
+            };
+            _mm_castsi128_ps(_mm_setr_epi32(s(0), s(1), s(2), s(3)))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn load_bf16_scales_x8_ptrs<const BPG: usize>(sp: [*const u8; 8], b: usize) -> __m256 {
+        // SAFETY: caller guarantees `sp[j]` covers group `b / BPG`.
+        unsafe {
+            let off = (b / BPG) * 2;
+            let s = |j: usize| -> i32 {
+                (u16::from_le_bytes([*sp[j].add(off), *sp[j].add(off + 1)]) as i32) << 16
+            };
+            _mm256_castsi256_ps(_mm256_setr_epi32(
+                s(0),
+                s(1),
+                s(2),
+                s(3),
+                s(4),
+                s(5),
+                s(6),
+                s(7),
+            ))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    unsafe fn nq4_8x1_bpg<const BPG: usize>(
+        dst: &mut [f32],
+        nq4: &Nq4Weights<'_>,
+        row0: usize,
+        row1: usize,
+        blocks: usize,
+        u8_pair: &[u8],
+        x_scales: &[f32],
+    ) -> usize {
+        let data_ptr = nq4.data.as_ptr();
+        let scales_ptr = nq4.scales.as_ptr();
+        let row_data = blocks * NQ4_BLOCK_BYTES;
+        let row_scale = nq4.groups_per_row * 2;
+        let mut i = row0;
+        // SAFETY: bounds checked in `matmat_nq4_prequant`; avx2+fma+avxvnni enabled.
+        unsafe {
+            let mask128 = _mm_set1_epi8(0x0F);
+            let table256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                mcf::NQ4_LEVELS.as_ptr() as *const __m128i
+            ));
+            let c80 = _mm256_set1_epi8(-128);
+            let zero = _mm256_setzero_si256();
+            while i + 8 <= row1 {
+                let dp: [*const u8; 8] = std::array::from_fn(|j| data_ptr.add((i + j) * row_data));
+                let sp: [*const u8; 8] =
+                    std::array::from_fn(|j| scales_ptr.add((i + j) * row_scale));
+                let mut acc = _mm256_setzero_ps();
+                for b in 0..blocks {
+                    let xv = _mm256_loadu_si256(u8_pair.as_ptr().add(b * BLOCK).cast());
+                    let d = |j: usize| -> __m256i {
+                        let w = unpack_nq4_pair_i8(dp[j].add(b * 16), mask128, table256);
+                        _mm256_sub_epi32(dpbusd(zero, xv, w), dpbusd(zero, c80, w))
+                    };
+                    let dots = reduce_8x8(d(0), d(1), d(2), d(3), d(4), d(5), d(6), d(7));
+                    let wsb = load_bf16_scales_x8_ptrs::<BPG>(sp, b);
+                    let xs = _mm256_set1_ps(*x_scales.get_unchecked(b));
+                    acc = _mm256_add_ps(acc, _mm256_mul_ps(dots, _mm256_mul_ps(wsb, xs)));
+                }
+                _mm256_storeu_ps(dst.as_mut_ptr().add(i - row0), acc);
+                i += 8;
+            }
+        }
+        i
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    unsafe fn nq4_4xm_bpg<const M: usize, const BPG: usize>(
+        dst: &mut [f32],
+        ld: usize,
+        nq4: &Nq4Weights<'_>,
+        row0: usize,
+        row_start: usize,
+        row1: usize,
+        blocks: usize,
+        u8_pair: &[u8],
+        x_scales: &[f32],
+        r0: usize,
+    ) -> usize {
+        let data_ptr = nq4.data.as_ptr();
+        let scales_ptr = nq4.scales.as_ptr();
+        let row_data = blocks * NQ4_BLOCK_BYTES;
+        let row_scale = nq4.groups_per_row * 2;
+        let row_len = blocks * BLOCK;
+        let mut i = row_start;
+        // SAFETY: bounds checked in `matmat_nq4_prequant`; avx2+fma+avxvnni enabled.
+        unsafe {
+            let mask128 = _mm_set1_epi8(0x0F);
+            let table256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                mcf::NQ4_LEVELS.as_ptr() as *const __m128i
+            ));
+            let c80 = _mm256_set1_epi8(-128);
+            let zero = _mm256_setzero_si256();
+            while i + 4 <= row1 {
+                let dp: [*const u8; 4] = std::array::from_fn(|j| data_ptr.add((i + j) * row_data));
+                let sp: [*const u8; 4] =
+                    std::array::from_fn(|j| scales_ptr.add((i + j) * row_scale));
+                let mut acc = [_mm_setzero_ps(); M];
+                for b in 0..blocks {
+                    let w0 = unpack_nq4_pair_i8(dp[0].add(b * 16), mask128, table256);
+                    let w1 = unpack_nq4_pair_i8(dp[1].add(b * 16), mask128, table256);
+                    let w2 = unpack_nq4_pair_i8(dp[2].add(b * 16), mask128, table256);
+                    let w3 = unpack_nq4_pair_i8(dp[3].add(b * 16), mask128, table256);
+                    let wb = reduce_4x8(
+                        dpbusd(zero, c80, w0),
+                        dpbusd(zero, c80, w1),
+                        dpbusd(zero, c80, w2),
+                        dpbusd(zero, c80, w3),
+                    );
+                    let ws = load_bf16_scales_x4::<BPG>(sp, b);
+                    for (t, acc_t) in acc.iter_mut().enumerate() {
+                        let r = r0 + t;
+                        let xv = _mm256_loadu_si256(
+                            u8_pair.as_ptr().add(r * row_len + b * BLOCK).cast(),
+                        );
+                        let raw = reduce_4x8(
+                            dpbusd(zero, xv, w0),
+                            dpbusd(zero, xv, w1),
+                            dpbusd(zero, xv, w2),
+                            dpbusd(zero, xv, w3),
+                        );
+                        let dots = _mm_cvtepi32_ps(_mm_sub_epi32(raw, wb));
+                        let xs = _mm_set1_ps(*x_scales.get_unchecked(r * blocks + b));
+                        *acc_t = _mm_add_ps(*acc_t, _mm_mul_ps(dots, _mm_mul_ps(ws, xs)));
+                    }
+                }
+                for (t, &acc_t) in acc.iter().enumerate() {
+                    let out_ptr = dst.as_mut_ptr().add((r0 + t) * ld + (i - row0));
+                    _mm_storeu_ps(out_ptr, acc_t);
+                }
+                i += 4;
+            }
+        }
+        i
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    unsafe fn nq4_1xm_bpg<const M: usize, const BPG: usize>(
+        dst: &mut [f32],
+        ld: usize,
+        nq4: &Nq4Weights<'_>,
+        row0: usize,
+        row_start: usize,
+        row1: usize,
+        blocks: usize,
+        u8_pair: &[u8],
+        x_scales: &[f32],
+        r0: usize,
+    ) {
+        let data_ptr = nq4.data.as_ptr();
+        let scales_ptr = nq4.scales.as_ptr();
+        let row_data = blocks * NQ4_BLOCK_BYTES;
+        let row_scale = nq4.groups_per_row * 2;
+        let row_len = blocks * BLOCK;
+        // SAFETY: bounds checked in `matmat_nq4_prequant`; avx2+fma+avxvnni enabled.
+        unsafe {
+            let mask128 = _mm_set1_epi8(0x0F);
+            let table256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                mcf::NQ4_LEVELS.as_ptr() as *const __m128i
+            ));
+            let c80 = _mm256_set1_epi8(-128);
+            let zero = _mm256_setzero_si256();
+            for i in row_start..row1 {
+                let dp = data_ptr.add(i * row_data);
+                let sp = scales_ptr.add(i * row_scale);
+                let mut acc = [0.0f32; M];
+                for b in 0..blocks {
+                    let w = unpack_nq4_pair_i8(dp.add(b * 16), mask128, table256);
+                    let wb = hsum8_epi32(dpbusd(zero, c80, w));
+                    let off = (b / BPG) * 2;
+                    let ws = f32::from_bits(
+                        (u32::from(u16::from_le_bytes([*sp.add(off), *sp.add(off + 1)]))) << 16,
+                    );
+                    for (t, acc_t) in acc.iter_mut().enumerate() {
+                        let r = r0 + t;
+                        let xv = _mm256_loadu_si256(
+                            u8_pair.as_ptr().add(r * row_len + b * BLOCK).cast(),
+                        );
+                        let dot = hsum8_epi32(dpbusd(zero, xv, w)) - wb;
+                        let xs = *x_scales.get_unchecked(r * blocks + b);
+                        *acc_t += (dot as f32) * (ws * xs);
+                    }
+                }
+                for (t, &v) in acc.iter().enumerate() {
+                    *dst.get_unchecked_mut((r0 + t) * ld + (i - row0)) = v;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    unsafe fn nq4_prequant_bpg<const BPG: usize>(
+        dst: &mut [f32],
+        nq4: &Nq4Weights<'_>,
+        row0: usize,
+        row1: usize,
+        blocks: usize,
+        u8_pair: &[u8],
+        x_scales: &[f32],
+        n: usize,
+    ) {
+        let ld = row1 - row0;
+        // SAFETY: forwarded from caller.
+        unsafe {
+            if n == 1 {
+                let next = nq4_8x1_bpg::<BPG>(dst, nq4, row0, row1, blocks, u8_pair, x_scales);
+                let tail = nq4_4xm_bpg::<1, BPG>(
+                    dst, ld, nq4, row0, next, row1, blocks, u8_pair, x_scales, 0,
+                );
+                nq4_1xm_bpg::<1, BPG>(dst, ld, nq4, row0, tail, row1, blocks, u8_pair, x_scales, 0);
+                return;
+            }
+            let mut r = 0usize;
+            while r + 4 <= n {
+                let next = nq4_4xm_bpg::<4, BPG>(
+                    dst, ld, nq4, row0, row0, row1, blocks, u8_pair, x_scales, r,
+                );
+                nq4_1xm_bpg::<4, BPG>(dst, ld, nq4, row0, next, row1, blocks, u8_pair, x_scales, r);
+                r += 4;
+            }
+            match n - r {
+                3 => {
+                    let next = nq4_4xm_bpg::<3, BPG>(
+                        dst, ld, nq4, row0, row0, row1, blocks, u8_pair, x_scales, r,
+                    );
+                    nq4_1xm_bpg::<3, BPG>(
+                        dst, ld, nq4, row0, next, row1, blocks, u8_pair, x_scales, r,
+                    );
+                }
+                2 => {
+                    let next = nq4_4xm_bpg::<2, BPG>(
+                        dst, ld, nq4, row0, row0, row1, blocks, u8_pair, x_scales, r,
+                    );
+                    nq4_1xm_bpg::<2, BPG>(
+                        dst, ld, nq4, row0, next, row1, blocks, u8_pair, x_scales, r,
+                    );
+                }
+                1 => {
+                    let next = nq4_8x1_bpg::<BPG>(
+                        &mut dst[r * ld..(r + 1) * ld],
+                        nq4,
+                        row0,
+                        row1,
+                        blocks,
+                        &u8_pair[r * blocks * BLOCK..(r + 1) * blocks * BLOCK],
+                        &x_scales[r * blocks..(r + 1) * blocks],
+                    );
+                    let tail = nq4_4xm_bpg::<1, BPG>(
+                        dst, ld, nq4, row0, next, row1, blocks, u8_pair, x_scales, r,
+                    );
+                    nq4_1xm_bpg::<1, BPG>(
+                        dst, ld, nq4, row0, tail, row1, blocks, u8_pair, x_scales, r,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    pub unsafe fn matmat_nq4_prequant_vnni(
+        dst: &mut [f32],
+        nq4: &Nq4Weights<'_>,
+        row0: usize,
+        row1: usize,
+        blocks: usize,
+        u8_pair: &[u8],
+        x_scales: &[f32],
+        n: usize,
+    ) {
+        // SAFETY: forwarded from `matmat_nq4_prequant`.
+        unsafe {
+            match nq4.blocks_per_group {
+                1 => nq4_prequant_bpg::<1>(dst, nq4, row0, row1, blocks, u8_pair, x_scales, n),
+                2 => nq4_prequant_bpg::<2>(dst, nq4, row0, row1, blocks, u8_pair, x_scales, n),
+                4 => nq4_prequant_bpg::<4>(dst, nq4, row0, row1, blocks, u8_pair, x_scales, n),
+                _ => nq4_prequant_bpg::<8>(dst, nq4, row0, row1, blocks, u8_pair, x_scales, n),
+            }
         }
     }
 }
@@ -4372,6 +4861,55 @@ mod tests {
                                 "group={group} cols={cols} n={n} t={t}: cannot discriminate token rows"
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matmat_nq4_prequant_matches_serial_exactly() {
+        let f = cpu::features();
+        if !f.avx2 || !f.avxvnni {
+            return;
+        }
+        let rows = 19;
+        let row0 = 5;
+        let row_count = 13;
+        for group in [32u32, 64, 128] {
+            for cols in [256usize, 512] {
+                let values: Vec<f32> = (0..rows * cols)
+                    .map(|i| (((i * 29 + 7) % 101) as f32 / 50.0 - 1.0) * 0.4)
+                    .collect();
+                let (dtype, raw) = mcf::encode_nq_tensor(&values, rows, cols, group).expect("nq4");
+                let w = QuantMat {
+                    rows,
+                    cols,
+                    dtype,
+                    raw: &raw,
+                    cache: None,
+                    packed4x8: None,
+                };
+                for n in [1usize, 2, 3, 4, 5, 7, 9] {
+                    let x: Vec<f32> = (0..n * cols)
+                        .map(|i| ((i as f32) * 0.137 - 1.2).sin() * 2.5)
+                        .collect();
+                    let mut want = vec![0.0f32; n * row_count];
+                    matmat_quant_rows_serial(&mut want, &w, row0, row_count, &x, n);
+
+                    let mut act = Nq4ActBatch::default();
+                    act.quantize_rows(&x, n, cols, n >= 4);
+                    let mut got = vec![0.0f32; n * row_count];
+                    assert!(matmat_nq4_prequant(&mut got, &w, row0, row_count, &act));
+
+                    for i in 0..got.len() {
+                        assert_eq!(
+                            got[i].to_bits(),
+                            want[i].to_bits(),
+                            "bit mismatch at group={group} cols={cols} n={n} idx={i}: got={} want={}",
+                            got[i],
+                            want[i]
+                        );
                     }
                 }
             }

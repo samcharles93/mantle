@@ -170,6 +170,47 @@ pub fn quantize_activation_blocks(
     }
 }
 
+/// Quantizes `blocks` blocks of `x` directly into biased pair-order `u8`
+/// (`[even0..15, odd0..15] ^ 0x80`) and `scales[..blocks]`, matching
+/// [`quantize_activation_blocks`]'s `q8_pair` output bit-for-bit.
+pub fn quantize_u8_pair_blocks(x: &[f32], blocks: usize, scales: &mut [f32], u8_pair: &mut [u8]) {
+    if blocks == 0 {
+        return;
+    }
+    let n = blocks * BLOCK;
+    assert!(scales.len() >= blocks, "scale buffer too short");
+    assert!(u8_pair.len() >= n, "u8_pair buffer too short");
+    let f = cpu::features();
+    let full = if f.avx2 {
+        blocks.min(x.len() / BLOCK)
+    } else {
+        0
+    };
+    #[cfg(target_arch = "x86_64")]
+    if full > 0 && f.avx2 {
+        // SAFETY: avx2 was detected; `x` covers `full * 32` f32s and
+        // `u8_pair` covers `full * 32` bytes.
+        unsafe {
+            avx2::quantize_u8_pair_slice(
+                &x[..full * BLOCK],
+                &mut scales[..full],
+                &mut u8_pair[..full * BLOCK],
+            )
+        };
+    }
+    let mut q = [0i8; BLOCK];
+    for (b, scale) in scales.iter_mut().enumerate().take(blocks).skip(full) {
+        let lo = (b * BLOCK).min(x.len());
+        let hi = (b * BLOCK + BLOCK).min(x.len());
+        *scale = quantize_block_scalar(&x[lo..hi], &mut q);
+        let base = b * BLOCK;
+        for (i, &v) in q.iter().enumerate() {
+            let pi = i / 2 + (i % 2) * 16;
+            u8_pair[base + pi] = (v as u8) ^ 0x80;
+        }
+    }
+}
+
 /// Scalar reference: one block, `x` holding its first `x.len() <= 32`
 /// elements and the rest read as zero. Returns the block scale.
 pub fn quantize_block_scalar(x: &[f32], q: &mut [i8; BLOCK]) -> f32 {
@@ -206,22 +247,14 @@ mod avx2 {
     use super::{BLOCK, QUANT_ACT_MAX_ABS};
     use core::arch::x86_64::*;
 
-    /// Quantizes one full 32-element block and returns its scale.
-    ///
-    /// Mirrors `quantizeBlocksAVX2`'s per-block work: scale and reciprocal are
-    /// the same two correctly rounded f32 divisions as the scalar path, the
-    /// rounding is truncation plus the sign when the fraction is at least 0.5,
-    /// and the clamp runs before conversion.
-    #[target_feature(enable = "avx2")]
-    pub unsafe fn quantize_block(x: &[f32], q: &mut [i8; BLOCK]) -> f32 {
-        let x = &x[..BLOCK];
-        // SAFETY: `x` is exactly 32 f32 and `q` exactly 32 i8; all loads and
-        // stores below stay inside those arrays.
+    #[inline(always)]
+    unsafe fn quant_block_i32(x: *const f32) -> (f32, [__m256i; 4]) {
+        // SAFETY: caller ensures 32 readable floats at `x` and AVX2.
         unsafe {
-            let x0 = _mm256_loadu_ps(x.as_ptr());
-            let x1 = _mm256_loadu_ps(x.as_ptr().add(8));
-            let x2 = _mm256_loadu_ps(x.as_ptr().add(16));
-            let x3 = _mm256_loadu_ps(x.as_ptr().add(24));
+            let x0 = _mm256_loadu_ps(x);
+            let x1 = _mm256_loadu_ps(x.add(8));
+            let x2 = _mm256_loadu_ps(x.add(16));
+            let x3 = _mm256_loadu_ps(x.add(24));
             let sign = _mm256_set1_ps(-0.0);
             let a0 = _mm256_andnot_ps(sign, x0);
             let a1 = _mm256_andnot_ps(sign, x1);
@@ -248,32 +281,69 @@ mod avx2 {
             let neg_lim = _mm256_set1_ps(-(QUANT_ACT_MAX_ABS as f32));
             let zero = _mm256_setzero_ps();
 
-            let quant = |v: __m256| -> [i32; 8] {
+            let quant = |v: __m256| -> __m256i {
                 let y = _mm256_mul_ps(v, inv);
                 let t = _mm256_round_ps(y, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
-                // copysign(1, y), built from the sign bit and 1.0's bits.
-                let sign_bit = _mm256_set1_ps(-0.0);
-                let sgn = _mm256_or_ps(_mm256_and_ps(y, sign_bit), one);
-                let frac = _mm256_andnot_ps(sign_bit, _mm256_sub_ps(y, t));
+                let sgn = _mm256_or_ps(_mm256_and_ps(y, sign), one);
+                let frac = _mm256_andnot_ps(sign, _mm256_sub_ps(y, t));
                 let ge = _mm256_cmp_ps(frac, half, _CMP_GE_OQ);
                 let mut r = _mm256_add_ps(t, _mm256_and_ps(ge, sgn));
                 r = _mm256_max_ps(r, neg_lim);
                 r = _mm256_min_ps(r, lim);
                 let nonzero = _mm256_cmp_ps(v, zero, _CMP_NEQ_OQ);
                 r = _mm256_and_ps(r, nonzero);
-                let ints = _mm256_cvttps_epi32(r);
-                let mut out = [0i32; 8];
-                _mm256_storeu_si256(out.as_mut_ptr().cast::<__m256i>(), ints);
-                out
+                _mm256_cvttps_epi32(r)
             };
 
-            let parts = [quant(x0), quant(x1), quant(x2), quant(x3)];
-            for (chunk, lanes) in parts.iter().enumerate() {
-                for (lane, &v) in lanes.iter().enumerate() {
+            (scale_out, [quant(x0), quant(x1), quant(x2), quant(x3)])
+        }
+    }
+
+    /// Quantizes one full 32-element block and returns its scale.
+    ///
+    /// Mirrors `quantizeBlocksAVX2`'s per-block work: scale and reciprocal are
+    /// the same two correctly rounded f32 divisions as the scalar path, the
+    /// rounding is truncation plus the sign when the fraction is at least 0.5,
+    /// and the clamp runs before conversion.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn quantize_block(x: &[f32], q: &mut [i8; BLOCK]) -> f32 {
+        let x = &x[..BLOCK];
+        // SAFETY: `x` is exactly 32 f32 and `q` exactly 32 i8.
+        unsafe {
+            let (scale_out, parts) = quant_block_i32(x.as_ptr());
+            let mut out = [0i32; 8];
+            for (chunk, ints) in parts.iter().enumerate() {
+                _mm256_storeu_si256(out.as_mut_ptr().cast::<__m256i>(), *ints);
+                for (lane, &v) in out.iter().enumerate() {
                     q[chunk * 8 + lane] = v as i8;
                 }
             }
             scale_out
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn quantize_u8_pair_slice(x: &[f32], scales: &mut [f32], u8_pair: &mut [u8]) {
+        // SAFETY: caller verified `scales.len() * 32 == x.len() == u8_pair.len()`.
+        unsafe {
+            let shuf = _mm256_setr_epi8(
+                0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15, 0, 2, 4, 6, 8, 10, 12, 14, 1,
+                3, 5, 7, 9, 11, 13, 15,
+            );
+            let bias = _mm256_set1_epi8(-128);
+            for (b, s) in scales.iter_mut().enumerate() {
+                let (scale_out, [i0, i1, i2, i3]) = quant_block_i32(x.as_ptr().add(b * BLOCK));
+                *s = scale_out;
+                let p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
+                let p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i2, i3), 0xD8);
+                let elem = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
+                let pair = _mm256_permute4x64_epi64(_mm256_shuffle_epi8(elem, shuf), 0xD8);
+                let biased = _mm256_xor_si256(pair, bias);
+                _mm256_storeu_si256(
+                    u8_pair.as_mut_ptr().add(b * BLOCK).cast::<__m256i>(),
+                    biased,
+                );
+            }
         }
     }
 }
@@ -463,6 +533,39 @@ mod tests {
                 &q[..],
                 "codes block {b}"
             );
+        }
+    }
+
+    #[test]
+    fn u8_pair_matches_quantize_activation_blocks() {
+        let blocks = 5;
+        let mut x = vec![0.0f32; blocks * BLOCK - 7];
+        for (i, v) in x.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.413 - 2.5).sin() * 12.0;
+        }
+        let mut want_scales = vec![0.0f32; blocks];
+        let mut want_pair = vec![0i8; blocks * BLOCK];
+        quantize_activation_blocks(
+            &x,
+            blocks,
+            &mut want_scales,
+            QuantOutputs {
+                q8_pair: Some(&mut want_pair),
+                ..Default::default()
+            },
+        );
+        let mut got_scales = vec![0.0f32; blocks];
+        let mut got_u8 = vec![0u8; blocks * BLOCK];
+        quantize_u8_pair_blocks(&x, blocks, &mut got_scales, &mut got_u8);
+        for b in 0..blocks {
+            assert_eq!(
+                got_scales[b].to_bits(),
+                want_scales[b].to_bits(),
+                "scale {b}"
+            );
+        }
+        for i in 0..blocks * BLOCK {
+            assert_eq!(got_u8[i], (want_pair[i] as u8) ^ 0x80, "byte {i}");
         }
     }
 }

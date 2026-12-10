@@ -512,14 +512,22 @@ pub fn moe_fused_decoded_batch<A>(
     init();
     let threads = rayon::current_num_threads().max(1);
     let time_workers = BATCH_WORKER_TIMING.load(Ordering::Relaxed);
-    let target_chunks = (threads * 8).max(k);
-    let gu_chunk_rows =
-        ((k * spec.gu_rows).div_ceil(target_chunks).div_ceil(4) * 4).clamp(4, spec.gu_rows);
+    let target_chunks = (threads * 16).max(k);
+    let gu_align = if spec.gu_rows >= 8 { 8 } else { 4 };
+    let gu_chunk_rows = ((k * spec.gu_rows)
+        .div_ceil(target_chunks)
+        .div_ceil(gu_align)
+        * gu_align)
+        .clamp(gu_align.min(spec.gu_rows), spec.gu_rows);
     let gu_chunks_per_slot = spec.gu_rows.div_ceil(gu_chunk_rows).max(1);
     let total_gu = k * gu_chunks_per_slot;
 
-    let dn_chunk_rows =
-        ((k * spec.dn_rows).div_ceil(target_chunks).div_ceil(4) * 4).clamp(4, spec.dn_rows);
+    let dn_align = if spec.dn_rows >= 8 { 8 } else { 4 };
+    let dn_chunk_rows = ((k * spec.dn_rows)
+        .div_ceil(target_chunks)
+        .div_ceil(dn_align)
+        * dn_align)
+        .clamp(dn_align.min(spec.dn_rows), spec.dn_rows);
     let dn_chunks_per_slot = spec.dn_rows.div_ceil(dn_chunk_rows).max(1);
     let total_dn = k * dn_chunks_per_slot;
 
@@ -684,6 +692,7 @@ struct MoeWorkerPool {
     park_lock: Mutex<()>,
     park_cv: Condvar,
     spin_us: u64,
+    spin_armed: AtomicBool,
 }
 
 struct LeakedMoePool(&'static MoeWorkerPool);
@@ -703,6 +712,7 @@ fn moe_pool(threads: usize) -> &'static MoeWorkerPool {
             park_lock: Mutex::new(()),
             park_cv: Condvar::new(),
             spin_us,
+            spin_armed: AtomicBool::new(false),
         }));
         for id in 0..workers {
             let p: &'static MoeWorkerPool = pool;
@@ -716,13 +726,43 @@ fn moe_pool(threads: usize) -> &'static MoeWorkerPool {
     .0
 }
 
+/// Wakes parked MoE worker threads ahead of an imminent dispatch (e.g. while
+/// waiting on a D2H copy) so wakeup latency overlaps with device transfer.
+pub fn prewake_moe_pool() {
+    if std::env::var_os("MANTLE_MOE_USE_RAYON").is_some() {
+        return;
+    }
+    init();
+    let threads = rayon::current_num_threads().max(1);
+    if threads <= 1 {
+        return;
+    }
+    moe_pool(threads).prewake();
+}
+
 impl MoeWorkerPool {
+    fn prewake(&self) {
+        if self.workers == 0 {
+            return;
+        }
+        self.spin_armed.store(true, Ordering::SeqCst);
+        if self.parked.load(Ordering::SeqCst) > 0 {
+            let _guard = self.park_lock.lock().expect("moe park lock");
+            self.park_cv.notify_all();
+        }
+    }
+
     fn worker_loop(&self) {
         let mut my_gen = 0u64;
         loop {
             let mut cur_gen = self.generation.load(Ordering::Acquire);
-            if cur_gen == my_gen {
-                if self.spin_us > 0 {
+            while cur_gen == my_gen {
+                let budget_us = if self.spin_armed.load(Ordering::Acquire) {
+                    self.spin_us.max(250)
+                } else {
+                    self.spin_us
+                };
+                if budget_us > 0 {
                     let start = Instant::now();
                     let mut spins = 0u32;
                     loop {
@@ -732,10 +772,15 @@ impl MoeWorkerPool {
                         }
                         std::hint::spin_loop();
                         spins += 1;
-                        if spins.is_multiple_of(64)
-                            && start.elapsed().as_micros() as u64 >= self.spin_us
-                        {
-                            break;
+                        if spins.is_multiple_of(64) {
+                            let cur_budget = if self.spin_armed.load(Ordering::Relaxed) {
+                                self.spin_us.max(250)
+                            } else {
+                                self.spin_us
+                            };
+                            if start.elapsed().as_micros() as u64 >= cur_budget {
+                                break;
+                            }
                         }
                     }
                 }
@@ -744,7 +789,7 @@ impl MoeWorkerPool {
                     let mut guard = self.park_lock.lock().expect("moe park lock");
                     loop {
                         cur_gen = self.generation.load(Ordering::Acquire);
-                        if cur_gen != my_gen {
+                        if cur_gen != my_gen || self.spin_armed.load(Ordering::Acquire) {
                             break;
                         }
                         guard = self.park_cv.wait(guard).expect("moe park wait");
@@ -781,6 +826,7 @@ impl MoeWorkerPool {
             invoke: call::<F>,
             data: (f as *const F).cast(),
         };
+        self.spin_armed.store(false, Ordering::Release);
         self.done.store(0, Ordering::Release);
         self.job.store(&raw mut slot, Ordering::Release);
         self.generation.fetch_add(1, Ordering::SeqCst);
