@@ -1,11 +1,16 @@
 #include <cuda_runtime.h>
 #include "rope.h"
 #include <cub/device/device_radix_sort.cuh>
+#if defined(__has_include) && __has_include(<cub/device/device_topk.cuh>)
+#define MANTLE_HAS_CUB_TOPK 1
 #include <cub/device/device_topk.cuh>
 #include <cuda/__execution/determinism.h>
 #include <cuda/__execution/output_ordering.h>
 #include <cuda/__execution/require.h>
 #include <cuda/std/execution>
+#else
+#define MANTLE_HAS_CUB_TOPK 0
+#endif
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -397,6 +402,7 @@ __global__ void qsa_step_tail_compress_f32_kernel(
     }
 }
 
+#if MANTLE_HAS_CUB_TOPK
 inline auto make_topk_env(cudaStream_t stream) {
     return cuda::std::execution::env{
         cuda::stream_ref{stream},
@@ -404,6 +410,11 @@ inline auto make_topk_env(cudaStream_t stream) {
             cuda::execution::determinism::not_guaranteed,
             cuda::execution::output_ordering::unsorted)};
 }
+#else
+static inline size_t align256(size_t n) {
+    return (n + 255u) & ~size_t(255u);
+}
+#endif
 
 } // namespace
 
@@ -500,6 +511,7 @@ int mantleCudaQsaTopKTempBytes(
     if (!out_bytes || max_blocks <= 0 || keep <= 0 || max_blocks < keep) {
         return cudaErrorInvalidValue;
     }
+#if MANTLE_HAS_CUB_TOPK
     auto env = make_topk_env(nullptr);
     size_t max_bytes = 0;
     cudaError_t err = cub::DeviceTopK::MaxKeys(
@@ -530,6 +542,21 @@ int mantleCudaQsaTopKTempBytes(
             max_bytes = min_bytes;
         }
     }
+#else
+    size_t radix_bytes = 0;
+    cudaError_t err = cub::DeviceRadixSort::SortKeysDescending(
+        nullptr,
+        radix_bytes,
+        static_cast<const uint64_t*>(nullptr),
+        static_cast<uint64_t*>(nullptr),
+        max_blocks,
+        0,
+        64);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    size_t max_bytes = align256(static_cast<size_t>(max_blocks) * sizeof(uint64_t)) + radix_bytes;
+#endif
     size_t sort_bytes = 0;
     err = cub::DeviceRadixSort::SortKeys(
         nullptr,
@@ -567,6 +594,7 @@ int mantleCudaQsaSelectPositions(
         return cudaErrorInvalidValue;
     }
 
+#if MANTLE_HAS_CUB_TOPK
     size_t topk_avail = temp_bytes;
     cudaError_t err = cub::DeviceTopK::MaxKeys(
         temp_storage,
@@ -579,6 +607,36 @@ int mantleCudaQsaSelectPositions(
     if (err != cudaSuccess) {
         return err;
     }
+#else
+    size_t sorted_bytes = align256(static_cast<size_t>(complete_blocks) * sizeof(uint64_t));
+    if (temp_bytes <= sorted_bytes) {
+        return cudaErrorInvalidValue;
+    }
+    uint64_t* sorted_keys = static_cast<uint64_t*>(temp_storage);
+    void* radix_temp = static_cast<char*>(temp_storage) + sorted_bytes;
+    size_t radix_avail = temp_bytes - sorted_bytes;
+    cudaError_t err = cub::DeviceRadixSort::SortKeysDescending(
+        radix_temp,
+        radix_avail,
+        keys_in,
+        sorted_keys,
+        complete_blocks,
+        0,
+        64,
+        stream);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    err = cudaMemcpyAsync(
+        topk_keys,
+        sorted_keys,
+        static_cast<size_t>(keep) * sizeof(uint64_t),
+        cudaMemcpyDeviceToDevice,
+        stream);
+    if (err != cudaSuccess) {
+        return err;
+    }
+#endif
 
     int block = 256;
     int unpack_grid = (keep + block - 1) / block;
