@@ -59,6 +59,21 @@ check-android api="35":
     CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang" \
         cargo clippy --target aarch64-linux-android --all-targets -- -D warnings
 
+# aarch64 unit tests under qemu-user (-cpu max): needs the musl target and qemu
+test-aarch64 *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! command -v qemu-aarch64 >/dev/null; then
+        echo "qemu-aarch64 not found; install qemu-user" >&2
+        exit 1
+    fi
+    # blake3 builds a C NEON kernel on aarch64 and there is no musl cross cc
+    # here; the portable Rust path hashes identically.
+    CARGO_FEATURE_NO_NEON=1 \
+    RUSTFLAGS="-C linker=rust-lld" \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER="qemu-aarch64 -cpu max" \
+        cargo test --target aarch64-unknown-linux-musl {{ args }}
+
 # Build and put `mantle` on PATH (~/.local/bin), so a bare `mantle` works
 install: build
     install -Dm755 target/release/mantle "$HOME/.local/bin/mantle"

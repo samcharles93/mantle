@@ -1,4 +1,4 @@
-//! Rotary position embeddings and AVX2/AVX-512 kernels.
+//! Rotary position embeddings and AVX2/AVX-512/NEON kernels.
 //!
 //! The layout is per head: the first `half = len(inv_freq)` elements of a head
 //! are rotated against the following `half`. When `2*half < head_dim` the tail
@@ -6,10 +6,10 @@
 //!
 //! `cos`/`sin` are `std` f64, narrowed to `f32` the same way as the load-time
 //! tables in `mantle_model::rope`, so a precomputed row and a row built here
-//! carry the same bits. The AVX2 path fuses `x0*s + x1*c`; the scalar path
-//! does not.
+//! carry the same bits. The AVX2 and NEON paths fuse `x0*s + x1*c`; the scalar
+//! path does not.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::cpu;
 
 /// Apply RoPE in place.
@@ -59,6 +59,15 @@ pub fn apply_rope(
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let f = cpu::features();
+        if f.neon && half >= 4 {
+            // SAFETY: neon was detected and `x` covers every head.
+            unsafe { neon::apply_rope(x, n_head, head_dim, pos, inv_freq, attention_factor, half) };
+            return;
+        }
+    }
     apply_rope_scalar(x, n_head, head_dim, pos, inv_freq, attention_factor);
 }
 
@@ -90,7 +99,7 @@ pub fn apply_rope_scalar(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn precompute(inv_freq: &[f64], pos: usize, attention_factor: f32) -> (Vec<f32>, Vec<f32>) {
     let pos64 = pos as f64;
     let mut cosv = vec![0.0f32; inv_freq.len()];
@@ -148,6 +157,58 @@ mod avx2 {
                     _mm256_storeu_ps(lo.as_mut_ptr().add(i), y0);
                     _mm256_storeu_ps(hi.as_mut_ptr().add(i), y1);
                     i += 8;
+                }
+                while i < half {
+                    let x0 = *lo.get_unchecked(i);
+                    let x1 = *hi.get_unchecked(i);
+                    let c = *cosv.get_unchecked(i);
+                    let s = *sinv.get_unchecked(i);
+                    *lo.get_unchecked_mut(i) = x0 * c - x1 * s;
+                    *hi.get_unchecked_mut(i) = x0 * s + x1 * c;
+                    i += 1;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use core::arch::aarch64::*;
+
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn apply_rope(
+        x: &mut [f32],
+        n_head: usize,
+        head_dim: usize,
+        pos: usize,
+        inv_freq: &[f64],
+        attention_factor: f32,
+        half: usize,
+    ) {
+        let (cosv, sinv) = super::precompute(inv_freq, pos, attention_factor);
+        for h in 0..n_head {
+            let base = h * head_dim;
+            let (lo_all, hi_all) = x.split_at_mut(base + half);
+            let lo = &mut lo_all[base..base + half];
+            let hi = &mut hi_all[..half];
+
+            let mut i = 0usize;
+            // SAFETY: `lo`, `hi`, `cosv` and `sinv` are all at least `half`
+            // long, and every load/store is at `i` with `i + 4 <= half`.
+            unsafe {
+                while i + 4 <= half {
+                    let x0 = vld1q_f32(lo.as_ptr().add(i));
+                    let x1 = vld1q_f32(hi.as_ptr().add(i));
+                    let c = vld1q_f32(cosv.as_ptr().add(i));
+                    let s = vld1q_f32(sinv.as_ptr().add(i));
+
+                    let y0 = vsubq_f32(vmulq_f32(x0, c), vmulq_f32(x1, s));
+                    let y1 = vfmaq_f32(vmulq_f32(x1, c), x0, s);
+
+                    vst1q_f32(lo.as_mut_ptr().add(i), y0);
+                    vst1q_f32(hi.as_mut_ptr().add(i), y1);
+                    i += 4;
                 }
                 while i < half {
                     let x0 = *lo.get_unchecked(i);
@@ -284,5 +345,51 @@ mod tests {
         for i in 0..head_dim {
             assert_eq!(a[i].to_bits(), b[i].to_bits());
         }
+    }
+
+    /// The NEON kernel fuses `x0*s + x1*c` and leaves `x0*c - x1*s` unfused,
+    /// exactly as the AVX2 one does, so half of every head must come out
+    /// bit-identical to the scalar reference.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_kernel_is_bit_identical_where_the_math_is() {
+        let (n_head, head_dim, half, pos) = (3usize, 32usize, 8usize, 12345usize);
+        let inv = inv_freq(head_dim, half);
+        let mut got = values(n_head * head_dim);
+        let mut want = got.clone();
+        // SAFETY: the host is aarch64, where NEON is baseline.
+        unsafe { neon::apply_rope(&mut got, n_head, head_dim, pos, &inv, 1.0, half) };
+        apply_rope_scalar(&mut want, n_head, head_dim, pos, &inv, 1.0);
+        for h in 0..n_head {
+            for i in 0..half {
+                assert_eq!(
+                    got[h * head_dim + i].to_bits(),
+                    want[h * head_dim + i].to_bits(),
+                    "head {h} lane {i}"
+                );
+            }
+        }
+    }
+
+    /// Dispatch must reach that kernel: the scalar tail it would otherwise run
+    /// rounds `x0*s + x1*c` twice, so the two disagree in at least one bit.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn dispatch_selects_the_neon_path() {
+        let (n_head, head_dim, half, pos) = (3usize, 32usize, 8usize, 12345usize);
+        let inv = inv_freq(head_dim, half);
+        let mut dispatched = values(n_head * head_dim);
+        let mut kernel = dispatched.clone();
+        let mut scalar = dispatched.clone();
+        apply_rope(&mut dispatched, n_head, head_dim, pos, &inv, 1.0);
+        // SAFETY: the host is aarch64, where NEON is baseline.
+        unsafe { neon::apply_rope(&mut kernel, n_head, head_dim, pos, &inv, 1.0, half) };
+        apply_rope_scalar(&mut scalar, n_head, head_dim, pos, &inv, 1.0);
+        assert_eq!(dispatched, kernel);
+        assert!(
+            dispatched != scalar,
+            "the scalar path produced the same bits, so this test cannot tell \
+             the fused kernel from it"
+        );
     }
 }
