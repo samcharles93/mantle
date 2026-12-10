@@ -320,6 +320,15 @@ fn tiled_q8_matches_the_row_batch_it_replaces() {
     ];
     for &(head_dim, groups) in cases {
         for &group in groups {
+            if head_dim == 512
+                && !attention_prefill_f16_supported(&cuda, head_dim, KV_HEADS * group, KV_HEADS)
+                    .expect("supported")
+            {
+                println!(
+                    "head_dim {head_dim}, group {group}: skipped (exceeds device opt-in shared memory)"
+                );
+                continue;
+            }
             let r = compare(&cuda, head_dim, group, 0, 7);
             assert!(
                 r.wrong_window > 100.0 * (ABS_TOL + REL_TOL),

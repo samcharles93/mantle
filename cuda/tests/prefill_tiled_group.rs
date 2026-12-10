@@ -236,11 +236,22 @@ fn divisible_and_indivisible_groups_take_the_tiled_path() {
             compare(&cuda, head_dim, group, 0);
         }
     }
-    for group in [1, 2, 5, 8, 32] {
+    for group in [1, 2, 5, 8] {
         compare(&cuda, 256, group, 0);
     }
+    if attention_prefill_f16_supported(&cuda, 256, KV_HEADS * 32, KV_HEADS).expect("supported") {
+        compare(&cuda, 256, 32, 0);
+    } else {
+        println!("head_dim 256, group 32: skipped (exceeds device opt-in shared memory)");
+    }
     for group in [1, 2, 5, 8, 16] {
-        compare(&cuda, 512, group, 0);
+        if attention_prefill_f16_supported(&cuda, 512, KV_HEADS * group, KV_HEADS)
+            .expect("supported")
+        {
+            compare(&cuda, 512, group, 0);
+        } else {
+            println!("head_dim 512, group {group}: skipped (exceeds device opt-in shared memory)");
+        }
     }
 }
 
@@ -254,7 +265,11 @@ fn sliding_window_over_an_indivisible_group() {
     compare(&cuda, 64, 3, 1);
     compare(&cuda, 128, 8, 45);
     compare(&cuda, 256, 5, 19);
-    compare(&cuda, 512, 5, 19);
+    if attention_prefill_f16_supported(&cuda, 512, KV_HEADS * 5, KV_HEADS).expect("supported") {
+        compare(&cuda, 512, 5, 19);
+    } else {
+        println!("head_dim 512, group 5, window 19: skipped (exceeds device opt-in shared memory)");
+    }
 }
 
 /// The bound above only means something if a wrong result clears it: a

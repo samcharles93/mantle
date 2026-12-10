@@ -744,21 +744,33 @@ static int launchPrefillMma(const float* q, const float* kNew, const float* vNew
     return cudaGetLastError();
 }
 
-static int prefillQV(int headDim) {
-    return headDim == 512 ? PREFILL_WARPS * 4 : PREFILL_WARPS * 8;
-}
-
-static size_t prefillSmemBytes(int headDim) {
-    const size_t qBytes = sizeof(float) * (size_t)prefillQV(headDim) * (size_t)headDim;
+static size_t prefillSmemBytesFor(int headDim, int qpw) {
+    const size_t qBytes = sizeof(float) * (size_t)(PREFILL_WARPS * qpw) * (size_t)headDim;
     const size_t kvBytes = sizeof(uint16_t) * (size_t)PREFILL_KT * ((size_t)(headDim + 2) + (size_t)headDim);
     return qBytes + kvBytes;
+}
+
+static int deviceOptinSmem() {
+    int dev = 0, optin = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) return 0;
+    return optin;
+}
+
+// Query vectors per warp for the scalar kernel. head_dim=256 with QPW=8 needs
+// 65,664 B (128 B over Turing sm_75's 64 KiB opt-in limit), so drop to QPW=4
+// (49,280 B) whenever QPW=8 does not fit the device's opt-in shared memory.
+static int prefillScalarQPW(int headDim, size_t optin) {
+    if (headDim == 512) return 4;
+    if (headDim == 256 && prefillSmemBytesFor(256, 8) > optin) return 4;
+    return 8;
 }
 
 template <int DPL, int QPW, typename Cache>
 static int launchPrefill(const float* q, const float* kNew, const float* vNew, const Cache& cache, float* out,
                          int n, int startPos, int kvStride, int nHead, int group, int cacheLen, float scale,
                          float softcap, int window, cudaStream_t stream) {
-    const size_t smem = prefillSmemBytes(DPL * 32);
+    const size_t smem = prefillSmemBytesFor(DPL * 32, QPW);
     cudaError_t e = cudaFuncSetAttribute(attention_prefill_f16_kernel<DPL, QPW, Cache>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
     if (e != cudaSuccess) return e;
@@ -795,8 +807,13 @@ static int dispatchPrefill(const float* q, const float* kNew, const float* vNew,
         return launchPrefill<2, 8>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
     case 128:
         return launchPrefill<4, 8>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
-    case 256:
+    case 256: {
+        const int qpw = prefillScalarQPW(256, (size_t)deviceOptinSmem());
+        if (qpw == 4) {
+            return launchPrefill<8, 4>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+        }
         return launchPrefill<8, 8>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+    }
     default:
         return launchPrefill<16, 4>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
     }
@@ -810,13 +827,15 @@ extern "C" __host__ int mantleCudaAttentionPrefillF16Supported(int headDim, int 
     if (headDim != 32 && headDim != 64 && headDim != 128 && headDim != 256 && headDim != 512) return 0;
     // A group wider than the tile would split one row's heads over several
     // blocks for no gain, so it stays on the per-row paths.
-    const int qv = prefillQV(headDim);
     const int group = nHead / kvHeads;
-    if (group > qv) return 0;
-    int dev = 0, optin = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
-    if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) return 0;
-    return prefillSmemBytes(headDim) <= (size_t)optin ? 1 : 0;
+    const int maxGroup = PREFILL_WARPS * (headDim == 512 ? 4 : 8);
+    if (group > maxGroup) return 0;
+    if (prefillMmaUsable(headDim, group)) return 1;
+    const int optin = deviceOptinSmem();
+    if (optin <= 0) return 0;
+    const int qpw = prefillScalarQPW(headDim, (size_t)optin);
+    if (group > PREFILL_WARPS * qpw) return 0;
+    return prefillSmemBytesFor(headDim, qpw) <= (size_t)optin ? 1 : 0;
 }
 
 // mantleCudaAttentionPrefillF16 computes attention for n query rows at
