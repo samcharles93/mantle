@@ -19,10 +19,13 @@ use crate::profile::{Cost, Op, span};
 use crate::{
     CudaError, QuantTarget, causal_conv_dilated_batch, logit_softcap, ngram_gate_value_rows,
     ngram_residual_silu_add, repeat_streams, rmsnorm_grouped_rows, rmsnorm_grouped_rows_quant,
-    scale_f32_in_place, stream_inject_weights_rows, stream_mix_activation_rows,
-    stream_mix_activation_rows_quant, stream_mix_down_inject_dp4a, stream_mix_reduce_rows,
-    stream_mix_reduce_rows_quant, stream_mix_up_reduce_quant_dp4a,
-    stream_write_back_rmsnorm_grouped_rows_quant, stream_write_back_rows,
+    rmsnorm_grouped_rows_quant_inject, scale_f32_in_place, stream_inject_weights_rows,
+    stream_mix_activation_rows, stream_mix_activation_rows_quant, stream_mix_down_batch_k_split,
+    stream_mix_down_batch_mma_prefused, stream_mix_down_inject_batch_mma,
+    stream_mix_down_inject_dp4a, stream_mix_reduce_rows, stream_mix_reduce_rows_quant,
+    stream_mix_up_reduce_batch_mma, stream_mix_up_reduce_quant_dp4a,
+    stream_write_back_rmsnorm_grouped_rows_quant,
+    stream_write_back_rmsnorm_grouped_rows_quant_inject, stream_write_back_rows,
 };
 
 /// Device hyper-connection mixer over `streams` parallel residual copies.
@@ -740,7 +743,7 @@ fn mix_read_maybe_wb(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn mix_read_batch(
+pub(super) fn mix_read_batch_maybe_wb(
     gemm: &Gemm,
     gemm_scratch: &mut GemmScratch,
     mixer: &DeviceStreamMixer,
@@ -749,19 +752,135 @@ pub(super) fn mix_read_batch(
     hidden: usize,
     eps: f32,
     n: usize,
+    wb_out: Option<&DeviceBuffer>,
 ) -> Result<(), DeviceError> {
     let cuda = gemm.cuda;
     let streams = mixer.streams;
-    rmsnorm_grouped_rows(
-        cuda,
-        &mut ss.normed,
-        &ss.state,
-        &mixer.norm,
-        eps,
-        hidden,
-        streams,
-        n,
-    )?;
+    let width = streams * hidden;
+    let rank = mixer.rank;
+    let fused_mma_weights = if gemm.single_term_mma()
+        && n >= 2
+        && hidden.is_multiple_of(32)
+        && rank <= 256
+        && rank.is_multiple_of(32)
+        && streams <= 8
+        && ((gemm_scratch.xq.address() | gemm_scratch.xq2.address()) & 15) == 0
+        && let Some((down_q, down_s, down_bpr)) = mixer.down.cached_int8()
+        && down_bpr == width / 32
+        && (down_q.address() & 15) == 0
+        && let Some((up_q, up_s, up_bpr)) = mixer.up.cached_int8()
+        && up_bpr == rank / 32
+        && (up_q.address() & 15) == 0
+        && ss.up.len()
+            >= stream_mix_down_batch_k_split(rank, n, down_bpr) * n * rank + streams * n * streams
+        && let Some(inject_bf16) = match &mixer.inject {
+            None => Some(None),
+            Some(inj) => inj.bf16_matrix().map(|(buf, _, _)| Some(buf)),
+        } {
+        Some((down_q, down_s, down_bpr, up_q, up_s, up_bpr, inject_bf16))
+    } else {
+        None
+    };
+
+    let normed_quant = fused_mma_weights.is_some().then_some(QuantTarget {
+        xq: &mut gemm_scratch.xq,
+        xs: &mut gemm_scratch.xsc,
+        cols: n * width,
+    });
+    let prefused_inj = fused_mma_weights.and_then(|(_, _, down_bpr, _, _, _, inj)| {
+        inj.map(|buf| {
+            let inj_offset = stream_mix_down_batch_k_split(rank, n, down_bpr) * n * rank;
+            (buf, &mut ss.up, inj_offset)
+        })
+    });
+    let has_prefused_inj = prefused_inj.is_some();
+    if let Some(wb) = wb_out {
+        stream_write_back_rmsnorm_grouped_rows_quant_inject(
+            cuda,
+            &mut ss.normed,
+            &mut ss.state,
+            wb,
+            &ss.inject,
+            &mixer.norm,
+            eps,
+            hidden,
+            streams,
+            n,
+            normed_quant,
+            prefused_inj,
+        )?;
+    } else {
+        rmsnorm_grouped_rows_quant_inject(
+            cuda,
+            &mut ss.normed,
+            &ss.state,
+            &mixer.norm,
+            eps,
+            hidden,
+            streams,
+            n,
+            normed_quant,
+            prefused_inj,
+        )?;
+    }
+
+    if let Some((down_q, down_s, down_bpr, up_q, up_s, up_bpr, _)) = fused_mma_weights {
+        if has_prefused_inj {
+            stream_mix_down_batch_mma_prefused(
+                cuda,
+                &mut ss.low,
+                &mut gemm_scratch.xq2,
+                &mut gemm_scratch.xsc2,
+                &mut ss.inject,
+                &mut ss.up,
+                down_q,
+                down_s,
+                &ss.normed,
+                &gemm_scratch.xq,
+                &gemm_scratch.xsc,
+                rank,
+                n,
+                hidden,
+                streams,
+                down_bpr,
+            )?;
+        } else {
+            stream_mix_down_inject_batch_mma(
+                cuda,
+                &mut ss.low,
+                &mut gemm_scratch.xq2,
+                &mut gemm_scratch.xsc2,
+                None,
+                &mut ss.up,
+                down_q,
+                down_s,
+                &ss.normed,
+                &gemm_scratch.xq,
+                &gemm_scratch.xsc,
+                rank,
+                n,
+                hidden,
+                streams,
+                down_bpr,
+            )?;
+        }
+        stream_mix_up_reduce_batch_mma(
+            cuda,
+            out,
+            up_q,
+            up_s,
+            &gemm_scratch.xq2,
+            &gemm_scratch.xsc2,
+            &ss.normed,
+            hidden,
+            n,
+            rank,
+            up_bpr,
+            streams,
+        )?;
+        return Ok(());
+    }
+
     gemm.project(
         Op::RmsNorm,
         gemm_scratch,

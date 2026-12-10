@@ -81,7 +81,9 @@ use crate::{
 };
 
 use super::cost;
-use super::streams::{DeviceResidual, StreamScratch, mix_read_batch, run_ngram_embed_batch};
+use super::streams::{
+    DeviceResidual, StreamScratch, mix_read_batch_maybe_wb, run_ngram_embed_batch,
+};
 use super::{
     DeviceAttention, DeviceDeltaNet, DeviceError, DeviceFfn, DeviceHeadInput, DeviceKv,
     DeviceKvStorage, DeviceLayer, DeviceModel, DevicePerLayerInputs, DeviceShortConv, MmaTerms,
@@ -436,6 +438,7 @@ impl DeviceModel {
             load_per_layer_inputs_batch(&gemm, batch, per_layer, tokens, eps)?;
         }
 
+        let mut pending_wb = false;
         for (index, layer) in layers.iter_mut().enumerate().take(owned_end) {
             let _layer = nvtx_range!("L{index} layer [{n} rows]");
             let range = span!(
@@ -454,6 +457,17 @@ impl DeviceModel {
                         .as_mut()
                         .ok_or_else(|| shape("streams", "missing batch stream scratch"))?;
                     if let Some(ngram) = &mut layer.ngram_embed {
+                        if std::mem::take(&mut pending_wb) {
+                            stream_write_back_rows(
+                                cuda,
+                                &mut bs.state,
+                                &batch.down,
+                                &bs.inject,
+                                hidden,
+                                dims.streams,
+                                n,
+                            )?;
+                        }
                         run_ngram_embed_batch(
                             &gemm,
                             &mut batch.gemm,
@@ -464,7 +478,7 @@ impl DeviceModel {
                             eps,
                         )?;
                     }
-                    mix_read_batch(
+                    mix_read_batch_maybe_wb(
                         &gemm,
                         &mut batch.gemm,
                         attn,
@@ -473,6 +487,7 @@ impl DeviceModel {
                         hidden,
                         eps,
                         n,
+                        std::mem::take(&mut pending_wb).then_some(&batch.down),
                     )?;
                 }
             }
@@ -536,19 +551,7 @@ impl DeviceModel {
                     }
                 }
                 DeviceResidual::Streams { .. } => {
-                    let bs = batch
-                        .streams
-                        .as_mut()
-                        .ok_or_else(|| shape("streams", "missing batch stream scratch"))?;
-                    stream_write_back_rows(
-                        cuda,
-                        &mut bs.state,
-                        &batch.proj,
-                        &bs.inject,
-                        hidden,
-                        dims.streams,
-                        n,
-                    )?;
+                    pending_wb = true;
                 }
             }
             drop(range);
@@ -571,7 +574,7 @@ impl DeviceModel {
                         .streams
                         .as_mut()
                         .ok_or_else(|| shape("streams", "missing batch stream scratch"))?;
-                    mix_read_batch(
+                    mix_read_batch_maybe_wb(
                         &gemm,
                         &mut batch.gemm,
                         ffn,
@@ -580,6 +583,7 @@ impl DeviceModel {
                         hidden,
                         eps,
                         n,
+                        std::mem::take(&mut pending_wb).then_some(&batch.proj),
                     )?;
                 }
             }
@@ -603,21 +607,24 @@ impl DeviceModel {
                     }
                 }
                 DeviceResidual::Streams { .. } => {
-                    let bs = batch
-                        .streams
-                        .as_mut()
-                        .ok_or_else(|| shape("streams", "missing batch stream scratch"))?;
-                    stream_write_back_rows(
-                        cuda,
-                        &mut bs.state,
-                        &batch.down,
-                        &bs.inject,
-                        hidden,
-                        dims.streams,
-                        n,
-                    )?;
+                    pending_wb = true;
                 }
             }
+        }
+        if pending_wb {
+            let bs = batch
+                .streams
+                .as_mut()
+                .ok_or_else(|| shape("streams", "missing batch stream scratch"))?;
+            stream_write_back_rows(
+                cuda,
+                &mut bs.state,
+                &batch.down,
+                &bs.inject,
+                hidden,
+                dims.streams,
+                n,
+            )?;
         }
         Ok(())
     }
@@ -1029,6 +1036,10 @@ impl<'a> Gemm<'a> {
             mma: quant_batch_mma_supported(cuda) && mma_env_enabled(),
             two_term: terms == MmaTerms::Two,
         }
+    }
+
+    pub(super) fn single_term_mma(&self) -> bool {
+        self.mma && !self.two_term
     }
 
     /// The residual activation buffer, absent when a single Q8 term is used.

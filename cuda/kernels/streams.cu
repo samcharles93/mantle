@@ -1,6 +1,8 @@
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stddef.h>
+#include "mma_utils.h"
 #include "pdl.h"
 #include "q8_dot.h"
 #include "quant_act.h"
@@ -14,24 +16,30 @@ __global__ void rmsnorm_grouped_f32_kernel(
     const float* __restrict__ weight,
     int8_t* __restrict__ xq,
     float* __restrict__ act_xs,
+    const uint16_t* __restrict__ inject_bf16,
+    float* __restrict__ partial_inj,
     float eps,
     int hidden,
-    int streams) {
+    int streams,
+    int n_rows) {
     const int block_idx = blockIdx.x;
     const int row = block_idx / streams;
-    const int s = block_idx % streams;
-    const size_t x_offset = ((size_t)row * (size_t)streams + (size_t)s) * (size_t)hidden;
-    const size_t w_offset = (size_t)s * (size_t)hidden;
+    const int k = block_idx % streams;
+    const int width = streams * hidden;
+    const size_t x_offset = ((size_t)row * (size_t)streams + (size_t)k) * (size_t)hidden;
+    const size_t w_offset = (size_t)k * (size_t)hidden;
     float* xs = x + x_offset;
     const float* ws = weight + w_offset;
     float* os = out + x_offset;
     const float inj_s =
-        WRITE_BACK ? wb_inject[(size_t)row * (size_t)streams + (size_t)s] : 0.0f;
+        WRITE_BACK ? wb_inject[(size_t)row * (size_t)streams + (size_t)k] : 0.0f;
     const float* wb_row = WRITE_BACK ? (wb_out + (size_t)row * (size_t)hidden) : nullptr;
 
-    __shared__ float shmem[256];
+    __shared__ float shmem[32];
     __shared__ float scale;
     const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
 
     float sum_sq = 0.0f;
     for (int i = tid; i < hidden; i += blockDim.x) {
@@ -42,16 +50,19 @@ __global__ void rmsnorm_grouped_f32_kernel(
         }
         sum_sq += v * v;
     }
-    shmem[tid] = sum_sq;
+    const float wsum = qd_warp_reduce_sum(sum_sq);
+    if (lane == 0) shmem[warp] = wsum;
     __syncthreads();
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) shmem[tid] += shmem[tid + stride];
-        __syncthreads();
-    }
-    if (tid == 0) {
-        scale = rsqrtf(shmem[0] / float(hidden) + eps);
+    if (warp == 0 && lane == 0) {
+        float total = 0.0f;
+        const int nwarps = blockDim.x >> 5;
+        for (int w = 0; w < nwarps; ++w) total += shmem[w];
+        scale = rsqrtf(total / float(hidden) + eps);
     }
     __syncthreads();
+
+    const bool fuse_inj = (partial_inj != nullptr) && (inject_bf16 != nullptr) && (streams <= 4);
+    float inj_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int base = 0; base < hidden; base += blockDim.x) {
         int i = base + tid;
         int valid = i < hidden;
@@ -59,6 +70,13 @@ __global__ void rmsnorm_grouped_f32_kernel(
         if (valid) {
             val = xs[i] * scale * ws[i];
             os[i] = val;
+            if (fuse_inj) {
+                for (int s = 0; s < streams; ++s) {
+                    const uint16_t* iw = inject_bf16 + static_cast<size_t>(s) * width + w_offset;
+                    inj_acc[s] = fmaf(
+                        __int_as_float(static_cast<int>(__ldg(iw + i)) << 16), val, inj_acc[s]);
+                }
+            }
         }
         if (xq != nullptr) {
             int warp_base = base + (tid & ~31);
@@ -67,6 +85,37 @@ __global__ void rmsnorm_grouped_f32_kernel(
                     val, valid, tid & 31, xq, act_xs,
                     (int)((x_offset + (size_t)warp_base) >> 5));
             }
+        }
+    }
+    if (fuse_inj) {
+        const int nwarps = blockDim.x >> 5;
+        for (int s = 0; s < streams; ++s) {
+            const float wi = qd_warp_reduce_sum(inj_acc[s]);
+            if (lane == 0) shmem[s * 8 + warp] = wi;
+        }
+        __syncthreads();
+        if (tid < streams) {
+            float tot = 0.0f;
+            for (int w = 0; w < nwarps; ++w) tot += shmem[tid * 8 + w];
+            partial_inj[(static_cast<size_t>(k) * n_rows + row) * streams + tid] = tot;
+        }
+    } else if (partial_inj != nullptr && inject_bf16 != nullptr) {
+        for (int s = 0; s < streams; ++s) {
+            float acc = 0.0f;
+            const uint16_t* iw = inject_bf16 + static_cast<size_t>(s) * width + w_offset;
+            for (int i = tid; i < hidden; i += blockDim.x) {
+                acc = fmaf(__int_as_float(static_cast<int>(__ldg(iw + i)) << 16), os[i], acc);
+            }
+            const float wi = qd_warp_reduce_sum(acc);
+            if (lane == 0) shmem[warp] = wi;
+            __syncthreads();
+            if (tid == 0) {
+                const int nwarps = blockDim.x >> 5;
+                float tot = 0.0f;
+                for (int w = 0; w < nwarps; ++w) tot += shmem[w];
+                partial_inj[(static_cast<size_t>(k) * n_rows + row) * streams + s] = tot;
+            }
+            __syncthreads();
         }
     }
     MANTLE_PDL_TRIGGER();
@@ -81,6 +130,8 @@ static int launch_rmsnorm_grouped(
     const float* weight,
     int8_t* xq,
     float* xs,
+    const uint16_t* inject_bf16,
+    float* partial_inj,
     float eps,
     int hidden,
     int streams,
@@ -94,7 +145,10 @@ static int launch_rmsnorm_grouped(
             return cudaErrorInvalidValue;
         }
     }
-    if (xq && (!xs || n_rows != 1 || (streams > 1 && (hidden % 32) != 0))) {
+    if (xq && (!xs || ((streams > 1 || n_rows > 1) && (hidden % 32) != 0))) {
+        return cudaErrorInvalidValue;
+    }
+    if ((inject_bf16 != nullptr) != (partial_inj != nullptr)) {
         return cudaErrorInvalidValue;
     }
     int block = 256;
@@ -102,7 +156,8 @@ static int launch_rmsnorm_grouped(
     if (hidden < 128) block = 64;
     int grid = n_rows * streams;
     rmsnorm_grouped_f32_kernel<WRITE_BACK><<<grid, block, 0, stream>>>(
-        out, x, wb_out, wb_inject, weight, xq, xs, eps, hidden, streams);
+        out, x, wb_out, wb_inject, weight, xq, xs, inject_bf16, partial_inj, eps, hidden, streams,
+        n_rows);
     return cudaGetLastError();
 }
 
@@ -118,23 +173,16 @@ __global__ void stream_mix_down_inject_dp4a_kernel(
     int rank,
     int width,
     int down_bpr,
-    int streams) {
+    int streams,
+    int inj_blocks) {
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    float partial = 0.0f;
 
-    if (blockIdx.x < (unsigned)rank) {
-        const int row = static_cast<int>(blockIdx.x);
-        const int full_blocks = min(down_bpr, width >> 5);
-        partial = qd_row_dot(
-            down_q, down_s, normed_xq, normed_xs,
-            static_cast<size_t>(row) * down_bpr,
-            full_blocks, down_bpr, width, lane, warp, 4);
-    } else {
-        const int s = static_cast<int>(blockIdx.x) - rank;
-        if (inject_bf16 == nullptr || s >= streams) return;
+    if (static_cast<int>(blockIdx.x) < inj_blocks) {
+        const int s = static_cast<int>(blockIdx.x);
         const uint16_t* wrow = inject_bf16 + static_cast<size_t>(s) * width;
+        float partial = 0.0f;
         if ((width & 7) == 0 &&
             (((reinterpret_cast<uintptr_t>(wrow) | reinterpret_cast<uintptr_t>(normed)) & 15u) ==
              0)) {
@@ -164,20 +212,29 @@ __global__ void stream_mix_down_inject_dp4a_kernel(
                 partial = fmaf(w, __ldg(normed + i), partial);
             }
         }
+        __shared__ float smem[4];
+        const float wsum = qd_warp_reduce_sum(partial);
+        if (lane == 0) smem[warp] = wsum;
+        __syncthreads();
+        if (warp == 0 && lane == 0) {
+            float total = smem[0] + smem[1] + smem[2] + smem[3];
+            float v = total / static_cast<float>(streams);
+            inject_out[s] = 2.0f / (1.0f + expf(-v));
+        }
+        return;
     }
 
-    __shared__ float smem[4];
-    const float wsum = qd_warp_reduce_sum(partial);
-    if (lane == 0) smem[warp] = wsum;
-    __syncthreads();
-    if (warp == 0 && lane == 0) {
-        float total = smem[0] + smem[1] + smem[2] + smem[3];
-        float v = total / static_cast<float>(streams);
-        if (blockIdx.x < (unsigned)rank) {
-            down_out[blockIdx.x] = v / (1.0f + expf(-v));
-        } else {
-            inject_out[blockIdx.x - rank] = 2.0f / (1.0f + expf(-v));
-        }
+    const int row = (static_cast<int>(blockIdx.x) - inj_blocks) * 4 + warp;
+    if (row >= rank) return;
+    const int full_blocks = min(down_bpr, width >> 5);
+    float partial = qd_row_dot(
+        down_q, down_s, normed_xq, normed_xs,
+        static_cast<size_t>(row) * down_bpr,
+        full_blocks, down_bpr, width, lane, 0, 1);
+    const float total = qd_warp_reduce_sum(partial);
+    if (lane == 0) {
+        const float v = total / static_cast<float>(streams);
+        down_out[row] = v / (1.0f + expf(-v));
     }
 }
 
@@ -209,21 +266,133 @@ __global__ void stream_mix_up_reduce_quant_dp4a_kernel(
     }
     __syncthreads();
 
-    for (int c = warp; c < 32; c += 8) {
+    if (n_blk <= 8 && streams <= 4) {
+        const int b = lane & 7;
+        const int s = lane >> 3;
+        uint4 x0 = make_uint4(0, 0, 0, 0);
+        uint4 x1 = make_uint4(0, 0, 0, 0);
+        float xs = 0.0f;
+        if (b < n_blk) {
+            x0 = *reinterpret_cast<const uint4*>(s_low_q + b * 32);
+            x1 = *reinterpret_cast<const uint4*>(s_low_q + b * 32 + 16);
+            xs = s_low_s[b];
+        }
+        const bool active = (b < n_blk) && (s < streams);
+        for (int c = warp; c < 32; c += 8) {
+            const int col = col_base + c;
+            float p = 0.0f;
+            if (active) {
+                const size_t row = static_cast<size_t>(s) * hidden + col;
+                const int8_t* wptr = up_q + (row * up_bpr + b) * 32;
+                const uint4 w0 = *reinterpret_cast<const uint4*>(wptr);
+                const uint4 w1 = *reinterpret_cast<const uint4*>(wptr + 16);
+                const float ws = __ldg(up_s + row * up_bpr + b);
+                const int d = qd_dot16(w0, x0) + qd_dot16(w1, x1);
+                p = (ws * xs) * static_cast<float>(d);
+            }
+            p += __shfl_xor_sync(0xffffffffu, p, 4);
+            p += __shfl_xor_sync(0xffffffffu, p, 2);
+            p += __shfl_xor_sync(0xffffffffu, p, 1);
+            float g = 0.0f;
+            if (b == 0 && s < streams) {
+                const size_t row = static_cast<size_t>(s) * hidden + col;
+                const float gate = 1.0f / (1.0f + expf(-p));
+                g = gate * __ldg(normed + row);
+            }
+            g += __shfl_down_sync(0xffffffffu, g, 16);
+            g += __shfl_down_sync(0xffffffffu, g, 8);
+            if (lane == 0) {
+                s_out[c] = g / static_cast<float>(streams);
+            }
+        }
+    } else {
+        for (int c = warp; c < 32; c += 8) {
+            const int col = col_base + c;
+            float acc = 0.0f;
+            for (int s = 0; s < streams; ++s) {
+                const size_t row = static_cast<size_t>(s) * hidden + col;
+                float sum = qd_row_dot<true>(
+                    up_q, up_s, s_low_q, s_low_s,
+                    row * up_bpr, n_blk, up_bpr, rank, lane, 0, 1);
+                sum = qd_warp_reduce_sum(sum);
+                if (lane == 0) {
+                    float gate = 1.0f / (1.0f + expf(-sum));
+                    acc += gate * __ldg(normed + row);
+                }
+            }
+            if (lane == 0) {
+                s_out[c] = acc / static_cast<float>(streams);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float out_val = s_out[lane];
+        mixed[col_base + lane] = out_val;
+        if (out_xq != nullptr) {
+            mantle_quantize_block_32(out_val, true, lane, out_xq, out_xs, blockIdx.x);
+        }
+    }
+    MANTLE_PDL_TRIGGER();
+}
+
+// Coalesced 16-lane/row decode kernel for rank=256, streams<=4.
+__global__ void __launch_bounds__(256) stream_mix_up_reduce_quant_dp4a_256_kernel(
+    float* __restrict__ mixed,
+    int8_t* __restrict__ out_xq,
+    float* __restrict__ out_xs,
+    const float* __restrict__ low,
+    const float* __restrict__ normed,
+    const int8_t* __restrict__ up_q,
+    const float* __restrict__ up_s,
+    int hidden,
+    int rank,
+    int up_bpr,
+    int streams) {
+    __shared__ alignas(16) int8_t s_low_q[512];
+    __shared__ float s_low_s[16];
+    __shared__ float s_out[32];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int col_base = static_cast<int>(blockIdx.x) * 32;
+
+    if (tid < rank) {
+        const int b = tid >> 5;
+        const int l = tid & 31;
+        mantle_quantize_block_32(__ldg(low + tid), true, l, s_low_q, s_low_s, b);
+    }
+    __syncthreads();
+
+    const int sub_lane = lane & 15;
+    const int pair = lane >> 4;
+    const int b = sub_lane >> 1;
+    const uint4 xq4 = *reinterpret_cast<const uint4*>(s_low_q + sub_lane * 16);
+    const float xsc = s_low_s[b];
+
+#pragma unroll
+    for (int iter = 0; iter < 2; ++iter) {
+        const int c = warp * 4 + iter * 2 + pair;
         const int col = col_base + c;
         float acc = 0.0f;
         for (int s = 0; s < streams; ++s) {
             const size_t row = static_cast<size_t>(s) * hidden + col;
-            float sum = qd_row_dot<true>(
-                up_q, up_s, s_low_q, s_low_s,
-                row * up_bpr, n_blk, up_bpr, rank, lane, 0, 1);
-            sum = qd_warp_reduce_sum(sum);
-            if (lane == 0) {
-                float gate = 1.0f / (1.0f + expf(-sum));
+            const uint4 wq4 = *reinterpret_cast<const uint4*>(up_q + row * rank + sub_lane * 16);
+            const float ws = __ldg(up_s + row * up_bpr + b);
+            const int d = qd_dot16(wq4, xq4);
+            float p = (ws * xsc) * static_cast<float>(d);
+            p += __shfl_xor_sync(0xffffffffu, p, 8);
+            p += __shfl_xor_sync(0xffffffffu, p, 4);
+            p += __shfl_xor_sync(0xffffffffu, p, 2);
+            p += __shfl_xor_sync(0xffffffffu, p, 1);
+            if (sub_lane == 0) {
+                const float gate = 1.0f / (1.0f + expf(-p));
                 acc += gate * __ldg(normed + row);
             }
         }
-        if (lane == 0) {
+        if (sub_lane == 0) {
             s_out[c] = acc / static_cast<float>(streams);
         }
     }
@@ -237,6 +406,544 @@ __global__ void stream_mix_up_reduce_quant_dp4a_kernel(
         }
     }
     MANTLE_PDL_TRIGGER();
+}
+
+// Batched prefill MMA kernels for stream_mix (sm_80+).
+// Shared 32x64 MMA step over KB=2 K-blocks of 32 bytes for a 2x2 warp layout (16x32/warp).
+template <int BN_W>
+__device__ __forceinline__ void stream_mix_mma_step_32x64(
+    float (&acc)[4][4],
+    const int8_t (&ws)[32][64],
+    const float (&wsc)[32][2],
+    const int8_t (&xs)[BN_W][64],
+    const float (&xss)[BN_W / 2][2][2],
+    int kbValid,
+    int warpM,
+    int warpN,
+    int lane,
+    int g,
+    int t) {
+#if __CUDA_ARCH__ >= 800
+    const float2 wsv2_0 = *reinterpret_cast<const float2*>(&wsc[warpM + g][0]);
+    const float2 wsv2_1 = *reinterpret_cast<const float2*>(&wsc[warpM + g + 8][0]);
+
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (j >= kbValid) break;
+        unsigned a[4], b[4][2];
+        const int rowA = warpM + (lane & 15);
+        const int colA = j * 32 + (lane & 16);
+        qb_ldmatrix_x4(a, &ws[rowA][qb_swizzle_64(rowA & 15, colA)]);
+        const float wsv0 = j == 0 ? wsv2_0.x : wsv2_0.y;
+        const float wsv1 = j == 0 ? wsv2_1.x : wsv2_1.y;
+
+        const int cb = j * 32 + ((lane & 8) << 1);
+#pragma unroll
+        for (int blk = 0; blk < 2; ++blk) {
+            const int nb = warpN + blk * 16 + ((lane >> 4) << 3) + (lane & 7);
+            unsigned tmp[4];
+            qb_ldmatrix_x4(tmp, &xs[nb][qb_swizzle_64(nb, cb)]);
+            b[blk * 2 + 0][0] = tmp[0];
+            b[blk * 2 + 0][1] = tmp[1];
+            b[blk * 2 + 1][0] = tmp[2];
+            b[blk * 2 + 1][1] = tmp[3];
+        }
+
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const float2 xv =
+                *reinterpret_cast<const float2*>(&xss[(warpN + ni * 8) / 2 + t][j][0]);
+            int c0, c1, c2, c3;
+            asm volatile(
+                "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
+                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[ni][0]), "r"(b[ni][1]),
+                  "r"(0));
+            acc[ni][0] = fmaf(wsv0 * xv.x, static_cast<float>(c0), acc[ni][0]);
+            acc[ni][1] = fmaf(wsv0 * xv.y, static_cast<float>(c1), acc[ni][1]);
+            acc[ni][2] = fmaf(wsv1 * xv.x, static_cast<float>(c2), acc[ni][2]);
+            acc[ni][3] = fmaf(wsv1 * xv.y, static_cast<float>(c3), acc[ni][3]);
+        }
+    }
+#else
+    (void)acc; (void)ws; (void)wsc; (void)xs; (void)xss;
+    (void)kbValid; (void)warpM; (void)warpN; (void)lane; (void)g; (void)t;
+#endif
+}
+
+__global__ void __launch_bounds__(128) stream_mix_down_batch_mma_kernel(
+    const int8_t* __restrict__ down_q,
+    const float* __restrict__ down_s,
+    const int8_t* __restrict__ xq,
+    const float* __restrict__ xsc,
+    float* __restrict__ partials,
+    int rank,
+    int n,
+    int width,
+    int down_bpr,
+    int k_split) {
+#if __CUDA_ARCH__ >= 800
+    constexpr int BM = 32;
+    constexpr int BN = 64;
+    constexpr int KB = 2;
+    constexpr int LDS = 64;
+    constexpr int THREADS = 128;
+
+    __shared__ __align__(16) int8_t ws[2][BM][LDS];
+    __shared__ __align__(16) int8_t xs[2][BN][LDS];
+    __shared__ __align__(16) float wsc[2][BM][KB];
+    __shared__ __align__(16) float xss[2][BN / 2][KB][2];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int warpM = (warp >> 1) * 16;
+    const int warpN = (warp & 1) * 32;
+    const int mBase = static_cast<int>(blockIdx.x) * BM;
+    const int nBase = static_cast<int>(blockIdx.y) * BN;
+
+    const int totalTiles = (down_bpr + KB - 1) / KB;
+    const int tilesPerSplit = (totalTiles + k_split - 1) / k_split;
+    const int ktStart = static_cast<int>(blockIdx.z) * tilesPerSplit;
+    const int ktEnd = min(totalTiles, ktStart + tilesPerSplit);
+    if (ktStart >= ktEnd) return;
+
+    constexpr int X_ITEMS = 2;
+    const int8_t* xg[X_ITEMS];
+    unsigned xDst[X_ITEMS];
+#pragma unroll
+    for (int i = 0; i < X_ITEMS; ++i) {
+        const int c = tid + i * THREADS;
+        const int r = c >> 2;
+        const int off = (c & 3) * 16;
+        const int gn = min(nBase + r, n - 1);
+        xg[i] = xq + static_cast<size_t>(gn) * width + off;
+        xDst[i] = r * LDS + qb_swizzle_64(r, off);
+    }
+    const int xsRow = tid >> 1;
+    const int xsJ = tid & 1;
+    const int xsGn = min(nBase + xsRow, n - 1);
+    const float* xsg = xsc + static_cast<size_t>(xsGn) * down_bpr + xsJ;
+    const unsigned xssDst = (((xsRow >> 1) * KB + xsJ) * 2 + (xsRow & 1)) * 4;
+
+    const int wRow = tid >> 2;
+    const int wOff = (tid & 3) * 16;
+    const int wGr = min(mBase + wRow, rank - 1);
+    const int8_t* wg = down_q + static_cast<size_t>(wGr) * down_bpr * 32 + wOff;
+    const unsigned wDst = wRow * LDS + qb_swizzle_64(wRow, wOff);
+
+    const int wscRow = tid >> 1;
+    const int wscJ = tid & 1;
+    const int wscGr = min(mBase + wscRow, rank - 1);
+    const float* wsg = down_s + static_cast<size_t>(wscGr) * down_bpr + wscJ;
+
+    const unsigned wsBase = static_cast<unsigned>(__cvta_generic_to_shared(&ws[0][0][0]));
+    const unsigned wscBase = static_cast<unsigned>(__cvta_generic_to_shared(&wsc[0][0][0]));
+    const unsigned xsBase = static_cast<unsigned>(__cvta_generic_to_shared(&xs[0][0][0]));
+    const unsigned xssBase = static_cast<unsigned>(__cvta_generic_to_shared(&xss[0][0][0]));
+
+    auto loadStage = [&](int stage, int kt) {
+        const int kb0 = kt * KB;
+        const int kByte = kb0 * 32;
+        const int kRem = width - kByte;
+#pragma unroll
+        for (int i = 0; i < X_ITEMS; ++i) {
+            const int c = tid + i * THREADS;
+            const bool v = (c & 3) * 16 < kRem;
+            mma_cp_async16_s(xsBase + stage * BN * LDS + xDst[i], xg[i] + kByte, v);
+        }
+        mma_cp_async4_s(xssBase + stage * BN * KB * 4 + xssDst, xsg + kb0, kb0 + xsJ < down_bpr);
+        const bool wv = (wOff < kRem) && (mBase + wRow < rank);
+        mma_cp_async16_s(wsBase + stage * BM * LDS + wDst, wg + kByte, wv);
+        if (tid < 64) {
+            const bool sv = (kb0 + wscJ < down_bpr) && (mBase + wscRow < rank);
+            mma_cp_async4_s(wscBase + stage * BM * KB * 4 + tid * 4, wsg + kb0, sv);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+
+    float acc[4][4];
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[ni][e] = 0.0f;
+
+    loadStage(0, ktStart);
+    for (int kt = ktStart; kt < ktEnd; ++kt) {
+        const int s = (kt - ktStart) & 1;
+        if (kt + 1 < ktEnd) {
+            loadStage(s ^ 1, kt + 1);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncthreads();
+
+        const int kbValid = min(KB, down_bpr - kt * KB);
+        stream_mix_mma_step_32x64<BN>(
+            acc, ws[s], wsc[s], xs[s], xss[s], kbValid, warpM, warpN, lane, g, t);
+        __syncthreads();
+    }
+
+    const size_t split_base = static_cast<size_t>(blockIdx.z) * n * rank;
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int m = mBase + warpM + g + (e >> 1) * 8;
+            const int nn = nBase + warpN + ni * 8 + t * 2 + (e & 1);
+            if (m < rank && nn < n) {
+                partials[split_base + static_cast<size_t>(nn) * rank + m] = acc[ni][e];
+            }
+        }
+    }
+#else
+    (void)down_q; (void)down_s; (void)xq; (void)xsc; (void)partials;
+    (void)rank; (void)n; (void)width; (void)down_bpr; (void)k_split;
+    __trap();
+#endif
+}
+
+__global__ void __launch_bounds__(128) stream_mix_inject_batch_bf16_kernel(
+    const uint16_t* __restrict__ inject_bf16,
+    const float* __restrict__ normed,
+    float* __restrict__ partial_inj,
+    int n,
+    int width,
+    int streams,
+    int k_split_inj) {
+    const int s = static_cast<int>(blockIdx.x);
+    const int kz = static_cast<int>(blockIdx.y);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int n8 = width >> 3;
+    const int chunk8 = (n8 + k_split_inj - 1) / k_split_inj;
+    const int i8_start = kz * chunk8;
+    const int i8_end = min(n8, i8_start + chunk8);
+    const int len8 = i8_end - i8_start;
+    if (len8 <= 0) {
+        for (int nn = tid; nn < n; nn += 128) {
+            partial_inj[(static_cast<size_t>(kz) * n + nn) * streams + s] = 0.0f;
+        }
+        return;
+    }
+
+    const uint4* wv = reinterpret_cast<const uint4*>(inject_bf16 + static_cast<size_t>(s) * width) +
+                      i8_start;
+
+    __shared__ float s_w[1024];
+    __shared__ float smem[4][16];
+
+    const bool cache_w = len8 <= 128;
+    if (cache_w && tid < len8) {
+        const uint4 wb = __ldg(wv + tid);
+        s_w[tid * 8 + 0] = __int_as_float(static_cast<int>(wb.x & 0xffffu) << 16);
+        s_w[tid * 8 + 1] = __int_as_float(static_cast<int>(wb.x & 0xffff0000u));
+        s_w[tid * 8 + 2] = __int_as_float(static_cast<int>(wb.y & 0xffffu) << 16);
+        s_w[tid * 8 + 3] = __int_as_float(static_cast<int>(wb.y & 0xffff0000u));
+        s_w[tid * 8 + 4] = __int_as_float(static_cast<int>(wb.z & 0xffffu) << 16);
+        s_w[tid * 8 + 5] = __int_as_float(static_cast<int>(wb.z & 0xffff0000u));
+        s_w[tid * 8 + 6] = __int_as_float(static_cast<int>(wb.w & 0xffffu) << 16);
+        s_w[tid * 8 + 7] = __int_as_float(static_cast<int>(wb.w & 0xffff0000u));
+    }
+    if (cache_w) __syncthreads();
+
+    for (int n0 = 0; n0 < n; n0 += 16) {
+        const int rows_left = min(16, n - n0);
+        float acc[16];
+#pragma unroll
+        for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
+
+        if (cache_w) {
+            if (tid < len8) {
+                const float4 w0 = *reinterpret_cast<const float4*>(&s_w[tid * 8]);
+                const float4 w1 = *reinterpret_cast<const float4*>(&s_w[tid * 8 + 4]);
+                for (int r = 0; r < rows_left; ++r) {
+                    const float4* xv = reinterpret_cast<const float4*>(
+                                           normed + static_cast<size_t>(n0 + r) * width) +
+                                       (i8_start + tid) * 2;
+                    const float4 x0 = __ldg(xv);
+                    const float4 x1 = __ldg(xv + 1);
+                    acc[r] = fmaf(w0.x, x0.x, acc[r]);
+                    acc[r] = fmaf(w0.y, x0.y, acc[r]);
+                    acc[r] = fmaf(w0.z, x0.z, acc[r]);
+                    acc[r] = fmaf(w0.w, x0.w, acc[r]);
+                    acc[r] = fmaf(w1.x, x1.x, acc[r]);
+                    acc[r] = fmaf(w1.y, x1.y, acc[r]);
+                    acc[r] = fmaf(w1.z, x1.z, acc[r]);
+                    acc[r] = fmaf(w1.w, x1.w, acc[r]);
+                }
+            }
+        } else {
+            for (int i8 = tid; i8 < len8; i8 += 128) {
+                const uint4 wb = __ldg(wv + i8);
+                const float w0 = __int_as_float(static_cast<int>(wb.x & 0xffffu) << 16);
+                const float w1 = __int_as_float(static_cast<int>(wb.x & 0xffff0000u));
+                const float w2 = __int_as_float(static_cast<int>(wb.y & 0xffffu) << 16);
+                const float w3 = __int_as_float(static_cast<int>(wb.y & 0xffff0000u));
+                const float w4 = __int_as_float(static_cast<int>(wb.z & 0xffffu) << 16);
+                const float w5 = __int_as_float(static_cast<int>(wb.z & 0xffff0000u));
+                const float w6 = __int_as_float(static_cast<int>(wb.w & 0xffffu) << 16);
+                const float w7 = __int_as_float(static_cast<int>(wb.w & 0xffff0000u));
+                for (int r = 0; r < rows_left; ++r) {
+                    const float4* xv = reinterpret_cast<const float4*>(
+                                           normed + static_cast<size_t>(n0 + r) * width) +
+                                       (i8_start + i8) * 2;
+                    const float4 x0 = __ldg(xv);
+                    const float4 x1 = __ldg(xv + 1);
+                    acc[r] = fmaf(w0, x0.x, acc[r]);
+                    acc[r] = fmaf(w1, x0.y, acc[r]);
+                    acc[r] = fmaf(w2, x0.z, acc[r]);
+                    acc[r] = fmaf(w3, x0.w, acc[r]);
+                    acc[r] = fmaf(w4, x1.x, acc[r]);
+                    acc[r] = fmaf(w5, x1.y, acc[r]);
+                    acc[r] = fmaf(w6, x1.z, acc[r]);
+                    acc[r] = fmaf(w7, x1.w, acc[r]);
+                }
+            }
+        }
+        for (int r = 0; r < rows_left; ++r) {
+            const float wsum = qd_warp_reduce_sum(acc[r]);
+            if (lane == 0) smem[warp][r] = wsum;
+        }
+        __syncthreads();
+        if (tid < rows_left) {
+            const float tot = smem[0][tid] + smem[1][tid] + smem[2][tid] + smem[3][tid];
+            partial_inj[(static_cast<size_t>(kz) * n + (n0 + tid)) * streams + s] = tot;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(256) stream_mix_down_inject_finalize_quant_kernel(
+    float* __restrict__ down_out,
+    int8_t* __restrict__ low_xq,
+    float* __restrict__ low_xsc,
+    float* __restrict__ inject_out,
+    const float* __restrict__ partial_down,
+    const float* __restrict__ partial_inj,
+    int rank,
+    int n,
+    int streams,
+    int k_split,
+    int k_split_inj) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= n) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int blocks_r = rank >> 5;
+
+    for (int b = warp; b < blocks_r; b += 8) {
+        const int c = b * 32 + lane;
+        float sum = 0.0f;
+        for (int kz = 0; kz < k_split; ++kz) {
+            sum += partial_down[(static_cast<size_t>(kz) * n + row) * rank + c];
+        }
+        const float v = sum / static_cast<float>(streams);
+        const float act = v / (1.0f + expf(-v));
+        down_out[static_cast<size_t>(row) * rank + c] = act;
+        mantle_quantize_block_32(
+            act, true, lane, low_xq + static_cast<size_t>(row) * rank,
+            low_xsc + static_cast<size_t>(row) * blocks_r, b);
+    }
+    if (inject_out != nullptr && tid < streams) {
+        float sum = 0.0f;
+        for (int kz = 0; kz < k_split_inj; ++kz) {
+            sum += partial_inj[(static_cast<size_t>(kz) * n + row) * streams + tid];
+        }
+        const float v = sum / static_cast<float>(streams);
+        inject_out[static_cast<size_t>(row) * streams + tid] = 2.0f / (1.0f + expf(-v));
+    }
+}
+
+__global__ void __launch_bounds__(128) stream_mix_up_reduce_batch_mma_kernel(
+    float* __restrict__ out,
+    const int8_t* __restrict__ up_q,
+    const float* __restrict__ up_s,
+    const int8_t* __restrict__ low_xq,
+    const float* __restrict__ low_xsc,
+    const float* __restrict__ normed,
+    int hidden,
+    int n,
+    int rank,
+    int up_bpr,
+    int streams) {
+#if __CUDA_ARCH__ >= 800
+    constexpr int BM = 32;
+    constexpr int BN = 64;
+    constexpr int KB = 2;
+    constexpr int LDS = 64;
+    constexpr int SN_PAD = 36;
+    constexpr int THREADS = 128;
+
+    __shared__ __align__(16) int8_t xs[4][BN][LDS];
+    __shared__ __align__(16) float xss[4][BN / 2][KB][2];
+    __shared__ __align__(16) int8_t ws[2][BM][LDS];
+    __shared__ __align__(16) float wsc[2][BM][KB];
+    __shared__ __align__(16) float s_norm[BN][SN_PAD];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int warpM = (warp >> 1) * 16;
+    const int warpN = (warp & 1) * 32;
+    const int colBase = static_cast<int>(blockIdx.x) * BM;
+    const int nBase = static_cast<int>(blockIdx.y) * BN;
+    const int nTiles = (up_bpr + KB - 1) / KB;
+
+    constexpr int X_ITEMS = 2;
+    const int xsRow = tid >> 1;
+    const int xsJ = tid & 1;
+    const int xsGn = min(nBase + xsRow, n - 1);
+    const unsigned xssDst = (((xsRow >> 1) * KB + xsJ) * 2 + (xsRow & 1)) * 4;
+    const unsigned xsBase = static_cast<unsigned>(__cvta_generic_to_shared(&xs[0][0][0]));
+    const unsigned xssBase = static_cast<unsigned>(__cvta_generic_to_shared(&xss[0][0][0]));
+
+    for (int kt = 0; kt < nTiles; ++kt) {
+        const int kb0 = kt * KB;
+        const int kByte = kb0 * 32;
+        const int kRem = rank - kByte;
+#pragma unroll
+        for (int i = 0; i < X_ITEMS; ++i) {
+            const int c = tid + i * THREADS;
+            const int r = c >> 2;
+            const int off = (c & 3) * 16;
+            const int gn = min(nBase + r, n - 1);
+            const bool v = off < kRem;
+            const int8_t* src = low_xq + static_cast<size_t>(gn) * rank + kByte + off;
+            mma_cp_async16_s(xsBase + kt * BN * LDS + r * LDS + qb_swizzle_64(r, off), src, v);
+        }
+        mma_cp_async4_s(
+            xssBase + kt * BN * KB * 4 + xssDst,
+            low_xsc + static_cast<size_t>(xsGn) * up_bpr + kb0 + xsJ, kb0 + xsJ < up_bpr);
+    }
+    asm volatile("cp.async.commit_group;\n" ::);
+
+    const int wRow = tid >> 2;
+    const int wOff = (tid & 3) * 16;
+    const unsigned wDst = wRow * LDS + qb_swizzle_64(wRow, wOff);
+    const int wscRow = tid >> 1;
+    const int wscJ = tid & 1;
+    const unsigned wsBase = static_cast<unsigned>(__cvta_generic_to_shared(&ws[0][0][0]));
+    const unsigned wscBase = static_cast<unsigned>(__cvta_generic_to_shared(&wsc[0][0][0]));
+    const unsigned snBase = static_cast<unsigned>(__cvta_generic_to_shared(&s_norm[0][0]));
+    const size_t width = static_cast<size_t>(streams) * hidden;
+
+    const int sn_c4 = tid & 7;
+    const int sn_r0 = tid >> 3;
+
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
+
+    float mixed[4][4];
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) mixed[ni][e] = 0.0f;
+
+    for (int s = 0; s < streams; ++s) {
+        const int mBase = s * hidden + colBase;
+        auto loadWStage = [&](int stage, int kt) {
+            const int kb0 = kt * KB;
+            const int kByte = kb0 * 32;
+            const int kRem = rank - kByte;
+            const int gr = min(mBase + wRow, static_cast<int>(width) - 1);
+            const bool v = (wOff < kRem) && (colBase + wRow < hidden);
+            mma_cp_async16_s(
+                wsBase + stage * BM * LDS + wDst,
+                up_q + static_cast<size_t>(gr) * up_bpr * 32 + kByte + wOff, v);
+            if (tid < 64) {
+                const int sgr = min(mBase + wscRow, static_cast<int>(width) - 1);
+                const bool sv = (kb0 + wscJ < up_bpr) && (colBase + wscRow < hidden);
+                mma_cp_async4_s(
+                    wscBase + stage * BM * KB * 4 + tid * 4,
+                    up_s + static_cast<size_t>(sgr) * up_bpr + kb0 + wscJ, sv);
+            }
+            asm volatile("cp.async.commit_group;\n" ::);
+        };
+
+        float acc[4][4];
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[ni][e] = 0.0f;
+
+        loadWStage(0, 0);
+        for (int kt = 0; kt < nTiles; ++kt) {
+            const int st = kt & 1;
+            if (kt + 1 < nTiles) {
+                loadWStage(st ^ 1, kt + 1);
+                asm volatile("cp.async.wait_group 1;\n" ::);
+            } else {
+                asm volatile("cp.async.wait_group 0;\n" ::);
+            }
+            __syncthreads();
+
+            if (kt + 1 == nTiles) {
+#pragma unroll
+                for (int it = 0; it < 4; ++it) {
+                    const int r = sn_r0 + it * 16;
+                    const int gn = min(nBase + r, n - 1);
+                    const bool v = (nBase + r < n) && (colBase + sn_c4 * 4 < hidden);
+                    mma_cp_async16_s(
+                        snBase + (r * SN_PAD + sn_c4 * 4) * 4,
+                        normed + static_cast<size_t>(gn) * width + static_cast<size_t>(s) * hidden +
+                            colBase + sn_c4 * 4,
+                        v);
+                }
+                asm volatile("cp.async.commit_group;\n" ::);
+            }
+
+            const int kbValid = min(KB, up_bpr - kt * KB);
+            stream_mix_mma_step_32x64<BN>(
+                acc, ws[st], wsc[st], xs[kt], xss[kt], kbValid, warpM, warpN, lane, g, t);
+
+            if (kt + 1 == nTiles) {
+                asm volatile("cp.async.wait_group 0;\n" ::);
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int lm = warpM + g + (e >> 1) * 8;
+                const int ln = warpN + ni * 8 + t * 2 + (e & 1);
+                if (colBase + lm < hidden && nBase + ln < n) {
+                    const float gate = 1.0f / (1.0f + expf(-acc[ni][e]));
+                    mixed[ni][e] += gate * s_norm[ln][lm];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const float inv_s = 1.0f / static_cast<float>(streams);
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int m = colBase + warpM + g + (e >> 1) * 8;
+            const int nn = nBase + warpN + ni * 8 + t * 2 + (e & 1);
+            if (m < hidden && nn < n) {
+                out[static_cast<size_t>(nn) * hidden + m] = mixed[ni][e] * inv_s;
+            }
+        }
+    }
+#else
+    (void)out; (void)up_q; (void)up_s; (void)low_xq; (void)low_xsc; (void)normed;
+    (void)hidden; (void)n; (void)rank; (void)up_bpr; (void)streams;
+    __trap();
+#endif
 }
 
 extern "C" {
@@ -461,8 +1168,26 @@ int mantleCudaRMSNormGroupedQuantF32(
     int n_rows,
     cudaStream_t stream) {
     return launch_rmsnorm_grouped<false>(
-        out, const_cast<float*>(x), nullptr, nullptr, weight, xq, xs, eps, hidden, streams,
-        n_rows, stream);
+        out, const_cast<float*>(x), nullptr, nullptr, weight, xq, xs, nullptr, nullptr, eps,
+        hidden, streams, n_rows, stream);
+}
+
+int mantleCudaRMSNormGroupedQuantInjectF32(
+    float* out,
+    const float* x,
+    const float* weight,
+    int8_t* xq,
+    float* xs,
+    const uint16_t* inject_bf16,
+    float* partial_inj,
+    float eps,
+    int hidden,
+    int streams,
+    int n_rows,
+    cudaStream_t stream) {
+    return launch_rmsnorm_grouped<false>(
+        out, const_cast<float*>(x), nullptr, nullptr, weight, xq, xs, inject_bf16, partial_inj,
+        eps, hidden, streams, n_rows, stream);
 }
 
 int mantleCudaStreamWriteBackRmsNormGroupedQuantF32(
@@ -479,7 +1204,28 @@ int mantleCudaStreamWriteBackRmsNormGroupedQuantF32(
     int n_rows,
     cudaStream_t stream) {
     return launch_rmsnorm_grouped<true>(
-        out, x, wb_out, wb_inject, weight, xq, xs, eps, hidden, streams, n_rows, stream);
+        out, x, wb_out, wb_inject, weight, xq, xs, nullptr, nullptr, eps, hidden, streams, n_rows,
+        stream);
+}
+
+int mantleCudaStreamWriteBackRmsNormGroupedQuantInjectF32(
+    float* out,
+    float* x,
+    const float* wb_out,
+    const float* wb_inject,
+    const float* weight,
+    int8_t* xq,
+    float* xs,
+    const uint16_t* inject_bf16,
+    float* partial_inj,
+    float eps,
+    int hidden,
+    int streams,
+    int n_rows,
+    cudaStream_t stream) {
+    return launch_rmsnorm_grouped<true>(
+        out, x, wb_out, wb_inject, weight, xq, xs, inject_bf16, partial_inj, eps, hidden,
+        streams, n_rows, stream);
 }
 
 int mantleCudaStreamMixDownInjectDp4aF32(
@@ -503,10 +1249,12 @@ int mantleCudaStreamMixDownInjectDp4aF32(
     if ((inject_bf16 != nullptr) != (inject_out != nullptr)) {
         return cudaErrorInvalidValue;
     }
-    int grid = rank + (inject_bf16 ? streams : 0);
+    int inj_blocks = inject_bf16 ? streams : 0;
+    int down_blocks = (rank + 3) / 4;
+    int grid = inj_blocks + down_blocks;
     stream_mix_down_inject_dp4a_kernel<<<grid, 128, 0, stream>>>(
         down_out, inject_out, down_q, down_s, inject_bf16, normed, normed_xq, normed_xs, rank,
-        width, down_bpr, streams);
+        width, down_bpr, streams, inj_blocks);
     return cudaGetLastError();
 }
 
@@ -532,8 +1280,112 @@ int mantleCudaStreamMixUpReduceQuantDp4aF32(
         return cudaErrorInvalidValue;
     }
     int grid = hidden / 32;
-    stream_mix_up_reduce_quant_dp4a_kernel<<<grid, 256, 0, stream>>>(
-        mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, rank, up_bpr, streams);
+    if (rank == 256 && streams <= 4) {
+        stream_mix_up_reduce_quant_dp4a_256_kernel<<<grid, 256, 0, stream>>>(
+            mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, rank, up_bpr, streams);
+    } else {
+        stream_mix_up_reduce_quant_dp4a_kernel<<<grid, 256, 0, stream>>>(
+            mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, rank, up_bpr, streams);
+    }
+    return cudaGetLastError();
+}
+
+int mantleCudaStreamMixDownInjectBatchMmaF32(
+    float* down_out,
+    int8_t* low_xq,
+    float* low_xsc,
+    float* inject_out,
+    float* scratch,
+    const int8_t* down_q,
+    const float* down_s,
+    const uint16_t* inject_bf16,
+    const float* normed,
+    const int8_t* normed_xq,
+    const float* normed_xsc,
+    int rank,
+    int n,
+    int width,
+    int down_bpr,
+    int streams,
+    cudaStream_t stream) {
+    if (!down_out || !low_xq || !low_xsc || !scratch || !down_q || !down_s || !normed ||
+        !normed_xq || !normed_xsc || rank <= 0 || (rank % 32) != 0 || n < 2 || width <= 0 ||
+        (width % 32) != 0 || down_bpr != width / 32 || streams <= 0 || streams > 8) {
+        return cudaErrorInvalidValue;
+    }
+    if (inject_bf16 != nullptr && inject_out == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    if (((reinterpret_cast<uintptr_t>(down_q) | reinterpret_cast<uintptr_t>(normed_xq)) & 15u) !=
+        0u) {
+        return cudaErrorNotSupported;
+    }
+
+    const int m_tiles = (rank + 31) / 32;
+    const int n_tiles = (n + 63) / 64;
+    const int total_k_tiles = (down_bpr + 1) / 2;
+    int k_split = 1;
+    if (m_tiles * n_tiles <= 16 && total_k_tiles >= 8) {
+        k_split = 8;
+    } else if (m_tiles * n_tiles <= 64 && total_k_tiles >= 4) {
+        k_split = 4;
+    } else if (m_tiles * n_tiles < 32 && total_k_tiles >= 2) {
+        k_split = 2;
+    }
+    float* partial_down = scratch;
+    float* partial_inj = scratch + static_cast<size_t>(k_split) * n * rank;
+
+    dim3 down_grid(static_cast<unsigned>(m_tiles), static_cast<unsigned>(n_tiles),
+                   static_cast<unsigned>(k_split));
+    stream_mix_down_batch_mma_kernel<<<down_grid, 128, 0, stream>>>(
+        down_q, down_s, normed_xq, normed_xsc, partial_down, rank, n, width, down_bpr, k_split);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+
+    int k_split_inj = 1;
+    if (inject_bf16 != nullptr) {
+        k_split_inj = min(8, max(1, (width >> 3) / 64));
+        if (k_split_inj < 1) k_split_inj = 1;
+        dim3 inj_grid(static_cast<unsigned>(streams), static_cast<unsigned>(k_split_inj));
+        stream_mix_inject_batch_bf16_kernel<<<inj_grid, 128, 0, stream>>>(
+            inject_bf16, normed, partial_inj, n, width, streams, k_split_inj);
+        err = cudaGetLastError();
+        if (err != cudaSuccess) return err;
+    } else if (inject_out != nullptr) {
+        // Prefused partials computed in rmsnorm_grouped live in `partial_inj` across `streams`.
+        k_split_inj = streams;
+    }
+
+    stream_mix_down_inject_finalize_quant_kernel<<<n, 256, 0, stream>>>(
+        down_out, low_xq, low_xsc, inject_out, partial_down, partial_inj, rank, n, streams,
+        k_split, k_split_inj);
+    return cudaGetLastError();
+}
+
+int mantleCudaStreamMixUpReduceBatchMmaF32(
+    float* out,
+    const int8_t* up_q,
+    const float* up_s,
+    const int8_t* low_xq,
+    const float* low_xsc,
+    const float* normed,
+    int hidden,
+    int n,
+    int rank,
+    int up_bpr,
+    int streams,
+    cudaStream_t stream) {
+    if (!out || !up_q || !up_s || !low_xq || !low_xsc || !normed || hidden <= 0 ||
+        (hidden % 32) != 0 || n < 2 || rank <= 0 || rank > 256 || (rank % 32) != 0 ||
+        up_bpr != rank / 32 || streams <= 0 || streams > 8) {
+        return cudaErrorInvalidValue;
+    }
+    if (((reinterpret_cast<uintptr_t>(up_q) | reinterpret_cast<uintptr_t>(low_xq)) & 15u) != 0u) {
+        return cudaErrorNotSupported;
+    }
+    dim3 grid(static_cast<unsigned>((hidden + 31) / 32), static_cast<unsigned>((n + 63) / 64));
+    stream_mix_up_reduce_batch_mma_kernel<<<grid, 128, 0, stream>>>(
+        out, up_q, up_s, low_xq, low_xsc, normed, hidden, n, rank, up_bpr, streams);
     return cudaGetLastError();
 }
 

@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <type_traits>
+#include "mma_utils.h"
 #include "table_format.h"
 
 // Batched quantized matvec (GEMM) kernels supporting three on-device weight
@@ -95,10 +96,6 @@ __device__ __forceinline__ void qb_unpack_s4x8_to_s8x8(uint32_t w, uint32_t& out
     out1 = (p1 + 0x78787878u) ^ 0x80808080u;
 }
 
-__device__ __forceinline__ int qb_swizzle_64(int r, int col) {
-    return col ^ ((r & 6) << 3);
-}
-
 __device__ __forceinline__ void qb_unpack_block4_levels(const uint4& qv, uint4& lo, uint4& hi) {
     qb_unpack_s4x8_to_s8x8(qv.x, lo.x, lo.y);
     qb_unpack_s4x8_to_s8x8(qv.y, lo.z, lo.w);
@@ -136,14 +133,6 @@ __device__ __forceinline__ void qb_unpack_nq4_pair(const uint8_t* __restrict__ s
 template <typename TableW>
 __device__ __forceinline__ float qb_group_scale(const TableW& W, size_t row, int gb) {
     return table_bf16_to_f32(__ldg(W.scalesBf16 + row * W.groupsPerRow + (gb >> W.groupShift)));
-}
-
-__device__ __forceinline__ void qb_ldmatrix_x4(unsigned dst[4], const void* smemPtr) {
-    unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(smemPtr));
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-        : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3])
-        : "r"(addr));
 }
 
 __device__ __forceinline__ void load_w_tile(
@@ -620,30 +609,6 @@ __global__ void quant_matvec_batch_dp4a_kernel(
 }
 
 #if __CUDA_ARCH__ >= 800
-__device__ __forceinline__ void mma_cp_async16(void* smem, const void* gmem, bool valid) {
-    unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(smem));
-    int size = valid ? 16 : 0;
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(s), "l"(gmem), "r"(size));
-}
-
-__device__ __forceinline__ void mma_cp_async4(void* smem, const void* gmem, bool valid) {
-    unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(smem));
-    int size = valid ? 4 : 0;
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(s), "l"(gmem), "r"(size));
-}
-
-// The same copies with the shared address already converted and the source
-// byte count taken from `valid`: an invalid copy reads nothing and fills zero.
-__device__ __forceinline__ void mma_cp_async16_s(unsigned s, const void* gmem, bool valid) {
-    const int size = valid ? 16 : 0;
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(s), "l"(gmem), "r"(size));
-}
-
-__device__ __forceinline__ void mma_cp_async4_s(unsigned s, const void* gmem, bool valid) {
-    const int size = valid ? 4 : 0;
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(s), "l"(gmem), "r"(size));
-}
-
 template <int BM, int BK, int KB, int LDS, int THREADS, bool Swiz64 = false>
 __device__ __forceinline__ void load_mma_w_stage(
     const CachedInt8Weights& W,
