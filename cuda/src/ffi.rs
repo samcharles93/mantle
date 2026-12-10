@@ -269,12 +269,14 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn mantleCudaRMSNormGroupedQuantF32(
+    pub(crate) fn mantleCudaRMSNormGroupedQuantInjectF32(
         out: *mut f32,
         x: *const f32,
         weight: *const f32,
         xq: *mut i8,
         xs: *mut f32,
+        inject_bf16: *const u16,
+        partial_inj: *mut f32,
         eps: f32,
         hidden: i32,
         streams: i32,
@@ -282,7 +284,7 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn mantleCudaStreamWriteBackRmsNormGroupedQuantF32(
+    pub(crate) fn mantleCudaStreamWriteBackRmsNormGroupedQuantInjectF32(
         out: *mut f32,
         x: *mut f32,
         wb_out: *const f32,
@@ -290,6 +292,8 @@ unsafe extern "C" {
         weight: *const f32,
         xq: *mut i8,
         xs: *mut f32,
+        inject_bf16: *const u16,
+        partial_inj: *mut f32,
         eps: f32,
         hidden: i32,
         streams: i32,
@@ -322,6 +326,41 @@ unsafe extern "C" {
         up_q: *const i8,
         up_s: *const f32,
         hidden: i32,
+        rank: i32,
+        up_bpr: i32,
+        streams: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaStreamMixDownInjectBatchMmaF32(
+        down_out: *mut f32,
+        low_xq: *mut i8,
+        low_xsc: *mut f32,
+        inject_out: *mut f32,
+        scratch: *mut f32,
+        down_q: *const i8,
+        down_s: *const f32,
+        inject_bf16: *const u16,
+        normed: *const f32,
+        normed_xq: *const i8,
+        normed_xsc: *const f32,
+        rank: i32,
+        n: i32,
+        width: i32,
+        down_bpr: i32,
+        streams: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaStreamMixUpReduceBatchMmaF32(
+        out: *mut f32,
+        up_q: *const i8,
+        up_s: *const f32,
+        low_xq: *const i8,
+        low_xsc: *const f32,
+        normed: *const f32,
+        hidden: i32,
+        n: i32,
         rank: i32,
         up_bpr: i32,
         streams: i32,
