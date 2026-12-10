@@ -1241,6 +1241,36 @@ impl DeviceBuffer {
         Ok(self.typed_ptr(DType::F32, operation)?.cast_const().cast())
     }
 
+    pub(crate) fn f32_const_at(
+        &self,
+        operation: &'static str,
+        offset: usize,
+        need: usize,
+    ) -> Result<*const f32, CudaError> {
+        let end = offset
+            .checked_add(need)
+            .ok_or_else(|| CudaError::invalid(operation, "f32 buffer offset overflows"))?;
+        self.require_len(end, operation)?;
+        let base = self.f32_const(operation)?;
+        // SAFETY: `offset + need <= self.len` is checked above.
+        Ok(unsafe { base.add(offset) })
+    }
+
+    pub(crate) fn f32_ptr_at(
+        &mut self,
+        operation: &'static str,
+        offset: usize,
+        need: usize,
+    ) -> Result<*mut f32, CudaError> {
+        let end = offset
+            .checked_add(need)
+            .ok_or_else(|| CudaError::invalid(operation, "f32 buffer offset overflows"))?;
+        self.require_len(end, operation)?;
+        let base = self.f32_ptr(operation)?;
+        // SAFETY: `offset + need <= self.len` is checked above.
+        Ok(unsafe { base.add(offset) })
+    }
+
     pub(crate) fn f64_const(&self, operation: &'static str) -> Result<*const f64, CudaError> {
         Ok(self.typed_ptr(DType::F64, operation)?.cast_const().cast())
     }

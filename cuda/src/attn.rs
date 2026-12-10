@@ -1653,11 +1653,16 @@ fn attention_decode_mixed_biased_impl(
     softcap: f32,
     extras: AttentionBiasInputs<'_>,
     epilogue: Option<AttentionOutEpilogue<'_>>,
+    selected_pos: Option<&DeviceBuffer>,
+    q_offset: usize,
+    out_offset: usize,
 ) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaAttentionDecodeMixedBiasedF32";
-    let q_elems = n_head * head_dim;
-    require_f32(OP, q, q_elems, "q")?;
-    require_f32(OP, out, q_elems, "out")?;
+    let q_elems = n_head
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "n_head * head_dim overflows"))?;
+    let q_ptr = q.f32_const_at(OP, q_offset, q_elems)?;
+    let out_ptr = out.f32_ptr_at(OP, out_offset, q_elems)?;
     if kv_stride < kv_heads * head_dim {
         return Err(CudaError::invalid(
             OP,
@@ -1723,7 +1728,34 @@ fn attention_decode_mixed_biased_impl(
             0,
         ),
     };
+    let selected_pos_ptr = match selected_pos {
+        Some(sel) => {
+            if dev_meta.is_some() || ring || extras.rel_bias.is_some() {
+                return Err(CudaError::invalid(
+                    OP,
+                    "selected_pos cannot be combined with dev_meta, ring, or rel_bias",
+                ));
+            }
+            let Some((pos, start)) = pos_start else {
+                return Err(CudaError::invalid(OP, "selected_pos requires pos_start"));
+            };
+            if start != 0 || pos >= cache_len {
+                return Err(CudaError::invalid(
+                    OP,
+                    "selected_pos requires start == 0 and pos < cache_len",
+                ));
+            }
+            if sel.dtype() != DType::I32 {
+                return Err(CudaError::invalid(OP, "selected_pos must be i32"));
+            }
+            sel.require_len(pos + 1, OP)?;
+            sel.i32_const(OP)?
+        }
+        None => std::ptr::null(),
+    };
     let has_epilogue = !out_gate_ptr.is_null() || !out_xq_ptr.is_null();
+    let use_args_struct =
+        has_epilogue || !selected_pos_ptr.is_null() || q_offset > 0 || out_offset > 0;
     let sides = CacheSides {
         cache_k_f16,
         cache_v_f16,
@@ -1744,9 +1776,7 @@ fn attention_decode_mixed_biased_impl(
     let kv_heads_cuda = dim(OP, "kv_heads", kv_heads)?;
     let cache_len_cuda = dim(OP, "cache_len", cache_len)?;
     let n_chunks_cuda = dim(OP, "n_chunks", n_chunks)?;
-    let q_ptr = q.f32_const(OP)?;
-    let out_ptr = out.f32_ptr(OP)?;
-    if has_epilogue {
+    if use_args_struct {
         let (pos_ptr, pos_cuda, start_cuda, window_cuda) = match (pos_start, dev_meta) {
             (None, Some((step_meta, window, _))) => (
                 step_meta.i32_const_at(OP, 1)?,
@@ -1799,6 +1829,7 @@ fn attention_decode_mixed_biased_impl(
             out_xq: out_xq_ptr,
             out_xs: out_xs_ptr,
             gate_per_head,
+            selected_pos: selected_pos_ptr,
         };
         // SAFETY: all pointers inside `args` cover their validated shapes and the stream is live.
         let status =
@@ -1947,6 +1978,77 @@ pub fn attention_decode_mixed_biased(
         softcap,
         extras,
         None,
+        None,
+        0,
+        0,
+    )
+}
+
+/// Decode attention over sparse `selected_pos[0..selected_len]` cache rows,
+/// with optional query/output offsets and fused output epilogue.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_decode_mixed_selected(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    q_offset: usize,
+    out: &mut DeviceBuffer,
+    out_offset: usize,
+    splits: &mut AttentionSplits,
+    cache_k_f16: Option<&DeviceBuffer>,
+    cache_v_f16: Option<&DeviceBuffer>,
+    cache_k_q8: Option<&DeviceBuffer>,
+    cache_v_q8: Option<&DeviceBuffer>,
+    cache_k_scales: Option<&DeviceBuffer>,
+    cache_v_scales: Option<&DeviceBuffer>,
+    use_q8_k: bool,
+    use_q8_v: bool,
+    selected_pos: &DeviceBuffer,
+    selected_len: usize,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+    blocks_per_row: usize,
+    scale: f32,
+    softcap: f32,
+    epilogue: Option<AttentionOutEpilogue<'_>>,
+) -> Result<(), CudaError> {
+    let Some(pos) = selected_len.checked_sub(1) else {
+        return Err(CudaError::invalid(
+            "mantleCudaAttentionDecodeMixedSelectedF32",
+            "selected_len must be positive",
+        ));
+    };
+    attention_decode_mixed_biased_impl(
+        cuda,
+        q,
+        out,
+        splits,
+        cache_k_f16,
+        cache_v_f16,
+        cache_k_q8,
+        cache_v_q8,
+        cache_k_scales,
+        cache_v_scales,
+        use_q8_k,
+        use_q8_v,
+        Some((pos, 0)),
+        None,
+        kv_stride,
+        head_dim,
+        n_head,
+        kv_heads,
+        cache_len,
+        blocks_per_row,
+        false,
+        scale,
+        softcap,
+        AttentionBiasInputs::default(),
+        epilogue,
+        Some(selected_pos),
+        q_offset,
+        out_offset,
     )
 }
 
@@ -2005,6 +2107,9 @@ pub fn attention_decode_mixed_biased_epilogue(
         softcap,
         extras,
         Some(epilogue),
+        None,
+        0,
+        0,
     )
 }
 
@@ -2064,6 +2169,9 @@ pub fn attention_decode_mixed_biased_dev(
         softcap,
         extras,
         None,
+        None,
+        0,
+        0,
     )
 }
 
@@ -2461,4 +2569,358 @@ pub fn split_fused_q_gate(
         },
         OP,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        QuantTarget, attn_gate_scale_quant, convert_f32_to_f16, gather_kv_f16, gather_kv_q8,
+    };
+
+    fn det_vec(len: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (0..len)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((s >> 40) as f32 / (1u32 << 23) as f32) - 1.0
+            })
+            .collect()
+    }
+
+    fn quantize_q8_rows(values: &[f32], rows: usize, stride: usize) -> (Vec<i8>, Vec<f32>) {
+        let bpr = stride / 32;
+        let mut q = vec![0i8; rows * stride];
+        let mut scales = vec![0.0f32; rows * bpr];
+        for r in 0..rows {
+            for b in 0..bpr {
+                let base = r * stride + b * 32;
+                let amax = values[base..base + 32]
+                    .iter()
+                    .fold(0.0f32, |m, &v| m.max(v.abs()));
+                let s = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+                scales[r * bpr + b] = s;
+                for d in 0..32 {
+                    q[base + d] = if s > 0.0 {
+                        (values[base + d] / s).round().clamp(-127.0, 127.0) as i8
+                    } else {
+                        0
+                    };
+                }
+            }
+        }
+        (q, scales)
+    }
+
+    fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b)
+            .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()))
+    }
+
+    #[test]
+    fn direct_selected_pos_decode_matches_gathered_kv_f16_and_q8() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let configs = [
+            (256usize, 16usize, 2usize, true),
+            (48usize, 4usize, 2usize, false),
+        ];
+        for (head_dim, n_head, kv_heads, test_epilogue) in configs {
+            let kv_stride = kv_heads * head_dim;
+            let q_dim = n_head * head_dim;
+            let cache_len = 600usize;
+            let selected_positions: Vec<i32> = (0..cache_len as i32)
+                .filter(|&p| (p % 3 == 0) || p >= 575)
+                .collect();
+            let wrong_positions: Vec<i32> = selected_positions
+                .iter()
+                .map(|&p| (p + 1).min(cache_len as i32 - 1))
+                .collect();
+            let sel_len = selected_positions.len();
+            let q_rows = 3usize;
+            let row_idx = 1usize;
+            let q_host = det_vec(q_rows * q_dim, 101 + head_dim as u64);
+            let k_host = det_vec(cache_len * kv_stride, 202 + head_dim as u64);
+            let v_host = det_vec(cache_len * kv_stride, 303 + head_dim as u64);
+            let gate_host = det_vec(q_dim, 404 + head_dim as u64);
+
+            let q_dev = cuda.alloc_from(&q_host).expect("q");
+            let q_row_dev = cuda
+                .alloc_from(&q_host[row_idx * q_dim..(row_idx + 1) * q_dim])
+                .expect("q_row");
+            let sel_dev = cuda.alloc_i32(sel_len).expect("sel");
+            sel_dev
+                .upload_i32(&cuda, &selected_positions)
+                .expect("up sel");
+            let wrong_dev = cuda.alloc_i32(sel_len).expect("wrong");
+            wrong_dev
+                .upload_i32(&cuda, &wrong_positions)
+                .expect("up wrong");
+            let gate_dev = cuda.alloc_from(&gate_host).expect("gate");
+            let mut splits = AttentionSplits::new(&cuda, q_dim, n_head).expect("splits");
+            let scale = 1.0 / (head_dim as f32).sqrt();
+
+            // 1. F16 cache path (offsets on q and out, plus wrong-index discrimination)
+            let kf_f32 = cuda.alloc_from(&k_host).expect("kf32");
+            let vf_f32 = cuda.alloc_from(&v_host).expect("vf32");
+            let mut k_f16 = cuda.alloc_f16(cache_len * kv_stride).expect("kf16");
+            let mut v_f16 = cuda.alloc_f16(cache_len * kv_stride).expect("vf16");
+            convert_f32_to_f16(&cuda, &mut k_f16, &kf_f32).expect("k f16");
+            convert_f32_to_f16(&cuda, &mut v_f16, &vf_f32).expect("v f16");
+
+            let mut gk_f16 = cuda.alloc_f16(sel_len * kv_stride).expect("gk16");
+            let mut gv_f16 = cuda.alloc_f16(sel_len * kv_stride).expect("gv16");
+            gather_kv_f16(
+                &cuda,
+                &mut gk_f16,
+                &mut gv_f16,
+                &k_f16,
+                &v_f16,
+                &sel_dev,
+                sel_len,
+                kv_stride,
+                cache_len,
+            )
+            .expect("gather f16");
+
+            let mut want_f16 = cuda.alloc_f32(q_dim).expect("want f16");
+            attention_decode_mixed_biased(
+                &cuda,
+                &q_row_dev,
+                &mut want_f16,
+                &mut splits,
+                Some(&gk_f16),
+                Some(&gv_f16),
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                sel_len - 1,
+                0,
+                kv_stride,
+                head_dim,
+                n_head,
+                kv_heads,
+                sel_len,
+                0,
+                false,
+                scale,
+                0.0,
+                AttentionBiasInputs::default(),
+            )
+            .expect("ref f16");
+
+            let mut got_f16_buf = cuda.alloc_f32(q_rows * q_dim).expect("got f16");
+            attention_decode_mixed_selected(
+                &cuda,
+                &q_dev,
+                row_idx * q_dim,
+                &mut got_f16_buf,
+                row_idx * q_dim,
+                &mut splits,
+                Some(&k_f16),
+                Some(&v_f16),
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                &sel_dev,
+                sel_len,
+                kv_stride,
+                head_dim,
+                n_head,
+                kv_heads,
+                cache_len,
+                0,
+                scale,
+                0.0,
+                None,
+            )
+            .expect("sel f16");
+
+            let mut wrong_f16_buf = cuda.alloc_f32(q_dim).expect("wrong f16");
+            attention_decode_mixed_selected(
+                &cuda,
+                &q_row_dev,
+                0,
+                &mut wrong_f16_buf,
+                0,
+                &mut splits,
+                Some(&k_f16),
+                Some(&v_f16),
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                &wrong_dev,
+                sel_len,
+                kv_stride,
+                head_dim,
+                n_head,
+                kv_heads,
+                cache_len,
+                0,
+                scale,
+                0.0,
+                None,
+            )
+            .expect("wrong sel f16");
+
+            let mut want_h = vec![0.0f32; q_dim];
+            let mut got_all = vec![0.0f32; q_rows * q_dim];
+            let mut wrong_h = vec![0.0f32; q_dim];
+            want_f16.download(&cuda, &mut want_h).expect("dl want");
+            got_f16_buf.download(&cuda, &mut got_all).expect("dl got");
+            wrong_f16_buf
+                .download(&cuda, &mut wrong_h)
+                .expect("dl wrong");
+            let got_slice = &got_all[row_idx * q_dim..(row_idx + 1) * q_dim];
+            let d = max_diff(got_slice, &want_h);
+            let wd = max_diff(&wrong_h, &want_h);
+            assert!(d < 1e-5, "F16 selected_pos mismatch d={d} (hd={head_dim})");
+            assert!(wd > 1e-2, "F16 wrong indices failed to diverge wd={wd}");
+
+            if !test_epilogue {
+                continue;
+            }
+
+            // 2. Q8 cache path with fused sigmoid gate + Q8 epilogue (head_dim=256).
+            let bpr = kv_stride / 32;
+            let q_bpr = q_dim / 32;
+            let (kq_h, ksc_h) = quantize_q8_rows(&k_host, cache_len, kv_stride);
+            let (vq_h, vsc_h) = quantize_q8_rows(&v_host, cache_len, kv_stride);
+            let k_q8 = cuda.alloc_i8(kq_h.len()).expect("kq8");
+            k_q8.upload_i8(&cuda, &kq_h).expect("up kq8");
+            let v_q8 = cuda.alloc_i8(vq_h.len()).expect("vq8");
+            v_q8.upload_i8(&cuda, &vq_h).expect("up vq8");
+            let k_sc = cuda.alloc_from(&ksc_h).expect("ksc");
+            let v_sc = cuda.alloc_from(&vsc_h).expect("vsc");
+
+            let mut gk_q8 = cuda.alloc_i8(sel_len * kv_stride).expect("gkq8");
+            let mut gv_q8 = cuda.alloc_i8(sel_len * kv_stride).expect("gvq8");
+            let mut gk_sc = cuda.alloc_f32(sel_len * bpr).expect("gksc");
+            let mut gv_sc = cuda.alloc_f32(sel_len * bpr).expect("gvsc");
+            gather_kv_q8(
+                &cuda, &mut gk_q8, &mut gk_sc, &mut gv_q8, &mut gv_sc, &k_q8, &k_sc, &v_q8, &v_sc,
+                &sel_dev, sel_len, kv_stride, bpr, cache_len,
+            )
+            .expect("gather q8");
+
+            let mut ref_out = cuda.alloc_f32(q_dim).expect("ref out");
+            let mut ref_xq = cuda.alloc_i8(q_dim).expect("ref xq");
+            let mut ref_xs = cuda.alloc_f32(q_bpr).expect("ref xs");
+            attention_decode_mixed_biased(
+                &cuda,
+                &q_row_dev,
+                &mut ref_out,
+                &mut splits,
+                None,
+                None,
+                Some(&gk_q8),
+                Some(&gv_q8),
+                Some(&gk_sc),
+                Some(&gv_sc),
+                true,
+                true,
+                sel_len - 1,
+                0,
+                kv_stride,
+                head_dim,
+                n_head,
+                kv_heads,
+                sel_len,
+                bpr,
+                false,
+                scale,
+                0.0,
+                AttentionBiasInputs::default(),
+            )
+            .expect("ref q8");
+            attn_gate_scale_quant(
+                &cuda,
+                &mut ref_out,
+                &gate_dev,
+                1,
+                q_dim,
+                n_head,
+                head_dim,
+                false,
+                Some(QuantTarget {
+                    xq: &mut ref_xq,
+                    xs: &mut ref_xs,
+                    cols: q_dim,
+                }),
+            )
+            .expect("ref gate quant");
+
+            let mut got_out = cuda.alloc_f32(q_dim).expect("got out");
+            let mut got_xq = cuda.alloc_i8(q_dim).expect("got xq");
+            let mut got_xs = cuda.alloc_f32(q_bpr).expect("got xs");
+            attention_decode_mixed_selected(
+                &cuda,
+                &q_row_dev,
+                0,
+                &mut got_out,
+                0,
+                &mut splits,
+                None,
+                None,
+                Some(&k_q8),
+                Some(&v_q8),
+                Some(&k_sc),
+                Some(&v_sc),
+                true,
+                true,
+                &sel_dev,
+                sel_len,
+                kv_stride,
+                head_dim,
+                n_head,
+                kv_heads,
+                cache_len,
+                bpr,
+                scale,
+                0.0,
+                Some(AttentionOutEpilogue {
+                    gate: Some(&gate_dev),
+                    per_head: false,
+                    xq: Some(&mut got_xq),
+                    xs: Some(&mut got_xs),
+                }),
+            )
+            .expect("sel q8 epilogue");
+
+            let mut want_q8_h = vec![0.0f32; q_dim];
+            let mut got_q8_h = vec![0.0f32; q_dim];
+            let mut want_xs_h = vec![0.0f32; q_bpr];
+            let mut got_xs_h = vec![0.0f32; q_bpr];
+            let mut want_xq_h = vec![0i8; q_dim];
+            let mut got_xq_h = vec![0i8; q_dim];
+            ref_out.download(&cuda, &mut want_q8_h).expect("dl");
+            got_out.download(&cuda, &mut got_q8_h).expect("dl");
+            ref_xs.download(&cuda, &mut want_xs_h).expect("dl");
+            got_xs.download(&cuda, &mut got_xs_h).expect("dl");
+            ref_xq.download_i8(&cuda, &mut want_xq_h).expect("dl");
+            got_xq.download_i8(&cuda, &mut got_xq_h).expect("dl");
+            assert!(
+                max_diff(&got_q8_h, &want_q8_h) < 1e-5,
+                "Q8 selected_pos epilogue out mismatch"
+            );
+            assert!(
+                max_diff(&got_xs_h, &want_xs_h) < 1e-5,
+                "Q8 selected_pos epilogue xs mismatch"
+            );
+            assert_eq!(got_xq_h, want_xq_h, "Q8 selected_pos epilogue xq mismatch");
+        }
+    }
 }

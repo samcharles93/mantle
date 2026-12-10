@@ -64,6 +64,7 @@ pub(crate) struct AttnDecodeArgsC {
     pub(crate) out_xq: *mut i8,
     pub(crate) out_xs: *mut f32,
     pub(crate) gate_per_head: i32,
+    pub(crate) selected_pos: *const i32,
 }
 
 /// FFI layout matching `InklingLocalQkvrArgs` in `cuda/kernels/shortconv.cu`.

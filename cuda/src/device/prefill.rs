@@ -2231,22 +2231,14 @@ fn run_attention_batch(
         let qsa_q_dim = qsa.heads * qsa.head_dim;
         for r in dense_end..n {
             let s_idx = r - dense_end;
-            row_scratch
-                .q
-                .copy_device_range(cuda, &row_scratch.q, 0, q_normed, r * q_dim, q_dim)?;
-            qs.q_normed.copy_device_range(
-                cuda,
-                &qs.q_normed,
-                0,
-                &qb.q_normed,
-                s_idx * qsa_q_dim,
-                qsa_q_dim,
-            )?;
             attend_sparse_qsa_row(
                 cuda,
                 SparseQsaArgs {
-                    q_attn: &row_scratch.q,
-                    attn_out: &mut row_scratch.attn_out,
+                    q_attn: q_normed,
+                    q_attn_offset: r * q_dim,
+                    qsa_q: Some((&qb.q_normed, s_idx * qsa_q_dim)),
+                    attn_out: attn,
+                    attn_out_offset: r * q_dim,
                     attn_splits: &mut row_scratch.attn_splits,
                     qsa,
                     qs,
@@ -2255,9 +2247,9 @@ fn run_attention_batch(
                     pos: start_pos + r,
                     n_head,
                     softcap,
+                    epilogue: None,
                 },
             )?;
-            attn.copy_device_range(cuda, attn, r * q_dim, &row_scratch.attn_out, 0, q_dim)?;
         }
     } else {
         let path = choose_attention_path(cuda, attention, cache, start_pos, n, n_head, untiled)?;

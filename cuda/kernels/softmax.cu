@@ -1060,6 +1060,7 @@ extern "C"
     int8_t *out_xq;
     float *out_xs;
     int gate_per_head;
+    const int *selected_pos;
   };
 
 } // extern "C": the templated decode kernel below cannot carry C linkage
@@ -1224,7 +1225,9 @@ namespace
 #pragma unroll 2
     for (int t = lo; t <= hi; t++)
     {
-      const int cache_pos = use_ring ? (t % a.cache_len) : t;
+      const int cache_pos =
+          a.selected_pos != nullptr ? __ldg(a.selected_pos + t)
+                                    : (use_ring ? (t % a.cache_len) : t);
       const size_t kv_base =
           static_cast<size_t>(cache_pos) * a.kv_stride + head_off;
       const size_t scale_base = static_cast<size_t>(cache_pos) * scale_stride;
@@ -1566,8 +1569,11 @@ namespace
         live[j] = t <= hi;
         tpos[j] = live[j] ? t : hi;
         const int cache_pos =
-            use_ring ? (cache_mask >= 0 ? (tpos[j] & cache_mask) : (tpos[j] % a.cache_len))
-                     : tpos[j];
+            a.selected_pos != nullptr
+                ? __ldg(a.selected_pos + tpos[j])
+                : (use_ring ? (cache_mask >= 0 ? (tpos[j] & cache_mask)
+                                               : (tpos[j] % a.cache_len))
+                            : tpos[j]);
         const size_t kv_base =
             static_cast<size_t>(cache_pos) * a.kv_stride + head_off;
         const size_t scale_base = static_cast<size_t>(cache_pos) * scale_stride;
@@ -2989,6 +2995,10 @@ extern "C"
       return cudaErrorInvalidValue;
     if ((a.rel_states != nullptr) != (a.rel_proj != nullptr) ||
         (a.rel_states != nullptr && (a.d_rel <= 0 || a.rel_extent <= 0)))
+      return cudaErrorInvalidValue;
+    if (a.selected_pos != nullptr &&
+        (a.pos_ptr != nullptr || a.ring != 0 || a.start != 0 ||
+         a.rel_states != nullptr || a.pos >= a.cache_len))
       return cudaErrorInvalidValue;
     if (a.pos_ptr)
     {

@@ -121,19 +121,19 @@ use crate::{
     DeviceBuffer, EmbeddingFormat, EmbeddingTable, GatedActivation, GemmShape, PinnedBuffer,
     QkPrep, QkSide, QuantActivation, QuantK4Segment, QuantSegment, QuantTableSegment, QuantTarget,
     ResidualRmsNorm, StreamEvent, TableFormat, act_mul_quantize, add_vectors, add_vectors_n,
-    argmax_into_n, attention_decode_mixed_biased_epilogue, attention_inner_f16_cache,
-    attention_inner_f16_cache_dev, attention_inner_mixed_cache, attention_inner_mixed_cache_dev,
-    attn_gate_scale_quant, convert_f32_to_bf16_n, decode_chunks, decode_head_warps,
-    deltanet_conv_silu_batch, deltanet_prefill_batch, embed_gather, embed_gather_dev,
-    gather_kv_f16, gather_kv_q8, gelu_mul_n, logit_softcap, qk_prep_store_kv_q8,
-    qsa_score_blocks_u64, qsa_select_positions, qsa_step_tail_compress, qsa_topk_temp_bytes,
-    quant_decode_dp4a, quant_decode_dp4a_multi, quant_decode_dp4a_multi_split,
-    quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi, quant_decode_quantize_x,
-    quant_decode_table_dp4a_multi, quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi,
-    quant_matvec_k4, quant_matvec_q4, quant_matvec_table, rmsnorm, rmsnorm_gated_heads_quant,
-    rmsnorm_rows, round_bf16_n, scale_by_sigmoid_rows, scale_f32_in_place, scale_f32_in_place_n,
-    shortconv_depthwise, shortconv_depthwise_exact, silu_mul_n, small_bf16_matvec_f32_slice,
-    small_bf16_matvec2_f32, split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_f16_dev,
+    argmax_into_n, attention_decode_mixed_biased_epilogue, attention_decode_mixed_selected,
+    attention_inner_f16_cache, attention_inner_f16_cache_dev, attention_inner_mixed_cache,
+    attention_inner_mixed_cache_dev, attn_gate_scale_quant, convert_f32_to_bf16_n, decode_chunks,
+    decode_head_warps, deltanet_conv_silu_batch, deltanet_prefill_batch, embed_gather,
+    embed_gather_dev, gelu_mul_n, logit_softcap, qk_prep_store_kv_q8, qsa_score_blocks_u64_at,
+    qsa_select_positions, qsa_step_tail_compress, qsa_topk_temp_bytes, quant_decode_dp4a,
+    quant_decode_dp4a_multi, quant_decode_dp4a_multi_split, quant_decode_k4_dp4a,
+    quant_decode_k4_dp4a_multi, quant_decode_quantize_x, quant_decode_table_dp4a_multi,
+    quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4,
+    quant_matvec_table, rmsnorm, rmsnorm_gated_heads_quant, rmsnorm_rows, round_bf16_n,
+    scale_by_sigmoid_rows, scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise,
+    shortconv_depthwise_exact, silu_mul_n, small_bf16_matvec_f32_slice, small_bf16_matvec2_f32,
+    split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_f16_dev,
     store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev,
     supports_fused_out_gate_quant,
 };
@@ -3080,33 +3080,6 @@ fn kv_storage_byte_len(storage: &DeviceKvStorage) -> usize {
     }
 }
 
-fn planned_kv_storage_bytes(
-    kv_type: DeviceKvType,
-    rows: usize,
-    stride: usize,
-) -> Result<usize, DeviceError> {
-    let overflow = || shape("kv cache", "allocation size overflows usize");
-    let elems = rows.checked_mul(stride).ok_or_else(overflow)?;
-    match kv_type {
-        DeviceKvType::F16 => elems.checked_mul(4).ok_or_else(overflow),
-        DeviceKvType::Q8 => {
-            if !stride.is_multiple_of(32) {
-                return Err(unsupported(format!(
-                    "Q8 KV cache requires kv_stride ({stride}) to be a multiple of 32"
-                )));
-            }
-            let scales = rows
-                .checked_mul(stride / 32)
-                .and_then(|v| v.checked_mul(4))
-                .ok_or_else(overflow)?;
-            elems
-                .checked_add(scales)
-                .and_then(|v| v.checked_mul(2))
-                .ok_or_else(overflow)
-        }
-    }
-}
-
 fn allocate_kv_storage(
     cuda: &Cuda,
     kv_type: DeviceKvType,
@@ -3142,7 +3115,7 @@ fn allocate_kv_storage(
     })
 }
 
-/// Per-token QSA indexer scoring, Top-K selection, and gathered KV scratch.
+/// Per-token QSA indexer scoring and Top-K selection scratch.
 struct QsaScratch {
     qk: DeviceBuffer,
     q_normed: DeviceBuffer,
@@ -3154,11 +3127,10 @@ struct QsaScratch {
     kept_sorted: DeviceBuffer,
     selected_pos: DeviceBuffer,
     topk_temp: DeviceBuffer,
-    selected_kv: DeviceKvStorage,
 }
 
 impl QsaScratch {
-    fn new(cuda: &Cuda, dims: &Dims, kv_type: DeviceKvType) -> Result<Self, DeviceError> {
+    fn new(cuda: &Cuda, dims: &Dims) -> Result<Self, DeviceError> {
         let temp_bytes = qsa_topk_temp_bytes(dims.max_qsa_blocks, dims.max_qsa_keep)?;
         Ok(Self {
             qk: cuda.alloc_f32((dims.max_qsa_heads + 1) * dims.max_qsa_head_dim)?,
@@ -3171,16 +3143,10 @@ impl QsaScratch {
             kept_sorted: cuda.alloc_i32(dims.max_qsa_keep)?,
             selected_pos: cuda.alloc_i32(dims.max_qsa_selected_len)?,
             topk_temp: cuda.alloc_u8(temp_bytes)?,
-            selected_kv: allocate_kv_storage(
-                cuda,
-                kv_type,
-                dims.max_qsa_selected_len,
-                dims.max_qsa_kv_stride,
-            )?,
         })
     }
 
-    fn planned_bytes(dims: &Dims, kv_type: DeviceKvType) -> Result<usize, DeviceError> {
+    fn planned_bytes(dims: &Dims) -> Result<usize, DeviceError> {
         if dims.max_qsa_keep == 0 {
             return Ok(0);
         }
@@ -3190,9 +3156,7 @@ impl QsaScratch {
             + 2 * dims.max_qsa_head_dim;
         let u64_elems = dims.max_qsa_blocks + dims.max_qsa_keep;
         let i32_elems = 2 * dims.max_qsa_keep + dims.max_qsa_selected_len;
-        let selected_bytes =
-            planned_kv_storage_bytes(kv_type, dims.max_qsa_selected_len, dims.max_qsa_kv_stride)?;
-        Ok(f32_elems * 4 + u64_elems * 8 + i32_elems * 4 + temp_bytes + selected_bytes)
+        Ok(f32_elems * 4 + u64_elems * 8 + i32_elems * 4 + temp_bytes)
     }
 
     fn byte_len(&self) -> usize {
@@ -3206,7 +3170,6 @@ impl QsaScratch {
             + self.kept_sorted.byte_len()
             + self.selected_pos.byte_len()
             + self.topk_temp.byte_len()
-            + kv_storage_byte_len(&self.selected_kv)
     }
 }
 
@@ -3359,7 +3322,6 @@ struct Dims {
     max_qsa_head_dim: usize,
     max_qsa_keep: usize,
     max_qsa_selected_len: usize,
-    max_qsa_kv_stride: usize,
     max_qsa_blocks: usize,
     max_context: usize,
 }
@@ -3575,7 +3537,7 @@ impl DeviceModel {
             }
             None => 0,
         };
-        let scratch_bytes = scratch_bytes(&dims_of(&instance)?, options.kv_type)?
+        let scratch_bytes = scratch_bytes(&dims_of(&instance)?)?
             .checked_add(if is_looped {
                 looped::LoopedScratch::planned_bytes(&instance)
             } else {
@@ -3746,7 +3708,7 @@ impl DeviceModel {
             )?);
         }
 
-        let scratch = Scratch::new(&cuda, &dims, options.kv_type)?;
+        let scratch = Scratch::new(&cuda, &dims)?;
         let step_meta = cuda.alloc_i32(2)?;
         let verify_cfg = instance
             .inkling_mtp
@@ -6280,15 +6242,18 @@ fn attention_chunk_counts(layers: &[DeviceLayer], pos: usize, sm_count: usize) -
 }
 
 #[allow(clippy::too_many_arguments)]
-fn attend_kv_storage_epilogue(
+fn attend_kv_storage_mixed_opts(
     cuda: &Cuda,
     q: &DeviceBuffer,
+    q_offset: usize,
     out: &mut DeviceBuffer,
+    out_offset: usize,
     splits: &mut AttentionSplits,
     storage: &DeviceKvStorage,
     pos: usize,
     start: usize,
     dev_step: Option<(&DeviceBuffer, usize, usize)>,
+    selected_pos: Option<&DeviceBuffer>,
     kv_stride: usize,
     head_dim: usize,
     n_head: usize,
@@ -6297,48 +6262,17 @@ fn attend_kv_storage_epilogue(
     ring: bool,
     scale: f32,
     softcap: f32,
-    epilogue: AttentionOutEpilogue<'_>,
+    epilogue: Option<AttentionOutEpilogue<'_>>,
 ) -> Result<(), DeviceError> {
-    let pos_start = dev_step.is_none().then_some((pos, start));
-    match storage {
-        DeviceKvStorage::F16 { k, v } => attention_decode_mixed_biased_epilogue(
-            cuda,
-            q,
-            out,
-            splits,
-            Some(k),
-            Some(v),
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            pos_start,
-            dev_step,
-            kv_stride,
-            head_dim,
-            n_head,
-            kv_heads,
-            cache_len,
-            0,
-            ring,
-            scale,
-            softcap,
-            crate::AttentionBiasInputs::default(),
-            epilogue,
-        )?,
+    let (kf16, vf16, kq8, vq8, ksc, vsc, use_q8, bpr) = match storage {
+        DeviceKvStorage::F16 { k, v } => (Some(k), Some(v), None, None, None, None, false, 0),
         DeviceKvStorage::Q8 {
             k,
             k_scales,
             v,
             v_scales,
             blocks_per_row,
-        } => attention_decode_mixed_biased_epilogue(
-            cuda,
-            q,
-            out,
-            splits,
+        } => (
             None,
             None,
             Some(k),
@@ -6346,7 +6280,52 @@ fn attend_kv_storage_epilogue(
             Some(k_scales),
             Some(v_scales),
             true,
-            true,
+            *blocks_per_row,
+        ),
+    };
+    if let Some(sel) = selected_pos {
+        attention_decode_mixed_selected(
+            cuda,
+            q,
+            q_offset,
+            out,
+            out_offset,
+            splits,
+            kf16,
+            vf16,
+            kq8,
+            vq8,
+            ksc,
+            vsc,
+            use_q8,
+            use_q8,
+            sel,
+            pos + 1,
+            kv_stride,
+            head_dim,
+            n_head,
+            kv_heads,
+            cache_len,
+            bpr,
+            scale,
+            softcap,
+            epilogue,
+        )?;
+    } else {
+        let pos_start = dev_step.is_none().then_some((pos, start));
+        attention_decode_mixed_biased_epilogue(
+            cuda,
+            q,
+            out,
+            splits,
+            kf16,
+            vf16,
+            kq8,
+            vq8,
+            ksc,
+            vsc,
+            use_q8,
+            use_q8,
             pos_start,
             dev_step,
             kv_stride,
@@ -6354,13 +6333,13 @@ fn attend_kv_storage_epilogue(
             n_head,
             kv_heads,
             cache_len,
-            *blocks_per_row,
+            bpr,
             ring,
             scale,
             softcap,
             crate::AttentionBiasInputs::default(),
-            epilogue,
-        )?,
+            epilogue.unwrap_or_default(),
+        )?;
     }
     Ok(())
 }
@@ -6466,7 +6445,10 @@ fn attend_kv_storage(
 
 struct SparseQsaArgs<'a> {
     q_attn: &'a DeviceBuffer,
+    q_attn_offset: usize,
+    qsa_q: Option<(&'a DeviceBuffer, usize)>,
     attn_out: &'a mut DeviceBuffer,
+    attn_out_offset: usize,
     attn_splits: &'a mut AttentionSplits,
     qsa: &'a DeviceQsaIndexer,
     qs: &'a mut QsaScratch,
@@ -6475,12 +6457,16 @@ struct SparseQsaArgs<'a> {
     pos: usize,
     n_head: usize,
     softcap: f32,
+    epilogue: Option<AttentionOutEpilogue<'a>>,
 }
 
 fn attend_sparse_qsa_row(cuda: &Cuda, args: SparseQsaArgs<'_>) -> Result<(), DeviceError> {
     let SparseQsaArgs {
         q_attn,
+        q_attn_offset,
+        qsa_q,
         attn_out,
+        attn_out_offset,
         attn_splits,
         qsa,
         qs,
@@ -6489,6 +6475,7 @@ fn attend_sparse_qsa_row(cuda: &Cuda, args: SparseQsaArgs<'_>) -> Result<(), Dev
         pos,
         n_head,
         softcap,
+        epilogue,
     } = args;
     if cache.ring || pos >= cache.cache_len {
         return Err(unsupported(format!(
@@ -6502,10 +6489,12 @@ fn attend_sparse_qsa_row(cuda: &Cuda, args: SparseQsaArgs<'_>) -> Result<(), Dev
         .qsa_blocks
         .as_ref()
         .ok_or_else(|| shape("qsa", "missing qsa_blocks buffer"))?;
-    qsa_score_blocks_u64(
+    let (qsa_q_buf, qsa_q_off) = qsa_q.unwrap_or((&qs.q_normed, 0));
+    qsa_score_blocks_u64_at(
         cuda,
         &mut qs.keys,
-        &qs.q_normed,
+        qsa_q_buf,
+        qsa_q_off,
         blocks,
         qsa.heads,
         qsa.head_dim,
@@ -6524,72 +6513,36 @@ fn attend_sparse_qsa_row(cuda: &Cuda, args: SparseQsaArgs<'_>) -> Result<(), Dev
         qsa.compress_ratio,
         pos,
     )?;
-    match (&cache.storage, &mut qs.selected_kv) {
-        (DeviceKvStorage::F16 { k: sk, v: sv }, DeviceKvStorage::F16 { k: dk, v: dv }) => {
-            gather_kv_f16(
-                cuda,
-                dk,
-                dv,
-                sk,
-                sv,
-                &qs.selected_pos,
-                selected_len,
-                attention.kv_stride,
-                cache.cache_len,
-            )?;
-        }
-        (
-            DeviceKvStorage::Q8 {
-                k: sk,
-                k_scales: sks,
-                v: sv,
-                v_scales: svs,
-                blocks_per_row,
-            },
-            DeviceKvStorage::Q8 {
-                k: dk,
-                k_scales: dks,
-                v: dv,
-                v_scales: dvs,
-                ..
-            },
-        ) => {
-            gather_kv_q8(
-                cuda,
-                dk,
-                dks,
-                dv,
-                dvs,
-                sk,
-                sks,
-                sv,
-                svs,
-                &qs.selected_pos,
-                selected_len,
-                attention.kv_stride,
-                *blocks_per_row,
-                cache.cache_len,
-            )?;
-        }
-        _ => return Err(shape("qsa", "selected_kv storage dtype mismatch")),
+    if selected_len == 0 || selected_len > cache.cache_len {
+        return Err(shape(
+            "qsa",
+            format!(
+                "selected_len {selected_len} outside 1..={}",
+                cache.cache_len
+            ),
+        ));
     }
-    attend_kv_storage(
+    attend_kv_storage_mixed_opts(
         cuda,
         q_attn,
+        q_attn_offset,
         attn_out,
+        attn_out_offset,
         attn_splits,
-        &qs.selected_kv,
+        &cache.storage,
         selected_len - 1,
         0,
         None,
+        Some(&qs.selected_pos),
         attention.kv_stride,
         attention.head_dim,
         n_head,
         attention.kv_heads,
-        selected_len,
+        cache.cache_len,
         false,
         attention.scale,
         softcap,
+        epilogue,
     )
 }
 
@@ -6702,15 +6655,18 @@ fn run_qsa_attention(
                 xq: wants_o_ready.then_some(&mut *x_quant),
                 xs: wants_o_ready.then_some(&mut *x_scale),
             };
-            attend_kv_storage_epilogue(
+            attend_kv_storage_mixed_opts(
                 cuda,
                 q_normed,
+                0,
                 attn_out,
+                0,
                 attn_splits,
                 &cache.storage,
                 pos,
                 start,
                 dev_step,
+                None,
                 attention.kv_stride,
                 attention.head_dim,
                 n_head,
@@ -6719,7 +6675,7 @@ fn run_qsa_attention(
                 cache.ring,
                 attention.scale,
                 softcap,
-                epi,
+                Some(epi),
             )?;
             return Ok(true);
         }
@@ -6800,11 +6756,20 @@ fn run_qsa_attention(
         max_blocks,
     )?;
 
+    let epilogue = fuse_epilogue.then(|| AttentionOutEpilogue {
+        gate: has_gate.then_some(&*gate),
+        per_head: gate_per_head,
+        xq: wants_o_ready.then_some(&mut *x_quant),
+        xs: wants_o_ready.then_some(&mut *x_scale),
+    });
     attend_sparse_qsa_row(
         cuda,
         SparseQsaArgs {
             q_attn: q_normed,
+            q_attn_offset: 0,
+            qsa_q: None,
             attn_out,
+            attn_out_offset: 0,
             attn_splits,
             qsa,
             qs,
@@ -6813,9 +6778,10 @@ fn run_qsa_attention(
             pos,
             n_head,
             softcap,
+            epilogue,
         },
     )?;
-    Ok(false)
+    Ok(fuse_epilogue)
 }
 
 /// The attention half of one layer, in fast-path order:
@@ -7285,15 +7251,18 @@ fn run_attention(
             xq: wants_o_ready.then_some(&mut scratch.x_quant),
             xs: wants_o_ready.then_some(&mut scratch.x_scale),
         };
-        attend_kv_storage_epilogue(
+        attend_kv_storage_mixed_opts(
             cuda,
             &scratch.q_normed,
+            0,
             &mut scratch.attn_out,
+            0,
             &mut scratch.attn_splits,
             &cache.storage,
             pos,
             start,
             dev_step,
+            None,
             kv_stride,
             attention.head_dim,
             n_head,
@@ -7302,7 +7271,7 @@ fn run_attention(
             cache.ring,
             attention.scale,
             softcap,
-            epilogue,
+            Some(epilogue),
         )?;
         true
     } else {
@@ -7375,7 +7344,7 @@ fn run_attention(
 }
 
 impl Scratch {
-    fn new(cuda: &Cuda, dims: &Dims, kv_type: DeviceKvType) -> Result<Self, DeviceError> {
+    fn new(cuda: &Cuda, dims: &Dims) -> Result<Self, DeviceError> {
         let quant_cols = dims.max_activation();
         let quant_blocks = quant_cols.div_ceil(32);
         let ple = dims.ple_total();
@@ -7411,7 +7380,7 @@ impl Scratch {
             None
         };
         let qsa = if dims.max_qsa_keep > 0 {
-            Some(QsaScratch::new(cuda, dims, kv_type)?)
+            Some(QsaScratch::new(cuda, dims)?)
         } else {
             None
         };
@@ -7508,7 +7477,7 @@ impl Scratch {
     }
 }
 
-fn scratch_bytes(dims: &Dims, kv_type: DeviceKvType) -> Result<usize, DeviceError> {
+fn scratch_bytes(dims: &Dims) -> Result<usize, DeviceError> {
     // x, norm, norm2, proj, sc_conv: five hidden-sized vectors.
     // q, q_normed, attn_out, gate: four max_q_dim-sized vectors.
     // k, v, k_normed: three max_kv_stride-sized vectors.
@@ -7546,7 +7515,7 @@ fn scratch_bytes(dims: &Dims, kv_type: DeviceKvType) -> Result<usize, DeviceErro
     let bf16_elems = dims.max_activation();
     let i32_elems = 3;
     let i8_elems = 2 * Scratch::quant_blocks(dims) * 32;
-    let qsa_bytes = QsaScratch::planned_bytes(dims, kv_type)?;
+    let qsa_bytes = QsaScratch::planned_bytes(dims)?;
     Ok(f32_elems * 4 + bf16_elems * 2 + i32_elems * 4 + i8_elems + qsa_bytes)
 }
 
@@ -7627,7 +7596,6 @@ fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
     let mut max_qsa_head_dim = 0usize;
     let mut max_qsa_keep = 0usize;
     let mut max_qsa_selected_len = 0usize;
-    let mut max_qsa_kv_stride = 0usize;
     let mut max_qsa_blocks = 0usize;
     for (index, layer) in instance.layers.iter().enumerate() {
         if layer.moe.is_none() {
@@ -7661,8 +7629,6 @@ fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
             max_qsa_head_dim = max_qsa_head_dim.max(qsa.head_dim);
             max_qsa_keep = max_qsa_keep.max(keep);
             max_qsa_selected_len = max_qsa_selected_len.max(qsa.budget + qsa.compress_ratio - 1);
-            max_qsa_kv_stride =
-                max_qsa_kv_stride.max(layer_kv_heads(instance, index) * layer.head_dim);
             max_qsa_blocks =
                 max_qsa_blocks.max((instance.max_context / qsa.compress_ratio).max(keep + 1));
         }
@@ -7705,7 +7671,6 @@ fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
         max_qsa_head_dim,
         max_qsa_keep,
         max_qsa_selected_len,
-        max_qsa_kv_stride,
         max_qsa_blocks,
         max_context: instance.max_context,
     })
@@ -11126,8 +11091,7 @@ mod tests {
             planned_weight_bytes_with(instance, false, &all_host, &all_host).expect("base w");
         let (base_aux, _) =
             planned_aux_bytes(instance, &all_host, &all_host, loop_passes).expect("base aux");
-        let scratch = scratch_bytes(&dims_of(instance).expect("dims"), DeviceKvType::F16)
-            .expect("scratch")
+        let scratch = scratch_bytes(&dims_of(instance).expect("dims")).expect("scratch")
             + super::looped::LoopedScratch::planned_bytes(instance);
         (base_w + base_aux + scratch, scratch)
     }
@@ -11676,8 +11640,7 @@ mod tests {
             planned_weight_bytes_with(&instance, false, &all_host, &all_host).expect("base w");
         let (base_aux, _) =
             planned_aux_bytes(&instance, &all_host, &all_host, 1).expect("base aux");
-        let scratch =
-            scratch_bytes(&dims_of(&instance).expect("dims"), DeviceKvType::F16).expect("scratch");
+        let scratch = scratch_bytes(&dims_of(&instance).expect("dims")).expect("scratch");
         let kv = planned_kv_bytes(&instance, DeviceKvType::F16, 64, 1).expect("kv");
         let base_total = base_w + base_aux + scratch + kv;
         let first_fp = super::planned_host_shared_footprint(

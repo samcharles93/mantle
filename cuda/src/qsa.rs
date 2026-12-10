@@ -117,13 +117,15 @@ pub fn qsa_average_tail(
     )
 }
 
-/// Scores `complete_blocks` compressed keys against `q` and packs
+/// Scores `complete_blocks` compressed keys against `q[q_offset..]` and packs
 /// `(ordered_score << 32) | !block_idx` sort keys for descending Top-K with
 /// smaller-index tie breaking.
-pub fn qsa_score_blocks_u64(
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_score_blocks_u64_at(
     cuda: &Cuda,
     keys_out: &mut DeviceBuffer,
     q: &DeviceBuffer,
+    q_offset: usize,
     blocks: &DeviceBuffer,
     heads: usize,
     head_dim: usize,
@@ -137,15 +139,14 @@ pub fn qsa_score_blocks_u64(
         .checked_mul(head_dim)
         .ok_or_else(|| CudaError::invalid(OP, "complete_blocks * head_dim overflows"))?;
     keys_out.require_len(complete_blocks, OP)?;
-    q.require_len(q_need, OP)?;
     blocks.require_len(blocks_need, OP)?;
     let heads_c = dim(OP, "heads", heads)?;
     let head_dim_c = dim(OP, "head_dim", head_dim)?;
     let complete_c = dim(OP, "complete_blocks", complete_blocks)?;
     let keys_ptr = keys_out.u64_ptr(OP)?;
-    let q_ptr = q.f32_const(OP)?;
+    let q_ptr = q.f32_const_at(OP, q_offset, q_need)?;
     let blocks_ptr = blocks.f32_const(OP)?;
-    // SAFETY: `q`, `blocks`, and `keys_out` cover their checked dimensions on a live stream.
+    // SAFETY: `q[q_offset..]`, `blocks`, and `keys_out` cover their checked dimensions on a live stream.
     check(
         unsafe {
             ffi::mantleCudaQsaScoreBlocksU64(
@@ -159,6 +160,30 @@ pub fn qsa_score_blocks_u64(
             )
         },
         OP,
+    )
+}
+
+/// Scores `complete_blocks` compressed keys against `q` and packs
+/// `(ordered_score << 32) | !block_idx` sort keys for descending Top-K with
+/// smaller-index tie breaking.
+pub fn qsa_score_blocks_u64(
+    cuda: &Cuda,
+    keys_out: &mut DeviceBuffer,
+    q: &DeviceBuffer,
+    blocks: &DeviceBuffer,
+    heads: usize,
+    head_dim: usize,
+    complete_blocks: usize,
+) -> Result<(), CudaError> {
+    qsa_score_blocks_u64_at(
+        cuda,
+        keys_out,
+        q,
+        0,
+        blocks,
+        heads,
+        head_dim,
+        complete_blocks,
     )
 }
 
