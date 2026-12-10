@@ -4209,53 +4209,66 @@ fn run_moe_quant_grouped(
         gate_up: Vec<f32>,
         act: Vec<f32>,
     }
-    let mut down_slab = vec![0.0f32; selections.len() * hidden];
-    let work = partition_expert_work(selections, &mut down_slab, hidden);
+    thread_local! {
+        static DOWN_SLAB: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        static QUANT_GROUP_SCRATCH: std::cell::RefCell<QuantGroupScratch> =
+            const { std::cell::RefCell::new(QuantGroupScratch {
+                x: Vec::new(),
+                gate_up: Vec::new(),
+                act: Vec::new(),
+            }) };
+    }
+    let need_slab = selections.len() * hidden;
+    DOWN_SLAB.with(|slab_cell| {
+        let mut down_slab_vec = slab_cell.borrow_mut();
+        if down_slab_vec.len() < need_slab {
+            down_slab_vec.resize(need_slab, 0.0);
+        }
+        let down_slab = &mut down_slab_vec[..need_slab];
+        let work = partition_expert_work(selections, down_slab, hidden);
 
-    parallel::init();
-    work.into_par_iter().for_each_init(
-        || QuantGroupScratch {
-            x: Vec::new(),
-            gate_up: Vec::new(),
-            act: Vec::new(),
-        },
-        |buf, (expert, group, dst)| {
-            let rows = group.len();
-            gather_expert_rows(&mut buf.x, xs, group, hidden);
-            if buf.gate_up.len() < rows * gu_rows {
-                buf.gate_up.resize(rows * gu_rows, 0.0);
-            }
-            if buf.act.len() < rows * width {
-                buf.act.resize(rows * width, 0.0);
-            }
-            matmat_quant_rows_serial(
-                &mut buf.gate_up[..rows * gu_rows],
-                &gu_qm,
-                expert * gu_rows,
-                gu_rows,
-                &buf.x[..rows * hidden],
-                rows,
-            );
-            activate_stacked_gate_up(
-                &mut buf.act[..rows * width],
-                &buf.gate_up[..rows * gu_rows],
-                stacked.rows,
-                width,
-                rows,
-                activation,
-            );
-            matmat_quant_rows_serial(
-                dst,
-                &dn_qm,
-                expert * hidden,
-                hidden,
-                &buf.act[..rows * width],
-                rows,
-            );
-        },
-    );
+        parallel::init();
+        work.into_par_iter().for_each(|(expert, group, dst)| {
+            QUANT_GROUP_SCRATCH.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let buf = &mut *guard;
+                let rows = group.len();
+                gather_expert_rows(&mut buf.x, xs, group, hidden);
+                if buf.gate_up.len() < rows * gu_rows {
+                    buf.gate_up.resize(rows * gu_rows, 0.0);
+                }
+                if buf.act.len() < rows * width {
+                    buf.act.resize(rows * width, 0.0);
+                }
+                matmat_quant_rows_serial(
+                    &mut buf.gate_up[..rows * gu_rows],
+                    &gu_qm,
+                    expert * gu_rows,
+                    gu_rows,
+                    &buf.x[..rows * hidden],
+                    rows,
+                );
+                activate_stacked_gate_up(
+                    &mut buf.act[..rows * width],
+                    &buf.gate_up[..rows * gu_rows],
+                    stacked.rows,
+                    width,
+                    rows,
+                    activation,
+                );
+                matmat_quant_rows_serial(
+                    dst,
+                    &dn_qm,
+                    expert * hidden,
+                    hidden,
+                    &buf.act[..rows * width],
+                    rows,
+                );
+            });
+        });
 
-    accumulate_expert_slab(out, selections, &down_slab, hidden);
+        accumulate_expert_slab(out, selections, down_slab, hidden);
+    });
     Ok(())
 }
 

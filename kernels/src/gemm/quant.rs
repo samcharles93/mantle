@@ -1903,164 +1903,226 @@ fn cached_range(
     i0: usize,
     i1: usize,
 ) {
-    let row_len = blocks * BLOCK;
-    // Scratch for widened f16 scales or decoded rows; unused for cached int8.
-    let mut sbuf0 = vec![0.0f32; blocks];
-    let mut sbuf1 = vec![0.0f32; blocks];
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut, unused_variables))]
-    let (mut dec_qbuf, mut dec_sbuf) = match weights {
-        SignedWeights::Int8(_) => (Vec::new(), Vec::new()),
-        SignedWeights::K6(_) | SignedWeights::Nq4(_) | SignedWeights::Tq(_) => {
-            let max_rows = if !n.is_multiple_of(4) && cpu::features().avx2 {
-                8
-            } else {
-                2
-            };
-            (
-                vec![0i8; max_rows * row_len],
-                vec![0.0f32; max_rows * blocks],
-            )
-        }
-    };
-    let grouped = n / 4 * 4;
-
-    if grouped > 0 {
-        let mut sums = vec![0.0f32; 2 * grouped];
-        let mut i = i0;
-        while i + 1 < i1 {
-            match weights {
-                SignedWeights::Int8(w) => {
-                    let w0 = &w.q[i * row_len..(i + 1) * row_len];
-                    let w1 = &w.q[(i + 1) * row_len..(i + 2) * row_len];
-                    pair_accumulate(
-                        w0,
-                        w.scale_row(i, blocks, &mut sbuf0),
-                        w1,
-                        w.scale_row(i + 1, blocks, &mut sbuf1),
-                        &rows.q8,
-                        &rows.scales,
-                        grouped,
-                        blocks,
-                        &mut sums,
-                    );
-                }
-                decoded => {
-                    decoded.decode_row(i, blocks, &mut dec_qbuf[..row_len], &mut sbuf0);
-                    decoded.decode_row(
-                        i + 1,
-                        blocks,
-                        &mut dec_qbuf[row_len..2 * row_len],
-                        &mut sbuf1,
-                    );
-                    pair_accumulate(
-                        &dec_qbuf[..row_len],
-                        &sbuf0,
-                        &dec_qbuf[row_len..2 * row_len],
-                        &sbuf1,
-                        &rows.q8,
-                        &rows.scales,
-                        grouped,
-                        blocks,
-                        &mut sums,
-                    );
-                }
-            }
-            for r in 0..grouped {
-                dst[r * ld + (i - i0)] = sums[2 * r];
-                dst[r * ld + (i - i0) + 1] = sums[2 * r + 1];
-            }
-            i += 2;
-        }
-        if i < i1 {
-            let (wi, si) = weights.row_slices(i, blocks, &mut dec_qbuf, &mut sbuf0);
-            single_row_fold(dst, ld, rows, wi, si, 0..grouped, blocks, i - i0);
-        }
+    #[derive(Default)]
+    struct CachedRangeScratch {
+        sbuf0: Vec<f32>,
+        sbuf1: Vec<f32>,
+        dec_qbuf: Vec<i8>,
+        dec_sbuf: Vec<f32>,
+        sums: Vec<f32>,
+        ws8: Vec<f32>,
+        dots: Vec<i32>,
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<CachedRangeScratch> =
+            std::cell::RefCell::new(CachedRangeScratch::default());
     }
 
-    if grouped < n {
-        let mut i = i0;
-        #[cfg(target_arch = "x86_64")]
-        {
-            let f = cpu::features();
-            if f.avx2 {
-                let tail = n - grouped;
-                let mut ws8 = vec![0.0f32; blocks * 8];
-                let mut out = [[0.0f32; 8]; 3];
-                while i + 8 <= i1 {
-                    let w8: [&[i8]; 8] = match weights {
-                        SignedWeights::Int8(w) => {
-                            for j in 0..8 {
-                                let s_row = w.scale_row(i + j, blocks, &mut sbuf0);
-                                for (b, &v) in s_row.iter().enumerate() {
-                                    ws8[b * 8 + j] = v;
+    let row_len = blocks * BLOCK;
+    SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        if sc.sbuf0.len() < blocks {
+            sc.sbuf0.resize(blocks, 0.0);
+        }
+        if sc.sbuf1.len() < blocks {
+            sc.sbuf1.resize(blocks, 0.0);
+        }
+        if sc.dots.len() < blocks {
+            sc.dots.resize(blocks, 0);
+        }
+        let max_rows = if matches!(weights, SignedWeights::Int8(_)) {
+            0
+        } else if !n.is_multiple_of(4) && cpu::features().avx2 {
+            8
+        } else {
+            2
+        };
+        if sc.dec_qbuf.len() < max_rows * row_len {
+            sc.dec_qbuf.resize(max_rows * row_len, 0);
+        }
+        if sc.dec_sbuf.len() < max_rows * blocks {
+            sc.dec_sbuf.resize(max_rows * blocks, 0.0);
+        }
+        let grouped = n / 4 * 4;
+        if grouped > 0 && sc.sums.len() < 2 * grouped {
+            sc.sums.resize(2 * grouped, 0.0);
+        }
+        if grouped < n && sc.ws8.len() < blocks * 8 {
+            sc.ws8.resize(blocks * 8, 0.0);
+        }
+        let CachedRangeScratch {
+            sbuf0,
+            sbuf1,
+            dec_qbuf,
+            dec_sbuf,
+            sums,
+            ws8,
+            dots,
+        } = &mut *sc;
+
+        if grouped > 0 {
+            let mut i = i0;
+            while i + 1 < i1 {
+                match weights {
+                    SignedWeights::Int8(w) => {
+                        let w0 = &w.q[i * row_len..(i + 1) * row_len];
+                        let w1 = &w.q[(i + 1) * row_len..(i + 2) * row_len];
+                        pair_accumulate(
+                            w0,
+                            w.scale_row(i, blocks, &mut sbuf0[..blocks]),
+                            w1,
+                            w.scale_row(i + 1, blocks, &mut sbuf1[..blocks]),
+                            &rows.q8,
+                            &rows.scales,
+                            grouped,
+                            blocks,
+                            &mut sums[..2 * grouped],
+                        );
+                    }
+                    decoded => {
+                        decoded.decode_row(
+                            i,
+                            blocks,
+                            &mut dec_qbuf[..row_len],
+                            &mut sbuf0[..blocks],
+                        );
+                        decoded.decode_row(
+                            i + 1,
+                            blocks,
+                            &mut dec_qbuf[row_len..2 * row_len],
+                            &mut sbuf1[..blocks],
+                        );
+                        pair_accumulate(
+                            &dec_qbuf[..row_len],
+                            &sbuf0[..blocks],
+                            &dec_qbuf[row_len..2 * row_len],
+                            &sbuf1[..blocks],
+                            &rows.q8,
+                            &rows.scales,
+                            grouped,
+                            blocks,
+                            &mut sums[..2 * grouped],
+                        );
+                    }
+                }
+                for r in 0..grouped {
+                    dst[r * ld + (i - i0)] = sums[2 * r];
+                    dst[r * ld + (i - i0) + 1] = sums[2 * r + 1];
+                }
+                i += 2;
+            }
+            if i < i1 {
+                let (wi, si) = weights.row_slices(i, blocks, dec_qbuf, sbuf0);
+                single_row_fold(
+                    dst,
+                    ld,
+                    rows,
+                    wi,
+                    si,
+                    0..grouped,
+                    blocks,
+                    i - i0,
+                    &mut dots[..blocks],
+                );
+            }
+        }
+
+        if grouped < n {
+            let mut i = i0;
+            #[cfg(target_arch = "x86_64")]
+            {
+                let f = cpu::features();
+                if f.avx2 {
+                    let tail = n - grouped;
+                    let mut out = [[0.0f32; 8]; 3];
+                    while i + 8 <= i1 {
+                        let w8: [&[i8]; 8] = match weights {
+                            SignedWeights::Int8(w) => {
+                                for j in 0..8 {
+                                    let s_row = w.scale_row(i + j, blocks, &mut sbuf0[..blocks]);
+                                    for (b, &v) in s_row.iter().enumerate() {
+                                        ws8[b * 8 + j] = v;
+                                    }
                                 }
-                            }
-                            std::array::from_fn(|j| &w.q[(i + j) * row_len..(i + j + 1) * row_len])
-                        }
-                        decoded => {
-                            for j in 0..8 {
-                                let (qs, ss) = (
-                                    &mut dec_qbuf[j * row_len..(j + 1) * row_len],
-                                    &mut dec_sbuf[j * blocks..(j + 1) * blocks],
-                                );
-                                decoded.decode_row(i + j, blocks, qs, ss);
-                                for (b, &v) in ss.iter().enumerate() {
-                                    ws8[b * 8 + j] = v;
-                                }
-                            }
-                            let ptr = dec_qbuf.as_ptr();
-                            // SAFETY: `dec_qbuf` has `8 * row_len` immutable elements for this call.
-                            unsafe {
                                 std::array::from_fn(|j| {
-                                    std::slice::from_raw_parts(ptr.add(j * row_len), row_len)
+                                    &w.q[(i + j) * row_len..(i + j + 1) * row_len]
                                 })
                             }
+                            decoded => {
+                                for j in 0..8 {
+                                    let (qs, ss) = (
+                                        &mut dec_qbuf[j * row_len..(j + 1) * row_len],
+                                        &mut dec_sbuf[j * blocks..(j + 1) * blocks],
+                                    );
+                                    decoded.decode_row(i + j, blocks, qs, ss);
+                                    for (b, &v) in ss.iter().enumerate() {
+                                        ws8[b * 8 + j] = v;
+                                    }
+                                }
+                                let ptr = dec_qbuf.as_ptr();
+                                // SAFETY: `dec_qbuf` has `8 * row_len` immutable elements for this call.
+                                unsafe {
+                                    std::array::from_fn(|j| {
+                                        std::slice::from_raw_parts(ptr.add(j * row_len), row_len)
+                                    })
+                                }
+                            }
+                        };
+                        // SAFETY: avx2 (and avxvnni for the VNNI form) was
+                        // detected; every weight row holds `blocks*32` bytes,
+                        // `ws8` holds `blocks*8` scales, the activation tables
+                        // hold `n` rows, and `out` has room for the `n % 4 <= 3`
+                        // tail rows.
+                        unsafe {
+                            if f.avxvnni {
+                                avx2::rows8_accumulate_vnni(
+                                    &w8,
+                                    &ws8[..blocks * 8],
+                                    &rows.q8,
+                                    &rows.scales,
+                                    grouped,
+                                    tail,
+                                    blocks,
+                                    &mut out,
+                                );
+                            } else {
+                                avx2::rows8_accumulate(
+                                    &w8,
+                                    &ws8[..blocks * 8],
+                                    &rows.q8,
+                                    &rows.scales,
+                                    grouped,
+                                    tail,
+                                    blocks,
+                                    &mut out,
+                                );
+                            }
                         }
-                    };
-                    // SAFETY: avx2 (and avxvnni for the VNNI form) was
-                    // detected; every weight row holds `blocks*32` bytes,
-                    // `ws8` holds `blocks*8` scales, the activation tables
-                    // hold `n` rows, and `out` has room for the `n % 4 <= 3`
-                    // tail rows.
-                    unsafe {
-                        if f.avxvnni {
-                            avx2::rows8_accumulate_vnni(
-                                &w8,
-                                &ws8,
-                                &rows.q8,
-                                &rows.scales,
-                                grouped,
-                                tail,
-                                blocks,
-                                &mut out,
-                            );
-                        } else {
-                            avx2::rows8_accumulate(
-                                &w8,
-                                &ws8,
-                                &rows.q8,
-                                &rows.scales,
-                                grouped,
-                                tail,
-                                blocks,
-                                &mut out,
-                            );
+                        for (t, lanes) in out[..tail].iter().enumerate() {
+                            let r = grouped + t;
+                            dst[r * ld + (i - i0)..r * ld + (i - i0) + 8].copy_from_slice(lanes);
                         }
+                        i += 8;
                     }
-                    for (t, lanes) in out[..tail].iter().enumerate() {
-                        let r = grouped + t;
-                        dst[r * ld + (i - i0)..r * ld + (i - i0) + 8].copy_from_slice(lanes);
-                    }
-                    i += 8;
                 }
             }
+            while i < i1 {
+                let (wi, si) = weights.row_slices(i, blocks, dec_qbuf, sbuf0);
+                single_row_fold(
+                    dst,
+                    ld,
+                    rows,
+                    wi,
+                    si,
+                    grouped..n,
+                    blocks,
+                    i - i0,
+                    &mut dots[..blocks],
+                );
+                i += 1;
+            }
         }
-        while i < i1 {
-            let (wi, si) = weights.row_slices(i, blocks, &mut dec_qbuf, &mut sbuf0);
-            single_row_fold(dst, ld, rows, wi, si, grouped..n, blocks, i - i0);
-            i += 1;
-        }
-    }
+    });
 }
 
 /// One weight row against activation rows `rs`: exact block dots, then the
@@ -2075,11 +2137,11 @@ fn single_row_fold(
     rs: std::ops::Range<usize>,
     blocks: usize,
     col: usize,
+    dots: &mut [i32],
 ) {
-    let mut dots = vec![0i32; blocks];
     for r in rs {
         let x_row = &rows.q8[r * blocks * BLOCK..(r + 1) * blocks * BLOCK];
-        block_dots(w, x_row, &mut dots);
+        block_dots(w, x_row, dots);
         let x_scales = &rows.scales[r * blocks..(r + 1) * blocks];
         let mut sum = 0.0f32;
         for b in 0..blocks {
@@ -4209,80 +4271,109 @@ mod tests {
         }
         let experts = 3usize;
         let rows = 16usize;
-        let cols = 64usize;
-        let values: Vec<f32> = (0..experts * rows * cols)
-            .map(|i| (((i * 29 + 7) % 101) as f32 / 50.0 - 1.0) * 0.4)
-            .collect();
-        let (dtype, stack_raw) =
-            mcf::encode_nq_tensor(&values, experts * rows, cols, 32).expect("encode nq4 stack");
-        let stack = QuantMat {
-            rows: experts * rows,
-            cols,
-            dtype,
-            raw: &stack_raw,
-            cache: None,
-            packed4x8: None,
-        };
-        assert!(can_batch_quant(&stack));
-
-        let expert = 1usize;
-        let slice_vals = &values[expert * rows * cols..(expert + 1) * rows * cols];
-        let (_, slice_raw) =
-            mcf::encode_nq_tensor(slice_vals, rows, cols, 32).expect("encode nq4 slice");
-        let slice_w = QuantMat {
-            rows,
-            cols,
-            dtype,
-            raw: &slice_raw,
-            cache: None,
-            packed4x8: None,
-        };
-        let nq4 = raw_nq4(&slice_w).expect("raw_nq4");
-
-        for n in [1usize, 3, 4, 7, 12] {
-            let x: Vec<f32> = (0..n * cols)
-                .map(|i| ((i * 17 + 3) % 73) as f32 / 36.0 - 1.0)
-                .collect();
-            let mut got = vec![0.0f32; n * rows];
-            matmat_quant_rows_serial(&mut got, &stack, expert * rows, rows, &x, n);
-
-            let mut exact_slice = vec![0.0f32; n * rows];
-            matmat_quant_serial(&mut exact_slice, &slice_w, &x, n);
-            assert_eq!(got, exact_slice, "n={n}: sliced output must equal alone");
-
-            let blocks = cols / 32;
-            let mut q16 = vec![0i16; cols];
-            let mut scales = vec![0.0f32; blocks];
-            let mut row_out = vec![0.0f32; rows];
-            for t in 0..n {
-                quantize_activation_blocks(
-                    &x[t * cols..(t + 1) * cols],
-                    blocks,
-                    &mut scales,
-                    QuantOutputs {
-                        q16: Some(&mut q16),
-                        ..Default::default()
-                    },
-                );
-                let qv = crate::quant::QuantVec {
-                    q16: &q16,
-                    scales: &scales,
+        for group in [32u32, 64, 128] {
+            for cols in [64usize, 288] {
+                let values: Vec<f32> = (0..experts * rows * cols)
+                    .map(|i| (((i * 29 + 7) % 101) as f32 / 50.0 - 1.0) * 0.4)
+                    .collect();
+                let (dtype, stack_raw) =
+                    mcf::encode_nq_tensor(&values, experts * rows, cols, group)
+                        .expect("encode nq4 stack");
+                let stack = QuantMat {
+                    rows: experts * rows,
+                    cols,
+                    dtype,
+                    raw: &stack_raw,
+                    cache: None,
+                    packed4x8: None,
                 };
-                crate::quant::matvec_nq4(&mut row_out, &nq4, blocks, &qv, cols);
-                let scale = row_out
-                    .iter()
-                    .fold(0.0f32, |m, v| m.max(v.abs()))
-                    .max(1e-30);
-                let diff = got[t * rows..(t + 1) * rows]
-                    .iter()
-                    .zip(&row_out)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0f32, f32::max);
-                assert!(
-                    diff / scale < 5e-3,
-                    "n={n} t={t}: rel diff {:.3e} against matvec_nq4",
-                    diff / scale
-                );
+                assert!(can_batch_quant(&stack));
+
+                let expert = 1usize;
+                let slice_vals = &values[expert * rows * cols..(expert + 1) * rows * cols];
+                let (_, slice_raw) =
+                    mcf::encode_nq_tensor(slice_vals, rows, cols, group).expect("encode nq4 slice");
+                let slice_w = QuantMat {
+                    rows,
+                    cols,
+                    dtype,
+                    raw: &slice_raw,
+                    cache: None,
+                    packed4x8: None,
+                };
+                let nq4 = raw_nq4(&slice_w).expect("raw_nq4");
+
+                for n in [1usize, 2, 3, 4, 5, 7, 12] {
+                    let x: Vec<f32> = (0..n * cols)
+                        .map(|i| ((i * 17 + 3) % 73) as f32 / 36.0 - 1.0)
+                        .collect();
+                    let mut got = vec![0.0f32; n * rows];
+                    matmat_quant_rows_serial(&mut got, &stack, expert * rows, rows, &x, n);
+
+                    let mut exact_slice = vec![0.0f32; n * rows];
+                    matmat_quant_serial(&mut exact_slice, &slice_w, &x, n);
+                    let ref_mag = exact_slice
+                        .iter()
+                        .fold(0.0f32, |m, v| m.max(v.abs()))
+                        .max(1e-30);
+                    let slice_rel = got
+                        .iter()
+                        .zip(&exact_slice)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max)
+                        / ref_mag;
+                    assert!(
+                        slice_rel < 5e-3,
+                        "group={group} cols={cols} n={n}: rel {slice_rel:.3e} vs exact slice"
+                    );
+
+                    let blocks = cols / 32;
+                    let mut q16 = vec![0i16; cols];
+                    let mut scales = vec![0.0f32; blocks];
+                    let mut row_out = vec![0.0f32; rows];
+                    for t in 0..n {
+                        quantize_activation_blocks(
+                            &x[t * cols..(t + 1) * cols],
+                            blocks,
+                            &mut scales,
+                            QuantOutputs {
+                                q16: Some(&mut q16),
+                                ..Default::default()
+                            },
+                        );
+                        let qv = crate::quant::QuantVec {
+                            q16: &q16,
+                            scales: &scales,
+                        };
+                        crate::quant::matvec_nq4(&mut row_out, &nq4, blocks, &qv, cols);
+                        let scale = row_out
+                            .iter()
+                            .fold(0.0f32, |m, v| m.max(v.abs()))
+                            .max(1e-30);
+                        let diff = got[t * rows..(t + 1) * rows]
+                            .iter()
+                            .zip(&row_out)
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            diff / scale < 5e-3,
+                            "group={group} cols={cols} n={n} t={t}: rel diff {:.3e} against matvec_nq4",
+                            diff / scale
+                        );
+                        if n >= 2 {
+                            let wrong_t = (t + 1) % n;
+                            let wrong = got[wrong_t * rows..(wrong_t + 1) * rows]
+                                .iter()
+                                .zip(&row_out)
+                                .map(|(a, b)| (a - b).abs())
+                                .fold(0.0f32, f32::max);
+                            assert!(
+                                wrong / scale > 10.0 * (diff / scale).max(1e-6),
+                                "group={group} cols={cols} n={n} t={t}: cannot discriminate token rows"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
