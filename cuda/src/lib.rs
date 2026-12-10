@@ -190,7 +190,6 @@ pub struct Cuda {
 ///
 /// Dropping this guard joins `aux_stream` back onto `primary` even if an early
 /// `?` return exits before [`Self::join`], keeping CUDA graph capture valid.
-#[cfg(test)]
 pub(crate) struct AuxJoinGuard<'a> {
     primary: ffi::CudaStream,
     aux: ffi::CudaStream,
@@ -199,7 +198,6 @@ pub(crate) struct AuxJoinGuard<'a> {
     _marker: std::marker::PhantomData<&'a Cuda>,
 }
 
-#[cfg(test)]
 fn join_streams(
     primary: ffi::CudaStream,
     aux: ffi::CudaStream,
@@ -217,7 +215,6 @@ fn join_streams(
     )
 }
 
-#[cfg(test)]
 impl AuxJoinGuard<'_> {
     pub(crate) fn join(mut self) -> Result<(), CudaError> {
         self.joined = true;
@@ -225,7 +222,6 @@ impl AuxJoinGuard<'_> {
     }
 }
 
-#[cfg(test)]
 impl Drop for AuxJoinGuard<'_> {
     fn drop(&mut self) {
         if !self.joined {
@@ -367,7 +363,6 @@ impl Cuda {
     ///
     /// Callers must pass only pure CUDA kernels on the returned view (never
     /// cuBLAS handles, which remain bound to `self.stream`).
-    #[cfg(test)]
     pub(crate) fn fork_aux(
         &self,
     ) -> Result<(std::mem::ManuallyDrop<Self>, AuxJoinGuard<'_>), CudaError> {

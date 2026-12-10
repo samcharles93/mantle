@@ -1239,9 +1239,11 @@ pub const DECODE_MAX_CHUNKS: usize = 128;
 /// `ATTN_DECODE_WARPS` in `kernels/softmax.cu`.
 const DECODE_WARPS_PER_BLOCK: usize = 4;
 
-/// Fewest KV positions a split chunk keeps, so the per-chunk partial write and
-/// the reduce pass stay amortised against the scan.
-const DECODE_MIN_CHUNK_POSITIONS: usize = 128;
+/// Fewest KV positions a split chunk keeps. Eight positions match one unrolled
+/// `SLOTS * U` inner-loop iteration at `head_dim = 128` (and two at `head_dim
+/// = 256`), keeping SMs busy at short contexts while `decode_chunks` rounds
+/// chunk counts to powers of two.
+const DECODE_MIN_CHUNK_POSITIONS: usize = 8;
 
 /// Decode blocks the kernel keeps resident per SM (`__launch_bounds__` minimum
 /// in `kernels/softmax.cu`). A launch aims for one resident wave.

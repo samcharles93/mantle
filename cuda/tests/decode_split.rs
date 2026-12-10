@@ -183,11 +183,11 @@ fn decode_chunks_policy() {
     const SMS: usize = 16;
     assert_eq!(decode_chunks(1, 40, SMS), 1, "one position cannot be split");
     assert_eq!(
-        decode_chunks(128, 40, SMS),
+        decode_chunks(8, 40, SMS),
         1,
         "one chunk at the minimum size"
     );
-    assert_eq!(decode_chunks(129, 40, SMS), 2, "a second chunk past it");
+    assert_eq!(decode_chunks(9, 40, SMS), 2, "a second chunk past it");
     // 40 head warps are ten blocks per chunk, so 4 chunks fill the 32 blocks
     // two per SM.
     assert_eq!(decode_chunks(8192, 40, SMS), 4);
@@ -1015,7 +1015,12 @@ fn decode_epilogue_gate_and_quant_matches_standalone() {
     let gate_head = upload_f32(&cuda, &fill(n_head, 55));
     let mut splits = AttentionSplits::new(&cuda, q_dim, n_head).expect("splits");
 
-    for (pos, per_head) in [(20usize, false), (160usize, true), (160usize, false)] {
+    for (pos, per_head) in [
+        (6usize, false),
+        (20usize, false),
+        (160usize, true),
+        (160usize, false),
+    ] {
         let gate_buf = if per_head { &gate_head } else { &gate_elem };
         let mut ref_out = alloc(&cuda, DType::F32, q_dim);
         let mut ref_xq = alloc(&cuda, DType::I8, q_dim);

@@ -1433,6 +1433,47 @@ pub fn routed_table_ffn_with_prequant(
     accumulate: bool,
     pre_quant: TablePreQuant<'_>,
 ) -> Result<(), CudaError> {
+    routed_table_ffn_inner(
+        cuda,
+        blas,
+        x,
+        router,
+        bias,
+        bias_len,
+        experts_layout,
+        top_k,
+        route_scale,
+        norm_eps,
+        router_score,
+        activation,
+        scratch,
+        out,
+        accumulate,
+        pre_quant,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn routed_table_ffn_inner(
+    cuda: &Cuda,
+    blas: &Blas,
+    x: &DeviceBuffer,
+    router: &DeviceBuffer,
+    bias: Option<&DeviceBuffer>,
+    bias_len: usize,
+    experts_layout: &TableExpertLayout,
+    top_k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    router_score: RouterScore,
+    activation: RoutedActivation,
+    scratch: &mut TableRoutedScratch,
+    out: &mut DeviceBuffer,
+    accumulate: bool,
+    pre_quant: TablePreQuant<'_>,
+    pending_join: Option<crate::AuxJoinGuard<'_>>,
+) -> Result<(), CudaError> {
     const OP: &str = "routed_table_ffn";
     let hidden = experts_layout.hidden();
     let experts = experts_layout.experts();
@@ -1516,6 +1557,7 @@ pub fn routed_table_ffn_with_prequant(
         top_k,
         activation,
         accumulate,
+        pending_join,
     )
 }
 
@@ -1537,6 +1579,7 @@ fn routed_table_direct_steps(
     top_k: usize,
     activation: RoutedActivation,
     accumulate: bool,
+    pending_join: Option<crate::AuxJoinGuard<'_>>,
 ) -> Result<(), CudaError> {
     let hidden = experts_layout.hidden();
     let experts = experts_layout.experts();
@@ -1651,6 +1694,10 @@ fn routed_table_direct_steps(
             down
         }
     };
+
+    if let Some(join) = pending_join {
+        join.join()?;
+    }
 
     let down_hint = down.format_hint();
     // SAFETY: `down` descriptors cover `[experts, hidden, width]` and `out`
@@ -2256,6 +2303,7 @@ fn routed_table_chunk(
             top_k,
             activation,
             accumulate,
+            None,
         );
     }
 

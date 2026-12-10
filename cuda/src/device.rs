@@ -518,7 +518,7 @@ pub(super) struct SegmentGraphKey {
     pub(super) chunk_counts: Vec<u8>,
 }
 
-const TOKEN_GRAPH_CAP: usize = 4;
+const TOKEN_GRAPH_CAP: usize = 8;
 const SEGMENT_GRAPH_CAP: usize = 64;
 
 pub(super) struct GraphCache {
@@ -1470,6 +1470,14 @@ impl DeviceSharedFfn {
             + self.x_scale.byte_len()
     }
 
+    fn is_cublas_free(&self, mode: Int8Decode, has_pre_quant: bool) -> bool {
+        mode == Int8Decode::Fast
+            && has_pre_quant
+            && quantised_width(&self.up) == Some(self.hidden)
+            && quantised_width(&self.gate) == Some(self.hidden)
+            && quantised_width(&self.down) == Some(self.width)
+    }
+
     fn run(
         &mut self,
         cuda: &Cuda,
@@ -1829,25 +1837,42 @@ impl TableRoutedFfn {
         out: &mut DeviceBuffer,
         pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
     ) -> Result<(), DeviceError> {
-        let (accumulate, routed_pre_quant) = if let Some((xq, xs)) = pre_quant {
-            let acc = if let Some(shared) = &mut self.shared {
-                shared.run(cuda, blas, mode, input, out, Some((xq, xs)))?;
-                true
+        let can_fork_shared = cuda.profile_handle().is_none()
+            && self
+                .shared
+                .as_ref()
+                .is_some_and(|s| s.is_cublas_free(mode, true));
+        let (accumulate, pending_join, routed_pre_quant) = if let Some((xq, xs)) = pre_quant {
+            let (acc, join) = if let Some(shared) = &mut self.shared {
+                if can_fork_shared {
+                    let (aux, guard) = cuda.fork_aux()?;
+                    shared.run(&aux, blas, mode, input, out, Some((xq, xs)))?;
+                    (true, Some(guard))
+                } else {
+                    shared.run(cuda, blas, mode, input, out, Some((xq, xs)))?;
+                    (true, None)
+                }
             } else {
-                false
+                (false, None)
             };
-            (acc, TablePreQuant::External { xq, xs })
+            (acc, join, TablePreQuant::External { xq, xs })
         } else if mode == Int8Decode::Fast {
             let hidden = self.experts.hidden();
             self.scratch.quantize_x(cuda, input, hidden)?;
-            let acc = if let Some(shared) = &mut self.shared {
+            let (acc, join) = if let Some(shared) = &mut self.shared {
                 let (xq, xs) = self.scratch.x_quant_buffers();
-                shared.run(cuda, blas, mode, input, out, Some((xq, xs)))?;
-                true
+                if can_fork_shared {
+                    let (aux, guard) = cuda.fork_aux()?;
+                    shared.run(&aux, blas, mode, input, out, Some((xq, xs)))?;
+                    (true, Some(guard))
+                } else {
+                    shared.run(cuda, blas, mode, input, out, Some((xq, xs)))?;
+                    (true, None)
+                }
             } else {
-                false
+                (false, None)
             };
-            (acc, TablePreQuant::ScratchReady)
+            (acc, join, TablePreQuant::ScratchReady)
         } else {
             let acc = if let Some(shared) = &mut self.shared {
                 shared.run(cuda, blas, mode, input, out, None)?;
@@ -1855,9 +1880,9 @@ impl TableRoutedFfn {
             } else {
                 false
             };
-            (acc, TablePreQuant::QuantizeScratch)
+            (acc, None, TablePreQuant::QuantizeScratch)
         };
-        crate::moe::routed_table_ffn_with_prequant(
+        crate::moe::routed_table_ffn_inner(
             cuda,
             blas,
             input,
@@ -1874,6 +1899,7 @@ impl TableRoutedFfn {
             out,
             accumulate,
             routed_pre_quant,
+            pending_join,
         )?;
         Ok(())
     }
