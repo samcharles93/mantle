@@ -1520,6 +1520,7 @@ namespace
     float m[GH];
     float l[GH];
     float rs_reg[GH];
+    MANTLE_PDL_WAIT();
 #pragma unroll
     for (int g = 0; g < GH; g++)
     {
@@ -2697,36 +2698,45 @@ extern "C"
   do                                                                           \
   {                                                                            \
     if (gh == 4)                                                               \
-      attention_decode_split_kernel<LPP, NV, 4>                                \
-          <<<split_grid, block, 0, stream>>>(split);                           \
+      (void)mantle_launch_pdl(stream, split_grid, block, 0,                    \
+                              attention_decode_split_kernel<LPP, NV, 4>,       \
+                              split);                                          \
     else if (gh == 2)                                                          \
-      attention_decode_split_kernel<LPP, NV, 2>                                \
-          <<<split_grid, block, 0, stream>>>(split);                           \
+      (void)mantle_launch_pdl(stream, split_grid, block, 0,                    \
+                              attention_decode_split_kernel<LPP, NV, 2>,       \
+                              split);                                          \
     else                                                                       \
-      attention_decode_split_kernel<LPP, NV, 1>                                \
-          <<<split_grid, block, 0, stream>>>(split);                           \
+      (void)mantle_launch_pdl(stream, split_grid, block, 0,                    \
+                              attention_decode_split_kernel<LPP, NV, 1>,       \
+                              split);                                          \
   } while (0)
 #define MANTLE_SPLIT_WIDE(LPP)                                                 \
   do                                                                           \
   {                                                                            \
     if (gh == 8)                                                               \
-      attention_decode_split_kernel<LPP, 1, 8>                                 \
-          <<<split_grid, block, 0, stream>>>(split);                           \
+      (void)mantle_launch_pdl(stream, split_grid, block, 0,                    \
+                              attention_decode_split_kernel<LPP, 1, 8>,        \
+                              split);                                          \
     else if (gh == 7)                                                          \
-      attention_decode_split_kernel<LPP, 1, 7>                                 \
-          <<<split_grid, block, 0, stream>>>(split);                           \
+      (void)mantle_launch_pdl(stream, split_grid, block, 0,                    \
+                              attention_decode_split_kernel<LPP, 1, 7>,        \
+                              split);                                          \
     else if (gh == 6)                                                          \
-      attention_decode_split_kernel<LPP, 1, 6>                                 \
-          <<<split_grid, block, 0, stream>>>(split);                           \
+      (void)mantle_launch_pdl(stream, split_grid, block, 0,                    \
+                              attention_decode_split_kernel<LPP, 1, 6>,        \
+                              split);                                          \
     else if (gh == 5)                                                          \
-      attention_decode_split_kernel<LPP, 1, 5>                                 \
-          <<<split_grid, block, 0, stream>>>(split);                           \
+      (void)mantle_launch_pdl(stream, split_grid, block, 0,                    \
+                              attention_decode_split_kernel<LPP, 1, 5>,        \
+                              split);                                          \
     else if (gh == 4)                                                          \
-      attention_decode_split_kernel<LPP, 1, 4>                                 \
-          <<<split_grid, block, 0, stream>>>(split);                           \
+      (void)mantle_launch_pdl(stream, split_grid, block, 0,                    \
+                              attention_decode_split_kernel<LPP, 1, 4>,        \
+                              split);                                          \
     else                                                                       \
-      attention_decode_split_kernel<LPP, 1, 3>                                 \
-          <<<split_grid, block, 0, stream>>>(split);                           \
+      (void)mantle_launch_pdl(stream, split_grid, block, 0,                    \
+                              attention_decode_split_kernel<LPP, 1, 3>,        \
+                              split);                                          \
   } while (0)
       if (wide && vectors == 8)
         MANTLE_SPLIT_WIDE(8);

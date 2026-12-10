@@ -151,6 +151,7 @@ __global__ void df_residual_rmsnorm_kernel(
         df_quantize_block(o, i < quant_cols, lane, xq, xs, blk);
     }
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 struct DecodeQkPrepStoreQ8Args {
@@ -270,6 +271,7 @@ __global__ void df_qk_prep_store_kv_q8_kernel(const DecodeQkPrepStoreQ8Args a) {
     df_prep_head(a.q_in + base, a.q_bias ? a.q_bias + base : nullptr, a.q_w,
                  a.inv_freq, a.q_out + base, red, pos_val, a.rope_scale,
                  a.head_dim, a.half, a.eps);
+    MANTLE_PDL_TRIGGER();
     return;
   }
 
@@ -301,6 +303,7 @@ __global__ void df_qk_prep_store_kv_q8_kernel(const DecodeQkPrepStoreQ8Args a) {
   for (int blk = tid >> 5; blk < blocks_per_head; blk += warps) {
     mantle_quantize_kv_block_q8(qdst, sdst, kv_tmp, blk, a.head_dim, lane);
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 // out[i] = act(gate[i]) * up[i], then the int8 blocks of `out`. One warp per
@@ -333,6 +336,7 @@ __global__ void df_act_mul_quant_kernel(const float *__restrict__ gate,
   }
   if (blk * DF_QBLOCK < n)
     df_quantize_block(value, valid, lane, xq, xs, blk);
+  MANTLE_PDL_TRIGGER();
 }
 
 // Dequantizes one embedding row to f32 and applies the model's embedding

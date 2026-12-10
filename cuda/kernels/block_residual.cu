@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include "pdl.h"
 #include "quant_act.h"
 
 namespace {
@@ -336,6 +337,7 @@ __global__ void block_residual_rmsnorm_quant_f32_kernel(
             }
         }
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 template <bool IsBf16>

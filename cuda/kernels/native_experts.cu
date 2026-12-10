@@ -1,6 +1,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include "pdl.h"
 
 // Native NVFP4 and MXFP8 matvec kernels: y[row] = dot(W[row, ..], x[..])
 //
@@ -548,6 +549,7 @@ __global__ void native_routed_gate_up_act_f32_kernel(
   if (pair0 >= width) {
     return;
   }
+  MANTLE_PDL_WAIT();
   int rows = 2 * width;
   const uint8_t *ecodes = nullptr;
   const uint8_t *escales = nullptr;
@@ -573,6 +575,7 @@ __global__ void native_routed_gate_up_act_f32_kernel(
           ne_swiglu_value(g, u, mode, gate_cap, up_cap);
     }
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 template <typename Fmt>
@@ -621,10 +624,10 @@ static int launch_routed_gate_up_act_variant(
   unsigned pair_blocks = static_cast<unsigned>((static_cast<size_t>(width) + ppb - 1) / ppb);
   dim3 grid(pair_blocks, static_cast<unsigned>(top_k), static_cast<unsigned>(n_tokens));
   int block = NE_WARP * NE_WARPS_PER_BLOCK;
-  native_routed_gate_up_act_f32_kernel<Fmt, kPairs><<<grid, block, 0, stream>>>(
+  return static_cast<int>(mantle_launch_pdl(
+      stream, grid, block, 0, native_routed_gate_up_act_f32_kernel<Fmt, kPairs>,
       codes, scales, factors, indices, weights, x, act_out, num_experts, top_k, width, cols, mode,
-      gate_cap, up_cap);
-  return static_cast<int>(cudaGetLastError());
+      gate_cap, up_cap));
 }
 
 template <typename Fmt>
@@ -886,6 +889,7 @@ __global__ void native_routed_down_accum_f32_kernel(
   if (row0 >= rows) {
     return;
   }
+  MANTLE_PDL_WAIT();
 
   const int *tok_indices = indices + static_cast<size_t>(tok) * static_cast<size_t>(top_k);
   const float *tok_weights = weights + static_cast<size_t>(tok) * static_cast<size_t>(top_k);
@@ -979,11 +983,11 @@ static int launch_native_down_accum_variant(
       static_cast<unsigned>((static_cast<size_t>(rows) + row_step - 1) / row_step);
   dim3 grid(row_blocks, static_cast<unsigned>(n_tokens));
   constexpr int warps = (kSlotWarps > 1) ? kSlotWarps : NE_WARPS_PER_BLOCK;
-  native_routed_down_accum_f32_kernel<Fmt, kRows, kSlotWarps>
-      <<<grid, warps * NE_WARP, 0, stream>>>(
-          codes, scales, factors, indices, weights, x, out, accumulate, num_experts, top_k, rows,
-          cols, x_stride);
-  return static_cast<int>(cudaGetLastError());
+  return static_cast<int>(mantle_launch_pdl(
+      stream, grid, warps * NE_WARP, 0,
+      native_routed_down_accum_f32_kernel<Fmt, kRows, kSlotWarps>,
+      codes, scales, factors, indices, weights, x, out, accumulate, num_experts, top_k, rows,
+      cols, x_stride));
 }
 
 template <typename Fmt>

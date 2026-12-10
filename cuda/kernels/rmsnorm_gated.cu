@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include "pdl.h"
 #include "quant_act.h"
 
 __device__ __forceinline__ float silu_fast(float x) {
@@ -95,6 +96,7 @@ __global__ void rmsnorm_gated_f32_kernel(
             }
         }
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 extern "C" {

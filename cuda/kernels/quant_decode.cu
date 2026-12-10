@@ -2,6 +2,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include "pdl.h"
 #include "q8_dot.h"
 #include "quant_act.h"
 #include "table_format.h"
@@ -38,12 +39,12 @@ static inline int qd_choose_warps_per_row(size_t total_rows, int blocks_per_row,
                                           int sm_count) {
   if (blocks_per_row < 64 || sm_count <= 0)
     return 1;
-  const size_t target_blocks = static_cast<size_t>(sm_count) * 2;
+  const size_t target_blocks = static_cast<size_t>(sm_count) * 4;
   if ((total_rows + QD_ROWS_PER_BLOCK - 1) / QD_ROWS_PER_BLOCK >= target_blocks)
     return 1;
   if ((total_rows + 1) / 2 >= target_blocks)
     return 2;
-  if (blocks_per_row >= 128 && total_rows <= static_cast<size_t>(sm_count))
+  if (blocks_per_row >= 128 && total_rows <= static_cast<size_t>(sm_count) * 2)
     return 8;
   return 4;
 }
@@ -73,30 +74,36 @@ __device__ __forceinline__ float qd_reduce_row_split(float partial, int lane,
 
 #define QD_LAUNCH_SPLIT(W_VAL, TOTAL_ROWS, STREAM, KERNEL, ...)                \
   do {                                                                         \
+    cudaError_t qd_err = cudaSuccess;                                          \
     switch (W_VAL) {                                                           \
       case 8: {                                                                \
         const unsigned grid = static_cast<unsigned>(TOTAL_ROWS);               \
-        KERNEL<8><<<grid, 8 * QD_WARP, 0, STREAM>>>(__VA_ARGS__);              \
+        qd_err = mantle_launch_pdl(STREAM, grid, 8 * QD_WARP, 0, KERNEL<8>,    \
+                                   __VA_ARGS__);                               \
         break;                                                                 \
       }                                                                        \
       case 4: {                                                                \
         const unsigned grid = static_cast<unsigned>(TOTAL_ROWS);               \
-        KERNEL<4><<<grid, 4 * QD_WARP, 0, STREAM>>>(__VA_ARGS__);              \
+        qd_err = mantle_launch_pdl(STREAM, grid, 4 * QD_WARP, 0, KERNEL<4>,    \
+                                   __VA_ARGS__);                               \
         break;                                                                 \
       }                                                                        \
       case 2: {                                                                \
         const unsigned grid = static_cast<unsigned>(((TOTAL_ROWS) + 1) / 2);   \
-        KERNEL<2><<<grid, 2 * 2 * QD_WARP, 0, STREAM>>>(__VA_ARGS__);          \
+        qd_err = mantle_launch_pdl(STREAM, grid, 2 * 2 * QD_WARP, 0,           \
+                                   KERNEL<2>, __VA_ARGS__);                    \
         break;                                                                 \
       }                                                                        \
       default: {                                                               \
         const int threads = QD_ROWS_PER_BLOCK * QD_WARP;                       \
         const unsigned grid = static_cast<unsigned>(                           \
             ((TOTAL_ROWS) + QD_ROWS_PER_BLOCK - 1) / QD_ROWS_PER_BLOCK);       \
-        KERNEL<1><<<grid, threads, 0, STREAM>>>(__VA_ARGS__);                  \
+        qd_err = mantle_launch_pdl(STREAM, grid, threads, 0, KERNEL<1>,        \
+                                   __VA_ARGS__);                               \
         break;                                                                 \
       }                                                                        \
     }                                                                          \
+    return static_cast<int>(qd_err);                                           \
   } while (0)
 
 template <int W>
@@ -113,6 +120,7 @@ __global__ void quant_decode_dp4a_kernel(const int8_t *__restrict__ q,
   const int warp_in_row = warp % W;
   const int row = blockIdx.x * rows_per_block + warp / W;
   const bool active = row < rows;
+  MANTLE_PDL_WAIT();
   float sum = 0.0f;
   if (active) {
     const int full_blocks = min(blocks_per_row, cols >> 5);
@@ -173,7 +181,8 @@ __global__ void quant_decode_dp4a_multi_kernel(QuantDecodeSegArray sa,
   int seg = 0;
   int lrow = grow;
   qd_seg_advance(sa, seg, lrow);
-  const bool active = grow < sa.totalRows && lrow < segs[seg].rows;
+  const bool active = grow < sa.totalRows && lrow < sa.seg[seg].rows;
+  MANTLE_PDL_WAIT();
 
   float sum = 0.0f;
   if (active) {
@@ -380,6 +389,7 @@ __global__ void quant_decode_k4_dp4a_kernel(
   const int row0 = (blockIdx.x * warps_per_block + warp) * ROWS;
   if (row0 >= rows)
     return;
+  MANTLE_PDL_WAIT();
   const int full_blocks = min(blocks_per_row, cols >> 5);
   float sum[ROWS];
   qd_k4_rows_dot<ROWS>(q_data, super_scales, sub_scales, xq, xs, row0, rows,
@@ -406,6 +416,7 @@ __global__ void quant_decode_k4_dp4a_split_kernel(
   const int warp_in_row = warp % W;
   const int row = blockIdx.x * rows_per_block + warp / W;
   const bool active = row < rows;
+  MANTLE_PDL_WAIT();
   float sum1[1] = {0.0f};
   if (active) {
     const int full_blocks = min(blocks_per_row, cols >> 5);
@@ -442,6 +453,7 @@ __global__ void quant_decode_k4_dp4a_multi_kernel(
   const int grow0 = (blockIdx.x * warps_per_block + warp) * ROWS;
   if (grow0 >= sa.totalRows)
     return;
+  MANTLE_PDL_WAIT();
 
   const int full_blocks = min(blocks_per_row, cols >> 5);
   int seg = 0;
@@ -496,6 +508,7 @@ __global__ void quant_decode_k4_dp4a_multi_split_kernel(
   int lrow = grow;
   qd_seg_advance(sa, seg, lrow);
   const bool active = grow < sa.totalRows && lrow < sa.seg[seg].rows;
+  MANTLE_PDL_WAIT();
 
   float sum1[1] = {0.0f};
   if (active) {
@@ -519,6 +532,7 @@ __global__ void quant_decode_k4_dp4a_multi_split_kernel(
 // A format supplies the row stride, the 16 weights of half `half` of block
 // `blk`, and the weight of element `e` of block `blk` for the ragged tail.
 struct Nq4Format {
+  static constexpr bool kIsNq4 = true;
   static __device__ __forceinline__ size_t row_bytes(int blocks_per_row) {
     return static_cast<size_t>(blocks_per_row) * 16;
   }
@@ -595,6 +609,7 @@ struct Nq4Format {
 };
 
 struct TqFormat {
+  static constexpr bool kIsNq4 = false;
   static __device__ __forceinline__ size_t row_bytes(int blocks_per_row) {
     return static_cast<size_t>((blocks_per_row + 7) >> 3) * TQ_SUPER_BYTES;
   }
@@ -683,8 +698,48 @@ __device__ __forceinline__ float qd_table_row_dot(
   const uint8_t *wrow = s.q + static_cast<size_t>(row) * Format::row_bytes(blocks_per_row);
   const uint16_t *srow = s.scales + static_cast<size_t>(row) * s.groupsPerRow;
   float sum = 0.0f;
-  for (int b = warp_in_row * QD_BLOCKS_PER_STEP;
-       b + QD_BLOCKS_PER_STEP <= full_blocks;
+  int b = warp_in_row * QD_BLOCKS_PER_STEP;
+  if constexpr (Format::kIsNq4) {
+    if (warps_per_row == 1) {
+      for (; b + 32 <= full_blocks; b += 32) {
+        const uint4 wraw = __ldg(
+            reinterpret_cast<const uint4 *>(wrow + static_cast<size_t>(b) * 16) +
+            lane);
+        const int src0 = lane >> 1;
+        const uint32_t s0_x = __shfl_sync(0xffffffffu, wraw.x, src0);
+        const uint32_t s0_y = __shfl_sync(0xffffffffu, wraw.y, src0);
+        const uint32_t s0_z = __shfl_sync(0xffffffffu, wraw.z, src0);
+        const uint32_t s0_w = __shfl_sync(0xffffffffu, wraw.w, src0);
+        uint4 w0;
+        nq4_levels8(half ? s0_z : s0_x, w0.x, w0.y);
+        nq4_levels8(half ? s0_w : s0_y, w0.z, w0.w);
+        const uint4 x0 = *reinterpret_cast<const uint4 *>(
+            xq + static_cast<size_t>(b) * QD_BLOCK + lane * 16);
+        const int blk0 = b + src0;
+        const float sc0 =
+            table_bf16_to_f32(__ldg(srow + (blk0 >> s.gshift))) *
+            __ldg(xs + blk0);
+        sum = fmaf(sc0, static_cast<float>(qd_dot16(w0, x0)), sum);
+
+        const int src1 = 16 + (lane >> 1);
+        const uint32_t s1_x = __shfl_sync(0xffffffffu, wraw.x, src1);
+        const uint32_t s1_y = __shfl_sync(0xffffffffu, wraw.y, src1);
+        const uint32_t s1_z = __shfl_sync(0xffffffffu, wraw.z, src1);
+        const uint32_t s1_w = __shfl_sync(0xffffffffu, wraw.w, src1);
+        uint4 w1;
+        nq4_levels8(half ? s1_z : s1_x, w1.x, w1.y);
+        nq4_levels8(half ? s1_w : s1_y, w1.z, w1.w);
+        const uint4 x1 = *reinterpret_cast<const uint4 *>(
+            xq + static_cast<size_t>(b + 16) * QD_BLOCK + lane * 16);
+        const int blk1 = b + src1;
+        const float sc1 =
+            table_bf16_to_f32(__ldg(srow + (blk1 >> s.gshift))) *
+            __ldg(xs + blk1);
+        sum = fmaf(sc1, static_cast<float>(qd_dot16(w1, x1)), sum);
+      }
+    }
+  }
+  for (; b + QD_BLOCKS_PER_STEP <= full_blocks;
        b += warps_per_row * QD_BLOCKS_PER_STEP) {
     const int blk = b + (lane >> 1);
     const uint4 w = Format::half16(wrow, blk, half);
@@ -694,9 +749,9 @@ __device__ __forceinline__ float qd_table_row_dot(
     sum = fmaf(sc, static_cast<float>(qd_dot16(w, x)), sum);
   }
   if (warp_in_row == 0) {
-    const int b = (full_blocks / QD_BLOCKS_PER_STEP) * QD_BLOCKS_PER_STEP;
-    if (b < full_blocks) {
-      const int blk = b + (lane >> 1);
+    const int rem_b = (full_blocks / QD_BLOCKS_PER_STEP) * QD_BLOCKS_PER_STEP;
+    if (rem_b < full_blocks) {
+      const int blk = rem_b + (lane >> 1);
       if (blk < full_blocks) {
         const uint4 w = Format::half16(wrow, blk, half);
         const uint4 x = *reinterpret_cast<const uint4 *>(
@@ -736,6 +791,7 @@ __global__ void quant_decode_table_dp4a_kernel(QuantDecodeTableSegArray sa,
   int lrow = grow;
   qd_seg_advance(sa, seg, lrow);
   const bool active = grow < sa.totalRows && lrow < sa.seg[seg].rows;
+  MANTLE_PDL_WAIT();
   float sum = 0.0f;
   if (active) {
     const QuantDecodeTableSeg &s = sa.seg[seg];
@@ -822,7 +878,6 @@ int mantleCudaQuantDecodeDp4a(const int8_t *q, const float *scales,
                                         smCount);
   QD_LAUNCH_SPLIT(w, rows, stream, quant_decode_dp4a_kernel, q, scales, xq, xs,
                   y, rows, blocksPerRow, cols);
-  return (int)cudaGetLastError();
 }
 
 int mantleCudaQuantDecodeDp4aMulti(const int8_t *const *qs,
@@ -859,7 +914,6 @@ int mantleCudaQuantDecodeDp4aMulti(const int8_t *const *qs,
   const int w = qd_choose_warps_per_row(total, blocksPerRow, smCount);
   QD_LAUNCH_SPLIT(w, total, stream, quant_decode_dp4a_multi_kernel, sa, xq, xs,
                   cols, blocksPerRow);
-  return (int)cudaGetLastError();
 }
 
 int mantleCudaQuantDecodeK4Dp4a(const uint8_t *qData,
@@ -881,15 +935,17 @@ int mantleCudaQuantDecodeK4Dp4a(const uint8_t *qData,
     const int rpb = QD_ROWS_PER_BLOCK * kRows;
     const unsigned grid = static_cast<unsigned>(
         (static_cast<size_t>(rows) + rpb - 1) / rpb);
-    quant_decode_k4_dp4a_kernel<kRows><<<grid, threads, 0, stream>>>(
-        qData, superScalesF16, subScales, xq, xs, y, rows, blocksPerRow, cols);
+    return static_cast<int>(mantle_launch_pdl(
+        stream, grid, threads, 0, quant_decode_k4_dp4a_kernel<kRows>, qData,
+        superScalesF16, subScales, xq, xs, y, rows, blocksPerRow, cols));
   } else if (static_cast<size_t>(rows) >= k4_mid) {
     constexpr int kRows = 2;
     const int rpb = QD_ROWS_PER_BLOCK * kRows;
     const unsigned grid = static_cast<unsigned>(
         (static_cast<size_t>(rows) + rpb - 1) / rpb);
-    quant_decode_k4_dp4a_kernel<kRows><<<grid, threads, 0, stream>>>(
-        qData, superScalesF16, subScales, xq, xs, y, rows, blocksPerRow, cols);
+    return static_cast<int>(mantle_launch_pdl(
+        stream, grid, threads, 0, quant_decode_k4_dp4a_kernel<kRows>, qData,
+        superScalesF16, subScales, xq, xs, y, rows, blocksPerRow, cols));
   } else {
     const int w =
         qd_choose_warps_per_row(static_cast<size_t>(rows), blocksPerRow, smCount);
@@ -897,7 +953,6 @@ int mantleCudaQuantDecodeK4Dp4a(const uint8_t *qData,
                     superScalesF16, subScales, xq, xs, y, rows, blocksPerRow,
                     cols);
   }
-  return (int)cudaGetLastError();
 }
 
 int mantleCudaQuantDecodeK4Dp4aMulti(const uint8_t *const *qs,
@@ -935,20 +990,21 @@ int mantleCudaQuantDecodeK4Dp4aMulti(const uint8_t *const *qs,
     constexpr int kRows = 4;
     const int rpb = QD_ROWS_PER_BLOCK * kRows;
     const unsigned grid = static_cast<unsigned>((total + rpb - 1) / rpb);
-    quant_decode_k4_dp4a_multi_kernel<kRows><<<grid, threads, 0, stream>>>(
-        sa, xq, xs, cols, blocksPerRow);
+    return static_cast<int>(mantle_launch_pdl(
+        stream, grid, threads, 0, quant_decode_k4_dp4a_multi_kernel<kRows>, sa,
+        xq, xs, cols, blocksPerRow));
   } else if (total >= k4_mid) {
     constexpr int kRows = 2;
     const int rpb = QD_ROWS_PER_BLOCK * kRows;
     const unsigned grid = static_cast<unsigned>((total + rpb - 1) / rpb);
-    quant_decode_k4_dp4a_multi_kernel<kRows><<<grid, threads, 0, stream>>>(
-        sa, xq, xs, cols, blocksPerRow);
+    return static_cast<int>(mantle_launch_pdl(
+        stream, grid, threads, 0, quant_decode_k4_dp4a_multi_kernel<kRows>, sa,
+        xq, xs, cols, blocksPerRow));
   } else {
     const int w = qd_choose_warps_per_row(total, blocksPerRow, smCount);
     QD_LAUNCH_SPLIT(w, total, stream, quant_decode_k4_dp4a_multi_split_kernel,
                     sa, xq, xs, cols, blocksPerRow);
   }
-  return (int)cudaGetLastError();
 }
 
 // `formats[i]` is TABLE_NQ4 or TABLE_TQ and `groups[i]` its scale group in
@@ -986,7 +1042,6 @@ int mantleCudaQuantDecodeTableDp4a(const uint8_t *const *qs,
   const int w = qd_choose_warps_per_row(total, blocksPerRow, smCount);
   QD_LAUNCH_SPLIT(w, total, stream, quant_decode_table_dp4a_kernel, sa, xq, xs,
                   cols, blocksPerRow);
-  return (int)cudaGetLastError();
 }
 
 int mantleCudaQuantMatVecTableF32(const uint8_t *q, const uint16_t *scales,
@@ -1310,6 +1365,7 @@ __global__ void moe_table_gate_up_act_quant_dp4a_kernel(
   const int flatSlot = tok * topK + slot;
   const int idx0 = blk * QD_BLOCK + warp * 4;
   __shared__ float sAct[QD_BLOCK];
+  MANTLE_PDL_WAIT();
 
   const int eid = __ldg(expertIds + flatSlot);
   if (eid >= 0 && eid < numExperts && idx0 < width) {
@@ -1375,6 +1431,7 @@ __global__ void moe_table_gate_up_act_quant_dp4a_kernel(
                       actXq + static_cast<size_t>(flatSlot) * actBpr * QD_BLOCK,
                       actXs + static_cast<size_t>(flatSlot) * actBpr, blk);
   }
+  MANTLE_PDL_TRIGGER();
 }
 
 // Applies gated activation (SiLU or softcapped SwiGLU) to `topK` gate/up slots
@@ -1427,6 +1484,7 @@ __global__ void moe_table_down_accum_slot_dp4a_kernel(
   const int row0 = static_cast<int>(blockIdx.x) * kRows;
   if (row0 >= rows)
     return;
+  MANTLE_PDL_WAIT();
 
   const size_t tokSlotBase = static_cast<size_t>(tok) * topK;
   const int *tokExpertIds = expertIds + tokSlotBase;
@@ -1488,6 +1546,7 @@ __global__ void moe_table_down_accum_dp4a_kernel(
   const int row0 = (blockIdx.x * warpsPerBlock + warp) * kRows;
   if (row0 >= rows)
     return;
+  MANTLE_PDL_WAIT();
 
   const size_t tokSlotBase = static_cast<size_t>(tok) * topK;
   const int *tokExpertIds = expertIds + tokSlotBase;
@@ -1629,11 +1688,11 @@ static int launch_moe_table_gate_up_act_quant_dp4a_typed(
   const int threads = QD_ROWS_PER_BLOCK * QD_WARP;
   const dim3 grid(static_cast<unsigned>(actBpr), static_cast<unsigned>(topK),
                   static_cast<unsigned>(nTokens));
-  moe_table_gate_up_act_quant_dp4a_kernel<FmtMode><<<grid, threads, 0, stream>>>(
+  return static_cast<int>(mantle_launch_pdl(
+      stream, grid, threads, 0, moe_table_gate_up_act_quant_dp4a_kernel<FmtMode>,
       qGate, scalesGate, descGate, qUp, scalesUp, descUp, expertIds, xq, xs,
       actXq, actXs, width, topK, numExperts, cols, xBpr, actBpr, layout,
-      actMode, gateCap, upCap);
-  return (int)cudaGetLastError();
+      actMode, gateCap, upCap));
 }
 
 static int launch_moe_table_gate_up_act_quant_dp4a_dispatch(
@@ -1665,7 +1724,7 @@ static int launch_moe_table_gate_up_act_quant_dp4a_dispatch(
 }
 
 template <int FmtMode, int kRows, bool kHalfWarp>
-static void launch_moe_table_down_accum_dp4a(
+static int launch_moe_table_down_accum_dp4a(
     const uint8_t *qDown, const uint16_t *scalesDown,
     const QuantTableExpertDesc *descDown, const int *expertIds,
     const float *expertWeights, const int8_t *actXq, const float *actXs,
@@ -1676,10 +1735,11 @@ static void launch_moe_table_down_accum_dp4a(
   const unsigned rowBlocks =
       static_cast<unsigned>((static_cast<size_t>(rows) + rpb - 1) / rpb);
   const dim3 grid(rowBlocks, static_cast<unsigned>(nTokens));
-  moe_table_down_accum_dp4a_kernel<FmtMode, kRows, kHalfWarp>
-      <<<grid, threads, 0, stream>>>(
-          qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
-          out, accumulate, rows, cols, blocksPerRow, topK, numExperts);
+  return static_cast<int>(mantle_launch_pdl(
+      stream, grid, threads, 0,
+      moe_table_down_accum_dp4a_kernel<FmtMode, kRows, kHalfWarp>, qDown,
+      scalesDown, descDown, expertIds, expertWeights, actXq, actXs, out,
+      accumulate, rows, cols, blocksPerRow, topK, numExperts));
 }
 
 template <int FmtMode>
@@ -1695,49 +1755,48 @@ static int launch_moe_table_down_accum_dp4a_typed(
     const unsigned rowBlocks =
         static_cast<unsigned>((static_cast<size_t>(rows) + kRows - 1) / kRows);
     const dim3 grid(rowBlocks, static_cast<unsigned>(nTokens));
-    moe_table_down_accum_slot_dp4a_kernel<FmtMode, kRows, kSlotWarps>
-        <<<grid, kSlotWarps * QD_WARP, 0, stream>>>(
-            qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
-            out, accumulate, rows, cols, blocksPerRow, topK, numExperts);
+    return static_cast<int>(mantle_launch_pdl(
+        stream, grid, kSlotWarps * QD_WARP, 0,
+        moe_table_down_accum_slot_dp4a_kernel<FmtMode, kRows, kSlotWarps>, qDown,
+        scalesDown, descDown, expertIds, expertWeights, actXq, actXs, out,
+        accumulate, rows, cols, blocksPerRow, topK, numExperts));
   } else if (topK >= 4 && rows >= 256) {
     constexpr int kRows = 2;
     constexpr int kSlotWarps = 4;
     const unsigned rowBlocks =
         static_cast<unsigned>((static_cast<size_t>(rows) + kRows - 1) / kRows);
     const dim3 grid(rowBlocks, static_cast<unsigned>(nTokens));
-    moe_table_down_accum_slot_dp4a_kernel<FmtMode, kRows, kSlotWarps>
-        <<<grid, kSlotWarps * QD_WARP, 0, stream>>>(
-            qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
-            out, accumulate, rows, cols, blocksPerRow, topK, numExperts);
+    return static_cast<int>(mantle_launch_pdl(
+        stream, grid, kSlotWarps * QD_WARP, 0,
+        moe_table_down_accum_slot_dp4a_kernel<FmtMode, kRows, kSlotWarps>, qDown,
+        scalesDown, descDown, expertIds, expertWeights, actXq, actXs, out,
+        accumulate, rows, cols, blocksPerRow, topK, numExperts));
   } else {
     const bool useHalfWarp = (blocksPerRow <= 16 && topK >= 2);
     if (rows >= 512) {
       if (useHalfWarp) {
-        launch_moe_table_down_accum_dp4a<FmtMode, 2, true>(
-            qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
-            out, accumulate, rows, cols, blocksPerRow, nTokens, topK,
-            numExperts, stream);
-      } else {
-        launch_moe_table_down_accum_dp4a<FmtMode, 2, false>(
+        return launch_moe_table_down_accum_dp4a<FmtMode, 2, true>(
             qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
             out, accumulate, rows, cols, blocksPerRow, nTokens, topK,
             numExperts, stream);
       }
+      return launch_moe_table_down_accum_dp4a<FmtMode, 2, false>(
+          qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
+          out, accumulate, rows, cols, blocksPerRow, nTokens, topK, numExperts,
+          stream);
     } else {
       if (useHalfWarp) {
-        launch_moe_table_down_accum_dp4a<FmtMode, 1, true>(
-            qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
-            out, accumulate, rows, cols, blocksPerRow, nTokens, topK,
-            numExperts, stream);
-      } else {
-        launch_moe_table_down_accum_dp4a<FmtMode, 1, false>(
+        return launch_moe_table_down_accum_dp4a<FmtMode, 1, true>(
             qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
             out, accumulate, rows, cols, blocksPerRow, nTokens, topK,
             numExperts, stream);
       }
+      return launch_moe_table_down_accum_dp4a<FmtMode, 1, false>(
+          qDown, scalesDown, descDown, expertIds, expertWeights, actXq, actXs,
+          out, accumulate, rows, cols, blocksPerRow, nTokens, topK, numExperts,
+          stream);
     }
   }
-  return (int)cudaGetLastError();
 }
 
 static int launch_moe_table_down_accum_dp4a_dispatch(

@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stddef.h>
+#include "pdl.h"
 #include "q8_dot.h"
 #include "quant_act.h"
 
@@ -68,6 +69,7 @@ __global__ void rmsnorm_grouped_f32_kernel(
             }
         }
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 template <bool WRITE_BACK>
@@ -234,6 +236,7 @@ __global__ void stream_mix_up_reduce_quant_dp4a_kernel(
             mantle_quantize_block_32(out_val, true, lane, out_xq, out_xs, blockIdx.x);
         }
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 extern "C" {

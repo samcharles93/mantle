@@ -454,6 +454,7 @@ __global__ void inkling_local_qkvr_prep_store_q8_kernel(const InklingLocalQkvrAr
             float v = sc_h ? (x_h[i] * sc_h[i]) : x_h[i];
             x_h[i] = v * factor;
         }
+        MANTLE_PDL_TRIGGER();
         return;
     }
 
@@ -502,6 +503,7 @@ __global__ void inkling_local_qkvr_prep_store_q8_kernel(const InklingLocalQkvrAr
     for (int qblk = tid >> 5; qblk < blocks_per_head; qblk += 4) {
         mantle_quantize_kv_block_q8(qdst, sdst, smem_kv, qblk, a.head_dim, lane);
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 } // namespace

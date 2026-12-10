@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include <float.h>
+#include "pdl.h"
 
 extern "C" {
 
@@ -188,6 +189,7 @@ __global__ void moe_router_warp_f32_kernel(
                                ? 0.0f
                                : (slot_sig / denom) * routeScale;
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 __global__ void moe_router_f32_kernel(
@@ -338,6 +340,7 @@ __global__ void moe_router_f32_kernel(
             }
         }
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 static int nextPow2(int v) {
