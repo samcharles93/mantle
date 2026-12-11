@@ -14,11 +14,21 @@
 //! lands far outside it; the control run compares against the product with the
 //! activation rows rotated by one and must exceed the same bound.
 //!
+//! Batches of up to 32 activation rows take the few-row kernel for q4 and nq4,
+//! which splits K across warps and reads the weights through per-warp rings.
+//! Its shapes cover every column-group count, row counts off the 32-row tile,
+//! block counts that leave a short last ring stage, and nq4 scale groups whose
+//! per-row scale runs start at odd elements. Wider q4 and nq4 batches go to
+//! whichever of the 64-row tile kernel, the 128-row wide kernel (32, 64, 96 or
+//! 128 columns) or the few-row kernel the launcher's wave estimate favours;
+//! the wide shapes are picked so that a 16-SM part runs each of them, and
+//! every one leaves partial row and column tiles.
+//!
 //! Without a CUDA device the test prints why it skipped.
 
 use mantle_cuda::{
-    Cuda, DeviceBuffer, quant_batch_mma_supported, quant_matvec_cached_batch_mma_hilo,
-    quant_matvec_q4_batch_mma_hilo,
+    Cuda, DeviceBuffer, TableFormat, quant_batch_mma_supported, quant_matvec_cached_batch_mma_hilo,
+    quant_matvec_q4_batch_mma_hilo, quant_matvec_table_batch_mma_hilo,
 };
 
 /// (weight rows, activation rows, columns). Columns of 1056 are 33 blocks.
@@ -249,5 +259,156 @@ fn partial_tiles_stay_inside_the_quantisation_bound() {
     }
     for (seed, (rows, n, cols)) in SHAPES.into_iter().enumerate() {
         run_case(&cuda, rows, n, cols, 17 + seed as u64);
+    }
+}
+
+/// (weight rows, activation rows, columns, nq4 group) for the few-row kernel.
+/// 1056 columns are 33 blocks, one past a whole ring stage; 96 columns and
+/// group 64 give an odd number of scales per row.
+const FEW_SHAPES: [(usize, usize, usize, usize); 7] = [
+    (40, 16, 1056, 32),
+    (100, 23, 2560, 32),
+    (33, 24, 96, 64),
+    (512, 25, 1056, 128),
+    (70, 32, 4096, 32),
+    (17, 9, 96, 32),
+    (130, 1, 1056, 64),
+];
+
+fn bf16_bits(value: f32) -> u16 {
+    (value.to_bits() >> 16) as u16
+}
+
+fn run_nq4_case(cuda: &Cuda, rows: usize, n: usize, cols: usize, group: usize, seed: u64) {
+    let mut rng = Lcg(seed);
+    let blocks = cols / 32;
+    let groups = cols.div_ceil(group);
+    let mut packed = vec![0u8; rows * blocks * 16];
+    let mut scale_bits = vec![0u16; rows * groups];
+    let mut scale = vec![0f32; rows * groups];
+    for (i, bits) in scale_bits.iter_mut().enumerate() {
+        // Powers of two, so the bf16 scale is exact.
+        let value = 2f32.powi(-((4 + rng.next() % 4) as i32));
+        *bits = bf16_bits(value);
+        scale[i] = value;
+    }
+    let mut weights = vec![0f32; rows * cols];
+    for r in 0..rows {
+        for k in 0..cols {
+            let nibble = (rng.next() % 16) as u8;
+            let index = r * cols + k;
+            packed[index / 2] |= nibble << ((index & 1) * 4);
+            weights[index] =
+                mcf::NQ4_LEVELS[nibble as usize] as f32 * scale[r * groups + k / group];
+        }
+    }
+    let x: Vec<f32> = (0..n * cols)
+        .map(|_| ((rng.next() % 2001) as f32 - 1000.0) / 250.0)
+        .collect();
+    let case = Case {
+        rows,
+        n,
+        cols,
+        weights,
+        x,
+    };
+
+    let d_x = cuda.alloc_from(&case.x).unwrap();
+    let q = cuda.alloc_u8(packed.len()).unwrap();
+    q.upload_u8(cuda, &packed).unwrap();
+    // The table kernels take the raw bf16 bits through an f16-typed buffer.
+    let scales = cuda.alloc_f16(scale_bits.len()).unwrap();
+    scales.upload_u16(cuda, &scale_bits).unwrap();
+    let mut xq = cuda.alloc_i8(n * cols).unwrap();
+    let mut xsc = cuda.alloc_f32(n * blocks).unwrap();
+    let mut y = cuda.alloc_f32(n * rows).unwrap();
+    quant_matvec_table_batch_mma_hilo(
+        cuda,
+        &q,
+        &scales,
+        TableFormat::Nq4 { group },
+        &d_x,
+        &mut xq,
+        &mut xsc,
+        None,
+        None,
+        &mut y,
+        rows,
+        n,
+        cols,
+        blocks,
+    )
+    .unwrap();
+    let mut got = vec![0f32; n * rows];
+    y.download(cuda, &mut got).unwrap();
+
+    let want = reference(&case, |n| n);
+    let bound = bounds(&case);
+    let ratio = worst_ratio(&got, &want, &bound);
+    // With one activation row the control is the row against a scaled copy
+    // of itself, which a mis-indexed weight tile would also fail.
+    let control = if n > 1 {
+        reference(&case, |i| (i + 1) % n)
+    } else {
+        want.iter().map(|v| v * 0.5).collect()
+    };
+    let control_ratio = worst_ratio(&got, &control, &bound);
+    println!(
+        "nq4-{group} one term, {rows}x{n}x{cols}: worst error {ratio:.3} of bound, control {control_ratio:.1}"
+    );
+    assert!(
+        ratio <= 1.0,
+        "nq4-{group} {rows}x{n}x{cols}: error {ratio} of the quantisation bound"
+    );
+    assert!(
+        control_ratio > 1.0,
+        "nq4-{group} {rows}x{n}x{cols}: the control is inside the bound, so the check cannot tell"
+    );
+}
+
+#[test]
+fn few_row_batches_stay_inside_the_quantisation_bound() {
+    let Some(cuda) = device_or_skip() else {
+        return;
+    };
+    if !quant_batch_mma_supported(&cuda) {
+        println!(
+            "skipping quant gemm shapes: device does not support sm_80+ tensor-core quant GEMM"
+        );
+        return;
+    }
+    for (seed, (rows, n, cols, group)) in FEW_SHAPES.into_iter().enumerate() {
+        run_case(&cuda, rows, n, cols, 101 + seed as u64);
+        run_nq4_case(&cuda, rows, n, cols, group, 201 + seed as u64);
+    }
+}
+
+/// (weight rows, activation rows, columns, nq4 group) wider than 32 rows. On a
+/// 16-SM device these land on the few-row kernel, the wide kernel at 32, 64,
+/// 96 and 128 columns, and the 64-row tile kernel, in that order.
+const WIDE_SHAPES: [(usize, usize, usize, usize); 7] = [
+    (40, 33, 1056, 32),
+    (40, 100, 1056, 64),
+    (40, 615, 1056, 32),
+    (257, 400, 1056, 128),
+    (257, 615, 1056, 32),
+    (1000, 65, 1056, 64),
+    (1000, 33, 2560, 32),
+];
+
+#[test]
+fn wide_batches_stay_inside_the_quantisation_bound() {
+    let Some(cuda) = device_or_skip() else {
+        return;
+    };
+    if !quant_batch_mma_supported(&cuda) {
+        println!(
+            "skipping quant gemm shapes: device does not support sm_80+ tensor-core quant GEMM"
+        );
+        return;
+    }
+    for (seed, (rows, n, cols, group)) in WIDE_SHAPES.into_iter().enumerate() {
+        run_case(&cuda, rows, n, cols, 301 + seed as u64);
+        run_nq4_case(&cuda, rows, n, cols, group, 401 + seed as u64);
     }
 }

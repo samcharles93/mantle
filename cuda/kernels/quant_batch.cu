@@ -1233,6 +1233,716 @@ __host__ int mantleCudaQuantBatchMMASupported(void) {
 
 } // extern "C"
 
+// Few-row tensor-core GEMM for single-term batches of up to 32 activation
+// rows, over packed 4-bit weights with 16-byte blocks (nq4 and q4).
+//
+// The 64-row tile kernel above stages decoded weights in shared memory behind
+// two block barriers per 64 columns. With 32 or fewer activation rows its
+// per-tile work is a handful of MMAs, so each CTA waits on memory with only a
+// few KB in flight, and 64-row tiles leave SMs idle on narrow projections.
+// Here a CTA owns 16 (or 32) weight rows and its four warps split K. Each warp
+// streams raw packed blocks into its own cp.async ring, so only __syncwarp
+// orders the ring and up to three stages per warp are in flight. A lane
+// decodes its weight fragment straight from the ring into MMA registers.
+//
+// k order inside a block: lane t's A word is packed byte 4t..4t+3, which holds
+// elements 8t..8t+7. The MMA reads a0 (k 4t..4t+3) and a2 (k 16+4t..16+4t+3)
+// from it, so k = 4t+i is element 8t+i and k = 16+4t+i is element 8t+4+i. The
+// B fragment uses the same map, which makes it one 8-byte load of activation
+// elements 8t..8t+7. The dot product of a block does not depend on k order.
+#define FEW_ROWS 16
+#define FEW_WARPS 4
+#define FEW_UNIT 4                        // blocks per ring stage
+#define FEW_STAGES 3                      // two stages in flight per warp, and three CTAs fit an SM
+#define FEW_WROW (FEW_UNIT * 16)          // chunks are swizzled by few_chunk, so rows need no padding
+#define FEW_SWORDS 3                      // scale words per row and stage: four u16 scales from any alignment
+
+template <typename W>
+struct FewFormat {
+    static constexpr bool kOk = false;
+};
+
+template <>
+struct FewFormat<Nq4RawWeights> {
+    static constexpr bool kOk = true;
+    __host__ __device__ static const uint8_t* q(const Nq4RawWeights& w) { return w.q; }
+    __host__ __device__ static const uint16_t* scales(const Nq4RawWeights& w) { return w.scalesBf16; }
+    __host__ __device__ static int scalesPerRow(const Nq4RawWeights& w, int) { return w.groupsPerRow; }
+    __host__ __device__ static int groupShift(const Nq4RawWeights& w) { return w.groupShift; }
+    __device__ static float scale(uint16_t raw) { return table_bf16_to_f32(raw); }
+    __device__ static void decode(uint32_t word, uint32_t& first4, uint32_t& last4) { nq4_levels8(word, first4, last4); }
+};
+
+template <>
+struct FewFormat<Q4RawWeights> {
+    static constexpr bool kOk = true;
+    __host__ __device__ static const uint8_t* q(const Q4RawWeights& w) { return w.q; }
+    __host__ __device__ static const uint16_t* scales(const Q4RawWeights& w) { return w.scalesF16; }
+    __host__ __device__ static int scalesPerRow(const Q4RawWeights&, int blocksPerRow) { return blocksPerRow; }
+    __host__ __device__ static int groupShift(const Q4RawWeights&) { return 0; }
+    __device__ static float scale(uint16_t raw) { return qb_f16_to_f32(raw); }
+    __device__ static void decode(uint32_t word, uint32_t& first4, uint32_t& last4) { qb_unpack_s4x8_to_s8x8(word, first4, last4); }
+};
+
+__device__ __forceinline__ void few_cp_async4(unsigned dst, const void* src, int bytes) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(dst), "l"(src), "r"(bytes));
+}
+
+// Ring position of 16-byte chunk `j` of tile row `r`. The eight rows a
+// fragment word read touches then fall into 32 distinct banks.
+__device__ __forceinline__ int few_chunk(int r, int j) {
+    return r * FEW_WROW + ((j ^ (r >> 1)) & (FEW_UNIT - 1)) * 16;
+}
+
+__device__ __forceinline__ void few_mma(const uint32_t (&a)[4], uint2 b, int (&c)[4]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+        : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y), "r"(0));
+}
+
+template <int NMT>
+__host__ __device__ constexpr int few_stage_bytes() {
+    return FEW_ROWS * NMT * (FEW_WROW + FEW_SWORDS * 4);
+}
+
+template <int NCG, int NMT>
+__host__ __device__ constexpr int few_smem_bytes() {
+    constexpr int ring = FEW_WARPS * FEW_STAGES * few_stage_bytes<NMT>();
+    constexpr int reduce = (FEW_WARPS - 1) * NMT * NCG * 4 * 32 * 4;
+    return ring > reduce ? ring : reduce;
+}
+
+template <typename WType, int NCG, int NMT>
+__global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_matmul_few_kernel(
+    WType W,
+    const int8_t* __restrict__ xq,
+    const float* __restrict__ xsc,
+    float* __restrict__ y,
+    int rows,
+    int n,
+    int cols,
+    int blocksPerRow,
+    int scaleCount
+) {
+#if __CUDA_ARCH__ >= 800
+    using F = FewFormat<WType>;
+    constexpr int MR = FEW_ROWS * NMT;
+    constexpr int W_BYTES = MR * FEW_WROW;
+    constexpr int STAGE_BYTES = few_stage_bytes<NMT>();
+    constexpr int W_ITEMS = MR * FEW_UNIT / 32;
+    constexpr int S_ITEMS = (MR * FEW_SWORDS + 31) / 32;
+    extern __shared__ __align__(16) uint8_t few_smem[];
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int mBase = blockIdx.x * MR;
+    uint8_t* ring = few_smem + warp * FEW_STAGES * STAGE_BYTES;
+    const unsigned ringS = static_cast<unsigned>(__cvta_generic_to_shared(ring));
+    const uint16_t* wsg = F::scales(W);
+    const int spr = F::scalesPerRow(W, blocksPerRow);
+    const int gs = F::groupShift(W);
+
+    // Warp w takes units w, w + 4, ...: the four warps of a CTA read adjacent
+    // 64-byte pieces of each row in step.
+    const int nUnits = (blocksPerRow + FEW_UNIT - 1) / FEW_UNIT;
+    const int count = warp < nUnits ? (nUnits - warp + FEW_WARPS - 1) / FEW_WARPS : 0;
+
+    // Everything a copy needs but the unit is fixed per thread. Rows past the
+    // end are clamped onto the last one; their results are never stored.
+    const uint8_t* wSrc[W_ITEMS];
+#pragma unroll
+    for (int i = 0; i < W_ITEMS; i++) {
+        const int c = lane + i * 32;
+        const int row = min(mBase + c / FEW_UNIT, rows - 1);
+        wSrc[i] = F::q(W) + ((size_t)row * blocksPerRow + c % FEW_UNIT) * 16;
+    }
+    int sRowBase[S_ITEMS];
+#pragma unroll
+    for (int i = 0; i < S_ITEMS; i++) {
+        const int c = lane + i * 32;
+        sRowBase[i] = min(mBase + min(c, MR * FEW_SWORDS - 1) / FEW_SWORDS, rows - 1) * spr;
+    }
+
+    auto issue = [&](int stage, int u) {
+        const unsigned base = ringS + stage * STAGE_BYTES;
+        const int gb0 = u * FEW_UNIT;
+#pragma unroll
+        for (int i = 0; i < W_ITEMS; i++) {
+            const int c = lane + i * 32;
+            const bool v = gb0 + c % FEW_UNIT < blocksPerRow;
+            mma_cp_async16_s(base + few_chunk(c / FEW_UNIT, c % FEW_UNIT),
+                             v ? wSrc[i] + gb0 * 16 : wSrc[i], v);
+        }
+#pragma unroll
+        for (int i = 0; i < S_ITEMS; i++) {
+            const int c = lane + i * 32;
+            if (c < MR * FEW_SWORDS) {
+                const int e = (((sRowBase[i] + (gb0 >> gs)) >> 1) + c % FEW_SWORDS) * 2;
+                const int bytes = e + 2 <= scaleCount ? 4 : (e < scaleCount ? 2 : 0);
+                few_cp_async4(base + W_BYTES + c * 4, wsg + (bytes ? e : 0), bytes);
+            }
+        }
+    };
+
+    // The activation fragments of a lane: column c*8+g, its B column. The
+    // output scales a lane needs belong to columns c*8+2t and c*8+2t+1 and
+    // come from the lanes holding those columns. Columns past the end are
+    // clamped like the rows.
+    const uint2* xPtr[NCG];
+    const float* sPtr[NCG];
+#pragma unroll
+    for (int c = 0; c < NCG; c++) {
+        const int col = min(c * 8 + g, n - 1);
+        xPtr[c] = reinterpret_cast<const uint2*>(xq + (size_t)col * cols + 8 * t);
+        sPtr[c] = xsc + (size_t)col * blocksPerRow;
+    }
+    // A unit's four scales of a column are one 16-byte load when rows of
+    // scales stay 16-byte aligned.
+    const bool wideScales = (blocksPerRow % FEW_UNIT) == 0 && (reinterpret_cast<uintptr_t>(xsc) & 15) == 0;
+    uint2 xva[FEW_UNIT][NCG], xvb[FEW_UNIT][NCG];
+    float xsa[FEW_UNIT][NCG], xsb[FEW_UNIT][NCG];
+    auto loadX = [&](uint2 (&xv)[FEW_UNIT][NCG], float (&xs)[FEW_UNIT][NCG], int u) {
+        const int gb0 = u * FEW_UNIT;
+#pragma unroll
+        for (int j = 0; j < FEW_UNIT; j++) {
+            // A block past the end reads block 0 again; compute skips it.
+            const int gb = gb0 + j < blocksPerRow ? gb0 + j : 0;
+#pragma unroll
+            for (int c = 0; c < NCG; c++) xv[j][c] = __ldg(xPtr[c] + gb * 4);
+        }
+        if (wideScales) {
+#pragma unroll
+            for (int c = 0; c < NCG; c++) {
+                const float4 v = __ldg(reinterpret_cast<const float4*>(sPtr[c] + gb0));
+                xs[0][c] = v.x;
+                xs[1][c] = v.y;
+                xs[2][c] = v.z;
+                xs[3][c] = v.w;
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < FEW_UNIT; j++) {
+                const int gb = gb0 + j < blocksPerRow ? gb0 + j : 0;
+#pragma unroll
+                for (int c = 0; c < NCG; c++) xs[j][c] = __ldg(sPtr[c] + gb);
+            }
+        }
+    };
+
+    // Ring offsets of this lane's fragment words and of the u16 scale slot
+    // of its rows, before the per-block parts are added.
+    int sSlot[NMT][2];
+    int sOdd[NMT][2];
+#pragma unroll
+    for (int m = 0; m < NMT; m++) {
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            const int r = m * 16 + g + h * 8;
+            sSlot[m][h] = r * FEW_SWORDS * 2;
+            sOdd[m][h] = (min(mBase + r, rows - 1) * spr) & 1;
+        }
+    }
+
+    float acc[NMT][NCG][4];
+#pragma unroll
+    for (int m = 0; m < NMT; m++)
+#pragma unroll
+        for (int c = 0; c < NCG; c++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) acc[m][c][e] = 0.0f;
+
+    auto compute = [&](int stage, int u, const uint2 (&xv)[FEW_UNIT][NCG], const float (&xs)[FEW_UNIT][NCG]) {
+        const uint8_t* st = ring + stage * STAGE_BYTES + t * 4;
+        const uint16_t* sc = reinterpret_cast<const uint16_t*>(ring + stage * STAGE_BYTES + W_BYTES);
+        // The stage's first scale word starts at an even element, so a row's
+        // first scale sits at the parity of its element index.
+        const int gq0 = (u * FEW_UNIT) >> gs;
+#pragma unroll
+        for (int j = 0; j < FEW_UNIT; j++) {
+            if (u * FEW_UNIT + j >= blocksPerRow) break;
+            const int sj = ((u * FEW_UNIT + j) >> gs) - gq0;
+            uint32_t a[NMT][4];
+            float wsv[NMT][2];
+#pragma unroll
+            for (int m = 0; m < NMT; m++) {
+#pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    const uint32_t word = *reinterpret_cast<const uint32_t*>(st + few_chunk(m * 16 + g + h * 8, j));
+                    F::decode(word, a[m][h], a[m][h + 2]);
+                    wsv[m][h] = F::scale(sc[sSlot[m][h] + ((sOdd[m][h] + gq0) & 1) + sj]);
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < NCG; c++) {
+                const float xs0 = __shfl_sync(0xffffffffu, xs[j][c], 8 * t);
+                const float xs1 = __shfl_sync(0xffffffffu, xs[j][c], 8 * t + 4);
+#pragma unroll
+                for (int m = 0; m < NMT; m++) {
+                    int d[4];
+                    few_mma(a[m], xv[j][c], d);
+                    acc[m][c][0] = fmaf(wsv[m][0] * xs0, (float)d[0], acc[m][c][0]);
+                    acc[m][c][1] = fmaf(wsv[m][0] * xs1, (float)d[1], acc[m][c][1]);
+                    acc[m][c][2] = fmaf(wsv[m][1] * xs0, (float)d[2], acc[m][c][2]);
+                    acc[m][c][3] = fmaf(wsv[m][1] * xs1, (float)d[3], acc[m][c][3]);
+                }
+            }
+        }
+    };
+
+#pragma unroll
+    for (int s = 0; s < FEW_STAGES - 1; s++) {
+        if (s < count) issue(s, warp + s * FEW_WARPS);
+        asm volatile("cp.async.commit_group;\n" ::);
+    }
+    if (count > 0) loadX(xva, xsa, warp);
+
+    auto step = [&](int i, const uint2 (&xvCur)[FEW_UNIT][NCG], const float (&xsCur)[FEW_UNIT][NCG],
+                    uint2 (&xvNext)[FEW_UNIT][NCG], float (&xsNext)[FEW_UNIT][NCG]) {
+        const int ahead = i + FEW_STAGES - 1;
+        if (ahead < count) issue(ahead % FEW_STAGES, warp + ahead * FEW_WARPS);
+        asm volatile("cp.async.commit_group;\n" ::);
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(FEW_STAGES - 1));
+        __syncwarp();
+        if (i + 1 < count) loadX(xvNext, xsNext, warp + (i + 1) * FEW_WARPS);
+        compute(i % FEW_STAGES, warp + i * FEW_WARPS, xvCur, xsCur);
+        __syncwarp(); // the stage is refilled by the next issue
+    };
+    for (int i = 0; i < count; i += 2) {
+        step(i, xva, xsa, xvb, xsb);
+        if (i + 1 < count) step(i + 1, xvb, xsb, xva, xsa);
+    }
+    asm volatile("cp.async.wait_all;\n" ::);
+
+    // Sum the four warps' K slices in a fixed order, through the idle ring.
+    constexpr int NSUM = NMT * NCG * 4;
+    float* flat = &acc[0][0][0];
+    float* red = reinterpret_cast<float*>(few_smem);
+    __syncthreads();
+    if (warp > 0) {
+#pragma unroll
+        for (int i = 0; i < NSUM; i++) red[((warp - 1) * NSUM + i) * 32 + lane] = flat[i];
+    }
+    __syncthreads();
+    if (warp > 0) return;
+#pragma unroll
+    for (int w = 0; w < FEW_WARPS - 1; w++)
+#pragma unroll
+        for (int i = 0; i < NSUM; i++) flat[i] += red[(w * NSUM + i) * 32 + lane];
+
+#pragma unroll
+    for (int m = 0; m < NMT; m++) {
+#pragma unroll
+        for (int c = 0; c < NCG; c++) {
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int row = mBase + m * 16 + g + (e >> 1) * 8;
+                const int col = c * 8 + 2 * t + (e & 1);
+                if (row < rows && col < n) y[(size_t)col * rows + row] = acc[m][c][e];
+            }
+        }
+    }
+#else
+    __trap();
+#endif
+}
+
+// The few-row kernel for `W` when its format, the batch and the scale
+// alignment allow it; cudaErrorNotSupported leaves the caller on the tile path.
+template <typename WType>
+static int launchBatchFew(WType W, const int8_t* xq, const float* xsc, float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
+    if constexpr (!FewFormat<WType>::kOk) {
+        return cudaErrorNotSupported;
+    } else {
+        using F = FewFormat<WType>;
+        if (n < 1 || (reinterpret_cast<uintptr_t>(F::scales(W)) & 3) != 0) return cudaErrorNotSupported;
+        const long long scaleCount = (long long)rows * F::scalesPerRow(W, blocksPerRow);
+        if (scaleCount >= (1LL << 30)) return cudaErrorNotSupported;
+        auto run = [&](auto ncg, auto nmt) {
+            constexpr int NCG = decltype(ncg)::value;
+            constexpr int NMT = decltype(nmt)::value;
+            constexpr int smem = few_smem_bytes<NCG, NMT>();
+            static_assert(smem <= 48 * 1024, "the few-row ring must fit the default dynamic shared limit");
+            // Wider batches run as one launch per 32 activation rows.
+            const unsigned grid = static_cast<unsigned>((rows + FEW_ROWS * NMT - 1) / (FEW_ROWS * NMT));
+            for (int c0 = 0; c0 < n; c0 += 32) {
+                quant_matmul_few_kernel<WType, NCG, NMT><<<grid, FEW_WARPS * 32, smem, stream>>>(
+                    W, xq + (size_t)c0 * cols, xsc + (size_t)c0 * blocksPerRow, y + (size_t)c0 * rows, rows,
+                    min(32, n - c0), cols, blocksPerRow, static_cast<int>(scaleCount));
+                const cudaError_t e = cudaGetLastError();
+                if (e != cudaSuccess) return static_cast<int>(e);
+            }
+            return static_cast<int>(cudaSuccess);
+        };
+        // 32-row tiles: they halve the activation reads per weight byte, and
+        // on a 16-SM part even a 512-row projection still fills the device.
+        constexpr std::integral_constant<int, 2> nmt{};
+        switch ((min(n, 32) + 7) / 8) {
+            case 1: return run(std::integral_constant<int, 1>{}, nmt);
+            case 2: return run(std::integral_constant<int, 2>{}, nmt);
+            case 3: return run(std::integral_constant<int, 3>{}, nmt);
+            default: return run(std::integral_constant<int, 4>{}, nmt);
+        }
+    }
+}
+
+// Wide-batch tensor-core GEMM for single-term activations over packed 4-bit
+// weights with 16-byte blocks (nq4 and q4): 128 weight rows by 64 or 128
+// activation rows per CTA, eight warps, and a three-stage cp.async ring of raw
+// packed weights, activation codes and both sets of scales.
+//
+// The 64-row tile kernel above decodes weights through registers into shared
+// memory and crosses two block barriers per 64 columns, so with 8 warps per SM
+// most of its time goes to barrier and dependency stalls rather than MMAs.
+// Here a stage covers 128 columns behind one barrier, and a lane decodes its A
+// fragment straight from the packed bytes in the ring, using the same in-block
+// k order as the few-row kernel (lane t owns elements 8t..8t+7 of a block, so
+// its B fragment is one 8-byte read). Per output, blocks are accumulated in
+// increasing k with the tile kernel's fmaf(ws * xs, dot, acc), so the result
+// matches it bit for bit.
+#define TL_BM 128
+#define TL_WARPS 8
+#define TL_UNIT 4                          // blocks per stage
+#define TL_STAGES 3
+#define TL_WROW (TL_UNIT * 16)             // packed bytes per weight row and stage
+#define TL_XROW (TL_UNIT * 32)             // activation codes per column and stage
+
+template <int BN>
+struct TlLayout {
+    static constexpr int W = TL_BM * TL_WROW;
+    static constexpr int S = TL_BM * FEW_SWORDS * 4;
+    static constexpr int X = BN * TL_XROW;
+    static constexpr int XS = TL_UNIT * BN * 4;
+    static constexpr int STAGE = W + S + X + XS;
+    static constexpr int BYTES = TL_STAGES * STAGE;
+};
+
+// Ring position of 16-byte chunk `c` (0..7) of activation column `col`. The
+// eight lanes of a half-warp 8-byte read then hit distinct bank pairs.
+__device__ __forceinline__ int tl_xchunk(int col, int c) {
+    return col * TL_XROW + ((c ^ ((col & 3) << 1)) & 7) * 16;
+}
+
+template <typename WType, int BN>
+__global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
+    WType W,
+    const int8_t* __restrict__ xq,
+    const float* __restrict__ xsc,
+    float* __restrict__ y,
+    int rows,
+    int n,
+    int cols,
+    int blocksPerRow,
+    int scaleCount
+) {
+#if __CUDA_ARCH__ >= 800
+    using F = FewFormat<WType>;
+    using L = TlLayout<BN>;
+    constexpr int THREADS = TL_WARPS * 32;
+    constexpr int NI = BN / 16;            // 8-column MMA tiles per warp
+    extern __shared__ __align__(16) uint8_t tl_smem[];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int warpM = (warp >> 1) * 32;
+    const int warpN = (warp & 1) * (BN / 2);
+    // Column tiles vary fastest, so CTAs sharing a band of weight rows run
+    // together and all but the first read it from L2.
+    const int nBase = blockIdx.x * BN;
+    const int mBase = blockIdx.y * TL_BM;
+    const unsigned ringS = static_cast<unsigned>(__cvta_generic_to_shared(tl_smem));
+    const uint16_t* wsg = F::scales(W);
+    const int spr = F::scalesPerRow(W, blocksPerRow);
+    const int gs = F::groupShift(W);
+    const int nTiles = (blocksPerRow + TL_UNIT - 1) / TL_UNIT;
+
+    // Per-thread copy sources at k = 0; a stage only adds its k offset.
+    constexpr int W_ITEMS = TL_BM * TL_UNIT / THREADS;
+    constexpr int S_ITEMS = (TL_BM * FEW_SWORDS + THREADS - 1) / THREADS;
+    constexpr int X_ITEMS = BN * (TL_XROW / 16) / THREADS;
+    constexpr int XS_ITEMS = (TL_UNIT * BN + THREADS - 1) / THREADS;
+    static_assert(W_ITEMS * THREADS == TL_BM * TL_UNIT && X_ITEMS * THREADS == BN * (TL_XROW / 16),
+                  "every weight and activation chunk maps to one thread");
+    const uint8_t* wSrc[W_ITEMS];
+#pragma unroll
+    for (int i = 0; i < W_ITEMS; i++) {
+        const int c = tid + i * THREADS;
+        wSrc[i] = F::q(W) + ((size_t)min(mBase + c / TL_UNIT, rows - 1) * blocksPerRow + c % TL_UNIT) * 16;
+    }
+    int sRowBase[S_ITEMS];
+#pragma unroll
+    for (int i = 0; i < S_ITEMS; i++) {
+        const int c = min(tid + i * THREADS, TL_BM * FEW_SWORDS - 1);
+        sRowBase[i] = min(mBase + c / FEW_SWORDS, rows - 1) * spr;
+    }
+    const int8_t* xSrc[X_ITEMS];
+#pragma unroll
+    for (int i = 0; i < X_ITEMS; i++) {
+        const int c = tid + i * THREADS;
+        xSrc[i] = xq + (size_t)min(nBase + c / 8, n - 1) * cols + (c % 8) * 16;
+    }
+    const float* xsSrc[XS_ITEMS];
+#pragma unroll
+    for (int i = 0; i < XS_ITEMS; i++) {
+        const int c = min(tid + i * THREADS, TL_UNIT * BN - 1); // (j, col) with col fastest
+        xsSrc[i] = xsc + (size_t)min(nBase + c % BN, n - 1) * blocksPerRow + c / BN;
+    }
+
+    auto issue = [&](int stage, int kt) {
+        const unsigned base = ringS + stage * L::STAGE;
+        const int gb0 = kt * TL_UNIT;
+#pragma unroll
+        for (int i = 0; i < W_ITEMS; i++) {
+            const int c = tid + i * THREADS;
+            const int r = c / TL_UNIT;
+            const int j = c % TL_UNIT;
+            const bool v = gb0 + j < blocksPerRow;
+            mma_cp_async16_s(base + r * TL_WROW + ((j ^ (r >> 1)) & (TL_UNIT - 1)) * 16,
+                             v ? wSrc[i] + gb0 * 16 : wSrc[i], v);
+        }
+#pragma unroll
+        for (int i = 0; i < S_ITEMS; i++) {
+            const int c = tid + i * THREADS;
+            if (c < TL_BM * FEW_SWORDS) {
+                const int e = (((sRowBase[i] + (gb0 >> gs)) >> 1) + c % FEW_SWORDS) * 2;
+                const int bytes = e + 2 <= scaleCount ? 4 : (e < scaleCount ? 2 : 0);
+                few_cp_async4(base + L::W + c * 4, wsg + (bytes ? e : 0), bytes);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < X_ITEMS; i++) {
+            const int c = tid + i * THREADS;
+            const bool v = gb0 + (c % 8) / 2 < blocksPerRow;
+            mma_cp_async16_s(base + L::W + L::S + tl_xchunk(c / 8, c % 8), v ? xSrc[i] + gb0 * 32 : xSrc[i], v);
+        }
+#pragma unroll
+        for (int i = 0; i < XS_ITEMS; i++) {
+            const int c = tid + i * THREADS;
+            if (c < TL_UNIT * BN) {
+                const bool v = gb0 + c / BN < blocksPerRow;
+                mma_cp_async4_s(base + L::W + L::S + L::X + c * 4, v ? xsSrc[i] + gb0 : xsSrc[i], v);
+            }
+        }
+    };
+
+    int sSlot[2][2];
+    int sOdd[2][2];
+#pragma unroll
+    for (int mi = 0; mi < 2; mi++) {
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            const int r = warpM + mi * 16 + g + h * 8;
+            sSlot[mi][h] = r * FEW_SWORDS * 2;
+            sOdd[mi][h] = (min(mBase + r, rows - 1) * spr) & 1;
+        }
+    }
+
+    float acc[2][NI][4];
+#pragma unroll
+    for (int mi = 0; mi < 2; mi++)
+#pragma unroll
+        for (int ni = 0; ni < NI; ni++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) acc[mi][ni][e] = 0.0f;
+
+    auto compute = [&](int stage, int kt) {
+        const uint8_t* st = tl_smem + stage * L::STAGE;
+        const uint16_t* sc = reinterpret_cast<const uint16_t*>(st + L::W);
+        const uint8_t* xs = st + L::W + L::S;
+        const float* xss = reinterpret_cast<const float*>(st + L::W + L::S + L::X);
+        const int gq0 = (kt * TL_UNIT) >> gs;
+#pragma unroll
+        for (int j = 0; j < TL_UNIT; j++) {
+            if (kt * TL_UNIT + j >= blocksPerRow) break;
+            const int sj = ((kt * TL_UNIT + j) >> gs) - gq0;
+            uint32_t a[2][4];
+            float wsv[2][2];
+#pragma unroll
+            for (int mi = 0; mi < 2; mi++) {
+#pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    const int r = warpM + mi * 16 + g + h * 8;
+                    const uint32_t word = *reinterpret_cast<const uint32_t*>(
+                        st + r * TL_WROW + ((j ^ (r >> 1)) & (TL_UNIT - 1)) * 16 + t * 4);
+                    F::decode(word, a[mi][h], a[mi][h + 2]);
+                    wsv[mi][h] = F::scale(sc[sSlot[mi][h] + ((sOdd[mi][h] + gq0) & 1) + sj]);
+                }
+            }
+#pragma unroll
+            for (int ni = 0; ni < NI; ni++) {
+                const int colB = warpN + ni * 8 + g;
+                const uint2 b = *reinterpret_cast<const uint2*>(xs + tl_xchunk(colB, 2 * j + (t >> 1)) + 8 * (t & 1));
+                const float2 xv = *reinterpret_cast<const float2*>(xss + j * BN + warpN + ni * 8 + 2 * t);
+#pragma unroll
+                for (int mi = 0; mi < 2; mi++) {
+                    int d[4];
+                    few_mma(a[mi], b, d);
+                    acc[mi][ni][0] = fmaf(wsv[mi][0] * xv.x, (float)d[0], acc[mi][ni][0]);
+                    acc[mi][ni][1] = fmaf(wsv[mi][0] * xv.y, (float)d[1], acc[mi][ni][1]);
+                    acc[mi][ni][2] = fmaf(wsv[mi][1] * xv.x, (float)d[2], acc[mi][ni][2]);
+                    acc[mi][ni][3] = fmaf(wsv[mi][1] * xv.y, (float)d[3], acc[mi][ni][3]);
+                }
+            }
+        }
+    };
+
+#pragma unroll
+    for (int s = 0; s < TL_STAGES - 1; s++) {
+        if (s < nTiles) issue(s, s);
+        asm volatile("cp.async.commit_group;\n" ::);
+    }
+    for (int kt = 0; kt < nTiles; kt++) {
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(TL_STAGES - 2));
+        // Also the point after which every warp is done with the stage the
+        // next issue refills.
+        __syncthreads();
+        const int ahead = kt + TL_STAGES - 1;
+        if (ahead < nTiles) issue(ahead % TL_STAGES, ahead);
+        asm volatile("cp.async.commit_group;\n" ::);
+        compute(kt % TL_STAGES, kt);
+    }
+    asm volatile("cp.async.wait_all;\n" ::);
+
+#pragma unroll
+    for (int mi = 0; mi < 2; mi++) {
+#pragma unroll
+        for (int ni = 0; ni < NI; ni++) {
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int row = mBase + warpM + mi * 16 + g + (e >> 1) * 8;
+                const int col = nBase + warpN + ni * 8 + 2 * t + (e & 1);
+                if (row < rows && col < n) y[(size_t)col * rows + row] = acc[mi][ni][e];
+            }
+        }
+    }
+#else
+    __trap();
+#endif
+}
+
+template <typename WType>
+static int launchBatchTile(WType W, int bn, const int8_t* xq, const float* xsc, float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
+    if constexpr (!FewFormat<WType>::kOk) {
+        return cudaErrorNotSupported;
+    } else {
+        using F = FewFormat<WType>;
+        const long long scaleCount = (long long)rows * F::scalesPerRow(W, blocksPerRow);
+        if (n < 1 || scaleCount >= (1LL << 30) || (reinterpret_cast<uintptr_t>(F::scales(W)) & 3) != 0) {
+            return cudaErrorNotSupported;
+        }
+        auto run = [&](auto bn) {
+            constexpr int BN = decltype(bn)::value;
+            constexpr int smem = TlLayout<BN>::BYTES;
+            static bool attributed = false;
+            if (!attributed) {
+                (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(quant_matmul_tile_kernel<WType, BN>),
+                                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+                attributed = true;
+            }
+            const dim3 grid(static_cast<unsigned>((n + BN - 1) / BN),
+                            static_cast<unsigned>((rows + TL_BM - 1) / TL_BM));
+            quant_matmul_tile_kernel<WType, BN><<<grid, TL_WARPS * 32, smem, stream>>>(
+                W, xq, xsc, y, rows, n, cols, blocksPerRow, static_cast<int>(scaleCount));
+            return static_cast<int>(cudaGetLastError());
+        };
+        switch (bn) {
+            case 32: return run(std::integral_constant<int, 32>{});
+            case 64: return run(std::integral_constant<int, 64>{});
+            case 96: return run(std::integral_constant<int, 96>{});
+            default: return run(std::integral_constant<int, 128>{});
+        }
+    }
+}
+
+// The single-term 64-row tile kernel's column tile for `n` activation rows:
+// the smallest that covers the batch, up to the one-tile limit.
+static int tiledSingleBn(int n) {
+    if (n <= 32) return 32;
+    if (n <= MMA_HL_BN) return MMA_HL_BN;
+    if (n <= 96) return 96;
+    if (n <= MMA_Q8_BN || n > MMA_Q8_ONE_TILE_ROWS) return MMA_Q8_BN;
+    return MMA_Q8_ONE_TILE_ROWS;
+}
+
+// Resident CTAs per SM for `kernel` at its launch shape, worked out once per
+// kernel by the caller's static.
+static int residentCtas(const void* kernel, int threads, int smem) {
+    int ctas = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas, kernel, threads, smem) != cudaSuccess) return 1;
+    return ctas > 0 ? ctas : 1;
+}
+
+// Estimated time of a launch of `ctas` CTAs that each do `work` units, on
+// `sms` SMs holding `slots` CTAs apiece, for a kernel that spends `cost` SM
+// time per unit. A full wave takes `slots` CTAs' worth of SM time. A partial
+// last wave takes as many as its busiest SM holds, but no less than 0.7 of a
+// full wave: a CTA with an SM to itself runs faster, though its few warps
+// cannot use the whole SM (a lone 64-row tile CTA measured 1.46x a shared one).
+static double waveTime(long long ctas, int slots, int sms, double work, double cost) {
+    const long long full = static_cast<long long>(slots) * sms;
+    const long long rem = ctas % full;
+    const double perCta = work * cost;
+    const double tail = rem ? fmax(static_cast<double>((rem + sms - 1) / sms), 0.7 * slots) * perCta : 0.0;
+    return static_cast<double>(ctas / full) * slots * perCta + tail;
+}
+
+// Which single-term kernel a packed 4-bit batch of more than 32 activation
+// rows runs on.
+struct WideChoice {
+    enum Kind { kTiled, kWide, kFew } kind;
+    int bn; // wide-kernel column tile
+};
+
+// The relative per-unit costs come from timing every kernel at full waves on
+// an sm_86 part (Granite 3B projections, 615 activation rows): the 128-row
+// wide kernel is the reference, narrower column tiles amortise each decoded
+// weight fragment over fewer MMAs, and the few-row kernel decodes the weights
+// once per 32 columns. The choice is a ranking, so only the ratios matter.
+template <typename WType>
+static WideChoice chooseWide(int rows, int n, int cols, int tiledBn) {
+    int dev = 0;
+    int sms = 1;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms < 1) {
+        sms = 1;
+    }
+    auto ceilDiv = [](long long a, long long b) { return (a + b - 1) / b; };
+    const double k = cols;
+    WideChoice best{WideChoice::kTiled, 0};
+    // The 64-row tile kernel at the column tile the launcher would pick, with
+    // its usual two CTAs per SM.
+    double bestTime = waveTime(ceilDiv(rows, MMA_HL_BM) * ceilDiv(n, tiledBn), 2, sms, (double)MMA_HL_BM * tiledBn * k, 1.11);
+    auto wide = [&](auto bnc, double cost) {
+        constexpr int BN = decltype(bnc)::value;
+        static const int slots = residentCtas(reinterpret_cast<const void*>(quant_matmul_tile_kernel<WType, BN>),
+                                              TL_WARPS * 32, TlLayout<BN>::BYTES);
+        const double time = waveTime(ceilDiv(rows, TL_BM) * ceilDiv(n, BN), slots, sms, (double)TL_BM * BN * k, cost);
+        if (time < bestTime) {
+            bestTime = time;
+            best = WideChoice{WideChoice::kWide, BN};
+        }
+    };
+    wide(std::integral_constant<int, 128>{}, 1.00);
+    wide(std::integral_constant<int, 96>{}, 1.04);
+    wide(std::integral_constant<int, 64>{}, 1.19);
+    wide(std::integral_constant<int, 32>{}, 1.56);
+    {
+        constexpr int NCG = 4;
+        constexpr int NMT = 2;
+        static const int slots = residentCtas(reinterpret_cast<const void*>(quant_matmul_few_kernel<WType, NCG, NMT>),
+                                              FEW_WARPS * 32, few_smem_bytes<NCG, NMT>());
+        // One launch per 32 activation rows, each its own set of waves.
+        const double time = ceilDiv(n, 32) * waveTime(ceilDiv(rows, FEW_ROWS * NMT), slots, sms, (double)FEW_ROWS * NMT * 32 * k, 1.76);
+        if (time < bestTime) best = WideChoice{WideChoice::kFew, 32};
+    }
+    return best;
+}
+
 template <typename WType>
 static int launchBatchMMA(WType W, const void* wPtr, const float* x, int8_t* xq, float* xsc, float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
     if (static_cast<size_t>(cols) != static_cast<size_t>(blocksPerRow) * 32 ||
@@ -1286,6 +1996,20 @@ static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t*
     recordProfileSplit(stream);
 
     if (!lo) {
+        if constexpr (FewFormat<WType>::kOk) {
+            int fe = cudaErrorNotSupported;
+            if (n <= 32) {
+                fe = launchBatchFew(W, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
+            } else {
+                const WideChoice choice = chooseWide<WType>(rows, n, cols, tiledSingleBn(n));
+                if (choice.kind == WideChoice::kWide) {
+                    fe = launchBatchTile(W, choice.bn, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
+                } else if (choice.kind == WideChoice::kFew) {
+                    fe = launchBatchFew(W, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
+                }
+            }
+            if (fe != cudaErrorNotSupported) return fe;
+        }
         // Select the smallest 32-multiple tile BN >= n (up to 192) to avoid
         // excessive padding, register pressure, and 1-CTA/SM shared-memory
         // limits on mid-size chunks (e.g. n=34, n=88).
@@ -1304,16 +2028,12 @@ static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t*
             quant_matmul_mma_hilo_kernel<WType, BN, false><<<grid, MMA_HL_THREADS, 0, stream>>>(
                 W, xq, xsc, nullptr, nullptr, y, rows, n, cols, blocksPerRow);
         };
-        if (n <= 32) {
-            run(std::integral_constant<int, 32>{});
-        } else if (n <= MMA_HL_BN) {
-            run(std::integral_constant<int, MMA_HL_BN>{});
-        } else if (n <= 96) {
-            run(std::integral_constant<int, 96>{});
-        } else if (n <= MMA_Q8_BN || n > MMA_Q8_ONE_TILE_ROWS) {
-            run(std::integral_constant<int, MMA_Q8_BN>{});
-        } else {
-            run(std::integral_constant<int, MMA_Q8_ONE_TILE_ROWS>{});
+        switch (tiledSingleBn(n)) {
+            case 32: run(std::integral_constant<int, 32>{}); break;
+            case MMA_HL_BN: run(std::integral_constant<int, MMA_HL_BN>{}); break;
+            case 96: run(std::integral_constant<int, 96>{}); break;
+            case MMA_Q8_BN: run(std::integral_constant<int, MMA_Q8_BN>{}); break;
+            default: run(std::integral_constant<int, MMA_Q8_ONE_TILE_ROWS>{}); break;
         }
     } else if (n <= 32) {
         dim3 grid(static_cast<unsigned>((static_cast<size_t>(rows) + MMA_HL_BM - 1) / MMA_HL_BM),
