@@ -4659,6 +4659,11 @@ mod tests {
 
     #[test]
     fn qwen3_k4_builds_packed4_but_not_int8_caches() {
+        // The eight-row repack is a load-time cache for the AVX2 kernels and is
+        // never built elsewhere.
+        if !cpu::features().avx2 {
+            return;
+        }
         let Some(instance) = load("Qwen3-0.6B.k4.mcf") else {
             return;
         };

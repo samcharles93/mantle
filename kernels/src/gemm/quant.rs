@@ -542,6 +542,105 @@ pub fn build_packed4x8(w: &QuantMat<'_>) -> Result<BuiltPacked4x8, String> {
     })
 }
 
+/// A `k4` payload laid out block-major for a GPU kernel: the same nibble bytes
+/// and scales, restrided so every row's 16 packed bytes for one block sit next
+/// to each other and a workgroup of rows reads one contiguous run per block.
+#[derive(Clone, Debug)]
+pub struct BuiltPacked4BlockMajor {
+    /// `[block][row][16]` packed signed nibbles, rows in matrix order.
+    pub data: Vec<u8>,
+    /// `[block][row]` sub-scale as the `u6` value widened to f32, which is
+    /// exact and keeps every buffer word-aligned for the kernel.
+    pub subs: Vec<f32>,
+    /// `[superblock][row]` super-scale, already divided by 32 as the kernels do.
+    pub supers: Vec<f32>,
+    pub rows: usize,
+    pub blocks_per_row: usize,
+}
+
+/// Repacks a `k4` payload into [`BuiltPacked4BlockMajor`].
+///
+/// Nothing is decoded: the nibble and sub-scale bytes are copied and only their
+/// strides change, so a kernel folding this layout folds exactly the values,
+/// and in exactly the block order, that `matvec_packed4` folds.
+pub fn build_packed4_block_major(w: &QuantMat<'_>) -> Result<BuiltPacked4BlockMajor, String> {
+    if w.dtype != DType::K4 {
+        return Err(
+            "repack block-major: k4 only, the other packed dtypes have no sub-scales".into(),
+        );
+    }
+    if w.cols == 0 || !w.cols.is_multiple_of(32) {
+        return Err("repack block-major: columns must be whole 32-element blocks".into());
+    }
+    let layout = quant_layout(w.rows, w.cols, w.dtype, w.raw.len())?;
+    if layout.family != Family::K {
+        return Err("repack block-major: payload is not a k-family layout".into());
+    }
+    let blocks = layout.blocks_per_row;
+    let sbpr = blocks.div_ceil(8);
+    let rows = w.rows;
+    let data_bytes = rows
+        .checked_mul(blocks)
+        .and_then(|v| v.checked_mul(16))
+        .ok_or_else(|| "repack block-major: data size overflow".to_string())?;
+    let scales_end = layout
+        .scale_off
+        .checked_add(layout.scale_count.checked_mul(2).ok_or("overflow")?)
+        .ok_or("overflow")?;
+    let subs_end = layout
+        .sub_scale_off
+        .checked_add(layout.sub_scale_count)
+        .ok_or("overflow")?;
+    let src_data = w
+        .raw
+        .get(layout.data_off..layout.data_off.saturating_add(layout.data_bytes))
+        .ok_or("repack block-major: data region out of bounds")?;
+    let src_scales = w
+        .raw
+        .get(layout.scale_off..scales_end)
+        .ok_or("repack block-major: scale region out of bounds")?;
+    let src_subs = w
+        .raw
+        .get(layout.sub_scale_off..subs_end)
+        .ok_or("repack block-major: sub-scale region out of bounds")?;
+    if src_data.len() < data_bytes
+        || src_subs.len() < rows * blocks
+        || src_scales.len() < rows * sbpr * 2
+    {
+        return Err("repack block-major: payload shorter than the shape needs".into());
+    }
+
+    let mut data = vec![0u8; data_bytes];
+    for b in 0..blocks {
+        for r in 0..rows {
+            let src = (r * blocks + b) * 16;
+            let dst = (b * rows + r) * 16;
+            data[dst..dst + 16].copy_from_slice(&src_data[src..src + 16]);
+        }
+    }
+    let mut subs = vec![0.0f32; rows * blocks];
+    for b in 0..blocks {
+        for r in 0..rows {
+            subs[b * rows + r] = f32::from(src_subs[r * blocks + b] & 0x3F);
+        }
+    }
+    let mut supers = vec![0.0f32; rows * sbpr];
+    for sb in 0..sbpr {
+        for r in 0..rows {
+            let off = (r * sbpr + sb) * 2;
+            let bits = u16::from_le_bytes([src_scales[off], src_scales[off + 1]]);
+            supers[sb * rows + r] = fp16_to_f32(bits) * (1.0 / 32.0);
+        }
+    }
+    Ok(BuiltPacked4BlockMajor {
+        data,
+        subs,
+        supers,
+        rows,
+        blocks_per_row: blocks,
+    })
+}
+
 fn packed4x8_valid(w: &QuantMat<'_>, p: &Packed4x8Ref<'_>) -> bool {
     if p.groups == 0 || p.blocks_per_row == 0 || w.rows == 0 || w.cols == 0 {
         return false;
@@ -1719,11 +1818,18 @@ mod neon_packed4 {
         let stride_q = bpr * BLOCK;
         let mut tok = 0usize;
         if layout.family == Family::K && dotprod {
+            // i8mm keeps the dotprod tile's fold order, so it is a drop-in on
+            // hosts that have it.
+            let i8mm = crate::cpu::features().i8mm;
             while tok + 4 <= n {
                 // SAFETY: `dotprod` detected; `q_pair` and `x_scales` hold `n` tokens
                 // and `dst` holds `n * ld` outputs.
                 unsafe {
-                    k4_tile4_dotprod(dst, ld, raw, layout, q_pair, x_scales, tok, i0, width);
+                    if i8mm {
+                        k4_tile4_i8mm(dst, ld, raw, layout, q_pair, x_scales, tok, i0, width);
+                    } else {
+                        k4_tile4_dotprod(dst, ld, raw, layout, q_pair, x_scales, tok, i0, width);
+                    }
                 }
                 tok += 4;
             }
@@ -1833,6 +1939,221 @@ mod neon_packed4 {
         }
     }
 
+    /// `smmla` through one macro, because `vmmlaq_s32` is still unstable in
+    /// Rust (`stdarch_neon_i8mm`), so the instruction has to come from inline
+    /// asm, and a macro keeps the accumulator in a register instead of paying
+    /// a call.
+    ///
+    /// `smmla` computes a 2x2 int32 matrix from an 8-deep dot, and both
+    /// operands are shaped as two 8-element halves: `a` holds rows 0 and 1, `b`
+    /// holds columns 0 and 1, and element `i` of each half multiplies the same
+    /// `k`. The result is row major, `[m00, m01, m10, m11]`. The bytes are not
+    /// interleaved: a probe that set one byte at index 9 landed in column 1 at
+    /// depth 1, not column 1 at depth 4.
+    macro_rules! smmla {
+        ($acc:ident, $a:expr, $b:expr) => {
+            // SAFETY: every call site is a kernel running under `neon,i8mm`.
+            core::arch::asm!(
+                "smmla {acc:v}.4s, {a:v}.16b, {b:v}.16b",
+                acc = inout(vreg) $acc,
+                a = in(vreg) $a,
+                b = in(vreg) $b,
+                options(pure, nomem, nostack),
+            )
+        };
+    }
+
+    /// 4-token prefill tile on ARMv8.6 `i8mm`: eight weight rows at a time.
+    ///
+    /// Each packed-4 block contributes four 8-lane chunks per parity (even
+    /// lanes and odd lanes, low and high half), and one `smmla` carries two
+    /// rows by two tokens, so the eight activation operands built per block
+    /// serve four row pairs instead of one row. Rows `strip..strip+8` of the
+    /// destination are written; [`k4_tile4_i8mm`] handles the `width % 8` tail.
+    ///
+    /// The scale fold keeps the block and superblock order of
+    /// [`k4_tile4_dotprod`], so the results are bit-identical to it: the
+    /// integer dots are exact and every lane folds the same products in the
+    /// same order.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon,i8mm")]
+    unsafe fn k4_strip8_tile4_i8mm(
+        dst: &mut [f32],
+        ld: usize,
+        raw: &[u8],
+        layout: &QuantLayout,
+        q_pair: &[i8],
+        x_scales: &[f32],
+        tok0: usize,
+        i0: usize,
+        strip: usize,
+    ) {
+        let bpr = layout.blocks_per_row;
+        let sbpr = bpr.div_ceil(8);
+        let row_bytes = bpr * 16;
+        let stride_q = bpr * BLOCK;
+        let scales = &raw[layout.scale_off..layout.scale_off + layout.scale_count * 2];
+        let subs = &raw[layout.sub_scale_off..layout.sub_scale_off + layout.sub_scale_count];
+        let data = &raw[layout.data_off..];
+        let q_base = q_pair.as_ptr().wrapping_add(tok0 * stride_q);
+        let xs_base = x_scales.as_ptr().wrapping_add(tok0 * bpr);
+        let r0 = i0 + strip;
+
+        // `acc[rp*2 + tp]` is row pair `rp` (rows `r0 + 2rp`, `r0 + 2rp + 1`)
+        // against token pair `tp` (tokens `tok0 + 2tp`, `tok0 + 2tp + 1`), with
+        // lanes `[row0 token0, row0 token1, row1 token0, row1 token1]`.
+        let mut acc = [vdupq_n_f32(0.0); 8];
+
+        // SAFETY: the caller checked `tok0 + 4 <= n` and that rows
+        // `r0 .. r0 + 8` are inside the matrix, so every weight, activation,
+        // sub-scale and super-scale index below is in bounds.
+        unsafe {
+            for sb in 0..sbpr {
+                let b0 = sb * 8;
+                let b_end = (b0 + 8).min(bpr);
+                // Per-block accumulator, reset with each superblock.
+                let mut s = [vdupq_n_f32(0.0); 8];
+                for b in b0..b_end {
+                    let qoff = b * BLOCK;
+                    // Activation operands: one set per token pair and chunk.
+                    let q0e = vld1q_s8(q_base.add(qoff));
+                    let q0o = vld1q_s8(q_base.add(qoff + 16));
+                    let q1e = vld1q_s8(q_base.add(stride_q + qoff));
+                    let q1o = vld1q_s8(q_base.add(stride_q + qoff + 16));
+                    let q2e = vld1q_s8(q_base.add(2 * stride_q + qoff));
+                    let q2o = vld1q_s8(q_base.add(2 * stride_q + qoff + 16));
+                    let q3e = vld1q_s8(q_base.add(3 * stride_q + qoff));
+                    let q3o = vld1q_s8(q_base.add(3 * stride_q + qoff + 16));
+                    let b01 = [
+                        vcombine_s8(vget_low_s8(q0e), vget_low_s8(q1e)),
+                        vcombine_s8(vget_high_s8(q0e), vget_high_s8(q1e)),
+                        vcombine_s8(vget_low_s8(q0o), vget_low_s8(q1o)),
+                        vcombine_s8(vget_high_s8(q0o), vget_high_s8(q1o)),
+                    ];
+                    let b23 = [
+                        vcombine_s8(vget_low_s8(q2e), vget_low_s8(q3e)),
+                        vcombine_s8(vget_high_s8(q2e), vget_high_s8(q3e)),
+                        vcombine_s8(vget_low_s8(q2o), vget_low_s8(q3o)),
+                        vcombine_s8(vget_high_s8(q2o), vget_high_s8(q3o)),
+                    ];
+                    // Activation scales for this block, repeated over the
+                    // rows so they match the accumulator lane order.
+                    let xs01 = {
+                        let pair = vzip1_f32(
+                            vdup_n_f32(*xs_base.add(b)),
+                            vdup_n_f32(*xs_base.add(bpr + b)),
+                        );
+                        vcombine_f32(pair, pair)
+                    };
+                    let xs23 = {
+                        let pair = vzip1_f32(
+                            vdup_n_f32(*xs_base.add(2 * bpr + b)),
+                            vdup_n_f32(*xs_base.add(3 * bpr + b)),
+                        );
+                        vcombine_f32(pair, pair)
+                    };
+
+                    for rp in 0..4usize {
+                        let ra = r0 + 2 * rp;
+                        let (wa_even, wa_odd) = unpack4(data.as_ptr().add(ra * row_bytes + b * 16));
+                        let (wb_even, wb_odd) =
+                            unpack4(data.as_ptr().add((ra + 1) * row_bytes + b * 16));
+                        let a_chunks = [
+                            vcombine_s8(vget_low_s8(wa_even), vget_low_s8(wb_even)),
+                            vcombine_s8(vget_high_s8(wa_even), vget_high_s8(wb_even)),
+                            vcombine_s8(vget_low_s8(wa_odd), vget_low_s8(wb_odd)),
+                            vcombine_s8(vget_high_s8(wa_odd), vget_high_s8(wb_odd)),
+                        ];
+                        let mut d01 = vdupq_n_s32(0);
+                        let mut d23 = vdupq_n_s32(0);
+                        for c in 0..4 {
+                            smmla!(d01, a_chunks[c], b01[c]);
+                            smmla!(d23, a_chunks[c], b23[c]);
+                        }
+                        let ua = f32::from(*subs.get_unchecked(ra * bpr + b) & 0x3F);
+                        let ub = f32::from(*subs.get_unchecked((ra + 1) * bpr + b) & 0x3F);
+                        let vu = vcombine_f32(vdup_n_f32(ua), vdup_n_f32(ub));
+                        // `(d * u).mul_add(xs, s)`: `d * u` rounds once, then
+                        // one fused multiply-add, as the scalar fold does.
+                        s[rp * 2] = vfmaq_f32(s[rp * 2], vmulq_f32(vcvtq_f32_s32(d01), vu), xs01);
+                        s[rp * 2 + 1] =
+                            vfmaq_f32(s[rp * 2 + 1], vmulq_f32(vcvtq_f32_s32(d23), vu), xs23);
+                    }
+                }
+                for rp in 0..4usize {
+                    let ra = r0 + 2 * rp;
+                    let sup_a = fp16_to_f32(u16_le(scales, (ra * sbpr + sb) * 2)) * (1.0 / 32.0);
+                    let sup_b =
+                        fp16_to_f32(u16_le(scales, ((ra + 1) * sbpr + sb) * 2)) * (1.0 / 32.0);
+                    let vsup = vcombine_f32(vdup_n_f32(sup_a), vdup_n_f32(sup_b));
+                    for tp in 0..2usize {
+                        acc[rp * 2 + tp] = vfmaq_f32(acc[rp * 2 + tp], s[rp * 2 + tp], vsup);
+                    }
+                }
+            }
+
+            let mut lanes = [0.0f32; 32];
+            for rp in 0..4usize {
+                for tp in 0..2usize {
+                    vst1q_f32(lanes.as_mut_ptr().add(rp * 8 + tp * 4), acc[rp * 2 + tp]);
+                }
+            }
+            for rp in 0..4usize {
+                for tp in 0..2usize {
+                    let col_a = strip + 2 * rp;
+                    for lane in 0..4usize {
+                        let col = col_a + lane / 2;
+                        let tok = tok0 + 2 * tp + lane % 2;
+                        dst[tok * ld + col] = lanes[rp * 8 + tp * 4 + lane];
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`k4_strip8_tile4_i8mm`] over `width` rows: whole strips of eight, then
+    /// the `width % 8` tail through [`k4_tile4_dotprod`].
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon,dotprod,i8mm")]
+    unsafe fn k4_tile4_i8mm(
+        dst: &mut [f32],
+        ld: usize,
+        raw: &[u8],
+        layout: &QuantLayout,
+        q_pair: &[i8],
+        x_scales: &[f32],
+        tok0: usize,
+        i0: usize,
+        width: usize,
+    ) {
+        let mut done = 0usize;
+        while done + 8 <= width {
+            // SAFETY: rows `i0 + done .. i0 + done + 8` are inside the matrix
+            // and the token tile was checked by the caller.
+            unsafe {
+                k4_strip8_tile4_i8mm(dst, ld, raw, layout, q_pair, x_scales, tok0, i0, done);
+            }
+            done += 8;
+        }
+        if done < width {
+            // SAFETY: `dst` shifts with the row offset, so the dotprod tail
+            // writes the rows the strip loop did not reach.
+            unsafe {
+                k4_tile4_dotprod(
+                    &mut dst[done..],
+                    ld,
+                    raw,
+                    layout,
+                    q_pair,
+                    x_scales,
+                    tok0,
+                    i0 + done,
+                    width - done,
+                );
+            }
+        }
+    }
+
     #[target_feature(enable = "neon")]
     unsafe fn generic_range_neon(
         dst: &mut [f32],
@@ -1847,6 +2168,141 @@ mod neon_packed4 {
             generic_range_with(dst, raw, layout, q_pair, x_scales, r0, |wp, qe, qo| {
                 dot_block_neon(wp, qe, qo)
             });
+        }
+    }
+    #[cfg(test)]
+    mod tile_tests {
+        use super::*;
+        use crate::gemm::layout::quant_layout;
+        use crate::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
+        use mcf::DType;
+
+        /// Scalar mirror of one output: the exact integer dot per block, the
+        /// per-block fold, then the per-superblock fold.
+        fn reference_row(
+            raw: &[u8],
+            layout: &QuantLayout,
+            row: usize,
+            xq: &[i8],
+            xs: &[f32],
+        ) -> f32 {
+            let blocks = layout.blocks_per_row;
+            let sbpr = blocks.div_ceil(8);
+            let row_bytes = blocks * 16;
+            let scales = &raw[layout.scale_off..layout.scale_off + layout.scale_count * 2];
+            let subs = &raw[layout.sub_scale_off..layout.sub_scale_off + layout.sub_scale_count];
+            let data = &raw[layout.data_off..layout.data_off + layout.data_bytes];
+            let mut acc = 0.0f32;
+            for sb in 0..sbpr {
+                let b0 = sb * 8;
+                let b_end = (b0 + 8).min(blocks);
+                let off = (row * sbpr + sb) * 2;
+                let sup =
+                    fp16_to_f32(u16::from_le_bytes([scales[off], scales[off + 1]])) * (1.0 / 32.0);
+                let mut s = 0.0f32;
+                for b in b0..b_end {
+                    let base = row * row_bytes + b * 16;
+                    let even = &xq[b * BLOCK..b * BLOCK + 16];
+                    let odd = &xq[b * BLOCK + 16..b * BLOCK + 32];
+                    let mut d = 0i32;
+                    for i in 0..16 {
+                        let byte = data[base + i] as i8;
+                        let lo = i32::from((byte << 4) >> 4);
+                        let hi = i32::from(byte >> 4);
+                        d += lo * i32::from(even[i]) + hi * i32::from(odd[i]);
+                    }
+                    let u = f32::from(subs[row * blocks + b] & 0x3F);
+                    s = (d as f32 * u).mul_add(xs[b], s);
+                }
+                acc = s.mul_add(sup, acc);
+            }
+            acc
+        }
+
+        /// Both prefill tiles against the scalar mirror, for a `rows` by `cols`
+        /// k4 matrix and four tokens.
+        fn check(rows: usize, cols: usize) {
+            let n = 4usize;
+            let size = mcf::quant_payload_size(&[rows as u64, cols as u64], DType::K4)
+                .expect("size") as usize;
+            let layout = quant_layout(rows, cols, DType::K4, size).expect("layout");
+            let mut raw = vec![0u8; size];
+            for sb in 0..layout.scale_count {
+                let off = layout.scale_off + sb * 2;
+                raw[off..off + 2].copy_from_slice(&(0x3800u16 + (sb as u16 % 0x400)).to_le_bytes());
+            }
+            for b in 0..layout.sub_scale_count {
+                raw[layout.sub_scale_off + b] = 1 + (b * 29 % 63) as u8;
+            }
+            for (i, byte) in raw[layout.data_off..].iter_mut().enumerate() {
+                *byte = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes()[3];
+            }
+
+            let blocks = layout.blocks_per_row;
+            let x: Vec<f32> = (0..n * cols)
+                .map(|i| ((i * 7919) % 2003) as f32 / 1001.0 - 1.0)
+                .collect();
+            let mut xq = vec![0i8; n * blocks * BLOCK];
+            let mut xs = vec![0.0f32; n * blocks];
+            for t in 0..n {
+                quantize_activation_blocks(
+                    &x[t * cols..(t + 1) * cols],
+                    blocks,
+                    &mut xs[t * blocks..(t + 1) * blocks],
+                    QuantOutputs {
+                        q8_pair: Some(&mut xq[t * blocks * BLOCK..(t + 1) * blocks * BLOCK]),
+                        ..Default::default()
+                    },
+                );
+            }
+
+            let ld = rows;
+            let mut tile = vec![0.0f32; n * rows];
+            let mut strip = vec![0.0f32; n * rows];
+            // SAFETY: the fixture covers every row, block and token the tiles
+            // read, and the host has both features (checked by the caller).
+            unsafe {
+                k4_tile4_dotprod(&mut tile, ld, &raw, &layout, &xq, &xs, 0, 0, rows);
+                k4_tile4_i8mm(&mut strip, ld, &raw, &layout, &xq, &xs, 0, 0, rows);
+            }
+            for t in 0..n {
+                for r in 0..rows {
+                    let want = reference_row(
+                        &raw,
+                        &layout,
+                        r,
+                        &xq[t * blocks * BLOCK..(t + 1) * blocks * BLOCK],
+                        &xs[t * blocks..(t + 1) * blocks],
+                    );
+                    assert_eq!(
+                        tile[t * rows + r].to_bits(),
+                        want.to_bits(),
+                        "dotprod rows={rows} cols={cols} token {t} row {r}: {} vs {want}",
+                        tile[t * rows + r]
+                    );
+                    assert_eq!(
+                        strip[t * rows + r].to_bits(),
+                        want.to_bits(),
+                        "i8mm rows={rows} cols={cols} token {t} row {r}: {} vs {want} \
+                         (dotprod {})",
+                        strip[t * rows + r],
+                        tile[t * rows + r]
+                    );
+                }
+            }
+        }
+
+        /// A single block, a partial superblock, a full superblock plus a
+        /// partial one, and row counts with and without a strip remainder.
+        #[test]
+        fn i8mm_strip_matches_the_dotprod_tile() {
+            let f = crate::cpu::features();
+            if !f.dotprod || !f.i8mm || !f.neon {
+                return;
+            }
+            for (rows, blocks) in [(9usize, 1usize), (20, 2), (8, 8), (17, 9), (5, 3)] {
+                check(rows, blocks * BLOCK);
+            }
         }
     }
 }
@@ -2113,6 +2569,8 @@ fn cached_range(
         if grouped < n && sc.ws8.len() < blocks * 8 {
             sc.ws8.resize(blocks * 8, 0.0);
         }
+        // `dec_sbuf` and `ws8` exist for the x86_64 eight-row tail path only.
+        #[cfg(target_arch = "x86_64")]
         let CachedRangeScratch {
             sbuf0,
             sbuf1,
@@ -2121,6 +2579,15 @@ fn cached_range(
             sums,
             ws8,
             dots,
+        } = &mut *sc;
+        #[cfg(not(target_arch = "x86_64"))]
+        let CachedRangeScratch {
+            sbuf0,
+            sbuf1,
+            dec_qbuf,
+            sums,
+            dots,
+            ..
         } = &mut *sc;
 
         if grouped > 0 {
@@ -4239,6 +4706,75 @@ mod tests {
         }
     }
 
+    /// The batched prefill tile (i8mm where the host has it, dotprod
+    /// otherwise) must reproduce the single-token matvec bit for bit: both fold
+    /// exact integer dots in block order and then per superblock. The row
+    /// counts cover a strip remainder and a width below one strip, and nine
+    /// blocks leave the last superblock partial.
+    #[test]
+    fn packed4_prefill_tile_matches_single_token_matvec() {
+        if !cpu::features().dotprod {
+            // The tile is an aarch64 dotprod kernel; the x86_64 batched path
+            // folds its scales flat per block and is not the same function.
+            return;
+        }
+        let cols = 9 * BLOCK;
+        let n = 5usize;
+        for rows in [20usize, 5] {
+            let size = mcf::quant_payload_size(&[rows as u64, cols as u64], DType::K4)
+                .expect("size") as usize;
+            let layout = quant_layout(rows, cols, DType::K4, size).expect("layout");
+            let mut raw = vec![0u8; size];
+            for sb in 0..layout.scale_count {
+                let off = layout.scale_off + sb * 2;
+                raw[off..off + 2].copy_from_slice(&(0x3800u16 + (sb as u16 % 0x400)).to_le_bytes());
+            }
+            for b in 0..layout.sub_scale_count {
+                raw[layout.sub_scale_off + b] = 1 + (b * 29 % 63) as u8;
+            }
+            for (i, byte) in raw[layout.data_off..].iter_mut().enumerate() {
+                *byte = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes()[3];
+            }
+            let w = QuantMat {
+                rows,
+                cols,
+                dtype: DType::K4,
+                raw: &raw,
+                cache: None,
+                packed4x8: None,
+            };
+            let x: Vec<f32> = (0..n * cols)
+                .map(|i| ((i * 7919) % 2003) as f32 / 1001.0 - 1.0)
+                .collect();
+
+            let mut want = vec![0.0f32; n * rows];
+            for t in 0..n {
+                matvec_packed4(
+                    &mut want[t * rows..(t + 1) * rows],
+                    &w,
+                    &x[t * cols..(t + 1) * cols],
+                )
+                .expect("single token");
+            }
+            let mut got = vec![0.0f32; n * rows];
+            matmat_quant(&mut got, &w, &x, n);
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                // The single-token kernel's four-row block folds per
+                // superblock but its leftover rows fold flat per block, so only
+                // the grouped rows are bit-comparable across the two.
+                if i % rows < rows / 4 * 4 {
+                    assert_eq!(g.to_bits(), w.to_bits(), "rows={rows} index {i}");
+                } else {
+                    let tol = 1e-5 * w.abs().max(1.0);
+                    assert!(
+                        (g - w).abs() <= tol,
+                        "rows={rows} index {i}: {g} vs {w} beyond {tol}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn packed4_partial_block_and_embedding_lookup() {
         let (rows, cols) = (2, 33);
@@ -4914,5 +5450,77 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod block_major_tests {
+    use super::*;
+
+    /// The repack is a stride change: every nibble byte, sub-scale and
+    /// super-scale in the block-major buffers must be the value the payload
+    /// holds for that (block, row), read back out of the row-major source.
+    #[test]
+    fn block_major_repack_moves_every_value_without_touching_it() {
+        let (rows, cols) = (24usize, 5 * BLOCK);
+        let size = mcf::quant_payload_size(&[rows as u64, cols as u64], DType::K4).expect("k4 size")
+            as usize;
+        let layout = quant_layout(rows, cols, DType::K4, size).expect("k4 layout");
+        let mut raw = vec![0u8; size];
+        for sb in 0..layout.scale_count {
+            let off = layout.scale_off + sb * 2;
+            raw[off..off + 2].copy_from_slice(&(0x3800u16 + (sb as u16 % 0x400)).to_le_bytes());
+        }
+        for b in 0..layout.sub_scale_count {
+            raw[layout.sub_scale_off + b] = 1 + (b * 29 % 63) as u8;
+        }
+        for (i, byte) in raw[layout.data_off..].iter_mut().enumerate() {
+            *byte = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes()[3];
+        }
+        let w = QuantMat {
+            rows,
+            cols,
+            dtype: DType::K4,
+            raw: &raw,
+            cache: None,
+            packed4x8: None,
+        };
+
+        let m = build_packed4_block_major(&w).expect("repack");
+        let blocks = layout.blocks_per_row;
+        let sbpr = blocks.div_ceil(8);
+        assert_eq!(m.rows, rows);
+        assert_eq!(m.blocks_per_row, blocks);
+
+        let row_len = blocks * 16;
+        for b in 0..blocks {
+            let sb = b / 8;
+            for r in 0..rows {
+                let src = &raw[layout.data_off + r * row_len + b * 16..][..16];
+                let dst = &m.data[(b * rows + r) * 16..][..16];
+                assert_eq!(src, dst, "nibbles block {b} row {r}");
+                let sub = raw[layout.sub_scale_off + r * blocks + b] & 0x3F;
+                assert_eq!(
+                    m.subs[b * rows + r],
+                    f32::from(sub),
+                    "sub block {b} row {r}"
+                );
+                let off = layout.scale_off + (r * sbpr + sb) * 2;
+                let bits = u16::from_le_bytes([raw[off], raw[off + 1]]);
+                let want = fp16_to_f32(bits) * (1.0 / 32.0);
+                assert_eq!(
+                    m.supers[sb * rows + r].to_bits(),
+                    want.to_bits(),
+                    "super {sb} row {r}"
+                );
+            }
+        }
+
+        // Only a k-family payload has the two scales this layout carries.
+        let not_k4 = QuantMat {
+            dtype: DType::Q8,
+            ..w
+        };
+        assert!(build_packed4_block_major(&not_k4).is_err());
     }
 }

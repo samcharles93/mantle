@@ -1592,6 +1592,10 @@ fn assert_moe_block_seq_matches_token_path_for_stacked_quant(
 
 #[test]
 fn moe_block_seq_matches_the_token_path_for_stacked_nq4_experts() {
+    // The quantized matvec these paths call has no aarch64 kernel.
+    if !cpu::features().avx2 {
+        return;
+    }
     assert_moe_block_seq_matches_token_path_for_stacked_quant(
         "nq4-32",
         64,
@@ -1606,6 +1610,10 @@ fn moe_block_seq_matches_the_token_path_for_stacked_nq4_experts() {
 /// 192), exercising partial 256-element super-blocks.
 #[test]
 fn moe_block_seq_matches_the_token_path_for_stacked_tq_experts() {
+    // The quantized matvec these paths call has no aarch64 kernel.
+    if !cpu::features().avx2 {
+        return;
+    }
     for (label, group, rows_order) in [
         ("tq-128", 128u32, crate::runtime::StackedRows::Interleaved),
         ("tq-64", 64u32, crate::runtime::StackedRows::Halves),
@@ -2711,6 +2719,10 @@ fn make_q8_weight(name: &str, rows: usize, cols: usize, seed: usize) -> Weight {
 
 #[test]
 fn deltanet_grouped_projections_match_serial_mixed_and_uniform() {
+    // The grouped quantized projections this compares are AVX2-only.
+    if !cpu::features().avx2 {
+        return;
+    }
     let hidden = 512usize;
     let conv_dim = 512usize;
     let value_dim = 256usize;
@@ -2811,6 +2823,10 @@ fn deltanet_grouped_projections_match_serial_mixed_and_uniform() {
 
 #[test]
 fn fused_q_gate_grouped_qkv_matches_separate_matvecs() {
+    // The grouped quantized projections this compares are AVX2-only.
+    if !cpu::features().avx2 {
+        return;
+    }
     let hidden = 512usize;
     let head_dim = 64usize;
     let q_dim = 256usize;
