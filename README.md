@@ -58,6 +58,37 @@ mantle run LFM3-1.7B-Looped --loops 3 "Name three primary colours."
 mantle run Inkling-2-Mini --temp 0 --system "You are a helpful assistant." "Name three primary colours."
 ```
 
+### Example output
+
+Running [`Qwen4-35B-A3B.nq4-32-q8-plenq4.mcf`](https://huggingface.co/samcharles93/Qwen4-35B-A3B-MCF) (33.35 GiB) on an RTX 3050 (4 GiB VRAM) + Core i5-12500H laptop (64 GiB RAM) with `mantle 1.1.0`:
+
+```text
+$ mantle run -m ./Qwen4-35B-A3B.nq4-32-q8-plenq4.mcf -p "This is just a test to determine the current state of the application"
+context 34.8k of 1048.6k tokens fits in free VRAM; -c sets it
+The user has sent a message that says "This is just a test to determine the current state of the application" — but there's no actual application, code, or context here. This appears to be the start of a conversation with no prior context.
+
+I should respond helpfully and ask what they'd like me to do or check. There's no system prompt indicating I'm embedded in some app. So this is just a user message claiming it's a test.
+
+The most useful response: acknowledge, note that there's nothing here yet for me to inspect, and ask what they want tested/checked — maybe offer suggestions about what I can help with (e.g., if they're testing an integration, they could paste logs, code, etc.). Keep it brief.
+  ✓ thought · 157 tok · 10.48s
+
+Got it — though from my side this looks like a fresh conversation with no prior context: no files, code, logs, or system information has come through yet.
+
+A few possibilities for what you might be doing:
+
+- **Testing whether I'm connected/responding:** I am — messages are coming through fine.
+- **Checking if some integration is passing data along (files, tool output, etc.):** Nothing else arrived with your message, so if you expected attachments or context to appear, that pipeline may not be wired up.
+- **Wanting me to review something specific:** Paste the code, error messages, config, or describe what you'd like evaluated and I'll dig in.
+
+What would you like me to look at?
+
+──────────────────────────────────────────────────────────
+  prefill   20.1 tok/s           35 tok   1.74s to first token
+  generate  16.9 tok/s          310 tok  18.36s incl 157 think
+  wall                                            20.11s total
+  context               345 / 34816 tok
+```
+
 ## Serve
 
 Start an OpenAI-compatible HTTP server backed by local `.mcf` models:
