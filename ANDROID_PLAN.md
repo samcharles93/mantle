@@ -59,6 +59,35 @@ Greedy output parity (`--temp 0 --prompt "Hello"`) matched across all runs.
 
 \* *Note:* The dip from `7.56` to `5.95 tok/s` was traced to a per-block stack array store-to-load forwarding stall (`[u32; 4]` -> `vld1q_u32`) introduced in the intermediate `vpaddq_s32` refactor. That stall has since been removed in favor of a register-resident 8-block superblock loop (compile-verified; awaiting next on-device run).
 
+### Measured: ARM's own kernels on the same SoC
+
+KleidiAI v1.35.0, built for `aarch64-linux-android` with NDK r28c and run on the same
+Pixel 9 Pro XL, single thread, `N=2048 K=2048`, 32-element 4-bit blocks, `f32` accumulate.
+GOPS is `2*M*N*K / t`, so both kernels do the same work per call.
+
+| M | `qai8dxp4x8_qsi4c32p4x8_16x4x32_neon_i8mm` | `qai8dxp4x4_qsi4c32p4x4_16x4_neon_dotprod` | i8mm / dotprod |
+| ---: | ---: | ---: | ---: |
+| 1 | 65.2 GOPS | 46.4 GOPS | 1.41x |
+| 8 | 259.1 GOPS | 191.1 GOPS | 1.36x |
+| 128 | 311.1 GOPS | 229.8 GOPS | 1.35x |
+
+Three things follow from this table:
+
+- `smmla` is worth about **1.35x over an equally tiled `sdot` kernel on a Tensor G4**, at
+  every M including decode. The M=1 loss reported for Apple M2 does not reproduce here.
+- **The ceiling for this SoC is about 311 GOPS** on a pure 4-bit GEMM of prefill shape,
+  single-threaded, at 1.95 GHz.
+- Mantle's end-to-end `k4` prefill runs at about `19 prompt tok/s`, which is
+  `2 * 1.7e9 * 19` = `65 GOPS` across four cores. The GEMM therefore runs roughly **5x
+  below what the same hardware does with ARM's kernel on one core**, which puts the
+  per-block scalar fold and the nibble unpack, not the dot instruction, at the centre of
+  any prefill work.
+
+The ranking that follows: register tiling is worth more than the instruction
+(`arm-quant-gemm` measures 3.0x for tiling `sdot` against 1.1x for swapping in `smmla`),
+and KleidiAI's `qsi4c32p` packing with its per-32-block integer fold is the shape to copy
+before writing another hand-rolled tile.
+
 ### Key Takeaways from `MANTLE_PROFILE=1` (Pixel 9 Pro XL)
 - **Memory footprint:** `65–73 MiB RSS` for a `906.4 MiB` `.k4.mcf` model confirms `mmap` streaming keeps RAM pressure minimal on mobile.
 - **Auto big-core pinning:** Bare `mantle` (`5.74 gen / 9.05 prompt`) matched `taskset f0` (`5.79 gen / 9.36 prompt`) within 1%.
@@ -72,7 +101,9 @@ Greedy output parity (`--temp 0 --prompt "Hello"`) matched across all runs.
    - prompt prefill at 128 and 512 tokens, not just short prompts,
    - `k4_matvec` through `vulkan/` against the CPU path on the same device, including a bit-for-bit comparison with the aarch64 CPU fold,
    - the `add_scaled` fix and NEON RoPE, which change no measured path in the table above.
-2. **`i8mm` prefill GEMM, deferred until (1) exists.** `smmla` gives a 2x8 by 8x2 tile, so the current one-row-at-a-time tile4 loop would spend as many instructions interleaving activations as it saves on dots. The version worth building processes a strip of eight rows against four tokens, which amortises the activation operands over four row pairs and lands near 1.3x on the dot instructions alone. That is a rewrite of `k4_tile4_dotprod`, not a swap of the inner instruction, and it should be ranked against prefill measurements first. Note that `vmmlaq_s32` is still unstable in Rust, so the instruction has to come from inline `asm!`.
+2. **`i8mm` prefill GEMM: written, awaiting the device numbers in (1).**
+   `k4_strip8_tile4_i8mm` processes eight weight rows against four tokens: one `smmla` carries two rows by two tokens, so the eight activation operands a block builds feed four row pairs instead of one row. Rows past a strip of eight fall back to `k4_tile4_dotprod`, and the block and superblock fold order is unchanged, so the tile is bit-identical to it. It runs only where `i8mm` is detected. `vmmlaq_s32` is still unstable in Rust, so the instruction comes from inline `asm!`.
+   Measured against the dotprod tile it replaces, the instruction count per block drops from about 27 (four tokens, one row) to about 100 for eight rows against four tokens, roughly a 2x reduction on the dot work, but that is a static count and not a measurement. What is still unknown is whether the 16 live vector accumulators (8 per row-pair set) survive register allocation without spilling on a 32-register file, and whether Mali's `smmla` sustains the throughput its issue rate implies.
 3. **Remaining `aarch64` CPU kernels:**
    - `ops/src/attn/simd.rs`: NEON + `fp16` GQA decode attention for long contexts. Every kernel there documents which results must stay bit-identical, so the group forms need the same care.
    - `kernels/src/quant.rs`: NEON/`dotprod` unpack for `k6`, `gq4`, `nq4` and `tq`. Worth doing when a model in one of those formats is the target; no `k6` model exists in the local corpus to measure it against.
