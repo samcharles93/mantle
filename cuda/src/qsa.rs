@@ -1184,13 +1184,14 @@ mod tests {
         let d_inv = cuda.alloc_from_f64(&inv_freq).expect("inv");
 
         for &rope_half in &[0usize, head_dim / 2] {
+            let zero_blocks = vec![0.0f32; max_blocks * head_dim];
             let ref_tail = cuda.alloc_f32(ratio * head_dim).expect("rtail");
-            let ref_blocks = cuda.alloc_f32(max_blocks * head_dim).expect("rblk");
+            let ref_blocks = cuda.alloc_from(&zero_blocks).expect("rblk");
             let mut d_avg = cuda.alloc_f32(head_dim).expect("avg");
             let mut d_knormed = cuda.alloc_f32(head_dim).expect("knorm");
 
             let mut dev_tail = cuda.alloc_f32(ratio * head_dim).expect("dtail");
-            let mut dev_blocks = cuda.alloc_f32(max_blocks * head_dim).expect("dblk");
+            let mut dev_blocks = cuda.alloc_from(&zero_blocks).expect("dblk");
 
             for pos in 0..steps {
                 let row: Vec<f32> = (0..qk_stride)

@@ -765,3 +765,7 @@ Consequences: `scripts/check_layering.py` stays unchanged, `mcf` / `kernels` /
 `ops` / `engine` / `cuda` remain completely free of async runtime dependencies,
 and `axum::response::Sse` drops response streams immediately on client
 disconnect so cancellation propagates reliably without polling.
+
+## Notes
+
+- **2026-12-12 — No THP weight repacking:** `perf stat` across dense (2G–15G BF16) and MoE (8.8G–33G) models on Linux 7.3 showed dTLB page walks cost <0.75% of P-core cycles (<0.4% E-core), so eager THP repacking of `mmap`'d weights is skipped.

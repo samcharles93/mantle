@@ -526,9 +526,11 @@ impl Cuda {
     }
 
     pub(crate) fn begin_graph_capture(&self) -> Result<(), CudaError> {
-        // SAFETY: `self.stream` is live; mode 0 is the runtime's global capture mode.
+        // SAFETY: `self.stream` is live; mode 1 is `cudaStreamCaptureModeThreadLocal`
+        // so unrelated threads in the same process (e.g. parallel tests) are not
+        // rejected with `cudaErrorStreamCaptureUnsupported` while this thread captures.
         check(
-            unsafe { ffi::cudaStreamBeginCapture(self.stream, 0) },
+            unsafe { ffi::cudaStreamBeginCapture(self.stream, 1) },
             "cudaStreamBeginCapture",
         )
     }
