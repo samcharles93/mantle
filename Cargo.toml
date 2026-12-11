@@ -4,7 +4,7 @@ exclude = ["cuda", "vulkan"]
 members = ["app", "audio", "decoding", "engine", "kernels", "mcf", "model", "ops", "testkit", "tokenizer"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 license = "MIT"
 

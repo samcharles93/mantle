@@ -702,7 +702,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mantle-app"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "axum",
  "clap",
@@ -728,14 +728,14 @@ dependencies = [
 
 [[package]]
 name = "mantle-audio"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "mantle-cuda"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "human-repr",
  "mantle-engine",
@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "mantle-decoding"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "mantle-ops",
  "serde",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "mantle-engine"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "mantle-audio",
  "mantle-decoding",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "mantle-kernels"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "mantle-testkit",
  "mcf",
@@ -781,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "mantle-model"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "mantle-testkit",
  "serde",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "mantle-ops"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "jpeg-decoder",
  "mantle-model",
@@ -801,11 +801,11 @@ dependencies = [
 
 [[package]]
 name = "mantle-testkit"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "mantle-tokenizer"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "mantle-testkit",
  "mcf",
@@ -822,7 +822,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mcf"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",
