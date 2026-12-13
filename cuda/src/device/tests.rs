@@ -2168,7 +2168,8 @@ fn cuda_sync_free_mtp_matches_plain_greedy_and_runs_stochastic() {
 /// can never pick a padding row.
 #[test]
 fn batched_prefill_trims_logits_to_the_unpadded_vocab() {
-    let mut inst = minimal_supported_instance();
+    // Batched prefill needs a KV row that fills whole 32-element blocks.
+    let mut inst = supported_instance_with_heads(4, 2, 16);
     let keep = inst.config.vocab_size - 3;
     inst.config.unpadded_vocab_size = keep;
     let Ok(cuda) = Cuda::new() else {
@@ -2191,7 +2192,8 @@ fn batched_prefill_trims_logits_to_the_unpadded_vocab() {
     let prefilled = device.prefill(&prompt).expect("prefill");
     assert!(
         device.last_prefill().batched,
-        "prompt took the batched path"
+        "prompt took the batched path: {:?}",
+        device.last_prefill().fallback_reason
     );
     assert_eq!(
         prefilled.len(),
