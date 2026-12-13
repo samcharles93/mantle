@@ -89,7 +89,7 @@ use streams::{
 };
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -561,6 +561,44 @@ struct DeltaNetGraphKey {
     ready: Option<usize>,
 }
 
+/// Captured graphs keyed by `K`, evicting the oldest capture when full.
+///
+/// Dropping one entry rather than the whole map keeps the live keys cached:
+/// segment keys change as attention chunk counts grow with the position, so
+/// the oldest captures are the ones no longer replayed.
+struct BoundedGraphs<K, V = CudaGraphExec> {
+    execs: HashMap<K, V>,
+    order: VecDeque<K>,
+    cap: usize,
+}
+
+impl<K: Clone + Eq + std::hash::Hash, V> BoundedGraphs<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            execs: HashMap::new(),
+            order: VecDeque::new(),
+            cap,
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.execs.get(key)
+    }
+
+    fn insert(&mut self, key: K, exec: V) {
+        if !self.execs.contains_key(&key) {
+            while self.execs.len() >= self.cap {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.execs.remove(&oldest);
+            }
+            self.order.push_back(key.clone());
+        }
+        self.execs.insert(key, exec);
+    }
+}
+
 pub(super) struct GraphCache {
     enabled: bool,
     execs: HashMap<FfnGraphKey, CudaGraphExec>,
@@ -570,9 +608,9 @@ pub(super) struct GraphCache {
     token_execs: Vec<(TokenGraphKey, CudaGraphExec)>,
     segment_enabled: bool,
     segment_warmed: HashSet<(usize, usize)>,
-    segment_execs: HashMap<SegmentGraphKey, CudaGraphExec>,
+    segment_execs: BoundedGraphs<SegmentGraphKey>,
     deltanet_warmed: HashSet<usize>,
-    deltanet_execs: HashMap<DeltaNetGraphKey, CudaGraphExec>,
+    deltanet_execs: BoundedGraphs<DeltaNetGraphKey>,
     stats: GraphStats,
 }
 
@@ -587,9 +625,9 @@ impl GraphCache {
             token_execs: Vec::new(),
             segment_enabled: enabled,
             segment_warmed: HashSet::new(),
-            segment_execs: HashMap::new(),
+            segment_execs: BoundedGraphs::new(SEGMENT_GRAPH_CAP),
             deltanet_warmed: HashSet::new(),
-            deltanet_execs: HashMap::new(),
+            deltanet_execs: BoundedGraphs::new(DELTANET_GRAPH_CAP),
             stats: GraphStats::default(),
         }
     }
@@ -614,12 +652,7 @@ impl GraphCache {
             key,
             &mut self.deltanet_execs,
             |execs, key| execs.get(key),
-            |execs, key, exec| {
-                if execs.len() >= DELTANET_GRAPH_CAP {
-                    execs.clear();
-                }
-                execs.insert(key, exec);
-            },
+            |execs, key, exec| execs.insert(key, exec),
             &mut self.stats,
             cuda,
             "deltanet",
@@ -681,12 +714,7 @@ impl GraphCache {
             key,
             &mut self.segment_execs,
             |execs, key| execs.get(key),
-            |execs, key, exec| {
-                if execs.len() >= SEGMENT_GRAPH_CAP {
-                    execs.clear();
-                }
-                execs.insert(key, exec);
-            },
+            |execs, key, exec| execs.insert(key, exec),
             &mut self.stats,
             cuda,
             "segment",
@@ -2641,80 +2669,6 @@ fn moe_kv_reserve(
                 .saturating_add(64 << 20)
                 .saturating_add(AUTO_MOE_DRIVER_OVERHEAD),
         )
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn plan_moe_placement(
-    instance: &Instance,
-    placement: MoePlacement,
-    kv_type: DeviceKvType,
-    loop_passes: usize,
-    budget: usize,
-    scratch_bytes: usize,
-    has_fit_context: bool,
-    custom_budget: bool,
-    floor_context: usize,
-    requested: usize,
-) -> Result<Vec<bool>, DeviceError> {
-    let n = instance.layers.len();
-    match placement {
-        MoePlacement::HostOnly => Ok(vec![false; n]),
-        MoePlacement::DeviceOnly => Ok(instance.layers.iter().map(|l| l.moe.is_some()).collect()),
-        MoePlacement::Auto => {
-            let mut on_device = vec![false; n];
-            let no_shared = vec![false; n];
-            let base_matrices = planned_weight_bytes_with(instance, false, &on_device, &no_shared)?;
-            let (base_aux, _) = planned_aux_bytes(instance, &on_device, &no_shared, loop_passes)?;
-            let kv_reserve = moe_kv_reserve(
-                instance,
-                kv_type,
-                loop_passes,
-                has_fit_context,
-                custom_budget,
-                floor_context,
-                requested,
-            )?;
-            let mut running = base_matrices
-                .saturating_add(base_aux)
-                .saturating_add(scratch_bytes)
-                .saturating_add(kv_reserve);
-            let hidden = instance.config.embedding_length;
-            let is_looped = looped::is_block_residual_model(instance);
-            let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
-            for (index, layer) in instance.layers.iter().enumerate() {
-                let Some(moe) = &layer.moe else {
-                    continue;
-                };
-                if !supports_device_moe(moe, hidden) {
-                    continue;
-                }
-                let visits = if is_looped && loop_passes > 1 {
-                    looped::layer_visit_count(instance, index, loop_passes)
-                } else {
-                    1
-                };
-                let footprint = planned_device_moe_footprint(moe, hidden)?;
-                candidates.push((index, visits, footprint));
-            }
-            // Rank by descending heat density (visits / footprint), breaking ties
-            // by lower layer index so looped layers and compact expert layers win
-            // per byte of VRAM.
-            candidates.sort_by(|&(a_idx, a_visits, a_fp), &(b_idx, b_visits, b_fp)| {
-                (a_visits as u128 * b_fp as u128)
-                    .cmp(&(b_visits as u128 * a_fp as u128))
-                    .reverse()
-                    .then_with(|| a_idx.cmp(&b_idx))
-            });
-            for (index, _, footprint) in candidates {
-                if running.saturating_add(footprint) <= budget {
-                    on_device[index] = true;
-                    running = running.saturating_add(footprint);
-                }
-            }
-            Ok(on_device)
-        }
     }
 }
 
@@ -4752,6 +4706,16 @@ impl DeviceModel {
         Ok(pos)
     }
 
+    /// Moves back to `pos` when the KV rows before it are still intact.
+    ///
+    /// Checkpoints past `pos` belong to the abandoned continuation. Keeping
+    /// them would let a later rewind, once a ring cache has wrapped, restore
+    /// ring KV from that continuation instead of the current one.
+    fn rewind_kv_only(&mut self, pos: usize) {
+        self.pos = pos;
+        self.checkpoints.retain(|c| c.pos <= pos);
+    }
+
     /// Rewinds to the highest valid state at or before `pos`, restoring a saved
     /// checkpoint when recurrent, QSA, looped, MTP, or wrapped ring-KV state
     /// prevents arbitrary-position rewind.
@@ -4760,7 +4724,7 @@ impl DeviceModel {
             return None;
         }
         if !self.has_non_kv_state() && !self.has_wrapped_cache() {
-            self.pos = pos;
+            self.rewind_kv_only(pos);
             return Some(pos);
         }
         let idx = self.checkpoints.iter().rposition(|c| c.pos <= pos)?;
@@ -4781,7 +4745,7 @@ impl DeviceModel {
             return false;
         }
         if !self.has_non_kv_state() && !self.has_wrapped_cache() {
-            self.pos = pos;
+            self.rewind_kv_only(pos);
             return true;
         }
         let Some(idx) = self.checkpoints.iter().rposition(|c| c.pos == pos) else {
@@ -8383,6 +8347,15 @@ fn validate_supported(
         if layer.gemma4_moe.is_some() {
             return Err(what("Gemma 4 MoE block"));
         }
+        // The rounded FFN block (BF16 activation rounding, per-layer inputs,
+        // layer scale) runs the dense FFN only.
+        if layer.moe.is_some()
+            && (layer.round_activations_bf16
+                || layer.gemma4_ple.is_some()
+                || layer.layer_scale != 1.0)
+        {
+            return Err(what("BF16-rounded FFN block with a routed FFN"));
+        }
         if !is_block {
             if layer.block_residual.is_some() {
                 return Err(what("block-attention residual"));
@@ -8653,6 +8626,18 @@ fn validate_supported(
         return Err(shape(
             instance.embeddings.name(),
             "embedding width differs from hidden size",
+        ));
+    }
+    // Tokens are range-checked against the vocabulary only, and the
+    // graph-captured gather reads its row from device memory unchecked.
+    if instance.embeddings.rows() < config.vocab_size {
+        return Err(shape(
+            instance.embeddings.name(),
+            format!(
+                "embedding has {} rows, vocab is {}",
+                instance.embeddings.rows(),
+                config.vocab_size
+            ),
         ));
     }
     require_device_weight(&instance.output, "output projection")?;
@@ -10178,7 +10163,10 @@ fn upload_layer(
     };
     // Gemma 4 BF16 rounding: the block rounds activations to BF16 when
     // it has a per-layer input, an MoE block, or a non-unit layer scale.
-    let gemma4_round = ple.is_some() || layer.gemma4_moe.is_some() || layer.layer_scale != 1.0;
+    let gemma4_round = layer.round_activations_bf16
+        || ple.is_some()
+        || layer.gemma4_moe.is_some()
+        || layer.layer_scale != 1.0;
     let residual = match &layer.residual {
         Residual::Single {
             attn_norm,
@@ -10535,8 +10523,8 @@ mod tests {
     use mcf::DType as ModelDType;
 
     use super::{
-        Cuda, DeviceError, DeviceKvType, DeviceModel, DeviceOptions, MoePlacement, TableFormat,
-        dims_of, graphs_env_enabled, plan_moe_placement, planned_aux_bytes,
+        BoundedGraphs, Cuda, DeviceError, DeviceKvType, DeviceModel, DeviceOptions, MoePlacement,
+        TableFormat, dims_of, graphs_env_enabled, plan_all_moe_residency, planned_aux_bytes,
         planned_device_moe_footprint, planned_kv_bytes, planned_kv_footprint, planned_weight_bytes,
         planned_weight_bytes_with, scratch_bytes, validate_supported,
     };
@@ -10978,6 +10966,117 @@ mod tests {
                 label,
             );
         }
+    }
+
+    #[test]
+    fn bounded_graphs_evict_the_oldest_capture_only() {
+        let mut graphs: BoundedGraphs<u32, u32> = BoundedGraphs::new(3);
+        for key in 0..3 {
+            graphs.insert(key, key * 10);
+        }
+        // Replacing a cached key keeps its place and evicts nothing.
+        graphs.insert(1, 11);
+        assert_eq!(graphs.execs.len(), 3);
+        graphs.insert(3, 30);
+        graphs.insert(4, 40);
+        let mut kept: Vec<_> = graphs.execs.iter().map(|(&k, &v)| (k, v)).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, [(2, 20), (3, 30), (4, 40)]);
+        assert_eq!(graphs.order, [2, 3, 4]);
+    }
+
+    #[test]
+    fn embedding_shorter_than_the_vocab_is_refused() {
+        let instance = minimal_supported_instance();
+        validate_supported(&instance, DeviceKvType::F16, MoePlacement::DeviceOnly, 1)
+            .expect("full-height embedding validates");
+        let mut short = minimal_supported_instance();
+        let (vocab, hidden) = (short.config.vocab_size, short.config.embedding_length);
+        short.embeddings = zero_weight("embed_tokens", vocab - 1, hidden);
+        match validate_supported(&short, DeviceKvType::F16, MoePlacement::DeviceOnly, 1) {
+            Err(DeviceError::Shape { message, .. }) => {
+                assert!(message.contains("rows, vocab is"), "{message}");
+            }
+            other => panic!("expected a shape refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rounded_ffn_block_with_a_routed_ffn_is_refused() {
+        let with_moe = || {
+            let mut instance = minimal_supported_instance();
+            let hidden = instance.config.embedding_length;
+            instance.layers[0].moe = Some(synthetic_moe_layer(hidden, 8, 8, false, false));
+            instance
+        };
+        validate_supported(&with_moe(), DeviceKvType::F16, MoePlacement::HostOnly, 1)
+            .expect("a routed layer without the rounded block validates");
+        let mut rounded = with_moe();
+        rounded.layers[0].round_activations_bf16 = true;
+        let mut scaled = with_moe();
+        scaled.layers[0].layer_scale = 0.5;
+        for (label, instance) in [("bf16 rounding", rounded), ("layer scale", scaled)] {
+            match validate_supported(&instance, DeviceKvType::F16, MoePlacement::HostOnly, 1) {
+                Err(DeviceError::Unsupported(message)) => {
+                    assert!(message.contains("routed FFN"), "{label}: {message}");
+                }
+                other => panic!("{label}: expected a refusal, got {other:?}"),
+            }
+        }
+    }
+
+    /// A rewind that needs no checkpoint must drop the checkpoints after it.
+    /// Otherwise, once the ring cache wraps, `rewind_to` restores ring KV saved
+    /// on the abandoned continuation.
+    #[test]
+    fn kv_only_rewind_drops_checkpoints_of_the_abandoned_continuation() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("skip: no CUDA device");
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let window = 4;
+        let sliding = || {
+            let mut instance = minimal_supported_instance();
+            let layer = &mut instance.layers[0];
+            layer.attn_type = "sliding_attention".to_string();
+            layer.attn_window = window;
+            layer.attn_cache = AttnCache::new(KvDtype::F16, layer.kv_stride(), window);
+            instance
+        };
+        let instance = sliding();
+        let opts = DeviceOptions {
+            max_context: instance.max_context,
+            ..DeviceOptions::default()
+        };
+        let mut model = DeviceModel::from_instance(cuda, instance, &opts).expect("device model");
+        assert!(model.needs_checkpoint(), "a ring cache needs checkpoints");
+        let feed = |model: &mut DeviceModel, n: u32| {
+            for token in 0..n {
+                model.forward_token(token + 1).expect("forward");
+            }
+        };
+
+        // Without the KV-only rewind, the wrapped cache restores the checkpoint.
+        feed(&mut model, 3);
+        model.checkpoint().expect("checkpoint");
+        feed(&mut model, 3);
+        assert_eq!(model.rewind_to(window), Some(3), "the check cannot tell");
+
+        model.reset().expect("reset");
+        feed(&mut model, 3);
+        model.checkpoint().expect("checkpoint");
+        assert_eq!(
+            model.rewind_to(1),
+            Some(1),
+            "unwrapped rewinds need no checkpoint"
+        );
+        feed(&mut model, 5);
+        assert_eq!(
+            model.rewind_to(window),
+            None,
+            "the checkpoint at 3 belongs to the abandoned continuation"
+        );
     }
 
     /// The Gemma 4 per-layer block fields the device path now runs: a GELU
@@ -11743,7 +11842,7 @@ mod tests {
         .expect("moe1");
         let budget = base + kv + moe0 + moe1;
 
-        let placed = plan_moe_placement(
+        let placed = plan_all_moe_residency(
             &instance,
             MoePlacement::Auto,
             DeviceKvType::F16,
@@ -11755,7 +11854,8 @@ mod tests {
             64,
             64,
         )
-        .expect("plan placement");
+        .expect("plan placement")
+        .0;
         assert!(placed[loop_start], "first looped layer must go on device");
         assert!(
             placed[loop_start + 1],
@@ -11818,7 +11918,7 @@ mod tests {
 
         // Case 1: budget fits either one 3x looped layer or the 1x compact layer, not both.
         // Heat density must pick the 3x looped layer even though it is larger.
-        let one_looped = plan_moe_placement(
+        let one_looped = plan_all_moe_residency(
             &instance,
             MoePlacement::Auto,
             DeviceKvType::F16,
@@ -11830,7 +11930,8 @@ mod tests {
             64,
             64,
         )
-        .expect("plan one looped");
+        .expect("plan one looped")
+        .0;
         assert!(
             one_looped[loop_start],
             "3x looped layer must outrank 1x compact layer"
@@ -11849,7 +11950,7 @@ mod tests {
                     .expect("looped fp")
             })
             .sum();
-        let with_compact = plan_moe_placement(
+        let with_compact = plan_all_moe_residency(
             &instance,
             MoePlacement::Auto,
             DeviceKvType::F16,
@@ -11861,7 +11962,8 @@ mod tests {
             64,
             64,
         )
-        .expect("plan with compact");
+        .expect("plan with compact")
+        .0;
         for (idx, &on_dev) in with_compact
             .iter()
             .enumerate()
@@ -11921,7 +12023,7 @@ mod tests {
 
         // Budget that only covers floor KV + 1 MoE must place 0 MoE layers when
         // fitting against real VRAM, protecting the 16k working context.
-        let starved = plan_moe_placement(
+        let starved = plan_all_moe_residency(
             &instance,
             MoePlacement::Auto,
             DeviceKvType::F16,
@@ -11933,7 +12035,8 @@ mod tests {
             floor,
             requested,
         )
-        .expect("plan starved");
+        .expect("plan starved")
+        .0;
         assert!(
             starved.iter().all(|&on_dev| !on_dev),
             "must not starve working-context KV reserve down to 256 tokens"
@@ -11941,7 +12044,7 @@ mod tests {
 
         // Budget covering working (16k) KV + 1 MoE places the hottest layer without
         // reserving the full 512k requested context.
-        let fitted = plan_moe_placement(
+        let fitted = plan_all_moe_residency(
             &instance,
             MoePlacement::Auto,
             DeviceKvType::F16,
@@ -11953,7 +12056,8 @@ mod tests {
             floor,
             requested,
         )
-        .expect("plan fitted");
+        .expect("plan fitted")
+        .0;
         assert_eq!(fitted.iter().filter(|&&on_dev| on_dev).count(), 1);
         assert!(fitted[loop_start]);
 
@@ -11963,7 +12067,7 @@ mod tests {
             planned_kv_footprint(&instance, DeviceKvType::F16, higher_floor, loop_passes)
                 .expect("higher floor");
         assert!(kv_higher > kv_working);
-        let respects_floor = plan_moe_placement(
+        let respects_floor = plan_all_moe_residency(
             &instance,
             MoePlacement::Auto,
             DeviceKvType::F16,
@@ -11975,7 +12079,8 @@ mod tests {
             higher_floor,
             requested,
         )
-        .expect("plan higher floor");
+        .expect("plan higher floor")
+        .0;
         assert!(
             respects_floor.iter().all(|&on_dev| !on_dev),
             "floor above 16k must still be reserved"
@@ -11984,7 +12089,7 @@ mod tests {
         // Explicit custom_budget keeps exact floor_context reserve.
         let kv_floor_exact =
             planned_kv_bytes(&instance, DeviceKvType::F16, floor, loop_passes).expect("exact");
-        let explicit = plan_moe_placement(
+        let explicit = plan_all_moe_residency(
             &instance,
             MoePlacement::Auto,
             DeviceKvType::F16,
@@ -11996,7 +12101,8 @@ mod tests {
             floor,
             requested,
         )
-        .expect("plan explicit budget");
+        .expect("plan explicit budget")
+        .0;
         assert_eq!(explicit.iter().filter(|&&on_dev| on_dev).count(), 1);
         assert!(explicit[loop_start]);
     }
