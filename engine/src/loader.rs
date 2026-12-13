@@ -2639,7 +2639,7 @@ fn load_layer(
     let mut layer_scale = 1.0f32;
     let mut layer_scalar = None;
     let mut per_layer_input = None;
-    let gemma4_moe = None;
+    let parallel_moe = None;
     if spec.name == "gemma4" {
         round_activations_bf16 = true;
         if let Some(name_fn) = &names.layer_scalar {
@@ -2730,7 +2730,7 @@ fn load_layer(
     layer.layer_scalar = layer_scalar;
     layer.round_activations_bf16 = round_activations_bf16;
     layer.per_layer_input = per_layer_input;
-    layer.gemma4_moe = gemma4_moe;
+    layer.parallel_moe = parallel_moe;
     layer.attn_q_norm = attn_q_norm;
     layer.attn_k_norm = attn_k_norm;
     layer.wq = Some(wq);
@@ -2794,7 +2794,7 @@ fn blank_layer(
         ffn_activation: cfg.hidden_activation.clone(),
         round_activations_bf16: false,
         per_layer_input: None,
-        gemma4_moe: None,
+        parallel_moe: None,
         residual,
         post_attn_norm,
         post_ffn_norm,

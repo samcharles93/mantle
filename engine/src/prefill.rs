@@ -258,7 +258,7 @@ fn batch_layer_ineligible(instance: &Instance, index: usize, ffn_width: usize) -
             "bf16 activation rounding runs the exact token-by-token path",
         ));
     }
-    if layer.per_layer_input.is_some() || layer.gemma4_moe.is_some() {
+    if layer.per_layer_input.is_some() || layer.parallel_moe.is_some() {
         return Some(why("per-layer or gemma4 MoE block"));
     }
     if layer.layer_scale != 1.0 {
@@ -882,7 +882,7 @@ fn non_causal_ineligible(instance: &Instance) -> Option<String> {
         if layer.moe.is_some() {
             return Some(why("mixture-of-experts FFN in a non-causal block"));
         }
-        if layer.per_layer_input.is_some() || layer.gemma4_moe.is_some() {
+        if layer.per_layer_input.is_some() || layer.parallel_moe.is_some() {
             return Some(why("gemma4 block in a non-causal block"));
         }
         if layer.attn_gate.is_some() || layer.fused_q_gate {
@@ -2621,7 +2621,7 @@ mod tests {
             ffn_activation: String::new(),
             round_activations_bf16: false,
             per_layer_input: None,
-            gemma4_moe: None,
+            parallel_moe: None,
             residual: Residual::Single {
                 attn_norm: norm_vec("attn_norm"),
                 ffn_norm: norm_vec("ffn_norm"),

@@ -876,23 +876,24 @@ pub struct PerLayerInputLayer {
     pub post_norm: LoadedVec,
 }
 
-/// One expert of a Gemma 4 MoE block. Unused by the E2B/E4B checkpoints, which
-/// set `enable_moe_block: false`; the loader rejects a checkpoint that enables
+/// One expert of a parallel MoE block. Gemma 4's E2B/E4B checkpoints set
+/// `enable_moe_block: false`; the loader rejects a checkpoint that enables
 /// the block rather than silently running the dense FFN.
-pub struct Gemma4MoEExpert {
+pub struct ParallelMoeExpert {
     pub gate_up: Weight,
     pub down: Weight,
 }
 
-/// A Gemma 4 MoE block (`core.Gemma4MoELayer`).
-pub struct Gemma4MoELayer {
+/// A routed MoE block that runs beside the layer's dense FFN, each with its
+/// own norms, and adds its output to it (Gemma 4's `enable_moe_block`).
+pub struct ParallelMoeLayer {
     pub router_proj: Weight,
     pub router_scale: Vec<f32>,
     pub router_per_expert_scale: Vec<f32>,
     pub pre_norm2: Vec<f32>,
     pub post_norm1: Vec<f32>,
     pub post_norm2: Vec<f32>,
-    pub experts: Vec<Gemma4MoEExpert>,
+    pub experts: Vec<ParallelMoeExpert>,
     pub top_k: usize,
     pub intermediate: usize,
     pub scalar_root_size: f32,
@@ -1115,10 +1116,10 @@ pub struct Layer {
     pub round_activations_bf16: bool,
     /// Per-layer input gate/projection, when the config declares one.
     pub per_layer_input: Option<PerLayerInputLayer>,
-    /// Gemma 4 MoE block, when `enable_moe_block` is set. The E2B/E4B
+    /// Parallel MoE block, when `enable_moe_block` is set. The E2B/E4B
     /// checkpoints leave it disabled, so this is `None` for every model in the
     /// corpus.
-    pub gemma4_moe: Option<Gemma4MoELayer>,
+    pub parallel_moe: Option<ParallelMoeLayer>,
 
     /// How the attention and FFN sublayers read and update the residual.
     pub residual: Residual,
@@ -1393,7 +1394,7 @@ impl Instance {
             if let Some(ple) = layer.per_layer_input.as_mut() {
                 fixed.extend([&mut ple.input_gate, &mut ple.projection]);
             }
-            if let Some(moe) = layer.gemma4_moe.as_mut() {
+            if let Some(moe) = layer.parallel_moe.as_mut() {
                 out.push(&mut moe.router_proj);
                 for expert in &mut moe.experts {
                     out.extend([&mut expert.gate_up, &mut expert.down]);

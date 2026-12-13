@@ -1615,7 +1615,7 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
                 "Mamba block on a recurrent layer",
             ));
         }
-        if layer.gemma4_moe.is_some() {
+        if layer.parallel_moe.is_some() {
             return Err(unsupported(
                 &label("layer"),
                 "gemma4 MoE block is not used by the text models in this unit",

@@ -152,7 +152,7 @@ fn supported_instance_with_heads(head_count: usize, head_kv: usize, head_dim: us
         ffn_activation: "silu".to_string(),
         round_activations_bf16: false,
         per_layer_input: None,
-        gemma4_moe: None,
+        parallel_moe: None,
         residual: mantle_engine::runtime::Residual::Single {
             attn_norm: ones_vec("layers.0.attn_norm", hidden),
             ffn_norm: ones_vec("layers.0.ffn_norm", hidden),

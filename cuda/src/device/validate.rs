@@ -166,7 +166,7 @@ pub(super) fn validate_supported(
         if layer.mamba.is_some() {
             return Err(what("Mamba block"));
         }
-        if layer.gemma4_moe.is_some() {
+        if layer.parallel_moe.is_some() {
             return Err(what("Gemma 4 MoE block"));
         }
         // The rounded FFN block (BF16 activation rounding, per-layer inputs,

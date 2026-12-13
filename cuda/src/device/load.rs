@@ -651,7 +651,7 @@ pub(super) fn upload_layer(
     // it has a per-layer input, an MoE block, or a non-unit layer scale.
     let round_bf16 = layer.round_activations_bf16
         || ple.is_some()
-        || layer.gemma4_moe.is_some()
+        || layer.parallel_moe.is_some()
         || layer.layer_scale != 1.0;
     let residual = match &layer.residual {
         Residual::Single {
