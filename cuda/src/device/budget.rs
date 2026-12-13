@@ -1,0 +1,660 @@
+//! Planned device bytes for weights, auxiliary buffers and KV caches.
+
+use super::*;
+
+pub(super) fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
+    let hidden = instance.config.embedding_length;
+    let vocab = instance.config.vocab_size;
+    let mut n_head = instance.head_count;
+    let mut max_ffn = 0usize;
+    let mut max_kv_stride = 0usize;
+    let mut max_q_dim = 0usize;
+    let mut max_fused_q_dim = 0usize;
+    let mut max_delta_key_dim = 0usize;
+    let mut max_delta_value_dim = 0usize;
+    let mut max_delta_conv_dim = 0usize;
+    let mut max_delta_value_heads = 0usize;
+    let mut max_gate_concat = 0usize;
+    let mut have_attention = false;
+    let mut has_v_norm = false;
+    let mut max_qsa_heads = 0usize;
+    let mut max_qsa_head_dim = 0usize;
+    let mut max_qsa_keep = 0usize;
+    let mut max_qsa_selected_len = 0usize;
+    let mut max_qsa_blocks = 0usize;
+    for (index, layer) in instance.layers.iter().enumerate() {
+        if layer.moe.is_none() {
+            let (ffn_up, _, _) = dense_ffn_weights(layer, index)?;
+            max_ffn = max_ffn.max(ffn_up.rows());
+        }
+        if let Some((head_dim, _)) = attention_shape(layer) {
+            have_attention = true;
+            let heads = layer_head_count(instance, layer);
+            n_head = n_head.max(heads);
+            let q_dim = heads * head_dim;
+            max_q_dim = max_q_dim.max(q_dim);
+            if layer.fused_q_gate {
+                max_fused_q_dim = max_fused_q_dim.max(2 * q_dim);
+            }
+            max_kv_stride = max_kv_stride.max(layer_kv_heads(instance, index) * head_dim);
+            has_v_norm |= layer.apply_v_norm;
+        }
+        if layer.controllers.is_some() {
+            max_gate_concat = max_gate_concat.max(2 * hidden);
+        }
+        if let Some(dn) = &layer.delta_net {
+            max_delta_key_dim = max_delta_key_dim.max(dn.key_dim);
+            max_delta_value_dim = max_delta_value_dim.max(dn.value_dim);
+            max_delta_conv_dim = max_delta_conv_dim.max(2 * dn.key_dim + dn.value_dim);
+            max_delta_value_heads = max_delta_value_heads.max(dn.num_value_heads);
+        }
+        if let Some(qsa) = &layer.qsa_indexer {
+            let keep = qsa.budget / qsa.compress_ratio;
+            max_qsa_heads = max_qsa_heads.max(qsa.heads);
+            max_qsa_head_dim = max_qsa_head_dim.max(qsa.head_dim);
+            max_qsa_keep = max_qsa_keep.max(keep);
+            max_qsa_selected_len = max_qsa_selected_len.max(qsa.budget + qsa.compress_ratio - 1);
+            max_qsa_blocks =
+                max_qsa_blocks.max((instance.max_context / qsa.compress_ratio).max(keep + 1));
+        }
+    }
+    if !have_attention {
+        return Err(unsupported("model has no attention layers"));
+    }
+    if instance.layers.is_empty() {
+        return Err(unsupported("model has no decoder layers"));
+    }
+    if max_ffn == 0 {
+        // Every layer is routed (MoE); keep dense FFN scratch non-empty.
+        max_ffn = 1;
+    }
+    let (ple_hidden, ple_layer_count) = match &instance.gemma4_per_layer {
+        Some(per_layer) => (per_layer.hidden_size, per_layer.layer_count),
+        None => (0, 0),
+    };
+    let (streams, max_stream_rank, max_ngram_embed) = stream_dims(instance);
+    Ok(Dims {
+        hidden,
+        vocab,
+        max_ffn,
+        head_count: n_head,
+        max_q_dim,
+        max_fused_q_dim,
+        max_kv_stride,
+        max_delta_key_dim,
+        max_delta_value_dim,
+        max_delta_conv_dim,
+        max_delta_value_heads,
+        ple_hidden,
+        ple_layer_count,
+        max_gate_concat,
+        has_v_norm,
+        streams,
+        max_stream_rank,
+        max_ngram_embed,
+        max_qsa_heads,
+        max_qsa_head_dim,
+        max_qsa_keep,
+        max_qsa_selected_len,
+        max_qsa_blocks,
+        max_context: instance.max_context,
+    })
+}
+
+#[cfg(test)]
+pub(super) fn planned_weight_bytes(instance: &Instance) -> Result<usize, DeviceError> {
+    let all_host = vec![false; instance.layers.len()];
+    planned_weight_bytes_with(instance, false, &all_host, &all_host)
+}
+
+/// Planned resident matrix bytes, plus the token embedding table when it is
+/// resident (a tied table adds nothing) and any on-device MoE shared experts.
+pub(super) fn planned_weight_bytes_with(
+    instance: &Instance,
+    resident_embedding: bool,
+    moe_on_device: &[bool],
+    shared_on_device: &[bool],
+) -> Result<usize, DeviceError> {
+    planned_weight_bytes_inner(
+        instance,
+        resident_embedding,
+        false,
+        moe_on_device,
+        shared_on_device,
+    )
+}
+
+pub(super) fn planned_weight_bytes_inner(
+    instance: &Instance,
+    resident_embedding: bool,
+    resident_markov_w1: bool,
+    moe_on_device: &[bool],
+    shared_on_device: &[bool],
+) -> Result<usize, DeviceError> {
+    let mut seen: HashMap<(usize, usize, u8), usize> = HashMap::new();
+    let mut total = 0usize;
+    account_weight(&instance.output, &mut seen, &mut total)?;
+    if resident_embedding {
+        account_weight(&instance.embeddings, &mut seen, &mut total)?;
+    }
+    for (index, layer) in instance.layers.iter().enumerate() {
+        // A shared-KV consumer never projects K or V, so neither weight is
+        // uploaded (see `upload_layer`).
+        let owns_kv = layer.shared_kv_source.is_none();
+        for weight in [
+            layer.wq.as_ref(),
+            layer.wo.as_ref(),
+            layer.wk.as_ref().filter(|_| owns_kv),
+            layer.wv.as_ref().filter(|_| owns_kv),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            account_weight(weight, &mut seen, &mut total)?;
+        }
+        if let Some(gate) = &layer.attn_gate {
+            account_weight(gate, &mut seen, &mut total)?;
+        }
+        if let Some(qsa) = &layer.qsa_indexer {
+            account_weight(&qsa.qk_proj, &mut seen, &mut total)?;
+        }
+        if let Some(conv) = &layer.short_conv {
+            account_weight(&conv.in_proj, &mut seen, &mut total)?;
+            account_weight(&conv.out_proj, &mut seen, &mut total)?;
+        }
+        if let Some(dn) = &layer.delta_net {
+            for weight in [
+                &dn.qkv_proj,
+                &dn.a_proj,
+                &dn.b_proj,
+                &dn.z_proj,
+                &dn.out_proj,
+            ] {
+                account_weight(weight, &mut seen, &mut total)?;
+            }
+        }
+        match &layer.moe {
+            None => {
+                let (ffn_up, ffn_gate, ffn_down) = dense_ffn_weights(layer, index)?;
+                account_weight(ffn_up, &mut seen, &mut total)?;
+                account_weight(ffn_gate, &mut seen, &mut total)?;
+                account_weight(ffn_down, &mut seen, &mut total)?;
+            }
+            Some(moe) if moe_on_device[index] || shared_on_device[index] => {
+                if let Some(shared) = &moe.shared {
+                    account_weight(&shared.up, &mut seen, &mut total)?;
+                    account_weight(&shared.gate, &mut seen, &mut total)?;
+                    account_weight(&shared.down, &mut seen, &mut total)?;
+                }
+            }
+            Some(_) => {}
+        }
+        if let Some(ple) = &layer.gemma4_ple {
+            account_weight(&ple.input_gate, &mut seen, &mut total)?;
+            account_weight(&ple.projection, &mut seen, &mut total)?;
+        }
+        if let Residual::Streams { attn, ffn } = &layer.residual {
+            account_mixer_weights(attn, &mut seen, &mut total)?;
+            account_mixer_weights(ffn, &mut seen, &mut total)?;
+        }
+        if let Some(ngram) = &layer.ngram_embed {
+            account_ngram_weights(ngram, &mut seen, &mut total)?;
+        }
+        looped::account_block_layer_weights(layer, &mut seen, &mut total)?;
+    }
+    if let Some(per_layer) = &instance.gemma4_per_layer {
+        account_weight(&per_layer.projection, &mut seen, &mut total)?;
+    }
+    if let HeadInput::Streams(head) = &instance.head_input {
+        account_mixer_weights(head, &mut seen, &mut total)?;
+    }
+    if let Some(mtp_w) = instance.inkling_mtp.as_deref() {
+        mtp::account_mtp_matrices(mtp_w, resident_markov_w1, &mut seen, &mut total)?;
+    }
+    Ok(total)
+}
+
+pub(super) fn account_weight(
+    weight: &Weight,
+    seen: &mut HashMap<(usize, usize, u8), usize>,
+    total: &mut usize,
+) -> Result<(), DeviceError> {
+    let (key, bytes) = match weight {
+        Weight::Dense { mat, .. } => {
+            let layout = match mat.dtype {
+                ModelDType::BF16 => ResidentLayout::DenseBf16,
+                ModelDType::F32 => ResidentLayout::DenseF32,
+                other => {
+                    return Err(unsupported(format!(
+                        "{}: dense dtype {other} is not BF16 or F32",
+                        weight.name()
+                    )));
+                }
+            };
+            let elems = mat
+                .rows
+                .checked_mul(mat.stride)
+                .ok_or_else(|| shape(weight.name(), "resident size overflows usize"))?;
+            let bytes = elems
+                .checked_mul(match layout {
+                    ResidentLayout::DenseBf16 => 2,
+                    _ => 4,
+                })
+                .ok_or_else(|| shape(weight.name(), "resident size overflows usize"))?;
+            (
+                (mat.raw().as_ptr() as usize, mat.raw().len(), layout.tag()),
+                bytes,
+            )
+        }
+        Weight::Quant { mat, cache, .. } => {
+            let layout = ResidentLayout::CachedInt8 {
+                blocks_per_row: cache.blocks_per_row,
+            };
+            let bytes = cache
+                .q
+                .len()
+                .checked_add(
+                    cache
+                        .scales
+                        .len()
+                        .checked_mul(4)
+                        .ok_or_else(|| quant_error(weight.name(), "scale size overflows"))?,
+                )
+                .ok_or_else(|| quant_error(weight.name(), "resident size overflows"))?;
+            (
+                (mat.raw().as_ptr() as usize, mat.raw().len(), layout.tag()),
+                bytes,
+            )
+        }
+        Weight::Packed4 { mat, .. } | Weight::QuantRaw { mat, .. } => {
+            let (layout, bytes) = raw_quant_residency(weight, mat)?;
+            (
+                (mat.raw().as_ptr() as usize, mat.raw().len(), layout.tag()),
+                bytes,
+            )
+        }
+    };
+    if seen.contains_key(&key) {
+        return Ok(());
+    }
+    seen.insert(key, bytes);
+    *total = total
+        .checked_add(bytes)
+        .ok_or_else(|| shape("residency", "resident size overflows usize"))?;
+    Ok(())
+}
+
+/// Norms, biases, replicated head norms, RoPE tables, conv kernels and conv
+/// state: the resident f32 vectors that are not matrix-shaped. Returns
+/// `(bytes, tensor count)` in the same shape the upload path allocates.
+pub(super) fn planned_aux_bytes(
+    instance: &Instance,
+    moe_on_device: &[bool],
+    shared_on_device: &[bool],
+    loop_passes: usize,
+) -> Result<(usize, usize), DeviceError> {
+    let no_routers = vec![false; instance.layers.len()];
+    planned_aux_bytes_with(
+        instance,
+        moe_on_device,
+        shared_on_device,
+        &no_routers,
+        loop_passes,
+    )
+}
+
+pub(super) fn planned_aux_bytes_with(
+    instance: &Instance,
+    moe_on_device: &[bool],
+    shared_on_device: &[bool],
+    router_on_device: &[bool],
+    loop_passes: usize,
+) -> Result<(usize, usize), DeviceError> {
+    let mut bytes = 0usize;
+    let mut count = 0usize;
+    fn add_typed(
+        bytes: &mut usize,
+        count: &mut usize,
+        elements: usize,
+        elem_bytes: usize,
+    ) -> Result<(), DeviceError> {
+        *bytes = bytes
+            .checked_add(
+                elements
+                    .checked_mul(elem_bytes)
+                    .ok_or_else(|| shape("residency", "auxiliary size overflows usize"))?,
+            )
+            .ok_or_else(|| shape("residency", "auxiliary size overflows usize"))?;
+        *count += 1;
+        Ok(())
+    }
+    if let Some(norm) = instance.head_input.norm() {
+        add_typed(&mut bytes, &mut count, norm.len(), 4)?;
+    }
+    let (stream_aux, stream_count) = planned_stream_aux_bytes(instance)?;
+    bytes = bytes
+        .checked_add(stream_aux)
+        .ok_or_else(|| shape("residency", "stream auxiliary size overflows usize"))?;
+    count += stream_count;
+    let mut v_ones_sizes: BTreeSet<usize> = BTreeSet::new();
+    if let Some(per_layer) = &instance.gemma4_per_layer {
+        add_typed(&mut bytes, &mut count, per_layer.projection_norm.len(), 4)?;
+    }
+    let (loop_aux, loop_count) = looped::planned_looped_aux_bytes(instance, loop_passes)?;
+    bytes = bytes
+        .checked_add(loop_aux)
+        .ok_or_else(|| shape("residency", "auxiliary size overflows usize"))?;
+    count += loop_count;
+    if let Some(mtp_w) = instance.inkling_mtp.as_deref() {
+        let (mtp_aux, mtp_count) = mtp::planned_mtp_aux_bytes(mtp_w);
+        bytes = bytes
+            .checked_add(mtp_aux)
+            .ok_or_else(|| shape("residency", "mtp auxiliary size overflows usize"))?;
+        count += mtp_count;
+    }
+    let hidden = instance.config.embedding_length;
+    for (index, layer) in instance.layers.iter().enumerate() {
+        if let Some(moe) = &layer.moe {
+            if moe_on_device[index] {
+                let (moe_bytes, moe_tensors) = planned_device_moe_aux_bytes(moe, hidden)?;
+                bytes = bytes
+                    .checked_add(moe_bytes)
+                    .ok_or_else(|| shape("residency", "device MoE size overflows usize"))?;
+                count += moe_tensors;
+            } else {
+                if router_on_device[index] {
+                    let (router_bytes, router_tensors) =
+                        DeviceHostRouter::planned_aux_bytes(moe, hidden);
+                    bytes = bytes.checked_add(router_bytes).ok_or_else(|| {
+                        shape("residency", "device host router size overflows usize")
+                    })?;
+                    count += router_tensors;
+                }
+                if shared_on_device[index]
+                    && let Some(shared) = &moe.shared
+                {
+                    let (shared_bytes, shared_tensors) =
+                        DeviceSharedFfn::planned_aux_bytes(shared, hidden);
+                    let routed_out_bytes = hidden.checked_mul(4).ok_or_else(|| {
+                        shape("residency", "host routed output size overflows usize")
+                    })?;
+                    bytes = bytes
+                        .checked_add(shared_bytes)
+                        .and_then(|v| v.checked_add(routed_out_bytes))
+                        .ok_or_else(|| {
+                            shape("residency", "device shared FFN size overflows usize")
+                        })?;
+                    count += shared_tensors + 1;
+                }
+            }
+        }
+        if let Some((attn_norm, ffn_norm)) = layer.single_norms() {
+            add_typed(&mut bytes, &mut count, attn_norm.len(), 4)?;
+            add_typed(&mut bytes, &mut count, ffn_norm.len(), 4)?;
+        }
+        if let Some(norm) = &layer.post_attn_norm {
+            add_typed(&mut bytes, &mut count, norm.len(), 4)?;
+        }
+        if let Some(norm) = &layer.post_ffn_norm {
+            add_typed(&mut bytes, &mut count, norm.len(), 4)?;
+        }
+        if let Some(ple) = &layer.gemma4_ple {
+            add_typed(&mut bytes, &mut count, ple.post_norm.len(), 4)?;
+        }
+        if let Some(conv) = &layer.short_conv {
+            add_typed(
+                &mut bytes,
+                &mut count,
+                conv.kernel
+                    .data
+                    .len()
+                    .checked_add(conv.state.len())
+                    .ok_or_else(|| shape("residency", "conv state size overflows usize"))?,
+                4,
+            )?;
+        }
+        if let Some(dn) = &layer.delta_net {
+            let total = dn
+                .conv
+                .data
+                .len()
+                .checked_add(dn.conv_state.len().max(1))
+                .and_then(|v| v.checked_add(dn.norm.len()))
+                .and_then(|v| v.checked_add(dn.a_log.len()))
+                .and_then(|v| v.checked_add(dn.dt_bias.len()))
+                .and_then(|v| v.checked_add(dn.recurrent_state.len()))
+                .ok_or_else(|| shape("residency", "DeltaNet aux size overflows usize"))?;
+            add_typed(&mut bytes, &mut count, total, 4)?;
+        }
+        if let Some(norm) = &layer.attn_q_norm {
+            add_typed(&mut bytes, &mut count, norm.len(), 4)?;
+        }
+        if let Some(norm) = &layer.attn_k_norm {
+            add_typed(&mut bytes, &mut count, norm.len(), 4)?;
+        }
+        if let Some(qsa) = &layer.qsa_indexer {
+            add_typed(&mut bytes, &mut count, qsa.q_norm.len(), 4)?;
+            add_typed(&mut bytes, &mut count, qsa.k_norm.len(), 4)?;
+        }
+        if layer.apply_v_norm && v_ones_sizes.insert(layer.head_dim) {
+            add_typed(&mut bytes, &mut count, layer.head_dim, 4)?;
+        }
+        for bias in [
+            layer.wq_bias.as_ref(),
+            layer.wk_bias.as_ref(),
+            layer.wv_bias.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            add_typed(&mut bytes, &mut count, bias.len(), 4)?;
+        }
+        let (inv_freq, _) = layer.rope(instance);
+        // A recurrent layer has no `DeviceAttention`, so it holds no device
+        // RoPE table; non-recurrent layers upload the table as f64.
+        if !layer.is_recurrent {
+            add_typed(&mut bytes, &mut count, inv_freq.len().max(1), 8)?;
+        }
+    }
+    Ok((bytes, count))
+}
+
+pub(super) fn layer_kv_cache_len(
+    layer: &Layer,
+    max_context: usize,
+    is_block: bool,
+    extra_ring: usize,
+) -> usize {
+    let base = layer.attn_cache.cache_len();
+    if base > 0 {
+        base.min(max_context)
+    } else if is_block {
+        if layer.attn_type == "sliding_attention" && layer.attn_window > 0 {
+            layer
+                .attn_window
+                .saturating_add(extra_ring)
+                .min(max_context)
+        } else {
+            max_context
+        }
+    } else {
+        0
+    }
+}
+
+/// Device KV bytes with every cache holding `context` positions (each capped at
+/// its own length, so a sliding window stops at the window).
+pub(super) fn planned_kv_bytes(
+    instance: &Instance,
+    kv_type: DeviceKvType,
+    context: usize,
+    loop_passes: usize,
+) -> Result<usize, DeviceError> {
+    planned_kv_rounded(instance, kv_type, context, loop_passes, 1)
+}
+
+/// [`planned_kv_bytes`] as the device allocator holds it: every buffer rounded
+/// up to [`ALLOC_GRANULE`]. A KV cache is two to four buffers per layer, so the
+/// rounding is tens of MiB on a deep model.
+pub(super) fn planned_kv_footprint(
+    instance: &Instance,
+    kv_type: DeviceKvType,
+    context: usize,
+    loop_passes: usize,
+) -> Result<usize, DeviceError> {
+    planned_kv_rounded(instance, kv_type, context, loop_passes, ALLOC_GRANULE)
+}
+
+pub(super) fn planned_kv_rounded(
+    instance: &Instance,
+    kv_type: DeviceKvType,
+    context: usize,
+    loop_passes: usize,
+    granule: usize,
+) -> Result<usize, DeviceError> {
+    let overflow = || shape("kv cache", "allocation size overflows usize");
+    let is_block = looped::is_block_residual_model(instance);
+    let extra_ring = instance
+        .inkling_mtp
+        .as_deref()
+        .map_or(0, |m| m.config.block_size);
+    let mut total = 0usize;
+    for (index, layer) in instance.layers.iter().enumerate() {
+        // A sharing consumer reads its source's cache and allocates nothing.
+        if layer.is_recurrent || layer.shared_kv_source.is_some() {
+            continue;
+        }
+        let stride = layer.kv_stride();
+        if stride == 0 {
+            continue;
+        }
+        let cache_len = layer_kv_cache_len(layer, context, is_block, extra_ring);
+        let elems = cache_len.checked_mul(stride).ok_or_else(overflow)?;
+        // k and v are separate buffers, each with its own scales under Q8.
+        let buffers: [usize; 4] = match kv_type {
+            DeviceKvType::F16 => [elems.checked_mul(2).ok_or_else(overflow)?, 0, 0, 0],
+            DeviceKvType::Q8 => {
+                if !stride.is_multiple_of(32) {
+                    return Err(unsupported(format!(
+                        "Q8 KV cache requires kv_stride ({stride}) to be a multiple of 32"
+                    )));
+                }
+                let scales = cache_len
+                    .checked_mul(stride / 32)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(overflow)?;
+                [elems, scales, 0, 0]
+            }
+        };
+        let per_side = buffers
+            .iter()
+            .filter(|&&bytes| bytes > 0)
+            .try_fold(0usize, |sum, &bytes| {
+                sum.checked_add(bytes.div_ceil(granule).checked_mul(granule)?)
+            })
+            .ok_or_else(overflow)?;
+        let mut bytes = per_side.checked_mul(2).ok_or_else(overflow)?;
+        if let Some(qsa) = &layer.qsa_indexer {
+            let tail_bytes = qsa
+                .compress_ratio
+                .checked_mul(qsa.head_dim)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(overflow)?;
+            let blocks_bytes = (cache_len / qsa.compress_ratio)
+                .max(1)
+                .checked_mul(qsa.head_dim)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(overflow)?;
+            let round = |b: usize| b.div_ceil(granule).checked_mul(granule);
+            bytes = bytes
+                .checked_add(round(tail_bytes).ok_or_else(overflow)?)
+                .and_then(|v| v.checked_add(round(blocks_bytes)?))
+                .ok_or_else(overflow)?;
+        }
+        let visits = looped::layer_visit_count(instance, index, loop_passes);
+        total = bytes
+            .checked_mul(visits)
+            .and_then(|v| total.checked_add(v))
+            .ok_or_else(overflow)?;
+    }
+    if let Some(mtp_w) = instance.inkling_mtp.as_deref() {
+        let mtp_kv = mtp::planned_mtp_kv_rounded(mtp_w, context, granule)?;
+        total = total.checked_add(mtp_kv).ok_or_else(overflow)?;
+    }
+    Ok(total)
+}
+
+/// What the upload path actually allocated for [`planned_aux_bytes`]'s part of
+/// the residency report.
+pub(super) fn actual_aux_bytes(
+    head_input: &DeviceHeadInput,
+    per_layer: Option<&DevicePerLayerInputs>,
+    looped_aux: usize,
+    layers: &[DeviceLayer],
+    v_ones: &HashMap<usize, Rc<DeviceBuffer>>,
+) -> usize {
+    let mut total = head_input.aux_byte_len();
+    if let Some(per_layer) = per_layer {
+        total += per_layer.projection_norm.byte_len();
+    }
+    total += looped_aux;
+    for layer in layers {
+        total += match &layer.residual {
+            DeviceResidual::Single {
+                attn_norm,
+                ffn_norm,
+            } => attn_norm.byte_len() + ffn_norm.byte_len(),
+            DeviceResidual::Streams { attn, ffn } => attn.aux_byte_len() + ffn.aux_byte_len(),
+        } + layer
+            .ngram_embed
+            .as_ref()
+            .map_or(0, |ngram| ngram.aux_byte_len())
+            + layer
+                .post_attn_norm
+                .as_ref()
+                .map_or(0, DeviceBuffer::byte_len)
+            + layer
+                .post_ffn_norm
+                .as_ref()
+                .map_or(0, DeviceBuffer::byte_len)
+            + layer.ple.as_ref().map_or(0, |ple| ple.post_norm.byte_len())
+            + layer
+                .block
+                .as_deref()
+                .map_or(0, looped::DeviceBlockLayer::aux_byte_len);
+        match &layer.ffn {
+            DeviceFfn::DeviceRouted(routed) => total += routed.aux_byte_len(),
+            DeviceFfn::HostRouted(host) => total += host.aux_byte_len(),
+            DeviceFfn::Dense(_) => {}
+        }
+        if let Some(conv) = &layer.short_conv {
+            total += conv.kernel.byte_len() + conv.state.byte_len();
+        }
+        if let Some(dn) = &layer.delta_net {
+            total += dn.conv_kernel.byte_len()
+                + dn.conv_state.byte_len()
+                + dn.norm.byte_len()
+                + dn.a_log.byte_len()
+                + dn.dt_bias.byte_len()
+                + dn.recurrent_state.byte_len();
+        }
+        if let Some(attention) = &layer.attention {
+            total += attention.q_norm.as_ref().map_or(0, DeviceBuffer::byte_len)
+                + attention.k_norm.as_ref().map_or(0, DeviceBuffer::byte_len)
+                + attention
+                    .qsa_indexer
+                    .as_ref()
+                    .map_or(0, |qsa| qsa.q_norm.byte_len() + qsa.k_norm.byte_len())
+                + attention.q_bias.as_ref().map_or(0, DeviceBuffer::byte_len)
+                + attention.k_bias.as_ref().map_or(0, DeviceBuffer::byte_len)
+                + attention.v_bias.as_ref().map_or(0, DeviceBuffer::byte_len)
+                + attention.rope_inv_freq.byte_len();
+        }
+    }
+    // The all-ones V norm vector is shared per head dimension.
+    total += v_ones
+        .values()
+        .map(|buffer| buffer.byte_len())
+        .sum::<usize>();
+    total
+}

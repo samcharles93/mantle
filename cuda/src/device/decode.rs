@@ -1,0 +1,1130 @@
+//! The single-token decoder layer loop, its FFN paths and the matvec dispatch.
+
+use super::*;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_decoder_layers_inner(
+    cuda: &Cuda,
+    blas: &Blas,
+    layers: &mut [DeviceLayer],
+    kv: &mut [Option<DeviceKv>],
+    scratch: &mut Scratch,
+    step_meta: &DeviceBuffer,
+    per_layer: Option<&DevicePerLayerInputs>,
+    output: &Resident,
+    head_input: &DeviceHeadInput,
+    token: u32,
+    pos: usize,
+    first: usize,
+    dims: &Dims,
+    rms_epsilon: f32,
+    residual_scale: f32,
+    lm_head_multiplier: f32,
+    final_logit_softcap: f32,
+    attn_logit_softcap: f32,
+    int8_decode: Int8Decode,
+    dev_meta: Option<&DeviceBuffer>,
+    mut graphs: Option<&mut GraphCache>,
+    prepared_ngram: bool,
+    mut taps: Option<&mut Vec<Vec<f32>>>,
+) -> Result<(), DeviceError> {
+    if let Some(head_mixer) = head_input.streams() {
+        return run_stream_decoder_layers_inner(
+            cuda,
+            blas,
+            layers,
+            kv,
+            scratch,
+            step_meta,
+            head_mixer,
+            output,
+            token,
+            pos,
+            dims.hidden,
+            dims.vocab,
+            rms_epsilon,
+            lm_head_multiplier,
+            final_logit_softcap,
+            attn_logit_softcap,
+            int8_decode,
+            dev_meta,
+            graphs,
+            prepared_ngram,
+            taps,
+        );
+    }
+    let output_norm = head_input
+        .norm()
+        .ok_or_else(|| shape("output_norm", "missing output norm"))?;
+
+    if let Some(taps) = taps.as_deref_mut() {
+        let mut row = vec![0.0; dims.hidden];
+        scratch.x.download(cuda, &mut row)?;
+        taps.push(row);
+    }
+
+    let _token = PhaseScope::new(cuda, Phase::Token);
+    let _decode = nvtx_range!("decode token");
+
+    // The norm that opens a layer is fused into the previous layer's
+    // residual add when that layer is not a Gemma 4 block; `attn_norm_done`
+    // carries that, and `ready` the width a norm already quantized.
+    let mut attn_norm_done = false;
+    let mut ready: Option<usize> = None;
+    for index in first..layers.len() {
+        let (head, tail) = layers.split_at_mut(index + 1);
+        let layer = &mut head[index];
+        let next = tail.first();
+        nvtx::set_layer(index);
+        let _layer = nvtx_range!("L{index} layer [1 row]");
+        let (attn_norm, _) = layer.single_norms()?;
+        if !attn_norm_done {
+            let _p = PhaseScope::new(cuda, Phase::AttnNorm);
+            ready = attn_quantised_width(layer, int8_decode);
+            let _n = span!(
+                cuda,
+                Op::RmsNorm,
+                cost::norm(dims.hidden, ready),
+                "L{index} attn_norm [1x{}]",
+                dims.hidden
+            );
+            ResidualRmsNorm {
+                x: &mut scratch.x,
+                branch: None,
+                post_weight: None,
+                scale: 1.0,
+                norm_weight: attn_norm,
+                out: &mut scratch.norm,
+                quant: ready.map(|cols| QuantTarget {
+                    xq: &mut scratch.x_quant,
+                    xs: &mut scratch.x_scale,
+                    cols,
+                }),
+                eps: rms_epsilon,
+                n: dims.hidden,
+                round_x: false,
+                round_norm: false,
+            }
+            .run(cuda)?;
+        }
+        attn_norm_done = false;
+        let attn_ready = ready.take();
+
+        let _p = PhaseScope::new(cuda, Phase::Attention);
+        let _n = nvtx_range!("L{index} attn_block [1x{}]", dims.hidden);
+        if let Some(conv) = &mut layer.short_conv {
+            let _r = span!(
+                cuda,
+                Op::Recurrent,
+                Cost::traffic(0),
+                "L{index} shortconv [1 row]"
+            );
+            run_shortconv(cuda, blas, scratch, conv, int8_decode, attn_ready)?;
+        } else if let Some(dn) = &mut layer.delta_net {
+            let _r = span!(
+                cuda,
+                Op::Recurrent,
+                Cost::traffic(0),
+                "L{index} delta_net [1 row]"
+            );
+            run_delta_net_graphed(
+                cuda,
+                blas,
+                scratch,
+                dn,
+                rms_epsilon,
+                int8_decode,
+                attn_ready,
+                graphs.as_deref_mut(),
+            )?;
+        } else {
+            let attention = layer
+                .attention
+                .as_ref()
+                .ok_or_else(|| unsupported(format!("layer {index}: no attention block")))?;
+            let cache = kv[attention.kv_source]
+                .as_mut()
+                .ok_or_else(|| unsupported(format!("layer {index}: no KV cache")))?;
+            run_attention(
+                cuda,
+                blas,
+                scratch,
+                attention,
+                cache,
+                pos,
+                dev_meta,
+                rms_epsilon,
+                attn_logit_softcap,
+                attention.head_count,
+                int8_decode,
+                attn_ready,
+            )?;
+        }
+        // The short-conv block has no phase of its own: it stands in for the
+        // attention block and is timed as one.
+        drop(_n);
+        drop(_p);
+
+        // Attention residual (with the sandwich post-norm when the layer
+        // has one) and the FFN norm, in one launch.
+        let _p = PhaseScope::new(cuda, Phase::PostAttnResidual);
+        ready = ffn_quantised_width(layer, int8_decode);
+        let _n = span!(
+            cuda,
+            Op::ResidualNorm,
+            cost::residual_norm(dims.hidden, layer.post_attn_norm.is_some(), ready),
+            "L{index} attn_residual_ffn_norm [1x{}]",
+            dims.hidden
+        );
+        let (_, ffn_norm) = layer.single_norms()?;
+        ResidualRmsNorm {
+            x: &mut scratch.x,
+            branch: Some(&scratch.proj),
+            post_weight: layer.post_attn_norm.as_ref(),
+            scale: residual_scale,
+            norm_weight: ffn_norm,
+            out: &mut scratch.norm,
+            quant: ready.map(|cols| QuantTarget {
+                xq: &mut scratch.x_quant,
+                xs: &mut scratch.x_scale,
+                cols,
+            }),
+            eps: rms_epsilon,
+            n: dims.hidden,
+            round_x: layer.gemma4_round,
+            round_norm: layer.gemma4_round,
+        }
+        .run(cuda)?;
+        drop(_n);
+        drop(_p);
+        let ffn_ready = ready.take();
+
+        if layer.gemma4_round {
+            let _p = PhaseScope::new(cuda, Phase::Ffn);
+            let _n = nvtx_range!("L{index} ffn_block [1x{}]", dims.hidden);
+            run_gemma4_ffn_block(
+                cuda,
+                blas,
+                scratch,
+                layer,
+                per_layer,
+                index,
+                dims,
+                rms_epsilon,
+                int8_decode,
+                ffn_ready,
+                graphs.as_deref_mut(),
+            )?;
+            drop(_n);
+            drop(_p);
+        } else {
+            let _p = PhaseScope::new(cuda, Phase::Ffn);
+            let _n = nvtx_range!("L{index} ffn_block [1x{}]", dims.hidden);
+            let mut ran_routed = false;
+            match &mut layer.ffn {
+                DeviceFfn::HostRouted(routed) => {
+                    let _r = span!(
+                        cuda,
+                        Op::RoutedFfn,
+                        Cost::traffic(0),
+                        "L{index} routed_ffn [1 row]"
+                    );
+                    routed.run_with_shared(
+                        cuda,
+                        blas,
+                        int8_decode,
+                        &scratch.norm,
+                        &mut scratch.proj,
+                    )?;
+                    ran_routed = true;
+                }
+                DeviceFfn::DeviceRouted(routed) => {
+                    let _r = span!(
+                        cuda,
+                        Op::RoutedFfn,
+                        Cost::traffic(0),
+                        "L{index} routed_ffn [1 row]"
+                    );
+                    let pre_quant = ffn_ready.map(|cols| {
+                        debug_assert_eq!(cols, dims.hidden);
+                        (&scratch.x_quant, &scratch.x_scale)
+                    });
+                    routed.run_graphed(
+                        cuda,
+                        blas,
+                        int8_decode,
+                        index,
+                        &scratch.norm,
+                        &mut scratch.proj,
+                        pre_quant,
+                        graphs.as_deref_mut(),
+                    )?;
+                    ran_routed = true;
+                }
+                DeviceFfn::Dense(_) => {}
+            }
+            if !ran_routed {
+                run_ffn(
+                    cuda,
+                    blas,
+                    scratch,
+                    layer,
+                    dims.hidden,
+                    int8_decode,
+                    ffn_ready,
+                    graphs.as_deref_mut(),
+                )?;
+            }
+            drop(_n);
+            drop(_p);
+
+            // The FFN residual and the norm that follows it (the next
+            // layer's attention norm, or the output norm after the last
+            // layer) share a launch. A tap wants the residual stream
+            // between them, so a tapped run keeps them apart.
+            let _p = PhaseScope::new(cuda, Phase::PostFfnResidual);
+            let (norm_weight, norm_label) = match next {
+                Some(next) => (next.single_norms()?.0, "attn_norm"),
+                None => (output_norm, "output_norm"),
+            };
+            if taps.is_none() {
+                ready = match next {
+                    Some(next) => attn_quantised_width(next, int8_decode),
+                    None => lm_head_quantised_width(output, int8_decode),
+                };
+                let _n = span!(
+                    cuda,
+                    Op::ResidualNorm,
+                    cost::residual_norm(dims.hidden, layer.post_ffn_norm.is_some(), ready),
+                    "L{index} ffn_residual_{norm_label} [1x{}]",
+                    dims.hidden
+                );
+                ResidualRmsNorm {
+                    x: &mut scratch.x,
+                    branch: Some(&scratch.proj),
+                    post_weight: layer.post_ffn_norm.as_ref(),
+                    scale: residual_scale,
+                    norm_weight,
+                    out: &mut scratch.norm,
+                    quant: ready.map(|cols| QuantTarget {
+                        xq: &mut scratch.x_quant,
+                        xs: &mut scratch.x_scale,
+                        cols,
+                    }),
+                    eps: rms_epsilon,
+                    n: dims.hidden,
+                    round_x: false,
+                    round_norm: false,
+                }
+                .run(cuda)?;
+                attn_norm_done = true;
+            } else {
+                let _n = span!(
+                    cuda,
+                    Op::Residual,
+                    cost::residual(dims.hidden, layer.post_ffn_norm.is_some()),
+                    "L{index} ffn_residual [1x{}]",
+                    dims.hidden
+                );
+                if let Some(post) = &layer.post_ffn_norm {
+                    rmsnorm(cuda, &mut scratch.norm, &scratch.proj, post, rms_epsilon)?;
+                    residual(cuda, &mut scratch.x, &mut scratch.norm, residual_scale)?;
+                } else {
+                    residual(cuda, &mut scratch.x, &mut scratch.proj, residual_scale)?;
+                }
+            }
+            drop(_p);
+        }
+
+        if let Some(taps) = taps.as_deref_mut() {
+            let mut row = vec![0.0; dims.hidden];
+            scratch.x.download(cuda, &mut row)?;
+            taps.push(row);
+        }
+    }
+
+    // After a fused last layer the output norm is already in `norm`.
+    let lm_ready = if attn_norm_done {
+        ready.take()
+    } else {
+        let _p = PhaseScope::new(cuda, Phase::OutputNorm);
+        let lm_ready = lm_head_quantised_width(output, int8_decode);
+        let _n = span!(
+            cuda,
+            Op::RmsNorm,
+            cost::norm(dims.hidden, lm_ready),
+            "output_norm [1x{}]",
+            dims.hidden
+        );
+        ResidualRmsNorm {
+            x: &mut scratch.x,
+            branch: None,
+            post_weight: None,
+            scale: 1.0,
+            norm_weight: output_norm,
+            out: &mut scratch.norm,
+            quant: lm_ready.map(|cols| QuantTarget {
+                xq: &mut scratch.x_quant,
+                xs: &mut scratch.x_scale,
+                cols,
+            }),
+            eps: rms_epsilon,
+            n: dims.hidden,
+            round_x: false,
+            round_norm: false,
+        }
+        .run(cuda)?;
+        lm_ready
+    };
+
+    let _p = PhaseScope::new(cuda, Phase::LmHead);
+    let _n = span!(
+        cuda,
+        Op::LmHead,
+        cost::matvec(output),
+        "lm_head [1x{}->{}]",
+        dims.hidden,
+        dims.vocab
+    );
+    matvec_selected_ready(
+        cuda,
+        blas,
+        int8_decode,
+        output,
+        &mut scratch.logits,
+        &scratch.norm,
+        &mut scratch.bf16_act,
+        &mut scratch.x_quant,
+        &mut scratch.x_scale,
+        lm_ready,
+    )?;
+    let scale = branch_scale(lm_head_multiplier);
+    if scale != 1.0 {
+        scale_f32_in_place(cuda, &mut scratch.logits, scale)?;
+    }
+    if final_logit_softcap > 0.0 {
+        logit_softcap(cuda, &mut scratch.logits, final_logit_softcap)?;
+    }
+    drop(_n);
+    drop(_p);
+
+    Ok(())
+}
+
+/// Fills `row` with the embedding of `token`, widening BF16 and dequantizing
+/// quantized tables.
+pub(super) fn host_embedding_row(
+    embedding: &Weight,
+    token: u32,
+    row: &mut Vec<f32>,
+) -> Result<(), DeviceError> {
+    let rows = embedding.rows();
+    if token as usize >= rows {
+        return Err(DeviceError::TokenOutOfRange { token, vocab: rows });
+    }
+    row.clear();
+    row.resize(embedding.cols(), 0.0);
+    match embedding {
+        Weight::Dense { mat, .. } => copy_dense_row(mat, token as usize, row),
+        quantized => {
+            let view = quant_view(quantized)?;
+            dequantize_row(row, &view, token as usize)
+                .map_err(|message| quant_error(quantized.name(), message))
+        }
+    }
+}
+
+/// `0` and `1` both mean "unscaled", as the engine's multipliers do.
+pub(super) fn branch_scale(value: f32) -> f32 {
+    if value == 0.0 { 1.0 } else { value }
+}
+
+pub(super) fn residual(
+    cuda: &Cuda,
+    x: &mut DeviceBuffer,
+    branch: &mut DeviceBuffer,
+    scale: f32,
+) -> Result<(), DeviceError> {
+    if scale != 1.0 {
+        scale_f32_in_place(cuda, branch, scale)?;
+    }
+    add_vectors(cuda, x, branch)?;
+    Ok(())
+}
+
+/// Converts the first `weight.cols` f32 activation elements into the shared
+/// BF16 scratch the GEMM reads.
+pub(super) fn convert_activation(
+    cuda: &Cuda,
+    bf16: &mut DeviceBuffer,
+    x: &DeviceBuffer,
+    weight: &Resident,
+) -> Result<(), DeviceError> {
+    if weight.cols > x.len() {
+        return Err(shape(
+            &weight.name,
+            format!(
+                "input has {} elements, weight has {} columns",
+                x.len(),
+                weight.cols
+            ),
+        ));
+    }
+    if weight.cols > bf16.len() {
+        return Err(shape(
+            &weight.name,
+            format!(
+                "activation scratch is {} elements, weight has {} columns",
+                bf16.len(),
+                weight.cols
+            ),
+        ));
+    }
+    convert_f32_to_bf16_n(cuda, bf16, x, weight.cols)?;
+    Ok(())
+}
+
+/// `out = W * x` on whichever cached-int8 kernel the model selected.
+///
+/// [`Int8Decode::Fast`] quantizes `x` into the scratch block buffers first; a
+/// matrix that is not a cached-int8 resident takes its usual path regardless,
+/// so a k4/q4/bf16 model is unaffected by the option.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn matvec_selected(
+    cuda: &Cuda,
+    blas: &Blas,
+    mode: Int8Decode,
+    weight: &Resident,
+    out: &mut DeviceBuffer,
+    x: &DeviceBuffer,
+    bf16: &mut DeviceBuffer,
+    x_quant: &mut DeviceBuffer,
+    x_scale: &mut DeviceBuffer,
+) -> Result<(), DeviceError> {
+    matvec_selected_ready(
+        cuda, blas, mode, weight, out, x, bf16, x_quant, x_scale, None,
+    )
+}
+
+/// Width of the activation a quantised decode matvec on `weight` quantizes, or
+/// `None` when the matvec reads f32 activations or its blocks do not tile the
+/// row as a norm kernel would write them.
+pub(super) fn quantised_width(weight: &Resident) -> Option<usize> {
+    let bpr = weight
+        .cached_int8()
+        .map(|(_, _, bpr)| bpr)
+        .or_else(|| weight.raw_k4().map(|(_, _, _, bpr)| bpr))
+        .or_else(|| weight.raw_table().map(|(_, _, bpr, _)| bpr))?;
+    (bpr == weight.cols.div_ceil(32)).then_some(weight.cols)
+}
+
+/// Width a norm should quantize for the attention block of `layer`, when the
+/// block's first matvec reads quantized activations. The DeltaNet block
+/// quantizes inside its own helper.
+/// Width a norm should quantize for the attention or recurrent block of `layer`.
+pub(super) fn attn_quantised_width(layer: &DeviceLayer, mode: Int8Decode) -> Option<usize> {
+    if mode != Int8Decode::Fast {
+        return None;
+    }
+    if let Some(conv) = &layer.short_conv {
+        return quantised_width(&conv.in_proj);
+    }
+    if let Some(dn) = &layer.delta_net {
+        return quantised_width(&dn.qkv_proj);
+    }
+    quantised_width(&layer.attention.as_ref()?.wq)
+}
+
+/// Width a norm should quantize for the FFN of `layer`. Native NVFP4/MXFP8
+/// routed FFNs read `f32`; dense and table-quantized (`nq4`/`tq`) routed FFNs
+/// read `int8` blocks.
+pub(super) fn ffn_quantised_width(layer: &DeviceLayer, mode: Int8Decode) -> Option<usize> {
+    if mode != Int8Decode::Fast {
+        return None;
+    }
+    match &layer.ffn {
+        DeviceFfn::Dense(dense) => quantised_width(&dense.up),
+        DeviceFfn::DeviceRouted(routed) => match routed.as_ref() {
+            DeviceRoutedFfn::Table(table) => Some(table.experts.hidden()),
+            DeviceRoutedFfn::Native(_) => None,
+        },
+        DeviceFfn::HostRouted(_) => None,
+    }
+}
+
+/// Width the output norm should quantize for the vocabulary projection.
+pub(super) fn lm_head_quantised_width(output: &Resident, mode: Int8Decode) -> Option<usize> {
+    (mode == Int8Decode::Fast)
+        .then(|| quantised_width(output))
+        .flatten()
+}
+
+/// Quantizes `x` for a decode matvec, unless `ready` says a fused kernel already
+/// left the blocks of a `cols`-wide activation in `x_quant` and `x_scale`.
+pub(super) fn quantise_x(
+    cuda: &Cuda,
+    ready: Option<usize>,
+    x_quant: &mut DeviceBuffer,
+    x_scale: &mut DeviceBuffer,
+    x: &DeviceBuffer,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    if ready == Some(cols) && blocks_per_row == cols.div_ceil(32) {
+        return Ok(());
+    }
+    quant_decode_quantize_x(cuda, x_quant, x_scale, x, cols, blocks_per_row)
+}
+
+/// [`matvec_selected`] where `ready` is the width of an activation already
+/// quantized into `x_quant` and `x_scale`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn matvec_selected_ready(
+    cuda: &Cuda,
+    blas: &Blas,
+    mode: Int8Decode,
+    weight: &Resident,
+    out: &mut DeviceBuffer,
+    x: &DeviceBuffer,
+    bf16: &mut DeviceBuffer,
+    x_quant: &mut DeviceBuffer,
+    x_scale: &mut DeviceBuffer,
+    ready: Option<usize>,
+) -> Result<(), DeviceError> {
+    mantle_engine::profile::mark(Phase::Matvec);
+    if mode == Int8Decode::Fast {
+        if let Some((q, scales, blocks_per_row)) = weight.cached_int8() {
+            quantise_x(
+                cuda,
+                ready,
+                x_quant,
+                x_scale,
+                x,
+                weight.cols,
+                blocks_per_row,
+            )?;
+            quant_decode_dp4a(
+                cuda,
+                q,
+                scales,
+                x_quant,
+                x_scale,
+                out,
+                weight.rows,
+                blocks_per_row,
+                weight.cols,
+            )?;
+            return Ok(());
+        }
+        if let Some((q, super_scales, sub_scales, blocks_per_row)) = weight.raw_k4() {
+            quantise_x(
+                cuda,
+                ready,
+                x_quant,
+                x_scale,
+                x,
+                weight.cols,
+                blocks_per_row,
+            )?;
+            quant_decode_k4_dp4a(
+                cuda,
+                q,
+                super_scales,
+                sub_scales,
+                x_quant,
+                x_scale,
+                out,
+                weight.rows,
+                blocks_per_row,
+                weight.cols,
+            )?;
+            return Ok(());
+        }
+        if let Some((q, scales, blocks_per_row, format)) = weight.raw_table() {
+            quantise_x(
+                cuda,
+                ready,
+                x_quant,
+                x_scale,
+                x,
+                weight.cols,
+                blocks_per_row,
+            )?;
+            quant_decode_table_dp4a_multi(
+                cuda,
+                &mut [QuantTableSegment {
+                    q,
+                    scales,
+                    format,
+                    y: out,
+                    rows: weight.rows,
+                }],
+                x_quant,
+                x_scale,
+                weight.cols,
+                blocks_per_row,
+            )?;
+            return Ok(());
+        }
+    }
+    weight.matvec(cuda, blas, out, x, bf16)
+}
+
+/// Checks whether `pairs` (`2..=6`) can run as one fused DP4A multi-segment
+/// launch, returning `(cols, blocks_per_row)`.
+pub(super) fn dp4a_group_spec(
+    mode: Int8Decode,
+    pairs: &[(&Resident, &mut DeviceBuffer)],
+) -> Option<(usize, usize)> {
+    if mode != Int8Decode::Fast || pairs.len() < 2 || pairs.len() > 6 {
+        return None;
+    }
+    let cols = pairs[0].0.cols;
+    let tag = pairs[0].0.layout.tag();
+    let bpr = pairs[0].0.layout.blocks_per_row()?;
+    let supported = pairs[0].0.cached_int8().is_some()
+        || pairs[0].0.raw_k4().is_some()
+        || pairs[0].0.raw_table().is_some();
+    if !supported
+        || !pairs.iter().all(|(w, _)| {
+            w.cols == cols && w.layout.tag() == tag && w.layout.blocks_per_row() == Some(bpr)
+        })
+    {
+        return None;
+    }
+    Some((cols, bpr))
+}
+
+/// Dispatches 2..=6 compatible cached-int8, raw-K4, or raw level-table matrices
+/// sharing an already-quantized `(x_quant, x_scale)` activation in one launch.
+pub(super) fn try_dp4a_group_with(
+    cuda: &Cuda,
+    mode: Int8Decode,
+    pairs: &mut [(&Resident, &mut DeviceBuffer)],
+    x_quant: &DeviceBuffer,
+    x_scale: &DeviceBuffer,
+) -> Result<bool, DeviceError> {
+    let Some((cols, bpr)) = dp4a_group_spec(mode, pairs) else {
+        return Ok(false);
+    };
+    mantle_engine::profile::mark(Phase::MatvecGroup);
+    if pairs[0].0.cached_int8().is_some() {
+        let mut segments = Vec::with_capacity(pairs.len());
+        for (w, y) in pairs.iter_mut() {
+            let (q, scales, _) = w.cached_int8().expect("checked above");
+            segments.push(QuantSegment {
+                q,
+                scales,
+                y,
+                rows: w.rows,
+            });
+        }
+        quant_decode_dp4a_multi(cuda, &mut segments, x_quant, x_scale, cols, bpr)?;
+    } else if pairs[0].0.raw_k4().is_some() {
+        let mut segments = Vec::with_capacity(pairs.len());
+        for (w, y) in pairs.iter_mut() {
+            let (q, super_scales, sub_scales, _) = w.raw_k4().expect("checked above");
+            segments.push(QuantK4Segment {
+                q,
+                super_scales,
+                sub_scales,
+                y,
+                rows: w.rows,
+            });
+        }
+        quant_decode_k4_dp4a_multi(cuda, &mut segments, x_quant, x_scale, cols, bpr)?;
+    } else {
+        let mut segments = Vec::with_capacity(pairs.len());
+        for (w, y) in pairs.iter_mut() {
+            let (q, scales, _, format) = w.raw_table().expect("checked above");
+            segments.push(QuantTableSegment {
+                q,
+                scales,
+                format,
+                y,
+                rows: w.rows,
+            });
+        }
+        quant_decode_table_dp4a_multi(cuda, &mut segments, x_quant, x_scale, cols, bpr)?;
+    }
+    Ok(true)
+}
+
+/// Fuses 2..=6 cached-int8, raw-K4, or raw level-table matrices sharing one
+/// activation into a single DP4A launch.
+pub(super) fn try_dp4a_group(
+    cuda: &Cuda,
+    mode: Int8Decode,
+    pairs: &mut [(&Resident, &mut DeviceBuffer)],
+    x: &DeviceBuffer,
+    x_quant: &mut DeviceBuffer,
+    x_scale: &mut DeviceBuffer,
+    ready: Option<usize>,
+) -> Result<bool, DeviceError> {
+    let Some((cols, bpr)) = dp4a_group_spec(mode, pairs) else {
+        return Ok(false);
+    };
+    quantise_x(cuda, ready, x_quant, x_scale, x, cols, bpr)?;
+    try_dp4a_group_with(cuda, mode, pairs, x_quant, x_scale)
+}
+
+/// The feed-forward half of one layer: up, gate, gated activation, down.
+///
+/// A Gemma 4 block rounds both projections to BF16 before the activation, the
+/// activation product, and the down projection, as the reference's
+/// `roundedDenseFFN` does.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_ffn(
+    cuda: &Cuda,
+    blas: &Blas,
+    scratch: &mut Scratch,
+    layer: &DeviceLayer,
+    hidden: usize,
+    mode: Int8Decode,
+    ready: Option<usize>,
+    graphs: Option<&mut GraphCache>,
+) -> Result<(), DeviceError> {
+    if let Some(graphs) = graphs
+        && let Some(key) = ffn_graph_key(layer, scratch, hidden, mode, ready)
+    {
+        return graphs.run(cuda, key, |cuda| {
+            run_ffn(cuda, blas, scratch, layer, hidden, mode, ready, None)
+        });
+    }
+
+    let ffn = layer
+        .ffn
+        .dense()
+        .ok_or_else(|| shape("ffn", "a host-routed layer has no device FFN"))?;
+    let up = &ffn.up;
+    let gate = &ffn.gate;
+    let width = ffn.width;
+    let _p = PhaseScope::new(cuda, Phase::GateUp);
+    let _n = span!(
+        cuda,
+        Op::GateUp,
+        cost::matvec(up).plus(cost::matvec(gate)),
+        "L{} gate_up [1x{hidden}->{width}]",
+        nvtx::layer()
+    );
+    let fused = up
+        .cached_int8()
+        .zip(gate.cached_int8())
+        .filter(|((_, _, up_bpr), (_, _, gate_bpr))| up.cols == gate.cols && up_bpr == gate_bpr);
+
+    if let Some(((up_q, up_scales, bpr), (gate_q, gate_scales, _))) = fused {
+        let mut segments = [
+            QuantSegment {
+                q: up_q,
+                scales: up_scales,
+                y: &mut scratch.ffn_up,
+                rows: up.rows,
+            },
+            QuantSegment {
+                q: gate_q,
+                scales: gate_scales,
+                y: &mut scratch.ffn_gate,
+                rows: gate.rows,
+            },
+        ];
+        if mode == Int8Decode::Fast {
+            quantise_x(
+                cuda,
+                ready,
+                &mut scratch.x_quant,
+                &mut scratch.x_scale,
+                &scratch.norm,
+                up.cols,
+                bpr,
+            )?;
+            mantle_engine::profile::mark(Phase::MatvecGroup);
+            quant_decode_dp4a_multi(
+                cuda,
+                &mut segments,
+                &scratch.x_quant,
+                &scratch.x_scale,
+                up.cols,
+                bpr,
+            )?;
+        } else {
+            quant_matvec_int8_blocks_multi(
+                cuda,
+                &mut segments,
+                &scratch.norm,
+                None,
+                QuantActivation::None,
+                up.cols,
+                bpr,
+            )?;
+        }
+    } else if try_dp4a_group(
+        cuda,
+        mode,
+        &mut [(up, &mut scratch.ffn_up), (gate, &mut scratch.ffn_gate)],
+        &scratch.norm,
+        &mut scratch.x_quant,
+        &mut scratch.x_scale,
+        ready,
+    )? {
+        // Fused raw-K4 up|gate launch already wrote both outputs.
+    } else {
+        matvec_selected_ready(
+            cuda,
+            blas,
+            mode,
+            up,
+            &mut scratch.ffn_up,
+            &scratch.norm,
+            &mut scratch.bf16_act,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+            ready,
+        )?;
+        matvec_selected_ready(
+            cuda,
+            blas,
+            mode,
+            gate,
+            &mut scratch.ffn_gate,
+            &scratch.norm,
+            &mut scratch.bf16_act,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+            ready,
+        )?;
+    }
+
+    if layer.gemma4_round {
+        round_bf16_n(cuda, &mut scratch.ffn_up, width)?;
+        round_bf16_n(cuda, &mut scratch.ffn_gate, width)?;
+    }
+    drop(_n);
+    drop(_p);
+
+    // The down projection quantizes the activation it reads, so the quantise
+    // rides in the activation kernel. A Gemma 4 block rounds in between and
+    // keeps the separate steps.
+    let fused_quant = (mode == Int8Decode::Fast
+        && !layer.gemma4_round
+        && quantised_width(&ffn.down) == Some(width))
+    .then_some(width);
+    let _p = PhaseScope::new(cuda, Phase::FfnAct);
+    let _n = span!(
+        cuda,
+        if fused_quant.is_some() {
+            Op::ActivationQuant
+        } else {
+            Op::Activation
+        },
+        cost::elementwise(width, 3).plus(if fused_quant.is_some() {
+            Cost::quantize_activations(1, width)
+        } else {
+            Cost::traffic(0)
+        }),
+        "L{} ffn_act [{width}]",
+        nvtx::layer()
+    );
+    if fused_quant.is_some() {
+        act_mul_quantize(
+            cuda,
+            match layer.ffn_activation {
+                FfnActivation::Silu => GatedActivation::Silu,
+                FfnActivation::Gelu => GatedActivation::Gelu,
+            },
+            &mut scratch.ffn_act,
+            &scratch.ffn_gate,
+            &scratch.ffn_up,
+            QuantTarget {
+                xq: &mut scratch.act_quant,
+                xs: &mut scratch.act_scale,
+                cols: width,
+            },
+            width,
+        )?;
+    } else {
+        apply_activation_mul(
+            cuda,
+            layer.ffn_activation,
+            &mut scratch.ffn_act,
+            &scratch.ffn_gate,
+            &scratch.ffn_up,
+            width,
+        )?;
+        if layer.gemma4_round {
+            round_bf16_n(cuda, &mut scratch.ffn_act, width)?;
+        }
+    }
+    drop(_n);
+    drop(_p);
+
+    let _p = PhaseScope::new(cuda, Phase::Down);
+    let _n = span!(
+        cuda,
+        Op::Down,
+        cost::matvec(&ffn.down),
+        "L{} down [1x{width}->{hidden}]",
+        nvtx::layer()
+    );
+    matvec_selected_ready(
+        cuda,
+        blas,
+        mode,
+        &ffn.down,
+        &mut scratch.proj,
+        &scratch.ffn_act,
+        &mut scratch.bf16_act,
+        &mut scratch.act_quant,
+        &mut scratch.act_scale,
+        fused_quant,
+    )?;
+    if layer.gemma4_round {
+        round_bf16_n(cuda, &mut scratch.proj, hidden)?;
+    }
+    drop(_n);
+    drop(_p);
+    Ok(())
+}
+
+/// Gemma 4 dense (non-MoE) FFN block: the rounded dense FFN, its residual,
+/// the per-layer input residual, and the layer scale.
+///
+/// Every step rounds to BF16 where the reference does, and the residual uses
+/// the reference's unit scale rather than `residual_scale`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_gemma4_ffn_block(
+    cuda: &Cuda,
+    blas: &Blas,
+    scratch: &mut Scratch,
+    layer: &DeviceLayer,
+    per_layer: Option<&DevicePerLayerInputs>,
+    index: usize,
+    dims: &Dims,
+    eps: f32,
+    mode: Int8Decode,
+    ready: Option<usize>,
+    graphs: Option<&mut GraphCache>,
+) -> Result<(), DeviceError> {
+    let hidden = dims.hidden;
+    run_ffn(cuda, blas, scratch, layer, hidden, mode, ready, graphs)?;
+
+    // Round the branch output, then its post-FFN norm when the layer has one,
+    // and round the update as the reference does.
+    let span = span!(
+        cuda,
+        Op::Residual,
+        cost::residual(hidden, layer.post_ffn_norm.is_some()),
+        "L{index} ffn_residual [1x{hidden}]"
+    );
+    if let Some(post) = &layer.post_ffn_norm {
+        rmsnorm(cuda, &mut scratch.norm, &scratch.proj, post, eps)?;
+        round_bf16_n(cuda, &mut scratch.norm, hidden)?;
+        residual(cuda, &mut scratch.x, &mut scratch.norm, 1.0)?;
+    } else {
+        residual(cuda, &mut scratch.x, &mut scratch.proj, 1.0)?;
+    }
+    round_bf16_n(cuda, &mut scratch.x, hidden)?;
+    drop(span);
+
+    // Per-layer input residual: gate the rounded residual stream, multiply by
+    // this layer's per-layer input, project back, norm, add, round.
+    if let (Some(ple), Some(per_layer), Some(ple_input), Some(slice)) = (
+        &layer.ple,
+        per_layer,
+        &scratch.ple_input,
+        &mut scratch.ple_slice,
+    ) {
+        let width = per_layer.hidden_size;
+        let start = index * width;
+        let _ple_span = span!(
+            cuda,
+            Op::PerLayerInputs,
+            cost::matvec(&ple.input_gate).plus(cost::matvec(&ple.projection)),
+            "L{index} per_layer_input [1x{width}]"
+        );
+        scratch
+            .x
+            .copy_device_range(cuda, &scratch.norm2, 0, &scratch.x, 0, hidden)?;
+        round_bf16_n(cuda, &mut scratch.norm2, hidden)?;
+        matvec_selected(
+            cuda,
+            blas,
+            mode,
+            &ple.input_gate,
+            &mut scratch.ffn_gate,
+            &scratch.norm2,
+            &mut scratch.bf16_act,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+        )?;
+        round_bf16_n(cuda, &mut scratch.ffn_gate, width)?;
+        ple_input.copy_device_range(cuda, slice, 0, ple_input, start, width)?;
+        apply_activation_mul(
+            cuda,
+            layer.ffn_activation,
+            &mut scratch.ffn_act,
+            &scratch.ffn_gate,
+            slice,
+            width,
+        )?;
+        round_bf16_n(cuda, &mut scratch.ffn_act, width)?;
+        matvec_selected(
+            cuda,
+            blas,
+            mode,
+            &ple.projection,
+            &mut scratch.proj,
+            &scratch.ffn_act,
+            &mut scratch.bf16_act,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+        )?;
+        round_bf16_n(cuda, &mut scratch.proj, hidden)?;
+        rmsnorm(cuda, &mut scratch.norm, &scratch.proj, &ple.post_norm, eps)?;
+        round_bf16_n(cuda, &mut scratch.norm, hidden)?;
+        residual(cuda, &mut scratch.x, &mut scratch.norm, 1.0)?;
+        round_bf16_n(cuda, &mut scratch.x, hidden)?;
+    }
+
+    if layer.layer_scale != 0.0 && layer.layer_scale != 1.0 {
+        scale_f32_in_place_n(cuda, &mut scratch.x, layer.layer_scale, hidden)?;
+        round_bf16_n(cuda, &mut scratch.x, hidden)?;
+    }
+    Ok(())
+}
+
+/// Times one phase group in device time, into the engine's shared counters.
+///
+/// Every device call is asynchronous, so a scope that wrapped only the launches
+/// would measure the enqueue rather than the kernels. This syncs at both ends
+/// instead: a `MANTLE_PROFILE=1` run reports kernel time, and a production run
+/// pays one branch and no sync at all.
+///
+/// The table is the one `mantle_engine::profile::dump` prints, so device and CPU
+/// phases read the same way.
+pub(super) struct PhaseScope<'a> {
+    pub(super) cuda: &'a Cuda,
+    pub(super) guard: Option<mantle_engine::profile::Guard>,
+}
+
+impl<'a> PhaseScope<'a> {
+    pub(super) fn new(cuda: &'a Cuda, phase: Phase) -> Self {
+        let guard = if mantle_engine::profile::enabled() {
+            // A sync failure surfaces on the next device call, which cannot
+            // swallow it; a diagnostic scope must not invent an error path.
+            let _ = cuda.synchronize();
+            mantle_engine::profile::scope(phase)
+        } else {
+            None
+        };
+        Self { cuda, guard }
+    }
+}
+
+impl Drop for PhaseScope<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let _ = self.cuda.synchronize();
+            drop(guard);
+        }
+    }
+}

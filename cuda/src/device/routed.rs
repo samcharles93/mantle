@@ -1,0 +1,957 @@
+//! On-device routed MoE FFNs, shared experts and the device-side router for host experts.
+
+use super::*;
+
+/// Uploads a router weight matrix (decoded to f32 for cuBLAS GEMV) and optional
+/// selection bias vector to the device.
+pub(super) fn router_is_bf16(moe: &MoELayer, experts: usize, hidden: usize) -> bool {
+    matches!(
+        &moe.router,
+        Weight::Dense { mat, .. }
+            if mat.dtype == ModelDType::BF16
+                && mat.rows >= experts
+                && mat.cols == hidden
+                && mat.raw().len() >= experts * hidden * 2
+    )
+}
+
+pub(super) fn router_planned_bytes(moe: &MoELayer, experts: usize, hidden: usize) -> usize {
+    experts
+        * hidden
+        * if router_is_bf16(moe, experts, hidden) {
+            2
+        } else {
+            4
+        }
+}
+
+pub(super) fn upload_router_and_bias(
+    cuda: &Cuda,
+    moe: &MoELayer,
+    experts: usize,
+    hidden: usize,
+) -> Result<(DeviceBuffer, Option<DeviceBuffer>, usize), DeviceError> {
+    let router = if router_is_bf16(moe, experts, hidden) {
+        let Weight::Dense { mat, .. } = &moe.router else {
+            return Err(unsupported("expected dense bf16 router"));
+        };
+        let buf = cuda.alloc_bf16(experts * hidden)?;
+        buf.upload_bytes(cuda, &mat.raw()[..experts * hidden * 2])?;
+        buf
+    } else {
+        let mut router_f32 = vec![0.0f32; experts * hidden];
+        let mut row = Vec::with_capacity(hidden);
+        for expert in 0..experts {
+            host_embedding_row(&moe.router, expert as u32, &mut row)?;
+            router_f32[expert * hidden..(expert + 1) * hidden].copy_from_slice(&row);
+        }
+        cuda.alloc_from(&router_f32)?
+    };
+    let (bias, bias_len) = if moe.expert_bias.is_empty() {
+        (None, 0)
+    } else {
+        let len = moe.expert_bias.len();
+        (Some(upload_values(cuda, &moe.expert_bias)?), len)
+    };
+    Ok((router, bias, bias_len))
+}
+
+pub(super) fn routed_activation(activation: MoEActivation) -> RoutedActivation {
+    match activation {
+        MoEActivation::Silu => RoutedActivation::Silu,
+        MoEActivation::SoftcappedSwiglu { gate_cap, up_cap } => {
+            RoutedActivation::SoftcappedSwiglu { gate_cap, up_cap }
+        }
+    }
+}
+
+/// Always-on shared expert inside an on-device MoE block.
+pub(super) struct DeviceSharedFfn {
+    pub(super) up: Resident,
+    pub(super) gate: Resident,
+    pub(super) down: Resident,
+    pub(super) hidden: usize,
+    pub(super) width: usize,
+    pub(super) output_gate: Option<DeviceBuffer>,
+    pub(super) up_out: DeviceBuffer,
+    pub(super) gate_out: DeviceBuffer,
+    pub(super) act_out: DeviceBuffer,
+    pub(super) bf16_act: DeviceBuffer,
+    pub(super) x_quant: DeviceBuffer,
+    pub(super) x_scale: DeviceBuffer,
+}
+
+impl DeviceSharedFfn {
+    pub(super) fn from_shared(
+        cuda: &Cuda,
+        shared: &MoEShared,
+        hidden: usize,
+        cache: &mut WeightCache,
+    ) -> Result<Self, DeviceError> {
+        let width = shared.intermediate;
+        let up = upload_weight(cuda, &shared.up, cache)?;
+        let gate = upload_weight(cuda, &shared.gate, cache)?;
+        let down = upload_weight(cuda, &shared.down, cache)?;
+        let output_gate = match &shared.output_gate {
+            Some(weight) => {
+                let mut row = Vec::with_capacity(hidden);
+                host_embedding_row(weight, 0, &mut row)?;
+                Some(cuda.alloc_from(&row)?)
+            }
+            None => None,
+        };
+        let max_w = hidden.max(width);
+        let max_blocks = max_w.div_ceil(32).max(1);
+        Ok(Self {
+            up,
+            gate,
+            down,
+            hidden,
+            width,
+            output_gate,
+            up_out: cuda.alloc_f32(width)?,
+            gate_out: cuda.alloc_f32(width)?,
+            act_out: cuda.alloc_f32(width)?,
+            bf16_act: cuda.alloc_bf16(max_w)?,
+            x_quant: cuda.alloc_i8(max_blocks * 32)?,
+            x_scale: cuda.alloc_f32(max_blocks)?,
+        })
+    }
+
+    pub(super) fn planned_aux_bytes(shared: &MoEShared, hidden: usize) -> (usize, usize) {
+        let width = shared.intermediate;
+        let max_w = hidden.max(width);
+        let max_blocks = max_w.div_ceil(32).max(1);
+        let gate_bytes = if shared.output_gate.is_some() {
+            hidden * 4
+        } else {
+            0
+        };
+        let gate_tensors = usize::from(shared.output_gate.is_some());
+        let bytes =
+            gate_bytes + (3 * width * 4) + (max_w * 2) + (max_blocks * 32) + (max_blocks * 4);
+        (bytes, 6 + gate_tensors)
+    }
+
+    pub(super) fn aux_byte_len(&self) -> usize {
+        self.output_gate.as_ref().map_or(0, DeviceBuffer::byte_len)
+            + self.up_out.byte_len()
+            + self.gate_out.byte_len()
+            + self.act_out.byte_len()
+            + self.bf16_act.byte_len()
+            + self.x_quant.byte_len()
+            + self.x_scale.byte_len()
+    }
+
+    pub(super) fn is_cublas_free(&self, mode: Int8Decode, has_pre_quant: bool) -> bool {
+        mode == Int8Decode::Fast
+            && has_pre_quant
+            && quantised_width(&self.up) == Some(self.hidden)
+            && quantised_width(&self.gate) == Some(self.hidden)
+            && quantised_width(&self.down) == Some(self.width)
+    }
+
+    pub(super) fn run(
+        &mut self,
+        cuda: &Cuda,
+        blas: &Blas,
+        mode: Int8Decode,
+        input: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
+    ) -> Result<(), DeviceError> {
+        let up_gate_fused = {
+            let mut pairs = [
+                (&self.up, &mut self.up_out),
+                (&self.gate, &mut self.gate_out),
+            ];
+            if let Some((xq, xs)) = pre_quant {
+                try_dp4a_group_with(cuda, mode, &mut pairs, xq, xs)?
+            } else {
+                try_dp4a_group(
+                    cuda,
+                    mode,
+                    &mut pairs,
+                    input,
+                    &mut self.x_quant,
+                    &mut self.x_scale,
+                    None,
+                )?
+            }
+        };
+        if !up_gate_fused {
+            matvec_selected(
+                cuda,
+                blas,
+                mode,
+                &self.up,
+                &mut self.up_out,
+                input,
+                &mut self.bf16_act,
+                &mut self.x_quant,
+                &mut self.x_scale,
+            )?;
+            matvec_selected(
+                cuda,
+                blas,
+                mode,
+                &self.gate,
+                &mut self.gate_out,
+                input,
+                &mut self.bf16_act,
+                &mut self.x_quant,
+                &mut self.x_scale,
+            )?;
+        }
+        let fused_down_quant = (mode == Int8Decode::Fast
+            && quantised_width(&self.down) == Some(self.width))
+        .then_some(self.width);
+        if fused_down_quant.is_some() {
+            act_mul_quantize(
+                cuda,
+                GatedActivation::Silu,
+                &mut self.act_out,
+                &self.gate_out,
+                &self.up_out,
+                QuantTarget {
+                    xq: &mut self.x_quant,
+                    xs: &mut self.x_scale,
+                    cols: self.width,
+                },
+                self.width,
+            )?;
+        } else {
+            silu_mul_n(
+                cuda,
+                &mut self.act_out,
+                &self.gate_out,
+                &self.up_out,
+                self.width,
+            )?;
+        }
+        matvec_selected_ready(
+            cuda,
+            blas,
+            mode,
+            &self.down,
+            out,
+            &self.act_out,
+            &mut self.bf16_act,
+            &mut self.x_quant,
+            &mut self.x_scale,
+            fused_down_quant,
+        )?;
+        if let Some(gate_w) = &self.output_gate {
+            dot_sigmoid_scale_f32(cuda, out, gate_w, input, self.hidden)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn run_batch(
+        &mut self,
+        gemm: &prefill::Gemm,
+        scratch: &mut Option<SharedBatchScratch>,
+        input: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        let buf = SharedBatchScratch::ensure(
+            scratch,
+            gemm.cuda,
+            n,
+            self.width,
+            self.hidden,
+            self.output_gate.is_some(),
+        )?;
+        gemm.project(
+            Op::GateUp,
+            &mut buf.gemm,
+            &self.up,
+            input,
+            &mut buf.up_out,
+            n,
+        )?;
+        gemm.project_again(
+            Op::GateUp,
+            &mut buf.gemm,
+            &self.gate,
+            input,
+            &mut buf.gate_out,
+            n,
+        )?;
+        silu_mul_n(
+            gemm.cuda,
+            &mut buf.act_out,
+            &buf.gate_out,
+            &buf.up_out,
+            n * self.width,
+        )?;
+        gemm.project(Op::Down, &mut buf.gemm, &self.down, &buf.act_out, out, n)?;
+        if let (Some(gate_w), Some(logits)) = (&self.output_gate, &mut buf.gate_logits) {
+            gemm.blas.gemm_f32(
+                logits,
+                gate_w,
+                input,
+                GemmShape {
+                    rows: 1,
+                    n,
+                    cols: self.hidden,
+                    stride: self.hidden,
+                },
+            )?;
+            scale_by_sigmoid_rows(gemm.cuda, out, logits, n, self.hidden)?;
+        }
+        Ok(())
+    }
+}
+
+/// Prefill-scoped temporary scratch for batched [`DeviceSharedFfn`] execution.
+pub(super) struct SharedBatchScratch {
+    pub(super) up_out: DeviceBuffer,
+    pub(super) gate_out: DeviceBuffer,
+    pub(super) act_out: DeviceBuffer,
+    pub(super) gate_logits: Option<DeviceBuffer>,
+    pub(super) gemm: prefill::GemmScratch,
+}
+
+impl SharedBatchScratch {
+    pub(super) fn ensure<'a>(
+        slot: &'a mut Option<Self>,
+        cuda: &Cuda,
+        n: usize,
+        width: usize,
+        hidden: usize,
+        need_gate_logits: bool,
+    ) -> Result<&'a mut Self, CudaError> {
+        let widest = hidden.max(width);
+        let blocks = widest.div_ceil(32).max(1);
+        let fits = slot.as_ref().is_some_and(|s| {
+            s.up_out.len() >= n * width
+                && s.gate_out.len() >= n * width
+                && s.act_out.len() >= n * width
+                && s.gemm.bf16.iter().any(|b| b.len() >= n * widest)
+                && s.gemm.xq.len() >= n * blocks * 32
+                && s.gemm.xsc.len() >= n * blocks
+                && (!need_gate_logits || s.gate_logits.as_ref().is_some_and(|b| b.len() >= n))
+        });
+        if !fits {
+            *slot = None;
+            let gemm = prefill::GemmScratch {
+                bf16: vec![cuda.alloc_bf16(n * widest)?],
+                xq: cuda.alloc_i8(n * blocks * 32)?,
+                xsc: cuda.alloc_f32(n * blocks)?,
+                xq2: cuda.alloc_i8(n * blocks * 32)?,
+                xsc2: cuda.alloc_f32(n * blocks)?,
+                reuse: Default::default(),
+            };
+            let gate_logits = if need_gate_logits {
+                Some(cuda.alloc_f32(n)?)
+            } else {
+                None
+            };
+            *slot = Some(Self {
+                up_out: cuda.alloc_f32(n * width)?,
+                gate_out: cuda.alloc_f32(n * width)?,
+                act_out: cuda.alloc_f32(n * width)?,
+                gate_logits,
+                gemm,
+            });
+        }
+        Ok(slot.as_mut().expect("shared batch scratch allocated"))
+    }
+}
+
+/// Prefill-scoped temporary scratch reused across MoE layers in one prefill.
+///
+/// Initialises empty (zero device bytes) and drops when the prefill batch ends,
+/// keeping load-time residency budgets unchanged.
+#[derive(Default)]
+pub(super) struct MoeBatchScratch {
+    pub(super) table: TableRoutedBatchScratch,
+    pub(super) native: NativeRoutedBatchScratch,
+    pub(super) shared: Option<SharedBatchScratch>,
+    pub(super) host_routed_out: Option<DeviceBuffer>,
+    pub(super) host_batch_xs: Option<PinnedBuffer>,
+    pub(super) host_batch_ys: Option<PinnedBuffer>,
+    pub(super) host_h2d_event: Option<StreamEvent>,
+    pub(super) host_h2d_pending: bool,
+}
+
+impl MoeBatchScratch {
+    /// Pre-allocates worst-case MoE batch scratch across `model.layers` for `n`
+    /// rows so VRAM budgeting happens during batch-size probing instead of
+    /// failing lazily inside `prefill_batched` / `prefill_looped`.
+    pub(super) fn preallocate(
+        cuda: &Cuda,
+        model: &DeviceModel,
+        n: usize,
+    ) -> Result<Self, CudaError> {
+        let mut shared_shape: Option<(usize, usize, bool)> = None;
+        let mut host_routed_hidden: Option<usize> = None;
+        let mut table_shape: Option<(usize, usize, usize, usize)> = None;
+        let mut native_shape: Option<(usize, usize, usize, usize)> = None;
+
+        let record_shared = |acc: &mut Option<(usize, usize, bool)>, s: &DeviceSharedFfn| {
+            let need_gate = s.output_gate.is_some();
+            *acc = Some(match *acc {
+                Some((w, h, g)) => (w.max(s.width), h.max(s.hidden), g || need_gate),
+                None => (s.width, s.hidden, need_gate),
+            });
+        };
+        let record_moe = |acc: &mut Option<(usize, usize, usize, usize)>,
+                          shape: (usize, usize, usize, usize)| {
+            *acc = Some(match *acc {
+                Some((e, k, w, h)) => (
+                    e.max(shape.0),
+                    k.max(shape.1),
+                    w.max(shape.2),
+                    h.max(shape.3),
+                ),
+                None => shape,
+            });
+        };
+
+        for layer in &model.layers {
+            match &layer.ffn {
+                DeviceFfn::Dense(_) => {}
+                DeviceFfn::HostRouted(host) => {
+                    if let Some(shared) = &host.gpu_shared {
+                        record_shared(&mut shared_shape, shared);
+                        host_routed_hidden =
+                            Some(host_routed_hidden.map_or(host.hidden, |h| h.max(host.hidden)));
+                    }
+                }
+                DeviceFfn::DeviceRouted(routed) => match routed.as_ref() {
+                    DeviceRoutedFfn::Table(table) => {
+                        if let Some(shared) = &table.shared {
+                            record_shared(&mut shared_shape, shared);
+                        }
+                        record_moe(
+                            &mut table_shape,
+                            (
+                                table.experts.experts(),
+                                table.top_k,
+                                table.experts.intermediate(),
+                                table.experts.hidden(),
+                            ),
+                        );
+                    }
+                    DeviceRoutedFfn::Native(native) => {
+                        record_moe(&mut native_shape, native.batch_shape());
+                    }
+                },
+            }
+        }
+
+        let mut scratch = Self::default();
+        if let Some((width, hidden, need_gate)) = shared_shape {
+            SharedBatchScratch::ensure(&mut scratch.shared, cuda, n, width, hidden, need_gate)?;
+        }
+        if let Some(hidden) = host_routed_hidden {
+            scratch.host_routed_out = Some(cuda.alloc_f32(n * hidden)?);
+            scratch.host_h2d_event = Some(StreamEvent::new(cuda)?);
+        }
+        if let Some((experts, top_k, width, hidden)) = table_shape {
+            scratch
+                .table
+                .preallocate(cuda, n, experts, top_k, width, hidden)?;
+        }
+        if let Some((experts, top_k, width, hidden)) = native_shape {
+            scratch
+                .native
+                .preallocate(cuda, n, experts, top_k, width, hidden)?;
+        }
+        Ok(scratch)
+    }
+}
+
+impl Drop for MoeBatchScratch {
+    fn drop(&mut self) {
+        if self.host_h2d_pending {
+            if let Some(event) = &self.host_h2d_event {
+                let _ = event.synchronize();
+            }
+            self.host_h2d_pending = false;
+        }
+    }
+}
+
+/// On-device level-table (`nq4` / `tq`) routed mixture-of-experts FFN.
+pub(super) struct TableRoutedFfn {
+    pub(super) router: DeviceBuffer,
+    pub(super) bias: Option<DeviceBuffer>,
+    pub(super) bias_len: usize,
+    pub(super) experts: TableExpertLayout,
+    pub(super) shared: Option<DeviceSharedFfn>,
+    pub(super) top_k: usize,
+    pub(super) route_scale: f32,
+    pub(super) norm_eps: f32,
+    pub(super) router_score: mantle_engine::RouterScore,
+    pub(super) activation: RoutedActivation,
+    pub(super) scratch: TableRoutedScratch,
+}
+
+pub(super) fn raw_table_mat(weight: &Weight) -> Result<&Mat, DeviceError> {
+    match weight {
+        Weight::QuantRaw { mat, .. } | Weight::Packed4 { mat, .. } => Ok(mat),
+        _ => Err(unsupported(format!(
+            "{}: on-device table MoE requires raw nq4/tq weights",
+            weight.name()
+        ))),
+    }
+}
+
+impl TableRoutedFfn {
+    pub(super) fn from_moe(
+        cuda: &Cuda,
+        moe: &MoELayer,
+        hidden: usize,
+        cache: &mut WeightCache,
+    ) -> Result<Self, DeviceError> {
+        let experts = moe.experts.len();
+        let (router, bias, bias_len) = upload_router_and_bias(cuda, moe, experts, hidden)?;
+        let (experts_layout, intermediate) = match &moe.experts {
+            MoEExperts::Separate(list) => {
+                let mut gates = Vec::with_capacity(list.len());
+                let mut ups = Vec::with_capacity(list.len());
+                let mut downs = Vec::with_capacity(list.len());
+                for expert in list {
+                    gates.push(raw_table_mat(&expert.gate)?);
+                    ups.push(raw_table_mat(&expert.up)?);
+                    downs.push(raw_table_mat(&expert.down)?);
+                }
+                let width = ups[0].rows;
+                (
+                    TableExpertLayout::Separate {
+                        gate: TableExpertMatrix::from_separate(cuda, &gates)?,
+                        up: TableExpertMatrix::from_separate(cuda, &ups)?,
+                        down: TableExpertMatrix::from_separate(cuda, &downs)?,
+                    },
+                    width,
+                )
+            }
+            MoEExperts::Stacked(stacked) => {
+                let (StackedMat::Quant(gu), StackedMat::Quant(dn)) =
+                    (&stacked.gate_up, &stacked.down)
+                else {
+                    return Err(unsupported(
+                        "on-device table MoE requires stacked quant experts",
+                    ));
+                };
+                let layout = match stacked.rows {
+                    StackedRows::Interleaved => TableGateUpLayout::Interleaved,
+                    StackedRows::Halves => TableGateUpLayout::Halves,
+                };
+                (
+                    TableExpertLayout::Stacked {
+                        gate_up: TableExpertMatrix::from_stacked(
+                            cuda,
+                            gu,
+                            stacked.experts,
+                            2 * stacked.intermediate,
+                        )?,
+                        down: TableExpertMatrix::from_stacked(cuda, dn, stacked.experts, hidden)?,
+                        layout,
+                    },
+                    stacked.intermediate,
+                )
+            }
+        };
+        let shared = moe
+            .shared
+            .as_ref()
+            .map(|s| DeviceSharedFfn::from_shared(cuda, s, hidden, cache))
+            .transpose()?;
+        let scratch = TableRoutedScratch::new(cuda, experts, moe.top_k, intermediate, hidden)?;
+        Ok(Self {
+            router,
+            bias,
+            bias_len,
+            experts: experts_layout,
+            shared,
+            top_k: moe.top_k,
+            route_scale: moe.route_scale,
+            norm_eps: moe.norm_eps,
+            router_score: moe.router_score,
+            activation: routed_activation(moe.activation),
+            scratch,
+        })
+    }
+
+    pub(super) fn aux_byte_len(&self) -> usize {
+        self.router.byte_len()
+            + self.bias.as_ref().map_or(0, DeviceBuffer::byte_len)
+            + self.experts.byte_len()
+            + self
+                .shared
+                .as_ref()
+                .map_or(0, DeviceSharedFfn::aux_byte_len)
+            + self.scratch.byte_len()
+    }
+
+    pub(super) fn run(
+        &mut self,
+        cuda: &Cuda,
+        blas: &Blas,
+        mode: Int8Decode,
+        input: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
+    ) -> Result<(), DeviceError> {
+        let can_fork_shared = cuda.profile_handle().is_none()
+            && self
+                .shared
+                .as_ref()
+                .is_some_and(|s| s.is_cublas_free(mode, true));
+        let (accumulate, pending_join, routed_pre_quant) = if let Some((xq, xs)) = pre_quant {
+            let (acc, join) = if let Some(shared) = &mut self.shared {
+                if can_fork_shared {
+                    let (aux, guard) = cuda.fork_aux()?;
+                    shared.run(&aux, blas, mode, input, out, Some((xq, xs)))?;
+                    (true, Some(guard))
+                } else {
+                    shared.run(cuda, blas, mode, input, out, Some((xq, xs)))?;
+                    (true, None)
+                }
+            } else {
+                (false, None)
+            };
+            (acc, join, TablePreQuant::External { xq, xs })
+        } else if mode == Int8Decode::Fast {
+            let hidden = self.experts.hidden();
+            self.scratch.quantize_x(cuda, input, hidden)?;
+            let (acc, join) = if let Some(shared) = &mut self.shared {
+                let (xq, xs) = self.scratch.x_quant_buffers();
+                if can_fork_shared {
+                    let (aux, guard) = cuda.fork_aux()?;
+                    shared.run(&aux, blas, mode, input, out, Some((xq, xs)))?;
+                    (true, Some(guard))
+                } else {
+                    shared.run(cuda, blas, mode, input, out, Some((xq, xs)))?;
+                    (true, None)
+                }
+            } else {
+                (false, None)
+            };
+            (acc, join, TablePreQuant::ScratchReady)
+        } else {
+            let acc = if let Some(shared) = &mut self.shared {
+                shared.run(cuda, blas, mode, input, out, None)?;
+                true
+            } else {
+                false
+            };
+            (acc, None, TablePreQuant::QuantizeScratch)
+        };
+        crate::moe::routed_table_ffn_inner(
+            cuda,
+            blas,
+            input,
+            &self.router,
+            self.bias.as_ref(),
+            self.bias_len,
+            &self.experts,
+            self.top_k,
+            self.route_scale,
+            self.norm_eps,
+            self.router_score,
+            self.activation,
+            &mut self.scratch,
+            out,
+            accumulate,
+            routed_pre_quant,
+            pending_join,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn run_batch(
+        &mut self,
+        gemm: &prefill::Gemm,
+        moe_scratch: &mut MoeBatchScratch,
+        input: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        let accumulate = if let Some(shared) = &mut self.shared {
+            shared.run_batch(gemm, &mut moe_scratch.shared, input, out, n)?;
+            true
+        } else {
+            false
+        };
+        routed_table_ffn_batch(
+            gemm.cuda,
+            gemm.blas,
+            input,
+            &self.router,
+            self.bias.as_ref(),
+            self.bias_len,
+            &self.experts,
+            self.top_k,
+            self.route_scale,
+            self.norm_eps,
+            self.router_score,
+            self.activation,
+            &mut moe_scratch.table,
+            out,
+            n,
+            accumulate,
+        )?;
+        Ok(())
+    }
+}
+
+/// On-device routed MoE FFN (native `NVFP4`/`MXFP8` or level-table `nq4`/`tq`).
+pub(super) enum DeviceRoutedFfn {
+    Native(Box<looped::NativeRoutedFfn>),
+    Table(Box<TableRoutedFfn>),
+}
+
+impl DeviceRoutedFfn {
+    pub(super) fn from_moe(
+        cuda: &Cuda,
+        moe: &MoELayer,
+        hidden: usize,
+        cache: &mut WeightCache,
+    ) -> Result<Self, DeviceError> {
+        if looped::supports_native_device_moe(moe) {
+            Ok(Self::Native(Box::new(looped::NativeRoutedFfn::from_moe(
+                cuda, moe, hidden,
+            )?)))
+        } else {
+            Ok(Self::Table(Box::new(TableRoutedFfn::from_moe(
+                cuda, moe, hidden, cache,
+            )?)))
+        }
+    }
+
+    pub(super) fn aux_byte_len(&self) -> usize {
+        match self {
+            Self::Native(native) => native.byte_len(),
+            Self::Table(table) => table.aux_byte_len(),
+        }
+    }
+
+    pub(super) fn graph_key(
+        &self,
+        layer_index: usize,
+        input: &DeviceBuffer,
+        out: &DeviceBuffer,
+        pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
+        mode: Int8Decode,
+    ) -> RoutedFfnGraphKey {
+        let router = match self {
+            Self::Native(native) => native.router_address(),
+            Self::Table(table) => table.router.address(),
+        };
+        let (pre_quant_xq, pre_quant_xs) =
+            pre_quant.map_or((0, 0), |(xq, xs)| (xq.address(), xs.address()));
+        RoutedFfnGraphKey {
+            layer_index,
+            router,
+            input: input.address(),
+            out: out.address(),
+            pre_quant_xq,
+            pre_quant_xs,
+            mode,
+        }
+    }
+
+    pub(super) fn run(
+        &mut self,
+        cuda: &Cuda,
+        blas: &Blas,
+        mode: Int8Decode,
+        input: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
+    ) -> Result<(), DeviceError> {
+        match self {
+            Self::Native(native) => native.run(cuda, blas, input, out),
+            Self::Table(table) => table.run(cuda, blas, mode, input, out, pre_quant),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_graphed(
+        &mut self,
+        cuda: &Cuda,
+        blas: &Blas,
+        mode: Int8Decode,
+        layer_index: usize,
+        input: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
+        graphs: Option<&mut GraphCache>,
+    ) -> Result<(), DeviceError> {
+        if let Some(graphs) = graphs {
+            let key = self.graph_key(layer_index, input, out, pre_quant, mode);
+            return graphs.run_routed(cuda, key, |cuda| {
+                self.run(cuda, blas, mode, input, out, pre_quant)
+            });
+        }
+        self.run(cuda, blas, mode, input, out, pre_quant)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_batch(
+        &mut self,
+        gemm: &prefill::Gemm,
+        mode: Int8Decode,
+        moe_scratch: &mut MoeBatchScratch,
+        input: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        row_in: &mut DeviceBuffer,
+        row_out: &mut DeviceBuffer,
+        hidden: usize,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        if n == 0 {
+            return Ok(());
+        }
+        if n == 1 {
+            row_in.copy_device_range(gemm.cuda, row_in, 0, input, 0, hidden)?;
+            self.run(gemm.cuda, gemm.blas, mode, row_in, row_out, None)?;
+            out.copy_device_range(gemm.cuda, out, 0, row_out, 0, hidden)?;
+            return Ok(());
+        }
+        match self {
+            Self::Native(native) => {
+                native.run_batch(gemm.cuda, gemm.blas, &mut moe_scratch.native, input, out, n)
+            }
+            Self::Table(table) => table.run_batch(gemm, moe_scratch, input, out, n),
+        }
+    }
+}
+
+pub(super) const MAX_ROUTED_TOP_K: usize = 16;
+
+pub(super) fn supports_device_host_router(moe: &MoELayer, hidden: usize) -> bool {
+    let experts = moe.experts.len();
+    hidden > 0
+        && experts > 0
+        && moe.top_k > 0
+        && moe.top_k <= MAX_ROUTED_TOP_K
+        && moe.top_k <= experts
+        && moe.router.rows() == experts
+        && moe.router.cols() == hidden
+        && require_device_embedding(&moe.router).is_ok()
+        && (moe.expert_bias.is_empty() || moe.expert_bias.len() == experts)
+}
+
+/// Device-resident router for a [`HostRoutedFfn`] layer: evaluates the router
+/// matvec and top-k selection on the GPU stream and stages the `top_k` weights
+/// and expert indices down alongside the normed hidden state.
+pub(super) struct DeviceHostRouter {
+    pub(super) router: DeviceBuffer,
+    pub(super) bias: Option<DeviceBuffer>,
+    pub(super) bias_len: usize,
+    pub(super) logits: DeviceBuffer,
+    pub(super) indices: DeviceBuffer,
+    pub(super) weights: DeviceBuffer,
+    pub(super) experts: usize,
+    pub(super) top_k: usize,
+    pub(super) route_scale: f32,
+    pub(super) norm_eps: f32,
+    pub(super) router_score: mantle_engine::RouterScore,
+}
+
+impl DeviceHostRouter {
+    pub(super) fn from_moe(
+        cuda: &Cuda,
+        moe: &MoELayer,
+        hidden: usize,
+    ) -> Result<Self, DeviceError> {
+        let experts = moe.experts.len();
+        let top_k = moe.top_k;
+        let (router, bias, bias_len) = upload_router_and_bias(cuda, moe, experts, hidden)?;
+        Ok(Self {
+            router,
+            bias,
+            bias_len,
+            logits: cuda.alloc_f32(experts)?,
+            indices: cuda.alloc_i32(top_k)?,
+            weights: cuda.alloc_f32(top_k)?,
+            experts,
+            top_k,
+            route_scale: moe.route_scale,
+            norm_eps: moe.norm_eps,
+            router_score: moe.router_score,
+        })
+    }
+
+    pub(super) fn planned_aux_bytes(moe: &MoELayer, hidden: usize) -> (usize, usize) {
+        let experts = moe.experts.len();
+        let router_bytes = router_planned_bytes(moe, experts, hidden);
+        let bias_bytes = if moe.expert_bias.is_empty() {
+            0
+        } else {
+            moe.expert_bias.len() * 4
+        };
+        let scratch_bytes = (experts + 2 * moe.top_k) * 4;
+        let tensors = 1 + usize::from(!moe.expert_bias.is_empty());
+        (router_bytes + bias_bytes + scratch_bytes, tensors)
+    }
+
+    pub(super) fn planned_footprint(moe: &MoELayer, hidden: usize) -> usize {
+        let experts = moe.experts.len();
+        let router_bytes = granule_round(router_planned_bytes(moe, experts, hidden));
+        let bias_bytes = if moe.expert_bias.is_empty() {
+            0
+        } else {
+            moe.expert_bias.len() * 4
+        };
+        let scratch_bytes = (experts + 2 * moe.top_k) * 4;
+        router_bytes
+            .saturating_add(bias_bytes)
+            .saturating_add(scratch_bytes)
+    }
+
+    pub(super) fn aux_byte_len(&self) -> usize {
+        self.router.byte_len()
+            + self.bias.as_ref().map_or(0, DeviceBuffer::byte_len)
+            + self.logits.byte_len()
+            + self.indices.byte_len()
+            + self.weights.byte_len()
+    }
+
+    pub(super) fn can_run(&self, blas: Option<&Blas>) -> bool {
+        self.router.dtype() == DType::BF16 || blas.is_some()
+    }
+
+    pub(super) fn run_and_stage(
+        &mut self,
+        cuda: &Cuda,
+        blas: Option<&Blas>,
+        x: &DeviceBuffer,
+        pinned_in: &mut PinnedBuffer,
+        hidden: usize,
+    ) -> Result<(), CudaError> {
+        crate::moe::route_single_token(
+            cuda,
+            blas,
+            x,
+            &self.router,
+            self.bias.as_ref(),
+            self.bias_len,
+            self.experts,
+            hidden,
+            self.top_k,
+            self.route_scale,
+            self.norm_eps,
+            self.router_score,
+            &mut self.logits,
+            &mut self.indices,
+            &mut self.weights,
+        )?;
+        self.weights
+            .download_words_into_pinned_at(cuda, pinned_in, hidden, self.top_k)?;
+        self.indices.download_words_into_pinned_at(
+            cuda,
+            pinned_in,
+            hidden + self.top_k,
+            self.top_k,
+        )?;
+        Ok(())
+    }
+}

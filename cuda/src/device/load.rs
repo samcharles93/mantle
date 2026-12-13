@@ -1,0 +1,996 @@
+//! Building a `DeviceModel` from a loaded instance: residency planning and layer upload.
+
+use super::*;
+
+impl DeviceModel {
+    /// Load `path`, plan residency, upload every weight once and allocate the
+    /// KV cache and scratch buffers.
+    pub fn load(
+        cuda: Cuda,
+        path: impl AsRef<Path>,
+        options: &DeviceOptions,
+    ) -> Result<Self, DeviceError> {
+        let path = path.as_ref();
+        let file = mcf::File::map(path).map_err(LoadError::from)?;
+        Self::load_from_file(cuda, &file, &path.display().to_string(), options)
+    }
+
+    /// Load from an already-mapped [`mcf::File`] without reopening the path.
+    pub fn load_from_file(
+        cuda: Cuda,
+        file: &mcf::File,
+        label: &str,
+        options: &DeviceOptions,
+    ) -> Result<Self, DeviceError> {
+        if options.max_context == 0 {
+            return Err(unsupported("max_context must be greater than zero"));
+        }
+        let load_options = LoadOptions {
+            // Device weights upload straight from the container mapping: neither
+            // the CPU int8 quant cache nor the CPU 4-bit repack is read here.
+            build_quant_cache: false,
+            cache_q8: false,
+            cache_type: match options.kv_type {
+                DeviceKvType::F16 => KvDtype::F16,
+                DeviceKvType::Q8 => KvDtype::Q8,
+            },
+            disable_swa: options.disable_swa,
+            load_mtp: options.mtp,
+        };
+        let instance =
+            loader::load_model_from_file(file, label, options.max_context, &load_options)?;
+        Self::from_instance(cuda, instance, options)
+    }
+
+    pub(super) fn from_instance(
+        cuda: Cuda,
+        mut instance: Instance,
+        options: &DeviceOptions,
+    ) -> Result<Self, DeviceError> {
+        if options.max_context == 0 {
+            return Err(unsupported("max_context must be greater than zero"));
+        }
+        let cuda = if options.profile {
+            cuda.with_profiler()?
+        } else {
+            cuda
+        };
+        let graphs_enabled =
+            graphs_env_enabled(std::env::var("MANTLE_CUDA_GRAPHS").ok().as_deref());
+        let placement = options.effective_moe_placement();
+        let loop_passes = looped::resolve_loop_passes(&instance, options.loop_passes)?;
+        validate_supported(&instance, options.kv_type, placement, loop_passes)?;
+        let is_looped = looped::is_block_residual_model(&instance);
+
+        // MTP is strictly opt-in via `options.mtp`; never infer it from container contents.
+        if !options.mtp {
+            instance.inkling_mtp = None;
+            instance.qwen4_mtp = None;
+        }
+        let mtp_draft_tokens = if options.mtp {
+            let mtp_weights = match (
+                instance.inkling_mtp.as_deref(),
+                instance.qwen4_mtp.as_deref(),
+            ) {
+                (Some(w), _) => {
+                    if !is_looped {
+                        return Err(unsupported("this MTP head requires a looped decoder"));
+                    }
+                    w
+                }
+                (None, Some(_)) => {
+                    return Err(unsupported(
+                        "CUDA MTP decoding is not implemented for this model's MTP head",
+                    ));
+                }
+                (None, None) => return Err(unsupported("this model has no MTP head")),
+            };
+            mtp::validate_mtp_weights(mtp_weights)?;
+            let layers_n = instance.layers.len();
+            let loop_layers = instance
+                .config
+                .loop_layer_end
+                .min(layers_n)
+                .saturating_sub(instance.config.loop_layer_start.min(layers_n));
+            let total_visits = layers_n + loop_layers * loop_passes.saturating_sub(1);
+            if let Some(&bad) = mtp_weights
+                .config
+                .target_layer_ids
+                .iter()
+                .find(|&&id| id > total_visits)
+            {
+                return Err(unsupported(format!(
+                    "inkling mtp: target_layer_id {bad} exceeds executed visits {total_visits} for passes={loop_passes}"
+                )));
+            }
+            let draft_tokens = mantle_engine::inkling_mtp::resolve_mtp_draft_tokens(
+                mtp_weights.config.block_size,
+                options.mtp_steps,
+            )
+            .map_err(unsupported)?;
+            Some(draft_tokens)
+        } else {
+            None
+        };
+        let extra_ring = instance
+            .inkling_mtp
+            .as_deref()
+            .map_or(0, |m| m.config.block_size);
+
+        let (free_before, total_vram) = cuda.mem_info()?;
+        let budget = options.vram_budget.unwrap_or(free_before);
+        let requested = instance.max_context;
+        let requested_kv = planned_kv_bytes(&instance, options.kv_type, requested, loop_passes)?;
+        let requested_footprint =
+            planned_kv_footprint(&instance, options.kv_type, requested, loop_passes)?;
+        let floor_context = options.fit_context.map_or(requested, |f| f.min(requested));
+        let floor_kv = planned_kv_bytes(&instance, options.kv_type, floor_context, loop_passes)?;
+        // Scratch does not depend on the context, so only the KV cache moves
+        // when the context is fitted.
+        let mtp_verify_scratch = match instance.inkling_mtp.as_deref() {
+            Some(mtp_w) => {
+                let vcfg = looped::LoopedVerifyConfig {
+                    tap_visit_ids: &mtp_w.config.target_layer_ids,
+                    tap_cap: mtp::MTP_TAP_CAP,
+                    max_verify_batch: mtp_w.config.block_size,
+                };
+                looped::planned_looped_verify_scratch_bytes(&instance, loop_passes, vcfg)
+                    + mtp::planned_mtp_scratch_bytes(&mtp_w.config)
+            }
+            None => 0,
+        };
+        let scratch_bytes = scratch_bytes(&dims_of(&instance)?)?
+            .checked_add(if is_looped {
+                looped::LoopedScratch::planned_bytes(&instance)
+            } else {
+                0
+            })
+            .and_then(|v| v.checked_add(mtp_verify_scratch))
+            .ok_or_else(|| shape("residency", "scratch size overflows usize"))?;
+        let (moe_on_device, shared_on_device, router_on_device) = plan_all_moe_residency(
+            &instance,
+            placement,
+            options.kv_type,
+            loop_passes,
+            budget,
+            scratch_bytes,
+            options.fit_context.is_some(),
+            options.vram_budget.is_some(),
+            floor_context,
+            requested,
+        )?;
+        let planned_matrices =
+            planned_weight_bytes_with(&instance, false, &moe_on_device, &shared_on_device)?;
+        let (aux_bytes, aux_tensors) = planned_aux_bytes_with(
+            &instance,
+            &moe_on_device,
+            &shared_on_device,
+            &router_on_device,
+            loop_passes,
+        )?;
+        let planned_weights = planned_matrices
+            .checked_add(aux_bytes)
+            .ok_or_else(|| shape("residency", "resident size overflows usize"))?;
+        let fixed = planned_weights
+            .checked_add(scratch_bytes)
+            .ok_or_else(|| shape("residency", "allocation size overflows usize"))?;
+        // The embedding table goes on the device when it is free (tied to the
+        // output projection) or when it fits beside the smallest
+        // context the caller accepts. Otherwise one row per token is decoded on
+        // the host.
+        let embedding_extra = if embedding_gatherable(&instance.embeddings) {
+            planned_weight_bytes_with(&instance, true, &moe_on_device, &shared_on_device)?
+                .saturating_sub(planned_matrices)
+        } else {
+            usize::MAX
+        };
+        let embed_kv_reserve = if options.vram_budget.is_some() {
+            if options.fit_context.is_some() {
+                floor_kv.saturating_add(FIT_HEADROOM)
+            } else {
+                floor_kv
+            }
+        } else if options.fit_context.is_some() {
+            planned_kv_footprint(&instance, options.kv_type, floor_context, loop_passes)?
+                .saturating_add(FIT_HEADROOM)
+                .saturating_add(AUTO_MOE_DRIVER_OVERHEAD)
+        } else {
+            planned_kv_footprint(&instance, options.kv_type, floor_context, loop_passes)?
+        };
+        let device_embedding = embedding_extra == 0
+            || (embedding_extra != usize::MAX
+                && fixed
+                    .saturating_add(embedding_extra)
+                    .saturating_add(embed_kv_reserve)
+                    <= budget);
+        let (planned_weights, fixed) = if device_embedding {
+            (
+                planned_weights.saturating_add(embedding_extra),
+                fixed.saturating_add(embedding_extra),
+            )
+        } else {
+            (planned_weights, fixed)
+        };
+        let matrices_after_embed =
+            planned_matrices.saturating_add(if device_embedding { embedding_extra } else { 0 });
+        let markov_w1_extra = match instance.inkling_mtp.as_deref() {
+            Some(mtp_w) if embedding_gatherable(&mtp_w.markov.markov_w1) => {
+                planned_weight_bytes_inner(
+                    &instance,
+                    device_embedding,
+                    true,
+                    &moe_on_device,
+                    &shared_on_device,
+                )?
+                .saturating_sub(matrices_after_embed)
+            }
+            _ => usize::MAX,
+        };
+        let device_markov_w1 = markov_w1_extra == 0
+            || (markov_w1_extra != usize::MAX
+                && fixed
+                    .saturating_add(markov_w1_extra)
+                    .saturating_add(embed_kv_reserve)
+                    <= budget);
+        let (planned_weights, fixed) = if device_markov_w1 {
+            (
+                planned_weights.saturating_add(markov_w1_extra),
+                fixed.saturating_add(markov_w1_extra),
+            )
+        } else {
+            (planned_weights, fixed)
+        };
+        let refuse = |free: usize, weights: usize| DeviceError::InsufficientVram {
+            needed: weights
+                .saturating_add(requested_kv)
+                .saturating_add(scratch_bytes),
+            free,
+            weights,
+            kv: requested_kv,
+            scratch: scratch_bytes,
+            context: requested,
+        };
+        // The plan only refuses early and cheaply, before anything is
+        // uploaded: the smallest context the caller accepts must fit.
+        if fixed.saturating_add(floor_kv) > budget {
+            return Err(refuse(budget, planned_weights));
+        }
+        let mut dims = dims_of(&instance)?;
+
+        // Everything that does not depend on the context goes first, so the
+        // KV cache is sized from the memory that is really left.
+        let blas = Blas::new(&cuda)?;
+        let mut cache: WeightCache = HashMap::new();
+        let mut v_ones_cache: HashMap<usize, Rc<DeviceBuffer>> = HashMap::new();
+        let output = upload_weight(&cuda, &instance.output, &mut cache)?;
+        let resident_embedding = if device_embedding {
+            Some(upload_weight(&cuda, &instance.embeddings, &mut cache)?)
+        } else {
+            None
+        };
+        let head_input = match &instance.head_input {
+            HeadInput::Norm(norm) => DeviceHeadInput::Norm(upload_values(&cuda, norm)?),
+            HeadInput::Streams(mixer) => {
+                DeviceHeadInput::Streams(Box::new(upload_mixer(&cuda, mixer, &mut cache)?))
+            }
+        };
+
+        let per_layer = match &instance.gemma4_per_layer {
+            Some(pl) => Some(DevicePerLayerInputs {
+                embeddings: pl.embeddings.clone(),
+                projection: upload_weight(&cuda, &pl.projection, &mut cache)?,
+                projection_norm: upload_values(&cuda, &pl.projection_norm)?,
+                hidden_size: pl.hidden_size,
+                layer_count: pl.layer_count,
+                embedding_scale: pl.embedding_scale,
+                projection_scale: pl.projection_scale,
+                input_scale: pl.input_scale,
+            }),
+            None => None,
+        };
+
+        let mut layers = Vec::with_capacity(instance.layers.len());
+        for (index, layer) in instance.layers.iter().enumerate() {
+            layers.push(upload_layer(
+                &cuda,
+                &instance,
+                index,
+                layer,
+                moe_on_device[index],
+                router_on_device[index],
+                shared_on_device[index],
+                &mut cache,
+                &mut v_ones_cache,
+            )?);
+        }
+
+        let scratch = Scratch::new(&cuda, &dims)?;
+        let step_meta = cuda.alloc_i32(2)?;
+        let verify_cfg = instance
+            .inkling_mtp
+            .as_deref()
+            .map(|mtp_w| looped::LoopedVerifyConfig {
+                tap_visit_ids: &mtp_w.config.target_layer_ids,
+                tap_cap: mtp::MTP_TAP_CAP,
+                max_verify_batch: mtp_w.config.block_size,
+            });
+        let looped_static = if is_looped {
+            Some(looped::DeviceLooped::build_static(
+                &cuda,
+                &instance,
+                loop_passes,
+                verify_cfg,
+            )?)
+        } else {
+            None
+        };
+        let mtp_static = match (instance.inkling_mtp.as_deref(), mtp_draft_tokens) {
+            (Some(mtp_w), Some(draft_tokens)) => Some(mtp::MtpStatic::build(
+                &cuda,
+                mtp_w,
+                draft_tokens,
+                device_markov_w1,
+                &mut cache,
+            )?),
+            _ => None,
+        };
+
+        let actual_aux_bytes = actual_aux_bytes(
+            &head_input,
+            per_layer.as_ref(),
+            looped_static
+                .as_ref()
+                .map_or(0, looped::LoopedStatic::aux_byte_len)
+                + mtp_static.as_ref().map_or(0, mtp::MtpStatic::aux_byte_len),
+            &layers,
+            &v_ones_cache,
+        );
+        debug_assert_eq!(aux_bytes, actual_aux_bytes);
+        let weight_tensors = cache.len() + aux_tensors;
+        let weight_bytes = cache
+            .values()
+            .map(|buffers| {
+                buffers.primary.byte_len()
+                    + buffers.scales.as_ref().map_or(0, |b| b.byte_len())
+                    + buffers.sub_scales.as_ref().map_or(0, |b| b.byte_len())
+            })
+            .sum::<usize>()
+            + actual_aux_bytes;
+        let actual_scratch_bytes = scratch.byte_len()
+            + step_meta.byte_len()
+            + looped_static
+                .as_ref()
+                .map_or(0, looped::LoopedStatic::scratch_byte_len)
+            + mtp_static
+                .as_ref()
+                .map_or(0, mtp::MtpStatic::scratch_byte_len);
+        debug_assert_eq!(scratch_bytes, actual_scratch_bytes);
+
+        // The measured difference carries what the plan cannot see: the
+        // cuBLAS handle and allocator granularity.
+        let (free_now, _) = cuda.mem_info()?;
+        let actual_resident_bytes = free_before.saturating_sub(free_now);
+        // The budget caps the plan. The device is held to what it reports now.
+        let planned_room = budget.saturating_sub(fixed);
+        let planned_cost = |context: usize| {
+            planned_kv_bytes(&instance, options.kv_type, context, loop_passes).ok()
+        };
+        let measured_cost = |context: usize| {
+            planned_kv_footprint(&instance, options.kv_type, context, loop_passes).ok()
+        };
+        let mut requested_context = None;
+        let context = if let Some(floor) = options.fit_context {
+            // The budget caps the plan; the device is held to the allocator's
+            // footprint of what it reports free now.
+            let by_budget = largest_context_within(
+                requested,
+                planned_room.saturating_sub(FIT_HEADROOM),
+                planned_cost,
+            );
+            let by_device = largest_context_within(
+                requested,
+                free_now.saturating_sub(FIT_HEADROOM),
+                measured_cost,
+            );
+            let fitted = by_budget
+                .zip(by_device)
+                .map(|(budgeted, measured)| budgeted.min(measured))
+                .filter(|&context| context >= floor.min(requested));
+            let Some(context) = fitted else {
+                return Err(refuse(
+                    budget.min(actual_resident_bytes.saturating_add(free_now)),
+                    planned_weights.max(actual_resident_bytes.saturating_sub(scratch_bytes)),
+                ));
+            };
+            if context < requested {
+                requested_context = Some(requested);
+            }
+            context
+        } else {
+            if requested_kv > planned_room || requested_footprint > free_now {
+                return Err(refuse(
+                    budget.min(actual_resident_bytes.saturating_add(free_now)),
+                    planned_weights.max(actual_resident_bytes.saturating_sub(scratch_bytes)),
+                ));
+            }
+            requested
+        };
+        instance.max_context = context;
+        dims.max_context = context;
+        let kv_bytes = planned_kv_bytes(&instance, options.kv_type, context, loop_passes)?;
+        let total_needed = fixed
+            .checked_add(kv_bytes)
+            .ok_or_else(|| shape("residency", "allocation size overflows usize"))?;
+
+        let (kv, looped_state) = match looped_static {
+            Some(state) => {
+                let state =
+                    state.with_kv(&cuda, &instance, context, options.kv_type, extra_ring)?;
+                (
+                    (0..instance.layers.len()).map(|_| None).collect(),
+                    Some(Box::new(state)),
+                )
+            }
+            None => {
+                let mut kv = Vec::with_capacity(instance.layers.len());
+                for layer in &instance.layers {
+                    kv.push(allocate_kv(
+                        &cuda,
+                        layer,
+                        context,
+                        options.kv_type,
+                        false,
+                        0,
+                    )?);
+                }
+                (kv, None)
+            }
+        };
+        let mtp_state = match mtp_static {
+            Some(state) => Some(Box::new(state.with_kv(&cuda, context)?)),
+            None => None,
+        };
+        let actual_kv_bytes: usize = match &looped_state {
+            Some(state) => state.kv_byte_len(),
+            None => kv.iter().flatten().map(DeviceKv::byte_len).sum(),
+        } + mtp_state
+            .as_deref()
+            .map_or(0, mtp::DeviceInklingMtp::kv_byte_len);
+        debug_assert_eq!(kv_bytes, actual_kv_bytes);
+        debug_assert_eq!(total_needed, weight_bytes + kv_bytes + scratch_bytes);
+        let (free_after, _) = cuda.mem_info()?;
+
+        let config = &instance.config;
+        let embedding = instance.embeddings.clone();
+        let host_ple_row = per_layer
+            .as_ref()
+            .map_or_else(Vec::new, |pl| vec![0.0; pl.total_size()]);
+        let mut device_expert_layers = 0usize;
+        let mut host_expert_layers = 0usize;
+        let mut host_weight_bytes = 0usize;
+        for (index, layer) in instance.layers.iter().enumerate() {
+            if layer.moe.is_some() {
+                match &layers[index].ffn {
+                    DeviceFfn::DeviceRouted(_) => device_expert_layers += 1,
+                    DeviceFfn::HostRouted(host) => {
+                        host_expert_layers += 1;
+                        host_weight_bytes += host.block.weight_bytes();
+                    }
+                    DeviceFfn::Dense(_) => {}
+                }
+            }
+        }
+        Ok(Self {
+            // A profile run replays no graphs: a captured FFN is one launch, so
+            // its inner phases would be invisible in the table.
+            graphs: GraphCache::new(
+                options.graph_replay
+                    && graphs_enabled
+                    && !options.profile
+                    && !mantle_engine::profile::enabled(),
+            ),
+            blas,
+            cuda,
+            layers,
+            kv,
+            scratch,
+            step_meta,
+            embedding,
+            resident_embedding,
+            per_layer,
+            looped: looped_state,
+            mtp: mtp_state,
+            output,
+            head_input,
+            host_token_row: vec![0.0; dims.hidden],
+            host_ple_row,
+            unpadded_vocab_size: config.unpadded_vocab_size,
+            dims,
+            rms_epsilon: instance.rms_epsilon,
+            embedding_multiplier: config.embedding_multiplier,
+            mu_p_scale: instance.mu_p_scale,
+            residual_scale: if config.residual_scale == 0.0 {
+                1.0
+            } else {
+                config.residual_scale
+            },
+            lm_head_multiplier: config.lm_head_multiplier,
+            final_logit_softcap: config.final_logit_softcap,
+            attn_logit_softcap: config.attn_logit_softcap,
+            int8_decode: options.int8_decode,
+            kv_type: options.kv_type,
+            pos: 0,
+            checkpoints: Vec::new(),
+            prefill_stats: PrefillStats::default(),
+            untiled_prefill_attention: false,
+            mma_terms: options.mma_terms,
+            prefill_batch_rows_cap: 0,
+            inject_batch_alloc_failure: false,
+            arch: config.arch.clone(),
+            reset_error: None,
+            residency: ResidencyReport {
+                weight_tensors,
+                weight_bytes,
+                context: dims.max_context,
+                requested_context,
+                kv_bytes,
+                scratch_bytes,
+                host_weight_bytes,
+                device_expert_layers,
+                host_expert_layers,
+                total_needed,
+                actual_resident_bytes,
+                free_before,
+                free_after,
+                total_vram,
+            },
+        })
+    }
+}
+
+pub(super) fn upload_conv_kernel(
+    cuda: &Cuda,
+    kernel: &ConvKernel,
+) -> Result<DeviceBuffer, DeviceError> {
+    let want = kernel
+        .rows
+        .checked_mul(kernel.cols)
+        .ok_or_else(|| shape(&kernel.name, "conv kernel size overflows usize"))?;
+    if kernel.data.len() != want {
+        return Err(shape(
+            &kernel.name,
+            format!("conv kernel has {} values, want {want}", kernel.data.len()),
+        ));
+    }
+    Ok(cuda.alloc_from(&kernel.data)?)
+}
+
+pub(super) fn allocate_kv(
+    cuda: &Cuda,
+    layer: &Layer,
+    max_context: usize,
+    kv_type: DeviceKvType,
+    is_block: bool,
+    extra_ring: usize,
+) -> Result<Option<DeviceKv>, DeviceError> {
+    let stride = layer.kv_stride();
+    // A sharing consumer reads its source's cache and allocates nothing.
+    if stride == 0 || layer.is_recurrent || layer.shared_kv_source.is_some() {
+        return Ok(None);
+    }
+    let cache_len = layer_kv_cache_len(layer, max_context, is_block, extra_ring);
+    let storage = allocate_kv_storage(cuda, kv_type, cache_len, stride)?;
+    let (qsa_tail, qsa_blocks) = match &layer.qsa_indexer {
+        Some(qsa) => (
+            Some(cuda.alloc_f32(qsa.compress_ratio * qsa.head_dim)?),
+            Some(cuda.alloc_f32((cache_len / qsa.compress_ratio).max(1) * qsa.head_dim)?),
+        ),
+        None => (None, None),
+    };
+    Ok(Some(DeviceKv {
+        storage,
+        kv_stride: stride,
+        cache_len,
+        // The loader shortens a sliding-window layer's cache to its window, so
+        // a cache shorter than the run's context limit is a ring by
+        // construction. A full-context cache never wraps.
+        ring: cache_len < max_context,
+        qsa_tail,
+        qsa_blocks,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn upload_layer(
+    cuda: &Cuda,
+    instance: &Instance,
+    index: usize,
+    layer: &Layer,
+    moe_on_device: bool,
+    router_on_device: bool,
+    shared_on_device: bool,
+    cache: &mut WeightCache,
+    v_ones_cache: &mut HashMap<usize, Rc<DeviceBuffer>>,
+) -> Result<DeviceLayer, DeviceError> {
+    let ffn = match &layer.moe {
+        Some(block) if !moe_on_device => DeviceFfn::HostRouted(Box::new(HostRoutedFfn::new(
+            cuda,
+            block.clone(),
+            instance.config.embedding_length,
+            router_on_device,
+            shared_on_device,
+            cache,
+        )?)),
+        Some(block) => DeviceFfn::DeviceRouted(Box::new(DeviceRoutedFfn::from_moe(
+            cuda,
+            block,
+            instance.config.embedding_length,
+            cache,
+        )?)),
+        None => {
+            let (up, gate, down) = dense_ffn_weights(layer, index)?;
+            DeviceFfn::Dense(Box::new(DenseFfn {
+                width: up.rows(),
+                up: upload_weight(cuda, up, cache)?,
+                gate: upload_weight(cuda, gate, cache)?,
+                down: upload_weight(cuda, down, cache)?,
+            }))
+        }
+    };
+    let block = looped::upload_block_layer(cuda, layer, cache)?;
+    let ffn_activation = parse_ffn_activation(&layer.ffn_activation)?;
+    let ple = match &layer.gemma4_ple {
+        Some(ple) => Some(DevicePleLayer {
+            input_gate: upload_weight(cuda, &ple.input_gate, cache)?,
+            projection: upload_weight(cuda, &ple.projection, cache)?,
+            post_norm: upload_values(cuda, &ple.post_norm)?,
+        }),
+        None => None,
+    };
+    // Gemma 4 BF16 rounding: the block rounds activations to BF16 when
+    // it has a per-layer input, an MoE block, or a non-unit layer scale.
+    let gemma4_round = layer.round_activations_bf16
+        || ple.is_some()
+        || layer.gemma4_moe.is_some()
+        || layer.layer_scale != 1.0;
+    let residual = match &layer.residual {
+        Residual::Single {
+            attn_norm,
+            ffn_norm,
+        } => DeviceResidual::Single {
+            attn_norm: upload_values(cuda, attn_norm)?,
+            ffn_norm: upload_values(cuda, ffn_norm)?,
+        },
+        Residual::Streams { attn, ffn } => DeviceResidual::Streams {
+            attn: Box::new(upload_mixer(cuda, attn, cache)?),
+            ffn: Box::new(upload_mixer(cuda, ffn, cache)?),
+        },
+    };
+    let ngram_embed = match &layer.ngram_embed {
+        Some(ngram) => {
+            let streams = match &residual {
+                DeviceResidual::Streams { attn, .. } => attn.streams,
+                DeviceResidual::Single { .. } => {
+                    return Err(unsupported("n-gram PLE block requires residual streams"));
+                }
+            };
+            Some(Box::new(upload_ngram(cuda, ngram, streams, cache)?))
+        }
+        None => None,
+    };
+    let post_attn_norm = match &layer.post_attn_norm {
+        Some(norm) => Some(upload_values(cuda, norm)?),
+        None => None,
+    };
+    let post_ffn_norm = match &layer.post_ffn_norm {
+        Some(norm) => Some(upload_values(cuda, norm)?),
+        None => None,
+    };
+
+    if layer.is_recurrent {
+        if let Some(conv) = &layer.short_conv {
+            let exact = shortconv_is_exact(conv);
+            return Ok(DeviceLayer {
+                residual,
+                post_attn_norm,
+                post_ffn_norm,
+                attention: None,
+                short_conv: Some(DeviceShortConv {
+                    kernel: upload_conv_kernel(cuda, &conv.kernel)?,
+                    state: cuda.alloc_from(&conv.state)?,
+                    in_proj: upload_weight(cuda, &conv.in_proj, cache)?,
+                    out_proj: upload_weight(cuda, &conv.out_proj, cache)?,
+                    embd: conv.kernel.rows,
+                    klen: conv.kernel.cols,
+                    exact,
+                }),
+                delta_net: None,
+                ngram_embed,
+                ffn,
+                ffn_activation,
+                gemma4_round,
+                layer_scale: layer.layer_scale,
+                ple,
+                block: None,
+            });
+        }
+        let dn = layer.delta_net.as_ref().ok_or_else(|| {
+            unsupported(format!("layer {index}: missing recurrent layer weights"))
+        })?;
+        let conv_state = if dn.conv_state.is_empty() {
+            cuda.alloc_from(&[0.0])?
+        } else {
+            cuda.alloc_from(&dn.conv_state)?
+        };
+        return Ok(DeviceLayer {
+            residual,
+            post_attn_norm,
+            post_ffn_norm,
+            attention: None,
+            short_conv: None,
+            delta_net: Some(DeviceDeltaNet {
+                qkv_proj: upload_weight(cuda, &dn.qkv_proj, cache)?,
+                a_proj: upload_weight(cuda, &dn.a_proj, cache)?,
+                b_proj: upload_weight(cuda, &dn.b_proj, cache)?,
+                z_proj: upload_weight(cuda, &dn.z_proj, cache)?,
+                out_proj: upload_weight(cuda, &dn.out_proj, cache)?,
+                conv_kernel: upload_conv_kernel(cuda, &dn.conv)?,
+                conv_state,
+                norm: upload_values(cuda, &dn.norm)?,
+                a_log: upload_values(cuda, &dn.a_log)?,
+                dt_bias: upload_values(cuda, &dn.dt_bias)?,
+                recurrent_state: cuda.alloc_from(&dn.recurrent_state)?,
+                num_key_heads: dn.num_key_heads,
+                num_value_heads: dn.num_value_heads,
+                head_key_dim: dn.head_key_dim,
+                head_value_dim: dn.head_value_dim,
+                value_dim: dn.value_dim,
+                conv_dim: 2 * dn.key_dim + dn.value_dim,
+                conv_klen: dn.conv.cols,
+                output_gate: dn.output_gate,
+            }),
+            ngram_embed,
+            ffn,
+            ffn_activation,
+            gemma4_round,
+            layer_scale: layer.layer_scale,
+            ple,
+            block: None,
+        });
+    }
+
+    let wq = layer
+        .wq
+        .as_ref()
+        .ok_or_else(|| unsupported(format!("layer {index}: missing q_proj")))?;
+    let wo = layer
+        .wo
+        .as_ref()
+        .ok_or_else(|| unsupported(format!("layer {index}: missing o_proj")))?;
+    // A sharing consumer reads the source's cache and never projects K or V,
+    // so those weights stay on the host.
+    let kv_source = kv_owner(instance, index);
+    let owns_kv = kv_source == index;
+    let upload_kv = |weight: &Weight, cache: &mut WeightCache| -> Result<Resident, DeviceError> {
+        upload_weight(cuda, weight, cache)
+    };
+    let wk = match &layer.wk {
+        Some(weight) if owns_kv => Some(upload_kv(weight, cache)?),
+        _ => None,
+    };
+    let wv = match &layer.wv {
+        Some(weight) if owns_kv => Some(upload_kv(weight, cache)?),
+        _ => None,
+    };
+
+    let (inv_freq, rope_scale) = layer.rope(instance);
+    // The table stays `f64` on the device: RoPE multiplies the position by the
+    // inverse frequency, and an `f32` table loses the angle's precision long
+    // before the trig does.
+    let rope = if inv_freq.is_empty() {
+        // A 1-element placeholder keeps the buffer non-empty; `apply_rope`
+        // stays false when the table is empty.
+        Rc::new(cuda.alloc_from_f64(&[0.0])?)
+    } else {
+        Rc::new(cuda.alloc_from_f64(inv_freq)?)
+    };
+    let apply_rope = !layer.no_rope
+        && !inv_freq.is_empty()
+        && !(instance.rope_local_only && layer.attn_type == "full_attention");
+    // The reference's batched gate: `layer.NoRoPE`, or a RoPE-applying layer
+    // whose table is empty or longer than half the head dimension.
+    let host_applies_rope =
+        !layer.no_rope && !(instance.rope_local_only && layer.attn_type == "full_attention");
+    let prefill_blocker = if layer.no_rope {
+        Some(format!("layer {index}: NoRoPE layer"))
+    } else if host_applies_rope && (inv_freq.is_empty() || inv_freq.len() * 2 > layer.head_dim) {
+        Some(format!(
+            "layer {index}: RoPE table of {} entries does not fit head dimension {}",
+            inv_freq.len(),
+            layer.head_dim
+        ))
+    } else {
+        None
+    };
+    let layer_heads = layer_head_count(instance, layer);
+    let gate_per_head = !layer.fused_q_gate
+        && layer.attn_gate.as_ref().is_some_and(|gate| {
+            gate.rows() == layer_heads && layer_heads * layer.head_dim != gate.rows()
+        });
+    // The zero-tail V norm has no weight vector of its own, so the batched
+    // weightless RMSNorm runs with an all-ones weight, shared per head
+    // dimension.
+    let v_ones = match layer.apply_v_norm {
+        true => {
+            let buffer = match v_ones_cache.entry(layer.head_dim) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(Rc::new(ones(cuda, layer.head_dim)?)).clone()
+                }
+            };
+            Some(buffer)
+        }
+        false => None,
+    };
+
+    Ok(DeviceLayer {
+        residual,
+        post_attn_norm,
+        post_ffn_norm,
+        attention: Some(DeviceAttention {
+            wq: upload_weight(cuda, wq, cache)?,
+            wk,
+            wv,
+            wo: upload_weight(cuda, wo, cache)?,
+            gate: match &layer.attn_gate {
+                Some(gate) => Some(upload_weight(cuda, gate, cache)?),
+                None => None,
+            },
+            gate_per_head,
+            fused_q_gate: layer.fused_q_gate,
+            q_norm: match &layer.attn_q_norm {
+                Some(norm) => Some(upload_values(cuda, norm)?),
+                None => None,
+            },
+            k_norm: match &layer.attn_k_norm {
+                Some(norm) => Some(upload_values(cuda, norm)?),
+                None => None,
+            },
+            v_ones,
+            q_bias: match &layer.wq_bias {
+                Some(bias) => Some(upload_values(cuda, bias)?),
+                None => None,
+            },
+            k_bias: match &layer.wk_bias {
+                Some(bias) => Some(upload_values(cuda, bias)?),
+                None => None,
+            },
+            v_bias: match &layer.wv_bias {
+                Some(bias) => Some(upload_values(cuda, bias)?),
+                None => None,
+            },
+            rope_inv_freq: rope,
+            rope_half: inv_freq.len(),
+            rope_scale,
+            apply_rope,
+            head_count: layer_heads,
+            head_dim: layer.head_dim,
+            q_dim: layer_heads * layer.head_dim,
+            kv_heads: layer_kv_heads(instance, index),
+            kv_stride: layer_kv_heads(instance, index) * layer.head_dim,
+            window: layer.attn_window,
+            scale: if layer.attn_scale == 0.0 {
+                (1.0 / (layer.head_dim as f64).sqrt()) as f32
+            } else {
+                layer.attn_scale
+            },
+            value_from_key: layer.value_from_key,
+            kv_source,
+            owns_kv,
+            prefill_blocker,
+            qsa_indexer: match &layer.qsa_indexer {
+                Some(qsa) => Some(Box::new(DeviceQsaIndexer {
+                    qk_proj: upload_weight(cuda, &qsa.qk_proj, cache)?,
+                    q_norm: upload_values(cuda, &qsa.q_norm)?,
+                    k_norm: upload_values(cuda, &qsa.k_norm)?,
+                    heads: qsa.heads,
+                    head_dim: qsa.head_dim,
+                    budget: qsa.budget,
+                    compress_ratio: qsa.compress_ratio,
+                    apply_rope: !inv_freq.is_empty(),
+                })),
+                None => None,
+            },
+        }),
+        short_conv: None,
+        delta_net: None,
+        ngram_embed,
+        ffn,
+        ffn_activation,
+        gemma4_round,
+        layer_scale: layer.layer_scale,
+        ple,
+        block,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Host-side helpers
+// ---------------------------------------------------------------------------
+
+/// Copies one dense embedding row into `out`, widening BF16 to f32.
+pub(super) fn copy_dense_row(mat: &Mat, row: usize, out: &mut [f32]) -> Result<(), DeviceError> {
+    if row >= mat.rows || out.len() < mat.cols {
+        return Err(shape(
+            "embedding",
+            "row out of range or destination too short",
+        ));
+    }
+    match mat.dtype {
+        ModelDType::F32 => {
+            let start = row
+                .checked_mul(mat.stride)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| shape("embedding", "row offset overflows"))?;
+            let need = mat
+                .cols
+                .checked_mul(4)
+                .ok_or_else(|| shape("embedding", "row size overflows"))?;
+            let bytes = mat
+                .raw()
+                .get(start..start + need)
+                .ok_or_else(|| shape("embedding", "row is outside the payload"))?;
+            for (slot, chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *slot = f32::from_le_bytes(*chunk);
+            }
+            Ok(())
+        }
+        ModelDType::BF16 => {
+            let start = row
+                .checked_mul(mat.stride)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(|| shape("embedding", "row offset overflows"))?;
+            let need = mat
+                .cols
+                .checked_mul(2)
+                .ok_or_else(|| shape("embedding", "row size overflows"))?;
+            let bytes = mat
+                .raw()
+                .get(start..start + need)
+                .ok_or_else(|| shape("embedding", "row is outside the payload"))?;
+            for (slot, chunk) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                let bits = u16::from_le_bytes(*chunk) as u32;
+                *slot = f32::from_bits(bits << 16);
+            }
+            Ok(())
+        }
+        other => Err(unsupported(format!(
+            "embedding dtype {other} is not BF16 or F32"
+        ))),
+    }
+}
+
+/// A raw-view `QuantMat` for `dequantize_row` (no cache, no repack).
+pub(super) fn quant_view(weight: &Weight) -> Result<QuantMat<'_>, DeviceError> {
+    let mat = weight.mat();
+    if !matches!(
+        mat.dtype,
+        ModelDType::Q4 | ModelDType::K4 | ModelDType::K6 | ModelDType::Q8
+    ) && !mat.dtype.is_nq()
+        && !mat.dtype.is_tq()
+    {
+        return Err(unsupported(format!(
+            "{}: row dequant for dtype {} is outside the device subset",
+            weight.name(),
+            mat.dtype
+        )));
+    }
+    Ok(QuantMat {
+        rows: mat.rows,
+        cols: mat.cols,
+        dtype: mat.dtype,
+        raw: mat.raw(),
+        cache: None,
+        packed4x8: None,
+    })
+}

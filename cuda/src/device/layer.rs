@@ -1,0 +1,225 @@
+//! Per-layer device structures: attention, short-conv, DeltaNet, per-layer inputs and FFN kinds.
+
+use super::*;
+
+/// Per-layer feed-forward (and per-layer-input) gated activation.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(super) enum FfnActivation {
+    Silu,
+    Gelu,
+}
+
+pub(super) fn parse_ffn_activation(raw: &str) -> Result<FfnActivation, DeviceError> {
+    let lower = raw.to_ascii_lowercase();
+    if lower.is_empty() || lower == "silu" {
+        Ok(FfnActivation::Silu)
+    } else if lower.contains("gelu") {
+        Ok(FfnActivation::Gelu)
+    } else {
+        Err(unsupported(format!("FFN activation {raw:?}")))
+    }
+}
+
+pub(super) fn apply_activation_mul(
+    cuda: &Cuda,
+    activation: FfnActivation,
+    out: &mut DeviceBuffer,
+    gate: &DeviceBuffer,
+    up: &DeviceBuffer,
+    n: usize,
+) -> Result<(), CudaError> {
+    match activation {
+        FfnActivation::Silu => silu_mul_n(cuda, out, gate, up, n),
+        FfnActivation::Gelu => gelu_mul_n(cuda, out, gate, up, n),
+    }
+}
+
+/// The attention half of one layer.
+pub(super) struct DeviceAttention {
+    pub(super) wq: Resident,
+    /// Absent on shared-KV consumer layers.
+    pub(super) wk: Option<Resident>,
+    /// Absent on shared-KV consumer layers and on `value_from_key` layers that
+    /// omit a separate value projection.
+    pub(super) wv: Option<Resident>,
+    pub(super) wo: Resident,
+    /// Standalone output gate (`gate_proj`), applied before `wo`.
+    pub(super) gate: Option<Resident>,
+    pub(super) gate_per_head: bool,
+    /// Query projection packs `[q_0 | gate_0 | q_1 | gate_1 ...]`.
+    pub(super) fused_q_gate: bool,
+    /// Per-head Q/K norm weights (`head_dim` elements, shared across heads via
+    /// `rmsnorm_rows` / `rmsnorm_rows_pair`).
+    pub(super) q_norm: Option<DeviceBuffer>,
+    pub(super) k_norm: Option<DeviceBuffer>,
+    /// All-ones `head_dim` weight vector for weightless per-head V RMSNorm on
+    /// non-consumer layers with `apply_v_norm`.
+    pub(super) v_ones: Option<Rc<DeviceBuffer>>,
+    pub(super) q_bias: Option<DeviceBuffer>,
+    pub(super) k_bias: Option<DeviceBuffer>,
+    pub(super) v_bias: Option<DeviceBuffer>,
+    pub(super) rope_inv_freq: Rc<DeviceBuffer>,
+    pub(super) rope_half: usize,
+    pub(super) rope_scale: f32,
+    pub(super) apply_rope: bool,
+    pub(super) head_count: usize,
+    pub(super) head_dim: usize,
+    pub(super) q_dim: usize,
+    pub(super) kv_heads: usize,
+    pub(super) kv_stride: usize,
+    pub(super) window: usize,
+    pub(super) scale: f32,
+    pub(super) value_from_key: bool,
+    /// The layer whose KV cache this layer reads.
+    pub(super) kv_source: usize,
+    /// False on a shared-KV consumer layer, which reads `kv_source`'s cache and
+    /// writes nothing.
+    pub(super) owns_kv: bool,
+    /// Why the batched prefill gate refuses this layer's RoPE setup, if it
+    /// does (the reference's `batchedLayerEligible` NoRoPE and table checks).
+    pub(super) prefill_blocker: Option<String>,
+    /// Query-selected attention indexer weights and config, when present.
+    pub(super) qsa_indexer: Option<Box<DeviceQsaIndexer>>,
+}
+
+/// Static device weights and metadata for one attention layer's QSA indexer.
+pub(super) struct DeviceQsaIndexer {
+    pub(super) qk_proj: Resident,
+    pub(super) q_norm: DeviceBuffer,
+    pub(super) k_norm: DeviceBuffer,
+    pub(super) heads: usize,
+    pub(super) head_dim: usize,
+    pub(super) budget: usize,
+    pub(super) compress_ratio: usize,
+    pub(super) apply_rope: bool,
+}
+
+/// The LFM2/LFM3 short-conv block of one recurrent layer.
+///
+/// The short-conv fast path is quantized-only: a dense BF16/F32 in- or
+/// out-projection runs the depthwise stage with separate multiply and add
+/// (matching the host fallback). The ordinary CUDA kernel contracts those into
+/// FMA, a different rounding, so `exact` selects the non-contracting kernel for
+/// the dense case. Both stay on device.
+pub(super) struct DeviceShortConv {
+    /// Row-major `[embd, klen]` f32, uploaded once.
+    pub(super) kernel: DeviceBuffer,
+    /// `embd * (klen - 1)` f32, oldest-first; updated in place per token.
+    pub(super) state: DeviceBuffer,
+    pub(super) in_proj: Resident,
+    pub(super) out_proj: Resident,
+    pub(super) embd: usize,
+    pub(super) klen: usize,
+    pub(super) exact: bool,
+}
+
+/// Model-level Gemma 4 per-layer inputs.
+///
+/// `embeddings` remains on the host and is decoded row by row per token so the
+/// large `[vocab, layers * hidden_size]` table does not consume device VRAM.
+pub(super) struct DevicePerLayerInputs {
+    pub(super) embeddings: Weight,
+    pub(super) projection: Resident,
+    pub(super) projection_norm: DeviceBuffer,
+    pub(super) hidden_size: usize,
+    pub(super) layer_count: usize,
+    pub(super) embedding_scale: f32,
+    pub(super) projection_scale: f32,
+    pub(super) input_scale: f32,
+}
+
+impl DevicePerLayerInputs {
+    pub(super) fn total_size(&self) -> usize {
+        self.layer_count * self.hidden_size
+    }
+}
+
+/// One layer's Gemma 4 per-layer input (PLE) gated residual weights.
+pub(super) struct DevicePleLayer {
+    pub(super) input_gate: Resident,
+    pub(super) projection: Resident,
+    pub(super) post_norm: DeviceBuffer,
+}
+
+/// One layer's Gated DeltaNet linear-attention block (Qwen3.5).
+pub(super) struct DeviceDeltaNet {
+    pub(super) qkv_proj: Resident,
+    pub(super) a_proj: Resident,
+    pub(super) b_proj: Resident,
+    pub(super) z_proj: Resident,
+    pub(super) out_proj: Resident,
+    pub(super) conv_kernel: DeviceBuffer,
+    pub(super) conv_state: DeviceBuffer,
+    pub(super) norm: DeviceBuffer,
+    pub(super) a_log: DeviceBuffer,
+    pub(super) dt_bias: DeviceBuffer,
+    pub(super) recurrent_state: DeviceBuffer,
+    pub(super) num_key_heads: usize,
+    pub(super) num_value_heads: usize,
+    pub(super) head_key_dim: usize,
+    pub(super) head_value_dim: usize,
+    pub(super) value_dim: usize,
+    pub(super) conv_dim: usize,
+    pub(super) conv_klen: usize,
+    pub(super) output_gate: GateActivation,
+}
+
+/// Per-layer resident parameters.
+pub(super) struct DeviceLayer {
+    pub(super) residual: DeviceResidual,
+    pub(super) post_attn_norm: Option<DeviceBuffer>,
+    pub(super) post_ffn_norm: Option<DeviceBuffer>,
+    pub(super) attention: Option<DeviceAttention>,
+    pub(super) short_conv: Option<DeviceShortConv>,
+    pub(super) delta_net: Option<DeviceDeltaNet>,
+    pub(super) ngram_embed: Option<Box<DeviceNgramEmbedding>>,
+    pub(super) ffn: DeviceFfn,
+    pub(super) ffn_activation: FfnActivation,
+    pub(super) gemma4_round: bool,
+    pub(super) layer_scale: f32,
+    pub(super) ple: Option<DevicePleLayer>,
+    pub(super) block: Option<Box<looped::DeviceBlockLayer>>,
+}
+
+impl DeviceLayer {
+    pub(super) fn single_norms(&self) -> Result<(&DeviceBuffer, &DeviceBuffer), DeviceError> {
+        match &self.residual {
+            DeviceResidual::Single {
+                attn_norm,
+                ffn_norm,
+            } => Ok((attn_norm, ffn_norm)),
+            DeviceResidual::Streams { .. } => {
+                Err(shape("residual", "expected single-stream layer norms"))
+            }
+        }
+    }
+}
+
+/// A layer's feed-forward block.
+pub(super) enum DeviceFfn {
+    /// A gated FFN resident on the device.
+    Dense(Box<DenseFfn>),
+    /// Routed experts left in host memory and run on the CPU. See
+    /// [`HostRoutedFfn`].
+    HostRouted(Box<HostRoutedFfn>),
+    /// Routed experts resident on the device (`NVFP4`/`MXFP8` or level-table
+    /// `nq4`/`tq`).
+    DeviceRouted(Box<DeviceRoutedFfn>),
+}
+
+/// A dense gated FFN resident on the device.
+pub(super) struct DenseFfn {
+    pub(super) up: Resident,
+    pub(super) gate: Resident,
+    pub(super) down: Resident,
+    pub(super) width: usize,
+}
+
+impl DeviceFfn {
+    pub(super) fn dense(&self) -> Option<&DenseFfn> {
+        match self {
+            Self::Dense(ffn) => Some(ffn),
+            Self::HostRouted(_) | Self::DeviceRouted(_) => None,
+        }
+    }
+}

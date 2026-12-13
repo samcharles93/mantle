@@ -1,0 +1,2164 @@
+use std::path::PathBuf;
+
+use mantle_engine::kv::{AttnCache, KvDtype};
+use mantle_engine::loader::{self, LoadOptions};
+use mantle_engine::model::Mat;
+use mantle_engine::runtime::{
+    BlockResidualQueries, ConvKernel, DepthwiseConv, Instance, Layer, LayerControllers, LoadedVec,
+    MessageGate, MessageQueries, ModelConfig, RelativeBias, Tower, Weight,
+};
+use mcf::DType as ModelDType;
+
+use super::{
+    BoundedGraphs, Cuda, DeviceError, DeviceKvType, DeviceModel, DeviceOptions, MoePlacement,
+    TableFormat, dims_of, graphs_env_enabled, plan_all_moe_residency, planned_aux_bytes,
+    planned_device_moe_footprint, planned_kv_bytes, planned_kv_footprint, planned_weight_bytes,
+    planned_weight_bytes_with, scratch_bytes, validate_supported,
+};
+
+#[test]
+fn cuda_graph_env_switch_parses_disable_values() {
+    assert!(graphs_env_enabled(None));
+    assert!(!graphs_env_enabled(Some("0")));
+    assert!(!graphs_env_enabled(Some("false")));
+    assert!(!graphs_env_enabled(Some("OFF")));
+    assert!(graphs_env_enabled(Some("1")));
+    assert!(graphs_env_enabled(Some("true")));
+    assert!(graphs_env_enabled(Some("unrecognised")));
+}
+
+fn tiny_inkling_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/inkling/tiny-model/tiny.mcf")
+}
+
+fn zero_weight(name: &str, rows: usize, cols: usize) -> Weight {
+    let mat = Mat::from_owned(rows, cols, ModelDType::F32, vec![0u8; rows * cols * 4])
+        .expect("owned f32 mat");
+    Weight::Dense {
+        name: name.to_string(),
+        mat,
+    }
+}
+
+fn ones_vec(name: &str, len: usize) -> LoadedVec {
+    LoadedVec {
+        name: name.to_string(),
+        dtype: ModelDType::F32,
+        values: vec![1.0; len],
+    }
+}
+
+fn static_conv(name: &str, channels: usize, kernel: usize) -> DepthwiseConv {
+    DepthwiseConv::Static(ConvKernel {
+        name: name.to_string(),
+        dtype: ModelDType::F32,
+        rows: channels,
+        cols: kernel,
+        data: vec![0.0; channels * kernel],
+    })
+}
+
+fn message_gate(prefix: &str, hidden: usize, rank: usize) -> MessageGate {
+    MessageGate {
+        down: zero_weight(&format!("{prefix}.down"), rank, hidden * 2),
+        forget: zero_weight(&format!("{prefix}.forget"), hidden, rank),
+        gain: zero_weight(&format!("{prefix}.gain"), hidden, rank),
+    }
+}
+
+/// Minimal dense attention instance with parameterized head geometry.
+fn supported_instance_with_heads(head_count: usize, head_kv: usize, head_dim: usize) -> Instance {
+    let hidden = 16;
+    let ffn = 32;
+    let vocab = 24;
+    let max_context = 16;
+    let q_dim = head_count * head_dim;
+    let kv_stride = head_kv * head_dim;
+
+    let config = ModelConfig {
+        arch: "qwen3".to_string(),
+        block_count: 1,
+        embedding_length: hidden,
+        ffn_length: ffn,
+        head_count,
+        head_dim,
+        rotary_dim: head_dim,
+        head_count_kv: vec![head_kv],
+        rms_epsilon: 1e-6,
+        rope_freq_base: 10_000.0,
+        rope_freq_base_local: 10_000.0,
+        rope_scaling: None,
+        context_length: max_context,
+        vocab_size: vocab,
+        sliding_window: 0,
+        block_residual_layers: 0,
+        loop_layer_start: 0,
+        loop_layer_end: 0,
+        loop_passes_max: 0,
+        qk_l2_clip_threshold: 0.0,
+        rel_l2_clip_threshold: 0.0,
+        log_scaling_alpha: 0.0,
+        log_scaling_n_floor: 0,
+        d_rel: 0,
+        unpadded_vocab_size: 0,
+        layer_types: vec!["full_attention".to_string()],
+        attention_bias: false,
+        hidden_act: "silu".to_string(),
+        cache_type: KvDtype::F16,
+        embedding_multiplier: 0.0,
+        lm_head_multiplier: 0.0,
+        final_logit_softcap: 0.0,
+        attn_logit_softcap: 0.0,
+        residual_scale: 1.0,
+        attention_in_multiplier: 0.0,
+        attention_out_multiplier: 0.0,
+        ssm_in_multiplier: 0.0,
+        ssm_out_multiplier: 0.0,
+        mamba_rms_norm: false,
+        mamba_norm_before_gate: false,
+        time_step_min: 0.0,
+        time_step_max: 0.0,
+        time_step_floor: 0.0,
+        mamba_inner: 0,
+        mamba_head_count: 0,
+        mamba_head_dim: 0,
+        mamba_d_state: 0,
+        mamba_groups: 0,
+        mamba_conv_channels: 0,
+        mamba_conv_kernel: 0,
+        mtp_config: None,
+    };
+
+    let layer = Layer {
+        index: 0,
+        is_recurrent: false,
+        head_count,
+        head_kv,
+        head_dim,
+        kv_head_dim: head_dim,
+        attn_type: "full_attention".to_string(),
+        attn_window: 0,
+        attn_scale: 0.5,
+        no_rope: false,
+        fused_q_gate: false,
+        value_from_key: false,
+        apply_v_norm: false,
+        shared_kv_source: None,
+        store_full_kv: false,
+        rope_inv_freq: None,
+        rope_attn_scale: 1.0,
+        layer_scale: 1.0,
+        layer_scalar: None,
+        ffn_activation: "silu".to_string(),
+        round_activations_bf16: false,
+        gemma4_ple: None,
+        gemma4_moe: None,
+        residual: mantle_engine::runtime::Residual::Single {
+            attn_norm: ones_vec("layers.0.attn_norm", hidden),
+            ffn_norm: ones_vec("layers.0.ffn_norm", hidden),
+        },
+        post_attn_norm: None,
+        post_ffn_norm: None,
+        attn_q_norm: None,
+        attn_k_norm: None,
+        wq: Some(zero_weight("layers.0.wq", q_dim, hidden)),
+        wk: Some(zero_weight("layers.0.wk", kv_stride, hidden)),
+        wv: Some(zero_weight("layers.0.wv", kv_stride, hidden)),
+        wo: Some(zero_weight("layers.0.wo", hidden, q_dim)),
+        wq_bias: None,
+        wk_bias: None,
+        wv_bias: None,
+        attn_gate: None,
+        block_residual: None,
+        relative_bias: None,
+        attn_sink: None,
+        q_l2_clip: None,
+        key_input_norm: None,
+        value_input_norm: None,
+        key_conv: None,
+        value_conv: None,
+        post_attn_conv: None,
+        post_ffn_conv: None,
+        controllers: None,
+        short_conv: None,
+        delta_net: None,
+        ngram_embed: None,
+        qsa_indexer: None,
+        mamba: None,
+        moe: None,
+        ffn_up: Some(zero_weight("layers.0.ffn_up", ffn, hidden)),
+        ffn_gate: Some(zero_weight("layers.0.ffn_gate", ffn, hidden)),
+        ffn_down: Some(zero_weight("layers.0.ffn_down", hidden, ffn)),
+        attn_cache: AttnCache::new(KvDtype::F16, kv_stride, max_context),
+    };
+
+    Instance {
+        config,
+        embeddings: zero_weight("embed_tokens", vocab, hidden),
+        head_input: mantle_engine::runtime::HeadInput::Norm(ones_vec("output_norm", hidden)),
+        output: zero_weight("lm_head", vocab, hidden),
+        layers: vec![layer],
+        max_context,
+        embedding_norm: None,
+        attention_residual_output_query: None,
+        message_queries: None,
+        rms_epsilon: 1e-6,
+        head_dim,
+        head_count,
+        max_head_kv: head_kv,
+        max_q_dim: q_dim,
+        max_kv_stride: kv_stride,
+        rope_inv_freq: vec![1.0; (head_dim / 2).max(1)],
+        rope_attn_scale: 1.0,
+        rope_inv_freq_local: None,
+        rope_attn_scale_local: 1.0,
+        mu_p_scale: 1.0,
+        rope_local_only: false,
+        gemma4_per_layer: None,
+        audio: None,
+        vision: None,
+        declared_towers: Vec::new(),
+        inkling_mtp: None,
+        qwen4_mtp: None,
+    }
+}
+
+/// Minimal dense attention instance that lies inside the device subset.
+/// Individual tests mutate one field at a time to verify that each
+/// unsupported mechanism is refused on its own.
+fn minimal_supported_instance() -> Instance {
+    supported_instance_with_heads(4, 2, 4)
+}
+
+fn assert_unsupported(result: Result<(), DeviceError>, label: &str) {
+    match result {
+        Err(DeviceError::Unsupported(_)) => {}
+        Err(other) => panic!("{label}: expected DeviceError::Unsupported, got {other:?}"),
+        Ok(()) => panic!("{label}: expected rejection, but validation succeeded"),
+    }
+}
+
+#[test]
+fn validate_supported_accepts_looped_block_residual_checkpoint() {
+    let path = tiny_inkling_path();
+    assert!(path.exists(), "missing test checkpoint {}", path.display());
+    let opts = LoadOptions {
+        build_quant_cache: false,
+        cache_q8: false,
+        cache_type: KvDtype::F16,
+        ..LoadOptions::default()
+    };
+    let instance = loader::load_model(&path, 64, &opts).expect("load looped checkpoint");
+    // Dense routed experts require host_routed_experts when not native NVFP4/MXFP8.
+    match validate_supported(&instance, DeviceKvType::F16, MoePlacement::DeviceOnly, 3) {
+        Err(DeviceError::Unsupported(message)) => {
+            assert!(message.contains("mixture-of-experts"), "{message}");
+        }
+        Err(other) => panic!("expected DeviceError::Unsupported, got {other:?}"),
+        Ok(()) => panic!("non-native MoE checkpoint must require host_routed_experts"),
+    }
+    validate_supported(&instance, DeviceKvType::F16, MoePlacement::HostOnly, 3)
+        .expect("looped block-residual checkpoint with host_routed_experts must validate");
+    validate_supported(&instance, DeviceKvType::F16, MoePlacement::Auto, 3)
+        .expect("looped block-residual checkpoint with Auto placement must validate");
+}
+
+#[test]
+fn device_load_runs_looped_block_residual_checkpoint() {
+    let cuda = match Cuda::new() {
+        Ok(cuda) => cuda,
+        Err(error) if error.is_unavailable() => return,
+        Err(error) => panic!("CUDA initialization failed: {error}"),
+    };
+    let path = tiny_inkling_path();
+    let opts = DeviceOptions {
+        max_context: 64,
+        host_routed_experts: true,
+        ..DeviceOptions::default()
+    };
+    let mut device = DeviceModel::load(cuda, &path, &opts)
+        .expect("DeviceModel::load must accept looped block-residual checkpoint");
+    let logits = device.forward_token(1).expect("device forward token");
+    assert_eq!(logits.len(), device.vocab_size());
+    assert!(logits.iter().all(|v| v.is_finite()), "non-finite logits");
+}
+
+#[test]
+fn baseline_instance_and_multimodal_towers_are_accepted() {
+    let mut instance = minimal_supported_instance();
+    validate_supported(&instance, DeviceKvType::F16, MoePlacement::DeviceOnly, 1)
+        .expect("baseline dense instance should pass");
+    dims_of(&instance).expect("dims_of baseline");
+    planned_weight_bytes(&instance).expect("planned_weight_bytes baseline");
+
+    // Declared multimodal towers do not prevent text-only decoder execution.
+    instance.declared_towers = vec![Tower::Vision, Tower::Audio];
+    // A matching or trimmed unpadded_vocab_size and zero per-layer head_count are accepted.
+    instance.config.unpadded_vocab_size = instance.config.vocab_size;
+    instance.layers[0].head_count = 0;
+    validate_supported(&instance, DeviceKvType::F16, MoePlacement::DeviceOnly, 1)
+        .expect("text decoder with declared towers should pass");
+}
+
+#[test]
+fn q8_kv_requires_32_aligned_head_dim_and_kv_stride() {
+    // head_dim = 4, kv_stride = 8: valid for F16, rejected for Q8.
+    let non_aligned = supported_instance_with_heads(4, 2, 4);
+    validate_supported(&non_aligned, DeviceKvType::F16, MoePlacement::DeviceOnly, 1)
+        .expect("F16 accepts head_dim not divisible by 32");
+    assert_unsupported(
+        validate_supported(&non_aligned, DeviceKvType::Q8, MoePlacement::DeviceOnly, 1),
+        "Q8 rejects head_dim=4, kv_stride=8",
+    );
+
+    // head_dim = 16, head_kv = 2 -> kv_stride = 32 is divisible by 32,
+    // but head_dim is not (mixed-cache kernel indexes blocks_per_head = head_dim / 32).
+    let unaligned_head = supported_instance_with_heads(4, 2, 16);
+    validate_supported(
+        &unaligned_head,
+        DeviceKvType::F16,
+        MoePlacement::DeviceOnly,
+        1,
+    )
+    .expect("F16 accepts head_dim=16, kv_stride=32");
+    assert_unsupported(
+        validate_supported(
+            &unaligned_head,
+            DeviceKvType::Q8,
+            MoePlacement::DeviceOnly,
+            1,
+        ),
+        "Q8 rejects head_dim=16 even when kv_stride=32",
+    );
+
+    // head_dim = 32, head_kv = 2 -> kv_stride = 64: valid for both F16 and Q8.
+    let aligned = supported_instance_with_heads(4, 2, 32);
+    validate_supported(&aligned, DeviceKvType::F16, MoePlacement::DeviceOnly, 1)
+        .expect("F16 accepts head_dim=32");
+    validate_supported(&aligned, DeviceKvType::Q8, MoePlacement::DeviceOnly, 1)
+        .expect("Q8 accepts head_dim=32");
+}
+
+#[test]
+fn planned_kv_bytes_q8_matches_formula_and_is_smaller_than_f16() {
+    let instance = supported_instance_with_heads(4, 2, 64);
+    let cache_len = instance.layers[0]
+        .attn_cache
+        .cache_len()
+        .min(instance.max_context);
+    let kv_stride = instance.layers[0].kv_stride();
+    let f16_bytes = planned_kv_bytes(&instance, DeviceKvType::F16, instance.max_context, 1)
+        .expect("planned f16 bytes");
+    let q8_bytes = planned_kv_bytes(&instance, DeviceKvType::Q8, instance.max_context, 1)
+        .expect("planned q8 bytes");
+    let expected_f16 = cache_len * kv_stride * 2 * 2;
+    let expected_q8 = cache_len * kv_stride * 2 + cache_len * (kv_stride / 32) * 4 * 2;
+    assert_eq!(f16_bytes, expected_f16);
+    assert_eq!(q8_bytes, expected_q8);
+    assert!(
+        q8_bytes < f16_bytes,
+        "Q8 KV bytes ({q8_bytes}) must be strictly smaller than F16 ({f16_bytes})"
+    );
+
+    let unaligned = supported_instance_with_heads(4, 2, 4);
+    assert_unsupported(
+        planned_kv_bytes(&unaligned, DeviceKvType::Q8, unaligned.max_context, 1).map(|_| ()),
+        "planned_kv_bytes Q8 rejects unaligned kv_stride",
+    );
+}
+
+#[test]
+fn missing_dense_ffn_weights_return_unsupported() {
+    type Mutator = (&'static str, fn(&mut Layer));
+    let cases: &[Mutator] = &[
+        ("missing ffn_up", |l| l.ffn_up = None),
+        ("missing ffn_gate", |l| l.ffn_gate = None),
+        ("missing ffn_down", |l| l.ffn_down = None),
+    ];
+    for (label, mutate) in cases {
+        let mut instance = minimal_supported_instance();
+        mutate(&mut instance.layers[0]);
+        assert_unsupported(
+            validate_supported(&instance, DeviceKvType::F16, MoePlacement::DeviceOnly, 1),
+            label,
+        );
+        assert_unsupported(dims_of(&instance).map(|_| ()), label);
+        assert_unsupported(planned_weight_bytes(&instance).map(|_| ()), label);
+    }
+}
+
+#[test]
+fn unsupported_instance_and_config_fields_are_rejected() {
+    type Case = (&'static str, fn(&mut Instance));
+    let cases: &[Case] = &[
+        ("embedding_norm", |i| {
+            i.embedding_norm = Some(ones_vec("embedding_norm", 16))
+        }),
+        (
+            "attention_residual_output_query without layer block_residual",
+            |i| i.attention_residual_output_query = Some(ones_vec("attn_res_out", 16)),
+        ),
+        ("message_queries", |i| {
+            i.message_queries = Some(MessageQueries {
+                values: vec![0.0; 64],
+                rows: 1,
+            })
+        }),
+        ("block_residual_layers without output query", |i| {
+            i.config.block_residual_layers = 3
+        }),
+        ("loop_passes_max without output query", |i| {
+            i.config.loop_passes_max = 2
+        }),
+        ("loop_layer range invalid", |i| {
+            i.config.loop_layer_start = 1;
+            i.config.loop_layer_end = 2;
+        }),
+        ("qk_l2_clip_threshold", |i| {
+            i.config.qk_l2_clip_threshold = 22.0
+        }),
+        ("rel_l2_clip_threshold", |i| {
+            i.config.rel_l2_clip_threshold = 8.0
+        }),
+        ("log_scaling_alpha", |i| i.config.log_scaling_alpha = 0.1),
+        ("d_rel", |i| i.config.d_rel = 4),
+        ("unpadded_vocab_size exceeds vocab", |i| {
+            i.config.unpadded_vocab_size = i.config.vocab_size + 1
+        }),
+        ("attention_in_multiplier", |i| {
+            i.config.attention_in_multiplier = 2.0
+        }),
+        ("attention_out_multiplier", |i| {
+            i.config.attention_out_multiplier = 0.5
+        }),
+        ("ssm_in_multiplier", |i| i.config.ssm_in_multiplier = 2.0),
+        ("ssm_out_multiplier", |i| i.config.ssm_out_multiplier = 0.5),
+        ("mamba_inner", |i| i.config.mamba_inner = 64),
+        ("config hidden_act swish", |i| {
+            i.config.hidden_act = "swish".to_string()
+        }),
+        ("non-finite embedding_multiplier", |i| {
+            i.config.embedding_multiplier = f32::NAN
+        }),
+    ];
+    for (label, mutate) in cases {
+        let mut instance = minimal_supported_instance();
+        mutate(&mut instance);
+        assert_unsupported(
+            validate_supported(&instance, DeviceKvType::F16, MoePlacement::DeviceOnly, 1),
+            label,
+        );
+    }
+}
+
+#[test]
+fn bounded_graphs_evict_the_oldest_capture_only() {
+    let mut graphs: BoundedGraphs<u32, u32> = BoundedGraphs::new(3);
+    for key in 0..3 {
+        graphs.insert(key, key * 10);
+    }
+    // Replacing a cached key keeps its place and evicts nothing.
+    graphs.insert(1, 11);
+    assert_eq!(graphs.execs.len(), 3);
+    graphs.insert(3, 30);
+    graphs.insert(4, 40);
+    let mut kept: Vec<_> = graphs.execs.iter().map(|(&k, &v)| (k, v)).collect();
+    kept.sort_unstable();
+    assert_eq!(kept, [(2, 20), (3, 30), (4, 40)]);
+    assert_eq!(graphs.order, [2, 3, 4]);
+}
+
+#[test]
+fn embedding_shorter_than_the_vocab_is_refused() {
+    let instance = minimal_supported_instance();
+    validate_supported(&instance, DeviceKvType::F16, MoePlacement::DeviceOnly, 1)
+        .expect("full-height embedding validates");
+    let mut short = minimal_supported_instance();
+    let (vocab, hidden) = (short.config.vocab_size, short.config.embedding_length);
+    short.embeddings = zero_weight("embed_tokens", vocab - 1, hidden);
+    match validate_supported(&short, DeviceKvType::F16, MoePlacement::DeviceOnly, 1) {
+        Err(DeviceError::Shape { message, .. }) => {
+            assert!(message.contains("rows, vocab is"), "{message}");
+        }
+        other => panic!("expected a shape refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn rounded_ffn_block_with_a_routed_ffn_is_refused() {
+    let with_moe = || {
+        let mut instance = minimal_supported_instance();
+        let hidden = instance.config.embedding_length;
+        instance.layers[0].moe = Some(synthetic_moe_layer(hidden, 8, 8, false, false));
+        instance
+    };
+    validate_supported(&with_moe(), DeviceKvType::F16, MoePlacement::HostOnly, 1)
+        .expect("a routed layer without the rounded block validates");
+    let mut rounded = with_moe();
+    rounded.layers[0].round_activations_bf16 = true;
+    let mut scaled = with_moe();
+    scaled.layers[0].layer_scale = 0.5;
+    for (label, instance) in [("bf16 rounding", rounded), ("layer scale", scaled)] {
+        match validate_supported(&instance, DeviceKvType::F16, MoePlacement::HostOnly, 1) {
+            Err(DeviceError::Unsupported(message)) => {
+                assert!(message.contains("routed FFN"), "{label}: {message}");
+            }
+            other => panic!("{label}: expected a refusal, got {other:?}"),
+        }
+    }
+}
+
+/// A rewind that needs no checkpoint must drop the checkpoints after it.
+/// Otherwise, once the ring cache wraps, `rewind_to` restores ring KV saved
+/// on the abandoned continuation.
+#[test]
+fn kv_only_rewind_drops_checkpoints_of_the_abandoned_continuation() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let window = 4;
+    let sliding = || {
+        let mut instance = minimal_supported_instance();
+        let layer = &mut instance.layers[0];
+        layer.attn_type = "sliding_attention".to_string();
+        layer.attn_window = window;
+        layer.attn_cache = AttnCache::new(KvDtype::F16, layer.kv_stride(), window);
+        instance
+    };
+    let instance = sliding();
+    let opts = DeviceOptions {
+        max_context: instance.max_context,
+        ..DeviceOptions::default()
+    };
+    let mut model = DeviceModel::from_instance(cuda, instance, &opts).expect("device model");
+    assert!(model.needs_checkpoint(), "a ring cache needs checkpoints");
+    let feed = |model: &mut DeviceModel, n: u32| {
+        for token in 0..n {
+            model.forward_token(token + 1).expect("forward");
+        }
+    };
+
+    // Without the KV-only rewind, the wrapped cache restores the checkpoint.
+    feed(&mut model, 3);
+    model.checkpoint().expect("checkpoint");
+    feed(&mut model, 3);
+    assert_eq!(model.rewind_to(window), Some(3), "the check cannot tell");
+
+    model.reset().expect("reset");
+    feed(&mut model, 3);
+    model.checkpoint().expect("checkpoint");
+    assert_eq!(
+        model.rewind_to(1),
+        Some(1),
+        "unwrapped rewinds need no checkpoint"
+    );
+    feed(&mut model, 5);
+    assert_eq!(
+        model.rewind_to(window),
+        None,
+        "the checkpoint at 3 belongs to the abandoned continuation"
+    );
+}
+
+/// The Gemma 4 per-layer block fields the device path now runs: a GELU
+/// activation, a layer scale, BF16 activation rounding, a value stream
+/// derived from the key, and the weightless V head norm.
+#[test]
+fn gemma_style_layer_fields_are_accepted() {
+    let mut instance = minimal_supported_instance();
+    let layer = &mut instance.layers[0];
+    layer.ffn_activation = "gelu_pytorch_tanh".to_string();
+    layer.layer_scale = 0.5;
+    layer.round_activations_bf16 = true;
+    layer.value_from_key = true;
+    layer.apply_v_norm = true;
+    layer.wv = None;
+    layer.attn_q_norm = Some(ones_vec("q_norm", layer.head_dim));
+    layer.attn_k_norm = Some(ones_vec("k_norm", layer.head_dim));
+    instance.config.hidden_act = "gelu_pytorch_tanh".to_string();
+    validate_supported(&instance, DeviceKvType::F16, MoePlacement::DeviceOnly, 1)
+        .expect("gemma-style layer is supported");
+}
+
+#[test]
+fn unsupported_layer_fields_are_rejected() {
+    type Case = (&'static str, fn(&mut Layer));
+    let cases: &[Case] = &[
+        ("block_residual", |l| {
+            l.block_residual = Some(BlockResidualQueries {
+                attn: None,
+                attn_rows: 0,
+                ffn: ones_vec("block_res_ffn", 16),
+            })
+        }),
+        ("relative_bias", |l| {
+            l.relative_bias = Some(RelativeBias {
+                w: zero_weight("rel_w", 16, 16),
+                clip_scale: ones_vec("rel_clip", 16),
+                proj: ones_vec("rel_proj", 16),
+                extent: 4,
+            })
+        }),
+        ("attn_sink", |l| {
+            l.attn_sink = Some(zero_weight("attn_sink", 4, 16))
+        }),
+        ("q_l2_clip", |l| {
+            l.q_l2_clip = Some(ones_vec("q_l2_clip", 16))
+        }),
+        ("key_input_norm", |l| {
+            l.key_input_norm = Some(ones_vec("key_input_norm", 16))
+        }),
+        ("value_input_norm", |l| {
+            l.value_input_norm = Some(ones_vec("value_input_norm", 16))
+        }),
+        ("key_conv", |l| {
+            l.key_conv = Some(static_conv("k_conv", 8, 4))
+        }),
+        ("value_conv", |l| {
+            l.value_conv = Some(static_conv("v_conv", 8, 4))
+        }),
+        ("post_attn_conv", |l| {
+            l.post_attn_conv = Some(static_conv("post_attn_conv", 16, 4))
+        }),
+        ("post_ffn_conv", |l| {
+            l.post_ffn_conv = Some(static_conv("post_ffn_conv", 16, 4))
+        }),
+        ("controllers", |l| {
+            l.controllers = Some(LayerControllers {
+                attn: message_gate("ctrl.attn", 16, 4),
+                key: message_gate("ctrl.key", 16, 4),
+                value: message_gate("ctrl.value", 16, 4),
+                mlp: message_gate("ctrl.mlp", 16, 4),
+            })
+        }),
+        ("non-finite layer_scale", |l| l.layer_scale = f32::NAN),
+        ("layer ffn_activation swish", |l| {
+            l.ffn_activation = "swish".to_string()
+        }),
+        ("shared KV source out of range", |l| {
+            l.shared_kv_source = Some(3)
+        }),
+        ("per-layer input without a per-layer model", |l| {
+            l.gemma4_ple = Some(mantle_engine::runtime::Gemma4PleLayer {
+                input_gate: zero_weight("ple.gate", 4, 16),
+                projection: zero_weight("ple.proj", 16, 4),
+                post_norm: ones_vec("ple.post", 16),
+            })
+        }),
+        ("unsupported attn_type", |l| {
+            l.attn_type = "linear_attention".to_string()
+        }),
+        ("zero kv cache capacity", |l| {
+            l.attn_cache = AttnCache::new(KvDtype::F16, 0, 0)
+        }),
+    ];
+    for (label, mutate) in cases {
+        let mut instance = minimal_supported_instance();
+        mutate(&mut instance.layers[0]);
+        assert_unsupported(
+            validate_supported(&instance, DeviceKvType::F16, MoePlacement::DeviceOnly, 1),
+            label,
+        );
+    }
+}
+
+/// A raw-view and a cached-int8 `Weight` over the same payload, and the
+/// cache the CPU would have built.
+fn raw_and_cached_weights(
+    dtype: ModelDType,
+    tag: &str,
+    rows: usize,
+    cols: usize,
+    payload: &[u8],
+) -> (Weight, Weight, mantle_kernels::gemm::quant::BuiltQuantCache) {
+    let tensor_name = format!("w.{tag}");
+    let temp_path = std::env::temp_dir().join(format!(
+        "mantle-cuda-raw-{tag}-{rows}x{cols}-{}.mcf",
+        std::process::id()
+    ));
+    {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&temp_path)
+            .expect("create mcf");
+        let mut writer = mcf::Writer::new(file).expect("writer");
+        writer
+            .add_flags(mcf::FLAG_TENSOR_DATA_ALIGNED64)
+            .expect("add flags");
+        let mut sw = writer
+            .begin_section(mcf::SectionType::TENSOR_DATA, 1)
+            .expect("begin tensor data");
+        sw.align(64).expect("align tensor data");
+        let data_off = sw.current_abs_offset().expect("offset");
+        sw.write_all(payload).expect("write payload");
+        sw.end().expect("end tensor data");
+        let records = [mcf::TensorIndexRecord {
+            name: tensor_name.clone(),
+            dtype,
+            shape: vec![rows as u64, cols as u64],
+            data_off,
+            data_size: payload.len() as u64,
+        }];
+        let index_bytes = mcf::encode_tensor_index_section(&records).expect("encode index");
+        writer
+            .write_section(mcf::SectionType::TENSOR_INDEX, 1, &index_bytes)
+            .expect("write index");
+        writer.finalise().expect("finalise mcf");
+    }
+    let model_file = mantle_engine::model::ModelFile::map(&temp_path).expect("map mcf");
+    let raw_mat = Mat::from_model_raw(&model_file, &tensor_name).expect("from_model_raw");
+    let _ = std::fs::remove_file(&temp_path);
+
+    let built = mantle_kernels::gemm::quant::build_quant_cache(&super::QuantMat {
+        rows,
+        cols,
+        dtype,
+        raw: payload,
+        cache: None,
+        packed4x8: None,
+    })
+    .expect("build cache");
+    let raw_weight = Weight::QuantRaw {
+        name: tensor_name.clone(),
+        mat: raw_mat.clone(),
+    };
+    let cached_weight = Weight::Quant {
+        name: tensor_name,
+        mat: raw_mat,
+        cache: built.clone(),
+    };
+    (raw_weight, cached_weight, built)
+}
+
+fn assert_raw_int8_upload_matches_cached(
+    dtype: ModelDType,
+    tag: &str,
+    rows: usize,
+    cols: usize,
+    payload: Vec<u8>,
+) {
+    let (raw_weight, cached_weight, built) =
+        raw_and_cached_weights(dtype, tag, rows, cols, &payload);
+
+    if rows == 16 && cols == 16 {
+        let mut raw_instance = minimal_supported_instance();
+        raw_instance.layers[0].wq = Some(raw_weight.clone());
+        let mut cached_instance = minimal_supported_instance();
+        cached_instance.layers[0].wq = Some(cached_weight.clone());
+
+        validate_supported(
+            &raw_instance,
+            DeviceKvType::F16,
+            MoePlacement::DeviceOnly,
+            1,
+        )
+        .expect("raw supported");
+        let raw_bytes = planned_weight_bytes(&raw_instance).expect("raw bytes");
+        let cached_bytes = planned_weight_bytes(&cached_instance).expect("cached bytes");
+        assert_eq!(raw_bytes, cached_bytes);
+    } else {
+        super::require_device_weight(&raw_weight, "test").expect("raw supported");
+        let (layout, bytes) =
+            super::raw_quant_residency(&raw_weight, raw_weight.mat()).expect("raw residency");
+        assert_eq!(
+            layout,
+            super::ResidentLayout::CachedInt8 {
+                blocks_per_row: built.blocks_per_row
+            }
+        );
+        assert_eq!(bytes, built.q.len() + built.scales.len() * 4);
+    }
+
+    if let Ok(cuda) = Cuda::new() {
+        let mut raw_cache = super::WeightCache::new();
+        let mut cached_cache = super::WeightCache::new();
+        let r_raw = super::upload_weight(&cuda, &raw_weight, &mut raw_cache).expect("raw up");
+        let r_cached =
+            super::upload_weight(&cuda, &cached_weight, &mut cached_cache).expect("cached up");
+        assert_eq!(r_raw.layout, r_cached.layout);
+        let mut got_q = vec![0i8; built.q.len()];
+        let mut want_q = vec![0i8; built.q.len()];
+        r_raw
+            .buffers
+            .primary
+            .download_i8(&cuda, &mut got_q)
+            .expect("dl raw q");
+        r_cached
+            .buffers
+            .primary
+            .download_i8(&cuda, &mut want_q)
+            .expect("dl cached q");
+        assert_eq!(got_q, want_q);
+        let mut got_s = vec![0.0f32; built.scales.len()];
+        let mut want_s = vec![0.0f32; built.scales.len()];
+        r_raw
+            .buffers
+            .scales
+            .as_ref()
+            .expect("raw scales")
+            .download(&cuda, &mut got_s)
+            .expect("dl raw s");
+        r_cached
+            .buffers
+            .scales
+            .as_ref()
+            .expect("cached scales")
+            .download(&cuda, &mut want_s)
+            .expect("dl cached s");
+        assert_eq!(
+            got_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn raw_q8_matches_cached_q8_residency_and_uploads() {
+    let rows = 16;
+    let cols = 16;
+    let src: Vec<f32> = (0..rows * cols).map(|i| (i as f32) * 0.05 - 3.0).collect();
+    let payload = mcf::encode_q_tensor(&src, rows, cols, 8).expect("encode q8");
+    assert_raw_int8_upload_matches_cached(ModelDType::Q8, "q8", rows, cols, payload);
+}
+
+/// A dense BF16 or F32 table with values in `[-3, 3]`.
+fn dense_embedding(dtype: ModelDType, rows: usize, cols: usize) -> Weight {
+    let values: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.06)
+        .collect();
+    let bytes: Vec<u8> = match dtype {
+        ModelDType::BF16 => values
+            .iter()
+            .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect(),
+        _ => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    };
+    Weight::Dense {
+        name: format!("embed.{dtype}"),
+        mat: Mat::from_owned(rows, cols, dtype, bytes).expect("owned mat"),
+    }
+}
+
+#[test]
+fn device_embedding_gather_matches_host_rows() {
+    let Ok(cuda) = Cuda::new() else { return };
+    let (rows, cols) = (24usize, 288usize);
+    let src: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i % 97) as f32 - 48.0) * 0.07)
+        .collect();
+    let mut weights = vec![
+        dense_embedding(ModelDType::BF16, rows, cols),
+        dense_embedding(ModelDType::F32, rows, cols),
+    ];
+    for (dtype, bits, tag) in [(ModelDType::K4, 4, "k4"), (ModelDType::K6, 6, "k6")] {
+        let payload = mcf::encode_k_tensor(&src, rows, cols, bits).expect("encode");
+        let (raw, cached, _) = raw_and_cached_weights(dtype, tag, rows, cols, &payload);
+        weights.push(raw);
+        weights.push(cached);
+    }
+    for weight in &weights {
+        assert!(super::embedding_gatherable(weight), "{}", weight.name());
+        let mut cache = super::WeightCache::new();
+        let table = super::upload_weight(&cuda, weight, &mut cache).expect("upload");
+        for (multiplier, mu_p) in [(1.0f32, 1.0f32), (12.0, 1.0), (1.0, 0.7), (3.0, 0.25)] {
+            for token in [0usize, 1, 13, rows - 1] {
+                let mut want = Vec::new();
+                super::host_embedding_row(weight, token as u32, &mut want).expect("host row");
+                for value in &mut want {
+                    if multiplier != 1.0 {
+                        *value *= multiplier;
+                    }
+                    if mu_p != 1.0 {
+                        *value *= mu_p;
+                    }
+                }
+                let mut out = cuda.alloc_f32(cols).expect("alloc");
+                super::gather_embedding_row(&cuda, &table, token, &mut out, multiplier, mu_p)
+                    .expect("gather");
+                let mut got = vec![0.0f32; cols];
+                out.download(&cuda, &mut got).expect("download");
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{} token {token} x{multiplier} x{mu_p}",
+                    weight.name()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_k6_matches_cached_k6_residency_and_uploads() {
+    for (rows, cols) in [(16, 16), (16, 288)] {
+        let src: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i % 97) as f32 - 48.0) * 0.07)
+            .collect();
+        let payload = mcf::encode_k_tensor(&src, rows, cols, 6).expect("encode k6");
+        assert_raw_int8_upload_matches_cached(ModelDType::K6, "k6", rows, cols, payload);
+    }
+}
+
+#[test]
+fn raw_table_matches_cached_residency_and_uploads() {
+    // tq at 320 columns ends in a partial super-block, and its 256-column
+    // groups leave the last scale covering a partial group.
+    for (format, cols) in [
+        (TableFormat::Nq4 { group: 32 }, 64usize),
+        (TableFormat::Nq4 { group: 64 }, 128),
+        (TableFormat::Nq4 { group: 128 }, 256),
+        (TableFormat::Tq { group: 64 }, 64),
+        (TableFormat::Tq { group: 128 }, 256),
+        (TableFormat::Tq { group: 256 }, 320),
+    ] {
+        let rows = 16;
+        let src: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i % 89) as f32 - 44.0) * 0.05)
+            .collect();
+        let group = format.group() as u32;
+        let (dtype, payload) = match format {
+            TableFormat::Nq4 { .. } => {
+                mcf::encode_nq_tensor(&src, rows, cols, group).expect("encode nq4")
+            }
+            TableFormat::Tq { .. } => {
+                mcf::encode_tq_tensor(&src, rows, cols, group).expect("encode tq")
+            }
+        };
+        let (raw_weight, cached_weight, built) =
+            raw_and_cached_weights(dtype, &format!("{format:?}"), rows, cols, &payload);
+
+        // Packed on the device: half a byte (nq4) or 52/256 of a byte
+        // (tq, padded to whole 256-column super-blocks) per weight plus
+        // the group scales, under the 1.125 bytes of the int8 expansion.
+        super::require_device_weight(&raw_weight, "test").expect("raw supported");
+        let (layout, bytes) =
+            super::raw_quant_residency(&raw_weight, raw_weight.mat()).expect("raw residency");
+        let blocks_per_row = cols.div_ceil(32);
+        assert_eq!(
+            layout,
+            super::ResidentLayout::RawTable {
+                blocks_per_row,
+                format
+            }
+        );
+        let row_bytes = match format {
+            TableFormat::Nq4 { .. } => blocks_per_row * 16,
+            TableFormat::Tq { .. } => cols.div_ceil(256) * 52,
+        };
+        assert_eq!(
+            bytes,
+            rows * row_bytes + rows * cols.div_ceil(format.group()) * 2
+        );
+        assert!(bytes < built.q.len() + built.scales.len() * 4);
+
+        if let Ok(cuda) = Cuda::new() {
+            let mut cache = super::WeightCache::new();
+            let r_raw = super::upload_weight(&cuda, &raw_weight, &mut cache).expect("raw up");
+            assert_eq!(r_raw.layout, layout);
+            assert_eq!(
+                r_raw.buffers.primary.byte_len()
+                    + r_raw.buffers.scales.as_ref().expect("scales").byte_len(),
+                bytes
+            );
+            let mut cached_cache = super::WeightCache::new();
+            let r_cached =
+                super::upload_weight(&cuda, &cached_weight, &mut cached_cache).expect("cached up");
+
+            // The packed matrix and its int8 expansion give the same
+            // decode output through the selected-kernel entry point.
+            let x: Vec<f32> = (0..cols).map(|i| ((i % 23) as f32 - 11.0) * 0.1).collect();
+            let d_x = cuda.alloc_from(&x).expect("x");
+            let run = |weight: &super::Resident| {
+                let mut out = cuda.alloc_f32(rows).expect("out");
+                let mut bf16 = cuda.alloc_typed(crate::DType::BF16, cols).expect("bf16");
+                let mut xq = cuda.alloc_i8(blocks_per_row * 32).expect("xq");
+                let mut xs = cuda.alloc_f32(blocks_per_row).expect("xs");
+                super::matvec_selected(
+                    &cuda,
+                    &crate::Blas::new(&cuda).expect("blas"),
+                    crate::Int8Decode::Fast,
+                    weight,
+                    &mut out,
+                    &d_x,
+                    &mut bf16,
+                    &mut xq,
+                    &mut xs,
+                )
+                .expect("matvec");
+                let mut host = vec![0.0f32; rows];
+                out.download(&cuda, &mut host).expect("download");
+                host
+            };
+            let got = run(&r_raw);
+            let want = run(&r_cached);
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+
+            // Exact decode, which a one-token prefill also takes, is the
+            // cached exact kernel's fold over packed weights: bit-equal.
+            // A deliberately wrong output shows what the gate can see.
+            let exact = |weight: &super::Resident| {
+                let mut out = cuda.alloc_f32(rows).expect("out");
+                let mut bf16 = cuda.alloc_typed(crate::DType::BF16, cols).expect("bf16");
+                weight
+                    .matvec(
+                        &cuda,
+                        &crate::Blas::new(&cuda).expect("blas"),
+                        &mut out,
+                        &d_x,
+                        &mut bf16,
+                    )
+                    .expect("exact matvec");
+                let mut host = vec![0.0f32; rows];
+                out.download(&cuda, &mut host).expect("download");
+                host
+            };
+            let exact_got = exact(&r_raw);
+            let exact_want = exact(&r_cached);
+            let residual = exact_got
+                .iter()
+                .zip(&exact_want)
+                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            let wrong = exact_got
+                .iter()
+                .zip(&exact_want)
+                .fold(0.0f32, |m, (a, b)| m.max((a - (b * 0.9 + 0.1)).abs()));
+            println!("{format:?} exact: residual {residual:.3e}, wrong-input error {wrong:.3e}");
+            assert_eq!(residual, 0.0);
+            assert!(wrong > 1e-3);
+        }
+    }
+}
+
+fn det_values(len: usize, seed: u32) -> Vec<f32> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            ((x % 2001) as f32 - 1000.0) * 1e-3
+        })
+        .collect()
+}
+
+fn det_weight(name: &str, rows: usize, cols: usize, seed: u32) -> Weight {
+    let values = det_values(rows * cols, seed);
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for v in values {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let mat = Mat::from_owned(rows, cols, ModelDType::F32, bytes).expect("owned f32 mat");
+    Weight::Dense {
+        name: name.to_string(),
+        mat,
+    }
+}
+
+#[test]
+fn deltanet_and_fused_q_gate_device_matches_cpu_decode_prefill_and_reset() {
+    let build_inst = || {
+        let mut inst = supported_instance_with_heads(4, 2, 16);
+        let hidden = inst.config.embedding_length;
+        let vocab = inst.config.vocab_size;
+        let head_dim = inst.layers[0].head_dim;
+        let q_dim = inst.head_count * head_dim;
+        let kv_stride = inst.layers[0].head_kv * head_dim;
+        let ffn = inst.layers[0].ffn_up.as_ref().expect("ffn_up").rows();
+
+        // Layer 1 (Attention with fused_q_gate), reuses the minimal layer shell.
+        let mut attn_layer = inst.layers.pop().expect("layer 0");
+        attn_layer.index = 1;
+        attn_layer.fused_q_gate = true;
+        attn_layer.wq = Some(det_weight("l1.wq", 2 * q_dim, hidden, 11));
+        attn_layer.wk = Some(det_weight("l1.wk", kv_stride, hidden, 12));
+        attn_layer.wv = Some(det_weight("l1.wv", kv_stride, hidden, 13));
+        attn_layer.wo = Some(det_weight("l1.wo", hidden, q_dim, 14));
+        attn_layer.ffn_up = Some(det_weight("l1.up", ffn, hidden, 15));
+        attn_layer.ffn_gate = Some(det_weight("l1.gate", ffn, hidden, 16));
+        attn_layer.ffn_down = Some(det_weight("l1.down", hidden, ffn, 17));
+
+        // Layer 0 (DeltaNet recurrent with group_size = 2).
+        let key_heads = 2;
+        let value_heads = 4;
+        let head_key_dim = 4;
+        let head_value_dim = 4;
+        let key_dim = key_heads * head_key_dim;
+        let value_dim = value_heads * head_value_dim;
+        let conv_dim = 2 * key_dim + value_dim;
+        let klen = 3;
+        let mut dn_layer = supported_instance_with_heads(4, 2, 16)
+            .layers
+            .pop()
+            .expect("layer 0");
+        dn_layer.is_recurrent = true;
+        dn_layer.head_kv = 0;
+        dn_layer.wq = None;
+        dn_layer.wk = None;
+        dn_layer.wv = None;
+        dn_layer.wo = None;
+        dn_layer.ffn_up = Some(det_weight("l0.up", ffn, hidden, 21));
+        dn_layer.ffn_gate = Some(det_weight("l0.gate", ffn, hidden, 22));
+        dn_layer.ffn_down = Some(det_weight("l0.down", hidden, ffn, 23));
+        dn_layer.delta_net = Some(super::DeltaNetLayer {
+            qkv_proj: det_weight("l0.qkv", conv_dim, hidden, 31),
+            a_proj: det_weight("l0.a", value_heads, hidden, 32),
+            b_proj: det_weight("l0.b", value_heads, hidden, 33),
+            z_proj: det_weight("l0.z", value_dim, hidden, 34),
+            out_proj: det_weight("l0.out", hidden, value_dim, 35),
+            conv: ConvKernel {
+                name: "l0.conv".to_string(),
+                dtype: ModelDType::F32,
+                rows: conv_dim,
+                cols: klen,
+                data: det_values(conv_dim * klen, 36),
+            },
+            norm: LoadedVec {
+                name: "l0.norm".to_string(),
+                dtype: ModelDType::F32,
+                values: vec![1.0; head_value_dim],
+            },
+            a_log: LoadedVec {
+                name: "l0.a_log".to_string(),
+                dtype: ModelDType::F32,
+                values: det_values(value_heads, 37),
+            },
+            dt_bias: LoadedVec {
+                name: "l0.dt_bias".to_string(),
+                dtype: ModelDType::F32,
+                values: det_values(value_heads, 38),
+            },
+            num_key_heads: key_heads,
+            num_value_heads: value_heads,
+            head_key_dim,
+            head_value_dim,
+            key_dim,
+            value_dim,
+            conv_state: vec![0.0; (klen - 1) * conv_dim],
+            recurrent_state: vec![0.0; value_heads * head_key_dim * head_value_dim],
+            output_gate: mantle_engine::runtime::GateActivation::Silu,
+        });
+
+        inst.embeddings = det_weight("embed", vocab, hidden, 41);
+        inst.output = det_weight("lm_head", vocab, hidden, 42);
+        inst.layers = vec![dn_layer, attn_layer];
+        inst
+    };
+
+    let inst = build_inst();
+    let hidden = inst.config.embedding_length;
+    let q_dim = inst.head_count * inst.layers[1].head_dim;
+
+    // Negative validation check: colliding fused_q_gate + standalone attn_gate.
+    let mut bad_colliding = build_inst();
+    bad_colliding.layers[1].attn_gate = Some(zero_weight("bad.gate", q_dim, hidden));
+    assert_unsupported(
+        validate_supported(
+            &bad_colliding,
+            DeviceKvType::F16,
+            MoePlacement::DeviceOnly,
+            1,
+        ),
+        "fused_q_gate + attn_gate",
+    );
+
+    // Negative validation check: bad DeltaNet conv channels.
+    let mut bad_dn = build_inst();
+    bad_dn.layers[0].delta_net.as_mut().unwrap().conv.rows += 1;
+    assert_unsupported(
+        validate_supported(&bad_dn, DeviceKvType::F16, MoePlacement::DeviceOnly, 1),
+        "bad deltanet conv",
+    );
+
+    validate_supported(&inst, DeviceKvType::F16, MoePlacement::DeviceOnly, 1)
+        .expect("hybrid deltanet+fused_q_gate supported");
+
+    let Ok(cuda) = Cuda::new() else {
+        return;
+    };
+    let opts = DeviceOptions {
+        max_context: inst.max_context,
+        ..DeviceOptions::default()
+    };
+    let mut device = DeviceModel::from_instance(cuda, inst, &opts).expect("device model");
+    let mut cpu = mantle_engine::forward::Model::new(build_inst()).expect("cpu model");
+
+    let prompt = [1u32, 5, 9, 13];
+    let mut dev_last = Vec::new();
+    for &tok in &prompt {
+        let cpu_last = cpu.forward_token(tok as i32).expect("cpu token");
+        dev_last = device.forward_token(tok).expect("dev token");
+        let max_abs = cpu_last
+            .iter()
+            .zip(dev_last.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let scale = cpu_last
+            .iter()
+            .fold(0.0f32, |m, v| m.max(v.abs()))
+            .max(1e-30);
+        let rel = max_abs / scale;
+        assert!(
+            rel < 1e-2,
+            "decode rel diff {rel} (abs {max_abs}) exceeds 1e-2"
+        );
+    }
+
+    // Batched prefill (chunked to 2 rows) after reset must agree with decode
+    // and re-running after a second reset must be bit-exact.
+    device.reset().expect("reset");
+    device.cap_prefill_batch_rows(2);
+    let prefill1 = device.prefill(&prompt).expect("prefill1");
+    assert!(device.last_prefill().batched);
+    assert_eq!(device.last_prefill().chunks, 2);
+    let prefill_diff = dev_last
+        .iter()
+        .zip(prefill1.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        prefill_diff < 1e-5,
+        "prefill diff {prefill_diff} exceeds 1e-5"
+    );
+
+    device.reset().expect("reset 2");
+    let prefill2 = device.prefill(&prompt).expect("prefill2");
+    assert_eq!(
+        prefill1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        prefill2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+    );
+}
+
+fn encode_stacked_moe_nq4(moe: &mut mantle_engine::runtime::MoELayer, hidden: usize, width: usize) {
+    let mantle_engine::runtime::MoEExperts::Stacked(stacked) = &mut moe.experts else {
+        panic!("expected stacked MoE experts");
+    };
+    let experts = stacked.experts;
+    stacked.intermediate = width;
+    let (gu_dt, gu_raw) = mcf::encode_nq_tensor(
+        &vec![0.1f32; experts * 2 * width * hidden],
+        experts * 2 * width,
+        hidden,
+        32,
+    )
+    .expect("encode gu");
+    let (dn_dt, dn_raw) = mcf::encode_nq_tensor(
+        &vec![0.1f32; experts * hidden * width],
+        experts * hidden,
+        width,
+        32,
+    )
+    .expect("encode dn");
+    stacked.gate_up = mantle_engine::runtime::StackedMat::Quant(
+        Mat::from_owned_raw(experts * 2 * width, hidden, gu_dt, gu_raw).expect("gu"),
+    );
+    stacked.down = mantle_engine::runtime::StackedMat::Quant(
+        Mat::from_owned_raw(experts * hidden, width, dn_dt, dn_raw).expect("dn"),
+    );
+}
+
+fn load_tiny_inkling_nq4(max_context: usize) -> Instance {
+    let path = tiny_inkling_path();
+    let opts = LoadOptions {
+        build_quant_cache: false,
+        cache_q8: false,
+        cache_type: KvDtype::F16,
+        ..LoadOptions::default()
+    };
+    let mut instance = loader::load_model(&path, max_context, &opts).expect("load tiny inkling");
+    let hidden = instance.config.embedding_length;
+    for layer in &mut instance.layers {
+        if let Some(moe) = &mut layer.moe {
+            let width = match &moe.experts {
+                mantle_engine::runtime::MoEExperts::Stacked(stacked) => stacked.intermediate,
+                _ => panic!("expected stacked MoE experts"),
+            };
+            encode_stacked_moe_nq4(moe, hidden, width);
+        }
+    }
+    instance
+}
+
+fn base_moe_plan_bytes(instance: &Instance, loop_passes: usize) -> (usize, usize) {
+    let all_host = vec![false; instance.layers.len()];
+    let base_w = planned_weight_bytes_with(instance, false, &all_host, &all_host).expect("base w");
+    let (base_aux, _) =
+        planned_aux_bytes(instance, &all_host, &all_host, loop_passes).expect("base aux");
+    let scratch = scratch_bytes(&dims_of(instance).expect("dims")).expect("scratch")
+        + super::looped::LoopedScratch::planned_bytes(instance);
+    (base_w + base_aux + scratch, scratch)
+}
+
+#[test]
+fn auto_placement_prioritizes_looped_layers_under_budget() {
+    let instance = load_tiny_inkling_nq4(64);
+    let hidden = instance.config.embedding_length;
+    let loop_passes = 3usize;
+    let loop_start = instance.config.loop_layer_start;
+    let loop_end = instance.config.loop_layer_end;
+    assert!(loop_start > 0 && loop_end > loop_start + 1);
+
+    let (base, scratch) = base_moe_plan_bytes(&instance, loop_passes);
+    let kv = planned_kv_bytes(&instance, DeviceKvType::F16, 64, loop_passes).expect("kv");
+    let moe0 =
+        planned_device_moe_footprint(instance.layers[loop_start].moe.as_ref().unwrap(), hidden)
+            .expect("moe0");
+    let moe1 = planned_device_moe_footprint(
+        instance.layers[loop_start + 1].moe.as_ref().unwrap(),
+        hidden,
+    )
+    .expect("moe1");
+    let budget = base + kv + moe0 + moe1;
+
+    let placed = plan_all_moe_residency(
+        &instance,
+        MoePlacement::Auto,
+        DeviceKvType::F16,
+        loop_passes,
+        budget,
+        scratch,
+        false,
+        true,
+        64,
+        64,
+    )
+    .expect("plan placement")
+    .0;
+    assert!(placed[loop_start], "first looped layer must go on device");
+    assert!(
+        placed[loop_start + 1],
+        "second looped layer must go on device"
+    );
+    for (idx, &on_dev) in placed.iter().enumerate() {
+        if idx != loop_start && idx != loop_start + 1 {
+            assert!(!on_dev, "layer {idx} should stay on host");
+        }
+    }
+}
+
+#[test]
+fn auto_placement_ranks_by_heat_density() {
+    let mut instance = load_tiny_inkling_nq4(64);
+    let hidden = instance.config.embedding_length;
+    let loop_passes = 3usize;
+    let loop_start = instance.config.loop_layer_start;
+    let loop_end = instance.config.loop_layer_end;
+    let compact_idx = loop_end + 1;
+    assert!(loop_start > 0 && compact_idx < instance.layers.len());
+
+    // Looped layers (3x visits) at medium width, one late non-looped layer (1x)
+    // at compact width, and all other non-looped layers (including index 0) at
+    // wide width so 3x looped > 1x compact > 1x wide in visits/byte.
+    for (idx, layer) in instance.layers.iter_mut().enumerate() {
+        let moe = layer.moe.as_mut().expect("moe layer");
+        let width = if idx >= loop_start && idx < loop_end {
+            32
+        } else if idx == compact_idx {
+            16
+        } else {
+            48
+        };
+        encode_stacked_moe_nq4(moe, hidden, width);
+    }
+
+    let fp_wide = planned_device_moe_footprint(instance.layers[0].moe.as_ref().unwrap(), hidden)
+        .expect("wide fp");
+    let fp_looped =
+        planned_device_moe_footprint(instance.layers[loop_start].moe.as_ref().unwrap(), hidden)
+            .expect("looped fp");
+    let fp_compact =
+        planned_device_moe_footprint(instance.layers[compact_idx].moe.as_ref().unwrap(), hidden)
+            .expect("compact fp");
+    assert!(
+        fp_looped > fp_compact && (loop_passes * fp_compact) > fp_looped,
+        "3x looped ({fp_looped}) must be larger than 1x compact ({fp_compact}) yet higher heat density"
+    );
+    assert!(
+        fp_compact > 0 && fp_wide > fp_compact,
+        "1x wide ({fp_wide}) must be larger than 1x compact ({fp_compact})"
+    );
+
+    let (base, scratch) = base_moe_plan_bytes(&instance, loop_passes);
+    let kv = planned_kv_bytes(&instance, DeviceKvType::F16, 64, loop_passes).expect("kv");
+
+    // Case 1: budget fits either one 3x looped layer or the 1x compact layer, not both.
+    // Heat density must pick the 3x looped layer even though it is larger.
+    let one_looped = plan_all_moe_residency(
+        &instance,
+        MoePlacement::Auto,
+        DeviceKvType::F16,
+        loop_passes,
+        base + kv + fp_looped,
+        scratch,
+        false,
+        true,
+        64,
+        64,
+    )
+    .expect("plan one looped")
+    .0;
+    assert!(
+        one_looped[loop_start],
+        "3x looped layer must outrank 1x compact layer"
+    );
+    assert!(
+        !one_looped[compact_idx],
+        "compact layer must not displace 3x looped layer"
+    );
+
+    // Case 2: budget fits all 6 looped layers plus one wide layer (enough for either
+    // wide layer 0 or compact layer `compact_idx`, but not both). Heat density must
+    // pick compact `compact_idx` ahead of lower-index wide layer 0.
+    let all_looped_fp: usize = (loop_start..loop_end)
+        .map(|i| {
+            planned_device_moe_footprint(instance.layers[i].moe.as_ref().unwrap(), hidden)
+                .expect("looped fp")
+        })
+        .sum();
+    let with_compact = plan_all_moe_residency(
+        &instance,
+        MoePlacement::Auto,
+        DeviceKvType::F16,
+        loop_passes,
+        base + kv + all_looped_fp + fp_wide,
+        scratch,
+        false,
+        true,
+        64,
+        64,
+    )
+    .expect("plan with compact")
+    .0;
+    for (idx, &on_dev) in with_compact
+        .iter()
+        .enumerate()
+        .take(loop_end)
+        .skip(loop_start)
+    {
+        assert!(on_dev, "looped layer {idx} must be on device");
+    }
+    assert!(
+        with_compact[compact_idx],
+        "1x compact layer {compact_idx} must beat lower-index 1x wide layer 0"
+    );
+    assert!(
+        !with_compact[0],
+        "1x wide layer 0 must stay on host after compact layer takes the slot"
+    );
+}
+
+#[test]
+fn auto_placement_reserves_working_context_when_fitting() {
+    let mut instance = load_tiny_inkling_nq4(64);
+    let hidden = instance.config.embedding_length;
+    let loop_passes = 3usize;
+    let loop_start = instance.config.loop_layer_start;
+
+    // Widen KV head_dim so the 2 MiB allocator granule distinguishes 256,
+    // 16_384, 32_768, and 524_288 token contexts.
+    for layer in &mut instance.layers {
+        layer.head_dim = 128;
+    }
+
+    let floor = 256usize;
+    let working = super::AUTO_MOE_FIT_CONTEXT_RESERVE;
+    let requested = 524_288usize;
+    let kv_floor =
+        planned_kv_footprint(&instance, DeviceKvType::F16, floor, loop_passes).expect("floor");
+    let kv_working =
+        planned_kv_footprint(&instance, DeviceKvType::F16, working, loop_passes).expect("working");
+    let kv_requested = planned_kv_footprint(&instance, DeviceKvType::F16, requested, loop_passes)
+        .expect("requested");
+    assert!(
+        kv_floor < kv_working && kv_working < kv_requested,
+        "expected kv_floor ({kv_floor}) < kv_working ({kv_working}) < kv_requested ({kv_requested})"
+    );
+
+    let (base, scratch) = base_moe_plan_bytes(&instance, loop_passes);
+    let moe0 =
+        planned_device_moe_footprint(instance.layers[loop_start].moe.as_ref().unwrap(), hidden)
+            .expect("moe0");
+    assert!(
+        kv_working - kv_floor > moe0,
+        "working-context KV delta must exceed one MoE layer"
+    );
+
+    let overhead = super::FIT_HEADROOM + super::AUTO_MOE_DRIVER_OVERHEAD;
+
+    // Budget that only covers floor KV + 1 MoE must place 0 MoE layers when
+    // fitting against real VRAM, protecting the 16k working context.
+    let starved = plan_all_moe_residency(
+        &instance,
+        MoePlacement::Auto,
+        DeviceKvType::F16,
+        loop_passes,
+        base + overhead + kv_floor + moe0,
+        scratch,
+        true,
+        false,
+        floor,
+        requested,
+    )
+    .expect("plan starved")
+    .0;
+    assert!(
+        starved.iter().all(|&on_dev| !on_dev),
+        "must not starve working-context KV reserve down to 256 tokens"
+    );
+
+    // Budget covering working (16k) KV + 1 MoE places the hottest layer without
+    // reserving the full 512k requested context.
+    let fitted = plan_all_moe_residency(
+        &instance,
+        MoePlacement::Auto,
+        DeviceKvType::F16,
+        loop_passes,
+        base + overhead + kv_working + moe0,
+        scratch,
+        true,
+        false,
+        floor,
+        requested,
+    )
+    .expect("plan fitted")
+    .0;
+    assert_eq!(fitted.iter().filter(|&&on_dev| on_dev).count(), 1);
+    assert!(fitted[loop_start]);
+
+    // A floor larger than the 16k default must still be honoured via `.max(floor_context)`.
+    let higher_floor = 32_768usize;
+    let kv_higher = planned_kv_footprint(&instance, DeviceKvType::F16, higher_floor, loop_passes)
+        .expect("higher floor");
+    assert!(kv_higher > kv_working);
+    let respects_floor = plan_all_moe_residency(
+        &instance,
+        MoePlacement::Auto,
+        DeviceKvType::F16,
+        loop_passes,
+        base + overhead + kv_working + moe0,
+        scratch,
+        true,
+        false,
+        higher_floor,
+        requested,
+    )
+    .expect("plan higher floor")
+    .0;
+    assert!(
+        respects_floor.iter().all(|&on_dev| !on_dev),
+        "floor above 16k must still be reserved"
+    );
+
+    // Explicit custom_budget keeps exact floor_context reserve.
+    let kv_floor_exact =
+        planned_kv_bytes(&instance, DeviceKvType::F16, floor, loop_passes).expect("exact");
+    let explicit = plan_all_moe_residency(
+        &instance,
+        MoePlacement::Auto,
+        DeviceKvType::F16,
+        loop_passes,
+        base + super::FIT_HEADROOM + kv_floor_exact + moe0,
+        scratch,
+        true,
+        true,
+        floor,
+        requested,
+    )
+    .expect("plan explicit budget")
+    .0;
+    assert_eq!(explicit.iter().filter(|&&on_dev| on_dev).count(), 1);
+    assert!(explicit[loop_start]);
+}
+
+fn seeded_f32_weight(name: &str, rows: usize, cols: usize, seed: u64, scale: f32) -> Weight {
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut bytes = Vec::with_capacity(rows * cols * 4);
+    for _ in 0..(rows * cols) {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let unit = ((state >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+        bytes.extend_from_slice(&(unit * scale).to_le_bytes());
+    }
+    let mat = Mat::from_owned(rows, cols, ModelDType::F32, bytes).expect("owned f32 mat");
+    Weight::Dense {
+        name: name.to_string(),
+        mat,
+    }
+}
+
+fn synthetic_moe_layer(
+    hidden: usize,
+    routed_width: usize,
+    shared_width: usize,
+    with_shared: bool,
+    with_output_gate: bool,
+) -> mantle_engine::runtime::MoELayer {
+    use mantle_engine::runtime::{MoEActivation, MoEExpert, MoEExperts, MoELayer, MoEShared};
+    let experts = (0..4)
+        .map(|e| MoEExpert {
+            up: seeded_f32_weight(
+                &format!("exp.{e}.up"),
+                routed_width,
+                hidden,
+                100 + e as u64,
+                0.2,
+            ),
+            gate: seeded_f32_weight(
+                &format!("exp.{e}.gate"),
+                routed_width,
+                hidden,
+                200 + e as u64,
+                0.2,
+            ),
+            down: seeded_f32_weight(
+                &format!("exp.{e}.down"),
+                hidden,
+                routed_width,
+                300 + e as u64,
+                0.2,
+            ),
+        })
+        .collect();
+    let shared = with_shared.then(|| MoEShared {
+        up: seeded_f32_weight("shared.up", shared_width, hidden, 401, 0.25),
+        gate: seeded_f32_weight("shared.gate", shared_width, hidden, 402, 0.25),
+        down: seeded_f32_weight("shared.down", hidden, shared_width, 403, 0.25),
+        intermediate: shared_width,
+        output_gate: with_output_gate
+            .then(|| seeded_f32_weight("shared.output_gate", 1, hidden, 404, 0.4)),
+    });
+    MoELayer {
+        router: seeded_f32_weight("router", 4, hidden, 501, 0.3),
+        expert_bias: LoadedVec {
+            name: String::new(),
+            dtype: ModelDType::F32,
+            values: vec![0.0; 4],
+        },
+        shared,
+        experts: MoEExperts::Separate(experts),
+        activation: MoEActivation::Silu,
+        router_score: mantle_engine::RouterScore::Softmax,
+        top_k: 2,
+        route_scale: 1.0,
+        norm_eps: 0.0,
+    }
+}
+
+#[test]
+fn host_routed_gpu_shared_expert_matches_cpu_single_and_batch() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let blas = super::Blas::new(&cuda).expect("blas");
+    let hidden = 64usize;
+    let routed_width = 32usize;
+    let shared_width = 48usize;
+
+    for with_output_gate in [true, false] {
+        let moe = synthetic_moe_layer(hidden, routed_width, shared_width, true, with_output_gate);
+        let mut routed_only_moe = moe.clone();
+        routed_only_moe.shared = None;
+
+        let mut cache = std::collections::HashMap::new();
+        let mut gpu_ffn =
+            super::HostRoutedFfn::new(&cuda, moe.clone(), hidden, true, true, &mut cache)
+                .expect("gpu router + shared HostRoutedFfn");
+        let mut cpu_ffn = super::HostRoutedFfn::new(&cuda, moe, hidden, false, false, &mut cache)
+            .expect("cpu router + shared HostRoutedFfn");
+        let mut no_shared_ffn =
+            super::HostRoutedFfn::new(&cuda, routed_only_moe, hidden, false, false, &mut cache)
+                .expect("no-shared HostRoutedFfn");
+
+        assert!(gpu_ffn.gpu_router.is_some());
+        assert!(gpu_ffn.gpu_shared.is_some());
+        assert!(gpu_ffn.block.shared.is_none());
+        assert!(cpu_ffn.gpu_router.is_none());
+        assert!(cpu_ffn.gpu_shared.is_none());
+        assert!(cpu_ffn.block.shared.is_some());
+
+        // Single-token decode across consecutive calls (tests event ordering across calls).
+        let norm_dev = cuda.alloc_f32(hidden).expect("norm_dev");
+        let mut gpu_proj = cuda.alloc_f32(hidden).expect("gpu_proj");
+        let mut cpu_proj = cuda.alloc_f32(hidden).expect("cpu_proj");
+        let mut routed_proj = cuda.alloc_f32(hidden).expect("routed_proj");
+        let mut gpu_out = vec![0.0f32; hidden];
+        let mut cpu_out = vec![0.0f32; hidden];
+        let mut routed_out = vec![0.0f32; hidden];
+        for step in 0..3usize {
+            let x: Vec<f32> = (0..hidden)
+                .map(|i| (((i + step * 17) as f32) * 0.13).sin() * 0.8)
+                .collect();
+            norm_dev.upload(&cuda, &x).expect("upload norm");
+            gpu_ffn
+                .run_with_shared(
+                    &cuda,
+                    &blas,
+                    super::Int8Decode::Fast,
+                    &norm_dev,
+                    &mut gpu_proj,
+                )
+                .expect("gpu_ffn run");
+            cpu_ffn
+                .run_with_shared(
+                    &cuda,
+                    &blas,
+                    super::Int8Decode::Fast,
+                    &norm_dev,
+                    &mut cpu_proj,
+                )
+                .expect("cpu_ffn run");
+            no_shared_ffn
+                .run_with_shared(
+                    &cuda,
+                    &blas,
+                    super::Int8Decode::Fast,
+                    &norm_dev,
+                    &mut routed_proj,
+                )
+                .expect("no_shared_ffn run");
+            gpu_proj.download(&cuda, &mut gpu_out).expect("dl gpu");
+            cpu_proj.download(&cuda, &mut cpu_out).expect("dl cpu");
+            routed_proj
+                .download(&cuda, &mut routed_out)
+                .expect("dl routed");
+            let max_diff = mantle_testkit::max_abs_diff_checked(
+                &gpu_out,
+                &cpu_out,
+                "host_routed single decode",
+            );
+            let shared_contrib = mantle_testkit::max_abs_diff_checked(
+                &gpu_out,
+                &routed_out,
+                "shared expert contribution",
+            );
+            eprintln!(
+                "single decode (output_gate={with_output_gate}, step={step}): max_diff={max_diff:.2e}, shared_contrib={shared_contrib:.2e}"
+            );
+            assert!(
+                max_diff < 1e-4,
+                "single decode parity failed (output_gate={with_output_gate}, step={step}): max_diff={max_diff:.2e}"
+            );
+            assert!(
+                shared_contrib > 100.0 * max_diff.max(1e-7),
+                "shared expert contribution too small to discriminate: {shared_contrib:.2e} vs {max_diff:.2e}"
+            );
+        }
+
+        // Batched prefill across growing batch sizes (exercises PinnedBuffer growth).
+        let gemm = super::prefill::Gemm::new(&cuda, &blas, super::MmaTerms::One);
+        let mut gpu_scratch = super::MoeBatchScratch::default();
+        let mut cpu_scratch = super::MoeBatchScratch::default();
+        let mut routed_scratch = super::MoeBatchScratch::default();
+        for n in [1usize, 5, 12] {
+            let elems = n * hidden;
+            let xs: Vec<f32> = (0..elems)
+                .map(|i| ((i as f32) * 0.07 - 1.5).cos() * 0.7)
+                .collect();
+            let norm_batch = cuda.alloc_from(&xs).expect("norm_batch");
+            let mut gpu_batch = cuda.alloc_f32(elems).expect("gpu_batch");
+            let mut cpu_batch = cuda.alloc_f32(elems).expect("cpu_batch");
+            let mut routed_batch = cuda.alloc_f32(elems).expect("routed_batch");
+            gpu_ffn
+                .run_batch_with_shared(&gemm, &mut gpu_scratch, &norm_batch, &mut gpu_batch, n)
+                .expect("gpu_ffn run_batch");
+            cpu_ffn
+                .run_batch_with_shared(&gemm, &mut cpu_scratch, &norm_batch, &mut cpu_batch, n)
+                .expect("cpu_ffn run_batch");
+            no_shared_ffn
+                .run_batch_with_shared(
+                    &gemm,
+                    &mut routed_scratch,
+                    &norm_batch,
+                    &mut routed_batch,
+                    n,
+                )
+                .expect("no_shared_ffn run_batch");
+            let mut gpu_ys = vec![0.0f32; elems];
+            let mut cpu_ys = vec![0.0f32; elems];
+            let mut routed_ys = vec![0.0f32; elems];
+            gpu_batch
+                .download(&cuda, &mut gpu_ys)
+                .expect("dl gpu batch");
+            cpu_batch
+                .download(&cuda, &mut cpu_ys)
+                .expect("dl cpu batch");
+            routed_batch
+                .download(&cuda, &mut routed_ys)
+                .expect("dl routed batch");
+            let max_diff =
+                mantle_testkit::max_abs_diff_checked(&gpu_ys, &cpu_ys, "host_routed batch prefill");
+            let shared_contrib = mantle_testkit::max_abs_diff_checked(
+                &gpu_ys,
+                &routed_ys,
+                "batch shared expert contribution",
+            );
+            eprintln!(
+                "batch prefill (output_gate={with_output_gate}, n={n}): max_diff={max_diff:.2e}, shared_contrib={shared_contrib:.2e}"
+            );
+            assert!(
+                max_diff < 1e-4,
+                "batch parity failed (output_gate={with_output_gate}, n={n}): max_diff={max_diff:.2e}"
+            );
+            assert!(
+                shared_contrib > 100.0 * max_diff.max(1e-7),
+                "batch shared expert contribution too small to discriminate: {shared_contrib:.2e} vs {max_diff:.2e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn host_shared_placement_respects_vram_budget_and_falls_back_cleanly() {
+    let qwen4_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/qwen4_moe/tiny-model/tiny.mcf");
+    let instance =
+        loader::load_model(&qwen4_path, 64, &LoadOptions::default()).expect("load tiny qwen4");
+    let hidden = instance.config.embedding_length;
+    let all_host = vec![false; instance.layers.len()];
+    let moe_indices: Vec<usize> = instance
+        .layers
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| l.moe.as_ref().and_then(|m| m.shared.as_ref()).map(|_| i))
+        .collect();
+    assert!(
+        moe_indices.len() >= 2,
+        "expected at least 2 MoE layers with shared experts in tiny qwen4"
+    );
+
+    let base_w = planned_weight_bytes_with(&instance, false, &all_host, &all_host).expect("base w");
+    let (base_aux, _) = planned_aux_bytes(&instance, &all_host, &all_host, 1).expect("base aux");
+    let scratch = scratch_bytes(&dims_of(&instance).expect("dims")).expect("scratch");
+    let kv = planned_kv_bytes(&instance, DeviceKvType::F16, 64, 1).expect("kv");
+    let base_total = base_w + base_aux + scratch + kv;
+    let first_fp = super::planned_host_shared_footprint(
+        instance.layers[moe_indices[0]]
+            .moe
+            .as_ref()
+            .unwrap()
+            .shared
+            .as_ref()
+            .unwrap(),
+        hidden,
+    )
+    .expect("shared fp");
+
+    // Tight budget (only base + KV): zero shared experts on GPU (CPU fallback).
+    let tight = super::plan_host_shared_placement(
+        &instance,
+        &all_host,
+        DeviceKvType::F16,
+        1,
+        base_total,
+        scratch,
+        false,
+        true,
+        64,
+        64,
+    )
+    .expect("plan tight");
+    assert!(
+        tight.iter().all(|&on_dev| !on_dev),
+        "tight budget must keep all shared experts on host"
+    );
+
+    // Partial budget (fits exactly one layer's shared expert).
+    let partial = super::plan_host_shared_placement(
+        &instance,
+        &all_host,
+        DeviceKvType::F16,
+        1,
+        base_total + first_fp,
+        scratch,
+        false,
+        true,
+        64,
+        64,
+    )
+    .expect("plan partial");
+    assert_eq!(partial.iter().filter(|&&on_dev| on_dev).count(), 1);
+    assert!(partial[moe_indices[0]]);
+
+    // Generous budget: every shared expert placed on GPU.
+    let full = super::plan_host_shared_placement(
+        &instance,
+        &all_host,
+        DeviceKvType::F16,
+        1,
+        base_total + first_fp * moe_indices.len() * 2,
+        scratch,
+        false,
+        true,
+        64,
+        64,
+    )
+    .expect("plan full");
+    assert_eq!(
+        full.iter().filter(|&&on_dev| on_dev).count(),
+        moe_indices.len()
+    );
+
+    // End-to-end DeviceModel fallback check on GPU when available.
+    let Ok(cuda) = Cuda::new() else {
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let tight_opts = DeviceOptions {
+        max_context: 64,
+        vram_budget: Some(base_total),
+        host_routed_experts: true,
+        ..DeviceOptions::default()
+    };
+    let mut tight_model =
+        DeviceModel::load(cuda, &qwen4_path, &tight_opts).expect("load tight budget");
+    assert!(
+        tight_model
+            .layers
+            .iter()
+            .filter_map(|l| match &l.ffn {
+                super::DeviceFfn::HostRouted(h) => Some(h.gpu_shared.is_some()),
+                _ => None,
+            })
+            .all(|has_gpu| !has_gpu),
+        "tight budget model must keep shared experts on host"
+    );
+    let tight_logits = tight_model.forward_token(1).expect("tight forward");
+    let tight_weight_bytes = tight_model.residency().weight_bytes;
+    drop(tight_model);
+
+    let cuda = Cuda::new().expect("cuda");
+    let full_opts = DeviceOptions {
+        max_context: 64,
+        host_routed_experts: true,
+        ..DeviceOptions::default()
+    };
+    let mut full_model =
+        DeviceModel::load(cuda, &qwen4_path, &full_opts).expect("load full budget");
+    let gpu_shared_count = full_model
+        .layers
+        .iter()
+        .filter_map(|l| match &l.ffn {
+            super::DeviceFfn::HostRouted(h) => Some(h.gpu_shared.is_some()),
+            _ => None,
+        })
+        .filter(|&has_gpu| has_gpu)
+        .count();
+    assert_eq!(gpu_shared_count, moe_indices.len());
+    assert!(full_model.residency().weight_bytes > tight_weight_bytes);
+    let full_logits = full_model.forward_token(1).expect("full forward");
+
+    let max_diff = mantle_testkit::max_abs_diff_checked(
+        &full_logits,
+        &tight_logits,
+        "qwen4 gpu-shared vs cpu-shared logits",
+    );
+    assert!(
+        max_diff < 1e-4,
+        "qwen4 GPU shared expert diverged from CPU shared fallback: max_diff={max_diff:.2e}"
+    );
+}
+
+#[test]
+fn cuda_sync_free_mtp_matches_plain_greedy_and_runs_stochastic() {
+    use mantle_decoding::sampler::{Sampler, SamplerConfig};
+    use mantle_engine::generate::{Decoder, Generator};
+    use mantle_engine::runtime::{
+        InklingMtpLayerWeights, InklingMtpMarkovWeights, InklingMtpWeights, MtpConfig,
+    };
+
+    struct NoopDecoder;
+    impl Decoder for NoopDecoder {
+        fn decode(&self, _ids: &[i32]) -> Result<String, String> {
+            Ok(String::new())
+        }
+    }
+
+    let Ok(cuda) = Cuda::new() else {
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+
+    let path = tiny_inkling_path();
+    let load_opts = LoadOptions {
+        build_quant_cache: false,
+        cache_q8: false,
+        cache_type: KvDtype::F16,
+        ..LoadOptions::default()
+    };
+    let base_inst = loader::load_model(&path, 64, &load_opts).expect("load tiny inkling");
+    let passes = base_inst.config.loop_passes_max.max(1);
+    let hidden = base_inst.config.embedding_length;
+    let vocab = base_inst.config.vocab_size;
+    let layer_len = base_inst.layers.len();
+    let loop_span = base_inst
+        .config
+        .loop_layer_end
+        .min(layer_len)
+        .saturating_sub(base_inst.config.loop_layer_start.min(layer_len));
+    let total_visits = layer_len + loop_span * passes.saturating_sub(1);
+
+    let det_vec = |name: &str, len: usize, seed: u64, scale: f32| -> LoadedVec {
+        let mut s = seed.wrapping_add(0x9e3779b97f4a7c15);
+        let values = (0..len)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((s >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+                u * scale
+            })
+            .collect();
+        LoadedVec {
+            name: name.to_string(),
+            dtype: ModelDType::F32,
+            values,
+        }
+    };
+    let det_weight = |name: &str, rows: usize, cols: usize, seed: u64, scale: f32| -> Weight {
+        let v = det_vec(name, rows * cols, seed, scale);
+        let mut bytes = Vec::with_capacity(v.values.len() * 4);
+        for val in v.values {
+            bytes.extend_from_slice(&val.to_le_bytes());
+        }
+        Weight::Dense {
+            name: name.to_string(),
+            mat: Mat::from_owned(rows, cols, ModelDType::F32, bytes).expect("mat"),
+        }
+    };
+
+    let heads = 4usize;
+    let kv_heads = 2usize;
+    let head_dim = hidden / heads;
+    let q_dim = heads * head_dim;
+    let kv_dim = kv_heads * head_dim;
+    let inter = hidden * 2;
+    let rank = 16usize;
+    let num_layers = 2usize;
+    let tap_ids = vec![0, total_visits / 2, total_visits];
+    let mut fuse_alpha = Vec::new();
+    for r in 0..=num_layers {
+        let raw: Vec<f32> = (0..tap_ids.len())
+            .map(|k| ((r * 3 + k) as f32) * 0.25)
+            .collect();
+        let max_v = raw.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = raw.iter().map(|&v| (v - max_v).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        fuse_alpha.push(exps.into_iter().map(|v| v / sum).collect());
+    }
+    let layers = (0..num_layers)
+        .map(|i| {
+            let is_local = i == 0;
+            let s = (i as u64 + 1) * 100;
+            InklingMtpLayerWeights {
+                index: i,
+                is_local,
+                sliding_window: if is_local { 4 } else { 0 },
+                dflare_norm: det_vec("dflare_norm", hidden, s + 1, 1.0),
+                input_layernorm: det_vec("input_layernorm", hidden, s + 2, 1.0),
+                post_attention_layernorm: det_vec("post_attn_norm", hidden, s + 3, 1.0),
+                q_proj: det_weight("q_proj", q_dim, hidden, s + 4, 0.2),
+                q_norm: det_vec("q_norm", head_dim, s + 5, 1.0),
+                k_proj: det_weight("k_proj", kv_dim, hidden, s + 6, 0.2),
+                k_norm: det_vec("k_norm", head_dim, s + 7, 1.0),
+                v_proj: det_weight("v_proj", kv_dim, hidden, s + 8, 0.2),
+                k_proj_ctx: det_weight("k_proj_ctx", kv_dim, hidden, s + 9, 0.2),
+                k_norm_ctx: det_vec("k_norm_ctx", head_dim, s + 10, 1.0),
+                v_proj_ctx: det_weight("v_proj_ctx", kv_dim, hidden, s + 11, 0.2),
+                o_proj: det_weight("o_proj", hidden, q_dim, s + 12, 0.2),
+                gate_proj: det_weight("gate_proj", inter, hidden, s + 13, 0.2),
+                up_proj: det_weight("up_proj", inter, hidden, s + 14, 0.2),
+                down_proj: det_weight("down_proj", hidden, inter, s + 15, 0.2),
+            }
+        })
+        .collect();
+    let mtp_weights = InklingMtpWeights {
+        config: MtpConfig {
+            hidden_size: hidden,
+            num_hidden_layers: num_layers,
+            num_attention_heads: heads,
+            num_key_value_heads: kv_heads,
+            head_dim,
+            intermediate_size: inter,
+            max_position_embeddings: 4096,
+            rms_norm_eps: 1e-6,
+            rope_theta: 1_000_000.0,
+            local_layer_ids: vec![0],
+            sliding_window_size: 4,
+            block_size: 4,
+            markov_rank: rank,
+            target_layer_ids: tap_ids,
+        },
+        fuse_alpha,
+        mask_embed: det_vec("mask_embed", hidden, 777, 0.5),
+        norm: det_vec("norm", hidden, 778, 1.0),
+        layers,
+        markov: InklingMtpMarkovWeights {
+            dflare_norm: det_vec("markov_dflare", hidden, 900, 1.0),
+            markov_w1: det_weight("markov_w1", vocab, rank, 901, 0.2),
+            rnn_proj_weight: det_weight("rnn_proj_w", 3 * rank, 2 * rank + 2 * hidden, 902, 0.1),
+            rnn_proj_bias: det_vec("rnn_proj_b", 3 * rank, 903, 0.1),
+            hidden_out_weight: det_weight("hidden_out_w", hidden, rank, 904, 0.2),
+            hidden_out_bias: det_vec("hidden_out_b", hidden, 905, 0.1),
+        },
+    };
+
+    let plain_opts = DeviceOptions {
+        max_context: 64,
+        host_routed_experts: true,
+        ..DeviceOptions::default()
+    };
+    let plain_dev = DeviceModel::from_instance(cuda, base_inst, &plain_opts).expect("plain device");
+    let greedy_sampler = || {
+        Sampler::new(SamplerConfig {
+            temperature: 0.0,
+            repeat_penalty: 1.0,
+            ..Default::default()
+        })
+    };
+    let prompt = [3i32, 7, 11, 5, 2];
+    let mut plain_gen = Generator::new(plain_dev, greedy_sampler(), NoopDecoder, vec![]);
+    let (plain_out, _) = plain_gen.run(&prompt, 16, None).expect("plain greedy");
+    drop(plain_gen);
+
+    let cuda2 = Cuda::new().expect("cuda");
+    let mut mtp_inst = loader::load_model(&path, 64, &load_opts).expect("load tiny inkling 2");
+    mtp_inst.inkling_mtp = Some(Box::new(mtp_weights));
+    let mtp_opts = DeviceOptions {
+        max_context: 64,
+        host_routed_experts: true,
+        mtp: true,
+        ..DeviceOptions::default()
+    };
+    let mtp_dev = DeviceModel::from_instance(cuda2, mtp_inst, &mtp_opts).expect("mtp device");
+    let mut mtp_gen = Generator::new(mtp_dev, greedy_sampler(), NoopDecoder, vec![]);
+    let (spec_out, spec_stats) = mtp_gen.run(&prompt, 16, None).expect("mtp greedy");
+    assert!(spec_stats.spec_rounds > 0);
+    assert_eq!(
+        spec_out, plain_out,
+        "CUDA sync-free MTP greedy must match plain CUDA greedy identically"
+    );
+
+    mtp_gen.reset();
+    mtp_gen.set_sampler(Sampler::new(SamplerConfig {
+        seed: 42,
+        temperature: 0.8,
+        top_k: 40,
+        top_p: 0.95,
+        repeat_penalty: 1.0,
+        ..Default::default()
+    }));
+    let (stoch_out, stoch_stats) = mtp_gen.run(&prompt, 16, None).expect("mtp stochastic");
+    assert_eq!(stoch_out.len(), prompt.len() + 16);
+    assert!(stoch_stats.spec_rounds > 0);
+    assert!(stoch_stats.spec_drafted > 0);
+}
