@@ -2162,3 +2162,46 @@ fn cuda_sync_free_mtp_matches_plain_greedy_and_runs_stochastic() {
     assert!(stoch_stats.spec_rounds > 0);
     assert!(stoch_stats.spec_drafted > 0);
 }
+
+/// A head padded past the tokenizer's vocabulary returns only the real
+/// vocabulary from every logits path, batched prefill included, so a sampler
+/// can never pick a padding row.
+#[test]
+fn batched_prefill_trims_logits_to_the_unpadded_vocab() {
+    let mut inst = minimal_supported_instance();
+    let keep = inst.config.vocab_size - 3;
+    inst.config.unpadded_vocab_size = keep;
+    let Ok(cuda) = Cuda::new() else {
+        return;
+    };
+    let opts = DeviceOptions {
+        max_context: inst.max_context,
+        ..DeviceOptions::default()
+    };
+    let mut device = DeviceModel::from_instance(cuda, inst, &opts).expect("device model");
+
+    let prompt = [1u32, 2, 3];
+    let mut decoded = Vec::new();
+    for &token in &prompt {
+        decoded = device.forward_token(token).expect("decode");
+    }
+    assert_eq!(decoded.len(), keep, "decode trims to the unpadded vocab");
+
+    device.reset().expect("reset");
+    let prefilled = device.prefill(&prompt).expect("prefill");
+    assert!(
+        device.last_prefill().batched,
+        "prompt took the batched path"
+    );
+    assert_eq!(
+        prefilled.len(),
+        keep,
+        "batched prefill trims to the unpadded vocab"
+    );
+    let diff = decoded
+        .iter()
+        .zip(&prefilled)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(diff < 1e-5, "prefill differs from decode by {diff}");
+}

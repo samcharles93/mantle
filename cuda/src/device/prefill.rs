@@ -633,6 +633,7 @@ impl DeviceModel {
     /// Output head over the last row of the batch, then the position advance.
     fn prefill_head(&mut self, batch: &mut Batch) -> Result<Vec<f32>, DeviceError> {
         let n = batch.n;
+        let keep_vocab = self.output_vocab_len();
         let DeviceModel {
             blas,
             cuda,
@@ -731,7 +732,7 @@ impl DeviceModel {
         }
         scratch.logits.download(cuda, &mut scratch.host_logits)?;
         *pos += n;
-        Ok(scratch.host_logits.clone())
+        Ok(scratch.host_logits[..keep_vocab].to_vec())
     }
 }
 
