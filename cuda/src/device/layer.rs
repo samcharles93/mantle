@@ -113,7 +113,7 @@ pub(super) struct DeviceShortConv {
     pub(super) exact: bool,
 }
 
-/// Model-level Gemma 4 per-layer inputs.
+/// Model-level per-layer inputs.
 ///
 /// `embeddings` remains on the host and is decoded row by row per token so the
 /// large `[vocab, layers * hidden_size]` table does not consume device VRAM.
@@ -134,7 +134,7 @@ impl DevicePerLayerInputs {
     }
 }
 
-/// One layer's Gemma 4 per-layer input (PLE) gated residual weights.
+/// One layer's per-layer input (PLE) gated residual weights.
 pub(super) struct DevicePleLayer {
     pub(super) input_gate: Resident,
     pub(super) projection: Resident,
@@ -175,7 +175,7 @@ pub(super) struct DeviceLayer {
     pub(super) ngram_embed: Option<Box<DeviceNgramEmbedding>>,
     pub(super) ffn: DeviceFfn,
     pub(super) ffn_activation: FfnActivation,
-    pub(super) gemma4_round: bool,
+    pub(super) round_bf16: bool,
     pub(super) layer_scale: f32,
     pub(super) ple: Option<DevicePleLayer>,
     pub(super) block: Option<Box<looped::DeviceBlockLayer>>,

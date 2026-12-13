@@ -101,7 +101,7 @@ fn the_loader_builds_the_block_only_when_asked() {
     let path = fixture_dir().join("tiny.mcf");
     let plain = load_model(&path, 0, &LoadOptions::default()).expect("load without mtp");
     assert!(
-        plain.qwen4_mtp.is_none(),
+        plain.nextn_mtp.is_none(),
         "the block is never inferred from the container"
     );
 
@@ -110,7 +110,7 @@ fn the_loader_builds_the_block_only_when_asked() {
         ..LoadOptions::default()
     };
     let instance = load_model(&path, 0, &options).expect("load with mtp");
-    let mtp = instance.qwen4_mtp.as_deref().expect("loaded block");
+    let mtp = instance.nextn_mtp.as_deref().expect("loaded block");
     let cfg = tiny_config();
     let hidden = usize::try_from(cfg.hidden_size).expect("hidden");
     let streams = usize::try_from(cfg.hc_count).expect("streams");
@@ -220,7 +220,7 @@ fn the_published_container_carries_the_block_the_spec_describes() {
     // The same tensors through the production loader: the real 1.72 GiB block,
     // built the way `--mtp` builds it.
     let options = LoadOptions::default();
-    let mtp = mantle_engine::loader::load_qwen4_mtp_weights(
+    let mtp = mantle_engine::loader::load_nextn_mtp_weights(
         &container.model,
         &cfg,
         &container.spec,

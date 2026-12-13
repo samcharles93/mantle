@@ -258,7 +258,7 @@ fn batch_layer_ineligible(instance: &Instance, index: usize, ffn_width: usize) -
             "bf16 activation rounding runs the exact token-by-token path",
         ));
     }
-    if layer.gemma4_ple.is_some() || layer.gemma4_moe.is_some() {
+    if layer.per_layer_input.is_some() || layer.gemma4_moe.is_some() {
         return Some(why("per-layer or gemma4 MoE block"));
     }
     if layer.layer_scale != 1.0 {
@@ -468,7 +468,7 @@ pub(crate) fn ineligible_reason(
     if crate::taps::is_active() {
         return Some("activation capture runs the exact token-by-token path".into());
     }
-    if instance.gemma4_per_layer.is_some() {
+    if instance.per_layer_inputs.is_some() {
         return Some("per-layer input model runs the exact token-by-token path".into());
     }
     if matches!(instance.head_input, crate::runtime::HeadInput::Streams(_)) {
@@ -882,7 +882,7 @@ fn non_causal_ineligible(instance: &Instance) -> Option<String> {
         if layer.moe.is_some() {
             return Some(why("mixture-of-experts FFN in a non-causal block"));
         }
-        if layer.gemma4_ple.is_some() || layer.gemma4_moe.is_some() {
+        if layer.per_layer_input.is_some() || layer.gemma4_moe.is_some() {
             return Some(why("gemma4 block in a non-causal block"));
         }
         if layer.attn_gate.is_some() || layer.fused_q_gate {
@@ -2620,7 +2620,7 @@ mod tests {
             layer_scalar: None,
             ffn_activation: String::new(),
             round_activations_bf16: false,
-            gemma4_ple: None,
+            per_layer_input: None,
             gemma4_moe: None,
             residual: Residual::Single {
                 attn_norm: norm_vec("attn_norm"),
@@ -2773,12 +2773,12 @@ mod tests {
                 rope_attn_scale_local: 1.0,
                 mu_p_scale: 1.0,
                 rope_local_only: false,
-                gemma4_per_layer: None,
+                per_layer_inputs: None,
                 audio: None,
                 vision: None,
                 declared_towers: Vec::new(),
-                inkling_mtp: None,
-                qwen4_mtp: None,
+                tap_drafter: None,
+                nextn_mtp: None,
             }
         };
 

@@ -172,7 +172,7 @@ impl SpeculativeDraft for DeviceModel {
         let tokens = self
             .mtp
             .as_deref()
-            .map_or(0, super::mtp::DeviceInklingMtp::draft_tokens);
+            .map_or(0, super::mtp::DeviceTapDrafter::draft_tokens);
         Speculator {
             tokens,
             confidence: 0.0,

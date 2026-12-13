@@ -30,7 +30,7 @@ use crate::generate::{
 use crate::inkling::{InklingModel, InklingTaps, PREFILL_CHUNK};
 use crate::kv::{AttnCache, KvDtype};
 use crate::prefill::project_batch;
-use crate::runtime::{InklingMtpWeights, Instance, MtpConfig, Weight};
+use crate::runtime::{TapDrafterWeights, Instance, MtpConfig, Weight};
 
 /// Resolves the number of draft tokens per speculative round (excluding the
 /// anchor) from the MTP config's `block_size` and an optional caller override.
@@ -68,7 +68,7 @@ struct MtpDraftCheckpoint {
 
 /// CPU state and weights for the 3-layer Inkling MTP drafter.
 pub struct InklingMtpDraft {
-    weights: InklingMtpWeights,
+    weights: TapDrafterWeights,
     inv_freq: Vec<f64>,
     caches: Vec<AttnCache>,
     /// Ring buffer of `f_rnn[pos]` (`[hidden]`), indexed by `pos % f_rnn_ring.len()`.
@@ -80,7 +80,7 @@ pub struct InklingMtpDraft {
 }
 
 impl InklingMtpDraft {
-    pub fn new(weights: InklingMtpWeights, max_context: usize) -> Result<Self, String> {
+    pub fn new(weights: TapDrafterWeights, max_context: usize) -> Result<Self, String> {
         let cfg = &weights.config;
         let hidden = cfg.hidden_size;
         let kv_dim = cfg.kv_dim();
@@ -742,7 +742,7 @@ impl InklingMtpModel {
         passes: usize,
         mtp_steps: Option<usize>,
     ) -> Result<Self, String> {
-        let weights = instance.inkling_mtp.take().ok_or_else(|| {
+        let weights = instance.tap_drafter.take().ok_or_else(|| {
             "inkling mtp: instance has no loaded MTP weights (enable --mtp / LoadOptions::load_mtp)"
                 .to_string()
         })?;
@@ -752,7 +752,7 @@ impl InklingMtpModel {
     /// Builds a speculative Inkling CPU driver from an instance and explicit MTP weights.
     pub fn from_parts(
         instance: Instance,
-        weights: InklingMtpWeights,
+        weights: TapDrafterWeights,
         passes: usize,
         mtp_steps: Option<usize>,
     ) -> Result<Self, String> {
@@ -973,7 +973,7 @@ mod tests {
     use super::*;
     use crate::generate::{Decoder, Generator};
     use crate::model::Mat;
-    use crate::runtime::{InklingMtpLayerWeights, InklingMtpMarkovWeights, LoadedVec};
+    use crate::runtime::{TapDrafterLayerWeights, TapDrafterMarkovWeights, LoadedVec};
     use mantle_decoding::sampler::{Sampler, SamplerConfig};
     use mcf::DType;
     use std::path::PathBuf;
@@ -1012,7 +1012,7 @@ mod tests {
         vocab: usize,
         total_visits: usize,
         sliding_window: usize,
-    ) -> InklingMtpWeights {
+    ) -> TapDrafterWeights {
         let heads = 4usize;
         let kv_heads = 2usize;
         let head_dim = hidden / heads;
@@ -1038,7 +1038,7 @@ mod tests {
         for i in 0..num_layers {
             let is_local = i == 0 && sliding_window > 0;
             let s = (i as u64 + 1) * 100;
-            layers.push(InklingMtpLayerWeights {
+            layers.push(TapDrafterLayerWeights {
                 index: i,
                 is_local,
                 sliding_window: if is_local { sliding_window } else { 0 },
@@ -1060,7 +1060,7 @@ mod tests {
             });
         }
 
-        InklingMtpWeights {
+        TapDrafterWeights {
             config: MtpConfig {
                 hidden_size: hidden,
                 num_hidden_layers: num_layers,
@@ -1081,7 +1081,7 @@ mod tests {
             mask_embed: det_vec("mask_embed", hidden, 777, 0.5),
             norm: det_vec("norm", hidden, 778, 1.0),
             layers,
-            markov: InklingMtpMarkovWeights {
+            markov: TapDrafterMarkovWeights {
                 dflare_norm: det_vec("markov_dflare", hidden, 900, 1.0),
                 markov_w1: det_weight("markov_w1", vocab, rank, 901, 0.2),
                 rnn_proj_weight: det_weight(

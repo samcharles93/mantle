@@ -75,7 +75,7 @@ pub(super) struct FfnGraphKey {
     pub(super) hidden: usize,
     pub(super) mode: Int8Decode,
     pub(super) activation: FfnActivation,
-    pub(super) gemma4_round: bool,
+    pub(super) round_bf16: bool,
     /// Width of an activation a fused norm already quantized.
     pub(super) ready: Option<usize>,
 }
@@ -513,7 +513,7 @@ pub(super) fn ffn_graph_key(
         hidden,
         mode,
         activation: layer.ffn_activation,
-        gemma4_round: layer.gemma4_round,
+        round_bf16: layer.round_bf16,
         ready,
     })
 }

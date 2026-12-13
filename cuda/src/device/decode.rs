@@ -191,18 +191,18 @@ pub(super) fn run_decoder_layers_inner(
             }),
             eps: rms_epsilon,
             n: dims.hidden,
-            round_x: layer.gemma4_round,
-            round_norm: layer.gemma4_round,
+            round_x: layer.round_bf16,
+            round_norm: layer.round_bf16,
         }
         .run(cuda)?;
         drop(_n);
         drop(_p);
         let ffn_ready = ready.take();
 
-        if layer.gemma4_round {
+        if layer.round_bf16 {
             let _p = PhaseScope::new(cuda, Phase::Ffn);
             let _n = nvtx_range!("L{index} ffn_block [1x{}]", dims.hidden);
-            run_gemma4_ffn_block(
+            run_rounded_ffn_block(
                 cuda,
                 blas,
                 scratch,
@@ -894,7 +894,7 @@ pub(super) fn run_ffn(
         )?;
     }
 
-    if layer.gemma4_round {
+    if layer.round_bf16 {
         round_bf16_n(cuda, &mut scratch.ffn_up, width)?;
         round_bf16_n(cuda, &mut scratch.ffn_gate, width)?;
     }
@@ -905,7 +905,7 @@ pub(super) fn run_ffn(
     // rides in the activation kernel. A Gemma 4 block rounds in between and
     // keeps the separate steps.
     let fused_quant = (mode == Int8Decode::Fast
-        && !layer.gemma4_round
+        && !layer.round_bf16
         && quantised_width(&ffn.down) == Some(width))
     .then_some(width);
     let _p = PhaseScope::new(cuda, Phase::FfnAct);
@@ -950,7 +950,7 @@ pub(super) fn run_ffn(
             &scratch.ffn_up,
             width,
         )?;
-        if layer.gemma4_round {
+        if layer.round_bf16 {
             round_bf16_n(cuda, &mut scratch.ffn_act, width)?;
         }
     }
@@ -977,7 +977,7 @@ pub(super) fn run_ffn(
         &mut scratch.act_scale,
         fused_quant,
     )?;
-    if layer.gemma4_round {
+    if layer.round_bf16 {
         round_bf16_n(cuda, &mut scratch.proj, hidden)?;
     }
     drop(_n);
@@ -985,13 +985,13 @@ pub(super) fn run_ffn(
     Ok(())
 }
 
-/// Gemma 4 dense (non-MoE) FFN block: the rounded dense FFN, its residual,
+/// BF16-rounded dense (non-MoE) FFN block: the rounded dense FFN, its residual,
 /// the per-layer input residual, and the layer scale.
 ///
 /// Every step rounds to BF16 where the reference does, and the residual uses
 /// the reference's unit scale rather than `residual_scale`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_gemma4_ffn_block(
+pub(super) fn run_rounded_ffn_block(
     cuda: &Cuda,
     blas: &Blas,
     scratch: &mut Scratch,

@@ -68,7 +68,7 @@ pub(super) fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
         // Every layer is routed (MoE); keep dense FFN scratch non-empty.
         max_ffn = 1;
     }
-    let (ple_hidden, ple_layer_count) = match &instance.gemma4_per_layer {
+    let (ple_hidden, ple_layer_count) = match &instance.per_layer_inputs {
         Some(per_layer) => (per_layer.hidden_size, per_layer.layer_count),
         None => (0, 0),
     };
@@ -189,7 +189,7 @@ pub(super) fn planned_weight_bytes_inner(
             }
             Some(_) => {}
         }
-        if let Some(ple) = &layer.gemma4_ple {
+        if let Some(ple) = &layer.per_layer_input {
             account_weight(&ple.input_gate, &mut seen, &mut total)?;
             account_weight(&ple.projection, &mut seen, &mut total)?;
         }
@@ -202,13 +202,13 @@ pub(super) fn planned_weight_bytes_inner(
         }
         looped::account_block_layer_weights(layer, &mut seen, &mut total)?;
     }
-    if let Some(per_layer) = &instance.gemma4_per_layer {
+    if let Some(per_layer) = &instance.per_layer_inputs {
         account_weight(&per_layer.projection, &mut seen, &mut total)?;
     }
     if let HeadInput::Streams(head) = &instance.head_input {
         account_mixer_weights(head, &mut seen, &mut total)?;
     }
-    if let Some(mtp_w) = instance.inkling_mtp.as_deref() {
+    if let Some(mtp_w) = instance.tap_drafter.as_deref() {
         mtp::account_mtp_matrices(mtp_w, resident_markov_w1, &mut seen, &mut total)?;
     }
     Ok(total)
@@ -337,7 +337,7 @@ pub(super) fn planned_aux_bytes_with(
         .ok_or_else(|| shape("residency", "stream auxiliary size overflows usize"))?;
     count += stream_count;
     let mut v_ones_sizes: BTreeSet<usize> = BTreeSet::new();
-    if let Some(per_layer) = &instance.gemma4_per_layer {
+    if let Some(per_layer) = &instance.per_layer_inputs {
         add_typed(&mut bytes, &mut count, per_layer.projection_norm.len(), 4)?;
     }
     let (loop_aux, loop_count) = looped::planned_looped_aux_bytes(instance, loop_passes)?;
@@ -345,7 +345,7 @@ pub(super) fn planned_aux_bytes_with(
         .checked_add(loop_aux)
         .ok_or_else(|| shape("residency", "auxiliary size overflows usize"))?;
     count += loop_count;
-    if let Some(mtp_w) = instance.inkling_mtp.as_deref() {
+    if let Some(mtp_w) = instance.tap_drafter.as_deref() {
         let (mtp_aux, mtp_count) = mtp::planned_mtp_aux_bytes(mtp_w);
         bytes = bytes
             .checked_add(mtp_aux)
@@ -398,7 +398,7 @@ pub(super) fn planned_aux_bytes_with(
         if let Some(norm) = &layer.post_ffn_norm {
             add_typed(&mut bytes, &mut count, norm.len(), 4)?;
         }
-        if let Some(ple) = &layer.gemma4_ple {
+        if let Some(ple) = &layer.per_layer_input {
             add_typed(&mut bytes, &mut count, ple.post_norm.len(), 4)?;
         }
         if let Some(conv) = &layer.short_conv {
@@ -515,7 +515,7 @@ pub(super) fn planned_kv_rounded(
     let overflow = || shape("kv cache", "allocation size overflows usize");
     let is_block = looped::is_block_residual_model(instance);
     let extra_ring = instance
-        .inkling_mtp
+        .tap_drafter
         .as_deref()
         .map_or(0, |m| m.config.block_size);
     let mut total = 0usize;
@@ -577,7 +577,7 @@ pub(super) fn planned_kv_rounded(
             .and_then(|v| total.checked_add(v))
             .ok_or_else(overflow)?;
     }
-    if let Some(mtp_w) = instance.inkling_mtp.as_deref() {
+    if let Some(mtp_w) = instance.tap_drafter.as_deref() {
         let mtp_kv = mtp::planned_mtp_kv_rounded(mtp_w, context, granule)?;
         total = total.checked_add(mtp_kv).ok_or_else(overflow)?;
     }

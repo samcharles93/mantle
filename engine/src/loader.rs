@@ -35,10 +35,10 @@ use crate::audio;
 use crate::kv::{AttnCache, KvDtype};
 use crate::model::{Mat, ModelError, ModelFile, NativeExpertMat, element_size};
 use crate::runtime::{
-    ConvKernel, Gemma4PerLayerInputs, Gemma4PleLayer, HeadInput, InklingMtpLayerWeights,
-    InklingMtpMarkovWeights, InklingMtpWeights, Instance, Layer, LoadedVec, MambaLayer,
+    ConvKernel, PerLayerInputs, PerLayerInputLayer, HeadInput, TapDrafterLayerWeights,
+    TapDrafterMarkovWeights, TapDrafterWeights, Instance, Layer, LoadedVec, MambaLayer,
     MoEActivation, MoEExpert, MoEExperts, MoEShared, ModelConfig, MtpConfig, NgramEmbedding,
-    QsaIndexer, Qwen4MtpWeights, Residual, ShortConvLayer, StackedExperts, StackedMat, StackedRows,
+    QsaIndexer, NextnMtpWeights, Residual, ShortConvLayer, StackedExperts, StackedMat, StackedRows,
     StreamMixer, Tower, Weight,
 };
 use crate::vision;
@@ -886,20 +886,20 @@ fn load_model_with_spec(
     } else {
         1.0
     };
-    let gemma4_per_layer = load_gemma4_per_layer_inputs(model, &cfg, spec, block_count, opts)?;
+    let per_layer_inputs = load_per_layer_inputs(model, &cfg, spec, block_count, opts)?;
     let (rope_inv_freq, rope_attn_scale, rope_inv_freq_local, rope_attn_scale_local) =
         instance_rope(&config);
 
-    let (qwen4_mtp, inkling_mtp) = if opts.load_mtp {
+    let (nextn_mtp, tap_drafter) = if opts.load_mtp {
         if spec.prediction.is_some() && (cfg.mtp.is_some() || cfg.num_mtp_layers > 0) {
             (
-                Some(Box::new(load_qwen4_mtp_weights(model, &cfg, spec, opts)?)),
+                Some(Box::new(load_nextn_mtp_weights(model, &cfg, spec, opts)?)),
                 None,
             )
         } else if cfg.mtp_config.is_some() {
             (
                 None,
-                Some(Box::new(load_inkling_mtp_weights(model, &cfg, opts)?)),
+                Some(Box::new(load_tap_drafter_weights(model, &cfg, opts)?)),
             )
         } else {
             return Err(LoadError::Unsupported(
@@ -932,12 +932,12 @@ fn load_model_with_spec(
         rope_attn_scale_local,
         mu_p_scale,
         rope_local_only: spec.rope_local_only,
-        gemma4_per_layer,
+        per_layer_inputs,
         audio: None,
         vision: None,
         declared_towers: Vec::new(),
-        inkling_mtp,
-        qwen4_mtp,
+        tap_drafter,
+        nextn_mtp,
     };
     adjust_gemma_norms(&mut instance, &cfg);
     Ok(instance)
@@ -961,17 +961,17 @@ pub(crate) fn load_dspark_draft_instance(
     load_model_with_spec(model, cfg, &spec, Some(shared), max_context, opts)
 }
 
-/// Loads and validates Qwen4's prediction block from `model`.
+/// Loads and validates the next-token prediction block from `model`.
 ///
 /// Called only when the caller explicitly opts in via [`LoadOptions::load_mtp`].
 /// The block's tensors live under the container's `mtp.` prefix and share the
 /// target's token tables, so no embedding or output projection is read here.
-pub fn load_qwen4_mtp_weights(
+pub fn load_nextn_mtp_weights(
     model: &ModelFile,
     cfg: &HFConfig,
     decoder: &ArchSpec,
     opts: &LoadOptions,
-) -> Result<Qwen4MtpWeights, LoadError> {
+) -> Result<NextnMtpWeights, LoadError> {
     let spec = decoder
         .prediction
         .map(|prediction| prediction())
@@ -1033,7 +1033,7 @@ pub fn load_qwen4_mtp_weights(
         one_center_layer(&mut layer);
         one_center(&mut head_mixer.norm);
     }
-    Ok(Qwen4MtpWeights {
+    Ok(NextnMtpWeights {
         embedding_norm,
         hidden_norm,
         embedding_proj,
@@ -1043,14 +1043,14 @@ pub fn load_qwen4_mtp_weights(
     })
 }
 
-/// Loads and validates the integrated Inkling MTP drafter weights from `model`.
+/// Loads and validates the tap-drafter weights from `model`.
 ///
 /// Called only when the caller explicitly opts in via [`LoadOptions::load_mtp`].
-pub fn load_inkling_mtp_weights(
+pub fn load_tap_drafter_weights(
     model: &ModelFile,
     cfg: &HFConfig,
     opts: &LoadOptions,
-) -> Result<InklingMtpWeights, LoadError> {
+) -> Result<TapDrafterWeights, LoadError> {
     let mtp_hf = cfg
         .mtp_config
         .as_ref()
@@ -1208,7 +1208,7 @@ pub fn load_inkling_mtp_weights(
         expect_shaped(&down_proj, hidden, intermediate, down_proj.name())?;
 
         let is_local = !opts.disable_swa && local_layer_ids.contains(&index);
-        layers.push(InklingMtpLayerWeights {
+        layers.push(TapDrafterLayerWeights {
             index,
             is_local,
             sliding_window: if is_local { sliding_window } else { 0 },
@@ -1273,13 +1273,13 @@ pub fn load_inkling_mtp_weights(
         target_layer_ids,
     };
 
-    Ok(InklingMtpWeights {
+    Ok(TapDrafterWeights {
         config,
         fuse_alpha,
         mask_embed,
         norm,
         layers,
-        markov: InklingMtpMarkovWeights {
+        markov: TapDrafterMarkovWeights {
             dflare_norm: markov_dflare_norm,
             markov_w1,
             rnn_proj_weight,
@@ -1290,14 +1290,14 @@ pub fn load_inkling_mtp_weights(
     })
 }
 
-/// Load the Gemma 4 per-layer input projection and norm tensors.
-fn load_gemma4_per_layer_inputs(
+/// Load the per-layer input projection and norm tensors.
+fn load_per_layer_inputs(
     model: &ModelFile,
     cfg: &HFConfig,
     spec: &ArchSpec,
     block_count: usize,
     opts: &LoadOptions,
-) -> Result<Option<Gemma4PerLayerInputs>, LoadError> {
+) -> Result<Option<PerLayerInputs>, LoadError> {
     if cfg.hidden_size_per_layer_input <= 0 {
         return Ok(None);
     }
@@ -1337,7 +1337,7 @@ fn load_gemma4_per_layer_inputs(
     expect_shaped(&projection, total, hidden, projection.name())?;
     expect_len(&projection_norm, hidden_per_layer, &projection_norm.name)?;
 
-    Ok(Some(Gemma4PerLayerInputs {
+    Ok(Some(PerLayerInputs {
         embeddings,
         projection,
         projection_norm,
@@ -2638,7 +2638,7 @@ fn load_layer(
     let mut round_activations_bf16 = false;
     let mut layer_scale = 1.0f32;
     let mut layer_scalar = None;
-    let mut gemma4_ple = None;
+    let mut per_layer_input = None;
     let gemma4_moe = None;
     if spec.name == "gemma4" {
         round_activations_bf16 = true;
@@ -2668,7 +2668,7 @@ fn load_layer(
             expect_shaped(&input_gate, hidden_per_layer, hidden, input_gate.name())?;
             expect_shaped(&projection, hidden, hidden_per_layer, projection.name())?;
             expect_len(&post_norm, hidden, &post_norm.name)?;
-            gemma4_ple = Some(Gemma4PleLayer {
+            per_layer_input = Some(PerLayerInputLayer {
                 input_gate,
                 projection,
                 post_norm,
@@ -2729,7 +2729,7 @@ fn load_layer(
     layer.layer_scale = layer_scale;
     layer.layer_scalar = layer_scalar;
     layer.round_activations_bf16 = round_activations_bf16;
-    layer.gemma4_ple = gemma4_ple;
+    layer.per_layer_input = per_layer_input;
     layer.gemma4_moe = gemma4_moe;
     layer.attn_q_norm = attn_q_norm;
     layer.attn_k_norm = attn_k_norm;
@@ -2793,7 +2793,7 @@ fn blank_layer(
         layer_scalar: None,
         ffn_activation: cfg.hidden_activation.clone(),
         round_activations_bf16: false,
-        gemma4_ple: None,
+        per_layer_input: None,
         gemma4_moe: None,
         residual,
         post_attn_norm,
@@ -5249,7 +5249,7 @@ mod tests {
 
         let file = mcf::File::map(&path).expect("map mcf");
         let model = ModelFile::from_mcf(&file).expect("model");
-        let err = match load_inkling_mtp_weights(&model, &cfg, &LoadOptions::default()) {
+        let err = match load_tap_drafter_weights(&model, &cfg, &LoadOptions::default()) {
             Ok(_) => panic!("model without mtp_config must fail"),
             Err(err) => err,
         };

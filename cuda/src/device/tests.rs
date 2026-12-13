@@ -151,7 +151,7 @@ fn supported_instance_with_heads(head_count: usize, head_kv: usize, head_dim: us
         layer_scalar: None,
         ffn_activation: "silu".to_string(),
         round_activations_bf16: false,
-        gemma4_ple: None,
+        per_layer_input: None,
         gemma4_moe: None,
         residual: mantle_engine::runtime::Residual::Single {
             attn_norm: ones_vec("layers.0.attn_norm", hidden),
@@ -214,12 +214,12 @@ fn supported_instance_with_heads(head_count: usize, head_kv: usize, head_dim: us
         rope_attn_scale_local: 1.0,
         mu_p_scale: 1.0,
         rope_local_only: false,
-        gemma4_per_layer: None,
+        per_layer_inputs: None,
         audio: None,
         vision: None,
         declared_towers: Vec::new(),
-        inkling_mtp: None,
-        qwen4_mtp: None,
+        tap_drafter: None,
+        nextn_mtp: None,
     }
 }
 
@@ -641,7 +641,7 @@ fn unsupported_layer_fields_are_rejected() {
             l.shared_kv_source = Some(3)
         }),
         ("per-layer input without a per-layer model", |l| {
-            l.gemma4_ple = Some(mantle_engine::runtime::Gemma4PleLayer {
+            l.per_layer_input = Some(mantle_engine::runtime::PerLayerInputLayer {
                 input_gate: zero_weight("ple.gate", 4, 16),
                 projection: zero_weight("ple.proj", 16, 4),
                 post_norm: ones_vec("ple.post", 16),
@@ -1973,7 +1973,7 @@ fn cuda_sync_free_mtp_matches_plain_greedy_and_runs_stochastic() {
     use mantle_decoding::sampler::{Sampler, SamplerConfig};
     use mantle_engine::generate::{Decoder, Generator};
     use mantle_engine::runtime::{
-        InklingMtpLayerWeights, InklingMtpMarkovWeights, InklingMtpWeights, MtpConfig,
+        TapDrafterLayerWeights, TapDrafterMarkovWeights, TapDrafterWeights, MtpConfig,
     };
 
     struct NoopDecoder;
@@ -2059,7 +2059,7 @@ fn cuda_sync_free_mtp_matches_plain_greedy_and_runs_stochastic() {
         .map(|i| {
             let is_local = i == 0;
             let s = (i as u64 + 1) * 100;
-            InklingMtpLayerWeights {
+            TapDrafterLayerWeights {
                 index: i,
                 is_local,
                 sliding_window: if is_local { 4 } else { 0 },
@@ -2081,7 +2081,7 @@ fn cuda_sync_free_mtp_matches_plain_greedy_and_runs_stochastic() {
             }
         })
         .collect();
-    let mtp_weights = InklingMtpWeights {
+    let mtp_weights = TapDrafterWeights {
         config: MtpConfig {
             hidden_size: hidden,
             num_hidden_layers: num_layers,
@@ -2102,7 +2102,7 @@ fn cuda_sync_free_mtp_matches_plain_greedy_and_runs_stochastic() {
         mask_embed: det_vec("mask_embed", hidden, 777, 0.5),
         norm: det_vec("norm", hidden, 778, 1.0),
         layers,
-        markov: InklingMtpMarkovWeights {
+        markov: TapDrafterMarkovWeights {
             dflare_norm: det_vec("markov_dflare", hidden, 900, 1.0),
             markov_w1: det_weight("markov_w1", vocab, rank, 901, 0.2),
             rnn_proj_weight: det_weight("rnn_proj_w", 3 * rank, 2 * rank + 2 * hidden, 902, 0.1),
@@ -2132,7 +2132,7 @@ fn cuda_sync_free_mtp_matches_plain_greedy_and_runs_stochastic() {
 
     let cuda2 = Cuda::new().expect("cuda");
     let mut mtp_inst = loader::load_model(&path, 64, &load_opts).expect("load tiny inkling 2");
-    mtp_inst.inkling_mtp = Some(Box::new(mtp_weights));
+    mtp_inst.tap_drafter = Some(Box::new(mtp_weights));
     let mtp_opts = DeviceOptions {
         max_context: 64,
         host_routed_experts: true,

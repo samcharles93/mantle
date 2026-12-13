@@ -912,7 +912,7 @@ impl Model {
             &self.config,
             self.instance.mu_p_scale,
         );
-        if self.instance.gemma4_per_layer.is_some() {
+        if self.instance.per_layer_inputs.is_some() {
             self.prepare_per_layer_inputs(tok)?;
         }
         Ok(())
@@ -924,7 +924,7 @@ impl Model {
         let Model {
             instance, scratch, ..
         } = self;
-        let Some(per_layer) = &instance.gemma4_per_layer else {
+        let Some(per_layer) = &instance.per_layer_inputs else {
             return Ok(());
         };
         let hidden = instance.config.embedding_length;
@@ -1219,8 +1219,8 @@ impl Model {
         }
         drop(tail_timer);
 
-        if self.instance.layers[index].gemma4_ple.is_some()
-            && self.instance.gemma4_per_layer.is_some()
+        if self.instance.layers[index].per_layer_input.is_some()
+            && self.instance.per_layer_inputs.is_some()
         {
             self.ple_residual(index, eps)?;
         }
@@ -1304,7 +1304,7 @@ impl Model {
             instance, scratch, ..
         } = self;
         let layer = &instance.layers[index];
-        let (Some(ple), Some(per_layer)) = (&layer.gemma4_ple, &instance.gemma4_per_layer) else {
+        let (Some(ple), Some(per_layer)) = (&layer.per_layer_input, &instance.per_layer_inputs) else {
             return Ok(());
         };
         let hidden = instance.config.embedding_length;
@@ -1624,9 +1624,9 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         if !layer.layer_scale.is_finite() {
             return Err(shape_error(&label("layer"), "layer_scale is not finite"));
         }
-        if let Some(ple) = &layer.gemma4_ple {
+        if let Some(ple) = &layer.per_layer_input {
             let hidden_per_layer = instance
-                .gemma4_per_layer
+                .per_layer_inputs
                 .as_ref()
                 .map_or(0, |model| model.hidden_size);
             if hidden_per_layer == 0 {
@@ -2110,7 +2110,7 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
             mamba.heads = mamba.heads.max(head_count);
         }
     }
-    let per_layer_total = match &instance.gemma4_per_layer {
+    let per_layer_total = match &instance.per_layer_inputs {
         Some(model) => {
             let total = model.total_size();
             if model.layer_count != instance.layers.len() || model.hidden_size == 0 {

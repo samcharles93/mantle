@@ -168,7 +168,7 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
         }
     };
     let mut runner = Runner::load(*instance)?;
-    if runner.instance().gemma4_per_layer.is_some() {
+    if runner.instance().per_layer_inputs.is_some() {
         eprintln!(
             "trace: this model has per-layer inputs; per_layer_residual_outputs, \
              per_layer_inputs_raw and per_layer_inputs_projected are not captured, \

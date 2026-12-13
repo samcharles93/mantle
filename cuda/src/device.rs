@@ -562,7 +562,7 @@ pub struct DeviceModel {
     resident_embedding: Option<Resident>,
     per_layer: Option<DevicePerLayerInputs>,
     looped: Option<Box<looped::DeviceLooped>>,
-    mtp: Option<Box<mtp::DeviceInklingMtp>>,
+    mtp: Option<Box<mtp::DeviceTapDrafter>>,
     output: Resident,
     head_input: DeviceHeadInput,
     /// Holds the latest host embedding row until its queued copy completes.
@@ -918,7 +918,7 @@ impl DeviceModel {
 
     /// Draft tokens per speculative round when MTP is loaded, or `None`.
     pub fn mtp_draft_tokens(&self) -> Option<usize> {
-        self.mtp.as_deref().map(mtp::DeviceInklingMtp::draft_tokens)
+        self.mtp.as_deref().map(mtp::DeviceTapDrafter::draft_tokens)
     }
 
     pub(super) fn inject_mtp_taps_if_active(
@@ -1034,7 +1034,7 @@ impl DeviceModel {
         result
     }
 
-    /// Compute Gemma 4 per-layer inputs: project the scaled embedding into the
+    /// Compute per-layer inputs: project the scaled embedding into the
     /// per-layer input space, add the per-layer token embedding, and scale.
     ///
     /// The per-layer embedding table stays on the host and is decoded one row

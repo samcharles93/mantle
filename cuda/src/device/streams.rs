@@ -369,7 +369,7 @@ pub(super) fn validate_streams(instance: &Instance) -> Result<(), DeviceError> {
         validate_mixer(ffn, streams, hidden, true, &format!("{what} ffn"))?;
         if layer.post_attn_norm.is_some()
             || layer.post_ffn_norm.is_some()
-            || layer.gemma4_ple.is_some()
+            || layer.per_layer_input.is_some()
             || layer.mamba.is_some()
             || layer.round_activations_bf16
             || (layer.layer_scale != 0.0 && layer.layer_scale != 1.0)

@@ -547,7 +547,7 @@ impl DeviceModel {
                     } else {
                         residual_add(cuda, &mut batch.x, &batch.proj, *residual_scale)?;
                     }
-                    if layer.gemma4_round {
+                    if layer.round_bf16 {
                         round_bf16_n(cuda, &mut batch.x, n * hidden)?;
                     }
                 }
@@ -566,7 +566,7 @@ impl DeviceModel {
             match &layer.residual {
                 DeviceResidual::Single { ffn_norm, .. } => {
                     rmsnorm_rows(cuda, &mut batch.normed, &batch.x, ffn_norm, eps, hidden, n)?;
-                    if layer.gemma4_round {
+                    if layer.round_bf16 {
                         round_bf16_n(cuda, &mut batch.normed, n * hidden)?;
                     }
                 }
@@ -598,8 +598,8 @@ impl DeviceModel {
             );
             match &layer.residual {
                 DeviceResidual::Single { .. } => {
-                    if layer.gemma4_round {
-                        finish_gemma4_layer(&gemm, batch, layer, per_layer.as_ref(), index, eps)?;
+                    if layer.round_bf16 {
+                        finish_rounded_layer(&gemm, batch, layer, per_layer.as_ref(), index, eps)?;
                     } else if let Some(post) = &layer.post_ffn_norm {
                         rmsnorm_rows(cuda, &mut batch.branch, &batch.down, post, eps, hidden, n)?;
                         residual_add(cuda, &mut batch.x, &batch.branch, *residual_scale)?;
@@ -1465,17 +1465,17 @@ fn run_ffn_batch(
         "L{index} ffn_activation [{n}x{}]",
         ffn.width
     );
-    if layer.gemma4_round {
+    if layer.round_bf16 {
         round_bf16_n(cuda, up, wide)?;
         round_bf16_n(cuda, ffn_gate, wide)?;
     }
     apply_activation_mul(cuda, layer.ffn_activation, act, ffn_gate, up, wide)?;
-    if layer.gemma4_round {
+    if layer.round_bf16 {
         round_bf16_n(cuda, act, wide)?;
     }
     drop(range);
     gemm.project(Op::Down, scratch, &ffn.down, act, down, n)?;
-    if layer.gemma4_round {
+    if layer.round_bf16 {
         round_bf16_n(cuda, down, n * ffn.down.rows)?;
     }
     Ok(())
@@ -1548,11 +1548,11 @@ fn load_per_layer_inputs_batch(
     Ok(())
 }
 
-/// Everything after the FFN of a Gemma 4 layer: the post-FFN norm and residual,
+/// Everything after the FFN of a BF16-rounded layer: the post-FFN norm and residual,
 /// the per-layer input residual and the layer scale, each rounded to BF16 where
-/// `run_gemma4_ffn_block` rounds. The residual uses a unit scale, not the
+/// `run_rounded_ffn_block` rounds. The residual uses a unit scale, not the
 /// model's residual multiplier.
-fn finish_gemma4_layer(
+fn finish_rounded_layer(
     gemm: &Gemm,
     batch: &mut Batch,
     layer: &DeviceLayer,

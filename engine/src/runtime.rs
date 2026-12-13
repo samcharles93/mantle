@@ -743,7 +743,7 @@ pub struct ModelConfig {
     pub mtp_config: Option<MtpHFConfig>,
 }
 
-/// Validated runtime configuration for the Inkling-2-Mini MTP drafter.
+/// Validated runtime configuration for the tap drafter.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MtpConfig {
     pub hidden_size: usize,
@@ -776,8 +776,8 @@ impl MtpConfig {
     }
 }
 
-/// Loaded weights for one Inkling MTP transformer layer.
-pub struct InklingMtpLayerWeights {
+/// Loaded weights for one tap-drafter transformer layer.
+pub struct TapDrafterLayerWeights {
     pub index: usize,
     pub is_local: bool,
     pub sliding_window: usize,
@@ -798,8 +798,8 @@ pub struct InklingMtpLayerWeights {
     pub down_proj: Weight,
 }
 
-/// Loaded weights for the Inkling MTP RNN-hidden Markov head.
-pub struct InklingMtpMarkovWeights {
+/// Loaded weights for the tap drafter's RNN-hidden Markov head.
+pub struct TapDrafterMarkovWeights {
     pub dflare_norm: LoadedVec,
     pub markov_w1: Weight,
     pub rnn_proj_weight: Weight,
@@ -808,23 +808,27 @@ pub struct InklingMtpMarkovWeights {
     pub hidden_out_bias: LoadedVec,
 }
 
-/// Complete Inkling MTP drafter weights loaded from the target container.
-pub struct InklingMtpWeights {
+/// A multi-layer speculative drafter that reads hidden-state taps from the
+/// target and closes with a Markov head (Inkling-2-Mini ships one), loaded
+/// from the target container.
+pub struct TapDrafterWeights {
     pub config: MtpConfig,
     /// Row-wise softmax of `mtp.fuse_weight` in f32: `[num_layers + 1][num_taps]`.
     pub fuse_alpha: Vec<Vec<f32>>,
     pub mask_embed: LoadedVec,
     pub norm: LoadedVec,
-    pub layers: Vec<InklingMtpLayerWeights>,
-    pub markov: InklingMtpMarkovWeights,
+    pub layers: Vec<TapDrafterLayerWeights>,
+    pub markov: TapDrafterMarkovWeights,
 }
 
-/// The Qwen4 prediction block, loaded from the target container.
+/// A single next-token prediction block that mixes the next token's embedding
+/// with the trunk's hidden state (Qwen4 ships one), loaded from the target
+/// container.
 ///
 /// The block shares the target's token tables, so the embedding and output
 /// projection stay on [`Instance`]; what lives here is the mixed input and the
 /// block itself.
-pub struct Qwen4MtpWeights {
+pub struct NextnMtpWeights {
     /// `[hidden]`: the norm over the next token's embedding.
     pub embedding_norm: LoadedVec,
     /// `[streams * hidden]`: one RMS over the whole trunk residual, not one per
@@ -842,11 +846,12 @@ pub struct Qwen4MtpWeights {
     pub head_mixer: StreamMixer,
 }
 
-/// The Gemma 4 per-layer input model (`core.Gemma4PerLayerInputModel`).
+/// Per-layer inputs: a token embedding and a residual projection that give
+/// every decoder layer its own input segment (Gemma 4 E2B/E4B use them).
 ///
 /// `embeddings` is `[vocab, layer_count * hidden_size]`; `projection` maps the
 /// residual stream to the same total width, one segment per decoder layer.
-pub struct Gemma4PerLayerInputs {
+pub struct PerLayerInputs {
     pub embeddings: Weight,
     pub projection: Weight,
     pub projection_norm: LoadedVec,
@@ -858,14 +863,14 @@ pub struct Gemma4PerLayerInputs {
     pub input_scale: f32,
 }
 
-impl Gemma4PerLayerInputs {
+impl PerLayerInputs {
     pub fn total_size(&self) -> usize {
         self.layer_count * self.hidden_size
     }
 }
 
-/// One layer's per-layer input gate/projection (`core.Gemma4PLELayer`).
-pub struct Gemma4PleLayer {
+/// One layer's gate and projection for its per-layer input segment.
+pub struct PerLayerInputLayer {
     pub input_gate: Weight,
     pub projection: Weight,
     pub post_norm: LoadedVec,
@@ -1108,8 +1113,8 @@ pub struct Layer {
     pub ffn_activation: String,
     /// Round intermediate activations to BF16 (set for every `gemma4` layer).
     pub round_activations_bf16: bool,
-    /// Gemma 4 per-layer input gate/projection, when the config declares one.
-    pub gemma4_ple: Option<Gemma4PleLayer>,
+    /// Per-layer input gate/projection, when the config declares one.
+    pub per_layer_input: Option<PerLayerInputLayer>,
     /// Gemma 4 MoE block, when `enable_moe_block` is set. The E2B/E4B
     /// checkpoints leave it disabled, so this is `None` for every model in the
     /// corpus.
@@ -1272,7 +1277,7 @@ pub struct Instance {
     pub mu_p_scale: f32,
     pub rope_local_only: bool,
     /// Present only when the config sets `hidden_size_per_layer_input`.
-    pub gemma4_per_layer: Option<Gemma4PerLayerInputs>,
+    pub per_layer_inputs: Option<PerLayerInputs>,
 
     /// The audio tower, when the container declares one and this build built
     /// it.
@@ -1285,12 +1290,12 @@ pub struct Instance {
     /// A declared tower is not a load error: the text decoder still runs, and
     /// the refusal waits for a request that needs the tower.
     pub declared_towers: Vec<Tower>,
-    /// Loaded Inkling MTP drafter weights, populated ONLY when the caller
+    /// Loaded tap-drafter weights, populated ONLY when the caller
     /// explicitly sets [`crate::loader::LoadOptions::load_mtp`].
-    pub inkling_mtp: Option<Box<InklingMtpWeights>>,
-    /// Loaded Qwen4 prediction block, populated ONLY when the caller explicitly
+    pub tap_drafter: Option<Box<TapDrafterWeights>>,
+    /// Loaded next-token prediction block, populated ONLY when the caller explicitly
     /// sets [`crate::loader::LoadOptions::load_mtp`].
-    pub qwen4_mtp: Option<Box<Qwen4MtpWeights>>,
+    pub nextn_mtp: Option<Box<NextnMtpWeights>>,
 }
 
 /// One weight in a loaded model, for swapping it in place.
@@ -1312,7 +1317,7 @@ impl Instance {
     pub fn weight_slots(&mut self) -> Vec<WeightSlot<'_>> {
         // The loader reads these without the repack; every layer matrix with it.
         let mut fixed: Vec<&mut Weight> = vec![&mut self.embeddings, &mut self.output];
-        if let Some(ple) = self.gemma4_per_layer.as_mut() {
+        if let Some(ple) = self.per_layer_inputs.as_mut() {
             fixed.extend([&mut ple.embeddings, &mut ple.projection]);
         }
         let mut out: Vec<&mut Weight> = Vec::new();
@@ -1385,7 +1390,7 @@ impl Instance {
                     }
                 }
             }
-            if let Some(ple) = layer.gemma4_ple.as_mut() {
+            if let Some(ple) = layer.per_layer_input.as_mut() {
                 fixed.extend([&mut ple.input_gate, &mut ple.projection]);
             }
             if let Some(moe) = layer.gemma4_moe.as_mut() {

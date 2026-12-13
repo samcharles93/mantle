@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use mantle_engine::runtime::{InklingMtpLayerWeights, InklingMtpWeights, MtpConfig, Weight};
+use mantle_engine::runtime::{TapDrafterLayerWeights, TapDrafterWeights, MtpConfig, Weight};
 
 use super::looped::copy_d2d;
 use super::prefill::{Gemm, GemmScratch};
@@ -278,7 +278,7 @@ impl MtpScratch {
 }
 
 /// Validates that every on-device MTP matrix uses a device-supported dtype.
-pub(super) fn validate_mtp_weights(weights: &InklingMtpWeights) -> Result<(), DeviceError> {
+pub(super) fn validate_mtp_weights(weights: &TapDrafterWeights) -> Result<(), DeviceError> {
     for layer in &weights.layers {
         for (w, label) in [
             (&layer.q_proj, "q_proj"),
@@ -304,7 +304,7 @@ pub(super) fn validate_mtp_weights(weights: &InklingMtpWeights) -> Result<(), De
 
 /// Accounts for all device-resident MTP matrices (including `markov_w1` when resident).
 pub(super) fn account_mtp_matrices(
-    weights: &InklingMtpWeights,
+    weights: &TapDrafterWeights,
     resident_markov_w1: bool,
     seen: &mut HashMap<(usize, usize, u8), usize>,
     total: &mut usize,
@@ -333,7 +333,7 @@ pub(super) fn account_mtp_matrices(
 }
 
 /// Planned aux bytes & tensor count for MTP norms, biases, fuse weights, mask embed, and RoPE table.
-pub(super) fn planned_mtp_aux_bytes(weights: &InklingMtpWeights) -> (usize, usize) {
+pub(super) fn planned_mtp_aux_bytes(weights: &TapDrafterWeights) -> (usize, usize) {
     let cfg = &weights.config;
     let h = cfg.hidden_size;
     let hd = cfg.head_dim;
@@ -372,7 +372,7 @@ pub(super) fn planned_mtp_scratch_bytes(cfg: &MtpConfig) -> usize {
 }
 
 fn mtp_layer_cache_len(
-    layer: &InklingMtpLayerWeights,
+    layer: &TapDrafterLayerWeights,
     max_context: usize,
     block_size: usize,
 ) -> usize {
@@ -386,7 +386,7 @@ fn mtp_layer_cache_len(
 
 /// Planned MTP F16 KV cache bytes (rounded per buffer to `granule`).
 pub(super) fn planned_mtp_kv_rounded(
-    weights: &InklingMtpWeights,
+    weights: &TapDrafterWeights,
     max_context: usize,
     granule: usize,
 ) -> Result<usize, DeviceError> {
@@ -427,7 +427,7 @@ pub(super) struct MtpStatic {
 impl MtpStatic {
     pub(super) fn build(
         cuda: &Cuda,
-        weights: &InklingMtpWeights,
+        weights: &TapDrafterWeights,
         draft_tokens: usize,
         device_markov_w1: bool,
         cache: &mut WeightCache,
@@ -520,7 +520,7 @@ impl MtpStatic {
         self,
         cuda: &Cuda,
         max_context: usize,
-    ) -> Result<DeviceInklingMtp, DeviceError> {
+    ) -> Result<DeviceTapDrafter, DeviceError> {
         let kv_dim = self.config.kv_dim();
         let block_size = self.config.block_size;
         let floor = max_context.max(block_size);
@@ -540,7 +540,7 @@ impl MtpStatic {
         }
         let rank = self.config.markov_rank;
         let hidden = self.config.hidden_size;
-        Ok(DeviceInklingMtp {
+        Ok(DeviceTapDrafter {
             config: self.config,
             draft_tokens: self.draft_tokens,
             fuse_alpha: self.fuse_alpha,
@@ -565,8 +565,8 @@ pub(super) struct MtpCheckpoint {
     local_kv: Vec<(usize, Vec<u8>, Vec<u8>)>,
 }
 
-/// Complete on-device Inkling MTP speculative drafter.
-pub(super) struct DeviceInklingMtp {
+/// Complete on-device tap drafter.
+pub(super) struct DeviceTapDrafter {
     config: MtpConfig,
     draft_tokens: usize,
     fuse_alpha: Vec<DeviceBuffer>,
@@ -583,7 +583,7 @@ pub(super) struct DeviceInklingMtp {
     enabled: bool,
 }
 
-impl DeviceInklingMtp {
+impl DeviceTapDrafter {
     pub(super) fn config(&self) -> &MtpConfig {
         &self.config
     }

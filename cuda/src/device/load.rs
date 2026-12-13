@@ -64,13 +64,13 @@ impl DeviceModel {
 
         // MTP is strictly opt-in via `options.mtp`; never infer it from container contents.
         if !options.mtp {
-            instance.inkling_mtp = None;
-            instance.qwen4_mtp = None;
+            instance.tap_drafter = None;
+            instance.nextn_mtp = None;
         }
         let mtp_draft_tokens = if options.mtp {
             let mtp_weights = match (
-                instance.inkling_mtp.as_deref(),
-                instance.qwen4_mtp.as_deref(),
+                instance.tap_drafter.as_deref(),
+                instance.nextn_mtp.as_deref(),
             ) {
                 (Some(w), _) => {
                     if !is_looped {
@@ -113,7 +113,7 @@ impl DeviceModel {
             None
         };
         let extra_ring = instance
-            .inkling_mtp
+            .tap_drafter
             .as_deref()
             .map_or(0, |m| m.config.block_size);
 
@@ -127,7 +127,7 @@ impl DeviceModel {
         let floor_kv = planned_kv_bytes(&instance, options.kv_type, floor_context, loop_passes)?;
         // Scratch does not depend on the context, so only the KV cache moves
         // when the context is fitted.
-        let mtp_verify_scratch = match instance.inkling_mtp.as_deref() {
+        let mtp_verify_scratch = match instance.tap_drafter.as_deref() {
             Some(mtp_w) => {
                 let vcfg = looped::LoopedVerifyConfig {
                     tap_visit_ids: &mtp_w.config.target_layer_ids,
@@ -213,7 +213,7 @@ impl DeviceModel {
         };
         let matrices_after_embed =
             planned_matrices.saturating_add(if device_embedding { embedding_extra } else { 0 });
-        let markov_w1_extra = match instance.inkling_mtp.as_deref() {
+        let markov_w1_extra = match instance.tap_drafter.as_deref() {
             Some(mtp_w) if embedding_gatherable(&mtp_w.markov.markov_w1) => {
                 planned_weight_bytes_inner(
                     &instance,
@@ -275,7 +275,7 @@ impl DeviceModel {
             }
         };
 
-        let per_layer = match &instance.gemma4_per_layer {
+        let per_layer = match &instance.per_layer_inputs {
             Some(pl) => Some(DevicePerLayerInputs {
                 embeddings: pl.embeddings.clone(),
                 projection: upload_weight(&cuda, &pl.projection, &mut cache)?,
@@ -307,7 +307,7 @@ impl DeviceModel {
         let scratch = Scratch::new(&cuda, &dims)?;
         let step_meta = cuda.alloc_i32(2)?;
         let verify_cfg = instance
-            .inkling_mtp
+            .tap_drafter
             .as_deref()
             .map(|mtp_w| looped::LoopedVerifyConfig {
                 tap_visit_ids: &mtp_w.config.target_layer_ids,
@@ -324,7 +324,7 @@ impl DeviceModel {
         } else {
             None
         };
-        let mtp_static = match (instance.inkling_mtp.as_deref(), mtp_draft_tokens) {
+        let mtp_static = match (instance.tap_drafter.as_deref(), mtp_draft_tokens) {
             (Some(mtp_w), Some(draft_tokens)) => Some(mtp::MtpStatic::build(
                 &cuda,
                 mtp_w,
@@ -455,7 +455,7 @@ impl DeviceModel {
             None => kv.iter().flatten().map(DeviceKv::byte_len).sum(),
         } + mtp_state
             .as_deref()
-            .map_or(0, mtp::DeviceInklingMtp::kv_byte_len);
+            .map_or(0, mtp::DeviceTapDrafter::kv_byte_len);
         debug_assert_eq!(kv_bytes, actual_kv_bytes);
         debug_assert_eq!(total_needed, weight_bytes + kv_bytes + scratch_bytes);
         let (free_after, _) = cuda.mem_info()?;
@@ -639,7 +639,7 @@ pub(super) fn upload_layer(
     };
     let block = looped::upload_block_layer(cuda, layer, cache)?;
     let ffn_activation = parse_ffn_activation(&layer.ffn_activation)?;
-    let ple = match &layer.gemma4_ple {
+    let ple = match &layer.per_layer_input {
         Some(ple) => Some(DevicePleLayer {
             input_gate: upload_weight(cuda, &ple.input_gate, cache)?,
             projection: upload_weight(cuda, &ple.projection, cache)?,
@@ -649,7 +649,7 @@ pub(super) fn upload_layer(
     };
     // Gemma 4 BF16 rounding: the block rounds activations to BF16 when
     // it has a per-layer input, an MoE block, or a non-unit layer scale.
-    let gemma4_round = layer.round_activations_bf16
+    let round_bf16 = layer.round_activations_bf16
         || ple.is_some()
         || layer.gemma4_moe.is_some()
         || layer.layer_scale != 1.0;
@@ -708,7 +708,7 @@ pub(super) fn upload_layer(
                 ngram_embed,
                 ffn,
                 ffn_activation,
-                gemma4_round,
+                round_bf16,
                 layer_scale: layer.layer_scale,
                 ple,
                 block: None,
@@ -752,7 +752,7 @@ pub(super) fn upload_layer(
             ngram_embed,
             ffn,
             ffn_activation,
-            gemma4_round,
+            round_bf16,
             layer_scale: layer.layer_scale,
             ple,
             block: None,
@@ -907,7 +907,7 @@ pub(super) fn upload_layer(
         ngram_embed,
         ffn,
         ffn_activation,
-        gemma4_round,
+        round_bf16,
         layer_scale: layer.layer_scale,
         ple,
         block,

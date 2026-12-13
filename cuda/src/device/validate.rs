@@ -173,7 +173,7 @@ pub(super) fn validate_supported(
         // layer scale) runs the dense FFN only.
         if layer.moe.is_some()
             && (layer.round_activations_bf16
-                || layer.gemma4_ple.is_some()
+                || layer.per_layer_input.is_some()
                 || layer.layer_scale != 1.0)
         {
             return Err(what("BF16-rounded FFN block with a routed FFN"));
@@ -498,9 +498,9 @@ pub(super) fn validate_supported(
 
 /// The Gemma 4 per-layer input model, when the container declares one.
 pub(super) fn validate_per_layer_inputs(instance: &Instance) -> Result<(), DeviceError> {
-    let Some(per_layer) = &instance.gemma4_per_layer else {
+    let Some(per_layer) = &instance.per_layer_inputs else {
         for (index, layer) in instance.layers.iter().enumerate() {
-            if layer.gemma4_ple.is_some() {
+            if layer.per_layer_input.is_some() {
                 return Err(unsupported(format!(
                     "layer {index}: per-layer input without a per-layer model"
                 )));
@@ -551,7 +551,7 @@ pub(super) fn validate_per_layer_inputs(instance: &Instance) -> Result<(), Devic
     require_device_embedding(&per_layer.embeddings)?;
     require_device_weight(&per_layer.projection, "per-layer projection")?;
     for (index, layer) in instance.layers.iter().enumerate() {
-        let ple = layer.gemma4_ple.as_ref().ok_or_else(|| {
+        let ple = layer.per_layer_input.as_ref().ok_or_else(|| {
             unsupported(format!(
                 "layer {index}: per-layer model without a per-layer input block"
             ))
