@@ -15,7 +15,7 @@ use mantle_decoding::gen_config::build_stop_tokens;
 use mantle_decoding::sampler::{Sampler, SamplerConfig};
 use mantle_engine::generate::Stats;
 use mantle_engine::generate::{Decoder as GenDecoder, Generator, Model as GenModel};
-use mantle_engine::inkling_mtp::InklingMtpModel;
+use mantle_engine::inkling::InklingMtpModel;
 use mantle_engine::loader::LoadOptions;
 use mantle_engine::runner::Runner;
 use mantle_tokenizer::from_mcf::TokenizerPaths;

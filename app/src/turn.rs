@@ -15,7 +15,7 @@ use mantle_decoding::reasoning::{DeltaKind, Splitter, ThinkTags};
 use mantle_decoding::sampler::Sampler;
 use mantle_engine::dspark::{DSparkModel, load_dspark_for_target};
 use mantle_engine::generate::{Model as GenModel, Stats};
-use mantle_engine::inkling_mtp::InklingMtpModel;
+use mantle_engine::inkling::InklingMtpModel;
 use mantle_engine::loader::LoadOptions;
 use mantle_engine::multimodal::{MediaInput, expand_prompt};
 use mantle_engine::runner::Runner;

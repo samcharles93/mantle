@@ -23,11 +23,15 @@ use crate::forward::{
     MoeScratch, attention_min_window, embed_row, matvec, moe_block, moe_block_seq,
     moe_quant_scratch, moe_scratch_widths, quant_blocks_of,
 };
-use crate::generate;
+use crate::generate::{
+    self, Model as GenerateModel, SpeculateNext, SpeculateOracle, SpeculativeDraft, Speculator,
+    VerifyAction,
+};
 use crate::kv::{AttnCache, KvDtype};
 use crate::prefill::project_batch;
 use crate::profile::{self, Phase};
-use crate::runtime::{DepthwiseConv, Instance, Layer, LoadedVec, Weight};
+use crate::runtime::{DepthwiseConv, Instance, Layer, LoadedVec, TapDrafterWeights, Weight};
+use crate::tap_drafter::{TapDrafter, TapDrafterCheckpoint, VisitTaps, resolve_mtp_draft_tokens};
 use mantle_kernels::parallel;
 use rayon::prelude::*;
 
@@ -62,129 +66,6 @@ struct VisitState {
     /// `verify_tokens` so `rollback_verify(accepted)` restores any prefix
     /// bit-exactly.
     conv_trace: [Vec<f32>; 4],
-}
-
-/// Captured target hidden states for Inkling MTP drafting.
-///
-/// Records rows from the most recent forward/prefill/verify call for the
-/// configured executed visit indices (`0..total_visits` capture the layer
-/// input entering that executed visit; `total_visits` captures the final
-/// post-`output_norm` vector).
-#[derive(Clone, Debug, Default)]
-pub struct InklingTaps {
-    visit_ids: Vec<usize>,
-    slots: Vec<usize>,
-    hidden: usize,
-    capacity: usize,
-    rows: usize,
-    data: Vec<f32>,
-}
-
-impl InklingTaps {
-    pub fn configure(
-        &mut self,
-        visit_ids: &[usize],
-        total_visits: usize,
-        hidden: usize,
-        capacity: usize,
-    ) -> Result<(), String> {
-        let mut slots = vec![usize::MAX; total_visits + 1];
-        for (slot, &id) in visit_ids.iter().enumerate() {
-            if id > total_visits {
-                return Err(format!(
-                    "inkling taps: visit id {id} exceeds total visits {total_visits}"
-                ));
-            }
-            if slots[id] != usize::MAX {
-                return Err(format!("inkling taps: duplicate visit id {id}"));
-            }
-            slots[id] = slot;
-        }
-        let cap = capacity.max(1);
-        self.visit_ids = visit_ids.to_vec();
-        self.slots = slots;
-        self.hidden = hidden;
-        self.capacity = cap;
-        self.rows = 0;
-        self.data.clear();
-        self.data.resize(visit_ids.len() * cap * hidden, 0.0);
-        Ok(())
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        !self.visit_ids.is_empty()
-    }
-
-    pub fn visit_ids(&self) -> &[usize] {
-        &self.visit_ids
-    }
-
-    pub fn num_taps(&self) -> usize {
-        self.visit_ids.len()
-    }
-
-    pub fn hidden(&self) -> usize {
-        self.hidden
-    }
-
-    pub fn rows(&self) -> usize {
-        self.rows
-    }
-
-    pub fn wants(&self, exec_visit: usize) -> bool {
-        self.slots
-            .get(exec_visit)
-            .is_some_and(|&slot| slot != usize::MAX)
-    }
-
-    fn ensure_capacity(&mut self, rows: usize) {
-        if rows <= self.capacity || self.visit_ids.is_empty() {
-            return;
-        }
-        self.capacity = rows;
-        self.data
-            .resize(self.visit_ids.len() * self.capacity * self.hidden, 0.0);
-    }
-
-    fn reset_rows(&mut self) {
-        self.rows = 0;
-    }
-
-    fn record_row(&mut self, exec_visit: usize, row: usize, x: &[f32]) {
-        let Some(&slot) = self.slots.get(exec_visit) else {
-            return;
-        };
-        if slot == usize::MAX || row >= self.capacity || x.len() < self.hidden {
-            return;
-        }
-        let base = (slot * self.capacity + row) * self.hidden;
-        self.data[base..base + self.hidden].copy_from_slice(&x[..self.hidden]);
-        if row + 1 > self.rows {
-            self.rows = row + 1;
-        }
-    }
-
-    fn record_batch(&mut self, exec_visit: usize, n: usize, x_seq: &[f32]) {
-        let Some(&slot) = self.slots.get(exec_visit) else {
-            return;
-        };
-        if slot == usize::MAX || n == 0 || n > self.capacity || x_seq.len() < n * self.hidden {
-            return;
-        }
-        let base = slot * self.capacity * self.hidden;
-        self.data[base..base + n * self.hidden].copy_from_slice(&x_seq[..n * self.hidden]);
-        if n > self.rows {
-            self.rows = n;
-        }
-    }
-
-    pub fn row(&self, slot: usize, row: usize) -> Option<&[f32]> {
-        if slot >= self.visit_ids.len() || row >= self.rows || self.hidden == 0 {
-            return None;
-        }
-        let base = (slot * self.capacity + row) * self.hidden;
-        self.data.get(base..base + self.hidden)
-    }
 }
 
 /// Every per-token buffer, sized once from the model.
@@ -540,7 +421,7 @@ pub struct InklingModel {
     plan: ExecutionPlan,
     position: usize,
     passes: usize,
-    taps: InklingTaps,
+    taps: VisitTaps,
     verify_start: Option<usize>,
     verify_len: usize,
     checkpoints: Vec<InklingCheckpoint>,
@@ -575,7 +456,7 @@ impl InklingModel {
             plan,
             position: 0,
             passes,
-            taps: InklingTaps::default(),
+            taps: VisitTaps::default(),
             verify_start: None,
             verify_len: 0,
             checkpoints: Vec::new(),
@@ -615,7 +496,7 @@ impl InklingModel {
         self.taps.configure(visit_ids, total, hidden, capacity)
     }
 
-    pub fn taps(&self) -> &InklingTaps {
+    pub fn taps(&self) -> &VisitTaps {
         &self.taps
     }
 
@@ -2689,10 +2570,255 @@ impl generate::Model for InklingModel {
     }
 }
 
+/// CPU Inkling-2-Mini target paired with its integrated MTP drafter.
+pub struct InklingMtpModel {
+    target: InklingModel,
+    draft: TapDrafter,
+    speculator: Speculator,
+    speculation_enabled: bool,
+    draft_checkpoints: Vec<TapDrafterCheckpoint>,
+}
+
+impl InklingMtpModel {
+    /// Builds a speculative Inkling CPU driver from an [`Instance`] loaded with
+    /// [`crate::loader::LoadOptions::load_mtp`] enabled.
+    pub fn new(
+        mut instance: Instance,
+        passes: usize,
+        mtp_steps: Option<usize>,
+    ) -> Result<Self, String> {
+        let weights = instance.tap_drafter.take().ok_or_else(|| {
+            "inkling mtp: instance has no loaded MTP weights (enable --mtp / LoadOptions::load_mtp)"
+                .to_string()
+        })?;
+        Self::from_parts(instance, *weights, passes, mtp_steps)
+    }
+
+    /// Builds a speculative Inkling CPU driver from an instance and explicit MTP weights.
+    pub fn from_parts(
+        instance: Instance,
+        weights: TapDrafterWeights,
+        passes: usize,
+        mtp_steps: Option<usize>,
+    ) -> Result<Self, String> {
+        let draft_tokens = resolve_mtp_draft_tokens(weights.config.block_size, mtp_steps)?;
+        let tap_ids = weights.config.target_layer_ids.clone();
+        let block_size = weights.config.block_size;
+
+        let mut target = InklingModel::new(instance, passes)?;
+        let total = target.total_visits();
+        if let Some(&bad) = tap_ids.iter().find(|&&id| id > total) {
+            return Err(format!(
+                "inkling mtp: target_layer_id {bad} exceeds executed visits {total} for passes={passes}"
+            ));
+        }
+        target.enable_taps(&tap_ids, PREFILL_CHUNK.max(block_size))?;
+        let draft = TapDrafter::new(weights, target.max_context())?;
+
+        Ok(Self {
+            target,
+            draft,
+            speculator: Speculator {
+                tokens: draft_tokens,
+                confidence: 0.0,
+            },
+            speculation_enabled: true,
+            draft_checkpoints: Vec::new(),
+        })
+    }
+
+    pub fn target(&self) -> &InklingModel {
+        &self.target
+    }
+
+    pub fn draft(&self) -> &TapDrafter {
+        &self.draft
+    }
+
+    pub fn instance(&self) -> &Instance {
+        self.target.instance()
+    }
+
+    pub fn kv_cache_bytes(&self, context: usize) -> Option<usize> {
+        let target = self.target.kv_cache_bytes(context)?;
+        let draft = self.draft.kv_cache_bytes(context)?;
+        target.checked_add(draft)
+    }
+
+    pub fn set_speculation_enabled(&mut self, enabled: bool) {
+        self.speculation_enabled = enabled;
+    }
+}
+
+impl GenerateModel for InklingMtpModel {
+    fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String> {
+        let pos = self.target.position();
+        let logits = self.target.forward_token(id)?;
+        if self.speculation_enabled && self.target.taps().rows() > 0 {
+            self.draft.inject(self.target.taps(), pos, 1)?;
+        }
+        Ok(logits)
+    }
+
+    fn reset(&mut self) {
+        self.target.reset();
+        self.draft.reset();
+        self.draft_checkpoints.clear();
+    }
+
+    fn needs_checkpoint(&self) -> bool {
+        true
+    }
+
+    fn checkpoint(&mut self) {
+        self.target.checkpoint();
+        let pos = self.target.position();
+        let ckpt = self.draft.checkpoint(pos);
+        self.draft_checkpoints.retain(|c| c.target_pos < pos);
+        self.draft_checkpoints.push(ckpt);
+        while self.draft_checkpoints.len() > 2 {
+            self.draft_checkpoints.remove(0);
+        }
+    }
+
+    fn rewind_to(&mut self, pos: usize) -> Option<usize> {
+        let restored = self.target.rewind_to(pos)?;
+        let idx = self
+            .draft_checkpoints
+            .iter()
+            .rposition(|c| c.target_pos == restored)?;
+        self.draft.restore(&self.draft_checkpoints[idx]);
+        self.draft_checkpoints.truncate(idx + 1);
+        Some(restored)
+    }
+
+    fn rewind(&mut self, pos: usize) -> bool {
+        let Some(idx) = self
+            .draft_checkpoints
+            .iter()
+            .rposition(|c| c.target_pos == pos)
+        else {
+            return false;
+        };
+        if !self.target.rewind(pos) {
+            return false;
+        }
+        self.draft.restore(&self.draft_checkpoints[idx]);
+        self.draft_checkpoints.truncate(idx + 1);
+        true
+    }
+
+    fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
+        let mut logits = Vec::new();
+        for chunk in ids.chunks(PREFILL_CHUNK) {
+            let pos = self.target.position();
+            logits = self.target.prefill_chunk_step(chunk)?;
+            if self.speculation_enabled {
+                self.draft.inject(self.target.taps(), pos, chunk.len())?;
+            }
+        }
+        Ok(logits)
+    }
+
+    fn speculative_draft(&mut self) -> Option<&mut dyn SpeculativeDraft> {
+        if self.speculation_enabled {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+impl SpeculativeDraft for InklingMtpModel {
+    fn speculator(&self) -> Speculator {
+        self.speculator
+    }
+
+    fn room(&self) -> usize {
+        self.target
+            .max_context()
+            .saturating_sub(self.target.position())
+            .saturating_sub(1)
+    }
+
+    fn truncate(&mut self, pos: usize) {
+        self.draft.truncate(pos);
+    }
+
+    fn speculate(
+        &mut self,
+        anchor: i32,
+        mut n: usize,
+        oracle: &mut dyn SpeculateOracle,
+    ) -> Result<(Vec<i32>, SpeculateNext), String> {
+        let max_draft = self.draft.config().block_size.saturating_sub(1);
+        n = n.min(max_draft).min(self.room());
+        if n == 0 {
+            return Err("inkling mtp: no room for a speculative round".into());
+        }
+        let pos = self.target.position();
+        if self.draft.position() != pos {
+            return Err(format!(
+                "inkling mtp: draft holds {} positions, target holds {pos}",
+                self.draft.position()
+            ));
+        }
+
+        let (drafted, _) = if oracle.needs_draft_logits() {
+            let mut sampler = |logits: &mut [f32]| oracle.sample_draft(logits);
+            self.draft.draft_block_with_sampler(
+                anchor,
+                n,
+                self.target.instance(),
+                false,
+                Some(&mut sampler),
+            )?
+        } else {
+            (
+                self.draft.draft_block(anchor, n, self.target.instance())?,
+                Vec::new(),
+            )
+        };
+        let mut batch = Vec::with_capacity(n + 1);
+        batch.push(anchor);
+        batch.extend_from_slice(&drafted);
+
+        let rows = self.target.verify_tokens(&batch)?;
+        if rows.len() != n + 1 {
+            return Err(format!(
+                "inkling mtp: verify returned {} rows, want {}",
+                rows.len(),
+                n + 1
+            ));
+        }
+
+        let mut k = 0usize;
+        let mut next: Option<SpeculateNext> = None;
+        while k < n {
+            let mut row = rows[k].clone();
+            match oracle.verify(k, &mut row, drafted[k], 0.0) {
+                VerifyAction::Accept => k += 1,
+                VerifyAction::Reject(rep) => {
+                    next = Some(SpeculateNext::Token(rep));
+                    break;
+                }
+            }
+        }
+        let accepted_count = k + 1;
+        let next = next.unwrap_or_else(|| SpeculateNext::Logits(rows[k].clone()));
+        self.target.rollback_verify(accepted_count)?;
+        self.draft.inject(self.target.taps(), pos, accepted_count)?;
+
+        Ok((batch[..accepted_count].to_vec(), next))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::generate::Model as _;
+    use crate::generate::{Decoder, Generator, Model as _};
+    use crate::tap_drafter::tests::{load_tiny_instance, synthetic_mtp_weights};
+    use mantle_decoding::sampler::{Sampler, SamplerConfig};
     use std::path::PathBuf;
 
     fn tiny_path(name: &str) -> PathBuf {
@@ -3240,5 +3366,88 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn speculative_greedy_generation_matches_plain_inkling_bit_for_bit() {
+        struct NoopDecoder;
+        impl Decoder for NoopDecoder {
+            fn decode(&self, _ids: &[i32]) -> Result<String, String> {
+                Ok(String::new())
+            }
+        }
+
+        let prompt = [3i32, 7, 11, 5, 2];
+        let steps = 20i64;
+        let greedy = || {
+            Sampler::new(SamplerConfig {
+                temperature: 0.0,
+                repeat_penalty: 1.0,
+                ..Default::default()
+            })
+        };
+
+        // Baseline: plain InklingModel.
+        let base_inst = load_tiny_instance(64);
+        let passes = base_inst.config.loop_passes_max.max(1);
+        let plain = InklingModel::new(base_inst, passes).expect("plain");
+        let total_visits = plain.total_visits();
+        let mut plain_gen = Generator::new(plain, greedy(), NoopDecoder, vec![]);
+        let (plain_out, plain_stats) = plain_gen.run(&prompt, steps, None).expect("plain run");
+        assert_eq!(plain_stats.tokens_generated, steps as usize);
+
+        // Speculative: InklingMtpModel with synthetic MTP weights.
+        let spec_inst = load_tiny_instance(64);
+        let hidden = spec_inst.config.embedding_length;
+        let vocab = spec_inst.config.vocab_size;
+        let weights = synthetic_mtp_weights(hidden, vocab, total_visits, 4);
+        let mtp_model =
+            InklingMtpModel::from_parts(spec_inst, weights, passes, None).expect("mtp model");
+        let mut spec_gen = Generator::new(mtp_model, greedy(), NoopDecoder, vec![]);
+        let (spec_out, spec_stats) = spec_gen.run(&prompt, steps, None).expect("spec run");
+
+        assert!(
+            spec_stats.spec_rounds > 0,
+            "speculative loop must have executed rounds"
+        );
+        assert_eq!(
+            spec_out, plain_out,
+            "greedy tokens under MTP must match plain decode identically"
+        );
+    }
+
+    #[test]
+    fn speculative_stochastic_sampling_runs_without_greedy_collapse() {
+        struct NoopDecoder;
+        impl Decoder for NoopDecoder {
+            fn decode(&self, _ids: &[i32]) -> Result<String, String> {
+                Ok(String::new())
+            }
+        }
+
+        let prompt = [3i32, 7, 11, 5, 2];
+        let spec_inst = load_tiny_instance(64);
+        let passes = spec_inst.config.loop_passes_max.max(1);
+        let total_visits = InklingModel::new(load_tiny_instance(64), passes)
+            .expect("plain")
+            .total_visits();
+        let hidden = spec_inst.config.embedding_length;
+        let vocab = spec_inst.config.vocab_size;
+        let weights = synthetic_mtp_weights(hidden, vocab, total_visits, 4);
+        let mtp_model =
+            InklingMtpModel::from_parts(spec_inst, weights, passes, None).expect("mtp model");
+        let sampler = Sampler::new(SamplerConfig {
+            seed: 42,
+            temperature: 0.8,
+            top_k: 40,
+            top_p: 0.95,
+            repeat_penalty: 1.0,
+            ..Default::default()
+        });
+        let mut spec_gen = Generator::new(mtp_model, sampler, NoopDecoder, vec![]);
+        let (out, stats) = spec_gen.run(&prompt, 16, None).expect("stochastic run");
+        assert_eq!(out.len(), prompt.len() + 16);
+        assert!(stats.spec_rounds > 0);
+        assert!(stats.spec_drafted > 0);
     }
 }

@@ -103,7 +103,7 @@ impl DeviceModel {
                     "inkling mtp: target_layer_id {bad} exceeds executed visits {total_visits} for passes={loop_passes}"
                 )));
             }
-            let draft_tokens = mantle_engine::inkling_mtp::resolve_mtp_draft_tokens(
+            let draft_tokens = mantle_engine::tap_drafter::resolve_mtp_draft_tokens(
                 mtp_weights.config.block_size,
                 options.mtp_steps,
             )
