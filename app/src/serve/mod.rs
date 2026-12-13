@@ -1086,22 +1086,30 @@ mod tests {
                 let server = TestServer::start(tag, Arc::clone(&loader), 4).await;
                 let addr = server.addr;
                 let payload = body.to_string();
+                let text = json!(loader.profile.lock().unwrap().text_chunks[0]).to_string();
 
                 tokio::task::spawn_blocking(move || {
                     let mut stream = TcpStream::connect(addr).expect("connect");
+                    // A missed event fails the read instead of hanging the gate.
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .expect("read timeout");
                     let req = format!(
                         "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
                         payload.len()
                     );
                     stream.write_all(req.as_bytes()).expect("write");
-                    // Read until headers + first SSE line arrive so worker has entered execute_generate.
+                    // The handler sends its opening event before the worker takes the job,
+                    // and a worker drops a job already cancelled, so the mock would never
+                    // reach the barrier. The mock's text delta is emitted from inside
+                    // execute_generate, past that check, so wait for it.
                     let mut reader = BufReader::new(stream);
                     let mut line = String::new();
                     loop {
                         line.clear();
                         let n = reader.read_line(&mut line).expect("read line");
-                        assert!(n > 0, "unexpected EOF before SSE data");
-                        if line.starts_with("data:") {
+                        assert!(n > 0, "unexpected EOF before the text delta");
+                        if line.starts_with("data:") && line.contains(&text) {
                             break;
                         }
                     }
