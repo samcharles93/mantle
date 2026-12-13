@@ -60,7 +60,7 @@ pub(crate) struct ServeArgs {
     )]
     pub backend: String,
 
-    /// KV cache precision (defaults to f16 on CUDA, f32 on CPU)
+    /// KV cache precision (defaults to f16 on CUDA, f32 on CPU; also `-ct`)
     #[arg(long = "cache-type", value_parser = ["f32", "f16", "q8"])]
     pub cache_type: Option<String>,
 

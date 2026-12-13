@@ -602,6 +602,15 @@ fn load_model_with_spec(
         });
     }
 
+    if opts.load_mtp
+        && !(spec.prediction.is_some() && (cfg.mtp.is_some() || cfg.num_mtp_layers > 0))
+        && cfg.mtp_config.is_none()
+    {
+        return Err(LoadError::Unsupported(
+            "this model has no MTP head".to_string(),
+        ));
+    }
+
     let (mut layer_cfgs, layer_types) =
         build_layer_load_configs(&cfg, spec, block_count, head_dim)?;
     if opts.disable_swa {
@@ -881,15 +890,24 @@ fn load_model_with_spec(
     let (rope_inv_freq, rope_attn_scale, rope_inv_freq_local, rope_attn_scale_local) =
         instance_rope(&config);
 
-    let qwen4_mtp = if opts.load_mtp && spec.prediction.is_some() {
-        Some(Box::new(load_qwen4_mtp_weights(model, &cfg, spec, opts)?))
+    let (qwen4_mtp, inkling_mtp) = if opts.load_mtp {
+        if spec.prediction.is_some() && (cfg.mtp.is_some() || cfg.num_mtp_layers > 0) {
+            (
+                Some(Box::new(load_qwen4_mtp_weights(model, &cfg, spec, opts)?)),
+                None,
+            )
+        } else if cfg.mtp_config.is_some() {
+            (
+                None,
+                Some(Box::new(load_inkling_mtp_weights(model, &cfg, opts)?)),
+            )
+        } else {
+            return Err(LoadError::Unsupported(
+                "this model has no MTP head".to_string(),
+            ));
+        }
     } else {
-        None
-    };
-    let inkling_mtp = if opts.load_mtp && qwen4_mtp.is_none() {
-        Some(Box::new(load_inkling_mtp_weights(model, &cfg, opts)?))
-    } else {
-        None
+        (None, None)
     };
 
     let mut instance = Instance {
@@ -1033,15 +1051,15 @@ pub fn load_inkling_mtp_weights(
     cfg: &HFConfig,
     opts: &LoadOptions,
 ) -> Result<InklingMtpWeights, LoadError> {
+    let mtp_hf = cfg
+        .mtp_config
+        .as_ref()
+        .ok_or_else(|| LoadError::Unsupported("this model has no MTP head".to_string()))?;
     if !mantle_model::is_inkling2_loop_config(cfg) {
-        return Err(LoadError::Unsupported(format!(
-            "mtp speculative decoding is only supported for inkling2_loop, got {:?}",
-            cfg.model_type
-        )));
+        return Err(LoadError::Unsupported(
+            "this MTP head requires a looped decoder".to_string(),
+        ));
     }
-    let mtp_hf = cfg.mtp_config.as_ref().ok_or_else(|| {
-        LoadError::Unsupported("container config has no mtp_config section".to_string())
-    })?;
     let passes = usize::try_from(cfg.loop_num_passes.max(1)).unwrap_or(1);
     mantle_model::inkling::validate_mtp_config(cfg, mtp_hf, passes)
         .map_err(LoadError::Unsupported)?;
@@ -5183,6 +5201,73 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_err < 0.01, "max Q8 row error {max_err} too large");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mtp_load_on_model_without_mtp_head_reports_missing_head() {
+        let dir = std::env::temp_dir().join(format!("mantle-loader-nomtp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("no-mtp.mcf");
+
+        let raw = br#"{
+            "model_type": "minicpm5_moe",
+            "hidden_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "intermediate_size": 128,
+            "vocab_size": 64,
+            "max_position_embeddings": 128,
+            "rms_norm_eps": 1e-6
+        }"#;
+        let cfg = load_hf_config_bytes(raw).expect("config");
+        let mut w =
+            mcf::Writer::new(std::fs::File::create(&path).expect("create")).expect("writer");
+        w.write_section(SectionType::HF_CONFIG_JSON, 1, raw)
+            .expect("write cfg");
+        let mut td = w
+            .begin_section(SectionType::TENSOR_DATA, 1)
+            .expect("begin tensor data");
+        let off = td.current_abs_offset().expect("offset");
+        td.write_all(&[0u8; 8]).expect("write payload");
+        td.end().expect("end tensor data");
+        let idx = mcf::encode_tensor_index_section(&[mcf::TensorIndexRecord {
+            name: "dummy.weight".to_string(),
+            dtype: DType::F32,
+            shape: vec![2],
+            data_off: off,
+            data_size: 8,
+        }])
+        .expect("encode index");
+        w.write_section(SectionType::TENSOR_INDEX, mcf::TENSOR_INDEX_VERSION, &idx)
+            .expect("write index");
+        w.finalise().expect("finalise");
+
+        let file = mcf::File::map(&path).expect("map mcf");
+        let model = ModelFile::from_mcf(&file).expect("model");
+        let err = match load_inkling_mtp_weights(&model, &cfg, &LoadOptions::default()) {
+            Ok(_) => panic!("model without mtp_config must fail"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("no MTP head"), "{msg}");
+        assert!(!msg.contains("inkling2_loop"), "{msg}");
+
+        let opts = LoadOptions {
+            load_mtp: true,
+            ..LoadOptions::default()
+        };
+        let err = match load_model_from_file(&file, "minicpm5", 64, &opts) {
+            Ok(_) => panic!("load_model_from_file with load_mtp on non-MTP model must fail"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("no MTP head"), "{msg}");
+        assert!(!msg.contains("inkling2_loop"), "{msg}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

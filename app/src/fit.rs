@@ -60,11 +60,10 @@ pub(crate) fn fit_instance(instance: &mut Instance, budget: usize) -> Option<usi
     Some(max)
 }
 
-/// The notice for a context that fitting lowered from `requested` to
-/// `context` on `memory` (`VRAM` or `RAM`).
-pub(crate) fn lowered_notice(context: usize, requested: usize, memory: &str) -> String {
+/// The notice for a context that fitting lowered from `requested` to `context`.
+pub(crate) fn lowered_notice(context: usize, requested: usize) -> String {
     format!(
-        "context {} of {} tokens fits in free {memory}; -c sets it",
+        "context: {}/{}",
         crate::human::count(context),
         crate::human::count(requested)
     )
@@ -189,10 +188,7 @@ mod tests {
 
     #[test]
     fn notices_name_both_contexts() {
-        assert_eq!(
-            lowered_notice(23_552, 40_960, "VRAM"),
-            "context 23.6k of 41.0k tokens fits in free VRAM; -c sets it"
-        );
+        assert_eq!(lowered_notice(23_552, 40_960), "context: 23.6k/41.0k");
         assert_eq!(
             clamped_notice(Some(200_000), 131_072).as_deref(),
             Some("context 200.0k is past this model's limit; using 131.1k")

@@ -441,7 +441,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
         Engine::Cuda(device) => {
             let report = device.residency();
             if let Some(requested) = report.requested_context {
-                style::notice(&fit::lowered_notice(report.context, requested, "VRAM"));
+                style::notice(&fit::lowered_notice(report.context, requested));
             }
             if let Some(notice) = fit::clamped_notice(opts.max_context, report.context) {
                 style::notice(&notice);
@@ -465,7 +465,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                 .then(|| fit::host_kv_budget(available.unwrap_or(0), model_bytes));
             let cpu_notices = |context: usize, lowered: Option<usize>, kv_bytes: usize| {
                 if let Some(requested) = lowered {
-                    style::notice(&fit::lowered_notice(context, requested, "RAM"));
+                    style::notice(&fit::lowered_notice(context, requested));
                 }
                 if let Some(notice) = fit::clamped_notice(opts.max_context, context) {
                     style::notice(&notice);

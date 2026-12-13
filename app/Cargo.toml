@@ -29,8 +29,6 @@ mantle-tokenizer = { path = "../tokenizer" }
 rayon = "1"
 serde_yaml_ng = "0.10.0"
 serde = { version = "1", features = ["derive"] }
-# Line editing and history for conversations.
-rustyline = "19"
 # Lets Ctrl-C stop a reply instead of the process.
 ctrlc = "3"
 # HTTP/1.1 serving and SSE streaming for `mantle serve` (ADR-027).
@@ -38,10 +36,13 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "sync", "signal", "time"] }
 futures-core = "0.3"
 
-# Terminal mode and poll for Esc stopping a reply; already in the tree through
-# rustyline, so no new crate is built.
+# Terminal mode and poll for Esc stopping a reply and prompt editing.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Line editing fallback on non-Unix platforms.
+[target.'cfg(not(unix))'.dependencies]
+rustyline = "19"
 
 [dev-dependencies]
 mantle-testkit = { path = "../testkit" }

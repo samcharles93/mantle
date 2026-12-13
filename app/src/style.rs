@@ -366,6 +366,12 @@ pub fn notice(text: &str) {
     emit(&format!("{DIM}{text}{RESET}"), text);
 }
 
+/// Prints a pre-styled notice on a colour terminal, or `plain` otherwise,
+/// unless `--quiet`.
+pub fn styled_notice(styled: &str, plain: &str) {
+    emit(styled, plain);
+}
+
 /// Prints a warning to stderr in dim amber, unless `--quiet`.
 pub fn warning(text: &str) {
     emit(

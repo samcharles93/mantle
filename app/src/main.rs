@@ -7,6 +7,7 @@
 
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
@@ -39,6 +40,7 @@ mod pack;
 mod paths;
 mod probe;
 mod probe_kl;
+mod prompt;
 mod quantize;
 mod serve;
 mod show;
@@ -335,8 +337,13 @@ struct RunArgs {
     #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda"], help_heading = ADVANCED)]
     backend: String,
 
-    /// KV cache precision; CUDA treats f32 as f16
-    #[arg(long = "cache-type", default_value = "f32", value_parser = ["f32", "f16", "q8"], help_heading = ADVANCED)]
+    /// KV cache precision; CUDA treats f32 as f16 (also `-ct`)
+    #[arg(
+        long = "cache-type",
+        default_value = "f32",
+        value_parser = ["f32", "f16", "q8"],
+        help_heading = ADVANCED
+    )]
     cache_type: String,
 
     /// Print where the weights and KV cache go, and how much memory each takes
@@ -440,9 +447,45 @@ impl<T: Borrow<Tokenizer>> GenEncoder for TokenizerDecoder<T> {
     }
 }
 
+/// Rewrites single-dash multi-letter aliases that clap would otherwise parse
+/// as a short-flag cluster (e.g. `-ct` would parse as `-c t`). Stops at `--`
+/// so positional arguments after the separator are untouched.
+fn normalize_args<I, T>(args: I) -> Vec<OsString>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let mut out = Vec::new();
+    let mut after_sep = false;
+    for arg in args {
+        let arg = arg.into();
+        if after_sep {
+            out.push(arg);
+            continue;
+        }
+        if arg == "--" {
+            after_sep = true;
+            out.push(arg);
+            continue;
+        }
+        if let Some(s) = arg.to_str() {
+            if s == "-ct" {
+                out.push(OsString::from("--cache-type"));
+                continue;
+            }
+            if let Some(rest) = s.strip_prefix("-ct=") {
+                out.push(OsString::from(format!("--cache-type={rest}")));
+                continue;
+            }
+        }
+        out.push(arg);
+    }
+    out
+}
+
 fn main() {
     mantle_kernels::parallel::init();
-    let matches = match Cli::command().try_get_matches() {
+    let matches = match Cli::command().try_get_matches_from(normalize_args(std::env::args_os())) {
         Ok(matches) => matches,
         Err(err) => unknown_command_hint(err),
     };
@@ -1104,13 +1147,17 @@ enum CudaLoadError {
     /// The model architecture or layer features have no device path.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     Unsupported(String),
-    /// Binary built without CUDA, no GPU/driver, VRAM exhausted, or load error.
+    /// Shared container/model loading failed before any CUDA device work.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    Load(Box<dyn std::error::Error>),
+    /// Binary built without CUDA, no GPU/driver, VRAM exhausted, or CUDA failure.
     Failed(Box<dyn std::error::Error>),
 }
 
 /// Decides whether a CUDA load failure falls back to the CPU or is an error.
 ///
-/// `Unsupported` always falls back (ADR-015). `Failed` falls back under `auto`
+/// `Unsupported` always falls back (ADR-015). `Load` always errors because CPU
+/// loading runs the same container validation. `Failed` falls back under `auto`
 /// and is an error under `cuda`.
 fn resolve_cuda_fallback(
     backend: &str,
@@ -1122,6 +1169,7 @@ fn resolve_cuda_fallback(
         CudaLoadError::Unsupported(reason) => {
             Ok(Some(format!("backend {label}: using CPU ({reason})")))
         }
+        CudaLoadError::Load(error) => Err(error),
         CudaLoadError::Failed(error) if backend == "cuda" => Err(error),
         CudaLoadError::Failed(error) => Ok(Some(match cuda_built {
             true => format!("backend {label}: using CPU ({error})"),
@@ -1230,6 +1278,7 @@ fn load_cuda(
     match DeviceModel::load_from_file(cuda, container, &label, &options) {
         Ok(device) => Ok(Engine::Cuda(Box::new(device))),
         Err(DeviceError::Unsupported(reason)) => Err(CudaLoadError::Unsupported(reason)),
+        Err(DeviceError::Load(err)) => Err(CudaLoadError::Load(Box::new(err))),
         Err(err) => Err(CudaLoadError::Failed(Box::new(err))),
     }
 }
@@ -1596,7 +1645,7 @@ mod tests {
         let mut full = vec!["mantle", "run"];
         full.extend_from_slice(argv);
         let matches = Cli::command()
-            .try_get_matches_from(full)
+            .try_get_matches_from(normalize_args(full))
             .unwrap_or_else(|err| panic!("parse {argv:?}: {err}"));
         match Commands::from_arg_matches(&matches).expect("args") {
             Commands::Run(args) => *args,
@@ -2020,6 +2069,15 @@ mod tests {
         .expect("and warns");
         assert!(notice.contains("no CUDA"), "{notice}");
         assert!(notice.contains("just build-cuda"), "{notice}");
+
+        // Shared container load errors never retry on CPU under `auto`.
+        let err = resolve_cuda_fallback(
+            "auto",
+            true,
+            CudaLoadError::Load("unsupported: this model has no MTP head".into()),
+        )
+        .expect_err("shared load errors must not fall back to CPU");
+        assert!(err.to_string().contains("no MTP head"), "{err}");
     }
 
     #[test]
@@ -2027,6 +2085,63 @@ mod tests {
         assert!(matches!(kv_dtype("f32"), KvDtype::F32));
         assert!(matches!(kv_dtype("f16"), KvDtype::F16));
         assert!(matches!(kv_dtype("q8"), KvDtype::Q8));
+    }
+
+    #[test]
+    fn cache_type_takes_single_dash_ct_alias() {
+        for flag in ["-ct", "--cache-type"] {
+            assert_eq!(parse_run(&[flag, "q8"]).cache_type, "q8", "{flag}");
+        }
+        for flag in ["-ct=q8", "--cache-type=q8"] {
+            assert_eq!(parse_run(&[flag]).cache_type, "q8", "{flag}");
+        }
+        assert!(
+            Cli::command()
+                .try_get_matches_from(normalize_args(["mantle", "run", "--ct", "q8"]))
+                .is_err()
+        );
+        let combined = parse_run(&["-c", "4096", "-ct", "q8"]);
+        assert_eq!(combined.max_context, Some(4096));
+        assert_eq!(combined.cache_type, "q8");
+
+        let sep = parse_run(&["m.mcf", "--", "-ct"]);
+        assert_eq!(sep.cache_type, "f32");
+        assert_eq!(sep.prompt_pos.as_deref(), Some("-ct"));
+
+        let serve_matches = Cli::command()
+            .try_get_matches_from(normalize_args(["mantle", "serve", "-ct", "q8"]))
+            .expect("serve -ct q8");
+        match Commands::from_arg_matches(&serve_matches).expect("serve args") {
+            Commands::Serve(args) => assert_eq!(args.cache_type.as_deref(), Some("q8")),
+            other => panic!("expected serve, got {other:?}"),
+        }
+
+        let bench_matches = Cli::command()
+            .try_get_matches_from(normalize_args([
+                "mantle",
+                "benchmark",
+                "m.mcf",
+                "-ct",
+                "q8",
+            ]))
+            .expect("benchmark -ct q8");
+        match Commands::from_arg_matches(&bench_matches).expect("benchmark args") {
+            Commands::Benchmark(args) => assert_eq!(args.cache_type, "q8"),
+            other => panic!("expected benchmark, got {other:?}"),
+        }
+
+        let trace_matches = Cli::command()
+            .try_get_matches_from(normalize_args([
+                "mantle", "trace", "m.mcf", "hi", "-ct", "q8",
+            ]))
+            .expect("trace -ct q8");
+        let sub = trace_matches
+            .subcommand_matches("trace")
+            .expect("trace matches");
+        assert_eq!(
+            sub.get_one::<String>("cache_type").map(String::as_str),
+            Some("q8")
+        );
     }
 
     #[test]

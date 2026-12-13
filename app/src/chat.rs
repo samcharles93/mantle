@@ -241,22 +241,57 @@ fn parse_command(line: &str) -> Option<Command<'_>> {
     })
 }
 
-const HELP: &str = "\
-/model [name]   switch model, keeping the conversation
-/retry          answer the last message again
-/system [text]  set the system message, or clear it
-/tools [list]   show or set built-in tools (`on`, `off`, or `read,grep,find,ls`)
-/clear          start a new conversation
-/save [file]    save the conversation to a file
-/exit           leave (Ctrl-D, or Ctrl-C twice, also works)
-Esc or Ctrl-C stops a reply. While it streams, type below it; Enter sends
-your message when the reply ends. End a line with \\ to continue it on the next.";
+const HELP_COL_WIDTH: usize = 20;
+
+const HELP_COMMANDS: &[(&str, Option<&str>, &str)] = &[
+    ("/model", Some("name"), "load a different model"),
+    ("/retry", None, "retry the last agent response"),
+    ("/system", Some("text"), "set the system message"),
+    (
+        "/tools",
+        Some("list"),
+        "built-in tools (`on`, `off`, or `read, grep, find, ls`)",
+    ),
+    ("/clear", None, "start a new conversation"),
+    ("/save", Some("file"), "save the conversation to a file"),
+];
+
+const HELP_KEYS: &[(&str, &str)] = &[
+    ("Esc or Ctrl-C", "stop the response"),
+    ("Enter", "send a message"),
+    ("Shift-Enter", "multi-line messages"),
+    ("Ctrl-D / Ctrl-C", "exit"),
+];
+
+fn render_help(colour: bool) -> String {
+    let mut lines = Vec::with_capacity(HELP_COMMANDS.len() + HELP_KEYS.len() + 1);
+    for &(cmd, param, desc) in HELP_COMMANDS {
+        let plain_len = cmd.len() + param.map_or(0, |p| p.len() + 3);
+        let pad = HELP_COL_WIDTH.saturating_sub(plain_len);
+        let left = match (colour, param) {
+            (true, Some(p)) => format!("\x1b[1;33m{cmd}\x1b[0m \x1b[33m[{p}]\x1b[0m"),
+            (true, None) => format!("\x1b[1;33m{cmd}\x1b[0m"),
+            (false, Some(p)) => format!("{cmd} [{p}]"),
+            (false, None) => cmd.to_string(),
+        };
+        lines.push(format!("{left}{:pad$}{desc}", ""));
+    }
+    lines.push(String::new());
+    for &(key, desc) in HELP_KEYS {
+        let pad = HELP_COL_WIDTH.saturating_sub(key.len());
+        lines.push(format!("{key}{:pad$}{desc}", ""));
+    }
+    lines.join("\n")
+}
 
 /// One line of input.
+#[derive(Debug, PartialEq, Eq)]
 pub enum Input {
     Line(String),
-    /// Ctrl-C at the prompt: drop the line.
-    Interrupted,
+    /// Ctrl-C at the prompt: `had_text` is true when non-empty input was cleared.
+    Interrupted {
+        had_text: bool,
+    },
     /// Ctrl-D: leave.
     End,
 }
@@ -268,41 +303,23 @@ pub trait Lines {
     fn remember(&mut self, _line: &str) {}
 }
 
-/// Line editing and history through rustyline.
-struct Editor {
-    editor: rustyline::DefaultEditor,
-    history: Option<PathBuf>,
-}
+/// Line editing and history.
+struct Editor(crate::prompt::PromptEditor);
 
 impl Editor {
     fn new() -> Result<Self, String> {
-        let mut editor = rustyline::DefaultEditor::new().map_err(|err| err.to_string())?;
         let history = state_dir().map(|dir| dir.join("history"));
-        if let Some(path) = &history {
-            let _ = editor.load_history(path);
-        }
-        Ok(Self { editor, history })
+        Ok(Self(crate::prompt::PromptEditor::new(history)?))
     }
 }
 
 impl Lines for Editor {
     fn read(&mut self, prompt: &str, initial: &str) -> Input {
-        use rustyline::error::ReadlineError;
-        match self.editor.readline_with_initial(prompt, (initial, "")) {
-            Ok(line) => Input::Line(line),
-            Err(ReadlineError::Interrupted) => Input::Interrupted,
-            Err(_) => Input::End,
-        }
+        self.0.read(prompt, initial)
     }
 
     fn remember(&mut self, line: &str) {
-        let _ = self.editor.add_history_entry(line);
-        if let Some(path) = &self.history {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = self.editor.save_history(path);
-        }
+        self.0.remember(line);
     }
 }
 
@@ -325,7 +342,12 @@ fn read_message(lines: &mut dyn Lines, initial: &str) -> Input {
                     return Input::Line(message);
                 }
             },
-            other => return other,
+            Input::Interrupted { had_text } => {
+                return Input::Interrupted {
+                    had_text: had_text || !message.is_empty(),
+                };
+            }
+            Input::End => return Input::End,
         }
     }
 }
@@ -407,8 +429,8 @@ fn apply_tools_command(raw: &str, cli: &RunArgs, agent: &mut AgentConfig) -> Res
     Ok(agent.enabled())
 }
 
-/// A second Ctrl-C at the prompt within this long leaves.
-const QUIT_WINDOW: std::time::Duration = std::time::Duration::from_millis(800);
+/// A second Ctrl-C at an empty prompt within this long leaves.
+const QUIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What the prompt's first line shows from the last reply.
 struct LastReply {
@@ -531,6 +553,7 @@ fn converse_loaded(
     let mut draft = String::new();
     let mut last: Option<LastReply> = None;
     let mut interrupted: Option<std::time::Instant> = None;
+    let mut show_header = true;
     loop {
         let typed = keys::take();
         if CANCEL.swap(false, Ordering::SeqCst) {
@@ -553,7 +576,10 @@ fn converse_loaded(
                 draft = typed.draft;
             }
         }
-        style::notice(&prompt_header(&local_clock(), last.as_ref()));
+        if show_header {
+            style::notice(&prompt_header(&local_clock(), last.as_ref()));
+            show_header = false;
+        }
         let line = match queued.pop_front() {
             Some(line) => {
                 println!("> {line}");
@@ -561,7 +587,11 @@ fn converse_loaded(
             }
             None => match read_message(lines, &std::mem::take(&mut draft)) {
                 Input::Line(line) => line,
-                Input::Interrupted => {
+                Input::Interrupted { had_text } => {
+                    if had_text {
+                        interrupted = None;
+                        continue;
+                    }
                     if interrupted.is_some_and(|at| at.elapsed() < QUIT_WINDOW) {
                         break;
                     }
@@ -575,12 +605,13 @@ fn converse_loaded(
         if line.trim().is_empty() {
             continue;
         }
+        interrupted = None;
         lines.remember(&line);
         let mut retry = false;
         let mut saved_snapshot: Option<(Vec<Message>, bool)> = None;
         if let Some(command) = parse_command(&line) {
             match command {
-                Command::Help => style::notice(HELP),
+                Command::Help => style::styled_notice(&render_help(true), &render_help(false)),
                 Command::Exit => break,
                 Command::Clear => {
                     messages.retain(|m| m.role.eq_ignore_ascii_case("system"));
@@ -591,6 +622,7 @@ fn converse_loaded(
                         loaded.turns.reset();
                     }
                     style::notice("new conversation");
+                    show_header = true;
                 }
                 Command::System(text) => {
                     messages.retain(|m| !m.role.eq_ignore_ascii_case("system"));
@@ -655,6 +687,7 @@ fn converse_loaded(
                                 Ok(next) => {
                                     style::notice(&banner(&next, &agent));
                                     loaded = Some(next);
+                                    show_header = true;
                                 }
                                 Err(err) => {
                                     style::warning(&format!("could not load it: {err}"));
@@ -701,6 +734,7 @@ fn converse_loaded(
             style::warning("no model loaded; /model to pick one");
             continue;
         };
+        show_header = true;
         match agent::run_turn(
             active,
             &mut messages,
@@ -820,6 +854,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn help_renders_plain_and_styled_with_aligned_columns() {
+        let plain = render_help(false);
+        assert!(!plain.contains('\x1b'));
+        let expected_plain = "\
+/model [name]       load a different model
+/retry              retry the last agent response
+/system [text]      set the system message
+/tools [list]       built-in tools (`on`, `off`, or `read, grep, find, ls`)
+/clear              start a new conversation
+/save [file]        save the conversation to a file
+
+Esc or Ctrl-C       stop the response
+Enter               send a message
+Shift-Enter         multi-line messages
+Ctrl-D / Ctrl-C     exit";
+        assert_eq!(plain, expected_plain);
+
+        let styled = render_help(true);
+        let styled_lines: Vec<&str> = styled.lines().collect();
+        assert_eq!(
+            styled_lines[0],
+            "\x1b[1;33m/model\x1b[0m \x1b[33m[name]\x1b[0m       load a different model"
+        );
+        assert_eq!(
+            styled_lines[1],
+            "\x1b[1;33m/retry\x1b[0m              retry the last agent response"
+        );
+    }
+
+    #[test]
     fn commands_are_read_with_their_argument() {
         assert_eq!(parse_command("/?"), Some(Command::Help));
         assert_eq!(parse_command("/help"), Some(Command::Help));
@@ -894,6 +958,50 @@ mod tests {
                 false => Input::Line(self.0.remove(0).to_string()),
             }
         }
+    }
+
+    #[test]
+    fn ctrl_c_clears_draft_first_and_exits_on_two_empty_presses() {
+        use std::collections::VecDeque;
+
+        use crate::agent::tests::{ScriptedStep, mock_loaded_steps};
+
+        struct Inputs(VecDeque<Input>);
+        impl Lines for Inputs {
+            fn read(&mut self, _prompt: &str, _initial: &str) -> Input {
+                self.0.pop_front().unwrap_or(Input::End)
+            }
+        }
+
+        let (loaded, _) = mock_loaded_steps(vec![ScriptedStep::ok("unused")]);
+        let cli = crate::turn::tests::run_args(&["-q"]);
+        let mut inputs = Inputs(VecDeque::from([
+            Input::Interrupted { had_text: true },
+            Input::Interrupted { had_text: false },
+            Input::Interrupted { had_text: false },
+            Input::Line("should not be reached".to_string()),
+        ]));
+        converse_loaded(
+            &mut inputs,
+            loaded,
+            &cli,
+            &config::Config::default(),
+            1,
+            (None, Vec::new()),
+            MediaInput::default(),
+            AgentConfig {
+                tools: ToolSet::none(),
+                workdir: std::env::temp_dir(),
+                max_turns: 4,
+                confirm: false,
+            },
+        )
+        .expect("converse");
+        assert_eq!(
+            inputs.0.len(),
+            1,
+            "second empty Ctrl-C within QUIT_WINDOW exits before reading the trailing line"
+        );
     }
 
     #[test]

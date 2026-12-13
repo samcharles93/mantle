@@ -65,8 +65,12 @@ pub struct BenchmarkArgs {
     #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda"])]
     pub backend: String,
 
-    /// KV cache precision; CUDA treats f32 as f16
-    #[arg(long = "cache-type", default_value = "f32", value_parser = ["f32", "f16", "q8"])]
+    /// KV cache precision; CUDA treats f32 as f16 (also `-ct`)
+    #[arg(
+        long = "cache-type",
+        default_value = "f32",
+        value_parser = ["f32", "f16", "q8"]
+    )]
     pub cache_type: String,
 
     /// Prompt text for benchmarking

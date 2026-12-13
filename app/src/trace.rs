@@ -53,8 +53,12 @@ pub struct TraceArgs {
     #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda"])]
     backend: String,
 
-    /// KV cache precision
-    #[arg(long = "cache-type", default_value = "f32", value_parser = ["f32", "f16", "q8"])]
+    /// KV cache precision (also `-ct`)
+    #[arg(
+        long = "cache-type",
+        default_value = "f32",
+        value_parser = ["f32", "f16", "q8"]
+    )]
     cache_type: String,
 
     /// Override the tokenizer.json path

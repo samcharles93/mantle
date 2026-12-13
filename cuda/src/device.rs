@@ -4021,16 +4021,26 @@ impl DeviceModel {
         // MTP is strictly opt-in via `options.mtp`; never infer it from container contents.
         if !options.mtp {
             instance.inkling_mtp = None;
+            instance.qwen4_mtp = None;
         }
         let mtp_draft_tokens = if options.mtp {
-            if !is_looped {
-                return Err(unsupported(
-                    "mtp speculative decoding requires the inkling2_loop architecture",
-                ));
-            }
-            let mtp_weights = instance.inkling_mtp.as_deref().ok_or_else(|| {
-                unsupported("mtp requested, but container has no loaded inkling MTP weights")
-            })?;
+            let mtp_weights = match (
+                instance.inkling_mtp.as_deref(),
+                instance.qwen4_mtp.as_deref(),
+            ) {
+                (Some(w), _) => {
+                    if !is_looped {
+                        return Err(unsupported("this MTP head requires a looped decoder"));
+                    }
+                    w
+                }
+                (None, Some(_)) => {
+                    return Err(unsupported(
+                        "CUDA MTP decoding is not implemented for this model's MTP head",
+                    ));
+                }
+                (None, None) => return Err(unsupported("this model has no MTP head")),
+            };
             mtp::validate_mtp_weights(mtp_weights)?;
             let layers_n = instance.layers.len();
             let loop_layers = instance
