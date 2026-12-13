@@ -1973,7 +1973,7 @@ fn cuda_sync_free_mtp_matches_plain_greedy_and_runs_stochastic() {
     use mantle_decoding::sampler::{Sampler, SamplerConfig};
     use mantle_engine::generate::{Decoder, Generator};
     use mantle_engine::runtime::{
-        TapDrafterLayerWeights, TapDrafterMarkovWeights, TapDrafterWeights, MtpConfig,
+        MtpConfig, TapDrafterLayerWeights, TapDrafterMarkovWeights, TapDrafterWeights,
     };
 
     struct NoopDecoder;

@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use mantle_engine::runtime::{TapDrafterLayerWeights, TapDrafterWeights, MtpConfig, Weight};
+use mantle_engine::runtime::{MtpConfig, TapDrafterLayerWeights, TapDrafterWeights, Weight};
 
 use super::looped::copy_d2d;
 use super::prefill::{Gemm, GemmScratch};

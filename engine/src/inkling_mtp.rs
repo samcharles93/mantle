@@ -30,7 +30,7 @@ use crate::generate::{
 use crate::inkling::{InklingModel, InklingTaps, PREFILL_CHUNK};
 use crate::kv::{AttnCache, KvDtype};
 use crate::prefill::project_batch;
-use crate::runtime::{TapDrafterWeights, Instance, MtpConfig, Weight};
+use crate::runtime::{Instance, MtpConfig, TapDrafterWeights, Weight};
 
 /// Resolves the number of draft tokens per speculative round (excluding the
 /// anchor) from the MTP config's `block_size` and an optional caller override.
@@ -973,7 +973,7 @@ mod tests {
     use super::*;
     use crate::generate::{Decoder, Generator};
     use crate::model::Mat;
-    use crate::runtime::{TapDrafterLayerWeights, TapDrafterMarkovWeights, LoadedVec};
+    use crate::runtime::{LoadedVec, TapDrafterLayerWeights, TapDrafterMarkovWeights};
     use mantle_decoding::sampler::{Sampler, SamplerConfig};
     use mcf::DType;
     use std::path::PathBuf;

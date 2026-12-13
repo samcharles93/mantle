@@ -1304,7 +1304,8 @@ impl Model {
             instance, scratch, ..
         } = self;
         let layer = &instance.layers[index];
-        let (Some(ple), Some(per_layer)) = (&layer.per_layer_input, &instance.per_layer_inputs) else {
+        let (Some(ple), Some(per_layer)) = (&layer.per_layer_input, &instance.per_layer_inputs)
+        else {
             return Ok(());
         };
         let hidden = instance.config.embedding_length;
