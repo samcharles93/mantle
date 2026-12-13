@@ -308,9 +308,12 @@ impl DeviceModel {
             .split_last()
             .ok_or_else(|| shape("prefill", "no tokens to prefill"))?;
         // Intermediate positions skip the logits download, like the reference's
-        // device-greedy stepping.
+        // device-greedy stepping. Each still feeds its taps to an active
+        // drafter, which accepts positions only in order.
         for &token in head {
+            let start_pos = self.pos;
             self.run_core(token, None)?;
+            self.inject_mtp_taps_if_active(start_pos, 1)?;
         }
         let logits = self.forward_token(*last)?;
         self.prefill_stats = PrefillStats {

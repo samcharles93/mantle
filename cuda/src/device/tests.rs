@@ -2161,6 +2161,22 @@ fn cuda_sync_free_mtp_matches_plain_greedy_and_runs_stochastic() {
     assert_eq!(stoch_out.len(), prompt.len() + 16);
     assert!(stoch_stats.spec_rounds > 0);
     assert!(stoch_stats.spec_drafted > 0);
+
+    // A prompt that falls back to token-by-token prefill must still hand the
+    // drafter every position, or the first speculative round finds it behind.
+    mtp_gen.reset();
+    mtp_gen.set_sampler(greedy_sampler());
+    mtp_gen.model_mut().inject_batch_alloc_failure(true);
+    let (fallback_out, fallback_stats) = mtp_gen.run(&prompt, 16, None).expect("mtp fallback");
+    assert!(
+        !mtp_gen.model().last_prefill().batched,
+        "the failed batch allocation forced the token-by-token prefill"
+    );
+    assert!(fallback_stats.spec_rounds > 0);
+    assert_eq!(
+        fallback_out, plain_out,
+        "MTP greedy after a token-by-token prefill must match plain greedy"
+    );
 }
 
 /// A head padded past the tokenizer's vocabulary returns only the real
