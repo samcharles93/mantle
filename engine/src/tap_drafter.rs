@@ -793,7 +793,7 @@ impl VisitTaps {
             .is_some_and(|&slot| slot != usize::MAX)
     }
 
-    fn ensure_capacity(&mut self, rows: usize) {
+    pub(crate) fn ensure_capacity(&mut self, rows: usize) {
         if rows <= self.capacity || self.visit_ids.is_empty() {
             return;
         }
@@ -802,11 +802,11 @@ impl VisitTaps {
             .resize(self.visit_ids.len() * self.capacity * self.hidden, 0.0);
     }
 
-    fn reset_rows(&mut self) {
+    pub(crate) fn reset_rows(&mut self) {
         self.rows = 0;
     }
 
-    fn record_row(&mut self, exec_visit: usize, row: usize, x: &[f32]) {
+    pub(crate) fn record_row(&mut self, exec_visit: usize, row: usize, x: &[f32]) {
         let Some(&slot) = self.slots.get(exec_visit) else {
             return;
         };
@@ -820,7 +820,7 @@ impl VisitTaps {
         }
     }
 
-    fn record_batch(&mut self, exec_visit: usize, n: usize, x_seq: &[f32]) {
+    pub(crate) fn record_batch(&mut self, exec_visit: usize, n: usize, x_seq: &[f32]) {
         let Some(&slot) = self.slots.get(exec_visit) else {
             return;
         };
@@ -846,6 +846,7 @@ impl VisitTaps {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::inkling::InklingModel;
     use crate::model::Mat;
     use crate::runtime::{LoadedVec, TapDrafterLayerWeights, TapDrafterMarkovWeights};
     use mcf::DType;

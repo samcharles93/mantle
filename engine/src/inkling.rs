@@ -2816,7 +2816,7 @@ impl SpeculativeDraft for InklingMtpModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::generate::{Decoder, Generator, Model as _};
+    use crate::generate::{Decoder, Generator};
     use crate::tap_drafter::tests::{load_tiny_instance, synthetic_mtp_weights};
     use mantle_decoding::sampler::{Sampler, SamplerConfig};
     use std::path::PathBuf;
