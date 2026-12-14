@@ -203,7 +203,6 @@ impl DeviceModel {
             && matches!(self.head_input, DeviceHeadInput::Norm(_))
             && self.looped.is_none()
             && self.per_layer.is_none()
-            && !self.kv.iter().flatten().any(|k| k.ring)
             && self.prefill_gate(2).is_none()
     }
 
@@ -2513,6 +2512,13 @@ fn run_attention_batch(
         _ => v,
     };
 
+    let sparse_qsa = attention.qsa_indexer.as_deref().and_then(|qsa| {
+        let keep = qsa.budget / qsa.compress_ratio;
+        let last_pos = start_pos + n - 1;
+        let complete_last = (last_pos + 1) / qsa.compress_ratio;
+        (complete_last > keep).then_some(qsa)
+    });
+
     if let CudaBatchTarget::Decode { seqs } = target {
         for (row, seq) in seqs.iter_mut().enumerate() {
             let seq_cache = seq.kv[layer]
@@ -2530,17 +2536,7 @@ fn run_attention_batch(
                 (q_normed, k_normed, v, attn),
             )?;
         }
-        return Ok(());
-    }
-
-    let sparse_qsa = attention.qsa_indexer.as_deref().and_then(|qsa| {
-        let keep = qsa.budget / qsa.compress_ratio;
-        let last_pos = start_pos + n - 1;
-        let complete_last = (last_pos + 1) / qsa.compress_ratio;
-        (complete_last > keep).then_some(qsa)
-    });
-
-    if let Some(qsa) = sparse_qsa {
+    } else if let Some(qsa) = sparse_qsa {
         if cache.ring || start_pos + n > cache.cache_len {
             return Err(unsupported(format!(
                 "QSA sparse selection past KV cache length {} at pos {}",

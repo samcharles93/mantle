@@ -31,6 +31,13 @@ use crate::{
     build_sampler_config, config, cpu_only, fit, kv_dtype, prepare_model_verified, verify,
 };
 
+/// Backend driver for continuous batching in `mantle serve`.
+pub(crate) enum BatchDriver<'a> {
+    Cpu(&'a mut mantle_engine::forward::Model),
+    #[cfg(feature = "cuda")]
+    Cuda(&'a mut mantle_cuda::DeviceModel),
+}
+
 /// What a model driver needs beyond [`GenModel`] to run a turn.
 pub(crate) trait Backend: GenModel {
     /// The context length the caches were sized for.
@@ -39,8 +46,8 @@ pub(crate) trait Backend: GenModel {
     fn media_instance(&self) -> Option<&Instance> {
         None
     }
-    /// The underlying dense model when this backend supports continuous batching.
-    fn dense_model_mut(&mut self) -> Option<&mut mantle_engine::forward::Model> {
+    /// The underlying driver when this backend supports continuous batching.
+    fn batch_driver_mut(&mut self) -> Option<BatchDriver<'_>> {
         None
     }
 }
@@ -54,8 +61,8 @@ impl Backend for Runner {
         Some(self.instance())
     }
 
-    fn dense_model_mut(&mut self) -> Option<&mut mantle_engine::forward::Model> {
-        self.dense_mut()
+    fn batch_driver_mut(&mut self) -> Option<BatchDriver<'_>> {
+        self.dense_mut().map(BatchDriver::Cpu)
     }
 }
 
@@ -83,6 +90,10 @@ impl Backend for InklingMtpModel {
 impl Backend for mantle_cuda::DeviceModel {
     fn context_limit(&self) -> usize {
         mantle_cuda::DeviceModel::max_context(self)
+    }
+
+    fn batch_driver_mut(&mut self) -> Option<BatchDriver<'_>> {
+        Some(BatchDriver::Cuda(self))
     }
 }
 
@@ -166,7 +177,7 @@ pub(crate) trait Turns {
     fn reset(&mut self);
     fn context_limit(&self) -> usize;
     fn prefill_fallback(&self) -> Option<String>;
-    fn dense_model_mut(&mut self) -> Option<&mut mantle_engine::forward::Model> {
+    fn batch_driver_mut(&mut self) -> Option<BatchDriver<'_>> {
         None
     }
 }
@@ -175,9 +186,25 @@ type Codec = TokenizerDecoder<Arc<Tokenizer>>;
 
 /// A session plus the tokenizer, which the media path needs to encode the
 /// whole prompt.
-struct Live<M> {
+pub(crate) struct Live<M> {
     session: Session<M, Codec>,
     tokenizer: Arc<Tokenizer>,
+}
+
+impl<M: Backend> Live<M> {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        model: M,
+        sampler: Sampler,
+        codec: Codec,
+        stop_tokens: Vec<i32>,
+        tokenizer: Arc<Tokenizer>,
+    ) -> Self {
+        Self {
+            session: Session::new(model, sampler, codec, stop_tokens),
+            tokenizer,
+        }
+    }
 }
 
 impl<M: Backend> Turns for Live<M> {
@@ -271,8 +298,8 @@ impl<M: Backend> Turns for Live<M> {
             .filter(|reason| !reason.is_empty())
     }
 
-    fn dense_model_mut(&mut self) -> Option<&mut mantle_engine::forward::Model> {
-        self.session.model_mut().dense_model_mut()
+    fn batch_driver_mut(&mut self) -> Option<BatchDriver<'_>> {
+        self.session.model_mut().batch_driver_mut()
     }
 }
 

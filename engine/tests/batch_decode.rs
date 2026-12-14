@@ -21,10 +21,8 @@ fn max_rel_diff(got: &[f32], want: &[f32]) -> f32 {
     mantle_testkit::max_abs_diff_checked(got, want, "logits") / scale
 }
 
-#[test]
-fn continuous_batching_staggered_sequences_match_single_sequence_runs() {
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../oracle/minicpm5_moe/tiny-model/tiny.mcf");
+fn assert_staggered_batch_parity(fixture: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture);
 
     let prompts = vec![
         vec![2, 3, 4, 5, 6],
@@ -97,4 +95,14 @@ fn continuous_batching_staggered_sequences_match_single_sequence_runs() {
             "sequence {i} final logits relative diff {rel} exceeded 1e-4"
         );
     }
+}
+
+#[test]
+fn continuous_batching_staggered_sequences_match_single_sequence_runs() {
+    assert_staggered_batch_parity("../oracle/minicpm5_moe/tiny-model/tiny.mcf");
+}
+
+#[test]
+fn continuous_batching_hybrid_shortconv_moe_matches_single_sequence_runs() {
+    assert_staggered_batch_parity("../oracle/lfm2_moe/tiny-model/tiny.mcf");
 }

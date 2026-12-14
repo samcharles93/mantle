@@ -341,19 +341,102 @@ struct AttnParams {
 
 const MAX_CPU_CHECKPOINTS: usize = 2;
 
-struct CpuCheckpoint {
-    pos: usize,
-    short_conv: Vec<(usize, Vec<f32>)>,
+pub(crate) struct CpuCheckpoint {
+    pub(crate) pos: usize,
+    pub(crate) short_conv: Vec<(usize, Vec<f32>)>,
     delta_net: Vec<(usize, Vec<f32>, Vec<f32>)>,
     mamba: Vec<(usize, Vec<f32>, Vec<f32>)>,
     ngram_embed: Vec<(usize, Vec<i64>, Vec<f32>)>,
     qsa_tail: Vec<(usize, Vec<f32>)>,
-    ring_kv: Vec<(usize, AttnCache)>,
+    pub(crate) ring_kv: Vec<(usize, AttnCache)>,
+}
+
+impl CpuCheckpoint {
+    /// Allocate a zero-initialized checkpoint for `instance` without touching
+    /// live layer state (excluding `ring_kv`, which `SequenceState` owns in
+    /// `caches`).
+    pub(crate) fn zeroed_for(instance: &Instance) -> Self {
+        let mut short_conv = Vec::new();
+        let mut delta_net = Vec::new();
+        let mut mamba = Vec::new();
+        let mut ngram_embed = Vec::new();
+        let mut qsa_tail = Vec::new();
+
+        for (i, layer) in instance.layers.iter().enumerate() {
+            if let Some(conv) = &layer.short_conv {
+                short_conv.push((i, vec![0.0; conv.state.len()]));
+            }
+            if let Some(delta) = &layer.delta_net {
+                delta_net.push((
+                    i,
+                    vec![0.0; delta.conv_state.len()],
+                    vec![0.0; delta.recurrent_state.len()],
+                ));
+            }
+            if let Some(m) = &layer.mamba {
+                mamba.push((
+                    i,
+                    vec![0.0; m.conv_state.len()],
+                    vec![0.0; m.ssm_state.len()],
+                ));
+            }
+            if let Some(ngram) = &layer.ngram_embed {
+                ngram_embed.push((
+                    i,
+                    vec![0; ngram.history.len()],
+                    vec![0.0; ngram.conv_state.len()],
+                ));
+            }
+            if let Some(indexer) = &layer.qsa_indexer {
+                qsa_tail.push((i, vec![0.0; indexer.tail.len()]));
+            }
+        }
+
+        Self {
+            pos: 0,
+            short_conv,
+            delta_net,
+            mamba,
+            ngram_embed,
+            qsa_tail,
+            ring_kv: Vec::new(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.pos = 0;
+        for (_, state) in &mut self.short_conv {
+            state.fill(0.0);
+        }
+        for (_, conv, rec) in &mut self.delta_net {
+            conv.fill(0.0);
+            rec.fill(0.0);
+        }
+        for (_, conv, ssm) in &mut self.mamba {
+            conv.fill(0.0);
+            ssm.fill(0.0);
+        }
+        for (_, history, conv) in &mut self.ngram_embed {
+            history.fill(0);
+            conv.fill(0.0);
+        }
+        for (_, tail) in &mut self.qsa_tail {
+            tail.fill(0.0);
+        }
+        self.ring_kv.clear();
+    }
+
+    pub(crate) fn short_conv_state_mut(&mut self, layer: usize) -> Option<&mut [f32]> {
+        self.short_conv
+            .iter_mut()
+            .find(|(idx, _)| *idx == layer)
+            .map(|(_, state)| state.as_mut_slice())
+    }
 }
 
 /// Copy a snapshot's recurrent and ring-KV state back into `layers` and
 /// return the position it was taken at.
-fn restore_layers(layers: &mut [Layer], ckpt: &CpuCheckpoint) -> usize {
+pub(crate) fn restore_layers(layers: &mut [Layer], ckpt: &CpuCheckpoint) -> usize {
     let pos = ckpt.pos;
 
     for (i, state) in &ckpt.short_conv {
@@ -601,7 +684,7 @@ impl Model {
     }
 
     /// Copy the recurrent and ring-KV state at the current position.
-    fn snapshot(&self) -> CpuCheckpoint {
+    pub(crate) fn snapshot(&self) -> CpuCheckpoint {
         let mut short_conv = Vec::new();
         let mut delta_net = Vec::new();
         let mut mamba = Vec::new();

@@ -41,8 +41,8 @@ use crate::batch_decode::SequenceState;
 use crate::forward::{
     ForwardConfig, ForwardError, Model, STREAMS_REFUSED, Scratch, add_residual,
     apply_attn_output_gate, apply_rope_checked, build_attn_ctx, bytes_as_f32, embed_row,
-    finish_logits, head_norm, matvec, quant_mat_for_batch, residual_scale, scale_embeddings,
-    shape_error,
+    finish_logits, head_norm, matvec, quant_mat_for_batch, residual_scale, restore_layers,
+    scale_embeddings, shape_error,
 };
 use crate::kv::AttnCache;
 use crate::model::Mat;
@@ -731,7 +731,10 @@ pub(crate) fn forward_tokens(
         model.pos += tokens.len();
         return Ok(result.rows);
     }
-    let rows = Vec::with_capacity(tokens.len());
+    let mut rows = Vec::with_capacity(tokens.len());
+    for &tok in tokens {
+        rows.push(model.forward_token(tok)?);
+    }
     Ok(rows)
 }
 
@@ -772,9 +775,13 @@ pub(crate) fn decode_batch(
         {
             std::mem::swap(&mut layer.attn_cache, seq_cache);
         }
+        restore_layers(&mut model.instance.layers, &seqs[0].recurrent);
         let saved_pos = model.pos;
         model.pos = seqs[0].pos;
         let res = model.forward_token(tokens[0]);
+        let mut snap = model.snapshot();
+        snap.ring_kv.clear();
+        seqs[0].recurrent = snap;
         seqs[0].pos = model.pos;
         model.pos = saved_pos;
         for (layer, seq_cache) in model
@@ -1245,7 +1252,7 @@ fn chunk_forward(
             );
         }
         if instance.layers[index].is_recurrent {
-            shortconv_block(instance, scratch, batch, index, n)?;
+            shortconv_block(instance, scratch, batch, index, target.reborrow(), n)?;
         } else {
             attention_block(
                 instance,
@@ -2123,6 +2130,7 @@ fn shortconv_block(
     scratch: &mut Scratch,
     batch: &mut BatchScratch,
     index: usize,
+    mut target: BatchTarget<'_, '_>,
     n: usize,
 ) -> Result<(), ForwardError> {
     let hidden = batch.hidden;
@@ -2167,27 +2175,62 @@ fn shortconv_block(
             .ok_or_else(|| shape_error(&format!("layer {index}"), "missing short-conv"))?;
         let kernel = &conv.kernel;
         let kernel_len = kernel.cols;
-        let state = &conv.state;
-        for r in 0..n {
-            let conv_row = &mut sc_conv[r * hidden..(r + 1) * hidden];
-            for i in 0..hidden {
-                let row = kernel.row(i);
-                let mut sum = 0.0f32;
-                for k in 0..kernel_len - 1 {
-                    let j = r as isize - kernel_len as isize + 1 + k as isize;
-                    let value = if j >= 0 {
-                        sc_bx[j as usize * hidden + i]
-                    } else {
-                        state[(r + k) * hidden + i]
-                    };
-                    sum += row[k] * value;
+        match &mut target {
+            BatchTarget::Prefill { .. } => {
+                let state = &conv.state;
+                for r in 0..n {
+                    let conv_row = &mut sc_conv[r * hidden..(r + 1) * hidden];
+                    for i in 0..hidden {
+                        let row = kernel.row(i);
+                        let mut sum = 0.0f32;
+                        for k in 0..kernel_len - 1 {
+                            let j = r as isize - kernel_len as isize + 1 + k as isize;
+                            let value = if j >= 0 {
+                                sc_bx[j as usize * hidden + i]
+                            } else {
+                                state[(r + k) * hidden + i]
+                            };
+                            sum += row[k] * value;
+                        }
+                        sum += row[kernel_len - 1] * sc_bx[r * hidden + i];
+                        conv_row[i] = sum;
+                    }
+                    let c = &sc_proj[r * in_rows + hidden..r * in_rows + 2 * hidden];
+                    for i in 0..hidden {
+                        conv_row[i] *= c[i];
+                    }
                 }
-                sum += row[kernel_len - 1] * sc_bx[r * hidden + i];
-                conv_row[i] = sum;
             }
-            let c = &sc_proj[r * in_rows + hidden..r * in_rows + 2 * hidden];
-            for i in 0..hidden {
-                conv_row[i] *= c[i];
+            BatchTarget::Decode { seqs } => {
+                for (r, seq) in seqs.iter_mut().enumerate() {
+                    let state = seq.recurrent.short_conv_state_mut(index).ok_or_else(|| {
+                        shape_error(
+                            &format!("layer {index}"),
+                            "missing sequence short-conv state",
+                        )
+                    })?;
+                    let conv_row = &mut sc_conv[r * hidden..(r + 1) * hidden];
+                    for i in 0..hidden {
+                        let row = kernel.row(i);
+                        let mut sum = 0.0f32;
+                        for k in 0..kernel_len - 1 {
+                            sum += row[k] * state[k * hidden + i];
+                        }
+                        sum += row[kernel_len - 1] * sc_bx[r * hidden + i];
+                        conv_row[i] = sum;
+                    }
+                    let c = &sc_proj[r * in_rows + hidden..r * in_rows + 2 * hidden];
+                    for i in 0..hidden {
+                        conv_row[i] *= c[i];
+                    }
+                    if kernel_len > 1 {
+                        for k in 0..kernel_len - 2 {
+                            state.copy_within((k + 1) * hidden..(k + 2) * hidden, k * hidden);
+                        }
+                        state[(kernel_len - 2) * hidden..(kernel_len - 1) * hidden]
+                            .copy_from_slice(&sc_bx[r * hidden..(r + 1) * hidden]);
+                    }
+                }
             }
         }
     }
@@ -2206,24 +2249,26 @@ fn shortconv_block(
         )?;
     }
 
-    let conv = instance.layers[index]
-        .short_conv
-        .as_mut()
-        .ok_or_else(|| shape_error(&format!("layer {index}"), "missing short-conv"))?;
-    let kernel_len = conv.kernel.cols;
-    if kernel_len > 1 {
-        let state = &mut conv.state;
-        let old = &mut sc_state[..(kernel_len - 1) * hidden];
-        old.copy_from_slice(&state[..(kernel_len - 1) * hidden]);
-        for k in 0..kernel_len - 1 {
-            let dst = &mut state[k * hidden..(k + 1) * hidden];
-            let row = n as isize - kernel_len as isize + 1 + k as isize;
-            if row >= 0 {
-                let r = row as usize;
-                dst.copy_from_slice(&sc_bx[r * hidden..(r + 1) * hidden]);
-            } else {
-                let r = n + k;
-                dst.copy_from_slice(&old[r * hidden..(r + 1) * hidden]);
+    if matches!(target, BatchTarget::Prefill { .. }) {
+        let conv = instance.layers[index]
+            .short_conv
+            .as_mut()
+            .ok_or_else(|| shape_error(&format!("layer {index}"), "missing short-conv"))?;
+        let kernel_len = conv.kernel.cols;
+        if kernel_len > 1 {
+            let state = &mut conv.state;
+            let old = &mut sc_state[..(kernel_len - 1) * hidden];
+            old.copy_from_slice(&state[..(kernel_len - 1) * hidden]);
+            for k in 0..kernel_len - 1 {
+                let dst = &mut state[k * hidden..(k + 1) * hidden];
+                let row = n as isize - kernel_len as isize + 1 + k as isize;
+                if row >= 0 {
+                    let r = row as usize;
+                    dst.copy_from_slice(&sc_bx[r * hidden..(r + 1) * hidden]);
+                } else {
+                    let r = n + k;
+                    dst.copy_from_slice(&old[r * hidden..(r + 1) * hidden]);
+                }
             }
         }
     }
