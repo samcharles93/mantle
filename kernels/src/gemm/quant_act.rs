@@ -135,17 +135,14 @@ pub fn quantize_activation_blocks(
     } else {
         0
     };
-    let mut q = [0i8; BLOCK];
     #[cfg(target_arch = "x86_64")]
     {
         if full > 0 && f.avx2 {
-            // SAFETY: avx2 was detected above; each call reads exactly one
-            // 32-element block from `x` and writes 32 int8 values.
+            // SAFETY: avx2 was detected above; `x` holds at least `full * 32`
+            // floats, `scales` holds at least `full` entries, and every active
+            // output buffer in `w` was length-checked above.
             unsafe {
-                for b in 0..full {
-                    scales[b] = avx2::quantize_block(&x[b * BLOCK..(b + 1) * BLOCK], &mut q);
-                    write_block(&mut w, b, &q);
-                }
+                avx2::quantize_slice(&x[..full * BLOCK], &mut scales[..full], &mut w);
             }
         }
     }
@@ -154,6 +151,7 @@ pub fn quantize_activation_blocks(
         if full > 0 && f.neon {
             // SAFETY: neon was detected above; each call reads exactly one
             // 32-element block from `x` and writes 32 int8 values.
+            let mut q = [0i8; BLOCK];
             unsafe {
                 for b in 0..full {
                     scales[b] = neon::quantize_block(&x[b * BLOCK..(b + 1) * BLOCK], &mut q);
@@ -162,11 +160,14 @@ pub fn quantize_activation_blocks(
             }
         }
     }
-    for (b, scale) in scales.iter_mut().enumerate().take(blocks).skip(full) {
-        let lo = (b * BLOCK).min(x.len());
-        let hi = (b * BLOCK + BLOCK).min(x.len());
-        *scale = quantize_block_scalar(&x[lo..hi], &mut q);
-        write_block(&mut w, b, &q);
+    if full < blocks {
+        let mut q = [0i8; BLOCK];
+        for (b, scale) in scales.iter_mut().enumerate().take(blocks).skip(full) {
+            let lo = (b * BLOCK).min(x.len());
+            let hi = (b * BLOCK + BLOCK).min(x.len());
+            *scale = quantize_block_scalar(&x[lo..hi], &mut q);
+            write_block(&mut w, b, &q);
+        }
     }
 }
 
@@ -244,8 +245,39 @@ pub fn quantize_block_scalar(x: &[f32], q: &mut [i8; BLOCK]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use super::{BLOCK, QUANT_ACT_MAX_ABS};
+    use super::{BLOCK, QUANT_ACT_MAX_ABS, Writers};
     use core::arch::x86_64::*;
+
+    // Free `#[inline(always)]` helper rather than a closure: closures inside a
+    // `#[target_feature]` function do not inherit the caller's target features,
+    // causing rustc to emit an out-of-line call + `vzeroupper` per 8 elements.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn quant_lane8(
+        v: __m256,
+        inv: __m256,
+        sign: __m256,
+        one: __m256,
+        half: __m256,
+        lim: __m256,
+        neg_lim: __m256,
+        zero: __m256,
+    ) -> __m256i {
+        // SAFETY: caller has AVX2.
+        unsafe {
+            let y = _mm256_mul_ps(v, inv);
+            let t = _mm256_round_ps(y, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+            let sgn = _mm256_or_ps(_mm256_and_ps(y, sign), one);
+            let frac = _mm256_andnot_ps(sign, _mm256_sub_ps(y, t));
+            let ge = _mm256_cmp_ps(frac, half, _CMP_GE_OQ);
+            let mut r = _mm256_add_ps(t, _mm256_and_ps(ge, sgn));
+            r = _mm256_max_ps(r, neg_lim);
+            r = _mm256_min_ps(r, lim);
+            let nonzero = _mm256_cmp_ps(v, zero, _CMP_NEQ_OQ);
+            r = _mm256_and_ps(r, nonzero);
+            _mm256_cvttps_epi32(r)
+        }
+    }
 
     #[inline(always)]
     unsafe fn quant_block_i32(x: *const f32) -> (f32, [__m256i; 4]) {
@@ -281,44 +313,126 @@ mod avx2 {
             let neg_lim = _mm256_set1_ps(-(QUANT_ACT_MAX_ABS as f32));
             let zero = _mm256_setzero_ps();
 
-            let quant = |v: __m256| -> __m256i {
-                let y = _mm256_mul_ps(v, inv);
-                let t = _mm256_round_ps(y, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
-                let sgn = _mm256_or_ps(_mm256_and_ps(y, sign), one);
-                let frac = _mm256_andnot_ps(sign, _mm256_sub_ps(y, t));
-                let ge = _mm256_cmp_ps(frac, half, _CMP_GE_OQ);
-                let mut r = _mm256_add_ps(t, _mm256_and_ps(ge, sgn));
-                r = _mm256_max_ps(r, neg_lim);
-                r = _mm256_min_ps(r, lim);
-                let nonzero = _mm256_cmp_ps(v, zero, _CMP_NEQ_OQ);
-                r = _mm256_and_ps(r, nonzero);
-                _mm256_cvttps_epi32(r)
-            };
-
-            (scale_out, [quant(x0), quant(x1), quant(x2), quant(x3)])
+            (
+                scale_out,
+                [
+                    quant_lane8(x0, inv, sign, one, half, lim, neg_lim, zero),
+                    quant_lane8(x1, inv, sign, one, half, lim, neg_lim, zero),
+                    quant_lane8(x2, inv, sign, one, half, lim, neg_lim, zero),
+                    quant_lane8(x3, inv, sign, one, half, lim, neg_lim, zero),
+                ],
+            )
         }
     }
 
-    /// Quantizes one full 32-element block and returns its scale.
+    #[inline(always)]
+    unsafe fn pack_i16_halves([i0, i1, i2, i3]: [__m256i; 4]) -> (__m256i, __m256i) {
+        // SAFETY: caller has AVX2.
+        unsafe {
+            let p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
+            let p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i2, i3), 0xD8);
+            (p01, p23)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn pack_i8_elem(p01: __m256i, p23: __m256i) -> __m256i {
+        // SAFETY: caller has AVX2.
+        unsafe { _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8) }
+    }
+
+    #[inline(always)]
+    unsafe fn pair_shuffle_mask() -> __m256i {
+        // SAFETY: caller has AVX2.
+        unsafe {
+            _mm256_setr_epi8(
+                0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15, 0, 2, 4, 6, 8, 10, 12, 14, 1,
+                3, 5, 7, 9, 11, 13, 15,
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn pack_i8_pair(elem: __m256i, shuf: __m256i) -> __m256i {
+        // SAFETY: caller has AVX2.
+        unsafe { _mm256_permute4x64_epi64(_mm256_shuffle_epi8(elem, shuf), 0xD8) }
+    }
+
+    #[inline(always)]
+    unsafe fn sum_i32_x32([i0, i1, i2, i3]: [__m256i; 4]) -> i32 {
+        // SAFETY: caller has AVX2.
+        unsafe {
+            let s = _mm256_add_epi32(_mm256_add_epi32(i0, i1), _mm256_add_epi32(i2, i3));
+            let s128 = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
+            let s64 = _mm_add_epi32(s128, _mm_srli_si128::<8>(s128));
+            let s32 = _mm_add_epi32(s64, _mm_srli_si128::<4>(s64));
+            _mm_cvtsi128_si32(s32)
+        }
+    }
+
+    /// Quantizes `scales.len()` full 32-element blocks and writes whichever
+    /// outputs are present in `w` directly from YMM registers.
     ///
     /// Mirrors `quantizeBlocksAVX2`'s per-block work: scale and reciprocal are
     /// the same two correctly rounded f32 divisions as the scalar path, the
     /// rounding is truncation plus the sign when the fraction is at least 0.5,
     /// and the clamp runs before conversion.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn quantize_block(x: &[f32], q: &mut [i8; BLOCK]) -> f32 {
-        let x = &x[..BLOCK];
-        // SAFETY: `x` is exactly 32 f32 and `q` exactly 32 i8.
+    pub(super) unsafe fn quantize_slice(x: &[f32], scales: &mut [f32], w: &mut Writers<'_>) {
+        let q8_ptr = w.q8.as_deref_mut().map(<[i8]>::as_mut_ptr);
+        let q32_ptr = w.q32.as_deref_mut().map(<[i32]>::as_mut_ptr);
+        let q16_ptr = w.q16.as_deref_mut().map(<[i16]>::as_mut_ptr);
+        let q16p_ptr = w.q16_pair.as_deref_mut().map(<[i16]>::as_mut_ptr);
+        let q8p_ptr = w.q8_pair.as_deref_mut().map(<[i8]>::as_mut_ptr);
+        let bias_ptr = w.bias.as_deref_mut().map(<[i32]>::as_mut_ptr);
+        let need_pair = q8p_ptr.is_some() || q16p_ptr.is_some();
+        let need_i8 = q8_ptr.is_some() || q32_ptr.is_some() || need_pair;
+        let need_i16 = q16_ptr.is_some() || need_i8;
+
+        // SAFETY: caller verified `x.len() == scales.len() * 32` and every
+        // `Some` slice in `w` covers at least `scales.len()` blocks.
         unsafe {
-            let (scale_out, parts) = quant_block_i32(x.as_ptr());
-            let mut out = [0i32; 8];
-            for (chunk, ints) in parts.iter().enumerate() {
-                _mm256_storeu_si256(out.as_mut_ptr().cast::<__m256i>(), *ints);
-                for (lane, &v) in out.iter().enumerate() {
-                    q[chunk * 8 + lane] = v as i8;
+            let shuf = pair_shuffle_mask();
+            for (b, s) in scales.iter_mut().enumerate() {
+                let (scale_out, parts) = quant_block_i32(x.as_ptr().add(b * BLOCK));
+                *s = scale_out;
+                if let Some(out) = bias_ptr {
+                    *out.add(b) = sum_i32_x32(parts) << 3;
+                }
+                if !need_i16 {
+                    continue;
+                }
+                let (p01, p23) = pack_i16_halves(parts);
+                let base = b * BLOCK;
+                if let Some(out) = q16_ptr {
+                    _mm256_storeu_si256(out.add(base).cast::<__m256i>(), p01);
+                    _mm256_storeu_si256(out.add(base + 16).cast::<__m256i>(), p23);
+                }
+                if !need_i8 {
+                    continue;
+                }
+                let elem = pack_i8_elem(p01, p23);
+                if let Some(out) = q8_ptr {
+                    _mm256_storeu_si256(out.add(base).cast::<__m256i>(), elem);
+                }
+                if let Some(out) = q32_ptr {
+                    // Little-endian x86_64: four consecutive i8 bytes equal the
+                    // packed i32 layout in `write_block`.
+                    _mm256_storeu_si256(out.add(b * 8).cast::<__m256i>(), elem);
+                }
+                if need_pair {
+                    let pair = pack_i8_pair(elem, shuf);
+                    if let Some(out) = q8p_ptr {
+                        _mm256_storeu_si256(out.add(base).cast::<__m256i>(), pair);
+                    }
+                    if let Some(out) = q16p_ptr {
+                        let lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(pair));
+                        let hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256::<1>(pair));
+                        _mm256_storeu_si256(out.add(base).cast::<__m256i>(), lo);
+                        _mm256_storeu_si256(out.add(base + 16).cast::<__m256i>(), hi);
+                    }
                 }
             }
-            scale_out
         }
     }
 
@@ -326,18 +440,14 @@ mod avx2 {
     pub unsafe fn quantize_u8_pair_slice(x: &[f32], scales: &mut [f32], u8_pair: &mut [u8]) {
         // SAFETY: caller verified `scales.len() * 32 == x.len() == u8_pair.len()`.
         unsafe {
-            let shuf = _mm256_setr_epi8(
-                0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15, 0, 2, 4, 6, 8, 10, 12, 14, 1,
-                3, 5, 7, 9, 11, 13, 15,
-            );
+            let shuf = pair_shuffle_mask();
             let bias = _mm256_set1_epi8(-128);
             for (b, s) in scales.iter_mut().enumerate() {
-                let (scale_out, [i0, i1, i2, i3]) = quant_block_i32(x.as_ptr().add(b * BLOCK));
+                let (scale_out, parts) = quant_block_i32(x.as_ptr().add(b * BLOCK));
                 *s = scale_out;
-                let p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
-                let p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i2, i3), 0xD8);
-                let elem = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
-                let pair = _mm256_permute4x64_epi64(_mm256_shuffle_epi8(elem, shuf), 0xD8);
+                let (p01, p23) = pack_i16_halves(parts);
+                let elem = pack_i8_elem(p01, p23);
+                let pair = pack_i8_pair(elem, shuf);
                 let biased = _mm256_xor_si256(pair, bias);
                 _mm256_storeu_si256(
                     u8_pair.as_mut_ptr().add(b * BLOCK).cast::<__m256i>(),
@@ -514,26 +624,51 @@ mod tests {
             *v = 0.0;
         }
         let mut got = [0.0f32; 7];
-        let mut got_q = vec![0i8; blocks * BLOCK];
+        let mut got_q8 = vec![0i8; blocks * BLOCK];
+        let mut got_q32 = vec![0i32; blocks * 8];
+        let mut got_q16 = vec![0i16; blocks * BLOCK];
+        let mut got_q16p = vec![0i16; blocks * BLOCK];
+        let mut got_q8p = vec![0i8; blocks * BLOCK];
+        let mut got_bias = vec![0i32; blocks];
         quantize_activation_blocks(
             &x,
             blocks,
             &mut got,
             QuantOutputs {
-                q8: Some(&mut got_q),
-                ..Default::default()
+                q8: Some(&mut got_q8),
+                q32: Some(&mut got_q32),
+                q16: Some(&mut got_q16),
+                q16_pair: Some(&mut got_q16p),
+                q8_pair: Some(&mut got_q8p),
+                bias: Some(&mut got_bias),
             },
         );
+        let mut want_q8 = vec![0i8; blocks * BLOCK];
+        let mut want_q32 = vec![0i32; blocks * 8];
+        let mut want_q16 = vec![0i16; blocks * BLOCK];
+        let mut want_q16p = vec![0i16; blocks * BLOCK];
+        let mut want_q8p = vec![0i8; blocks * BLOCK];
+        let mut want_bias = vec![0i32; blocks];
+        let mut w = Writers {
+            q8: Some(&mut want_q8),
+            q32: Some(&mut want_q32),
+            q16: Some(&mut want_q16),
+            q16_pair: Some(&mut want_q16p),
+            q8_pair: Some(&mut want_q8p),
+            bias: Some(&mut want_bias),
+        };
         for b in 0..blocks {
             let mut q = [0i8; BLOCK];
             let want = quantize_block_scalar(&x[b * BLOCK..(b + 1) * BLOCK], &mut q);
+            write_block(&mut w, b, &q);
             assert_eq!(got[b].to_bits(), want.to_bits(), "scale block {b}");
-            assert_eq!(
-                &got_q[b * BLOCK..(b + 1) * BLOCK],
-                &q[..],
-                "codes block {b}"
-            );
         }
+        assert_eq!(got_q8, want_q8, "q8 mismatch");
+        assert_eq!(got_q32, want_q32, "q32 mismatch");
+        assert_eq!(got_q16, want_q16, "q16 mismatch");
+        assert_eq!(got_q16p, want_q16p, "q16_pair mismatch");
+        assert_eq!(got_q8p, want_q8p, "q8_pair mismatch");
+        assert_eq!(got_bias, want_bias, "bias mismatch");
     }
 
     #[test]
