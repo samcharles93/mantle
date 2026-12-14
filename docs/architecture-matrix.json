@@ -7,14 +7,14 @@
   {"spec":"qwen35_spec","arch":"qwen3_5","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":false,"notes":"`delta_net` + `fused_q_gate`"},
   {"spec":"qwen4_moe_spec","arch":"qwen4_moe","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":true,"notes":"`delta_net` + `qsa_indexer` + `ngram_embed`"},
   {"spec":"qwen4_mtp_spec","arch":"qwen4_mtp","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":false,"cuda_cb":false,"cuda_graphs":false,"mtp":true,"notes":"Prediction block (not a standalone decoder)"},
-  {"spec":"falcon_h1_spec","arch":"falcon_h1","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":false,"cuda_cb":false,"cuda_graphs":false,"mtp":false,"notes":"`parallel_moe` / `mamba`"},
+  {"spec":"falcon_h1_spec","arch":"falcon_h1","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":false,"cuda_cb":false,"cuda_graphs":false,"mtp":false,"notes":"`mamba` + attention"},
   {"spec":"minicpm5_moe_spec","arch":"minicpm5_moe","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":true,"cuda_graphs":true,"mtp":false,"notes":"Attention + routed MoE"},
   {"spec":"lfm2_spec","arch":"lfm2","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":false,"notes":"`short_conv` (CPU CB supported; CUDA CB pending)"},
   {"spec":"lfm2_moe_spec","arch":"lfm2_moe","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":false,"notes":"`short_conv` + MoE (CPU CB supported; CUDA CB pending)"},
   {"spec":"lfm3_spec","arch":"lfm3","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":false,"notes":"`short_conv` + zero-tail RoPE (CPU CB supported; CUDA CB pending)"},
   {"spec":"lfm3_vl_spec","arch":"lfm3_vl","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":false,"notes":"`lfm3` text backbone + vision tower"},
   {"spec":"lfm3_omni_spec","arch":"lfm3_omni","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":false,"notes":"`lfm3` text backbone + audio/vision"},
-  {"spec":"inkling2_spec","arch":"inkling2_loop","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":false,"cuda_cb":false,"cuda_graphs":true,"mtp":false,"notes":"Looped driver (`inkling2_loop`) + `InklingMtpModel`"},
+  {"spec":"inkling2_spec","arch":"inkling2_loop","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":false,"notes":"Looped driver (`inkling2_loop`) + `InklingMtpModel`"},
   {"spec":"granite_spec","arch":"granite","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":true,"cuda_graphs":true,"mtp":false,"notes":"Dense attention-only"},
   {"spec":"granite_moe_hybrid_spec","arch":"granitemoehybrid","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":false,"cuda_cb":false,"cuda_graphs":false,"mtp":false,"notes":"`mamba` + MoE"},
   {"spec":"gemma_spec","arch":"gemma","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":true,"cuda_graphs":true,"mtp":false,"notes":"Dense attention-only"},
@@ -22,5 +22,5 @@
   {"spec":"gemma3_conditional_spec","arch":"gemma3_text","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":true,"cuda_graphs":true,"mtp":false,"notes":"`gemma3` text backbone + vision"},
   {"spec":"gemma4_spec","arch":"gemma4","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":false,"notes":"`per_layer_input` + `parallel_moe`"},
   {"spec":"gemma3n_spec","arch":"gemma3n_text","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":false,"notes":"`per_layer_input` + `round_activations_bf16`"},
-  {"spec":"afmoe_spec","arch":"afmoe","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":false,"cuda_cb":false,"cuda_graphs":false,"mtp":false,"notes":"`fused_q_gate` + MoE"}
+  {"spec":"afmoe_spec","arch":"afmoe","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":false,"notes":"`fused_q_gate` + MoE"}
 ]

@@ -18,8 +18,7 @@ use mantle_engine::model::Mat;
 use mantle_engine::runner::Runner;
 use mantle_engine::runtime::{
     ConvKernel, DeltaNetLayer, GateActivation, HeadInput, Instance, Layer, LoadedVec, MambaLayer,
-    ModelConfig, ParallelMoeLayer, PerLayerInputLayer, QsaIndexer, Residual, ShortConvLayer,
-    Weight,
+    ModelConfig, PerLayerInputLayer, QsaIndexer, Residual, ShortConvLayer, Weight,
 };
 use mantle_model::modelspec::{
     ArchSpec, BlockSource, afmoe_spec, falcon_h1_spec, gemma_spec, gemma3_conditional_spec,
@@ -41,7 +40,6 @@ enum Profile {
     Gemma4Ple,
     Gemma3nPle,
     FusedQGate,
-    ParallelMoe,
     InklingLooped,
     PredictionBlock,
 }
@@ -106,8 +104,8 @@ fn entries() -> Vec<Entry> {
         Entry {
             spec_fn: "falcon_h1_spec",
             spec: falcon_h1_spec,
-            profile: Profile::ParallelMoe,
-            notes: "`parallel_moe` / `mamba`",
+            profile: Profile::Mamba,
+            notes: "`mamba` + attention",
         },
         Entry {
             spec_fn: "minicpm5_moe_spec",
@@ -394,20 +392,6 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
                 post_norm: norm_vec("ple_norm", hidden),
             });
         }
-        Profile::ParallelMoe => {
-            layer.parallel_moe = Some(ParallelMoeLayer {
-                router_proj: bf16_weight("pmoe_r", 2, hidden),
-                router_scale: vec![1.0; hidden],
-                router_per_expert_scale: vec![1.0; 2],
-                pre_norm2: vec![1.0; hidden],
-                post_norm1: vec![1.0; hidden],
-                post_norm2: vec![1.0; hidden],
-                experts: Vec::new(),
-                top_k: 1,
-                intermediate: ffn,
-                scalar_root_size: 1.0,
-            });
-        }
         Profile::Dense
         | Profile::RingKv
         | Profile::FusedQGate
@@ -567,17 +551,10 @@ fn evaluate_all() -> Vec<Row> {
                 (false, false, false)
             };
 
-            let cuda_prefill = is_decoder
-                && !matches!(
-                    entry.profile,
-                    Profile::Mamba | Profile::ParallelMoe | Profile::FusedQGate
-                );
+            let cuda_prefill = (is_decoder && !matches!(entry.profile, Profile::Mamba))
+                || matches!(entry.profile, Profile::InklingLooped);
             let cuda_cb = matches!(entry.profile, Profile::Dense | Profile::RingKv);
-            let cuda_graphs = (is_decoder
-                && !matches!(
-                    entry.profile,
-                    Profile::Mamba | Profile::ParallelMoe | Profile::FusedQGate
-                ))
+            let cuda_graphs = (is_decoder && !matches!(entry.profile, Profile::Mamba))
                 || matches!(entry.profile, Profile::InklingLooped);
             let mtp = spec.prediction.is_some()
                 || spec.name == "inkling2"
