@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use mantle_decoding::sampler::{SampleDist, Sampler, SpeculativeDecision};
 
-use crate::lookup::PromptLookup;
+use crate::lookup::{LookupDrafter, PromptLookup};
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
@@ -356,7 +356,7 @@ pub struct Generator<M, D> {
     context: Vec<i32>,
     stop_ids: Vec<i32>,
     stop: StopSet,
-    lookup: Option<PromptLookup>,
+    lookup: Option<LookupDrafter>,
 }
 
 impl<M: Model, D: Decoder> Generator<M, D> {
@@ -376,8 +376,11 @@ impl<M: Model, D: Decoder> Generator<M, D> {
     /// Draft by prompt lookup when the model has no drafter of its own.
     /// `None` turns it off. Output is unchanged for greedy sampling and keeps
     /// its distribution for stochastic sampling; only speed differs.
+    ///
+    /// Draft length adapts to how drafts fare and carries across turns,
+    /// since a conversation tends to keep its character.
     pub fn set_lookup(&mut self, lookup: Option<PromptLookup>) {
-        self.lookup = lookup;
+        self.lookup = lookup.map(LookupDrafter::new);
     }
 
     pub fn context(&self) -> &[i32] {
@@ -617,8 +620,10 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                 // this when the edge coincided with the step limit.
                 self.run_plain(next, limit, cancel, &mut stream, &mut stats)?;
             }
-        } else if let Some(lookup) = self.lookup {
-            self.run_lookup(lookup, logits, limit, cancel, &mut stream, &mut stats)?;
+        } else if let Some(mut drafter) = self.lookup {
+            let run = self.run_lookup(&mut drafter, logits, limit, cancel, &mut stream, &mut stats);
+            self.lookup = Some(drafter);
+            run?;
         } else {
             self.run_plain(logits, limit, cancel, &mut stream, &mut stats)?;
         }
@@ -679,7 +684,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
     /// anchor sampled.
     fn run_lookup(
         &mut self,
-        lookup: PromptLookup,
+        drafter: &mut LookupDrafter,
         mut logits: Vec<f32>,
         limit: usize,
         cancel: Option<&AtomicBool>,
@@ -689,8 +694,8 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         let mut next = self
             .sampler
             .sample(&mut logits, &self.context, &self.stop_ids) as i32;
-        let mut draft = Vec::with_capacity(lookup.max_draft);
-        let mut block = Vec::with_capacity(lookup.max_draft + 1);
+        let mut draft = Vec::new();
+        let mut block = Vec::new();
         while stats.tokens_generated < limit {
             if is_cancelled(cancel) {
                 stats.cancelled = true;
@@ -707,7 +712,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                 break;
             }
 
-            lookup.propose(&self.context, &mut draft);
+            drafter.propose(&self.context, &mut draft);
             // Drafted tokens past the step limit could never be committed.
             draft.truncate(limit - stats.tokens_generated);
             block.clear();
@@ -748,6 +753,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                 confidence: 0.0,
             };
             let (accepted, replacement) = accept_block(rows, &draft, &mut oracle);
+            drafter.record(draft.len(), accepted);
             stats.spec_rounds += 1;
             stats.spec_drafted += draft.len();
             stats.spec_accepted += accepted;
