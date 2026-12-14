@@ -2365,7 +2365,11 @@ pub(crate) mod tests {
                 ..Message::default()
             }],
             tools: Vec::new(),
-            sampling: crate::SamplerOverrides::default(),
+            sampling: crate::SamplerOverrides {
+                temperature: Some(0.0),
+                seed: Some(42),
+                ..crate::SamplerOverrides::default()
+            },
             stop: Vec::new(),
             max_output_tokens: Some(6),
             reasoning_effort: None,
