@@ -773,9 +773,16 @@
         },
         {
           "title": "GPU prefill with an f16 KV cache",
-          "status": "open",
+          "status": "rejected",
           "area": "cuda/src/device/looped.rs",
-          "expected": "GPU prefill is 6.0 tok/s with an f16 cache against 25.8 with q8 (rerun confirmed), the reverse of every other model",
+          "expected": "Phase 0 measured GPU prefill at 6.0 tok/s with an f16 cache against 25.8 with q8",
+          "result": "Not reproducible: on an RTX 3060 f16 and q8 prefill run 80.8 and 79.6 tok/s, and a fresh laptop f16 run prefills 22.2 batched. The Phase 0 figure came from a run disturbed by host CPU load, which host experts share"
+        },
+        {
+          "title": "Tiled prefill attention with sinks and relative bias",
+          "status": "open",
+          "area": "cuda/kernels/attn_prefill.cu",
+          "expected": "Looped prefill attention runs the fp32 row-batch kernel at about 0.28 TFLOP/s because the tiled kernel has no attention sinks or relative-position bias; it is 32% of prefill on an RTX 3060 (3.65 of 11.4 s for 840 tokens)",
           "result": ""
         }
       ]
