@@ -18,8 +18,7 @@ use mantle_ops::norm::rms_norm;
 
 use crate::forward::{self, ForwardError, Model as ForwardModel};
 use crate::generate::{
-    Model as GenerateModel, SpeculateNext, SpeculateOracle, SpeculativeDraft, Speculator,
-    VerifyAction,
+    Model as GenerateModel, SpeculateNext, accept_block, SpeculateOracle, SpeculativeDraft, Speculator,
 };
 use crate::loader::{self, LoadError, LoadOptions};
 use crate::model::{ModelError, ModelFile};
@@ -824,25 +823,7 @@ impl SpeculativeDraft for DSparkModel {
             ));
         }
 
-        let tracing = self.rounds.is_some();
-        let mut recorded_rows: Vec<Vec<u32>> = Vec::new();
-        let mut k = 0usize;
-        let mut next: Option<SpeculateNext> = None;
-        while k < n {
-            let ck = conf.get(k).copied().unwrap_or(0.0);
-            let mut row = rows[k].clone();
-            if tracing {
-                recorded_rows.push(row.iter().map(|value| value.to_bits()).collect());
-            }
-            match oracle.verify(k, &mut row, drafted[k], ck) {
-                VerifyAction::Accept => k += 1,
-                VerifyAction::Reject(rep) => {
-                    next = Some(SpeculateNext::Token(rep));
-                    break;
-                }
-            }
-        }
-        let next = next.unwrap_or_else(|| SpeculateNext::Logits(rows[k].clone()));
+        let (k, next) = accept_block(&rows, &drafted, &conf, oracle);
         // The verification forward published all n+1 rows to both caches. Roll
         // both back to the accepted prefix.
         self.target.set_position(pos + k + 1);
@@ -861,7 +842,12 @@ impl SpeculativeDraft for DSparkModel {
                 anchor,
                 drafted,
                 accepted: batch[..k + 1].to_vec(),
-                row_logits: recorded_rows,
+                // Every row the oracle saw: through the rejected one, or all
+                // drafted rows when none was rejected.
+                row_logits: rows[..(k + 1).min(n)]
+                    .iter()
+                    .map(|row| row.iter().map(|value| value.to_bits()).collect())
+                    .collect(),
                 next_logits: rows[k].iter().map(|value| value.to_bits()).collect(),
                 taps,
             });

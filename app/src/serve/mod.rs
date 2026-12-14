@@ -93,6 +93,12 @@ pub(crate) struct ServeArgs {
     #[arg(long = "idle-unload", default_value_t = 0)]
     pub idle_unload: u64,
 
+    /// Main Slot drafts up to N tokens per step by copying from earlier in
+    /// the context. Faster when replies repeat it, as code edits do. 0 turns
+    /// it off
+    #[arg(long = "lookup", default_value_t = 0)]
+    pub lookup: usize,
+
     /// Max stored responses in memory
     #[arg(long = "max-responses", default_value_t = 256)]
     pub max_responses: usize,
@@ -254,6 +260,7 @@ pub(crate) fn run(
         max_context: args.max_context,
         verify: args.verify.clone(),
         verify_key: args.verify_key.clone(),
+        lookup: args.lookup,
     };
     let decide_opts = decide_model.as_ref().map(|_| ServeLoadOpts {
         backend: args.decide_backend,
@@ -261,6 +268,8 @@ pub(crate) fn run(
         max_context: Some(args.decide_context),
         verify: args.verify,
         verify_key: args.verify_key,
+        // Decide replies are a few tokens; a draft has nothing to copy.
+        lookup: 0,
     });
     let idle_unload = (args.idle_unload > 0).then(|| Duration::from_secs(args.idle_unload));
 
@@ -372,6 +381,7 @@ mod tests {
                 max_context: Some(2048),
                 verify: "off".to_string(),
                 verify_key: None,
+                lookup: 0,
             };
             let slots = Arc::new(
                 SlotPool::start(

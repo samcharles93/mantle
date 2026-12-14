@@ -1957,6 +1957,7 @@ pub(crate) mod tests {
             max_context: Some(2048),
             verify: "off".to_string(),
             verify_key: None,
+            lookup: 0,
         }
     }
 

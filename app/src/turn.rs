@@ -330,6 +330,7 @@ pub(crate) struct ServeLoadOpts {
     pub max_context: Option<usize>,
     pub verify: String,
     pub verify_key: Option<String>,
+    pub lookup: usize,
 }
 
 /// Shared model-loading parameters used by both `run` and `serve`.
@@ -424,7 +425,7 @@ pub(crate) fn load_for_serve(
         draft_model: None,
         draft_tokens: 0,
         draft_confidence: 0.0,
-        lookup: 0,
+        lookup: serve.lookup,
         tokenizer_paths: TokenizerPaths::default(),
         verify: serve.verify.clone(),
         verify_key: serve.verify_key.clone(),
@@ -504,6 +505,9 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
             let profile = device
                 .profile_handle()
                 .map(|handle| Box::new(move || handle.report()) as ProfileReport);
+            if opts.lookup > 0 {
+                style::notice("--lookup runs on the CPU backend only; decoding without it");
+            }
             let session = Session::new(*device, sampler, codec, stop);
             return Ok(live(boxed(session, &tokenizer), profile, "cuda"));
         }
@@ -560,15 +564,22 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                         .loops
                         .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
                     let mut model = Runner::load_with_passes(*instance, passes)?;
-                    if opts.lookup > 0 && model.dense_mut().is_none() {
-                        return Err("--lookup is not supported by the inkling2_loop driver".into());
-                    }
+                    let lookup = match (opts.lookup, model.dense_mut().is_some()) {
+                        (0, _) => None,
+                        (n, true) => Some(PromptLookup::new(n)),
+                        (_, false) => {
+                            style::notice(
+                                "--lookup is not available for inkling2_loop; decoding without it",
+                            );
+                            None
+                        }
+                    };
                     let lowered = budget.and_then(|b| fit::fit_runner(&mut model, b));
                     let context = model.instance().max_context;
                     let kv_bytes = model.kv_cache_bytes(context).unwrap_or(0);
                     cpu_notices(context, lowered, kv_bytes);
                     let mut session = Session::new(model, sampler, codec, stop);
-                    session.set_lookup((opts.lookup > 0).then(|| PromptLookup::new(opts.lookup)));
+                    session.set_lookup(lookup);
                     boxed(session, &tokenizer)
                 }
             }

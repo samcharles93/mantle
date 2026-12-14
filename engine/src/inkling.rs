@@ -24,8 +24,7 @@ use crate::forward::{
     moe_quant_scratch, moe_scratch_widths, quant_blocks_of,
 };
 use crate::generate::{
-    self, Model as GenerateModel, SpeculateNext, SpeculateOracle, SpeculativeDraft, Speculator,
-    VerifyAction,
+    self, Model as GenerateModel, SpeculateNext, accept_block, SpeculateOracle, SpeculativeDraft, Speculator,
 };
 use crate::kv::{AttnCache, KvDtype};
 use crate::prefill::project_batch;
@@ -2792,20 +2791,8 @@ impl SpeculativeDraft for InklingMtpModel {
             ));
         }
 
-        let mut k = 0usize;
-        let mut next: Option<SpeculateNext> = None;
-        while k < n {
-            let mut row = rows[k].clone();
-            match oracle.verify(k, &mut row, drafted[k], 0.0) {
-                VerifyAction::Accept => k += 1,
-                VerifyAction::Reject(rep) => {
-                    next = Some(SpeculateNext::Token(rep));
-                    break;
-                }
-            }
-        }
+        let (k, next) = accept_block(&rows, &drafted, &[], oracle);
         let accepted_count = k + 1;
-        let next = next.unwrap_or_else(|| SpeculateNext::Logits(rows[k].clone()));
         self.target.rollback_verify(accepted_count)?;
         self.draft.inject(self.target.taps(), pos, accepted_count)?;
 

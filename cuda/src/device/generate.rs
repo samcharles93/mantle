@@ -3,7 +3,7 @@
 //! they drive the CPU forward.
 
 use mantle_engine::generate::{
-    Model, SpeculateNext, SpeculateOracle, SpeculativeDraft, Speculator, VerifyAction,
+    Model, SpeculateNext, accept_block, SpeculateOracle, SpeculativeDraft, Speculator,
 };
 
 use super::{DeviceError, DeviceModel};
@@ -215,21 +215,8 @@ impl SpeculativeDraft for DeviceModel {
             ));
         }
 
-        let mut k = 0usize;
-        let mut next: Option<SpeculateNext> = None;
-        while k < setup.n {
-            let mut row = rows[k].clone();
-            let drafted_tok = setup.batch_i32[k + 1];
-            match oracle.verify(k, &mut row, drafted_tok, 0.0) {
-                VerifyAction::Accept => k += 1,
-                VerifyAction::Reject(rep) => {
-                    next = Some(SpeculateNext::Token(rep));
-                    break;
-                }
-            }
-        }
+        let (k, next) = accept_block(&rows, &setup.batch_i32[1..=setup.n], &[], oracle);
         let accepted_count = k + 1;
-        let next = next.unwrap_or_else(|| SpeculateNext::Logits(rows[k].clone()));
         self.rollback_verify_looped(accepted_count)
             .map_err(|e| e.to_string())?;
         self.inject_mtp_taps_if_active(setup.pos, accepted_count)

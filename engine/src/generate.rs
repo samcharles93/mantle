@@ -250,21 +250,30 @@ pub trait SpeculativeDraft {
 
 /// Verify `drafted` against the target rows of a block that starts with its
 /// anchor: row `k` is the target's prediction for `drafted[k]`, and row
-/// `drafted.len()` is the bonus position. Returns how many drafted tokens
-/// were accepted and the continuation: the rejection replacement, or the
-/// bonus row when every token was accepted.
+/// `drafted.len()` is the bonus position. `conf[k]` is the drafter's
+/// confidence in `drafted[k]`, 0 where it has none. Returns how many drafted
+/// tokens were accepted and the continuation: the rejection replacement, or
+/// the bonus row when every token was accepted.
+///
+/// Each row is verified on a copy, since the oracle may rewrite it, so
+/// `rows` stays as the target produced it for callers that trace it.
 pub fn accept_block(
-    mut rows: Vec<Vec<f32>>,
+    rows: &[Vec<f32>],
     drafted: &[i32],
+    conf: &[f32],
     oracle: &mut dyn SpeculateOracle,
 ) -> (usize, SpeculateNext) {
     for (k, &tok) in drafted.iter().enumerate() {
-        if let VerifyAction::Reject(rep) = oracle.verify(k, &mut rows[k], tok, 0.0) {
+        let mut row = rows[k].clone();
+        let ck = conf.get(k).copied().unwrap_or(0.0);
+        if let VerifyAction::Reject(rep) = oracle.verify(k, &mut row, tok, ck) {
             return (k, SpeculateNext::Token(rep));
         }
     }
-    let bonus = rows.swap_remove(drafted.len());
-    (drafted.len(), SpeculateNext::Logits(bonus))
+    (
+        drafted.len(),
+        SpeculateNext::Logits(rows[drafted.len()].clone()),
+    )
 }
 
 /// Token decoding for stream output.
@@ -752,7 +761,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                 draft_dists: Vec::new(),
                 confidence: 0.0,
             };
-            let (accepted, replacement) = accept_block(rows, &draft, &mut oracle);
+            let (accepted, replacement) = accept_block(&rows, &draft, &[], &mut oracle);
             drafter.record(draft.len(), accepted);
             stats.spec_rounds += 1;
             stats.spec_drafted += draft.len();
