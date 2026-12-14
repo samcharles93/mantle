@@ -314,49 +314,74 @@ fn encode(
         .zip(data.par_chunks_mut(chunk * blocks * 16))
         .enumerate()
         .try_for_each(|(chunk_index, (scale_slice, data_slice))| -> Result<()> {
-            let mut idx = vec![0u8; blocks * 32];
+            let chunk_rows = scale_slice.len() / (groups * 2);
             let mut q = [0i8; 32];
-            let mut work = vec![0f32; cols];
-            let mut fit_idx = vec![0u8; group];
-            for local_row in 0..scale_slice.len() / (groups * 2) {
-                let row = chunk_index * chunk + local_row;
-                let row_src = &src[row * cols..(row + 1) * cols];
-                // Padding past `cols` selects the level nearest zero.
-                idx.fill(nearest_level(0.0));
-                if let Some(factor) = factor {
-                    work.copy_from_slice(row_src);
+            if let Some(factor) = factor {
+                const TILE: usize = 32;
+                let stride = blocks * 32;
+                let mut idx_tile = vec![0u8; TILE * stride];
+                let mut work = vec![0f32; TILE * cols];
+                let mut fit_idx = vec![0u8; group];
+                let mut base = 0usize;
+                while base < chunk_rows {
+                    let take = (chunk_rows - base).min(TILE);
+                    let row0 = chunk_index * chunk + base;
+                    work[..take * cols].copy_from_slice(&src[row0 * cols..(row0 + take) * cols]);
+                    idx_tile[..take * stride].fill(nearest_level(0.0));
                     let mut status = Ok(());
-                    factor.sweep_row(
-                        &mut work,
+                    factor.sweep_rows_blocked(
+                        &mut work[..take * cols],
+                        take,
                         group,
-                        |g, x| {
+                        stride,
+                        |r, g, x| {
                             let c0 = g * group;
                             let h = fit_group(
                                 x,
                                 importance.map(|m| &m[c0..c0 + x.len()]),
                                 &mut fit_idx[..x.len()],
                             );
-                            if le::set_u16(scale_slice, (local_row * groups + g) * 2, h).is_none() {
+                            if le::set_u16(scale_slice, ((base + r) * groups + g) * 2, h).is_none()
+                            {
                                 status = Err(McfError::InvalidInput("mcf: nq4 payload too large"));
                             }
                             bf16_to_f32(h)
                         },
                         round,
-                        &mut idx[..cols],
+                        &mut idx_tile[..take * stride],
                     );
                     status?;
-                } else {
-                    for g in 0..groups {
-                        let c0 = g * group;
-                        let c1 = (c0 + group).min(cols);
-                        let h = fit_group(
-                            &row_src[c0..c1],
-                            importance.map(|m| &m[c0..c1]),
-                            &mut idx[c0..c1],
-                        );
-                        le::set_u16(scale_slice, (local_row * groups + g) * 2, h)
-                            .ok_or(McfError::InvalidInput("mcf: nq4 payload too large"))?;
+                    for r in 0..take {
+                        let local_row = base + r;
+                        let idx = &idx_tile[r * stride..(r + 1) * stride];
+                        for block in 0..blocks {
+                            for (slot, &i) in q.iter_mut().zip(&idx[block * 32..(block + 1) * 32]) {
+                                *slot = i as i8;
+                            }
+                            let offset = (local_row * blocks + block) * 16;
+                            pack_codes(&mut data_slice[offset..offset + 16], &q, 4)?;
+                        }
                     }
+                    base += take;
+                }
+                return Ok(());
+            }
+            let mut idx = vec![0u8; blocks * 32];
+            for local_row in 0..chunk_rows {
+                let row = chunk_index * chunk + local_row;
+                let row_src = &src[row * cols..(row + 1) * cols];
+                // Padding past `cols` selects the level nearest zero.
+                idx.fill(nearest_level(0.0));
+                for g in 0..groups {
+                    let c0 = g * group;
+                    let c1 = (c0 + group).min(cols);
+                    let h = fit_group(
+                        &row_src[c0..c1],
+                        importance.map(|m| &m[c0..c1]),
+                        &mut idx[c0..c1],
+                    );
+                    le::set_u16(scale_slice, (local_row * groups + g) * 2, h)
+                        .ok_or(McfError::InvalidInput("mcf: nq4 payload too large"))?;
                 }
                 for block in 0..blocks {
                     for (slot, &i) in q.iter_mut().zip(&idx[block * 32..(block + 1) * 32]) {

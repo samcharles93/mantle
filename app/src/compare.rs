@@ -327,6 +327,38 @@ pub(crate) struct PositionRow {
     agree: bool,
 }
 
+/// Runs `input` through `model`, using batched `forward_block` chunks when the
+/// driver supports them and falling back to per-token `forward_token` otherwise.
+fn forward_positions(
+    model: &mut dyn GenModel,
+    input: &[i32],
+    mut on_position: impl FnMut(usize, &[f32]) -> Result<(), String>,
+) -> Result<(), String> {
+    const CHUNK: usize = 64;
+    let mut pos = 0usize;
+    while pos < input.len() {
+        let end = (pos + CHUNK).min(input.len());
+        let chunk = &input[pos..end];
+        if chunk.len() >= 2
+            && let Some(block_res) = model.forward_block(chunk)
+        {
+            let rows = block_res?;
+            model.commit_block(chunk.len())?;
+            for (offset, logits) in rows.iter().enumerate() {
+                on_position(pos + offset, logits)?;
+            }
+            pos = end;
+            continue;
+        }
+        for (offset, &tok) in chunk.iter().enumerate() {
+            let logits = model.forward_token(tok)?;
+            on_position(pos + offset, &logits)?;
+        }
+        pos = end;
+    }
+    Ok(())
+}
+
 /// Runs the reference over the text, keeping each position's
 /// log-probabilities and argmax.
 pub(crate) fn score_reference(
@@ -335,12 +367,12 @@ pub(crate) fn score_reference(
 ) -> Result<Vec<PositionLogProbs>, String> {
     model.reset();
     let mut out = Vec::with_capacity(tokens.len() - 1);
-    for &tok in &tokens[..tokens.len() - 1] {
-        let logits = model.forward_token(tok)?;
+    forward_positions(model, &tokens[..tokens.len() - 1], |_i, logits| {
         let mut log_probs = vec![0.0f32; logits.len()];
-        let argmax = log_softmax_into(&mut log_probs, &logits);
+        let argmax = log_softmax_into(&mut log_probs, logits);
         out.push(PositionLogProbs { log_probs, argmax });
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -355,8 +387,7 @@ pub(crate) fn score_candidate(
     let mut agree = 0usize;
     let mut ref_nll = 0.0f64;
     let mut model_nll = 0.0f64;
-    for (i, &tok) in tokens[..tokens.len() - 1].iter().enumerate() {
-        let logits = model.forward_token(tok)?;
+    forward_positions(model, &tokens[..tokens.len() - 1], |i, logits| {
         if logits.len() != reference[i].log_probs.len() {
             return Err(format!(
                 "vocab size {} differs from reference {}",
@@ -365,7 +396,7 @@ pub(crate) fn score_candidate(
             ));
         }
         let mut log_probs = vec![0.0f32; logits.len()];
-        let argmax = log_softmax_into(&mut log_probs, &logits);
+        let argmax = log_softmax_into(&mut log_probs, logits);
         let agree_here = argmax == reference[i].argmax;
         if agree_here {
             agree += 1;
@@ -383,7 +414,8 @@ pub(crate) fn score_candidate(
             kl: kl_divergence(&reference[i].log_probs, &log_probs),
             agree: agree_here,
         });
-    }
+        Ok(())
+    })?;
     let kls: Vec<f64> = rows.iter().map(|row| row.kl).collect();
     Ok((summarize_compare(&kls, agree, ref_nll, model_nll), rows))
 }

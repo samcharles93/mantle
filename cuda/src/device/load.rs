@@ -42,7 +42,7 @@ impl DeviceModel {
         Self::from_instance(cuda, instance, options)
     }
 
-    pub(super) fn from_instance(
+    pub fn from_instance(
         cuda: Cuda,
         mut instance: Instance,
         options: &DeviceOptions,

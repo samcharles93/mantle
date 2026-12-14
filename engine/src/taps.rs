@@ -141,6 +141,11 @@ struct Recorder {
     moments: Option<Vec<MomentSlot>>,
     /// The tensor the previous routed row was recorded for.
     last: Option<usize>,
+    /// The owner tensor and exact activation buffer of the most recent routed
+    /// batch, so grouped batched projections (`q/k/v`, `gate/up`) alias onto
+    /// one [`SecondMoment`] just like per-token capture.
+    last_batch_owner: Option<usize>,
+    last_batch_buf: Vec<f32>,
 }
 
 impl Recorder {
@@ -159,6 +164,8 @@ impl Recorder {
             capacity,
             moments: moments.then(|| names.iter().map(|_| MomentSlot::Unseen).collect()),
             last: None,
+            last_batch_owner: None,
+            last_batch_buf: Vec::new(),
         }
     }
 
@@ -208,6 +215,79 @@ impl Recorder {
         let cols = self.cols[index];
         self.rows[index].index.is_empty()
             && (cols == 0 || self.off_route[index].len() < self.capacity * cols)
+    }
+
+    fn is_wanted(&self, name: &str) -> bool {
+        self.slot.contains_key(name)
+    }
+
+    fn record_batch(&mut self, name: &str, x: &[f32], n: usize, cols: usize) {
+        if n == 0 || cols == 0 {
+            return;
+        }
+        let Some(&index) = self.slot.get(name) else {
+            return;
+        };
+        let prev_cols = self.cols[index];
+        if prev_cols != 0 && prev_cols != cols {
+            return;
+        }
+        let batch = &x[..n * cols];
+        self.cols[index] = cols;
+        if self.in_off_route {
+            let rows = &mut self.off_route[index];
+            for row in batch.chunks_exact(cols) {
+                if rows.len() < self.capacity * cols {
+                    rows.extend_from_slice(row);
+                } else {
+                    break;
+                }
+            }
+            return;
+        }
+        for row in batch.chunks_exact(cols) {
+            self.rows[index].offer(row, self.capacity);
+        }
+        self.last = Some(index);
+        let Some(slots) = self.moments.as_mut() else {
+            return;
+        };
+        let same_as_last_batch =
+            self.last_batch_owner.is_some() && self.last_batch_buf.as_slice() == batch;
+        match &mut slots[index] {
+            MomentSlot::Own(moment) => {
+                for row in batch.chunks_exact(cols) {
+                    moment.push(row);
+                }
+                self.last_batch_owner = Some(index);
+                self.last_batch_buf.clear();
+                self.last_batch_buf.extend_from_slice(batch);
+            }
+            MomentSlot::Broken => {}
+            MomentSlot::Alias(r) => {
+                let r = *r;
+                if !(same_as_last_batch && self.last_batch_owner == Some(r)) {
+                    slots[index] = MomentSlot::Broken;
+                }
+            }
+            MomentSlot::Unseen => {
+                if same_as_last_batch
+                    && let Some(owner) = self.last_batch_owner
+                    && owner != index
+                {
+                    slots[index] = MomentSlot::Alias(owner);
+                } else {
+                    let mut moment = SecondMoment::new(cols);
+                    for row in batch.chunks_exact(cols) {
+                        moment.push(row);
+                    }
+                    slots[index] = MomentSlot::Own(moment);
+                    self.last_batch_owner = Some(index);
+                    self.last_batch_buf.clear();
+                    self.last_batch_buf.extend_from_slice(batch);
+                }
+            }
+        }
     }
 
     fn record(&mut self, name: &str, x: &[f32]) {
@@ -352,6 +432,29 @@ pub(crate) fn record(name: &str, x: &[f32]) {
             recorder.record(name, x);
         }
     });
+}
+
+/// Records a contiguous batch of `n` activation rows (width `cols`) for the
+/// tensor called `name`.
+///
+/// Called from the batched prefill paths. A no-op unless a session is open.
+pub(crate) fn record_batch(name: &str, x: &[f32], n: usize, cols: usize) {
+    let _ = RECORDER.try_with(|cell| {
+        if let Some(recorder) = cell.borrow_mut().as_mut() {
+            recorder.record_batch(name, x, n, cols);
+        }
+    });
+}
+
+/// True when an activation capture session is active and `name` is tracked.
+pub(crate) fn is_wanted(name: &str) -> bool {
+    RECORDER
+        .try_with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|recorder| recorder.is_wanted(name))
+        })
+        .unwrap_or(false)
 }
 
 /// True when an activation capture session is active on this thread.
@@ -673,5 +776,53 @@ mod tests {
             record("w", &[1.0]);
         }
         assert!(RECORDER.with(|cell| cell.borrow().is_none()));
+    }
+
+    #[test]
+    fn batched_capture_matches_per_row_moments_and_aliases() {
+        let names = vec!["q".to_string(), "k".to_string(), "o".to_string()];
+        let cols = 8usize;
+        let rows = 12usize;
+        let x: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.27).sin())
+            .collect();
+        let o_x: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.41).cos())
+            .collect();
+
+        // Single-row reference capture.
+        let s1 = begin_with_moments(&names, 6);
+        for r in 0..rows {
+            let xr = &x[r * cols..(r + 1) * cols];
+            record("q", xr);
+            record("k", xr);
+            record("o", &o_x[r * cols..(r + 1) * cols]);
+        }
+        let c1 = s1.finish();
+
+        // Batched capture split across two chunks (5 + 7 rows).
+        let s2 = begin_with_moments(&names, 6);
+        record_batch("q", &x[..5 * cols], 5, cols);
+        record_batch("k", &x[..5 * cols], 5, cols);
+        record_batch("o", &o_x[..5 * cols], 5, cols);
+        record_batch("q", &x[5 * cols..], 7, cols);
+        record_batch("k", &x[5 * cols..], 7, cols);
+        record_batch("o", &o_x[5 * cols..], 7, cols);
+        let c2 = s2.finish();
+
+        // q and k must alias the exact same Arc<CapturedMoments>.
+        let mq = c2.moments("q").expect("q moment");
+        let mk = c2.moments("k").expect("k moment");
+        assert!(Arc::ptr_eq(mq, mk), "batched q and k should share one H");
+        let mo = c2.moments("o").expect("o moment");
+        assert!(!Arc::ptr_eq(mq, mo), "o has distinct activations");
+        assert_eq!(mq.rows, rows as u64);
+        assert_eq!(mq.h, c1.moments("q").unwrap().h);
+        assert_eq!(mo.h, c1.moments("o").unwrap().h);
+        assert_eq!(
+            c2.get("q").unwrap().values,
+            c1.get("q").unwrap().values,
+            "reservoir order must match"
+        );
     }
 }

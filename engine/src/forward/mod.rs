@@ -1196,6 +1196,22 @@ impl Model {
         Ok(())
     }
 
+    /// Computes only the output head's normalized input and records it for an
+    /// active activation capture session, without running the vocabulary matvec.
+    pub(crate) fn record_output_head_tap(&mut self) -> Result<(), ForwardError> {
+        let eps = self.instance.rms_epsilon;
+        let hidden = self.dims.hidden;
+        match self.instance.head_input.norm() {
+            Some(output_norm) => {
+                let Scratch { x, norm, .. } = &mut self.scratch;
+                rms_norm(&mut norm[..hidden], &x[..hidden], &output_norm.values, eps);
+            }
+            None => self.stream_head()?,
+        }
+        crate::taps::record(self.instance.output.name(), &self.scratch.norm[..hidden]);
+        Ok(())
+    }
+
     fn output_head(&mut self) -> Result<(), ForwardError> {
         self.lm_head_runs += 1;
         let eps = self.instance.rms_epsilon;

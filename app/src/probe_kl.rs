@@ -25,7 +25,7 @@
 //! routed to it, so its own KL is mostly noise, and a forward per expert would
 //! run thousands of passes.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -40,6 +40,7 @@ use serde_json::{Value, json};
 use crate::compare::{
     PositionLogProbs, load_options, load_runner, score_candidate, score_reference,
 };
+use crate::importance::{Calibration, normalised};
 use crate::probe::{ProbeArgs, quantizable_targets};
 use crate::quantize::{QuantMethod, TensorInfo, quantize_tensor, read_tensor_f32};
 use crate::text::encode;
@@ -72,6 +73,19 @@ fn run_inner(
         )
         .into());
     }
+    #[cfg(not(feature = "cuda"))]
+    if args.backend == "cuda" {
+        return Err("probe: --backend cuda requires a CUDA build (just build-cuda)".into());
+    }
+
+    let importance: Option<HashMap<String, Vec<f32>>> = match args.importance.as_deref() {
+        Some(path) => Some(crate::importance::read(path)?),
+        None => None,
+    };
+    let calibration: Option<Calibration> = match args.calibration.as_deref() {
+        Some(path) => Some(Calibration::open(path, args.damp, args.act_order)?),
+        None => None,
+    };
 
     let (runner, tokenizer) = load_runner(model_path, args.tokens + 1).map_err(to_send)?;
     let text = std::fs::read_to_string(text_file)?;
@@ -114,6 +128,32 @@ fn run_inner(
         return Err("probe: none of the tensors is a weight the forward reads".into());
     }
 
+    #[cfg(feature = "cuda")]
+    let cuda_ctx = if args.backend == "cuda" {
+        // Verify CUDA is available up front before looping over candidates.
+        let _probe = mantle_cuda::Cuda::new().map_err(|e| format!("probe: cuda init: {e}"))?;
+        let mapped = File::map(model_path)?;
+        let label = model_path.display().to_string();
+        let dev_opts = mantle_cuda::DeviceOptions {
+            max_context: args.tokens + 1,
+            kv_type: mantle_cuda::DeviceKvType::F16,
+            ..mantle_cuda::DeviceOptions::default()
+        };
+        Some((mapped, label, dev_opts))
+    } else {
+        None
+    };
+
+    #[cfg(feature = "cuda")]
+    let reference = if let Some((mapped, label, dev_opts)) = &cuda_ctx {
+        let cuda = mantle_cuda::Cuda::new().map_err(|e| format!("probe: cuda init: {e}"))?;
+        let mut device = mantle_cuda::DeviceModel::load_from_file(cuda, mapped, label, dev_opts)
+            .map_err(|e| format!("probe: cuda reference load: {e}"))?;
+        score_reference(&mut device, window)?
+    } else {
+        score_reference(&mut runner, window)?
+    };
+    #[cfg(not(feature = "cuda"))]
     let reference = score_reference(&mut runner, window)?;
 
     let total = groups.len() * methods.len();
@@ -130,8 +170,19 @@ fn run_inner(
             let payloads: Vec<Vec<u8>> = members
                 .par_iter()
                 .zip(sources.par_iter())
-                .map(|((name, info), source)| {
+                .map(|((name, info), source)| -> Result<Vec<u8>, Error> {
                     let mut work = source.clone();
+                    let factor = match &calibration {
+                        Some(cal) if matches!(method.family, 'n' | 't') => {
+                            cal.factor(name, info.shape[1])?
+                        }
+                        _ => None,
+                    };
+                    let diag_imp = factor.as_deref().and_then(|f| normalised(f.diag()));
+                    let imp = importance
+                        .as_ref()
+                        .and_then(|map| map.get(name).map(Vec::as_slice))
+                        .or(diag_imp.as_deref());
                     quantize_tensor(
                         name,
                         &mut work,
@@ -141,20 +192,60 @@ fn run_inner(
                         None,
                         None,
                         None,
-                        // KL scoring captures no activations, so the
-                        // activation-aware encoders run unweighted here.
-                        None,
-                        None,
+                        imp,
+                        factor.as_deref(),
                     )
                     .map(|(payload, _, _)| payload)
+                    .map_err(|err| err.to_string().into())
                 })
                 .collect::<Result<_, _>>()?;
             let bytes: u64 = payloads.iter().map(|p| p.len() as u64).sum();
 
-            let (mut swapped, displaced) = swap_in(runner, members, payloads, method)?;
-            let scored = score_candidate(&mut swapped, window, &reference);
-            runner = restore(swapped, members, displaced)?;
-            let (stats, _) = scored?;
+            #[cfg(feature = "cuda")]
+            let stats = if let Some((mapped, label, dev_opts)) = &cuda_ctx {
+                let load_opts = mantle_engine::loader::LoadOptions {
+                    build_quant_cache: false,
+                    cache_q8: false,
+                    cache_type: mantle_engine::kv::KvDtype::F16,
+                    ..mantle_engine::loader::LoadOptions::default()
+                };
+                let mut dev_instance = mantle_engine::loader::load_model_from_file(
+                    mapped,
+                    label,
+                    dev_opts.max_context,
+                    &load_opts,
+                )?;
+                for ((name, info), payload) in members.iter().zip(payloads) {
+                    for slot in dev_instance.weight_slots_named(name) {
+                        let mat = Mat::from_owned_raw(
+                            info.shape[0],
+                            info.shape[1],
+                            method.dtype,
+                            payload.clone(),
+                        )?;
+                        let weight = weight_from_mat(name, mat, false, &load_opts)?;
+                        *slot.weight = weight;
+                    }
+                }
+                let cuda =
+                    mantle_cuda::Cuda::new().map_err(|e| format!("probe: cuda init: {e}"))?;
+                let mut device =
+                    mantle_cuda::DeviceModel::from_instance(cuda, dev_instance, dev_opts)
+                        .map_err(|e| format!("probe: cuda candidate load: {e}"))?;
+                score_candidate(&mut device, window, &reference)?.0
+            } else {
+                let (mut swapped, displaced) = swap_in(runner, members, payloads, method)?;
+                let scored = score_candidate(&mut swapped, window, &reference);
+                runner = restore(swapped, members, displaced)?;
+                scored?.0
+            };
+            #[cfg(not(feature = "cuda"))]
+            let stats = {
+                let (mut swapped, displaced) = swap_in(runner, members, payloads, method)?;
+                let scored = score_candidate(&mut swapped, window, &reference);
+                runner = restore(swapped, members, displaced)?;
+                scored?.0
+            };
 
             done += 1;
             let per = started.elapsed().as_secs_f64() / done as f64;
@@ -185,6 +276,16 @@ fn run_inner(
 
     // Zero here means every swap was undone and the forward is deterministic,
     // which the per-candidate scores depend on.
+    #[cfg(feature = "cuda")]
+    let baseline = if let Some((mapped, label, dev_opts)) = &cuda_ctx {
+        let cuda = mantle_cuda::Cuda::new().map_err(|e| format!("probe: cuda init: {e}"))?;
+        let mut device = mantle_cuda::DeviceModel::load_from_file(cuda, mapped, label, dev_opts)
+            .map_err(|e| format!("probe: cuda baseline load: {e}"))?;
+        score_candidate(&mut device, window, &reference)?.0.mean_kl
+    } else {
+        untouched_kl(&mut runner, window, &reference)?
+    };
+    #[cfg(not(feature = "cuda"))]
     let baseline = untouched_kl(&mut runner, window, &reference)?;
     if baseline != 0.0 {
         return Err(format!(

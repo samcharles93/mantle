@@ -162,6 +162,146 @@ impl HessianFactor {
         }
     }
 
+    /// Sweeps `num_rows` contiguous rows of width `cols` using blocked GPTQ
+    /// (`BC = 128` columns), turning the trailing error propagation into a
+    /// cache-friendly GEMM (`W[:, b1:] -= E @ U[b0..b1, b1:]`).
+    ///
+    /// Mathematically equivalent to calling [`Self::sweep_row`] on each row,
+    /// differing only in floating-point summation order. `work` has length
+    /// `num_rows * cols` and is consumed as working storage; `codes` has length
+    /// `num_rows * code_stride` (`code_stride >= cols`), and `codes[r *
+    /// code_stride + c]` receives row `r`, column `c`'s code.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sweep_rows_blocked<C: Copy>(
+        &self,
+        work: &mut [f32],
+        num_rows: usize,
+        group: usize,
+        code_stride: usize,
+        mut fit: impl FnMut(usize, usize, &[f32]) -> f32,
+        round: impl Fn(f32, f32) -> (C, f32),
+        codes: &mut [C],
+    ) {
+        let cols = self.cols;
+        if num_rows == 0 || cols == 0 {
+            return;
+        }
+        debug_assert_eq!(work.len(), num_rows * cols);
+        debug_assert!(code_stride >= cols);
+        debug_assert!(codes.len() >= num_rows * code_stride);
+
+        // Fall back to single-row sweeps when blocking cannot amortise `U`
+        // streaming or when `group` does not divide / get divided by `BC`.
+        const BC: usize = 128;
+        let aligned_group = group != 0 && (BC.is_multiple_of(group) || group.is_multiple_of(BC));
+        if num_rows == 1 || cols <= BC || !aligned_group {
+            for r in 0..num_rows {
+                let row = &mut work[r * cols..(r + 1) * cols];
+                let dst = &mut codes[r * code_stride..r * code_stride + cols];
+                self.sweep_row(row, group, |g, slice| fit(r, g, slice), &round, dst);
+            }
+            return;
+        }
+
+        let mut err_block = vec![0f32; num_rows * BC];
+
+        if let Some(perm) = &self.perm {
+            let groups = cols.div_ceil(group);
+            let mut scales = vec![0f32; num_rows * groups];
+            for r in 0..num_rows {
+                let row = &work[r * cols..(r + 1) * cols];
+                for g in 0..groups {
+                    let c0 = g * group;
+                    let c1 = (c0 + group).min(cols);
+                    scales[r * groups + g] = fit(r, g, &row[c0..c1]);
+                }
+            }
+            // Permute all rows into sweep order.
+            let mut pwork = vec![0f32; num_rows * cols];
+            for r in 0..num_rows {
+                let src = &work[r * cols..(r + 1) * cols];
+                let dst = &mut pwork[r * cols..(r + 1) * cols];
+                for (k, &c) in perm.iter().enumerate() {
+                    dst[k] = src[c];
+                }
+            }
+            let mut b0 = 0usize;
+            while b0 < cols {
+                let b1 = (b0 + BC).min(cols);
+                let bw = b1 - b0;
+                for r in 0..num_rows {
+                    let wrow = &mut pwork[r * cols..(r + 1) * cols];
+                    let erow = &mut err_block[r * bw..(r + 1) * bw];
+                    let crow = &mut codes[r * code_stride..r * code_stride + cols];
+                    let srow = &scales[r * groups..(r + 1) * groups];
+                    for k in b0..b1 {
+                        let c = perm[k];
+                        let (code, value) = round(wrow[k], srow[c / group]);
+                        crow[c] = code;
+                        let urow = &self.u[k * cols..(k + 1) * cols];
+                        let e = (wrow[k] - value) / urow[k];
+                        erow[k - b0] = e;
+                        for (w, &uij) in wrow[k + 1..b1].iter_mut().zip(&urow[k + 1..b1]) {
+                            *w -= e * uij;
+                        }
+                    }
+                }
+                if b1 < cols {
+                    gemm_sub_trailing(
+                        &mut pwork,
+                        cols,
+                        &err_block[..num_rows * bw],
+                        &self.u,
+                        num_rows,
+                        b0,
+                        b1,
+                    );
+                }
+                b0 = b1;
+            }
+            return;
+        }
+
+        // Column-order blocked sweep.
+        let mut cur_scale = vec![0f32; num_rows];
+        let mut b0 = 0usize;
+        while b0 < cols {
+            let b1 = (b0 + BC).min(cols);
+            let bw = b1 - b0;
+            for r in 0..num_rows {
+                let wrow = &mut work[r * cols..(r + 1) * cols];
+                let erow = &mut err_block[r * bw..(r + 1) * bw];
+                let crow = &mut codes[r * code_stride..r * code_stride + cols];
+                for i in b0..b1 {
+                    if i.is_multiple_of(group) {
+                        let end = (i + group).min(cols);
+                        cur_scale[r] = fit(r, i / group, &wrow[i..end]);
+                    }
+                    let (code, value) = round(wrow[i], cur_scale[r]);
+                    crow[i] = code;
+                    let urow = &self.u[i * cols..(i + 1) * cols];
+                    let e = (wrow[i] - value) / urow[i];
+                    erow[i - b0] = e;
+                    for (w, &uij) in wrow[i + 1..b1].iter_mut().zip(&urow[i + 1..b1]) {
+                        *w -= e * uij;
+                    }
+                }
+            }
+            if b1 < cols {
+                gemm_sub_trailing(
+                    work,
+                    cols,
+                    &err_block[..num_rows * bw],
+                    &self.u,
+                    num_rows,
+                    b0,
+                    b1,
+                );
+            }
+            b0 = b1;
+        }
+    }
+
     /// Spreads sweep position `i`'s rounding error over the positions after it.
     fn feed_back(&self, row: &mut [f32], i: usize, value: f32) {
         let cols = self.cols;
@@ -244,8 +384,24 @@ impl SecondMoment {
             .enumerate()
             .for_each(|(i, row)| {
                 let ti = &t[i * n..(i + 1) * n];
-                for (j, slot) in row[..=i].iter_mut().enumerate() {
-                    *slot += dot(ti, &t[j * n..(j + 1) * n]);
+                let mut j = 0usize;
+                while j + 4 <= i + 1 {
+                    let d = dot4_f64(
+                        ti,
+                        &t[j * n..(j + 1) * n],
+                        &t[(j + 1) * n..(j + 2) * n],
+                        &t[(j + 2) * n..(j + 3) * n],
+                        &t[(j + 3) * n..(j + 4) * n],
+                    );
+                    row[j] += d[0];
+                    row[j + 1] += d[1];
+                    row[j + 2] += d[2];
+                    row[j + 3] += d[3];
+                    j += 4;
+                }
+                while j <= i {
+                    row[j] += dot(ti, &t[j * n..(j + 1) * n]);
+                    j += 1;
                 }
             });
         self.pending.clear();
@@ -270,46 +426,158 @@ impl SecondMoment {
 }
 
 /// Overwrites the lower triangle of the row-major `a` with its Cholesky
-/// factor `L` (`a = L L^T`). Dot-product form: row `i` needs only rows
-/// before it, and every inner product runs over contiguous memory.
+/// factor `L` (`a = L L^T`) using right-looking blocked panels (`NB = 64`)
+/// with parallel trailing rank-`k` updates.
 fn cholesky_lower_in_place(a: &mut [f64], n: usize) -> Result<()> {
-    for i in 0..n {
-        let (done, rest) = a.split_at_mut(i * n);
-        let row_i = &mut rest[..n];
-        for j in 0..i {
-            let row_j = &done[j * n..j * n + j + 1];
-            let s = dot(&row_i[..j], &row_j[..j]);
-            row_i[j] = (row_i[j] - s) / row_j[j];
+    const NB: usize = 64;
+    let mut k0 = 0usize;
+    while k0 < n {
+        let k1 = (k0 + NB).min(n);
+        let kb = k1 - k0;
+
+        // 1. Factor diagonal panel `a[k0..k1, k0..k1]`.
+        for i in k0..k1 {
+            let (done, rest) = a.split_at_mut(i * n);
+            let row_i = &mut rest[..n];
+            for j in k0..i {
+                let row_j = &done[j * n..j * n + n];
+                let s = dot(&row_i[k0..j], &row_j[k0..j]);
+                row_i[j] = (row_i[j] - s) / row_j[j];
+            }
+            let s = dot(&row_i[k0..i], &row_i[k0..i]);
+            let d = row_i[i] - s;
+            if !(d > 0.0 && d.is_finite()) {
+                return Err(McfError::InvalidInput(
+                    "mcf: input statistics are not positive definite",
+                ));
+            }
+            row_i[i] = d.sqrt();
         }
-        let s = dot(&row_i[..i], &row_i[..i]);
-        let d = row_i[i] - s;
-        if !(d > 0.0 && d.is_finite()) {
-            return Err(McfError::InvalidInput(
-                "mcf: input statistics are not positive definite",
-            ));
+
+        if k1 == n {
+            break;
         }
-        row_i[i] = d.sqrt();
+
+        // Copy diagonal panel `L_11` (`kb x kb`) for parallel panel solves.
+        let mut l11 = vec![0f64; kb * kb];
+        for i in 0..kb {
+            l11[i * kb..i * kb + i + 1]
+                .copy_from_slice(&a[(k0 + i) * n + k0..(k0 + i) * n + k0 + i + 1]);
+        }
+
+        // 2. Solve sub-diagonal panel `L_21 = A_21 L_11^{-T}` in parallel and
+        //    stash a dense copy of `L_21` (`(n - k1) x kb`) for the update.
+        let rem = n - k1;
+        let mut l21 = vec![0f64; rem * kb];
+        a[k1 * n..]
+            .par_chunks_mut(n)
+            .zip(l21.par_chunks_mut(kb))
+            .for_each(|(row_i, p_i)| {
+                for j in 0..kb {
+                    let s = dot(&p_i[..j], &l11[j * kb..j * kb + j]);
+                    let v = (row_i[k0 + j] - s) / l11[j * kb + j];
+                    row_i[k0 + j] = v;
+                    p_i[j] = v;
+                }
+            });
+
+        // 3. Trailing symmetric rank-`kb` update: `A_22 -= L_21 L_21^T`.
+        a[k1 * n..]
+            .par_chunks_mut(n)
+            .enumerate()
+            .for_each(|(ri, row_i)| {
+                let pi = &l21[ri * kb..(ri + 1) * kb];
+                let mut rj = 0usize;
+                while rj + 4 <= ri + 1 {
+                    let d = dot4_f64(
+                        pi,
+                        &l21[rj * kb..(rj + 1) * kb],
+                        &l21[(rj + 1) * kb..(rj + 2) * kb],
+                        &l21[(rj + 2) * kb..(rj + 3) * kb],
+                        &l21[(rj + 3) * kb..(rj + 4) * kb],
+                    );
+                    row_i[k1 + rj] -= d[0];
+                    row_i[k1 + rj + 1] -= d[1];
+                    row_i[k1 + rj + 2] -= d[2];
+                    row_i[k1 + rj + 3] -= d[3];
+                    rj += 4;
+                }
+                while rj <= ri {
+                    row_i[k1 + rj] -= dot(pi, &l21[rj * kb..(rj + 1) * kb]);
+                    rj += 1;
+                }
+            });
+
+        k0 = k1;
     }
     Ok(())
 }
 
 /// The inverse of the lower triangular `l`, returned transposed (row `j` of
-/// the result is column `j` of `L^-1`) so each column is built contiguously.
+/// the result is column `j` of `L^-1`) so each column is built contiguously
+/// in parallel.
 fn lower_inverse_transposed(l: &[f64], n: usize) -> Vec<f64> {
     let mut m = vec![0f64; n * n];
-    for j in 0..n {
-        let col = &mut m[j * n..(j + 1) * n];
+    m.par_chunks_mut(n).enumerate().for_each(|(j, col)| {
         col[j] = 1.0 / l[j * n + j];
         for i in j + 1..n {
             let s = dot(&l[i * n + j..i * n + i], &col[j..i]);
             col[i] = -s / l[i * n + i];
         }
-    }
+    });
     m
+}
+
+/// Trailing blocked GPTQ GEMM update:
+/// `work[r, j] -= sum_{k in b0..b1} err[r, k - b0] * u[k, j]`
+/// for all `r in 0..num_rows` and `j in b1..cols`.
+fn gemm_sub_trailing(
+    work: &mut [f32],
+    cols: usize,
+    err: &[f32],
+    u: &[f32],
+    num_rows: usize,
+    b0: usize,
+    b1: usize,
+) {
+    let bw = b1 - b0;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: avx2 + fma detected above; slices checked by caller.
+        unsafe {
+            avx2::gemm_sub_trailing(work, cols, err, u, num_rows, b0, b1);
+        }
+        return;
+    }
+    for r in 0..num_rows {
+        let wrow = &mut work[r * cols + b1..(r + 1) * cols];
+        let erow = &err[r * bw..(r + 1) * bw];
+        for (dk, &e) in erow.iter().enumerate() {
+            let urow = &u[(b0 + dk) * cols + b1..(b0 + dk + 1) * cols];
+            for (w, &uij) in wrow.iter_mut().zip(urow) {
+                *w -= e * uij;
+            }
+        }
+    }
+}
+
+/// Four simultaneous f64 dot products against a shared vector `a`.
+fn dot4_f64(a: &[f64], b0: &[f64], b1: &[f64], b2: &[f64], b3: &[f64]) -> [f64; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: avx2 + fma detected above; all slices have length `a.len()`.
+        return unsafe { avx2::dot4_f64(a, b0, b1, b2, b3) };
+    }
+    [dot(a, b0), dot(a, b1), dot(a, b2), dot(a, b3)]
 }
 
 /// Four independent accumulators, so the loop vectorises and pipelines.
 fn dot(a: &[f64], b: &[f64]) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: avx2 + fma detected above.
+        return unsafe { avx2::dot_f64(a, b) };
+    }
     let mut acc = [0f64; 4];
     let (ac, ar) = a.as_chunks::<4>();
     let (bc, br) = b.as_chunks::<4>();
@@ -323,6 +591,218 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
         s += x * y;
     }
     s
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use core::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn hsum_pd(v: __m256d) -> f64 {
+        // SAFETY: caller has AVX2.
+        unsafe {
+            let hi = _mm256_extractf128_pd::<1>(v);
+            let lo = _mm256_castpd256_pd128(v);
+            let sum2 = _mm_add_pd(lo, hi);
+            let hi64 = _mm_unpackhi_pd(sum2, sum2);
+            _mm_cvtsd_f64(_mm_add_sd(sum2, hi64))
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
+        let n = a.len().min(b.len());
+        let (ap, bp) = (a.as_ptr(), b.as_ptr());
+        let mut i = 0usize;
+        // SAFETY: all loads stay within `n`.
+        unsafe {
+            let mut acc0 = _mm256_setzero_pd();
+            let mut acc1 = _mm256_setzero_pd();
+            while i + 8 <= n {
+                acc0 =
+                    _mm256_fmadd_pd(_mm256_loadu_pd(ap.add(i)), _mm256_loadu_pd(bp.add(i)), acc0);
+                acc1 = _mm256_fmadd_pd(
+                    _mm256_loadu_pd(ap.add(i + 4)),
+                    _mm256_loadu_pd(bp.add(i + 4)),
+                    acc1,
+                );
+                i += 8;
+            }
+            if i + 4 <= n {
+                acc0 =
+                    _mm256_fmadd_pd(_mm256_loadu_pd(ap.add(i)), _mm256_loadu_pd(bp.add(i)), acc0);
+                i += 4;
+            }
+            let mut s = hsum_pd(_mm256_add_pd(acc0, acc1));
+            while i < n {
+                s += *ap.add(i) * *bp.add(i);
+                i += 1;
+            }
+            s
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn dot4_f64(
+        a: &[f64],
+        b0: &[f64],
+        b1: &[f64],
+        b2: &[f64],
+        b3: &[f64],
+    ) -> [f64; 4] {
+        let n = a
+            .len()
+            .min(b0.len())
+            .min(b1.len())
+            .min(b2.len())
+            .min(b3.len());
+        let (ap, p0, p1, p2, p3) = (
+            a.as_ptr(),
+            b0.as_ptr(),
+            b1.as_ptr(),
+            b2.as_ptr(),
+            b3.as_ptr(),
+        );
+        let mut i = 0usize;
+        // SAFETY: all loads stay within `n`.
+        unsafe {
+            let mut c0 = _mm256_setzero_pd();
+            let mut c1 = _mm256_setzero_pd();
+            let mut c2 = _mm256_setzero_pd();
+            let mut c3 = _mm256_setzero_pd();
+            while i + 4 <= n {
+                let va = _mm256_loadu_pd(ap.add(i));
+                c0 = _mm256_fmadd_pd(va, _mm256_loadu_pd(p0.add(i)), c0);
+                c1 = _mm256_fmadd_pd(va, _mm256_loadu_pd(p1.add(i)), c1);
+                c2 = _mm256_fmadd_pd(va, _mm256_loadu_pd(p2.add(i)), c2);
+                c3 = _mm256_fmadd_pd(va, _mm256_loadu_pd(p3.add(i)), c3);
+                i += 4;
+            }
+            let mut out = [hsum_pd(c0), hsum_pd(c1), hsum_pd(c2), hsum_pd(c3)];
+            while i < n {
+                let va = *ap.add(i);
+                out[0] += va * *p0.add(i);
+                out[1] += va * *p1.add(i);
+                out[2] += va * *p2.add(i);
+                out[3] += va * *p3.add(i);
+                i += 1;
+            }
+            out
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn gemm_sub_trailing(
+        work: &mut [f32],
+        cols: usize,
+        err: &[f32],
+        u: &[f32],
+        num_rows: usize,
+        b0: usize,
+        b1: usize,
+    ) {
+        let bw = b1 - b0;
+        let wp = work.as_mut_ptr();
+        let ep = err.as_ptr();
+        let up = u.as_ptr();
+        // Tile 4 rows x 16 trailing columns at a time so each `u` vector is
+        // reused across 4 rows in registers.
+        // SAFETY: indices stay inside `work[..num_rows*cols]`, `err[..num_rows*bw]`, `u[..cols*cols]`.
+        unsafe {
+            let mut r = 0usize;
+            while r + 4 <= num_rows {
+                let (w0, w1, w2, w3) = (
+                    wp.add(r * cols),
+                    wp.add((r + 1) * cols),
+                    wp.add((r + 2) * cols),
+                    wp.add((r + 3) * cols),
+                );
+                let (e0, e1, e2, e3) = (
+                    ep.add(r * bw),
+                    ep.add((r + 1) * bw),
+                    ep.add((r + 2) * bw),
+                    ep.add((r + 3) * bw),
+                );
+                let mut j = b1;
+                while j + 16 <= cols {
+                    let mut a00 = _mm256_loadu_ps(w0.add(j));
+                    let mut a01 = _mm256_loadu_ps(w0.add(j + 8));
+                    let mut a10 = _mm256_loadu_ps(w1.add(j));
+                    let mut a11 = _mm256_loadu_ps(w1.add(j + 8));
+                    let mut a20 = _mm256_loadu_ps(w2.add(j));
+                    let mut a21 = _mm256_loadu_ps(w2.add(j + 8));
+                    let mut a30 = _mm256_loadu_ps(w3.add(j));
+                    let mut a31 = _mm256_loadu_ps(w3.add(j + 8));
+                    for dk in 0..bw {
+                        let urow = up.add((b0 + dk) * cols + j);
+                        let u0 = _mm256_loadu_ps(urow);
+                        let u1 = _mm256_loadu_ps(urow.add(8));
+                        let b_e0 = _mm256_set1_ps(*e0.add(dk));
+                        a00 = _mm256_fnmadd_ps(b_e0, u0, a00);
+                        a01 = _mm256_fnmadd_ps(b_e0, u1, a01);
+                        let b_e1 = _mm256_set1_ps(*e1.add(dk));
+                        a10 = _mm256_fnmadd_ps(b_e1, u0, a10);
+                        a11 = _mm256_fnmadd_ps(b_e1, u1, a11);
+                        let b_e2 = _mm256_set1_ps(*e2.add(dk));
+                        a20 = _mm256_fnmadd_ps(b_e2, u0, a20);
+                        a21 = _mm256_fnmadd_ps(b_e2, u1, a21);
+                        let b_e3 = _mm256_set1_ps(*e3.add(dk));
+                        a30 = _mm256_fnmadd_ps(b_e3, u0, a30);
+                        a31 = _mm256_fnmadd_ps(b_e3, u1, a31);
+                    }
+                    _mm256_storeu_ps(w0.add(j), a00);
+                    _mm256_storeu_ps(w0.add(j + 8), a01);
+                    _mm256_storeu_ps(w1.add(j), a10);
+                    _mm256_storeu_ps(w1.add(j + 8), a11);
+                    _mm256_storeu_ps(w2.add(j), a20);
+                    _mm256_storeu_ps(w2.add(j + 8), a21);
+                    _mm256_storeu_ps(w3.add(j), a30);
+                    _mm256_storeu_ps(w3.add(j + 8), a31);
+                    j += 16;
+                }
+                while j < cols {
+                    let (mut s0, mut s1, mut s2, mut s3) =
+                        (*w0.add(j), *w1.add(j), *w2.add(j), *w3.add(j));
+                    for dk in 0..bw {
+                        let uv = *up.add((b0 + dk) * cols + j);
+                        s0 -= *e0.add(dk) * uv;
+                        s1 -= *e1.add(dk) * uv;
+                        s2 -= *e2.add(dk) * uv;
+                        s3 -= *e3.add(dk) * uv;
+                    }
+                    *w0.add(j) = s0;
+                    *w1.add(j) = s1;
+                    *w2.add(j) = s2;
+                    *w3.add(j) = s3;
+                    j += 1;
+                }
+                r += 4;
+            }
+            while r < num_rows {
+                let wr = wp.add(r * cols);
+                let er = ep.add(r * bw);
+                let mut j = b1;
+                while j + 8 <= cols {
+                    let mut a0 = _mm256_loadu_ps(wr.add(j));
+                    for dk in 0..bw {
+                        let u0 = _mm256_loadu_ps(up.add((b0 + dk) * cols + j));
+                        a0 = _mm256_fnmadd_ps(_mm256_set1_ps(*er.add(dk)), u0, a0);
+                    }
+                    _mm256_storeu_ps(wr.add(j), a0);
+                    j += 8;
+                }
+                while j < cols {
+                    let mut s = *wr.add(j);
+                    for dk in 0..bw {
+                        s -= *er.add(dk) * *up.add((b0 + dk) * cols + j);
+                    }
+                    *wr.add(j) = s;
+                    j += 1;
+                }
+                r += 1;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -502,5 +982,137 @@ mod tests {
         let mut bad = eye.clone();
         bad[4] = f32::NAN;
         assert!(HessianFactor::from_hessian(&bad, 4, DEFAULT_DAMP, false).is_err());
+    }
+
+    #[test]
+    fn blocked_cholesky_and_sweep_match_reference_above_block_size() {
+        // Width > NB (64) and > BC (128), plus odd tail not divisible by 16.
+        let (rows, cols, samples) = (17, 293, 300);
+        let x = activations(samples, cols);
+        let mut sm = SecondMoment::new(cols);
+        for r in x.chunks_exact(cols) {
+            sm.push(r);
+        }
+        let h_sm = sm.mean();
+        let h_ref = hessian(&x, samples, cols);
+        let max_h_diff = h_sm
+            .iter()
+            .zip(&h_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            max_h_diff < 1e-6,
+            "SecondMoment::mean diverged by {max_h_diff}"
+        );
+
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|k| {
+                let t = ((k as u64).wrapping_mul(2_246_822_519) % 10_007) as f32 / 10_007.0 - 0.5;
+                t * 3.5
+            })
+            .collect();
+
+        for act_order in [false, true] {
+            let f = HessianFactor::from_hessian(&h_sm, cols, DEFAULT_DAMP, act_order).unwrap();
+            // Verify inverse identity on the multi-panel factor (`cols = 293 > 4 * 64`).
+            let mut max_id_err = 0f64;
+            let col = |k: usize| f.perm.as_ref().map_or(k, |p| p[k]);
+            let mean = (0..cols)
+                .map(|i| f64::from(h_sm[i * cols + i]))
+                .sum::<f64>()
+                / cols as f64;
+            // Check 16 sampled rows of (U^T U H_damped) against I.
+            for i in (0..cols).step_by(19) {
+                // First compute row `i` of `H_inv = U^T U`.
+                let mut hinv_i = vec![0f64; cols];
+                for t in 0..=i {
+                    let uti = f64::from(f.u[t * cols + i]);
+                    for (k, slot) in hinv_i.iter_mut().enumerate().skip(t) {
+                        *slot += uti * f64::from(f.u[t * cols + k]);
+                    }
+                }
+                for j in (0..cols).step_by(19) {
+                    let mut s = 0f64;
+                    for (k, &hik) in hinv_i.iter().enumerate() {
+                        let hk = f64::from(h_sm[col(k) * cols + col(j)])
+                            + if k == j { DEFAULT_DAMP * mean } else { 0.0 };
+                        s += hik * hk;
+                    }
+                    let want = if i == j { 1.0 } else { 0.0 };
+                    max_id_err = max_id_err.max((s - want).abs());
+                }
+            }
+            assert!(
+                max_id_err < 1e-3,
+                "blocked Cholesky act_order={act_order} off identity by {max_id_err}"
+            );
+
+            // Compare blocked sweep vs single-row reference sweep.
+            let group = 64usize;
+            let fit = |slice: &[f32]| -> f32 {
+                let amax = slice.iter().map(|v| v.abs()).fold(0f32, f32::max);
+                if amax == 0.0 { 0.0 } else { amax / 7.0 }
+            };
+            let round = |v: f32, s: f32| -> (i8, f32) {
+                if s == 0.0 {
+                    return (0, 0.0);
+                }
+                let q = (v / s).round().clamp(-7.0, 7.0) as i8;
+                (q, f32::from(q) * s)
+            };
+
+            let mut work_ref = w.clone();
+            let mut codes_ref = vec![0i8; rows * cols];
+            let mut scales_ref = vec![0f32; rows * cols.div_ceil(group)];
+            for r in 0..rows {
+                let groups = cols.div_ceil(group);
+                f.sweep_row(
+                    &mut work_ref[r * cols..(r + 1) * cols],
+                    group,
+                    |g, slice| {
+                        let s = fit(slice);
+                        scales_ref[r * groups + g] = s;
+                        s
+                    },
+                    round,
+                    &mut codes_ref[r * cols..(r + 1) * cols],
+                );
+            }
+
+            let mut work_blk = w.clone();
+            let mut codes_blk = vec![0i8; rows * cols];
+            let mut scales_blk = vec![0f32; rows * cols.div_ceil(group)];
+            let groups = cols.div_ceil(group);
+            f.sweep_rows_blocked(
+                &mut work_blk,
+                rows,
+                group,
+                cols,
+                |r, g, slice| {
+                    let s = fit(slice);
+                    scales_blk[r * groups + g] = s;
+                    s
+                },
+                round,
+                &mut codes_blk,
+            );
+
+            let mut q_ref = vec![0f32; rows * cols];
+            let mut q_blk = vec![0f32; rows * cols];
+            for r in 0..rows {
+                for c in 0..cols {
+                    q_ref[r * cols + c] =
+                        f32::from(codes_ref[r * cols + c]) * scales_ref[r * groups + c / group];
+                    q_blk[r * cols + c] =
+                        f32::from(codes_blk[r * cols + c]) * scales_blk[r * groups + c / group];
+                }
+            }
+            let e_ref = output_error(&w, &q_ref, &x, rows, cols);
+            let e_blk = output_error(&w, &q_blk, &x, rows, cols);
+            assert!(
+                (e_blk - e_ref).abs() < 1e-4,
+                "blocked vs ref output error diverged (act_order={act_order}): blk={e_blk:.6} vs ref={e_ref:.6}"
+            );
+        }
     }
 }

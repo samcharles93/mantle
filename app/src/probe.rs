@@ -138,6 +138,10 @@ pub struct ProbeArgs {
     /// With `--calibration`, as `quantize --act-order`
     #[arg(long = "act-order")]
     pub act_order: bool,
+
+    /// Backend for `--score kl` (`cpu` or `cuda`)
+    #[arg(long = "backend", default_value = "cpu", value_parser = ["cpu", "cuda"])]
+    pub backend: String,
 }
 
 /// One candidate's measurement for one tensor.
@@ -190,6 +194,11 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let method_names: Vec<String> = methods.iter().map(|m| m.name.clone()).collect();
     if args.score == "kl" {
         return crate::probe_kl::run(&model_path, &text_file, &methods, &args, &out);
+    }
+    if args.backend != "cpu" {
+        return Err(
+            "probe: --score output requires --backend cpu; use --score kl --backend cuda".into(),
+        );
     }
 
     // Use the normal loader, so the captured activations match a real run.
@@ -249,13 +258,15 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         taps::begin(&wanted, args.rows)
     };
-    let mut ran = 0usize;
-    for &token in &window[..window.len() - 1] {
-        if args.chunk > 0 && ran > 0 && ran.is_multiple_of(args.chunk) {
+    let prompt = &window[..window.len() - 1];
+    let ran = prompt.len();
+    if args.chunk > 0 {
+        for chunk in prompt.chunks(args.chunk) {
             model.reset();
+            model.prefill(chunk)?;
         }
-        model.forward_token(token)?;
-        ran += 1;
+    } else {
+        model.prefill(prompt)?;
     }
     let captured = session.finish();
     if captured.is_empty() {

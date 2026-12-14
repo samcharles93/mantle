@@ -345,21 +345,27 @@ fn encode(
         .zip(data.par_chunks_mut(chunk * supers * TQ_SUPER_BYTES))
         .enumerate()
         .try_for_each(|(chunk_index, (scale_slice, data_slice))| -> Result<()> {
-            let mut t = vec![0i8; supers * TQ_SUPER_SIZE];
+            let chunk_rows = scale_slice.len() / (groups * 2);
             let mut order = Vec::with_capacity(group);
-            let mut work = vec![0f32; cols];
-            let mut fit_codes = vec![0i8; group];
-            for local_row in 0..scale_slice.len() / (groups * 2) {
-                let row = chunk_index * chunk + local_row;
-                let row_src = &src[row * cols..(row + 1) * cols];
-                t.fill(0);
-                if let Some(factor) = factor {
-                    work.copy_from_slice(row_src);
+            if let Some(factor) = factor {
+                const TILE: usize = 32;
+                let stride = supers * TQ_SUPER_SIZE;
+                let mut t_tile = vec![0i8; TILE * stride];
+                let mut work = vec![0f32; TILE * cols];
+                let mut fit_codes = vec![0i8; group];
+                let mut base = 0usize;
+                while base < chunk_rows {
+                    let take = (chunk_rows - base).min(TILE);
+                    let row0 = chunk_index * chunk + base;
+                    work[..take * cols].copy_from_slice(&src[row0 * cols..(row0 + take) * cols]);
+                    t_tile[..take * stride].fill(0);
                     let mut status = Ok(());
-                    factor.sweep_row(
-                        &mut work,
+                    factor.sweep_rows_blocked(
+                        &mut work[..take * cols],
+                        take,
                         group,
-                        |g, x| {
+                        stride,
+                        |r, g, x| {
                             let c0 = g * group;
                             let h = fit_group(
                                 x,
@@ -367,28 +373,44 @@ fn encode(
                                 &mut fit_codes[..x.len()],
                                 &mut order,
                             );
-                            if le::set_u16(scale_slice, (local_row * groups + g) * 2, h).is_none() {
+                            if le::set_u16(scale_slice, ((base + r) * groups + g) * 2, h).is_none()
+                            {
                                 status = Err(McfError::InvalidInput("mcf: tq payload too large"));
                             }
                             bf16_to_f32(h)
                         },
                         round,
-                        &mut t[..cols],
+                        &mut t_tile[..take * stride],
                     );
                     status?;
-                } else {
-                    for g in 0..groups {
-                        let c0 = g * group;
-                        let c1 = (c0 + group).min(cols);
-                        let h = fit_group(
-                            &row_src[c0..c1],
-                            importance.map(|m| &m[c0..c1]),
-                            &mut t[c0..c1],
-                            &mut order,
-                        );
-                        le::set_u16(scale_slice, (local_row * groups + g) * 2, h)
-                            .ok_or(McfError::InvalidInput("mcf: tq payload too large"))?;
+                    for r in 0..take {
+                        let local_row = base + r;
+                        let t = &t_tile[r * stride..(r + 1) * stride];
+                        for (s, codes) in t.as_chunks::<TQ_SUPER_SIZE>().0.iter().enumerate() {
+                            let offset = (local_row * supers + s) * TQ_SUPER_BYTES;
+                            pack_super(&mut data_slice[offset..offset + TQ_SUPER_BYTES], codes);
+                        }
                     }
+                    base += take;
+                }
+                return Ok(());
+            }
+            let mut t = vec![0i8; supers * TQ_SUPER_SIZE];
+            for local_row in 0..chunk_rows {
+                let row = chunk_index * chunk + local_row;
+                let row_src = &src[row * cols..(row + 1) * cols];
+                t.fill(0);
+                for g in 0..groups {
+                    let c0 = g * group;
+                    let c1 = (c0 + group).min(cols);
+                    let h = fit_group(
+                        &row_src[c0..c1],
+                        importance.map(|m| &m[c0..c1]),
+                        &mut t[c0..c1],
+                        &mut order,
+                    );
+                    le::set_u16(scale_slice, (local_row * groups + g) * 2, h)
+                        .ok_or(McfError::InvalidInput("mcf: tq payload too large"))?;
                 }
                 for (s, codes) in t.as_chunks::<TQ_SUPER_SIZE>().0.iter().enumerate() {
                     let offset = (local_row * supers + s) * TQ_SUPER_BYTES;

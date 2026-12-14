@@ -547,8 +547,9 @@ pub(crate) fn ineligible_reason(
     let cfg = &instance.config;
     let hidden = cfg.embedding_length;
     let n = tokens.len();
-    if crate::taps::is_active() {
-        return Some("activation capture runs the exact token-by-token path".into());
+    let has_moe = instance.layers.iter().any(|layer| layer.moe.is_some());
+    if crate::taps::is_active() && has_moe {
+        return Some("activation capture on MoE runs the exact token-by-token path".into());
     }
     if instance.per_layer_inputs.is_some() {
         return Some("per-layer input model runs the exact token-by-token path".into());
@@ -690,8 +691,12 @@ pub(crate) fn prefill(
             if index + 1 < tokens.len() {
                 // The caller keeps only the final position's logits, so every
                 // earlier position skips the output norm and the vocabulary
-                // projection instead of computing and discarding them.
+                // projection instead of computing and discarding them — unless
+                // activation capture is tracking the output head's input.
                 model.forward_token_no_logits(tok, row)?;
+                if crate::taps::is_wanted(model.instance.output.name()) {
+                    model.record_output_head_tap()?;
+                }
                 continue;
             }
             last = match row {
@@ -1399,12 +1404,33 @@ fn chunk_forward(
 
     let vocab = instance.config.vocab_size;
     let first = match emit {
-        Emit::None => return Ok(Vec::new()),
+        Emit::None => {
+            if crate::taps::is_wanted(instance.output.name()) {
+                head_inputs(instance, scratch, batch, 0, n)?;
+                crate::taps::record_batch(
+                    instance.output.name(),
+                    &batch.norm[..n * hidden],
+                    n,
+                    hidden,
+                );
+            }
+            return Ok(Vec::new());
+        }
         Emit::Last => n - 1,
         Emit::All => 0,
     };
     let rows = n - first;
-    head_inputs(instance, scratch, batch, first, n)?;
+    if first > 0 && crate::taps::is_wanted(instance.output.name()) {
+        head_inputs(instance, scratch, batch, 0, n)?;
+        crate::taps::record_batch(
+            instance.output.name(),
+            &batch.norm[..first * hidden],
+            first,
+            hidden,
+        );
+    } else {
+        head_inputs(instance, scratch, batch, first, n)?;
+    }
     let normed = &batch.norm[first * hidden..n * hidden];
     if rows > 1 && batch_head_rows(&instance.output, rows) {
         let mut block = vec![0.0f32; rows * vocab];
@@ -1669,7 +1695,11 @@ pub(crate) fn project_rows(
     let dst = &mut dst[..n * rows];
     let src = &src[..n * cols];
 
-    match projection_for(weight, n) {
+    let proj = projection_for(weight, n);
+    if !matches!(proj, Projection::PerRow) && crate::taps::is_active() {
+        crate::taps::record_batch(weight.name(), src, n, cols);
+    }
+    match proj {
         Projection::SmallBatchBf16 => {
             let mat = weight.mat();
             let w = Bf16Mat {
