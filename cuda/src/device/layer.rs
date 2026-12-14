@@ -111,6 +111,23 @@ pub(super) struct DeviceShortConv {
     pub(super) embd: usize,
     pub(super) klen: usize,
     pub(super) exact: bool,
+    /// What a verify block needs to rebuild `state` after any kept prefix
+    /// without rerunning the layer. `None` until the first such block.
+    pub(super) rollback: Option<ShortConvRollback>,
+}
+
+/// The state before a verify block and the block's gated conv inputs. The
+/// state after keeping `k` rows is the state rotate over the first `k` rows,
+/// so a partial accept costs one small kernel instead of a second prefill.
+pub(super) struct ShortConvRollback {
+    pub(super) before: DeviceBuffer,
+    /// `[cap, embd]`; rows `..rows` hold the last recorded block.
+    pub(super) bx: DeviceBuffer,
+    pub(super) cap: usize,
+    /// Rows the last recorded block held. 0 when nothing is recorded.
+    pub(super) rows: usize,
+    /// Record the next batched pass. Cleared once it has.
+    pub(super) armed: bool,
 }
 
 /// Model-level per-layer inputs.

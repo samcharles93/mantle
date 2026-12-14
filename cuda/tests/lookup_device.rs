@@ -57,7 +57,7 @@ fn a_kept_prefix_leaves_the_device_where_a_plain_run_would() {
     let _gpu_guard = mantle_testkit::gpu_lock();
     let (prefix, block, probe) = (tokens(1, 12), tokens(31, 6), 17);
     for name in FIXTURES {
-        for keep in [1, 3, block.len()] {
+        for keep in [0, 1, 3, block.len()] {
             let mut plain = load(name);
             Model::prefill(&mut plain, &prefix).expect("prefill");
             let mut want_rows = Vec::new();

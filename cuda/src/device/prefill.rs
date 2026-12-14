@@ -82,15 +82,16 @@ use crate::{
 };
 
 use super::cost;
+use super::looped::copy_d2d;
 use super::streams::{
     DeviceResidual, StreamScratch, mix_read_batch_maybe_wb, run_ngram_embed_batch,
 };
 use super::{
     DeviceAttention, DeviceDeltaNet, DeviceError, DeviceFfn, DeviceHeadInput, DeviceKv,
     DeviceKvStorage, DeviceLayer, DeviceModel, DevicePerLayerInputs, DeviceSequenceState,
-    DeviceShortConv, MmaTerms, MoeBatchScratch, Resident, ResidentLayout, Scratch, SparseQsaArgs,
-    apply_activation_mul, attend_sparse_qsa_row, branch_scale, host_embedding_row,
-    lm_head_quantised_width, matvec_selected_ready, shape, unsupported,
+    DeviceShortConv, MmaTerms, MoeBatchScratch, Resident, ResidentLayout, Scratch,
+    ShortConvRollback, SparseQsaArgs, apply_activation_mul, attend_sparse_qsa_row, branch_scale,
+    host_embedding_row, lm_head_quantised_width, matvec_selected_ready, shape, unsupported,
 };
 use crate::nvtx::nvtx_range;
 use crate::profile::{Compute, Cost, Op, Stage, StageGuard, span};
@@ -357,7 +358,12 @@ impl DeviceModel {
         // Moving the position back undoes KV writes, because later stores
         // overwrite them. It cannot undo a recurrent update or a ring row
         // overwritten inside the window, so those are copied first.
-        let before = if self.needs_checkpoint() {
+        let device_rollback = self.needs_checkpoint() && self.device_rollback_covers(n);
+        let before = if device_rollback {
+            self.arm_conv_rollback(n)?;
+            self.save_ring_rows(self.pos, n)?;
+            None
+        } else if self.needs_checkpoint() {
             Some(self.snapshot()?)
         } else {
             None
@@ -393,6 +399,7 @@ impl DeviceModel {
             start,
             tokens: tokens.to_vec(),
             before,
+            device_rollback,
         });
         Ok(rows)
     }
@@ -420,12 +427,189 @@ impl DeviceModel {
         if keep == len {
             return Ok(());
         }
+        if block.device_rollback {
+            self.roll_back_short_conv(keep, len)?;
+            self.restore_ring_rows(block.start, keep, len)?;
+        }
         match &block.before {
             None => self.rewind_kv_only(block.start + keep),
             Some(before) => {
                 self.restore_snapshot(before)?;
                 if keep > 0 {
                     self.prefill(&block.tokens[..keep])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether every state moving the position back does not undo is
+    /// short-conv or ring KV, so an `n`-row verify block can roll back on the
+    /// device without a snapshot. A block longer than a ring would overwrite
+    /// its own rows.
+    fn device_rollback_covers(&self, n: usize) -> bool {
+        self.looped.is_none()
+            && self.mtp.is_none()
+            && self
+                .kv
+                .iter()
+                .flatten()
+                .all(|c| c.qsa_tail.is_none() && (!c.ring || n <= c.cache_len))
+            && self.layers.iter().all(|l| {
+                l.delta_net.is_none()
+                    && l.ngram_embed.is_none()
+                    && l.attention.as_ref().is_none_or(|a| a.qsa_indexer.is_none())
+            })
+    }
+
+    /// Have every short-conv layer record the next `n`-row batched pass.
+    fn arm_conv_rollback(&mut self, n: usize) -> Result<(), DeviceError> {
+        for layer in &mut self.layers {
+            let Some(conv) = &mut layer.short_conv else {
+                continue;
+            };
+            if conv.klen <= 1 {
+                continue;
+            }
+            if conv.rollback.as_ref().is_none_or(|rb| rb.cap < n) {
+                let cap = n.next_power_of_two().max(4);
+                conv.rollback = Some(ShortConvRollback {
+                    before: self.cuda.alloc_f32(conv.embd * (conv.klen - 1))?,
+                    bx: self.cuda.alloc_f32(cap * conv.embd)?,
+                    cap,
+                    rows: 0,
+                    armed: false,
+                });
+            }
+            let rb = conv.rollback.as_mut().expect("rollback allocated");
+            rb.rows = 0;
+            rb.armed = true;
+        }
+        Ok(())
+    }
+
+    /// Rebuild each short-conv state as if only the first `keep` of the
+    /// `len` recorded rows had run.
+    fn roll_back_short_conv(&mut self, keep: usize, len: usize) -> Result<(), DeviceError> {
+        for (index, layer) in self.layers.iter_mut().enumerate() {
+            let Some(conv) = &mut layer.short_conv else {
+                continue;
+            };
+            if conv.klen <= 1 {
+                continue;
+            }
+            let rb = conv
+                .rollback
+                .as_ref()
+                .filter(|rb| rb.rows == len)
+                .ok_or_else(|| {
+                    shape(
+                        "commit_block",
+                        format!("layer {index}: short-conv rollback did not record the block"),
+                    )
+                })?;
+            let (embd, klen) = (conv.embd, conv.klen);
+            if keep == 0 {
+                copy_d2d(&self.cuda, &conv.state, 0, &rb.before, 0, embd * (klen - 1))?;
+            } else {
+                shortconv_state_rotate(
+                    &self.cuda,
+                    &rb.before,
+                    &rb.bx,
+                    &mut conv.state,
+                    keep,
+                    embd,
+                    klen,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy the ring slots positions `start..start + n` will be written to,
+    /// before the block writes them.
+    fn save_ring_rows(&mut self, start: usize, n: usize) -> Result<(), DeviceError> {
+        let mut saved = std::mem::take(&mut self.ring_saved);
+        let result = (|| {
+            for (layer, cache) in self.kv.iter().enumerate() {
+                let Some(cache) = cache.as_ref().filter(|c| c.ring) else {
+                    continue;
+                };
+                let buffers = kv_buffers(&cache.storage);
+                let fits = |rows: &RingRows| {
+                    rows.cap >= n
+                        && rows.saved.iter().zip(&buffers).all(|(s, b)| {
+                            s.dtype() == b.dtype()
+                                && s.len() == b.len() / cache.cache_len * rows.cap
+                        })
+                };
+                let at = match saved.iter().position(|r| r.layer == layer) {
+                    Some(at) if fits(&saved[at]) => at,
+                    found => {
+                        let cap = n.next_power_of_two().max(4).min(cache.cache_len);
+                        let rows = RingRows {
+                            layer,
+                            cap,
+                            saved: buffers
+                                .iter()
+                                .map(|b| {
+                                    self.cuda
+                                        .alloc_typed(b.dtype(), b.len() / cache.cache_len * cap)
+                                })
+                                .collect::<Result<_, _>>()?,
+                        };
+                        match found {
+                            Some(at) => {
+                                saved[at] = rows;
+                                at
+                            }
+                            None => {
+                                saved.push(rows);
+                                saved.len() - 1
+                            }
+                        }
+                    }
+                };
+                for (buf, dst) in buffers.iter().zip(&saved[at].saved) {
+                    let row = buf.len() / cache.cache_len;
+                    for (slot, from, len) in ring_runs(start, n, cache.cache_len) {
+                        if len > 0 {
+                            copy_d2d(&self.cuda, dst, from * row, buf, slot * row, len * row)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.ring_saved = saved;
+        result
+    }
+
+    /// Put back the ring slots of block rows `keep..len` saved by
+    /// [`Self::save_ring_rows`] for the block at `start`.
+    fn restore_ring_rows(
+        &mut self,
+        start: usize,
+        keep: usize,
+        len: usize,
+    ) -> Result<(), DeviceError> {
+        for rows in &self.ring_saved {
+            let Some(cache) = self.kv[rows.layer].as_ref().filter(|c| c.ring) else {
+                continue;
+            };
+            for (buf, src) in kv_buffers(&cache.storage).into_iter().zip(&rows.saved) {
+                let row = buf.len() / cache.cache_len;
+                for (slot, from, n) in ring_runs(start + keep, len - keep, cache.cache_len) {
+                    if n > 0 {
+                        copy_d2d(
+                            &self.cuda,
+                            buf,
+                            slot * row,
+                            src,
+                            (keep + from) * row,
+                            n * row,
+                        )?;
+                    }
                 }
             }
         }
@@ -1140,8 +1324,43 @@ pub(super) struct VerifyBlock {
     start: usize,
     tokens: Vec<u32>,
     /// Recurrent and ring-KV state before the block, taken only when moving
-    /// the position back would leave that state wrong.
+    /// the position back would leave that state wrong and the device
+    /// rollback cannot cover it.
     before: Option<super::state::DeviceCheckpoint>,
+    /// The short-conv layers recorded the block and the ring rows it
+    /// overwrote were saved, all on the device.
+    device_rollback: bool,
+}
+
+/// The rows of one ring-KV layer a verify block overwrote, one buffer per
+/// storage buffer (K and V, plus their scales for Q8), row `i` holding the
+/// slot block row `i` was written to.
+pub(super) struct RingRows {
+    layer: usize,
+    cap: usize,
+    saved: Vec<DeviceBuffer>,
+}
+
+/// Every device buffer of a KV cache, each `cache_len` rows long.
+fn kv_buffers(storage: &DeviceKvStorage) -> Vec<&DeviceBuffer> {
+    match storage {
+        DeviceKvStorage::F16 { k, v } => vec![k, v],
+        DeviceKvStorage::Q8 {
+            k,
+            k_scales,
+            v,
+            v_scales,
+            ..
+        } => vec![k, k_scales, v, v_scales],
+    }
+}
+
+/// The ring slots of positions `start..start + n` as at most two runs of
+/// `(slot, row, len)`, `row` counting from `start`. Needs `n <= cache_len`.
+fn ring_runs(start: usize, n: usize, cache_len: usize) -> [(usize, usize, usize); 2] {
+    let slot = start % cache_len;
+    let first = n.min(cache_len - slot);
+    [(slot, 0, first), (0, first, n - first)]
 }
 
 pub(super) struct DecodeBatchCache {
@@ -1997,6 +2216,16 @@ fn run_shortconv_batch(
         .as_mut()
         .ok_or_else(|| shape("prefill", "short-conv layer without conv scratch"))?;
     let (embd, klen) = (conv.embd, conv.klen);
+    let mut record = conv.rollback.as_mut().filter(|rb| rb.armed && klen > 1);
+    if let Some(rb) = record.as_deref_mut() {
+        if n > rb.cap {
+            return Err(shape(
+                "prefill",
+                format!("{n}-row block over a {}-row conv rollback", rb.cap),
+            ));
+        }
+        copy_d2d(gemm.cuda, &rb.before, 0, &conv.state, 0, embd * (klen - 1))?;
+    }
     gemm.project(
         Op::RecurrentProj,
         scratch,
@@ -2016,6 +2245,11 @@ fn run_shortconv_batch(
         embd,
         klen,
     )?;
+    if let Some(rb) = record {
+        copy_d2d(gemm.cuda, &rb.bx, 0, &staging.bx, 0, n * embd)?;
+        rb.rows = n;
+        rb.armed = false;
+    }
     if klen > 1 {
         // Rotate through a staging buffer: the kernel reads the old state.
         shortconv_state_rotate(

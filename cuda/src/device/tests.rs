@@ -562,6 +562,100 @@ fn kv_only_rewind_drops_checkpoints_of_the_abandoned_continuation() {
     );
 }
 
+/// A verify block on a wrapped ring overwrites slots that positions still in
+/// the window hold. Keeping a prefix must put those rows back, on the device,
+/// so the next token reads what a plain run of the kept tokens would leave.
+#[test]
+fn a_kept_prefix_restores_the_ring_rows_a_block_overwrote() {
+    if Cuda::new().is_err() {
+        eprintln!("skip: no CUDA device");
+        return;
+    }
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let window = 8;
+    // The prefix fills the ring and one slot more, so the block's five rows
+    // land on slots 1..6 that positions 1..6 still occupy.
+    let (prefix, block, probe) = ([3u32, 9, 4, 11, 7, 2, 13, 5, 8], [6u32, 12, 1, 10, 14], 15);
+    let relative = |got: &[f32], want: &[f32]| {
+        let diff = got
+            .iter()
+            .zip(want)
+            .map(|(g, w)| (g - w).abs())
+            .fold(0.0f32, f32::max);
+        diff / want
+            .iter()
+            .map(|w| w.abs())
+            .fold(0.0f32, f32::max)
+            .max(1e-12)
+    };
+    for (kv_type, dtype) in [
+        (DeviceKvType::F16, KvDtype::F16),
+        (DeviceKvType::Q8, KvDtype::Q8),
+    ] {
+        let load = || {
+            // Batched prefill needs KV rows a whole number of 32-element blocks.
+            let mut instance = supported_instance_with_heads(4, 2, 32);
+            let hidden = instance.config.embedding_length;
+            let vocab = instance.config.vocab_size;
+            instance.embeddings = det_weight("embed_tokens", vocab, hidden, 41);
+            instance.output = det_weight("lm_head", vocab, hidden, 42);
+            let layer = &mut instance.layers[0];
+            let (q_dim, kv_stride) = (4 * layer.head_dim, layer.kv_stride());
+            layer.wq = Some(det_weight("l0.wq", q_dim, hidden, 43));
+            layer.wk = Some(det_weight("l0.wk", kv_stride, hidden, 44));
+            layer.wv = Some(det_weight("l0.wv", kv_stride, hidden, 45));
+            layer.wo = Some(det_weight("l0.wo", hidden, q_dim, 46));
+            layer.attn_type = "sliding_attention".to_string();
+            layer.attn_window = window;
+            layer.attn_cache = AttnCache::new(dtype, layer.kv_stride(), window);
+            let opts = DeviceOptions {
+                max_context: instance.max_context,
+                kv_type,
+                ..DeviceOptions::default()
+            };
+            DeviceModel::from_instance(Cuda::new().expect("CUDA"), instance, &opts)
+                .expect("device model")
+        };
+        let run = |tokens: &[u32]| {
+            let mut model = load();
+            let mut logits = Vec::new();
+            for &token in tokens {
+                logits = model.forward_token(token).expect("forward");
+            }
+            logits
+        };
+        let stale = run(&[&prefix[..], &block, &[probe]].concat());
+        for keep in [0, 1, 3, block.len()] {
+            let want = run(&[&prefix[..], &block[..keep], &[probe]].concat());
+            let mut model = load();
+            for &token in &prefix {
+                model.forward_token(token).expect("forward");
+            }
+            model
+                .forward_block(&block)
+                .unwrap_or_else(|| panic!("{kv_type:?}: the block took no batched path"))
+                .expect("block");
+            // A fresh model saves ring rows only on the device rollback path.
+            assert!(
+                !model.ring_saved.is_empty(),
+                "{kv_type:?}: the ring took the host snapshot"
+            );
+            model.commit_block(keep).expect("commit");
+            let got = model.forward_token(probe).expect("probe");
+            let residual = relative(&got, &want);
+            let wrong = relative(&stale, &want);
+            eprintln!("{kv_type:?} keep {keep}: {residual:.2e}, whole block kept {wrong:.2e}");
+            assert!(residual < 5e-3, "{kv_type:?} keep {keep}: {residual:.2e}");
+            if keep < block.len() {
+                assert!(
+                    wrong > 5e-2,
+                    "{kv_type:?} keep {keep}: the check cannot tell ({wrong:.2e})"
+                );
+            }
+        }
+    }
+}
+
 /// The Gemma 4 per-layer block fields the device path now runs: a GELU
 /// activation, a layer scale, BF16 activation rounding, a value stream
 /// derived from the key, and the weightless V head norm.

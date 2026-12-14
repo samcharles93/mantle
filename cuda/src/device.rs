@@ -558,6 +558,9 @@ pub struct DeviceModel {
     /// The last [`DeviceModel::forward_block`], held until
     /// [`DeviceModel::commit_block`] says how much of it to keep.
     verify_block: Option<prefill::VerifyBlock>,
+    /// Ring-KV rows a verify block overwrote, kept on the device so a partial
+    /// accept puts them back without a host snapshot. Grows on first use.
+    ring_saved: Vec<prefill::RingRows>,
     /// Two-element device buffer holding `[token_id, pos]` for captured decode graphs.
     step_meta: DeviceBuffer,
     /// The embedding weight, kept for the per-token host row lookup.
