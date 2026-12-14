@@ -3039,3 +3039,87 @@ fn fused_separate_experts_match_the_per_expert_matvecs() {
         );
     }
 }
+
+/// Grouped routed experts against the per-token block at a 15B-class shape
+/// (hidden 2048, width 512, 160 separate `nq4-32` experts, 16 per token),
+/// over verify-block and prefill row counts. Prints effective weight bandwidth
+/// and integer throughput so the grouped path can be held to the decode path.
+/// `cargo test --release -p mantle-engine --lib bench_separate_moe_rows -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing benchmark"]
+fn bench_separate_moe_rows() {
+    use crate::runtime::{MoEExpert, MoEExperts};
+
+    let (hidden, width, experts, top_k) = (2048usize, 512usize, 160usize, 16usize);
+    let encode = |rows: usize, cols: usize, seed: usize| {
+        let vals: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * (seed + 3) + seed * 7) % 97) as f32 / 48.0 - 1.0) * 0.05)
+            .collect();
+        mcf::encode_nq_tensor(&vals, rows, cols, 32).expect("nq4")
+    };
+    let (dt, up) = encode(width, hidden, 1);
+    let (_, gate) = encode(width, hidden, 2);
+    let (_, down) = encode(hidden, width, 3);
+    let weight = |name: String, rows: usize, cols: usize, payload: &[u8]| Weight::QuantRaw {
+        name,
+        mat: Mat::from_owned_raw(rows, cols, dt, payload.to_vec()).expect("mat"),
+    };
+    let expert_list: Vec<MoEExpert> = (0..experts)
+        .map(|e| MoEExpert {
+            up: weight(format!("up_{e}"), width, hidden, &up),
+            gate: weight(format!("gate_{e}"), width, hidden, &gate),
+            down: weight(format!("down_{e}"), hidden, width, &down),
+        })
+        .collect();
+    let expert_bytes = up.len() + gate.len() + down.len();
+    let block = MoELayer {
+        router: Weight::Dense {
+            name: "router".to_string(),
+            mat: Mat::from_owned(experts, hidden, DType::F32, synthetic_f32(experts, hidden))
+                .expect("router"),
+        },
+        expert_bias: LoadedVec {
+            name: "bias".to_string(),
+            dtype: DType::F32,
+            values: vec![0.0f32; experts],
+        },
+        shared: None,
+        experts: MoEExperts::Separate(expert_list),
+        activation: MoEActivation::Silu,
+        router_score: mantle_ops::routing::RouterScore::Softmax,
+        top_k,
+        route_scale: 1.0,
+        norm_eps: 0.0,
+    };
+    for seq in [1usize, 4, 9, 64, 512] {
+        let x_seq: Vec<f32> = (0..seq * hidden)
+            .map(|i| ((i * 7919 % 4093) as f32 * 0.0013 - 2.6).sin())
+            .collect();
+        let mut grouped = vec![0.0f32; seq * hidden];
+        let (_, _, indices, _) = run_moe_seq(&block, &x_seq, seq, experts, top_k, hidden);
+        let mut distinct = indices.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        let (mut best_token, mut best_grouped) = (f64::MAX, f64::MAX);
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            run_moe_seq(&block, &x_seq, seq, experts, top_k, hidden);
+            best_token = best_token.min(start.elapsed().as_secs_f64());
+            let start = std::time::Instant::now();
+            moe_block_seq(&block, hidden, &x_seq, &mut grouped).expect("grouped block");
+            best_grouped = best_grouped.min(start.elapsed().as_secs_f64());
+        }
+        let bytes = (distinct.len() * expert_bytes) as f64;
+        let macs = (seq * top_k * 3 * width * hidden) as f64;
+        println!(
+            "rows {seq:>3}: {} experts, per token {:7.2} ms, grouped {:7.2} ms \
+             ({:5.1} GB/s, {:6.1} GMAC/s), per row {:5.2} ms",
+            distinct.len(),
+            best_token * 1e3,
+            best_grouped * 1e3,
+            bytes / best_grouped / 1e9,
+            macs / best_grouped / 1e9,
+            best_grouped * 1e3 / seq as f64,
+        );
+    }
+}

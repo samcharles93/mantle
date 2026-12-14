@@ -270,7 +270,17 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
         post_ffn_norm: None,
         attn_q_norm: None,
         attn_k_norm: None,
-        wq: Some(bf16_weight("wq", q_dim, hidden)),
+        // A fused layer's query projection carries a gate row beside every
+        // query row.
+        wq: Some(bf16_weight(
+            "wq",
+            if matches!(profile, Profile::FusedQGate) {
+                2 * q_dim
+            } else {
+                q_dim
+            },
+            hidden,
+        )),
         wk: Some(bf16_weight("wk", kv_stride, hidden)),
         wv: Some(bf16_weight("wv", kv_stride, hidden)),
         wo: Some(bf16_weight("wo", hidden, q_dim)),

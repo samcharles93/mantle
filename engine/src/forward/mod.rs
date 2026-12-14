@@ -3044,7 +3044,7 @@ pub(crate) fn apply_rope_checked(
 /// gate destination is the second half of the same buffer. Queries are copied
 /// out first, then gate blocks move in descending head order so a source is
 /// never overwritten before it is read.
-fn split_fused_q_gate(
+pub(crate) fn split_fused_q_gate(
     fused: &mut [f32],
     fused_len: usize,
     q: &mut [f32],

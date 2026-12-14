@@ -42,7 +42,7 @@ use crate::forward::{
     ForwardConfig, ForwardError, Model, STREAMS_REFUSED, Scratch, add_residual,
     apply_attn_output_gate, apply_rope_checked, build_attn_ctx, bytes_as_f32, embed_row,
     finish_logits, head_norm, matvec, quant_mat_for_batch, residual_scale, restore_layers,
-    scale_embeddings, shape_error,
+    scale_embeddings, shape_error, split_fused_q_gate,
 };
 use crate::kv::AttnCache;
 use crate::model::Mat;
@@ -147,6 +147,8 @@ pub(crate) struct BatchScratch {
     pub(crate) sc_proj: Vec<f32>,
     pub(crate) sc_bx: Vec<f32>,
     pub(crate) sc_conv: Vec<f32>,
+    /// Attention output gate rows. A fused q/gate projection lands here first
+    /// at `2 * q_dim` per row, so it is sized for that when a layer has one.
     pub(crate) attn_gate: Vec<f32>,
     pub(crate) sc_state: Vec<f32>,
 }
@@ -211,7 +213,14 @@ impl BatchScratch {
             sc_proj: vec![0.0; n * 3 * hidden],
             sc_bx: vec![0.0; n * hidden],
             sc_conv: vec![0.0; n * hidden],
-            attn_gate: vec![0.0; n * q_dim],
+            attn_gate: vec![
+                0.0;
+                if instance.layers.iter().any(|l| l.fused_q_gate) {
+                    2 * n * q_dim
+                } else {
+                    n * q_dim
+                }
+            ],
             sc_state: vec![0.0; conv_state * hidden],
         })
     }
@@ -265,8 +274,8 @@ fn batch_layer_ineligible(instance: &Instance, index: usize, ffn_width: usize) -
     if layer.layer_scale != 1.0 {
         return Some(why("non-unit layer scale"));
     }
-    if layer.fused_q_gate {
-        return Some(why("fused q gate"));
+    if layer.fused_q_gate && (layer.wq_bias.is_some() || layer.attn_gate.is_some()) {
+        return Some(why("fused q gate with a query bias or a second gate"));
     }
     for norm in [&layer.attn_q_norm, &layer.attn_k_norm]
         .into_iter()
@@ -390,8 +399,11 @@ fn batch_layer_ineligible(instance: &Instance, index: usize, ffn_width: usize) -
     else {
         return Some(why("attention projections are missing"));
     };
-    if wq.rows() != q_dim || wq.cols() != hidden {
-        return Some(why("query projection is not [qDim,hidden]"));
+    let q_rows = if layer.fused_q_gate { 2 * q_dim } else { q_dim };
+    if wq.rows() != q_rows || wq.cols() != hidden {
+        return Some(why(
+            "query projection is not [qDim,hidden], or twice that fused",
+        ));
     }
     if wk.rows() != kv_stride || wk.cols() != hidden {
         return Some(why("key projection is not [kvDim,hidden]"));
@@ -1768,7 +1780,26 @@ fn attention_block(
                 ));
             }
         };
-        project(scratch, &mut q[..n * q_dim], wq, norm_s, n)?;
+        if layer.fused_q_gate {
+            // Each row holds `[q_h, gate_h]` per head. The query halves go to
+            // `q` and the gate halves are packed to `q_dim` per row at the
+            // front of `attn_gate`; a row's packed gate never reaches a later
+            // row's unread fused values.
+            let fused = &mut attn_gate[..2 * n * q_dim];
+            project(scratch, fused, wq, norm_s, n)?;
+            for r in 0..n {
+                let row = r * 2 * q_dim;
+                split_fused_q_gate(
+                    &mut fused[row..row + 2 * q_dim],
+                    2 * q_dim,
+                    &mut q[r * q_dim..(r + 1) * q_dim],
+                    head_dim,
+                )?;
+                fused.copy_within(row + q_dim..row + 2 * q_dim, r * q_dim);
+            }
+        } else {
+            project(scratch, &mut q[..n * q_dim], wq, norm_s, n)?;
+        }
         project(scratch, &mut k[..n * kv_stride], wk, norm_s, n)?;
         project(scratch, &mut v[..n * kv_stride], wv, norm_s, n)?;
         // Bias is added to the projection, before q/k norm and the rotation,
@@ -1955,7 +1986,9 @@ fn attention_block(
     }
 
     let layer = &instance.layers[index];
-    if let Some(gate_weight) = &layer.attn_gate {
+    let gate_rows = if layer.fused_q_gate {
+        q_dim
+    } else if let Some(gate_weight) = &layer.attn_gate {
         let gate_rows = gate_weight.rows();
         project(
             scratch,
@@ -1964,6 +1997,11 @@ fn attention_block(
             norm_s,
             n,
         )?;
+        gate_rows
+    } else {
+        0
+    };
+    if gate_rows > 0 {
         for r in 0..n {
             apply_attn_output_gate(
                 &attn_gate[r * gate_rows..(r + 1) * gate_rows],
@@ -2803,6 +2841,89 @@ mod tests {
         for (i, (a, b)) in got.iter().zip(&wanted).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "{what}: logits[{i}]: {a} != {b}");
         }
+    }
+
+    /// A fused q/gate projection is batched: each row's head pairs split into
+    /// the query and the attention output gate exactly as the per-token path
+    /// splits them. The fixture's dense payload loads split, so its query and
+    /// gate rows are fused back per head here, which is the layout a quantised
+    /// checkpoint keeps. The batch is held to the token path of the split
+    /// model; routed experts take the grouped kernels in the batch, so logits
+    /// are held to a bound, printed beside the gap to a prompt that differs
+    /// only in its last token.
+    #[test]
+    fn fused_q_gate_batches_against_the_token_path() {
+        use std::path::Path;
+
+        use crate::forward::Model as ForwardModel;
+        use crate::loader::{LoadOptions, load_model};
+        use crate::model::{Mat, element_size};
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../oracle/minicpm5_moe/tiny-model/tiny.mcf");
+        let load = |fuse: bool| {
+            let mut instance = load_model(&path, 0, &LoadOptions::default()).expect("load fixture");
+            if fuse {
+                for layer in &mut instance.layers {
+                    let (Some(wq), Some(gate)) = (&layer.wq, &layer.attn_gate) else {
+                        continue;
+                    };
+                    let (wq, gate) = (wq.mat(), gate.mat());
+                    let head = layer.head_dim * wq.cols * element_size(wq.dtype).expect("dense");
+                    let mut raw = Vec::with_capacity(2 * wq.raw().len());
+                    for h in 0..wq.rows / layer.head_dim {
+                        raw.extend_from_slice(&wq.raw()[h * head..(h + 1) * head]);
+                        raw.extend_from_slice(&gate.raw()[h * head..(h + 1) * head]);
+                    }
+                    let fused = Mat::from_owned_raw(2 * wq.rows, wq.cols, wq.dtype, raw)
+                        .expect("fused q_proj");
+                    layer.wq = Some(crate::runtime::Weight::Dense {
+                        name: "fused_q_proj".into(),
+                        mat: fused,
+                    });
+                    layer.attn_gate = None;
+                    layer.fused_q_gate = true;
+                }
+                assert!(instance.layers.iter().any(|l| l.fused_q_gate));
+            }
+            ForwardModel::new(instance).expect("forward runtime")
+        };
+        let token_path = |prompt: &[i32]| {
+            let mut model = load(false);
+            let mut logits = Vec::new();
+            for &tok in prompt {
+                logits = model.forward_token(tok).expect("forward");
+            }
+            logits
+        };
+        let mut batched = load(true);
+        let vocab = batched.vocab_size();
+        let prompt: Vec<i32> = (0..9).map(|i| ((i * 37 + 11) % vocab) as i32).collect();
+        let got = batched.prefill(&prompt).expect("prefill");
+        assert!(
+            batched.prefill_stats().batched,
+            "the gate must accept a fused q gate: {:?}",
+            batched.prefill_stats()
+        );
+        let want = token_path(&prompt);
+        let mut other = prompt.clone();
+        other[8] = (other[8] + 1) % vocab as i32;
+        let near = token_path(&other);
+
+        let diff = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()))
+        };
+        let scale = want.iter().fold(1e-30f32, |m, v| m.max(v.abs()));
+        let rel = diff(&got, &want) / scale;
+        let wrong = diff(&near, &want) / scale;
+        println!("fused q gate batch: rel {rel:e}, last token changed {wrong:e}");
+        assert!(rel < 1e-4, "batched fused q gate rel {rel:e}");
+        assert!(
+            wrong > 100.0 * rel.max(1e-7),
+            "the bound can tell: {wrong:e}"
+        );
     }
 
     /// A deterministic bias vector of the shape the loader validates.
