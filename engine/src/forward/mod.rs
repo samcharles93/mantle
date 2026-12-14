@@ -62,8 +62,8 @@ use crate::model::{Mat, NativeExpertMat};
 use crate::prefill::{BatchScratch, PrefillStats};
 use crate::profile::{self, Phase};
 use crate::runtime::{
-    ConvKernel, GateActivation, HiddenTaps, Instance, Layer, LoadedVec, MoEActivation, MoEExperts,
-    MoELayer, MoEShared, StackedMat, StackedRows, TraceSink, Weight,
+    ConvKernel, DeltaNetLayer, GateActivation, HiddenTaps, Instance, Layer, LoadedVec,
+    MoEActivation, MoEExperts, MoELayer, MoEShared, StackedMat, StackedRows, TraceSink, Weight,
 };
 
 /// Logit and residual multipliers passed from the runtime config rather than
@@ -202,8 +202,7 @@ pub(crate) struct Dims {
     pub(crate) per_layer_total: usize,
     /// Widest Gated DeltaNet `[Q|K|V]` projection, zero without delta layers.
     pub(crate) delta_conv: usize,
-    /// Widest delta key and value widths.
-    pub(crate) delta_key: usize,
+    /// Widest delta value width.
     pub(crate) delta_value: usize,
     /// Widest delta per-value-head width, also covering the per-head gate
     /// vectors `A_log`/`dt_bias`/`in_proj_a`/`in_proj_b`.
@@ -253,9 +252,6 @@ pub(crate) struct Scratch {
     pub(crate) delta_a: Vec<f32>,
     pub(crate) delta_b: Vec<f32>,
     pub(crate) delta_z: Vec<f32>,
-    pub(crate) delta_q: Vec<f32>,
-    pub(crate) delta_k: Vec<f32>,
-    pub(crate) delta_v: Vec<f32>,
     pub(crate) delta_out: Vec<f32>,
     pub(crate) delta_head: Vec<f32>,
     /// Falcon-H1 Mamba block scratch, sized from the widest Mamba layer.
@@ -305,9 +301,6 @@ impl Scratch {
             delta_a: vec![0.0; d.delta_head],
             delta_b: vec![0.0; d.delta_head],
             delta_z: vec![0.0; d.delta_value],
-            delta_q: vec![0.0; d.delta_key],
-            delta_k: vec![0.0; d.delta_key],
-            delta_v: vec![0.0; d.delta_value],
             delta_out: vec![0.0; d.delta_value],
             delta_head: vec![0.0; d.delta_head],
             mamba_in: vec![0.0; d.hidden],
@@ -1784,7 +1777,6 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
     let mut max_head_dim = 0usize;
     let mut quant_blocks = 0usize;
     let mut delta_conv = 0usize;
-    let mut delta_key = 0usize;
     let mut delta_value = 0usize;
     let mut delta_head = 0usize;
     let mut mamba = MambaDims::default();
@@ -1991,7 +1983,6 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
                 quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
             }
             delta_conv = delta_conv.max(conv_dim);
-            delta_key = delta_key.max(key_dim);
             delta_value = delta_value.max(value_dim);
             delta_head = delta_head.max(value_heads).max(head_value);
             continue;
@@ -2350,7 +2341,6 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         quant_blocks,
         per_layer_total,
         delta_conv,
-        delta_key,
         delta_value,
         delta_head,
         mamba,
@@ -3184,36 +3174,13 @@ fn delta_net(
     let eps = instance.rms_epsilon;
     let label = format!("layer {index} delta");
 
-    let layer = &mut instance.layers[index];
-    let dl = layer
+    let dl = instance.layers[index]
         .delta_net
         .as_mut()
         .ok_or_else(|| shape_error(&label, "missing delta weights"))?;
-    let key_heads = dl.num_key_heads;
     let value_heads = dl.num_value_heads;
-    let head_key_dim = dl.head_key_dim;
-    let head_value_dim = dl.head_value_dim;
-    let key_dim = dl.key_dim;
     let value_dim = dl.value_dim;
-    if head_key_dim == 0 || head_value_dim == 0 || key_heads == 0 || value_heads == 0 {
-        return Err(shape_error(&label, "zero delta head dimension"));
-    }
-    let conv_dim = 2 * key_dim + value_dim;
-
-    // Split the projections' immutable borrows from the mutable recurrent
-    // state so one layer can be read and advanced in the same scope.
-    let qkv_proj = &dl.qkv_proj;
-    let a_proj = &dl.a_proj;
-    let b_proj = &dl.b_proj;
-    let z_proj = &dl.z_proj;
-    let out_proj = &dl.out_proj;
-    let conv = &dl.conv;
-    let norm_values = &dl.norm.values;
-    let output_gate = dl.output_gate;
-    let a_log = &dl.a_log.values;
-    let dt_bias = &dl.dt_bias.values;
-    let conv_state = &mut dl.conv_state;
-    let state_all = &mut dl.recurrent_state;
+    let conv_dim = 2 * dl.key_dim + value_dim;
 
     let Scratch {
         norm,
@@ -3222,9 +3189,6 @@ fn delta_net(
         delta_a,
         delta_b,
         delta_z,
-        delta_q,
-        delta_k,
-        delta_v,
         delta_out,
         delta_head,
         attn_proj,
@@ -3236,15 +3200,10 @@ fn delta_net(
     if hidden > norm.len()
         || hidden > attn_proj.len()
         || conv_dim > delta_qkv.len()
-        || conv_dim > delta_conv.len()
         || value_heads > delta_a.len()
         || value_heads > delta_b.len()
         || value_dim > delta_z.len()
-        || key_dim > delta_q.len()
-        || key_dim > delta_k.len()
-        || value_dim > delta_v.len()
         || value_dim > delta_out.len()
-        || head_value_dim > delta_head.len()
     {
         return Err(shape_error(
             &label,
@@ -3252,74 +3211,141 @@ fn delta_net(
         ));
     }
 
-    let x = &norm[..hidden];
     project_deltanet_inputs(
         &mut delta_qkv[..conv_dim],
         &mut delta_a[..value_heads],
         &mut delta_b[..value_heads],
         &mut delta_z[..value_dim],
-        qkv_proj,
-        a_proj,
-        b_proj,
-        z_proj,
-        x,
+        &dl.qkv_proj,
+        &dl.a_proj,
+        &dl.b_proj,
+        &dl.z_proj,
+        &norm[..hidden],
         quant_q16,
         quant_scales,
     )?;
+    delta_net_mix(
+        dl,
+        eps,
+        DeltaRow {
+            qkv: &delta_qkv[..conv_dim],
+            a: &delta_a[..value_heads],
+            b: &delta_b[..value_heads],
+            z: &delta_z[..value_dim],
+        },
+        delta_conv,
+        delta_head,
+        &mut delta_out[..value_dim],
+    )
+    .map_err(|message| shape_error(&label, message))?;
 
+    // The out projection consumes the whole value vector.
+    matvec(
+        &mut attn_proj[..hidden],
+        &dl.out_proj,
+        &delta_out[..value_dim],
+        quant_q16,
+        quant_scales,
+    )?;
+    Ok(())
+}
+
+/// One token's Gated DeltaNet input projections: `qkv` is the flat
+/// `[Q_all | K_all | V_all]` row, `a` and `b` one value per value head, `z`
+/// the output gate.
+pub(crate) struct DeltaRow<'a> {
+    pub(crate) qkv: &'a [f32],
+    pub(crate) a: &'a [f32],
+    pub(crate) b: &'a [f32],
+    pub(crate) z: &'a [f32],
+}
+
+/// One token's Gated DeltaNet mix after its input projections: the causal
+/// conv and SiLU, then each value head's decayed delta-rule update, read-out,
+/// norm and gate into `out`, advancing the layer's conv and recurrent state.
+/// The token and batched paths both run it, so a batch matches the token path
+/// wherever their projections agree. `conv` needs the `[Q|K|V]` width and
+/// `head` the value head width.
+pub(crate) fn delta_net_mix(
+    dl: &mut DeltaNetLayer,
+    eps: f32,
+    row: DeltaRow<'_>,
+    conv: &mut [f32],
+    head: &mut [f32],
+    out: &mut [f32],
+) -> Result<(), &'static str> {
+    let key_heads = dl.num_key_heads;
+    let value_heads = dl.num_value_heads;
+    let head_key_dim = dl.head_key_dim;
+    let head_value_dim = dl.head_value_dim;
+    let key_dim = dl.key_dim;
+    let value_dim = dl.value_dim;
+    if head_key_dim == 0 || head_value_dim == 0 || key_heads == 0 || value_heads == 0 {
+        return Err("zero delta head dimension");
+    }
+    let conv_dim = 2 * key_dim + value_dim;
+    if row.qkv.len() < conv_dim
+        || row.a.len() < value_heads
+        || row.b.len() < value_heads
+        || row.z.len() < value_dim
+        || conv.len() < conv_dim
+        || head.len() < head_value_dim
+        || out.len() < value_dim
+        || dl.recurrent_state.len() < value_heads * head_key_dim * head_value_dim
+    {
+        return Err("delta scratch shorter than the layer widths");
+    }
+
+    let conv = &mut conv[..conv_dim];
     depthwise_conv(
-        &mut delta_conv[..conv_dim],
-        &delta_qkv[..conv_dim],
         conv,
+        &row.qkv[..conv_dim],
+        &dl.conv,
         None,
-        conv_state,
+        &mut dl.conv_state,
     );
-    for value in &mut delta_conv[..conv_dim] {
+    for value in conv.iter_mut() {
         *value = silu(*value);
     }
 
-    // Flat contiguous split `[Q_all | K_all | V_all]`.
-    delta_q[..key_dim].copy_from_slice(&delta_conv[..key_dim]);
-    delta_k[..key_dim].copy_from_slice(&delta_conv[key_dim..2 * key_dim]);
-    delta_v[..value_dim].copy_from_slice(&delta_conv[2 * key_dim..conv_dim]);
+    // Flat contiguous split `[Q_all | K_all | V_all]`. Normalised once per key
+    // head, before the value heads that share it: the epsilon makes the
+    // normalisation not quite idempotent, so a second pass moves a short key.
+    let (qk, v_all) = conv.split_at_mut(2 * key_dim);
+    for head in qk.chunks_exact_mut(head_key_dim) {
+        l2_norm_in_place(head);
+    }
+    let (q_all, k_all) = qk.split_at(key_dim);
 
-    delta_out[..value_dim].fill(0.0);
-
-    let group = if key_heads > 0 && value_heads > key_heads {
+    let group = if value_heads > key_heads {
         value_heads / key_heads
     } else {
         1
     };
     let scale = (1.0f64 / (head_key_dim as f64).sqrt()) as f32;
     let state_per_head = head_key_dim * head_value_dim;
+    let a_log = &dl.a_log.values;
+    let dt_bias = &dl.dt_bias.values;
+    let norm_values = &dl.norm.values;
 
-    // Once per key head, before the value heads that share it: the epsilon
-    // makes the normalisation not quite idempotent, so a second pass moves
-    // a short key.
-    for head in delta_q[..key_dim]
-        .chunks_exact_mut(head_key_dim)
-        .chain(delta_k[..key_dim].chunks_exact_mut(head_key_dim))
-    {
-        l2_norm_in_place(head);
-    }
     for hv in 0..value_heads {
         let hk = if group > 1 { hv / group } else { hv };
-        let q_head = &delta_q[hk * head_key_dim..(hk + 1) * head_key_dim];
-        let k_head = &delta_k[hk * head_key_dim..(hk + 1) * head_key_dim];
-        let v_head = &delta_v[hv * head_value_dim..(hv + 1) * head_value_dim];
-        let z_head = &delta_z[hv * head_value_dim..(hv + 1) * head_value_dim];
+        let q_head = &q_all[hk * head_key_dim..(hk + 1) * head_key_dim];
+        let k_head = &k_all[hk * head_key_dim..(hk + 1) * head_key_dim];
+        let v_head = &v_all[hv * head_value_dim..(hv + 1) * head_value_dim];
+        let z_head = &row.z[hv * head_value_dim..(hv + 1) * head_value_dim];
         let out_start = hv * head_value_dim;
         let state_start = hv * state_per_head;
-        let state = &mut state_all[state_start..state_start + state_per_head];
+        let state = &mut dl.recurrent_state[state_start..state_start + state_per_head];
 
-        let g = -fast_exp(a_log[hv]) * softplus(delta_a[hv] + dt_bias[hv]);
-        let beta = sigmoid(delta_b[hv]);
+        let g = -fast_exp(a_log[hv]) * softplus(row.a[hv] + dt_bias[hv]);
+        let beta = sigmoid(row.b[hv]);
         let decay = fast_exp(g);
         for value in state.iter_mut() {
             *value *= decay;
         }
 
-        let delta = &mut delta_head[..head_value_dim];
+        let delta = &mut head[..head_value_dim];
         for v in 0..head_value_dim {
             let mut kv_mem = 0.0f32;
             for k in 0..head_key_dim {
@@ -3338,27 +3364,18 @@ fn delta_net(
             for k in 0..head_key_dim {
                 sum += state[k * head_value_dim + v] * (q_head[k] * scale);
             }
-            delta_out[out_start + v] = sum;
+            out[out_start + v] = sum;
         }
 
         norm_and_gate_head(
-            &mut delta_out[out_start..out_start + head_value_dim],
-            &mut delta_head[..head_value_dim],
+            &mut out[out_start..out_start + head_value_dim],
+            &mut head[..head_value_dim],
             z_head,
             norm_values,
             eps,
-            output_gate,
+            dl.output_gate,
         );
     }
-
-    // The out projection consumes the whole value vector.
-    matvec(
-        &mut attn_proj[..hidden],
-        out_proj,
-        &delta_out[..value_dim],
-        quant_q16,
-        quant_scales,
-    )?;
     Ok(())
 }
 
@@ -7300,8 +7317,8 @@ pub(crate) fn embed_row(weight: &Weight, tok: usize, out: &mut [f32]) -> Result<
     Ok(())
 }
 
-mod qsa;
-mod streams;
+pub(crate) mod qsa;
+pub(crate) mod streams;
 #[cfg(test)]
 mod tests;
 use streams::{StreamDims, StreamScratch, Sublayer};

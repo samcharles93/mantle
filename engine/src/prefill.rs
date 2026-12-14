@@ -34,10 +34,12 @@ use mantle_ops::attn::{AttnContext, run_attn_heads};
 use mantle_ops::elementwise::add;
 use mantle_ops::fastmath::{gelu_vec, silu_vec};
 use mantle_ops::norm::rms_norm;
+use mantle_ops::streams::stream_write_back;
 use mcf::DType;
 use rayon::prelude::*;
 
 use crate::batch_decode::SequenceState;
+use crate::forward::streams::{MixRows, Sublayer, mix_read_rows};
 use crate::forward::{
     ForwardConfig, ForwardError, Model, STREAMS_REFUSED, Scratch, add_residual,
     apply_attn_output_gate, apply_rope_checked, build_attn_ctx, bytes_as_f32, embed_row,
@@ -46,7 +48,7 @@ use crate::forward::{
 };
 use crate::kv::AttnCache;
 use crate::model::Mat;
-use crate::runtime::{HiddenTaps, Instance, Layer, LoadedVec, Weight};
+use crate::runtime::{HeadInput, HiddenTaps, Instance, Layer, LoadedVec, Residual, Weight};
 
 /// Prompt positions one chunk processes.
 ///
@@ -151,6 +153,20 @@ pub(crate) struct BatchScratch {
     /// at `2 * q_dim` per row, so it is sized for that when a layer has one.
     pub(crate) attn_gate: Vec<f32>,
     pub(crate) sc_state: Vec<f32>,
+    /// Gated DeltaNet input projections and mixed values per row, sized from
+    /// the widest delta layer and empty without one.
+    pub(crate) dn_qkv: Vec<f32>,
+    pub(crate) dn_a: Vec<f32>,
+    pub(crate) dn_b: Vec<f32>,
+    pub(crate) dn_z: Vec<f32>,
+    pub(crate) dn_out: Vec<f32>,
+    /// Residual streams per row (`streams * hidden` each) and the mixer
+    /// buffers that read them, empty for a single-stream model.
+    pub(crate) st_state: Vec<f32>,
+    pub(crate) st_normed: Vec<f32>,
+    pub(crate) st_low: Vec<f32>,
+    pub(crate) st_up: Vec<f32>,
+    pub(crate) st_inject: Vec<f32>,
 }
 
 impl BatchScratch {
@@ -173,7 +189,13 @@ impl BatchScratch {
         };
         let mut ffn = instance.config.ffn_length;
         let mut conv_state = 0usize;
+        let (mut dn_conv, mut dn_heads, mut dn_value) = (0usize, 0usize, 0usize);
         for layer in &instance.layers {
+            if let Some(dl) = &layer.delta_net {
+                dn_conv = dn_conv.max(2 * dl.key_dim + dl.value_dim);
+                dn_heads = dn_heads.max(dl.num_value_heads);
+                dn_value = dn_value.max(dl.value_dim);
+            }
             if let Some(up) = &layer.ffn_up {
                 ffn = ffn.max(up.rows());
             }
@@ -193,6 +215,18 @@ impl BatchScratch {
         if ffn == 0 {
             ffn = hidden;
         }
+        let (streams, rank) = match &instance.head_input {
+            crate::runtime::HeadInput::Streams(head) => {
+                let mut rank = head.down.rows();
+                for layer in &instance.layers {
+                    if let crate::runtime::Residual::Streams { attn, ffn } = &layer.residual {
+                        rank = rank.max(attn.down.rows()).max(ffn.down.rows());
+                    }
+                }
+                (head.streams, rank)
+            }
+            _ => (0, 0),
+        };
         let n = max_batch;
         Some(Self {
             max_batch: n,
@@ -222,6 +256,16 @@ impl BatchScratch {
                 }
             ],
             sc_state: vec![0.0; conv_state * hidden],
+            dn_qkv: vec![0.0; n * dn_conv],
+            dn_a: vec![0.0; n * dn_heads],
+            dn_b: vec![0.0; n * dn_heads],
+            dn_z: vec![0.0; n * dn_value],
+            dn_out: vec![0.0; n * dn_value],
+            st_state: vec![0.0; n * streams * hidden],
+            st_normed: vec![0.0; n * streams * hidden],
+            st_low: vec![0.0; n * rank],
+            st_up: vec![0.0; n * streams * hidden],
+            st_inject: vec![0.0; n * streams],
         })
     }
 }
@@ -285,16 +329,16 @@ fn batch_layer_ineligible(instance: &Instance, index: usize, ffn_width: usize) -
             return Some(why("per-head q/k norm is not [headDim]"));
         }
     }
-    let Some((attn_norm, ffn_norm)) = layer.single_norms() else {
-        return Some(why(
-            "residual streams run in their architecture's own driver",
-        ));
-    };
-    if attn_norm.len() != hidden {
-        return Some(why("attention norm is not [hidden]"));
-    }
-    if ffn_norm.len() != hidden {
-        return Some(why("ffn norm is not [hidden]"));
+    // Stream mixers and n-gram blocks are validated when the model is built.
+    if let Some((attn_norm, ffn_norm)) = layer.single_norms() {
+        if attn_norm.len() != hidden {
+            return Some(why("attention norm is not [hidden]"));
+        }
+        if ffn_norm.len() != hidden {
+            return Some(why("ffn norm is not [hidden]"));
+        }
+    } else if !matches!(instance.head_input, crate::runtime::HeadInput::Streams(_)) {
+        return Some(why("a stream layer in a model whose head reads one stream"));
     }
     for norm in [&layer.post_attn_norm, &layer.post_ffn_norm]
         .into_iter()
@@ -352,12 +396,8 @@ fn batch_layer_ineligible(instance: &Instance, index: usize, ffn_width: usize) -
         }
     }
 
-    if layer.delta_net.is_some() {
-        // The batched path has no Gated DeltaNet block, so the gate refuses it
-        // (it is recurrent without a short-conv block).
-        return Some(why(
-            "gated deltanet layer runs the exact token-by-token path",
-        ));
+    if let Some(dl) = &layer.delta_net {
+        return batch_deltanet_ineligible(instance, dl, &why);
     }
 
     if layer.is_recurrent {
@@ -465,6 +505,35 @@ fn batch_shortconv_ineligible(
     None
 }
 
+fn batch_deltanet_ineligible(
+    instance: &Instance,
+    dl: &crate::runtime::DeltaNetLayer,
+    why: &dyn Fn(&str) -> String,
+) -> Option<String> {
+    let hidden = instance.config.embedding_length;
+    let conv_dim = 2 * dl.key_dim + dl.value_dim;
+    let value_heads = dl.num_value_heads;
+    for (weight, rows, cols, name) in [
+        (&dl.qkv_proj, conv_dim, hidden, "qkv"),
+        (&dl.a_proj, value_heads, hidden, "a"),
+        (&dl.b_proj, value_heads, hidden, "b"),
+        (&dl.z_proj, dl.value_dim, hidden, "z"),
+        (&dl.out_proj, hidden, dl.value_dim, "out"),
+    ] {
+        if weight.rows() != rows || weight.cols() != cols {
+            return Some(why(&format!(
+                "deltanet {name} projection is not [{rows},{cols}]"
+            )));
+        }
+        if !batch_projectable(weight) {
+            return Some(why(&format!(
+                "unsupported deltanet {name} projection dtype"
+            )));
+        }
+    }
+    None
+}
+
 /// `batchIneligibleReason`: the first failed gate condition, or `None` when the
 /// whole prompt can run batched. Pure: it never touches state.
 pub(crate) fn ineligible_reason(
@@ -483,9 +552,6 @@ pub(crate) fn ineligible_reason(
     }
     if instance.per_layer_inputs.is_some() {
         return Some("per-layer input model runs the exact token-by-token path".into());
-    }
-    if matches!(instance.head_input, crate::runtime::HeadInput::Streams(_)) {
-        return Some("parallel residual streams run the exact token-by-token path".into());
     }
     if n < 2 {
         return Some(format!("prompt has {n} token(s); a batch needs at least 2"));
@@ -1023,6 +1089,12 @@ fn non_causal_ineligible(instance: &Instance) -> Option<String> {
         if layer.delta_net.is_some() {
             return Some(why("deltanet block in a non-causal block"));
         }
+        if layer.single_norms().is_none() || layer.ngram_embed.is_some() {
+            return Some(why("residual streams in a non-causal block"));
+        }
+        if layer.qsa_indexer.is_some() {
+            return Some(why("indexed attention in a non-causal block"));
+        }
         if layer.mamba.is_some() {
             return Some(why("mamba block in a non-causal block"));
         }
@@ -1139,37 +1211,6 @@ fn batch_head_rows(weight: &Weight, n: usize) -> bool {
     )
 }
 
-/// Project one hidden row through `output_norm` + `output` and finish logits.
-fn emit_logits_row(
-    instance: &Instance,
-    scratch: &mut Scratch,
-    config: &ForwardConfig,
-    row_hidden: &[f32],
-) -> Result<Vec<f32>, ForwardError> {
-    let hidden = row_hidden.len();
-    let vocab = instance.config.vocab_size;
-    let eps = instance.rms_epsilon;
-    let output_norm = instance
-        .head_input
-        .norm()
-        .ok_or_else(|| shape_error("output head", STREAMS_REFUSED))?;
-    rms_norm(
-        &mut scratch.norm[..hidden],
-        row_hidden,
-        &output_norm.values,
-        eps,
-    );
-    matvec(
-        &mut scratch.logits[..vocab],
-        &instance.output,
-        &scratch.norm[..hidden],
-        &mut scratch.quant_q16,
-        &mut scratch.quant_scales,
-    )?;
-    finish_logits(config, &mut scratch.logits[..vocab]);
-    Ok(scratch.logits[..vocab].to_vec())
-}
-
 enum BatchTarget<'a, 'b> {
     Prefill {
         start_pos: usize,
@@ -1245,25 +1286,62 @@ fn chunk_forward(
         }
     }
     scale_embeddings(&mut batch.x[..n * hidden], config, instance.mu_p_scale);
+    let streams = match &instance.head_input {
+        crate::runtime::HeadInput::Streams(head) => head.streams,
+        _ => 0,
+    };
+    let width = streams * hidden;
+    if streams > 0 {
+        // Every stream starts as the embedded token.
+        for r in 0..n {
+            let x = &batch.x[r * hidden..(r + 1) * hidden];
+            for stream in batch.st_state[r * width..(r + 1) * width].chunks_exact_mut(hidden) {
+                stream.copy_from_slice(x);
+            }
+        }
+    }
 
     // Hidden taps: the embedding output (layer -1) then each layer's post-FFN
     // residual. Read-only.
     capture_tap_batch(taps, -1, n, &batch.x, hidden);
 
     for index in 0..instance.layers.len() {
-        let (attn_norm, _) = instance.layers[index]
-            .single_norms()
-            .ok_or_else(|| shape_error(&format!("layer {index}"), STREAMS_REFUSED))?;
-        for r in 0..n {
-            let row = r * hidden;
-            rms_norm(
-                &mut batch.norm[row..row + hidden],
-                &batch.x[row..row + hidden],
-                &attn_norm.values,
-                eps,
-            );
+        if streams > 0 {
+            if let Some(block) = instance.layers[index].ngram_embed.as_deref_mut() {
+                for (r, &token) in tokens.iter().enumerate() {
+                    crate::forward::streams::ngram_add(
+                        block,
+                        crate::forward::streams::NgramInput {
+                            index,
+                            token: i64::from(token),
+                            hidden,
+                            eps,
+                        },
+                        &mut batch.st_state[r * width..(r + 1) * width],
+                        &mut scratch.streams,
+                        &mut scratch.quant_q16,
+                        &mut scratch.quant_scales,
+                    )?;
+                }
+            }
+            stream_read_rows(instance, scratch, batch, index, Sublayer::Attn, n)?;
+        } else {
+            let (attn_norm, _) = instance.layers[index]
+                .single_norms()
+                .ok_or_else(|| shape_error(&format!("layer {index}"), STREAMS_REFUSED))?;
+            for r in 0..n {
+                let row = r * hidden;
+                rms_norm(
+                    &mut batch.norm[row..row + hidden],
+                    &batch.x[row..row + hidden],
+                    &attn_norm.values,
+                    eps,
+                );
+            }
         }
-        if instance.layers[index].is_recurrent {
+        if instance.layers[index].delta_net.is_some() {
+            deltanet_block(instance, scratch, batch, index, target.reborrow(), n)?;
+        } else if instance.layers[index].is_recurrent {
             shortconv_block(instance, scratch, batch, index, target.reborrow(), n)?;
         } else {
             attention_block(
@@ -1276,34 +1354,42 @@ fn chunk_forward(
                 n,
             )?;
         }
-        add_block_residual(
-            batch,
-            instance.layers[index].post_attn_norm.as_ref(),
-            n,
-            eps,
-            residual_scale(config),
-        );
-
-        let (_, ffn_norm) = instance.layers[index]
-            .single_norms()
-            .ok_or_else(|| shape_error(&format!("layer {index}"), STREAMS_REFUSED))?;
-        for r in 0..n {
-            let row = r * hidden;
-            rms_norm(
-                &mut batch.norm[row..row + hidden],
-                &batch.x[row..row + hidden],
-                &ffn_norm.values,
+        if streams > 0 {
+            stream_write_rows(batch, streams, n)?;
+            stream_read_rows(instance, scratch, batch, index, Sublayer::Ffn, n)?;
+        } else {
+            add_block_residual(
+                batch,
+                instance.layers[index].post_attn_norm.as_ref(),
+                n,
                 eps,
+                residual_scale(config),
             );
+            let (_, ffn_norm) = instance.layers[index]
+                .single_norms()
+                .ok_or_else(|| shape_error(&format!("layer {index}"), STREAMS_REFUSED))?;
+            for r in 0..n {
+                let row = r * hidden;
+                rms_norm(
+                    &mut batch.norm[row..row + hidden],
+                    &batch.x[row..row + hidden],
+                    &ffn_norm.values,
+                    eps,
+                );
+            }
         }
         ffn_block(instance, scratch, batch, index, n, use_gelu)?;
-        add_block_residual(
-            batch,
-            instance.layers[index].post_ffn_norm.as_ref(),
-            n,
-            eps,
-            residual_scale(config),
-        );
+        if streams > 0 {
+            stream_write_rows(batch, streams, n)?;
+        } else {
+            add_block_residual(
+                batch,
+                instance.layers[index].post_ffn_norm.as_ref(),
+                n,
+                eps,
+                residual_scale(config),
+            );
+        }
         capture_tap_batch(taps, index as i32, n, &batch.x, hidden);
     }
 
@@ -1313,19 +1399,89 @@ fn chunk_forward(
     }
 
     let vocab = instance.config.vocab_size;
-    match emit {
-        Emit::None => Ok(Vec::new()),
-        Emit::Last => {
-            let row = (n - 1) * hidden;
-            let logits = emit_logits_row(instance, scratch, config, &batch.x[row..row + hidden])?;
-            Ok(vec![logits])
+    let first = match emit {
+        Emit::None => return Ok(Vec::new()),
+        Emit::Last => n - 1,
+        Emit::All => 0,
+    };
+    let rows = n - first;
+    head_inputs(instance, scratch, batch, first, n)?;
+    let normed = &batch.norm[first * hidden..n * hidden];
+    if rows > 1 && batch_head_rows(&instance.output, rows) {
+        let mut block = vec![0.0f32; rows * vocab];
+        project_rows(
+            &mut block,
+            &instance.output,
+            normed,
+            rows,
+            &mut scratch.quant_q16,
+            &mut scratch.quant_scales,
+        )?;
+        let mut out = Vec::with_capacity(rows);
+        for row in block.chunks_exact(vocab) {
+            let mut row = row.to_vec();
+            finish_logits(config, &mut row);
+            out.push(row);
         }
-        Emit::All if batch_head_rows(&instance.output, n) => {
-            let output_norm = instance
-                .head_input
-                .norm()
-                .ok_or_else(|| shape_error("output head", STREAMS_REFUSED))?;
-            for r in 0..n {
+        return Ok(out);
+    }
+    let mut out = Vec::with_capacity(rows);
+    for row in normed.chunks_exact(hidden) {
+        matvec(
+            &mut scratch.logits[..vocab],
+            &instance.output,
+            row,
+            &mut scratch.quant_q16,
+            &mut scratch.quant_scales,
+        )?;
+        finish_logits(config, &mut scratch.logits[..vocab]);
+        out.push(scratch.logits[..vocab].to_vec());
+    }
+    Ok(out)
+}
+
+/// The output head's input for rows `first..n` into `batch.norm`: the final
+/// norm of the residual, or the head mixer's reduction of the streams.
+fn head_inputs(
+    instance: &Instance,
+    scratch: &mut Scratch,
+    batch: &mut BatchScratch,
+    first: usize,
+    n: usize,
+) -> Result<(), ForwardError> {
+    let hidden = batch.hidden;
+    let eps = instance.rms_epsilon;
+    match &instance.head_input {
+        HeadInput::Streams(mixer) => {
+            let width = mixer.streams * hidden;
+            let BatchScratch {
+                norm,
+                st_state,
+                st_normed,
+                st_low,
+                st_up,
+                st_inject,
+                ..
+            } = batch;
+            mix_read_rows(
+                mixer,
+                &st_state[first * width..n * width],
+                &mut norm[first * hidden..n * hidden],
+                MixRows {
+                    normed: st_normed,
+                    low: st_low,
+                    up: st_up,
+                    inject: st_inject,
+                },
+                n - first,
+                hidden,
+                eps,
+                &mut scratch.quant_q16,
+                &mut scratch.quant_scales,
+            )
+        }
+        HeadInput::Norm(output_norm) => {
+            for r in first..n {
                 let row = r * hidden;
                 rms_norm(
                     &mut batch.norm[row..row + hidden],
@@ -1334,37 +1490,74 @@ fn chunk_forward(
                     eps,
                 );
             }
-            let mut block = vec![0.0f32; n * vocab];
-            project_rows(
-                &mut block,
-                &instance.output,
-                &batch.norm[..n * hidden],
-                n,
-                &mut scratch.quant_q16,
-                &mut scratch.quant_scales,
-            )?;
-            let mut rows = Vec::with_capacity(n);
-            for r in 0..n {
-                let mut row = block[r * vocab..(r + 1) * vocab].to_vec();
-                finish_logits(config, &mut row);
-                rows.push(row);
-            }
-            Ok(rows)
-        }
-        Emit::All => {
-            let mut rows = Vec::with_capacity(n);
-            for r in 0..n {
-                let row = r * hidden;
-                rows.push(emit_logits_row(
-                    instance,
-                    scratch,
-                    config,
-                    &batch.x[row..row + hidden],
-                )?);
-            }
-            Ok(rows)
+            Ok(())
         }
     }
+}
+
+/// Reads every row's sublayer input from its streams into `batch.norm`,
+/// leaving the write-back weights in `batch.st_inject`.
+fn stream_read_rows(
+    instance: &Instance,
+    scratch: &mut Scratch,
+    batch: &mut BatchScratch,
+    index: usize,
+    sublayer: Sublayer,
+    n: usize,
+) -> Result<(), ForwardError> {
+    let hidden = batch.hidden;
+    let Residual::Streams { attn, ffn } = &instance.layers[index].residual else {
+        return Err(shape_error(&format!("layer {index}"), "no streams to read"));
+    };
+    let mixer = match sublayer {
+        Sublayer::Attn => attn,
+        Sublayer::Ffn => ffn,
+    };
+    let BatchScratch {
+        norm,
+        st_state,
+        st_normed,
+        st_low,
+        st_up,
+        st_inject,
+        ..
+    } = batch;
+    mix_read_rows(
+        mixer,
+        &st_state[..n * mixer.streams * hidden],
+        &mut norm[..n * hidden],
+        MixRows {
+            normed: st_normed,
+            low: st_low,
+            up: st_up,
+            inject: st_inject,
+        },
+        n,
+        hidden,
+        instance.rms_epsilon,
+        &mut scratch.quant_q16,
+        &mut scratch.quant_scales,
+    )
+}
+
+/// Writes every row's sublayer output (`batch.proj`) back into its streams
+/// with the weights the last read left.
+fn stream_write_rows(
+    batch: &mut BatchScratch,
+    streams: usize,
+    n: usize,
+) -> Result<(), ForwardError> {
+    let hidden = batch.hidden;
+    let width = streams * hidden;
+    for r in 0..n {
+        stream_write_back(
+            &mut batch.st_state[r * width..(r + 1) * width],
+            &batch.proj[r * hidden..(r + 1) * hidden],
+            &batch.st_inject[r * streams..(r + 1) * streams],
+        )
+        .map_err(|message| shape_error("stream write-back", message))?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1926,7 +2119,60 @@ fn attention_block(
             start_pos,
             non_causal,
         } => {
-            if non_causal {
+            if instance.layers[index].qsa_indexer.is_some() {
+                // Indexed attention advances its indexer one position at a
+                // time, so each row stores its key, selects, and attends in
+                // the token path's order.
+                for r in 0..n {
+                    let pos = start_pos + r;
+                    store_row(instance, index, start_pos, r, kv_stride, &k[..], &v[..]);
+                    let mut indexer = instance.layers[index]
+                        .qsa_indexer
+                        .take()
+                        .expect("checked above");
+                    let layer = &instance.layers[index];
+                    let selecting = crate::forward::qsa::select(
+                        &mut indexer,
+                        &layer.attn_cache,
+                        &norm_s[r * hidden..(r + 1) * hidden],
+                        pos,
+                        eps,
+                        layer.rope(instance),
+                        &mut scratch.quant_q16,
+                        &mut scratch.quant_scales,
+                    );
+                    instance.layers[index].qsa_indexer = Some(indexer);
+                    let selecting = selecting?;
+                    let layer = &instance.layers[index];
+                    let q_row = &q[r * q_dim..(r + 1) * q_dim];
+                    let attn_row = &mut attn[r * q_dim..(r + 1) * q_dim];
+                    let chosen =
+                        layer
+                            .qsa_indexer
+                            .as_ref()
+                            .filter(|_| selecting)
+                            .and_then(|indexer| {
+                                Some((indexer.selected.as_ref()?, indexer.selection.len()))
+                            });
+                    let (cache, last, window) = match chosen {
+                        Some((selected, rows)) => (selected, rows - 1, 0),
+                        None => (&layer.attn_cache, pos, window),
+                    };
+                    attend_cache_row(
+                        cache,
+                        &mut scratch.scores,
+                        q_row,
+                        attn_row,
+                        last,
+                        n_head,
+                        head_kv,
+                        head_dim,
+                        window,
+                        scale,
+                        softcap,
+                    );
+                }
+            } else if non_causal {
                 for r in 0..n {
                     store_row(instance, index, start_pos, r, kv_stride, &k[..], &v[..]);
                 }
@@ -2310,6 +2556,94 @@ fn shortconv_block(
             }
         }
     }
+    Ok(())
+}
+
+/// Gated DeltaNet over a prompt chunk. The input and output projections run
+/// over every row at once, which is where the weight traffic is; the conv and
+/// the recurrence are sequential in the token, so each row then goes through
+/// the token path's own mix.
+fn deltanet_block(
+    instance: &mut Instance,
+    scratch: &mut Scratch,
+    batch: &mut BatchScratch,
+    index: usize,
+    target: BatchTarget<'_, '_>,
+    n: usize,
+) -> Result<(), ForwardError> {
+    let label = format!("layer {index} delta");
+    if !matches!(
+        target,
+        BatchTarget::Prefill {
+            non_causal: false,
+            ..
+        }
+    ) {
+        // Per-sequence recurrent state is not threaded through the decode
+        // batch, and a non-causal block has no causal recurrence to run.
+        return Err(ForwardError::Unsupported {
+            tensor: label,
+            message: "gated deltanet batches only a causal prompt".into(),
+        });
+    }
+    let hidden = batch.hidden;
+    let eps = instance.rms_epsilon;
+    let dl = instance.layers[index]
+        .delta_net
+        .as_mut()
+        .ok_or_else(|| shape_error(&label, "missing delta weights"))?;
+    let conv_dim = 2 * dl.key_dim + dl.value_dim;
+    let heads = dl.num_value_heads;
+    let value_dim = dl.value_dim;
+
+    let BatchScratch {
+        norm,
+        proj,
+        dn_qkv,
+        dn_a,
+        dn_b,
+        dn_z,
+        dn_out,
+        ..
+    } = batch;
+    if n * conv_dim > dn_qkv.len() || n * heads > dn_a.len() || n * value_dim > dn_out.len() {
+        return Err(shape_error(&label, "delta batch scratch is too small"));
+    }
+    let norm_s = &norm[..n * hidden];
+    project(
+        scratch,
+        &mut dn_qkv[..n * conv_dim],
+        &dl.qkv_proj,
+        norm_s,
+        n,
+    )?;
+    project(scratch, &mut dn_a[..n * heads], &dl.a_proj, norm_s, n)?;
+    project(scratch, &mut dn_b[..n * heads], &dl.b_proj, norm_s, n)?;
+    project(scratch, &mut dn_z[..n * value_dim], &dl.z_proj, norm_s, n)?;
+
+    for r in 0..n {
+        crate::forward::delta_net_mix(
+            dl,
+            eps,
+            crate::forward::DeltaRow {
+                qkv: &dn_qkv[r * conv_dim..(r + 1) * conv_dim],
+                a: &dn_a[r * heads..(r + 1) * heads],
+                b: &dn_b[r * heads..(r + 1) * heads],
+                z: &dn_z[r * value_dim..(r + 1) * value_dim],
+            },
+            &mut scratch.delta_conv,
+            &mut scratch.delta_head,
+            &mut dn_out[r * value_dim..(r + 1) * value_dim],
+        )
+        .map_err(|message| shape_error(&label, message))?;
+    }
+    project(
+        scratch,
+        &mut proj[..n * hidden],
+        &dl.out_proj,
+        &dn_out[..n * value_dim],
+        n,
+    )?;
     Ok(())
 }
 
@@ -3011,6 +3345,165 @@ mod tests {
         assert!(
             wrong > 100.0 * worst.max(1e-7),
             "the bound can tell: {wrong:e}"
+        );
+    }
+
+    /// Prompt rows in [`assert_batch_matches_token_path`].
+    const PROMPT: usize = 14;
+
+    /// Holds a model's batched prompt to its token path: the prompt's logits,
+    /// the decode step after it (the state the batch left), and the step after
+    /// a verify block that keeps three of its six rows. Routed experts take
+    /// the grouped kernels in a batch, so each is held to a bound, printed
+    /// beside the gap a different last prompt token makes.
+    fn assert_batch_matches_token_path(load: impl Fn() -> crate::forward::Model, what: &str) {
+        let token_path = |prompt: &[i32]| {
+            let mut model = load();
+            let mut logits = Vec::new();
+            for &tok in prompt {
+                logits = model.forward_token(tok).expect("forward");
+            }
+            (model, logits)
+        };
+        let mut batched = load();
+        let vocab = batched.vocab_size();
+        let prompt: Vec<i32> = (0..PROMPT)
+            .map(|i| ((i * 37 + 11) % vocab) as i32)
+            .collect();
+        let got = batched.prefill(&prompt).expect("prefill");
+        assert!(
+            batched.prefill_stats().batched,
+            "{what}: the gate must accept it: {:?}",
+            batched.prefill_stats()
+        );
+        let next = batched.forward_token(5).expect("decode after the batch");
+        let (mut reference, want) = token_path(&prompt);
+        let want_next = reference.forward_token(5).expect("decode after the tokens");
+        let block = [7, 8, 9, 10, 11, 12];
+        batched
+            .forward_block(&block)
+            .expect("block fits")
+            .expect("verify block");
+        batched.commit_block(3).expect("keep three");
+        let after_keep = batched.forward_token(13).expect("decode after the commit");
+        for &tok in &block[..3] {
+            reference.forward_token(tok).expect("forward");
+        }
+        let want_keep = reference.forward_token(13).expect("forward");
+        let mut other = prompt.clone();
+        other[PROMPT - 1] = (other[PROMPT - 1] + 1) % vocab as i32;
+        let (_, near) = token_path(&other);
+
+        let rel = |a: &[f32], b: &[f32]| {
+            let scale = b.iter().fold(1e-30f32, |m, v| m.max(v.abs()));
+            a.iter()
+                .zip(b)
+                .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()))
+                / scale
+        };
+        let (prompt_rel, next_rel, keep_rel, wrong) = (
+            rel(&got, &want),
+            rel(&next, &want_next),
+            rel(&after_keep, &want_keep),
+            rel(&near, &want),
+        );
+        println!(
+            "{what}: prompt rel {prompt_rel:e}, next step rel {next_rel:e}, \
+             after a partial commit rel {keep_rel:e}, last token changed {wrong:e}"
+        );
+        assert!(prompt_rel < 1e-4, "{what}: prompt rel {prompt_rel:e}");
+        assert!(
+            next_rel < 1e-4,
+            "{what}: state after the batch rel {next_rel:e}"
+        );
+        assert!(
+            keep_rel < 1e-4,
+            "{what}: state after a partial commit rel {keep_rel:e}"
+        );
+        assert!(
+            wrong > 100.0 * prompt_rel.max(next_rel).max(keep_rel).max(1e-7),
+            "{what}: the bound can tell: {wrong:e}"
+        );
+    }
+
+    /// Gated DeltaNet layers batch: their projections run over the chunk and
+    /// the recurrence row by row. The tiny Qwen3.5 fixture is three DeltaNet
+    /// layers and one gated attention layer.
+    #[test]
+    fn deltanet_hybrid_batches_against_the_token_path() {
+        use std::path::Path;
+
+        use crate::loader::{LoadOptions, load_model};
+
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../oracle/qwen3_5/tiny-model/tiny.mcf");
+        assert_batch_matches_token_path(
+            || {
+                let instance = load_model(&path, 0, &LoadOptions::default()).expect("load fixture");
+                assert!(instance.layers.iter().any(|l| l.delta_net.is_some()));
+                crate::forward::Model::new(instance).expect("forward runtime")
+            },
+            "qwen3.5 tiny",
+        );
+    }
+
+    /// A real Qwen3.5 checkpoint batches against its token path, at the shapes
+    /// that ship. The tiny fixture above always runs; this one needs the model
+    /// directory.
+    #[test]
+    fn qwen3_5_checkpoint_batches_against_the_token_path() {
+        use std::path::Path;
+
+        use crate::loader::{LoadOptions, load_model};
+
+        let dir = std::env::var("MANTLE_MCF_DIR").unwrap_or_else(|_| "/work/models/mcf".into());
+        let path = Path::new(&dir).join("Qwen3.5-0.8B.mcf");
+        if !path.exists() {
+            mantle_testkit::skip!("skip: {} not present", path.display());
+            return;
+        }
+        assert_batch_matches_token_path(
+            || {
+                let instance = load_model(&path, 256, &LoadOptions::default()).expect("load model");
+                assert!(instance.layers.iter().any(|l| l.delta_net.is_some()));
+                crate::forward::Model::new(instance).expect("forward runtime")
+            },
+            "qwen3.5 0.8b",
+        );
+    }
+
+    /// Qwen4 batches: residual streams with their mixers, an n-gram block,
+    /// indexed attention whose budget is smaller than the prompt (so it
+    /// selects), and Gated DeltaNet layers, all in one fixture.
+    #[test]
+    fn stream_model_batches_against_the_token_path() {
+        use std::path::Path;
+
+        use crate::loader::{LoadOptions, load_model};
+
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../oracle/qwen4_moe/tiny-model/tiny.mcf");
+        let probe = load_model(&path, 0, &LoadOptions::default()).expect("load fixture");
+        assert!(matches!(
+            probe.head_input,
+            crate::runtime::HeadInput::Streams(_)
+        ));
+        assert!(probe.layers.iter().any(|l| l.ngram_embed.is_some()));
+        assert!(probe.layers.iter().any(|l| l.delta_net.is_some()));
+        let indexer = probe
+            .layers
+            .iter()
+            .find_map(|l| l.qsa_indexer.as_ref())
+            .expect("an indexed layer");
+        // The prompt passes the budget, so its later rows read a selection
+        // rather than the whole window.
+        assert!(indexer.budget / indexer.compress_ratio < PROMPT / indexer.compress_ratio);
+        assert_batch_matches_token_path(
+            || {
+                let instance = load_model(&path, 0, &LoadOptions::default()).expect("load fixture");
+                crate::forward::Model::new(instance).expect("forward runtime")
+            },
+            "qwen4 streams",
         );
     }
 

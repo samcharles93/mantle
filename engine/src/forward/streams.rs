@@ -20,6 +20,7 @@ use super::{
     ForwardError, Model, Scratch, check_mat, check_vec, embed_row, matvec, quant_blocks_of,
     shape_error,
 };
+use crate::prefill::project_rows;
 use crate::runtime::{HeadInput, Instance, NgramEmbedding, Residual, StreamMixer};
 
 /// Widths of the stream buffers; all zero for a single-stream model.
@@ -91,7 +92,7 @@ impl StreamScratch {
 
 /// Which sublayer a mixer read or write-back belongs to.
 #[derive(Clone, Copy)]
-pub(super) enum Sublayer {
+pub(crate) enum Sublayer {
     Attn,
     Ffn,
 }
@@ -300,6 +301,107 @@ fn mix_read(
     Ok(())
 }
 
+/// Row-batched stream buffers: `rows` positions of the grouped-normalised
+/// streams, the low-rank mix, the per-stream gates and the write-back weights.
+pub(crate) struct MixRows<'a> {
+    pub(crate) normed: &'a mut [f32],
+    pub(crate) low: &'a mut [f32],
+    pub(crate) up: &'a mut [f32],
+    pub(crate) inject: &'a mut [f32],
+}
+
+/// [`mix_read`] for `rows` positions at once: the low-rank and inject
+/// projections run over every row in one batched projection, the norms and
+/// activations per row. `state` holds each row's streams and `out` receives
+/// each row's sublayer input; the write-back weights land in `bufs.inject`,
+/// `streams` per row.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mix_read_rows(
+    mixer: &StreamMixer,
+    state: &[f32],
+    out: &mut [f32],
+    bufs: MixRows<'_>,
+    rows: usize,
+    hidden: usize,
+    eps: f32,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    let count = mixer.streams;
+    let width = count * hidden;
+    let rank = mixer.down.rows();
+    let MixRows {
+        normed,
+        low,
+        up,
+        inject,
+    } = bufs;
+    if state.len() < rows * width
+        || out.len() < rows * hidden
+        || normed.len() < rows * width
+        || low.len() < rows * rank
+        || up.len() < rows * width
+        || (mixer.inject.is_some() && inject.len() < rows * count)
+    {
+        return Err(shape_error(
+            &mixer.norm.name,
+            "stream batch scratch is too small",
+        ));
+    }
+    for r in 0..rows {
+        rms_norm_grouped(
+            &mut normed[r * width..(r + 1) * width],
+            &state[r * width..(r + 1) * width],
+            &mixer.norm.values,
+            hidden,
+            eps,
+        );
+    }
+    let normed = &normed[..rows * width];
+    project_rows(
+        &mut low[..rows * rank],
+        &mixer.down,
+        normed,
+        rows,
+        quant_q16,
+        quant_scales,
+    )?;
+    for row in low[..rows * rank].chunks_exact_mut(rank) {
+        stream_mix_activation(row, count);
+    }
+    project_rows(
+        &mut up[..rows * width],
+        &mixer.up,
+        &low[..rows * rank],
+        rows,
+        quant_q16,
+        quant_scales,
+    )?;
+    for r in 0..rows {
+        stream_mix_reduce(
+            &mut out[r * hidden..(r + 1) * hidden],
+            &up[r * width..(r + 1) * width],
+            &normed[r * width..(r + 1) * width],
+            count,
+        )
+        .map_err(|message| shape_error(&mixer.norm.name, message))?;
+    }
+    if let Some(weight) = &mixer.inject {
+        project_rows(
+            &mut inject[..rows * count],
+            weight,
+            normed,
+            rows,
+            quant_q16,
+            quant_scales,
+        )?;
+        for row in inject[..rows * count].chunks_exact_mut(count) {
+            stream_inject_weights(row);
+        }
+    }
+    Ok(())
+}
+
 impl Model {
     /// Every stream starts as the embedded token.
     pub(super) fn embed_streams(&mut self) {
@@ -396,114 +498,168 @@ impl Model {
         let Some(block) = instance.layers[index].ngram_embed.as_deref_mut() else {
             return Ok(());
         };
-        let what = format!("layer {index} n-gram");
-        let count = block.norm_key.values.len() / hidden;
-        let width = count * hidden;
-        let heads = block.head_sizes.len();
-        let embed = heads * block.head_dim;
         let Scratch {
             streams,
             quant_q16,
             quant_scales,
             ..
         } = scratch;
-        let StreamScratch {
-            state,
-            normed,
-            ngram_rows: rows_out,
-            ngram_key,
-            ngram_value,
-            ngram_gated,
-            ngram_normed,
-            ngram_conv,
-            ..
-        } = streams;
-
-        let mut rows = Vec::with_capacity(heads);
-        block.hash_rows(token, &mut rows);
-        for (head, &row) in rows.iter().enumerate() {
-            let row = usize::try_from(row).map_err(|_| shape_error(&what, "negative row"))?;
-            let shard = block
-                .shards
-                .get(row / block.shard_rows)
-                .ok_or_else(|| shape_error(&what, format!("row {row} is past the table")))?;
-            let dst = &mut rows_out[head * block.head_dim..(head + 1) * block.head_dim];
-            embed_row(shard, row % block.shard_rows, dst)?;
-        }
-
-        let emb = &rows_out[..embed];
-        matvec(
-            &mut ngram_key[..width],
-            &block.key_proj,
-            emb,
+        // The block reads and writes the streams beside the other stream
+        // buffers, so the state is moved out for the call; no copy is made.
+        let mut state = std::mem::take(&mut streams.state);
+        let result = ngram_add(
+            block,
+            NgramInput {
+                index,
+                token,
+                hidden,
+                eps,
+            },
+            &mut state,
+            streams,
             quant_q16,
             quant_scales,
-        )?;
-        matvec(
-            &mut ngram_value[..hidden],
-            &block.value_proj,
-            emb,
-            quant_q16,
-            quant_scales,
-        )?;
-        // Keys normalised in place through the conv buffer, which is free
-        // until the convolution.
-        ngram_conv[..width].copy_from_slice(&ngram_key[..width]);
-        rms_norm_grouped(
-            &mut ngram_key[..width],
-            &ngram_conv[..width],
-            &block.norm_key.values,
-            hidden,
-            eps,
         );
-        rms_norm_grouped(
-            &mut normed[..width],
-            &state[..width],
-            &block.norm_query.values,
-            hidden,
-            eps,
-        );
-        let scale = (hidden as f32).sqrt();
-        for s in 0..count {
-            let range = s * hidden..(s + 1) * hidden;
-            let dot: f32 = ngram_key[range.clone()]
-                .iter()
-                .zip(&normed[range.clone()])
-                .map(|(k, q)| k * q)
-                .sum();
-            let gate = dot / scale;
-            // A signed square root that keeps the gate away from zero's
-            // infinite slope; zero stays zero.
-            let gate = gate.abs().max(1e-6).sqrt() * gate.signum() * f32::from(gate != 0.0);
-            let weight = exact_sigmoid(gate);
-            for (dst, &value) in ngram_gated[range].iter_mut().zip(&ngram_value[..hidden]) {
-                *dst = weight * value;
-            }
-        }
-        rms_norm_grouped(
-            &mut ngram_normed[..width],
-            &ngram_gated[..width],
-            &block.norm_conv.values,
-            hidden,
-            eps,
-        );
-        causal_conv_step(
-            &mut ngram_conv[..width],
-            &ngram_normed[..width],
-            &block.conv.data,
-            &mut block.conv_state,
-            width,
-            block.conv.cols,
-            block.conv_dilation,
-        )
-        .map_err(|message| shape_error(&what, message))?;
-        for i in 0..width {
-            state[i] += ngram_gated[i] + exact_silu(ngram_conv[i]);
-        }
-
-        block.advance_history(token);
-        Ok(())
+        streams.state = state;
+        result
     }
+}
+
+/// Which position an n-gram block reads: its layer, its token, and the model
+/// widths.
+#[derive(Clone, Copy)]
+pub(crate) struct NgramInput {
+    pub(crate) index: usize,
+    pub(crate) token: i64,
+    pub(crate) hidden: usize,
+    pub(crate) eps: f32,
+}
+
+/// Adds an n-gram block into one position's streams (`state`,
+/// `[streams * hidden]`), then advances the block's history and conv state.
+/// `bufs` lends its n-gram and `normed` buffers; its own `state` is not read.
+/// The token path and the batched prompt path both run it, one position at a
+/// time, because the history and the conv are sequential in the token.
+pub(crate) fn ngram_add(
+    block: &mut NgramEmbedding,
+    input: NgramInput,
+    state: &mut [f32],
+    bufs: &mut StreamScratch,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    let NgramInput {
+        index,
+        token,
+        hidden,
+        eps,
+    } = input;
+    let what = format!("layer {index} n-gram");
+    let count = block.norm_key.values.len() / hidden;
+    let width = count * hidden;
+    let heads = block.head_sizes.len();
+    let embed = heads * block.head_dim;
+    if state.len() < width {
+        return Err(shape_error(
+            &what,
+            "stream state is narrower than the block",
+        ));
+    }
+    let StreamScratch {
+        normed,
+        ngram_rows: rows_out,
+        ngram_key,
+        ngram_value,
+        ngram_gated,
+        ngram_normed,
+        ngram_conv,
+        ..
+    } = bufs;
+
+    let mut rows = Vec::with_capacity(heads);
+    block.hash_rows(token, &mut rows);
+    for (head, &row) in rows.iter().enumerate() {
+        let row = usize::try_from(row).map_err(|_| shape_error(&what, "negative row"))?;
+        let shard = block
+            .shards
+            .get(row / block.shard_rows)
+            .ok_or_else(|| shape_error(&what, format!("row {row} is past the table")))?;
+        let dst = &mut rows_out[head * block.head_dim..(head + 1) * block.head_dim];
+        embed_row(shard, row % block.shard_rows, dst)?;
+    }
+
+    let emb = &rows_out[..embed];
+    matvec(
+        &mut ngram_key[..width],
+        &block.key_proj,
+        emb,
+        quant_q16,
+        quant_scales,
+    )?;
+    matvec(
+        &mut ngram_value[..hidden],
+        &block.value_proj,
+        emb,
+        quant_q16,
+        quant_scales,
+    )?;
+    // Keys normalised in place through the conv buffer, which is free
+    // until the convolution.
+    ngram_conv[..width].copy_from_slice(&ngram_key[..width]);
+    rms_norm_grouped(
+        &mut ngram_key[..width],
+        &ngram_conv[..width],
+        &block.norm_key.values,
+        hidden,
+        eps,
+    );
+    rms_norm_grouped(
+        &mut normed[..width],
+        &state[..width],
+        &block.norm_query.values,
+        hidden,
+        eps,
+    );
+    let scale = (hidden as f32).sqrt();
+    for s in 0..count {
+        let range = s * hidden..(s + 1) * hidden;
+        let dot: f32 = ngram_key[range.clone()]
+            .iter()
+            .zip(&normed[range.clone()])
+            .map(|(k, q)| k * q)
+            .sum();
+        let gate = dot / scale;
+        // A signed square root that keeps the gate away from zero's
+        // infinite slope; zero stays zero.
+        let gate = gate.abs().max(1e-6).sqrt() * gate.signum() * f32::from(gate != 0.0);
+        let weight = exact_sigmoid(gate);
+        for (dst, &value) in ngram_gated[range].iter_mut().zip(&ngram_value[..hidden]) {
+            *dst = weight * value;
+        }
+    }
+    rms_norm_grouped(
+        &mut ngram_normed[..width],
+        &ngram_gated[..width],
+        &block.norm_conv.values,
+        hidden,
+        eps,
+    );
+    causal_conv_step(
+        &mut ngram_conv[..width],
+        &ngram_normed[..width],
+        &block.conv.data,
+        &mut block.conv_state,
+        width,
+        block.conv.cols,
+        block.conv_dilation,
+    )
+    .map_err(|message| shape_error(&what, message))?;
+    for i in 0..width {
+        state[i] += ngram_gated[i] + exact_silu(ngram_conv[i]);
+    }
+
+    block.advance_history(token);
+    Ok(())
 }
 
 #[cfg(test)]

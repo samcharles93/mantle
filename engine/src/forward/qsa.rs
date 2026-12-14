@@ -18,7 +18,7 @@ use crate::runtime::QsaIndexer;
 /// `cache` gathered into `indexer.selected` when attention must read a
 /// subset; `false`, with an empty selection, when it reads every position.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn select(
+pub(crate) fn select(
     indexer: &mut QsaIndexer,
     cache: &AttnCache,
     x: &[f32],
