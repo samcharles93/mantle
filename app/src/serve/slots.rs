@@ -9,6 +9,7 @@
 //! - Decide Slot (optional): loads one pinned model at startup before any Main
 //!   Slot preload and never evicts it.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +24,8 @@ use mantle_app::template::{Message, ToolCall, Value};
 use mantle_app::tools::parse::{ToolStreamFilter, parse_tool_calls};
 use mantle_decoding::reasoning::{DeltaKind, Splitter, ThinkTags};
 use mantle_decoding::sampler::Sampler;
+use mantle_engine::batch_decode::{ContinuousBatcher, SequenceState};
+use mantle_engine::generate::Decoder as GenDecoder;
 use mantle_engine::multimodal::MediaInput;
 use serde::Serialize;
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
@@ -183,17 +186,53 @@ pub(crate) struct SlotStatusSnapshot {
     pub decide: Option<SlotInfo>,
 }
 
+/// One queued generation request handed to a continuous-batching session.
+pub(crate) struct BatchGenerateRequest {
+    pub job: GenerateJob,
+    pub cancel: Arc<AtomicBool>,
+    pub tx: tokio_mpsc::Sender<StreamEvent>,
+}
+
 /// Backend session owned by a worker thread (`!Send` allowed).
 pub(crate) trait SlotSession {
     fn model_id(&self) -> &str;
     fn backend_name(&self) -> &'static str;
     fn context_limit(&self) -> usize;
+    fn supports_continuous_batch(&self) -> bool {
+        false
+    }
     fn execute_generate(
         &mut self,
         job: &GenerateJob,
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(StreamEvent),
     ) -> Result<GenerateOutcome, ApiError>;
+    fn execute_generate_batch(
+        &mut self,
+        initial: Vec<BatchGenerateRequest>,
+        _admit: &mut dyn FnMut(usize) -> Option<BatchGenerateRequest>,
+    ) {
+        for req in initial {
+            if req.cancel.load(Ordering::Relaxed) {
+                continue;
+            }
+            let cancel = &req.cancel;
+            let tx = &req.tx;
+            let mut emit = |event: StreamEvent| {
+                if tx.blocking_send(event).is_err() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            };
+            match self.execute_generate(&req.job, cancel, &mut emit) {
+                Ok(outcome) => {
+                    let _ = tx.blocking_send(StreamEvent::Done(outcome));
+                }
+                Err(err) => {
+                    let _ = tx.blocking_send(StreamEvent::Error(err));
+                }
+            }
+        }
+    }
     fn execute_decide(&mut self, job: &DecideJob) -> Result<DecideOutcome, ApiError>;
 }
 
@@ -242,6 +281,10 @@ impl SlotSession for LoadedSession {
 
     fn context_limit(&self) -> usize {
         self.loaded.turns.context_limit()
+    }
+
+    fn supports_continuous_batch(&self) -> bool {
+        self.loaded.backend == "cpu" && !self.loaded.arch.eq_ignore_ascii_case("inkling2_loop")
     }
 
     fn execute_generate(
@@ -435,6 +478,455 @@ impl SlotSession for LoadedSession {
             prompt_tps: rate(stats.prompt_tokens, prompt_secs),
             gen_tps: rate(stats.tokens_generated, gen_secs),
         })
+    }
+
+    fn execute_generate_batch(
+        &mut self,
+        initial: Vec<BatchGenerateRequest>,
+        admit: &mut dyn FnMut(usize) -> Option<BatchGenerateRequest>,
+    ) {
+        let can_batch = self
+            .loaded
+            .turns
+            .dense_model_mut()
+            .as_deref()
+            .is_some_and(ContinuousBatcher::supports);
+        if !can_batch {
+            for req in initial {
+                if req.cancel.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let cancel = &req.cancel;
+                let tx = &req.tx;
+                let mut emit = |event: StreamEvent| {
+                    if tx.blocking_send(event).is_err() {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                };
+                match self.execute_generate(&req.job, cancel, &mut emit) {
+                    Ok(outcome) => {
+                        let _ = tx.blocking_send(StreamEvent::Done(outcome));
+                    }
+                    Err(err) => {
+                        let _ = tx.blocking_send(StreamEvent::Error(err));
+                    }
+                }
+            }
+            return;
+        }
+
+        struct ActiveSeq {
+            req: BatchGenerateRequest,
+            seq: SequenceState,
+            sampler: Sampler,
+            context: Vec<i32>,
+            next_tok: i32,
+            limit: usize,
+            capped: bool,
+            prompt_len: usize,
+            prompt_dur: Duration,
+            gen_start: Instant,
+            generated: usize,
+            splitter: Splitter,
+            tool_filter: Option<ToolStreamFilter>,
+            stop_matcher: StopMatcher,
+            framing: Vec<String>,
+            reasoning_framing_pending: String,
+            content_framing_pending: String,
+            raw_answer: String,
+            emitted_text: String,
+            reasoning: String,
+            reasoning_tokens: usize,
+            hit_stop_sequence: bool,
+            answered: bool,
+            has_tools: bool,
+        }
+
+        let stop_ids = self.loaded.stop_tokens.clone();
+        let codec = crate::TokenizerDecoder(Arc::clone(&self.loaded.tokenizer));
+        let max_batch = self
+            .loaded
+            .turns
+            .dense_model_mut()
+            .map(|m| m.max_batch())
+            .unwrap_or(1)
+            .min(16);
+
+        let admit_one = |loaded: &mut Loaded,
+                         req: BatchGenerateRequest|
+         -> Result<ActiveSeq, (tokio_mpsc::Sender<StreamEvent>, ApiError)> {
+            let fallback = req
+                .job
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role.eq_ignore_ascii_case("user"))
+                .and_then(|m| m.text())
+                .unwrap_or("");
+            let rendered = match render_messages_prompt(
+                &req.job.messages,
+                &req.job.tools,
+                fallback,
+                &loaded.tokenizer,
+                &loaded.tok_cfg,
+                &loaded.hf_cfg,
+                &loaded.arch,
+                None,
+                req.job.reasoning_effort.as_deref(),
+                req.job.disable_thinking,
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    return Err((req.tx, ApiError::internal(format!("render prompt: {err}"))));
+                }
+            };
+            let ids: Vec<i32> = match loaded.tokenizer.encode(&rendered.text) {
+                Ok(v) => v.into_iter().map(|id| id as i32).collect(),
+                Err(err) => {
+                    return Err((req.tx, ApiError::from_engine_error(err.to_string())));
+                }
+            };
+            let dense = match loaded.turns.dense_model_mut() {
+                Some(d) => d,
+                None => {
+                    return Err((req.tx, ApiError::internal("dense model unavailable")));
+                }
+            };
+            let limit_ctx = dense.max_context();
+            let prompt_len = ids.len();
+            if limit_ctx > 0 && prompt_len >= limit_ctx {
+                return Err((
+                    req.tx,
+                    ApiError::from_engine_error(format!(
+                        "context full: the conversation is {prompt_len} tokens and the limit is {limit_ctx}"
+                    )),
+                ));
+            }
+            let room = if limit_ctx > 0 {
+                limit_ctx - prompt_len
+            } else {
+                1_000_000
+            };
+            let req_steps = req.job.max_output_tokens.unwrap_or(1_000_000);
+            let (limit, capped) = if req_steps > room {
+                (room, true)
+            } else {
+                (req_steps, false)
+            };
+
+            let mut seq = SequenceState::new(dense);
+            let prompt_start = Instant::now();
+            let mut logits = match ContinuousBatcher::prefill_on(dense, &mut seq, &ids) {
+                Ok(l) => l,
+                Err(err) => {
+                    return Err((req.tx, ApiError::from_engine_error(err.to_string())));
+                }
+            };
+            let prompt_dur = prompt_start.elapsed();
+
+            let default_seed = crate::random_seed();
+            let mut sampler = Sampler::new(build_sampler_config(
+                req.job.sampling,
+                &loaded.gen_defaults,
+                default_seed,
+            ));
+            let next_tok = sampler.sample(&mut logits, &ids, &stop_ids) as i32;
+
+            let tags = match (
+                &rendered.display.thinking_open,
+                &rendered.display.thinking_close,
+            ) {
+                (Some(open), Some(close)) => ThinkTags::new(open.clone(), close.clone()),
+                _ => ThinkTags::for_arch(&loaded.arch),
+            };
+            let mut splitter = Splitter::with_tags(tags.clone());
+            if prompt_starts_inside_thinking(&rendered.text, &tags) {
+                splitter.start_inside_thinking();
+            }
+            if req.job.reasoning_budget >= 0 {
+                splitter.set_reasoning_budget(req.job.reasoning_budget);
+            }
+            let has_tools = !req.job.tools.is_empty();
+            Ok(ActiveSeq {
+                tool_filter: has_tools.then(ToolStreamFilter::new),
+                stop_matcher: StopMatcher::new(&req.job.stop),
+                framing: rendered.display.framing,
+                req,
+                seq,
+                sampler,
+                context: ids,
+                next_tok,
+                limit,
+                capped,
+                prompt_len,
+                prompt_dur,
+                gen_start: Instant::now(),
+                generated: 0,
+                splitter,
+                reasoning_framing_pending: String::new(),
+                content_framing_pending: String::new(),
+                raw_answer: String::new(),
+                emitted_text: String::new(),
+                reasoning: String::new(),
+                reasoning_tokens: 0,
+                hit_stop_sequence: false,
+                answered: false,
+                has_tools,
+            })
+        };
+
+        let mut active: Vec<ActiveSeq> = Vec::with_capacity(initial.len());
+        for req in initial {
+            if req.cancel.load(Ordering::Relaxed) {
+                continue;
+            }
+            match admit_one(&mut self.loaded, req) {
+                Ok(s) => active.push(s),
+                Err((tx, err)) => {
+                    let _ = tx.blocking_send(StreamEvent::Error(err));
+                }
+            }
+        }
+
+        let finish_seq = |model_id: &str,
+                          backend: &str,
+                          mut s: ActiveSeq,
+                          stop_reason: &'static str| {
+            let tx = s.req.tx.clone();
+            let mut emit = |event: StreamEvent| {
+                let _ = tx.blocking_send(event);
+            };
+            let handle_delta = |s: &mut ActiveSeq,
+                                kind: DeltaKind,
+                                text: &str,
+                                emit: &mut dyn FnMut(StreamEvent)| {
+                if s.hit_stop_sequence || text.is_empty() {
+                    return;
+                }
+                match kind {
+                    DeltaKind::Reasoning => {
+                        s.reasoning_tokens += 1;
+                        let cleaned =
+                            push_framing(&s.framing, &mut s.reasoning_framing_pending, text);
+                        if !cleaned.is_empty() {
+                            s.reasoning.push_str(&cleaned);
+                            emit(StreamEvent::ReasoningDelta(cleaned));
+                        }
+                    }
+                    DeltaKind::Content => {
+                        s.raw_answer.push_str(text);
+                        let filtered = match s.tool_filter.as_mut() {
+                            Some(filter) => filter.push(text),
+                            None => text.to_string(),
+                        };
+                        let cleaned =
+                            push_framing(&s.framing, &mut s.content_framing_pending, &filtered);
+                        let (ready, matched) = s.stop_matcher.push(&cleaned);
+                        emit_prose(&ready, &mut s.answered, &mut s.emitted_text, emit);
+                        if matched {
+                            s.hit_stop_sequence = true;
+                        }
+                    }
+                }
+            };
+
+            let flushed: Vec<_> = s.splitter.flush().into_iter().collect();
+            for delta in flushed {
+                handle_delta(&mut s, delta.kind, &delta.text, &mut emit);
+            }
+            let reasoning_tail = flush_framing(&s.framing, &mut s.reasoning_framing_pending);
+            if !reasoning_tail.is_empty() {
+                s.reasoning.push_str(&reasoning_tail);
+                emit(StreamEvent::ReasoningDelta(reasoning_tail));
+            }
+            if let Some(filter) = s.tool_filter.as_mut() {
+                let tail = filter.flush();
+                let cleaned = push_framing(&s.framing, &mut s.content_framing_pending, &tail);
+                if !s.hit_stop_sequence {
+                    let (ready, matched) = s.stop_matcher.push(&cleaned);
+                    emit_prose(&ready, &mut s.answered, &mut s.emitted_text, &mut emit);
+                    if matched {
+                        s.hit_stop_sequence = true;
+                    }
+                }
+            }
+            let framing_tail = flush_framing(&s.framing, &mut s.content_framing_pending);
+            if !s.hit_stop_sequence {
+                let (ready, matched) = s.stop_matcher.push(&framing_tail);
+                emit_prose(&ready, &mut s.answered, &mut s.emitted_text, &mut emit);
+                if matched {
+                    s.hit_stop_sequence = true;
+                } else {
+                    let final_tail = s.stop_matcher.flush();
+                    emit_prose(&final_tail, &mut s.answered, &mut s.emitted_text, &mut emit);
+                }
+            }
+            let mut tool_calls = Vec::new();
+            if s.has_tools {
+                let mut next_call_id = 1usize;
+                let unframed_raw = strip_framing_tokens(&s.framing, &s.raw_answer);
+                let parsed = parse_tool_calls(&unframed_raw, &mut next_call_id);
+                if !parsed.calls.is_empty() {
+                    if let Some(filter) = s.tool_filter.as_mut() {
+                        filter.clear_suppressed();
+                    }
+                    tool_calls = parsed.calls;
+                    emit(StreamEvent::ToolCalls(tool_calls.clone()));
+                    s.emitted_text = parsed.text;
+                } else if let Some(filter) = s.tool_filter.as_mut() {
+                    let suppressed = filter.take_suppressed();
+                    if !suppressed.is_empty() && !s.hit_stop_sequence {
+                        let cleaned = strip_framing_tokens(&s.framing, &suppressed);
+                        emit_prose(&cleaned, &mut s.answered, &mut s.emitted_text, &mut emit);
+                    }
+                }
+            }
+
+            let final_reason = if !tool_calls.is_empty() {
+                "tool_calls"
+            } else if s.hit_stop_sequence {
+                "stop"
+            } else {
+                stop_reason
+            };
+            let prompt_secs = s.prompt_dur.as_secs_f64();
+            let gen_secs = s.gen_start.elapsed().as_secs_f64();
+            let outcome = GenerateOutcome {
+                model: model_id.to_string(),
+                backend: backend.to_string(),
+                text: s.emitted_text,
+                reasoning: s.reasoning,
+                tool_calls,
+                stop_reason: final_reason,
+                input_tokens: s.prompt_len,
+                cached_tokens: 0,
+                output_tokens: s.generated,
+                reasoning_tokens: s.reasoning_tokens,
+                prompt_tps: rate(s.prompt_len, prompt_secs),
+                gen_tps: rate(s.generated, gen_secs),
+            };
+            let _ = tx.blocking_send(StreamEvent::Done(outcome));
+        };
+
+        while !active.is_empty() {
+            let mut idx = 0;
+            while idx < active.len() {
+                let s = &active[idx];
+                let reason = if s.req.cancel.load(Ordering::Relaxed) {
+                    Some("cancelled")
+                } else if s.generated >= s.limit {
+                    Some(if s.capped { "context" } else { "length" })
+                } else if stop_ids.contains(&s.next_tok) || s.hit_stop_sequence {
+                    Some("eos")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    let done = active.swap_remove(idx);
+                    finish_seq(&self.model_id, self.loaded.backend, done, reason);
+                } else {
+                    idx += 1;
+                }
+            }
+            if active.is_empty() {
+                break;
+            }
+
+            while active.len() < max_batch {
+                let Some(req) = admit(max_batch - active.len()) else {
+                    break;
+                };
+                if req.cancel.load(Ordering::Relaxed) {
+                    continue;
+                }
+                match admit_one(&mut self.loaded, req) {
+                    Ok(s) => active.push(s),
+                    Err((tx, err)) => {
+                        let _ = tx.blocking_send(StreamEvent::Error(err));
+                    }
+                }
+            }
+
+            let mut step_toks = Vec::with_capacity(active.len());
+            for s in &mut active {
+                let tok = s.next_tok;
+                s.context.push(tok);
+                s.generated += 1;
+                step_toks.push(tok);
+                if let Ok(chunk) = codec.decode(&[tok])
+                    && !chunk.is_empty()
+                {
+                    let deltas: Vec<_> = s.splitter.push(&chunk).into_iter().collect();
+                    for delta in deltas {
+                        if s.hit_stop_sequence || delta.text.is_empty() {
+                            continue;
+                        }
+                        match delta.kind {
+                            DeltaKind::Reasoning => {
+                                s.reasoning_tokens += 1;
+                                let cleaned = push_framing(
+                                    &s.framing,
+                                    &mut s.reasoning_framing_pending,
+                                    &delta.text,
+                                );
+                                if !cleaned.is_empty() {
+                                    s.reasoning.push_str(&cleaned);
+                                    if s.req
+                                        .tx
+                                        .blocking_send(StreamEvent::ReasoningDelta(cleaned))
+                                        .is_err()
+                                    {
+                                        s.req.cancel.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            DeltaKind::Content => {
+                                s.raw_answer.push_str(&delta.text);
+                                let filtered = match s.tool_filter.as_mut() {
+                                    Some(filter) => filter.push(&delta.text),
+                                    None => delta.text,
+                                };
+                                let cleaned = push_framing(
+                                    &s.framing,
+                                    &mut s.content_framing_pending,
+                                    &filtered,
+                                );
+                                let (ready, matched) = s.stop_matcher.push(&cleaned);
+                                let mut emit = |event: StreamEvent| {
+                                    if s.req.tx.blocking_send(event).is_err() {
+                                        s.req.cancel.store(true, Ordering::Relaxed);
+                                    }
+                                };
+                                emit_prose(&ready, &mut s.answered, &mut s.emitted_text, &mut emit);
+                                if matched {
+                                    s.hit_stop_sequence = true;
+                                    s.req.cancel.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let dense = self.loaded.turns.dense_model_mut().expect("checked above");
+            let mut seq_refs: Vec<&mut SequenceState> =
+                active.iter_mut().map(|s| &mut s.seq).collect();
+            let mut logits_batch =
+                match ContinuousBatcher::step_on(dense, &mut seq_refs, &step_toks) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        let msg = ApiError::from_engine_error(err.to_string());
+                        for s in active.drain(..) {
+                            let _ = s.req.tx.blocking_send(StreamEvent::Error(msg.clone()));
+                        }
+                        break;
+                    }
+                };
+
+            for (s, logits) in active.iter_mut().zip(logits_batch.iter_mut()) {
+                s.next_tok = s.sampler.sample(logits, &s.context, &stop_ids) as i32;
+            }
+        }
     }
 
     fn execute_decide(&mut self, job: &DecideJob) -> Result<DecideOutcome, ApiError> {
@@ -987,21 +1479,27 @@ fn run_main_worker(
         let _ = ready_tx.send(Ok(()));
     }
 
+    let mut pending: VecDeque<WorkerCommand> = VecDeque::new();
+
     loop {
-        let cmd = match (idle_unload, active.is_some()) {
-            (Some(timeout), true) => match rx.recv_timeout(timeout) {
-                Ok(cmd) => cmd,
-                Err(RecvTimeoutError::Timeout) => {
-                    active = None;
-                    set_main_status(&status, None);
-                    continue;
-                }
-                Err(RecvTimeoutError::Disconnected) => break,
-            },
-            _ => match rx.recv() {
-                Ok(cmd) => cmd,
-                Err(_) => break,
-            },
+        let cmd = if let Some(cmd) = pending.pop_front() {
+            cmd
+        } else {
+            match (idle_unload, active.is_some()) {
+                (Some(timeout), true) => match rx.recv_timeout(timeout) {
+                    Ok(cmd) => cmd,
+                    Err(RecvTimeoutError::Timeout) => {
+                        active = None;
+                        set_main_status(&status, None);
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                },
+                _ => match rx.recv() {
+                    Ok(cmd) => cmd,
+                    Err(_) => break,
+                },
+            }
         };
 
         match cmd {
@@ -1019,17 +1517,66 @@ fn run_main_worker(
                     continue;
                 }
                 let session = active.as_deref_mut().expect("active session loaded");
-                let mut emit = |event: StreamEvent| {
-                    if tx.blocking_send(event).is_err() {
-                        cancel.store(true, Ordering::Relaxed);
+                if session.supports_continuous_batch() {
+                    let target_id = target.id;
+                    let mut initial = vec![BatchGenerateRequest { job, cancel, tx }];
+                    while initial.len() < 16 {
+                        match rx.try_recv() {
+                            Ok(WorkerCommand::Generate {
+                                target: next_target,
+                                job: next_job,
+                                cancel: next_cancel,
+                                tx: next_tx,
+                            }) if next_target.id == target_id => {
+                                initial.push(BatchGenerateRequest {
+                                    job: next_job,
+                                    cancel: next_cancel,
+                                    tx: next_tx,
+                                });
+                            }
+                            Ok(other) => {
+                                pending.push_back(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
                     }
-                };
-                match session.execute_generate(&job, &cancel, &mut emit) {
-                    Ok(outcome) => {
-                        let _ = tx.blocking_send(StreamEvent::Done(outcome));
-                    }
-                    Err(err) => {
-                        let _ = tx.blocking_send(StreamEvent::Error(err));
+                    let mut admit = |_room: usize| -> Option<BatchGenerateRequest> {
+                        if !pending.is_empty() {
+                            return None;
+                        }
+                        match rx.try_recv() {
+                            Ok(WorkerCommand::Generate {
+                                target: next_target,
+                                job: next_job,
+                                cancel: next_cancel,
+                                tx: next_tx,
+                            }) if next_target.id == target_id => Some(BatchGenerateRequest {
+                                job: next_job,
+                                cancel: next_cancel,
+                                tx: next_tx,
+                            }),
+                            Ok(other) => {
+                                pending.push_back(other);
+                                None
+                            }
+                            Err(_) => None,
+                        }
+                    };
+                    session.execute_generate_batch(initial, &mut admit);
+                } else {
+                    let mut emit = |event: StreamEvent| {
+                        if tx.blocking_send(event).is_err() {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                    };
+                    match session.execute_generate(&job, &cancel, &mut emit) {
+                        Ok(outcome) => {
+                            let _ = tx.blocking_send(StreamEvent::Done(outcome));
+                        }
+                        Err(err) => {
+                            let _ = tx.blocking_send(StreamEvent::Error(err));
+                        }
                     }
                 }
             }

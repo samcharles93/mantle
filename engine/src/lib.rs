@@ -9,6 +9,7 @@
 pub use mantle_ops::RouterScore;
 
 pub mod audio;
+pub mod batch_decode;
 pub mod dspark;
 pub mod forward;
 pub mod generate;

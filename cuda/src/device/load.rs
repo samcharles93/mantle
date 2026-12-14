@@ -494,6 +494,7 @@ impl DeviceModel {
             layers,
             kv,
             scratch,
+            batch_decode: None,
             step_meta,
             embedding,
             resident_embedding,

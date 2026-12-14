@@ -104,6 +104,7 @@ use decode::*;
 pub use graphs::GraphStats;
 use graphs::*;
 use host_routed::*;
+pub use kv_cache::DeviceSequenceState;
 use kv_cache::*;
 use layer::*;
 use load::*;
@@ -553,6 +554,7 @@ pub struct DeviceModel {
     /// `None` for short-conv layers and shared-KV consumer layers.
     kv: Vec<Option<DeviceKv>>,
     scratch: Scratch,
+    batch_decode: Option<prefill::DecodeBatchCache>,
     /// Two-element device buffer holding `[token_id, pos]` for captured decode graphs.
     step_meta: DeviceBuffer,
     /// The embedding weight, kept for the per-token host row lookup.

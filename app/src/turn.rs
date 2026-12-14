@@ -39,6 +39,10 @@ pub(crate) trait Backend: GenModel {
     fn media_instance(&self) -> Option<&Instance> {
         None
     }
+    /// The underlying dense model when this backend supports continuous batching.
+    fn dense_model_mut(&mut self) -> Option<&mut mantle_engine::forward::Model> {
+        None
+    }
 }
 
 impl Backend for Runner {
@@ -48,6 +52,10 @@ impl Backend for Runner {
 
     fn media_instance(&self) -> Option<&Instance> {
         Some(self.instance())
+    }
+
+    fn dense_model_mut(&mut self) -> Option<&mut mantle_engine::forward::Model> {
+        self.dense_mut()
     }
 }
 
@@ -158,6 +166,9 @@ pub(crate) trait Turns {
     fn reset(&mut self);
     fn context_limit(&self) -> usize;
     fn prefill_fallback(&self) -> Option<String>;
+    fn dense_model_mut(&mut self) -> Option<&mut mantle_engine::forward::Model> {
+        None
+    }
 }
 
 type Codec = TokenizerDecoder<Arc<Tokenizer>>;
@@ -259,6 +270,10 @@ impl<M: Backend> Turns for Live<M> {
             .map(|reason| reason.trim().to_string())
             .filter(|reason| !reason.is_empty())
     }
+
+    fn dense_model_mut(&mut self) -> Option<&mut mantle_engine::forward::Model> {
+        self.session.model_mut().dense_model_mut()
+    }
 }
 
 /// Renders the per-operation GPU table recorded so far.
@@ -277,6 +292,7 @@ pub(crate) struct Loaded {
     pub path: PathBuf,
     pub name: String,
     pub backend: &'static str,
+    pub stop_tokens: Vec<i32>,
 }
 
 /// Model-loading options for `mantle serve` slots.
@@ -431,6 +447,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
     ));
     let stop = stop_tokens(&tokenizer, &gen_defaults);
     let codec = TokenizerDecoder(Arc::clone(&tokenizer));
+    let stop_tokens = stop.clone();
     let live = |turns: Box<dyn Turns>, profile: Option<ProfileReport>, backend| Loaded {
         turns,
         profile,
@@ -442,6 +459,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
         path: path.to_path_buf(),
         name: crate::catalog::model_name(path),
         backend,
+        stop_tokens: stop_tokens.clone(),
     };
     let turns: Box<dyn Turns> = match engine {
         #[cfg(feature = "cuda")]

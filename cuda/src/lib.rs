@@ -663,6 +663,33 @@ impl DeviceBuffer {
         self.pointer as usize
     }
 
+    /// Non-owning sub-range view into this buffer, wrapped in `ManuallyDrop` so
+    /// dropping it never frees the parent allocation.
+    pub(crate) fn view(
+        &self,
+        offset: usize,
+        len: usize,
+    ) -> Result<std::mem::ManuallyDrop<DeviceBuffer>, CudaError> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| CudaError::invalid("DeviceBuffer::view", "offset overflow"))?;
+        if len == 0 || end > self.len {
+            return Err(CudaError::invalid(
+                "DeviceBuffer::view",
+                format!("range {offset}..{end} out of bounds for len {}", self.len),
+            ));
+        }
+        let byte_offset = offset * self.dtype.size();
+        // SAFETY: `end <= self.len` guarantees `byte_offset` stays within the
+        // allocated CUDA buffer, and `ManuallyDrop` prevents `cudaFree`.
+        let pointer = unsafe { self.pointer.cast::<u8>().add(byte_offset).cast() };
+        Ok(std::mem::ManuallyDrop::new(DeviceBuffer {
+            pointer,
+            len,
+            dtype: self.dtype,
+        }))
+    }
+
     /// Copies `data` into the buffer and waits for the transfer.
     ///
     /// # Errors

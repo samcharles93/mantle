@@ -162,3 +162,44 @@ pub(super) fn allocate_kv_storage(
         }
     })
 }
+
+/// Per-sequence device KV cache and position state for GPU continuous batching.
+pub struct DeviceSequenceState {
+    pub(super) pos: usize,
+    pub(super) kv: Vec<Option<DeviceKv>>,
+}
+
+impl DeviceSequenceState {
+    /// Allocate an empty device sequence state sized for `model`'s attention layers.
+    pub fn new(model: &DeviceModel) -> Result<Self, DeviceError> {
+        let mut kv = Vec::with_capacity(model.kv.len());
+        for slot in &model.kv {
+            let entry = match slot {
+                Some(src) => Some(DeviceKv {
+                    storage: allocate_kv_storage(
+                        &model.cuda,
+                        model.kv_type,
+                        src.cache_len,
+                        src.kv_stride,
+                    )?,
+                    kv_stride: src.kv_stride,
+                    cache_len: src.cache_len,
+                    ring: src.ring,
+                    qsa_tail: None,
+                    qsa_blocks: None,
+                }),
+                None => None,
+            };
+            kv.push(entry);
+        }
+        Ok(Self { pos: 0, kv })
+    }
+
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    pub fn reset(&mut self) {
+        self.pos = 0;
+    }
+}

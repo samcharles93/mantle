@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use clap::Args;
 use mantle_decoding::gen_config::build_stop_tokens;
 use mantle_decoding::sampler::{Sampler, SamplerConfig};
+use mantle_engine::batch_decode::{ContinuousBatcher, SequenceState};
+use mantle_engine::forward::Model as DenseModel;
 use mantle_engine::generate::Stats;
 use mantle_engine::generate::{Decoder as GenDecoder, Generator, Model as GenModel};
 use mantle_engine::inkling::InklingMtpModel;
@@ -129,6 +131,10 @@ pub struct BenchmarkArgs {
     /// MTP draft tokens per round; unset uses the model's mtp_config block_size
     #[arg(long = "mtp-steps", env = "MANTLE_MTP_STEPS")]
     pub mtp_steps: Option<usize>,
+
+    /// Number of concurrent sequences for continuous batching (CPU)
+    #[arg(short = 'b', long = "batch", default_value_t = 1)]
+    pub batch: usize,
 }
 
 /// One measured run.
@@ -487,7 +493,18 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             let passes = args
                 .loops
                 .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
-            let (results, conv_meta) = if args.mtp {
+            let (results, conv_meta) = if args.batch > 1 {
+                let mut batcher = ContinuousBatcher::new(DenseModel::new(*instance)?)?;
+                let results = bench_continuous_batch(
+                    &mut batcher,
+                    &tokens,
+                    args.batch,
+                    args.steps.max(1) as usize,
+                    args.warmup,
+                    args.runs,
+                )?;
+                (results, None)
+            } else if args.mtp {
                 let model = InklingMtpModel::new(*instance, passes, args.mtp_steps)?;
                 let mut generator = Generator::new(model, sampler, decoder, stop);
                 bench_execute(&mut generator, &tokens, seed_len, &args, || {})?
@@ -500,33 +517,62 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             (results, conv_meta, rss_mib, None, None)
         }
         #[cfg(feature = "cuda")]
-        Engine::Cuda(device) => {
+        Engine::Cuda(mut device) => {
             let handle = device.profile_handle();
-            let mut generator = Generator::new(*device, sampler, decoder, stop);
-            // The warm-up passes are not part of the table.
-            let (results, conv_meta) =
-                bench_execute(&mut generator, &tokens, seed_len, &args, || {
-                    if let Some(handle) = &handle {
-                        handle.reset();
-                    }
-                    mantle_engine::profile::host_moe::reset();
-                })?;
-            let rss_mib = resident_mib();
-            let dev = generator.model();
-            let residency = dev.residency();
-            let vram = dev
-                .vram_usage()
-                .ok()
-                .map(|(used_bytes, total_bytes)| VramReport {
-                    used_bytes,
-                    total_bytes,
-                    weight_bytes: residency.weight_bytes,
-                    kv_bytes: residency.kv_bytes,
-                    scratch_bytes: residency.scratch_bytes,
-                    host_weight_bytes: residency.host_weight_bytes,
-                    device_expert_layers: residency.device_expert_layers,
-                    host_expert_layers: residency.host_expert_layers,
-                });
+            let (results, conv_meta, rss_mib, vram) = if args.batch > 1 {
+                let u32_tokens: Vec<u32> = tokens.iter().map(|&t| t as u32).collect();
+                let results = bench_cuda_continuous_batch(
+                    &mut device,
+                    &u32_tokens,
+                    args.batch,
+                    args.steps.max(1) as usize,
+                    args.warmup,
+                    args.runs,
+                )?;
+                let rss_mib = resident_mib();
+                let residency = device.residency();
+                let vram = device
+                    .vram_usage()
+                    .ok()
+                    .map(|(used_bytes, total_bytes)| VramReport {
+                        used_bytes,
+                        total_bytes,
+                        weight_bytes: residency.weight_bytes,
+                        kv_bytes: residency.kv_bytes,
+                        scratch_bytes: residency.scratch_bytes,
+                        host_weight_bytes: residency.host_weight_bytes,
+                        device_expert_layers: residency.device_expert_layers,
+                        host_expert_layers: residency.host_expert_layers,
+                    });
+                (results, None, rss_mib, vram)
+            } else {
+                let mut generator = Generator::new(*device, sampler, decoder, stop);
+                // The warm-up passes are not part of the table.
+                let (results, conv_meta) =
+                    bench_execute(&mut generator, &tokens, seed_len, &args, || {
+                        if let Some(handle) = &handle {
+                            handle.reset();
+                        }
+                        mantle_engine::profile::host_moe::reset();
+                    })?;
+                let rss_mib = resident_mib();
+                let dev = generator.model();
+                let residency = dev.residency();
+                let vram = dev
+                    .vram_usage()
+                    .ok()
+                    .map(|(used_bytes, total_bytes)| VramReport {
+                        used_bytes,
+                        total_bytes,
+                        weight_bytes: residency.weight_bytes,
+                        kv_bytes: residency.kv_bytes,
+                        scratch_bytes: residency.scratch_bytes,
+                        host_weight_bytes: residency.host_weight_bytes,
+                        device_expert_layers: residency.device_expert_layers,
+                        host_expert_layers: residency.host_expert_layers,
+                    });
+                (results, conv_meta, rss_mib, vram)
+            };
             let report = handle.map(|handle| Box::new(move || handle.report()) as ProfileReport);
             (results, conv_meta, rss_mib, vram, report)
         }
@@ -606,6 +652,138 @@ fn print_report(
     if let Some(vram) = vram {
         println!("{}", vram_line(vram));
     }
+}
+
+#[cfg(feature = "cuda")]
+fn bench_cuda_continuous_batch(
+    device: &mut mantle_cuda::DeviceModel,
+    tokens: &[u32],
+    batch_size: usize,
+    steps: usize,
+    warmup: usize,
+    runs: usize,
+) -> Result<Vec<RunResult>, String> {
+    let mut seqs: Vec<mantle_cuda::DeviceSequenceState> = (0..batch_size)
+        .map(|_| mantle_cuda::DeviceSequenceState::new(device).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut results = Vec::with_capacity(runs);
+    let total_iters = warmup + runs;
+
+    for iter in 0..total_iters {
+        for seq in &mut seqs {
+            seq.reset();
+        }
+        let prompt_start = Instant::now();
+        let mut next_toks = Vec::with_capacity(batch_size);
+        for seq in &mut seqs {
+            let logits = device
+                .prefill_sequence(seq, tokens)
+                .map_err(|e| e.to_string())?;
+            let next = logits
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(idx, _)| idx as u32)
+                .unwrap_or(0);
+            next_toks.push(next);
+        }
+        let prompt_dur = prompt_start.elapsed();
+
+        let gen_start = Instant::now();
+        for _ in 0..steps {
+            let mut seq_refs: Vec<&mut mantle_cuda::DeviceSequenceState> =
+                seqs.iter_mut().collect();
+            let logits_batch = device
+                .step_batch(&mut seq_refs, &next_toks)
+                .map_err(|e| e.to_string())?;
+            for (i, logits) in logits_batch.iter().enumerate() {
+                next_toks[i] = logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .map(|(idx, _)| idx as u32)
+                    .unwrap_or(0);
+            }
+        }
+        let gen_dur = gen_start.elapsed();
+
+        if iter >= warmup {
+            results.push(RunResult::from_stats(&Stats {
+                prompt_tokens: batch_size * tokens.len(),
+                tokens_generated: batch_size * steps,
+                prompt_duration: prompt_dur,
+                generation_duration: gen_dur,
+                ..Stats::default()
+            }));
+        }
+    }
+
+    Ok(results)
+}
+
+fn bench_continuous_batch(
+    batcher: &mut ContinuousBatcher,
+    tokens: &[i32],
+    batch_size: usize,
+    steps: usize,
+    warmup: usize,
+    runs: usize,
+) -> Result<Vec<RunResult>, String> {
+    let mut seqs: Vec<SequenceState> = (0..batch_size)
+        .map(|_| SequenceState::new(batcher.model()))
+        .collect();
+    let mut results = Vec::with_capacity(runs);
+    let total_iters = warmup + runs;
+
+    for iter in 0..total_iters {
+        for seq in &mut seqs {
+            seq.reset();
+        }
+        let prompt_start = Instant::now();
+        let mut next_toks = Vec::with_capacity(batch_size);
+        for seq in &mut seqs {
+            let logits = batcher
+                .prefill_sequence(seq, tokens)
+                .map_err(|e| e.to_string())?;
+            let next = logits
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(idx, _)| idx as i32)
+                .unwrap_or(0);
+            next_toks.push(next);
+        }
+        let prompt_dur = prompt_start.elapsed();
+
+        let gen_start = Instant::now();
+        for _ in 0..steps {
+            let mut seq_refs: Vec<&mut SequenceState> = seqs.iter_mut().collect();
+            let logits_batch = batcher
+                .step_batch(&mut seq_refs, &next_toks)
+                .map_err(|e| e.to_string())?;
+            for (i, logits) in logits_batch.iter().enumerate() {
+                next_toks[i] = logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .map(|(idx, _)| idx as i32)
+                    .unwrap_or(0);
+            }
+        }
+        let gen_dur = gen_start.elapsed();
+
+        if iter >= warmup {
+            results.push(RunResult::from_stats(&Stats {
+                prompt_tokens: batch_size * tokens.len(),
+                tokens_generated: batch_size * steps,
+                prompt_duration: prompt_dur,
+                generation_duration: gen_dur,
+                ..Stats::default()
+            }));
+        }
+    }
+
+    Ok(results)
 }
 
 fn bench_execute<M: GenModel, D: GenDecoder>(

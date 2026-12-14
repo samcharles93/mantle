@@ -530,6 +530,7 @@ pub(crate) mod tests {
             path: PathBuf::from("mock.mcf"),
             name: "mock".to_string(),
             backend: "cpu",
+            stop_tokens: Vec::new(),
         };
         (loaded, log)
     }

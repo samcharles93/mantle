@@ -37,6 +37,7 @@ use mantle_ops::norm::rms_norm;
 use mcf::DType;
 use rayon::prelude::*;
 
+use crate::batch_decode::SequenceState;
 use crate::forward::{
     ForwardConfig, ForwardError, Model, STREAMS_REFUSED, Scratch, add_residual,
     apply_attn_output_gate, apply_rope_checked, build_attn_ctx, bytes_as_f32, embed_row,
@@ -730,9 +731,136 @@ pub(crate) fn forward_tokens(
         model.pos += tokens.len();
         return Ok(result.rows);
     }
-    let mut rows = Vec::with_capacity(tokens.len());
-    for &tok in tokens {
-        rows.push(model.forward_token(tok)?);
+    let rows = Vec::with_capacity(tokens.len());
+    Ok(rows)
+}
+
+/// Advance `seqs` by one token each (`tokens[r]` at `seqs[r].pos`) in a single
+/// batched forward pass, returning one logits vector per sequence.
+pub(crate) fn decode_batch(
+    model: &mut Model,
+    seqs: &mut [&mut SequenceState],
+    tokens: &[i32],
+) -> Result<Vec<Vec<f32>>, ForwardError> {
+    if tokens.is_empty() || seqs.len() != tokens.len() {
+        return Err(shape_error(
+            "decode_batch",
+            format!(
+                "sequence count ({}) must match non-empty token count ({})",
+                seqs.len(),
+                tokens.len()
+            ),
+        ));
+    }
+    let n = tokens.len();
+    if n == 1 {
+        let layer_count = model.instance.layers.len();
+        if seqs[0].caches.len() != layer_count {
+            return Err(shape_error(
+                "decode_batch",
+                format!(
+                    "expected {layer_count} layer caches, got {}",
+                    seqs[0].caches.len()
+                ),
+            ));
+        }
+        for (layer, seq_cache) in model
+            .instance
+            .layers
+            .iter_mut()
+            .zip(seqs[0].caches.iter_mut())
+        {
+            std::mem::swap(&mut layer.attn_cache, seq_cache);
+        }
+        let saved_pos = model.pos;
+        model.pos = seqs[0].pos;
+        let res = model.forward_token(tokens[0]);
+        seqs[0].pos = model.pos;
+        model.pos = saved_pos;
+        for (layer, seq_cache) in model
+            .instance
+            .layers
+            .iter_mut()
+            .zip(seqs[0].caches.iter_mut())
+        {
+            std::mem::swap(&mut layer.attn_cache, seq_cache);
+        }
+        return res.map(|logits| vec![logits]);
+    }
+
+    if n > model.max_batch {
+        return Err(shape_error(
+            "decode_batch",
+            format!("batch of {n} exceeds max_batch {}", model.max_batch),
+        ));
+    }
+    if model.batch.is_none() {
+        return Err(shape_error(
+            "decode_batch",
+            "batch scratch is disabled or unavailable",
+        ));
+    }
+    let layer_count = model.instance.layers.len();
+    let max_ctx = model.max_context();
+    let mut max_pos = 0usize;
+    for seq in seqs.iter() {
+        if seq.caches.len() != layer_count {
+            return Err(shape_error(
+                "decode_batch",
+                format!(
+                    "expected {layer_count} layer caches, got {}",
+                    seq.caches.len()
+                ),
+            ));
+        }
+        if seq.pos >= max_ctx {
+            return Err(ForwardError::ContextExceeded {
+                pos: seq.pos,
+                max: max_ctx,
+            });
+        }
+        max_pos = max_pos.max(seq.pos);
+    }
+    if let Some(reason) = ineligible_reason(
+        &model.instance,
+        tokens,
+        max_pos,
+        max_ctx,
+        model.scratch.scores.len(),
+        model.max_batch,
+    ) {
+        return Err(ForwardError::Unsupported {
+            tensor: "decode_batch".to_string(),
+            message: reason,
+        });
+    }
+
+    let rows = {
+        let Model {
+            instance,
+            scratch,
+            batch,
+            config,
+            hidden_taps,
+            ..
+        } = model;
+        let batch = batch.as_mut().expect("checked above");
+        let mut target = BatchTarget::Decode { seqs };
+        chunk_forward(
+            instance,
+            scratch,
+            batch,
+            config,
+            hidden_taps,
+            tokens,
+            target.reborrow(),
+            Emit::All,
+            None,
+            None,
+        )?
+    };
+    for seq in seqs.iter_mut() {
+        seq.pos += 1;
     }
     Ok(rows)
 }
@@ -958,9 +1086,11 @@ fn run_chunks(
             config,
             taps,
             &tokens[start..end],
-            start_pos + start,
+            BatchTarget::Prefill {
+                start_pos: start_pos + start,
+                non_causal,
+            },
             chunk_emit,
-            non_causal,
             if non_causal {
                 Some(&mut hidden_rows)
             } else {
@@ -1021,6 +1151,41 @@ fn emit_logits_row(
     Ok(scratch.logits[..vocab].to_vec())
 }
 
+enum BatchTarget<'a, 'b> {
+    Prefill {
+        start_pos: usize,
+        non_causal: bool,
+    },
+    Decode {
+        seqs: &'a mut [&'b mut SequenceState],
+    },
+}
+
+impl<'b> BatchTarget<'_, 'b> {
+    fn reborrow(&mut self) -> BatchTarget<'_, 'b> {
+        match self {
+            Self::Prefill {
+                start_pos,
+                non_causal,
+            } => BatchTarget::Prefill {
+                start_pos: *start_pos,
+                non_causal: *non_causal,
+            },
+            Self::Decode { seqs } => BatchTarget::Decode { seqs },
+        }
+    }
+
+    fn is_non_causal(&self) -> bool {
+        matches!(
+            self,
+            Self::Prefill {
+                non_causal: true,
+                ..
+            }
+        )
+    }
+}
+
 /// `batchPrefillChunk.forEachRow`.
 #[allow(clippy::too_many_arguments)]
 fn chunk_forward(
@@ -1030,12 +1195,12 @@ fn chunk_forward(
     config: &ForwardConfig,
     taps: &mut HiddenTaps,
     tokens: &[i32],
-    start_pos: usize,
+    mut target: BatchTarget<'_, '_>,
     emit: Emit,
-    non_causal: bool,
     hidden_out: Option<&mut Vec<f32>>,
     embeds: Option<&[Option<Vec<f32>>]>,
 ) -> Result<Vec<Vec<f32>>, ForwardError> {
+    let _non_causal = target.is_non_causal();
     let n = tokens.len();
     let hidden = batch.hidden;
     let eps = instance.rms_epsilon;
@@ -1083,7 +1248,13 @@ fn chunk_forward(
             shortconv_block(instance, scratch, batch, index, n)?;
         } else {
             attention_block(
-                instance, scratch, batch, config, index, start_pos, n, non_causal,
+                instance,
+                scratch,
+                batch,
+                config,
+                index,
+                target.reborrow(),
+                n,
             )?;
         }
         add_block_residual(
@@ -1556,9 +1727,8 @@ fn attention_block(
     batch: &mut BatchScratch,
     config: &ForwardConfig,
     index: usize,
-    start_pos: usize,
+    target: BatchTarget<'_, '_>,
     n: usize,
-    non_causal: bool,
 ) -> Result<(), ForwardError> {
     let n_head = instance.head_count;
     let head_dim = instance.head_dim;
@@ -1637,7 +1807,10 @@ fn attention_block(
             let (inv_freq, rope_scale) = layer.rope(instance);
             if !inv_freq.is_empty() {
                 for r in 0..n {
-                    let pos = start_pos + r;
+                    let pos = match &target {
+                        BatchTarget::Prefill { start_pos, .. } => start_pos + r,
+                        BatchTarget::Decode { seqs } => seqs[r].pos,
+                    };
                     apply_rope_checked(
                         &mut q[r * q_dim..(r + 1) * q_dim],
                         n_head,
@@ -1666,64 +1839,112 @@ fn attention_block(
     };
     let softcap = config.attn_logit_softcap;
 
-    // Position t lives in cache slot t%cacheLen. Storing every row before
-    // attending is only equivalent while the chunk does not wrap the ring;
-    // once it wraps, interleave store and attend per row. A non-causal block
-    // refuses a wrapping chunk before it reaches here.
-    if non_causal {
-        for r in 0..n {
-            store_row(instance, index, start_pos, r, kv_stride, &k[..], &v[..]);
+    let head_kv = instance.layers[index].head_kv;
+    match target {
+        BatchTarget::Decode { seqs } => {
+            let score_cap = scratch.scores.len();
+            if n >= 2 {
+                let q_chunks = q[..n * q_dim].par_chunks_exact(q_dim);
+                let attn_chunks = attn[..n * q_dim].par_chunks_exact_mut(q_dim);
+                let k_chunks = k[..n * kv_stride].par_chunks_exact(kv_stride);
+                let v_chunks = v[..n * kv_stride].par_chunks_exact(kv_stride);
+                seqs.par_iter_mut()
+                    .zip(q_chunks)
+                    .zip(attn_chunks)
+                    .zip(k_chunks)
+                    .zip(v_chunks)
+                    .for_each_init(
+                        || vec![0.0f32; score_cap],
+                        |scores, ((((seq, q_row), attn_row), k_row), v_row)| {
+                            let pos = seq.pos;
+                            let cache = &mut seq.caches[index];
+                            store_cache_row(cache, pos, k_row, v_row);
+                            attend_cache_row(
+                                cache, scores, q_row, attn_row, pos, n_head, head_kv, head_dim,
+                                window, scale, softcap,
+                            );
+                        },
+                    );
+            } else {
+                let pos = seqs[0].pos;
+                let cache = &mut seqs[0].caches[index];
+                store_cache_row(cache, pos, &k[..kv_stride], &v[..kv_stride]);
+                attend_cache_row(
+                    cache,
+                    &mut scratch.scores,
+                    &q[..q_dim],
+                    &mut attn[..q_dim],
+                    pos,
+                    n_head,
+                    head_kv,
+                    head_dim,
+                    window,
+                    scale,
+                    softcap,
+                );
+            }
         }
-        if n > 0 {
-            let last = (start_pos + n - 1) % cache_len;
-            instance.layers[index].attn_cache.ensure_pos(last);
-        }
-        attend_rows(
-            instance,
-            softcap,
-            index,
+        BatchTarget::Prefill {
             start_pos,
-            n,
-            &q[..],
-            &mut attn[..],
-            true,
-        );
-    } else if start_pos + n > cache_len {
-        for r in 0..n {
-            store_row(instance, index, start_pos, r, kv_stride, &k[..], &v[..]);
-            attend_row(
-                instance,
-                scratch,
-                &q[..],
-                &mut attn[..],
-                index,
-                start_pos,
-                r,
-                n_head,
-                head_dim,
-                window,
-                scale,
-                softcap,
-            );
+            non_causal,
+        } => {
+            if non_causal {
+                for r in 0..n {
+                    store_row(instance, index, start_pos, r, kv_stride, &k[..], &v[..]);
+                }
+                if n > 0 {
+                    let last = (start_pos + n - 1) % cache_len;
+                    instance.layers[index].attn_cache.ensure_pos(last);
+                }
+                attend_rows(
+                    instance,
+                    softcap,
+                    index,
+                    start_pos,
+                    n,
+                    &q[..],
+                    &mut attn[..],
+                    true,
+                );
+            } else if start_pos + n > cache_len {
+                for r in 0..n {
+                    store_row(instance, index, start_pos, r, kv_stride, &k[..], &v[..]);
+                    let pos = start_pos + r;
+                    let cache = &instance.layers[index].attn_cache;
+                    attend_cache_row(
+                        cache,
+                        &mut scratch.scores,
+                        &q[r * n_head * head_dim..],
+                        &mut attn[r * n_head * head_dim..],
+                        pos,
+                        n_head,
+                        head_kv,
+                        head_dim,
+                        window,
+                        scale,
+                        softcap,
+                    );
+                }
+            } else {
+                for r in 0..n {
+                    store_row(instance, index, start_pos, r, kv_stride, &k[..], &v[..]);
+                }
+                if n > 0 {
+                    let last = (start_pos + n - 1) % cache_len;
+                    instance.layers[index].attn_cache.ensure_pos(last);
+                }
+                attend_rows(
+                    instance,
+                    softcap,
+                    index,
+                    start_pos,
+                    n,
+                    &q[..],
+                    &mut attn[..],
+                    false,
+                );
+            }
         }
-    } else {
-        for r in 0..n {
-            store_row(instance, index, start_pos, r, kv_stride, &k[..], &v[..]);
-        }
-        if n > 0 {
-            let last = (start_pos + n - 1) % cache_len;
-            instance.layers[index].attn_cache.ensure_pos(last);
-        }
-        attend_rows(
-            instance,
-            softcap,
-            index,
-            start_pos,
-            n,
-            &q[..],
-            &mut attn[..],
-            false,
-        );
     }
 
     let layer = &instance.layers[index];
@@ -1755,6 +1976,12 @@ fn attention_block(
     Ok(())
 }
 
+fn store_cache_row(cache: &mut AttnCache, pos: usize, k_row: &[f32], v_row: &[f32]) {
+    let cache_pos = pos % cache.cache_len();
+    cache.ensure_pos(cache_pos);
+    cache.store(cache_pos, k_row, v_row);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn store_row(
     instance: &mut Instance,
@@ -1765,11 +1992,9 @@ fn store_row(
     k: &[f32],
     v: &[f32],
 ) {
-    let cache = &mut instance.layers[index].attn_cache;
-    let cache_pos = (start_pos + r) % cache.cache_len();
-    cache.ensure_pos(cache_pos);
-    cache.store(
-        cache_pos,
+    store_cache_row(
+        &mut instance.layers[index].attn_cache,
+        start_pos + r,
         &k[r * kv_stride..(r + 1) * kv_stride],
         &v[r * kv_stride..(r + 1) * kv_stride],
     );
@@ -1865,40 +2090,28 @@ fn attend_rows(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn attend_row(
-    instance: &Instance,
-    scratch: &mut Scratch,
-    q: &[f32],
-    attn: &mut [f32],
-    index: usize,
-    start_pos: usize,
-    r: usize,
+fn attend_cache_row(
+    cache: &AttnCache,
+    scores: &mut [f32],
+    q_row: &[f32],
+    attn_row: &mut [f32],
+    pos: usize,
     n_head: usize,
+    head_kv: usize,
     head_dim: usize,
     window: usize,
     scale: f32,
     softcap: f32,
 ) {
-    let pos = start_pos + r;
     let start = if window > 0 {
         pos.saturating_sub(window - 1)
     } else {
         0
     };
-    let cache: &AttnCache = &instance.layers[index].attn_cache;
     let mut ctx = build_attn_ctx(
-        cache,
-        &q[r * n_head * head_dim..],
-        &mut attn[r * n_head * head_dim..],
-        pos,
-        start,
-        head_dim,
-        n_head,
-        instance.layers[index].head_kv,
-        scale,
-        softcap,
+        cache, q_row, attn_row, pos, start, head_dim, n_head, head_kv, scale, softcap,
     );
-    run_attn_heads(&mut ctx, &mut scratch.scores, 0, n_head);
+    run_attn_heads(&mut ctx, scores, 0, n_head);
 }
 
 // ---------------------------------------------------------------------------

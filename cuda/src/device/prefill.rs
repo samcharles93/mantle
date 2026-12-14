@@ -87,10 +87,10 @@ use super::streams::{
 };
 use super::{
     DeviceAttention, DeviceDeltaNet, DeviceError, DeviceFfn, DeviceHeadInput, DeviceKv,
-    DeviceKvStorage, DeviceLayer, DeviceModel, DevicePerLayerInputs, DeviceShortConv, MmaTerms,
-    MoeBatchScratch, Resident, ResidentLayout, Scratch, SparseQsaArgs, apply_activation_mul,
-    attend_sparse_qsa_row, branch_scale, host_embedding_row, lm_head_quantised_width,
-    matvec_selected_ready, shape, unsupported,
+    DeviceKvStorage, DeviceLayer, DeviceModel, DevicePerLayerInputs, DeviceSequenceState,
+    DeviceShortConv, MmaTerms, MoeBatchScratch, Resident, ResidentLayout, Scratch, SparseQsaArgs,
+    apply_activation_mul, attend_sparse_qsa_row, branch_scale, host_embedding_row,
+    lm_head_quantised_width, matvec_selected_ready, shape, unsupported,
 };
 use crate::nvtx::nvtx_range;
 use crate::profile::{Compute, Cost, Op, Stage, StageGuard, span};
@@ -112,7 +112,7 @@ pub struct PrefillStats {
 
 /// The smallest batch the tensor-core quant GEMM takes; below it the reference
 /// stays on the f32-activation kernel.
-const QUANT_MMA_MIN_ROWS: usize = 16;
+const QUANT_MMA_MIN_ROWS: usize = 4;
 
 impl DeviceModel {
     /// Runs `tokens` as one batched prefill and returns the logits of the last
@@ -188,6 +188,141 @@ impl DeviceModel {
             fallback_reason: None,
         };
         Ok(logits)
+    }
+
+    /// `true` when this device model supports GPU continuous batching
+    /// (`step_batch` across attention-only layers).
+    pub fn supports_continuous_batch(&self) -> bool {
+        !self.layers.iter().any(|l| {
+            l.short_conv.is_some()
+                || l.delta_net.is_some()
+                || l.attention
+                    .as_ref()
+                    .is_some_and(|a| a.qsa_indexer.is_some())
+        }) && self.owned_layer_end() == self.layers.len()
+            && matches!(self.head_input, DeviceHeadInput::Norm(_))
+            && self.looped.is_none()
+            && self.per_layer.is_none()
+            && !self.kv.iter().flatten().any(|k| k.ring)
+            && self.prefill_gate(2).is_none()
+    }
+
+    /// Prefill `tokens` into `seq`'s device KV cache, returning the final
+    /// token's logits.
+    pub fn prefill_sequence(
+        &mut self,
+        seq: &mut DeviceSequenceState,
+        tokens: &[u32],
+    ) -> Result<Vec<f32>, DeviceError> {
+        if seq.kv.len() != self.kv.len() {
+            return Err(shape(
+                "prefill_sequence",
+                format!("expected {} KV slots, got {}", self.kv.len(), seq.kv.len()),
+            ));
+        }
+        std::mem::swap(&mut self.kv, &mut seq.kv);
+        let saved_pos = self.pos;
+        self.pos = seq.pos;
+        let res = self.prefill(tokens);
+        seq.pos = self.pos;
+        self.pos = saved_pos;
+        std::mem::swap(&mut self.kv, &mut seq.kv);
+        res
+    }
+
+    /// Advance `seqs` by one token each (`tokens[r]` at `seqs[r].pos`) in a
+    /// single batched GPU forward pass, returning one logits vector per sequence.
+    pub fn step_batch(
+        &mut self,
+        seqs: &mut [&mut DeviceSequenceState],
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>, DeviceError> {
+        if tokens.is_empty() || seqs.len() != tokens.len() {
+            return Err(shape(
+                "step_batch",
+                format!(
+                    "sequence count ({}) must match non-empty token count ({})",
+                    seqs.len(),
+                    tokens.len()
+                ),
+            ));
+        }
+        let n = tokens.len();
+        if n == 1 {
+            if seqs[0].kv.len() != self.kv.len() {
+                return Err(shape(
+                    "step_batch",
+                    format!(
+                        "expected {} KV slots, got {}",
+                        self.kv.len(),
+                        seqs[0].kv.len()
+                    ),
+                ));
+            }
+            std::mem::swap(&mut self.kv, &mut seqs[0].kv);
+            let saved_pos = self.pos;
+            self.pos = seqs[0].pos;
+            let res = self.forward_token(tokens[0]);
+            seqs[0].pos = self.pos;
+            self.pos = saved_pos;
+            std::mem::swap(&mut self.kv, &mut seqs[0].kv);
+            return res.map(|logits| vec![logits]);
+        }
+
+        if !self.supports_continuous_batch() {
+            return Err(unsupported(
+                "GPU continuous batching requires attention-only single-stream layers",
+            ));
+        }
+        let vocab = self.embedding.rows();
+        if let Some(&token) = tokens.iter().find(|&&token| token as usize >= vocab) {
+            return Err(DeviceError::TokenOutOfRange { token, vocab });
+        }
+        for seq in seqs.iter() {
+            if seq.kv.len() != self.kv.len() {
+                return Err(shape(
+                    "step_batch",
+                    format!("expected {} KV slots, got {}", self.kv.len(), seq.kv.len()),
+                ));
+            }
+            if seq.pos >= self.dims.max_context {
+                return Err(DeviceError::ContextExceeded {
+                    pos: seq.pos,
+                    max: self.dims.max_context,
+                });
+            }
+        }
+
+        let need_alloc = self.batch_decode.as_ref().is_none_or(|cache| cache.cap < n);
+        if need_alloc {
+            let cap = n.next_power_of_two().max(4);
+            let batch = Batch::new(&self.cuda, self, cap)?;
+            let logits = self.cuda.alloc_f32(cap * self.output.rows)?;
+            self.batch_decode = Some(DecodeBatchCache { cap, batch, logits });
+        }
+
+        let mut decode_cache = self
+            .batch_decode
+            .take()
+            .expect("decode batch cache allocated");
+        decode_cache.batch.n = n;
+        let run_res = (|| -> Result<Vec<Vec<f32>>, DeviceError> {
+            let owned_end = self.owned_layer_end();
+            let mut target = CudaBatchTarget::Decode { seqs };
+            self.prefill_owned_layers_target(
+                tokens,
+                &mut decode_cache.batch,
+                owned_end,
+                target.reborrow(),
+            )?;
+            self.decode_head_all(&mut decode_cache.batch, &mut decode_cache.logits)
+        })();
+        self.batch_decode = Some(decode_cache);
+        let logits_batch = run_res?;
+        for seq in seqs.iter_mut() {
+            seq.pos += 1;
+        }
+        Ok(logits_batch)
     }
 
     /// What the last [`DeviceModel::prefill`] call did and why.
@@ -345,7 +480,13 @@ impl DeviceModel {
     ) -> Result<Vec<f32>, DeviceError> {
         let n = tokens.len();
         let owned_end = self.owned_layer_end();
-        self.prefill_owned_layers(tokens, batch, owned_end)?;
+        let start_pos = self.pos;
+        self.prefill_owned_layers_target(
+            tokens,
+            batch,
+            owned_end,
+            CudaBatchTarget::Prefill { start_pos },
+        )?;
         if !last {
             self.pos += n;
             return Ok(Vec::new());
@@ -376,11 +517,12 @@ impl DeviceModel {
     }
 
     /// Embeddings, per-layer inputs and layers `..owned_end` over the batch.
-    fn prefill_owned_layers(
+    fn prefill_owned_layers_target(
         &mut self,
         tokens: &[u32],
         batch: &mut Batch,
         owned_end: usize,
+        mut target: CudaBatchTarget<'_, '_>,
     ) -> Result<(), DeviceError> {
         let n = tokens.len();
         let DeviceModel {
@@ -397,14 +539,17 @@ impl DeviceModel {
             mu_p_scale,
             residual_scale,
             attn_logit_softcap,
-            pos,
+            pos: _,
             untiled_prefill_attention,
             int8_decode,
             mma_terms,
             ..
         } = self;
         let hidden = dims.hidden;
-        let start_pos = *pos;
+        let start_pos = match &target {
+            CudaBatchTarget::Prefill { start_pos } => *start_pos,
+            CudaBatchTarget::Decode { .. } => 0,
+        };
         let eps = *rms_epsilon;
         let gemm = Gemm::new(cuda, blas, *mma_terms);
 
@@ -525,6 +670,7 @@ impl DeviceModel {
                     scratch,
                     attention,
                     cache,
+                    target.reborrow(),
                     AttentionArgs {
                         layer: index,
                         start_pos,
@@ -631,6 +777,56 @@ impl DeviceModel {
             )?;
         }
         Ok(())
+    }
+
+    /// Output head over all `batch.n` rows for continuous batching.
+    fn decode_head_all(
+        &mut self,
+        batch: &mut Batch,
+        logits_buf: &mut DeviceBuffer,
+    ) -> Result<Vec<Vec<f32>>, DeviceError> {
+        let n = batch.n;
+        let keep_vocab = self.output_vocab_len();
+        let vocab_padded = self.output.rows;
+        let hidden = self.dims.hidden;
+        let eps = self.rms_epsilon;
+        let DeviceHeadInput::Norm(output_norm) = &self.head_input else {
+            return Err(unsupported(
+                "GPU continuous batching requires single-stream output_norm",
+            ));
+        };
+        rmsnorm_rows(
+            &self.cuda,
+            &mut batch.normed,
+            &batch.x,
+            output_norm,
+            eps,
+            hidden,
+            n,
+        )?;
+        let gemm = Gemm::new(&self.cuda, &self.blas, self.mma_terms);
+        gemm.project(
+            Op::LmHead,
+            &mut batch.gemm,
+            &self.output,
+            &batch.normed,
+            logits_buf,
+            n,
+        )?;
+        let total = n * vocab_padded;
+        if self.lm_head_multiplier != 0.0 && self.lm_head_multiplier != 1.0 {
+            scale_f32_in_place_n(&self.cuda, logits_buf, self.lm_head_multiplier, total)?;
+        }
+        if self.final_logit_softcap > 0.0 {
+            logit_softcap(&self.cuda, logits_buf, self.final_logit_softcap)?;
+        }
+        let mut host = vec![0.0f32; logits_buf.len()];
+        logits_buf.download(&self.cuda, &mut host)?;
+        let mut out = Vec::with_capacity(n);
+        for r in 0..n {
+            out.push(host[r * vocab_padded..r * vocab_padded + keep_vocab].to_vec());
+        }
+        Ok(out)
     }
 
     /// Output head over the last row of the batch, then the position advance.
@@ -829,6 +1025,32 @@ struct QsaBatchScratch {
 }
 
 /// Every `[n, ...]` device buffer one batched prefill uses.
+pub(super) struct DecodeBatchCache {
+    cap: usize,
+    batch: Batch,
+    logits: DeviceBuffer,
+}
+
+enum CudaBatchTarget<'a, 'b> {
+    Prefill {
+        start_pos: usize,
+    },
+    Decode {
+        seqs: &'a mut [&'b mut DeviceSequenceState],
+    },
+}
+
+impl<'b> CudaBatchTarget<'_, 'b> {
+    fn reborrow(&mut self) -> CudaBatchTarget<'_, 'b> {
+        match self {
+            Self::Prefill { start_pos } => CudaBatchTarget::Prefill {
+                start_pos: *start_pos,
+            },
+            Self::Decode { seqs } => CudaBatchTarget::Decode { seqs },
+        }
+    }
+}
+
 struct Batch {
     n: usize,
     /// Residual stream.
@@ -2043,6 +2265,7 @@ fn run_attention_batch(
     row_scratch: &mut Scratch,
     attention: &DeviceAttention,
     cache: &mut DeviceKv,
+    target: CudaBatchTarget<'_, '_>,
     args: AttentionArgs,
 ) -> Result<(), DeviceError> {
     let cuda = gemm.cuda;
@@ -2208,28 +2431,60 @@ fn run_attention_batch(
         n_head + attention.kv_heads
     );
     if attention.apply_rope && attention.rope_half > 0 {
-        apply_rope_rows(
-            cuda,
-            q_normed,
-            &attention.rope_inv_freq,
-            start_pos as i32,
-            attention.rope_scale,
-            attention.head_dim,
-            attention.rope_half,
-            n_head,
-            n,
-        )?;
-        apply_rope_rows(
-            cuda,
-            k_normed,
-            &attention.rope_inv_freq,
-            start_pos as i32,
-            attention.rope_scale,
-            attention.head_dim,
-            attention.rope_half,
-            attention.kv_heads,
-            n,
-        )?;
+        match &target {
+            CudaBatchTarget::Prefill { .. } => {
+                apply_rope_rows(
+                    cuda,
+                    q_normed,
+                    &attention.rope_inv_freq,
+                    start_pos as i32,
+                    attention.rope_scale,
+                    attention.head_dim,
+                    attention.rope_half,
+                    n_head,
+                    n,
+                )?;
+                apply_rope_rows(
+                    cuda,
+                    k_normed,
+                    &attention.rope_inv_freq,
+                    start_pos as i32,
+                    attention.rope_scale,
+                    attention.head_dim,
+                    attention.rope_half,
+                    attention.kv_heads,
+                    n,
+                )?;
+            }
+            CudaBatchTarget::Decode { seqs } => {
+                for (row, seq) in seqs.iter().enumerate() {
+                    let mut q_view = q_normed.view(row * q_dim, q_dim)?;
+                    let mut k_view = k_normed.view(row * kv_stride, kv_stride)?;
+                    apply_rope_rows(
+                        cuda,
+                        &mut q_view,
+                        &attention.rope_inv_freq,
+                        seq.pos as i32,
+                        attention.rope_scale,
+                        attention.head_dim,
+                        attention.rope_half,
+                        n_head,
+                        1,
+                    )?;
+                    apply_rope_rows(
+                        cuda,
+                        &mut k_view,
+                        &attention.rope_inv_freq,
+                        seq.pos as i32,
+                        attention.rope_scale,
+                        attention.head_dim,
+                        attention.rope_half,
+                        attention.kv_heads,
+                        1,
+                    )?;
+                }
+            }
+        }
     }
     drop(rope_range);
 
@@ -2257,6 +2512,26 @@ fn run_attention_batch(
         (Some(_), Some(normed)) => normed,
         _ => v,
     };
+
+    if let CudaBatchTarget::Decode { seqs } = target {
+        for (row, seq) in seqs.iter_mut().enumerate() {
+            let seq_cache = seq.kv[layer]
+                .as_mut()
+                .ok_or_else(|| shape("step_batch", format!("layer {layer}: no KV cache")))?;
+            store_and_attend_row(
+                cuda,
+                attention,
+                seq_cache,
+                row_scratch,
+                seq.pos,
+                row,
+                n_head,
+                softcap,
+                (q_normed, k_normed, v, attn),
+            )?;
+        }
+        return Ok(());
+    }
 
     let sparse_qsa = attention.qsa_indexer.as_deref().and_then(|qsa| {
         let keep = qsa.budget / qsa.compress_ratio;
@@ -2501,6 +2776,111 @@ fn run_attention_batch(
 /// The kernels take whole buffers, so each row travels through one-row
 /// staging buffers from the model's reusable decode scratch.
 #[allow(clippy::too_many_arguments)]
+fn store_and_attend_row(
+    cuda: &Cuda,
+    attention: &DeviceAttention,
+    cache: &mut DeviceKv,
+    row_scratch: &mut Scratch,
+    pos: usize,
+    row: usize,
+    n_head: usize,
+    softcap: f32,
+    (q_normed, k_normed, v, attn): (
+        &DeviceBuffer,
+        &DeviceBuffer,
+        &DeviceBuffer,
+        &mut DeviceBuffer,
+    ),
+) -> Result<(), CudaError> {
+    let q_dim = n_head * attention.head_dim;
+    let kv_stride = attention.kv_stride;
+    let q_row = q_normed.view(row * q_dim, q_dim)?;
+    let mut out_row = attn.view(row * q_dim, q_dim)?;
+    let splits_row = &mut row_scratch.attn_splits;
+    let k_row = k_normed.view(row * kv_stride, kv_stride)?;
+    let v_row = v.view(row * kv_stride, kv_stride)?;
+    let cache_pos = pos % cache.cache_len;
+    let start = if attention.window > 0 {
+        pos.saturating_sub(attention.window - 1)
+    } else {
+        0
+    };
+    match &mut cache.storage {
+        DeviceKvStorage::F16 {
+            k: cache_k,
+            v: cache_v,
+        } => {
+            store_kv_f16_row(cuda, cache_k, &k_row, cache_pos, kv_stride)?;
+            store_kv_f16_row(cuda, cache_v, &v_row, cache_pos, kv_stride)?;
+            attention_inner_f16_cache(
+                cuda,
+                &q_row,
+                cache_k,
+                cache_v,
+                &mut out_row,
+                splits_row,
+                pos,
+                start,
+                kv_stride,
+                attention.head_dim,
+                n_head,
+                attention.kv_heads,
+                cache.cache_len,
+                cache.ring,
+                attention.scale,
+                softcap,
+            )?;
+        }
+        DeviceKvStorage::Q8 {
+            k: cache_k,
+            k_scales,
+            v: cache_v,
+            v_scales,
+            blocks_per_row,
+        } => {
+            store_kv_pairs_q8_row_broadcast(
+                cuda,
+                cache_k,
+                k_scales,
+                cache_v,
+                v_scales,
+                &k_row,
+                &v_row,
+                cache_pos,
+                kv_stride,
+                *blocks_per_row,
+            )?;
+            attention_inner_mixed_cache(
+                cuda,
+                &q_row,
+                &mut out_row,
+                splits_row,
+                None,
+                None,
+                Some(cache_k),
+                Some(cache_v),
+                Some(k_scales),
+                Some(v_scales),
+                true,
+                true,
+                pos,
+                start,
+                kv_stride,
+                attention.head_dim,
+                n_head,
+                attention.kv_heads,
+                cache.cache_len,
+                *blocks_per_row,
+                cache.ring,
+                attention.scale,
+                softcap,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn per_row_attention(
     cuda: &Cuda,
     attention: &DeviceAttention,
@@ -2517,97 +2897,18 @@ fn per_row_attention(
         &mut DeviceBuffer,
     ),
 ) -> Result<(), CudaError> {
-    let q_dim = n_head * attention.head_dim;
-    let kv_stride = attention.kv_stride;
-    let q_row = &row_scratch.q;
-    let out_row = &mut row_scratch.attn_out;
-    let splits_row = &mut row_scratch.attn_splits;
-    let k_row = &row_scratch.k;
-    let v_row = &row_scratch.v;
     for row in 0..n {
-        let pos = start_pos + row;
-        q_row.copy_device_range(cuda, q_row, 0, q_normed, row * q_dim, q_dim)?;
-        k_row.copy_device_range(cuda, k_row, 0, k_normed, row * kv_stride, kv_stride)?;
-        v_row.copy_device_range(cuda, v_row, 0, v, row * kv_stride, kv_stride)?;
-        let cache_pos = pos % cache.cache_len;
-        let start = if attention.window > 0 {
-            pos.saturating_sub(attention.window - 1)
-        } else {
-            0
-        };
-        match &mut cache.storage {
-            DeviceKvStorage::F16 {
-                k: cache_k,
-                v: cache_v,
-            } => {
-                store_kv_f16_row(cuda, cache_k, k_row, cache_pos, kv_stride)?;
-                store_kv_f16_row(cuda, cache_v, v_row, cache_pos, kv_stride)?;
-                attention_inner_f16_cache(
-                    cuda,
-                    q_row,
-                    cache_k,
-                    cache_v,
-                    out_row,
-                    splits_row,
-                    pos,
-                    start,
-                    kv_stride,
-                    attention.head_dim,
-                    n_head,
-                    attention.kv_heads,
-                    cache.cache_len,
-                    cache.ring,
-                    attention.scale,
-                    softcap,
-                )?;
-            }
-            DeviceKvStorage::Q8 {
-                k: cache_k,
-                k_scales,
-                v: cache_v,
-                v_scales,
-                blocks_per_row,
-            } => {
-                store_kv_pairs_q8_row_broadcast(
-                    cuda,
-                    cache_k,
-                    k_scales,
-                    cache_v,
-                    v_scales,
-                    k_row,
-                    v_row,
-                    cache_pos,
-                    kv_stride,
-                    *blocks_per_row,
-                )?;
-                attention_inner_mixed_cache(
-                    cuda,
-                    q_row,
-                    out_row,
-                    splits_row,
-                    None,
-                    None,
-                    Some(cache_k),
-                    Some(cache_v),
-                    Some(k_scales),
-                    Some(v_scales),
-                    true,
-                    true,
-                    pos,
-                    start,
-                    kv_stride,
-                    attention.head_dim,
-                    n_head,
-                    attention.kv_heads,
-                    cache.cache_len,
-                    *blocks_per_row,
-                    cache.ring,
-                    attention.scale,
-                    softcap,
-                )?;
-            }
-        }
-        attn.copy_device_range(cuda, attn, row * q_dim, out_row, 0, q_dim)?;
+        store_and_attend_row(
+            cuda,
+            attention,
+            cache,
+            row_scratch,
+            start_pos + row,
+            row,
+            n_head,
+            softcap,
+            (q_normed, k_normed, v, attn),
+        )?;
     }
     Ok(())
 }
