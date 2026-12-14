@@ -638,6 +638,145 @@ fn lfm2_moe_matches_the_tiny_oracle() {
     assert!(logits_diff < TOL, "final logits {logits_diff:.3e}");
 }
 
+/// Every layer's residual and token-mixer output, one position at a time.
+#[derive(Default)]
+struct MixerSink {
+    rows: Vec<Vec<f32>>,
+    mixers: Vec<Vec<f32>>,
+}
+
+impl TraceSink for MixerSink {
+    fn hidden_state(&mut self, layer: i32, values: &[f32]) {
+        if layer >= 0 {
+            self.rows.push(values.to_vec());
+        }
+    }
+
+    fn attention_output(&mut self, _layer: usize, values: &[f32]) {
+        self.mixers.push(values.to_vec());
+    }
+}
+
+/// Runs the tiny Qwen3.5 prompt through the token loop and returns the worst
+/// residual, mixer and final-logit gaps to the reference.
+fn qwen3_5_tiny_gaps(
+    instance: crate::runtime::Instance,
+    doc: &serde_json::Value,
+    input_ids: &[i32],
+) -> (f32, f32, f32) {
+    let layers = doc["layers"].as_array().expect("layers").len();
+    let mut model = Model::new(instance).expect("model");
+    let (mut residual, mut mixer) = (0.0f32, 0.0f32);
+    let mut logits = Vec::new();
+    for (position, &token) in input_ids.iter().enumerate() {
+        let mut sink = MixerSink::default();
+        logits = model
+            .forward_token_with_trace(token, &mut sink)
+            .expect("forward token");
+        assert_eq!(sink.rows.len(), layers, "position {position}: taps");
+        assert_eq!(sink.mixers.len(), layers, "position {position}: mixers");
+        for layer in 0..layers {
+            let what = format!("layer {layer} position {position}");
+            let want = oracle_values(&doc["layers"][layer]["output"][0][position]);
+            residual = residual.max(mantle_testkit::max_abs_diff_checked(
+                &sink.rows[layer],
+                &want,
+                &what,
+            ));
+            let want = oracle_values(&doc["mixers"][layer][0][position]);
+            mixer = mixer.max(mantle_testkit::max_abs_diff_checked(
+                &sink.mixers[layer],
+                &want,
+                &what,
+            ));
+        }
+    }
+    let want = oracle_values(&doc["logits"][0][input_ids.len() - 1]);
+    let logits = mantle_testkit::max_abs_diff_checked(&logits, &want, "logits");
+    (residual, mixer, logits)
+}
+
+/// Qwen3.5 against the tiny reference: three Gated DeltaNet layers (conv,
+/// decayed delta rule, value heads grouped over key heads, gated norm) and
+/// one gated full-attention layer with partial rotary, the one-centred norms
+/// and the tied head, end to end through the production loader and token
+/// loop. Two mechanisms are then broken to show the gate sees them.
+#[test]
+fn qwen3_5_matches_the_tiny_oracle() {
+    let container = oracle_path("qwen3_5", "tiny-model/tiny.mcf");
+    assert!(
+        container.exists(),
+        "fixture missing: {}",
+        container.display()
+    );
+    let reference = oracle_path("qwen3_5", "tiny.json");
+    let raw = std::fs::read(&reference)
+        .unwrap_or_else(|error| panic!("{}: {error}", reference.display()));
+    let doc: serde_json::Value = serde_json::from_slice(&raw).expect("tiny.json");
+    let input_ids: Vec<i32> = doc["input_ids"][0]
+        .as_array()
+        .expect("input_ids")
+        .iter()
+        .map(|id| id.as_i64().expect("token") as i32)
+        .collect();
+    const TOL: f32 = 1e-5;
+    // The residual and the mixer output are gated tighter than the logits:
+    // measured at 2.8e-8, while one layer's `dt_bias` read for another's moves
+    // the residual by 1.7e-5, which a 1e-5 bound would barely see.
+    const RESIDUAL_TOL: f32 = 1e-6;
+
+    let opened = crate::loader::open_container(&container).expect("open container");
+    assert_eq!(opened.spec.name, "qwen3_5", "arch dispatch");
+    let opts = crate::loader::LoadOptions::default();
+    let load = || crate::loader::load_model(&container, 0, &opts).expect("load model");
+    let instance = load();
+    let deltas = instance
+        .layers
+        .iter()
+        .filter(|layer| layer.delta_net.is_some())
+        .count();
+    assert_eq!(deltas, 3, "three DeltaNet layers and one attention layer");
+
+    let (residual, mixer, logits) = qwen3_5_tiny_gaps(instance, &doc, &input_ids);
+    println!("qwen3_5 tiny: residual {residual:.3e}, mixer {mixer:.3e}, logits {logits:.3e}");
+    assert!(residual < RESIDUAL_TOL, "residual {residual:.3e}");
+    assert!(mixer < RESIDUAL_TOL, "mixer output {mixer:.3e}");
+    assert!(logits < TOL, "final logits {logits:.3e}");
+
+    // The wrong gate on the DeltaNet output, and one layer's dt_bias read
+    // for another's, both have to move the model past the tolerance.
+    let mut wrong_gate = load();
+    let delta = wrong_gate.layers[0]
+        .delta_net
+        .as_mut()
+        .expect("layer 0 delta");
+    delta.output_gate = crate::runtime::GateActivation::Sigmoid;
+    let (gate_error, ..) = qwen3_5_tiny_gaps(wrong_gate, &doc, &input_ids);
+    let mut wrong_bias = load();
+    let other = wrong_bias.layers[1]
+        .delta_net
+        .as_ref()
+        .expect("layer 1 delta")
+        .dt_bias
+        .values
+        .clone();
+    wrong_bias.layers[0]
+        .delta_net
+        .as_mut()
+        .expect("layer 0 delta")
+        .dt_bias
+        .values = other;
+    let (bias_error, ..) = qwen3_5_tiny_gaps(wrong_bias, &doc, &input_ids);
+    println!(
+        "qwen3_5 tiny: sigmoid output gate {gate_error:.3e}, layer 1 dt_bias {bias_error:.3e}"
+    );
+    assert!(
+        RESIDUAL_TOL < gate_error,
+        "the fixture cannot see the output gate"
+    );
+    assert!(RESIDUAL_TOL < bias_error, "the fixture cannot see dt_bias");
+}
+
 /// MiniCPM5-MoE against the tiny reference: the gated grouped-query
 /// attention, the dense first layer, the DeepSeek-style router with its
 /// selection bias and scale, the shared expert beside the routed experts,
