@@ -3,7 +3,7 @@
 //! they drive the CPU forward.
 
 use mantle_engine::generate::{
-    Model, SpeculateNext, accept_block, SpeculateOracle, SpeculativeDraft, Speculator,
+    Model, SpeculateNext, SpeculateOracle, SpeculativeDraft, Speculator, accept_block,
 };
 
 use super::{DeviceError, DeviceModel};

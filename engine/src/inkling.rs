@@ -24,7 +24,8 @@ use crate::forward::{
     moe_quant_scratch, moe_scratch_widths, quant_blocks_of,
 };
 use crate::generate::{
-    self, Model as GenerateModel, SpeculateNext, accept_block, SpeculateOracle, SpeculativeDraft, Speculator,
+    self, Model as GenerateModel, SpeculateNext, SpeculateOracle, SpeculativeDraft, Speculator,
+    accept_block,
 };
 use crate::kv::{AttnCache, KvDtype};
 use crate::prefill::project_batch;

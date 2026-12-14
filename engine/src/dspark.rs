@@ -18,7 +18,8 @@ use mantle_ops::norm::rms_norm;
 
 use crate::forward::{self, ForwardError, Model as ForwardModel};
 use crate::generate::{
-    Model as GenerateModel, SpeculateNext, accept_block, SpeculateOracle, SpeculativeDraft, Speculator,
+    Model as GenerateModel, SpeculateNext, SpeculateOracle, SpeculativeDraft, Speculator,
+    accept_block,
 };
 use crate::loader::{self, LoadError, LoadOptions};
 use crate::model::{ModelError, ModelFile};
