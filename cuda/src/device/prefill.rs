@@ -112,7 +112,7 @@ pub struct PrefillStats {
 
 /// The smallest batch the tensor-core quant GEMM takes; below it the reference
 /// stays on the f32-activation kernel.
-const QUANT_MMA_MIN_ROWS: usize = 4;
+pub(super) const QUANT_MMA_MIN_ROWS: usize = 4;
 
 impl DeviceModel {
     /// Runs `tokens` as one batched prefill and returns the logits of the last
@@ -327,12 +327,14 @@ impl DeviceModel {
     /// Run `tokens` from the current position as one causal batch and return
     /// every position's logits, keeping what [`Self::commit_block`] needs to
     /// keep any prefix. `None` when this block cannot take the batched path,
-    /// so the caller should step plainly: looped models and an enabled MTP
+    /// so the caller should step plainly: below [`QUANT_MMA_MIN_ROWS`] rows
+    /// the projections leave the tensor cores and a block costs many plain
+    /// steps; looped models and an enabled MTP
     /// head verify through their own drafters, and a block the batched prefill refuses,
     /// a shared-KV suffix, or a multi-stream head has no all-rows head.
     pub fn forward_block(&mut self, tokens: &[u32]) -> Option<Result<Vec<Vec<f32>>, DeviceError>> {
         let n = tokens.len();
-        if n < 2
+        if n < QUANT_MMA_MIN_ROWS
             || self.pos + n > self.dims.max_context
             || self.looped.is_some()
             || self.mtp.as_deref().is_some_and(|m| m.is_enabled())
@@ -925,8 +927,10 @@ impl DeviceModel {
         if self.final_logit_softcap > 0.0 {
             logit_softcap(&self.cuda, logits_buf, self.final_logit_softcap)?;
         }
-        let mut host = vec![0.0f32; logits_buf.len()];
-        logits_buf.download(&self.cuda, &mut host)?;
+        // The buffer is sized for the scratch capacity; only `n` rows hold
+        // this pass.
+        let mut host = vec![0.0f32; n * vocab_padded];
+        logits_buf.download_f32_prefix(&self.cuda, &mut host)?;
         let mut out = Vec::with_capacity(n);
         for r in 0..n {
             out.push(host[r * vocab_padded..r * vocab_padded + keep_vocab].to_vec());

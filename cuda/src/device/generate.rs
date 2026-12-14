@@ -168,6 +168,10 @@ impl Model for DeviceModel {
         DeviceModel::commit_block(self, keep).map_err(|e| e.to_string())
     }
 
+    fn min_verify_block(&self) -> usize {
+        super::prefill::QUANT_MMA_MIN_ROWS
+    }
+
     fn speculative_draft(&mut self) -> Option<&mut dyn SpeculativeDraft> {
         if self.mtp.as_deref().is_some_and(|m| m.is_enabled()) {
             Some(self)

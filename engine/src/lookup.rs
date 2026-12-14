@@ -40,6 +40,7 @@ pub struct LookupDrafter {
     lookup: PromptLookup,
     len: usize,
     floor: usize,
+    min_len: usize,
 }
 
 impl LookupDrafter {
@@ -50,7 +51,16 @@ impl LookupDrafter {
             lookup,
             len: lookup.max_draft,
             floor: lookup.min_ngram,
+            min_len: 1,
         }
+    }
+
+    /// Never shrink a draft below `min_len` tokens (nor past `max_draft`),
+    /// for a driver whose batched verify costs more than it saves on short
+    /// blocks.
+    pub fn set_min_len(&mut self, min_len: usize) {
+        self.min_len = min_len.clamp(1, self.lookup.max_draft.max(1));
+        self.len = self.len.max(self.min_len);
     }
 
     /// Fill `out` with the current draft length of tokens that followed the
@@ -96,7 +106,7 @@ impl LookupDrafter {
             return;
         }
         if accepted == 0 {
-            self.len = (self.len / 2).max(1);
+            self.len = (self.len / 2).max(self.min_len);
             self.floor = (self.floor + 1).min(self.lookup.max_ngram);
         } else if accepted == drafted {
             self.len = (self.len * 2).min(self.lookup.max_draft);
@@ -208,5 +218,18 @@ mod tests {
         let mut out = Vec::new();
         drafter.propose(ctx, &mut out);
         out
+    }
+
+    #[test]
+    fn a_minimum_length_bounds_the_halving() {
+        let mut drafter = LookupDrafter::new(PromptLookup::new(8));
+        drafter.set_min_len(3);
+        drafter.record(8, 0);
+        drafter.record(4, 0);
+        assert_eq!(drafter.len, 3);
+
+        let mut short = LookupDrafter::new(PromptLookup::new(2));
+        short.set_min_len(3);
+        assert_eq!(short.len, 2, "clamped to max_draft");
     }
 }

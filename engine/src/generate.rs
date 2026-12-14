@@ -107,6 +107,12 @@ pub trait Model {
         Err("this model driver does not run verify blocks".to_string())
     }
 
+    /// The fewest tokens worth a [`Self::forward_block`]: below it the
+    /// driver's batched path costs more than the tokens it could save.
+    fn min_verify_block(&self) -> usize {
+        2
+    }
+
     /// The draft half of a speculative pair. `None` (the default) runs the
     /// plain per-token loop.
     fn speculative_draft(&mut self) -> Option<&mut dyn SpeculativeDraft> {
@@ -704,6 +710,8 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         let mut next = self
             .sampler
             .sample(&mut logits, &self.context, &self.stop_ids) as i32;
+        // A block holds the anchor plus the draft.
+        drafter.set_min_len(self.model.min_verify_block().saturating_sub(1));
         let mut draft = Vec::new();
         let mut block = Vec::new();
         while stats.tokens_generated < limit {
