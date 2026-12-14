@@ -8,6 +8,11 @@
 //!
 //! Gemma 4 per-layer input vectors are not captured, so the trace omits them
 //! and prints why.
+//!
+//! `--routing-out` also writes which experts every MoE layer chose for each
+//! token, with each layer's expert count and bytes per expert, so expert
+//! placement and caching can be judged against real traffic. `--generate`
+//! continues greedily after the prompt so the file covers decode as well.
 
 use std::path::{Path, PathBuf};
 
@@ -15,7 +20,7 @@ use clap::{ArgMatches, Args};
 use mantle_engine::forward::Model as DenseModel;
 use mantle_engine::loader::LoadOptions;
 use mantle_engine::runner::Runner;
-use mantle_engine::runtime::TraceSink;
+use mantle_engine::runtime::{Instance, MoEExperts, TraceSink};
 use mantle_tokenizer::from_mcf::TokenizerPaths;
 
 use crate::config;
@@ -97,6 +102,19 @@ pub struct TraceArgs {
     /// extension
     #[arg(long = "summary-out")]
     summary_out: Option<PathBuf>,
+
+    /// Write the experts each MoE layer chose for every token to this JSON file
+    #[arg(long = "routing-out")]
+    routing_out: Option<PathBuf>,
+
+    /// Generate this many tokens greedily after the prompt; only routing is
+    /// recorded for them
+    #[arg(long = "generate", default_value_t = 0)]
+    generate: usize,
+
+    /// Write only the routing file, not the activation trace and summary
+    #[arg(long = "no-activations", requires = "routing_out")]
+    no_activations: bool,
 }
 
 /// Runs `mantle trace`.
@@ -135,6 +153,7 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
     let crate::Prepared {
         engine,
         tokenizer,
+        gen_defaults,
         tok_cfg,
         hf_cfg,
         arch,
@@ -168,6 +187,10 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
         }
     };
     let mut runner = Runner::load(*instance)?;
+    let moe_layers = moe_layer_info(runner.instance());
+    if args.routing_out.is_some() && moe_layers.is_empty() {
+        return Err(Exit("error: --routing-out needs a model with routed experts".into()).into());
+    }
     if runner.instance().per_layer_inputs.is_some() {
         eprintln!(
             "trace: this model has per-layer inputs; per_layer_residual_outputs, \
@@ -201,8 +224,17 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
         .map_err(|err| Exit(format!("error: encode prompt: {err}")))?;
     let tokens: Vec<i32> = token_ids.iter().map(|&id| id as i32).collect();
 
-    let mut trace =
-        collect(model, &tokens).map_err(|err| Exit(format!("error: trace prompt: {err}")))?;
+    let stop = mantle_decoding::gen_config::build_stop_tokens(
+        tokenizer.eos_id().map_or(-1, |id| id as i32),
+        &gen_defaults.eos_token_ids,
+    );
+    let plan = Collect {
+        activations: !args.no_activations,
+        generate: args.generate,
+        stop: &stop,
+    };
+    let mut trace = collect(model, &tokens, &plan)
+        .map_err(|err| Exit(format!("error: trace prompt: {err}")))?;
     trace.prompt = prompt.clone();
     trace.rendered_prompt = prompt_text;
     trace.tokens = token_ids
@@ -211,6 +243,27 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
         .collect();
     if let Ok(next) = tokenizer.decode(&[trace.next_token_id as u32]) {
         trace.next_token = next;
+    }
+
+    if let Some(path) = &args.routing_out {
+        let routing = RoutingJson {
+            model: &shown,
+            prompt_tokens: token_ids.len(),
+            generated_tokens: trace.routes.len() - token_ids.len(),
+            layers: &moe_layers,
+            tokens: &trace.routes,
+        };
+        write_json(path, &routing).map_err(|err| Exit(format!("error: write routing: {err}")))?;
+        eprintln!(
+            "routing saved routing_path={} prompt_tokens={} generated_tokens={} moe_layers={}",
+            path.display(),
+            routing.prompt_tokens,
+            routing.generated_tokens,
+            moe_layers.len()
+        );
+    }
+    if args.no_activations {
+        return Ok(());
     }
 
     write_json(&args.out, &TraceJson::new(&trace))
@@ -233,6 +286,70 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
     Ok(())
 }
 
+/// One MoE layer's shape, for sizing a cache from the routing file.
+#[derive(serde::Serialize, Debug, PartialEq)]
+struct MoeLayerInfo {
+    layer: usize,
+    experts: usize,
+    top_k: usize,
+    /// Stored bytes of one routed expert (gate, up and down).
+    expert_bytes: usize,
+}
+
+/// Every MoE layer's expert count and the stored size of one routed expert.
+fn moe_layer_info(instance: &Instance) -> Vec<MoeLayerInfo> {
+    instance
+        .layers
+        .iter()
+        .enumerate()
+        .filter_map(|(layer, l)| {
+            let moe = l.moe.as_ref()?;
+            let experts = moe.experts.len();
+            let routed = match &moe.experts {
+                MoEExperts::Separate(list) => list
+                    .iter()
+                    .map(|e| e.gate.raw().len() + e.up.raw().len() + e.down.raw().len())
+                    .sum::<usize>(),
+                MoEExperts::Stacked(stacked) => {
+                    stacked.gate_up.raw().len() + stacked.down.raw().len()
+                }
+            };
+            (experts > 0).then(|| MoeLayerInfo {
+                layer,
+                experts,
+                top_k: moe.top_k,
+                expert_bytes: routed / experts,
+            })
+        })
+        .collect()
+}
+
+/// One token's routing: the experts each MoE layer chose, in layer order.
+#[derive(serde::Serialize, Debug, Clone, PartialEq)]
+struct TokenRoutes {
+    token: i32,
+    /// Generated after the prompt rather than part of it.
+    decode: bool,
+    layers: Vec<LayerRoute>,
+}
+
+#[derive(serde::Serialize, Debug, Clone, PartialEq)]
+struct LayerRoute {
+    layer: usize,
+    experts: Vec<usize>,
+    weights: Vec<f32>,
+}
+
+/// The routing file.
+#[derive(serde::Serialize)]
+struct RoutingJson<'a> {
+    model: &'a str,
+    prompt_tokens: usize,
+    generated_tokens: usize,
+    layers: &'a [MoeLayerInfo],
+    tokens: &'a [TokenRoutes],
+}
+
 /// The fields of a trace JSON, in output order.
 ///
 /// `inputs_embeds` is not stored; it is `hidden_states[0]`.
@@ -250,48 +367,80 @@ struct PromptTrace {
     last_token_logits: Vec<f32>,
     next_token_id: i32,
     next_token: String,
+    /// Prompt tokens, then any generated ones.
+    routes: Vec<TokenRoutes>,
 }
 
 /// One token's captures.
 struct TokenCapture {
+    activations: bool,
     /// Index `layer + 1`: `0` is the embedding output.
     hidden: Vec<Vec<f32>>,
     attention: Vec<Vec<f32>>,
     ffn: Vec<Vec<f32>>,
     post_ffn: Vec<Vec<f32>>,
+    routes: Vec<LayerRoute>,
 }
 
 impl TokenCapture {
-    fn new(layers: usize) -> Self {
+    fn new(layers: usize, activations: bool) -> Self {
         Self {
+            activations,
             hidden: vec![Vec::new(); layers + 1],
             attention: vec![Vec::new(); layers],
             ffn: vec![Vec::new(); layers],
             post_ffn: vec![Vec::new(); layers],
+            routes: Vec::new(),
         }
     }
 }
 
 impl TraceSink for TokenCapture {
     fn hidden_state(&mut self, layer: i32, values: &[f32]) {
-        self.hidden[(layer + 1) as usize] = values.to_vec();
+        if self.activations {
+            self.hidden[(layer + 1) as usize] = values.to_vec();
+        }
     }
 
     fn attention_output(&mut self, layer: usize, values: &[f32]) {
-        self.attention[layer] = values.to_vec();
+        if self.activations {
+            self.attention[layer] = values.to_vec();
+        }
     }
 
     fn ffn_output(&mut self, layer: usize, values: &[f32]) {
-        self.ffn[layer] = values.to_vec();
+        if self.activations {
+            self.ffn[layer] = values.to_vec();
+        }
     }
 
     fn post_ffn_hidden(&mut self, layer: usize, values: &[f32]) {
-        self.post_ffn[layer] = values.to_vec();
+        if self.activations {
+            self.post_ffn[layer] = values.to_vec();
+        }
+    }
+
+    fn router_selection(&mut self, layer: usize, indices: &[usize], weights: &[f32]) {
+        self.routes.push(LayerRoute {
+            layer,
+            experts: indices.to_vec(),
+            weights: weights.to_vec(),
+        });
     }
 }
 
+/// What [`collect`] records beyond the prompt's routing.
+struct Collect<'a> {
+    /// Capture the prompt's activations for the trace file.
+    activations: bool,
+    /// Greedy tokens to generate after the prompt.
+    generate: usize,
+    /// Tokens that end generation early.
+    stop: &'a [i32],
+}
+
 /// Resets, then runs one token at a time with the trace sink attached.
-fn collect(model: &mut DenseModel, tokens: &[i32]) -> Result<PromptTrace, String> {
+fn collect(model: &mut DenseModel, tokens: &[i32], plan: &Collect) -> Result<PromptTrace, String> {
     if tokens.is_empty() {
         return Err("no tokens to trace".into());
     }
@@ -303,11 +452,24 @@ fn collect(model: &mut DenseModel, tokens: &[i32]) -> Result<PromptTrace, String
     let mut trace = PromptTrace::default();
 
     model.reset();
+    let mut last = Vec::new();
     for (index, &token) in tokens.iter().enumerate() {
-        let mut capture = TokenCapture::new(layers);
+        let mut capture = TokenCapture::new(layers, plan.activations);
         let logits = model
             .forward_token_with_trace(token, &mut capture)
             .map_err(|err| format!("trace token {index}: {err}"))?;
+        trace.routes.push(TokenRoutes {
+            token,
+            decode: false,
+            layers: std::mem::take(&mut capture.routes),
+        });
+        if index + 1 == tokens.len() {
+            trace.next_token_id = argmax(&logits) as i32;
+            last = logits;
+        }
+        if !plan.activations {
+            continue;
+        }
         for (state, row) in capture.hidden.into_iter().enumerate() {
             hidden_states[state].push(row);
         }
@@ -320,11 +482,24 @@ fn collect(model: &mut DenseModel, tokens: &[i32]) -> Result<PromptTrace, String
         for (layer, row) in capture.post_ffn.into_iter().enumerate() {
             post_ffn_hidden_states[layer].push(row);
         }
-        if index + 1 == tokens.len() {
-            trace.next_token_id = argmax(&logits) as i32;
-            trace.last_token_logits = logits;
-        }
     }
+    let mut next = trace.next_token_id;
+    for step in 0..plan.generate {
+        if plan.stop.contains(&next) {
+            break;
+        }
+        let mut capture = TokenCapture::new(layers, false);
+        let logits = model
+            .forward_token_with_trace(next, &mut capture)
+            .map_err(|err| format!("generated token {step}: {err}"))?;
+        trace.routes.push(TokenRoutes {
+            token: next,
+            decode: true,
+            layers: capture.routes,
+        });
+        next = argmax(&logits) as i32;
+    }
+    trace.last_token_logits = last;
     trace.token_ids = tokens.to_vec();
     trace.hidden_states = hidden_states;
     trace.attention_outputs = attention_outputs;
@@ -530,7 +705,92 @@ mod tests {
             last_token_logits: vec![0.25, -1e21],
             next_token_id: 2,
             next_token: "<|end|>".to_string(),
+            routes: Vec::new(),
         }
+    }
+
+    fn tiny_moe() -> Runner {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../oracle/minicpm5_moe/tiny-model/tiny.mcf");
+        let instance = mantle_engine::loader::load_model(path, 64, &LoadOptions::default())
+            .expect("load tiny MoE");
+        Runner::load(instance).expect("runner")
+    }
+
+    fn routes_of(runner: &mut Runner, tokens: &[i32], plan: &Collect) -> Vec<TokenRoutes> {
+        let model = runner.dense_mut().expect("dense");
+        collect(model, tokens, plan).expect("collect").routes
+    }
+
+    /// Every token carries one route per MoE layer with `top_k` in-range
+    /// experts, greedy continuation adds decode tokens, and skipping the
+    /// activations leaves the routing as it was.
+    #[test]
+    fn routing_covers_every_moe_layer_and_the_continuation() {
+        let mut runner = tiny_moe();
+        let layers = moe_layer_info(runner.instance());
+        assert!(!layers.is_empty(), "the fixture has routed experts");
+        assert!(
+            layers
+                .iter()
+                .all(|l| l.expert_bytes > 0 && l.top_k <= l.experts)
+        );
+        let prompt = [5, 9, 14, 3, 22];
+        let routing_only = Collect {
+            activations: false,
+            generate: 4,
+            stop: &[],
+        };
+        let with_activations = Collect {
+            activations: true,
+            generate: 4,
+            stop: &[],
+        };
+
+        let routes = routes_of(&mut runner, &prompt, &routing_only);
+        assert_eq!(routes.len(), prompt.len() + 4);
+        assert_eq!(routes.iter().filter(|r| r.decode).count(), 4);
+        for token in &routes {
+            assert_eq!(token.layers.len(), layers.len());
+            for (route, info) in token.layers.iter().zip(&layers) {
+                assert_eq!(route.layer, info.layer);
+                assert_eq!(route.experts.len(), info.top_k);
+                assert!(route.experts.iter().all(|&e| e < info.experts));
+            }
+        }
+        assert_eq!(routes, routes_of(&mut runner, &prompt, &with_activations));
+        // Another prompt routes differently, so the comparison above can fail.
+        assert_ne!(
+            routes,
+            routes_of(&mut runner, &[40, 2, 31, 17, 8], &routing_only)
+        );
+    }
+
+    /// Generation stops before a stop token rather than routing it.
+    #[test]
+    fn generation_stops_at_a_stop_token() {
+        let mut runner = tiny_moe();
+        let prompt = [5, 9, 14, 3, 22];
+        let free = routes_of(
+            &mut runner,
+            &prompt,
+            &Collect {
+                activations: false,
+                generate: 3,
+                stop: &[],
+            },
+        );
+        let first = free[prompt.len()].token;
+        let stopped = routes_of(
+            &mut runner,
+            &prompt,
+            &Collect {
+                activations: false,
+                generate: 3,
+                stop: &[first],
+            },
+        );
+        assert_eq!(stopped.len(), prompt.len());
     }
 
     /// The trace has every field, with `inputs_embeds` equal to
