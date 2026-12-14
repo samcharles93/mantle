@@ -1276,8 +1276,8 @@ pub(super) struct GemmScratch {
 /// next projection of the same input can skip quantising it again.
 #[derive(Default)]
 pub(super) struct QuantReuse {
-    /// Device address, rows and columns of the input the buffers were filled from.
-    held: Option<(usize, usize, usize)>,
+    /// Device address, rows, columns, and RHT-64 flag of the input the buffers were filled from.
+    held: Option<(usize, usize, usize, bool)>,
     /// Set by `Gemm::project_again` for the next projection only.
     requested: bool,
 }
@@ -1652,7 +1652,11 @@ impl<'a> Gemm<'a> {
             reuse,
         } = scratch;
         let (rows, cols) = (weight.rows, weight.cols);
-        let key = (x.address(), n, cols);
+        let wants_rht64 = matches!(
+            weight.layout,
+            ResidentLayout::RawTable { format, .. } if format.wants_rht64()
+        );
+        let key = (x.address(), n, cols, wants_rht64);
         let skip_quantise = std::mem::take(&mut reuse.requested) && reuse.held == Some(key);
         reuse.held = None;
         let unit = cost::gemm_unit(weight, n, QUANT_MMA_MIN_ROWS, self.mma);
@@ -2434,7 +2438,7 @@ fn run_delta_net_batch(
                 cols: total,
             }),
         )?;
-        scratch.reuse.held = Some((delta.v.address(), n, dn.out_proj.cols));
+        scratch.reuse.held = Some((delta.v.address(), n, dn.out_proj.cols, false));
         gemm.project_again(Op::RecurrentProj, scratch, &dn.out_proj, &delta.v, proj, n)
     } else {
         rmsnorm_gated_heads(

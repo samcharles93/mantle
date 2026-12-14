@@ -411,34 +411,78 @@ pub fn quant_decode_quantize_x_batch(
     cols: usize,
     blocks_per_row: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaQuantDecodeQuantizeXBatch";
+    quant_decode_quantize_x_batch_inner(cuda, xq, xs, x, n_rows, cols, blocks_per_row, false)
+}
+
+/// Block-64 RHT (`H_64 * D`) followed by per-32-block int8 activation
+/// quantization across `n_rows` rows, for `tc2`/`tc3` decode and MoE paths.
+pub fn quant_decode_quantize_x_rht64_batch(
+    cuda: &Cuda,
+    xq: &mut DeviceBuffer,
+    xs: &mut DeviceBuffer,
+    x: &DeviceBuffer,
+    n_rows: usize,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    quant_decode_quantize_x_batch_inner(cuda, xq, xs, x, n_rows, cols, blocks_per_row, true)
+}
+
+/// Single-row block-64 RHT + int8 activation quantization for `tc2`/`tc3`.
+pub fn quant_decode_quantize_x_rht64(
+    cuda: &Cuda,
+    xq: &mut DeviceBuffer,
+    xs: &mut DeviceBuffer,
+    x: &DeviceBuffer,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    quant_decode_quantize_x_batch_inner(cuda, xq, xs, x, 1, cols, blocks_per_row, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quant_decode_quantize_x_batch_inner(
+    cuda: &Cuda,
+    xq: &mut DeviceBuffer,
+    xs: &mut DeviceBuffer,
+    x: &DeviceBuffer,
+    n_rows: usize,
+    cols: usize,
+    blocks_per_row: usize,
+    rht64: bool,
+) -> Result<(), CudaError> {
+    let op = if rht64 {
+        "mantleCudaQuantDecodeQuantizeXRht64Batch"
+    } else {
+        "mantleCudaQuantDecodeQuantizeXBatch"
+    };
     if n_rows == 0 {
         return Ok(());
     }
     if blocks_per_row == 0 || blocks_per_row * 32 < cols {
         return Err(CudaError::invalid(
-            OP,
+            op,
             format!("blocks_per_row ({blocks_per_row}) does not cover cols ({cols})"),
         ));
     }
-    require_dtype(OP, xq, DType::I8, "xq")?;
-    require_dtype(OP, xs, DType::F32, "xs")?;
+    require_dtype(op, xq, DType::I8, "xq")?;
+    require_dtype(op, xs, DType::F32, "xs")?;
     let xq_need = n_rows
         .checked_mul(blocks_per_row)
         .and_then(|v| v.checked_mul(32))
-        .ok_or_else(|| CudaError::invalid(OP, "xq size overflows usize"))?;
+        .ok_or_else(|| CudaError::invalid(op, "xq size overflows usize"))?;
     let xs_need = n_rows
         .checked_mul(blocks_per_row)
-        .ok_or_else(|| CudaError::invalid(OP, "xs size overflows usize"))?;
+        .ok_or_else(|| CudaError::invalid(op, "xs size overflows usize"))?;
     let x_need = n_rows
         .checked_mul(cols)
-        .ok_or_else(|| CudaError::invalid(OP, "x size overflows usize"))?;
-    require(OP, xq, xq_need, "xq")?;
-    require(OP, xs, xs_need, "xs")?;
-    require(OP, x, x_need, "x")?;
-    let rows_cuda = dim(OP, "n_rows", n_rows)?;
-    let cols_cuda = dim(OP, "cols", cols)?;
-    let bpr_cuda = dim(OP, "blocks_per_row", blocks_per_row)?;
+        .ok_or_else(|| CudaError::invalid(op, "x size overflows usize"))?;
+    require(op, xq, xq_need, "xq")?;
+    require(op, xs, xs_need, "xs")?;
+    require(op, x, x_need, "x")?;
+    let rows_cuda = dim(op, "n_rows", n_rows)?;
+    let cols_cuda = dim(op, "cols", cols)?;
+    let bpr_cuda = dim(op, "blocks_per_row", blocks_per_row)?;
     let _span = span!(
         cuda,
         Op::QuantizeActivations,
@@ -447,20 +491,30 @@ pub fn quant_decode_quantize_x_batch(
     );
     // SAFETY: the quantized block and scale buffers cover `n_rows * blocks_per_row`
     // and the activation covers `n_rows * cols`; the stream is live.
-    check(
-        unsafe {
-            ffi::mantleCudaQuantDecodeQuantizeXBatch(
-                x.f32_const(OP)?,
-                xq.i8_ptr(OP)?,
-                xs.f32_ptr(OP)?,
+    let status = unsafe {
+        if rht64 {
+            ffi::mantleCudaQuantDecodeQuantizeXRht64Batch(
+                x.f32_const(op)?,
+                xq.i8_ptr(op)?,
+                xs.f32_ptr(op)?,
                 rows_cuda,
                 cols_cuda,
                 bpr_cuda,
                 cuda.stream,
             )
-        },
-        OP,
-    )
+        } else {
+            ffi::mantleCudaQuantDecodeQuantizeXBatch(
+                x.f32_const(op)?,
+                xq.i8_ptr(op)?,
+                xs.f32_ptr(op)?,
+                rows_cuda,
+                cols_cuda,
+                bpr_cuda,
+                cuda.stream,
+            )
+        }
+    };
+    check(status, op)
 }
 
 /// Quantizes an `f32` activation into int8 blocks for the fast decode path.
@@ -2077,17 +2131,25 @@ pub enum TableFormat {
     Nq4 { group: usize },
     /// 52-byte super-blocks of 256 base-3 digits; group 64, 128 or 256.
     Tq { group: usize },
+    /// 16-byte (`bits = 2`) or 24-byte (`bits = 3`) 64-weight cyclic trellis
+    /// blocks in block-64 RHT basis; group 64 or 128.
+    Tc { bits: u8, group: usize },
 }
 
 impl TableFormat {
-    /// The device format for an `nq4-*` or `tq-*` dtype.
+    /// The device format for an `nq4-*`, `tq-*` or `tc{2,3}-*` dtype.
     pub fn for_dtype(dtype: mcf::DType) -> Option<Self> {
         if let Some(group) = mcf::nq_group(dtype) {
             Some(Self::Nq4 {
                 group: group as usize,
             })
+        } else if let Some(group) = mcf::tq_group(dtype) {
+            Some(Self::Tq {
+                group: group as usize,
+            })
         } else {
-            mcf::tq_group(dtype).map(|group| Self::Tq {
+            mcf::tc_params(dtype).map(|(bits, group)| Self::Tc {
+                bits: bits as u8,
                 group: group as usize,
             })
         }
@@ -2096,8 +2158,14 @@ impl TableFormat {
     /// Scale group in columns.
     pub fn group(self) -> usize {
         match self {
-            Self::Nq4 { group } | Self::Tq { group } => group,
+            Self::Nq4 { group } | Self::Tq { group } | Self::Tc { group, .. } => group,
         }
+    }
+
+    /// Whether the weights live in block-64 RHT coordinates (`tc2`/`tc3`), so
+    /// input activations must be transformed with `rht64_warp_forward` first.
+    pub fn wants_rht64(self) -> bool {
+        matches!(self, Self::Tc { .. })
     }
 
     /// Packed index bytes for `rows` rows of `blocks_per_row` 32-column blocks.
@@ -2107,15 +2175,21 @@ impl TableFormat {
             Self::Tq { .. } => blocks_per_row
                 .div_ceil(8)
                 .checked_mul(mcf::TQ_SUPER_BYTES)?,
+            Self::Tc { bits, .. } => blocks_per_row
+                .div_ceil(2)
+                .checked_mul(mcf::tc_block_bytes(u32::from(bits)))?,
         };
         rows.checked_mul(row_bytes)
     }
 
-    /// The kernels' `TABLE_NQ4` / `TABLE_TQ` code (`table_format.h`).
+    /// The kernels' `TABLE_*` code (`table_format.h`).
     pub(crate) fn code(self) -> i32 {
         match self {
             Self::Nq4 { .. } => 0,
             Self::Tq { .. } => 1,
+            Self::Tc { bits: 2, .. } => 2,
+            Self::Tc { bits: 3, .. } => 3,
+            Self::Tc { .. } => -1,
         }
     }
 
@@ -2123,6 +2197,9 @@ impl TableFormat {
         match self {
             Self::Nq4 { .. } => "nq4",
             Self::Tq { .. } => "tq",
+            Self::Tc { bits: 2, .. } => "tc2",
+            Self::Tc { bits: 3, .. } => "tc3",
+            Self::Tc { .. } => "tc",
         }
     }
 
@@ -2130,6 +2207,7 @@ impl TableFormat {
         match self {
             Self::Nq4 { group } => matches!(group, 32 | 64 | 128),
             Self::Tq { group } => matches!(group, 64 | 128 | 256),
+            Self::Tc { bits, group } => matches!(bits, 2 | 3) && matches!(group, 64 | 128),
         }
     }
 }
@@ -2828,6 +2906,7 @@ mod tests {
                 let layout = mcf::tq_payload_layout_for(&shape, dtype).expect("tq layout");
                 (dtype, payload, layout.data_off as usize)
             }
+            TableFormat::Tc { .. } => unreachable!("tc* has its own RHT-64 parity suite"),
         };
         let bpr = cols.div_ceil(32);
         let data_bytes = format.data_bytes(rows, bpr).expect("data bytes");
@@ -2858,6 +2937,7 @@ mod tests {
                 }
                 seen.iter().all(|&s| s)
             }
+            TableFormat::Tc { .. } => unreachable!("tc* has its own RHT-64 parity suite"),
         };
         let built = mantle_kernels::gemm::quant::build_quant_cache(
             &mantle_kernels::gemm::quant::QuantMat {
@@ -4110,6 +4190,205 @@ mod tests {
                         "r1={r1} n={n} cols={cols} t={t} r={r}: {} vs {want1}",
                         got1[t * r1 + r]
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tc_decode_and_batch_match_spatial_reference_with_discrimination() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let mut rng = 0x7c23_9a11_4455_6677u64;
+        let mut next = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng >> 32) as f32 / (u32::MAX as f32) - 0.5) * 2.0
+        };
+        let rel_l2 = |a: &[f32], b: &[f32]| -> f64 {
+            let num: f64 = a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| {
+                    let d = f64::from(*x) - f64::from(*y);
+                    d * d
+                })
+                .sum::<f64>()
+                .sqrt();
+            let den: f64 = b
+                .iter()
+                .map(|y| f64::from(*y) * f64::from(*y))
+                .sum::<f64>()
+                .sqrt();
+            num / den.max(1e-12)
+        };
+
+        for (rows, cols, n) in [(37usize, 192usize, 19usize), (19, 96, 5)] {
+            let bpr = cols.div_ceil(32);
+            let w_src: Vec<f32> = (0..rows * cols).map(|_| next()).collect();
+            let x: Vec<f32> = (0..n * cols).map(|_| next()).collect();
+            let x_wrong: Vec<f32> = (0..n * cols).map(|_| next()).collect();
+            let d_x = cuda.alloc_from(&x).expect("d_x");
+            let d_x0 = cuda.alloc_from(&x[..cols]).expect("d_x0");
+
+            for format in [
+                TableFormat::Tc { bits: 2, group: 64 },
+                TableFormat::Tc {
+                    bits: 2,
+                    group: 128,
+                },
+                TableFormat::Tc { bits: 3, group: 64 },
+                TableFormat::Tc {
+                    bits: 3,
+                    group: 128,
+                },
+            ] {
+                let TableFormat::Tc { bits, group } = format else {
+                    unreachable!();
+                };
+                let (dtype, payload) =
+                    mcf::encode_tc_tensor(&w_src, rows, cols, u32::from(bits), group as u32)
+                        .expect("encode tc");
+                let layout = mcf::tc_payload_layout_for(&[rows as u64, cols as u64], dtype)
+                    .expect("tc layout");
+                let data_off = layout.data_off as usize;
+                let data_bytes = layout.data_bytes as usize;
+                let scale_bytes = layout.scale_bytes as usize;
+
+                let d_q = upload_u8(&cuda, &payload[data_off..data_off + data_bytes]);
+                let d_scales = cuda.alloc_f16(scale_bytes / 2).expect("d_scales");
+                d_scales
+                    .upload_bytes(&cuda, &payload[..scale_bytes])
+                    .expect("upload scales");
+
+                // Host spatial reference via mcf::decode_tc_row.
+                let mut decoded = vec![0.0f32; rows * cols];
+                for r in 0..rows {
+                    mcf::decode_tc_row(
+                        &payload,
+                        &layout,
+                        r,
+                        cols,
+                        &mut decoded[r * cols..(r + 1) * cols],
+                    )
+                    .expect("decode tc row");
+                }
+                let mut want_batch = vec![0.0f32; n * rows];
+                let mut wrong_batch = vec![0.0f32; n * rows];
+                for t in 0..n {
+                    for r in 0..rows {
+                        let mut acc = 0.0f32;
+                        let mut wacc = 0.0f32;
+                        for c in 0..cols {
+                            acc += decoded[r * cols + c] * x[t * cols + c];
+                            wacc += decoded[r * cols + c] * x_wrong[t * cols + c];
+                        }
+                        want_batch[t * rows + r] = acc;
+                        wrong_batch[t * rows + r] = wacc;
+                    }
+                }
+                let want0 = &want_batch[..rows];
+                let wrong0 = &wrong_batch[..rows];
+
+                // 1. Exact f32 decode (`quant_matvec_table`).
+                let mut d_y0 = cuda.alloc_f32(rows).expect("d_y0");
+                quant_matvec_table(
+                    &cuda, &d_q, &d_scales, format, &d_x0, &mut d_y0, rows, bpr, cols,
+                )
+                .expect("quant_matvec_table");
+                let got_exact = download(&cuda, &d_y0, rows);
+                let rel_exact = rel_l2(&got_exact, want0);
+                let wrong_exact = rel_l2(&got_exact, wrong0);
+                assert!(
+                    rel_exact < 1e-5,
+                    "{dtype} ({rows}x{cols}) exact rel={rel_exact:.3e} wrong={wrong_exact:.3e}"
+                );
+                assert!(
+                    wrong_exact > 0.5,
+                    "{dtype} exact discrimination {wrong_exact:.3e}"
+                );
+
+                // 2. Fast DP4A decode (`quant_decode_quantize_x_rht64` + `quant_decode_table_dp4a_multi`).
+                let mut d_xq = cuda.alloc_i8(bpr * 32).expect("d_xq");
+                let mut d_xs = cuda.alloc_f32(bpr).expect("d_xs");
+                quant_decode_quantize_x_rht64(&cuda, &mut d_xq, &mut d_xs, &d_x0, cols, bpr)
+                    .expect("quantize rht64");
+                quant_decode_table_dp4a_multi(
+                    &cuda,
+                    &mut [QuantTableSegment {
+                        q: &d_q,
+                        scales: &d_scales,
+                        format,
+                        y: &mut d_y0,
+                        rows,
+                    }],
+                    &d_xq,
+                    &d_xs,
+                    cols,
+                    bpr,
+                )
+                .expect("table dp4a");
+                let got_dp4a = download(&cuda, &d_y0, rows);
+                let rel_dp4a = rel_l2(&got_dp4a, want0);
+                let wrong_dp4a = rel_l2(&got_dp4a, wrong0);
+                assert!(
+                    rel_dp4a < 2e-2,
+                    "{dtype} ({rows}x{cols}) dp4a rel={rel_dp4a:.3e} wrong={wrong_dp4a:.3e}"
+                );
+                assert!(
+                    wrong_dp4a > 0.5,
+                    "{dtype} dp4a discrimination {wrong_dp4a:.3e}"
+                );
+
+                // 3. F32 batched prefill (`quant_matvec_table_batch`).
+                let mut d_yb = cuda.alloc_f32(n * rows).expect("d_yb");
+                quant_matvec_table_batch(
+                    &cuda, &d_q, &d_scales, format, &d_x, &mut d_yb, rows, n, cols, bpr,
+                )
+                .expect("table batch f32");
+                let got_batch = download(&cuda, &d_yb, n * rows);
+                let rel_batch = rel_l2(&got_batch, &want_batch);
+                let wrong_batch_r = rel_l2(&got_batch, &wrong_batch);
+                assert!(
+                    rel_batch < 1e-5,
+                    "{dtype} ({rows}x{n}x{cols}) batch_f32 rel={rel_batch:.3e} wrong={wrong_batch_r:.3e}"
+                );
+                assert!(wrong_batch_r > 0.5);
+
+                // 4. Tensor-core MMA batch (1-term and 2-term hi/lo) when supported.
+                if quant_batch_mma_supported(&cuda) {
+                    let mut b_xq = cuda.alloc_i8(n * bpr * 32).expect("b_xq");
+                    let mut b_xsc = cuda.alloc_f32(n * bpr).expect("b_xsc");
+                    let mut b_xq2 = cuda.alloc_i8(n * bpr * 32).expect("b_xq2");
+                    let mut b_xsc2 = cuda.alloc_f32(n * bpr).expect("b_xsc2");
+                    quant_matvec_table_batch_mma_hilo(
+                        &cuda,
+                        &d_q,
+                        &d_scales,
+                        format,
+                        &d_x,
+                        &mut b_xq,
+                        &mut b_xsc,
+                        Some(&mut b_xq2),
+                        Some(&mut b_xsc2),
+                        &mut d_yb,
+                        rows,
+                        n,
+                        cols,
+                        bpr,
+                    )
+                    .expect("table batch mma hilo");
+                    let got_mma = download(&cuda, &d_yb, n * rows);
+                    let rel_mma = rel_l2(&got_mma, &want_batch);
+                    let wrong_mma = rel_l2(&got_mma, &wrong_batch);
+                    println!(
+                        "cuda {dtype} ({rows}x{n}x{cols}): exact={rel_exact:.2e} dp4a={rel_dp4a:.2e} batch={rel_batch:.2e} mma_hilo={rel_mma:.2e} wrong_x={wrong_mma:.2e}"
+                    );
+                    assert!(
+                        rel_mma < 1e-3,
+                        "{dtype} ({rows}x{n}x{cols}) mma_hilo rel={rel_mma:.3e}"
+                    );
+                    assert!(wrong_mma > 0.5);
                 }
             }
         }

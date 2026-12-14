@@ -238,6 +238,39 @@ __global__ void quant_decode_quantize_x_kernel(const float *__restrict__ x,
                     xs + static_cast<size_t>(row) * blocks_per_row, blk);
 }
 
+// Block-64 forward RHT (`H_64 * D`) followed by per-32-block int8 activation
+// quantization for `tc2`/`tc3` matvecs. Each warp transforms one 64-element
+// chunk in registers with zero shared memory and writes two 32-element blocks.
+// Any trailing partial chunk (`cols % 64 != 0`) stays in spatial coordinates,
+// matching `mcf::rht64_forward_slice_in_place`.
+__global__ void quant_decode_quantize_x_rht64_kernel(
+    const float *__restrict__ x, int8_t *__restrict__ xq,
+    float *__restrict__ xs, int cols, int blocks_per_row) {
+  const int b64 = blockIdx.x;
+  const int row = blockIdx.y;
+  const int b0 = b64 * 2;
+  if (b0 >= blocks_per_row)
+    return;
+  const int b1 = b0 + 1;
+  const int lane = threadIdx.x;
+  const int c0 = b0 * QD_BLOCK + lane;
+  const int c1 = b1 * QD_BLOCK + lane;
+  const int valid0 = c0 < cols;
+  const int valid1 = (b1 < blocks_per_row) && (c1 < cols);
+  const float *xrow = x + static_cast<size_t>(row) * cols;
+  float v0 = valid0 ? __ldg(xrow + c0) : 0.0f;
+  float v1 = valid1 ? __ldg(xrow + c1) : 0.0f;
+  if (b0 * QD_BLOCK + 64 <= cols) {
+    rht64_warp_forward(v0, v1, lane);
+  }
+  int8_t *xq_row = xq + static_cast<size_t>(row) * blocks_per_row * QD_BLOCK;
+  float *xs_row = xs + static_cast<size_t>(row) * blocks_per_row;
+  qd_quantize_block(v0, valid0, lane, xq_row, xs_row, b0);
+  if (b1 < blocks_per_row) {
+    qd_quantize_block(v1, valid1, lane, xq_row, xs_row, b1);
+  }
+}
+
 // Fast raw-K4 decode matvec using pre-quantized int8 activations and `__dp4a`.
 //
 // Two lanes cover each 32-element K4 block (16 nibbles = 8 weight bytes per
@@ -533,6 +566,7 @@ __global__ void quant_decode_k4_dp4a_multi_split_kernel(
 // `blk`, and the weight of element `e` of block `blk` for the ragged tail.
 struct Nq4Format {
   static constexpr bool kIsNq4 = true;
+  static constexpr bool kWantsRht64 = false;
   static __device__ __forceinline__ size_t row_bytes(int blocks_per_row) {
     return static_cast<size_t>(blocks_per_row) * 16;
   }
@@ -610,6 +644,7 @@ struct Nq4Format {
 
 struct TqFormat {
   static constexpr bool kIsNq4 = false;
+  static constexpr bool kWantsRht64 = false;
   static __device__ __forceinline__ size_t row_bytes(int blocks_per_row) {
     return static_cast<size_t>((blocks_per_row + 7) >> 3) * TQ_SUPER_BYTES;
   }
@@ -666,6 +701,80 @@ struct TqFormat {
   static __device__ __forceinline__ int weight1(const uint8_t *__restrict__ wrow,
                                                 int blk, int e) {
     return tq_weight1(wrow + (blk >> 3) * TQ_SUPER_BYTES, ((blk & 7) << 5) + e);
+  }
+};
+
+template <int kBits> struct TcFormat {
+  static constexpr bool kIsNq4 = false;
+  static constexpr bool kWantsRht64 = true;
+  static constexpr size_t kBlockBytes =
+      (kBits == 2) ? TC2_BLOCK_BYTES : TC3_BLOCK_BYTES;
+  static __device__ __forceinline__ size_t row_bytes(int blocks_per_row) {
+    return static_cast<size_t>((blocks_per_row + 1) >> 1) * kBlockBytes;
+  }
+  static __device__ __forceinline__ uint4 half16(const uint8_t *__restrict__ wrow,
+                                                 int blk, int half) {
+    const uint8_t *bptr = wrow + static_cast<size_t>(blk >> 1) * kBlockBytes;
+    const int q16 = ((blk & 1) << 1) | half;
+    if constexpr (kBits == 2)
+      return tc2_weights16(bptr, q16);
+    else
+      return tc3_weights16(bptr, q16);
+  }
+  template <int kRows>
+  static __device__ __forceinline__ void accum_rows_half16(
+      const uint8_t *__restrict__ wbase, size_t row_bytes,
+      const uint16_t *__restrict__ sbase, int groups_per_row, int row0,
+      int rows, int blk, int half, int gidx, const uint4 x, float xs_val,
+      float acc[kRows]) {
+#pragma unroll
+    for (int r = 0; r < kRows; r++) {
+      if (row0 + r >= rows)
+        break;
+      const uint8_t *wrow = wbase + static_cast<size_t>(r) * row_bytes;
+      const uint4 w = half16(wrow, blk, half);
+      const float sc =
+          table_bf16_to_f32(
+              __ldg(sbase + static_cast<size_t>(r) * groups_per_row + gidx)) *
+          xs_val;
+      acc[r] = fmaf(sc, static_cast<float>(qd_dot16(w, x)), acc[r]);
+    }
+  }
+  template <int kRows>
+  static __device__ __forceinline__ void accum_rows_full32(
+      const uint8_t *__restrict__ wbase, size_t row_bytes,
+      const uint16_t *__restrict__ sbase, int groups_per_row, int row0,
+      int rows, int blk, int gidx, const int8_t *__restrict__ xblk, float xs_w,
+      float acc[kRows]) {
+    const size_t blk_off = static_cast<size_t>(blk >> 1) * kBlockBytes;
+    const int q0 = (blk & 1) << 1;
+#pragma unroll 1
+    for (int half = 0; half < 2; half++) {
+      const uint4 x = *reinterpret_cast<const uint4 *>(xblk + half * 16);
+#pragma unroll
+      for (int r = 0; r < kRows; r++) {
+        if (row0 + r >= rows)
+          break;
+        const uint8_t *bptr =
+            wbase + static_cast<size_t>(r) * row_bytes + blk_off;
+        const uint4 w = (kBits == 2) ? tc2_weights16(bptr, q0 + half)
+                                     : tc3_weights16(bptr, q0 + half);
+        const float sc =
+            table_bf16_to_f32(
+                __ldg(sbase + static_cast<size_t>(r) * groups_per_row + gidx)) *
+            xs_w;
+        acc[r] = fmaf(sc, static_cast<float>(qd_dot16(w, x)), acc[r]);
+      }
+    }
+  }
+  static __device__ __forceinline__ int weight1(const uint8_t *__restrict__ wrow,
+                                                int blk, int e) {
+    const uint8_t *bptr = wrow + static_cast<size_t>(blk >> 1) * kBlockBytes;
+    const int idx = ((blk & 1) << 5) + e;
+    if constexpr (kBits == 2)
+      return tc2_weight1(bptr, idx);
+    else
+      return tc3_weight1(bptr, idx);
   }
 };
 
@@ -795,11 +904,24 @@ __global__ void quant_decode_table_dp4a_kernel(QuantDecodeTableSegArray sa,
   float sum = 0.0f;
   if (active) {
     const QuantDecodeTableSeg &s = sa.seg[seg];
-    sum = s.format == TABLE_TQ
-              ? qd_table_row_dot<TqFormat>(s, lrow, xq, xs, blocksPerRow, cols,
-                                           lane, warp_in_row, W)
-              : qd_table_row_dot<Nq4Format>(s, lrow, xq, xs, blocksPerRow, cols,
+    switch (s.format) {
+      case TABLE_TQ:
+        sum = qd_table_row_dot<TqFormat>(s, lrow, xq, xs, blocksPerRow, cols,
+                                         lane, warp_in_row, W);
+        break;
+      case TABLE_TC2:
+        sum = qd_table_row_dot<TcFormat<2>>(s, lrow, xq, xs, blocksPerRow, cols,
                                             lane, warp_in_row, W);
+        break;
+      case TABLE_TC3:
+        sum = qd_table_row_dot<TcFormat<3>>(s, lrow, xq, xs, blocksPerRow, cols,
+                                            lane, warp_in_row, W);
+        break;
+      default:
+        sum = qd_table_row_dot<Nq4Format>(s, lrow, xq, xs, blocksPerRow, cols,
+                                          lane, warp_in_row, W);
+        break;
+    }
   }
   const float total = qd_reduce_row_split<W>(sum, lane, warp);
   if (active && warp_in_row == 0 && lane == 0)
@@ -822,15 +944,44 @@ __global__ void quant_matvec_table_exact_kernel(
   const uint8_t *qrow = q + static_cast<size_t>(row) * Format::row_bytes(blocks_per_row);
   const uint16_t *srow = scales + static_cast<size_t>(row) * groups_per_row;
   float sum = 0.0f;
-  for (int b = 0; b < blocks_per_row; b++) {
-    const int c = b * 32 + lane;
-    if (c >= cols)
-      break;
-    const float s = table_bf16_to_f32(__ldg(srow + (b >> gshift)));
-    if (s == 0.0f)
-      continue;
-    const int qv = Format::weight1(qrow, b, lane);
-    sum = fmaf(s * static_cast<float>(qv), __ldg(x + c), sum);
+  if constexpr (Format::kWantsRht64) {
+    const int blocks64 = (blocks_per_row + 1) >> 1;
+    for (int b64 = 0; b64 < blocks64; b64++) {
+      const int b0 = b64 << 1;
+      const int b1 = b0 + 1;
+      const int c0 = b0 * 32 + lane;
+      const int c1 = b1 * 32 + lane;
+      float v0 = (c0 < cols) ? __ldg(x + c0) : 0.0f;
+      float v1 = (b1 < blocks_per_row && c1 < cols) ? __ldg(x + c1) : 0.0f;
+      if (b0 * 32 + 64 <= cols) {
+        rht64_warp_forward(v0, v1, lane);
+      }
+      if (c0 < cols) {
+        const float s0 = table_bf16_to_f32(__ldg(srow + (b0 >> gshift)));
+        if (s0 != 0.0f) {
+          const int q0 = Format::weight1(qrow, b0, lane);
+          sum = fmaf(s0 * static_cast<float>(q0), v0, sum);
+        }
+      }
+      if (b1 < blocks_per_row && c1 < cols) {
+        const float s1 = table_bf16_to_f32(__ldg(srow + (b1 >> gshift)));
+        if (s1 != 0.0f) {
+          const int q1 = Format::weight1(qrow, b1, lane);
+          sum = fmaf(s1 * static_cast<float>(q1), v1, sum);
+        }
+      }
+    }
+  } else {
+    for (int b = 0; b < blocks_per_row; b++) {
+      const int c = b * 32 + lane;
+      if (c >= cols)
+        break;
+      const float s = table_bf16_to_f32(__ldg(srow + (b >> gshift)));
+      if (s == 0.0f)
+        continue;
+      const int qv = Format::weight1(qrow, b, lane);
+      sum = fmaf(s * static_cast<float>(qv), __ldg(x + c), sum);
+    }
   }
   const float total = qd_warp_reduce_sum(sum);
   if (lane == 0)
@@ -863,6 +1014,33 @@ int mantleCudaQuantDecodeQuantizeX(const float *x, int8_t *xq, float *xs,
                                    cudaStream_t stream) {
   return mantleCudaQuantDecodeQuantizeXBatch(x, xq, xs, 1, cols, blocksPerRow,
                                              stream);
+}
+
+// Applies block-64 forward RHT (`H_64 * D`) and quantizes `nRows` rows of `x`
+// [nRows, cols] into int8 blocks with one f32 scale per 32 elements.
+int mantleCudaQuantDecodeQuantizeXRht64Batch(const float *x, int8_t *xq,
+                                             float *xs, int nRows, int cols,
+                                             int blocksPerRow,
+                                             cudaStream_t stream) {
+  if (nRows <= 0)
+    return cudaSuccess;
+  if (!x || !xq || !xs || cols <= 0 || blocksPerRow <= 0 || nRows > 65535)
+    return cudaErrorInvalidValue;
+  if (static_cast<size_t>(blocksPerRow) * QD_BLOCK < static_cast<size_t>(cols))
+    return cudaErrorInvalidValue;
+  const int blocks64 = (blocksPerRow + 1) >> 1;
+  const dim3 grid(static_cast<unsigned>(blocks64),
+                  static_cast<unsigned>(nRows));
+  quant_decode_quantize_x_rht64_kernel<<<grid, QD_WARP, 0, stream>>>(
+      x, xq, xs, cols, blocksPerRow);
+  return (int)cudaGetLastError();
+}
+
+int mantleCudaQuantDecodeQuantizeXRht64(const float *x, int8_t *xq, float *xs,
+                                        int cols, int blocksPerRow,
+                                        cudaStream_t stream) {
+  return mantleCudaQuantDecodeQuantizeXRht64Batch(x, xq, xs, 1, cols,
+                                                  blocksPerRow, stream);
 }
 
 int mantleCudaQuantDecodeDp4a(const int8_t *q, const float *scales,
@@ -1058,12 +1236,24 @@ int mantleCudaQuantMatVecTableF32(const uint8_t *q, const uint16_t *scales,
       (static_cast<size_t>(rows) + QD_ROWS_PER_BLOCK - 1) / QD_ROWS_PER_BLOCK);
   const int groupsPerRow = (cols + group - 1) / group;
   const int gshift = __builtin_ctz(group >> 5);
-  if (format == TABLE_TQ)
-    quant_matvec_table_exact_kernel<TqFormat><<<grid, threads, 0, stream>>>(
-        q, scales, x, y, rows, blocksPerRow, cols, groupsPerRow, gshift);
-  else
-    quant_matvec_table_exact_kernel<Nq4Format><<<grid, threads, 0, stream>>>(
-        q, scales, x, y, rows, blocksPerRow, cols, groupsPerRow, gshift);
+  switch (format) {
+    case TABLE_TQ:
+      quant_matvec_table_exact_kernel<TqFormat><<<grid, threads, 0, stream>>>(
+          q, scales, x, y, rows, blocksPerRow, cols, groupsPerRow, gshift);
+      break;
+    case TABLE_TC2:
+      quant_matvec_table_exact_kernel<TcFormat<2>><<<grid, threads, 0, stream>>>(
+          q, scales, x, y, rows, blocksPerRow, cols, groupsPerRow, gshift);
+      break;
+    case TABLE_TC3:
+      quant_matvec_table_exact_kernel<TcFormat<3>><<<grid, threads, 0, stream>>>(
+          q, scales, x, y, rows, blocksPerRow, cols, groupsPerRow, gshift);
+      break;
+    default:
+      quant_matvec_table_exact_kernel<Nq4Format><<<grid, threads, 0, stream>>>(
+          q, scales, x, y, rows, blocksPerRow, cols, groupsPerRow, gshift);
+      break;
+  }
   return (int)cudaGetLastError();
 }
 
@@ -1208,11 +1398,13 @@ __device__ __forceinline__ void qd_table_rows_dot_halfwarp_accum(
 }
 
 // Format specialization mode for table MoE kernels (`formatHint`:
-// `0 = Nq4, 1 = Tq, other = Mixed/Dynamic`).
+// `0 = Nq4, 1 = Tq, 2 = Tc2, 3 = Tc3, other = Mixed/Dynamic`).
 enum TableFmtMode {
   TABLE_FMT_DYNAMIC = 0,
   TABLE_FMT_NQ4 = 1,
   TABLE_FMT_TQ = 2,
+  TABLE_FMT_TC2 = 3,
+  TABLE_FMT_TC3 = 4,
 };
 
 static inline int qd_format_hint_to_mode(int formatHint) {
@@ -1220,6 +1412,10 @@ static inline int qd_format_hint_to_mode(int formatHint) {
     return TABLE_FMT_NQ4;
   if (formatHint == TABLE_TQ)
     return TABLE_FMT_TQ;
+  if (formatHint == TABLE_TC2)
+    return TABLE_FMT_TC2;
+  if (formatHint == TABLE_TC3)
+    return TABLE_FMT_TC3;
   return TABLE_FMT_DYNAMIC;
 }
 
@@ -1237,8 +1433,24 @@ __device__ __forceinline__ void qd_table_rows_dot_dispatch(
     qd_table_rows_dot_accum<TqFormat, kRows, kScaleByWeight>(
         qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, lane,
         weight, acc);
+  } else if constexpr (FmtMode == TABLE_FMT_TC2) {
+    qd_table_rows_dot_accum<TcFormat<2>, kRows, kScaleByWeight>(
+        qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, lane,
+        weight, acc);
+  } else if constexpr (FmtMode == TABLE_FMT_TC3) {
+    qd_table_rows_dot_accum<TcFormat<3>, kRows, kScaleByWeight>(
+        qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, lane,
+        weight, acc);
   } else if (d.format == TABLE_TQ) {
     qd_table_rows_dot_accum<TqFormat, kRows, kScaleByWeight>(
+        qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, lane,
+        weight, acc);
+  } else if (d.format == TABLE_TC2) {
+    qd_table_rows_dot_accum<TcFormat<2>, kRows, kScaleByWeight>(
+        qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, lane,
+        weight, acc);
+  } else if (d.format == TABLE_TC3) {
+    qd_table_rows_dot_accum<TcFormat<3>, kRows, kScaleByWeight>(
         qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, lane,
         weight, acc);
   } else {
@@ -1262,8 +1474,24 @@ __device__ __forceinline__ void qd_table_rows_dot_halfwarp_dispatch(
     qd_table_rows_dot_halfwarp_accum<TqFormat, kRows>(
         qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, subLane,
         weight, acc);
+  } else if constexpr (FmtMode == TABLE_FMT_TC2) {
+    qd_table_rows_dot_halfwarp_accum<TcFormat<2>, kRows>(
+        qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, subLane,
+        weight, acc);
+  } else if constexpr (FmtMode == TABLE_FMT_TC3) {
+    qd_table_rows_dot_halfwarp_accum<TcFormat<3>, kRows>(
+        qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, subLane,
+        weight, acc);
   } else if (d.format == TABLE_TQ) {
     qd_table_rows_dot_halfwarp_accum<TqFormat, kRows>(
+        qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, subLane,
+        weight, acc);
+  } else if (d.format == TABLE_TC2) {
+    qd_table_rows_dot_halfwarp_accum<TcFormat<2>, kRows>(
+        qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, subLane,
+        weight, acc);
+  } else if (d.format == TABLE_TC3) {
+    qd_table_rows_dot_halfwarp_accum<TcFormat<3>, kRows>(
         qBase, scalesBase, d, row0, rows, xq, xs, blocks_per_row, cols, subLane,
         weight, acc);
   } else {
@@ -1464,6 +1692,53 @@ __global__ void moe_act_quantize_kernel(const float *__restrict__ gateUp,
                     actXs + static_cast<size_t>(slot) * blocksPerRow, blk);
 }
 
+// Block-64 RHT variant of `moe_act_quantize_kernel` for `tc2`/`tc3` down
+// projections: computes SwiGLU, applies `rht64_warp_forward` in registers on
+// each full 64-element pair of blocks, and quantizes directly to int8 blocks.
+__global__ void moe_act_quantize_rht64_kernel(
+    const float *__restrict__ gateUp, int8_t *__restrict__ actXq,
+    float *__restrict__ actXs, int width, int blocksPerRow, int topK,
+    int layout, int actMode, float gateCap, float upCap) {
+  const int b64 = blockIdx.x;
+  const int slot = blockIdx.y;
+  const int b0 = b64 * 2;
+  if (b0 >= blocksPerRow || slot >= topK)
+    return;
+  const int b1 = b0 + 1;
+  const int lane = threadIdx.x;
+  const int c0 = b0 * QD_BLOCK + lane;
+  const int c1 = b1 * QD_BLOCK + lane;
+  const int valid0 = c0 < width;
+  const int valid1 = (b1 < blocksPerRow) && (c1 < width);
+  const size_t slotBase =
+      static_cast<size_t>(slot) * static_cast<size_t>(width) * 2;
+  float v0 = 0.0f;
+  if (valid0) {
+    const float g = (layout == 1) ? __ldg(gateUp + slotBase + 2 * c0)
+                                  : __ldg(gateUp + slotBase + c0);
+    const float u = (layout == 1) ? __ldg(gateUp + slotBase + 2 * c0 + 1)
+                                  : __ldg(gateUp + slotBase + width + c0);
+    v0 = qd_swiglu_value(g, u, actMode, gateCap, upCap);
+  }
+  float v1 = 0.0f;
+  if (valid1) {
+    const float g = (layout == 1) ? __ldg(gateUp + slotBase + 2 * c1)
+                                  : __ldg(gateUp + slotBase + c1);
+    const float u = (layout == 1) ? __ldg(gateUp + slotBase + 2 * c1 + 1)
+                                  : __ldg(gateUp + slotBase + width + c1);
+    v1 = qd_swiglu_value(g, u, actMode, gateCap, upCap);
+  }
+  if (b0 * QD_BLOCK + 64 <= width) {
+    rht64_warp_forward(v0, v1, lane);
+  }
+  int8_t *xq_slot = actXq + static_cast<size_t>(slot) * blocksPerRow * QD_BLOCK;
+  float *xs_slot = actXs + static_cast<size_t>(slot) * blocksPerRow;
+  qd_quantize_block(v0, valid0, lane, xq_slot, xs_slot, b0);
+  if (b1 < blocksPerRow) {
+    qd_quantize_block(v1, valid1, lane, xq_slot, xs_slot, b1);
+  }
+}
+
 // Down projection + weighted slot reduction in deterministic order with zero
 // host synchronization or atomics. Accumulates weighted per-lane contributions
 // across all slots and reduces once per output row at the end. When
@@ -1608,6 +1883,10 @@ __global__ void moe_table_down_accum_dp4a_kernel(
         return FN<TABLE_FMT_NQ4>(__VA_ARGS__);                                 \
       case TABLE_FMT_TQ:                                                       \
         return FN<TABLE_FMT_TQ>(__VA_ARGS__);                                  \
+      case TABLE_FMT_TC2:                                                      \
+        return FN<TABLE_FMT_TC2>(__VA_ARGS__);                                 \
+      case TABLE_FMT_TC3:                                                      \
+        return FN<TABLE_FMT_TC3>(__VA_ARGS__);                                 \
       default:                                                                 \
         return FN<TABLE_FMT_DYNAMIC>(__VA_ARGS__);                             \
     }                                                                          \
@@ -1878,6 +2157,29 @@ int mantleCudaMoeActQuantize(const float *gateUp, int8_t *actXq, float *actXs,
   return (int)cudaGetLastError();
 }
 
+int mantleCudaMoeActQuantizeRht64(const float *gateUp, int8_t *actXq,
+                                  float *actXs, int width, int blocksPerRow,
+                                  int topK, int layout, int actMode,
+                                  float gateCap, float upCap,
+                                  cudaStream_t stream) {
+  if (!gateUp || !actXq || !actXs || width <= 0 || blocksPerRow <= 0 ||
+      topK <= 0)
+    return cudaErrorInvalidValue;
+  if (static_cast<size_t>(blocksPerRow) * QD_BLOCK < static_cast<size_t>(width))
+    return cudaErrorInvalidValue;
+  if ((layout != 0 && layout != 1) || (actMode != 0 && actMode != 1))
+    return cudaErrorInvalidValue;
+  if (actMode == 1 && (!(gateCap > 0.0f) || !(upCap > 0.0f)))
+    return cudaErrorInvalidValue;
+  const int blocks64 = (blocksPerRow + 1) >> 1;
+  const dim3 grid(static_cast<unsigned>(blocks64),
+                  static_cast<unsigned>(topK));
+  moe_act_quantize_rht64_kernel<<<grid, QD_WARP, 0, stream>>>(
+      gateUp, actXq, actXs, width, blocksPerRow, topK, layout, actMode, gateCap,
+      upCap);
+  return (int)cudaGetLastError();
+}
+
 int mantleCudaMoeTableDownAccumDp4a(
     const uint8_t *qDown, const uint16_t *scalesDown,
     const QuantTableExpertDesc *descDown, const int *expertIds,
@@ -2038,14 +2340,27 @@ __global__ void moe_table_grouped_dp4a_kernel(
   const int localRow = useUp ? (outRow - rows) : outRow;
 
   float sum[TILE_M];
-  if (d.format == TABLE_TQ) {
-    qd_table_row_dot_tile<TqFormat, TILE_M>(
-        qBase, scalesBase, d, localRow, xq, xs, sXqOff, sXsOff, m, blocksPerRow,
-        cols, lane, sum);
-  } else {
-    qd_table_row_dot_tile<Nq4Format, TILE_M>(
-        qBase, scalesBase, d, localRow, xq, xs, sXqOff, sXsOff, m, blocksPerRow,
-        cols, lane, sum);
+  switch (d.format) {
+    case TABLE_TQ:
+      qd_table_row_dot_tile<TqFormat, TILE_M>(
+          qBase, scalesBase, d, localRow, xq, xs, sXqOff, sXsOff, m,
+          blocksPerRow, cols, lane, sum);
+      break;
+    case TABLE_TC2:
+      qd_table_row_dot_tile<TcFormat<2>, TILE_M>(
+          qBase, scalesBase, d, localRow, xq, xs, sXqOff, sXsOff, m,
+          blocksPerRow, cols, lane, sum);
+      break;
+    case TABLE_TC3:
+      qd_table_row_dot_tile<TcFormat<3>, TILE_M>(
+          qBase, scalesBase, d, localRow, xq, xs, sXqOff, sXsOff, m,
+          blocksPerRow, cols, lane, sum);
+      break;
+    default:
+      qd_table_row_dot_tile<Nq4Format, TILE_M>(
+          qBase, scalesBase, d, localRow, xq, xs, sXqOff, sXsOff, m,
+          blocksPerRow, cols, lane, sum);
+      break;
   }
 
 #pragma unroll

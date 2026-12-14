@@ -52,6 +52,7 @@ mod reader;
 mod safetensors;
 mod section;
 mod sign;
+mod tc;
 mod tensor_index;
 mod tq;
 mod uq;
@@ -128,6 +129,13 @@ pub use sign::{
     generate_keypair, parse_public_key, parse_secret_key, read_embedded_signature,
     sign_container_file, sign_subject, verify_signature_bundle, write_public_key_file,
     write_secret_key_file,
+};
+pub use tc::{
+    TC_BLOCK_SIZE, TC_LUT_I8, TC_LUT_SIZE, TC_RHT_SIGNS, TCPayloadLayout, apply_rht64_signs,
+    decode_tc_block_codes, decode_tc_row, encode_tc_tensor, encode_tc_tensor_calibrated,
+    encode_tc_tensor_weighted, fwht64_in_place, is_tc_dtype, rht64_forward_in_place,
+    rht64_forward_slice_in_place, rht64_inverse_in_place, tc_block_bytes, tc_dtype, tc_name,
+    tc_params, tc_payload_layout_for, transform_hessian_fwht64,
 };
 pub use tensor_index::{
     MAX_TENSOR_RANK, TENSOR_INDEX_ENTRY_SIZE, TENSOR_INDEX_FLAG_NAMES_UTF8,

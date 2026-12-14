@@ -176,6 +176,9 @@ fn run_inner(
                         Some(cal) if matches!(method.family, 'n' | 't') => {
                             cal.factor(name, info.shape[1])?
                         }
+                        Some(cal) if method.family == 'c' => {
+                            cal.factor_fwht64(name, info.shape[1])?
+                        }
                         _ => None,
                     };
                     let diag_imp = factor.as_deref().and_then(|f| normalised(f.diag()));

@@ -11,7 +11,8 @@ use crate::ffi;
 use crate::{
     Blas, Cuda, CudaError, DType, DeviceBuffer, GemmShape, TableFormat, check,
     convert_f32_to_bf16_n, dim, moe_router, moe_router_batch, quant_decode_quantize_x,
-    quant_decode_quantize_x_batch, small_bf16_matvec_f32,
+    quant_decode_quantize_x_batch, quant_decode_quantize_x_rht64,
+    quant_decode_quantize_x_rht64_batch, small_bf16_matvec_f32,
 };
 use mantle_engine::RouterScore;
 use mantle_engine::model::Mat;
@@ -1040,6 +1041,7 @@ pub struct TableExpertMatrix {
     rows: usize,
     cols: usize,
     uniform_format: Option<TableFormat>,
+    wants_rht64: bool,
 }
 
 impl TableExpertMatrix {
@@ -1052,11 +1054,22 @@ impl TableExpertMatrix {
         let mut total_q = 0usize;
         let mut total_scales = 0usize;
         let (rows, cols) = (mats[0].rows, mats[0].cols);
+        let mut first_rht64: Option<bool> = None;
         for mat in mats {
             if mat.rows != rows || mat.cols != cols {
                 return Err(CudaError::invalid(OP, "expert matrix shape mismatch"));
             }
             let reg = table_mat_regions(mat)?;
+            if let Some(want) = first_rht64 {
+                if reg.format.wants_rht64() != want {
+                    return Err(CudaError::invalid(
+                        OP,
+                        "cannot mix tc* (RHT-64) and spatial experts in one table pool",
+                    ));
+                }
+            } else {
+                first_rht64 = Some(reg.format.wants_rht64());
+            }
             let q_off = align64(total_q)?;
             total_q = q_off
                 .checked_add(reg.data.len())
@@ -1097,12 +1110,23 @@ impl TableExpertMatrix {
         let mut chunks: Vec<(usize, usize, &[u8], &[u8])> = Vec::with_capacity(mats.len());
         let mut uniform_format: Option<TableFormat> = None;
         let mut mixed_format = false;
+        let mut wants_rht64: Option<bool> = None;
 
         for mat in mats {
             if mat.rows != rows || mat.cols != cols {
                 return Err(CudaError::invalid(OP, "expert matrix shape mismatch"));
             }
             let reg = table_mat_regions(mat)?;
+            if let Some(prev_rht) = wants_rht64 {
+                if reg.format.wants_rht64() != prev_rht {
+                    return Err(CudaError::invalid(
+                        OP,
+                        "cannot mix tc* (RHT-64) and spatial experts in one table pool",
+                    ));
+                }
+            } else {
+                wants_rht64 = Some(reg.format.wants_rht64());
+            }
             match uniform_format {
                 None => uniform_format = Some(reg.format),
                 Some(prev) if prev != reg.format => mixed_format = true,
@@ -1145,6 +1169,7 @@ impl TableExpertMatrix {
             rows,
             cols,
             uniform_format: if mixed_format { None } else { uniform_format },
+            wants_rht64: wants_rht64.unwrap_or(false),
         })
     }
 
@@ -1193,11 +1218,16 @@ impl TableExpertMatrix {
             rows: rows_per_expert,
             cols: reg.cols,
             uniform_format: Some(reg.format),
+            wants_rht64: reg.format.wants_rht64(),
         })
     }
 
     pub(crate) fn format_hint(&self) -> i32 {
         self.uniform_format.map_or(-1, TableFormat::code)
+    }
+
+    pub(crate) fn wants_rht64(&self) -> bool {
+        self.wants_rht64
     }
 
     pub fn experts(&self) -> usize {
@@ -1263,6 +1293,19 @@ impl TableExpertLayout {
                 combine_format_hints(gate.format_hint(), up.format_hint())
             }
             Self::Stacked { gate_up, .. } => gate_up.format_hint(),
+        }
+    }
+
+    pub(crate) fn gate_up_wants_rht64(&self) -> bool {
+        match self {
+            Self::Separate { gate, up, .. } => gate.wants_rht64() || up.wants_rht64(),
+            Self::Stacked { gate_up, .. } => gate_up.wants_rht64(),
+        }
+    }
+
+    pub(crate) fn down_wants_rht64(&self) -> bool {
+        match self {
+            Self::Separate { down, .. } | Self::Stacked { down, .. } => down.wants_rht64(),
         }
     }
 }
@@ -1559,7 +1602,17 @@ pub(crate) fn routed_table_ffn_inner(
     }
 
     let x_bpr = hidden.div_ceil(32);
-    if matches!(pre_quant, TablePreQuant::QuantizeScratch) {
+    let gu_rht64 = experts_layout.gate_up_wants_rht64();
+    if gu_rht64 {
+        quant_decode_quantize_x_rht64(
+            cuda,
+            &mut scratch.x_xq,
+            &mut scratch.x_xs,
+            x,
+            hidden,
+            x_bpr,
+        )?;
+    } else if matches!(pre_quant, TablePreQuant::QuantizeScratch) {
         quant_decode_quantize_x(cuda, &mut scratch.x_xq, &mut scratch.x_xs, x, hidden, x_bpr)?;
     }
     project_router_row(cuda, blas, &mut scratch.logits, router, x, experts, hidden)?;
@@ -1577,24 +1630,28 @@ pub(crate) fn routed_table_ffn_inner(
         &mut scratch.weights,
     )?;
 
-    let (x_xq_ptr, x_xs_ptr) = match pre_quant {
-        TablePreQuant::QuantizeScratch | TablePreQuant::ScratchReady => {
-            (scratch.x_xq.i8_const(OP)?, scratch.x_xs.f32_const(OP)?)
-        }
-        TablePreQuant::External { xq, xs } => {
-            if xq.dtype() != DType::I8 || xq.len() < x_bpr * 32 {
-                return Err(CudaError::invalid(
-                    OP,
-                    format!("external xq must hold at least {} i8 values", x_bpr * 32),
-                ));
+    let (x_xq_ptr, x_xs_ptr) = if gu_rht64 {
+        (scratch.x_xq.i8_const(OP)?, scratch.x_xs.f32_const(OP)?)
+    } else {
+        match pre_quant {
+            TablePreQuant::QuantizeScratch | TablePreQuant::ScratchReady => {
+                (scratch.x_xq.i8_const(OP)?, scratch.x_xs.f32_const(OP)?)
             }
-            if xs.dtype() != DType::F32 || xs.len() < x_bpr {
-                return Err(CudaError::invalid(
-                    OP,
-                    format!("external xs must hold at least {x_bpr} f32 values"),
-                ));
+            TablePreQuant::External { xq, xs } => {
+                if xq.dtype() != DType::I8 || xq.len() < x_bpr * 32 {
+                    return Err(CudaError::invalid(
+                        OP,
+                        format!("external xq must hold at least {} i8 values", x_bpr * 32),
+                    ));
+                }
+                if xs.dtype() != DType::F32 || xs.len() < x_bpr {
+                    return Err(CudaError::invalid(
+                        OP,
+                        format!("external xs must hold at least {x_bpr} f32 values"),
+                    ));
+                }
+                (xq.i8_const(OP)?, xs.f32_const(OP)?)
             }
-            (xq.i8_const(OP)?, xs.f32_const(OP)?)
         }
     };
     routed_table_direct_steps(
@@ -1605,6 +1662,7 @@ pub(crate) fn routed_table_ffn_inner(
         &scratch.weights,
         x_xq_ptr,
         x_xs_ptr,
+        &mut scratch.gate_up,
         &mut scratch.act_xq,
         &mut scratch.act_xs,
         out,
@@ -1627,6 +1685,7 @@ fn routed_table_direct_steps(
     weights: &DeviceBuffer,
     x_xq_ptr: *const i8,
     x_xs_ptr: *const f32,
+    gate_up_buf: &mut DeviceBuffer,
     act_xq: &mut DeviceBuffer,
     act_xs: &mut DeviceBuffer,
     out: &mut DeviceBuffer,
@@ -1652,9 +1711,16 @@ fn routed_table_direct_steps(
     let act_bpr_c = dim(op, "act_bpr", act_bpr)?;
     let (gate_cap, up_cap) = activation.caps();
     let gu_hint = experts_layout.gate_up_format_hint();
+    let down_rht64 = experts_layout.down_wants_rht64();
 
-    let down = match experts_layout {
+    let (down, gu_layout) = match experts_layout {
         TableExpertLayout::Separate { gate, up, down } => {
+            if gate.wants_rht64() != up.wants_rht64() {
+                return Err(CudaError::invalid(
+                    op,
+                    "separate MoE gate and up pools must agree on RHT-64 basis",
+                ));
+            }
             if gate.experts() != experts
                 || up.experts() != experts
                 || gate.rows() != width
@@ -1664,40 +1730,68 @@ fn routed_table_direct_steps(
             {
                 return Err(CudaError::invalid(op, "separate expert shape mismatch"));
             }
-            // SAFETY: descriptors cover `[experts, width, hidden]` and
-            // `act_xq`/`act_xs` hold `n_tokens * top_k` slots on a live stream.
-            check(
-                unsafe {
-                    ffi::mantleCudaMoeTableGateUpActQuantDp4a(
-                        gate.q.u8_const(op)?,
-                        gate.scales.u16_const(op)?,
-                        gate.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
-                        up.q.u8_const(op)?,
-                        up.scales.u16_const(op)?,
-                        up.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
-                        idx_ptr,
-                        x_xq_ptr,
-                        x_xs_ptr,
-                        act_xq.i8_ptr(op)?,
-                        act_xs.f32_ptr(op)?,
-                        width_c,
-                        n_tokens_c,
-                        top_k_c,
-                        experts_c,
-                        hidden_c,
-                        x_bpr_c,
-                        act_bpr_c,
-                        TableGateUpLayout::Halves as i32,
-                        activation.code(),
-                        gate_cap,
-                        up_cap,
-                        gu_hint,
-                        cuda.stream,
-                    )
-                },
-                op,
-            )?;
-            down
+            if down_rht64 {
+                check(
+                    unsafe {
+                        ffi::mantleCudaMoeTableGateUpDp4aBatch(
+                            gate.q.u8_const(op)?,
+                            gate.scales.u16_const(op)?,
+                            gate.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                            up.q.u8_const(op)?,
+                            up.scales.u16_const(op)?,
+                            up.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                            idx_ptr,
+                            x_xq_ptr,
+                            x_xs_ptr,
+                            gate_up_buf.f32_ptr(op)?,
+                            width_c,
+                            n_tokens_c,
+                            top_k_c,
+                            experts_c,
+                            hidden_c,
+                            x_bpr_c,
+                            gu_hint,
+                            cuda.stream,
+                        )
+                    },
+                    op,
+                )?;
+            } else {
+                // SAFETY: descriptors cover `[experts, width, hidden]` and
+                // `act_xq`/`act_xs` hold `n_tokens * top_k` slots on a live stream.
+                check(
+                    unsafe {
+                        ffi::mantleCudaMoeTableGateUpActQuantDp4a(
+                            gate.q.u8_const(op)?,
+                            gate.scales.u16_const(op)?,
+                            gate.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                            up.q.u8_const(op)?,
+                            up.scales.u16_const(op)?,
+                            up.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                            idx_ptr,
+                            x_xq_ptr,
+                            x_xs_ptr,
+                            act_xq.i8_ptr(op)?,
+                            act_xs.f32_ptr(op)?,
+                            width_c,
+                            n_tokens_c,
+                            top_k_c,
+                            experts_c,
+                            hidden_c,
+                            x_bpr_c,
+                            act_bpr_c,
+                            TableGateUpLayout::Halves as i32,
+                            activation.code(),
+                            gate_cap,
+                            up_cap,
+                            gu_hint,
+                            cuda.stream,
+                        )
+                    },
+                    op,
+                )?;
+            }
+            (down, TableGateUpLayout::Halves)
         }
         TableExpertLayout::Stacked {
             gate_up,
@@ -1710,45 +1804,99 @@ fn routed_table_direct_steps(
             {
                 return Err(CudaError::invalid(op, "stacked gate_up shape mismatch"));
             }
-            // SAFETY: descriptors cover `[experts, 2 * width, hidden]` and
-            // `act_xq`/`act_xs` hold `n_tokens * top_k` slots on a live stream.
-            check(
-                unsafe {
-                    ffi::mantleCudaMoeTableGateUpActQuantDp4a(
-                        gate_up.q.u8_const(op)?,
-                        gate_up.scales.u16_const(op)?,
-                        gate_up
-                            .desc
-                            .u8_const(op)?
-                            .cast::<ffi::QuantTableExpertDesc>(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        idx_ptr,
-                        x_xq_ptr,
-                        x_xs_ptr,
-                        act_xq.i8_ptr(op)?,
-                        act_xs.f32_ptr(op)?,
-                        width_c,
-                        n_tokens_c,
-                        top_k_c,
-                        experts_c,
-                        hidden_c,
-                        x_bpr_c,
-                        act_bpr_c,
-                        *layout as i32,
-                        activation.code(),
-                        gate_cap,
-                        up_cap,
-                        gu_hint,
-                        cuda.stream,
-                    )
-                },
-                op,
-            )?;
-            down
+            if down_rht64 {
+                let gu_rows_c = dim(op, "gate_up_rows", 2 * width)?;
+                check(
+                    unsafe {
+                        ffi::mantleCudaMoeTableGateUpDp4aBatch(
+                            gate_up.q.u8_const(op)?,
+                            gate_up.scales.u16_const(op)?,
+                            gate_up
+                                .desc
+                                .u8_const(op)?
+                                .cast::<ffi::QuantTableExpertDesc>(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            idx_ptr,
+                            x_xq_ptr,
+                            x_xs_ptr,
+                            gate_up_buf.f32_ptr(op)?,
+                            gu_rows_c,
+                            n_tokens_c,
+                            top_k_c,
+                            experts_c,
+                            hidden_c,
+                            x_bpr_c,
+                            gu_hint,
+                            cuda.stream,
+                        )
+                    },
+                    op,
+                )?;
+            } else {
+                // SAFETY: descriptors cover `[experts, 2 * width, hidden]` and
+                // `act_xq`/`act_xs` hold `n_tokens * top_k` slots on a live stream.
+                check(
+                    unsafe {
+                        ffi::mantleCudaMoeTableGateUpActQuantDp4a(
+                            gate_up.q.u8_const(op)?,
+                            gate_up.scales.u16_const(op)?,
+                            gate_up
+                                .desc
+                                .u8_const(op)?
+                                .cast::<ffi::QuantTableExpertDesc>(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            idx_ptr,
+                            x_xq_ptr,
+                            x_xs_ptr,
+                            act_xq.i8_ptr(op)?,
+                            act_xs.f32_ptr(op)?,
+                            width_c,
+                            n_tokens_c,
+                            top_k_c,
+                            experts_c,
+                            hidden_c,
+                            x_bpr_c,
+                            act_bpr_c,
+                            *layout as i32,
+                            activation.code(),
+                            gate_cap,
+                            up_cap,
+                            gu_hint,
+                            cuda.stream,
+                        )
+                    },
+                    op,
+                )?;
+            }
+            (down, *layout)
         }
     };
+
+    if down_rht64 {
+        let total_slots_c = dim(op, "total_slots", n_tokens * top_k)?;
+        check(
+            unsafe {
+                ffi::mantleCudaMoeActQuantizeRht64(
+                    gate_up_buf.f32_const(op)?,
+                    act_xq.i8_ptr(op)?,
+                    act_xs.f32_ptr(op)?,
+                    width_c,
+                    act_bpr_c,
+                    total_slots_c,
+                    gu_layout as i32,
+                    activation.code(),
+                    gate_cap,
+                    up_cap,
+                    cuda.stream,
+                )
+            },
+            op,
+        )?;
+    }
 
     if let Some(join) = pending_join {
         join.join()?;
@@ -2354,8 +2502,29 @@ fn routed_table_chunk(
         &mut bufs.weights,
     )?;
 
+    let gu_rht64 = experts_layout.gate_up_wants_rht64();
     if n <= SMALL_BATCH_DIRECT_MAX {
-        quant_decode_quantize_x_batch(cuda, &mut bufs.x_xq, &mut bufs.x_xs, x, n, hidden, x_bpr)?;
+        if gu_rht64 {
+            quant_decode_quantize_x_rht64_batch(
+                cuda,
+                &mut bufs.x_xq,
+                &mut bufs.x_xs,
+                x,
+                n,
+                hidden,
+                x_bpr,
+            )?;
+        } else {
+            quant_decode_quantize_x_batch(
+                cuda,
+                &mut bufs.x_xq,
+                &mut bufs.x_xs,
+                x,
+                n,
+                hidden,
+                x_bpr,
+            )?;
+        }
         return routed_table_direct_steps(
             cuda,
             OP,
@@ -2364,6 +2533,7 @@ fn routed_table_chunk(
             &bufs.weights,
             bufs.x_xq.i8_const(OP)?,
             bufs.x_xs.f32_const(OP)?,
+            &mut bufs.gate_up,
             &mut bufs.act_xq,
             &mut bufs.act_xs,
             out,
@@ -2381,7 +2551,27 @@ fn routed_table_chunk(
 
     if grouped.num_tiles > 0 {
         bufs.plan.upload_i32_prefix(cuda, &host.plan)?;
-        quant_decode_quantize_x_batch(cuda, &mut bufs.x_xq, &mut bufs.x_xs, x, n, hidden, x_bpr)?;
+        if gu_rht64 {
+            quant_decode_quantize_x_rht64_batch(
+                cuda,
+                &mut bufs.x_xq,
+                &mut bufs.x_xs,
+                x,
+                n,
+                hidden,
+                x_bpr,
+            )?;
+        } else {
+            quant_decode_quantize_x_batch(
+                cuda,
+                &mut bufs.x_xq,
+                &mut bufs.x_xs,
+                x,
+                n,
+                hidden,
+                x_bpr,
+            )?;
+        }
         let ptrs = plan_ptrs(&bufs.plan, grouped, OP)?;
 
         let num_tiles_c = dim(OP, "num_tiles", grouped.num_tiles)?;
@@ -2476,21 +2666,38 @@ fn routed_table_chunk(
         let (gate_cap, up_cap) = activation.caps();
         // SAFETY: `gate_up` holds `total_active * 2 * width`, `act_xq` holds
         // `total_active * act_bpr * 32`, and `act_xs` holds `total_active * act_bpr`.
+        let down_rht64 = down.wants_rht64();
         check(
             unsafe {
-                ffi::mantleCudaMoeActQuantize(
-                    bufs.gate_up.f32_const(OP)?,
-                    bufs.act_xq.i8_ptr(OP)?,
-                    bufs.act_xs.f32_ptr(OP)?,
-                    width_c,
-                    act_bpr_c,
-                    active_c,
-                    gu_layout as i32,
-                    activation.code(),
-                    gate_cap,
-                    up_cap,
-                    cuda.stream,
-                )
+                if down_rht64 {
+                    ffi::mantleCudaMoeActQuantizeRht64(
+                        bufs.gate_up.f32_const(OP)?,
+                        bufs.act_xq.i8_ptr(OP)?,
+                        bufs.act_xs.f32_ptr(OP)?,
+                        width_c,
+                        act_bpr_c,
+                        active_c,
+                        gu_layout as i32,
+                        activation.code(),
+                        gate_cap,
+                        up_cap,
+                        cuda.stream,
+                    )
+                } else {
+                    ffi::mantleCudaMoeActQuantize(
+                        bufs.gate_up.f32_const(OP)?,
+                        bufs.act_xq.i8_ptr(OP)?,
+                        bufs.act_xs.f32_ptr(OP)?,
+                        width_c,
+                        act_bpr_c,
+                        active_c,
+                        gu_layout as i32,
+                        activation.code(),
+                        gate_cap,
+                        up_cap,
+                        cuda.stream,
+                    )
+                }
             },
             OP,
         )?;
@@ -6758,5 +6965,193 @@ mod tests {
         nb_f32.download(&cuda, &mut got_nb_f32).unwrap();
         nb_bf16.download(&cuda, &mut got_nb_bf16).unwrap();
         assert!(relative(&got_nb_bf16, &got_nb_f32) < 5e-3);
+    }
+
+    #[test]
+    fn tc_routed_moe_decode_and_batch_match_host_reference() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let blas = Blas::new(&cuda).expect("blas");
+        let (experts, top_k, hidden, width, n_tokens) =
+            (6usize, 2usize, 128usize, 128usize, 10usize);
+        let mut rng = 0x2c3c_5566_7788_99aau64;
+        let mut next = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng >> 32) as f32 / (u32::MAX as f32) - 0.5) * 2.0
+        };
+
+        let x_batch: Vec<f32> = (0..n_tokens * hidden).map(|_| next()).collect();
+        let x_wrong: Vec<f32> = (0..n_tokens * hidden).map(|_| next()).collect();
+        let router_w: Vec<f32> = (0..experts * hidden).map(|_| next() * 0.3).collect();
+        let d_x = cuda.alloc_from(&x_batch).unwrap();
+        let d_x0 = cuda.alloc_from(&x_batch[..hidden]).unwrap();
+        let d_router = cuda.alloc_from(&router_w).unwrap();
+
+        for (bits, group) in [(2u32, 64u32), (3u32, 128u32)] {
+            let gu_src: Vec<f32> = (0..experts * 2 * width * hidden)
+                .map(|_| next() * 0.25)
+                .collect();
+            let dn_src: Vec<f32> = (0..experts * hidden * width)
+                .map(|_| next() * 0.25)
+                .collect();
+            let (gu_dt, gu_raw) =
+                mcf::encode_tc_tensor(&gu_src, experts * 2 * width, hidden, bits, group).unwrap();
+            let (dn_dt, dn_raw) =
+                mcf::encode_tc_tensor(&dn_src, experts * hidden, width, bits, group).unwrap();
+            let gu_mat =
+                Mat::from_owned_raw(experts * 2 * width, hidden, gu_dt, gu_raw.clone()).unwrap();
+            let dn_mat =
+                Mat::from_owned_raw(experts * hidden, width, dn_dt, dn_raw.clone()).unwrap();
+
+            let gu_pool =
+                TableExpertMatrix::from_stacked(&cuda, &gu_mat, experts, 2 * width).unwrap();
+            let dn_pool = TableExpertMatrix::from_stacked(&cuda, &dn_mat, experts, hidden).unwrap();
+            let layout = TableExpertLayout::Stacked {
+                gate_up: gu_pool,
+                down: dn_pool,
+                layout: TableGateUpLayout::Halves,
+            };
+
+            // Host spatial reference via mcf::decode_tc_row.
+            let gu_layout =
+                mcf::tc_payload_layout_for(&[(experts * 2 * width) as u64, hidden as u64], gu_dt)
+                    .unwrap();
+            let dn_layout =
+                mcf::tc_payload_layout_for(&[(experts * hidden) as u64, width as u64], dn_dt)
+                    .unwrap();
+            let mut gu_dec = vec![0.0f32; experts * 2 * width * hidden];
+            for r in 0..experts * 2 * width {
+                mcf::decode_tc_row(
+                    &gu_raw,
+                    &gu_layout,
+                    r,
+                    hidden,
+                    &mut gu_dec[r * hidden..(r + 1) * hidden],
+                )
+                .unwrap();
+            }
+            let mut dn_dec = vec![0.0f32; experts * hidden * width];
+            for r in 0..experts * hidden {
+                mcf::decode_tc_row(
+                    &dn_raw,
+                    &dn_layout,
+                    r,
+                    width,
+                    &mut dn_dec[r * width..(r + 1) * width],
+                )
+                .unwrap();
+            }
+
+            let eval_host = |xs: &[f32], n: usize| -> Vec<f32> {
+                let mut out = vec![0.0f32; n * hidden];
+                for t in 0..n {
+                    let xt = &xs[t * hidden..(t + 1) * hidden];
+                    let mut logits = vec![0.0f32; experts];
+                    for e in 0..experts {
+                        logits[e] = (0..hidden).map(|c| router_w[e * hidden + c] * xt[c]).sum();
+                    }
+                    let mut idx = vec![0usize; top_k];
+                    let mut wts = vec![0.0f32; top_k];
+                    let zero_bias = vec![0.0f32; experts];
+                    mantle_ops::routing::select_routed_experts(
+                        &logits,
+                        &zero_bias,
+                        top_k,
+                        1.0,
+                        0.0,
+                        mantle_ops::routing::RouterScore::Softmax,
+                        &mut idx,
+                        &mut wts,
+                    )
+                    .unwrap();
+                    for (&e, &w) in idx.iter().zip(&wts) {
+                        let mut act = vec![0.0f32; width];
+                        for (i, slot) in act.iter_mut().enumerate().take(width) {
+                            let gr = e * 2 * width + i;
+                            let ur = e * 2 * width + width + i;
+                            let g: f32 = (0..hidden).map(|c| gu_dec[gr * hidden + c] * xt[c]).sum();
+                            let u: f32 = (0..hidden).map(|c| gu_dec[ur * hidden + c] * xt[c]).sum();
+                            *slot = (g / (1.0 + (-g).exp())) * u;
+                        }
+                        for r in 0..hidden {
+                            let dr = e * hidden + r;
+                            let v: f32 = (0..width).map(|c| dn_dec[dr * width + c] * act[c]).sum();
+                            out[t * hidden + r] += w * v;
+                        }
+                    }
+                }
+                out
+            };
+            let want_batch = eval_host(&x_batch, n_tokens);
+            let wrong_batch = eval_host(&x_wrong, n_tokens);
+
+            // 1. Decode (`routed_table_ffn`).
+            let mut scratch =
+                TableRoutedScratch::new(&cuda, experts, top_k, width, hidden).unwrap();
+            let mut d_out0 = cuda.alloc_f32(hidden).unwrap();
+            routed_table_ffn(
+                &cuda,
+                &blas,
+                &d_x0,
+                &d_router,
+                None,
+                0,
+                &layout,
+                top_k,
+                1.0,
+                0.0,
+                RouterScore::Softmax,
+                RoutedActivation::Silu,
+                &mut scratch,
+                &mut d_out0,
+                false,
+            )
+            .unwrap();
+            let mut got0 = vec![0.0f32; hidden];
+            d_out0.download(&cuda, &mut got0).unwrap();
+            let rel0 = relative(&got0, &want_batch[..hidden]);
+            let wrong0 = relative(&got0, &wrong_batch[..hidden]);
+
+            // 2. Batch prefill (`routed_table_ffn_batch`).
+            let mut bscratch = TableRoutedBatchScratch::default();
+            let mut d_outb = cuda.alloc_f32(n_tokens * hidden).unwrap();
+            routed_table_ffn_batch(
+                &cuda,
+                &blas,
+                &d_x,
+                &d_router,
+                None,
+                0,
+                &layout,
+                top_k,
+                1.0,
+                0.0,
+                RouterScore::Softmax,
+                RoutedActivation::Silu,
+                &mut bscratch,
+                &mut d_outb,
+                n_tokens,
+                false,
+            )
+            .unwrap();
+            let mut gotb = vec![0.0f32; n_tokens * hidden];
+            d_outb.download(&cuda, &mut gotb).unwrap();
+            let relb = relative(&gotb, &want_batch);
+            let wrongb = relative(&gotb, &wrong_batch);
+            println!(
+                "cuda moe tc{bits}-{group}: decode_rel={rel0:.2e} (wrong={wrong0:.2e}) batch_rel={relb:.2e} (wrong={wrongb:.2e})"
+            );
+            assert!(rel0 < 2e-2, "tc{bits}-{group} moe decode rel={rel0}");
+            assert!(
+                wrong0 > 0.5,
+                "tc{bits}-{group} moe decode discrimination {wrong0}"
+            );
+            assert!(relb < 2e-2, "tc{bits}-{group} moe batch rel={relb}");
+            assert!(
+                wrongb > 0.5,
+                "tc{bits}-{group} moe batch discrimination {wrongb}"
+            );
+        }
     }
 }

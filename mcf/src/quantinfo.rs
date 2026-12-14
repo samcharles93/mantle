@@ -248,6 +248,15 @@ pub fn validate_quant_record(record: &QuantRecord) -> Result<()> {
                 return Err(McfError::Corrupt("invalid tq quant record"));
             }
         }
+        _ if method.is_tc() => {
+            let group = crate::tc::tc_params(method).map_or(0, |(_, g)| g);
+            if record.domain != weights
+                || u32::from(record.block_size) != group
+                || usize::from(record.super_size) != crate::tc::TC_BLOCK_SIZE
+            {
+                return Err(McfError::Corrupt("invalid tc quant record"));
+            }
+        }
         _ => {
             let Some((_, group)) = crate::gq::gq_params(method) else {
                 return Err(McfError::Corrupt("unknown quant method"));

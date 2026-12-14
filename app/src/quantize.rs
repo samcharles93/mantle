@@ -16,10 +16,11 @@ use mcf::{
     SectionType, TENSOR_INDEX_VERSION, TensorIndex, TensorIndexRecord, Writer,
     build_integrity_from_file, encode_gq_tensor, encode_integrity_aux_section, encode_k_tensor,
     encode_nq_tensor_calibrated, encode_nq_tensor_weighted, encode_q_tensor,
-    encode_quant_info_section, encode_tensor_index_section, encode_tq_tensor_calibrated,
-    encode_tq_tensor_weighted, encode_uq_tensor, expected_tensor_size,
-    extract_chat_template_sha256, gq_dtype, gq_name, nq_dtype, nq_name, read_integrity_metadata,
-    tq_dtype, tq_name, uq_dtype_for_bits, validate_tensor_range, validate_tensor_store,
+    encode_quant_info_section, encode_tc_tensor_calibrated, encode_tc_tensor_weighted,
+    encode_tensor_index_section, encode_tq_tensor_calibrated, encode_tq_tensor_weighted,
+    encode_uq_tensor, expected_tensor_size, extract_chat_template_sha256, gq_dtype, gq_name,
+    nq_dtype, nq_name, read_integrity_metadata, tc_dtype, tc_name, tq_dtype, tq_name,
+    uq_dtype_for_bits, validate_tensor_range, validate_tensor_store,
 };
 
 /// On-disk version of the rebuilt TensorData section.
@@ -153,7 +154,8 @@ pub struct QuantizeArgs {
 
     /// Quantization method: keep, k6, k4, k3, k2, q8, uqN, gqN or
     /// gqN-{32,64,128} (gqN is gqN-128), nq4-{32,64,128} (4-bit, non-uniform
-    /// levels) or tq-{64,128,256} (ternary, under 2 bits per weight)
+    /// levels), tq-{64,128,256} (ternary, under 2 bits per weight), or
+    /// tc{2,3}-{64,128} (block-64 RHT shift-register trellis)
     #[arg(long, default_value = "k4")]
     pub method: String,
 
@@ -408,7 +410,7 @@ pub(crate) fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeErr
     if trimmed.starts_with("gq") {
         return parse_gq_method(trimmed);
     }
-    if trimmed.starts_with("nq") || trimmed.starts_with("tq") {
+    if trimmed.starts_with("nq") || trimmed.starts_with("tq") || trimmed.starts_with("tc") {
         return parse_table_method(trimmed);
     }
 
@@ -484,25 +486,34 @@ fn parse_gq_method(name: &str) -> Result<QuantMethod, QuantizeError> {
     })
 }
 
-/// Parses the fixed-table families: `nq4-G` (G 32, 64 or 128) and `tq-G`
-/// (G 64, 128 or 256). The group is required: it sets the bits per weight,
-/// and there is no size-neutral default to pick for the caller.
+/// Parses the fixed-table families: `nq4-G` (G 32, 64 or 128), `tq-G`
+/// (G 64, 128 or 256), and `tc{2,3}-G` (G 64 or 128). The group is required:
+/// it sets the bits per weight, and there is no size-neutral default to pick
+/// for the caller.
 fn parse_table_method(name: &str) -> Result<QuantMethod, QuantizeError> {
     let unsupported = || {
         QuantizeError::invalid(format!(
-            "unsupported method {name:?} (use nq4-32, nq4-64, nq4-128, tq-64, tq-128 or tq-256)"
+            "unsupported method {name:?} (use nq4-32, nq4-64, nq4-128, tq-64, tq-128, tq-256, tc2-64, tc2-128, tc3-64 or tc3-128)"
         ))
     };
     let (family_part, group_part) = name.split_once('-').ok_or_else(unsupported)?;
     let group: u32 = group_part.parse().map_err(|_| unsupported())?;
-    let (dtype, method_name, bits, family) = match family_part {
+    let (dtype, method_name, bits, family, super_size) = match family_part {
         "nq4" => {
             let dtype = nq_dtype(group).map_err(|_| unsupported())?;
-            (dtype, nq_name(dtype), 4, 'n')
+            (dtype, nq_name(dtype), 4, 'n', 0)
         }
         "tq" => {
             let dtype = tq_dtype(group).map_err(|_| unsupported())?;
-            (dtype, tq_name(dtype), 2, 't')
+            (dtype, tq_name(dtype), 2, 't', 256)
+        }
+        "tc2" => {
+            let dtype = tc_dtype(2, group).map_err(|_| unsupported())?;
+            (dtype, tc_name(dtype), 2, 'c', mcf::TC_BLOCK_SIZE as u32)
+        }
+        "tc3" => {
+            let dtype = tc_dtype(3, group).map_err(|_| unsupported())?;
+            (dtype, tc_name(dtype), 3, 'c', mcf::TC_BLOCK_SIZE as u32)
         }
         _ => return Err(unsupported()),
     };
@@ -512,7 +523,7 @@ fn parse_table_method(name: &str) -> Result<QuantMethod, QuantizeError> {
         dtype,
         bits,
         block_size: group,
-        super_size: if family == 't' { 256 } else { 0 },
+        super_size,
         family,
     })
 }
@@ -560,7 +571,7 @@ fn parse_recipe(value: &str) -> Result<Recipe, QuantizeError> {
 fn upgraded_method(base: &QuantMethod) -> Option<QuantMethod> {
     let name = match base.family {
         'x' => return None,
-        'k' | 'n' | 't' if base.bits < 6 => "k6".to_string(),
+        'k' | 'n' | 't' | 'c' if base.bits < 6 => "k6".to_string(),
         'g' if base.bits < 6 => format!("gq6-{}", base.block_size),
         _ => return None,
     };
@@ -1124,7 +1135,7 @@ pub(crate) fn quantize_tensor(
         return Err(QuantizeError::invalid("min-clip greater than max-clip"));
     }
 
-    if !matches!(method.family, 'q' | 'k' | 'u' | 'g' | 'n' | 't') {
+    if !matches!(method.family, 'q' | 'k' | 'u' | 'g' | 'n' | 't' | 'c') {
         return Err(QuantizeError::invalid("unsupported quantization family"));
     }
 
@@ -1161,17 +1172,29 @@ pub(crate) fn quantize_tensor(
             }
             Ok((payload, min_clip, max_clip))
         }
-        'n' | 't' => {
+        'n' | 't' | 'c' => {
             let group = method.block_size;
             let encoded = match (method.family, factor) {
                 ('n', None) => encode_nq_tensor_weighted(source, rows, cols, group, importance),
                 ('n', Some(f)) => {
                     encode_nq_tensor_calibrated(source, rows, cols, group, importance, f)
                 }
-                (_, None) => encode_tq_tensor_weighted(source, rows, cols, group, importance),
-                (_, Some(f)) => {
+                ('t', None) => encode_tq_tensor_weighted(source, rows, cols, group, importance),
+                ('t', Some(f)) => {
                     encode_tq_tensor_calibrated(source, rows, cols, group, importance, f)
                 }
+                (_, None) => {
+                    encode_tc_tensor_weighted(source, rows, cols, method.bits, group, importance)
+                }
+                (_, Some(f)) => encode_tc_tensor_calibrated(
+                    source,
+                    rows,
+                    cols,
+                    method.bits,
+                    group,
+                    importance,
+                    f,
+                ),
             };
             let (dtype, payload) =
                 encoded.map_err(|source| QuantizeError::tensor_mcf(name, source))?;
@@ -1421,6 +1444,11 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
                             .factor(name, cols)
                             .map_err(|err| QuantizeError::tensor(name, err.to_string()))?
                     }
+                    Some(calibration) if info.shape.len() == 2 && method.family == 'c' => {
+                        calibration
+                            .factor_fwht64(name, cols)
+                            .map_err(|err| QuantizeError::tensor(name, err.to_string()))?
+                    }
                     _ => None,
                 };
                 // Without an importance file, the diagonal the factor was
@@ -1582,8 +1610,33 @@ mod tests {
             ('t', 256, 256)
         );
 
+        let method = parse_quant_method("tc2-64").expect("tc2-64");
+        assert_eq!(method.name, "tc2-64");
+        assert_eq!(
+            (
+                method.family,
+                method.bits,
+                method.block_size,
+                method.super_size
+            ),
+            ('c', 2, 64, 64)
+        );
+        let method = parse_quant_method("TC3-128").expect("tc3-128");
+        assert_eq!(method.name, "tc3-128");
+        assert_eq!(
+            (
+                method.family,
+                method.bits,
+                method.block_size,
+                method.super_size
+            ),
+            ('c', 3, 128, 64)
+        );
+
         // The group sets the size, so it is never implied.
-        for bad in ["nq4", "tq", "nq4-16", "tq-32", "nq3-32", "tq-x"] {
+        for bad in [
+            "nq4", "tq", "tc2", "tc3", "nq4-16", "tq-32", "tc2-32", "tc4-64", "nq3-32", "tq-x",
+        ] {
             assert!(parse_quant_method(bad).is_err(), "{bad} must be refused");
         }
     }
@@ -1592,7 +1645,7 @@ mod tests {
     /// `--recipe mixed` would quietly do nothing for them.
     #[test]
     fn mixed_recipe_upgrades_the_table_families() {
-        for base in ["nq4-32", "tq-128"] {
+        for base in ["nq4-32", "tq-128", "tc2-64", "tc3-128"] {
             let method = parse_quant_method(base).expect("method");
             assert_eq!(upgraded_method(&method).expect("upgrade").name, "k6");
         }
@@ -2302,7 +2355,13 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         let src = write_bf16_source(&dir);
 
-        for (method, minor) in [("k4", 2u16), ("nq4-32", 4), ("tq-128", 4)] {
+        for (method, minor) in [
+            ("k4", 2u16),
+            ("nq4-32", 4),
+            ("tq-128", 4),
+            ("tc2-64", 5),
+            ("tc3-128", 5),
+        ] {
             let dst = dir.join(format!("{method}.mcf"));
             run(QuantizeArgs {
                 input_pos: None,

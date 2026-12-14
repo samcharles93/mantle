@@ -602,6 +602,15 @@ unsafe extern "C" {
         blocks_per_row: i32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn mantleCudaQuantDecodeQuantizeXRht64Batch(
+        x: *const f32,
+        xq: *mut i8,
+        xs: *mut f32,
+        n_rows: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaQuantDecodeDp4a(
         q: *const i8,
@@ -709,7 +718,6 @@ unsafe extern "C" {
         format_hint: i32,
         stream: CudaStream,
     ) -> i32;
-    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaMoeTableGateUpDp4aBatch(
         q_gate: *const u8,
@@ -760,6 +768,20 @@ unsafe extern "C" {
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaMoeActQuantize(
+        gate_up: *const f32,
+        act_xq: *mut i8,
+        act_xs: *mut f32,
+        width: i32,
+        blocks_per_row: i32,
+        top_k: i32,
+        layout: i32,
+        act_mode: i32,
+        gate_cap: f32,
+        up_cap: f32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMoeActQuantizeRht64(
         gate_up: *const f32,
         act_xq: *mut i8,
         act_xs: *mut f32,

@@ -195,6 +195,8 @@ pub(crate) struct Calibration {
     act_order: bool,
     /// Built factors, by stored tensor name.
     cache: std::sync::Mutex<HashMap<String, Arc<HessianFactor>>>,
+    /// Built factors in the block-64 RHT basis (`tc*`), by stored tensor name.
+    cache_fwht64: std::sync::Mutex<HashMap<String, Arc<HessianFactor>>>,
 }
 
 impl Calibration {
@@ -226,6 +228,7 @@ impl Calibration {
             damp,
             act_order,
             cache: std::sync::Mutex::new(HashMap::new()),
+            cache_fwht64: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -259,7 +262,7 @@ impl Calibration {
         Ok(())
     }
 
-    fn build(&self, source: &str) -> Result<HessianFactor, Error> {
+    fn read_hessian(&self, source: &str) -> Result<(Vec<f32>, usize), Error> {
         let info = &self.file.tensors[source];
         let cols = usize::try_from(info.shape[0])?;
         let mut bytes = vec![0u8; usize::try_from(info.size())?];
@@ -270,7 +273,21 @@ impl Calibration {
             .iter()
             .map(|b| f32::from_le_bytes(*b))
             .collect();
+        Ok((h, cols))
+    }
+
+    fn build(&self, source: &str) -> Result<HessianFactor, Error> {
+        let (h, cols) = self.read_hessian(source)?;
         HessianFactor::from_hessian(&h, cols, self.damp, self.act_order)
+            .map_err(|err| format!("calibration {}: {source}: {err}", self.path.display()).into())
+    }
+
+    fn build_fwht64(&self, source: &str) -> Result<HessianFactor, Error> {
+        let (h, cols) = self.read_hessian(source)?;
+        let h_rht = mcf::transform_hessian_fwht64(&h, cols)
+            .map_err(|err| format!("calibration {}: {source}: {err}", self.path.display()))?;
+        // Block-64 RHT cannot permute columns across 64-blocks, so `act_order` is off.
+        HessianFactor::from_hessian(&h_rht, cols, self.damp, false)
             .map_err(|err| format!("calibration {}: {source}: {err}", self.path.display()).into())
     }
 
@@ -279,6 +296,31 @@ impl Calibration {
         &self,
         name: &str,
         cols: usize,
+    ) -> Result<Option<Arc<HessianFactor>>, Error> {
+        self.factor_cached(name, cols, &self.cache, |source| self.build(source))
+    }
+
+    /// The block-64 RHT-transformed factor for `name` (used by `tc2`/`tc3`),
+    /// or `None` when the file has nothing for it or `cols % 64 != 0`.
+    pub(crate) fn factor_fwht64(
+        &self,
+        name: &str,
+        cols: usize,
+    ) -> Result<Option<Arc<HessianFactor>>, Error> {
+        if !cols.is_multiple_of(mcf::TC_BLOCK_SIZE) {
+            return Ok(None);
+        }
+        self.factor_cached(name, cols, &self.cache_fwht64, |source| {
+            self.build_fwht64(source)
+        })
+    }
+
+    fn factor_cached(
+        &self,
+        name: &str,
+        cols: usize,
+        cache: &std::sync::Mutex<HashMap<String, Arc<HessianFactor>>>,
+        build: impl FnOnce(&str) -> Result<HessianFactor, Error>,
     ) -> Result<Option<Arc<HessianFactor>>, Error> {
         let Some(source) = self.source(name) else {
             return Ok(None);
@@ -291,16 +333,15 @@ impl Calibration {
             )
             .into());
         }
-        if let Some(factor) = self
-            .cache
+        if let Some(factor) = cache
             .lock()
             .map_err(|_| "calibration cache poisoned")?
             .get(source)
         {
             return Ok(Some(Arc::clone(factor)));
         }
-        let factor = Arc::new(self.build(source)?);
-        self.cache
+        let factor = Arc::new(build(source)?);
+        cache
             .lock()
             .map_err(|_| "calibration cache poisoned")?
             .insert(source.to_string(), Arc::clone(&factor));

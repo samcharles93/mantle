@@ -727,9 +727,9 @@ pub(super) fn require_device_weight(weight: &Weight, name: &str) -> Result<(), D
         }
         | Weight::QuantRaw { name: tensor, mat } => match mat.dtype {
             ModelDType::Q4 | ModelDType::K4 | ModelDType::K6 | ModelDType::Q8 => Ok(()),
-            other if other.is_nq() || other.is_tq() => Ok(()),
+            other if other.is_nq() || other.is_tq() || other.is_tc() => Ok(()),
             other => Err(unsupported(format!(
-                "{tensor}: raw quantized dtype {other} is not q4, k4, k6, q8, nq4 or tq"
+                "{tensor}: raw quantized dtype {other} is not q4, k4, k6, q8, nq4, tq or tc"
             ))),
         },
     }

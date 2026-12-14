@@ -165,7 +165,17 @@ impl DeviceSharedFfn {
                 (&self.up, &mut self.up_out),
                 (&self.gate, &mut self.gate_out),
             ];
-            if let Some((xq, xs)) = pre_quant {
+            let spatial_pre_quant = pre_quant.filter(|_| {
+                !self
+                    .up
+                    .raw_table()
+                    .is_some_and(|(_, _, _, f)| f.wants_rht64())
+                    && !self
+                        .gate
+                        .raw_table()
+                        .is_some_and(|(_, _, _, f)| f.wants_rht64())
+            });
+            if let Some((xq, xs)) = spatial_pre_quant {
                 try_dp4a_group_with(cuda, mode, &mut pairs, xq, xs)?
             } else {
                 try_dp4a_group(
@@ -603,6 +613,7 @@ impl TableRoutedFfn {
                 .shared
                 .as_ref()
                 .is_some_and(|s| s.is_cublas_free(mode, true));
+        let routed_rht64 = self.experts.gate_up_wants_rht64();
         let (accumulate, pending_join, routed_pre_quant) = if let Some((xq, xs)) = pre_quant {
             let (acc, join) = if let Some(shared) = &mut self.shared {
                 if can_fork_shared {
@@ -616,8 +627,13 @@ impl TableRoutedFfn {
             } else {
                 (false, None)
             };
-            (acc, join, TablePreQuant::External { xq, xs })
-        } else if mode == Int8Decode::Fast {
+            let pq = if routed_rht64 {
+                TablePreQuant::QuantizeScratch
+            } else {
+                TablePreQuant::External { xq, xs }
+            };
+            (acc, join, pq)
+        } else if mode == Int8Decode::Fast && !routed_rht64 {
             let hidden = self.experts.hidden();
             self.scratch.quantize_x(cuda, input, hidden)?;
             let (acc, join) = if let Some(shared) = &mut self.shared {

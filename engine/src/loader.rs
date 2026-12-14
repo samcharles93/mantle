@@ -4107,7 +4107,7 @@ pub(crate) fn load_moe_layer(
 /// Quantised dtypes accepted for rank-3 stacked expert weights and decoded
 /// per expert in the matvec.
 fn is_stacked_quant_dtype(dtype: DType) -> bool {
-    dtype.is_nq() || dtype.is_tq()
+    dtype.is_nq() || dtype.is_tq() || dtype.is_tc()
 }
 
 /// A stacked expert payload (`[experts, rows, cols]`), either a flattened
@@ -4342,13 +4342,14 @@ pub fn weight_from_mat(
 
 /// Every quantized dtype without a direct raw kernel builds the resident int8
 /// cache (`q8` skips it unless [`LoadOptions::cache_q8`] is set; packed 4-bit,
-/// `k6`, `nq4` and `tq` read directly from the mapping).
+/// `k6`, `nq4`, `tq` and `tc` read directly from the mapping).
 fn quant_cache_wanted(dtype: DType, opts: &LoadOptions) -> bool {
     opts.build_quant_cache
         && !is_packed4_dtype(dtype)
         && dtype != DType::K6
         && !dtype.is_nq()
         && !dtype.is_tq()
+        && !dtype.is_tc()
         && (dtype != DType::Q8 || opts.cache_q8)
 }
 
@@ -5138,6 +5139,9 @@ mod tests {
                 other => panic!("tq-{group} loaded as {other:?}, expected StackedMat::Quant"),
             }
             assert!(is_stacked_quant_dtype(dtype));
+        }
+        for (bits, group) in [(2u32, 64u32), (2, 128), (3, 64), (3, 128)] {
+            assert!(is_stacked_quant_dtype(mcf::tc_dtype(bits, group).unwrap()));
         }
 
         // Unsupported quant dtypes remain rejected by both checks.

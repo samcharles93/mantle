@@ -505,6 +505,9 @@ pub fn moe_fused_decoded_batch<A>(
             slot.gate_up_rows(gu_s, 0, spec);
             let act_s = &mut bufs.act[s * spec.width..(s + 1) * spec.width];
             activate_slot(act_s, gu_s);
+            if slot.down.wants_rht64() {
+                crate::quant::rht64_forward_in_place(act_s);
+            }
             let q16_s = &mut bufs.down_q16[s * dn_n16..(s + 1) * dn_n16];
             let sc_s = &mut bufs.down_scales[s * spec.dn_bpr..(s + 1) * spec.dn_bpr];
             quantize_activation_blocks(
@@ -596,6 +599,9 @@ pub fn moe_fused_decoded_batch<A>(
                     let gu_s = gu_ptr.slice_ref(s * spec.gu_rows, spec.gu_rows);
                     let act_s = act_ptr.slice_mut(s * spec.width, spec.width);
                     activate_slot(act_s, gu_s);
+                    if slots[s].down.wants_rht64() {
+                        crate::quant::rht64_forward_in_place(act_s);
+                    }
                     let q16_s = q16_ptr.slice_mut(s * dn_n16, dn_n16);
                     let sc_s = sc_ptr.slice_mut(s * spec.dn_bpr, spec.dn_bpr);
                     quantize_activation_blocks(

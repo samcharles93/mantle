@@ -989,6 +989,177 @@ pub fn decode_tq_row(
     decode_tq_codes(dst_q, w.row_supers(row, 0, bpr), bpr);
 }
 
+/// On-disk `tc2`/`tc3` trellis weight view: `rows * blocks64_per_row *
+/// block64_bytes` cyclic trellis bytes in block-64 RHT coordinates, plus
+/// little-endian bf16 scales per group of `64` or `128` columns.
+#[derive(Clone, Copy, Debug)]
+pub struct TcWeights<'a> {
+    pub data: &'a [u8],
+    pub scales: &'a [u8],
+    pub bits: u32,
+    pub blocks64_per_row: usize,
+    pub groups_per_row: usize,
+    pub blocks_per_group: usize,
+}
+
+impl<'a> TcWeights<'a> {
+    /// The rows from `row0` on.
+    #[inline]
+    pub fn slice_rows(&self, row0: usize, _bpr: usize) -> Self {
+        let bbytes = mcf::tc_block_bytes(self.bits);
+        Self {
+            data: &self.data[row0 * self.blocks64_per_row * bbytes..],
+            scales: &self.scales[row0 * self.groups_per_row * 2..],
+            ..*self
+        }
+    }
+
+    #[inline]
+    pub(crate) fn block_scale(&self, row: usize, block: usize) -> f32 {
+        group_scale(
+            self.scales,
+            self.groups_per_row,
+            self.blocks_per_group,
+            row,
+            block,
+        )
+    }
+
+    /// Packed bytes for row `row`'s `blocks64_per_row` 64-weight blocks.
+    #[inline]
+    fn row_data(&self, row: usize) -> &'a [u8] {
+        let row_bytes = self.blocks64_per_row * mcf::tc_block_bytes(self.bits);
+        &self.data[row * row_bytes..(row + 1) * row_bytes]
+    }
+}
+
+/// Applies the forward block-64 Randomized Walsh-Hadamard Transform
+/// (`H_64 * D`) in place to every full 64-element chunk of `buf`. Any trailing
+/// partial chunk (`buf.len() % 64 != 0`) stays in spatial coordinates.
+pub fn rht64_forward_in_place(buf: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if cpu::features().avx2 && buf.len() >= mcf::TC_BLOCK_SIZE {
+        let full = (buf.len() / mcf::TC_BLOCK_SIZE) * mcf::TC_BLOCK_SIZE;
+        // SAFETY: avx2 detected; `buf[..full]` is a multiple of 64 floats.
+        unsafe { avx2::rht64_forward_slice(&mut buf[..full]) };
+        return;
+    }
+    mcf::rht64_forward_slice_in_place(buf);
+}
+
+/// Applies the forward block-64 Randomized Walsh-Hadamard Transform
+/// (`H_64 * D`) from `src` into `dst` (both of length `>= cols`).
+pub fn rht64_forward_into(dst: &mut [f32], src: &[f32], cols: usize) {
+    assert!(src.len() >= cols && dst.len() >= cols);
+    dst[..cols].copy_from_slice(&src[..cols]);
+    rht64_forward_in_place(&mut dst[..cols]);
+}
+
+/// Decodes row `row` of a `tc2`/`tc3` weight matrix into signed `i8` codes in
+/// the block-64 RHT basis (`q[..blocks*32]`) and per-32-block `f32` scales
+/// (`scales[..blocks]`) for the batched signed GEMM micro-kernels.
+pub fn decode_tc_row_q8(
+    q: &mut [i8],
+    scales: &mut [f32],
+    w: &TcWeights<'_>,
+    row: usize,
+    blocks: usize,
+) {
+    let blocks64 = blocks.div_ceil(2);
+    let bbytes = mcf::tc_block_bytes(w.bits);
+    let row_bytes = w.row_data(row);
+    let mut codes = [0i8; mcf::TC_BLOCK_SIZE];
+    for b64 in 0..blocks64 {
+        let src = &row_bytes[b64 * bbytes..(b64 + 1) * bbytes];
+        mcf::decode_tc_block_codes(&mut codes, src, w.bits);
+        for half in 0..2 {
+            let b = b64 * 2 + half;
+            if b >= blocks {
+                break;
+            }
+            q[b * BLOCK..(b + 1) * BLOCK].copy_from_slice(&codes[half * BLOCK..(half + 1) * BLOCK]);
+            scales[b] = w.block_scale(row, b);
+        }
+    }
+}
+
+/// Matrix-vector product reading `tc2`/`tc3` directly from its packed on-disk
+/// bytes. `x` MUST already be in the block-64 RHT basis (`rht64_forward_into`).
+pub fn matvec_tc(
+    dst: &mut [f32],
+    w: &TcWeights<'_>,
+    blocks_per_row: usize,
+    x: &QuantVec<'_>,
+    cols: usize,
+) {
+    let rows = dst.len();
+    if rows == 0 {
+        return;
+    }
+    let blocks64 = blocks_per_row.div_ceil(2);
+    let bbytes = mcf::tc_block_bytes(w.bits);
+    assert!(matches!(w.bits, 2 | 3), "tc bits must be 2 or 3");
+    assert!(
+        w.blocks64_per_row >= blocks64,
+        "tc blocks64_per_row too small"
+    );
+    assert!(
+        w.blocks_per_group.is_power_of_two()
+            && w.groups_per_row * w.blocks_per_group >= blocks_per_row,
+        "tc groups do not cover the row"
+    );
+    assert!(
+        w.data.len() >= rows * w.blocks64_per_row * bbytes,
+        "tc data payload too short"
+    );
+    assert!(
+        w.scales.len() >= rows * w.groups_per_row * 2,
+        "tc scale payload too short"
+    );
+    assert!(x.q16.len() >= blocks_per_row * BLOCK && x.scales.len() >= blocks_per_row);
+    let _ = cols;
+
+    #[cfg(target_arch = "x86_64")]
+    if blocks_per_row.is_multiple_of(2) && matches!(w.blocks_per_group, 2 | 4) {
+        let f = cpu::features();
+        if f.avx2 && f.fma {
+            // SAFETY: avx2 + fma (and avxvnni when selected) detected; bounds verified above.
+            unsafe {
+                if f.avxvnni {
+                    vnni::matvec_tc_rows(dst, w, blocks_per_row, x);
+                } else {
+                    avx2::matvec_tc_rows(dst, w, blocks_per_row, x);
+                }
+            }
+            return;
+        }
+    }
+
+    let mut codes = [0i8; mcf::TC_BLOCK_SIZE];
+    for (r, slot) in dst.iter_mut().enumerate() {
+        let row_bytes = w.row_data(r);
+        let mut acc = 0.0f32;
+        for b64 in 0..blocks64 {
+            let src = &row_bytes[b64 * bbytes..(b64 + 1) * bbytes];
+            mcf::decode_tc_block_codes(&mut codes, src, w.bits);
+            for half in 0..2 {
+                let b = b64 * 2 + half;
+                if b >= blocks_per_row {
+                    break;
+                }
+                let q_slice = &codes[half * BLOCK..(half + 1) * BLOCK];
+                let x_slice = &x.q16[b * BLOCK..(b + 1) * BLOCK];
+                let mut dot = 0i32;
+                for (&q, &xv) in q_slice.iter().zip(x_slice) {
+                    dot += i32::from(q) * i32::from(xv);
+                }
+                acc += dot as f32 * (w.block_scale(r, b) * x.scales[b]);
+            }
+        }
+        *slot = acc;
+    }
+}
+
 /// A weight decoded from its packed on-disk form inside the matvec, with no
 /// resident int8 copy.
 #[derive(Clone, Copy, Debug)]
@@ -996,6 +1167,7 @@ pub enum DecodedWeights<'a> {
     K6(K6Weights<'a>),
     Nq4(Nq4Weights<'a>),
     Tq(TqWeights<'a>),
+    Tc(TcWeights<'a>),
 }
 
 impl<'a> DecodedWeights<'a> {
@@ -1006,6 +1178,7 @@ impl<'a> DecodedWeights<'a> {
             Self::K6(w) => Self::K6(w.slice_rows(row0, bpr)),
             Self::Nq4(w) => Self::Nq4(w.slice_rows(row0, bpr)),
             Self::Tq(w) => Self::Tq(w.slice_rows(row0, bpr)),
+            Self::Tc(w) => Self::Tc(w.slice_rows(row0, bpr)),
         }
     }
 
@@ -1015,6 +1188,7 @@ impl<'a> DecodedWeights<'a> {
             Self::K6(w) => matvec_k6(dst, w, blocks_per_row, x, cols),
             Self::Nq4(w) => matvec_nq4(dst, w, blocks_per_row, x, cols),
             Self::Tq(w) => matvec_tq(dst, w, blocks_per_row, x, cols),
+            Self::Tc(w) => matvec_tc(dst, w, blocks_per_row, x, cols),
         }
     }
 
@@ -1032,12 +1206,19 @@ impl<'a> DecodedWeights<'a> {
             Self::K6(w) => matvec_k6(dst, w, blocks_per_row, x, cols),
             Self::Nq4(w) => matvec_nq4_prepared(dst, w, blocks_per_row, x, cols, planes),
             Self::Tq(w) => matvec_tq(dst, w, blocks_per_row, x, cols),
+            Self::Tc(w) => matvec_tc(dst, w, blocks_per_row, x, cols),
         }
     }
 
     /// Whether [`Self::matvec_prepared`] can use planes for this weight.
     pub fn wants_planes(&self) -> bool {
         matches!(self, Self::Nq4(_))
+    }
+
+    /// Whether the weight lives in block-64 RHT coordinates (`tc2`/`tc3`), so
+    /// the caller must transform `x` with [`rht64_forward_into`] first.
+    pub fn wants_rht64(&self) -> bool {
+        matches!(self, Self::Tc(_))
     }
 }
 
@@ -1762,6 +1943,226 @@ mod avx2 {
             });
         }
     }
+
+    /// AVX2 in-place block-64 Randomized Walsh-Hadamard Transform (`H_64 * D`).
+    /// `x.len()` must be a multiple of 64.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn rht64_forward_slice(x: &mut [f32]) {
+        // Precompute sign-bit masks for the 8 chunks of 8 floats from `TC_RHT_SIGNS`.
+        const fn sign_chunk(chunk: usize) -> [i32; 8] {
+            let mut m = [0i32; 8];
+            let mut k = 0;
+            while k < 8 {
+                let bit = (mcf::TC_RHT_SIGNS >> (chunk * 8 + k)) & 1;
+                m[k] = if bit != 0 { i32::MIN } else { 0 };
+                k += 1;
+            }
+            m
+        }
+        const MASKS: [[i32; 8]; 8] = [
+            sign_chunk(0),
+            sign_chunk(1),
+            sign_chunk(2),
+            sign_chunk(3),
+            sign_chunk(4),
+            sign_chunk(5),
+            sign_chunk(6),
+            sign_chunk(7),
+        ];
+        // SAFETY: caller verified AVX2 and `x.len() % 64 == 0`.
+        unsafe {
+            let s0 = _mm256_castsi256_ps(_mm256_loadu_si256(MASKS[0].as_ptr().cast()));
+            let s1 = _mm256_castsi256_ps(_mm256_loadu_si256(MASKS[1].as_ptr().cast()));
+            let s2 = _mm256_castsi256_ps(_mm256_loadu_si256(MASKS[2].as_ptr().cast()));
+            let s3 = _mm256_castsi256_ps(_mm256_loadu_si256(MASKS[3].as_ptr().cast()));
+            let s4 = _mm256_castsi256_ps(_mm256_loadu_si256(MASKS[4].as_ptr().cast()));
+            let s5 = _mm256_castsi256_ps(_mm256_loadu_si256(MASKS[5].as_ptr().cast()));
+            let s6 = _mm256_castsi256_ps(_mm256_loadu_si256(MASKS[6].as_ptr().cast()));
+            let s7 = _mm256_castsi256_ps(_mm256_loadu_si256(MASKS[7].as_ptr().cast()));
+            let inv8 = _mm256_set1_ps(0.125);
+            let mut p = x.as_mut_ptr();
+            let end = p.add(x.len());
+            while p < end {
+                // Stage 0: Rademacher signs `D`.
+                let mut v0 = _mm256_xor_ps(_mm256_loadu_ps(p), s0);
+                let mut v1 = _mm256_xor_ps(_mm256_loadu_ps(p.add(8)), s1);
+                let mut v2 = _mm256_xor_ps(_mm256_loadu_ps(p.add(16)), s2);
+                let mut v3 = _mm256_xor_ps(_mm256_loadu_ps(p.add(24)), s3);
+                let mut v4 = _mm256_xor_ps(_mm256_loadu_ps(p.add(32)), s4);
+                let mut v5 = _mm256_xor_ps(_mm256_loadu_ps(p.add(40)), s5);
+                let mut v6 = _mm256_xor_ps(_mm256_loadu_ps(p.add(48)), s6);
+                let mut v7 = _mm256_xor_ps(_mm256_loadu_ps(p.add(56)), s7);
+
+                // Cross-vector stages (stride 32, 16, 8) — pure register butterflies!
+                let (a, b) = (_mm256_add_ps(v0, v4), _mm256_sub_ps(v0, v4));
+                v0 = a;
+                v4 = b;
+                let (a, b) = (_mm256_add_ps(v1, v5), _mm256_sub_ps(v1, v5));
+                v1 = a;
+                v5 = b;
+                let (a, b) = (_mm256_add_ps(v2, v6), _mm256_sub_ps(v2, v6));
+                v2 = a;
+                v6 = b;
+                let (a, b) = (_mm256_add_ps(v3, v7), _mm256_sub_ps(v3, v7));
+                v3 = a;
+                v7 = b;
+
+                let (a, b) = (_mm256_add_ps(v0, v2), _mm256_sub_ps(v0, v2));
+                v0 = a;
+                v2 = b;
+                let (a, b) = (_mm256_add_ps(v1, v3), _mm256_sub_ps(v1, v3));
+                v1 = a;
+                v3 = b;
+                let (a, b) = (_mm256_add_ps(v4, v6), _mm256_sub_ps(v4, v6));
+                v4 = a;
+                v6 = b;
+                let (a, b) = (_mm256_add_ps(v5, v7), _mm256_sub_ps(v5, v7));
+                v5 = a;
+                v7 = b;
+
+                let (a, b) = (_mm256_add_ps(v0, v1), _mm256_sub_ps(v0, v1));
+                v0 = a;
+                v1 = b;
+                let (a, b) = (_mm256_add_ps(v2, v3), _mm256_sub_ps(v2, v3));
+                v2 = a;
+                v3 = b;
+                let (a, b) = (_mm256_add_ps(v4, v5), _mm256_sub_ps(v4, v5));
+                v4 = a;
+                v5 = b;
+                let (a, b) = (_mm256_add_ps(v6, v7), _mm256_sub_ps(v6, v7));
+                v6 = a;
+                v7 = b;
+
+                // Within-vector stages (stride 4, 2, 1) + * 0.125.
+                #[inline(always)]
+                unsafe fn h8(mut v: __m256, inv8: __m256) -> __m256 {
+                    // SAFETY: caller has AVX2.
+                    unsafe {
+                        // Stride 4: swap 128-bit halves.
+                        let sw4 = _mm256_permute2f128_ps::<0x01>(v, v);
+                        let neg_hi = _mm256_setr_ps(1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0);
+                        v = _mm256_add_ps(_mm256_mul_ps(v, neg_hi), sw4);
+                        // Stride 2: swap 64-bit halves within each 128-bit lane.
+                        let sw2 = _mm256_permute_ps::<0b01_00_11_10>(v);
+                        let neg2 = _mm256_setr_ps(1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0);
+                        v = _mm256_add_ps(_mm256_mul_ps(v, neg2), sw2);
+                        // Stride 1: swap adjacent floats.
+                        let sw1 = _mm256_permute_ps::<0b10_11_00_01>(v);
+                        let neg1 = _mm256_setr_ps(1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0);
+                        v = _mm256_add_ps(_mm256_mul_ps(v, neg1), sw1);
+                        _mm256_mul_ps(v, inv8)
+                    }
+                }
+                _mm256_storeu_ps(p, h8(v0, inv8));
+                _mm256_storeu_ps(p.add(8), h8(v1, inv8));
+                _mm256_storeu_ps(p.add(16), h8(v2, inv8));
+                _mm256_storeu_ps(p.add(24), h8(v3, inv8));
+                _mm256_storeu_ps(p.add(32), h8(v4, inv8));
+                _mm256_storeu_ps(p.add(40), h8(v5, inv8));
+                _mm256_storeu_ps(p.add(48), h8(v6, inv8));
+                _mm256_storeu_ps(p.add(56), h8(v7, inv8));
+                p = p.add(64);
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_tc_block_inline(
+        dst: &mut [i8; mcf::TC_BLOCK_SIZE],
+        src: *const u8,
+        bits: u32,
+    ) {
+        // SAFETY: caller verified `src` holds 16 (`bits == 2`) or 24 (`bits == 3`) bytes.
+        unsafe {
+            if bits == 2 {
+                let lo = core::ptr::read_unaligned(src.cast::<u64>());
+                let hi = core::ptr::read_unaligned(src.add(8).cast::<u64>());
+                let word = u128::from(lo) | (u128::from(hi) << 64);
+                for t in 0..32 {
+                    let idx = (word.rotate_right((t * 4) as u32) & 0x3FF) as usize;
+                    let pair = *mcf::TC_LUT_I8.get_unchecked(idx);
+                    *dst.get_unchecked_mut(2 * t) = pair[0];
+                    *dst.get_unchecked_mut(2 * t + 1) = pair[1];
+                }
+            } else {
+                let ws = [
+                    core::ptr::read_unaligned(src.cast::<u64>()),
+                    core::ptr::read_unaligned(src.add(8).cast::<u64>()),
+                    core::ptr::read_unaligned(src.add(16).cast::<u64>()),
+                ];
+                for t in 0..32 {
+                    let bp = t * 6;
+                    let wi = bp / 64;
+                    let off = bp % 64;
+                    let idx = if off <= 54 {
+                        ((ws[wi] >> off) & 0x3FF) as usize
+                    } else {
+                        (((ws[wi] >> off) | (ws[(wi + 1) % 3] << (64 - off))) & 0x3FF) as usize
+                    };
+                    let pair = *mcf::TC_LUT_I8.get_unchecked(idx);
+                    *dst.get_unchecked_mut(2 * t) = pair[0];
+                    *dst.get_unchecked_mut(2 * t + 1) = pair[1];
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn matvec_tc_with(
+        dst: &mut [f32],
+        w: &super::TcWeights<'_>,
+        blocks: usize,
+        x: &super::QuantVec<'_>,
+        mut dot_pair: impl FnMut(__m256i, __m256i, *const i16) -> __m256i,
+    ) {
+        let blocks64 = blocks / 2;
+        let bbytes = mcf::tc_block_bytes(w.bits);
+        let row_bytes = w.blocks64_per_row * bbytes;
+        let xp = x.q16.as_ptr();
+        let xsp = x.scales.as_ptr();
+        let mut codes = [0i8; mcf::TC_BLOCK_SIZE];
+        // SAFETY: caller verified AVX2+FMA and all buffer lengths.
+        unsafe {
+            for (r, slot) in dst.iter_mut().enumerate() {
+                let row_data = w.data.as_ptr().add(r * row_bytes);
+                let mut acc = 0.0f32;
+                for b64 in 0..blocks64 {
+                    decode_tc_block_inline(&mut codes, row_data.add(b64 * bbytes), w.bits);
+                    let cp = codes.as_ptr();
+                    let ws = w.block_scale(r, b64 * 2);
+
+                    let q0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(cp.cast()));
+                    let q1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(cp.add(16).cast()));
+                    let d0 = super::reduce_i32x8(dot_pair(q0, q1, xp.add(b64 * 64))) as f32;
+                    acc = d0.mul_add(ws * *xsp.add(b64 * 2), acc);
+
+                    let q2 = _mm256_cvtepi8_epi16(_mm_loadu_si128(cp.add(32).cast()));
+                    let q3 = _mm256_cvtepi8_epi16(_mm_loadu_si128(cp.add(48).cast()));
+                    let d1 = super::reduce_i32x8(dot_pair(q2, q3, xp.add(b64 * 64 + 32))) as f32;
+                    acc = d1.mul_add(ws * *xsp.add(b64 * 2 + 1), acc);
+                }
+                *slot = acc;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn matvec_tc_rows(
+        dst: &mut [f32],
+        w: &super::TcWeights<'_>,
+        blocks: usize,
+        x: &super::QuantVec<'_>,
+    ) {
+        // SAFETY: forwarded from caller.
+        unsafe {
+            matvec_tc_with(dst, w, blocks, x, |q0, q1, x| {
+                _mm256_add_epi32(
+                    _mm256_madd_epi16(q0, load_i16x16(x)),
+                    _mm256_madd_epi16(q1, load_i16x16(x.add(16))),
+                )
+            })
+        }
+    }
 }
 
 /// AVX-512 VNNI: 32 int16 per zmm, one `vpdpwssd` per block.
@@ -2259,6 +2660,27 @@ mod vnni {
         // SAFETY: forwarded from the caller.
         unsafe {
             super::avx2::matvec_tq_with(dst, w, blocks, x, |q0, q1, x| {
+                dpwssd(
+                    dpwssd(_mm256_setzero_si256(), q0, load_i16x16(x)),
+                    q1,
+                    load_i16x16(x.add(16)),
+                )
+            })
+        }
+    }
+
+    /// # Safety
+    /// Caller verified `avx2,fma,avxvnni` and bounds in [`super::matvec_tc`].
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    pub unsafe fn matvec_tc_rows(
+        dst: &mut [f32],
+        w: &super::TcWeights<'_>,
+        blocks: usize,
+        x: &super::QuantVec<'_>,
+    ) {
+        // SAFETY: forwarded from caller.
+        unsafe {
+            super::avx2::matvec_tc_with(dst, w, blocks, x, |q0, q1, x| {
                 dpwssd(
                     dpwssd(_mm256_setzero_si256(), q0, load_i16x16(x)),
                     q1,
@@ -2932,6 +3354,98 @@ mod tests {
                 (None, None) => assert_eq!(need, 0),
                 other => panic!("plane presence mismatch for bpr={bpr}: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn rht64_and_matvec_tc_match_spatial_reference() {
+        use crate::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
+        let (rows, cols) = (17, 256);
+        let bpr = cols / BLOCK;
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i as f32) * 0.29 - 1.3).sin() * 2.1)
+            .collect();
+        let x_wrong: Vec<f32> = (0..cols)
+            .map(|i| ((i as f32) * 0.73 + 0.5).cos() * 2.1)
+            .collect();
+
+        let mut x_rht = vec![0.0f32; cols];
+        rht64_forward_into(&mut x_rht, &x, cols);
+        let mut x_rht_ref = x.clone();
+        mcf::rht64_forward_slice_in_place(&mut x_rht_ref);
+        let rht_diff = x_rht
+            .iter()
+            .zip(&x_rht_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(rht_diff < 1e-5, "AVX2 rht64 mismatch: {rht_diff}");
+
+        let mut x_q16 = vec![0i16; cols];
+        let mut x_scales = vec![0.0f32; bpr];
+        quantize_activation_blocks(
+            &x_rht,
+            bpr,
+            &mut x_scales,
+            QuantOutputs {
+                q16: Some(&mut x_q16),
+                ..Default::default()
+            },
+        );
+        let qx = QuantVec {
+            q16: &x_q16,
+            scales: &x_scales,
+        };
+
+        let src: Vec<f32> = (0..rows * cols)
+            .map(|k| ((k as f32) * 0.17 - 0.9).sin() * 1.4)
+            .collect();
+        let shape = [rows as u64, cols as u64];
+        for (bits, group) in [(2u32, 64u32), (2, 128), (3, 64), (3, 128)] {
+            let (dtype, payload) = mcf::encode_tc_tensor(&src, rows, cols, bits, group).unwrap();
+            let layout = mcf::tc_payload_layout_for(&shape, dtype).unwrap();
+            let data_off = layout.data_off as usize;
+            let scale_len = layout.scale_bytes as usize;
+            let w = TcWeights {
+                data: &payload[data_off..],
+                scales: &payload[..scale_len],
+                bits,
+                blocks64_per_row: layout.blocks64_per_row as usize,
+                groups_per_row: layout.groups_per_row as usize,
+                blocks_per_group: (group as usize) / BLOCK,
+            };
+            let mut got = vec![0.0f32; rows];
+            matvec_tc(&mut got, &w, bpr, &qx, cols);
+
+            // Spatial reference: decode_tc_row -> exact f32 dot with x (and wrong x).
+            let mut want = vec![0.0f32; rows];
+            let mut wrong = vec![0.0f32; rows];
+            let mut row_f32 = vec![0.0f32; cols];
+            for r in 0..rows {
+                mcf::decode_tc_row(&payload, &layout, r, cols, &mut row_f32).unwrap();
+                want[r] = row_f32.iter().zip(&x).map(|(a, b)| a * b).sum();
+                wrong[r] = row_f32.iter().zip(&x_wrong).map(|(a, b)| a * b).sum();
+            }
+            let norm = want.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+            let rel = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>()
+                .sqrt()
+                / norm;
+            let wrong_rel = got
+                .iter()
+                .zip(&wrong)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>()
+                .sqrt()
+                / norm;
+            println!("tc{bits}-{group}: rel={rel:.4e}, wrong_x_rel={wrong_rel:.4e}");
+            assert!(rel < 2e-2, "tc{bits}-{group} rel={rel:.4e} too large");
+            assert!(
+                wrong_rel > 0.5,
+                "tc{bits}-{group} wrong_x discrimination too weak: {wrong_rel:.4e}"
+            );
         }
     }
 }

@@ -1022,6 +1022,9 @@ fn raw_table_matches_cached_residency_and_uploads() {
             TableFormat::Tq { .. } => {
                 mcf::encode_tq_tensor(&src, rows, cols, group).expect("encode tq")
             }
+            TableFormat::Tc { bits, .. } => {
+                mcf::encode_tc_tensor(&src, rows, cols, u32::from(bits), group).expect("encode tc")
+            }
         };
         let (raw_weight, cached_weight, built) =
             raw_and_cached_weights(dtype, &format!("{format:?}"), rows, cols, &payload);
@@ -1043,6 +1046,9 @@ fn raw_table_matches_cached_residency_and_uploads() {
         let row_bytes = match format {
             TableFormat::Nq4 { .. } => blocks_per_row * 16,
             TableFormat::Tq { .. } => cols.div_ceil(256) * 52,
+            TableFormat::Tc { bits, .. } => {
+                cols.div_ceil(64) * mcf::tc_block_bytes(u32::from(bits))
+            }
         };
         assert_eq!(
             bytes,

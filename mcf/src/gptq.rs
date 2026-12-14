@@ -124,6 +124,24 @@ impl HessianFactor {
         &self.diag
     }
 
+    /// Row-major `cols x cols` upper Cholesky factor `U` of `(H + damp I)^-1`.
+    pub(crate) fn u_matrix(&self) -> &[f32] {
+        &self.u
+    }
+
+    /// Trailing block-GPTQ GEMM update:
+    /// `work[r, c1..cols] -= err[r, 0..bw] @ U[c0..c1, c1..cols]`.
+    pub(crate) fn gemm_sub_trailing_rows(
+        &self,
+        work: &mut [f32],
+        err: &[f32],
+        num_rows: usize,
+        c0: usize,
+        c1: usize,
+    ) {
+        gemm_sub_trailing(work, self.cols, err, &self.u, num_rows, c0, c1);
+    }
+
     /// Sweeps one row. `fit` chooses group `g`'s scale from its values, and
     /// `round` turns a value into its code and coded value under that scale.
     /// In column order `fit` sees the row as the sweep has updated it on

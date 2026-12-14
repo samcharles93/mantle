@@ -766,6 +766,20 @@ Consequences: `scripts/check_layering.py` stays unchanged, `mcf` / `kernels` /
 and `axum::response::Sse` drops response streams immediately on client
 disconnect so cancellation propagates reliably without polling.
 
+## ADR-028: MCF v1.5 2–3 bpw cyclic trellis quantization (`tc2`, `tc3`)
+
+Status: accepted (2026-12-14), owner-approved.
+
+Context: MCF v1.4 jumps directly from 4-bit `nq4` (~4.1–4.5 bpw) to 1.58-bit scalar ternary `tq` (~1.7–1.9 bpw). On outlier-heavy projections and 3×-looped architectures (e.g. Inkling-2-Mini), scalar ternary injects substantial KL divergence while uniform scalar `gq2`/`gq3` leaves significant rate-distortion gain on the table.
+
+Decision: Add a versioned **MCF v1.5** (`min_minor = 5`) trellis family (`0x00B0` `tc2-64`, `0x00B1` `tc2-128`, `0x00B2` `tc3-64`, `0x00B3` `tc3-128`):
+
+1. **Incoherent block-64 FWHT rotation:** Every 64-weight block is transformed by the exact orthogonal self-inverse Fast Walsh-Hadamard Transform (`H_64 = H_2^{\otimes 6} / 8`) at encode time; runtimes apply `H_64` once per matvec/prefill activation vector before int8 activation quantization, suppressing outliers at negligible compute cost and zero extra container bytes.
+2. **Self-contained cyclic 10-bit shift-register trellis:** Each 64-weight block is encoded as 32 steps × 2 weights (`16` bytes for `tc2`, `24` bytes for `tc3`) with tail-biting cyclic wraparound modulo 128 or 192 bits. Every 64-weight block decodes in $O(1)$ parallel random access with zero cross-block state dependencies.
+3. **Fixed 2 KiB `i8` Gaussian LUT (`TC_LUT_I8`):** A deterministic bijective 10-bit permutation over the 32×32 symmetric normal quantile grid scaled to `[-127, 127]`. Decoding produces signed `i8` weights directly compatible with CPU AVX-VNNI (`vpdpbusd`/`vpdpwssd`) and CUDA `__dp4a` / `TableFormat` kernels.
+
+Consequences: Containers without `tc*` tensors stay byte-identical to v1.4. `model-container-file.md` documents the v1.5 layout in the same change.
+
 ## Notes
 
 - **2026-12-12 — No THP weight repacking:** `perf stat` across dense (2G–15G BF16) and MoE (8.8G–33G) models on Linux 7.3 showed dTLB page walks cost <0.75% of P-core cycles (<0.4% E-core), so eager THP repacking of `mmap`'d weights is skipped.

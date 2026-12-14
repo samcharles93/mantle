@@ -982,6 +982,7 @@ pub(super) fn quant_view(weight: &Weight) -> Result<QuantMat<'_>, DeviceError> {
         ModelDType::Q4 | ModelDType::K4 | ModelDType::K6 | ModelDType::Q8
     ) && !mat.dtype.is_nq()
         && !mat.dtype.is_tq()
+        && !mat.dtype.is_tc()
     {
         return Err(unsupported(format!(
             "{}: row dequant for dtype {} is outside the device subset",

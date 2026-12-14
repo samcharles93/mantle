@@ -13,7 +13,8 @@ use std::path::PathBuf;
 use clap::Args;
 use mantle_tokenizer::TokenizerConfig;
 use mcf::{
-    DType, File, QuantInfo, QuantRecord, SectionType, TensorIndex, gq_name, nq_name, tq_name,
+    DType, File, QuantInfo, QuantRecord, SectionType, TensorIndex, gq_name, nq_name, tc_name,
+    tq_name,
 };
 use serde_json::{Map, Value};
 
@@ -1128,6 +1129,7 @@ pub(crate) fn dtype_name(dt: u16) -> String {
             return gq_name(other)
                 .or_else(|| nq_name(other))
                 .or_else(|| tq_name(other))
+                .or_else(|| tc_name(other))
                 .unwrap_or_else(|| format!("dtype_{dt}"));
         }
     };

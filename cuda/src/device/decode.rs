@@ -514,7 +514,12 @@ pub(super) fn quantised_width(weight: &Resident) -> Option<usize> {
         .cached_int8()
         .map(|(_, _, bpr)| bpr)
         .or_else(|| weight.raw_k4().map(|(_, _, _, bpr)| bpr))
-        .or_else(|| weight.raw_table().map(|(_, _, bpr, _)| bpr))?;
+        .or_else(|| {
+            weight
+                .raw_table()
+                .filter(|(_, _, _, format)| !format.wants_rht64())
+                .map(|(_, _, bpr, _)| bpr)
+        })?;
     (bpr == weight.cols.div_ceil(32)).then_some(weight.cols)
 }
 
@@ -545,7 +550,9 @@ pub(super) fn ffn_quantised_width(layer: &DeviceLayer, mode: Int8Decode) -> Opti
     match &layer.ffn {
         DeviceFfn::Dense(dense) => quantised_width(&dense.up),
         DeviceFfn::DeviceRouted(routed) => match routed.as_ref() {
-            DeviceRoutedFfn::Table(table) => Some(table.experts.hidden()),
+            DeviceRoutedFfn::Table(table) => {
+                (!table.experts.gate_up_wants_rht64()).then(|| table.experts.hidden())
+            }
             DeviceRoutedFfn::Native(_) => None,
         },
         DeviceFfn::HostRouted(_) => None,
@@ -641,15 +648,26 @@ pub(super) fn matvec_selected_ready(
             return Ok(());
         }
         if let Some((q, scales, blocks_per_row, format)) = weight.raw_table() {
-            quantise_x(
-                cuda,
-                ready,
-                x_quant,
-                x_scale,
-                x,
-                weight.cols,
-                blocks_per_row,
-            )?;
+            if format.wants_rht64() {
+                quant_decode_quantize_x_rht64(
+                    cuda,
+                    x_quant,
+                    x_scale,
+                    x,
+                    weight.cols,
+                    blocks_per_row,
+                )?;
+            } else {
+                quantise_x(
+                    cuda,
+                    ready,
+                    x_quant,
+                    x_scale,
+                    x,
+                    weight.cols,
+                    blocks_per_row,
+                )?;
+            }
             quant_decode_table_dp4a_multi(
                 cuda,
                 &mut [QuantTableSegment {
@@ -764,7 +782,15 @@ pub(super) fn try_dp4a_group(
     let Some((cols, bpr)) = dp4a_group_spec(mode, pairs) else {
         return Ok(false);
     };
-    quantise_x(cuda, ready, x_quant, x_scale, x, cols, bpr)?;
+    let wants_rht64 = pairs[0]
+        .0
+        .raw_table()
+        .is_some_and(|(_, _, _, format)| format.wants_rht64());
+    if wants_rht64 {
+        quant_decode_quantize_x_rht64(cuda, x_quant, x_scale, x, cols, bpr)?;
+    } else {
+        quantise_x(cuda, ready, x_quant, x_scale, x, cols, bpr)?;
+    }
     try_dp4a_group_with(cuda, mode, pairs, x_quant, x_scale)
 }
 

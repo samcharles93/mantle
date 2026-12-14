@@ -5,8 +5,9 @@
 //! them.
 
 use mcf::{
-    DType, TQ_SUPER_BYTES, TQ_SUPER_SIZE, bf16_to_f32, decode_tq_super, fp16_to_f32,
-    gq_payload_layout_for, nq_payload_layout_for, quant_payload_size, tq_payload_layout_for,
+    DType, TC_BLOCK_SIZE, TQ_SUPER_BYTES, TQ_SUPER_SIZE, bf16_to_f32, decode_tc_block_codes,
+    decode_tq_super, fp16_to_f32, gq_payload_layout_for, nq_payload_layout_for, quant_payload_size,
+    tc_block_bytes, tc_payload_layout_for, tq_payload_layout_for,
 };
 
 /// Elements per quantization block.
@@ -45,6 +46,9 @@ pub enum Family {
     /// (`tq-*`). Blocks are not byte-aligned, so `block_data_bytes` is 0 and
     /// codes come from [`decode_row_codes`].
     T,
+    /// Per-group bf16 scale and cyclic 10-bit shift-register trellis codes over
+    /// block-64 RHT coordinates (`tc2-*`, `tc3-*`).
+    C,
 }
 
 /// Small, plain data: `Copy` so a group of matrices can hold one layout each in
@@ -88,6 +92,27 @@ pub fn quant_layout(
         return Err("unsupported quant dtype".into());
     }
     let to_usize = |v: u64| usize::try_from(v).map_err(|_| "quant payload too large".to_string());
+    if dtype.is_tc() {
+        let shape = [rows as u64, cols as u64];
+        let layout = tc_payload_layout_for(&shape, dtype).map_err(|e| e.to_string())?;
+        if layout.total_bytes != raw_len as u64 {
+            return Err("quant payload size mismatch".into());
+        }
+        return Ok(QuantLayout {
+            family: Family::C,
+            bits: layout.bits as usize,
+            blocks_per_row: to_usize(layout.blocks_per_row)?,
+            block_data_bytes: 0,
+            scale_off: to_usize(layout.scale_off)?,
+            scale_count: to_usize(layout.scale_bytes / 2)?,
+            sub_scale_off: 0,
+            sub_scale_count: 0,
+            group: layout.group as usize,
+            groups_per_row: to_usize(layout.groups_per_row)?,
+            data_off: to_usize(layout.data_off)?,
+            data_bytes: to_usize(layout.data_bytes)?,
+        });
+    }
     if dtype.is_tq() {
         let shape = [rows as u64, cols as u64];
         let layout = tq_payload_layout_for(&shape, dtype).map_err(|e| e.to_string())?;
@@ -256,7 +281,7 @@ pub fn packed4_row_scales(layout: &QuantLayout, raw: &[u8], row: usize, out: &mu
                 sb += 1;
             }
         }
-        Family::G | Family::N | Family::T => {
+        Family::G | Family::N | Family::T | Family::C => {
             let gpr = layout.groups_per_row;
             let blocks_per_group = layout.group / 32;
             if blocks_per_group == 0 {
@@ -350,7 +375,24 @@ pub fn decode_row_codes(
             }
             Ok(())
         }
-        _ => Err("row codes are only defined for the nq4 and tq families".into()),
+        Family::C => {
+            let b64 = layout.blocks_per_row.div_ceil(2);
+            let b64_bytes = tc_block_bytes(layout.bits as u32);
+            let start = layout.data_off + row * b64 * b64_bytes;
+            let data = raw
+                .get(start..start + b64 * b64_bytes)
+                .ok_or_else(|| "tc data out of range".to_string())?;
+            let mut codes = [0i8; TC_BLOCK_SIZE];
+            for (dst, src) in out
+                .chunks_mut(TC_BLOCK_SIZE)
+                .zip(data.chunks_exact(b64_bytes))
+            {
+                decode_tc_block_codes(&mut codes, src, layout.bits as u32);
+                dst.copy_from_slice(&codes[..dst.len()]);
+            }
+            Ok(())
+        }
+        _ => Err("row codes are only defined for the nq4, tq and tc families".into()),
     }
 }
 

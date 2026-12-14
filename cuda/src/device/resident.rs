@@ -33,6 +33,7 @@ impl ResidentLayout {
             Self::CachedInt8 { .. } => 3,
             Self::RawQ4 { .. } => 4,
             Self::RawK4 { .. } => 5,
+            Self::RawTable { format, .. } if format.wants_rht64() => 7,
             Self::RawTable { .. } => 6,
         }
     }
@@ -617,7 +618,7 @@ pub(super) fn raw_quant_residency(
                 .ok_or_else(|| quant_error(weight.name(), "k4 size overflows"))?;
             Ok((ResidentLayout::RawK4 { blocks_per_row }, total))
         }
-        dtype if dtype.is_nq() || dtype.is_tq() => {
+        dtype if dtype.is_nq() || dtype.is_tq() || dtype.is_tc() => {
             let format = TableFormat::for_dtype(dtype)
                 .ok_or_else(|| quant_error(weight.name(), "dtype has no table format"))?;
             let (scale_bytes, data_bytes) =

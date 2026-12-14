@@ -124,7 +124,7 @@ while continuing to read the rest of the container.
 ## Header Flags
 
 - FlagTensorDataAligned64 (bit 0): indicates quantized tensor payloads follow the 64-byte internal sub-region alignment
-  rules defined in this spec. Files that contain DTypeQ*, DTypeK*, DTypeUQ*, DTypeGQ*, DTypeNQ4 or DTypeTQ tensors MUST set this flag.
+  rules defined in this spec. Files that contain DTypeQ*, DTypeK*, DTypeUQ*, DTypeGQ*, DTypeNQ4, DTypeTQ or DTypeTC tensors MUST set this flag.
 
 All other bits are undefined, and v1 readers ignore them. A reader therefore cannot tell an advisory flag from one
 that changes how bytes are laid out. A future flag that changes layout or meaning MUST come with a major version
@@ -165,6 +165,7 @@ These unique identifiers bind `TensorDType` (for fast dispatch) to the QuantInfo
 | 0x70-0x76 | DTypeGQ (b=2..8, G=128) | Group (v1.2) | b-bit codes, bf16 scale per 128 columns | Symmetric group weights. |
 | 0x90-0x92 | DTypeNQ4 (G=32, 64, 128) | Table (v1.4) | 4-bit indices into a fixed 16-level int8 table, bf16 scale per G columns | Non-uniform 4-bit weights without a stored codebook. |
 | 0xA0-0xA2 | DTypeTQ (G=64, 128, 256) | Ternary (v1.4) | codes in {-1, 0, 1}, five per byte, bf16 scale per G columns | Sub-2-bit weights (1.6875 to 1.875 bits per weight). |
+| 0xB0-0xB3 | DTypeTC (`tc2-64`, `tc2-128`, `tc3-64`, `tc3-128`) | Trellis (v1.5) | cyclic 10-bit shift-register trellis (2 or 3 bpw) over block-64 FWHT coordinates + fixed 2 KiB i8 pair LUT, bf16 scale per G columns | 2–3 bpw weights (2.125 to 3.25 bits per weight). |
 
 Within each gq* range the ID is `base + (b - 2)`, so 0x52 is 4-bit codes with group 32 and 0x72 is 4-bit codes with
 group 128. Method names are `gq<b>-<G>`.
@@ -191,6 +192,15 @@ the family base plus the group's position in its list, so 0x90 is `nq4-32`, 0x92
 Readers that predate them reject these `TensorDType` values when they must materialize those tensors; no earlier file
 changes meaning. A writer sets header minor 4 only for files that use them; in general a writer sets the header minor
 to the highest version that introduced a dtype it writes, kept tensors included.
+
+The `tc*` family (`0xB0` `tc2-64`, `0xB1` `tc2-128`, `0xB2` `tc3-64`, `0xB3` `tc3-128`) is introduced in **v1.5**
+(header minor version 5). Each 64-weight block is stored in block-64 Randomized Walsh-Hadamard
+(`H_64 * D`, with `H_64 = H_2^{\otimes 6}/8` and fixed Rademacher sign bitmask `TC_RHT_SIGNS = 0x96A5C35A693CA569`)
+coordinates as a self-contained cyclic 10-bit shift-register trellis (`16` bytes/block for `tc2`, `24` bytes/block for
+`tc3`, `32` steps × 2 weights per step) indexing the fixed 1024-entry `i8` pair table `TC_LUT_I8`. Regions appear as
+`bf16` group scales at offset 0 followed at `align64(scale_bytes)` by row-major 64-weight trellis blocks.
+`QuantRecord.BlockSize` is the group size (`64` or `128`) and `SuperSize` is `64`. Readers that predate v1.5 reject
+these dtypes when materialising them; files without `tc*` tensors remain unchanged.
 
 #### NVFP4 (0x80) and MXFP8 (0x81) payload layout
 
@@ -220,7 +230,7 @@ QuantInfo records carry a domain flag that selects reconstruction logic:
 
 Constraints:
 
-- q*, k*, uq*, gq*, nq4 and tq are restricted to DomainWeights.
+- q*, k*, uq*, gq*, nq4, tq and tc* are restricted to DomainWeights.
 - int* supports DomainWeights and DomainActivations.
 
 ### 3) QuantInfo Section Payload (v1)

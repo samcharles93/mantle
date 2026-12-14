@@ -24,8 +24,8 @@ use crate::gemm::layout::{
 };
 use crate::gemm::quant_act::{QuantOutputs, quantize_activation_blocks, quantize_u8_pair_blocks};
 use crate::quant::{
-    K6_BLOCK_BYTES, K6Weights, NQ4_BLOCK_BYTES, Nq4Weights, TqWeights, decode_k6_row,
-    decode_nq4_row, decode_tq_row,
+    K6_BLOCK_BYTES, K6Weights, NQ4_BLOCK_BYTES, Nq4Weights, TcWeights, TqWeights, decode_k6_row,
+    decode_nq4_row, decode_tc_row_q8, decode_tq_row, rht64_forward_into,
 };
 use crate::{cpu, parallel};
 use mcf::{DType, TQ_SUPER_BYTES, bf16_to_f32, fp16_to_f32};
@@ -173,6 +173,7 @@ enum SignedWeights<'a> {
     K6(K6Weights<'a>),
     Nq4(Nq4Weights<'a>),
     Tq(TqWeights<'a>),
+    Tc(TcWeights<'a>),
 }
 
 impl<'a> SignedWeights<'a> {
@@ -204,6 +205,7 @@ impl<'a> SignedWeights<'a> {
             SignedWeights::K6(w) => decode_k6_row(q, s, w, i, blocks),
             SignedWeights::Nq4(w) => decode_nq4_row(q, s, w, i, blocks),
             SignedWeights::Tq(w) => decode_tq_row(q, s, w, i, blocks),
+            SignedWeights::Tc(w) => decode_tc_row_q8(q, s, w, i, blocks),
         }
     }
 }
@@ -257,6 +259,30 @@ fn signed_weights<'a>(w: &QuantMat<'a>) -> Option<SignedWeights<'a>> {
         .or_else(|| raw_k6(w).map(SignedWeights::K6))
         .or_else(|| raw_nq4(w).map(SignedWeights::Nq4))
         .or_else(|| raw_tq(w).map(SignedWeights::Tq))
+        .or_else(|| raw_tc(w).map(SignedWeights::Tc))
+}
+
+/// Raw `tc*` payload viewed in place: bf16 group scales, then 16-byte (`tc2`)
+/// or 24-byte (`tc3`) 64-weight trellis blocks.
+fn raw_tc<'a>(w: &QuantMat<'a>) -> Option<TcWeights<'a>> {
+    if !w.dtype.is_tc() || !w.cols.is_multiple_of(32) {
+        return None;
+    }
+    let layout = quant_layout(w.rows, w.cols, w.dtype, w.raw.len()).ok()?;
+    let blocks64_per_row = layout.blocks_per_row.div_ceil(2);
+    if layout.family != Family::C || layout.blocks_per_row * BLOCK != w.cols {
+        return None;
+    }
+    let bbytes = mcf::tc_block_bytes(layout.bits as u32);
+    let regions = grouped_regions(w.raw, &layout, w.rows, blocks64_per_row * bbytes)?;
+    Some(TcWeights {
+        data: regions.data,
+        scales: regions.scales,
+        bits: layout.bits as u32,
+        blocks64_per_row,
+        groups_per_row: regions.groups_per_row,
+        blocks_per_group: regions.blocks_per_group,
+    })
 }
 
 /// Raw `tq-*` payload viewed in place: bf16 group scales, then 52-byte
@@ -404,6 +430,9 @@ pub fn build_quant_cache(w: &QuantMat<'_>) -> Result<BuiltQuantCache, String> {
                     &mut q[r * bpr * BLOCK..(r + 1) * bpr * BLOCK],
                 )?;
             }
+        }
+        crate::gemm::layout::Family::C => {
+            return Err("quant cache: tc* decodes in RHT-64 basis on the fly".into());
         }
         crate::gemm::layout::Family::G => {
             for r in 0..w.rows {
@@ -702,6 +731,8 @@ struct Needs {
     packed: bool,
     /// Packed int32 and quad/pair metadata for the repacked 8-row kernels.
     repacked: bool,
+    /// Block-64 RHT forward transform on activation rows before quantizing (`tc*`).
+    rht64: bool,
 }
 
 impl Needs {
@@ -709,6 +740,7 @@ impl Needs {
         if signed_weights(w).is_some() {
             return Self {
                 normal: true,
+                rht64: w.dtype.is_tc(),
                 ..Self::default()
             };
         }
@@ -837,7 +869,27 @@ impl ActivationTables {
             // One row is one `quantize_activation_blocks` call whichever task
             // takes it, so the bytes do not depend on the split.
             let xrows = &x[..n * cols];
-            if needs.normal {
+            if needs.normal && needs.rht64 {
+                xrows
+                    .par_chunks(cols)
+                    .zip(q8.par_chunks_mut(cols))
+                    .zip(scales.par_chunks_mut(blocks))
+                    .for_each_init(
+                        || vec![0.0f32; cols],
+                        |rht_buf, ((row, q8_row), s_row)| {
+                            rht64_forward_into(rht_buf, row, cols);
+                            quantize_activation_blocks(
+                                rht_buf,
+                                blocks,
+                                s_row,
+                                QuantOutputs {
+                                    q8: Some(q8_row),
+                                    ..Default::default()
+                                },
+                            );
+                        },
+                    );
+            } else if needs.normal {
                 xrows
                     .par_chunks(cols)
                     .zip(q8.par_chunks_mut(cols))
@@ -918,8 +970,18 @@ impl ActivationTables {
                     });
             }
         } else {
+            let mut rht_buf = if needs.rht64 {
+                vec![0.0f32; cols]
+            } else {
+                Vec::new()
+            };
             for r in 0..n {
-                let row = &x[r * cols..(r + 1) * cols];
+                let row = if needs.rht64 {
+                    rht64_forward_into(&mut rht_buf, &x[r * cols..(r + 1) * cols], cols);
+                    rht_buf.as_slice()
+                } else {
+                    &x[r * cols..(r + 1) * cols]
+                };
                 let q8_row = if needs.normal {
                     Some(&mut q8[r * cols..(r + 1) * cols])
                 } else {
@@ -2350,6 +2412,12 @@ pub fn dequantize_row(dst: &mut [f32], w: &QuantMat<'_>, row: usize) -> Result<(
         return Err("quantized row out of range or destination too short".into());
     }
     let layout = quant_layout(w.rows, w.cols, w.dtype, w.raw.len())?;
+    if layout.family == Family::C {
+        let tc_layout = mcf::tc_payload_layout_for(&[w.rows as u64, w.cols as u64], w.dtype)
+            .map_err(|e| e.to_string())?;
+        return mcf::decode_tc_row(w.raw, &tc_layout, row, w.cols, &mut dst[..w.cols])
+            .map_err(|e| e.to_string());
+    }
     let blocks = layout.blocks_per_row;
     let mut scales = vec![0.0; blocks];
     packed4_row_scales(&layout, w.raw, row, &mut scales);
@@ -5522,5 +5590,86 @@ mod block_major_tests {
             ..w
         };
         assert!(build_packed4_block_major(&not_k4).is_err());
+    }
+
+    #[test]
+    fn matmat_quant_tc_matches_spatial_reference_with_discrimination() {
+        if !cpu::features().avx2 {
+            return;
+        }
+        let (rows, cols, n) = (19usize, 192usize, 5usize);
+        let mut rng = 0x51a7_33c9_1234_5678u64;
+        let mut next = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng >> 32) as f32 / (u32::MAX as f32) - 0.5) * 2.0
+        };
+        let w_src: Vec<f32> = (0..rows * cols).map(|_| next()).collect();
+        let x: Vec<f32> = (0..n * cols).map(|_| next()).collect();
+        let x_wrong: Vec<f32> = (0..n * cols).map(|_| next()).collect();
+
+        for (bits, group) in [(2u32, 64u32), (2, 128), (3, 64), (3, 128)] {
+            let (dtype, raw) = mcf::encode_tc_tensor(&w_src, rows, cols, bits, group).unwrap();
+            let w = QuantMat {
+                rows,
+                cols,
+                dtype,
+                raw: &raw,
+                cache: None,
+                packed4x8: None,
+            };
+            assert!(can_batch_quant(&w), "{dtype} should be batchable on AVX2");
+            let mut got = vec![0.0f32; n * rows];
+            matmat_quant(&mut got, &w, &x, n);
+
+            let mut decoded = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                dequantize_row(&mut decoded[r * cols..(r + 1) * cols], &w, r).unwrap();
+            }
+            let mut want = vec![0.0f32; n * rows];
+            let mut wrong_ref = vec![0.0f32; n * rows];
+            for t in 0..n {
+                for r in 0..rows {
+                    let mut acc = 0.0f32;
+                    let mut wacc = 0.0f32;
+                    for c in 0..cols {
+                        acc += decoded[r * cols + c] * x[t * cols + c];
+                        wacc += decoded[r * cols + c] * x_wrong[t * cols + c];
+                    }
+                    want[t * rows + r] = acc;
+                    wrong_ref[t * rows + r] = wacc;
+                }
+            }
+            let norm: f64 = want
+                .iter()
+                .map(|v| f64::from(*v) * f64::from(*v))
+                .sum::<f64>()
+                .sqrt();
+            let err: f64 = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| {
+                    let d = f64::from(*a) - f64::from(*b);
+                    d * d
+                })
+                .sum::<f64>()
+                .sqrt();
+            let wrong_err: f64 = got
+                .iter()
+                .zip(&wrong_ref)
+                .map(|(a, b)| {
+                    let d = f64::from(*a) - f64::from(*b);
+                    d * d
+                })
+                .sum::<f64>()
+                .sqrt();
+            let rel = err / norm;
+            let wrong_rel = wrong_err / norm;
+            eprintln!("matmat_quant {dtype}: rel={rel:.5e} wrong_x_rel={wrong_rel:.5e}");
+            assert!(rel < 0.02, "{dtype} matmat_quant rel={rel}");
+            assert!(
+                wrong_rel > 0.5,
+                "{dtype} discrimination wrong_rel={wrong_rel}"
+            );
+        }
     }
 }

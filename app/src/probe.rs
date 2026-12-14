@@ -461,8 +461,16 @@ fn score(
     // What `quantize --importance` would hand the encoders for this tensor.
     let importance = column_mean_squares(&tensor.values, tensor.rows, cols);
     let factor = match &statistics.calibration {
-        Some(calibration) => calibration.factor(name, cols)?,
-        None => None,
+        Some(calibration) if methods.iter().any(|m| matches!(m.family, 'n' | 't')) => {
+            calibration.factor(name, cols)?
+        }
+        _ => None,
+    };
+    let factor_tc = match &statistics.calibration {
+        Some(calibration) if methods.iter().any(|m| m.family == 'c') => {
+            calibration.factor_fwht64(name, cols)?
+        }
+        _ => None,
     };
     let weighting = match (&statistics.importance, &factor) {
         (Some(vectors), _) => match vectors.get(name) {
@@ -494,6 +502,11 @@ fn score(
     let mut candidates = Vec::with_capacity(methods.len());
     for method in methods {
         let mut candidate_source = source.clone();
+        let method_factor = if method.family == 'c' {
+            factor_tc.as_deref()
+        } else {
+            factor.as_deref()
+        };
         let (payload, _min_clip, _max_clip) = quantize_tensor(
             name,
             &mut candidate_source,
@@ -504,7 +517,7 @@ fn score(
             None,
             None,
             weighting.as_deref(),
-            factor.as_deref(),
+            method_factor,
         )?;
         let decoded = decode_payload(&payload, method, tensor_rows, cols)?;
         let output = matvec_rows(&decoded, tensor_rows, cols, &tensor.values, tensor.rows);

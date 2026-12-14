@@ -78,6 +78,15 @@ struct TqRawWeights {
     int supersPerRow;
 };
 
+template <int kBits>
+struct TcRawWeights {
+    const uint8_t* q;
+    const uint16_t* scalesBf16;
+    int groupsPerRow;
+    int groupShift; // log2(group / 32): blocks per scale group
+    int blocks64PerRow;
+};
+
 __device__ __forceinline__ float qb_f16_to_f32(uint16_t raw) {
     return __half2float(__ushort_as_half(raw));
 }
@@ -175,6 +184,17 @@ template <>
 constexpr bool kRawPacked<Nq4RawWeights> = true;
 template <>
 constexpr bool kRawPacked<TqRawWeights> = true;
+template <>
+constexpr bool kRawPacked<TcRawWeights<2>> = true;
+template <>
+constexpr bool kRawPacked<TcRawWeights<3>> = true;
+
+template <typename W>
+constexpr bool kWantsRht64 = false;
+template <>
+constexpr bool kWantsRht64<TcRawWeights<2>> = true;
+template <>
+constexpr bool kWantsRht64<TcRawWeights<3>> = true;
 
 __device__ __forceinline__ bool qb_fetch_block(const K4RawWeights& W, int row, int gb, int blocksPerRow, float& scale, uint4& lo, uint4& hi) {
     const size_t blk = (size_t)row * blocksPerRow + gb;
@@ -206,6 +226,22 @@ __device__ __forceinline__ bool qb_fetch_block(const TqRawWeights& W, int row, i
     const uint8_t* super = W.q + ((size_t)row * W.supersPerRow + (gb >> 3)) * TQ_SUPER_BYTES;
     lo = tq_weights16(super, (gb & 7) << 1);
     hi = tq_weights16(super, ((gb & 7) << 1) | 1);
+    return true;
+}
+
+template <int kBits>
+__device__ __forceinline__ bool qb_fetch_block(const TcRawWeights<kBits>& W, int row, int gb, int, float& scale, uint4& lo, uint4& hi) {
+    constexpr size_t kBlockBytes = (kBits == 2) ? TC2_BLOCK_BYTES : TC3_BLOCK_BYTES;
+    scale = qb_group_scale(W, row, gb);
+    const uint8_t* blk = W.q + ((size_t)row * W.blocks64PerRow + (gb >> 1)) * kBlockBytes;
+    const int q0 = (gb & 1) << 1;
+    if constexpr (kBits == 2) {
+        lo = tc2_weights16(blk, q0);
+        hi = tc2_weights16(blk, q0 | 1);
+    } else {
+        lo = tc3_weights16(blk, q0);
+        hi = tc3_weights16(blk, q0 | 1);
+    }
     return true;
 }
 
@@ -286,6 +322,31 @@ __device__ __forceinline__ bool qb_raw_finish(const TqRawWeights&, const QbRawBl
     return true;
 }
 
+template <int kBits>
+__device__ __forceinline__ QbRawBlock qb_raw_load(const TcRawWeights<kBits>& W, int row, int gb, int) {
+    constexpr size_t kBlockBytes = (kBits == 2) ? TC2_BLOCK_BYTES : TC3_BLOCK_BYTES;
+    QbRawBlock r;
+    const uint8_t* blk = W.q + ((size_t)row * W.blocks64PerRow + (gb >> 1)) * kBlockBytes;
+    const int q0 = (gb & 1) << 1;
+    if constexpr (kBits == 2) {
+        r.a = tc2_weights16(blk, q0);
+        r.b = tc2_weights16(blk, q0 | 1);
+    } else {
+        r.a = tc3_weights16(blk, q0);
+        r.b = tc3_weights16(blk, q0 | 1);
+    }
+    r.meta = __float_as_uint(qb_group_scale(W, row, gb));
+    return r;
+}
+
+template <int kBits>
+__device__ __forceinline__ bool qb_raw_finish(const TcRawWeights<kBits>&, const QbRawBlock& r, float& scale, uint4& lo, uint4& hi) {
+    scale = __uint_as_float(r.meta);
+    lo = r.a;
+    hi = r.b;
+    return true;
+}
+
 template <typename RawW, typename = std::enable_if_t<kRawPacked<RawW>>>
 __device__ __forceinline__ void load_w_tile(
     const RawW& W,
@@ -351,6 +412,22 @@ __global__ void quant_matvec_batch_f32_kernel(
             xsh[lnl][c] = (nn < n) ? x[(size_t)nn * cols + (size_t)(cBase + c)] : 0.0f;
         }
         __syncthreads();
+        if constexpr (kWantsRht64<WType>) {
+            const int n64 = cLen / 64;
+            const int warp = tid >> 5;
+            const int lane = tid & 31;
+            const int nWarps = blockDim.x >> 5;
+            for (int job = warp; job < TILE_N * n64; job += nWarps) {
+                const int lnl = job / n64;
+                const int b64 = job % n64;
+                float v0 = xsh[lnl][b64 * 64 + lane];
+                float v1 = xsh[lnl][b64 * 64 + 32 + lane];
+                rht64_warp_forward(v0, v1, lane);
+                xsh[lnl][b64 * 64 + lane] = v0;
+                xsh[lnl][b64 * 64 + 32 + lane] = v1;
+            }
+            __syncthreads();
+        }
         if (active) {
             const int8_t* wrow = wsh[rl];
             const float* xrow = xsh[nl];
@@ -516,6 +593,88 @@ __global__ void quantize_x_blocks_hi_lo_kernel(
         if (lane < len) {
             xq[base + lane] = static_cast<int8_t>(q1);
             xq2[base + lane] = static_cast<int8_t>(q2);
+        }
+    }
+}
+
+// Block-64 RHT + single-term / two-term activation quantizers for `tc2`/`tc3`
+// tensor-core batches. Each warp transforms one 64-element chunk in registers.
+__device__ __forceinline__ void qb_quantize_lane_block(
+    float v,
+    int len,
+    int lane,
+    size_t idx,
+    size_t base,
+    int8_t* __restrict__ xq,
+    float* __restrict__ xsc,
+    int8_t* __restrict__ xq2,
+    float* __restrict__ xsc2
+) {
+    const float maxAbs = qb_warp_max_abs(fabsf(lane < len ? v : 0.0f));
+    const float scale1 = maxAbs / 127.0f;
+    int q1 = 0;
+    if (lane < len && scale1 > 0.0f) {
+        const float s = fminf(fmaxf(v / scale1, -127.0f), 127.0f);
+        q1 = __float2int_rn(s);
+    }
+    if (lane == 0) {
+        xsc[idx] = scale1;
+    }
+    if (lane < len) {
+        xq[base + lane] = static_cast<int8_t>(q1);
+    }
+    if (xq2 != nullptr) {
+        const float r = (lane < len) ? (v - scale1 * static_cast<float>(q1)) : 0.0f;
+        const float maxRes = qb_warp_max_abs(fabsf(r));
+        const float scale2 = maxRes / 127.0f;
+        int q2 = 0;
+        if (lane < len && scale2 > 0.0f) {
+            const float s = fminf(fmaxf(r / scale2, -127.0f), 127.0f);
+            q2 = __float2int_rn(s);
+        }
+        if (lane == 0) {
+            xsc2[idx] = scale2;
+        }
+        if (lane < len) {
+            xq2[base + lane] = static_cast<int8_t>(q2);
+        }
+    }
+}
+
+__global__ void quantize_x_blocks_rht64_kernel(
+    const float* __restrict__ x,
+    int8_t* __restrict__ xq,
+    float* __restrict__ xsc,
+    int8_t* __restrict__ xq2,
+    float* __restrict__ xsc2,
+    int n,
+    int cols,
+    int blocksPerRow
+) {
+    const int row = blockIdx.x;
+    if (row >= n) return;
+    const int lane = threadIdx.x & 31;
+    const int warpInCta = threadIdx.x >> 5;
+    const int warpsPerCta = blockDim.x >> 5;
+    const size_t blocks64 = static_cast<size_t>((blocksPerRow + 1) >> 1);
+    const size_t bStride = static_cast<size_t>(gridDim.y) * warpsPerCta;
+    for (size_t b64 = static_cast<size_t>(blockIdx.y) * warpsPerCta + warpInCta;
+         b64 < blocks64; b64 += bStride) {
+        const size_t b0 = b64 << 1;
+        const size_t b1 = b0 + 1;
+        const size_t base0 = static_cast<size_t>(row) * cols + b0 * 32;
+        const int len0 = static_cast<int>(min(static_cast<size_t>(32), static_cast<size_t>(cols) - b0 * 32));
+        const bool has1 = b1 < static_cast<size_t>(blocksPerRow);
+        const size_t base1 = static_cast<size_t>(row) * cols + b1 * 32;
+        const int len1 = has1 ? static_cast<int>(min(static_cast<size_t>(32), static_cast<size_t>(cols) - b1 * 32)) : 0;
+        float v0 = (lane < len0) ? x[base0 + lane] : 0.0f;
+        float v1 = (lane < len1) ? x[base1 + lane] : 0.0f;
+        if (b0 * 32 + 64 <= static_cast<size_t>(cols)) {
+            rht64_warp_forward(v0, v1, lane);
+        }
+        qb_quantize_lane_block(v0, len0, lane, static_cast<size_t>(row) * blocksPerRow + b0, base0, xq, xsc, xq2, xsc2);
+        if (has1) {
+            qb_quantize_lane_block(v1, len1, lane, static_cast<size_t>(row) * blocksPerRow + b1, base1, xq, xsc, xq2, xsc2);
         }
     }
 }
@@ -1978,6 +2137,11 @@ static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t*
     const bool lo = xq2 != nullptr;
     if (reuse) {
         // Nothing to quantise: the buffers already hold this input.
+    } else if constexpr (kWantsRht64<WType>) {
+        int qThreads64 = 0;
+        const dim3 qGrid64 = makeQuantizeGrid(n, (blocksPerRow + 1) >> 1, qThreads64);
+        quantize_x_blocks_rht64_kernel<<<qGrid64, qThreads64, 0, stream>>>(
+            x, xq, xsc, xq2, xsc2, n, cols, blocksPerRow);
     } else if (lo) {
         quantize_x_blocks_hi_lo_kernel<<<qGrid, qThreads, 0, stream>>>(
             x, xq, xsc, xq2, xsc2, n, cols, blocksPerRow);
@@ -2313,7 +2477,7 @@ __host__ int mantleCudaQuantMatVecQ4BatchMMAHilo(
 // 4-byte aligned (one word at a time).
 
 static bool tableBatchArgsValid(const uint8_t* qData, const uint16_t* scales, int format, int group, int rows, int n, int cols, int blocksPerRow) {
-    const uintptr_t align = format == TABLE_TQ ? 3 : 15;
+    const uintptr_t align = (format == TABLE_TQ) ? 3 : ((format == TABLE_TC3) ? 7 : 15);
     return qData && scales && table_group_valid(format, group) && rows > 0 && n > 0 && cols > 0 &&
            blocksPerRow > 0 && (reinterpret_cast<uintptr_t>(qData) & align) == 0;
 }
@@ -2325,6 +2489,12 @@ static int withTableWeights(const uint8_t* qData, const uint16_t* scalesBf16, in
     const int groupShift = __builtin_ctz(group >> 5);
     if (format == TABLE_TQ) {
         return launch(TqRawWeights{qData, scalesBf16, groupsPerRow, groupShift, (blocksPerRow + 7) >> 3});
+    }
+    if (format == TABLE_TC2) {
+        return launch(TcRawWeights<2>{qData, scalesBf16, groupsPerRow, groupShift, (blocksPerRow + 1) >> 1});
+    }
+    if (format == TABLE_TC3) {
+        return launch(TcRawWeights<3>{qData, scalesBf16, groupsPerRow, groupShift, (blocksPerRow + 1) >> 1});
     }
     return launch(Nq4RawWeights{qData, scalesBf16, groupsPerRow, groupShift});
 }
