@@ -37,5 +37,8 @@ jobs:
       - name: TODO check
         run: python3 scripts/check_todos.py
 
+      - name: Architecture matrix check
+        run: python3 scripts/check_arch_matrix.py
+
       - name: Test
         run: cargo test -j 4
