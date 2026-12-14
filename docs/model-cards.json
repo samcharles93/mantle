@@ -4,6 +4,11 @@
       "gpu": "RTX 3050 Laptop, 4 GB",
       "cpu": "i5-12500H, 12 threads",
       "ram": "62 GB"
+    },
+    "carina": {
+      "gpu": "RTX 3060, 12 GB",
+      "cpu": "i7-6700K, 8 threads",
+      "ram": "47 GB"
     }
   },
   "models": [
@@ -761,6 +766,182 @@
             }
           },
           "note": "Phase 0 scorecard."
+        },
+        {
+          "date": "2026-12-15",
+          "commit": "471ed00",
+          "host": "carina",
+          "cuda": {
+            "prefill": {
+              "f16": 80.8,
+              "q8": 79.9
+            },
+            "decode": {
+              "f16": 36.5,
+              "q8": 38.1
+            }
+          },
+          "sinks": {
+            "prefill": {
+              "ops": [
+                {
+                  "op": "routed ffn",
+                  "share": 63.5,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "attention",
+                  "share": 31.8,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "block residual",
+                  "share": 0.8,
+                  "bound": "memory",
+                  "roof": 5.7
+                },
+                {
+                  "op": "quantise activations",
+                  "share": 0.6,
+                  "bound": "memory",
+                  "roof": 11.7
+                },
+                {
+                  "op": "q/k/v proj",
+                  "share": 0.6,
+                  "bound": "memory",
+                  "roof": 41.5
+                }
+              ],
+              "untimed": 1.2
+            },
+            "decode": {
+              "ops": [
+                {
+                  "op": "routed ffn",
+                  "share": 45.9,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "q/k/v proj",
+                  "share": 14.0,
+                  "bound": "memory",
+                  "roof": 71.5
+                },
+                {
+                  "op": "message gate",
+                  "share": 10.8,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "attention",
+                  "share": 5.4,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "lm_head",
+                  "share": 5.1,
+                  "bound": "memory",
+                  "roof": 94.3
+                }
+              ],
+              "untimed": 3.0
+            }
+          },
+          "note": "RTX 3060, 22 of 24 MoE layers on device, 840-token prompt"
+        },
+        {
+          "date": "2026-12-15",
+          "commit": "3bd5913",
+          "host": "carina",
+          "cuda": {
+            "prefill": {
+              "f16": 116.7,
+              "q8": 118.3
+            },
+            "decode": {
+              "f16": 36.4,
+              "q8": 38.1
+            }
+          },
+          "sinks": {
+            "prefill": {
+              "ops": [
+                {
+                  "op": "routed ffn",
+                  "share": 90.0,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "attention",
+                  "share": 3.3,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "block residual",
+                  "share": 1.2,
+                  "bound": "memory",
+                  "roof": 5.7
+                },
+                {
+                  "op": "quantise activations",
+                  "share": 0.9,
+                  "bound": "memory",
+                  "roof": 11.6
+                },
+                {
+                  "op": "q/k/v proj",
+                  "share": 0.9,
+                  "bound": "memory",
+                  "roof": 41.4
+                }
+              ],
+              "untimed": 1.8
+            },
+            "decode": {
+              "ops": [
+                {
+                  "op": "routed ffn",
+                  "share": 45.8,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "q/k/v proj",
+                  "share": 14.0,
+                  "bound": "memory",
+                  "roof": 71.4
+                },
+                {
+                  "op": "message gate",
+                  "share": 10.8,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "attention",
+                  "share": 5.4,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "lm_head",
+                  "share": 5.1,
+                  "bound": "memory",
+                  "roof": 94.3
+                }
+              ],
+              "untimed": 3.1
+            }
+          },
+          "note": "RTX 3060, 22 of 24 MoE layers on device, 840-token prompt; tiled biased prefill attention"
         }
       ],
       "levers": [
@@ -780,10 +961,11 @@
         },
         {
           "title": "Tiled prefill attention with sinks and relative bias",
-          "status": "open",
+          "status": "landed",
           "area": "cuda/kernels/attn_prefill.cu",
           "expected": "Looped prefill attention runs the fp32 row-batch kernel at about 0.28 TFLOP/s because the tiled kernel has no attention sinks or relative-position bias; it is 32% of prefill on an RTX 3060 (3.65 of 11.4 s for 840 tokens)",
-          "result": ""
+          "result": "RTX 3060, 840 tokens: attention 3.64 s to 0.27 s; prefill 80.8 to 116.7 tok/s at f16 and 79.9 to 118.3 at q8; greedy output identical",
+          "commit": "3bd5913"
         }
       ]
     },
