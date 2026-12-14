@@ -149,6 +149,25 @@ impl Model for DeviceModel {
         self.last_prefill().fallback_reason.clone()
     }
 
+    fn forward_block(&mut self, ids: &[i32]) -> Option<Result<Vec<Vec<f32>>, String>> {
+        if let Err(err) = self.take_reset_error() {
+            return Some(Err(err));
+        }
+        let tokens = match ids
+            .iter()
+            .map(|&id| token_id(id))
+            .collect::<Result<Vec<u32>, String>>()
+        {
+            Ok(tokens) => tokens,
+            Err(err) => return Some(Err(err)),
+        };
+        DeviceModel::forward_block(self, &tokens).map(|res| res.map_err(|e| e.to_string()))
+    }
+
+    fn commit_block(&mut self, keep: usize) -> Result<(), String> {
+        DeviceModel::commit_block(self, keep).map_err(|e| e.to_string())
+    }
+
     fn speculative_draft(&mut self) -> Option<&mut dyn SpeculativeDraft> {
         if self.mtp.as_deref().is_some_and(|m| m.is_enabled()) {
             Some(self)

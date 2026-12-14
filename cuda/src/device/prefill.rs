@@ -324,6 +324,112 @@ impl DeviceModel {
         Ok(logits_batch)
     }
 
+    /// Run `tokens` from the current position as one causal batch and return
+    /// every position's logits, keeping what [`Self::commit_block`] needs to
+    /// keep any prefix. `None` when this block cannot take the batched path,
+    /// so the caller should step plainly: looped models and an enabled MTP
+    /// head verify through their own drafters, and a block the batched prefill refuses,
+    /// a shared-KV suffix, or a multi-stream head has no all-rows head.
+    pub fn forward_block(&mut self, tokens: &[u32]) -> Option<Result<Vec<Vec<f32>>, DeviceError>> {
+        let n = tokens.len();
+        if n < 2
+            || self.pos + n > self.dims.max_context
+            || self.looped.is_some()
+            || self.mtp.as_deref().is_some_and(|m| m.is_enabled())
+            || self.owned_layer_end() != self.layers.len()
+            || !matches!(self.head_input, DeviceHeadInput::Norm(_))
+            || self.prefill_gate(n).is_some()
+        {
+            return None;
+        }
+        Some(self.run_verify_block(tokens))
+    }
+
+    fn run_verify_block(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, DeviceError> {
+        let n = tokens.len();
+        let vocab = self.embedding.rows();
+        if let Some(&token) = tokens.iter().find(|&&token| token as usize >= vocab) {
+            return Err(DeviceError::TokenOutOfRange { token, vocab });
+        }
+        self.verify_block = None;
+        // Moving the position back undoes KV writes, because later stores
+        // overwrite them. It cannot undo a recurrent update or a ring row
+        // overwritten inside the window, so those are copied first.
+        let before = if self.needs_checkpoint() {
+            Some(self.snapshot()?)
+        } else {
+            None
+        };
+        // The scratch is shared with `step_batch`, sized for the larger of
+        // the two, so a verify block allocates only when it first grows.
+        if self.batch_decode.as_ref().is_none_or(|cache| cache.cap < n) {
+            let cap = n.next_power_of_two().max(4);
+            let batch = Batch::new(&self.cuda, self, cap)?;
+            let logits = self.cuda.alloc_f32(cap * self.output.rows)?;
+            self.batch_decode = Some(DecodeBatchCache { cap, batch, logits });
+        }
+        let mut cache = self
+            .batch_decode
+            .take()
+            .expect("decode batch cache allocated");
+        cache.batch.n = n;
+        let start = self.pos;
+        let rows = (|| {
+            let owned_end = self.owned_layer_end();
+            self.prefill_owned_layers_target(
+                tokens,
+                &mut cache.batch,
+                owned_end,
+                CudaBatchTarget::Prefill { start_pos: start },
+            )?;
+            self.decode_head_all(&mut cache.batch, &mut cache.logits)
+        })();
+        self.batch_decode = Some(cache);
+        let rows = rows?;
+        self.pos = start + n;
+        self.verify_block = Some(VerifyBlock {
+            start,
+            tokens: tokens.to_vec(),
+            before,
+        });
+        Ok(rows)
+    }
+
+    /// Keep the first `keep` tokens of the last [`Self::forward_block`], so
+    /// the next token runs at the block start plus `keep`.
+    ///
+    /// With recurrent or ring state the snapshot is restored and the kept
+    /// tokens run again, since the state after a prefix was never stored.
+    pub fn commit_block(&mut self, keep: usize) -> Result<(), DeviceError> {
+        let block = self
+            .verify_block
+            .take()
+            .ok_or_else(|| shape("commit_block", "no pending verify block"))?;
+        let len = block.tokens.len();
+        if keep > len || self.pos != block.start + len {
+            return Err(shape(
+                "commit_block",
+                format!(
+                    "keep {keep} of a {len}-token block at {}, model now at {}",
+                    block.start, self.pos
+                ),
+            ));
+        }
+        if keep == len {
+            return Ok(());
+        }
+        match &block.before {
+            None => self.rewind_kv_only(block.start + keep),
+            Some(before) => {
+                self.restore_snapshot(before)?;
+                if keep > 0 {
+                    self.prefill(&block.tokens[..keep])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// What the last [`DeviceModel::prefill`] call did and why.
     pub fn last_prefill(&self) -> &PrefillStats {
         &self.prefill_stats
@@ -1024,6 +1130,16 @@ struct QsaBatchScratch {
 }
 
 /// Every `[n, ...]` device buffer one batched prefill uses.
+/// What [`DeviceModel::commit_block`] needs to keep a prefix of a verify
+/// block.
+pub(super) struct VerifyBlock {
+    start: usize,
+    tokens: Vec<u32>,
+    /// Recurrent and ring-KV state before the block, taken only when moving
+    /// the position back would leave that state wrong.
+    before: Option<super::state::DeviceCheckpoint>,
+}
+
 pub(super) struct DecodeBatchCache {
     cap: usize,
     batch: Batch,

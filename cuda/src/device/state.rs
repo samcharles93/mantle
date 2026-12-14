@@ -22,6 +22,7 @@ impl DeviceModel {
     pub fn reset(&mut self) -> Result<(), DeviceError> {
         self.pos = 0;
         self.checkpoints.clear();
+        self.verify_block = None;
         for layer in &mut self.layers {
             if let Some(conv) = &mut layer.short_conv {
                 scale_f32_in_place(&self.cuda, &mut conv.state, 0.0)?;
@@ -86,6 +87,19 @@ impl DeviceModel {
     /// Snapshots mutable device recurrent, QSA-tail, looped, MTP, and ring-KV
     /// state into host RAM at the current position.
     pub fn checkpoint(&mut self) -> Result<(), DeviceError> {
+        let ckpt = self.snapshot()?;
+        let pos = ckpt.pos;
+        self.checkpoints.retain(|c| c.pos < pos);
+        self.checkpoints.push(ckpt);
+        while self.checkpoints.len() > MAX_DEVICE_CHECKPOINTS {
+            self.checkpoints.remove(0);
+        }
+        Ok(())
+    }
+
+    /// Copies the recurrent, QSA-tail, looped, MTP and ring-KV state at the
+    /// current position into host RAM.
+    pub(super) fn snapshot(&self) -> Result<DeviceCheckpoint, DeviceError> {
         let mut short_conv = Vec::new();
         let mut delta_net = Vec::new();
         let mut ngram_embed = Vec::new();
@@ -134,10 +148,8 @@ impl DeviceModel {
             .transpose()?;
         self.cuda.synchronize()?;
 
-        let pos = self.pos;
-        self.checkpoints.retain(|c| c.pos < pos);
-        self.checkpoints.push(DeviceCheckpoint {
-            pos,
+        Ok(DeviceCheckpoint {
+            pos: self.pos,
             short_conv,
             delta_net,
             ngram_embed,
@@ -145,15 +157,24 @@ impl DeviceModel {
             ring_kv,
             looped,
             mtp,
-        });
-        while self.checkpoints.len() > MAX_DEVICE_CHECKPOINTS {
-            self.checkpoints.remove(0);
-        }
-        Ok(())
+        })
     }
 
     pub(super) fn restore_checkpoint(&mut self, idx: usize) -> Result<usize, DeviceError> {
-        let ckpt = &self.checkpoints[idx];
+        // The list is moved out for the restore, which needs `self` mutably.
+        let checkpoints = std::mem::take(&mut self.checkpoints);
+        let restored = self.restore_snapshot(&checkpoints[idx]);
+        self.checkpoints = checkpoints;
+        let pos = restored?;
+        self.checkpoints.truncate(idx + 1);
+        Ok(pos)
+    }
+
+    /// Writes a snapshot's state back to the device and moves to its position.
+    pub(super) fn restore_snapshot(
+        &mut self,
+        ckpt: &DeviceCheckpoint,
+    ) -> Result<usize, DeviceError> {
         for (i, state) in &ckpt.short_conv {
             if let Some(conv) = &mut self.layers[*i].short_conv {
                 conv.state.upload_bytes_at(&self.cuda, 0, state)?;
@@ -194,10 +215,8 @@ impl DeviceModel {
         }
         self.cuda.synchronize()?;
 
-        let pos = ckpt.pos;
-        self.pos = pos;
-        self.checkpoints.truncate(idx + 1);
-        Ok(pos)
+        self.pos = ckpt.pos;
+        Ok(ckpt.pos)
     }
 
     /// Moves back to `pos` when the KV rows before it are still intact.

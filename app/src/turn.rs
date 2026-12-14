@@ -505,10 +505,8 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
             let profile = device
                 .profile_handle()
                 .map(|handle| Box::new(move || handle.report()) as ProfileReport);
-            if opts.lookup > 0 {
-                style::notice("--lookup runs on the CPU backend only; decoding without it");
-            }
-            let session = Session::new(*device, sampler, codec, stop);
+            let mut session = Session::new(*device, sampler, codec, stop);
+            session.set_lookup((opts.lookup > 0).then(|| PromptLookup::new(opts.lookup)));
             return Ok(live(boxed(session, &tokenizer), profile, "cuda"));
         }
         Engine::Cpu(mut instance) => {

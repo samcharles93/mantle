@@ -700,6 +700,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         stream: &mut Option<&mut dyn FnMut(&str)>,
         stats: &mut Stats,
     ) -> Result<(), String> {
+        let can_device_greedy = self.sampler.can_use_device_greedy();
         let mut next = self
             .sampler
             .sample(&mut logits, &self.context, &self.stop_ids) as i32;
@@ -735,6 +736,10 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             let rows = match verified {
                 Some(rows) => rows?,
                 None => {
+                    if can_device_greedy && let Some(step) = self.model.forward_token_greedy(next) {
+                        next = step?;
+                        continue;
+                    }
                     logits = self.model.forward_token(next)?;
                     next = self
                         .sampler

@@ -1006,9 +1006,6 @@ fn cpu_only(cli: &RunArgs) -> Option<&'static str> {
     if cli.draft_model.is_some() {
         return Some("--draft-model runs on the CPU backend only");
     }
-    if cli.lookup > 0 {
-        return Some("--lookup runs on the CPU backend only");
-    }
     if !cli.image.is_empty() || !cli.video.is_empty() || !cli.audio.is_empty() {
         return Some("media prompts run on the CPU backend only");
     }

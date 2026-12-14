@@ -495,6 +495,7 @@ impl DeviceModel {
             kv,
             scratch,
             batch_decode: None,
+            verify_block: None,
             step_meta,
             embedding,
             resident_embedding,

@@ -555,6 +555,9 @@ pub struct DeviceModel {
     kv: Vec<Option<DeviceKv>>,
     scratch: Scratch,
     batch_decode: Option<prefill::DecodeBatchCache>,
+    /// The last [`DeviceModel::forward_block`], held until
+    /// [`DeviceModel::commit_block`] says how much of it to keep.
+    verify_block: Option<prefill::VerifyBlock>,
     /// Two-element device buffer holding `[token_id, pos]` for captured decode graphs.
     step_meta: DeviceBuffer,
     /// The embedding weight, kept for the per-token host row lookup.
