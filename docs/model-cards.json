@@ -1101,6 +1101,20 @@
             }
           },
           "note": "Phase 0 scorecard."
+        },
+        {
+          "date": "2026-12-15",
+          "commit": "471ed00",
+          "host": "carina",
+          "cuda": {
+            "prefill": {
+              "q8": 78.3
+            },
+            "decode": {
+              "q8": 36.7
+            }
+          },
+          "note": "RTX 3060, 20 of 40 MoE layers on device, default short benchmark prompt, mean of two interleaved runs; a 2026-12-12 build gave 13.8 decode"
         }
       ],
       "levers": [
