@@ -136,6 +136,22 @@
             }
           },
           "note": "Phase 0 scorecard."
+        },
+        {
+          "date": "2026-12-14",
+          "commit": "f0d6e16",
+          "host": "laptop",
+          "cuda": {
+            "prefill": {
+              "f16": 3820.5,
+              "q8": 3790.5
+            },
+            "decode": {
+              "f16": 157.2,
+              "q8": 157.3
+            }
+          },
+          "note": "q8 prefill tiles through the sliding-window ring. Benchmark is the mean of two interleaved reruns."
         }
       ],
       "levers": [
@@ -969,17 +985,14 @@
     },
     {
       "title": "q8 KV cache prefill",
-      "status": "open",
+      "status": "landed",
       "area": "cuda/kernels/attn_prefill.cu",
-      "expected": "A q8 cache costs 21 to 23% of GPU prefill on LFM3",
-      "result": "",
+      "expected": "A q8 cache cost 21 to 23% of GPU prefill on LFM3. The cause was its 256-slot sliding-window ring: a q8 chunk that wrapped it fell back to storing and attending one row at a time",
+      "result": "LFM3 q8 prefill 2984 to 3791 tok/s (f16 3820); attention 70 ms to 11 ms over 764 tokens. Output bit-identical to the unwrapped launch",
       "models": [
-        "lfm3-1.7b",
-        "qwen3.5-2b",
-        "minicpm5-15b-a2.5b",
-        "inkling-2-mini",
-        "qwen4-35b-a3b"
-      ]
+        "lfm3-1.7b"
+      ],
+      "commit": "f0d6e16"
     },
     {
       "title": "Stream each expert once per verify block",
